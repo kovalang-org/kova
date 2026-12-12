@@ -309,7 +309,7 @@ pub fn stmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
 /// simulated world too, reaches it neither by calling it through C nor by handing C its
 /// address, `f` where it is one. Reported.
 fn ioExport(c: *Checker, at: ast.Name, name: []const u8, f: ?c_header.Function) !bool {
-    for (c.table.exports) |x| if (x.info.io and x.info.header and std.mem.eql(u8, c.table.sigs[x.sig].short, name)) {
+    for (c.table.exports) |x| if (x.info.io and x.info.header and std.mem.eql(u8, c.table.sigAt(x.sig).short, name)) {
         const what = try c.print("`c::{s}` is the C entry of this package's `export fn {s}`, which gives it the real `io`, and only C's own call of it by name may get that one", .{ name, name });
         if (f) |given| {
             const io_less = try c.print("{s}_c", .{name});
@@ -480,7 +480,7 @@ pub fn rawPointer(c: *Checker, want: Type) ?Type {
 fn recordHere(c: *Checker, h: *c_header.Header, at: ast.Name, spelling: []const u8) !?Type {
     const t = try c_structs.recordType(c.table.list, h, spelling, c.src);
     const why = c_structs.unbuilt(c.table.types(), t) orelse return t;
-    try unbuiltRecord(c.diags, c.src, at.start, why, c.table.types()[t.namedIndex().?].name);
+    try unbuiltRecord(c.diags, c.src, at.start, why, c.table.typeAt(t.namedIndex().?).name);
     return null;
 }
 
@@ -778,7 +778,7 @@ pub fn inExport(diags: *diag.List, src: *const diag.Source, types: *const Types,
     if (t.namedIndex() != null) return report(diags, src, name.start, "c-in-export", message, try diags.print("declare an `export struct` of the fields C's callers need, and copy them from the `{s}`", .{name.text}));
     if (!t.isNumber()) {
         // A function pointer's typedef: the `export fn` type of its signature, if one has it.
-        if (c_callbacks.cFunction(types.list.items, t)) |ft| {
+        if (c_callbacks.cFunction(types.typeSlice(), t)) |ft| {
             if (field) return report(diags, src, name.start, "c-in-export", message, "an `export struct` holds no function pointer yet: keep the struct C reads to numbers, and take the callback as a parameter of an `export fn`, of an `export fn` type");
             const written_for = try @import("fn_pointers.zig").writtenFor(diags.arena, ft, types.target.cDataModel()) orelse
                 return report(diags, src, name.start, "c-in-export", message, try diags.print("an `export fn` type has no form yet for `{s}`, `{s}`: keep the pointer inside the package, set by an `export fn` C passes it to in a form it has", .{ name.text, ft.spelling }));

@@ -79,7 +79,7 @@ pub const Receipt = struct {
         var keys: std.ArrayList([]const u8) = .empty;
         var nonempty: std.ArrayList(bool) = .empty;
         for (p.roots) |root| {
-            const f = p.module.functions[root];
+            const f = p.module.functionAt(root).*;
             try requested.append(a, f.name);
             try keys.append(a, try bodyKey(a, f));
             try nonempty.append(a, f.body.stmts.len != 0);
@@ -89,7 +89,7 @@ pub const Receipt = struct {
         var recipes: std.ArrayList([]const u8) = .empty;
         var unresolved = p.unresolved;
         for (p.checkedEntries()) |entry| {
-            const f = p.module.functions[entry.function];
+            const f = p.module.functionAt(entry.function).*;
             const key = try bodyKey(a, f);
             if (f.identity == null) try unresolved.append(a, .{ .entry = key, .occurrence = null, .reason = "checked body has no symbolic identity" });
             if (f.endianIntrinsic()) |endian| {
@@ -104,17 +104,17 @@ pub const Receipt = struct {
             try lexicalKey(a, p, "pass", pass.function, @backingInt(pass.facts.site)));
         var tasks: usize = 0;
         for (p.tasks.items) |task| for (std.enums.values(Task.Callback)) |role| {
-            if (!task.hasCallback(role, p.module.types)) continue;
+            if (!task.hasCallback(role, p.module.typeDecls())) continue;
             const key = try lexicalKey(a, p, "task", task.parent, @backingInt(task.occurrence.site));
             try recipes.append(a, try std.fmt.allocPrint(a, "{s}:{s}", .{ key, @tagName(role) }));
             tasks += 1;
         };
-        for (p.exports.items) |entry| try recipes.append(a, try std.fmt.allocPrint(a, "export:{s}", .{try bodyKey(a, p.module.functions[entry.function])}));
+        for (p.exports.items) |entry| try recipes.append(a, try std.fmt.allocPrint(a, "export:{s}", .{try bodyKey(a, p.module.functionAt(entry.function).*)}));
         for (p.callbacks.items) |entry| try recipes.append(a, try std.fmt.allocPrint(a, "callback:{s}", .{entry.key}));
         for (p.key_recipes.items) |entry| {
             const body = entry.body orelse continue;
             const key = try std.fmt.allocPrint(a, "key:{s}:{s}", .{ @tagName(body.operation), try p.typeKey(entry.ty) });
-            if (entry.ty.namedIndex()) |i| if (p.module.types[i].identity == null) {
+            if (entry.ty.namedIndex()) |i| if (p.module.typeAt(i).identity == null) {
                 try unresolved.append(a, .{ .entry = key, .occurrence = null, .reason = "key type has no symbolic identity" });
             };
             try recipes.append(a, key);
@@ -177,7 +177,7 @@ fn bodyKey(a: A, f: C.Function) ![]const u8 {
 }
 
 fn lexicalKey(a: A, p: plan.Plan, kind: []const u8, function: u32, site: u32) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}:{s}:{d}", .{ kind, try bodyKey(a, p.module.functions[function]), site });
+    return std.fmt.allocPrint(a, "{s}:{s}:{d}", .{ kind, try bodyKey(a, p.module.functionAt(function).*), site });
 }
 
 /// Development images trace named frames; a C library's entries do not. The
@@ -220,7 +220,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     const roots: []const u32 = if (r.action != .tests and r.module.main != null) &.{r.module.main.?} else &.{};
     const heap = r.runtime == .checked_heap;
     const V = @import("values.zig");
-    var layouts: V.Layouts = try .init(a, r.module.types);
+    var layouts: V.Layouts = try .init(a, r.module.typeDecls());
     layouts.error_traces = traces(r.release, r.library != null);
     const outer = V.Layouts.active;
     V.Layouts.active = &layouts;
@@ -475,13 +475,13 @@ fn writeGap(out: *Io.Writer, p: *const plan.Plan, gap: plan.Gap, target: Target)
     const whole = std.mem.eql(u8, gap.entry, "image") or std.mem.eql(u8, gap.entry, "tests");
     const index = gap.function orelse if (whole) null else named: {
         var found: ?u32 = null;
-        for (p.module.functions, 0..) |fun, i| if (!fun.generic and std.mem.eql(u8, fun.name, gap.entry)) {
+        for (p.module.allFunctions(), 0..) |fun, i| if (!fun.generic and std.mem.eql(u8, fun.name, gap.entry)) {
             if (found != null) break :named null;
             found = @intCast(i);
         };
         break :named found;
     };
-    const f: ?C.Function = if (index) |i| p.module.functions[i] else null;
+    const f: ?C.Function = if (index) |i| p.module.functionAt(i).* else null;
     if (gap.at orelse if (f) |fun| fun.loc else null) |loc| try out.print("{s}:{d}:{d}: ", .{ loc.file, loc.line, loc.col });
     const Name = struct {
         f: ?C.Function,
@@ -500,11 +500,11 @@ fn writeGap(out: *Io.Writer, p: *const plan.Plan, gap: plan.Gap, target: Target)
     const name: Name = .{ .f = f, .entry = gap.entry, .anonymous = gap.anonymous, .whole = whole, .test_root = p.tests and index != null and std.mem.indexOfScalar(u32, p.roots, index.?) != null };
     if (gap.record) |record| {
         // Not the compiler's limit: no way of passing it is right for both compilers.
-        const decl = p.module.types[record.namedIndex().?];
+        const decl = p.module.typeAt(record.namedIndex().?).*;
         const spelling = if (decl.c_record) |r| r.spelling else decl.name;
         const code = "c-by-value";
         if (gap.passed) |i| {
-            const passed: Name = .{ .f = p.module.functions[i], .entry = "", .anonymous = false, .whole = false, .test_root = false };
+            const passed: Name = .{ .f = p.module.functionAt(i).*, .entry = "", .anonymous = false, .whole = false, .test_root = false };
             try out.print("error[{s}]: {f} {s} `{s}` by value, and {f} passes {f} to C", .{ code, passed, if (gap.returned) "returns" else "takes", decl.name, name, passed });
         } else try out.print("error[{s}]: {f} passes `{s}` by value between Kova and C", .{ code, name, decl.name });
         // The two disputes `sysv.classify` and `aapcs64.shape` find.
@@ -518,7 +518,7 @@ fn writeGap(out: *Io.Writer, p: *const plan.Plan, gap: plan.Gap, target: Target)
         return out.print("error[not-supported]: {f} uses {s}, which the compiler doesn't build for {f} yet; the program is valid, and the limit is the compiler's\n", .{ name, gap.reason[plan.target_gap.len..], target });
     if (std.mem.eql(u8, gap.reason, plan.frame_limit))
         return out.print("error[target-limit]: {f} needs a stack frame of more than 2 GiB, past what {s} code addresses in one frame: keep its large values off the stack, as in a `List`\n", .{ name, target.arch.text() });
-    if (std.mem.eql(u8, gap.reason, plan.value_limit) or (f != null and tooLarge(p.module.types, f.?)))
+    if (std.mem.eql(u8, gap.reason, plan.value_limit) or (f != null and tooLarge(p.module.typeDecls(), f.?)))
         return out.print("error[target-limit]: {f} has a value of more than 2 GiB, past what {s} code addresses in one value: keep large data in a `List`\n", .{ name, target.arch.text() });
     const construct = for (constructs) |c| {
         if (std.mem.indexOf(u8, gap.reason, c[0]) != null) break c[1];

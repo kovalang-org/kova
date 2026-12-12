@@ -1,6 +1,7 @@
 //! Moves and ownership: state save and restore, moving values and parts, coercion, copy fixes,
 //! moved-value errors.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const optionalHandle = @import("exports.zig").optionalHandle;
 const c_callbacks = @import("c_callbacks.zig");
@@ -818,8 +819,8 @@ fn lookupMove(c: *Checker, e: *const ast.Expr, v: *const C.Expr, sink: Sink) !bo
     while (w.kind == .field) w = w.kind.field.object;
     if (root.kind != .method_call or w.kind != .call or w.kind.call.through != null) return false;
     const f = w.kind.call.func;
-    const pair = c.table.sigs[f].pair orelse return false;
-    const twin = c.table.sigs[if (c.table.sigs[f].twin) f else pair];
+    const pair = c.table.sigAt(f).pair orelse return false;
+    const twin = c.table.sigAt(if (c.table.sigAt(f).twin) f else pair).*;
     const call = root.kind.method_call;
     const holder = c.source(call.object);
     const x = c.source(e);
@@ -827,7 +828,7 @@ fn lookupMove(c: *Checker, e: *const ast.Expr, v: *const C.Expr, sink: Sink) !bo
     const place = try c.print("{s}->{s}", .{ holder, c.src.text[call.name.start..e.end] });
     const replace = try c.print("`mem::replace(mut {s}, {s})`", .{ place, try c.leaveValue(v.type) orelse "…" });
     const remove: ?u32 = if (twin.attachedTo()) |s| c.table.findAttached(s, "remove") else null;
-    const take = if (e == root and remove != null and c.table.sigs[remove.?].arrow() and c.table.sigs[remove.?].params.len == twin.params.len)
+    const take = if (e == root and remove != null and c.table.sigAt(remove.?).arrow() and c.table.sigAt(remove.?).params.len == twin.params.len)
         try c.print("take it out of `{s}`: `{s}->remove{s}` gives it, and {s} leaves another in its place", .{ holder, holder, c.src.text[call.name.start + call.name.text.len .. root.end], replace })
     else
         try c.print("take it out with {s}, which leaves another in its place", .{replace});
@@ -1020,7 +1021,7 @@ pub fn borrowedAs(c: *Checker, t: Type, want: Type) ?enum { dyn, upcast } {
         // As `std::AnyThread`, a value of an interface that extends it, through the table
         // of its own interface's, as for `std::Format`: it has only `format`.
         const w = c.table.list.iface(want).?;
-        return if (w.every or (w.threads and c.table.types()[t.namedIndex().?].std_ifaces.contains(.any_thread))) .dyn else null;
+        return if (w.every or (w.threads and c.table.typeAt(t.namedIndex().?).std_ifaces.contains(.any_thread))) .dyn else null;
     }
     return if (c.table.list.satisfies(t, to)) .dyn else null;
 }
@@ -1029,13 +1030,13 @@ pub fn borrowedAs(c: *Checker, t: Type, want: Type) ?enum { dyn, upcast } {
 /// doesn't implement; null when `iface` is no interface.
 pub fn implementFix(c: *Checker, t: Type, iface: Type) !?[]const u8 {
     const i = iface.namedIndex() orelse return null;
-    if (c.table.types()[i].iface == null) return null;
+    if (c.table.typeAt(i).iface == null) return null;
     return try unmetFix(c, t, i);
 }
 
 pub fn unmetFix(c: *Checker, t: Type, i: u32) ![]const u8 {
     // `std::AnyThread` as a parameter's type: the fix of a value a `spawn` line refuses.
-    if (c.table.types()[i].iface.?.threads) if (c.table.list.threadBound(t)) |b| return threadFix(c.diags, c.table.list, b, c.src);
+    if (c.table.typeAt(i).iface.?.threads) if (c.table.list.threadBound(t)) |b| return threadFix(c.diags, c.table.list, b, c.src);
     return unmetFixIn(c.diags, c.table.list, t, i, c.src);
 }
 
@@ -1180,7 +1181,7 @@ fn dropsAround(c: *Checker, t: Type, steps: []const C.Part) ?Type {
         if (at == .err) return null;
         const b = (if (at.isUnion()) at.unionValue() else at).base();
         const s = b.namedIndex() orelse return null;
-        const info = c.table.types()[s];
+        const info = c.table.typeAt(s).*;
         if (info.drops) return b;
         if (p.variant) |v| {
             const vs = info.variants orelse return null;
@@ -1289,13 +1290,13 @@ fn fieldMove(c: *Checker, e: *const ast.Expr, v: *C.Expr, sink: Sink) !void {
         // the optional, so its value is a new one too. Any other value may be a view.
         // A call marked `in` gives a view, even after `try` checks its error.
         const object = c.source(root);
-        const name = if (x.type.base().namedIndex()) |s| valueName("_", c.table.types()[s].name) else "x";
+        const name = if (x.type.base().namedIndex()) |s| valueName("_", c.table.typeAt(s).name) else "x";
         var path: std.ArrayList(u8) = .empty;
         try path.appendSlice(c.arena, name);
         for (names.items) |n| try path.print(c.arena, ".{s}", .{n});
         const producer = if (x.kind == .@"try") x.kind.@"try".operand else x;
         const new = through == null and switch (producer.kind) {
-            .call => |call| call.through != null or c.table.sigs[call.func].view == null,
+            .call => |call| call.through != null or c.table.sigAt(call.func).view == null,
             .struct_lit, .clone, .default => true,
             else => false,
         };
@@ -1338,7 +1339,7 @@ fn fieldMove(c: *Checker, e: *const ast.Expr, v: *C.Expr, sink: Sink) !void {
         // gives the field up; held by another, it would be moved out of that one, and
         // the narrowing doesn't follow it into a `let` of the outer one.
         if (r.nested) return refuse(c, e, sink, t, "move-field", message, try copyOrBorrow(c, e, sink, t));
-        const y = try c.freshNamed(if (through.?.type.base().namedIndex()) |s| valueName("_", c.table.types()[s].name) else "y");
+        const y = try c.freshNamed(if (through.?.type.base().namedIndex()) |s| valueName("_", c.table.typeAt(s).name) else "y");
         var moved: std.ArrayList(u8) = .empty;
         try moved.appendSlice(c.arena, y);
         for (names.items[names.items.len - above ..]) |n| try moved.print(c.arena, ".{s}", .{n});
@@ -1687,7 +1688,7 @@ pub fn copyInto(c: *Checker, start: []const u8, e: *const ast.Expr, t: Type) !?[
 /// (design/memory.md, Costs accepted). An array is as its items are.
 fn explainMove(types: []const TypeInfo, t: Type) bool {
     const s = t.base().namedIndex() orelse return false;
-    const info = &types[s];
+    const info = infoAt(types, s);
     if (info.array != null and info.generic != s) return explainMove(types, info.args[0]);
     return !(info.param or info.iface != null or info.src.in_std);
 }
@@ -1765,7 +1766,7 @@ fn fieldPathAt(c: *Checker, at: u32, t: Type) !?struct { text: []const u8, last:
         // A call is no field.
         if (k == end + 1 or (k < src.len and src[k] == '(')) break;
         const s = ty.namedIndex() orelse break;
-        const info = c.table.types()[s];
+        const info = c.table.typeAt(s).*;
         const f = info.field(src[end + 1 .. k]) orelse break;
         ty = info.fields[f].type;
         last = src[end + 1 .. k];

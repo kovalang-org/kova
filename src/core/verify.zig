@@ -1,4 +1,5 @@
 //! Verify lane definitions, control flow, and the scalar and fixed-array witnesses.
+const declAt = @import("../checked.zig").declAt;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const F = @import("../facts.zig");
@@ -209,7 +210,7 @@ const Verifier = struct {
             .object, .copy_view, .c_object => {},
             else => return null,
         }
-        const decl = types[ty.source.namedIndex() orelse return null];
+        const decl = declAt(types, ty.source.namedIndex() orelse return null).*;
         if (decl.array != null) return null;
         if (projection) |step| {
             const f = step.field;

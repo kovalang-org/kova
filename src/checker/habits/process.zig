@@ -180,7 +180,7 @@ fn runCall(c: *Checker, s: Shape) habits.Error!bool {
 fn attachedRet(c: *Checker, t: []const u8, name: []const u8) Type {
     const s = c.table.stdType(t) orelse return .void;
     const i = c.table.findAttached(s, name) orelse return .void;
-    return c.table.sigs[i].ret orelse .void;
+    return c.table.sigAt(i).ret orelse .void;
 }
 
 /// The fix `edit`, in place of `e`, a call of function `name` of `std::process`, `run` for
@@ -505,7 +505,7 @@ pub fn stdinVariantHabit(c: *Checker, info: anytype, name: ast.Name) !bool {
 /// `cmd.output()` and `cmd.status()`, `CombinedOutput` (`run`); Rust's builder,
 /// `cmd.arg(x)`, `cmd.env(k, v)`, `cmd.current_dir(d)` (the fields).
 fn commandMethod(c: *Checker, m: habits.Method) habits.Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (m.on_type or !info.src.in_std or !std.mem.eql(u8, info.name, "process::Command")) return false;
     const name = m.name.text;
     const x = c.source(stripParens(m.object));
@@ -540,7 +540,7 @@ fn commandMethod(c: *Checker, m: habits.Method) habits.Error!bool {
 /// (`child.signal(s, io)`, the one way to send a signal); Rust's `try_wait()` and Python's
 /// `poll()` (`child->wait(io.within(0s))`); Rust's `id()` (`child.pid()`).
 fn childMethod(c: *Checker, m: habits.Method) habits.Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (m.on_type or !info.src.in_std or !std.mem.eql(u8, info.name, "process::Child")) return false;
     const name = m.name.text;
     const x = c.source(stripParens(m.object));
@@ -576,7 +576,7 @@ fn childMethod(c: *Checker, m: habits.Method) habits.Error!bool {
 /// A success or a code read as a flag or a number, `m`: `out.success()`,
 /// `out.exit.ExitCode()`, on a `process::Output` or a `process::Exit`.
 fn exitMethod(c: *Checker, m: habits.Method) habits.Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (m.on_type or !info.src.in_std) return false;
     const output = std.mem.eql(u8, info.name, "process::Output");
     if (!output and !std.mem.eql(u8, info.name, "process::Exit")) return false;
@@ -588,7 +588,7 @@ fn exitMethod(c: *Checker, m: habits.Method) habits.Error!bool {
 /// `out.returncode`, `out.success`, `out.exit.code`: a field another language's result has,
 /// `name` of `object`, of type `s`. Returns whether it reported it.
 pub fn processFieldHabit(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Name) !bool {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (!info.src.in_std or info.field(name.text) != null) return false;
     const x = c.source(stripParens(object));
     const span: [2]u32 = .{ object.start, name.start + @as(u32, @intCast(name.text.len)) };

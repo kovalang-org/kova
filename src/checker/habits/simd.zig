@@ -152,7 +152,7 @@ fn otherName(c: *Checker, s: Shape) habits.Error!bool {
 /// whether it reported; for another type, `constraintsMet` reports.
 pub fn unmet(c: *Checker, e: *const ast.Expr, sig: anytype, args: []const *ast.Expr, out: []const *C.Expr, type_args: []const Type) !bool {
     for (sig.type_params, type_args) |p, a| {
-        const l = c.table.types()[p.namedIndex().?].lanes orelse continue;
+        const l = c.table.typeAt(p.namedIndex().?).lanes orelse continue;
         if (l.meets(a) or !(a.isNumber() or a.isLanes())) continue;
         const k = for (sig.params, args, 0..) |q, x, n| {
             if (q.type == p and !needsContext(x)) break n;

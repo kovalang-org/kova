@@ -1,5 +1,6 @@
 //! Loops: `for`, ranges, items, walks of a loop to a fixed point, `break` and `continue`.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
@@ -762,8 +763,8 @@ pub const PrefixPass = struct {
     pub fn enter(pass: *PrefixPass, c: *const Checker, s: C.Stmt) void {
         if (s != .call) return;
         const call = s.call;
-        if (call.through != null or call.func >= c.table.sigs.len) return;
-        const formals = c.table.sigs[call.func].params;
+        if (call.through != null or call.func >= c.table.sigCount()) return;
+        const formals = c.table.sigAt(call.func).params;
         if (call.args.len != formals.len) return;
         var found = false;
         for (call.args, formals) |arg, formal| {
@@ -781,8 +782,8 @@ fn runLength(c: *const Checker, end: *const C.Expr) ?u32 {
     const source = switch (end.kind) {
         .field => |field| field.object,
         .call => |length| blk: {
-            if (length.through != null or length.func >= c.table.sigs.len or length.args.len != 1) return null;
-            const callee = c.table.sigs[length.func];
+            if (length.through != null or length.func >= c.table.sigCount() or length.args.len != 1) return null;
+            const callee = c.table.sigAt(length.func).*;
             if (!callee.src.in_std or !std.mem.eql(u8, callee.src.name, "std/slice.kova") or !std.mem.eql(u8, callee.short, "len")) return null;
             break :blk length.args[0];
         },
@@ -865,8 +866,8 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
         try c.expr(x.items, if (x.go_range != null and header.kind == .int) .usize else null);
     const form = c.loop.form;
     c.loop.form = outer_form;
-    if (first.kind == .call and first.kind.call.through == null and c.table.sigs[first.kind.call.func].iterator) {
-        const sig = c.table.sigs[first.kind.call.func];
+    if (first.kind == .call and first.kind.call.through == null and c.table.sigAt(first.kind.call.func).iterator) {
+        const sig = c.table.sigAt(first.kind.call.func).*;
         // Go's range over a function gives its values, as a loop over an iterator does.
         if (x.go_range != null) try goRange(c, f, x, c.source(header), null, false);
         // A read-only iterator with no twin can't supply a writable yield path. Keep its
@@ -994,7 +995,7 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
 fn iterate(c: *Checker, f: ast.For, x: ast.For.Each, first: *C.Expr, br: *Branches) !?C.Stmt {
     const header = stripParens(x.items);
     const call = first.kind.call;
-    const sig = c.table.sigs[call.func];
+    const sig = c.table.sigAt(call.func).*;
     const text_ = c.source(header);
     const mut_item = sig.twin;
     var ok = true;
@@ -1009,7 +1010,7 @@ fn iterate(c: *Checker, f: ast.For, x: ast.For.Each, first: *C.Expr, br: *Branch
                 .text = try c.print("{s}mut {s}", .{ lead, text_ }),
             });
         } else {
-            const twin = if (sig.pair) |k| c.table.sigs[k] else null;
+            const twin = if (sig.pair) |k| c.table.sigAt(k).* else null;
             if (twin) |t| {
                 const m = header.kind.method_call;
                 const changed = try c.print("{s}->{s}", .{ c.source(m.object), c.src.text[m.name.start..header.end] });
@@ -1291,8 +1292,8 @@ fn notIterable(c: *Checker, f: ast.For, x: ast.For.Each, t: Type) !void {
     if (x.go_range != null and t.isInt()) return c.reportEdit(x.items.start, "not-iterable", message, .{ .start = f.start, .end = x.items.end, .text = try c.print("for {s} in 0..<{s}", .{ x.item.text, try c.boundText(x.items) }), .lead = "count with a range: write " });
     // A type of the module: the loop is over the list or the map it holds, or its own
     // position, stepped in a `for let`.
-    const ours: ?u32 = if (t.namedIndex()) |s| (if (c.table.types()[s].src.in_std) null else s) else null;
-    const held: ?[]const u8 = if (ours) |s| for (c.table.types()[s].fields) |fl| {
+    const ours: ?u32 = if (t.namedIndex()) |s| (if (c.table.typeAt(s).src.in_std) null else s) else null;
+    const held: ?[]const u8 = if (ours) |s| for (c.table.typeAt(s).fields) |fl| {
         if (c.table.list.listOf(fl.type) != null) break try c.print("for {s} in {s}.{s}", .{ x.item.text, text_, fl.name });
         if (c.table.list.setOf(fl.type) != null) break try c.print("for {s} in {s}.{s}.items()", .{ x.item.text, text_, fl.name });
         if (c.table.list.mapOf(fl.type) != null) break try c.print("for e in {s}.{s}.entries()", .{ text_, fl.name });
@@ -1300,7 +1301,7 @@ fn notIterable(c: *Checker, f: ast.For, x: ast.For.Each, t: Type) !void {
     // Its iterators, each named after `in`.
     var walks: std.ArrayList(u8) = .empty;
     var count: usize = 0;
-    if (ours) |s| for (c.table.sigs) |sig| {
+    if (ours) |s| for (c.table.allSigs()) |sig| {
         if (!sig.iterator or !sig.on_value or sig.misdeclared or sig.owner != s) continue;
         // Three at most, then the rest by a word.
         if (count == 3) {
@@ -1451,10 +1452,10 @@ fn entryName(c: *Checker) ![]const u8 {
 fn stepFix(c: *Checker, s: u32, t: Type, item: []const u8, text_: []const u8) ![]const u8 {
     const type_name = try c.tn(t);
     const types = c.table.types();
-    const decl = types[s].decl(s);
-    for (c.table.sigs) |sig| {
+    const decl = infoAt(types, s).decl(s);
+    for (c.table.allSigs()) |sig| {
         const of = sig.attachedTo() orelse continue;
-        if (types[of].decl(of) != decl or !sig.on_value) continue;
+        if (infoAt(types, of).decl(of) != decl or !sig.on_value) continue;
         const ret = sig.ret orelse continue;
         if (!ret.isOptional() or ret.isUnion()) continue;
         // A position of its own, as Rust's iterator of plain data: `->next()` steps it.
@@ -1464,9 +1465,9 @@ fn stepFix(c: *Checker, s: u32, t: Type, item: []const u8, text_: []const u8) ![
         if (sig.params.len == 1 and sig.params[0].mut) return c.print("step it with `{s}` in a `for let`: `var at = {s}`, then `for let {s} = at->{s}() {{`", .{ sig.short, text_, item, sig.short });
         if (sig.params.len != 2 or !sig.params[1].mut) continue;
         const pos = sig.params[1].type;
-        const start = for (c.table.sigs) |first| {
+        const start = for (c.table.allSigs()) |first| {
             const by = first.attachedTo() orelse continue;
-            if (types[by].decl(by) == decl and first.on_value and first.params.len == 1 and first.ret != null and first.ret.? == pos) break try c.print("{s}.{s}()", .{ text_, first.short });
+            if (infoAt(types, by).decl(by) == decl and first.on_value and first.params.len == 1 and first.ret != null and first.ret.? == pos) break try c.print("{s}.{s}()", .{ text_, first.short });
         } else "…";
         return c.print("walk it with a position, stepped by `{s}` in a `for let`: `var at = {s}`, then `for let {s} = {s}.{s}(mut at) {{`", .{ sig.short, start, item, text_, sig.short });
     }

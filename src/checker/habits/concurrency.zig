@@ -137,7 +137,7 @@ fn hasMember(c: *Checker, t: Type, name: []const u8) bool {
         if (u.isUnion()) u = u.unionValue() else if (u.isOptional()) u = u.item() else if (c.table.list.pointee(u)) |p| u = p else break;
     }
     const s = u.namedIndex() orelse return false;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     return info.c_record != null or info.field(name) != null or info.variantWithField(name) != null or c.table.findAttached(s, name) != null;
 }
 
@@ -166,6 +166,6 @@ fn mutex(c: *Checker, m: habits.Method) habits.Error!bool {
     } else for ([_][]const u8{"write"}) |w| {
         if (std.mem.eql(u8, name, w)) break try c.print("write `lock mut {s} {{ … }}`: inside the block `{s}` is the data, changed by one task alone", .{ x, x });
     } else try c.lockFix(m.object);
-    try c.report(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`: the data of a `{s}` is reached only by the `lock` statement, which unlocks as its block ends", .{ try c.named(c.table.types()[m.s]), name, mutexName(mx) }), fix);
+    try c.report(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`: the data of a `{s}` is reached only by the `lock` statement, which unlocks as its block ends", .{ try c.named(c.table.typeAt(m.s).*), name, mutexName(mx) }), fix);
     return true;
 }

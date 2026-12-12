@@ -374,7 +374,47 @@ pub const Module = struct {
     /// Each `export const` of a public module of the package, which the library's header
     /// defines, in the order declared.
     constants: []const ExportConst = &.{},
+
+    pub inline fn functionAt(m: *const Module, i: usize) *const Function {
+        return functionRow(m.functions, i);
+    }
+
+    pub inline fn functionCount(m: *const Module) usize {
+        return m.functions.len;
+    }
+
+    pub inline fn allFunctions(m: *const Module) []const Function {
+        return functionRows(m.functions);
+    }
+
+    pub inline fn typeAt(m: *const Module, i: usize) *const TypeDecl {
+        return declAt(m.types, i);
+    }
+
+    /// Pass the slice on to layout and lowering helpers. Taking it isn't a
+    /// read of every declaration: the helpers read individual rows via declAt.
+    pub inline fn typeDecls(m: *const Module) []const TypeDecl {
+        return m.types;
+    }
 };
+
+/// Specialization reads the same functions before the module is assembled.
+/// Keep the slice's constness: it also installs checked and specialized bodies.
+pub inline fn functionRow(functions: anytype, i: usize) @TypeOf(&functions[i]) {
+    return &functions[i];
+}
+
+pub inline fn functionRows(functions: anytype) @TypeOf(functions) {
+    return functions;
+}
+
+pub inline fn allDecls(types: []const TypeDecl) []const TypeDecl {
+    return types;
+}
+
+pub inline fn declAt(types: []const TypeDecl, i: usize) *const TypeDecl {
+    return &types[i];
+}
 
 /// An `export const` (design/c-abi.md, Being called from C): an integer of a fixed width,
 /// which the header defines under its name, `#define RING_NO_BUFFER (-INT32_C(1))`.
@@ -734,7 +774,7 @@ fn primitive(types: []const TypeDecl, t: Type) bool {
     const b = t.base();
     if (b.isUnion() or b == .string) return false;
     const i = b.namedIndex() orelse return true;
-    return types[i].primitive;
+    return declAt(types, i).primitive;
 }
 
 /// Whether `t` needs no separate presence flag. A null `?String` or `?Ptr<T>` has a
@@ -744,7 +784,8 @@ pub fn flagless(types: []const TypeDecl, t: Type) bool {
     if (t.depth() != 1) return false;
     if (t.item() == .string) return true;
     const i = t.item().namedIndex() orelse return false;
-    return types[i].null_field != null or types[i].pointee != null;
+    const d = declAt(types, i);
+    return d.null_field != null or d.pointee != null;
 }
 
 /// A value's size and alignment for lowering, with pointers of `targets.pointer_bits`.
@@ -826,7 +867,7 @@ fn layout(types: anytype, t: Type) Layout {
         return Layout.capped(lane.size * t.laneCount(), lane.@"align");
     }
     const i = t.namedIndex().?;
-    if (types[i].layout) |l| return l;
+    if (declAt(types, i).layout) |l| return l;
     if (@TypeOf(types) != []TypeDecl) unreachable;
     types[i].layout = .{ .size = 0, .@"align" = 1 };
     types[i].layout = named(types, types[i]);
@@ -916,7 +957,7 @@ fn offAlignKnown(types: []const TypeDecl, x: *const Expr, need: *u64) ?u64 {
     switch (x.kind) {
         .field => |f| {
             const known = offAlignKnown(types, f.object, need);
-            const d = types[f.object.type.namedIndex() orelse return null];
+            const d = declAt(types, f.object.type.namedIndex() orelse return null);
             const r = d.c_record orelse return null;
             const at = d.fields[f.index].c_at orelse return null;
             need.* = at.alignment;
@@ -924,7 +965,7 @@ fn offAlignKnown(types: []const TypeDecl, x: *const Expr, need: *u64) ?u64 {
         },
         .list_index => |li| {
             const known = offAlignKnown(types, li.object, need) orelse return null;
-            const d = types[li.object.type.namedIndex() orelse return known];
+            const d = declAt(types, li.object.type.namedIndex() orelse return known);
             if (d.array == null) return known;
             const item = layout(types, d.fields[0].type);
             need.* = item.@"align";

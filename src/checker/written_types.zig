@@ -1,6 +1,8 @@
 //! Types as written: resolving a written type, its arguments and lengths; unknown and private
 //! types.
 
+const allInfos = @import("tables.zig").allInfos;
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const cWritten = @import("c_names.zig").written;
 const c_structs = @import("c_structs.zig");
@@ -151,7 +153,7 @@ pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, rep
     var buf: [16]u8 = undefined;
     const std_iface = StdIface.of(name.text) orelse resolved: {
         const i = typeIndex(types, file, name.text) orelse break :resolved null;
-        break :resolved if (infos[i].src.in_std) StdIface.of(infos[i].name) else null;
+        break :resolved if (infoAt(infos, i).src.in_std) StdIface.of(infoAt(infos, i).name) else null;
     };
     if (std_iface) |bound| switch (bound) {
         .eq, .ord, .hash, .clone => {
@@ -233,7 +235,7 @@ pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, rep
         // A dotted site must pass its own trial. In particular, an import added by
         // another site's trial can load this type for the first time; a private type
         // here should not disqualify that other edit or be matched as a preexisting error.
-        if (index == null or !seesType(src, infos[index.?])) {
+        if (index == null or !seesType(src, infoAt(infos, index.?).*)) {
             const dotted = if (imported) file.dottedRepair(name.start) else repair;
             if (dotted != null) return .err;
         }
@@ -425,7 +427,7 @@ pub fn scoped(diags: *diag.List, src: *const diag.Source, scope: []const Scoped,
 /// the count of its type parameters. `hint` is the type the name likely stands for, where
 /// one is known: given for it, an instance of `i` gives the fix its type arguments.
 pub fn withArgs(diags: *diag.List, src: *const diag.Source, ts: *Types, name: ast.Name, i: u32, args: ?TypeArgs, hint: ?Type) !Type {
-    const d = ts.list.items[i];
+    const d = ts.typeAt(i).*;
     const d_name = spelledIn(src, d.src, d.name);
     const given = if (args) |a| a.types.len else 0;
     const params = if (d.generic != null) d.args else &.{};
@@ -434,13 +436,13 @@ pub fn withArgs(diags: *diag.List, src: *const diag.Source, ts: *Types, name: as
         if (a == .err or std.mem.indexOf(u8, written, ": ") != null) continue;
         // `std::List` has had its error (`builtin-path`): the type is named as its fix writes it.
         const text = try bareBuiltins(diags.arena, written);
-        const info = ts.list.items[p.namedIndex().?];
+        const info = ts.typeAt(p.namedIndex().?).*;
         for (info.constraints) |k| if (!ts.satisfies(a, k)) {
-            try report(diags, src, name.start, "unmet-constraint", try diags.print("`{s}` takes {f} that implements `{s}`, and `{s}` doesn't", .{ d_name, diag.an(info.name), spelledIn(src, ts.list.items[k].src, ts.list.items[k].name), text }), try unmetFixIn(diags, ts, a, k, src));
+            try report(diags, src, name.start, "unmet-constraint", try diags.print("`{s}` takes {f} that implements `{s}`, and `{s}` doesn't", .{ d_name, diag.an(info.name), spelledIn(src, ts.typeAt(k).src, ts.typeAt(k).name), text }), try unmetFixIn(diags, ts, a, k, src));
             return .err;
         };
-        if (info.numeric.count() > 0 and !numeric.meetsAll(ts.list.items, info.numeric, a)) {
-            const u = try numeric.unmet(diags, ts.list.items, info.numeric, d_name, info.name, a, text, try diags.print("`{s}` isn't", .{text}));
+        if (info.numeric.count() > 0 and !numeric.meetsAll(ts.typeSlice(), info.numeric, a)) {
+            const u = try numeric.unmet(diags, ts.typeSlice(), info.numeric, d_name, info.name, a, text, try diags.print("`{s}` isn't", .{text}));
             try report(diags, src, name.start, "unmet-constraint", u.message, u.fix);
             return .err;
         }
@@ -457,12 +459,12 @@ pub fn withArgs(diags: *diag.List, src: *const diag.Source, ts: *Types, name: as
                 return .err;
             }
         };
-        if (info.is_error and !(a.namedIndex() != null and ts.list.items[a.namedIndex().?].is_error)) {
+        if (info.is_error and !(a.namedIndex() != null and ts.typeAt(a.namedIndex().?).is_error)) {
             try report(diags, src, name.start, "unmet-constraint", try diags.print("`{s}` takes {f} that implements `std::Error`, and `{s}` doesn't", .{ d_name, diag.an(info.name), text }), "give an error type, an enum or a struct that declares `implements std::Error`");
             return .err;
         }
-        if (cTypedefArgument(ts.list.items, i, a, text)) {
-            const here = try typeNameIn(diags.arena, ts.list.items, a, src);
+        if (cTypedefArgument(ts.typeSlice(), i, a, text)) {
+            const here = try typeNameIn(diags.arena, ts.typeSlice(), a, src);
             var as_here: std.ArrayList(u8) = .empty;
             var held: std.ArrayList(u8) = .empty;
             for (args.?.texts, 0..) |x, j| {
@@ -485,7 +487,7 @@ pub fn withArgs(diags: *diag.List, src: *const diag.Source, ts: *Types, name: as
         return .err;
     }
     var names: std.ArrayList(u8) = .empty;
-    for (params, 0..) |p, k| try names.print(diags.arena, "{s}`{s}`", .{ if (k == 0) "" else if (k + 1 == params.len) " and " else ", ", ts.list.items[p.namedIndex().?].name });
+    for (params, 0..) |p, k| try names.print(diags.arena, "{s}`{s}`", .{ if (k == 0) "" else if (k + 1 == params.len) " and " else ", ", ts.typeAt(p.namedIndex().?).name });
     // The arguments given, with `…` for each that is missing, and without those too many.
     var fixed: std.ArrayList(u8) = .empty;
     for (0..params.len) |k| try fixed.print(diags.arena, "{s}{s}", .{ if (k > 0) ", " else "", if (k < given) args.?.texts[k] else if (given == 0) "u32" else "…" });
@@ -493,8 +495,8 @@ pub fn withArgs(diags: *diag.List, src: *const diag.Source, ts: *Types, name: as
     if (given == 0) {
         const message = try diags.print("`{s}` is generic, so its name is followed by its {s}", .{ d_name, count });
         // The type the value here has, as `Tree<T>` for a pattern of a `match` on one.
-        if (hint) |h| if (h.namedIndex()) |k| if (k != i and ts.list.items[k].generic == i) {
-            try report(diags, src, name.start, "type-arguments", message, try diags.print("write `{s}`, the type the value has here", .{try typeNameIn(diags.arena, ts.list.items, Type.ofNamed(k), src)}));
+        if (hint) |h| if (h.namedIndex()) |k| if (k != i and ts.typeAt(k).generic == i) {
+            try report(diags, src, name.start, "type-arguments", message, try diags.print("write `{s}`, the type the value has here", .{try typeNameIn(diags.arena, ts.typeSlice(), Type.ofNamed(k), src)}));
             return .err;
         };
         try report(diags, src, name.start, "type-arguments", message, try diags.print("write them after it, as in `{s}<{s}>`", .{ d_name, fixed.items }));
@@ -512,7 +514,7 @@ pub const TypeAt = enum { ret, local, param, field };
 pub fn cReads(types: []const TypeInfo, t: Type) bool {
     if (t == .void or t == .bool or t.isNumber()) return true;
     const i = t.base().namedIndex() orelse return false;
-    const info = types[i];
+    const info = infoAt(types, i).*;
     if (t.depth() > 0) return t.depth() == 1 and info.pointer;
     return info.param or info.pointer or info.exported or info.c_record != null;
 }
@@ -539,7 +541,7 @@ pub fn resolveWritten(diags: *diag.List, src: *const diag.Source, ts: *Types, wr
         });
     };
     if (t == .err) return .err;
-    const types = ts.list.items;
+    const types = ts.typeSlice();
     const b = t.base();
     // A slice is a view, which a field never holds; `std`'s own `Slice` holds what one is.
     if (at == .field and !src.in_std) if (ts.sliceIn(t)) |of| {
@@ -563,14 +565,14 @@ pub fn resolveWritten(diags: *diag.List, src: *const diag.Source, ts: *Types, wr
 
 /// Owning alternative to a slice result. Clone the slice itself, not its wrapper.
 pub fn sliceReturnOwner(diags: *diag.List, src: *const diag.Source, ts: *const Types, ret: Type, item: Type) ![]const u8 {
-    const name = try typeNameIn(diags.arena, ts.list.items, item, src);
+    const name = try typeNameIn(diags.arena, ts.typeSlice(), item, src);
     if (ts.isSlice(ret)) return diags.print("return an owner, `List<{s}>`, and `.clone()` of the slice", .{name});
     if (ret.isOptional() and ts.isSlice(ret.item())) return diags.print("if the items can be cloned, return `?List<{s}>`: clone the present slice and return `null` unchanged", .{name});
     return diags.print("if the items can be cloned, return `List<{s}>` in place of the slice: clone the slice itself and keep any absence or error unchanged", .{name});
 }
 
 fn capabilityPlace(diags: *diag.List, src: *const diag.Source, ts: *const Types, start: u32, t: Type, cap: Capability, at: TypeAt) !void {
-    const name = try typeNameIn(diags.arena, ts.list.items, t, src);
+    const name = try typeNameIn(diags.arena, ts.typeSlice(), t, src);
     const fix = try cap.passFix(diags);
     const source = cap.source();
     switch (at) {
@@ -673,7 +675,7 @@ fn Written(comptime Names: type) type {
                 return .err;
             }
             if (t != .err and !t.isUnion()) if (t.namedIndex()) |i| {
-                const seen = w.types.list.items[i].seen;
+                const seen = w.types.typeAt(i).seen;
                 if (seen == null or !seen.?.written) (try w.types.edit(i)).seen = .{ .src = w.src, .at = w.innerStart(rest) orelse w.partStart(rest), .written = true };
             };
             for (0..d) |_| t = t.optional();
@@ -720,7 +722,7 @@ fn Written(comptime Names: type) type {
 
         /// The slice of `t`, written at `at`.
         fn sliceOf(w: *W, t: Type, at: u32) !Type {
-            const shown = try typeNameIn(w.diags.arena, w.types.list.items, t, w.src);
+            const shown = try typeNameIn(w.diags.arena, w.types.typeSlice(), t, w.src);
             if (t.base().isUnion()) {
                 try report(w.diags, w.src, at, "result-place", try w.diags.print("a slice can't view items of `{s}`: a value or an error is only the return type of a function or the type of a local", .{shown}), "test each result as it comes, and keep the values, or the errors, in a `List`");
                 return .err;
@@ -730,12 +732,12 @@ fn Written(comptime Names: type) type {
                 return .err;
             }
             if (w.types.ifaceIn(t)) |i| {
-                const iface = spelledIn(w.src, w.types.list.items[i].src, w.types.list.items[i].name);
+                const iface = spelledIn(w.src, w.types.typeAt(i).src, w.types.typeAt(i).name);
                 try report(w.diags, w.src, at, "interface-place", try w.diags.print("a slice can't view items of `{s}`: an interface value is a borrow of a value that implements `{s}`, which only a parameter holds", .{ shown, iface }), try w.diags.print("view items of the type that implements `{s}`, or of a type parameter, as `W` with `{s}` after the function's name", .{ iface, try anyOf(w.diags, iface) }));
                 return .err;
             }
             if (w.types.sliceIn(t)) |of| {
-                const item = try typeNameIn(w.diags.arena, w.types.list.items, of, w.src);
+                const item = try typeNameIn(w.diags.arena, w.types.typeSlice(), of, w.src);
                 try report(w.diags, w.src, at, "view-place", try w.diags.print("a slice can't view items of `{s}`: a slice is a view, which no list holds, so there are no items of it to view", .{shown}), try w.diags.print("view the lists that hold the items, `[]List<{s}>`: a list of lists is borrowed as one, and each of its lists as a `[]{s}`", .{ item, item }));
                 return .err;
             }
@@ -755,7 +757,7 @@ fn Written(comptime Names: type) type {
             const t = try w.resolve(unparen(item_text));
             const n = (if (std.mem.eql(u8, len_text, "_")) try w.holeLength(text, item_text, at, hole) else try w.length(len_text, at)) orelse return .err;
             if (t == .err) return .err;
-            const shown = try typeNameIn(w.diags.arena, w.types.list.items, t, w.src);
+            const shown = try typeNameIn(w.diags.arena, w.types.typeSlice(), t, w.src);
             if (t.base().isUnion()) {
                 try report(w.diags, w.src, at, "result-place", try w.diags.print("an array can't hold items of `{s}`: a value or an error is only the return type of a function or the type of a local", .{shown}), "test each result as it comes, and keep the values, or the errors, in the array");
                 return .err;
@@ -765,13 +767,13 @@ fn Written(comptime Names: type) type {
                 return .err;
             }
             if (w.types.ifaceIn(t)) |i| {
-                const iface = spelledIn(w.src, w.types.list.items[i].src, w.types.list.items[i].name);
+                const iface = spelledIn(w.src, w.types.typeAt(i).src, w.types.typeAt(i).name);
                 try report(w.diags, w.src, at, "interface-place", try w.diags.print("an array can't hold items of `{s}`: an interface value is a borrow of a value that implements `{s}`, which only a parameter holds", .{ shown, iface }), try w.diags.print("hold items of the type that implements `{s}`, or of an enum with a variant for each such type", .{iface}));
                 return .err;
             }
             // Provisional: an array holds owners, as a field does.
             if (w.types.sliceIn(t)) |of| {
-                const item = try typeNameIn(w.diags.arena, w.types.list.items, of, w.src);
+                const item = try typeNameIn(w.diags.arena, w.types.typeSlice(), of, w.src);
                 try report(w.diags, w.src, at, "view-place", try w.diags.print("an array can't hold slices, `{s}`: a slice is a view of items another value holds, and an array holds what it owns", .{shown}), try w.diags.print("hold the items' owners, `[{s}]List<{s}>`, and give each `.clone()` of its slice", .{ len_text, item }));
                 return .err;
             }
@@ -815,7 +817,7 @@ fn Written(comptime Names: type) type {
             };
             if (found.type == .err) return null;
             if (!found.type.isInt()) {
-                const type_name = try typeNameIn(w.diags.arena, w.types.list.items, found.type, w.src);
+                const type_name = try typeNameIn(w.diags.arena, w.types.typeSlice(), found.type, w.src);
                 // A span is a count only in a unit: the fix names one, and keeps the span.
                 const fix = if (std.mem.eql(u8, type_name, "std::Duration"))
                     try w.diags.print("declare a count of it in a unit, as `const {s}_SECONDS: usize = usize({s} / 1s)`, and write `[{s}_SECONDS]`", .{ text, text, text })
@@ -861,19 +863,19 @@ fn Written(comptime Names: type) type {
                     ok = false;
                 } else if (!t.base().isUnion() and w.types.sliceIn(t) != null) {
                     ok = false;
-                    try report(w.diags, w.src, w.partStart(arg), "view-place", try w.diags.print("a type argument can't be a slice, `{s}`: a slice is a view of items another value holds, and a value of `{s}` may hold what it is given", .{ arg, name }), try w.diags.print("give the items' owner, `List<{s}>`, and `.clone()` of each slice", .{try typeNameIn(w.diags.arena, w.types.list.items, w.types.sliceItem(t.base()).?, w.src)}));
+                    try report(w.diags, w.src, w.partStart(arg), "view-place", try w.diags.print("a type argument can't be a slice, `{s}`: a slice is a view of items another value holds, and a value of `{s}` may hold what it is given", .{ arg, name }), try w.diags.print("give the items' owner, `List<{s}>`, and `.clone()` of each slice", .{try typeNameIn(w.diags.arena, w.types.typeSlice(), w.types.sliceItem(t.base()).?, w.src)}));
                 } else if (if (w.src.in_std) null else w.types.capabilityIn(t)) |cap| {
                     ok = false;
                     try report(w.diags, w.src, w.partStart(arg), "capability-place", try w.diags.print("a type argument can't be `{s}`: `{s}` is a capability, which only a parameter or a local holds", .{ arg, cap.typeName() }), try cap.passFix(w.diags));
                 } else if (w.types.ifaceIn(t)) |i| {
                     ok = false;
-                    const iface = spelledIn(w.src, w.types.list.items[i].src, w.types.list.items[i].name);
+                    const iface = spelledIn(w.src, w.types.typeAt(i).src, w.types.typeAt(i).name);
                     try report(w.diags, w.src, w.partStart(arg), "interface-place", try w.diags.print("a type argument can't be {f}: an interface value is a borrow of a value that implements `{s}`, which only a parameter holds", .{ diag.an(arg), iface }), try w.diags.print("give the type that implements `{s}`, or a type parameter {s}, as `W` in `{s}`", .{ iface, if (std.mem.eql(u8, iface, StdIface.format.name())) "of any type" else "constrained by it", try anyOf(w.diags, iface) }));
                 } else if (t.base().isUnion()) {
                     ok = false;
                     const b = t.base();
-                    const err = try typeNameIn(w.diags.arena, w.types.list.items, b.unionError(), w.src);
-                    try report(w.diags, w.src, w.partStart(arg), "result-place", try w.diags.print("a type argument can't be {f}: a value or an error is only the return type of a function or the type of a local", .{diag.an(arg)}), if (b.unionValue() == .void) try w.diags.print("give the error, `?{s}`", .{err}) else try w.diags.print("give the value's type, `{s}`, or the error's, `?{s}`", .{ try typeNameIn(w.diags.arena, w.types.list.items, b.unionValue(), w.src), err }));
+                    const err = try typeNameIn(w.diags.arena, w.types.typeSlice(), b.unionError(), w.src);
+                    try report(w.diags, w.src, w.partStart(arg), "result-place", try w.diags.print("a type argument can't be {f}: a value or an error is only the return type of a function or the type of a local", .{diag.an(arg)}), if (b.unionValue() == .void) try w.diags.print("give the error, `?{s}`", .{err}) else try w.diags.print("give the value's type, `{s}`, or the error's, `?{s}`", .{ try typeNameIn(w.diags.arena, w.types.typeSlice(), b.unionValue(), w.src), err }));
                 }
             }
             const t = try w.names.named(.{ .text = name, .start = w.partStart(name) }, .{ .types = types.items, .texts = texts.items }, &w.alias);
@@ -924,18 +926,18 @@ fn Written(comptime Names: type) type {
                     continue;
                 }
                 const at = w.partStart(arg);
-                const name = try typeNameIn(diags.arena, w.types.list.items, t, w.src);
+                const name = try typeNameIn(diags.arena, w.types.typeSlice(), t, w.src);
                 if (t.base().isUnion()) {
                     ok = false;
                     const v = t.base().unionValue();
-                    try report(diags, w.src, at, "result-place", try diags.print("a parameter can't be {f}: a value or an error is only the return type of a function or the type of a local", .{diag.an(name)}), if (v == .void) "test the result before the call, and pass nothing" else try diags.print("take {f}, and test the result before the call", .{diag.an(try typeNameIn(diags.arena, w.types.list.items, v, w.src))}));
+                    try report(diags, w.src, at, "result-place", try diags.print("a parameter can't be {f}: a value or an error is only the return type of a function or the type of a local", .{diag.an(name)}), if (v == .void) "test the result before the call, and pass nothing" else try diags.print("take {f}, and test the result before the call", .{diag.an(try typeNameIn(diags.arena, w.types.typeSlice(), v, w.src))}));
                 } else if (mode != .borrow and !w.src.in_std and w.types.capability(t) != null) {
                     // As a declaration's parameter (see `signature`).
                     ok = false;
                     const start = @intFromPtr(arg.ptr) - @intFromPtr(text.ptr) - 4;
                     try report(diags, w.src, w.partStart(written.items[written.items.len - 1]), "capability-mode", try capabilityMode(diags, "", mode == .mut), try diags.print("write `{s}{s}`", .{ text[0..start], text[start + 4 ..] }));
                 } else if (w.types.ifaceIn(t)) |i| {
-                    const iface = spelledIn(w.src, w.types.list.items[i].src, w.types.list.items[i].name);
+                    const iface = spelledIn(w.src, w.types.typeAt(i).src, w.types.typeAt(i).name);
                     if (t != Type.ofNamed(i)) {
                         ok = false;
                         try report(diags, w.src, at, "interface-place", try diags.print("a parameter can't be {f}: an interface is the whole of a parameter's type, a borrow of a value that implements `{s}`", .{ diag.an(name), iface }), try diags.print("take `{s}` itself, and pass the value it holds", .{iface}));
@@ -949,7 +951,7 @@ fn Written(comptime Names: type) type {
                     const start = @intFromPtr(arg.ptr) - @intFromPtr(text.ptr) - 4;
                     if (w.types.sliceItem(t)) |item| {
                         ok = false;
-                        try report(diags, w.src, at, "not-built", try diags.print("a function type that takes items with `own`, `own {s}`, is not built yet", .{name}), try diags.print("take a list with `own`: `own List<{s}>`", .{try typeNameIn(diags.arena, w.types.list.items, item, w.src)}));
+                        try report(diags, w.src, at, "not-built", try diags.print("a function type that takes items with `own`, `own {s}`, is not built yet", .{name}), try diags.print("take a list with `own`: `own List<{s}>`", .{try typeNameIn(diags.arena, w.types.typeSlice(), item, w.src)}));
                     } else if (w.types.primitive(t)) {
                         ok = false;
                         try Types.ownPlainAt(diags, w.src, at, try diags.print("`own` means nothing on {f}, which is copied without a word", .{diag.an(name)}), try diags.print("remove it: `{s}{s}`", .{ text[0..start], text[start + 4 ..] }));
@@ -1041,8 +1043,8 @@ fn Written(comptime Names: type) type {
                     try capabilityPlace(diags, w.src, w.types, at, r, cap, .ret);
                 } else if (w.types.ifaceIn(r)) |i| {
                     ok = false;
-                    const iface = spelledIn(w.src, w.types.list.items[i].src, w.types.list.items[i].name);
-                    try report(diags, w.src, at, "interface-place", try diags.print("a function can't return {f}: an interface value is a borrow of a value that implements `{s}`, which ends with the call it is passed to", .{ diag.an(try typeNameIn(diags.arena, w.types.list.items, r, w.src)), iface }), try diags.print("return the type that implements `{s}`", .{iface}));
+                    const iface = spelledIn(w.src, w.types.typeAt(i).src, w.types.typeAt(i).name);
+                    try report(diags, w.src, at, "interface-place", try diags.print("a function can't return {f}: an interface value is a borrow of a value that implements `{s}`, which ends with the call it is passed to", .{ diag.an(try typeNameIn(diags.arena, w.types.typeSlice(), r, w.src)), iface }), try diags.print("return the type that implements `{s}`", .{iface}));
                 } else if (w.types.sliceIn(r)) |of| {
                     // No function could be given for it: one that returns a slice names the
                     // parameter it lies in, and a function type names none.
@@ -1067,7 +1069,7 @@ fn Written(comptime Names: type) type {
         /// holds. Reports it.
         fn optionalResult(w: *W, text: []const u8, q: []const u8, t: Type) !Type {
             const diags = w.diags;
-            const types = w.types.list.items;
+            const types = w.types.typeSlice();
             const v = t.unionValue();
             const e_name = try typeNameIn(diags.arena, types, t.unionError(), w.src);
             const fix = if (v == .void)
@@ -1085,14 +1087,14 @@ fn Written(comptime Names: type) type {
             if (v == .err or e == .err) return .err;
             const diags = w.diags;
             const at = w.whole.start;
-            const v_name = try typeNameIn(diags.arena, w.types.list.items, v, w.src);
-            const e_name = try typeNameIn(diags.arena, w.types.list.items, e, w.src);
+            const v_name = try typeNameIn(diags.arena, w.types.typeSlice(), v, w.src);
+            const e_name = try typeNameIn(diags.arena, w.types.typeSlice(), e, w.src);
             if (!w.isError(e)) {
                 if (value_text.len == 0 and w.types.iface(e) == null) {
                     // Zig's `!u8`: no error type is inferred.
                     const fixed = try diags.print("{s}!E", .{e_name});
                     // A struct or an enum of the program may be the error, undeclared.
-                    const declare = if (e.namedIndex()) |i| (if (w.types.list.items[i].src.in_std) "" else try diags.print("; or, if `{s}` is the error, declare it one: `{s} {s} implements std::Error {{`", .{ e_name, if (w.types.list.items[i].isEnum()) "enum" else "struct", ownName(w.types.list.items[i]) })) else "";
+                    const declare = if (e.namedIndex()) |i| (if (w.types.typeAt(i).src.in_std) "" else try diags.print("; or, if `{s}` is the error, declare it one: `{s} {s} implements std::Error {{`", .{ e_name, if (w.types.typeAt(i).isEnum()) "enum" else "struct", ownName(w.types.typeAt(i).*) })) else "";
                     try report(diags, w.src, at, "error-order", try diags.print("`{s}` has no error type: the value comes before `!` and the error type after it, and no error type is inferred", .{text}), try diags.print("write `{s}`, with `E` the error type the function fails with{s}", .{ fixed, declare }));
                 } else if (w.isError(v)) {
                     const fixed = try resultSpelling(diags.arena, e, e_name, v_name);
@@ -1104,10 +1106,10 @@ fn Written(comptime Names: type) type {
                         try diags.print("`{s}` is an interface, not an error type, so it can't be on the right of `!`", .{e_name});
                     try report(diags, w.src, w.partStart(err_text), "error-type", message, "put the error type the function fails with after `!`, an enum or a struct that declares `implements std::Error`, as in `enum ParseError implements std::Error { … }`; in a generic function, a type parameter it constrains, as `E` with `<E: std::Error>`");
                 } else if (e.namedIndex()) |i| {
-                    const s = w.types.list.items[i];
-                    try report(diags, w.src, w.partStart(err_text), "error-type", try diags.print("`{s}` is not an error type, so it can't be on the right of `!`", .{try namedIn(diags.arena, w.types.list.items, s, w.src)}), try diags.print("declare it an error type, `{s} {s} implements std::Error {{`, or put an error type after `!`", .{ if (s.isEnum()) "enum" else "struct", ownName(s) }));
+                    const s = w.types.typeAt(i).*;
+                    try report(diags, w.src, w.partStart(err_text), "error-type", try diags.print("`{s}` is not an error type, so it can't be on the right of `!`", .{try namedIn(diags.arena, w.types.typeSlice(), s, w.src)}), try diags.print("declare it an error type, `{s} {s} implements std::Error {{`, or put an error type after `!`", .{ if (s.isEnum()) "enum" else "struct", ownName(s) }));
                 } else if (e.isOptional() and w.isError(e.base())) {
-                    const fixed = try resultSpelling(diags.arena, v, v_name, try typeNameIn(diags.arena, w.types.list.items, e.base(), w.src));
+                    const fixed = try resultSpelling(diags.arena, v, v_name, try typeNameIn(diags.arena, w.types.typeSlice(), e.base(), w.src));
                     try report(diags, w.src, w.partStart(err_text), "error-type", try diags.print("`{s}` is an optional, not an error type, so it can't be on the right of `!`: where there is an error, it is never null", .{e_name}), try diags.print("write `{s}`", .{fixed}));
                 } else {
                     try report(diags, w.src, w.partStart(err_text), "error-type", try diags.print("`{s}` is not an error type, so it can't be on the right of `!`", .{e_name}), "an error type is an enum or a struct that declares `implements std::Error`, as in `enum ParseError implements std::Error { … }`");
@@ -1131,7 +1133,7 @@ fn Written(comptime Names: type) type {
         /// holds already (design/c-abi.md, Being called from C).
         fn cNamed(w: *W, text: []const u8, rest: []const u8, t: Type, pointed: bool) !Type {
             const at = w.innerStart(rest) orelse w.partStart(rest);
-            if (!pointed) if (c_structs.unbuilt(w.types.list.items, t)) |why| {
+            if (!pointed) if (c_structs.unbuilt(w.types.typeSlice(), t)) |why| {
                 try report(w.diags, w.src, at, "not-built", try w.diags.print("{s} not built yet", .{why}), try w.diags.print("hold the pointer C hands over: `?Ptr<{s}>`, null where C gives none", .{rest}));
                 return .err;
             };
@@ -1145,7 +1147,7 @@ fn Written(comptime Names: type) type {
 
         fn isError(w: *W, t: Type) bool {
             const i = t.namedIndex() orelse return false;
-            return w.types.list.items[i].is_error;
+            return w.types.typeAt(i).is_error;
         }
 
         /// Whether `written`, a raw pointer to `to` in a package's source, is a pointer to a
@@ -1154,8 +1156,8 @@ fn Written(comptime Names: type) type {
         /// `bool`, a raw pointer, an `export struct` and what an `AnyPtr` points to; a type parameter stands
         /// for any of them (provisional, design/memory.md, Raw pointers).
         fn valueMeant(w: *W, q: []const u8, written: []const u8, to: Type) !bool {
-            if (w.src.in_std or cReads(w.types.list.items, to)) return false;
-            const shown = try typeNameIn(w.diags.arena, w.types.list.items, to, w.src);
+            if (w.src.in_std or cReads(w.types.typeSlice(), to)) return false;
+            const shown = try typeNameIn(w.diags.arena, w.types.typeSlice(), to, w.src);
             const at = w.innerStart(written) orelse w.partStart(written);
             if (w.at == .field) {
                 try report(w.diags, w.src, at, "pointer-type", try w.diags.print("a field doesn't hold a raw pointer to {f}: a raw pointer, `Ptr<T>`, is for C, which can't read {f}, and a field that holds its value elsewhere is marked `indirect`", .{ diag.an(shown), diag.an(shown) }), try w.diags.print("write `indirect {s}{s}` for the field's type", .{ q, shown }));
@@ -1345,7 +1347,7 @@ pub fn privateType(diags: *diag.List, types: []const TypeInfo, src: *const diag.
         // is what it gives.
         var list: std.ArrayList(u8) = .empty;
         var count: usize = 0;
-        for (types, 0..) |t, k| if (t.public and t.isDecl(@intCast(k)) and sameModule(t.src, s.src)) {
+        for (allInfos(types), 0..) |t, k| if (t.public and t.isDecl(@intCast(k)) and sameModule(t.src, s.src)) {
             try list.print(diags.arena, "{s}`{s}`", .{ if (count == 0) "" else ", ", spelledIn(src, t.src, t.name) });
             count += 1;
         };
@@ -1380,7 +1382,7 @@ pub fn otherModuleType(file: *const FileScope, map: *const std.StringHashMapUnma
         if (modules.stdOnly(m) or modules.ofFile(file.src) == m or !canImport(file.src, modules, m)) continue;
         const prefix = modules.prefixes[m];
         const i = map.get(if (prefix.len == 0) name else std.fmt.bufPrint(&buf, "{s}::{s}", .{ prefix, name }) catch continue) orelse continue;
-        if (!types[i].public or (types[i].in_test_file and !file.is_test_file)) continue;
+        if (!infoAt(types, i).public or (infoAt(types, i).in_test_file and !file.is_test_file)) continue;
         if (file.imported(m)) return m;
         if (found == null) found = m;
     }
@@ -1416,7 +1418,7 @@ pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, ar
     // This module's own types, each name once: a second type of one name has an error of
     // its own. Named only when no name is near: one close name is what the writer needs.
     var own: std.ArrayList([]const u8) = .empty;
-    for (types) |s| if (sameModule(src, s.src)) {
+    for (allInfos(types)) |s| if (sameModule(src, s.src)) {
         const short = lastName(s.name);
         near.add(short, short);
         if (s.iface == null and !isOneOf(short, own.items)) try own.append(diags.arena, short);
@@ -1537,14 +1539,14 @@ pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions)
             if (try moduleType(n.c.diags, n.c.file, name, true, &n.c.table.type_by_name, n.c.table.types())) |t| return t;
             if (n.c.table.findType(n.c.file, name.text)) |i| {
                 if (try useType(n.c, i, name) == .err) return .err;
-                if (args == null) if (n.c.table.types()[i].alias) |a| {
+                if (args == null) if (n.c.table.typeAt(i).alias) |a| {
                     alias.* = i;
                     if (n.c.table.resolving) |r| return r.resolveAlias(i, n.c.src, name);
                     return a.target;
                 };
                 return withArgs(n.c.diags, n.c.src, n.c.table.list, name, i, args, n.c.type_hint);
             }
-            try unknownType(n.c.diags, n.c.file, name, if (args) |a| a.texts.len else 0, n.c.table.types()[0..n.c.table.decls], &n.c.table.type_by_name, n.c.table.types());
+            try unknownType(n.c.diags, n.c.file, name, if (args) |a| a.texts.len else 0, n.c.table.allTypes()[0..n.c.table.decls], &n.c.table.type_by_name, n.c.table.types());
             return .err;
         }
 
@@ -1584,7 +1586,7 @@ pub fn primitiveNamed(c: *Checker, object: *const ast.Expr) error{OutOfMemory}!?
     if (Type.fromName(name)) |t| return t;
     if (c.findLocal(name) != null) return null;
     const i = c.table.findType(c.file, name) orelse return null;
-    if (c.table.types()[i].alias == null) return null;
+    if (c.table.typeAt(i).alias == null) return null;
     const t = try resolveType(c, .{ .text = name, .start = object.start });
     return if (t.isNumber() or t.isLanes() or t == .bool or t == .err) t else null;
 }
@@ -1613,7 +1615,7 @@ pub fn localType(c: *Checker, t: Type, l: Checker.LocalDecl) !TypeText {
 pub fn signatureType(c: *Checker, t: Type, sig: Signature) !TypeText {
     var text = try typeAt(c, t, c.src, null);
     if (!c.table.list.type_spellings.any()) return text;
-    const info = c.table.types()[t.namedIndex() orelse return text];
+    const info = c.table.typeAt(t.namedIndex() orelse return text).*;
     const f = info.func orelse return text;
     const ret = spelling(c, sig.src, sig.ret_at);
     const has_alias = for (sig.params) |p| {
@@ -1638,11 +1640,11 @@ pub fn valueSpelling(c: *Checker, v: *const C.Expr) ?AliasSpelling {
             return aliasSpelling(c, c.src, if (v.type == l.type) l.start else null);
         },
         .call => |call| if (call.through == null) {
-            const sig = c.table.sigs[call.func];
+            const sig = c.table.sigAt(call.func).*;
             return aliasSpelling(c, sig.src, sig.ret_at);
         },
         .field => |f| if (f.object.type.base().namedIndex()) |i| {
-            const info = c.table.types()[i];
+            const info = c.table.typeAt(i).*;
             const record = if (f.arm) |arm| info.variantRecord(arm.index) else info.record();
             return aliasSpelling(c, info.src, record.fields[f.index].start);
         },
@@ -1668,7 +1670,7 @@ pub fn noteTypeQualifier(c: *Checker, v: *C.Expr, e: *const ast.Expr) !void {
         else => return,
     };
     const alias = (aliasSpelling(c, c.src, start) orelse return).declaration orelse return;
-    if (c.table.types()[alias].alias.?.target == v.type) try c.expr_aliases.put(c.scratchAlloc(), v, alias);
+    if (c.table.typeAt(alias).alias.?.target == v.type) try c.expr_aliases.put(c.scratchAlloc(), v, alias);
 }
 
 /// A checked scalar or lane operator, with its operands' common alias if it preserves
@@ -1697,11 +1699,11 @@ fn valueAlias(c: *Checker, v: *const C.Expr, ty: Type) ?u32 {
     if (v.type != ty) return null;
     if (c.expr_aliases.get(v)) |alias| return alias;
     const alias = (valueSpelling(c, v) orelse return null).declaration orelse return null;
-    return if (c.table.types()[alias].alias.?.target == ty) alias else null;
+    return if (c.table.typeAt(alias).alias.?.target == ty) alias else null;
 }
 
 pub fn valueType(c: *Checker, v: *const C.Expr) !TypeText {
-    if (v.kind == .func) return signatureType(c, v.type, c.table.sigs[v.kind.func.func]);
+    if (v.kind == .func) return signatureType(c, v.type, c.table.sigAt(v.kind.func.func).*);
     return .{ .resolved = try c.tn(v.type), .written = if (valueSpelling(c, v)) |w| w.text else null };
 }
 
@@ -1710,7 +1712,7 @@ pub fn placeType(c: *Checker, local: u32, steps: []const C.Step, t: Type) !TypeT
     if (steps.len == 0) return localType(c, t, c.locals.items[local]);
     const last = steps[steps.len - 1];
     if (last == .field or last == .variant_field) if (c.unnarrowed(steps, local, steps.len - 1).base().namedIndex()) |i| {
-        const info = c.table.types()[i];
+        const info = c.table.typeAt(i).*;
         const f = if (last == .field) info.fields[last.field] else info.variantRecord(last.variant_field.arm.index).fields[last.variant_field.index];
         return typeAt(c, t, info.src, f.start);
     };
@@ -1721,7 +1723,7 @@ fn partSpelling(c: *Checker, root: Type, path: []const C.Part) ?AliasSpelling {
     var parent = root;
     var site: ?TypeSite = null;
     for (path) |p| {
-        const info = c.table.types()[parent.base().namedIndex() orelse break];
+        const info = c.table.typeAt(parent.base().namedIndex() orelse break).*;
         const r = if (p.variant) |k| info.variantRecord(k) else info.record();
         const f = r.fields[p.field];
         site = .{ .src = info.src, .start = f.start };
@@ -1749,7 +1751,7 @@ pub fn viewType(c: *const Checker, t: Type) bool {
 /// Whether `t` is a type parameter.
 pub fn isParam(c: *Checker, t: Type) bool {
     const i = t.namedIndex() orelse return false;
-    return c.table.types()[i].param;
+    return c.table.typeAt(i).param;
 }
 
 /// The type parameters this function body or field default may name.
@@ -1771,7 +1773,7 @@ pub fn typeNamed(c: *Checker, e: *const ast.Expr) !?Type {
 /// body can't see it.
 fn useType(c: *Checker, i: u32, name: ast.Name) !Type {
     try c.types.append(c.arena, i);
-    const s = c.table.types()[i];
+    const s = c.table.typeAt(i).*;
     if (s.in_test_file and !c.file.is_test_file) {
         try testOnlyType(c.diags, c.src, name, s);
         return .err;

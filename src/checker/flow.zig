@@ -780,7 +780,7 @@ pub fn cPlaces(c: *Checker, t: Type, names: []const []const u8) ![]const []const
             at = c.table.list.indexed(at.base()) orelse .err;
             continue;
         }
-        const info = if (at.base().namedIndex()) |s| c.table.types()[s] else {
+        const info = if (at.base().namedIndex()) |s| c.table.typeAt(s).* else {
             try out.append(c.arena, name);
             at = .err;
             continue;
@@ -1499,7 +1499,7 @@ pub fn narrowCall(c: *Checker, e: *const ast.Expr, receiver: *C.Expr, kind: Narr
     }
     const owner = c.table.stdType(if (kind == .cpu) "std::Io" else "std::Cpu").?;
     const i = c.table.findAttached(owner, name).?;
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     try c.calls.append(c.arena, i);
     const checked = try c.checkArgsOf(&sig, .{ .func = i }, e, receiver, null, call.args, &.{}) orelse return null;
     if (kind == .cpu) try c.noteComputeUse(call.object);

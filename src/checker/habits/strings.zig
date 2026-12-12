@@ -626,8 +626,8 @@ fn asciiOf(c: *Checker, e: *const ast.Expr, t: Type) habits.Error!bool {
         try asciiFix(c, e, call.name.start, try c.print("`{s}` has no function `{s}`: {s}", .{ x, name, asciiWhat(ours) }), ours, &.{x});
         return true;
     }
-    var edit: Checker.Edit = .of(e, try c.print("{s}({s})", .{ try c.named(c.table.sigs[i]), x }));
-    edit.import = c.table.sigs[i].src.module;
+    var edit: Checker.Edit = .of(e, try c.print("{s}({s})", .{ try c.named(c.table.sigAt(i).*), x }));
+    edit.import = c.table.sigAt(i).src.module;
     try noFunctions(c, call, x, t, try c.fixOf(edit));
     return true;
 }
@@ -657,9 +657,9 @@ pub fn copiedBytes(c: *Checker, e: *const ast.Expr, list: *const C.Expr) habits.
     // and `x` checked.
     const x: *const ast.Expr, const operand: *const C.Expr = switch (list.kind) {
         .clone => |k| .{ call.object, k.operand },
-        .call => |k| if (k.through != null) return else if (std.mem.eql(u8, call.name.text, "clone") and call.args.len == 0 and c.table.sigs[k.func].src.in_std)
+        .call => |k| if (k.through != null) return else if (std.mem.eql(u8, call.name.text, "clone") and call.args.len == 0 and c.table.sigAt(k.func).src.in_std)
             .{ call.object, k.args[0] }
-        else if (call.args.len == 1 and isListFrom(c.table.types(), c.table.sigs[k.func]))
+        else if (call.args.len == 1 and isListFrom(c.table.types(), c.table.sigAt(k.func).*))
             .{ call.args[0], k.args[0] }
         else
             return,
@@ -697,7 +697,7 @@ pub fn textBuilders(c: *Checker, body: []const ast.Stmt, errors: usize) habits.E
         if (!l.mutable or l.anon.capture or l.in_unreachable_code or c.table.list.itemsOf(l.type) != .u8 or bound.value.kind != .call) continue;
         const call = bound.value.kind.call;
         if (call.through != null) continue;
-        const sig = c.table.sigs[call.func];
+        const sig = c.table.sigAt(call.func).*;
         const calls = @import("../calls.zig");
         if (!calls.isListFunction(c.table.types(), sig, "new")) {
             if (!calls.isListFrom(c.table.types(), sig) or call.args.len != 1) continue;

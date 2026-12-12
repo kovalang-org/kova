@@ -1,6 +1,7 @@
 //! Operators and conversions: number and string conversions, operands, logic, binary operators,
 //! time arithmetic.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const declared = @import("declared_operators.zig");
 const binaryRangeBound = @import("../format.zig").binaryRangeBound;
@@ -355,7 +356,7 @@ fn mathOnType(c: *Checker, e: *const ast.Expr, t: Type, types: []const Type) !bo
     const name = call.name.text;
     const f = math_habits.mathName(name) orelse return false;
     const i = c.moduleFn(c.file.modules.find("std::math") orelse return false, f) orelse return false;
-    if (c.table.sigs[i].params.len != call.args.len and !(std.mem.eql(u8, f, "log") and call.args.len == 2)) return false;
+    if (c.table.sigAt(i).params.len != call.args.len and !(std.mem.eql(u8, f, "log") and call.args.len == 2)) return false;
     const xs = try c.arena.alloc(math_habits.Arg, call.args.len);
     for (call.args, types, xs) |a, at, *x| x.* = .{ .e = a, .t = if (needsContext(a)) null else at };
     const fixed = try math_habits.callFix(c, e, f, xs);
@@ -1022,7 +1023,7 @@ fn parsed(c: *Checker, e: *const ast.Expr, ty_name: []const u8, given: []const u
 /// null for any other type, or a struct with no such field.
 fn intField(c: *Checker, t: Type) ?[]const u8 {
     const s = t.namedIndex() orelse return null;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (info.src.in_std or info.variants != null or info.iface != null or info.param or info.pointer or info.func != null or info.array != null) return null;
     for (info.fields) |f| if (f.type.isInt()) return f.name;
     return null;
@@ -1034,10 +1035,10 @@ fn intField(c: *Checker, t: Type) ?[]const u8 {
 pub fn compilerHashes(c: *Checker, t: Type) bool {
     if (t.isNumber() or t == .bool or t == .string or c.table.list.arrayOf(t) != null) return true;
     const s = t.namedIndex() orelse return false;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (info.param) return c.table.findAttached(s, "hash") == null;
     if (info.iface != null) return false;
-    const d = c.table.types()[info.decl(s)];
+    const d = c.table.typeAt(info.decl(s)).*;
     return d.std_ifaces.contains(.hash) and !d.own_hash;
 }
 
@@ -1056,9 +1057,9 @@ pub fn hashCall(c: *Checker, e: *const ast.Expr, receiver: *C.Expr) !?Method {
         try c.report(call.name.start, "no-function", try c.print("`{s}` is {f}, which has no `.hash()`: a float isn't equal to itself when it is NaN, so it can't find itself as a key", .{ x, diag.an(try c.tn(t)) }), "hash an integer that counts what the float measures, as `u64(x * 1000.0)` for thousandths");
         return null;
     }
-    if (param and !c.table.types()[t.namedIndex().?].param) if (c.table.list.unhashed(t)) |b| {
+    if (param and !c.table.typeAt(t.namedIndex().?).param) if (c.table.list.unhashed(t)) |b| {
         // In a generic body, the fix is the constraint, as `T` in `Pair<T, u8>` needs.
-        if (b.namedIndex() != null and c.table.types()[b.namedIndex().?].param) {
+        if (b.namedIndex() != null and c.table.typeAt(b.namedIndex().?).param) {
             const p = try c.tn(b);
             const holds = if (c.table.list.whyLacks(t.base(), .hash)) |u|
                 try c.print("and {s}", .{try conditionWhy(c.diags, c.table.list, u, c.src)})
@@ -1094,10 +1095,10 @@ pub fn hashCall(c: *Checker, e: *const ast.Expr, receiver: *C.Expr) !?Method {
 /// the function.
 pub fn ifaceFunction(c: *Checker, t: Type, name: []const u8) bool {
     const s = t.namedIndex() orelse return false;
-    if (c.table.types()[s].iface != null) return true;
+    if (c.table.typeAt(s).iface != null) return true;
     const f = c.table.findAttached(s, name) orelse return false;
-    if (c.table.sigs[f].kind == .constraint) return true;
-    const by = c.table.sigs[f].fixed_by orelse return false;
+    if (c.table.sigAt(f).kind == .constraint) return true;
+    const by = c.table.sigAt(f).fixed_by orelse return false;
     return !std.mem.startsWith(u8, by, "std::");
 }
 
@@ -1378,8 +1379,8 @@ pub fn conversionTo(c: *Checker, call: *const ast.Expr, callee: ast.Name, args: 
         try c.optionalUse(arg, operand.type, "it can't be converted", .{ try c.print("write `{s}(", .{callee.text}), ")`" }, false);
         return c.err_expr;
     }
-    if (operand.type.namedIndex()) |s| if (c.table.types()[s].isEnum()) {
-        const info = c.table.types()[s];
+    if (operand.type.namedIndex()) |s| if (c.table.typeAt(s).isEnum()) {
+        const info = c.table.typeAt(s).*;
         try c.report(arg.start, "operand-type", try c.print("there is no conversion from `{s}`, an enum, to a number", .{try c.named(info)}), try c.print("write a `match` with an assignment or `return` on the line inside each arm, or a function on `{s}` that returns the number, as in `fn ({s}: {s}).code() {s}`", .{ try c.named(info), valueName("_", try c.named(info)), try c.named(info), callee.text }));
         return c.err_expr;
     };
@@ -1466,7 +1467,7 @@ pub fn arrayConversion(c: *Checker, callee: ast.Name, args: []*ast.Expr) !*C.Exp
 /// `std`'s or of a dependency, which a fix never asks to edit.
 fn editable(c: *Checker, s: u32) bool {
     const types = c.table.types();
-    const src = types[types[s].decl(s)].src;
+    const src = infoAt(types, infoAt(types, s).decl(s)).src;
     return @import("tables.zig").editableSource(src);
 }
 
@@ -1476,7 +1477,7 @@ fn editable(c: *Checker, s: u32) bool {
 /// sees, else a function of `s` that takes nothing more and gives one; then, of a type
 /// the program can change, what to declare on it, and of another, what it offers.
 pub fn structFix(c: *Checker, op: ast.BinOp, e: *const ast.Expr, s: u32, declaration: ?[]const u8) ![]const u8 {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     const x = try c.text(e);
     const compare = op.isComparison();
     const verb = if (compare) "compare" else "compute with";
@@ -1489,7 +1490,7 @@ pub fn structFix(c: *Checker, op: ast.BinOp, e: *const ast.Expr, s: u32, declara
         if (c.seesField(s, @intCast(k)) and Works.on(c.table.list, compare, f.type)) break f.name;
     } else null;
     const owners = try c.ownersOf(s, false);
-    const function = if (field != null) null else for (c.table.sigs, 0..) |sig, i| {
+    const function = if (field != null) null else for (c.table.allSigs(), 0..) |sig, i| {
         // Not one an interface fixes, as `hash`: what it gives is no measure of the value.
         // Not one that changes or takes the value, which `x.f()` doesn't call or uses up.
         if (!owners.has(sig.owner) or !sig.on_value or sig.params.len != 1 or sig.params[0].mut or sig.params[0].own or sig.fixed_by != null or !c.reaches(@intCast(i))) continue;
@@ -1575,7 +1576,7 @@ fn operandOk(c: *Checker, op: ast.BinOp, side: enum { left, right }, e: *const a
             .hash, .format, .any_thread, .clone => unreachable,
         } else p;
         if (blocker) |b| {
-            const param = c.table.types()[b.namedIndex().?].name;
+            const param = c.table.typeAt(b.namedIndex().?).name;
             // Of `==`, the field that needs the constraint, as `first` of `Pair<T, T>`.
             const lack: ?Types.Unmet = if (granted == .eq and t.base() != b) c.table.list.whyLacks(t.base(), .eq) else null;
             const holds = if (t.base() == b)
@@ -1601,7 +1602,7 @@ fn operandOk(c: *Checker, op: ast.BinOp, side: enum { left, right }, e: *const a
         // A function of it that takes nothing more and gives what the operator works on.
         const usable = for (it.slots) |slot| {
             if (slot.format) continue;
-            const sig = c.table.sigs[slot.sig];
+            const sig = c.table.sigAt(slot.sig).*;
             const r = sig.ret orelse continue;
             if (sig.params.len != 1 or r == .err or r.isUnion()) continue;
             const works = switch (op) {
@@ -1670,7 +1671,7 @@ fn operandOk(c: *Checker, op: ast.BinOp, side: enum { left, right }, e: *const a
                     const other_type = if (other) |v| v.type else null;
                     if (try (if (side == .left) missingArithmetic(c, kind, e, other_e, t, other_type) else missingArithmetic(c, kind, other_e, e, other_type, t))) return false;
                 }
-                const info = c.table.types()[s];
+                const info = c.table.typeAt(s).*;
                 if (info.isEnum()) {
                     if (op.isComparison()) {
                         const fix = try c.print("compare with `==` or `!=`, or write a `match` on `{s}`", .{try c.text(e)});
@@ -2229,7 +2230,7 @@ fn minusOneTest(c: *Checker, t_: ?containers.SearchTest, v: *C.Expr) !bool {
 fn indexTest(c: *Checker, t_: ?containers.SearchTest, v: *C.Expr) !bool {
     const t = t_ orelse return false;
     if (v.kind != .call or v.kind.call.through != null) return false;
-    const sig = c.table.sigs[v.kind.call.func];
+    const sig = c.table.sigAt(v.kind.call.func).*;
     if (try @import("habits.zig").utf8.indexTest(c, t, sig)) return true;
     if (t.call.kind != .method_call) return false;
     if (!sig.src.in_std or !isOneOf(sig.name, &.{ "String.index_of", "String.last_index_of", "[]T.index_of" })) return false;
@@ -2360,7 +2361,7 @@ fn selfCompare(c: *Checker, op: ast.BinOp, op_start: u32, l: *const ast.Expr, r:
     const right = paramIn(c, r) orelse return false;
     const a = sig.params[0].name;
     const b = sig.params[1].name;
-    const info = c.table.types()[t.namedIndex().?];
+    const info = c.table.typeAt(t.namedIndex().?).*;
     const fix = if (!info.isEnum() and info.fields.len > 0) fix: {
         // A field the operator works on; of a generic type, one of a type parameter
         // needs its constraint first.
@@ -2378,9 +2379,9 @@ fn selfCompare(c: *Checker, op: ast.BinOp, op_start: u32, l: *const ast.Expr, r:
         const iface = if (ordering) "std::Order" else "std::Equality";
         const blocker = if (ordering) f.type else ts.unequal(f.type).?;
         const bi = blocker.namedIndex() orelse break :fix compare;
-        if (c.table.types()[bi].param) {
-            const d = c.table.types()[info.decl(t.namedIndex().?)];
-            const param = c.table.types()[bi].name;
+        if (c.table.typeAt(bi).param) {
+            const d = c.table.typeAt(info.decl(t.namedIndex().?)).*;
+            const param = c.table.typeAt(bi).name;
             var params: std.ArrayList(u8) = .empty;
             for (d.args, 0..) |x, k| {
                 const name = try c.tn(x);
@@ -2388,7 +2389,7 @@ fn selfCompare(c: *Checker, op: ast.BinOp, op_start: u32, l: *const ast.Expr, r:
             }
             break :fix try c.print("{s}, with `{s}` constrained by `{s}` on `{s}`'s line, as `{s}<{s}>`", .{ compare, param, iface, try c.named(d), try c.named(d), params.items });
         }
-        break :fix try c.print("{s}, once `{s}` has `{s}`: {s}", .{ compare, try c.named(c.table.types()[bi]), op.symbol(), if (ordering) try orderFix(c.diags, c.table.list, bi, c.src) else try equalityFix(c.diags, c.table.types(), blocker, c.src) });
+        break :fix try c.print("{s}, once `{s}` has `{s}`: {s}", .{ compare, try c.named(c.table.typeAt(bi).*), op.symbol(), if (ordering) try orderFix(c.diags, c.table.list, bi, c.src) else try equalityFix(c.diags, c.table.types(), blocker, c.src) });
     } else try c.print("compare what decides, as a `match` on `{s}` that gives a number for each variant", .{a});
     try c.report(op_start, "recursive-operator", try c.print("`{s}` on {s} and {s} applies `{s}` to its own parameters, so it can recurse without progress", .{ op.symbol(), try paramText(c, l, left), try paramText(c, r, right), try c.named(sig) }), fix);
     return true;
@@ -2429,7 +2430,7 @@ pub fn recursiveFormat(c: *Checker, e: *const ast.Expr, at: u32, how: enum { int
     const self = sig.params[0];
     if (!std.mem.eql(u8, named, self.name)) return false;
     const out = sig.params[1].name;
-    const info = c.table.types()[self.type.namedIndex() orelse return false];
+    const info = c.table.typeAt(self.type.namedIndex() orelse return false).*;
     const fix = if (info.isEnum() and info.variants.?.len > 0)
         try c.print("write what each variant is: a `match` on `{s}` whose arms write text, as `{s}->append(\"{s}\")`", .{ self.name, out, info.variants.?[0].name.text })
     else if (info.fields.len == 0 or info.isEnum())

@@ -1,6 +1,7 @@
 //! Typed cleanup recipes. Keys index the plan only. A work frame holds the
 //! address of a named step, so neither caller nor runner depends on other
 //! types in the image. Partial drops select intact subtrees in parts.zig.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const G = @import("graph.zig");
 const D = @import("descriptor.zig");
@@ -158,7 +159,7 @@ pub const Book = struct {
             if (V.layout(types, list.item) == null) return .gap;
             return .{ .list = .{ .list = list, .child = try b.intern(a, types, list.item, planner) } };
         }
-        const decl = types[ty.source.namedIndex().?];
+        const decl = declAt(types, ty.source.namedIndex().?).*;
         if (decl.array != null) return .gap;
         if (decl.drop_storage == .table_entries) {
             const list_index = V.namedField(types, ty, "list").?;
@@ -191,7 +192,7 @@ pub const Book = struct {
             const entry_handle = V.field(types, list.item, V.namedField(types, list.item, "handle").?);
             const handle: F.ValueTypeId = .{ .source = entry_handle.source };
             const value = V.field(types, list.item, V.namedField(types, list.item, "value").?);
-            const generation = V.field(types, handle, types[handle.source.namedIndex().?].null_field.?);
+            const generation = V.field(types, handle, declAt(types, handle.source.namedIndex().?).null_field.?);
             // The checked std slot recipe consumes live values rather than
             // whole slots. Keep their drops on the work stack even when a
             // slot's value contains another handle map.

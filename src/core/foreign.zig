@@ -1,6 +1,7 @@
 //! C prototypes as core lanes, from declarations: scalars as their lanes,
 //! records by value as the address of a home with their leaves (`abi.Value`),
 //! which the target's convention places at selection (`abi.zig`).
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const abi = @import("abi.zig");
 const H = @import("../c_header.zig");
@@ -193,7 +194,7 @@ const Leaves = struct {
             else => {},
         }
         if (t.isOptional()) return false;
-        const d = types[t.namedIndex() orelse return false];
+        const d = declAt(types, t.namedIndex() orelse return false).*;
         if (d.c_record) |record| {
             for (record.members) |member| {
                 const at = offset + member.offset;

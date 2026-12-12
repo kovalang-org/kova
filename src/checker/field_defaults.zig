@@ -33,7 +33,7 @@ fn inDeclaration(table: *const Table, warnings: *diag.List, d: *const Default) !
 }
 
 pub fn checkDeclarations(table: *const Table) !void {
-    for (0..table.decls) |i| for (table.types()[i].fields) |field| {
+    for (0..table.decls) |i| for (table.typeAt(i).fields) |field| {
         if (field.default) |d| try checkDeclaration(table, field, d);
     };
 }
@@ -58,14 +58,14 @@ fn checkDeclaration(table: *const Table, field: Field, d: *Default) error{OutOfM
         if (!try checkMembers(&c, d, d.value.?, p, from, to, 0)) d.value = c.err_expr;
     };
     for (c.types.items) |k| table.type_used[k] = true;
-    for (c.consts.items) |k| table.consts.list[k].used = true;
+    for (c.consts.items) |k| table.consts.at(k).used = true;
 }
 
 /// Split on a parameter only when folding actually needs it. This checks
 /// combinations when an expression uses several parameters, but does not
 /// enumerate irrelevant ones (e.g. the `T` of `?T = null`).
 fn checkMembers(c: *Checker, d: *const Default, v: *const C.Expr, p: Type, from: []Type, to: []Type, depth: usize) error{OutOfMemory}!bool {
-    const param = c.table.types()[p.namedIndex().?];
+    const param = c.table.typeAt(p.namedIndex().?).*;
     if (param.constraint_error) return false;
     if (param.numeric.count() == 0) {
         try c.report(d.expr.start, "constant-value", try c.print("a field's default cannot evaluate an operation that depends on `{s}`: its possible types cannot be enumerated", .{param.name}), "use a constant whose value does not depend on that parameter, or remove the default and give the field in the literal");
@@ -109,8 +109,8 @@ fn specialized(table: *const Table, owner: Type, d: *Default) !*C.Expr {
     const key: Key = .{ .owner = owner, .default = d };
     const values = &table.list.defaults.values;
     if (values.get(key)) |found| return found;
-    const info = table.types()[owner.namedIndex().?];
-    const params = table.types()[info.generic.?].args;
+    const info = table.typeAt(owner.namedIndex().?).*;
+    const params = table.typeAt(info.generic.?).args;
     var warnings: diag.List = .{ .arena = table.list.arena };
     var c = try inDeclaration(table, &warnings, d);
     // The declaration already checked this numeric assignment. Here we only
@@ -129,8 +129,8 @@ pub fn use(c: *Checker, owner: Type, field: Field, index: usize, at: u32, slot: 
             return;
         }
         const i = owner.namedIndex().?;
-        const decl = c.table.types()[i].decl(i);
-        try checkDeclaration(c.table, c.table.types()[decl].fields[index], d);
+        const decl = c.table.typeAt(i).decl(i);
+        try checkDeclaration(c.table, c.table.typeAt(decl).fields[index], d);
     }
     const v = d.value.?;
     if (v.type == .err or !d.specialize) {

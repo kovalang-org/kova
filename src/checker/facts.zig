@@ -481,8 +481,8 @@ const Builder = struct {
                     else => mode,
                 };
             },
-            .call => |c| if (c.through == null and c.func < b.c.table.sigs.len) blk: {
-                const sig = b.c.table.sigs[c.func];
+            .call => |c| if (c.through == null and c.func < b.c.table.sigCount()) blk: {
+                const sig = b.c.table.sigAt(c.func).*;
                 break :blk resultType(sig).mode;
             } else .value,
             .ref => .write_place,
@@ -984,7 +984,7 @@ const Builder = struct {
         var indirect = false;
         for (fields) |p| {
             while (t.isOptional() or t.isUnion()) t = if (t.isOptional()) t.item() else t.unionValue();
-            const ty = b.c.table.types()[t.namedIndex() orelse return false];
+            const ty = b.c.table.typeAt(t.namedIndex() orelse return false).*;
             const members = if (p.variant) |arm| ty.variantRecord(arm).fields else ty.fields;
             t = members[p.field].type;
             indirect = members[p.field].indirect;
@@ -1051,7 +1051,7 @@ const Builder = struct {
         const before_operands = b.tail;
         const result_id = if (b.occurrences.items[@backingInt(b.current)].meta.role == .expression) b.current else null;
         const id = try b.open(.call, if (c.facts_result) |t| .{ .source = t } else null);
-        const sig = if (c.through == null and c.func < b.c.table.sigs.len) &b.c.table.sigs[c.func] else null;
+        const sig = if (c.through == null and c.func < b.c.table.sigCount()) b.c.table.sigAt(c.func) else null;
         const indirect = if (c.through) |callee| b.c.table.list.funcOf(callee.type) else null;
         var buffers: std.ArrayList(F.Action) = .empty;
         defer buffers.deinit(b.scratch);
@@ -1189,7 +1189,7 @@ const Builder = struct {
         try w.of(loop.call);
         const scope = try b.open(.block, null);
         const before = b.tail;
-        const sig = if (loop.call.through == null and loop.call.func < b.c.table.sigs.len) &b.c.table.sigs[loop.call.func] else null;
+        const sig = if (loop.call.through == null and loop.call.func < b.c.table.sigCount()) b.c.table.sigAt(loop.call.func) else null;
         const mode: Mode = if (sig) |s| resultType(s.*).mode else .value;
         try b.iterator_passes.append(b.rowAlloc(), .{
             .site = id,
@@ -1759,7 +1759,7 @@ const Builder = struct {
         b.tail = record;
         try w.of(spawn.slots);
         b.tail = before;
-        const sig = if (spawn.call.through == null and spawn.call.func < b.c.table.sigs.len) &b.c.table.sigs[spawn.call.func] else null;
+        const sig = if (spawn.call.through == null and spawn.call.func < b.c.table.sigCount()) b.c.table.sigAt(spawn.call.func) else null;
         const indirect = if (spawn.call.through) |callee| b.c.table.list.funcOf(callee.type) else null;
         var operand = @backingInt(call_site) + 1;
         const start = b.captures.items.len;
@@ -2066,7 +2066,7 @@ test "a comparison drops converted bytes before either arm" {
     );
     src.in_std = true;
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.functions) |f| {
+    const body = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "compare")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     const condition = for (body.template.occurrences, 0..) |row, idx| {
@@ -2076,11 +2076,11 @@ test "a comparison drops converted bytes before either arm" {
     const owner: F.OccId = @fromBackingInt(@backingInt(condition) + 1);
     _ = body.temporaryHome(owner) orelse return error.TestExpectedEqual;
     var actions = body.actionsAt(.{ .site = condition, .role = .expression_end }) orelse return error.TestExpectedEqual;
-    const drop = (actions.next(m.types) orelse return error.TestExpectedEqual)[1];
+    const drop = (actions.next(m.typeDecls()) orelse return error.TestExpectedEqual)[1];
     try std.testing.expectEqual(.drop, drop.kind);
     try std.testing.expectEqual(owner, drop.target.temporary);
-    try std.testing.expectEqual(.clear_live, actions.next(m.types).?[1].kind);
-    try std.testing.expect(actions.next(m.types) == null);
+    try std.testing.expectEqual(.clear_live, actions.next(m.typeDecls()).?[1].kind);
+    try std.testing.expect(actions.next(m.typeDecls()) == null);
 }
 
 test "a borrowed last call operand is dropped at expression end" {
@@ -2098,15 +2098,15 @@ test "a borrowed last call operand is dropped at expression end" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = m.functions[m.main.?].body.facts.?.*;
+    const body = m.functionAt(m.main.?).body.facts.?.*;
     const call_site: F.OccId = @fromBackingInt(2);
     const operand = body.boundaryAt(call_site, 0).?.input;
     var actions = body.actionsAt(.{ .site = @fromBackingInt(1), .role = .expression_end }) orelse return error.TestExpectedEqual;
-    const action = (actions.next(m.types) orelse return error.TestExpectedEqual)[1];
+    const action = (actions.next(m.typeDecls()) orelse return error.TestExpectedEqual)[1];
     try std.testing.expectEqual(.drop, action.kind);
     try std.testing.expectEqual(operand, action.target.temporary);
-    try std.testing.expectEqual(.clear_live, actions.next(m.types).?[1].kind);
-    try std.testing.expect(actions.next(m.types) == null);
+    try std.testing.expectEqual(.clear_live, actions.next(m.typeDecls()).?[1].kind);
+    try std.testing.expect(actions.next(m.typeDecls()) == null);
 }
 
 test "reading a field of an owned temporary drops the temporary" {
@@ -2126,7 +2126,7 @@ test "reading a field of an owned temporary drops the temporary" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.functions) |f| {
+    const body = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "read")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     // root, return statement, field, its object.
@@ -2161,13 +2161,13 @@ test "a failed call drops its borrowed last operand" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    for (m.functions) |f| if (std.mem.eql(u8, f.name, "attempt")) {
+    for (m.allFunctions()) |f| if (std.mem.eql(u8, f.name, "attempt")) {
         const body = f.body.facts.?.*;
         const call_site: F.OccId = @fromBackingInt(4);
         const operand = body.boundaryAt(call_site, 0).?.input;
         const failed: F.Point = .{ .site = @fromBackingInt(2), .role = .failed_try };
         var actions = body.actionsAt(failed) orelse return error.TestExpectedEqual;
-        const step = (actions.next(m.types) orelse return error.TestExpectedEqual)[1];
+        const step = (actions.next(m.typeDecls()) orelse return error.TestExpectedEqual)[1];
         try std.testing.expectEqual(.drop, step.kind);
         try std.testing.expectEqual(operand, step.target.temporary);
         return;
@@ -2194,7 +2194,7 @@ test "a take from an owned temporary drops the rest at statement end" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = m.functions[m.main.?].body.facts.?.*;
+    const body = m.functionAt(m.main.?).body.facts.?.*;
     const call_site: F.OccId = @fromBackingInt(2);
     const operand = body.boundaryAt(call_site, 0).?.input;
     const object: F.OccId = @fromBackingInt(@backingInt(operand) + 1);
@@ -2204,14 +2204,14 @@ test "a take from an owned temporary drops the rest at statement end" {
     try std.testing.expectEqual(root, parts.root);
     try std.testing.expect(C.Part.eqlPath(&.{.{ .field = 0 }}, parts.paths[0]));
     var take = body.actionsAt(.{ .site = operand, .role = .take }) orelse return error.TestExpectedEqual;
-    const clear = take.next(m.types).?[1];
+    const clear = take.next(m.typeDecls()).?[1];
     try std.testing.expectEqual(.clear_live, clear.kind);
     try std.testing.expectEqual(F.PartId{ .root = root, .ordinal = 0 }, clear.target.part);
     var end = body.actionsAt(.{ .site = @fromBackingInt(1), .role = .expression_end }) orelse return error.TestExpectedEqual;
-    const result_drop = end.next(m.types).?[1];
+    const result_drop = end.next(m.typeDecls()).?[1];
     try std.testing.expectEqual(.drop, result_drop.kind);
     try std.testing.expectEqual(call_site, result_drop.target.temporary);
-    const remainder = end.next(m.types).?[1];
+    const remainder = end.next(m.typeDecls()).?[1];
     try std.testing.expectEqual(.drop, remainder.kind);
     try std.testing.expectEqual(object, remainder.target.temporary);
 }
@@ -2239,15 +2239,15 @@ test "a view success does not borrow the error of a fresh result" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = m.functions[m.main.?].body.facts.?.*;
+    const body = m.functionAt(m.main.?).body.facts.?.*;
     const home = body.ownerHome(@fromBackingInt(0)) orelse return error.TestExpectedEqual;
-    const arms = home.type.unpack(m.types).result;
-    try std.testing.expect(!arms.ok.needsDrop(m.types));
-    try std.testing.expect(arms.err.needsDrop(m.types));
+    const arms = home.type.unpack(m.typeDecls()).result;
+    try std.testing.expect(!arms.ok.needsDrop(m.typeDecls()));
+    try std.testing.expect(arms.err.needsDrop(m.typeDecls()));
     for (body.template.points) |point| {
         if (point.point.role != .install) continue;
         var actions = body.actionsOf(point);
-        const action = actions.next(m.types).?[1];
+        const action = actions.next(m.typeDecls()).?[1];
         try std.testing.expectEqual(.set_live, action.kind);
         return;
     }
@@ -2270,20 +2270,20 @@ test "item transfer from a list releases its backing after the call" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    for (m.functions) |f| if (std.mem.eql(u8, f.name, "transfer")) {
+    for (m.allFunctions()) |f| if (std.mem.eql(u8, f.name, "transfer")) {
         const body = f.body.facts.?.*;
         const call_site: F.OccId = @fromBackingInt(3);
         const operand = body.boundaryAt(call_site, 0).?.input;
         const source: F.OccId = @fromBackingInt(@backingInt(operand) + 1);
         _ = body.temporaryHome(source) orelse return error.TestExpectedEqual;
         var actions = body.actionsAt(.{ .site = call_site, .role = .call_return }) orelse return error.TestExpectedEqual;
-        const release = (actions.next(m.types) orelse return error.TestExpectedEqual)[1];
+        const release = (actions.next(m.typeDecls()) orelse return error.TestExpectedEqual)[1];
         try std.testing.expectEqual(.release_storage, release.kind);
         const items = body.boundaryAt(call_site, 0).?.items.?.list;
         try std.testing.expectEqual(body.temporaryHome(source).?, items.owner);
         try std.testing.expectEqual(items.backing, release.target.storage);
         try std.testing.expectEqual(items.owner, body.storageAt(items.backing).?.acquisition.list_backing);
-        try std.testing.expect(actions.next(m.types) == null);
+        try std.testing.expect(actions.next(m.typeDecls()) == null);
         return;
     };
     return error.TestExpectedEqual;
@@ -2306,7 +2306,7 @@ test "a queued List still owns its elements if the worker never starts" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.functions) |f| {
+    const body = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "queue")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     const record = body.template.task_records[0];
@@ -2377,7 +2377,7 @@ test "a whole install resets every moved part" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.functions) |f| {
+    const body = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "run")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     const pair: F.BindingId = @fromBackingInt(4);
@@ -2390,7 +2390,7 @@ test "a whole install resets every moved part" {
         var actions = body.actionsAt(row.point) orelse continue;
         var whole = false;
         var reset: usize = 0;
-        while (actions.next(m.types)) |entry| {
+        while (actions.next(m.typeDecls())) |entry| {
             const action = entry[1];
             if (action.kind != .set_live) continue;
             switch (action.target) {
@@ -2433,7 +2433,7 @@ test "plain slice snapshots have backing before a later operand can fail" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    for (m.functions) |function| if (std.mem.eql(u8, function.name, "attempt")) {
+    for (m.allFunctions()) |function| if (std.mem.eql(u8, function.name, "attempt")) {
         const body = function.body.facts.?.*;
         const call = for (body.template.boundaries) |edge| {
             if (edge.items != null) break edge.site;
@@ -2448,7 +2448,7 @@ test "plain slice snapshots have backing before a later operand can fail" {
             const input = body.boundaryAt(call, @intCast(1 - i)).?.input;
             try std.testing.expectEqual(input, store.acquisition.snapshot_backing);
             try std.testing.expectEqual(F.Point{ .site = input, .role = .acquisition }, store.begin);
-            try std.testing.expect(!body.value(input).?.type.needsDrop(m.types));
+            try std.testing.expect(!body.value(input).?.type.needsDrop(m.typeDecls()));
         }
         const failed = for (body.template.points) |point| {
             if (point.point.role == .failed_try) break point.point;
@@ -2456,11 +2456,11 @@ test "plain slice snapshots have backing before a later operand can fail" {
         for ([_]F.Point{ failed, .{ .site = call, .role = .call_return } }) |edge| {
             var actions = body.actionsAt(edge).?;
             for (releases) |home| {
-                const release = actions.next(m.types).?[1];
+                const release = actions.next(m.typeDecls()).?[1];
                 try std.testing.expectEqual(.release_storage, release.kind);
                 try std.testing.expectEqual(home, release.target.storage);
             }
-            while (actions.next(m.types)) |pair| try std.testing.expect(pair[1].kind != .release_storage);
+            while (actions.next(m.typeDecls())) |pair| try std.testing.expect(pair[1].kind != .release_storage);
         }
         return;
     };
@@ -2513,7 +2513,7 @@ test "a mixed binding selects a place without changing its owner layout" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const function = for (m.functions) |f| {
+    const function = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "choose")) break f;
     } else return error.TestExpectedEqual;
     const body = function.body.facts.?.*;
@@ -2522,8 +2522,8 @@ test "a mixed binding selects a place without changing its owner layout" {
     const home = body.ownerHome(binding).?;
     try std.testing.expectEqual(binding, body.place(read.place.?).selection);
     try std.testing.expectEqual(binding, body.place(home.place).binding);
-    try std.testing.expectEqual(.address, std.meta.activeTag(F.layout(m.types, read.type)));
-    try std.testing.expectEqual(.object, std.meta.activeTag(F.layout(m.types, home.type)));
+    try std.testing.expectEqual(.address, std.meta.activeTag(F.layout(m.typeDecls(), read.type)));
+    try std.testing.expectEqual(.object, std.meta.activeTag(F.layout(m.typeDecls(), home.type)));
     var installs: usize = 0;
     var selects: usize = 0;
     for (body.template.boundaries) |edge| {
@@ -2538,7 +2538,7 @@ test "a mixed binding selects a place without changing its owner layout" {
             },
         }
         var actions = body.actionsAt(.{ .site = edge.site, .role = .install }).?;
-        const step = actions.next(m.types).?[1];
+        const step = actions.next(m.typeDecls()).?[1];
         try std.testing.expectEqual(binding, step.target.binding);
         const kind: @FieldType(F.Action, "kind") = if (edge.select == .home) .set_live else .clear_live;
         try std.testing.expectEqual(kind, step.kind);
@@ -2548,7 +2548,7 @@ test "a mixed binding selects a place without changing its owner layout" {
     for (body.template.points) |point| {
         if (point.point.role != .returned) continue;
         var actions = body.actionsOf(point);
-        while (actions.next(m.types)) |pair| {
+        while (actions.next(m.typeDecls())) |pair| {
             const step = pair[1];
             if (step.kind == .drop and step.target == .binding and step.target.binding == binding) {
                 try std.testing.expectEqual(.live, step.guard);
@@ -2575,7 +2575,7 @@ test "an owned match subject has a home through the chosen arm" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = m.functions[m.main.?].body.facts.?.*;
+    const body = m.functionAt(m.main.?).body.facts.?.*;
     var exits: usize = 0;
     for (body.template.temporary_homes) |home| {
         const root = body.place(home.place).synthetic;
@@ -2585,10 +2585,10 @@ test "an owned match subject has a home through the chosen arm" {
         for (body.template.points) |point| {
             if (point.point.role != .scope_end and point.point.role != .returned) continue;
             var actions = body.actionsOf(point);
-            while (actions.next(m.types)) |pair| {
+            while (actions.next(m.typeDecls())) |pair| {
                 const step = pair[1];
                 if (step.kind != .drop or step.target != .temporary or step.target.temporary != root.value) continue;
-                const after = actions.next(m.types).?[1];
+                const after = actions.next(m.typeDecls()).?[1];
                 try std.testing.expectEqual(.end_storage, after.kind);
                 try std.testing.expectEqual(root.value, after.target.temporary);
                 exits += 1;
@@ -2619,7 +2619,7 @@ test "two incoming views select their own backing without an owner home" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const function = for (m.functions) |f| {
+    const function = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "choose")) break f;
     } else return error.TestExpectedEqual;
     const body = function.body.facts.?.*;
@@ -2658,7 +2658,7 @@ test "discarded iterator owners start at pass install, not call evaluation" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = m.functions[m.main.?].body.facts.?.*;
+    const body = m.functionAt(m.main.?).body.facts.?.*;
     try std.testing.expectEqual(@as(usize, 2), body.template.iterator_passes.len);
     for (body.template.iterator_passes) |pass| {
         const home = body.temporaryHome(pass.call);
@@ -2670,7 +2670,7 @@ test "discarded iterator owners start at pass install, not call evaluation" {
         try std.testing.expectEqual(.iterator_pass, storage.extent);
         try std.testing.expectEqual(F.Point{ .site = pass.scope, .role = .install }, storage.begin);
         var actions = body.actionsAt(storage.begin).?;
-        const drop = actions.next(m.types).?[1];
+        const drop = actions.next(m.typeDecls()).?[1];
         try std.testing.expectEqual(.drop, drop.kind);
         try std.testing.expectEqual(home, body.targetPlace(drop.target));
     }
@@ -2699,7 +2699,7 @@ test "iterator call owns the header temporary, not the pass or enclosing exit" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.functions) |f| {
+    const body = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "first")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     const pass = body.template.iterator_passes[0];
@@ -2714,7 +2714,7 @@ test "iterator call owns the header temporary, not the pass or enclosing exit" {
         var actions = body.actionsAt(edge) orelse return error.TestExpectedEqual;
         // Ownership actions only: a producer may also end the storage here.
         var owned: std.ArrayList(F.Action) = .empty;
-        while (actions.next(m.types)) |row| if (row[1].kind != .end_storage) try owned.append(a, row[1]);
+        while (actions.next(m.typeDecls())) |row| if (row[1].kind != .end_storage) try owned.append(a, row[1]);
         try std.testing.expectEqualSlices(F.Action, &.{
             .{ .kind = .drop, .target = target, .guard = .live },
             .{ .kind = .clear_live, .target = target },
@@ -2726,10 +2726,10 @@ test "iterator call owns the header temporary, not the pass or enclosing exit" {
         if (row.point.role == .returned and @backingInt(row.point.site) > @backingInt(pass.scope)) break row.point;
     } else return error.TestExpectedEqual;
     var pass_actions = body.passExit(pass, returned).?;
-    while (pass_actions.next(m.types)) |row| try std.testing.expect(!std.meta.eql(row[1].target, target));
+    while (pass_actions.next(m.typeDecls())) |row| try std.testing.expect(!std.meta.eql(row[1].target, target));
     for ([_]F.Point.Role{ .iterator_returned, .loop_exhausted, .expression_end }) |role| {
         var actions = body.actionsAt(.{ .site = pass.site, .role = role }) orelse continue;
-        while (actions.next(m.types)) |row| try std.testing.expect(!std.meta.eql(row[1].target, target));
+        while (actions.next(m.typeDecls())) |row| try std.testing.expect(!std.meta.eql(row[1].target, target));
     }
 }
 
@@ -2771,7 +2771,7 @@ test "match exits unwind the subject and the right loop-local homes" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const function = for (m.functions) |f| {
+    const function = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "examine")) break f;
     } else return error.TestExpectedEqual;
     const body = function.body.facts.?.*;
@@ -2793,13 +2793,13 @@ test "match exits unwind the subject and the right loop-local homes" {
         var source_dropped = false;
         var selected_dropped = false;
         var keep_dropped = false;
-        while (actions.next(m.types)) |pair| {
+        while (actions.next(m.typeDecls())) |pair| {
             const action = pair[1];
             if (action.kind != .drop) continue;
             if (action.target == .temporary) {
                 const match_home = body.targetPlace(action.target).?;
                 if (body.place(match_home).synthetic.role != .match_subject) continue;
-                const end = actions.next(m.types).?[1];
+                const end = actions.next(m.typeDecls()).?[1];
                 try std.testing.expectEqual(.end_storage, end.kind);
                 try std.testing.expectEqual(match_home, body.targetPlace(end.target).?);
                 subject_dropped = true;
@@ -2835,7 +2835,7 @@ test "match exits unwind the subject and the right loop-local homes" {
             },
             .before_replace => if (keep_dropped) {
                 var install = body.actionsAt(.{ .site = point.point.site, .role = .install }).?;
-                const update = install.next(m.types).?[1];
+                const update = install.next(m.typeDecls()).?[1];
                 try std.testing.expectEqual(.set_live, update.kind);
                 try std.testing.expectEqual(keep, update.target.binding);
                 counts.replaced += 1;
@@ -2871,7 +2871,7 @@ test "a selection reads without making a second owner" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const function = for (m.functions) |f| {
+    const function = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "select")) break f;
     } else return error.TestExpectedEqual;
     const body = function.body.facts.?.*;
@@ -2933,7 +2933,7 @@ test "an item projection names the checked binding and is stored on its result" 
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const f = for (m.functions) |f| {
+    const f = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "read")) break f;
     } else return error.TestUnexpectedResult;
     const packet = f.body.facts.?.*;
@@ -3016,12 +3016,12 @@ test "an error read holds the result, not a second owner of its error arm" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = m.functions[m.main.?].body.facts.?.*;
+    const body = m.functionAt(m.main.?).body.facts.?.*;
     var reads: usize = 0;
     for (body.template.boundaries) |row| {
         if (row.role != .projection or row.adjustment != .unwrap) continue;
         reads += 1;
-        const types = m.types;
+        const types = m.typeDecls();
         const result = F.layout(types, body.value(row.input).?.type).result;
         try std.testing.expect(result.ok.needsDrop(types) and result.err.needsDrop(types));
         try std.testing.expect(!body.value(row.site).?.type.needsDrop(types));
@@ -3060,14 +3060,14 @@ test "a writable binding past `try` reads the optional its place holds" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const f = for (m.functions) |f| {
+    const f = for (m.allFunctions()) |f| {
         if (std.mem.endsWith(u8, f.name, "clear")) break f;
     } else return error.TestExpectedEqual;
     const body = f.body.facts.?.*;
     const tested = for (body.template.boundaries) |row| {
         if (row.role == .null_test) break row.input;
     } else return error.TestExpectedEqual;
-    try std.testing.expect(F.layout(m.types, body.value(tested).?.type) == .optional);
+    try std.testing.expect(F.layout(m.typeDecls(), body.value(tested).?.type) == .optional);
 }
 
 test "a whole `mut` borrow of a cell holding a String literal makes the cell owe its drop" {
@@ -3086,7 +3086,7 @@ test "a whole `mut` borrow of a cell holding a String literal makes the cell owe
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const f = for (m.functions) |f| {
+    const f = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "replaced")) break f;
     } else return error.TestExpectedEqual;
     const body = f.body.facts.?.*;
@@ -3098,7 +3098,7 @@ test "a whole `mut` borrow of a cell holding a String literal makes the cell owe
     for (body.template.points) |row| {
         if (row.point.role != .returned) continue;
         var actions = body.actionsOf(row);
-        while (actions.next(m.types)) |entry| {
+        while (actions.next(m.typeDecls())) |entry| {
             for ([_]@FieldType(F.Action, "guard"){ .always, .live }) |guard| {
                 if (std.meta.eql(entry[1], .{ .target = .{ .binding = s }, .kind = .drop, .guard = guard })) dropped = true;
             }
@@ -3120,7 +3120,7 @@ test "a field of a raw read is read where the pointer points" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const f = for (m.functions) |f| {
+    const f = for (m.allFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "tag_of")) break f;
     } else return error.TestExpectedEqual;
     const body = f.body.facts.?.*;

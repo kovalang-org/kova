@@ -1,5 +1,6 @@
 //! Container habits: other languages' lists, maps, sets and heaps.
 
+const infoAt = @import("../tables.zig").infoAt;
 const std = @import("std");
 const binaryRangeBound = @import("../../format.zig").binaryRangeBound;
 const ast = @import("../../ast.zig");
@@ -233,7 +234,7 @@ fn filledHabit(c: *Checker, m: habits.Method) habits.Error!bool {
     const grown = !m.on_type and m.args.len == 2 and isOneOf(name, &.{ "resize", "resize_with", "fill_to" });
     if (!on_type and !grown) return false;
     _ = try c.argsAlone(m.args);
-    const list_type = try c.named(c.table.types()[m.s]);
+    const list_type = try c.named(c.table.typeAt(m.s).*);
     const message = try c.print("`{s}` has no function `{s}`: a list of `n` copies of one value is made by `{s}.filled(n, x)`", .{ list_type, name, list_type });
     if (grown) {
         const x = c.source(m.object);
@@ -291,7 +292,7 @@ fn listEdit(c: *Checker, m: habits.Method) habits.Error!bool {
         } else .{ .text = try c.print("`{s}->keep_where(test)` keeps the items the test passes, in place, and drops the rest, and gives nothing back: a new list of them is `var kept = {s}.clone()`, then `kept->keep_where(test)`", .{ x, x }) },
         .keep_reversed => .{ .text = try c.print("`{s}->keep_where(test)` keeps the items the test passes and drops the rest, so its test is the reverse of the one `{s}` takes, true for the items to keep: `{s}->keep_where(fn(x: {s}) bool {{ return !(…) }})`", .{ x, name, x, try c.tn(l.item) }) },
     };
-    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.types()[m.s]), name }), fix);
+    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.typeAt(m.s).*), name }), fix);
     return true;
 }
 
@@ -354,10 +355,10 @@ fn associativeEdit(c: *Checker, m: habits.Method) habits.Error!bool {
             matching_keep = param == t;
         } else if (param.namedIndex()) |i| {
             const types = c.table.types();
-            const info = types[i];
+            const info = infoAt(types, i).*;
             const name_wanted = if (map != null) "std::MapEntry" else "std::HandleEntry";
             const args_wanted: []const Type = if (map) |kv| &.{ kv.key, kv.value } else &.{handle_map.?};
-            matching_keep = info.src.in_std and std.mem.eql(u8, types[info.decl(i)].name, name_wanted) and std.mem.eql(Type, info.args, args_wanted);
+            matching_keep = info.src.in_std and std.mem.eql(u8, infoAt(types, info.decl(i)).name, name_wanted) and std.mem.eql(Type, info.args, args_wanted);
         }
     }
     const x = c.source(m.object);
@@ -384,7 +385,7 @@ fn associativeEdit(c: *Checker, m: habits.Method) habits.Error!bool {
         }, x, other, set.?, std.mem.eql(u8, name, "extend")) },
         .list => .{ .text = try intoListFix(c, x, if (set != null) "items" else "entries") },
     };
-    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.types()[m.s]), name }), fix);
+    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.typeAt(m.s).*), name }), fix);
     return true;
 }
 
@@ -401,7 +402,7 @@ fn pushFront(c: *Checker, m: habits.Method) habits.Error!bool {
         edit.note = ", which puts the item at the front";
         break :fix try c.fixOf(edit);
     } else .{ .text = try c.print("`{s}->insert_at(0, x)` puts one item at the front", .{x}) };
-    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.types()[m.s]), name }), fix);
+    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.typeAt(m.s).*), name }), fix);
     return true;
 }
 
@@ -472,7 +473,7 @@ fn listSearch(c: *Checker, m: habits.Method) habits.Error!bool {
     if (m.on_type or !isSearch(m.name.text)) return false;
     const types = try c.arena.alloc(Type, m.args.len);
     for (m.args, types) |arg, *at| at.* = try c.argAloneType(arg);
-    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.types()[m.s]), m.name.text }), try searchFix(c, c.source(m.object), m.name.text, m.e, m.args, types, l.item));
+    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.typeAt(m.s).*), m.name.text }), try searchFix(c, c.source(m.object), m.name.text, m.e, m.args, types, l.item));
     return true;
 }
 
@@ -535,7 +536,7 @@ pub fn searchFix(c: *Checker, x: []const u8, name: []const u8, e: *const ast.Exp
 fn list(c: *Checker, m: habits.Method) habits.Error!bool {
     if (try drainRange(c, m)) return true;
     const fix = try listHabit(c, m.s, m.object, m.name.text, if (m.on_type) null else m.e) orelse return false;
-    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.types()[m.s]), m.name.text }), fix);
+    try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.typeAt(m.s).*), m.name.text }), fix);
     return true;
 }
 
@@ -600,7 +601,7 @@ pub fn habitFix(c: *Checker, table: []const Habit, s: u32, x: []const u8, name: 
                 return try c.fixOf(.{ .start = e.start, .end = e.end, .text = written, .note = h.note });
             }
         };
-        const named = try std.mem.replaceOwned(u8, c.arena, h.fix, "{t}", try c.named(c.table.types()[s]));
+        const named = try std.mem.replaceOwned(u8, c.arena, h.fix, "{t}", try c.named(c.table.typeAt(s).*));
         return .{ .text = try std.mem.replaceOwned(u8, c.arena, named, "{s}", x) };
     };
     return null;
@@ -633,9 +634,9 @@ fn heapCall(c: *Checker, s: habits.Shape) habits.Error!bool {
 /// and name `own` for a named item taken by `push`.
 fn heap(c: *Checker, m: habits.Method) habits.Error!bool {
     const types = c.table.types();
-    const info = types[m.s];
+    const info = infoAt(types, m.s).*;
     if (!info.src.in_std) return false;
-    const name = types[info.decl(m.s)].name;
+    const name = infoAt(types, info.decl(m.s)).name;
     const min = std.mem.eql(u8, name, "std::MinHeap");
     if (!min and !std.mem.eql(u8, name, "std::MaxHeap")) return false;
     const foreign = m.name.text;
@@ -748,7 +749,7 @@ pub fn listHabit(c: *Checker, s: u32, object: *const ast.Expr, name: []const u8,
         return habitFix(c, &slice_habits, s, x, name, call);
     }
     for ([_][]const u8{ "of", "list_of", "listOf" }) |n| if (std.mem.eql(u8, n, name)) {
-        return .{ .text = try c.print("a list of items is made by `from`, which moves the items of an array in: `{s}.from([a, b])`", .{try c.named(c.table.types()[s])}) };
+        return .{ .text = try c.print("a list of items is made by `from`, which moves the items of an array in: `{s}.from([a, b])`", .{try c.named(c.table.typeAt(s).*)}) };
     };
     if (try shortenHabit(c, x, name, call)) |fix| return fix;
     const list_habits = [_]Habit{
@@ -844,7 +845,7 @@ pub fn redundantSortComparator(c: *Checker, e: *const ast.Expr, call: C.Call) !b
 
 fn naturalSortComparator(c: *Checker, e: *const ast.Expr, call: C.Call) bool {
     if (call.through != null or e.kind != .method_call) return false;
-    const sig = c.table.sigs[call.func];
+    const sig = c.table.sigAt(call.func).*;
     if (!sig.src.in_std or !std.mem.eql(u8, sig.name, "[]T.sort_by")) return false;
     const arg = stripParens(e.kind.method_call.args[0]);
     if (arg.kind != .anon) return false;
@@ -895,7 +896,7 @@ fn changedCopy(c: *Checker, x: []const u8, array: ?Type, change: Change) !?[]con
 /// meant is a copy, then changed (`changedCopy`). Returns whether `e` is one, reported.
 pub fn inPlaceValue(c: *Checker, e: *const ast.Expr, call: C.Call) !bool {
     if (call.through != null or e.kind != .method_call) return false;
-    const sig = c.table.sigs[call.func];
+    const sig = c.table.sigAt(call.func).*;
     if (!sig.src.in_std) return false;
     const change: Change = if (std.mem.eql(u8, sig.name, "[]T.reverse"))
         .reverse

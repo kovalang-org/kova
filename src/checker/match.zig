@@ -1232,7 +1232,7 @@ fn ifLetEdit(c: *Checker, e: *const ast.Expr, m: ast.Match, t: Type, indent: u32
     // optional, a borrow or a subject that must be evaluated again to read its fields.
     if (local.type != t or Checker.placeIn(local) or local.mut_param or !c.isPlain(t)) return &.{};
     const s = t.namedIndex() orelse return &.{};
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if ((info.variants orelse return &.{}).len < 2) return &.{};
     const arm = m.arms[0];
     const pat = arm.patterns[0];
@@ -1352,7 +1352,7 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
         all = .{ .min = 0, .max = std.math.maxInt(i128) };
         domain = .{ .strings = &strings };
     } else {
-        const s = c.table.types()[t.namedIndex().?];
+        const s = c.table.typeAt(t.namedIndex().?).*;
         if (s.param) {
             try c.report(e.start, "type-parameter", try c.print("`{s}` is {f}, a type parameter, which may be any type, and a `match` works on an enum, an integer or a `String`", .{ text_, diag.an(try c.named(s)) }), "match on the value where its type is known, in the caller, and pass the result in");
             try openRanges(c, m);
@@ -1521,7 +1521,7 @@ fn matchArms(c: *Checker, e: *const ast.Expr) !MatchParts {
 fn matchable(c: *Checker, t: Type) bool {
     if (t.isInt() or t == .string) return true;
     const i = t.namedIndex() orelse return false;
-    const s = c.table.types()[i];
+    const s = c.table.typeAt(i).*;
     return !s.param and s.iface == null and s.variants != null;
 }
 
@@ -1712,7 +1712,7 @@ const OptionalArm = struct { type: Type, last: bool, alone: bool };
 /// as ever: `Some(v)` is `_`, though Rust's is often before its `None`. Null for any
 /// other pattern.
 fn optionalHabit(c: *Checker, e: *const ast.Expr, t: Type, arm: OptionalArm, subject: *const ast.Expr, strings: *std.ArrayList(MatchString)) !?Pattern {
-    const own = if (t.namedIndex()) |s| c.table.types()[s] else null;
+    const own = if (t.namedIndex()) |s| c.table.typeAt(s).* else null;
     switch (e.kind) {
         .name => |n| for (null_words) |word| {
             if (!std.mem.eql(u8, n, word) or c.findConst(n) != null) continue;
@@ -1859,7 +1859,7 @@ fn resultArms(c: *Checker, e: *const ast.Expr, m: ast.Match, t: Type) !void {
         return c.report(subject.start, "ok-err", message, try c.print("{s}{s}{s}", .{ first, form, reads.items }));
     }
     // Whether the `Err` arms name every error, so that a `_` takes only the value.
-    const listed = if (t.unionError().namedIndex()) |s| if (c.table.types()[s].variants) |vs| named >= vs.len else false else false;
+    const listed = if (t.unionError().namedIndex()) |s| if (c.table.typeAt(s).variants) |vs| named >= vs.len else false else false;
     // Each pattern written another way: `null` for `Ok(v)`, `_` for `Err(e)`, the error
     // itself for `Err(Bad.Empty)`.
     var with: std.ArrayList(u8) = .empty;
@@ -1988,7 +1988,7 @@ fn notAPattern(c: *Checker, at: u32, text_: []const u8, t: Type) !Pattern {
     } else if (t == .string) {
         try c.report(at, "type-mismatch", try c.print("`{s}` is not a pattern of a `match` on a `String`, whose patterns are string literals, constants, and `_`", .{text_}), "write a string, as in `\"GET\" =>`, a constant, or `_ =>` for every other value");
     } else {
-        const info = c.table.types()[t.namedIndex().?];
+        const info = c.table.typeAt(t.namedIndex().?).*;
         try c.report(at, "type-mismatch", try c.print("`{s}` is not a pattern of a `match` on {f}, whose patterns are its variants and `_`", .{ text_, diag.an(try c.named(info)) }), try variantList(c, info));
     }
     return .bad;
@@ -2182,7 +2182,7 @@ fn rangePattern(c: *Checker, p: ast.Pattern, r: ast.Pattern.Range, t: Type, subj
 /// with its fields when it has them. A variant written without its enum is reported,
 /// and matches as if written with it.
 fn variantPattern(c: *Checker, e: *const ast.Expr, s: u32, subject: *const ast.Expr) !Pattern {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     const outer_hint = c.type_hint;
     defer c.type_hint = outer_hint;
     c.type_hint = Type.ofNamed(s);
@@ -2241,7 +2241,7 @@ fn variantPattern(c: *Checker, e: *const ast.Expr, s: u32, subject: *const ast.E
 /// type would still compile. A value it compares, as `0` in `Shape.Circle(0)`, matches
 /// part of the variant, so the arm matches no values its neighbours are checked against.
 fn variantCall(c: *Checker, e: *const ast.Expr, at: u32, message: []const u8, v: u32, s: u32, args: []const *ast.Expr, subject: *const ast.Expr) !Pattern {
-    const r = c.table.types()[s].variantRecord(v);
+    const r = c.table.typeAt(s).variantRecord(v);
     const full = try c.named(r);
     var binds = false;
     const compared: ?*const ast.Expr = for (args) |a| {
@@ -2288,8 +2288,8 @@ fn patternVariant(c: *Checker, e: *const ast.Expr, s: u32, ty: Type, variant: as
         return null;
     };
     if (t == s) return variantOf(c, s, variant, .pattern);
-    const info = c.table.types()[s];
-    const other = c.table.types()[t];
+    const info = c.table.typeAt(s).*;
+    const other = c.table.typeAt(t).*;
     if (other.variant(variant.text) != null) {
         try c.report(e.start, "type-mismatch", try c.print("`{s}` is {f}, and this `match` is on {f}", .{ c.source(e), diag.an(try c.named(other)), diag.an(try c.named(info)) }), try variantList(c, info));
     } else {
@@ -2301,7 +2301,7 @@ fn patternVariant(c: *Checker, e: *const ast.Expr, s: u32, ty: Type, variant: as
 pub const VariantUse = union(enum) { pattern, bare, literal: ast.StructLit };
 
 pub fn variantOf(c: *Checker, s: u32, name: ast.Name, use: VariantUse) !?u32 {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (info.variant(name.text)) |v| return v;
     if (try @import("habits/flags.zig").variantHabit(c, s, name, use)) return null;
     if (try c.stdinVariantHabit(info, name)) return null;
@@ -2366,11 +2366,11 @@ pub fn bareVariant(c: *Checker, e: *const ast.Expr, name: []const u8, want: ?Typ
 /// it has the variant, or else each enum this body can see that does. An enum of another
 /// module without `pub`, as `std`'s own `http::StreamState`, is no program's to name.
 fn variantEnums(c: *Checker, name: []const u8, want: ?Type) ![]const []const u8 {
-    if (want) |w| if (w.namedIndex()) |s| if (c.table.types()[s].variant(name) != null and seesType(c.src, c.table.types()[s])) {
-        return c.arena.dupe([]const u8, &.{try c.named(c.table.types()[s])});
+    if (want) |w| if (w.namedIndex()) |s| if (c.table.typeAt(s).variant(name) != null and seesType(c.src, c.table.typeAt(s).*)) {
+        return c.arena.dupe([]const u8, &.{try c.named(c.table.typeAt(s).*)});
     };
     var found: std.ArrayList([]const u8) = .empty;
-    for (c.table.types()[0..c.table.decls]) |t| {
+    for (c.table.allTypes()[0..c.table.decls]) |t| {
         if (!seesVariant(c, t, name)) continue;
         // A generic enum is written with its type arguments, which its parameters stand for.
         try found.append(c.arena, if (t.generic != null) try c.print("{s}<{s}>", .{ try c.named(t), try typeArgsText(c.arena, c.table.types(), t.args, c.src) }) else try c.named(t));
@@ -2381,9 +2381,9 @@ fn variantEnums(c: *Checker, name: []const u8, want: ?Type) ![]const []const u8 
 /// The one enum `variantEnums` finds for the variant `name`, when it isn't generic: null
 /// when there are none or several.
 pub fn variantEnum(c: *Checker, name: []const u8, want: ?Type) ?u32 {
-    if (want) |w| if (w.namedIndex()) |s| if (c.table.types()[s].variant(name) != null and seesType(c.src, c.table.types()[s])) return s;
+    if (want) |w| if (w.namedIndex()) |s| if (c.table.typeAt(s).variant(name) != null and seesType(c.src, c.table.typeAt(s).*)) return s;
     var one: ?u32 = null;
-    for (c.table.types()[0..c.table.decls], 0..) |t, i| {
+    for (c.table.allTypes()[0..c.table.decls], 0..) |t, i| {
         if (!seesVariant(c, t, name)) continue;
         if (one != null or t.generic != null) return null;
         one = @intCast(i);

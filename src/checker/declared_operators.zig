@@ -24,7 +24,7 @@ const scalar: Type = .err;
 
 fn nominal(store: *const types.Types, t: Type) ?u32 {
     const i = t.namedIndex() orelse return null;
-    const info = store.list.items[i];
+    const info = store.typeAt(i).*;
     if (info.param or info.iface != null or info.array != null or info.pointer or info.func != null or info.c_record != null or (store.sliceItem(t) != null and !info.src.in_std)) return null;
     return info.decl(i);
 }
@@ -32,12 +32,12 @@ fn nominal(store: *const types.Types, t: Type) ?u32 {
 fn number(store: *const types.Types, t: Type) bool {
     if (t.isNumber()) return true;
     const i = t.namedIndex() orelse return false;
-    return store.list.items[i].param and store.list.items[i].numeric.count() != 0;
+    return store.typeAt(i).param and store.typeAt(i).numeric.count() != 0;
 }
 
 fn plain(store: *const types.Types, t: Type) bool {
     return t != .void and !t.isOptional() and !t.isUnion() and store.ifaceIn(t) == null and
-        store.capabilityIn(t) == null and helpers.classifyPlain(store.list.items, t) == .plain;
+        store.capabilityIn(t) == null and helpers.classifyPlain(store.typeSlice(), t) == .plain;
 }
 
 /// Each local generic operand introduces its type's own parameters. The other operand
@@ -52,7 +52,7 @@ pub fn scopeOf(r: *declarations.Resolver, src: *const diag.Source, f: ast.Fn) ![
         const base = ast.attachmentBase(o.text);
         if (base.len == o.text.len) continue;
         const local = if (types.typeIndex(r.type_by_name, r.fileOf(src), base)) |i| blk: {
-            const info = r.types.list.items[i];
+            const info = r.types.typeAt(i).*;
             break :blk if (info.generic == i and tables.sameModule(info.src, src)) i else null;
         } else null;
         const i = local orelse {
@@ -61,12 +61,12 @@ pub fn scopeOf(r: *declarations.Resolver, src: *const diag.Source, f: ast.Fn) ![
             }
             continue;
         };
-        const info = r.types.list.items[i];
+        const info = r.types.typeAt(i).*;
         const written = try generics.operandTypeParams(a, src, o, base.len);
         if (written.len != info.args.len or for (written, info.args) |w, t| {
-            if (!std.mem.eql(u8, w.name.text, r.types.list.items[t.namedIndex().?].name)) break true;
+            if (!std.mem.eql(u8, w.name.text, r.types.typeAt(t.namedIndex().?).name)) break true;
         } else false) {
-            const names = try types.typeArgsText(a, r.types.list.items, info.args, src);
+            const names = try types.typeArgsText(a, r.types.typeSlice(), info.args, src);
             try report(r.diags, src, o.start, "operator-specialisation", "an operator on its module's generic type is declared for the type's own parameters, not for one instance", try r.diags.print("write `{s}<{s}>`, or use a named function for a particular instance", .{ base, names }));
             continue;
         }
@@ -95,7 +95,7 @@ pub fn scopeOf(r: *declarations.Resolver, src: *const diag.Source, f: ast.Fn) ![
             if (prev.index == origin.index) break true;
         } else false;
         if (!seen) {
-            const inherited = r.types.list.items[origin.index].args;
+            const inherited = r.types.typeAt(origin.index).args;
             const matching = try a.alloc(tables.Scoped, inherited.len);
             for (origin.written, matching) |w, *out| {
                 out.* = for (scope) |q| {
@@ -109,9 +109,9 @@ pub fn scopeOf(r: *declarations.Resolver, src: *const diag.Source, f: ast.Fn) ![
 }
 
 pub fn label(diags: *diag.List, store: *const types.Types, src: *const diag.Source, op: ast.Operator, params: []const Signature.Param) ![]const u8 {
-    const l = try types.typeNameIn(diags.arena, store.list.items, params[0].type, src);
+    const l = try types.typeNameIn(diags.arena, store.typeSlice(), params[0].type, src);
     if (params.len == 1) return diags.print("-{s}", .{l});
-    return diags.print("{s} {s} {s}", .{ l, op.symbol(), try types.typeNameIn(diags.arena, store.list.items, params[1].type, src) });
+    return diags.print("{s} {s} {s}", .{ l, op.symbol(), try types.typeNameIn(diags.arena, store.typeSlice(), params[1].type, src) });
 }
 
 const named_fix = "use a named function for an operation that needs this signature";
@@ -168,8 +168,8 @@ pub fn register(a: Allocator, diags: *diag.List, store: *const types.Types, inde
     }
     const left = nominal(store, l);
     const right = nominal(store, r);
-    if (!(if (left) |i| tables.sameModule(src, store.list.items[i].src) else false) and
-        !(if (right) |i| tables.sameModule(src, store.list.items[i].src) else false))
+    if (!(if (left) |i| tables.sameModule(src, store.typeAt(i).src) else false) and
+        !(if (right) |i| tables.sameModule(src, store.typeAt(i).src) else false))
     {
         try report(diags, src, at, "operator-home", "an operator is declared in the module that declares one of its operand types", "move the declaration to an operand's module, or " ++ named_fix);
         return;
@@ -182,7 +182,7 @@ pub fn register(a: Allocator, diags: *diag.List, store: *const types.Types, inde
     for (sig.params, f.params) |param, written| {
         const open = store.isOpen(param.type);
         if (nominal(store, param.type)) |i| {
-            const info = store.list.items[i];
+            const info = store.typeAt(i).*;
             if (tables.sameModule(src, info.src)) {
                 // `scopeOf` diagnoses written specialisations; an alias can't hide one.
                 if (info.generic != null and !open and ast.attachmentBase(written.type_name.text).len == written.type_name.text.len) {
@@ -229,13 +229,13 @@ pub fn declarationFix(c: *Checker, op: ast.Operator, l: Type, r: Type) !?[]const
     const left = nominal(store, l);
     const right = nominal(store, r);
     // Prefer matching enum variants when that can make the operation numeric.
-    if (left != null and store.list.items[left.?].isEnum() and
-        (r == .void or number(store, r) or (right != null and store.list.items[right.?].isEnum()))) return null;
+    if (left != null and store.typeAt(left.?).isEnum() and
+        (r == .void or number(store, r) or (right != null and store.typeAt(right.?).isEnum()))) return null;
     if (left != null and left == right and l != r) return null;
     var elsewhere: ?*const diag.Source = null;
     const home = for ([_]?u32{ left, right }) |operand| {
         const i = operand orelse continue;
-        const src = store.list.items[i].src;
+        const src = store.typeAt(i).src;
         if (src.in_std or tables.ofDep(src)) continue;
         if (tables.sameModule(src, c.src)) break src;
         if (elsewhere == null) elsewhere = src;
@@ -245,11 +245,11 @@ pub fn declarationFix(c: *Checker, op: ast.Operator, l: Type, r: Type) !?[]const
     var written: [2]ast.Param = undefined;
     for (params, names, &written, 0..) |t, name, *p, k| {
         if (t == .void) break;
-        const local = if (name) |i| tables.sameModule(home, store.list.items[i].src) else false;
+        const local = if (name) |i| tables.sameModule(home, store.typeAt(i).src) else false;
         if (!local and store.isOpen(t)) return null;
         p.* = .{
             .name = .{ .text = if (k == 0) "a" else "b", .start = 0 },
-            .type_name = .{ .text = try types.typeNameIn(c.arena, store.list.items, if (local) Type.ofNamed(name.?) else t, home), .start = 0 },
+            .type_name = .{ .text = try types.typeNameIn(c.arena, store.typeSlice(), if (local) Type.ofNamed(name.?) else t, home), .start = 0 },
             .mode = null,
         };
     }
@@ -273,7 +273,7 @@ pub fn comparison(index: *const Index, store: *const types.Types, op: ast.Operat
 fn bare(store: *const types.Types, t: Type) Type {
     if (nominal(store, t)) |i| return Type.ofNamed(i);
     if (t.namedIndex()) |i| {
-        const info = store.list.items[i];
+        const info = store.typeAt(i).*;
         // `Ptr<T>` has a built-in family rather than a source declaration. `AnyPtr`
         // has no type argument and is a distinct type.
         if (info.pointer and info.args[0] != .void) return Type.ofNamed(info.decl(i));
@@ -304,7 +304,7 @@ fn lookup(c: *Checker, op: ast.Operator, lhs: Type, rhs: Type, commute: bool) ?C
 }
 
 fn bind(c: *Checker, func: u32, l: ?Type, r: ?Type) ![]?Type {
-    const sig = c.table.sigs[func];
+    const sig = c.table.sigAt(func).*;
     const bindings = try calls.unbound(c, func);
     if (bindings.len == 0) return bindings;
     if (l) |t| calls.unify(c, sig.type_params, bindings, sig.params[0].type, t);
@@ -322,7 +322,7 @@ pub fn scalarContext(c: *Checker, op: ast.BinOp, on: Type, literal_left: bool) !
     const kind = ast.Operator.fromBinary(op) orelse return null;
     if (kind != .mul and (kind != .div or literal_left)) return null;
     const f = scalarFor(c, kind, on) orelse return null;
-    const sig = c.table.sigs[f];
+    const sig = c.table.sigAt(f).*;
     return calls.applied(c, sig.type_params, try bind(c, f, on, null), sig.params[1].type);
 }
 
@@ -347,7 +347,7 @@ const Resolved = struct {
 
 fn resolve(c: *Checker, candidate: Candidate, at: u32, left: Type, right: ?Type) !?Resolved {
     const i = candidate.func;
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     const l = if (candidate.reversed) right.? else left;
     const r = if (candidate.reversed) left else right;
     const bound = try bind(c, i, l, r);
@@ -388,7 +388,7 @@ fn parameterNumber(c: *Checker, e: *const ast.Expr) ?u32 {
 
 fn rejectSelf(c: *Checker, selected: Resolved, at: u32, l: *const ast.Expr, r: ?*const ast.Expr) !bool {
     const enclosing = c.sig orelse return false;
-    const sig = c.table.sigs[selected.func];
+    const sig = c.table.sigAt(selected.func).*;
     if (enclosing.src != sig.src or enclosing.name_start != sig.name_start) return false;
     const a = parameterNumber(c, l) orelse return false;
     if (r) |right| {
@@ -406,7 +406,7 @@ pub fn expression(c: *Checker, op: ast.Operator, at: u32, exprs: []const *const 
     if (comparison_form) |form| candidate.reversed = form.reversed;
     const selected = try resolve(c, candidate, at, l, r) orelse return c.err_expr;
     if (c.in_constant) {
-        try c.report(at, "constant-operator", try c.print("`{s}` calls a declared operator, and a constant never calls a function", .{c.table.sigs[selected.func].name}), @import("exprs.zig").const_call_fix);
+        try c.report(at, "constant-operator", try c.print("`{s}` calls a declared operator, and a constant never calls a function", .{c.table.sigAt(selected.func).name}), @import("exprs.zig").const_call_fix);
         return c.err_expr;
     }
     if (!op.isComparison() and try rejectSelf(c, selected, at, exprs[0], if (r != null) exprs[1] else null)) return c.err_expr;

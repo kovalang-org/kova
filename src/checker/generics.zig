@@ -11,6 +11,7 @@
 //! A type's own functions, its `==`, drop and clone, are compiled only when a compiled body
 //! holds a value of it, or of a type that holds it (`C.TypeDecl.used`).
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const arena_backing = @import("../arena_backing.zig");
 const Allocator = std.mem.Allocator;
@@ -62,10 +63,10 @@ const EndlessGraph = struct {
     edges: std.ArrayList(EndlessEdge) = .empty,
 
     fn add(g: *EndlessGraph, caller: u32, use: GenericUse) !void {
-        const sig = g.table.sigs[use.callee];
+        const sig = g.table.sigAt(use.callee).*;
         if (sig.kind != .declared or use.args.len != sig.type_params.len) return;
         const types = g.table.types();
-        for (use.args, 0..) |arg, j| for (g.table.sigs[caller].type_params, 0..) |p, i| {
+        for (use.args, 0..) |arg, j| for (g.table.sigAt(caller).type_params, 0..) |p, i| {
             if (!holdsParam(types, arg, p)) continue;
             try g.edges.append(g.arena, .{ .from = g.first[caller] + @as(u32, @intCast(i)), .to = g.first[use.callee] + @as(u32, @intCast(j)), .caller = caller, .callee = use.callee, .arg = arg, .grows = arg != p });
         };
@@ -173,12 +174,12 @@ pub fn endlessCalls(arena: Allocator, table: *const Table, functions: []const C.
     var scratch: std.heap.ArenaAllocator = .init(arena_backing.allocator);
     defer scratch.deinit();
     const work = scratch.allocator();
-    const first = try work.alloc(u32, table.sigs.len + 1);
+    const first = try work.alloc(u32, table.sigCount() + 1);
     first[0] = 0;
-    for (table.sigs, 0..) |sig, i| first[i + 1] = first[i] + @as(u32, @intCast(sig.type_params.len));
-    const nodes = first[table.sigs.len];
+    for (table.allSigs(), 0..) |sig, i| first[i + 1] = first[i] + @as(u32, @intCast(sig.type_params.len));
+    const nodes = first[table.sigCount()];
     var g: EndlessGraph = .{ .arena = work, .table = table, .first = first };
-    for (table.sigs, uses, 0..) |sig, calls, i| {
+    for (table.allSigs(), uses, 0..) |sig, calls, i| {
         if (sig.kind != .declared or sig.type_params.len == 0) continue;
         for (calls) |use| try g.add(@intCast(i), use);
     }
@@ -193,7 +194,7 @@ pub fn endlessCalls(arena: Allocator, table: *const Table, functions: []const C.
     if (!any) return;
     // Removing discarded resolutions can only split a component, not join two.
     g.edges.clearRetainingCapacity();
-    for (table.sigs, functions[0..table.sigs.len], 0..) |sig, f, i| {
+    for (table.allSigs(), C.functionRows(functions)[0..table.sigCount()], 0..) |sig, f, i| {
         if (sig.kind != .declared) continue;
         for (possible.comp[first[i]..first[i + 1]]) |root| if (suspect[root]) {
             const walk: checked_walk.Walk(EndlessGraph.Confirm, false) = .{ .hooks = .{ .graph = &g, .caller = @intCast(i) } };
@@ -210,7 +211,7 @@ pub fn endlessCalls(arena: Allocator, table: *const Table, functions: []const C.
     var queue: std.ArrayList(u32) = .empty;
     for (edges, 0..) |grow, edge_index| {
         if (!grow.grows or comp[grow.from] != comp[grow.to]) continue;
-        const sig = table.sigs[grow.caller];
+        const sig = table.sigAt(grow.caller).*;
         if (!try table.list.claim(sig.src, sig.name_start)) continue;
         try table.list.endless_fns.append(table.list.arena, grow.caller);
         @memset(by, null);
@@ -233,17 +234,17 @@ pub fn endlessCalls(arena: Allocator, table: *const Table, functions: []const C.
             try path.insert(arena, 0, e);
             n = e.from;
         }
-        const types = table.list.list.items;
+        const types = table.list.typeSlice();
         // Each name as the file of the error writes it.
         const named = struct {
             fn named(t: *const Table, of: Signature, k: u32) []const u8 {
-                return spelledIn(of.src, t.sigs[k].src, t.sigs[k].name);
+                return spelledIn(of.src, t.sigAt(k).src, t.sigAt(k).name);
             }
         }.named;
         const name = named(table, sig, grow.caller);
         const param = try typeNameIn(arena, types, sig.type_params[grow.from - first[grow.caller]], sig.src);
         const given = try typeNameIn(arena, types, grow.arg, sig.src);
-        const target = try typeNameIn(arena, types, table.sigs[grow.callee].type_params[grow.to - first[grow.callee]], sig.src);
+        const target = try typeNameIn(arena, types, table.sigAt(grow.callee).type_params[grow.to - first[grow.callee]], sig.src);
         var text: std.ArrayList(u8) = .empty;
         if (grow.callee == grow.caller) {
             try text.print(arena, "`{s}` calls itself with `{s}` for `{s}`", .{ name, given, target });
@@ -262,7 +263,7 @@ pub fn endlessCalls(arena: Allocator, table: *const Table, functions: []const C.
         const where = if (grow.callee == grow.caller) "itself" else try std.fmt.allocPrint(arena, "`{s}`", .{named(table, sig, grow.callee)});
         const fix = try diags.print("where `{s}` calls {s}, pass `{s}` itself for `{s}`, not `{s}`; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field", .{ name, where, param, target, given });
         try diags.add(sig.src, sig.name_start, "endless-instance", text.items, fix);
-        if (!functions[grow.caller].reached) diags.items.items[diags.items.items.len - 1].unreached = name;
+        if (!C.functionRow(functions, grow.caller).reached) diags.items.items[diags.items.items.len - 1].unreached = name;
     }
 }
 
@@ -273,7 +274,7 @@ fn holdsParam(types: []const TypeInfo, t: Type, p: Type) bool {
     if (b.isUnion()) return holdsParam(types, b.unionValue(), p) or holdsParam(types, b.unionError(), p);
     if (b == p) return true;
     const i = b.namedIndex() orelse return false;
-    const info = types[i];
+    const info = infoAt(types, i).*;
     // A generic declaration's own arguments are its type parameters, not a function's.
     if (!info.open or info.param or info.generic == i) return false;
     for (info.args) |a| if (holdsParam(types, a, p)) return true;
@@ -287,7 +288,7 @@ fn holds(types: []const TypeInfo, t: Type, h: Type) bool {
     if (t.isOptional()) return holds(types, t.item(), h);
     if (t.isUnion()) return holds(types, t.unionValue(), h) or holds(types, t.unionError(), h);
     const i = t.namedIndex() orelse return false;
-    for (types[i].args) |a| if (holds(types, a, h)) return true;
+    for (infoAt(types, i).args) |a| if (holds(types, a, h)) return true;
     return false;
 }
 
@@ -402,7 +403,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// not reached, which recorded nothing its C needs, and what it calls is reached in
         /// turn.
         fn reach(m: *@This(), i: u32) !void {
-            const f = &m.functions.items[i];
+            const f = C.functionRow(m.functions.items, i);
             if (f.reached or f.generic) return;
             f.reached = true;
             if (i >= m.visited.len) return m.queue.append(m.arena, i);
@@ -414,7 +415,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// `std`'s still unchecked is checked first where the function is reached, and else
         /// left: it calls nothing of the build's, and `std` has no errors (`Unchecked`).
         fn visitDeclared(m: *@This(), i: u32) !void {
-            const f = m.functions.items[i];
+            const f = C.functionRow(m.functions.items, i).*;
             if (f.generic or m.visited[i]) return;
             if (m.unchecked.pending(i)) {
                 if (!f.reached) return;
@@ -422,21 +423,21 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 m.table.list.blame = null;
                 _ = try m.unchecked.check(m.functions.items, i);
                 m.table.list.blame = blame;
-                if (m.sources) |sources| sources[i] = m.functions.items[i].body;
+                if (m.sources) |sources| sources[i] = C.functionRow(m.functions.items, i).body;
             }
             m.visited[i] = true;
             m.reached = f.reached;
             m.recording = !f.dispatch;
-            m.caller = ownName(m.table.sigs[i]);
+            m.caller = ownName(m.table.sigAt(i).*);
             m.caller_index = i;
             m.marks.active = m.validate_marks;
             const errors = m.table.list.diags.items.items.len;
-            const source = if (m.sources) |sources| sources[i] else m.functions.items[i].body;
+            const source = if (m.sources) |sources| sources[i] else C.functionRow(m.functions.items, i).body;
             // The checker can still mark the non-generic hash helpers reached after this pass.
             const body = try m.walkBody(source, m.emit, &.empty);
             m.recording = true;
-            if (body == .copied) m.functions.items[i].body = body.copied;
-            try m.needs(m.functions.items[i], body.formats());
+            if (body == .copied) C.functionRow(m.functions.items, i).body = body.copied;
+            try m.needs(C.functionRow(m.functions.items, i).*, body.formats());
             try m.recordErrors(errors, false);
             try m.marks.finish(i);
             try m.drain();
@@ -481,7 +482,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// each type only once, including when a field leads back to it.
         fn holdAll(m: *@This()) error{OutOfMemory}!void {
             while (m.pending.pop()) |i| {
-                const info = m.table.types()[i];
+                const info = m.table.typeAt(i).*;
                 if (info.open or info.param or info.pointer) continue;
                 for (info.args) |a| try m.use(a);
                 for (info.fields) |f| try m.use(f.type);
@@ -492,7 +493,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         pub fn omitCall(m: *@This(), c: C.Call) error{OutOfMemory}!bool {
             // Don't elide evaluation of nonlocal expressions, even for a no-op check.
             if (c.through != null or c.type_args.len != 1) return false;
-            const sig = m.table.sigs[c.func];
+            const sig = m.table.sigAt(c.func).*;
             if (instances.HeapCheck.of(sig.src.in_std, sig.src.name, sig.short) != null) {
                 if (c.args.len != 1 or c.args[0].kind != .local) return false;
                 return !(try m.ty(c.type_args[0])).isFloat();
@@ -522,23 +523,23 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             const types = m.table.types();
             var t = source;
             while (t.namedIndex()) |i| {
-                const d = types[types[i].decl(i)];
+                const d = infoAt(types, infoAt(types, i).decl(i)).*;
                 if (!d.src.in_std) break;
                 if (std.mem.eql(u8, d.name, "http::Body")) return true;
-                if (!std.mem.eql(u8, d.name, "std::BufferedReader") or types[i].args.len != 1) break;
-                t = types[i].args[0];
+                if (!std.mem.eql(u8, d.name, "std::BufferedReader") or infoAt(types, i).args.len != 1) break;
+                t = infoAt(types, i).args[0];
             }
             return false;
         }
 
         /// `call`, of an instance called through `via` if it makes it.
         fn callVia(m: *@This(), c: C.Call, via: Types.Route) error{OutOfMemory}!u32 {
-            const called = m.table.sigs[c.func];
+            const called = m.table.sigAt(c.func).*;
             // A function a constraint grants: the type argument's own.
             if (called.kind == .constraint) {
                 const given = try m.ty(Type.ofNamed(called.owner.?));
                 const on = given.namedIndex() orelse return m.builtinImplementation(given, called.short, c.func, .constraint);
-                if (m.table.types()[on].param) return c.func;
+                if (m.table.typeAt(on).param) return c.func;
                 return m.implementation(on, called.short, c.func, .constraint);
             }
             if (c.type_args.len == 0) {
@@ -565,31 +566,31 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 // Made for a body no test reaches, and now reached: it is compiled, and so is
                 // each instance it calls, so its body is visited again, its errors shown at
                 // this call.
-                if (m.reached and !m.functions.items[x.index].reached) x.root = root;
+                if (m.reached and !C.functionRow(m.functions.items, x.index).reached) x.root = root;
                 if (m.reached) try m.reach(x.index);
                 return x.index;
             }
-            const sig = m.table.sigs[c.func];
+            const sig = m.table.sigAt(c.func).*;
             const types = m.table.list;
             // Its body is checked as any is, blamed on no instance.
             const blame = types.blame;
             types.blame = null;
             _ = try m.unchecked.check(m.functions.items, c.func);
             types.blame = blame;
-            const template = m.functions.items[c.func];
+            const template = C.functionRow(m.functions.items, c.func).*;
             var f = template;
-            if (m.emit) f.identity = try @import("body_identity.zig").instance(m.arena, types.list.items, template.identity, args);
+            if (m.emit) f.identity = try @import("body_identity.zig").instance(m.arena, types.typeSlice(), template.identity, args);
             f.generic = false;
             f.reached = m.reached;
             f.ret = if (sig.ret) |r| try types.subst(r, sig.type_params, args) else null;
             var base = if (types.blame) |b| b.base else types.argsSize(args);
             if (sig.owner_type) |o| {
-                // `subst` may add an instance, which moves `types.list.items`.
+                // `subst` may add an instance, which moves `types.typeSlice()`.
                 const owner = try types.subst(o, sig.type_params, args);
                 if (owner.namedIndex()) |k| {
-                    if (m.emit) f.owner = types.list.items[k].name;
+                    if (m.emit) f.owner = types.typeAt(k).name;
                     // Made for no body, as an equality operator used by a type a body holds.
-                    if (types.blame == null) base = types.list.items[k].base + types.argsSize(args[sig.owner_type_params..]);
+                    if (types.blame == null) base = types.typeAt(k).base + types.argsSize(args[sig.owner_type_params..]);
                 }
             }
             const index: u32 = @intCast(m.functions.items.len);
@@ -607,7 +608,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// even when written directly (`calls.zig`). Shown at the call that
         /// makes the instance (`Root`), once, else at `c`.
         fn maybeOfOptional(m: *@This(), c: C.Call, args: []const Type) !void {
-            const called = m.table.sigs[c.func];
+            const called = m.table.sigAt(c.func).*;
             const instance = m.instance orelse return;
             if (called.place != .maybe) return;
             const types = m.table.list;
@@ -620,10 +621,10 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 if (std.mem.eql(u8, u.src.name, at.file)) break u.src;
             } else return;
             const d = types.diags;
-            const hands = try typeNameIn(m.arena, types.list.items, called.ret.?, src);
+            const hands = try typeNameIn(m.arena, types.typeSlice(), called.ret.?, src);
             const in = try m.instanceName(instance.func, instance.args, src);
             const how = if (instance.root) |r| try d.print("`{s}`{s}, made by this call, calls it at {s}:{d}, where", .{ in, if (r.func == instance.func and std.mem.eql(Type, r.args, instance.args)) "" else try d.print(", reached from `{s}`", .{try m.instanceName(r.func, r.args, src)}), inner.file, inner.line }) else try d.print("in `{s}`", .{in});
-            const message = try d.print("`{s}` hands out `?mut {s}`, and {s} it is `?mut {s}`: a place that may be absent and holds an optional is not built", .{ try namedIn(m.arena, types.list.items, called, src), hands[1..], how, try typeNameIn(m.arena, types.list.items, ret.item(), src) });
+            const message = try d.print("`{s}` hands out `?mut {s}`, and {s} it is `?mut {s}`: a place that may be absent and holds an optional is not built", .{ try namedIn(m.arena, types.typeSlice(), called, src), hands[1..], how, try typeNameIn(m.arena, types.typeSlice(), ret.item(), src) });
             // Copied again once reached: one error, which is no longer `unreached`.
             for (d.items.items) |*x| if (x.line == at.line and x.col == at.col and std.mem.eql(u8, x.file, at.file) and std.mem.eql(u8, x.message, message)) {
                 if (m.reached) x.unreached = null;
@@ -643,7 +644,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// optional; a `??T` a call names is refused before, by `?T`'s line
         /// (`Types.unmetLine`). Shown once, where the writer can change it (`wireSpot`).
         fn optionalOnWire(m: *@This(), c: C.Call, args: []const Type, root: ?Root) !void {
-            const called = m.table.sigs[c.func];
+            const called = m.table.sigAt(c.func).*;
             if (called.kind != .declared or !called.src.in_std) return;
             const helper = std.mem.eql(u8, called.src.name, "std/serde/serde.kova");
             const write_presence = helper and std.mem.eql(u8, called.short, "write_presence");
@@ -656,7 +657,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             const src = spot.src;
             const types = m.table.list;
             const d = types.diags;
-            const inner = try typeNameIn(m.arena, types.list.items, args[0], src);
+            const inner = try typeNameIn(m.arena, types.typeSlice(), args[0], src);
             const shown = if (presence) try d.print("serde::Presence<{s}>", .{inner}) else try d.print("?{s}", .{inner});
             const verb = if (writes) "writes" else "reads";
             const in = try m.instanceName(c.func, args, src);
@@ -670,7 +671,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             // The root's instance, when it isn't the call's own.
             const made: ?[]const u8 = if (spot.root) |r| (if (r.func == c.func and std.mem.eql(Type, r.args, args)) null else try m.instanceName(r.func, r.args, src)) else null;
             const how = if (spot.field) |f|
-                try d.print("`{s}` is {f}, whose {s} {s}", .{ f.name, diag.an(try typeNameIn(m.arena, types.list.items, f.type, src)), if (spot.root) |r| try d.print("`{s}`", .{try m.instanceName(r.func, r.args, src)}) else "code", verb })
+                try d.print("`{s}` is {f}, whose {s} {s}", .{ f.name, diag.an(try typeNameIn(m.arena, types.typeSlice(), f.type, src)), if (spot.root) |r| try d.print("`{s}`", .{try m.instanceName(r.func, r.args, src)}) else "code", verb })
             else if (made) |r|
                 try d.print("`{s}`, made by this call, {s}", .{ r, verb })
             else
@@ -679,7 +680,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 try d.print("{s} {f}{s}: a `serde::Presence` has a null of its own, `Null`, and on the wire a null is one null, so a value that is null would read back as `Null`", .{ how, diag.an(shown), through })
             else
                 try d.print("{s} {f}{s}, an optional of an optional, which has no form on the wire: a null is one null there, so the inner optional's null would read back as the outer's", .{ how, diag.an(shown), through });
-            const item = try typeNameIn(m.arena, types.list.items, args[0].base(), src);
+            const item = try typeNameIn(m.arena, types.typeSlice(), args[0].base(), src);
             // A struct holding `T` as a field, where `T` is an optional of an optional itself,
             // has the same hole: past two nulls, an enum.
             const fix = if (presence)
@@ -708,11 +709,11 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             if (root) |r| {
                 if (!std.mem.startsWith(u8, r.loc.file, written)) {
                     if (m.unitAt(r.loc)) |at| return .{ .src = at.src, .at = at.at, .root = r };
-                } else if (if (r.from) |from| m.table.sigs[from].owner else null) |k| {
-                    const info = m.table.types()[k];
+                } else if (if (r.from) |from| m.table.sigAt(from).owner else null) |k| {
+                    const info = m.table.typeAt(k).*;
                     // What the written call names: its instance's type, and its type arguments.
                     var held: std.ArrayList(Type) = .empty;
-                    const sig = m.table.sigs[r.func];
+                    const sig = m.table.sigAt(r.func).*;
                     if (sig.owner_type) |o| try held.append(m.arena, try m.table.list.subst(o, sig.type_params, r.args));
                     try held.appendSlice(m.arena, r.args);
                     var fields: std.ArrayList(TypeInfo.Field) = .empty;
@@ -725,7 +726,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             }
             if (c.location()) |l| if (!std.mem.startsWith(u8, l.file, written)) if (m.unitAt(l)) |at| return .{ .src = at.src, .at = at.at };
             const x = m.instance orelse return null;
-            const sig = m.table.sigs[x.func];
+            const sig = m.table.sigAt(x.func).*;
             return .{ .src = sig.src, .at = sig.name_start };
         }
 
@@ -738,15 +739,15 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// The name of the instance of function `func` for `args`, as `reader` writes it:
         /// `Slots<?u32>.find`, `fill<?u32>`.
         fn instanceName(m: *@This(), func: u32, args: []const Type, reader: *const diag.Source) ![]const u8 {
-            const sig = m.table.sigs[func];
+            const sig = m.table.sigAt(func).*;
             const types = m.table.list;
             const name = if (sig.owner_type) |o| name: {
                 const owner = try types.subst(o, sig.type_params, args);
-                break :name try types.diags.print("{s}.{s}", .{ try typeNameIn(m.arena, types.list.items, owner, reader), sig.short });
+                break :name try types.diags.print("{s}.{s}", .{ try typeNameIn(m.arena, types.typeSlice(), owner, reader), sig.short });
             } else spelledIn(reader, sig.src, sig.name);
             const own_args = args[sig.owner_type_params..];
             if (own_args.len == 0) return name;
-            return types.diags.print("{s}<{s}>", .{ name, try typeArgsText(m.arena, types.list.items, own_args, reader) });
+            return types.diags.print("{s}<{s}>", .{ name, try typeArgsText(m.arena, types.typeSlice(), own_args, reader) });
         }
 
         /// The function a function value names, of type `t`: of a generic one, the instance
@@ -758,10 +759,10 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         pub fn funcValue(m: *@This(), x: @FieldType(C.Expr.Kind, "func"), t: Type) error{OutOfMemory}!u32 {
             const f = try m.call(.{ .func = x.func, .args = &.{}, .type_args = x.type_args });
             const ft = m.table.list.funcOf(t).?;
-            const sig = m.table.sigs[x.func];
+            const sig = m.table.sigAt(x.func).*;
             if (m.instance) |instance| try m.checkCallbackValue(instance, sig, ft);
             if (!m.emit) return f;
-            const locals = m.functions.items[f].body.locals;
+            const locals = C.functionRow(m.functions.items, f).body.locals;
             const thunk = for (ft.modes, 0..) |mode, k| {
                 if ((mode == .own) != locals[k].own and mode != .mut) break true;
             } else false;
@@ -783,7 +784,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             const layoutChanges = @import("functions.zig").callbackLayoutChanges;
             for (sig.params, ft.params, ft.modes) |p, t, mode| {
                 if (!layoutChanges(types, p, t, mode)) continue;
-                const enclosing = m.table.sigs[instance.func];
+                const enclosing = m.table.sigAt(instance.func).*;
                 var src = enclosing.src;
                 var at = enclosing.name_start;
                 if (instance.root) |r| for (m.table.units) |u| {
@@ -794,8 +795,8 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 };
                 const d = types.diags;
                 const in = try m.instanceName(instance.func, instance.args, src);
-                const name = try namedIn(m.arena, types.list.items, sig, src);
-                const callback = try typeNameIn(m.arena, types.list.items, t, src);
+                const name = try namedIn(m.arena, types.typeSlice(), sig, src);
+                const callback = try typeNameIn(m.arena, types.typeSlice(), t, src);
                 const message = if (sig.c_call_mark == .blocks)
                     try d.print("`{s}` uses `#c(blocks)` function `{s}` as a value whose parameter `{s}` borrows {f}, so an anonymous function could go to another thread", .{ in, name, p.name, diag.an(callback) })
                 else
@@ -821,23 +822,23 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// `via`: what calls it (see `Made`).
         fn implementation(m: *@This(), i: u32, name: []const u8, missing: u32, via: Types.Route) error{OutOfMemory}!u32 {
             const written = m.table.findAttached(i, name) orelse return missing;
-            const want = m.table.sigs[missing];
+            const want = m.table.sigAt(missing).*;
             const f = switch (want.kind) {
-                .dispatch, .constraint, .required => twins.forMark(m.table.sigs, written, want.arrow()),
+                .dispatch, .constraint, .required => twins.forMark(m.table.sigAt(written).*, written, want.arrow()),
                 .declared => written,
             };
             return m.instantiateImplementation(i, f, missing, via);
         }
 
         fn instantiateImplementation(m: *@This(), i: u32, f: u32, missing: u32, via: Types.Route) error{OutOfMemory}!u32 {
-            if (m.table.sigs[f].type_params.len == 0) {
+            if (m.table.sigAt(f).type_params.len == 0) {
                 if (m.reached) try m.reach(f);
                 return f;
             }
-            const args = m.table.types()[i].args;
+            const args = m.table.typeAt(i).args;
             // A malformed implementation may declare type parameters the type does not
             // give. Its signature has had its error; do not instantiate it in recovery.
-            if (m.table.sigs[f].type_params.len != args.len) return missing;
+            if (m.table.sigAt(f).type_params.len != args.len) return missing;
             return m.callVia(.{ .func = f, .args = &.{}, .type_args = args }, via);
         }
 
@@ -845,16 +846,16 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// (see `Types.lineOf`): the one `std` attaches to `t`, or of `?T`'s, its instance for
         /// `t`'s item. `missing` when there is none, as `implementation`.
         fn builtinImplementation(m: *@This(), t: Type, name: []const u8, missing: u32, via: Types.Route) error{OutOfMemory}!u32 {
-            const want = m.table.sigs[missing];
+            const want = m.table.sigAt(missing).*;
             const optional = t.isOptional();
             const written = for (m.table.builtins) |k| {
-                const sig = m.table.sigs[k];
+                const sig = m.table.sigAt(k).*;
                 if (!std.mem.eql(u8, sig.short, name)) continue;
                 const o = sig.builtin().?;
                 if (if (optional) o.isOptional() and sig.owner_type_params == 1 else o == t) break k;
             } else return missing;
             const f = switch (want.kind) {
-                .dispatch, .constraint, .required => twins.forMark(m.table.sigs, written, want.arrow()),
+                .dispatch, .constraint, .required => twins.forMark(m.table.sigAt(written).*, written, want.arrow()),
                 .declared => written,
             };
             if (optional) return m.callVia(.{ .func = f, .args = &.{}, .type_args = &.{t.item()} }, via);
@@ -882,7 +883,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 if (m.reached or m.marks.active) try m.reachTable(@intCast(k));
                 return @intCast(k);
             };
-            const it = m.table.types()[iface].iface.?;
+            const it = m.table.typeAt(iface).iface.?;
             const bases = try m.arena.alloc(u32, it.ancestors.len);
             for (it.ancestors, bases) |a, *b| b.* = try m.tableOf(impl, a);
             const fns = try m.arena.alloc(?u32, it.slots.len);
@@ -926,8 +927,8 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             defer m.reached = was;
             while (m.queue.pop()) |index| {
                 const x = m.made.items[m.by_index.get(index).?];
-                const f = m.functions.items[index];
-                const sig = m.table.sigs[x.func];
+                const f = C.functionRow(m.functions.items, index).*;
+                const sig = m.table.sigAt(x.func).*;
                 m.from = sig.type_params;
                 m.to = x.args;
                 m.reached = f.reached;
@@ -936,12 +937,12 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 m.instance = x;
                 m.marks.active = m.validate_marks;
                 const defaults = @import("field_defaults.zig");
-                const uses = defaults.usesOf(m.table, &m.table.sigs[x.func]);
+                const uses = defaults.usesOf(m.table, m.table.sigAt(x.func));
                 const errors = m.table.list.diags.items.items.len;
                 try defaults.resolveUses(m.table, uses, m.from, m.to, &bindings);
-                const body = try m.walkBody(m.functions.items[x.func].body, m.emit and f.reached, &bindings);
-                if (body == .copied) m.functions.items[index].body = body.copied;
-                try m.needs(m.functions.items[index], body.formats());
+                const body = try m.walkBody(C.functionRow(m.functions.items, x.func).body, m.emit and f.reached, &bindings);
+                if (body == .copied) C.functionRow(m.functions.items, index).body = body.copied;
+                try m.needs(C.functionRow(m.functions.items, index).*, body.formats());
                 try m.recordErrors(errors, m.unchecked.erred[x.func]);
                 try m.marks.finish(index);
             }
@@ -992,10 +993,10 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
     };
     const count = functions.items.len;
     const sources = if (emit) try arena.alloc(C.Body, count) else null;
-    if (sources) |bodies| for (functions.items, bodies) |f, *b| {
+    if (sources) |bodies| for (C.functionRows(functions.items), bodies) |f, *b| {
         b.* = f.body;
     };
-    const validate_marks = for (table.sigs) |sig| {
+    const validate_marks = for (table.allSigs()) |sig| {
         if (sig.c_call_mark != null) break true;
     } else for (tests) |t| {
         if (t.c_call_mark != null) break true;
@@ -1003,7 +1004,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
     var m: Mono = .{ .arena = arena, .table = table, .functions = functions, .every = every, .emit = emit, .visited = try arena.alloc(bool, count), .sources = sources, .unchecked = unchecked, .marks = .{ .arena = arena }, .validate_marks = validate_marks };
     @memset(m.visited, false);
     // The functions the calls of the tests and `main` reach (see `check`), then the tests.
-    for (0..count) |i| if (functions.items[i].reached) try m.visitDeclared(@intCast(i));
+    for (0..count) |i| if (C.functionRow(functions.items, i).reached) try m.visitDeclared(@intCast(i));
     m.reached = true;
     m.caller = null;
     m.caller_index = null;
@@ -1045,8 +1046,8 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 try held.append(arena, t.unionValue());
                 try held.append(arena, t.unionError());
             } else if (t.namedIndex()) |k| {
-                const info = table.types()[k];
-                const d = table.types()[info.decl(k)];
+                const info = table.typeAt(k).*;
+                const d = table.typeAt(info.decl(k)).*;
                 if (info.pointer or info.iface != null) {
                     // A raw pointer is written as `*`.
                 } else {
@@ -1085,9 +1086,9 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 if (!m.used.contains(k) or done.contains(k)) continue;
                 try done.put(arena, k, {});
                 made = true;
-                const info = table.types()[k];
+                const info = table.typeAt(k).*;
                 if (info.open or info.param or info.iface != null) continue;
-                const d = table.types()[info.decl(k)];
+                const d = table.typeAt(info.decl(k)).*;
                 var found: TypeFns = .{ .type = k };
                 for ([_]StdIface{ .eq, .ord, .hash }) |si| if (d.std_ifaces.contains(si)) {
                     // An instance whose fields don't compare, or don't hash, has neither.
@@ -1177,11 +1178,11 @@ pub fn operandTypeParams(arena: Allocator, src: *const diag.Source, o: ast.Name,
 }
 
 pub fn inheritConstraints(arena: Allocator, diags: *diag.List, store: *Types, src: *const diag.Source, base: []const u8, scope: []const Scoped, params: []const Type, fresh: ?[]const ast.TypeParam) !void {
-    const types = store.list.items;
+    const types = store.typeSlice();
     for (scope, params, 0..) |x, p, i| {
         const written_here = if (fresh) |names| names[i] else null;
-        const mine = &types[x.type.namedIndex().?];
-        const theirs = types[p.namedIndex().?];
+        const mine = infoAt(types, x.type.namedIndex().?);
+        const theirs = infoAt(types, p.namedIndex().?).*;
         mine.is_error = mine.is_error or theirs.is_error;
         if (written_here) |n| for (std.enums.values(Numeric)) |k| if (mine.numeric.contains(k) and theirs.numeric.contains(k)) {
             const at = for (n.constraints) |q| {
@@ -1204,12 +1205,12 @@ pub fn inheritConstraints(arena: Allocator, diags: *diag.List, store: *Types, sr
         };
         mine.std_ifaces.setUnion(theirs.std_ifaces);
         if (theirs.constraints.len == 0) continue;
-        if (written_here) |n| for (mine.constraints) |c| for (theirs.constraints) |k| if (types[k].iface.?.reaches(k, c)) {
+        if (written_here) |n| for (mine.constraints) |c| for (theirs.constraints) |k| if (infoAt(types, k).iface.?.reaches(k, c)) {
             const at = for (n.constraints) |q| {
-                if (std.mem.eql(u8, q.text, spelledIn(src, types[c].src, types[c].name))) break q.start;
+                if (std.mem.eql(u8, q.text, spelledIn(src, infoAt(types, c).src, infoAt(types, c).name))) break q.start;
             } else n.name.start;
-            const via = if (k == c) "" else try diags.print(", which `{s}` extends", .{spelledIn(src, types[k].src, types[k].name)});
-            try report(diags, src, at, "inherited-constraint", try diags.print("`{s}` is constrained by `{s}` already, on `{s}`'s declaration{s}, and a function attached to it has the type's constraints without repeating them", .{ n.name.text, spelledIn(src, types[c].src, types[c].name), base, via }), try diags.print("remove `{s}` here; a constraint written here adds one the type doesn't have", .{spelledIn(src, types[c].src, types[c].name)}));
+            const via = if (k == c) "" else try diags.print(", which `{s}` extends", .{spelledIn(src, infoAt(types, k).src, infoAt(types, k).name)});
+            try report(diags, src, at, "inherited-constraint", try diags.print("`{s}` is constrained by `{s}` already, on `{s}`'s declaration{s}, and a function attached to it has the type's constraints without repeating them", .{ n.name.text, spelledIn(src, infoAt(types, c).src, infoAt(types, c).name), base, via }), try diags.print("remove `{s}` here; a constraint written here adds one the type doesn't have", .{spelledIn(src, infoAt(types, c).src, infoAt(types, c).name)}));
             break;
         };
         var all: std.ArrayList(u32) = .empty;
@@ -1228,7 +1229,7 @@ pub fn attachTo(arena: Allocator, diags: *diag.List, resolver: *Resolver, type_b
     const lt: ?usize = if (base.len < o.text.len) base.len else null;
     if (typeIndex(resolver.type_by_name, resolver.fileOf(src), base)) |s| {
         resolver.used[s] = true;
-        const info = resolver.types.list.items[s];
+        const info = resolver.types.typeAt(s).*;
         if (info.in_test_file and !in_test_file) try testOnlyType(diags, src, .{ .text = base, .start = o.start }, info);
         if (info.alias != null) {
             try report(diags, src, o.start, "alias-attach", try diags.print("`{s}` is a type alias, not a type declaration: it has no functions of its own", .{base}), "attach the function to the original struct or enum in its module, or write a plain function");
@@ -1299,9 +1300,9 @@ pub fn attachTo(arena: Allocator, diags: *diag.List, resolver: *Resolver, type_b
         }
         // The type's own type parameters, which the body is checked with after an error.
         const own = try arena.alloc(Scoped, params.len);
-        for (own, params) |*x, p| x.* = .{ .name = resolver.types.list.items[p.namedIndex().?].name, .type = p };
+        for (own, params) |*x, p| x.* = .{ .name = resolver.types.typeAt(p.namedIndex().?).name, .type = p };
         const fallback: Attached = .{ .decl = s, .type = Type.ofNamed(s), .scope = own };
-        const own_names = try typeArgsText(arena, resolver.types.list.items, params, src);
+        const own_names = try typeArgsText(arena, resolver.types.typeSlice(), params, src);
         const header = try attachedHeader(diags, f, base, own_names);
         if (names.len != params.len) {
             try report(diags, src, o.start, "type-arguments", try diags.print("`{s}` is generic, so a function attached to it names a type parameter for each of its {d} after it, as its declaration does", .{ base, params.len }), try diags.print("write `{s}`", .{header}));
@@ -1369,7 +1370,7 @@ pub fn attachTo(arena: Allocator, diags: *diag.List, resolver: *Resolver, type_b
     } else if (f.on_value) {
         // A plain function would take the missing type too.
         var near: Nearest = .{ .name = o.text };
-        for (resolver.types.list.items, 0..) |s, k| if (s.isDecl(@intCast(k)) and !s.src.in_std) near.add(spelledIn(src, s.src, s.name), spelledIn(src, s.src, s.name));
+        for (resolver.types.allTypes(), 0..) |s, k| if (s.isDecl(@intCast(k)) and !s.src.in_std) near.add(spelledIn(src, s.src, s.name), spelledIn(src, s.src, s.name));
         const fix = try near.fix(diags.arena) orelse try diags.print("declare `struct {s} {{ … }}` in the module", .{o.text});
         try report(diags, src, o.start, "unknown-type", try diags.print("there is no struct `{s}` in this module to declare `{s}` on", .{ o.text, f.name.text }), fix);
     } else {
@@ -1390,7 +1391,7 @@ fn returnedType(resolver: *Resolver, src: *const diag.Source, f: ast.Fn) ?[]cons
     const base = text[0 .. lt orelse text.len];
     const file = resolver.fileOf(src);
     const s = typeIndex(resolver.type_by_name, file, base) orelse return null;
-    const info = resolver.types.list.items[s];
+    const info = resolver.types.typeAt(s).*;
     if (info.iface != null or info.alias != null or !sameModule(info.src, src)) return null;
     const count = if (info.generic != null) info.args.len else 0;
     const at = lt orelse return if (count == 0) text else null;
@@ -1725,13 +1726,13 @@ pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo)
         field: u32,
 
         pub fn of(e: @This(), list: []const TypeInfo) *TypeInfo.Field {
-            const t = list[e.s];
+            const t = infoAt(list, e.s).*;
             return if (e.variant) |v| &t.variants.?[v].fields[e.field] else &t.fields[e.field];
         }
 
         /// As a message in the file `reader` writes it: `Line.from`, or `Expr.Neg.arg`.
         pub fn owner(e: @This(), a: Allocator, list: []const TypeInfo, reader: *const diag.Source) ![]const u8 {
-            const t = list[e.s];
+            const t = infoAt(list, e.s).*;
             return namedIn(a, list, if (e.variant) |v| t.variantRecord(v) else t.record(), reader);
         }
     };
@@ -1745,9 +1746,9 @@ pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo)
 
         pub fn visit(w: *@This(), s: u32) error{OutOfMemory}!void {
             w.state[s] = .open;
-            if (w.types[s].variants) |variants| {
+            if (infoAt(w.types, s).variants) |variants| {
                 for (variants, 0..) |v, n| try w.fields(s, @intCast(n), v.fields);
-            } else try w.fields(s, null, w.types[s].fields);
+            } else try w.fields(s, null, infoAt(w.types, s).fields);
             w.state[s] = .done;
         }
 
@@ -1770,18 +1771,18 @@ pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo)
             while (w.path.items[start].s != t) start -= 1;
             const edges = w.path.items[start..];
             // The error is reported in the file of the first type of the cycle.
-            const reader = w.types[edges[0].s].src;
+            const reader = infoAt(w.types, edges[0].s).src;
             var how: std.ArrayList(u8) = .empty;
             for (edges, 0..) |e, k| {
                 const f = e.of(w.types);
                 const sep = if (k == 0) "" else if (k + 1 == edges.len) ", and " else ", ";
-                if (w.types[e.s].array != null) {
+                if (infoAt(w.types, e.s).array != null) {
                     try how.print(w.arena, "{s}`{s}` holds `{s}`s in place", .{ sep, try e.owner(w.arena, w.types, reader), try typeNameIn(w.arena, w.types, f.type, reader) });
                     continue;
                 }
                 try how.print(w.arena, "{s}`{s}.{s}` is {f}", .{ sep, try e.owner(w.arena, w.types, reader), f.name, diag.an(try typeNameIn(w.arena, w.types, f.type, reader)) });
             }
-            const message = try w.diags.print("`{s}` holds itself, so it would have no end: {s}", .{ spelledIn(reader, reader, w.types[edges[0].s].name), how.items });
+            const message = try w.diags.print("`{s}` holds itself, so it would have no end: {s}", .{ spelledIn(reader, reader, infoAt(w.types, edges[0].s).name), how.items });
             try w.reportCycle(edges, message);
             // The field that closes the cycle has had its error, and has no type from here
             // on, so a walk of the fields ends.
@@ -1790,12 +1791,12 @@ pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo)
 
         fn reportCycle(w: *@This(), edges: []const Edge, message: []const u8) !void {
             const first = edges[0];
-            const reader = w.types[first.s].src;
+            const reader = infoAt(w.types, first.s).src;
             const at = first.of(w.types).start;
             const code = "recursive-type";
             // C reads an export struct by value. Breaking a cycle at another edge
             // cannot make a non-C-layout field fit into that struct either.
-            for (edges) |e| if (w.types[e.s].exported) {
+            for (edges) |e| if (infoAt(w.types, e.s).exported) {
                 return w.diags.add(reader, at, code, message, @import("exports.zig").finiteLayoutFix);
             };
             // Prefer to keep the field types as written. Otherwise a list can replace an
@@ -1806,12 +1807,12 @@ pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo)
                 // Only written fields can change. Inspect the declaration, not an instance
                 // whose field type might stand for a parameter in the source.
                 var decl = e;
-                decl.s = w.types[e.s].generic orelse e.s;
-                const owner = &w.types[decl.s];
+                decl.s = infoAt(w.types, e.s).generic orelse e.s;
+                const owner = infoAt(w.types, decl.s);
                 if (owner.array != null or owner.c_record != null) continue;
                 const ty = decl.of(w.types).type;
                 const i = ty.base().namedIndex() orelse continue;
-                const target = &w.types[i];
+                const target = infoAt(w.types, i);
                 const repair: Repair = if (target.array != null and target.generic != i)
                     .list
                 else if (!target.canHoldIndirect())
@@ -1825,12 +1826,12 @@ pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo)
             }
             const chosen = best orelse return w.diags.add(reader, at, code, message, "change a field on the cycle to hold its values elsewhere, for example in a `List`");
             const e = chosen.edge;
-            const owner = &w.types[e.s];
+            const owner = infoAt(w.types, e.s);
             const f = e.of(w.types);
             const here = reader == owner.src and at == f.start;
             const fix = switch (chosen.repair) {
                 .list => blk: {
-                    const item = w.types[chosen.target].args[0];
+                    const item = infoAt(w.types, chosen.target).args[0];
                     const replacement = try w.diags.print("List<{s}>", .{try typeNameIn(w.arena, w.types, item, owner.src)});
                     const where = if (here) "" else try w.diags.print("for `{s}.{s}`, ", .{ try e.owner(w.arena, w.types, reader), f.name });
                     const null_note = if (f.type.isOptional()) ", and an empty list stands for `null`" else "";

@@ -11,6 +11,7 @@
 //! (`heldEnd`); each fix holds it. `let _ =` of any other value whose drop runs a `cleanup`
 //! drops it at once, Rust's `let _ = lock()` (`discardedCleanup`).
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
@@ -353,7 +354,7 @@ pub fn heldUse(c: *Checker, e: *const ast.Expr, t: Type) ![]const u8 {
 /// Whether `t` is `std`'s `fs::Lock`.
 fn isLock(c: *Checker, t: Type) bool {
     const i = t.namedIndex() orelse return false;
-    const info = c.table.types()[i];
+    const info = c.table.typeAt(i).*;
     return info.src.in_std and std.mem.eql(u8, info.name, "fs::Lock");
 }
 
@@ -416,7 +417,7 @@ pub fn discardedCleanup(c: *Checker, l: ast.Local, v: *const C.Expr, keep: ?Chec
 /// made does nothing a reader can see.
 pub fn heldOnly(c: *Checker, t: Type) bool {
     const i = t.namedIndex() orelse return false;
-    if (!c.table.types()[i].drops) return false;
+    if (!c.table.typeAt(i).drops) return false;
     return (heldWhy(c, t) catch return false) == null;
 }
 
@@ -424,7 +425,7 @@ pub fn heldOnly(c: *Checker, t: Type) bool {
 /// words; null for none, a type held only for its drop.
 fn heldWhy(c: *Checker, t: Type) !?[]const u8 {
     const i = t.namedIndex() orelse return "it is no struct";
-    const info = c.table.types()[i];
+    const info = c.table.typeAt(i).*;
     if (info.param) return "it is a type parameter, which may be any type";
     if (info.isEnum()) return "its variant is read by a `match`";
     if (c.table.list.mutexOf(t) != null) return "its data is reached by `lock`";
@@ -436,7 +437,7 @@ fn heldWhy(c: *Checker, t: Type) !?[]const u8 {
     var it = named.iterator();
     if (it.next()) |k| return try c.print("it implements `{s}`, whose functions read it", .{k.name()});
     const decl = info.decl(i);
-    if (c.table.value_fns.get(decl)) |k| return try c.print("its function `{s}` reads it", .{c.table.sigs[k].short});
+    if (c.table.value_fns.get(decl)) |k| return try c.print("its function `{s}` reads it", .{c.table.sigAt(k).short});
     return null;
 }
 
@@ -455,8 +456,8 @@ fn holdsHeld(c: *Checker, t: Type, seen: *std.DynamicBitSetUnmanaged) bool {
     const i = b.namedIndex() orelse return false;
     if (seen.isSet(i)) return false;
     seen.set(i);
-    const info = c.table.types()[i];
-    if (std.mem.eql(u8, c.table.types()[info.decl(i)].name, slice_decl)) return false;
+    const info = c.table.typeAt(i).*;
+    if (std.mem.eql(u8, c.table.typeAt(info.decl(i)).name, slice_decl)) return false;
     for (info.args) |a| if (holdsHeld(c, a, seen)) return true;
     for (info.fields) |f| if (holdsHeld(c, f.type, seen)) return true;
     for (info.variants orelse &.{}) |v| for (v.fields) |f| if (holdsHeld(c, f.type, seen)) return true;
@@ -496,8 +497,8 @@ fn runsCleanup(types: []const TypeInfo, t: Type, seen: *std.DynamicBitSetUnmanag
     // A type that holds itself, through an `indirect` field, is searched once.
     if (seen.isSet(i)) return false;
     seen.set(i);
-    const info = types[i];
-    const decl = types[info.decl(i)].name;
+    const info = infoAt(types, i).*;
+    const decl = infoAt(types, info.decl(i)).name;
     if (std.mem.eql(u8, decl, slice_decl)) return false;
     if (items and info.src.in_std) for (memory_only) |m| if (std.mem.eql(u8, decl, m)) {
         for (info.args) |a| if (runsCleanup(types, a, seen, items)) return true;

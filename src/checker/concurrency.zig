@@ -24,6 +24,7 @@
 //! (`LocalDecl.tasks.locked`), so a view of it is a view of a local of the block, as a narrowed
 //! `?T` is read in place. A second `lock` of the same place inside the block is an error.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const threadWhy = @import("interfaces.zig").threadWhy;
 const threadFix = @import("interfaces.zig").threadFix;
@@ -766,7 +767,7 @@ pub fn spawnStmt(c: *Checker, s: ast.Stmt, at: SpawnAt) !?C.Stmt {
                     return null;
                 },
                 .call => |checked| {
-                    const sig = c.table.sigs[checked.func];
+                    const sig = c.table.sigAt(checked.func).*;
                     if (sig.ret != null) {
                         const ret = try c.callRet(checked);
                         try c.report(m.name.start, "spawn-place", try c.print("`{s}` returns {f}, and at the `}}` it would go nowhere: a result is written at the `}}` by a method that gives nothing", .{ try c.named(sig), diag.an(try c.tn(ret orelse .void)) }), write_fix);
@@ -1035,7 +1036,7 @@ pub fn spawnCall(c: *Checker, sp: *const ast.Expr, try_: ?*const ast.Expr) !*C.E
             };
             switch (m) {
                 .call => |checked| {
-                    const sig = c.table.sigs[checked.func];
+                    const sig = c.table.sigAt(checked.func).*;
                     written = if (sig.on_value) try std.mem.concat(c.arena, *ast.Expr, &.{ &.{call.object}, call.args }) else call.args;
                     break :blk checked;
                 },
@@ -1055,7 +1056,7 @@ pub fn spawnCall(c: *Checker, sp: *const ast.Expr, try_: ?*const ast.Expr) !*C.E
             return c.err_expr;
         },
     };
-    const sig = c.table.sigs[checked.func];
+    const sig = c.table.sigAt(checked.func).*;
     const callee = try c.calleeName(x_call, checked);
     if (sig.view != null) {
         try c.report(x_call.start, "spawn-view", try c.print("`{s}` returns a view into its argument, which the task's result would outlive", .{callee}), "spawn a function that returns an owner, as one that returns `.clone()` of the view");
@@ -1130,8 +1131,8 @@ pub fn spawnCall(c: *Checker, sp: *const ast.Expr, try_: ?*const ast.Expr) !*C.E
                 }
                 // The place a call hands out, made where it stands, inside the block.
                 if (c.locals.items[path.local.?].binding) |b| if (b.stands) {
-                    const named = try c.freshNamed(c.table.sigs[b.call.?].short);
-                    try c.report(at, "spawn-borrow", try c.print("`{s}` is the place `{s}` hands out, found inside {s}, and the task changes it until the `}}`: a place a task borrows with `mut` is found outside the block, where what it lies in stays borrowed until the task has ended", .{ b.subject, try c.named(c.table.sigs[b.call.?]), bname }), try c.print("name it above the block, `let {s} = mut {s}`, and give the task `{s}` instead", .{ named, b.subject, named }));
+                    const named = try c.freshNamed(c.table.sigAt(b.call.?).short);
+                    try c.report(at, "spawn-borrow", try c.print("`{s}` is the place `{s}` hands out, found inside {s}, and the task changes it until the `}}`: a place a task borrows with `mut` is found outside the block, where what it lies in stays borrowed until the task has ended", .{ b.subject, try c.named(c.table.sigAt(b.call.?).*), bname }), try c.print("name it above the block, `let {s} = mut {s}`, and give the task `{s}` instead", .{ named, b.subject, named }));
                     ok = false;
                     continue;
                 };
@@ -1325,7 +1326,7 @@ const Receiver = struct { func: u32, type: Type };
 /// `std::Cleanup` (`holdsCleanup`): one that only reads a receiver of another type gets
 /// `unused-own`, whose fix borrows it again.
 fn receiverFix(c: *Checker, r: Receiver, arg: []const u8, moved: ?[]const u8, owner: ?[]const u8, block: []const u8) ![]const u8 {
-    const sig = c.table.sigs[r.func];
+    const sig = c.table.sigAt(r.func).*;
     const above = if (owner) |o| try c.print("declare `{s}` above {s}, and the task borrows it", .{ o, block }) else try c.print("make it above {s}, in a local the task borrows", .{block});
     const m = moved orelse return above;
     if (!try c.holdsCleanup(r.type)) return above;
@@ -1524,9 +1525,9 @@ pub fn borrowMetIn(c: *Checker, p: Path, shown: Path, at: u32, how: ?[]const u8,
 
 /// Which of `std`'s channel types type `s` is an instance of, if any.
 pub fn channelKind(c: *Checker, s: u32) ?enum { channel, sender, receiver } {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (!info.src.in_std or info.param) return null;
-    const d = c.table.types()[info.decl(s)].name;
+    const d = c.table.typeAt(info.decl(s)).name;
     if (std.mem.eql(u8, d, "std::Channel")) return .channel;
     if (std.mem.eql(u8, d, "std::Sender")) return .sender;
     if (std.mem.eql(u8, d, "std::Receiver")) return .receiver;
@@ -1546,7 +1547,7 @@ pub fn waitCapability(c: *Checker) []const u8 {
 pub fn channelHabit(c: *Checker, at: u32, s: u32, object: *const ast.Expr, name: []const u8, on_type: bool) !bool {
     const kind = channelKind(c, s) orelse return false;
     const x = c.source(object);
-    const t = try c.named(c.table.types()[s]);
+    const t = try c.named(c.table.typeAt(s).*);
     const io = waitCapability(c);
     const nowait = [_][]const u8{ "try_send", "send_now", "offer", "try_recv", "try_receive", "receive_now", "recv_timeout", "send_timeout", "poll", "try_next", "try_take" };
     const counts = [_][]const u8{ "len", "length", "size", "count", "is_empty", "is_full", "capacity", "cap" };
@@ -1705,7 +1706,7 @@ fn collectEnds(c: *Checker, value: *const C.Expr, into: ?*const EndField, how: R
     switch (value.kind) {
         .struct_lit => |lit| {
             if (lit.view or lit.borrowed or c.isPlain(value.type)) return;
-            const info = c.table.types()[value.type.namedIndex() orelse return];
+            const info = c.table.typeAt(value.type.namedIndex() orelse return).*;
             for (lit.fields, info.fields) |v, f| {
                 const field: EndField = .{ .parent = into, .name = f.name };
                 try collectEnds(c, v, if (how.collection) into else &field, how, out);
@@ -1722,7 +1723,7 @@ fn collectEnds(c: *Checker, value: *const C.Expr, into: ?*const EndField, how: R
         },
         .call => |call| {
             if (call.through != null or call.args.len != 1 or call.args[0].kind != .own_items) return;
-            const sig = c.table.sigs[call.func];
+            const sig = c.table.sigAt(call.func).*;
             if (sig.src.in_std and @import("calls.zig").isListFrom(c.table.types(), sig))
                 try collectEnds(c, call.args[0].kind.own_items, into, .{ .collection = true, .clone = how.clone }, out);
         },
@@ -1740,7 +1741,7 @@ fn checkedEndPlace(c: *Checker, v: *const C.Expr) Allocator.Error!?Path {
             if (f.arm != null) return null;
             const s = f.object.type.namedIndex() orelse return null;
             var p = try checkedEndPlace(c, f.object) orelse return null;
-            p.fields = try std.mem.concat(c.arena, []const u8, &.{ p.fields, &.{c.table.types()[s].fields[f.index].name} });
+            p.fields = try std.mem.concat(c.arena, []const u8, &.{ p.fields, &.{c.table.typeAt(s).fields[f.index].name} });
             return p;
         },
         .taken => |take| {
@@ -1749,7 +1750,7 @@ fn checkedEndPlace(c: *Checker, v: *const C.Expr) Allocator.Error!?Path {
             for (take.path, names) |part, *name| {
                 if (part.variant != null) return null;
                 const s = t.namedIndex() orelse return null;
-                const field = c.table.types()[s].fields[part.field];
+                const field = c.table.typeAt(s).fields[part.field];
                 name.* = field.name;
                 t = field.type;
             }
@@ -1789,7 +1790,7 @@ fn channelEndType(c: *Checker, end: Path) Type {
     var t = c.locals.items[end.local.?].type.base();
     for (end.fields) |f| {
         const s = t.namedIndex().?;
-        t = c.table.types()[s].fields[c.table.types()[s].field(f).?].type.base();
+        t = c.table.typeAt(s).fields[c.table.typeAt(s).field(f).?].type.base();
     }
     return t;
 }
@@ -1799,8 +1800,8 @@ fn channelAt(c: *Checker, p: Path) ?u32 {
     var t = c.locals.items[p.local.?].type.base();
     for (p.fields) |f| {
         const s = t.namedIndex() orelse return null;
-        const k = c.table.types()[s].field(f) orelse return null;
-        t = c.table.types()[s].fields[k].type.base();
+        const k = c.table.typeAt(s).field(f) orelse return null;
+        t = c.table.typeAt(s).fields[k].type.base();
     }
     const s = t.namedIndex() orelse return null;
     return if (channelKind(c, s) == .channel) s else null;
@@ -1815,7 +1816,7 @@ fn pairedAt(c: *Checker, p: Path) bool {
     for (p.fields) |name| {
         if (v.kind != .struct_lit) break;
         const s = v.type.namedIndex() orelse return false;
-        const field = c.table.types()[s].field(name) orelse return false;
+        const field = c.table.typeAt(s).field(name) orelse return false;
         v = v.kind.struct_lit.fields[field];
     }
     return v.kind == .call;
@@ -1902,16 +1903,16 @@ fn mayHold(c: *Checker, t: Type, h: Type, sent: bool, seen: *std.DynamicBitSetUn
     if (seen.isSet(i)) return false;
     seen.set(i);
     const types = c.table.types();
-    const info = types[i];
+    const info = infoAt(types, i).*;
     if (info.iface) |it| {
-        for (it.slots) |slot| for (c.table.sigs[slot.sig].params) |param| {
+        for (it.slots) |slot| for (c.table.sigAt(slot.sig).params) |param| {
             var taken = try std.DynamicBitSetUnmanaged.initEmpty(c.arena, types.len);
             taken.set(i);
             if (try mayHold(c, param.type, h, false, &taken)) return true;
         };
         return false;
     }
-    if (std.mem.eql(u8, types[info.decl(i)].name, slice_decl)) return false;
+    if (std.mem.eql(u8, infoAt(types, info.decl(i)).name, slice_decl)) return false;
     if (sent and channelKind(c, i) != null) for (info.args) |a| {
         var carried = try std.DynamicBitSetUnmanaged.initEmpty(c.arena, types.len);
         if (try mayHold(c, a, h, false, &carried)) return true;
@@ -2132,7 +2133,7 @@ pub fn heldSender(c: *Checker, e: *const ast.Expr) !void {
     }
     // Borrowed: the caller keeps the sender until the call ends.
     if (l.param) {
-        const rx = try c.tn(c.table.types()[s].fields[c.table.types()[s].field("receiver").?].type);
+        const rx = try c.tn(c.table.typeAt(s).fields[c.table.typeAt(s).field("receiver").?].type);
         return c.report(at, "receive-holds-sender", try c.print("this receive could never see `{s}` close: `{s}` is borrowed, so the caller holds its sender, `{s}`, until this call ends", .{ ch, l.name, where.text }), try c.print("take the receiver alone, a `{s}` parameter, and pass the channel's `receiver` once the caller has closed its sender", .{rx}));
     }
     const moved_some = l.flow.moved != null or for (l.flow.parts) |m| {
@@ -2161,7 +2162,7 @@ pub fn drainEnd(c: *Checker, d: ReceiveDrain, back: State) !void {
 
 fn channelNew(c: *Checker, v: *const C.Expr) bool {
     if (v.kind != .call or v.kind.call.through != null) return false;
-    const sig = c.table.sigs[v.kind.call.func];
+    const sig = c.table.sigAt(v.kind.call.func).*;
     return sig.src.in_std and std.mem.eql(u8, sig.name, "std::Channel<T>.new");
 }
 
@@ -2355,7 +2356,7 @@ pub fn givenWrong(c: *Checker, arg: *const ast.Expr, p: Signature.Param) !bool {
     if (p.own) return false;
     const x = c.source(arg);
     const at = ownAt(c, arg);
-    if (p.type.namedIndex()) |k| if (c.table.types()[k].iface != null and c.table.list.capability(p.type) == null) {
+    if (p.type.namedIndex()) |k| if (c.table.typeAt(k).iface != null and c.table.list.capability(p.type) == null) {
         try c.report(at, "not-built", try c.print("`own x` for a parameter that takes an interface, `{s}: {s}`, is not built yet", .{ p.name, try c.tn(p.type) }), "give the task a value of the type itself: declare a function that takes it with `own` and calls this one, and spawn a call of that");
         return true;
     };
@@ -2392,7 +2393,7 @@ fn staticWhat(c: *Checker, e: *const ast.Expr, t: Type) ?[]const u8 {
         // One for a type that is no optional has its error when the argument is checked.
         .null => if (t.isOptional() and !c.isPlain(t)) return "a literal, which outlives every task",
         else => if (c.constOf(e)) |k| {
-            const ct = c.table.consts.list[k].type;
+            const ct = c.table.consts.at(k).type;
             if (ct == .err or c.isPlain(ct)) return null;
             return if (e.kind == .index) "an item of a constant, whose value outlives every task" else "a constant, whose value outlives every task";
         },

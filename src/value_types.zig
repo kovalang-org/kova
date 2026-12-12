@@ -1,5 +1,6 @@
 //! Canonical checked value types and their target-independent shapes.
 
+const declAt = @import("checked.zig").declAt;
 const std = @import("std");
 const C = @import("checked.zig");
 
@@ -103,7 +104,7 @@ pub const ValueTypeId = struct {
 };
 
 fn declaration(types: []const C.TypeDecl, t: C.Type) ?*const C.TypeDecl {
-    return if (t.namedIndex()) |i| &types[i] else null;
+    return if (t.namedIndex()) |i| declAt(types, i) else null;
 }
 
 fn owns(types: []const C.TypeDecl, t: C.Type) bool {

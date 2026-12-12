@@ -1,4 +1,5 @@
 //! Read-only image closure and the scalar coverage matrix. No body emission here.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const Opt = @import("opt/pipeline.zig");
 const C = @import("../checked.zig");
@@ -286,7 +287,7 @@ pub const Plan = struct {
         const checked = p.entries.items.len;
         for (0..checked) |i| {
             const e = p.entries.items[i];
-            if (p.module.functions[e.function].c_call_mark != .blocks or e.shape == null) continue;
+            if (p.module.functionAt(e.function).c_call_mark != .blocks or e.shape == null) continue;
             const body: G.Entry = @fromBackingInt(@intCast(p.entries.items.len));
             const run: G.Entry = @fromBackingInt(@backingInt(body) + 1);
             var copy = e;
@@ -356,12 +357,12 @@ pub const Plan = struct {
 
     pub fn drop(p: *const Plan, g: *G.Graph, ty: F.ValueTypeId, address: G.Value) Error!void {
         const plain_tables = p.release and !p.trace and p.sanitizer == .none and p.optimise.passes.contains(.@"inline");
-        try p.cleanup.emit(g, p.module.types, p.cleanupEntry(0), ty, address, null, plain_tables);
+        try p.cleanup.emit(g, p.module.typeDecls(), p.cleanupEntry(0), ty, address, null, plain_tables);
     }
 
     pub fn dropSuffix(p: *const Plan, g: *G.Graph, ty: F.ValueTypeId, address: G.Value, start: G.Value) Error!void {
         std.debug.assert(ty.mode == .item_run);
-        try p.cleanup.emit(g, p.module.types, p.cleanupEntry(0), ty, address, start, false);
+        try p.cleanup.emit(g, p.module.typeDecls(), p.cleanupEntry(0), ty, address, start, false);
     }
 
     pub fn cleanupEntry(p: *const Plan, ordinal: u32) G.Entry {
@@ -376,7 +377,7 @@ pub const Plan = struct {
     /// one of them is.
     fn cGap(p: *Plan, gap_: Gap, typed: Typed) !void {
         var g = gap_;
-        if (try Foreign.disputed(p.a, p.module.types, p.convention, typed.result, typed.params)) |t| {
+        if (try Foreign.disputed(p.a, p.module.typeDecls(), p.convention, typed.result, typed.params)) |t| {
             g.reason = disputed_record;
             g.record = t;
             g.returned = typed.result == t;
@@ -440,7 +441,7 @@ pub const Plan = struct {
     }
 
     pub fn display(p: *const Plan) Display.Emitter {
-        return .{ .types = p.module.types, .index = &p.display_index, .base = p.displayBase() };
+        return .{ .types = p.module.typeDecls(), .index = &p.display_index, .base = p.displayBase() };
     }
 
     /// A use site's display: planned, with everything it reaches planned too.
@@ -474,12 +475,12 @@ pub const Plan = struct {
     }
 
     fn planDisplay(p: *Plan, key: Display.Key) Error!?Display.Step {
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         const how = Text.recipe(types, key.ty, .{ .literal = key.literal }, false) orelse return null;
         if (how != .custom) return Display.Step.plan(p.a, types, key, how);
         const f = how.custom;
         try p.request(f);
-        const facts = p.module.functions[f].body.facts orelse return null;
+        const facts = p.module.functionAt(f).body.facts orelse return null;
         const formal = facts.binding(facts.formal(0)).type;
         const out = facts.binding(facts.formal(1)).type;
         if (!V.readArgumentCovered(types, formal, key.ty, true) or !Text.isOutput(out)) return null;
@@ -506,7 +507,7 @@ pub const Plan = struct {
         const slot = try p.index.getOrPut(p.a, function);
         if (slot.found_existing) return;
         slot.value_ptr.* = @fromBackingInt(@intCast(p.entries.items.len));
-        const f = &p.module.functions[function];
+        const f = p.module.functionAt(function);
         if (p.optimise.dev_operators and f.declared_operator) try p.operators.append(p.a, slot.value_ptr.*);
         const identity = f.identity;
         const named = if (identity) |key| !(try p.identities.getOrPut(p.a, key)).found_existing else false;
@@ -555,7 +556,7 @@ pub const Plan = struct {
     }
 
     pub fn stringOrder(p: *const Plan, op: C.BinOp, ty: F.ValueTypeId) ?G.Comparison {
-        if (F.layout(p.module.types, ty) != .string) return null;
+        if (F.layout(p.module.typeDecls(), ty) != .string) return null;
         return switch (op) {
             .lt => .lt,
             .le => .le,
@@ -570,17 +571,17 @@ pub const Plan = struct {
     pub fn writtenOrder(p: *const Plan, op: C.BinOp, ty: F.ValueTypeId) ?Order {
         const form = @import("../ast.zig").Operator.comparison(op) orelse return null;
         if (form.base != .lt) return null;
-        const function = p.module.types[ty.source.namedIndex() orelse return null].lt orelse return null;
+        const function = p.module.typeAt(ty.source.namedIndex() orelse return null).lt orelse return null;
         return .{ .function = function, .reversed = form.reversed, .negate = form.negate };
     }
 
     fn userKey(p: *const Plan, kind: V.KeyKind, ty: C.Type) ?u32 {
-        const decl = p.module.types[ty.namedIndex() orelse return null];
+        const decl = p.module.typeAt(ty.namedIndex() orelse return null).*;
         return if (kind == .equal) decl.eq else decl.hash;
     }
 
     fn planKey(p: *Plan, key: Key) Error!?V.KeyOp {
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         const ty: F.ValueTypeId = .{ .source = key.ty };
         if (key.operation == .equal) {
             if (key.ty == .void) return .unit;
@@ -602,7 +603,7 @@ pub const Plan = struct {
         const list = key.operation == .equal and V.list(types, ty) != null;
         if (!list) if (p.userKey(key.operation, key.ty)) |function| {
             try p.request(function);
-            const decl = p.module.functions[function];
+            const decl = p.module.functionAt(function).*;
             const facts = decl.body.facts orelse return null;
             const signature = facts.signature(decl.ret orelse .void);
             const arity: usize = if (key.operation == .equal) 2 else 1;
@@ -619,7 +620,7 @@ pub const Plan = struct {
         const symbolic = F.layout(types, ty);
         const tagged = symbolic == .optional or (symbolic == .result and key.operation == .equal);
         const slice = (symbolic == .slice and key.operation == .equal) or list;
-        const decl = if (tagged) null else types[key.ty.namedIndex() orelse return null];
+        const decl = if (tagged) null else declAt(types, key.ty.namedIndex() orelse return null).*;
         if (decl) |d| {
             if (d.c_record != null or (!slice and (if (key.operation == .equal) !d.equality else !d.derived_hash))) return null;
             if (d.variants) |arms| {
@@ -645,7 +646,7 @@ pub const Plan = struct {
     }
 
     fn keyBody(p: *Plan, key: Key, ty: F.ValueTypeId, stored: V.Layout, symbolic: Symbolic, slice: bool, decl: ?C.TypeDecl) Error!?V.KeyBody {
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         var body: V.KeyBody = .{ .operation = key.operation, .stored = ty, .structure = undefined };
         body.structure = if (symbolic == .optional)
             .{ .optional = (try p.internKey(key.operation, symbolic.optional.payload.source)) orelse return null }
@@ -698,8 +699,8 @@ pub const Plan = struct {
         var cursor: V.MemberCursor = .{};
         for (fields, members) |field, *member| {
             const ty: F.ValueTypeId = .{ .source = field.type };
-            if (V.layout(p.module.types, ty) == null) return null;
-            member.* = .{ .field = cursor.next(p.module.types, field), .op = (try p.internKey(kind, field.type)) orelse return null };
+            if (V.layout(p.module.typeDecls(), ty) == null) return null;
+            member.* = .{ .field = cursor.next(p.module.typeDecls(), field), .op = (try p.internKey(kind, field.type)) orelse return null };
         }
         return members;
     }
@@ -709,7 +710,7 @@ pub const Plan = struct {
     fn discoverKey(p: *Plan, key: Key) Error!void {
         if ((try p.discovered_keys.getOrPut(p.a, key)).found_existing) return;
         const ty = key.ty;
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         const hashes = p.module.hashing;
         if (key.operation == .hash) {
             const hash = hashes orelse return p.unresolvedEdge(try p.typeKey(ty), null, "std hash bindings absent");
@@ -725,7 +726,7 @@ pub const Plan = struct {
             return p.discoverKey(.{ .operation = .equal, .ty = ty.unionError() });
         }
         if (p.userKey(key.operation, ty)) |fun| return p.request(fun);
-        const decl = types[ty.namedIndex() orelse return];
+        const decl = declAt(types, ty.namedIndex() orelse return).*;
         if (key.operation == .equal) {
             // Pointers compare addresses; byte runs compare bytes. Neither
             // operation enters the declaration of the referenced object.
@@ -749,7 +750,7 @@ pub const Plan = struct {
     fn packedHashArray(p: *const Plan, ty: C.Type) bool {
         var item = ty;
         while (item.namedIndex()) |i| {
-            const decl = p.module.types[i];
+            const decl = p.module.typeAt(i).*;
             if (decl.array == null or decl.fields.len == 0) return false;
             item = decl.fields[0].type;
         }
@@ -758,7 +759,7 @@ pub const Plan = struct {
 
     fn prototype(p: *Plan, source: C.Type) Error!?Prototype {
         const slot = try p.callable_prototypes.getOrPut(p.a, source);
-        if (!slot.found_existing) slot.value_ptr.* = try Prototype.init(p.a, p.module.types, source);
+        if (!slot.found_existing) slot.value_ptr.* = try Prototype.init(p.a, p.module.typeDecls(), source);
         return slot.value_ptr.*;
     }
 
@@ -794,7 +795,7 @@ pub const Plan = struct {
             p.indexed_thunks = true;
         }
         const thunk = p.checked_thunks.contains(.{ .function = key.function, .source = key.source });
-        const decl = p.module.functions[key.function];
+        const decl = p.module.functionAt(key.function).*;
         if (thunk) try p.discoverAdapter(.{ .func = key.function, .type = key.source });
         const proto = (try p.prototype(key.source)) orelse return null;
         // An interface method's dispatch entry has a checked signature but no body.
@@ -803,11 +804,11 @@ pub const Plan = struct {
         if (sig == null and facts == null) return null;
         const result = if (sig) |x| x.result else facts.?.signature(decl.ret orelse .void).result;
         const formals = if (sig) |x| x.formals.len else facts.?.template.signature.formals.len;
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         if (decl.iterator or proto.formals.len != formals or
             result.source != proto.result.source or !V.sameRepr(types, result, proto.result)) return null;
         const arguments = try p.a.alloc(NamedAdapter.Argument, proto.formals.len);
-        const signature = types[key.source.namedIndex().?].func.?;
+        const signature = declAt(types, key.source.namedIndex().?).func.?;
         var adapted = false;
         for (proto.formals, signature.params, arguments, 0..) |param, written, *arg, i| {
             const formal = formalType(decl, @intCast(i)).?;
@@ -843,7 +844,7 @@ pub const Plan = struct {
         if (proto.formals.len != facts.template.signature.formals.len) return false;
         for (proto.formals, 0..) |param, i| {
             const actual = facts.binding(facts.formal(@intCast(i))).type;
-            if (V.layout(p.module.types, actual) == null or V.offeredFormal(p.module.types, actual, param) == null) return false;
+            if (V.layout(p.module.typeDecls(), actual) == null or V.offeredFormal(p.module.typeDecls(), actual, param) == null) return false;
         }
         return true;
     }
@@ -857,14 +858,14 @@ pub const Plan = struct {
     }
 
     fn discoverAdapter(p: *Plan, thunk: C.Thunk) Error!void {
-        const f = p.module.functions[thunk.func];
-        const signature = p.module.types[thunk.type.namedIndex().?].func.?;
+        const f = p.module.functionAt(thunk.func).*;
+        const signature = p.module.typeAt(thunk.type.namedIndex().?).func.?;
         try p.discoveryRecipe("function adapter:{s}:{s}", .{ f.identity orelse f.name, try p.typeKey(thunk.type) });
         const facts = f.body.facts orelse return p.unresolvedEdge(f.identity orelse f.name, null, "function adapter formal facts absent");
         for (signature.params, 0..) |param, i| {
             if (param.mode != .own) continue;
             const formal = facts.binding(facts.formal(@intCast(i))).type;
-            if (!formal.needsDrop(p.module.types)) try p.discoverDrop(.{ .source = param.type });
+            if (!formal.needsDrop(p.module.typeDecls())) try p.discoverDrop(.{ .source = param.type });
         }
     }
 
@@ -877,7 +878,7 @@ pub const Plan = struct {
         switch (target) {
             .kova => |kova| {
                 try p.request(kova.function);
-                const f = p.module.functions[kova.function];
+                const f = p.module.functionAt(kova.function).*;
                 try p.discoveryRecipe("export:{s}", .{f.identity orelse f.name});
             },
             .forward => {},
@@ -894,7 +895,7 @@ pub const Plan = struct {
         if (ty.isOptional()) return std.fmt.allocPrint(p.a, "?{s}", .{try p.typeKey(ty.item())});
         if (ty.isUnion()) return std.fmt.allocPrint(p.a, "!{s}:{s}", .{ try p.typeKey(ty.unionValue()), try p.typeKey(ty.unionError()) });
         if (ty.namedIndex()) |i| {
-            const decl = p.module.types[i];
+            const decl = p.module.typeAt(i).*;
             return decl.identity orelse decl.name;
         }
         return @tagName(ty);
@@ -920,7 +921,7 @@ pub const Plan = struct {
             const tag = @tagName(ty);
             return w.print("B{d}:{s}", .{ tag.len, tag });
         };
-        const identity = p.module.types[i].identity orelse return w.print("#{d}:", .{i});
+        const identity = p.module.typeAt(i).identity orelse return w.print("#{d}:", .{i});
         try w.print("{d}:{s}", .{ identity.len, identity });
     }
 
@@ -957,7 +958,7 @@ pub const Plan = struct {
 
     fn listItem(p: *const Plan, decl: C.TypeDecl) ?C.Type {
         const list = decl.list orelse return null;
-        return p.module.types[decl.fields[list.items].type.namedIndex() orelse return null].pointee;
+        return p.module.typeAt(decl.fields[list.items].type.namedIndex() orelse return null).pointee;
     }
 
     /// The semantic formatter request does not need offsets, registers or an
@@ -970,7 +971,7 @@ pub const Plan = struct {
             try p.discoverFormat(ty.unionError(), true);
             return p.discoverFormat(ty.unionValue(), true);
         }
-        const decl = p.module.types[ty.namedIndex() orelse return];
+        const decl = p.module.typeAt(ty.namedIndex() orelse return).*;
         if (decl.format) |hook| if (!literal or decl.format_literal) return p.request(hook);
         // Interface formatters use the operand's existing witness, whose
         // targets are requested where that witness is materialized.
@@ -1008,12 +1009,12 @@ pub const Plan = struct {
     }
 
     fn planClone(p: *Plan, source: C.Type) Error!?Clone.Op {
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         const ty: F.ValueTypeId = .{ .source = source };
         const stored = V.layout(types, ty) orelse return null;
         if (source == .string) return .text;
         if (!ty.needsDrop(types)) return .{ .copy = stored.bytes() };
-        const decl = if (source.namedIndex()) |i| types[i] else null;
+        const decl = if (source.namedIndex()) |i| declAt(types, i).* else null;
         // A List clones its items in order (the same result as its `clone`)
         // in a generated recipe, so a type nested through one is a recipe
         // the walk reaches instead of a call per level.
@@ -1021,7 +1022,7 @@ pub const Plan = struct {
         if (decl) |d| if (list == null) {
             if (d.clone) |function| {
                 try p.request(function);
-                const f = p.module.functions[function];
+                const f = p.module.functionAt(function).*;
                 const facts = f.body.facts orelse return null;
                 const sig = facts.signature(f.ret orelse .void);
                 if (sig.convention != .kova or sig.formals.len != 1 or !std.meta.eql(ty, sig.result) or !stored.isHome()) return null;
@@ -1067,8 +1068,8 @@ pub const Plan = struct {
     }
 
     fn cloneList(p: *Plan, ty: F.ValueTypeId, l: V.List) Error!?Clone.Body {
-        const item = V.layout(p.module.types, l.item) orelse return null;
-        const header: Clone.Body.Header = .{ .items = l.items.offset, .count = l.count.offset, .capacity = V.field(p.module.types, ty, V.namedField(p.module.types, ty, "capacity") orelse return null).offset, .gap = l.gap.offset };
+        const item = V.layout(p.module.typeDecls(), l.item) orelse return null;
+        const header: Clone.Body.Header = .{ .items = l.items.offset, .count = l.count.offset, .capacity = V.field(p.module.typeDecls(), ty, V.namedField(p.module.typeDecls(), ty, "capacity") orelse return null).offset, .gap = l.gap.offset };
         return .{ .stored = ty, .structure = .{ .list = .{ .header = header, .stride = item.bytes().size, .item = l.item, .op = (try p.internClone(l.item.source)) orelse return null, .std_frames = 2 } } };
     }
 
@@ -1077,8 +1078,8 @@ pub const Plan = struct {
         var cursor: V.MemberCursor = .{};
         for (fields, members) |field, *member| {
             const ty: F.ValueTypeId = .{ .source = field.type };
-            const stored = V.layout(p.module.types, ty) orelse return null;
-            member.* = .{ .field = cursor.next(p.module.types, field), .extent = stored.bytes(), .op = (try p.internClone(field.type)) orelse return null };
+            const stored = V.layout(p.module.typeDecls(), ty) orelse return null;
+            member.* = .{ .field = cursor.next(p.module.typeDecls(), field), .extent = stored.bytes(), .op = (try p.internClone(field.type)) orelse return null };
         }
         return members;
     }
@@ -1086,7 +1087,7 @@ pub const Plan = struct {
     // A generated clone follows the active sum arm or copied owner fields.
     // A written hook supplies its own dependencies through its checked body.
     fn discoverClone(p: *Plan, ty: C.Type) Error!void {
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         if (ty == .string or !(F.ValueTypeId{ .source = ty }).needsDrop(types)) return;
         if ((try p.clones.getOrPut(p.a, ty)).found_existing) return;
         if (ty.isOptional()) return p.discoverClone(ty.item());
@@ -1094,7 +1095,7 @@ pub const Plan = struct {
             try p.discoverClone(ty.unionValue());
             return p.discoverClone(ty.unionError());
         }
-        const decl = types[ty.namedIndex() orelse unreachable];
+        const decl = declAt(types, ty.namedIndex() orelse unreachable).*;
         if (decl.clone) |hook| return p.request(hook);
         if (!decl.drops and !decl.handle) {
             if (decl.array == 0) return;
@@ -1110,7 +1111,7 @@ pub const Plan = struct {
     /// Enumerate the semantic cleanup when the emitting recipe cannot plan
     /// it. Only the typed ownership, active arms and declarations select children.
     fn discoverDrop(p: *Plan, ty: F.ValueTypeId) Error!void {
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         if (!ty.needsDrop(types) or (try p.discovered_drops.getOrPut(p.a, ty)).found_existing) return;
         const entry = try std.fmt.allocPrint(p.a, "drop:{s}:{s}", .{ @tagName(ty.mode), try p.typeKey(ty.source) });
         try p.discovery_recipes.put(p.a, entry, {});
@@ -1123,7 +1124,7 @@ pub const Plan = struct {
             .item_run => |item| try p.discoverDrop(.{ .source = item }),
             .data => |data| {
                 if (data.source == .string) return;
-                const decl = types[data.source.namedIndex() orelse unreachable];
+                const decl = declAt(types, data.source.namedIndex() orelse unreachable).*;
                 if (decl.list != null and decl.slice == null) {
                     if (p.listItem(decl)) |item| return p.discoverDrop(.{ .source = item });
                     return p.unresolvedEdge(entry, null, "list cleanup has no declared item type");
@@ -1146,7 +1147,7 @@ pub const Plan = struct {
     }
 
     pub fn requireDrop(p: *Plan, ty: F.ValueTypeId) Error!bool {
-        const admitted = try p.cleanup.require(p.a, p.module.types, ty, p);
+        const admitted = try p.cleanup.require(p.a, p.module.typeDecls(), ty, p);
         if (!admitted) try p.discoverDrop(ty);
         return admitted;
     }
@@ -1194,7 +1195,7 @@ pub const Plan = struct {
     fn layOutConstant(p: *Plan, ty: F.ValueTypeId, items: []const *C.Expr, x: *const C.Expr) Error!?G.Static {
         const slot = try p.constants.getOrPut(p.a, .{ .items = items.ptr, .type = ty });
         if (!slot.found_existing) {
-            const types = p.module.types;
+            const types = p.module.typeDecls();
             const stored = V.layout(types, ty);
             slot.value_ptr.* = if (stored) |l| try @import("constant.zig").object(p.a, types, if (l == .address) l.address else ty, x) else null;
         }
@@ -1244,7 +1245,7 @@ pub const Plan = struct {
         if (std.sort.binarySearch(image.Name, runtime_names, n, bindingOrder) != null) return true;
         for (p.passes.items) |r| if (eq.eql(r.name, n)) return true;
         for (p.tasks.items) |task| for (task.names, std.enums.values(Task.Callback)) |name, role| {
-            if (task.hasCallback(role, p.module.types) and eq.eql(name, n)) return true;
+            if (task.hasCallback(role, p.module.typeDecls()) and eq.eql(name, n)) return true;
         };
         for (p.imports.items) |r| if (eq.eql(r.name, n)) return true;
         for (p.callbacks.items) |r| if (eq.eql(r.name, n)) return true;
@@ -1299,7 +1300,7 @@ fn shape(a: std.mem.Allocator, types: []const C.TypeDecl, decl: C.Function, fact
     if (shifted != 0) try args.append(a, .ptr);
     for (0..signature.formals.len) |i| {
         const ty = facts.binding(facts.formal(@intCast(i))).type;
-        if (code != null and (ty.mode == .callback or (ty.mode == .value and if (ty.source.namedIndex()) |type_index| types[type_index].func != null else false)))
+        if (code != null and (ty.mode == .callback or (ty.mode == .value and if (ty.source.namedIndex()) |type_index| declAt(types, type_index).func != null else false)))
             try lanes.append(a, @fromBackingInt(@intCast(args.items.len)));
         if (!try appendFormal(a, types, &args, ty)) return null;
     }
@@ -1344,7 +1345,7 @@ fn formatDispatch(a: std.mem.Allocator, types: V.Types, sig: C.Function.Dispatch
 }
 
 fn interfaceOf(types: V.Types, ty: F.ValueTypeId) ?C.TypeDecl.Interface {
-    return types[ty.source.namedIndex() orelse return null].interface;
+    return declAt(types, ty.source.namedIndex() orelse return null).interface;
 }
 
 fn dispatchSlot(types: V.Types, sig: C.Function.DispatchSignature, func: u32) ?usize {
@@ -1370,7 +1371,7 @@ fn readerShape(types: V.Types, facts: *const F.Body, ret: F.ValueTypeId) bool {
 }
 
 fn rootIo(types: []const C.TypeDecl, ty: F.ValueTypeId) bool {
-    const decl = types[ty.source.namedIndex() orelse return false];
+    const decl = declAt(types, ty.source.namedIndex() orelse return false).*;
     return std.mem.eql(u8, decl.name, "std::Io") and decl.fields.len == 2 and V.layout(types, ty) != null;
 }
 
@@ -1378,11 +1379,11 @@ fn mainInputs(p: *Plan, main: C.Function) !void {
     if (main.body.facts) |facts| {
         for (0..facts.template.signature.formals.len) |i| {
             const ty = facts.binding(facts.formal(@intCast(i))).type;
-            if (i == 0 and F.layout(p.module.types, ty) == .slice and
-                p.module.types[ty.source.namedIndex().?].slice == .string)
+            if (i == 0 and F.layout(p.module.typeDecls(), ty) == .slice and
+                p.module.typeAt(ty.source.namedIndex().?).slice == .string)
             {
                 p.root_args = ty;
-            } else if (i == @as(usize, @intFromBool(p.root_args != null)) and rootIo(p.module.types, ty)) {
+            } else if (i == @as(usize, @intFromBool(p.root_args != null)) and rootIo(p.module.typeDecls(), ty)) {
                 p.root_io = ty;
             } else try p.gap(main.name, null, "startup parameter");
         }
@@ -1399,10 +1400,10 @@ pub fn scan(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, 
         try p.unresolvedEdge("image", null, "missing main root");
         return p;
     }
-    const main = module.functions[roots[0]];
+    const main = module.functionAt(roots[0]).*;
     try mainInputs(&p, main);
     try p.request(roots[0]);
-    if (system_link) for (module.functions, 0..) |f, i| {
+    if (system_link) for (module.allFunctions(), 0..) |f, i| {
         if (!f.in_std and f.reached and f.exported != null and f.exported.?.header)
             try addExport(&p, @intCast(i));
     };
@@ -1432,8 +1433,8 @@ pub const TestAdmission = enum { allowed, written, target };
 
 pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, admission: TestAdmission, system_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
     const roots = try a.alloc(u32, module.tests.len);
-    const functions = try a.alloc(C.Function, module.functions.len + roots.len);
-    @memcpy(functions[0..module.functions.len], module.functions);
+    const functions = try a.alloc(C.Function, module.functionCount() + roots.len);
+    @memcpy(functions[0..module.functionCount()], module.allFunctions());
     var input = module;
     input.functions = functions;
     const test_input = try a.alloc(TestInput, roots.len);
@@ -1444,18 +1445,18 @@ pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convent
         .written => p.written_tests = !system_link,
         .target => try p.gap("tests", null, if (system_link) target_gap ++ "tests with C of their own" else target_gap ++ "tests"),
     }
-    for (module.tests, roots, functions[module.functions.len..], 0..) |t, *root, *f, i| {
-        root.* = @intCast(module.functions.len + i);
+    for (module.tests, roots, functions[module.functionCount()..], 0..) |t, *root, *f, i| {
+        root.* = @intCast(module.functionCount() + i);
         f.* = .{ .identity = t.identity, .owner = null, .name = t.name, .file = t.file, .params = @intFromBool(t.io != .none), .ret = null, .loc = t.loc, .body = t.body, .c_call_mark = t.c_call_mark, .c_mark_site = t.c_mark_site };
         if (t.io != .none) {
             if (t.body.facts) |facts| {
                 const ty = facts.binding(facts.formal(0)).type;
                 switch (t.io) {
                     .none => unreachable,
-                    .real => if (rootIo(module.types, ty)) {
+                    .real => if (rootIo(module.typeDecls(), ty)) {
                         test_input[i] = .{ .real = ty };
                     },
-                    .simulated => if (@import("roots.zig").SimWorld.plan(module.types, ty)) |world| {
+                    .simulated => if (@import("roots.zig").SimWorld.plan(module.typeDecls(), ty)) |world| {
                         test_input[i] = .{ .simulated = world };
                     },
                 }
@@ -1469,7 +1470,7 @@ pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convent
         try p.request(root.*);
     }
     // Linked C can call an export before any test adapter runs.
-    if (system_link) for (module.functions, 0..) |f, i| {
+    if (system_link) for (module.allFunctions(), 0..) |f, i| {
         if (!f.in_std and f.reached and f.exported != null and f.exported.?.header)
             try addExport(&p, @intCast(i));
     };
@@ -1487,7 +1488,7 @@ pub fn testName(p: *const Plan, ordinal: usize) image.Name {
 
 pub fn scanLibrary(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, admitted_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
     var roots: std.ArrayList(u32) = .empty;
-    for (module.functions, 0..) |f, i| if (f.reached and f.exported != null and f.exported.?.header) {
+    for (module.allFunctions(), 0..) |f, i| if (f.reached and f.exported != null and f.exported.?.header) {
         try roots.append(a, @intCast(i));
     };
     var p: Plan = .{ .a = a, .module = module, .convention = convention, .roots = roots.items, .system_link = true, .checked_heap = checked_heap, .library = true, .sanitizer = sanitizer, .optimise = optimise };
@@ -1500,17 +1501,17 @@ pub fn scanLibrary(a: std.mem.Allocator, module: C.Module, convention: abi.Conve
 
 fn addExport(p: *Plan, root: u32) !void {
     try p.request(root);
-    try p.exports.append(p.a, .{ .function = root, .name = .{ .scope = "C", .spelling = try p.a.dupeSentinel(u8, p.module.functions[root].name, 0) } });
+    try p.exports.append(p.a, .{ .function = root, .name = .{ .scope = "C", .spelling = try p.a.dupeSentinel(u8, p.module.functionAt(root).name, 0) } });
 }
 
 fn checkCEntries(p: *Plan) !void {
     const module = p.module;
     for (p.exports.items) |*exported| {
-        const f = module.functions[exported.function];
+        const f = module.functionAt(exported.function).*;
         const entry = p.entries.items[@backingInt(p.index.get(exported.function).?)];
         const private = entry.shape orelse continue;
-        const r = if (f.in_std) null else try Inbound.recipe(p.a, module.types, p.convention, f, private, entry.result_home);
-        const c_shape = if (r) |x| try Foreign.exportShape(p.a, module.types, p.convention, f, private, entry.result_home, x.operands) else null;
+        const r = if (f.in_std) null else try Inbound.recipe(p.a, module.typeDecls(), p.convention, f, private, entry.result_home);
+        const c_shape = if (r) |x| try Foreign.exportShape(p.a, module.typeDecls(), p.convention, f, private, entry.result_home, x.operands) else null;
         if (c_shape) |s| exported.entry = .{ .shape = s, .recipe = r.? } else try p.cGap(.{ .entry = f.name, .occurrence = null, .reason = "C export signature" }, try functionTypes(p.a, f));
     }
     for (p.callbacks.items) |*callback| {
@@ -1518,16 +1519,16 @@ fn checkCEntries(p: *Plan) !void {
             .kova => |*kova| kova,
             .forward => continue,
         };
-        const f = module.functions[kova.function];
+        const f = module.functionAt(kova.function).*;
         const entry = p.entries.items[@backingInt(p.index.get(kova.function).?)];
         const private = entry.shape orelse continue;
         // C's prototype keeps its own integer signedness; a record result is
         // classified from the function's own result type, as is the prototype's.
-        const r = try Inbound.recipe(p.a, module.types, p.convention, f, private, entry.result_home);
+        const r = try Inbound.recipe(p.a, module.typeDecls(), p.convention, f, private, entry.result_home);
         kova.recipe = if (r) |x| try Inbound.adopt(x, p.a, callback.proto) else null;
         const record = callback.proto.recordResult();
         const result_ok = if (entry.result_home)
-            record != null and Foreign.sameRecord(record, try Foreign.recordValue(p.a, module.types, p.convention, f.ret.?))
+            record != null and Foreign.sameRecord(record, try Foreign.recordValue(p.a, module.typeDecls(), p.convention, f.ret.?))
         else if (callback.proto.result) |c|
             record == null and private.result != null and Inbound.sameWidth(c, private.result.?) != null
         else
@@ -1571,9 +1572,9 @@ pub fn pointerPrototype(a: std.mem.Allocator, p: *const Plan, body: *const F.Bod
     return switch (call.target) {
         .side => |symbol| if (p.pointer_prototypes.?.get(symbol)) |proto| blk: {
             const typed = try callTypes(a, body, id, call.args);
-            break :blk try Foreign.prototype(a, p.module.types, p.convention, proto, typed.result, typed.params);
+            break :blk try Foreign.prototype(a, p.module.typeDecls(), p.convention, proto, typed.result, typed.params);
         } else null,
-        .export_fn => |sig| try Foreign.exportType(a, p.module.types, p.convention, sig),
+        .export_fn => |sig| try Foreign.exportType(a, p.module.typeDecls(), p.convention, sig),
     };
 }
 
@@ -1590,28 +1591,28 @@ fn discover(p: *Plan) !void {
     const module = p.module;
     var i: usize = 0;
     while (i < p.entries.items.len) : (i += 1) {
-        const f = module.functions[p.entries.items[i].function];
+        const f = module.functionAt(p.entries.items[i].function).*;
         const before = p.gaps.items.len;
         const host_recipe = if (f.runtime == .os) host_os.lookup(f.name) else null;
-        if (leafRecipe(module.types, f)) |recipe| {
+        if (leafRecipe(module.typeDecls(), f)) |recipe| {
             const entry = &p.entries.items[i];
             if (f.body.facts) |facts| {
-                entry.shape = try shape(a, module.types, f, facts, null);
+                entry.shape = try shape(a, module.typeDecls(), f, facts, null);
                 entry.result = facts.signature(f.ret orelse .void).result;
-                if (V.layout(module.types, entry.result)) |l| entry.result_home = l.isHome();
+                if (V.layout(module.typeDecls(), entry.result)) |l| entry.result_home = l.isHome();
             }
             if (entry.shape != null) entry.intrinsic = recipe else try p.gap(f.name, null, "intrinsic signature");
         } else if (host_recipe) |recipe| {
             const binding = host_os.binding(recipe).?;
             const facts = f.body.facts.?;
             const ret = facts.signature(f.ret orelse .void).result;
-            const private = try shape(a, module.types, f, facts, null);
+            const private = try shape(a, module.typeDecls(), f, facts, null);
             if (binding.written_test) p.own_file = true;
             if (binding.written_test and p.tests and !p.system_link) p.written_tests = true;
             if (private != null and Foreign.sameLanes(private.?, binding.private())) {
                 p.entries.items[i].os = recipe;
                 p.entries.items[i].result = ret;
-                p.entries.items[i].result_home = V.layout(module.types, ret).?.isHome();
+                p.entries.items[i].result_home = V.layout(module.typeDecls(), ret).?.isHome();
                 p.entries.items[i].shape = private;
             } else try p.gap(f.name, null, "OS binding signature");
         } else if (osRecipe(f)) |recipe| {
@@ -1657,15 +1658,15 @@ fn discover(p: *Plan) !void {
             try p.gap(f.name, null, "entry recipe");
         } else if (f.dispatch) {
             const entry = &p.entries.items[i];
-            if (f.dispatch_signature) |sig| if (dispatchSlot(module.types, sig, entry.function)) |slot| {
+            if (f.dispatch_signature) |sig| if (dispatchSlot(module.typeDecls(), sig, entry.function)) |slot| {
                 // Text/literal rendering has its own generated recipes. A
                 // checked null slot is not a callable address.
                 if (!std.mem.eql(u8, f.name, "format")) {
                     entry.dispatch_slot = slot;
-                    entry.shape = try dispatchShape(a, module.types, sig);
+                    entry.shape = try dispatchShape(a, module.typeDecls(), sig);
                     entry.result = sig.result;
-                    entry.result_home = if (V.layout(module.types, sig.result)) |l| l.isHome() else false;
-                } else if (try formatDispatch(a, module.types, sig)) |word| {
+                    entry.result_home = if (V.layout(module.typeDecls(), sig.result)) |l| l.isHome() else false;
+                } else if (try formatDispatch(a, module.typeDecls(), sig)) |word| {
                     // `x.format(mut out)` calls the table's text display entry.
                     entry.display_word = word;
                     entry.shape = Display.shape;
@@ -1679,8 +1680,8 @@ fn discover(p: *Plan) !void {
             const entry = &p.entries.items[i];
             if (f.body.facts) |facts| if (f.params == 1 and f.ret == null) {
                 const input = facts.binding(facts.formal(0)).type;
-                entry.heap_check = @import("heap_check.zig").Recipe.from(module.types, kind, input);
-                if (entry.heap_check != null) entry.shape = try shape(a, module.types, f, facts, null);
+                entry.heap_check = @import("heap_check.zig").Recipe.from(module.typeDecls(), kind, input);
+                if (entry.heap_check != null) entry.shape = try shape(a, module.typeDecls(), f, facts, null);
             };
             if (entry.shape == null) try p.gap(f.name, null, "heap NaN check signature");
         } else if (f.in_std and f.body.stmts.len == 1 and f.body.stmts[0] == .panic and
@@ -1693,16 +1694,16 @@ fn discover(p: *Plan) !void {
                 try p.unresolvedEdge(f.identity orelse f.name, null, "compiler-supplied entry has no declared intrinsic recipe");
         } else if (f.body.facts) |facts| {
             const code = if (p.optimise.passes.contains(.specialise)) &p.entries.items[i].code_params else null;
-            p.entries.items[i].shape = try shape(a, module.types, f, facts, code);
+            p.entries.items[i].shape = try shape(a, module.typeDecls(), f, facts, code);
             const ret = facts.signature(f.ret orelse .void).result;
             if (f.iterator) {
                 p.entries.items[i].yielded = ret;
             } else {
                 p.entries.items[i].result = ret;
-                p.entries.items[i].result_home = if (V.layout(module.types, ret)) |l| l.isHome() else false;
+                p.entries.items[i].result_home = if (V.layout(module.typeDecls(), ret)) |l| l.isHome() else false;
             }
             if (p.entries.items[i].shape == null) try p.gap(f.name, null, "entry signature");
-            if (f.reader_read != null and !readerShape(module.types, facts, ret)) try p.gap(f.name, null, "Reader.read signature");
+            if (f.reader_read != null and !readerShape(module.typeDecls(), facts, ret)) try p.gap(f.name, null, "Reader.read signature");
             var check: Scan = .{ .plan = p, .function = p.entries.items[i].function, .name = f.name, .cursor = .init(facts), .anons = f.body.anons, .result = ret };
             try check.body(f.body);
         } else {
@@ -1728,7 +1729,7 @@ fn leafRecipe(types: V.Types, f: C.Function) ?Intrinsic.Recipe {
     if (f.runtime == .sum and f.params == 1) {
         const item = f.ret orelse return null;
         const slice = f.body.locals[0].type.namedIndex() orelse return null;
-        if (types[slice].slice != item) return null;
+        if (declAt(types, slice).slice != item) return null;
         const rt: G.Runtime = switch (item) {
             .u8 => .slice_sum_u8,
             .u16 => .slice_sum_u16,
@@ -1949,7 +1950,7 @@ const Scan = struct {
         const w: Walk = .{ .hooks = s };
         for (facts.template.run_effects) |effect| if (effect.effect == .take_prefix and facts.occurrence(effect.point.site) != null) {
             const ty = facts.binding(effect.run).type;
-            const run = D.layout(s.plan.module.types, ty);
+            const run = D.layout(s.plan.module.typeDecls(), ty);
             const index = facts.binding(effect.effect.take_prefix.index).type;
             if (run == null or run.?.stride == null or ty.mode != .item_run or index.source != .usize)
                 try s.gap(effect.point.site, "item-run prefix layout");
@@ -1972,8 +1973,8 @@ const Scan = struct {
                     }).type,
                     .temporary => |site| facts.value(site).?.type,
                     .part => continue, // Qualified with the enclosing replacement below.
-                    .storage => |place| .{ .source = facts.placeType(place, s.plan.module.types).? },
-                    .projection => |place| .{ .source = facts.placeType(place, s.plan.module.types) orelse {
+                    .storage => |place| .{ .source = facts.placeType(place, s.plan.module.typeDecls()).? },
+                    .projection => |place| .{ .source = facts.placeType(place, s.plan.module.typeDecls()) orelse {
                         try s.gap(.root, "cleanup projection type");
                         continue;
                     } },
@@ -1993,7 +1994,7 @@ const Scan = struct {
         }
         for (facts.template.replacements) |r| {
             if (facts.occurrence(r.site) == null) continue;
-            const source = facts.placeType(r.target, s.plan.module.types) orelse {
+            const source = facts.placeType(r.target, s.plan.module.typeDecls()) orelse {
                 try s.gap(r.site, "replacement target type");
                 continue;
             };
@@ -2023,7 +2024,7 @@ const Scan = struct {
     }
 
     fn unresolved(s: *Scan, id: F.OccId, reason: []const u8) Error!void {
-        const decl = s.plan.module.functions[s.function];
+        const decl = s.plan.module.functionAt(s.function).*;
         try s.plan.unresolvedEdge(s.lexical_path orelse decl.identity orelse s.name, id, reason);
     }
 
@@ -2034,13 +2035,13 @@ const Scan = struct {
 
     fn checkValue(s: *Scan, id: F.OccId, fact: ?F.Value) Error!void {
         const v = fact orelse return s.gap(id, "value fact absent");
-        const types = s.plan.module.types;
+        const types = s.plan.module.typeDecls();
         if (V.layout(types, v.type) == null) {
             const reason = switch (F.layout(types, v.type)) {
                 .lane => |lane| if (lane == .vector) "value layout: vector" else "value layout: scalar",
                 .object => |ty| blk: {
                     if (C.sizeOf(types, ty) > V.max_extent) break :blk value_limit;
-                    const decl = types[ty.namedIndex().?];
+                    const decl = declAt(types, ty.namedIndex().?).*;
                     break :blk if (decl.array != null) "value layout: array" else if (decl.variants != null)
                         "value layout: enum"
                     else
@@ -2057,7 +2058,7 @@ const Scan = struct {
         const task = s.task_record != null and s.task_record.?.call == id;
         if (!task) if (row.items) |items| switch (items) {
             .snapshot => {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const input = s.cursor.body.value(row.input).?.type;
                 const desc = V.list(types, input) orelse return s.gap(id, "snapshot run source");
                 if (V.layout(types, desc.item) == null or desc.item.needsDrop(types)) return s.gap(id, "snapshot run item");
@@ -2065,7 +2066,7 @@ const Scan = struct {
             .list => |items_list| {
                 const table = s.cursor.body;
                 const owner = V.listBackingOwner(table, id, items_list) orelse return s.gap(id, "item-run List backing acquisition");
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const ty = table.value(owner).?.type;
                 const desc = V.list(types, ty) orelse return s.gap(id, "item-run List backing layout");
                 if (desc.gap.offset == desc.count.offset or V.layout(types, desc.item) == null)
@@ -2087,7 +2088,7 @@ const Scan = struct {
         const fact = s.cursor.body.boundaryAt(id, 0);
         try s.checkBoundary(id, fact, role);
         const row = fact orelse return;
-        if (!V.backingOperandCovered(s.plan.module.types, s.cursor.body, row, s.result))
+        if (!V.backingOperandCovered(s.plan.module.typeDecls(), s.cursor.body, row, s.result))
             return s.gap(id, "output backing");
         s.output_input = row.input;
     }
@@ -2097,7 +2098,7 @@ const Scan = struct {
     fn ownerDisposition(s: *Scan, id: F.OccId) bool {
         const facts = s.cursor.body;
         const parent = facts.occurrence(id).?.parent;
-        const types = s.plan.module.types;
+        const types = s.plan.module.typeDecls();
         var boundaries = facts.boundaryPrefix(parent);
         while (boundaries.next()) |row| {
             if (row.input != id) continue;
@@ -2160,7 +2161,7 @@ const Scan = struct {
             };
             for (roles) |role| {
                 var actions = facts.actionsAt(.{ .site = site, .role = role }) orelse continue;
-                while (actions.next(s.plan.module.types)) |row| {
+                while (actions.next(s.plan.module.typeDecls())) |row| {
                     const action = row[1];
                     if (action.kind == .drop and action.target == .temporary and action.target.temporary == id) return true;
                 }
@@ -2188,7 +2189,7 @@ const Scan = struct {
                 .operand => |base| return s.requireOwnerDisposition(base),
             },
         };
-        const types = s.plan.module.types;
+        const types = s.plan.module.typeDecls();
         if (!info.type.needsDrop(types)) return;
         // An array without items owns nothing, whatever its item type.
         if (V.layout(types, info.type)) |l| if (l == .array and l.array.count == 0) return;
@@ -2200,7 +2201,7 @@ const Scan = struct {
     /// An operator's operand as `V.atTurn` reads it: read through a place, an
     /// object in a home that outlasts the operator, as an owned temporary's is.
     fn operandAtTurn(s: *const Scan, operand: F.OccId) Turn {
-        const types = s.plan.module.types;
+        const types = s.plan.module.typeDecls();
         const ty = s.cursor.body.value(operand).?.type;
         const taken = V.typeAtTurn(types, ty);
         const object = !std.meta.eql(taken, ty) and switch (V.layout(types, taken).?) {
@@ -2214,7 +2215,7 @@ const Scan = struct {
     fn formatRecipe(s: *Scan, id: F.OccId, operand: F.OccId, spec: Text.Style, dynamic_places: bool, piece: bool) Error!void {
         // Formatting reads its operand; an owned temporary still needs its planned drop.
         try s.requireOwnerDisposition(operand);
-        const types = s.plan.module.types;
+        const types = s.plan.module.typeDecls();
         const ty = s.cursor.body.value(operand).?.type;
         const taken = if (piece and Text.pieceAtTurn(types, ty, spec, dynamic_places)) V.typeAtTurn(types, ty) else ty;
         try s.formatType(id, taken, s.cursor.body.temporaryHome(operand) != null, spec, dynamic_places);
@@ -2222,7 +2223,7 @@ const Scan = struct {
 
     fn formatType(s: *Scan, id: F.OccId, ty: F.ValueTypeId, semantic_home: bool, spec: Text.Style, dynamic_places: bool) Error!void {
         const p = s.plan;
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         const recipe = Text.recipe(types, ty, spec, dynamic_places) orelse {
             try p.discoverFormat(ty.source, spec.literal);
             return s.gap(id, "format recipe");
@@ -2234,7 +2235,7 @@ const Scan = struct {
             },
             .custom => |function| {
                 try p.request(function);
-                const f = p.module.functions[function];
+                const f = p.module.functionAt(function).*;
                 const facts = f.body.facts orelse return s.blockedEdge(id, "format signature facts absent");
                 const self = facts.binding(facts.formal(0)).type;
                 const out = facts.binding(facts.formal(1)).type;
@@ -2280,7 +2281,7 @@ const Scan = struct {
         switch (tag) {
             .dyn => {
                 try s.witnessTable(id, payload.dyn.table);
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const dest = fact.?.type;
                 const operand: F.OccId = @fromBackingInt(s.cursor.next);
                 const input = s.cursor.body.value(operand).?.type;
@@ -2300,7 +2301,7 @@ const Scan = struct {
                     try s.plan.task_detached.put(s.plan.a, .{ .function = s.function, .lexical = s.lexical_entry, .site = id }, {});
             },
             .upcast => {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const dest = fact.?.type;
                 const input = s.cursor.body.value(@fromBackingInt(s.cursor.next)).?.type;
                 if (witnessBase(types, input, dest) == null or
@@ -2311,17 +2312,17 @@ const Scan = struct {
                 if (try s.plan.layOutConstant(fact.?.type, payload.array_lit, x) == null) try s.gap(id, "constant array storage");
                 // Translation lays out the folded items; it doesn't evaluate them.
                 return;
-            } else if (fact.?.type.needsDrop(s.plan.module.types)) {
+            } else if (fact.?.type.needsDrop(s.plan.module.typeDecls())) {
                 const outer = s.owning_items;
                 s.owning_items = id;
                 defer s.owning_items = outer;
                 return w.parts(payload.*);
             },
             .struct_lit, .variant => {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const value_type = fact.?.type;
                 if (V.layout(types, value_type)) |l| if (l == .address) {
-                    const decl = types[l.address.source.namedIndex().?];
+                    const decl = declAt(types, l.address.source.namedIndex().?).*;
                     const fields = if (tag == .variant) decl.variants.?[payload.variant.index].fields else decl.fields;
                     for (fields) |field| if (field.indirect) {
                         try s.gap(id, "borrowed literal with indirect field");
@@ -2331,7 +2332,7 @@ const Scan = struct {
             },
             .func => {
                 const function = payload.func.func;
-                if (function >= s.plan.module.functions.len) return s.unresolved(id, "unresolved function address target");
+                if (function >= s.plan.module.functionCount()) return s.unresolved(id, "unresolved function address target");
                 try s.plan.request(function);
                 const ty = fact.?.type;
                 const key: NamedSite = .{ .function = function, .source = ty.source, .scoped = ty.mode == .callback };
@@ -2355,7 +2356,7 @@ const Scan = struct {
                 const copy = payload.ptr_copy_items;
                 for (copy.args, 0..) |arg, i| if (arg == .items) {
                     const row = s.cursor.body.boundaryAt(id, @intCast(i)) orelse break;
-                    const run = D.layout(s.plan.module.types, s.cursor.body.value(row.input).?.type);
+                    const run = D.layout(s.plan.module.typeDecls(), s.cursor.body.value(row.input).?.type);
                     if (run == null or run.?.stride == null) try s.gap(id, "ptr::copy item layout");
                 };
                 try s.foreignCall(id, w, null, copy.args);
@@ -2372,7 +2373,7 @@ const Scan = struct {
                 }
                 const entry = try pointerPrototype(p.a, p, s.cursor.body, id, foreign_call);
                 const code: F.OccId = @fromBackingInt(s.cursor.next);
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const code_type = s.cursor.body.value(code).?.type;
                 if (entry == null)
                     try s.cGap(id, x.location(), "c_pointer_call", try pointerTypes(p.a, s.cursor.body, id, foreign_call), null)
@@ -2383,7 +2384,7 @@ const Scan = struct {
                 return;
             },
             .ptr_read_string, .ptr_read_bytes, .as_void => {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const operand: F.OccId = @fromBackingInt(s.cursor.next);
                 const input = s.cursor.body.value(operand).?.type;
                 const result = fact.?.type;
@@ -2413,11 +2414,11 @@ const Scan = struct {
                     return w.parts(payload.*);
                 }
                 // A primitive read through a place is copied at its turn.
-                const lane = V.laneAtTurn(s.plan.module.types, lhs.type);
+                const lane = V.laneAtTurn(s.plan.module.typeDecls(), lhs.type);
                 if (!binary(payload.binary.op, lane)) try s.gap(id, "binary opcode");
                 const comparison = payload.binary.op == .eq or payload.binary.op == .ne;
                 const bool_op = payload.binary.op == .@"and" or payload.binary.op == .@"or";
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const row = s.cursor.body.boundaryAt(id, 0);
                 const null_test = if (row != null and row.?.role == .null_test) row else null;
                 const rhs_id: F.OccId = @fromBackingInt(s.cursor.body.occurrence(lhs_id).?.end);
@@ -2440,7 +2441,7 @@ const Scan = struct {
                     try s.plan.request(order.function);
                     try s.requireOwnerDisposition(lhs_id);
                     try s.requireOwnerDisposition(rhs_id);
-                    if (s.plan.module.functions[order.function].body.facts) |sig| {
+                    if (s.plan.module.functionAt(order.function).body.facts) |sig| {
                         for (order.inputs([2]Turn{ left, right }), 0..) |operand, i| {
                             const formal = sig.binding(sig.formal(@intCast(i))).type;
                             if (!V.readArgumentCovered(types, formal, operand.type, operand.semantic_home)) try s.gap(id, "written ordering operand layout");
@@ -2483,7 +2484,7 @@ const Scan = struct {
             },
             .parse => {
                 const text: F.OccId = @fromBackingInt(s.cursor.next);
-                const shape_ = F.layout(s.plan.module.types, s.cursor.body.value(text).?.type);
+                const shape_ = F.layout(s.plan.module.typeDecls(), s.cursor.body.value(text).?.type);
                 if (shape_ != .string or fact.?.type.source != C.Type.f64.optional())
                     try s.gap(id, "decimal parse layout");
                 try s.requireOwnerDisposition(text);
@@ -2494,13 +2495,13 @@ const Scan = struct {
                 if (!(from.isInt() or from.isFloat()) or !(to.isInt() or to == .f32)) try s.gap(id, "optional numeric conversion");
             },
             .list_str => {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const operand = s.cursor.body.value(@fromBackingInt(s.cursor.next)).?.type;
                 if (!D.byteList(types, operand) or !operand.needsDrop(types)) try s.gap(id, "byte List owner transfer");
                 try s.checkOwnerDisposition(id, fact);
             },
             .str_len, .str_slice, .str_bytes, .list_slice, .list_index, .as_slice, .array_slice, .bytes_str => {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const source: F.OccId = @fromBackingInt(s.cursor.next);
                 const operand = s.cursor.body.value(source).?;
                 // The pre-existing index path does not create a new owner.
@@ -2519,7 +2520,7 @@ const Scan = struct {
                 } else try s.gap(id, "contiguous run layout");
             },
             .clone => {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const ty = fact.?.type;
                 const operand: F.OccId = @fromBackingInt(s.cursor.next);
                 try s.requireOwnerDisposition(operand);
@@ -2533,7 +2534,7 @@ const Scan = struct {
                 try s.requireOwnerDisposition(operand_id);
                 const operand = s.cursor.body.value(operand_id).?.type;
                 if (try s.plan.requireKey(.hash, operand.source)) |op| {
-                    if (!op.admits(s.plan.module.types, operand, s.cursor.body.temporaryHome(operand_id) != null)) try s.gap(id, "hash operand layout");
+                    if (!op.admits(s.plan.module.typeDecls(), operand, s.cursor.body.temporaryHome(operand_id) != null)) try s.gap(id, "hash operand layout");
                 } else {
                     try s.gap(id, "hash operand type");
                 }
@@ -2547,23 +2548,23 @@ const Scan = struct {
             // Only a test's `try` reports an error of any of several types.
             .@"try" => if (payload.@"try".ret != null and s.mixed_errors) try s.gap(id, "taskgroup with mixed error types") else if (payload.@"try".ret == null) {
                 const operand = s.cursor.body.value(@fromBackingInt(s.cursor.next)).?.type;
-                if (try s.plan.requireDisplay(.{ .ty = F.layout(s.plan.module.types, operand).result.err, .literal = true }) == null) try s.gap(id, "test error display");
+                if (try s.plan.requireDisplay(.{ .ty = F.layout(s.plan.module.typeDecls(), operand).result.err, .literal = true }) == null) try s.gap(id, "test error display");
             },
             .wrap => {
                 // A place is injected from its backing; a copy has none.
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const operand = V.layout(types, s.cursor.body.value(@fromBackingInt(s.cursor.next)).?.type);
                 const output = V.layout(types, fact.?.type);
                 if (!is_output and output != null and output.? == .nullable_address and (operand == null or operand.? != .address))
                     try s.gap(id, "optional place from a copied value");
             },
             .taken, .taken_from => {
-                if (V.takenPart(s.cursor.body, s.plan.module.types, id) == null)
+                if (V.takenPart(s.cursor.body, s.plan.module.typeDecls(), id) == null)
                     try s.gap(id, "part transfer without a tracked owner");
             },
             .error_of => {
                 const output = fact.?.type;
-                if (V.layout(s.plan.module.types, output)) |out| {
+                if (V.layout(s.plan.module.typeDecls(), output)) |out| {
                     // A borrowed arm points into the result's own storage: a
                     // local's cell or a pending owner's home, never transport.
                     if (out == .nullable_address and errorViewBase(s.cursor.body, @fromBackingInt(s.cursor.next)) == null)
@@ -2571,7 +2572,7 @@ const Scan = struct {
                 }
             },
             .borrowed_items => {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const ty = fact.?.type;
                 if (D.layout(types, ty)) |run| {
                     const element = V.borrowedItem(types, run.item);
@@ -2584,8 +2585,8 @@ const Scan = struct {
                 }
             },
             .array_filled => {
-                if (D.layout(s.plan.module.types, fact.?.type)) |run| {
-                    const types = s.plan.module.types;
+                if (D.layout(s.plan.module.typeDecls(), fact.?.type)) |run| {
+                    const types = s.plan.module.typeDecls();
                     const seed: F.OccId = @fromBackingInt(s.cursor.next);
                     try s.requireOwnerDisposition(seed);
                     const seed_type = s.cursor.body.value(seed).?.type;
@@ -2603,14 +2604,14 @@ const Scan = struct {
             },
             .own_items => {
                 const operand = s.cursor.body.value(@fromBackingInt(s.cursor.next)).?.type;
-                if (D.layout(s.plan.module.types, operand) == null)
+                if (D.layout(s.plan.module.typeDecls(), operand) == null)
                     try s.gap(id, "item transfer run layout");
             },
-            .place_bound => if (!V.boundPlaceCovered(s.plan.module.types, s.cursor.body, id))
+            .place_bound => if (!V.boundPlaceCovered(s.plan.module.typeDecls(), s.cursor.body, id))
                 try s.gap(id, "bound place layout"),
             .ptr_of => {
                 const operand = s.cursor.body.value(@fromBackingInt(s.cursor.next)).?;
-                if (operand.place) |place| if (copiedFieldBacking(s.plan.module.types, s.cursor.body, place))
+                if (operand.place) |place| if (copiedFieldBacking(s.plan.module.typeDecls(), s.cursor.body, place))
                     try s.gap(id, "raw address into copied view");
             },
             .ref => {
@@ -2632,7 +2633,7 @@ const Scan = struct {
         const witness: G.Witness = @fromBackingInt(@intCast(p.witness_tables.items.len));
         row.value_ptr.* = witness;
         const table = p.module.tables[index];
-        const iface = p.module.types[table.iface];
+        const iface = p.module.typeAt(table.iface).*;
         // By the interface and the implementing type, not the table's index (`internalName`).
         const name = try p.internalName(W.table_scope, "w{f}{f}", .{ p.typeSpelling(.ofNamed(table.iface)), p.typeSpelling(table.impl) });
         const methods = try p.a.alloc(?W.Method, table.fns.len);
@@ -2646,7 +2647,7 @@ const Scan = struct {
         try p.discoverFormat(table.impl, true);
         for (table.fns, iface.interface.?.slots, methods, 0..) |method, dispatch, *recipe, slot| if (method) |function| {
             try p.request(function);
-            const f = p.module.functions[function];
+            const f = p.module.functionAt(function).*;
             try p.discoveryRecipe("slot:{s}:{s}:{s}", .{ iface.identity orelse iface.name, impl, f.identity orelse f.name });
             if (try s.witnessMethod(index, name, slot, dispatch, function)) |adapt| {
                 recipe.* = adapt;
@@ -2657,9 +2658,9 @@ const Scan = struct {
 
     fn witnessMethod(s: *Scan, table: u32, table_name: image.Name, slot: usize, dispatch: u32, target: u32) Error!?W.Method {
         const p = s.plan;
-        const types = p.module.types;
-        const sig = p.module.functions[dispatch].dispatch_signature orelse return null;
-        const impl = p.module.functions[target];
+        const types = p.module.typeDecls();
+        const sig = p.module.functionAt(dispatch).dispatch_signature orelse return null;
+        const impl = p.module.functionAt(target).*;
         const facts = impl.body.facts orelse return null;
         const declared = facts.signature(impl.ret orelse .void);
         if (declared.result_role != .returned or declared.formals.len != sig.formals.len or
@@ -2683,7 +2684,7 @@ const Scan = struct {
 
     fn closure(s: *Scan, id: F.OccId, index: u32) Error!void {
         const p = s.plan;
-        const decl = p.module.functions[s.function];
+        const decl = p.module.functionAt(s.function).*;
         const path = try std.fmt.allocPrint(p.a, "{s}:{d}", .{ s.lexical_path orelse decl.identity orelse decl.name, index });
         const anon = s.anons[index];
         const fact = s.cursor.body.value(id).?;
@@ -2692,7 +2693,7 @@ const Scan = struct {
         const spec = facts.signature(anon.ret orelse .void);
         const key: LexicalSite = .{ .function = s.function, .parent = s.lexical_entry, .index = index };
         if (s.lexical_path != null and s.lexical_entry == null or proto == null or !p.formalsMatch(proto.?, facts) or
-            !V.sameRepr(p.module.types, spec.result, proto.?.result))
+            !V.sameRepr(p.module.typeDecls(), spec.result, proto.?.result))
         {
             try s.gap(id, "scoped callback prototype");
             try p.discoveryRecipe("closure:{s}", .{path});
@@ -2707,11 +2708,11 @@ const Scan = struct {
                 if (cap.source != .binding or cap.role != .lexical) return s.gap(id, "scoped callback capture facts");
                 const target = facts.binding(cap.role.lexical).type;
                 const stored = s.cursor.body.binding(cap.source.binding).type;
-                const to = V.layout(p.module.types, target);
-                const from = V.layout(p.module.types, stored);
+                const to = V.layout(p.module.typeDecls(), target);
+                const from = V.layout(p.module.typeDecls(), stored);
                 if (from == null or to == null or target.source != stored.source or
                     (cap.action != .snapshot and cap.action != .forward) or
-                    (to.? == .address and !V.sameRepr(p.module.types, to.?.address, if (from.? == .address) from.?.address else stored)))
+                    (to.? == .address and !V.sameRepr(p.module.typeDecls(), to.?.address, if (from.? == .address) from.?.address else stored)))
                     try s.gap(id, "scoped callback capture layout");
                 try caps.append(p.a, cap);
             }
@@ -2726,15 +2727,15 @@ const Scan = struct {
     fn callback(s: *Scan, id: F.OccId, at: ?*const C.Loc, symbol: []const u8) Error!void {
         const p = s.plan;
         const ty = s.cursor.body.value(id).?.type;
-        if (V.cPointer(p.module.types, ty) == null) return s.gap(id, "C function address");
+        if (V.cPointer(p.module.typeDecls(), ty) == null) return s.gap(id, "C function address");
         if (p.c_addresses.contains(symbol)) return;
         for (p.module.c_headers) |header| for (header.callbacks) |c| {
             if (!std.mem.eql(u8, c.symbol, symbol)) continue;
             // An entry C calls is never variadic; the checker refuses one.
-            const proto = try Foreign.entryPrototype(p.a, p.module.types, p.convention, c.type, p.module.functions[c.func]);
+            const proto = try Foreign.entryPrototype(p.a, p.module.typeDecls(), p.convention, c.type, p.module.functionAt(c.func).*);
             if (proto == null or proto.?.variadic) {
                 try p.request(c.func);
-                const f = p.module.functions[c.func];
+                const f = p.module.functionAt(c.func).*;
                 try p.discoveryRecipe("export:{s}", .{f.identity orelse f.name});
                 try p.discoveryRecipe("callback:{s}", .{symbol});
                 return s.cGap(id, at, "C callback prototype", try functionTypes(p.a, f), c.func);
@@ -2746,9 +2747,9 @@ const Scan = struct {
             try p.discoveryRecipe("C function adapter:{s}", .{symbol});
             switch (entry.target) {
                 .kova => |fun| {
-                    const proto = try Foreign.exportType(p.a, p.module.types, p.convention, entry.type) orelse {
+                    const proto = try Foreign.exportType(p.a, p.module.typeDecls(), p.convention, entry.type) orelse {
                         try p.request(fun);
-                        const f = p.module.functions[fun];
+                        const f = p.module.functionAt(fun).*;
                         try p.discoveryRecipe("export:{s}", .{f.identity orelse f.name});
                         return s.cGap(id, at, "C callback prototype", try signatureTypes(p.a, entry.type), fun);
                     };
@@ -2786,7 +2787,7 @@ const Scan = struct {
             const typed = try signatureTypes(p.a, sig);
             if (decl.defined) {
                 const key = try std.mem.concat(p.a, u8, &.{ "bridge:", bridge });
-                const shape_ = try Foreign.prototype(p.a, p.module.types, p.convention, decl.type, typed.result, typed.params) orelse return s.cGap(id, at, "C callback prototype", typed, null);
+                const shape_ = try Foreign.prototype(p.a, p.module.typeDecls(), p.convention, decl.type, typed.result, typed.params) orelse return s.cGap(id, at, "C callback prototype", typed, null);
                 const symbols = @import("../native/symbols.zig");
                 const name = try symbols.foreign(p.a, try symbols.foreignBindingKey(p.a, bridge, true), null);
                 const imp: G.Import = @fromBackingInt(@intCast(p.imports.items.len));
@@ -2796,14 +2797,14 @@ const Scan = struct {
             }
             // The C function itself, called by its own symbol, perhaps named nowhere else.
             const target = p.import_keys.get(native) orelse blk: {
-                const shape_ = try Foreign.prototype(p.a, p.module.types, p.convention, decl.type, typed.result, typed.params) orelse return s.cGap(id, at, "C callback prototype", typed, null);
+                const shape_ = try Foreign.prototype(p.a, p.module.typeDecls(), p.convention, decl.type, typed.result, typed.params) orelse return s.cGap(id, at, "C callback prototype", typed, null);
                 const symbols = @import("../native/symbols.zig");
                 const imp: G.Import = @fromBackingInt(@intCast(p.imports.items.len));
                 try p.import_keys.put(p.a, native, imp);
                 try p.imports.append(p.a, .{ .key = native, .shape = shape_, .name = try symbols.foreign(p.a, decl.symbol, null) });
                 break :blk imp;
             };
-            const proto = try Foreign.exportType(p.a, p.module.types, p.convention, sig);
+            const proto = try Foreign.exportType(p.a, p.module.typeDecls(), p.convention, sig);
             if (proto == null or !Foreign.sameLanes(proto.?, p.imports.items[@backingInt(target)].shape)) return s.cGap(id, at, "C callback prototype", typed, null);
             return p.cEntry(symbol, proto.?, .{ .forward = target });
         };
@@ -2833,7 +2834,7 @@ const Scan = struct {
         if (entry) |shape_| if (if (shape_.variadic) lanes < shape_.params.len else shape_.params.len != lanes) try s.gap(id, "C operand count");
         if (entry) |shape_| if (shape_.recordResult() == null) {
             const result = s.cursor.body.value(id).?.type;
-            const lane = V.abiScalar(p.module.types, result);
+            const lane = V.abiScalar(p.module.typeDecls(), result);
             if (result.source != .void and (shape_.result == null or lane == null or Inbound.sameWidth(shape_.result.?, lane.?) == null))
                 try s.gap(id, "foreign result type");
         };
@@ -2850,7 +2851,7 @@ const Scan = struct {
         // copy bytes or use an address (including write-back to a place).
         if (row.input != .root and s.cursor.body.temporaryHome(row.input) != null)
             try p.discoverDrop(s.cursor.body.value(row.input).?.type);
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         const input = if (row.input == .root) null else s.cursor.body.value(row.input).?;
         const ty = if (input) |v| v.type else F.ValueTypeId{ .source = .void };
         const l = V.layout(types, ty);
@@ -2920,7 +2921,7 @@ const Scan = struct {
                 return null;
             }
             if (decl.declaration) |d| if (!d.prototype.old_style) {
-                if (try Foreign.prototype(p.a, p.module.types, p.convention, d.prototype.type, typed.result, typed.params)) |shape_| {
+                if (try Foreign.prototype(p.a, p.module.typeDecls(), p.convention, d.prototype.type, typed.result, typed.params)) |shape_| {
                     const symbols = @import("../native/symbols.zig");
                     const binding = try symbols.foreignBindingKey(p.a, decl.symbol, decl.wraps != null);
                     const name = try symbols.foreign(p.a, binding, found.std_module);
@@ -2935,8 +2936,8 @@ const Scan = struct {
     }
 
     fn compoundCall(s: *const Scan, id: F.OccId, update: C.Assign, function: u32) bool {
-        const types = s.plan.module.types;
-        const decl = s.plan.module.functions[function];
+        const types = s.plan.module.typeDecls();
+        const decl = s.plan.module.functionAt(function).*;
         const callee = decl.body.facts orelse return false;
         const sig = callee.signature(decl.ret orelse .void);
         const dest: F.ValueTypeId = .{ .source = update.type };
@@ -2954,7 +2955,7 @@ const Scan = struct {
 
     fn noteRawPointer(s: *Scan) void {
         const p = s.plan;
-        if (p.tests and !p.module.functions[s.function].in_std) p.test_raw_pointers = true;
+        if (p.tests and !p.module.functionAt(s.function).in_std) p.test_raw_pointers = true;
     }
 
     pub fn stmt(s: *Scan, w: Walk, st: C.Stmt) Error!void {
@@ -2974,7 +2975,7 @@ const Scan = struct {
                 try s.checkBoundary(id, s.cursor.body.boundaryAt(id, 0), .store);
             },
             .copy_run => |copy| {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const source = s.cursor.body.value(@fromBackingInt(s.cursor.next)).?.type;
                 const from = D.layout(types, source);
                 try w.of(copy.src);
@@ -2992,7 +2993,7 @@ const Scan = struct {
                 return w.of(copy.end);
             },
             .match => |m| {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 var subject = V.typeAtTurn(types, s.cursor.body.value(@fromBackingInt(s.cursor.next)).?.type);
                 // An optional subject branches on presence, then matches its payload.
                 if (m.null_block != null) {
@@ -3002,7 +3003,7 @@ const Scan = struct {
                 const ty = subject.source;
                 const named = ty.namedIndex();
                 if (ty.isInt() and V.entryLane(types, subject) == null) try s.gap(id, "match subject");
-                if (ty != .string and !ty.isInt() and (named == null or types[named.?].variants == null))
+                if (ty != .string and !ty.isInt() and (named == null or declAt(types, named.?).variants == null))
                     try s.gap(id, "match subject");
                 if (ty == .string) _ = try s.plan.requireKey(.equal, ty);
             },
@@ -3011,7 +3012,7 @@ const Scan = struct {
             .adopt_run => |x| {
                 const ty = s.cursor.body.binding(@fromBackingInt(x.run)).type;
                 const dest = s.cursor.body.binding(@fromBackingInt(x.destination)).type;
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const run = V.list(types, ty);
                 const list = V.list(types, dest);
                 if (run == null or list == null or !std.meta.eql(run.?.item, list.?.item) or
@@ -3020,7 +3021,7 @@ const Scan = struct {
             .lock => |input| {
                 const facts = s.cursor.body;
                 const operand = facts.value(@fromBackingInt(s.cursor.next)).?;
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 const item = facts.binding(@fromBackingInt(input.item)).type;
                 if (operand.place == null or V.layout(types, operand.type.withMode(.value)) == null or
                     (V.layout(types, item) orelse .unit) != .address) try s.gap(id, "lock place layout");
@@ -3031,7 +3032,7 @@ const Scan = struct {
             .range => {},
             .panic, .debug_print => {},
             .each => |loop| {
-                const types = s.plan.module.types;
+                const types = s.plan.module.typeDecls();
                 var cursor = s.cursor;
                 const operand_id = cursor.take(.expression);
                 const operand = cursor.body.value(operand_id).?;
@@ -3101,10 +3102,10 @@ const Scan = struct {
         if (input.call.through != null) return s.gap(id, "task through a function value");
         // The enclosing anonymous function is itself a gap; this is discovery.
         if (s.lexical_path != null and s.lexical_entry == null) return s.gap(id, "task in an unadmitted anonymous function");
-        if (input.call.func >= p.module.functions.len) return s.gap(id, "unresolved task worker");
-        const worker = p.module.functions[input.call.func];
+        if (input.call.func >= p.module.functionCount()) return s.gap(id, "unresolved task worker");
+        const worker = p.module.functionAt(input.call.func).*;
         const formals = worker.body.facts orelse return s.gap(id, missing);
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         const result = formals.signature(worker.ret orelse .void).result;
         const recorded = record.resultType(facts.*) orelse F.ValueTypeId{ .source = .void };
         if (worker.iterator or formals.template.signature.formals.len != input.call.args.len or
@@ -3255,7 +3256,7 @@ const Scan = struct {
             for (facts.template.points) |point| {
                 if (point.point.site != occ) continue;
                 var actions = facts.actionsOf(point);
-                while (actions.next(p.module.types)) |row| switch (row[1].target) {
+                while (actions.next(p.module.typeDecls())) |row| switch (row[1].target) {
                     .binding => |binding| used.set(@backingInt(binding)),
                     .part => |part| publicationPlace(facts, &used, part.root),
                     .projection => |place| publicationPlace(facts, &used, place),
@@ -3297,17 +3298,17 @@ const Scan = struct {
         const row = facts.iteratorPassAt(id) orelse {
             return s.blockedEdge(id, "iterator pass fact absent");
         };
-        const item = if (row.itemType(facts.*)) |ty| if (V.layout(p.module.types, ty)) |l| l.laneFor() else null else null;
+        const item = if (row.itemType(facts.*)) |ty| if (V.layout(p.module.typeDecls(), ty)) |l| l.laneFor() else null else null;
         // A pass inside a closure belongs to that closure's admitted entry.
         const lexical_gap = s.lexical_path != null and s.lexical_entry == null;
         if (item == null or lexical_gap or iter.call.through != null) try s.gap(id, "iterator pass signature");
         if (row.item == null) if (row.itemType(facts.*)) |ty| {
-            if (ty.needsDrop(p.module.types) and facts.temporaryHome(row.call) == null) try s.gap(id, "discarded owning iterator item");
+            if (ty.needsDrop(p.module.typeDecls()) and facts.temporaryHome(row.call) == null) try s.gap(id, "discarded owning iterator item");
         };
         if (facts.capturesAt(id)) |list| {
             var captures = list;
             while (captures.next()) |cap| {
-                if (cap.source != .binding or (cap.action != .snapshot and cap.action != .share_cell and cap.action != .forward) or (cap.action == .snapshot and V.layout(p.module.types, cap.type) == null))
+                if (cap.source != .binding or (cap.action != .snapshot and cap.action != .share_cell and cap.action != .forward) or (cap.action == .snapshot and V.layout(p.module.typeDecls(), cap.type) == null))
                     try s.gap(id, "iterator capture layout");
                 // A shared or forwarded cell carries its part flags into the
                 // pass; a snapshot is a copy whose parts the pass cannot track.
@@ -3322,7 +3323,7 @@ const Scan = struct {
             }
         }
         if (lexical_gap or item == null) {
-            const decl = p.module.functions[s.function];
+            const decl = p.module.functionAt(s.function).*;
             const path = s.lexical_path orelse decl.identity orelse decl.name;
             try p.discoveryRecipe("pass:{s}:{d}", .{ path, @backingInt(id) });
         } else {
@@ -3371,7 +3372,7 @@ const Scan = struct {
     /// pending owner home, an addressed operand, or an authorized copy.
     /// Any other formal takes the operand as `V.callOperand` installs it.
     fn argumentBacking(s: *Scan, id: F.OccId, boundary: ?F.Boundary, dest: F.ValueTypeId, operand: F.OccId) Error!void {
-        const types = s.plan.module.types;
+        const types = s.plan.module.typeDecls();
         const fact = s.cursor.body.value(operand) orelse return;
         const formal = V.layout(types, dest) orelse return;
         if (V.interfacePair(types, dest)) {
@@ -3441,7 +3442,7 @@ const Scan = struct {
     pub fn call(s: *Scan, w: Walk, c: C.Call) Error!void {
         const id = s.cursor.take(.call);
         defer s.cursor.finish(id);
-        if (c.through == null and c.func >= s.plan.module.functions.len) {
+        if (c.through == null and c.func >= s.plan.module.functionCount()) {
             try s.blockedEdge(id, "unresolved call entry");
         } else if (c.through == null) try s.plan.request(c.func);
         // The checked owning edges number the callee after its operands.
@@ -3464,8 +3465,8 @@ const Scan = struct {
             if (s.retainedTaskArgument(id, ordinal)) continue;
             if (indirect) |proto| {
                 if (i < proto.formals.len) try s.argumentBacking(id, row, proto.formals[i], operand);
-            } else if (c.through == null and c.func < s.plan.module.functions.len) {
-                const callee = s.plan.module.functions[c.func];
+            } else if (c.through == null and c.func < s.plan.module.functionCount()) {
+                const callee = s.plan.module.functionAt(c.func).*;
                 const formals = if (callee.dispatch_signature) |sig| sig.formals.len else if (callee.body.facts) |facts| facts.template.signature.formals.len else 0;
                 if (ordinal < formals) try s.argumentBacking(id, row, formalType(callee, c.formal(ordinal)).?, operand);
             }

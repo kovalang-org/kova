@@ -1,5 +1,6 @@
 //! Calls: calls and their arguments, method calls, module paths, `std::ptr` and `std::mem`.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const written_types = @import("written_types.zig");
 const ast = @import("../ast.zig");
@@ -70,7 +71,7 @@ pub fn isListFrom(types: []const TypeInfo, sig: Signature) bool {
 
 pub fn isListFunction(types: []const TypeInfo, sig: Signature, name: []const u8) bool {
     const owner = sig.owner orelse return false;
-    return std.mem.eql(u8, types[owner].name, "List") and std.mem.eql(u8, sig.short, name);
+    return std.mem.eql(u8, infoAt(types, owner).name, "List") and std.mem.eql(u8, sig.short, name);
 }
 
 /// Checks a call of a function of the module. Returns null after an error.
@@ -94,7 +95,7 @@ pub fn checkCall(c: *Checker, e: *const ast.Expr) !?C.Call {
         // `use` lets a call: `expect(x)` for `testing::expect(x)`.
         if (otherModule(c, name, .function)) |m| {
             for (call.args) |a| try c.argAlone(a);
-            const ret = c.table.sigs[moduleFn(c, m, name).?].ret orelse .void;
+            const ret = c.table.sigAt(moduleFn(c, m, name).?).ret orelse .void;
             try c.reportFix(call.callee.start, "unknown-function", try c.print("there is no function `{s}` in this module, and `{s}` has one", .{ name, c.file.modules.path(m) }), try c.callFix(.{ .start = e.start, .end = e.end, .text = try c.print("{s}::{s}", .{ c.file.modules.last(m), c.source(e) }), .import = c.file.modules.path(m) }, ret));
             return null;
         }
@@ -158,7 +159,7 @@ fn callThrough(c: *Checker, e: *const ast.Expr) !?C.Call {
 
 /// No type argument yet for each type parameter of function `i`.
 pub fn unbound(c: *Checker, i: u32) ![]?Type {
-    const out = try c.arena.alloc(?Type, c.table.sigs[i].type_params.len);
+    const out = try c.arena.alloc(?Type, c.table.sigAt(i).type_params.len);
     @memset(out, null);
     return out;
 }
@@ -167,7 +168,7 @@ pub fn unbound(c: *Checker, i: u32) ![]?Type {
 /// the type before the dot, for one declared on the type, or the value's.
 pub fn boundBy(c: *Checker, i: u32, on: Type, on_value: bool) ![]?Type {
     const out = try unbound(c, i);
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     if (out.len == 0) return out;
     const written = if (on_value) sig.params[0].type else sig.owner_type orelse return out;
     unify(c, sig.type_params, out, written, on);
@@ -197,8 +198,8 @@ pub fn unify(c: *Checker, params: []const Type, bound: []?Type, written: Type, a
     if (written.isOptional()) return unify(c, params, bound, written.item(), if (actual.isOptional()) actual.item() else actual);
     const pi = pb.namedIndex() orelse return;
     const ai = actual.namedIndex() orelse return;
-    const p = c.table.types()[pi];
-    const a = c.table.types()[ai];
+    const p = c.table.typeAt(pi).*;
+    const a = c.table.typeAt(ai).*;
     // A function that borrows stands where a function type takes with `own`, so the
     // modes of two function types needn't agree here (see `standsFor`).
     const funcs = p.func != null and a.func != null and p.args.len == a.args.len and p.func.?.ret == a.func.?.ret;
@@ -226,13 +227,13 @@ pub fn applied(c: *Checker, params: []const Type, bound: []const ?Type, t: Type)
 pub fn calleeName(c: *Checker, e: *const ast.Expr, call: C.Call) ![]const u8 {
     if (call.through != null) return stripParens(e).kind.call.callee.text;
     if (expect.writtenCallee(c, call.func, e)) |written| return written;
-    return c.named(c.table.sigs[call.func]);
+    return c.named(c.table.sigAt(call.func).*);
 }
 
 /// The return type of the function `call` names, for its type arguments.
 pub fn callRet(c: *Checker, call: C.Call) !?Type {
     if (call.through) |v| return c.table.list.funcOf(v.type).?.ret;
-    const sig = c.table.sigs[call.func];
+    const sig = c.table.sigAt(call.func).*;
     const r = sig.ret orelse return null;
     if (call.type_args.len == 0) return r;
     return try c.table.list.subst(r, sig.type_params, call.type_args);
@@ -306,7 +307,7 @@ pub fn checkArgs(c: *Checker, i: u32, e: *const ast.Expr, name_start: u32, recei
 fn startCall(c: *Checker, i: u32, e: *const ast.Expr, name_start: u32, receiver: ?*C.Expr, receiver_borrowed: ?Borrowing, args: []const *ast.Expr, bound: []?Type, scan: bool) !?C.Call {
     try c.calls.append(c.arena, i);
     if (!c.visible(i)) {
-        const sig = c.table.sigs[i];
+        const sig = c.table.sigAt(i).*;
         try c.report(name_start, "test-only", try c.print("`{s}` is declared in the test file {s}, and an ordinary file can't use what a test file declares", .{ try c.named(sig), sig.src.name }), try c.print("move `{s}` to an ordinary file of the module", .{try c.named(sig)}));
         return null;
     }
@@ -319,9 +320,9 @@ fn startCall(c: *Checker, i: u32, e: *const ast.Expr, name_start: u32, receiver:
     const probing = c.expect.probe;
     defer c.expect.probe = probing;
     if (receiver == null) c.expect.probe = expect.probe(c, i, args);
-    if (!try iteratorInLoop(c, e, name_start, c.table.sigs[i], args)) return null;
-    if (!try written_args.seed(c, e, &c.table.sigs[i], receiver != null, bound)) return null;
-    return startArgs(c, &c.table.sigs[i], .{ .func = i }, e, receiver, receiver_borrowed, args, bound, scan);
+    if (!try iteratorInLoop(c, e, name_start, c.table.sigAt(i).*, args)) return null;
+    if (!try written_args.seed(c, e, c.table.sigAt(i), receiver != null, bound)) return null;
+    return startArgs(c, c.table.sigAt(i), .{ .func = i }, e, receiver, receiver_borrowed, args, bound, scan);
 }
 
 fn takeReceiver(c: *Checker, e: *const ast.Expr, sig: Signature, name: []const u8, receiver: *C.Expr) !void {
@@ -434,8 +435,8 @@ fn startArgs(c: *Checker, sig: *const Signature, callee: Callee, e: *const ast.E
             try written.print(c.arena, "{s}, {s})", .{ p.name, c.source(args[args.len - 1]) });
             // An enum of variants with no fields: each is a value to pass.
             var values: std.ArrayList(u8) = .empty;
-            if (p.type.namedIndex()) |k| if (c.table.types()[k].variants) |vs| {
-                const t = c.table.types()[k];
+            if (p.type.namedIndex()) |k| if (c.table.typeAt(k).variants) |vs| {
+                const t = c.table.typeAt(k).*;
                 for (vs, 0..) |v, n| {
                     if (v.fields.len > 0) {
                         values.clearRetainingCapacity();
@@ -630,7 +631,7 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
                 const v = if (wanted.isUnion() and wanted.unionValue() != .void) wanted.unionValue() else wanted;
                 const w = if (v.isOptional() and v.item().isNumber()) v.item() else v;
                 // A type its numeric constraints don't admit is the call's error, not each literal's.
-                const info = c.table.types()[r.namedIndex().?];
+                const info = c.table.typeAt(r.namedIndex().?).*;
                 if (w != .err and info.numeric.count() > 0 and !numeric.meetsAll(c.table.types(), info.numeric, w)) {
                     const u = try numeric.unmet(c.diags, c.table.types(), info.numeric, name, try c.named(info), w, try c.tn(w), try c.print("the `{s}` wanted here isn't", .{try c.tn(w)}));
                     try c.report(e.start, "unmet-constraint", u.message, try c.print("{s}, and convert the result, as `{s}(…)`", .{ try typedCallFix(c, e, args, params, r), try c.tn(w) }));
@@ -766,7 +767,7 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
                 // isn't optional: the literal doesn't have the parameter's shape.
                 const kind = stripParens(arg).kind;
                 const b = p.type.base();
-                const bare = if (b.namedIndex()) |k| c.table.types()[k].param else false;
+                const bare = if (b.namedIndex()) |k| c.table.typeAt(k).param else false;
                 const items = c.table.list.sliceItem(b) != null or c.table.list.itemsOf(b) != null;
                 const fills = bare or (kind == .null and p.type.isOptional()) or (kind == .array_lit and items);
                 if (!fills) {
@@ -778,7 +779,7 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
                     try c.report(arg.start, "type-mismatch", try c.print("`{s}` takes {f} for {s}, but `{s}` is {s}", .{ name, (try written_types.typeAt(c, p.type, sig.src, p.start)).withArticle(), param, x, what }), try c.shapeFix(p.type, null));
                     continue;
                 }
-                const info = c.table.types()[c.table.list.firstUnbound(sig.type_params, bound, p.type).?.namedIndex().?];
+                const info = c.table.typeAt(c.table.list.firstUnbound(sig.type_params, bound, p.type).?.namedIndex().?).*;
                 const of = info.name;
                 const fix = if (kind == .null)
                     try c.print("bind it with its type first, as in `let {s}: ?u32 = null`, and pass `{s}`", .{ try c.freshName(), try c.freshName() })
@@ -949,7 +950,7 @@ fn checkArguments(c: *Checker, state: *const Arguments, want: ?Type, pass: enum 
                 try c.print("pass a function of that type, as `{s}`; there is no conversion from `{s}`", .{ try c.literalExample(p.type), try c.tn(t) })
             else if (c.table.list.sliceItem(p.type) != null and c.table.list.itemsOf(t) != null)
                 try c.print("a list, an array or a slice is borrowed as a slice of its own items, and `{s}` holds `{s}`s: pass a list, an array or a slice of `{s}`s", .{ try c.text(arg), try c.tn(c.table.list.itemsOf(t).?), try c.tn(c.table.list.sliceItem(p.type).?) })
-            else if (p.type.namedIndex() != null and c.table.types()[p.type.namedIndex().?].iface == null and !c.table.types()[p.type.namedIndex().?].param)
+            else if (p.type.namedIndex() != null and c.table.typeAt(p.type.namedIndex().?).iface == null and !c.table.typeAt(p.type.namedIndex().?).param)
                 try c.print("pass {f}, as in `{s}`; there is no conversion from `{s}`", .{ diag.an(try c.tn(p.type)), try c.literalExample(p.type), try c.tn(t) })
             else
                 try c.print("pass {f}; there is no conversion from `{s}`", .{ diag.an(try c.tn(p.type)), try c.tn(t) });
@@ -1102,13 +1103,13 @@ fn namesGenericValue(c: *Checker, arg: *const ast.Expr) bool {
             const base = written[0 .. std.mem.indexOfScalar(u8, written, '<') orelse written.len];
             for (c.typeScope()) |p| if (std.mem.eql(u8, p.name, base)) return false;
             const decl = c.table.findType(c.file, base) orelse return false;
-            const s = if (c.table.types()[decl].alias) |a| a.target.namedIndex() orelse return false else decl;
-            if (c.table.types()[s].variant(f.name.text) != null) return false;
+            const s = if (c.table.typeAt(decl).alias) |a| a.target.namedIndex() orelse return false else decl;
+            if (c.table.typeAt(s).variant(f.name.text) != null) return false;
             break :blk c.table.findAttached(s, f.name.text);
         },
         else => null,
     } orelse return false;
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     return sig.type_params.len > sig.owner_type_params;
 }
 
@@ -1148,7 +1149,7 @@ fn argumentsBeside(c: *Checker, e: *const ast.Expr, sig: Signature, on_value: bo
     const message = try c.print("`{s}` takes {s}{s}, and is given {d}: `{s}` is followed by its arguments, and there are no packs: a callback gets no arguments passed beside it, so a call always shows the call that runs", .{ try c.named(sig), takes, besides, args.len, c.source(cb) });
     // The anonymous function: the parameters `want` gives, named as the function's
     // own, then the arguments beside it, each for a parameter that borrows.
-    const named: ?Signature = if (v.kind == .func) c.table.sigs[v.kind.func.func] else null;
+    const named: ?Signature = if (v.kind == .func) c.table.sigAt(v.kind.func.func).* else null;
     const fits = std.mem.eql(C.Mode, f.modes[0..want.modes.len], want.modes) and for (f.modes[want.modes.len..], extra) |m, x| {
         if (m != .borrow or x.kind == .borrow_mut) break false;
     } else true;
@@ -1305,7 +1306,7 @@ pub fn letBorrow(c: *Checker, i: u32, l: ast.Local, errors_at: usize) !void {
     if (lit.kind != .array_lit and lit.kind != .struct_lit) return;
     if (lit.kind == .struct_lit) {
         const v = c.locals.items[i].bound.?.value;
-        const info = c.table.types()[v.type.namedIndex() orelse return];
+        const info = c.table.typeAt(v.type.namedIndex() orelse return).*;
         const r = switch (v.kind) {
             .struct_lit => info.record(),
             .variant => |x| info.variantRecord(x.index),
@@ -1431,10 +1432,10 @@ fn keepsView(c: *Checker, e: *const ast.Expr, call: *const ast.Expr) bool {
         .call => |x| {
             // A function held in a local can't have an `in` result.
             if (c.findLocal(x.callee.text) != null) return false;
-            if (c.findFn(x.callee.text)) |i| return keepsArgView(c, c.table.sigs[i], x.args, call);
+            if (c.findFn(x.callee.text)) |i| return keepsArgView(c, c.table.sigAt(i).*, x.args, call);
         },
         .path_call => |x| if (c.file.lookup(x.module.text)) |m| {
-            if (moduleFn(c, m, x.name.text)) |i| return keepsArgView(c, c.table.sigs[i], x.args, call);
+            if (moduleFn(c, m, x.name.text)) |i| return keepsArgView(c, c.table.sigAt(i).*, x.args, call);
         },
         .method_call => |x| {
             // Built-in `String.over(bytes)` borrows the bytes without copying.
@@ -1446,7 +1447,7 @@ fn keepsView(c: *Checker, e: *const ast.Expr, call: *const ast.Expr) bool {
             // Built-in `String.bytes()` also returns a view of its receiver.
             if (on_receiver and std.mem.eql(u8, x.name.text, "bytes")) return keepsView(c, x.object, call);
             // Without the receiver's type, consider every signature it could call.
-            for (c.table.sigs) |s| {
+            for (c.table.allSigs()) |s| {
                 const p = s.view orelse continue;
                 if (!std.mem.eql(u8, s.short, x.name.text) or !viewResult(c, s)) continue;
                 if (arg) |i| {
@@ -1593,14 +1594,14 @@ pub fn valuelessMet(c: *Checker, at: u32, sig: *const Signature, args: []const T
     for (sig.type_params, args) |p, a| {
         if (c_structs.unbuilt(c.table.types(), a) == null) continue;
         const behind = pointerTo(c.table.list, sig, p) orelse continue;
-        const param = c.table.types()[p.namedIndex().?].name;
+        const param = c.table.typeAt(p.namedIndex().?).name;
         const shown = try c.tn(a);
         const what = try c.print("`{s}`, a C struct reached only through a pointer here, with no value of its own", .{shown});
         const fix = if (use == .value)
             try c.print("declare a function that uses `{s}` directly instead of a type parameter, and pass its name here", .{try c.tn(try c.table.list.subst(behind, sig.type_params, args))})
         else fix: {
             // The pointer as the program names it: `c::handle`, not `?Ptr<c::struct_handle_s>`.
-            const pointer = c.table.types()[a.namedIndex().?].c_record.?.pointer_shown orelse try c.print("?Ptr<{s}>", .{shown});
+            const pointer = c.table.typeAt(a.namedIndex().?).c_record.?.pointer_shown orelse try c.print("?Ptr<{s}>", .{shown});
             break :fix try c.print("write a function that takes the pointer itself, `{s}`, and passes it back to C, not `{s}`", .{ pointer, name });
         };
         try c.report(at, "valueless-argument", try c.print("`{s}` takes a type parameter `{s}`, and this {s} makes it {s}: `{s}` takes `{s}` behind a pointer, in `{s}`, and its body, checked once for any `{s}`, may hold, return or copy a value of it", .{ name, param, use.text(), what, name, param, try c.tn(behind), param }), fix);
@@ -1632,13 +1633,13 @@ pub const GenericUse = enum {
 pub fn constraintsMet(c: *Checker, at: u32, name: []const u8, params: []const Type, args: []const Type, use: GenericUse) !bool {
     for (params, args) |p, a| {
         if (a == .err) continue;
-        const info = c.table.types()[p.namedIndex().?];
+        const info = c.table.typeAt(p.namedIndex().?).*;
         if (if (c.src.in_std) null else c.table.list.capabilityIn(a)) |cap| {
             try c.report(at, "capability-place", try c.print("`{s}` takes a type parameter `{s}`, which this {s} makes {f}: `{s}` is a capability, which only a parameter or a local holds, and a type argument may be kept or returned", .{ name, try c.named(info), use.text(), diag.an(try c.tn(a)), cap.typeName() }), try c.print("have `{s}` take `{s}` as a parameter of its own, its last", .{ name, cap.param() }));
             return false;
         }
         if (c.table.list.ifaceIn(a)) |i| {
-            const iface = try c.named(c.table.types()[i]);
+            const iface = try c.named(c.table.typeAt(i).*);
             try c.report(at, "interface-place", try c.print("`{s}` takes a type parameter `{s}`, which this {s} makes {f}: an interface value is a borrow of a value of any type that implements `{s}`, and a type argument is one type", .{ name, try c.named(info), use.text(), diag.an(try c.tn(a)), iface }), try c.print("pass a value of the type that implements `{s}`; or have `{s}` take the interface itself as the parameter's type", .{ iface, name }));
             return false;
         }
@@ -1651,7 +1652,7 @@ pub fn constraintsMet(c: *Checker, at: u32, name: []const u8, params: []const Ty
         }
         // A type parameter under `std::simd`'s constraint that admits no more: of a function
         // of `std`, or of a program's, whose constraint has had its error (`std-constraint`).
-        const under = if (a.namedIndex()) |k| c.table.types()[k].lanes else null;
+        const under = if (a.namedIndex()) |k| c.table.typeAt(k).lanes else null;
         if (info.lanes) |l| if (!l.meets(a) and !(if (under) |h| l.implied(h) else false)) {
             const vectors = @import("vectors.zig");
             try c.report(at, "unmet-constraint", try c.print("`{s}` takes {s} for `{s}`, and {s}", .{ name, l.admitted(), try c.named(info), try typeArgIs(c, try c.named(info), a, use) }), try c.print("pass {s}, as {s}", .{ l.admitted(), try vectors.admittedList(c, l) }));
@@ -1659,7 +1660,7 @@ pub fn constraintsMet(c: *Checker, at: u32, name: []const u8, params: []const Ty
         };
         if (info.numeric.count() > 0 and !numeric.meetsAll(c.table.types(), info.numeric, a)) {
             const u = try numeric.unmet(c.diags, c.table.types(), info.numeric, name, try c.named(info), a, try c.tn(a), try typeArgIs(c, try c.named(info), a, use));
-            const is_param = if (a.namedIndex()) |i| c.table.types()[i].param else false;
+            const is_param = if (a.namedIndex()) |i| c.table.typeAt(i).param else false;
             const example = numeric.exampleType(info.numeric);
             const fix = if (use == .value and !is_param and example != null)
                 try c.print("use `{s}` in the wanted function type in place of `{s}`; if the type must stay, declare a function that calls `{s}` with conversions as needed", .{ try c.tn(example.?), try c.tn(a), name })
@@ -1672,7 +1673,7 @@ pub fn constraintsMet(c: *Checker, at: u32, name: []const u8, params: []const Ty
             if (!c.table.list.satisfies(a, k)) break k;
         } else null;
         if (missing) |k| {
-            try c.report(at, "unmet-constraint", try c.print("`{s}` takes {f} that implements `{s}`, and {s}, which doesn't", .{ name, diag.an(try c.named(info)), try c.named(c.table.types()[k]), try typeArgIs(c, try c.named(info), a, use) }), (try headerFix(c, a, try c.named(c.table.types()[k]))) orelse try c.unmetFix(a, k));
+            try c.report(at, "unmet-constraint", try c.print("`{s}` takes {f} that implements `{s}`, and {s}, which doesn't", .{ name, diag.an(try c.named(info)), try c.named(c.table.typeAt(k).*), try typeArgIs(c, try c.named(info), a, use) }), (try headerFix(c, a, try c.named(c.table.typeAt(k).*))) orelse try c.unmetFix(a, k));
             return false;
         }
         for (std.enums.values(StdIface)) |s| if (info.std_ifaces.contains(s)) if (try stdUnmetFix(c.diags, c.table.list, a, s, c.src)) |u| {
@@ -1685,7 +1686,7 @@ pub fn constraintsMet(c: *Checker, at: u32, name: []const u8, params: []const Ty
             try c.reportFix(at, "unmet-constraint", message, fix);
             return false;
         };
-        if (info.is_error and !(a.namedIndex() != null and c.table.types()[a.namedIndex().?].is_error)) {
+        if (info.is_error and !(a.namedIndex() != null and c.table.typeAt(a.namedIndex().?).is_error)) {
             try c.report(at, "unmet-constraint", try c.print("`{s}` takes {f} that implements `std::Error`, and {s}, which doesn't", .{ name, diag.an(try c.named(info)), try typeArgIs(c, try c.named(info), a, use) }), "pass an error type, an enum or a struct that declares `implements std::Error`");
             return false;
         }
@@ -1710,11 +1711,11 @@ fn headerFix(c: *Checker, a: Type, iface: []const u8) !?[]const u8 {
         try head.print(c.arena, "{s}{s}", .{ if (k == 0) "<" else ", ", try c.tn(p) });
         if (p == a) try head.print(c.arena, ": {s}", .{iface});
     }
-    return try c.print("constrain `{s}` by it on this function's header, `{s}{s}>`, as each function of a type states what its own body needs", .{ try c.tn(a), @import("written_types.zig").ownName(c.table.types()[owner]), head.items });
+    return try c.print("constrain `{s}` by it on this function's header, `{s}{s}>`, as each function of a type states what its own body needs", .{ try c.tn(a), @import("written_types.zig").ownName(c.table.typeAt(owner).*), head.items });
 }
 
 fn typeArgIs(c: *Checker, param: []const u8, a: Type, use: GenericUse) ![]const u8 {
-    if (a.namedIndex()) |k| if (c.table.types()[k].param) return c.print("this {s} gives `{s}` the caller's type parameter `{s}`", .{ use.text(), param, try c.tn(a) });
+    if (a.namedIndex()) |k| if (c.table.typeAt(k).param) return c.print("this {s} gives `{s}` the caller's type parameter `{s}`", .{ use.text(), param, try c.tn(a) });
     return c.print("`{s}` is {f} in this {s}", .{ param, diag.an(try c.tn(a)), use.text() });
 }
 
@@ -1766,7 +1767,7 @@ pub fn methodCall(c: *Checker, e: *const ast.Expr) !?Method {
         if (append) c.views.append_use = &use;
         const checked = try checkArgs(c, t.func, e, call.name.start, t.receiver, t.borrowing, call.args, t.bound) orelse break :result null;
         if (!append) {
-            const sig = c.table.sigs[t.func];
+            const sig = c.table.sigAt(t.func).*;
             if (sig.src.in_std and std.mem.eql(u8, sig.name, "std::Receiver<T>.receive")) try c.heldSender(e);
             if (call.arrow and object.kind == .name and isListFunction(c.table.types(), sig, "clear")) if (c.findLocal(object.kind.name)) |i| {
                 const l = &c.locals.items[i];
@@ -1794,13 +1795,13 @@ pub fn methodCall(c: *Checker, e: *const ast.Expr) !?Method {
         const view = view: {
             if (ll.literal.kind != .array_lit) break :view false;
             if (r) |checked| if (checked == .call) {
-                const sig = c.table.sigs[checked.call.func];
+                const sig = c.table.sigAt(checked.call.func).*;
                 const ret = try callRet(c, checked.call) orelse break :view false;
                 break :view sig.view == 0 and (c.viewType(ret) or sig.place != .none);
             };
             const s = c.table.stdType(@import("types.zig").slice_decl) orelse break :view false;
             const i = c.table.findAttached(s, call.name.text) orelse break :view false;
-            const sig = c.table.sigs[i];
+            const sig = c.table.sigAt(i).*;
             break :view sig.view == 0 and viewResult(c, sig);
         };
         try borrowLet(c, e, ll, view);
@@ -1859,7 +1860,7 @@ fn moduleOnLocal(c: *Checker, e: *const ast.Expr, mark: usize) !void {
 fn receiverFirst(c: *Checker, e: *const ast.Expr, m: u32) !bool {
     const call = e.kind.method_call;
     const q = stripParens(call.object).kind.name;
-    const sig = c.table.sigs[moduleFn(c, m, call.name.text) orelse return false];
+    const sig = c.table.sigAt(moduleFn(c, m, call.name.text) orelse return false).*;
     if (sig.params.len != call.args.len + 1 or sig.params[0].type != c.locals.items[c.findLocal(q).?].type) return false;
     _ = try argsAlone(c, call.args);
     // `name(`, as written, then `q` and the arguments.
@@ -1904,7 +1905,7 @@ fn callOnValue(c: *Checker, e: *const ast.Expr, sig: Signature) !void {
 fn primitiveTypeCall(c: *Checker, e: *const ast.Expr, t: Type) !ResolvedMethod {
     const call = e.kind.method_call;
     if (stdOnBuiltin(c, t, call.name.text)) |i| {
-        const sig = c.table.sigs[i];
+        const sig = c.table.sigAt(i).*;
         if (sig.on_value) {
             try callOnValue(c, e, sig);
             return .{};
@@ -1934,7 +1935,7 @@ fn typeHasFunction(c: *Checker, written: []const u8, name: []const u8) bool {
     const base = written[0 .. std.mem.indexOfScalar(u8, written, '<') orelse written.len];
     for (@import("written_types.zig").typeScope(c)) |p| if (std.mem.eql(u8, p.name, base)) return false;
     const s = c.table.findType(c.file, base) orelse return false;
-    if (c.table.types()[s].alias != null) return false;
+    if (c.table.typeAt(s).alias != null) return false;
     const i = c.table.findAttached(s, name) orelse return false;
     return c.reaches(i);
 }
@@ -1985,14 +1986,14 @@ fn methodCallAs(c: *Checker, e: *const ast.Expr, want: ?Type) !ResolvedMethod {
             try c.reportEdit(call.name.start, "limits-standard", "`http::Limits` now declares its defaults on its fields and has no `standard()`", .of(e, try c.print("{s}{{ .. }}", .{c.source(object)})));
             return .{};
         }
-        if (c.table.types()[s].variant(name)) |v| {
+        if (c.table.typeAt(s).variant(name)) |v| {
             const written = try c.print("{s}.{s}", .{ object.kind.name, name });
-            try @import("exprs.zig").variantCalled(c, e, call.name.start, written, written, c.table.types()[s].variantRecord(v), call.args);
+            try @import("exprs.zig").variantCalled(c, e, call.name.start, written, written, c.table.typeAt(s).variantRecord(v), call.args);
             return .{};
         }
         if (c.table.findAttached(s, name) == null and !c.ifaceFunction(ty, name)) if (try c.operatorCall(e, null, ty)) return .{};
         const i = try c.attached(e, s, call.object, call.name, call.args, true) orelse return .{};
-        const sig = c.table.sigs[i];
+        const sig = c.table.sigAt(i).*;
         if (call.arrow and !(sig.on_value and !sig.misdeclared)) {
             for (call.args) |a| try c.argAlone(a);
             try c.reportEdit(call.name.start, "extra-arrow", try c.print("`{s}` is called on the type, with `.`: with `->`, the call borrows a value it may change, and a type is not one", .{try c.named(sig)}), .of(e, try c.fixedCall(e, sig)));
@@ -2070,7 +2071,7 @@ fn methodOnValue(c: *Checker, e: *const ast.Expr, value: *C.Expr, form: bool, wa
     const named = receiver.type.namedIndex();
     const attached = if (named) |s| c.table.findAttached(s, name) else null;
     const has_member = if (named) |s|
-        attached != null or c.table.types()[s].field(name) != null or c.ifaceFunction(receiver.type, name)
+        attached != null or c.table.typeAt(s).field(name) != null or c.ifaceFunction(receiver.type, name)
     else
         false;
     if (!has_member and try c.operatorCall(e, value.type, null)) return .{};
@@ -2078,8 +2079,8 @@ fn methodOnValue(c: *Checker, e: *const ast.Expr, value: *C.Expr, form: bool, wa
     // catch one given another language's arguments.
     if (try habits.value(c, e, receiver.type, if (attached) |i| c.reaches(i) else false)) return .{};
     // `r.on_full(args)`, where `on_full` is a field that holds a C function pointer.
-    if (receiver.type.namedIndex()) |s| if (c.table.types()[s].field(name)) |k| {
-        const ft = c.table.types()[s].fields[k].type;
+    if (receiver.type.namedIndex()) |s| if (c.table.typeAt(s).field(name)) |k| {
+        const ft = c.table.typeAt(s).fields[k].type;
         if (c_callbacks.cFunction(c.table.types(), ft) != null and c.table.findAttached(s, name) == null) {
             try c_callbacks.argsAlone(c, call.args);
             // The field as it is read here, narrowed where a test narrows it.
@@ -2146,7 +2147,7 @@ fn methodOnValue(c: *Checker, e: *const ast.Expr, value: *C.Expr, form: bool, wa
         const fix: Checker.Fix = if (c.findFn(name) != null)
             try c.fixOf(.{ .start = e.start, .end = e.end, .text = try c.print("{s}({s}{s})", .{ name, x, args.items }), .lead = "pass it to the function instead: " })
         else if (module_fn) |i| fix: {
-            const sig = c.table.sigs[i];
+            const sig = c.table.sigAt(i).*;
             break :fix try c.fixOf(.{ .start = e.start, .end = e.end, .text = try c.print("{s}({s}{s})", .{ try c.named(sig), x, args.items }), .import = sig.src.module });
         } else .{ .text = try c.print("pass it to a function instead: declare one, as in `fn {s}(x: {s}{s}) …`, and call it `{s}({s}{s})`", .{ name, try c.tn(receiver.type), if (call.args.len > 0) ", …" else "", name, x, args.items }) };
         try noFunctions(c, call, x, receiver.type, fix);
@@ -2154,7 +2155,7 @@ fn methodOnValue(c: *Checker, e: *const ast.Expr, value: *C.Expr, form: bool, wa
     };
     // `h.less(a, b)` where `less` is a field that holds a function: a call on a value
     // always names a function attached to its type.
-    if (c.table.types()[s].field(name)) |k| if (c.table.list.funcOf(c.table.types()[s].fields[k].type.base()) != null and c.table.findAttached(s, name) == null) {
+    if (c.table.typeAt(s).field(name)) |k| if (c.table.list.funcOf(c.table.typeAt(s).fields[k].type.base()) != null and c.table.findAttached(s, name) == null) {
         for (call.args) |a| try c.argAlone(a);
         var args: std.ArrayList(u8) = .empty;
         for (call.args, 0..) |a, n| try args.print(c.arena, "{s}{s}", .{ if (n > 0) ", " else "", c.source(a) });
@@ -2176,9 +2177,9 @@ fn borrowedReceiver(c: *Checker, object: *const ast.Expr, name: []const u8) bool
             // A generic type's functions are its declaration's, as `Crate<T>`'s for `Crate<u8>`.
             const written = lit.type_name.text;
             const id = c.table.findType(c.file, written[0 .. std.mem.indexOfScalar(u8, written, '<') orelse written.len]) orelse return false;
-            const s = if (c.table.types()[id].alias) |a| a.target.namedIndex() orelse return false else id;
+            const s = if (c.table.typeAt(id).alias) |a| a.target.namedIndex() orelse return false else id;
             const i = c.table.findAttached(s, name) orelse return false;
-            const sig = c.table.sigs[i];
+            const sig = c.table.sigAt(i).*;
             return sig.on_value and !sig.misdeclared and !sig.params[0].own and !sig.params[0].mut;
         },
         else => return false,
@@ -2221,8 +2222,8 @@ fn valueCall(c: *Checker, e: *const ast.Expr, written: u32, receiver: *C.Expr, w
     const call = e.kind.method_call;
     // Of a pair, `.f` and its twin `->f`, the one the call's mark names.
     const i = try twins.chosen(c, e, written);
-    const arrow = twins.taken(c, e) and c.table.sigs[i].arrow() or call.arrow;
-    const sig = c.table.sigs[i];
+    const arrow = twins.taken(c, e) and c.table.sigAt(i).arrow() or call.arrow;
+    const sig = c.table.sigAt(i).*;
     if (!arrow and sig.on_value and call.args.len == 1 and c.table.list.isIo(receiver.type) and isOneOf(sig.short, &.{ "within", "until" }))
         try @import("flow.zig").recordNarrowing(c, e, call.object);
     if (!arrow and sig.view == 0 and c.table.list.isTestingWorld(receiver.type) and c.table.list.isIo(sig.ret orelse .err))
@@ -2308,7 +2309,7 @@ fn valueCall(c: *Checker, e: *const ast.Expr, written: u32, receiver: *C.Expr, w
 /// the type. False for any other name.
 fn lineIface(c: *Checker, t: Type, name: []const u8) ?u32 {
     for (c.table.list.lines) |l| for (l.implements) |k| {
-        const it = c.table.types()[k].iface.?;
+        const it = c.table.typeAt(k).iface.?;
         for ([_][]const @import("tables.zig").Iface.Slot{ it.slots, it.statics }) |list| for (list) |x| {
             if (!x.format and std.mem.eql(u8, x.decl.name.text, name) and !c.table.list.satisfies(t, k)) return k;
         };
@@ -2323,11 +2324,11 @@ pub fn lineFunction(c: *Checker, e: *const ast.Expr, t: Type, code: []const u8) 
     const k = lineIface(c, t, name) orelse return false;
     const on_value = std.mem.eql(u8, code, "no-function");
     const what = if (on_value) try c.print("`{s}` is {f}, which has", .{ try c.text(call.object), diag.an(try c.tn(t)) }) else try c.print("`{s}` has", .{try c.tn(t)});
-    const message = try c.print("{s} no function `{s}`: it is `{s}`'s, and `{s}` doesn't implement it", .{ what, name, try c.named(types[k]), try c.tn(t) });
+    const message = try c.print("{s} no function `{s}`: it is `{s}`'s, and `{s}` doesn't implement it", .{ what, name, try c.named(infoAt(types, k).*), try c.tn(t) });
     // `write_field` gives the writer parameter type to check before offering a writer edit.
     const own: ?[]const u8 = if (t != .u8 or call.arrow or call.type_args != null) null else if (on_value and std.mem.eql(u8, name, "serialize")) "write_field" else if (!on_value and std.mem.eql(u8, name, "deserialize")) "read_u8" else null;
     if (own != null and call.args.len == 1 and call.args[0].kind == .borrow_mut) if (stdFn(c, "std::serde", own.?)) |i| {
-        const sig = c.table.sigs[i];
+        const sig = c.table.sigAt(i).*;
         const p = sig.params[0];
         const a = call.args[0];
         switch (try c.borrowArg(e, sig, a, p, try c.print("`{s}`", .{p.name}), null)) {
@@ -2369,8 +2370,8 @@ pub fn otherModule(c: *Checker, name: []const u8, what: enum { function, constan
         const m: u32 = @intCast(k);
         if (modules.stdOnly(m) or modules.ofFile(c.src) == m or !canImport(c.src, modules, m)) continue;
         const reachable = switch (what) {
-            .function => if (moduleFn(c, m, name)) |i| c.table.sigs[i].owner == null and c.table.sigs[i].kind == .declared and c.reaches(i) else false,
-            .constant => if (moduleConst(c, m, name)) |i| c.table.consts.list[i].public and c.constVisible(i) else false,
+            .function => if (moduleFn(c, m, name)) |i| c.table.sigAt(i).owner == null and c.table.sigAt(i).kind == .declared and c.reaches(i) else false,
+            .constant => if (moduleConst(c, m, name)) |i| c.table.consts.at(i).public and c.constVisible(i) else false,
         };
         if (!reachable) continue;
         if (c.file.imported(m)) return m;
@@ -2383,7 +2384,7 @@ pub fn otherModule(c: *Checker, name: []const u8, what: enum { function, constan
 /// `Nearest`), or null when none is.
 pub fn similarFunction(c: *Checker, name: []const u8) !?[]const u8 {
     var near: Nearest = .{ .name = name };
-    for (c.table.sigs, 0..) |s, i| if (s.owner == null and s.src.in_std == c.src.in_std and std.mem.eql(u8, s.src.module, c.src.module) and c.visible(@intCast(i))) near.add(s.short, s.short);
+    for (c.table.allSigs(), 0..) |s, i| if (s.owner == null and s.src.in_std == c.src.in_std and std.mem.eql(u8, s.src.module, c.src.module) and c.visible(@intCast(i))) near.add(s.short, s.short);
     return near.fix(c.arena);
 }
 
@@ -2435,7 +2436,7 @@ pub fn stdFn(c: *Checker, path: []const u8, name: []const u8) ?u32 {
 /// error's, and a build with one is checked again with all of `std` (`driver/std_units.zig`'s `StdUnits`).
 pub fn stdRet(c: *Checker, path: []const u8, name: []const u8) Type {
     const i = stdFn(c, path, name) orelse return .void;
-    return c.table.sigs[i].ret orelse .void;
+    return c.table.sigAt(i).ret orelse .void;
 }
 
 /// Reports `q.name(args)` or `q->name(args)`, `e`, where `q` names a module and nothing
@@ -2471,7 +2472,7 @@ fn moduleDot(c: *Checker, e: *const ast.Expr) !bool {
         return true;
     }
     if (has) {
-        const ret = c.table.sigs[moduleFn(c, m, name).?].ret orelse .void;
+        const ret = c.table.sigAt(moduleFn(c, m, name).?).ret orelse .void;
         try c.reportFix(object.start, "module-dot", message, try c.callFix(.{ .start = e.start, .end = e.end, .text = try c.print("{s}::{s}", .{ c.file.modules.last(m), c.src.text[call.name.start..e.end] }), .import = path }, ret));
         return true;
     }
@@ -2544,7 +2545,7 @@ pub fn moduleCall(c: *Checker, e: *const ast.Expr, m: u32) !?C.Call {
         try moduleUnknown(c, e, m);
         return null;
     };
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     const clamp = sig.src.in_std and std.mem.eql(u8, sig.src.module, "std::math") and std.mem.eql(u8, sig.short, "clamp") and call.args.len == 3;
     // Of literals alone, which give `T` no type, the bounds before the type.
     if (clamp) if (literalKnown(call.args[0])) |x| if (literalKnown(call.args[1])) |lo| if (literalKnown(call.args[2])) |hi| {
@@ -2638,7 +2639,7 @@ fn clampBounds(c: *Checker, e: *const ast.Expr, x_known: ?Known, lo: Known, hi: 
 /// parameters, for a fix: "`ascii::is_digit(b: u8) bool`".
 pub fn moduleFunctions(c: *Checker, m: u32) ![]const u8 {
     var found: std.ArrayList([]const u8) = .empty;
-    for (c.table.sigs, 0..) |sig, i| if (sig.owner == null and sig.kind == .declared and std.mem.eql(u8, sig.src.module, c.file.modules.path(m)) and sig.src.in_std == (m < c.file.modules.user) and c.reaches(@intCast(i))) {
+    for (c.table.allSigs(), 0..) |sig, i| if (sig.owner == null and sig.kind == .declared and std.mem.eql(u8, sig.src.module, c.file.modules.path(m)) and sig.src.in_std == (m < c.file.modules.user) and c.reaches(@intCast(i))) {
         var one: std.ArrayList(u8) = .empty;
         try one.print(c.arena, "`{s}(", .{try c.named(sig)});
         for (sig.params, 0..) |p, k| try one.print(c.arena, "{s}{s}: {s}{s}", .{ if (k == 0) "" else ", ", p.name, if (p.mut) "mut " else if (p.own) "own " else "", try c.tn(p.type) });
@@ -2654,7 +2655,7 @@ pub fn moduleFunctions(c: *Checker, m: u32) ![]const u8 {
 
 /// Adds to `near` the functions of module `m` this body can call, as `ascii::is_digit`.
 pub fn nearFunctions(c: *Checker, near: *Nearest, m: u32) !void {
-    for (c.table.sigs, 0..) |sig, i| if (sig.owner == null and sig.kind == .declared and std.mem.eql(u8, sig.src.module, c.file.modules.path(m)) and sig.src.in_std == (m < c.file.modules.user) and c.reaches(@intCast(i))) near.add(sig.short, try c.named(sig));
+    for (c.table.allSigs(), 0..) |sig, i| if (sig.owner == null and sig.kind == .declared and std.mem.eql(u8, sig.src.module, c.file.modules.path(m)) and sig.src.in_std == (m < c.file.modules.user) and c.reaches(@intCast(i))) near.add(sig.short, try c.named(sig));
 }
 
 /// Reports `module::name(args)`, `e`, of a function module `m` of `std`'s source doesn't
@@ -3015,9 +3016,9 @@ pub fn pathModule(c: *Checker, e: *const ast.Expr) !?u32 {
         try c.names.append(c.arena, m);
         const i = moduleFn(c, m, name) orelse return m;
         _ = try argsAlone(c, call.args);
-        const written = if (call.value) try c.named(c.table.sigs[i]) else try c.fixedCall(e, c.table.sigs[i]);
+        const written = if (call.value) try c.named(c.table.sigAt(i).*) else try c.fixedCall(e, c.table.sigAt(i).*);
         const edit: Checker.Edit = .{ .start = e.start, .end = e.end, .text = written, .import = modules.path(m) };
-        try c.reportEdit(call.module.start, "module-path", try c.print("a function of a module is called by the module's last name, as in `{s}`, and not by its whole path", .{try c.named(c.table.sigs[i])}), edit);
+        try c.reportEdit(call.module.start, "module-path", try c.print("a function of a module is called by the module's last name, as in `{s}`, and not by its whole path", .{try c.named(c.table.sigAt(i).*)}), edit);
         return null;
     }
     // `std` itself has no functions: C++'s `std::swap` and `std::exchange`, and Rust's
@@ -3115,8 +3116,8 @@ pub fn leaveValue(c: *Checker, t: Type) !?[]const u8 {
     if (t.isInt()) return "0";
     if (t.isFloat()) return "0.0";
     const s = t.namedIndex() orelse return null;
-    for (c.table.types()[s].variants orelse return null, 0..) |v, k| {
-        if (v.fields.len == 0) return try c.named(c.table.types()[s].variantRecord(@intCast(k)));
+    for (c.table.typeAt(s).variants orelse return null, 0..) |v, k| {
+        if (v.fields.len == 0) return try c.named(c.table.typeAt(s).variantRecord(@intCast(k)));
     }
     return null;
 }
@@ -3301,7 +3302,7 @@ fn literalHead(c: *Checker, x: *const ast.Expr) ?LiteralCallee {
     if (prepared(c, x)) |p| return if (p.args != null and p.args.? == .done) null else p.head;
     if (x.kind == .method_call) return null;
     const f = calledFn(c, x) orelse return null;
-    return literalSignature(c.table.sigs[f.sig], f.args, false);
+    return literalSignature(c.table.sigAt(f.sig).*, f.args, false);
 }
 
 fn literalSignature(sig: Signature, args: []const *ast.Expr, attached: bool) ?LiteralCallee {
@@ -3382,7 +3383,7 @@ pub fn scanLiteral(c: *Checker, e: *const ast.Expr) error{OutOfMemory}!bool {
         inline .call, .path_call, .method_call => |f| f.args,
         else => unreachable,
     };
-    const head = literalSignature(c.table.sigs[target.func], args, target.receiver != null);
+    const head = literalSignature(c.table.sigAt(target.func).*, args, target.receiver != null);
     try c.call.prepared.append(c.arena, .{ .expr = e, .resolved = resolved, .head = head, .errors = errors });
     if (head == null or !mayNeedContext(c, head.?)) return false;
     const at = switch (e.kind) {
@@ -3429,9 +3430,9 @@ fn mayScanCall(c: *Checker, e: *const ast.Expr) bool {
     }
     const call = e.kind.method_call;
     if (call.args.len == 0 or @import("helpers.zig").isCopyWord(call.name.text)) return false;
-    for (c.table.sigs) |sig| {
-        if (sig.type_params.len == sig.owner_type_params or !std.mem.eql(u8, sig.short, call.name.text) or (sig.attachedTo() == null and sig.builtin() == null)) continue;
-        const f = literalSignature(sig, call.args, true) orelse continue;
+    const candidates = c.table.context_methods.get(call.name.text) orelse return false;
+    for (candidates.items) |i| {
+        const f = literalSignature(c.table.sigAt(i).*, call.args, true) orelse continue;
         if (mayNeedContext(c, f)) return true;
     }
     return false;

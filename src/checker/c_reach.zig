@@ -51,11 +51,11 @@ pub const Graph = struct {
                 out.* = i;
             };
         }
-        for (table.sigs, 0..) |sig, start| {
+        for (table.allSigs(), 0..) |sig, start| {
             const mark = sig.c_call_mark orelse continue;
             // One mark on the declaration, not a different contract for each type argument.
             // Open bodies may call a constraint or drop a value whose type isn't known yet.
-            if (functions[start].generic or sig.twin) continue;
+            if (C.functionRow(functions, start).generic or sig.twin) continue;
             // A body unchecked, or checked with an error, is no evidence that it reaches no C.
             if (unchecked.unknown(functions, @intCast(start))) continue;
             seen.clearRetainingCapacity();
@@ -81,20 +81,20 @@ pub const Graph = struct {
             switch (seen.keys()[n]) {
                 .unknown => return true,
                 .function => |i| {
-                    const f = functions[i];
+                    const f = C.functionRow(functions, i).*;
                     if (hasCall(f.body)) return true;
                     if (f.generic or f.dispatch) return true;
                     if (unchecked.unknown(functions, i)) return true;
                     if (i < g.bodies.items.len) for (g.bodies.items[i]) |to| try seen.put(g.arena, to, {});
                 },
                 .held => |i| {
-                    const t = table.types()[i];
+                    const t = table.typeAt(i).*;
                     if (t.pointer or t.func != null or t.iface != null) continue;
                     if (t.open or t.param) return true;
                     const concrete = operations.get(i) orelse @as(Ops, @splat(null));
                     // Development builds may not have instantiated a dead body's implicit operations. A declared non-generic method still
                     // has its checked body; an unmade generic one is not evidence of purity.
-                    const d = table.types()[t.decl(i)];
+                    const d = table.typeAt(t.decl(i)).*;
                     for ([_][]const u8{ "cleanup", "clone", "==", "<", "hash", "format" }, concrete, 0..) |name, instance, k| {
                         if (instance) |f| {
                             try seen.put(g.arena, .{ .function = f }, {});

@@ -8,6 +8,7 @@
 //! own source calls, its lowest layer, are `calls.zig`'s `ptrCall`; a package that calls one
 //! is told so here.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
@@ -112,7 +113,7 @@ fn holderOf(c: *Checker, v: *const C.Expr) ?Held {
             .payload => |object| object,
             else => return null,
         };
-        if (object.type.base().namedIndex()) |k| if (handlePointer(types, types[k])) |hf| return .{ .holder = object.type, .field = hf.name };
+        if (object.type.base().namedIndex()) |k| if (handlePointer(types, infoAt(types, k).*)) |hf| return .{ .holder = object.type, .field = hf.name };
         at = object;
     }
 }
@@ -120,8 +121,8 @@ fn holderOf(c: *Checker, v: *const C.Expr) ?Held {
 /// Whether `t` is a C struct, or an optional or an array of them.
 fn isCRecord(types: []const @import("types.zig").TypeInfo, t: Type) bool {
     const i = t.base().namedIndex() orelse return false;
-    if (types[i].c_record != null) return true;
-    return types[i].array != null and types[i].generic != i and isCRecord(types, types[i].args[0]);
+    if (infoAt(types, i).c_record != null) return true;
+    return infoAt(types, i).array != null and infoAt(types, i).generic != i and isCRecord(types, infoAt(types, i).args[0]);
 }
 
 /// `v`, the checked value of `e`, unless it reads whole, where it doesn't lie, a C value
@@ -134,7 +135,7 @@ fn wholeRead(c: *Checker, e: *const ast.Expr, v: *C.Expr) !*C.Expr {
     if (v.kind == .field) {
         const f = v.kind.field;
         if (f.object.type.base().namedIndex()) |s| {
-            const fields = types[s].fields;
+            const fields = infoAt(types, s).fields;
             const borrowed = std.mem.indexOfScalar(*const ast.Expr, c.pointers.borrowed.items, stripParens(e)) != null;
             if (f.index < fields.len and fields[f.index].indirect and fields[f.index].c_written != null and !borrowed) {
                 const x = c.source(stripParens(e));
@@ -168,9 +169,9 @@ fn rootName(e: *const ast.Expr) []const u8 {
 fn firstField(c: *Checker, t: Type) ![]const u8 {
     const types = c.table.types();
     var i = t.base().namedIndex() orelse return "field";
-    while (types[i].array != null and types[i].generic != i) i = types[i].args[0].base().namedIndex() orelse return "field";
+    while (infoAt(types, i).array != null and infoAt(types, i).generic != i) i = infoAt(types, i).args[0].base().namedIndex() orelse return "field";
     // A C function pointer is plain data, and no value worth reading out for an example.
-    for (types[i].fields) |f| if (!holdsPointer(types, f.type) and @import("c_callbacks.zig").cFunction(types, f.type) == null) return f.name;
+    for (infoAt(types, i).fields) |f| if (!holdsPointer(types, f.type) and @import("c_callbacks.zig").cFunction(types, f.type) == null) return f.name;
     return "field";
 }
 
@@ -309,7 +310,7 @@ fn castTarget(c: *Checker, bare: Type) bool {
         const t = item.base();
         if (c.table.list.pointee(t)) |next| {
             item = next;
-        } else return if (t.namedIndex()) |i| !c.table.types()[i].param else true;
+        } else return if (t.namedIndex()) |i| !c.table.typeAt(i).param else true;
     }
 }
 
@@ -604,7 +605,7 @@ fn pointerArg(c: *Checker, arg: *const ast.Expr, name: []const u8) !?*C.Expr {
 fn sized(c: *Checker, e: *const ast.Expr, arg: *const ast.Expr, to: Type, name: []const u8) !bool {
     const x = c.source(arg);
     const k = to.namedIndex() orelse return true;
-    const r = c.table.types()[k].c_record orelse return true;
+    const r = c.table.typeAt(k).c_record orelse return true;
     if (r.unbuilt == null) return true;
     if (r.function != null) {
         try c.report(e.start, "pointee-size", try c.print("`{s}` is a C function pointer, `{s}`, whose function no value of the program holds, so `ptr::{s}` has nothing to go by", .{ x, r.pointer_shown.?, name }), "pass it to the C function that calls it");
@@ -622,7 +623,7 @@ pub fn copies(c: *Checker, e: *const ast.Expr, arg: *const ast.Expr, to: Type, n
     if (!try sized(c, e, arg, to, name)) return false;
     if (c.isPlain(to)) return true;
     const t = try c.tn(to);
-    const param = if (to.namedIndex()) |k| c.table.types()[k].param else false;
+    const param = if (to.namedIndex()) |k| c.table.typeAt(k).param else false;
     const what = if (param)
         try c.print("`{s}` could be a type that owns", .{t})
     else

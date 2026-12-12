@@ -1,4 +1,5 @@
 //! Realize admitted layouts and transport typed values at use sites.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const Walk = @import("walk.zig");
 const G = @import("graph.zig");
@@ -208,7 +209,7 @@ pub const Layouts = struct {
 };
 
 fn namedLayout(types: Types, i: usize) ?Layout {
-    const d = types[i];
+    const d = declAt(types, i).*;
     if (d.c_record) |record| return cRecord(record);
     if (d.array) |count| {
         const item = (layout(types, .{ .source = d.fields[0].type }) orelse return null).bytes();
@@ -236,7 +237,7 @@ fn cRecord(record: *const @import("../checked.zig").CRecord) ?Layout {
 }
 
 pub fn isCapability(types: Types, ty: F.ValueTypeId) bool {
-    const decl = types[ty.source.namedIndex() orelse return false];
+    const decl = declAt(types, ty.source.namedIndex() orelse return false).*;
     return decl.interface != null and std.mem.eql(u8, decl.name, "std::Capability");
 }
 
@@ -307,20 +308,20 @@ pub fn free(g: *G.Graph, ptr: G.Value) !void {
     try g.effect(.{ .runtime_call = .{ .callee = .free, .args = try g.a.dupe(G.Value, &.{ptr}) } });
 }
 pub fn field(types: Types, ty: F.ValueTypeId, index: u32) Member {
-    const fields = types[ty.source.namedIndex().?].fields;
+    const fields = declAt(types, ty.source.namedIndex().?).fields;
     const f = fields[index];
     if (f.c_at) |at| return .{ .source = f.type, .offset = @intCast(at.offset), .indirect = false, .foreign = true };
     return member(types, fields, index);
 }
 
 pub fn namedField(types: Types, ty: F.ValueTypeId, name: []const u8) ?u32 {
-    const d = types[ty.source.namedIndex() orelse return null];
+    const d = declAt(types, ty.source.namedIndex() orelse return null).*;
     for (d.fields, 0..) |f, i| if (std.mem.eql(u8, f.name, name)) return @intCast(i);
     return null;
 }
 
 pub fn variantField(types: Types, ty: F.ValueTypeId, arm: u32, index: u32) Member {
-    return member(types, types[ty.source.namedIndex().?].variants.?[arm].fields, index);
+    return member(types, declAt(types, ty.source.namedIndex().?).variants.?[arm].fields, index);
 }
 
 fn member(types: Types, fields: []const Field, index: u32) Member {
@@ -601,7 +602,7 @@ pub fn plainSnapshot(types: Types, ty: F.ValueTypeId) bool {
     const extent = layout(types, ty).?.bytes();
     if (extent.size > inline_bytes) return true;
     return extent.size >= 32 and extent.alignment >= G.word.bytes() and
-        types[ty.source.namedIndex().?].variants == null;
+        declAt(types, ty.source.namedIndex().?).variants == null;
 }
 
 pub fn copySnapshot(g: *G.Graph, dest: G.Value, src: G.Value, extent: Extent) !void {
@@ -633,7 +634,7 @@ fn copyObject(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, shape: Sha
             return copyLaneAt(g, dest, src, G.word.bytes(), G.word);
         },
         .result => resultTagLane(types),
-        .object, .copy_view => |named| if (types[named.namedIndex().?].variants != null) enum_tag else return copyRecord(g, types, dest, src, .{ .source = named, .mode = if (shape == .copy_view) .read_view else .value }, extent, padding),
+        .object, .copy_view => |named| if (declAt(types, named.namedIndex().?).variants != null) enum_tag else return copyRecord(g, types, dest, src, .{ .source = named, .mode = if (shape == .copy_view) .read_view else .value }, extent, padding),
         else => return copyBytes(g, dest, src, extent),
     };
     // Results and variants share their payload storage between arms. Copy
@@ -659,7 +660,7 @@ fn copyObject(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, shape: Sha
 /// an array, a C layout (an `export struct` too: C may compare or write
 /// its bytes, padding included) and development copies.
 fn copyRecord(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, ty: F.ValueTypeId, extent: Extent, padding: Padding) std.mem.Allocator.Error!void {
-    const decl = types[ty.source.namedIndex().?];
+    const decl = declAt(types, ty.source.namedIndex().?).*;
     if (g.compact_copies or !fieldWise(decl)) return copyBytes(g, dest, src, extent);
     const bounds = RecordLanes.of(types, ty, decl);
     const word = laneBytes(extent);
@@ -721,7 +722,7 @@ const RecordLanes = struct {
         const bytes = (layout(types, ty) orelse return).bytes();
         switch (shape) {
             .object, .copy_view => |named| {
-                const decl = types[named.namedIndex().?];
+                const decl = declAt(types, named.namedIndex().?).*;
                 if (fieldWise(decl)) return l.fields(types, decl.fields, ty, base);
             },
             .optional => |opt| switch (opt.niche) {
@@ -874,7 +875,7 @@ pub fn widened(ops: anytype, value: G.Value) ?struct { bits: G.Value, source: ?G
 /// cycles. The padding is the record's own: no value reads it. Null for a
 /// field stored as it is, and for a C layout, whose padding C may read.
 pub fn fieldStore(types: Types, ty: F.ValueTypeId, index: u32) ?G.Ty {
-    const decl = types[ty.source.namedIndex() orelse return null];
+    const decl = declAt(types, ty.source.namedIndex() orelse return null).*;
     if (!fieldWise(decl)) return null;
     const m = member(types, decl.fields, index);
     if (m.indirect) return null;
@@ -1181,7 +1182,7 @@ pub fn wideRecord(types: Types, ty: F.ValueTypeId) bool {
     const shape = F.layout(types, ty);
     if (shape != .object and shape != .copy_view) return false;
     if (layout(types, ty).?.bytes().size <= inline_bytes) return false;
-    const decl = types[ty.source.namedIndex() orelse return false];
+    const decl = declAt(types, ty.source.namedIndex() orelse return false).*;
     if (decl.variants != null) return false;
     for (decl.fields) |f| if (f.indirect or f.c_at != null) return false;
     return !ty.needsDrop(types);
@@ -1300,7 +1301,7 @@ fn primitive(types: Types, ty: F.ValueTypeId) bool {
     const b = ty.source.base();
     if (b.isUnion() or b == .string) return false;
     const i = b.namedIndex() orelse return true;
-    return types[i].primitive;
+    return declAt(types, i).primitive;
 }
 
 /// The type of an operand `atTurn` reads.
@@ -1393,7 +1394,7 @@ pub fn installWithPadding(g: *G.Graph, types: Types, dest: F.ValueTypeId, home: 
                     try write(g, try itemAddress(g, home, string_cap_offset), zero);
                 },
                 .copy_view => |record| {
-                    const decl = types[record.namedIndex().?];
+                    const decl = declAt(types, record.namedIndex().?).*;
                     // Realized enum views here contain only detached plain data,
                     // as does the view of a record that owns nothing.
                     if (decl.variants != null) return copyObject(g, types, home, source, shape, l.bytes(), padding);
@@ -1602,7 +1603,7 @@ pub fn capture(g: *G.Graph, types: Types, ca: F.Capture, stored: F.ValueTypeId, 
 pub const List = struct { items: Member, count: Member, gap: Member, item: F.ValueTypeId };
 pub fn list(types: Types, ty: F.ValueTypeId) ?List {
     const index = ty.source.namedIndex() orelse return null;
-    const decl = types[index];
+    const decl = declAt(types, index).*;
     const words = decl.list orelse return null;
     if (decl.fields.len != 4 and decl.fields.len != 2) return null;
     const items = field(types, ty, words.items);
@@ -1614,7 +1615,7 @@ pub fn list(types: Types, ty: F.ValueTypeId) ?List {
 
 pub fn pointee(types: Types, ty: F.ValueTypeId) ?F.ValueTypeId {
     const index = ty.source.base().namedIndex() orelse return null;
-    const t = types[index].pointee orelse return null;
+    const t = declAt(types, index).pointee orelse return null;
     return .{ .source = t };
 }
 
@@ -2282,7 +2283,7 @@ fn equalLanes(g: *G.Graph, lhs: G.Value, rhs: G.Value) E!G.Value {
 }
 
 pub fn byteSlice(types: Types, ty: F.ValueTypeId) bool {
-    return F.layout(types, ty) == .slice and types[ty.source.namedIndex().?].slice == .u8;
+    return F.layout(types, ty) == .slice and declAt(types, ty.source.namedIndex().?).slice == .u8;
 }
 
 /// The runtime compares the byte prefix and then the lengths; the ownership

@@ -1,5 +1,6 @@
 //! Immutable body facts. Consumers see occurrence keys and typed operands, not the checked tree.
 
+const declAt = @import("checked.zig").declAt;
 const std = @import("std");
 const C = @import("checked.zig");
 const V = @import("value_types.zig");
@@ -614,12 +615,12 @@ pub const Body = struct {
             .payload => if (parent.isOptional()) parent.item() else if (parent.isUnion()) parent.unionValue() else null,
             .error_arm => if (parent.isUnion()) parent.unionError() else null,
             else => blk: {
-                const d = types[parent.namedIndex() orelse return null];
+                const d = declAt(types, parent.namedIndex() orelse return null).*;
                 break :blk switch (p.step) {
                     .field => |field| d.fields[field].type,
                     .variant_field => |f| d.variants.?[f.variant].fields[f.field].type,
                     .indirection, .raw_item => d.pointee,
-                    .item, .item_any => if (d.array != null) d.fields[0].type else if (d.slice) |t| t else if (d.list) |l| types[d.fields[l.items].type.namedIndex() orelse return null].pointee else null,
+                    .item, .item_any => if (d.array != null) d.fields[0].type else if (d.slice) |t| t else if (d.list) |l| declAt(types, d.fields[l.items].type.namedIndex() orelse return null).pointee else null,
                     else => unreachable,
                 };
             },

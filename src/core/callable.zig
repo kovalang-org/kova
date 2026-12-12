@@ -1,4 +1,5 @@
 //! Private prototypes for code addresses and scoped code/context pairs.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const C = @import("../checked.zig");
 const F = @import("../facts.zig");
@@ -17,7 +18,7 @@ pub const Prototype = struct {
     }
 
     pub fn init(a: std.mem.Allocator, types: V.Types, source: C.Type) !?Prototype {
-        const f = types[source.namedIndex() orelse return null].func orelse return null;
+        const f = declAt(types, source.namedIndex() orelse return null).func orelse return null;
         const result: F.ValueTypeId = .{ .source = f.ret orelse .void };
         const layout = V.layout(types, result) orelse return null;
         const home = layout.isHome();
@@ -26,7 +27,7 @@ pub const Prototype = struct {
         var lanes: std.ArrayList(G.Ty) = .empty;
         if (home) try lanes.append(a, .ptr);
         for (f.params, formals) |param, *formal| {
-            const d = if (param.type.namedIndex()) |i| &types[i] else null;
+            const d = if (param.type.namedIndex()) |i| declAt(types, i) else null;
             const slice = d != null and d.?.slice != null;
             formal.* = .{ .source = param.type, .mode = switch (param.mode) {
                 .own => if (slice) .item_run else .value,
@@ -52,9 +53,9 @@ fn primitiveArray(types: V.Types, source: C.Type) bool {
     var t = source;
     while (t.isOptional()) t = t.item();
     const root = t.namedIndex() orelse return false;
-    if (types[root].array == null) return false;
+    if (declAt(types, root).array == null) return false;
     while (t.namedIndex()) |i| {
-        const d = types[i];
+        const d = declAt(types, i).*;
         if (d.array == null) return d.func != null;
         t = d.fields[0].type;
         while (t.isOptional()) t = t.item();

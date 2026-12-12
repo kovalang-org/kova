@@ -16,6 +16,8 @@
 //! with an `own` parameter, a handle result, `...` or another calling convention can
 //! be stored and passed but not called.
 
+const allInfos = @import("tables.zig").allInfos;
+const infoAt = @import("tables.zig").infoAt;
 const DataModel = @import("../target.zig").Target.DataModel;
 const std = @import("std");
 const symbols = @import("../c_symbols.zig");
@@ -63,7 +65,7 @@ pub fn written(diags: *diag.List, src: *const diag.Source, ts: *Types, at: u32, 
                 .mut => "mut ",
                 .own => "own ",
             };
-            try report(diags, src, at, "export-type", try diags.print("an `export fn` type takes what an `export fn` takes, and C can't pass `{s}{s}`, in `{s}`", .{ mode, try typeNameIn(arena, ts.list.items, t, src), text }), exports.what_c_passes ++ "; or a raw pointer, as `?AnyPtr` for a context C hands back");
+            try report(diags, src, at, "export-type", try diags.print("an `export fn` type takes what an `export fn` takes, and C can't pass `{s}{s}`, in `{s}`", .{ mode, try typeNameIn(arena, ts.typeSlice(), t, src), text }), exports.what_c_passes ++ "; or a raw pointer, as `?AnyPtr` for a context C hands back");
             continue;
         };
     }
@@ -75,14 +77,14 @@ pub fn written(diags: *diag.List, src: *const diag.Source, ts: *Types, at: u32, 
             ret_kind = k;
         } else {
             ok = false;
-            try report(diags, src, at, "export-type", try diags.print("an `export fn` type returns what an `export fn` returns, and C can't be given `{s}`, in `{s}`", .{ try typeNameIn(arena, ts.list.items, r, src), text }), "return a number, a `bool`, an `export struct`, a struct or an enum of this package, which C gets a handle to, or nothing");
+            try report(diags, src, at, "export-type", try diags.print("an `export fn` type returns what an `export fn` returns, and C can't be given `{s}`, in `{s}`", .{ try typeNameIn(arena, ts.typeSlice(), r, src), text }), "return a number, a `bool`, an `export struct`, a struct or an enum of this package, which C gets a handle to, or nothing");
         }
     }
     if (!ok) return .err;
     // One for each set of types and modes: each function type is one.
     if (ts.made.get(.{ .export_fn = f })) |i| return ts.pointer(Type.ofNamed(i));
     // As another module's file names it; `typeNameIn` names it for each file.
-    const shown = try std.fmt.allocPrint(arena, "export {s}", .{try typeNameIn(arena, ts.list.items, f, null)});
+    const shown = try std.fmt.allocPrint(arena, "export {s}", .{try typeNameIn(arena, ts.typeSlice(), f, null)});
     const sig = try signature(ts, params, kinds, ft.ret, ret_kind);
     const x = try arena.create(C.ExportFn);
     x.* = .{ .func = f, .params = params, .ret = ft.ret, .kinds = kinds, .ret_kind = ret_kind, .header = sig.spelling };
@@ -98,7 +100,7 @@ pub fn written(diags: *diag.List, src: *const diag.Source, ts: *Types, at: u32, 
         .function = sig,
         .export_fn = x,
     };
-    const i: u32 = @intCast(ts.list.items.len);
+    const i: u32 = @intCast(ts.typeSlice().len);
     try ts.appendType(.{ .name = shown, .src = src, .public = true, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .c_record = record });
     try ts.made.put(arena, .{ .export_fn = f }, i);
     return ts.pointer(Type.ofNamed(i));
@@ -110,22 +112,22 @@ pub fn written(diags: *diag.List, src: *const diag.Source, ts: *Types, at: u32, 
 fn allowed(diags: *diag.List, src: *const diag.Source, ts: *Types, at: u32, text: []const u8, t: Type, open: *bool) !bool {
     if (t == .err) return false;
     if (ts.capabilityIn(t) != null) {
-        try report(diags, src, at, "export-type", try diags.print("`{s}` stands in no `export fn` type, `{s}`: C's call through a pointer gives no `io`, so a function C calls back does no I/O", .{ try typeNameIn(ts.arena, ts.list.items, t, src), text }), "remove it; the callback records what it is given in its context, and its caller does the I/O after the `c::` call returns");
+        try report(diags, src, at, "export-type", try diags.print("`{s}` stands in no `export fn` type, `{s}`: C's call through a pointer gives no `io`, so a function C calls back does no I/O", .{ try typeNameIn(ts.arena, ts.typeSlice(), t, src), text }), "remove it; the callback records what it is given in its context, and its caller does the I/O after the `c::` call returns");
         return false;
     }
     const i = t.base().namedIndex() orelse return true;
-    const info = ts.list.items[i];
+    const info = ts.typeAt(i).*;
     if (!info.open and !info.param) return true;
     if (open.*) return false;
     open.* = true;
-    try report(diags, src, at, "export-type", try diags.print("an `export fn` type is the type of a C function pointer, whose types C fixes, and `{s}` holds a type parameter, in `{s}`", .{ try typeNameIn(ts.arena, ts.list.items, t, src), text }), "name the type C passes, as `?AnyPtr` for a context it hands back");
+    try report(diags, src, at, "export-type", try diags.print("an `export fn` type is the type of a C function pointer, whose types C fixes, and `{s}` holds a type parameter, in `{s}`", .{ try typeNameIn(ts.arena, ts.typeSlice(), t, src), text }), "name the type C passes, as `?AnyPtr` for a context it hands back");
     return false;
 }
 
 /// How C passes a parameter of type `t` in mode `m` of an `export fn` type, as an `export
 /// fn`'s entry takes it (`exports.paramKind`); null for one C can't pass.
 fn kindOf(ts: *const Types, m: C.Mode, t: Type) ?C.Export.Param {
-    const items = ts.list.items;
+    const items = ts.typeSlice();
     if (exports.optionalHandle(items, t) != null) {
         if (t.isOptional() and m == .mut) return null;
         return .{ .at = undefined, .kind = .handle, .mode = m, .optional = t.isOptional() };
@@ -144,7 +146,7 @@ fn kindOf(ts: *const Types, m: C.Mode, t: Type) ?C.Export.Param {
 /// How C is given a result of type `r` of an `export fn` type; null for one it can't be.
 fn retKind(ts: *const Types, r: Type) ?C.Export.Ret {
     if (exports.scalar(r) or exports.exportStruct(ts, r)) return .value;
-    if (exports.optionalHandle(ts.list.items, r) != null) return if (r.isOptional()) .optional else .handle;
+    if (exports.optionalHandle(ts.typeSlice(), r) != null) return if (r.isOptional()) .optional else .handle;
     return null;
 }
 
@@ -171,7 +173,7 @@ fn signature(ts: *Types, params: []const C.ExportFn.Param, kinds: []const C.Expo
             .handle => try pointerTo(arena, try valueOf(ts, t.base()), k.mode == .borrow),
             .raw => try valueOf(ts, if (k.optional) t.item() else t),
         };
-        primitive_abi = primitive_abi and primitiveExportAbi(ts.list.items, typed.ct, t);
+        primitive_abi = primitive_abi and primitiveExportAbi(ts.typeSlice(), typed.ct, t);
         try cts.append(arena, typed.ct);
         try texts.append(arena, typed.text);
         if (k.kind == .string or k.kind == .slice or k.kind == .mut_slice) {
@@ -200,7 +202,7 @@ fn signature(ts: *Types, params: []const C.ExportFn.Param, kinds: []const C.Expo
         .variadic = false,
         .spelling = spelling.items,
         .declarator = "",
-        .primitive_abi = primitive_abi and primitiveExportAbi(ts.list.items, result.ct, ret orelse .void),
+        .primitive_abi = primitive_abi and primitiveExportAbi(ts.typeSlice(), result.ct, ret orelse .void),
     };
     return out;
 }
@@ -240,10 +242,10 @@ fn valueOf(ts: *Types, t: Type) !Typed {
     }
     if (t.isInt()) return .{ .ct = .{ .int = abiInt(t, ts.target.cDataModel()) }, .text = intText(t) };
     const i = t.namedIndex().?;
-    const info = ts.list.items[i];
+    const info = ts.typeAt(i).*;
     if (info.pointer) {
         const to = info.args[0];
-        if (to.namedIndex()) |k| if (ts.list.items[k].c_record) |r| if (r.function) |f| {
+        if (to.namedIndex()) |k| if (ts.typeAt(k).c_record) |r| if (r.function) |f| {
             const p = try arena.create(CType);
             p.* = .{ .function = f };
             return .{ .ct = .{ .pointer = .{ .to = p, .@"const" = false, .to_c = f.spelling } }, .text = if (r.export_fn) |x| x.header else f.spelling };
@@ -339,9 +341,9 @@ fn sameInt(a: CType.Int, b: CType.Int, top: bool, adapt: bool) bool {
 pub fn ours(types: []const TypeInfo, t: Type) ?*const C.ExportFn {
     const p = if (t.isOptional() and t.depth() == 1) t.item() else t;
     const i = p.namedIndex() orelse return null;
-    if (!types[i].pointer or types[i].generic == i) return null;
-    const k = types[i].args[0].namedIndex() orelse return null;
-    const r = types[k].c_record orelse return null;
+    if (!infoAt(types, i).pointer or infoAt(types, i).generic == i) return null;
+    const k = infoAt(types, i).args[0].namedIndex() orelse return null;
+    const r = infoAt(types, k).c_record orelse return null;
     return r.export_fn;
 }
 
@@ -353,7 +355,7 @@ pub fn distinctExports(types: []const TypeInfo, a: Type, b: Type) bool {
 
 /// The `export fn` type whose C signature is `ft`, of ours; null for one of C's.
 pub fn oursOf(types: []const TypeInfo, ft: *const FnType) ?*const C.ExportFn {
-    for (types) |info| if (info.c_record) |r| if (r.function == ft) return r.export_fn;
+    for (allInfos(types)) |info| if (info.c_record) |r| if (r.function == ft) return r.export_fn;
     return null;
 }
 
@@ -453,7 +455,7 @@ pub fn entryOf(c: *Checker, i: u32, want: Type) ![]const u8 {
     const t = if (want.isOptional()) want.item() else want;
     const list = &c.table.list.fn_entries;
     for (list.items) |x| if (x.target == .kova and x.target.kova == i and x.type == t) return x.symbol;
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     const tables = @import("tables.zig");
     const arena = c.table.list.arena;
     const module = try tables.cModule(arena, sig.src.module);
@@ -494,8 +496,8 @@ pub fn importedEntry(c: *Checker, h: *c_header.Header, native: []const u8, name:
 /// `_`, so no two meet.
 fn adapterTypeName(ts: *Types, i: u32) error{OutOfMemory}![]const u8 {
     const arena = ts.arena;
-    const types = ts.list.items;
-    const info = types[i];
+    const types = ts.typeSlice();
+    const info = infoAt(types, i).*;
     // A C struct is `c`, a hash of what it is, then C's name for it, as
     // `c5f0e…_struct_stat`: the hash, of its package and `c.h` and its spelling, and of an
     // `export fn` type its types, tells two packages' structs of one name apart. Of what it
@@ -557,7 +559,7 @@ fn adapterTypeName(ts: *Types, i: u32) error{OutOfMemory}![]const u8 {
     const g = info.generic orelse return own;
     if (g == i) return own;
     var out: std.ArrayList(u8) = .empty;
-    try out.print(arena, "{s}_{d}", .{ try declaredCName(arena, types[g]), info.args.len });
+    try out.print(arena, "{s}_{d}", .{ try declaredCName(arena, infoAt(types, g).*), info.args.len });
     for (info.args) |a| try out.print(arena, "_{s}", .{try adapterSuffix(ts, a)});
     return out.items;
 }
@@ -613,7 +615,7 @@ fn adapterSuffix(ts: *Types, t: Type) error{OutOfMemory}![]const u8 {
 pub fn entries(arena: Allocator, ts: *const Types) ![]const C.FnEntry {
     const out = try arena.alloc(C.FnEntry, ts.fn_entries.items.len);
     for (out, ts.fn_entries.items) |*o, x| {
-        o.* = .{ .target = x.target, .symbol = x.symbol, .type = ours(ts.list.items, x.type).? };
+        o.* = .{ .target = x.target, .symbol = x.symbol, .type = ours(ts.typeSlice(), x.type).? };
     }
     return out;
 }

@@ -246,7 +246,7 @@ fn fix(c: *Checker, e: *const ast.Expr, missing: []const u8, at: u32, o: Ours, a
 pub fn dottedExtension(c: *Checker, e: *const ast.Expr, op: ast.BinOp, l: *const ast.Expr, r: *const ast.Expr, lhs: *C.Expr, rhs: *C.Expr) habits.Error!bool {
     for ([_]*C.Expr{ lhs, rhs }, [_]*const ast.Expr{ l, r }, [_]*const ast.Expr{ r, l }) |v, call, other| {
         if (v.kind != .call or v.kind.call.through != null) continue;
-        const sig = c.table.sigs[v.kind.call.func];
+        const sig = c.table.sigAt(v.kind.call.func).*;
         if (!sig.src.in_std or !std.mem.eql(u8, sig.name, "path::extension")) continue;
         const lit = stripParens(other);
         if (lit.kind != .string) continue;
@@ -615,7 +615,7 @@ pub const method_rows = [_]habits.MethodRow{ .{ .handler = walkMethod }, .{ .han
 /// Rust's `file.set_modified(t)` and `set_times(times)`, Zig's `file.setTimestamps(io, …)` and
 /// `updateTimes`: a time is set on the name, not on an open file.
 fn fileTimesMethod(c: *Checker, m: habits.Method) habits.Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (m.on_type or !info.src.in_std or !isOneOf(info.name, &.{ "fs::FileReader", "fs::FileWriter", "fs::RandomAccessFile" })) return false;
     if (!isOneOf(m.name.text, &.{ "set_modified", "set_times", "setTimestamps", "updateTimes" })) return false;
     for (m.args) |a| try c.argAlone(a);
@@ -627,7 +627,7 @@ fn fileTimesMethod(c: *Checker, m: habits.Method) habits.Error!bool {
 
 fn walkMethod(c: *Checker, m: habits.Method) habits.Error!bool {
     const name = m.name.text;
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (m.on_type or !info.src.in_std or !std.mem.eql(u8, info.name, "fs::Walk")) return false;
     if (!isOneOf(name, &.{ "skip", "SkipDir" })) return false;
     for (m.args) |a| try c.argAlone(a);

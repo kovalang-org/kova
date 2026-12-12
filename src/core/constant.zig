@@ -1,6 +1,7 @@
 //! A constant folded to literals, laid out once as read-only storage with the
 //! program's extent. A view of it, or of a row in it, outlives any frame.
 //! The image owns that storage (`Pool`); a body names it, never holds a copy.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const image = @import("../native/image.zig");
 const C = @import("../checked.zig");
@@ -49,7 +50,7 @@ const Builder = struct {
             },
             .lane => |lane| return lane == .scalar and b.scalar(l.lane, offset, value),
             .object => |source| {
-                const d = b.types[source.namedIndex() orelse return false];
+                const d = declAt(b.types, source.namedIndex() orelse return false).*;
                 if (d.c_record != null or value != .record) return false;
                 const r = value.record;
                 const fields = if (r.variant) |index| variant: {

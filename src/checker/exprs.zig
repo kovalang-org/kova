@@ -1,6 +1,7 @@
 //! Expressions: `expr` and `exprAny`, visibility, constants and folding, uses of optionals and
 //! results.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const written_types = @import("written_types.zig");
 const declared = @import("declared_operators.zig");
@@ -127,7 +128,7 @@ pub fn widerType(t: Type, lo: i128, hi: i128) ?Type {
 /// Whether this body can call function `i`: nothing in an ordinary file can use what
 /// a test file declares.
 pub fn visible(c: *Checker, i: u32) bool {
-    return c.file.is_test_file or !c.table.sigs[i].in_test_file;
+    return c.file.is_test_file or !c.table.sigAt(i).in_test_file;
 }
 
 /// Whether this body can call function `i`: it sees it (see `visible`), and it is of
@@ -136,19 +137,19 @@ pub fn visible(c: *Checker, i: u32) bool {
 /// capability reads its stop with, and `net::ReadHalf`'s `socket`, which `std::http`
 /// watches for its client to leave.
 pub fn reaches(c: *Checker, i: u32) bool {
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     return visible(c, i) and (sig.public or sig.kind != .declared or seesOwn(c.src, sig.src) or (c.src.in_std and sig.src.in_std));
 }
 
 /// Whether this body sees field `k` of struct `s`: one it sees as its own (`seesOwn`), or `pub`.
 pub fn seesField(c: *Checker, s: u32, k: u32) bool {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     return info.fields[k].public or seesOwn(c.src, info.src);
 }
 
 /// Reports a call of function `i`, which is of another module and not `pub`, at `at`.
 pub fn privateFn(c: *Checker, at: u32, i: u32) !void {
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     const fix = if (sig.src.in_std or ofDep(sig.src)) fix: {
         if (sig.attachedTo()) |s| break :fix try c.attachedList(s, "", false);
         const list = try c.moduleFunctions(c.file.modules.find(sig.src.module).?);
@@ -192,7 +193,7 @@ fn unknownModuleConst(c: *Checker, call: @FieldType(ast.Expr.Kind, "path_call"),
     }
     var list: std.ArrayList(u8) = .empty;
     var count: usize = 0;
-    for (c.table.consts.list, 0..) |ct, k| if (std.mem.eql(u8, ct.src.module, path) and ct.src.in_std == (m < c.file.modules.user) and (ct.public or seesOwn(c.src, ct.src)) and c.constVisible(@intCast(k))) {
+    for (c.table.consts.all(), 0..) |ct, k| if (std.mem.eql(u8, ct.src.module, path) and ct.src.in_std == (m < c.file.modules.user) and (ct.public or seesOwn(c.src, ct.src)) and c.constVisible(@intCast(k))) {
         try list.print(c.arena, "{s}`{s}::{s}`", .{ if (count == 0) "" else ", ", call.module.text, ct.decl.name.text });
         count += 1;
     };
@@ -204,12 +205,12 @@ fn unknownModuleConst(c: *Checker, call: @FieldType(ast.Expr.Kind, "path_call"),
 /// Whether this body can use constant `k`, which it names at `name`: one of its own
 /// module, or `pub`. Reports one it can't.
 fn seesConst(c: *Checker, k: u32, name: ast.Name) !bool {
-    const ct = c.table.consts.list[k];
+    const ct = c.table.consts.at(k).*;
     if (ct.public or seesOwn(c.src, ct.src)) return true;
     if (ofDep(ct.src)) {
         var list: std.ArrayList(u8) = .empty;
         var count: usize = 0;
-        for (c.table.consts.list) |other| if (other.public and sameModule(other.src, ct.src)) {
+        for (c.table.consts.all()) |other| if (other.public and sameModule(other.src, ct.src)) {
             try list.print(c.arena, "{s}`{s}::{s}`", .{ if (count == 0) "" else ", ", lastName(ct.src.module), other.decl.name.text });
             count += 1;
         };
@@ -240,14 +241,14 @@ pub fn findConst(c: *Checker, name: []const u8) ?u32 {
 /// Whether this body can use constant `k`: nothing in an ordinary file can use what a
 /// test file declares.
 pub fn constVisible(c: *Checker, k: u32) bool {
-    return c.file.is_test_file or !c.table.consts.list[k].in_test_file;
+    return c.file.is_test_file or !c.table.consts.at(k).in_test_file;
 }
 
 /// The value of constant `k`, read at `e`: the literal it stands for. A constant whose
 /// value is being worked out is defined through itself.
 pub fn constRead(c: *Checker, e: *const ast.Expr, k: u32) !*C.Expr {
     const consts = c.table.consts;
-    const ct = consts.list[k];
+    const ct = consts.at(k).*;
     if (!constVisible(c, k)) {
         try c.report(e.start, "test-only", try c.print("`{s}` is declared in the test file {s}, and an ordinary file can't use what a test file declares", .{ ct.decl.name.text, ct.src.name }), try c.print("move `{s}` to an ordinary file of the module", .{ct.decl.name.text}));
         return c.err_expr;
@@ -257,7 +258,7 @@ pub fn constRead(c: *Checker, e: *const ast.Expr, k: u32) !*C.Expr {
         return c.err_expr;
     }
     // A use in another constant's value; a body's goes to `c.consts`.
-    if (consts.stack.items.len > 0) consts.list[k].used = true;
+    if (consts.stack.items.len > 0) consts.at(k).used = true;
     // Only a constant's value meets one not yet worked out: every body is checked after.
     if (ct.state == .unchecked) {
         try checkConstant(c.arena, c.const_diags orelse c.diags, c.table, k);
@@ -265,14 +266,14 @@ pub fn constRead(c: *Checker, e: *const ast.Expr, k: u32) !*C.Expr {
         const from = std.mem.indexOfScalar(u32, consts.stack.items, k).?;
         const cycle = consts.stack.items[from..];
         var chain: std.ArrayList(u8) = .empty;
-        for (cycle[1..]) |j| try chain.print(c.arena, "`{s}`, which uses ", .{consts.list[j].decl.name.text});
+        for (cycle[1..]) |j| try chain.print(c.arena, "`{s}`, which uses ", .{consts.at(j).decl.name.text});
         const name = ct.decl.name.text;
         const message = try c.print("`{s}` is defined through itself: its value uses {s}`{s}`", .{ name, chain.items, name });
         try c.report(e.start, "constant-cycle", message, if (cycle.len == 1) "write its value with literals and other constants" else "write the value of one of them with literals alone");
         return c.err_expr;
     }
     try c.consts.append(c.arena, k);
-    const v = consts.list[k].value.?;
+    const v = consts.at(k).value.?;
     if (v.type == .err) return c.err_expr;
     const read = try c.new(v.type, v.kind);
     read.constant_array = v.kind == .array_lit;
@@ -612,7 +613,7 @@ fn fold(c: *Checker, v: *const C.Expr, types: FoldTypes) error{OutOfMemory}!?*C.
         },
         .ptr_null => return c.new(t, v.kind),
         .struct_lit => |record| if (!c.isStdType(t, "std::Duration")) {
-            if (try heapField(c, c.table.types()[t.namedIndex().?].record(), record.loc, "struct", "remove the default and give the field in the literal")) return null;
+            if (try heapField(c, c.table.typeAt(t.namedIndex().?).record(), record.loc, "struct", "remove the default and give the field in the literal")) return null;
             var folded = record;
             folded.fields = try foldItems(c, record.fields, types) orelse return null;
             return c.new(t, .{ .struct_lit = folded });
@@ -620,7 +621,7 @@ fn fold(c: *Checker, v: *const C.Expr, types: FoldTypes) error{OutOfMemory}!?*C.
         .null => return c.new(t, v.kind),
         .wrap => |inner| return c.new(t, .{ .wrap = try fold(c, inner, types) orelse return null }),
         .variant => |variant| {
-            if (try heapField(c, c.table.types()[t.namedIndex().?].variantRecord(variant.index), variant.loc, "variant", "choose a variant with no allocation, or remove the default and give the field in the literal")) return null;
+            if (try heapField(c, c.table.typeAt(t.namedIndex().?).variantRecord(variant.index), variant.loc, "variant", "choose a variant with no allocation, or remove the default and give the field in the literal")) return null;
             var folded = variant;
             folded.fields = try foldItems(c, variant.fields, types) orelse return null;
             return c.new(t, .{ .variant = folded });
@@ -649,7 +650,7 @@ fn fold(c: *Checker, v: *const C.Expr, types: FoldTypes) error{OutOfMemory}!?*C.
 fn emptyContainer(c: *Checker, v: *const C.Expr) bool {
     const call = v.kind.call;
     if (call.through != null or call.args.len != 0) return false;
-    const sig = c.table.sigs[call.func];
+    const sig = c.table.sigAt(call.func).*;
     return sig.src.in_std and std.mem.endsWith(u8, sig.name, ".new") and isContainer(c.table.list, v.type);
 }
 
@@ -663,7 +664,7 @@ fn emptyValue(c: *Checker, t: Type, at: C.Loc) !?*C.Expr {
     if (c.table.list.pointee(t) != null) return try c.new(t, .ptr_null);
     if (t.isInt()) return try c.new(t, .{ .int = 0 });
     const i = t.namedIndex() orelse return null;
-    const info = c.table.types()[i];
+    const info = c.table.typeAt(i).*;
     if (!info.src.in_std or info.variants != null or info.param) return null;
     const fields = try c.arena.alloc(*C.Expr, info.fields.len);
     for (info.fields, fields) |f, *x| x.* = try emptyValue(c, f.type, at) orelse return null;
@@ -851,7 +852,7 @@ fn foldStep(report: ?*Checker, v: *const C.Expr, types: FoldTypes) error{OutOfMe
         else => {
             if (types.needed != null and open) for (report.?.field_scope) |p| {
                 const ts = report.?.table.list;
-                if (ts.mentions(t, p.type) and numeric.setOf(ts.list.items, p.type).count() == 0)
+                if (ts.mentions(t, p.type) and numeric.setOf(ts.typeSlice(), p.type).count() == 0)
                     return .{ .deferred = p.type };
             };
             return null;
@@ -938,7 +939,7 @@ fn intOverflow(c: *Checker, e: *const ast.Expr, v: *const C.Expr) !bool {
 /// other failures, and in-range results all leave this step unproved.
 fn allOverflow(c: *Checker, v: *const C.Expr, types: FoldTypes, param: Type, budget: *usize) error{OutOfMemory}!bool {
     if (fresh_stack.low()) return fresh_stack.call(allOverflow, .{ c, v, types, param, budget });
-    const info = c.table.types()[param.namedIndex() orelse return false];
+    const info = c.table.typeAt(param.namedIndex() orelse return false).*;
     if (!info.param or info.constraint_error or info.numeric.count() == 0) return false;
     var any = false;
     var probe = types;
@@ -1162,7 +1163,7 @@ fn locOffset(c: *Checker, site: C.Loc) u32 {
 /// none of whose fields has `pub`, is known by its functions; `std`'s own modules make
 /// one another's, as `time::monotonic` an `std::Instant`.
 pub fn hidden(c: *Checker, s: u32) bool {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (info.isEnum() or seesOwn(c.src, info.src) or (c.src.in_std and info.src.in_std)) return false;
     for (info.fields) |f| if (!f.public) return true;
     return false;
@@ -1171,7 +1172,7 @@ pub fn hidden(c: *Checker, s: u32) bool {
 /// Whether struct `s` is a `std::Handle`, which only a handle map's `add` makes.
 pub fn isHandle(c: *Checker, s: u32) bool {
     const types = c.table.types();
-    return types[s].src.in_std and std.mem.eql(u8, types[types[s].decl(s)].name, "std::Handle");
+    return infoAt(types, s).src.in_std and std.mem.eql(u8, infoAt(types, infoAt(types, s).decl(s)).name, "std::Handle");
 }
 
 /// Checks an expression. `want` is the type the context asks for; it gives a number
@@ -1534,7 +1535,7 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
                     try c.print("`{s}` is a type parameter: a value of it comes from a parameter, as `x` in `x: {s}`", .{ name, name })
                 else if (ty.namedIndex() == null)
                     try c.print("give a value of `{s}`, not its type", .{try c.tn(ty)})
-                else if (c.table.types()[ty.namedIndex().?].isEnum())
+                else if (c.table.typeAt(ty.namedIndex().?).isEnum())
                     try c.print("a value of an enum is one of its variants, as in `{s}`", .{try literalExample(c, ty)})
                 else if (c.table.list.arrayOf(ty) != null or hidden(c, ty.namedIndex().?))
                     // An array, or a type of `std`, is made by a call: `testing::World.new(seed)`.
@@ -1549,7 +1550,7 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
                 // An unrelated enum (as http::SameSite.None) doesn't displace
                 // the null habit. The expected enum's own variant still does.
                 if (want) |w| if (w.namedIndex()) |s| {
-                    if (c.table.types()[s].variant(name) != null) break;
+                    if (c.table.typeAt(s).variant(name) != null) break;
                 };
                 try nullWord(c, e, name, want);
                 // Read as `null`, so the rest is still checked.
@@ -1596,7 +1597,7 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
                     return c.err_expr;
                 }
                 if (!operand.type.isNumber()) {
-                    const is_enum = if (operand.type.namedIndex()) |s| c.table.types()[s].isEnum() else false;
+                    const is_enum = if (operand.type.namedIndex()) |s| c.table.typeAt(s).isEnum() else false;
                     const declaration = try declared.declarationFix(c, .neg, operand.type, .void);
                     const fix = declaration orelse if (is_enum)
                         try enumNumberFix(c, u.operand)
@@ -1660,9 +1661,9 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
             const dotted = c.src.text[e.start] == '.';
             if (ast.isTypeShaped(call.callee.text) and (dotted or !c.namesType(call.callee.text)) and findFn(c, call.callee.text) == null and c.findLocal(call.callee.text) == null) {
                 const hint = if (want) |w| if (w.isOptional()) w.item() else w else null;
-                const of = if (dotted) @import("match.zig").variantEnum(c, call.callee.text, hint) else if (hint) |h| if (h.namedIndex()) |s| if (c.table.types()[s].variant(call.callee.text) != null) s else null else null else null;
+                const of = if (dotted) @import("match.zig").variantEnum(c, call.callee.text, hint) else if (hint) |h| if (h.namedIndex()) |s| if (c.table.typeAt(s).variant(call.callee.text) != null) s else null else null else null;
                 if (of) |s| {
-                    const r = c.table.types()[s].variantRecord(c.table.types()[s].variant(call.callee.text).?);
+                    const r = c.table.typeAt(s).variantRecord(c.table.typeAt(s).variant(call.callee.text).?);
                     try variantCalled(c, e, call.callee.start, c.src.text[e.start .. call.callee.start + call.callee.text.len], try c.named(r), r, call.args);
                     return c.err_expr;
                 }
@@ -1730,7 +1731,7 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
             if (std.mem.eql(u8, call.module.text, "c")) return c.cValue(e, want);
             if (!call.value) {
                 const callee = try c.print("{s}::{s}", .{ call.module.text, call.name.text });
-                if (c.table.findType(c.file, callee)) |i| if (c.table.types()[i].alias != null) {
+                if (c.table.findType(c.file, callee)) |i| if (c.table.typeAt(i).alias != null) {
                     return callType(c, e, .{ .text = callee, .start = call.module.start }, call.args);
                 };
             }
@@ -2020,7 +2021,7 @@ pub fn callValue(c: *Checker, e: *const ast.Expr, checked_: ?C.Call) !*C.Expr {
     const ret = try c.callRet(checked) orelse {
         const name = try c.calleeName(e, checked);
         // `try stderr::print(…)`: a print that can't fail, under a `try` as `stdout::print` is.
-        if (checked.through == null and c.table.sigs[checked.func].src.in_std and std.mem.eql(u8, name, "stderr::print")) {
+        if (checked.through == null and c.table.sigAt(checked.func).src.in_std and std.mem.eql(u8, name, "stderr::print")) {
             const message = "`stderr::print` returns nothing, so its call has no value: it can't fail, as a program has nowhere to report that standard error is gone";
             const at = c.statement.try_at;
             if (at != null and at.?.place == .line and at.?.e.kind == .@"try" and stripParens(at.?.e.kind.@"try") == e) {
@@ -2055,7 +2056,7 @@ pub fn structCall(c: *Checker, e: *const ast.Expr, ty: Type, callee: ast.Name, a
         try c.report(callee.start, "type-call", try c.print("`{s}` names `{s}`, which is not called", .{ callee.text, try c.tn(ty) }), "give a value of the type rather than calling it");
         return c.err_expr;
     };
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (info.isEnum()) {
         for (args) |a| try argAlone(c, a);
         // Only the enum's own module attaches a function to it, and `std`'s or a dependency's
@@ -2078,9 +2079,9 @@ pub fn structCall(c: *Checker, e: *const ast.Expr, ty: Type, callee: ast.Name, a
         const named = for (args) |a| {
             if (a.kind == .named_arg) break true;
         } else false;
-        if (c.table.findAttached(s, "new")) |i| if (!named and c.reaches(i) and !c.table.sigs[i].on_value and c.table.sigs[i].params.len == args.len) {
+        if (c.table.findAttached(s, "new")) |i| if (!named and c.reaches(i) and !c.table.sigAt(i).on_value and c.table.sigAt(i).params.len == args.len) {
             const written = if (args.len == 0) "" else c.src.text[args[0].start..args[args.len - 1].end];
-            try c.reportFix(callee.start, "struct-call", message, try c.callFix(.of(e, try c.print("{s}.new({s})", .{ callee.text, written })), c.table.sigs[i].ret orelse .void));
+            try c.reportFix(callee.start, "struct-call", message, try c.callFix(.of(e, try c.print("{s}.new({s})", .{ callee.text, written })), c.table.sigAt(i).ret orelse .void));
             return c.err_expr;
         };
         try c.report(callee.start, "struct-call", message, try c.madeByFix(s));
@@ -2331,7 +2332,7 @@ pub fn valueExample(c: *Checker, t: Type) error{OutOfMemory}![]const u8 {
     if (t.isOptional()) return "null";
     if (t == .string or t.isLanes() or c.table.list.funcOf(t) != null) return literalExample(c, t);
     const i = t.namedIndex() orelse return "…";
-    if (c.table.types()[i].param or c.table.types()[i].iface != null) return "…";
+    if (c.table.typeAt(i).param or c.table.typeAt(i).iface != null) return "…";
     return literalExample(c, t);
 }
 
@@ -2400,13 +2401,13 @@ pub fn literalExample(c: *Checker, t: Type) error{OutOfMemory}![]const u8 {
     // A function value is a function's name: one of the module's of that type, if it
     // has one.
     if (c.table.list.funcOf(t) != null) {
-        for (c.table.sigs, 0..) |sig, i| {
+        for (c.table.allSigs(), 0..) |sig, i| {
             if (sig.type_params.len > 0 or sig.view != null or sig.kind != .declared or sig.src.in_std or !visible(c, @intCast(i))) continue;
             if (try c.sigType(sig, &.{}) == t) return try c.named(sig);
         }
         return c.fnExample(t);
     }
-    const info = c.table.types()[t.namedIndex().?];
+    const info = c.table.typeAt(t.namedIndex().?).*;
     // A slice has no literal: it is a list borrowed, or a slice of one.
     if (c.table.list.isSlice(t)) return c.print("xs[a..<b]", .{});
     if (c.table.list.arrayOf(t)) |a| return c.print("{s}.filled({s})", .{ try c.tn(t), try valueExample(c, a.item) });
@@ -2432,8 +2433,8 @@ fn makerOf(c: *Checker, t: Type) !?[]const u8 {
     const k = c.table.findAttached(s, "new") orelse return null;
     // Its arguments named as its parameters are: `testing::World.new(seed)`.
     var args: std.ArrayList(u8) = .empty;
-    for (c.table.sigs[k].params, 0..) |p, i| try args.print(c.arena, "{s}{s}", .{ if (i == 0) "" else ", ", p.name });
-    return try c.print("{s}.new({s})", .{ try c.named(c.table.types()[s]), args.items });
+    for (c.table.sigAt(k).params, 0..) |p, i| try args.print(c.arena, "{s}{s}", .{ if (i == 0) "" else ", ", p.name });
+    return try c.print("{s}.new({s})", .{ try c.named(c.table.typeAt(s).*), args.items });
 }
 
 /// The literal of `r`, with `…` for each value.
@@ -2766,7 +2767,7 @@ fn positionalBraces(c: *Checker, e: *const ast.Expr, want: ?Type) !void {
     const made: ?struct { name: []const u8, r: Record } = made: {
         const t = if (lit.type_name) |n| try c.resolveType(n) else if (want) |w| (if (w.isOptional()) w.item() else w) else break :made null;
         const s = t.namedIndex() orelse break :made null;
-        const info = c.table.types()[s];
+        const info = c.table.typeAt(s).*;
         if (info.c_record != null or info.param or c.hidden(s) or c.table.list.iface(t) != null) break :made null;
         if (lit.variant) |v| {
             const x = if (info.isEnum()) info.variant(v.text) else null;

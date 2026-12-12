@@ -14,6 +14,7 @@
 //! (`typeFixes`). A fix checked again reports each its edit declares untyped
 //! (`editedDiagnostics`).
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const arena_backing = @import("../arena_backing.zig");
 const Allocator = std.mem.Allocator;
@@ -292,7 +293,7 @@ fn aliasOf(c: *Checker, v: *const C.Expr, at: u32, options: written_types.Resolv
 }
 
 fn aliasName(c: *Checker, i: u32, ty: Type) !?[]const u8 {
-    const info = c.table.types()[i];
+    const info = c.table.typeAt(i).*;
     if (info.alias.?.target != ty or !seesType(c.src, info) or (info.in_test_file and !c.file.is_test_file)) return null;
     const name = lastName(info.name);
     if (sameModule(c.src, info.src)) return name;
@@ -446,16 +447,16 @@ const Speller = struct {
     /// as C names it, by its typedef, `?` included.
     fn cPointer(s: *Speller, i: u32) bool {
         const types = s.c.table.types();
-        const info = types[i];
+        const info = infoAt(types, i).*;
         if (!info.pointer or info.generic == i) return false;
         const k = info.args[0].namedIndex() orelse return false;
-        return types[k].c_record != null;
+        return infoAt(types, k).c_record != null;
     }
 
     fn named(s: *Speller, t: Type, i: u32) !?[]const u8 {
         const a = s.c.arena;
         const types = s.c.table.types();
-        const info = types[i];
+        const info = infoAt(types, i).*;
         const hole = s.hole;
         s.hole = false;
         if (info.param) return info.name;
@@ -472,7 +473,7 @@ const Speller = struct {
         }
         if (g == i and (info.pointer or info.array != null)) return null;
         if (info.pointer) return if (info.args[0] == .void) "AnyPtr" else try std.fmt.allocPrint(a, "Ptr<{s}>", .{(try s.spell(info.args[0])) orelse return null});
-        if (std.mem.eql(u8, types[g].name, slice_decl)) return try std.fmt.allocPrint(a, "[]{s}", .{(try s.spell(info.args[0])) orelse return null});
+        if (std.mem.eql(u8, infoAt(types, g).name, slice_decl)) return try std.fmt.allocPrint(a, "[]{s}", .{(try s.spell(info.args[0])) orelse return null});
         if (info.array) |n| {
             const item = (try s.spell(info.args[0])) orelse return null;
             return if (hole) try std.fmt.allocPrint(a, "[_]{s}", .{item}) else try std.fmt.allocPrint(a, "[{d}]{s}", .{ n, item });
@@ -487,7 +488,7 @@ const Speller = struct {
     /// The name of struct or enum `i`, as the file writes it, adding the import it needs.
     fn declared(s: *Speller, i: u32) !?[]const u8 {
         const c = s.c;
-        const info = c.table.types()[i];
+        const info = c.table.typeAt(i).*;
         if (isBuiltinName(info.name)) return info.name;
         if (Type.fromName(info.name) != null) return info.name;
         if (!seesType(c.src, info)) return null;
@@ -844,7 +845,7 @@ pub fn checkRepair(c: *Checker, text: []const u8, edit: Checker.Edit) !?RepairFa
     }
     // The input prefix is already subject to the package layout check. Only
     // new or changed type slots could introduce a layout error with the edit.
-    if (types.list.items.len > job.prefix or job.edits.items.len != 0) {
+    if (types.typeSlice().len > job.prefix or job.edits.items.len != 0) {
         const decls = try @import("../checker.zig").layoutDecls(scratch, &table);
         C.layOut(decls);
         for (job.prefix..decls.len) |i| {

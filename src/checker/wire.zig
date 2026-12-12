@@ -69,12 +69,12 @@ pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []cons
     }
     // A field can need a fix on a type declared later or in another file.
     for (asts, 0..) |maybe, k| if (maybe) |d| {
-        types.list.items[k].marks_whole = marksWhole(d);
+        types.typeAt(k).marks_whole = marksWhole(d);
     };
     for (asts, 0..) |maybe, k_| {
         const d = maybe orelse continue;
         const k: u32 = @intCast(k_);
-        const info = types.list.items[k];
+        const info = types.typeAt(k).*;
         const names_ser = if (ifaces.ser) |i| std.mem.indexOfScalar(u32, info.implements, i) != null else false;
         const names_de = if (ifaces.de) |i| std.mem.indexOfScalar(u32, info.implements, i) != null else false;
         const declared = own.get(k) orelse 0;
@@ -86,7 +86,7 @@ pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []cons
         }
         const w = try arena.create(Wire);
         w.* = wire;
-        types.list.items[k].wire = w;
+        types.typeAt(k).wire = w;
         const errors = diags.items.items.len;
         switch (d.*) {
             .@"struct" => |st| {
@@ -110,28 +110,28 @@ pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []cons
 /// on it in its own file (`scope`: its type parameters): a caller is checked against it, and
 /// its body is written when a build first reaches it (`Unchecked`).
 fn install(arena: Allocator, diags: *diag.List, types: *Types, sigs: *std.ArrayList(Signature), k: u32, scope: []const Scoped, iface: u32, short: []const u8) !void {
-    const it = types.list.items[iface].iface.?;
+    const it = types.typeAt(iface).iface.?;
     const slot = for (if (std.mem.eql(u8, short, "serialize")) it.slots else it.statics) |x| {
         if (std.mem.eql(u8, x.decl.name.text, short)) break x;
     } else return;
     const want = sigs.items[slot.sig];
-    const info = types.list.items[k];
+    const info = types.typeAt(k).*;
     // The line's condition on the interface constrains the function's type parameters, as a
     // hand-written one's header would: `fn (v: Page<T: serde::Serialize>).serialize(…)`.
     var own = scope;
     for (info.conditions) |c| if (c.on.eql(.{ .iface = iface })) {
         if (own.ptr == scope.ptr) own = try arena.dupe(Scoped, scope);
         const p = @constCast(own)[c.parameter].type;
-        var fresh = types.list.items[p.namedIndex().?];
+        var fresh = types.typeAt(p.namedIndex().?).*;
         if (p == scope[c.parameter].type) {
             try types.appendType(fresh);
-            @constCast(own)[c.parameter].type = Type.ofNamed(@intCast(types.list.items.len - 1));
+            @constCast(own)[c.parameter].type = Type.ofNamed(@intCast(types.typeSlice().len - 1));
         }
         const at = own[c.parameter].type.namedIndex().?;
-        fresh = types.list.items[at];
+        fresh = types.typeAt(at).*;
         switch (c.bound) {
-            .iface => |b| types.list.items[at].constraints = try std.mem.concat(arena, u32, &.{ fresh.constraints, &.{b} }),
-            .std => |si| types.list.items[at].std_ifaces.insert(si),
+            .iface => |b| types.typeAt(at).constraints = try std.mem.concat(arena, u32, &.{ fresh.constraints, &.{b} }),
+            .std => |si| types.typeAt(at).std_ifaces.insert(si),
         }
     };
     for (own, scope) |x, y| if (x.type != y.type) try interfaces.constraintSigsOf(arena, diags, types, sigs, x.type.namedIndex().?);
@@ -204,7 +204,7 @@ const Validator = struct {
 
     /// The interface `i` as the type's file writes it.
     fn iface(v: *const Validator, i: u32) []const u8 {
-        const x = v.types.list.items[i];
+        const x = v.types.typeAt(i).*;
         return spelledIn(v.info.src, x.src, x.name);
     }
 
@@ -279,7 +279,7 @@ const Validator = struct {
         // `, omit_null`: from the end of the text to the end of the word.
         const remove = try v.arena.dupe(diag.Piece, &.{.{ .start = @intCast(std.mem.lastIndexOfScalar(u8, v.src().text[0..w.omit_at], ',').?), .end = w.omit_at + @as(u32, "omit_null".len), .text = "" }});
         if (t == .err) return;
-        const shown = try typeNameIn(v.arena, v.types.list.items, t, v.src());
+        const shown = try typeNameIn(v.arena, v.types.typeSlice(), t, v.src());
         if (!t.isOptional()) {
             return v.diags.addEdit(v.src(), w.omit_at, "omit-null", try v.diags.print("`omit_null` leaves a null out, and `{s}` is {f}, which is never null", .{ f.name.text, diag.an(shown) }), "remove `, omit_null`: every value of it is written", remove);
         }
@@ -307,12 +307,12 @@ const Validator = struct {
     /// Whether the compiler can write and read a field of type `t`, for each function it writes.
     fn fieldType(v: *Validator, f: ast.Field, t: Type) !void {
         if (t == .err) return;
-        const shown = try typeNameIn(v.arena, v.types.list.items, t, v.src());
+        const shown = try typeNameIn(v.arena, v.types.typeSlice(), t, v.src());
         // A `serde::Presence<T>` is a field's own, whose key may be absent.
         const inner = if (v.presenceOf(t)) |p| p else t;
         // Its own `Null` and a value that is null would be one null on the wire.
         if (inner != t and inner.isOptional()) {
-            const item = try typeNameIn(v.arena, v.types.list.items, inner.base(), v.src());
+            const item = try typeNameIn(v.arena, v.types.typeSlice(), inner.base(), v.src());
             return v.diags.add(v.src(), f.type_name.start, "wire-type", try v.diags.print("`{s}` is {f}: a `serde::Presence` has a null of its own, `Null`, and on the wire a null is one null, so a value that is null would read back as `Null`", .{ f.name.text, diag.an(shown) }), try v.diags.print("make it `serde::Presence<{s}>`, whose `Absent`, `Null` and value are told apart; for a state more, an enum of its own with a variant for each", .{item}));
         }
         var missing: [2]?u32 = .{ null, null };
@@ -339,7 +339,7 @@ const Validator = struct {
         else
             try v.diags.print("`{s}`", .{v.iface((missing[0] orelse missing[1]).?)});
         const one = (missing[0] orelse missing[1]).?;
-        const x_shown = try typeNameIn(v.arena, v.types.list.items, x, v.src());
+        const x_shown = try typeNameIn(v.arena, v.types.typeSlice(), x, v.src());
         const holds = if (x == t) "" else try v.diags.print(", which holds {f}", .{diag.an(x_shown)});
         const what = try v.diags.print("`{s}` is {f}{s}", .{ f.name.text, diag.an(shown), holds });
         const both = if (missing[0] != null and missing[1] != null) try v.diags.print("`{s}, {s}`", .{ v.iface(missing[0].?), v.iface(missing[1].?) }) else try v.diags.print("`{s}`", .{v.iface(one)});
@@ -350,9 +350,9 @@ const Validator = struct {
         const xk = x.base().namedIndex() orelse {
             const which = if (missing[0] != null and missing[1] != null) "neither" else "no";
             const bytes = if (x == .u8) "`u8` is bytes, and implements " else try v.diags.print("`{s}` implements ", .{x_shown});
-            return v.diags.add(v.src(), at, "wire-type", try v.diags.print("{s}, and {s}{s} {s}, which `{s}` asks of its items, so the compiler can't write `{s}`'s {s} for it", .{ what, bytes, which, if (missing[0] != null and missing[1] != null) try v.diags.print("`{s}` nor `{s}`", .{ v.iface(missing[0].?), v.iface(missing[1].?) }) else ifaces, try typeNameIn(v.arena, v.types.list.items, t, v.src()), v.name(), fns }), if (x == .u8) "hold `u16`s for numbers, or the bytes in a `List<u8>` field, which the compiler writes as bytes" else try v.diags.print("hold the items in a struct of this package's own whose {s} is written by hand", .{fns}));
+            return v.diags.add(v.src(), at, "wire-type", try v.diags.print("{s}, and {s}{s} {s}, which `{s}` asks of its items, so the compiler can't write `{s}`'s {s} for it", .{ what, bytes, which, if (missing[0] != null and missing[1] != null) try v.diags.print("`{s}` nor `{s}`", .{ v.iface(missing[0].?), v.iface(missing[1].?) }) else ifaces, try typeNameIn(v.arena, v.types.typeSlice(), t, v.src()), v.name(), fns }), if (x == .u8) "hold `u16`s for numbers, or the bytes in a `List<u8>` field, which the compiler writes as bytes" else try v.diags.print("hold the items in a struct of this package's own whose {s} is written by hand", .{fns}));
         };
-        const xi = v.types.list.items[xk];
+        const xi = v.types.typeAt(xk).*;
         if (xi.param) {
             const bound = if (missing[0] != null and missing[1] != null) try v.diags.print("{s} & {s}", .{ v.iface(missing[0].?), v.iface(missing[1].?) }) else v.iface(one);
             // Its bound in full: what it has, then what it lacks.
@@ -361,7 +361,7 @@ const Validator = struct {
             try full.appendSlice(v.arena, bound);
             return v.diags.add(v.src(), at, "wire-type", try v.diags.print("{s}, and `{s}` isn't bounded by `{s}`, so the compiler can't write `{s}`'s {s} for it", .{ what, xi.name, bound, v.name(), fns }), try v.diags.print("bound it where `{s}` declares it, `{s}: {s}`, so each instance's items implement it", .{ v.name(), xi.name, full.items }));
         }
-        const decl = v.types.list.items[xi.decl(xk)];
+        const decl = v.types.typeAt(xi.decl(xk)).*;
         const mine = !decl.src.in_std and decl.src.package == v.info.src.package;
         const fix = if (mine)
             try v.diags.print("add {s} to what `{s}` implements{s}", .{ both, spelledIn(v.src(), decl.src, decl.name), marksOf(decl) })
@@ -403,7 +403,7 @@ const Validator = struct {
         if (t.isOptional()) return v.route(t.item(), i, n, strict);
         if (t == .string or t == .bool or t.isInt() or t.isFloat()) return .ok;
         const k = t.namedIndex() orelse return .{ .no_form = t };
-        const info = v.types.list.items[k];
+        const info = v.types.typeAt(k).*;
         if (info.param) {
             for (info.constraints) |c| if (c == i or v.extends(c, i)) return .ok;
             const p = std.mem.indexOfScalar(Type, v.info.args, t) orelse return .{ .missing = t };
@@ -412,7 +412,7 @@ const Validator = struct {
             return .ok;
         }
         if (info.pointer or info.func != null or info.array != null or info.c_record != null or info.iface != null) return .{ .no_form = t };
-        const decl = v.types.list.items[info.decl(k)];
+        const decl = v.types.typeAt(info.decl(k)).*;
         if (decl.src.in_std and !strict) {
             if (std.mem.eql(u8, decl.name, "List")) {
                 if (info.args[0] == .u8) return .ok;
@@ -461,16 +461,16 @@ const Validator = struct {
 
     /// Whether interface `c` extends `i`.
     fn extends(v: *const Validator, c: u32, i: u32) bool {
-        const it = v.types.list.items[c].iface orelse return false;
+        const it = v.types.typeAt(c).iface orelse return false;
         return std.mem.indexOfScalar(u32, it.ancestors, i) != null;
     }
 
     /// `T` of a `serde::Presence<T>`, null for any other type.
     fn presenceOf(v: *const Validator, t: Type) ?Type {
         const k = t.namedIndex() orelse return null;
-        const info = v.types.list.items[k];
+        const info = v.types.typeAt(k).*;
         if (info.param) return null;
-        const decl = v.types.list.items[info.decl(k)];
+        const decl = v.types.typeAt(info.decl(k)).*;
         if (!decl.src.in_std or !std.mem.eql(u8, decl.name, "serde::Presence")) return null;
         return info.args[0];
     }
@@ -480,19 +480,19 @@ const Validator = struct {
         switch (p) {
             .ok, .missing => unreachable,
             .nested_optional => |t| {
-                const x = try typeNameIn(v.arena, v.types.list.items, t, v.src());
+                const x = try typeNameIn(v.arena, v.types.typeSlice(), t, v.src());
                 try d.add(v.src(), at, "wire-type", try d.print("`{s}` {s} {f}, and on the wire a null is one null, so an optional of an optional wouldn't read back as written", .{ f.name.text, if (std.mem.eql(u8, x, shown)) "is" else "holds", diag.an(x) }), if (std.mem.eql(u8, x, shown) and t.depth() == 2)
                     try d.print("give it one `?`, `{s}`; or `serde::Presence<{s}>`, whose key may be absent, or be null, or hold a value; or a type of its own that tells the states apart, a struct holding the inner optional as a field or an enum", .{ x[1..], x[2..] })
                 else
                     try d.print("give it one `?`, `{s}`, or a type of its own that tells the states apart, a struct holding the inner optional as a field or an enum", .{x[t.depth() - 1 ..]}));
             },
             .map_key => |key| {
-                const x = try typeNameIn(v.arena, v.types.list.items, key, v.src());
+                const x = try typeNameIn(v.arena, v.types.typeSlice(), key, v.src());
                 try d.add(v.src(), at, "wire-type", try d.print("`{s}` is {f}, and a map on the wire has text keys, so the compiler writes a `Map` whose keys are `String`s, and not `{s}`s", .{ f.name.text, diag.an(shown), x }), "make its keys `String`s, written from each key with `${k}` and read back with its type's `parse`");
             },
             .inner_presence => try d.add(v.src(), at, "wire-type", try d.print("`{s}` is {f}: a `serde::Presence` says whether a field's key is there, so it is a field's whole type, not held in another", .{ f.name.text, diag.an(shown) }), "make the field the `serde::Presence` itself, or an optional of what it holds"),
             .no_form => |t| {
-                const x = try typeNameIn(v.arena, v.types.list.items, t, v.src());
+                const x = try typeNameIn(v.arena, v.types.typeSlice(), t, v.src());
                 const holds = if (std.mem.eql(u8, x, shown)) "" else try d.print(", which holds {f}", .{diag.an(x)});
                 try d.add(v.src(), at, "wire-type", try d.print("`{s}` is {f}{s}, which has no form on the wire: a field the compiler writes is a number, a `bool`, a `String`, a `List<u8>` (bytes), an optional, a `List`, a `Map` with `String` keys, a `serde::Presence`, or a type that implements the walk's interfaces", .{ f.name.text, diag.an(shown), holds }), "give the field one of those types, or send a struct of its own without it");
             },
@@ -578,9 +578,9 @@ fn ownFunctions(info: TypeInfo, ifaces: Ifaces) []const u8 {
 /// a whole function as its type's file would declare it, the names it uses that file's:
 /// ordinary Kova, parsed and checked as any function is.
 pub fn source(arena: Allocator, table: *const Table, i: u32, file: *const @import("tables.zig").FileScope) ![]const u8 {
-    const sig = table.sigs[i];
+    const sig = table.sigAt(i).*;
     const k = sig.owner.?;
-    const info = table.types()[k];
+    const info = table.typeAt(k).*;
     // `fileOf` binds it where the file doesn't.
     const serde = file.binds[file.modules.find("std::serde").?].?;
     var w: Writer = .{ .arena = arena, .table = table, .info = info, .file = file, .serde = serde };
@@ -698,7 +698,7 @@ const Writer = struct {
             const read = try w.path(f);
             const t = checked[i].type;
             if (f.key.?.omit_null) {
-                const param = if (t.item().namedIndex()) |k| w.table.types()[k].param else false;
+                const param = if (t.item().namedIndex()) |k| w.table.typeAt(k).param else false;
                 if (param) {
                     // Don't narrow a generic `?T` to `T`: the optional writer must see both
                     // layers if an instance makes `T` optional. The reader checks them too.
@@ -746,9 +746,9 @@ const Writer = struct {
     /// or a map (avoid copying each key's text).
     fn readInPlace(w: *const Writer, t: Type) bool {
         const k = t.base().namedIndex() orelse return false;
-        const info = w.table.types()[k];
+        const info = w.table.typeAt(k).*;
         if (info.param) return true;
-        const decl = w.table.types()[info.decl(k)];
+        const decl = w.table.typeAt(info.decl(k)).*;
         if (!decl.src.in_std or std.mem.eql(u8, decl.name, "Map")) return true;
         for (info.args) |a| if (w.readInPlace(a)) return true;
         return false;
@@ -782,8 +782,8 @@ const Writer = struct {
         }
         if (t == .u8) return w.line(depth, "try {s}->write_uint(u64({s}))", .{ s, expr });
         const k = t.namedIndex().?;
-        const info = w.table.types()[k];
-        const decl = w.table.types()[info.decl(k)];
+        const info = w.table.typeAt(k).*;
+        const decl = w.table.typeAt(info.decl(k)).*;
         if (!info.param and decl.src.in_std and std.mem.eql(u8, decl.name, "List")) {
             if (info.args[0] == .u8) return w.line(depth, "try {s}->write_bytes({s})", .{ s, expr });
             const item = try w.slot();
@@ -809,9 +809,9 @@ const Writer = struct {
     /// `T` of a `serde::Presence<T>`, null for any other type.
     fn presence(w: *const Writer, t: Type) ?Type {
         const k = t.namedIndex() orelse return null;
-        const info = w.table.types()[k];
+        const info = w.table.typeAt(k).*;
         if (info.param) return null;
-        const decl = w.table.types()[info.decl(k)];
+        const decl = w.table.typeAt(info.decl(k)).*;
         if (!decl.src.in_std or !std.mem.eql(u8, decl.name, "serde::Presence")) return null;
         return info.args[0];
     }
@@ -963,9 +963,9 @@ const Reading = struct {
     fn container(w: *const Writer, t: Type) ?Container {
         if (t.isOptional()) return .{ .helper = "optional", .item = t.item() };
         const k = t.namedIndex() orelse return null;
-        const info = w.table.types()[k];
+        const info = w.table.typeAt(k).*;
         if (info.param) return null;
-        const decl = w.table.types()[info.decl(k)];
+        const decl = w.table.typeAt(info.decl(k)).*;
         if (!decl.src.in_std) return null;
         if (std.mem.eql(u8, decl.name, "List") and info.args[0] != .u8) return .{ .helper = "list", .item = info.args[0] };
         if (std.mem.eql(u8, decl.name, "Map")) return .{ .helper = "map", .item = info.args[1] };
@@ -1025,8 +1025,8 @@ pub const written_prefix = "<written by kova: ";
 /// function's (`source`). Null where the type's marks had an error, as no body is written
 /// from them.
 pub fn fileOf(arena: Allocator, table: *const Table, i: u32, file: *const @import("tables.zig").FileScope) !?@import("tables.zig").FileScope {
-    const sig = table.sigs[i];
-    if (table.types()[sig.owner.?].wire.?.erred) return null;
+    const sig = table.sigAt(i).*;
+    if (table.typeAt(sig.owner.?).wire.?.erred) return null;
     var out = file.*;
     // A file that names the walk in full, `std::serde::Serialize`, with no `import
     // std::serde`: the written code's scope imports it, under a name no import has.
@@ -1093,11 +1093,11 @@ pub fn provenance(arena: Allocator, table: *const Table, diags: *diag.List, star
         if (seen) continue;
         try shown.append(arena, d.file);
         const full = d.file[written_prefix.len .. d.file.len - 1];
-        const sig = for (table.sigs) |g| {
+        const sig = for (table.allSigs()) |g| {
             if (g.written and std.mem.eql(u8, g.name, full)) break g;
         } else continue;
         const name = ownName(sig);
-        const info = table.types()[sig.owner.?];
+        const info = table.typeAt(sig.owner.?).*;
         const type_short = info.declared_name orelse ownName(info);
         const doc_target = if (sig.src.module.len > 0)
             try std.fmt.allocPrint(arena, "pkg:{s}::{s}.{s}", .{ sig.src.module, type_short, sig.short })

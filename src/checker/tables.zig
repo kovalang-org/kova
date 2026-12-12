@@ -1077,6 +1077,28 @@ pub const Record = struct {
     }
 };
 
+/// The same read boundary for a helper with a slice as for one with a Table.
+/// Preserve constness: some queries memoize their result in the type record.
+pub inline fn infoAt(infos: anytype, i: usize) @TypeOf(&infos[i]) {
+    return &infos[i];
+}
+
+pub inline fn allInfos(infos: anytype) @TypeOf(infos) {
+    return infos;
+}
+
+pub inline fn typeSlice(ts: *const Types) []TypeInfo {
+    return ts.list.items;
+}
+
+pub inline fn storedTypeAt(ts: *const Types, i: usize) *TypeInfo {
+    return infoAt(ts.typeSlice(), i);
+}
+
+pub inline fn storedTypes(ts: *const Types) []TypeInfo {
+    return allInfos(ts.typeSlice());
+}
+
 /// The structs and enums and the signatures of a module's functions, in the order they
 /// are declared. A call names a function by its index in `sigs`, which is also its index
 /// in `C.Module.functions`, and the struct or enum `i` is `Type.ofNamed(i)`.
@@ -1094,6 +1116,8 @@ pub const Table = struct {
     /// function attached to a type is found through its type.
     by_name: std.StringHashMapUnmanaged(u32),
     attached: AttachedIndex = .empty,
+    /// Generic method candidates before the receiver is known, in declaration order.
+    context_methods: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
     operators: @import("declared_operators.zig").Index = .empty,
     /// Of each struct or enum, by its declaration, the first function on its value but its
     /// `cleanup`, by index in `sigs` (`held.zig`, `heldWhy`).
@@ -1146,7 +1170,13 @@ pub const Table = struct {
     };
 
     pub fn indexAttached(t: *Table, arena: Allocator) !void {
-        for (t.sigs, 0..) |sig, i| {
+        for (t.allSigs(), 0..) |sig, i| {
+            // mayScanCall considers twins and interface requirements too.
+            if (sig.type_params.len != sig.owner_type_params and (sig.attachedTo() != null or sig.builtin() != null)) {
+                const bucket = try t.context_methods.getOrPut(arena, sig.short);
+                if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+                try bucket.value_ptr.append(arena, @intCast(i));
+            }
             if (sig.owner) |o| if (sig.on_value and !sig.drops()) {
                 const first = try t.value_fns.getOrPut(arena, o);
                 if (!first.found_existing) first.value_ptr.* = @intCast(i);
@@ -1156,7 +1186,7 @@ pub const Table = struct {
             // Neither an interface nor its value has a function on the type itself.
             if (sig.kind == .required) continue;
             const of = sig.attachedTo() orelse continue;
-            const key: AttachedKey = .{ .owner = t.types()[of].decl(of), .name = sig.short };
+            const key: AttachedKey = .{ .owner = t.typeAt(of).decl(of), .name = sig.short };
             const entry = try t.attached.getOrPut(arena, key);
             if (!entry.found_existing) entry.value_ptr.* = @intCast(i);
         }
@@ -1168,10 +1198,30 @@ pub const Table = struct {
         return t.by_name.get(name);
     }
 
-    /// Every type so far. A body may add an instance, which can move the list, so this is
-    /// read again after anything that resolves a type.
-    pub fn types(t: *const Table) []TypeInfo {
-        return t.list.list.items;
+    pub inline fn sigAt(t: *const Table, i: usize) *const Signature {
+        return &t.sigs[i];
+    }
+
+    pub inline fn sigCount(t: *const Table) usize {
+        return t.sigs.len;
+    }
+
+    pub inline fn allSigs(t: *const Table) []const Signature {
+        return t.sigs;
+    }
+
+    pub inline fn typeAt(t: *const Table, i: usize) *TypeInfo {
+        return t.list.typeAt(i);
+    }
+
+    /// Pass a slice to helpers that use infoAt. A body may add an instance, which
+    /// can move the list, so take it again after anything that resolves a type.
+    pub inline fn types(t: *const Table) []TypeInfo {
+        return t.list.typeSlice();
+    }
+
+    pub inline fn allTypes(t: *const Table) []TypeInfo {
+        return t.list.allTypes();
     }
 
     /// The struct or enum `name` names, written in `src` (see `typeIndex`).
@@ -1188,7 +1238,7 @@ pub const Table = struct {
     /// `String.trim` (see `Signature.builtin`).
     pub fn findBuiltin(t: *const Table, ty: Type, name: []const u8) ?u32 {
         for (t.builtins) |i| {
-            if (t.sigs[i].builtin() == ty and std.mem.eql(u8, t.sigs[i].short, name)) return i;
+            if (t.sigAt(i).builtin() == ty and std.mem.eql(u8, t.sigAt(i).short, name)) return i;
         }
         return null;
     }
@@ -1196,7 +1246,7 @@ pub const Table = struct {
     /// The first function named `name` attached to the struct or enum `s`, or to the
     /// generic one `s` is an instance of.
     pub fn findAttached(t: *const Table, s: u32, name: []const u8) ?u32 {
-        const d = t.types()[s].decl(s);
+        const d = t.typeAt(s).decl(s);
         return t.attached.get(.{ .owner = d, .name = name });
     }
 
@@ -1208,7 +1258,7 @@ pub const Table = struct {
     /// included, gives its text only, and so does that of a struct of `std` whose every
     /// field is `pub`, as `time::DateTime`: a program writes its literal, the compiler's.
     pub fn formatIsLiteral(t: *const Table, s: u32) bool {
-        const d = t.types()[t.types()[s].decl(s)];
+        const d = t.typeAt(t.typeAt(s).decl(s)).*;
         if (d.variants == null and d.fields.len > 0) {
             const open = for (d.fields) |f| {
                 if (!f.public) break false;
@@ -1257,6 +1307,18 @@ pub const Consts = struct {
     by_name: std.StringHashMapUnmanaged(u32) = .empty,
     /// The constants being worked out, the innermost last, for the error of a cycle.
     stack: std.ArrayList(u32) = .empty,
+
+    pub inline fn at(k: *const Consts, i: usize) *Constant {
+        return &k.list[i];
+    }
+
+    pub inline fn count(k: *const Consts) usize {
+        return k.list.len;
+    }
+
+    pub inline fn all(k: *const Consts) []Constant {
+        return k.list;
+    }
 };
 
 pub const Constant = struct {

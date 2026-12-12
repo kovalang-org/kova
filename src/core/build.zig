@@ -149,7 +149,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         for (p.roots, 0..) |root, i| {
             scratch.reset(body_scratch_limit);
             const entry = p.index.get(root).?;
-            const f = p.module.functions[root];
+            const f = p.module.functionAt(root).*;
             const loc = if (f.loc) |at| G.Site{ .file = at.file, .line = at.line, .col = at.col } else G.Site{ .file = f.file, .line = 1, .col = 1 };
             const input = p.test_input[i];
             const params: []const G.Ty = switch (input) {
@@ -162,7 +162,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             if (p.trace) g.trace = .stop;
             const args = switch (input) {
                 .none => &.{},
-                .real => |ty| try tmp.dupe(G.Value, &.{try roots.realIo(&g, p.module.types, ty)}),
+                .real => |ty| try tmp.dupe(G.Value, &.{try roots.realIo(&g, p.module.typeDecls(), ty)}),
                 .simulated => |world| try tmp.dupe(G.Value, &.{try world.bind(&g, @fromBackingInt(0), @fromBackingInt(1))}),
             };
             try g.effect(.{ .call = .{ .callee = entry, .args = args, .site = loc } });
@@ -251,7 +251,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         }
     }
     for (p.tasks.items) |record| for (std.enums.values(Task.Callback)) |role| {
-        if (!record.hasCallback(role, p.module.types)) continue;
+        if (!record.hasCallback(role, p.module.typeDecls())) continue;
         scratch.reset(body_scratch_limit);
         const g = try task_emit.emit(tmp, p, record, role);
         try ctx.body(sink, &g, record.names[@backingInt(role)], .private);
@@ -265,7 +265,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         try ctx.body(sink, &push, Drop.push_name, .private);
         for (p.cleanup.steps.items, 0..) |step, i| {
             scratch.reset(body_scratch_limit);
-            const g = try Drop.stepGraph(tmp, &p.cleanup, i, p.module.types, &p.index, p.cleanupEntry(0), p.sanitizer, p.trace);
+            const g = try Drop.stepGraph(tmp, &p.cleanup, i, p.module.typeDecls(), &p.index, p.cleanupEntry(0), p.sanitizer, p.trace);
             try ctx.body(sink, &g, step.name, .private);
         }
     }
@@ -276,7 +276,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         var g = if (p.key_book.recursive(@intCast(i)))
             try Walk.stub(tmp, body.shape(), p.walkEntry(body.operation.walk()), p.key_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
         else
-            try body.emit(tmp, p.module.types, p.keyBase(), p.trace);
+            try body.emit(tmp, p.module.typeDecls(), p.keyBase(), p.trace);
         g.sanitize = p.sanitizer;
         try ctx.body(sink, &g, recipe.name, .private);
     }
@@ -285,7 +285,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         var g = if (p.clone_book.recursive(@intCast(i)))
             try Walk.stub(tmp, Clone.shape, p.walkEntry(.clone), p.clone_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
         else
-            try recipe.body.?.emit(tmp, p.module.types, p.cloneBase(), p.trace);
+            try recipe.body.?.emit(tmp, p.module.typeDecls(), p.cloneBase(), p.trace);
         g.sanitize = p.sanitizer;
         try ctx.body(sink, &g, recipe.name, .private);
     }
@@ -312,8 +312,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
                 const entry = p.display_entries.items[visit.id];
                 try p.display().emitVisit(&v, entry.key, entry.step.?);
             },
-            .equal, .hash => try p.key_recipes.items[visit.id].body.?.visit(&v, p.module.types, p.keyBase(), p.trace),
-            .clone => try p.clone_recipes.items[visit.id].body.?.visit(&v, p.module.types, p.cloneBase(), p.trace),
+            .equal, .hash => try p.key_recipes.items[visit.id].body.?.visit(&v, p.module.typeDecls(), p.keyBase(), p.trace),
+            .clone => try p.clone_recipes.items[visit.id].body.?.visit(&v, p.module.typeDecls(), p.cloneBase(), p.trace),
         }
         try v.end();
         try ctx.body(sink, &g, visit.name, .private);
@@ -327,12 +327,12 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         try sink.witness(p, witness.name, slots);
         for (witness.methods) |method| if (method) |m| {
             scratch.reset(body_scratch_limit);
-            const g = try @import("witness.zig").method(tmp, p.module.types, m, p.sanitizer);
+            const g = try @import("witness.zig").method(tmp, p.module.typeDecls(), m, p.sanitizer);
             try ctx.body(sink, &g, m.name, .private);
         };
     }
     for (jobs, 0..) |job, i| {
-        if (p.operators.items.len != 0 and p.module.functions[job.function].declared_operator) continue;
+        if (p.operators.items.len != 0 and p.module.functionAt(job.function).declared_operator) continue;
         if (ordered) |d| {
             _ = try d.build(.{ .entry = @fromBackingInt(@intCast(i)) });
         } else {
@@ -360,7 +360,7 @@ fn walkShape(kind: Walk.Kind) G.Shape {
 }
 
 fn exportSite(p: *const plan.Plan, f: u32) G.Site {
-    const loc = p.module.functions[f].exported.?.at;
+    const loc = p.module.functionAt(f).exported.?.at;
     return .{ .file = loc.file, .line = loc.line, .col = loc.col };
 }
 
@@ -387,7 +387,7 @@ const Compile = struct {
     /// program's arguments as a borrowed slice, or, with `process`, the program's C `main`.
     fn startup(c: Compile, a: A, shape: G.Shape, process: ?Process) !G.Graph {
         const p = c.p;
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         const entry = p.entries.items[0];
         const result: ?G.Ty = if (p.root_error) G.status else shape.result;
         const params: []const G.Ty = if (process != null) &.{ V.signed32, .ptr } else &.{ .ptr, G.word };
@@ -714,7 +714,7 @@ fn Demand(comptime Sink: type) type {
             // Inlining moves a callee's typed slots and receipts into its
             // caller, so every body it edits carries the image's one table,
             // a generated one (a blocking call's runner, an adapter) too.
-            g.layout_types = p.module.types;
+            g.layout_types = p.module.typeDecls();
             defer level.rows.recycle(&g);
             const checker: Compile.Checker = .{ .c = d.ctx, .name = name };
             const ix = try checker.verify(&g, null);
@@ -748,8 +748,8 @@ fn Demand(comptime Sink: type) type {
             if (callee != .entry or @backingInt(callee.entry) >= p.entries.items.len) return null;
             const entry = p.entries.items[@backingInt(callee.entry)];
             if (entry.result_home or entry.yielded != null or entry.handoff != null) return null;
-            const facts = p.module.functions[entry.function].body.facts orelse return null;
-            const graph = (try LeadingGuard.build(a, ix, callee.entry, facts, p.module.types)) orelse return null;
+            const facts = p.module.functionAt(entry.function).body.facts orelse return null;
+            const graph = (try LeadingGuard.build(a, ix, callee.entry, facts, p.module.typeDecls())) orelse return null;
             const verified = try checker.verify(&graph, "leading guard");
             return d.store.keep(&verified);
         }
@@ -789,7 +789,7 @@ fn adapter(a: A, p: *const plan.Plan, function: u32, shape: G.Shape, r: Inbound.
     const spec = p.entries.items[@backingInt(entry)];
     const private = spec.shape.?;
     const args = try a.alloc(G.Value, private.params.len);
-    const types = p.module.types;
+    const types = p.module.typeDecls();
     const site = exportSite(p, function);
     // Running out of memory for a handle's box panics where the export is named.
     const at: ?G.Value = if (r.result != .value) try g.emit(.ptr, .{ .data_addr = try std.fmt.allocPrint(a, "{s}:{d}:{d}", .{ site.file, site.line, site.col }) }) else null;

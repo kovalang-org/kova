@@ -1,6 +1,7 @@
 //! Pass 1 and the body driver: imports, `Resolver`, `collect`, signatures, `main`'s and tests'
 //! parameters, `checkBody`.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
@@ -681,7 +682,7 @@ pub const Resolver = struct {
     pub fn exposes(r: *Resolver, src: *const diag.Source, name: ast.Name, i: u32) !void {
         const e = if (r.exposer) |*e| e else return;
         if (!e.public) return;
-        const s = r.types.list.items[i];
+        const s = r.types.typeAt(i).*;
         // One of another module without `pub` has its own error, `private`.
         if (s.public or !sameModule(src, s.src) or std.mem.indexOfScalar(u32, e.reported.items, i) != null) return;
         try e.reported.append(r.diags.arena, i);
@@ -697,7 +698,7 @@ pub const Resolver = struct {
     /// Aliases are resolved in their own file, without a caller's type parameters or
     /// visibility context. A nominal declaration stops expansion; its fields are separate.
     pub fn resolveAlias(r: *Resolver, i: u32, reader: *const diag.Source, at: ast.Name) error{OutOfMemory}!Type {
-        const info = r.types.list.items[i];
+        const info = r.types.typeAt(i).*;
         const a = info.alias.?;
         switch (a.state) {
             .resolved => return a.target,
@@ -733,7 +734,7 @@ pub const Resolver = struct {
     pub fn aliasesInterface(r: *const Resolver, i: u32) bool {
         var k = i;
         for (0..r.decls) |_| {
-            const info = r.types.list.items[k];
+            const info = r.types.typeAt(k).*;
             const a = info.alias orelse return info.iface != null;
             if (std.mem.indexOfNone(u8, a.written.text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:") != null) return false;
             k = typeIndex(r.type_by_name, r.fileOf(info.src), a.written.text) orelse return false;
@@ -751,10 +752,10 @@ pub const Resolver = struct {
     /// for it, as the length of an array.
     fn constType(r: *Resolver, k: u32) !void {
         const consts = r.consts.?;
-        if (consts.list[k].type_state != .unresolved) return;
-        consts.list[k].type_state = .resolving;
-        defer consts.list[k].type_state = .resolved;
-        const ct = consts.list[k];
+        if (consts.at(k).type_state != .unresolved) return;
+        consts.at(k).type_state = .resolving;
+        defer consts.at(k).type_state = .resolved;
+        const ct = consts.at(k).*;
         const written = ct.decl.type_name orelse return;
         // Another constant's type may be read for an array's length, in the middle of a
         // declaration's.
@@ -762,7 +763,7 @@ pub const Resolver = struct {
         defer r.exposer = outer;
         r.exposer = if (ct.public) .{ .name = ct.decl.name.text, .part = "its type" } else null;
         const t = try r.resolveOver(ct.src, ct.in_test_file, written, null, .local, literalLength(ct.decl.value));
-        consts.list[k].type = if (!aggregateConstType(r.types, t) and
+        consts.at(k).type = if (!aggregateConstType(r.types, t) and
             try notConstType(r.diags, r.types, ct.src, written.start, ct.decl, t)) .err else t;
     }
 
@@ -772,7 +773,7 @@ pub const Resolver = struct {
     fn constLength(r: *Resolver, src: *const diag.Source, name: ast.Name) !?Length {
         const consts = r.consts orelse return null;
         const k = consts.by_name.get(try keyOf(r.diags.arena, src.prefix(), name.text)) orelse return null;
-        if (consts.list[k].type_state == .resolving) {
+        if (consts.at(k).type_state == .resolving) {
             try report(r.diags, src, name.start, "constant-cycle", try r.diags.print("`{s}` is the length of an array in its own type", .{name.text}), "write the length itself, as `[4]`");
             return .{ .value = null, .type = .err };
         }
@@ -784,10 +785,10 @@ pub const Resolver = struct {
         err_expr.* = .{ .type = .err, .kind = .{ .bool = false } };
         var warnings: diag.List = .{ .arena = arena };
         var c: Checker = .{ .arena = arena, .diags = r.diags, .warnings = &warnings, .src = src, .file = file, .table = &table, .sig = null, .err_expr = err_expr };
-        consts.list[k].used = true;
+        consts.at(k).used = true;
         // Reject aggregate lengths by type alone. Their values may need fields
         // and defaults that have not been checked yet.
-        const t = consts.list[k].type;
+        const t = consts.at(k).type;
         if (aggregateConstType(r.types, t)) return .{ .value = null, .type = t };
         return try c.lengthOf(name, k);
     }
@@ -809,7 +810,7 @@ pub const Resolver = struct {
                 // No type argument is a capability, so none would meet the constraint.
                 if (!src.in_std) if (Capability.named(c.text)) |cap| {
                     try report(r.diags, src, c.start, "capability-place", try r.diags.print("a capability can't constrain `{s}`: `{s}` is a capability, which only a parameter or a local holds, so no type argument is one", .{ p.name.text, c.text }), try r.diags.print("take `{s}` itself, as the last parameter, in place of a value of `{s}`", .{ cap.param(), p.name.text }));
-                    r.types.list.items[i].constraint_error = true;
+                    r.types.typeAt(i).constraint_error = true;
                     continue;
                 };
                 if (namesCopy(r, file, c.text)) {
@@ -817,22 +818,22 @@ pub const Resolver = struct {
                     continue;
                 }
                 if (try sendSync(r, file, c, "a type parameter's constraint") or try oldCleanup(r, file, c, "a type parameter's constraint")) {
-                    r.types.list.items[i].constraint_error = true;
+                    r.types.typeAt(i).constraint_error = true;
                     continue;
                 }
                 // `std::simd`'s, which a program's function can't be generic over.
                 if (Lanes.of(c.text)) |l| {
                     // Read as it in a program too, so the body's uses of it give no more errors.
-                    r.types.list.items[i].lanes = l;
+                    r.types.typeAt(i).lanes = l;
                     if (!src.in_std) {
                         try report(r.diags, src, c.start, "std-constraint", try r.diags.print("`{s}` is `std`'s own, for the functions of `std::simd`: a function of a program takes one vector type, as no function is generic over the lane count", .{c.text}), try r.diags.print("remove the type parameter `{s}`, and write one vector type, as `f32x8`, where it is named; `simd::`'s functions take any vector already", .{p.name.text}));
-                        r.types.list.items[i].constraint_error = true;
+                        r.types.typeAt(i).constraint_error = true;
                     }
                     continue;
                 }
                 if (numeric.Numeric.of(c.text)) |n| {
                     if (!file.imported(Modules.root)) try file.missingImport(r.diags, src, c.start, missing_std_message, Modules.root);
-                    numericOn(&r.types.list.items[i], n);
+                    numericOn(r.types.typeAt(i), n);
                     continue;
                 }
                 // Another language's name for one, where the module declares no type of it.
@@ -846,14 +847,14 @@ pub const Resolver = struct {
                         try r.diags.addEdit(src, c.start, "unknown-interface", message, try r.diags.print("write `{s}`", .{n.name()}), edit);
                     } else try report(r.diags, src, c.start, "unknown-interface", message, try r.diags.print("write `{s}`, with `import std` at the top of the file", .{n.name()}));
                     // Read as it, so the body's uses of it give no more errors.
-                    numericOn(&r.types.list.items[i], n);
+                    numericOn(r.types.typeAt(i), n);
                     continue;
                 };
                 if (std.mem.startsWith(u8, c.text, "std::") and !std.mem.eql(u8, c.text, "std::Error") and !std.mem.eql(u8, c.text, "std::Cleanup") and StdIface.of(c.text) == null and StdIface.habit(c.text) == null and !stdStream(r, file, c.text)) {
                     const remove = try r.diags.print("remove `{s}`, and write the operations it would grant for one type, in a function that isn't generic", .{c.text});
-                    const fix = if (try nearStdIfaces(r.diags.arena, r.types.list.items, c.text)) |near| try r.diags.print("{s} otherwise {s}", .{ near, remove }) else remove;
+                    const fix = if (try nearStdIfaces(r.diags.arena, r.types.typeSlice(), c.text)) |near| try r.diags.print("{s} otherwise {s}", .{ near, remove }) else remove;
                     try report(r.diags, src, c.start, "not-built", try r.diags.print("`{s}` is not built yet, so it can't constrain `{s}`", .{ c.text, p.name.text }), fix);
-                    r.types.list.items[i].constraint_error = true;
+                    r.types.typeAt(i).constraint_error = true;
                     continue;
                 }
                 // `std::Format`, or another language's name for it with no interface of
@@ -869,14 +870,14 @@ pub const Resolver = struct {
                         if (typeIndex(r.type_by_name, file, c.text) == k) try r.exposes(src, .{ .text = c.text, .start = c.start }, k);
                         if (std.mem.indexOfScalar(u32, list.items, k) == null) try list.append(r.diags.arena, k);
                         // An interface that extends `std::AnyThread` grants it.
-                        if (r.types.list.items[k].std_ifaces.contains(.any_thread)) r.types.list.items[i].std_ifaces.insert(.any_thread);
+                        if (r.types.typeAt(k).std_ifaces.contains(.any_thread)) r.types.typeAt(i).std_ifaces.insert(.any_thread);
                     },
-                    .std_error => r.types.list.items[i].is_error = true,
-                    .std => |s| r.types.list.items[i].std_ifaces.insert(s),
-                    .none => r.types.list.items[i].constraint_error = true,
+                    .std_error => r.types.typeAt(i).is_error = true,
+                    .std => |s| r.types.typeAt(i).std_ifaces.insert(s),
+                    .none => r.types.typeAt(i).constraint_error = true,
                 }
             }
-            r.types.list.items[i].constraints = list.items;
+            r.types.typeAt(i).constraints = list.items;
             try numericMet(r, src, p, i);
         }
     }
@@ -895,7 +896,7 @@ pub const Resolver = struct {
     /// meets together: two numeric constraints no number meets both of, as `std::Integer &
     /// std::Float`, or one beside an interface or `std::Error`, which no number implements.
     fn numericMet(r: *Resolver, src: *const diag.Source, p: ast.TypeParam, i: u32) !void {
-        const info = &r.types.list.items[i];
+        const info = r.types.typeAt(i);
         if (info.numeric.count() == 0 or info.constraint_error) return;
         const first = for (p.constraints) |c| {
             if (numeric.Numeric.of(c.text) != null or numeric.Numeric.habit(c.text) != null) break c;
@@ -903,7 +904,7 @@ pub const Resolver = struct {
         const any = for (Type.integers ++ Type.floats) |t| {
             if (numeric.admits(info.numeric, t)) break true;
         } else false;
-        const other: ?[]const u8 = if (info.is_error) "std::Error" else if (info.constraints.len > 0) spelledIn(src, r.types.list.items[info.constraints[0]].src, r.types.list.items[info.constraints[0]].name) else null;
+        const other: ?[]const u8 = if (info.is_error) "std::Error" else if (info.constraints.len > 0) spelledIn(src, r.types.typeAt(info.constraints[0]).src, r.types.typeAt(info.constraints[0]).name) else null;
         // `std::Hash` written beside constraints that admit floats only.
         const hash = for (p.constraints) |c| {
             if (StdIface.of(c.text) == .hash) break c;
@@ -940,7 +941,7 @@ pub const Resolver = struct {
                 const before = n.r.diags.items.items.len;
                 const result = try n.lookup(name, args, alias);
                 if (n.from) |i| {
-                    const owner = n.r.types.list.items[i];
+                    const owner = n.r.types.typeAt(i).*;
                     if (owner.alias != null) {
                         // Only prefix diagnostics about this name, not those from
                         // expanding a different alias it refers to.
@@ -966,7 +967,7 @@ pub const Resolver = struct {
                     if (f.src == n.src) break f;
                 } else unreachable;
                 if (std.mem.startsWith(u8, name.text, "c::")) {
-                    if (n.from) |i| if (n.r.types.list.items[i].alias != null) {
+                    if (n.from) |i| if (n.r.types.typeAt(i).alias != null) {
                         try report(n.r.diags, n.src, name.start, "c-in-type-alias", try n.r.diags.print("`{s}` is a C name, which must stay visible in public and generic types", .{name.text}), "write the `c::` type directly where it is used, or wrap it in a Kova struct");
                         return .err;
                     };
@@ -975,15 +976,15 @@ pub const Resolver = struct {
                 // `std`'s import is reported once in the file; another module's still is.
                 const named_std = std.mem.startsWith(u8, name.text, "std::");
                 const reported = named_std and std.mem.indexOfScalar(*const diag.Source, n.r.missing_std.items, n.src) != null;
-                const found = try moduleType(n.r.diags, file, name, !reported, n.r.type_by_name, n.r.types.list.items);
+                const found = try moduleType(n.r.diags, file, name, !reported, n.r.type_by_name, n.r.types.typeSlice());
                 if (!file.imported(Modules.root) and !reported and named_std) try n.r.missing_std.append(n.r.diags.arena, n.src);
                 if (found) |ty| return ty;
                 if (typeIndex(n.r.type_by_name, file, name.text)) |i| {
                     if (i != n.from) n.r.used[i] = true;
-                    const s = n.r.types.list.items[i];
+                    const s = n.r.types.typeAt(i).*;
                     if (s.in_test_file and !n.in_test_file) try testOnlyType(n.r.diags, n.src, name, s);
                     if (!seesType(n.src, s)) {
-                        try privateType(n.r.diags, n.r.types.list.items, n.src, name, s);
+                        try privateType(n.r.diags, n.r.types.typeSlice(), n.src, name, s);
                         return .err;
                     }
                     try n.r.exposes(n.src, name, i);
@@ -995,12 +996,12 @@ pub const Resolver = struct {
                 }
                 // A name shaped as a type parameter, `E`, and no module's type: one the
                 // function names and doesn't declare.
-                if (n.r.plain_fn) |*g| if (args == null and isParamShaped(name.text) and otherModuleType(file, n.r.type_by_name, n.r.types.list.items, name.text) == null) {
+                if (n.r.plain_fn) |*g| if (args == null and isParamShaped(name.text) and otherModuleType(file, n.r.type_by_name, n.r.types.typeSlice(), name.text) == null) {
                     if (!g.reported) try undeclaredParam(n.r.diags, n.src, g.*, name);
                     g.reported = true;
                     return .err;
                 };
-                try unknownType(n.r.diags, file, name, if (args) |a| a.texts.len else 0, n.r.types.list.items[0..n.r.decls], n.r.type_by_name, n.r.types.list.items);
+                try unknownType(n.r.diags, file, name, if (args) |a| a.texts.len else 0, n.r.types.allTypes()[0..n.r.decls], n.r.type_by_name, n.r.types.typeSlice());
                 return .err;
             }
 
@@ -1090,10 +1091,10 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             const full = try declaredName(arena, src, name.text);
             const key = try keyOf(arena, src.prefix(), name.text);
             if (type_by_name.get(key)) |i| {
-                const first = types.list.items[i];
+                const first = types.typeAt(i).*;
                 try report(diags, src, name.start, "duplicate-type", try diags.print("a type named `{s}` already exists, at {s}:{d}", .{ name.text, first.src.name, first.line }), try duplicateFix(diags, first.src, src, "rename one of them, or remove one"));
             } else {
-                try type_by_name.put(arena, key, @intCast(types.list.items.len));
+                try type_by_name.put(arena, key, @intCast(types.typeSlice().len));
             }
             var iface: ?*Iface = null;
             if (decl == .interface) {
@@ -1109,7 +1110,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             if (alias) |a| a.* = .{ .written = decl.alias.target };
             if (src.in_std) {
                 const named = try types.std_decls.getOrPut(arena, full);
-                if (!named.found_existing) named.value_ptr.* = @intCast(types.list.items.len);
+                if (!named.found_existing) named.value_ptr.* = @intCast(types.typeSlice().len);
             }
             try types.appendType(.{
                 .name = full,
@@ -1144,7 +1145,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             try asts.append(arena, if (decl == .@"struct" or decl == .@"enum") decl_at else null);
         }
     }
-    const decl_count: u32 = @intCast(types.list.items.len);
+    const decl_count: u32 = @intCast(types.typeSlice().len);
     const used = try arena.alloc(bool, decl_count);
     @memset(used, false);
     var resolver: Resolver = .{ .diags = diags, .types = types, .decls = decl_count, .type_by_name = &type_by_name, .used = used, .files = files };
@@ -1163,15 +1164,15 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                 else => continue,
             };
             const found = try checkImplements(arena, &resolver, file, keyword, name.text, params, implements, parts);
-            types.list.items[i].is_error = found.is_error;
-            types.list.items[i].implements = found.ifaces;
-            types.list.items[i].implements_at = found.at;
-            types.list.items[i].std_ifaces = found.std_ifaces;
-            types.list.items[i].std_at = found.std_at;
-            types.list.items[i].written_implements = implements;
-            types.list.items[i].written_conditions = parts;
-            types.list.items[i].drops = found.drops;
-            if (decl == .@"struct" and unit.src.in_std) types.list.items[i].used_up = try UsedUp.of(arena, diags, unit.src, decl.@"struct".marks);
+            types.typeAt(i).is_error = found.is_error;
+            types.typeAt(i).implements = found.ifaces;
+            types.typeAt(i).implements_at = found.at;
+            types.typeAt(i).std_ifaces = found.std_ifaces;
+            types.typeAt(i).std_at = found.std_at;
+            types.typeAt(i).written_implements = implements;
+            types.typeAt(i).written_conditions = parts;
+            types.typeAt(i).drops = found.drops;
+            if (decl == .@"struct" and unit.src.in_std) types.typeAt(i).used_up = try UsedUp.of(arena, diags, unit.src, decl.@"struct".marks);
             i += 1;
         };
     }
@@ -1181,16 +1182,16 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     for (decl_params.items, scopes, 0..) |params, *scope, i| {
         scope.* = &.{};
         if (params.len == 0) continue;
-        const info = types.list.items[i];
+        const info = types.typeAt(i).*;
         scope.* = try typeParams(arena, diags, types, &type_by_name, resolver.fileOf(info.src), params, &.{});
         resolver.exposer = if (info.public) .{ .name = ownName(info), .part = "a constraint on its type parameters" } else null;
         try resolver.constrain(info.src, params, scope.*);
         resolver.exposer = null;
         const args = try arena.alloc(Type, scope.len);
         for (scope.*, args) |p, *a| a.* = p.type;
-        types.list.items[i].generic = @intCast(i);
-        types.list.items[i].args = args;
-        types.list.items[i].open = true;
+        types.typeAt(i).generic = @intCast(i);
+        types.typeAt(i).args = args;
+        types.typeAt(i).open = true;
     }
     // The conditions on each type's line, which name its type parameters, before any type
     // is checked against an interface.
@@ -1232,9 +1233,9 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     };
     consts.list = const_list.items;
     resolver.consts = consts;
-    for (0..consts.list.len) |k| try resolver.constType(@intCast(k));
+    for (0..consts.count()) |k| try resolver.constType(@intCast(k));
     for (0..decl_count) |k| {
-        const info = types.list.items[k];
+        const info = types.typeAt(k).*;
         if (info.alias) |a| _ = try resolver.resolveAlias(@intCast(k), info.src, a.written);
     }
 
@@ -1244,24 +1245,24 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         const i: u32 = @intCast(k);
         resolver.scope = scope;
         // Named as the type's own module writes it, where its fields' errors are.
-        const own = ownName(types.list.items[i]);
+        const own = ownName(types.typeAt(i).*);
         switch (d) {
             .fields => |fields| {
-                const out = try resolveFields(arena, &resolver, types.list.items[i], own, fields, i, params);
-                types.list.items[i].fields = out;
+                const out = try resolveFields(arena, &resolver, types.typeAt(i).*, own, fields, i, params);
+                types.typeAt(i).fields = out;
             },
-            .variants => |variants| for (variants, types.list.items[i].variants.?) |v, *out| {
-                out.fields = try resolveFields(arena, &resolver, types.list.items[i], try diags.print("{s}.{s}", .{ own, v.name.text }), v.fields, i, params);
+            .variants => |variants| for (variants, types.typeAt(i).variants.?) |v, *out| {
+                out.fields = try resolveFields(arena, &resolver, types.typeAt(i).*, try diags.print("{s}.{s}", .{ own, v.name.text }), v.fields, i, params);
             },
         }
     }
     resolver.scope = &.{};
     try types.fillPending();
     for (resolver.result_fields.items) |r| try r.diagnose(types, diags);
-    try checkCycles(arena, diags, types.list.items);
+    try checkCycles(arena, diags, types.typeSlice());
     try types.checkOwnPlain();
     // Plainness depends on the complete field graph, including generic instances.
-    for (consts.list) |*ct| {
+    for (consts.all()) |*ct| {
         if (!aggregateConstType(types, ct.type)) continue;
         const at = ct.decl.type_name.?.start;
         if (try notConstType(diags, types, ct.src, at, ct.decl, ct.type) or
@@ -1331,7 +1332,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                     }
                 }
                 if (f.operator != null) scope = try declared_ops.scopeOf(&resolver, src, f);
-                const attachment_visible = if (owner) |a| if (a.decl) |d| types.list.items[d].public else true else f.owner == null;
+                const attachment_visible = if (owner) |a| if (a.decl) |d| types.typeAt(d).public else true else f.owner == null;
                 // The header shows an `export fn` of a public module, `pub` or not, and
                 // `pub` and `export` are independent (design/c-abi.md, Being called from C).
                 const header: ?[]const u8 = if (f.exported == null or f.owner != null)
@@ -1400,7 +1401,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                 } else if (if (owner) |a| a.decl != null else false) {
                     try declared_ops.habit(diags, types, f, sig);
                     const s = owner.?.decl.?;
-                    const info = types.list.items[s];
+                    const info = types.typeAt(s).*;
                     // A type that implements `std::Cleanup` writes its own `clone`, and so does
                     // the slice, whose clone is a `List`.
                     if (isCopyWord(name) and !((info.drops or std.mem.eql(u8, info.name, slice_decl)) and std.mem.eql(u8, name, "clone"))) {
@@ -1462,18 +1463,18 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         // An `export fn` is free: its name is C's (design/c-abi.md, Being called from C).
         if (sig.operator != null or sig.on_value or sig.params.len == 0 or types.capability(sig.params[0].type) != null or decl.func.exported != null) continue;
         const s = sig.params[0].type.namedIndex() orelse continue;
-        const info = types.list.items[s];
+        const info = types.typeAt(s).*;
         // A type of another module, as `std`, is that module's, a function type is no struct,
         // and a C struct is `c.h`'s, which takes no function.
         if (!Own.attachable(info, unit, sig)) continue;
         if (decl.func.owner != null and sig.owner != info.decl(s)) continue;
         const name = spelledIn(unit.src, info.src, info.name);
         const first = decl.func.params[0].type_name.text;
-        const aliased = if (typeIndex(&type_by_name, resolver.fileOf(unit.src), first)) |k| types.list.items[k].alias != null else false;
+        const aliased = if (typeIndex(&type_by_name, resolver.fileOf(unit.src), first)) |k| types.typeAt(k).alias != null else false;
         // A result that is a view or a place lies in a parameter, and an iterator's is each
         // value it yields: neither is a value it builds.
         const made: ?u32 = if (sig.ret == null or decl.func.view != null or decl.func.place != null or decl.func.iterator) null else (if (sig.ret.?.isUnion()) sig.ret.?.unionValue() else sig.ret.?).namedIndex();
-        const result: ?[]const u8 = if (made) |r| if (r != s and Own.attachable(types.list.items[r], unit, sig)) spelledIn(unit.src, types.list.items[r].src, types.list.items[r].name) else null else null;
+        const result: ?[]const u8 = if (made) |r| if (r != s and Own.attachable(types.typeAt(r).*, unit, sig)) spelledIn(unit.src, types.typeAt(r).src, types.typeAt(r).name) else null else null;
         try mustAttach(arena, diags, units, unit.src, decl.func, name, if (aliased) name else first, result);
         sig.on_value = true;
         sig.misdeclared = true;
@@ -1501,7 +1502,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     };
 
     // A constant takes no function's name.
-    for (consts.list) |ct| {
+    for (consts.all()) |ct| {
         const key = try keyOf(arena, ct.src.prefix(), ct.decl.name.text);
         if (consts.by_name.get(key) == null) continue;
         if (by_name.get(key)) |k| {
@@ -1561,7 +1562,7 @@ fn localFunction(arena: Allocator, diags: *diag.List, types: *const Types, src: 
             if (types.mentions(q.type, x.type)) break true;
         } else if (sig.ret) |r| types.mentions(r, x.type) else false;
         if (k < sig.scope.len - own and !in_header) continue;
-        const info = types.list.items[x.type.namedIndex() orelse continue];
+        const info = types.typeAt(x.type.namedIndex() orelse continue).*;
         var spelled: std.ArrayList(u8) = .empty;
         try spelled.appendSlice(arena, x.name);
         var n: usize = 0;
@@ -1579,7 +1580,7 @@ fn localFunction(arena: Allocator, diags: *diag.List, types: *const Types, src: 
             n += 1;
         }
         for (info.constraints) |c| {
-            try spelled.print(arena, "{s}{s}", .{ if (n == 0) ": " else " & ", spelledIn(src, types.list.items[c].src, types.list.items[c].name) });
+            try spelled.print(arena, "{s}{s}", .{ if (n == 0) ": " else " & ", spelledIn(src, types.typeAt(c).src, types.typeAt(c).name) });
             n += 1;
         }
         try named.append(arena, .{ .name = .{ .text = spelled.items, .start = 0 } });
@@ -1601,9 +1602,9 @@ fn localFunction(arena: Allocator, diags: *diag.List, types: *const Types, src: 
 /// Whether interface `i`, or one it extends, requires a function of the type itself,
 /// `fn Self.new()`, read from the declarations: their signatures are read after.
 fn requiresOfType(types: []const TypeInfo, i: u32) bool {
-    const it = types[i].iface.?;
+    const it = infoAt(types, i).iface.?;
     for (it.decl.fns) |f| if (f.onSelf()) return true;
-    for (it.ancestors) |a| for (types[a].iface.?.decl.fns) |f| if (f.onSelf()) return true;
+    for (it.ancestors) |a| for (infoAt(types, a).iface.?.decl.fns) |f| if (f.onSelf()) return true;
     return false;
 }
 
@@ -1617,7 +1618,7 @@ fn usedOnce(diags: *diag.List, types: *const Types, src: *const diag.Source, f: 
     if (src.in_std and std.mem.eql(u8, sig.name, "http::report_faults_to_stderr")) return &.{};
     var hints: std.ArrayList(Signature.SingleTypeParam) = .empty;
     for (own) |x| {
-        const info = types.list.items[x.type.namedIndex().?];
+        const info = types.typeAt(x.type.namedIndex().?).*;
         if (info.constraint_error) continue;
         // A numeric constraint is no interface: `fn is_nan<T: std::Float>(x: T) bool` is the
         // signature it looks like (design/generics.md, Interfaces and generics).
@@ -1629,7 +1630,7 @@ fn usedOnce(diags: *diag.List, types: *const Types, src: *const diag.Source, f: 
         // A value of an interface has none of the functions it requires of the type itself,
         // which a body calls on `T`.
         const on_type = for (info.constraints) |c| {
-            if (requiresOfType(types.list.items, c)) break true;
+            if (requiresOfType(types.typeSlice(), c)) break true;
         } else false;
         if (on_type) continue;
         var n: u32 = 0;
@@ -1645,7 +1646,7 @@ fn usedOnce(diags: *diag.List, types: *const Types, src: *const diag.Source, f: 
         const message = try diags.print("`{s}` is named once, as the type of the {s} `{s}`: a type parameter is for a type that several places share, and one value of any type that implements an interface is what the interface itself is, as a parameter's type", .{ x.name, what, p.name.text });
         // `std::AnyThread` asked beside the constraints, not granted by one of them.
         const granted = for (info.constraints) |c| {
-            if (types.list.items[c].std_ifaces.contains(.any_thread)) break true;
+            if (types.typeAt(c).std_ifaces.contains(.any_thread)) break true;
         } else false;
         const threads = info.std_ifaces.contains(.any_thread) and !granted;
         // `std::Error` is the interface when no other constrains it.
@@ -1654,7 +1655,7 @@ fn usedOnce(diags: *diag.List, types: *const Types, src: *const diag.Source, f: 
         else if (threads and info.constraints.len == 0 and info.std_ifaces.count() == 1)
             try diags.print("write the interface as the parameter's type, `{s}: {s}std::AnyThread`{s}, and remove `{s}`", .{ p.name.text, mode, import_std, x.name })
         else if (threads and info.constraints.len == 1)
-            try diags.print("declare an interface that extends both, `interface {s}Anywhere extends {s}, std::AnyThread {{}}`, and write it as the parameter's type, `{s}: {s}{s}Anywhere`", .{ spelledIn(src, types.list.items[info.constraints[0]].src, types.list.items[info.constraints[0]].name), spelledIn(src, types.list.items[info.constraints[0]].src, types.list.items[info.constraints[0]].name), p.name.text, mode, spelledIn(src, types.list.items[info.constraints[0]].src, types.list.items[info.constraints[0]].name) })
+            try diags.print("declare an interface that extends both, `interface {s}Anywhere extends {s}, std::AnyThread {{}}`, and write it as the parameter's type, `{s}: {s}{s}Anywhere`", .{ spelledIn(src, types.typeAt(info.constraints[0]).src, types.typeAt(info.constraints[0]).name), spelledIn(src, types.typeAt(info.constraints[0]).src, types.typeAt(info.constraints[0]).name), p.name.text, mode, spelledIn(src, types.typeAt(info.constraints[0]).src, types.typeAt(info.constraints[0]).name) })
         else switch (info.constraints.len) {
             // Constrained by none, it may be any type, which a body can only move, drop and
             // format: every type implements `std::Format`.
@@ -1662,8 +1663,8 @@ fn usedOnce(diags: *diag.List, types: *const Types, src: *const diag.Source, f: 
                 try diags.print("write `std::Format` as the parameter's type, `{s}: {s}std::Format`{s}, and remove `{s}`: constrained by none, `{s}` may be any type, which a body can only move, drop and format, and every type implements `std::Format`", .{ p.name.text, mode, import_std, x.name, x.name })
             else
                 try diags.print("declare an interface with the functions the body needs, and take it as the parameter's type, as in `{s}: {s}Shape` with `interface Shape {{ … }}`", .{ p.name.text, mode }),
-            1 => try diags.print("write the interface as the parameter's type, `{s}: {s}{s}`, and remove `{s}`", .{ p.name.text, mode, spelledIn(src, types.list.items[info.constraints[0]].src, types.list.items[info.constraints[0]].name), x.name }),
-            else => try diags.print("declare an interface that extends each of `{s}`'s constraints, as in `interface Both extends {s}, {s} {{}}`, and write it as the parameter's type, `{s}: {s}Both`", .{ x.name, spelledIn(src, types.list.items[info.constraints[0]].src, types.list.items[info.constraints[0]].name), spelledIn(src, types.list.items[info.constraints[1]].src, types.list.items[info.constraints[1]].name), p.name.text, mode }),
+            1 => try diags.print("write the interface as the parameter's type, `{s}: {s}{s}`, and remove `{s}`", .{ p.name.text, mode, spelledIn(src, types.typeAt(info.constraints[0]).src, types.typeAt(info.constraints[0]).name), x.name }),
+            else => try diags.print("declare an interface that extends each of `{s}`'s constraints, as in `interface Both extends {s}, {s} {{}}`, and write it as the parameter's type, `{s}: {s}Both`", .{ x.name, spelledIn(src, types.typeAt(info.constraints[0]).src, types.typeAt(info.constraints[0]).name), spelledIn(src, types.typeAt(info.constraints[1]).src, types.typeAt(info.constraints[1]).name), p.name.text, mode }),
         };
         try hints.append(diags.arena, .{
             .diagnostic = diags.items.items.len,
@@ -1678,7 +1679,7 @@ fn usedOnce(diags: *diag.List, types: *const Types, src: *const diag.Source, f: 
 /// Track both typed callback uses and ordinary calls: a callback's concrete
 /// parameter is a good declaration fix only when the other uses agree.
 pub fn noteCallbackTypes(table: *const Table, uses: []const @import("generics.zig").GenericUse) void {
-    for (uses) |use| for (table.sigs[use.callee].single_type_params) |*hint| {
+    for (uses) |use| for (table.sigAt(use.callee).single_type_params) |*hint| {
         const t = use.args[hint.argument];
         hint.has_callback = hint.has_callback or use.callback;
         hint.concrete = if ((hint.concrete orelse t) == t) t else .err;
@@ -1686,7 +1687,7 @@ pub fn noteCallbackTypes(table: *const Table, uses: []const @import("generics.zi
 }
 
 pub fn fixCallbackTypeParameters(table: *const Table, diags: *diag.List) !void {
-    for (table.sigs) |sig| for (sig.single_type_params) |hint| {
+    for (table.allSigs()) |sig| for (sig.single_type_params) |hint| {
         const t = hint.concrete orelse continue;
         if (!hint.has_callback) continue;
         const p = sig.params[hint.parameter];
@@ -1893,7 +1894,7 @@ fn checkMain(diags: *diag.List, types: *const Types, src: *const diag.Source, is
     // C's `int main`, whose `int` is left unresolved (see `collect`): the fix writes `u8` for it.
     const int_ret = f.ret != null and isIntRet(f.ret.?.text);
     const ret_ok = if (int_ret) false else if (ret) |r| r == .err or r == .u8 or (r.isUnion() and (r.unionValue() == .void or r.unionValue() == .u8)) else true;
-    const ret_text = if (ret_ok) (if (f.ret) |r| try diags.print(" {s}", .{r.text}) else "") else if (int_ret) try diags.print(" u8{s}", .{f.ret.?.text["int".len..]}) else if (ret.?.isUnion()) try diags.print(" u8!{s}", .{spelledIn(src, types.list.items[ret.?.unionError().namedIndex().?].src, types.list.items[ret.?.unionError().namedIndex().?].name)}) else " u8";
+    const ret_text = if (ret_ok) (if (f.ret) |r| try diags.print(" {s}", .{r.text}) else "") else if (int_ret) try diags.print(" u8{s}", .{f.ret.?.text["int".len..]}) else if (ret.?.isUnion()) try diags.print(" u8!{s}", .{spelledIn(src, types.typeAt(ret.?.unionError().namedIndex().?).src, types.typeAt(ret.?.unionError().namedIndex().?).name)}) else " u8";
     // What each parameter is meant to be, by its type or its name: the command line, as
     // Go's `os.Args` and C's `argv` are, or a capability; null for none.
     const Meant = enum { args, io, cpu };
@@ -1945,10 +1946,10 @@ fn checkMain(diags: *diag.List, types: *const Types, src: *const diag.Source, is
     if (ret_ok) return;
     if (int_ret) return report(diags, src, f.ret.?.start, "main-result", "there is no type `int`: `main` returns its exit status as a `u8`, from 0 to 255", try diags.print("write `{s}`", .{header}));
     const r = ret.?;
-    const shown = try typeNameIn(diags.arena, types.list.items, r, src);
+    const shown = try typeNameIn(diags.arena, types.typeSlice(), r, src);
     const at = f.ret.?.start;
     if (r.isUnion()) {
-        try report(diags, src, at, "main-result", try diags.print("`main` returns its exit status as a `u8`, so a value beside an error is a `u8`, and `{s}` holds {f}", .{ shown, diag.an(try typeNameIn(diags.arena, types.list.items, r.unionValue(), src)) }), try diags.print("write `{s}`", .{header}));
+        try report(diags, src, at, "main-result", try diags.print("`main` returns its exit status as a `u8`, so a value beside an error is a `u8`, and `{s}` holds {f}", .{ shown, diag.an(try typeNameIn(diags.arena, types.typeSlice(), r.unionValue(), src)) }), try diags.print("write `{s}`", .{header}));
     } else if (r.isInt()) {
         try report(diags, src, at, "main-result", try diags.print("`main` returns its exit status as a `u8`, from 0 to 255, and `{s}` is {s}", .{ shown, if (r.isSigned()) "signed" else "wider" }), try diags.print("write `{s}`", .{header}));
     } else {
@@ -1973,7 +1974,7 @@ pub fn isTestFile(src: *const diag.Source) bool {
 pub fn checkCastTargets(table: *const Table, units: []const Unit, files: []const FileScope, diags: *diag.List, parsed: usize) !void {
     for (units, files) |unit, file| for (unit.file.cast_targets) |cast| {
         if (Type.fromName(cast.text)) |t| if (t.isNumber()) continue;
-        const info = if (table.findType(&file, cast.text)) |i| &table.types()[i] else null;
+        const info = if (table.findType(&file, cast.text)) |i| table.typeAt(i) else null;
         if (info) |t| if (t.alias) |a| {
             if (a.target.isNumber()) continue;
         };
@@ -2163,7 +2164,7 @@ pub fn signature(arena: Allocator, diags: *diag.List, resolver: *Resolver, src: 
             continue;
         };
         if (resolver.types.ifaceIn(t)) |i| if (!(k == 0 and f.on_value)) {
-            const iface = spelledIn(src, resolver.types.list.items[i].src, resolver.types.list.items[i].name);
+            const iface = spelledIn(src, resolver.types.typeAt(i).src, resolver.types.typeAt(i).name);
             const own = if (p.mode) |m| m.kind == .own else false;
             if (own) {
                 try report(diags, src, p.mode.?.start, "not-built", try diags.print("an owned interface value, `{s}: own {s}`, is not built yet: an interface value is a borrow of a value that implements `{s}`", .{ p.name.text, p.type_name.text, iface }), try diags.print("take it read-only, `{s}: {s}`, or `mut`; to take any implementing value with `own`, take a type parameter: `{s}` after the function's name and `{s}: own W`", .{ p.name.text, p.type_name.text, try anyOf(diags, iface), p.name.text }));
@@ -2183,17 +2184,17 @@ pub fn signature(arena: Allocator, diags: *diag.List, resolver: *Resolver, src: 
             // `own` on a function type limits it to a declared function, which the body
             // may keep (see `callbackKept`). On a handle of an `export fn`, C gives it
             // up, plain data or not, and its box is freed (design/c-abi.md, Being called from C).
-            if (resolver.types.funcOf(t) != null or (f.exported != null and optionalHandle(resolver.types.list.items, t) != null)) {
+            if (resolver.types.funcOf(t) != null or (f.exported != null and optionalHandle(resolver.types.typeSlice(), t) != null)) {
                 sp.own = true;
             } else if (resolver.types.sliceItem(t)) |item| {
                 // The items of a concrete plain-data type are copied for nothing, as one is.
-                if (resolver.types.primitive(item) or isPlainIn(resolver.types.list.items, item)) {
-                    const shown = try typeNameIn(arena, resolver.types.list.items, item, src);
+                if (resolver.types.primitive(item) or isPlainIn(resolver.types.typeSlice(), item)) {
+                    const shown = try typeNameIn(arena, resolver.types.typeSlice(), item, src);
                     try report(diags, src, m.start, "own-plain", try diags.print("`own` means nothing on {f}, whose items are {s}: a borrow of them can be copied for nothing", .{ diag.an(p.type_name.text), if (!resolver.types.primitive(item)) "plain data" else "copied without a word" }), try diags.print("remove it, `{s}: {s}`; to keep the items, copy them in the body: `{s}.clone()` is a `List<{s}>` of them", .{ p.name.text, p.type_name.text, p.name.text, shown }));
                 } else sp.own = true;
             } else if (resolver.types.primitive(t)) {
                 try report(diags, src, m.start, "own-plain", try diags.print("`own` means nothing on {f}, which is copied without a word", .{diag.an(p.type_name.text)}), try diags.print("remove it, `{s}: {s}`; to change the value in the body, copy it into a `var` there: `var {s}: {s} = {s}`", .{ p.name.text, p.type_name.text, copy, p.type_name.text, p.name.text }));
-            } else if (isPlainIn(resolver.types.list.items, t)) {
+            } else if (isPlainIn(resolver.types.typeSlice(), t)) {
                 try report(diags, src, m.start, "own-plain", try diags.print("`own` means nothing on {f}, which is plain data: a borrow of it can be copied for nothing", .{diag.an(p.type_name.text)}), try diags.print("remove it, `{s}: {s}`; to change the value in the body, copy it into a `var` there: `var {s}: {s} = {s}`", .{ p.name.text, p.type_name.text, copy, p.type_name.text, p.name.text }));
             } else sp.own = true;
         };
@@ -2252,7 +2253,7 @@ pub fn signature(arena: Allocator, diags: *diag.List, resolver: *Resolver, src: 
                 resolver.scope = outer;
             }
             if (resolver.types.ifaceIn(ret.?)) |i| {
-                const iface = spelledIn(src, resolver.types.list.items[i].src, resolver.types.list.items[i].name);
+                const iface = spelledIn(src, resolver.types.typeAt(i).src, resolver.types.typeAt(i).name);
                 try report(diags, src, r.start, "interface-place", try diags.print("a function can't return {f}: an interface value is a borrow of a value that implements `{s}`, which ends with the call it is passed to", .{ diag.an(r.text), iface }), try diags.print("return the type that implements `{s}`, or a type parameter, as `W` with `{s}` after the function's name", .{ iface, try anyOf(diags, iface) }));
                 ret = .err;
             }
@@ -2397,7 +2398,7 @@ fn checkBlocksPart(diags: *diag.List, types: *const Types, src: *const diag.Sour
         "pass or return data instead of a raw pointer, or " ++ keep_c_inline
     else
         try diags.print(keep_c_inline ++ "; or {s}", .{try threadFix(diags, types, bound, src)});
-    try report(diags, src, at, "thread-bound", try diags.print("{s}, {f}, {s} under `#c(blocks)`, and needs `std::AnyThread`: {s}", .{ what, diag.an(try typeNameIn(diags.arena, types.list.items, t, src)), crosses, try threadWhy(diags, types, t, bound, src) }), fix);
+    try report(diags, src, at, "thread-bound", try diags.print("{s}, {f}, {s} under `#c(blocks)`, and needs `std::AnyThread`: {s}", .{ what, diag.an(try typeNameIn(diags.arena, types.typeSlice(), t, src)), crosses, try threadWhy(diags, types, t, bound, src) }), fix);
 }
 
 /// What checking one body gives besides its errors and warnings.
@@ -2424,7 +2425,7 @@ pub fn aggregateConstType(types: *const Types, t: Type) bool {
     var item = t;
     while (types.arrayOf(item)) |a| item = a.item;
     const i = item.namedIndex() orelse return false;
-    const info = types.list.items[i];
+    const info = types.typeAt(i).*;
     return !info.open and !info.param and !info.pointer and info.iface == null and
         info.func == null and info.c_record == null and info.alias == null and
         !stdTime(info, "std::Duration");
@@ -2458,7 +2459,7 @@ fn clockWithin(types: *const Types, t: Type, visited: *type_walk.Visited, path: 
     const b = t.base();
     if (b.isUnion()) return clockWithin(types, b.unionValue(), visited, path) orelse clockWithin(types, b.unionError(), visited, path);
     const i = b.namedIndex() orelse return null;
-    const info = types.list.items[i];
+    const info = types.typeAt(i).*;
     if (Clock.of(info)) |clock| return clock;
     if (visited.met(i, path)) return null;
     const here: type_walk.TypePath = .{ .index = i, .parent = path };
@@ -2475,7 +2476,7 @@ fn clockInConst(diags: *diag.List, types: *const Types, src: *const diag.Source,
     var visited: type_walk.Visited = .{};
     defer visited.deinit();
     const clock = clockWithin(types, t, &visited, null) orelse return false;
-    const written = try typeNameIn(diags.arena, types.list.items, t, src);
+    const written = try typeNameIn(diags.arena, types.typeSlice(), t, src);
     const fix = try constFunctionFix(diags, d, written);
     try report(diags, src, at, "constant-type", try diags.print("a constant can't hold `{s}`: it contains `{s}`, a clock value with no literal", .{ written, clock.name() }), fix);
     return true;
@@ -2494,9 +2495,9 @@ pub fn constFunctionFix(diags: *diag.List, d: ast.Const, t: []const u8) ![]const
 /// empty one, `.new()`, which allocates nothing.
 pub fn isContainer(types: *const Types, t: Type) bool {
     const i = t.namedIndex() orelse return false;
-    const info = types.list.items[i];
+    const info = types.typeAt(i).*;
     if (info.param or !info.src.in_std) return false;
-    const name = types.list.items[info.decl(i)].name;
+    const name = types.typeAt(info.decl(i)).name;
     return std.mem.eql(u8, name, "List") or std.mem.eql(u8, name, "Map") or std.mem.eql(u8, name, "Set");
 }
 
@@ -2507,13 +2508,13 @@ pub fn notConstType(diags: *diag.List, types: *const Types, src: *const diag.Sou
     var item = t;
     while (types.arrayOf(item)) |a| item = a.item;
     if (item == .err or item.isNumber() or item == .bool or item == .string) return false;
-    const info = if (item.namedIndex()) |i| types.list.items[i] else null;
+    const info = if (item.namedIndex()) |i| types.typeAt(i).* else null;
     const clock = if (info) |n| Clock.of(n) else null;
     if (info) |n| if (stdTime(n, "std::Duration")) return false;
-    if (clock == null and aggregateConstType(types, item) and isPlainIn(types.list.items, item)) return false;
-    const written = try typeNameIn(diags.arena, types.list.items, t, src);
+    if (clock == null and aggregateConstType(types, item) and isPlainIn(types.typeSlice(), item)) return false;
+    const written = try typeNameIn(diags.arena, types.typeSlice(), t, src);
     if (item.isOptional()) {
-        const non_optional = try typeNameIn(diags.arena, types.list.items, item.base(), src);
+        const non_optional = try typeNameIn(diags.arena, types.typeSlice(), item.base(), src);
         const fix = if (d == null)
             try diags.print("use `{s}` in place of the optional field type, or build the value in a function instead", .{non_optional})
         else
@@ -2536,11 +2537,11 @@ pub fn notConstType(diags: *diag.List, types: *const Types, src: *const diag.Sou
 /// of the constants it uses first. Errors go to `diags`.
 pub fn checkConstant(arena: Allocator, diags: *diag.List, table: *const Table, k: u32) !void {
     const consts = table.consts;
-    if (consts.list[k].state != .unchecked) return;
-    consts.list[k].state = .checking;
+    if (consts.at(k).state != .unchecked) return;
+    consts.at(k).state = .checking;
     try consts.stack.append(arena, k);
     defer _ = consts.stack.pop();
-    const ct = consts.list[k];
+    const ct = consts.at(k).*;
     const err_expr = try arena.create(C.Expr);
     err_expr.* = .{ .type = .err, .kind = .{ .bool = false } };
     // A constant's value gives no warnings: it has no locals, and it never leaves.
@@ -2551,14 +2552,14 @@ pub fn checkConstant(arena: Allocator, diags: *diag.List, table: *const Table, k
     table.list.spot = .{ .diags = diags, .src = ct.src, .at = ct.decl.name.start };
     const value = try c.constant(ct.decl, ct.type);
     for (c.types.items) |i| table.type_used[i] = true;
-    consts.list[k].value = value;
-    consts.list[k].state = .checked;
+    consts.at(k).value = value;
+    consts.at(k).state = .checked;
     // The `c::` name it reads, itself (`c_names.literals` has made it a literal), or
     // through a constant it uses, each checked by now.
     var from: CFromC = .{};
     ast.walk(ct.decl.value, &from);
-    consts.list[k].c_from = if (from.name) |n| .{ .name = n } else for (c.consts.items) |j| {
-        if (consts.list[j].c_from) |f| break .{ .name = f.name, .through = consts.list[j].decl.name.text };
+    consts.at(k).c_from = if (from.name) |n| .{ .name = n } else for (c.consts.items) |j| {
+        if (consts.at(j).c_from) |f| break .{ .name = f.name, .through = consts.at(j).decl.name.text };
     } else null;
 }
 

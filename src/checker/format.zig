@@ -94,8 +94,8 @@ fn formatMutex(c: *Checker, e: *const ast.Expr, t: Type, use: FormatUse) !bool {
     const top = t.base().namedIndex();
     if (use.asText()) {
         if (at.own) |s| if (top == s) {
-            const info = c.table.types()[s];
-            const name = try c.named(c.table.types()[info.decl(s)]);
+            const info = c.table.typeAt(s).*;
+            const name = try c.named(c.table.typeAt(info.decl(s)).*);
             try fix.print(c.arena, "; or give `{s}` a `format` of its own: `{s} {s} implements std::Format`, and write its `format`", .{ name, if (info.variants != null) "enum" else "struct", name });
         };
     } else if (top != null and ownFormat(c, t.base()) and !c.table.formatIsLiteral(top.?)) {
@@ -128,7 +128,7 @@ fn formattedMutex(c: *Checker, t: Type, path: []const u8, inside: bool, as_text:
     const s = b.namedIndex() orelse return null;
     if (std.mem.indexOfScalar(u32, seen.items, s) != null) return null;
     try seen.append(c.arena, s);
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (info.param or info.iface != null or info.pointer or info.func != null) return null;
     if (ownFormat(c, b)) {
         if (c.table.formatIsLiteral(s)) {

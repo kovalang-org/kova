@@ -6,6 +6,7 @@
 //! One of our types that isn't an `export struct` crosses as a handle: C holds the address
 //! of a value on the heap, which a result of the library's put there, as an opaque struct.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
@@ -108,7 +109,7 @@ pub fn constants(arena: Allocator, diags: *diag.List, types: *const Types, const
     var list: std.ArrayList(C.ExportConst) = .empty;
     // The first `export const` of each name in each package's header, by index in `consts`.
     var names: std.StringHashMapUnmanaged(u32) = .empty;
-    for (consts.list, 0..) |ct, k| {
+    for (consts.all(), 0..) |ct, k| {
         const at = ct.decl.exported orelse continue;
         const src = ct.src;
         const name = ct.decl.name;
@@ -130,7 +131,7 @@ pub fn constants(arena: Allocator, diags: *diag.List, types: *const Types, const
             try inExport(diags, src, types, written.?, t, try diags.print("`{s}` is an `export const` {s} defines, of type `{s}`", .{ name.text, header, written.?.text }), header, false);
             ok = false;
         } else if (t != .err and (!t.isInt() or t == .usize or t == .isize)) {
-            const tn = try typeNameIn(arena, types.list.items, t, src);
+            const tn = try typeNameIn(arena, types.typeSlice(), t, src);
             const message = try diags.print("an `export const` is an integer of a fixed width, `i8` to `i64` or `u8` to `u64`, which the header defines in its C type, and `{s}` is {f}{s}", .{ name.text, diag.an(tn), if (t == .usize or t == .isize) ", whose width is the target's: C's `#if` reads no `size_t`" else "" });
             const fix = switch (t) {
                 .usize, .isize => try diags.print("declare it `{s}`, and convert it where a `{s}` is wanted, `{s}({s})`", .{ if (t == .usize) "u64" else "i64", tn, tn, name.text }),
@@ -162,7 +163,7 @@ pub fn constants(arena: Allocator, diags: *diag.List, types: *const Types, const
         }
         const key = try diags.print("{s}\x00{s}", .{ package, name.text });
         if (names.get(key)) |first| {
-            const other = consts.list[first];
+            const other = consts.at(first).*;
             // One of its module has had its error (`duplicate-constant`).
             if (sameModule(src, other.src)) continue;
             try report(diags, src, name.start, "export-name", try diags.print("{s} would define `{s}` twice: an `export const` of this name is at {s}:{d}, and C has one name space for macros", .{ header, name.text, other.src.name, other.line }), "rename one of them");
@@ -248,7 +249,7 @@ pub fn scalar(t: Type) bool {
 /// Whether `t` is an `export struct`, or a C struct, which cross by value with C's layout.
 pub fn exportStruct(types: *const Types, t: Type) bool {
     const i = t.namedIndex() orelse return false;
-    return types.list.items[i].exported or types.list.items[i].c_record != null;
+    return types.typeAt(i).exported or types.typeAt(i).c_record != null;
 }
 
 /// The struct or enum C holds a handle to where a value of type `t` crosses, by index: one a
@@ -256,7 +257,7 @@ pub fn exportStruct(types: *const Types, t: Type) bool {
 /// Null for any other type.
 fn handleOf(types: []const TypeInfo, t: Type) ?u32 {
     const i = t.namedIndex() orelse return null;
-    const info = types[i];
+    const info = infoAt(types, i).*;
     if (info.src.in_std or info.generic != null or info.param or info.iface != null or info.exported or info.c_record != null) return null;
     return i;
 }
@@ -275,7 +276,7 @@ fn paramKind(arena: Allocator, diags: *diag.List, types: *const Types, src: *con
     const t = sp.type;
     if (t == .err) return null;
     const own = if (p.mode) |m| m.kind == .own else false;
-    if (optionalHandle(types.list.items, t) != null) {
+    if (optionalHandle(types.typeSlice(), t) != null) {
         const optional = t.isOptional();
         if (optional and sp.mut) {
             const plain = p.type_name.text[std.mem.indexOfScalar(u8, p.type_name.text, '?').? + 1 ..];
@@ -304,7 +305,7 @@ fn paramKind(arena: Allocator, diags: *diag.List, types: *const Types, src: *con
     }
     if (types.sliceItem(t)) |item| {
         if (scalar(item)) return .{ .at = undefined, .kind = if (sp.mut) .mut_slice else .slice, .item = item };
-        try report(diags, src, p.type_name.start, "export-type", try diags.print("C passes a slice of numbers or `bool` only, and `{s}` holds `{s}`", .{ p.type_name.text, try typeNameIn(arena, types.list.items, item, src) }), what_c_passes);
+        try report(diags, src, p.type_name.start, "export-type", try diags.print("C passes a slice of numbers or `bool` only, and `{s}` holds `{s}`", .{ p.type_name.text, try typeNameIn(arena, types.typeSlice(), item, src) }), what_c_passes);
         return null;
     }
     if (!sp.mut and t.isOptional() and types.sliceItem(t.item()) == .u8) {
@@ -323,12 +324,12 @@ fn paramKind(arena: Allocator, diags: *diag.List, types: *const Types, src: *con
 fn resultKind(arena: Allocator, diags: *diag.List, types: *const Types, src: *const diag.Source, f: ast.Fn, sig: Signature) !?C.Export.Ret {
     const t = sig.ret orelse return .value;
     if (t == .err or scalar(t) or exportStruct(types, t)) return .value;
-    if (sig.view == null) if (optionalHandle(types.list.items, t) != null) return if (t.isOptional()) .optional else .handle;
+    if (sig.view == null) if (optionalHandle(types.typeSlice(), t) != null) return if (t.isOptional()) .optional else .handle;
     const at = f.ret.?.start;
     if (t.isUnion()) {
         const v = t.unionValue();
-        const fix = if (v == .void) "return a status C reads, as `i32`, 0 for success" else try diags.print("return a status C reads, as `i32`, 0 for success, and give the value through a `mut` parameter, as `out: mut {s}`", .{try typeNameIn(arena, types.list.items, v, src)});
-        try report(diags, src, at, "export-type", try diags.print("an `export fn` can't return `{s}`: C has no error union, so the function turns the error into what its C API promises", .{try typeNameIn(arena, types.list.items, t, src)}), fix);
+        const fix = if (v == .void) "return a status C reads, as `i32`, 0 for success" else try diags.print("return a status C reads, as `i32`, 0 for success, and give the value through a `mut` parameter, as `out: mut {s}`", .{try typeNameIn(arena, types.typeSlice(), v, src)});
+        try report(diags, src, at, "export-type", try diags.print("an `export fn` can't return `{s}`: C has no error union, so the function turns the error into what its C API promises", .{try typeNameIn(arena, types.typeSlice(), t, src)}), fix);
         return null;
     }
     // A `String` or a slice, as a view or not: the caller's buffer, filled (design/c-abi.md, Building and linking).
@@ -337,13 +338,13 @@ fn resultKind(arena: Allocator, diags: *diag.List, types: *const Types, src: *co
         const message = if (sig.view != null)
             "an `export fn` doesn't return a view: C would hold a pointer into what the function borrowed from it"
         else
-            try diags.print("an `export fn` doesn't return `{s}`: C would hold a pointer into this library's memory, and have to give it back", .{try typeNameIn(arena, types.list.items, t, src)});
+            try diags.print("an `export fn` doesn't return `{s}`: C would hold a pointer into this library's memory, and have to give it back", .{try typeNameIn(arena, types.typeSlice(), t, src)});
         const fix = if (item) |x| fix: {
             var sig_text: std.ArrayList(u8) = .empty;
             try sig_text.print(arena, "export fn {s}(", .{f.name.text});
             for (f.params) |p| try sig_text.print(arena, "{f}, ", .{p});
             const each = if (x == .u8) "bytes" else "items";
-            break :fix try diags.print("fill the caller's buffer and return the count of {s} the whole needs, which C compares with its buffer's length: `{s}out: mut []{s}) usize`", .{ each, sig_text.items, try typeNameIn(arena, types.list.items, x, src) });
+            break :fix try diags.print("fill the caller's buffer and return the count of {s} the whole needs, which C compares with its buffer's length: `{s}out: mut []{s}) usize`", .{ each, sig_text.items, try typeNameIn(arena, types.typeSlice(), x, src) });
         } else "return a number, or write into a `mut []u8` C passes";
         try report(diags, src, at, "export-type", message, fix);
         return null;
@@ -358,7 +359,7 @@ const what_returns = "return a number, a `bool`, an `export struct`, a struct or
 /// Reports `t`, which no `export fn` takes, as its parameter `param`, or returns (null), at
 /// `at`.
 fn unsupported(arena: Allocator, diags: *diag.List, types: *const Types, src: *const diag.Source, at: u32, t: Type, param: ?struct { name: []const u8, mut: bool }) !void {
-    const name = try typeNameIn(arena, types.list.items, t, src);
+    const name = try typeNameIn(arena, types.typeSlice(), t, src);
     const verb = if (param == null) "returns" else "takes";
     const fix = if (param == null) what_returns else what_c_passes;
     // A function C passes: a C function pointer, of an `export fn` type.
@@ -372,7 +373,7 @@ fn unsupported(arena: Allocator, diags: *diag.List, types: *const Types, src: *c
     // A raw pointer, an `export fn` type's included, as a result.
     if (types.pointee(t) != null) return report(diags, src, at, "not-built", try diags.print("an `export fn` that {s} `{s}`, which C sees as a pointer, is not built yet", .{ verb, name }), fix);
     if (types.listOf(t)) |l| {
-        const item = try typeNameIn(arena, types.list.items, l.item, src);
+        const item = try typeNameIn(arena, types.typeSlice(), l.item, src);
         const message = try diags.print("C has no `List`: a list's items cross as a slice, a pointer and a length, and this `export fn` {s} `{s}`", .{ verb, name });
         const p = if (param) |q| q.name else return report(diags, src, at, "export-type", message, try diags.print("take a `mut []{s}` C fills, and return the count of items written", .{item}));
         // A list C hands back to a callback, as its `void *` context, is held in a struct.
@@ -389,7 +390,7 @@ fn unsupported(arena: Allocator, diags: *diag.List, types: *const Types, src: *c
         return report(diags, src, at, "export-type", try diags.print("C's call of an `export fn` gives it only the `io` it declares last, and `{s}` is `{s}`", .{ q.name, name }), try diags.print("take `io: std::Io` last in its place, and derive `let {s} = io.cpu()` in the body", .{q.name}));
     }
     const i = t.namedIndex() orelse return report(diags, src, at, "export-type", try diags.print("C can't be given `{s}`", .{name}), fix);
-    const info = types.list.items[i];
+    const info = types.typeAt(i).*;
     if (info.func != null) {
         return report(diags, src, at, "export-type", try diags.print("a function pointer given to C is not in the first version, and this `export fn` {s} `{s}`", .{ verb, name }), "call the function in the body, and take or return what it works on");
     }
@@ -413,7 +414,7 @@ pub const finiteLayoutFix = "keep the `export struct` finite, with numbers, `boo
 /// dependency's of a public module, which its own header defines, has its `c::` names
 /// reported (`c-in-export`).
 fn structs(arena: Allocator, diags: *diag.List, types: *const Types, names: *std.StringHashMapUnmanaged(u32)) !void {
-    for (types.list.items, 0..) |info, i| {
+    for (types.allTypes(), 0..) |info, i| {
         if (!info.exported) continue;
         const src = info.src;
         // GNU C (and Kova) gives an empty struct no bytes, C++ one: no layout agrees.
@@ -429,15 +430,15 @@ fn structs(arena: Allocator, diags: *diag.List, types: *const Types, names: *std
                 continue;
             }
             if (field.type == .err) continue;
-            if (@import("fn_pointers.zig").ours(types.list.items, field.type) != null) {
-                try report(diags, src, field.start, "not-built", try diags.print("an `export struct` holding a function pointer, `{s}: {s}`, is not built yet", .{ field.name, try typeNameIn(arena, types.list.items, field.type, src) }), "hold the struct C reads to numbers, and take the callback as a parameter of an `export fn`");
+            if (@import("fn_pointers.zig").ours(types.typeSlice(), field.type) != null) {
+                try report(diags, src, field.start, "not-built", try diags.print("an `export struct` holding a function pointer, `{s}: {s}`, is not built yet", .{ field.name, try typeNameIn(arena, types.typeSlice(), field.type, src) }), "hold the struct C reads to numbers, and take the callback as a parameter of an `export fn`");
                 continue;
             }
-            const what = if (field.indirect) "an `indirect` field, held on the heap" else try diags.print("{f}", .{diag.an(try typeNameIn(arena, types.list.items, field.type, src))});
+            const what = if (field.indirect) "an `indirect` field, held on the heap" else try diags.print("{f}", .{diag.an(try typeNameIn(arena, types.typeSlice(), field.type, src))});
             const holder = "remove `export`: C then holds the struct as a handle, and reads it through `export fn`s";
             // A struct of the package with no type parameters may be one C reads too.
-            const fix = if (handleOf(types.list.items, field.type)) |k| if (!field.indirect and types.list.items[k].variants == null)
-                try diags.print("write `export struct {s}`, at {s}:{d}, if C reads its fields; or {s}", .{ lastName(types.list.items[k].name), types.list.items[k].src.name, types.list.items[k].line, holder })
+            const fix = if (handleOf(types.typeSlice(), field.type)) |k| if (!field.indirect and types.typeAt(k).variants == null)
+                try diags.print("write `export struct {s}`, at {s}:{d}, if C reads its fields; or {s}", .{ lastName(types.typeAt(k).name), types.typeAt(k).src.name, types.typeAt(k).line, holder })
             else
                 holder else holder;
             try report(diags, src, field.start, "export-type", try diags.print("an `export struct` crosses to C by value, with C's layout, so its fields are numbers, `bool` and other `export struct`s, and `{s}` is {s}", .{ field.name, what }), fix);
@@ -455,13 +456,13 @@ fn structs(arena: Allocator, diags: *diag.List, types: *const Types, names: *std
 /// Records in `names` the name of each `export struct` that `export struct` `i` holds, at
 /// any depth, which the header defines before it, wherever it is declared.
 fn nestedNames(diags: *diag.List, types: *const Types, i: u32, names: *std.StringHashMapUnmanaged(u32)) !void {
-    const info = types.list.items[i];
+    const info = types.typeAt(i).*;
     for (info.fields) |field| {
         if (field.indirect or !exportStruct(types, field.type)) continue;
         const k = field.type.namedIndex().?;
         // Recorded before, it had its own walked then: walked again at each path to it, a
         // struct that holds two of one, each of which holds two of the next, takes 2^depth.
-        if (names.get(lastName(types.list.items[k].name)) == k) continue;
+        if (names.get(lastName(types.typeAt(k).name)) == k) continue;
         if (try headerName(diags, info.src, field.start, types, k, names)) try nestedNames(diags, types, k, names);
     }
 }
@@ -470,7 +471,7 @@ fn nestedNames(diags: *diag.List, types: *const Types, i: u32, names: *std.Strin
 /// type has it, which is reported. The first time, an `export struct`'s fields, which the
 /// header defines, are checked for a `c::` name (`c-in-export`).
 fn headerName(diags: *diag.List, src: *const diag.Source, at: u32, types: *const Types, i: u32, names: *std.StringHashMapUnmanaged(u32)) !bool {
-    const info = types.list.items[i];
+    const info = types.typeAt(i).*;
     const name = lastName(info.name);
     const entry = try names.getOrPut(diags.arena, name);
     if (!entry.found_existing) {
@@ -479,7 +480,7 @@ fn headerName(diags: *diag.List, src: *const diag.Source, at: u32, types: *const
         if (info.exported and !(ofDep(info.src) and ownHeader(info.src))) try cFields(diags, types, i);
         return true;
     }
-    const first = types.list.items[entry.value_ptr.*];
+    const first = types.typeAt(entry.value_ptr.*).*;
     if (entry.value_ptr.* == i) return true;
     try report(diags, src, at, "export-name", try diags.print("the header would name two types `{s}`, of `{s}`, at {s}:{d}, and of `{s}`, at {s}:{d}, and C has one name space for types", .{ name, first.src.module, first.src.name, first.line, info.src.module, info.src.name, info.line }), "rename one of them");
     return false;
@@ -511,7 +512,7 @@ fn ownHeader(src: *const diag.Source) bool {
 /// Reports each field of `export struct` `i`, which a library's header defines, whose type
 /// is written as a `c::` name (`c-in-export`).
 fn cFields(diags: *diag.List, types: *const Types, i: u32) !void {
-    const info = types.list.items[i];
+    const info = types.typeAt(i).*;
     const header = if (info.src.package) |p| try diags.print("{s}.h", .{p.name}) else "the library's header";
     for (info.fields) |field| if (field.c_name) |c| {
         try inExport(diags, info.src, types, c, field.type, try diags.print("`{s}` is an `export struct` {s} defines, and its field `{s}` is a `{s}`", .{ lastName(info.name), header, field.name, c.text }), header, true);
@@ -524,16 +525,16 @@ fn cFields(diags: *diag.List, types: *const Types, i: u32) !void {
 /// header defines too. Neither needs `pub`, nor a public module: `export` and `pub` are
 /// independent (provisional).
 fn shown(diags: *diag.List, types: *const Types, src: *const diag.Source, at: u32, t: Type, names: *std.StringHashMapUnmanaged(u32)) !bool {
-    const i = optionalHandle(types.list.items, t) orelse if (exportStruct(types, t)) t.namedIndex().? else return true;
+    const i = optionalHandle(types.typeSlice(), t) orelse if (exportStruct(types, t)) t.namedIndex().? else return true;
     if (!try headerName(diags, src, at, types, i, names)) return false;
-    if (types.list.items[i].exported) try nestedNames(diags, types, i, names);
+    if (types.typeAt(i).exported) try nestedNames(diags, types, i, names);
     return true;
 }
 
 /// Whether `t` implements `std::Cleanup`.
 fn implementsCleanup(types: *const Types, t: Type) bool {
     const i = t.namedIndex() orelse return false;
-    return types.list.items[i].drops;
+    return types.typeAt(i).drops;
 }
 
 /// The comment lines directly above the declaration whose first word is at `at`, each from

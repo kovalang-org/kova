@@ -206,7 +206,7 @@ fn digestText(c: *Checker, e: *const ast.Expr, t: Type) habits.Error!bool {
     if (!hexdigest and !digest_hex) return false;
     const named = t.namedIndex() orelse return false;
     const digest = c.table.findAttached(named, "digest") orelse return false;
-    if (c.table.sigs[digest].params.len != 1 or !byteRun(c, c.table.sigs[digest].ret orelse return false)) return false;
+    if (c.table.sigAt(digest).params.len != 1 or !byteRun(c, c.table.sigAt(digest).ret orelse return false)) return false;
     if (hexdigest and c.table.findAttached(named, name) != null) return false;
     const receiver = c.source(m.object);
     try report(c, e, m.name.start, "a byte digest and its text are separate", .{ .codec = .hex, .mode = .encode }, try c.print("{s}.digest()", .{receiver}));

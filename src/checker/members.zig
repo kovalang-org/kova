@@ -268,7 +268,7 @@ fn readPieceFix(c: *Checker, e: *const ast.Expr) !bool {
     const bound = local.bound orelse return false;
     if (Checker.writable(local) or bound.value.kind != .@"try") return false;
     const lowered = bound.value.kind.@"try".operand;
-    if (lowered.kind != .call or lowered.kind.call.through != null or !c.table.sigs[lowered.kind.call.func].reader_read) return false;
+    if (lowered.kind != .call or lowered.kind.call.through != null or !c.table.sigAt(lowered.kind.call.func).reader_read) return false;
     const written = stripParens(bound.decl.value orelse return false);
     if (written.kind != .@"try") return false;
     const call = stripParens(written.kind.@"try");
@@ -359,7 +359,7 @@ pub fn arraySlice(c: *Checker, v: *C.Expr) !*C.Expr {
 /// a `String`, a `List` or a slice. Null when there is none.
 fn sliceableField(c: *Checker, t: Type) !?[]const u8 {
     const s = t.namedIndex() orelse return null;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (info.src.in_std or info.isEnum()) return null;
     for (info.fields) |f| if (f.type == .string or c.table.list.listOf(f.type) != null or c.table.list.arrayOf(f.type) != null) return f.name;
     return null;
@@ -447,8 +447,8 @@ pub fn indexable(c: *Checker, object: *const ast.Expr, open: u32, t: Type, use: 
     }
     const fix = if (c.table.list.setOf(t) != null)
         try c.print("a set is asked whether it holds an item with `{s}.contains(x)`", .{text_})
-    else if (t.namedIndex()) |s| if (c.table.types()[s].fields.len > 0 and !c.table.types()[s].src.in_std)
-        try c.print("a struct's fields are read with `.`, as in `{s}.{s}`", .{ text_, c.table.types()[s].fields[0].name })
+    else if (t.namedIndex()) |s| if (c.table.typeAt(s).fields.len > 0 and !c.table.typeAt(s).src.in_std)
+        try c.print("a struct's fields are read with `.`, as in `{s}.{s}`", .{ text_, c.table.typeAt(s).fields[0].name })
     else
         null else "hold the items in an array or a `List`";
     try c.report(open, "not-indexable", try c.print("`{s}` is {f}, and only an array, a `List`, a slice and a `String` can be indexed", .{ text_, diag.an(try c.tn(t)) }), fix);
@@ -783,12 +783,12 @@ pub fn copyCall(c: *Checker, e: *const ast.Expr) !*C.Expr {
                 try c.print("pass `{s}` to each task that shares it; for a copy of the data, clone it inside a `lock` of the mutex, where the mutex as written is the data", .{object_text}));
             return c.err_expr;
         }
-        if (handlePointer(c.table.types(), c.table.types()[s])) |f| {
+        if (handlePointer(c.table.types(), c.table.typeAt(s).*)) |f| {
             const holds = if (u == v.type.base()) "" else try c.print(", which holds {f}", .{diag.an(try c.tn(u))});
             try c.report(call.name.start, "no-clone", try c.print("`{s}` is {f}{s}, which has no `clone`: `{s}` holds a raw pointer, `{s}`, and a copy would be a second way into the C object it reaches", .{ object_text, diag.an(try c.tn(v.type)), holds, try c.tn(u), f.name }), try c.print("pass `{s}` where it is used, or move it; a copy of the C object is the library's to make, in a function declared on `{s}`", .{ object_text, try c.tn(u) }));
             return c.err_expr;
         }
-        if (cOwner(c.table.types(), c.table.types()[s])) |o| {
+        if (cOwner(c.table.types(), c.table.typeAt(s).*)) |o| {
             const holds = if (u == v.type.base()) "" else try c.print(", which holds {f}", .{diag.an(try c.tn(u))});
             try c.report(call.name.start, "no-clone", try c.print("`{s}` is {f}{s}, which has no `clone`: {s}", .{ object_text, diag.an(try c.tn(v.type)), holds, try cOwnerWhy(c.diags, c.table.types(), s, o, c.src) }), try c.print("pass `{s}` where it is used, or move it; a copy is the type's own to make, in a function declared on `{s}` that copies each field", .{ object_text, try c.tn(u) }));
             return c.err_expr;
@@ -842,7 +842,7 @@ fn cloneBlocker(c: *Checker, t: Type) ?Types.CloneBlocker {
 pub fn cloneBoundFix(c: *Checker, blocker: Types.CloneBlocker) !?Checker.Fix {
     const param = blocker.type;
     const i = param.namedIndex() orelse return null;
-    const p = c.table.types()[i];
+    const p = c.table.typeAt(i).*;
     if (!p.param or p.src != c.src) return null;
     var enclosing: ?*Checker = c;
     while (enclosing) |body| : (enclosing = body.statement.enclosing) {
@@ -873,7 +873,7 @@ pub fn cloneBoundFix(c: *Checker, blocker: Types.CloneBlocker) !?Checker.Fix {
 fn cloneBoundName(c: *Checker, blocker: Types.CloneBlocker) ![]const u8 {
     return switch (blocker.bound) {
         .std => |si| si.name(),
-        .iface => |k| c.named(c.table.types()[k]),
+        .iface => |k| c.named(c.table.typeAt(k).*),
     };
 }
 
@@ -881,7 +881,7 @@ fn cloneBoundName(c: *Checker, blocker: Types.CloneBlocker) ![]const u8 {
 /// materialization. The caller supplies what is copied for the first line of the error.
 fn cloneNeed(c: *Checker, at: u32, t: Type, blocker: Types.CloneBlocker, operation: []const u8, copy: bool) !bool {
     const i = blocker.type.namedIndex() orelse return false;
-    const p = c.table.types()[i];
+    const p = c.table.typeAt(i).*;
     if (!p.param) return false;
     const bound = try cloneBoundName(c, blocker);
     const message = if (copy)
@@ -925,7 +925,7 @@ pub fn attached(c: *Checker, e: *const ast.Expr, s: u32, object: *const ast.Expr
     // `t.format(layout)` of a `std::Timestamp`, whose `format` is `std`'s own; else the call
     // reports it has no `pub`.
     if (c.table.findAttached(s, name.text)) |i| {
-        if (on_type) if (functions.internalCapabilityMethod(c, c.table.sigs[i])) |cap| {
+        if (on_type) if (functions.internalCapabilityMethod(c, c.table.sigAt(i).*)) |cap| {
             for (args) |a| try c.argAlone(a);
             try functions.reportInternalCapabilityMethod(c, name.start, try c.print("{s}.{s}", .{ c.source(object), name.text }), name.text, cap);
             return null;
@@ -933,7 +933,7 @@ pub fn attached(c: *Checker, e: *const ast.Expr, s: u32, object: *const ast.Expr
         if (!c.reaches(i) and try habits.method(c, .{ .e = e, .s = s, .object = object, .name = name, .args = args, .on_type = on_type })) return null;
         return i;
     }
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (try requiredOfType(c, s, object, name, on_type)) return null;
     if (info.param and info.constraints.len > 0) {
         var list: std.ArrayList(u8) = .empty;
@@ -969,7 +969,7 @@ pub fn attached(c: *Checker, e: *const ast.Expr, s: u32, object: *const ast.Expr
 /// value of the interface (`on_type` false) nor the interface itself has it, as no table
 /// holds it.
 fn requiredOfType(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Name, on_type: bool) !bool {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     const it = info.iface orelse return false;
     const slot = for (it.statics) |x| {
         if (std.mem.eql(u8, x.decl.name.text, name.text)) break x;
@@ -987,7 +987,7 @@ fn requiredOfType(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Name, 
 /// The interfaces that constrain type parameter `info`, with their names, for a list.
 fn constraintNames(c: *Checker, info: TypeInfo) ![]const NameOnly {
     const out = try c.arena.alloc(NameOnly, info.constraints.len);
-    for (info.constraints, out) |k, *o| o.* = .{ .name = try c.named(c.table.types()[k]) };
+    for (info.constraints, out) |k, *o| o.* = .{ .name = try c.named(c.table.typeAt(k).*) };
     return out;
 }
 
@@ -1004,10 +1004,10 @@ pub const Owners = struct {
 /// The declarations whose functions a call on struct `s` reaches: its own, and of a list
 /// called on as a value, its slice's, for those the list hasn't.
 pub fn ownersOf(c: *Checker, s: u32, on_type: bool) !Owners {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     const slice: ?u32 = if (on_type) null else if (c.table.list.listOf(Type.ofNamed(s))) |l| if (c.table.list.isSlice(Type.ofNamed(s))) null else blk: {
         const t = try c.table.list.slice(l.item);
-        break :blk c.table.types()[t.namedIndex().?].decl(t.namedIndex().?);
+        break :blk c.table.typeAt(t.namedIndex().?).decl(t.namedIndex().?);
     } else null;
     return .{ .own = info.decl(s), .slice = slice };
 }
@@ -1016,7 +1016,7 @@ pub fn ownersOf(c: *Checker, s: u32, on_type: bool) !Owners {
 /// declare one, on the type or on a value as the call is written. Of an interface or a
 /// type parameter, the functions it has.
 pub fn attachedList(c: *Checker, s: u32, name: []const u8, on_type: bool) ![]const u8 {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (c.isStdType(Type.ofNamed(s), "std::Cpu"))
         return "derive a `std::Cpu` with `let cpu = io.cpu()`; on a value, call `cancelled()`, `timed_out()` or `until(stop)`";
     if (info.iface) |it| if (it.functions() == 0 and name.len > 0) {
@@ -1025,7 +1025,7 @@ pub fn attachedList(c: *Checker, s: u32, name: []const u8, on_type: bool) ![]con
     if (info.iface != null or info.param) {
         const Named = struct { name: []const u8 };
         var names: std.ArrayList(Named) = .empty;
-        for (c.table.sigs) |sig| {
+        for (c.table.allSigs()) |sig| {
             if (sig.owner == s and functions.internalCapabilityMethod(c, sig) == null) try names.append(c.arena, .{ .name = sig.short });
         }
         if (names.items.len == 0) return c.print("`{s}` has no functions", .{try c.named(info)});
@@ -1038,7 +1038,7 @@ pub fn attachedList(c: *Checker, s: u32, name: []const u8, on_type: bool) ![]con
     const Named = struct { name: []const u8 };
     var names: std.ArrayList(Named) = .empty;
     const owners = try ownersOf(c, s, on_type);
-    for (c.table.sigs, 0..) |sig, i| {
+    for (c.table.allSigs(), 0..) |sig, i| {
         if (!owners.has(sig.owner) or !c.reaches(@intCast(i)) or sig.drops() or functions.internalCapabilityMethod(c, sig) != null) continue;
         for (names.items) |n| {
             if (std.mem.eql(u8, n.name, sig.short)) break;
@@ -1082,7 +1082,7 @@ pub fn attachedList(c: *Checker, s: u32, name: []const u8, on_type: bool) ![]con
 /// Reports a value that is not a struct.
 pub fn structOf(c: *Checker, object: *const ast.Expr, t: Type, name: ast.Name) !?u32 {
     if (t.namedIndex()) |s| {
-        const info = c.table.types()[s];
+        const info = c.table.typeAt(s).*;
         if (try requiredOfType(c, s, object, name, false)) return null;
         if (info.iface) |it| {
             // One with no functions of its own, as `std::Error`, has only `format`.
@@ -1130,7 +1130,7 @@ pub fn structOf(c: *Checker, object: *const ast.Expr, t: Type, name: ast.Name) !
 
 /// Resolve a payload member without changing the type of the enum itself.
 pub fn variantMember(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Name, write: bool) !?C.VariantMember {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (!info.isEnum()) return null;
     const path = (try c.pathOf(object)).narrowable();
     const note = @import("flow.zig").lastVariant(c.flow.notes.items, path) orelse return null;
@@ -1155,7 +1155,7 @@ pub fn fieldOf(c: *Checker, s: u32, e: *const ast.Expr, write: bool) !?u32 {
     const f = e.kind.field;
     const object = f.object;
     const name = f.name;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (info.c_record) |r| return @import("c_structs.zig").field(c, s, r, object, name, write);
     if (try c.httpFieldHabit(s, object, name)) return null;
     if (try c.processFieldHabit(s, object, name)) return null;
@@ -1206,10 +1206,10 @@ pub fn fieldOf(c: *Checker, s: u32, e: *const ast.Expr, write: bool) !?u32 {
         return null;
     }
     if (c.table.findAttached(s, name.text)) |i| {
-        const fix = if (c.table.sigs[i].on_value)
+        const fix = if (c.table.sigAt(i).on_value)
             try c.print("call it: `{s}.{s}()`", .{ c.source(object), name.text })
         else
-            try c.print("it is declared on the type, so call it there: `{s}(…)`", .{try c.named(c.table.sigs[i])});
+            try c.print("it is declared on the type, so call it there: `{s}(…)`", .{try c.named(c.table.sigAt(i).*)});
         try c.report(name.start, "not-a-field", try c.print("`{s}` is a function attached to `{s}`, not a field", .{ name.text, try c.named(info) }), fix);
     } else {
         const fix = if (info.isEnum())
@@ -1223,7 +1223,7 @@ pub fn fieldOf(c: *Checker, s: u32, e: *const ast.Expr, write: bool) !?u32 {
 
 /// The fields of struct `s` this body sees, as a record (see `seesField`).
 fn seenRecord(c: *Checker, s: u32) !Record {
-    const r = c.table.types()[s].record();
+    const r = c.table.typeAt(s).record();
     if (!c.hidden(s)) return r;
     var seen: std.ArrayList(TypeInfo.Field) = .empty;
     for (r.fields, 0..) |f, k| if (c.seesField(s, @intCast(k))) try seen.append(c.arena, f);
@@ -1445,7 +1445,7 @@ fn fieldReadIn(c: *Checker, e: *const ast.Expr, through_pointer: *bool) !*C.Expr
             try c.report(object.start, "not-a-value", try c.print("`{s}` is a type, and it has no `{s}` member", .{ try c.tn(ty), f.name.text }), "use a value of the type, or write the name of a member it has");
             return c.err_expr;
         };
-        const info = c.table.types()[s];
+        const info = c.table.typeAt(s).*;
         if (info.variant(f.name.text)) |v| {
             const r = info.variantRecord(v);
             if (r.fields.len == 0) return c.new(Type.ofNamed(s), .{ .variant = .{ .index = v } });
@@ -1461,7 +1461,7 @@ fn fieldReadIn(c: *Checker, e: *const ast.Expr, through_pointer: *bool) !*C.Expr
         } else if (info.isEnum()) {
             _ = try c.variantOf(s, f.name, .bare);
         } else {
-            try c.report(object.start, "not-a-value", try c.print("`{s}` is a type, and a type has no field values", .{try c.named(c.table.types()[s])}), try c.print("read `{s}` from a value of the type, as in `p.{s}`", .{ f.name.text, f.name.text }));
+            try c.report(object.start, "not-a-value", try c.print("`{s}` is a type, and a type has no field values", .{try c.named(c.table.typeAt(s).*)}), try c.print("read `{s}` from a value of the type, as in `p.{s}`", .{ f.name.text, f.name.text }));
         }
         return c.err_expr;
     }
@@ -1510,7 +1510,7 @@ fn fieldReadIn(c: *Checker, e: *const ast.Expr, through_pointer: *bool) !*C.Expr
     if (value.type.namedIndex()) |s| {
         const before = c.diags.items.items.len;
         if (try variantMember(c, s, f.object, f.name, c.inBorrowedPlace(e))) |member| {
-            const t = c.table.types()[s].variantRecord(member.arm.index).fields[member.index].type;
+            const t = c.table.typeAt(s).variantRecord(member.arm.index).fields[member.index].type;
             return c.narrow(e, try c.new(t, .{ .field = .{ .object = value, .index = member.index, .arm = member.arm } }));
         }
         if (c.diags.items.items.len != before) return c.err_expr;
@@ -1523,7 +1523,7 @@ fn fieldReadIn(c: *Checker, e: *const ast.Expr, through_pointer: *bool) !*C.Expr
         // Do not replace a real field of a narrowed value. Variant fields were checked
         // above; C field lookup also handles macros that aren't in the field table yet.
         const has_member = if (value.type.namedIndex()) |s| blk: {
-            const info = c.table.types()[s];
+            const info = c.table.typeAt(s).*;
             break :blk info.c_record != null or info.field(f.name.text) != null or
                 c.table.findAttached(s, f.name.text) != null;
         } else false;
@@ -1539,7 +1539,7 @@ fn fieldReadIn(c: *Checker, e: *const ast.Expr, through_pointer: *bool) !*C.Expr
     }
     const s = try structOf(c, f.object, value.type, f.name) orelse return c.err_expr;
     const k = try fieldOf(c, s, e, false) orelse return c.err_expr;
-    const t = c.table.types()[s].fields[k].type;
+    const t = c.table.typeAt(s).fields[k].type;
     if (t == .err) return c.err_expr;
     return c.narrow(e, try c.new(t, .{ .field = .{ .object = value, .index = k } }));
 }
@@ -1547,13 +1547,13 @@ fn fieldReadIn(c: *Checker, e: *const ast.Expr, through_pointer: *bool) !*C.Expr
 /// A readable method that can be called with no arguments other than the receiver.
 fn missingMethodParens(c: *Checker, s: u32, name: []const u8) bool {
     const i = c.table.findAttached(s, name) orelse return false;
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     if (!sig.on_value or sig.params.len != 1 or sig.params[0].mut or sig.params[0].own or
         sig.iterator or sig.ret == null or sig.ret == .err or sig.drops() or sig.type_params.len != sig.owner_type_params or
         functions.internalCapabilityMethod(c, sig) != null or !c.reaches(i)) return false;
     // Without trying the call, don't promise that parentheses satisfy a method's extra bounds.
     for (sig.type_params) |param| {
-        const info = c.table.types()[param.namedIndex().?];
+        const info = c.table.typeAt(param.namedIndex().?).*;
         if (info.constraints.len != 0 or info.std_ifaces.count() != 0 or info.numeric.count() != 0 or info.lanes != null or info.is_error) return false;
     }
     return true;
@@ -1855,7 +1855,7 @@ pub fn arrayReceiver(c: *Checker, e: *const ast.Expr, receiver: *C.Expr) !?*C.Ex
 /// literal of it doesn't compile here: the fix of that literal and of a call of the type,
 /// as `List<u32>{ … }` and `List<u32>()`.
 pub fn madeByFix(c: *Checker, s: u32) ![]const u8 {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     const ty = Type.ofNamed(s);
     if (c.isHandle(s)) return "put the value in a handle map with `let h = m->add(x)`, which gives its handle";
     const has_new = if (c.table.findAttached(s, "new")) |i| c.reaches(i) else false;
@@ -1893,18 +1893,18 @@ pub fn fieldsBorrowable(info: TypeInfo, r: Record) bool {
 fn structLitOf(c: *Checker, e: *const ast.Expr, parts: Parts) !*C.Expr {
     const lit = e.kind.struct_lit;
     const ty = try c.resolveType(lit.type_name);
-    if (ty.namedIndex()) |s| if (c.table.types()[s].c_record != null) {
+    if (ty.namedIndex()) |s| if (c.table.typeAt(s).c_record != null) {
         for (lit.fields) |f| _ = try c.expr(f.value, .err);
         return @import("c_structs.zig").literal(c, e, ty);
     };
-    if (ty.namedIndex()) |s| if (c.table.types()[s].param) {
+    if (ty.namedIndex()) |s| if (c.table.typeAt(s).param) {
         for (lit.fields) |f| _ = try c.expr(f.value, .err);
         try c.report(lit.type_name.start, "type-parameter", try c.print("`{s}` is a type parameter, so it has no literal: it may be any type, and a body only gets a value of it from somewhere else", .{lit.type_name.text}), try c.print("take the value as a parameter, as in `x: own {s}`", .{lit.type_name.text}));
         return c.err_expr;
     };
     if (ty.namedIndex()) |s| if (c.hidden(s)) {
         for (lit.fields) |f| _ = try c.expr(f.value, .err);
-        const info = c.table.types()[s];
+        const info = c.table.typeAt(s).*;
         const fix = if (c.sig == null and c.table.consts.stack.items.len != 0)
             if (info.src.in_std or ofDep(info.src))
                 try c.print("use a public constant of that type, or build the value in a function: {s}", .{try madeByFix(c, s)})
@@ -1928,8 +1928,8 @@ fn structLitOf(c: *Checker, e: *const ast.Expr, parts: Parts) !*C.Expr {
         try c.report(lit.type_name.start, "interface-literal", try c.print("`{s}` is an interface, which has no literal: a value of it is a value of a type that implements it, borrowed where `{s}` is taken", .{ lit.type_name.text, lit.type_name.text }), try c.print("write a literal of a struct that implements `{s}`, and pass it where `{s}` is taken", .{ lit.type_name.text, lit.type_name.text }));
         return c.err_expr;
     }
-    if (ty.namedIndex()) |s| if (c.table.types()[s].isEnum() or lit.variant != null) {
-        const info = c.table.types()[s];
+    if (ty.namedIndex()) |s| if (c.table.typeAt(s).isEnum() or lit.variant != null) {
+        const info = c.table.typeAt(s).*;
         const name = lit.type_name.text;
         if (info.isEnum()) if (lit.variant) |v| if (info.variant(v.text)) |x| {
             const r = info.variantRecord(x);
@@ -1956,8 +1956,8 @@ fn structLitOf(c: *Checker, e: *const ast.Expr, parts: Parts) !*C.Expr {
         return c.err_expr;
     };
     const errors = c.diags.items.items.len;
-    const r = c.table.types()[s].record();
-    const use = if (fieldsBorrowable(c.table.types()[s], r)) parts else .owned;
+    const r = c.table.typeAt(s).record();
+    const use = if (fieldsBorrowable(c.table.typeAt(s).*, r)) parts else .owned;
     const copies = viewCopiesIn(c.table.types(), ty);
     const values = try literalFields(c, e, lit, ty, r, "a struct literal", copies, use) orelse return c.err_expr;
     if (use != .owned) {

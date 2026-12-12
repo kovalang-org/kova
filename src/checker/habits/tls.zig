@@ -128,7 +128,7 @@ fn rootsCall(c: *Checker, s: Shape) habits.Error!bool {
 /// connection made another way than `client`, closed or split as another library's is, roots
 /// made or added to as Go's `CertPool`. Returns whether it did.
 fn tlsMethodHabit(c: *Checker, m: habits.Method) habits.Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (!info.src.in_std) return false;
     const name = m.name.text;
     const at = m.name.start;

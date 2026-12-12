@@ -241,7 +241,7 @@ fn pairWords(c: *Checker, l: ast.Local, go: *const ast.Local.Go, t: C.Type, decl
         try c.report(go.at, name, try c.print("there is no `:=`, and `{s}` gives one value, {f}, null where there is none: there is no `{s}` beside it", .{ call, diag.an(try c.tn(t)), go.more[0].text }), try c.print("write `{s}{s} = {s}`, then `if {s} == null {{ … }}`, after which `{s}` is the `{s}`", .{ keyword, first, call, first, first, try c.tn(t.item()) }));
     } else if (t != .err) {
         // A struct: named for its type, its fields read from it.
-        const info = if (t.namedIndex()) |k| c.table.types()[k] else null;
+        const info = if (t.namedIndex()) |k| c.table.typeAt(k).* else null;
         const fields = if (info != null and info.?.variants == null and !info.?.param) info.?.fields else &.{};
         if (fields.len == 0) {
             // A value that holds no pair: one name for it, and no test of an error.

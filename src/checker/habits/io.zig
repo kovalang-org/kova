@@ -584,7 +584,7 @@ fn hasTuple(args: []const *ast.Expr) bool {
 fn standardStreamOn(c: *Checker, m: habits.Method) habits.Error!bool {
     if (!m.on_type) return false;
     const stream = StandardStream.of(m.name.text) orelse return false;
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (!info.src.in_std or !(std.mem.eql(u8, info.name, "fs::FileReader") or std.mem.eql(u8, info.name, "fs::FileWriter"))) return false;
     const a = try c.argsAlone(m.args);
     try c.reportFix(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`: {s}", .{ try c.named(info), m.name.text, stream.why }), try streamFix(c, m.e, stream, a.texts));
@@ -773,14 +773,14 @@ fn exitHabit(c: *Checker, at: u32, what: []const u8, args: []const *ast.Expr) !v
 /// Whether `t` is the type of `std` named `name`, as `std::Duration`.
 pub fn isStdType(c: *Checker, t: Type, name: []const u8) bool {
     const s = t.namedIndex() orelse return false;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     return info.src.in_std and std.mem.eql(u8, info.name, name);
 }
 
 /// Whether `t` is `std`'s seeded generator.
 pub fn isGenerator(c: *Checker, t: Type) bool {
     const s = t.namedIndex() orelse return false;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     return info.src.in_std and std.mem.eql(u8, info.name, generator);
 }
 
@@ -987,7 +987,7 @@ fn fileHelper(c: *Checker, at: u32, message: []const u8, pair: []const u8, value
 fn closeHabit(c: *Checker, at: u32, what: []const u8, x: ?[]const u8, t: Type) !void {
     const name = x orelse "the file";
     const named = if (x != null) try c.print("`{s}`", .{name}) else name;
-    const writer = if (t.namedIndex()) |k| isOneOf(c.table.types()[k].name, &.{ "fs::FileWriter", "fs::RandomAccessFile" }) and c.table.types()[k].src.in_std else false;
+    const writer = if (t.namedIndex()) |k| isOneOf(c.table.typeAt(k).name, &.{ "fs::FileWriter", "fs::RandomAccessFile" }) and c.table.typeAt(k).src.in_std else false;
     const sync = if (writer) try c.print("; to learn that the data reached the disk, call `try {s}.sync(io)` first", .{name}) else "";
     try c.report(at, "close", try c.print("there is no `{s}`: a file closes when its owner goes out of scope, as memory is freed, and closing can't fail", .{what}), try c.print("remove the call, and let {s} go out of scope{s}", .{ named, sync }));
 }
@@ -995,7 +995,7 @@ fn closeHabit(c: *Checker, at: u32, what: []const u8, x: ?[]const u8, t: Type) !
 /// Habits of stream positions, exact reads, and resizing or inspecting an open file.
 fn positionalMethodHabit(c: *Checker, m: habits.Method) habits.Error!bool {
     if (m.on_type) return false;
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (!info.src.in_std) return false;
     const random = std.mem.eql(u8, info.name, "fs::RandomAccessFile");
     const reader = std.mem.eql(u8, info.name, "fs::FileReader");
@@ -1058,7 +1058,7 @@ fn fileMethodHabit(c: *Checker, m: habits.Method) habits.Error!bool {
     const s = m.s;
     const object = m.object;
     const name = m.name.text;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (!info.src.in_std) return false;
     const reader = std.mem.eql(u8, info.name, "fs::FileReader");
     if (!reader and !std.mem.eql(u8, info.name, "fs::FileWriter")) return false;
@@ -1099,8 +1099,8 @@ pub fn usedUpOf(c: *Checker, t: Type) ?*const UsedUp {
     var inner = t;
     while (narrowed(inner)) |x| inner = x;
     const s = inner.namedIndex() orelse return null;
-    const info = c.table.types()[s];
-    return c.table.types()[info.generic orelse s].used_up;
+    const info = c.table.typeAt(s).*;
+    return c.table.typeAt(info.generic orelse s).used_up;
 }
 
 /// Marks each local that may hold a buffered writer and that `t` shows holds its null
@@ -1222,7 +1222,7 @@ fn markedStream(c: *Checker, t: Type) ?Type {
     var inner = t;
     while (narrowed(inner)) |x| inner = x;
     const s = inner.namedIndex() orelse return null;
-    const args = c.table.types()[s].args;
+    const args = c.table.typeAt(s).args;
     if (args.len == 0 or usedUpOf(c, args[0]) == null) return null;
     return args[0];
 }
@@ -1233,7 +1233,7 @@ fn markedStream(c: *Checker, t: Type) ?Type {
 fn valueName(c: *Checker, t: Type) ![]const u8 {
     var inner = t;
     while (narrowed(inner)) |x| inner = x;
-    return c.freshNamed(try ast.toSnakeCase(c.arena, lastName(c.table.types()[inner.namedIndex().?].name)));
+    return c.freshNamed(try ast.toSnakeCase(c.arena, lastName(c.table.typeAt(inner.namedIndex().?).name)));
 }
 
 /// Reports `e`, `try` of a call on a line of its own, whose value, of type `t`, is of a type
@@ -1362,10 +1362,10 @@ fn streamMethodHabit(c: *Checker, m: habits.Method) habits.Error!bool {
     const s = m.s;
     const object = m.object;
     const name = m.name.text;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (!info.src.in_std) return false;
     const x = c.source(object);
-    const of = c.table.types()[info.generic orelse s].name;
+    const of = c.table.typeAt(info.generic orelse s).name;
     if (std.mem.eql(u8, of, "std::BufferedWriter") and isOneOf(name, &.{ "stream", "inner", "into_inner", "get_ref", "get_mut" })) {
         try c.report(at, "unknown-function", try c.print("`{s}` has no function `{s}`: the stream can't be reached while the writer may hold bytes for it, so that a `sync` of it can't come before they are written", .{ try c.named(info), name }), try c.print("end the writer first, which writes what it holds and gives the stream back: `let stream = try {s}.finish(io)`, then `try stream.sync(io)`", .{x}));
     } else if (std.mem.eql(u8, of, "std::BufferedWriter") and FileHabit.of(name) == .close) {
@@ -1517,7 +1517,7 @@ pub fn fixedBy(c: *Checker) ?[]const u8 {
 /// no fix of this package's code edits. `by` is spelled as the body's function's own module
 /// writes it (see `Signature.fixed_by`).
 fn theirs(c: *Checker, by: []const u8) bool {
-    for (c.table.types()) |info| if (info.iface != null and std.mem.eql(u8, spelledIn(c.sig.?.src, info.src, info.name), by)) {
+    for (c.table.allTypes()) |info| if (info.iface != null and std.mem.eql(u8, spelledIn(c.sig.?.src, info.src, info.name), by)) {
         return info.src.in_std or if (info.src.package) |p| p.dep else false;
     };
     // One the table doesn't hold, as `std::Cleanup`, the compiler gives.
@@ -1826,7 +1826,7 @@ const Chain = struct {
             // Counter)`, is called as it is declared: its fix comes first, and writes each
             // call on the value.
             if (sig.on_value and decl.value == null) up.unsure = true;
-            if (sig.on_value) for (c.table.sigs) |*other| {
+            if (sig.on_value) for (c.table.allSigs()) |*other| {
                 if (other != sig and other.on_value and std.mem.eql(u8, other.short, sig.short)) up.unsure = true;
             };
             const calls = try callsOf(c.arena, c.table.units, .{ .name = sig.short, .owner = decl.owner, .on_value = sig.on_value, .public = sig.public, .arity = sig.params.len - @intFromBool(sig.on_value), .src = sig.src });
@@ -1896,7 +1896,7 @@ const Chain = struct {
 
     /// The signature of `f`, of the file `src`.
     fn sigOf(up: *const Chain, src: *const diag.Source, f: *const ast.Fn) ?*const Signature {
-        for (up.c.table.sigs) |*s| if (s.src == src and s.name_start == f.name.start) return s;
+        for (up.c.table.allSigs()) |*s| if (s.src == src and s.name_start == f.name.start) return s;
         return null;
     }
 

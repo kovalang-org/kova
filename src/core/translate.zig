@@ -1,4 +1,5 @@
 //! Translate checked computations once. Boundary operations consume only typed values.
+const declAt = @import("../checked.zig").declAt;
 const Task = @import("task_record.zig");
 const std = @import("std");
 const C = @import("../checked.zig");
@@ -23,7 +24,7 @@ fn requiredFacts(facts: ?*const F.Body) *const F.Body {
 
 pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entry: plan.Entry) !G.Graph {
     if (try @import("handoff.zig").body(a, p, entry)) |g| return g;
-    if (entry.intrinsic) |recipe| return Intrinsic.body(a, p.module.types, entry.shape.?, entry.result, recipe, p.sanitizer);
+    if (entry.intrinsic) |recipe| return Intrinsic.body(a, p.module.typeDecls(), entry.shape.?, entry.result, recipe, p.sanitizer);
     if (entry.os) |recipe| {
         const channel = @import("channel.zig");
         if (channel.binding(recipe)) |primitive| return channel.body(a, recipe, primitive);
@@ -88,13 +89,13 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
         var g = try G.Graph.init(a, entry.shape.?);
         const operands: G.Pair = .{ @fromBackingInt(1), @fromBackingInt(2) };
         const predicate: G.Check = if (op == .div) .{ .nonzero = operands[1] } else .{ .fits = .{ .op = op, .operands = operands } };
-        const value = try V.optionalLane(&g, p.module.types, entry.result, .{ .check = predicate }, .{ .arithmetic = .{ .op = op, .operands = operands } });
-        try V.install(&g, p.module.types, entry.result, @fromBackingInt(0), .{ .type = entry.result, .repr = .{ .object = value } });
+        const value = try V.optionalLane(&g, p.module.typeDecls(), entry.result, .{ .check = predicate }, .{ .arithmetic = .{ .op = op, .operands = operands } });
+        try V.install(&g, p.module.typeDecls(), entry.result, @fromBackingInt(0), .{ .type = entry.result, .repr = .{ .object = value } });
         g.end(.{ .ret = null });
         return g;
     }
     if (entry.heap_check) |recipe| return recipe.body(a, entry.shape.?, p.sanitizer);
-    const f = p.module.functions[entry.function];
+    const f = p.module.functionAt(entry.function).*;
     const facts = requiredFacts(f.body.facts);
     var t = try Translate.init(a, rows, p, entry.function, facts, entry.shape.?, null);
     errdefer rows.recycle(&t.g);
@@ -103,7 +104,7 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
     try t.parameters(if (entry.result_home) 1 else 0, null);
     if (f.reader_read != null) {
         const buf = facts.binding(facts.formal(1)).type;
-        t.reader_buffer = try D.layout(p.module.types, buf).?.project(&t.g, @fromBackingInt(2));
+        t.reader_buffer = try D.layout(p.module.typeDecls(), buf).?.project(&t.g, @fromBackingInt(2));
     }
     if (entry.yielded) |item| {
         const code: G.Value = @fromBackingInt(@intCast(entry.shape.?.params.len - 2));
@@ -189,7 +190,7 @@ const PassContext = struct {
 pub fn outline(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, pass: plan.Pass) !G.Graph {
     // A pass in a scoped closure reads the closure's facts and returns from it.
     const lexical = if (pass.lexical) |c| p.closures.items[@backingInt(c)] else null;
-    const facts = if (lexical) |c| c.binding.lexical.anon.body.facts orelse @panic("internal compiler error: admitted core closure has no facts") else requiredFacts(p.module.functions[pass.function].body.facts);
+    const facts = if (lexical) |c| c.binding.lexical.anon.body.facts orelse @panic("internal compiler error: admitted core closure has no facts") else requiredFacts(p.module.functionAt(pass.function).body.facts);
     var t = try Translate.init(a, rows, p, pass.function, facts, pass.shape, pass.facts);
     errdefer rows.recycle(&t.g);
     t.lexical_entry = pass.lexical;
@@ -217,7 +218,7 @@ pub fn outline(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, p
         const i = @backingInt(item);
         if (!std.meta.eql(t.stored[i], item_type)) {
             t.stored[i] = item_type;
-            t.cells[i] = try V.reserveTyped(&t.g, V.layout(t.p.module.types, item_type).?, item_type);
+            t.cells[i] = try V.reserveTyped(&t.g, V.layout(t.p.module.typeDecls(), item_type).?, item_type);
             t.g.sourceCell(t.cells[i]);
         }
     }
@@ -251,7 +252,7 @@ pub fn outline(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, p
     } else if (t.cursor.body.temporaryHome(pass.facts.call) != null) {
         // An unnamed owning item is the call's temporary for this pass; the
         // facts drop it at install.
-        const layout = V.layout(p.module.types, item_type).?;
+        const layout = V.layout(p.module.typeDecls(), item_type).?;
         const home = try V.reserve(&t.g, layout);
         const incoming: G.Value = @fromBackingInt(1);
         if (layout.isHome()) try V.copyBytes(&t.g, home, incoming, layout.bytes()) else try t.write(home, incoming);
@@ -312,7 +313,7 @@ pub fn closure(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, e
             .named => |adapter| blk: {
                 const callee = p.index.get(adapter.function).?;
                 const shape = p.entries.items[@backingInt(callee)].shape.?;
-                const types = p.module.types;
+                const types = p.module.typeDecls();
                 const args = try a.alloc(G.Value, shape.params.len);
                 if (proto.result_home) args[0] = @fromBackingInt(0);
                 var from = context + @intFromBool(scoped);
@@ -377,7 +378,7 @@ pub fn closure(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, e
         const binding = @backingInt(capture.role.lexical);
         // An addressed capture stores its backing directly in the context
         // field. Other captures name a typed snapshot or a forwarded cell.
-        const layout = V.layout(p.module.types, t.stored[binding]).?;
+        const layout = V.layout(p.module.typeDecls(), t.stored[binding]).?;
         t.cells[binding] = if (layout == .address) field else try t.read(.ptr, field);
     }
     try t.stmts(anon.body.stmts);
@@ -473,7 +474,7 @@ const Translate = struct {
         t.bounds = p.release and p.sanitizer == .none;
         t.g.compact_copies = !p.release;
         t.g.snapshot_copies = p.optimise.passes.contains(.@"forward-snapshots");
-        t.g.layout_types = p.module.types;
+        t.g.layout_types = p.module.typeDecls();
         @memset(t.temporaries, null);
         @memset(t.located, null);
         @memset(t.flags, null);
@@ -490,13 +491,13 @@ const Translate = struct {
                 // A selection that owns nothing is no storage root, so the facts
                 // give it no storage row: its cell is lowering's own, holding
                 // the selected address, and lives for the body.
-                try V.reserveTyped(&t.g, V.layout(p.module.types, t.stored[i]).?, t.stored[i]);
+                try V.reserveTyped(&t.g, V.layout(p.module.typeDecls(), t.stored[i]).?, t.stored[i]);
         }
         for (t.homes, 0..) |*home, i| {
             home.* = null;
             const owner = facts.ownerHome(@fromBackingInt(@intCast(i))) orelse continue;
-            const owned = V.layout(p.module.types, owner.type).?;
-            if (std.meta.eql(owned, V.layout(p.module.types, t.stored[i]).?)) continue;
+            const owned = V.layout(p.module.typeDecls(), owner.type).?;
+            if (std.meta.eql(owned, V.layout(p.module.typeDecls(), t.stored[i]).?)) continue;
             home.* = try V.reserveTyped(&t.g, owned, owner.type);
             t.g.sourceCell(home.*.?);
         }
@@ -544,7 +545,7 @@ const Translate = struct {
 
     fn parameters(t: *Translate, first: usize, offered: ?[]const F.ValueTypeId) !void {
         const facts = t.cursor.body;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         var n = first;
         for (0..facts.template.signature.formals.len) |i| {
             const binding = facts.formal(@intCast(i));
@@ -607,7 +608,7 @@ const Translate = struct {
 
     fn installInput(t: *Translate, binding: F.BindingId, ty: F.ValueTypeId, incoming: G.Value) !void {
         const cell = t.cells[@backingInt(binding)];
-        const layout = V.layout(t.p.module.types, ty).?;
+        const layout = V.layout(t.p.module.typeDecls(), ty).?;
         if (layout.isHome()) try V.copyBytes(&t.g, cell, incoming, layout.bytes()) else try t.write(cell, incoming);
     }
 
@@ -639,7 +640,7 @@ const Translate = struct {
     fn declarationTrace(t: *const Translate) !G.Trace {
         const p = t.p;
         if (!p.trace) return .none;
-        const f = p.module.functions[t.function];
+        const f = p.module.functionAt(t.function).*;
         const test_root = p.tests and std.mem.indexOfScalar(u32, p.roots, t.function) != null;
         if (test_root) return .{ .linked = try std.fmt.allocPrintSentinel(t.g.a, "test \"{s}\"", .{f.name}, 0) };
         return .{ .linked = if (f.in_std and !f.own_lines) null else try p.traceName(f) };
@@ -680,7 +681,7 @@ const Translate = struct {
     };
 
     fn errorTraceSite(t: *Translate, where: ?C.Loc, label: ErrorSite) Error!G.Value {
-        const f = t.p.module.functions[t.function];
+        const f = t.p.module.functionAt(t.function).*;
         const loc = where orelse f.loc orelse C.Loc{ .file = f.file, .line = 1, .col = 1 };
         const name = if (t.lexical_entry != null) "anonymous function" else try t.p.traceName(f);
         // Each site is one line even if a standalone path or test name
@@ -756,10 +757,10 @@ const Translate = struct {
     /// A call's hidden result home, bounded where the facts hold the result
     /// as a pending owner to the end of its full expression.
     fn resultHome(t: *Translate, id: F.OccId, ty: F.ValueTypeId) Error!V.Home {
-        if (!t.bounds or !expressionOwner(t.cursor.body, id)) return V.freshHome(&t.g, t.p.module.types, ty, .binding);
+        if (!t.bounds or !expressionOwner(t.cursor.body, id)) return V.freshHome(&t.g, t.p.module.typeDecls(), ty, .binding);
         const first = t.g.slots.items.len;
         t.g.bounding = true;
-        const home = try V.freshHome(&t.g, t.p.module.types, ty, .binding);
+        const home = try V.freshHome(&t.g, t.p.module.typeDecls(), ty, .binding);
         try t.bound(id, first);
         return home;
     }
@@ -803,7 +804,7 @@ const Translate = struct {
         const key = t.cursor.body.key;
         std.debug.panic("internal compiler error: core action audit in {s} '{s}' (function {d}, body {x}, outline scope {?d}): {s}; point {s}[{d}], occurrence site {d}, action {?d}", .{
             if (t.in_pass != null) "continuation" else if (key.lexical != null) "closure" else "body",
-            t.p.module.functions[t.function].name,
+            t.p.module.functionAt(t.function).name,
             t.function,
             key.hash(),
             if (t.in_pass) |pass| @backingInt(pass.scope) else null,
@@ -825,7 +826,7 @@ const Translate = struct {
             return;
         };
         var it = rows;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         var emitted = false;
         while (it.next(types)) |row| {
             if (audit.enabled and t.g.current == null) t.actionError(point, "action has no live block", row[0].position);
@@ -855,7 +856,7 @@ const Translate = struct {
     }
 
     pub fn declaredTypes(t: *const Translate) V.Types {
-        return t.p.module.types;
+        return t.p.module.typeDecls();
     }
 
     pub fn actionEffect(t: *const Translate, a: F.Action) audit.Effect {
@@ -938,7 +939,7 @@ const Translate = struct {
 
     fn dropRemainder(t: *Translate, point: F.Point, a: F.Action) Error!void {
         const ty = V.remainderType(t.cursor.body, a).?;
-        if (!ty.needsDrop(t.p.module.types)) return;
+        if (!ty.needsDrop(t.p.module.typeDecls())) return;
         var done: ?G.Block = null;
         const addr = switch (a.target) {
             .binding => |id| blk: {
@@ -1007,7 +1008,7 @@ const Translate = struct {
 
     fn dropAction(t: *Translate, point: F.Point, a: F.Action) Error!void {
         const table = t.cursor.body;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const flag = if (a.guard == .live) switch (a.target) {
             .binding => |id| t.flags[@backingInt(id)].?,
             .temporary => null,
@@ -1074,17 +1075,17 @@ const Translate = struct {
 
     /// A wide record that owns nothing is built where it is kept.
     fn recordHome(t: *const Translate, ty: F.ValueTypeId) bool {
-        return t.p.optimise.record_result_home and V.wideRecord(t.p.module.types, ty);
+        return t.p.optimise.record_result_home and V.wideRecord(t.p.module.typeDecls(), ty);
     }
 
     fn canAdoptCallResult(t: *const Translate, ty: F.ValueTypeId) bool {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         return (t.p.optimise.owner_result_home and V.wideOwnedRecord(types, ty)) or
             (t.p.optimise.optional_result_home and V.wideRecordOptional(types, ty)) or t.recordHome(ty);
     }
 
     fn canChooseCell(t: *const Translate, place: F.PlaceId, ty: F.ValueTypeId) bool {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const facts = t.cursor.body;
         if (!V.plainObject(types, ty) and !t.canAdoptCallResult(ty)) return false;
         const storage_ = facts.storageAt(place) orelse return false;
@@ -1094,7 +1095,7 @@ const Translate = struct {
     }
 
     fn reserveCell(t: *Translate, ty: F.ValueTypeId) !G.Value {
-        const cell = try V.reserveTyped(&t.g, V.layout(t.p.module.types, ty).?, ty);
+        const cell = try V.reserveTyped(&t.g, V.layout(t.p.module.typeDecls(), ty).?, ty);
         t.g.sourceCell(cell);
         return cell;
     }
@@ -1124,7 +1125,7 @@ const Translate = struct {
                 return;
             }
             if (table.temporaryHome(row.input) == null) {
-                if (V.bindingHome(t.p.module.types, t.stored[i], input)) |home| {
+                if (V.bindingHome(t.p.module.typeDecls(), t.stored[i], input)) |home| {
                     // Its physical lifetime already started before the
                     // initializer wrote it; scope exit ends the same slot.
                     t.cells[i] = home;
@@ -1144,13 +1145,13 @@ const Translate = struct {
     /// The place a binding's reads denote: its cell, or what an addressed cell points to.
     fn selected(t: *Translate, i: usize) Error!G.Value {
         const cell = t.cells[i];
-        return if (V.layout(t.p.module.types, t.stored[i]).? == .address) try t.read(.ptr, cell) else cell;
+        return if (V.layout(t.p.module.typeDecls(), t.stored[i]).? == .address) try t.read(.ptr, cell) else cell;
     }
 
     /// A definition of a binding: install in its owner home and select that place,
     /// or select the adapted operand with no install.
     fn define(t: *Translate, i: usize, row: F.Boundary, v: V.Value) Error!void {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const sel = row.select orelse return V.install(&t.g, types, t.stored[i], t.cells[i], v);
         switch (sel) {
             .operand => try V.install(&t.g, types, t.stored[i], t.cells[i], v),
@@ -1169,7 +1170,7 @@ const Translate = struct {
 
     fn resolvePlace(t: *Translate, place: F.PlaceId, indices: ?*Indices) Error!Location {
         const table = t.cursor.body;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         return switch (table.place(place)) {
             .binding => |b| .{ .cell = t.homes[@backingInt(b)] orelse try t.selected(@backingInt(b)) },
             .selection => |b| .{ .cell = try t.selected(@backingInt(b)) },
@@ -1225,7 +1226,7 @@ const Translate = struct {
 
     fn nullableHeld(t: *const Translate, place: F.PlaceId) bool {
         const held = t.heldType(place) orelse return false;
-        return V.layout(t.p.module.types, held).? == .nullable_address;
+        return V.layout(t.p.module.typeDecls(), held).? == .nullable_address;
     }
 
     /// The type `resolvePlace`'s cell holds where it can differ from the
@@ -1233,7 +1234,7 @@ const Translate = struct {
     /// temporary's, and their payloads, as a `??V` view holds its `?V` view.
     /// Null where the cell holds the declared type, whose optionals are tagged.
     fn heldType(t: *const Translate, place: F.PlaceId) ?F.ValueTypeId {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         return switch (t.cursor.body.place(place)) {
             .binding => |b| if (t.homes[@backingInt(b)] != null) null else t.selectedType(@backingInt(b)),
             .selection => |b| t.selectedType(@backingInt(b)),
@@ -1247,7 +1248,7 @@ const Translate = struct {
 
     fn selectedType(t: *const Translate, i: usize) F.ValueTypeId {
         const stored = t.stored[i];
-        const layout = V.layout(t.p.module.types, stored).?;
+        const layout = V.layout(t.p.module.typeDecls(), stored).?;
         return if (layout == .address) layout.address else stored;
     }
 
@@ -1277,7 +1278,7 @@ const Translate = struct {
     }
 
     fn fieldLocation(t: *Translate, base: G.Value, ty: F.ValueTypeId, index: u32, arm: ?u32) Error!Location {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const member = if (arm) |a| V.variantField(types, ty, a, index) else V.field(types, ty, index);
         var location = try t.memberLocation(base, member, index, arm);
         if (arm == null and !t.g.compact_copies) location.field = .{ .record = ty, .index = index };
@@ -1290,7 +1291,7 @@ const Translate = struct {
     }
 
     fn partLocation(t: *Translate, ty: F.ValueTypeId, base: G.Value, path: []const C.Part) Error!Location {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         var source = ty.source;
         var addr = base;
         var location: Location = .{ .cell = base };
@@ -1308,16 +1309,16 @@ const Translate = struct {
     }
 
     fn returnedPlace(t: *Translate, binding: u32, value: V.Value) Error!void {
-        const layout = V.layout(t.p.module.types, value.type).?;
+        const layout = V.layout(t.p.module.typeDecls(), value.type).?;
         std.debug.assert(layout == .address);
         t.stored[binding] = value.type;
         t.cells[binding] = try V.reserve(&t.g, layout);
-        try V.install(&t.g, t.p.module.types, value.type, t.cells[binding], value);
+        try V.install(&t.g, t.p.module.typeDecls(), value.type, t.cells[binding], value);
     }
 
     fn localValue(t: *Translate, fact: F.Value, binding: F.BindingId) !V.Value {
         const i = @backingInt(binding);
-        return V.readBinding(&t.g, t.p.module.types, fact, t.stored[i], t.cells[i]);
+        return V.readBinding(&t.g, t.p.module.typeDecls(), fact, t.stored[i], t.cells[i]);
     }
 
     fn taskRuntime(t: *Translate, op: G.Runtime, args: []const G.Value) Error!?G.Value {
@@ -1334,7 +1335,7 @@ const Translate = struct {
         const hold = try t.storage(32, 8); // kova_native_hold
         const state = try t.read(.ptr, try V.field(types, mutex.type, input.state).address(&t.g, V.address(mutex)));
         const item = try t.read(.ptr, try V.field(types, mutex.type, input.value).address(&t.g, V.address(mutex)));
-        const kind = types[mutex.type.source.namedIndex().?].drop_storage;
+        const kind = declAt(types, mutex.type.source.namedIndex().?).drop_storage;
         const mode = try t.g.emit(V.scalar(.u32).?, .{ .iconst = switch (kind) {
             .mutex => 0,
             .rwmutex => if (input.read_only) 1 else 2,
@@ -1594,7 +1595,7 @@ const Translate = struct {
         if (!t.p.trace) return t.g.emit(.ptr, .pnull);
         const zeros: [16]u8 = @splat(0);
         return t.g.emit(.ptr, .{ .static_addr = .{ .bytes = try t.g.a.dupe(u8, &zeros), .alignment = 8, .texts = try t.g.a.dupe(G.Static.Text, &.{
-            .{ .offset = 0, .bytes = try t.p.traceName(t.p.module.functions[worker]) },
+            .{ .offset = 0, .bytes = try t.p.traceName(t.p.module.functionAt(worker).*) },
             .{ .offset = 8, .bytes = try std.fmt.allocPrint(t.g.a, "{s}:{d}:{d}", .{ loc.file, loc.line, loc.col }) },
         }) } });
     }
@@ -1663,7 +1664,7 @@ const Translate = struct {
                 const value = try t.expr(x.value);
                 if (t.g.current == null) return;
                 try t.accessLine(x.ptr.location());
-                try V.install(&t.g, t.p.module.types, V.pointee(t.p.module.types, pointer.type).?, pointer.repr.lane, value);
+                try V.install(&t.g, t.p.module.typeDecls(), V.pointee(t.p.module.typeDecls(), pointer.type).?, pointer.repr.lane, value);
                 try t.actions(id, .install);
             },
             .@"break" => {
@@ -1694,7 +1695,7 @@ const Translate = struct {
 
     fn assign(t: *Translate, id: F.OccId, x: C.Assign) Error!void {
         const table = t.cursor.body;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const dest = t.cursor.boundary(id, 0);
         const rhs = if (x.rhsFirst()) try t.expr(x.value) else null;
         const dest_id = t.cursor.take(.destination);
@@ -1760,8 +1761,8 @@ const Translate = struct {
     fn compoundCall(t: *Translate, function: u32, inputs: [2]V.Value, at: G.Site) !V.Value {
         const callee = t.p.index.get(function).?;
         const spec = t.p.entries.items[@backingInt(callee)];
-        const facts = requiredFacts(t.p.module.functions[function].body.facts);
-        const types = t.p.module.types;
+        const facts = requiredFacts(t.p.module.functionAt(function).body.facts);
+        const types = t.p.module.typeDecls();
         const args = try t.g.a.alloc(G.Value, spec.shape.?.params.len);
         const home = if (spec.result_home) try V.freshHome(&t.g, types, spec.result, .binding) else null;
         if (home) |reserved| args[0] = reserved.address;
@@ -1928,11 +1929,11 @@ const Translate = struct {
         const dest = t.closure_result orelse t.entry().result;
         if (v.repr == .backing) t.g.expose(v.repr.backing);
         if (t.output) |home| {
-            try V.install(&t.g, t.p.module.types, dest, home, v);
+            try V.install(&t.g, t.p.module.typeDecls(), dest, home, v);
             return null;
         }
         if (t.in_pass != null or t.producer != null) return null;
-        return V.transfer(&t.g, t.p.module.types, dest, v);
+        return V.transfer(&t.g, t.p.module.typeDecls(), dest, v);
     }
 
     fn finishReturn(t: *Translate, dest: F.ValueTypeId, lane: ?G.Value) !void {
@@ -1945,7 +1946,7 @@ const Translate = struct {
     }
 
     fn checkReaderResult(t: *Translate, dest: F.ValueTypeId, home: G.Value, buf: D.Run) !void {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const ok = F.layout(types, dest).result.ok;
         const payload = F.layout(types, ok).optional.payload;
         const done = try t.g.block();
@@ -1968,7 +1969,7 @@ const Translate = struct {
     }
 
     fn readerRequires(t: *Translate, condition: G.Value, message: []const u8) !void {
-        const reader = t.p.module.functions[t.function].reader_read.?;
+        const reader = t.p.module.functionAt(t.function).reader_read.?;
         const pass = try t.g.block();
         const fail = try t.g.block();
         t.g.end(.{ .branch = .{ .cond = condition, .yes = pass, .no = fail } });
@@ -1983,12 +1984,12 @@ const Translate = struct {
         const arg = if (t.recordHome(producer.item)) arg: {
             // A wide record is built in the item's home, which no pass writes.
             t.checkOutputOperand(id);
-            const types = t.p.module.types;
+            const types = t.p.module.typeDecls();
             const home = try V.reserveTyped(&t.g, V.layout(types, producer.item).?, producer.item);
             const v = try t.exprWithOutput(y.value, producer.item, null, null, &.{ .arm = .{ .home = home, .forward = null, .type = producer.item } });
             if (v.repr != .object or v.repr.object.address != home) try V.install(&t.g, types, producer.item, home, v);
             break :arg home;
-        } else (try V.transfer(&t.g, t.p.module.types, producer.item, try t.outputOperand(id, producer.item, y.value))).?;
+        } else (try V.transfer(&t.g, t.p.module.typeDecls(), producer.item, try t.outputOperand(id, producer.item, y.value))).?;
         const args = try t.g.a.dupe(G.Value, &.{ producer.context, arg });
         const shape: G.Shape = .{ .params = try t.g.a.dupe(G.Ty, &.{ .ptr, t.g.ty(arg) }), .result = G.status };
         try t.actions(id, .yielded);
@@ -2030,7 +2031,7 @@ const Translate = struct {
             n += try t.callOperand(callee, call_id, @intCast(i), arg, args[n..], false);
         }
         t.cursor.finish(call_id);
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const logical_result = t.closure_result orelse t.entry().result;
         const result_layout = V.layout(types, logical_result).?;
         // Nested continuations share the final destination. It is separate
@@ -2141,7 +2142,7 @@ const Translate = struct {
             const i = table.cleanupIndex(point) orelse t.actionError(point, "exit point is absent", null);
             const scope_point: F.Point = .{ .site = block, .role = .scope_end };
             const scope_actions = table.actionsAt(scope_point) orelse t.actionError(scope_point, "exit point is absent", null);
-            if (!audit.sameActions(t.p.module.types, scope_actions, table.actionsOf(table.template.points[i]))) {
+            if (!audit.sameActions(t.p.module.typeDecls(), scope_actions, table.actionsOf(table.template.points[i]))) {
                 t.actionError(point, "backedge actions differ from the pass's scope end", null);
             }
             if (table.cleanupIndex(scope_point)) |j| {
@@ -2257,7 +2258,7 @@ const Translate = struct {
     }
 
     fn each(t: *Translate, id: F.OccId, x: C.Each) Error!void {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         // An inline array's items are read where they lie, not in a copy.
         const list: F.OccId = @fromBackingInt(t.cursor.next);
         const inline_items = D.layout(types, t.cursor.value(list).type).?.backing == .inline_array;
@@ -2348,7 +2349,7 @@ const Translate = struct {
     }
 
     fn checkedItem(t: *Translate, base: G.Value, object: F.ValueTypeId, index: G.Value, loc: C.Loc) Error!G.Value {
-        const l = D.layout(t.p.module.types, object) orelse @panic("internal compiler error: core item has no run layout");
+        const l = D.layout(t.p.module.typeDecls(), object) orelse @panic("internal compiler error: core item has no run layout");
         const stride_ = l.stride orelse @panic("internal compiler error: core item has no stride");
         const count = try l.count(&t.g, base);
         const check = try t.g.guard(.{ .index = .{ index, count } }, site(loc));
@@ -2373,8 +2374,8 @@ const Translate = struct {
     }
 
     fn stride(t: *Translate, pointer: F.ValueTypeId) !G.Value {
-        const item = V.pointee(t.p.module.types, pointer).?;
-        return t.g.emit(G.word, .{ .iconst = V.layout(t.p.module.types, item).?.bytes().size });
+        const item = V.pointee(t.p.module.typeDecls(), pointer).?;
+        return t.g.emit(G.word, .{ .iconst = V.layout(t.p.module.typeDecls(), item).?.bytes().size });
     }
 
     fn copyRaw(t: *Translate, x: @FieldType(C.Stmt, "ptr_copy")) Error!void {
@@ -2426,7 +2427,7 @@ const Translate = struct {
         const dest = try t.operandLane(x.ptr);
         const count = try t.operandLane(x.count);
         const seed = try t.expr(x.seed);
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         // Only built-in bool and numbers have a scalar stride and require no clone.
         // A one-lane representation alone proves nothing about tags, niches or ownership.
         const lane = V.scalar(seed.type.source) orelse return t.g.emit(.bool_, .{ .iconst = 0 });
@@ -2466,7 +2467,7 @@ const Translate = struct {
         const effect = for (facts.template.run_effects) |effect| {
             if (effect.point.site == id and effect.effect == .take_prefix) break effect;
         } else return;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const run = D.layout(types, facts.binding(effect.run).type).?;
         const count = try run.count(&t.g, t.cells[@backingInt(effect.run)]);
         const index = try t.read(G.word, t.cells[@backingInt(effect.effect.take_prefix.index)]);
@@ -2496,7 +2497,7 @@ const Translate = struct {
         };
         // Bounds can change the destination descriptor: project the saved
         // place after evaluating both of them, without looking it up again.
-        const layout = D.layout(t.p.module.types, facts.type).?;
+        const layout = D.layout(t.p.module.typeDecls(), facts.type).?;
         if (layout.backing == .inline_array) t.g.expose(place);
         const target = try (try layout.project(&t.g, place)).checkedRange(&t.g, bounds, site(copy.loc));
         try target.copyFrom(&t.g, source, copy.fix, try t.siteValue(copy.at));
@@ -2507,7 +2508,7 @@ const Translate = struct {
         const effect = for (facts.template.run_effects) |effect| {
             if (effect.point.site == id and effect.effect == .adopt) break effect;
         } else unreachable;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const dest = effect.effect.adopt;
         const dest_type = facts.binding(dest).type;
         const list = V.list(types, dest_type).?;
@@ -2536,7 +2537,7 @@ const Translate = struct {
     /// Each item of an owning type is a clone of the one evaluated seed,
     /// which keeps its own cleanup; each clone is dropped on its own.
     fn fillArray(t: *Translate, home: G.Value, array: V.Array, element: F.ValueTypeId, seed: V.KeyInput, loc: C.Loc) Error!void {
-        const clone_site = if (element.needsDrop(t.p.module.types) and array.count != 0) try t.siteValue(loc) else null;
+        const clone_site = if (element.needsDrop(t.p.module.typeDecls()) and array.count != 0) try t.siteValue(loc) else null;
         if (array.count <= 8) {
             for (0..array.count) |i| try t.fillItem(try V.itemAddress(&t.g, home, i * array.item.size), element, seed, clone_site, loc);
             return;
@@ -2564,7 +2565,7 @@ const Translate = struct {
     }
 
     fn fillItem(t: *Translate, dest: G.Value, element: F.ValueTypeId, seed: V.KeyInput, clone_site: ?G.Value, loc: C.Loc) Error!void {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const at = clone_site orelse return V.install(&t.g, types, element, dest, seed.value);
         if (element.source.base() == .string) return t.fillString(dest, element, seed.value, at);
         const recipe = t.p.cloneOp(element.source);
@@ -2573,7 +2574,7 @@ const Translate = struct {
     }
 
     fn fillString(t: *Translate, dest: G.Value, element: F.ValueTypeId, seed: V.Value, at: G.Value) Error!void {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const shape = F.layout(types, element);
         if (shape == .string) {
             const args = try t.g.a.dupe(G.Value, &.{ dest, V.address(seed), at });
@@ -2627,7 +2628,7 @@ const Translate = struct {
     }
 
     fn snapshotRun(t: *Translate, value: V.Value, dest: F.ValueTypeId, place: F.PlaceId) Error!G.Value {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const shape = V.list(types, value.type).?;
         const home = V.address(value);
         const count = try t.read(G.word, try V.itemAddress(&t.g, home, shape.count.offset));
@@ -2648,7 +2649,7 @@ const Translate = struct {
 
     fn callOperand(t: *Translate, callee: G.Entry, id: F.OccId, ordinal: u32, arg: *const C.Expr, lanes: []G.Value, direct: bool) Error!usize {
         const spec = t.p.entries.items[@backingInt(callee)];
-        const f = t.p.module.functions[spec.function];
+        const f = t.p.module.functionAt(spec.function).*;
         const dest = plan.formalType(f, ordinal) orelse @panic("core: admitted call has no formal type");
         return t.callArgument(id, ordinal, arg, dest, lanes, direct);
     }
@@ -2658,8 +2659,8 @@ const Translate = struct {
     fn callArgument(t: *Translate, id: F.OccId, ordinal: u32, arg: *const C.Expr, dest: F.ValueTypeId, lanes: []G.Value, direct: bool) Error!usize {
         const table = t.cursor.body;
         const row = t.cursor.boundary(id, ordinal);
-        const copied = V.copiedArgumentType(t.p.module.types, row, dest);
-        const requested = if (copied != null) null else V.borrowedArgumentType(t.p.module.types, table, row, dest);
+        const copied = V.copiedArgumentType(t.p.module.typeDecls(), row, dest);
+        const requested = if (copied != null) null else V.borrowedArgumentType(t.p.module.typeDecls(), table, row, dest);
         const input = try t.exprTo(arg, requested);
         if (dest.mode == .callback) {
             lanes[0..2].* = if (input.repr == .callable) input.repr.callable else .{
@@ -2684,7 +2685,7 @@ const Translate = struct {
     /// borrows an aligned copy of `ty`'s pointee, filled at activation after
     /// every operand and written back when the call returns.
     fn writeBackCopy(t: *Translate, place: G.Value, ty: F.ValueTypeId) Error!G.Value {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const extent = V.layout(types, V.layout(types, ty).?.address).?.bytes();
         const copy = try t.storage(extent.size, extent.alignment);
         t.g.expose(copy);
@@ -2695,7 +2696,7 @@ const Translate = struct {
     /// A primitive read through a place, copied now into a home of its own
     /// (`V.copiedArgumentType`), which the view formal `dest` reads.
     fn copiedArgument(t: *Translate, stored: F.ValueTypeId, dest: F.ValueTypeId, value: V.Value) !G.Value {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         if (value.repr == .backing) t.g.expose(value.repr.backing);
         const home = (try V.transfer(&t.g, types, stored, value)).?;
         t.g.expose(home);
@@ -2705,7 +2706,7 @@ const Translate = struct {
 
     fn argument(t: *Translate, row: F.Boundary, dest: F.ValueTypeId, value: V.Value) !G.Value {
         if (row.items) |items| if (items == .snapshot) return t.snapshotRun(value, dest, items.snapshot);
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         if (V.interfacePair(types, dest)) {
             // Both forms transport a pointer to the pair. The writable view
             // grants access to the receiver, not permission to replace the pair.
@@ -2739,7 +2740,7 @@ const Translate = struct {
 
     fn acquireListBackings(t: *Translate, id: F.OccId, operands: usize) Error!void {
         const table = t.cursor.body;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         for (0..operands) |i| {
             const items = t.cursor.boundary(id, @intCast(i)).items orelse continue;
             if (items != .list) continue;
@@ -2781,7 +2782,7 @@ const Translate = struct {
         }
         const callee = t.p.index.get(c.func).?;
         const spec = t.p.entries.items[@backingInt(callee)];
-        const layout = V.layout(t.p.module.types, spec.result).?;
+        const layout = V.layout(t.p.module.typeDecls(), spec.result).?;
         const extra: usize = @intFromBool(spec.result_home);
         const args = try t.g.a.alloc(G.Value, spec.shape.?.params.len);
         const result_home: ?V.Home = if (output) |out| .{ .address = out } else if (spec.result_home) home: {
@@ -2798,7 +2799,7 @@ const Translate = struct {
         const mark = t.write_backs.items.len;
         if (c.reversed) {
             // Boundary rows follow evaluation order, but the ABI takes formal order.
-            const f = t.p.module.functions[spec.function];
+            const f = t.p.module.functionAt(spec.function).*;
             const first = try t.callArgument(id, 0, c.args[0], plan.formalType(f, 1).?, args[n..], true);
             n += first;
             n += try t.callArgument(id, 1, c.args[1], plan.formalType(f, 0).?, args[n..], true);
@@ -2888,7 +2889,7 @@ const Translate = struct {
     fn makeClosure(t: *Translate, index: u32) ![2]G.Value {
         const id = t.p.closure_index.get(.{ .function = t.function, .parent = t.lexical_entry, .index = index }).?;
         const spec = t.p.closures.items[@backingInt(id)].binding.lexical;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const context = if (spec.captures.len != 0) try t.storage(@intCast(spec.captures.len * 8), 8) else try t.g.emit(.ptr, .pnull);
         t.g.expose(context);
         for (spec.captures, 0..) |capture, i| {
@@ -2915,11 +2916,11 @@ const Translate = struct {
         // Allocate boxes and install the fields only after every operand has
         // succeeded. A failed try never has to unwind a half-built object.
         const inputs = try t.g.a.alloc(V.Value, fields.len);
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         // Plain data read through a place is copied at its turn; the last
         // operand has no later one to change it.
         const cause_field = if (cause != null) field: {
-            const decl = types[fact.type.source.namedIndex().?];
+            const decl = declAt(types, fact.type.source.namedIndex().?).*;
             const members = if (arm) |a| decl.variants.?[a].fields else decl.fields;
             for (members, 0..) |member, i| if (std.mem.eql(u8, member.name, "cause")) break :field i;
             break :field null;
@@ -2941,7 +2942,7 @@ const Translate = struct {
             const via = if (cause_field == i) cause else null;
             if (via) |target| target.wrapped = true;
             const field_home: ?ExprOutput = if (placing) field: {
-                const m = places.next(types, types[ty.source.namedIndex().?].fields[i]);
+                const m = places.next(types, declAt(types, ty.source.namedIndex().?).fields[i]);
                 const field_type: F.ValueTypeId = .{ .source = m.source };
                 if (!placedField(types, field_type, m.indirect)) break :field null;
                 break :field .{ .arm = .{ .home = try V.itemAddress(&t.g, early.?.address, m.offset), .forward = null, .type = field_type } };
@@ -2962,9 +2963,9 @@ const Translate = struct {
         const view_members = split and F.layout(types, fact.type) == .copy_view;
         // A release build writes a record's scalar fields widened over the
         // padding after them (`V.fieldStore`).
-        const widens = arm == null and !t.g.compact_copies and V.fieldWise(types[ty.source.namedIndex().?]);
+        const widens = arm == null and !t.g.compact_copies and V.fieldWise(declAt(types, ty.source.namedIndex().?).*);
         const fields_decl = if (split or arm != null or widens) members: {
-            const decl = types[ty.source.namedIndex().?];
+            const decl = declAt(types, ty.source.namedIndex().?).*;
             break :members if (arm) |a| decl.variants.?[a].fields else decl.fields;
         } else null;
         if (!split) try V.zeroBytes(&t.g, home.address, bytes);
@@ -3018,7 +3019,7 @@ const Translate = struct {
     /// where the arm is a record's own home.
     fn literalHome(t: *const Translate, ty: F.ValueTypeId, output: ?*const ExprOutput) ?G.Value {
         const home = ExprOutput.armHome(output) orelse return null;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         if (output.?.arm.type != null and t.p.optimise.passes.contains(.@"place-record") and
             V.layout(types, ty).?.bytes().size <= @import("opt/place_record.zig").max_bytes) return null;
         return if (F.layout(types, ty) == .object or t.recordHome(ty)) home else null;
@@ -3026,11 +3027,11 @@ const Translate = struct {
 
     /// Whether a literal of this record has a field `aggregate` builds in place.
     fn placesField(t: *const Translate, ty: F.ValueTypeId) bool {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         if (!t.p.optimise.record_result_home) return false;
         const shape = F.layout(types, ty);
         if (shape != .object and shape != .copy_view) return false;
-        const decl = types[ty.source.namedIndex().?];
+        const decl = declAt(types, ty.source.namedIndex().?).*;
         if (decl.variants != null) return false;
         for (decl.fields) |f| if (placedField(types, .{ .source = f.type }, f.indirect)) return true;
         return false;
@@ -3042,7 +3043,7 @@ const Translate = struct {
     }
 
     fn arrayLiteral(t: *Translate, ty: F.ValueTypeId, items: []const *C.Expr, borrowed: bool) Error!@FieldType(V.Value, "repr") {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const shape = V.layout(types, ty).?;
         const stored = if (shape == .address) V.layout(types, shape.address).? else shape;
         const home: V.Home = if (shape == .address) .{ .address = try V.reserveTyped(&t.g, stored, shape.address) } else try V.freshHome(&t.g, types, ty, .binding);
@@ -3059,7 +3060,7 @@ const Translate = struct {
     /// addresses read-only storage with the program's extent, never a frame.
     /// Its folded items are not evaluated again.
     fn constantArray(t: *Translate, ty: F.ValueTypeId, items: []const *C.Expr) Error!@FieldType(V.Value, "repr") {
-        const shape = V.layout(t.p.module.types, ty).?;
+        const shape = V.layout(t.p.module.typeDecls(), ty).?;
         const address = try t.g.emit(.ptr, .{ .static_addr = t.p.constant(ty, items) });
         return if (shape == .address) .{ .backing = address } else .{ .object = .{ .address = address } };
     }
@@ -3100,7 +3101,7 @@ const Translate = struct {
         const id = t.cursor.take(.expression);
         defer t.cursor.finish(id);
         var fact = t.cursor.value(id);
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const dest = if (requested) |ty| V.outputType(types, fact.type, ty) else null;
         if (dest) |ty| fact.type = ty;
         const layout = V.layout(types, fact.type);
@@ -3179,11 +3180,11 @@ const Translate = struct {
             .ptr_at => |ptr| blk: {
                 const pointer = try t.expr(ptr.ptr);
                 const idx = try t.operandLane(ptr.index);
-                const item = V.pointee(t.p.module.types, pointer.type).?;
-                const stride_bytes = V.layout(t.p.module.types, item).?.bytes().size;
+                const item = V.pointee(t.p.module.typeDecls(), pointer.type).?;
+                const stride_bytes = V.layout(t.p.module.typeDecls(), item).?.bytes().size;
                 const addr = try t.offsetItem(pointer.repr.lane, idx, stride_bytes);
                 t.located[@backingInt(id)] = addr;
-                break :blk (try V.readStored(&t.g, t.p.module.types, fact, item, addr)).repr;
+                break :blk (try V.readStored(&t.g, t.p.module.typeDecls(), fact, item, addr)).repr;
             },
             .ptr_read => |ptr| blk: {
                 const pointer = try t.expr(ptr);
@@ -3232,10 +3233,10 @@ const Translate = struct {
                 const ptr = try t.expr(r.ptr);
                 const count = try t.operandLane(r.count);
                 const at = if (r.loc.in_std) @as(G.Value, @fromBackingInt(@intCast(t.g.shape.params.len))) else try t.g.emit(.ptr, .{ .data_addr = try std.fmt.allocPrint(t.g.a, "{s}:{d}:{d}", .{ r.loc.file, r.loc.line, r.loc.col }) });
-                const item = V.layout(t.p.module.types, V.pointee(t.p.module.types, ptr.type).?).?.bytes();
+                const item = V.layout(t.p.module.typeDecls(), V.pointee(t.p.module.typeDecls(), ptr.type).?).?.bytes();
                 break :blk .{ .lane = try V.resize(&t.g, ptr.repr.lane, count, item, at) };
             },
-            .ptr_drops => |ty| .{ .lane = try t.g.emit(.bool_, .{ .iconst = @intFromBool((F.ValueTypeId{ .source = ty }).needsDrop(t.p.module.types)) }) },
+            .ptr_drops => |ty| .{ .lane = try t.g.emit(.bool_, .{ .iconst = @intFromBool((F.ValueTypeId{ .source = ty }).needsDrop(t.p.module.typeDecls())) }) },
             .ptr_try_fill_bytes => |op| .{ .lane = try t.tryFillBytes(op) },
             .clone => |c| blk: {
                 const source = try t.keyInput(c.operand);
@@ -3303,10 +3304,10 @@ const Translate = struct {
                 const index = try t.operandLane(xidx.at.index);
                 const addr = try t.checkedItem(V.address(object), object.type, index, xidx.at.loc);
                 t.located[@backingInt(id)] = addr;
-                const run = D.layout(t.p.module.types, object.type) orelse @panic("internal compiler error: core item has no run layout");
+                const run = D.layout(t.p.module.typeDecls(), object.type) orelse @panic("internal compiler error: core item has no run layout");
                 // With path leaves a checked item read is a whole snapshot too.
                 const item = if (t.p.optimise.passes.contains(.@"path-leaves")) &V.readBinding else &V.readStored;
-                break :blk (try item(&t.g, t.p.module.types, fact, run.item, addr)).repr;
+                break :blk (try item(&t.g, t.p.module.typeDecls(), fact, run.item, addr)).repr;
             },
             .c_zero => blk: {
                 const home = try V.freshHome(&t.g, types, fact.type, .binding);
@@ -3318,7 +3319,7 @@ const Translate = struct {
                     .entry => |adapter| try t.g.emit(.ptr, .{ .sym_addr = adapter }),
                     .symbol => |imp| try t.g.emit(.ptr, .{ .import_addr = imp }),
                 };
-                break :blk try V.fromCPointer(&t.g, t.p.module.types, fact.type, address);
+                break :blk try V.fromCPointer(&t.g, t.p.module.typeDecls(), fact.type, address);
             },
             .c_call => |c| blk: {
                 const callee = t.p.import_keys.get(c.name).?;
@@ -3359,7 +3360,7 @@ const Translate = struct {
             .struct_lit => |record| try t.aggregate(fact, null, record.fields, x.origin, cause, t.literalHome(fact.type, output)),
             .field => |f| blk: {
                 const object = try t.exprTo(f.object, t.projectionBase(id, dest, layout.?, .field));
-                const member = if (f.arm) |arm| V.variantField(t.p.module.types, object.type, arm.index, f.index) else V.field(t.p.module.types, object.type, f.index);
+                const member = if (f.arm) |arm| V.variantField(t.p.module.typeDecls(), object.type, arm.index, f.index) else V.field(t.p.module.typeDecls(), object.type, f.index);
                 const base = V.address(object);
                 const addr = if (layout.? == .address)
                     try (try t.memberLocation(base, member, f.index, if (f.arm) |arm| arm.index else null)).address(&t.g)
@@ -3416,20 +3417,20 @@ const Translate = struct {
             },
             .parse => |p| blk: {
                 const text = try t.expr(p.text);
-                break :blk .{ .object = try Text.parseFloat(&t.g, t.p.module.types, fact.type, text, try t.siteValue(p.loc)) };
+                break :blk .{ .object = try Text.parseFloat(&t.g, t.p.module.typeDecls(), fact.type, text, try t.siteValue(p.loc)) };
             },
             .checked_convert => |operand| blk: {
                 const value = try t.operandLane(operand);
                 const to = V.scalar(fact.type.source.item()).?;
                 const from = t.g.ty(value);
                 const checked = to.needsConversionCheck(from);
-                break :blk .{ .object = try V.optionalLane(&t.g, t.p.module.types, fact.type, if (checked) .{ .check = .{ .conversion = .{ .value = value, .to = to } } } else .{ .condition = try t.g.emit(.bool_, .{ .iconst = 1 }) }, if (std.meta.eql(from, to)) .{ .value = value } else .{ .convert = value }) };
+                break :blk .{ .object = try V.optionalLane(&t.g, t.p.module.typeDecls(), fact.type, if (checked) .{ .check = .{ .conversion = .{ .value = value, .to = to } } } else .{ .condition = try t.g.emit(.bool_, .{ .iconst = 1 }) }, if (std.meta.eql(from, to)) .{ .value = value } else .{ .convert = value }) };
             },
             .list_str => |operand| blk: {
                 // The checked owning operand has already emitted its take
                 // actions. The runtime takes over the allocation, not the home.
                 const bytes = try t.expr(operand);
-                break :blk .{ .object = try D.stringFromList(&t.g, t.p.module.types, fact.type, V.address(bytes)) };
+                break :blk .{ .object = try D.stringFromList(&t.g, t.p.module.typeDecls(), fact.type, V.address(bytes)) };
             },
             .str_len => |operand| blk: {
                 // The count is consumed now, before another operand or cleanup.
@@ -3455,13 +3456,13 @@ const Translate = struct {
             .as_slice, .str_bytes, .bytes_str => |operand| blk: {
                 const source = try t.expr(operand);
                 const run = try t.runOf(source);
-                break :blk .{ .object = try run.view(&t.g, t.p.module.types, fact.type) };
+                break :blk .{ .object = try run.view(&t.g, t.p.module.typeDecls(), fact.type) };
             },
             .borrowed_slice => |operand| (try t.expr(operand)).repr,
             .own_items => |operand| blk: {
                 const input = try t.expr(operand);
-                const run = try D.layout(t.p.module.types, input.type).?.project(&t.g, V.address(input));
-                break :blk .{ .object = try run.view(&t.g, t.p.module.types, fact.type) };
+                const run = try D.layout(t.p.module.typeDecls(), input.type).?.project(&t.g, V.address(input));
+                break :blk .{ .object = try run.view(&t.g, t.p.module.typeDecls(), fact.type) };
             },
             .dyn => |d| blk: {
                 const witness = t.p.witness_index.get(d.table).?;
@@ -3516,7 +3517,7 @@ const Translate = struct {
         // In particular, an index may need the array snapshot before it runs.
         if (t.cursor.body.rawSource(id) != null and t.cursor.body.rawSource(projection) == null) return null;
         if (kind == .item) {
-            const types = t.p.module.types;
+            const types = t.p.module.typeDecls();
             if (D.layout(types, t.cursor.value(id).type)) |run| {
                 // A descriptor snapshot keeps the original items pointer.
                 if (run.backing == .descriptor) return null;
@@ -3525,7 +3526,7 @@ const Translate = struct {
         // A lane or a copied home of a member reads its own bytes in place:
         // copying the whole base first would copy every other member too.
         return t.projectionInput(dest) orelse if (result == .lane or result.isHome())
-            V.scalarBaseType(t.p.module.types, t.cursor.body, @fromBackingInt(t.cursor.next), kind)
+            V.scalarBaseType(t.p.module.typeDecls(), t.cursor.body, @fromBackingInt(t.cursor.next), kind)
         else
             null;
     }
@@ -3534,7 +3535,7 @@ const Translate = struct {
         if (dest == null) return null;
         const id: F.OccId = @fromBackingInt(t.cursor.next);
         const input = t.cursor.value(id);
-        if (V.layout(t.p.module.types, input.type).? == .address) return null;
+        if (V.layout(t.p.module.typeDecls(), input.type).? == .address) return null;
         // A place-less operand is projected in the home it is evaluated into.
         // A raw projection can instead read just the selected bytes.
         if (input.place == null and t.cursor.body.rawSource(id) == null) return null;
@@ -3543,7 +3544,7 @@ const Translate = struct {
 
     fn takePart(t: *Translate, site_id: F.OccId, fact: F.Value, cause: ?*ErrorCause) Error!@FieldType(V.Value, "repr") {
         const table = t.cursor.body;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const part = V.takenPart(table, types, site_id).?;
         const ty, const base = switch (table.place(part.root)) {
             .binding => |binding| .{ table.ownerHome(binding).?.type, t.homeCell(@backingInt(binding)) },
@@ -3604,7 +3605,7 @@ const Translate = struct {
     /// caller home of whole words, passed before the declared operands, which
     /// the call fills as the target's convention says.
     fn foreignCall(t: *Translate, id: F.OccId, x: *const C.Expr, fact: F.Value, proto: G.Shape, operands: []const C.CArg, target: union(enum) { import: G.Import, code: G.Value }) Error!@FieldType(V.Value, "repr") {
-        const home = if (proto.recordResult() != null) try V.freshWordHome(&t.g, t.p.module.types, fact.type, .binding) else null;
+        const home = if (proto.recordResult() != null) try V.freshWordHome(&t.g, t.p.module.typeDecls(), fact.type, .binding) else null;
         const mark = t.write_backs.items.len;
         const declared = try t.foreignArguments(id, proto, operands);
         try t.activateWriteBacks(mark);
@@ -3630,7 +3631,7 @@ const Translate = struct {
     /// convention passes. The copy is the call's own, so it may also be the
     /// memory a convention passes by its address.
     fn recordOperand(t: *Translate, record: abi.Value, input: V.Value) Error!G.Value {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const ty: F.ValueTypeId = .{ .source = input.type.source };
         const home = try V.slot(&t.g, .{ .size = std.mem.alignForward(u32, record.size, 8), .alignment = @max(16, record.alignment) });
         try V.install(&t.g, types, ty, home, input);
@@ -3642,7 +3643,7 @@ const Translate = struct {
     /// CPU task's slot until C returns; it stays on this thread, and a
     /// synchronous callback's C entry retakes the slot while Kova runs.
     fn foreignOp(t: *Translate, lane: ?G.Ty, op: G.Op) Error!?G.Value {
-        const mark = t.p.module.functions[t.function].c_call_mark;
+        const mark = t.p.module.functionAt(t.function).c_call_mark;
         const pauses = mark == .blocks or mark == .thread_bound;
         if (pauses) try t.g.effect(.{ .runtime_call = .{ .callee = .cpu_pause, .args = &.{} } });
         const value = if (lane) |l| try t.g.emit(l, op) else null;
@@ -3658,7 +3659,7 @@ const Translate = struct {
         };
         const value = (try t.foreignOp(lane, op)).?;
         if (ty.source == .void) return .unit;
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         if (lane == .ptr and V.cPointer(types, ty) != null) return V.fromCPointer(&t.g, types, ty, value);
         // C's integer of the same width can have its own signedness.
         const own = V.abiScalar(types, ty).?;
@@ -3666,7 +3667,7 @@ const Translate = struct {
     }
 
     fn foreignArgument(t: *Translate, row: F.Boundary, input: ?V.Value) Error!G.Value {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         return switch (row.foreign.?) {
             .value, .pointer, .null_pointer => V.foreignArgument(&t.g, row, input),
             .snapshot_address => blk: {
@@ -3698,7 +3699,7 @@ const Translate = struct {
     }
 
     fn runOf(t: *Translate, value: V.Value) Error!D.Run {
-        const l = D.layout(t.p.module.types, value.type).?;
+        const l = D.layout(t.p.module.typeDecls(), value.type).?;
         // For an inline place use the checked source, not the snapshot of its
         // value. An unnamed array evaluation's home is its temporary backing.
         const base = if (l.backing == .inline_array and value.repr != .backing and value.place != null)
@@ -3717,7 +3718,7 @@ const Translate = struct {
             .inclusive = inclusive,
         };
         const run = try (try t.runOf(source)).checkedRange(&t.g, bounds, site(loc));
-        return run.view(&t.g, t.p.module.types, dest);
+        return run.view(&t.g, t.p.module.typeDecls(), dest);
     }
 
     fn interpolate(t: *Translate, id: F.OccId, text: @FieldType(C.Expr.Kind, "interp")) Error!@FieldType(V.Value, "repr") {
@@ -3756,7 +3757,7 @@ const Translate = struct {
                 const decoration = try Text.Scope.begin(&t.g, buffer, style, value.width);
                 const at = if (p.loc) |*loc| loc else null;
                 try t.formatValue(buffer, value.typed, value.semantic_home, style, value.places, at);
-                const ascii = Text.recipe(t.p.module.types, value.typed.type, style, value.places != null).?.ascii();
+                const ascii = Text.recipe(t.p.module.typeDecls(), value.typed.type, style, value.places != null).?.ascii();
                 try decoration.end(&t.g, buffer, style, value.width, ascii);
             },
         };
@@ -3769,17 +3770,17 @@ const Translate = struct {
     /// (`V.atTurn`); any other piece is read where it lies, which the checker
     /// keeps unchanged until the text is built (`Text.pieceAtTurn`).
     fn pieceAtTurn(t: *Translate, value: V.Value, style: Text.Style, places: bool, later: bool) Error!V.Value {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         return if (Text.pieceAtTurn(types, value.type, style, places)) V.atTurn(&t.g, types, value, later) else value;
     }
 
     fn formatValue(t: *Translate, buffer: G.Value, value: V.Value, semantic_home: bool, spec: Text.Style, places: ?G.Value, at: ?*const C.Loc) Error!void {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const recipe = Text.recipe(types, value.type, spec, places != null).?;
         if (recipe == .aggregate_literal or recipe == .optional) return t.p.display().render(&t.g, buffer, value, spec.literal, if (at) |loc| site(loc.*) else null);
         if (recipe != .custom) return Text.format(&t.g, types, buffer, value, recipe, .{ .static = spec.places, .dynamic = places, .site = if (places != null and recipe != .columns) try t.allocationSite(at) else null });
         const function = recipe.custom;
-        const facts = requiredFacts(t.p.module.functions[function].body.facts);
+        const facts = requiredFacts(t.p.module.functionAt(function).body.facts);
         const formal = facts.binding(facts.formal(0)).type;
         const self = try V.readArgument(&t.g, types, formal, value, semantic_home);
         t.g.expose(buffer);
@@ -3790,7 +3791,7 @@ const Translate = struct {
     /// A primitive operand's lane; one read through a place, such as a call's
     /// returned `mut usize`, is read now (`V.atTurn`).
     fn operandLane(t: *Translate, operand: *const C.Expr) Error!G.Value {
-        return (try V.atTurn(&t.g, t.p.module.types, try t.expr(operand), false)).repr.lane;
+        return (try V.atTurn(&t.g, t.p.module.typeDecls(), try t.expr(operand), false)).repr.lane;
     }
 
     fn keyInput(t: *Translate, operand: *const C.Expr) Error!V.KeyInput {
@@ -3803,7 +3804,7 @@ const Translate = struct {
     /// temporary's is (`plan.Scan.operandAtTurn`).
     fn operandAtTurn(t: *Translate, operand: *const C.Expr, copy: bool, tag_input: ?F.OccId) Error!V.KeyInput {
         const id: F.OccId = @fromBackingInt(t.cursor.next);
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const place = if (tag_input == id) V.wideOptionalPlace(types, t.cursor.body, id) else null;
         const value = try t.exprWithCause(operand, null, null, place);
         const taken = try V.atTurn(&t.g, types, value, copy and (place == null or !std.meta.eql(place.?, value.type)));
@@ -3815,7 +3816,7 @@ const Translate = struct {
         // can consume its flags rather than a negated materialized equality.
         if (!equal and op == .lane and op.lane.isFloat() and lhs.value.repr == .lane and rhs.value.repr == .lane)
             return t.g.emit(.bool_, .{ .compare = .{ .op = .ne, .operands = .{ lhs.value.repr.lane, rhs.value.repr.lane } } });
-        const same = try op.apply(&t.g, t.p.module.types, t.p.keyBase(), lhs, rhs, loc);
+        const same = try op.apply(&t.g, t.p.module.typeDecls(), t.p.keyBase(), lhs, rhs, loc);
         if (equal) return same;
         return t.g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ same, try t.g.emit(.bool_, .{ .iconst = 0 }) } } });
     }
@@ -3827,7 +3828,7 @@ const Translate = struct {
     /// A borrowed `.error`: the address of the error arm in the result's
     /// storage when it failed, else null.
     fn errorView(t: *Translate, id: F.OccId, operand: *const C.Expr, cause: ?*ErrorCause) Error!@FieldType(V.Value, "repr") {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const input: F.OccId = @fromBackingInt(t.cursor.next);
         const base = plan.errorViewBase(t.cursor.body, input).?;
         const read_type = t.cursor.value(input).type;
@@ -3857,7 +3858,7 @@ const Translate = struct {
     }
 
     fn errorOf(t: *Translate, id: F.OccId, fact: F.Value, operand: V.Value, cause: ?*ErrorCause) Error!@FieldType(V.Value, "repr") {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const home = try V.reserveTyped(&t.g, V.layout(types, fact.type).?, fact.type);
         if (cause) |target| target.tag = try t.errorTraceTag(operand.type, V.address(operand));
         const tag = try t.read(.bool_, try V.sumTag(&t.g, types, operand.type, V.address(operand)));
@@ -3880,7 +3881,7 @@ const Translate = struct {
     }
 
     fn defaultValue(t: *Translate, id: F.OccId, d: @FieldType(C.Expr.Kind, "default")) Error!@FieldType(V.Value, "repr") {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const result = t.cursor.value(id);
         const result_layout = V.layout(types, result.type).?;
         const optional = try V.atTurn(&t.g, types, try t.expr(d.optional), false);
@@ -3926,7 +3927,7 @@ const Translate = struct {
     }
 
     fn match(t: *Translate, id: F.OccId, x: C.Match) Error!void {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         // A subject read through a place is matched where it lies.
         var subject = try V.atTurn(&t.g, types, try t.expr(x.subject), false);
         const absent = if (x.null_block != null) try t.g.block() else null;
@@ -3993,7 +3994,7 @@ const Translate = struct {
     }
 
     fn sum(t: *Translate, ty: F.ValueTypeId, value: ?V.Value, failed: bool, trace: ?G.Value) Error!V.Value {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         const l = V.layout(types, ty).?;
         const home = try V.reserveTyped(&t.g, l, ty);
         try V.zeroBytes(&t.g, home, l.bytes());
@@ -4044,7 +4045,7 @@ const Translate = struct {
     }
 
     fn binaryExpr(t: *Translate, id: F.OccId, op: C.BinOp, lhs: *C.Expr, rhs: *C.Expr, loc: G.Site) Error!G.Value {
-        const types = t.p.module.types;
+        const types = t.p.module.typeDecls();
         if (op == .@"and" or op == .@"or") {
             const x = try t.operandLane(lhs);
             const more = try t.g.block();
@@ -4102,12 +4103,12 @@ const Translate = struct {
     }
 
     fn writtenOrder(t: *Translate, order: plan.Order, left: V.KeyInput, right: V.KeyInput, loc: G.Site) Error!G.Value {
-        const sig = requiredFacts(t.p.module.functions[order.function].body.facts);
+        const sig = requiredFacts(t.p.module.functionAt(order.function).body.facts);
         const args = try t.g.a.alloc(G.Value, 2);
         // Reverse already evaluated inputs, not their evaluation order.
         for (order.inputs([2]V.KeyInput{ left, right }), args, 0..) |input, *arg, i| {
             const formal = sig.binding(sig.formal(@intCast(i))).type;
-            arg.* = try V.readArgument(&t.g, t.p.module.types, formal, input.value, input.semantic_home);
+            arg.* = try V.readArgument(&t.g, t.p.module.typeDecls(), formal, input.value, input.semantic_home);
         }
         const less = try t.g.emit(.bool_, .{ .call = .{ .callee = t.p.index.get(order.function).?, .args = args, .site = loc } });
         if (!order.negate) return less;

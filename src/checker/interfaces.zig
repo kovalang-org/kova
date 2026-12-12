@@ -19,6 +19,8 @@
 //! names `std::Order` writes `<`. `==`, `<` and `.hash()` lower to calls of those functions (see
 //! `C.TypeDecl.eq`).
 
+const allInfos = @import("tables.zig").allInfos;
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
@@ -86,11 +88,11 @@ pub fn anyOf(diags: *diag.List, name: []const u8) ![]const u8 {
 /// fix of the type argument that doesn't meet it, the innermost where they nest:
 /// "`List` implements `serde::Serialize` if `T: serde::Serialize`, and `Wrap` doesn't: …".
 pub fn unmetFixIn(diags: *diag.List, ts: *const Types, t: Type, i: u32, reader: ?*const diag.Source) ![]const u8 {
-    const types = ts.list.items;
+    const types = ts.typeSlice();
     if (ts.unmetFor(t, i)) |first| {
         var u = first;
         while (u.cond.bound == .iface and !u.nested) u = ts.unmetFor(u.arg, u.cond.bound.iface) orelse break;
-        const d_src = if (u.line) |l| l.src else types[u.decl].src;
+        const d_src = if (u.line) |l| l.src else infoAt(types, u.decl).src;
         if (u.nested) {
             const inner = try typeNameIn(diags.arena, types, u.arg, reader);
             // Past two nulls, a struct holding the inner optional has the same hole: an enum.
@@ -107,32 +109,32 @@ pub fn unmetFixIn(diags: *diag.List, ts: *const Types, t: Type, i: u32, reader: 
             .std => |si| (try stdUnmetFixOnly(diags, ts, u.arg, si, reader)) orelse "",
         };
         const on = targetName(types, u.cond.on, reader orelse d_src);
-        const who = if (u.line) |l| l.name else spelledIn(reader, d_src, types[u.decl].name);
+        const who = if (u.line) |l| l.name else spelledIn(reader, d_src, infoAt(types, u.decl).name);
         const said = if (u.line) |l| try lineSaid(diags, types, l, u.cond.on) else try saidText(diags, types, u.decl, u.cond.on);
         return diags.print("`{s}` implements `{s}` if `{s}`, and `{s}` doesn't implement `{s}`: {s}", .{ who, on, said, arg, bound, fix });
     }
     // A map's key on the wire is text: `String` is the one built-in `serde::MapKey`.
-    if (t.namedIndex() == null and types[i].src.in_std and std.mem.eql(u8, types[i].name, "serde::MapKey")) {
-        return diags.print("a map's keys are text on the wire, and `String` is the one built-in `{s}`: make its keys `String`s, written from each key with `${{k}}` and read back with its type's `parse`", .{spelledIn(reader, types[i].src, types[i].name)});
+    if (t.namedIndex() == null and infoAt(types, i).src.in_std and std.mem.eql(u8, infoAt(types, i).name, "serde::MapKey")) {
+        return diags.print("a map's keys are text on the wire, and `String` is the one built-in `{s}`: make its keys `String`s, written from each key with `${{k}}` and read back with its type's `parse`", .{spelledIn(reader, infoAt(types, i).src, infoAt(types, i).name)});
     }
     // `u8` has no line of `std::serde`'s: a `List<u8>` is bytes (design/encoding.md, The walk: `std::serde`).
-    if (t == .u8 and types[i].src.in_std and std.mem.startsWith(u8, types[i].name, "serde::")) {
+    if (t == .u8 and infoAt(types, i).src.in_std and std.mem.startsWith(u8, infoAt(types, i).name, "serde::")) {
         const where = if (ts.lineOf(.u8)) |l| try diags.print(" ({s}:{d})", .{ l.line.src.name, l.line.src.lineCol(l.line.at).line }) else "";
-        return diags.print("`u8` is bytes{s}: it implements no `{s}`, so that a struct's `List<u8>` field is written as bytes, not as numbers; hold `u16`s for numbers, or the bytes in a field of a struct of your own", .{ where, spelledIn(reader, types[i].src, types[i].name) });
+        return diags.print("`u8` is bytes{s}: it implements no `{s}`, so that a struct's `List<u8>` field is written as bytes, not as numbers; hold `u16`s for numbers, or the bytes in a field of a struct of your own", .{ where, spelledIn(reader, infoAt(types, i).src, infoAt(types, i).name) });
     }
-    const name = spelledIn(reader, types[i].src, types[i].name);
+    const name = spelledIn(reader, infoAt(types, i).src, infoAt(types, i).name);
     // Only `std` implements one, and a function is handed it as a parameter.
-    if (types[i].src.in_std) if (Capability.named(name)) |cap| return cap.passFix(diags);
-    const errors = types[i].iface.?.errors;
+    if (infoAt(types, i).src.in_std) if (Capability.named(name)) |cap| return cap.passFix(diags);
+    const errors = infoAt(types, i).iface.?.errors;
     if (t.namedIndex()) |k| {
-        const info = types[k];
+        const info = infoAt(types, k).*;
         if (info.param) return diags.print("constrain `{s}` by it, as in `{s}: {s}` where `{s}` is declared", .{ info.name, info.name, name, info.name });
         if (info.iface == null) {
-            const d = types[info.decl(k)];
+            const d = infoAt(types, info.decl(k)).*;
             // Only its own declaration says what a type implements, and `std`'s is not
             // the program's to change.
             if (d.src.in_std) {
-                if (types[i].src.in_std and std.mem.eql(u8, types[i].name, "std::Writer") and
+                if (infoAt(types, i).src.in_std and std.mem.eql(u8, infoAt(types, i).name, "std::Writer") and
                     std.mem.eql(u8, d.name, "http::ClientStream"))
                 {
                     const upload = spelledIn(reader, d.src, "http::Upload");
@@ -143,12 +145,12 @@ pub fn unmetFixIn(diags: *diag.List, ts: *const Types, t: Type, i: u32, reader: 
                 return diags.print("hold it in a struct of your own that implements `{s}`, as in `struct Held implements {s} {{ inner: {s} }}`, and give it `{s}`'s functions", .{ name, name, held, name });
             }
             // The declaration's line names the interface as the declaration's file does.
-            const there = spelledIn(d.src, types[i].src, types[i].name);
+            const there = spelledIn(d.src, infoAt(types, i).src, infoAt(types, i).name);
             if (errors) return diags.print("declare `{s}` an error type, `{s}`", .{ spelledIn(reader, d.src, d.name), try implementsLine(diags, types, info.decl(k), there) });
             // The compiler writes a `serialize` and a `deserialize` from the marks
             // (`checker/wire.zig`).
-            if (types[i].src.in_std and (std.mem.eql(u8, types[i].name, "serde::Serialize") or std.mem.eql(u8, types[i].name, "serde::Deserialize"))) {
-                return diags.print("add `{s}` to what `{s}` implements, `{s}`{s}: the compiler writes its `{s}` from {s}", .{ name, spelledIn(reader, d.src, d.name), try implementsLine(diags, types, info.decl(k), there), @import("wire.zig").marksOf(d), if (std.mem.eql(u8, types[i].name, "serde::Serialize")) "serialize" else "deserialize", if (d.marks_whole) "its marks" else "them" });
+            if (infoAt(types, i).src.in_std and (std.mem.eql(u8, infoAt(types, i).name, "serde::Serialize") or std.mem.eql(u8, infoAt(types, i).name, "serde::Deserialize"))) {
+                return diags.print("add `{s}` to what `{s}` implements, `{s}`{s}: the compiler writes its `{s}` from {s}", .{ name, spelledIn(reader, d.src, d.name), try implementsLine(diags, types, info.decl(k), there), @import("wire.zig").marksOf(d), if (std.mem.eql(u8, infoAt(types, i).name, "serde::Serialize")) "serialize" else "deserialize", if (d.marks_whole) "its marks" else "them" });
             }
             return diags.print("add `{s}` to what `{s}` implements, `{s}`, and give it `{s}`'s functions", .{ name, spelledIn(reader, d.src, d.name), try implementsLine(diags, types, info.decl(k), there), name });
         }
@@ -160,11 +162,11 @@ pub fn unmetFixIn(diags: *diag.List, ts: *const Types, t: Type, i: u32, reader: 
 /// Explains why a field forces type `i` to be an owner on every target
 /// (see `helpers.cOwner`), for a diagnostic in `reader`.
 pub fn cOwnerWhy(diags: *diag.List, types: []const TypeInfo, i: u32, o: @import("helpers.zig").COwner, reader: ?*const diag.Source) error{OutOfMemory}![]const u8 {
-    const info = &types[i];
+    const info = infoAt(types, i);
     const name = try namedIn(diags.arena, types, info, reader);
     return switch (o) {
         .field => |f| diags.print("`{s}` holds a type of `c.h`, `{s}: {s}`, so it has one owner on every target: a C type may hold a pointer on one target and not on the next", .{ name, f.name, f.c_written.? }),
-        .arg => |k| diags.print("`{s}` is given a C struct, `{s}`, for `{s}`, so it has one owner on every target: a C type may hold a pointer on one target and not on the next", .{ name, try typeNameIn(diags.arena, types, info.args[k], reader), try typeNameIn(diags.arena, types, types[info.generic.?].args[k], reader) }),
+        .arg => |k| diags.print("`{s}` is given a C struct, `{s}`, for `{s}`, so it has one owner on every target: a C type may hold a pointer on one target and not on the next", .{ name, try typeNameIn(diags.arena, types, info.args[k], reader), try typeNameIn(diags.arena, types, infoAt(types, info.generic.?).args[k], reader) }),
     };
 }
 
@@ -181,7 +183,7 @@ pub fn plainWhy(diags: *diag.List, types: []TypeInfo, t: Type, p: Plain, reader:
             return diags.print("its items are `{s}`s, and {s}", .{ name, try plainWhy(diags, types, item, child, reader) });
         },
         .field, .indirect => |site| {
-            const record = site.record(&types[t.base().namedIndex().?]);
+            const record = site.record(infoAt(types, t.base().namedIndex().?));
             const owner = try namedIn(diags.arena, types, record, reader);
             const f = record.fields[site.index];
             if (p == .indirect) return diags.print("`{s}.{s}` is `indirect`", .{ owner, f.name });
@@ -192,7 +194,7 @@ pub fn plainWhy(diags: *diag.List, types: []TypeInfo, t: Type, p: Plain, reader:
         },
         .c_owner => |o| return cOwnerWhy(diags, types, t.base().namedIndex().?, o, reader),
         .parameter, .cleanup, .slice, .handle => {
-            const name = try namedIn(diags.arena, types, &types[t.base().namedIndex().?], reader);
+            const name = try namedIn(diags.arena, types, infoAt(types, t.base().namedIndex().?), reader);
             return switch (p) {
                 .parameter => diags.print("`{s}` is a type parameter, which may be any type", .{name}),
                 .cleanup => diags.print("`{s}` implements `std::Cleanup`, with a `cleanup` of its own", .{name}),
@@ -226,7 +228,7 @@ const Unmet = struct { why: []const u8, fix: []const u8 };
 /// std::Equality`, and its `B` is a `Socket`, which has none"; or an array: "its items are
 /// `List<u8>`s, which have no hash". Null when no condition or item of it is the reason.
 pub fn lackText(diags: *diag.List, ts: *const Types, t: Type, si: StdIface, reader: ?*const diag.Source) !?[]const u8 {
-    const types = ts.list.items;
+    const types = ts.typeSlice();
     const none = switch (si) {
         .eq => "`==`",
         .clone => "`clone`",
@@ -245,8 +247,8 @@ pub fn lackText(diags: *diag.List, ts: *const Types, t: Type, si: StdIface, read
 /// the reasons a concrete `.clone()` gives (`members.copyCall`). Null for a type parameter.
 fn unclonedWhy(diags: *diag.List, ts: *const Types, u: Type, reader: ?*const diag.Source) !?[]const u8 {
     const i = u.namedIndex() orelse return null;
-    const types = ts.list.items;
-    const info = types[i];
+    const types = ts.typeSlice();
+    const info = infoAt(types, i).*;
     if (info.param or info.iface != null) return null;
     if (ts.mutexOf(u) != null) return "a copy of a lock is never wanted";
     const helpers = @import("helpers.zig");
@@ -260,8 +262,8 @@ fn unclonedWhy(diags: *diag.List, ts: *const Types, u: Type, reader: ?*const dia
 /// don't meet, for a message in the file `reader`: "`Duo` has `==` if `B: std::Equality`,
 /// and its `B` is a `Socket`, which has none".
 pub fn conditionWhy(diags: *diag.List, ts: *const Types, u: Types.Unmet, reader: ?*const diag.Source) ![]const u8 {
-    const types = ts.list.items;
-    const d = types[u.decl];
+    const types = ts.typeSlice();
+    const d = infoAt(types, u.decl).*;
     const has = switch (u.cond.on) {
         .std => |si| switch (si) {
             .eq => "has `==`",
@@ -270,7 +272,7 @@ pub fn conditionWhy(diags: *diag.List, ts: *const Types, u: Types.Unmet, reader:
             .ord => "has `<`",
             else => "has it",
         },
-        .iface => |k| try diags.print("implements `{s}`", .{spelledIn(reader, types[k].src, types[k].name)}),
+        .iface => |k| try diags.print("implements `{s}`", .{spelledIn(reader, infoAt(types, k).src, infoAt(types, k).name)}),
     };
     const lacks = switch (u.cond.bound) {
         .std => |si| switch (si) {
@@ -280,18 +282,18 @@ pub fn conditionWhy(diags: *diag.List, ts: *const Types, u: Types.Unmet, reader:
             .ord => "has no order",
             else => "lacks it",
         },
-        .iface => |k| try diags.print("doesn't implement `{s}`", .{spelledIn(reader, types[k].src, types[k].name)}),
+        .iface => |k| try diags.print("doesn't implement `{s}`", .{spelledIn(reader, infoAt(types, k).src, infoAt(types, k).name)}),
     };
-    const p = types[d.args[u.cond.parameter].namedIndex().?].name;
+    const p = infoAt(types, d.args[u.cond.parameter].namedIndex().?).name;
     const arg = try typeNameIn(diags.arena, types, u.arg, reader);
-    const is = if (u.arg.namedIndex()) |k| (if (types[k].param) try diags.print("the type parameter `{s}`", .{arg}) else try diags.print("{f}", .{diag.an(arg)})) else try diags.print("{f}", .{diag.an(arg)});
+    const is = if (u.arg.namedIndex()) |k| (if (infoAt(types, k).param) try diags.print("the type parameter `{s}`", .{arg}) else try diags.print("{f}", .{diag.an(arg)})) else try diags.print("{f}", .{diag.an(arg)});
     const holds = if (u.blocker != u.arg) try diags.print(": it holds {f}", .{diag.an(try typeNameIn(diags.arena, types, u.blocker, reader))}) else "";
     return diags.print("`{s}` {s} if `{s}`, and its `{s}` is {s}, which {s}{s}", .{ spelledIn(reader, d.src, d.name), has, try saidText(diags, types, u.decl, u.cond.on), p, is, lacks, holds });
 }
 
 /// The fix of `stdUnmetFix`.
 fn stdUnmetFixOnly(diags: *diag.List, ts: *const Types, t: Type, s: StdIface, reader: ?*const diag.Source) !?[]const u8 {
-    const types = ts.list.items;
+    const types = ts.typeSlice();
     const blocker: ?Type = switch (s) {
         .format => return null,
         .any_thread => return try threadFix(diags, ts, ts.threadBound(t) orelse return null, reader),
@@ -300,10 +302,10 @@ fn stdUnmetFixOnly(diags: *diag.List, ts: *const Types, t: Type, s: StdIface, re
         .hash => ts.unhashed(t) orelse return null,
         .clone => ts.uncloned(t) orelse return null,
     };
-    if (blocker) |p| if (p.namedIndex()) |i| if (types[i].param) {
-        const name = types[i].name;
-        if (s == .hash and types[i].numeric.count() > 0) return try @import("numeric.zig").hashFix(diags, types[i].numeric, name);
-        const bound = if (s == .clone) targetName(types, ts.cloneBlocker(t, &.{}).?.bound, reader orelse types[i].src) else s.name();
+    if (blocker) |p| if (p.namedIndex()) |i| if (infoAt(types, i).param) {
+        const name = infoAt(types, i).name;
+        if (s == .hash and infoAt(types, i).numeric.count() > 0) return try @import("numeric.zig").hashFix(diags, infoAt(types, i).numeric, name);
+        const bound = if (s == .clone) targetName(types, ts.cloneBlocker(t, &.{}).?.bound, reader orelse infoAt(types, i).src) else s.name();
         if (s != .clone) return try diags.print("constrain `{s}` by it, as in `{s}: {s}` where `{s}` is declared", .{ name, name, s.name(), name });
         return try diags.print("write `{s}: {s}` where `{s}` is declared", .{ name, bound, name });
     };
@@ -327,19 +329,19 @@ fn stdUnmetFixOnly(diags: *diag.List, ts: *const Types, t: Type, s: StdIface, re
 pub fn equalityFix(diags: *diag.List, types: []const TypeInfo, t: Type, reader: ?*const diag.Source) ![]const u8 {
     if (t.isLanes()) return diags.print("{f}'s `==` gives a mask, one `bool` per lane: two are equal where `(a == b).all()`", .{diag.an(@tagName(t))});
     const i = t.namedIndex() orelse return "`==` works on the numbers, `bool`, `String`, and each struct or enum that names `std::Equality`: pass one of those";
-    const name = try namedIn(diags.arena, types, types[i], reader);
-    if (types[i].func != null) return diags.print("`{s}` is a function type, which has no `==`: to tell functions apart, hold an enum with a variant for each, and `match` on it", .{name});
+    const name = try namedIn(diags.arena, types, infoAt(types, i).*, reader);
+    if (infoAt(types, i).func != null) return diags.print("`{s}` is a function type, which has no `==`: to tell functions apart, hold an enum with a variant for each, and `match` on it", .{name});
     // Its padding is whatever C left there (design/c-abi.md, C structs, unions and function pointers).
-    if (types[i].c_record != null) return if (types[i].fields.len > 0) diags.print("a C struct has no `==`, its padding being whatever C left there: compare the fields that decide, as `a.{s} == b.{s}`", .{ types[i].fields[0].name, types[i].fields[0].name }) else "a C struct has no `==`, its padding being whatever C left there: compare what decides";
-    const d = types[i].decl(i);
-    if (types[i].iface != null) return diags.print("`{s}` is an interface, whose value has only its functions: compare what one of them gives", .{name});
-    if (types[d].src.in_std and types[d].isEnum()) return diags.print("`{s}` has no `==`: tell its variants apart with `match`, an arm for each, as `match x {{ {s}.{s} => … }}`", .{ name, name, types[d].variants.?[0].name.text });
-    if (!editableSource(types[d].src)) return diags.print("`{s}` has no `==`: compare what its functions give", .{name});
-    const fields = if (types[d].variants) |vs| for (vs) |v| {
+    if (infoAt(types, i).c_record != null) return if (infoAt(types, i).fields.len > 0) diags.print("a C struct has no `==`, its padding being whatever C left there: compare the fields that decide, as `a.{s} == b.{s}`", .{ infoAt(types, i).fields[0].name, infoAt(types, i).fields[0].name }) else "a C struct has no `==`, its padding being whatever C left there: compare what decides";
+    const d = infoAt(types, i).decl(i);
+    if (infoAt(types, i).iface != null) return diags.print("`{s}` is an interface, whose value has only its functions: compare what one of them gives", .{name});
+    if (infoAt(types, d).src.in_std and infoAt(types, d).isEnum()) return diags.print("`{s}` has no `==`: tell its variants apart with `match`, an arm for each, as `match x {{ {s}.{s} => … }}`", .{ name, name, infoAt(types, d).variants.?[0].name.text });
+    if (!editableSource(infoAt(types, d).src)) return diags.print("`{s}` has no `==`: compare what its functions give", .{name});
+    const fields = if (infoAt(types, d).variants) |vs| for (vs) |v| {
         if (v.fields.len > 0) break true;
     } else false else true;
-    const how = if (!types[d].isEnum()) "the fields" else if (fields) "the variants and their fields" else "the variants";
-    return diags.print("add `std::Equality` to `{s}`'s line: `{s}`; the compiler then writes its `==`, which compares {s}", .{ spelledIn(reader, types[d].src, types[d].name), try implementsLine(diags, types, d, "std::Equality"), how });
+    const how = if (!infoAt(types, d).isEnum()) "the fields" else if (fields) "the variants and their fields" else "the variants";
+    return diags.print("add `std::Equality` to `{s}`'s line: `{s}`; the compiler then writes its `==`, which compares {s}", .{ spelledIn(reader, infoAt(types, d).src, infoAt(types, d).name), try implementsLine(diags, types, d, "std::Equality"), how });
 }
 
 /// The fix that gives `t`, a type without `.hash()`, a hash: a struct or an enum names
@@ -353,28 +355,28 @@ pub fn hashFix(diags: *diag.List, types: []const TypeInfo, t: Type, reader: ?*co
     if (t.isOptional()) return diags.print("an optional has no hash of its own, but a field of one hashes its item: hold it in a struct that names `std::Hash`, as `struct Slot implements std::Equality, std::Hash {{ value: {s} }}`", .{try typeNameIn(diags.arena, types, t, reader)});
     const i = t.namedIndex() orelse return pass ++ ": pass one of those";
     // Its padding is whatever C left there (design/c-abi.md, C structs, unions and function pointers).
-    if (types[i].c_record != null) return if (types[i].fields.len > 0) diags.print("a C struct has no hash, its padding being whatever C left there: key on the fields that decide, as `{s}`, or on a struct of the package's that holds them", .{types[i].fields[0].name}) else "a C struct has no hash, its padding being whatever C left there: key on what decides";
-    const d = types[i].decl(i);
-    if (types[d].src.in_std and std.mem.eql(u8, types[d].name, "List") and types[i].generic != i) {
-        const item = types[i].args[0];
+    if (infoAt(types, i).c_record != null) return if (infoAt(types, i).fields.len > 0) diags.print("a C struct has no hash, its padding being whatever C left there: key on the fields that decide, as `{s}`, or on a struct of the package's that holds them", .{infoAt(types, i).fields[0].name}) else "a C struct has no hash, its padding being whatever C left there: key on what decides";
+    const d = infoAt(types, i).decl(i);
+    if (infoAt(types, d).src.in_std and std.mem.eql(u8, infoAt(types, d).name, "List") and infoAt(types, i).generic != i) {
+        const item = infoAt(types, i).args[0];
         return diags.print("a `List` has no hash: hold the items in an array, `[N]{s}`, when every value has the same count, N{s}", .{ try typeNameIn(diags.arena, types, item, reader), if (item == .u8) "; or in a `String` when they are text" else "" });
     }
-    if (!editableSource(types[d].src) or types[i].iface != null or types[i].func != null) return pass ++ ": pass one of those";
-    if (types[d].own_eq) return diags.print("give `{s}` a hash: `{s}`, and, since it writes its own `==`, `{s} {{ … }}`, {s}", .{ spelledIn(reader, types[d].src, types[d].name), try implementsLine(diags, types, d, "std::Hash"), try stdFnHeader(diags, types, d, .hash), try hashHow(diags, types, d) });
+    if (!editableSource(infoAt(types, d).src) or infoAt(types, i).iface != null or infoAt(types, i).func != null) return pass ++ ": pass one of those";
+    if (infoAt(types, d).own_eq) return diags.print("give `{s}` a hash: `{s}`, and, since it writes its own `==`, `{s} {{ … }}`, {s}", .{ spelledIn(reader, infoAt(types, d).src, infoAt(types, d).name), try implementsLine(diags, types, d, "std::Hash"), try stdFnHeader(diags, types, d, .hash), try hashHow(diags, types, d) });
     // A key needs `==` too, which the compiler writes from the same fields.
-    const add = if (types[d].std_ifaces.contains(.eq)) "std::Hash" else "std::Equality, std::Hash";
-    return diags.print("add `{s}` to `{s}`'s line: `{s}`; the compiler then writes its `{s}` from the fields", .{ add, spelledIn(reader, types[d].src, types[d].name), try implementsLine(diags, types, d, add), if (types[d].std_ifaces.contains(.eq)) "hash" else "==` and `hash" });
+    const add = if (infoAt(types, d).std_ifaces.contains(.eq)) "std::Hash" else "std::Equality, std::Hash";
+    return diags.print("add `{s}` to `{s}`'s line: `{s}`; the compiler then writes its `{s}` from the fields", .{ add, spelledIn(reader, infoAt(types, d).src, infoAt(types, d).name), try implementsLine(diags, types, d, add), if (infoAt(types, d).std_ifaces.contains(.eq)) "hash" else "==` and `hash" });
 }
 
 /// How the `hash` of struct or enum `d`, which writes its own `==`, is written, for a fix:
 /// from the hashes of the fields its `==` compares, each halved, since a sum of two may
 /// overflow, which panics.
 fn hashHow(diags: *diag.List, types: []const TypeInfo, d: u32) ![]const u8 {
-    const fields = if (types[d].isEnum()) &.{} else types[d].fields;
+    const fields = if (infoAt(types, d).isEnum()) &.{} else infoAt(types, d).fields;
     const what = "equal for the values its `==` finds equal, so from the fields it compares and no others";
     if (fields.len == 1) return diags.print(what ++ ", as `a.{s}.hash()`", .{fields[0].name});
     if (fields.len > 1) return diags.print(what ++ ", as `a.{s}.hash() / 2 + a.{s}.hash() / 2` where it compares those two: halved, since a sum of two hashes may overflow, which panics", .{ fields[0].name, fields[1].name });
-    if (types[d].isEnum()) return what ++ ", as a `match` that returns another number's `.hash()` in each arm";
+    if (infoAt(types, d).isEnum()) return what ++ ", as a `match` that returns another number's `.hash()` in each arm";
     return what;
 }
 
@@ -382,7 +384,7 @@ fn hashHow(diags: *diag.List, types: []const TypeInfo, d: u32) ![]const u8 {
 /// list, beside what it implements already, which stays on the line:
 /// `struct Pair<A, B> implements Shape, std::Equality, std::Order {`.
 fn implementsLine(diags: *diag.List, types: []const TypeInfo, i: u32, add: []const u8) ![]const u8 {
-    const d = types[i];
+    const d = infoAt(types, i).*;
     // A `std` interface in `add` takes its place among the type's own, as `std::Equality`
     // before `std::Hash`, and `std::Error` first; any other goes last.
     var std_ifaces = d.std_ifaces;
@@ -414,7 +416,7 @@ fn implementsLine(diags: *diag.List, types: []const TypeInfo, i: u32, add: []con
 /// The type parameters of struct or enum `i` as its declaration writes them, as `<A, B>`,
 /// or nothing.
 fn declParams(diags: *diag.List, types: []const TypeInfo, i: u32) ![]const u8 {
-    const d = types[i];
+    const d = infoAt(types, i).*;
     if (d.generic == null) return "";
     return diags.print("<{s}>", .{try typeArgsText(diags.arena, types, d.args, d.src)});
 }
@@ -422,7 +424,7 @@ fn declParams(diags: *diag.List, types: []const TypeInfo, i: u32) ![]const u8 {
 /// The header of the function struct or enum `i` writes to implement `s`, as its own
 /// module writes it: `fn (a: Point) < (b: Point) bool`.
 fn stdFnHeader(diags: *diag.List, types: []const TypeInfo, i: u32, s: StdIface) ![]const u8 {
-    const t = try diags.print("{s}{s}", .{ ownName(types[i]), try declParams(diags, types, i) });
+    const t = try diags.print("{s}{s}", .{ ownName(infoAt(types, i).*), try declParams(diags, types, i) });
     if (s == .hash) return diags.print("fn (a: {s}).hash() u64", .{t});
     if (s == .format) return diags.print("fn (x: {s}).format(out: mut String)", .{t});
     return diags.print("fn (a: {s}) {s} (b: {s}) bool", .{ t, s.function(), t });
@@ -437,11 +439,11 @@ fn stdImport(diags: *diag.List, types: *const Types, src: *const diag.Source) ![
 /// The fix that gives struct or enum `i`, or the generic one it is an instance of, an
 /// order: it names `std::Order`, and writes `<`. In the file `reader`.
 pub fn orderFix(diags: *diag.List, store: *const Types, i: u32, reader: ?*const diag.Source) ![]const u8 {
-    const types = store.list.items;
-    const d = types[i].decl(i);
-    if (!editableSource(types[d].src) or types[d].iface != null or types[d].pointer or types[d].func != null or types[d].array != null or types[d].c_record != null)
-        return diags.print("`{s}` has no order: compare the values its functions or fields give, or wrap it in a type with `std::Order`", .{try namedIn(diags.arena, types, types[i], reader)});
-    return diags.print("give `{s}` an order: `{s}`{s}, and `{s} {{ … }}`, true when `a` comes before `b`", .{ spelledIn(reader, types[d].src, types[d].name), try implementsLine(diags, types, d, "std::Order"), try stdImport(diags, store, types[d].src), try stdFnHeader(diags, types, d, .ord) });
+    const types = store.typeSlice();
+    const d = infoAt(types, i).decl(i);
+    if (!editableSource(infoAt(types, d).src) or infoAt(types, d).iface != null or infoAt(types, d).pointer or infoAt(types, d).func != null or infoAt(types, d).array != null or infoAt(types, d).c_record != null)
+        return diags.print("`{s}` has no order: compare the values its functions or fields give, or wrap it in a type with `std::Order`", .{try namedIn(diags.arena, types, infoAt(types, i).*, reader)});
+    return diags.print("give `{s}` an order: `{s}`{s}, and `{s} {{ … }}`, true when `a` comes before `b`", .{ spelledIn(reader, infoAt(types, d).src, infoAt(types, d).name), try implementsLine(diags, types, d, "std::Order"), try stdImport(diags, store, infoAt(types, d).src), try stdFnHeader(diags, types, d, .ord) });
 }
 
 /// Gives each interface its functions, as signatures attached to it, with the interface
@@ -453,7 +455,7 @@ pub fn interfaceSigs(arena: Allocator, diags: *diag.List, r: *Resolver, sigs: *s
     const own = try arena.alloc([]const Iface.Slot, n);
     for (own, 0..) |*o, k| {
         o.* = &.{};
-        const t = r.types.list.items[k];
+        const t = r.types.typeAt(k).*;
         const it = t.iface orelse continue;
         const src = t.src;
         var list: std.ArrayList(Iface.Slot) = .empty;
@@ -525,11 +527,11 @@ pub fn interfaceSigs(arena: Allocator, diags: *diag.List, r: *Resolver, sigs: *s
         o.* = list.items;
     }
     // `std::Format`, whose `format` every interface has after its own functions.
-    const format: ?u32 = for (r.types.list.items[0..n], 0..) |t, k| {
+    const format: ?u32 = for (r.types.allTypes()[0..n], 0..) |t, k| {
         if (t.iface != null and t.iface.?.every) break @intCast(k);
     } else null;
     for (0..n) |k| {
-        const t = r.types.list.items[k];
+        const t = r.types.typeAt(k).*;
         const it = t.iface orelse continue;
         var slots: std.ArrayList(Iface.Slot) = .empty;
         try slots.appendSlice(arena, own[k]);
@@ -546,7 +548,7 @@ pub fn interfaceSigs(arena: Allocator, diags: *diag.List, r: *Resolver, sigs: *s
             if (known) |i| {
                 // A type has one function of a name, so the table can't hold two
                 // signatures for it.
-                try nameClash(diags, r.types.list.items, @intCast(k), from.items[i], slots.items[i], a, x, sigs.items);
+                try nameClash(diags, r.types.typeSlice(), @intCast(k), from.items[i], slots.items[i], a, x, sigs.items);
                 continue;
             }
             try from.append(arena, @intCast(a));
@@ -578,7 +580,7 @@ fn nameClash(diags: *diag.List, types: []const TypeInfo, k: u32, pi: u32, p: Ifa
     const a = sigs[p.sig];
     const b = sigs[q.sig];
     if (sameShape(a, b) or erred(a) or erred(b)) return;
-    const t = types[k];
+    const t = infoAt(types, k).*;
     const name = p.decl.name.text;
     // Every interface has `std::Format`'s `format`; a clash with it is reported where the
     // other `format` is declared.
@@ -587,13 +589,13 @@ fn nameClash(diags: *diag.List, types: []const TypeInfo, k: u32, pi: u32, p: Ifa
         return report(diags, t.src, p.decl.name.start, "interface-clash", try diags.print("`{s}` declares `format` as `{f}`, and every interface has `std::Format`'s, `fn (x: Self).format(out: mut String)`, which `${{…}}` calls: a type that implements `{s}` has one `format`, with one signature", .{ ownName(t), ast.FnHeader.of(p.decl), ownName(t) }), "rename it; a value of any interface has `format` already");
     }
     if (pi == k) {
-        return report(diags, t.src, p.decl.name.start, "interface-clash", try diags.print("`{s}` declares `{s}` as `{f}`, and `{s}`, which it extends, declares it `{f}`: a type that implements `{s}` has one `{s}`, with one signature", .{ ownName(t), name, ast.FnHeader.of(p.decl), spelledIn(t.src, types[qi].src, types[qi].name), ast.FnHeader.of(q.decl), ownName(t), name }), try diags.print("remove it here, as `{s}` has `{s}`'s `{s}` already; or rename it", .{ ownName(t), spelledIn(t.src, types[qi].src, types[qi].name), name }));
+        return report(diags, t.src, p.decl.name.start, "interface-clash", try diags.print("`{s}` declares `{s}` as `{f}`, and `{s}`, which it extends, declares it `{f}`: a type that implements `{s}` has one `{s}`, with one signature", .{ ownName(t), name, ast.FnHeader.of(p.decl), spelledIn(t.src, infoAt(types, qi).src, infoAt(types, qi).name), ast.FnHeader.of(q.decl), ownName(t), name }), try diags.print("remove it here, as `{s}` has `{s}`'s `{s}` already; or rename it", .{ ownName(t), spelledIn(t.src, infoAt(types, qi).src, infoAt(types, qi).name), name }));
     }
     for (t.iface.?.extends) |e| {
-        const it = types[e].iface.?;
+        const it = infoAt(types, e).iface.?;
         if (it.reaches(e, pi) and it.reaches(e, qi)) return;
     }
-    try report(diags, t.src, t.name_start, "interface-clash", try diags.print("`{s}` extends `{s}` and `{s}`, which each declare `{s}`, as `{f}` and `{f}`: a type that implements `{s}` has one `{s}`, with one signature", .{ ownName(t), spelledIn(t.src, types[pi].src, types[pi].name), spelledIn(t.src, types[qi].src, types[qi].name), name, ast.FnHeader.of(p.decl), ast.FnHeader.of(q.decl), ownName(t), name }), try diags.print("give the two `{s}` one signature, or rename one of them", .{name}));
+    try report(diags, t.src, t.name_start, "interface-clash", try diags.print("`{s}` extends `{s}` and `{s}`, which each declare `{s}`, as `{f}` and `{f}`: a type that implements `{s}` has one `{s}`, with one signature", .{ ownName(t), spelledIn(t.src, infoAt(types, pi).src, infoAt(types, pi).name), spelledIn(t.src, infoAt(types, qi).src, infoAt(types, qi).name), name, ast.FnHeader.of(p.decl), ast.FnHeader.of(q.decl), ownName(t), name }), try diags.print("give the two `{s}` one signature, or rename one of them", .{name}));
 }
 
 /// What joins a reason to those before it in `wrong`, of `checkCleanups`.
@@ -607,10 +609,10 @@ fn andIt(wrong: std.ArrayList(u8)) []const u8 {
 /// `implementing`; one that doesn't names no function `cleanup`. `checkCloneLine`
 /// checks its written clone hook, if any.
 pub fn checkCleanups(arena: Allocator, diags: *diag.List, types: *Types, decls: u32, sigs: []Signature, implementing: *std.ArrayList(u32)) !void {
-    for (types.list.items[0..decls], 0..) |info, k_| {
+    for (types.allTypes()[0..decls], 0..) |info, k_| {
         if (info.param or info.iface != null or info.func != null) continue;
         const k: u32 = @intCast(k_);
-        const t = try diags.print("{s}{s}", .{ ownName(info), try declParams(diags, types.list.items, k) });
+        const t = try diags.print("{s}{s}", .{ ownName(info), try declParams(diags, types.typeSlice(), k) });
         const found: ?usize = for (sigs, 0..) |sig, j| {
             if (sig.kind == .declared and sig.owner == k and std.mem.eql(u8, sig.short, "cleanup")) break j;
         } else null;
@@ -618,7 +620,7 @@ pub fn checkCleanups(arena: Allocator, diags: *diag.List, types: *Types, decls: 
             const j = found orelse continue;
             // A function of an interface of the module may be named so.
             if (sigs[j].fixed_by != null) continue;
-            try report(diags, sigs[j].src, sigs[j].name_start, "unnamed-interface", try diags.print("`cleanup` is the function of `std::Cleanup`, which the compiler calls as a value goes out of scope, and `{s}` doesn't name `std::Cleanup`", .{ownName(info)}), try diags.print("name it: `{s}`; or rename the function", .{try implementsLine(diags, types.list.items, k, "std::Cleanup")}));
+            try report(diags, sigs[j].src, sigs[j].name_start, "unnamed-interface", try diags.print("`cleanup` is the function of `std::Cleanup`, which the compiler calls as a value goes out of scope, and `{s}` doesn't name `std::Cleanup`", .{ownName(info)}), try diags.print("name it: `{s}`; or rename the function", .{try implementsLine(diags, types.typeSlice(), k, "std::Cleanup")}));
             continue;
         }
         const f = found orelse {
@@ -668,19 +670,19 @@ pub fn checkCleanups(arena: Allocator, diags: *diag.List, types: *Types, decls: 
 /// `instantiate`). Reports two constraints that each declare a function of one name with
 /// different signatures, which no type meets, as a type has one function of a name.
 pub fn constraintSigs(arena: Allocator, diags: *diag.List, types: *Types, sigs: *std.ArrayList(Signature)) !void {
-    for (0..types.list.items.len) |k| try constraintSigsOf(arena, diags, types, sigs, @intCast(k));
+    for (0..types.typeSlice().len) |k| try constraintSigsOf(arena, diags, types, sigs, @intCast(k));
 }
 
 /// `constraintSigs` for type `k` alone, as one made after them (`wire.install`).
 pub fn constraintSigsOf(arena: Allocator, diags: *diag.List, types: *Types, sigs: *std.ArrayList(Signature), k: u32) !void {
     {
-        const t = types.list.items[k];
+        const t = types.typeAt(k).*;
         if (!t.param or t.constraints.len == 0) return;
         const first: usize = sigs.items.len;
         // Where each of `sigs.items[first..]` comes from: the constraint, by its place in
         // `t.constraints`, and its slot.
         var from: std.ArrayList(struct { u32, Iface.Slot }) = .empty;
-        for (t.constraints, 0..) |c, ci| for ([_][]const Iface.Slot{ types.list.items[c].iface.?.slots, types.list.items[c].iface.?.statics }) |list| for (list) |x| {
+        for (t.constraints, 0..) |c, ci| for ([_][]const Iface.Slot{ types.typeAt(c).iface.?.slots, types.typeAt(c).iface.?.statics }) |list| for (list) |x| {
             // A value of any type has `format` already.
             if (x.format) continue;
             const known = for (sigs.items[first..], from.items) |y, yf| {
@@ -693,7 +695,7 @@ pub fn constraintSigsOf(arena: Allocator, diags: *diag.List, types: *Types, sigs
                 const here = ci >= t.inherited_constraints;
                 if (here and !sameShape(a, b) and !erred(a) and !erred(b)) {
                     const ai = t.constraints[yf[0]];
-                    try report(diags, t.src, t.name_start, "interface-clash", try diags.print("`{s}` is constrained by `{s}` and `{s}`, which each declare `{s}`, as `{f}` and `{f}`: a type has one `{s}`, with one signature, so no type implements both", .{ t.name, spelledIn(t.src, types.list.items[ai].src, types.list.items[ai].name), spelledIn(t.src, types.list.items[c].src, types.list.items[c].name), x.decl.name.text, ast.FnHeader.of(yf[1].decl), ast.FnHeader.of(x.decl), x.decl.name.text }), try diags.print("give the two `{s}` one signature, or rename one of them; or constrain `{s}` by one of the two", .{ x.decl.name.text, t.name }));
+                    try report(diags, t.src, t.name_start, "interface-clash", try diags.print("`{s}` is constrained by `{s}` and `{s}`, which each declare `{s}`, as `{f}` and `{f}`: a type has one `{s}`, with one signature, so no type implements both", .{ t.name, spelledIn(t.src, types.typeAt(ai).src, types.typeAt(ai).name), spelledIn(t.src, types.typeAt(c).src, types.typeAt(c).name), x.decl.name.text, ast.FnHeader.of(yf[1].decl), ast.FnHeader.of(x.decl), x.decl.name.text }), try diags.print("give the two `{s}` one signature, or rename one of them; or constrain `{s}` by one of the two", .{ x.decl.name.text, t.name }));
                 }
                 continue;
             }
@@ -715,7 +717,7 @@ pub fn constraintSigsOf(arena: Allocator, diags: *diag.List, types: *Types, sigs
 /// The only written Clone line is the contract of a cleanup type's own hook. The
 /// compiler's structural clone needs no line, even when it needs fields to have one.
 fn checkCloneLine(arena: Allocator, diags: *diag.List, types: *Types, s: u32, sigs: []Signature, decls: []const ast.Fn, out: *std.ArrayList(u32)) !void {
-    const info = types.list.items[s];
+    const info = types.typeAt(s).*;
     if (info.iface != null or info.alias != null) return;
     const on: Target = .{ .std = .clone };
     const named = info.std_ifaces.contains(.clone);
@@ -737,12 +739,12 @@ fn checkCloneLine(arena: Allocator, diags: *diag.List, types: *Types, s: u32, si
     const ret_ok = if (sig.ret) |r| r == .err or (sig.params.len > 0 and (sig.params[0].type == .err or r == sig.params[0].type)) else false;
     if (!(self and ret_ok and sig.view == null and sig.type_params.len == sig.owner_type_params)) {
         const value = if (sig.on_value) sig.params[0].name else valueName("x", name);
-        const t = try diags.print("{s}{s}", .{ name, try declParams(diags, types.list.items, s) });
+        const t = try diags.print("{s}{s}", .{ name, try declParams(diags, types.typeSlice(), s) });
         try report(diags, sig.src, sig.name_start, "signature-mismatch", try diags.print("`{s}` is the copy of `{s}`, which implements `std::Cleanup`, and the compiler calls it to clone a value that holds one, so it is `fn (x: Self).clone() Self`: on a read-only value, with no other parameter, returning the copy", .{ spelledIn(info.src, sig.src, sig.name), name }), try diags.print("declare it `fn ({s}: {s}).clone() {s}`", .{ value, t, t }));
         return;
     }
     var needed: std.ArrayList(Needed) = .empty;
-    try addedNeeds(diags, types.list.items, s, sig, "std::Clone", &needed);
+    try addedNeeds(diags, types.typeSlice(), s, sig, "std::Clone", &needed);
     if (named) {
         sigs[j].fixed_by = "std::Clone";
         try lineExact(diags, types, s, on, needed.items, null);
@@ -752,12 +754,12 @@ fn checkCloneLine(arena: Allocator, diags: *diag.List, types: *Types, s: u32, si
     try clause.appendSlice(arena, "std::Clone");
     for (info.args, 0..) |p, k| {
         var first = true;
-        for (needed.items) |n| if (n.need.parameter == k and !givenBy(types.list.items, p, n.need.bound)) {
+        for (needed.items) |n| if (n.need.parameter == k and !givenBy(types.typeSlice(), p, n.need.bound)) {
             if (first) {
-                try clause.print(arena, "{s}{s}:", .{ if (clause.items.len == "std::Clone".len) " if " else " && ", types.list.items[p.namedIndex().?].name });
+                try clause.print(arena, "{s}{s}:", .{ if (clause.items.len == "std::Clone".len) " if " else " && ", types.typeAt(p.namedIndex().?).name });
                 first = false;
             } else try clause.appendSlice(arena, " &");
-            try clause.print(arena, " {s}", .{targetName(types.list.items, n.need.bound, info.src)});
+            try clause.print(arena, " {s}", .{targetName(types.typeSlice(), n.need.bound, info.src)});
         };
     }
     const written = info.written_implements;
@@ -811,12 +813,12 @@ pub fn conformance(arena: Allocator, diags: *diag.List, types: *Types, decls: u3
     var out: std.ArrayList(u32) = .empty;
     for (0..decls) |k_| {
         const s: u32 = @intCast(k_);
-        const t = types.list.items[s];
+        const t = types.typeAt(s).*;
         // Each error is reported in a file of `t`'s module, where its own names are bare.
         const t_name = ownName(t);
-        const written = try typeNameIn(arena, types.list.items, Type.ofNamed(s), t.src);
+        const written = try typeNameIn(arena, types.typeSlice(), Type.ofNamed(s), t.src);
         for (t.implements, t.implements_at) |ii, at| {
-            const iface = types.list.items[ii];
+            const iface = types.typeAt(ii).*;
             // What its functions' headers constrain the type's parameters by beyond its own
             // constraints: the line's condition says exactly that (design/generics.md, Interfaces and generics).
             var needed: std.ArrayList(Needed) = .empty;
@@ -828,7 +830,7 @@ pub fn conformance(arena: Allocator, diags: *diag.List, types: *Types, decls: u3
                 var want = sigs[x.sig];
                 const found: ?u32 = for (sigs, 0..) |g, k| {
                     if (g.kind == .declared and g.owner == s and std.mem.eql(u8, g.short, want.short))
-                        break twins.forMark(sigs, @intCast(k), want.arrow());
+                        break twins.forMark(sigs[k], @intCast(k), want.arrow());
                 } else null;
                 var expected = ast.FnHeader.of(x.decl);
                 if (want.on_value) {
@@ -839,12 +841,12 @@ pub fn conformance(arena: Allocator, diags: *diag.List, types: *Types, decls: u3
                 // Its types as `t`'s file writes them, `wire::ParseError`, with `t` for `Self`.
                 const shown = try arena.dupe(ast.Param, expected.params);
                 for (shown, want.params[@intFromBool(want.on_value)..]) |*p, q| {
-                    if (q.type != .err) p.type_name.text = try typeNameIn(arena, types.list.items, q.type, t.src);
+                    if (q.type != .err) p.type_name.text = try typeNameIn(arena, types.typeSlice(), q.type, t.src);
                 }
                 expected.params = shown;
                 if (want.ret) |r| if (r != .err) {
                     const bound = if (want.on_value) r else (try types.bindSelf(r, Type.ofNamed(s))).?;
-                    expected.ret = try typeNameIn(arena, types.list.items, bound, t.src);
+                    expected.ret = try typeNameIn(arena, types.typeSlice(), bound, t.src);
                 };
                 const k = found orelse {
                     // The interface's signature isn't known until its type is fixed; the
@@ -858,9 +860,9 @@ pub fn conformance(arena: Allocator, diags: *diag.List, types: *Types, decls: u3
                 const g = sigs[k];
                 // A function the compiler writes (`wire.zig`) has the line's condition, which
                 // its fields were checked against there.
-                if (g.written) try addedNeeds(diags, types.list.items, s, g, spelledIn(g.src, iface.src, iface.name), &needed);
+                if (g.written) try addedNeeds(diags, types.typeSlice(), s, g, spelledIn(g.src, iface.src, iface.name), &needed);
                 if (k >= fn_decls.len) continue;
-                try addedNeeds(diags, types.list.items, s, g, spelledIn(g.src, iface.src, iface.name), &needed);
+                try addedNeeds(diags, types.typeSlice(), s, g, spelledIn(g.src, iface.src, iface.name), &needed);
                 if (want.on_value and g.on_value) {
                     expected.value.?.name.text = g.params[0].name;
                     if (want.view == 0) expected.view = expected.value.?.name.text;
@@ -906,7 +908,7 @@ pub fn conformance(arena: Allocator, diags: *diag.List, types: *Types, decls: u3
             else for (sigs[0..fn_decls.len], 0..) |g, k| {
                 if (g.owner == s and std.mem.eql(u8, g.short, short)) break @intCast(k);
             } else null;
-            const header = try stdFnHeader(diags, types.list.items, s, si);
+            const header = try stdFnHeader(diags, types.typeSlice(), s, si);
             if (!t.std_ifaces.contains(si)) {
                 const k = found orelse continue;
                 const g = sigs[k];
@@ -914,25 +916,25 @@ pub fn conformance(arena: Allocator, diags: *diag.List, types: *Types, decls: u3
                 // `format`: one it writes is the one `${…}` calls only if it names `std::Format`.
                 if (g.fixed_by != null and si != .format) continue;
                 if (si.operator() != null) {
-                    try report(diags, g.src, g.name_start, "unnamed-interface", try diags.print("`{s}` declares `{s}`, but doesn't name `{s}`", .{ t_name, short, si.name() }), try diags.print("name it: `{s}`{s}; or use a named function", .{ try implementsLine(diags, types.list.items, s, si.name()), try stdImport(diags, types, t.src) }));
+                    try report(diags, g.src, g.name_start, "unnamed-interface", try diags.print("`{s}` declares `{s}`, but doesn't name `{s}`", .{ t_name, short, si.name() }), try diags.print("name it: `{s}`{s}; or use a named function", .{ try implementsLine(diags, types.typeSlice(), s, si.name()), try stdImport(diags, types, t.src) }));
                     continue;
                 }
-                try report(diags, g.src, g.name_start, "unnamed-interface", try diags.print("`{s}` is the function of `{s}`, which {s} call{s}, and `{s}` doesn't name `{s}`", .{ short, si.name(), si.grants(), if (si == .hash) "s" else "", t_name, si.name() }), try diags.print("name it: `{s}`; or rename the function", .{try implementsLine(diags, types.list.items, s, si.name())}));
+                try report(diags, g.src, g.name_start, "unnamed-interface", try diags.print("`{s}` is the function of `{s}`, which {s} call{s}, and `{s}` doesn't name `{s}`", .{ short, si.name(), si.grants(), if (si == .hash) "s" else "", t_name, si.name() }), try diags.print("name it: `{s}`; or rename the function", .{try implementsLine(diags, types.typeSlice(), s, si.name())}));
                 continue;
             }
             const at = t.std_at.get(si);
             // A key is found by its hash, then by `==`: equal values must hash alike, and a
             // `hash` the compiler writes reads the fields its `==` compares.
             if (si == .hash and !t.std_ifaces.contains(.eq)) {
-                const line = try implementsLine(diags, types.list.items, s, "std::Equality");
+                const line = try implementsLine(diags, types.typeSlice(), s, "std::Equality");
                 // An `==` it writes already, unnamed, decides `==` once the line names it.
                 const writes_eq = operators.comparison(operator_index, types, .eq, Type.ofNamed(s)) != null;
                 const fix = if (found != null and writes_eq)
                     try diags.print("add `std::Equality` to `{s}`'s line: `{s}`, which names the `==` it writes", .{ t_name, line })
                 else if (found != null)
-                    try diags.print("add `std::Equality` to `{s}`'s line: `{s}`, and write `{s} {{ … }}`, which compares the fields its `hash` reads; or remove `{s}.hash` too, and the compiler writes both from the fields", .{ t_name, line, try stdFnHeader(diags, types.list.items, s, .eq), t_name })
+                    try diags.print("add `std::Equality` to `{s}`'s line: `{s}`, and write `{s} {{ … }}`, which compares the fields its `hash` reads; or remove `{s}.hash` too, and the compiler writes both from the fields", .{ t_name, line, try stdFnHeader(diags, types.typeSlice(), s, .eq), t_name })
                 else if (writes_eq)
-                    try diags.print("add `std::Equality` to `{s}`'s line: `{s}`, which names the `==` it writes, and write `{s} {{ … }}`, {s}", .{ t_name, line, header, try hashHow(diags, types.list.items, s) })
+                    try diags.print("add `std::Equality` to `{s}`'s line: `{s}`, which names the `==` it writes, and write `{s} {{ … }}`, {s}", .{ t_name, line, header, try hashHow(diags, types.typeSlice(), s) })
                 else
                     try diags.print("add `std::Equality` to `{s}`'s line: `{s}`; the compiler then writes its `==` from the fields its `hash` reads", .{ t_name, line });
                 try report(diags, t.src, at, "missing-interface", try diags.print("`{s}` implements `std::Hash` and not `std::Equality`: a map finds a key by its hash, then by `==`, and needs both", .{t_name}), fix);
@@ -941,8 +943,8 @@ pub fn conformance(arena: Allocator, diags: *diag.List, types: *Types, decls: u3
                 switch (si) {
                     .eq => try lineExact(diags, types, s, .{ .std = .eq }, try fieldNeeds(diags, types, s, .eq), "=="),
                     .format => try report(diags, t.src, at, "missing-function", try diags.print("`{s}` names `std::Format`, which a type names only to write its own `format`, and `{s}` has none", .{ t_name, t_name }), try diags.print("declare it: `{s} {{ … }}`, which appends the bytes to `out`; or remove `std::Format` from `{s}`'s line, and the compiler writes `{s}` as a literal", .{ header, t_name, t_name })),
-                    .hash => if (types.list.items[s].own_eq)
-                        try report(diags, t.src, at, "missing-function", try diags.print("`{s}` writes its own `==`, so the compiler can't write its `hash`, which must be equal for the values its `==` finds equal", .{t_name}), try diags.print("declare it: `{s} {{ … }}`, {s}", .{ header, try hashHow(diags, types.list.items, s) }))
+                    .hash => if (types.typeAt(s).own_eq)
+                        try report(diags, t.src, at, "missing-function", try diags.print("`{s}` writes its own `==`, so the compiler can't write its `hash`, which must be equal for the values its `==` finds equal", .{t_name}), try diags.print("declare it: `{s} {{ … }}`, {s}", .{ header, try hashHow(diags, types.typeSlice(), s) }))
                     else
                         try lineExact(diags, types, s, .{ .std = .hash }, try fieldNeeds(diags, types, s, .hash), "hash"),
                     .ord => try report(diags, t.src, at, "missing-operator", try diags.print("`{s}` implements `std::Order`, but does not declare `<`", .{t_name}), try diags.print("declare it: `{s} {{ … }}`, true when `a` comes before `b`", .{header})),
@@ -954,19 +956,19 @@ pub fn conformance(arena: Allocator, diags: *diag.List, types: *Types, decls: u3
             sigs[k].fixed_by = si.name();
             const g = sigs[k];
             switch (si) {
-                .eq => types.list.items[s].own_eq = true,
+                .eq => types.typeAt(s).own_eq = true,
                 .hash => {
-                    types.list.items[s].own_hash = true;
+                    types.typeAt(s).own_hash = true;
                     // Written beside the compiler's `==`, it could find two equal values unlike.
-                    if (t.std_ifaces.contains(.eq) and !types.list.items[s].own_eq) try report(diags, g.src, g.name_start, "own-hash", try diags.print("`{s}` writes its own `hash`, and the compiler writes its `==` from the fields: the two could disagree, and values `==` finds equal must hash alike", .{t_name}), try diags.print("remove `{s}.hash`: the compiler writes it from the fields its `==` compares; or write `==` too: `{s} {{ … }}`, which compares the fields `hash` reads", .{ t_name, try stdFnHeader(diags, types.list.items, s, .eq) }));
+                    if (t.std_ifaces.contains(.eq) and !types.typeAt(s).own_eq) try report(diags, g.src, g.name_start, "own-hash", try diags.print("`{s}` writes its own `hash`, and the compiler writes its `==` from the fields: the two could disagree, and values `==` finds equal must hash alike", .{t_name}), try diags.print("remove `{s}.hash`: the compiler writes it from the fields its `==` compares; or write `==` too: `{s} {{ … }}`, which compares the fields `hash` reads", .{ t_name, try stdFnHeader(diags, types.typeSlice(), s, .eq) }));
                 },
                 else => {},
             }
             if (si == .format) {
-                try addedConstraint(diags, types.list.items, s, g, si.name());
+                try addedConstraint(diags, types.typeSlice(), s, g, si.name());
             } else if (k < fn_decls.len) {
                 var needed: std.ArrayList(Needed) = .empty;
-                try addedNeeds(diags, types.list.items, s, g, si.name(), &needed);
+                try addedNeeds(diags, types.typeSlice(), s, g, si.name(), &needed);
                 try lineExact(diags, types, s, .{ .std = si }, needed.items, null);
             }
             if (si.operator() != null or erred(g)) continue;
@@ -999,15 +1001,15 @@ pub fn conformance(arena: Allocator, diags: *diag.List, types: *Types, decls: u3
 /// an interface that extends it (`implements Job if T: Job`), have it. `s` itself where the
 /// condition gives none.
 fn conditionedThreads(types: *Types, s: u32, k: u32) !Type {
-    const t = types.list.items[s];
+    const t = types.typeAt(s).*;
     var args: ?[]Type = null;
-    for (t.conditions) |c| if (c.on.eql(.{ .iface = k }) and c.bound == .iface and types.list.items[c.bound.iface].std_ifaces.contains(.any_thread)) {
+    for (t.conditions) |c| if (c.on.eql(.{ .iface = k }) and c.bound == .iface and types.typeAt(c.bound.iface).std_ifaces.contains(.any_thread)) {
         if (args == null) args = try types.arena.dupe(Type, t.args);
         if (args.?[c.parameter] != t.args[c.parameter]) continue;
-        var fresh = types.list.items[t.args[c.parameter].namedIndex().?];
+        var fresh = types.typeAt(t.args[c.parameter].namedIndex().?).*;
         fresh.std_ifaces.insert(.any_thread);
         try types.appendType(fresh);
-        args.?[c.parameter] = Type.ofNamed(@intCast(types.list.items.len - 1));
+        args.?[c.parameter] = Type.ofNamed(@intCast(types.typeSlice().len - 1));
     };
     return if (args) |a| types.instance(s, a) else Type.ofNamed(s);
 }
@@ -1019,33 +1021,33 @@ fn conditionedThreads(types: *Types, s: u32, k: u32) !Type {
 fn checkAnyThread(diags: *diag.List, types: *Types, decls: u32) !void {
     for (0..decls) |k_| {
         const s: u32 = @intCast(k_);
-        const t = types.list.items[s];
+        const t = types.typeAt(s).*;
         if (t.src.in_std or t.iface != null) continue;
         const t_name = ownName(t);
         // An interface that extends `std::AnyThread` asks it of each type that implements
         // it: a value of it may go to another task.
-        for (t.implements, t.implements_at) |k, p| if (types.list.items[k].std_ifaces.contains(.any_thread)) {
+        for (t.implements, t.implements_at) |k, p| if (types.typeAt(k).std_ifaces.contains(.any_thread)) {
             // It may add to the table.
             const held = try conditionedThreads(types, s, k);
-            const list = types.list.items;
+            const list = types.typeSlice();
             const b = types.threadBound(held) orelse break;
             // Its own pointer: the word goes on its line, beside what it implements.
             const fix = if (b == .handle and b.handle.holder.base().namedIndex() == held.namedIndex())
-                try diags.print("if the C library allows one `{s}` on different threads, one at a time, say so on its line: `{s}`; if it doesn't, `{s}` can't implement `{s}`: keep {f} in one task, and send it work on a `std::Channel`", .{ t_name, try implementsLine(diags, list, s, "std::AnyThread"), t_name, spelledIn(t.src, list[k].src, list[k].name), diag.an(t_name) })
+                try diags.print("if the C library allows one `{s}` on different threads, one at a time, say so on its line: `{s}`; if it doesn't, `{s}` can't implement `{s}`: keep {f} in one task, and send it work on a `std::Channel`", .{ t_name, try implementsLine(diags, list, s, "std::AnyThread"), t_name, spelledIn(t.src, infoAt(list, k).src, infoAt(list, k).name), diag.an(t_name) })
             else
                 try threadFix(diags, types, b, t.src);
-            try report(diags, t.src, p.start, "thread-bound", try diags.print("`{s}` implements `{s}`, which extends `std::AnyThread`, so a value of it may go to another task, and {s}", .{ t_name, spelledIn(t.src, list[k].src, list[k].name), try threadWhy(diags, types, held, b, t.src) }), fix);
+            try report(diags, t.src, p.start, "thread-bound", try diags.print("`{s}` implements `{s}`, which extends `std::AnyThread`, so a value of it may go to another task, and {s}", .{ t_name, spelledIn(t.src, infoAt(list, k).src, infoAt(list, k).name), try threadWhy(diags, types, held, b, t.src) }), fix);
             break;
         };
         if (!t.std_ifaces.contains(.any_thread)) continue;
-        const list = types.list.items;
+        const list = types.typeSlice();
         const at = t.std_at.get(.any_thread);
         if (handlePointer(list, t) == null and cOwner(list, t) == null) {
             try report(diags, t.src, at, "any-thread-unneeded", try diags.print("`std::AnyThread` speaks for a type's own raw pointers and `c::` types, and `{s}` holds neither: a type with neither has it already, from its fields", .{t_name}), try diags.print("remove `std::AnyThread` from `{s}`'s line", .{t_name}));
             continue;
         }
         if (t.generic != null) for (t.args) |a| {
-            const p = list[a.namedIndex().?];
+            const p = infoAt(list, a.namedIndex().?).*;
             if (p.std_ifaces.contains(.any_thread)) continue;
             try report(diags, t.src, at, "any-thread-field", try diags.print("`{s}` names `std::AnyThread`, which speaks for its own raw pointers and `c::` types only, and its `{s}` could be a type tied to its thread", .{ t_name, p.name }), try diags.print("constrain it where it is declared, `{s}: std::AnyThread`", .{p.name}));
         };
@@ -1066,7 +1068,7 @@ fn checkAnyThread(diags: *diag.List, types: *Types, decls: u32) !void {
 }
 
 fn fieldComparisonLack(diags: *diag.List, types: *const Types, src: *const diag.Source, field: Type, what: []const u8) ![]const u8 {
-    if (types.arrayOf(field.base())) |a| return diags.print("whose items are `{s}`s, which have no {s}", .{ try typeNameIn(diags.arena, types.list.items, a.item, src), what });
+    if (types.arrayOf(field.base())) |a| return diags.print("whose items are `{s}`s, which have no {s}", .{ try typeNameIn(diags.arena, types.typeSlice(), a.item, src), what });
     return diags.print("which has no {s}", .{what});
 }
 
@@ -1078,7 +1080,7 @@ fn fieldComparisonLack(diags: *diag.List, types: *const Types, src: *const diag.
 fn derivedFields(diags: *diag.List, types: *Types, decls: u32) !void {
     for (0..decls) |k_| {
         const s: u32 = @intCast(k_);
-        const t = types.list.items[s];
+        const t = types.typeAt(s).*;
         if (t.iface != null) continue;
         const derive_eq = t.std_ifaces.contains(.eq) and !t.own_eq;
         const derive_hash = t.std_ifaces.contains(.hash) and !t.own_hash and !t.own_eq;
@@ -1089,24 +1091,24 @@ fn derivedFields(diags: *diag.List, types: *Types, decls: u32) !void {
             for (0..vs.len) |v| try lists.append(diags.arena, t.variantRecord(@intCast(v)));
         } else try lists.append(diags.arena, t.record());
         for (lists.items) |r| for (r.fields) |f| {
-            const r_name = try namedIn(diags.arena, types.list.items, r, t.src);
+            const r_name = try namedIn(diags.arena, types.typeSlice(), r, t.src);
             if (derive_eq) if (types.unequalBut(f.type, t.args)) |b| {
                 const why = try fieldComparisonLack(diags, types, t.src, f.type, "`==`");
-                try report(diags, t.src, f.start, "field-equality", try diags.print("`{s}` implements `std::Equality`, whose `==` the compiler writes to compare every field, and `{s}.{s}` is {f}, {s}", .{ t_name, r_name, f.name, diag.an(try typeNameIn(diags.arena, types.list.items, f.type, t.src)), why }), try diags.print("{s}; or write `{s} {{ … }}`, which compares the fields that decide", .{ try equalityFix(diags, types.list.items, b, t.src), try stdFnHeader(diags, types.list.items, s, .eq) }));
+                try report(diags, t.src, f.start, "field-equality", try diags.print("`{s}` implements `std::Equality`, whose `==` the compiler writes to compare every field, and `{s}.{s}` is {f}, {s}", .{ t_name, r_name, f.name, diag.an(try typeNameIn(diags.arena, types.typeSlice(), f.type, t.src)), why }), try diags.print("{s}; or write `{s} {{ … }}`, which compares the fields that decide", .{ try equalityFix(diags, types.typeSlice(), b, t.src), try stdFnHeader(diags, types.typeSlice(), s, .eq) }));
                 continue;
             };
             if (derive_hash) if (types.unhashedField(f.type, t.args)) |b| {
                 // The float is the field, or an optional's item, or inside a type argument.
                 var held = f.type;
                 while (held.isOptional()) held = held.item();
-                const place = if (held == b) "hold it" else try diags.print("hold the `{s}` in `{s}`", .{ try typeNameIn(diags.arena, types.list.items, b, t.src), try typeNameIn(diags.arena, types.list.items, f.type, t.src) });
+                const place = if (held == b) "hold it" else try diags.print("hold the `{s}` in `{s}`", .{ try typeNameIn(diags.arena, types.typeSlice(), b, t.src), try typeNameIn(diags.arena, types.typeSlice(), f.type, t.src) });
                 const fix = if (b.isFloat())
                     try diags.print("{s} as an integer that counts what it measures; or remove `std::Hash` from `{s}`'s line: a float isn't equal to itself when it is NaN, so it can't be part of a key", .{ place, t_name })
                 else
-                    try hashFix(diags, types.list.items, b, t.src);
+                    try hashFix(diags, types.typeSlice(), b, t.src);
                 // An array names its items, which are the cause.
                 const why = try fieldComparisonLack(diags, types, t.src, held, "hash");
-                try report(diags, t.src, f.start, "field-hash", try diags.print("`{s}` implements `std::Hash`, whose `hash` the compiler writes from every field, and `{s}.{s}` is {f}, {s}", .{ t_name, r_name, f.name, diag.an(try typeNameIn(diags.arena, types.list.items, f.type, t.src)), why }), fix);
+                try report(diags, t.src, f.start, "field-hash", try diags.print("`{s}` implements `std::Hash`, whose `hash` the compiler writes from every field, and `{s}.{s}` is {f}, {s}", .{ t_name, r_name, f.name, diag.an(try typeNameIn(diags.arena, types.typeSlice(), f.type, t.src)), why }), fix);
             };
         };
     }
@@ -1116,17 +1118,17 @@ fn derivedFields(diags: *diag.List, types: *Types, decls: u32) !void {
 /// function of interface `iface` (`std::Format`'s `format`), named as `g`'s file writes it,
 /// adds to one of the type's parameters: every type formats, so no condition holds it.
 fn addedConstraint(diags: *diag.List, types: []const TypeInfo, s: u32, g: Signature, iface: []const u8) !void {
-    const d = types[s];
+    const d = infoAt(types, s).*;
     if (d.generic == null or g.type_params.len < d.args.len) return;
     for (d.args, g.type_params[0..d.args.len]) |theirs_t, mine_t| {
-        const theirs = types[theirs_t.namedIndex().?];
-        const mine = types[mine_t.namedIndex() orelse continue];
+        const theirs = infoAt(types, theirs_t.namedIndex().?).*;
+        const mine = infoAt(types, mine_t.namedIndex() orelse continue).*;
         var added: ?[]const u8 = null;
         for (std.enums.values(StdIface)) |si| if (mine.std_ifaces.contains(si) and !theirs.std_ifaces.contains(si)) {
             added = si.name();
         };
         for (mine.constraints) |c| if (std.mem.indexOfScalar(u32, theirs.constraints, c) == null) {
-            added = spelledIn(g.src, types[c].src, types[c].name);
+            added = spelledIn(g.src, infoAt(types, c).src, infoAt(types, c).name);
         };
         if (mine.is_error and !theirs.is_error) added = "std::Error";
         const name = added orelse continue;
@@ -1150,17 +1152,17 @@ pub const Needed = struct {
 /// beyond the type's own constraints: what the line's condition on `iface` must say.
 /// Reports a constraint no condition can say: `std::Error`, `std::AnyThread`, a numeric one.
 fn addedNeeds(diags: *diag.List, types: []const TypeInfo, s: u32, g: Signature, iface: []const u8, out: *std.ArrayList(Needed)) !void {
-    const d = types[s];
+    const d = infoAt(types, s).*;
     if (d.generic == null or g.type_params.len < d.args.len) return;
     const by = try diags.print("`{s}`", .{ownName(g)});
     for (d.args, g.type_params[0..d.args.len], 0..) |theirs_t, mine_t, p| {
-        const theirs = types[theirs_t.namedIndex().?];
-        const mine = types[mine_t.namedIndex() orelse continue];
+        const theirs = infoAt(types, theirs_t.namedIndex().?).*;
+        const mine = infoAt(types, mine_t.namedIndex() orelse continue).*;
         var unsaid: ?[]const u8 = null;
         if (mine.is_error and !theirs.is_error) unsaid = "std::Error";
         // Unless an interface that extends it gives it, which a condition names.
         const extended = for (mine.constraints) |c| {
-            if (types[c].std_ifaces.contains(.any_thread)) break true;
+            if (infoAt(types, c).std_ifaces.contains(.any_thread)) break true;
         } else false;
         if (mine.std_ifaces.contains(.any_thread) and !theirs.std_ifaces.contains(.any_thread) and !extended) unsaid = StdIface.any_thread.name();
         for (std.enums.values(Numeric)) |n| if (mine.numeric.contains(n) and !theirs.numeric.contains(n)) {
@@ -1175,7 +1177,7 @@ fn addedNeeds(diags: *diag.List, types: []const TypeInfo, s: u32, g: Signature, 
         };
         for (mine.constraints) |c| {
             const given = for (theirs.constraints) |k| {
-                if (types[k].iface.?.reaches(k, c)) break true;
+                if (infoAt(types, k).iface.?.reaches(k, c)) break true;
             } else false;
             if (!given) try out.append(diags.arena, .{ .need = .{ .parameter = @intCast(p), .bound = .{ .iface = c } }, .by = by });
         }
@@ -1185,7 +1187,7 @@ fn addedNeeds(diags: *diag.List, types: []const TypeInfo, s: u32, g: Signature, 
 /// What the `==` or the `hash` (`si`) the compiler writes for generic struct or enum `s`
 /// needs of its type parameters: what its fields need (see `Types.needsOf`).
 fn fieldNeeds(diags: *diag.List, types: *Types, s: u32, si: StdIface) ![]const Needed {
-    const t = types.list.items[s];
+    const t = types.typeAt(s).*;
     if (t.generic == null) return &.{};
     var out: std.ArrayList(Needed) = .empty;
     var lists: std.ArrayList(Record) = .empty;
@@ -1195,12 +1197,12 @@ fn fieldNeeds(diags: *diag.List, types: *Types, s: u32, si: StdIface) ![]const N
     for (lists.items) |r| for (r.fields) |f| {
         var needs: std.ArrayList(Types.Need) = .empty;
         try types.needsOf(diags.arena, f.type, t.args, .{ .std = si }, s, &needs);
-        const r_name = try namedIn(diags.arena, types.list.items, r, t.src);
+        const r_name = try namedIn(diags.arena, types.typeSlice(), r, t.src);
         for (needs.items) |n| {
             const known = for (out.items) |x| {
                 if (x.need.parameter == n.parameter and x.need.bound.eql(n.bound)) break true;
             } else false;
-            if (!known) try out.append(diags.arena, .{ .need = n, .by = try diags.print("`{s}.{s}`, {f}", .{ r_name, f.name, diag.an(try typeNameIn(diags.arena, types.list.items, f.type, t.src)) }), .field = true });
+            if (!known) try out.append(diags.arena, .{ .need = n, .by = try diags.print("`{s}.{s}`, {f}", .{ r_name, f.name, diag.an(try typeNameIn(diags.arena, types.typeSlice(), f.type, t.src)) }), .field = true });
         }
     };
     return out.items;
@@ -1209,18 +1211,18 @@ fn fieldNeeds(diags: *diag.List, types: *Types, s: u32, si: StdIface) ![]const N
 /// Whether a type that implements `a` implements `b`.
 fn implies(types: []const TypeInfo, a: Target, b: Target) bool {
     if (a.eql(b)) return true;
-    if (a == .iface and b == .iface) return types[a.iface].iface.?.reaches(a.iface, b.iface);
+    if (a == .iface and b == .iface) return infoAt(types, a.iface).iface.?.reaches(a.iface, b.iface);
     return false;
 }
 
 /// Whether type parameter `p` of a declaration implements `b` for every instance, by its
 /// own constraints.
 fn givenBy(types: []const TypeInfo, p: Type, b: Target) bool {
-    const info = types[p.namedIndex().?];
+    const info = infoAt(types, p.namedIndex().?).*;
     return switch (b) {
         .std => |si| info.std_ifaces.contains(si),
         .iface => |k| for (info.constraints) |c| {
-            if (types[c].iface.?.reaches(c, k)) break true;
+            if (infoAt(types, c).iface.?.reaches(c, k)) break true;
         } else false,
     };
 }
@@ -1229,7 +1231,7 @@ fn givenBy(types: []const TypeInfo, p: Type, b: Target) bool {
 fn targetName(types: []const TypeInfo, x: Target, reader: *const diag.Source) []const u8 {
     return switch (x) {
         .std => |si| si.name(),
-        .iface => |k| spelledIn(reader, types[k].src, types[k].name),
+        .iface => |k| spelledIn(reader, infoAt(types, k).src, infoAt(types, k).name),
     };
 }
 
@@ -1238,8 +1240,8 @@ fn targetName(types: []const TypeInfo, x: Target, reader: *const diag.Source) []
 /// is said (`unstated-condition`), and no more (`unneeded-condition`), counting the type's
 /// own constraints. So the line says exactly which instances implement it.
 pub fn lineExact(diags: *diag.List, types: *Types, s: u32, on: Target, needed: []const Needed, written: ?[]const u8) !void {
-    const list = types.list.items;
-    const t = list[s];
+    const list = types.typeSlice();
+    const t = infoAt(list, s).*;
     if (t.generic == null) return;
     // A condition that had its error says nothing more.
     for (t.condition_errors) |x| if (x.eql(on)) return;
@@ -1279,7 +1281,7 @@ pub fn lineExact(diags: *diag.List, types: *Types, s: u32, on: Target, needed: [
         for (missing.items) |m| if (std.mem.indexOfScalar(u32, params.items, m.need.parameter) == null) try params.append(diags.arena, m.need.parameter);
         var exact = on_path != null and on_path.?.start + on_path.?.text.len <= src.text.len and std.mem.eql(u8, src.text[on_path.?.start..][0..on_path.?.text.len], on_path.?.text);
         for (params.items, 0..) |p, n| {
-            try whole.print(diags.arena, "{s}{s}:", .{ if (n == 0) "if " else " && ", list[t.args[p].namedIndex().?].name });
+            try whole.print(diags.arena, "{s}{s}:", .{ if (n == 0) "if " else " && ", infoAt(list, t.args[p].namedIndex().?).name });
             var first = true;
             var added: std.ArrayList(u8) = .empty;
             for (t.conditions) |c| if (c.on.eql(on) and c.parameter == p) {
@@ -1295,15 +1297,15 @@ pub fn lineExact(diags: *diag.List, types: *Types, s: u32, on: Target, needed: [
             if (added.items.len == 0) continue;
             // Into the part for `p`, or after the last part, or after the interface.
             const part: ?*const ast.Condition = if (had) for (parts.items) |x| {
-                if (std.mem.eql(u8, x.param.name.text, list[t.args[p].namedIndex().?].name)) break x;
+                if (std.mem.eql(u8, x.param.name.text, infoAt(list, t.args[p].namedIndex().?).name)) break x;
             } else null else null;
             if (had and part == null) exact = false;
             const end, const text = if (part) |x|
                 .{ x.end, added.items }
             else if (parts.items.len > 0 or edit.items.len > 0)
-                .{ if (parts.items.len > 0) parts.items[parts.items.len - 1].end else edit.items[0].start, try diags.print(" && {s}:{s}", .{ list[t.args[p].namedIndex().?].name, added.items }) }
+                .{ if (parts.items.len > 0) parts.items[parts.items.len - 1].end else edit.items[0].start, try diags.print(" && {s}:{s}", .{ infoAt(list, t.args[p].namedIndex().?).name, added.items }) }
             else if (on_path) |q|
-                .{ @as(u32, @intCast(q.start + q.text.len)), try diags.print(" if {s}:{s}", .{ list[t.args[p].namedIndex().?].name, added.items }) }
+                .{ @as(u32, @intCast(q.start + q.text.len)), try diags.print(" if {s}:{s}", .{ infoAt(list, t.args[p].namedIndex().?).name, added.items }) }
             else blk: {
                 exact = false;
                 break :blk .{ 0, "" };
@@ -1315,7 +1317,7 @@ pub fn lineExact(diags: *diag.List, types: *Types, s: u32, on: Target, needed: [
             if (same) |e| e.text = try diags.print("{s}{s}", .{ e.text, text }) else try edit.append(diags.arena, .{ .start = end, .end = end, .text = text });
         }
         const m = missing.items[0];
-        const p_name = list[t.args[m.need.parameter].namedIndex().?].name;
+        const p_name = infoAt(list, t.args[m.need.parameter].namedIndex().?).name;
         const says = if (parts.items.len == 0) "for every instance" else try diags.print("if `{s}`", .{try saidText(diags, list, s, on)});
         const who = if (m.field)
             try diags.print("the `{s}` the compiler writes for it {s} {s}, which needs `{s}: {s}`", .{ written orelse "==", if (on.eql(.{ .std = .hash })) "hashes" else if (written != null and std.mem.eql(u8, written.?, "deserialize")) "reads" else if (on == .iface) "writes" else "compares", m.by, p_name, targetName(list, m.need.bound, src) })
@@ -1330,7 +1332,7 @@ pub fn lineExact(diags: *diag.List, types: *Types, s: u32, on: Target, needed: [
     }
     // What is said and not needed.
     for (t.conditions) |c| if (c.on.eql(on)) {
-        const p_name = list[t.args[c.parameter].namedIndex().?].name;
+        const p_name = infoAt(list, t.args[c.parameter].namedIndex().?).name;
         const b_name = targetName(list, c.bound, src);
         const message = if (givenBy(list, t.args[c.parameter], c.bound))
             try diags.print("`{s}` constrains `{s}` by `{s}` where it declares it, so every instance meets `{s}: {s}`: the condition says nothing", .{ t_name, p_name, b_name, p_name, b_name })
@@ -1395,7 +1397,7 @@ fn reflowed(diags: *diag.List, src: *const diag.Source, at: u32, edit: []const d
 /// needs, ` if A: std::Hash && B: std::Hash`, for a fix that adds `si` to its line; nothing
 /// where it needs none, or `s` writes its own.
 fn neededIf(diags: *diag.List, types: []const TypeInfo, s: u32, si: StdIface) ![]const u8 {
-    const t = types[s];
+    const t = infoAt(types, s).*;
     if (t.generic == null or (si != .eq and si != .hash) or (si == .eq and t.own_eq) or (si == .hash and t.own_hash)) return "";
     var needs: std.ArrayList(Types.Need) = .empty;
     if (t.variants) |vs| {
@@ -1405,7 +1407,7 @@ fn neededIf(diags: *diag.List, types: []const TypeInfo, s: u32, si: StdIface) ![
     for (t.args, 0..) |a, p| {
         var first = true;
         for (needs.items) |n| if (n.parameter == p and !givenBy(types, a, n.bound)) {
-            try out.print(diags.arena, "{s} {s}", .{ if (first) (try diags.print("{s}{s}:", .{ if (out.items.len == 0) " if " else " && ", types[a.namedIndex().?].name })) else " &", targetName(types, n.bound, t.src) });
+            try out.print(diags.arena, "{s} {s}", .{ if (first) (try diags.print("{s}{s}:", .{ if (out.items.len == 0) " if " else " && ", infoAt(types, a.namedIndex().?).name })) else " &", targetName(types, n.bound, t.src) });
             first = false;
         };
     }
@@ -1421,12 +1423,12 @@ fn saidIf(diags: *diag.List, types: []const TypeInfo, s: u32, on: Target) ![]con
 
 /// The condition on `on` of struct or enum `s`'s line as it reads, without `if`: `T: A && U: B`.
 fn saidText(diags: *diag.List, types: []const TypeInfo, s: u32, on: Target) ![]const u8 {
-    const t = types[s];
+    const t = infoAt(types, s).*;
     var out: std.ArrayList(u8) = .empty;
     var last: ?u32 = null;
     for (t.conditions) |c| if (c.on.eql(on)) {
         if (last != c.parameter) {
-            try out.print(diags.arena, "{s}{s}:", .{ if (last == null) "" else " && ", types[t.args[c.parameter].namedIndex().?].name });
+            try out.print(diags.arena, "{s}{s}:", .{ if (last == null) "" else " && ", infoAt(types, t.args[c.parameter].namedIndex().?).name });
         } else try out.appendSlice(diags.arena, " &");
         try out.print(diags.arena, " {s}", .{targetName(types, c.bound, t.src)});
         last = c.parameter;
@@ -1438,7 +1440,7 @@ fn saidText(diags: *diag.List, types: []const TypeInfo, s: u32, on: Target) ![]c
 fn lineSaid(diags: *diag.List, types: []const TypeInfo, l: *const BuiltinLine, on: Target) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (l.conditions) |c| if (c.on.eql(on)) {
-        try out.print(diags.arena, "{s} {s}", .{ if (out.items.len == 0) try diags.print("{s}:", .{types[l.param.?.namedIndex().?].name}) else " &", targetName(types, c.bound, l.src) });
+        try out.print(diags.arena, "{s} {s}", .{ if (out.items.len == 0) try diags.print("{s}:", .{infoAt(types, l.param.?.namedIndex().?).name}) else " &", targetName(types, c.bound, l.src) });
     };
     return out.items;
 }
@@ -1516,10 +1518,10 @@ pub fn typeParams(arena: Allocator, diags: *diag.List, types: *Types, type_by_na
         } else if (!src.in_std and (isBuiltinName(name.text) or @import("written_types.zig").isPointerName(name.text))) {
             try builtinName(diags, src, name, "type parameter");
         } else if (typeIndex(type_by_name, file, name.text)) |i| {
-            const t = types.list.items[i];
+            const t = types.typeAt(i).*;
             try report(diags, src, name.start, "shadowing", try diags.print("`{s}` is the name of {s}, at {s}:{d}", .{ name.text, t.kind(), t.src.name, t.line }), "choose another name for the type parameter: a name means one thing throughout a module");
         }
-        o.* = .{ .name = name.text, .type = Type.ofNamed(@intCast(types.list.items.len)) };
+        o.* = .{ .name = name.text, .type = Type.ofNamed(@intCast(types.typeSlice().len)) };
         try types.appendType(.{
             .name = name.text,
             .src = src,
@@ -1572,20 +1574,20 @@ pub fn resolveFields(arena: Allocator, resolver: *Resolver, s: TypeInfo, owner: 
             out.default = d;
         }
         if (resolver.types.ifaceIn(out.type)) |ii| {
-            const iface = spelledIn(s.src, resolver.types.list.items[ii].src, resolver.types.list.items[ii].name);
+            const iface = spelledIn(s.src, resolver.types.typeAt(ii).src, resolver.types.typeAt(ii).name);
             try report(diags, s.src, f.type_name.start, "interface-place", try diags.print("a field can't hold {f}: an interface value is a borrow of a value that implements `{s}`, which only a parameter holds", .{ diag.an(f.type_name.text), iface }), try diags.print("hold a value of the type that implements it; or make `{s}` generic over it, as in `{s}: W` with `{s}` after the struct's name", .{ owner, f.name.text, try anyOf(diags, iface) }));
             out.type = .err;
         }
         // `indirect` holds a struct or an enum, and a type parameter may be any type.
-        if (f.indirect) if (out.type.namedIndex()) |t| if (resolver.types.list.items[t].param) {
-            try report(diags, s.src, f.type_name.start, "indirect-type", try diags.print("`indirect` holds a field's value elsewhere, so that a struct or an enum can hold itself, and the type parameter `{s}` may be any type", .{f.type_name.text}), try diags.print("remove `indirect`: `{s}: {s}`; a generic type that holds itself marks the field of its own type, as in `next: indirect {s}<{s}>`", .{ f.name.text, f.type_name.text, ownName(s), try typeArgsText(arena, resolver.types.list.items, s.args, s.src) }));
+        if (f.indirect) if (out.type.namedIndex()) |t| if (resolver.types.typeAt(t).param) {
+            try report(diags, s.src, f.type_name.start, "indirect-type", try diags.print("`indirect` holds a field's value elsewhere, so that a struct or an enum can hold itself, and the type parameter `{s}` may be any type", .{f.type_name.text}), try diags.print("remove `indirect`: `{s}: {s}`; a generic type that holds itself marks the field of its own type, as in `next: indirect {s}<{s}>`", .{ f.name.text, f.type_name.text, ownName(s), try typeArgsText(arena, resolver.types.typeSlice(), s.args, s.src) }));
             out.indirect = false;
         };
         // A typedef of a number or of a pointer, which the heap holds as no other value
         // (provisional): a struct of the package's holds it there. A written `?` the parser
         // reported (`optionalIndirect`).
         if (f.indirect and out.type != .err and out.type.namedIndex() == null and out.c_written != null and f.type_name.text[0] != '?') {
-            try report(diags, s.src, f.type_name.start, "not-built", try diags.print("`indirect {s}` is not built yet: `{s}` is {s} here, and `indirect` holds a struct or an enum", .{ f.type_name.text, f.type_name.text, if (out.type.isNumber()) try diags.print("`{s}`", .{@tagName(out.type)}) else if (resolver.types.pointee(out.type.base()) != null) "a C pointer" else try diags.print("`{s}`", .{try typeNameIn(arena, resolver.types.list.items, out.type, s.src)}) }), try diags.print("hold it in a struct of the package's, `struct Held {{ value: {s} }}`, and write `{s}: indirect Held`", .{ f.type_name.text, f.name.text }));
+            try report(diags, s.src, f.type_name.start, "not-built", try diags.print("`indirect {s}` is not built yet: `{s}` is {s} here, and `indirect` holds a struct or an enum", .{ f.type_name.text, f.type_name.text, if (out.type.isNumber()) try diags.print("`{s}`", .{@tagName(out.type)}) else if (resolver.types.pointee(out.type.base()) != null) "a C pointer" else try diags.print("`{s}`", .{try typeNameIn(arena, resolver.types.typeSlice(), out.type, s.src)}) }), try diags.print("hold it in a struct of the package's, `struct Held {{ value: {s} }}`, and write `{s}: indirect Held`", .{ f.type_name.text, f.name.text }));
             out.indirect = false;
         }
     }
@@ -1605,9 +1607,9 @@ fn fixOptionalIndirect(resolver: *Resolver, owner: TypeInfo, field: *const ast.F
     }
     if (t == .err or !t.isOptional()) return;
     const ts = resolver.types;
-    const types = ts.list.items;
+    const types = ts.typeSlice();
     const base = t.base();
-    const info = if (base.namedIndex()) |i| &types[i] else null;
+    const info = if (base.namedIndex()) |i| infoAt(types, i) else null;
     if (info) |target| {
         if (target.array) |len| {
             const item = try typeNameIn(diags.arena, types, target.args[0], src);
@@ -1665,8 +1667,8 @@ pub const ResultField = struct {
     result: Type,
 
     pub fn diagnose(r: ResultField, ts: *const Types, diags: *diag.List) !void {
-        const types = ts.list.items;
-        const owner = &types[r.owner];
+        const types = ts.typeSlice();
+        const owner = infoAt(types, r.owner);
         const src = owner.src;
         const success = r.result.base().unionValue();
         const failure = r.result.base().unionError();
@@ -1686,20 +1688,20 @@ pub const ResultField = struct {
 
     fn canHold(r: ResultField, ts: *const Types, t: Type) bool {
         if (t == .void or t == .err or r.field.indirect) return false;
-        if (ts.list.items[r.owner].exported) {
+        if (ts.typeAt(r.owner).exported) {
             if (!@import("exports.zig").scalar(t) and !@import("exports.zig").exportStruct(ts, t)) return false;
         }
         if (ts.sliceIn(t) != null or ts.ifaceIn(t) != null or ts.capabilityIn(t) != null) return false;
         // Don't guess which type a parameter in the proposed layout will become.
-        for (ts.list.items[r.owner].args) |p| if (ts.mentions(t, p)) return false;
+        for (ts.typeAt(r.owner).args) |p| if (ts.mentions(t, p)) return false;
         const target = t.base().namedIndex() orelse return true;
         var visited: Visited = .{};
         defer visited.deinit();
-        return !holdsOwner(ts.list.items, target, r.owner, null, &visited);
+        return !holdsOwner(ts.typeSlice(), target, r.owner, null, &visited);
     }
 
     fn holdsOwner(types: []const TypeInfo, i: u32, owner: u32, path: ?*const TypePath, visited: *Visited) bool {
-        const info = &types[i];
+        const info = infoAt(types, i);
         if ((info.generic orelse i) == owner) return true;
         if (visited.met(i, path)) return false;
         const here: TypePath = .{ .index = i, .parent = path };
@@ -1833,7 +1835,7 @@ pub fn nearStdIfaces(arena: Allocator, types: []const TypeInfo, text: []const u8
     var near: Nearest = .{ .name = lastName(text) };
     for (std.enums.values(StdIface)) |s| near.add(lastName(s.name()), s.name());
     for (std.enums.values(Numeric)) |n| near.add(lastName(n.name()), n.name());
-    for (types) |t| if (t.iface != null and t.public and t.src.in_std and std.mem.eql(u8, t.src.module, "std") and Capability.named(t.name) == null) near.add(lastName(t.name), t.name);
+    for (allInfos(types)) |t| if (t.iface != null and t.public and t.src.in_std and std.mem.eql(u8, t.src.module, "std") and Capability.named(t.name) == null) near.add(lastName(t.name), t.name);
     return near.fix(arena);
 }
 
@@ -1842,7 +1844,7 @@ pub fn nearStdIfaces(arena: Allocator, types: []const TypeInfo, text: []const u8
 pub fn stdStream(r: *Resolver, file: *const FileScope, text: []const u8) bool {
     if (!std.mem.startsWith(u8, text, "std::") or Capability.named(text) != null) return false;
     const i = typeIndex(r.type_by_name, file, text) orelse return false;
-    return r.types.list.items[i].src.in_std and r.types.list.items[i].iface != null;
+    return r.types.typeAt(i).src.in_std and r.types.typeAt(i).iface != null;
 }
 
 /// The fix for a type named where an interface is.
@@ -1920,7 +1922,7 @@ pub fn interfaceNamed(r: *Resolver, file: *const FileScope, p: ast.Path, what: [
     // `implements List`, or `std::List`: a built-in container, not a module's own `List`.
     const bare = if (std.mem.startsWith(u8, p.text, "std::")) p.text["std::".len..] else p.text;
     if (isBuiltinName(bare)) {
-        const own = if (bare.len == p.text.len) if (typeIndex(r.type_by_name, file, p.text)) |i| !r.types.list.items[i].src.in_std else false else false;
+        const own = if (bare.len == p.text.len) if (typeIndex(r.type_by_name, file, p.text)) |i| !r.types.typeAt(i).src.in_std else false else false;
         if (!own) {
             try report(diags, src, p.start, "not-an-interface", try diags.print("`{s}` is a built-in container, a type, and {s} names an interface", .{ bare, what }), not_an_interface_fix);
             return .none;
@@ -1941,27 +1943,27 @@ pub fn interfaceNamed(r: *Resolver, file: *const FileScope, p: ast.Path, what: [
     }
     // `std`'s own modules implement `std::Capability`, as `std::Io` does.
     if (std.mem.startsWith(u8, p.text, "std::") and !(src.in_std and Capability.named(p.text) != null) and !stdStream(r, file, p.text)) {
-        try report(diags, src, p.start, "not-built", try diags.print("`{s}` is not built yet", .{p.text}), try nearStdIfaces(diags.arena, r.types.list.items, p.text));
+        try report(diags, src, p.start, "not-built", try diags.print("`{s}` is not built yet", .{p.text}), try nearStdIfaces(diags.arena, r.types.typeSlice(), p.text));
         return .none;
     }
     if (p.segments > 1) {
         // An interface of another module of the package, as `stats::Sink`.
         const name: ast.Name = .{ .text = p.text, .start = p.start };
-        if (try moduleType(diags, file, name, true, r.type_by_name, r.types.list.items)) |t| {
+        if (try moduleType(diags, file, name, true, r.type_by_name, r.types.typeSlice())) |t| {
             if (t == .err) return .none;
         }
     }
     if (typeIndex(r.type_by_name, file, p.text)) |i| {
-        const info = r.types.list.items[i];
+        const info = r.types.typeAt(i).*;
         if (info.alias != null and r.aliasesInterface(i)) {
             const name: ast.Name = .{ .text = p.text, .start = p.start };
             r.used[i] = true;
             if (info.in_test_file and !file.is_test_file) try testOnlyType(diags, src, name, info);
-            if (!seesType(src, info)) try privateType(diags, r.types.list.items, src, name, info);
+            if (!seesType(src, info)) try privateType(diags, r.types.typeSlice(), src, name, info);
             try r.exposes(src, name, i);
             const t = try r.resolveAlias(i, src, name);
             const k = t.namedIndex() orelse return .none;
-            const target = r.types.list.items[k];
+            const target = r.types.typeAt(k).*;
             if (!src.in_std) if (Capability.named(target.name)) |cap| {
                 try report(diags, src, p.start, "capability-implements", try diags.print("`{s}` names `{s}`: only `std` declares what extends it, a capability, of which {s}", .{ p.text, target.name, cap.source() }), try diags.print("remove `{s}` after {s}", .{ p.text, what }));
                 return .none;
@@ -1974,7 +1976,7 @@ pub fn interfaceNamed(r: *Resolver, file: *const FileScope, p: ast.Path, what: [
             r.used[i] = true;
             if (info.in_test_file and !file.is_test_file) try testOnlyType(diags, src, .{ .text = p.text, .start = p.start }, info);
             // Kept after its error, so a use of the type as the interface's says nothing more.
-            if (!seesType(src, info)) try privateType(diags, r.types.list.items, src, .{ .text = p.text, .start = p.start }, info);
+            if (!seesType(src, info)) try privateType(diags, r.types.typeSlice(), src, .{ .text = p.text, .start = p.start }, info);
             return .{ .iface = i };
         }
         try report(diags, src, p.start, "not-an-interface", try diags.print("`{s}` is {s}, at {s}:{d}, and {s} names an interface", .{ p.text, info.kind(), info.src.name, info.line, what }), not_an_interface_fix);
@@ -1983,7 +1985,7 @@ pub fn interfaceNamed(r: *Resolver, file: *const FileScope, p: ast.Path, what: [
     const import_std = if (file.imported(Modules.root)) "" else ", with `import std` at the top of the file";
     const fix = fix: {
         var near: Nearest = .{ .name = p.text };
-        for (r.types.list.items[0..r.decls]) |t| if (t.iface != null) near.add(spelledIn(src, t.src, t.name), spelledIn(src, t.src, t.name));
+        for (r.types.allTypes()[0..r.decls]) |t| if (t.iface != null) near.add(spelledIn(src, t.src, t.name), spelledIn(src, t.src, t.name));
         if (try near.fix(diags.arena)) |f| break :fix f;
         const s = StdIface.habit(p.text) orelse break :fix try diags.print("declare it, as in `interface {s} {{ fn (x: Self).name() u32 }}`, with the functions a type gives to implement it", .{p.text});
         if (s != .format) break :fix try diags.print("write `{s}`{s}", .{ s.name(), import_std });
@@ -1998,11 +2000,11 @@ pub fn interfaceNamed(r: *Resolver, file: *const FileScope, p: ast.Path, what: [
 /// circle closes, and that link is dropped. One named twice after `extends`, or that
 /// another named there extends, is reported, as after `implements`.
 pub fn resolveExtends(arena: Allocator, r: *Resolver) !void {
-    const types = r.types.list.items[0..r.decls];
+    const types = r.types.allTypes()[0..r.decls];
     // What each interface extends, before a circle drops one, and where each is written.
     const named = try arena.alloc([]const u32, types.len);
     const written = try arena.alloc([]const ast.Path, types.len);
-    for (types, 0..) |t, i| {
+    for (allInfos(types), 0..) |t, i| {
         const it = t.iface orelse continue;
         const file = for (r.files) |*f| {
             if (f.src == t.src) break f;
@@ -2025,7 +2027,7 @@ pub fn resolveExtends(arena: Allocator, r: *Resolver) !void {
             },
             .std_error => try report(r.diags, t.src, p.start, "not-built", "an interface that extends `std::Error` is not built yet: `std::Error` is implemented by error types", "remove it after `extends`; an error type declares `implements std::Error` itself"),
             .std => |s| if (s == .any_thread)
-                types[i].std_ifaces.insert(.any_thread)
+                infoAt(types, i).std_ifaces.insert(.any_thread)
             else if (s == .format)
                 try report(r.diags, t.src, p.start, "format-constraint", "every interface has `std::Format`'s `format` already: `${x}` and `x.format(mut out)` work on a value of any interface", try r.diags.print("remove `std::Format` after `extends`{s}", .{if (it.decl.extends.len == 1) try r.diags.print(": `interface {s} {{`", .{ownName(t)}) else ""}))
             else
@@ -2047,14 +2049,14 @@ pub fn resolveExtends(arena: Allocator, r: *Resolver) !void {
 
         pub fn visit(w: @This(), i: u32) error{OutOfMemory}!void {
             w.state[i] = .open;
-            const it = w.types[i].iface.?;
+            const it = infoAt(w.types, i).iface.?;
             var kept: std.ArrayList(u32) = .empty;
             for (it.extends) |k| {
                 if (w.state[k] == .open) {
                     const at = for (it.decl.extends) |p| {
-                        if (std.mem.eql(u8, p.text, spelledIn(w.types[i].src, w.types[k].src, w.types[k].name))) break p.start;
-                    } else w.types[i].name_start;
-                    try report(w.r.diags, w.types[i].src, at, "extends-itself", try w.r.diags.print("`{s}` extends `{s}`, which extends `{s}`, directly or through others, so each would have to give the other's functions first", .{ ownName(w.types[i]), spelledIn(w.types[i].src, w.types[k].src, w.types[k].name), ownName(w.types[i]) }), try w.r.diags.print("remove `{s}` after `extends`, or the link back from `{s}`", .{ spelledIn(w.types[i].src, w.types[k].src, w.types[k].name), spelledIn(w.types[i].src, w.types[k].src, w.types[k].name) }));
+                        if (std.mem.eql(u8, p.text, spelledIn(infoAt(w.types, i).src, infoAt(w.types, k).src, infoAt(w.types, k).name))) break p.start;
+                    } else infoAt(w.types, i).name_start;
+                    try report(w.r.diags, infoAt(w.types, i).src, at, "extends-itself", try w.r.diags.print("`{s}` extends `{s}`, which extends `{s}`, directly or through others, so each would have to give the other's functions first", .{ ownName(infoAt(w.types, i).*), spelledIn(infoAt(w.types, i).src, infoAt(w.types, k).src, infoAt(w.types, k).name), ownName(infoAt(w.types, i).*) }), try w.r.diags.print("remove `{s}` after `extends`, or the link back from `{s}`", .{ spelledIn(infoAt(w.types, i).src, infoAt(w.types, k).src, infoAt(w.types, k).name), spelledIn(infoAt(w.types, i).src, infoAt(w.types, k).src, infoAt(w.types, k).name) }));
                     continue;
                 }
                 if (w.state[k] == .new) try w.visit(k);
@@ -2065,33 +2067,33 @@ pub fn resolveExtends(arena: Allocator, r: *Resolver) !void {
         }
     };
     const walk: Walk = .{ .r = r, .types = types, .state = state, .arena = arena };
-    for (types, 0..) |t, i| if (t.iface != null and state[i] == .new) try walk.visit(@intCast(i));
+    for (allInfos(types), 0..) |t, i| if (t.iface != null and state[i] == .new) try walk.visit(@intCast(i));
     // Every interface each reaches, nearest first.
-    for (types) |t| {
+    for (allInfos(types)) |t| {
         const it = t.iface orelse continue;
         var all: std.ArrayList(u32) = .empty;
         try all.appendSlice(arena, it.extends);
         var k: usize = 0;
         while (k < all.items.len) : (k += 1) {
-            for (types[all.items[k]].iface.?.extends) |x| {
+            for (infoAt(types, all.items[k]).iface.?.extends) |x| {
                 if (std.mem.indexOfScalar(u32, all.items, x) == null) try all.append(arena, x);
             }
         }
         it.ancestors = all.items;
     }
     // An interface that extends `std::AnyThread`, directly or through another, or is it.
-    for (types) |*t| {
+    for (allInfos(types)) |*t| {
         const it = t.iface orelse continue;
         if (it.threads) t.std_ifaces.insert(.any_thread);
-        for (it.ancestors) |k| if (types[k].std_ifaces.contains(.any_thread) or types[k].iface.?.threads) t.std_ifaces.insert(.any_thread);
+        for (it.ancestors) |k| if (infoAt(types, k).std_ifaces.contains(.any_thread) or infoAt(types, k).iface.?.threads) t.std_ifaces.insert(.any_thread);
     }
     // `extends Io, Scheduler`, where `Io` extends `Scheduler`, says `Scheduler` twice.
-    for (types, 0..) |t, i| {
+    for (allInfos(types), 0..) |t, i| {
         if (t.iface == null) continue;
         for (named[i], written[i]) |k, p| {
             const j = extendedBy(types, named[i], k) orelse continue;
             const rest = try namedOnce(arena, types, t.iface.?.decl.extends, named[i], written[i], &.{});
-            const outer = spelledIn(t.src, types[j].src, types[j].name);
+            const outer = spelledIn(t.src, infoAt(types, j).src, infoAt(types, j).name);
             try report(r.diags, t.src, p.start, "extended-interface", try r.diags.print("`{s}` extends `{s}`, so an interface that extends `{s}` extends `{s}` too, and names only `{s}`", .{ outer, p.text, outer, p.text, outer }), try r.diags.print("remove `{s}`: `interface {s} extends {s} {{`", .{ p.text, ownName(t), rest }));
         }
     }
@@ -2101,7 +2103,7 @@ pub fn resolveExtends(arena: Allocator, r: *Resolver) !void {
 /// other extends, which the fix keeps.
 fn extendedBy(types: []const TypeInfo, ids: []const u32, k: u32) ?u32 {
     const by = for (ids) |j| {
-        if (j != k and std.mem.indexOfScalar(u32, types[j].iface.?.ancestors, k) != null) break j;
+        if (j != k and std.mem.indexOfScalar(u32, infoAt(types, j).iface.?.ancestors, k) != null) break j;
     } else return null;
     // `ancestors` has no circle: the link that closes one is dropped.
     return extendedBy(types, ids, by) orelse by;
@@ -2183,7 +2185,7 @@ pub fn checkImplements(arena: Allocator, r: *Resolver, file: *const FileScope, k
     for (implements, kinds) |p, k| switch (k) {
         .send_sync => _ = try sendSync(r, file, p, "`implements`"),
         .copy => try report(diags, src, p.start, "plain-marker", try diags.print("a type doesn't say it is plain data, so `{s}` names no interface: its fields decide, and a value whose fields are all plain data is copied without a word", .{p.text}), try diags.print("{s}; where a second value of a type that owns something is needed, `.clone()` gives one", .{fix})),
-        .std_other => try report(diags, src, p.start, "not-built", try diags.print("`{s}` is not built yet", .{p.text}), if (try nearStdIfaces(arena, r.types.list.items, p.text)) |near| try diags.print("{s} otherwise {s}", .{ near, fix }) else fix),
+        .std_other => try report(diags, src, p.start, "not-built", try diags.print("`{s}` is not built yet", .{p.text}), if (try nearStdIfaces(arena, r.types.typeSlice(), p.text)) |near| try diags.print("{s} otherwise {s}", .{ near, fix }) else fix),
         .numeric => try report(diags, src, p.start, "numeric-implements", try diags.print("only the built-in numbers meet `{s}`: declaring operators on a type does not make it a number", .{p.text}), try diags.print("{s}; and declare the operators it needs, as `fn (a: {s}) + (b: {s}) {s}`", .{ fix, name, name, name })),
         .lanes => try report(diags, src, p.start, "numeric-implements", try diags.print("only the vector types meet `{s}`, a constraint of `std::simd`'s functions: a type of a program has no lanes", .{p.text}), fix),
         .capability => try report(diags, src, p.start, "capability-implements", try diags.print("only `std` implements `{s}`, a capability, of which {s}", .{ p.text, Capability.named(p.text).?.source() }), fix),
@@ -2227,14 +2229,14 @@ pub fn checkImplements(arena: Allocator, r: *Resolver, file: *const FileScope, k
     };
     // `implements Io, Scheduler`, where `Io` extends `Scheduler`, says `Scheduler` twice.
     for (ifaces.items, at.items) |i, p| {
-        const j = extendedBy(r.types.list.items, ifaces.items, i) orelse continue;
+        const j = extendedBy(r.types.typeSlice(), ifaces.items, i) orelse continue;
         // Beside one that extends it for some instances, an interface may hold for more:
         // `implements Named if T: Named, Titled if T: Titled`, where `Titled` extends `Named`.
         const outer_at = at.items[std.mem.indexOfScalar(u32, ifaces.items, j).?];
         if (!std.mem.eql(u8, try conditionText(arena, implements, parts, outer_at.start), try conditionText(arena, implements, parts, p.start)) and
             (try conditionText(arena, implements, parts, outer_at.start)).len > 0) continue;
-        const rest = try namedOnce(arena, r.types.list.items, implements, ifaces.items, at.items, parts);
-        const outer = spelledIn(src, r.types.list.items[j].src, r.types.list.items[j].name);
+        const rest = try namedOnce(arena, r.types.typeSlice(), implements, ifaces.items, at.items, parts);
+        const outer = spelledIn(src, r.types.typeAt(j).src, r.types.typeAt(j).name);
         // The line as written, its type parameters and conditions with it.
         var head: std.ArrayList(u8) = .empty;
         for (params, 0..) |q, n| {
@@ -2312,7 +2314,7 @@ pub fn builtinConformance(diags: *diag.List, types: *Types, sigs: []Signature, b
     for (types.lines) |*line| {
         const src = line.src;
         for (line.implements, line.implements_at) |ii, at| {
-            const iface = types.list.items[ii];
+            const iface = types.typeAt(ii).*;
             const iface_name = spelledIn(src, iface.src, iface.name);
             for ([_][]const Iface.Slot{ iface.iface.?.slots, iface.iface.?.statics }) |list| for (list) |x| {
                 if (x.format) continue;
@@ -2335,18 +2337,18 @@ pub fn builtinConformance(diags: *diag.List, types: *Types, sigs: []Signature, b
                 }
                 // `?T`'s: the constraints on `T` the header writes are the line's condition.
                 const p = line.param orelse continue;
-                const mine = types.list.items[g.type_params[0].namedIndex().?];
+                const mine = types.typeAt(g.type_params[0].namedIndex().?).*;
                 var said: std.ArrayList(Target) = .empty;
                 for (line.conditions) |c| if (c.on.eql(.{ .iface = ii })) try said.append(diags.arena, c.bound);
                 var wrote: std.ArrayList(Target) = .empty;
                 for (mine.constraints) |c| try wrote.append(diags.arena, .{ .iface = c });
                 for ([_]StdIface{ .eq, .ord, .hash, .clone }) |si| if (mine.std_ifaces.contains(si)) try wrote.append(diags.arena, .{ .std = si });
-                const t_name = types.list.items[p.namedIndex().?].name;
+                const t_name = types.typeAt(p.namedIndex().?).name;
                 for (wrote.items) |w| if (!containsTarget(said.items, w)) {
-                    try report(diags, src, at.start, "unstated-condition", try diags.print("`{s}.{s}` needs `{s}: {s}`, which `{s}`'s line doesn't say of `{s}`: a reader of the line sees every instance implement it", .{ line.name, g.short, t_name, targetName(types.list.items, w, src), line.name, iface_name }), try diags.print("write `{s} if {s}: {s}` on the line", .{ iface_name, t_name, targetName(types.list.items, w, src) }));
+                    try report(diags, src, at.start, "unstated-condition", try diags.print("`{s}.{s}` needs `{s}: {s}`, which `{s}`'s line doesn't say of `{s}`: a reader of the line sees every instance implement it", .{ line.name, g.short, t_name, targetName(types.typeSlice(), w, src), line.name, iface_name }), try diags.print("write `{s} if {s}: {s}` on the line", .{ iface_name, t_name, targetName(types.typeSlice(), w, src) }));
                 };
                 for (said.items) |w| if (!containsTarget(wrote.items, w)) {
-                    try report(diags, src, at.start, "unneeded-condition", try diags.print("`{s}`'s line says `{s}` needs `{s}: {s}`, and `{s}.{s}` doesn't constrain `{s}` by it: the line says what the header needs", .{ line.name, iface_name, t_name, targetName(types.list.items, w, src), line.name, g.short, t_name }), try diags.print("constrain it on the header, `?({s}: {s})`, or remove it from the line", .{ t_name, targetName(types.list.items, w, src) }));
+                    try report(diags, src, at.start, "unneeded-condition", try diags.print("`{s}`'s line says `{s}` needs `{s}: {s}`, and `{s}.{s}` doesn't constrain `{s}` by it: the line says what the header needs", .{ line.name, iface_name, t_name, targetName(types.typeSlice(), w, src), line.name, g.short, t_name }), try diags.print("constrain it on the header, `?({s}: {s})`, or remove it from the line", .{ t_name, targetName(types.typeSlice(), w, src) }));
                 };
             };
         }
@@ -2369,7 +2371,7 @@ pub fn builtinConformance(diags: *diag.List, types: *Types, sigs: []Signature, b
                 for (line.conditions) |c| if (c.on.eql(.{ .std = si })) {
                     if (c.bound.eql(.{ .std = si })) exact = true else others = true;
                 };
-                if (!exact or others) try report(diags, src, at, "builtin-line", try diags.print("the compiler gives `{s}` `{s}` when its item has it, and its line says otherwise", .{ line.name, si.name() }), try diags.print("write `{s} if {s}: {s}`", .{ si.name(), types.list.items[line.param.?.namedIndex().?].name, si.name() }));
+                if (!exact or others) try report(diags, src, at, "builtin-line", try diags.print("the compiler gives `{s}` `{s}` when its item has it, and its line says otherwise", .{ line.name, si.name() }), try diags.print("write `{s} if {s}: {s}`", .{ si.name(), types.typeAt(line.param.?.namedIndex().?).name, si.name() }));
             }
         }
     }
@@ -2391,10 +2393,10 @@ fn lineType(text: []const u8) ?Type {
 /// and follows a module's interface, `std::Equality`, `std::Order` or `std::Hash`, the ones
 /// whose functions the type writes or the compiler writes for it (design/generics.md, Interfaces and generics).
 pub fn lineConditions(r: *Resolver, file: *const FileScope, s: u32, implements: []const ast.Path, parts: []const ast.Condition) !void {
-    const info = r.types.list.items[s];
+    const info = r.types.typeAt(s).*;
     const read = try conditionsOf(r, file, .{ .name = ownName(info), .generic = info.generic != null, .args = info.args, .implements = info.implements, .implements_at = info.implements_at, .std_ifaces = info.std_ifaces, .std_at = info.std_at }, implements, parts);
-    r.types.list.items[s].conditions = read.conditions;
-    r.types.list.items[s].condition_errors = read.failed;
+    r.types.typeAt(s).conditions = read.conditions;
+    r.types.typeAt(s).condition_errors = read.failed;
 }
 
 /// What `conditionsOf` reads a line's conditions against: the type's name, its type
@@ -2436,14 +2438,14 @@ pub fn conditionsOf(r: *Resolver, file: *const FileScope, info: LineHead, implem
             continue;
         }
         const parameter: u32 = for (info.args, 0..) |a, k| {
-            if (std.mem.eql(u8, r.types.list.items[a.namedIndex().?].name, part.param.name.text)) break @intCast(k);
+            if (std.mem.eql(u8, r.types.typeAt(a.namedIndex().?).name, part.param.name.text)) break @intCast(k);
         } else {
             try failed.append(diags.arena, on);
             var names: std.ArrayList(u8) = .empty;
-            for (info.args, 0..) |a, k| try names.print(diags.arena, "{s}`{s}`", .{ if (k == 0) "" else if (k + 1 == info.args.len) " or " else ", ", r.types.list.items[a.namedIndex().?].name });
+            for (info.args, 0..) |a, k| try names.print(diags.arena, "{s}`{s}`", .{ if (k == 0) "" else if (k + 1 == info.args.len) " or " else ", ", r.types.typeAt(a.namedIndex().?).name });
             const message = try diags.print("`{s}` is no type parameter of `{s}`: a condition names one of the type's own, whose type arguments it tests", .{ part.param.name.text, t_name });
             if (info.args.len == 1) {
-                const only = r.types.list.items[info.args[0].namedIndex().?].name;
+                const only = r.types.typeAt(info.args[0].namedIndex().?).name;
                 try diags.addEdit(src, part.param.name.start, "unknown-type-parameter", message, try diags.print("write `{s}`", .{only}), try diags.arena.dupe(diag.Piece, &.{.{ .start = part.param.name.start, .end = @intCast(part.param.name.start + part.param.name.text.len), .text = only }}));
             } else try report(diags, src, part.param.name.start, "unknown-type-parameter", message, try diags.print("write {s} in its place", .{names.items}));
             continue;
@@ -2501,7 +2503,7 @@ fn namedTwice(diags: *diag.List, src: *const diag.Source, name: []const u8, p: a
 /// Why a value of type `t` stays on its thread, `b`, for a message: "`App.db` is a
 /// `std::Mutex<Db>`, and `Db` holds `raw: Ptr<u8>`", "`T` could be a type tied to its thread".
 pub fn threadWhy(diags: *diag.List, ts: *const Types, t: Type, b: Types.ThreadBound, reader: ?*const diag.Source) ![]const u8 {
-    const types = ts.list.items;
+    const types = ts.typeSlice();
     return switch (b) {
         .param => |p| diags.print("`{s}` could be a type tied to its thread", .{try typeNameIn(diags.arena, types, p, reader)}),
         .pointer => |p| diags.print("{f} is a raw pointer, to memory a C library may tie to its thread", .{diag.an(try typeNameIn(diags.arena, types, p, reader))}),
@@ -2521,7 +2523,7 @@ pub fn threadWhy(diags: *diag.List, ts: *const Types, t: Type, b: Types.ThreadBo
 
 /// The fix for a value that stays on its thread, `b`, in the file `reader` (see `threadWhy`).
 pub fn threadFix(diags: *diag.List, ts: *const Types, b: Types.ThreadBound, reader: ?*const diag.Source) ![]const u8 {
-    const types = ts.list.items;
+    const types = ts.typeSlice();
     return switch (b) {
         .param => |p| blk: {
             const name = try typeNameIn(diags.arena, types, p, reader);
@@ -2532,14 +2534,14 @@ pub fn threadFix(diags: *diag.List, ts: *const Types, b: Types.ThreadBound, read
             const name = try typeNameIn(diags.arena, types, p, reader);
             const pass = try diags.print("pass the type that implements `{s}`, or a type parameter constrained by it and `std::AnyThread`", .{name});
             // `std`'s interfaces are not the program's to change.
-            if (types[p.namedIndex().?].src.in_std) break :blk pass;
+            if (infoAt(types, p.namedIndex().?).src.in_std) break :blk pass;
             const k = p.namedIndex().?;
-            break :blk diags.print("if every type that implements `{s}` may go to another task, say so where it is declared: `interface {s} extends std::AnyThread`; or {s}", .{ name, ownName(types[k]), pass });
+            break :blk diags.print("if every type that implements `{s}` may go to another task, say so where it is declared: `interface {s} extends std::AnyThread`; or {s}", .{ name, ownName(infoAt(types, k).*), pass });
         },
         .handle => |h| blk: {
             const i = h.holder.base().namedIndex().?;
-            const d = types[i].decl(i);
-            const holder = types[d];
+            const d = infoAt(types, i).decl(i);
+            const holder = infoAt(types, d).*;
             const theirs = if (holder.src.package) |pkg| (if (pkg.dep) try diags.print(" (the word goes in package `{s}`)", .{pkg.name}) else "") else "";
             // The line as written, an enum's too, with what it implements already.
             break :blk diags.print("if the C library allows one `{s}` on different threads, one at a time, say so on its line: `{s}`{s}; if it doesn't, keep the value in this task, and send it work on a `std::Channel`", .{ spelledIn(reader, holder.src, holder.name), try implementsLine(diags, types, d, "std::AnyThread"), theirs });

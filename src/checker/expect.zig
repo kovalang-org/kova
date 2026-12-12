@@ -46,7 +46,7 @@ pub fn probe(c: *const Checker, i: u32, args: []const *ast.Expr) ?*const ast.Exp
 }
 
 fn isExpect(c: *const Checker, i: u32) bool {
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     return sig.src.in_std and std.mem.eql(u8, sig.src.module, "std::testing") and std.mem.eql(u8, sig.short, "expect");
 }
 
@@ -119,7 +119,7 @@ pub fn check(c: *Checker, expect: u32, e: *const ast.Expr, x: *const ast.Expr) !
 /// The callee of `e`, a call of function `func`, as written, where `check` made it a call of
 /// a helper of `std::testing`: `testing::expect`, which a diagnostic names; else null.
 pub fn writtenCallee(c: *const Checker, func: u32, e: *const ast.Expr) ?[]const u8 {
-    const sig = c.table.sigs[func];
+    const sig = c.table.sigAt(func).*;
     if (!sig.src.in_std or !std.mem.eql(u8, sig.src.module, "std::testing")) return null;
     if (!std.mem.eql(u8, sig.short, "expect_equality") and !std.mem.eql(u8, sig.short, "expect_order")) return null;
     const x = stripParens(e);

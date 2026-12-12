@@ -326,9 +326,9 @@ fn missing(c: *Checker, e: *const ast.Expr, sig: *const Signature, callee: []con
 /// The interface that constrains `t`, a type parameter, with a function on the type, and
 /// that function: `serde::Deserialize` and its `deserialize`. Null for none.
 fn readerSlot(c: *Checker, t: Type, name: ?[]const u8) ?struct { iface: u32, slot: tables.Iface.Slot } {
-    const info = c.table.types()[t.namedIndex().?];
+    const info = c.table.typeAt(t.namedIndex().?).*;
     for (info.constraints) |k| {
-        for (c.table.types()[k].iface.?.statics) |slot| {
+        for (c.table.typeAt(k).iface.?.statics) |slot| {
             if (name == null or std.mem.eql(u8, slot.decl.name.text, name.?)) return .{ .iface = k, .slot = slot };
         }
     }
@@ -352,13 +352,13 @@ fn readerGiven(c: *Checker, e: *const ast.Expr, sig: *const Signature, callee: [
     const r = readerSlot(c, t, null) orelse return false;
     const iface = r.iface;
     const static = r.slot.decl.name.text;
-    const iface_name = try c.named(c.table.types()[iface]);
+    const iface_name = try c.named(c.table.typeAt(iface).*);
     var rest: std.ArrayList(u8) = .empty;
     for (args[0 .. args.len - 1], 0..) |a, k| try rest.print(c.arena, "{s}{s}", .{ if (k == 0) "" else ", ", c.source(a) });
     const written = c.source(reader);
     const read_type: ?Type = if (func.ret) |ret| if (ret.isUnion()) ret.unionValue() else ret else null;
     const owner = try ownedBy(c, reader, static);
-    const shape = c.table.sigs[r.slot.sig].params;
+    const shape = c.table.sigAt(r.slot.sig).params;
     const reads = func.params.len == shape.len and for (func.params, func.modes, shape) |p, m, q| {
         if (p != q.type or (m == .mut) != q.mut) break false;
     } else true;
@@ -453,7 +453,7 @@ pub fn readerBeside(c: *Checker, e: *const ast.Expr, sig: *const Signature, para
             const held = guess[n];
             const held_name = try c.tn(held orelse tp);
             const callee = c.src.text[e.start..nameEnd(e)];
-            const iface_name = try c.named(c.table.types()[r.iface]);
+            const iface_name = try c.named(c.table.typeAt(r.iface).*);
             const of = if (holder.type == tp) try c.print("of `{s}`'s type", .{holder.name}) else try c.print("of `{s}`, worked out from `{s}`", .{ try c.tn(tp), holder.name });
             const wire_test = sig.src.in_std and std.mem.eql(u8, sig.name, "testing::expect_wire");
             const message = try c.print("`{s}` takes no `{s}` function: {s} `{s}.{s}`, the `{s}` {s}{s}", .{ callee, static, if (wire_test) "it calls" else try c.print("`{s}` requires", .{iface_name}), held_name, static, static, of, if (wire_test) try c.print(", which `{s}` requires", .{iface_name}) else "" });

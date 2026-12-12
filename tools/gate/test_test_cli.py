@@ -434,7 +434,7 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.zig', 'tests/probes/static-io/probe.sh', 'src/checker/views.zig'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'src-map', 'core-lint', 'host-lint', 'units', 'py-probes', 'build',
+        self.assertEqual(list(planned), ['doc-links', 'src-map', 'core-lint', 'table-reads', 'host-lint', 'units', 'py-probes', 'build',
                                          'probes'])
         self.assertEqual(planned['build'].why, 'compiler source (src/native/emit.zig, +1 more)')
         self.assertEqual(planned['build'].argv[3:7], ['zig', 'build', 'install', 'cases-runner'])
@@ -759,7 +759,8 @@ class Lints(unittest.TestCase):
         self.assertLessEqual(scripts, {lint.script for lint in t.LINTS.values()})
 
     def test_a_lint_runs_after_a_change_to_what_it_reads_or_to_itself_alone(self):
-        for path, lints in (('src/checker/facts.zig', ['doc-links', 'src-map', 'core-lint', 'host-lint']),
+        for path, lints in (('src/checker/facts.zig', ['doc-links', 'src-map', 'core-lint', 'table-reads', 'host-lint']),
+                            ('src/core/plan.zig', ['doc-links', 'src-map', 'core-lint', 'table-reads', 'host-lint']),
                             ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout']),
                             ('lib/std/kova.toml', ['doc-links', 'std-c-names']),
                             ('vendor/mimalloc/src/static.c', ['doc-links', 'heap-names']),

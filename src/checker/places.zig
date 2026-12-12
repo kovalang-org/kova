@@ -108,13 +108,13 @@ pub fn placeReturn(c: *Checker, r: ast.Return, e: *const ast.Expr, ret: Type, k:
     const written = try resultText(c, sig.*);
     const x = c.source(inner);
     if (sig.iterator and sig.twin) {
-        const dot = try c.named(c.table.sigs[sig.pair.?]);
+        const dot = try c.named(c.table.sigAt(sig.pair.?).*);
         try c.report(e.start, "place-return", try c.print("`{s}` yields `{s} in {s}`, a writable place for the loop's pass, and `{s}` is {s}", .{ try c.named(sig), written, m, x, why }), try c.print("in `{s}`'s body, yield a field or item of `{s}` through a writable path; for example, `yield {s}.…`", .{ dot, m, m }));
         return c.err_expr;
     }
     // A twin is checked from its `.` function's body, where this return is.
     const fix = if (sig.twin)
-        try c.print("`{s}` is checked from this body, of `{s}`: return a place inside `{s}`, a field or an item of it, as `return {s}.…`, which `{s}` reads and `{s}` hands out", .{ try c.named(sig), try c.named(c.table.sigs[sig.pair.?]), m, m, try c.named(c.table.sigs[sig.pair.?]), try c.named(sig) })
+        try c.print("`{s}` is checked from this body, of `{s}`: return a place inside `{s}`, a field or an item of it, as `return {s}.…`, which `{s}` reads and `{s}` hands out", .{ try c.named(sig), try c.named(c.table.sigAt(sig.pair.?).*), m, m, try c.named(c.table.sigAt(sig.pair.?).*), try c.named(sig) })
     else if (c.table.list.isSlice(ret)) try c.print("return a place inside `{s}`, a field or an item of it, as `return {s}.…`; or return a read-only view: drop the `mut` from the result type, `{s} in {s}`", .{ m, m, try c.tn(ret), m }) else try c.print("return a place inside `{s}`, a field or an item of it, as `return {s}.…`; or return a copy: drop the `mut` from the result type, `{s}`", .{ m, m, try c.tn(ret) });
     try c.report(e.start, "place-return", try c.print("`{s}` returns `{s} in {s}`, a place inside `{s}` that the caller changes, and `{s}` is {s}", .{ try c.named(sig), written, m, m, x, why }), fix);
     return c.err_expr;
@@ -124,7 +124,7 @@ pub fn placeReturn(c: *Checker, r: ast.Return, e: *const ast.Expr, ret: Type, k:
 /// call that hands one out.
 fn maybeValue(c: *Checker, e: *const ast.Expr, v: *const C.Expr) bool {
     if (views.maybePlace(c, v) != null) return true;
-    return isPlaceCall(c, e) and v.kind == .call and c.table.sigs[v.kind.call.func].place == .maybe;
+    return isPlaceCall(c, e) and v.kind == .call and c.table.sigAt(v.kind.call.func).place == .maybe;
 }
 
 /// The loop body runs here and may replace the yielded value. Unlike a `return`,
@@ -232,7 +232,7 @@ pub fn callPlace(c: *Checker, e: *const ast.Expr) ?Path {
 fn untried(c: *Checker, e: *const ast.Expr, v: *C.Expr, led: ?*const ast.Expr, fix: Checker.Fix) !bool {
     if (!v.type.isUnion()) return false;
     const other = if (led) |x| try c.print(", and the `try` that leads the line takes `{s}`", .{c.source(x)}) else "";
-    try c.reportFix(e.start, "result-value", try c.print("`{s}` gives `{s}`, a place or an error, so it is changed only past its error, which `try` passes up{s}", .{ c.source(e), try c.resultText(c.table.sigs[v.kind.call.func]), other }), fix);
+    try c.reportFix(e.start, "result-value", try c.print("`{s}` gives `{s}`, a place or an error, so it is changed only past its error, which `try` passes up{s}", .{ c.source(e), try c.resultText(c.table.sigAt(v.kind.call.func).*), other }), fix);
     return true;
 }
 
@@ -269,7 +269,7 @@ pub fn namedCall(c: *Checker, l: ast.Local, e: *const ast.Expr, v: *C.Expr, decl
     const call = if (stripParens(e).kind == .@"try") stripParens(stripParens(e).kind.@"try") else stripParens(e);
     if (try untried(c, call, v, null, try c.fixOf(.{ .start = l.start, .end = l.value.?.end, .text = try c.print("{s}{s}try {s}", .{ c.src.text[l.start..call.start], if (l.value.?.start == e.start) "mut " else "", c.src.text[call.start..l.value.?.end] }), .lead = "pass its error up: write " }))) return null;
     const f = callOf(v);
-    const maybe = c.table.sigs[f].place == .maybe;
+    const maybe = c.table.sigAt(f).place == .maybe;
     if (!try views.checkWritableType(c, l, declared, v, maybe, "")) return null;
     const lies = c.views.within.get(call) orelse &.{};
     try twins.wrote(c, call);
@@ -291,7 +291,7 @@ pub fn readOnlyPlace(c: *Checker, at: u32, i: u32, code: []const u8, what: []con
     if (!isPlaceCall(c, value)) return false;
     const v = b.value;
     if (v.kind != .call and !(v.kind == .@"try" and v.kind.@"try".operand.kind == .call)) return false;
-    const sig = c.table.sigs[callOf(v)];
+    const sig = c.table.sigAt(callOf(v)).*;
     const ty = if (v.type.isUnion()) v.type.unionValue() else v.type;
     const s = try typed_locals.placeSpelling(c, ty, v, l.start, sig.place == .maybe);
     const annotation = if (s) |t| if (t.imports.len == 0) try c.print(": {s}", .{t.text}) else "" else "";
@@ -342,7 +342,7 @@ pub fn standPlace(c: *Checker, a: ast.Assign, root: *const ast.Expr) !?u32 {
             return null;
         }
         const symbol = if (a.op) |op| try c.print("{s}=", .{op.symbol()}) else "=";
-        const what = if (v.kind == .call and v.kind.call.through == null and c.table.sigs[v.kind.call.func].view != null) "a read-only view" else "a new value";
+        const what = if (v.kind == .call and v.kind.call.through == null and c.table.sigAt(v.kind.call.func).view != null) "a read-only view" else "a new value";
         if (try twins.writeError(c, root, v, a.target.start, "assign-target", try c.print("`{s}` gives {s}, no place, so a change to it with `{s}` would be lost", .{ x, what, symbol }))) return null;
         try c.report(a.target.start, "assign-target", try c.print("`{s}` gives {s}, no place, so a change to it with `{s}` would be lost: only a variable, a field or an item of one, or a place a call hands out with `mut` on its result can be on the left", .{ x, what, symbol }), "assign to a `var` by its name, as in `total = 2`, or to a field or an item of one; or hand out a place: `fn (m: mut T)->f(…) mut V in m`");
         return null;
@@ -502,7 +502,7 @@ fn hiddenLocal(c: *Checker, root: *const ast.Expr, v: *C.Expr) !u32 {
     });
     const h: u32 = @intCast(c.locals.items.len - 1);
     const l = &c.locals.items[h];
-    l.binding = .{ .subject = x, .match_at = root.start, .call = f, .maybe = c.table.sigs[f].place == .maybe, .stands = true };
+    l.binding = .{ .subject = x, .match_at = root.start, .call = f, .maybe = c.table.sigAt(f).place == .maybe, .stands = true };
     l.views.lies = lies;
     l.views.holds = lies;
     if (callPlace(c, root)) |p| l.views.origin = .{ .path = p, .exact = false };
@@ -523,7 +523,7 @@ pub fn callNoteSince(c: *Checker, i: u32, errors: usize) !void {
 /// The note that names the signature of function `f`, which returns a view or hands out a
 /// place `in` a parameter: "`Tree.at` returns `mut V in m` (tree.kova:12)", a line of its own.
 fn returnsNote(c: *Checker, f: u32) ![]const u8 {
-    const sig = c.table.sigs[f];
+    const sig = c.table.sigAt(f).*;
     const ret = if (sig.place != .none) try resultText(c, sig) else try c.tn(sig.ret.?);
     const in = if (sig.view) |k| try c.print(" in {s}", .{sig.params[k].name}) else "";
     return c.print("  note: `{s}` returns `{s}{s}` ({s}:{d})\n", .{ try c.named(sig), ret, in, sig.src.name, sig.line });

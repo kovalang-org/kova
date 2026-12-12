@@ -1,6 +1,8 @@
 //! Type-name habits: other languages' type and module names, and the types near an unknown one
 //! for fixes.
 
+const allInfos = @import("../tables.zig").allInfos;
+const infoAt = @import("../tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const C = @import("../../checked.zig");
@@ -160,7 +162,7 @@ pub fn nearModuleTypes(arena: Allocator, near: *Nearest, types: *const std.Strin
         const key = e.key_ptr.*;
         if (prefix.len > 0 and !(std.mem.startsWith(u8, key, prefix) and key.len > prefix.len + 2 and std.mem.eql(u8, key[prefix.len .. prefix.len + 2], "::") and std.mem.indexOf(u8, key[prefix.len + 2 ..], "::") == null)) continue;
         if (prefix.len == 0 and std.mem.indexOf(u8, key, "::") != null) continue;
-        if (!seesType(file.src, infos[e.value_ptr.*])) continue;
+        if (!seesType(file.src, infoAt(infos, e.value_ptr.*).*)) continue;
         near.add(lastName(key), try std.fmt.allocPrint(arena, "{s}::{s}", .{ file.modules.last(m), lastName(key) }));
     }
 }
@@ -170,7 +172,7 @@ pub fn nearModuleTypes(arena: Allocator, near: *Nearest, types: *const std.Strin
 pub fn nearStdTypes(near: *Nearest, types: []const TypeInfo) void {
     inline for (C.Type.integers ++ C.Type.floats ++ [_]C.Type{.bool}) |t| near.add(@tagName(t), @tagName(t));
     near.add("String", "String");
-    for (types, 0..) |t, k| if (t.src.in_std and t.public and t.isDecl(@intCast(k)) and std.mem.eql(u8, t.src.module, "std") and !std.mem.eql(u8, t.name, slice_decl)) {
+    for (allInfos(types), 0..) |t, k| if (t.src.in_std and t.public and t.isDecl(@intCast(k)) and std.mem.eql(u8, t.src.module, "std") and !std.mem.eql(u8, t.name, slice_decl)) {
         const short = lastName(t.name);
         near.add(short, if (isBuiltinName(short)) short else t.name);
     };

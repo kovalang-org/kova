@@ -13,6 +13,7 @@
 //! `void *` beside it is `c_borrow.zig`'s (`contextTaker`). The `export fn` type, and calling one
 //! with `ptr::call`, are `fn_pointers.zig`'s; `f(args)` is `pointer-call` (`pointerCall`).
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const symbols = @import("../c_symbols.zig");
 const Allocator = std.mem.Allocator;
@@ -42,7 +43,7 @@ const fn_pointers = @import("fn_pointers.zig");
 pub fn fnType(ts: *Types, h: *c_header.Header, ft: *const FnType, src: *const diag.Source) error{OutOfMemory}!Type {
     // Two that C says are one are one (`fn_pointers.one`).
     for (ts.c_fns.items) |i| {
-        const r = ts.list.items[i].c_record.?;
+        const r = ts.typeAt(i).c_record.?;
         if (std.mem.eql(u8, r.header, h.path) and fn_pointers.one(r.function.?, ft)) return Type.ofNamed(i);
     }
     const arena = ts.arena;
@@ -58,7 +59,7 @@ pub fn fnType(ts: *Types, h: *c_header.Header, ft: *const FnType, src: *const di
         .pointer_shown = shown,
         .function = ft,
     };
-    const i: u32 = @intCast(ts.list.items.len);
+    const i: u32 = @intCast(ts.typeSlice().len);
     try ts.appendType(.{ .name = shown, .src = src, .public = true, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .c_record = record, .identity_header = .{ .package = h.prefix, .name = if (std.mem.eql(u8, h.prefix, "std")) h.shown else "c.h", .table = &h.table.? } });
     try ts.c_fns.append(ts.bookAllocator(), i);
     return Type.ofNamed(i);
@@ -89,14 +90,14 @@ pub fn typedefFn(td: c_header.Typedef) ?*const FnType {
 pub fn cFunction(types: []const TypeInfo, t: Type) ?*const FnType {
     const p = if (t.isOptional() and t.depth() == 1) t.item() else t;
     const i = p.namedIndex() orelse return null;
-    if (!types[i].pointer or types[i].generic == i) return null;
-    return function(types, types[i].args[0]);
+    if (!infoAt(types, i).pointer or infoAt(types, i).generic == i) return null;
+    return function(types, infoAt(types, i).args[0]);
 }
 
 /// The C function type `t` is, `F`; null for any other type.
 pub fn function(types: []const TypeInfo, t: Type) ?*const FnType {
     const k = t.namedIndex() orelse return null;
-    const r = types[k].c_record orelse return null;
+    const r = infoAt(types, k).c_record orelse return null;
     return r.function;
 }
 
@@ -136,7 +137,7 @@ pub fn value(c: *Checker, e: *const ast.Expr, want: Type) !?*C.Expr {
 /// address of an entry of the `export fn`, with an identical Kova signature or a
 /// compatible C signature, as `want` requires; else the error that says why.
 fn named(c: *Checker, e: *const ast.Expr, i: u32, want: Type, ft: *const FnType) !*C.Expr {
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     if (!c.visible(i)) {
         try c.report(e.start, "test-only", try c.print("`{s}` is declared in the test file {s}, and an ordinary file can't use what a test file declares", .{ try c.named(sig), sig.src.name }), try c.print("move `{s}` to an ordinary file of the module", .{try c.named(sig)}));
         return c.err_expr;
@@ -259,7 +260,7 @@ fn valueMatches(c: *Checker, t: Type, ct: CType) bool {
         .bool => t == .bool,
         .int => |n| t.isInt() and (if (n.char) t == .u8 else t.bits() == n.bits and t.isSigned() == n.signed),
         .float => |bits| (bits == 32 and t == .f32) or (bits == 64 and t == .f64),
-        .record => |spelling| if (t.namedIndex()) |i| if (fn_pointers.markedType(spelling)) |k| k == i else if (c.table.types()[i].c_record) |r| r.function == null and std.mem.eql(u8, r.spelling, spelling) else false else false,
+        .record => |spelling| if (t.namedIndex()) |i| if (fn_pointers.markedType(spelling)) |k| k == i else if (c.table.typeAt(i).c_record) |r| r.function == null and std.mem.eql(u8, r.spelling, spelling) else false else false,
         else => false,
     };
 }
@@ -331,7 +332,7 @@ fn pointee(c: *Checker, q: CType.Pointer) !?Type {
     if (c.file.c) |h| return pointerHere(c.table.list, h, c.src, q);
     const to: Type = switch (q.to.*) {
         .record => |r| Type.ofNamed(fn_pointers.markedType(r) orelse return null),
-        .function => |f| for (c.table.types(), 0..) |info, i| {
+        .function => |f| for (c.table.allTypes(), 0..) |info, i| {
             if (info.c_record) |r| if (r.function == f) break Type.ofNamed(@intCast(i));
         } else return null,
         .pointer => |p| try pointee(c, p) orelse return null,
@@ -361,7 +362,7 @@ fn cSignature(c: *Checker, sig: Signature) ![]const u8 {
 /// `const` where `read_only`.
 fn cText(c: *Checker, t: Type, borrowed: bool, read_only: bool) ![]const u8 {
     const types = c.table.types();
-    if (optionalHandle(types, t)) |i| return c.print("{s}{s} *", .{ if (read_only) "const " else "", lastName(types[i].name) });
+    if (optionalHandle(types, t)) |i| return c.print("{s}{s} *", .{ if (read_only) "const " else "", lastName(infoAt(types, i).name) });
     const base = if (t.isOptional() and t.depth() == 1) t.item() else t;
     if (c.table.list.pointee(base)) |to| {
         if (cFunction(types, base)) |f| return f.spelling;
@@ -382,7 +383,7 @@ fn cText(c: *Checker, t: Type, borrowed: bool, read_only: bool) ![]const u8 {
         .f32 => "float",
         .f64 => "double",
         .bool => "bool",
-        else => if (t.namedIndex()) |i| if (types[i].c_record) |r| r.spelling else lastName(types[i].name) else try c.tn(t),
+        else => if (t.namedIndex()) |i| if (infoAt(types, i).c_record) |r| r.spelling else lastName(infoAt(types, i).name) else try c.tn(t),
     };
     return if (borrowed) c.print("{s} *", .{own}) else own;
 }
@@ -460,7 +461,7 @@ pub fn contextTaker(c: *Checker, args: []const *ast.Expr, t: Type, mut: bool, fo
     for (args) |a| {
         const x = stripParens(a);
         const i = namedFn(c, x) orelse continue;
-        const sig = c.table.sigs[i];
+        const sig = c.table.sigAt(i).*;
         if (!sig.exported) continue;
         if (found.* == null) found.* = i;
         for (sig.params) |p| if (p.type.base() == t and p.mut == mut and !p.own) return i;

@@ -1,5 +1,6 @@
 //! Typed contiguous runs. A descriptor home transports a pointer/count pair;
 //! only the pointer in that pair, or an inline array's source place, backs items.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const F = @import("../facts.zig");
 const G = @import("graph.zig");
@@ -46,7 +47,7 @@ pub fn layout(types: Types, ty: F.ValueTypeId) ?Layout {
         .item_run => layout(types, ty.withMode(.read_view)),
         .slice, .object, .copy_view => blk: {
             if (stored == .array) {
-                const item: F.ValueTypeId = .{ .source = types[ty.source.namedIndex().?].fields[0].type };
+                const item: F.ValueTypeId = .{ .source = declAt(types, ty.source.namedIndex().?).fields[0].type };
                 break :blk .{ .item = item, .stride = stored.array.item.size, .backing = .{ .inline_array = stored.array.count } };
             }
             const d = V.list(types, ty) orelse break :blk null;
@@ -68,7 +69,7 @@ pub fn inlinePlace(body: *const F.Body, place: F.PlaceId) bool {
 
 pub fn byteList(types: Types, ty: F.ValueTypeId) bool {
     const d = V.list(types, ty) orelse return false;
-    return d.item.source == .u8 and types[ty.source.namedIndex().?].fields.len == 4;
+    return d.item.source == .u8 and declAt(types, ty.source.namedIndex().?).fields.len == 4;
 }
 
 pub const Range = struct { start: ?G.Value = null, end: ?G.Value = null, inclusive: bool = false };

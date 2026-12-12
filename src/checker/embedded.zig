@@ -38,7 +38,7 @@ fn replacement(c: *Checker, e: *const ast.Expr, operand: *const ast.Expr, call: 
     if (call.through) |v| {
         if (operand.kind != .call or v.kind != .local or c.table.list.funcOf(v.type).?.modes[0] != .own) return null;
     } else {
-        const sig = c.table.sigs[call.func];
+        const sig = c.table.sigAt(call.func).*;
         if (sig.on_value or sig.params.len != 1 or !sig.params[0].own or sig.view != null) return null;
     }
     const name, const type_args, const args = switch (operand.kind) {
@@ -100,7 +100,7 @@ fn textReader(c: *Checker, value: *const C.Expr) ?[]const u8 {
     if (value.kind != .@"try") return null;
     const call = value.kind.@"try".operand.kind.call;
     if (call.through != null or call.args.len != 1 or call.args[0].kind != .ref) return null;
-    const sig = c.table.sigs[call.func];
+    const sig = c.table.sigAt(call.func).*;
     if (!sig.src.in_std) return null;
     const format_read = sig.on_value and std.mem.eql(u8, sig.src.module, serde) and std.mem.eql(u8, sig.short, "read_text");
     const typed_read = sig.builtin() == .string and std.mem.eql(u8, sig.short, "deserialize");

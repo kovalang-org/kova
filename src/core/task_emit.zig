@@ -14,7 +14,7 @@ pub fn emit(a: std.mem.Allocator, p: *const Plan, record: Task.Record, role: Tas
     if (p.trace and role == .run) g.trace = .stop;
     const payload: G.Value = @fromBackingInt(0);
     const result: G.Value = @fromBackingInt(@backingInt(payload) + 1);
-    const types = p.module.types;
+    const types = p.module.typeDecls();
     switch (role) {
         .run => {
             const worker = p.index.get(record.worker).?;

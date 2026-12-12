@@ -1,6 +1,7 @@
 //! Symbolic names from declaration and interning facts. These
 //! are identities, not fingerprints: changes to a signature, layout, or body
 //! must be validated separately. No offsets, absolute source paths, or intern IDs.
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
@@ -45,7 +46,7 @@ pub fn function(a: Allocator, types: []const TypeInfo, sig: Signature, runtime: 
     namespace(w, sig.src) catch return error.OutOfMemory;
     if (sig.owner) |i| {
         w.writeByte('M') catch return error.OutOfMemory;
-        nominal(w, types[types[i].decl(i)]) catch return error.OutOfMemory;
+        nominal(w, infoAt(types, infoAt(types, i).decl(i)).*) catch return error.OutOfMemory;
     } else if (sig.builtin()) |t| {
         w.writeByte('B') catch return error.OutOfMemory;
         // The generic optional receiver is the built-in ?T family.
@@ -57,7 +58,7 @@ pub fn function(a: Allocator, types: []const TypeInfo, sig: Signature, runtime: 
         w.writeByte('O') catch return error.OutOfMemory;
         part(w, @tagName(op)) catch return error.OutOfMemory;
         for (sig.params) |param| if (param.type.namedIndex()) |i| {
-            if (!types[i].param) nominal(w, types[types[i].decl(i)]) catch return error.OutOfMemory;
+            if (!infoAt(types, i).param) nominal(w, infoAt(types, infoAt(types, i).decl(i)).*) catch return error.OutOfMemory;
         };
     }
     part(w, sig.short) catch return error.OutOfMemory;
@@ -112,7 +113,7 @@ fn writeType(w: *Writer, types: []const TypeInfo, t: Type) Error!bool {
         part(w, @tagName(t)) catch return error.OutOfMemory;
         return true;
     };
-    const s = types[i];
+    const s = infoAt(types, i).*;
     if (s.open or s.param) return false;
     if (s.pointer) {
         w.writeByte('*') catch return error.OutOfMemory;
@@ -143,7 +144,7 @@ fn writeType(w: *Writer, types: []const TypeInfo, t: Type) Error!bool {
         return true;
     }
     w.writeByte('N') catch return error.OutOfMemory;
-    nominal(w, types[s.decl(i)]) catch return error.OutOfMemory;
+    nominal(w, infoAt(types, s.decl(i)).*) catch return error.OutOfMemory;
     return arguments(w, types, s.args);
 }
 
@@ -355,11 +356,11 @@ test "checker separates generated writable twins from legal suffix spellings" {
             std.debug.print("{s}", .{out.written()});
             return error.TestUnexpectedResult;
         };
-        try std.testing.expectEqual(6, module.functions.len);
+        try std.testing.expectEqual(6, module.functionCount());
         var keys: [6][]const u8 = undefined;
         var through: ?u32 = null;
         var item_twin: ?u32 = null;
-        for (module.functions, 0..) |f, i| {
+        for (module.allFunctions(), 0..) |f, i| {
             const k: usize = if (f.owner == null) 5 else if (f.params == 0) 4 else if (std.mem.startsWith(u8, f.name, "through"))
                 @as(usize, 2) + @intFromBool(f.place != .none)
             else
@@ -368,7 +369,7 @@ test "checker separates generated writable twins from legal suffix spellings" {
             if (k == 3) through = @intCast(i);
             keys[k] = f.identity.?;
         }
-        const handed = module.functions[through.?].body.stmts[0].ret.value.?;
+        const handed = module.functionAt(through.?).body.stmts[0].ret.value.?;
         try std.testing.expectEqual(item_twin.?, handed.kind.call.func);
         for (keys, 0..) |key_, i| {
             for (keys[0..i]) |other| try std.testing.expect(!std.mem.eql(u8, key_, other));
@@ -470,7 +471,7 @@ test "checked identities survive independent edits" {
         var roots: [2]C.Function = undefined;
         var used: usize = 0;
         var target: ?u32 = null;
-        for (module.functions) |f| {
+        for (module.allFunctions()) |f| {
             if (!std.mem.eql(u8, f.name, "reach")) continue;
             const callee = f.body.stmts[0].ret.value.?.kind.call.func;
             if (target) |other| try std.testing.expectEqual(other, callee);
@@ -480,9 +481,9 @@ test "checked identities survive independent edits" {
         }
         try std.testing.expectEqual(2, used);
         if (std.mem.order(u8, roots[0].module.?, roots[1].module.?) == .gt) std.mem.swap(C.Function, &roots[0], &roots[1]);
-        const fn_ = module.functions[target.?];
+        const fn_ = module.functionAt(target.?).*;
         // An instance: compiled, after its generic template of the same name.
-        try std.testing.expect(!fn_.generic and for (module.functions[0..target.?]) |g| {
+        try std.testing.expect(!fn_.generic and for (module.allFunctions()[0..target.?]) |g| {
             if (g.generic and std.mem.eql(u8, g.name, fn_.name)) break true;
         } else false);
         var keys: [4][]const u8 = undefined;

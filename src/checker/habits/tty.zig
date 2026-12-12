@@ -86,7 +86,7 @@ fn rawCall(c: *Checker, s: Shape) habits.Error!bool {
 
 /// Whether `s` is `tty::Terminal`.
 fn isTerminal(c: *Checker, s: u32) bool {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     return info.src.in_std and std.mem.eql(u8, info.name, "tty::Terminal");
 }
 
@@ -94,7 +94,7 @@ fn isTerminal(c: *Checker, s: u32) bool {
 fn terminalRet(c: *Checker, name: []const u8) @import("../../checked.zig").Type {
     const s = c.table.stdType("tty::Terminal") orelse return .void;
     const i = c.table.findAttached(s, name) orelse return .void;
-    return c.table.sigs[i].ret orelse .void;
+    return c.table.sigAt(i).ret orelse .void;
 }
 
 /// The fix `text` in place of `m`, a call on a terminal of its function `name`, which fails:
@@ -119,7 +119,7 @@ fn terminalMethod(c: *Checker, m: habits.Method) habits.Error!bool {
     if (!secret and !size and !isOneOf(name, raw_names)) return false;
     _ = try c.argsAlone(m.args);
     const x = c.source(stripParens(m.object));
-    const start = try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.types()[m.s]), name });
+    const start = try c.print("`{s}` has no function `{s}`", .{ try c.named(c.table.typeAt(m.s).*), name });
     const why = if (secret) secret_what else if (size) size_what else raw_what;
     if (terminal and (secret or size)) {
         const fix = if (secret) try terminalFix(c, m, try c.print("{s}->read_secret(1024, io)", .{x}), "read_secret") else try terminalFix(c, m, try c.print("{s}.size(io)", .{x}), "size");
@@ -177,7 +177,7 @@ fn streamCall(c: *Checker, s: Shape) habits.Error!bool {
 
 /// Whether `s` is `fs::FileReader` or `fs::FileWriter`.
 fn isFile(c: *Checker, s: u32) bool {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     return info.src.in_std and (std.mem.eql(u8, info.name, "fs::FileReader") or std.mem.eql(u8, info.name, "fs::FileWriter"));
 }
 
@@ -185,7 +185,7 @@ fn isFile(c: *Checker, s: u32) bool {
 fn fileMethod(c: *Checker, m: habits.Method) habits.Error!bool {
     if (m.on_type or !isFile(c, m.s) or !isOneOf(m.name.text, names) or std.mem.eql(u8, m.name.text, "is_tty")) return false;
     _ = try c.argsAlone(m.args);
-    try c.reportEdit(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`: {s}", .{ try c.named(c.table.types()[m.s]), m.name.text, what }), .{ .start = m.e.start, .end = m.e.end, .text = try c.print("{s}.is_tty(io)", .{c.source(stripParens(m.object))}), .io = true });
+    try c.reportEdit(m.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`: {s}", .{ try c.named(c.table.typeAt(m.s).*), m.name.text, what }), .{ .start = m.e.start, .end = m.e.end, .text = try c.print("{s}.is_tty(io)", .{c.source(stripParens(m.object))}), .io = true });
     return true;
 }
 
@@ -195,12 +195,12 @@ pub fn ttyFieldHabit(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Nam
     if (isOneOf(name.text, &.{ "columns", "rows" }) and (isFile(c, s) or isTerminal(c, s))) {
         const x = c.source(stripParens(object));
         const ask = if (isTerminal(c, s)) try c.print("ask it: `let size = try {s}.size(io)`", .{x}) else try c.print("open the terminal, {s}, then `let size = try terminal.size(io)`", .{open_line});
-        try c.report(name.start, "unknown-field", try c.print("`{s}` has no field `{s}`: {s}", .{ try c.named(c.table.types()[s]), name.text, size_what }), try c.print("{s}, then read `size.{s}`", .{ ask, name.text }));
+        try c.report(name.start, "unknown-field", try c.print("`{s}` has no field `{s}`: {s}", .{ try c.named(c.table.typeAt(s).*), name.text, size_what }), try c.print("{s}, then read `size.{s}`", .{ ask, name.text }));
         return true;
     }
     if (!isFile(c, s) or !isOneOf(name.text, names)) return false;
     const x = c.source(stripParens(object));
-    try c.reportEdit(name.start, "unknown-field", try c.print("`{s}` has no field `{s}`: {s}", .{ try c.named(c.table.types()[s]), name.text, what }), .{ .start = object.start, .end = name.start + @as(u32, @intCast(name.text.len)), .text = try c.print("{s}.is_tty(io)", .{x}), .io = true });
+    try c.reportEdit(name.start, "unknown-field", try c.print("`{s}` has no field `{s}`: {s}", .{ try c.named(c.table.typeAt(s).*), name.text, what }), .{ .start = object.start, .end = name.start + @as(u32, @intCast(name.text.len)), .text = try c.print("{s}.is_tty(io)", .{x}), .io = true });
     return true;
 }
 

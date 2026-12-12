@@ -1,6 +1,7 @@
 //! Shared helpers: functions three subjects or more use: facts about expressions as written, names
 //! and text.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
@@ -80,7 +81,7 @@ fn pointerWithin(types: []const TypeInfo, t: Type, path: ?*const TypePath, visit
     const i = t.base().namedIndex() orelse return false;
     if (visited.met(i, path)) return false;
     const here: TypePath = .{ .index = i, .parent = path };
-    const info = types[i];
+    const info = infoAt(types, i).*;
     // A C function pointer is plain data, as a function value is: no way into a C object.
     if (info.pointer and info.generic != i) return @import("c_callbacks.zig").function(types, info.args[0]) == null;
     if (info.array != null and info.generic != i) return pointerWithin(types, info.args[0], &here, visited);
@@ -134,7 +135,7 @@ pub const TypePath = struct {
 /// raw pointer (`Types.pointerArgText`): not `std`'s, nor the compiler's `Ptr<T>`, `[N]T`, a
 /// function type or a slice.
 pub fn pointerParam(types: []const TypeInfo, decl: u32) bool {
-    const d = types[decl];
+    const d = infoAt(types, decl).*;
     return d.generic == decl and !d.src.in_std and !d.exported and !d.pointer and d.array == null and d.func == null and d.iface == null;
 }
 
@@ -146,10 +147,10 @@ pub fn pointerInstance(types: []const TypeInfo, t: Type) ?struct { decl: u32, pa
     const b = t.base();
     if (b.isUnion()) return pointerInstance(types, b.unionValue()) orelse pointerInstance(types, b.unionError());
     const i = b.namedIndex() orelse return null;
-    const info = types[i];
+    const info = infoAt(types, i).*;
     const g = info.generic orelse return null;
     if (g == i) return null;
-    if (pointerParam(types, g)) for (info.args, types[g].args) |a, p| {
+    if (pointerParam(types, g)) for (info.args, infoAt(types, g).args) |a, p| {
         if (holdsPointer(types, a)) return .{ .decl = g, .param = p, .arg = a, .instance = b };
     };
     for (info.args) |a| if (pointerInstance(types, a)) |x| return x;
@@ -195,9 +196,9 @@ fn namesCRecord(types: []const TypeInfo, t: Type) bool {
     const b = t.base();
     if (b.isUnion()) return namesCRecord(types, b.unionValue()) or namesCRecord(types, b.unionError());
     const i = b.namedIndex() orelse return false;
-    if (types[i].c_record != null) return true;
-    if (types[i].param or types[i].generic == null or types[i].generic == i) return false;
-    for (types[i].args) |a| if (namesCRecord(types, a)) return true;
+    if (infoAt(types, i).c_record != null) return true;
+    if (infoAt(types, i).param or infoAt(types, i).generic == null or infoAt(types, i).generic == i) return false;
+    for (infoAt(types, i).args) |a| if (namesCRecord(types, a)) return true;
     return false;
 }
 
@@ -270,20 +271,20 @@ fn plainAt(types: []TypeInfo, t: Type) Plain {
     if (b == .string) return .string;
     const s = b.namedIndex() orelse return .plain;
     if (heldOf(types, s)) |h| return h.plain;
-    if (types[s].held == .walking) return .cycle;
-    types[s].held = .walking;
-    defer types[s].held = .unknown;
+    if (infoAt(types, s).held == .walking) return .cycle;
+    infoAt(types, s).held = .walking;
+    defer infoAt(types, s).held = .unknown;
     return plainNamed(types, s);
 }
 
 fn plainNamed(types: []TypeInfo, s: u32) Plain {
-    const info = &types[s];
+    const info = infoAt(types, s);
     // A type parameter may be any type, so a generic body copies none for free, but one
     // that a numeric constraint holds to the built-in numbers, or `std::simd`'s to the vectors.
     if (info.param) return if (info.numeric.count() > 0 or info.lanes != null) .plain else .parameter;
     if (info.drops) return .cleanup;
     // A slice is a view: it has no copy of its own, free or not.
-    if (std.mem.eql(u8, types[info.decl(s)].name, slice_decl)) return .slice;
+    if (std.mem.eql(u8, infoAt(types, info.decl(s)).name, slice_decl)) return .slice;
     for (0..lists(info)) |k| for (listAt(info, k), 0..) |f, i| {
         if (f.indirect) return .{ .indirect = .{ .list = @intCast(k), .index = @intCast(i) } };
     };
@@ -326,7 +327,7 @@ fn viewCopiesAt(types: []TypeInfo, t: Type, depth: u32) bool {
 
 fn copiesNamed(types: []TypeInfo, s: u32, depth: u32) bool {
     if (!copiesHere(types, s)) return false;
-    const info = types[s];
+    const info = infoAt(types, s).*;
     for (info.fields) |f| if (!fieldCopiesAt(types, f, depth)) return false;
     for (info.variants orelse &.{}) |v| for (v.fields) |f| if (!fieldCopiesAt(types, f, depth)) return false;
     return true;
@@ -334,9 +335,9 @@ fn copiesNamed(types: []TypeInfo, s: u32, depth: u32) bool {
 
 /// Whether struct or enum `s` keeps its views copies, but for its fields.
 fn copiesHere(types: []const TypeInfo, s: u32) bool {
-    const info = types[s];
+    const info = infoAt(types, s).*;
     if (info.open or info.param or info.pointer or info.iface != null or info.func != null or info.array != null or info.c_record != null or info.drops or info.used_up != null) return false;
-    if (std.mem.eql(u8, types[info.decl(s)].name, slice_decl)) return false;
+    if (std.mem.eql(u8, infoAt(types, info.decl(s)).name, slice_decl)) return false;
     return handlePointer(types, info) == null and cOwner(types, info) == null;
 }
 
@@ -357,7 +358,7 @@ fn copiesInto(types: []const TypeInfo, f: TypeInfo.Field) ?Type {
     const b = f.type.base();
     if (b.isUnion() or b == .string) return null;
     const s = b.namedIndex() orelse return null;
-    if (std.mem.eql(u8, types[types[s].decl(s)].name, slice_decl) and !types[s].param) return null;
+    if (std.mem.eql(u8, infoAt(types, infoAt(types, s).decl(s)).name, slice_decl) and !infoAt(types, s).param) return null;
     return b;
 }
 
@@ -377,16 +378,16 @@ pub const Held = struct {
 /// once. A type that holds itself in place, only in a module with an error before
 /// `checkCycles` makes the cycle's last field `.err`, is never kept.
 pub fn heldOf(types: []TypeInfo, s: u32) ?*const Held {
-    switch (types[s].held) {
+    switch (infoAt(types, s).held) {
         .known => |*h| return h,
         .walking => return null,
-        .unknown => if (!types[s].settled) return null,
+        .unknown => if (!infoAt(types, s).settled) return null,
     }
-    types[s].held = .walking;
-    const info = &types[s];
+    infoAt(types, s).held = .walking;
+    const info = infoAt(types, s);
     for (0..lists(info)) |k| {
         if (!heldWithin(types, listAt(info, k))) {
-            types[s].held = .unknown;
+            infoAt(types, s).held = .unknown;
             return null;
         }
     }
@@ -400,8 +401,8 @@ pub fn heldOf(types: []TypeInfo, s: u32) ?*const Held {
             depth = @max(depth, 1 + in.copies_depth);
         } else if (f.indirect or f.type.base().isUnion()) copies = false;
     };
-    types[s].held = .{ .known = .{ .plain = plainNamed(types, s), .copies = copies, .copies_depth = depth } };
-    return &types[s].held.known;
+    infoAt(types, s).held = .{ .known = .{ .plain = plainNamed(types, s), .copies = copies, .copies_depth = depth } };
+    return &infoAt(types, s).held.known;
 }
 
 /// How many lists of fields `info` has: its own, then each variant's (see `listAt`).

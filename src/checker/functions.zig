@@ -71,7 +71,7 @@ pub const anon_read = "; the anonymous function reads it where the function is m
 /// arguments. The expected function type supplies any remaining ones. A function that
 /// returns a view has no value.
 pub fn funcValue(c: *Checker, e: *const ast.Expr, i: u32, on: ?Type) !*C.Expr {
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     if (!c.visible(i)) {
         try c.report(e.start, "test-only", try c.print("`{s}` is declared in the test file {s}, and an ordinary file can't use what a test file declares", .{ try c.named(sig), sig.src.name }), try c.print("move `{s}` to an ordinary file of the module", .{try c.named(sig)}));
         return c.err_expr;
@@ -224,7 +224,7 @@ fn genericValueFix(c: *Checker, e: *const ast.Expr, sig: Signature, bound: []con
     const fallback = "write a matching function type on the binding, or give the enclosing call a typed argument that determines it";
     const args = try c.arena.alloc(Type, bound.len);
     for (sig.type_params, bound, args) |p, b, *a| {
-        const info = c.table.types()[p.namedIndex().?];
+        const info = c.table.typeAt(p.namedIndex().?).*;
         a.* = b orelse if (info.numeric.count() != 0) @import("numeric.zig").exampleType(info.numeric) orelse return fallback else return fallback;
     }
     const errors = c.diags.items.items.len;
@@ -279,7 +279,7 @@ pub fn callbackInterfaceFix(c: *Checker, value: *const C.Expr, wanted: Type) !?[
         mismatch = k;
     }
     const k = mismatch orelse return null;
-    return try concreteParameterFix(c, c.table.sigs[value.kind.func.func], k, to.params[k]);
+    return try concreteParameterFix(c, c.table.sigAt(value.kind.func.func).*, k, to.params[k]);
 }
 
 /// Unlike call arguments, the parts of a function type don't wrap or convert.
@@ -296,8 +296,8 @@ fn matchType(c: *Checker, params: []const Type, bound: []?Type, written: Type, w
         return true;
     }
     if (wanted.isOptional()) return false;
-    const p = c.table.types()[written.namedIndex() orelse return written == wanted];
-    const a = c.table.types()[wanted.namedIndex() orelse return false];
+    const p = c.table.typeAt(written.namedIndex() orelse return written == wanted).*;
+    const a = c.table.typeAt(wanted.namedIndex() orelse return false).*;
     if (p.generic == null) return written == wanted;
     if (p.generic != a.generic) return false;
     // An `AnyPtr` is no `Ptr<T>` (`calls.unify`).
@@ -445,7 +445,7 @@ pub fn anonArg(c: *Checker, call: *const ast.Expr, sig: *const Signature, arg: *
         return null;
     }
     const t = want orelse {
-        const of = c.table.types()[c.table.list.firstUnbound(sig.type_params, bound, generic).?.namedIndex().?].name;
+        const of = c.table.typeAt(c.table.list.firstUnbound(sig.type_params, bound, generic).?.namedIndex().?).name;
         try c.report(arg.start, "type-argument-unknown", try c.print("`{s}` can't work out `{s}` from its arguments: the types this anonymous function writes fill in its parameter's type, `{s}`, and don't have its shape", .{ try c.named(sig), of, try c.tn(generic) }), try c.print("write its header in the shape of `{s}`, with the type `{s}` stands for in its place", .{ try c.tn(generic), of }));
         return null;
     };
@@ -495,7 +495,7 @@ fn anonHeader(c: *Checker, a: ast.Anon, f: Types.FuncType) ![]const u8 {
 /// the first free letter from `a`.
 fn paramName(c: *Checker, t: Type, taken: *std.ArrayList([]const u8)) ![]const u8 {
     const of_type: ?[]const u8 = if (t.base().namedIndex()) |i| blk: {
-        const info = c.table.types()[i];
+        const info = c.table.typeAt(i).*;
         if (info.param or info.func != null or info.array != null or std.mem.eql(u8, info.name, slice_decl)) break :blk null;
         const tail = if (std.mem.lastIndexOf(u8, info.name, "::")) |k| info.name[k + 2 ..] else info.name;
         const bare = tail[0 .. std.mem.indexOfScalar(u8, tail, '<') orelse tail.len];
@@ -642,7 +642,7 @@ fn passesOn(c: *Checker, call: *const ast.Expr, callee: []const u8, param: []con
 /// stands for `t`, named `name`, or after the type of its first parameter when null.
 fn passesOnTo(c: *Checker, call: *const ast.Expr, callee: []const u8, param: []const u8, arg: *const ast.Expr, t: Type, name: ?[]const u8, k: C.Call) !bool {
     if (k.through != null) return false;
-    const sig = c.table.sigs[k.func];
+    const sig = c.table.sigAt(k.func).*;
     if (sig.view != null or sig.kind != .declared) return false;
     const inferred = sig.type_params.len > sig.owner_type_params;
     if (inferred) {

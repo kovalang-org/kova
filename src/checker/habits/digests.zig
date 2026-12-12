@@ -24,7 +24,7 @@ pub fn check(c: *Checker, body: []const ast.Stmt, errors: usize) !void {
         if (l.anon.capture or l.in_unreachable_code or l.reads == 0 or bound.value.kind != .call) continue;
         const call = bound.value.kind.call;
         if (call.through != null or call.args.len != 0) continue;
-        const sig = c.table.sigs[call.func];
+        const sig = c.table.sigAt(call.func).*;
         if (!sig.src.in_std) continue;
         for (digests) |d| if (eq(u8, sig.name, d.constructor)) {
             try candidates.put(c.arena, bound.decl.start, d);

@@ -195,7 +195,7 @@ const PathWalk = struct {
 
 /// Whether a pair of functions is named `name`.
 fn paired(table: *const Table, name: []const u8) bool {
-    for (table.sigs) |s| if (s.pair != null and std.mem.eql(u8, s.short, name)) return true;
+    for (table.allSigs()) |s| if (s.pair != null and std.mem.eql(u8, s.short, name)) return true;
     return false;
 }
 
@@ -207,8 +207,7 @@ pub fn taken(c: *const Checker, e: *const ast.Expr) bool {
 
 /// Selects the signature of a pair with the requested mark. A declaration with no twin
 /// stays as written, so its caller can diagnose a mismatch.
-pub fn forMark(sigs: []const Signature, i: u32, arrow: bool) u32 {
-    const sig = sigs[i];
+pub fn forMark(sig: Signature, i: u32, arrow: bool) u32 {
     const other = sig.pair orelse return i;
     return if (arrow == sig.arrow()) i else other;
 }
@@ -216,8 +215,8 @@ pub fn forMark(sigs: []const Signature, i: u32, arrow: bool) u32 {
 /// Function `i`, called by `e` on a value, or the other of its pair, as the call's mark says.
 /// Notes a call of a twin written with `->` (see `onlyRead`).
 pub fn chosen(c: *Checker, e: *const ast.Expr, i: u32) !u32 {
-    const k = forMark(c.table.sigs, i, taken(c, e));
-    const sig = c.table.sigs[k];
+    const k = forMark(c.table.sigAt(i).*, i, taken(c, e));
+    const sig = c.table.sigAt(k).*;
     if (sig.twin and !sig.iterator and e.kind.method_call.arrow) {
         for (c.twins.arrowed.items) |x| {
             if (x == e) break;
@@ -293,7 +292,7 @@ fn dotToArrow(c: *Checker, call: anytype) ?diag.Piece {
 pub fn writeError(c: *Checker, e: *const ast.Expr, v: *const C.Expr, at: u32, code: []const u8, message: []const u8) !bool {
     const x = stripParens(e);
     if (x.kind != .method_call or v.kind != .call or v.kind.call.through != null) return false;
-    const sig = c.table.sigs[v.kind.call.func];
+    const sig = c.table.sigAt(v.kind.call.func).*;
     if (sig.pair == null) return unmarked(c, x, sig);
     if (sig.twin) return false;
     const call = x.kind.method_call;
@@ -333,7 +332,7 @@ pub fn habit(c: *Checker, e: *const ast.Expr, s: u32, name: []const u8) !bool {
     const mark = if (row.arrow) "->" else ".";
     const why = if (std.mem.eql(u8, row.to, "at")) "the item that must exist" else "the item that may be absent";
     const piece = try c.arena.dupe(diag.Piece, &.{.{ .start = call.object.end, .end = call.name.start + @as(u32, @intCast(name.len)), .text = try c.print("{s}{s}", .{ mark, row.to }) }});
-    try c.reportFix(call.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`: `.{s}` reads {s}, and `->{s}` hands it out to change", .{ try c.named(c.table.types()[s]), name, row.to, why, row.to }), .{ .text = try c.print("write `{s}{s}{s}{s}`", .{ c.source(call.object), mark, row.to, c.src.text[call.name.start + name.len .. e.end] }), .edit = piece });
+    try c.reportFix(call.name.start, "unknown-function", try c.print("`{s}` has no function `{s}`: `.{s}` reads {s}, and `->{s}` hands it out to change", .{ try c.named(c.table.typeAt(s).*), name, row.to, why, row.to }), .{ .text = try c.print("write `{s}{s}{s}{s}`", .{ c.source(call.object), mark, row.to, c.src.text[call.name.start + name.len .. e.end] }), .edit = piece });
     return true;
 }
 

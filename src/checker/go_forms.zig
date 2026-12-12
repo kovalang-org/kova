@@ -59,7 +59,7 @@ pub fn ret(c: *Checker, r: ast.Return) !void {
     }
     // A struct of as many fields: each value by its field's name, in order.
     if (result.namedIndex()) |k| {
-        const info = c.table.types()[k];
+        const info = c.table.typeAt(k).*;
         if (info.variants == null and !info.param and info.fields.len == r.go_more.len + 1) {
             var literal: std.ArrayList(u8) = .empty;
             try literal.print(c.arena, "{s}{{ ", .{try c.tn(result)});
@@ -137,7 +137,7 @@ fn isNil(e: *const ast.Expr) bool {
 
 /// The name of the first variant of the error type `t`, an enum.
 fn firstVariant(c: *Checker, t: C.Type) ?[]const u8 {
-    const info = c.table.types()[t.namedIndex() orelse return null];
+    const info = c.table.typeAt(t.namedIndex() orelse return null).*;
     const variants = info.variants orelse return null;
     if (variants.len == 0) return null;
     return variants[0].name.text;

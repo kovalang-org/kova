@@ -131,7 +131,7 @@ fn drop(c: *Checker, s: Shape) habits.Error!bool {
 fn dropMethod(c: *Checker, m: habits.Method) habits.Error!bool {
     if (m.on_type or m.args.len > 0 or !std.mem.eql(u8, m.name.text, "drop")) return false;
     const freed = try freedBy(c, m.object, Type.ofNamed(m.s));
-    try c.report(m.name.start, "cleanup-call", try c.print("`{s}` has no function `drop`: `{s}` {s}", .{ try c.named(c.table.types()[m.s]), c.source(m.object), try freedHow(c, freed.held, freed.when) }), freed.fix);
+    try c.report(m.name.start, "cleanup-call", try c.print("`{s}` has no function `drop`: `{s}` {s}", .{ try c.named(c.table.typeAt(m.s).*), c.source(m.object), try freedHow(c, freed.held, freed.when) }), freed.fix);
     return true;
 }
 
@@ -307,7 +307,7 @@ fn swapOn(c: *Checker, e: *const ast.Expr, t: Type) habits.Error!bool {
         "`mem::replace` moves the value out of a place and leaves another in its place"
     else
         return false;
-    if (t.namedIndex()) |s| if (c.table.findAttached(s, name) != null or c.table.types()[s].field(name) != null) return false;
+    if (t.namedIndex()) |s| if (c.table.findAttached(s, name) != null or c.table.typeAt(s).field(name) != null) return false;
     if (c.table.isRejected(try c.tn(t), name)) return false;
     const a = try c.argsAlone(call.args);
     const texts = try std.mem.concat(c.arena, []const u8, &.{ &.{c.source(stripParens(call.object))}, a.texts });

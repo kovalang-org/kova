@@ -108,7 +108,7 @@ pub fn typeCall(c: *Checker, e: *const ast.Expr, t: Type) !?Method {
     const name = call.name.text;
     const ty = @tagName(t);
     if (c.table.findBuiltin(t, name)) |i| {
-        const sig = c.table.sigs[i];
+        const sig = c.table.sigAt(i).*;
         if (!sig.on_value) return .{ .call = try c.checkArgs(i, e, call.name.start, null, null, call.args, try c.boundBy(i, t, false)) orelse return null };
         // `f32x8.sum(v)`: a function of a value, called on it.
         for (call.args) |a| try c.argAlone(a);

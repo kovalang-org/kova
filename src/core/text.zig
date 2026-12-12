@@ -1,5 +1,6 @@
 //! Typed text recipes: select from value types and static formatting options,
 //! then append to the destination String.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const F = @import("../facts.zig");
 const G = @import("graph.zig");
@@ -115,7 +116,7 @@ pub fn recipe(types: Types, ty: F.ValueTypeId, style: Style, dynamic_places: boo
     if (shape == .optional) return .{ .optional = shape.optional.payload };
     if (shape == .address or shape == .result or shape == .unit or shape == .raw_pointer) return .aggregate_literal;
     if (ty.source.isOptional() or ty.source.isUnion()) return null;
-    const decl = types[ty.source.namedIndex() orelse return null];
+    const decl = declAt(types, ty.source.namedIndex() orelse return null).*;
     if (!style.literal or decl.format_literal) {
         if (decl.format) |function| return .{ .custom = function };
     }

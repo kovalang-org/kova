@@ -12,6 +12,7 @@
 //!
 //! Not built: a struct `c.h` declares without its fields, known only behind a pointer.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
@@ -74,7 +75,7 @@ fn pointerShown(arena: std.mem.Allocator, t: *const c_header.Table, spelling: []
 /// for one that is.
 pub fn unbuilt(types: []const TypeInfo, t: Type) ?[]const u8 {
     const i = t.namedIndex() orelse return null;
-    const r = types[i].c_record orelse return null;
+    const r = infoAt(types, i).c_record orelse return null;
     return r.unbuilt;
 }
 
@@ -91,7 +92,7 @@ pub fn recordType(ts: *Types, h: *c_header.Header, spelling: []const u8, src: *c
     const record = try arena.create(C.CRecord);
     record.* = .{ .spelling = spelling, .header = h.path, .size = 0, .alignment = 0, .members = &.{} };
     // Made before its fields, which may point back to it, as `struct node *next`.
-    const i: u32 = @intCast(ts.list.items.len);
+    const i: u32 = @intCast(ts.typeSlice().len);
     try ts.appendType(.{ .name = name, .src = src, .public = true, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .c_record = record, .identity_header = .{ .package = h.prefix, .name = if (std.mem.eql(u8, h.prefix, "std")) h.shown else "c.h", .table = t }, .seen = ts.spotSeen() });
     const owned = try arena.create(Types.Made.CSpelling);
     owned.* = key;
@@ -102,10 +103,10 @@ pub fn recordType(ts: *Types, h: *c_header.Header, spelling: []const u8, src: *c
         fields = .empty;
     } else try ts.useCName(h, try std.mem.replaceOwned(u8, arena, name["c::".len..], " ", "_"), true);
     record.pointer_shown = try pointerShown(arena, t, spelling);
-    ts.list.items[i].fields = fields.items;
+    ts.typeAt(i).fields = fields.items;
     // A field macro adds a field later (`macroField`), but of a type a member of it holds
     // already, which changes nothing `Held` or `threadBound` reads.
-    ts.list.items[i].settled = true;
+    ts.typeAt(i).settled = true;
     return Type.ofNamed(i);
 }
 
@@ -159,11 +160,11 @@ fn restated(ts: *Types, h: *c_header.Header, spelling: []const u8, name: []const
             anon += 1;
             m.name = try std.fmt.allocPrint(arena, "kova_anon{d}", .{anon});
             const t = try recordType(ts, h, f.type.record, src);
-            if (unbuilt(ts.list.items, t)) |why| return try std.fmt.allocPrint(arena, "`{s}` holds a C struct or union with no name, and {s}", .{ name, why });
+            if (unbuilt(ts.typeSlice(), t)) |why| return try std.fmt.allocPrint(arena, "`{s}` holds a C struct or union with no name, and {s}", .{ name, why });
             m.field = @intCast(fields.items.len);
             try fields.append(arena, .{ .name = m.name, .start = 0, .type = t, .public = true, .c = try placed(arena, rec.@"union", m.name, m.offset, f.size, f.alignment, true) });
             try members.append(arena, m);
-            for (ts.list.items[t.namedIndex().?].fields) |inner| {
+            for (ts.typeAt(t.namedIndex().?).fields) |inner| {
                 const x = inner.c orelse continue;
                 if (x.anonymous) continue;
                 const outer = try placed(arena, rec.@"union", m.name, m.offset, f.size, f.alignment, false);
@@ -275,7 +276,7 @@ fn member(ts: *Types, h: *c_header.Header, src: *const diag.Source, ct: CType, m
         .bool => return .{ .type = .bool },
         .record => |spelling| {
             const t = try recordType(ts, h, spelling, src);
-            return if (unbuilt(ts.list.items, t)) |why| .{ .nested = why } else .{ .type = t };
+            return if (unbuilt(ts.typeSlice(), t)) |why| .{ .nested = why } else .{ .type = t };
         },
         .array => |a| {
             // C can leave any byte in a `bool`, which only a field reads as "not zero".
@@ -322,7 +323,7 @@ pub fn typeCall(c: *Checker, e: *const ast.Expr) !?Method {
     }
     if (!std.mem.eql(u8, call.name.text, "zero") or call.args.len > 0 or call.arrow) {
         for (call.args) |a| try c.argAlone(a);
-        const fields = if (t.namedIndex()) |i| c.table.types()[i].fields else &.{};
+        const fields = if (t.namedIndex()) |i| c.table.typeAt(i).fields else &.{};
         const v = try c.freshNamed("v");
         const fix = if (fields.len > 0) try c.print("write `var {s} = {s}.zero()`, then assign the fields that aren't zero, as `{s}.{s} = …`", .{ v, written, v, fields[0].name }) else try c.print("write `{s}.zero()`", .{written});
         try c.report(call.name.start, "unknown-function", try c.print("a type of `c.h` has one function, `zero()`, which gives a value of it with every byte zero, and `{s}{s}{s}(…)` is not it", .{ written, if (call.arrow) "->" else ".", call.name.text }), fix);
@@ -353,7 +354,7 @@ pub fn field(c: *Checker, s: u32, r: *const C.CRecord, object: *const ast.Expr, 
         try c.report(name.start, "c-macro", try c.print("`{s}` is a macro of `c.h`, `{s}`, and after `.` a macro is a field's name only where its text is names joined by `.`", .{ name.text, try oneSpace(c.arena, mac.at.text) }), try accessorFix(c, r, object, name.text, "T", write));
         return null;
     };
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (info.field(name.text)) |k| if (!info.fields[k].c.?.anonymous) return k;
     if (heldMember(c.table.types(), s, name.text)) |m| {
         if (m.no_form) {
@@ -386,12 +387,12 @@ pub fn field(c: *Checker, s: u32, r: *const C.CRecord, object: *const ast.Expr, 
 /// The member `name` of C struct `s`, or of a member with no name in it, that no body
 /// reaches.
 fn heldMember(types: []const TypeInfo, s: u32, name: []const u8) ?C.CRecord.Member {
-    const r = types[s].c_record orelse return null;
+    const r = infoAt(types, s).c_record orelse return null;
     for (r.members) |m| {
         if (m.field == null and std.mem.eql(u8, m.name, name)) return m;
         const k = m.field orelse continue;
-        if (!types[s].fields[k].c.?.anonymous) continue;
-        if (heldMember(types, types[s].fields[k].type.namedIndex().?, name)) |inner| return inner;
+        if (!infoAt(types, s).fields[k].c.?.anonymous) continue;
+        if (heldMember(types, infoAt(types, s).fields[k].type.namedIndex().?, name)) |inner| return inner;
     }
     return null;
 }
@@ -418,7 +419,7 @@ fn accessorFix(c: *Checker, r: *const C.CRecord, object: *const ast.Expr, name: 
 /// after the error of a path that reaches no field.
 fn macroField(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Name, h: *c_header.Header, mac: c_header.Macro) !?u32 {
     const text = try oneSpace(c.arena, mac.at.text);
-    for (c.table.types()[s].fields, 0..) |f, k| if (f.c.?.macro != null and std.mem.eql(u8, f.name, name.text)) return @intCast(k);
+    for (c.table.typeAt(s).fields, 0..) |f, k| if (f.c.?.macro != null and std.mem.eql(u8, f.name, name.text)) return @intCast(k);
     // The names, each macro among them expanded once, as the preprocessor rescans.
     var names: std.ArrayList([]const u8) = .empty;
     var hide: std.ArrayList([]const u8) = .empty;
@@ -428,20 +429,20 @@ fn macroField(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Name, h: *
     var offset: u64 = 0;
     var last: TypeInfo.Field = undefined;
     for (names.items, 0..) |n, j| {
-        const info = c.table.types()[cur];
+        const info = c.table.typeAt(cur).*;
         _ = info.c_record orelse {
-            try c.report(name.start, "c-macro", try c.print("`{s}` is a macro of `c.h`, `{s}`, and `{s}` is {f}, which has no field `{s}`", .{ name.text, text, try std.mem.join(c.arena, ".", names.items[0..j]), diag.an(try c.named(info)), n }), try accessorFix(c, c.table.types()[s].c_record.?, object, name.text, "T", false));
+            try c.report(name.start, "c-macro", try c.print("`{s}` is a macro of `c.h`, `{s}`, and `{s}` is {f}, which has no field `{s}`", .{ name.text, text, try std.mem.join(c.arena, ".", names.items[0..j]), diag.an(try c.named(info)), n }), try accessorFix(c, c.table.typeAt(s).c_record.?, object, name.text, "T", false));
             return null;
         };
         const k = info.field(n) orelse {
             const what = if (heldMember(c.table.types(), cur, n) != null) "a field no body reaches," else "no field";
             const message = try c.print("`{s}` is a macro of `c.h`, `{s}`, and `{s}` has {s} `{s}`", .{ name.text, text, try c.named(info), what, n });
             // A field of the macro's name, which C no longer names either.
-            if (j == 0) if (c.table.types()[s].field(name.text)) |_| {
+            if (j == 0) if (c.table.typeAt(s).field(name.text)) |_| {
                 try c.report(name.start, "c-macro", message, try c.print("C reads `{s}.{s}` as `{s}.{s}` too: in `c.h`, `#undef {s}` after the `#include` that defines it, or rename the field", .{ c.source(object), name.text, c.source(object), try std.mem.join(c.arena, ".", names.items), name.text }));
                 return null;
             };
-            try c.report(name.start, "c-macro", message, try accessorFix(c, c.table.types()[s].c_record.?, object, name.text, "T", false));
+            try c.report(name.start, "c-macro", message, try accessorFix(c, c.table.typeAt(s).c_record.?, object, name.text, "T", false));
             return null;
         };
         last = info.fields[k];
@@ -521,7 +522,7 @@ pub fn borrowedBool(c: *Checker, place: *const ast.Expr, v: *const C.Expr) !bool
     const f = v.kind.field;
     if (f.arm != null) return false;
     const s = f.object.type.namedIndex() orelse return false;
-    const fd = c.table.types()[s].fields[f.index];
+    const fd = c.table.typeAt(s).fields[f.index];
     if (fd.c != null and fd.type == .bool) {
         const x = c.source(place);
         const y = try c.freshNamed(fd.name);
@@ -551,7 +552,7 @@ fn offAlignSteps(c: *Checker, root: Type, steps: []const C.Step) ?OffAlign {
     var size: u64 = 0;
     for (steps) |step| switch (step) {
         .field => |k| {
-            const info = c.table.types()[t.namedIndex() orelse return null];
+            const info = c.table.typeAt(t.namedIndex() orelse return null).*;
             const f = info.fields[k];
             if (info.c_record) |r| {
                 const x = f.c.?;
@@ -563,7 +564,7 @@ fn offAlignSteps(c: *Checker, root: Type, steps: []const C.Step) ?OffAlign {
         },
         .variant_field => |f| {
             known = null;
-            t = c.table.types()[t.namedIndex() orelse return null].variantRecord(f.arm.index).fields[f.index].type;
+            t = c.table.typeAt(t.namedIndex() orelse return null).variantRecord(f.arm.index).fields[f.index].type;
         },
         .index => {
             // An item of an array of a C struct, at a multiple of the item's size.
@@ -636,7 +637,7 @@ pub fn offAlignPath(c: *Checker, p: @import("flow.zig").Path) !?OffAlign {
             try steps.append(c.arena, .payload);
             t = @import("helpers.zig").narrowed(t) orelse return null;
         }
-        const info = c.table.types()[t.namedIndex() orelse return null];
+        const info = c.table.typeAt(t.namedIndex() orelse return null).*;
         if (info.isEnum()) return null;
         const k = info.field(std.mem.trimStart(u8, name, union_mark)) orelse return null;
         try steps.append(c.arena, .{ .field = @intCast(k) });

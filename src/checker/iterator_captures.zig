@@ -160,7 +160,7 @@ const Collector = struct {
     fn callWith(s: Collector, w: Walk, node: C.Call, task: bool) Error!void {
         const c = s.checker;
         const through = if (node.through) |x| c.table.list.funcOf(x.type) else null;
-        const sig = if (node.through == null and node.func < c.table.sigs.len) &c.table.sigs[node.func] else null;
+        const sig = if (node.through == null and node.func < c.table.sigCount()) c.table.sigAt(node.func) else null;
         const view = if (sig) |d| d.view else null;
         for (node.args, 0..) |arg, i| {
             const read_only = if (through) |f|
@@ -203,7 +203,7 @@ fn expectCaptures(source: []const u8, checks: []const struct { name: []const u8,
     }
     for (checks) |wanted| {
         errdefer std.debug.print("checking captures of {s}\n", .{wanted.name});
-        const body = for (checked.?.functions) |f| {
+        const body = for (checked.?.allFunctions()) |f| {
             if (std.mem.eql(u8, f.name, wanted.name)) break f.body;
         } else return error.TestUnexpectedResult;
         const stmts = switch (wanted.container) {

@@ -288,7 +288,7 @@ fn requestFor(c: *Checker, name: []const u8, args: []const []const u8, types: []
 /// time limit on the client or the request, redirects followed by a switch, a status
 /// read as a flag. Returns whether it did.
 pub fn httpFieldHabit(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Name) !bool {
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (!info.src.in_std or info.field(name.text) != null) return false;
     const x = c.source(object);
     if (std.mem.eql(u8, info.name, "http::Request")) {
@@ -380,7 +380,7 @@ fn httpMethodHabit(c: *Checker, m: habits.Method) habits.Error!bool {
     const name = m.name.text;
     const args = m.args;
     const on_type = m.on_type;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (!info.src.in_std) return false;
     const x = c.source(object);
     const headers = std.mem.eql(u8, info.name, "http::Headers");
@@ -704,7 +704,7 @@ fn netMethodHabit(c: *Checker, m: habits.Method) habits.Error!bool {
     const s = m.s;
     const object = m.object;
     const name = m.name.text;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     if (!info.src.in_std or !std.mem.startsWith(u8, info.name, "net::")) return false;
     const x = c.source(object);
     const kind = FileHabit.of(name) orelse if (isOneOf(name, &.{ "read_line", "shutdown" })) (if (std.mem.eql(u8, name, "shutdown")) FileHabit.close else FileHabit.read) else return false;

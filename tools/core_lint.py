@@ -98,7 +98,7 @@ ALLOWED = {
         # Facts action fields and test assertions, not expression syntax.
         'const kind: @FieldType(F.Action, "kind") = if (live) .set_live else .clear_live;': 1,
         'try std.testing.expectEqual(.drop, drop.kind);': 3,
-        'try std.testing.expectEqual(.clear_live, actions.next(m.types).?[1].kind);': 2,
+        'try std.testing.expectEqual(.clear_live, actions.next(m.typeDecls()).?[1].kind);': 2,
         'try std.testing.expectEqual(.drop, action.kind);': 1,
         'if (action.kind == .drop and action.target == .temporary and action.target.temporary == object) dropped = true;': 1,
         'try std.testing.expectEqual(.drop, step.kind);': 1,
@@ -107,7 +107,7 @@ ALLOWED = {
         'try std.testing.expectEqual(.drop, remainder.kind);': 1,
         'try std.testing.expectEqual(.set_live, action.kind);': 1,
         'try std.testing.expectEqual(.release_storage, release.kind);': 2,
-        'while (actions.next(m.types)) |pair| try std.testing.expect(pair[1].kind != .release_storage);': 1,
+        'while (actions.next(m.typeDecls())) |pair| try std.testing.expect(pair[1].kind != .release_storage);': 1,
         'const kind: @FieldType(F.Action, "kind") = if (edge.select == .home) .set_live else .clear_live;': 1,
         'try std.testing.expectEqual(kind, step.kind);': 1,
         'if (step.kind == .drop and step.target == .binding and step.target.binding == binding) {': 1,
@@ -118,7 +118,7 @@ ALLOWED = {
         'try std.testing.expectEqual(.set_live, update.kind);': 1,
         'try std.testing.expectEqual(.clear_live, actions.next(types).?[1].kind);': 1,
         'if (action.kind != .set_live) continue;': 1,
-        'while (actions.next(m.types)) |row| if (row[1].kind != .end_storage) try owned.append(a, row[1]);': 1,
+        'while (actions.next(m.typeDecls())) |row| if (row[1].kind != .end_storage) try owned.append(a, row[1]);': 1,
     }),
 }
 

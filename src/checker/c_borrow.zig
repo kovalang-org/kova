@@ -187,7 +187,7 @@ fn arg(c: *Checker, e: *const ast.Expr, callee: []const u8, k: usize, a: *const 
             // A function, which no parameter gives a C type either.
             if (c_callbacks.namedFn(c, inner)) |i| {
                 const name = c.source(inner);
-                const fix = if (try c_callbacks.typedefFor(c, c.table.sigs[i])) |td|
+                const fix = if (try c_callbacks.typedefFor(c, c.table.sigAt(i).*)) |td|
                     try c.print("write its C type, `c::{s}({s})`", .{ td, name })
                 else
                     try c.print("write its C type, a typedef of `c.h` of the function pointer the documentation names, as `c::name_fn({s})`", .{name});
@@ -209,7 +209,7 @@ fn arg(c: *Checker, e: *const ast.Expr, callee: []const u8, k: usize, a: *const 
             if (v.type == .string or isCString(c, v.type) or c.table.list.itemsOf(v.type) != null) return readValue(c, callee, what, a, v, .any, "...", true);
             const x = c.source(inner);
             // A field that is a number, which `%` reads by value.
-            const number_field: ?[]const u8 = if (v.type.namedIndex()) |s| for (c.table.types()[s].fields) |f| {
+            const number_field: ?[]const u8 = if (v.type.namedIndex()) |s| for (c.table.typeAt(s).fields) |f| {
                 if (f.type.isNumber()) break f.name;
             } else null else null;
             const fix = if (converts(v.type, .i32))
@@ -266,7 +266,7 @@ fn context(c: *Checker, e: *const ast.Expr, callee: []const u8, what: []const u8
     const shown = try c.tn(t);
     const mode: []const u8 = if (with_mut) "mut " else "";
     if (found) |i| {
-        const sig = c.table.sigs[i];
+        const sig = c.table.sigAt(i).*;
         const param = if (sig.params.len > 0) sig.params[0] else null;
         const existing_name = if (param) |p| p.name else "";
         const name = if (existing_name.len != 0 and lexer.wordTag(existing_name) == .ident) existing_name else "_";
@@ -288,7 +288,7 @@ fn context(c: *Checker, e: *const ast.Expr, callee: []const u8, what: []const u8
 fn readable(c: *Checker, t: Type) bool {
     if (t.isNumber() or t == .bool) return true;
     const k = t.namedIndex() orelse return false;
-    return c.table.types()[k].exported or c.table.types()[k].c_record != null;
+    return c.table.typeAt(k).exported or c.table.typeAt(k).c_record != null;
 }
 
 /// Reports `a`, a literal expression passed to `callee` among its variable arguments (see
@@ -480,7 +480,7 @@ pub fn pathType(c: *Checker, e: *const ast.Expr) !?Type {
     var t = c.locals.items[p.local orelse return null].type;
     for (p.fields, 0..) |name, j| {
         const k = t.base().namedIndex() orelse return null;
-        const info = c.table.types()[k];
+        const info = c.table.typeAt(k).*;
         const r = if (info.isEnum()) r: {
             const subject: @import("flow.zig").Path = .{ .local = p.local, .fields = p.fields[0..j], .text = p.text };
             const note = @import("flow.zig").lastVariant(c.flow.notes.items, subject) orelse return null;
@@ -537,7 +537,7 @@ fn oneChar(c: *Checker, callee: []const u8, what: []const u8, a: *const ast.Expr
 
 fn isCString(c: *Checker, t: Type) bool {
     const i = (if (t.isOptional() and t.depth() == 1) t.item() else t).namedIndex() orelse return false;
-    const info = c.table.types()[i];
+    const info = c.table.typeAt(i).*;
     return info.src.in_std and std.mem.eql(u8, info.src.module, "std::ptr") and std.mem.eql(u8, info.name, "ptr::CString");
 }
 
@@ -592,7 +592,7 @@ fn fits(c: *Checker, callee: []const u8, what: []const u8, a: *const ast.Expr, t
     switch (to) {
         .value => |n| {
             if (t == n) return true;
-            if (n.namedIndex()) |k| if (c.table.types()[k].c_record) |r| {
+            if (n.namedIndex()) |k| if (c.table.typeAt(k).c_record) |r| {
                 if (r.unbuilt == null) {
                     try c.report(a.start, "type-mismatch", try c.print("`{s}` takes `{s}` for {s}, a pointer to {f}, and {s}", .{ callee, c_type, what, diag.an(try c.tn(n)), is }), try c.print("pass {f}, as `{s}.zero()` makes, or a list, an array or a slice of them; or pass a `{s}`", .{ diag.an(try c.tn(n)), try c.tn(n), try c.tn((try c.table.list.pointer(n)).optional()) }));
                     return false;

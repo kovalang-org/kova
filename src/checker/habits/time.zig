@@ -339,7 +339,7 @@ fn signalType(c: *Checker, s: Shape) habits.Error!bool {
 /// A time limit made by a function of a type of `std`, as `std::Io.with_deadline(io, ms)`,
 /// or set on a resource of `std`, as Go's `conn.SetDeadline(t)`.
 fn deadlineOn(c: *Checker, m: habits.Method) habits.Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (c.src.in_std or !isDeadlineHabit(m.name.text) or !info.src.in_std) return false;
     for (m.args) |a| try c.argAlone(a);
     if (m.on_type)
@@ -351,7 +351,7 @@ fn deadlineOn(c: *Checker, m: habits.Method) habits.Error!bool {
 
 /// `std::Signal.Interrupt.notify(io)` or a misspelling of `s.number()`.
 fn signalValue(c: *Checker, m: habits.Method) habits.Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (m.on_type or !info.src.in_std or c.src.in_std or !std.mem.eql(u8, info.name, "std::Signal")) return false;
     if (m.args.len == 0 and std.mem.indexOf(u8, m.name.text, "number") != null) {
         const message = try c.print("`std::Signal` has no function `{s}`", .{m.name.text});
@@ -606,7 +606,7 @@ fn timeHabit(c: *Checker, m: habits.Method) habits.Error!bool {
         if (m.on_type) {
             // Rust's `Instant::now()`, and Java's `Instant.now()` spelt with `std`'s type.
             if (!span and eqlLoose(name, "now")) break :blk .{
-                try c.print("`{s}` has no function `now`: the time now is read from the clock through `io`, as all I/O is", .{try c.named(c.table.types()[s])}),
+                try c.print("`{s}` has no function `now`: the time now is read from the clock through `io`, as all I/O is", .{try c.named(c.table.typeAt(s).*)}),
                 .{ .start = m.e.start, .end = m.e.end, .text = (Clock.wanted(c) orelse if (stamp) Clock.calendar else Clock.monotonic).read(), .import = "std::time", .io = true },
                 true,
             };
@@ -628,13 +628,13 @@ fn timeHabit(c: *Checker, m: habits.Method) habits.Error!bool {
         for ([_][3][]const u8{ .{ "plus", "+", "added" }, .{ "add", "+", "added" }, .{ "minus", "-", "taken away" }, .{ "sub", "-", "taken away" }, .{ "subtract", "-", "taken away" }, .{ "since", "-", "taken away" }, .{ "durationsince", "-", "taken away" }, .{ "times", "*", "multiplied" }, .{ "mul", "*", "multiplied" }, .{ "before", "<", "compared" }, .{ "isbefore", "<", "compared" }, .{ "after", ">", "compared" }, .{ "isafter", ">", "compared" }, .{ "equal", "==", "compared" }, .{ "equals", "==", "compared" }, .{ "isequal", "==", "compared" } }) |h| {
             if (!eqlLoose(name, h[0])) continue;
             break :blk .{
-                try c.print("`{s}` has no function `{s}`: spans and points of time are {s} with `{s}`, as numbers are", .{ try c.named(c.table.types()[s]), name, h[2], h[1] }),
+                try c.print("`{s}` has no function `{s}`: spans and points of time are {s} with `{s}`, as numbers are", .{ try c.named(c.table.typeAt(s).*), name, h[2], h[1] }),
                 m.edit(try c.print("{s} {s} {s}", .{ x, h[1], arg })),
                 m.args.len == 1,
             };
         }
         if (!span and eqlLoose(name, "elapsed")) break :blk .{
-            try c.print("`{s}` has no function `elapsed`: the span since a point is the time now minus it, read from {s} through `io`", .{ try c.named(c.table.types()[s]), if (stamp) "the calendar's clock" else "the monotonic clock" }),
+            try c.print("`{s}` has no function `elapsed`: the span since a point is the time now minus it, read from {s} through `io`", .{ try c.named(c.table.typeAt(s).*), if (stamp) "the calendar's clock" else "the monotonic clock" }),
             .{ .start = m.e.start, .end = m.e.end, .text = try c.print("{s} - {s}", .{ if (stamp) "time::now(io)" else "time::monotonic(io)", x }), .import = "std::time", .io = true },
             m.args.len == 0,
         };
@@ -757,7 +757,7 @@ fn calendarHabit(c: *Checker, m: habits.Method) habits.Error!bool {
     const stamp = c.isStdType(t, "std::Timestamp");
     if (!stamp and !c.isStdType(t, "time::DateTime")) return false;
     const name = m.name.text;
-    const ty = try c.named(c.table.types()[m.s]);
+    const ty = try c.named(c.table.typeAt(m.s).*);
     if (m.on_type) {
         if (!isOneOfLoose(name, &parse_names) or eqlLoose(name, "parse")) return false;
         for (m.args) |a| try c.argAlone(a);

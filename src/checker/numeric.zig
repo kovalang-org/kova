@@ -7,6 +7,7 @@
 //! constant is its type argument's in an instance (`instances.zig`), so an integer's `+`
 //! is checked and a float's IEEE.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
@@ -73,7 +74,7 @@ pub fn admits(s: Set, t: Type) bool {
 /// The numeric constraints on `t`, a bare type parameter; empty for any other type.
 pub fn setOf(types: []const TypeInfo, t: Type) Set {
     const i = t.namedIndex() orelse return .empty;
-    return if (types[i].param) types[i].numeric else .empty;
+    return if (infoAt(types, i).param) infoAt(types, i).numeric else .empty;
 }
 
 /// `s` with what another of it extends removed: `std::Number` beside any other, which each
@@ -329,7 +330,7 @@ pub fn unmet(diags: *diag.List, types: []const TypeInfo, s: Set, of: []const u8,
     };
     const example = exampleType(s) orelse .f64;
     const now = try spelledIn(diags.arena, s);
-    const is_param = if (a.namedIndex()) |i| types[i].param else false;
+    const is_param = if (a.namedIndex()) |i| infoAt(types, i).param else false;
     const fix = if (a.isNumber())
         try diags.print("pass {s}: `{s}(x)` converts a number to one", .{ list.items, @tagName(example) })
     else if (is_param) fix: {

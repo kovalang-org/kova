@@ -20,6 +20,7 @@
 //! the line before where that keeps when it runs (`Twice`). Other languages' constants of
 //! numbers (`M_PI`, `Math.PI`, `HUGE_VAL`, `f64.parse("inf")`) get `math::PI` and `f64.INF`.
 
+const infoAt = @import("../tables.zig").infoAt;
 const std = @import("std");
 const ast = @import("../../ast.zig");
 const C = @import("../../checked.zig");
@@ -99,8 +100,8 @@ pub const method_rows = [_]habits.MethodRow{.{ .handler = geometryMethod }};
 /// A geometry vector's own type, not a SIMD vector or a program's namesake.
 fn geometry(c: *Checker, i: u32) ?struct { fields: []const TypeInfo.Field, float: bool } {
     const types = c.table.types();
-    const info = types[i];
-    const decl = types[info.generic orelse return null];
+    const info = infoAt(types, i).*;
+    const decl = infoAt(types, info.generic orelse return null).*;
     if (!decl.src.in_std or !std.mem.eql(u8, decl.src.module, "std::math") or
         !isOneOf(decl.declared_name orelse return null, &.{ "Vector2", "Vector3", "Vector4" })) return null;
     const t = info.args[0];
@@ -616,7 +617,7 @@ pub fn callFix(c: *Checker, e: *const ast.Expr, name: []const u8, args: []const 
     const m = c.file.modules.find("std::math").?;
     // A check that reads only the modules imported has no `std::math` to name.
     const i = c.moduleFn(m, name) orelse return .{ .fix = .{ .text = try c.print("write `math::{s}(…)`", .{name}) } };
-    const sig = c.table.sigs[i];
+    const sig = c.table.sigAt(i).*;
     const import = try c.file.importIt(c.arena, m);
     // Python's `math.log(x, b)`, Rust's `x.log(b)`.
     if (std.mem.eql(u8, name, "log") and args.len == 2) return logBase(c, e, args[0], args[1]);
@@ -638,7 +639,7 @@ pub fn callFix(c: *Checker, e: *const ast.Expr, name: []const u8, args: []const 
     };
     var texts: std.ArrayList(u8) = .empty;
     if (sig.type_params.len > 0) {
-        const s = c.table.types()[sig.type_params[0].namedIndex().?].numeric;
+        const s = c.table.typeAt(sig.type_params[0].namedIndex().?).numeric;
         if (checkedSymbol(name)) |sym| for (args) |a| if (a.t != null and a.t.?.isFloat()) {
             const why = if (sym[0] == '/') "arithmetic on a float has no checks: `/` by zero gives an infinity or NaN" else "arithmetic on a float has no checks: past the largest value it gives an infinity";
             return .{ .fix = try c.fixOf(.of(e, try c.print("{s} {s} {s}", .{ try c.defaultSide(args[0].e), sym, try c.defaultSide(args[1].e) }))), .why = why };

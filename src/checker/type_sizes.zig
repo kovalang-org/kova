@@ -6,6 +6,8 @@
 //! reported, nor one made from a generic declaration's fields, which the instance written
 //! stands for.
 
+const declAt = @import("../checked.zig").declAt;
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const diag = @import("../diag.zig");
@@ -40,7 +42,7 @@ pub fn report(arena: Allocator, diags: *diag.List, infos: []const TypeInfo, decl
         while (parts.next()) |k| inner[k] = true;
     };
     for (s.states, inner, 0..) |st, held_, i| if (st == .uncovered and !held_) {
-        const seen = infos[i].seen orelse TypeInfo.Seen{ .src = infos[0].src, .at = 0, .written = false };
+        const seen = infoAt(infos, i).seen orelse TypeInfo.Seen{ .src = infoAt(infos, 0).src, .at = 0, .written = false };
         try s.tooBigError(@intCast(i), seen.src, seen.at);
         s.cover(@intCast(i));
     };
@@ -75,7 +77,7 @@ const Sizes = struct {
         while (parts.next()) |k| if (try s.state(k) == .covered) {
             covered = true;
         };
-        const info = s.infos[i];
+        const info = infoAt(s.infos, i).*;
         const seen = info.seen;
         s.states[i] = .uncovered;
         if (covered) {
@@ -98,7 +100,7 @@ const Sizes = struct {
     }
 
     fn held(s: *const Sizes, i: u32) Held {
-        return .{ .d = s.types[i] };
+        return .{ .d = declAt(s.types, i).* };
     }
 
     /// The named types `d` holds in place: those of its fields and its variants' fields
@@ -139,7 +141,7 @@ const Sizes = struct {
     }
 
     fn tooBigError(s: *Sizes, i: u32, src: *const diag.Source, at: u32) !void {
-        const d = s.types[i];
+        const d = declAt(s.types, i).*;
         const name = try typeNameIn(s.arena, s.infos, Type.ofNamed(i), src);
         if (d.c_record) |r| return s.diags.add(src, at, "type-too-big", try s.diags.print("`{s}` takes {d} bytes, {s}", .{ name, r.size, limit }), try s.diags.print("hold the pointer C hands over, `?Ptr<{s}>`", .{name}));
         if (d.array) |n| {
@@ -169,11 +171,11 @@ const Sizes = struct {
         const message = try s.diags.print("`{s}` takes {s}: its biggest field, {s}, {f}, takes {s}", .{ name, limit, field, diag.an(try typeNameIn(s.arena, s.infos, f.type, src)), try s.sizeText(f.type) });
         // The fix edits the field where it is written: of an instance, in its generic
         // declaration, as `items: [100000000000000]T`.
-        const g = s.infos[i].generic orelse i;
-        const decl = s.infos[g];
+        const g = infoAt(s.infos, i).generic orelse i;
+        const decl = infoAt(s.infos, g).*;
         const written = (if (big_variant == 0) decl.fields else decl.variants.?[big_variant - 1].fields)[big_index].type;
         const where = if (g == i) field else try s.diags.print("{s}, where `{s}` declares it,", .{ field, try typeNameIn(s.arena, s.infos, Type.ofNamed(g), src) });
-        const array = if (f.indirect) null else if (written.base().namedIndex()) |k| if (s.infos[k].array != null) s.infos[k].fields[0].type else null else null;
+        const array = if (f.indirect) null else if (written.base().namedIndex()) |k| if (infoAt(s.infos, k).array != null) infoAt(s.infos, k).fields[0].type else null else null;
         // A level of a tree, as `a: L46, b: L46`, holds two or more of one type.
         var same: usize = 0;
         for (fields) |o| same += @intFromBool(!o.indirect and o.type == f.type);

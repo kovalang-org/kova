@@ -151,7 +151,7 @@ fn lockCall(c: *Checker, s: Shape) habits.Error!bool {
 /// `fs::Lock`, `l.unlock()` and its kin; and `fs::Lock.try_open(path, io)`, a function the
 /// type lacks.
 fn lockMethod(c: *Checker, m: habits.Method) habits.Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     const name = m.name.text;
     const x = c.source(stripParens(m.object));
     // A let-go on a value held only for its drop, as an `fs::Lock`: the `}` of its `hold`.

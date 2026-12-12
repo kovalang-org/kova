@@ -1,5 +1,6 @@
 //! A partial drop walks only the tracked paths. Intact subtrees use the
 //! ordinary cleanup dispatcher, including its non-recursive runtime work list.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const F = @import("../facts.zig");
 const G = @import("graph.zig");
@@ -22,7 +23,7 @@ pub const Tree = struct {
     const Field = struct { member: V.Member, subtree: *const Tree, flag: ?u32 };
 
     pub fn plan(p: anytype, ty: F.ValueTypeId, paths: []const Path) Error!?*const Tree {
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         // A split node needs realized member offsets or a sum tag. Check its
         // layout before walking fields, including on each descent into a box.
         if (paths.len != 0 and V.layout(types, ty) == null) return null;
@@ -37,7 +38,7 @@ pub const Tree = struct {
                 break :blk .{ .result = .{ .ok = try plan(p, r.ok, paths) orelse return null, .err = r.err } };
             },
             .object => |source| blk: {
-                const d = types[source.namedIndex().?];
+                const d = declAt(types, source.namedIndex().?).*;
                 if (d.drops or d.drop_storage != .none or d.array != null or V.list(types, ty) != null) return null;
                 if (d.variants) |variants| {
                     const arms = try p.a.alloc([]const Field, variants.len);
@@ -55,9 +56,9 @@ pub const Tree = struct {
     fn planFields(p: anytype, ty: F.ValueTypeId, arm: ?u32, n: usize, paths: []const Path) Error!?[]const Field {
         var tree: std.ArrayList(Field) = .empty;
         for (0..n) |i| {
-            const member = if (arm) |a| V.variantField(p.module.types, ty, a, @intCast(i)) else V.field(p.module.types, ty, @intCast(i));
+            const member = if (arm) |a| V.variantField(p.module.typeDecls(), ty, a, @intCast(i)) else V.field(p.module.typeDecls(), ty, @intCast(i));
             const child: F.ValueTypeId = .{ .source = member.source };
-            if (!member.indirect and !child.needsDrop(p.module.types)) continue;
+            if (!member.indirect and !child.needsDrop(p.module.typeDecls())) continue;
             var exact: ?u32 = null;
             var descendants: std.ArrayList(Path) = .empty;
             for (paths) |path| {
@@ -70,7 +71,7 @@ pub const Tree = struct {
     }
 
     pub fn emit(tree: Tree, p: anytype, g: *G.Graph, addr: G.Value, flags: []const G.Value) Error!void {
-        const types = p.module.types;
+        const types = p.module.typeDecls();
         switch (tree.shape) {
             .intact => try p.drop(g, tree.ty, addr),
             .fields => |fields| try emitFields(fields, p, g, addr, flags),

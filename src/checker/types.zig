@@ -17,6 +17,7 @@
 //! call names after its last name, `testing::expect`, and checks as any call (see
 //! `Modules`): the compiler knows none of them.
 
+const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const arena_backing = @import("../arena_backing.zig");
 const Allocator = std.mem.Allocator;
@@ -459,13 +460,17 @@ pub const Types = struct {
     /// Each named function given an entry of an `export fn` type (`fn_pointers.zig`, `C.FnEntry`).
     fn_entries: std.ArrayList(struct { target: C.FnEntry.Target, type: Type, symbol: []const u8 }) = .empty,
 
+    pub const typeAt = @import("tables.zig").storedTypeAt;
+    pub const allTypes = @import("tables.zig").storedTypes;
+    pub const typeSlice = @import("tables.zig").typeSlice;
+
     const Spot = struct { diags: *diag.List, src: *const diag.Source, at: u32 };
 
     /// Change a semantic property of a type already in the input. Cached
     /// answers and fields of freshly interned types only touch private slots.
     pub fn edit(ts: *Types, i: u32) !*TypeInfo {
         if (ts.job) |job| if (i < job.prefix) try job.edits.append(job.scratch, i);
-        return &ts.list.items[i];
+        return ts.typeAt(i);
     }
 
     pub fn listAllocator(ts: *const Types) Allocator {
@@ -714,8 +719,8 @@ pub const Types = struct {
     /// copied for nothing, as for a declaration's parameter. Needs `ready`. False when it
     /// is reported.
     pub fn ownPlain(ts: *Types, x: OwnCheck) !bool {
-        if (!isPlainIn(ts.list.items, x.t)) return true;
-        const name = try typeNameIn(ts.diags.arena, ts.list.items, x.t, x.src);
+        if (!isPlainIn(ts.typeSlice(), x.t)) return true;
+        const name = try typeNameIn(ts.diags.arena, ts.typeSlice(), x.t, x.src);
         try ownPlainAt(ts.diags, x.src, x.at, try ts.diags.print("`own` means nothing on {f}, which is plain data: a borrow of it can be copied for nothing", .{diag.an(name)}), try ts.diags.print("remove it: `{s}{s}`; a function of this type that changes the value copies it into a `var` in its body, as `var q: {s} = p`", .{ x.text[0..x.own_at], x.text[x.own_at + 4 ..], name }));
         return false;
     }
@@ -734,7 +739,7 @@ pub const Types = struct {
     /// Reports `x` when its type argument holds a raw pointer and its type is a package's
     /// (see `pointerArgText`). Needs `fns_ready`. False when it is reported.
     pub fn pointerArg(ts: *Types, x: PointerArg) !bool {
-        if (!pointerParam(ts.list.items, x.decl) or !holdsPointer(ts.list.items, x.arg)) return true;
+        if (!pointerParam(ts.typeSlice(), x.decl) or !holdsPointer(ts.typeSlice(), x.arg)) return true;
         const t = try ts.pointerArgText(x.decl, x.param, x.arg, null, x.src);
         try report(ts.diags, x.src, x.at, "pointer-argument", t.message, t.fix);
         return false;
@@ -751,13 +756,13 @@ pub const Types = struct {
     /// nothing in them knows that a value of it is a handle's pointer, used where it lies,
     /// and a view or a `.clone()` of one would copy it out of the handle. In the file `reader`.
     pub fn pointerArgText(ts: *Types, decl: u32, param: Type, arg: Type, call: ?struct { name: []const u8, gives: Type }, reader: *const diag.Source) !struct { message: []const u8, fix: []const u8 } {
-        const items = ts.list.items;
-        const d = items[decl];
+        const items = ts.typeSlice();
+        const d = infoAt(items, decl).*;
         const d_name = spelledIn(reader, d.src, d.name);
         const a = try typeNameIn(ts.diags.arena, items, arg, reader);
         const p = try typeNameIn(ts.diags.arena, items, param, reader);
         const k = arg.base().namedIndex().?;
-        const bare = items[k].pointer and items[k].generic != k;
+        const bare = infoAt(items, k).pointer and infoAt(items, k).generic != k;
         const is = if (bare) try ts.diags.print("is a raw pointer, `{s}`", .{a}) else try ts.diags.print("`{s}`, holds a raw pointer", .{a});
         const lead = if (call) |x|
             try ts.diags.print("`{s}` gives {f}, whose `{s}` {s}", .{ x.name, diag.an(try typeNameIn(ts.diags.arena, items, x.gives, reader)), p, is })
@@ -770,10 +775,10 @@ pub const Types = struct {
         // argument what it points to.
         const opt = if (arg.isOptional()) "?" else "";
         // An `AnyPtr` points to no type a type argument could give.
-        if (bare and items[k].args[0] == .void)
+        if (bare and infoAt(items, k).args[0] == .void)
             return .{ .message = message, .fix = try ts.diags.print("write the pointer in the type of `{s}`'s field, `{s}AnyPtr`, where its functions see one; or declare a struct of your own with {f} field", .{ d_name, opt, diag.an(a) }) };
         if (bare and d.args.len == 1) {
-            const to = try typeNameIn(ts.diags.arena, items, items[k].args[0], reader);
+            const to = try typeNameIn(ts.diags.arena, items, infoAt(items, k).args[0], reader);
             return .{ .message = message, .fix = try ts.diags.print("write the pointer in the type of `{s}`'s field, `{s}Ptr<{s}>`, where its functions see one, and give `{s}` what it points to, `{s}<{s}>`; or declare a struct of your own with {f} field", .{ d_name, opt, p, d_name, d_name, to, diag.an(a) }) };
         }
         return .{ .message = message, .fix = try ts.diags.print("write the pointer in the type of `{s}`'s field, as `Ptr<{s}>`, where its functions see one; or declare a struct of your own with {f} field", .{ d_name, p, diag.an(a) }) };
@@ -805,7 +810,7 @@ pub const Types = struct {
     /// The instance of the generic struct or enum `g` with type arguments `args`.
     pub fn instance(ts: *Types, g: u32, args: []const Type) error{OutOfMemory}!Type {
         for (args) |a| if (a == .err) return .err;
-        const d = ts.list.items[g];
+        const d = ts.typeAt(g).*;
         if (std.mem.eql(Type, args, d.args)) return Type.ofNamed(g);
         if (ts.made.get(.{ .instance = .{ .generic = g, .args = args } })) |i| return Type.ofNamed(i);
         var open = false;
@@ -829,14 +834,14 @@ pub const Types = struct {
             }
             return .err;
         };
-        const name = try instanceName(ts.arena, ts.list.items, d, args, null);
+        const name = try instanceName(ts.arena, ts.typeSlice(), d, args, null);
         var variants: ?[]TypeInfo.Variant = null;
         if (d.variants) |vs| {
             const out = try ts.arena.alloc(TypeInfo.Variant, vs.len);
             for (vs, out) |v, *o| o.* = .{ .name = v.name, .tuple = v.tuple };
             variants = out;
         }
-        const i: u32 = @intCast(ts.list.items.len);
+        const i: u32 = @intCast(ts.typeSlice().len);
         const owned = try ts.arena.dupe(Type, args);
         try ts.made.put(ts.arena, .{ .instance = .{ .generic = g, .args = owned } }, i);
         try ts.appendType(.{
@@ -877,10 +882,10 @@ pub const Types = struct {
     /// `Ptr<t>`, a raw pointer to a `t`; `AnyPtr` for `.void`.
     pub fn pointer(ts: *Types, t: Type) !Type {
         const g = ts.made.get(.pointer) orelse made: {
-            const g: u32 = @intCast(ts.list.items.len);
+            const g: u32 = @intCast(ts.typeSlice().len);
             try ts.made.put(ts.arena, .pointer, g);
             const any = Type.ofNamed(g + 1);
-            const at = ts.list.items[0];
+            const at = ts.typeAt(0).*;
             try ts.appendType(.{ .name = "*", .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .generic = g, .args = try ts.arena.dupe(Type, &.{any}), .open = true, .pointer = true });
             try ts.appendType(.{ .name = "T", .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .param = true, .open = true });
             break :made g;
@@ -894,10 +899,10 @@ pub const Types = struct {
     /// a body sees no field of it.
     pub fn array(ts: *Types, n: u64, t: Type) !Type {
         const g = ts.made.get(.{ .array = n }) orelse made: {
-            const g: u32 = @intCast(ts.list.items.len);
+            const g: u32 = @intCast(ts.typeSlice().len);
             try ts.made.put(ts.arena, .{ .array = n }, g);
             const param = Type.ofNamed(g + 1);
-            const at = for (ts.list.items) |x| {
+            const at = for (ts.allTypes()) |x| {
                 if (x.src.in_std) break x;
             } else unreachable;
             const fields = try ts.arena.dupe(TypeInfo.Field, &.{.{ .name = "items", .start = 0, .type = param }});
@@ -912,7 +917,7 @@ pub const Types = struct {
     /// optional of one included.
     pub fn arrayOf(ts: *const Types, t: Type) ?ArrayOf {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         const n = info.array orelse return null;
         if (info.generic == i) return null;
         return .{ .len = n, .item = info.args[0] };
@@ -944,8 +949,8 @@ pub const Types = struct {
         // `fn()`, of no types, is no instance, and no generic declaration.
         const key: Made = if (args.len == 0) .bare_func else .{ .func = shape };
         if (ts.made.get(key)) |g| return if (args.len == 0) Type.ofNamed(g) else ts.instance(g, args);
-        const g: u32 = @intCast(ts.list.items.len);
-        const at = ts.list.items[0];
+        const g: u32 = @intCast(ts.typeSlice().len);
+        const at = ts.typeAt(0).*;
         if (args.len == 0) {
             try ts.made.put(ts.arena, .bare_func, g);
             try ts.appendType(.{ .name = "fn()", .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .func = shape });
@@ -979,7 +984,7 @@ pub const Types = struct {
             ts.unsure = true;
             return false;
         }
-        return isPlainIn(ts.list.items, t);
+        return isPlainIn(ts.typeSlice(), t);
     }
 
     /// Gives each instance `t` holds in place, pending still, its fields (see `fill`);
@@ -990,13 +995,13 @@ pub const Types = struct {
         if (b.isUnion()) return try ts.fillWithin(b.unionValue(), path, visited) and try ts.fillWithin(b.unionError(), path, visited);
         const i = b.namedIndex() orelse return true;
         // Settled with all it holds: none is pending or being filled.
-        if (heldOf(ts.list.items, i) != null) return true;
+        if (heldOf(ts.typeSlice(), i) != null) return true;
         if (std.mem.indexOfScalar(u32, ts.filling.items, i) != null) return false;
         if (visited.met(i, path)) return true;
         const here: TypePath = .{ .index = i, .parent = path };
-        if (ts.list.items[i].pending) try ts.fill(i);
-        for (ts.list.items[i].fields) |f| if (!f.indirect and !try ts.fillWithin(f.type, &here, visited)) return false;
-        for (ts.list.items[i].variants orelse &.{}) |v| for (v.fields) |f| {
+        if (ts.typeAt(i).pending) try ts.fill(i);
+        for (ts.typeAt(i).fields) |f| if (!f.indirect and !try ts.fillWithin(f.type, &here, visited)) return false;
+        for (ts.typeAt(i).variants orelse &.{}) |v| for (v.fields) |f| {
             if (!f.indirect and !try ts.fillWithin(f.type, &here, visited)) return false;
         };
         return true;
@@ -1006,7 +1011,7 @@ pub const Types = struct {
     /// of one included.
     pub fn funcOf(ts: *const Types, t: Type) ?FuncType {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         const shape = info.func orelse return null;
         if (info.generic == i) return null;
         return .{ .modes = shape.modes, .params = info.args[0..shape.modes.len], .ret = if (shape.ret) info.args[shape.modes.len] else null };
@@ -1024,12 +1029,12 @@ pub const Types = struct {
         if (b.isUnion() or b == .string) return false;
         const i = b.namedIndex() orelse return true;
         // A type parameter under a numeric constraint is a number, under `std::simd`'s a vector.
-        if (ts.list.items[i].param) return ts.list.items[i].numeric.count() > 0 or ts.list.items[i].lanes != null;
+        if (ts.typeAt(i).param) return ts.typeAt(i).numeric.count() > 0 or ts.typeAt(i).lanes != null;
         // An array is one as its items are: `[4]u8` is a primitive, and `[4]Point` isn't.
-        if (ts.list.items[i].array != null and ts.list.items[i].generic != i) return ts.primitive(ts.list.items[i].args[0]);
+        if (ts.typeAt(i).array != null and ts.typeAt(i).generic != i) return ts.primitive(ts.typeAt(i).args[0]);
         // A C function pointer is one, as a function value is (design/c-abi.md, C structs, unions and function pointers).
-        if (ts.list.items[i].pointer and ts.list.items[i].generic != i) return @import("c_callbacks.zig").function(ts.list.items, ts.list.items[i].args[0]) != null;
-        return ts.list.items[i].func != null;
+        if (ts.typeAt(i).pointer and ts.typeAt(i).generic != i) return @import("c_callbacks.zig").function(ts.typeSlice(), ts.typeAt(i).args[0]) != null;
+        return ts.typeAt(i).func != null;
     }
 
     /// Whether a value of type `t` moves: it isn't plain data, as a `String`, a type
@@ -1039,9 +1044,9 @@ pub const Types = struct {
     /// moving. So does a struct with a field whose type erred, which is not known to be
     /// plain data. Needs `ready`.
     pub fn moves(ts: *const Types, t: Type) bool {
-        if (!isPlainIn(ts.list.items, t)) return true;
+        if (!isPlainIn(ts.typeSlice(), t)) return true;
         const i = t.base().namedIndex() orelse return false;
-        return ts.list.items[i].iface != null;
+        return ts.typeAt(i).iface != null;
     }
 
     /// What a value of type `t` holds as a `List` or a slice, `[]T`: the type of its
@@ -1049,9 +1054,9 @@ pub const Types = struct {
     /// other type.
     pub fn listOf(ts: *const Types, t: Type) ?ListOf {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param) return null;
-        const d = ts.list.items[info.decl(i)].name;
+        const d = ts.typeAt(info.decl(i)).name;
         if (!std.mem.eql(u8, d, "List") and !std.mem.eql(u8, d, slice_decl)) return null;
         const r = info.record();
         const items = r.field("items") orelse return null;
@@ -1071,8 +1076,8 @@ pub const Types = struct {
     /// fields of an instance are.
     pub fn sliceItem(ts: *const Types, t: Type) ?Type {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
-        if (info.param or !std.mem.eql(u8, ts.list.items[info.decl(i)].name, slice_decl)) return null;
+        const info = ts.typeAt(i).*;
+        if (info.param or !std.mem.eql(u8, ts.typeAt(info.decl(i)).name, slice_decl)) return null;
         return info.args[0];
     }
 
@@ -1093,8 +1098,8 @@ pub const Types = struct {
     /// fix. Null for any other type.
     pub fn mapOf(ts: *const Types, t: Type) ?MapOf {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
-        if (info.param or !std.mem.eql(u8, ts.list.items[info.decl(i)].name, "Map")) return null;
+        const info = ts.typeAt(i).*;
+        if (info.param or !std.mem.eql(u8, ts.typeAt(info.decl(i)).name, "Map")) return null;
         return .{ .key = info.args[0], .value = info.args[1] };
     }
 
@@ -1104,8 +1109,8 @@ pub const Types = struct {
     /// any other type.
     pub fn setOf(ts: *const Types, t: Type) ?Type {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
-        if (info.param or !std.mem.eql(u8, ts.list.items[info.decl(i)].name, "Set")) return null;
+        const info = ts.typeAt(i).*;
+        if (info.param or !std.mem.eql(u8, ts.typeAt(info.decl(i)).name, "Set")) return null;
         return info.args[0];
     }
 
@@ -1115,9 +1120,9 @@ pub const Types = struct {
     /// reaches. Null for any other type.
     pub fn mutexOf(ts: *const Types, t: Type) ?MutexOf {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param or !info.src.in_std) return null;
-        const name = ts.list.items[info.decl(i)].name;
+        const name = ts.typeAt(info.decl(i)).name;
         const rw = std.mem.eql(u8, name, "std::ReadWriteMutex");
         if (!rw and !std.mem.eql(u8, name, "std::Mutex")) return null;
         const r = info.record();
@@ -1130,8 +1135,8 @@ pub const Types = struct {
     /// handle map gives, so never 0 (see `C.TypeDecl.null_field`). Null for any other type.
     pub fn handleGeneration(ts: *const Types, t: Type) ?u32 {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
-        if (info.param or !info.src.in_std or !std.mem.eql(u8, ts.list.items[info.decl(i)].name, "std::Handle")) return null;
+        const info = ts.typeAt(i).*;
+        if (info.param or !info.src.in_std or !std.mem.eql(u8, ts.typeAt(info.decl(i)).name, "std::Handle")) return null;
         return info.record().field("generation");
     }
 
@@ -1139,8 +1144,8 @@ pub const Types = struct {
     /// other type.
     pub fn handleMapOf(ts: *const Types, t: Type) ?Type {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
-        if (info.param or !std.mem.eql(u8, ts.list.items[info.decl(i)].name, "std::HandleMap")) return null;
+        const info = ts.typeAt(i).*;
+        if (info.param or !std.mem.eql(u8, ts.typeAt(info.decl(i)).name, "std::HandleMap")) return null;
         return info.args[0];
     }
 
@@ -1174,7 +1179,7 @@ pub const Types = struct {
     /// What `t`, a raw pointer, points to; null for any other type.
     pub fn pointee(ts: *const Types, t: Type) ?Type {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (!info.pointer or info.generic == i) return null;
         return info.args[0];
     }
@@ -1184,13 +1189,13 @@ pub const Types = struct {
     /// filled where `ownMeansNothing` wasn't sure (`unsure`).
     pub fn fill(ts: *Types, i: u32) !void {
         std.debug.assert(ts.job == null or i >= ts.job.?.prefix);
-        ts.list.items[i].pending = false;
+        ts.typeAt(i).pending = false;
         try ts.filling.append(ts.bookAllocator(), i);
         const outer = ts.unsure;
         ts.unsure = false;
         try ts.giveFields(i);
         _ = ts.filling.pop();
-        ts.list.items[i].settled = true;
+        ts.typeAt(i).settled = true;
         if (ts.unsure) try ts.refill.append(ts.bookAllocator(), i);
         ts.unsure = outer;
         // The modes of a function type in a field never change whether a type is plain
@@ -1199,28 +1204,28 @@ pub const Types = struct {
     }
 
     fn giveFields(ts: *Types, i: u32) !void {
-        const t = ts.list.items[i];
-        const d = ts.list.items[t.generic.?];
+        const t = ts.typeAt(i).*;
+        const d = ts.typeAt(t.generic.?).*;
         const outer = ts.blame;
         defer ts.blame = outer;
-        if (outer == null) ts.blame = .{ .src = d.src, .at = d.name_start, .name = try std.fmt.allocPrint(ts.arena, "{s}<{s}>", .{ ownName(d), try typeArgsText(ts.arena, ts.list.items, d.args, d.src) }), .kind = .type, .base = t.base };
+        if (outer == null) ts.blame = .{ .src = d.src, .at = d.name_start, .name = try std.fmt.allocPrint(ts.arena, "{s}<{s}>", .{ ownName(d), try typeArgsText(ts.arena, ts.typeSlice(), d.args, d.src) }), .kind = .type, .base = t.base };
         const fields = try ts.substFields(d.fields, d.args, t.args);
-        ts.list.items[i].fields = fields;
+        ts.typeAt(i).fields = fields;
         for (d.variants orelse &.{}, 0..) |v, k| {
             const vf = try ts.substFields(v.fields, d.args, t.args);
-            ts.list.items[i].variants.?[k].fields = vf;
+            ts.typeAt(i).variants.?[k].fields = vf;
         }
     }
 
     /// Gives every instance made before the declarations' fields were read its own.
     pub fn fillPending(ts: *Types) !void {
         ts.ready = true;
-        for (ts.list.items) |*t| if (t.c_record == null) {
+        for (ts.allTypes()) |*t| if (t.c_record == null) {
             t.settled = !t.pending and !t.param;
         };
         var i: u32 = 0;
-        while (i < ts.list.items.len) : (i += 1) {
-            if (ts.list.items[i].pending) try ts.fill(i);
+        while (i < ts.typeSlice().len) : (i += 1) {
+            if (ts.typeAt(i).pending) try ts.fill(i);
         }
     }
 
@@ -1237,7 +1242,7 @@ pub const Types = struct {
     /// itself, in `src`.
     pub fn staticSelf(ts: *Types, src: *const diag.Source) !Type {
         if (ts.static_self) |t| return t;
-        const t = Type.ofNamed(@intCast(ts.list.items.len));
+        const t = Type.ofNamed(@intCast(ts.typeSlice().len));
         try ts.appendType(.{ .name = "Self", .src = src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .param = true, .open = true });
         ts.static_self = t;
         return t;
@@ -1262,7 +1267,7 @@ pub const Types = struct {
             r = Type.errorUnion(v, e);
         } else {
             const i = b.namedIndex().?;
-            const info = ts.list.items[i];
+            const info = ts.typeAt(i).*;
             if (info.param) {
                 r = for (from, to) |f, x| {
                     if (f == b) break x;
@@ -1287,7 +1292,7 @@ pub const Types = struct {
     fn tooDeep(ts: *Types, inner: u32, outer: u32) !void {
         const why = try ts.diags.print("{d} `?`, {d} around a type argument with {d}, and a type has at most {d}", .{ inner + outer, outer, inner, Type.max_depth });
         const b = ts.blame orelse {
-            const s = ts.spot orelse Spot{ .diags = ts.diags, .src = ts.list.items[0].src, .at = 0 };
+            const s = ts.spot orelse Spot{ .diags = ts.diags, .src = ts.typeAt(0).src, .at = 0 };
             const lc = s.src.lineCol(s.at);
             for (s.diags.items.items) |d| {
                 if (d.line == lc.line and d.col == lc.col and std.mem.eql(u8, d.file, s.src.name) and std.mem.eql(u8, d.name, "optional-depth")) return;
@@ -1309,13 +1314,13 @@ pub const Types = struct {
         const b = t.base();
         if (b.isUnion()) return ts.isOpen(b.unionValue()) or ts.isOpen(b.unionError());
         const i = b.namedIndex() orelse return false;
-        return ts.list.items[i].open;
+        return ts.typeAt(i).open;
     }
 
     /// The count of types `t` is written with: 1 for `u32`, 2 for `Box<u32>`.
     fn size(ts: *const Types, t: Type) u32 {
         const i = t.base().namedIndex() orelse return 1;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         var n: u32 = 1;
         if (info.generic != null and info.generic.? != i) for (info.args) |a| {
             n += ts.size(a);
@@ -1336,7 +1341,7 @@ pub const Types = struct {
         const b = t.base();
         if (b.isUnion()) return ts.firstParam(b.unionValue()) orelse ts.firstParam(b.unionError());
         const i = b.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param) return b;
         if (!info.open) return null;
         for (info.args) |a| if (ts.firstParam(a)) |p| return p;
@@ -1357,7 +1362,7 @@ pub const Types = struct {
         const i = b.namedIndex() orelse return 0;
         if (b == param) return 1;
         var n: u32 = 0;
-        if (ts.list.items[i].generic != i) for (ts.list.items[i].args) |a| {
+        if (ts.typeAt(i).generic != i) for (ts.typeAt(i).args) |a| {
             n += ts.count(a, param);
         };
         return n;
@@ -1369,7 +1374,7 @@ pub const Types = struct {
         const b = t.base();
         if (b.isUnion()) return ts.ifaceIn(b.unionValue()) orelse ts.ifaceIn(b.unionError());
         const i = b.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.iface != null) return i;
         // A function type that takes an interface holds none: each call borrows one.
         if (info.generic == i or info.func != null) return null;
@@ -1380,7 +1385,7 @@ pub const Types = struct {
     /// The sealed capability `t` names, if any (design/effects.md, Effects).
     pub fn capability(ts: *const Types, t: Type) ?Capability {
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param or !info.src.in_std) return null;
         return Capability.named(info.name);
     }
@@ -1393,14 +1398,14 @@ pub const Types = struct {
     /// Whether `t` is the concrete capability `std::Io`.
     pub fn isIo(ts: *const Types, t: Type) bool {
         const i = t.namedIndex() orelse return false;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         return info.src.in_std and std.mem.eql(u8, info.name, "std::Io");
     }
 
     /// Whether `t` is `testing::World`, a simulated fixture.
     pub fn isTestingWorld(ts: *const Types, t: Type) bool {
         const i = t.namedIndex() orelse return false;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         return info.src.in_std and std.mem.eql(u8, info.name, testing_world);
     }
 
@@ -1412,7 +1417,7 @@ pub const Types = struct {
         if (b.isUnion()) return ts.capabilityIn(b.unionValue()) orelse ts.capabilityIn(b.unionError());
         if (ts.capability(b)) |k| return k;
         const i = b.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.generic == i or info.func != null) return null;
         for (info.args) |a| if (ts.capabilityIn(a)) |k| return k;
         return null;
@@ -1421,7 +1426,7 @@ pub const Types = struct {
     /// The interface `t` is, when it is one and not an optional of one.
     pub fn iface(ts: *const Types, t: Type) ?*Iface {
         const i = t.namedIndex() orelse return null;
-        return ts.list.items[i].iface;
+        return ts.typeAt(i).iface;
     }
 
     /// Whether a value of type `t` can be borrowed where interface `to` is taken: `t` is a
@@ -1435,25 +1440,25 @@ pub const Types = struct {
     /// As `satisfies`, with the type parameters `met` taken to meet any condition (see
     /// `unequalBut`).
     pub fn satisfiesBut(ts: *const Types, t: Type, to: u32, met: []const Type) bool {
-        if (ts.list.items[to].iface.?.every) return t != .err and !t.isUnion() and ts.ifaceIn(t) == null;
-        if (ts.list.items[to].iface.?.threads) return t != .err and !t.isUnion() and ts.ifaceIn(t) == null and ts.threadBound(t) == null;
+        if (ts.typeAt(to).iface.?.every) return t != .err and !t.isUnion() and ts.ifaceIn(t) == null;
+        if (ts.typeAt(to).iface.?.threads) return t != .err and !t.isUnion() and ts.ifaceIn(t) == null and ts.threadBound(t) == null;
         if (ts.lineOf(t)) |l| {
             for (l.line.implements) |k| {
-                if (ts.list.items[k].iface.?.reaches(k, to) and ts.unmetLine(l, .{ .iface = k }, met) == null) return true;
+                if (ts.typeAt(k).iface.?.reaches(k, to) and ts.unmetLine(l, .{ .iface = k }, met) == null) return true;
             }
             return false;
         }
         const i = t.namedIndex() orelse return false;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.iface != null) return false;
-        if (ts.list.items[to].iface.?.errors) return info.is_error;
+        if (ts.typeAt(to).iface.?.errors) return info.is_error;
         if (info.param) {
             if (std.mem.indexOfScalar(Type, met, t) != null) return true;
-            for (info.constraints) |k| if (ts.list.items[k].iface.?.reaches(k, to)) return true;
+            for (info.constraints) |k| if (ts.typeAt(k).iface.?.reaches(k, to)) return true;
             return false;
         }
-        for (ts.list.items[info.decl(i)].implements) |k| {
-            if (ts.list.items[k].iface.?.reaches(k, to) and ts.unmetCondition(i, .{ .iface = k }, met) == null) return true;
+        for (ts.typeAt(info.decl(i)).implements) |k| {
+            if (ts.typeAt(k).iface.?.reaches(k, to) and ts.unmetCondition(i, .{ .iface = k }, met) == null) return true;
         }
         return false;
     }
@@ -1465,18 +1470,18 @@ pub const Types = struct {
         if (ts.lineOf(t)) |l| {
             var first: ?Unmet = null;
             for (l.line.implements) |k| {
-                if (!ts.list.items[k].iface.?.reaches(k, to)) continue;
+                if (!ts.typeAt(k).iface.?.reaches(k, to)) continue;
                 const u = ts.unmetLine(l, .{ .iface = k }, &.{}) orelse return null;
                 if (first == null) first = u;
             }
             return first;
         }
         const i = t.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param or info.iface != null) return null;
         var first: ?Unmet = null;
-        for (ts.list.items[info.decl(i)].implements) |k| {
-            if (!ts.list.items[k].iface.?.reaches(k, to)) continue;
+        for (ts.typeAt(info.decl(i)).implements) |k| {
+            if (!ts.typeAt(k).iface.?.reaches(k, to)) continue;
             const u = ts.unmetCondition(i, .{ .iface = k }, &.{}) orelse return null;
             if (first == null) first = u;
         }
@@ -1532,9 +1537,9 @@ pub const Types = struct {
     /// The first condition on `on` of the line of instance `i`'s declaration that its type
     /// arguments don't meet, the type parameters `met` taken to meet any.
     pub fn unmetCondition(ts: *const Types, i: u32, on: Target, met: []const Type) ?Unmet {
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         const d = info.decl(i);
-        const decl = ts.list.items[d];
+        const decl = ts.typeAt(d).*;
         // The compiler's `hash` hashes an optional's item: a type argument it needs ends
         // up as a field, of it or of another type it names.
         const field = on.eql(.{ .std = .hash }) and !decl.own_hash;
@@ -1592,14 +1597,14 @@ pub const Types = struct {
             if (b.isUnion()) return w.check(b.unionValue(), path) orelse w.check(b.unionError(), path);
             const i = b.namedIndex() orelse return null;
             const ts = w.types;
-            const info = ts.list.items[i];
+            const info = ts.typeAt(i).*;
             if (info.param) return if (info.constraint_error or info.std_ifaces.contains(.clone) or
                 info.numeric.count() != 0 or info.lanes != null or std.mem.indexOfScalar(Type, w.met, b) != null) null else .{ .type = b };
             if (info.iface != null or ts.isSlice(b)) return .{ .type = b };
             if (info.pointer or info.func != null or w.visited.met(i, path)) return null;
             const here: TypePath = .{ .index = i, .parent = path };
             if (info.drops) {
-                const decl = ts.list.items[info.decl(i)];
+                const decl = ts.typeAt(info.decl(i)).*;
                 if (!decl.std_ifaces.contains(.clone)) return .{ .type = b };
                 for (decl.conditions) |cond| if (cond.on.eql(.{ .std = .clone }) and cond.parameter < info.args.len) {
                     const arg = info.args[cond.parameter];
@@ -1618,7 +1623,7 @@ pub const Types = struct {
                 return null;
             }
             const helpers = @import("helpers.zig");
-            if (helpers.handlePointer(ts.list.items, info) != null or helpers.cOwner(ts.list.items, info) != null) return .{ .type = b };
+            if (helpers.handlePointer(ts.typeSlice(), info) != null or helpers.cOwner(ts.typeSlice(), info) != null) return .{ .type = b };
             for (info.fields) |f| if (w.check(f.type, &here)) |u| return u;
             for (info.variants orelse &.{}) |v| for (v.fields) |f| if (w.check(f.type, &here)) |u| return u;
             return null;
@@ -1646,14 +1651,14 @@ pub const Types = struct {
         if (b.isLanes()) return b;
         if (b.isUnion()) return ts.unequalBut(b.unionValue(), met) orelse ts.unequalBut(b.unionError(), met);
         const i = b.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param) return if (info.std_ifaces.contains(.eq) or std.mem.indexOfScalar(Type, met, b) != null) null else b;
         if (info.iface != null) return b;
         // A C function pointer is tested against `null` only.
-        if (info.pointer) return if (info.generic != i and @import("c_callbacks.zig").function(ts.list.items, info.args[0]) != null) b else null;
+        if (info.pointer) return if (info.generic != i and @import("c_callbacks.zig").function(ts.typeSlice(), info.args[0]) != null) b else null;
         // An array compares its items in order, as `==` on two of them does.
         if (info.array != null and info.generic != i) return ts.unequalBut(info.args[0], met);
-        const d = ts.list.items[info.decl(i)];
+        const d = ts.typeAt(info.decl(i)).*;
         if (!d.std_ifaces.contains(.eq)) return b;
         if (ts.unmetCondition(i, .{ .std = .eq }, met)) |u| return u.blocker;
         return null;
@@ -1670,10 +1675,10 @@ pub const Types = struct {
     fn orderedBut(ts: *const Types, t: Type, met: []const Type) bool {
         if (t.isNumber() or t == .string) return true;
         const i = t.namedIndex() orelse return false;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.iface != null) return false;
         if (info.param) return info.std_ifaces.contains(.ord) or std.mem.indexOfScalar(Type, met, t) != null;
-        if (!ts.list.items[info.decl(i)].std_ifaces.contains(.ord)) return false;
+        if (!ts.typeAt(info.decl(i)).std_ifaces.contains(.ord)) return false;
         return ts.unmetCondition(i, .{ .std = .ord }, met) == null;
     }
 
@@ -1696,12 +1701,12 @@ pub const Types = struct {
     fn unhashedBut(ts: *const Types, t: Type, met: []const Type) ?Type {
         if (t == .err or t.isInt() or t == .bool or t == .string) return null;
         const i = t.namedIndex() orelse return t;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param) return if (info.std_ifaces.contains(.hash) or std.mem.indexOfScalar(Type, met, t) != null) null else t;
         if (info.iface != null) return t;
         // An array hashes its items in order, as it compares them.
         if (info.array != null and info.generic != i) return ts.unhashedBut(info.args[0], met);
-        const d = ts.list.items[info.decl(i)];
+        const d = ts.typeAt(info.decl(i)).*;
         if (!d.std_ifaces.contains(.hash)) return t;
         if (ts.unmetCondition(i, .{ .std = .hash }, met)) |u| return u.blocker;
         return null;
@@ -1715,7 +1720,7 @@ pub const Types = struct {
     /// error, see `derivedFields`), nor does `self` itself with its own parameters: a type
     /// that holds itself needs what its other fields need.
     pub fn needsOf(ts: *const Types, arena: Allocator, t: Type, params: []const Type, bound: Target, self: u32, out: *std.ArrayList(Need)) error{OutOfMemory}!void {
-        return needsIn(ts.list.items, arena, t, params, bound, self, out);
+        return needsIn(ts.typeSlice(), arena, t, params, bound, self, out);
     }
 
     /// A type parameter, by its place, and an interface it must implement (see `needsOf`).
@@ -1726,9 +1731,9 @@ pub const Types = struct {
     /// it has the function, or isn't such an instance.
     pub fn whyLacks(ts: *const Types, t: Type, si: StdIface) ?Unmet {
         const i = t.base().namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param or info.iface != null or info.generic == null) return null;
-        const d = ts.list.items[info.decl(i)];
+        const d = ts.typeAt(info.decl(i)).*;
         if (!d.std_ifaces.contains(si)) return null;
         return ts.unmetCondition(i, .{ .std = si }, &.{});
     }
@@ -1767,13 +1772,13 @@ pub const Types = struct {
         const b = t.base();
         if (b.isUnion()) return ts.threadBoundIn(b.unionValue(), path, walk, walked) orelse ts.threadBoundIn(b.unionError(), path, walk, walked);
         const i = b.namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param) {
             walk.settled = false;
             return if (info.std_ifaces.contains(.any_thread)) null else .{ .param = b };
         }
         // An `export fn` type has it, as code isn't tied to a thread.
-        if (info.pointer and info.generic != i) return if (@import("fn_pointers.zig").ours(ts.list.items, b) != null) null else .{ .pointer = b };
+        if (info.pointer and info.generic != i) return if (@import("fn_pointers.zig").ours(ts.typeSlice(), b) != null) null else .{ .pointer = b };
         if (ts.capability(b) != null or info.func != null) return null;
         if (info.iface != null) return if (info.std_ifaces.contains(.any_thread)) null else .{ .iface = b };
         if (info.thread == .known) return info.thread.known;
@@ -1801,7 +1806,7 @@ pub const Types = struct {
         // which depends on the path: kept, it would change another type's message.
         const anywhere = inner.met == std.math.maxInt(u32) or (bound == null and inner.met >= here.depth);
         if (ts.fns_ready and inner.settled and anywhere) {
-            ts.list.items[i].thread = .{ .known = bound };
+            ts.typeAt(i).thread = .{ .known = bound };
         } else if (bound == null) {
             // Not kept, it is walked again only at a cost: out of memory, it is.
             walked.put(arena_backing.allocator, i, {}) catch {};
@@ -1813,9 +1818,9 @@ pub const Types = struct {
 
     /// What in the fields of struct or enum `i` has no `std::AnyThread` (see `threadBound`).
     fn threadFields(ts: *const Types, i: u32, here: *const ThreadPath, walk: *ThreadWalk, walked: *Walked) ?ThreadBound {
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         const b = Type.ofNamed(i);
-        const d = ts.list.items[info.decl(i)];
+        const d = ts.typeAt(info.decl(i)).*;
         if (!info.src.in_std and d.std_ifaces.contains(.any_thread)) return null;
         const own = !info.src.in_std and !info.exported and info.c_record == null;
         for ([_]bool{ true, false }) |direct| {
@@ -1829,13 +1834,13 @@ pub const Types = struct {
                     var ft = f.type;
                     // `std`'s `Ptr<T>` counts as the `T`s it holds; a package's is its own, and
                     // so is a type argument that is one, as the items of a `[2]Ptr<u8>`.
-                    if (info.src.in_std and ts.isRaw(declared[j].type)) ft = ts.list.items[ft.base().namedIndex().?].args[0];
+                    if (info.src.in_std and ts.isRaw(declared[j].type)) ft = ts.typeAt(ft.base().namedIndex().?).args[0];
                     if (direct) {
                         // What `holdsPointer` reads is given for good where `Held` is.
-                        if (own) if (ft.base().namedIndex()) |x| if (heldOf(ts.list.items, x) == null) {
+                        if (own) if (ft.base().namedIndex()) |x| if (heldOf(ts.typeSlice(), x) == null) {
                             walk.settled = false;
                         };
-                        if (own and holdsPointer(ts.list.items, ft)) return .{ .handle = .{ .holder = b, .field = f.name, .field_type = f.type } };
+                        if (own and holdsPointer(ts.typeSlice(), ft)) return .{ .handle = .{ .holder = b, .field = f.name, .field_type = f.type } };
                         // A `c::` type may hold a pointer on another target.
                         if (own and f.c_written != null) return .{ .handle = .{ .holder = b, .field = f.name, .field_type = f.type, .written = f.c_written } };
                         continue;
@@ -1851,7 +1856,7 @@ pub const Types = struct {
     /// Whether `t` is a raw pointer, `Ptr<T>` or `?Ptr<T>`.
     fn isRaw(ts: *const Types, t: Type) bool {
         const i = t.base().namedIndex() orelse return false;
-        return ts.list.items[i].pointer and ts.list.items[i].generic != i;
+        return ts.typeAt(i).pointer and ts.typeAt(i).generic != i;
     }
 
     pub const ThreadBound = union(enum) {
@@ -1872,7 +1877,7 @@ pub const Types = struct {
     /// keeps it on its thread (see `threadBound`), for a message; null for another type.
     pub fn threadVia(ts: *const Types, t: Type) ?struct { name: []const u8, type: Type } {
         const i = t.base().namedIndex() orelse return null;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.src.in_std or info.param) return null;
         for (info.fields) |f| if (ts.threadBound(f.type) != null) return .{ .name = f.name, .type = f.type };
         for (info.variants orelse &.{}) |v| for (v.fields) |f| if (ts.threadBound(f.type) != null) return .{ .name = f.name, .type = f.type };
@@ -1896,7 +1901,7 @@ pub const Types = struct {
             return ts.paramsIn(arena, b.unionError(), out);
         }
         const i = b.namedIndex() orelse return;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         if (info.param) {
             if (std.mem.indexOfScalar(Type, out.items, b) == null) try out.append(arena, b);
             return;
@@ -1912,7 +1917,7 @@ pub const Types = struct {
         if (b.isUnion()) return ts.mentions(b.unionValue(), param) or ts.mentions(b.unionError(), param);
         const i = b.namedIndex() orelse return false;
         if (b == param) return true;
-        for (ts.list.items[i].args) |a| if (ts.mentions(a, param)) return true;
+        for (ts.typeAt(i).args) |a| if (ts.mentions(a, param)) return true;
         return false;
     }
 
@@ -1929,7 +1934,7 @@ pub const Types = struct {
         if (b.isUnion()) return ts.mentionsUnder(b.unionValue(), param, under) or ts.mentionsUnder(b.unionError(), param, under);
         const i = b.namedIndex() orelse return false;
         if (b == param) return under;
-        const info = ts.list.items[i];
+        const info = ts.typeAt(i).*;
         const inside = under or (info.pointer and info.generic != i);
         for (info.args) |x| if (ts.mentionsUnder(x, param, inside)) return true;
         return false;
@@ -1990,7 +1995,7 @@ pub fn namedIn(arena: Allocator, types: []const TypeInfo, x: anytype, reader: ?*
         const v = x.variant orelse return of;
         return std.fmt.allocPrint(arena, "{s}.{s}", .{ of, x.of.variants.?[v].name.text });
     }
-    if (@TypeOf(x) == TypeInfo) if (x.generic) |g| if (reader != null and !std.mem.eql(Type, types[g].args, x.args)) return instanceName(arena, types, types[g], x.args, reader);
+    if (@TypeOf(x) == TypeInfo) if (x.generic) |g| if (reader != null and !std.mem.eql(Type, infoAt(types, g).args, x.args)) return instanceName(arena, types, infoAt(types, g).*, x.args, reader);
     return spelledIn(reader, x.src, x.name);
 }
 
@@ -2002,19 +2007,19 @@ pub fn typeNameIn(arena: Allocator, types: []const TypeInfo, ty: Type, reader: ?
     const name = if (b.namedIndex()) |i|
         // A generic struct or enum, as its own declaration names it: `Tree<T>`, and `[]T`
         // for the slice's.
-        if (types[i].generic == i and std.mem.eql(u8, types[i].name, slice_decl)) try std.fmt.allocPrint(arena, "[]{s}", .{try typeArgsText(arena, types, types[i].args, reader)}) else if (types[i].generic == i and types[i].array != null) try std.fmt.allocPrint(arena, "{s}{s}", .{ types[i].name, try typeArgsText(arena, types, types[i].args, reader) }) else if (types[i].generic == i) try std.fmt.allocPrint(arena, "{s}<{s}>", .{ spelledIn(reader, types[i].src, types[i].name), try typeArgsText(arena, types, types[i].args, reader) }) else try namedIn(arena, types, types[i], reader)
+        if (infoAt(types, i).generic == i and std.mem.eql(u8, infoAt(types, i).name, slice_decl)) try std.fmt.allocPrint(arena, "[]{s}", .{try typeArgsText(arena, types, infoAt(types, i).args, reader)}) else if (infoAt(types, i).generic == i and infoAt(types, i).array != null) try std.fmt.allocPrint(arena, "{s}{s}", .{ infoAt(types, i).name, try typeArgsText(arena, types, infoAt(types, i).args, reader) }) else if (infoAt(types, i).generic == i) try std.fmt.allocPrint(arena, "{s}<{s}>", .{ spelledIn(reader, infoAt(types, i).src, infoAt(types, i).name), try typeArgsText(arena, types, infoAt(types, i).args, reader) }) else try namedIn(arena, types, infoAt(types, i).*, reader)
     else if (b.isUnion()) blk: {
         const v = b.unionValue();
         const value = try typeNameIn(arena, types, v, reader);
         const e = b.unionError().namedIndex().?;
-        const err = spelledIn(reader, types[e].src, types[e].name);
+        const err = spelledIn(reader, infoAt(types, e).src, infoAt(types, e).name);
         const result = try resultSpelling(arena, v, value, err);
         // An optional of a `T!E`, which no written type holds.
         break :blk if (ty.isOptional()) try std.fmt.allocPrint(arena, "({s})", .{result}) else result;
     } else if (b == .string) "String" else @tagName(b);
     // A C function pointer, null or not, by its typedef's name, `c::cmp_fn`, else as C
     // writes it.
-    if (ty.depth() <= 1) if (b.namedIndex()) |i| if (types[i].pointer and types[i].generic != i) if (types[i].args[0].namedIndex()) |k| if (types[k].c_record) |r| if (r.function != null) {
+    if (ty.depth() <= 1) if (b.namedIndex()) |i| if (infoAt(types, i).pointer and infoAt(types, i).generic != i) if (infoAt(types, i).args[0].namedIndex()) |k| if (infoAt(types, k).c_record) |r| if (r.function != null) {
         // An `export fn` type, its types as `reader` names them, says null itself, `?export fn(…)`.
         if (r.export_fn) |x| return std.fmt.allocPrint(arena, "{s}export {s}", .{ if (ty.isOptional()) "?" else "", try typeNameIn(arena, types, x.func, reader) });
         return r.pointer_shown.?;
@@ -2022,7 +2027,7 @@ pub fn typeNameIn(arena: Allocator, types: []const TypeInfo, ty: Type, reader: ?
     if (!ty.isOptional()) return name;
     // A `?*` to a C struct a typedef of the pointer names, by that name: `c::gzFile`,
     // which takes no `?` of its own.
-    if (ty.depth() == 1) if (b.namedIndex()) |i| if (types[i].pointer and types[i].generic != i) if (types[i].args[0].namedIndex()) |k| if (types[k].c_record) |r| if (r.pointer_shown) |shown| return shown;
+    if (ty.depth() == 1) if (b.namedIndex()) |i| if (infoAt(types, i).pointer and infoAt(types, i).generic != i) if (infoAt(types, i).args[0].namedIndex()) |k| if (infoAt(types, k).c_record) |r| if (r.pointer_shown) |shown| return shown;
     var out: std.ArrayList(u8) = .empty;
     try out.appendNTimes(arena, '?', ty.depth());
     try out.appendSlice(arena, name);
@@ -2181,7 +2186,7 @@ fn needsWalk(list: []const TypeInfo, arena: Allocator, t: Type, params: []const 
         return needsWalk(list, arena, b.unionError(), params, bound, self, out, clone_checked);
     }
     const i = b.namedIndex() orelse return;
-    const info = list[i];
+    const info = infoAt(list, i).*;
     if (info.param) {
         const k = std.mem.indexOfScalar(Type, params, b) orelse return;
         for (out.items) |n| if (n.parameter == k and n.bound.eql(bound)) return;
@@ -2190,7 +2195,7 @@ fn needsWalk(list: []const TypeInfo, arena: Allocator, t: Type, params: []const 
     if (info.iface != null or info.pointer) return;
     if (info.array != null and info.generic != i) return needsWalk(list, arena, info.args[0], params, bound, self, out, clone_checked);
     const di = info.decl(i);
-    const d = list[di];
+    const d = infoAt(list, di).*;
     if (bound.eql(.{ .std = .clone })) {
         if ((try clone_checked.getOrPut(arena_backing.allocator, i)).found_existing) return;
         if (!info.drops) {
@@ -2208,7 +2213,7 @@ fn needsWalk(list: []const TypeInfo, arena: Allocator, t: Type, params: []const 
     const on: Target = switch (bound) {
         .std => |si| if (d.std_ifaces.contains(si)) bound else return,
         .iface => |k| for (d.implements) |j| {
-            if (list[j].iface.?.reaches(j, k)) break Target{ .iface = j };
+            if (infoAt(list, j).iface.?.reaches(j, k)) break Target{ .iface = j };
         } else return,
     };
     for (d.conditions) |c| if (c.on.eql(on) and c.parameter < info.args.len) {
@@ -2238,11 +2243,11 @@ test "threadBound: a wide tree that meets a type on its path again, walked once 
     try ts.appendType(.{ .name = "P", .src = &src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .param = true });
     try std.testing.expect(ts.threadBound(.ofNamed(n)) == null);
     // Its answer is kept, as the first type of its walk; the rest are walked again.
-    try std.testing.expect(ts.list.items[n].thread == .known);
-    try std.testing.expect(ts.list.items[n - 1].thread == .unknown);
+    try std.testing.expect(ts.typeAt(n).thread == .known);
+    try std.testing.expect(ts.typeAt(n - 1).thread == .unknown);
     try std.testing.expect(ts.threadBound(.ofNamed(n - 1)) == null);
-    ts.list.items[n].fields = &fields[n];
-    ts.list.items[n].thread = .unknown;
+    ts.typeAt(n).fields = &fields[n];
+    ts.typeAt(n).thread = .unknown;
     const bound = ts.threadBound(.ofNamed(n)) orelse return error.TestExpectedBound;
     try std.testing.expectEqual(Type.ofNamed(p), bound.param);
 }

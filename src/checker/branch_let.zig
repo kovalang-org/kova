@@ -345,7 +345,7 @@ const Init = struct {
     pub fn call(s: *Init, w: Walk, call_: C.Call) error{OutOfMemory}!void {
         // A written call can execute code not visible in its signature. Limit this proof
         // to the standard operations whose result is a read or an allocation only.
-        const sig = if (call_.through == null and call_.func < s.c.table.sigs.len) s.c.table.sigs[call_.func] else {
+        const sig = if (call_.through == null and call_.func < s.c.table.sigCount()) s.c.table.sigAt(call_.func).* else {
             s.observable = true;
             return;
         };
@@ -399,7 +399,7 @@ const DeclUse = struct {
     pub fn expr(u: DeclUse, e: *const ast.Expr) Invalid!void {
         switch (e.kind) {
             .name => |name| if (u.c.findConst(name)) |i| {
-                const constant = u.c.table.consts.list[i];
+                const constant = u.c.table.consts.at(i).*;
                 if (!constant.public and !constant.used) return error.NotSingleAssignment;
             },
             .path_call => return error.NotSingleAssignment,

@@ -1,5 +1,6 @@
 //! Type-planned display bodies. A helper borrows the stored representation;
 //! it never acquires an owner or hands the address of a copy back to source code.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const F = @import("../facts.zig");
 const G = @import("graph.zig");
@@ -55,7 +56,7 @@ pub const Step = union(enum) {
             const item: Item = if (storage.lane.vector.isMask()) .{ .mask = vector.lane } else .{ .key = .{ .ty = layout.item, .literal = true } };
             return .{ .run = .{ .layout = layout, .item = item } };
         }
-        const decl = types[ty.source.namedIndex() orelse return null];
+        const decl = declAt(types, ty.source.namedIndex() orelse return null).*;
         if (decl.interface) |iface| return .{ .dynamic = tableWord(iface, key.literal) };
         if (storage == .callback) return null;
         if (decl.c_record != null or decl.mutex or decl.func != null) return .{ .name = decl.name };

@@ -325,7 +325,7 @@ pub fn stmt(c: *Checker, s: ast.Stmt) error{OutOfMemory}!?C.Stmt {
 /// where the value is held only for its drop, as an `fs::Lock`, which the line lets go at
 /// once, whatever function gives it. Returns whether it did.
 pub fn dropsMarked(c: *Checker, e: *const ast.Expr, call: C.Call, field: ?[]const u8) !bool {
-    const marked = call.through == null and c.table.sigs[call.func].must_use;
+    const marked = call.through == null and c.table.sigAt(call.func).must_use;
     const ret = try c.callRet(call) orelse return false;
     const value = if (ret.isUnion()) ret.unionValue() else ret;
     // Read, one held only for its drop gives only its `error`: its module may read a field.
@@ -337,7 +337,7 @@ pub fn dropsMarked(c: *Checker, e: *const ast.Expr, call: C.Call, field: ?[]cons
         return true;
     }
     const said = try c.print("`{s}` gives {f}, which can't be dropped: it is bound, returned or passed, and {s}", .{ try c.calleeName(e, call), diag.an(try c.tn(value)), if (field) |f| try c.print("this reads its `{s}` and drops it", .{f}) else "this line drops it" });
-    const fix = if (call.through == null and c.table.sigs[call.func].reader_read)
+    const fix = if (call.through == null and c.table.sigAt(call.func).reader_read)
         try readPieceUse(c, x, e.kind == .@"try")
     else if (field) |f| blk: {
         // One held only for its drop is held after the test, not given on.
@@ -380,7 +380,7 @@ fn markedCall(c: *Checker, v: *const C.Expr) ?C.Call {
         .@"try" => |t| if (t.operand.kind == .call) t.operand.kind.call else return null,
         else => return null,
     };
-    if (call.through != null or !c.table.sigs[call.func].must_use) return null;
+    if (call.through != null or !c.table.sigAt(call.func).must_use) return null;
     return call;
 }
 
@@ -410,7 +410,7 @@ pub fn unusedValue(c: *Checker, e: *const ast.Expr) !void {
 /// or an error, which can't be dropped. Returns whether it did.
 pub fn discardedCall(c: *Checker, call: C.Call) !C.Call {
     var out = call;
-    if (c.table.export_facts and (call.through != null or c.table.sigs[call.func].view == null)) {
+    if (c.table.export_facts and (call.through != null or c.table.sigAt(call.func).view == null)) {
         if (try c.callRet(call)) |t| if (!c.isPlain(t) and !c.table.list.isSlice(t)) {
             out.facts_result = t;
         };
@@ -591,7 +591,7 @@ fn keepCall(c: *Checker, l: ast.Local, v: *const C.Expr) !?Checker.Fix {
     const x = c.source(inner);
     // A call `std` marks `#must_use` that may fail, as `client.send`, is kept, not
     // removed: its error is the keeping line's to pass up or test.
-    if (markedCall(c, v)) |call| return .{ .text = if (c.table.sigs[call.func].reader_read)
+    if (markedCall(c, v)) |call| return .{ .text = if (c.table.sigAt(call.func).reader_read)
         try readPieceUse(c, x, v.kind == .@"try")
     else
         try keepFix(c, x, (try c.callRet(call)) orelse v.type, v.kind == .@"try") };
@@ -899,7 +899,7 @@ fn writableLocal(c: *Checker, l: ast.Local) !C.Stmt {
 /// Whether `t` is `std::Stop`.
 pub fn isStop(c: *Checker, t: Type) bool {
     const s = t.namedIndex() orelse return false;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     return info.src.in_std and std.mem.eql(u8, info.name, "std::Stop");
 }
 
@@ -1214,7 +1214,7 @@ fn assignTo(c: *Checker, a: ast.Assign) !?C.Stmt {
     const i = standing orelse c.findLocal(name) orelse {
         if (c.findConst(name)) |k| {
             // A `var` declared at the top level, read as a constant, has had its error.
-            const ct = c.table.consts.list[k];
+            const ct = c.table.consts.at(k).*;
             if (!std.mem.startsWith(u8, ct.src.text[ct.decl.start..], "var")) try c.report(root.start, "constant-assign", try c.print("`{s}` is a constant, and a constant never changes", .{name}), try c.print("to change a copy of it, declare a `var` that starts from it, as in `var n = {s}`, and change that", .{name}));
             return null;
         }
@@ -1283,7 +1283,7 @@ fn assignTo(c: *Checker, a: ast.Assign) !?C.Stmt {
         const what = if (l.tasks.locked) |k|
             try c.print("the data of the `lock mut` on line {d}, a place the mutex keeps", .{c.lineOf(k.at)})
         else if (l.binding) |b| if (b.stands)
-            try c.print("the place `{s}` hands out", .{try c.named(c.table.sigs[b.call.?])})
+            try c.print("the place `{s}` hands out", .{try c.named(c.table.sigAt(b.call.?).*)})
         else
             try c.print("a writable view of `{s}`, named on line {d}", .{ b.subject, l.line }) else if (l.loop.item) |list|
             try c.print("an item of `{s}`, which the loop changes in place", .{list})
@@ -1335,7 +1335,7 @@ fn assignTo(c: *Checker, a: ast.Assign) !?C.Stmt {
     const add_byte_list = a.op == .add and !c.table.list.isSlice(place_type) and (if (c.table.list.listOf(place_type)) |list| list.item == .u8 else false);
     if (maybe and whole and place_type.isOptional()) {
         try c.argAlone(a.value);
-        try c.report(target.start, "maybe-place", try c.print("`{s}` is {f}, a place that may be absent, so its whole is written only where a test shows it isn't null", .{ name, diag.an(try c.resultText(c.table.sigs[l.binding.?.call.?])) }), try c.print("test it first: `if {s} != null {{ {s}.* {s} … }}`", .{ name, name, symbol }));
+        try c.report(target.start, "maybe-place", try c.print("`{s}` is {f}, a place that may be absent, so its whole is written only where a test shows it isn't null", .{ name, diag.an(try c.resultText(c.table.sigAt(l.binding.?.call.?).*)) }), try c.print("test it first: `if {s} != null {{ {s}.* {s} … }}`", .{ name, name, symbol }));
         return null;
     }
     // A run's bounds, worked out after the place, as a slice's.
@@ -1827,7 +1827,7 @@ fn runCopy(c: *Checker, a: ast.Assign, r: *const ast.Expr, i: u32, steps: []cons
     }
     // A copy bit for bit is right for plain data alone; a value that owns is cloned.
     if (!c.isPlain(item)) {
-        const param = if (item.namedIndex()) |s| c.table.types()[s].param else false;
+        const param = if (item.namedIndex()) |s| c.table.typeAt(s).param else false;
         const why = if (param) try c.print("`{s}`, a type parameter, which may own what it holds", .{try c.tn(item)}) else try c.print("`{s}`s, which own what they hold", .{try c.tn(item)});
         try c.report(r.start, "not-built", try c.print("`{s}` is a run of {s}, and a copy over a run of values that own is not built yet", .{ run, why }), try c.print("copy each in a loop, with `.clone()`: `for i, y in {s} {{ {s}[{s}{s}i] = y.clone() }}`", .{ src, object, if (x.start) |s| c.source(s) else "", if (x.start != null) " + " else "" }));
         return null;
@@ -1963,13 +1963,13 @@ fn placeOf(c: *Checker, i: u32, path: []const *const ast.Expr, names: []const []
         const before = c.diags.items.items.len;
         if (try @import("members.zig").variantMember(c, s, f.kind.field.object, f.kind.field.name, true)) |member| {
             try steps.append(c.arena, .{ .variant_field = member });
-            t = c.table.types()[s].variantRecord(member.arm.index).fields[member.index].type;
+            t = c.table.typeAt(s).variantRecord(member.arm.index).fields[member.index].type;
             continue;
         }
         if (c.diags.items.items.len != before) return null;
         const k = try c.fieldOf(s, f, true) orelse return null;
         try steps.append(c.arena, .{ .field = k });
-        t = c.table.types()[s].fields[k].type;
+        t = c.table.typeAt(s).fields[k].type;
     }
     if (reads and t != .err) t = try c.narrowPlace(.{ .local = i, .fields = names, .text = "" }, t, &steps);
     return .{ .type = t, .steps = steps.items };
@@ -2261,7 +2261,7 @@ fn returnMismatch(c: *Checker, e: *const ast.Expr, v: *const C.Expr, ret: Type, 
         try c.print("returns errors of `{s}` in {f}", .{ err_type, wanted })
     else
         try c.print("returns errors of `{s}`", .{err_type});
-    if (t.namedIndex()) |i| if (c.table.types()[i].is_error) {
+    if (t.namedIndex()) |i| if (c.table.typeAt(i).is_error) {
         try c.report(e.start, "type-mismatch", try c.print("`{s}` {s}, but this is {f}", .{ try c.named(sig), errors, actual }), try otherError(c, e, t, err));
         return;
     };
@@ -2386,7 +2386,7 @@ fn triedApart(c: *Checker, a: ast.Assign, root: *const ast.Expr, path: []const *
         else => unreachable,
     };
     const changed = try c.print("try {s}{s}", .{ c.source(call), c.src.text[tried.end..a.value.end] });
-    try c.reportEdit(a.target.start, "assign-target", try c.print("`{s}` is a value, no place, so a change to it would be lost: past its error, the place `{s}` hands out is changed with `try` before the whole left side", .{ c.source(tried), try c.named(c.table.sigs[v.kind.call.func]) }), .{ .start = a.target.start, .end = a.value.end, .text = changed });
+    try c.reportEdit(a.target.start, "assign-target", try c.print("`{s}` is a value, no place, so a change to it would be lost: past its error, the place `{s}` hands out is changed with `try` before the whole left side", .{ c.source(tried), try c.named(c.table.sigAt(v.kind.call.func).*) }), .{ .start = a.target.start, .end = a.value.end, .text = changed });
     return true;
 }
 
@@ -2481,7 +2481,7 @@ fn tryOf(c: *Checker, e: *const ast.Expr, operand: *const ast.Expr, v: *C.Expr, 
         if (t.unionError() != r.unionError()) {
             if (try embedded.tryFix(c, e, operand, v, r.unionError())) return failedTry(c, e, v);
             // A handler's body read as JSON by hand: `read_json` refuses it as `try` needs.
-            const callee = c.table.sigs[v.kind.call.func];
+            const callee = c.table.sigAt(v.kind.call.func).*;
             const read: ?net_habits.BodyRead = if (v.kind.call.through == null and callee.src.in_std and std.mem.eql(u8, callee.name, "json::deserialize") and c.isStdType(r.unionError(), "std::IoError")) net_habits.bodyRead(c, operand) else null;
             if (read) |b| {
                 try c.report(e.start, "try-wrap", try c.print("`{s}` may hold {f}, but `{s}` returns errors of `{s}`, {s}", .{ x, diag.an(try c.tn(t.unionError())), try c.named(sig), try c.tn(r.unionError()), never_wraps }), try net_habits.readJsonFix(c, c.source(operand), b.req, b.args));
@@ -2563,7 +2563,7 @@ pub fn wrapFix(c: *Checker, t: Type, ret: Type, y: []const u8) !struct { lead: [
 /// wrong one. An enum of `std` that holds no `from` gets no variant added: a `to` in its
 /// place, after `ownTypeFirst`.
 fn wrapHow(c: *Checker, from: Type, to: Type) ![]const u8 {
-    const info = c.table.types()[to.namedIndex().?];
+    const info = c.table.typeAt(to.namedIndex().?).*;
     const ours = try c.tn(to);
     const theirs = diag.an(try c.tn(from));
     const variants = info.variants orelse return c.print("return {f} {s}", .{ diag.an(ours), if (fieldOfType(info.fields, from) != null) "that holds it" else "in its place" });
@@ -2583,7 +2583,7 @@ fn wrapHow(c: *Checker, from: Type, to: Type) ![]const u8 {
 /// one added: the fix that comes before returning a `to` in its place, which would
 /// report the failure as another; else nothing.
 fn ownTypeFirst(c: *Checker, from: Type, to: Type) ![]const u8 {
-    const info = c.table.types()[to.namedIndex().?];
+    const info = c.table.typeAt(to.namedIndex().?).*;
     if (!info.src.in_std or !info.isEnum()) return "";
     for (info.variants.?) |v| if (fieldOfType(v.fields, from) != null) return "";
     return c.print("return an error type of your own, with a variant that holds {f}, as `{s}` can't have one added; or ", .{ diag.an(try c.tn(from)), try c.tn(to) });
@@ -2594,7 +2594,7 @@ fn ownTypeFirst(c: *Checker, from: Type, to: Type) ![]const u8 {
 /// `CalcError.…{ cause: y.error }`, its field named as every variant that holds a `from`
 /// names it, else `cause`; or a struct `to` with `value` in each field of type `from`.
 fn wrapExample(c: *Checker, from: Type, to: Type, value: []const u8) ![]const u8 {
-    const info = c.table.types()[to.namedIndex().?];
+    const info = c.table.typeAt(to.namedIndex().?).*;
     if (info.isEnum()) {
         var name: ?[]const u8 = null;
         for (info.variants.?) |v| if (fieldOfType(v.fields, from)) |f| {
@@ -2735,7 +2735,7 @@ pub fn reportGuardTry(c: *Checker, g: GuardTry) !void {
 /// error of `err` in its place, which may be what was meant.
 fn otherError(c: *Checker, e: *const ast.Expr, t: Type, err: Type) ![]const u8 {
     const wrap = try c.print("{s}{s}, as in `return {s}`", .{ try ownTypeFirst(c, t, err), try wrapHow(c, t, err), try wrapExample(c, t, err, try c.text(e)) });
-    const info = c.table.types()[err.namedIndex().?];
+    const info = c.table.typeAt(err.namedIndex().?).*;
     if (!info.isEnum() or info.src.in_std) return wrap;
     for (info.variants.?) |v| if (fieldOfType(v.fields, t) != null) return wrap;
     return c.print("return {f}, as in `return {s}`; or {s}", .{ diag.an(try c.tn(err)), try c.literalExample(err), wrap });

@@ -56,7 +56,7 @@ pub const Workspace = struct {
     repair: @import("typed_locals.zig").RepairSource = .{},
 
     fn sync(w: *Workspace, base: *const Types) !void {
-        const list = base.list.items;
+        const list = base.typeSlice();
         try w.list.appendSlice(w.allocator, list[w.list.items.len..]);
     }
 
@@ -77,7 +77,7 @@ pub const Job = struct {
     pub fn begin(j: *Job, base: *const Table, local: *Types, workspace: *Workspace, diags: *diag.List) !Table {
         const from = base.list;
         std.debug.assert(from.ready and from.fns_ready and from.blame == null and from.filling.items.len == 0 and from.refill.items.len == 0);
-        j.prefix = from.list.items.len;
+        j.prefix = from.typeSlice().len;
         j.workspace = workspace;
         try workspace.sync(from);
         local.* = .{
@@ -110,10 +110,10 @@ pub const Job = struct {
     /// Transfer a completed serial job before consuming its body or diagnostics.
     pub fn publish(j: *Job, local: *Types, dest: *const Table) !void {
         const to = dest.list;
-        std.debug.assert(to == local.input.? and to.job == null and to.list.items.len == j.prefix);
+        std.debug.assert(to == local.input.? and to.job == null and to.typeSlice().len == j.prefix);
         const arena = to.arena;
-        try to.list.appendSlice(to.listAllocator(), local.list.items[j.prefix..]);
-        for (j.edits.items) |i| to.list.items[i] = local.list.items[i];
+        try to.list.appendSlice(to.listAllocator(), local.allTypes()[j.prefix..]);
+        for (j.edits.items) |i| to.typeAt(i).* = local.typeAt(i).*;
         try local.made.publish(&to.made, arena);
         try local.type_spellings.publish(&to.type_spellings, arena);
         try local.constant_spellings.publish(&to.constant_spellings, arena);
@@ -216,10 +216,10 @@ test "a discarded body cannot establish an instance's source location or claim a
     _ = try job.begin(&table, &local, &workspace, &trial);
     local.spot = .{ .diags = &trial, .src = &synthetic, .at = 17 };
     const large = try local.array(1 << 50, .u8);
-    try std.testing.expectEqual(&synthetic, local.list.items[large.namedIndex().?].seen.?.src);
+    try std.testing.expectEqual(&synthetic, local.typeAt(large.namedIndex().?).seen.?.src);
     _ = try local.instance(1, &.{deep});
     try std.testing.expectEqualStrings("optional-depth", trial.items.items[0].name);
-    try std.testing.expectEqual(@as(usize, 2), base.list.items.len);
+    try std.testing.expectEqual(@as(usize, 2), base.typeSlice().len);
     try std.testing.expectEqual(@as(usize, 0), live.items.items.len);
     try std.testing.expect(base.made.get(.{ .array = 1 << 50 }) == null);
 
@@ -232,6 +232,6 @@ test "a discarded body cannot establish an instance's source location or claim a
     // The trial must not suppress the real report at the generic declaration.
     try std.testing.expectEqualStrings("optional-depth", accepted.items.items[0].name);
     try job.publish(&local, &table);
-    try std.testing.expectEqual(&real, base.list.items[large.namedIndex().?].seen.?.src);
+    try std.testing.expectEqual(&real, base.typeAt(large.namedIndex().?).seen.?.src);
     try std.testing.expectEqual(large, try base.array(1 << 50, .u8));
 }

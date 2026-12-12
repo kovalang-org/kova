@@ -1,4 +1,5 @@
 //! Typed boundary recipes for startup and test launchers.
+const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const F = @import("../facts.zig");
 const G = @import("graph.zig");
@@ -27,14 +28,14 @@ pub const SimWorld = struct {
 
     pub fn plan(types: Types, ty: F.ValueTypeId) ?SimWorld {
         const named = ty.source.namedIndex() orelse return null;
-        const decl = types[named];
+        const decl = declAt(types, named).*;
         if (!std.mem.eql(u8, decl.name, "testing::World") or decl.fields.len != 1) return null;
         const l = V.layout(types, ty) orelse return null;
         const stored = if (l == .address) V.layout(types, l.address).? else l;
         if (!stored.isHome()) return null;
         const root = V.field(types, ty, 0);
         const io: F.ValueTypeId = .{ .source = root.source };
-        const io_decl = types[root.source.namedIndex() orelse return null];
+        const io_decl = declAt(types, root.source.namedIndex() orelse return null).*;
         if (root.indirect or !std.mem.eql(u8, decl.fields[0].name, "root") or
             !std.mem.eql(u8, io_decl.name, "std::Io") or io_decl.fields.len != 2) return null;
         const state = V.field(types, io, 0);

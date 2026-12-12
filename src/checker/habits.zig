@@ -354,7 +354,7 @@ const method_rows = math.method_rows ++ paths.method_rows ++ locks.method_rows +
 
 /// Reports `m`, a function its type lacks, when it is a habit. Returns whether it did.
 pub fn method(c: *Checker, m: Method) Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     const field = if (info.field(m.name.text)) |k| !c.hidden(m.s) or info.fields[k].public else false;
     const n = c.diags.items.items.len;
     for (method_rows) |row| {

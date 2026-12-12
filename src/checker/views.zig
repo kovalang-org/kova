@@ -653,7 +653,7 @@ fn writablePlace(c: *Checker, l: ast.Local, place: *const ast.Expr, how: How, de
             return null;
         }
         // `mut` before a call names the place it hands out, `mut V in m`.
-        const called: ?Signature = if (v.kind == .call and v.kind.call.through == null) c.table.sigs[v.kind.call.func] else null;
+        const called: ?Signature = if (v.kind == .call and v.kind.call.through == null) c.table.sigAt(v.kind.call.func).* else null;
         const message = if (called) |s| if (s.view != null)
             try c.print("`mut` before a call names the place it hands out, and `{s}` returns a read-only view, `{s} in {s}`: a function hands out a place with `mut` on its result's type", .{ try c.named(s), try c.tn(s.ret.?), s.params[s.view.?].name })
         else
@@ -1796,7 +1796,7 @@ pub fn bindView(c: *Checker, i: u32, e: *const ast.Expr, v: *const C.Expr, ws: [
 pub fn literalView(c: *Checker, e: *const ast.Expr, ty: Type, values: []const *C.Expr, erred: bool) !bool {
     const lit = e.kind.struct_lit;
     var ws: std.ArrayList(Within) = .empty;
-    const r = c.table.types()[ty.namedIndex().?].record();
+    const r = c.table.typeAt(ty.namedIndex().?).record();
     var first: ?ast.FieldInit = null;
     for (lit.fields, 0..) |f, k| {
         const v = if (lit.rest == null) values[k] else values[r.field(f.name.text).?];
@@ -1837,10 +1837,10 @@ pub fn literalView(c: *Checker, e: *const ast.Expr, ty: Type, values: []const *C
 
 /// Why `ty`, a struct, isn't `viewCopiesIn`, for a message: "`T.f` is a `[4]u8`".
 fn notCopied(c: *Checker, ty: Type) ![]const u8 {
-    const r = c.table.types()[ty.namedIndex().?].record();
+    const r = c.table.typeAt(ty.namedIndex().?).record();
     return for (r.fields) |f| {
         if (!fieldCopies(c.table.types(), f)) break try c.print("`{s}.{s}` is {f}", .{ try c.named(r), f.name, diag.an(try c.tn(f.type)) });
-    } else if (c.table.types()[ty.namedIndex().?].drops)
+    } else if (c.table.typeAt(ty.namedIndex().?).drops)
         try c.print("`{s}` has a `cleanup`", .{try c.named(r)})
     else
         try c.print("`{s}` is not one", .{try c.named(r)});
@@ -1889,7 +1889,7 @@ fn ownedLiteral(c: *Checker, e: *const ast.Expr, ty: Type, values: []const *C.Ex
     const lit = stripParens(e).kind.struct_lit;
     var out: std.ArrayList(u8) = .empty;
     var at = e.start;
-    const r = c.table.types()[ty.namedIndex().?].record();
+    const r = c.table.typeAt(ty.namedIndex().?).record();
     for (lit.fields, 0..) |f, k| {
         const v = if (lit.rest == null) values[k] else values[r.field(f.name.text).?];
         if (v.type == .err or copiedView(c, v.type) or viewIn(c, f.value, v.type) == null) continue;
@@ -2577,7 +2577,7 @@ fn frozenMeets(c: *Checker, p: Path) bool {
 /// `Tree.at` hands out on line 4".
 fn boundBy(c: *Checker, l: LocalDecl) ![]const u8 {
     const b = l.binding.?;
-    if (b.stands) return c.print("the place `{s}` hands out on line {d}", .{ try c.named(c.table.sigs[b.call.?]), l.line });
+    if (b.stands) return c.print("the place `{s}` hands out on line {d}", .{ try c.named(c.table.sigAt(b.call.?).*), l.line });
     return c.print("bound on line {d} by {s}", .{ l.line, b.binder() });
 }
 
@@ -2630,7 +2630,7 @@ pub fn pathType(c: *Checker, p: Path) ?Type {
         // Of an enum, a field of the variant its arm names, as the place was found there,
         // whether or not a later change ended the narrowing (a same-call check asks after it).
         const s = t.base().namedIndex() orelse return null;
-        const info = c.table.types()[s];
+        const info = c.table.typeAt(s).*;
         const r = if (info.isEnum()) r: {
             const subject: Path = .{ .local = p.local, .fields = p.fields[0..j], .text = p.text };
             const note = @import("flow.zig").lastVariant(c.flow.notes.items, subject) orelse return null;
@@ -2741,7 +2741,7 @@ fn returnsOther(c: *Checker, arg: *const ast.Expr, t: Type, want: Type, wanted: 
     // the one given, by its name.
     const f = c.findFn(x);
     const fix = if (wf.ret == null and f != null and c.findLocal(x) == null) blk: {
-        const sig = c.table.sigs[f.?];
+        const sig = c.table.sigAt(f.?).*;
         var decl: std.ArrayList(u8) = .empty;
         var args: std.ArrayList(u8) = .empty;
         for (tf.params, tf.modes, sig.params, 0..) |pt, m, p, k| {
@@ -3410,8 +3410,8 @@ fn maybeWhole(c: *Checker, inner: *const ast.Expr, i: u32, held: bool, how: How)
 pub fn unnarrowed(c: *Checker, steps: []const C.Step, i: u32, n: usize) Type {
     var t = c.locals.items[i].type;
     for (steps[0..n]) |step| t = switch (step) {
-        .field => |k| c.table.types()[t.namedIndex().?].fields[k].type,
-        .variant_field => |f| c.table.types()[t.namedIndex().?].variantRecord(f.arm.index).fields[f.index].type,
+        .field => |k| c.table.typeAt(t.namedIndex().?).fields[k].type,
+        .variant_field => |f| c.table.typeAt(t.namedIndex().?).variantRecord(f.arm.index).fields[f.index].type,
         .payload => narrowed(t).?,
         .index => c.table.list.indexed(t).?,
         .error_of => unreachable,

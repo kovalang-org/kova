@@ -206,7 +206,7 @@ fn streamName(name: []const u8) ?[]const u8 {
 }
 
 fn streamOf(c: *Checker, i: u32) ?[]const u8 {
-    const info = c.table.types()[i];
+    const info = c.table.typeAt(i).*;
     if (!info.src.in_std or !std.mem.startsWith(u8, info.name, "crypto::")) return null;
     return streamName(lastName(info.name));
 }
@@ -232,7 +232,7 @@ fn opensslStreamCall(c: *Checker, s: Shape) habits.Error!bool {
 fn streamMethod(c: *Checker, m: habits.Method) habits.Error!bool {
     if (c.src.in_std) return false;
     const eq = std.mem.eql;
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (info.src.in_std and eq(u8, info.name, hash_algorithm) and !m.on_type and eq(u8, m.name.text, "new")) {
         const stream = literalStream(c, m);
         for (m.args) |a| try c.argAlone(a);
@@ -259,7 +259,7 @@ fn streamMethod(c: *Checker, m: habits.Method) habits.Error!bool {
     };
     const receiver = try c.receiverText(m.object);
     const text = if (update) try c.print("{s}->update({s})", .{ receiver, if (bytes) c.source(m.args[0]) else "bytes" }) else try c.print("{s}.digest()", .{receiver});
-    const msg = try c.print("`{s}` has no `{s}`: {s}", .{ try c.named(c.table.types()[m.s]), m.name.text, if (update) update_digest else read_digest });
+    const msg = try c.print("`{s}` has no `{s}`: {s}", .{ try c.named(c.table.typeAt(m.s).*), m.name.text, if (update) update_digest else read_digest });
     var edit = m.edit(text);
     const exact = if (update) blk: {
         const p = try c.pathOf(m.object);
@@ -350,7 +350,7 @@ const keyed = [_]Keyed{
 /// Whether `t` is `std::crypto`'s `Secret`.
 fn isSecret(c: *Checker, t: Type) bool {
     const s = t.namedIndex() orelse return false;
-    const info = c.table.types()[s];
+    const info = c.table.typeAt(s).*;
     return info.src.in_std and std.mem.eql(u8, info.name, "crypto::Secret");
 }
 
@@ -358,7 +358,7 @@ fn isSecret(c: *Checker, t: Type) bool {
 /// a function of its key, the algorithm its first argument, `key.hmac(alg, m)`; so are
 /// `verify_hmac`, `hkdf`, `hkdf_extract(salt, secret)` and `hkdf_expand(prk, info, n)`.
 fn keyedOnAlgorithm(c: *Checker, m: habits.Method) habits.Error!bool {
-    const info = c.table.types()[m.s];
+    const info = c.table.typeAt(m.s).*;
     if (!info.src.in_std or !std.mem.eql(u8, info.name, hash_algorithm)) return false;
     const job = for (keyed) |k| {
         if (std.mem.eql(u8, k.name, m.name.text)) break k;
@@ -390,7 +390,7 @@ fn literalDigest(c: *Checker, a: habits.Args) habits.Error!bool {
     const r = a.receiver orelse return false;
     if (r.kind != .variant or a.args.len != 1 or a.e.kind != .method_call) return false;
     const s = r.type.namedIndex() orelse return false;
-    const variant = c.table.types()[s].variants.?[r.kind.variant.index].name.text;
+    const variant = c.table.typeAt(s).variants.?[r.kind.variant.index].name.text;
     const object = stripParens(a.e.kind.method_call.object);
     const written = c.source(object);
     // `crypto::` or `std::crypto::` as written, or nothing where the type is named bare.
@@ -425,7 +425,7 @@ fn pastViews(v: *C.Expr) *C.Expr {
 fn hmacCall(c: *Checker, v: *C.Expr) ?*C.Expr {
     const x = pastViews(v);
     if (x.kind != .call or x.kind.call.through != null) return null;
-    const sig = c.table.sigs[x.kind.call.func];
+    const sig = c.table.sigAt(x.kind.call.func).*;
     if (!sig.src.in_std or !std.mem.eql(u8, sig.name, "crypto::Secret.hmac")) return null;
     return x;
 }
