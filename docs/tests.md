@@ -144,7 +144,7 @@ A failed check panics; the report names the line of the call.
     entries.len(): 1
     want:          3
   ```
-- Check an error with `expect(r.error == want)`: `r.error` is `null` where `r` holds a value, so the check fails then too. With `want` an error, not a `?E` that may be null, it may read the error of a call that gives a value a line can't drop, as an `fs::Lock` or an `fs::Draft`: where the check passes, there is no value.
+- Check an error with `expect(r.error == want)`: `r.error` is `null` where `r` holds a value, so the check fails then too. With `want` an error, not a `?E` that may be null, it may read the error of a call that gives a value a line can't drop, as an `fs::Lock` or an `fs::Draft`: where the check passes, there is no value. In a test file, such a value held only for its drop, as an `fs::Lock`, may have its error compared with `null` too, `== null` or `!= null`: `expect(fs::Lock.open(path, io.within(0s)).error == null)` checks that a lock is free, and lets go of it at once.
 - To check fields of a `?Record`, bind it once and use `if r == null { panic("expected a record") }`. The compiler knows the surviving value is a record; `testing::expect(r != null)` does not narrow it.
 - `expect_near` panics on a negative or NaN tolerance. `expect_wire`: `kova doc json-and-serde#wire-tests`.
 

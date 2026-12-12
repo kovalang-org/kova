@@ -341,7 +341,11 @@ pub fn dropsMarked(c: *Checker, e: *const ast.Expr, call: C.Call, field: ?[]cons
         try readPieceUse(c, x, e.kind == .@"try")
     else if (field) |f| blk: {
         // One held only for its drop is held after the test, not given on.
-        if (held) break :blk try c.testedHold(x, ret);
+        if (held) {
+            const tested = try c.testedHold(x, ret);
+            if (try c.lockProbe(x, ret)) |probe| break :blk try c.print("{s}; or {s}", .{ probe, tested });
+            break :blk tested;
+        }
         const y = try c.freshName();
         break :blk try c.print("bind it: `let {s} = {s}`, then read `{s}.{s}`, and return `{s}` or pass it on", .{ y, x, y, f, y });
     } else try keepFix(c, x, ret, e.kind == .@"try");

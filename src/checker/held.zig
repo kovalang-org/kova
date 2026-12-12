@@ -73,7 +73,8 @@ pub fn holdStmt(c: *Checker, h: ast.Hold) !?C.Stmt {
 /// The fix of `h`, a `hold` with an empty block of a value of type `t`: the lines that need
 /// it inside, those after it where there are any, which run only once it is held. A try of
 /// an `fs::Lock`, an open through `io.within(0s)`, is how a program learns whether another
-/// holds it: the lines that run then are chosen by a test of the open's error.
+/// holds it: the lines that run then are chosen by a test of the open's error; in a test
+/// file, its check that the lock is free (`lockProbe`).
 fn emptyFix(c: *Checker, h: ast.Hold, t: Type) ![]const u8 {
     const inside = if (c.statement.after.len > 0)
         "move the lines after it that need the value into its block: they run only once it is held, and it lets go at its `}`"
@@ -86,6 +87,7 @@ fn emptyFix(c: *Checker, h: ast.Hold, t: Type) ![]const u8 {
     const open = if (local) |i| c.locals.items[i].call orelse return inside else c.source(x);
     if (!busyTry(c, open, t)) return inside;
     if (local != null) return c.print("{s}; the lines that run where another holds the lock go in the block of the test of its error, `if {s}.error != null {{ … }}`, which is `std::IoError.TimedOut` then", .{ inside, x.kind.name });
+    if (try lockProbe(c, open, t)) |p| return c.print("{s}; {s}", .{ inside, p });
     return c.print("{s}; to choose what runs where another holds the lock, and the open fails with `std::IoError.TimedOut`, {s}", .{ inside, try testedHoldSaying(c, open, "") });
 }
 
@@ -319,6 +321,14 @@ fn testedHoldSaying(c: *Checker, x: []const u8, said: []const u8) ![]const u8 {
 /// holds the lock, after a test of its error.
 fn busy(c: *Checker, x: []const u8, t: Type) ![]const u8 {
     return if (busyTry(c, x, t)) " (its error is `std::IoError.TimedOut` while another holds the lock)" else "";
+}
+
+/// Of `x`, a call that gives `t`, in a test file: where it tries an `fs::Lock` through an
+/// `io` with a time limit, the words of a test's check that the lock is free, which drops it
+/// at once (`expect.probe`); else null.
+pub fn lockProbe(c: *Checker, x: []const u8, t: Type) !?[]const u8 {
+    if (!c.file.is_test_file or !busyTry(c, x, t)) return null;
+    return try c.print("to check that the lock is free, with nothing to run under it, write `testing::expect({s}.error == null)`, which lets go of it at once", .{x});
 }
 
 /// Whether `x`, a call that gives `t`, opens an `fs::Lock` through an `io` with a time

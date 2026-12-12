@@ -18,19 +18,43 @@ pub const CheckerState = struct {
     /// The call `error_tested` reads, whose drop its read let pass, written and checked:
     /// `check` refuses it after all where the other side may be null.
     passed: ?struct { object: *const ast.Expr, value: *C.Expr } = null,
+    /// `r.error` of `testing::expect(r.error == null)` or `!= null` in a test file while it
+    /// is checked (see `probe`).
+    probe: ?*const ast.Expr = null,
 
     pub const walk_state = .{
         .error_tested = .unchanged, // `check` restores it
         .passed = .unchanged, // `check` restores it
+        .probe = .unchanged, // its setter restores it
     };
 };
+
+/// Of `args`, given to function `i`, in a test file: when `i` is `std::testing::expect` and
+/// its one argument is `r.error == null` or `r.error != null`, either way round, that
+/// `r.error`; else null. A value held only for its drop, as an `fs::Lock`, that `r` makes
+/// is dropped there at once, which the check lets pass: a test learns whether a lock is
+/// free, and an assertion's place holds nothing the lines after it count on.
+pub fn probe(c: *const Checker, i: u32, args: []const *ast.Expr) ?*const ast.Expr {
+    if (!c.file.is_test_file or !isExpect(c, i) or args.len != 1) return null;
+    const x = stripParens(args[0]);
+    if (x.kind != .binary) return null;
+    const b = x.kind.binary;
+    if ((b.op != .eq and b.op != .ne) or b.@"catch") return null;
+    if (isNull(b.rhs)) return errorRead(b.lhs);
+    if (isNull(b.lhs)) return errorRead(b.rhs);
+    return null;
+}
+
+fn isExpect(c: *const Checker, i: u32) bool {
+    const sig = c.table.sigs[i];
+    return sig.src.in_std and std.mem.eql(u8, sig.src.module, "std::testing") and std.mem.eql(u8, sig.short, "expect");
+}
 
 /// The comparison `args`, given to function `i`, is when `i` is `std::testing::expect` and its
 /// one argument is `a op b` with `op` one of `==`, `!=`, `<`, `<=`, `>` and `>=`, neither side
 /// `null`; else null.
 pub fn comparison(c: *const Checker, i: u32, args: []const *ast.Expr) ?*const ast.Expr {
-    const sig = c.table.sigs[i];
-    if (!sig.src.in_std or !std.mem.eql(u8, sig.src.module, "std::testing") or !std.mem.eql(u8, sig.short, "expect") or args.len != 1) return null;
+    if (!isExpect(c, i) or args.len != 1) return null;
     const x = stripParens(args[0]);
     if (x.kind != .binary) return null;
     const b = x.kind.binary;

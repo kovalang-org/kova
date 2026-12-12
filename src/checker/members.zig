@@ -1498,7 +1498,10 @@ fn fieldReadIn(c: *Checker, e: *const ast.Expr, through_pointer: *bool) !*C.Expr
     // null: the check fails on one. `check` of `std::testing`'s module tests `e` after.
     const passed = value.kind == .call and c.expect.error_tested == e and value.type.isUnion();
     if (passed) c.expect.passed = .{ .object = f.object, .value = value };
-    if (value.kind == .call and !passed and (try c.readUsedUp(f.object, value.type, f.name.text) or try c.dropsMarked(f.object, value.kind.call, f.name.text))) return c.err_expr;
+    // `testing::expect(r.error == null)` in a test file drops one held only for its drop at
+    // once (`expect.probe`).
+    const probed = c.expect.probe == e and value.type.isUnion() and c.heldOnly(value.type.unionValue());
+    if (value.kind == .call and !passed and (try c.readUsedUp(f.object, value.type, f.name.text) or (!probed and try c.dropsMarked(f.object, value.kind.call, f.name.text)))) return c.err_expr;
     if (value.type.isUnion()) {
         if (is_error) return c.narrow(e, try c.new(value.type.unionError().optional(), .{ .error_of = value }));
         try c.resultUse(f.object, value.type);

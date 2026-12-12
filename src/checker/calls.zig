@@ -316,6 +316,9 @@ fn startCall(c: *Checker, i: u32, e: *const ast.Expr, name_start: u32, receiver:
         return null;
     }
     if (receiver == null and !scan) if (expect.comparison(c, i, args)) |x| return expect.check(c, i, e, x);
+    const probing = c.expect.probe;
+    defer c.expect.probe = probing;
+    if (receiver == null) c.expect.probe = expect.probe(c, i, args);
     if (!try iteratorInLoop(c, e, name_start, c.table.sigs[i], args)) return null;
     if (!try written_args.seed(c, e, &c.table.sigs[i], receiver != null, bound)) return null;
     return startArgs(c, &c.table.sigs[i], .{ .func = i }, e, receiver, receiver_borrowed, args, bound, scan);
