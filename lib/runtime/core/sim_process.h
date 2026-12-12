@@ -89,8 +89,7 @@ static int kova_sim_desc_put(struct kova_world *w, int32_t d, const uint8_t *ite
         kova_sim_wake_all(pp->waiting, &pp->waiting_count);
         return 0;
     }
-    kova_sim_file_write(w, o, items, count);
-    return 0;
+    return kova_sim_file_write(w, o, items, count);
 }
 
 // The next bytes of the world's standard input, what is typed at its terminal, at most
@@ -126,10 +125,7 @@ static int64_t kova_sim_desc_get(struct kova_world *w, const void *stop, int32_t
     struct kova_sim_open *o = &w->opens[d];
     if (o->kind == KOVA_SIM_PIPE_WRITE) return 0;
     if (o->kind == KOVA_SIM_FILE) {
-        const struct kova_bytes *data = &w->nodes[o->node].data;
-        if (o->pos >= data->f_count) return 0;
-        const size_t n = data->f_count - o->pos < count ? data->f_count - o->pos : count;
-        memcpy(items, (const uint8_t *)data->f_items + o->pos, n);
+        const size_t n = kova_sim_file_get(&w->nodes[o->node].file, o->pos, items, count);
         o->pos += n;
         return (int64_t)n;
     }
@@ -447,7 +443,7 @@ static void *kova_sim_child_start(struct kova_world *w, kova_string program, con
     c->arg_count = arg_count + 1;
     if (stdin_kind == 1) {
         const size_t file = kova_sim_node_new(w, 1, 0400, 0, at);
-        kova_put(&w->nodes[file].data, bytes, byte_count);
+        kova_sim_file_put(&w->nodes[file].file, 0, bytes, byte_count, at);
         p->std[0] = (int32_t)kova_sim_open_new(w, KOVA_SIM_FILE, file, false, KOVA_STRING("", 0), at);
     } else if (stdin_kind == 2) {
         p->std[0] = kova_sim_desc(parent, stdin_fd);

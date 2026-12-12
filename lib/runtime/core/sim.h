@@ -26,6 +26,115 @@ struct kova_sim_program {
     struct SimProgram *cell;
 };
 
+// A file's bytes on the disk, stored sparse, as a Linux file system stores a file: its size,
+// and the runs of bytes written, its extents, in order, apart from each other or touching;
+// between them, and past the last up to its size, a hole that reads as zeros and holds no
+// memory. So a byte written far past the end, or a size set far past it, costs only the
+// bytes written.
+struct kova_sim_extent {
+    uint64_t at;
+    struct kova_bytes bytes;
+};
+
+struct kova_sim_file {
+    uint64_t size;
+    struct kova_sim_extent *extents;
+    size_t count, capacity;
+};
+
+KOVA_FN void kova_sim_file_free(struct kova_sim_file *f) {
+    for (size_t i = 0; i < f->count; i++) kova_bytes_free(f->extents[i].bytes);
+    free(f->extents);
+    *f = (struct kova_sim_file){0};
+}
+
+// The place of the first extent of `f` that ends past `offset`, or `f->count`.
+KOVA_FN size_t kova_sim_file_find(const struct kova_sim_file *f, uint64_t offset) {
+    size_t lo = 0, hi = f->count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const struct kova_sim_extent *e = &f->extents[mid];
+        if (e->at + e->bytes.f_count > offset) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
+// The bytes of `f` from `offset`, at most `count`, into `items`, zeros where a hole is: how
+// many, fewer than `count` only at its end.
+KOVA_FN size_t kova_sim_file_get(const struct kova_sim_file *f, uint64_t offset, uint8_t *items, size_t count) {
+    if (offset >= f->size) return 0;
+    const size_t n = f->size - offset < count ? (size_t)(f->size - offset) : count;
+    const uint64_t end = offset + n;
+    memset(items, 0, n);
+    for (size_t i = kova_sim_file_find(f, offset); i < f->count && f->extents[i].at < end; i++) {
+        const struct kova_sim_extent *e = &f->extents[i];
+        const uint64_t from = e->at > offset ? e->at : offset;
+        const uint64_t to = e->at + e->bytes.f_count < end ? e->at + e->bytes.f_count : end;
+        memcpy(items + (from - offset), (const uint8_t *)e->bytes.f_items + (from - e->at), (size_t)(to - from));
+    }
+    return n;
+}
+
+// Writes `count` bytes at `offset` of `f`, which grows to hold them. They join the extent
+// that holds `offset` or ends there, else make one of their own, and take in the extents they
+// reach, so writing on at the end grows one extent, as a list grows.
+KOVA_FN void kova_sim_file_put(struct kova_sim_file *f, uint64_t offset, const uint8_t *items, size_t count, const char *at) {
+    if (count == 0) return;
+    const uint64_t end = offset + count;
+    size_t first = kova_sim_file_find(f, offset);
+    if (first > 0 && f->extents[first - 1].at + f->extents[first - 1].bytes.f_count == offset && (first == f->count || f->extents[first].at > offset)) first--;
+    size_t last = first;
+    while (last < f->count && f->extents[last].at < end) last++;
+    if (first == last || f->extents[first].at > offset) {
+        if (f->count == f->capacity) {
+            f->capacity = f->capacity == 0 ? 4 : f->capacity * 2;
+            f->extents = kova_resize(f->extents, f->capacity, sizeof *f->extents, at);
+        }
+        memmove(f->extents + first + 1, f->extents + first, (f->count - first) * sizeof *f->extents);
+        f->extents[first] = (struct kova_sim_extent){.at = offset};
+        f->count++;
+        last++;
+    }
+    struct kova_sim_extent *e = &f->extents[first];
+    const struct kova_sim_extent *tail = &f->extents[last - 1];
+    const uint64_t stop = tail->at + tail->bytes.f_count > end ? tail->at + tail->bytes.f_count : end;
+    if (stop - e->at > e->bytes.f_count) kova_bytes_reserve(&e->bytes, (size_t)(stop - e->at - e->bytes.f_count));
+    uint8_t *bytes = e->bytes.f_items;
+    // The extents taken in, copied whole before the write covers what it overwrites.
+    for (size_t i = first + 1; i < last; i++) {
+        const struct kova_sim_extent *x = &f->extents[i];
+        memcpy(bytes + (x->at - e->at), x->bytes.f_items, x->bytes.f_count);
+        kova_bytes_free(x->bytes);
+    }
+    memcpy(bytes + (offset - e->at), items, count);
+    if (stop - e->at > e->bytes.f_count) e->bytes.f_count = stop - e->at;
+    memmove(f->extents + first + 1, f->extents + last, (f->count - last) * sizeof *f->extents);
+    f->count -= last - first - 1;
+    if (end > f->size) f->size = end;
+}
+
+// Sets the size of `f`: a longer file reads as zeros past what it held, a hole; a shorter one
+// lets go of the extents past its end, and of the memory of the one it cuts when that keeps
+// under half of it.
+KOVA_FN void kova_sim_file_set_size(struct kova_sim_file *f, uint64_t size) {
+    size_t keep = kova_sim_file_find(f, size);
+    if (keep < f->count && f->extents[keep].at < size) {
+        struct kova_bytes *cut = &f->extents[keep].bytes;
+        const size_t left = (size_t)(size - f->extents[keep].at);
+        if (left < cut->f_capacity / 2) {
+            struct kova_bytes kept = {0};
+            kova_put(&kept, cut->f_items, left);
+            kova_bytes_free(*cut);
+            *cut = kept;
+        } else cut->f_count = left;
+        keep++;
+    }
+    for (size_t i = keep; i < f->count; i++) kova_bytes_free(f->extents[i].bytes);
+    f->count = keep;
+    f->size = size;
+}
+
 // A file, a directory or a link of the disk, numbered by its place in `nodes`, never reused: 0 is
 // `/`, 1 the working directory, `KOVA_SIM_CWD`, and 2 `/tmp` (`kova_os_sim_new`).
 struct kova_sim_node {
@@ -44,8 +153,9 @@ struct kova_sim_node {
     size_t parent;
     struct kova_sim_entry *entries;
     size_t entry_count, entry_capacity;
-    // A file's bytes, or a link's target.
-    struct kova_bytes data;
+    // A file's bytes; a link's target.
+    struct kova_sim_file file;
+    struct kova_bytes target;
     // Its modification time, `fs::Stat.mtime`, from the world's calendar clock: seconds from
     // 1970 and the nanoseconds past them, set when it is made, a file's at each write and
     // truncation, a directory's as an entry is added or taken out, as the OS keeps a file's.
@@ -312,8 +422,9 @@ KOVA_FN void kova_sim_release(struct kova_world *w, size_t node) {
     if (n->names > 0 || n->opens > 0) return;
     kova_sim_program_drop(n->program);
     n->program = NULL;
-    kova_bytes_free(n->data);
-    n->data = (struct kova_bytes){0};
+    kova_sim_file_free(&n->file);
+    kova_bytes_free(n->target);
+    n->target = (struct kova_bytes){0};
     free(n->entries);
     n->entries = NULL;
     n->entry_count = n->entry_capacity = 0;
@@ -474,10 +585,11 @@ KOVA_RT void kova_os_sim_drop(void *world, const char *at) {
     if (w->walks != 0) kova_panic("a testing::World is dropped while a directory walk is still open: let the walk go out of scope before its `io`", at);
     if (w->net != NULL) kova_sim_net_free(w, at);
     for (size_t i = 0; i < w->node_count; i++) {
-        const struct kova_sim_node *n = &w->nodes[i];
+        struct kova_sim_node *n = &w->nodes[i];
         for (size_t k = 0; k < n->entry_count; k++) kova_drop_string(&n->entries[k].name);
         free(n->entries);
-        kova_bytes_free(n->data);
+        kova_sim_file_free(&n->file);
+        kova_bytes_free(n->target);
         kova_sim_program_drop(n->program);
     }
     for (size_t i = 0; i < w->open_count; i++) kova_drop_string(&w->opens[i].name);
@@ -645,7 +757,7 @@ static uint8_t kova_sim_follow(struct kova_world *w, size_t link, const struct k
     *q = (struct kova_sim_path){.dir = p->dir, .hops = p->hops + 1};
     if (q->hops > KOVA_SIM_HOPS) return 4;
     kova_put(&q->real, p->real.f_items, p->real.f_count);
-    const struct kova_bytes *t = &w->nodes[link].data;
+    const struct kova_bytes *t = &w->nodes[link].target;
     const uint8_t failure = kova_sim_walk_on(w, (kova_string){t->f_items, t->f_count, 0}, false, q, at);
     // A fixture link's target must be a fixture too. Check its parent before looking up
     // the final name; clearing that name also prevents a create-on-miss outside the tree.
@@ -803,7 +915,7 @@ KOVA_FN int32_t kova_sim_open(struct kova_world *w, kova_string path, uint8_t ho
         else if (!kova_sim_may(w, node, how == 0 ? 0400 : how >= KOVA_OPEN_RANDOM_FAIL ? 0600 : 0200)) failure = 6;
         else if (how == 1) {
             // A truncation changes the file, empty already too, as Linux's `O_TRUNC`.
-            w->nodes[node].data.f_count = 0;
+            kova_sim_file_set_size(&w->nodes[node].file, 0);
             kova_sim_file_changed(w, node);
         }
     } else if (failure == 5 && how != 0 && how != KOVA_OPEN_RANDOM_FAIL && p.name.len > 0) {
@@ -861,7 +973,7 @@ KOVA_RT uint8_t kova_native_os_sim_realpath(void *world, const kova_string *path
 
 KOVA_FN void kova_sim_stat_fields(const struct kova_sim_node *n, uint8_t *kind, uint64_t *size, uint32_t *mode, int64_t *seconds, uint32_t *nanos) {
     *kind = n->kind;
-    *size = n->data.f_count;
+    *size = n->kind == 3 ? n->target.f_count : n->file.size;
     *mode = n->mode & 0777;
     *seconds = n->mtime_seconds;
     *nanos = n->mtime_nanos;
@@ -1047,14 +1159,14 @@ KOVA_RT uint8_t kova_native_os_sim_symlink(void *world, const kova_string *targe
     failure = kova_sim_lookup(w, &p, KOVA_SIM_NO_FOLLOW, &node, &k, at);
     if (failure == 0) {
         const struct kova_sim_node *n = &w->nodes[node];
-        const bool same = !slash && n->kind == 3 && kova_eq_string((kova_string){n->data.f_items, n->data.f_count, 0}, *target);
+        const bool same = !slash && n->kind == 3 && kova_eq_string((kova_string){n->target.f_items, n->target.f_count, 0}, *target);
         return same ? 0 : 7;
     }
     if (failure != 5 || slash || target->len == 0) return failure;
     if (w->nodes[p.dir].names == 0) return 5;
     if (!kova_sim_may(w, p.dir, 0200)) return 6;
     node = kova_sim_node_new(w, 3, 0777, 0, at);
-    kova_put(&w->nodes[node].data, target->ptr, target->len);
+    kova_put(&w->nodes[node].target, target->ptr, target->len);
     kova_sim_link(w, p.dir, p.name, node, at);
     return 0;
 }
@@ -1071,7 +1183,7 @@ KOVA_RT uint8_t kova_native_os_sim_readlink(void *world, const kova_string *path
     const struct kova_sim_node *n = &w->nodes[node];
     if (n->kind != 3) return 5;
     kova_drop_string(out);
-    *out = kova_clone_string((kova_string){n->data.f_items, n->data.f_count, 0}, at);
+    *out = kova_clone_string((kova_string){n->target.f_items, n->target.f_count, 0}, at);
     return 0;
 }
 
@@ -1183,50 +1295,28 @@ KOVA_FN struct kova_sim_node *kova_sim_fd_node(struct kova_world *w, int32_t d) 
     return &w->nodes[w->opens[d].node];
 }
 
-// Extend the in-memory file with zeros; shrinking keeps its allocation, not the old bytes.
-KOVA_FN void kova_sim_resize_file(struct kova_bytes *data, size_t size) {
-    if (size > data->f_count) {
-        const size_t added = size - data->f_count;
-        kova_bytes_reserve(data, added);
-        memset((uint8_t *)data->f_items + data->f_count, 0, added);
-    }
-    data->f_count = size;
-}
-
 KOVA_FN uint8_t kova_sim_read_exact_at(struct kova_world *w, int32_t d, uint64_t offset, uint8_t *items, size_t count) {
     const struct kova_sim_node *n = kova_sim_fd_node(w, d);
     if (n == NULL) return d == KOVA_SIM_NULL ? KOVA_UNEXPECTED_EOF : 4;
-    const struct kova_bytes *data = &n->data;
-    if (offset >= data->f_count) return KOVA_UNEXPECTED_EOF;
-    const size_t left = data->f_count - (size_t)offset;
-    memcpy(items, (const uint8_t *)data->f_items + (size_t)offset, left < count ? left : count);
-    return left < count ? KOVA_UNEXPECTED_EOF : 0;
+    return kova_sim_file_get(&n->file, offset, items, count) < count ? KOVA_UNEXPECTED_EOF : 0;
 }
 
-KOVA_FN void kova_sim_write_file(struct kova_world *w, size_t node, size_t offset, const uint8_t *items, size_t count) {
+KOVA_FN void kova_sim_write_file(struct kova_world *w, size_t node, uint64_t offset, const uint8_t *items, size_t count) {
     if (count == 0) return;
-    if (count > SIZE_MAX - offset) kova_panic("out of memory", "a file on the simulated disk");
-    struct kova_bytes *data = &w->nodes[node].data;
-    const size_t end = offset + count;
-    if (end > data->f_count) {
-        kova_bytes_reserve(data, end - data->f_count);
-        if (offset > data->f_count) memset((uint8_t *)data->f_items + data->f_count, 0, offset - data->f_count);
-        data->f_count = end;
-    }
-    memcpy((uint8_t *)data->f_items + offset, items, count);
+    kova_sim_file_put(&w->nodes[node].file, offset, items, count, "a file on the simulated disk");
     kova_sim_file_changed(w, node);
 }
 
 KOVA_FN uint8_t kova_sim_write_at(struct kova_world *w, int32_t d, uint64_t offset, const uint8_t *items, size_t count) {
     if (kova_sim_fd_node(w, d) == NULL) return 4;
-    kova_sim_write_file(w, w->opens[d].node, (size_t)offset, items, count);
+    kova_sim_write_file(w, w->opens[d].node, offset, items, count);
     return 0;
 }
 
 KOVA_FN uint8_t kova_sim_set_size(struct kova_world *w, int32_t d, uint64_t size) {
     struct kova_sim_node *n = kova_sim_fd_node(w, d);
     if (n == NULL) return 4;
-    kova_sim_resize_file(&n->data, (size_t)size);
+    kova_sim_file_set_size(&n->file, size);
     kova_sim_file_changed(w, w->opens[d].node);
     return 0;
 }
@@ -1275,13 +1365,16 @@ KOVA_RT uint8_t kova_os_sim_read_all(void *world, void *stop, int32_t fd, size_t
 }
 
 // The bytes written to file `o` at its position, or at its end when it was opened to append,
-// and the position moved past them.
-KOVA_FN void kova_sim_file_write(struct kova_world *w, struct kova_sim_open *o, const uint8_t *items, size_t count) {
-    if (count == 0) return;
+// and the position moved past them; `EFBIG`, nothing written, past the largest size a file
+// can have, `i64.MAX`, as `write_at` gives.
+KOVA_FN int kova_sim_file_write(struct kova_world *w, struct kova_sim_open *o, const uint8_t *items, size_t count) {
+    if (count == 0) return 0;
     // A resize through another description doesn't move this one's position.
-    if (o->append) o->pos = w->nodes[o->node].data.f_count;
+    if (o->append) o->pos = w->nodes[o->node].file.size;
+    if (o->pos > INT64_MAX || count > INT64_MAX - o->pos) return EFBIG;
     kova_sim_write_file(w, o->node, o->pos, items, count);
     o->pos += count;
+    return 0;
 }
 
 // `os::close(world, fd)`: the file closed on the real OS, when `world` is NULL, else on the

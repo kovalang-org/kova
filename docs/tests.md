@@ -73,6 +73,8 @@ A fresh world: cwd `/work` (`testing::SIMULATED_CWD`); disk holds `/`, `/work` a
 | `sim.signal(s)` | Requests each `std::Stop.on` that lists `s`; if none holds it, signals the target's OS ignores by default (such as `WindowChange`; on macOS also SIGIO and SIGINFO) do nothing, and other signals panic. Signals that cannot be held are refused |
 
 - Make writable files with the ordinary `std::fs` calls. `testing::World.new(seed)` starts without test data; only the runner supplies it.
+- The disk stores files sparse, as Linux file systems do: a byte written far past the end, or `set_size` far past it, costs only the bytes written, and the gap reads as zeros. A size past `i64.MAX` fails with `NoSpace`, as the OS's `EFBIG`.
+- The turn moves only where a task reaches the world: a call that takes `io` (or a `cpu` made from it), a `sim.` method, a `std::Stop`'s `request()` and `requested()`, the drop of what an `io` opened (a file's close), a `lock`, and a block's `}`. At each the seed picks the next task, which may be the same one; a task that waits or ends gives the turn up. A call that does no I/O there, as `sim.io()` or a buffered writer's `write` that fits its buffer, may not switch. Code between two such points runs with no other task of the world in between, so a race, a signal or a kill lands only at one: a child killed while it writes records with `write_at` leaves a whole prefix of them.
 - Time moves only when every task waits: the clock jumps to the next wake-up (a sleep or a deadline). Sleeps cost no real time and give exact durations. A wait nothing can end panics with `a deadlock: ...`.
 - TCP and HTTP run in-memory on the world's network: `kova doc network#testing-tcp` and `kova doc http-tls#testing-handlers`.
 

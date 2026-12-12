@@ -7,7 +7,7 @@ static int kova_testdata_open(int dir, const char *name, int flags) {
     return fd;
 }
 
-static int kova_testdata_file(int fd, struct kova_bytes *data) {
+static int kova_testdata_file(int fd, struct kova_sim_file *file, const char *at) {
     struct stat st;
     if (fstat(fd, &st) != 0) return errno;
     // The entry may have changed type since listing. Never read a device or wait on a pipe.
@@ -16,7 +16,7 @@ static int kova_testdata_file(int fd, struct kova_bytes *data) {
     for (;;) {
         const ssize_t n = read(fd, buf, sizeof buf);
         if (n == 0) return 0;
-        if (n > 0) kova_put(data, buf, (size_t)n);
+        if (n > 0) kova_sim_file_put(file, file->size, buf, (size_t)n, at);
         else if (errno != EINTR) return errno;
     }
 }
@@ -36,7 +36,7 @@ static int kova_testdata_link(struct kova_world *w, int fd, const char *path, si
     if (n < 0) return errno;
     if ((size_t)n == sizeof target) return ENAMETOOLONG;
     const size_t node = kova_testdata_node(w, parent, name, 3, at);
-    kova_put(&w->nodes[node].data, target, (size_t)n);
+    kova_put(&w->nodes[node].target, target, (size_t)n);
     return 0;
 }
 
@@ -69,7 +69,7 @@ static int kova_testdata_dir(struct kova_world *w, int fd, size_t parent, const 
         const size_t node = kova_testdata_node(w, parent, entry->name, entry->kind, at);
         if (directory) err = kova_testdata_dir(w, child, node, at);
         else {
-            err = kova_testdata_file(child, &w->nodes[node].data);
+            err = kova_testdata_file(child, &w->nodes[node].file, at);
             close(child);
         }
     }

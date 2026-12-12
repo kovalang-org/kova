@@ -1,0 +1,59 @@
+// Where a kill lands on a simulated world: the turn moves only at a call that takes `io`, so
+// a child that writes records with `write_at` and never sleeps is killed between two of them,
+// never inside one, and the parent sees a whole prefix of the records. How many is the seed's.
+import std
+import std::fs
+import std::process
+import std::testing
+import std::time
+
+// Writes record i, eight bytes that each hold i, at 8 * i, for ever, until it is killed.
+fn record_writer(_: []String, io: std::Io) u8!std::IoError {
+    var log = try fs::RandomAccessFile.open("log", fs::IfMissing.Create, io)
+    var i: u64 = 0
+    for {
+        try log->write_at(8 * i, [8]u8.filled(u8(i % 256)), io)
+        i += 1
+    }
+}
+
+// Starts the writer, gives up the turn `yields` times, kills it: how many records it wrote,
+// each checked whole.
+fn records_after(sim: testing::World, yields: usize) u64!std::IoError {
+    let io: std::Io = sim.io()
+    let log = try fs::RandomAccessFile.open("log", fs::IfMissing.Create, io)
+    var child = try process::Child.open(
+        process::Command.new("/usr/bin/writer", []),
+        process::Stdin.Empty,
+        process::Stdout.Discard,
+        process::Stderr.Discard,
+        io,
+    )
+    for _ in 0..<yields {
+        try time::sleep(0s, io)
+    }
+    try child.signal(std::Signal.Kill, io)
+    let exit: process::Exit = try child->wait(io)
+    testing::expect(exit == process::Exit.Killed{ signal: std::Signal.Kill })
+    let size: u64 = (try log.stat(io)).size
+    testing::expect(size % 8 == 0)
+    var record = [8]u8.filled(0)
+    for i in 0..<(size / 8) {
+        try log.read_exact_at(8 * i, mut record, io)
+        for b in record {
+            testing::expect(b == u8(i % 256))
+        }
+    }
+    // Nothing the child wrote lands after the kill.
+    try time::sleep(1s, io)
+    testing::expect((try log.stat(io)).size == size)
+    return size / 8
+}
+
+test "a kill lands between two write_at calls" (sim: testing::World) {
+    sim.set_program("/usr/bin/writer", record_writer)
+    let few: u64 = try records_after(sim, 1)
+    try fs::remove("log", sim.io())
+    let more: u64 = try records_after(sim, 50)
+    testing::expect(few < more)
+}
