@@ -320,9 +320,10 @@ fn startCall(c: *Checker, i: u32, e: *const ast.Expr, name_start: u32, receiver:
     const probing = c.expect.probe;
     defer c.expect.probe = probing;
     if (receiver == null) c.expect.probe = expect.probe(c, i, args);
-    if (!try iteratorInLoop(c, e, name_start, c.table.sigAt(i).*, args)) return null;
-    if (!try written_args.seed(c, e, c.table.sigAt(i), receiver != null, bound)) return null;
-    return startArgs(c, c.table.sigAt(i), .{ .func = i }, e, receiver, receiver_borrowed, args, bound, scan);
+    const sig = c.table.sigAt(i);
+    if (!try iteratorInLoop(c, e, name_start, sig.*, args)) return null;
+    if (!try written_args.seed(c, e, sig, receiver != null, bound)) return null;
+    return startArgs(c, sig, .{ .func = i }, e, receiver, receiver_borrowed, args, bound, scan);
 }
 
 fn takeReceiver(c: *Checker, e: *const ast.Expr, sig: Signature, name: []const u8, receiver: *C.Expr) !void {

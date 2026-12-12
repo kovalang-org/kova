@@ -2617,9 +2617,16 @@ pub fn checkAndPublishBody(
     defer workspace.list = local.list;
     const live = table.list.diags;
     // A deferred body used one stream for both kinds of error; keep that order.
+    const observation = try @import("../result_hashes.zig").watch(if (root.test_) .{ .test_body = root.ordinal } else .{ .function = root.ordinal }, "check");
+    defer if (observation) |watcher| watcher.end();
+    const errors_before = diags.items.items.len;
+    const warnings_before = warnings.items.items.len;
     const result = try checkBody(arena, scratch, facts_rows, if (diags == live) &type_diags else diags, warnings, file, &view, root, sig, params, test_io, stmts, end, start, close, test_decl, header);
     try job.publish(&local, table);
     try live.items.appendSlice(live.arena, type_diags.items.items);
+    if (observation) |watcher| {
+        if (diags.items.items.len > errors_before or warnings.items.items.len > warnings_before or type_diags.items.items.len != 0) try watcher.diagnosed();
+    }
     return result;
 }
 

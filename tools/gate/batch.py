@@ -605,7 +605,7 @@ STAGES = (
     ('Lanes, longest first', ('matrix', 'ownership-fuzz', 'value-fuzz', 'facts-matrix', 'release-compile',
                               'core', 'native-probes', 'facts-probes', 'release-units', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
-                              'core-acceptance', 'core-lox', 'test-slow', 'hand-probes', 'tls-suites', 'native-accept',
+                              'core-acceptance', 'core-lox', 'test-slow', 'incremental', 'hand-probes', 'tls-suites', 'native-accept',
                               'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'bench', 'difftest', 'check-docs', 'facts-value',
                               'runtime-conformance')),
 )
@@ -802,6 +802,7 @@ def plan(cfg, support):
                                ', and the TLS suites that run on macOS' if cfg.get('tls_suites') else '')
                            + ('' if here == 'macos-arm64' else '; an unreachable Mac fails it'))
     for lane, why in (
+            ('incremental', 'body keys against result hashes over pairs of trees'),
             ('release-compile', 'ordinary release compilations, chunks of 24'),
             ('core-acceptance', 'executed shape probes in both tiers'),
             ('core-lox', 'frozen Lox inputs on core and LLVM'),
@@ -939,7 +940,7 @@ def prerequisites(lane, *, full):
     if lane == 'kova-check':
         needed.add('debug-units')
     if (needed & {'case-containment', 'threaded-fixture', 'case-classes'} or lane in (
-            'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'hand-probes', 'ownership-fuzz',
+            'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'incremental', 'hand-probes', 'ownership-fuzz',
             'value-fuzz', 'matrix', 'core', 'core-acceptance', 'core-lox', 'facts-matrix', 'facts-value')):
         needed.add('release-build')
     return needed
@@ -1187,11 +1188,13 @@ def batch(g):
     full = cfg.get('full')
 
     def case_lanes():
-        lanes = [Lane('cases', executable, 18)]
+        # Observe the ordinary pass, including lowering, without a second corpus run.
+        contain = {'KOVA_INTERNAL_CONTAIN': '1'}
+        lanes = [Lane('cases', executable, 18, env=contain)]
         if 'sanitized-runtime' in runs:
             lanes.append(Lane('sanitized-runtime', sanitized_cases(executable, cfg['sanitized_filter'], changed,
                                                                    classes if full else None), 9, 'sanitized-runtime'))
-        lanes += [Lane('cases-diagnostics', diag, 42, env={'CC': 'gcc'}),
+        lanes += [Lane('cases-diagnostics', diag, 42, env={**contain, 'CC': 'gcc'}),
                   Lane('checking-heap', (select(scope, cfg['heap_filter']) | changed) - diag,
                        size=24, route='checked-heap'),
                   Lane('written-static', executable, 48, 'written-static'),
@@ -1431,6 +1434,10 @@ def route_checks(g, kova, checks, runs):
 
 def soundness_checks(g, kova, checks, runs):
     tools = ROOT / 'tools/soundness'
+    if 'incremental' in runs:
+        checks['incremental'] = partial(g.check, 'incremental',
+            [sys.executable, ROOT / 'tools/incremental/replay_pairs.py', 'suite', '--kova', kova],
+            validate=lambda lines: [verdicts.require(lines, r'incremental: 2[0-9]{3} pairs, [1-9][0-9]* hits, 0 stale')])
     if 'hand-probes' in runs:
         checks['hand-probes'] = partial(hand_probes, g, kova, tools)
     if 'ownership-fuzz' in runs:

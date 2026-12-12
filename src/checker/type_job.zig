@@ -97,6 +97,8 @@ pub const Job = struct {
             .fns_ready = true,
             .static_self = from.static_self,
             .std_decls = from.std_decls,
+            .origin = from.origin,
+            .std_origin = from.std_origin,
             .endless = try from.endless.clone(j.scratch),
             .c_fns = try from.c_fns.clone(j.scratch),
             .fn_entries = try from.fn_entries.clone(j.scratch),
@@ -112,7 +114,9 @@ pub const Job = struct {
         const to = dest.list;
         std.debug.assert(to == local.input.? and to.job == null and to.typeSlice().len == j.prefix);
         const arena = to.arena;
-        try to.list.appendSlice(to.listAllocator(), local.allTypes()[j.prefix..]);
+        // Transfer only this job’s new rows, without scanning the shared prefix.
+        const rows = local.typeSlice();
+        try to.list.appendSlice(to.listAllocator(), rows[j.prefix..]);
         for (j.edits.items) |i| to.typeAt(i).* = local.typeAt(i).*;
         try local.made.publish(&to.made, arena);
         try local.type_spellings.publish(&to.type_spellings, arena);

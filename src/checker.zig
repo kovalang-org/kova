@@ -381,6 +381,10 @@ pub const Unchecked = struct {
     /// what it calls (none where it was checked already).
     pub fn check(u: *Unchecked, functions: []C.Function, i: u32) ![]const u32 {
         if (!u.pending(i)) return &.{};
+        // Materializing a deferred template (including generating a wire
+        // body) belongs to its own key, not to the caller that demanded it.
+        const observation = try @import("result_hashes.zig").watch(.{ .function = i }, "deferred");
+        defer if (observation) |watcher| watcher.end();
         const b = u.bodies[i].?;
         u.bodies[i] = null;
         // A body left empty, below, is unknown too.
@@ -625,6 +629,8 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     const const_used = try arena.alloc(bool, table.consts.count());
     for (const_used, table.consts.all()) |*u, ct| u.* = ct.used;
     if (purpose == .fast and hasError(diags.items.items[start..])) return null;
+
+    if (@import("result_hashes.zig").active) |dump| try dump.begin(arena, table, units, files, options.target);
 
     // Pass 2: the bodies.
     // `std`'s bodies wait until they are reached (`Unchecked`).
@@ -1096,6 +1102,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         }
     };
     const module: C.Module = .{ .types = types, .functions = functions.items, .tests = tests.items, .main = entry, .tables = made.tables, .thunks = made.thunks, .fn_entries = try @import("checker/fn_pointers.zig").entries(arena, table.list), .hashing = table.hashing, .c_headers = try c_names.headers(arena, files, table.list), .constants = export_consts };
+    if (@import("result_hashes.zig").active) |dump| try dump.keys.?.freeze();
     lowerBorrows(module);
     return module;
 }

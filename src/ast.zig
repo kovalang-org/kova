@@ -7,6 +7,8 @@ const lexer = @import("lexer.zig");
 
 pub const File = struct {
     imports: []Import,
+    /// Byte ranges of identifiers, including those of interpolations, when collecting body keys.
+    identifiers: []const [2]u32 = &.{},
     /// The structs, enums, constants, functions and tests, in the order they are written.
     decls: []Decl,
     /// The offset of each `debug_print` statement, which a release build rejects.

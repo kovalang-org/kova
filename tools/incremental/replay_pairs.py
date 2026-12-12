@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Check fixed pairs, seeded mutations, or pairs of package revisions for stale hits."""
+import argparse
+import os
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+import holes
+import mutate
+import results
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def write(root, files):
+    for path, text in files.items():
+        dest = root / path
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        if text is None:
+            dest.unlink()
+        else:
+            dest.write_text(text)
+
+
+def witness(case, before, after):
+    """Check the intended body was actually exercised, even on an all-miss pair."""
+    def shared(text, *, check=False):
+        for key, row in before.rows.items():
+            if text in row.name and (len(row.parts) == 1) == check and key in after.rows:
+                return row, after.rows[key]
+        raise RuntimeError(f'{case}: expected a shared key for {text}')
+
+    if case == 'early-error':
+        if not any(r.name.endswith(':bad') and r.diagnostics for r in before.rows.values()):
+            raise RuntimeError('missing declaration error in bad')
+        for dump in (before, after):
+            if not any(r.name.endswith(':size') and r.edits for r in dump.rows.values()):
+                raise RuntimeError('diagnostic retry lost the pending insertion in size')
+        return
+    if case in ('format', 'inferred-import'):
+        edited, clean = (before, after) if case == 'format' else (after, before)
+        if not any(r.name.endswith(':main') and r.edits for r in edited.rows.values()):
+            raise RuntimeError(f'{case}: missing edit in main')
+        if not any(r.name.endswith(':main') and len(r.parts) == 1 and r.publish for r in clean.rows.values()):
+            raise RuntimeError(f'{case}: expected a clean main')
+        if case == 'format':
+            shared('N4:main')  # Emission sees the same formatted text.
+        return
+    if case == 'H6':
+        if not all(r.edits for r in shared(':size', check=True)):
+            raise RuntimeError('pending local insertion not reported in size')
+        if not any(r.name.endswith(':broken') and r.diagnostics for r in before.rows.values()):
+            raise RuntimeError('missing error in broken')
+        return
+    if case == 'N1-cleanup-ids':
+        shared('N5:names')
+        shared('core cleanup|drop.')
+    if case == 'recursive-visit':
+        shared('core visit|display.')
+    if case == 'H4':
+        shared(':Money.joined', check=True)
+    if case == 'ctx-system-link':
+        if (before.image, after.image) != ('written', 'pic'):
+            raise RuntimeError(f'expected written vs pic, got {before.image} vs {after.image}')
+        shared(':main', check=True)
+        if not any(r.name == 'C|probe' for r in after.rows.values()):
+            raise RuntimeError('missing export adapter fragment for probe')
+    if case == 'ctx-use':
+        shared(':value', check=True)
+        if before.warnings != ('unused-function',) or after.warnings:
+            raise RuntimeError('expected a cross-body unused-function warning only before the edit')
+    if case == 'ctx-file-order':
+        shared('N4:pick')
+    symbol = {
+        'H1': 'N4:main', 'H2': 'N4:main', 'H3': 'Payment9:serialize', 'H4': 'Money6:joined',
+        'H5a': 'N4:pick', 'H7': 'List4:push', 'H7-array': 'List4:push',
+        'N1-cleanup-ids': 'N4:main', 'recursive-visit': 'N4:main',
+        'optional-default': 'N4:main', 'generic-default': 'N4:main', 'witness-display': 'core witness|',
+        'ctx-comment-top': 'N4:pick', 'ctx-line-above': 'N5:total', 'ctx-file-renamed': 'N2:at',
+        'ctx-file-order': 'N2:at', 'ctx-system-link': 'N4:main', 'ctx-header': 'N4:main',
+        'ctx-use': 'N4:main', 'path dependency': 'N4:pick',
+    }[case]
+    old = {r.name: r for r in before.rows.values() if len(r.parts) > 1 and symbol in r.name}
+    if not any(r.name in old and old[r.name].changed(r) for r in after.rows.values()):
+        raise RuntimeError(f'{case}: intended edit had no effect on {symbol}')
+
+
+def fixed(kova):
+    # Containment alone must not enable the dump's std override or skip execution.
+    with tempfile.TemporaryDirectory() as tmp:
+        write(Path(tmp), {'main.kova': 'fn main() u8 {\n    return 7\n}\n'})
+        env = dict(os.environ, KOVA_INTERNAL_CONTAIN='1', KOVA_INTERNAL_STD='missing',
+                   KOVA_INTERNAL_RESULT_HASHES_ONLY='1')
+        env.pop('KOVA_INTERNAL_RESULT_HASHES', None)
+        run = subprocess.run([kova, 'run', 'main.kova'], cwd=tmp, env=env, capture_output=True, timeout=120)
+        if run.returncode != 7 or run.stdout or run.stderr:
+            raise RuntimeError(f'containment changed the program result: {run}')
+    for case, (before, after, forms) in holes.holes().items():
+        for form in forms:
+            rows = []
+            for i, tree in enumerate((before, after)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write(Path(tmp), tree)
+                    rows.append(results.dump(kova, Path(tmp) / 'pkg', form, clean=case not in ('H6', 'early-error') or i == 1))
+            witness(case, *rows)
+            yield case + '/' + form, results.compare(*rows)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write(root, {'libs/nums/kova.toml': holes.NUMS, 'libs/nums/src/nums.kova': holes.NUMS_SRC})
+        deps = []
+        for name, rel in [('app', '../libs/nums'), ('deep/app', '../../libs/nums')]:
+            manifest = holes.TOML.format('app') + f'\n[deps]\nnums = {{ path = "{rel}" }}\n'
+            write(root / name, {'kova.toml': manifest, 'src/main.kova': holes.APP})
+            deps.append(results.dump(kova, root / name, 'build'))
+        witness('path dependency', *deps)
+        yield 'path dependency', results.compare(*deps)
+        forms = {}
+        for name in ('p', 'a/much/longer/path'):
+            for form in ('test', 'build', 'run'):
+                pkg = root / name / form
+                write(pkg, holes.ctx())
+                rows = results.dump(kova, pkg / 'pkg', form)
+                if form in forms and forms[form] != rows:
+                    raise RuntimeError(f'{form}: results depend on absolute path')
+                forms[form] = rows
+        if {k: v.image for k, v in forms.items()} != {'test': 'hosted', 'run': 'hosted', 'build': 'written'}:
+            raise RuntimeError('expected hosted tests and run, written build')
+        for a, b in combinations(forms, 2):
+            yield f'{a} vs {b}', results.compare(forms[a], forms[b])
+
+
+def copy_package(src, dest):
+    shutil.copytree(src, dest, ignore=shutil.ignore_patterns('.git', 'kova-out', 'target', 'zig-out'))
+
+
+def mutations(args):
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        copy_package(args.pkg, base / 'pkg')
+        if args.std:
+            copy_package(args.std, base / 'std')
+        tree = mutate.Tree(base, 'std' if args.std else 'pkg', tests=args.form == 'test' and not args.std)
+        jobs = mutate.pick(tree, random.Random(args.seed), args.n)
+        if len(jobs) != args.n:
+            raise RuntimeError(f'only {len(jobs)} mutations available')
+
+        def run(edits, clean=False):
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                shutil.copytree(base, root, dirs_exist_ok=True)
+                write(root, edits)
+                return results.dump(args.kova, root / 'pkg', args.form, clean=clean,
+                                    std=root / 'std' if args.std else None)
+
+        original = run({}, clean=True)
+        if original != run({}, clean=True):
+            raise RuntimeError('nondeterministic compiler results')
+
+        def one(job):
+            kind, desc, edits = job
+            try:
+                changed = run(edits)
+                if args.std and original.rows.keys() & changed.rows.keys():
+                    raise RuntimeError('changed std left a key unchanged')
+                return (f'{kind} {desc}', results.compare(original, changed), changed.warnings,
+                        changed.image is not None, not changed.rows)
+            except Exception as err:
+                raise RuntimeError(f'{kind} {desc}: {err}') from err
+
+        images = empty = shared = 0
+        warnings = Counter()
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for desc, comparison, global_warnings, built, no_rows in pool.map(one, jobs):
+                warnings.update(global_warnings)
+                images += built
+                empty += no_rows
+                shared += comparison[0] > 0
+                yield desc, comparison
+        print(f'{args.n} mutations: {images} images, {empty} without body results, {shared} with hits; '
+              f'cross-body warnings: {dict(warnings)}', flush=True)
+        if args.mode == 'suite' and (not images or not (args.std or shared)):
+            raise RuntimeError('no mutated images or no package hits')
+
+
+def commits(args):
+    for revision in args.commits.read_text().splitlines():
+        pair = []
+        for ref in (revision + '^', revision):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                archive = root / 'src.tar'
+                subprocess.run(['git', '-C', args.repo, 'archive', '-o', archive, f'{ref}:{args.pkg}'], check=True)
+                with tarfile.open(archive) as tar:
+                    tar.extractall(root / 'pkg', filter='data')
+                pair.append(results.dump(args.kova, root / 'pkg', args.form))
+        yield revision, results.compare(*pair)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=('fixed', 'mutations', 'commits', 'suite'))
+    parser.add_argument('--kova', type=Path, required=True)
+    parser.add_argument('--pkg', type=Path, default=Path('bench/lox/kova'))
+    parser.add_argument('--std', type=Path, help='mutate this std instead of the package')
+    parser.add_argument('--repo', type=Path, default=ROOT)
+    parser.add_argument('--commits', type=Path, help='one revision per line, compared with its parent')
+    parser.add_argument('--n', type=int, default=100)
+    parser.add_argument('--seed', type=int, default=2)
+    parser.add_argument('--workers', type=int, default=1)
+    parser.add_argument('--form', choices=('test', 'build', 'run'), default='build')
+    args = parser.parse_args()
+    args.kova = args.kova.resolve()
+    total = stale = hits = 0
+
+    def check(pairs):
+        nonlocal total, stale, hits
+        for desc, (n, errors) in pairs:
+            total += 1
+            hits += n
+            stale += len(errors)
+            if errors or args.mode == 'fixed':
+                print(f'{desc}: {n} hits, {len(errors)} stale', *errors, sep='\n  ', flush=True)
+
+    if args.mode in ('fixed', 'suite'):
+        check(fixed(args.kova))
+    if args.mode == 'mutations':
+        check(mutations(args))
+    if args.mode == 'commits':
+        if not args.commits:
+            parser.error('commits needs --commits')
+        check(commits(args))
+    if args.mode == 'suite':
+        for name, std, count in [('bench/lox/kova', False, 500), ('bench/ape/kova', False, 1150),
+                                 ('bench/llm_server/kova', False, 350), ('bench/lox/kova', True, 300),
+                                 ('bench/llm_server/kova', True, 300)]:
+            args.pkg = ROOT / name
+            args.std = ROOT / 'lib/std' if std else None
+            args.n = count
+            args.seed += 1
+            print(name, 'std' if std else 'pkg', count, flush=True)
+            check(mutations(args))
+    print(f'incremental: {total} pairs, {hits} hits, {stale} stale')
+    return int(not total or (not hits and not (args.mode == 'mutations' and args.std)) or stale != 0)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

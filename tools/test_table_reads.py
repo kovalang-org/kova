@@ -73,6 +73,12 @@ class TableReads(unittest.TestCase):
         self.assertIn('declAt(ts, i).*', fixed)
         self.assertIn('C.functionRow(funcs, i).*', fixed)
 
+    def test_export_adapter_helpers(self):
+        self.assertRegex('src/c_exports.zig', reads.READS)
+        self.migrate('c_exports.zig', '''fn typeName(types: []const C.TypeDecl, i: u32) []const u8 {
+    return types[i].name;
+}''', [2])
+
     def test_other_receivers_cannot_bypass_the_lint(self):
         for checker, code in [
             (True, 'fn walk(k: *const Consts) void { for (k.list) |c| use(c); }'),

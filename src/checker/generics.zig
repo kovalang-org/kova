@@ -425,6 +425,8 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 m.table.list.blame = blame;
                 if (m.sources) |sources| sources[i] = C.functionRow(m.functions.items, i).body;
             }
+            const observation = try @import("../result_hashes.zig").watch(.{ .function = i }, "specialize");
+            defer if (observation) |watcher| watcher.end();
             m.visited[i] = true;
             m.reached = f.reached;
             m.recording = !f.dispatch;
@@ -594,6 +596,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 }
             }
             const index: u32 = @intCast(m.functions.items.len);
+            if (@import("../result_hashes.zig").active) |dump| try dump.keys.?.instance(c.func, args);
             try m.functions.append(m.arena, f);
             const at: u32 = @intCast(m.made.items.len);
             try m.by_args.put(m.arena, .{ .generic = c.func, .args = args }, at);
@@ -926,6 +929,8 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             const was = m.reached;
             defer m.reached = was;
             while (m.queue.pop()) |index| {
+                const observation = try @import("../result_hashes.zig").watch(.{ .function = index }, "instance");
+                defer if (observation) |watcher| watcher.end();
                 const x = m.made.items[m.by_index.get(index).?];
                 const f = C.functionRow(m.functions.items, index).*;
                 const sig = m.table.sigAt(x.func).*;
@@ -1010,6 +1015,8 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
     m.caller_index = null;
     const test_edges: [][]const @import("c_reach.zig").Node = if (validate_marks) try arena.alloc([]const @import("c_reach.zig").Node, tests.len) else &.{};
     for (tests, 0..) |*t, i| {
+        const observation = try @import("../result_hashes.zig").watch(.{ .test_body = i }, "test");
+        defer if (observation) |watcher| watcher.end();
         m.marks.active = t.c_call_mark != null;
         const errors = table.list.diags.items.items.len;
         const body = try m.walkBody(t.body, emit, &.empty);

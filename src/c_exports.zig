@@ -1,5 +1,7 @@
 //! The public C declaration of a Kova library.
 
+const allDecls = @import("checked.zig").allDecls;
+const declAt = @import("checked.zig").declAt;
 const std = @import("std");
 const Writer = std.Io.Writer;
 const C = @import("checked.zig");
@@ -9,7 +11,7 @@ const primitiveCType = @import("c_type_spelling.zig").primitiveCType;
 /// struct's or an enum's own, without its module's.
 pub fn typeName(types: []const C.TypeDecl, t: C.Type) []const u8 {
     const i = t.base().namedIndex() orelse return @tagName(t);
-    const name = types[i].name;
+    const name = declAt(types, i).name;
     return if (std.mem.lastIndexOf(u8, name, "::")) |k| name[k + 2 ..] else name;
 }
 
@@ -18,11 +20,11 @@ pub fn typeName(types: []const C.TypeDecl, t: C.Type) []const u8 {
 /// be null with no `?`. Read from declarations alone: the signature an `export fn` type points
 /// to is never compiled, so it has no layout.
 pub fn rawTypeName(a: std.mem.Allocator, types: []const C.TypeDecl, t: C.Type) ![]const u8 {
-    const to = types[t.base().namedIndex().?].pointee.?;
-    if (to.namedIndex()) |k| if (types[k].c_signature != null) return types[k].name;
+    const to = declAt(types, t.base().namedIndex().?).pointee.?;
+    if (to.namedIndex()) |k| if (declAt(types, k).c_signature != null) return declAt(types, k).name;
     if (to == .void) return "AnyPtr";
-    const pointer = if (to.base().namedIndex()) |k| types[k].pointee else null;
-    const typedef = if (pointer) |p| if (p.namedIndex()) |k| types[k].c_signature != null and types[k].export_fn == null else false else false;
+    const pointer = if (to.base().namedIndex()) |k| declAt(types, k).pointee else null;
+    const typedef = if (pointer) |p| if (p.namedIndex()) |k| declAt(types, k).c_signature != null and declAt(types, k).export_fn == null else false else false;
     const inner = if (pointer != null) try rawTypeName(a, types, to) else typeName(types, to);
     return std.fmt.allocPrint(a, "Ptr<{s}{s}>", .{ if (to.isOptional() and !typedef) "?" else "", inner });
 }
@@ -31,9 +33,9 @@ pub fn rawTypeName(a: std.mem.Allocator, types: []const C.TypeDecl, t: C.Type) !
 /// space before its `*`: `uint32_t `, `void `, `uint8_t *` of a `?Ptr<?Ptr<u8>>`.
 fn pointee(w: *Writer, types: []const C.TypeDecl, t: C.Type) Writer.Error!void {
     const p = if (t.isOptional()) t.item() else t;
-    const to = types[p.namedIndex().?].pointee.?;
+    const to = declAt(types, p.namedIndex().?).pointee.?;
     if (to == .void) return w.writeAll("void ");
-    if ((if (to.isOptional()) to.item() else to).namedIndex()) |k| if (types[k].pointee != null) {
+    if ((if (to.isOptional()) to.item() else to).namedIndex()) |k| if (declAt(types, k).pointee != null) {
         try pointee(w, types, to);
         return w.writeAll("*");
     };
@@ -49,8 +51,8 @@ pub fn fnHeader(types: []const C.TypeDecl, t: C.Type) ?[]const u8 {
 /// The `export fn` type `t` is `*` or `?*` to; null for any other raw pointer.
 pub fn fnOf(types: []const C.TypeDecl, t: C.Type) ?*const C.ExportFn {
     const p = if (t.isOptional()) t.item() else t;
-    const to = types[p.namedIndex().?].pointee.?;
-    return types[to.namedIndex() orelse return null].export_fn;
+    const to = declAt(types, p.namedIndex().?).pointee.?;
+    return declAt(types, to.namedIndex() orelse return null).export_fn;
 }
 
 /// The types of ours that `x`, an `export fn` type, and each one it takes, name in the
@@ -158,7 +160,7 @@ const Ty = struct {
 /// (`lib<name>.so`, or `lib<name>.dylib` on macOS). `libs` are the C libraries the package's
 /// `[c]` and its dependencies' list, which a program that links the `.a` links too.
 pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []const u8, shared: []const u8, libs: []const []const u8) !void {
-    const types = module.types;
+    const types = module.typeDecls();
     try w.print("// {s}.h: the C API of `{s}`, written by `kova build` with lib{s}.a and {s}.\n", .{ name, name, name, shared });
     // libm for the runtime's `fmod`; no `-pthread`: threads are libc's own on every target the
     // runtime is built for (glibc 2.34 or later, musl, macOS), where the flag adds nothing.
@@ -191,7 +193,7 @@ pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []co
     const declared = try arena.alloc(bool, types.len);
     @memset(declared, false);
     var opaque_ = false;
-    for (module.functions) |f| {
+    for (module.allFunctions()) |f| {
         const x = f.exported orelse continue;
         if (!x.header) continue;
         for (x.params, f.body.locals[0..x.params.len]) |p, l| switch (p.kind) {
@@ -202,10 +204,10 @@ pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []co
         };
         if (x.ret != .value) try opaqueStruct(w, types, declared, f.ret.?.base(), &opaque_);
     }
-    for (types, 0..) |d, i| if (d.header) try structDef(w, types, declared, @intCast(i));
+    for (allDecls(types), 0..) |d, i| if (d.header) try structDef(w, types, declared, @intCast(i));
     // An `export struct` a function names of a module that isn't public, or a dependency's,
     // which its own header would define.
-    for (module.functions) |f| {
+    for (module.allFunctions()) |f| {
         const x = f.exported orelse continue;
         if (!x.header) continue;
         for (x.params, f.body.locals[0..x.params.len]) |p, l| switch (p.kind) {
@@ -215,7 +217,7 @@ pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []co
         };
         if (x.ret == .value) if (f.ret) |r| try exportStruct(w, types, declared, r);
     }
-    for (module.functions) |f| {
+    for (module.allFunctions()) |f| {
         const x = f.exported orelse continue;
         if (!x.header) continue;
         try w.writeAll("\n");
@@ -301,7 +303,7 @@ fn opaqueStruct(w: *Writer, types: []const C.TypeDecl, declared: []bool, t: C.Ty
 /// Defines `t`, once, if it is an `export struct` (see `structDef`).
 fn exportStruct(w: *Writer, types: []const C.TypeDecl, declared: []bool, t: C.Type) !void {
     const i = t.namedIndex() orelse return;
-    if (types[i].exported) try structDef(w, types, declared, i);
+    if (declAt(types, i).exported) try structDef(w, types, declared, i);
 }
 
 /// Defines `export struct` `i`, once, after those its fields hold: its fields in order,
@@ -309,7 +311,7 @@ fn exportStruct(w: *Writer, types: []const C.TypeDecl, declared: []bool, t: C.Ty
 fn structDef(w: *Writer, types: []const C.TypeDecl, declared: []bool, i: u32) !void {
     if (declared[i]) return;
     declared[i] = true;
-    const d = types[i];
+    const d = declAt(types, i).*;
     for (d.fields) |f| if (f.type.namedIndex()) |k| try structDef(w, types, declared, k);
     const n = typeName(types, .ofNamed(i));
     try w.print("\ntypedef struct {s} {{\n", .{n});

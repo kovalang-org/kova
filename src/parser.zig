@@ -53,6 +53,9 @@ pub const Error = error{ Syntax, OutOfMemory };
 /// as `b.add(1).add(2)…`, is read in a loop and counts once.
 pub const max_depth = 1024;
 
+/// Collect the inputs to body keys only when requested, or when indexing std.
+pub threadlocal var collect_identifiers = false;
+
 pub fn parse(arena: Allocator, src: *const diag.Source, diags: *diag.List) !ast.File {
     return parseIn(arena, src, (try lexer.tokenize(arena, src.text)).tokens, diags, .empty);
 }
@@ -77,6 +80,7 @@ pub fn parseStdSkipping(arena: Allocator, src: *const diag.Source, entry: @impor
     var file = try p.parseFile();
     std.debug.assert(p.next_skip == entry.skips.len);
     file.qualified = entry.qualified;
+    file.identifiers = entry.identifiers;
     file.uses_c = entry.uses_c;
     file.names_lanes = entry.names_lanes;
     file.name_uses = entry.uses;
@@ -300,6 +304,7 @@ pub const Parser = struct {
         uses_c: bool = false,
         /// Whether a vector or a mask type is named (`ast.File.names_lanes`).
         names_lanes: bool = false,
+        identifiers: std.ArrayList([2]u32) = .empty,
         qualified: std.ArrayList(ast.Qualified) = .empty,
         constant_shaped_types: std.ArrayList(u32) = .empty,
         cast_targets: std.ArrayList(ast.Name) = .empty,
@@ -614,6 +619,9 @@ pub const Parser = struct {
     /// before `::` and whether a vector or a mask type is named. Called on the file's tokens
     /// and on those of each `${…}`, lexed apart (`strings.zig`), so a name there counts.
     pub fn scanNames(p: *Parser, tokens: []const Token) !void {
+        if (collect_identifiers and p.skips.len == 0) for (tokens) |t| {
+            if (t.tag == .ident) try p.found.identifiers.append(p.arena, .{ t.start, t.end });
+        };
         try qualifiedNames(p.arena, p.src.text, tokens, &p.found.qualified);
         if (!p.found.names_lanes) p.found.names_lanes = namesLanes(p.src.text, tokens);
     }
@@ -861,8 +869,15 @@ pub const Parser = struct {
                 _ = decls.orderedRemove(i);
             } else i += 1;
         }
+        // Interpolation lists come first, in parse order rather than token order.
+        const interpolated = p.found.identifiers.items.len != 0;
         try p.scanNames(p.tokens);
-        return .{ .imports = p.imports.items, .decls = decls.items, .debug_prints = p.found.debug_prints.items, .uses_c = p.found.uses_c, .names_lanes = p.found.names_lanes, .qualified = p.found.qualified.items, .constant_shaped_types = p.found.constant_shaped_types.items, .cast_targets = p.found.cast_targets.items, .range_draws = p.found.range_draws.items, .anon_errors = p.found.anon_errors.items, .drain_ranges = p.found.drain_ranges.items, .powers = p.found.powers.items, .counters = p.found.counters.items, .if_lets = p.found.if_lets.items, .erred = p.found.erred.items };
+        if (interpolated) std.mem.sort([2]u32, p.found.identifiers.items, {}, struct {
+            fn before(_: void, a: [2]u32, b: [2]u32) bool {
+                return a[0] < b[0];
+            }
+        }.before);
+        return .{ .imports = p.imports.items, .decls = decls.items, .debug_prints = p.found.debug_prints.items, .uses_c = p.found.uses_c, .names_lanes = p.found.names_lanes, .qualified = p.found.qualified.items, .identifiers = p.found.identifiers.items, .constant_shaped_types = p.found.constant_shaped_types.items, .cast_targets = p.found.cast_targets.items, .range_draws = p.found.range_draws.items, .anon_errors = p.found.anon_errors.items, .drain_ranges = p.found.drain_ranges.items, .powers = p.found.powers.items, .counters = p.found.counters.items, .if_lets = p.found.if_lets.items, .erred = p.found.erred.items };
     }
 
     /// Records the name of the declaration whose keyword is token `at`, which failed to

@@ -483,6 +483,8 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         .facts_census = facts_census,
     };
     var module = try checker.check(arena, try std.mem.concat(arena, checker.Unit, &.{ units, std_units }), std_modules, &diags, checking, library);
+    const hashes = @import("../result_hashes.zig");
+    const dumping = if (hashes.active) |s| s.dumping else false;
     const erred = checker.hasError(diags.items.items[before.len..]);
     // The check for errors leaves `std`'s bodies unchecked, as they have none
     // (`checker.Purpose.errors`): where this check found an error in `std`'s own source, as
@@ -519,12 +521,15 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         checking.purpose = .errors;
         checking.emit = false;
         checking.export_facts = false;
-        _ = try checker.check(arena, try std.mem.concat(arena, checker.Unit, &.{ try reparsed(arena, units, declared, rechecked, found.selection), try every.every(arena, &diags) }), std_modules, &diags, checking, library);
+        // The fast check can stop before a body with a pending insertion.
+        // Keep collecting for the dump; Typed deduplicates by source and offset.
+        _ = try checker.check(arena, try std.mem.concat(arena, checker.Unit, &.{ try reparsed(arena, units, declared, rechecked or dumping, found.selection), try every.every(arena, &diags) }), std_modules, &diags, checking, library);
         // An error all of `std` takes away was a module of it the build reaches and
         // `reached` left out: the second check would hide it, so a debug build stops.
         if (std.debug.runtime_safety and !std_erred and !checker.hasError(diags.items.items[before.len..]))
             @panic("a build has an error with the modules of `std` it reaches and none with all of them, and none in `std`'s own source: `StdUnits.reached` left one out");
     }
+    if (dumping) for (try typed.edits(arena)) |e| try hashes.noteTyped(e.src, e.pieces);
     // The errors of `std`'s own source the check for errors shows: its parser's, its
     // declarations'.
     const std_shown = stdError(diags.items.items[before.len..]);
@@ -631,7 +636,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     return shown;
 }
 
-fn unusedAcrossTests(code: []const u8) bool {
+pub fn unusedAcrossTests(code: []const u8) bool {
     for ([_][]const u8{ "unused-function", "unused-type", "unused-constant", "unused-import" }) |name|
         if (std.mem.eql(u8, name, code)) return true;
     return false;
@@ -980,6 +985,7 @@ fn formatUnit(arena: Allocator, io: Io, out: *Io.Writer, dir: Io.Dir, path: []co
             .off => unreachable,
             .report => try reportUnformatted(arena, diags, src, new.src.text),
             .write => {
+                try @import("../result_hashes.zig").noteFormatted(src, unit.file, new.src, new.file);
                 try writeRewrite(arena, io, dir, path, sub_path, src.name, new.src.text, rewrite);
                 try out.print("formatted  {s}\n", .{src.name});
                 unit.* = .{ .src = new.src, .file = new.file, .c = unit.c };

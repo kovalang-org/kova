@@ -6,6 +6,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Target = @import("target.zig").Target;
 const diag = @import("../diag.zig");
+const hashes = @import("../result_hashes.zig");
 const apply = @import("../apply.zig");
 const io_failure = @import("../io_failure.zig");
 const cases_time = @import("../cases_time.zig");
@@ -33,7 +34,10 @@ pub const FixReports = struct { errors: *Io.Writer, time_path: ?[]const u8 };
 /// With `fixes`, then tries each fix that is an edit (`checkFixes`). `c`: whether the
 /// module's C is wanted (see `diagnose`).
 pub fn compile(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, path: []const u8, formatting: Formatting, release: bool, found: *Found, c: bool, internals: []const []const u8, std_texts: *const StdTexts, fixes: ?FixReports) !?Diagnosed {
+    const dump = hashes.active;
+    if (dump) |s| s.startPackage();
     const d = (try diagnose(arena, io, env, out, path, formatting, release, found, &.{}, c, internals, std_texts)) orelse return null;
+    try hashes.noteChecked(d.diags, d.files);
     if (d.diags.len == 0) return d;
     if (release) for (d.diags) |*x| {
         x.warning = false;
@@ -42,6 +46,9 @@ pub fn compile(arena: Allocator, io: Io, env: *const std.process.Environ.Map, ou
     // and prints the replay lines after the diagnostics.
     var replay: Io.Writer.Allocating = .init(arena);
     const start = if (fixes) |r| (if (r.time_path != null) cases_time.Sample.start(io, .process_tree) else null) else null;
+    // Trial checks have short-lived tables and are not the module we lower.
+    hashes.active = null;
+    defer hashes.active = dump;
     const checked = checkFixes(arena, io, env, if (fixes != null) &replay.writer else null, path, release, d, internals, std_texts, found.*);
     if (start) |sample| cases_time.emit(io, fixes.?.time_path.?, sample.elapsed(io));
     try diag.render(out, d.diags);

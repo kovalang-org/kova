@@ -303,6 +303,16 @@ pub const TypeInfo = struct {
         return s.generic orelse i;
     }
 
+    fn declName(s: *const TypeInfo, ts: *const Types, i: u32) []const u8 {
+        const d = s.decl(i);
+        return if (d == i) s.name else ts.typeAt(d).name;
+    }
+
+    fn capability(s: *const TypeInfo) ?Capability {
+        if (s.param or !s.src.in_std) return null;
+        return Capability.named(s.name);
+    }
+
     /// `a struct`, `an enum` or `an interface`, for a message.
     pub fn kind(s: TypeInfo) []const u8 {
         return if (s.alias != null) "a type alias" else if (s.iface != null) "an interface" else if (s.isEnum()) "an enum" else "a struct";
@@ -454,6 +464,10 @@ pub const Types = struct {
     /// Each struct, enum and interface `std` declares, by its name (`declaredName`), as
     /// `std::IoError` and `List`: what `stdType` finds.
     std_decls: std.StringHashMapUnmanaged(u32) = .empty,
+    // Synthetic types need a source anchor, not a dependency on whichever
+    // declaration happened to be first. Pick the anchors as the table grows.
+    origin: ?*const diag.Source = null,
+    std_origin: ?*const diag.Source = null,
     /// Each C function type `c_callbacks.fnType` made: one is found among these, as C says
     /// two are one (`fn_pointers.one`), which is no hash key, but no other type is scanned.
     c_fns: std.ArrayList(u32) = .empty,
@@ -479,6 +493,8 @@ pub const Types = struct {
 
     pub fn appendType(ts: *Types, info: TypeInfo) !void {
         try ts.list.append(ts.listAllocator(), info);
+        if (ts.origin == null) ts.origin = info.src;
+        if (ts.std_origin == null and info.src.in_std) ts.std_origin = info.src;
     }
 
     pub fn bookAllocator(ts: *const Types) Allocator {
@@ -885,9 +901,9 @@ pub const Types = struct {
             const g: u32 = @intCast(ts.typeSlice().len);
             try ts.made.put(ts.arena, .pointer, g);
             const any = Type.ofNamed(g + 1);
-            const at = ts.typeAt(0).*;
-            try ts.appendType(.{ .name = "*", .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .generic = g, .args = try ts.arena.dupe(Type, &.{any}), .open = true, .pointer = true });
-            try ts.appendType(.{ .name = "T", .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .param = true, .open = true });
+            const origin = ts.origin.?;
+            try ts.appendType(.{ .name = "*", .src = origin, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .generic = g, .args = try ts.arena.dupe(Type, &.{any}), .open = true, .pointer = true });
+            try ts.appendType(.{ .name = "T", .src = origin, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .param = true, .open = true });
             break :made g;
         };
         return ts.instance(g, &.{t});
@@ -902,12 +918,10 @@ pub const Types = struct {
             const g: u32 = @intCast(ts.typeSlice().len);
             try ts.made.put(ts.arena, .{ .array = n }, g);
             const param = Type.ofNamed(g + 1);
-            const at = for (ts.allTypes()) |x| {
-                if (x.src.in_std) break x;
-            } else unreachable;
+            const origin = ts.std_origin.?;
             const fields = try ts.arena.dupe(TypeInfo.Field, &.{.{ .name = "items", .start = 0, .type = param }});
-            try ts.appendType(.{ .name = try std.fmt.allocPrint(ts.arena, "[{d}]", .{n}), .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = fields, .generic = g, .args = try ts.arena.dupe(Type, &.{param}), .open = true, .array = n });
-            try ts.appendType(.{ .name = "T", .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .param = true, .open = true });
+            try ts.appendType(.{ .name = try std.fmt.allocPrint(ts.arena, "[{d}]", .{n}), .src = origin, .name_start = 0, .line = 0, .in_test_file = false, .fields = fields, .generic = g, .args = try ts.arena.dupe(Type, &.{param}), .open = true, .array = n });
+            try ts.appendType(.{ .name = "T", .src = origin, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .param = true, .open = true });
             break :made g;
         };
         return ts.instance(g, &.{t});
@@ -950,10 +964,10 @@ pub const Types = struct {
         const key: Made = if (args.len == 0) .bare_func else .{ .func = shape };
         if (ts.made.get(key)) |g| return if (args.len == 0) Type.ofNamed(g) else ts.instance(g, args);
         const g: u32 = @intCast(ts.typeSlice().len);
-        const at = ts.typeAt(0).*;
+        const origin = ts.origin.?;
         if (args.len == 0) {
             try ts.made.put(ts.arena, .bare_func, g);
-            try ts.appendType(.{ .name = "fn()", .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .func = shape });
+            try ts.appendType(.{ .name = "fn()", .src = origin, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .func = shape });
             return Type.ofNamed(g);
         }
         // The key holds `shape` as given, which may be a caller's: the declaration's copy is the one kept.
@@ -961,8 +975,8 @@ pub const Types = struct {
         try ts.made.put(ts.arena, .{ .func = owned }, g);
         const params = try ts.arena.alloc(Type, args.len);
         for (params, 0..) |*p, k| p.* = Type.ofNamed(g + 1 + @as(u32, @intCast(k)));
-        try ts.appendType(.{ .name = "fn", .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .generic = g, .args = params, .open = true, .func = owned });
-        for (params) |_| try ts.appendType(.{ .name = "T", .src = at.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .param = true, .open = true });
+        try ts.appendType(.{ .name = "fn", .src = origin, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .generic = g, .args = params, .open = true, .func = owned });
+        for (params) |_| try ts.appendType(.{ .name = "T", .src = origin, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .param = true, .open = true });
         return ts.instance(g, args);
     }
 
@@ -1028,13 +1042,14 @@ pub const Types = struct {
         const b = t.base();
         if (b.isUnion() or b == .string) return false;
         const i = b.namedIndex() orelse return true;
+        const info = ts.typeAt(i);
         // A type parameter under a numeric constraint is a number, under `std::simd`'s a vector.
-        if (ts.typeAt(i).param) return ts.typeAt(i).numeric.count() > 0 or ts.typeAt(i).lanes != null;
+        if (info.param) return info.numeric.count() > 0 or info.lanes != null;
         // An array is one as its items are: `[4]u8` is a primitive, and `[4]Point` isn't.
-        if (ts.typeAt(i).array != null and ts.typeAt(i).generic != i) return ts.primitive(ts.typeAt(i).args[0]);
+        if (info.array != null and info.generic != i) return ts.primitive(info.args[0]);
         // A C function pointer is one, as a function value is (design/c-abi.md, C structs, unions and function pointers).
-        if (ts.typeAt(i).pointer and ts.typeAt(i).generic != i) return @import("c_callbacks.zig").function(ts.typeSlice(), ts.typeAt(i).args[0]) != null;
-        return ts.typeAt(i).func != null;
+        if (info.pointer and info.generic != i) return @import("c_callbacks.zig").function(ts.typeSlice(), info.args[0]) != null;
+        return info.func != null;
     }
 
     /// Whether a value of type `t` moves: it isn't plain data, as a `String`, a type
@@ -1054,9 +1069,9 @@ pub const Types = struct {
     /// other type.
     pub fn listOf(ts: *const Types, t: Type) ?ListOf {
         const i = t.namedIndex() orelse return null;
-        const info = ts.typeAt(i).*;
+        const info = ts.typeAt(i);
         if (info.param) return null;
-        const d = ts.typeAt(info.decl(i)).name;
+        const d = info.declName(ts, i);
         if (!std.mem.eql(u8, d, "List") and !std.mem.eql(u8, d, slice_decl)) return null;
         const r = info.record();
         const items = r.field("items") orelse return null;
@@ -1076,8 +1091,8 @@ pub const Types = struct {
     /// fields of an instance are.
     pub fn sliceItem(ts: *const Types, t: Type) ?Type {
         const i = t.namedIndex() orelse return null;
-        const info = ts.typeAt(i).*;
-        if (info.param or !std.mem.eql(u8, ts.typeAt(info.decl(i)).name, slice_decl)) return null;
+        const info = ts.typeAt(i);
+        if (info.param or !std.mem.eql(u8, info.declName(ts, i), slice_decl)) return null;
         return info.args[0];
     }
 
@@ -1098,8 +1113,8 @@ pub const Types = struct {
     /// fix. Null for any other type.
     pub fn mapOf(ts: *const Types, t: Type) ?MapOf {
         const i = t.namedIndex() orelse return null;
-        const info = ts.typeAt(i).*;
-        if (info.param or !std.mem.eql(u8, ts.typeAt(info.decl(i)).name, "Map")) return null;
+        const info = ts.typeAt(i);
+        if (info.param or !std.mem.eql(u8, info.declName(ts, i), "Map")) return null;
         return .{ .key = info.args[0], .value = info.args[1] };
     }
 
@@ -1109,8 +1124,8 @@ pub const Types = struct {
     /// any other type.
     pub fn setOf(ts: *const Types, t: Type) ?Type {
         const i = t.namedIndex() orelse return null;
-        const info = ts.typeAt(i).*;
-        if (info.param or !std.mem.eql(u8, ts.typeAt(info.decl(i)).name, "Set")) return null;
+        const info = ts.typeAt(i);
+        if (info.param or !std.mem.eql(u8, info.declName(ts, i), "Set")) return null;
         return info.args[0];
     }
 
@@ -1144,8 +1159,8 @@ pub const Types = struct {
     /// other type.
     pub fn handleMapOf(ts: *const Types, t: Type) ?Type {
         const i = t.namedIndex() orelse return null;
-        const info = ts.typeAt(i).*;
-        if (info.param or !std.mem.eql(u8, ts.typeAt(info.decl(i)).name, "std::HandleMap")) return null;
+        const info = ts.typeAt(i);
+        if (info.param or !std.mem.eql(u8, info.declName(ts, i), "std::HandleMap")) return null;
         return info.args[0];
     }
 
@@ -1292,7 +1307,7 @@ pub const Types = struct {
     fn tooDeep(ts: *Types, inner: u32, outer: u32) !void {
         const why = try ts.diags.print("{d} `?`, {d} around a type argument with {d}, and a type has at most {d}", .{ inner + outer, outer, inner, Type.max_depth });
         const b = ts.blame orelse {
-            const s = ts.spot orelse Spot{ .diags = ts.diags, .src = ts.typeAt(0).src, .at = 0 };
+            const s = ts.spot orelse Spot{ .diags = ts.diags, .src = ts.origin.?, .at = 0 };
             const lc = s.src.lineCol(s.at);
             for (s.diags.items.items) |d| {
                 if (d.line == lc.line and d.col == lc.col and std.mem.eql(u8, d.file, s.src.name) and std.mem.eql(u8, d.name, "optional-depth")) return;
@@ -1385,9 +1400,7 @@ pub const Types = struct {
     /// The sealed capability `t` names, if any (design/effects.md, Effects).
     pub fn capability(ts: *const Types, t: Type) ?Capability {
         const i = t.namedIndex() orelse return null;
-        const info = ts.typeAt(i).*;
-        if (info.param or !info.src.in_std) return null;
-        return Capability.named(info.name);
+        return ts.typeAt(i).capability();
     }
 
     /// Whether `t` is `[]String`, as `main`'s `args` is.
@@ -1415,9 +1428,9 @@ pub const Types = struct {
         if (t == .err) return null;
         const b = t.base();
         if (b.isUnion()) return ts.capabilityIn(b.unionValue()) orelse ts.capabilityIn(b.unionError());
-        if (ts.capability(b)) |k| return k;
         const i = b.namedIndex() orelse return null;
-        const info = ts.typeAt(i).*;
+        const info = ts.typeAt(i);
+        if (info.capability()) |k| return k;
         if (info.generic == i or info.func != null) return null;
         for (info.args) |a| if (ts.capabilityIn(a)) |k| return k;
         return null;

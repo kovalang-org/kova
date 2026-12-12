@@ -2309,6 +2309,7 @@ fn sameParts(comptime T: type, a: T, b: T) bool {
 }
 
 fn sameField(comptime T: type, comptime name: []const u8, a: T, b: T) bool {
+    if (comptime T == []const [2]u32 and std.mem.eql(u8, name, "identifiers")) return true;
     if (comptime !isPosition(T, name)) return sameNode(T, a, b);
     return switch (@typeInfo(T)) {
         .optional => (a == null) == (b == null),

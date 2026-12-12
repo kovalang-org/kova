@@ -253,7 +253,29 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
     // would accumulate across rows and add an unrelated stderr trailer.
     instances.census = if (!isCheckBatch(args) and env.contains("KOVA_INTERNAL_INSTANCE_CENSUS")) &census else null;
     defer instances.census = null;
+    const hashes = @import("result_hashes.zig");
+    const path = if (isCheckBatch(args)) null else env.get(hashes.env_name);
+    var dump: hashes.State = .{
+        .a = arena,
+        .dumping = path != null,
+        .only = path != null and std.mem.eql(u8, env.get(hashes.only_env) orelse "", "1"),
+        .contain = !isCheckBatch(args) and std.mem.eql(u8, env.get("KOVA_INTERNAL_CONTAIN") orelse "", "1"),
+    };
+    if (path != null or dump.contain) {
+        hashes.active = &dump;
+        @import("parser.zig").collect_identifiers = true;
+    }
+    defer hashes.active = null;
+    defer @import("parser.zig").collect_identifiers = false;
     var code = runReported(arena, io, env, out, err_out, args);
+    if (path) |dest| dump.write(io, dest) catch {
+        err_out.print("error: could not write {s}\n", .{dest}) catch {};
+        code = 1;
+    };
+    if (dump.outside != 0) {
+        err_out.print("body keys: {d} of {d} declaration reads outside the key\n", .{ dump.outside, dump.reads }) catch {};
+        code = 2;
+    }
     if (instances.census != null) {
         for (std.enums.values(instances.Census.Kind)) |kind| {
             const c = census.counts.get(kind);
@@ -427,7 +449,14 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const release = opts.release;
     const runtime: NativeRuntime = if (opts.checked_heap) .checked_heap else if (opts.sanitize != .none) .{ .sanitized = opts.sanitize } else .plain;
     const input = opts.path orelse ".";
-    const std_texts = if (opts.std_dir) |d| try readStd(arena, io, d) else &carried_texts;
+    const dump = @import("result_hashes.zig").active;
+    const override = opts.std_dir orelse if (dump != null and dump.?.dumping) env.get("KOVA_INTERNAL_STD") else null;
+    const std_texts = if (override) |d| try readStd(arena, io, d) else &carried_texts;
+    if (dump) |s| if (override != null) {
+        var b = @import("store.zig").KeyBuilder.init(@import("cache_options").compiler, "std", "1");
+        for (std_texts) |text| b.add(text);
+        s.std_key = b.finish();
+    };
     // `--std=<dir>` naming the directory checked: `std`'s own source is what is checked.
     const of_std = if (opts.std_dir) |d| eq(u8, try Io.Dir.cwd().realPathFileAlloc(io, d, arena), Io.Dir.cwd().realPathFileAlloc(io, input, arena) catch "") else false;
     if (of_std and opts.fixes) {

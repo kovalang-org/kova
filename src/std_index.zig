@@ -27,6 +27,7 @@ pub const Entry = struct {
     skips: []const [2]u32,
     /// The whole file's `ast.File` fields of the same names.
     qualified: []const ast.Qualified,
+    identifiers: []const [2]u32,
     uses_c: bool,
     names_lanes: bool,
     /// Each call and function value whose name is a function's the reach may wait for
@@ -36,6 +37,9 @@ pub const Entry = struct {
 
 /// The index of each of `std_units.std_files` whose text is `texts`' (null where it has none).
 pub fn make(arena: Allocator, texts: *const std_units.StdTexts) ![std_units.std_files.len]?Entry {
+    const previous = parser.collect_identifiers;
+    parser.collect_identifiers = true;
+    defer parser.collect_identifiers = previous;
     const n = std_units.std_files.len;
     var files: [n]?ast.File = undefined;
     var tokens: [n][]const lexer.Token = undefined;
@@ -70,7 +74,7 @@ pub fn make(arena: Allocator, texts: *const std_units.StdTexts) ![std_units.std_
             collect.decl = @intCast(k);
             try ast.walk(d, &collect);
         }
-        entry.* = .{ .skips = skips.items, .qualified = tree.qualified, .uses_c = tree.uses_c, .names_lanes = tree.names_lanes, .uses = collect.out.items };
+        entry.* = .{ .skips = skips.items, .qualified = tree.qualified, .identifiers = tree.identifiers, .uses_c = tree.uses_c, .names_lanes = tree.names_lanes, .uses = collect.out.items };
     };
     return out;
 }
@@ -113,7 +117,7 @@ const Collect = struct {
 
 // The encoding `zig build` writes and `kova` reads: the count of files, then each file's
 // offset in the data, `none` for one with no index; each file its flags, its skips, its
-// names before `::` and its uses, each list its count first. Little-endian; a text is its
+// names before `::`, identifiers and uses, each list its count first. Little-endian; a text is its
 // length, a `u16`, then its bytes.
 const none = std.math.maxInt(u32);
 
@@ -134,6 +138,8 @@ pub fn encode(arena: Allocator, entries: []const ?Entry) ![]const u8 {
             try int(arena, &out, u32, q.at);
             try putText(arena, &out, q.module);
         }
+        try int(arena, &out, u32, @intCast(e.identifiers.len));
+        for (e.identifiers) |span| for (span) |x| try int(arena, &out, u32, x);
         try int(arena, &out, u32, @intCast(e.uses.len));
         for (e.uses) |u| {
             try int(arena, &out, u32, u.decl);
@@ -165,9 +171,14 @@ pub fn decode(arena: Allocator, data: []const u8, k: usize) !?Entry {
     for (skips) |*s| s.* = .{ r.int(u32), r.int(u32) };
     const qualified = try arena.alloc(ast.Qualified, r.int(u32));
     for (qualified) |*q| q.* = .{ .at = r.int(u32), .module = r.text() };
+    const count = r.int(u32);
+    const ids = try arena.alloc([2]u32, if (parser.collect_identifiers) count else 0);
+    if (parser.collect_identifiers) {
+        for (ids) |*span| span.* = .{ r.int(u32), r.int(u32) };
+    } else r.at += 8 * count;
     const uses = try arena.alloc(ast.NameUse, r.int(u32));
     for (uses) |*u| u.* = .{ .decl = r.int(u32), .kind = @fromBackingInt(@intCast(r.byte())), .name = r.text(), .prefix = r.text() };
-    return .{ .skips = skips, .qualified = qualified, .uses_c = flags & 1 != 0, .names_lanes = flags & 2 != 0, .uses = uses };
+    return .{ .skips = skips, .qualified = qualified, .identifiers = ids, .uses_c = flags & 1 != 0, .names_lanes = flags & 2 != 0, .uses = uses };
 }
 
 const Reader = struct {
@@ -201,6 +212,10 @@ test "the index kova carries is the one the lexer and parser make of its std" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const made = try make(arena, &std_units.carried_texts);
+    // Decode the whole index, including the spans skipped by an ordinary build.
+    const previous = parser.collect_identifiers;
+    parser.collect_identifiers = true;
+    defer parser.collect_identifiers = previous;
     var skipped: usize = 0;
     for (made, 0..) |entry, k| {
         errdefer std.debug.print("std index: {s}\n", .{std_units.std_files[k].name});

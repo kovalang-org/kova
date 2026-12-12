@@ -54,6 +54,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`parser.zig`](parser.zig) — Tokens to a syntax tree.
 - [`password_kdf_test.c`](password_kdf_test.c)
 - [`precompiled.zig`](precompiled.zig) — Target support and install paths for the hosted libraries and static link inputs.
+- [`result_hashes.zig`](result_hashes.zig) — `KOVA_INTERNAL_RESULT_HASHES=FILE`: sorted, tab-separated results beside their keys.
 - [`scratch_arena.zig`](scratch_arena.zig) — A bump arena with one user: a command's arena (`main.zig`) and the compiler's scratch that dies at a pass or body boundary.
 - [`std_c.zig`](std_c.zig) — Embedded `std` C headers and sources, with per-module materialization and object caching.
 - [`std_index.zig`](std_index.zig) — An index of `std`'s files that lets a build read only the function bodies it checks (src/design/build.md, Implementation).
@@ -91,6 +92,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`fact_index.zig`](checker/fact_index.zig) — Owning-edge order for checked occurrences.
 - [`facts.zig`](checker/facts.zig) — Export checked semantic modes and the occurrence index before body scratch is reset.
 - [`field_defaults.zig`](checker/field_defaults.zig) — Field defaults are checked in the declaring file for all admitted types.
+- [`fingerprints.zig`](checker/fingerprints.zig) — Declaration fingerprints and body keys, computed between the two checker passes.
 - [`floats.zig`](checker/floats.zig) — The float rules (design/expressions.md, Literals, operators and expressions).
 - [`flow.zig`](checker/flow.zig) — Flow and narrowing: paths, notes, branches, narrowing after tests and calls, the state joined at a block's end.
 - [`fn_pointers.zig`](checker/fn_pointers.zig) — C function pointers declared in Kova (design/c-abi.md, Calling C).

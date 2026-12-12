@@ -1,0 +1,20 @@
+# Body key differential
+
+A compiler with `KOVA_INTERNAL_RESULT_HASHES=FILE` writes each result beside the key computed in the same invocation. This is a dry run: it never looks up or publishes a body. The extra `KOVA_INTERNAL_RESULT_HASHES_ONLY=1` stops after machine code, without linking or executing the program. The format is in `src/result_hashes.zig`.
+
+`python3 tools/test.py full --only incremental` compares fixed pairs and 2,000 seeded package declaration mutations. Each side is a fresh tree because development builds can rewrite files. Equal keys must give equal results, including data, names in relocations and trace tables. Check results with diagnostics or pending edits cannot be reused. An error or edit on just one side is a stale hit if the other side could have published a clean result. Warnings about unused declarations and imports depend on uses in other bodies, so they are counted separately and must be recomputed from summaries. An input that fails before body checking has no results to compare; the report counts these too. A crash, a missing dump, a stale hit or a non-deterministic base fails the run.
+
+Formatting precedes checking. The dump records a pending format edit against the unformatted input, but compares emitted fragments on the formatted text. It also records typed-local insertions even when an earlier error prevents the compiler from writing them. All import bindings enter the file's key: an unrelated alias can occupy a name the compiler needs to write an inferred type.
+
+Another 600 mutations change the standard library through `KOVA_INTERNAL_STD`. Its contents, including compiler-selected helpers, are a common input to every key, just as the embedded library is part of the compiler identity. These pairs require complete invalidation; they do not count toward the package mutations.
+
+The differential and the ordinary case lanes set `KOVA_INTERNAL_CONTAIN=1`. It checks declaration reads against the transitive closure of the fingerprints in the current body key. Compiler-built types and generic instances are checked through their declarations and argument types. A read outside the set excludes the body from publication and fails the invocation. The dump includes the total and outside read counts; the differential requires the counters, not just matching results. Diagnostics are a separate result: suggesting nearby spellings and fixes can search every declaration. A `diagnostic` row records the probe, a key including the complete ordered declaration table and sources, and how many reads needed that wider context. A check without diagnostics must fit the narrow key, including on retries. The differential still compares the original probe, so a cached clean result that would hide an error is a failure. Without either environment variable the compiler computes no keys.
+
+For a smaller reproduction with an installed compiler:
+
+```sh
+python3 tools/incremental/replay_pairs.py fixed --kova zig-out/bin/kova
+python3 tools/incremental/replay_pairs.py mutations --kova zig-out/bin/kova --pkg bench/lox/kova --seed 3 --n 20
+```
+
+`--form test` builds the tests instead. Pass `--pkg` a compatible checkout of a larger package such as raft to mutate that package, or add `--std lib/std` to mutate the library as used by the package. `commits --repo DIR --pkg RELATIVE-DIR --commits FILE` compares each revision listed in the file (one per line) with its first parent, for a package that builds at both revisions. None of these commands edits the input tree.

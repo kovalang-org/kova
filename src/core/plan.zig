@@ -499,6 +499,8 @@ pub const Plan = struct {
 
     fn tableDisplay(p: *Plan, table: u32, witness: G.Witness, literal: bool) Error!void {
         const impl = p.module.tables[table].impl;
+        const observation = try @import("../result_hashes.zig").watchDisplay(impl);
+        defer if (observation) |watcher| watcher.end();
         const index = try p.requireDisplay(.{ .ty = .{ .source = impl }, .literal = literal }) orelse
             return p.gap(try p.typeKey(impl), null, "literal format layout");
         p.witness_tables.items[@backingInt(witness)].display[@intFromBool(literal)] = index;
@@ -1246,7 +1248,7 @@ pub const Plan = struct {
         if (std.sort.binarySearch(image.Name, runtime_names, n, bindingOrder) != null) return true;
         for (p.passes.items) |r| if (eq.eql(r.name, n)) return true;
         for (p.tasks.items) |task| for (task.names, std.enums.values(Task.Callback)) |name, role| {
-            if (task.hasCallback(role, p.module.typeDecls()) and eq.eql(name, n)) return true;
+            if (eq.eql(name, n) and task.hasCallback(role, p.module.typeDecls())) return true;
         };
         for (p.imports.items) |r| if (eq.eql(r.name, n)) return true;
         for (p.callbacks.items) |r| if (eq.eql(r.name, n)) return true;
@@ -1508,6 +1510,8 @@ fn addExport(p: *Plan, root: u32) !void {
 fn checkCEntries(p: *Plan) !void {
     const module = p.module;
     for (p.exports.items) |*exported| {
+        const observation = try @import("../result_hashes.zig").watch(.{ .function = exported.function }, "export");
+        defer if (observation) |watcher| watcher.end();
         const f = module.functionAt(exported.function).*;
         const entry = p.entries.items[@backingInt(p.index.get(exported.function).?)];
         const private = entry.shape orelse continue;
@@ -1520,6 +1524,8 @@ fn checkCEntries(p: *Plan) !void {
             .kova => |*kova| kova,
             .forward => continue,
         };
+        const observation = try @import("../result_hashes.zig").watch(.{ .function = kova.function }, "callback");
+        defer if (observation) |watcher| watcher.end();
         const f = module.functionAt(kova.function).*;
         const entry = p.entries.items[@backingInt(p.index.get(kova.function).?)];
         const private = entry.shape orelse continue;
@@ -1592,6 +1598,8 @@ fn discover(p: *Plan) !void {
     const module = p.module;
     var i: usize = 0;
     while (i < p.entries.items.len) : (i += 1) {
+        const observation = try @import("../result_hashes.zig").watch(.{ .function = p.entries.items[i].function }, "plan");
+        defer if (observation) |watcher| watcher.end();
         const f = module.functionAt(p.entries.items[i].function).*;
         const before = p.gaps.items.len;
         const host_recipe = if (f.runtime == .os) host_os.lookup(f.name) else null;

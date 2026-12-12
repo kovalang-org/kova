@@ -1,0 +1,1103 @@
+//! Declaration fingerprints and body keys, computed between the two checker passes.
+//!
+//! A fingerprint hashes the resolved record, not its source: a type reference is the
+//! referenced declaration's identity (module path and name, an instance's declaration and
+//! arguments), never a table index, and the record's fingerprint folds in the
+//! fingerprints of every declaration it references, over strongly connected components
+//! for cycles. Records are walked by reflection: each field of each record type is hashed
+//! by its kind, and a field whose kind can't be told from its type (an integer, which may
+//! be an index or an offset, or a pointer) needs an entry in `actions`, or the build fails.
+//!
+//! A body's key hashes the compiler, the target, the module, the file's displayed path,
+//! the body's first line, its bytes, its own signature's fingerprint, and for each name its
+//! tokens mention (names inside `${…}` too) the fingerprints of the declarations of that
+//! name it can see (see `buildIndex`).
+
+const std = @import("std");
+const store = @import("../store.zig");
+const compiler = @import("cache_options").compiler;
+const Allocator = std.mem.Allocator;
+const ast = @import("../ast.zig");
+const C = @import("../checked.zig");
+const Type = C.Type;
+const c_header = @import("../c_header.zig");
+const diag = @import("../diag.zig");
+
+const tables = @import("tables.zig");
+const Table = tables.Table;
+const FileScope = tables.FileScope;
+const Signature = tables.Signature;
+const Unit = @import("../checker.zig").Unit;
+const types_zig = @import("types.zig");
+const TypeInfo = types_zig.TypeInfo;
+const helpers = @import("helpers.zig");
+
+const Blake3 = std.crypto.hash.Blake3;
+pub const Fp = [16]u8;
+
+fn final(h: *Blake3) Fp {
+    var out: Fp = undefined;
+    h.final(&out);
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------
+// The reflective walk.
+
+const Action = enum {
+    /// Hashed by its kind (the default; a compile error where the kind is ambiguous).
+    auto,
+    /// Left out: an offset, a line, a diagnostic's index, a cache, or a syntax node whose
+    /// resolved form is another field.
+    skip,
+    /// An integer that is a value (a length, a size, a parameter's place).
+    value,
+    /// An index into the table's types: hashed as that type's identity, and an edge.
+    type_ref,
+    /// An index into the table's signatures: hashed as that signature's identity, and an edge.
+    sig_ref,
+    /// A pointer whose target is part of the record.
+    deref,
+    /// A checked constant value: hashed as the literal it is (`C.Expr.constantValue`).
+    literal,
+    /// A struct's or enum's declaration, for the marks the compiler writes functions from:
+    /// its text from its first mark to its end.
+    decl_text,
+};
+
+/// The fields of each record type whose kind doesn't say how to hash them. A field not
+/// listed is `auto`.
+const actions = .{
+    .{
+        TypeInfo,
+        .{
+            .name_start = .skip,
+            .decl_start = .skip,
+            .line = .skip,
+            .c_record = .deref,
+            .alias = .deref,
+            .generic = .type_ref,
+            .held = .skip, // a cache; `Derived` hashes it worked out
+            .thread = .skip, // a cache; `Derived` hashes it worked out
+            .iface = .deref,
+            .constraints = .type_ref,
+            .inherited_constraints = .value,
+            .implements = .type_ref,
+            .implements_at = .skip, // as written; `implements` is resolved
+            .written_implements = .skip,
+            .written_conditions = .skip, // as written; `conditions` is resolved
+            .std_at = .skip,
+            .array = .value,
+            .base = .skip, // where a body first named an instance
+            .seen = .skip,
+            .used_up = .deref,
+            .wire = .deref,
+            .pending = .skip, // pass-1 state
+        },
+    },
+    .{ std.meta.Child(@FieldType(TypeInfo, "identity_header")), .{ .table = .skip } },
+    .{ TypeInfo.Field, .{ .start = .skip, .default = .deref, .c = .deref } },
+    .{ TypeInfo.FieldDefault, .{ .expr = .skip, .file = .skip, .value = .literal, .checking = .skip } },
+    .{ @import("c_structs.zig").CField, .{ .offset = .value, .size = .value, .alignment = .value } },
+    .{ C.CRecord, .{ .size = .value, .alignment = .value, .function = .deref, .export_fn = .deref } },
+    .{ C.CRecord.Member, .{ .offset = .value, .field = .value, .bits = .value, .bit_shift = .value } },
+    .{ std.meta.Child(@FieldType(C.CRecord.Member, "long_double")), .{ .size = .value, .item = .value } },
+    .{ C.Loc, .{ .line = .skip, .col = .skip } },
+    .{ C.Export.Param, .{ .at = .skip } }, // undefined in a function pointer type's entry
+    .{ c_header.FnType, .{} },
+    .{ c_header.CType, .{ .float = .value, .function = .deref } },
+    .{ c_header.CType.Int, .{ .bits = .value } },
+    .{ c_header.CType.Pointer, .{ .to = .deref } },
+    .{ c_header.CType.Array, .{ .len = .value, .item = .deref } },
+    .{ types_zig.Alias, .{ .state = .skip } },
+    .{ tables.Iface, .{ .decl = .skip, .extends = .type_ref, .ancestors = .type_ref } },
+    .{ tables.Iface.Slot, .{ .sig = .sig_ref, .decl = .skip } },
+    .{ types_zig.Condition, .{ .parameter = .value, .at = .skip, .part = .skip } },
+    .{ types_zig.Target, .{ .iface = .type_ref } },
+    .{ @import("wire.zig").Wire, .{ .decl = .decl_text } },
+    .{ ast.Name, .{ .start = .skip } },
+    .{ ast.WireMark, .{ .start = .skip, .end = .skip, .omit_at = .skip } },
+    .{ ast.Mark, .{ .start = .skip } },
+    .{ helpers.Held, .{ .copies_depth = .value } },
+    .{ helpers.Plain.FieldSite, .{ .list = .value, .index = .value } },
+    .{ helpers.COwner, .{ .field = .deref, .arg = .value } },
+    .{ helpers.Plain, .{ .handle = .deref } },
+    .{
+        Signature,
+        .{
+            .name_start = .skip,
+            .line = .skip,
+            .owner = .type_ref,
+            .ret_at = .skip,
+            .view = .value,
+            .owner_type_params = .value,
+            .single_type_params = .skip, // indices of diagnostics
+            .pair = .sig_ref,
+        },
+    },
+    .{ Signature.Param, .{ .start = .skip } },
+    .{ c_header.Function, .{ .at = .skip, .type = .deref } },
+    .{ c_header.Typedef, .{ .at = .skip } },
+    .{ c_header.Constant, .{ .at = .skip } },
+    .{ c_header.Macro, .{ .at = .skip } },
+    .{ c_header.Global, .{ .at = .skip } },
+    .{ c_header.Enum, .{ .at = .skip } },
+    .{ c_header.Record, .{ .at = .skip, .size = .value, .alignment = .value } },
+    .{ c_header.Record.Field, .{ .offset_bits = .value, .bits = .value, .size = .value, .alignment = .value } },
+    .{ c_header.Value, .{ .int = .value } },
+    .{
+        tables.Constant,
+        .{
+            .decl = .skip, // its value is `value`, folded
+            .file = .skip,
+            .line = .skip,
+            .type_state = .skip,
+            .state = .skip,
+            .value = .literal,
+            .used = .skip, // whether another constant uses it
+        },
+    },
+};
+
+fn actionOf(comptime T: type, comptime field: []const u8) Action {
+    inline for (actions) |entry| if (entry[0] == T) {
+        if (@hasField(@TypeOf(entry[1]), field)) return @field(entry[1], field);
+        return .auto;
+    };
+    return .auto;
+}
+
+comptime {
+    // Each listed field exists.
+    @setEvalBranchQuota(20_000);
+    for (actions) |entry| for (@typeInfo(@TypeOf(entry[1])).@"struct".field_names) |name| {
+        if (!@hasField(entry[0], name)) @compileError("fingerprints: " ++ @typeName(entry[0]) ++ " has no field " ++ name);
+    };
+}
+
+pub const Graph = struct {
+    arena: Allocator,
+    table: *const Table,
+    n_types: u32,
+    n_sigs: u32,
+    idents: []Fp,
+    headers: std.AutoHashMapUnmanaged(*const c_header.Table, Fp) = .empty,
+    ident_done: []bool,
+    own: []Fp,
+    edges: []const []const u32,
+    fp: []Fp,
+
+    fn sigVertex(g: *const Graph, i: u32) u32 {
+        return g.n_types + i;
+    }
+    fn constVertex(g: *const Graph, i: u32) u32 {
+        return g.n_types + g.n_sigs + i;
+    }
+
+    /// The identity of type `i`: what it is called, never where it is in the table.
+    fn ident(g: *Graph, i: u32) Fp {
+        if (i >= g.n_types) {
+            // Made after pass 1 (not in the graph): by name.
+            var h: Blake3 = .init(.{});
+            h.update("late");
+            h.update(g.table.typeAt(i).name);
+            return final(&h);
+        }
+        if (g.ident_done[i]) return g.idents[i];
+        const info = g.table.typeAt(i).*;
+        var h: Blake3 = .init(.{});
+        if (info.param) {
+            h.update("P");
+            h.update(info.src.module);
+            h.update(&.{0});
+            h.update(info.name);
+        } else if ((info.generic != null and info.generic.? != i) or info.array != null or info.func != null or info.pointer) {
+            h.update("I");
+            if (info.generic) |d| if (d != i) h.update(&g.ident(d));
+            for (info.args) |a| g.identOfType(&h, a);
+            if (info.array) |n| h.update(std.mem.asBytes(&n));
+            if (info.func) |f| {
+                h.update(std.mem.sliceAsBytes(f.modes));
+                h.update(&.{@intFromBool(f.ret)});
+            }
+            h.update(&.{@intFromBool(info.pointer)});
+        } else if (info.identity_header) |ih| {
+            h.update("C");
+            h.update(ih.package);
+            h.update(&.{0});
+            h.update(ih.name);
+        } else {
+            h.update("D");
+            h.update(if (info.src.in_std) "std:" else "pkg:");
+            if (info.src.package) |p| {
+                h.update(p.name);
+                h.update("@");
+                h.update(p.version);
+            }
+            h.update(&.{0});
+            h.update(info.src.module);
+            h.update(&.{0});
+            h.update(info.declared_name orelse info.name);
+            h.update(&.{0});
+            h.update(info.name);
+        }
+        g.idents[i] = final(&h);
+        g.ident_done[i] = true;
+        return g.idents[i];
+    }
+
+    fn identOfType(g: *Graph, h: *Blake3, t: Type) void {
+        if (t.isOptional()) {
+            h.update("?");
+            return g.identOfType(h, t.item());
+        }
+        if (t.isUnion()) {
+            h.update("!");
+            g.identOfType(h, t.unionValue());
+            return g.identOfType(h, t.unionError());
+        }
+        if (t.namedIndex()) |i| {
+            h.update("N");
+            h.update(&g.ident(i));
+        } else {
+            h.update("B");
+            h.update(std.mem.asBytes(&@backingInt(t)));
+        }
+    }
+
+    fn sigIdent(g: *Graph, h: *Blake3, i: u32) void {
+        const s = g.table.sigAt(i).*;
+        h.update(s.src.module);
+        h.update(&.{0});
+        h.update(s.name);
+        h.update(&.{ @intFromBool(s.twin), @intFromBool(s.in_test_file) });
+        if (s.operator) |op| h.update(@tagName(op));
+        for (s.params) |p| g.identOfType(h, p.type);
+    }
+};
+
+const Walker = struct {
+    g: *Graph,
+    h: *Blake3,
+    edges: *std.ArrayList(u32),
+    src: ?*const diag.Source = null,
+
+    fn edge(w: *Walker, v: u32) !void {
+        try w.edges.append(w.g.arena, v);
+    }
+
+    fn typeRef(w: *Walker, t: Type) !void {
+        w.g.identOfType(w.h, t);
+        var x = t;
+        while (true) {
+            if (x.isOptional()) {
+                x = x.item();
+                continue;
+            }
+            if (x.isUnion()) {
+                if (x.unionError().namedIndex()) |e| if (e < w.g.n_types) try w.edge(e);
+                x = x.unionValue();
+                continue;
+            }
+            break;
+        }
+        if (x.namedIndex()) |i| if (i < w.g.n_types) try w.edge(i);
+    }
+
+    fn int(w: *Walker, v: anytype) void {
+        const x: i128 = @intCast(v);
+        w.h.update(std.mem.asBytes(&x));
+    }
+
+    fn walk(w: *Walker, comptime T: type, v: T) error{OutOfMemory}!void {
+        if (T == Type) return w.typeRef(v);
+        if (T == *const diag.Source) {
+            try w.walk([]const u8, v.module);
+            try w.walk([]const u8, v.name);
+            if (v.package) |p| {
+                try w.walk([]const u8, p.name);
+                try w.walk([]const u8, p.version);
+            } else w.int(0);
+            return;
+        }
+        switch (@typeInfo(T)) {
+            .bool => w.h.update(&.{@intFromBool(v)}),
+            .void => {},
+            .float => w.h.update(std.mem.asBytes(&v)),
+            .@"enum" => w.int(@backingInt(v)),
+            .optional => |o| if (v) |x| {
+                w.h.update(&.{1});
+                try w.walk(o.child, x);
+            } else w.h.update(&.{0}),
+            .pointer => |p| switch (p.size) {
+                .slice => if (p.child == u8) {
+                    w.int(v.len);
+                    w.h.update(v);
+                } else {
+                    w.int(v.len);
+                    for (v) |x| try w.walk(p.child, x);
+                },
+                else => @compileError("fingerprints: a pointer of type " ++ @typeName(T) ++ " needs an action"),
+            },
+            .@"struct" => |s| {
+                if (comptime isEnumSet(T)) return w.h.update(std.mem.asBytes(&v.bits));
+                if (s.layout == .@"packed") return w.h.update(std.mem.asBytes(&v));
+                if (T == TypeInfo) w.src = v.src;
+                if (T == TypeInfo.FieldDefault and v.specialize) try w.walk([]const u8, v.file.src.text[v.expr.start..v.expr.end]);
+                inline for (s.field_names, s.field_types) |name, FT| try w.field(T, name, FT, @field(v, name));
+            },
+            .@"union" => |u| {
+                if (u.tag_type == null) @compileError("fingerprints: an untagged union " ++ @typeName(T));
+                w.int(@backingInt(v));
+                switch (v) {
+                    inline else => |payload, tag| try w.field(T, @tagName(tag), @TypeOf(payload), payload),
+                }
+            },
+            .int => @compileError("fingerprints: an integer of " ++ @typeName(T) ++ " needs an action: is it a value, an index or an offset?"),
+            else => @compileError("fingerprints: no rule for " ++ @typeName(T)),
+        }
+    }
+
+    fn isEnumSet(comptime T: type) bool {
+        return @hasDecl(T, "Indexer") and @hasField(T, "bits");
+    }
+
+    fn field(w: *Walker, comptime Owner: type, comptime name: []const u8, comptime F: type, v: F) error{OutOfMemory}!void {
+        const action = comptime actionOf(Owner, name);
+        switch (action) {
+            .skip => {},
+            .auto => {
+                // An integer or a single pointer is never hashed without an action.
+                switch (@typeInfo(Unopt(F))) {
+                    .int => @compileError("fingerprints: " ++ @typeName(Owner) ++ "." ++ name ++ " is an integer: give it an action"),
+                    .pointer => |p| if (p.size != .slice and Unopt(F) != *const diag.Source) @compileError("fingerprints: " ++ @typeName(Owner) ++ "." ++ name ++ " is a pointer: give it an action"),
+                    else => {},
+                }
+                try w.walk(F, v);
+            },
+            .value => try w.each(F, v, valueOne),
+            .type_ref => try w.each(F, v, typeRefOne),
+            .sig_ref => try w.each(F, v, sigRefOne),
+            .deref => try w.each(F, v, derefOne),
+            .literal => try w.each(F, v, literalOne),
+            .decl_text => try w.each(F, v, declTextOne),
+        }
+    }
+
+    fn Unopt(comptime F: type) type {
+        return switch (@typeInfo(F)) {
+            .optional => |o| o.child,
+            else => F,
+        };
+    }
+
+    /// Applies `one` to the value, through an optional and over a slice.
+    fn each(w: *Walker, comptime F: type, v: F, comptime one: anytype) error{OutOfMemory}!void {
+        switch (@typeInfo(F)) {
+            .optional => |o| if (v) |x| {
+                w.h.update(&.{1});
+                try w.each(o.child, x, one);
+            } else w.h.update(&.{0}),
+            .pointer => |p| if (p.size == .slice) {
+                w.int(v.len);
+                for (v) |x| try one(w, p.child, x);
+            } else try one(w, F, v),
+            else => try one(w, F, v),
+        }
+    }
+
+    fn valueOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
+        w.int(v);
+    }
+
+    fn typeRefOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
+        const i: u32 = @intCast(v);
+        w.h.update(&w.g.ident(i));
+        if (i < w.g.n_types) try w.edge(i);
+    }
+
+    fn sigRefOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
+        const i: u32 = @intCast(v);
+        w.g.sigIdent(w.h, i);
+        try w.edge(w.g.sigVertex(i));
+    }
+
+    fn derefOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
+        const P = @typeInfo(F).pointer;
+        try w.walk(P.child, v.*);
+    }
+
+    fn literalOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
+        try w.literal(v);
+    }
+
+    fn literal(w: *Walker, e: *const C.Expr) error{OutOfMemory}!void {
+        try w.typeRef(e.type);
+        const value = e.constantValue() orelse {
+            // Defaults can wrap an optional or defer arithmetic to specialization
+            // (exprs.foldStep). The text of T(OFFSET) doesn't give OFFSET's value.
+            w.h.update("~");
+            try w.walk([]const u8, @tagName(e.kind));
+            switch (e.kind) {
+                .wrap, .not, .bit_not, .wrap_convert => |inner| try w.literal(inner),
+                .neg => |n| try w.literal(n.operand),
+                .convert => |cv| try w.literal(cv.operand),
+                .field => |f| try w.literal(f.object),
+                .binary => |op| {
+                    try w.walk(C.BinOp, op.op);
+                    try w.literal(op.lhs);
+                    try w.literal(op.rhs);
+                },
+                .param_float => |x| try w.walk(@TypeOf(x), x),
+                .type_const => |k| try w.walk(C.TypeConst, k),
+                .null, .ptr_null => {},
+                else => {}, // An error has no folded value.
+            }
+            return;
+        };
+        w.h.update(@tagName(value));
+        switch (value) {
+            .array => |xs| {
+                w.int(xs.len);
+                for (xs) |x| try w.literal(x);
+            },
+            .record => |r| {
+                if (r.variant) |k| w.int(k) else w.h.update("-");
+                w.int(r.fields.len);
+                for (r.fields) |x| try w.literal(x);
+            },
+            .int => |n| w.h.update(std.mem.asBytes(&n)),
+            .float => |f| w.h.update(std.mem.asBytes(&f)),
+            .bool => |b| w.h.update(&.{@intFromBool(b)}),
+            .string => |s| {
+                w.int(s.len);
+                w.h.update(s);
+            },
+        }
+    }
+
+    fn declTextOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
+        const text = (w.src orelse return).text;
+        switch (v.*) {
+            .@"struct" => |s| {
+                for (s.marks) |m| try w.walk(ast.Mark, m);
+                try w.walk([]const u8, text[s.start..@min(text.len, s.end + 1)]);
+            },
+            .@"enum" => |e| {
+                try w.walk(?ast.WireMark, e.key);
+                try w.walk([]const u8, text[e.start..@min(text.len, e.end + 1)]);
+            },
+            else => w.h.update("?"),
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------------------
+// Fingerprints.
+
+fn fingerprints(arena: Allocator, table: *const Table) !*Graph {
+    const n_types: u32 = @intCast(table.types().len);
+    const n_sigs: u32 = @intCast(table.sigCount());
+    const n_consts: u32 = @intCast(table.consts.count());
+    const n = n_types + n_sigs + n_consts;
+    const g = try arena.create(Graph);
+    g.* = .{
+        .arena = arena,
+        .table = table,
+        .n_types = n_types,
+        .n_sigs = n_sigs,
+        .idents = try arena.alloc(Fp, n_types),
+        .ident_done = try arena.alloc(bool, n_types),
+        .own = try arena.alloc(Fp, n),
+        .edges = undefined,
+        .fp = try arena.alloc(Fp, n),
+    };
+    @memset(g.ident_done, false);
+    const edges = try arena.alloc([]const u32, n);
+
+    // Derived attributes the checker works out on demand: worked out here for each type
+    // whose fields are given, so they are hashed whatever asked first.
+    // The functions the compiler calls on a type without a name in the body: those that
+    // give it an interface's function (`fixed_by`: its drop, clone, hash, format, …), those
+    // it writes (`written`), and its declared operators, from the checker's own index.
+    const hooks = try arena.alloc(std.ArrayList(u32), n_types);
+    @memset(hooks, .empty);
+    for (table.allSigs(), 0..) |s, k| {
+        const o = s.attachedTo() orelse continue;
+        if (s.fixed_by == null and !s.written and s.operator == null) continue;
+        const d = table.typeAt(o).decl(o);
+        try hooks[d].append(arena, g.sigVertex(@intCast(k)));
+    }
+    var ops = table.operators.iterator();
+    while (ops.next()) |e| for ([_]Type{ e.key_ptr.left, e.key_ptr.right }) |side| {
+        const i = side.namedIndex() orelse continue;
+        if (i >= n_types) continue;
+        try hooks[table.typeAt(i).decl(i)].append(arena, g.sigVertex(e.value_ptr.*));
+    };
+
+    for (0..n_types) |k| {
+        const i: u32 = @intCast(k);
+        var h: Blake3 = .init(.{});
+        var list: std.ArrayList(u32) = .empty;
+        var w: Walker = .{ .g = g, .h = &h, .edges = &list };
+        h.update("T");
+        h.update(&g.ident(i));
+        const info = table.typeAt(i).*;
+        try w.walk(TypeInfo, info);
+        // A signature can expose a C type to a file without `import c`.
+        if (info.identity_header) |ih| h.update(&try headerHash(g, ih.table));
+        if (info.settled and !info.param and !info.open) {
+            try w.walk(?helpers.Held, if (helpers.heldOf(table.types(), i)) |held| held.* else null);
+            try w.walk(helpers.Plain, helpers.classifyPlain(table.types(), Type.ofNamed(i)));
+            try w.walk(?types_zig.Types.ThreadBound, table.list.threadBound(Type.ofNamed(i)));
+        }
+        for (hooks[i].items) |v| {
+            g.sigIdent(&h, v - n_types);
+            try list.append(arena, v);
+        }
+        g.own[i] = final(&h);
+        edges[i] = list.items;
+    }
+    for (table.allSigs(), 0..) |s, k| {
+        var h: Blake3 = .init(.{});
+        var list: std.ArrayList(u32) = .empty;
+        var w: Walker = .{ .g = g, .h = &h, .edges = &list };
+        h.update("S");
+        try w.walk(Signature, s);
+        g.own[g.sigVertex(@intCast(k))] = final(&h);
+        edges[g.sigVertex(@intCast(k))] = list.items;
+    }
+    for (table.consts.all(), 0..) |ct, k| {
+        var h: Blake3 = .init(.{});
+        var list: std.ArrayList(u32) = .empty;
+        var w: Walker = .{ .g = g, .h = &h, .edges = &list };
+        h.update("K");
+        try w.walk([]const u8, ct.decl.name.text);
+        try w.walk(tables.Constant, ct);
+        g.own[g.constVertex(@intCast(k))] = final(&h);
+        edges[g.constVertex(@intCast(k))] = list.items;
+    }
+    g.edges = edges;
+
+    try merkle(arena, g);
+    return g;
+}
+
+/// Each vertex's fingerprint: its own hash, the sorted own hashes of its strongly
+/// connected component, and the fingerprints of the components it reaches (Tarjan,
+/// iterative; components come out sinks first).
+fn merkle(arena: Allocator, g: *Graph) !void {
+    const n: u32 = @intCast(g.own.len);
+    const index = try arena.alloc(u32, n);
+    const low = try arena.alloc(u32, n);
+    const on_stack = try arena.alloc(bool, n);
+    @memset(index, std.math.maxInt(u32));
+    @memset(on_stack, false);
+    var stack: std.ArrayList(u32) = .empty;
+    const Frame = struct { v: u32, next: u32 };
+    var calls: std.ArrayList(Frame) = .empty;
+    var counter: u32 = 0;
+    var members: std.ArrayList(Fp) = .empty;
+    var outside: std.ArrayList(Fp) = .empty;
+    const comp = try arena.alloc(u32, n);
+    @memset(comp, std.math.maxInt(u32));
+    var comp_count: u32 = 0;
+
+    for (0..n) |root| {
+        if (index[root] != std.math.maxInt(u32)) continue;
+        try calls.append(arena, .{ .v = @intCast(root), .next = 0 });
+        index[root] = counter;
+        low[root] = counter;
+        counter += 1;
+        try stack.append(arena, @intCast(root));
+        on_stack[root] = true;
+        while (calls.items.len > 0) {
+            const top = &calls.items[calls.items.len - 1];
+            const v = top.v;
+            if (top.next < g.edges[v].len) {
+                const u = g.edges[v][top.next];
+                top.next += 1;
+                if (index[u] == std.math.maxInt(u32)) {
+                    index[u] = counter;
+                    low[u] = counter;
+                    counter += 1;
+                    try stack.append(arena, u);
+                    on_stack[u] = true;
+                    try calls.append(arena, .{ .v = u, .next = 0 });
+                } else if (on_stack[u]) low[v] = @min(low[v], index[u]);
+                continue;
+            }
+            _ = calls.pop();
+            if (calls.items.len > 0) {
+                const parent = calls.items[calls.items.len - 1].v;
+                low[parent] = @min(low[parent], low[v]);
+            }
+            if (low[v] != index[v]) continue;
+            // `v` roots a component: pop it.
+            const begin = blk: {
+                var k = stack.items.len;
+                while (true) {
+                    k -= 1;
+                    if (stack.items[k] == v) break :blk k;
+                }
+            };
+            const scc = stack.items[begin..];
+            for (scc) |x| {
+                on_stack[x] = false;
+                comp[x] = comp_count;
+            }
+            members.clearRetainingCapacity();
+            outside.clearRetainingCapacity();
+            for (scc) |x| {
+                try members.append(arena, g.own[x]);
+                for (g.edges[x]) |u| if (comp[u] != comp_count) {
+                    // Reached components are finished: their fingerprints are known.
+                    try outside.append(arena, g.fp[u]);
+                };
+            }
+            std.mem.sort(Fp, members.items, {}, lessFp);
+            std.mem.sort(Fp, outside.items, {}, lessFp);
+            var h: Blake3 = .init(.{});
+            h.update(std.mem.asBytes(&scc.len));
+            h.update(std.mem.sliceAsBytes(members.items));
+            var last: ?Fp = null;
+            for (outside.items) |o| {
+                if (last != null and std.mem.eql(u8, &last.?, &o)) continue;
+                h.update(&o);
+                last = o;
+            }
+            const scc_fp = final(&h);
+            for (scc) |x| {
+                if (scc.len == 1) {
+                    g.fp[x] = scc_fp;
+                    break;
+                }
+                var hx: Blake3 = .init(.{});
+                hx.update(&scc_fp);
+                hx.update(&g.own[x]);
+                g.fp[x] = final(&hx);
+            }
+            comp_count += 1;
+            stack.shrinkRetainingCapacity(begin);
+        }
+    }
+}
+
+fn lessFp(_: void, a: Fp, b: Fp) bool {
+    return std.mem.order(u8, &a, &b) == .lt;
+}
+
+// ---------------------------------------------------------------------------------------
+// Visible declarations.
+//
+// What a body can see under a name, as the checker resolves names:
+// - a top-level declaration (type, interface, alias, constant, plain function) of that
+//   name in the body's own module, in a module its file imports (public ones only), or in
+//   `std`'s root module, which every file sees bare (`String`, `List`); one of a test file
+//   only from a test file of its module;
+// - every function attached to a type, or to a built-in type, of that name, in any module:
+//   a method call resolves through the receiver's type, which may come from a module the
+//   file doesn't import (a callee's result);
+// - the module an import of the file binds to that name, by path;
+// - with `import c`, the `c.h` entries of that name.
+// Fields, variants and the functions the compiler calls without a name (`fixed_by`,
+// written, operators) are in the fingerprints of the types that hold them, which every
+// value a body can reach is in the closure of (a parameter's, a callee's result's, a
+// field's, a named type's).
+
+const Entry = struct { vertex: u32, module: u32, public: bool, test_file: bool };
+
+const Index = struct {
+    top: std.StringHashMapUnmanaged(std.ArrayList(Entry)) = .empty,
+    attached: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+};
+
+fn moduleIndex(files: []const FileScope, src: *const diag.Source) u32 {
+    const m = files[0].modules;
+    return m.by_path.get(src.module) orelse 0;
+}
+
+fn buildIndex(arena: Allocator, g: *Graph, files: []const FileScope) !Index {
+    const table = g.table;
+    var x: Index = .{};
+    const put = struct {
+        fn top(a: Allocator, idx: *Index, name: []const u8, e: Entry) !void {
+            const r = try idx.top.getOrPut(a, name);
+            if (!r.found_existing) r.value_ptr.* = .empty;
+            try r.value_ptr.append(a, e);
+        }
+    };
+    for (0..table.decls) |k| {
+        const i: u32 = @intCast(k);
+        const info = table.typeAt(i).*;
+        if (!info.isDecl(i)) continue;
+        const name = info.declared_name orelse lastName(info.name);
+        try put.top(arena, &x, name, .{ .vertex = i, .module = moduleIndex(files, info.src), .public = info.public, .test_file = info.in_test_file });
+    }
+    for (table.allSigs(), 0..) |s, k| {
+        const v = g.sigVertex(@intCast(k));
+        if (s.attachedTo() != null or s.builtin() != null or s.owner_type != null) {
+            const r = try x.attached.getOrPut(arena, s.short);
+            if (!r.found_existing) r.value_ptr.* = .empty;
+            try r.value_ptr.append(arena, v);
+        } else if (s.kind == .declared) {
+            try put.top(arena, &x, s.short, .{ .vertex = v, .module = moduleIndex(files, s.src), .public = s.public, .test_file = s.in_test_file });
+        }
+    }
+    for (table.consts.all(), 0..) |ct, k| {
+        try put.top(arena, &x, ct.decl.name.text, .{ .vertex = g.constVertex(@intCast(k)), .module = moduleIndex(files, ct.src), .public = ct.public, .test_file = ct.in_test_file });
+    }
+    return x;
+}
+
+fn lastName(name: []const u8) []const u8 {
+    const generic_at = std.mem.indexOfScalar(u8, name, '<') orelse name.len;
+    const head = name[0..generic_at];
+    const at = std.mem.lastIndexOf(u8, head, "::") orelse return head;
+    return head[at + 2 ..];
+}
+
+/// The direct vertices determine the same read set in every phase.
+pub const Body = struct {
+    key: store.Key,
+    roots: []const u32,
+    publishable: bool = true,
+    label: ?[]const u8 = null,
+    // A read of an instance depends on its signature and argument types,
+    // not on the declarations mentioned inside the template body.
+    instance_of: ?u32 = null,
+    arguments: []const u32 = &.{},
+    closure: ?std.DynamicBitSetUnmanaged = null,
+
+    pub fn readSet(body: *Body, k: *Keys) !std.DynamicBitSetUnmanaged {
+        if (body.closure) |set| return set;
+        const g = k.graph;
+        var set = try std.DynamicBitSetUnmanaged.initEmpty(g.arena, g.fp.len);
+        try k.pending.appendSlice(g.arena, body.roots);
+        while (k.pending.pop()) |v| {
+            if (set.isSet(v)) continue;
+            set.set(v);
+            try k.pending.appendSlice(g.arena, g.edges[v]);
+        }
+        set.setUnion(k.common);
+        body.closure = set;
+        return set;
+    }
+};
+
+pub const Keys = struct {
+    graph: *Graph,
+    base: store.Key,
+    bodies: std.ArrayList(Body) = .empty,
+    tests: []Body,
+    types: []const Body = &.{},
+    common: std.DynamicBitSetUnmanaged = undefined,
+    pending: std.ArrayList(u32) = .empty,
+    diagnostic_context: ?store.Key = null,
+
+    /// Nearest-name and repair searches can inspect any declaration. A
+    /// diagnostic is therefore a separate, never reusable result, with the
+    /// ordered table and source text (including diagnostic locations) as inputs.
+    pub fn diagnosticKey(k: *Keys, probe: store.Key) store.Key {
+        if (k.diagnostic_context == null) {
+            var b = store.KeyBuilder.init(k.base, "diagnostic context", "1");
+            b.add(std.mem.sliceAsBytes(k.graph.fp));
+            for (k.graph.table.units) |u| {
+                b.add(u.src.name);
+                b.add(u.src.text);
+            }
+            k.diagnostic_context = b.finish();
+        }
+        var b = store.KeyBuilder.init(k.diagnostic_context.?, "diagnostic", "1");
+        b.add(&probe);
+        return b.finish();
+    }
+
+    /// Compiler identity covers the carried library (a replacement library is
+    /// hashed whole). A List<User>, unlike List itself, still needs User.
+    pub fn initCommon(k: *Keys) !void {
+        const g = k.graph;
+        k.common = try std.DynamicBitSetUnmanaged.initEmpty(g.arena, g.fp.len);
+        for (g.table.allTypes(), 0..) |t, i| {
+            if (t.decl(@intCast(i)) != i) continue;
+            if (t.src.in_std or t.identity_header != null or t.pointer or t.func != null or t.array != null or (t.param and t.line == 0)) k.common.set(i);
+        }
+        for (g.table.allSigs(), 0..) |s, i| if (s.src.in_std) {
+            k.common.set(g.sigVertex(@intCast(i)));
+        };
+        for (g.table.consts.all(), 0..) |c, i| if (c.src.in_std) {
+            k.common.set(g.constVertex(@intCast(i)));
+        };
+    }
+
+    /// Lowering runs after the checker frees its type store. Keep a fingerprint
+    /// and its nominal dependencies, not a pointer back into that store.
+    pub fn freeze(k: *Keys) !void {
+        const g = k.graph;
+        const frozen = try g.arena.alloc(Body, g.table.types().len);
+        for (frozen, 0..) |*out, i| {
+            var b = store.KeyBuilder.init(k.base, "type", "1");
+            var roots: std.ArrayList(u32) = .empty;
+            try k.argument(&b, .ofNamed(@intCast(i)), &roots);
+            out.* = .{ .key = b.finish(), .roots = roots.items };
+        }
+        k.types = frozen;
+        g.table = undefined;
+    }
+
+    /// The test image appends the tests to the checked module's functions.
+    pub fn body(k: *const Keys, i: usize) *Body {
+        return if (i < k.bodies.items.len) &k.bodies.items[i] else &k.tests[i - k.bodies.items.len];
+    }
+
+    pub fn instance(k: *Keys, generic: u32, args: []const Type) !void {
+        const template = k.bodies.items[generic];
+        var b = store.KeyBuilder.init(template.key, "instance", "1");
+        var roots: std.ArrayList(u32) = .empty;
+        try roots.appendSlice(k.graph.arena, template.roots);
+        for (args) |arg| try k.argument(&b, arg, &roots);
+        try k.bodies.append(k.graph.arena, .{ .key = b.finish(), .roots = roots.items, .publishable = template.publishable, .instance_of = generic, .arguments = roots.items[template.roots.len..] });
+    }
+
+    /// A type interned by a body may not exist in pass 1. Hash its construction,
+    /// including the fingerprints (not just identities) of every nominal leaf.
+    pub fn argument(k: *const Keys, b: *store.KeyBuilder, t: Type, roots: *std.ArrayList(u32)) Allocator.Error!void {
+        if (t.isOptional()) {
+            b.add("?");
+            return k.argument(b, t.item(), roots);
+        }
+        if (t.isUnion()) {
+            b.add("!");
+            try k.argument(b, t.unionValue(), roots);
+            return k.argument(b, t.unionError(), roots);
+        }
+        const i = t.namedIndex() orelse {
+            b.add(std.mem.asBytes(&@backingInt(t)));
+            return;
+        };
+        const g = k.graph;
+        if (k.types.len != 0) {
+            b.add(&k.types[i].key);
+            return roots.appendSlice(g.arena, k.types[i].roots);
+        }
+        const info = g.table.typeAt(i).*;
+        // An `export fn` record is interned on demand from the Kova function
+        // type. Its first use may or may not have been in a declaration.
+        if (info.c_record) |record| if (record.export_fn) |callback| {
+            b.add("export fn");
+            return k.argument(b, callback.func, roots);
+        };
+        const d = info.decl(i);
+        if (info.identity_header) |ih| {
+            b.add("C");
+            b.add(ih.package);
+            b.add(ih.name);
+            b.add(&try headerHash(g, ih.table));
+            if (d < g.n_types) try roots.append(g.arena, d);
+        } else if (d < g.n_types and info.array == null and info.func == null and !info.pointer) {
+            b.add(&g.fp[d]);
+            try roots.append(g.arena, d);
+        } else if (info.array) |n| {
+            b.add("array");
+            b.add(std.mem.asBytes(&n));
+        } else if (info.func) |f| {
+            b.add("function");
+            b.add(std.mem.sliceAsBytes(f.modes));
+            b.add(&.{@intFromBool(f.ret)});
+        } else if (info.pointer) b.add("pointer") else b.add(info.name);
+        b.add(std.mem.asBytes(&info.args.len));
+        for (info.args) |arg| try k.argument(b, arg, roots);
+    }
+};
+
+/// C types can name other records, including through function pointers. Hash the
+/// resolved header once, not its file names or the order bodies first use it.
+fn headerHash(g: *Graph, ct: *const c_header.Table) !Fp {
+    const slot = try g.headers.getOrPut(g.arena, ct);
+    if (!slot.found_existing) {
+        var h: Blake3 = .init(.{});
+        var edges: std.ArrayList(u32) = .empty;
+        var w: Walker = .{ .g = g, .h = &h, .edges = &edges };
+        inline for (.{ ct.functions, ct.typedefs, ct.records, ct.enums, ct.constants, ct.macros, ct.globals }) |map| {
+            w.int(map.count());
+            for (map.keys(), map.values()) |name, value| {
+                try w.walk([]const u8, name);
+                try w.walk(@TypeOf(value), value);
+            }
+        }
+        try w.walk(@TypeOf(ct.symbols), ct.symbols);
+        slot.value_ptr.* = final(&h);
+    }
+    return slot.value_ptr.*;
+}
+
+const Resolution = struct { digest: Fp, first: usize, end: usize, last: ?u32 = null };
+
+pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key) !Keys {
+    const g = try fingerprints(arena, table);
+    const index = try buildIndex(arena, g, files);
+    var common = store.KeyBuilder.init(compiler, "body", "1");
+    common.add(target.name());
+    // Carried std is included in the compiler identity. An override must also
+    // cover compiler-selected names (for example the expansion of `expect`).
+    if (std_key) |digest| common.add(&digest);
+    // The checker interns C records lazily, before or after pass 1. A record
+    // can cross a package boundary in a signature. Key every loaded header,
+    // independent of when its records were first requested or file order.
+    for (files) |file| if (file.c) |header| {
+        if (header.table) |*ct| _ = try headerHash(g, ct);
+    };
+    var headers: std.ArrayList(Fp) = .empty;
+    var it = g.headers.valueIterator();
+    while (it.next()) |hash| try headers.append(arena, hash.*);
+    std.mem.sort(Fp, headers.items, {}, lessFp);
+    common.add(std.mem.sliceAsBytes(headers.items));
+    var keys: Keys = .{ .graph = g, .base = common.finish(), .tests = try arena.alloc(Body, table.test_io.len) };
+    try keys.bodies.resize(arena, g.n_sigs);
+    var visible = try std.DynamicBitSetUnmanaged.initEmpty(arena, if (files.len == 0) 0 else files[0].modules.paths.len);
+    var scope: std.StringHashMapUnmanaged(Resolution) = .empty;
+    var vertices: std.ArrayList(u32) = .empty;
+    var fps: std.ArrayList(Fp) = .empty;
+    var direct: std.ArrayList(u32) = .empty;
+    var inputs: std.ArrayList(Fp) = .empty;
+    // c_names.ioExport checks every C call against these header entries,
+    // even when the call names an unrelated C function.
+    var io_exports: std.ArrayList(u32) = .empty;
+    for (table.exports) |x| if (x.info.io and x.info.header) {
+        try io_exports.append(arena, g.sigVertex(x.sig));
+    };
+    var next_fn: u32 = 0;
+    var next_test: u32 = 0;
+    for (units, files) |unit, *file| {
+        const src = unit.src;
+        var prefix = common;
+        prefix.add(if (src.in_std) "std" else "package");
+        if (src.package) |p| {
+            prefix.add(p.name);
+            prefix.add(p.version);
+        }
+        prefix.add(src.module);
+        prefix.add(src.name);
+        prefix.add(&.{ @intFromBool(src.own_lines), @intFromBool(src.root) });
+        if (file.c) |header| if (header.table) |*ct| {
+            prefix.add(header.prefix);
+            prefix.add(&try headerHash(g, ct));
+        };
+        visible.unsetAll();
+        visible.set(tables.Modules.root);
+        visible.set(tables.Modules.ptr);
+        const own_module = moduleIndex(files, src);
+        visible.set(own_module);
+        for (file.imports, 0..) |imp, m| if (imp != null) {
+            visible.set(m);
+        };
+        // Missing-import recovery still checks and specializes the call.
+        // Include the module the written qualifier can name without a binder,
+        // even when a different import shadows it but lacks the member.
+        for (file.qualified) |q| if (file.modules.find(q.module)) |m| {
+            visible.set(m);
+        };
+        // A typed-local insertion can need a name absent from the body. Any
+        // import can occupy that name and prevent the insertion. Hash the
+        // resolved bindings once per file, independent of module order.
+        fps.clearRetainingCapacity();
+        for (file.binds, 0..) |binder, m| if (binder) |name| {
+            var h: Blake3 = .init(.{});
+            h.update(name);
+            h.update(&.{0});
+            h.update(file.modules.paths[m]);
+            try fps.append(arena, final(&h));
+        };
+        std.mem.sort(Fp, fps.items, {}, lessFp);
+        prefix.add(std.mem.sliceAsBytes(fps.items));
+        scope.clearRetainingCapacity();
+        vertices.clearRetainingCapacity();
+        for (unit.file.decls) |decl| {
+            var start: u32 = undefined;
+            var end: u32 = undefined;
+            var result: *Body = undefined;
+            direct.clearRetainingCapacity();
+            switch (decl) {
+                .func => |f| {
+                    result = &keys.bodies.items[next_fn];
+                    try direct.append(arena, g.sigVertex(next_fn));
+                    next_fn += 1;
+                    start = if (f.marks.len > 0) @min(f.start, f.marks[0].start) else f.start;
+                    end = f.end;
+                },
+                .@"test" => |t| {
+                    result = &keys.tests[next_test];
+                    if (table.test_io[next_test]) |io| if (io.namedIndex()) |i| {
+                        try direct.append(arena, i);
+                    };
+                    next_test += 1;
+                    start = if (t.marks.len > 0) @min(t.start, t.marks[0].start) else t.start;
+                    end = t.end;
+                },
+                else => continue,
+            }
+            if (file.c != null) try direct.appendSlice(arena, io_exports.items);
+            var b = prefix;
+            const loc = src.lineCol(start);
+            b.add(std.mem.asBytes(&loc.line));
+            b.add(std.mem.asBytes(&loc.col));
+            b.add(src.text[start..@min(src.text.len, end + 1)]);
+            for (direct.items) |v| b.add(&g.fp[v]);
+            // The raw bytes already give the names and their order. Append one
+            // fixed-size digest per distinct name, including an absent name.
+            inputs.clearRetainingCapacity();
+            const spans = unit.file.identifiers;
+            var lo: usize = 0;
+            var hi = spans.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (spans[mid][0] < start) lo = mid + 1 else hi = mid;
+            }
+            for (spans[lo..]) |span| {
+                if (span[0] > end) break;
+                const word = src.text[span[0]..span[1]];
+                const memo = try scope.getOrPut(arena, word);
+                if (!memo.found_existing) {
+                    fps.clearRetainingCapacity();
+                    const first = vertices.items.len;
+                    if (index.top.get(word)) |list| for (list.items) |e| {
+                        if (!visible.isSet(e.module)) continue;
+                        if (e.module != own_module and !e.public and !(e.module == tables.Modules.root and src.in_std)) continue;
+                        if (e.test_file and e.module != own_module) continue;
+                        try vertices.append(arena, e.vertex);
+                    };
+                    if (index.attached.get(word)) |list| try vertices.appendSlice(arena, list.items);
+                    for (vertices.items[first..]) |v| try fps.append(arena, g.fp[v]);
+                    const digest: Fp = switch (fps.items.len) {
+                        0 => @splat(0),
+                        1 => fps.items[0],
+                        else => blk: {
+                            std.mem.sort(Fp, fps.items, {}, lessFp);
+                            var h: Blake3 = .init(.{});
+                            h.update(std.mem.sliceAsBytes(fps.items));
+                            break :blk final(&h);
+                        },
+                    };
+                    memo.value_ptr.* = .{ .digest = digest, .first = first, .end = vertices.items.len };
+                }
+                const r = memo.value_ptr;
+                const ordinal = next_fn + next_test;
+                if (r.last == ordinal) continue;
+                r.last = ordinal;
+                try inputs.append(arena, r.digest);
+                try direct.appendSlice(arena, vertices.items[r.first..r.end]);
+            }
+            b.add(std.mem.sliceAsBytes(inputs.items));
+            result.* = .{ .key = b.finish(), .roots = try arena.dupe(u32, direct.items) };
+        }
+    }
+    // Derived and dispatch entries are generated from their resolved signatures.
+    for (table.allSigs()[next_fn..], next_fn..) |sig, i| {
+        const v = g.sigVertex(@intCast(i));
+        var b = store.KeyBuilder.init(keys.base, "generated", "1");
+        b.add(&g.fp[v]);
+        b.add(std.mem.asBytes(&sig.line));
+        keys.bodies.items[i] = .{ .key = b.finish(), .roots = try arena.dupe(u32, &.{v}) };
+    }
+    return keys;
+}

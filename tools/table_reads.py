@@ -12,7 +12,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-READS = r'src/(?:checker\.zig|checker/.*\.zig|core/.*\.zig|facts\.zig|value_types\.zig)$'
+READS = r'src/(?:checker\.zig|checker/.*\.zig|core/.*\.zig|c_exports\.zig|facts\.zig|value_types\.zig)$'
 
 # field -> indexed read, whole-table read, count. The type store also passes
 # slices to helpers, which read them through infoAt / declAt below.

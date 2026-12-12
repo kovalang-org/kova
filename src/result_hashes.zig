@@ -1,0 +1,529 @@
+//! `KOVA_INTERNAL_RESULT_HASHES=FILE`: sorted, tab-separated results beside their keys.
+//! `check MODULE FILE NAME KEY HASH DIAGS REWRITES`: diagnostics, with places and fixes,
+//! and pending rewrites. `frag FORM SYMBOL KEY HASH CODE DATA FIXUPS PC`: code, data
+//! (locations included), symbols and fixups by name, and PC-table rows. Results are
+//! BLAKE3 truncated to 64 bits. `cpu NS FUNCTIONS` times pass-1 fingerprints and keys.
+//! `global WARNING` records diagnostics recomputed across bodies, never replayed.
+//! `contain READS OUTSIDE` reports the optional declaration-read audit.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const diag = @import("diag.zig");
+const ast = @import("ast.zig");
+const fp = @import("checker/fingerprints.zig");
+const tables = @import("checker/tables.zig");
+const store = @import("store.zig");
+const image = @import("native/image.zig");
+const plan = @import("core/plan.zig");
+const C = @import("checked.zig");
+
+pub const env_name = "KOVA_INTERNAL_RESULT_HASHES";
+/// Set too: a build stops once its fragments are hashed, linking and running nothing.
+pub const only_env = "KOVA_INTERNAL_RESULT_HASHES_ONLY";
+
+// The same serial scope as C.Reads.current, including on a fresh stack.
+pub var active: ?*State = null;
+
+const Blake3 = std.crypto.hash.Blake3;
+
+pub const State = struct {
+    a: Allocator,
+    contain: bool = false,
+    dumping: bool = false,
+    only: bool = false,
+    reads: u64 = 0,
+    outside: u64 = 0,
+    std_key: ?store.Key = null,
+    keys: ?fp.Keys = null,
+    recipes: image.NameMap(fp.Body) = .empty,
+    operators: image.NameMap(std.ArrayList(store.Key)) = .empty,
+    files: std.StringHashMapUnmanaged([]const Span) = .empty,
+    by_label: std.StringHashMapUnmanaged(store.Key) = .empty,
+    /// Formatting precedes checking. Keep its input distinct from the clean
+    /// probe for the same body after formatting.
+    unformatted: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Pending rewrites by body label.
+    rewrites: std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
+    lines: std.ArrayList([]const u8) = .empty,
+
+    pub fn startPackage(s: *State) void {
+        s.keys = null;
+        s.by_label.clearRetainingCapacity();
+        s.files.clearRetainingCapacity();
+        s.unformatted.clearRetainingCapacity();
+        s.rewrites.clearRetainingCapacity();
+        s.operators.clearRetainingCapacity();
+    }
+
+    pub fn begin(s: *State, arena: Allocator, table: *const tables.Table, units: []const @import("checker.zig").Unit, files: []const tables.FileScope, target: @import("target.zig").Target) !void {
+        const now = @import("host/clock.zig").processCpuNs;
+        const start = now();
+        s.keys = try fp.build(arena, table, units, files, target, s.std_key);
+        const keys = &s.keys.?;
+        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
+        if (s.contain) try keys.initCommon();
+        if (!s.dumping) return;
+        // A diagnostic retry uses all of std; a typed-local retry uses rewritten
+        // text. Check hits are probed against the first input, fragments against
+        // the module actually emitted. Locate diagnostics on the final source.
+        const first = s.by_label.count() == 0;
+        s.files.clearRetainingCapacity();
+        var i: usize = 0;
+        var j: usize = 0;
+        for (units) |unit| {
+            const ss = try spans(s.a, unit.src, unit.file);
+            try s.files.put(s.a, unit.src.name, ss);
+
+            for (ss) |span| {
+                const body = if (span.test_body) b: {
+                    defer j += 1;
+                    break :b &keys.tests[j];
+                } else b: {
+                    defer i += 1;
+                    break :b keys.body(i);
+                };
+                const l = try label(s.a, unit.src, span.name);
+                body.label = l;
+                if (!first) continue;
+                const slot = try s.by_label.getOrPut(s.a, l);
+                if (slot.found_existing) {
+                    var k = store.KeyBuilder.init(slot.value_ptr.*, "overload", "1");
+                    k.add(&body.key);
+                    slot.value_ptr.* = k.finish();
+                } else slot.value_ptr.* = body.key;
+            }
+        }
+    }
+    pub fn operator(s: *State, name: image.Name, callee: u32) !void {
+        const slot = try s.operators.getOrPut(s.a, name);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(s.a, s.keys.?.body(callee).key);
+    }
+    pub fn write(s: *State, io: Io, path: []const u8) !void {
+        if (s.contain) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "contain\t{d}\t{d}", .{ s.reads, s.outside }));
+        std.mem.sort([]const u8, s.lines.items, {}, less);
+        var out: Io.Writer.Allocating = .init(s.a);
+        for (s.lines.items) |l| try out.writer.print("{s}\n", .{l});
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
+    }
+};
+
+pub const Subject = union(enum) {
+    function: usize,
+    test_body: usize,
+    recipe: *fp.Body,
+
+    fn get(id: Subject, keys: *const fp.Keys) *fp.Body {
+        return switch (id) {
+            .function => |i| keys.body(i),
+            .test_body => |i| &keys.tests[i],
+            .recipe => |b| b,
+        };
+    }
+};
+
+/// Checking a deferred template can interrupt specialization. Stack the scopes
+/// and keep indices, not pointers into the growing list of instances.
+pub fn watch(id: Subject, phase: []const u8) !?*Scope {
+    const s = active orelse return null;
+    if (!s.contain) return null;
+    const k = &s.keys.?;
+    const g = k.graph;
+    const scope = try g.arena.create(Scope);
+    scope.* = .{
+        .s = s,
+        .id = id,
+        .phase = phase,
+        .previous = C.Reads.current,
+        .hook = .{
+            .set = try id.get(k).readSet(k),
+            .n_types = g.n_types,
+            .n_sigs = g.n_sigs,
+            .fallback = Scope.fallback,
+        },
+    };
+    C.Reads.current = &scope.hook;
+    return scope;
+}
+
+pub const Scope = struct {
+    hook: C.Reads,
+    previous: ?*C.Reads,
+    s: *State,
+    id: Subject,
+    phase: []const u8,
+    diagnostic_only: u64 = 0,
+    diagnosed_body: bool = false,
+    missed: u64 = 0,
+    first_kind: C.Reads.Kind = undefined,
+    first_index: ?usize = null,
+
+    /// Test both possible results against their own inputs. A clean check
+    /// may not rely on the diagnostic context, even on the error-only retry.
+    /// Keep the original probe in by_label: the differential must still catch
+    /// a clean hit on one side that would hide an error on the other.
+    pub fn diagnosed(w: *Scope) !void {
+        const s = w.s;
+        const k = &s.keys.?;
+        const body = w.id.get(k);
+        const key = k.diagnosticKey(body.key);
+        body.publishable = false;
+        w.diagnosed_body = true;
+        if (s.dumping) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "diagnostic\t{x}\t{x}\t{d}", .{ &body.key, &key, w.diagnostic_only }));
+    }
+
+    pub fn end(w: *Scope) void {
+        C.Reads.current = w.previous;
+        w.s.reads += w.hook.count;
+        // Only the diagnostic result includes the whole pass-1 table.
+        if (!w.diagnosed_body) w.missed += w.diagnostic_only;
+        if (w.missed == 0) return;
+        const s = w.s;
+        const body = w.id.get(&s.keys.?);
+        if (s.outside < 100) std.debug.print("outside {s} {s} {t}: {t} {?d} ({d} reads)\n", .{ w.phase, body.label orelse "generated", w.id, w.first_kind, w.first_index, w.missed });
+        s.outside += w.missed;
+        body.publishable = false;
+        if (body.label) |l| _ = s.by_label.remove(l);
+    }
+
+    fn fallback(hook: *C.Reads, kind: C.Reads.Kind, index: usize) void {
+        const w: *Scope = @fieldParentPtr("hook", hook);
+        // The audit itself inspects the type construction through the same accessors.
+        C.Reads.current = null;
+        defer C.Reads.current = hook;
+        if (index != C.Reads.scan and w.constructed(kind, index)) return;
+        if (w.missed + w.diagnostic_only == 0) {
+            w.first_kind = kind;
+            w.first_index = if (index == C.Reads.scan) null else index;
+        }
+        // Test the other key too. Scans of signatures, types and constants
+        // can supply suggestions. No diagnostic key covers other bodies.
+        switch (kind) {
+            .info, .sig, .constant => w.diagnostic_only += 1,
+            .function, .decl => w.missed += 1,
+        }
+    }
+
+    fn constructed(w: *const Scope, kind: C.Reads.Kind, i: usize) bool {
+        const k = &w.s.keys.?;
+        const g = k.graph;
+        return switch (kind) {
+            .constant, .sig => false,
+            .function => blk: {
+                if (i < g.n_sigs) return false;
+                if (w.id == .function and w.id.function == i) return true;
+                const b = k.body(i);
+                const generic = b.instance_of orelse return false;
+                break :blk w.hook.set.isSet(g.n_types + generic) and w.contains(b.arguments);
+            },
+            .decl => w.contains(k.types[i].roots),
+            .info => w.info(i),
+        };
+    }
+
+    fn contains(w: *const Scope, roots: []const u32) bool {
+        for (roots) |v| if (!w.hook.set.isSet(v)) return false;
+        return true;
+    }
+
+    fn info(w: *const Scope, i: usize) bool {
+        const g = w.s.keys.?.graph;
+        if (i < g.n_types and w.hook.set.isSet(i)) return true;
+        const infos = g.table.types();
+        if (i >= infos.len) return true; // private additions of this type job
+        const t = tables.infoAt(infos, i).*;
+        if (t.c_record) |record| if (record.export_fn) |callback| return w.argument(callback.func);
+        const d = t.decl(@intCast(i));
+        if (d == i) return i >= g.n_types and (t.pointer or t.array != null or t.func != null or (t.param and t.line == 0) or t.identity_header != null);
+        if (!w.info(d)) return false;
+        for (t.args) |arg| if (!w.argument(arg)) return false;
+        return true;
+    }
+
+    fn argument(w: *const Scope, t: C.Type) bool {
+        if (t.isOptional()) return w.argument(t.item());
+        if (t.isUnion()) return w.argument(t.unionValue()) and w.argument(t.unionError());
+        return if (t.namedIndex()) |i| w.info(i) else true;
+    }
+};
+
+fn less(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+fn digest(h: *Blake3) [8]u8 {
+    var full: [32]u8 = undefined;
+    h.final(&full);
+    return full[0..8].*;
+}
+
+fn label(a: Allocator, src: *const diag.Source, name: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}\t{s}\t{s}", .{ if (src.module.len == 0) "-" else src.module, src.name, name });
+}
+
+/// A source-level function label for the result dump.
+pub fn funcName(a: Allocator, f: ast.Fn) ![]const u8 {
+    return if (f.owner) |o| try std.fmt.allocPrint(a, "{s}.{s}", .{ o.text, f.name.text }) else f.name.text;
+}
+
+const Span = struct { name: []const u8, first: u32, last: u32, start: u32, end: u32, test_body: bool = false };
+
+fn spans(a: Allocator, src: *const diag.Source, file: ast.File) ![]Span {
+    var out: std.ArrayList(Span) = .empty;
+    for (file.decls) |d| switch (d) {
+        .func => |f| {
+            const start = if (f.marks.len > 0) @min(f.start, f.marks[0].start) else f.start;
+            try out.append(a, .{ .name = try funcName(a, f), .first = src.lineCol(start).line, .last = src.lineCol(f.end).line, .start = start, .end = f.end });
+        },
+        .@"test" => |t| {
+            const start = if (t.marks.len > 0) @min(t.start, t.marks[0].start) else t.start;
+            try out.append(a, .{ .test_body = true, .name = t.name, .first = src.lineCol(start).line, .last = src.lineCol(t.end).line, .start = start, .end = t.end });
+        },
+        else => {},
+    };
+    return out.items;
+}
+
+fn bodyAt(ss: []const Span, offset: u32) ?Span {
+    for (ss) |x| if (offset >= x.start and offset <= x.end) return x;
+    return null;
+}
+
+fn addRewrite(s: *State, l: []const u8, text: []const u8) !void {
+    const slot = try s.rewrites.getOrPut(s.a, l);
+    if (!slot.found_existing) slot.value_ptr.* = .empty;
+    try slot.value_ptr.append(s.a, text);
+}
+
+/// Typed-local insertions a development build has pending in `src`.
+pub fn noteTyped(src: *const diag.Source, pieces: []const diag.Piece) !void {
+    const s = active orelse return;
+    const ss = s.files.get(src.name) orelse return;
+    for (pieces) |p| {
+        const at = bodyAt(ss, p.start);
+        const l = try label(s.a, src, if (at) |b| b.name else "#decls");
+        const rel = if (at) |b| p.start - b.start else p.start;
+        try addRewrite(s, l, try std.fmt.allocPrint(s.a, "typed {d} {d} {s}", .{ rel, p.end - p.start, p.text }));
+    }
+}
+
+/// A file the formatter rewrites: each body whose text it changes.
+pub fn noteFormatted(old: *const diag.Source, old_file: ast.File, new: *const diag.Source, new_file: ast.File) !void {
+    const s = active orelse return;
+    if (!s.dumping) return;
+    const before = try spans(s.a, old, old_file);
+    const after = try spans(s.a, new, new_file);
+    for (after) |b| {
+        const input = for (before) |x| {
+            if (std.mem.eql(u8, x.name, b.name)) break old.text[x.start..x.end];
+        } else "";
+        const output = new.text[b.start..b.end];
+        if (std.mem.eql(u8, input, output)) continue;
+        const l = try label(s.a, new, b.name);
+        try s.unformatted.put(s.a, l, input);
+        try addRewrite(s, l, try std.fmt.allocPrint(s.a, "format {s}", .{output}));
+    }
+    try addRewrite(s, try label(s.a, new, "#decls"), "format file");
+}
+
+/// The diagnostics of a check, each to the body it is in.
+pub fn noteChecked(diags: []const diag.Diagnostic, files: []const *const diag.Source) !void {
+    const s = active orelse return;
+
+    if (!s.dumping) return;
+    var hashes: std.StringArrayHashMapUnmanaged(struct { h: Blake3, n: u32 = 0 }) = .empty;
+    const all = try s.a.alloc([]const Span, files.len);
+    for (files, all) |src, *ss| {
+        ss.* = s.files.get(src.name) orelse &.{};
+        for (ss.*) |b| try hashes.put(s.a, try label(s.a, src, b.name), .{ .h = .init(.{}) });
+        try hashes.put(s.a, try label(s.a, src, "#decls"), .{ .h = .init(.{}) });
+    }
+    for (diags) |d| {
+        if (d.warning and @import("driver/diagnose.zig").unusedAcrossTests(d.name)) {
+            try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "global\t{s}", .{d.name}));
+            continue;
+        }
+        const k = for (files, 0..) |src, k| {
+            if (std.mem.eql(u8, src.name, d.file)) break k;
+        } else null;
+        const l = if (k) |i| l: {
+            const b = for (all[i]) |x| {
+                if (d.line >= x.first and d.line <= x.last) break x.name;
+            } else "#decls";
+            break :l try label(s.a, files[i], b);
+        } else try std.fmt.allocPrint(s.a, "?\t{s}\t#unattributed", .{d.file});
+        const slot = try hashes.getOrPut(s.a, l);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .h = .init(.{}) };
+        const e = slot.value_ptr;
+        e.n += 1;
+        var text: Io.Writer.Allocating = .init(s.a);
+        const w = &text.writer;
+        try w.print("{s}|{}|{d}:{d}|{s}|{s}|{s}|{s}|{s}", .{ d.name, d.warning, d.line, d.col, d.message, d.fix orelse "", d.detail orelse "", d.unreached orelse "", d.line_text });
+        for (d.edit) |p| try w.print("|{d}-{d}:{s}:{s}", .{ p.start, p.end, p.file orelse "", p.text });
+        e.h.update(text.written());
+        e.h.update(&.{0});
+    }
+    var it = hashes.iterator();
+    while (it.next()) |e| {
+        const pending = s.rewrites.get(e.key_ptr.*);
+        if (pending) |list| for (list.items) |r| {
+            e.value_ptr.h.update("rewrite|");
+            e.value_ptr.h.update(r);
+            e.value_ptr.h.update(&.{0});
+        };
+        var key = s.by_label.get(e.key_ptr.*) orelse continue;
+        if (s.unformatted.get(e.key_ptr.*)) |input| {
+            var probe = store.KeyBuilder.init(key, "before formatting", "1");
+            probe.add(input);
+            key = probe.finish();
+        }
+        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "check\t{s}\t{x}\t{x}\t{d}\t{d}", .{ e.key_ptr.*, &key, &digest(&e.value_ptr.h), e.value_ptr.n, if (pending) |list| list.items.len else 0 }));
+    }
+}
+
+pub fn prepareRecipes(p: *const plan.Plan) !void {
+    const s = active orelse return;
+    const keys = &s.keys.?;
+    const recipes = &s.recipes;
+    recipes.clearRetainingCapacity();
+    for (p.key_recipes.items) |r| try recipes.put(s.a, r.name, try recipeKey(keys, &.{r.ty}));
+    for (p.clone_recipes.items) |r| if (r.body) |body| try recipes.put(s.a, r.name, try recipeKey(keys, &.{body.stored.source}));
+    for (p.display_entries.items) |r| try recipes.put(s.a, r.name, try recipeKey(keys, &.{r.key.ty.source}));
+    for (p.cleanup.steps.items) |step| {
+        const args: []const C.Type = switch (step.body) {
+            .drop, .boxed => |id| &.{p.cleanup.jobs.items[id].ty.source},
+            .release, .leave_std => &.{},
+        };
+        try recipes.put(s.a, step.name, try recipeKey(keys, args));
+    }
+    for (p.visits.items) |visit| {
+        const parent = switch (visit.operation) {
+            .display => p.display_entries.items[visit.id].name,
+            .equal, .hash => p.key_recipes.items[visit.id].name,
+            .clone => p.clone_recipes.items[visit.id].name,
+        };
+        try recipes.put(s.a, visit.name, recipes.get(parent).?);
+    }
+    var witnesses = p.witness_index.iterator();
+    while (witnesses.next()) |row| {
+        const r = p.witness_tables.items[@backingInt(row.value_ptr.*)];
+        const table = p.module.tables[row.key_ptr.*];
+        const key = try recipeKey(keys, &.{ .ofNamed(table.iface), table.impl });
+        // The table, unlike its method adapters, depends on which display
+        // slots the whole image requests. Never hash image-local indices.
+        var slots = store.KeyBuilder.init(key.key, "witness slots", "1");
+        for (r.display) |entry| slots.add(if (entry) |i| p.display_entries.items[i].name.spelling else "");
+        try recipes.put(s.a, r.name, .{ .key = slots.finish(), .roots = key.roots });
+        for (r.methods) |method| if (method) |m| try recipes.put(s.a, m.name, key);
+    }
+}
+
+/// Populating a witness display slot plans a recipe for the implementing
+/// type, not for the body that happened to request interface formatting.
+pub fn watchDisplay(impl: C.Type) !?*Scope {
+    const s = active orelse return null;
+    if (!s.contain) return null;
+    const body = try s.a.create(fp.Body);
+    body.* = try recipeKey(&s.keys.?, &.{impl});
+    return watch(.{ .recipe = body }, "display");
+}
+
+pub fn watchRecipe(name: image.Name) !?*Scope {
+    const s = active orelse return null;
+    return watch(.{ .recipe = s.recipes.getPtr(name).? }, "recipe");
+}
+
+/// The fragments of an image of form `form`.
+pub fn noteFragments(form: []const u8, p: *const plan.Plan, fragments: []const image.Fragment) !void {
+    const s = active orelse return;
+    const keys = &s.keys.?;
+    if (!s.dumping) return;
+    var names: image.NameMap(u32) = .empty;
+    for (p.entries.items) |e| try names.put(s.a, e.name, e.function);
+    for (p.exports.items) |e| try names.put(s.a, e.name, e.function);
+    for (p.callbacks.items) |cb| switch (cb.target) {
+        .kova => |target| try names.put(s.a, cb.name, target.function),
+        .forward => {}, // C to C, no Kova body.
+    };
+    for (p.closures.items) |c| switch (c.binding) {
+        inline .lexical, .named => |x| try names.put(s.a, c.name, x.function),
+        .dynamic => {},
+    };
+    for (p.passes.items) |x| try names.put(s.a, x.name, x.function);
+    for (p.tasks.items) |t| for (t.names) |n| try names.put(s.a, n, t.parent);
+    for (fragments) |f| {
+        const own = for (f.symbols) |sym| switch (sym.linkage) {
+            .global, .exported => |d| break d.name,
+            else => {},
+        } else continue;
+        if (std.mem.eql(u8, own.scope, "core constant")) continue;
+        const key = if (names.get(own)) |i| blk: {
+            const body = keys.body(i);
+            if (!body.publishable) continue;
+            break :blk body.key;
+        } else if (s.recipes.get(own)) |recipe| blk: {
+            if (!recipe.publishable) continue;
+            break :blk recipe.key;
+        } else continue;
+        var k = store.KeyBuilder.init(key, "fragment", "1");
+        k.add(form);
+        k.add(own.scope);
+        k.add(own.spelling);
+        if (s.operators.get(own)) |ops| for (ops.items) |op| k.add(&op);
+        const l = try std.fmt.allocPrint(s.a, "{s}|{s}\t{x}", .{ own.scope, own.spelling, &k.finish() });
+        var code: Blake3 = .init(.{});
+        var data: Blake3 = .init(.{});
+        var pc: Blake3 = .init(.{});
+        var fix: Blake3 = .init(.{});
+        for (f.sections) |sec| {
+            const h = if (sec.pc_table) &pc else if (sec.permissions == .code) &code else &data;
+            var head: [32]u8 = undefined;
+            h.update(try std.fmt.bufPrint(&head, "{t}|{d}|{d}|{t}|", .{ sec.permissions, sec.alignment.toByteUnits(), sec.zero_fill, sec.storage }));
+            h.update(sec.bytes);
+        }
+        for (f.symbols) |sym| hashSymbol(&fix, sym);
+        for (f.fixups) |x| {
+            var buf: [96]u8 = undefined;
+            fix.update(try std.fmt.bufPrint(&buf, "fixup|{d}|{d}|{d}|{d}|", .{ x.section, x.offset, @backingInt(x.kind), x.addend }));
+            if (x.symbol < f.symbols.len) hashSymbol(&fix, f.symbols[x.symbol]);
+        }
+        const hc = digest(&code);
+        const hd = digest(&data);
+        const hf = digest(&fix);
+        const hp = digest(&pc);
+        var all: Blake3 = .init(.{});
+        all.update(&hc);
+        all.update(&hd);
+        all.update(&hf);
+        all.update(&hp);
+        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "frag\t{s}\t{s}\t{x}\t{x}\t{x}\t{x}\t{x}", .{ form, l, &digest(&all), &hc, &hd, &hf, &hp }));
+    }
+}
+
+fn hashSymbol(h: *Blake3, sym: image.Symbol) void {
+    var buf: [96]u8 = undefined;
+    h.update(std.fmt.bufPrint(&buf, "sym|{t}|{s}|", .{ sym.storage, if (sym.local_code) |c| c.role else "" }) catch unreachable);
+    switch (sym.linkage) {
+        .local => |r| h.update(std.fmt.bufPrint(&buf, "L{d}:{d}:{d}", .{ r.section, r.offset, r.size }) catch unreachable),
+        .global, .exported => |d| {
+            h.update(std.fmt.bufPrint(&buf, "{s}{d}:{d}:{d}|", .{ if (sym.linkage == .global) "G" else "E", d.range.section, d.range.offset, d.range.size }) catch unreachable);
+            h.update(d.name.scope);
+            h.update("|");
+            h.update(d.name.spelling);
+        },
+        .imported => |n| {
+            h.update("I");
+            h.update(n.scope);
+            h.update("|");
+            h.update(n.spelling);
+        },
+    }
+    h.update(&.{0});
+}
+
+fn recipeKey(keys: *const fp.Keys, args: []const C.Type) !fp.Body {
+    var b = store.KeyBuilder.init(keys.base, "recipe", "1");
+    var roots: std.ArrayList(u32) = .empty;
+    for (args) |arg| try keys.argument(&b, arg, &roots);
+    return .{ .key = b.finish(), .roots = roots.items };
+}

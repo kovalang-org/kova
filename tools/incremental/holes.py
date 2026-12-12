@@ -1,0 +1,370 @@
+"""Edit pairs that exercise resolution, inlining, locations, rewrites and instances."""
+
+TOML = 'name = "{0}"\nversion = "0.1.0"\n'
+
+H1_UTIL = 'pub fn rate() u32 {{\n    return {0}\n}}\n'
+H1_MAIN = """import std
+import std::stdout
+import {a}
+import {b}
+
+fn main(io: std::Io) !std::IoError {{
+    try stdout::print("${{old_util::rate()}} ${{util::rate()}}\\n", io)
+}}
+"""
+
+H2_OLD = """pub struct Thing {
+    pub a: u32,
+}
+
+pub fn make_thing() Thing {
+    return Thing{ a: 1 }
+}
+
+pub fn (t: Thing).weight() u32 {
+    return 1
+}
+"""
+H2_FRESH = """pub struct Thing {
+    pub pad: u64,
+    pub a: u32,
+}
+
+pub fn make_thing() Thing {
+    return Thing{ pad: 0, a: 1 }
+}
+
+pub fn (t: Thing).weight() u32 {
+    return 2
+}
+"""
+H2_A = "import {0}\n\nfn keep(t: util::Thing) u32 {{\n    return t.a\n}}\n"
+H2_B = "import {0}\n\nfn make() util::Thing {{\n    return util::make_thing()\n}}\n"
+H2_C = """import std
+import std::stdout
+
+fn main(io: std::Io) !std::IoError {
+    try stdout::print("${make().weight()} ${keep}\\n", io)
+}
+"""
+
+H3 = """import std::json
+import std::serde
+
+pub struct Line implements serde::Serialize {{
+    pub sku: String #key("sku"),
+}}
+
+#key("{0}")
+pub enum Payment implements serde::Serialize {{
+    Card #value("card") {{
+        last4: String #key("last4"),
+    }},
+    Invoice #value("invoice"),
+}}
+
+fn (p: Payment).show() String!serde::SerializeError {{
+    return try json::serialize(p)
+}}
+
+fn main() u8 {{
+    let s: String!serde::SerializeError = Payment.Invoice.show()
+    if s.error != null {{
+        return 1
+    }}
+    return 0
+}}
+"""
+
+H4 = """const FEE: u64 = {0}
+
+struct Money {{
+    cents: u64,
+}}
+
+fn (a: Money) + (b: Money) Money {{
+    return Money{{ cents: a.cents + b.cents + FEE }}
+}}
+
+fn (a: Money).joined(b: Money) u64 {{
+    let s: Money = a + b
+    return s.cents
+}}
+
+fn main() u8 {{
+    if Money{{ cents: 1 }}.joined(Money{{ cents: 2 }}) == 3 {{
+        return 0
+    }}
+    return 1
+}}
+"""
+
+PICK = """fn pick(xs: List<u32>, i: usize) u32 {{
+{0}    return xs[i]
+}}
+
+fn main() u8 {{
+    var xs: List<u32> = List<u32>.new()
+    xs->push(1)
+    return u8.wrap(pick(xs, 0))
+}}
+"""
+
+H6 = """fn size(xs: List<u32>) usize {{
+    let n = xs.len()
+    return n
+}}
+
+fn broken() u32 {{
+    return {0}
+}}
+
+fn main() u8 {{
+    var xs: List<u32> = List<u32>.new()
+    xs->push(1)
+    return u8.wrap(size(xs) + usize.wrap(broken()))
+}}
+"""
+
+OPTIONAL_DEFAULT = """struct Maybe {
+    value: ?u8 = 1,
+}
+
+fn main() u8 {
+    let x: Maybe = Maybe{ .. }
+    return x.value ?? 0
+}
+"""
+
+GENERIC_DEFAULT = """import std
+
+const OFFSET: u8 = 1
+
+struct Scale<T: std::Integer> {
+    value: T = T.MAX - T(OFFSET),
+}
+
+fn main() u8 {
+    let x: Scale<u8> = Scale<u8>{ .. }
+    return x.value
+}
+"""
+
+WITNESS = """interface Shape {
+    fn (s: Self).area() u32
+}
+
+struct Square implements Shape {
+    side: u32,
+}
+
+fn (s: Square).area() u32 {
+    return s.side * s.side
+}
+
+fn show(s: Shape) String {
+    return "${s.area()}"
+}
+
+fn main() u8 {
+    return u8.wrap(show(Square{ side: 2 }).len())
+}
+"""
+
+WARN = """fn value() u8 {{
+    return 2
+}}
+
+fn main() u8 {{
+    return {0}
+}}
+"""
+
+H7_TYPES = "pub struct P {{\n    pub x: u32,{0}\n}}\n"
+H7_MAIN = """import shop::kinds
+
+fn add(xs: mut List<kinds::P>, p: kinds::P) {
+    xs->push(p)
+}
+
+fn count(xs: List<kinds::P>) usize {
+    return xs.len()
+}
+
+fn main() u8 {
+    var xs: List<kinds::P> = List<kinds::P>.new()
+    add(mut xs, kinds::make())
+    return u8.wrap(count(xs))
+}
+"""
+H7_MAKE = "pub fn make() P {{\n    return P{{ x: 1{0} }}\n}}\n"
+
+# Context: a package with a panic site, a closure, a string and a test.
+CTX_A = """{top}import std
+import std::stdout
+
+fn pick(xs: List<u32>, i: usize) u32 {{
+    return xs[i]
+}}
+{mid}
+fn total(xs: List<u32>) u32 {{
+    var t: u32 = 0
+    for x in xs {{
+        t += x
+    }}
+    return t
+}}
+
+fn label(n: u32) String {{
+    return "n=${{n}}"
+}}
+
+fn main(io: std::Io) !std::IoError {{
+    var xs: List<u32> = List<u32>.new()
+    xs->push(3)
+    try stdout::print("${{label(total(xs) + pick(xs, 0) + twice(at(xs, 0)))}}\\n", io)
+}}
+"""
+CTX_B = """fn twice(x: u32) u32 {
+    return x * 2
+}
+
+fn at(xs: List<u32>, i: usize) u32 {
+    return xs[i]
+}
+"""
+CTX_TEST = """import std::testing
+
+test "pick" {
+    var xs: List<u32> = List<u32>.new()
+    xs->push(3)
+    testing::expect(pick(xs, 0) == total(xs))
+    testing::expect(twice(at(xs, 0)) == 6)
+}
+"""
+
+
+def ctx(top="", mid="", b_name="b.kova"):
+    return {
+        "pkg/kova.toml": TOML.format("app"),
+        "pkg/src/app.kova": CTX_A.format(top=top, mid=mid),
+        "pkg/src/" + b_name: CTX_B,
+        "pkg/src/app.test.kova": CTX_TEST,
+    }
+
+
+NUMS = 'name = "nums"\nversion = "0.1.0"\n'
+NUMS_SRC = "pub fn pick(xs: List<u32>, i: usize) u32 {\n    return xs[i]\n}\n"
+APP = """import nums
+
+fn main() u8 {
+    var xs: List<u32> = List<u32>.new()
+    xs->push(1)
+    return u8.wrap(nums::pick(xs, 0))
+}
+"""
+
+
+TREE = """struct Tree {
+    code: u32,
+    children: List<Tree>,
+}
+
+fn show() String {
+    let t: Tree = Tree{ code: 1, children: List<Tree>.new() }
+    return "${t}"
+}
+
+fn main() u8 {
+    return u8.wrap({0}show().len())
+}
+"""
+
+N1_MAIN = """fn names() usize {
+    var xs: List<String> = List<String>.new()
+    xs->push("a")
+    return xs.len()
+}
+
+fn main() u8 {
+    return u8.wrap({0}names())
+}
+"""
+N1_EXTRA = """fn other() usize {
+    var m: Map<u32, List<String>> = Map<u32, List<String>>.new()
+    var ys: List<List<u8>> = List<List<u8>>.new()
+    ys->push(List<u8>.new())
+    return m.len() + ys.len()
+}
+"""
+
+
+def header(code):
+    return {
+        "pkg/kova.toml": TOML.format("app"),
+        "pkg/src/main.kova": "import c\n\nfn main() u8 {\n    return u8(c::CODE)\n}\n",
+        "pkg/c.h": f"enum {{ CODE = {code} }};\n",
+    }
+
+
+def holes():
+    """name: (base files, changed files, forms)."""
+    h1 = lambda a, b: {
+        "pkg/kova.toml": TOML.format("shop"),
+        "pkg/src/old/util/util.kova": H1_UTIL.format(1),
+        "pkg/src/fresh/util/util.kova": H1_UTIL.format(2),
+        "pkg/src/shop.kova": H1_MAIN.format(a=a, b=b),
+    }
+    h2 = lambda a, b: {
+        "pkg/kova.toml": TOML.format("shop"),
+        "pkg/src/old/util/util.kova": H2_OLD,
+        "pkg/src/fresh/util/util.kova": H2_FRESH,
+        "pkg/src/a.kova": H2_A.format(a),
+        "pkg/src/b.kova": H2_B.format(b),
+        "pkg/src/c.kova": H2_C,
+    }
+    inferred = lambda alias: {
+        "pkg/kova.toml": TOML.format("shop"),
+        "pkg/src/old/util/util.kova": H2_OLD,
+        "pkg/src/fresh/util/util.kova": H2_FRESH,
+        "pkg/src/factory.kova": H2_B.format("shop::fresh::util"),
+        "pkg/src/main.kova": f"import shop::old::util{alias}\n\n" + """fn main() u8 {
+    let t = make()
+    return u8.wrap(t.a)
+}
+""",
+    }
+    one = lambda text, name="shop": {"pkg/kova.toml": TOML.format(name), "pkg/src/main.kova": text}
+    array = H7_MAIN.replace('List<kinds::P>', 'List<[2]kinds::P>').replace('xs->push(p)', 'xs->push([p, p])')
+    h7 = lambda extra, extra_make, main=H7_MAIN: {
+        "pkg/kova.toml": TOML.format("shop"),
+        "pkg/src/kinds/kinds.kova": H7_TYPES.format(extra) + "\n" + H7_MAKE.format(extra_make),
+        "pkg/src/main.kova": main,
+    }
+    return {
+        "H1": (h1("shop::fresh::util", "shop::old::util as old_util"), h1("shop::fresh::util as old_util", "shop::old::util"), ["build"]),
+        "H2": (h2("shop::old::util", "shop::fresh::util"), h2("shop::fresh::util", "shop::old::util"), ["build"]),
+        "H3": (one(H3.format("type")), one(H3.format("kind")), ["build"]),
+        "H4": (one(H4.format(0)), one(H4.format(1)), ["build"]),
+        "H5a": (one(PICK.format("")), one(PICK.format("    // one\n\n    // two\n")), ["build"]),
+        "H6": (one(H6.format("missing(1)")), one(H6.format("1")), ["build"]),
+        "inferred-import": (inferred(""), inferred(" as other"), ["build"]),
+        "early-error": (one(H6.format("1") + "\nfn bad() Bad {\n    return 1\n}\n"), one(H6.format("1")), ["build"]),
+        "format": (one(WITNESS.replace("side: 2", "side:2")), one(WITNESS), ["build"]),
+        "optional-default": (one(OPTIONAL_DEFAULT), one(OPTIONAL_DEFAULT.replace("= 1,", "= 2,")), ["build"]),
+        "generic-default": (one(GENERIC_DEFAULT), one(GENERIC_DEFAULT.replace("= 1", "= 2")), ["build"]),
+        "witness-display": (one(WITNESS), one(WITNESS.replace("${s.area()}", "${s}")), ["build"]),
+        "H7": (h7("", ""), h7("\n    pub y: u32,", ", y: 2"), ["build"]),
+        "H7-array": (h7("", "", array), h7("\n    pub y: u32,", ", y: 2", array), ["build"]),
+        # Adding a drop elsewhere must not change the code of `names`.
+        "N1-cleanup-ids": ({"pkg/kova.toml": TOML.format("shop"), "pkg/src/main.kova": N1_MAIN.replace("{0}", "")}, {"pkg/kova.toml": TOML.format("shop"), "pkg/src/main.kova": N1_MAIN.replace("{0}", "other() + "), "pkg/src/aa.kova": N1_EXTRA}, ["build"]),
+        "recursive-visit": (one(TREE.replace("{0}", "")), {**one(TREE.replace("{0}", "other() + ")), "pkg/src/aa.kova": N1_EXTRA}, ["build"]),
+        # Context: same bodies, different context.
+        "ctx-comment-top": (ctx(), ctx(top="// a comment line\n"), ["test", "build", "run"]),
+        "ctx-line-above": (ctx(), ctx(mid="\n// a line between bodies\n"), ["test", "build"]),
+        "ctx-file-renamed": (ctx(), ctx(b_name="c.kova"), ["test", "build"]),
+        "ctx-system-link": (ctx(), {**ctx(), "pkg/src/probe.kova": "export fn probe() u32 {\n    return 0\n}\n"}, ["build"]),
+        "ctx-header": (header(1), header(2), ["build"]),
+        "ctx-use": (one(WARN.format("1")), one(WARN.format("value()")), ["build"]),
+        "ctx-file-order": (ctx(), ctx(b_name="aa.kova"), ["test", "build"]),
+    }

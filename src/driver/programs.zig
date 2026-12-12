@@ -142,6 +142,8 @@ pub const Build = struct {
             const status = try p.image(a, command.product.?, view, &cmd_receipt);
             if (status != 0) return status;
         }
+        const hashes = @import("../result_hashes.zig");
+        if (hashes.active) |dump| if (dump.only) return 0;
         outputs.publish(p.io, p.report) catch |err| {
             receipt.built = false;
             return err;

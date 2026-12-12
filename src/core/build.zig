@@ -66,6 +66,7 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine) !Built {
 /// before its scratch expires. Calls the sink serially. Graphs and witness slots are borrowed only until
 /// their sink call returns; the next body may reuse their storage.
 pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
+    try @import("../result_hashes.zig").prepareRecipes(p);
     const jobs = p.entries.items;
     const walk_base = p.displayBase() + p.display_entries.items.len;
     const base = walk_base + p.walkCount();
@@ -253,6 +254,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     for (p.tasks.items) |record| for (std.enums.values(Task.Callback)) |role| {
         if (!record.hasCallback(role, p.module.typeDecls())) continue;
         scratch.reset(body_scratch_limit);
+        const observation = try @import("../result_hashes.zig").watch(.{ .function = record.parent }, "task");
+        defer if (observation) |watcher| watcher.end();
         const g = try task_emit.emit(tmp, p, record, role);
         try ctx.body(sink, &g, record.names[@backingInt(role)], .private);
     };
@@ -265,6 +268,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         try ctx.body(sink, &push, Drop.push_name, .private);
         for (p.cleanup.steps.items, 0..) |step, i| {
             scratch.reset(body_scratch_limit);
+            const observation = try @import("../result_hashes.zig").watchRecipe(step.name);
+            defer if (observation) |watcher| watcher.end();
             const g = try Drop.stepGraph(tmp, &p.cleanup, i, p.module.typeDecls(), &p.index, p.cleanupEntry(0), p.sanitizer, p.trace);
             try ctx.body(sink, &g, step.name, .private);
         }
@@ -272,6 +277,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     // A recursive recipe's entry starts its operation's walk.
     for (p.key_recipes.items, 0..) |recipe, i| {
         scratch.reset(body_scratch_limit);
+        const observation = try @import("../result_hashes.zig").watchRecipe(recipe.name);
+        defer if (observation) |watcher| watcher.end();
         const body = recipe.body.?;
         var g = if (p.key_book.recursive(@intCast(i)))
             try Walk.stub(tmp, body.shape(), p.walkEntry(body.operation.walk()), p.key_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
@@ -282,6 +289,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     }
     for (p.clone_recipes.items, 0..) |recipe, i| {
         scratch.reset(body_scratch_limit);
+        const observation = try @import("../result_hashes.zig").watchRecipe(recipe.name);
+        defer if (observation) |watcher| watcher.end();
         var g = if (p.clone_book.recursive(@intCast(i)))
             try Walk.stub(tmp, Clone.shape, p.walkEntry(.clone), p.clone_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
         else
@@ -291,6 +300,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     }
     for (p.display_entries.items, 0..) |entry, i| {
         scratch.reset(body_scratch_limit);
+        const observation = try @import("../result_hashes.zig").watchRecipe(entry.name);
+        defer if (observation) |watcher| watcher.end();
         const g = if (p.display_book.recursive(@intCast(i)))
             try Walk.stub(tmp, Display.shape, p.walkEntry(.display), p.display_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
         else
@@ -304,6 +315,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     };
     for (p.visits.items) |visit| {
         scratch.reset(body_scratch_limit);
+        const observation = try @import("../result_hashes.zig").watchRecipe(visit.name);
+        defer if (observation) |watcher| watcher.end();
         var g = try G.Graph.init(tmp, Walk.visitShape(visit.operation));
         g.sanitize = p.sanitizer;
         var v = try Walk.Visit.begin(&g, p.visitBase(), p.walkBook(visit.operation), visit.id, p.trace);
@@ -320,6 +333,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     }
     for (p.witness_tables.items) |witness| {
         scratch.reset(body_scratch_limit);
+        const observation = try @import("../result_hashes.zig").watchRecipe(witness.name);
+        defer if (observation) |watcher| watcher.end();
         const slots = try tmp.alloc(?image.Name, witness.methods.len + witness.bases.len + witness.display.len);
         for (slots[0..witness.methods.len], witness.methods) |*n, method| n.* = if (method) |m| m.name else null;
         for (slots[witness.methods.len..][0..witness.bases.len], witness.bases) |*n, witness_base| n.* = witnesses[@backingInt(p.witness_index.get(witness_base).?)];
@@ -491,6 +506,16 @@ const Compile = struct {
         // audit, allocation check and trace-line rule stay Debug/-Dverify-lowered.
         const checker: Checker = .{ .c = c, .name = name };
         const ix = try checker.verify(g, null);
+        if (@import("../result_hashes.zig").active) |dump| if (c.p.operators.items.len != 0) {
+            // Include declined candidates too: a callee edit may make one inlineable.
+            for (g.insts.items) |inst| if (inst.op == .call) {
+                const i = @backingInt(inst.op.call.callee);
+                if (i < c.p.entries.items.len) {
+                    const callee = c.p.entries.items[i].function;
+                    if (c.p.module.functionAt(callee).declared_operator) try dump.operator(name, callee);
+                }
+            };
+        };
         const out = if (c.optimiser) |o| out: {
             if (c.operators.count() != 0 and g.trace != .none)
                 break :out (try o.run(c.work, ix, checker, c.operators)).g;
@@ -783,6 +808,8 @@ fn forwarder(a: A, callee: G.Import, shape: G.Shape) !G.Graph {
 /// exit. The exit directly follows the call, so every way of giving C the
 /// result runs after it and none can skip it.
 fn adapter(a: A, p: *const plan.Plan, function: u32, shape: G.Shape, r: Inbound.Recipe) !G.Graph {
+    const observation = try @import("../result_hashes.zig").watch(.{ .function = function }, "adapter");
+    defer if (observation) |watcher| watcher.end();
     var g = try G.Graph.init(a, shape);
     g.sanitize = p.sanitizer;
     const entry = p.cCallee(function);

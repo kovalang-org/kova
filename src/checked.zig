@@ -398,21 +398,62 @@ pub const Module = struct {
     }
 };
 
+/// Checking and lowering are serial, even across a fresh stack (the calling
+/// thread waits). The current key must follow that stack switch. Outside a
+/// body, and when not auditing, there is no current key.
+pub const Reads = struct {
+    pub const Kind = enum { info, sig, constant, function, decl };
+    pub var current: ?*Reads = null;
+
+    // Vertices in fingerprint order: types, signatures, constants.
+    set: std.DynamicBitSetUnmanaged,
+    n_types: usize,
+    n_sigs: usize,
+    count: u64 = 0,
+    // Pass one word even to the fallback: taking an optional by address
+    // otherwise spills the index and its tag before the guard.
+    fallback: *const fn (*Reads, Kind, usize) void,
+    pub const scan = std.math.maxInt(usize);
+
+    /// A null index means a scan. Only scans, constructed types, instances
+    /// and possible misses need to consult the rest of the body key.
+    pub inline fn note(comptime kind: Kind, i: ?usize) void {
+        if (current) |r| {
+            @branchHint(.unlikely);
+            r.count += 1;
+            if (i) |index| {
+                const hit = switch (kind) {
+                    .info, .decl => index < r.n_types and r.set.isSet(index),
+                    .sig => r.set.isSet(r.n_types + index),
+                    .function => index < r.n_sigs and r.set.isSet(r.n_types + index),
+                    .constant => r.set.isSet(r.n_types + r.n_sigs + index),
+                };
+                if (hit) return;
+            }
+            r.fallback(r, kind, i orelse scan);
+        }
+    }
+};
+
 /// Specialization reads the same functions before the module is assembled.
 /// Keep the slice's constness: it also installs checked and specialized bodies.
 pub inline fn functionRow(functions: anytype, i: usize) @TypeOf(&functions[i]) {
+    Reads.note(.function, i);
     return &functions[i];
 }
 
 pub inline fn functionRows(functions: anytype) @TypeOf(functions) {
+    Reads.note(.function, null);
     return functions;
 }
 
 pub inline fn allDecls(types: []const TypeDecl) []const TypeDecl {
+    Reads.note(.decl, null);
     return types;
 }
 
 pub inline fn declAt(types: []const TypeDecl, i: usize) *const TypeDecl {
+    Reads.note(.decl, i);
     return &types[i];
 }
 

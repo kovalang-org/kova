@@ -277,7 +277,16 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         defer spill_report.active = null;
         const built = try @import("build.zig").fragments(tmp, &p, machine.?);
         switch (built) {
-            .fragments => |f| break :emitted f,
+            .fragments => |f| {
+                const hashes = @import("../result_hashes.zig");
+                if (hashes.active) |dump| {
+                    const form = if (r.library != null) "library" else if (r.system_link) "pic" else if (p.hosted()) "hosted" else "written";
+                    try hashes.noteFragments(form, &p, f);
+                    // Stop at the fragments: the dump's alone, as nothing is linked or run.
+                    if (dump.only) return 0;
+                }
+                break :emitted f;
+            },
             .frame_limit, .unsupported => {
                 const name = if (built == .frame_limit) built.frame_limit else built.unsupported.name;
                 var entry: Io.Writer.Allocating = .init(a);

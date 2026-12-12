@@ -1080,10 +1080,12 @@ pub const Record = struct {
 /// The same read boundary for a helper with a slice as for one with a Table.
 /// Preserve constness: some queries memoize their result in the type record.
 pub inline fn infoAt(infos: anytype, i: usize) @TypeOf(&infos[i]) {
+    C.Reads.note(.info, i);
     return &infos[i];
 }
 
 pub inline fn allInfos(infos: anytype) @TypeOf(infos) {
+    C.Reads.note(.info, null);
     return infos;
 }
 
@@ -1199,6 +1201,7 @@ pub const Table = struct {
     }
 
     pub inline fn sigAt(t: *const Table, i: usize) *const Signature {
+        C.Reads.note(.sig, i);
         return &t.sigs[i];
     }
 
@@ -1207,6 +1210,7 @@ pub const Table = struct {
     }
 
     pub inline fn allSigs(t: *const Table) []const Signature {
+        C.Reads.note(.sig, null);
         return t.sigs;
     }
 
@@ -1309,6 +1313,7 @@ pub const Consts = struct {
     stack: std.ArrayList(u32) = .empty,
 
     pub inline fn at(k: *const Consts, i: usize) *Constant {
+        C.Reads.note(.constant, i);
         return &k.list[i];
     }
 
@@ -1317,6 +1322,7 @@ pub const Consts = struct {
     }
 
     pub inline fn all(k: *const Consts) []Constant {
+        C.Reads.note(.constant, null);
         return k.list;
     }
 };
