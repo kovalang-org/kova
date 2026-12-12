@@ -712,6 +712,19 @@ pub fn badInt(p: *Parser, t: Token, lit: []const u8) Error!void {
 
 pub fn parsePrimary(p: *Parser) Error!*Expr {
     const t = p.peek();
+    // A reserved word a field of a pattern would bind, as in Rust's `Shape.Circle{ r: test }`:
+    // read as a name, as any other there, so the pattern's one error is that it binds.
+    const binds = p.in_pattern and lexer.isReserved(t.tag) and t.tag != .kw_true and t.tag != .kw_false and t.tag != .kw_null and (p.peekNext().tag == .comma or p.peekNext().tag == .r_brace);
+    if (binds) try p.refused.append(p.arena, p.text(t));
+    if (binds or p.refusedNext()) {
+        _ = p.advance();
+        // A refused function's call, as `test()` after `fn test()`, is a call by name.
+        if (p.peek().tag == .l_paren) {
+            const args = try p.parseArgs(t.start);
+            return p.newExpr(t.start, p.tokens[p.pos - 1].end, .{ .call = .{ .callee = .{ .text = p.text(t), .start = t.start }, .args = args } });
+        }
+        return p.newExpr(t.start, t.end, .{ .name = p.text(t) });
+    }
     switch (t.tag) {
         .question => {
             const name = p.peekNext();

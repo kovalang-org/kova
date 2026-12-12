@@ -821,16 +821,33 @@ fn habitName(p: *Parser, keyword: []const u8, name: ast.Name, params: []const u8
 }
 
 /// A name a declaration gives. A reserved word is reported and then read as a name, so
-/// the rest of the declaration is still checked.
+/// the rest of the declaration is still checked; a binding's uses in its scope read it
+/// as the name too (`Parser.refused`).
 pub fn parseDeclName(p: *Parser, what: []const u8, after: []const u8) Error!ast.Name {
     const t = p.peek();
     if (lexer.isReserved(t.tag)) {
-        try p.report(t.start, "reserved-word", try p.diags.print("`{s}` is a reserved word, so it can't name {s} {s}", .{ p.text(t), diag.article(what), what }), "choose another name");
+        const binding = for ([_][]const u8{ "local", "parameter", "counter", "item" }) |w| {
+            if (std.mem.eql(u8, what, w)) break true;
+        } else false;
+        if (binding) try refuseBinding(p, t, what) else try p.report(t.start, "reserved-word", try reservedMessage(p, t, what), "choose another name");
     } else if (t.tag != .ident) {
         return p.fail(t.start, try p.diags.print("expected a name after {s}, found {s}", .{ after, try p.describe(t) }), null);
     }
     _ = p.advance();
     return .{ .text = p.text(t), .start = t.start };
+}
+
+/// Reports the reserved word `t` where the name of a binding, `what`, was due, with Go's
+/// doubled letter, as `tt` for `test`, which no reserved word is, and reads its uses in
+/// scope as that name.
+fn refuseBinding(p: *Parser, t: Token, what: []const u8) !void {
+    const first = std.ascii.toLower(p.text(t)[0]);
+    try p.report(t.start, "reserved-word", try reservedMessage(p, t, what), try p.diags.print("choose another name, as `{c}{c}`", .{ first, first }));
+    try p.refused.append(p.arena, p.text(t));
+}
+
+fn reservedMessage(p: *Parser, t: Token, what: []const u8) ![]const u8 {
+    return p.diags.print("`{s}` is a reserved word, so it can't name {s} {s}", .{ p.text(t), diag.article(what), what });
 }
 
 /// `fn name(params) ret { body }`, `fn Type.name(…)` or `fn (value: Type).name(…)`.

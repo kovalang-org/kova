@@ -220,6 +220,8 @@ pub fn parseFor(p: *Parser) Error!ast.For {
     const in_header = p.in_header;
     defer p.in_header = in_header;
     p.in_header = true;
+    const refused = p.refused.items.len;
+    defer p.refused.shrinkRetainingCapacity(refused);
     const kw = p.advance();
     const t = p.peek();
     var stride: ?habits.Stride = null;
@@ -246,7 +248,7 @@ pub fn parseFor(p: *Parser) Error!ast.For {
     } else if (p.peekNext().tag == .kw_in or twoNamesAhead(p, p.pos)) {
         header = try parseRangeMut(p, null, &stride);
         open_what = if (header == .range) "`{` after the range" else "`{` after what the loop is over";
-    } else if (t.tag == .keyword and std.mem.eql(u8, p.text(t), "mut") and p.peekNext().tag == .ident and (p.tokens[p.pos + 2].tag == .kw_in or twoNamesAhead(p, p.pos + 1))) {
+    } else if (t.tag == .keyword and std.mem.eql(u8, p.text(t), "mut") and nameAt(p, p.pos + 1) and (p.tokens[p.pos + 2].tag == .kw_in or twoNamesAhead(p, p.pos + 1))) {
         _ = p.advance();
         header = try parseRangeMut(p, t.start, &stride);
         open_what = if (header == .range) "`{` after the range" else "`{` after what the loop is over";
@@ -277,8 +279,8 @@ fn goRangeAhead(p: *Parser) bool {
         else => false,
     };
     if (bare) return true;
-    if (p.tokens[i].tag != .ident) return false;
-    if (p.tokens[i + 1].tag == .comma and p.tokens[i + 2].tag == .ident) i += 2;
+    if (!nameAt(p, i)) return false;
+    if (p.tokens[i + 1].tag == .comma and nameAt(p, i + 2)) i += 2;
     if (p.tokens[i + 1].tag != .colon or p.tokens[i + 2].tag != .equal) return false;
     return p.tokens[i + 1].end == p.tokens[i + 2].start and p.isWord(p.tokens[i + 3], "range");
 }
@@ -290,13 +292,11 @@ fn parseGoRange(p: *Parser) Error!ast.For.Header {
     var position: ?ast.Name = null;
     var item: ?ast.Name = null;
     if (p.peekNext().tag == .comma or p.peekNext().tag == .colon) {
-        const first = p.advance();
-        item = .{ .text = p.text(first), .start = first.start };
+        item = try p.parseDeclName("item", "`for`");
         if (p.peek().tag == .comma) {
             _ = p.advance();
-            const second = p.advance();
             position = item;
-            item = .{ .text = p.text(second), .start = second.start };
+            item = try p.parseDeclName("item", "`,`");
         }
         _ = p.advance();
         _ = p.advance();
@@ -383,17 +383,24 @@ fn pullLoop(p: *Parser, kw: Token, let_start: u32, name: ast.Name, value: *Expr)
 fn declaredItem(p: *Parser) bool {
     var i = p.pos + 1;
     while (p.tokens[i].tag == .keyword and std.mem.eql(u8, p.text(p.tokens[i]), "mut")) i += 1;
-    return (p.tokens[i].tag == .ident and p.tokens[i + 1].tag == .kw_in) or twoNamesAhead(p, i);
+    return (nameAt(p, i) and p.tokens[i + 1].tag == .kw_in) or twoNamesAhead(p, i);
+}
+
+/// Whether token `i` can be a loop's name: a name, or a reserved word, which
+/// `parseDeclName` reports.
+fn nameAt(p: *Parser, i: usize) bool {
+    const tag = p.tokens[i].tag;
+    return tag == .ident or (lexer.isReserved(tag) and tag != .kw_in);
 }
 
 /// Whether tokens `i` on are `name, name in` or `name, mut name in`, the header of a
 /// loop that names a position and its item.
 fn twoNamesAhead(p: *Parser, i: usize) bool {
     if (i + 3 >= p.tokens.len) return false;
-    if (p.tokens[i].tag != .ident or p.tokens[i + 1].tag != .comma) return false;
+    if (!nameAt(p, i) or p.tokens[i + 1].tag != .comma) return false;
     var j = i + 2;
     if (p.tokens[j].tag == .keyword and std.mem.eql(u8, p.text(p.tokens[j]), "mut")) j += 1;
-    return j + 1 < p.tokens.len and p.tokens[j].tag == .ident and p.tokens[j + 1].tag == .kw_in;
+    return j + 1 < p.tokens.len and nameAt(p, j) and p.tokens[j + 1].tag == .kw_in;
 }
 
 /// An `in` loop, after a `mut` at `lead_mut` if any. `for x in mut xs` changes each item

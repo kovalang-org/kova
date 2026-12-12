@@ -44,6 +44,8 @@ pub fn parseBlock(p: *Parser, kw: Token, what: []const u8, open_what: []const u8
     const in_header = p.in_header;
     defer p.in_header = in_header;
     p.in_header = false;
+    const refused = p.refused.items.len;
+    defer p.refused.shrinkRetainingCapacity(refused);
     var body: std.ArrayList(ast.Stmt) = .empty;
     var end: u32 = undefined;
     while (true) {
@@ -794,6 +796,7 @@ pub fn parseStmtBody(p: *Parser) Error!ast.Stmt {
         _ = p.advance();
     }
     if (p.isWord(t, "type") and p.peekNext().tag == .ident) return p.fail(t.start, "a type alias is declared at the top level of a file, not inside a function or a test", "move it out, to the top level of the file");
+    if (p.refusedNext()) return exprStmt(p);
     return switch (t.tag) {
         .kw_let, .kw_var => .{ .local = try p.parseLocal() },
         .kw_for => .{ .@"for" = try p.parseFor() },

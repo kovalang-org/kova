@@ -15,6 +15,8 @@ const Parser = @import("../parser.zig").Parser;
 /// `break` in the body belongs to no loop around it.
 pub fn parseAnon(p: *Parser) Error!*Expr {
     const kw = p.advance();
+    const refused = p.refused.items.len;
+    defer p.refused.shrinkRetainingCapacity(refused);
     const open = p.peek();
     if (open.tag != .l_paren) {
         const fix = if (open.tag == .ident) try p.diags.print("remove the name, `fn(`; or declare `{s}` at the top level and pass `{s}`", .{ p.text(open), p.text(open) }) else null;
@@ -58,6 +60,8 @@ pub fn parseAnon(p: *Parser) Error!*Expr {
 /// Function values and callbacks).
 pub fn localFn(p: *Parser) Error!ast.Stmt {
     const kw = p.peek();
+    const refused = p.refused.items.len;
+    defer p.refused.shrinkRetainingCapacity(refused);
     const outer = p.loop_has_break;
     p.loop_has_break = null;
     defer p.loop_has_break = outer;

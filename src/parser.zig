@@ -37,6 +37,7 @@ const Expr = ast.Expr;
 
 pub const typedLiteral = @import("parser/primary.zig").typedLiteral;
 const TypeNode = @import("parser/types.zig").TypeNode;
+const isBinaryOperator = @import("parser/binary.zig").isBinaryOperator;
 
 pub const Error = error{ Syntax, OutOfMemory };
 
@@ -262,6 +263,10 @@ pub const Parser = struct {
     /// Whether a pattern of an arm is being read. There a literal's fields bind names, as in
     /// `Shape.Rect{ w: w, h: _ }`, and a `..` after them is read for the checker to report.
     in_pattern: bool = false,
+    /// The reserved words a binding in scope was refused for (`reserved-word`), read as its
+    /// name where it is used (`refusedNext`), so a use has no error of its own. A block, a
+    /// `for`, a function and a top-level declaration drop those declared in them.
+    refused: std.ArrayList([]const u8) = .empty,
     /// The `let`, `var` or assignment whose value is being read, so an error in a value
     /// that is the whole of it can name the local or the place in its fix.
     into: ?Into = null,
@@ -343,6 +348,27 @@ pub const Parser = struct {
 
     pub fn isWord(p: *Parser, t: Token, word: []const u8) bool {
         return t.tag == .ident and std.mem.eql(u8, p.text(t), word);
+    }
+
+    /// Whether the next token is a reserved word a binding in scope was refused for, read
+    /// here as its name: a word that starts a form of its own, as `match` or `for`, only
+    /// where a name is all that can stand, as in `match.start`, `match == null` or
+    /// `return match`; `return`, `break` and `continue` stand alone, so not before the end
+    /// of a line or a block.
+    pub fn refusedNext(p: *Parser) bool {
+        const t = p.peek();
+        if (!lexer.isReserved(t.tag)) return false;
+        for (p.refused.items) |w| {
+            if (std.mem.eql(u8, w, p.text(t))) break;
+        } else return false;
+        return switch (t.tag) {
+            .keyword, .kw_test, .kw_true, .kw_false, .kw_null, .kw_panic => true,
+            else => switch (p.tokens[p.pos + 1].tag) {
+                .dot, .equal, .r_paren, .r_bracket, .comma => true,
+                .newline, .r_brace, .eof => t.tag != .kw_return and t.tag != .kw_break and t.tag != .kw_continue,
+                else => |tag| isBinaryOperator(tag) or ast.BinOp.fromAssignmentToken(tag) != null,
+            },
+        };
     }
 
     /// Whether `t` is the reserved word `word`, one with no tag of its own, as `export`.
@@ -592,6 +618,25 @@ pub const Parser = struct {
         if (!p.found.names_lanes) p.found.names_lanes = namesLanes(p.src.text, tokens);
     }
 
+    /// Takes the reserved words a top-level function or constant is named, which
+    /// `parseDeclName` reports where it reads them, as refused for the whole file, so a
+    /// use in any function, before the declaration too, reads as that name. Not Zig's
+    /// `const Self = @This()`: `Self` keeps its own meaning in the functions.
+    fn refuseTopLevel(p: *Parser) !void {
+        var depth: usize = 0;
+        for (p.tokens[0..p.tokens.len -| 2], 0..) |t, i| switch (t.tag) {
+            .l_brace => depth += 1,
+            .r_brace => depth -|= 1,
+            else => {
+                const name = p.tokens[i + 1];
+                if (depth > 0 or !lexer.isReserved(name.tag) or p.isKeyword(name, "Self")) continue;
+                const after = p.tokens[i + 2].tag;
+                const named = if (t.tag == .kw_fn) after == .l_paren or after == .less else (t.tag == .kw_let or t.tag == .kw_var or p.isKeyword(t, "const")) and (after == .colon or after == .equal);
+                if (named) try p.refused.append(p.arena, p.text(name));
+            },
+        };
+    }
+
     fn parseFile(p: *Parser) !ast.File {
         // A fenced string takes the rest of the file. Diagnose its fence before any
         // missing `)`, `}` or other syntax it swallowed.
@@ -616,8 +661,12 @@ pub const Parser = struct {
         // is the declaration at `marked`.
         var marks: std.ArrayList(ast.Mark) = .empty;
         var marked: usize = 0;
+        try p.refuseTopLevel();
+        const top_refused = p.refused.items.len;
         while (true) {
             p.deep_reported = false;
+            // A parameter's refused name is the function's alone.
+            p.refused.shrinkRetainingCapacity(top_refused);
             if (public) |k| for (decls.items[k..]) |*d| setPublic(d);
             public = null;
             if (marks.items.len > 0 and decls.items.len > marked) {
