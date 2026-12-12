@@ -1064,6 +1064,31 @@ pub fn borrowedArgumentType(types: Types, body: *const F.Body, row: F.Boundary, 
     return dest;
 }
 
+/// The type of the copy a read-only view formal, as a type parameter's, takes of
+/// a primitive read through a place (`[2]u8`, `?[4]u64`; a lane is read at
+/// once anyway): made at its turn, as a formal of its own type takes it, since
+/// the checker lets a later argument change or free the place, and an earlier
+/// `mut` one change it in the call (`add(mut a, a)`). That is every such view
+/// whose bytes aren't the value's own: an address, or an optional holding one
+/// (`a: ?T` of `T = ?[2]u8`), the payload of a `?T` formal injected from such
+/// a place included. Null where the formal borrows the operand.
+pub fn copiedArgumentType(types: Types, body: *const F.Body, row: F.Boundary, dest: F.ValueTypeId) ?F.ValueTypeId {
+    if (dest.mode != .read_view or row.adjustment != .borrow or row.write_back or row.items != null) return null;
+    const stored = dest.withMode(.value);
+    if (!primitive(types, stored)) return null;
+    const object = layout(types, stored) orelse return null;
+    if (object != .array and object != .object) return null;
+    if (sameRepr(types, dest, stored)) return null;
+    return if (injectedPlaceRead(types, body, row.input)) stored else null;
+}
+
+/// A place read, or a place read made an optional's payload.
+fn injectedPlaceRead(types: Types, body: *const F.Body, id: F.OccId) bool {
+    if (body.boundaryAt(id, 0)) |row| if (row.role == .projection and row.adjustment == .inject_optional)
+        return injectedPlaceRead(types, body, row.input);
+    return placeRead(types, body, id, .argument);
+}
+
 /// An inline run can start at the address its typed operand computes: in
 /// its checked place (a constant's static storage included), through a
 /// narrowed payload too, or in the home of the place-less operand it

@@ -3343,6 +3343,11 @@ const Scan = struct {
             }
             return;
         }
+        if (V.copiedArgumentType(types, s.cursor.body, row, dest)) |stored| {
+            if (!V.installs(types, stored, fact.type) or (formal != .address and !V.installs(types, dest, stored)))
+                try s.gap(id, "argument copy layout");
+            return;
+        }
         if (dest.mode == .read_place_leaf) {
             if (V.backingOperandCovered(types, s.cursor.body, row, dest) or V.argumentOwnerHome(types, s.cursor.body, row, dest) != null) return;
             if (!V.materializesArgument(s.cursor.body, row)) return s.gap(id, "argument backing");

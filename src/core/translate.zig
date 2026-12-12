@@ -2606,7 +2606,8 @@ const Translate = struct {
     fn callArgument(t: *Translate, id: F.OccId, ordinal: u32, arg: *const C.Expr, dest: F.ValueTypeId, lanes: []G.Value, direct: bool) Error!usize {
         const table = t.cursor.body;
         const row = t.cursor.boundary(id, ordinal);
-        const requested = V.borrowedArgumentType(t.p.module.types, table, row, dest);
+        const copied = V.copiedArgumentType(t.p.module.types, table, row, dest);
+        const requested = if (copied != null) null else V.borrowedArgumentType(t.p.module.types, table, row, dest);
         const input = try t.exprTo(arg, requested);
         if (dest.mode == .callback) {
             lanes[0..2].* = if (input.repr == .callable) input.repr.callable else .{
@@ -2620,9 +2621,9 @@ const Translate = struct {
         if (t.bounds and direct and callScoped(row)) {
             const first = t.g.slots.items.len;
             t.g.bounding = true;
-            lanes[0] = try t.argument(row, dest, input);
+            lanes[0] = if (copied) |stored| try t.copiedArgument(stored, dest, input) else try t.argument(row, dest, input);
             try t.bound(id, first);
-        } else lanes[0] = try t.argument(row, dest, input);
+        } else lanes[0] = if (copied) |stored| try t.copiedArgument(stored, dest, input) else try t.argument(row, dest, input);
         if (row.write_back) lanes[0] = try t.writeBackCopy(lanes[0], dest);
         return 1;
     }
@@ -2637,6 +2638,17 @@ const Translate = struct {
         t.g.expose(copy);
         try t.write_backs.append(t.g.a, .{ .place = place, .copy = copy, .extent = extent });
         return copy;
+    }
+
+    /// A primitive read through a place, copied now into a home of its own
+    /// (`V.copiedArgumentType`), which the view formal `dest` reads.
+    fn copiedArgument(t: *Translate, stored: F.ValueTypeId, dest: F.ValueTypeId, value: V.Value) !G.Value {
+        const types = t.p.module.types;
+        if (value.repr == .backing) t.g.expose(value.repr.backing);
+        const home = (try V.transfer(&t.g, types, stored, value)).?;
+        t.g.expose(home);
+        if (V.layout(types, dest).? == .address) return home;
+        return (try V.transfer(&t.g, types, dest, .{ .type = stored, .repr = .{ .object = .{ .address = home } } })).?;
     }
 
     fn argument(t: *Translate, row: F.Boundary, dest: F.ValueTypeId, value: V.Value) !G.Value {
