@@ -797,7 +797,14 @@ pub fn runCheckCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
     };
     var copy: ?Io.Dir = null;
     defer if (copy) |d| d.close(io);
-    if (env.contains("KOVA_INTERNAL_CHECK_CACHE")) return verifyCheckCache(r, try devCopy(r, case_dir, name, &copy), name, &env);
+    if (env.contains("KOVA_INTERNAL_CHECK_CACHE")) return verifyCache(r, try devCopy(r, case_dir, name, &copy), name, &env, "check");
+    if (env.contains("KOVA_INTERNAL_FRAGMENT_CACHE")) {
+        const dir_copy = try devCopy(r, case_dir, name, &copy);
+        for ([_][]const u8{ "build", "run", "test" }) |command| {
+            if (try verifyCache(r, dir_copy, name, &env, command) != .passed) return .failed;
+        }
+        return .passed;
+    }
     const dev = std.mem.startsWith(u8, name, "dev_");
     const run_dir = if (dev) try devCopy(r, case_dir, name, &copy) else case_dir;
     const checked = checked: {
@@ -831,24 +838,50 @@ pub fn runCheckCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
     return .passed;
 }
 
-/// Use development checks even on release fixtures. Prime on a disposable
-/// copy so formatting and typed-local insertion precede all three readings.
-fn verifyCheckCache(r: *Runner, dir: Io.Dir, name: []const u8, env: *const std.process.Environ.Map) !Outcome {
+/// Prime a disposable copy, so formatting and typed-local insertion precede
+/// all three readings. Stop image builds at the fragments: no user code runs.
+fn verifyCache(r: *Runner, dir: Io.Dir, name: []const u8, env: *const std.process.Environ.Map, command: []const u8) !Outcome {
     var vars = try env.clone(r.arena);
+    const fragments = !std.mem.eql(u8, command, "check");
+    const path = ".fragment-results";
+    if (fragments) {
+        try vars.put("KOVA_INTERNAL_RESULT_HASHES", path);
+        try vars.put("KOVA_INTERNAL_RESULT_HASHES_ONLY", "1");
+    }
     var expected: ?std.process.RunResult = null;
+    var digest: [32]u8 = undefined;
     for ([_][]const u8{ "prime", "cold", "verify", "reuse" }, 0..) |pass, i| {
         try vars.put("KOVA_CACHE", if (i == 1) "0" else "1");
         try vars.put("KOVA_CACHE_VERIFY", if (i == 2) "1" else "0");
-        const measured = r.startAction(.check, null);
+        const measured = r.startAction(if (fragments) .build else .check, command);
         defer Runner.Action.finish(measured);
-        const got = try r.run(.{ .argv = &.{ r.kova, "check", r.target }, .cwd = .{ .dir = dir }, .environ_map = &vars });
+        const got = try r.run(.{ .argv = &.{ r.kova, command, r.target }, .cwd = .{ .dir = dir }, .environ_map = &vars });
         if (got.term != .exited or got.term.exited > 1) {
-            try r.out.print("FAIL {s}: {s} check: {s}\n{s}{s}\n", .{ name, pass, try status(r.arena, got.term), got.stdout, got.stderr });
+            try r.out.print("FAIL {s}: {s} {s}: {s}\n{s}{s}\n", .{ name, pass, command, try status(r.arena, got.term), got.stdout, got.stderr });
             return .failed;
+        }
+        if (fragments) {
+            const a = @import("../arena_backing.zig").allocator;
+            const dump = try dir.readFileAlloc(r.io, path, a, .unlimited);
+            defer a.free(dump);
+            try dir.deleteFile(r.io, path);
+            var h: std.crypto.hash.Blake3 = .init(.{});
+            var lines = std.mem.tokenizeScalar(u8, dump, '\n');
+            while (lines.next()) |line| if (std.mem.startsWith(u8, line, "frag\t")) {
+                h.update(line);
+                h.update("\n");
+            };
+            var actual: [32]u8 = undefined;
+            h.final(&actual);
+            if (expected != null and !std.mem.eql(u8, &digest, &actual)) {
+                try r.out.print("FAIL {s}: {s} {s} fragments differ from cold\n", .{ name, pass, command });
+                return .failed;
+            }
+            digest = actual;
         }
         if (expected) |cold| {
             if (cold.term.exited != got.term.exited or !std.mem.eql(u8, cold.stdout, got.stdout) or !std.mem.eql(u8, cold.stderr, got.stderr)) {
-                try r.out.print("FAIL {s}: cold check (exit {d}):\n{s}{s}\n{s} check (exit {d}):\n{s}{s}\n", .{ name, cold.term.exited, cold.stdout, cold.stderr, pass, got.term.exited, got.stdout, got.stderr });
+                try r.out.print("FAIL {s}: cold {s} (exit {d}):\n{s}{s}\n{s} {s} (exit {d}):\n{s}{s}\n", .{ name, command, cold.term.exited, cold.stdout, cold.stderr, pass, command, got.term.exited, got.stdout, got.stderr });
                 return .failed;
             }
         } else if (i == 1) expected = got;

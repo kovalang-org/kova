@@ -103,10 +103,8 @@ pub const Header = struct {
     /// Each `export fn`, by its index in the checker's signatures, passed where C takes a
     /// pointer to a function of `type`, once for each: the image defines its entry of
     /// that type (see `checker/c_callbacks.zig`). The checker adds to it.
-    callbacks: std.ArrayListUnmanaged(Callback) = .empty,
+    callbacks: std.ArrayListUnmanaged(@import("checked.zig").Callback) = .empty,
     pointer_calls: std.ArrayListUnmanaged(@import("checked.zig").PointerCall) = .empty,
-
-    pub const Callback = struct { sig: u32, type: *const FnType };
 
     /// The header as read, for another check: none of what a check adds (`used`,
     /// `macro_fields`, `callbacks`, `pointer_calls`; a callback's index is of its own check's signatures), over

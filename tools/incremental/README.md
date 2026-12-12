@@ -1,6 +1,6 @@
 # Body key differential
 
-A compiler with `KOVA_INTERNAL_RESULT_HASHES=FILE` writes each result beside the key computed in the same invocation. The dump alone never enables the store. With a store-linked compiler, `KOVA_CACHE_VERIFY=1` and `--form check`, a mutation run also recomputes and compares every stored check hit. The extra `KOVA_INTERNAL_RESULT_HASHES_ONLY=1` stops after machine code, without linking or executing the program. The format is in `src/result_hashes.zig`.
+A compiler with `KOVA_INTERNAL_RESULT_HASHES=FILE` writes each result beside the key computed in the same invocation. The dump alone never enables the store. With a store-linked compiler and `KOVA_CACHE_VERIFY=1`, a mutation run also recomputes and compares every stored check or fragment hit. The extra `KOVA_INTERNAL_RESULT_HASHES_ONLY=1` stops after machine code, without linking or executing the program. The format is in `src/result_hashes.zig`.
 
 `python3 tools/test.py full --only incremental` compares fixed pairs and 2,000 seeded package declaration mutations. Each side is a fresh tree because development builds can rewrite files. Equal keys must give equal results, including data, names in relocations and trace tables. Check results with diagnostics or pending edits cannot be reused. An error or edit on just one side is a stale hit if the other side could have published a clean result. Warnings about unused declarations and imports depend on uses in other bodies, so they are counted separately and must be recomputed from summaries. An input that fails before body checking has no results to compare; the report counts these too. A crash, a missing dump, a stale hit or a non-deterministic base fails the run.
 
@@ -17,6 +17,7 @@ For a smaller reproduction with an installed compiler:
 ```sh
 python3 tools/incremental/replay_pairs.py fixed --kova zig-out/bin/kova
 python3 tools/incremental/replay_pairs.py cache-probe --kova zig-out/bin/kova
+python3 tools/incremental/replay_pairs.py fragment-probe --kova zig-out/bin/kova
 KOVA_CACHE_VERIFY=1 python3 tools/incremental/replay_pairs.py mutations --form check --n 20 --kova zig-out/bin/kova
 python3 tools/incremental/replay_pairs.py mutations --kova zig-out/bin/kova --pkg bench/lox/kova --seed 3 --n 20
 ```

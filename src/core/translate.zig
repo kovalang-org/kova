@@ -97,11 +97,16 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
         return g;
     }
     if (entry.heap_check) |recipe| return recipe.body(a, entry.shape.?, p.sanitizer);
+    std.debug.assert(entry.summary == null);
+    return declaration(a, rows, p, entry, p.module.functionAt(entry.function).body);
+}
+
+pub fn declaration(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entry: plan.Entry, source: C.Body) !G.Graph {
     const f = p.module.functionAt(entry.function).*;
-    const facts = requiredFacts(f.body.facts);
+    const facts = requiredFacts(source.facts);
     var t = try Translate.init(a, rows, p, entry.function, facts, entry.shape.?, null);
     errdefer rows.recycle(&t.g);
-    t.skipCaptureOperands(f.body.anons);
+    t.skipCaptureOperands(source.anons);
     t.g.trace = try t.declarationTrace();
     try t.parameters(if (entry.result_home) 1 else 0, null);
     if (f.reader_read != null) {
@@ -115,8 +120,8 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
         t.producer = .{ .code = code, .context = @fromBackingInt(@backingInt(code) + 1), .stop = stop, .item = item };
     }
     if (entry.result_home) t.output = @fromBackingInt(0);
-    try t.stmts(f.body.stmts);
-    if (f.body.end) |end| t.g.drop_site = Translate.site(end);
+    try t.stmts(source.stmts);
+    if (source.end) |end| t.g.drop_site = Translate.site(end);
     if (t.g.current != null) {
         try t.actions(.root, .scope_end);
         if (t.producer != null) try t.endStatus(0) else {

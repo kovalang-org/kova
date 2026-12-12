@@ -249,7 +249,7 @@ GATE_ALWAYS = ('debug-units', 'python-tests', 'kova-check', 'zig-fmt', 'release-
 # Lanes that main routes by change and full always includes.
 GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
                   'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench', 'runtime-conformance')
-FULL_ONLY = ('incremental', 'check-cache', 'native-accept', 'release-units', 'hand-probes', 'matrix', 'release-compile',
+FULL_ONLY = ('incremental', 'check-cache', 'fragment-cache', 'native-accept', 'release-units', 'hand-probes', 'matrix', 'release-compile',
              'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k')
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
@@ -270,6 +270,7 @@ LANE_PATHS = {
     'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
     'kova-check': RUNNER_CODE,
     'check-cache': RUNNER_CODE,
+    'fragment-cache': RUNNER_CODE,
     'release-build': BUILD_CODE,
     'case-containment': r'(?:src/(?:cases(?:\.zig|/pool\.zig)|host/case_group\.zig)$|tools/(?:heavy\.sh|gate/check_containment\.py)$)',
     'threaded-fixture': BUILD_CODE,

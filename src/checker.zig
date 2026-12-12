@@ -631,16 +631,19 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     if (purpose == .fast and hasError(diags.items.items[start..])) return null;
 
     const audit = @import("result_hashes.zig").active;
-    var cache: @import("checker/check_cache.zig").Cache = undefined;
+    const CheckCache = @import("checker/check_cache.zig").Cache;
     if (audit) |dump| {
         try dump.begin(arena, table, units, files, options.target);
-        if (purpose == .fast and !options.emit and !hasError(diags.items.items)) if (dump.store_handle) |db| {
-            cache = try .init(arena, db, &dump.keys.?);
-            dump.cache = &cache;
+        dump.cache = null;
+        if (purpose == .fast and options.facts_census == null and !hasError(diags.items.items)) if (dump.store_handle) |db| {
+            const cache = try arena.create(CheckCache);
+            try cache.init(arena, db, &dump.keys.?, options.emit);
+            dump.cache = cache;
         };
     }
+
     defer if (audit) |dump| {
-        dump.cache = null;
+        if (dump.cache) |cache| cache.temporary.deinit();
     };
 
     // Pass 2: the bodies.
@@ -1114,7 +1117,21 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         }
     };
     const module: C.Module = .{ .types = types, .functions = functions.items, .tests = tests.items, .main = entry, .tables = made.tables, .thunks = made.thunks, .fn_entries = try @import("checker/fn_pointers.zig").entries(arena, table.list), .hashing = table.hashing, .c_headers = try c_names.headers(arena, files, table.list), .constants = export_consts };
-    if (@import("result_hashes.zig").active) |dump| try dump.keys.?.freeze();
+    if (audit) |dump| {
+        if (dump.cache) |cache| if (cache.summaries.count() != 0) {
+            // The growable type list is freed on return. A fragment miss still
+            // needs the final, immutable prefix for a private body job.
+            cache.table = table.*;
+            cache.table.list = try arena.create(@import("checker/types.zig").Types);
+            cache.table.list.* = table.list.*;
+            cache.table.list.list = .initBuffer(try arena.dupe(TypeInfo, table.types()));
+            cache.table.list.list.items.len = table.types().len;
+        };
+        try dump.keys.?.freeze();
+        if (dump.cache) |cache| if (cache.summaries.count() != 0) {
+            dump.keys.?.graph.table = &cache.table;
+        };
+    }
     lowerBorrows(module);
     return module;
 }

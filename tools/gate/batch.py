@@ -605,7 +605,7 @@ STAGES = (
     ('Lanes, longest first', ('matrix', 'ownership-fuzz', 'value-fuzz', 'facts-matrix', 'release-compile',
                               'core', 'native-probes', 'facts-probes', 'release-units', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
-                              'core-acceptance', 'core-lox', 'test-slow', 'incremental', 'check-cache', 'hand-probes', 'tls-suites', 'native-accept',
+                              'core-acceptance', 'core-lox', 'test-slow', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'tls-suites', 'native-accept',
                               'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'bench', 'difftest', 'check-docs', 'facts-value',
                               'runtime-conformance')),
 )
@@ -804,6 +804,7 @@ def plan(cfg, support):
     for lane, why in (
             ('incremental', 'body keys against result hashes over pairs of trees'),
             ('check-cache', 'development checks of every case: cold, verify every hit, reuse'),
+            ('fragment-cache', 'development fragments of every case: cold, verify every hit, reuse'),
             ('release-compile', 'ordinary release compilations, chunks of 24'),
             ('core-acceptance', 'executed shape probes in both tiers'),
             ('core-lox', 'frozen Lox inputs on core and LLVM'),
@@ -941,7 +942,7 @@ def prerequisites(lane, *, full):
     if lane == 'kova-check':
         needed.add('debug-units')
     if (needed & {'case-containment', 'threaded-fixture', 'case-classes'} or lane in (
-            'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'incremental', 'check-cache', 'hand-probes', 'ownership-fuzz',
+            'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
             'value-fuzz', 'matrix', 'core', 'core-acceptance', 'core-lox', 'facts-matrix', 'facts-value')):
         needed.add('release-build')
     return needed
@@ -1127,7 +1128,7 @@ def batch(g):
             raise ValueError('Zig format check failed')
 
     scope, diag, changed = set(), set(), set()
-    if runs.intersection((*CASE_LANES, 'kova-check', 'check-cache', 'case-classes')):
+    if runs.intersection((*CASE_LANES, 'kova-check', 'check-cache', 'fragment-cache', 'case-classes')):
         scope = case_names(git('ls-files', '-z', '--', 'tests/cases/'))
         if not scope:
             raise ValueError('no cases in the checkout')
@@ -1167,6 +1168,7 @@ def batch(g):
         'python-tests': partial(python_tests, g),
         'kova-check': partial(kova_check, g, debug, scope),
         'check-cache': partial(kova_check, g, prefix, scope, 'check-cache'),
+        'fragment-cache': partial(kova_check, g, prefix, scope, 'fragment-cache'),
         # The builds share the install folder, emptied before they start.
         'release-build': partial(zig, 'release-build', 'install', 'cases-runner', install=('kova', 'cases')),
         'threaded-fixture': partial(zig, 'threaded-fixture', 'kova-threads', install=('kova-threads',)),
@@ -1351,16 +1353,18 @@ def kova_check(g, prefix, scope, lane='kova-check'):
     g.start(lane)
     runner, kova = prefix / 'bin/cases', prefix / 'bin/kova'
     env = {}
-    if lane == 'check-cache':
+    if lane in ('check-cache', 'fragment-cache'):
+        what = lane.replace('-', ' ')
+        mode = 'cache-probe' if lane == 'check-cache' else 'fragment-probe'
         probe = g.run(lane, 'store', [sys.executable, ROOT / 'tools/incremental/replay_pairs.py',
-                                      'cache-probe', '--kova', kova])
-        if not probe.errors() and 'skip check cache: compiler built without the body store' in probe.summary:
+                                      mode, '--kova', kova])
+        if not probe.errors() and f'skip {what}: compiler built without the body store' in probe.summary:
             g.skip(lane, 'compiler built without the body store')
             return True
-        if probe.errors() or 'check cache: linked' not in probe.summary:
+        if probe.errors() or f'{what}: linked' not in probe.summary:
             g.finish(lane, probe.errors() or ['missing body store confirmation'])
             return False
-        env = {'KOVA_INTERNAL_CHECK_CACHE': '1', 'KOVA_INTERNAL_CONTAIN': '1'}
+        env = {'KOVA_INTERNAL_' + lane.upper().replace('-', '_'): '1', 'KOVA_INTERNAL_CONTAIN': '1'}
     step = g.run(lane, 'containment', [runner, '--check-cgroups'])
     failures = step.errors() or ([] if 'cases: cgroup v2 containment ready' in step.summary
                                  else ['missing cgroup v2 containment confirmation'])
@@ -1449,7 +1453,7 @@ def soundness_checks(g, kova, checks, runs):
     if 'incremental' in runs:
         checks['incremental'] = partial(g.check, 'incremental',
             [sys.executable, ROOT / 'tools/incremental/replay_pairs.py', 'suite', '--kova', kova],
-            validate=lambda lines: [verdicts.require(lines, r'incremental: 2[0-9]{3} pairs, [1-9][0-9]* hits, 0 stale')])
+            env={'KOVA_CACHE_VERIFY': '1'}, validate=lambda lines: [verdicts.require(lines, r'incremental: 2[0-9]{3} pairs, [1-9][0-9]* hits, 0 stale')])
     if 'hand-probes' in runs:
         checks['hand-probes'] = partial(hand_probes, g, kova, tools)
     if 'ownership-fuzz' in runs:

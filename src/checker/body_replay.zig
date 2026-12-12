@@ -1,0 +1,143 @@
+//! A declaration can reach the image planner with only its formals, cleanup
+//! requests and resolved calls. Keep its source until the fragment probe: a
+//! check hit need not have code for the image this build finally chooses.
+const std = @import("std");
+const A = std.mem.Allocator;
+const C = @import("../checked.zig");
+const F = @import("../facts.zig");
+const ast = @import("../ast.zig");
+const diag = @import("../diag.zig");
+const tables = @import("tables.zig");
+const job = @import("type_job.zig");
+const Types = @import("types.zig").Types;
+const Scratch = @import("../scratch_arena.zig");
+
+pub const Source = struct {
+    file: *const tables.FileScope,
+    root: F.BodyKey.Root,
+    params: []const ast.Param,
+    stmts: []const ast.Stmt,
+    start: u32,
+    end: u32,
+    close: u32,
+    test_io: ?C.Type,
+    header: @import("../checker.zig").Checker.Header,
+};
+
+pub const Summary = struct {
+    source: Source,
+    drops: []const F.ValueTypeId,
+    calls: []u32,
+};
+
+/// A private type job reads the now complete table. No additions or diagnostic
+/// state are published a second time. Reuse its prefix and row buffers.
+pub const Workspace = struct {
+    types: job.Workspace = .{},
+    rows: @import("facts.zig").Rows = .{},
+    scratch: Scratch = .{},
+
+    pub fn deinit(w: *Workspace) void {
+        w.types.deinit();
+        w.rows.deinit();
+        w.scratch.deinit();
+    }
+
+    pub fn materialize(w: *Workspace, a: A, table: *const tables.Table, summary: Summary) !C.Body {
+        defer w.scratch.reset(1024 * 1024);
+        const tmp = w.scratch.allocator();
+        var work: job.Job = .{ .scratch = tmp };
+        var local: Types = undefined;
+        var errors: diag.List = .{ .arena = tmp };
+        var warnings: diag.List = .{ .arena = tmp };
+        const view = try work.begin(table, &local, &w.types, &errors);
+        defer {
+            local.list.shrinkRetainingCapacity(work.prefix);
+            w.types.list = local.list;
+        }
+        const s = summary.source;
+        const sig = if (s.root.test_) null else table.sigAt(s.root.ordinal);
+        const result = try @import("declarations.zig").checkBody(a, tmp, &w.rows, &errors, &warnings, s.file, &view, s.root, sig, s.params, s.test_io, s.stmts, s.end, s.start, s.close, s.header.test_decl, s.header);
+        if (errors.items.items.len != 0 or warnings.items.items.len != 0) @panic("cached check did not reproduce");
+        var targets: Targets = .{ .calls = summary.calls };
+        const copier: @import("../instances.zig").Copier(*Targets) = .{ .arena = a, .ctx = &targets };
+        const body = try copier.body(result.body);
+        std.debug.assert(targets.calls.len == 0);
+        return body;
+    }
+};
+
+/// No type substitution in a concrete declaration. The normal specialization
+/// walk has already resolved every call, in traversal order, for this build.
+const Targets = struct {
+    calls: []const u32,
+
+    pub fn ty(_: *Targets, t: C.Type) !C.Type {
+        return t;
+    }
+    pub fn call(t: *Targets, _: C.Call) !u32 {
+        defer t.calls = t.calls[1..];
+        return t.calls[0];
+    }
+    pub fn funcValue(_: *Targets, _: @FieldType(C.Expr.Kind, "func"), _: C.Type) !u32 {
+        unreachable;
+    }
+    pub fn hashed(_: *Targets) void {
+        unreachable;
+    }
+    pub fn tableOf(_: *Targets, _: C.Type, _: u32) !u32 {
+        unreachable;
+    }
+};
+
+/// The compact plan describes whole-value cleanup followed by direct calls.
+/// Anything with additional discovery effects (outlines, witnesses, C,
+/// comparisons, constant pools, etc.) keeps the ordinary checked body.
+pub fn simple(b: C.Body) !bool {
+    if (b.anons.len != 0 or b.calls_c or b.formats.len != 0) return false;
+    const facts = b.facts orelse return false;
+    if (facts.template.tracked_parts.len != 0 or facts.template.replacements.len != 0) return false;
+    for (facts.template.boundaries) |boundary| if (boundary.adjustment == .adapt_callback) return false;
+    var v: Simple = .{};
+    const w: Simple.Walk = .{ .hooks = &v };
+    for (b.stmts) |st| try w.of(st);
+    return v.ok;
+}
+
+const Simple = struct {
+    ok: bool = true,
+    const Walk = @import("../checked_walk.zig").Walk(*Simple, false);
+
+    pub fn stmt(v: *Simple, w: Walk, st: C.Stmt) A.Error!void {
+        if (!v.ok) return;
+        switch (st) {
+            .assign => |x| if (x.func != null or x.bind != null or x.path.len != 0) {
+                v.ok = false;
+            },
+            .local, .call, .eval, .block, .@"if", .loop, .@"break", .@"continue", .ret, .range, .each, .panic => {},
+            else => v.ok = false,
+        }
+        try w.parts(st);
+    }
+    pub fn expression(v: *Simple, w: Walk, x: *const C.Expr) A.Error!void {
+        if (!v.ok) return;
+        const stack = @import("../host/fresh_stack.zig");
+        if (stack.low()) return stack.call(expression, .{ v, w, x });
+        switch (x.kind) {
+            .binary => |b| switch (b.op) {
+                .eq, .ne, .lt, .le, .gt, .ge => v.ok = false,
+                else => {},
+            },
+            .int, .float, .bool, .local, .moved, .neg, .not, .bit_not, .select, .convert, .call, .field, .struct_lit, .variant, .@"if", .null, .wrap, .payload, .error_of, .ok, .fail, .default, .ref, .place_bound, .str_len, .list_index, .list_slice, .as_slice, .array_slice, .wrap_convert, .bits_convert => {},
+            else => v.ok = false,
+        }
+        try w.parts(x.kind);
+    }
+    pub fn call(v: *Simple, w: Walk, c: C.Call) A.Error!void {
+        if (c.through != null) v.ok = false;
+        try w.of(c.args);
+    }
+    pub fn funcValue(_: *Simple, _: @FieldType(C.Expr.Kind, "func"), _: C.Type) A.Error!void {
+        unreachable;
+    }
+};

@@ -48,6 +48,7 @@ pub const Order = struct {
 pub const Entry = struct {
     function: u32,
     name: image.Name,
+    summary: ?*const @import("../checker/body_replay.zig").Summary = null,
     shape: ?G.Shape = null,
     yielded: ?F.ValueTypeId = null,
     result: F.ValueTypeId = .{ .source = .void },
@@ -291,16 +292,19 @@ pub const Plan = struct {
             if (p.module.functionAt(e.function).c_call_mark != .blocks or e.shape == null) continue;
             const body: G.Entry = @fromBackingInt(@intCast(p.entries.items.len));
             const run: G.Entry = @fromBackingInt(@backingInt(body) + 1);
+            // Only the body can replay the declaration. The wrapper and runner
+            // are synthesized even when the checker reused a summary.
             var copy = e;
             copy.handoff = .body;
-            copy.name = .{ .scope = Handoff.scope, .spelling = try std.fmt.allocPrintSentinel(p.a, "b{d}", .{e.function}, 0) };
+            copy.name = try p.internalName(Handoff.scope, "b{s}", .{e.name.spelling});
             try p.entries.append(p.a, copy);
-            copy.handoff = .{ .run = body };
-            copy.name = .{ .scope = Handoff.scope, .spelling = try std.fmt.allocPrintSentinel(p.a, "r{d}", .{e.function}, 0) };
-            copy.shape = @import("handoff.zig").run_shape;
-            // The runner reads every lane from its record: no code lane of the body's.
-            copy.code_params = &.{};
-            try p.entries.append(p.a, copy);
+            try p.entries.append(p.a, .{
+                .function = e.function,
+                .name = try p.internalName(Handoff.scope, "r{s}", .{e.name.spelling}),
+                .shape = @import("handoff.zig").run_shape,
+                .handoff = .{ .run = body },
+            });
+            p.entries.items[i].summary = null;
             p.entries.items[i].handoff = .{ .wrapper = .{ .body = body, .run = run } };
             p.handoff_entries += 2;
         }
@@ -1252,12 +1256,6 @@ pub const Plan = struct {
         };
         for (p.imports.items) |r| if (eq.eql(r.name, n)) return true;
         for (p.callbacks.items) |r| if (eq.eql(r.name, n)) return true;
-        if (std.mem.eql(u8, n.scope, Handoff.scope) and n.spelling.len > 1) {
-            const i = std.fmt.parseInt(u32, n.spelling[1..], 10) catch return false;
-            const e = p.index.get(i) orelse return false;
-            const h = (p.entries.items[@backingInt(e)].handoff orelse return false).wrapper;
-            return eq.eql(p.entries.items[@backingInt(h.body)].name, n) or eq.eql(p.entries.items[@backingInt(h.run)].name, n);
-        }
         const i = if (std.mem.eql(u8, n.scope, "kova"))
             p.identities.get(n.spelling) orelse return false
         else if (std.mem.eql(u8, n.scope, "core function") and n.spelling.len > 1 and n.spelling[0] == 'f')
@@ -1713,8 +1711,18 @@ fn discover(p: *Plan) !void {
             }
             if (p.entries.items[i].shape == null) try p.gap(f.name, null, "entry signature");
             if (f.reader_read != null and !readerShape(module.typeDecls(), facts, ret)) try p.gap(f.name, null, "Reader.read signature");
-            var check: Scan = .{ .plan = p, .function = p.entries.items[i].function, .name = f.name, .cursor = .init(facts), .anons = f.body.anons, .result = ret };
-            try check.body(f.body);
+            const summary = if (@import("../result_hashes.zig").active) |state| if (state.cache) |cache| cache.summaries.getPtr(facts.key.root) else null else null;
+            if (summary) |s| {
+                // Keep every request, even one already made by another body.
+                // The planner still owns order, deduplication and discovery
+                // inside the recipes themselves.
+                p.entries.items[i].summary = s;
+                for (s.drops) |ty| if (!try p.requireDrop(ty)) try p.gap(f.name, .root, "cleanup target layout");
+                for (s.calls) |callee| try p.request(callee);
+            } else {
+                var check: Scan = .{ .plan = p, .function = p.entries.items[i].function, .name = f.name, .cursor = .init(facts), .anons = f.body.anons, .result = ret };
+                try check.body(f.body);
+            }
         } else {
             try p.gap(f.name, null, "body facts absent");
             try p.unresolvedEdge(f.identity orelse f.name, null, "body facts absent");
@@ -1725,6 +1733,17 @@ fn discover(p: *Plan) !void {
     try p.addVisits(&p.key_book, p.key_recipes.items);
     try p.addVisits(&p.clone_book, p.clone_recipes.items);
     try p.addVisits(&p.display_book, p.display_entries.items);
+}
+
+/// A fragment miss still owes the normal coverage checks. All its requests
+/// were made at discovery, so validation cannot extend the frozen image.
+pub fn validate(p: *const Plan, entry: Entry, body: C.Body) !?Gap {
+    var view = p.*;
+    view.gaps = .empty;
+    var check: Scan = .{ .plan = &view, .validation_only = true, .function = entry.function, .name = p.module.functionAt(entry.function).name, .cursor = .init(body.facts.?), .anons = &.{}, .result = entry.result };
+    try check.body(body);
+    std.debug.assert(view.entries.items.len == p.entries.items.len and view.cleanupCount() == p.cleanupCount());
+    return if (view.gaps.items.len == 0) null else view.gaps.items[0];
 }
 
 const lane_recipes = std.StaticStringMap(Intrinsic.Vector.Op).initComptime(.{
@@ -1928,6 +1947,9 @@ const Scan = struct {
     name: []const u8,
     cursor: Cursor,
     result: F.ValueTypeId,
+    // Replaying a summary has already requested every drop and direct call.
+    // Validation must not grow a map shared with the frozen plan.
+    validation_only: bool = false,
     output_input: ?F.OccId = null,
     anons: []const C.Anon = &.{},
     lexical_path: ?[]const u8 = null,
@@ -1969,6 +1991,7 @@ const Scan = struct {
                 try s.gap(.root, try std.fmt.allocPrint(s.plan.a, "cleanup action {s} on {s}", .{ @tagName(action.kind), @tagName(action.target) }));
                 continue;
             }
+            if (s.validation_only) continue;
             if (action.kind == .drop_remainder) {
                 if (!try s.plan.requireDrop(V.remainderType(facts, action).?)) {
                     try s.gap(.root, "owned item-run remainder layout");
@@ -3454,7 +3477,11 @@ const Scan = struct {
         defer s.cursor.finish(id);
         if (c.through == null and c.func >= s.plan.module.functionCount()) {
             try s.blockedEdge(id, "unresolved call entry");
-        } else if (c.through == null) try s.plan.request(c.func);
+        } else if (c.through == null) {
+            if (s.validation_only) {
+                std.debug.assert(s.plan.index.contains(c.func));
+            } else try s.plan.request(c.func);
+        }
         // The checked owning edges number the callee after its operands.
         // Resolve its declared prototype without visiting any computations.
         var after = s.cursor;

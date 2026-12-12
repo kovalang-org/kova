@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check fixed pairs, seeded mutations, or pairs of package revisions for stale hits."""
 import argparse
+import json
 import os
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -112,6 +114,16 @@ def fixed(kova):
                     rows.append(results.dump(kova, Path(tmp) / 'pkg', form, clean=case not in ('H6', 'early-error') or i == 1))
             witness(case, *rows)
             yield case + '/' + form, results.compare(*rows)
+    with tempfile.TemporaryDirectory() as tmp:
+        pkg = Path(tmp) / 'pkg'
+        copy_package(ROOT / 'tests/cases/c-abi/c_call_mark_handoff', pkg)
+        before = results.dump(kova, pkg, 'build')
+        write(pkg, {'src/a.kova': 'pub fn added() u32 {\n    return 3\n}\n'})
+        after = results.dump(kova, pkg, 'build')
+        wrappers = [key for key, row in before.rows.items() if row.name.startswith('core blocking|') and row.name.endswith('3:hop')]
+        if before.image != 'pic' or len(wrappers) != 2 or not all(key in after.rows for key in wrappers):
+            raise RuntimeError('missing or renumbered blocking C wrapper')
+        yield 'blocking C wrapper after unrelated declaration', results.compare(before, after)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         write(root, {'libs/nums/kova.toml': holes.NUMS, 'libs/nums/src/nums.kova': holes.NUMS_SRC})
@@ -242,9 +254,117 @@ def cache_probe(kova):
     print('check cache: linked')
 
 
+def generated_entry_probe(kova, root, env):
+    """Introduce generated entries after caching callers of the original ones."""
+    def check(pkg, edit):
+        def fragments(cache):
+            path = root / 'rows'
+            options = dict(env, KOVA_CACHE=cache, KOVA_INTERNAL_RESULT_HASHES=str(path),
+                           KOVA_INTERNAL_RESULT_HASHES_ONLY='1')
+            subprocess.run([kova, 'test', '.'], cwd=pkg, env=options, capture_output=True, check=True, timeout=60)
+            return [line for line in path.read_text().splitlines() if line.startswith('frag\t')]
+
+        fragments('1')
+        write(pkg, edit)
+        fresh = fragments('0')
+        if not fresh or fresh != fragments('1'):
+            raise RuntimeError(f'{pkg.name}: cached test fragments differ after adding an entry')
+
+    # A second test using real I/O introduces a blocking wrapper and runner.
+    blocking = root / 'blocking'
+    copy_package(ROOT / 'tests/cases/c-abi/c_call_mark_handoff_entries', blocking)
+    write(blocking, {'src/entry.test.kova': '#c(blocks)\ntest "handoff" {\n    set_stamp(3)\n}\n'})
+    check(blocking, {'src/real.test.kova': 'import std\n\ntest "real" (io: std::Io) {\n    taskgroup (io) {\n        spawn set_stamp(3)\n    }\n}\n'})
+
+    # An earlier callback must not take the symbol cached callers use for widen,
+    # even if the first spelling interned for the C type changes too.
+    def callback(name, call, offset):
+        return f'''import c
+import std::testing
+
+export fn {name}(byte: u8) i32 {{
+    return i32(byte) + {offset}
+}}
+
+#c(never_blocks)
+test "{name}" {{
+    testing::expect(c::{call}({name}) == {200 + offset})
+}}
+'''
+
+    callbacks = root / 'callbacks'
+    write(callbacks, {'kova.toml': holes.TOML.format('callbacks'),
+                      'c.h': '#include <stdint.h>\n'
+                             'static inline int call_char(int (*f)(char)) { return f((char)200); }\n'
+                             'static inline int32_t alias_char(int32_t (*f)(char)) { return f((char)200); }\n',
+                      'src/c.test.kova': callback('widen', 'call_char', 0)})
+    check(callbacks, {'src/b.test.kova': callback('other', 'call_char', 1)})
+    check(callbacks, {'src/a.test.kova': callback('first', 'alias_char', 2)})
+
+    # Linux u64 is unsigned long. Adapting unsigned long long needs a C bridge.
+    def bridge(name, expected):
+        return f'''import c
+import std::ptr
+import std::testing
+
+#c(never_blocks)
+test "{name}" {{
+    let f: export fn(u64) u64 = c::{name}
+    testing::expect(ptr::call(f, u64(4)) == {expected})
+}}
+'''
+
+    bridges = root / 'bridges'
+    write(bridges, {'kova.toml': holes.TOML.format('bridges'),
+                    'c.h': 'static inline unsigned long long twice(unsigned long long n) { return n * 2; }\n'
+                           'static inline unsigned long long once(unsigned long long n) { return n; }\n',
+                    'src/b.test.kova': bridge('twice', 8)})
+    check(bridges, {'src/a.test.kova': bridge('once', 4)})
+
+
+def fragment_probe(kova):
+    """Require both a semantic summary and a fragment hit for each unchanged body."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, XDG_CACHE_HOME=tmp, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
+        src = Path(tmp) / 'test.kova'
+        for mode, value, hits in [('prime', 1, 0), ('verify', 2, 2), ('reuse', 2, 4)]:
+            src.write_text(f'fn answer() u8 {{\n    return {value}\n}}\n\nfn main() u8 {{\n    return answer()\n}}\n')
+            env['KOVA_CACHE_VERIFY'] = '1' if mode == 'verify' else '0'
+            p = subprocess.run([kova, 'run', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+            if p.returncode != value or p.stdout:
+                raise RuntimeError(f'{mode}: {p}')
+            if mode == 'prime' and 'fragment cache: linked=false' in p.stderr:
+                print('skip fragment cache: compiler built without the body store')
+                return
+            if p.stderr != f'fragment cache: linked=true gets=4 hits={hits} written={4 - hits}\n':
+                raise RuntimeError(f'{mode}: {p.stderr}')
+        # The summary is shared, but a hosted fragment cannot supply a written image.
+        p = subprocess.run([kova, 'build', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+        if p.returncode or p.stderr != 'fragment cache: linked=true gets=4 hits=2 written=2\n':
+            raise RuntimeError(f'new form: {p}')
+        if sys.platform == 'linux':
+            generated_entry_probe(kova, Path(tmp), env)
+        # Coverage and specialization reports describe complete checked trees.
+        reports = Path(tmp) / 'reports'
+        reports.mkdir()
+        env.pop('KOVA_INTERNAL_CACHE_STATS')
+        env['KOVA_INTERNAL_BACKEND_REPORT'] = str(reports)
+        env['KOVA_INTERNAL_INSTANCE_CENSUS'] = '1'
+        observations = []
+        for flags in (['--no-cache'], []):
+            p = subprocess.run([kova, 'build', src.name, *flags], cwd=tmp, env=env,
+                               capture_output=True, text=True, timeout=60, check=True)
+            report, = reports.glob('*.jsonl')
+            observations.append((json.loads(report.read_text())['nonempty_roots'], p.stderr))
+            report.unlink()
+        if observations[0] != observations[1]:
+            raise RuntimeError(f'incomplete reports on a warm build: {observations}')
+    print('fragment cache: linked')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('fixed', 'mutations', 'commits', 'suite', 'cache-probe'))
+    parser.add_argument('mode', choices=('fixed', 'mutations', 'commits', 'suite', 'cache-probe', 'fragment-probe'))
     parser.add_argument('--kova', type=Path, required=True)
     parser.add_argument('--pkg', type=Path, default=Path('bench/lox/kova'))
     parser.add_argument('--std', type=Path, help='mutate this std instead of the package')
@@ -258,6 +378,8 @@ def main():
     args.kova = args.kova.resolve()
     if args.mode == 'cache-probe':
         return cache_probe(args.kova)
+    if args.mode == 'fragment-probe':
+        return fragment_probe(args.kova)
     total = stale = hits = 0
 
     def check(pairs):

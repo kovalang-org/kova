@@ -452,7 +452,11 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const hashes = @import("result_hashes.zig");
     const prior = hashes.active;
     var local: hashes.State = .{ .a = arena, .contain = true };
-    var db = @import("body_store.zig").Store.forBuild(arena, io, env, cmd != .check or release or opts.fresh or opts.codes != null or opts.internals.items.len != 0 or runtime == .sanitized);
+    // Reports inspect full checked bodies or measure work that a hit skips.
+    const inspect = llvm_ir != null or opts.spill_path != null or env.contains("KOVA_INTERNAL_OPT") or
+        env.contains("KOVA_INTERNAL_OPT_REPORT") or env.contains("KOVA_INTERNAL_BACKEND_REPORT") or
+        env.contains("KOVA_INTERNAL_INSTANCE_CENSUS");
+    var db = @import("body_store.zig").Store.forBuild(arena, io, env, inspect or release or opts.fresh or opts.codes != null or opts.internals.items.len != 0 or runtime == .sanitized);
     defer db.close();
     if (db.handle != null) {
         const state = prior orelse &local;
@@ -465,7 +469,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     defer {
         if (env.contains("KOVA_INTERNAL_CACHE_STATS")) {
             const stats = db.stats();
-            std.debug.print("check cache: linked={} gets={d} hits={d} written={d}\n", .{ @import("cache_options").body_store, stats.gets, stats.hits, stats.written });
+            std.debug.print("{s} cache: linked={} gets={d} hits={d} written={d}\n", .{ if (cmd == .check) "check" else "fragment", @import("cache_options").body_store, stats.gets, stats.hits, stats.written });
         }
         if (prior) |state| state.store_handle = null;
         hashes.active = prior;

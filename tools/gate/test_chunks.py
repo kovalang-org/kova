@@ -154,7 +154,7 @@ class Chunks(unittest.TestCase):
             # No threaded probe runs, so neither does the build of `kova-threads`.
             self.assertEqual(skipped, {'threaded-fixture', 'sanitized-runtime', 'written-static', 'test-slow',
                                        'native-probes', 'release-units', 'native-accept', 'bench', 'tls-suites',
-                                       'incremental', 'check-cache', 'hand-probes', 'ownership-fuzz', 'value-fuzz', 'matrix', 'release-compile', 'facts',
+                                       'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz', 'value-fuzz', 'matrix', 'release-compile', 'facts',
                                        'facts-probes', 'facts-matrix', 'facts-value', 'core-acceptance', 'core-lox',
                                        'linux-arm64-16k', 'runtime-conformance'})
 

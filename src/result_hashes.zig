@@ -40,8 +40,9 @@ pub const State = struct {
     summaries_only: bool = false,
     store_handle: ?*@import("body_store.zig").Store = null,
     cache: ?*@import("checker/check_cache.zig").Cache = null,
+    functions: image.NameMap(u32) = .empty,
     recipes: image.NameMap(fp.Body) = .empty,
-    operators: image.NameMap(std.ArrayList(store.Key)) = .empty,
+    operators: image.NameMap(std.ArrayList(u32)) = .empty,
     files: std.StringHashMapUnmanaged([]const Span) = .empty,
     by_label: std.StringHashMapUnmanaged(store.Key) = .empty,
     /// Formatting precedes checking. Keep its input distinct from the clean
@@ -102,7 +103,7 @@ pub const State = struct {
     pub fn operator(s: *State, name: image.Name, callee: u32) !void {
         const slot = try s.operators.getOrPut(s.a, name);
         if (!slot.found_existing) slot.value_ptr.* = .empty;
-        try slot.value_ptr.append(s.a, s.keys.?.body(callee).key);
+        try slot.value_ptr.append(s.a, callee);
     }
     pub fn write(s: *State, io: Io, path: []const u8) !void {
         if (s.contain) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "contain\t{d}\t{d}", .{ s.reads, s.outside }));
@@ -204,6 +205,10 @@ pub const Scope = struct {
         body.publishable = false;
         w.diagnosed_body = true;
         if (s.dumping) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "diagnostic\t{x}\t{x}\t{d}", .{ &body.key, &key, w.diagnostic_only }));
+    }
+
+    pub fn reject(w: *Scope) void {
+        w.id.get(&w.s.keys.?).publishable = false;
     }
 
     pub fn end(w: *Scope) void {
@@ -457,6 +462,21 @@ pub fn noteChecked(diags: []const diag.Diagnostic, files: []const *const diag.So
 pub fn prepareRecipes(p: *const plan.Plan) !void {
     const s = active orelse return;
     const keys = &s.keys.?;
+    const names = &s.functions;
+    names.clearRetainingCapacity();
+    s.operators.clearRetainingCapacity();
+    for (p.entries.items) |e| try names.put(s.a, e.name, e.function);
+    for (p.exports.items) |e| try names.put(s.a, e.name, e.function);
+    for (p.callbacks.items) |cb| switch (cb.target) {
+        .kova => |target| try names.put(s.a, cb.name, target.function),
+        .forward => {}, // C to C, no Kova body.
+    };
+    for (p.closures.items) |c| switch (c.binding) {
+        inline .lexical, .named => |x| try names.put(s.a, c.name, x.function),
+        .dynamic => {},
+    };
+    for (p.passes.items) |x| try names.put(s.a, x.name, x.function);
+    for (p.tasks.items) |t| for (t.names) |n| try names.put(s.a, n, t.parent);
     const recipes = &s.recipes;
     recipes.clearRetainingCapacity();
     for (p.key_recipes.items) |r| try recipes.put(s.a, r.name, try recipeKey(keys, &.{r.ty}));
@@ -506,44 +526,41 @@ pub fn watchRecipe(name: image.Name) !?*Scope {
     return watch(.{ .recipe = s.recipes.getPtr(name).? }, "recipe");
 }
 
-/// The fragments of an image of form `form`.
-pub fn noteFragments(form: []const u8, p: *const plan.Plan, fragments: []const image.Fragment) !void {
-    const s = active orelse return;
+fn imageForm(p: *const plan.Plan) []const u8 {
+    return if (p.library) "library" else if (p.system_link) "pic" else if (p.hosted()) "hosted" else "written";
+}
+
+/// The probe and the differential dump must agree on every input, including
+/// whether C entries have wrappers and whether the dev passes run at all.
+pub fn fragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
     const keys = &s.keys.?;
+    const body = if (s.functions.get(own)) |i| keys.body(i) else s.recipes.getPtr(own) orelse return null;
+    if (!body.publishable) return null;
+    if (body.instance_of) |i| if (!keys.body(i).publishable) return null;
+    var k = store.KeyBuilder.init(body.key, "fragment", "1");
+    k.add(imageForm(p));
+    k.add(&.{ @intFromBool(p.handoff_entries != 0), @intFromBool(p.operators.items.len != 0), @intFromBool(p.checked_heap) });
+    k.add(own.scope);
+    k.add(own.spelling);
+    if (s.operators.get(own)) |ops| for (ops.items) |i| {
+        const op = keys.body(i);
+        if (!op.publishable) return null;
+        k.add(&op.key);
+    };
+    return k.finish();
+}
+
+pub fn noteFragments(p: *const plan.Plan, fragments: []const image.Fragment) !void {
+    const s = active orelse return;
+    const form = imageForm(p);
     if (!s.dumping) return;
-    var names: image.NameMap(u32) = .empty;
-    for (p.entries.items) |e| try names.put(s.a, e.name, e.function);
-    for (p.exports.items) |e| try names.put(s.a, e.name, e.function);
-    for (p.callbacks.items) |cb| switch (cb.target) {
-        .kova => |target| try names.put(s.a, cb.name, target.function),
-        .forward => {}, // C to C, no Kova body.
-    };
-    for (p.closures.items) |c| switch (c.binding) {
-        inline .lexical, .named => |x| try names.put(s.a, c.name, x.function),
-        .dynamic => {},
-    };
-    for (p.passes.items) |x| try names.put(s.a, x.name, x.function);
-    for (p.tasks.items) |t| for (t.names) |n| try names.put(s.a, n, t.parent);
     for (fragments) |f| {
         const own = for (f.symbols) |sym| switch (sym.linkage) {
             .global, .exported => |d| break d.name,
             else => {},
         } else continue;
-        if (std.mem.eql(u8, own.scope, "core constant")) continue;
-        const key = if (names.get(own)) |i| blk: {
-            const body = keys.body(i);
-            if (!body.publishable) continue;
-            break :blk body.key;
-        } else if (s.recipes.get(own)) |recipe| blk: {
-            if (!recipe.publishable) continue;
-            break :blk recipe.key;
-        } else continue;
-        var k = store.KeyBuilder.init(key, "fragment", "1");
-        k.add(form);
-        k.add(own.scope);
-        k.add(own.spelling);
-        if (s.operators.get(own)) |ops| for (ops.items) |op| k.add(&op);
-        const l = try std.fmt.allocPrint(s.a, "{s}|{s}\t{x}", .{ own.scope, own.spelling, &k.finish() });
+        const key = fragmentKey(s, p, own) orelse continue;
+        const l = try std.fmt.allocPrint(s.a, "{s}|{s}\t{x}", .{ own.scope, own.spelling, &key });
         var code: Blake3 = .init(.{});
         var data: Blake3 = .init(.{});
         var pc: Blake3 = .init(.{});

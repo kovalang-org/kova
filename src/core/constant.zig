@@ -108,7 +108,7 @@ pub const Pool = struct {
     pointer: image.Kind,
     objects: std.ArrayHashMapUnmanaged(G.Static, image.Name, Contents, true) = .empty,
     /// The digests the objects' names spell.
-    spelled: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    spelled: std.AutoHashMapUnmanaged(u64, usize) = .empty,
 
     pub const scope = "core constant";
 
@@ -125,7 +125,7 @@ pub const Pool = struct {
             slot.key_ptr.* = .{ .bytes = try p.a.dupe(u8, s.bytes), .alignment = s.alignment, .texts = texts };
             var digest = Contents.digest(s);
             while (p.spelled.contains(digest)) digest +%= 1;
-            try p.spelled.put(p.a, digest, {});
+            try p.spelled.put(p.a, digest, slot.index);
             slot.value_ptr.* = .{ .scope = scope, .spelling = try std.fmt.allocPrintSentinel(p.a, "{x:0>16}", .{digest}, 0) };
         }
         return slot.value_ptr.*;

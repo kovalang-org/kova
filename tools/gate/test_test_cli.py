@@ -1208,6 +1208,7 @@ class GatePlan(unittest.TestCase):
                 ('main', 'native-probes', {'release-build', 'threaded-fixture', 'native-probes'}),
                 ('full', 'incremental', {'release-build', 'incremental'}),
                 ('full', 'check-cache', {'release-build', 'check-cache'}),
+                ('full', 'fragment-cache', {'release-build', 'fragment-cache'}),
                 ('full', 'release-compile', {'release-build', 'case-containment', 'release-compile'}),
                 ('full', 'facts-matrix', {'release-build', 'facts-matrix'})):
             cfg = configure(tier, only, Diff(()), Path('/missing.jsonl'))
@@ -1259,7 +1260,7 @@ class GatePlan(unittest.TestCase):
         self.assertTrue(all(line.startswith('  run  ') for line in lines[1:-1]))
         self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, facts-matrix, release-compile, facts-probes, release-units, '
                                     'facts, sanitized-runtime, written-static, core-acceptance, core-lox, '
-                                    'incremental, check-cache, hand-probes, tls-suites, native-accept, linux-arm64-16k, bench, facts-value, '
+                                    'incremental, check-cache, fragment-cache, hand-probes, tls-suites, native-accept, linux-arm64-16k, bench, facts-value, '
                                     'runtime-conformance')
 
     def test_dry_run_selects_hand_probes_only_in_full(self):

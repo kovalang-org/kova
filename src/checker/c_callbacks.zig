@@ -193,22 +193,25 @@ fn named(c: *Checker, e: *const ast.Expr, i: u32, want: Type, ft: *const FnType)
     if (ours != null) return c.new(want, .{ .c_function = try fn_pointers.entryOf(c, i, want) });
     const h = c.file.c.?;
     const ts = c.table.list;
-    const k = for (0..ts.cCount(h, .callbacks)) |k| {
+    for (0..ts.cCount(h, .callbacks)) |k| {
         const cb = ts.cEntry(h, .callbacks, k);
-        if (cb.sig == i and std.mem.eql(u8, cb.type.spelling, ft.spelling)) break k;
-    } else try ts.addC(h, .callbacks, .{ .sig = i, .type = ft });
-    return c.new(want, .{ .c_function = try callbackSymbol(c.arena, h, k) });
+        if (cb.func == i and std.mem.eql(u8, cb.type.spelling, ft.spelling)) return c.new(want, .{ .c_function = cb.symbol });
+    }
+    // Cached callers need the same symbol regardless of callback order or
+    // which typedef first interned this C type. Nullability is not ABI.
+    const module = try @import("tables.zig").cModule(c.arena, sig.src.module);
+    const pointer = if (want.isOptional()) want.item() else want;
+    const identity = try @import("body_identity.zig").concreteType(c.arena, c.table.types(), pointer);
+    const ty = try std.fmt.allocPrint(c.arena, "{x}", .{identity orelse ft.spelling});
+    const symbol = try std.fmt.allocPrint(c.arena, "{f}", .{symbols.name(.cb_side_, .{ h.prefix, module, sig.short, ty })});
+    _ = try ts.addC(h, .callbacks, .{ .func = i, .type = ft, .symbol = symbol });
+    return c.new(want, .{ .c_function = symbol });
 }
 
 /// The type taken, `want`, of C function type `ft`, as a message shows it: an `export fn`
 /// type as written, one of C's as C writes it.
 fn taken(c: *Checker, want: Type, ft: *const FnType) ![]const u8 {
     return if (fn_pointers.oursOf(c.table.types(), ft) != null) c.tn(want) else ft.spelling;
-}
-
-/// The symbol of callback `k` of `h`'s (see `c_header.Header.callbacks`).
-pub fn callbackSymbol(arena: Allocator, h: *const c_header.Header, k: usize) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{f}", .{symbols.name(.cb_side_, .{ h.prefix, k })});
 }
 
 /// What C sees of `export fn` `i`, or null where its signature had an error.

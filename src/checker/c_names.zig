@@ -374,7 +374,12 @@ pub fn pointerBridge(c: *Checker, h: *c_header.Header, ft: *const c_header.FnTyp
             if (call.native) |other| if (std.mem.eql(u8, name, other)) return call.symbol;
         } else if (call.native == null) return call.symbol;
     }
-    const name = try c.print("{f}", .{symbols.name(.ptr_call_, .{ h.prefix, count })});
+    // A named bridge has one prototype in this header. Cached code can
+    // import it directly. Indirect calls only use a local prototype index.
+    const name = if (native) |n|
+        try c.print("{f}", .{symbols.name(.ptr_call_, .{ h.prefix, n })})
+    else
+        try c.print("{f}", .{symbols.name(.ptr_call_, .{ h.prefix, count })});
     const params = try c.arena.alloc(C.ExternType, ft.params.len);
     for (params, ft.params) |*t, p| t.* = try externType(c.table.list, h, c.src, p);
     const ret = try externType(c.table.list, h, c.src, ft.result);
@@ -826,9 +831,7 @@ pub fn headers(arena: Allocator, files: []const FileScope, ts: *Types) ![]const 
         }
         const lc = f.src.lineCol(f.c_import.?);
         const asked: c_header.Where = .{ .file = f.src.name, .line = lc.line, .col = lc.col, .text = f.src.lineText(lc.line) };
-        const callbacks = try arena.alloc(C.Callback, h.callbacks.items.len);
-        for (callbacks, h.callbacks.items, 0..) |*cb, x, k| cb.* = .{ .func = x.sig, .type = x.type, .symbol = try c_callbacks.callbackSymbol(arena, h, k) };
-        try out.append(arena, .{ .path = h.path, .shown = h.shown, .dep = h.dep, .in_std = std.mem.eql(u8, h.prefix, "std"), .asked = asked, .table = t, .names = h.used.keys(), .externs = externs.items, .macro_fields = h.macro_fields.items, .callbacks = callbacks, .pointer_calls = h.pointer_calls.items });
+        try out.append(arena, .{ .path = h.path, .shown = h.shown, .dep = h.dep, .in_std = std.mem.eql(u8, h.prefix, "std"), .asked = asked, .table = t, .names = h.used.keys(), .externs = externs.items, .macro_fields = h.macro_fields.items, .callbacks = h.callbacks.items, .pointer_calls = h.pointer_calls.items });
     }
     return out.items;
 }

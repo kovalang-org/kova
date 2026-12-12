@@ -75,6 +75,7 @@ See [README](README.md) for the pipeline and entry points.
 ## checker
 
 - [`body_identity.zig`](checker/body_identity.zig) — Symbolic names from declaration and interning facts.
+- [`body_replay.zig`](checker/body_replay.zig) — A declaration can reach the image planner with only its formals, cleanup requests and resolved calls.
 - [`branch_let.zig`](checker/branch_let.zig) — A value selected once belongs in a definite-assignment `let`.
 - [`c_borrow.zig`](checker/c_borrow.zig) — The arguments of a call of a C function (design/c-abi.md, Calling C): a number or a C struct by value, and for a pointer parameter, what C borrows for the call.
 - [`c_callbacks.zig`](checker/c_callbacks.zig) — Check C function pointer types and callbacks passed to C.
@@ -82,7 +83,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`c_reach.zig`](checker/c_reach.zig) — Track which checked bodies reach C so a declaration marked `#c` can be rejected if it never does.
 - [`c_structs.zig`](checker/c_structs.zig) — C structs and unions (design/c-abi.md, C structs, unions and function pointers): a struct or union of a package's `c.h`, named `c::struct_timespec`, `c::union_sigval` or by its typedef, `c::div_t`, is a type of the module, made the first time it is named (see `recordType`), whose fields are C's, any word after the `.`, a reserved word included.
 - [`calls.zig`](checker/calls.zig) — Calls: calls and their arguments, method calls, module paths, `std::ptr` and `std::mem`.
-- [`check_cache.zig`](checker/check_cache.zig) — Development checks only.
+- [`check_cache.zig`](checker/check_cache.zig) — Development checks and image planning.
 - [`concurrency.zig`](checker/concurrency.zig) — Concurrency: `lock`, `taskgroup`, `spawn`, what tasks borrow, channels.
 - [`declarations.zig`](checker/declarations.zig) — Pass 1 and the body driver: imports, `Resolver`, `collect`, signatures, `main`'s and tests' parameters, `checkBody`.
 - [`declared_operators.zig`](checker/declared_operators.zig) — Declarations and exact-match resolution for operators on named values.
@@ -184,6 +185,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`emit.zig`](core/emit.zig) — Lay out x86-64 frames and encode machine instructions and allocation edits.
 - [`emit_arm64.zig`](core/emit_arm64.zig) — Lay out arm64 frames and encode the selected instructions and allocation edits: the arm64 back end, for bodies of integer, pointer and scalar float values that may call C and the runtime, which the image links; a development body gets its PC-table row (`pc_table.zig`).
 - [`foreign.zig`](core/foreign.zig) — C prototypes as core lanes, from declarations: scalars as their lanes, records by value as the address of a home with their leaves (`abi.Value`), which the target's convention places at selection (`abi.zig`).
+- [`fragment_cache.zig`](core/fragment_cache.zig) — Development fragments use the loader's wire format.
 - [`frame.zig`](core/frame.zig) — Physical stack homes.
 - [`graph.zig`](core/graph.zig) — Typed core graph.
 - [`handoff.zig`](core/handoff.zig) — Entries around a `#c(blocks)` body in an image that may run on epoll workers.

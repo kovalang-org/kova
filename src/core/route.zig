@@ -280,12 +280,15 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
             .fragments => |f| {
                 const hashes = @import("../result_hashes.zig");
                 if (hashes.active) |dump| {
-                    const form = if (r.library != null) "library" else if (r.system_link) "pic" else if (p.hosted()) "hosted" else "written";
-                    try hashes.noteFragments(form, &p, f);
+                    try hashes.noteFragments(&p, f);
                     // Stop at the fragments: the dump's alone, as nothing is linked or run.
                     if (dump.only) return 0;
                 }
                 break :emitted f;
+            },
+            .gap => |gap| {
+                try p.gaps.append(p.a, gap);
+                break :emitted null;
             },
             .frame_limit, .unsupported => {
                 const name = if (built == .frame_limit) built.frame_limit else built.unsupported.name;
