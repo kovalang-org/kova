@@ -269,22 +269,6 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         const g = try task_emit.emit(tmp, p, record, role);
         try ctx.body(sink, &g, record.names[@backingInt(role)], .private);
     };
-    if (p.cleanupCount() != 0) {
-        scratch.reset(body_scratch_limit);
-        const dispatcher = try Drop.runnerGraph(tmp, p.sanitizer);
-        try ctx.body(sink, &dispatcher, Drop.runner_name, .private);
-        scratch.reset(body_scratch_limit);
-        const push = try Drop.pushGraph(tmp, p.sanitizer);
-        try ctx.body(sink, &push, Drop.push_name, .private);
-        for (p.cleanup.steps.items, 0..) |step, i| {
-            if (try reuse(sink, step.name)) continue;
-            scratch.reset(body_scratch_limit);
-            const observation = try @import("../result_hashes.zig").watchRecipe(step.name);
-            defer if (observation) |watcher| watcher.end();
-            const g = try Drop.stepGraph(tmp, &p.cleanup, i, p.module.typeDecls(), &p.index, p.cleanupEntry(0), p.sanitizer, p.trace);
-            try ctx.body(sink, &g, step.name, .private);
-        }
-    }
     // A recursive recipe's entry starts its operation's walk.
     for (p.key_recipes.items, 0..) |recipe, i| {
         if (try reuse(sink, recipe.name)) continue;
@@ -389,11 +373,16 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             try ctx.body(sink, &g, job.name, .private);
         }
     }
-    if (ordered) |d| {
-        try d.finishCopies();
-        // Held graphs live in the variant store, which `d` frees; the
-        // outermost level's scratch is idle once every body is built.
-        if (comptime @hasDecl(@typeInfo(@TypeOf(sink)).pointer.child, "emitHeld")) try sink.emitHeld(p, &d.levels[0].translation);
+    if (ordered) |d| try d.finishCopies();
+    const cleanups = names[jobs.len..p.keyBase()];
+    if (@TypeOf(sink) == *Native) {
+        try sink.emitHeld(ctx, &scratch, cleanups);
+    } else {
+        // The LLVM oracle has no fragment fixups to follow.
+        for (cleanups, 0..) |name, i| {
+            scratch.reset(body_scratch_limit);
+            try ctx.cleanup(sink, tmp, name, i);
+        }
     }
 }
 
@@ -530,6 +519,19 @@ const Compile = struct {
         });
         g.end(.{ .ret = try g.emit(V.signed32, .{ .runtime_call = .{ .callee = .native_tests, .args = args } }) });
         return g;
+    }
+
+    fn cleanup(c: Compile, sink: anytype, a: A, name: image.Name, i: usize) !void {
+        const p = c.p;
+        if (i >= 2 and try reuse(sink, name)) return;
+        const observation = if (i >= 2) try @import("../result_hashes.zig").watchRecipe(name) else null;
+        defer if (observation) |watcher| watcher.end();
+        const g = switch (i) {
+            0 => try Drop.runnerGraph(a, p.sanitizer),
+            1 => try Drop.pushGraph(a, p.sanitizer),
+            else => try Drop.stepGraph(a, &p.cleanup, i - 2, p.module.typeDecls(), &p.index, p.cleanupEntry(0), p.sanitizer, p.trace),
+        };
+        try c.body(sink, &g, name, .private);
     }
 
     fn body(c: Compile, sink: anytype, g: *const G.Graph, name: image.Name, visibility: Bindings.Visibility) !void {
@@ -943,50 +945,56 @@ const Native = struct {
         try n.out.append(n.a, vacant);
     }
 
-    /// Emit each held body an emitted fragment imports, following the
-    /// imports of those emitted here, then drop the places left vacant.
-    /// `scratch` is reset per body for selection's work.
-    pub fn emitHeld(n: *Native, p: *const plan.Plan, scratch: *Scratch) !void {
-        if (n.held.items.len == 0) return;
-        var index: image.NameMap(u32) = .empty;
-        defer index.deinit(n.a);
-        for (n.held.items, 0..) |h, i| try index.put(n.a, h.name, @intCast(i));
-        const queued = try n.a.alloc(bool, n.held.items.len);
-        defer n.a.free(queued);
-        var queue: std.ArrayList(u32) = try .initCapacity(n.a, n.held.items.len);
+    /// Direct drops need no cleanup bodies. Follow actual imports in both
+    /// tiers: a held caller can need a step, and a step can call a held hook.
+    /// Held graphs keep their reserved places; build cleanup graphs on demand.
+    fn emitHeld(n: *Native, ctx: Compile, scratch: *Scratch, cleanups: []const image.Name) !void {
+        const held = n.held.items;
+        const count = held.len + cleanups.len;
+        if (count == 0) return;
+        var pending: image.NameMap(u32) = .empty;
+        defer pending.deinit(n.a);
+        var queue: std.ArrayList(u32) = try .initCapacity(n.a, count);
         defer queue.deinit(n.a);
-        for (n.held.items, queued, 0..) |h, *q, i| {
-            q.* = n.planned.names.contains(h.name);
-            if (q.*) queue.appendAssumeCapacity(@intCast(i));
+        for (0..count) |i| {
+            const name = if (i < held.len) held[i].name else cleanups[i - held.len];
+            if (n.planned.names.contains(name)) queue.appendAssumeCapacity(@intCast(i)) else try pending.put(n.a, name, @intCast(i));
         }
+        var emitted: usize = 0;
         var next: usize = 0;
         while (next < queue.items.len) : (next += 1) {
-            const h = n.held.items[queue.items[next]];
+            const i = queue.items[next];
             scratch.reset(body_scratch_limit);
-            // Selection's scratch is the body's, not the image's store.
-            var g = h.g.*;
-            g.a = scratch.allocator();
-            const f = try n.fragment(&g, h.name, .private, h.bindings, p);
-            n.out.items[h.at] = f;
+            const f = if (i < held.len) body: {
+                const h = held[i];
+                // Selection's scratch is the body's, not the image's store.
+                var g = h.g.*;
+                g.a = scratch.allocator();
+                n.out.items[h.at] = try n.fragment(&g, h.name, .private, h.bindings, ctx.p);
+                emitted += 1;
+                break :body n.out.items[h.at];
+            } else cleanup: {
+                const ordinal = i - held.len;
+                try ctx.cleanup(n, scratch.allocator(), cleanups[ordinal], ordinal);
+                break :cleanup n.out.getLast();
+            };
             for (f.fixups) |r| switch (f.symbols[r.symbol].linkage) {
-                .imported => |name| if (index.get(name)) |i| if (!queued[i]) {
-                    queued[i] = true;
-                    queue.appendAssumeCapacity(i);
-                },
+                .imported => |name| if (pending.fetchRemove(name)) |entry| queue.appendAssumeCapacity(entry.value),
                 else => {},
             };
         }
+        if (held.len == 0) return;
         var kept: usize = 0;
         for (n.out.items) |f| if (f.symbols.len != 0) {
             n.out.items[kept] = f;
             kept += 1;
         };
         n.out.shrinkRetainingCapacity(kept);
-        if (p.optimise.report) {
+        if (ctx.p.optimise.report) {
             var buf: [256]u8 = undefined;
             const stderr = std.debug.lockStderr(&buf);
             defer std.debug.unlockStderr();
-            stderr.file_writer.interface.print("opt held bodies: {d} held, {d} emitted, {d} dropped\n", .{ n.held.items.len, queue.items.len, n.held.items.len - queue.items.len }) catch {};
+            stderr.file_writer.interface.print("opt held bodies: {d} held, {d} emitted, {d} dropped\n", .{ held.len, emitted, held.len - emitted }) catch {};
         }
     }
 

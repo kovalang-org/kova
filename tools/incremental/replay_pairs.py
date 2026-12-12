@@ -363,16 +363,18 @@ def fragment_probe(kova):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, XDG_CACHE_HOME=tmp, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
         src = Path(tmp) / 'test.kova'
-        # Two package summaries and five fragments, including cleanup for the
-        # interpolation. Reach checks six library hash helpers; four replay.
-        for mode, value, hits in [('prime', 1, 0), ('verify', 2, 9), ('reuse', 2, 11)]:
+        # Two package summaries and four fragments: main, answer and two
+        # cleanup steps. Only the array step references the String step.
+        # Reach checks six library hash helpers; four replay.
+        for mode, value, hits in [('prime', 1, 0), ('verify', 2, 8), ('reuse', 2, 10)]:
             src.write_text(f'''fn answer() u8 {{
     return {value}
 }}
 
 fn main() u8 {{
     let n: u8 = answer()
-    if n > 0 && "${{n}}" != "0" {{
+    let texts: [_]String = ["${{n}}", "0"]
+    if n > 0 && texts[0] != texts[1] {{
         return n
     }}
     return 0
@@ -385,16 +387,16 @@ fn main() u8 {{
             if mode == 'prime' and 'fragment cache: linked=false' in p.stderr:
                 print('skip fragment cache: compiler built without the body store')
                 return
-            if p.stderr != f'fragment cache: linked=true gets=13 hits={hits} written={11 - hits}\n':
+            if p.stderr != f'fragment cache: linked=true gets=12 hits={hits} written={10 - hits}\n':
                 raise RuntimeError(f'{mode}: {p.stderr}')
         # The summary is shared, but a hosted fragment cannot supply a written image.
         p = subprocess.run([kova, 'build', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
-        if p.returncode or p.stderr != 'fragment cache: linked=true gets=13 hits=6 written=5\n':
+        if p.returncode or p.stderr != 'fragment cache: linked=true gets=12 hits=6 written=4\n':
             raise RuntimeError(f'new form: {p}')
         # Compare code emitted from rematerialized bodies with a full check.
         p = subprocess.run([kova, 'build', src.name], cwd=tmp, env=dict(env, KOVA_CACHE_VERIFY='1'),
                            capture_output=True, text=True, timeout=60)
-        if p.returncode or p.stderr != 'fragment cache: linked=true gets=13 hits=11 written=0\n':
+        if p.returncode or p.stderr != 'fragment cache: linked=true gets=12 hits=10 written=0\n':
             raise RuntimeError(f'verify new form: {p}')
         # Exercise ordinary replay too: verification alone never takes a summary
         # hit. Change a declaration in another file, then force code misses by

@@ -235,9 +235,10 @@ test "generated equality" {
         pair(mixed, 4, 4, mode, no_cc=True)
         # Entry + its callee, and std's `testing::expect` of a comparison:
         # its helper for the operand type and the report it writes on a
-        # failure, with that report's formatting; the equality test also
-        # reaches exactly one generated comparison helper for both operators.
-        for name, fragments in (('selected', 13), ('generated equality', 16)):
+        # failure, with that report's formatting. Its strings are dropped
+        # inline: no cleanup runner, push helper or step. The equality test
+        # adds two display helpers and one comparison for both operators.
+        for name, fragments in (('selected', 11), ('generated equality', 14)):
             out = pair(mixed, 1, 1, mode, (f'--internal-test={name}',), no_cc=True, selected=fragments)
             assert b'written route' not in out, out
 
