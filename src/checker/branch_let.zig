@@ -40,6 +40,10 @@ const Candidate = struct {
     spelling: typed.Spelling,
     choice: ?*const ast.Expr,
     may_orphan_name: bool,
+    /// The `hold try … {` whose block assigns the local: its `try` leaves where the value
+    /// is an error, so the starting value is read nowhere, though it reads as the value
+    /// where the `hold` can't hold, as where another holds an `fs::Lock`.
+    hold_try: ?ast.Hold = null,
 };
 
 fn candidate(c: *Checker, l: Checker.LocalDecl, decl: ast.Local, init: *const C.Expr, tail: []const ast.Stmt, takes_address: *?bool) !?Candidate {
@@ -87,7 +91,8 @@ fn candidate(c: *Checker, l: Checker.LocalDecl, decl: ast.Local, init: *const C.
         }
         const may_orphan_name = !fallback and mayOrphanName(c, value, effect);
         const spelling = (try bindingType(c, l, decl, init)) orelse return null;
-        return .{ .decl = decl, .spelling = spelling, .choice = if (fallback) s.expr else null, .may_orphan_name = may_orphan_name };
+        const hold_try: ?ast.Hold = if (s == .hold and s.hold.value.stripParens().kind == .@"try") s.hold else null;
+        return .{ .decl = decl, .spelling = spelling, .choice = if (fallback) s.expr else null, .may_orphan_name = may_orphan_name, .hold_try = hold_try };
     }
     return null;
 }
@@ -416,11 +421,21 @@ fn report(c: *Checker, first: Candidate, later: []const Candidate) !void {
     edit = first.spelling.forEdit(edit);
     const choice = first.choice orelse {
         edit.note = ", with no starting value; keep the assignments in the branches";
-        const message = try c.print("the starting value of `{s}` is never read: every path that reaches it assigns it once in the branches", .{name});
-        const fix: Checker.Fix = if (first.may_orphan_name)
+        var message = try c.print("the starting value of `{s}` is never read: every path that reaches it assigns it once in the branches", .{name});
+        var fix: Checker.Fix = if (first.may_orphan_name)
             .{ .text = try c.print("write `{s}` without a starting value, keep the branch assignments, and address any names left unused by removing the starting value", .{edit.text}) }
         else
             try c.fixOf(edit);
+        if (first.hold_try) |h| {
+            const tried = h.value.stripParens().kind.@"try";
+            message = try c.print("the starting value of `{s}` is never read: the `try` of the `hold` on line {d} leaves where `{s}` fails, and its block assigns `{s}` where it doesn't", .{ name, c.lineOf(h.start), c.source(tried), name });
+            // The type of its value, that of the local the `hold` keeps it in.
+            var t: C.Type = .err;
+            for (c.locals.items) |l| if (l.held.hold != null and l.start == h.start) {
+                t = l.type;
+            };
+            fix.text = try c.print("{s}; or, to give `{s}` a value where `{s}` fails, {s}", .{ fix.text, name, c.source(tried), try c.testedHold(c.source(tried), t) });
+        }
         try c.reportFix(first.decl.start, "branch-let", message, fix);
         return;
     };

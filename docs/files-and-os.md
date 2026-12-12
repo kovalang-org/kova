@@ -59,7 +59,7 @@ pub fn matching_lines(path: String, prefix: String, io: std::Io) List<String>!st
 - `fs::Draft.open(path, io)` replaces a file whole, crash-safe: write, then `try (own draft).finish(io)` or `(own draft).discard()` (same `unfinished-writer` rule). Keeps the old file's mode; writes through a symlink. `fs::Draft.open_private` makes it `0o600` and replaces a symlink instead: use it for secrets.
 - `fs::RandomAccessFile.open(path, fs::IfMissing.Create, io)` (or `.Fail`): `read_exact_at`, `->write_at(offset, bytes, io)`, `->set_size(n, io)`, `sync`, `stat`. No position, no `seek`.
 - What a call makes gets the OS's default permissions, `0o666` for a file and `0o777` for a directory less the umask. Each call that makes something has a `_mode` form that takes them, in octal, as `fs::chmod` does: `fs::FileWriter.open_mode(path, if_exists, 0o644, io)`, `fs::RandomAccessFile.open_mode(path, if_missing, mode, io)`, `fs::Draft.open_mode(path, mode, io)`, `fs::Lock.open_mode(path, mode, io)`, `fs::mkdir_mode(path, 0o755, io)`. The mode is applied less the umask (`0o644` under `0o077` is `0o600`), and only to what the call makes: an existing file keeps its mode, a draft that replaces a file takes that file's, and `mkdir_mode` gives it to every directory it makes, parents too. A mode past `0o777` panics. A simulated world's umask is `0o022`. For a secret, `Draft.open_private`, not `open_mode`.
-- `hold try fs::Lock.open(path, io) { ... }`: an exclusive `flock` on `path` (created if missing) until the `}` (`kova doc ownership#cleanup`). `io.within(30s)` bounds the wait, `io.within(0s)` is a try-lock. Advisory: it binds only programs that take it.
+- `hold try fs::Lock.open(path, io) { ... }`: an exclusive `flock` on `path` (created if missing) until the `}` (`kova doc ownership#cleanup`). `io.within(30s)` bounds the wait, `io.within(0s)` is a try-lock: it fails with `TimedOut` while another holds the lock, and there is no `try_lock` or `is_locked`. To act on that, test the open's error in an `if` that leaves and hold the lock on the next line, as `try_save` below does. Advisory: it binds only programs that take it.
 
 ```kova
 import std
@@ -71,6 +71,23 @@ pub fn save(path: String, text: String, io: std::Io) !std::IoError {
         try draft->write(text, io)
         try (own draft).finish(io)
     }
+}
+
+// Saves unless another process holds the lock: false where one does.
+pub fn try_save(path: String, text: String, io: std::Io) bool!std::IoError {
+    let held: fs::Lock!std::IoError = fs::Lock.open("${path}.lock", io.within(0s))
+    if held.error == std::IoError.TimedOut {
+        return false
+    }
+    if held.error != null {
+        return held.error
+    }
+    hold own held {
+        var draft = try fs::Draft.open(path, io)
+        try draft->write(text, io)
+        try (own draft).finish(io)
+    }
+    return true
 }
 ```
 

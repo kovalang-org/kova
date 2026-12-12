@@ -16,6 +16,7 @@ const parser = @import("../parser.zig");
 const c_callbacks = @import("c_callbacks.zig");
 const floats = @import("floats.zig");
 const fresh_stack = @import("../host/fresh_stack.zig");
+const held = @import("held.zig");
 const numeric = @import("numeric.zig");
 const literalValue = @import("loops.zig").literalValue;
 const Type = C.Type;
@@ -2206,6 +2207,8 @@ pub fn resultGuard(c: *Checker, e: *const ast.Expr, t: Type) ![]const u8 {
     const x = try c.text(e);
     // A task's result, written at the `}`: no line of the block can test it.
     if (e.kind == .spawn) return c.print("write `try {s}`, whose error leaves the function at the `}}` and cancels the other tasks; or write the whole result to a place of its type, `{s}`, declared above the block, and test its error after the `}}`", .{ x, try c.tn(t) });
+    // A value held only for its drop is never read: it is held by a block.
+    if (held.holdsHeldOnly(c, t.unionValue())) return held.heldUse(c, e, t);
     const p = try c.pathOf(e);
     // `try` takes a call, and passes up the error of a local where it is bound.
     if (p.local) |i| if (p.fields.len == 0) if (try c.tryAtBinding(i)) |binding| {

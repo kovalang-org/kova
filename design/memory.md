@@ -318,6 +318,27 @@ Why A: a write through either name needs the test anyway; A puts it once, where 
 Confidence: medium; a program that passes a maybe place through several names untested would change it.
 Easiest to reverse: A (allowing B later breaks no program).
 
+### Question 359: holding a tested local as the first line of its success branch (built as A, provisional)
+
+A local that may hold an error is tested, then held with `hold own` on the line after the test. A writer from Go or Rust puts the `hold` inside the branch where the test found no error instead:
+
+```kova
+let held: fs::Lock!std::IoError = fs::Lock.open(p, io.within(0s))
+if held.error != null {
+    return false
+} else {
+    hold own held { … }        // A: hold-late, moved after the `if`. B: compiles
+}
+```
+
+- **A: refuse, with a fix that moves it after the test** (recommended) — the `hold` is on the line after the `if` or `match`, outside it.
+  + One place for a held local, so a reader finds where the lock starts in one look; the success branch adds no indent.  − A writer used to `if let` or `match` arms moves the code once.
+- **B: accept it as the first line of the `else` or the `null` arm** — the branch is where the value holds no error.
+  + Matches the shape of Rust's `match` and Go's `if err != nil { } else { }`.  − Two places a held local may start, one of them a level deeper.
+Why A: one form keeps where a lock starts plain to read, and the fix is one move. Evidence: `tests/cases/effects/err_fs_lock_try` (`in_branch.kova`).
+Confidence: medium; writers who keep reaching for the branch after reading the error would change it.
+Easiest to reverse: A.
+
 ### Deferred until a program needs it
 
 103. **An optional or array `indirect`**, such as `next: indirect ?Node`. Go (a nil `*Node`) and Rust (`Option<Box<Node>>`) end a linked list or a tree's branch this way. For now the error suggests an enum with an end variant: `enum Tail { End, More { next: indirect Node } }`.

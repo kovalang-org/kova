@@ -340,9 +340,9 @@ pub fn dropsMarked(c: *Checker, e: *const ast.Expr, call: C.Call, field: ?[]cons
     const fix = if (call.through == null and c.table.sigs[call.func].reader_read)
         try readPieceUse(c, x, e.kind == .@"try")
     else if (field) |f| blk: {
-        const y = try c.freshName();
         // One held only for its drop is held after the test, not given on.
-        if (held) break :blk try c.print("bind it and test its error, then hold it on the line after the test: `let {s} = {s}`, `if {s}.{s} != null {{ … }}`, then `hold own {s} {{ … }}`", .{ y, x, y, f, y });
+        if (held) break :blk try c.testedHold(x, ret);
+        const y = try c.freshName();
         break :blk try c.print("bind it: `let {s} = {s}`, then read `{s}.{s}`, and return `{s}` or pass it on", .{ y, x, y, f, y });
     } else try keepFix(c, x, ret, e.kind == .@"try");
     try c.report(e.start, "dropped-result", said, fix);
@@ -2713,6 +2713,12 @@ pub fn guardTry(c: *Checker, before: ast.Stmt, s: ast.Stmt) !?GuardTry {
 /// nothing reads it after the `if`, writes `try` and the call on a line of their own.
 pub fn reportGuardTry(c: *Checker, g: GuardTry) !void {
     const line = c.locals.items[g.local].line;
+    // One held only for its drop is held where it is made, by a block with no name.
+    const t = c.locals.items[g.local].type;
+    if (t.isUnion() and c.holdsHeldOnly(t.unionValue())) {
+        const held = if (c.locals.items[g.local].held.hold != null or c.locals.items[g.local].moves > 0) try c.print(" and the `hold` of `{s}`", .{c.locals.items[g.local].name}) else "";
+        return c.report(g.at, "use-try", g.message, try c.print("write `hold try {s} {{ … }}` in place of line {d}, this `if`{s}, around the lines that need it", .{ g.call, line, held }));
+    }
     const fix = if (g.binding.len == 0 or c.locals.items[g.local].reads == g.reads)
         try c.print("write `try {s}` on a line of its own in place of line {d}, and remove this `if`", .{ g.call, line })
     else

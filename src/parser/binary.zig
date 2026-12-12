@@ -360,6 +360,17 @@ fn groupings(p: *Parser, symbol: []const u8, l: *const Expr, r: *const Expr, l_m
     };
 }
 
+/// Whether `x` is a call of `fs::Lock.open` or `fs::Lock.open_mode`, by its text: the
+/// parser knows no types, and a type of another's named `Lock` isn't one.
+fn isLockOpen(x: []const u8) bool {
+    const paren = std.mem.indexOfScalar(u8, x, '(') orelse return false;
+    const callee = x[0..paren];
+    inline for (.{ "fs::Lock.open", "fs::Lock.open_mode" }) |name| {
+        if (std.mem.eql(u8, callee, name) or std.mem.endsWith(u8, callee, "::" ++ name)) return true;
+    }
+    return false;
+}
+
 /// Zig's `lhs catch y`, from the `catch`. A value after it is read as `lhs ?? y`, at the
 /// level of `??`, which the checker reports by the type of `lhs`: a result's default
 /// would throw its error away (`result-default`), and an optional's is `??`. Any other
@@ -372,6 +383,12 @@ pub fn catchDefault(p: *Parser, lhs: *Expr) Error!*Expr {
         const kw = if (into) |i| i.keyword.? else "let";
         const name = if (into) |i| i.name else "r";
         const x = p.source(lhs);
+        // An `fs::Lock`, held by a block: a try of it, through `io.within(0s)`, fails with
+        // `TimedOut` while another holds it.
+        if (isLockOpen(x)) {
+            try p.report(op.start, "catch", "there is no `catch`: a result's error is passed up with `try`, or tested where the result is bound", try p.diags.print("hold the lock by a block around the lines that need it, `hold try {s} {{ … }}`, which passes its error up, as `std::IoError.TimedOut` while another holds it through `io.within(0s)`; or, to choose what runs then, bind it and test its error, `{s} {s} = {s}`, `if {s}.error != null {{ … }}`, whose block leaves, then hold it on the line after the test, `hold own {s} {{ … }}`", .{ x, kw, name, x, name, name }));
+            return error.Syntax;
+        }
         try p.report(op.start, "catch", "there is no `catch`: a result's error is passed up with `try`, or tested where the result is bound", try p.diags.print("pass it up, as in `{s} {s} = try {s}`; or bind the result and test its error, as in `{s} {s} = {s}`, then `if {s}.error != null {{ … }}`", .{ kw, name, x, kw, name, x, name }));
         return error.Syntax;
     }

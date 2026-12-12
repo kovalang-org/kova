@@ -1,0 +1,85 @@
+import std
+import std::fs
+import std::testing
+
+// A try of a lock is its open through `io.within(0s)`, which fails with `TimedOut` where
+// another holds it. Where that error chooses what runs, the open is bound, its error tested
+// by an `if` that leaves, and the lock held on the line after the test.
+fn sweep_once(p: String, swept: mut u32, io: std::Io) bool!std::IoError {
+    let held: fs::Lock!std::IoError = fs::Lock.open(p, io.within(0s))
+    if held.error == std::IoError.TimedOut {
+        return false
+    }
+    if held.error != null {
+        return held.error
+    }
+    hold own held {
+        swept.* += 1
+    }
+    return true
+}
+
+// The same tests nested in one `if`.
+fn sweep_nested(p: String, swept: mut u32, io: std::Io) bool!std::IoError {
+    let held: fs::Lock!std::IoError = fs::Lock.open(p, io.within(0s))
+    if held.error != null {
+        if held.error == std::IoError.TimedOut {
+            return false
+        }
+        return held.error
+    }
+    hold own held {
+        swept.* += 1
+    }
+    return true
+}
+
+// A `match` on the error is the test too, with each arm but `null` leaving.
+fn sweep_match(p: String, swept: mut u32, io: std::Io) bool!std::IoError {
+    let held: fs::Lock!std::IoError = fs::Lock.open(p, io.within(0s))
+    match held.error {
+        null => {}
+        std::IoError.TimedOut => return false
+        _ => return held.error
+    }
+    hold own held {
+        swept.* += 1
+    }
+    return true
+}
+
+// Where the work alone runs under the lock, `hold try` passes `TimedOut` up.
+fn sweep_or_fail(p: String, swept: mut u32, io: std::Io) !std::IoError {
+    hold try fs::Lock.open(p, io.within(0s)) {
+        swept.* += 1
+    }
+}
+
+test "a try runs the work where the lock is free, and not where another holds it" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p = "${dir}/sweep.lock"
+    var swept: u32 = 0
+    testing::expect(try sweep_once(p, mut swept, io))
+    testing::expect(try sweep_nested(p, mut swept, io))
+    testing::expect(try sweep_match(p, mut swept, io))
+    try sweep_or_fail(p, mut swept, io)
+    testing::expect(swept == 4)
+    hold try fs::Lock.open(p, io) {
+        testing::expect(!try sweep_once(p, mut swept, io))
+        testing::expect(!try sweep_nested(p, mut swept, io))
+        testing::expect(!try sweep_match(p, mut swept, io))
+        testing::expect(sweep_or_fail(p, mut swept, io).error == std::IoError.TimedOut)
+    }
+    testing::expect(swept == 4)
+    try fs::remove_tree(dir, io)
+}
+
+test "a try of a lock on a missing directory passes its other error up" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let p = "${dir}/no/sweep.lock"
+    var swept: u32 = 0
+    testing::expect(sweep_once(p, mut swept, io).error == std::IoError.NotFound)
+    testing::expect(sweep_match(p, mut swept, io).error == std::IoError.NotFound)
+    testing::expect(swept == 0)
+    try fs::remove_tree(dir, io)
+}

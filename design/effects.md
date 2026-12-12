@@ -578,3 +578,24 @@ Why A: most programs that set a time set the modification time of a path, and `s
 Confidence: medium; Kova archivers or sync tools that keep access times would add `fs::set_atime` or change it to B.
 
 Easiest to reverse: A, since a setter added later breaks no program, where B's second time can't be taken out of every call.
+
+### Question 358: checking that a lock is free, with nothing to run under it (built as C, provisional)
+
+A test that a program let go of its lock only needs to know the lock is free now. A held value is never dropped where it is made, and a `hold` with an empty block is an error, so neither form a writer reaches for compiles:
+
+```kova
+test "the lock is free" (io: std::Io) {
+    hold try fs::Lock.open(p, io.within(0s)) {}                      // A: compiles. B, C: hold-empty
+    testing::expect(fs::Lock.open(p, io.within(0s)).error == null)  // B: compiles. A, C: dropped-result
+}
+```
+
+- **A: an empty `hold` is a probe** — it takes the lock and lets go at once, anywhere.
+  + No new form.  − Outside a test, an empty `hold` is nearly always lines left after it that the writer thought ran under the lock, and its error goes.
+- **B: in a test, a lock's open may be dropped inside `testing::expect`** (recommended) — the lock is let go at once.
+  + Reads as what it checks, and dropping a lock inside an assertion holds nothing anyone counts on.  − One exception to "never dropped where it is made", for one shape.
+- **C: keep refusing** — the block holds a line that needs the lock, or one written for it.
+  + No exception.  − A test writes a line it doesn't need, as `testing::expect(try fs::stat(p, io) != null)` inside the block.
+Why B: the check is a real need of tests, and only an assertion's place makes the dropped lock harmless. Evidence: `tests/cases/effects/err_fs_lock_try` (`probe.test.kova`), and `process_simulated_lock_release`, whose try holds a line written for it.
+Confidence: medium; tests that check a lock is free outside an assertion would change it.
+Easiest to reverse: C.

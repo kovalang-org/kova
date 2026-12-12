@@ -1573,6 +1573,8 @@ pub const Checker = struct {
     pub const heldOnly = @import("checker/held.zig").heldOnly;
     pub const holdFix = @import("checker/held.zig").holdFix;
     pub const holdOf = @import("checker/held.zig").holdOf;
+    pub const testedHold = @import("checker/held.zig").testedHold;
+    pub const holdsHeldOnly = @import("checker/held.zig").holdsHeldOnly;
     pub const holdStmt = @import("checker/held.zig").holdStmt;
     pub const holdsCleanup = @import("checker/held.zig").holdsCleanup;
 

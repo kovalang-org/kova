@@ -43,7 +43,7 @@ pub const method_rows = [_]habits.MethodRow{
 const file_names = [_][]const u8{ "flock", "Flock", "lockf", "LockFile", "LockFileEx", "lock_file", "lockFile" };
 
 /// Other languages' names for locking a file that name a mutex's lock too.
-const shared_names = [_][]const u8{ "try_lock", "lock_exclusive", "try_lock_exclusive", "lock_shared", "try_lock_shared" };
+const shared_names = [_][]const u8{ "try_lock", "lock_exclusive", "try_lock_exclusive", "lock_shared", "try_lock_shared", "is_locked", "isLocked" };
 
 /// Every name above.
 const names = file_names ++ shared_names;
@@ -52,11 +52,18 @@ const names = file_names ++ shared_names;
 const what = "a file is locked across processes by its path, `fs::Lock.open(path, io)`, which waits for the lock and holds it until it is dropped";
 
 /// Whether a call by `name`, given `texts`, asks for a try that gives up at once: Rust's
-/// `try_lock`, C's `LOCK_NB`, Python's `fcntl.LOCK_NB`.
+/// `try_lock`, C's `LOCK_NB`, Python's `fcntl.LOCK_NB`, a `nonblocking` open, or a question
+/// whether another holds it, as `is_locked`.
 fn tries(name: []const u8, texts: []const []const u8) bool {
     if (std.mem.startsWith(u8, name, "try") or std.mem.startsWith(u8, name, "Try")) return true;
+    if (asks(name) or std.ascii.findIgnoreCase(name, "nonblock") != null or std.ascii.findIgnoreCase(name, "non_block") != null) return true;
     for (texts) |x| if (std.mem.indexOf(u8, x, "LOCK_NB") != null or std.mem.indexOf(u8, x, "F_TLOCK") != null) return true;
     return false;
+}
+
+/// Whether `name` asks whether a lock is held, as `is_locked`, `isLocked` or `locked`.
+fn asks(name: []const u8) bool {
+    return isOneOf(name, &.{ "locked", "is_locked", "isLocked", "is_free", "isFree", "is_held", "isHeld", "held" });
 }
 
 /// The capability among `texts` of `types`, and the first `String`, a path, where they are.
@@ -88,6 +95,11 @@ fn fix(c: *Checker, e: *const ast.Expr, g: Given, once: bool) !Checker.Fix {
         return .{ .text = try c.print("open the lock by the file's path, and hold it by a block around the lines that need it: `hold try fs::Lock.open(path, {s}) {{ … }}`, which waits for it, and lets go at its `}}`{s}", .{ x, import_fs }) };
     };
     const open = try openText(c, p, x, once);
+    // The test of an `if`, as `if fs::is_locked(p, io) {`: the open is the test.
+    if (once and inCondition(c, e)) {
+        const y = try c.freshName();
+        return .{ .text = try c.print("whether another holds the lock shows at its open through `{s}.within(0s)`, which fails with `std::IoError.TimedOut` then: bind it and test its error, `let {s} = {s}`, `if {s}.error != null {{ … }}`, with the lines that run while another holds it, in a block that leaves, then hold it on the line after the test, `hold own {s} {{ … }}`, around the lines that run while it is held", .{ x, y, open, y, y }) };
+    }
     if (c.statement.alone) |a| {
         const whole = stripParens(a.e);
         const call = if (whole.kind == .@"try") stripParens(whole.kind.@"try") else whole;
@@ -99,6 +111,15 @@ fn fix(c: *Checker, e: *const ast.Expr, g: Given, once: bool) !Checker.Fix {
         if (v == e or (v.kind == .@"try" and stripParens(v.kind.@"try") == e)) return c.fixOf(.{ .start = u.span[0], .end = u.span[1], .text = try c.print("hold try {s} {{ … }}", .{open}), .import = "std::fs", .io = g.io == null, .fails = true, .lead = "hold it by a block around the lines that need it, in place of the `let`: ", .note = ", which lets go at its `}`" });
     }
     return c.fixOf(.{ .start = e.start, .end = e.end, .text = open, .import = "std::fs", .io = g.io == null });
+}
+
+/// Whether `e` is the test of the `if` being checked, or that test negated.
+fn inCondition(c: *Checker, e: *const ast.Expr) bool {
+    const s = c.statement.current orelse return false;
+    if (s != .expr or s.expr.kind != .@"if") return false;
+    var cond = stripParens(s.expr.kind.@"if".branches[0].cond);
+    if (cond.kind == .unary and cond.kind.unary.op == .not) cond = stripParens(cond.kind.unary.operand);
+    return cond == e;
 }
 
 /// The texts and types of `args`, each checked but a flag of another language's, as
@@ -147,6 +168,11 @@ fn lockMethod(c: *Checker, m: habits.Method) habits.Error!bool {
         const a = try c.argsAlone(m.args);
         if (m.on_type) {
             try c.reportFix(m.name.start, "unknown-function", try c.print("`fs::Lock` has no function `{s}`: a lock is opened with `fs::Lock.open(path, io)`, which waits as long as `io` lets it", .{name}), try fix(c, m.e, given(c, a.texts, a.types), tries(name, a.texts)));
+            return true;
+        }
+        // A question whether it is held: the lock in hand is; another's shows at its open.
+        if (asks(name)) {
+            try c.report(m.name.start, "unknown-function", try c.print("`fs::Lock` has no function `{s}`: an `fs::Lock` is held from its open to the `}}` of its `hold`, and whether another holds it shows at the open: through `io.within(0s)`, it fails with `std::IoError.TimedOut` then", .{name}), "remove the call: the lines in the block of its `hold` run while it is held; to choose what runs where another holds it, open it through `io.within(0s)` and test the open's error before the `hold`");
             return true;
         }
         if (isOneOf(name, &.{ "lock", "try_lock", "acquire", "lock_exclusive", "try_lock_exclusive" })) {
