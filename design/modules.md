@@ -218,10 +218,11 @@ targets = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]
 - **Adding a private field to an all-public struct breaks every outside literal**, and a public field overlaps with a getter function.
 - **Habits from other languages cost a retry:** lowercase constants, `HTTPClient`, a type argument on a call, a number passed where a wider one is expected, a reused name.
 - **Constant names stand out even where their origin is obvious.** The extra visual weight buys a cue where it isn't.
-- **No shadowing among values.** Adding a function or a constant to a module breaks every local of that name in the module.
+- **No shadowing among values.** Adding a function or a constant to a module breaks every local of that name in the module, so two changes that each compile can fail once merged: a test helper `msg` added in one test file, a local `msg` in another.
 - **A module and a value may share a name**, so a search for a bare `path` finds both (`path::` finds the module alone), and an editor's completion lists two `path` rows.
 - **No type can be named `String`, `List`, `Map` or `Set`**, in any module, a library's included: a game's map is a `TileMap`.
 - **The attached-function rule is the commonest first-draft slip**, made by five of six dry-run writers, and it names callbacks after a type, as in `Job.fetch` and `Event.handle`. Putting the module's type second avoids it.
+- **A function whose first parameter is one of its module's types is declared on it, in a test file too,** where the type is often incidental: a test body run once per state is called `StateType.Follower.check_election()`.
 - **A function declared on a value doesn't start with its type's name.** A search for `fn Point.` finds only the functions called on the type, and the function's own name sits further along the line the longer the type is, as in `fn (h: mut Heap<T>)->push(x: own T)`.
 - **A constant can't be computed by a function**, so a lookup table is written out and pinned by a test that computes it, and a value made by calling functions is built in `main` and passed down.
 - **No file-private scope.** Any file in a module can use the others' internals.
@@ -250,12 +251,14 @@ targets = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]
 | Lowercase built-in containers, `string` and `list<T>`, or syntax, as Go's `map[K]V` | A lowercase built-in name is copied, and these move; `<` after a lowercase name is less-than; syntax grows the grammar and still needs a type name for `List<u32>.from([…])` |
 | Lowercase constants, as Go and Zig | At a use they look like run-time values, and C exports would have to respell them |
 | Shadowing a value's name, as Rust and Go | One name would mean two things in one function. Zig forbids it too |
+| A local taking the name of a function declared in another file of its module, as Go allows | A hunk that cuts off the `let` still reads the name as the function; the error names a rename, a cheaper fix than a name with two meanings |
 | Free functions qualified by module, `list.push(&xs, x)`, as C and Zig | Can't tell a module from a variable; the reader expects the operation on the value, and chains turn inside out |
 | Functions declared inside the struct body | Forces all of a type's functions into one file; a declaration line no longer names its type |
 | `impl` blocks, as Rust | Attached functions already do the job |
 | Go's receiver syntax, `fn (c: mut Lru) put(…)` | The dot or arrow makes the declaration read as its call, and `fn Lru.new(…)` covers the function called on the type in the same shape |
 | `self` as the mark of a function called on a value, `fn Point.manhattan(self) i32`, as Rust | The parentheses still differ from the call's by one; a fixed name; `mut self` would be a second way to write a parameter |
 | Letting the author choose between `report(st, n)` and `st.report(n)`, as Rust and Go | Two spellings of one call: a caller would have to look up how each function was declared |
+| Exempting test files or private helpers from the attached-function rule | A second rule, keyed to the kind of file, for a cost a port meets a few times in thousands of lines of tests |
 | The word most of the six languages use for every `std` name: `List.append`, `Connection.connect`, `std::RwLock` | Each language's words follow its own grammar, so a vote per name gives a mix no writer can predict, and `append` would clash with `List`'s `append` of many |
 | All fields always public, as Zig | A type couldn't protect its internals |
 | Conditional blocks inside functions, as Rust's `cfg`, Odin's `when` and Zig's `if (builtin.os…)` | The untaken branch isn't checked; platform code is interleaved with shared code |
