@@ -61,7 +61,8 @@ pub const CheckerState = struct {
     within: std.AutoArrayHashMapUnmanaged(*const ast.Expr, []const Within) = .empty,
     /// What the primitive each call marked `in` gives lies in, and its type, by the call, as
     /// `m.at(k)`: no view, as it is copied where it is bound, but read where it lies until
-    /// its turn comes in a call or operator (see `turnPaths`), or borrowed as a slice.
+    /// its turn comes in a call or operator (see `turnPaths`), or borrowed as a slice or
+    /// sliced, which views it there (see `liesIn`).
     turn_within: std.AutoArrayHashMapUnmanaged(*const ast.Expr, struct { lies: []const Within, type: Type }) = .empty,
     /// Each literal whose parts the call borrows (see `Checker.borrowedLiteral`), by the
     /// literal, without parentheses.
@@ -397,12 +398,18 @@ fn turnPaths(c: *Checker, g: Given) ![]const Path {
 /// value read at a path of its own, or none.
 fn turnWithin(c: *Checker, e: *const ast.Expr) ?[]const Within {
     const inner = stripParens(e);
-    if (viewOf(c, inner)) |ws| return ws;
-    if (c.views.turn_within.get(inner)) |x| return x.lies;
+    if (liesIn(c, inner)) |ws| return ws;
     const root = rootOf(inner);
-    if (root == inner) return null;
-    if (viewOf(c, root)) |ws| return ws;
-    return if (c.views.turn_within.get(root)) |x| x.lies else null;
+    return if (root != inner) liesIn(c, root) else null;
+}
+
+/// What `e` lies in when it is a view (`viewOf`) or a primitive a call marked `in` gives,
+/// as `m.at(k)`, which is read where it lies until it is copied. Every lookup of what a
+/// value or its root lies in asks this, so a slice or an item of such a primitive lies
+/// in `m` too.
+fn liesIn(c: *Checker, e: *const ast.Expr) ?[]const Within {
+    if (viewOf(c, e)) |ws| return ws;
+    return if (c.views.turn_within.get(stripParens(e))) |x| x.lies else null;
 }
 
 /// `heldPaths` of `g`, whose value lies in `view` where it is one.
@@ -888,7 +895,7 @@ pub fn withinOfValue(c: *Checker, e: *const ast.Expr, v: *const C.Expr) ![]const
     if (copyOrigin(base) != null) return base;
     // Projecting from an existing view of a copy still borrows the same copy.
     const root = rootOf(e);
-    if (root != stripParens(e)) if (viewOf(c, root)) |ws| {
+    if (root != stripParens(e)) if (liesIn(c, root)) |ws| {
         if (copyOrigin(ws) != null) return ws;
     };
     if (try @import("c_structs.zig").offAlignOf(c, v) != null)
@@ -896,13 +903,14 @@ pub fn withinOfValue(c: *Checker, e: *const ast.Expr, v: *const C.Expr) ![]const
     return base;
 }
 
-/// What `e` lies in: what a view lies in; what the value a pattern matched lies in,
+/// What `e` lies in: what a view, or a primitive a call marked `in` gives, lies in, and so
+/// a part of one (`liesIn`); what the value a pattern matched lies in,
 /// for a name it binds; the place `e` names, and through a writable name, the field of
 /// what the name lies in that `e` reaches, where its names say which (`fieldWithin`);
 /// the bytes of a literal; or for any other value, the value itself, which nothing names.
 pub fn withinOf(c: *Checker, e: *const ast.Expr) ![]const Within {
     const inner = stripParens(e);
-    if (viewOf(c, inner)) |ws| return ws;
+    if (liesIn(c, inner)) |ws| return ws;
     switch (inner.kind) {
         .string, .null, .int, .float, .bool, .char => return &.{.static},
         // A constant is a literal, and so is `[]`, which has no items to lie anywhere.
@@ -912,7 +920,7 @@ pub fn withinOf(c: *Checker, e: *const ast.Expr) ![]const Within {
     // An item or a field of a view lies in the view's backing, not in the view:
     // `view(owner)[0]`, or `found[0]` of a local view.
     const root = rootOf(inner);
-    const viewed = if (root != inner) viewOf(c, root) else null;
+    const viewed = if (root != inner) liesIn(c, root) else null;
     if (p.local) |i| {
         const lies = c.locals.items[i].views.lies;
         if (lies.len == 1 and lies[0] == .place) {
