@@ -156,3 +156,126 @@ test "random writes, appends, cuts and reads agree with a file held whole" (sim:
     }
     try expect_model(f, model, size, io)
 }
+
+// Windows of a file spread over its whole range, each across pages of the disk, the last
+// ending at the largest size a file can have; the rest of the file a hole.
+const WINDOW: usize = 9000
+const BASES: [5]u64 = [
+    0,
+    256 * 1024 - 4500,
+    16 * 1024 * 1024 - 4500,
+    4 * 1024 * GIB - 4500,
+    u64(i64.MAX) - 9000,
+]
+
+// The byte at `offset` of the file the windows of `model` hold: zero in the hole.
+fn model_byte(model: []u8, offset: u64) u8 {
+    for j in 0..<BASES.len() {
+        if offset >= BASES[j] && offset - BASES[j] < u64(WINDOW) {
+            return model[j * WINDOW + usize(offset - BASES[j])]
+        }
+    }
+    return 0
+}
+
+// The file's size and the bytes of each window up to it are the model's.
+fn expect_windows(f: fs::RandomAccessFile, model: []u8, size: u64, io: std::Io) !std::IoError {
+    testing::expect((try f.stat(io)).size == size)
+    var got = [9000]u8.filled(9)
+    for j in 0..<BASES.len() {
+        if BASES[j] < size {
+            let len: usize
+            if size - BASES[j] < u64(WINDOW) {
+                len = usize(size - BASES[j])
+            } else {
+                len = WINDOW
+            }
+            try f.read_exact_at(BASES[j], mut got[..<len], io)
+            for i in 0..<len {
+                testing::expect(got[i] == model[j * WINDOW + i])
+            }
+        }
+    }
+}
+
+test "writes, appends, cuts and reads across pages agree with windows held whole" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var f = try fs::RandomAccessFile.open("windows", fs::IfMissing.Create, io)
+    var log = try fs::FileWriter.open("windows", fs::IfExists.Append, io)
+    var model = [45000]u8.filled(0)
+    var size: u64 = 0
+    var rng = random::PredictableGenerator.new(2027)
+    var bytes = [9000]u8.filled(0)
+    for step in 0..<2000 {
+        let kind: u64 = rng->below(u64(8))
+        let j: usize = rng->below(BASES.len())
+        if kind < 4 {
+            // A write in a window: a few bytes, or now and then pages of them.
+            var len: usize = 1 + rng->below(usize(16))
+            if kind == 0 {
+                len = 1 + rng->below(WINDOW)
+            }
+            let at: usize = rng->below(WINDOW - len + 1)
+            for i in 0..<len {
+                bytes[i] = u8(1 + rng->below(u64(255)))
+                model[j * WINDOW + at + i] = bytes[i]
+            }
+            try f->write_at(BASES[j] + u64(at), bytes[..<len], io)
+            if BASES[j] + u64(at + len) > size {
+                size = BASES[j] + u64(at + len)
+            }
+        } else if kind == 4 {
+            // An append, where the size is in a window with room.
+            let len: usize = 1 + rng->below(usize(5000))
+            for k in 0..<BASES.len() {
+                if size >= BASES[k] && size - BASES[k] + u64(len) <= u64(WINDOW) {
+                    let at: usize = usize(size - BASES[k])
+                    for i in 0..<len {
+                        bytes[i] = u8(1 + rng->below(u64(255)))
+                        model[k * WINDOW + at + i] = bytes[i]
+                    }
+                    try log->write(bytes[..<len], io)
+                    size += u64(len)
+                    break
+                }
+            }
+        } else if kind == 5 {
+            // A size in a window: past the cut reads as zeros again; or now and then none.
+            var to: u64 = BASES[j] + rng->below(u64(WINDOW + 1))
+            if rng->below(u64(8)) == 0 {
+                to = 0
+            }
+            if to < size {
+                for k in 0..<BASES.len() {
+                    for i in 0..<WINDOW {
+                        if BASES[k] + u64(i) >= to {
+                            model[k * WINDOW + i] = 0
+                        }
+                    }
+                }
+            }
+            try f->set_size(to, io)
+            size = to
+        } else {
+            // A read in a window, into the hole past it too.
+            let len: usize = 1 + rng->below(usize(64))
+            let at: u64 = BASES[j] + rng->below(u64(WINDOW))
+            var got = [64]u8.filled(9)
+            let read: !std::IoError = f.read_exact_at(at, mut got[..<len], io)
+            if at + u64(len) > size {
+                testing::expect(read.error == std::IoError.UnexpectedEof)
+            } else {
+                testing::expect(read.error == null)
+                for i in 0..<len {
+                    testing::expect(got[i] == model_byte(model, at + u64(i)))
+                }
+            }
+        }
+        if step % 100 == 0 {
+            try expect_windows(f, model, size, io)
+        }
+    }
+    try expect_windows(f, model, size, io)
+}

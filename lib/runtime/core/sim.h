@@ -27,37 +27,67 @@ struct kova_sim_program {
 };
 
 // A file's bytes on the disk, stored sparse, as a Linux file system stores a file: its size,
-// and the runs of bytes written, its extents, in order, apart from each other or touching;
-// between them, and past the last up to its size, a hole that reads as zeros and holds no
-// memory. So a byte written far past the end, or a size set far past it, costs only the
-// bytes written.
-struct kova_sim_extent {
-    uint64_t at;
-    struct kova_bytes bytes;
-};
+// and its pages of `KOVA_SIM_PAGE` bytes, each made when a byte of it is first written, found
+// by number in a tree of `KOVA_SIM_FAN` ways, as a CPU's page table maps memory. A page never
+// written, or let go by a cut, is a hole that reads as zeros and holds no memory. So a byte
+// written far past the end costs a page and the few nodes above it, a size set far past it
+// nothing, and a write, a read or an append costs the same anywhere in a file of any size and
+// any order of writes: a walk down a tree at most 9 levels deep for a size up to `i64.MAX`.
+#define KOVA_SIM_PAGE ((uint64_t)4096)
+#define KOVA_SIM_FAN_BITS 6
+#define KOVA_SIM_FAN ((size_t)1 << KOVA_SIM_FAN_BITS)
 
 struct kova_sim_file {
     uint64_t size;
-    struct kova_sim_extent *extents;
-    size_t count, capacity;
+    // Of `height` 0, page 0 itself, or NULL; of `height` h, an array of `KOVA_SIM_FAN` trees of
+    // height h - 1, the k-th holding pages `k * FAN^(h-1)` on, or NULL where all are holes. The
+    // tree is as high as the highest page written needs.
+    void *root;
+    unsigned height;
 };
 
+KOVA_FN void kova_sim_pages_free(void *tree, unsigned height) {
+    if (tree != NULL && height > 0) {
+        void **slots = tree;
+        for (size_t i = 0; i < KOVA_SIM_FAN; i++) kova_sim_pages_free(slots[i], height - 1);
+    }
+    free(tree);
+}
+
 KOVA_FN void kova_sim_file_free(struct kova_sim_file *f) {
-    for (size_t i = 0; i < f->count; i++) kova_bytes_free(f->extents[i].bytes);
-    free(f->extents);
+    kova_sim_pages_free(f->root, f->height);
     *f = (struct kova_sim_file){0};
 }
 
-// The place of the first extent of `f` that ends past `offset`, or `f->count`.
-KOVA_FN size_t kova_sim_file_find(const struct kova_sim_file *f, uint64_t offset) {
-    size_t lo = 0, hi = f->count;
-    while (lo < hi) {
-        const size_t mid = lo + (hi - lo) / 2;
-        const struct kova_sim_extent *e = &f->extents[mid];
-        if (e->at + e->bytes.f_count > offset) hi = mid;
-        else lo = mid + 1;
+// Page `page` of `f`, or NULL for a hole.
+KOVA_FN uint8_t *kova_sim_file_page(const struct kova_sim_file *f, uint64_t page) {
+    if (page >> (KOVA_SIM_FAN_BITS * f->height) != 0) return NULL;
+    void *tree = f->root;
+    for (unsigned h = f->height; h > 0 && tree != NULL; h--) {
+        tree = ((void **)tree)[(page >> (KOVA_SIM_FAN_BITS * (h - 1))) & (KOVA_SIM_FAN - 1)];
     }
-    return lo;
+    return tree;
+}
+
+// Page `page` of `f`, made of zeros where it was a hole, the tree raised to reach it.
+KOVA_FN uint8_t *kova_sim_file_page_made(struct kova_sim_file *f, uint64_t page, const char *at) {
+    for (; page >> (KOVA_SIM_FAN_BITS * f->height) != 0; f->height++) {
+        if (f->root == NULL) continue;
+        void **top = kova_alloc(KOVA_SIM_FAN * sizeof(void *), at);
+        memset(top, 0, KOVA_SIM_FAN * sizeof(void *));
+        top[0] = f->root;
+        f->root = top;
+    }
+    void **slot = &f->root;
+    for (unsigned h = f->height;; h--) {
+        if (*slot == NULL) {
+            const size_t bytes = h == 0 ? KOVA_SIM_PAGE : KOVA_SIM_FAN * sizeof(void *);
+            *slot = kova_alloc(bytes, at);
+            memset(*slot, 0, bytes);
+        }
+        if (h == 0) return *slot;
+        slot = &((void **)*slot)[(page >> (KOVA_SIM_FAN_BITS * (h - 1))) & (KOVA_SIM_FAN - 1)];
+    }
 }
 
 // The bytes of `f` from `offset`, at most `count`, into `items`, zeros where a hole is: how
@@ -65,73 +95,67 @@ KOVA_FN size_t kova_sim_file_find(const struct kova_sim_file *f, uint64_t offset
 KOVA_FN size_t kova_sim_file_get(const struct kova_sim_file *f, uint64_t offset, uint8_t *items, size_t count) {
     if (offset >= f->size) return 0;
     const size_t n = f->size - offset < count ? (size_t)(f->size - offset) : count;
-    const uint64_t end = offset + n;
-    memset(items, 0, n);
-    for (size_t i = kova_sim_file_find(f, offset); i < f->count && f->extents[i].at < end; i++) {
-        const struct kova_sim_extent *e = &f->extents[i];
-        const uint64_t from = e->at > offset ? e->at : offset;
-        const uint64_t to = e->at + e->bytes.f_count < end ? e->at + e->bytes.f_count : end;
-        memcpy(items + (from - offset), (const uint8_t *)e->bytes.f_items + (from - e->at), (size_t)(to - from));
+    for (size_t done = 0; done < n;) {
+        const uint64_t in = (offset + done) % KOVA_SIM_PAGE;
+        const size_t part = KOVA_SIM_PAGE - in < n - done ? (size_t)(KOVA_SIM_PAGE - in) : n - done;
+        const uint8_t *page = kova_sim_file_page(f, (offset + done) / KOVA_SIM_PAGE);
+        if (page == NULL) memset(items + done, 0, part);
+        else memcpy(items + done, page + in, part);
+        done += part;
     }
     return n;
 }
 
-// Writes `count` bytes at `offset` of `f`, which grows to hold them. They join the extent
-// that holds `offset` or ends there, else make one of their own, and take in the extents they
-// reach, so writing on at the end grows one extent, as a list grows.
+// Writes `count` bytes at `offset` of `f`, which grows to hold them.
 KOVA_FN void kova_sim_file_put(struct kova_sim_file *f, uint64_t offset, const uint8_t *items, size_t count, const char *at) {
-    if (count == 0) return;
-    const uint64_t end = offset + count;
-    size_t first = kova_sim_file_find(f, offset);
-    if (first > 0 && f->extents[first - 1].at + f->extents[first - 1].bytes.f_count == offset && (first == f->count || f->extents[first].at > offset)) first--;
-    size_t last = first;
-    while (last < f->count && f->extents[last].at < end) last++;
-    if (first == last || f->extents[first].at > offset) {
-        if (f->count == f->capacity) {
-            f->capacity = f->capacity == 0 ? 4 : f->capacity * 2;
-            f->extents = kova_resize(f->extents, f->capacity, sizeof *f->extents, at);
-        }
-        memmove(f->extents + first + 1, f->extents + first, (f->count - first) * sizeof *f->extents);
-        f->extents[first] = (struct kova_sim_extent){.at = offset};
-        f->count++;
-        last++;
+    for (size_t done = 0; done < count;) {
+        const uint64_t in = (offset + done) % KOVA_SIM_PAGE;
+        const size_t part = KOVA_SIM_PAGE - in < count - done ? (size_t)(KOVA_SIM_PAGE - in) : count - done;
+        memcpy(kova_sim_file_page_made(f, (offset + done) / KOVA_SIM_PAGE, at) + in, items + done, part);
+        done += part;
     }
-    struct kova_sim_extent *e = &f->extents[first];
-    const struct kova_sim_extent *tail = &f->extents[last - 1];
-    const uint64_t stop = tail->at + tail->bytes.f_count > end ? tail->at + tail->bytes.f_count : end;
-    if (stop - e->at > e->bytes.f_count) kova_bytes_reserve(&e->bytes, (size_t)(stop - e->at - e->bytes.f_count));
-    uint8_t *bytes = e->bytes.f_items;
-    // The extents taken in, copied whole before the write covers what it overwrites.
-    for (size_t i = first + 1; i < last; i++) {
-        const struct kova_sim_extent *x = &f->extents[i];
-        memcpy(bytes + (x->at - e->at), x->bytes.f_items, x->bytes.f_count);
-        kova_bytes_free(x->bytes);
+    if (count > 0 && offset + count > f->size) f->size = offset + count;
+}
+
+// Lets go of the pages of `*tree`, of `height`, from its `keep`-th on; NULL where none is left.
+KOVA_FN void kova_sim_pages_cut(void **tree, unsigned height, uint64_t keep) {
+    if (*tree == NULL) return;
+    if (keep == 0) {
+        kova_sim_pages_free(*tree, height);
+        *tree = NULL;
+        return;
     }
-    memcpy(bytes + (offset - e->at), items, count);
-    if (stop - e->at > e->bytes.f_count) e->bytes.f_count = stop - e->at;
-    memmove(f->extents + first + 1, f->extents + last, (f->count - last) * sizeof *f->extents);
-    f->count -= last - first - 1;
-    if (end > f->size) f->size = end;
+    if (height == 0) return;
+    void **slots = *tree;
+    const uint64_t span = (uint64_t)1 << (KOVA_SIM_FAN_BITS * (height - 1));
+    bool empty = true;
+    for (size_t i = 0; i < KOVA_SIM_FAN; i++) {
+        if (keep < (i + 1) * span) kova_sim_pages_cut(&slots[i], height - 1, keep > i * span ? keep - i * span : 0);
+        empty = empty && slots[i] == NULL;
+    }
+    if (empty) {
+        free(slots);
+        *tree = NULL;
+    }
 }
 
 // Sets the size of `f`: a longer file reads as zeros past what it held, a hole; a shorter one
-// lets go of the extents past its end, and of the memory of the one it cuts when that keeps
-// under half of it.
+// lets go of the pages past its end and zeros the rest of the page it cuts, so that the file
+// grown again reads zeros there.
 KOVA_FN void kova_sim_file_set_size(struct kova_sim_file *f, uint64_t size) {
-    size_t keep = kova_sim_file_find(f, size);
-    if (keep < f->count && f->extents[keep].at < size) {
-        struct kova_bytes *cut = &f->extents[keep].bytes;
-        const size_t left = (size_t)(size - f->extents[keep].at);
-        if (left < cut->f_capacity / 2) {
-            struct kova_bytes kept = {0};
-            kova_put(&kept, cut->f_items, left);
-            kova_bytes_free(*cut);
-            *cut = kept;
-        } else cut->f_count = left;
-        keep++;
+    if (size < f->size) {
+        const uint64_t keep = (size + KOVA_SIM_PAGE - 1) / KOVA_SIM_PAGE;
+        kova_sim_pages_cut(&f->root, f->height, keep);
+        uint8_t *last = size % KOVA_SIM_PAGE == 0 ? NULL : kova_sim_file_page(f, size / KOVA_SIM_PAGE);
+        if (last != NULL) memset(last + size % KOVA_SIM_PAGE, 0, KOVA_SIM_PAGE - size % KOVA_SIM_PAGE);
+        // Lower the tree to what the pages kept need.
+        if (f->root == NULL) f->height = 0;
+        for (; f->height > 0 && keep <= (uint64_t)1 << (KOVA_SIM_FAN_BITS * (f->height - 1)); f->height--) {
+            void **top = f->root;
+            f->root = top[0];
+            free(top);
+        }
     }
-    for (size_t i = keep; i < f->count; i++) kova_bytes_free(f->extents[i].bytes);
-    f->count = keep;
     f->size = size;
 }
 
