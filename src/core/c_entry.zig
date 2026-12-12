@@ -49,6 +49,9 @@ pub const Recipe = struct {
     /// What C is given back: a handle result is the private result moved
     /// into a fresh heap box, NULL for an absent `?T`.
     result: C.Export.Ret = .value,
+    /// The type of the `io` the function declares last, which the entry gives it: the
+    /// real one, as `main`'s.
+    io: ?F.ValueTypeId = null,
 };
 
 /// The conversions of `f`'s export declaration to its private formals, or
@@ -57,12 +60,13 @@ pub fn recipe(a: std.mem.Allocator, types: V.Types, convention: abi.Convention, 
     const decl = f.exported orelse return null;
     const facts = f.body.facts orelse return null;
     const hidden = @intFromBool(result_home);
-    if (decl.params.len + hidden != private.params.len) return null;
+    const io = @intFromBool(decl.io);
+    if (decl.params.len + hidden + io != private.params.len) return null;
     // A handle result, one of our objects, is boxed from its private result home.
     if (decl.ret != .value and !result_home) return null;
     const params = try a.alloc(Param, decl.params.len);
     var operands: std.ArrayList(Foreign.Operand) = .empty;
-    for (decl.params, params, private.params[hidden..], 0..) |p, *out, lane, i| {
+    for (decl.params, params, private.params[hidden..][0..decl.params.len], 0..) |p, *out, lane, i| {
         const formal = facts.binding(facts.formal(@intCast(i))).type;
         out.* = switch (p.kind) {
             .value => if (V.entryLane(types, formal)) |l| blk: {
@@ -101,7 +105,9 @@ pub fn recipe(a: std.mem.Allocator, types: V.Types, convention: abi.Convention, 
         });
         if (out.convert == .run) try operands.append(a, .{ .lane = G.word });
     }
-    return .{ .operands = operands.items, .params = params, .result = decl.ret };
+    const real: ?F.ValueTypeId = if (decl.io) facts.binding(facts.formal(@intCast(decl.params.len))).type else null;
+    if (real) |ty| if (V.layout(types, ty) == null) return null;
+    return .{ .operands = operands.items, .params = params, .result = decl.ret, .io = real };
 }
 
 /// Use a C prototype's own integer lanes where only signedness differs, as
@@ -134,7 +140,7 @@ pub fn adopt(r: Recipe, a: std.mem.Allocator, c: G.Shape) !?Recipe {
     var declared_records: usize = 0;
     for (0..c.params.len) |i| declared_records += @intFromBool(c.recordAt(i) != null);
     if (lane != c.params.len or records != declared_records) return null;
-    return .{ .operands = operands, .params = params, .result = r.result };
+    return .{ .operands = operands, .params = params, .result = r.result, .io = r.io };
 }
 
 /// `c` when it is `private` or an integer of its width.

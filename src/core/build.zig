@@ -774,7 +774,11 @@ fn adapter(a: A, p: *const plan.Plan, function: u32, shape: G.Shape, r: Inbound.
         break :blk try V.slot(&g, .{ .size = std.mem.alignForward(u32, extent.size, 8), .alignment = extent.alignment });
     } else null;
     if (home) |h| args[0] = h;
-    try Inbound.arguments(&g, types, r, args[@intFromBool(home != null)..]);
+    const passed = args[@intFromBool(home != null)..][0..r.params.len];
+    try Inbound.arguments(&g, types, r, passed);
+    // C's call gives the real `io`, as start-up gives `main`'s: one with no simulated world
+    // and no stop, two words zeroed on the entry's stack.
+    if (r.io) |ty| args[args.len - 1] = try roots.realIo(&g, types, ty);
     const reentry = try g.emit(.bool_, .{ .runtime_call = .{ .callee = .c_enter, .args = &.{} } });
     const call: G.Op = .{ .call = .{ .callee = entry, .args = args, .site = site } };
     const value: ?G.Value = if (home == null and private.result != null) try g.emit(private.result.?, call) else none: {

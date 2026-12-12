@@ -1,0 +1,122 @@
+import c
+import std
+import std::fs
+
+// A store of values by key, a file each in one directory, which several processes may share:
+// a value is replaced whole or not at all.
+struct Stash {
+    dir: String,
+}
+
+fn (s: Stash).put(key: String, value: []u8, io: std::Io) !std::IoError {
+    var draft = try fs::Draft.open("${s.dir}/${key}", io)
+    try draft->write(value, io)
+    try (own draft).finish(io)
+}
+
+fn (s: Stash).get(key: String, out: mut []u8, io: std::Io) usize!std::IoError {
+    var from = try fs::FileReader.open("${s.dir}/${key}", io)
+    let value: String = try from->read_all(1024 * 1024, io)
+    if value.len() <= out.len() {
+        out[0..<value.len()] = value
+    }
+    return value.len()
+}
+
+// A store in the directory `dir`, which is there.
+export fn stash_open(dir: String) Stash {
+    return Stash{ dir: dir.clone() }
+}
+
+export fn stash_close(s: own Stash) {}
+
+// Stores `value` under `key`: 0, or -1 when it can't.
+export fn stash_put(s: Stash, key: String, value: []u8, io: std::Io) i32 {
+    let done: !std::IoError = s.put(key, value, io)
+    if done.error != null {
+        return -1
+    }
+    return 0
+}
+
+// Fills `out` with the value under `key` and returns its length, which may be more than `out`
+// holds; -1 when there is none.
+export fn stash_get(s: Stash, key: String, out: mut []u8, io: std::Io) i64 {
+    let n: usize!std::IoError = s.get(key, mut out, io)
+    if n.error != null {
+        return -1
+    }
+    return i64(n)
+}
+
+// Stores `k0` to `k{n-1}`, each its own key as its value, a task each on `io`, then adds up
+// their lengths, a task each on `io`'s `cpu`: -1 when one can't be stored. Every task has
+// ended when it returns.
+export fn stash_fill(s: Stash, n: u32, io: std::Io) i64 {
+    var failed: u32 = 0
+    taskgroup (io) {
+        for i in 0..<n {
+            let key = "k${i}"
+            failed += spawn s.put_key(own key, io)
+        }
+    }
+    if failed != 0 {
+        return -1
+    }
+    let cpu = io.cpu()
+    var total: i64 = 0
+    taskgroup (cpu) {
+        for i in 0..<n {
+            total += spawn key_length(i)
+        }
+    }
+    return total
+}
+
+// 1 when `key` can't be stored, else 0.
+fn (s: Stash).put_key(key: String, io: std::Io) u32 {
+    let done: !std::IoError = s.put(key, key, io)
+    if done.error != null {
+        return 1
+    }
+    return 0
+}
+
+fn key_length(i: u32) i64 {
+    return i64("k${i}".len())
+}
+
+fn size_of(dir: String, key: String, io: std::Io) usize!std::IoError {
+    var from = try fs::FileReader.open("${dir}/${key}", io)
+    let value: String = try from->read_all(1024 * 1024, io)
+    return value.len()
+}
+
+// The length of the value under `key` in the store in `dir`, read within a minute: -1 when there
+// is none.
+export fn stash_size(dir: String, key: String, io: std::Io) i64 {
+    let n: usize!std::IoError = size_of(dir, key, io.within(60s))
+    if n.error != null {
+        return -1
+    }
+    return i64(n)
+}
+
+// Adds up the lengths of the values under `k0` to `k{n-1}`, a task each on `io` that asks C,
+// which calls `stash_size` by name: -1 for each that is missing. Every task has ended when it
+// returns.
+export fn stash_sizes(s: Stash, n: u32, io: std::Io) i64 {
+    var total: i64 = 0
+    taskgroup (io) {
+        for i in 0..<n {
+            let key = "k${i}"
+            total += spawn s.size_by_c(own key)
+        }
+    }
+    return total
+}
+
+#c(blocks)
+fn (s: Stash).size_by_c(key: String) i64 {
+    return c::stash_call_size(s.dir.bytes(), s.dir.len(), key.bytes(), key.len())
+}

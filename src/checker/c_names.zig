@@ -211,6 +211,7 @@ pub fn value(c: *Checker, e: *const ast.Expr, want: ?Type) !*C.Expr {
 fn functionValue(c: *Checker, e: *const ast.Expr, h: *c_header.Header, name: []const u8, f: c_header.Function, want: ?Type) !*C.Expr {
     // Use the C declaration's parameter and result types for the call ABI.
     const params = try c.arena.alloc(Param, f.params.len);
+    if (try ioExport(c, e.kind.path_call.name, name, f)) return c.err_expr;
     _ = try callable(c, h, e.kind.path_call.name, name, f, params, false) orelse return c.err_expr;
     // A function's address is never null: a bare one where a bare one is taken.
     const bare = try c.table.list.pointer(try c_callbacks.fnType(c.table.list, h, f.type, c.src));
@@ -303,6 +304,22 @@ pub fn stmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
     return null;
 }
 
+/// Whether `c::name` is the C entry of this package's `export fn name` that takes `io`, which
+/// gives it the real one: only C's own call by name gets that, so Kova code, a test's on a
+/// simulated world too, reaches it neither by calling it through C nor by handing C its
+/// address, `f` where it is one. Reported.
+fn ioExport(c: *Checker, at: ast.Name, name: []const u8, f: ?c_header.Function) !bool {
+    for (c.table.exports) |x| if (x.info.io and x.info.header and std.mem.eql(u8, c.table.sigs[x.sig].short, name)) {
+        const what = try c.print("`c::{s}` is the C entry of this package's `export fn {s}`, which gives it the real `io`, and only C's own call of it by name may get that one", .{ name, name });
+        if (f) |given| {
+            const io_less = try c.print("{s}_c", .{name});
+            try c.report(at.start, "c-callback", try c.print("{s}: its address, handed to C, would give the real `io` to whatever calls it, a test on a simulated world too", .{what}), try c.print("declare at the top level `{s} {{ … }}`, with no `io`, which C calls, and pass `{s}`: it records what it needs where its caller reads it, and the caller does the I/O after C returns", .{ try c_callbacks.exportHeader(c, given.type, io_less, null), io_less }));
+        } else try c.report(at.start, "c-callback", try c.print("{s}: Kova code calls `{s}` as any function, with the `io` it has", .{ what, name }), try c.print("call `{s}(…, io)`, passing the caller's `io` last", .{name}));
+        return true;
+    };
+    return false;
+}
+
 /// The call `e` of C function `name`, `f`, of header `h`: each argument checked as its
 /// parameter takes it (`c_borrow.zig`). Its result is dropped where the call is `alone`
 /// on its line, as `memcpy`'s often is. Null after an error.
@@ -311,7 +328,7 @@ fn callOf(c: *Checker, e: *const ast.Expr, h: *c_header.Header, name: []const u8
     if (c.c_call == null) c.c_call = name;
     const args = call.args;
     const params = try c.arena.alloc(Param, f.params.len);
-    const ret = try callable(c, h, call.name, name, f, params, alone) orelse {
+    const ret = (if (try ioExport(c, call.name, name, null)) null else try callable(c, h, call.name, name, f, params, alone)) orelse {
         for (args) |a| try c.argAlone(a);
         return null;
     };

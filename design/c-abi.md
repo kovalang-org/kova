@@ -247,7 +247,7 @@ Why a type of our own for a function pointer, where Go's cgo has none: a library
 - **`export struct` gives a struct C's layout and writes its fields into the header.** Its fields are numbers, `bool` and other `export struct`s, at least one; it crosses by value, so it has no type parameters and no `std::Cleanup`.
 - **An `export fn` can't return `T!E`.** It turns the error into what its C API promises, such as a status code with the result in a `mut` parameter.
 - **An `export fn` doesn't return a `String` or a slice.** It fills the caller's buffer, `out: mut []u8`, and returns the length needed, which leaves no pointer into our memory in C's hands.
-- **An `export fn` of a public module declares the `io` it uses, last, as `main` does, and its entry point for C gives it** (planned): `export fn cache_save(cache: Cache, path: String, io: std::Io) i32`. The header has no such parameter. C's call gets the real `io`; code here that calls the function passes its own, so a test runs it on a simulated one ([Effects](effects.md#effects)). Only C's call by name gives one: such an `export fn` is no function-pointer value, nor is it called back through `c::`. Why: were it a callback, any function could get a real `io` by handing it to C, in a simulated test too. A callback that needs I/O records into its context, and its caller does the I/O after the `c::` call returns.
+- **An `export fn` of a public module declares the `io` it uses, last, as `main` does, and its entry point for C gives it**: `export fn cache_save(cache: Cache, path: String, io: std::Io) i32`. The header has no such parameter. C's call gets the real `io`; code here that calls the function passes its own, so a test runs it on a simulated one ([Effects](effects.md#effects)). Only C's call by name gives one: such an `export fn` is no function-pointer value, nor is it called back through `c::`. Why: were it a callback, any function could get a real `io` by handing it to C, in a simulated test too. A callback that needs I/O records into its context, and its caller does the I/O after the `c::` call returns.
 - **In a library, every runtime thread belongs to the outermost `export fn` call on its host thread and is joined before that call returns.** A library keeps no persistent thread pool and no global thread state, so concurrent calls from C hosts are independent and `fork()` and `dlclose()` stay safe between calls. It sizes `cpu` slots from the calling thread's usable CPUs.
 - **A library has no start-up.** C calls any function first, from any thread, two at once too. It sets no signal handler. A panic in a library prints its line and aborts, as in a program.
 - **An `export fn` is always a free function**, because its name is the C symbol. The rule that attaches a function to the value its first parameter holds doesn't apply to it.
@@ -274,7 +274,7 @@ Why a type of our own for a function pointer, where Go's cgo has none: a library
 | `?T` in any of these | The same pointer | NULL is `null` |
 | `ctx: ?AnyPtr` | `void *ctx` | A pointer the library only keeps and hands back |
 | `f: ?export fn(?AnyPtr, []u8)` | `void (*f)(void *, const uint8_t *, size_t)` | A function of the host's, or NULL |
-| `io: std::Io` | Nothing | The entry point gives the real one (planned) |
+| `io: std::Io` | Nothing | The entry point gives the real one |
 
 ```rust
 // src/api/cache.kova, in a public module. No raw pointer, and nothing of `ptr::`.

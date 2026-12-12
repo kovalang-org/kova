@@ -158,7 +158,15 @@ fn named(c: *Checker, e: *const ast.Expr, i: u32, want: Type, ft: *const FnType)
     }
     // An `export fn` with an error in its signature has had it; a dependency's has an entry
     // only in its own library.
-    if (exportedOf(c, i) == null) {
+    const exported = exportedOf(c, i);
+    // Were one a callback, any function could get a real `io` by handing it to C, a test on a
+    // simulated world's too.
+    if (exported != null and exported.?.io) {
+        const x = c.source(stripParens(e));
+        try c.report(e.start, "c-callback", try c.print("`{s}` takes the `io` that only C's call of it by name gives, and C takes `{s}` here, a function pointer, through which it would get none", .{ x, try taken(c, want, ft) }), try c.print("{s}: with no `io`, it records what it needs where its caller reads it, and the caller does the I/O after C returns", .{try declareFix(c, ft, try c.print("{s}_c", .{sig.short}), null)}));
+        return c.err_expr;
+    }
+    if (exported == null) {
         if (ofDep(sig.src)) try c.report(e.start, "not-built", try c.print("`{s}` is an `export fn` of a dependency, whose entry is its own library's, and passing one where C takes a function pointer is not built yet", .{try c.named(sig)}), try declareFix(c, ft, try c.print("{s}_c", .{sig.short}), null));
         return c.err_expr;
     }

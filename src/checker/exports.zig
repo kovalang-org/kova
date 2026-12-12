@@ -59,8 +59,12 @@ pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: 
             try report(diags, src, f.name.start, "export-name", try diags.print("C calls an `export fn` by its name, and `{s}` is already one, at {s}:{d}", .{ f.name.text, other.src.name, other.line }), "rename one of them: the package's `export fn`s share C's one name space");
             ok = false;
         } else try names.put(arena, key, i);
-        const params = try arena.alloc(C.Export.Param, f.params.len);
-        for (f.params, sig.params, params) |p, sp, *out| {
+        // The `io` its last parameter declares is C's call's to give, not C's to pass.
+        const io = sig.params.len > 0 and types.isIo(sig.params[sig.params.len - 1].type);
+        if (io and !try ioOk(diags, src, f, header)) ok = false;
+        const passed = sig.params.len - @intFromBool(io);
+        const params = try arena.alloc(C.Export.Param, passed);
+        for (f.params[0..passed], sig.params[0..passed], params) |p, sp, *out| {
             out.* = try paramKind(arena, diags, types, src, p, sp) orelse {
                 ok = false;
                 continue;
@@ -87,6 +91,7 @@ pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: 
             .line_text = src.lineText(name_at.line),
             .header = header,
             .params = params,
+            .io = io,
             .ret = ret.?,
         } });
     };
@@ -376,8 +381,12 @@ fn unsupported(arena: Allocator, diags: *diag.List, types: *const Types, src: *c
         while (words.next()) |w| try holder.print(arena, "{c}{s}", .{ std.ascii.toUpper(w[0]), w[1..] });
         return report(diags, src, at, "export-type", message, try diags.print("take `{s}: []{s}` for its items, or `{s}: mut []{s}` to change them; for a context C hands back to a callback, a struct that holds the list, `struct {s} {{ items: {s} }}`, taken as `{s}: {s}{s}`", .{ p, item, p, item, holder.items, name, p, if (param.?.mut) "mut " else "", holder.items }));
     }
-    if (types.capability(t) != null) {
-        return report(diags, src, at, "not-built", "the blocking `io` of an `export fn` is not built yet: C passes none", "do the I/O in a function C's caller calls, and give the `export fn` what it read");
+    if (types.capability(t)) |k| {
+        const q = param orelse return report(diags, src, at, "export-type", try diags.print("an `export fn` can't return `{s}`: C holds no capability", .{name}), what_returns);
+        // An `io` before the last parameter has had its error (`parameter-order`, or
+        // `second-capability` before a `cpu`).
+        if (k == .io) return;
+        return report(diags, src, at, "export-type", try diags.print("C's call of an `export fn` gives it only the `io` it declares last, and `{s}` is `{s}`", .{ q.name, name }), try diags.print("take `io: std::Io` last in its place, and derive `let {s} = io.cpu()` in the body", .{q.name}));
     }
     const i = t.namedIndex() orelse return report(diags, src, at, "export-type", try diags.print("C can't be given `{s}`", .{name}), fix);
     const info = types.list.items[i];
@@ -477,6 +486,24 @@ fn headerName(diags: *diag.List, src: *const diag.Source, at: u32, types: *const
 }
 
 /// Whether `src` is of a public module, whose `export struct`s its package's header defines.
+/// Whether `f`, whose last parameter is `std::Io`, may declare it: C's call by name gives it,
+/// so `f` is one C calls by name, of the package's header (`header`). One no header shows is
+/// only a callback, which gets no `io`: were it one, any function could get a real `io` by
+/// handing it to C. Else reported.
+fn ioOk(diags: *diag.List, src: *const diag.Source, f: ast.Fn, header: bool) !bool {
+    if (header) return true;
+    const p = f.params[f.params.len - 1];
+    const callback = "a callback that needs I/O records what it needs into its context, and its caller does the I/O after C returns";
+    if (isTestFile(src)) {
+        try report(diags, src, p.name.start, "export-io", try diags.print("`{s}` is an `export fn` of a test file, which C calls only through a function pointer, and only C's call of an `export fn` by name gives it the `io` it declares", .{f.name.text}), try diags.print("remove `{s}: {s}`: {s}", .{ p.name.text, p.type_name.text, callback }));
+    } else {
+        // `public` names a module by its path below the package's.
+        const listed = if (src.package) |k| if (std.mem.startsWith(u8, src.module, k.name) and std.mem.startsWith(u8, src.module[k.name.len..], "::")) src.module[k.name.len + 2 ..] else src.module else src.module;
+        try report(diags, src, p.name.start, "export-io", try diags.print("`{s}` is an `export fn` of `{s}`, a module the header doesn't show, so C calls it only through a function pointer, and only C's call of an `export fn` by name gives it the `io` it declares", .{ f.name.text, src.module }), try diags.print("list `\"{s}\"` in `public` in `kova.toml`, so C calls `{s}` by name; or remove `{s}: {s}`: {s}", .{ listed, f.name.text, p.name.text, p.type_name.text, callback }));
+    }
+    return false;
+}
+
 fn ownHeader(src: *const diag.Source) bool {
     return if (src.package) |p| p.exports(src.module) else true;
 }

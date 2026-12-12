@@ -62,7 +62,7 @@ class CheckDocsTest(CheckDocsFixture):
             "docs/sample.md:5: em dash (\u2014) is forbidden in docs/",
             "docs/sample.md:8 (block #1): hidden `# ` line is forbidden in kova code blocks",
             "docs/sample.md:14 (block #2): unsupported kova fence annotation `kova ignore` "
-            "(expected `kova` or `kova error[<code>]`)",
+            "(expected `kova`, `kova test` or `kova error[<code>]`)",
         ])
 
     def test_prose_is_unwrapped_and_says_borrow(self):
@@ -192,6 +192,35 @@ class CheckDocsTest(CheckDocsFixture):
         self.assertEqual([f.format() for f in failures], [
             "docs/c.md:14: ```c c.h block is followed by another one instead of a ```kova block",
             "docs/c.md:17: ```c c.h block is not followed by a ```kova block",
+        ])
+
+    def test_kova_test_block_is_checked_beside_the_kova_block_before_it(self):
+        fake_kova = self.make_fake_kova(
+            "import pathlib, sys\n"
+            "src = pathlib.Path('src')\n"
+            "files = sorted(p.name for p in src.iterdir())\n"
+            "test = pathlib.Path('src/example.test.kova')\n"
+            "if test.exists() and 'orphan' not in test.read_text():\n"
+            "    if files != ['example.kova', 'example.test.kova']: sys.exit(f'files: {files}')\n"
+            "    if 'LIBRARY' not in (src / 'example.kova').read_text(): sys.exit('not the block before')\n"
+            "    if pathlib.Path('c.h').read_text() != '#define ANSWER 42\\n': sys.exit('no c.h')\n"
+            "if 'BROKEN' in (src / files[0]).read_text():\n"
+            "    print('example.kova:1:1: error[syntax]: broken snippet')\n"
+            "    sys.exit(1)\n"
+        )
+        doc = self.write(
+            "docs/lib.md",
+            "```c c.h\n#define ANSWER 42\n```\n"
+            "```kova\n// LIBRARY\nimport c\n```\n\n"
+            "Its tests:\n\n"
+            "```kova test\ntest \"it\" {}\n```\n"
+            "```kova error[syntax]\n// BROKEN\n```\n"
+            "```kova test\ntest \"orphan\" {}\n```\n",
+        )
+        n_files, n_blocks, failures, _ = check_docs.verify_docs(fake_kova, [doc], root=self.root)
+        self.assertEqual((n_files, n_blocks), (1, 4))
+        self.assertEqual([f.format() for f in failures], [
+            "docs/lib.md:17 (block #4): a ```kova test block follows the ```kova block whose tests it holds",
         ])
 
     def test_verify_catches_broken_block_wrong_error_code_and_em_dash(self):

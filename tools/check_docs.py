@@ -2,7 +2,8 @@
 """Verify docs/*.md files: static rules (no em dashes or hidden `# ` lines; short, plain, unique `## ` headings;
 no hard-wrapped prose, as unwrap_md.py --check; `borrow`, never lend or loan; resolving `kova doc`
 cross-references; backticked kebab-case words name a topic or diagnostic code), then compile-check every
-```kova block (with the preceding ```c c.h block, if any, written beside it as `c.h`). On a host whose target the
+```kova block (with the preceding ```c c.h block, if any, written beside it as `c.h`; a ```kova test block is the
+test file of the ```kova block before it, checked beside it as one module). On a host whose target the
 compiler covers only in part (a target lane's, tests/cases/README.md "Other targets"), a block it refuses at a limit
 it names for the target is "not yet", counted, not failed, by the case lanes' rule (`kova_output.target_refusal`). On
 a host `kova` makes no code for yet, blocks are only checked, and the summary says so."""
@@ -49,6 +50,7 @@ class CodeBlock:
     code: str
     expected_error: str | None = None
     c_header: str | None = None  # the preceding ```c c.h block, written beside the example as c.h
+    module: str | None = None  # of a ```kova test block, the ```kova block before it, its module's other file
 
 
 @dataclass(frozen=True)
@@ -147,6 +149,8 @@ def parse_doc(path_label: str, text: str) -> ParsedDoc:
     kova_index = 0
     kova_expected_error: str | None = None
     kova_c_header: str | None = None
+    kova_module: str | None = None
+    last_kova: tuple[str, str | None] | None = None  # the last plain ```kova block's code and c.h
     pending_c_header: tuple[int, str] | None = None  # (fence line, text) for the next kova block
 
     for i in unwrap_md.continuations(text.split("\n")):
@@ -168,7 +172,8 @@ def parse_doc(path_label: str, text: str) -> ParsedDoc:
                     content += "\n"
                 if fence_kind == "kova":
                     doc.blocks.append(CodeBlock(path_label, fence_line, kova_index, content,
-                                                kova_expected_error, kova_c_header))
+                                                kova_expected_error, kova_c_header, kova_module))
+                    last_kova = (content, kova_c_header) if kova_expected_error is None and kova_module is None else None
                 elif fence_kind == "c.h":
                     if pending_c_header:
                         fail(pending_c_header[0], f"```{C_HEADER_INFO} block is followed by another one "
@@ -199,15 +204,23 @@ def parse_doc(path_label: str, text: str) -> ParsedDoc:
                 kova_c_header = pending_c_header[1] if pending_c_header else None
                 pending_c_header = None
                 kova_expected_error = None
+                kova_module = None
                 if info == "kova":
                     fence_kind = "kova"
+                elif info == "kova test":
+                    fence_kind = "kova"
+                    if last_kova is None:
+                        fail(lineno, "a ```kova test block follows the ```kova block whose tests it holds", kova_index)
+                    else:
+                        kova_module, header = last_kova
+                        kova_c_header = kova_c_header or header
                 elif err_m := ERROR_ANNOTATION.fullmatch(info):
                     fence_kind = "kova"
                     kova_expected_error = err_m.group(1)
                 else:
                     fence_kind = "bad-kova"
                     fail(lineno, f"unsupported kova fence annotation `{info}` "
-                                 "(expected `kova` or `kova error[<code>]`)", kova_index)
+                                 "(expected `kova`, `kova test` or `kova error[<code>]`)", kova_index)
             continue
 
         doc.prose.append((lineno, line))
@@ -302,10 +315,12 @@ def check_block(kova: Path, block: CodeBlock, case_dir: Path, env: dict[str, str
         return Failure(block.file, block.line, block.index, message, not_yet)
 
     case_dir.mkdir(parents=True)
-    has_test = bool(TEST_DECL.search(block.code))
+    has_test = bool(TEST_DECL.search(block.code)) or block.module is not None
     filename = "example.test.kova" if has_test else "example.kova"
     (case_dir / "kova.toml").write_text('name = "example"\nversion = "0.1.0"\n', encoding="utf-8")
     (case_dir / "src").mkdir()
+    if block.module is not None:
+        (case_dir / "src" / "example.kova").write_text(block.module, encoding="utf-8")
     (case_dir / "src" / filename).write_text(block.code, encoding="utf-8")
     if block.c_header is not None:
         (case_dir / "c.h").write_text(block.c_header, encoding="utf-8")

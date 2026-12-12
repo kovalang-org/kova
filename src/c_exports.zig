@@ -109,7 +109,7 @@ const Proto = struct {
         } else try w.writeAll("void ");
         try w.print("{s}(", .{p.f.name});
         if (p.x.params.len == 0) try w.writeAll("void");
-        for (p.x.params, p.f.body.locals[0..p.f.params], 0..) |x, l, i| {
+        for (p.x.params, p.f.body.locals[0..p.x.params.len], 0..) |x, l, i| {
             const name: Param = .{ .name = l.name };
             try w.writeAll(sep(i));
             switch (x.kind) {
@@ -194,7 +194,7 @@ pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []co
     for (module.functions) |f| {
         const x = f.exported orelse continue;
         if (!x.header) continue;
-        for (x.params, f.body.locals[0..f.params]) |p, l| switch (p.kind) {
+        for (x.params, f.body.locals[0..x.params.len]) |p, l| switch (p.kind) {
             .handle => try opaqueStruct(w, types, declared, l.type.base(), &opaque_),
             // Those an `export fn` type's parameters name.
             .raw => if (fnOf(types, l.type)) |y| try fnTypes(w, types, declared, y, &opaque_),
@@ -208,7 +208,7 @@ pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []co
     for (module.functions) |f| {
         const x = f.exported orelse continue;
         if (!x.header) continue;
-        for (x.params, f.body.locals[0..f.params]) |p, l| switch (p.kind) {
+        for (x.params, f.body.locals[0..x.params.len]) |p, l| switch (p.kind) {
             .value, .pointer => try exportStruct(w, types, declared, l.type),
             .raw => if (fnOf(types, l.type)) |y| try fnTypes(w, types, declared, y, null),
             else => {},
@@ -227,7 +227,7 @@ pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []co
             try w.writeAll(" /* NULL if there is none");
             said = true;
         }
-        for (x.params, f.body.locals[0..f.params]) |p, l| if (p.optional) {
+        for (x.params, f.body.locals[0..x.params.len]) |p, l| if (p.optional) {
             try w.print("{s}{s} may be NULL", .{ if (said) "; " else " /* ", l.name });
             said = true;
         };

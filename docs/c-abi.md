@@ -14,6 +14,7 @@ aliases: [c, ffi, abi, extern, cgo, bindings, pointer, ptr, unsafe, export, call
 - [Raw pointers](#raw-pointers): Use `std::ptr` for raw addresses and C strings.
 - [C call marks](#c-call-marks): Mark restricted C calls in `c.h`.
 - [Exports](#exports): Write `export fn` for a C entry point; the build emits its header.
+- [Exports with io](#exports-with-io): Take `io: std::Io` last; C's call gives the real one, a test a simulated one.
 - [Linking](#linking): Set `[c]` in `kova.toml` to link sources and libraries.
 
 C is declared once, in C: a `c.h` header that the compiler reads. There is no `extern`, no binding file and no `unsafe` block. C calls and raw pointer operations are visible on the line; only C calls need a [C call mark](#c-call-marks).
@@ -149,6 +150,7 @@ Every named function, method, `export fn`, `cleanup` or `test` whose own body ca
 | `s: String`, `xs: []u64`, `buf: mut []u8` | pointer plus `s_len`, `xs_len`, `buf_len` | slices of numbers or `bool` |
 | `buf: ?Ptr<u8>`, `len: usize` | `uint8_t *buf`, `size_t len` | nullable buffer; the pointer type does not express `const` |
 | `ctx: ?AnyPtr`, `f: export fn(?AnyPtr, []u8)` | `void *ctx`, `void (*f)(void *, const uint8_t *, size_t)` | raw pointer, C function pointer |
+| `io: std::Io`, last | nothing | C's call gives the real `io` ([Exports with io](#exports-with-io)) |
 
 - NULL for a parameter without `?` panics at the entry, naming the parameter. For a nullable input buffer, pass `?Ptr<u8>` and an explicit length, not `?[]u8`. Define what NULL means in your API and check it before reading. Use `[]u8` if the caller can always pass a non-null pointer and you want `const` in the header.
 - An `export fn` can't return `T!E`, `String` or a slice (`export-type`): return a status and write results through `mut` parameters or a caller's `mut []u8`.
@@ -208,6 +210,64 @@ C can call a library export first from any host thread, including concurrent cal
 A call from C into an export costs a few nanoseconds and no system call: about 7 ns for one that adds two numbers on x86-64, where C's own call costs 1 ns. The runtime keeps a few hundred bytes of thread-local state per host thread, reused by each call on it and holding nothing to free, so unloading the library with `dlclose` leaves none of it behind. A call that runs tasks also starts a thread for each and joins it, tens of microseconds each: a host that calls such an export in a loop gets the work done faster in fewer, larger calls.
 
 A panic in a library, NULL at the entry included, prints its message and line to standard error and aborts the host process with `SIGABRT`, as a crashing C library would. There is no status to catch it by.
+
+## Exports with io
+
+An `export fn` that reaches files, the network, clocks or processes takes `io: std::Io` last, as `main` does. The header leaves it out: C's call gives the function the real `io`, which has no time limit and no stop. A Kova caller, a test included, calls the same function as any other and passes its own `io`, so a test runs the library's own body on a simulated world (`kova doc tests#simulated-worlds`). A store that C programs share, one file a key:
+
+```kova
+import std
+import std::fs
+
+struct Stash {
+    dir: String,
+}
+
+fn (s: Stash).put(key: String, value: []u8, io: std::Io) !std::IoError {
+    var draft = try fs::Draft.open("${s.dir}/${key}", io)
+    try draft->write(value, io)
+    try (own draft).finish(io)
+}
+
+export fn stash_open(dir: String) Stash {
+    return Stash{ dir: dir.clone() }
+}
+
+export fn stash_close(s: own Stash) {}
+
+// 0, or -1 when the value can't be stored.
+export fn stash_put(s: Stash, key: String, value: []u8, io: std::Io) i32 {
+    let done: !std::IoError = s.put(key, value, io)
+    if done.error != null {
+        return -1
+    }
+    return 0
+}
+```
+
+C calls `stash_put(s, key, key_len, value, value_len)`, and the store's test, its module's test file, calls it with a simulated disk:
+
+```kova test
+import std
+import std::fs
+import std::testing
+
+test "put replaces the value whole" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("/stash", io)
+    let s: Stash = stash_open("/stash")
+    testing::expect(stash_put(s, "a", "one", io) == 0)
+    testing::expect(stash_put(s, "a", "two", io) == 0)
+    testing::expect(stash_put(s, "no/dir", "x", io) == -1)
+    var from = try fs::FileReader.open("/stash/a", io)
+    testing::expect(try from->read_all(64, io) == "two")
+    stash_close(own s)
+}
+```
+
+- Only C's call by name gives the `io`, so Kova code can't hand C a way back to the real one: such a function is no function pointer, ours or C's, and Kova neither calls `c::stash_put` nor passes its address (`c-callback`); an `export fn` the header doesn't show, of a test file or of a module `public` doesn't list, takes no `io` (`export-io`), as C calls it only through a pointer. A callback that needs I/O records what it needs into its context, and its caller does the I/O after the C call returns.
+- No other capability: derive `let cpu = io.cpu()` in the body. Tasks spawned on `io` or `cpu` end with their `taskgroup`, and the threads they ran on are joined before the outermost export call returns, so nothing runs in the host between calls.
+- The `io` costs at most about 1 ns more at the entry (7 instructions on x86-64), two words set to zero on the stack; nothing is set up per call.
 
 ## Linking
 

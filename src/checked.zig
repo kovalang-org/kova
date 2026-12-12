@@ -1131,8 +1131,10 @@ pub const Export = struct {
     /// Declared in a public module of the package (a directory with no `kova.toml` is one):
     /// the header lists it.
     header: bool,
-    /// How C passes each parameter, in order.
+    /// How C passes each parameter, in order: the function's first `params.len`.
     params: []const Param,
+    /// Its last parameter is the `io` C's call gives it, the real one, which C doesn't pass.
+    io: bool = false,
     /// Where its name is: running out of memory for a handle it returns panics there.
     at: Loc,
     /// The text of `at`'s line, for a diagnostic of the link.
