@@ -1791,8 +1791,8 @@ fn hostRunShown(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, na
     var words = std.mem.tokenizeScalar(u8, compiler, ' ');
     while (words.next()) |w| try argv.append(arena, w);
     const host = try std.fmt.allocPrint(arena, "{s}/host", .{lib_path});
-    // What the header says a program links with the `.a`: `-pthread`, and the libraries of
-    // the package's `[c]`.
+    // What the header says a program links with the `.a`: `-lm`, and the libraries of the
+    // package's `[c]`.
     const with = linkFlags(arena, header, stem) catch return .{ .text = out.items, .failed = "the header has no line `// Link lib<name>.a with …, or lib<name>.so.`" };
     try argv.appendSlice(arena, if (thread) &cflags.sanitize_thread else &cflags.sanitize_address);
     try argv.appendSlice(arena, &.{ "-I", lib_path, "host.c", archive });
@@ -1818,7 +1818,7 @@ fn hostRunShown(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, na
 }
 
 /// The flags the library `stem`'s `header` says a program links its `.a` with, in its line
-/// `// Link lib<stem>.a with -pthread -lz, or lib<stem>.so.`
+/// `// Link lib<stem>.a with -lm -lz, or lib<stem>.so.`
 fn linkFlags(arena: Allocator, header: []const u8, stem: []const u8) ![]const []const u8 {
     const start = try std.fmt.allocPrint(arena, "// Link lib{s}.a with ", .{stem});
     var lines = std.mem.splitScalar(u8, header, '\n');
@@ -1836,7 +1836,7 @@ fn linkFlags(arena: Allocator, header: []const u8, stem: []const u8) ![]const []
 test linkFlags {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    const flags = try linkFlags(arena_state.allocator(), "// x.h\n// Link libx.a with -pthread -lz, or libx.so.\n", "x");
+    const flags = try linkFlags(arena_state.allocator(), "// x.h\n// Link libx.a with -lm -lz, or libx.so.\n", "x");
     try std.testing.expectEqual(2, flags.len);
     try std.testing.expectEqualStrings("-lz", flags[1]);
     try std.testing.expectError(error.NoLinkLine, linkFlags(arena_state.allocator(), "// y.h\n", "y"));

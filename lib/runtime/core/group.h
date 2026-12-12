@@ -302,29 +302,39 @@ struct kova_thread_scope {
     pthread_cond_t changed;
     size_t running;
     struct kova_thread *finished;
-    pid_t host_tid;
+    // The host thread's usable CPUs, read by the host before its call's first thread starts,
+    // or at the first ask: 0 until then.
     size_t cpu_count;
+    // Whether a thread started in this call, from any of its threads (relaxed: only the
+    // host's own store matters, as no other thread runs until the host starts one).
+    bool started;
     struct kova_cpu_slots cpu;
 };
 
 // The host owns the outer scope. A worker inherits it before running Kova;
 // reentry from C on either the host or a worker does not open a new scope.
-KOVA_STATE _Thread_local struct kova_thread_scope kova_export_scope;
+// Each thread's scope is made once, by this initialiser, and reused by every call on the
+// thread: its locks are never destroyed, as they hold nothing of the system's (a static
+// lock isn't either), so an entry makes no system call and nothing outlives `dlclose`.
+KOVA_STATE _Thread_local struct kova_thread_scope kova_export_scope = {
+    .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
+    .cpu = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER},
+};
 KOVA_STATE _Thread_local struct kova_thread_scope *kova_scope;
 KOVA_STATE _Thread_local size_t kova_export_depth;
 KOVA_STATE _Thread_local bool kova_thread_exiting;
 
 KOVA_FN void kova_library_enter(void) {
     if (kova_export_depth++ != 0) return;
-    kova_scope = &kova_export_scope;
-    pthread_mutex_init(&kova_scope->lock, NULL);
-    pthread_cond_init(&kova_scope->changed, NULL);
-    kova_scope->host_tid = kova_sys_thread_id();
-    kova_scope->cpu_count = 0;
-    struct kova_cpu_slots *cpu = &kova_scope->cpu;
-    *cpu = (struct kova_cpu_slots){.running = 1};
-    pthread_mutex_init(&cpu->lock, NULL);
-    pthread_cond_init(&cpu->changed, NULL);
+    struct kova_thread_scope *scope = &kova_export_scope;
+    kova_scope = scope;
+    scope->cpu_count = 0;
+    scope->started = false;
+    struct kova_cpu_slots *cpu = &scope->cpu;
+    cpu->limit = 0;
+    cpu->running = 1;
+    cpu->ready = cpu->woken = (struct kova_cpu_queue){0};
+    cpu->switch_at = 0;
     kova_cpu_slot = cpu;
 }
 
@@ -338,19 +348,9 @@ static void kova_thread_join(struct kova_thread *t) {
     }
 }
 
-KOVA_FN void kova_library_leave(void) {
-    --kova_export_depth;
-    if (kova_export_depth != 0) {
-        // A foreign TLS destructor can reenter after the worker closed its waiter.
-        if (kova_thread_exiting && kova_export_depth == 1) {
-            const int saved = errno;
-            kova_waiter_close();
-            errno = saved;
-        }
-        return;
-    }
+// Joins every thread the call started, as the call ends.
+__attribute__((noinline)) static void kova_thread_scope_end(struct kova_thread_scope *scope) {
     const int saved = errno;
-    struct kova_thread_scope *scope = kova_scope;
     kova_cpu_pause();
     pthread_mutex_lock(&scope->lock);
     while (scope->running != 0 || scope->finished != NULL) {
@@ -365,13 +365,30 @@ KOVA_FN void kova_library_leave(void) {
         pthread_mutex_lock(&scope->lock);
     }
     pthread_mutex_unlock(&scope->lock);
-    pthread_cond_destroy(&scope->changed);
-    pthread_mutex_destroy(&scope->lock);
-    pthread_cond_destroy(&scope->cpu.changed);
-    pthread_mutex_destroy(&scope->cpu.lock);
-    kova_scope = NULL;
-    kova_waiter_close();
     errno = saved;
+}
+
+KOVA_FN void kova_library_leave(void) {
+    --kova_export_depth;
+    if (kova_export_depth != 0) {
+        // A foreign TLS destructor can reenter after the worker closed its waiter.
+        if (kova_thread_exiting && kova_export_depth == 1) {
+            const int saved = errno;
+            kova_waiter_close();
+            errno = saved;
+        }
+        return;
+    }
+    struct kova_thread_scope *scope = kova_scope;
+    // A call that started no thread has none to join, and no other thread touched its scope.
+    if (__atomic_load_n(&scope->started, __ATOMIC_RELAXED)) kova_thread_scope_end(scope);
+    kova_cpu_slot = NULL;
+    kova_scope = NULL;
+    if (kova_me.fd[0] >= 0) {
+        const int saved = errno;
+        kova_waiter_close();
+        errno = saved;
+    }
 }
 
 static void *kova_thread_main(void *thread) {
@@ -416,6 +433,9 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
     *t = (struct kova_thread){.scope = scope, .run = run, .job = job};
     pthread_attr_t attr;
     kova_thread_attr(&attr, false, at);
+    // Only the host starts a call's first thread: it reads its CPUs for the workers first.
+    if (scope->cpu_count == 0) scope->cpu_count = kova_read_cpu_count(0);
+    __atomic_store_n(&scope->started, true, __ATOMIC_RELAXED);
     pthread_mutex_lock(&scope->lock);
     // Don't retain every finished thread's stack until a long call returns.
     kova_thread_reap(scope);
@@ -567,16 +587,14 @@ static void kova_cpu_count_init(void) {
 }
 #endif
 
-// Both the CPU scheduler and std::Cpu use the same snapshot. In a library the
-// first use can be on a worker, but it still reads the host thread's mask.
+// Both the CPU scheduler and std::Cpu use the same snapshot. In a library it is the host
+// thread's mask: a worker finds it read, as the host reads it before starting the call's
+// first thread (`kova_thread_go`), so only the host writes it, while it runs alone.
 KOVA_FN size_t kova_usable_cpus(void) {
 #ifdef KOVA_LIBRARY
     struct kova_thread_scope *scope = kova_scope;
-    pthread_mutex_lock(&scope->lock);
-    if (scope->cpu_count == 0) scope->cpu_count = kova_read_cpu_count(scope->host_tid);
-    const size_t count = scope->cpu_count;
-    pthread_mutex_unlock(&scope->lock);
-    return count;
+    if (scope->cpu_count == 0) scope->cpu_count = kova_read_cpu_count(0);
+    return scope->cpu_count;
 #else
     pthread_once(&kova_cpu_count_once, kova_cpu_count_init);
     return kova_cpu_count;

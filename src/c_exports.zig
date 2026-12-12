@@ -160,7 +160,9 @@ const Ty = struct {
 pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []const u8, shared: []const u8, libs: []const []const u8) !void {
     const types = module.types;
     try w.print("// {s}.h: the C API of `{s}`, written by `kova build` with lib{s}.a and {s}.\n", .{ name, name, name, shared });
-    try w.print("// Link lib{s}.a with -pthread -lm", .{name});
+    // libm for the runtime's `fmod`; no `-pthread`: threads are libc's own on every target the
+    // runtime is built for (glibc 2.34 or later, musl, macOS), where the flag adds nothing.
+    try w.print("// Link lib{s}.a with -lm", .{name});
     for (libs) |l| try w.print(" -l{s}", .{l});
     try w.print(", or {s}.\n", .{shared});
     try w.writeAll("#ifndef LIB");

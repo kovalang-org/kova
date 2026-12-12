@@ -205,6 +205,10 @@ Two `export fn` types match only if their signatures match, including nullabilit
 
 C can call a library export first from any host thread, including concurrent calls. Runtime threads started by the outermost export call are joined before it returns.
 
+A call from C into an export costs a few nanoseconds and no system call: about 7 ns for one that adds two numbers on x86-64, where C's own call costs 1 ns. The runtime keeps a few hundred bytes of thread-local state per host thread, reused by each call on it and holding nothing to free, so unloading the library with `dlclose` leaves none of it behind. A call that runs tasks also starts a thread for each and joins it, tens of microseconds each: a host that calls such an export in a loop gets the work done faster in fewer, larger calls.
+
+A panic in a library, NULL at the entry included, prints its message and line to standard error and aborts the host process with `SIGABRT`, as a crashing C library would. There is no status to catch it by.
+
 ## Linking
 
 ```toml
@@ -217,6 +221,7 @@ sources = ["vendor/fold.c"]    # .c or .S files of the package
 - `sources` are paths from `kova.toml`'s directory. Assembly is `.S`; `.s` is rejected. `c.h` can include a source's header by path (`#include "vendor/fold.h"`).
 - No compiler or linker flags in the manifest (`manifest-key`). If an imported header needs a macro, put the `#define` before its `#include` in `c.h`: for PCRE2's 8-bit API, `#define PCRE2_CODE_UNIT_WIDTH 8` before `#include <pcre2.h>`, then call the actual 8-bit symbol (for example, `c::pcre2_config_8`). A separately compiled `.c` file that includes the library header needs the same definition, either in its own source or by including `c.h`.
 - C is compiled and linked with `$CC`; when unset, `clang` if found (dev) or `cc` (`--release`). Kova's runtime comes prebuilt with `kova` (on Linux for glibc 2.34 or later), so `$CC` and its flags don't reach it; only `--sanitize` and a build for another Linux compile it, with Clang.
-- Kova's runtime names its C functions and variables `kova_…`. A program whose exports or C define or use one of them, or whose `c.h` links a function or variable by one, is `error[c-name]`: rename yours. A macro, type or constant spelled so is fine.
+- A host links a built `.a` with the flags its header's first line gives: `-lm` and the package's `libs`. On Linux the library needs glibc 2.34 or later, where threads are in the C library itself and need no `-pthread`, as on macOS.
+- Kova's runtime names its C functions and variables `kova_…`. A program whose exports or C define or use one of them, or whose `c.h` links a function or variable by one, is `error[c-name]`: rename yours. A macro, type or constant spelled so is fine. In a built `.a` or `.so` every runtime `kova_…` symbol is local, the exports alone global, so the rule concerns only the package's own C and exports: a host that links the library may use those names.
 - On Linux the program is a position-independent executable on every distribution, so a static library in `libs` must be compiled position-independent (`-fPIC` or `-fPIE`), as distributions build theirs; the link refuses one that isn't.
 - Memory is freed by the side that allocated it: free C's with C's function, and Kova's through an `own` export.
