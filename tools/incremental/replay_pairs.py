@@ -207,12 +207,28 @@ def commits(args):
 def cache_probe(kova):
     """Require actual hits before a verify sweep can count as coverage."""
     with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, XDG_CACHE_HOME=tmp, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1',
-                   KOVA_INTERNAL_CONTAIN='1')
+        env = dict(os.environ, XDG_CACHE_HOME=tmp, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
         src = Path(tmp) / 'test.kova'
-        for mode, value in [('prime', 1), ('verify', 2), ('reuse', 2)]:
+
+        def answer(value):
+            return f'fn answer() u32 {{\n    return {value}\n}}\n\npub fn read() u32 {{\n    return answer()\n}}\n'
+
+        for mode, program, audit, expected in [
             # A callee's body isn't part of the caller's key.
-            src.write_text(f'fn answer() u32 {{\n    return {value}\n}}\n\npub fn read() u32 {{\n    return answer()\n}}\n')
+            ('prime', answer(1), '1', (0, 2)),
+            ('verify', answer(2), '1', (1, 1)),
+            ('reuse', answer(2), '1', (2, 0)),
+            ('edit', answer(3), '0', (1, 1)),
+            ('verify', answer(3), '0', (2, 0)),
+            # Cross the compact length boundary in a declaration. Only the two
+            # source bodies probe, never the generated serializer or its helpers.
+            ('wire', holes.H3.format('x' * 254), '0', (0, 2)),
+            ('reuse', holes.H3.format('x' * 254), '0', (2, 0)),
+            ('wire-edit', holes.H3.format('x' * 255), '0', (0, 2)),
+            ('verify', holes.H3.format('x' * 255), '0', (2, 0)),
+        ]:
+            env['KOVA_INTERNAL_CONTAIN'] = audit
+            src.write_text(program)
             env['KOVA_CACHE_VERIFY'] = '1' if mode == 'verify' else '0'
             p = subprocess.run([kova, 'check', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
             if p.returncode or p.stdout:
@@ -221,7 +237,7 @@ def cache_probe(kova):
                 print('skip check cache: compiler built without the body store')
                 return
             hit = re.fullmatch(r'check cache: linked=true gets=2 hits=(\d+) written=(\d+)\n', p.stderr)
-            if not hit or tuple(map(int, hit.groups())) != {'prime': (0, 2), 'verify': (1, 1), 'reuse': (2, 0)}[mode]:
+            if not hit or tuple(map(int, hit.groups())) != expected:
                 raise RuntimeError(f'{mode}: {p.stderr}')
     print('check cache: linked')
 

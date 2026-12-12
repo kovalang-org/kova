@@ -32,13 +32,13 @@ const types_zig = @import("types.zig");
 const TypeInfo = types_zig.TypeInfo;
 const helpers = @import("helpers.zig");
 
-const Blake3 = std.crypto.hash.Blake3;
+// Small records, many one-byte fields, and a shared prefix copied per body:
+// use a single streaming block, not a tree hasher's chunk and chaining stack.
+const Hash = std.crypto.hash.sha2.Sha256;
 pub const Fp = [16]u8;
 
-fn final(h: *Blake3) Fp {
-    var out: Fp = undefined;
-    h.final(&out);
-    return out;
+fn final(h: *Hash) Fp {
+    return h.finalResult()[0..@sizeOf(Fp)].*;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -198,14 +198,14 @@ pub const Graph = struct {
     fn ident(g: *Graph, i: u32) Fp {
         if (i >= g.n_types) {
             // Made after pass 1 (not in the graph): by name.
-            var h: Blake3 = .init(.{});
+            var h: Hash = .init(.{});
             h.update("late");
             h.update(g.table.typeAt(i).name);
             return final(&h);
         }
         if (g.ident_done[i]) return g.idents[i];
         const info = g.table.typeAt(i).*;
-        var h: Blake3 = .init(.{});
+        var h: Hash = .init(.{});
         if (info.param) {
             h.update("P");
             h.update(info.src.module);
@@ -246,7 +246,7 @@ pub const Graph = struct {
         return g.idents[i];
     }
 
-    fn identOfType(g: *Graph, h: *Blake3, t: Type) void {
+    fn identOfType(g: *Graph, h: *Hash, t: Type) void {
         if (t.isOptional()) {
             h.update("?");
             return g.identOfType(h, t.item());
@@ -265,7 +265,7 @@ pub const Graph = struct {
         }
     }
 
-    fn sigIdent(g: *Graph, h: *Blake3, i: u32) void {
+    fn sigIdent(g: *Graph, h: *Hash, i: u32) void {
         const s = g.table.sigAt(i).*;
         h.update(s.src.module);
         h.update(&.{0});
@@ -278,7 +278,7 @@ pub const Graph = struct {
 
 const Walker = struct {
     g: *Graph,
-    h: *Blake3,
+    h: *Hash,
     edges: *std.ArrayList(u32),
     src: ?*const diag.Source = null,
 
@@ -306,7 +306,14 @@ const Walker = struct {
 
     fn int(w: *Walker, v: anytype) void {
         const x: i128 = @intCast(v);
-        w.h.update(std.mem.asBytes(&x));
+        // Most lengths, tags and ordinals need one byte. Keep an escape for
+        // signed values and the full range of every field in the walk.
+        if (x >= 0 and x < 255) {
+            w.h.update(&.{@intCast(x)});
+        } else {
+            w.h.update(&.{255});
+            w.h.update(std.mem.asBytes(&x));
+        }
     }
 
     fn walk(w: *Walker, comptime T: type, v: T) error{OutOfMemory}!void {
@@ -314,13 +321,14 @@ const Walker = struct {
         if (T == *const diag.Source) {
             try w.walk([]const u8, v.module);
             try w.walk([]const u8, v.name);
+            w.h.update(&.{@intFromBool(v.package != null)});
             if (v.package) |p| {
                 try w.walk([]const u8, p.name);
                 try w.walk([]const u8, p.version);
                 // A typed local may need to import a return type's module
                 // even when no token of the caller names it.
                 try w.walk(bool, p.exports(v.module));
-            } else w.int(0);
+            }
             return;
         }
         switch (@typeInfo(T)) {
@@ -465,7 +473,8 @@ const Walker = struct {
                 for (xs) |x| try w.literal(x);
             },
             .record => |r| {
-                if (r.variant) |k| w.int(k) else w.h.update("-");
+                w.h.update(&.{@intFromBool(r.variant != null)});
+                if (r.variant) |k| w.int(k);
                 w.int(r.fields.len);
                 for (r.fields) |x| try w.literal(x);
             },
@@ -540,7 +549,7 @@ fn fingerprints(arena: Allocator, table: *const Table) !*Graph {
 
     for (0..n_types) |k| {
         const i: u32 = @intCast(k);
-        var h: Blake3 = .init(.{});
+        var h: Hash = .init(.{});
         var list: std.ArrayList(u32) = .empty;
         var w: Walker = .{ .g = g, .h = &h, .edges = &list };
         h.update("T");
@@ -562,7 +571,7 @@ fn fingerprints(arena: Allocator, table: *const Table) !*Graph {
         edges[i] = list.items;
     }
     for (table.allSigs(), 0..) |s, k| {
-        var h: Blake3 = .init(.{});
+        var h: Hash = .init(.{});
         var list: std.ArrayList(u32) = .empty;
         var w: Walker = .{ .g = g, .h = &h, .edges = &list };
         h.update("S");
@@ -571,7 +580,7 @@ fn fingerprints(arena: Allocator, table: *const Table) !*Graph {
         edges[g.sigVertex(@intCast(k))] = list.items;
     }
     for (table.consts.all(), 0..) |ct, k| {
-        var h: Blake3 = .init(.{});
+        var h: Hash = .init(.{});
         var list: std.ArrayList(u32) = .empty;
         var w: Walker = .{ .g = g, .h = &h, .edges = &list };
         h.update("K");
@@ -660,7 +669,7 @@ fn merkle(arena: Allocator, g: *Graph) !void {
             }
             std.mem.sort(Fp, members.items, {}, lessFp);
             std.mem.sort(Fp, outside.items, {}, lessFp);
-            var h: Blake3 = .init(.{});
+            var h: Hash = .init(.{});
             h.update(std.mem.asBytes(&scc.len));
             h.update(std.mem.sliceAsBytes(members.items));
             var last: ?Fp = null;
@@ -675,7 +684,7 @@ fn merkle(arena: Allocator, g: *Graph) !void {
                     g.fp[x] = scc_fp;
                     break;
                 }
-                var hx: Blake3 = .init(.{});
+                var hx: Hash = .init(.{});
                 hx.update(&scc_fp);
                 hx.update(&g.own[x]);
                 g.fp[x] = final(&hx);
@@ -762,9 +771,13 @@ fn lastName(name: []const u8) []const u8 {
 
 /// The direct vertices determine the same read set in every phase.
 pub const Body = struct {
+    const unused: Body = .{ .key = @splat(0), .roots = &.{}, .publishable = false };
+
     key: store.Key,
     roots: []const u32,
     publishable: bool = true,
+    // Replaying specialization events doesn't disqualify a body from emission.
+    replayed: bool = false,
     label: ?[]const u8 = null,
     // A read of an instance depends on its signature and argument types,
     // not on the declarations mentioned inside the template body.
@@ -936,7 +949,7 @@ pub const Keys = struct {
 fn headerHash(g: *Graph, ct: *const c_header.Table) !Fp {
     const slot = try g.headers.getOrPut(g.arena, ct);
     if (!slot.found_existing) {
-        var h: Blake3 = .init(.{});
+        var h: Hash = .init(.{});
         var edges: std.ArrayList(u32) = .empty;
         var w: Walker = .{ .g = g, .h = &h, .edges = &edges };
         inline for (.{ ct.functions, ct.typedefs, ct.records, ct.enums, ct.constants, ct.macros, ct.globals }) |map| {
@@ -954,7 +967,7 @@ fn headerHash(g: *Graph, ct: *const c_header.Table) !Fp {
 
 const Resolution = struct { digest: Fp, first: usize, end: usize, last: ?u32 = null };
 
-pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key) !Keys {
+pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key, summaries_only: bool) !Keys {
     const g = try fingerprints(arena, table);
     const index = try buildIndex(arena, g, files);
     var common = store.KeyBuilder.init(compiler, "body", "1");
@@ -991,6 +1004,20 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     var next_test: u32 = 0;
     for (units, files) |unit, *file| {
         const src = unit.src;
+        if (summaries_only and src.in_std) {
+            for (unit.file.decls) |decl| switch (decl) {
+                .func => {
+                    keys.bodies.items[next_fn] = .unused;
+                    next_fn += 1;
+                },
+                .@"test" => {
+                    keys.tests[next_test] = .unused;
+                    next_test += 1;
+                },
+                else => {},
+            };
+            continue;
+        }
         var prefix = common;
         prefix.add(if (src.in_std) "std" else "package");
         if (src.package) |p| {
@@ -1027,7 +1054,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
         // resolved bindings once per file, independent of module order.
         fps.clearRetainingCapacity();
         for (file.binds, 0..) |binder, m| if (binder) |name| {
-            var h: Blake3 = .init(.{});
+            var h: Hash = .init(.{});
             h.update(name);
             h.update(&.{0});
             h.update(file.modules.paths[m]);
@@ -1035,6 +1062,8 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
         };
         std.mem.sort(Fp, fps.items, {}, lessFp);
         prefix.add(std.mem.sliceAsBytes(fps.items));
+        var file_hash: Hash = .init(.{});
+        file_hash.update(&prefix.finish());
         scope.clearRetainingCapacity();
         vertices.clearRetainingCapacity();
         for (unit.file.decls) |decl| {
@@ -1062,12 +1091,15 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                 else => continue,
             }
             if (file.c != null) try direct.appendSlice(arena, io_exports.items);
-            var b = prefix;
+            var h_body = file_hash;
             const loc = src.lineCol(start);
-            b.add(std.mem.asBytes(&loc.line));
-            b.add(std.mem.asBytes(&loc.col));
-            b.add(src.text[start..@min(src.text.len, end + 1)]);
-            for (direct.items) |v| b.add(&g.fp[v]);
+            h_body.update(std.mem.asBytes(&loc.line));
+            h_body.update(std.mem.asBytes(&loc.col));
+            const text = src.text[start..@min(src.text.len, end + 1)];
+            h_body.update(std.mem.asBytes(&text.len));
+            h_body.update(text);
+            h_body.update(std.mem.asBytes(&direct.items.len));
+            for (direct.items) |v| h_body.update(&g.fp[v]);
             // The raw bytes already give the names and their order. Append one
             // fixed-size digest per distinct name, including an absent name.
             inputs.clearRetainingCapacity();
@@ -1098,7 +1130,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                         1 => fps.items[0],
                         else => blk: {
                             std.mem.sort(Fp, fps.items, {}, lessFp);
-                            var h: Blake3 = .init(.{});
+                            var h: Hash = .init(.{});
                             h.update(std.mem.sliceAsBytes(fps.items));
                             break :blk final(&h);
                         },
@@ -1112,9 +1144,13 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                 try inputs.append(arena, r.digest);
                 try direct.appendSlice(arena, vertices.items[r.first..r.end]);
             }
-            b.add(std.mem.sliceAsBytes(inputs.items));
-            result.* = .{ .key = b.finish(), .roots = try arena.dupe(u32, direct.items) };
+            h_body.update(std.mem.sliceAsBytes(inputs.items));
+            result.* = .{ .key = h_body.finalResult(), .roots = try arena.dupe(u32, direct.items) };
         }
+    }
+    if (summaries_only) {
+        @memset(keys.bodies.items[next_fn..], .unused);
+        return keys;
     }
     // Derived and dispatch entries are generated from their resolved signatures.
     for (table.allSigs()[next_fn..], next_fn..) |sig, i| {

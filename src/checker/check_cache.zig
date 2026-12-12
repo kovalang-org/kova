@@ -37,8 +37,9 @@ pub const Cache = struct {
 
     pub fn init(a: Allocator, db: *store.Store, keys: *fp.Keys) !Cache {
         var cache: Cache = .{ .a = a, .store = db, .keys = keys, .buffer = try a.alloc(u8, store.max_value) };
+        try cache.vertices.ensureTotalCapacity(a, @intCast(keys.graph.fp.len));
         for (keys.graph.fp, 0..) |digest, i| {
-            const slot = try cache.vertices.getOrPut(a, digest);
+            const slot = cache.vertices.getOrPutAssumeCapacity(digest);
             slot.value_ptr.* = if (slot.found_existing) null else @intCast(i);
         }
         return cache;
@@ -371,6 +372,7 @@ const Decoder = struct {
         }
         for (values) |i| d.c.keys.graph.table.function_values[i] = true;
         try d.c.hits.put(a, root, events.items);
+        d.c.body(root).replayed = true;
         return r;
     }
 };

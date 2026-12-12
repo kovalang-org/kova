@@ -35,6 +35,9 @@ pub const State = struct {
     outside: u64 = 0,
     std_key: ?store.Key = null,
     keys: ?fp.Keys = null,
+    /// An ordinary check only needs keys and containment for the summaries
+    /// it can publish. Explicit audits, dumps and verification cover all bodies.
+    summaries_only: bool = false,
     store_handle: ?*@import("body_store.zig").Store = null,
     cache: ?*@import("checker/check_cache.zig").Cache = null,
     recipes: image.NameMap(fp.Body) = .empty,
@@ -60,7 +63,7 @@ pub const State = struct {
     pub fn begin(s: *State, arena: Allocator, table: *const tables.Table, units: []const @import("checker.zig").Unit, files: []const tables.FileScope, target: @import("target.zig").Target) !void {
         const now = @import("host/clock.zig").processCpuNs;
         const start = now();
-        s.keys = try fp.build(arena, table, units, files, target, s.std_key);
+        s.keys = try fp.build(arena, table, units, files, target, s.std_key, s.summaries_only);
         const keys = &s.keys.?;
         try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
         if (s.contain) try keys.initCommon();
@@ -131,6 +134,16 @@ pub fn watch(id: Subject, phase: []const u8) !?*Scope {
     if (!s.contain) return null;
     const k = &s.keys.?;
     const g = k.graph;
+    const body = id.get(k);
+    // An ordinary check never republishes a hit. A nested visit must still
+    // suspend the caller's observation while it uses another body's inputs.
+    if (s.summaries_only and (body.replayed or !body.publishable)) {
+        const previous = C.Reads.current orelse return null;
+        const paused = try g.arena.create(Scope);
+        paused.* = .{ .s = s, .id = id, .phase = phase, .previous = previous, .hook = undefined };
+        C.Reads.current = null;
+        return paused;
+    }
     const scope = try g.arena.create(Scope);
     scope.* = .{
         .s = s,
@@ -138,13 +151,13 @@ pub fn watch(id: Subject, phase: []const u8) !?*Scope {
         .phase = phase,
         .previous = C.Reads.current,
         .hook = .{
-            .set = try id.get(k).readSet(k),
+            .set = try body.readSet(k),
             .n_types = g.n_types,
             .n_sigs = g.n_sigs,
             .fallback = Scope.fallback,
         },
     };
-    if (C.Reads.cross_check) scope.hook.eager = try eagerSet(k, id.get(k).roots);
+    if (C.Reads.cross_check) scope.hook.eager = try eagerSet(k, body.roots);
     C.Reads.current = &scope.hook;
     return scope;
 }
@@ -194,7 +207,9 @@ pub const Scope = struct {
     }
 
     pub fn end(w: *Scope) void {
+        const paused = C.Reads.current == null;
         C.Reads.current = w.previous;
+        if (paused) return;
         w.s.reads += w.hook.count;
         // Only the diagnostic result includes the whole pass-1 table.
         if (!w.diagnosed_body) w.missed += w.diagnostic_only;

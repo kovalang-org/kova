@@ -457,6 +457,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     if (db.handle != null) {
         const state = prior orelse &local;
         hashes.active = state;
+        local.summaries_only = cmd == .check and !db.verify;
         state.store_handle = &db;
         state.contain = true;
         @import("parser.zig").collect_identifiers = true;
