@@ -183,6 +183,6 @@ test "a tokenizer" {
 ## Costs
 
 - Making a pattern parses it and builds its DFAs: tens of microseconds for a short pattern, up to tens of milliseconds for a long one, against well under a microsecond for a search of a short line. Make it once.
-- A search reads its text a character at a time through a DFA. A pattern whose DFA would pass its budget (4096 states, 4 MB, or a cap on the time to build it) has none, and its searches run some 20 to 40 times slower: mostly long alternations of words, and counted repeats after a start that can be anywhere, as `a.{20}b` searched for in a text.
+- A search reads its text a character at a time through a DFA. A pattern whose DFA would pass its budget (4 MB, and 4096 states or a cap on the time to build it, both up to 8 times that for a long pattern) has none, and its searches run some 20 to 40 times slower: mostly long alternations of words, and counted repeats after a start that can be anywhere, as `a.{20}b` searched for in a text.
 - Groups cost a second pass over the match alone: a table read per character where at each character one path can go on (`(\d+)-(\d+)`, most patterns written by hand), else a slower simulation of the pattern (`(.*) (.*)`).
 - One search is linear in its text, but walking every match isn't always: `.*[^A-Z]|[A-Z]` over a run of `A` takes time quadratic in its length.
