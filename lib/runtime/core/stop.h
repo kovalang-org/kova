@@ -64,11 +64,6 @@ struct kova_stop {
     struct kova_stop_wait *waits;
 };
 
-// The reasons `std::IoError.Cancelled` and `TimedOut` give, as `std::os`'s `stopped` gives
-// them (`IoError.of`).
-#define KOVA_CANCELLED 10
-#define KOVA_TIMED_OUT 11
-
 // The real OS's monotonic clock (`KOVA_SYS_MONOTONIC`), in nanoseconds.
 __attribute__((unused)) static uint64_t kova_mono(void) {
     struct timespec now;

@@ -1,0 +1,114 @@
+// A simulated child killed while a call of its waits at its switch point makes no change
+// after its parent's wait returns, as on Linux, where a call in flight at `SIGKILL` either
+// completes before the process dies or not at all, both before its parent can reap it: the
+// disk a parent reads right after the wait stays as it was, in every seed's order of turns,
+// while the killed child's task runs on until its stopped `io` unwinds it.
+import std
+import std::fs
+import std::process
+import std::stdout
+import std::testing
+
+const SEEDS: u64 = 300
+
+// The files the parent makes for a child that removes them.
+const MADE: u64 = 200
+
+// Says it started, then changes the disk, by its argument, over and over: makes a directory
+// (`mkdir`), moves a file on (`rename`), makes a file (`create`), removes one of the files
+// the parent made (`remove`), or puts a draft in place (`draft`).
+fn changer(args: []String, io: std::Io) u8!std::IoError {
+    try stdout::print("started\n", io)
+    var i: u64 = 0
+    for {
+        if args[1] == "mkdir" {
+            try fs::mkdir("/work/d${i}", io)
+        } else if args[1] == "rename" {
+            try fs::rename("/work/r${i}", "/work/r${i + 1}", io)
+        } else if args[1] == "create" {
+            try fs::FileWriter.open("/work/f${i}", fs::IfExists.Fail, io)
+        } else if args[1] == "remove" {
+            try fs::remove("/work/x${i}", io)
+        } else {
+            let draft = try fs::Draft.open("/work/g${i}", io)
+            try (own draft).finish(io)
+        }
+        i += 1
+    }
+}
+
+// The names in `/work`, one line each.
+fn listing(io: std::Io) String!std::IoError {
+    var text = ""
+    for entry in try fs::readdir("/work", io) ?? List<fs::DirEntry>.new() {
+        text->append("${entry.name}\n")
+    }
+    return text
+}
+
+// In a world of `seed`, a child that runs `mode` is started, and once it said it started,
+// sent `SIGKILL`; the parent waits for it, reads `/work`, gives the turn up a few times, and
+// reads it again.
+fn after_kill(seed: u64, mode: String) !std::IoError {
+    let sim = testing::World.new(seed)
+    sim.set_program("/usr/bin/changer", changer)
+    let io: std::Io = sim.io()
+    if mode == "rename" {
+        try fs::FileWriter.open("/work/r0", fs::IfExists.Fail, io)
+    } else if mode == "remove" {
+        for k in 0..<MADE {
+            try fs::FileWriter.open("/work/x${k}", fs::IfExists.Fail, io)
+        }
+    }
+    let pipe = try process::Pipe.open(io)
+    var child = try process::Child.open(
+        process::Command.new("changer", [mode]),
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own pipe.writer },
+        process::Stderr.Discard,
+        io,
+    )
+    var lines = std::BufferedReader<fs::FileReader>.new(own pipe.reader)
+    testing::expect(try lines->read_line(64, io) == "started")
+    try child.signal(std::Signal.Kill, io)
+    let exit: process::Exit = try child->wait(io)
+    testing::expect(exit == process::Exit.Killed{ signal: std::Signal.Kill })
+    let waited: String = try listing(io)
+    for _ in 0..<5 {
+        try fs::stat("/work", io)
+    }
+    let later: String = try listing(io)
+    if later != waited {
+        panic("seed ${seed}, a child that ran `${mode}`: the disk changed after its wait returned:\n${waited}then\n${later}")
+    }
+}
+
+test "a killed child's mkdir lands before its wait returns or not at all" {
+    for seed in 0..<SEEDS {
+        try after_kill(seed, "mkdir")
+    }
+}
+
+test "a killed child's rename lands before its wait returns or not at all" {
+    for seed in 0..<SEEDS {
+        try after_kill(seed, "rename")
+    }
+}
+
+test "a killed child's new file lands before its wait returns or not at all" {
+    for seed in 0..<SEEDS {
+        try after_kill(seed, "create")
+    }
+}
+
+test "a killed child's remove lands before its wait returns or not at all" {
+    for seed in 0..<SEEDS {
+        try after_kill(seed, "remove")
+    }
+}
+
+test "a killed child's draft lands before its wait returns or not at all" {
+    for seed in 0..<SEEDS {
+        try after_kill(seed, "draft")
+    }
+}

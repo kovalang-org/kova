@@ -226,7 +226,8 @@ static void kova_fslock_wait(struct kova_world *w, const struct kova_stop *stop,
 // missing with `mode` less the umask, and one already there refused without the read bit
 // too, as `O_RDWR` would be; the open that makes a file opens it whatever its mode.
 static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_string path, uint32_t mode, int32_t *out, const char *at) {
-    struct kova_world *w = kova_sim_here(world, at);
+    struct kova_world *w = kova_sim_change(world, at);
+    if (w == NULL) return KOVA_CANCELLED;
     bool made;
     const int32_t fd = kova_sim_open(w, path, 2, mode, &made, at);
     if (fd < 0) return (uint8_t)-fd;
@@ -240,13 +241,6 @@ static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_s
     snprintf(why, sizeof why, "waits for the fs::Lock on \"%.*s\", which another task holds", (int)(path.len < 400 ? path.len : 400), (const char *)path.ptr);
     const char *fix = "open locks in one order in every task, and wait for no other task while one is held";
     for (;;) {
-        // A process that has ended takes no lock, as the kernel gives a dead one none: its
-        // task, run on until its stopped `io` unwinds it, would hold it past a wait for its
-        // end, which `kova_fslock_proc_ends` let go of its locks for.
-        if (kova_sim_proc_now(w)->ended) {
-            kova_os_close(world, fd, at);
-            return KOVA_CANCELLED;
-        }
         pthread_mutex_lock(&kova_fslocks.lock);
         const bool free_now = kova_fslock_find(world, 0, node) == kova_fslocks.held_count;
         if (free_now) {

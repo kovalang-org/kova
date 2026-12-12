@@ -169,7 +169,8 @@ static int64_t kova_stream_read(void *world, void *stop, int32_t fd, bool regula
         if (stopped != 0) return -(int64_t)stopped;
         return n < 0 ? -(int64_t)kova_os_failure(errno) : (int64_t)n;
     }
-    struct kova_world *w = kova_sim_here(world, at);
+    struct kova_world *w = kova_sim_change(world, at);
+    if (w == NULL) return -KOVA_CANCELLED;
     return kova_sim_desc_get(w, stop, kova_sim_desc(kova_sim_proc_now(w), fd), items, count, at);
 }
 

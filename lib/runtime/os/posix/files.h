@@ -2,6 +2,11 @@
 #define KOVA_READ_TOO_LARGE 18
 #define KOVA_UNEXPECTED_EOF 19
 
+// The reasons `std::IoError.Cancelled` and `TimedOut` give, as `std::os`'s `stopped` gives
+// them (`IoError.of`).
+#define KOVA_CANCELLED 10
+#define KOVA_TIMED_OUT 11
+
 // `Io.file_open` modes for read/write opens that keep what is already there.
 #define KOVA_OPEN_RANDOM_FAIL 4
 #define KOVA_OPEN_RANDOM_CREATE 5

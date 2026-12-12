@@ -234,8 +234,9 @@ struct kova_sim_child {
 
 // Child `c` has ended, as its program returned `code`, or the signal numbered `signal` ended
 // it: its `io` stops, its standard streams and its `fs::Lock`s are let go of, so a pipe it
-// wrote to ends and a lock it held is free once a wait for it returns, and what it writes
-// while its task runs on is dropped; the tasks that wait for it check again.
+// wrote to ends and a lock it held is free once a wait for it returns, and what its task,
+// as it runs on, would change fails (`kova_sim_change`); the tasks that wait for it check
+// again.
 static void kova_sim_child_ends(struct kova_sim_child *c, uint32_t code, uint8_t signal) {
     struct kova_world *w = c->proc.world;
     c->proc.ended = true;
@@ -253,9 +254,9 @@ static void kova_sim_child_ends(struct kova_sim_child *c, uint32_t code, uint8_t
 // `os::sim_write(world, fd, bytes)`: as `os::write`, on the current process's file number.
 // Like a Kova executable, a child ends on broken stdout, not on other broken pipes.
 KOVA_RT uint8_t kova_os_sim_write(void *world, int32_t fd, const uint8_t *items, size_t count, const char *at) {
-    struct kova_world *w = kova_sim_here(world, at);
+    struct kova_world *w = kova_sim_change(world, at);
+    if (w == NULL) return KOVA_CANCELLED;
     struct kova_sim_proc *p = kova_sim_proc_now(w);
-    if (p->ended) return 0;
     const int e = kova_sim_desc_put(w, kova_sim_desc(p, fd), items, count);
     if (e == 0) return 0;
     if (e == EPIPE && fd == 1 && p->child != NULL) kova_sim_child_ends(p->child, 0, SIGPIPE);
@@ -517,7 +518,8 @@ static uint8_t kova_sim_child_output(struct kova_sim_child *c, const struct kova
 // one the OS ignores by default is nothing (`kova_signal_ignored_by_default`), and any other
 // ends the child, killed by it, its `io` stopped. One that has ended takes it as nothing.
 static uint8_t kova_sim_child_signal(struct kova_sim_child *c, uint8_t number, const char *at) {
-    struct kova_world *w = kova_sim_here(c->proc.world, at);
+    struct kova_world *w = kova_sim_change(c->proc.world, at);
+    if (w == NULL) return KOVA_CANCELLED;
     if (c->proc.ended) return 0;
     pthread_mutex_lock(&kova_signals.lock);
     const int requested = kova_signals_request(number - 1, w->id, &c->proc, w);

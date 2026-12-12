@@ -538,7 +538,14 @@ KOVA_RT void *kova_native_os_process_start_ref(void *world, const kova_string *n
     const size_t byte_count = input->count;
     *failure = kova_process_valid(program, args, arg_count, steps, values, step_count, cwd);
     if (*failure != 0) return NULL;
-    if (world != NULL) return kova_sim_child_start(kova_sim_here(world, at), program, args, arg_count, steps, step_count, values, cwd, stdin_kind, stdin_fd, bytes, byte_count, stdout_fd, stderr_fd, failure, at);
+    if (world != NULL) {
+        struct kova_world *w = kova_sim_change(world, at);
+        if (w == NULL) {
+            *failure = KOVA_CANCELLED;
+            return NULL;
+        }
+        return kova_sim_child_start(w, program, args, arg_count, steps, step_count, values, cwd, stdin_kind, stdin_fd, bytes, byte_count, stdout_fd, stderr_fd, failure, at);
+    }
     struct kova_launch job = {.program = program, .cwd = cwd, .args = args, .steps = steps, .values = values,
                               .arg_count = arg_count, .step_count = step_count, .bytes = bytes, .byte_count = byte_count,
                               .stdin_kind = stdin_kind, .stdin_fd = stdin_fd, .stdout_fd = stdout_fd, .stderr_fd = stderr_fd,
