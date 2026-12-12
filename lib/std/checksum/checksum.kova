@@ -1,13 +1,16 @@
-// CRCs detect accidental corruption, not deliberate changes.
+// CRCs detect accidental corruption, not deliberate changes. Each runs on the CPU's own CRC
+// instructions where it has them (x86-64's SSE4.2 and PCLMULQDQ, ARMv8's CRC32), found once a
+// process, and by table elsewhere; every way gives the same result.
+import c
 
 // CRC-32 (IEEE), as in gzip, PNG and zip.
 pub fn crc32(bytes: []u8) u32 {
-    return ~fold(u32.MAX, bytes, IEEE)
+    return ~update(u32.MAX, bytes, false)
 }
 
 // CRC-32C (Castagnoli), as in iSCSI, ext4 and Kafka.
 pub fn crc32c(bytes: []u8) u32 {
-    return ~fold(u32.MAX, bytes, CASTAGNOLI)
+    return ~update(u32.MAX, bytes, true)
 }
 
 // Streaming CRC-32 (IEEE) checksum state.
@@ -22,7 +25,7 @@ pub fn Crc32.new() Crc32 {
 
 // Feeds `bytes` into the running CRC-32 (IEEE) checksum.
 pub fn (h: mut Crc32)->update(bytes: []u8) {
-    h.state = fold(h.state, bytes, IEEE)
+    h.state = update(h.state, bytes, false)
 }
 
 // Reads the CRC so far; more bytes can still be added.
@@ -42,12 +45,41 @@ pub fn Crc32c.new() Crc32c {
 
 // Feeds `bytes` into the running CRC-32C (Castagnoli) checksum.
 pub fn (h: mut Crc32c)->update(bytes: []u8) {
-    h.state = fold(h.state, bytes, CASTAGNOLI)
+    h.state = update(h.state, bytes, true)
 }
 
 // Reads the CRC so far; more bytes can still be added.
 pub fn (h: Crc32c).digest() u32 {
     return ~h.state
+}
+
+// The most bytes one call of the C takes, so each call is quick and bounded, a few microseconds,
+// and runs in place (`#c(never_blocks)`) however long the input.
+const CHUNK: usize = 65536
+
+// The register after `bytes`, CRC-32C's or CRC-32's: the instructions take what they can of each
+// chunk, from its start, and the table the rest.
+fn update(state: u32, bytes: []u8, castagnoli: bool) u32 {
+    var crc: u32 = state
+    for chunk in bytes.chunks(CHUNK) {
+        let done: usize = by_instructions(mut crc, chunk, castagnoli)
+        if castagnoli {
+            crc = fold(crc, chunk[done..], CASTAGNOLI)
+        } else {
+            crc = fold(crc, chunk[done..], IEEE)
+        }
+    }
+    return crc
+}
+
+// How many of the leading bytes the CPU's instructions folded into `crc`: all, none, or for
+// CRC-32 on x86-64 whole 16-byte blocks.
+#c(never_blocks)
+fn by_instructions(crc: mut u32, bytes: []u8, castagnoli: bool) usize {
+    if castagnoli {
+        return c::kova_checksum_crc32c(mut crc, bytes, bytes.len())
+    }
+    return c::kova_checksum_crc32(mut crc, bytes, bytes.len())
 }
 
 fn fold(state: u32, bytes: []u8, entries: []u32) u32 {

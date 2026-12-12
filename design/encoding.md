@@ -212,7 +212,7 @@ Its choices, which another format needn't copy: a struct and a map are both a ma
 
 ## `std::checksum`
 
-- **`std::checksum` catches accidental corruption, not deliberate changes**: `checksum::crc32` (IEEE: gzip, PNG, zip) and `checksum::crc32c` (Castagnoli: iSCSI, ext4), written in Kova. `std::Hash` is for map keys, seeded per process, and is never a stable digest.
+- **`std::checksum` catches accidental corruption, not deliberate changes**: `checksum::crc32` (IEEE: gzip, PNG, zip) and `checksum::crc32c` (Castagnoli: iSCSI, ext4), on the CPU's CRC instructions where it has them (x86-64's SSE4.2 and PCLMULQDQ, ARMv8's CRC32), found at run time since a release build is for the baseline CPU, and by a table in Kova elsewhere: about 1 GB/s by table, 15–25 GB/s by instruction over 4 KiB records. `std::Hash` is for map keys, seeded per process, and is never a stable digest.
 
 ## Costs accepted
 

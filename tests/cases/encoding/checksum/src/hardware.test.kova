@@ -1,0 +1,88 @@
+// The CRCs agree with one bit at a time on every length and start where the CPU's instructions
+// change how they work: before and after a 16-byte block, the 64 bytes of a fold, three streams
+// of 256 and of 8192 bytes, and the 64 KiB a call takes.
+import std::checksum
+import std::testing
+
+const IEEE: u32 = 0xEDB8_8320
+const CASTAGNOLI: u32 = 0x82F6_3B78
+
+fn reference(bytes: []u8, polynomial: u32) u32 {
+    var crc: u32 = u32.MAX
+    for b in bytes {
+        crc ^= u32(b)
+        for _ in 0..<8 {
+            let low_bit: u32 = crc & 1
+            crc >>= 1
+            if low_bit != 0 {
+                crc ^= polynomial
+            }
+        }
+    }
+    return ~crc
+}
+
+fn noise(n: usize) List<u8> {
+    var bytes = List<u8>.filled(n, 0)
+    var x: u32 = 0x1234_5678
+    for i in 0..<n {
+        x = x *% 1_664_525 +% 1_013_904_223
+        bytes[i] = u8.wrap(x >> 24)
+    }
+    return bytes
+}
+
+fn expect_both(bytes: []u8) {
+    testing::expect(checksum::crc32(bytes) == reference(bytes, IEEE))
+    testing::expect(checksum::crc32c(bytes) == reference(bytes, CASTAGNOLI))
+}
+
+test "every length from 0 through 257 at each of eight starts" {
+    let bytes: List<u8> = noise(272)
+    for start in 0..<8 {
+        for n in 0..=257 {
+            expect_both(bytes[start..<(start + n)])
+        }
+    }
+}
+
+test "lengths about each block size, at aligned and unaligned starts" {
+    let bytes: List<u8> = noise(65_552)
+    let lengths: [_]usize = [
+        767,
+        768,
+        769,
+        4096,
+        4097,
+        24_575,
+        24_576,
+        24_577,
+        24_591,
+        65_535,
+        65_536,
+        65_537,
+    ]
+    for start in [_]usize([0, 1, 7, 15]) {
+        for n in lengths {
+            expect_both(bytes[start..<(start + n)])
+        }
+    }
+}
+
+test "streaming across the 64 KiB a call takes matches one call" {
+    let bytes: List<u8> = noise(200_003)
+    let ieee: u32 = reference(bytes, IEEE)
+    let castagnoli: u32 = reference(bytes, CASTAGNOLI)
+    testing::expect(checksum::crc32(bytes) == ieee)
+    testing::expect(checksum::crc32c(bytes) == castagnoli)
+    for split in [_]usize([1, 63, 4096, 65_535, 65_537, 131_073]) {
+        var a = checksum::Crc32.new()
+        var b = checksum::Crc32c.new()
+        a->update(bytes[..<split])
+        b->update(bytes[..<split])
+        a->update(bytes[split..])
+        b->update(bytes[split..])
+        testing::expect(a.digest() == ieee)
+        testing::expect(b.digest() == castagnoli)
+    }
+}
