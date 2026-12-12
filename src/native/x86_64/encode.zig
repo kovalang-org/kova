@@ -404,6 +404,14 @@ pub const Encoder = struct {
         try e.emit(&.{ rex(true, .rax, dst), 0xd3, modrm(3, @fromBackingInt(@backingInt(op)), dst) });
     }
 
+    /// BSWAP of the low 32 or all 64 bits; a 32-bit swap clears the upper half.
+    pub fn byteSwap(e: *Encoder, dst: Reg, wide: bool) Allocator.Error!void {
+        e.require(gp(&.{dst}));
+        const low: u8 = 0xc8 | (@as(u8, @backingInt(dst)) & 7);
+        if (wide or @backingInt(dst) >= 8) try e.emit(&.{rex(wide, .rax, dst)});
+        try e.emit(&.{ 0x0f, low });
+    }
+
     pub fn neg(e: *Encoder, dst: Reg) Allocator.Error!void {
         e.require(gp(&.{dst}));
         try e.emit(&.{ rex(true, .rax, dst), 0xf7, modrm(3, .rbx, dst) });
@@ -519,6 +527,16 @@ test "checked integer instruction bytes (objdump -d -Mintel)" {
         0x49, 0xf7, 0xdc, 0x0f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x0f,
         0x83, 0x00, 0x00, 0x00, 0x00,
     }, e.code.items);
+}
+
+test "byte swap instruction bytes (objdump -d -Mintel)" {
+    var e: Encoder = .{ .a = std.testing.allocator };
+    defer e.code.deinit(e.a);
+    try e.byteSwap(.rax, true); // bswap rax
+    try e.byteSwap(.r9, true); // bswap r9
+    try e.byteSwap(.rcx, false); // bswap ecx
+    try e.byteSwap(.r10, false); // bswap r10d
+    try std.testing.expectEqualSlices(u8, &.{ 0x48, 0x0f, 0xc8, 0x49, 0x0f, 0xc9, 0x0f, 0xc9, 0x41, 0x0f, 0xca }, e.code.items);
 }
 
 test "SSE2 moves, arithmetic, comparisons and conversions (objdump -d -Mintel)" {

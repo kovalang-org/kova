@@ -243,6 +243,11 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 try e.floatLiteral(width, bits, X.xmm(dst), true);
             },
             .float_sqrt => |width| try e.e.floatAlu(X.floatWidth(width), .sqrt, X.xmm(dst), X.xmm(src[0])),
+            .byte_swap => |bits| {
+                try e.e.mov(X.gpr(dst), X.gpr(src[0]));
+                try e.e.byteSwap(X.gpr(dst), bits == 64);
+                if (bits == 16) try e.e.shiftImm(.right, X.gpr(dst), 16);
+            },
             .float_alu => |op| {
                 try e.e.floatCopy(X.xmm(dst), X.xmm(src[0]));
                 try e.e.floatAlu(X.floatWidth(op.width), X.floatOp(op.op), X.xmm(dst), if (src.len == 1) X.xmm(dst) else X.xmm(src[1]));
@@ -321,6 +326,10 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 try e.e.alu(.cmp, X.gpr(src[0]), X.gpr(src[1]));
                 try e.jump(failure, .above_equal);
             },
+            .exit_byte_order => |f| {
+                try e.e.aluImm(.cmp, X.gpr(src[0]), f.width);
+                try e.jump(f.failure, .not_equal);
+            },
             .exit_slice => |s| {
                 var next: usize = 1;
                 if (s.end) {
@@ -369,6 +378,11 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                         if (!panic.site.inherited) _ = try e.location(.rdx, panic.site);
                         try e.call(runtime("kova_index_fail"), e.pic);
                     },
+                    .byte_order => |b| {
+                        try e.e.imm(.rdi, b.width);
+                        if (!panic.site.inherited) _ = try e.location(.rdx, panic.site);
+                        try e.call(runtime("kova_endian_length"), e.pic);
+                    },
                     .slice => |s| {
                         if (s.start == null) try e.e.imm(.rsi, 0);
                         if (s.end == null) try e.e.imm(.rdx, 0);
@@ -395,7 +409,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 if (caller_frame) |off| try sysv.leaveRealigned(&e.e, off) else try sysv.leave(&e.e);
             },
         }
-        if (i.dst) |d| if (i.op != .set_site and i.op != .compare and i.op != .load and i.op != .stack_parameter and i.op != .exit_overflow and i.op != .exit_alu and !X.isXmm(dst)) {
+        if (i.dst) |d| if (i.op != .set_site and i.op != .compare and i.op != .load and i.op != .stack_parameter and i.op != .exit_overflow and i.op != .exit_alu and i.op != .byte_swap and !X.isXmm(dst)) {
             const ty = m.types.items[@backingInt(d.value)];
             try e.e.canonical(X.gpr(dst), ty.bytes() * 8, signed(ty));
         };

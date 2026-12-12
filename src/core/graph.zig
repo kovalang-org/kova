@@ -50,7 +50,7 @@ pub const Static = struct {
 
     pub const Text = struct { offset: u32, bytes: []const u8 };
 };
-pub const Runtime = enum { slice_sum_u8, slice_sum_u16, slice_sum_u32, slice_sum_u64, slice_sum_usize, slice_sum_i8, slice_sum_i16, slice_sum_i32, slice_sum_i64, slice_sum_isize, slice_sum_f32, slice_sum_f64, vector_length, vector_sum_wide, libm_floor, libm_floorf, libm_ceil, libm_ceilf, libm_round, libm_roundf, libm_rint, libm_rintf, libm_trunc, libm_truncf, libm_fma, libm_fmaf, utf8_decode, utf8_count, utf8_first_invalid, endian_read, endian_write, bytes_equal, read_c_string, read_c_bytes, free, resize, resize_aligned, walk_stack_resize, memmove, memset, copy_run, string_append, string_push, string_reserve, string_keep_first, clone_string, compare_string, string_from_list, find_byte, find, find_last, text_put, text_lit_string, text_stderr, error_trace_step, error_trace_take, error_trace_stderr, error_trace_capture, debug_text, append_hex_byte, record_test_error, text_u64, text_i64, text_radix, text_pointer, text_bool, text_f64, text_float, text_fixed, text_exp, text_exp_int, text_columns, text_places, text_lit_int, text_swap_hex, text_pad, text_pad_columns, text_pad_zeros, text_plus, text_pretty, parse_f64, rem_f32, rem_f64, hash_seed, hash_bytes, next_id, stopped, stop_new, stop_on, stop_after, stop_requested, stop_request, stop_drop, os_real, print_write, sim_write, clock, wall, open, sim_open, read, read_all, sim_read_all, close, same_world, walk_open, walk_next, walk_skip, walk_drop, readlink, sim_readlink, has_env, sim_has_env, env, sim_env, env_at, file_write, mkdir, sim_mkdir, mkdtemp, sim_mkdtemp, remove, sim_remove, remove_tree, sim_remove_tree, symlink, sim_symlink, stat, sim_stat, rename, sim_rename, chmod, sim_chmod, set_mtime, sim_set_mtime, deadline, sim_new, sim_drop, sim_printed, sim_set_program, sim_set_env, sim_readdir, sim_realpath, sim_cwd, sim_set_stdin, sim_process_arg, sim_signal, sim_set_now, sim_draft_open, sim_draft_finish, sim_same_file, sim_set_parallelism, sim_set_terminal, trace_enter_run, trace_leave, chan_new, chan_send, chan_sent, chan_receive, chan_received, chan_clone, chan_drop, chan_queued, chan_slot, chan_free, stop_hold, sim_turn, task_thread, task_pool, sim_start, until, cpu_parallelism, mutex_new, mutex_free, rwmutex_new, rwmutex_free, lock_acquire, lock_release, cpu_group_open, group_cancel, group_wait, group_failed, group_publish, group_take_error, group_close, task_prepare, task_prepare_traced, task_enqueue, cwd, readdir, realpath, is_tty, same_file, sync, sync_dir, sim_sync_dir, read_exact_at, write_at, set_size, file_lock, file_unlock, file_stat, draft_open, draft_finish, draft_drop, tty_open, tty_close, tty_raw, tty_read, tty_read_line, tty_write, tty_size, tty_put_back, fill_entropy, map_zeroed, unmap, teddy_build, byte_rank, regex_skip, regex_skip_back, grapheme_end, column_prefix, sleep, process_start, process_pipe, process_output, process_executable, process_find, process_pid, child_drop, child_wait, child_signal, child_pid, child_detach, net_connect, net_write, net_listen, net_port, net_accept, net_drop, net_read, net_watch, net_unwatch, net_http_idle, net_write_counted, net_write_unanswered, net_stale, net_redirect_address, limited, blocking_call, c_enter, c_leave, cpu_pause, cpu_resume, signal_number, signal_last, start, start_checked, start_hash, native_argv, native_status, native_tests };
+pub const Runtime = enum { slice_sum_u8, slice_sum_u16, slice_sum_u32, slice_sum_u64, slice_sum_usize, slice_sum_i8, slice_sum_i16, slice_sum_i32, slice_sum_i64, slice_sum_isize, slice_sum_f32, slice_sum_f64, vector_length, vector_sum_wide, libm_floor, libm_floorf, libm_ceil, libm_ceilf, libm_round, libm_roundf, libm_rint, libm_rintf, libm_trunc, libm_truncf, libm_fma, libm_fmaf, utf8_decode, utf8_count, utf8_first_invalid, bytes_equal, read_c_string, read_c_bytes, free, resize, resize_aligned, walk_stack_resize, memmove, memset, copy_run, string_append, string_push, string_reserve, string_keep_first, clone_string, compare_string, string_from_list, find_byte, find, find_last, text_put, text_lit_string, text_stderr, error_trace_step, error_trace_take, error_trace_stderr, error_trace_capture, debug_text, append_hex_byte, record_test_error, text_u64, text_i64, text_radix, text_pointer, text_bool, text_f64, text_float, text_fixed, text_exp, text_exp_int, text_columns, text_places, text_lit_int, text_swap_hex, text_pad, text_pad_columns, text_pad_zeros, text_plus, text_pretty, parse_f64, rem_f32, rem_f64, hash_seed, hash_bytes, next_id, stopped, stop_new, stop_on, stop_after, stop_requested, stop_request, stop_drop, os_real, print_write, sim_write, clock, wall, open, sim_open, read, read_all, sim_read_all, close, same_world, walk_open, walk_next, walk_skip, walk_drop, readlink, sim_readlink, has_env, sim_has_env, env, sim_env, env_at, file_write, mkdir, sim_mkdir, mkdtemp, sim_mkdtemp, remove, sim_remove, remove_tree, sim_remove_tree, symlink, sim_symlink, stat, sim_stat, rename, sim_rename, chmod, sim_chmod, set_mtime, sim_set_mtime, deadline, sim_new, sim_drop, sim_printed, sim_set_program, sim_set_env, sim_readdir, sim_realpath, sim_cwd, sim_set_stdin, sim_process_arg, sim_signal, sim_set_now, sim_draft_open, sim_draft_finish, sim_same_file, sim_set_parallelism, sim_set_terminal, trace_enter_run, trace_leave, chan_new, chan_send, chan_sent, chan_receive, chan_received, chan_clone, chan_drop, chan_queued, chan_slot, chan_free, stop_hold, sim_turn, task_thread, task_pool, sim_start, until, cpu_parallelism, mutex_new, mutex_free, rwmutex_new, rwmutex_free, lock_acquire, lock_release, cpu_group_open, group_cancel, group_wait, group_failed, group_publish, group_take_error, group_close, task_prepare, task_prepare_traced, task_enqueue, cwd, readdir, realpath, is_tty, same_file, sync, sync_dir, sim_sync_dir, read_exact_at, write_at, set_size, file_lock, file_unlock, file_stat, draft_open, draft_finish, draft_drop, tty_open, tty_close, tty_raw, tty_read, tty_read_line, tty_write, tty_size, tty_put_back, fill_entropy, map_zeroed, unmap, teddy_build, byte_rank, regex_skip, regex_skip_back, grapheme_end, column_prefix, sleep, process_start, process_pipe, process_output, process_executable, process_find, process_pid, child_drop, child_wait, child_signal, child_pid, child_detach, net_connect, net_write, net_listen, net_port, net_accept, net_drop, net_read, net_watch, net_unwatch, net_http_idle, net_write_counted, net_write_unanswered, net_stale, net_redirect_address, limited, blocking_call, c_enter, c_leave, cpu_pause, cpu_resume, signal_number, signal_last, start, start_checked, start_hash, native_argv, native_status, native_tests };
 
 pub const Ty = union(enum) {
     bool_,
@@ -175,6 +175,7 @@ pub const Check = union(enum) {
     unsigned_limit: struct { value: Value, bound: u64 },
     index: Pair, // index and element count
     slice: Slice,
+    byte_order: ByteOrder,
 
     pub fn fault(c: Check) @FieldType(Panic, "reason") {
         return switch (c) {
@@ -184,9 +185,14 @@ pub const Check = union(enum) {
             .unsigned_limit => .{ .message = "shift amount out of range" },
             .index => |p| .{ .index = p },
             .slice => |s| .{ .slice = s },
+            .byte_order => |b| .{ .byte_order = b },
         };
     }
 };
+
+/// A byte-order read's run of bytes, a word `count`, which must be exactly
+/// `width`. The panic reports both.
+pub const ByteOrder = struct { count: Value, width: u8 };
 
 /// A slice's written bounds against its run's `count`, words all. It fails when
 /// a written end is past the count (at or past it when `inclusive`), or a
@@ -222,6 +228,7 @@ pub const Panic = struct {
         dynamic: Value,
         index: Pair,
         slice: Slice,
+        byte_order: ByteOrder,
     },
 
     pub const InlineMessage = struct { message: []const u8, name: []const u8, caller: Site };
@@ -265,6 +272,8 @@ pub const Op = union(enum) {
     numeric_convert: struct { value: Value, checked_at: ?Block = null },
     bitcast: Value,
     float_sqrt: Value, // correctly rounded at the operand and result precision
+    /// The bytes of a 16-, 32- or 64-bit integer in reverse order.
+    byte_swap: Value,
     arithmetic: struct { op: Arithmetic, operands: Pair, checked_at: ?Block = null, overflow_at: ?Block = null },
     compare: struct { op: Comparison, operands: Pair },
 };
@@ -312,7 +321,7 @@ pub const Effect = enum {
 
 pub fn effects(op: Op) Effect {
     return switch (op) {
-        .iconst, .fconst, .slot_addr, .ptr_add, .sym_addr, .import_addr, .witness_addr, .outline_addr, .closure_addr, .entry_addr, .pnull, .select, .data_addr, .static_addr, .convert, .numeric_convert, .bitcast, .float_sqrt, .arithmetic, .compare => .pure,
+        .iconst, .fconst, .slot_addr, .ptr_add, .sym_addr, .import_addr, .witness_addr, .outline_addr, .closure_addr, .entry_addr, .pnull, .select, .data_addr, .static_addr, .convert, .numeric_convert, .bitcast, .float_sqrt, .byte_swap, .arithmetic, .compare => .pure,
         .load => .read,
         .store, .mem_copy, .mem_fill => .write,
         .lifetime => .marker,
@@ -350,6 +359,7 @@ fn mapOpInto(out: *Op, op: *const Op, m: anytype, a: ?std.mem.Allocator) std.mem
         .numeric_convert => |c| .{ .numeric_convert = .{ .value = m.value(c.value), .checked_at = if (c.checked_at) |b| m.block(b) else null } },
         .bitcast => |v| .{ .bitcast = m.value(v) },
         .float_sqrt => |v| .{ .float_sqrt = m.value(v) },
+        .byte_swap => |v| .{ .byte_swap = m.value(v) },
         .arithmetic => |x| .{ .arithmetic = .{
             .op = x.op,
             .operands = mapPair(x.operands, m),
@@ -373,6 +383,7 @@ pub fn mapTerm(term: Term, m: anytype, a: ?std.mem.Allocator) std.mem.Allocator.
             .dynamic => |v| .{ .dynamic = m.value(v) },
             .index => |pair| .{ .index = mapPair(pair, m) },
             .slice => |s| .{ .slice = mapSlice(s, m) },
+            .byte_order => |b| .{ .byte_order = .{ .count = m.value(b.count), .width = b.width } },
         } } },
     };
 }
@@ -385,6 +396,7 @@ pub fn mapCheck(c: Check, m: anytype) Check {
         .unsigned_limit => |x| .{ .unsigned_limit = .{ .value = m.value(x.value), .bound = x.bound } },
         .index => |p| .{ .index = mapPair(p, m) },
         .slice => |s| .{ .slice = mapSlice(s, m) },
+        .byte_order => |b| .{ .byte_order = .{ .count = m.value(b.count), .width = b.width } },
     };
 }
 

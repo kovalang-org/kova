@@ -57,8 +57,6 @@ pub fn shape(rt: G.Runtime) G.Shape {
         .libm_fmaf => .{ &.{ .f32, .f32, .f32 }, .f32 },
         .utf8_decode => .{ &.{ .ptr, G.word, .ptr, .ptr }, comptime V.scalar(.u32).? },
         .utf8_count, .utf8_first_invalid => .{ &.{ .ptr, G.word, .ptr }, G.word },
-        .endian_read => .{ &.{ .ptr, G.word, G.word, .bool_, .ptr }, G.word },
-        .endian_write => .{ &.{ .ptr, G.word, G.word, .bool_ }, null },
         // The capability's concrete type (`Io` or `Cpu`) selects its scheduler.
         .cpu_group_open => .{ &.{ .ptr, G.word, .bool_, .ptr }, .ptr },
         .group_wait, .group_take_error => .{ &.{.ptr}, .ptr },
@@ -170,8 +168,6 @@ pub fn name(rt: G.Runtime, hosted: bool) image.Name {
         .utf8_decode, .utf8_count, .utf8_first_invalid => |op| switch (op) {
             inline else => |tag| runtime("kova_os_" ++ @tagName(tag)),
         },
-        .endian_read => runtime("kova_core_endian_read"),
-        .endian_write => runtime("kova_core_endian_write"),
         .cpu_group_open => runtime("kova_core_group_open"),
         .group_cancel => runtime("kova_group_cancel"),
         .group_wait => runtime("kova_native_group_wait"),

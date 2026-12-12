@@ -336,6 +336,10 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                     try e.e.arith(.subs, .x, Reg.zr, phys(src[0]), phys(src[1]), .lsl, 0);
                     try e.jump(f, .hs);
                 },
+                .exit_byte_order => |f| {
+                    try e.compareImm(phys(src[0]), f.width);
+                    try e.jump(f.failure, .ne);
+                },
                 .exit_slice => |s| {
                     var next: usize = 1;
                     if (s.end) {
@@ -373,6 +377,11 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                         .index => {
                             if (site) _ = try e.location(.x2, panic.site);
                             try e.call(runtime("kova_index_fail"));
+                        },
+                        .byte_order => |b| {
+                            try e.e.imm(.x0, b.width);
+                            if (site) _ = try e.location(.x2, panic.site);
+                            try e.call(runtime("kova_endian_length"));
                         },
                         .slice => |s| {
                             if (s.start == null) try e.e.imm(.x1, 0);
@@ -496,6 +505,13 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                     try e.conversion(c, phys(src[0])),
                 .float_const => |bits| try e.floatConst(floatWidth(m.types.items[@backingInt(i.dst.?.value)]), vdst, bits),
                 .float_sqrt => |width| try e.e.floatSqrt(floatOf(width), vdst, E.vec(src[0])),
+                // A 32-bit `rev` clears the upper half; a u16's swapped bytes are the
+                // top two of the 32-bit swap.
+                .byte_swap => |bits| {
+                    try e.e.byteSwap(if (bits == 64) .x else .w, dst, phys(src[0]));
+                    if (bits == 16) try e.e.shiftImm(.lsr, dst, dst, 16);
+                    extended_already = true;
+                },
                 // A one-input form reads the same value twice.
                 .float_alu => |op| try e.e.floatArith(floatOf(op.width), switch (op.op) {
                     .add => .add,

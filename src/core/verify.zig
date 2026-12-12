@@ -126,6 +126,10 @@ const Verifier = struct {
         require(add.op == .add and add.operands[0] == end and v.op(add.operands[1], .iconst) == 1);
     }
 
+    fn byteOrder(v: Verifier, b: G.ByteOrder) void {
+        require(same(v.use(b.count), G.word) and (b.width == 2 or b.width == 4 or b.width == 8));
+    }
+
     fn checkAt(v: Verifier, at: G.Block) ?@FieldType(G.Term, "check") {
         if (n(at) >= v.g.blocks.items.len) return null;
         const term = v.g.basic(at).term orelse return null;
@@ -503,6 +507,11 @@ pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, im
                     const ty = v.use(x);
                     require(ty.isFloat() and same(out.?, ty));
                 },
+                .byte_swap => |x| {
+                    const ty = v.use(x);
+                    // Unsigned: the emitters leave the swapped bits zero-extended.
+                    require(ty == .int and !ty.int.signed and (ty.int.bits == 16 or ty.int.bits == 32 or ty.int.bits == 64) and same(out.?, ty));
+                },
                 .numeric_convert => |x| {
                     const from = v.use(x.value);
                     const to = out.?;
@@ -602,6 +611,7 @@ pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, im
             .panic => |p| switch (p.reason) {
                 .index => |idx| require(same(v.pair(idx), G.word)),
                 .slice => |s| v.slice(s),
+                .byte_order => |order| v.byteOrder(order),
                 .dynamic => |addr| require(v.use(addr) == .ptr),
                 .message => {},
                 .inline_message => |frame| {
@@ -627,6 +637,7 @@ pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, im
                     .unsigned_limit => |x| require(v.use(x.value) == .int),
                     .index => |p| require(same(v.pair(p), G.word)),
                     .slice => |s| v.slice(s),
+                    .byte_order => |order| v.byteOrder(order),
                 }
             },
         }
@@ -644,6 +655,7 @@ fn validCheckFault(check: G.Check, reason: @FieldType(G.Panic, "reason")) bool {
         },
         .index => |p| reason == .index and std.meta.eql(p, reason.index),
         .slice => |p| reason == .slice and std.meta.eql(p, reason.slice),
+        .byte_order => |p| reason == .byte_order and std.meta.eql(p, reason.byte_order),
         .dynamic, .inline_message => unreachable,
     };
 }

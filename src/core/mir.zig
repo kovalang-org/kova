@@ -263,6 +263,8 @@ pub const Op = union(enum) {
     exit_nonzero: G.Block,
     exit_conversion: struct { from: G.Ty, to: G.Ty, failure: G.Block },
     exit_limit: struct { bound: u64, failure: G.Block },
+    /// Fails unless the operand, a byte count, is `width`.
+    exit_byte_order: struct { width: u8, failure: G.Block },
     imm: u64,
     address: G.Slot,
     lifetime: @FieldType(G.Op, "lifetime"),
@@ -282,6 +284,8 @@ pub const Op = union(enum) {
     mul_imm: i32,
     float_const: u64,
     float_sqrt: FloatWidth,
+    /// The operand's low `bits` (16, 32 or 64) in reverse byte order, zero-extended.
+    byte_swap: u8,
     /// A one-input form reads the same value twice.
     float_alu: struct { width: FloatWidth, op: FloatOp },
     float_compare: FloatCompare,
@@ -492,7 +496,7 @@ const FloatInt = struct { width: FloatWidth, wide: bool };
 pub fn exitTarget(op: Op) ?G.Block {
     return switch (op) {
         .exit_nonzero, .exit_bounds => |b| b,
-        inline .exit_conversion, .exit_limit, .exit_slice, .exit_alu, .exit_overflow => |x| x.failure,
+        inline .exit_conversion, .exit_limit, .exit_slice, .exit_alu, .exit_overflow, .exit_byte_order => |x| x.failure,
         else => null,
     };
 }
@@ -504,7 +508,7 @@ pub fn reusesFirst(m: *const Func, op: Op) bool {
 }
 
 pub fn reusesFirstOp(op: Op) bool {
-    return op == .alu or op == .alu_imm or op == .exit_alu or op == .shift_imm or op == .mul or op == .canonical or op == .scalar_select or op == .float_alu;
+    return op == .alu or op == .alu_imm or op == .exit_alu or op == .shift_imm or op == .mul or op == .canonical or op == .scalar_select or op == .float_alu or op == .byte_swap;
 }
 fn alu(op: G.Arithmetic, signed: bool) Op {
     return switch (op) {
@@ -756,6 +760,7 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
                         try m.add(op, &.{m.use(.limit_wide, 0, v.value)}, null, m.clobbersOf(.limit_wide));
                 },
                 .index => |args| try m.add(.{ .exit_bounds = c.failure }, &registers(args), null, 0),
+                .byte_order => |order| try m.add(.{ .exit_byte_order = .{ .width = order.width, .failure = c.failure } }, &.{inReg(order.count)}, null, 0),
                 .slice => |s| {
                     var operands: [4]Operand = undefined;
                     var count: usize = 0;
@@ -1136,8 +1141,36 @@ fn literalCheckHolds(g: *const G.Graph, defs: []const ?*const G.Op, pred: G.Chec
             const imm = canonicalImmediate(defs, l.value, g.ty(l.value)) orelse break :blk false;
             break :blk imm >= 0 and @as(u64, @intCast(imm)) <= l.bound;
         },
+        .byte_order => |b| exactCount(defs, b.count) == b.width,
         else => false,
     };
+}
+
+/// A word count known from how it is computed: a literal, or the count of a
+/// range `[a..<a + k]` with `k` a literal, `(a + k) - a`, which is `k` for
+/// every `a`: word arithmetic wraps, and the slice was checked before it.
+fn exactCount(defs: []const ?*const G.Op, v: G.Value) ?u64 {
+    const op = defs[@backingInt(v)] orelse return null;
+    switch (op.*) {
+        .iconst => |k| return k,
+        .arithmetic => |sub| {
+            if (sub.op != .sub) return null;
+            const stop, const start = sub.operands;
+            if (wordLiteral(defs, start)) |s| return (wordLiteral(defs, stop) orelse return null) -% s;
+            const end = defs[@backingInt(stop)] orelse return null;
+            if (end.* != .arithmetic or end.arithmetic.op != .add) return null;
+            const x, const y = end.arithmetic.operands;
+            if (x == start) return wordLiteral(defs, y);
+            if (y == start) return wordLiteral(defs, x);
+            return null;
+        },
+        else => return null,
+    }
+}
+
+fn wordLiteral(defs: []const ?*const G.Op, v: G.Value) ?u64 {
+    const op = defs[@backingInt(v)] orelse return null;
+    return if (op.* == .iconst) op.iconst else null;
 }
 
 /// The most an unsigned value can be, from how it is computed: a mask, a
@@ -1645,6 +1678,7 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
             }
         },
         .float_sqrt => |v| try m.add(.{ .float_sqrt = floatWidth(g.ty(v)) }, &.{inReg(v)}, dst, 0),
+        .byte_swap => |v| try m.add(.{ .byte_swap = g.ty(v).int.bits }, &.{inReg(v)}, dst, 0),
         .numeric_convert => |c| {
             const from = g.ty(c.value);
             const to = g.ty(i.result.?);
@@ -1773,6 +1807,34 @@ test "literal unsigned division and remainder select without an exit" {
     try std.testing.expectEqual(Op{ .shift_imm = .{ .op = .right, .count = 3 } }, body[0].op);
     try std.testing.expectEqual(Op{ .alu_imm = .{ .op = .bit_and, .value = 7 } }, body[1].op);
     try std.testing.expectEqual(Op{ .ret = null }, body[2].op);
+}
+
+test "a byte-order count of a literal or a range `[a..<a + k]` selects without an exit; any other keeps it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Count = enum { literal, range, swapped_range, other_start, wrong_width };
+    for (std.enums.values(Count)) |form| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .ptr, G.word, G.word }, .result = G.word });
+        const p: G.Value = @fromBackingInt(0);
+        const a: G.Value = @fromBackingInt(1);
+        const b: G.Value = @fromBackingInt(2);
+        const eight = try g.emit(G.word, .{ .iconst = 8 });
+        const stop = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = if (form == .swapped_range) .{ eight, a } else .{ a, eight } } });
+        const count = switch (form) {
+            .literal => eight,
+            .other_start => try g.emit(G.word, .{ .arithmetic = .{ .op = .sub, .operands = .{ stop, b } } }),
+            else => try g.emit(G.word, .{ .arithmetic = .{ .op = .sub, .operands = .{ stop, a } } }),
+        };
+        const width: u8 = if (form == .wrong_width) 4 else 8;
+        _ = try g.guard(.{ .byte_order = .{ .count = count, .width = width } }, .{ .file = "t.kova", .line = 1, .col = 1 });
+        g.end(.{ .ret = try g.emit(G.word, .{ .byte_swap = try g.emit(G.word, .{ .load = .{ .pointer = p } }) }) });
+        try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+
+        const m = try select(&g, .{ .rules = &@import("../native/x86_64/env.zig").rules });
+        var exits: usize = 0;
+        for (m.insts.items) |i| exits += @intFromBool(i.op == .exit_byte_order);
+        try std.testing.expectEqual(@as(usize, @intFromBool(form == .other_start or form == .wrong_width)), exits);
+    }
 }
 
 test "a negated test of a compare's bool selects one compare its branch reads" {
@@ -2361,9 +2423,19 @@ fn selectTerm(m: *Func, g: *const G.Graph, term: *const G.Term, adjacent: bool, 
                 operands[1] = m.cArg(1, p.reason.index[1]);
                 count = 2;
             }
+            if (p.reason == .byte_order) {
+                // `kova_endian_length(width, count, at)`; the stub writes the width.
+                operands[0] = m.cArg(1, p.reason.byte_order.count);
+                count = 1;
+            }
             if (p.site.inherited) {
                 // The site follows the reported values: a slice's after its flags.
-                operands[count] = m.cArg(if (p.reason == .slice) 4 else @max(count, 1), @fromBackingInt(@intCast(g.shape.params.len)));
+                const site_arg: usize = switch (p.reason) {
+                    .slice => 4,
+                    .byte_order => 2,
+                    else => @max(count, 1),
+                };
+                operands[count] = m.cArg(site_arg, @fromBackingInt(@intCast(g.shape.params.len)));
                 count += 1;
             }
             try m.add(.{ .panic = p }, operands[0..count], null, m.env.call_clobbers);

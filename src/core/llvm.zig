@@ -148,6 +148,9 @@ pub const Module = struct {
         try m.w.writeAll("declare ptr @llvm.returnaddress(i32 immarg)\n" ++
             "declare float @llvm.sqrt.f32(float)\n" ++
             "declare double @llvm.sqrt.f64(double)\n" ++
+            "declare i16 @llvm.bswap.i16(i16)\n" ++
+            "declare i32 @llvm.bswap.i32(i32)\n" ++
+            "declare i64 @llvm.bswap.i64(i64)\n" ++
             "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n" ++
             "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)\n");
         for ([_]u8{ 8, 16, 32, 64 }) |width| {
@@ -660,6 +663,10 @@ const Body = struct {
                 const ty = b.g.ty(v);
                 try w.print("  %v{d} = call {f} @llvm.sqrt.{s}({f} %v{d})\n", .{ out, llvmTy(ty), @tagName(ty), llvmTy(ty), n(v) });
             },
+            .byte_swap => |v| {
+                const width = b.g.ty(v).int.bits;
+                try w.print("  %v{d} = call i{d} @llvm.bswap.i{d}(i{d} %v{d})\n", .{ out, width, width, width, n(v) });
+            },
             .numeric_convert => |c| {
                 const to = b.g.ty(i.result.?);
                 const from = b.g.ty(c.value);
@@ -786,6 +793,7 @@ const Body = struct {
                         try w.print("  %t{d} = icmp ule i64 %t{d}, {d}\n", .{ cond, wide, x.bound });
                     },
                     .index => |p| try w.print("  %t{d} = icmp ult i64 %v{d}, %v{d}\n", .{ cond, n(p[0]), n(p[1]) }),
+                    .byte_order => |x| try w.print("  %t{d} = icmp eq i64 %v{d}, {d}\n", .{ cond, n(x.count), x.width }),
                     .slice => |s| {
                         const in_range = b.temp();
                         const ordered = b.temp();
@@ -846,6 +854,7 @@ const Body = struct {
                     },
                     .dynamic => |ptr| try w.print("  call void @{s}(ptr %v{d}, ", .{ try b.rt("kova_panic", &.{ .ptr, .ptr }, null, true), n(ptr) }),
                     .index => |idx| try w.print("  call void @{s}(i64 %v{d}, i64 %v{d}, ", .{ try b.rt("kova_index_fail", &.{ G.word, G.word, .ptr }, null, true), n(idx[0]), n(idx[1]) }),
+                    .byte_order => |x| try w.print("  call void @{s}(i64 {d}, i64 %v{d}, ", .{ try b.rt("kova_endian_length", &.{ G.word, G.word, .ptr }, null, true), x.width, n(x.count) }),
                     .slice => |s| {
                         try w.print("  call void @{s}(i64 %v{d}, ", .{ try b.rt("kova_native_slice_fail", &.{ G.word, G.word, G.word, G.word, .ptr }, null, true), n(s.count) });
                         for ([_]?G.Value{ s.start, s.end }) |bound| if (bound) |v| try w.print("i64 %v{d}, ", .{n(v)}) else try w.writeAll("i64 0, ");

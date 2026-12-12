@@ -290,18 +290,6 @@ KOVA_RT uint64_t kova_core_vector_sum_wide(const uint64_t *p, size_t n, bool is_
     return (uint64_t)sum;
 }
 
-// Decode exactly one byte-aligned field. Check the count before touching the run.
-KOVA_RT uint64_t kova_core_endian_read(const uint8_t *p, size_t n, size_t width, bool big, const char *at) {
-    if (n != width) kova_endian_length(width, n, at);
-    uint64_t bits = 0;
-    for (size_t i = 0; i < width; ++i) bits = (bits << 8) | p[big ? i : width - 1 - i];
-    return bits;
-}
-
-KOVA_RT void kova_core_endian_write(uint8_t *p, uint64_t bits, size_t width, bool big) {
-    for (size_t i = 0; i < width; ++i, bits >>= 8) p[big ? width - 1 - i : i] = (uint8_t)bits;
-}
-
 // Lock storage is private to this ABI and never reaches the Kova graph.
 // A shared hold is linked into the current task's read holds until release.
 struct kova_native_hold {

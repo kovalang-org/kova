@@ -1,0 +1,111 @@
+import std
+import std::stdout
+import std::time
+
+const RECORDS: usize = 5_000
+const RECORD: usize = 1_024
+const PASSES: u64 = 50
+const PRIME_1: u64 = 0x9E37_79B1_85EB_CA87
+const PRIME_2: u64 = 0xC2B2_AE3D_27D4_EB4F
+
+// 5,000 records of 1 KiB, from a fixed linear congruential sequence.
+fn records() List<u8> {
+    var bytes = List<u8>.filled(RECORDS * RECORD, 0)
+    var seed: u64 = 7
+    for i in 0..<bytes.len() {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        bytes[i] = u8.wrap(seed >> 56)
+    }
+    return bytes
+}
+
+fn rotate31(x: u64) u64 {
+    return (x << 31) | (x >> 33)
+}
+
+fn round(acc: u64, word: u64) u64 {
+    return rotate31(acc +% word *% PRIME_2) *% PRIME_1
+}
+
+fn finish(a: u64, b: u64, c: u64, d: u64) u64 {
+    return (
+        ((a << 1) | (a >> 63))
+        +% ((b << 7) | (b >> 57))
+        +% ((c << 12) | (c >> 52))
+        +% ((d << 18) | (d >> 46))
+    )
+}
+
+// Four lanes, each word read by `from_little_endian`.
+fn hash_order(record: []u8) u64 {
+    var a: u64 = PRIME_1 +% PRIME_2
+    var b: u64 = PRIME_2
+    var c: u64 = 0
+    var d: u64 = 0 -% PRIME_1
+    var at: usize = 0
+    for at < record.len() {
+        let block: []u8 = record[at..<(at + 32)]
+        a = round(a, u64.from_little_endian(block[0..<8]))
+        b = round(b, u64.from_little_endian(block[8..<16]))
+        c = round(c, u64.from_little_endian(block[16..<24]))
+        d = round(d, u64.from_little_endian(block[24..<32]))
+        at += 32
+    }
+    return finish(a, b, c, d)
+}
+
+fn le64(b: []u8) u64 {
+    return (
+        u64(b[0])
+        | (u64(b[1]) << 8)
+        | (u64(b[2]) << 16)
+        | (u64(b[3]) << 24)
+        | (u64(b[4]) << 32)
+        | (u64(b[5]) << 40)
+        | (u64(b[6]) << 48)
+        | (u64(b[7]) << 56)
+    )
+}
+
+// The same hash with each word built from its bytes by hand.
+fn hash_shifts(record: []u8) u64 {
+    var a: u64 = PRIME_1 +% PRIME_2
+    var b: u64 = PRIME_2
+    var c: u64 = 0
+    var d: u64 = 0 -% PRIME_1
+    var at: usize = 0
+    for at < record.len() {
+        let block: []u8 = record[at..<(at + 32)]
+        a = round(a, le64(block[0..<8]))
+        b = round(b, le64(block[8..<16]))
+        c = round(c, le64(block[16..<24]))
+        d = round(d, le64(block[24..<32]))
+        at += 32
+    }
+    return finish(a, b, c, d)
+}
+
+// `main [order|shifts]`: the checksum of every record's hash, and the nanoseconds of one
+// pass over the 5 MB, the mean of PASSES.
+fn main(args: []String, io: std::Io) !std::IoError {
+    let data: List<u8> = records()
+    let shifts: bool = args.len() > 1 && args[1] == "shifts"
+    let start: std::Instant = time::monotonic(io)
+    var check: u64 = 0
+    for _ in 0..<PASSES {
+        var at: usize = 0
+        for at < data.len() {
+            let record: []u8 = data[at..<(at + RECORD)]
+            let h: u64
+            if shifts {
+                h = hash_shifts(record)
+            } else {
+                h = hash_order(record)
+            }
+            check = check *% 31 +% h
+            at += RECORD
+        }
+    }
+    let nanos: i64 = (time::monotonic(io) - start) / 1ns
+    try stdout::print("${check} ${nanos / i64(PASSES)}\n", io)
+}

@@ -3,6 +3,7 @@ const std = @import("std");
 const F = @import("../facts.zig");
 const G = @import("graph.zig");
 const V = @import("values.zig");
+const targets = @import("../target.zig");
 
 pub const Math = enum {
     abs,
@@ -65,23 +66,18 @@ pub fn body(a: std.mem.Allocator, types: V.Types, shape: G.Shape, result: F.Valu
                 try a.dupe(G.Value, &.{ data, count, at });
             g.end(.{ .ret = try g.emit(shape.result.?, .{ .runtime_call = .{ .callee = rt, .args = args } }) });
         },
+        // One load or store of the whole field, at any alignment, its bytes swapped for
+        // the order the target doesn't have; a read checks the count first. Spliced
+        // where the count is known, the check goes at selection (`exactCount`).
         .endian => |spec| {
-            const width = try g.emit(G.word, .{ .iconst = spec.lane.bytes() });
-            const big = try g.emit(.bool_, .{ .iconst = @intFromBool(spec.big) });
+            const swap = spec.big == targets.little_endian;
             if (spec.read) {
-                const data = try V.read(&g, .ptr, first);
                 const count = try V.read(&g, G.word, try V.itemAddress(&g, first, 8));
-                const bits = try g.emit(G.word, .{ .runtime_call = .{
-                    .callee = .endian_read,
-                    .args = try a.dupe(G.Value, &.{ data, count, width, big, at }),
-                } });
-                g.end(.{ .ret = try g.emit(spec.lane, .{ .convert = bits }) });
+                _ = try g.guard(.{ .byte_order = .{ .count = count, .width = spec.lane.bytes() } }, inherited);
+                const bits = try V.read(&g, spec.lane, try V.read(&g, .ptr, first));
+                g.end(.{ .ret = if (swap) try g.emit(spec.lane, .{ .byte_swap = bits }) else bits });
             } else {
-                const bits = try g.emit(G.word, .{ .convert = second });
-                try g.effect(.{ .runtime_call = .{
-                    .callee = .endian_write,
-                    .args = try a.dupe(G.Value, &.{ first, bits, width, big }),
-                } });
+                try V.write(&g, first, if (swap) try g.emit(spec.lane, .{ .byte_swap = second }) else second);
                 g.end(.{ .ret = null });
             }
         },

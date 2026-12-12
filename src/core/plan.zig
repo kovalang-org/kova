@@ -1210,8 +1210,9 @@ pub const Plan = struct {
         for (hooks) |symbol| if (eq.eql(runtime(symbol), n)) return true;
         if (p.cleanupCount() != 0 and (eq.eql(Drop.runner_name, n) or eq.eql(Drop.push_name, n))) return true;
         const fixed = [_]image.Name{
-            entry_name,                 runtime("kova_panic"),
-            runtime("kova_index_fail"), runtime("kova_native_slice_fail"),
+            entry_name,                    runtime("kova_panic"),
+            runtime("kova_index_fail"),    runtime("kova_native_slice_fail"),
+            runtime("kova_endian_length"),
         };
         if (!p.library and eq.eql(@import("runtime.zig").seed, n)) return true;
         for (fixed) |name| if (eq.eql(name, n)) return true;

@@ -1549,6 +1549,7 @@ const Simplify = struct {
             .unsigned_limit => |l| return (s.literal(l.value) orelse return null) & mask(s.g.ty(l.value)) <= l.bound,
             .index => |p| return (s.literal(p[0]) orelse return null) < (s.literal(p[1]) orelse return null),
             .slice => return null,
+            .byte_order => |b| return (s.literal(b.count) orelse return null) == b.width,
         }
     }
 

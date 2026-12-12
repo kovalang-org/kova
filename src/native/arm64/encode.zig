@@ -227,6 +227,12 @@ pub const Encoder = struct {
         try e.word(@as(u32, if (signed) 0x1ac00c00 else 0x1ac00800) | sf(width) | rm.n() << 16 | rn.n() << 5 | rd.n());
     }
 
+    /// `rev`: the bytes of `rn` in reverse order; a 32-bit one clears the upper half.
+    pub fn byteSwap(e: *Encoder, width: Width, rd: Reg, rn: Reg) !void {
+        e.dest(rd);
+        try e.word(@as(u32, if (width == .x) 0xdac00c00 else 0x5ac00800) | rn.n() << 5 | rd.n());
+    }
+
     /// `lslv`/`lsrv`/`asrv`: a shift by the low bits of `rm`.
     pub fn shiftReg(e: *Encoder, width: Width, op: Shift, rd: Reg, rn: Reg, rm: Reg) !void {
         e.dest(rd);
@@ -648,6 +654,8 @@ pub const table = [_]struct { []const u8, u32 }{
     .{ "lsl x0, x1, #3", 0xd37df020 },
     .{ "lsr x2, x3, #60", 0xd37cfc62 },
     .{ "asr x4, x5, #1", 0x9341fca4 },
+    .{ "rev x0, x1", 0xdac00c20 },
+    .{ "rev w2, w3", 0x5ac00862 },
     .{ "uxtb w0, w1", 0x53001c20 },
     .{ "uxth w2, w3", 0x53003c62 },
     .{ "sxtb x4, w5", 0x93401ca4 },
@@ -773,6 +781,8 @@ fn encodeRow(e: *Encoder, text: []const u8) !void {
     if (eq(u8, text, "lsl x0, x1, #3")) return e.shiftImm(.lsl, .x0, .x1, 3);
     if (eq(u8, text, "lsr x2, x3, #60")) return e.shiftImm(.lsr, .x2, .x3, 60);
     if (eq(u8, text, "asr x4, x5, #1")) return e.shiftImm(.asr, .x4, .x5, 1);
+    if (eq(u8, text, "rev x0, x1")) return e.byteSwap(.x, .x0, .x1);
+    if (eq(u8, text, "rev w2, w3")) return e.byteSwap(.w, .x2, .x3);
     if (eq(u8, text, "uxtb w0, w1")) return e.extend(.x0, .x1, 8, false);
     if (eq(u8, text, "uxth w2, w3")) return e.extend(.x2, .x3, 16, false);
     if (eq(u8, text, "sxtb x4, w5")) return e.extend(.x4, .x5, 8, true);
