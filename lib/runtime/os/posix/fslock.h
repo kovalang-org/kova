@@ -27,6 +27,9 @@ struct kova_fslock {
     int32_t fd;
     // The opener's id: a lock moved out of a task can outlive its record.
     uint64_t holder;
+    // A simulated one's process, the opener's (`struct kova_sim_proc`), whose end lets it go;
+    // NULL on the real OS, where the kernel does.
+    const void *proc;
     // The path it was opened by, a copy, which names it in a panic.
     char *path;
 };
@@ -75,7 +78,7 @@ static void kova_fslock_add(void *world, uint64_t dev, uint64_t ino, int32_t fd,
     char *p = kova_alloc(path.len + 1, at);
     if (path.len > 0) memcpy(p, path.ptr, path.len);
     p[path.len] = 0;
-    kova_fslocks.held[kova_fslocks.held_count++] = (struct kova_fslock){world, dev, ino, fd, kova_fslock_holder_id(), p};
+    kova_fslocks.held[kova_fslocks.held_count++] = (struct kova_fslock){world, dev, ino, fd, kova_fslock_holder_id(), world == NULL ? NULL : kova_sim_proc_now(world), p};
 }
 
 // Panics, at `at`, if the running task holds a lock on the file `dev`, `ino` of `world`,
@@ -237,6 +240,13 @@ static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_s
     snprintf(why, sizeof why, "waits for the fs::Lock on \"%.*s\", which another task holds", (int)(path.len < 400 ? path.len : 400), (const char *)path.ptr);
     const char *fix = "open locks in one order in every task, and wait for no other task while one is held";
     for (;;) {
+        // A process that has ended takes no lock, as the kernel gives a dead one none: its
+        // task, run on until its stopped `io` unwinds it, would hold it past a wait for its
+        // end, which `kova_fslock_proc_ends` let go of its locks for.
+        if (kova_sim_proc_now(w)->ended) {
+            kova_os_close(world, fd, at);
+            return KOVA_CANCELLED;
+        }
         pthread_mutex_lock(&kova_fslocks.lock);
         const bool free_now = kova_fslock_find(world, 0, node) == kova_fslocks.held_count;
         if (free_now) {
@@ -281,6 +291,44 @@ KOVA_RT uint8_t kova_native_os_file_lock(void *world, void *stop, const kova_str
     return kova_fslock_sim(world, stop, *path, mode, out, at);
 }
 
+// Takes the lock at place `i` out of `kova_fslocks.held`: under `kova_fslocks.lock`.
+static void kova_fslock_let_go(size_t i) {
+    free(kova_fslocks.held[i].path);
+    kova_fslocks.held[i] = kova_fslocks.held[--kova_fslocks.held_count];
+}
+
+// Every task of `world` that waits for one of its locks tries again: under
+// `kova_fslocks.lock`.
+static void kova_fslock_wake(const void *world) {
+    for (size_t i = 0; i < kova_fslocks.waiting_count;) {
+        if (kova_fslocks.waiting[i].world != world) {
+            i++;
+            continue;
+        }
+        kova_sim_wake(kova_fslocks.waiting[i].turn);
+        kova_fslocks.waiting[i] = kova_fslocks.waiting[--kova_fslocks.waiting_count];
+    }
+}
+
+// The simulated process `proc` of `world` has ended: each lock it holds is let go at once, as
+// the kernel lets go of a dead process's `flock`s before its parent can reap it, so a wait
+// for its end that returns finds them free. Its task, which may run on until its `io`'s
+// stop unwinds it, finds none of them left at its unlock, and only closes the file.
+static void kova_fslock_proc_ends(const void *world, const void *proc) {
+    pthread_mutex_lock(&kova_fslocks.lock);
+    bool let_go = false;
+    for (size_t i = 0; i < kova_fslocks.held_count;) {
+        if (kova_fslocks.held[i].world != world || kova_fslocks.held[i].proc != proc) {
+            i++;
+            continue;
+        }
+        kova_fslock_let_go(i);
+        let_go = true;
+    }
+    if (let_go) kova_fslock_wake(world);
+    pthread_mutex_unlock(&kova_fslocks.lock);
+}
+
 // `os::file_unlock(world, fd)`: the lock let go, and every task of its world that waits for one
 // tries again, then the file closed. On the real OS `flock`'s unlock lets go, not the close,
 // which leaves the lock held while a child process holds a copy of the descriptor. An unlock
@@ -290,18 +338,10 @@ KOVA_RT void kova_os_file_unlock(void *world, int32_t fd, const char *at) {
     pthread_mutex_lock(&kova_fslocks.lock);
     for (size_t i = 0; i < kova_fslocks.held_count; i++) {
         if (kova_fslocks.held[i].world != world || kova_fslocks.held[i].fd != fd) continue;
-        free(kova_fslocks.held[i].path);
-        kova_fslocks.held[i] = kova_fslocks.held[--kova_fslocks.held_count];
+        kova_fslock_let_go(i);
         break;
     }
-    for (size_t i = 0; i < kova_fslocks.waiting_count;) {
-        if (kova_fslocks.waiting[i].world != world) {
-            i++;
-            continue;
-        }
-        kova_sim_wake(kova_fslocks.waiting[i].turn);
-        kova_fslocks.waiting[i] = kova_fslocks.waiting[--kova_fslocks.waiting_count];
-    }
+    kova_fslock_wake(world);
     pthread_mutex_unlock(&kova_fslocks.lock);
     if (world == NULL) {
         while (kova_disk_flock(fd, LOCK_UN) != 0 && errno == EINTR) {

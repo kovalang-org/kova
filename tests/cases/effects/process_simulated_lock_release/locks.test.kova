@@ -1,0 +1,98 @@
+// A simulated child's `fs::Lock` lets go as the child ends, before the parent's wait for it
+// returns, as the kernel lets go of a dead process's `flock` before its parent can reap it:
+// a parent's try of the lock right after the wait gets it, in every seed's order of turns,
+// whether the child was killed while it held the lock, returned, or failed. A killed child
+// whose task runs on, as its `io`'s stop unwinds it, takes the lock no more.
+import std
+import std::fs
+import std::process
+import std::stdout
+import std::testing
+import std::time
+
+const SEEDS: u64 = 300
+
+// Holds the store's lock, says so on its standard output, then, by its argument, sleeps a
+// day (`sleep`), returns 0 (`exit`), or fails (`fail`); or (`again`) takes the lock, and
+// unless its `io` has stopped, says so, and lets it go, over and over.
+fn holder(args: []String, io: std::Io) u8!std::IoError {
+    for args[1] == "again" {
+        hold try fs::Lock.open("/work/store.lock", io) {
+            if io.cancelled() {
+                return 0
+            }
+            try stdout::print("held\n", io)
+        }
+    }
+    hold try fs::Lock.open("/work/store.lock", io) {
+        try stdout::print("held\n", io)
+        if args[1] == "sleep" {
+            try time::sleep(24h, io)
+        } else if args[1] == "fail" {
+            try fs::FileReader.open("missing.txt", io)
+        }
+    }
+    return 0
+}
+
+// In a world of `seed`, a child that holds the lock is started with `mode`, and once it holds
+// it, sent `SIGKILL` if `kill`; then the parent waits for it, and tries the lock at once.
+fn reopen(seed: u64, mode: String, kill: bool) process::Exit!std::IoError {
+    let sim = testing::World.new(seed)
+    sim.set_program("/usr/bin/holder", holder)
+    let io: std::Io = sim.io()
+    let pipe = try process::Pipe.open(io)
+    var child = try process::Child.open(
+        process::Command.new("holder", [mode]),
+        process::Stdin.Empty,
+        process::Stdout.File{ file: own pipe.writer },
+        process::Stderr.Discard,
+        io,
+    )
+    var lines = std::BufferedReader<fs::FileReader>.new(own pipe.reader)
+    testing::expect(try lines->read_line(64, io) == "held")
+    if kill {
+        try child.signal(std::Signal.Kill, io)
+    }
+    let exit: process::Exit = try child->wait(io)
+    let tried: !std::IoError = try_lock(io)
+    if tried.error != null {
+        panic("seed ${seed}, a child that ran `${mode}`: the lock is still held after its wait: ${tried.error}")
+    }
+    return exit
+}
+
+// The lock, tried once, held while its file is looked at.
+fn try_lock(io: std::Io) !std::IoError {
+    hold try fs::Lock.open("/work/store.lock", io.within(0s)) {
+        testing::expect(try fs::stat("/work/store.lock", io) != null)
+    }
+}
+
+test "a killed child's lock is let go before its wait returns" {
+    for seed in 0..<SEEDS {
+        let exit: process::Exit = try reopen(seed, "sleep", true)
+        testing::expect(exit == process::Exit.Killed{ signal: std::Signal.Kill })
+    }
+}
+
+test "a killed child takes the lock no more, though its task runs on" {
+    for seed in 0..<SEEDS {
+        let exit: process::Exit = try reopen(seed, "again", true)
+        testing::expect(exit == process::Exit.Killed{ signal: std::Signal.Kill })
+    }
+}
+
+test "a child's lock is let go before its wait returns when it returns" {
+    for seed in 0..<SEEDS {
+        let exit: process::Exit = try reopen(seed, "exit", false)
+        testing::expect(exit == process::Exit.Exited{ code: 0 })
+    }
+}
+
+test "a child's lock is let go before its wait returns when it fails" {
+    for seed in 0..<SEEDS {
+        let exit: process::Exit = try reopen(seed, "fail", false)
+        testing::expect(exit == process::Exit.Exited{ code: 1 })
+    }
+}

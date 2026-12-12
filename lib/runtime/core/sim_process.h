@@ -237,8 +237,9 @@ struct kova_sim_child {
 };
 
 // Child `c` has ended, as its program returned `code`, or the signal numbered `signal` ended
-// it: its `io` stops, its standard streams are let go of, so a pipe it wrote to ends, and
-// what it writes while its task runs on is dropped; the tasks that wait for it check again.
+// it: its `io` stops, its standard streams and its `fs::Lock`s are let go of, so a pipe it
+// wrote to ends and a lock it held is free once a wait for it returns, and what it writes
+// while its task runs on is dropped; the tasks that wait for it check again.
 static void kova_sim_child_ends(struct kova_sim_child *c, uint32_t code, uint8_t signal) {
     struct kova_world *w = c->proc.world;
     c->proc.ended = true;
@@ -249,6 +250,7 @@ static void kova_sim_child_ends(struct kova_sim_child *c, uint32_t code, uint8_t
         kova_sim_desc_drop(w, c->proc.std[k]);
         c->proc.std[k] = KOVA_SIM_NULL;
     }
+    kova_fslock_proc_ends(w, &c->proc);
     kova_sim_wake_all(c->waiting, &c->waiting_count);
 }
 
