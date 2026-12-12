@@ -1447,7 +1447,13 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     // A function whose first parameter is a struct or enum of the module is declared on that
     // value: a plain one, and one declared on the type that it takes first. Of a generic
     // type, only one written for every instance can be, with a type parameter of its own
-    // for each of the type's and no other.
+    // for each of the type's and no other. One that returns another such type, a `T!E` of one
+    // too, may be declared on that type instead, as a constructor is: `fn Line.new(from: Point, to: Point) Line`.
+    const Own = struct {
+        fn attachable(info: TypeInfo, unit: Unit, sig: *const Signature) bool {
+            return !(info.param or info.iface != null or info.func != null or info.c_record != null or info.array != null or info.pointer or !sameModule(info.src, unit.src) or !sameSet(info.args, sig.type_params));
+        }
+    };
     var i: usize = 0;
     for (units) |unit| for (unit.file.decls) |decl| if (decl == .func) {
         const sig = &sigs.items[i];
@@ -1460,12 +1466,16 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         const info = types.list.items[s];
         // A type of another module, as `std`, is that module's, a function type is no struct,
         // and a C struct is `c.h`'s, which takes no function.
-        if (info.param or info.iface != null or info.func != null or info.c_record != null or info.array != null or info.pointer or !sameModule(info.src, unit.src) or !sameSet(info.args, sig.type_params)) continue;
+        if (!Own.attachable(info, unit, sig)) continue;
         if (decl.func.owner != null and sig.owner != info.decl(s)) continue;
         const name = spelledIn(unit.src, info.src, info.name);
         const first = decl.func.params[0].type_name.text;
         const aliased = if (typeIndex(&type_by_name, resolver.fileOf(unit.src), first)) |k| types.list.items[k].alias != null else false;
-        try mustAttach(arena, diags, units, unit.src, decl.func, name, if (aliased) name else first);
+        // A result that is a view or a place lies in a parameter, and an iterator's is each
+        // value it yields: neither is a value it builds.
+        const made: ?u32 = if (sig.ret == null or decl.func.view != null or decl.func.place != null or decl.func.iterator) null else (if (sig.ret.?.isUnion()) sig.ret.?.unionValue() else sig.ret.?).namedIndex();
+        const result: ?[]const u8 = if (made) |r| if (r != s and Own.attachable(types.list.items[r], unit, sig)) spelledIn(unit.src, types.list.items[r].src, types.list.items[r].name) else null else null;
+        try mustAttach(arena, diags, units, unit.src, decl.func, name, if (aliased) name else first, result);
         sig.on_value = true;
         sig.misdeclared = true;
     };

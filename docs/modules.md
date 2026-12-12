@@ -24,7 +24,7 @@ A module is a directory. Imports name modules, never items. A package is `kova.t
 - Cycles are fine inside a module. Modules can't import each other in a circle (`import-cycle`).
 - In a package, the files directly in `src/` are the root module, imported by the package's name; `src/net/http/` is `<package>::net::http`. Sibling files `src/price.kova` and `src/tax.kova` can call each other's functions without imports; `import shop::tax` would look for a directory, not a file. A standalone `.kova` file shares its module only with its matching `.test.kova` file.
 - A file's top level holds declarations and constants only: importing runs no code, and there are no mutable globals.
-- A function whose first parameter's bare type is a struct or enum of the same module is declared on that value, `fn (r: Rect).area() u32`, not `fn area(r: Rect) u32` (`attach`). Exempt: a first parameter of `?Rect`, `[]Rect` or `List<Rect>`, a function declared on another type (`fn Line.new(a: Rect)`), and `export fn`.
+- A function whose first parameter's bare type is a struct or enum of the same module is declared on that value, `fn (r: Rect).area() u32`, not `fn area(r: Rect) u32` (`attach`). Exempt: a first parameter of `?Rect`, `[]Rect` or `List<Rect>`, a function declared on another type (`fn Line.new(a: Rect) Line`, which `attach`'s fix names as the other way for a function that returns another struct or enum of the module, as a constructor does), and `export fn`.
 - Only the module that declares a type attaches functions to it (`foreign-attach`). No extension methods on built-in types either (`extension`).
 - Names, casing, `::` vs `.`: `kova doc syntax#naming`.
 

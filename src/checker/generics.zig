@@ -1473,8 +1473,11 @@ pub fn nameIn(text: []const u8, from: u32, name: []const u8) u32 {
 /// the value, writes each call on the value of its first argument and names it on its type
 /// where it is a value, `Lru.put`, in whichever file of the package each is: one edit, but
 /// where the header holds a comment or type parameters (`headerSpan`), or a file that may
-/// call it wasn't read (`CallsFound.partial`).
-pub fn mustAttach(arena: Allocator, diags: *diag.List, units: []const Unit, src: *const diag.Source, f: ast.Fn, type_name: []const u8, receiver: []const u8) !void {
+/// call it wasn't read (`CallsFound.partial`). Where it returns `result`, another struct or
+/// enum of the module, the fix also says, in words, the declaration on that type, which
+/// reads better where the function builds it, as a constructor does; where it is computed
+/// from the value, as `fn (s: Shape).bounds() Rect`, the value's reads better, so that is the edit.
+pub fn mustAttach(arena: Allocator, diags: *diag.List, units: []const Unit, src: *const diag.Source, f: ast.Fn, type_name: []const u8, receiver: []const u8, result: ?[]const u8) !void {
     var value = f.params[0];
     value.type_name.text = receiver;
     const decl: ast.FnHeader = .{ .value = value, .name = f.name.text, .params = f.params[1..], .ret = if (f.ret) |r| r.text else null, .view = if (f.view) |v| v.text else null, .place = f.place, .iterator = f.iterator };
@@ -1497,11 +1500,16 @@ pub fn mustAttach(arena: Allocator, diags: *diag.List, units: []const Unit, src:
         try lines.print(arena, "    {s}:{d}: {s}\n", .{ v.src.name, v.src.lineCol(v.e.start).line, text });
         try pieces.append(arena, .{ .start = v.e.start, .end = v.e.end, .text = text, .file = if (v.src == src) null else v.src.name });
     }
+    const public = if (f.public) "pub " else "";
+    if (result) |r| {
+        const on_type: ast.FnHeader = .{ .owner = r, .name = f.name.text, .params = f.params, .ret = if (f.ret) |t| t.text else null };
+        const owner = r[0 .. std.mem.indexOfScalar(u8, r, '<') orelse r.len];
+        try lines.print(arena, "  or, where it builds the `{s}`, declare it on that type, `{s}{f}`, called `{s}{s}.{s}(…)`\n", .{ r, public, on_type, owner, if (owner.len < r.len) "<…>" else "", f.name.text });
+    }
     const message = if (f.owner) |o|
         try diags.print("`{s}.{s}` takes {f} first, so it is declared on that value and called on it, not on the type", .{ o.text, f.name.text, diag.an(type_name) })
     else
         try diags.print("`{s}` takes {f} first, so it is declared on that value and called on it", .{ f.name.text, diag.an(type_name) });
-    const public = if (f.public) "pub " else "";
     const has_calls = calls.list.items.len > 0;
     const has_values = calls.values.items.len > 0;
     const then = if (has_calls and has_values)
