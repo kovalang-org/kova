@@ -126,6 +126,20 @@ fn main() u8 {{
 }}
 """
 
+TWIN_PATH = """struct Cell<T> {
+    value: T,
+}
+
+#also_mut
+fn (c: Cell<T>).get() T in c {
+    return c.read()
+}
+
+{0}fn (c: Cell<T>).read() T in c {
+    return c.value
+}
+"""
+
 OPTIONAL_DEFAULT = """struct Maybe {
     value: ?u8 = 1,
 }
@@ -374,6 +388,7 @@ def holes():
         "direct-import": (transitive, {**transitive, 'pkg/kova.toml': app + util}, ["check"]),
         "early-error": (one(H6.format("1") + "\nfn bad() Bad {\n    return 1\n}\n"), one(H6.format("1")), ["build"]),
         "format": (one(WITNESS.replace("side: 2", "side:2")), one(WITNESS), ["build"]),
+        "twin-path": (one(TWIN_PATH.replace("{0}", "")), one(TWIN_PATH.replace("{0}", "#also_mut\n")), ["check"]),
         "optional-default": (one(OPTIONAL_DEFAULT), one(OPTIONAL_DEFAULT.replace("= 1,", "= 2,")), ["build"]),
         "generic-default": (one(GENERIC_DEFAULT), one(GENERIC_DEFAULT.replace("= 1", "= 2")), ["build"]),
         "witness-display": (one(WITNESS), one(WITNESS.replace("${s.area()}", "${s}")), ["build"]),

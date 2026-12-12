@@ -139,16 +139,19 @@ fn bareBuiltins(arena: Allocator, text: []const u8) ![]const u8 {
     return out.items;
 }
 
+/// Speculative inference needs the same types, but not searches for name fixes.
+const NameDiagnostics = enum { all, import_reported, speculative };
+
 /// The type a name with a module names, or `String`, or null for another name without one,
 /// and for a type a module's source declares, as `std::HandleMap` or `text::Word`, which `types`
 /// holds and the caller finds there. `std::List`, a built-in container named through
 /// `std` or its alias, is reported (`builtin-path`). A bare `List` a module declares is
 /// `.err` there. A `std::` name needs `import std` in the file, and
 /// `text::Word` the import of `text`; a missing one is reported first, when
-/// `report_missing`, and the name still resolves: the import is the fix, and every check
-/// after it, a habit's fix included, sees the type it will be. A name its module has no
-/// type of is reported. `.err` after any other error.
-pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, report_missing: bool, types: *const std.StringHashMapUnmanaged(u32), infos: []const TypeInfo) !?Type {
+/// `diagnostics` is `.all`, and the name still resolves: the import is the fix, and every check
+/// after it, a habit's fix included, sees the type it will be. `.err` after any other error.
+pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, diagnostics: NameDiagnostics, types: *const std.StringHashMapUnmanaged(u32), infos: []const TypeInfo) !?Type {
+    const report_missing = diagnostics == .all;
     const src = file.src;
     var buf: [16]u8 = undefined;
     const std_iface = StdIface.of(name.text) orelse resolved: {
@@ -210,6 +213,7 @@ pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, rep
             if (module == null or !std.mem.eql(u8, path, file.modules.path(module.?))) return .err;
         }
         const m = module orelse {
+            if (diagnostics == .speculative) return .err;
             if (std.mem.eql(u8, written, "pseudorandom::Generator")) {
                 try report(diags, src, name.start, "unknown-type", "there is no type `pseudorandom::Generator`", @import("habits/io.zig").generator_fix);
                 return .err;
@@ -232,6 +236,7 @@ pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, rep
             return .err;
         };
         const index = typeIndex(types, file, name.text);
+        if (index == null and diagnostics == .speculative) return .err;
         // A dotted site must pass its own trial. In particular, an import added by
         // another site's trial can load this type for the first time; a private type
         // here should not disqualify that other edit or be matched as a preexisting error.
@@ -361,6 +366,7 @@ pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, rep
         return .err;
     }
     if (types.get(name.text) != null) return null;
+    if (diagnostics == .speculative) return .err;
     if (type_habits.findType(.std_root, name.text)) |fix| {
         try reportTypeHabit(diags, src, name, fix, true);
         return .err;
@@ -522,6 +528,7 @@ pub fn cReads(types: []const TypeInfo, t: Type) bool {
 pub const ResolveOptions = struct {
     hole: ?u64 = null,
     remember_spelling: bool = true,
+    name_diagnostics: NameDiagnostics = .all,
 };
 
 /// Resolves `written`, a type as the parser spells it (see `parseType`), standing at `at`.
@@ -1526,6 +1533,7 @@ pub fn resolveTypeOver(c: *Checker, written: ast.Name, hole: ?u64) !Type {
 pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions) !Type {
     const Names = struct {
         c: *Checker,
+        diagnostics: NameDiagnostics,
 
         pub fn named(n: @This(), name: ast.Name, args: ?TypeArgs, alias: *?u32) !Type {
             if (try scoped(n.c.diags, n.c.src, typeScope(n.c), name, args)) |t| return t;
@@ -1536,9 +1544,9 @@ pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions)
             }
             if (std.mem.startsWith(u8, name.text, "c::")) return cWritten(n.c.diags, n.c.src, n.c.file, n.c.table.list, name, null);
             if (std.mem.indexOf(u8, name.text, "::")) |k| if (n.c.file.lookup(name.text[0..k])) |m| if (n.c.file.stdBuiltin(name.text) == null) try n.c.names.append(n.c.arena, m);
-            if (try moduleType(n.c.diags, n.c.file, name, true, &n.c.table.type_by_name, n.c.table.types())) |t| return t;
+            if (try moduleType(n.c.diags, n.c.file, name, n.diagnostics, &n.c.table.type_by_name, n.c.table.types())) |t| return t;
             if (n.c.table.findType(n.c.file, name.text)) |i| {
-                if (try useType(n.c, i, name) == .err) return .err;
+                if (try useType(n.c, i, name, n.diagnostics) == .err) return .err;
                 if (args == null) if (n.c.table.typeAt(i).alias) |a| {
                     alias.* = i;
                     if (n.c.table.resolving) |r| return r.resolveAlias(i, n.c.src, name);
@@ -1546,7 +1554,7 @@ pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions)
                 };
                 return withArgs(n.c.diags, n.c.src, n.c.table.list, name, i, args, n.c.type_hint);
             }
-            try unknownType(n.c.diags, n.c.file, name, if (args) |a| a.texts.len else 0, n.c.table.allTypes()[0..n.c.table.decls], &n.c.table.type_by_name, n.c.table.types());
+            if (n.diagnostics != .speculative) try unknownType(n.c.diags, n.c.file, name, if (args) |a| a.texts.len else 0, n.c.table.allTypes()[0..n.c.table.decls], &n.c.table.type_by_name, n.c.table.types());
             return .err;
         }
 
@@ -1559,7 +1567,7 @@ pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions)
             return try lengthOf(n.c, name, k);
         }
     };
-    return resolveWritten(c.diags, c.src, c.table.list, written, .local, Names{ .c = c }, options);
+    return resolveWritten(c.diags, c.src, c.table.list, written, .local, Names{ .c = c, .diagnostics = options.name_diagnostics }, options);
 }
 
 /// The value of constant `k`, named `name` as the length of an array, and its type.
@@ -1771,15 +1779,15 @@ pub fn typeNamed(c: *Checker, e: *const ast.Expr) !?Type {
 
 /// Records that the body refers to the struct or enum `i`, by its name at `name`. Reports it if the
 /// body can't see it.
-fn useType(c: *Checker, i: u32, name: ast.Name) !Type {
+fn useType(c: *Checker, i: u32, name: ast.Name, diagnostics: NameDiagnostics) !Type {
     try c.types.append(c.arena, i);
     const s = c.table.typeAt(i).*;
     if (s.in_test_file and !c.file.is_test_file) {
-        try testOnlyType(c.diags, c.src, name, s);
+        if (diagnostics != .speculative) try testOnlyType(c.diags, c.src, name, s);
         return .err;
     }
     if (!seesType(c.src, s)) {
-        try privateType(c.diags, c.table.types(), c.src, name, s);
+        if (diagnostics != .speculative) try privateType(c.diags, c.table.types(), c.src, name, s);
         return .err;
     }
     return Type.ofNamed(i);

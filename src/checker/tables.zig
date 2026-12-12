@@ -1120,6 +1120,8 @@ pub const Table = struct {
     attached: AttachedIndex = .empty,
     /// Generic method candidates before the receiver is known, in declaration order.
     context_methods: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    /// First paired signature of each short name, before resolving the receiver.
+    first_paired: std.StringHashMapUnmanaged(u32) = .empty,
     operators: @import("declared_operators.zig").Index = .empty,
     /// Of each struct or enum, by its declaration, the first function on its value but its
     /// `cleanup`, by index in `sigs` (`held.zig`, `heldWhy`).
@@ -1173,6 +1175,10 @@ pub const Table = struct {
 
     pub fn indexAttached(t: *Table, arena: Allocator) !void {
         for (t.allSigs(), 0..) |sig, i| {
+            if (sig.pair != null) {
+                const first = try t.first_paired.getOrPut(arena, sig.short);
+                if (!first.found_existing) first.value_ptr.* = @intCast(i);
+            }
             // mayScanCall considers twins and interface requirements too.
             if (sig.type_params.len != sig.owner_type_params and (sig.attachedTo() != null or sig.builtin() != null)) {
                 const bucket = try t.context_methods.getOrPut(arena, sig.short);

@@ -1949,7 +1949,7 @@ pub fn interfaceNamed(r: *Resolver, file: *const FileScope, p: ast.Path, what: [
     if (p.segments > 1) {
         // An interface of another module of the package, as `stats::Sink`.
         const name: ast.Name = .{ .text = p.text, .start = p.start };
-        if (try moduleType(diags, file, name, true, r.type_by_name, r.types.typeSlice())) |t| {
+        if (try moduleType(diags, file, name, .all, r.type_by_name, r.types.typeSlice())) |t| {
             if (t == .err) return .none;
         }
     }

@@ -513,16 +513,18 @@ fn ownedBy(c: *Checker, reader: *const ast.Expr, static: []const u8) !?Type {
 pub fn anonGives(c: *Checker, params: []const Type, bound: []?Type, generic: Type, arg: *const ast.Expr) !void {
     const f = c.table.list.funcOf(generic) orelse return;
     const a = stripParens(arg).kind.anon;
-    // A type with an error has it where the header is checked against the parameter's.
+    // Only the header check reports errors. Don't search unrelated declarations
+    // for spelling suggestions that this inference pass throws away.
+    const resolve = @import("written_types.zig").resolveLocalType;
     const errors = c.diags.items.items.len;
     defer c.diags.items.shrinkRetainingCapacity(errors);
     for (a.params, 0..) |q, k| {
         if (k >= f.params.len or q.type_name.text.len == 0) continue;
-        const t = try c.resolveType(q.type_name);
+        const t = try resolve(c, q.type_name, .{ .name_diagnostics = .speculative });
         if (t != .err) c.unify(params, bound, f.params[k], t);
     }
     if (a.ret) |r| if (f.ret) |want| {
-        const t = try c.resolveType(r);
+        const t = try resolve(c, r, .{ .name_diagnostics = .speculative });
         if (t != .err) c.unify(params, bound, want, t);
     };
 }

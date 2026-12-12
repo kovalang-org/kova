@@ -56,6 +56,13 @@ def witness(case, before, after):
         if case == 'format':
             shared('N4:main')  # Emission sees the same formatted text.
         return
+    if case == 'twin-path':
+        # Only the callee gains a writable twin; the unchanged caller now checks.
+        if not any(r.name.endswith(':Cell<T>.get') and r.diagnostics for r in before.rows.values()):
+            raise RuntimeError('missing read-only return error in get')
+        if not any(r.name.endswith(':Cell<T>.get') and r.publish for r in after.rows.values()):
+            raise RuntimeError('expected a clean get after adding #also_mut to read')
+        return
     if case == 'H6':
         if not all(r.edits for r in shared(':size', check=True)):
             raise RuntimeError('pending local insertion not reported in size')
@@ -111,7 +118,7 @@ def fixed(kova):
             for i, tree in enumerate((before, after)):
                 with tempfile.TemporaryDirectory() as tmp:
                     write(Path(tmp), tree)
-                    rows.append(results.dump(kova, Path(tmp) / 'pkg', form, clean=case not in ('H6', 'early-error') or i == 1))
+                    rows.append(results.dump(kova, Path(tmp) / 'pkg', form, clean=case not in ('H6', 'early-error', 'twin-path') or i == 1))
             witness(case, *rows)
             yield case + '/' + form, results.compare(*rows)
     with tempfile.TemporaryDirectory() as tmp:

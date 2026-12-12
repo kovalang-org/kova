@@ -976,7 +976,7 @@ pub const Resolver = struct {
                 // `std`'s import is reported once in the file; another module's still is.
                 const named_std = std.mem.startsWith(u8, name.text, "std::");
                 const reported = named_std and std.mem.indexOfScalar(*const diag.Source, n.r.missing_std.items, n.src) != null;
-                const found = try moduleType(n.r.diags, file, name, !reported, n.r.type_by_name, n.r.types.typeSlice());
+                const found = try moduleType(n.r.diags, file, name, if (reported) .import_reported else .all, n.r.type_by_name, n.r.types.typeSlice());
                 if (!file.imported(Modules.root) and !reported and named_std) try n.r.missing_std.append(n.r.diags.arena, n.src);
                 if (found) |ty| return ty;
                 if (typeIndex(n.r.type_by_name, file, name.text)) |i| {

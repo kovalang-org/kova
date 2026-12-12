@@ -748,7 +748,8 @@ fn buildIndex(arena: Allocator, g: *Graph, files: []const FileScope) !Index {
     }
     for (table.allSigs(), 0..) |s, k| {
         const v = g.sigVertex(@intCast(k));
-        if (s.attachedTo() != null or s.builtin() != null or s.owner_type != null) {
+        // returnedPath sees pairs by name even when the receiver failed to resolve.
+        if (s.pair != null or s.attachedTo() != null or s.builtin() != null or s.owner_type != null) {
             const r = try x.attached.getOrPut(arena, s.short);
             if (!r.found_existing) r.value_ptr.* = .empty;
             try r.value_ptr.append(arena, v);

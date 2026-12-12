@@ -195,8 +195,8 @@ const PathWalk = struct {
 
 /// Whether a pair of functions is named `name`.
 fn paired(table: *const Table, name: []const u8) bool {
-    for (table.allSigs()) |s| if (s.pair != null and std.mem.eql(u8, s.short, name)) return true;
-    return false;
+    const i = table.first_paired.get(name) orelse return false;
+    return table.sigAt(i).pair != null;
 }
 
 /// Whether the method call `e` is taken with `->`: written so, or in a twin's body on a path a
