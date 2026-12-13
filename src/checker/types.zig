@@ -17,6 +17,7 @@
 //! call names after its last name, `testing::expect`, and checks as any call (see
 //! `Modules`): the compiler knows none of them.
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const arena_backing = @import("../arena_backing.zig");
@@ -397,6 +398,8 @@ pub const Types = struct {
     input: ?*const Types = null,
     files: []const @import("tables.zig").FileScope = &.{},
     list_allocator: ?Allocator = null,
+    format_iface: ?u32 = null,
+    frozen: []TypeInfo = &.{},
     list: std.ArrayList(TypeInfo) = .empty,
     /// Every built-in type's line `std` declares, at most one each (see `lineOf`).
     lines: []const BuiltinLine = &.{},
@@ -484,6 +487,7 @@ pub const Types = struct {
     /// Change a semantic property of a type already in the input. Cached
     /// answers and fields of freshly interned types only touch private slots.
     pub fn edit(ts: *Types, i: u32) !*TypeInfo {
+        std.debug.assert(i >= ts.frozen.len);
         if (ts.job) |job| if (i < job.prefix) try job.edits.append(job.scratch, i);
         return ts.typeAt(i);
     }
@@ -1250,7 +1254,7 @@ pub const Types = struct {
     /// Gives every instance made before the declarations' fields were read its own.
     pub fn fillPending(ts: *Types, first: u32) !void {
         ts.ready = true;
-        for (ts.allTypes()[first..]) |*t| if (t.c_record == null) {
+        for (ts.allTypes().local[first - ts.frozen.len ..]) |*t| if (t.c_record == null) {
             t.settled = !t.pending and !t.param;
         };
         var i = first;
@@ -1833,7 +1837,7 @@ pub const Types = struct {
         // bound found past a type met again is the first of what that type didn't skip,
         // which depends on the path: kept, it would change another type's message.
         const anywhere = inner.met == std.math.maxInt(u32) or (bound == null and inner.met >= here.depth);
-        if (ts.fns_ready and inner.settled and anywhere) {
+        if (i >= ts.frozen.len and ts.fns_ready and inner.settled and anywhere) {
             ts.typeAt(i).thread = .{ .known = bound };
         } else if (bound == null) {
             // Not kept, it is walked again only at a cost: out of memory, it is.
@@ -1971,7 +1975,7 @@ pub const Types = struct {
 
 /// The type arguments `args` as written between `<` and `>`, in the file `reader` (see
 /// `typeNameIn`): `u32, String`.
-pub fn typeArgsText(arena: Allocator, types: []const TypeInfo, args: []const Type, reader: ?*const diag.Source) error{OutOfMemory}![]const u8 {
+pub fn typeArgsText(arena: Allocator, types: Infos, args: []const Type, reader: ?*const diag.Source) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (args, 0..) |a, k| try out.print(arena, "{s}{s}", .{ if (k > 0) ", " else "", try typeNameIn(arena, types, a, reader) });
     return out.items;
@@ -1980,7 +1984,7 @@ pub fn typeArgsText(arena: Allocator, types: []const TypeInfo, args: []const Typ
 /// The name of the instance of the generic declaration `d` with type arguments `args`, in
 /// the file `reader` (see `typeNameIn`): `Tree<u32>`, `Ptr<Point>`, `AnyPtr`, `[]u8`, `[4]u8`,
 /// `fn(u32) bool`.
-fn instanceName(arena: Allocator, types: []const TypeInfo, d: TypeInfo, args: []const Type, reader: ?*const diag.Source) error{OutOfMemory}![]const u8 {
+fn instanceName(arena: Allocator, types: Infos, d: TypeInfo, args: []const Type, reader: ?*const diag.Source) error{OutOfMemory}![]const u8 {
     if (d.func) |f| return functionName(arena, types, f, args, reader, null);
     var name: std.ArrayList(u8) = .empty;
     if (d.pointer) {
@@ -1997,7 +2001,7 @@ fn instanceName(arena: Allocator, types: []const TypeInfo, d: TypeInfo, args: []
 }
 
 /// `spellings` overrides the display of a parameter or result for a diagnostic only.
-pub fn functionName(arena: Allocator, types: []const TypeInfo, f: FuncShape, args: []const Type, reader: ?*const diag.Source, spellings: ?[]const ?[]const u8) error{OutOfMemory}![]const u8 {
+pub fn functionName(arena: Allocator, types: Infos, f: FuncShape, args: []const Type, reader: ?*const diag.Source, spellings: ?[]const ?[]const u8) error{OutOfMemory}![]const u8 {
     var name: std.ArrayList(u8) = .empty;
     try name.appendSlice(arena, "fn(");
     for (f.modes, 0..) |m, k| {
@@ -2016,7 +2020,7 @@ pub fn functionName(arena: Allocator, types: []const TypeInfo, f: FuncShape, arg
 /// The name of `x`, a `TypeInfo`, a `Record` or a `Signature`, as the file `reader` writes
 /// it (see `spelledIn`): `Tree` of a generic declaration, `Tree<u32>` of an instance,
 /// `Shape.Circle` of a variant's record, `Point.new` of a function.
-pub fn namedIn(arena: Allocator, types: []const TypeInfo, x: anytype, reader: ?*const diag.Source) error{OutOfMemory}![]const u8 {
+pub fn namedIn(arena: Allocator, types: Infos, x: anytype, reader: ?*const diag.Source) error{OutOfMemory}![]const u8 {
     if (@typeInfo(@TypeOf(x)) == .pointer) return namedIn(arena, types, x.*, reader);
     if (@TypeOf(x) == Record) {
         const of = try namedIn(arena, types, x.of, reader);
@@ -2030,7 +2034,7 @@ pub fn namedIn(arena: Allocator, types: []const TypeInfo, x: anytype, reader: ?*
 /// A type's name as the source of the file `reader` writes it, as `??u8`, `?u8!E` or
 /// `!E`, given the module's structs and enums: a type its own module declares is
 /// bare there (see `spelledIn`). Null: as another module's file names it, for a name kept.
-pub fn typeNameIn(arena: Allocator, types: []const TypeInfo, ty: Type, reader: ?*const diag.Source) error{OutOfMemory}![]const u8 {
+pub fn typeNameIn(arena: Allocator, types: Infos, ty: Type, reader: ?*const diag.Source) error{OutOfMemory}![]const u8 {
     const b = ty.base();
     const name = if (b.namedIndex()) |i|
         // A generic struct or enum, as its own declaration names it: `Tree<T>`, and `[]T`
@@ -2200,13 +2204,13 @@ pub const Capability = enum {
 };
 
 /// `Types.needsOf` over the type table `list`.
-pub fn needsIn(list: []const TypeInfo, arena: Allocator, t: Type, params: []const Type, bound: Target, self: u32, out: *std.ArrayList(Types.Need)) error{OutOfMemory}!void {
+pub fn needsIn(list: Infos, arena: Allocator, t: Type, params: []const Type, bound: Target, self: u32, out: *std.ArrayList(Types.Need)) error{OutOfMemory}!void {
     var checked: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer checked.deinit(arena_backing.allocator);
     return needsWalk(list, arena, t, params, bound, self, out, &checked);
 }
 
-fn needsWalk(list: []const TypeInfo, arena: Allocator, t: Type, params: []const Type, bound: Target, self: u32, out: *std.ArrayList(Types.Need), clone_checked: *std.AutoHashMapUnmanaged(u32, void)) error{OutOfMemory}!void {
+fn needsWalk(list: Infos, arena: Allocator, t: Type, params: []const Type, bound: Target, self: u32, out: *std.ArrayList(Types.Need), clone_checked: *std.AutoHashMapUnmanaged(u32, void)) error{OutOfMemory}!void {
     if (t == .err) return;
     const b = t.base();
     if (b.isUnion()) {

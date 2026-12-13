@@ -1491,7 +1491,8 @@ pub fn structFix(c: *Checker, op: ast.BinOp, e: *const ast.Expr, s: u32, declara
         if (c.seesField(s, @intCast(k)) and Works.on(c.table.list, compare, f.type)) break f.name;
     } else null;
     const owners = try c.ownersOf(s, false);
-    const function = if (field != null) null else for (c.table.allSigs(), 0..) |sig, i| {
+    const function = if (field != null) null else for (0..c.table.sigScanEnd()) |i| {
+        const sig = c.table.sigAt(i).*;
         // Not one an interface fixes, as `hash`: what it gives is no measure of the value.
         // Not one that changes or takes the value, which `x.f()` doesn't call or uses up.
         if (!owners.has(sig.owner) or !sig.on_value or sig.params.len != 1 or sig.params[0].mut or sig.params[0].own or sig.fixed_by != null or !c.reaches(@intCast(i))) continue;

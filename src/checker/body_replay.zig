@@ -69,7 +69,7 @@ pub const Workspace = struct {
         var warnings: diag.List = .{ .arena = a };
         const view = try work.begin(table, &local, &w.types, &errors);
         defer {
-            local.list.shrinkRetainingCapacity(work.prefix);
+            local.list.shrinkRetainingCapacity(table.types().local.len);
             w.types.list = local.list;
         }
         var s = summary.source;

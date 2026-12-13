@@ -524,7 +524,7 @@ pub const Graph = struct {
     /// The type declarations that realize each slot's `stored` layout; carried
     /// through rewriting with the slots. `projections` is lowering's only:
     /// a rewritten graph keeps none, and its verifier checks direct slots alone.
-    layout_types: ?[]const C.TypeDecl = null,
+    layout_types: ?C.Decls = null,
     projections: std.AutoHashMapUnmanaged(Value, Projection) = .empty,
     current: ?Block = null,
     sanitize: Sanitizer = .none,

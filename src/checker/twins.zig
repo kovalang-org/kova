@@ -91,14 +91,14 @@ pub fn writableShape(arena: std.mem.Allocator, sig: Signature, place: ast.Place)
 }
 
 /// The original signature already resolved every type, visibility and mark.
-pub fn signature(arena: std.mem.Allocator, sigs: *std.ArrayList(Signature), f: ast.Fn) !void {
-    const index: u32 = @intCast(sigs.items.len - 1);
-    var twin = try writableShape(arena, sigs.items[index], f.place.?);
+pub fn signature(arena: std.mem.Allocator, sigs: *@import("tables.zig").Signatures, f: ast.Fn) !void {
+    const index: u32 = @intCast(sigs.count() - 1);
+    var twin = try writableShape(arena, sigs.get(index), f.place.?);
     twin.twin = true;
     twin.pair = index;
     const owner = twin.name[0 .. twin.name.len - twin.short.len - 1];
     twin.name = try std.fmt.allocPrint(arena, "{s}->{s}", .{ owner, twin.short });
-    sigs.items[index].pair = index + 1;
+    sigs.edit(index).pair = index + 1;
     try sigs.append(arena, twin);
 }
 

@@ -171,7 +171,65 @@ comptime {
     };
 }
 
+/// Prefix vertices have stable IDs within this compiler and target. The three
+/// vertex runs move apart when package declarations are appended, so keep
+/// candidate buckets and the reverse index in the producer's numbering.
+pub const Library = struct {
+    types: u32,
+    n_sigs: u32,
+    candidates: Index,
+    headers: @import("../std_pack.zig").HeaderHashes,
+    fp: []Fp,
+    reverse: std.AutoHashMapUnmanaged(Fp, u32) = .empty,
+};
+
+pub fn library(a: Allocator, table: *const Table) !?*Library {
+    const nt: u32 = @intCast(table.types().len);
+    const ns: u32 = @intCast(table.sigCount());
+    const lib = try a.create(Library);
+    lib.* = .{ .headers = try @import("../std_pack.zig").headerHashes(table.units) orelse return null, .types = nt, .n_sigs = ns, .candidates = try buildIndex(a, table, table.list.files), .fp = try a.alloc(Fp, nt + ns + table.consts.count()) };
+    for (lib.fp, 0..) |*digest, i| {
+        var h: Hash = .init(.{});
+        h.update("library leaf");
+        h.update(std.mem.asBytes(&i));
+        digest.* = h.digest();
+        try lib.reverse.putNoClobber(a, digest.*, @intCast(i));
+    }
+    return lib;
+}
+
 pub const Graph = struct {
+    pub const Run = struct { start: u32, end: u32 };
+    pub fn runs(g: *const Graph) [3]Run {
+        const nt = g.n_types;
+        const end = nt + g.n_sigs;
+        const a = if (g.lib) |l| l.types else 0;
+        const b = if (g.lib) |l| l.n_sigs else 0;
+        const c: u32 = if (g.lib) |l| @intCast(l.fp.len - a - b) else 0;
+        return .{ .{ .start = a, .end = nt }, .{ .start = nt + b, .end = end }, .{ .start = end + c, .end = @intCast(g.fp.len) } };
+    }
+    pub fn leaf(g: *const Graph, v: u32) ?u32 {
+        const l = g.lib orelse return null;
+        if (v < g.n_types) return if (v < l.types) v else null;
+        const i = v - g.n_types;
+        if (i < g.n_sigs) return if (i < l.n_sigs) l.types + i else null;
+        const k = l.types + l.n_sigs + (i - g.n_sigs);
+        return if (k < l.fp.len) k else null;
+    }
+    pub fn vertex(g: *const Graph, v: u32) u32 {
+        const l = g.lib.?;
+        if (v < l.types) return v;
+        const i = v - l.types;
+        return if (i < l.n_sigs) g.sigVertex(i) else g.constVertex(i - l.n_sigs);
+    }
+    pub fn digest(g: *const Graph, v: u32) Fp {
+        return if (g.leaf(v)) |i| g.lib.?.fp[i] else g.fp[v];
+    }
+    pub fn deps(g: *const Graph, v: u32) []const u32 {
+        return if (g.leaf(v) != null) &.{} else g.edges[v];
+    }
+
+    lib: ?*const Library = null,
     arena: Allocator,
     table: *const Table,
     n_types: u32,
@@ -199,6 +257,7 @@ pub const Graph = struct {
             h.update(g.table.typeAt(i).name);
             return h.digest();
         }
+        if (g.leaf(i)) |v| return g.lib.?.fp[v];
         if (g.ident_done[i]) return g.idents[i];
         const info = g.table.typeAt(i).*;
         var h: Hash = .init(.{});
@@ -533,6 +592,7 @@ fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
     g.* = .{
         .arena = arena,
         .table = table,
+        .lib = if (table.prefix) |p| p.leaves.? else null,
         .n_types = n_types,
         .n_sigs = n_sigs,
         .idents = try arena.alloc(Fp, n_types),
@@ -549,28 +609,29 @@ fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
     // The functions the compiler calls on a type without a name in the body: those that
     // give it an interface's function (`fixed_by`: its drop, clone, hash, format, …), those
     // it writes (`written`), and its declared operators, from the checker's own index.
-    const hooks = try arena.alloc(std.ArrayList(u32), n_types);
+    const hooks = try arena.alloc(std.ArrayList(u32), n_types - table.nominal.start);
     @memset(hooks, .empty);
-    for (table.allSigs(), 0..) |s, k| {
+    for (table.localSigs(), table.written.start..) |s, k| {
         const o = s.attachedTo() orelse continue;
         // A generated deserializer can take T.deserialize as a value. The
         // slot copied onto T is determined by T's constraints, but there's
         // no source identifier to put that signature in the generated key.
         if (s.fixed_by == null and !s.written and s.operator == null and s.kind != .constraint) continue;
         const d = table.typeAt(o).decl(o);
-        try hooks[d].append(arena, g.sigVertex(@intCast(k)));
+        if (d >= table.nominal.start) try hooks[d - table.nominal.start].append(arena, g.sigVertex(@intCast(k)));
     }
-    var operators: ?*const @import("declared_operators.zig").Index = &table.operators;
-    while (operators) |index| : (operators = index.parent) {
+    {
+        const index = &table.operators;
         var ops = index.own.iterator();
         while (ops.next()) |e| for ([_]Type{ e.key_ptr.left, e.key_ptr.right }) |side| {
             const i = side.namedIndex() orelse continue;
             if (i >= n_types) continue;
-            try hooks[table.typeAt(i).decl(i)].append(arena, g.sigVertex(e.value_ptr.*));
+            const d = table.typeAt(i).decl(i);
+            if (d >= table.nominal.start) try hooks[d - table.nominal.start].append(arena, g.sigVertex(e.value_ptr.*));
         };
     }
 
-    for (0..n_types) |k| {
+    for (table.nominal.start..n_types) |k| {
         const i: u32 = @intCast(k);
         const info = table.typeAt(i).*;
         // Instances inherit their declaration's source, even List<User>.
@@ -592,14 +653,14 @@ fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
             try w.walk(helpers.Plain, helpers.classifyPlain(table.types(), Type.ofNamed(i)));
             try w.walk(?types_zig.Types.ThreadBound, table.list.threadBound(Type.ofNamed(i)));
         }
-        for (hooks[i].items) |v| {
+        for (hooks[i - table.nominal.start].items) |v| {
             g.sigIdent(&h, v - n_types);
             try list.append(arena, v);
         }
         g.own[i] = h.digest();
         edges[i] = list.items;
     }
-    for (table.allSigs(), 0..) |s, k| {
+    for (table.localSigs(), table.written.start..) |s, k| {
         const v = g.sigVertex(@intCast(k));
         if (carried and s.kind != .constraint and stdSignature(table, s)) {
             g.own[v] = stdPath(s.src, s.name_start, if (s.twin) 'w' else 's', s.name);
@@ -614,7 +675,7 @@ fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
         g.own[v] = h.digest();
         edges[v] = list.items;
     }
-    for (table.consts.all(), 0..) |ct, k| {
+    for (table.consts.local(), table.consts.frozen.len..) |ct, k| {
         const v = g.constVertex(@intCast(k));
         if (carried and ct.src.in_std) {
             g.own[v] = stdPath(ct.src, ct.decl.name.start, 'k', ct.decl.name.text);
@@ -645,11 +706,15 @@ fn merkle(arena: Allocator, g: *Graph) !void {
     const low = try arena.alloc(u32, n);
     const on_stack = try arena.alloc(bool, n);
     // Leaves, including carried declarations, are already complete.
-    for (index, g.edges, 0..) |*id, deps, v| {
-        if (deps.len == 0) {
-            id.* = 0;
-            g.fp[v] = g.own[v];
-        } else id.* = std.math.maxInt(u32);
+    for (g.runs()) |run| {
+        for (run.start..run.end) |v| {
+            const id = &index[v];
+            const deps = g.edges[v];
+            if (deps.len == 0) {
+                id.* = 0;
+                g.fp[v] = g.own[v];
+            } else id.* = std.math.maxInt(u32);
+        }
     }
     @memset(on_stack, false);
     var stack: std.ArrayList(u32) = .empty;
@@ -662,82 +727,85 @@ fn merkle(arena: Allocator, g: *Graph) !void {
     @memset(comp, std.math.maxInt(u32));
     var comp_count: u32 = 0;
 
-    for (0..n) |root| {
-        if (index[root] != std.math.maxInt(u32)) continue;
-        try calls.append(arena, .{ .v = @intCast(root), .next = 0 });
-        index[root] = counter;
-        low[root] = counter;
-        counter += 1;
-        try stack.append(arena, @intCast(root));
-        on_stack[root] = true;
-        while (calls.items.len > 0) {
-            const top = &calls.items[calls.items.len - 1];
-            const v = top.v;
-            if (top.next < g.edges[v].len) {
-                const u = g.edges[v][top.next];
-                top.next += 1;
-                if (index[u] == std.math.maxInt(u32)) {
-                    index[u] = counter;
-                    low[u] = counter;
-                    counter += 1;
-                    try stack.append(arena, u);
-                    on_stack[u] = true;
-                    try calls.append(arena, .{ .v = u, .next = 0 });
-                } else if (on_stack[u]) low[v] = @min(low[v], index[u]);
-                continue;
-            }
-            _ = calls.pop();
-            if (calls.items.len > 0) {
-                const parent = calls.items[calls.items.len - 1].v;
-                low[parent] = @min(low[parent], low[v]);
-            }
-            if (low[v] != index[v]) continue;
-            // `v` roots a component: pop it.
-            const begin = blk: {
-                var k = stack.items.len;
-                while (true) {
-                    k -= 1;
-                    if (stack.items[k] == v) break :blk k;
+    for (g.runs()) |run| {
+        for (run.start..run.end) |root| {
+            if (index[root] != std.math.maxInt(u32)) continue;
+            try calls.append(arena, .{ .v = @intCast(root), .next = 0 });
+            index[root] = counter;
+            low[root] = counter;
+            counter += 1;
+            try stack.append(arena, @intCast(root));
+            on_stack[root] = true;
+            while (calls.items.len > 0) {
+                const top = &calls.items[calls.items.len - 1];
+                const v = top.v;
+                if (top.next < g.edges[v].len) {
+                    const u = g.edges[v][top.next];
+                    top.next += 1;
+                    if (g.leaf(u) != null) continue;
+                    if (index[u] == std.math.maxInt(u32)) {
+                        index[u] = counter;
+                        low[u] = counter;
+                        counter += 1;
+                        try stack.append(arena, u);
+                        on_stack[u] = true;
+                        try calls.append(arena, .{ .v = u, .next = 0 });
+                    } else if (on_stack[u]) low[v] = @min(low[v], index[u]);
+                    continue;
                 }
-            };
-            const scc = stack.items[begin..];
-            for (scc) |x| {
-                on_stack[x] = false;
-                comp[x] = comp_count;
-            }
-            members.clearRetainingCapacity();
-            outside.clearRetainingCapacity();
-            for (scc) |x| {
-                try members.append(arena, g.own[x]);
-                for (g.edges[x]) |u| if (comp[u] != comp_count) {
-                    // Reached components are finished: their fingerprints are known.
-                    try outside.append(arena, g.fp[u]);
+                _ = calls.pop();
+                if (calls.items.len > 0) {
+                    const parent = calls.items[calls.items.len - 1].v;
+                    low[parent] = @min(low[parent], low[v]);
+                }
+                if (low[v] != index[v]) continue;
+                // `v` roots a component: pop it.
+                const begin = blk: {
+                    var k = stack.items.len;
+                    while (true) {
+                        k -= 1;
+                        if (stack.items[k] == v) break :blk k;
+                    }
                 };
-            }
-            std.mem.sort(Fp, members.items, {}, lessFp);
-            std.mem.sort(Fp, outside.items, {}, lessFp);
-            var h: Hash = .init(.{});
-            h.update(std.mem.asBytes(&scc.len));
-            h.update(std.mem.sliceAsBytes(members.items));
-            var last: ?Fp = null;
-            for (outside.items) |o| {
-                if (last != null and std.mem.eql(u8, &last.?, &o)) continue;
-                h.update(&o);
-                last = o;
-            }
-            const scc_fp = h.digest();
-            for (scc) |x| {
-                if (scc.len == 1) {
-                    g.fp[x] = scc_fp;
-                    break;
+                const scc = stack.items[begin..];
+                for (scc) |x| {
+                    on_stack[x] = false;
+                    comp[x] = comp_count;
                 }
-                var hx: Hash = .init(.{});
-                hx.update(&scc_fp);
-                hx.update(&g.own[x]);
-                g.fp[x] = hx.digest();
+                members.clearRetainingCapacity();
+                outside.clearRetainingCapacity();
+                for (scc) |x| {
+                    try members.append(arena, g.own[x]);
+                    for (g.edges[x]) |u| if (comp[u] != comp_count) {
+                        // Reached components are finished: their fingerprints are known.
+                        try outside.append(arena, g.digest(u));
+                    };
+                }
+                std.mem.sort(Fp, members.items, {}, lessFp);
+                std.mem.sort(Fp, outside.items, {}, lessFp);
+                var h: Hash = .init(.{});
+                h.update(std.mem.asBytes(&scc.len));
+                h.update(std.mem.sliceAsBytes(members.items));
+                var last: ?Fp = null;
+                for (outside.items) |o| {
+                    if (last != null and std.mem.eql(u8, &last.?, &o)) continue;
+                    h.update(&o);
+                    last = o;
+                }
+                const scc_fp = h.digest();
+                for (scc) |x| {
+                    if (scc.len == 1) {
+                        g.fp[x] = scc_fp;
+                        break;
+                    }
+                    var hx: Hash = .init(.{});
+                    hx.update(&scc_fp);
+                    hx.update(&g.own[x]);
+                    g.fp[x] = hx.digest();
+                }
+                comp_count += 1;
+                stack.shrinkRetainingCapacity(begin);
             }
-            comp_count += 1;
-            stack.shrinkRetainingCapacity(begin);
         }
     }
 }
@@ -776,8 +844,8 @@ fn moduleIndex(files: []const FileScope, src: *const diag.Source) u32 {
     return m.by_path.get(src.module) orelse 0;
 }
 
-fn buildIndex(arena: Allocator, g: *Graph, files: []const FileScope) !Index {
-    const table = g.table;
+fn buildIndex(arena: Allocator, table: *const Table, files: []const FileScope) !Index {
+    const nt: u32 = @intCast(table.types().len);
     var x: Index = .{};
     const put = struct {
         fn top(a: Allocator, idx: *Index, name: []const u8, e: Entry) !void {
@@ -786,15 +854,15 @@ fn buildIndex(arena: Allocator, g: *Graph, files: []const FileScope) !Index {
             try r.value_ptr.append(a, e);
         }
     };
-    for (0..table.nominal.count()) |k| {
-        const i = table.nominal.idAt(k);
+    for (table.nominal.start..table.nominal.end) |k| {
+        const i: u32 = @intCast(k);
         const info = table.typeAt(i).*;
         if (!info.isDecl(i)) continue;
         const name = info.declared_name orelse lastName(info.name);
         try put.top(arena, &x, name, .{ .vertex = i, .module = moduleIndex(files, info.src), .in_std = info.src.in_std, .public = info.public, .test_file = info.in_test_file });
     }
-    for (table.allSigs(), 0..) |s, k| {
-        const v = g.sigVertex(@intCast(k));
+    for (table.localSigs(), table.written.start..) |s, k| {
+        const v = nt + @as(u32, @intCast(k));
         // returnedPath sees pairs by name even when the receiver failed to resolve.
         if (s.pair != null or s.attachedTo() != null or s.builtin() != null or s.owner_type != null) {
             const r = try x.attached.getOrPut(arena, s.short);
@@ -804,8 +872,8 @@ fn buildIndex(arena: Allocator, g: *Graph, files: []const FileScope) !Index {
             try put.top(arena, &x, s.short, .{ .vertex = v, .module = moduleIndex(files, s.src), .in_std = s.src.in_std, .public = s.public, .test_file = s.in_test_file });
         }
     }
-    for (table.consts.all(), 0..) |ct, k| {
-        try put.top(arena, &x, ct.decl.name.text, .{ .vertex = g.constVertex(@intCast(k)), .module = moduleIndex(files, ct.src), .in_std = ct.src.in_std, .public = ct.public, .test_file = ct.in_test_file });
+    for (table.consts.local(), table.consts.frozen.len..) |ct, k| {
+        try put.top(arena, &x, ct.decl.name.text, .{ .vertex = nt + @as(u32, @intCast(table.sigCount() + k)), .module = moduleIndex(files, ct.src), .in_std = ct.src.in_std, .public = ct.public, .test_file = ct.in_test_file });
     }
     return x;
 }
@@ -867,7 +935,7 @@ pub const Body = struct {
                 set.set(v);
                 pending.appendAssumeCapacity(v);
             }
-            edges = k.graph.edges[pending.pop() orelse break];
+            edges = k.graph.deps(pending.pop() orelse break);
         }
         set.setUnion(k.common);
         body.expanded = true;
@@ -880,6 +948,10 @@ pub const Keys = struct {
     bodies: std.ArrayList(Body) = .empty,
     tests: []Body,
     types: []const Body = &.{},
+    sealed: bool = false,
+    library_bodies: []Body = &.{},
+    ready: std.DynamicBitSetUnmanaged = .{},
+
     common: std.DynamicBitSetUnmanaged = undefined,
     pending: []u32 = undefined,
     proofs: C.Reads.Proofs = .initFill(.empty),
@@ -891,7 +963,7 @@ pub const Keys = struct {
     pub fn diagnosticKey(k: *Keys, probe: store.Key) store.Key {
         if (k.diagnostic_context == null) {
             var b = store.KeyBuilder.init(k.base, "diagnostic context", "1");
-            b.add(std.mem.sliceAsBytes(k.graph.fp));
+            for (k.graph.runs()) |run| b.add(std.mem.sliceAsBytes(k.graph.fp[run.start..run.end]));
             for (k.graph.table.units) |u| {
                 b.add(u.src.name);
                 b.add(u.src.text);
@@ -910,14 +982,22 @@ pub const Keys = struct {
         k.common = try std.DynamicBitSetUnmanaged.initEmpty(g.arena, g.fp.len);
         // Mark before pushing: even a cyclic walk queues each vertex at most once.
         k.pending = try g.arena.alloc(u32, g.fp.len);
-        for (g.table.allTypes(), 0..) |t, i| {
+        if (g.lib != null) {
+            var start: usize = 0;
+            for (g.runs()) |run| {
+                k.common.setRangeValue(.{ .start = start, .end = run.start }, true);
+                start = run.end;
+            }
+        }
+        for (g.table.nominal.start..g.n_types) |i| {
+            const t = g.table.typeAt(i).*;
             if (t.decl(@intCast(i)) != i) continue;
             if (t.src.in_std or t.identity_header != null or t.pointer or t.func != null or t.array != null or (t.param and t.line == 0)) k.common.set(i);
         }
-        for (g.table.allSigs(), 0..) |s, i| if (stdSignature(g.table, s)) {
+        for (g.table.localSigs(), g.table.written.start..) |s, i| if (stdSignature(g.table, s)) {
             k.common.set(g.sigVertex(@intCast(i)));
         };
-        for (g.table.consts.all(), 0..) |c, i| if (c.src.in_std) {
+        for (g.table.consts.local(), g.table.consts.frozen.len..) |c, i| if (c.src.in_std) {
             k.common.set(g.constVertex(@intCast(i)));
         };
     }
@@ -926,20 +1006,33 @@ pub const Keys = struct {
     /// and its nominal dependencies, not a pointer back into that store.
     pub fn freeze(k: *Keys) !void {
         const g = k.graph;
-        const frozen = try g.arena.alloc(Body, g.table.types().len);
-        for (frozen, 0..) |*out, i| {
+        const start = g.table.nominal.start;
+        const frozen = try g.arena.alloc(Body, g.table.types().len - start);
+        for (frozen, start..) |*out, i| {
             var b = store.KeyBuilder.init(k.base, "type", "1");
             var roots: std.ArrayList(u32) = .empty;
             try k.argument(&b, .ofNamed(@intCast(i)), &roots);
             out.* = .{ .key = b.finish(), .roots = roots.items };
         }
         k.types = frozen;
+        k.sealed = true;
         g.table = undefined;
     }
 
     /// The test image appends the tests to the checked module's functions.
     pub fn body(k: *const Keys, i: usize) *Body {
-        return if (i < k.bodies.items.len) &k.bodies.items[i] else &k.tests[i - k.bodies.items.len];
+        if (i < k.library_bodies.len) {
+            if (!k.ready.isSet(i)) {
+                var b = store.KeyBuilder.init(k.base, "library body", "1");
+                b.add(&k.graph.lib.?.fp[k.graph.lib.?.types + i]);
+                k.library_bodies[i] = .{ .key = b.finish(), .roots = &.{} };
+                var set = k.ready;
+                set.set(i);
+            }
+            return &k.library_bodies[i];
+        }
+        const local = i - k.library_bodies.len;
+        return if (local < k.bodies.items.len) &k.bodies.items[local] else &k.tests[local - k.bodies.items.len];
     }
 
     pub fn linkedInstance(k: *Keys, generic: u32) !void {
@@ -949,7 +1042,7 @@ pub const Keys = struct {
     }
 
     pub fn instance(k: *Keys, generic: u32, args: []const Type) !void {
-        const template = k.bodies.items[generic];
+        const template = k.body(generic).*;
         var b = store.KeyBuilder.init(template.key, "instance", "1");
         var roots: std.ArrayList(u32) = .empty;
         try roots.appendSlice(k.graph.arena, template.roots);
@@ -974,9 +1067,14 @@ pub const Keys = struct {
             return;
         };
         const g = k.graph;
-        if (k.types.len != 0) {
-            b.add(&k.types[i].key);
-            return roots.appendSlice(g.arena, k.types[i].roots);
+        const offset = if (g.lib) |l| l.types else 0;
+        if (i < offset) {
+            b.add(&g.lib.?.fp[i]);
+            return;
+        }
+        if (k.sealed) {
+            b.add(&k.types[i - offset].key);
+            return roots.appendSlice(g.arena, k.types[i - offset].roots);
         }
         const info = g.table.typeAt(i).*;
         // An `export fn` record is interned on demand from the Kova function
@@ -993,7 +1091,7 @@ pub const Keys = struct {
             b.add(&try headerHash(g, ih.table));
             if (d < g.n_types) try roots.append(g.arena, d);
         } else if (d < g.n_types and info.array == null and info.func == null and !info.pointer) {
-            b.add(&g.fp[d]);
+            b.add(&g.digest(d));
             try roots.append(g.arena, d);
         } else if (info.array) |n| {
             b.add("array");
@@ -1092,9 +1190,15 @@ test "a body key includes both colliding spellings, not a third unused one" {
 
 pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key, summaries_only: bool, linked: ?[]const ?@import("../std_pack.zig").Record) !Keys {
     const g = try fingerprints(arena, table, std_key == null);
-    const index = try buildIndex(arena, g, files);
+    const index = try buildIndex(arena, table, files);
     var common = store.KeyBuilder.init(compiler, "body", "1");
     common.add(target.name());
+    // Frozen leaves identify rows by ordinal rather than by content. Never
+    // mix those keys with the source path, or with a different C environment.
+    if (g.lib) |lib| {
+        common.add("closed library");
+        for (lib.headers) |digest| common.add(if (digest) |*d| d else "");
+    }
     // Carried std is included in the compiler identity. An override must also
     // cover compiler-selected names (for example the expansion of `expect`).
     if (std_key) |digest| common.add(&digest);
@@ -1110,7 +1214,9 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     std.mem.sort(Fp, headers.items, {}, lessFp);
     common.add(std.mem.sliceAsBytes(headers.items));
     var keys: Keys = .{ .graph = g, .base = common.finish(), .tests = try arena.alloc(Body, table.test_io.len) };
-    try keys.bodies.resize(arena, g.n_sigs);
+    keys.library_bodies = try arena.alloc(Body, table.written.start);
+    keys.ready = try std.DynamicBitSetUnmanaged.initEmpty(arena, table.written.start);
+    try keys.bodies.resize(arena, g.n_sigs - table.written.start);
     var visible = try std.DynamicBitSetUnmanaged.initEmpty(arena, if (files.len == 0) 0 else files[0].modules.paths.len);
     var scope: Spellings = .{};
     var vertices: std.ArrayList(u32) = .empty;
@@ -1135,7 +1241,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
         if (summaries_only and src.in_std) {
             for (unit.file.decls) |decl| switch (decl) {
                 .func => {
-                    keys.bodies.items[table.written.idAt(next_fn)] = .unused;
+                    keys.body(table.written.start + next_fn).* = .unused;
                     next_fn += 1;
                 },
                 .@"test" => {
@@ -1201,8 +1307,8 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             direct.clearRetainingCapacity();
             switch (decl) {
                 .func => |f| {
-                    const id = table.written.idAt(next_fn);
-                    result = &keys.bodies.items[id];
+                    const id = table.written.start + next_fn;
+                    result = keys.body(id);
                     if (linked != null and linked.?[id] != null) {
                         result.* = .unused;
                         next_fn += 1;
@@ -1246,7 +1352,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             h_body.update(std.mem.asBytes(&text.len));
             h_body.update(text);
             h_body.update(std.mem.asBytes(&direct.items.len));
-            for (direct.items) |v| h_body.update(&g.fp[v]);
+            for (direct.items) |v| h_body.update(&g.digest(v));
             // The raw bytes already give the names and their order. Append one
             // fixed-size digest per distinct name, including an absent name.
             inputs.clearRetainingCapacity();
@@ -1264,22 +1370,19 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                 if (!memo.found_existing) {
                     fps.clearRetainingCapacity();
                     const first = vertices.items.len;
-                    if (index.top.get(word)) |list| for (list.items) |e| {
-                        // A standalone file has no module path and shares the
-                        // root bit with std. It isn't in a library body's scope.
-                        if (src.in_std and table.prefix != null and !e.in_std) continue;
-                        if (!visible.isSet(e.module)) continue;
-                        if (e.module != own_module and !e.public and !(e.module == tables.Modules.root and src.in_std)) continue;
-                        if (e.test_file and e.module != own_module) continue;
-                        try vertices.append(arena, e.vertex);
-                    };
-                    if (index.attached.get(word)) |list| {
-                        for (list.items) |v| {
-                            if (src.in_std and table.prefix != null and v >= g.sigVertex(table.written.start)) continue;
-                            try vertices.append(arena, v);
-                        }
+                    for ([_]?*const Index{ &index, if (g.lib) |l| &l.candidates else null }, 0..) |maybe, side| {
+                        const candidates = maybe orelse continue;
+                        if (candidates.top.get(word)) |list| for (list.items) |e| {
+                            if (!visible.isSet(e.module)) continue;
+                            if (e.module != own_module and !e.public and !(e.module == tables.Modules.root and src.in_std)) continue;
+                            if (e.test_file and e.module != own_module) continue;
+                            try vertices.append(arena, if (side == 0) e.vertex else g.vertex(e.vertex));
+                        };
+                        if (candidates.attached.get(word)) |list| for (list.items) |v| {
+                            try vertices.append(arena, if (side == 0) v else g.vertex(v));
+                        };
                     }
-                    for (vertices.items[first..]) |v| try fps.append(arena, g.fp[v]);
+                    for (vertices.items[first..]) |v| try fps.append(arena, g.digest(v));
                     const digest: Fp = switch (fps.items.len) {
                         0 => @splat(0),
                         1 => fps.items[0],
@@ -1303,20 +1406,20 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             result.* = .{ .key = h_body.finalResult(), .roots = try arena.dupe(u32, direct.items) };
         }
     }
-    std.debug.assert(next_fn == table.written.count());
+    std.debug.assert(next_fn == table.written.end - table.written.start);
     // Derived and dispatch entries start with their resolved signatures.
     // Written methods add their source when first reached (includeWrittenSource).
-    for (table.allSigs(), 0..) |sig, i| {
+    for (table.localSigs(), table.written.start..) |sig, i| {
         if (table.written.contains(i)) continue;
         if (summaries_only or (linked != null and linked.?[i] != null)) {
-            keys.bodies.items[i] = .unused;
+            keys.body(i).* = .unused;
             continue;
         }
         const v = g.sigVertex(@intCast(i));
         var b = store.KeyBuilder.init(keys.base, "generated", "1");
         b.add(&g.fp[v]);
         b.add(std.mem.asBytes(&sig.line));
-        keys.bodies.items[i] = .{ .key = b.finish(), .roots = try arena.dupe(u32, &.{v}) };
+        keys.body(i).* = .{ .key = b.finish(), .roots = try arena.dupe(u32, &.{v}) };
     }
     return keys;
 }

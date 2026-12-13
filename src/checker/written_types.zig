@@ -1,6 +1,7 @@
 //! Types as written: resolving a written type, its arguments and lengths; unknown and private
 //! types.
 
+const Infos = @import("tables.zig").Infos;
 const allInfos = @import("tables.zig").allInfos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
@@ -150,7 +151,7 @@ const NameDiagnostics = enum { all, import_reported, speculative };
 /// `text::Word` the import of `text`; a missing one is reported first, when
 /// `diagnostics` is `.all`, and the name still resolves: the import is the fix, and every check
 /// after it, a habit's fix included, sees the type it will be. `.err` after any other error.
-pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, diagnostics: NameDiagnostics, types: *const @import("tables.zig").Names, infos: []const TypeInfo) !?Type {
+pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, diagnostics: NameDiagnostics, types: *const @import("tables.zig").Names, infos: Infos) !?Type {
     const report_missing = diagnostics == .all;
     const src = file.src;
     var buf: [16]u8 = undefined;
@@ -517,7 +518,7 @@ pub fn withArgs(diags: *diag.List, src: *const diag.Source, ts: *Types, name: as
 pub const TypeAt = enum { ret, local, param, field };
 
 /// Whether C reads a value of type `t` (see `valueMeant`).
-pub fn cReads(types: []const TypeInfo, t: Type) bool {
+pub fn cReads(types: Infos, t: Type) bool {
     if (t == .void or t == .bool or t.isNumber()) return true;
     const i = t.base().namedIndex() orelse return false;
     const info = infoAt(types, i).*;
@@ -683,7 +684,7 @@ fn Written(comptime Names: type) type {
             }
             if (t != .err and !t.isUnion()) if (t.namedIndex()) |i| {
                 const seen = w.types.typeAt(i).seen;
-                if (seen == null or !seen.?.written) (try w.types.edit(i)).seen = .{ .src = w.src, .at = w.innerStart(rest) orelse w.partStart(rest), .written = true };
+                if (i >= w.types.frozen.len and (seen == null or !seen.?.written)) (try w.types.edit(i)).seen = .{ .src = w.src, .at = w.innerStart(rest) orelse w.partStart(rest), .written = true };
             };
             for (0..d) |_| t = t.optional();
             return t;
@@ -1344,7 +1345,7 @@ pub fn seesType(src: *const diag.Source, s: TypeInfo) bool {
 }
 
 /// Reports `name`, which names type `s` of another module, with no `pub`.
-pub fn privateType(diags: *diag.List, types: []const TypeInfo, src: *const diag.Source, name: ast.Name, s: TypeInfo) !void {
+pub fn privateType(diags: *diag.List, types: Infos, src: *const diag.Source, name: ast.Name, s: TypeInfo) !void {
     const fix = if (s.src.in_std and std.mem.eql(u8, s.src.module, "std")) fix: {
         var near: Nearest = .{ .name = lastName(s.name) };
         nearStdTypes(&near, types);
@@ -1354,7 +1355,7 @@ pub fn privateType(diags: *diag.List, types: []const TypeInfo, src: *const diag.
         // is what it gives.
         var list: std.ArrayList(u8) = .empty;
         var count: usize = 0;
-        for (allInfos(types), 0..) |t, k| if (t.public and t.isDecl(@intCast(k)) and sameModule(t.src, s.src)) {
+        for (allInfos(types), [_]usize{ 0, types.frozen.len }) |rows, offset| for (rows, offset..) |t, k| if (t.public and t.isDecl(@intCast(k)) and sameModule(t.src, s.src)) {
             try list.print(diags.arena, "{s}`{s}`", .{ if (count == 0) "" else ", ", spelledIn(src, t.src, t.name) });
             count += 1;
         };
@@ -1380,7 +1381,7 @@ pub fn testOnlyType(diags: *diag.List, src: *const diag.Source, name: ast.Name, 
 /// The module other than `file`'s that declares a type `name` with `pub` the file may import,
 /// as `shop::money` for `Price`: the first the file imports, else the first. `map` is the
 /// table's types by name (see `typeIndex`).
-pub fn otherModuleType(file: *const FileScope, map: *const @import("tables.zig").Names, types: []const TypeInfo, name: []const u8) ?u32 {
+pub fn otherModuleType(file: *const FileScope, map: *const @import("tables.zig").Names, types: Infos, name: []const u8) ?u32 {
     const modules = file.modules;
     var found: ?u32 = null;
     var buf: [256]u8 = undefined;
@@ -1399,7 +1400,7 @@ pub fn otherModuleType(file: *const FileScope, map: *const @import("tables.zig")
 /// Reports `name`, written in `file`, which names no type. `arity` is the number of type
 /// arguments written after it, for the declaration a fix shows. `map` and `all` are the
 /// table's types, by name and in order; `nominal` selects the declared ones.
-pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, arity: usize, nominal: @import("tables.zig").Runs, map: *const @import("tables.zig").Names, all: []const TypeInfo) !void {
+pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, arity: usize, nominal: @import("tables.zig").Runs, map: *const @import("tables.zig").Names, all: Infos) !void {
     // A type whose declaration failed to parse: that error is the use's.
     if (file.erred(name.text)) return;
     const src = file.src;
@@ -1421,12 +1422,12 @@ pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, ar
         return report(diags, src, name.start, "unknown-type", io.open_options_why, try io.openOptionsFix(file, diags.arena));
     }
     var near: Nearest = .{ .name = name.text };
-    const types = allInfos(all)[nominal.start..nominal.end];
-    nearStdTypes(&near, all[0..if (nominal.start == 0) nominal.end else nominal.prefix_end]);
+    const types = all.until(nominal.end).local;
+    nearStdTypes(&near, all.until(if (nominal.start == 0) nominal.end else nominal.prefix_end));
     // This module's own types, each name once: a second type of one name has an error of
     // its own. Named only when no name is near: one close name is what the writer needs.
     var own: std.ArrayList([]const u8) = .empty;
-    for (allInfos(types)) |s| if (sameModule(src, s.src)) {
+    for (types) |s| if (sameModule(src, s.src)) {
         const short = lastName(s.name);
         near.add(short, short);
         if (s.iface == null and !isOneOf(short, own.items)) try own.append(diags.arena, short);

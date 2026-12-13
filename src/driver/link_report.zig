@@ -225,7 +225,7 @@ pub fn duplicates(arena: Allocator, out: *Io.Writer, module: C.Module, objects: 
     const reported = try duplicateErrors(&diags, module, objects);
     // A dependency may only declare the name. Its c:: call or function pointer
     // would then bind to the export, giving Kova code the real io through C.
-    for (module.functions) |f| if (f.exported) |x| {
+    for (module.localFunctions()) |f| if (f.exported) |x| {
         if (!x.header or !x.io or contains(reported, f.name)) continue;
         for (module.c_headers) |h| {
             const dep = h.dep orelse continue;
@@ -299,7 +299,7 @@ fn duplicateErrors(diags: *diag.List, module: C.Module, objects: []const Definin
             if (objects[d].by == .std) break objects[d];
         } else null;
         const std_names = "the C names of `std`'s C all start with `kova_`, and one without that prefix never clashes with them";
-        const export_at = if (kova) for (module.functions) |f| {
+        const export_at = if (kova) for (module.localFunctions()) |f| {
             if (f.exported) |x| if (x.header and std.mem.eql(u8, f.name, name)) break x;
         } else null else null;
         // A library's member among them, the first.

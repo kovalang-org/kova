@@ -203,7 +203,7 @@ fn expectCaptures(source: []const u8, checks: []const struct { name: []const u8,
     }
     for (checks) |wanted| {
         errdefer std.debug.print("checking captures of {s}\n", .{wanted.name});
-        const body = for (checked.?.allFunctions()) |f| {
+        const body = for (checked.?.localFunctions()) |f| {
             if (std.mem.eql(u8, f.name, wanted.name)) break f.body;
         } else return error.TestUnexpectedResult;
         const stmts = switch (wanted.container) {

@@ -119,7 +119,7 @@ fn holderOf(c: *Checker, v: *const C.Expr) ?Held {
 }
 
 /// Whether `t` is a C struct, or an optional or an array of them.
-fn isCRecord(types: []const @import("types.zig").TypeInfo, t: Type) bool {
+fn isCRecord(types: @import("tables.zig").Infos, t: Type) bool {
     const i = t.base().namedIndex() orelse return false;
     if (infoAt(types, i).c_record != null) return true;
     return infoAt(types, i).array != null and infoAt(types, i).generic != i and isCRecord(types, infoAt(types, i).args[0]);

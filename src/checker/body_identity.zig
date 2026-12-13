@@ -1,6 +1,7 @@
 //! Symbolic names from declaration and interning facts. These
 //! are identities, not fingerprints: changes to a signature, layout, or body
 //! must be validated separately. No offsets, absolute source paths, or intern IDs.
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const diag = @import("../diag.zig");
@@ -35,7 +36,7 @@ fn nominal(w: *Writer, s: TypeInfo) Writer.Error!void {
     try part(w, s.declared_name orelse s.name);
 }
 
-pub fn function(a: Allocator, types: []const TypeInfo, sig: Signature, runtime: bool) Error!?[]const u8 {
+pub fn function(a: Allocator, types: Infos, sig: Signature, runtime: bool) Error!?[]const u8 {
     // Constraint copies are placeholders, not callable bodies. No lowering
     // may resolve them until instantiation selects an actual declaration.
     if (sig.kind == .constraint or sig.kind == .required) return null;
@@ -75,7 +76,7 @@ pub fn testBody(a: Allocator, src: *const diag.Source, name: []const u8) Error![
     return try out.toOwnedSlice();
 }
 
-pub fn instance(a: Allocator, types: []const TypeInfo, template: ?[]const u8, args: []const Type) Error!?[]const u8 {
+pub fn instance(a: Allocator, types: Infos, template: ?[]const u8, args: []const Type) Error!?[]const u8 {
     const parent = template orelse return null;
     var out: Writer.Allocating = .init(a);
     defer out.deinit();
@@ -85,20 +86,20 @@ pub fn instance(a: Allocator, types: []const TypeInfo, template: ?[]const u8, ar
     return try out.toOwnedSlice();
 }
 
-pub fn concreteType(a: Allocator, types: []const TypeInfo, t: Type) Error!?[]const u8 {
+pub fn concreteType(a: Allocator, types: Infos, t: Type) Error!?[]const u8 {
     var out: Writer.Allocating = .init(a);
     defer out.deinit();
     if (!try writeType(&out.writer, types, t)) return null;
     return try out.toOwnedSlice();
 }
 
-fn arguments(w: *Writer, types: []const TypeInfo, args: []const Type) Error!bool {
+fn arguments(w: *Writer, types: Infos, args: []const Type) Error!bool {
     w.print("{d}:", .{args.len}) catch return error.OutOfMemory;
     for (args) |arg| if (!try writeType(w, types, arg)) return false;
     return true;
 }
 
-fn writeType(w: *Writer, types: []const TypeInfo, t: Type) Error!bool {
+fn writeType(w: *Writer, types: Infos, t: Type) Error!bool {
     if (t.isOptional()) {
         w.writeByte('?') catch return error.OutOfMemory;
         return writeType(w, types, t.item());
@@ -267,21 +268,21 @@ test "concrete shapes use declaration namespaces, not interner numbering or disp
     var callback = item;
     callback.func = .{ .modes = &.{.mut}, .ret = true };
     callback.args = &.{ .ofNamed(3), .u64 };
-    const original = [_]TypeInfo{ item, other, array, pointer, callback };
+    var original = [_]TypeInfo{ item, other, array, pointer, callback };
     array.args = &.{.ofNamed(1)};
     pointer.args = &.{Type.ofNamed(4).optional()};
     callback.args = &.{ .ofNamed(2), .u64 };
-    const reordered = [_]TypeInfo{ callback, item, pointer, other, array };
-    const before = (try instance(a, &original, "template", &.{.ofNamed(4)})).?;
-    try std.testing.expectEqualStrings(before, (try instance(a, &reordered, "template", &.{.ofNamed(0)})).?);
+    var reordered = [_]TypeInfo{ callback, item, pointer, other, array };
+    const before = (try instance(a, .init(&original), "template", &.{.ofNamed(4)})).?;
+    try std.testing.expectEqualStrings(before, (try instance(a, .init(&reordered), "template", &.{.ofNamed(0)})).?);
     array.args = &.{.ofNamed(3)};
     var changed = reordered;
     changed[4] = array;
-    const after = (try instance(a, &changed, "template", &.{.ofNamed(0)})).?;
+    const after = (try instance(a, .init(&changed), "template", &.{.ofNamed(0)})).?;
     try std.testing.expect(!std.mem.eql(u8, before, after));
     changed = reordered;
     changed[0].func.?.modes = &.{.borrow};
-    try std.testing.expect(!std.mem.eql(u8, before, (try instance(a, &changed, "template", &.{.ofNamed(0)})).?));
+    try std.testing.expect(!std.mem.eql(u8, before, (try instance(a, .init(&changed), "template", &.{.ofNamed(0)})).?));
 }
 
 test "instance arguments distinguish nested shapes and nominal origins" {
@@ -337,15 +338,15 @@ test "instance arguments distinguish nested shapes and nominal origins" {
     var box_c = box_a;
     box_c.args = &.{.ofNamed(6)};
 
-    const types = [_]TypeInfo{ item, same_fields, another_package, another_version, failure, three, four, callback_a, callback_b, box, box_a, box_b, box_c };
+    var types = [_]TypeInfo{ item, same_fields, another_package, another_version, failure, three, four, callback_a, callback_b, box, box_a, box_b, box_c };
     var keys: [9][]const u8 = undefined;
     for ([_]Type{ .ofNamed(0), .ofNamed(1), .ofNamed(2), .ofNamed(5), .ofNamed(6), .ofNamed(10), .ofNamed(11), .ofNamed(12), inner.optional() }, &keys, 0..) |arg, *key, i| {
-        key.* = (try instance(a, &types, "template", &.{arg})).?;
+        key.* = (try instance(a, .init(&types), "template", &.{arg})).?;
         for (keys[0..i]) |other| try std.testing.expect(!std.mem.eql(u8, key.*, other));
     }
     // Logical names deliberately survive a selected-version change; a cache
     // still has to validate the selected origin and the facts it reads.
-    try std.testing.expectEqualStrings(keys[0], (try instance(a, &types, "template", &.{.ofNamed(3)})).?);
+    try std.testing.expectEqualStrings(keys[0], (try instance(a, .init(&types), "template", &.{.ofNamed(3)})).?);
     const test_red = try testBody(a, &sr, "same:test name");
     try std.testing.expect(!std.mem.eql(u8, test_red, try testBody(a, &sb, "same:test name")));
     try std.testing.expectEqualStrings(test_red, try testBody(a, &sr_next, "same:test name"));
@@ -364,16 +365,16 @@ test "C type keys ignore the first typedef choice for an anonymous record" {
         try table.typedefs.put(a, "B", td);
         var record: C.CRecord = .{ .spelling = first, .header = "c.h", .size = 4, .alignment = 4, .members = &.{} };
         var info: TypeInfo = .{ .name = first, .src = &src, .c_record = &record, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .identity_header = .{ .package = "p", .name = "c.h", .table = &table } };
-        keys[0] = (try instance(a, &.{info}, "first", &.{.ofNamed(0)})).?;
+        keys[0] = (try instance(a, .init((&info)[0..1]), "first", &.{.ofNamed(0)})).?;
         var other = record;
         other.spelling = "Other";
         info.c_record = &other;
-        keys[1] = (try instance(a, &.{info}, "first", &.{.ofNamed(0)})).?;
+        keys[1] = (try instance(a, .init((&info)[0..1]), "first", &.{.ofNamed(0)})).?;
         try std.testing.expect(!std.mem.eql(u8, keys[0], keys[1]));
         var callback = record;
         callback.function = &.{ .params = &.{.{ .record = first }}, .result = .void, .c_params = &.{first}, .c_result = "void", .names = &.{""}, .variadic = false, .spelling = "callback", .declarator = "" };
         info.c_record = &callback;
-        keys[2] = (try instance(a, &.{info}, "first", &.{.ofNamed(0)})).?;
+        keys[2] = (try instance(a, .init((&info)[0..1]), "first", &.{.ofNamed(0)})).?;
     }
     for (out[0], out[1]) |before, after| try std.testing.expectEqualStrings(before, after);
 }
@@ -406,7 +407,7 @@ test "checker separates generated writable twins from legal suffix spellings" {
         var keys: [6][]const u8 = undefined;
         var through: ?u32 = null;
         var item_twin: ?u32 = null;
-        for (module.allFunctions(), 0..) |f, i| {
+        for (module.localFunctions(), module.firstLocal()..) |f, i| {
             const k: usize = if (f.owner == null) 5 else if (f.params == 0) 4 else if (std.mem.startsWith(u8, f.name, "through"))
                 @as(usize, 2) + @intFromBool(f.place != .none)
             else
@@ -517,7 +518,7 @@ test "checked identities survive independent edits" {
         var roots: [2]C.Function = undefined;
         var used: usize = 0;
         var target: ?u32 = null;
-        for (module.allFunctions()) |f| {
+        for (module.localFunctions()) |f| {
             if (!std.mem.eql(u8, f.name, "reach")) continue;
             const callee = f.body.stmts[0].ret.value.?.kind.call.func;
             if (target) |other| try std.testing.expectEqual(other, callee);
@@ -529,7 +530,7 @@ test "checked identities survive independent edits" {
         if (std.mem.order(u8, roots[0].module.?, roots[1].module.?) == .gt) std.mem.swap(C.Function, &roots[0], &roots[1]);
         const fn_ = module.functionAt(target.?).*;
         // An instance: compiled, after its generic template of the same name.
-        try std.testing.expect(!fn_.generic and for (module.allFunctions()[0..target.?]) |g| {
+        try std.testing.expect(!fn_.generic and for (module.localFunctions()[0..target.?]) |g| {
             if (g.generic and std.mem.eql(u8, g.name, fn_.name)) break true;
         } else false);
         var keys: [4][]const u8 = undefined;

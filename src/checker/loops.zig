@@ -1300,7 +1300,8 @@ fn notIterable(c: *Checker, f: ast.For, x: ast.For.Each, t: Type) !void {
     // Its iterators, each named after `in`.
     var walks: std.ArrayList(u8) = .empty;
     var count: usize = 0;
-    if (ours) |s| for (c.table.allSigs()) |sig| {
+    if (ours) |s| for (0..c.table.sigScanEnd()) |candidate| {
+        const sig = c.table.sigAt(candidate).*;
         if (!sig.iterator or !sig.on_value or sig.misdeclared or sig.owner != s) continue;
         // Three at most, then the rest by a word.
         if (count == 3) {
@@ -1452,7 +1453,8 @@ fn stepFix(c: *Checker, s: u32, t: Type, item: []const u8, text_: []const u8) ![
     const type_name = try c.tn(t);
     const types = c.table.types();
     const decl = infoAt(types, s).decl(s);
-    for (c.table.allSigs()) |sig| {
+    for (0..c.table.sigScanEnd()) |candidate| {
+        const sig = c.table.sigAt(candidate).*;
         const of = sig.attachedTo() orelse continue;
         if (infoAt(types, of).decl(of) != decl or !sig.on_value) continue;
         const ret = sig.ret orelse continue;
@@ -1464,7 +1466,8 @@ fn stepFix(c: *Checker, s: u32, t: Type, item: []const u8, text_: []const u8) ![
         if (sig.params.len == 1 and sig.params[0].mut) return c.print("step it with `{s}` in a `for let`: `var at = {s}`, then `for let {s} = at->{s}() {{`", .{ sig.short, text_, item, sig.short });
         if (sig.params.len != 2 or !sig.params[1].mut) continue;
         const pos = sig.params[1].type;
-        const start = for (c.table.allSigs()) |first| {
+        const start = for (0..c.table.sigScanEnd()) |other_id| {
+            const first = c.table.sigAt(other_id).*;
             const by = first.attachedTo() orelse continue;
             if (infoAt(types, by).decl(by) == decl and first.on_value and first.params.len == 1 and first.ret != null and first.ret.? == pos) break try c.print("{s}.{s}()", .{ text_, first.short });
         } else "…";

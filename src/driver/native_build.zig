@@ -56,7 +56,7 @@ pub fn usesProgramC(module: C.Module, c: package.CBuild) bool {
 }
 
 pub fn hasProgramExports(module: C.Module) bool {
-    for (module.functions) |f| if (!f.in_std and f.reached and f.exported != null and f.exported.?.header) return true;
+    for (module.localFunctions()) |f| if (!f.in_std and f.reached and f.exported != null and f.exported.?.header) return true;
     return false;
 }
 
@@ -301,7 +301,7 @@ fn runtimeClash(a: Allocator, out: *Io.Writer, runtime: []const object_symbols.S
     var diags: diag.List = .{ .arena = a };
     const why = try diags.print("kova's runtime has too, and a {s} links the runtime with its names as they are, so the link can't tell the two apart", .{if (library) "library" else "program"});
     const prefix = "the C names of kova's runtime all start with `kova_`, and one without that prefix never clashes with them";
-    for (module.functions) |f| if (f.exported) |x| if (x.header) {
+    for (module.localFunctions()) |f| if (f.exported) |x| if (x.header) {
         if (!try clashes(a, &kept, &found, f.name)) continue;
         const l = x.at;
         try diags.items.append(a, .{

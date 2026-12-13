@@ -193,7 +193,7 @@ fn unknownModuleConst(c: *Checker, call: @FieldType(ast.Expr.Kind, "path_call"),
     }
     var list: std.ArrayList(u8) = .empty;
     var count: usize = 0;
-    for (c.table.consts.all(), 0..) |ct, k| if (std.mem.eql(u8, ct.src.module, path) and ct.src.in_std == (m < c.file.modules.user) and (ct.public or seesOwn(c.src, ct.src)) and c.constVisible(@intCast(k))) {
+    for ([_][]const @import("tables.zig").Constant{ c.table.consts.frozen, c.table.consts.local() }, [_]usize{ 0, c.table.consts.frozen.len }) |rows, offset| for (rows, offset..) |ct, k| if (std.mem.eql(u8, ct.src.module, path) and ct.src.in_std == (m < c.file.modules.user) and (ct.public or seesOwn(c.src, ct.src)) and c.constVisible(@intCast(k))) {
         try list.print(c.arena, "{s}`{s}::{s}`", .{ if (count == 0) "" else ", ", call.module.text, ct.decl.name.text });
         count += 1;
     };
@@ -210,7 +210,7 @@ fn seesConst(c: *Checker, k: u32, name: ast.Name) !bool {
     if (ofDep(ct.src)) {
         var list: std.ArrayList(u8) = .empty;
         var count: usize = 0;
-        for (c.table.consts.all()) |other| if (other.public and sameModule(other.src, ct.src)) {
+        for (c.table.consts.local()) |other| if (other.public and sameModule(other.src, ct.src)) {
             try list.print(c.arena, "{s}`{s}::{s}`", .{ if (count == 0) "" else ", ", lastName(ct.src.module), other.decl.name.text });
             count += 1;
         };
@@ -258,7 +258,7 @@ pub fn constRead(c: *Checker, e: *const ast.Expr, k: u32) !*C.Expr {
         return c.err_expr;
     }
     // A use in another constant's value; a body's goes to `c.consts`.
-    if (consts.stack.items.len > 0) consts.at(k).used = true;
+    if (consts.stack.items.len > 0) consts.markUsed(k);
     // Only a constant's value meets one not yet worked out: every body is checked after.
     if (ct.state == .unchecked) {
         try checkConstant(c.arena, c.const_diags orelse c.diags, c.table, k);
@@ -2403,7 +2403,8 @@ pub fn literalExample(c: *Checker, t: Type) error{OutOfMemory}![]const u8 {
     // A function value is a function's name: one of the module's of that type, if it
     // has one.
     if (c.table.list.funcOf(t) != null) {
-        for (c.table.allSigs(), 0..) |sig, i| {
+        for (0..c.table.sigScanEnd()) |i| {
+            const sig = c.table.sigAt(i).*;
             if (sig.type_params.len > 0 or sig.view != null or sig.kind != .declared or sig.src.in_std or !visible(c, @intCast(i))) continue;
             if (try c.sigType(sig, &.{}) == t) return try c.named(sig);
         }

@@ -613,7 +613,7 @@ pub const Body = struct {
         return if (index < n) .{ .binding = @fromBackingInt(index) } else b.template.places[index - n];
     }
 
-    pub fn placeType(b: Body, id: PlaceId, types: []const C.TypeDecl) ?C.Type {
+    pub fn placeType(b: Body, id: PlaceId, types: C.Decls) ?C.Type {
         const p = switch (b.place(id)) {
             .binding, .selection => |local| return b.binding(local).type.source,
             .synthetic => |home| return (b.value(home.value) orelse return null).type.source,
@@ -850,7 +850,7 @@ pub const Body = struct {
         position: u32 = 0,
         after: []const Action,
 
-        pub fn next(it: *Actions, types: []const C.TypeDecl) ?struct { ActionId, Action } {
+        pub fn next(it: *Actions, types: C.Decls) ?struct { ActionId, Action } {
             while (true) {
                 while (it.list.len == 0) {
                     if (it.tail == it.stop) {
@@ -1058,14 +1058,14 @@ test "cleanup expansion keeps edge order and stable action ids on a no-drop inst
     const owning = try store(arena.allocator(), template, .{ .root = .{ .ordinal = 0 } });
     var ordered = owning.actionsAt(success).?;
     for ([_]@FieldType(Action, "kind"){ .wait, .publish, .drop, .close, .end_borrow }) |kind|
-        try std.testing.expectEqual(kind, ordered.next(&.{}).?[1].kind);
-    try std.testing.expect(ordered.next(&.{}) == null);
+        try std.testing.expectEqual(kind, ordered.next(.{}).?[1].kind);
+    try std.testing.expect(ordered.next(.{}) == null);
     var plain = owning.*;
     plain.overlay.types = &.{.{ .value = 0, .type = .u64 }};
     var pruned = plain.actionsAt(failure).?;
-    _ = pruned.next(&.{}).?;
-    try std.testing.expectEqual(.take_error, pruned.next(&.{}).?[1].kind);
-    const id, const close = pruned.next(&.{}).?;
+    _ = pruned.next(.{}).?;
+    try std.testing.expectEqual(.take_error, pruned.next(.{}).?[1].kind);
+    const id, const close = pruned.next(.{}).?;
     try std.testing.expectEqual(.close, close.kind);
     try std.testing.expectEqual(@as(u32, 3), id.position);
 

@@ -153,21 +153,22 @@ fn realize(types: Types, shape: Shape) ?Layout {
 /// use the fixed x86-64 widths; any C layout is in the declarations. `image`
 /// installs the table for the thread that builds the image.
 ///
-/// Per thread, not carried with `types`: `Types` is a bare slice, the parameter
+/// Per thread, not carried with `types`: `Types` is a view, the parameter
 /// of `F.layout`, passed through some 170 signatures; a field of the plan
 /// would reach only the calls that hold it. A memo here serves every caller
-/// and can't give a wrong answer: it answers only for the very slice it was
-/// made for (pointer and length), which is immutable and outlives the image,
+/// and can't give a wrong answer: it answers only for the very view it was
+/// made for (both slices and the private overrides), which is immutable and outlives the image,
 /// so no other slice can take its address meanwhile; and `image` puts back
 /// the previous table on every exit, errors included. Another thread, or a
 /// call outside `image`, computes directly: slower, never different.
 pub const Layouts = struct {
     types: Types,
     error_traces: bool = false,
-    /// By named index: null until computed, then the layout or its absence.
-    known: []??Layout,
+    /// Mark computed entries without clearing every layout and lane set.
+    ready: std.DynamicBitSetUnmanaged,
+    known: []?Layout,
     /// By named index, twice (its object, its copy view): a record's copy lanes.
-    record_lanes: []?RecordLanes,
+    record_lanes: []RecordLanes,
     /// Direct-mapped and bounded; a collision only causes recomputation.
     recent: [128]Recent = @splat(.{}),
 
@@ -176,16 +177,17 @@ pub const Layouts = struct {
     pub threadlocal var active: ?*Layouts = null;
 
     pub fn init(a: std.mem.Allocator, types: Types) !Layouts {
-        const known = try a.alloc(??Layout, types.len);
-        @memset(known, null);
-        const record_lanes = try a.alloc(?RecordLanes, 2 * types.len);
-        @memset(record_lanes, null);
-        return .{ .types = types, .known = known, .record_lanes = record_lanes };
+        return .{
+            .types = types,
+            .ready = try .initEmpty(a, 3 * types.len),
+            .known = try a.alloc(?Layout, types.len),
+            .record_lanes = try a.alloc(RecordLanes, 2 * types.len),
+        };
     }
 
     fn forTypes(types: Types) ?*Layouts {
         const memo = active orelse return null;
-        return if (memo.types.ptr == types.ptr and memo.types.len == types.len) memo else null;
+        return if (memo.types.local.ptr == types.local.ptr and memo.types.frozen.ptr == types.frozen.ptr and memo.types.changed == types.changed and memo.types.len == types.len) memo else null;
     }
 
     fn recentEntry(memo: *Layouts, ty: F.ValueTypeId) *Recent {
@@ -201,9 +203,10 @@ pub const Layouts = struct {
 
     fn named(types: Types, i: usize) ?Layout {
         const memo = forTypes(types) orelse return namedLayout(types, i);
-        if (memo.known[i]) |known| return known;
+        if (memo.ready.isSet(i)) return memo.known[i];
         const l = namedLayout(types, i);
         memo.known[i] = l;
+        memo.ready.set(i);
         return l;
     }
 };
@@ -704,10 +707,13 @@ const RecordLanes = struct {
         // Its members are views exactly when it is a copy view (`Member.stored`),
         // whatever mode names that layout.
         const key = 2 * ty.source.namedIndex().? + @intFromBool(F.layout(types, ty) == .copy_view);
-        if (memo) |m| if (m.record_lanes[key]) |known| return known;
+        if (memo) |m| if (m.ready.isSet(types.len + key)) return m.record_lanes[key];
         var l: RecordLanes = .{};
         l.fields(types, decl.fields, ty, 0);
-        if (memo) |m| m.record_lanes[key] = l;
+        if (memo) |m| {
+            m.record_lanes[key] = l;
+            m.ready.set(types.len + key);
+        }
         return l;
     }
 
@@ -1990,7 +1996,7 @@ pub const KeyOp = union(enum) {
             .bytes => byteEqual(g, left, right.?),
             .hash_builtin => |h| blk: {
                 const arg = if (h.lane == .ptr) s: {
-                    const l = layout(&.{}, .{ .source = .string }).?;
+                    const l = layout(.{}, .{ .source = .string }).?;
                     const home = try reserve(g, l);
                     try copyBytes(g, home, left, l.bytes());
                     break :s home;
@@ -2362,7 +2368,7 @@ fn byteEqual(g: *G.Graph, left: G.Value, right: G.Value) E!G.Value {
 }
 
 test "installs refuses a value of another type with the same extent" {
-    const types: Types = &.{};
+    const types: Types = .{};
     const bytes: F.ValueTypeId = .{ .source = .u8x16 };
     const signed: F.ValueTypeId = .{ .source = .i8x16 };
     try std.testing.expectEqual(layout(types, bytes), layout(types, signed));
@@ -2375,10 +2381,10 @@ test "small result stores cover the words a copy reads" {
     const Source = @import("../checked.zig").Type;
     const fault: Source = .ofNamed(0);
     const mixed: Source = .ofNamed(1);
-    const types: Types = &.{
+    const types: Types = .init(&.{
         .{ .name = "Fault", .fields = @constCast(&[_]Field{.{ .name = "code", .type = .u32 }}), .variants = null },
         .{ .name = "Mixed", .fields = @constCast(&[_]Field{ .{ .name = "id", .type = .u16 }, .{ .name = "a", .type = .u8 }, .{ .name = "b", .type = .u8 } }), .variants = null },
-    };
+    });
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .ptr, .ptr, .bool_ }, .result = null });
@@ -2403,7 +2409,7 @@ test "small result stores cover the words a copy reads" {
 }
 
 test "typed copies of nested scalar optionals use payload and tag lanes" {
-    const types: Types = &.{};
+    const types: Types = .{};
     const ty: F.ValueTypeId = .{ .source = @import("../checked.zig").Type.f32.optional().optional() };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

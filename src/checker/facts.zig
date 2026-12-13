@@ -1980,7 +1980,7 @@ test "a String literal has a non-owning descriptor" {
     const literal: C.Expr = .{ .type = .string, .kind = .{ .string = "static" } };
     var b: Builder = .{ .c = undefined, .signature = undefined, .anons = &.{}, .arena = undefined, .scratch = undefined };
     const t: V.ValueTypeId = .{ .source = literal.type, .mode = b.implicitMode(literal, false) };
-    try std.testing.expectEqual(.non_owning, V.layout(&.{}, t).string);
+    try std.testing.expectEqual(.non_owning, V.layout(.{}, t).string);
 }
 
 test "an export function pointer's mutable scalar uses a place address" {
@@ -2066,7 +2066,7 @@ test "a comparison drops converted bytes before either arm" {
     );
     src.in_std = true;
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.allFunctions()) |f| {
+    const body = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "compare")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     const condition = for (body.template.occurrences, 0..) |row, idx| {
@@ -2126,7 +2126,7 @@ test "reading a field of an owned temporary drops the temporary" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.allFunctions()) |f| {
+    const body = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "read")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     // root, return statement, field, its object.
@@ -2161,7 +2161,7 @@ test "a failed call drops its borrowed last operand" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    for (m.allFunctions()) |f| if (std.mem.eql(u8, f.name, "attempt")) {
+    for (m.localFunctions()) |f| if (std.mem.eql(u8, f.name, "attempt")) {
         const body = f.body.facts.?.*;
         const call_site: F.OccId = @fromBackingInt(4);
         const operand = body.boundaryAt(call_site, 0).?.input;
@@ -2270,7 +2270,7 @@ test "item transfer from a list releases its backing after the call" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    for (m.allFunctions()) |f| if (std.mem.eql(u8, f.name, "transfer")) {
+    for (m.localFunctions()) |f| if (std.mem.eql(u8, f.name, "transfer")) {
         const body = f.body.facts.?.*;
         const call_site: F.OccId = @fromBackingInt(3);
         const operand = body.boundaryAt(call_site, 0).?.input;
@@ -2306,7 +2306,7 @@ test "a queued List still owns its elements if the worker never starts" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.allFunctions()) |f| {
+    const body = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "queue")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     const record = body.template.task_records[0];
@@ -2377,7 +2377,7 @@ test "a whole install resets every moved part" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.allFunctions()) |f| {
+    const body = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "run")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     const pair: F.BindingId = @fromBackingInt(4);
@@ -2433,7 +2433,7 @@ test "plain slice snapshots have backing before a later operand can fail" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    for (m.allFunctions()) |function| if (std.mem.eql(u8, function.name, "attempt")) {
+    for (m.localFunctions()) |function| if (std.mem.eql(u8, function.name, "attempt")) {
         const body = function.body.facts.?.*;
         const call = for (body.template.boundaries) |edge| {
             if (edge.items != null) break edge.site;
@@ -2513,7 +2513,7 @@ test "a mixed binding selects a place without changing its owner layout" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const function = for (m.allFunctions()) |f| {
+    const function = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "choose")) break f;
     } else return error.TestExpectedEqual;
     const body = function.body.facts.?.*;
@@ -2619,7 +2619,7 @@ test "two incoming views select their own backing without an owner home" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const function = for (m.allFunctions()) |f| {
+    const function = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "choose")) break f;
     } else return error.TestExpectedEqual;
     const body = function.body.facts.?.*;
@@ -2699,7 +2699,7 @@ test "iterator call owns the header temporary, not the pass or enclosing exit" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const body = for (m.allFunctions()) |f| {
+    const body = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "first")) break f.body.facts.?.*;
     } else return error.TestExpectedEqual;
     const pass = body.template.iterator_passes[0];
@@ -2771,7 +2771,7 @@ test "match exits unwind the subject and the right loop-local homes" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const function = for (m.allFunctions()) |f| {
+    const function = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "examine")) break f;
     } else return error.TestExpectedEqual;
     const body = function.body.facts.?.*;
@@ -2871,7 +2871,7 @@ test "a selection reads without making a second owner" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const function = for (m.allFunctions()) |f| {
+    const function = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "select")) break f;
     } else return error.TestExpectedEqual;
     const body = function.body.facts.?.*;
@@ -2933,7 +2933,7 @@ test "an item projection names the checked binding and is stored on its result" 
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const f = for (m.allFunctions()) |f| {
+    const f = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "read")) break f;
     } else return error.TestUnexpectedResult;
     const packet = f.body.facts.?.*;
@@ -3060,7 +3060,7 @@ test "a writable binding past `try` reads the optional its place holds" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const f = for (m.allFunctions()) |f| {
+    const f = for (m.localFunctions()) |f| {
         if (std.mem.endsWith(u8, f.name, "clear")) break f;
     } else return error.TestExpectedEqual;
     const body = f.body.facts.?.*;
@@ -3086,7 +3086,7 @@ test "a whole `mut` borrow of a cell holding a String literal makes the cell owe
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const f = for (m.allFunctions()) |f| {
+    const f = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "replaced")) break f;
     } else return error.TestExpectedEqual;
     const body = f.body.facts.?.*;
@@ -3120,7 +3120,7 @@ test "a field of a raw read is read where the pointer points" {
         \\
     );
     const m = try checkFactSource(a, &src, &diags);
-    const f = for (m.allFunctions()) |f| {
+    const f = for (m.localFunctions()) |f| {
         if (std.mem.eql(u8, f.name, "tag_of")) break f;
     } else return error.TestExpectedEqual;
     const body = f.body.facts.?.*;

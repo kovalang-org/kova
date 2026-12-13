@@ -11,6 +11,7 @@
 //! (`heldEnd`); each fix holds it. `let _ =` of any other value whose drop runs a `cleanup`
 //! drops it at once, Rust's `let _ = lock()` (`discardedCleanup`).
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const diag = @import("../diag.zig");
@@ -490,7 +491,7 @@ const memory_only = [_][]const u8{ "List", "std::HandleMap", "std::Mutex", "std:
 
 /// `items`: a container of `memory_only` is judged by its items, not by its own `cleanup`,
 /// and a `T!E` by nothing.
-fn runsCleanup(types: []const TypeInfo, t: Type, seen: *std.DynamicBitSetUnmanaged, items: bool) bool {
+fn runsCleanup(types: Infos, t: Type, seen: *std.DynamicBitSetUnmanaged, items: bool) bool {
     const b = t.base();
     if (b.isUnion()) return !items and (runsCleanup(types, b.unionValue(), seen, items) or runsCleanup(types, b.unionError(), seen, items));
     const i = b.namedIndex() orelse return false;

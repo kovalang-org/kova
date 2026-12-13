@@ -12,6 +12,7 @@
 //!
 //! Not built: a struct `c.h` declares without its fields, known only behind a pointer.
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const ast = @import("../ast.zig");
@@ -73,7 +74,7 @@ fn pointerShown(arena: std.mem.Allocator, t: *const c_header.Table, spelling: []
 
 /// Why C struct `t` isn't built yet, before "not built yet"; null for any other type, and
 /// for one that is.
-pub fn unbuilt(types: []const TypeInfo, t: Type) ?[]const u8 {
+pub fn unbuilt(types: Infos, t: Type) ?[]const u8 {
     const i = t.namedIndex() orelse return null;
     const r = infoAt(types, i).c_record orelse return null;
     return r.unbuilt;
@@ -386,7 +387,7 @@ pub fn field(c: *Checker, s: u32, r: *const C.CRecord, object: *const ast.Expr, 
 
 /// The member `name` of C struct `s`, or of a member with no name in it, that no body
 /// reaches.
-fn heldMember(types: []const TypeInfo, s: u32, name: []const u8) ?C.CRecord.Member {
+fn heldMember(types: Infos, s: u32, name: []const u8) ?C.CRecord.Member {
     const r = infoAt(types, s).c_record orelse return null;
     for (r.members) |m| {
         if (m.field == null and std.mem.eql(u8, m.name, name)) return m;

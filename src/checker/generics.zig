@@ -11,6 +11,7 @@
 //! A type's own functions, its `==`, drop and clone, are compiled only when a compiled body
 //! holds a value of it, or of a type that holds it (`C.TypeDecl.used`).
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const arena_backing = @import("../arena_backing.zig");
@@ -71,6 +72,8 @@ const EndlessGraph = struct {
     edges: std.ArrayList(EndlessEdge) = .empty,
 
     fn add(g: *EndlessGraph, caller: u32, use: GenericUse) !void {
+        // A closed library has no edge back to a package declaration.
+        if (use.callee < g.table.written.start) return;
         const sig = g.table.sigAt(use.callee).*;
         if (sig.kind != .declared or use.args.len != sig.type_params.len) return;
         const types = g.table.types();
@@ -178,16 +181,17 @@ const EndlessGraph = struct {
 /// constraint names the type argument's function, unknown here: the endless instances it
 /// would make are found as `instantiate` makes them (see `Types.max_size`). One in a
 /// function no test reaches is marked `unreached`, as an error in its body is.
-pub fn endlessCalls(arena: Allocator, table: *const Table, functions: []const C.Function, uses: []const []const GenericUse, diags: *diag.List) !void {
+pub fn endlessCalls(arena: Allocator, table: *const Table, functions: *const C.Functions, uses: []const []const GenericUse, diags: *diag.List) !void {
     var scratch: std.heap.ArenaAllocator = .init(arena_backing.allocator);
     defer scratch.deinit();
     const work = scratch.allocator();
     const first = try work.alloc(u32, table.sigCount() + 1);
-    first[0] = 0;
-    for (table.allSigs(), 0..) |sig, i| first[i + 1] = first[i] + @as(u32, @intCast(sig.type_params.len));
+    const start = table.written.start;
+    first[start] = 0;
+    for (table.localSigs(), start..) |sig, i| first[i + 1] = first[i] + @as(u32, @intCast(sig.type_params.len));
     const nodes = first[table.sigCount()];
     var g: EndlessGraph = .{ .arena = work, .table = table, .first = first };
-    for (table.allSigs(), uses, 0..) |sig, calls, i| {
+    for (table.localSigs(), uses, start..) |sig, calls, i| {
         if (sig.kind != .declared or sig.type_params.len == 0) continue;
         for (calls) |use| try g.add(@intCast(i), use);
     }
@@ -202,7 +206,7 @@ pub fn endlessCalls(arena: Allocator, table: *const Table, functions: []const C.
     if (!any) return;
     // Removing discarded resolutions can only split a component, not join two.
     g.edges.clearRetainingCapacity();
-    for (table.allSigs(), C.functionRows(functions)[0..table.sigCount()], 0..) |sig, f, i| {
+    for (table.localSigs(), C.functionRows(functions), start..) |sig, f, i| {
         if (sig.kind != .declared) continue;
         for (possible.comp[first[i]..first[i + 1]]) |root| if (suspect[root]) {
             const walk: checked_walk.Walk(EndlessGraph.Confirm, false) = .{ .hooks = .{ .graph = &g, .caller = @intCast(i) } };
@@ -276,7 +280,7 @@ pub fn endlessCalls(arena: Allocator, table: *const Table, functions: []const C.
 }
 
 /// Whether `t` holds the type parameter `p`, or is it.
-fn holdsParam(types: []const TypeInfo, t: Type, p: Type) bool {
+fn holdsParam(types: Infos, t: Type, p: Type) bool {
     if (t == .err) return false;
     const b = t.base();
     if (b.isUnion()) return holdsParam(types, b.unionValue(), p) or holdsParam(types, b.unionError(), p);
@@ -290,7 +294,7 @@ fn holdsParam(types: []const TypeInfo, t: Type, p: Type) bool {
 }
 
 /// Whether `t` is `h`, or holds it in place: as an optional's item or a type argument.
-fn holds(types: []const TypeInfo, t: Type, h: Type) bool {
+fn holds(types: Infos, t: Type, h: Type) bool {
     if (t == .err) return false;
     if (t == h) return true;
     if (t.isOptional()) return holds(types, t.item(), h);
@@ -310,11 +314,11 @@ fn holds(types: []const TypeInfo, t: Type, h: Type) bool {
 /// `std` it reaches. The bodies of the rest go last, for the errors of the instances they
 /// call. With `every`, also make the operations only those bodies need, such as derived
 /// `==`. Check them for errors without adding them to the set passed to lowering.
-pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayList(C.Function), tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const @import("std_demand.zig").Roots) !struct { tables: []const C.Table, fns: []const TypeFns, used: std.AutoHashMapUnmanaged(u32, void), thunks: []const C.Thunk, hashes: bool } {
+pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Functions, tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const @import("std_demand.zig").Roots) !struct { tables: []const C.Table, fns: []const TypeFns, used: std.AutoHashMapUnmanaged(u32, void), thunks: []const C.Thunk, hashes: bool } {
     const Mono = struct {
         arena: Allocator,
         table: *const Table,
-        functions: *std.ArrayList(C.Function),
+        rows: *C.Functions,
         /// Each instance made: the generic function, its type arguments, and its index.
         made: std.ArrayList(Made) = .empty,
         /// Each of `made`, by position there, by the generic function and type arguments
@@ -338,10 +342,10 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         checking: bool = false,
         unreached_used: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
         unreached_formats: std.ArrayList(Type) = .empty,
-        /// Whether the body of each declared function has been visited. `sources` preserves the
-        /// original bodies when the emission path replaces them.
+        /// Only a body visited as unreached can be visited a second time.
+        /// Preserve its source if emission replaces it on that first visit.
         visited: []bool,
-        sources: ?[]C.Body,
+        sources: std.AutoHashMapUnmanaged(u32, C.Body) = .empty,
         emit: bool,
         /// The declared functions found reached whose bodies are still to visit.
         later: std.ArrayList(u32) = .empty,
@@ -423,7 +427,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// not reached, which recorded nothing its C needs, and what it calls is reached in
         /// turn.
         fn reach(m: *@This(), i: u32) !void {
-            const f = C.functionRow(m.functions.items, i);
+            const f = try m.rows.edit(m.arena, i);
             if (f.reached or f.generic) return;
             f.reached = true;
             if (f.pack_flags != null) return;
@@ -433,7 +437,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         }
 
         fn visitDeclared(m: *@This(), i: u32) !void {
-            const f = C.functionRow(m.functions.items, i);
+            const f = C.functionRow(m.rows, i);
             if (f.generic or m.visited[i]) return;
             if (m.unchecked.pending(i) and (!f.reached or (f.in_std and m.unchecked.errors_only))) return;
             try m.visitBody(i, f.reached);
@@ -445,11 +449,10 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             if (m.unchecked.pending(i)) {
                 const blame = m.table.list.blame;
                 m.table.list.blame = null;
-                _ = try m.unchecked.check(m.functions.items, i);
+                _ = try m.unchecked.check(m.rows, i);
                 m.table.list.blame = blame;
-                if (m.sources) |sources| sources[i] = C.functionRow(m.functions.items, i).body;
             }
-            const f = C.functionRow(m.functions.items, i);
+            const f = C.functionRow(m.rows, i);
             if (f.generic) return; // The mark walk reads implicit operations as templates.
             if (f.pack_flags != null) {
                 m.visited[i] = true;
@@ -464,12 +467,15 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             m.caller_index = i;
             m.marks.active = m.validate_marks;
             const errors = m.table.list.diags.items.items.len;
-            const source = if (m.sources) |sources| sources[i] else C.functionRow(m.functions.items, i).body;
+            const source = m.sources.get(i) orelse C.functionRow(m.rows, i).body;
             // The checker can still mark the non-generic hash helpers reached after this pass.
             const body = try m.declaredBody(.{ .ordinal = @intCast(i) }, source);
             m.recording = true;
-            if (body == .copied) C.functionRow(m.functions.items, i).body = body.copied;
-            try m.needs(C.functionRow(m.functions.items, i).*, body.formats());
+            if (body == .copied) {
+                if (!reached) try m.sources.put(m.arena, i, source);
+                (try m.rows.edit(m.arena, i)).body = body.copied;
+            }
+            try m.needs(C.functionRow(m.rows, i).*, body.formats());
             try m.recordErrors(errors, false);
             try m.marks.finish(i);
             try m.drain();
@@ -597,23 +603,23 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 // Made for a body no test reaches, and now reached: it is compiled, and so is
                 // each instance it calls, so its body is visited again, its errors shown at
                 // this call.
-                if (m.reached and !C.functionRow(m.functions.items, x.index).reached) x.root = root;
+                if (m.reached and !C.functionRow(m.rows, x.index).reached) x.root = root;
                 if (m.reached) try m.reach(x.index);
                 return x.index;
             }
             const sig = m.table.sigAt(c.func).*;
             const types = m.table.list;
-            const template = C.functionRow(m.functions.items, c.func);
+            const template = C.functionRow(m.rows, c.func);
             const identity = if (m.emit) try @import("body_identity.zig").instance(m.arena, types.typeSlice(), template.identity, args) else null;
             const record = if (m.unchecked.pack) |lib| if (sig.src.in_std and sig.operator == null) lib.function(identity) else null else null;
             if (record == null) {
                 // Its body is checked as any is, blamed on no instance.
                 const blame = types.blame;
                 types.blame = null;
-                _ = try m.unchecked.check(m.functions.items, c.func);
+                _ = try m.unchecked.check(m.rows, c.func);
                 types.blame = blame;
             }
-            var f = template.*;
+            var f = C.functionRow(m.rows, c.func).*;
             f.identity = identity;
             f.generic = false;
             f.reached = m.reached;
@@ -630,12 +636,12 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                     if (via != null) parent = types.typeAt(k).made_by;
                 }
             }
-            const index: u32 = @intCast(m.functions.items.len);
+            const index: u32 = @intCast(m.rows.count());
             if (record) |r| try m.unchecked.link(&f, r, c.func, args);
             if (@import("../result_hashes.zig").active) |dump| {
                 if (record != null) try dump.keys.?.linkedInstance(c.func) else try dump.keys.?.instance(c.func, args);
             }
-            try m.functions.append(m.arena, f);
+            try m.rows.local.append(m.arena, f);
             const at: u32 = @intCast(m.made.items.len);
             try m.by_args.put(m.arena, .{ .generic = c.func, .args = args }, at);
             try m.by_index.put(m.arena, index, at);
@@ -658,9 +664,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             // Every call written has its `loc`; one the compiler makes hands out no place.
             const inner = c.location() orelse return;
             const at = if (instance.root) |r| r.loc else inner;
-            const src = for (m.table.units) |u| {
-                if (std.mem.eql(u8, u.src.name, at.file)) break u.src;
-            } else return;
+            const src = m.table.source(at.file) orelse return;
             const d = types.diags;
             const hands = try typeNameIn(m.arena, types.typeSlice(), called.ret.?, src);
             const in = try m.instanceName(instance.func, instance.args, src);
@@ -775,8 +779,8 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
 
         /// The source of the build `l` is in, and its byte there.
         fn unitAt(m: *const @This(), l: C.Loc) ?struct { src: *const diag.Source, at: u32 } {
-            for (m.table.units) |u| if (std.mem.eql(u8, u.src.name, l.file)) return .{ .src = u.src, .at = u.src.line_starts[l.line - 1] + l.col - 1 };
-            return null;
+            const src = m.table.source(l.file) orelse return null;
+            return .{ .src = src, .at = src.line_starts[l.line - 1] + l.col - 1 };
         }
 
         /// The name of the instance of function `func` for `args`, as `reader` writes it:
@@ -805,7 +809,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             const sig = m.table.sigAt(x.func).*;
             if (m.instance) |instance| try m.checkCallbackValue(instance, sig, ft);
             if (!m.emit) return f;
-            const locals = C.functionRow(m.functions.items, f).body.locals;
+            const locals = C.functionRow(m.rows, f).body.locals;
             const thunk = for (ft.modes, 0..) |mode, k| {
                 if ((mode == .own) != locals[k].own and mode != .mut) break true;
             } else false;
@@ -830,11 +834,9 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 const enclosing = m.table.sigAt(instance.func).*;
                 var src = enclosing.src;
                 var at = enclosing.name_start;
-                if (instance.root) |r| for (m.table.units) |u| {
-                    if (!std.mem.eql(u8, u.src.name, r.loc.file)) continue;
-                    src = u.src;
-                    at = src.line_starts[r.loc.line - 1] + r.loc.col - 1;
-                    break;
+                if (instance.root) |r| if (m.unitAt(r.loc)) |site| {
+                    src = site.src;
+                    at = site.at;
                 };
                 const d = types.diags;
                 const in = try m.instanceName(instance.func, instance.args, src);
@@ -973,7 +975,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 defer if (observation) |watcher| watcher.end();
                 const made = m.by_index.get(index).?;
                 const x = m.made.items[made];
-                const f = C.functionRow(m.functions.items, index).*;
+                const f = C.functionRow(m.rows, index).*;
                 const sig = m.table.sigAt(x.func).*;
                 m.from = sig.type_params;
                 m.to = x.args;
@@ -989,9 +991,9 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 const uses = defaults.usesOf(m.table, x.func);
                 const errors = m.table.list.diags.items.items.len;
                 try defaults.resolveUses(m.table, uses, m.from, m.to, &bindings);
-                const body = try m.walkBody(C.functionRow(m.functions.items, x.func).body, m.emit and f.reached, &bindings);
-                if (body == .copied) C.functionRow(m.functions.items, index).body = body.copied;
-                try m.needs(C.functionRow(m.functions.items, index).*, body.formats());
+                const body = try m.walkBody(C.functionRow(m.rows, x.func).body, m.emit and f.reached, &bindings);
+                if (body == .copied) (try m.rows.edit(m.arena, index)).body = body.copied;
+                try m.needs(C.functionRow(m.rows, index).*, body.formats());
                 try m.recordErrors(errors, m.unchecked.erred[x.func]);
                 try m.marks.finish(index);
             }
@@ -1046,22 +1048,23 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             return .{ .validated = try validator.body(b) };
         }
     };
-    const count = functions.items.len;
-    const sources = if (emit) try arena.alloc(C.Body, count) else null;
-    if (sources) |bodies| for (C.functionRows(functions.items), bodies) |f, *b| {
-        b.* = f.body;
-    };
+    const count = functions.count();
     // Packed std's marks were checked when it was built. The driver keeps
     // packages with marks on the full conservative reach path.
-    const validate_marks = unchecked.pack == null and for (table.allSigs()) |sig| {
+    const validate_marks = unchecked.pack == null and for (table.localSigs()) |sig| {
         if (sig.c_call_mark != null) break true;
     } else for (tests) |t| {
         if (t.c_call_mark != null) break true;
     } else false;
-    var m: Mono = .{ .arena = arena, .table = table, .functions = functions, .every = every, .emit = emit, .visited = try arena.alloc(bool, count), .sources = sources, .unchecked = unchecked, .marks = .{ .arena = arena }, .validate_marks = validate_marks };
+    var m: Mono = .{ .arena = arena, .table = table, .rows = functions, .every = every, .emit = emit, .visited = try arena.alloc(bool, count), .unchecked = unchecked, .marks = .{ .arena = arena }, .validate_marks = validate_marks };
     @memset(m.visited, false);
     // The functions the calls of the tests and `main` reach (see `check`), then the tests.
-    for (0..count) |i| if (C.functionRow(functions.items, i).reached) try m.visitDeclared(@intCast(i));
+    // Visit in ID order, including only materialized library rows. Visits
+    // can grow the overlay, so snapshot its keys, not its storage.
+    const demanded = try arena.dupe(u32, functions.changed.keys());
+    std.mem.sort(u32, demanded, {}, std.sort.asc(u32));
+    for (demanded) |i| if (C.functionRow(functions, i).reached) try m.visitDeclared(i);
+    for (table.written.start..count) |i| if (C.functionRow(functions, i).reached) try m.visitDeclared(@intCast(i));
     m.reached = true;
     m.caller = null;
     m.caller_index = null;
@@ -1104,6 +1107,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
     // do the same, so the three are made in turn until none adds any.
     // Save the reached set before `checking` adds diagnostic-only work.
     var live: struct { tables: usize = 0, fns: usize = 0, used: std.AutoHashMapUnmanaged(u32, void) = .empty } = .{};
+    var need_hashes = table.prefix != null;
     while (true) {
         while (m.later.pop()) |i| try m.visitDeclared(i);
         m.reached = !m.checking;
@@ -1197,11 +1201,18 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             }
             if (!made) break;
         }
+        // Source checks also validate unused library hashes for errors.
+        // A checked library needs them only after a concrete use of hashing.
+        if (need_hashes and m.hashes) {
+            need_hashes = false;
+            if (table.hashing) |h| for ([_]u32{ h.int, h.string, h.mix }) |i| try m.reach(i);
+        }
         if (m.later.items.len > 0 or n < m.formats.items.len) continue;
         if (!rest) {
             // The bodies no test reaches, for the errors of the instances they call.
             rest = true;
-            for (0..count) |i| try m.visitDeclared(@intCast(i));
+            for (demanded) |i| try m.visitDeclared(i);
+            for (table.written.start..count) |i| try m.visitDeclared(@intCast(i));
             continue;
         }
         if (m.checking or !m.every) break;
@@ -1446,7 +1457,7 @@ pub fn attachTo(arena: Allocator, diags: *diag.List, resolver: *Resolver, type_b
     } else if (f.on_value) {
         // A plain function would take the missing type too.
         var near: Nearest = .{ .name = o.text };
-        for (resolver.types.allTypes(), 0..) |s, k| if (s.isDecl(@intCast(k)) and !s.src.in_std) near.add(spelledIn(src, s.src, s.name), spelledIn(src, s.src, s.name));
+        for (resolver.types.allTypes().local, resolver.types.frozen.len..) |s, k| if (s.isDecl(@intCast(k)) and !s.src.in_std) near.add(spelledIn(src, s.src, s.name), spelledIn(src, s.src, s.name));
         const fix = try near.fix(diags.arena) orelse try diags.print("declare `struct {s} {{ … }}` in the module", .{o.text});
         try report(diags, src, o.start, "unknown-type", try diags.print("there is no struct `{s}` in this module to declare `{s}` on", .{ o.text, f.name.text }), fix);
     } else {
@@ -1792,7 +1803,7 @@ const CallWalk = struct {
 /// Reports each struct or enum that holds itself by value, directly or through other
 /// types: it would have no end. Each cycle is reported once, at the first field on it,
 /// and the type of its last field becomes `.err`.
-pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo, first_type: u32) !void {
+pub fn checkCycles(arena: Allocator, diags: *diag.List, types: Infos, first_type: u32) !void {
     const state = try arena.alloc(enum { new, open, done }, types.len);
     @memset(state[0..first_type], .done);
     @memset(state[first_type..], .new);
@@ -1802,13 +1813,13 @@ pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo,
         variant: ?u32,
         field: u32,
 
-        pub fn of(e: @This(), list: []const TypeInfo) *TypeInfo.Field {
+        pub fn of(e: @This(), list: Infos) *TypeInfo.Field {
             const t = infoAt(list, e.s).*;
             return if (e.variant) |v| &t.variants.?[v].fields[e.field] else &t.fields[e.field];
         }
 
         /// As a message in the file `reader` writes it: `Line.from`, or `Expr.Neg.arg`.
-        pub fn owner(e: @This(), a: Allocator, list: []const TypeInfo, reader: *const diag.Source) ![]const u8 {
+        pub fn owner(e: @This(), a: Allocator, list: Infos, reader: *const diag.Source) ![]const u8 {
             const t = infoAt(list, e.s).*;
             return namedIn(a, list, if (e.variant) |v| t.variantRecord(v) else t.record(), reader);
         }
@@ -1817,7 +1828,7 @@ pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo,
     const Walk = struct {
         arena: Allocator,
         diags: *diag.List,
-        types: []const TypeInfo,
+        types: Infos,
         state: @TypeOf(state),
         path: *std.ArrayList(Edge),
 

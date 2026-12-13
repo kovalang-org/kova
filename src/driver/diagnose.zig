@@ -529,8 +529,8 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     const probe = @import("cache_options").std_prefix_image and env.contains("KOVA_INTERNAL_STD_PREFIX_IMAGE_PROBE") and
         internals.len == 0 and found.target.eql(@import("../host/target.zig").target) and std.meta.eql(std_texts.*, carried_texts);
     if (can_pack or probe) {
-        const std_units = if (checking.std_prefix) |lib| lib.table.units else input[units.len..];
-        if (try @import("../std_pack.zig").headerHashes(std_units)) |hashes| {
+        const headers = if (checking.std_prefix) |lib| lib.table.leaves.?.headers else try @import("../std_pack.zig").headerHashes(input[units.len..]);
+        if (headers) |hashes| {
             if (can_pack and found.pack.?.matchesHeaders(&hashes)) checking.pack = found.pack;
             if (probe) if (@import("../std_prefix_image.zig").Installed.open(arena, io, &hashes)) |image| {
                 defer image.close();

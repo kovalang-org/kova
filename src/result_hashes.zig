@@ -89,7 +89,7 @@ pub const State = struct {
                     break :b &keys.tests[j];
                 } else b: {
                     defer i += 1;
-                    break :b keys.body(table.written.idAt(i));
+                    break :b keys.body(table.written.start + i);
                 };
                 const l = try label(s.a, unit.src, span.name);
                 body.label = l;
@@ -173,7 +173,7 @@ fn eagerSet(k: *const fp.Keys, roots: []const u32) !std.DynamicBitSetUnmanaged {
     while (pending.pop()) |v| {
         if (set.isSet(v)) continue;
         set.set(v);
-        try pending.appendSlice(scratch, g.edges[v]);
+        try pending.appendSlice(scratch, g.deps(v));
     }
     set.setUnion(k.common);
     return set;
@@ -286,7 +286,7 @@ pub const Scope = struct {
                 break :blk true;
             },
             .decl => blk: {
-                if (!w.contains(k.types[i].roots)) return false;
+                if (!w.contains(k.types[i - (if (g.lib) |l| l.types else 0)].roots)) return false;
                 w.remember(.decl, i);
                 break :blk true;
             },

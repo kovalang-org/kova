@@ -286,10 +286,10 @@ test "an incoming array's receipt splices only onto a slot whose stored layout i
     var r: Resolver = .{ .variant = (try store.keep(&(try index(&leaf, &.{shape})))).? };
     const Field = @import("../../checked.zig").TypeDecl.Field;
     const items = @constCast(&[_]Field{.{ .name = "items", .type = .u8 }});
-    const types: Values.Types = &.{
+    const types: Values.Types = .init(&.{
         .{ .name = "four_bytes", .fields = items, .variants = null, .array = 4 },
         .{ .name = "five_bytes", .fields = items, .variants = null, .array = 5 },
-    };
+    });
     // `[4]u8`, `[5]u8`, and four bytes with no stored layout.
     for ([_]?u32{ 0, 1, null }) |named| {
         var caller = try G.Graph.init(a, .{ .params = &.{G.word}, .result = G.status });

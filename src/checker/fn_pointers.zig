@@ -16,6 +16,7 @@
 //! with an `own` parameter, a handle result, `...` or another calling convention can
 //! be stored and passed but not called.
 
+const Infos = @import("tables.zig").Infos;
 const allInfos = @import("tables.zig").allInfos;
 const infoAt = @import("tables.zig").infoAt;
 const DataModel = @import("../target.zig").Target.DataModel;
@@ -209,7 +210,7 @@ fn signature(ts: *Types, params: []const C.ExportFn.Param, kinds: []const C.Expo
 
 /// The export ABI types a callback parameter only when it is itself an `export fn`
 /// type. The generated header restates record tags and other pointees.
-fn primitiveExportAbi(types: []const TypeInfo, ct: CType, t: Type) bool {
+fn primitiveExportAbi(types: Infos, ct: CType, t: Type) bool {
     if (ct == .pointer and ct.pointer.to.* == .function) {
         return ours(types, t) != null and ct.pointer.to.function.primitive_abi;
     }
@@ -338,7 +339,7 @@ fn sameInt(a: CType.Int, b: CType.Int, top: bool, adapt: bool) bool {
 
 /// The `export fn` type `t`, `*` or `?*` to one; null for any other type, one of C's
 /// included.
-pub fn ours(types: []const TypeInfo, t: Type) ?*const C.ExportFn {
+pub fn ours(types: Infos, t: Type) ?*const C.ExportFn {
     const p = if (t.isOptional() and t.depth() == 1) t.item() else t;
     const i = p.namedIndex() orelse return null;
     if (!infoAt(types, i).pointer or infoAt(types, i).generic == i) return null;
@@ -349,13 +350,13 @@ pub fn ours(types: []const TypeInfo, t: Type) ?*const C.ExportFn {
 
 /// Two different Kova callback signatures, ignoring whether the pointer itself may be null.
 /// Each `written` signature is interned with its parameter types and modes and return type.
-pub fn distinctExports(types: []const TypeInfo, a: Type, b: Type) bool {
+pub fn distinctExports(types: Infos, a: Type, b: Type) bool {
     return a.base() != b.base() and ours(types, a) != null and ours(types, b) != null;
 }
 
 /// The `export fn` type whose C signature is `ft`, of ours; null for one of C's.
-pub fn oursOf(types: []const TypeInfo, ft: *const FnType) ?*const C.ExportFn {
-    for (allInfos(types)) |info| if (info.c_record) |r| if (r.function == ft) return r.export_fn;
+pub fn oursOf(types: Infos, ft: *const FnType) ?*const C.ExportFn {
+    for (allInfos(types)) |rows| for (rows) |info| if (info.c_record) |r| if (r.function == ft) return r.export_fn;
     return null;
 }
 

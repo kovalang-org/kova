@@ -1,6 +1,7 @@
 //! Type-name habits: other languages' type and module names, and the types near an unknown one
 //! for fixes.
 
+const Infos = @import("../tables.zig").Infos;
 const allInfos = @import("../tables.zig").allInfos;
 const infoAt = @import("../tables.zig").infoAt;
 const std = @import("std");
@@ -104,12 +105,12 @@ pub fn findType(site: TypeSite, name: []const u8) ?TypeFix {
 }
 
 /// The advice-only version for an unknown `std` name used in an expression.
-pub fn stdTypeFix(arena: Allocator, name: []const u8, types: []const TypeInfo) !?[]const u8 {
+pub fn stdTypeFix(arena: Allocator, name: []const u8, types: Infos) !?[]const u8 {
     if (findType(.std_root, name)) |fix| return try fix.words(arena, true);
     return nearStdTypeFix(arena, name, types);
 }
 
-pub fn nearStdTypeFix(arena: Allocator, name: []const u8, types: []const TypeInfo) !?[]const u8 {
+pub fn nearStdTypeFix(arena: Allocator, name: []const u8, types: Infos) !?[]const u8 {
     var near: Nearest = .{ .name = name["std::".len..] };
     nearStdTypes(&near, types);
     return near.fix(arena);
@@ -155,7 +156,7 @@ pub fn findImport(imp: ast.Import) ImportFix {
 /// Adds to `near` the types module `m` declares that `file` sees, by their names in it, as
 /// `money::Price`. One without `pub` of another module is left out: naming it doesn't
 /// compile there, and `std`'s own are no program's.
-pub fn nearModuleTypes(arena: Allocator, near: *Nearest, types: *const @import("../tables.zig").Names, infos: []const TypeInfo, file: *const FileScope, m: u32) !void {
+pub fn nearModuleTypes(arena: Allocator, near: *Nearest, types: *const @import("../tables.zig").Names, infos: Infos, file: *const FileScope, m: u32) !void {
     const names = if (m < file.modules.user) types.parent orelse types else types;
     var it = names.own.iterator();
     const prefix = file.modules.prefixes[m];
@@ -170,10 +171,10 @@ pub fn nearModuleTypes(arena: Allocator, near: *Nearest, types: *const @import("
 
 /// Adds to `near` the types a file names without a module of its own: the language's, as
 /// `u32` and `List`, and those of `std`'s root, as `std::Duration`. `types` is the table's.
-pub fn nearStdTypes(near: *Nearest, types: []const TypeInfo) void {
+pub fn nearStdTypes(near: *Nearest, types: Infos) void {
     inline for (C.Type.integers ++ C.Type.floats ++ [_]C.Type{.bool}) |t| near.add(@tagName(t), @tagName(t));
     near.add("String", "String");
-    for (allInfos(types), 0..) |t, k| if (t.src.in_std and t.public and t.isDecl(@intCast(k)) and std.mem.eql(u8, t.src.module, "std") and !std.mem.eql(u8, t.name, slice_decl)) {
+    for (allInfos(types), [_]usize{ 0, types.frozen.len }) |rows, offset| for (rows, offset..) |t, k| if (t.src.in_std and t.public and t.isDecl(@intCast(k)) and std.mem.eql(u8, t.src.module, "std") and !std.mem.eql(u8, t.name, slice_decl)) {
         const short = lastName(t.name);
         near.add(short, if (isBuiltinName(short)) short else t.name);
     };

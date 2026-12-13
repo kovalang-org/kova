@@ -61,7 +61,7 @@ pub const ValueTypeId = struct {
         return if (v.mode == .write_place_success and !v.source.isUnion()) v.withMode(.write_place) else v;
     }
 
-    pub fn unpack(id: ValueTypeId, types: []const C.TypeDecl) Type {
+    pub fn unpack(id: ValueTypeId, types: C.Decls) Type {
         const v = id.canonical();
         switch (v.mode) {
             .read_place, .write_place => return .{ .place = .{
@@ -92,7 +92,7 @@ pub const ValueTypeId = struct {
         };
     }
 
-    pub fn needsDrop(v: ValueTypeId, types: []const C.TypeDecl) bool {
+    pub fn needsDrop(v: ValueTypeId, types: C.Decls) bool {
         return switch (v.unpack(types)) {
             .data => |d| d.ownership == .own,
             .item_run => |t| owns(types, t),
@@ -103,11 +103,11 @@ pub const ValueTypeId = struct {
     }
 };
 
-fn declaration(types: []const C.TypeDecl, t: C.Type) ?*const C.TypeDecl {
+fn declaration(types: C.Decls, t: C.Type) ?*const C.TypeDecl {
     return if (t.namedIndex()) |i| declAt(types, i) else null;
 }
 
-fn owns(types: []const C.TypeDecl, t: C.Type) bool {
+fn owns(types: C.Decls, t: C.Type) bool {
     const leaf = t.base();
     if (leaf.isUnion()) return owns(types, leaf.unionValue()) or owns(types, leaf.unionError());
     if (leaf == .string) return true;
@@ -137,7 +137,7 @@ pub const Shape = union(enum) {
     item_run: C.Type,
     group_handle,
 
-    fn niche(shape: Shape, types: []const C.TypeDecl) Niche {
+    fn niche(shape: Shape, types: C.Decls) Niche {
         return switch (shape) {
             // A raw pointer's optional is C's `T *`: null is absent, so wrapping a
             // null `Ptr<T>` (`ptr::nowhere()`) gives `null`.
@@ -150,7 +150,7 @@ pub const Shape = union(enum) {
 
 /// Children are symbolic type keys, not flattened byte layouts. The type
 /// declaration supplies field order, variant arms, array length and C contract.
-pub fn layout(types: []const C.TypeDecl, id: ValueTypeId) Shape {
+pub fn layout(types: C.Decls, id: ValueTypeId) Shape {
     return switch (id.unpack(types)) {
         .unit => .unit,
         .data => |d| leafLayout(types, d.source, false, d.ownership),
@@ -177,7 +177,7 @@ pub fn laneView(t: C.Type) bool {
     return t.isNumber() or t == .bool or t.isLanes();
 }
 
-fn leafLayout(types: []const C.TypeDecl, t: C.Type, view: bool, ownership: Ownership) Shape {
+fn leafLayout(types: C.Decls, t: C.Type, view: bool, ownership: Ownership) Shape {
     const d = declaration(types, t);
     if (d) |decl| std.debug.assert(!decl.generic and t != .err);
     if (descriptorLayout(t, if (d) |decl| decl.slice else null, ownership)) |shape| return shape;
@@ -197,10 +197,10 @@ fn leafLayout(types: []const C.TypeDecl, t: C.Type, view: bool, ownership: Owner
 test "optional wrappers preserve presence independently of places and views" {
     const addressed: C.Type = .ofNamed(0);
     const record: C.Type = .ofNamed(1);
-    const types: []const C.TypeDecl = &.{
+    const types: C.Decls = .init(&.{
         .{ .name = "Addressed", .fields = &.{}, .variants = null, .needs_drop = true },
         .{ .name = "Record", .fields = &.{}, .variants = null, .copies_view = true },
-    };
+    });
     const view: ValueTypeId = .{ .source = addressed.optional().optional(), .mode = .read_view };
     const outer = layout(types, view).optional;
     try std.testing.expect(outer.niche == .none);

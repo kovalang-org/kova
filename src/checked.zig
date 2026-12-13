@@ -351,9 +351,9 @@ pub const Loc = struct {
 pub const Module = struct {
     pack: ?*const @import("std_pack.zig").Installed = null,
     /// Every struct and enum of the module, in the order they are declared.
-    types: []TypeDecl,
+    types: Decls,
     /// Every function of the module. A call names one by its index here.
-    functions: []Function,
+    functions: Functions,
     tests: []Test,
     /// `fn main`, by index in `functions`, which a program starts at; null
     /// when the module has none.
@@ -377,15 +377,21 @@ pub const Module = struct {
     constants: []const ExportConst = &.{},
 
     pub inline fn functionAt(m: *const Module, i: usize) *const Function {
-        return functionRow(m.functions, i);
+        return functionRow(&m.functions, i);
     }
 
     pub inline fn functionCount(m: *const Module) usize {
-        return m.functions.len;
+        return m.functions.count();
     }
 
-    pub inline fn allFunctions(m: *const Module) []const Function {
-        return functionRows(m.functions);
+    pub inline fn firstLocal(m: *const Module) usize {
+        return m.functions.frozen.len;
+    }
+    pub inline fn localFunctions(m: *const Module) []const Function {
+        return functionRows(&m.functions);
+    }
+    pub inline fn libraryFunctions(m: *const Module) []const Function {
+        return m.functions.materialized();
     }
 
     pub inline fn typeAt(m: *const Module, i: usize) *const TypeDecl {
@@ -394,7 +400,7 @@ pub const Module = struct {
 
     /// Pass the slice on to layout and lowering helpers. Taking it isn't a
     /// read of every declaration: the helpers read individual rows via declAt.
-    pub inline fn typeDecls(m: *const Module) []const TypeDecl {
+    pub inline fn typeDecls(m: *const Module) Decls {
         return m.types;
     }
 };
@@ -461,26 +467,71 @@ pub const Reads = struct {
     }
 };
 
-/// Specialization reads the same functions before the module is assembled.
-/// Keep the slice's constness: it also installs checked and specialized bodies.
-pub inline fn functionRow(functions: anytype, i: usize) @TypeOf(&functions[i]) {
+/// Library stubs stay shared, including the parameter ABI of dispatch slots.
+/// Only demanded bodies get a writable copy. Instances append in the same ID
+/// space, without moving or copying the prefix.
+pub const Functions = struct {
+    frozen: []const Function = &.{},
+    changed: std.AutoArrayHashMapUnmanaged(u32, Function) = .empty,
+    local: std.ArrayList(Function) = .empty,
+
+    pub fn count(f: *const Functions) usize {
+        return f.frozen.len + f.local.items.len;
+    }
+    pub fn materialized(f: *const Functions) []Function {
+        Reads.note(.function, null);
+        return f.changed.values();
+    }
+    pub fn edit(f: *Functions, a: std.mem.Allocator, i: usize) !*Function {
+        Reads.note(.function, i);
+        if (i >= f.frozen.len) return &f.local.items[i - f.frozen.len];
+        const item = try f.changed.getOrPut(a, @intCast(i));
+        if (!item.found_existing) item.value_ptr.* = f.frozen[i];
+        return item.value_ptr;
+    }
+};
+
+pub inline fn functionRow(functions: *const Functions, i: usize) *const Function {
     Reads.note(.function, i);
-    return &functions[i];
+    if (i >= functions.frozen.len) return &functions.local.items[i - functions.frozen.len];
+    return functions.changed.getPtr(@intCast(i)) orelse &functions.frozen[i];
 }
 
-pub inline fn functionRows(functions: anytype) @TypeOf(functions) {
+pub inline fn functionRows(functions: *const Functions) []Function {
     Reads.note(.function, null);
-    return functions;
+    return functions.local.items;
 }
 
-pub inline fn allDecls(types: []const TypeDecl) []const TypeDecl {
-    Reads.note(.decl, null);
-    return types;
-}
+/// Shared layouts are complete before any package is collected. Only a
+/// type used in this image needs a private row for its selected helpers.
+pub const Decls = struct {
+    frozen: []const TypeDecl = &.{},
+    local: []const TypeDecl = &.{},
+    len: usize = 0,
+    changed: ?*Changes = null,
+    const Changes = std.AutoHashMapUnmanaged(u32, TypeDecl);
 
-pub inline fn declAt(types: []const TypeDecl, i: usize) *const TypeDecl {
+    pub fn init(rows: []const TypeDecl) Decls {
+        return .{ .local = rows, .len = rows.len };
+    }
+    pub fn edit(d: *Decls, a: std.mem.Allocator, i: u32) !*TypeDecl {
+        Reads.note(.decl, i);
+        if (i >= d.frozen.len) return @constCast(&d.local[i - d.frozen.len]);
+        if (d.changed == null) {
+            d.changed = try a.create(Changes);
+            d.changed.?.* = .empty;
+        }
+        const item = try d.changed.?.getOrPut(a, i);
+        if (!item.found_existing) item.value_ptr.* = d.frozen[i];
+        return item.value_ptr;
+    }
+};
+
+pub inline fn declAt(types: Decls, i: usize) *const TypeDecl {
     Reads.note(.decl, i);
-    return &types[i];
+    if (i >= types.frozen.len) return &types.local[i - types.frozen.len];
+    if (types.changed) |map| if (map.getPtr(@intCast(i))) |row| return row;
+    return &types.frozen[i];
 }
 
 /// An `export const` (design/c-abi.md, Being called from C): an integer of a fixed width,
@@ -831,13 +882,13 @@ pub const TypeDecl = struct {
 /// comes, and an address would see the change. A `T!E` stays a copy too: a view of one held
 /// by address is a struct of its own, written only for a call marked `in` that returns one.
 /// The checker marks each such parameter `Local.by_ref` and `read_only`.
-pub fn byPointer(types: []const TypeDecl, t: Type) bool {
+pub fn byPointer(types: Decls, t: Type) bool {
     if (t.isUnion() or primitive(types, t)) return false;
     return layout(types, t).size > 16;
 }
 
 /// Whether a value of type `t` is a primitive (see `TypeDecl.primitive`).
-fn primitive(types: []const TypeDecl, t: Type) bool {
+fn primitive(types: Decls, t: Type) bool {
     const b = t.base();
     if (b.isUnion() or b == .string) return false;
     const i = b.namedIndex() orelse return true;
@@ -847,7 +898,7 @@ fn primitive(types: []const TypeDecl, t: Type) bool {
 /// Whether `t` needs no separate presence flag. A null `?String` or `?Ptr<T>` has a
 /// zero pointer; other flagless types use a zero in `TypeDecl.null_field`. Nested
 /// optionals need a flag because the inner null already uses that representation.
-pub fn flagless(types: []const TypeDecl, t: Type) bool {
+pub fn flagless(types: Decls, t: Type) bool {
     if (t.depth() != 1) return false;
     if (t.item() == .string) return true;
     const i = t.item().namedIndex() orelse return false;
@@ -887,12 +938,12 @@ const Layout = struct {
 
 /// Whether a value of `t`, of `types` laid out (`layOut`), takes `targets.max_size` bytes
 /// or more, too many to make.
-pub fn tooBig(types: []const TypeDecl, t: Type) bool {
+pub fn tooBig(types: Decls, t: Type) bool {
     return layout(types, t).size >= max_size;
 }
 
 /// The size of `t` in C, of `types` laid out (`layOut`), at most `targets.max_size`.
-pub fn sizeOf(types: []const TypeDecl, t: Type) u64 {
+pub fn sizeOf(types: Decls, t: Type) u64 {
     return layout(types, t).size;
 }
 
@@ -901,13 +952,13 @@ pub fn sizeOf(types: []const TypeDecl, t: Type) u64 {
 /// it, `pair: Duo<P, Maybe<P>>` twice, so laying out each afresh where it is held is
 /// exponential in how deep they nest. A by-value cycle, only in a module with an
 /// error, ends at size zero.
-pub fn layOut(types: []TypeDecl) void {
-    for (0..types.len) |i| _ = layout(types, Type.ofNamed(@intCast(i)));
+pub fn layOut(types: Decls) void {
+    for (types.frozen.len..types.len) |i| _ = layout(types, Type.ofNamed(@intCast(i)));
 }
 
-/// The layout of `t`, of `types` laid out (`layOut`), or, a `[]TypeDecl` in `layOut`, laying
+/// The layout of `t`, of `types` laid out (`layOut`), or, a `Decls` in `layOut`, laying
 /// out each named type it reaches first.
-fn layout(types: anytype, t: Type) Layout {
+fn layout(types: Decls, t: Type) Layout {
     if (flagless(types, t)) return layout(types, t.item());
     if (t.isOptional()) return Layout.of(&.{ .{ .size = 1, .@"align" = 1 }, layout(types, t.item()) });
     if (t.isUnion()) {
@@ -935,13 +986,13 @@ fn layout(types: anytype, t: Type) Layout {
     }
     const i = t.namedIndex().?;
     if (declAt(types, i).layout) |l| return l;
-    if (@TypeOf(types) != []TypeDecl) unreachable;
-    types[i].layout = .{ .size = 0, .@"align" = 1 };
-    types[i].layout = named(types, types[i]);
-    return types[i].layout.?;
+    const row = @constCast(&types.local[i - types.frozen.len]);
+    row.layout = .{ .size = 0, .@"align" = 1 };
+    row.layout = named(types, row.*);
+    return row.layout.?;
 }
 
-fn named(types: []TypeDecl, d: TypeDecl) Layout {
+fn named(types: Decls, d: TypeDecl) Layout {
     if (d.c_record) |r| return Layout.capped(r.size, r.alignment);
     if (d.pointee != null or d.func != null) return .pointer;
     if (d.interface != null) return Layout.of(&.{ .pointer, .pointer });
@@ -963,7 +1014,7 @@ fn named(types: []TypeDecl, d: TypeDecl) Layout {
     return fieldsLayout(types, d.fields);
 }
 
-fn fieldsLayout(types: []TypeDecl, fields: []const TypeDecl.Field) Layout {
+fn fieldsLayout(types: Decls, fields: []const TypeDecl.Field) Layout {
     var s: Layout = .{ .size = 0, .@"align" = 1 };
     for (fields) |f| s.add(if (f.indirect) .pointer else layout(types, f.type));
     return s.end();
@@ -980,8 +1031,8 @@ test "GNU C layout of empty structs and arrays of them" {
         .{ .name = "[3]Empty", .fields = &items, .variants = null, .array = 3 },
         .{ .name = "Pair", .fields = &fields, .variants = null },
     };
-    layOut(&decls);
-    const types: []const TypeDecl = &decls;
+    const types = Decls.init(&decls);
+    layOut(types);
     try std.testing.expectEqual(Layout{ .size = 0, .@"align" = 1 }, layout(types, empty));
     try std.testing.expectEqual(Layout{ .size = 0, .@"align" = 1 }, layout(types, array));
     try std.testing.expectEqual(Layout{ .size = 16, .@"align" = 8 }, layout(types, pair));
@@ -1000,8 +1051,8 @@ test "a layout past the size limit stops at it, without overflow" {
         .{ .name = "Pair", .fields = &fields, .variants = null },
         .{ .name = "[1125899906842623]u8", .fields = &bytes, .variants = null, .array = max_size - 1 },
     };
-    layOut(&decls);
-    const types: []const TypeDecl = &decls;
+    const types = Decls.init(&decls);
+    layOut(types);
     try std.testing.expect(tooBig(types, huge));
     try std.testing.expect(tooBig(types, pair));
     try std.testing.expectEqual(max_size, sizeOf(types, pair));
@@ -1012,7 +1063,7 @@ test "a layout past the size limit stops at it, without overflow" {
 /// put off its alignment or an item of one: the checker's `c_structs.offAlign`, which
 /// decides what is borrowed as a copy and what is refused, worked out again on the checked
 /// place, so the C reads and borrows these through a copy and no other place.
-pub fn offAlign(types: []const TypeDecl, x: *const Expr) bool {
+pub fn offAlign(types: Decls, x: *const Expr) bool {
     var need: u64 = 1;
     const known = offAlignKnown(types, x, &need) orelse return false;
     return known < need;
@@ -1020,7 +1071,7 @@ pub fn offAlign(types: []const TypeDecl, x: *const Expr) bool {
 
 /// What the address of place `x` is known to be a multiple of, inside the outermost C
 /// struct that holds it; null outside one. Sets `need` to its type's alignment there.
-fn offAlignKnown(types: []const TypeDecl, x: *const Expr, need: *u64) ?u64 {
+fn offAlignKnown(types: Decls, x: *const Expr, need: *u64) ?u64 {
     switch (x.kind) {
         .field => |f| {
             const known = offAlignKnown(types, f.object, need);

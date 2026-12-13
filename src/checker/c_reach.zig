@@ -43,11 +43,11 @@ pub const Graph = struct {
     pub fn validate(g: *Graph, m: anytype, tests: []const C.Test, test_edges: []const []const Node) !void {
         const table = m.table;
         var seen: Seen = .empty;
-        for (table.allSigs(), 0..) |sig, start| {
+        for (table.localSigs(), table.written.start..) |sig, start| {
             const mark = sig.c_call_mark orelse continue;
             // One mark on the declaration, not a different contract for each type argument.
             // Open bodies may call a constraint or drop a value whose type isn't known yet.
-            if (C.functionRow(m.functions.items, start).generic or sig.twin) continue;
+            if (C.functionRow(m.rows, start).generic or sig.twin) continue;
             // A body unchecked, or checked with an error, is no evidence that it reaches no C.
             if (m.unchecked.unknown(@intCast(start))) continue;
             seen.clearRetainingCapacity();
@@ -77,9 +77,9 @@ pub const Graph = struct {
                     // A deferred std body isn't an unknown call. Visit it only if
                     // the mark needs it, before reading rows that may move as
                     // specialization adds instances.
-                    if (m.unchecked.pending(i) and C.functionRow(m.functions.items, i).in_std)
+                    if (m.unchecked.pending(i) and C.functionRow(m.rows, i).in_std)
                         try m.visitBody(i, false);
-                    const f = C.functionRow(m.functions.items, i).*;
+                    const f = C.functionRow(m.rows, i).*;
                     if (hasCall(f.body)) return true;
                     if (f.dispatch or m.unchecked.unknown(i)) return true;
                     if (f.generic) {

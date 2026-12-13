@@ -6,6 +6,7 @@
 //! One of our types that isn't an `export struct` crosses as a handle: C holds the address
 //! of a value on the heap, which a result of the library's put there, as an opaque struct.
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -59,7 +60,7 @@ pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: 
         k += 1;
         const f = decl.func;
         const at = f.exported orelse continue;
-        const sig = sigs[i];
+        const sig = sigs[i - first_fn];
         const src = unit.src;
         // One of a test file is its tests' own, and one of `std` `std`'s, which C reaches only
         // through a pointer: no header names it, and it is no symbol (design/c-abi.md, Being called from C), so it takes no name of the package's or the C library's.
@@ -68,7 +69,7 @@ pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: 
         var ok = testing or try namesOk(diags, src, f, header);
         const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ if (src.isProgram()) src.module else if (src.package) |p| p.name else "", f.name.text });
         if (testing) {} else if (names.get(key)) |first| {
-            const other = sigs[first];
+            const other = sigs[first - first_fn];
             try report(diags, src, f.name.start, "export-name", try diags.print("C calls an `export fn` by its name, and `{s}` is already one, at {s}:{d}", .{ f.name.text, other.src.name, other.line }), "rename one of them: the package's `export fn`s share C's one name space");
             ok = false;
         } else try names.put(arena, key, i);
@@ -123,7 +124,7 @@ pub fn constants(arena: Allocator, diags: *diag.List, types: *const Types, const
     var list: std.ArrayList(C.ExportConst) = .empty;
     // The first `export const` of each name in each package's header, by index in `consts`.
     var names: std.StringHashMapUnmanaged(u32) = .empty;
-    for (consts.all(), 0..) |ct, k| {
+    for (consts.local(), consts.frozen.len..) |ct, k| {
         const at = ct.decl.exported orelse continue;
         const src = ct.src;
         const name = ct.decl.name;
@@ -269,7 +270,7 @@ pub fn exportStruct(types: *const Types, t: Type) bool {
 /// The struct or enum C holds a handle to where a value of type `t` crosses, by index: one a
 /// package declares, with no type parameters, not an `export struct`, which crosses by value.
 /// Null for any other type.
-fn handleOf(types: []const TypeInfo, t: Type) ?u32 {
+fn handleOf(types: Infos, t: Type) ?u32 {
     const i = t.namedIndex() orelse return null;
     const info = infoAt(types, i).*;
     if (info.src.in_std or info.generic != null or info.param or info.iface != null or info.exported or info.c_record != null) return null;
@@ -277,7 +278,7 @@ fn handleOf(types: []const TypeInfo, t: Type) ?u32 {
 }
 
 /// Of `t`, a handle's type or an optional of one, its index (see `handleOf`).
-pub fn optionalHandle(types: []const TypeInfo, t: Type) ?u32 {
+pub fn optionalHandle(types: Infos, t: Type) ?u32 {
     if (t.isOptional()) return if (t.depth() == 1) handleOf(types, t.item()) else null;
     return handleOf(types, t);
 }
@@ -428,7 +429,7 @@ pub const finiteLayoutFix = "keep the `export struct` finite, with numbers, `boo
 /// dependency's of a public module, which its own header defines, has its `c::` names
 /// reported (`c-in-export`).
 fn structs(arena: Allocator, diags: *diag.List, types: *const Types, names: *std.StringHashMapUnmanaged(u32)) !void {
-    for (types.allTypes(), 0..) |info, i| {
+    for (types.allTypes().local, types.frozen.len..) |info, i| {
         if (!info.exported) continue;
         const src = info.src;
         // GNU C (and Kova) gives an empty struct no bytes, C++ one: no layout agrees.

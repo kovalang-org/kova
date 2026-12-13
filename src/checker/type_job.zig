@@ -56,7 +56,7 @@ pub const Workspace = struct {
     repair: @import("typed_locals.zig").RepairSource = .{},
 
     fn sync(w: *Workspace, base: *const Types) !void {
-        const list = base.typeSlice();
+        const list = base.typeSlice().local;
         try w.list.appendSlice(w.allocator, list[w.list.items.len..]);
     }
 
@@ -88,6 +88,7 @@ pub const Job = struct {
             .input = from,
             .list_allocator = workspace.allocator,
             .list = workspace.list,
+            .frozen = from.frozen,
             .lines = from.lines,
             .made = .{ .parent = &from.made, .scratch = j.scratch },
             .type_spellings = .{ .parent = &from.type_spellings, .scratch = j.scratch },
@@ -115,8 +116,8 @@ pub const Job = struct {
         std.debug.assert(to == local.input.? and to.job == null and to.typeSlice().len == j.prefix);
         const arena = to.arena;
         // Transfer only this job’s new rows, without scanning the shared prefix.
-        const rows = local.typeSlice();
-        try to.list.appendSlice(to.listAllocator(), rows[j.prefix..]);
+        const rows = local.typeSlice().local;
+        try to.list.appendSlice(to.listAllocator(), rows[j.prefix - local.frozen.len ..]);
         for (j.edits.items) |i| to.typeAt(i).* = local.typeAt(i).*;
         try local.made.publish(&to.made, arena);
         try local.type_spellings.publish(&to.type_spellings, arena);

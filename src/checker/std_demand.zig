@@ -18,7 +18,7 @@ pub const Roots = struct {
         ty: F.ValueTypeId,
     };
 
-    pub fn resolve(roots: *Roots, a: A, table: *const Table, functions: []const C.Function) !void {
+    pub fn resolve(roots: *Roots, a: A, table: *const Table, functions: *const C.Functions) !void {
         var templates: std.StringHashMapUnmanaged(u32) = .empty;
         for (C.functionRows(functions), 0..) |f, i| if (f.generic) {
             try templates.put(a, f.identity orelse continue, @intCast(i));

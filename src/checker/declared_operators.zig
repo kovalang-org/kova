@@ -125,7 +125,7 @@ fn shape(store: *const types.Types, op: ast.Operator, l: Type, r: Type, out: Typ
     return op != .add or out == l or out == r;
 }
 
-pub fn register(a: Allocator, diags: *diag.List, store: *const types.Types, index: *Index, sigs: []const Signature, f: ast.Fn, sig: Signature) !void {
+pub fn register(a: Allocator, diags: *diag.List, store: *const types.Types, index: *Index, sigs: *const @import("tables.zig").Signatures, f: ast.Fn, sig: Signature) !void {
     const op = f.operator.?;
     const src = sig.src;
     const at = sig.name_start;
@@ -200,12 +200,12 @@ pub fn register(a: Allocator, diags: *diag.List, store: *const types.Types, inde
     const is_scalar = number(store, r);
     const entry = try index.own.getOrPut(a, key(store, op, l, if (is_scalar) scalar else r));
     if (entry.found_existing) {
-        const first = sigs[entry.value_ptr.*];
+        const first = sigs.get(entry.value_ptr.*);
         const what = if (is_scalar) "only one number type can scale a given left type with this operator" else "an operator can be declared once for a pair of bare operand types; type arguments don't distinguish declarations";
         try report(diags, src, at, "duplicate-operator", try diags.print("{s}; `{s}` is already declared at {s}:{d}", .{ what, first.name, first.src.name, first.line }), "keep one declaration, or give the other operation a function name");
         return;
     }
-    entry.value_ptr.* = @intCast(sigs.len);
+    entry.value_ptr.* = @intCast(sigs.count());
 }
 
 pub fn habit(diags: *diag.List, store: *const types.Types, f: ast.Fn, sig: Signature) !void {

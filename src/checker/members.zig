@@ -1024,7 +1024,8 @@ pub fn attachedList(c: *Checker, s: u32, name: []const u8, on_type: bool) ![]con
     if (info.iface != null or info.param) {
         const Named = struct { name: []const u8 };
         var names: std.ArrayList(Named) = .empty;
-        for (c.table.allSigs()) |sig| {
+        for (0..c.table.sigScanEnd()) |candidate| {
+            const sig = c.table.sigAt(candidate).*;
             if (sig.owner == s and functions.internalCapabilityMethod(c, sig) == null) try names.append(c.arena, .{ .name = sig.short });
         }
         if (names.items.len == 0) return c.print("`{s}` has no functions", .{try c.named(info)});
@@ -1037,7 +1038,8 @@ pub fn attachedList(c: *Checker, s: u32, name: []const u8, on_type: bool) ![]con
     const Named = struct { name: []const u8 };
     var names: std.ArrayList(Named) = .empty;
     const owners = try ownersOf(c, s, on_type);
-    for (c.table.allSigs(), 0..) |sig, i| {
+    for (0..c.table.sigScanEnd()) |i| {
+        const sig = c.table.sigAt(i).*;
         if (!owners.has(sig.owner) or !c.reaches(@intCast(i)) or sig.drops() or functions.internalCapabilityMethod(c, sig) != null) continue;
         for (names.items) |n| {
             if (std.mem.eql(u8, n.name, sig.short)) break;

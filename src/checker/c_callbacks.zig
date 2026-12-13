@@ -13,6 +13,7 @@
 //! `void *` beside it is `c_borrow.zig`'s (`contextTaker`). The `export fn` type, and calling one
 //! with `ptr::call`, are `fn_pointers.zig`'s; `f(args)` is `pointer-call` (`pointerCall`).
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const symbols = @import("../c_symbols.zig");
@@ -87,7 +88,7 @@ pub fn typedefFn(td: c_header.Typedef) ?*const FnType {
 }
 
 /// The C function type `t` points to, `Ptr<F>` or `?Ptr<F>`; null for any other type.
-pub fn cFunction(types: []const TypeInfo, t: Type) ?*const FnType {
+pub fn cFunction(types: Infos, t: Type) ?*const FnType {
     const p = if (t.isOptional() and t.depth() == 1) t.item() else t;
     const i = p.namedIndex() orelse return null;
     if (!infoAt(types, i).pointer or infoAt(types, i).generic == i) return null;
@@ -95,7 +96,7 @@ pub fn cFunction(types: []const TypeInfo, t: Type) ?*const FnType {
 }
 
 /// The C function type `t` is, `F`; null for any other type.
-pub fn function(types: []const TypeInfo, t: Type) ?*const FnType {
+pub fn function(types: Infos, t: Type) ?*const FnType {
     const k = t.namedIndex() orelse return null;
     const r = infoAt(types, k).c_record orelse return null;
     return r.function;
@@ -335,7 +336,8 @@ fn pointee(c: *Checker, q: CType.Pointer) !?Type {
     if (c.file.c) |h| return pointerHere(c.table.list, h, c.src, q);
     const to: Type = switch (q.to.*) {
         .record => |r| Type.ofNamed(fn_pointers.markedType(r) orelse return null),
-        .function => |f| for (c.table.allTypes(), 0..) |info, i| {
+        .function => |f| for (0..c.table.types().len) |i| {
+            const info = c.table.typeAt(i).*;
             if (info.c_record) |r| if (r.function == f) break Type.ofNamed(@intCast(i));
         } else return null,
         .pointer => |p| try pointee(c, p) orelse return null,

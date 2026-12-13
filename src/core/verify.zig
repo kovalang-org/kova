@@ -179,7 +179,7 @@ const Verifier = struct {
                 const base = try v.storageAt(p[0]);
                 const found: StorageAt = if (base == .cell) cell: {
                     if (bytes > base.cell.room) break :cell .invalid;
-                    const ty = projectedType(v.g.layout_types orelse &.{}, base.cell.ty, @intCast(bytes), projection) orelse break :cell .invalid;
+                    const ty = projectedType(v.g.layout_types orelse .{}, base.cell.ty, @intCast(bytes), projection) orelse break :cell .invalid;
                     break :cell .{ .cell = .{ .ty = ty, .room = base.cell.room - @as(u32, @intCast(bytes)) } };
                 } else base;
                 try v.projected.put(v.g.a, pointer, found);
@@ -257,7 +257,7 @@ const Verifier = struct {
                 switch (try v.storageAt(base)) {
                     .opaque_address => {},
                     .invalid => return false,
-                    .cell => |cell| if (!holdsArray(v.g.layout_types orelse &.{}, cell.ty, cell.room, len, item.stride)) return false,
+                    .cell => |cell| if (!holdsArray(v.g.layout_types orelse .{}, cell.ty, cell.room, len, item.stride)) return false,
                 }
             },
             .descriptor => |desc| {
@@ -421,7 +421,7 @@ fn failEdit(name: image.Name, ix: *const Index, b: G.Block, order: ?u32, reason:
 /// layout: a rewrite that moves a receipt onto a slot asks this first.
 pub fn slotHoldsArray(g: *const G.Graph, slot: G.Slot, len: u32, stride: u32) bool {
     const storage = g.slots.items[n(slot)];
-    return Verifier.holdsArray(g.layout_types orelse &.{}, storage.stored, storage.size, len, stride);
+    return Verifier.holdsArray(g.layout_types orelse .{}, storage.stored, storage.size, len, stride);
 }
 
 pub fn body(g: *const G.Graph, entries: []const G.Shape, imports: []const G.Shape, callbacks: usize, outlines: usize, closures: usize) !void {
@@ -776,7 +776,7 @@ const record: Source = .ofNamed(3);
 const variant: Source = .ofNamed(4);
 const halves: Source = .ofNamed(5);
 const Field = @import("../checked.zig").TypeDecl.Field;
-const fixture_types: V.Types = &.{
+const fixture_types: V.Types = .init(&.{
     .{ .name = "words", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u64 }}), .variants = null, .array = 4 },
     .{ .name = "byte_array", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u8 }}), .variants = null, .array = 2 },
     .{ .name = "rows", .fields = @constCast(&[_]Field{.{ .name = "items", .type = halves }}), .variants = null, .array = 2 },
@@ -787,7 +787,7 @@ const fixture_types: V.Types = &.{
     } },
     .{ .name = "halves", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u64 }}), .variants = null, .array = 2 },
     .{ .name = "narrow", .fields = @constCast(&[_]Field{.{ .name = "items", .type = .u32 }}), .variants = null, .array = 8 },
-};
+});
 
 const ItemFixture = struct {
     stored: Source = words,

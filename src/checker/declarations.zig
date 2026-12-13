@@ -1,6 +1,7 @@
 //! Pass 1 and the body driver: imports, `Resolver`, `collect`, signatures, `main`'s and tests'
 //! parameters, `checkBody`.
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -98,7 +99,7 @@ const topBang = @import("written_types.zig").topBang;
 const unknownType = @import("written_types.zig").unknownType;
 const withArgs = @import("written_types.zig").withArgs;
 
-pub fn checkImports(arena: Allocator, units: []const Unit, unit: Unit, modules: *const Modules, diags: *diag.List) !FileScope {
+pub fn checkImports(arena: Allocator, units: []const Unit, library: []const Unit, unit: Unit, modules: *const Modules, diags: *diag.List) !FileScope {
     const imports = try arena.alloc(?u32, modules.paths.len);
     @memset(imports, null);
     const binds = try arena.alloc(?[]const u8, modules.paths.len);
@@ -152,7 +153,7 @@ pub fn checkImports(arena: Allocator, units: []const Unit, unit: Unit, modules: 
         } else if (try siblingImport(diags, units, unit, modules, imp)) |shared| {
             removed = true;
             if (!shared) try bad.append(arena, .{ .name = imp.binds(), .handles_uses = true });
-        } else if (try importMember(arena, units, unit, modules, imp, diags)) {
+        } else if (try importMember(arena, units, library, unit, modules, imp, diags)) {
             try bad.append(arena, .{ .name = imp.binds() });
         } else if (!unit.src.in_std and try streamImport(diags, unit, imp)) {
             removed = true;
@@ -171,7 +172,7 @@ pub fn checkImports(arena: Allocator, units: []const Unit, unit: Unit, modules: 
                 else
                     text,
             };
-            if (habit != null or !try unknownMember(arena, units, unit, modules, imp, diags)) {
+            if (habit != null or !try unknownMember(arena, units, library, unit, modules, imp, diags)) {
                 try report(diags, unit.src, imp.start, "unknown-module", try diags.print("there is no module `{s}`", .{imp.path}), habit orelse try modules.near(arena, imp.path));
             }
             try bad.append(arena, .{ .name = imp.binds() });
@@ -372,7 +373,7 @@ pub fn unusedStdFix(diags: *diag.List, file: *const FileScope, tree: ast.File) !
 /// Reports `imp` when it names what a module declares rather than the module, as Rust's
 /// `use` and Python's `from … import` do: `import std::testing::expect`, `import std::HandleMap`,
 /// or a built-in container, as `import std::List`. Returns whether it did.
-fn importMember(arena: Allocator, units: []const Unit, unit: Unit, modules: *const Modules, imp: ast.Import, diags: *diag.List) !bool {
+fn importMember(arena: Allocator, units: []const Unit, library: []const Unit, unit: Unit, modules: *const Modules, imp: ast.Import, diags: *diag.List) !bool {
     const name = imp.last;
     const whole = imp.path.len == name.len;
     const m = if (whole) Modules.root else modules.find(imp.path[0 .. imp.path.len - name.len - 2]) orelse return false;
@@ -385,7 +386,7 @@ fn importMember(arena: Allocator, units: []const Unit, unit: Unit, modules: *con
     const own = modules.ofFile(unit.src) == m;
     const Member = struct { kind: []const u8, public: bool = true, src: ?*const diag.Source = null, at: u32 = 0 };
     // `std::Hash` and the like are the compiler's, not `std`'s source.
-    const member: Member = if (m == Modules.root and StdIface.of(imp.path) != null) .{ .kind = "interface" } else found: for (units) |u| {
+    const member: Member = if (m == Modules.root and StdIface.of(imp.path) != null) .{ .kind = "interface" } else found: for (if (m < modules.user) library else units) |u| {
         if (modules.ofFile(u.src) != m) continue;
         for (u.file.decls) |decl| {
             const named: ast.Name, const public: bool, const kind: []const u8 = switch (decl) {
@@ -443,7 +444,7 @@ fn stdOnlyByLast(last: []const u8) ?@import("types.zig").StdOnly {
 /// module doesn't declare, as `import std::testing::nothing`: the fix imports the module,
 /// with the names it has. After a root, as `import std::asci`, the name may be meant for
 /// a module. Returns whether it did.
-fn unknownMember(arena: Allocator, units: []const Unit, unit: Unit, modules: *const Modules, imp: ast.Import, diags: *diag.List) !bool {
+fn unknownMember(arena: Allocator, units: []const Unit, library: []const Unit, unit: Unit, modules: *const Modules, imp: ast.Import, diags: *diag.List) !bool {
     if (imp.path.len == imp.last.len) return false;
     const before = imp.path[0 .. imp.path.len - imp.last.len - 2];
     if (std.mem.indexOf(u8, before, "::") == null) return false;
@@ -453,7 +454,7 @@ fn unknownMember(arena: Allocator, units: []const Unit, unit: Unit, modules: *co
     const own = modules.ofFile(unit.src) == m;
     const Named = struct { name: []const u8 };
     var names: std.ArrayList(Named) = .empty;
-    for (units) |u| if (modules.ofFile(u.src) == m and !(isTestFile(u.src) and !isTestFile(unit.src))) for (u.file.decls) |decl| {
+    for (if (m < modules.user) library else units) |u| if (modules.ofFile(u.src) == m and !(isTestFile(u.src) and !isTestFile(unit.src))) for (u.file.decls) |decl| {
         const named: ast.Name, const public: bool = switch (decl) {
             .func => |f| if (f.owner != null) continue else .{ f.name, f.public },
             .@"struct" => |s| .{ s.name, s.public },
@@ -638,6 +639,7 @@ pub const Resolver = struct {
     type_by_name: *const @import("tables.zig").Names,
     used: []bool,
     files: []const FileScope,
+    library_files: []const FileScope = &.{},
     /// The files a `std::` type is named in without `import std`, which is reported once
     /// in each.
     missing_std: std.ArrayList(*const diag.Source) = .empty,
@@ -748,6 +750,7 @@ pub const Resolver = struct {
     /// The file `src` is, with its imports.
     pub fn fileOf(r: *const Resolver, src: *const diag.Source) *const FileScope {
         for (r.files) |*f| if (f.src == src) return f;
+        for (r.library_files) |*f| if (f.src == src) return f;
         unreachable;
     }
 
@@ -788,7 +791,7 @@ pub const Resolver = struct {
         err_expr.* = .{ .type = .err, .kind = .{ .bool = false } };
         var warnings: diag.List = .{ .arena = arena };
         var c: Checker = .{ .arena = arena, .diags = r.diags, .warnings = &warnings, .src = src, .file = file, .table = &table, .sig = null, .err_expr = err_expr };
-        consts.at(k).used = true;
+        consts.markUsed(k);
         // Reject aggregate lengths by type alone. Their values may need fields
         // and defaults that have not been checked yet.
         const t = consts.at(k).type;
@@ -1129,12 +1132,13 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         const old = base.list;
         nominal = .{ .prefix_end = base.nominal.end, .start = @intCast(base.types().len) };
         written = .{ .prefix_end = base.written.end, .start = @intCast(base.sigCount()) };
-        try types.list.appendSlice(types.listAllocator(), base.types());
+        types.frozen = base.types().local;
+        types.format_iface = old.format_iface;
         types.std_origin = old.std_origin;
         types.std_decls = old.std_decls;
         types.static_self = old.static_self;
         types.lines = old.lines;
-        types.files = try @import("std_prefix.zig").privateFiles(arena, files, old.files);
+        types.files = try @import("std_prefix.zig").privateFiles(arena, files, base.c_files);
         types.made.parent = &old.made;
         types.type_spellings.parent = &old.type_spellings;
         types.constant_spellings.parent = &old.constant_spellings;
@@ -1252,7 +1256,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     nominal.end = @intCast(types.typeSlice().len);
     const used = try arena.alloc(bool, nominal.end);
     @memset(used, false);
-    var resolver: Resolver = .{ .diags = diags, .types = types, .nominal = nominal, .type_by_name = &type_by_name, .used = used, .files = types.files };
+    var resolver: Resolver = .{ .diags = diags, .types = types, .nominal = nominal, .type_by_name = &type_by_name, .used = used, .files = types.files, .library_files = if (prefix) |base| base.list.files else &.{} };
     try resolveExtends(arena, &resolver);
     // What each struct and enum implements: `std::Error`, or an interface of the module.
     {
@@ -1323,10 +1327,9 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     var const_list: std.ArrayList(Constant) = .empty;
     if (prefix) |base| {
         consts.by_name.parent = &base.consts.by_name;
-        try const_list.appendSlice(arena, base.consts.all());
-        for (const_list.items) |*ct| ct.used = false;
+        consts.frozen = base.consts.local();
     }
-    const const_start = const_list.items.len;
+    const const_start = consts.frozen.len;
     for (units, files) |unit, *file| for (unit.file.decls) |decl| if (decl == .@"const") {
         const d = decl.@"const";
         const src = unit.src;
@@ -1334,10 +1337,10 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         // Known as a function is, by its module's path and its name (see `keyOf`).
         const key = try keyOf(arena, src.prefix(), d.name.text);
         if (consts.by_name.get(key)) |k| {
-            const first = const_list.items[k];
+            const first = if (k < const_start) consts.at(k).* else const_list.items[k - const_start];
             try report(diags, src, d.name.start, "duplicate-constant", try diags.print("a constant named `{s}` already exists, at {s}:{d}", .{ d.name.text, first.src.name, first.line }), try duplicateFix(diags, first.src, src, "rename one of them, or remove one"));
         } else {
-            try consts.by_name.put(arena, key, @intCast(const_list.items.len));
+            try consts.by_name.put(arena, key, @intCast(const_start + const_list.items.len));
         }
         try const_list.append(arena, .{ .decl = d, .public = d.public, .src = src, .file = file, .line = src.lineCol(d.name.start).line, .in_test_file = isTestFile(src), .type = .err });
     };
@@ -1376,7 +1379,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     try checkCycles(arena, diags, types.typeSlice(), nominal.start);
     try types.checkOwnPlain();
     // Plainness depends on the complete field graph, including generic instances.
-    for (consts.all()[const_start..]) |*ct| {
+    for (consts.local()) |*ct| {
         if (!aggregateConstType(types, ct.type)) continue;
         const at = ct.decl.type_name.?.start;
         if (try notConstType(diags, types, ct.src, at, ct.decl, ct.type) or
@@ -1384,7 +1387,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     }
 
     // The functions.
-    var sigs: std.ArrayList(Signature) = .empty;
+    var sigs: @import("tables.zig").Signatures = .{};
     var by_name: @import("tables.zig").Names = .empty;
     var operators: declared_ops.Index = .empty;
     var rejected: std.ArrayList(Table.Rejected) = .empty;
@@ -1392,9 +1395,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     if (prefix) |base| {
         by_name.parent = &base.by_name;
         operators.parent = &base.operators;
-        try sigs.appendSlice(arena, base.allSigs());
-        // Diagnostic indices are local to the declaration check.
-        for (sigs.items) |*sig| sig.single_type_params = &.{};
+        sigs.frozen = base.localSigs();
     }
     // Source references are local to this run. Synthetic slots have none.
     var fn_decls: std.ArrayList(*const ast.Fn) = .empty;
@@ -1518,7 +1519,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                 }
                 // A built-in type `std` attaches functions to has no fields, and no copy word.
                 if (f.operator != null) {
-                    try declared_ops.register(arena, diags, types, &operators, sigs.items, f, sig);
+                    try declared_ops.register(arena, diags, types, &operators, &sigs, f, sig);
                 } else if (if (owner) |a| a.decl != null else false) {
                     try declared_ops.habit(diags, types, f, sig);
                     const s = owner.?.decl.?;
@@ -1529,23 +1530,21 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                         try report(diags, src, f.name.start, "reserved-name", try diags.print("the compiler writes `clone`, and `copy` is no function, so a function attached to {s} can't be named `{s}`", .{ info.kind(), name }), try diags.print("rename it, or remove it: plain data is copied without a word, and `{s}.clone()` copies any other value", .{valueName("_", info.name)}));
                     } else if (info.field(name)) |k| {
                         try report(diags, src, f.name.start, "field-function", try diags.print("`{s}` has a field `{s}`, so a function attached to it can't take that name", .{ spelledIn(src, info.src, info.name), name }), try diags.print("rename the function or the field `{s}`, on {s}:{d}, so that `{s}` and `{s}()` don't both exist", .{ name, info.src.name, info.src.lineCol(info.fields[k].start).line, name, name }));
-                    } else for (sigs.items[written.start..]) |other| {
-                        if (other.owner == s and std.mem.eql(u8, other.short, name)) {
-                            // Point to the declaration to remove, whichever came first.
-                            const separate: ?Signature = if (sig.arrow() and other.pair != null)
-                                sig
-                            else if (other.arrow() and f.writableHeader() != null and f.alsoMut() != null)
-                                other
-                            else
-                                null;
-                            if (separate) |arrow| {
-                                try report(diags, arrow.src, arrow.name_start, "also-mut", try diags.print("`#also_mut` on `.{s}` already declares `->{s}`", .{ name, name }), try diags.print("remove the separate `->{s}` declaration, or give it its own name", .{name}));
-                                break;
-                            }
-                            const fix = try duplicateFix(diags, other.src, src, "rename one of them, or remove one");
-                            try report(diags, src, f.name.start, "duplicate-function", try diags.print("a function named `{s}` already exists, at {s}:{d}", .{ spelledIn(src, sig.src, sig.name), other.src.name, other.line }), fix);
-                            break;
+                    } else if (sigs.method(s, name)) |id| duplicate: {
+                        const other = sigs.get(id);
+                        // Point to the declaration to remove, whichever came first.
+                        const separate: ?Signature = if (sig.arrow() and other.pair != null)
+                            sig
+                        else if (other.arrow() and f.writableHeader() != null and f.alsoMut() != null)
+                            other
+                        else
+                            null;
+                        if (separate) |arrow| {
+                            try report(diags, arrow.src, arrow.name_start, "also-mut", try diags.print("`#also_mut` on `.{s}` already declares `->{s}`", .{ name, name }), try diags.print("remove the separate `->{s}` declaration, or give it its own name", .{name}));
+                            break :duplicate;
                         }
+                        const fix = try duplicateFix(diags, other.src, src, "rename one of them, or remove one");
+                        try report(diags, src, f.name.start, "duplicate-function", try diags.print("a function named `{s}` already exists, at {s}:{d}", .{ spelledIn(src, sig.src, sig.name), other.src.name, other.line }), fix);
                     }
                 } else if (f.owner == null) {
                     // A function of a module other than the package's root is known by its
@@ -1553,10 +1552,10 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                     // the modules don't see each other's.
                     const key = try keyOf(arena, src.prefix(), name);
                     if (by_name.get(key)) |i| {
-                        const first = sigs.items[i];
+                        const first = sigs.get(i);
                         try report(diags, src, f.name.start, "duplicate-function", try diags.print("a function named `{s}` already exists, at {s}:{d}", .{ name, first.src.name, first.line }), try duplicateFix(diags, first.src, src, "rename one of them, or remove one"));
                     } else {
-                        try by_name.put(arena, key, @intCast(sigs.items.len));
+                        try by_name.put(arena, key, @intCast(sigs.count()));
                     }
                 }
                 try sigs.append(arena, sig);
@@ -1575,10 +1574,10 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             return !(info.param or info.iface != null or info.func != null or info.c_record != null or info.array != null or info.pointer or !sameModule(info.src, unit.src) or !sameSet(info.args, sig.type_params));
         }
     };
-    written.end = @intCast(sigs.items.len);
+    written.end = @intCast(sigs.count());
     var i: usize = written.start;
     for (units) |unit| for (unit.file.decls) |decl| if (decl == .func) {
-        const sig = &sigs.items[i];
+        const sig = sigs.edit(i);
         i += 1;
         // A capability is passed, never what a function is declared on: `time::now(io)`
         // (design/effects.md, Effects).
@@ -1606,44 +1605,43 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     try interfaceSigs(arena, diags, &resolver, &sigs);
     try constraintSigs(arena, diags, types, &sigs, nominal.start);
     try @import("wire.zig").validate(arena, diags, types, asts.items, &sigs, scopes, nominal.start, written);
-    var implementing: std.ArrayList(u32) = .fromOwnedSlice(@constCast(try conformance(arena, diags, types, nominal, sigs.items, written, fn_decls.items, &operators)));
-    try checkCleanups(arena, diags, types, nominal, sigs.items, written, &implementing);
-    if (prefix) |base| try implementing.appendSlice(arena, base.implementing);
-    for (sigs.items[written.start..written.end], fn_decls.items) |sig, f| {
+    var implementing = try conformance(arena, diags, types, nominal, &sigs, written, fn_decls.items, &operators);
+    try checkCleanups(arena, diags, types, nominal, &sigs, written, &implementing);
+    for (sigs.building()[0 .. written.end - written.start], fn_decls.items) |sig, f| {
         if (!sig.twin and sig.c_call_mark == .blocks) try checkBlocksTransport(diags, types, sig, f.params);
     }
     var builtins: std.ArrayList(u32) = .empty;
     if (prefix == null) {
-        for (sigs.items, 0..) |sig, k| if (sig.builtin() != null) try builtins.append(arena, @intCast(k));
-        try @import("interfaces.zig").builtinConformance(diags, types, sigs.items, builtins.items);
+        for (sigs.building(), 0..) |sig, k| if (sig.builtin() != null) try builtins.append(arena, @intCast(k));
+        try @import("interfaces.zig").builtinConformance(diags, types, sigs.building(), builtins.items);
     }
-    const hashing: ?C.Hashing = hashing: {
+    const hashing: ?C.Hashing = if (prefix) |base| base.hashing else hashing: {
         var fns: [5]u32 = undefined;
         for ([_][]const u8{ "std::hash_u64", "std::hash_string", "std::hash_mix", "std::os::hash_seed", "std::os::hash_bytes" }, &fns) |key, *f| {
             f.* = by_name.get(key) orelse break :hashing null;
-            if (!sigs.items[f.*].src.in_std) break :hashing null;
+            if (!sigs.get(f.*).src.in_std) break :hashing null;
         }
         break :hashing .{ .int = fns[0], .string = fns[1], .mix = fns[2], .seed = fns[3], .bytes = fns[4] };
     };
 
     // A constant takes no function's name.
-    for (consts.all()[const_start..]) |ct| {
+    for (consts.local()) |ct| {
         const key = try keyOf(arena, ct.src.prefix(), ct.decl.name.text);
         if (consts.by_name.get(key) == null) continue;
         if (by_name.get(key)) |k| {
             _ = consts.by_name.own.remove(key);
-            const f = sigs.items[k];
+            const f = sigs.get(k);
             try report(diags, ct.src, ct.decl.name.start, "duplicate-name", try diags.print("`{s}` is the name of a function, at {s}:{d}", .{ ct.decl.name.text, f.src.name, f.line }), try duplicateFix(diags, f.src, ct.src, "rename one of them: a name means one thing throughout a module"));
         }
     }
 
-    const exported = try exports(arena, diags, types, units, sigs.items, written.start);
-    const function_values = try arena.alloc(bool, sigs.items.len);
+    const exported = try exports(arena, diags, types, units, sigs.building(), written.start);
+    const function_values = try arena.alloc(bool, sigs.count());
     @memset(function_values, false);
 
     return .{
         .table = .{
-            .sigs = sigs.items,
+            .sigs = sigs.building(),
             .written = written,
             .prefix = prefix,
             .function_values = function_values,
@@ -1728,7 +1726,7 @@ fn localFunction(arena: Allocator, diags: *diag.List, types: *const Types, src: 
 
 /// Whether interface `i`, or one it extends, requires a function of the type itself,
 /// `fn Self.new()`, read from the declarations: their signatures are read after.
-fn requiresOfType(types: []const TypeInfo, i: u32) bool {
+fn requiresOfType(types: Infos, i: u32) bool {
     const it = infoAt(types, i).iface.?;
     for (it.decl.fns) |f| if (f.onSelf()) return true;
     for (it.ancestors) |a| for (infoAt(types, a).iface.?.decl.fns) |f| if (f.onSelf()) return true;
@@ -1806,7 +1804,7 @@ fn usedOnce(diags: *diag.List, types: *const Types, src: *const diag.Source, f: 
 /// Track both typed callback uses and ordinary calls: a callback's concrete
 /// parameter is a good declaration fix only when the other uses agree.
 pub fn noteCallbackTypes(table: *const Table, uses: []const @import("generics.zig").GenericUse) void {
-    for (uses) |use| for (table.sigAt(use.callee).single_type_params) |*hint| {
+    for (uses) |use| if (use.callee >= table.written.start) for (table.sigAt(use.callee).single_type_params) |*hint| {
         const t = use.args[hint.argument];
         hint.has_callback = hint.has_callback or use.callback;
         hint.concrete = if ((hint.concrete orelse t) == t) t else .err;
@@ -1814,7 +1812,7 @@ pub fn noteCallbackTypes(table: *const Table, uses: []const @import("generics.zi
 }
 
 pub fn fixCallbackTypeParameters(table: *const Table, diags: *diag.List) !void {
-    for (table.allSigs()) |sig| for (sig.single_type_params) |hint| {
+    for (table.localSigs()) |sig| for (sig.single_type_params) |hint| {
         const t = hint.concrete orelse continue;
         if (!hint.has_callback) continue;
         const p = sig.params[hint.parameter];

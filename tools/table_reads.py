@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Keep reads of shared declarations visible to the checker and lowering.
 
-Run with --write to migrate direct reads, then zig fmt the changed files. The
-rewrite expects formatted Zig and the compiler's naming conventions. A slice
-passed to a helper isn't a scan: rewrite the indexing inside the helper too.
+Run with --write to migrate indexed reads, then zig fmt the changed files.
+The rewrite expects formatted Zig and the compiler's naming conventions.
+Migrate walks by hand: a logical range can span both runs of a table.
 """
 import argparse
 import os
@@ -14,35 +14,33 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 READS = r'src/(?:checker\.zig|checker/.*\.zig|core/.*\.zig|c_exports\.zig|facts\.zig|value_types\.zig)$'
 
-# field -> indexed read, whole-table read, count. The type store also passes
-# slices to helpers, which read them through infoAt / declAt below.
-CHECKER = {
-    'sigs': ('sigAt', 'allSigs', 'sigCount'),
-    'consts.list': ('at', 'all', 'count'),
-    'types()': ('typeAt', 'allTypes', None),
-    'list.items': ('typeAt', 'allTypes', None),
-}
-LOWER = {
-    'functions': ('functionAt', 'allFunctions', 'functionCount'),
-    'types': ('typeAt', 'typeDecls', None),
-}
+# Field -> single-row accessor. A view can be passed unchanged to a helper.
+CHECKER = {'sigs': 'sigAt', 'consts.list': 'at', 'types()': 'typeAt', 'list.items': 'typeAt'}
+LOWER = {'functions': 'functionAt', 'types': 'typeAt'}
 # The lint also catches receivers not recognized by the rewrite. Ignore
 # initializers, installing the constants, and unrelated argument/call lists.
 FOR = r'(for \((?:[\w.]+(?:\(\))?, )*)'
 MODULE = r'\b(?:module|m|checked\.\?)'
 NOT_LIST = r'(?!\.(?:items|append\w*)\b|\()'
 MODULE_READ = MODULE + r'\.(?:types|functions)\b' + NOT_LIST + r'|\.functions\['
-CHECK = re.compile(MODULE_READ + r'|\.sigs\b(?! = )|consts\.list\b(?! = )|\.list\[|\.list\.items\b(?!\.len)|'
-                   r'\.(?:types|typeSlice)\(\)\[|' + FOR + r'[\w.]+\.list(?=[,)])')
-CORE = re.compile(MODULE_READ + r'|\.functions\b(?! = |\.get\()|\.types\[|\.typeDecls\(\)\[|'
+# Direct indexing, slicing and iteration of either run bypass the read
+# hook, as do lookups in a sparse overlay. allTypes() already notes a scan.
+INDEX = r'\[(?![^\]\n]*\.\.)'
+DIRECT = (MODULE_READ + r'|\.frozen\[|(?<!\.allTypes\(\))\.local\[|\.local\.items\b'
+          + r'|\.changed(?:\.\?)?\.(?:get\w*|contains|iterator|valueIterator|values)\('
+          + r'|\.typeDecls\(\)\[|' + FOR + r'[\w.]+\.typeDecls\(\)(?=[,)])'
+          + '|' + FOR + r'[\w.]+(?:\(\))?(?<!\.allTypes\(\))\.(?:frozen|local)(?=[,)])')
+CHECK = re.compile(DIRECT + r'|\.sigs\b(?! = )|consts\.list\b(?! = )|\.list\[|\.list\.items\b(?!\.len)|'
+                   r'\.(?:types|typeSlice)\(\)\[|' + FOR + r'[\w.]+\.(?:types|typeSlice)\(\)(?=[,)])|' + FOR + r'[\w.]+\.list(?=[,)])')
+CORE = re.compile(DIRECT + r'|\.functions\b(?! = |\.get\(|\.local = )|\.types\[|'
                   + FOR + r'[\w.]+\.types(?=[,)])')
 OTHER = re.compile(r'\b(?:ta\.list\[?|calls(?:\.\?)?\.list\.items|sel\.types\[)$')
 # A type slice can be passed unchanged to another helper. At its use, match
 # the declaration in the same function: `types` can also be argument types.
-PARAM = re.compile(r'\b(\w+): \[\](?:const )?(?:@import\("types\.zig"\)\.|\w+\.)?TypeInfo\b(?!\.)')
-DECL_PARAM = re.compile(r'\b(\w+): \[\](?:const )?(?:C\.)?TypeDecl\b(?!\.)')
+PARAM = re.compile(r'\b(\w+): (?:(?:\w+\.)?Infos|\[\](?:const )?(?:@import\("types\.zig"\)\.|\w+\.)?TypeInfo)\b(?!\.)')
+DECL_PARAM = re.compile(r'\b(\w+): (?:(?:C\.)?Decls|\[\](?:const )?(?:C\.)?TypeDecl)\b(?!\.)')
 CORE_TYPES = re.compile(r'\b(\w+): (?:\w+\.)?Types\b')
-FN_PARAM = re.compile(r'\b(\w+): \[\](?:const )?C\.Function\b(?!\.)')
+FN_PARAM = re.compile(r'\b(\w+): (?:\*(?:const )?C\.Functions|\[\](?:const )?C\.Function)\b(?!\.)')
 LOCAL = re.compile(r'(?:const|var) (\w+) = [\w.]+\.(?:types|typeSlice|allTypes)\(\)')
 DECL_LOCAL = re.compile(r'(?:const|var) (\w+) = [\w.]+\.typeDecls\(\)')
 FN_LOCAL = re.compile(r'(?:const|var) (\w+) = (?:\w+\.)*functions\.items;')
@@ -76,7 +74,7 @@ def indexed(text, pattern, replacement):
 
 
 def fields(text, checker):
-    for field, (at, walk, count) in (CHECKER | LOWER if checker else LOWER).items():
+    for field, at in (CHECKER | LOWER if checker else LOWER).items():
         if field not in text:
             continue
         if field == 'consts.list':
@@ -91,39 +89,16 @@ def fields(text, checker):
         # Include the path before the receiver when removing an address-of.
         pattern = re.compile(r'\b((?:\w+\.)*)' + access + r'(?=\[)')
         text = indexed(text, pattern, lambda m, i: f'{m[1]}{m[2]}.{at}({i})')
-        if count:
-            text = re.sub(access + r'\.len\b', rf'\1.{count}()', text)
-        if field in CHECKER and not count:
-            text = re.sub(access + r'(?=\[)', rf'\1.{walk}()', text)
-            if field == 'list.items':
-                text = re.sub(access, r'\1.typeSlice()', text)
-        else:
-            text = re.sub(access + r'(?! = )', rf'\1.{walk}()', text)
     return text
 
 
-def slice_reads(text, names, at, walk):
-    if not names:
-        return text
-    name = '(' + '|'.join(map(re.escape, sorted(names))) + ')'
-    pattern = re.compile(r'(?<![\w.])' + name + r'(?=\[)')
-    text = indexed(text, pattern, lambda m, i: f'{at}({m[1]}, {i})')
-    # After single-row reads, any remaining subscript here is a range.
-    return re.sub(FOR + name + r'(?=[,)\[])', rf'\1{walk}(\2)', text)
-
-
-def helpers(text, checker):
-    if checker:
-        text = re.sub(FOR + r'([\w.]+)\.(?:types|typeSlice)\(\)(?=[,)])', r'\1\2.allTypes()', text)
-    text = re.sub(FOR + r'([\w.]+\.typeDecls\(\))(?=[,)\[])', r'\1allDecls(\2)', text)
-    if not any(word in text for word in ('types[', 'infos[', 'TypeInfo', 'TypeDecl', 'Types',
-                                         'functions.items', 'C.Function', 'typeDecls(')) and not LOCAL.search(text):
-        return text
+def views(text, checker):
     # A local struct's methods can reuse a parameter name for unrelated
     # slices. Keep each method separate, without losing the outer slices.
     parts = re.split(r'(?m)(?=^ *(?:pub )?(?:inline )?fn \w+\()', text)
     outer = set()
-    for n, part in enumerate(parts):
+    for part in parts:
+        groups = {}
         decls = set(DECL_LOCAL.findall(part)) | set(DECL_PARAM.findall(part))
         if checker:
             names = set(LOCAL.findall(part)) | set(PARAM.findall(part))
@@ -132,28 +107,35 @@ def helpers(text, checker):
             else:
                 outer = names.copy()
             names.update(('w.types', 's.infos'))
-            part = slice_reads(part, names, 'infoAt', 'allInfos')
+            groups['infoAt'] = names
             # Before module assembly the function list is still growing.
             functions = set(FN_PARAM.findall(part)) | set(FN_LOCAL.findall(part))
             if 'functions[' in part:
                 functions.add('functions')
             if 'functions.items' in part:
                 functions.update(re.findall(r'\b(?:\w+\.)*functions\.items\b', part))
-            part = slice_reads(part, functions, 'C.functionRow', 'C.functionRows')
+            groups['C.functionRow'] = functions
             if 's.types[' in part:
                 decls.add('s.types')
         else:
             decls.update(CORE_TYPES.findall(part))
             decls.update(('types', 'b.types'))
-        parts[n] = slice_reads(part, decls, 'declAt', 'allDecls')
-    return ''.join(parts)
+        groups['declAt'] = decls
+        yield part, {at: '(' + '|'.join(map(re.escape, sorted(names))) + ')'
+                     for at, names in groups.items() if names}
 
 
 def rewrite(text, checker, path):
-    text = helpers(fields(text, checker), checker)
-    for fn in ('infoAt', 'allInfos', 'declAt', 'allDecls'):
+    parts = []
+    for part, groups in views(fields(text, checker), checker):
+        for at, name in groups.items():
+            pattern = re.compile(r'(?<![\w.])' + name + r'(?=\[)')
+            part = indexed(part, pattern, lambda m, i: f'{at}({m[1]}, {i})')
+        parts.append(part)
+    text = ''.join(parts)
+    for fn in ('infoAt', 'declAt'):
         if f'{fn}(' in text and f'const {fn} =' not in text:
-            source = 'checker/tables.zig' if fn in ('infoAt', 'allInfos') else 'checked.zig'
+            source = 'checker/tables.zig' if fn == 'infoAt' else 'checked.zig'
             import_path = os.path.relpath(ROOT / 'src' / source, path.parent)
             pos = re.search(r'(?m)^(?:pub )?(?:const|fn) ', text).start()
             text = text[:pos] + f'const {fn} = @import("{import_path}").{fn};\n' + text[pos:]
@@ -165,11 +147,13 @@ def findings(text, checker):
         prefix = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
         if '//' not in prefix and not OTHER.search(prefix + m[0]):
             yield text.count('\n', 0, m.start()) + 1, m[0]
-    fixed = helpers(text, checker)
-    if fixed != text:
-        for i, (before, after) in enumerate(zip(text.splitlines(), fixed.splitlines()), 1):
-            if before != after:
-                yield i, before.strip()
+    line = 1
+    for part, groups in views(text, checker):
+        for name in groups.values():
+            pattern = r'(?<![\w.])' + name + INDEX + '|' + FOR + name + r'(?=[,)\[])'
+            for match in re.finditer(pattern, part):
+                yield line + part.count('\n', 0, match.start()), match[0]
+        line += part.count('\n')
 
 
 def main():

@@ -1517,7 +1517,7 @@ pub fn fixedBy(c: *Checker) ?[]const u8 {
 /// no fix of this package's code edits. `by` is spelled as the body's function's own module
 /// writes it (see `Signature.fixed_by`).
 fn theirs(c: *Checker, by: []const u8) bool {
-    for (c.table.allTypes()) |info| if (info.iface != null and std.mem.eql(u8, spelledIn(c.sig.?.src, info.src, info.name), by)) {
+    for (@import("../tables.zig").allInfos(c.table.types())) |run| for (run) |info| if (info.iface != null and std.mem.eql(u8, spelledIn(c.sig.?.src, info.src, info.name), by)) {
         return info.src.in_std or if (info.src.package) |p| p.dep else false;
     };
     // One the table doesn't hold, as `std::Cleanup`, the compiler gives.
@@ -1826,7 +1826,8 @@ const Chain = struct {
             // Counter)`, is called as it is declared: its fix comes first, and writes each
             // call on the value.
             if (sig.on_value and decl.value == null) up.unsure = true;
-            if (sig.on_value) for (c.table.allSigs()) |*other| {
+            if (sig.on_value) for (0..c.table.sigCount()) |candidate| {
+                const other = c.table.sigAt(candidate);
                 if (other != sig and other.on_value and std.mem.eql(u8, other.short, sig.short)) up.unsure = true;
             };
             const calls = try callsOf(c.arena, c.table.units, .{ .name = sig.short, .owner = decl.owner, .on_value = sig.on_value, .public = sig.public, .arity = sig.params.len - @intFromBool(sig.on_value), .src = sig.src });
@@ -1896,7 +1897,7 @@ const Chain = struct {
 
     /// The signature of `f`, of the file `src`.
     fn sigOf(up: *const Chain, src: *const diag.Source, f: *const ast.Fn) ?*const Signature {
-        for (up.c.table.allSigs()) |*s| if (s.src == src and s.name_start == f.name.start) return s;
+        for (up.c.table.localSigs()) |*s| if (s.src == src and s.name_start == f.name.start) return s;
         return null;
     }
 

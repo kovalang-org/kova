@@ -57,7 +57,7 @@ fn checkDeclaration(table: *const Table, field: Field, d: *Default) error{OutOfM
         if (!try checkMembers(&c, d, d.value.?, p, from, to, 0)) d.value = c.err_expr;
     };
     for (c.types.items) |k| table.type_used[k] = true;
-    for (c.consts.items) |k| table.consts.at(k).used = true;
+    for (c.consts.items) |k| table.consts.markUsed(k);
 }
 
 /// Split on a parameter only when folding actually needs it. This checks

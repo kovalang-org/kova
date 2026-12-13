@@ -102,7 +102,7 @@ pub fn requiresRow(role: F.Point.Role) bool {
 
 const TestContext = struct {
     fn declaredTypes(_: TestContext) @import("values.zig").Types {
-        return &.{};
+        return .{};
     }
 
     fn actionEffect(_: TestContext, action: F.Action) Effect {

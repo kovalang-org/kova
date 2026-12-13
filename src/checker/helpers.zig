@@ -1,6 +1,7 @@
 //! Shared helpers: functions three subjects or more use: facts about expressions as written, names
 //! and text.
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -61,7 +62,7 @@ pub fn isArrayType(written: []const u8) bool {
 /// directly or in an `export struct` it holds (design/c-abi.md, A C handle). A handle is
 /// an owner: it moves, and has no `clone` of the compiler's. Null for any other type,
 /// `std`'s exempt.
-pub fn handlePointer(types: []const TypeInfo, info: TypeInfo) ?*const TypeInfo.Field {
+pub fn handlePointer(types: Infos, info: TypeInfo) ?*const TypeInfo.Field {
     if (info.src.in_std or info.exported or info.param or info.c_record != null) return null;
     for (info.fields) |*f| if (holdsPointer(types, f.type)) return f;
     for (info.variants orelse &.{}) |v| for (v.fields) |*f| if (holdsPointer(types, f.type)) return f;
@@ -71,13 +72,13 @@ pub fn handlePointer(types: []const TypeInfo, info: TypeInfo) ?*const TypeInfo.F
 /// Whether a value of type `t` holds a raw pointer in place: is one, an optional of one,
 /// an array of them, or an `export struct` or a C struct holding one (see `handlePointer`);
 /// a C function pointer is none.
-pub fn holdsPointer(types: []const TypeInfo, t: Type) bool {
+pub fn holdsPointer(types: Infos, t: Type) bool {
     var visited: Visited = .{};
     defer visited.deinit();
     return pointerWithin(types, t, null, &visited);
 }
 
-fn pointerWithin(types: []const TypeInfo, t: Type, path: ?*const TypePath, visited: *Visited) bool {
+fn pointerWithin(types: Infos, t: Type, path: ?*const TypePath, visited: *Visited) bool {
     const i = t.base().namedIndex() orelse return false;
     if (visited.met(i, path)) return false;
     const here: TypePath = .{ .index = i, .parent = path };
@@ -134,7 +135,7 @@ pub const TypePath = struct {
 /// Whether `decl` is a generic struct or enum of a package's, whose type arguments hold no
 /// raw pointer (`Types.pointerArgText`): not `std`'s, nor the compiler's `Ptr<T>`, `[N]T`, a
 /// function type or a slice.
-pub fn pointerParam(types: []const TypeInfo, decl: u32) bool {
+pub fn pointerParam(types: Infos, decl: u32) bool {
     const d = infoAt(types, decl).*;
     return d.generic == decl and !d.src.in_std and !d.exported and !d.pointer and d.array == null and d.func == null and d.iface == null;
 }
@@ -142,7 +143,7 @@ pub fn pointerParam(types: []const TypeInfo, decl: u32) bool {
 /// The first instance in `t`, a type a body is given, of a package's generic struct or
 /// enum with a type argument that holds a raw pointer (see `pointerParam`): its
 /// declaration, the type parameter, the type argument and the instance. Null when none.
-pub fn pointerInstance(types: []const TypeInfo, t: Type) ?struct { decl: u32, param: Type, arg: Type, instance: Type } {
+pub fn pointerInstance(types: Infos, t: Type) ?struct { decl: u32, param: Type, arg: Type, instance: Type } {
     if (t == .err) return null;
     const b = t.base();
     if (b.isUnion()) return pointerInstance(types, b.unionValue()) orelse pointerInstance(types, b.unionError());
@@ -164,7 +165,7 @@ pub fn pointerInstance(types: []const TypeInfo, t: Type) ?struct { decl: u32, pa
 /// generic type, a type argument that is or holds a C struct, as `Pair<c::struct_stat>`.
 /// Any other `c::` type is no type argument of it (see `cTypedefArgument`). Null for any
 /// other, `std`'s, an `export struct`'s and a C struct's.
-pub fn cOwner(types: []const TypeInfo, info: TypeInfo) ?COwner {
+pub fn cOwner(types: Infos, info: TypeInfo) ?COwner {
     if (info.src.in_std or info.exported or info.param or info.c_record != null or info.pointer or info.array != null or info.func != null or info.iface != null) return null;
     for (info.fields) |*f| if (f.c_written != null) return .{ .field = f };
     for (info.variants orelse &.{}) |v| for (v.fields) |*f| if (f.c_written != null) return .{ .field = f };
@@ -180,7 +181,7 @@ pub fn cOwner(types: []const TypeInfo, info: TypeInfo) ?COwner {
 /// from one instantiated with the number, so it can't give that instance owner semantics; and
 /// it may be a pointer on another target, where it is `pointer-argument`. A C struct makes
 /// an instance of its own (see `cOwner`), and a raw pointer has its own error.
-pub fn cTypedefArgument(types: []const TypeInfo, decl: u32, arg: Type, written: []const u8) bool {
+pub fn cTypedefArgument(types: Infos, decl: u32, arg: Type, written: []const u8) bool {
     return pointerParam(types, decl) and namesC(written) and !namesCRecord(types, arg) and !holdsPointer(types, arg);
 }
 
@@ -191,7 +192,7 @@ pub const COwner = union(enum) {
 
 /// Whether type `t` is or holds a C struct where it is written, as `?c::struct_stat`,
 /// `[2]c::struct_iovec` or `Ptr<c::FILE>` (see `cOwner`).
-fn namesCRecord(types: []const TypeInfo, t: Type) bool {
+fn namesCRecord(types: Infos, t: Type) bool {
     if (t == .err) return false;
     const b = t.base();
     if (b.isUnion()) return namesCRecord(types, b.unionValue()) or namesCRecord(types, b.unionError());
@@ -239,16 +240,16 @@ pub const Plain = union(enum) {
     };
 };
 
-pub fn isPlainIn(types: []TypeInfo, t: Type) bool {
+pub fn isPlainIn(types: Infos, t: Type) bool {
     return classifyPlain(types, t) == .plain;
 }
 
-pub fn classifyPlain(types: []TypeInfo, t: Type) Plain {
+pub fn classifyPlain(types: Infos, t: Type) Plain {
     const p = plainAt(types, t);
     return if (p == .cycle) .unknown else p;
 }
 
-fn plainAt(types: []TypeInfo, t: Type) Plain {
+fn plainAt(types: Infos, t: Type) Plain {
     const b = t.base();
     if (b.isUnion()) {
         const value = b.unionValue();
@@ -271,13 +272,16 @@ fn plainAt(types: []TypeInfo, t: Type) Plain {
     if (b == .string) return .string;
     const s = b.namedIndex() orelse return .plain;
     if (heldOf(types, s)) |h| return h.plain;
+    // The frozen graph is acyclic by value. Unsettled shells have no
+    // cached answer; even their temporary visit state must stay read-only.
+    if (s < types.frozen.len) return plainNamed(types, s);
     if (infoAt(types, s).held == .walking) return .cycle;
     infoAt(types, s).held = .walking;
     defer infoAt(types, s).held = .unknown;
     return plainNamed(types, s);
 }
 
-fn plainNamed(types: []TypeInfo, s: u32) Plain {
+fn plainNamed(types: Infos, s: u32) Plain {
     const info = infoAt(types, s);
     // A type parameter may be any type, so a generic body copies none for free, but one
     // that a numeric constraint holds to the built-in numbers, or `std::simd`'s to the vectors.
@@ -311,21 +315,21 @@ fn plainNamed(types: []TypeInfo, s: u32) Plain {
 /// a `bool`, a `String`, a slice, such a struct or enum, or an optional of one; an array,
 /// a pointer, a function value or a type of C's lies in place, or holds what a copy
 /// doesn't. A struct literal that holds a view is of such a type (design/memory.md, Returning a view).
-pub fn viewCopiesIn(types: []TypeInfo, t: Type) bool {
+pub fn viewCopiesIn(types: Infos, t: Type) bool {
     return viewCopiesAt(types, t, 0);
 }
 
 /// The most structs and enums `viewCopiesAt` goes into past the first.
 const copies_depth = 16;
 
-fn viewCopiesAt(types: []TypeInfo, t: Type, depth: u32) bool {
+fn viewCopiesAt(types: Infos, t: Type, depth: u32) bool {
     if (depth > copies_depth) return false;
     const s = t.namedIndex() orelse return false;
     if (heldOf(types, s)) |h| return h.copies and depth + h.copies_depth <= copies_depth;
     return copiesNamed(types, s, depth);
 }
 
-fn copiesNamed(types: []TypeInfo, s: u32, depth: u32) bool {
+fn copiesNamed(types: Infos, s: u32, depth: u32) bool {
     if (!copiesHere(types, s)) return false;
     const info = infoAt(types, s).*;
     for (info.fields) |f| if (!fieldCopiesAt(types, f, depth)) return false;
@@ -334,7 +338,7 @@ fn copiesNamed(types: []TypeInfo, s: u32, depth: u32) bool {
 }
 
 /// Whether struct or enum `s` keeps its views copies, but for its fields.
-fn copiesHere(types: []const TypeInfo, s: u32) bool {
+fn copiesHere(types: Infos, s: u32) bool {
     const info = infoAt(types, s).*;
     if (info.open or info.param or info.pointer or info.iface != null or info.func != null or info.array != null or info.c_record != null or info.drops or info.used_up != null) return false;
     if (std.mem.eql(u8, infoAt(types, info.decl(s)).name, slice_decl)) return false;
@@ -342,18 +346,18 @@ fn copiesHere(types: []const TypeInfo, s: u32) bool {
 }
 
 /// Whether field `f` keeps its type's views copies (see `viewCopiesIn`).
-pub fn fieldCopies(types: []TypeInfo, f: TypeInfo.Field) bool {
+pub fn fieldCopies(types: Infos, f: TypeInfo.Field) bool {
     return fieldCopiesAt(types, f, 0);
 }
 
-fn fieldCopiesAt(types: []TypeInfo, f: TypeInfo.Field, depth: u32) bool {
+fn fieldCopiesAt(types: Infos, f: TypeInfo.Field, depth: u32) bool {
     const b = copiesInto(types, f) orelse return !f.indirect and !f.type.base().isUnion();
     return viewCopiesAt(types, b, depth + 1);
 }
 
 /// The struct or enum field `f` keeps its views copies if, which `viewCopiesAt` goes into;
 /// null where it does or doesn't by itself (see `fieldCopiesAt`).
-fn copiesInto(types: []const TypeInfo, f: TypeInfo.Field) ?Type {
+fn copiesInto(types: Infos, f: TypeInfo.Field) ?Type {
     if (f.indirect) return null;
     const b = f.type.base();
     if (b.isUnion() or b == .string) return null;
@@ -377,11 +381,11 @@ pub const Held = struct {
 /// the walk is made afresh. Each type it holds is worked out first, so each is walked
 /// once. A type that holds itself in place, only in a module with an error before
 /// `checkCycles` makes the cycle's last field `.err`, is never kept.
-pub fn heldOf(types: []TypeInfo, s: u32) ?*const Held {
+pub fn heldOf(types: Infos, s: u32) ?*const Held {
     switch (infoAt(types, s).held) {
         .known => |*h| return h,
         .walking => return null,
-        .unknown => if (!infoAt(types, s).settled) return null,
+        .unknown => if (s < types.frozen.len or !infoAt(types, s).settled) return null,
     }
     infoAt(types, s).held = .walking;
     const info = infoAt(types, s);
@@ -415,12 +419,12 @@ fn listAt(info: *const TypeInfo, k: usize) []const TypeInfo.Field {
 }
 
 /// Whether each type `fields` hold in place has its `Held` (see `heldOf`).
-fn heldWithin(types: []TypeInfo, fields: []const TypeInfo.Field) bool {
+fn heldWithin(types: Infos, fields: []const TypeInfo.Field) bool {
     for (fields) |f| if (!f.indirect and !heldIn(types, f.type)) return false;
     return true;
 }
 
-fn heldIn(types: []TypeInfo, t: Type) bool {
+fn heldIn(types: Infos, t: Type) bool {
     const b = t.base();
     if (b.isUnion()) return heldIn(types, b.unionValue()) and heldIn(types, b.unionError());
     const s = b.namedIndex() orelse return true;
@@ -885,13 +889,13 @@ test "Held: kept once settled, as the walk answers, a wide tree in linear time" 
             .{ .{ .name = "l", .start = 0, .type = Type.ofNamed(@intCast(k - 1)) }, .{ .name = "r", .start = 0, .type = Type.ofNamed(@intCast(k - 1)) } };
         types[k] = .{ .name = "N", .src = &src, .name_start = 0, .line = 0, .in_test_file = false, .fields = fields[k][0..if (k == 0) 1 else 2], .settled = true };
     }
-    try std.testing.expect(isPlainIn(&types, Type.ofNamed(n)));
+    try std.testing.expect(isPlainIn(.init(&types), Type.ofNamed(n)));
     for (&types) |*info| try std.testing.expect(info.held == .known and info.held.known.plain == .plain);
     // A view copies as far as `viewCopiesAt` goes: 16 structs below the first.
-    for (0..n + 1) |k| try std.testing.expectEqual(k <= copies_depth, viewCopiesIn(&types, Type.ofNamed(@intCast(k))));
-    try std.testing.expectEqual(@as(u32, n), heldOf(&types, n).?.copies_depth);
+    for (0..n + 1) |k| try std.testing.expectEqual(k <= copies_depth, viewCopiesIn(.init(&types), Type.ofNamed(@intCast(k))));
+    try std.testing.expectEqual(@as(u32, n), heldOf(.init(&types), n).?.copies_depth);
     // Unsettled types use the uncached walk, which must agree with the cached facts.
     for (types[0..18]) |*t| t.* = .{ .name = t.name, .src = t.src, .name_start = 0, .line = 0, .in_test_file = false, .fields = t.fields };
-    for (0..18) |k| try std.testing.expectEqual(k <= copies_depth, viewCopiesIn(&types, Type.ofNamed(@intCast(k))));
-    try std.testing.expect(heldOf(&types, 17) == null);
+    for (0..18) |k| try std.testing.expectEqual(k <= copies_depth, viewCopiesIn(.init(&types), Type.ofNamed(@intCast(k))));
+    try std.testing.expect(heldOf(.init(&types), 17) == null);
 }

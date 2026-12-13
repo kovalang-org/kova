@@ -1,6 +1,7 @@
 //! Moves and ownership: state save and restore, moving values and parts, coercion, copy fixes,
 //! moved-value errors.
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const optionalHandle = @import("exports.zig").optionalHandle;
@@ -1686,7 +1687,7 @@ pub fn copyInto(c: *Checker, start: []const u8, e: *const ast.Expr, t: Type) !?[
 /// A `moved` error explains why a type isn't plain when the writer declares its
 /// fields: a field added in one module can turn a copy in another into a move
 /// (design/memory.md, Costs accepted). An array is as its items are.
-fn explainMove(types: []const TypeInfo, t: Type) bool {
+fn explainMove(types: Infos, t: Type) bool {
     const s = t.base().namedIndex() orelse return false;
     const info = infoAt(types, s);
     if (info.array != null and info.generic != s) return explainMove(types, info.args[0]);

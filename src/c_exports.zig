@@ -9,7 +9,7 @@ const primitiveCType = @import("c_type_spelling.zig").primitiveCType;
 
 /// The name of type `t` as an error at the entry says it, and the header: a number's, or a
 /// struct's or an enum's own, without its module's.
-pub fn typeName(types: []const C.TypeDecl, t: C.Type) []const u8 {
+pub fn typeName(types: C.Decls, t: C.Type) []const u8 {
     const i = t.base().namedIndex() orelse return @tagName(t);
     const name = declAt(types, i).name;
     return if (std.mem.lastIndexOf(u8, name, "::")) |k| name[k + 2 ..] else name;
@@ -19,7 +19,7 @@ pub fn typeName(types: []const C.TypeDecl, t: C.Type) []const u8 {
 /// `export fn` type as written, a `c.h` function pointer type by its typedef's name, which may
 /// be null with no `?`. Read from declarations alone: the signature an `export fn` type points
 /// to is never compiled, so it has no layout.
-pub fn rawTypeName(a: std.mem.Allocator, types: []const C.TypeDecl, t: C.Type) ![]const u8 {
+pub fn rawTypeName(a: std.mem.Allocator, types: C.Decls, t: C.Type) ![]const u8 {
     const to = declAt(types, t.base().namedIndex().?).pointee.?;
     if (to.namedIndex()) |k| if (declAt(types, k).c_signature != null) return declAt(types, k).name;
     if (to == .void) return "AnyPtr";
@@ -31,7 +31,7 @@ pub fn rawTypeName(a: std.mem.Allocator, types: []const C.TypeDecl, t: C.Type) !
 
 /// What the raw pointer `t`, `Ptr<T>` or `?Ptr<T>`, points to, as the header writes it, then the
 /// space before its `*`: `uint32_t `, `void `, `uint8_t *` of a `?Ptr<?Ptr<u8>>`.
-fn pointee(w: *Writer, types: []const C.TypeDecl, t: C.Type) Writer.Error!void {
+fn pointee(w: *Writer, types: C.Decls, t: C.Type) Writer.Error!void {
     const p = if (t.isOptional()) t.item() else t;
     const to = declAt(types, p.namedIndex().?).pointee.?;
     if (to == .void) return w.writeAll("void ");
@@ -44,12 +44,12 @@ fn pointee(w: *Writer, types: []const C.TypeDecl, t: C.Type) Writer.Error!void {
 
 /// Of `t`, `*` or `?*` to an `export fn` type, the pointer as the header writes it (see
 /// `C.TypeDecl.export_fn`); null for any other type.
-pub fn fnHeader(types: []const C.TypeDecl, t: C.Type) ?[]const u8 {
+pub fn fnHeader(types: C.Decls, t: C.Type) ?[]const u8 {
     return if (fnOf(types, t)) |x| x.header else null;
 }
 
 /// The `export fn` type `t` is `*` or `?*` to; null for any other raw pointer.
-pub fn fnOf(types: []const C.TypeDecl, t: C.Type) ?*const C.ExportFn {
+pub fn fnOf(types: C.Decls, t: C.Type) ?*const C.ExportFn {
     const p = if (t.isOptional()) t.item() else t;
     const to = declAt(types, p.namedIndex().?).pointee.?;
     return declAt(types, to.namedIndex() orelse return null).export_fn;
@@ -58,7 +58,7 @@ pub fn fnOf(types: []const C.TypeDecl, t: C.Type) ?*const C.ExportFn {
 /// The types of ours that `x`, an `export fn` type, and each one it takes, name in the
 /// header: with `any`, each handle declared (see `opaqueStruct`); without, each `export
 /// struct` defined.
-fn fnTypes(w: *Writer, types: []const C.TypeDecl, declared: []bool, x: *const C.ExportFn, any: ?*bool) !void {
+fn fnTypes(w: *Writer, types: C.Decls, declared: []bool, x: *const C.ExportFn, any: ?*bool) !void {
     for (x.params, x.kinds) |p, k| switch (k.kind) {
         .handle => if (any) |a| try opaqueStruct(w, types, declared, p.type.base(), a),
         .value, .pointer => if (any == null) try exportStruct(w, types, declared, p.type),
@@ -102,7 +102,7 @@ const Param = struct {
 const Proto = struct {
     f: C.Function,
     x: C.Export,
-    types: []const C.TypeDecl,
+    types: C.Decls,
 
     pub fn format(p: Proto, w: *Writer) Writer.Error!void {
         if (p.f.ret) |r| switch (p.x.ret) {
@@ -142,7 +142,7 @@ const Proto = struct {
 
 const Ty = struct {
     t: C.Type,
-    types: []const C.TypeDecl,
+    types: C.Decls,
     read_only: bool = false,
 
     pub fn format(t: Ty, w: *Writer) Writer.Error!void {
@@ -193,7 +193,7 @@ pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []co
     const declared = try arena.alloc(bool, types.len);
     @memset(declared, false);
     var opaque_ = false;
-    for (module.allFunctions()) |f| {
+    for (module.localFunctions()) |f| {
         const x = f.exported orelse continue;
         if (!x.header) continue;
         for (x.params, f.body.locals[0..x.params.len]) |p, l| switch (p.kind) {
@@ -204,10 +204,10 @@ pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []co
         };
         if (x.ret != .value) try opaqueStruct(w, types, declared, f.ret.?.base(), &opaque_);
     }
-    for (allDecls(types), 0..) |d, i| if (d.header) try structDef(w, types, declared, @intCast(i));
+    for (types.frozen.len..types.len) |i| if (declAt(types, i).header) try structDef(w, types, declared, @intCast(i));
     // An `export struct` a function names of a module that isn't public, or a dependency's,
     // which its own header would define.
-    for (module.allFunctions()) |f| {
+    for (module.localFunctions()) |f| {
         const x = f.exported orelse continue;
         if (!x.header) continue;
         for (x.params, f.body.locals[0..x.params.len]) |p, l| switch (p.kind) {
@@ -217,7 +217,7 @@ pub fn header(arena: std.mem.Allocator, w: *Writer, module: C.Module, name: []co
         };
         if (x.ret == .value) if (f.ret) |r| try exportStruct(w, types, declared, r);
     }
-    for (module.allFunctions()) |f| {
+    for (module.localFunctions()) |f| {
         const x = f.exported orelse continue;
         if (!x.header) continue;
         try w.writeAll("\n");
@@ -291,7 +291,7 @@ test IntMacro {
 
 /// Declares the struct or enum `t`, which C holds a handle to, as an opaque struct, once:
 /// `typedef struct Cache Cache;`, after a blank line before the first.
-fn opaqueStruct(w: *Writer, types: []const C.TypeDecl, declared: []bool, t: C.Type, any: *bool) !void {
+fn opaqueStruct(w: *Writer, types: C.Decls, declared: []bool, t: C.Type, any: *bool) !void {
     const i = t.namedIndex().?;
     if (declared[i]) return;
     declared[i] = true;
@@ -301,14 +301,14 @@ fn opaqueStruct(w: *Writer, types: []const C.TypeDecl, declared: []bool, t: C.Ty
 }
 
 /// Defines `t`, once, if it is an `export struct` (see `structDef`).
-fn exportStruct(w: *Writer, types: []const C.TypeDecl, declared: []bool, t: C.Type) !void {
+fn exportStruct(w: *Writer, types: C.Decls, declared: []bool, t: C.Type) !void {
     const i = t.namedIndex() orelse return;
     if (declAt(types, i).exported) try structDef(w, types, declared, i);
 }
 
 /// Defines `export struct` `i`, once, after those its fields hold: its fields in order,
 /// which is C's layout of it.
-fn structDef(w: *Writer, types: []const C.TypeDecl, declared: []bool, i: u32) !void {
+fn structDef(w: *Writer, types: C.Decls, declared: []bool, i: u32) !void {
     if (declared[i]) return;
     declared[i] = true;
     const d = declAt(types, i).*;

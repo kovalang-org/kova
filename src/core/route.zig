@@ -496,7 +496,7 @@ fn writeGap(out: *Io.Writer, p: *const plan.Plan, gap: plan.Gap, target: Target)
     const whole = std.mem.eql(u8, gap.entry, "image") or std.mem.eql(u8, gap.entry, "tests");
     const index = gap.function orelse if (whole) null else named: {
         var found: ?u32 = null;
-        for (p.module.allFunctions(), 0..) |fun, i| if (!fun.generic and std.mem.eql(u8, fun.name, gap.entry)) {
+        for (p.module.localFunctions(), p.module.firstLocal()..) |fun, i| if (!fun.generic and std.mem.eql(u8, fun.name, gap.entry)) {
             if (found != null) break :named null;
             found = @intCast(i);
         };
@@ -549,7 +549,7 @@ fn writeGap(out: *Io.Writer, p: *const plan.Plan, gap: plan.Gap, target: Target)
 
 /// Whether a parameter or the result of `f` is too large for the target: its
 /// signature has no layout.
-fn tooLarge(types: []const C.TypeDecl, f: C.Function) bool {
+fn tooLarge(types: C.Decls, f: C.Function) bool {
     if (f.ret) |ret| if (C.sizeOf(types, ret) > @import("values.zig").max_extent) return true;
     for (f.body.locals[0..f.params]) |local| if (C.sizeOf(types, local.type) > @import("values.zig").max_extent) return true;
     return false;

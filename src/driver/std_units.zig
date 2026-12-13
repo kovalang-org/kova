@@ -123,6 +123,7 @@ pub const StdUnits = struct {
     reach: [std_modules.len]bool = @splat(false),
     /// Each file of a module reached, as the reach reads it (`std_reach.zig`).
     parts: [std_files.len]?std_reach.Parts = @splat(null),
+    link: ?[]const std_reach.Parts = null,
     /// The modules whose files name their own lines in panics (`diag.Source.own_lines`).
     internals: []const []const u8 = &.{},
     /// Whether a file of the text `kova` carries leaves its function bodies unread until a
@@ -192,7 +193,7 @@ pub const StdUnits = struct {
     pub fn checkingInput(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit, options: *checker.CheckOptions, split: bool) ![]const checker.Unit {
         if (split and options.std_prefix == null and options.purpose == .fast) options.std_prefix = try s.prepare(arena);
         if (options.std_prefix) |prefix| {
-            for (&s.parsed, prefix.units) |*slot, u| slot.* = u;
+            s.link = prefix.link;
             var link: std.ArrayList([]const u8) = .empty;
             if (options.emit or options.purpose == .complete) {
                 try s.demand(arena, diags, files);
@@ -243,7 +244,12 @@ pub const StdUnits = struct {
                 if (s.reach[m]) continue;
                 s.reach[m] = true;
                 for (std_files, 0..) |f, k| if (std.mem.eql(u8, f.module, path)) {
-                    const parts = try std_reach.partsOf(arena, (try s.unit(arena, diags, k)).file, std_modules, @intCast(m));
+                    const parts = if (s.link) |link| std_reach.Parts{
+                        .always = link[k].always,
+                        .parts = try arena.dupe(std_reach.Part, link[k].parts),
+                        .order = &.{},
+                        .first = &.{},
+                    } else try std_reach.partsOf(arena, (try s.unit(arena, diags, k)).file, std_modules, @intCast(m));
                     s.parts[k] = parts;
                     for (parts.always) |n| try queue.append(arena, std_modules[n]);
                 };
@@ -276,8 +282,7 @@ pub fn writePrefixImage(a: Allocator, io: Io, env: *const std.process.Environ.Ma
     var all: StdUnits = .{ .c = &c };
     const prefix = try all.prepare(a) orelse return error.InvalidEmbeddedStd;
     const artifact = @import("../std_artifact.zig");
-    const headers = try @import("../std_pack.zig").headerHashes(prefix.table.units) orelse return error.InvalidEmbeddedStd;
-    const bytes = try @import("../std_prefix_image.zig").encode(a, &headers, .initFill(""));
+    const bytes = try @import("../std_prefix_image.zig").encode(a, &prefix.table.leaves.?.headers, .initFill(""));
     try artifact.install(io, args[0], bytes);
     return 0;
 }
@@ -449,7 +454,7 @@ test "two packages in either order share read-only library templates and synthet
         \\    var x = Reader{ .. }
         \\    x->get().* += 1
         \\    let y: Reader = x + x
-        \\    if total(x, y) != 9 { panic("bad total") }
+        \\    if total(x, y) != 9 { panic("bad total: ${std::IoError.Other}") }
         \\}
         \\struct User implements std::Cleanup, serde::Serialize { id: u32 = 7 #key("id") }
         \\fn (_: mut User)->cleanup() {}
@@ -527,19 +532,27 @@ test "two packages in either order share read-only library templates and synthet
         const main_id = module.?.main.?;
         try std.testing.expectEqual(which, module.?.tests.len);
         try std.testing.expectEqual(which, module.?.c_headers.len);
-        if (which == 1) {
+        if (which == 0) {
+            try std.testing.expectEqual(0, module.?.libraryFunctions().len);
+        } else {
+            // Formatting needs this body only during specialization, after call reach.
+            const io_error = prefix.table.list.std_decls.get("std::IoError").?;
+            const formatter = module.?.functionAt(module.?.typeAt(io_error).format.?);
+            try std.testing.expect(formatter.reached and formatter.body.stmts.len != 0);
             const names = module.?.c_headers[0].names;
             try std.testing.expectEqual(1, names.len);
             try std.testing.expectEqualStrings("kova_math_sin", names[0]);
         }
-        const n = module.?.allFunctions().len;
+        const n = module.?.functionCount();
         try std.testing.expectEqual(counts[which] orelse n, n);
         counts[which] = n;
         try std.testing.expectEqualStrings("-\tmain.kova\tmain", dump.keys.?.body(main_id).label orelse "");
-        const lib = module.?.allFunctions()[0..main_id];
+        const lib = try a.alloc(@import("../checked.zig").Function, main_id);
+        for (lib, 0..) |*f, i| f.* = module.?.functionAt(i).*;
         try std.testing.expect(lib.len > 0);
         for (lib) |f| if (std.mem.eql(u8, f.name, "run_program")) try std.testing.expect(!f.reached);
-        const bodies = dump.keys.?.bodies.items[0..main_id];
+        const bodies = try a.alloc(@import("../checker/fingerprints.zig").Body, main_id);
+        for (bodies, 0..) |*b, i| b.* = dump.keys.?.body(i).*;
         if (baseline) |before| {
             try std.testing.expectEqual(which, typed.entries.items.len);
             if (which != 0) try std.testing.expectEqualStrings("fn()", typed.entries.items[0].type);

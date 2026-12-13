@@ -6,6 +6,7 @@
 //! reported, nor one made from a generic declaration's fields, which the instance written
 //! stands for.
 
+const Infos = @import("tables.zig").Infos;
 const declAt = @import("../checked.zig").declAt;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
@@ -25,8 +26,8 @@ comptime {
 
 /// Reports each type of `types`, laid out, that is too big (see the file's header). `infos`:
 /// the checker's types, by the same index, with a nominal run per side.
-pub fn report(arena: Allocator, diags: *diag.List, infos: []const TypeInfo, declared: @import("tables.zig").Runs, types: []const C.TypeDecl) !void {
-    for (0..types.len) |i| {
+pub fn report(arena: Allocator, diags: *diag.List, infos: Infos, declared: @import("tables.zig").Runs, types: C.Decls) !void {
+    for (declared.start..types.len) |i| {
         if (C.tooBig(types, Type.ofNamed(@intCast(i)))) break;
     } else return;
     var s: Sizes = .{ .arena = arena, .diags = diags, .infos = infos, .declared = declared, .types = types, .states = try arena.alloc(State, types.len) };
@@ -55,9 +56,9 @@ const State = enum { unknown, walking, fits, covered, uncovered };
 const Sizes = struct {
     arena: Allocator,
     diags: *diag.List,
-    infos: []const TypeInfo,
+    infos: Infos,
     declared: @import("tables.zig").Runs,
-    types: []const C.TypeDecl,
+    types: C.Decls,
     states: []State,
 
     fn state(s: *Sizes, i: u32) !State {

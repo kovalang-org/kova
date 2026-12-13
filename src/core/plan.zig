@@ -1269,7 +1269,7 @@ fn bindingOrder(a: image.Name, b: image.Name) std.math.Order {
 }
 
 /// Entry shape uses only checked formal/result declarations, never argument values.
-fn shape(a: std.mem.Allocator, types: []const C.TypeDecl, decl: C.Function, facts: *const F.Body, code: ?*[]const G.Value) !?G.Shape {
+fn shape(a: std.mem.Allocator, types: C.Decls, decl: C.Function, facts: *const F.Body, code: ?*[]const G.Value) !?G.Shape {
     const signature = facts.signature(decl.ret orelse .void);
     const producer = signature.result_role == .yielded;
     const result_layout = V.layout(types, signature.result) orelse return null;
@@ -1350,7 +1350,7 @@ fn readerShape(types: V.Types, facts: *const F.Body, ret: F.ValueTypeId) bool {
         F.layout(types, ok.optional.payload) == .slice;
 }
 
-fn rootIo(types: []const C.TypeDecl, ty: F.ValueTypeId) bool {
+fn rootIo(types: C.Decls, ty: F.ValueTypeId) bool {
     const decl = declAt(types, ty.source.namedIndex() orelse return false).*;
     return std.mem.eql(u8, decl.name, "std::Io") and decl.fields.len == 2 and V.layout(types, ty) != null;
 }
@@ -1373,7 +1373,7 @@ fn mainInputs(p: *Plan, main: C.Function) !void {
 /// A library of private definitions: no startup, test or export adapters.
 pub fn standard(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, roots: *const @import("../checker/std_demand.zig").Roots, hosted: bool) !Plan {
     var p: Plan = .{ .a = a, .module = module, .convention = convention, .roots = &.{}, .system_link = false, .checked_heap = false, .trace = true, .building_pack = true, .hosted_program = hosted, .optimise = .{ .dev_operators = true } };
-    for (module.allFunctions(), 0..) |f, i| if (f.reached and !f.generic and !f.dispatch) try p.request(@intCast(i));
+    for (module.localFunctions(), module.firstLocal()..) |f, i| if (f.reached and !f.generic and !f.dispatch) try p.request(@intCast(i));
     for (0..module.tables.len) |i| try Scan.witnessTable(&p, @intCast(i));
     for (roots.recipes.items) |r| switch (r.op) {
         .drop => _ = try p.requireDrop(r.ty),
@@ -1399,7 +1399,7 @@ pub fn scan(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, 
     const main = module.functionAt(roots[0]).*;
     try mainInputs(&p, main);
     try p.request(roots[0]);
-    if (system_link) for (module.allFunctions(), 0..) |f, i| {
+    if (system_link) for (module.localFunctions(), module.firstLocal()..) |f, i| {
         if (!f.in_std and f.reached and f.exported != null and f.exported.?.header)
             try addExport(&p, @intCast(i));
     };
@@ -1429,10 +1429,11 @@ pub const TestAdmission = enum { allowed, written, target };
 
 pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, admission: TestAdmission, system_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
     const roots = try a.alloc(u32, module.tests.len);
-    const functions = try a.alloc(C.Function, module.functionCount() + roots.len);
-    @memcpy(functions[0..module.functionCount()], module.allFunctions());
+    const local = module.localFunctions();
+    const functions = try a.alloc(C.Function, local.len + roots.len);
+    @memcpy(functions[0..local.len], local);
     var input = module;
-    input.functions = functions;
+    input.functions.local = .fromOwnedSlice(functions);
     const test_input = try a.alloc(TestInput, roots.len);
     @memset(test_input, .none);
     var p: Plan = .{ .a = a, .module = input, .convention = convention, .roots = roots, .system_link = system_link, .checked_heap = checked_heap, .tests = true, .test_input = test_input, .sanitizer = sanitizer, .optimise = optimise };
@@ -1441,7 +1442,7 @@ pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convent
         .written => p.written_tests = !system_link,
         .target => try p.gap("tests", null, if (system_link) target_gap ++ "tests with C of their own" else target_gap ++ "tests"),
     }
-    for (module.tests, roots, functions[module.functionCount()..], 0..) |t, *root, *f, i| {
+    for (module.tests, roots, functions[local.len..], 0..) |t, *root, *f, i| {
         root.* = @intCast(module.functionCount() + i);
         f.* = .{ .identity = t.identity, .owner = null, .name = t.name, .file = t.file, .params = @intFromBool(t.io != .none), .ret = null, .loc = t.loc, .body = t.body, .c_call_mark = t.c_call_mark, .c_mark_site = t.c_mark_site };
         if (t.io != .none) {
@@ -1466,7 +1467,7 @@ pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convent
         try p.request(root.*);
     }
     // Linked C can call an export before any test adapter runs.
-    if (system_link) for (module.allFunctions(), 0..) |f, i| {
+    if (system_link) for (module.localFunctions(), module.firstLocal()..) |f, i| {
         if (!f.in_std and f.reached and f.exported != null and f.exported.?.header)
             try addExport(&p, @intCast(i));
     };
@@ -1484,7 +1485,7 @@ pub fn testName(p: *const Plan, ordinal: usize) image.Name {
 
 pub fn scanLibrary(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, admitted_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
     var roots: std.ArrayList(u32) = .empty;
-    for (module.allFunctions(), 0..) |f, i| if (f.reached and f.exported != null and f.exported.?.header) {
+    for (module.localFunctions(), module.firstLocal()..) |f, i| if (f.reached and f.exported != null and f.exported.?.header) {
         try roots.append(a, @intCast(i));
     };
     var p: Plan = .{ .a = a, .module = module, .convention = convention, .roots = roots.items, .system_link = true, .checked_heap = checked_heap, .library = true, .sanitizer = sanitizer, .optimise = optimise };

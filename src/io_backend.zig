@@ -64,7 +64,7 @@ pub const Eligibility = union(enum) {
             try sites.put(arena, .{ .src = site.src, .at = site.at }, .{ .name = site.name, .test_name = true });
         };
         var simulated = false;
-        for (module.functions) |f| {
+        for ([_][]const C.Function{ module.libraryFunctions(), module.localFunctions() }) |run| for (run) |f| {
             if (!f.reached or f.generic) continue;
             if (f.pack_flags) |flags| {
                 if (flags.simulated) simulated = true;
@@ -77,7 +77,7 @@ pub const Eligibility = union(enum) {
             // A program can only make a separate simulated world through this
             // intrinsic. The runner's built-in simulated inputs start outside real I/O.
             if (f.runtime == .os and std.mem.eql(u8, f.name, "sim_new")) simulated = true;
-        }
+        };
         if (sites.count() != 0) return .{ .threaded = sites };
         return if (simulated) .simulated else .eligible;
     }

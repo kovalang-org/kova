@@ -53,7 +53,7 @@ pub fn buildLibrary(arena: Allocator, io: Io, env: *std.process.Environ.Map, out
     var words = std.mem.tokenizeScalar(u8, compiler, ' ');
     while (words.next()) |w| try cc.append(arena, w);
     var exports: std.ArrayList([]const u8) = .empty;
-    for (module.functions) |f| if (f.exported) |x| {
+    for (module.localFunctions()) |f| if (f.exported) |x| {
         if (x.header) try exports.append(arena, f.name);
     };
     const files: Files = .{ .product = product, .name = name, .own = own, .cc = cc.items, .exports = exports.items };

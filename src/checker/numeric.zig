@@ -7,6 +7,7 @@
 //! constant is its type argument's in an instance (`instances.zig`), so an integer's `+`
 //! is checked and a float's IEEE.
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const ast = @import("../ast.zig");
@@ -72,7 +73,7 @@ pub fn admits(s: Set, t: Type) bool {
 }
 
 /// The numeric constraints on `t`, a bare type parameter; empty for any other type.
-pub fn setOf(types: []const TypeInfo, t: Type) Set {
+pub fn setOf(types: Infos, t: Type) Set {
     const i = t.namedIndex() orelse return .empty;
     return if (infoAt(types, i).param) infoAt(types, i).numeric else .empty;
 }
@@ -174,7 +175,7 @@ pub const Grant = enum {
 
 /// Whether `t` is an integer type, or a type parameter under `std::Integer`, whose every
 /// instance is one: what counts a range and converts to an index.
-pub fn isInt(types: []const TypeInfo, t: Type) bool {
+pub fn isInt(types: Infos, t: Type) bool {
     return t.isInt() or granted(setOf(types, t), .integer);
 }
 
@@ -299,7 +300,7 @@ test "admits" {
 
 /// Whether the type argument `a` meets the numeric constraints `s`: a built-in number
 /// each of them admits, or a type parameter whose constraints admit only such numbers.
-pub fn meetsAll(types: []const TypeInfo, s: Set, a: Type) bool {
+pub fn meetsAll(types: Infos, s: Set, a: Type) bool {
     if (a.isNumber()) return admits(s, a);
     const theirs = setOf(types, a);
     if (theirs.count() == 0) return false;
@@ -316,7 +317,7 @@ pub fn exampleType(s: Set) ?Type {
 /// The message and the fix of `a`, written `a_name`, a type argument given for `param` of
 /// `of`, which doesn't meet its numeric constraints `s` (`meetsAll`), in the words of
 /// `arg_is`, as "`T` is a `Point` in this call".
-pub fn unmet(diags: *diag.List, types: []const TypeInfo, s: Set, of: []const u8, param: []const u8, a: Type, a_name: []const u8, arg_is: []const u8) !struct { message: []const u8, fix: []const u8 } {
+pub fn unmet(diags: *diag.List, types: Infos, s: Set, of: []const u8, param: []const u8, a: Type, a_name: []const u8, arg_is: []const u8) !struct { message: []const u8, fix: []const u8 } {
     var list: std.ArrayList(u8) = .empty;
     var n: usize = 0;
     for (Type.integers ++ Type.floats) |t| if (admits(s, t)) {

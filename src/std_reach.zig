@@ -41,6 +41,10 @@ pub const Part = struct {
     /// The modules it names, reached once it is live.
     names: []const u32 = &.{},
     live: bool = false,
+    /// In a closed library, where this function can be named. A null
+    /// part denotes an unconditional use in a reached file.
+    writers: ?[]const Writer = null,
+    const Writer = struct { file: u32, part: ?u32 };
 };
 
 /// A file of `std`'s, as the reach reads it.
@@ -274,10 +278,43 @@ pub const Build = struct {
     /// value that could name `part`.
     fn writes(b: Build, part: Part, module: []const u8) bool {
         for (b.own) |u| if (written(u, null, part, module)) return true;
+        if (part.writers) |writers| {
+            for (writers) |w| {
+                const parts = b.parts[w.file] orelse continue;
+                if (w.part == null or parts.parts[w.part.?].live) return true;
+            }
+            return false;
+        }
         for (b.units, b.parts) |u, p| if (p) |parts| if (written(u.?, parts, part, module)) return true;
         return false;
     }
 };
+
+/// Compile the library side of `written` once. A build needs only the
+/// dependency edges of selected modules, not their source or syntax trees.
+pub fn index(a: Allocator, units: []const Unit, modules: []const []const u8) ![]const Parts {
+    const files = try a.alloc(Parts, units.len);
+    const names = try a.alloc([]const ast.NameUse, units.len);
+    for (units, files, names) |u, *file, *uses| {
+        file.* = try partsOf(a, u.file, modules, indexIn(modules, u.src.module).?);
+        uses.* = u.file.name_uses orelse (try @import("std_index.zig").indexFile(a, u.file, null)).uses;
+    }
+    for (files, units) |file, target| for (file.parts) |*part| {
+        if (part.entry != null or part.header.len == 0) continue;
+        var writers: std.ArrayList(Part.Writer) = .empty;
+        for (units, files, names, 0..) |u, source, listed, i| {
+            if (!mentions(u.src.text, part.name)) continue;
+            const uses: Uses = .{ .unit = u, .part = part.*, .module = target.src.module };
+            for (listed) |x| if (uses.names(x)) {
+                const k = source.partAt(u.file, start(u.file.decls[x.decl]));
+                try writers.append(a, .{ .file = @intCast(i), .part = if (k) |j| @intCast(j) else null });
+                if (k == null) break;
+            };
+        }
+        part.writers = writers.items;
+    };
+    return files;
+}
 
 fn written(u: Unit, parts: ?Parts, part: Part, module: []const u8) bool {
     // Most files don't mention this name at all; don't walk their trees.

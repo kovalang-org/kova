@@ -13,18 +13,10 @@ const Types = @import("types.zig").Types;
 /// Keep stubs separate: even a pack hit needs the declaration, not its tree.
 /// No slice of the prefix is growable by a consumer.
 pub const Prefix = struct {
-    units: []const checker.Unit,
+    link: []const @import("../std_reach.zig").Parts,
     table: *const tables.Table,
     stubs: []const C.Function,
     templates: []const ?Template,
-
-    pub fn install(p: Prefix, later: *checker.Unchecked, functions: []C.Function) !void {
-        for (C.functionRows(functions)[0..p.stubs.len], p.stubs, p.templates, 0..) |*f, stub, *row, i| {
-            f.* = stub;
-            if (f.dispatch) f.body.locals = try later.arena.dupe(C.Local, stub.body.locals);
-            if (row.*) |*t| later.bodies[i] = .{ .template = t };
-        }
-    }
 };
 
 /// The body owns its locals, nested anonymous bodies and sealed facts. An
@@ -45,7 +37,7 @@ pub const Template = struct {
             dump.keys.?.body(i).includeWrittenSource(text);
         };
         if (t.header) |k| {
-            const first = ts.files.len - later.table.prefix.?.list.files.len;
+            const first = ts.files.len - later.table.prefix.?.c_files.len;
             const h = ts.files[first + k].c.?;
             for (t.names) |ref| try ts.useCName(h, ref.key(h), ref.declares);
         }
@@ -98,21 +90,26 @@ const Name = struct {
 /// consumer roots, result store or specialization. Start each body with empty
 /// use lists so two users of one C name both carry its effect. Only types and
 /// default bindings are published across bodies.
-pub fn freeze(later: *checker.Unchecked, units: []const checker.Unit, functions: []C.Function) !?Prefix {
+pub fn freeze(later: *checker.Unchecked, units: []const checker.Unit, modules: []const []const u8, functions: *C.Functions) !?Prefix {
     const a = later.arena;
     const table = later.table;
     const ts = table.list;
     // The embedded library uses C from individual bodies. Do not attribute
     // a future declaration-level use to whichever body happens to go first.
     if (ts.fn_entries.items.len != 0) return null;
+    var c_files: std.ArrayList(tables.FileScope) = .empty;
     for (ts.files) |file| if (file.c) |h| {
+        try c_files.append(a, file);
         if (h.used.count() != 0) return null;
     };
     const stubs = try a.dupe(C.Function, C.functionRows(functions));
+    // A helper first selected during specialization starts outside the
+    // image, just like a function not reached by the initial call walk.
+    for (stubs) |*stub| stub.reached = false;
     const rows = try a.alloc(?Template, stubs.len);
     @memset(rows, null);
     for (later.bodies, rows, 0..) |pending, *row, i| {
-        const file = (pending orelse continue).source.file;
+        const file = (pending orelse continue).file;
         const id: u32 = @intCast(i);
         const calls = try later.check(functions, id);
         if (later.erred[i]) return null;
@@ -131,8 +128,8 @@ pub fn freeze(later: *checker.Unchecked, units: []const checker.Unit, functions:
             const names = try a.alloc(Name, h.used.count());
             for (names, h.used.keys(), h.used.values()) |*n, key, declares| n.* = .of(h, key, declares);
             row.*.?.names = names;
-            row.*.?.header = for (ts.files, 0..) |*f, k| {
-                if (f == file) break @intCast(k);
+            row.*.?.header = for (c_files.items, 0..) |f, k| {
+                if (f.src == file.src) break @intCast(k);
             } else unreachable;
             h.used.clearRetainingCapacity();
         }
@@ -141,15 +138,29 @@ pub fn freeze(later: *checker.Unchecked, units: []const checker.Unit, functions:
     if (later.diags.items.items.len != 0) return null;
     // The producer frees its resizable buffer on return. Keep the final
     // rows in the prefix arena, including all types referenced by templates.
+    for (0..ts.typeSlice().len) |i| {
+        _ = @import("helpers.zig").heldOf(ts.typeSlice(), @intCast(i));
+        _ = ts.threadBound(.ofNamed(@intCast(i)));
+    }
     const frozen = try a.create(tables.Table);
     frozen.* = table.*;
+    frozen.c_files = c_files.items;
+    for (units) |u| try frozen.sources.put(a, u.src.name, u.src);
     frozen.function_values = &.{};
     frozen.type_used = &.{};
     frozen.list = try a.create(Types);
     frozen.list.* = ts.*;
-    frozen.list.list = .fromOwnedSlice(try a.dupe(@import("types.zig").TypeInfo, ts.typeSlice()));
+    frozen.list.list = .fromOwnedSlice(try a.dupe(@import("types.zig").TypeInfo, ts.typeSlice().local));
     frozen.list.list_allocator = null;
-    return .{ .table = frozen, .units = units, .stubs = stubs, .templates = rows };
+    const layouts = try checker.layoutDecls(a, frozen);
+    C.layOut(layouts);
+    try @import("type_sizes.zig").report(a, later.diags, frozen.types(), frozen.nominal, layouts);
+    if (later.diags.items.items.len != 0) return null;
+    try checker.layoutProperties(a, frozen, layouts, true);
+    frozen.layouts = layouts.local;
+    for (stubs) |stub| if (stub.dispatch) checker.lowerParams(layouts, stub.body.locals[0..stub.params]);
+    frozen.leaves = try @import("fingerprints.zig").library(a, frozen) orelse return null;
+    return .{ .table = frozen, .link = try @import("../std_reach.zig").index(a, units, modules), .stubs = stubs, .templates = rows };
 }
 
 /// Files importing the same module must still share one header, but only

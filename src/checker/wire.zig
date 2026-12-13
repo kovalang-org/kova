@@ -56,17 +56,8 @@ const Ifaces = struct {
 /// index, null for an interface or an alias), and gives each the compiler writes functions
 /// for its `Wire`. `sigs`: the declared functions, which a type's own `serialize` or
 /// `deserialize` is among.
-pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []const ?*const ast.Decl, sigs: *std.ArrayList(Signature), scopes: []const []const Scoped, first: u32, run: @import("tables.zig").Runs) !void {
+pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []const ?*const ast.Decl, sigs: *@import("tables.zig").Signatures, scopes: []const []const Scoped, first: u32, run: @import("tables.zig").Runs) !void {
     const ifaces = Ifaces.of(types);
-    // The types that declare their own `serialize` (bit 0) or `deserialize` (bit 1).
-    var own: std.AutoHashMapUnmanaged(u32, u2) = .empty;
-    for (sigs.items[run.start..run.end]) |sig| {
-        if (sig.kind != .declared) continue;
-        const o = sig.owner orelse continue;
-        const bit: u2 = if (std.mem.eql(u8, sig.short, "serialize")) 1 else if (std.mem.eql(u8, sig.short, "deserialize")) 2 else continue;
-        const entry = try own.getOrPutValue(arena, o, 0);
-        entry.value_ptr.* |= bit;
-    }
     // A field can need a fix on a type declared later or in another file.
     for (asts, first..) |maybe, k| if (maybe) |d| {
         types.typeAt(k).marks_whole = marksWhole(d);
@@ -77,8 +68,11 @@ pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []cons
         const info = types.typeAt(k).*;
         const names_ser = if (ifaces.ser) |i| std.mem.indexOfScalar(u32, info.implements, i) != null else false;
         const names_de = if (ifaces.de) |i| std.mem.indexOfScalar(u32, info.implements, i) != null else false;
-        const declared = own.get(k) orelse 0;
-        const wire: Wire = .{ .serialize = names_ser and declared & 1 == 0, .deserialize = names_de and declared & 2 == 0, .decl = d };
+        const wire: Wire = .{
+            .serialize = names_ser and sigs.writtenMethod(run, k, "serialize") == null,
+            .deserialize = names_de and sigs.writtenMethod(run, k, "deserialize") == null,
+            .decl = d,
+        };
         var v: Validator = .{ .arena = arena, .diags = diags, .types = types, .info = info, .wire = wire, .ifaces = ifaces };
         if (!wire.serialize and !wire.deserialize) {
             try v.unread(names_ser or names_de);
@@ -109,12 +103,12 @@ pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []cons
 /// Installs the signature of interface `iface`'s function `short` for type `k`, as declared
 /// on it in its own file (`scope`: its type parameters): a caller is checked against it, and
 /// its body is written when a build first reaches it (`Unchecked`).
-fn install(arena: Allocator, diags: *diag.List, types: *Types, sigs: *std.ArrayList(Signature), k: u32, scope: []const Scoped, iface: u32, short: []const u8) !void {
+fn install(arena: Allocator, diags: *diag.List, types: *Types, sigs: *@import("tables.zig").Signatures, k: u32, scope: []const Scoped, iface: u32, short: []const u8) !void {
     const it = types.typeAt(iface).iface.?;
     const slot = for (if (std.mem.eql(u8, short, "serialize")) it.slots else it.statics) |x| {
         if (std.mem.eql(u8, x.decl.name.text, short)) break x;
     } else return;
-    const want = sigs.items[slot.sig];
+    const want = sigs.get(slot.sig);
     const info = types.typeAt(k).*;
     // The line's condition on the interface constrains the function's type parameters, as a
     // hand-written one's header would: `fn (v: Page<T: serde::Serialize>).serialize(…)`.
@@ -1093,7 +1087,8 @@ pub fn provenance(arena: Allocator, table: *const Table, diags: *diag.List, star
         if (seen) continue;
         try shown.append(arena, d.file);
         const full = d.file[written_prefix.len .. d.file.len - 1];
-        const sig = for (table.allSigs()) |g| {
+        const sig = for (0..table.sigScanEnd()) |candidate| {
+            const g = table.sigAt(candidate).*;
             if (g.written and std.mem.eql(u8, g.name, full)) break g;
         } else continue;
         const name = ownName(sig);

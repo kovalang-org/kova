@@ -63,14 +63,17 @@ pub const Cache = struct {
         cache.buffer = try tmp.alloc(u8, store.max_value);
         cache.ambiguous = try tmp.alloc(bool, keys.graph.fp.len);
         @memset(cache.ambiguous, false);
-        try cache.vertices.ensureTotalCapacity(tmp, @intCast(keys.graph.fp.len));
-        for (keys.graph.fp, 0..) |digest, i| {
-            const slot = cache.vertices.getOrPutAssumeCapacity(digest);
-            if (slot.found_existing) {
-                if (slot.value_ptr.*) |other| cache.ambiguous[other] = true;
-                cache.ambiguous[i] = true;
-                slot.value_ptr.* = null;
-            } else slot.value_ptr.* = @intCast(i);
+        for (keys.graph.runs()) |run| {
+            try cache.vertices.ensureUnusedCapacity(tmp, run.end - run.start);
+            for (run.start..run.end) |i| {
+                const digest = keys.graph.fp[i];
+                const slot = cache.vertices.getOrPutAssumeCapacity(digest);
+                if (slot.found_existing) {
+                    if (slot.value_ptr.*) |other| cache.ambiguous[other] = true;
+                    cache.ambiguous[i] = true;
+                    slot.value_ptr.* = null;
+                } else slot.value_ptr.* = @intCast(i);
+            }
         }
     }
 
@@ -203,7 +206,7 @@ pub const Encoder = struct {
         const v = base(g, kind) + i;
         if (v >= g.fp.len or (kind == .decl and i >= g.n_types)) return error.Uncacheable;
         if (e.c.ambiguous[v]) return error.Uncacheable;
-        try e.put(g.fp[v]);
+        try e.put(g.digest(v));
     }
     fn refs(e: *Encoder, kind: Ref, list: []const u32) Error!void {
         try e.count(list.len);
@@ -401,7 +404,10 @@ const Decoder = struct {
         return d.bytes[0..n];
     }
     fn ref(d: *Decoder, kind: Ref) Error!u32 {
-        const v = (d.c.vertices.get(d.get(fp.Fp)) orelse return error.Uncacheable) orelse return error.Uncacheable;
+        const digest = d.get(fp.Fp);
+        const g = d.c.keys.graph;
+        if (g.lib) |lib| if (lib.reverse.get(digest)) |id| return g.vertex(id) - base(g, kind);
+        const v = (d.c.vertices.get(digest) orelse return error.Uncacheable) orelse return error.Uncacheable;
         return v - base(d.c.keys.graph, kind);
     }
     fn refs(d: *Decoder, kind: Ref) Error![]const u32 {

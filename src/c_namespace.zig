@@ -21,7 +21,7 @@ pub const Namespace = struct {
 
         pub fn of(a: std.mem.Allocator, module: @import("checked.zig").Module) !Reserved {
             var r: Reserved = .{};
-            for (module.functions) |f| if (f.exported) |x| {
+            for (module.localFunctions()) |f| if (f.exported) |x| {
                 if (x.header) try r.add(a, f.name);
             };
             for (module.c_headers) |h| {

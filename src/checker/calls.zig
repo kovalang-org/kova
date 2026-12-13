@@ -1,5 +1,6 @@
 //! Calls: calls and their arguments, method calls, module paths, `std::ptr` and `std::mem`.
 
+const Infos = @import("tables.zig").Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const written_types = @import("written_types.zig");
@@ -65,11 +66,11 @@ const c_callbacks = @import("c_callbacks.zig");
 const written_args = @import("type_args.zig");
 
 /// Whether `sig` is `List<T>.from`, which a list already made is no argument of.
-pub fn isListFrom(types: []const TypeInfo, sig: Signature) bool {
+pub fn isListFrom(types: Infos, sig: Signature) bool {
     return isListFunction(types, sig, "from");
 }
 
-pub fn isListFunction(types: []const TypeInfo, sig: Signature, name: []const u8) bool {
+pub fn isListFunction(types: Infos, sig: Signature, name: []const u8) bool {
     const owner = sig.owner orelse return false;
     return std.mem.eql(u8, infoAt(types, owner).name, "List") and std.mem.eql(u8, sig.short, name);
 }
@@ -1448,7 +1449,8 @@ fn keepsView(c: *Checker, e: *const ast.Expr, call: *const ast.Expr) bool {
             // Built-in `String.bytes()` also returns a view of its receiver.
             if (on_receiver and std.mem.eql(u8, x.name.text, "bytes")) return keepsView(c, x.object, call);
             // Without the receiver's type, consider every signature it could call.
-            for (c.table.allSigs()) |s| {
+            for (0..c.table.sigScanEnd()) |candidate| {
+                const s = c.table.sigAt(candidate).*;
                 const p = s.view orelse continue;
                 if (!std.mem.eql(u8, s.short, x.name.text) or !viewResult(c, s)) continue;
                 if (arg) |i| {
@@ -2385,7 +2387,7 @@ pub fn otherModule(c: *Checker, name: []const u8, what: enum { function, constan
 /// `Nearest`), or null when none is.
 pub fn similarFunction(c: *Checker, name: []const u8) !?[]const u8 {
     var near: Nearest = .{ .name = name };
-    for (c.table.allSigs(), 0..) |s, i| if (s.owner == null and s.src.in_std == c.src.in_std and std.mem.eql(u8, s.src.module, c.src.module) and c.visible(@intCast(i))) near.add(s.short, s.short);
+    for (c.table.sigRuns(), [_]usize{ 0, c.table.written.start }) |rows, offset| for (rows, offset..) |s, i| if (s.owner == null and s.src.in_std == c.src.in_std and std.mem.eql(u8, s.src.module, c.src.module) and c.visible(@intCast(i))) near.add(s.short, s.short);
     return near.fix(c.arena);
 }
 
@@ -2640,7 +2642,7 @@ fn clampBounds(c: *Checker, e: *const ast.Expr, x_known: ?Known, lo: Known, hi: 
 /// parameters, for a fix: "`ascii::is_digit(b: u8) bool`".
 pub fn moduleFunctions(c: *Checker, m: u32) ![]const u8 {
     var found: std.ArrayList([]const u8) = .empty;
-    for (c.table.allSigs(), 0..) |sig, i| if (sig.owner == null and sig.kind == .declared and std.mem.eql(u8, sig.src.module, c.file.modules.path(m)) and sig.src.in_std == (m < c.file.modules.user) and c.reaches(@intCast(i))) {
+    for (c.table.sigRuns(), [_]usize{ 0, c.table.written.start }) |rows, offset| for (rows, offset..) |sig, i| if (sig.owner == null and sig.kind == .declared and std.mem.eql(u8, sig.src.module, c.file.modules.path(m)) and sig.src.in_std == (m < c.file.modules.user) and c.reaches(@intCast(i))) {
         var one: std.ArrayList(u8) = .empty;
         try one.print(c.arena, "`{s}(", .{try c.named(sig)});
         for (sig.params, 0..) |p, k| try one.print(c.arena, "{s}{s}: {s}{s}", .{ if (k == 0) "" else ", ", p.name, if (p.mut) "mut " else if (p.own) "own " else "", try c.tn(p.type) });
@@ -2656,7 +2658,7 @@ pub fn moduleFunctions(c: *Checker, m: u32) ![]const u8 {
 
 /// Adds to `near` the functions of module `m` this body can call, as `ascii::is_digit`.
 pub fn nearFunctions(c: *Checker, near: *Nearest, m: u32) !void {
-    for (c.table.allSigs(), 0..) |sig, i| if (sig.owner == null and sig.kind == .declared and std.mem.eql(u8, sig.src.module, c.file.modules.path(m)) and sig.src.in_std == (m < c.file.modules.user) and c.reaches(@intCast(i))) near.add(sig.short, try c.named(sig));
+    for (c.table.sigRuns(), [_]usize{ 0, c.table.written.start }) |rows, offset| for (rows, offset..) |sig, i| if (sig.owner == null and sig.kind == .declared and std.mem.eql(u8, sig.src.module, c.file.modules.path(m)) and sig.src.in_std == (m < c.file.modules.user) and c.reaches(@intCast(i))) near.add(sig.short, try c.named(sig));
 }
 
 /// Reports `module::name(args)`, `e`, of a function module `m` of `std`'s source doesn't
@@ -3114,7 +3116,8 @@ pub fn stdFunctionFix(c: *Checker, name: []const u8, args: ?[]const Type) ![]con
         }
     }
     if (exact == null) {
-        for (c.table.allSigs(), 0..) |sig, i| {
+        for (0..c.table.sigScanEnd()) |i| {
+            const sig = c.table.sigAt(i).*;
             if (!sig.src.in_std or sig.owner != null or sig.kind != .declared or !c.reaches(@intCast(i))) continue;
             const m = modules.find(sig.src.module) orelse continue;
             if (m < 2 or (!c.src.in_std and modules.stdOnly(m))) continue;
