@@ -403,6 +403,7 @@ pub const Module = struct {
 /// body, and when not auditing, there is no current key.
 pub const Reads = struct {
     pub const Kind = enum { info, sig, constant, function, decl };
+    pub const Proofs = std.EnumArray(Kind, std.ArrayList(?*const Reads));
     pub var current: ?*Reads = null;
     pub const cross_check = @import("builtin").mode == .debug;
 
@@ -412,6 +413,10 @@ pub const Reads = struct {
     n_types: usize,
     n_sigs: usize,
     count: u64 = 0,
+    // A proof of a construction is good for this scope only. Nested scopes
+    // can displace it, never inherit it. Keep these separate from the graph:
+    // a construction does not make its index a new root.
+    proofs: *Proofs,
     // Pass one word even to the fallback: taking an optional by address
     // otherwise spills the index and its tag before the guard.
     fallback: *const fn (*Reads, Kind, usize) void,
@@ -432,7 +437,13 @@ pub const Reads = struct {
             if (cross_check) std.debug.assert(r.coveredBy(r.eager, kind, index));
             return;
         }
-        r.fallback(r, kind, index);
+        if (cross_check or !r.proved(kind, index)) r.fallback(r, kind, index);
+    }
+
+    pub fn proved(r: *const Reads, kind: Kind, index: usize) bool {
+        if (kind == .sig or kind == .constant) return false;
+        const rows = r.proofs.get(kind).items;
+        return index < rows.len and rows[index] == r;
     }
 
     pub fn covers(r: *const Reads, kind: Kind, index: usize) bool {

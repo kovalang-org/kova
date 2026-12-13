@@ -152,6 +152,7 @@ pub fn watch(id: Subject, phase: []const u8) !?*Scope {
             .n_types = g.n_types,
             .n_sigs = g.n_sigs,
             .fallback = Scope.fallback,
+            .proofs = &k.proofs,
         },
     };
     if (C.Reads.cross_check) scope.hook.eager = try eagerSet(k, body.roots);
@@ -228,7 +229,8 @@ pub const Scope = struct {
         // The audit itself inspects the type construction through the same accessors.
         C.Reads.current = null;
         defer C.Reads.current = hook;
-        const accepted = index != C.Reads.scan and w.accepts(kind, index);
+        // Debug sends proof hits here too, to compare them with the eager walk.
+        const accepted = index != C.Reads.scan and ((C.Reads.cross_check and hook.proved(kind, index)) or w.accepts(kind, index));
         if (C.Reads.cross_check) {
             var eager = w.*;
             eager.reference = true;
@@ -268,9 +270,15 @@ pub const Scope = struct {
                 if (w.id == .function and w.id.function == i) return true;
                 const b = k.body(i);
                 const generic = b.instance_of orelse return false;
-                break :blk w.hook.set.isSet(g.n_types + generic) and w.contains(b.arguments);
+                if (!w.hook.set.isSet(g.n_types + generic) or !w.contains(b.arguments)) return false;
+                w.remember(.function, i);
+                break :blk true;
             },
-            .decl => w.contains(k.types[i].roots),
+            .decl => blk: {
+                if (!w.contains(k.types[i].roots)) return false;
+                w.remember(.decl, i);
+                break :blk true;
+            },
             .info => w.info(i),
         };
     }
@@ -287,21 +295,21 @@ pub const Scope = struct {
         // Only memoize successful checks of published rows. A private index
         // can be reused; a different scope (even a nested one) has its own
         // arena-allocated hook and must prove the construction for itself.
-        const memo = !C.Reads.cross_check or !w.reference;
-        if (memo and i < k.validated.items.len and k.validated.items[i] == &w.hook) return true;
+        if (!w.reference and w.hook.proved(.info, i)) return true;
         const infos = g.table.types();
         if (i >= infos.len) return true;
         if (!w.validConstruction(tables.infoAt(infos, i), i)) return false;
-        if (memo) w.remember(i, infos.len);
+        w.remember(.info, i);
         return true;
     }
 
-    fn remember(w: *const Scope, i: usize, len: usize) void {
-        const k = &w.s.keys.?;
-        if (i >= k.validated.items.len) {
-            k.validated.appendNTimes(k.graph.arena, null, len - k.validated.items.len) catch return;
+    fn remember(w: *const Scope, comptime kind: C.Reads.Kind, i: usize) void {
+        if (w.reference) return;
+        const rows = w.hook.proofs.getPtr(kind);
+        if (i >= rows.items.len) {
+            rows.appendNTimes(w.s.keys.?.graph.arena, null, i + 1 - rows.items.len) catch return;
         }
-        k.validated.items[i] = &w.hook;
+        rows.items[i] = &w.hook;
     }
 
     fn validConstruction(w: *const Scope, t: *const @import("checker/types.zig").TypeInfo, i: usize) bool {

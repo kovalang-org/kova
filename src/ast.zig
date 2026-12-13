@@ -524,6 +524,8 @@ pub const Fn = struct {
     /// A body left unread, `body` empty until a check needs it
     /// (`parser.pendingBody`): shared by every copy of the declaration, as a twin's.
     pending: ?*Pending = null,
+    /// The opening `{` of a written body.
+    open: u32 = 0,
     /// The closing `}`, or the end of a bodyless header kept to diagnose it.
     end: u32,
     bodyless: bool = false,
@@ -717,7 +719,8 @@ pub const Test = struct {
     body: []Stmt,
     body_incomplete: bool = false,
     pending: ?*Fn.Pending = null,
-    /// Offset of the closing `}`.
+    /// Offsets of the opening `{` and closing `}`.
+    open: u32 = 0,
     end: u32,
 };
 

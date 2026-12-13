@@ -451,7 +451,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
             if (diags.items.items.len != before) {
                 try unparsed.append(arena, name);
             } else if (spans) |s| {
-                if (declared.count() == 0) try s.record(src, lexed.tokens, unit.file);
+                if (declared.count() == 0) try s.record(src, unit.file);
             }
             if (diags.items.items.len == before and may_format) {
                 try formatUnit(arena, io, out, dir, path, name, &diags, unit, formatting, lexed, &fmt_arena, &formatted, rewrite);

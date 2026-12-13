@@ -857,7 +857,7 @@ pub const Keys = struct {
     types: []const Body = &.{},
     common: std.DynamicBitSetUnmanaged = undefined,
     pending: []u32 = undefined,
-    validated: std.ArrayList(?*const C.Reads) = .empty,
+    proofs: C.Reads.Proofs = .initFill(.empty),
     diagnostic_context: ?store.Key = null,
 
     /// Nearest-name and repair searches can inspect any declaration. A

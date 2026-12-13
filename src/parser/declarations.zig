@@ -682,6 +682,7 @@ pub fn parseTest(p: *Parser) Error!ast.Decl {
         .pending = try skippedBody(p, body, .test_block),
         .body = body.stmts,
         .body_incomplete = body.incomplete,
+        .open = body.start,
         .end = body.end,
     } };
 }
@@ -895,6 +896,7 @@ pub fn finishFn(p: *Parser, kw: Token, head: ast.Fn) Error!ast.Decl {
     try p.endStatement();
     f.body = body.stmts;
     f.body_incomplete = body.incomplete;
+    f.open = body.start;
     f.end = body.end;
     f.pending = try skippedBody(p, body, if (f.iterator) .iterator else if (f.place != null) .place else .function);
     return .{ .func = f };

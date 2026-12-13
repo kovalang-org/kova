@@ -97,17 +97,20 @@ pub const Cache = struct {
 
     /// Only whole parses with no diagnostics, parser repairs or declared habits.
     /// Verification deliberately took the full lexer and parser path above.
-    pub fn record(c: *Cache, src: *const diag.Source, tokens: []const lexer.Token, tree: ast.File) !void {
+    pub fn record(c: *Cache, src: *const diag.Source, tree: ast.File) !void {
         const file = c.files.getPtr(src) orelse return;
-        if (file.entry != null or !index.plain(tree)) return;
+        if (file.entry != null or std.mem.sliceAsBytes(tree.identifiers).len > store.max_value or !index.plain(tree)) return;
         defer _ = c.scratch.reset(.retain_capacity);
         const tmp = c.scratch.allocator();
-        const entry = try index.indexFile(tmp, tree, tokens, null);
+        const entry = try index.indexFile(tmp, tree, null);
         if (entry.skips.len == 0) return;
-        const bytes = try index.encode(tmp, &.{entry});
-        if (bytes.len > store.max_value) return;
+        // A failed staging allocation drops writes, not verification.
+        const slot = c.db.reserve();
+        const space = slot orelse if (c.db.verify) try tmp.alloc(u8, store.max_value) else return;
+        const bytes = index.encodeOne(space, entry) orelse return;
         if (c.db.verify and try c.get(file.key, c.buffer, bytes) != null) return;
-        c.db.stage(file.key, bytes);
+        if (slot == null) return;
+        c.db.commit(file.key, bytes.len);
         if (file.stamp) |stamp| {
             const hint: Hint = .{ .key = file.key, .len = @intCast(bytes.len) };
             c.db.stage(stamp, std.mem.asBytes(&hint));

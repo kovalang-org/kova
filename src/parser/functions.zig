@@ -87,6 +87,7 @@ pub fn localFn(p: *Parser) Error!ast.Stmt {
     const body = try p.parseFnBlock(kw, "function", "`{` after the function's signature", f.place != null);
     f.body = body.stmts;
     f.body_incomplete = body.incomplete;
+    f.open = body.start;
     f.end = body.end;
     try p.found.hoisted.append(p.arena, .{ .func = f });
     return .{ .expr = try p.newExpr(kw.start, body.end + 1, .bad) };

@@ -42,13 +42,12 @@ pub fn make(arena: Allocator, texts: *const std_units.StdTexts) ![std_units.std_
     defer parser.collect_identifiers = previous;
     const n = std_units.std_files.len;
     var files: [n]?ast.File = undefined;
-    var tokens: [n][]const lexer.Token = undefined;
-    for (std_units.std_files, texts, &files, &tokens) |f, text, *file, *toks| {
+    for (std_units.std_files, texts, &files) |f, text, *file| {
         var diags: diag.List = .{ .arena = arena };
         const src = try arena.create(diag.Source);
         src.* = try .init(arena, f.name, text);
-        toks.* = (try lexer.tokenize(arena, text)).tokens;
-        file.* = try parser.parseStdTokens(arena, src, toks.*, &diags);
+        const tokens = (try lexer.tokenize(arena, text)).tokens;
+        file.* = try parser.parseStdTokens(arena, src, tokens, &diags);
         if (diags.items.items.len > 0 or !plain(file.*.?)) file.* = null;
     }
     // The names of the functions that may wait, in every file: only a use of one of them
@@ -62,36 +61,35 @@ pub fn make(arena: Allocator, texts: *const std_units.StdTexts) ![std_units.std_
         return @splat(null);
     };
     var out: [n]?Entry = @splat(null);
-    for (files, tokens, &out) |file, toks, *entry| if (file) |tree| {
-        entry.* = try indexFile(arena, tree, toks, &waiting);
+    for (files, &out) |file, *entry| if (file) |tree| {
+        entry.* = try indexFile(arena, tree, &waiting);
     };
     return out;
 }
 
 /// A package may be built against a different std, so keep all the uses its reach
 /// could ask about. Embedded std knows the exact set of names at index time.
-pub fn indexFile(arena: Allocator, tree: ast.File, tokens: []const lexer.Token, waiting: ?*const std.StringHashMapUnmanaged(void)) !Entry {
+pub fn indexFile(arena: Allocator, tree: ast.File, waiting: ?*const std.StringHashMapUnmanaged(void)) !Entry {
     var skips: std.ArrayList([2]u32) = .empty;
     var collect: Collect = .{ .arena = arena, .waiting = waiting };
-    var close: usize = 0;
+    // A package records even bare names. Size the scratch list from the
+    // parser's identifiers rather than copying it as it grows.
+    if (waiting == null) try collect.out.ensureTotalCapacityPrecise(arena, tree.identifiers.len);
     decls: for (tree.decls, 0..) |d, k| {
         collect.decl = @intCast(k);
         try ast.walk(d, &collect);
-        const end = switch (d) {
-            .func => |f| if (f.bodyless or f.local != null or f.body.len == 0 or (waiting != null and f.exported != null)) continue else f.end,
-            .@"test" => |t| if (waiting == null and t.body.len != 0) t.end else continue,
+        const span: [2]u32 = switch (d) {
+            .func => |f| if (f.bodyless or f.local != null or f.body.len == 0 or (waiting != null and f.exported != null)) continue else .{ f.open, f.end },
+            .@"test" => |t| if (waiting == null and t.body.len != 0) .{ t.open, t.end } else continue,
             else => continue,
         };
-        while (tokens[close].start < end) close += 1;
-        std.debug.assert(tokens[close].start == end);
-        const open = openOf(tokens[0 .. close + 1]);
         // Before check lookup, c_names.literals registers constants for the C
         // compiler's assertions. A summary hit won't visit them again. Include
         // paths in patterns and interpolations, not just ordinary expressions.
         if (waiting == null and tree.uses_c) for (tree.qualified) |q| {
-            if (q.at > open and q.at < end and std.mem.eql(u8, q.module, "c")) continue :decls;
+            if (q.at > span[0] and q.at < span[1] and std.mem.eql(u8, q.module, "c")) continue :decls;
         };
-        try skips.append(arena, .{ open, end });
+        try skips.append(arena, span);
     }
     return .{ .skips = skips.items, .qualified = tree.qualified, .identifiers = tree.identifiers, .uses_c = tree.uses_c, .names_lanes = tree.names_lanes, .uses = collect.out.items };
 }
@@ -102,20 +100,6 @@ pub fn plain(file: ast.File) bool {
     for (file.qualified) |q| if (q.repair != .none) return false;
     for (file.decls) |d| if (d == .func and d.func.local != null) return false;
     return true;
-}
-
-/// The offset of the `{` the final `}` closes.
-fn openOf(tokens: []const lexer.Token) u32 {
-    var k = tokens.len - 1;
-    var depth: u32 = 0;
-    while (true) : (k -= 1) switch (tokens[k].tag) {
-        .r_brace => depth += 1,
-        .l_brace => {
-            depth -= 1;
-            if (depth == 0) return tokens[k].start;
-        },
-        else => {},
-    };
 }
 
 const Collect = struct {
@@ -137,42 +121,54 @@ const Collect = struct {
 const none = std.math.maxInt(u32);
 
 pub fn encode(arena: Allocator, entries: []const ?Entry) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try int(arena, &out, u32, @intCast(entries.len));
-    const table = out.items.len;
-    try out.appendNTimes(arena, 0, 4 * entries.len);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    write(&out.writer, entries) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// Write one package file straight into the store's reservation. An index
+/// that doesn't fit simply leaves the file on the full parse path.
+pub fn encodeOne(space: []u8, entry: Entry) ?[]const u8 {
+    var out: std.Io.Writer = .fixed(space);
+    write(&out, &.{entry}) catch return null;
+    return out.buffered();
+}
+
+// Both writers retain the whole buffer, including the offset table.
+fn write(w: *std.Io.Writer, entries: []const ?Entry) !void {
+    try w.writeInt(u32, @intCast(entries.len), .little);
+    const table = w.end;
+    try w.splatByteAll(0, 4 * entries.len);
     for (entries, 0..) |entry, k| {
-        const at: u32 = if (entry == null) none else @intCast(out.items.len);
-        std.mem.writeInt(u32, out.items[table + 4 * k ..][0..4], at, .little);
+        const at: u32 = if (entry == null) none else @intCast(w.end);
+        std.mem.writeInt(u32, w.buffered()[table + 4 * k ..][0..4], at, .little);
         const e = entry orelse continue;
-        try out.append(arena, @as(u8, @intFromBool(e.uses_c)) | @as(u8, @intFromBool(e.names_lanes)) << 1);
-        try int(arena, &out, u32, @intCast(e.skips.len));
-        for (e.skips) |s| for (s) |x| try int(arena, &out, u32, x);
-        try int(arena, &out, u32, @intCast(e.qualified.len));
+        try w.writeByte(@as(u8, @intFromBool(e.uses_c)) | @as(u8, @intFromBool(e.names_lanes)) << 1);
+        try putSpans(w, e.skips);
+        try w.writeInt(u32, @intCast(e.qualified.len), .little);
         for (e.qualified) |q| {
-            try int(arena, &out, u32, q.at);
-            try putText(arena, &out, q.module);
+            try w.writeInt(u32, q.at, .little);
+            try putText(w, q.module);
         }
-        try int(arena, &out, u32, @intCast(e.identifiers.len));
-        for (e.identifiers) |span| for (span) |x| try int(arena, &out, u32, x);
-        try int(arena, &out, u32, @intCast(e.uses.len));
+        try putSpans(w, e.identifiers);
+        try w.writeInt(u32, @intCast(e.uses.len), .little);
         for (e.uses) |u| {
-            try int(arena, &out, u32, u.decl);
-            try out.append(arena, @backingInt(u.kind));
-            try putText(arena, &out, u.name);
-            try putText(arena, &out, u.prefix);
+            try w.writeInt(u32, u.decl, .little);
+            try w.writeByte(@backingInt(u.kind));
+            try putText(w, u.name);
+            try putText(w, u.prefix);
         }
     }
-    return out.items;
 }
 
-fn int(arena: Allocator, out: *std.ArrayList(u8), comptime T: type, x: T) !void {
-    try out.appendSlice(arena, &std.mem.toBytes(std.mem.nativeToLittle(T, x)));
+fn putSpans(w: *std.Io.Writer, spans: []const [2]u32) !void {
+    try w.writeInt(u32, @intCast(spans.len), .little);
+    try w.writeSliceEndian(u32, @ptrCast(spans), .little);
 }
 
-fn putText(arena: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    try int(arena, out, u32, @intCast(s.len));
-    try out.appendSlice(arena, s);
+fn putText(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeInt(u32, @intCast(s.len), .little);
+    try w.writeAll(s);
 }
 
 /// The index of file `k` in `data` (`encode`), its texts in `data`.
@@ -263,11 +259,15 @@ test "package spans preserve tests, identifiers inside interpolation and the who
     var diags: diag.List = .{ .arena = a };
     const tokens = (try lexer.tokenize(a, src.text)).tokens;
     const whole = try parser.parseIn(a, &src, tokens, &diags, .empty);
-    const made = try indexFile(a, whole, tokens, null);
+    const made = try indexFile(a, whole, null);
     try std.testing.expectEqual(2, made.skips.len);
     try std.testing.expect(made.uses.len > 0);
     try std.testing.expect(made.identifiers.len > 0);
-    const entry = (try decode(a, try encode(a, &.{made}), 0)).?;
+    const bytes = try encode(a, &.{made});
+    const space = try a.alloc(u8, bytes.len);
+    try std.testing.expect(encodeOne(space[0 .. space.len - 1], made) == null);
+    try std.testing.expectEqualSlices(u8, bytes, encodeOne(space, made).?);
+    const entry = (try decode(a, space, 0)).?;
     try std.testing.expectEqualDeep(made, entry);
     const heads = try lexer.tokenizeSkipping(a, src.text, entry.skips);
     var lazy = try parser.parseSkipping(a, &src, heads.tokens, entry, &diags, false);
