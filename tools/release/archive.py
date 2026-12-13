@@ -3,11 +3,12 @@
     python3 tools/release/archive.py [--out DIR] [--optimize MODE] [PLATFORM]
 
 PLATFORM, if given, must name this machine (linux-x86_64, linux-arm64 or macos-arm64): the build runs the
-new compiler to make its hosted and written std packs. `DIR/kova-<platform>.tar.gz` (default DIR: `dist`) unpacks to
-one directory, `kova-<platform>/`:
+new compiler to make its hosted and written std packs and std's declarations image. `DIR/kova-<platform>.tar.gz`
+(default DIR: `dist`) unpacks to one directory, `kova-<platform>/`:
 
     kova                    the compiler
-    kova-runtime/           what it links and loads programs with, including std packs made with bundled headers
+    kova-runtime/           what it links and loads programs with, including std's packs and declarations image
+                            made with bundled C headers
     LICENSE                 Kova's licence
     THIRD_PARTY_NOTICES.md  the parts from other projects, and which licence text covers each
     licenses/               those texts, verbatim
@@ -163,7 +164,7 @@ def main():
     p.add_argument('--optimize', default=OPTIMIZE, choices=('Debug', 'ReleaseSafe', 'ReleaseFast', 'ReleaseSmall'))
     args = p.parse_args()
     if host not in PLATFORMS or args.platform != host:
-        p.error(f'the compiler must run here to build its std packs: requested {args.platform}, host {host}')
+        p.error(f'the compiler must run here to build its std packs and image: requested {args.platform}, host {host}')
     args.out.mkdir(parents=True, exist_ok=True)
     zig, mtime = zig_root(), commit_time()
     with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
@@ -175,10 +176,13 @@ def main():
         write(archive, top, entries, mtime)
         commit = (prefix / 'bin/kova-runtime/commit').read_text().split() or ['(none)']
         installed = sum(path.stat().st_size for _, path in entries)
-        packs = sum(path.stat().st_size for path in (prefix / 'bin/kova-runtime').glob('std-*.pack'))
+        runtime = prefix / 'bin/kova-runtime'
+        packs = sum(path.stat().st_size for path in runtime.glob('std-*.pack'))
+        image = runtime / 'std-prefix.image'
         print(f'{archive.name}: {archive.stat().st_size / 2**20:.1f} MiB, {len(entries)} files, '
               f'kova {(prefix / "bin/kova").stat().st_size / 2**20:.1f} MiB, commit {" ".join(commit)}; '
-              f'installed {installed} bytes including {packs} bytes of std packs')
+              f'installed {installed} bytes including {packs} bytes of std packs and '
+              f'{image.stat().st_size if image.is_file() else "no"} bytes of std declarations')
     sums(args.out)
 
 

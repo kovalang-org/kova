@@ -1,6 +1,7 @@
 #!/bin/sh
 # Check a release archive on a machine of its platform, with nothing else installed: unpack it, then
-# run a program and tests with its `kova` alone.
+# run a program and tests with its `kova` alone, taking std's code and declarations from the archive,
+# also with the archive read-only, and once each without the packs and without the declarations image.
 #
 #   sh tools/release/check.sh ARCHIVE EXPECTED_VERSION [bare]
 #
@@ -13,7 +14,7 @@
 set -eu
 archive=$1 expected=$2 mode=${3-}
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
 
 if [ "$mode" = bare ] && [ "$(uname -s)" = Darwin ]; then
     if command -v zig >/dev/null 2>&1 || xcode-select -p >/dev/null 2>&1; then
@@ -34,6 +35,9 @@ fi
 tar xzf "$archive" -C "$work"
 set -- "$work"/kova-*/kova
 kova=$1
+runtime=$(dirname "$kova")/kova-runtime
+# A machine cache of the check's own: what a build adds to it is part of what this checks.
+export XDG_CACHE_HOME="$work/cache"
 cp -R tests/cases/programs/hello tests/cases/programs/lru tests/cases/security/crypto_no_cache "$work/"
 cd "$work"
 
@@ -61,6 +65,15 @@ packed() {
     }
 }
 
+# std's declarations come from the archive's image: a build that had to produce them writes them
+# into the machine cache, a cost every program's first build would pay.
+installed_std() {
+    if ls "$XDG_CACHE_HOME/kova/std-prefix" 2>/dev/null | grep -q '\.image$'; then
+        echo "check: a build produced std's declarations instead of mapping $runtime/std-prefix.image" >&2
+        exit 1
+    fi
+}
+
 step "$expected" "$kova" version
 packed hosted 'hello, world' "$kova" run hello
 packed written '' "$kova" build hello
@@ -74,4 +87,34 @@ step '4 tests: 4 passed, 0 failed' "$kova" test hello
 step '6 tests: 6 passed, 0 failed' "$kova" test lru/lru.test.kova
 step '' "$kova" build --release hello
 step 'hello, world' ./hello/kova-out/release/hello
+installed_std
+
+# A read-only install: an unprivileged user's, or a package manager's.
+chmod -R a-w "$(dirname "$kova")"
+packed hosted 'hello, world' "$kova" run hello
+installed_std
+chmod -R u+w "$(dirname "$kova")"
+
+# The packs and the declarations image are independent: each missing alone leaves the other in use.
+mkdir "$work/aside"
+mv "$runtime"/std-*.pack "$work/aside/"
+KOVA_INTERNAL_STD_PACK_STATS=1 step 'hello, world' "$kova" run hello
+grep -qE '^std pack: hosted linked=0/' out.txt || { echo "check: fragments linked with no std pack" >&2; exit 1; }
+installed_std
+mv "$work/aside"/std-*.pack "$runtime/"
+mv "$runtime/std-prefix.image" "$work/aside/"
+step 'hello, world' env KOVA_CACHE=0 "$kova" run hello
+installed_std
+# Produced here, the declarations take this machine's C headers, which match the packs' bundled ones
+# only on a bare machine.
+if [ "$mode" = bare ]; then
+    packed hosted 'hello, world' "$kova" run hello
+else
+    step 'hello, world' "$kova" run hello
+fi
+ls "$XDG_CACHE_HOME/kova/std-prefix" 2>/dev/null | grep -q '\.image$' || {
+    echo "check: without the installed image, the build left no std declarations in the machine cache" >&2
+    exit 1
+}
+mv "$work/aside/std-prefix.image" "$runtime/"
 echo "check: $(basename "$archive") passed"
