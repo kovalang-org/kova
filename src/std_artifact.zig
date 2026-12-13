@@ -6,11 +6,9 @@ const std_c = @import("std_c.zig");
 const fp = @import("checker/fingerprints.zig");
 const options = @import("cache_options");
 
-pub fn stamp(domain: []const u8, schema: []const u8, enabled: bool) store.KeyBuilder {
-    // The compiler identity includes all embedded sources. A plain install
-    // over an opted-in one must ignore the leftover files.
+pub fn stamp(domain: []const u8, schema: []const u8) store.KeyBuilder {
+    // The compiler identity includes all embedded sources.
     var key = store.KeyBuilder.init(options.compiler, domain, schema);
-    key.add(&.{@intFromBool(enabled)});
     key.add(@import("host/target.zig").target.name());
     return key;
 }

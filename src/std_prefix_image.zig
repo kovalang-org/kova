@@ -8,7 +8,7 @@ const HeaderHashes = artifact.HeaderHashes;
 const enabled = @import("cache_options").std_prefix_image;
 
 fn stamp() @import("store.zig").Key {
-    var key = artifact.stamp("std declarations", "1", enabled);
+    var key = artifact.stamp("std declarations", "1");
     // prepareStd produces the same complete lowering inputs for both tiers.
     key.add("fast,require_std,emit,export_facts");
     return key.finish();

@@ -1674,6 +1674,19 @@ class TargetLane(unittest.TestCase):
 
 
 class KovaCheck(unittest.TestCase):
+    def test_fragment_cache_sweep_checks_std_body_keys_like_its_store_probe(self):
+        lane = 'fragment-cache'
+        with TemporaryDirectory() as tmp:
+            g = Gate(Path(tmp), {}, 'commit')
+            steps = [Step(lane, label, 0, 1, 1, [line]) for label, line in (
+                ('store', 'fragment cache: linked'), ('containment', 'cases: cgroup v2 containment ready'),
+                ('run', 'check cases: 1 cases, 0 failed'))]
+            (g.artifacts / lane).mkdir()
+            (g.artifacts / lane / 'cases.jsonl').write_text('{"case":"hello","class":"eligible","status":"pass"}\n')
+            with patch.object(g, 'run', side_effect=steps) as run:
+                self.assertTrue(kova_check(g, g.prefix, {'hello'}, lane))
+            self.assertEqual(run.call_args.kwargs['env'].get('KOVA_INTERNAL_NO_STD_PACK'), '1')
+
     def test_sweeps_the_scope_on_the_debug_runner_and_reads_every_row(self):
         for statuses, verdict in [({'a': 'pass', 'b': 'not-run'}, 'pass'), ({'a': 'pass', 'b': 'fail'}, 'FAIL')]:
             with self.subTest(statuses=statuses), TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:

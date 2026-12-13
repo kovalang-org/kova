@@ -248,7 +248,7 @@ class Receipts(unittest.TestCase):
         debug = g.tmp / 'debug'
         units = {'debug-units': ['zig', 'build', 'test-units', 'install', 'cases-runner', '--summary', 'all',
                                  '-p', debug, '-Doptimize=Debug'],
-                 'std-pack-build': ['zig', 'build', 'install', 'cases-runner', '-Dstd-pack=true', '--summary', 'all',
+                 'std-pack-build': ['zig', 'build', 'install', 'cases-runner', '--summary', 'all',
                                     '-p', g.tmp / 'std-pack', '-Doptimize=ReleaseFast'],
                  'threaded-fixture': ['zig', 'build', 'kova-threads', '--summary', 'all', '-p', g.prefix,
                                       '-Doptimize=ReleaseSafe', '-Dverify-lowered=true'],

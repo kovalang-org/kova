@@ -1167,7 +1167,7 @@ def batch(g):
     jobs = {
         'debug-units': partial(zig, 'debug-units', 'test-units', 'install', 'cases-runner', into=debug, optimize='Debug',
                                install=('kova', 'cases'), clean_prefix=True, units=True),
-        'std-pack-build': partial(zig, 'std-pack-build', 'install', 'cases-runner', '-Dstd-pack=true',
+        'std-pack-build': partial(zig, 'std-pack-build', 'install', 'cases-runner',
                                   into=packed, optimize='ReleaseFast', install=('kova', 'cases'), clean_prefix=True),
         'python-tests': partial(python_tests, g),
         'kova-check': partial(kova_check, g, debug, scope),
@@ -1427,6 +1427,9 @@ def kova_check(g, prefix, scope, lane='kova-check'):
             g.finish(lane, probe.errors() or ['missing body store confirmation'])
             return False
         env = {'KOVA_INTERNAL_' + lane.upper().replace('-', '_'): '1', 'KOVA_INTERNAL_CONTAIN': '1'}
+        if lane == 'fragment-cache':
+            # Exercise std's store keys in the case sweep as well as the separate probe.
+            env['KOVA_INTERNAL_NO_STD_PACK'] = '1'
     step = g.run(lane, 'containment', [runner, '--check-cgroups'])
     failures = step.errors() or ([] if 'cases: cgroup v2 containment ready' in step.summary
                                  else ['missing cgroup v2 containment confirmation'])

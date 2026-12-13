@@ -55,11 +55,8 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(bool, "verify_lowered", verify_lowered);
     build_options.addOption(bool, "force_threaded_io", false);
     kova.root_module.addOptions("build_options", build_options);
-    const bare_pack = b.option(bool, "bare-std-pack", "Install the standard library packs for a machine without system headers") orelse false;
-    const std_pack = (b.option(bool, "std-pack", "Install precompiled development code for the host standard library") orelse false) or bare_pack;
     const prefix_image = b.option(bool, "std-prefix-image", "Install the host standard library declarations image") orelse false;
     const cache_options = b.addOptions();
-    cache_options.addOption(bool, "std_pack", std_pack);
     cache_options.addOption(bool, "std_prefix_image", prefix_image);
     cache_options.addOption(bool, "body_store", kstash != null);
     if (kstash) |archive| {
@@ -131,18 +128,25 @@ pub fn build(b: *std.Build) !void {
     // Where `std`'s bodies are, so a build reads those it checks alone (`src/std_index.zig`).
     kova.root_module.addAnonymousImport("std_index", .{ .root_source_file = index.addOutputFileArg("std-index.bin") });
     b.installArtifact(kova);
-    if (std_pack) {
+    // Run the new compiler only on its own platform. An explicit OS target
+    // (including release archives) cannot assume the build machine's headers.
+    const precompiled = @import("src/precompiled.zig");
+    const host = b.graph.host.result;
+    const platform = target.result;
+    if (platform.os.tag == host.os.tag and platform.cpu.arch == host.cpu.arch and
+        (precompiled.supported(platform) or (platform.os.tag == .macos and platform.cpu.arch == .aarch64)))
+    {
+        const bare = !target.query.isNativeOs();
         for ([_][]const u8{ "hosted", "written" }) |form| {
             const pack = b.addRunArtifact(kova);
             pack.addArgs(&.{ "--internal-std-pack", form });
-            const name = b.fmt("std-{s}.pack", .{form});
-            installStdFile(b, pack, name, bare_pack);
+            installStdFile(b, pack, b.fmt("std-{s}.pack", .{form}), bare);
         }
-    }
-    if (prefix_image) {
-        const image = b.addRunArtifact(kova);
-        image.addArg("--internal-std-prefix-image");
-        installStdFile(b, image, "std-prefix.image", bare_pack);
+        if (prefix_image) {
+            const image = b.addRunArtifact(kova);
+            image.addArg("--internal-std-prefix-image");
+            installStdFile(b, image, "std-prefix.image", bare);
+        }
     }
     installCommit(b, kova);
     try precompileSupport(b, target, c_modules.items, cache_options, compiler);
@@ -215,7 +219,6 @@ pub fn build(b: *std.Build) !void {
     b.step("difftest", "Compare both native tiers on seeded programs against recorded results").dependOn(&run_diff.step);
     const filter = b.option([]const u8, "filter", "Comma-separated name filters (case name substrings or =whole names, native probe prefixes)");
     const jobs = b.option(usize, "jobs", "Maximum concurrent cases or native probes (default: CPU count for case runs, 2 for probes)");
-    const precompiled = @import("src/precompiled.zig");
 
     const update = b.option(bool, "update", "Rewrite each case's expected.txt") orelse false;
     const check_only = b.option(bool, "check-only", "`cases` runs only `kova check` on each case, as a host that runs no program yet can") orelse false;

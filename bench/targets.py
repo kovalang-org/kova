@@ -353,7 +353,7 @@ def measure_build(kova, name, work):
 
 def install_kova(prefix):
     say(f'building kova (ReleaseFast) into {prefix}')
-    sp.run(['zig', 'build', '-Doptimize=ReleaseFast', '-Dstd-pack=true', '-p', str(prefix)], cwd=ROOT, check=True, stdout=sys.stderr)
+    sp.run(['zig', 'build', '-Doptimize=ReleaseFast', '-p', str(prefix)], cwd=ROOT, check=True, stdout=sys.stderr)
     return prefix / 'bin/kova'
 
 

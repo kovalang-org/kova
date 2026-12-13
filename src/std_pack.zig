@@ -17,7 +17,7 @@ pub const Form = enum {
     written,
 
     fn stamp(form: Form) store.Key {
-        var key = artifact.stamp("std code pack", "2", @import("cache_options").std_pack);
+        var key = artifact.stamp("std code pack", "2");
         key.add(@tagName(form));
         key.add(&.{ 0, 0, 1 }); // no handoff or checking heap, development operators
         return key.finish();

@@ -598,6 +598,8 @@ def main():
     parser.add_argument('--form', choices=('test', 'build', 'run', 'check'), default='build')
     args = parser.parse_args()
     args.kova = args.kova.resolve()
+    # Count actual body keys and store hits for std too, not pack symbols.
+    os.environ['KOVA_INTERNAL_NO_STD_PACK'] = '1'
     if args.mode == 'cache-probe':
         return cache_probe(args.kova)
     if args.mode == 'fragment-probe':

@@ -7,7 +7,7 @@ new compiler to make its hosted and written std packs. `DIR/kova-<platform>.tar.
 one directory, `kova-<platform>/`:
 
     kova                    the compiler
-    kova-runtime/           what it links and loads programs with, as `zig build -Dbare-std-pack=true` installs it
+    kova-runtime/           what it links and loads programs with, including std packs made with bundled headers
     LICENSE                 Kova's licence
     THIRD_PARTY_NOTICES.md  the parts from other projects, and which licence text covers each
     licenses/               those texts, verbatim
@@ -108,7 +108,7 @@ def commit_time():
 
 
 def build(platform, optimize, prefix):
-    subprocess.run(['zig', 'build', 'install', f'-Dtarget={PLATFORMS[platform]}', '-Dcpu=baseline', '-Dbare-std-pack=true',
+    subprocess.run(['zig', 'build', 'install', f'-Dtarget={PLATFORMS[platform]}', '-Dcpu=baseline',
                     f'-Doptimize={optimize}', '--prefix', str(prefix), '--summary', 'none'], cwd=ROOT, check=True)
 
 
