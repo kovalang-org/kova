@@ -33,7 +33,7 @@ class Dump:
     warnings: tuple
 
 
-def dump(kova, pkg, form, *, clean=True, std=None):
+def dump(kova, pkg, form, *options, clean=True, std=None):
     """Input is disposable: development builds may format it or insert local types."""
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / 'results'
@@ -41,7 +41,7 @@ def dump(kova, pkg, form, *, clean=True, std=None):
                    KOVA_INTERNAL_CONTAIN='1')
         if std:
             env['KOVA_INTERNAL_STD'] = str(std)
-        p = subprocess.run([kova, form, '.'], cwd=pkg, env=env, capture_output=True, timeout=120)
+        p = subprocess.run([kova, form, '.', *options], cwd=pkg, env=env, capture_output=True, timeout=120)
         log = (p.stdout + p.stderr).decode(errors='replace')
         if p.returncode not in (0, 1) or clean and p.returncode or not out.exists():
             raise RuntimeError(f'{pkg}: {form} exited {p.returncode}\n{log[:1200]}')

@@ -213,6 +213,114 @@ fn main() u8 {
 """
 H7_MAKE = "pub fn make() P {{\n    return P{{ x: 1{0} }}\n}}\n"
 
+# String.trim calls trim_start. A method of that name on a package type
+# cannot change the call in the carried library.
+TRIM = '''fn main() u8 {
+    return u8.wrap(" x ".trim().len())
+}
+'''
+LABEL = '''struct Label {
+    text: String,
+}
+
+fn (l: Label).trim_start() String in l {
+    return l.text
+}
+'''
+
+# json's member_in compares src.get(pos) to a quote. Inference looks up
+# generic candidates named get before it knows the type of src.
+MEMBER = '''import std::json
+import std::serde
+
+fn main() u8 {
+    let v: json::Value!serde::DocumentError = json::deserialize<json::Value>("{}")
+    if v.error != null {
+        return 1
+    }
+    return 0
+}
+'''
+GET = '''struct Label {
+    text: String,
+}
+
+fn (_: Label).get<T>(x: own T) T {
+    return x
+}
+'''
+
+# A package operator on a library operand, beside the library's own +.
+DURATION = '''import std
+
+struct Delay {
+    span: std::Duration,
+}
+
+fn (a: Delay) + (b: std::Duration) Delay {
+    return Delay{ span: a.span + b }
+}
+
+fn main() u8 {
+    let d: Delay = Delay{ span: 1ms } + 2ms
+    return u8(d.span / 1ms)
+}
+'''
+
+READER = '''import std
+import std::stream
+
+struct Input implements std::Reader {
+    next: u8 = 1,
+}
+
+fn (r: mut Input)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    buf[0] = r.next
+    r.next += 1
+    return buf[..<1]
+}
+
+fn main(io: std::Io) !std::IoError {
+    var r = Input{ .. }
+    var buf = [2]u8.filled(0)
+    if (try stream::read_exact(mut r, mut buf, io)) == null {
+        panic("short read")
+    }
+}
+'''
+
+CRC = '''import std::checksum
+
+fn main() u8 {
+    return u8.wrap(checksum::crc32("abc"))
+}
+'''
+IO_EXPORT = '''import std
+
+export fn probe(n: u32, io: std::Io) u32 {
+    return n
+}
+'''
+
+# Reaching json and serde adds library implementations and functions the
+# shared library bodies of the first build never saw.
+REACH = '''fn main() u8 {
+    var xs: List<u32> = List<u32>.new()
+    xs->push(2)
+    xs->push(1)
+    xs->sort()
+    let text: String = " ${xs[0]} ${true} "
+    return u8.wrap(text.trim().len())
+}
+'''
+JSON = '''import std::json
+
+fn encoded() usize {
+    let s: String = json::serialize(true) ?? ""
+    return s.len()
+}
+'''
+
 # Context: a package with a panic site, a closure, a string and a test.
 CTX_A = """{top}import std
 import std::stdout
@@ -316,7 +424,7 @@ N1_EXTRA = """fn other() usize {
 def header(code):
     return {
         "pkg/kova.toml": TOML.format("app"),
-        "pkg/src/main.kova": "import c\n\nfn main() u8 {\n    return u8(c::CODE)\n}\n",
+        "pkg/src/main.kova": "import c\n\n" + TRIM.replace('return ', 'return u8(c::CODE) + '),
         "pkg/c.h": f"enum {{ CODE = {code} }};\n",
     }
 
@@ -445,6 +553,7 @@ def holes():
     }
 
     one = lambda text, name="shop": {"pkg/kova.toml": TOML.format(name), "pkg/src/main.kova": text}
+    crc = lambda export: {**one(CRC), 'pkg/src/io.kova': export}
     array = H7_MAIN.replace('List<kinds::P>', 'List<[2]kinds::P>').replace('xs->push(p)', 'xs->push([p, p])')
     h7 = lambda extra, extra_make, main=H7_MAIN: {
         "pkg/kova.toml": TOML.format("shop"),
@@ -464,6 +573,13 @@ def holes():
         "direct-import": (transitive, {**transitive, 'pkg/kova.toml': app + util}, ["check"]),
         "early-error": (one(H6.format("1") + "\nfn bad() Bad {\n    return 1\n}\n"), one(H6.format("1")), ["build"]),
         "format": (one(WITNESS.replace("side: 2", "side:2")), one(WITNESS), ["build"]),
+        "std-method": (one(TRIM), {**one(TRIM), "pkg/src/label.kova": LABEL}, ["build"]),
+        "std-context": (one(MEMBER), {**one(MEMBER), "pkg/src/label.kova": GET}, ["build"]),
+        "std-operator": (one(DURATION), one(DURATION.replace("a.span + b", "a.span + b + b")), ["build"]),
+        "std-reader": (one(READER), one(READER.replace("+= 1", "+= 2")), ["build"]),
+        "std-default": (one(READER), one(READER.replace("= 1,", "= 2,")), ["build"]),
+        "std-reach": (one(REACH), {**one(REACH), "pkg/src/extra.kova": JSON}, ["build"]),
+        "std-export": (crc(IO_EXPORT.replace(", io: std::Io", "")), crc(IO_EXPORT), ["build"]),
         "twin-path": (one(TWIN_PATH.replace("{0}", "")), one(TWIN_PATH.replace("{0}", "#also_mut\n")), ["check"]),
         "optional-default": (one(OPTIONAL_DEFAULT), one(OPTIONAL_DEFAULT.replace("= 1,", "= 2,")), ["build"]),
         "generic-default": (one(GENERIC_DEFAULT), one(GENERIC_DEFAULT.replace("= 1", "= 2")), ["build"]),

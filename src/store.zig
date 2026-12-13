@@ -11,9 +11,54 @@ const Blake3 = std.crypto.hash.Blake3;
 pub const Key = [32]u8;
 
 pub const KeyBuilder = Builder(Blake3);
-// Body keys combine short records and copy shared prefixes. A single
-// streaming block avoids initializing a tree hash's chunk and stack per key.
-pub const BodyKeyBuilder = Builder(std.crypto.hash.sha2.Sha256);
+
+// The two one-shot functions in Zig's standard library (MIT) mix the same
+// bytes independently. Collect a record's small fields before hashing. Long
+// records continue with a tagged digest prefix, independent of update splits.
+pub const BodyHash = struct {
+    bytes: [240]u8 = undefined,
+    used: usize = 1,
+
+    pub fn init(_: struct {}) BodyHash {
+        var h: BodyHash = .{};
+        h.bytes[0] = 0;
+        return h;
+    }
+
+    pub inline fn update(h: *BodyHash, input: []const u8) void {
+        if (input.len > h.bytes.len - h.used) return h.more(input);
+        @memcpy(h.bytes[h.used..][0..input.len], input);
+        h.used += input.len;
+    }
+
+    fn more(h: *BodyHash, input: []const u8) void {
+        var rest = input;
+        while (rest.len > h.bytes.len - h.used) {
+            const n = h.bytes.len - h.used;
+            @memcpy(h.bytes[h.used..], rest[0..n]);
+            h.used = h.bytes.len;
+            const prefix = h.digest();
+            h.bytes[0] = 1;
+            h.bytes[1..17].* = prefix;
+            h.used = 17;
+            rest = rest[n..];
+        }
+        @memcpy(h.bytes[h.used..][0..rest.len], rest);
+        h.used += rest.len;
+    }
+
+    pub fn digest(h: *const BodyHash) [16]u8 {
+        const input = h.bytes[0..h.used];
+        return @bitCast([2]u64{ std.hash.XxHash3.hash(0, input), std.hash.Wyhash.hash(0, input) });
+    }
+
+    pub fn finalResult(h: *const BodyHash) Key {
+        // kstash has a fixed key width.
+        return h.digest() ++ @as([16]u8, @splat(0));
+    }
+};
+
+pub const BodyKeyBuilder = Builder(BodyHash);
 
 fn Builder(comptime Hash: type) type {
     return struct {
@@ -37,10 +82,7 @@ fn Builder(comptime Hash: type) type {
         }
 
         pub fn finish(b: *const Self) Key {
-            if (Hash != Blake3) {
-                var copy = b.hash;
-                return copy.finalResult();
-            }
+            if (Hash != Blake3) return b.hash.finalResult();
             var key: Key = undefined;
             b.hash.final(&key);
             return key;
@@ -285,6 +327,33 @@ fn checksum(key: Key, bytes: []const u8) Key {
 }
 
 const testing = std.testing;
+
+test "body hash covers the entire record regardless of field boundaries" {
+    var bytes: [1024]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @truncate(i);
+    var whole: BodyHash = .init(.{});
+    whole.update(&bytes);
+    var split: BodyHash = .init(.{});
+    for (&bytes) |b| split.update(&.{b});
+    try std.testing.expectEqual(whole.digest(), split.digest());
+    for ([_]usize{ 0, 238, 239, 461, 462, 1023 }) |i| {
+        bytes[i] ^= 1;
+        var changed: BodyHash = .init(.{});
+        changed.update(&bytes);
+        try std.testing.expect(!std.mem.eql(u8, &whole.digest(), &changed.digest()));
+        bytes[i] ^= 1;
+    }
+    // The key's zero padding and the zero-filled block tail must not equate lengths,
+    // also across chained blocks.
+    const zeros: [700]u8 = @splat(0);
+    var seen: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+    defer seen.deinit(testing.allocator);
+    for (0..zeros.len) |n| {
+        var h: BodyHash = .init(.{});
+        h.update(zeros[0..n]);
+        try testing.expect(!(try seen.getOrPut(testing.allocator, h.digest())).found_existing);
+    }
+}
 
 test "key fields, builds and domains do not alias" {
     const inputs = struct {

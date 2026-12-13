@@ -56,6 +56,26 @@ def witness(case, before, after):
         if case == 'format':
             shared('N4:main')  # Emission sees the same formatted text.
         return
+    if case == 'std-method':
+        shared('string4:trim')
+        if not any(r.name.endswith(':Label.trim_start') and r.publish for r in after.rows.values()):
+            raise RuntimeError('missing unrelated package method')
+        return
+    if case in ('std-context', 'std-export', 'std-operator', 'ctx-header'):
+        # Require a key change even when the generated code stays identical.
+        symbol = {'std-context': 'N9:member_in', 'std-export': 'N15:by_instructions',
+                  'std-operator': 'std::Duration / std::Duration', 'ctx-header': 'string4:trim'}[case]
+        keys = [{k for k, r in d.rows.items() if symbol in r.name} for d in (before, after)]
+        if before.image != after.image or not all(keys) or keys[0] & keys[1]:
+            raise RuntimeError(f'{case}: expected a new key for {symbol} in the same image form')
+        if case in ('std-context', 'std-export'):
+            shared('N4:main')
+            return
+    if case in ('std-reader', 'std-default'):
+        shared('N10:read_exact')
+    if case == 'std-reach':
+        shared('string4:trim')  # Its check: fragments also key the image's operators.
+        return
     if case == 'twin-path':
         # Only the callee gains a writable twin; the unchanged caller now checks.
         if not any(r.name.endswith(':Cell<T>.get') and r.diagnostics for r in before.rows.values()):
@@ -89,6 +109,7 @@ def witness(case, before, after):
     if case == 'ctx-file-order':
         shared('N4:pick')
     symbol = {
+        'std-operator': 'Delay + std::Duration', 'std-reader': 'Input4:read', 'std-default': 'N4:main',
         'H1': 'N4:main', 'H2': 'N4:main', 'H3': 'Payment9:serialize', 'H4': 'Money6:joined',
         'derived-equality': 'N4:main', 'declared-equality': 'N4:main',
         'custom-display': 'N4:main', 'library-instance': 'N4:main',
@@ -123,6 +144,30 @@ def fixed(kova):
                     rows.append(results.dump(kova, Path(tmp) / 'pkg', form, clean=case not in ('H6', 'early-error', 'twin-path') or i == 1))
             witness(case, *rows)
             yield case + '/' + form, results.compare(*rows)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tree, _, _ = holes.holes()['std-method']
+        write(root, {**tree, 'pkg/src/trim.test.kova': 'test "trim" {\n    if " x ".trim() != "x" {\n        panic("trim")\n    }\n}\n'})
+        pkg = root / 'pkg'
+        build = results.dump(kova, pkg, 'build', '--target=linux-x86_64')
+        arm = results.dump(kova, pkg, 'build', '--target=linux-arm64')
+        tests = results.dump(kova, pkg, 'test')
+        std = root / 'std'
+        copy_package(ROOT / 'lib/std', std)
+        # A replacement library is read only by check, which publishes only package bodies:
+        # main's key must still cover the whole library.
+        carried = results.dump(kova, pkg, 'check')
+        original = results.dump(kova, pkg, 'check', f'--std={std}')
+        text = (std / 'string.kova').read_text()
+        write(std, {'string.kova': text.replace('return s.trim_start().trim_end()', 'return s.trim_start()')})
+        edited = results.dump(kova, pkg, 'check', f'--std={std}')
+        if not all(any(r.name.endswith(':main') for r in d.rows.values()) for d in (carried, original, edited)):
+            raise RuntimeError('replacement: missing check of main')
+        for desc, left, right in [('target', build, arm), ('override', carried, original), ('replacement', original, edited)]:
+            if left.rows.keys() & right.rows.keys():
+                raise RuntimeError(f'{desc}: expected complete invalidation')
+            yield desc, results.compare(left, right)
+        yield 'trim in test vs build', results.compare(tests, build)
     with tempfile.TemporaryDirectory() as tmp:
         pkg = Path(tmp) / 'pkg'
         copy_package(ROOT / 'tests/cases/c-abi/c_call_mark_handoff', pkg)

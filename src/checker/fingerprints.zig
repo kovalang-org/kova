@@ -11,7 +11,8 @@
 //! A body's key hashes the compiler, the target, the module, the file's displayed path,
 //! the body's first line, its bytes, its own signature's fingerprint, and for each name its
 //! tokens mention (names inside `${…}` too) the fingerprints of the declarations of that
-//! name it can see (see `buildIndex`).
+//! name it can see (see `buildIndex`). The compiler already identifies carried std:
+//! its declarations are leaves and ordinary bodies need no name scan (src/design/build.md).
 
 const std = @import("std");
 const store = @import("../body_store.zig");
@@ -32,14 +33,8 @@ const types_zig = @import("types.zig");
 const TypeInfo = types_zig.TypeInfo;
 const helpers = @import("helpers.zig");
 
-// Small records, many one-byte fields, and a shared prefix copied per body:
-// use a single streaming block, not a tree hasher's chunk and chaining stack.
-const Hash = std.crypto.hash.sha2.Sha256;
+const Hash = @import("../store.zig").BodyHash;
 pub const Fp = [16]u8;
-
-fn final(h: *Hash) Fp {
-    return h.finalResult()[0..@sizeOf(Fp)].*;
-}
 
 // ---------------------------------------------------------------------------------------
 // The reflective walk.
@@ -201,7 +196,7 @@ pub const Graph = struct {
             var h: Hash = .init(.{});
             h.update("late");
             h.update(g.table.typeAt(i).name);
-            return final(&h);
+            return h.digest();
         }
         if (g.ident_done[i]) return g.idents[i];
         const info = g.table.typeAt(i).*;
@@ -241,7 +236,7 @@ pub const Graph = struct {
             h.update(&.{0});
             h.update(info.name);
         }
-        g.idents[i] = final(&h);
+        g.idents[i] = h.digest();
         g.ident_done[i] = true;
         return g.idents[i];
     }
@@ -507,7 +502,19 @@ const Walker = struct {
 // ---------------------------------------------------------------------------------------
 // Fingerprints.
 
-fn fingerprints(arena: Allocator, table: *const Table) !*Graph {
+// The source position distinguishes overloads without consulting their types.
+// Writable twins share a position, generated methods can share a type's mark.
+fn stdPath(src: *const diag.Source, at: u32, kind: u8, name: []const u8) Fp {
+    var h: Hash = .init(.{});
+    h.update(&.{kind});
+    h.update(std.mem.asBytes(&at));
+    h.update(src.name);
+    h.update(&.{0});
+    h.update(name);
+    return h.digest();
+}
+
+fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
     const n_types: u32 = @intCast(table.types().len);
     const n_sigs: u32 = @intCast(table.sigCount());
     const n_consts: u32 = @intCast(table.consts.count());
@@ -549,12 +556,18 @@ fn fingerprints(arena: Allocator, table: *const Table) !*Graph {
 
     for (0..n_types) |k| {
         const i: u32 = @intCast(k);
+        const info = table.typeAt(i).*;
+        // Instances inherit their declaration's source, even List<User>.
+        if (carried and i < table.decls and info.src.in_std and info.isDecl(i)) {
+            g.own[i] = stdPath(info.src, info.name_start, 't', info.name);
+            edges[i] = &.{};
+            continue;
+        }
         var h: Hash = .init(.{});
         var list: std.ArrayList(u32) = .empty;
         var w: Walker = .{ .g = g, .h = &h, .edges = &list };
         h.update("T");
         h.update(&g.ident(i));
-        const info = table.typeAt(i).*;
         try w.walk(TypeInfo, info);
         // A signature can expose a C type to a file without `import c`.
         if (info.identity_header) |ih| h.update(&try headerHash(g, ih.table));
@@ -567,27 +580,40 @@ fn fingerprints(arena: Allocator, table: *const Table) !*Graph {
             g.sigIdent(&h, v - n_types);
             try list.append(arena, v);
         }
-        g.own[i] = final(&h);
+        g.own[i] = h.digest();
         edges[i] = list.items;
     }
     for (table.allSigs(), 0..) |s, k| {
+        const v = g.sigVertex(@intCast(k));
+        // A constraint copy has its interface's source but a new receiver.
+        if (carried and s.src.in_std and s.kind != .constraint) {
+            g.own[v] = stdPath(s.src, s.name_start, if (s.twin) 'w' else 's', s.name);
+            edges[v] = &.{};
+            continue;
+        }
         var h: Hash = .init(.{});
         var list: std.ArrayList(u32) = .empty;
         var w: Walker = .{ .g = g, .h = &h, .edges = &list };
         h.update("S");
         try w.walk(Signature, s);
-        g.own[g.sigVertex(@intCast(k))] = final(&h);
-        edges[g.sigVertex(@intCast(k))] = list.items;
+        g.own[v] = h.digest();
+        edges[v] = list.items;
     }
     for (table.consts.all(), 0..) |ct, k| {
+        const v = g.constVertex(@intCast(k));
+        if (carried and ct.src.in_std) {
+            g.own[v] = stdPath(ct.src, ct.decl.name.start, 'k', ct.decl.name.text);
+            edges[v] = &.{};
+            continue;
+        }
         var h: Hash = .init(.{});
         var list: std.ArrayList(u32) = .empty;
         var w: Walker = .{ .g = g, .h = &h, .edges = &list };
         h.update("K");
         try w.walk([]const u8, ct.decl.name.text);
         try w.walk(tables.Constant, ct);
-        g.own[g.constVertex(@intCast(k))] = final(&h);
-        edges[g.constVertex(@intCast(k))] = list.items;
+        g.own[v] = h.digest();
+        edges[v] = list.items;
     }
     g.edges = edges;
 
@@ -603,7 +629,13 @@ fn merkle(arena: Allocator, g: *Graph) !void {
     const index = try arena.alloc(u32, n);
     const low = try arena.alloc(u32, n);
     const on_stack = try arena.alloc(bool, n);
-    @memset(index, std.math.maxInt(u32));
+    // Leaves, including carried declarations, are already complete.
+    for (index, g.edges, 0..) |*id, deps, v| {
+        if (deps.len == 0) {
+            id.* = 0;
+            g.fp[v] = g.own[v];
+        } else id.* = std.math.maxInt(u32);
+    }
     @memset(on_stack, false);
     var stack: std.ArrayList(u32) = .empty;
     const Frame = struct { v: u32, next: u32 };
@@ -678,7 +710,7 @@ fn merkle(arena: Allocator, g: *Graph) !void {
                 h.update(&o);
                 last = o;
             }
-            const scc_fp = final(&h);
+            const scc_fp = h.digest();
             for (scc) |x| {
                 if (scc.len == 1) {
                     g.fp[x] = scc_fp;
@@ -687,7 +719,7 @@ fn merkle(arena: Allocator, g: *Graph) !void {
                 var hx: Hash = .init(.{});
                 hx.update(&scc_fp);
                 hx.update(&g.own[x]);
-                g.fp[x] = final(&hx);
+                g.fp[x] = hx.digest();
             }
             comp_count += 1;
             stack.shrinkRetainingCapacity(begin);
@@ -858,6 +890,7 @@ pub const Keys = struct {
             if (t.src.in_std or t.identity_header != null or t.pointer or t.func != null or t.array != null or (t.param and t.line == 0)) k.common.set(i);
         }
         for (g.table.allSigs(), 0..) |s, i| if (s.src.in_std) {
+            if (s.kind == .constraint and !g.table.typeAt(s.owner.?).src.in_std) continue;
             k.common.set(g.sigVertex(@intCast(i)));
         };
         for (g.table.consts.all(), 0..) |c, i| if (c.src.in_std) {
@@ -961,7 +994,7 @@ fn headerHash(g: *Graph, ct: *const c_header.Table) !Fp {
             }
         }
         try w.walk(@TypeOf(ct.symbols), ct.symbols);
-        slot.value_ptr.* = final(&h);
+        slot.value_ptr.* = h.digest();
     }
     return slot.value_ptr.*;
 }
@@ -969,7 +1002,7 @@ fn headerHash(g: *Graph, ct: *const c_header.Table) !Fp {
 const Resolution = struct { digest: Fp, first: usize, end: usize, last: ?u32 = null };
 
 pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key, summaries_only: bool) !Keys {
-    const g = try fingerprints(arena, table);
+    const g = try fingerprints(arena, table, std_key == null);
     const index = try buildIndex(arena, g, files);
     var common = store.KeyBuilder.init(compiler, "body", "1");
     common.add(target.name());
@@ -1000,6 +1033,16 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     var io_exports: std.ArrayList(u32) = .empty;
     for (table.exports) |x| if (x.info.io and x.info.header) {
         try io_exports.append(arena, g.sigVertex(x.sig));
+    };
+    // mayScanCall consults generic methods by short name before it knows
+    // the receiver. Keep the ordinary name scan if the package supplies any.
+    const closed = closed: {
+        if (std_key != null) break :closed false;
+        var candidates = table.context_methods.valueIterator();
+        while (candidates.next()) |bucket| for (bucket.items) |i| {
+            if (!table.sigAt(i).src.in_std) break :closed false;
+        };
+        break :closed true;
     };
     var next_fn: u32 = 0;
     var next_test: u32 = 0;
@@ -1059,7 +1102,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             h.update(name);
             h.update(&.{0});
             h.update(file.modules.paths[m]);
-            try fps.append(arena, final(&h));
+            try fps.append(arena, h.digest());
         };
         std.mem.sort(Fp, fps.items, {}, lessFp);
         prefix.add(std.mem.sliceAsBytes(fps.items));
@@ -1075,8 +1118,20 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             switch (decl) {
                 .func => |f| {
                     result = &keys.bodies.items[next_fn];
-                    try direct.append(arena, g.sigVertex(next_fn));
+                    const sig = table.sigAt(next_fn);
+                    const v = g.sigVertex(next_fn);
                     next_fn += 1;
+                    // returnedPath also inspects package pairs by name in a twin.
+                    if (src.in_std and closed and sig.type_params.len == 0 and !sig.twin) {
+                        var b = file_hash;
+                        b.update("std");
+                        b.update(&g.fp[v]);
+                        const roots: []const u32 = if (file.c != null) io_exports.items else &.{};
+                        for (roots) |root| b.update(&g.fp[root]);
+                        result.* = .{ .key = b.finalResult(), .roots = roots };
+                        continue;
+                    }
+                    try direct.append(arena, v);
                     start = if (f.marks.len > 0) @min(f.start, f.marks[0].start) else f.start;
                     end = f.end;
                 },
@@ -1133,7 +1188,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                             std.mem.sort(Fp, fps.items, {}, lessFp);
                             var h: Hash = .init(.{});
                             h.update(std.mem.sliceAsBytes(fps.items));
-                            break :blk final(&h);
+                            break :blk h.digest();
                         },
                     };
                     memo.value_ptr.* = .{ .digest = digest, .first = first, .end = vertices.items.len };
