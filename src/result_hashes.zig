@@ -43,6 +43,7 @@ pub const State = struct {
     functions: image.NameMap(u32) = .empty,
     recipes: image.NameMap(fp.Body) = .empty,
     image_key: ?store.Key = null,
+    operator_calls: image.NameMap([]const OperatorCall) = .empty,
     files: std.StringHashMapUnmanaged([]const Span) = .empty,
     by_label: std.StringHashMapUnmanaged(store.Key) = .empty,
     /// Formatting precedes checking. Keep its input distinct from the clean
@@ -204,8 +205,6 @@ pub const Scope = struct {
 
     pub fn reject(w: *Scope) void {
         w.id.get(&w.s.keys.?).publishable = false;
-        // A late containment failure may veto an inlining candidate.
-        w.s.image_key = null;
     }
 
     pub fn end(w: *Scope) void {
@@ -461,6 +460,7 @@ pub fn prepareRecipes(p: *const plan.Plan) !void {
     const keys = &s.keys.?;
     const names = &s.functions;
     names.clearRetainingCapacity();
+    s.operator_calls.clearRetainingCapacity();
     s.image_key = null;
     for (p.entries.items) |e| try names.put(s.a, e.name, e.function);
     for (p.exports.items) |e| try names.put(s.a, e.name, e.function);
@@ -533,22 +533,37 @@ fn eligible(keys: *const fp.Keys, body: *const fp.Body) bool {
     return true;
 }
 
-/// Any reachable operator may inline, including one declined before an edit.
-/// Key the whole candidate list once so even an image with operators can probe
-/// before materializing a checked body or translating it to discover its calls.
-fn imageKey(s: *State, p: *const plan.Plan) ?store.Key {
+const OperatorCall = struct { function: u32, available: bool };
+
+/// The unoptimised graph depends on declarations, not other bodies. Only a
+/// graph without direct operator calls can publish under the early probe key.
+/// Discover the rest here, including calls in generated code and operators
+/// declined as leaves. The shared variant budget can change availability.
+pub fn noteOperators(p: *const plan.Plan, name: image.Name, g: *const @import("core/graph.zig").Graph, variants: *const @import("core/opt/inline.zig").Operators) !bool {
+    const s = active orelse return false;
+    if (!s.dumping and s.store_handle == null) return false;
+    var calls: std.ArrayList(OperatorCall) = .empty;
+    for (g.insts.items) |inst| {
+        if (inst.op != .call) continue;
+        const callee = inst.op.call.callee;
+        const i = @backingInt(callee);
+        if (i >= p.entries.items.len) continue;
+        const entry = p.entries.items[i];
+        if (entry.dev_operator) try calls.append(s.a, .{ .function = entry.function, .available = variants.contains(callee) });
+    }
+    if (calls.items.len == 0) return false;
+    try s.operator_calls.put(s.a, name, calls.items);
+    return true;
+}
+
+fn imageKey(s: *State, p: *const plan.Plan) store.Key {
     if (s.image_key) |key| return key;
     const keys = &s.keys.?;
     var k = store.KeyBuilder.init(keys.base, "fragment image", "1");
     k.add(imageForm(p));
-    k.add(&.{ @intFromBool(p.handoff_entries != 0), @intFromBool(p.checked_heap) });
-    for (p.operators.items) |entry| {
-        const op = keys.body(p.entries.items[@backingInt(entry)].function);
-        if (!eligible(keys, op)) return null;
-        k.add(&op.key);
-    }
+    k.add(&.{ @intFromBool(p.handoff_entries != 0), @intFromBool(p.checked_heap), @intFromBool(p.optimise.dev_operators) });
     s.image_key = k.finish();
-    return s.image_key;
+    return s.image_key.?;
 }
 
 /// The probe and the differential dump must agree on every input.
@@ -556,10 +571,16 @@ pub fn fragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
     const keys = &s.keys.?;
     const body = if (s.functions.get(own)) |i| keys.body(i) else s.recipes.getPtr(own) orelse return null;
     if (!eligible(keys, body)) return null;
-    var k = store.KeyBuilder.init(imageKey(s, p) orelse return null, "fragment", "1");
+    var k = store.KeyBuilder.init(imageKey(s, p), "fragment", "1");
     k.add(&body.key);
     k.add(own.scope);
     k.add(own.spelling);
+    if (s.operator_calls.get(own)) |calls| for (calls) |call| {
+        const op = keys.body(call.function);
+        if (!eligible(keys, op)) return null;
+        k.add(&op.key);
+        k.add(&.{@intFromBool(call.available)});
+    };
     return k.finish();
 }
 

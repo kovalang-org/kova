@@ -349,7 +349,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     var workspace: @import("../checker/body_replay.zig").Workspace = .{};
     defer workspace.deinit();
     for (jobs, 0..) |job, i| {
-        if (p.operators.items.len != 0 and p.module.functionAt(job.function).declared_operator) continue;
+        if (job.dev_operator) continue;
         if (try reuse(sink, job.name)) continue;
         if (ordered) |d| {
             _ = try d.build(.{ .entry = @fromBackingInt(@intCast(i)) });
@@ -540,6 +540,9 @@ const Compile = struct {
         // audit, allocation check and trace-line rule stay Debug/-Dverify-lowered.
         const checker: Checker = .{ .c = c, .name = name };
         const ix = try checker.verify(g, null);
+        if (c.p.operators.items.len != 0 and try @import("../result_hashes.zig").noteOperators(c.p, name, g, c.operators)) {
+            if (try reuse(sink, name)) return;
+        }
         const out = if (c.optimiser) |o| out: {
             if (c.operators.count() != 0 and g.trace != .none)
                 break :out (try o.run(c.work, ix, checker, c.operators)).g;

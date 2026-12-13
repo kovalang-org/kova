@@ -267,6 +267,21 @@ fn main() u8 {
 }
 '''
 
+SCORE = '''struct Score {
+    v: u8,
+}
+
+fn (a: Score) + (b: Score) Score {
+    return Score{ v: a.v + b.v }
+}
+'''
+
+TOTAL = '''fn main() u8 {
+    let total: Score = Score{ v: 9 } + Score{ v: 2 }
+    return total.v
+}
+'''
+
 READER = '''import std
 import std::stream
 
@@ -429,6 +444,128 @@ def header(code):
     }
 
 
+def operator_edits():
+    """Keep the callers and their positions fixed, including generated callers."""
+    def pair(caller, before, after):
+        def tree(ops):
+            return {'pkg/kova.toml': TOML.format('shop'), 'pkg/src/main.kova': caller, 'pkg/src/ops.kova': ops}
+        return tree(before), tree(after), ['build']
+
+    method = SCORE.replace('struct Score', 'struct Score implements Points')
+    indirect = '''interface Points {
+    fn (p: Self).total() u8
+}
+
+fn (p: Score).total() u8 {
+    return (p + Score{ v: 2 }).v
+}
+
+fn read(p: Points) u8 {
+    return p.total()
+}
+
+fn apply(f: fn(Score) Score) u8 {
+    return f(Score{ v: 9 }).v
+}
+
+fn main() u8 {
+    let n: u8 = apply(fn(p: Score) Score {
+        return p + Score{ v: 2 }
+    })
+    return n + read(Score{ v: 9 })
+}
+'''
+    order = '''import std
+
+struct Rank implements std::Order {
+    n: u8 = 2,
+}
+
+fn (a: Rank) < (b: Rank) bool {
+    return a.n < b.n
+}
+'''
+    initial = '''import std
+
+fn initial() Rank {
+    return Rank{ .. }
+}
+'''
+    generic = initial + '''
+fn later<T: std::Order>(a: T, b: T) bool {
+    return a >= b
+}
+
+fn main() u8 {
+    if later(initial(), Rank{ n: 3 }) {
+        return 1
+    }
+    return 0
+}
+'''
+    equal = order.replace('Order', 'Equality').replace(' < ', ' == ')
+    by_tens = equal.replace('a.n == b.n', 'a.n / 10 == b.n / 10')
+    derived = initial + '''
+struct Pair implements std::Equality {
+    rank: Rank,
+}
+
+fn main() u8 {
+    if Pair{ rank: initial() } != Pair{ rank: Rank{ n: 3 } } {
+        return 1
+    }
+    return 0
+}
+'''
+    helper = '''
+fn sum(a: u8, b: u8) u8 {
+    return a + b
+}
+'''
+    multiply = SCORE.replace(' + ', ' * ')
+    factor = '''
+fn factor() Score {
+    return Score{ v: 2 }
+}
+'''
+    scale = '''
+fn (a: Score) * (b: u8) Score {
+    return Score{ v: a.v * b + 1 }
+}
+
+fn factor() u8 {
+    return 2
+}
+'''
+    return {
+        'operator-dispatch': pair(indirect, method, method.replace('a.v + b.v', 'a.v - b.v')),
+        'operator-order': pair(generic, order, order.replace('a.n < b.n', 'a.n > b.n')),
+        'operator-default': pair(generic, order, order.replace('= 2,', '= 4,')),
+        'operator-derived': pair(derived, equal, by_tens),
+        'operator-added': pair(derived, equal.split('fn (a:')[0], by_tens),
+        'inline-operator': pair(TOTAL, SCORE, SCORE.replace('a.v + b.v', 'a.v - b.v')),
+        'operator-leaf': pair(TOTAL, SCORE + helper, SCORE.replace('a.v + b.v', 'sum(a.v, b.v)') + helper),
+        'operator-overload': pair(TOTAL.replace(' + Score{ v: 2 }', ' * factor()'), multiply + factor, multiply + scale),
+    }
+
+
+def operator_budget(count):
+    # Each instance retains the panic literal. Sixteen other instances fill
+    # the 8 MiB budget before points, without changing its operator's body.
+    op = SCORE.replace('Score', 'Score<T>').replace('    return', '''    if a.v == b.v {
+        panic("%s")
+    }
+    return''' % ('x' * (512 * 1024)))
+    points = TOTAL.replace('main', 'points').replace('Score', 'Score<u8>')
+    terms = []
+    for i in range(count):
+        ty = f'Score<[{i + 1}]u8>'
+        terms.append(f'({ty}{{ v: 3 }} + {ty}{{ v: 1 }}).v')
+    value = ' + '.join([*terms, 'points()'])
+    return {'pkg/kova.toml': TOML.format('shop'), 'pkg/src/ops.kova': op,
+            'pkg/src/main.kova': points + f'\nfn main() u8 {{\n    return {value}\n}}\n'}
+
+
 def replay_edits():
     """Unchanged callers, with a different comparison, display or library instance."""
     scalar = """fn sample(n: u8) u8 {
@@ -566,6 +703,8 @@ def holes():
         "H3": (one(H3.format("type")), one(H3.format("kind")), ["build"]),
         "H4": (one(H4.format(0)), one(H4.format(1)), ["build"]),
         **replay_edits(),
+        **operator_edits(),
+        "operator-budget": (operator_budget(0), operator_budget(16), ["build"]),
         "H5a": (one(PICK.format("")), one(PICK.format("    // one\n\n    // two\n")), ["build"]),
         "H6": (one(H6.format("missing(1)")), one(H6.format("1")), ["build"]),
         "inferred-import": (inferred(""), inferred(" as other"), ["build"]),
@@ -576,6 +715,8 @@ def holes():
         "std-method": (one(TRIM), {**one(TRIM), "pkg/src/label.kova": LABEL}, ["build"]),
         "std-context": (one(MEMBER), {**one(MEMBER), "pkg/src/label.kova": GET}, ["build"]),
         "std-operator": (one(DURATION), one(DURATION.replace("a.span + b", "a.span + b + b")), ["build"]),
+        "add-operator": (one(TRIM), one(DURATION.replace('return u8(d.span / 1ms)',
+                                                         'return u8(d.span / 1ms) + u8.wrap(" x ".trim().len())')), ["build"]),
         "std-reader": (one(READER), one(READER.replace("+= 1", "+= 2")), ["build"]),
         "std-default": (one(READER), one(READER.replace("= 1,", "= 2,")), ["build"]),
         "std-reach": (one(REACH), {**one(REACH), "pkg/src/extra.kova": JSON}, ["build"]),

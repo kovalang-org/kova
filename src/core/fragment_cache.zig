@@ -17,6 +17,7 @@ pub const Cache = struct {
     plan: *const Plan,
     buffer: []u8,
     pending: std.ArrayList(usize) = .empty,
+    verify_probe: store.Key = undefined,
 
     pub fn open(a: A, p: *const Plan) !?Cache {
         const state = hashes.active orelse return null;
@@ -42,6 +43,14 @@ pub const Cache = struct {
     /// Called just before the next fragment is made. Keep its position, not a
     /// pointer: the list grows, and later containment scopes can veto a write.
     pub fn lookup(c: *Cache, name: image.Name, pool: *Pool, at: usize) !?image.Fragment {
+        // A second probe after translation replaces the early miss. Only
+        // the key including the operator dependencies can publish or hit.
+        if (c.pending.getLastOrNull() == at) {
+            _ = c.pending.pop();
+            // Verification must also catch an erroneous early hit. No valid
+            // fragment encodes to zero bytes.
+            if (c.db.verify) _ = c.read(c.verify_probe, name, &.{});
+        }
         const key = hashes.fragmentKey(c.state, c.plan, name) orelse return null;
         if (!c.db.verify) if (c.read(key, name, &.{})) |bytes| {
             // The loader borrows all names and section bytes from its input.
@@ -50,6 +59,7 @@ pub const Cache = struct {
                 error.OutOfMemory => error.OutOfMemory,
             };
         };
+        if (c.db.verify) c.verify_probe = key;
         try c.pending.append(c.a, at);
         return null;
     }

@@ -47,6 +47,7 @@ pub const Order = struct {
 
 pub const Entry = struct {
     function: u32,
+    dev_operator: bool = false,
     name: image.Name,
     summary: ?*const @import("../checker/body_replay.zig").Summary = null,
     shape: ?G.Shape = null,
@@ -515,12 +516,14 @@ pub const Plan = struct {
         if (slot.found_existing) return;
         slot.value_ptr.* = @fromBackingInt(@intCast(p.entries.items.len));
         const f = p.module.functionAt(function);
-        if (p.optimise.dev_operators and f.declared_operator) try p.operators.append(p.a, slot.value_ptr.*);
+        const operator = p.optimise.dev_operators and f.declared_operator;
+        if (operator) try p.operators.append(p.a, slot.value_ptr.*);
         const identity = f.identity;
         const named = if (identity) |key| !(try p.identities.getOrPut(p.a, key)).found_existing else false;
         if (named) p.identities.getPtr(identity.?).?.* = function;
         try p.entries.append(p.a, .{
             .function = function,
+            .dev_operator = operator,
             .name = if (named)
                 .{ .scope = "kova", .spelling = try p.a.dupeSentinel(u8, identity.?, 0) }
             else

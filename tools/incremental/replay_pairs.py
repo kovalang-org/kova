@@ -40,6 +40,11 @@ def witness(case, before, after):
                 return row, after.rows[key]
         raise RuntimeError(f'{case}: expected a shared key for {text}')
 
+    def changed(symbol):
+        old = {r.name: r for r in before.rows.values() if len(r.parts) > 1 and symbol in r.name}
+        if not any(r.name in old and old[r.name].changed(r) for r in after.rows.values()):
+            raise RuntimeError(f'{case}: intended edit had no effect on {symbol}')
+
     if case == 'early-error':
         if not any(r.name.endswith(':bad') and r.diagnostics for r in before.rows.values()):
             raise RuntimeError('missing declaration error in bad')
@@ -61,10 +66,35 @@ def witness(case, before, after):
         if not any(r.name.endswith(':Label.trim_start') and r.publish for r in after.rows.values()):
             raise RuntimeError('missing unrelated package method')
         return
-    if case in ('std-context', 'std-export', 'std-operator', 'ctx-header'):
-        # Require a key change even when the generated code stays identical.
-        symbol = {'std-context': 'N9:member_in', 'std-export': 'N15:by_instructions',
-                  'std-operator': 'std::Duration / std::Duration', 'ctx-header': 'string4:trim'}[case]
+    if case == 'add-operator':
+        shared('string4:trim')
+        if not any('Delay + std::Duration' in r.name and len(r.parts) > 1 for r in after.rows.values()):
+            raise RuntimeError('missing added operator fragment')
+        return
+    if case in ('std-operator', 'inline-operator', 'operator-leaf'):
+        shared(':main', check=True)
+        if case == 'std-operator':
+            shared('std::Duration / std::Duration')
+    if case == 'operator-budget':
+        shared(':points', check=True)
+        shared('Score<T> + Score<T>1:B2:u8')
+    if case == 'operator-dispatch':
+        shared('core witness method|')
+        shared('N4:read')
+        changed('core closure|')
+    if case in ('operator-derived', 'operator-order'):
+        shared('N4:main')
+        shared('N7:initial')
+    if case == 'operator-overload':
+        for dump, target in ((before, 'Score * Score'), (after, 'Score * u8')):
+            if not any(target in r.name and len(r.parts) > 1 for r in dump.rows.values()):
+                raise RuntimeError(f'missing selected overload {target}')
+    # Require a key change even when the generated code stays identical.
+    rekey = {'std-context': 'N9:member_in', 'std-export': 'N15:by_instructions',
+             'std-operator': 'N4:main', 'inline-operator': 'N4:main', 'operator-leaf': 'N4:main',
+             'operator-budget': 'N6:points', 'operator-derived': 'core key|equal.', 'ctx-header': 'string4:trim'}
+    if case in rekey:
+        symbol = rekey[case]
         keys = [{k for k, r in d.rows.items() if symbol in r.name} for d in (before, after)]
         if before.image != after.image or not all(keys) or keys[0] & keys[1]:
             raise RuntimeError(f'{case}: expected a new key for {symbol} in the same image form')
@@ -74,7 +104,7 @@ def witness(case, before, after):
     if case in ('std-reader', 'std-default'):
         shared('N10:read_exact')
     if case == 'std-reach':
-        shared('string4:trim')  # Its check: fragments also key the image's operators.
+        shared('string4:trim')
         return
     if case == 'twin-path':
         # Only the callee gains a writable twin; the unchanged caller now checks.
@@ -108,8 +138,11 @@ def witness(case, before, after):
             raise RuntimeError('expected a cross-body unused-function warning only before the edit')
     if case == 'ctx-file-order':
         shared('N4:pick')
-    symbol = {
-        'std-operator': 'Delay + std::Duration', 'std-reader': 'Input4:read', 'std-default': 'N4:main',
+    changed({
+        'operator-dispatch': 'Score5:total', 'operator-order': 'N5:later', 'operator-budget': 'N6:points',
+        'operator-leaf': 'N4:main', 'operator-default': 'N7:initial', 'operator-overload': 'N4:main',
+        'operator-added': 'core key|equal.', 'operator-derived': 'Rank == Rank',
+        'inline-operator': 'N4:main', 'std-operator': 'Delay + std::Duration', 'std-reader': 'Input4:read', 'std-default': 'N4:main',
         'H1': 'N4:main', 'H2': 'N4:main', 'H3': 'Payment9:serialize', 'H4': 'Money6:joined',
         'derived-equality': 'N4:main', 'declared-equality': 'N4:main',
         'custom-display': 'N4:main', 'library-instance': 'N4:main',
@@ -119,10 +152,7 @@ def witness(case, before, after):
         'ctx-comment-top': 'N4:pick', 'ctx-line-above': 'N5:total', 'ctx-file-renamed': 'N2:at',
         'ctx-file-order': 'N2:at', 'ctx-system-link': 'N4:main', 'ctx-header': 'N4:main',
         'ctx-use': 'N4:main', 'path dependency': 'N4:pick',
-    }[case]
-    old = {r.name: r for r in before.rows.values() if len(r.parts) > 1 and symbol in r.name}
-    if not any(r.name in old and old[r.name].changed(r) for r in after.rows.values()):
-        raise RuntimeError(f'{case}: intended edit had no effect on {symbol}')
+    }[case])
 
 
 def fixed(kova):
@@ -146,12 +176,27 @@ def fixed(kova):
             yield case + '/' + form, results.compare(*rows)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        tree, _, _ = holes.holes()['std-method']
-        write(root, {**tree, 'pkg/src/trim.test.kova': 'test "trim" {\n    if " x ".trim() != "x" {\n        panic("trim")\n    }\n}\n'})
         pkg = root / 'pkg'
+        write(pkg, {
+            'kova.toml': holes.TOML.format('shop'),
+            'src/main.kova': holes.TRIM.replace('return ', 'return points() + '),
+            'src/score.kova': holes.SCORE + '\n' + holes.TOTAL.replace('main', 'points'),
+            'src/trim.test.kova': 'test "trim" {\n    if " x ".trim() != "x" || points() != 11 {\n        panic("trim")\n    }\n}\n',
+        })
         build = results.dump(kova, pkg, 'build', '--target=linux-x86_64')
         arm = results.dump(kova, pkg, 'build', '--target=linux-arm64')
+        mac = results.dump(kova, pkg, 'build', '--target=macos-arm64')
         tests = results.dump(kova, pkg, 'test')
+        run = results.dump(kova, pkg, 'run')
+
+        # The same caller is shared across hosted images, never with written code.
+        def points(d):
+            key, = (k for k, r in d.rows.items() if r.name.endswith('N6:points'))
+            return key
+
+        if points(tests) != points(run) or len({points(tests), points(build), points(arm), points(mac)}) != 4:
+            raise RuntimeError('wrong operator caller key across forms or targets')
+        yield 'operator in test vs run', results.compare(tests, run)
         std = root / 'std'
         copy_package(ROOT / 'lib/std', std)
         # A replacement library is read only by check, which publishes only package bodies:
@@ -163,7 +208,8 @@ def fixed(kova):
         edited = results.dump(kova, pkg, 'check', f'--std={std}')
         if not all(any(r.name.endswith(':main') for r in d.rows.values()) for d in (carried, original, edited)):
             raise RuntimeError('replacement: missing check of main')
-        for desc, left, right in [('target', build, arm), ('override', carried, original), ('replacement', original, edited)]:
+        for desc, left, right in [('target', build, arm), ('target OS', arm, mac),
+                                  ('override', carried, original), ('replacement', original, edited)]:
             if left.rows.keys() & right.rows.keys():
                 raise RuntimeError(f'{desc}: expected complete invalidation')
             yield desc, results.compare(left, right)
@@ -464,6 +510,16 @@ fn main() u8 {{
                                    capture_output=True, text=True, timeout=60)
                 if p.returncode:
                     raise RuntimeError(f'{case}, verify={verify}: {p}')
+        # Exact overloads may change the target; a second scalar overload
+        # must still be rejected even with the successful caller in the store.
+        root = Path(tmp) / 'overload'
+        before, after, _ = holes.operator_edits()['operator-overload']
+        duplicate = {'pkg/src/extra.kova': 'fn (a: Score) * (b: u16) Score {\n    return Score{ v: a.v * u8(b) }\n}\n'}
+        for edit, status in ((before, 18), (after, 19), (duplicate, 1)):
+            write(root, edit)
+            p = subprocess.run([kova, 'run', '.'], cwd=root / 'pkg', env=env, capture_output=True, text=True, timeout=60)
+            if p.returncode != status or (status == 1 and 'error[duplicate-operator]' not in p.stderr):
+                raise RuntimeError(f'operator overload, expected {status}: {p}')
         if sys.platform == 'linux':
             generated_entry_probe(kova, Path(tmp), env)
         # Coverage and specialization reports describe complete checked trees.
