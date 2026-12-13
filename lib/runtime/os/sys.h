@@ -114,6 +114,11 @@ KOVA_SYS void *kova_sys_map_zeroed(size_t n);
 // ── Files ───────────────────────────────────────────────────────────────────────────────────
 // `KOVA_SYS_STAT_MTIME`: the `struct stat` field of the modification time, a `struct timespec`
 // (Linux: `st_mtim`; macOS: `st_mtimespec`).
+// `KOVA_SYS_STAT(path, st)`, `KOVA_SYS_REALPATH(path)`, `KOVA_SYS_CHMOD(path, mode)` and
+// `KOVA_SYS_SET_MTIME(path, times)`: stat, realpath with a new buffer, chmod and utimensat
+// from the working directory, following links. A slash requires a directory even through a
+// link. Linux: the calls. macOS: ask the kernel for the full path, check stat's result,
+// and check a slashed path before changing metadata or resolving its full path.
 // `KOVA_SYS_OPEN(path, flags, mode)`: `open`, with Linux's answer on every OS. With `O_CREAT`, a
 // path whose last name, after any links at its end the open follows (none with `O_EXCL`), is
 // followed by a slash is `EISDIR` once the directory above that name can be searched, and no

@@ -12,6 +12,7 @@
 #include <mach/mach.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/attr.h>
 #include <sys/event.h>
 #include <sys/param.h>
 #include <sys/socket.h>
@@ -38,6 +39,10 @@ int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
 // No flag marks a mapping as a stack.
 #define KOVA_SYS_MAP_STACK 0
 #define KOVA_SYS_STAT_MTIME st_mtimespec
+#define KOVA_SYS_STAT(path, st) kova_sys_stat(path, st)
+#define KOVA_SYS_REALPATH(path) kova_sys_realpath(path)
+#define KOVA_SYS_CHMOD(path, mode) kova_sys_chmod(path, mode)
+#define KOVA_SYS_SET_MTIME(path, times) kova_sys_set_mtime(path, times)
 #define KOVA_SYS_OPEN(path, flags, mode) kova_sys_open(path, flags, mode)
 #define KOVA_SYS_MKDIR(path, mode) kova_sys_mkdir(path, mode)
 #define KOVA_SYS_SYMLINK(target, path) kova_sys_symlink(target, path)

@@ -212,7 +212,7 @@ KOVA_RT uint8_t kova_os_cwd(kova_string *out, const char *at) {
     kova_string pwd;
     struct stat named, dot;
     // `pwd` is a view into the environment, so it ends in a NUL.
-    if (kova_env(KOVA_STRING("PWD", 3), &pwd) && pwd.len > 0 && pwd.ptr[0] == '/' && kova_disk_stat((const char *)pwd.ptr, &named) == 0 && kova_disk_stat(".", &dot) == 0 && named.st_dev == dot.st_dev && named.st_ino == dot.st_ino) {
+    if (kova_env(KOVA_STRING("PWD", 3), &pwd) && pwd.len > 0 && pwd.ptr[0] == '/' && KOVA_SYS_STAT((const char *)pwd.ptr, &named) == 0 && KOVA_SYS_STAT(".", &dot) == 0 && named.st_dev == dot.st_dev && named.st_ino == dot.st_ino) {
         kova_drop_string(out);
         *out = kova_clone_string(pwd, at);
         return 0;
@@ -237,13 +237,16 @@ KOVA_RT uint8_t kova_os_cwd(kova_string *out, const char *at) {
 KOVA_RT uint8_t kova_native_os_realpath(const kova_string *path, kova_string *out, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
-    char *real = kova_disk_realpath(p, NULL);
+    char *real = KOVA_SYS_REALPATH(p);
     const int e = errno;
     free(p);
     if (real == NULL) return e == ENOTDIR ? 5 : kova_os_failure(e);
     kova_drop_string(out);
     const size_t len = strlen(real);
-    *out = (kova_string){(const uint8_t *)real, len, len + 1};
+    // musl preserves a double leading slash. A clean Kova path has just one root slash.
+    const size_t extra = real[1] == '/';
+    if (extra) memmove(real, real + 1, len);
+    *out = (kova_string){(const uint8_t *)real, len - extra, len + 1};
     return 0;
 }
 
@@ -271,12 +274,10 @@ KOVA_RT uint8_t kova_native_os_stat(const kova_string *path, bool follow, uint8_
     if (p == NULL) return 4;
     struct stat st;
     const bool slash = path->len > 0 && path->ptr[path->len - 1] == '/';
-    const int r = follow || slash ? kova_disk_stat(p, &st) : kova_disk_fstatat(AT_FDCWD, p, &st, AT_SYMLINK_NOFOLLOW);
+    const int r = follow || slash ? KOVA_SYS_STAT(p, &st) : kova_disk_fstatat(AT_FDCWD, p, &st, AT_SYMLINK_NOFOLLOW);
     const int e = errno;
     free(p);
     if (r != 0) return e == ENOTDIR ? 5 : kova_os_failure(e);
-    // macOS 15 can return a link's non-directory target even with the slash.
-    if (slash && !S_ISDIR(st.st_mode)) return 5;
     kova_stat_fields(&st, kind, size, mode, seconds, nanos);
     return 0;
 }
@@ -369,7 +370,7 @@ static void kova_readdir_run(void *data) {
         const int e = errno;
         // A file is there, or a part before it is no directory: nothing is there.
         struct stat st;
-        const bool file = e == ENOTDIR && kova_disk_stat(job->path, &st) == 0;
+        const bool file = e == ENOTDIR && KOVA_SYS_STAT(job->path, &st) == 0;
         job->failure = file ? 9 : e == ENOTDIR ? 5 : kova_os_failure(e);
         return;
     }
@@ -509,7 +510,7 @@ KOVA_FN uint8_t kova_walk_real_dir(struct kova_walk_dir *level, kova_string name
 // through it, as a link too many (`ELOOP`) or a directory that can't be searched.
 KOVA_FN uint8_t kova_mkdir_found(const char *p) {
     struct stat st;
-    if (kova_disk_stat(p, &st) == 0) return S_ISDIR(st.st_mode) ? 0 : 7;
+    if (KOVA_SYS_STAT(p, &st) == 0) return S_ISDIR(st.st_mode) ? 0 : 7;
     return errno == ENOENT || errno == ENOTDIR ? 7 : kova_os_failure(errno);
 }
 
@@ -566,7 +567,7 @@ KOVA_RT uint8_t kova_native_os_remove(const kova_string *path, const char *at) {
         else if (errno != ENOTDIR) e = errno;
     }
     struct stat st;
-    const bool there = e == ENOTDIR && kova_disk_stat(p, &st) == 0;
+    const bool there = e == ENOTDIR && KOVA_SYS_STAT(p, &st) == 0;
     free(p);
     if (there) return 9;
     if (e == 0 || e == ENOENT || e == ENOTDIR) return 0;
@@ -699,7 +700,7 @@ KOVA_RT uint8_t kova_native_os_same_file(const kova_string *a, const kova_string
     for (int i = 0; i < 2; i++) {
         char *p = kova_c_path(*paths[i], at);
         if (p == NULL) return 4;
-        const int r = kova_disk_stat(p, &st[i]);
+        const int r = KOVA_SYS_STAT(p, &st[i]);
         const int e = errno;
         free(p);
         if (r == 0) continue;
@@ -714,7 +715,7 @@ KOVA_RT uint8_t kova_native_os_same_file(const kova_string *a, const kova_string
 KOVA_RT uint8_t kova_native_os_chmod(const kova_string *path, uint32_t mode, const char *at) {
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
-    const int e = kova_disk_chmod(p, (mode_t)mode) == 0 ? 0 : errno;
+    const int e = KOVA_SYS_CHMOD(p, (mode_t)mode) == 0 ? 0 : errno;
     free(p);
     return e == 0 ? 0 : kova_os_failure(e);
 }
@@ -727,7 +728,7 @@ KOVA_RT uint8_t kova_native_os_set_mtime(const kova_string *path, int64_t second
     char *p = kova_c_path(*path, at);
     if (p == NULL) return 4;
     const struct timespec times[2] = {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, {.tv_sec = (time_t)seconds, .tv_nsec = (long)nanos}};
-    const int e = kova_disk_utimensat(AT_FDCWD, p, times, 0) == 0 ? 0 : errno;
+    const int e = KOVA_SYS_SET_MTIME(p, times) == 0 ? 0 : errno;
     free(p);
     return e == 0 ? 0 : kova_os_failure(e);
 }
@@ -870,7 +871,7 @@ KOVA_FN uint8_t kova_draft_default_mode(int dir, const char *name, mode_t asked,
 // or the failure of the walk, as nothing there (5).
 KOVA_FN uint8_t kova_draft_named_dir(const char *p) {
     struct stat st;
-    if (kova_disk_stat(p, &st) != 0) return kova_os_failure(errno);
+    if (KOVA_SYS_STAT(p, &st) != 0) return kova_os_failure(errno);
     return S_ISDIR(st.st_mode) ? 8 : 9;
 }
 

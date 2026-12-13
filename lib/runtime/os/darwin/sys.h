@@ -336,17 +336,70 @@ static int kova_darwin_refuse(int e) {
     return -1;
 }
 
+static bool kova_darwin_slash(const char *path) {
+    const size_t n = strlen(path);
+    return n > 0 && path[n - 1] == '/';
+}
+
+// macOS 15 can lose the trailing slash when following a link. Check the result of the
+// lookup itself so even a caller distinguishing ENOTDIR from an existing file sees it.
+KOVA_SYS int kova_sys_stat(const char *path, struct stat *st) {
+    if (stat(path, st) != 0) return -1;
+    return !S_ISDIR(st->st_mode) && kova_darwin_slash(path) ? kova_darwin_refuse(ENOTDIR) : 0;
+}
+
+// Appending `.` instead would require search permission on the directory whose
+// permissions we may be about to restore.
+static bool kova_darwin_check_slash(const char *path) {
+    struct stat st;
+    return !kova_darwin_slash(path) || kova_sys_stat(path, &st) == 0;
+}
+
+// libc's realpath can cancel a file with a following `..`, even inside a link's target.
+// Ask the kernel for the full path in one lookup. Where the file system can't give it,
+// check the original walk before letting libc simplify it.
+KOVA_SYS char *kova_sys_realpath(const char *path) {
+    if (!kova_darwin_check_slash(path)) return NULL;
+    struct attrlist attrs = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FULLPATH};
+    struct {
+        uint32_t size;
+        attrreference_t ref;
+        char name[PATH_MAX];
+    } result;
+    if (getattrlist(path, &attrs, &result, sizeof result, FSOPT_REPORT_FULLSIZE) == 0) {
+        const size_t n = result.ref.attr_length; // includes the NUL
+        if (result.size <= sizeof result && result.ref.attr_dataoffset == sizeof result.ref &&
+            n > 1 && n <= sizeof result.name && result.name[0] == '/' && result.name[n - 1] == 0) {
+            char *copy = malloc(n);
+            if (copy != NULL) memcpy(copy, result.name, n);
+            return copy;
+        }
+    } else if (errno != ENOTSUP && errno != EINVAL) return NULL;
+    struct stat st;
+    return kova_sys_stat(path, &st) == 0 ? realpath(path, NULL) : NULL;
+}
+
+KOVA_SYS int kova_sys_chmod(const char *path, mode_t mode) {
+    return kova_darwin_check_slash(path) ? chmod(path, mode) : -1;
+}
+
+KOVA_SYS int kova_sys_set_mtime(const char *path, const struct timespec *times) {
+    return kova_darwin_check_slash(path) ? utimensat(AT_FDCWD, path, times, 0) : -1;
+}
+
 // `KOVA_SYS_OPEN`: an `O_CREAT` open never reaches the system with a slash after the path's last
 // name, a link's target's included: Linux's `EISDIR` once the directory above that name can be
 // searched, else that directory's failure. macOS gives `ENOTDIR` or `ENOENT` there, and before
 // macOS 26 follows a link to nothing and makes the file. So the links at the end are followed
 // here, each open with `O_NOFOLLOW` (`ELOOP` at a link), each target read just after, as far as
 // `MAXSYMLINKS`: a link changed meanwhile is followed as it is then, and a slash it has is
-// always seen before any open. `O_EXCL` follows no link at the end. Any other open: the call's.
+// always seen before any open. `O_EXCL` follows no link at the end. Without `O_CREAT`,
+// require the directory at open time, even through a link.
 KOVA_SYS int kova_sys_open(const char *path, int flags, mode_t mode) {
+    if ((flags & O_CREAT) == 0) return open(path, flags | (kova_darwin_slash(path) ? O_DIRECTORY : 0), mode);
     char p[PATH_MAX];
     size_t n = strlen(path);
-    if ((flags & O_CREAT) == 0 || n >= sizeof p) return open(path, flags, mode);
+    if (n >= sizeof p) return open(path, flags, mode);
     memcpy(p, path, n + 1);
     for (int links = 0;; links++) {
         size_t end = n;

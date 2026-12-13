@@ -112,7 +112,7 @@ static void kova_env_free(struct kova_env e) {
 // Whether a file this program may run, a regular one, is at `path`.
 static bool kova_runnable(const char *path) {
     struct stat st;
-    return kova_disk_stat(path, &st) == 0 && S_ISREG(st.st_mode) && kova_disk_access(path, X_OK) == 0;
+    return KOVA_SYS_STAT(path, &st) == 0 && S_ISREG(st.st_mode) && kova_disk_access(path, X_OK) == 0;
 }
 
 // The program `name`, which holds no `/`, as the environment `e` finds it: the first
@@ -476,6 +476,12 @@ static void kova_process_launch(void *data) {
         p->failure = KOVA_UNKNOWN_PROGRAM;
         return;
     }
+    // A slash requires a directory. Make that component explicit so even a system that
+    // loses the slash through a link checks it, in the child's working directory.
+    if (is_path && program.ptr[program.len - 1] == '/') {
+        path = kova_resize(path, program.len + 2, 1, at);
+        memcpy(path + program.len, ".", 2);
+    }
     const size_t arg_count = p->arg_count;
     char **argv = kova_alloc((arg_count + 2) * sizeof(char *), at);
     argv[0] = kova_c_path(program, at);
@@ -770,7 +776,7 @@ KOVA_RT uint8_t kova_native_os_process_find_ref(void *world, const kova_string *
         size_t node;
         kova_string found = {0};
         const uint8_t failure = kova_sim_program_find(w, name, kova_sim_proc_now(w), &node, &found, at);
-        if (failure != 0) return failure == 5 || failure == 6 ? KOVA_UNKNOWN_PROGRAM : failure;
+        if (failure != 0) return kova_sim_nothing(failure) || failure == 6 ? KOVA_UNKNOWN_PROGRAM : failure;
         kova_drop_string(out);
         *out = found;
         return 0;

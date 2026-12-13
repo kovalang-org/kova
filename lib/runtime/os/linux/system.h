@@ -47,6 +47,10 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, co
 #define KOVA_SYS_MONOTONIC CLOCK_MONOTONIC
 #define KOVA_SYS_MAP_STACK MAP_STACK
 #define KOVA_SYS_STAT_MTIME st_mtim
+#define KOVA_SYS_STAT(path, st) kova_disk_stat(path, st)
+#define KOVA_SYS_REALPATH(path) kova_disk_realpath(path, NULL)
+#define KOVA_SYS_CHMOD(path, mode) kova_disk_chmod(path, mode)
+#define KOVA_SYS_SET_MTIME(path, times) kova_disk_utimensat(AT_FDCWD, path, times, 0)
 // `openat`, not `open`, which in musl costs an `fcntl` after an `O_CLOEXEC` open (`io_syscalls.h`).
 #define KOVA_SYS_OPEN(path, flags, mode) kova_disk_openat(AT_FDCWD, path, flags, mode)
 #define KOVA_SYS_MKDIR(path, mode) kova_disk_mkdir(path, mode)

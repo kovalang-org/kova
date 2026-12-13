@@ -333,14 +333,14 @@ static bool kova_sim_runnable(const struct kova_world *w, size_t n) {
 // `dir_path`) would run for `name`, as the real OS's lookup finds one (`process.h`): a path
 // where it holds a `/`, else the first absolute entry of its `PATH` with a file its owner
 // may run. Its node into `*node`, the path it was found at into `*found`, and 0; 17 where no
-// entry has it, or there is no `PATH`; for a path, 5 where nothing is there, 6 where what is
+// entry has it, or there is no `PATH`; for a path, the walk's failure or 6 where what is
 // there can't be run.
 static uint8_t kova_sim_program_find(struct kova_world *w, kova_string name, const struct kova_sim_proc *view, size_t *node, kova_string *found, const char *at) {
     struct kova_sim_path p;
     if (name.len > 0 && memchr(name.ptr, '/', name.len) != NULL) {
         const uint8_t failure = kova_sim_resolve_in(w, view->cwd, view->cwd_path, name, &p, node, at);
         kova_bytes_free(p.real);
-        if (failure != 0) return kova_sim_nothing(failure) ? 5 : failure;
+        if (failure != 0) return failure;
         if (!kova_sim_runnable(w, *node)) return 6;
         *found = kova_clone_string(name, at);
         return 0;

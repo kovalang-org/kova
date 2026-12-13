@@ -1,0 +1,107 @@
+import std
+import std::fs
+import std::process
+import std::testing
+
+// A slash requires a directory even when the last name is a link. Resolving `..` can't
+// erase a failed lookup before it.
+fn slash_edges(io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    try make(dir, io)
+    let file = "${dir}/file"
+    let link = "${dir}/to_file/"
+    let folder = "${dir}/to_dir/"
+    try fs::chmod(file, 0o755, io)
+    testing::expect(!try fs::same_file(link, file, io))
+    testing::expect(!try fs::same_file(file, link, io))
+    testing::expect(try fs::same_file(folder, "${dir}/dir", io))
+    testing::expect(try fs::readdir(link, io) == null)
+    testing::expect(try fs::readlink(link, io) == null)
+    testing::expect(try process::find_program(link, io) == null)
+    var command = process::Command.new("./to_file/", [])
+    command.cwd = dir.clone()
+    testing::expect(command.run(process::Stdin.Empty, io).error == std::IoError.NotDir)
+    testing::expect(fs::FileReader.open(link, io).error == std::IoError.NotDir)
+    testing::expect(
+        fs::RandomAccessFile.open(link, fs::IfMissing.Fail, io).error == std::IoError.NotDir,
+    )
+    testing::expect(fs::Draft.open(link, io).error == std::IoError.NotDir)
+    testing::expect(fs::Lock.open(link, io).error == std::IoError.IsDir)
+    testing::expect(fs::Walk.open(link, io).error == std::IoError.NotDir)
+    testing::expect(fs::sync_dir(link, io).error == std::IoError.NotDir)
+    testing::expect(fs::chmod(link, 0o600, io).error == std::IoError.NotDir)
+    testing::expect(
+        fs::set_mtime(link, testing::simulated_start(), io).error == std::IoError.NotDir,
+    )
+    try fs::remove(link, io)
+    testing::expect(try fs::same_file("${dir}/to_file", file, io))
+    testing::expect(fs::remove(folder, io).error == std::IoError.NotDir)
+    for path in ["${dir}/dir/", folder] {
+        try fs::chmod(path, 0o700, io)
+        try fs::set_mtime(path, testing::simulated_start(), io)
+        testing::expect(try fs::readdir(path, io) != null)
+        testing::expect(fs::FileReader.open(path, io).error == std::IoError.IsDir)
+        testing::expect(
+            fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io).error == std::IoError.IsDir,
+        )
+    }
+
+    for name in [
+        "file/",
+        "file//",
+        "to_file/",
+        "to_file//",
+        "file/./",
+        "dir/../file/",
+        "to_file/../",
+    ] {
+        testing::expect(try fs::realpath("${dir}/${name}", io) == null)
+    }
+    try fs::symlink("file/..", "${dir}/up", io)
+    testing::expect(try fs::realpath("${dir}/up", io) == null)
+    let base: ?String = try fs::realpath(folder, io)
+    testing::expect(base != null && base == try fs::realpath("${dir}/dir", io))
+    testing::expect(try fs::realpath("//", io) == "/")
+    try fs::remove_tree(dir, io)
+}
+
+// A creating open rejects the slash before looking up the last name. Only a nonexclusive
+// open follows a final link and sees a slash in its target.
+fn writer_edges(io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    try make(dir, io)
+    let link = "${dir}/slashed"
+    try fs::symlink("file/", link, io)
+    for name in ["to_file/", "new/", "dir/", "to_dir/"] {
+        let path = "${dir}/${name}"
+        for how in [fs::IfExists.Append, fs::IfExists.Truncate, fs::IfExists.Fail] {
+            testing::expect(fs::FileWriter.open(path, how, io).error == std::IoError.IsDir)
+        }
+        testing::expect(
+            fs::RandomAccessFile.open(path, fs::IfMissing.Create, io).error == std::IoError.IsDir,
+        )
+    }
+    testing::expect(try fs::stat("${dir}/new", io) == null)
+    testing::expect(fs::FileReader.open("${dir}/new/", io).error == std::IoError.NotFound)
+    testing::expect(fs::FileWriter.open(link, fs::IfExists.Append, io).error == std::IoError.IsDir)
+    testing::expect(
+        fs::FileWriter.open(link, fs::IfExists.Fail, io).error == std::IoError.AlreadyExists,
+    )
+    try fs::remove_tree(dir, io)
+}
+
+test "a slash after a link requires a directory" (sim: testing::World) {
+    try slash_edges(sim.io())
+}
+
+test "a slash after a link requires a directory, on the real disk" (io: std::Io) {
+    try slash_edges(io)
+}
+
+test "a writer refuses a slash after a link or in its target" (sim: testing::World) {
+    try writer_edges(sim.io())
+}
+
+test "a writer refuses a slash after a link or in its target, on the real disk" (io: std::Io) {
+    try writer_edges(io)
+}

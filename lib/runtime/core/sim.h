@@ -778,7 +778,12 @@ KOVA_FN void kova_sim_enter(struct kova_sim_path *p) {
     kova_put(&p->real, p->name.ptr, p->name.len);
 }
 
-enum kova_sim_lookup_mode { KOVA_SIM_NO_FOLLOW, KOVA_SIM_FOLLOW, KOVA_SIM_CREATE_FILE };
+enum kova_sim_lookup_mode {
+    KOVA_SIM_NO_FOLLOW = 0,
+    KOVA_SIM_FOLLOW = 1,
+    KOVA_SIM_CREATE_FILE = 2,
+    KOVA_SIM_CREATE_FOLLOW = KOVA_SIM_CREATE_FILE | KOVA_SIM_FOLLOW,
+};
 
 static uint8_t kova_sim_lookup(struct kova_world *w, struct kova_sim_path *p, enum kova_sim_lookup_mode mode, size_t *node, size_t *k, const char *at);
 
@@ -895,11 +900,11 @@ static uint8_t kova_sim_lookup(struct kova_world *w, struct kova_sim_path *p, en
     *k = 0;
     if (p->name.len == 0) return 0;
     if (!kova_sim_may(w, p->dir, 0100)) return 6;
-    if (p->slash && mode == KOVA_SIM_CREATE_FILE) return 8;
+    if (p->slash && (mode & KOVA_SIM_CREATE_FILE)) return 8;
     if (!kova_sim_find(&w->nodes[p->dir], p->name, k)) return 5;
     *node = w->nodes[p->dir].entries[*k].node;
     const bool slash = p->slash;
-    if (mode != KOVA_SIM_NO_FOLLOW && w->nodes[*node].kind == 3) {
+    if ((mode & KOVA_SIM_FOLLOW) && w->nodes[*node].kind == 3) {
         struct kova_sim_path q;
         const uint8_t failure = kova_sim_follow(w, *node, p, &q, mode, node, k, at);
         kova_bytes_free(p->real);
@@ -940,8 +945,9 @@ KOVA_FN int32_t kova_sim_open(struct kova_world *w, kova_string path, uint8_t ho
     *made = false;
     struct kova_sim_path p;
     size_t node, k;
-    const enum kova_sim_lookup_mode mode = how == KOVA_OPEN_RANDOM_CREATE ? KOVA_SIM_CREATE_FILE
-                                         : how == 3 ? KOVA_SIM_NO_FOLLOW : KOVA_SIM_FOLLOW;
+    const bool create = how != 0 && how != KOVA_OPEN_RANDOM_FAIL;
+    const enum kova_sim_lookup_mode mode = !create ? KOVA_SIM_FOLLOW
+                                         : how == 3 ? KOVA_SIM_CREATE_FILE : KOVA_SIM_CREATE_FOLLOW;
     uint8_t failure = kova_sim_walk(w, path, false, &p, at);
     if (failure == 0) failure = kova_sim_lookup(w, &p, mode, &node, &k, at);
     if (failure == 0) {
@@ -953,9 +959,8 @@ KOVA_FN int32_t kova_sim_open(struct kova_world *w, kova_string path, uint8_t ho
             kova_sim_file_set_size(&w->nodes[node].file, 0);
             kova_sim_file_changed(w, node);
         }
-    } else if (failure == 5 && how != 0 && how != KOVA_OPEN_RANDOM_FAIL && p.name.len > 0) {
-        if (p.slash) failure = 8;
-        else if (w->nodes[p.dir].names == 0) failure = 5;
+    } else if (failure == 5 && create && p.name.len > 0) {
+        if (w->nodes[p.dir].names == 0) failure = 5;
         else if (!kova_sim_may(w, p.dir, 0200)) failure = 6;
         else {
             failure = 0;
@@ -975,8 +980,8 @@ KOVA_FN int32_t kova_sim_open(struct kova_world *w, kova_string path, uint8_t ho
 // `os::sim_open(world, path, how, bits)`: as `os::open`, on the world's disk: its number, or
 // the failure, negative. A file to write that is missing is made, `bits` less the world's
 // umask, in a directory that is there, where a link to nothing leads too, but to be new
-// (`how` 3), where nothing may be at the path, a link neither; a file followed by `/` is no
-// directory, and a missing one, to be made, is one (8), as on Linux.
+// (`how` 3), where nothing may be at the path, a link neither. A slash after the last name
+// is 8 for any creating open, as on Linux.
 KOVA_RT int32_t kova_native_os_sim_open(void *world, const kova_string *path, uint8_t how, uint32_t bits, const char *at) {
     struct kova_world *w = kova_sim_change(world, at);
     if (w == NULL) return -KOVA_CANCELLED;
