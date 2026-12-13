@@ -250,7 +250,8 @@ GATE_ALWAYS = ('debug-units', 'python-tests', 'kova-check', 'zig-fmt', 'release-
 GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
                   'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench', 'runtime-conformance')
 FULL_ONLY = ('incremental', 'check-cache', 'fragment-cache', 'native-accept', 'release-units', 'hand-probes', 'matrix', 'release-compile',
-             'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k')
+             'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k',
+             'std-pack-build', 'std-pack', 'std-pack-diff')
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
@@ -271,6 +272,9 @@ LANE_PATHS = {
     'kova-check': RUNNER_CODE,
     'check-cache': RUNNER_CODE,
     'fragment-cache': RUNNER_CODE,
+    'std-pack-build': BUILD_CODE,
+    'std-pack': RUNNER_CODE,
+    'std-pack-diff': RUNNER_CODE,
     'release-build': BUILD_CODE,
     'case-containment': r'(?:src/(?:cases(?:\.zig|/pool\.zig)|host/case_group\.zig)$|tools/(?:heavy\.sh|gate/check_containment\.py)$)',
     'threaded-fixture': BUILD_CODE,

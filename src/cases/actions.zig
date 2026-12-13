@@ -798,7 +798,7 @@ pub fn runCheckCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
     var copy: ?Io.Dir = null;
     defer if (copy) |d| d.close(io);
     if (env.contains("KOVA_INTERNAL_CHECK_CACHE")) return verifyCache(r, try devCopy(r, case_dir, name, &copy), name, &env, "check");
-    if (env.contains("KOVA_INTERNAL_FRAGMENT_CACHE")) {
+    if (env.contains("KOVA_INTERNAL_FRAGMENT_CACHE") or env.contains("KOVA_INTERNAL_STD_PACK_DIFF")) {
         const dir_copy = try devCopy(r, case_dir, name, &copy);
         for ([_][]const u8{ "build", "run", "test" }) |command| {
             if (try verifyCache(r, dir_copy, name, &env, command) != .passed) return .failed;
@@ -839,7 +839,7 @@ pub fn runCheckCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
 }
 
 /// Prime a disposable copy, so formatting and typed-local insertion precede
-/// all three readings. Stop image builds at the fragments: no user code runs.
+/// both sides of each comparison. Stop image builds at the fragments: no user code runs.
 fn verifyCache(r: *Runner, dir: Io.Dir, name: []const u8, env: *const std.process.Environ.Map, command: []const u8) !Outcome {
     var vars = try env.clone(r.arena);
     const fragments = !std.mem.eql(u8, command, "check");
@@ -848,45 +848,133 @@ fn verifyCache(r: *Runner, dir: Io.Dir, name: []const u8, env: *const std.proces
         try vars.put("KOVA_INTERNAL_RESULT_HASHES", path);
         try vars.put("KOVA_INTERNAL_RESULT_HASHES_ONLY", "1");
     }
+    const pack = vars.contains("KOVA_INTERNAL_STD_PACK_DIFF");
+    if (pack) {
+        try vars.put("KOVA_INTERNAL_RESULT_HASHES_ALL", "1");
+        try vars.put("KOVA_INTERNAL_NO_STD_PACK", "1");
+    }
+    const Pass = enum { prime, cold, verify, reuse, source, pack };
+    const passes: []const Pass = if (pack) &.{ .prime, .source, .pack } else &.{ .prime, .cold, .verify, .reuse };
+    const a = @import("../arena_backing.zig").allocator;
+    var source: ?[]u8 = null;
+    defer if (source) |bytes| a.free(bytes);
     var expected: ?std.process.RunResult = null;
     var digest: [32]u8 = undefined;
-    for ([_][]const u8{ "prime", "cold", "verify", "reuse" }, 0..) |pass, i| {
-        try vars.put("KOVA_CACHE", if (i == 1) "0" else "1");
-        try vars.put("KOVA_CACHE_VERIFY", if (i == 2) "1" else "0");
+    for (passes) |pass| {
+        try vars.put("KOVA_CACHE", if (pack or pass == .cold) "0" else "1");
+        try vars.put("KOVA_CACHE_VERIFY", if (pass == .verify) "1" else "0");
+        if (pass == .pack) _ = vars.swapRemove("KOVA_INTERNAL_NO_STD_PACK");
         const measured = r.startAction(if (fragments) .build else .check, command);
         defer Runner.Action.finish(measured);
         const got = try r.run(.{ .argv = &.{ r.kova, command, r.target }, .cwd = .{ .dir = dir }, .environ_map = &vars });
         if (got.term != .exited or got.term.exited > 1) {
-            try r.out.print("FAIL {s}: {s} {s}: {s}\n{s}{s}\n", .{ name, pass, command, try status(r.arena, got.term), got.stdout, got.stderr });
+            try r.out.print("FAIL {s}: {t} {s}: {s}\n{s}{s}\n", .{ name, pass, command, try status(r.arena, got.term), got.stdout, got.stderr });
             return .failed;
         }
+        if (pass == .prime) {
+            if (fragments) try dir.deleteFile(r.io, path);
+            continue;
+        }
         if (fragments) {
-            const a = @import("../arena_backing.zig").allocator;
             const dump = try dir.readFileAlloc(r.io, path, a, .unlimited);
-            defer a.free(dump);
+            if (pass == .source) source = dump;
+            defer if (pass != .source) a.free(dump);
             try dir.deleteFile(r.io, path);
-            var h: std.crypto.hash.Blake3 = .init(.{});
-            var lines = std.mem.tokenizeScalar(u8, dump, '\n');
-            while (lines.next()) |line| if (std.mem.startsWith(u8, line, "frag\t")) {
-                h.update(line);
-                h.update("\n");
-            };
-            var actual: [32]u8 = undefined;
-            h.final(&actual);
-            if (expected != null and !std.mem.eql(u8, &digest, &actual)) {
-                try r.out.print("FAIL {s}: {s} {s} fragments differ from cold\n", .{ name, pass, command });
-                return .failed;
+            if (pass == .pack) {
+                if (!try comparePack(r.out, name, command, source.?, dump)) return .failed;
+            } else if (!pack) {
+                const actual = fragmentDigest(dump);
+                if (expected != null and !std.mem.eql(u8, &digest, &actual)) {
+                    try r.out.print("FAIL {s}: {t} {s} fragments differ from cold\n", .{ name, pass, command });
+                    return .failed;
+                }
+                digest = actual;
             }
-            digest = actual;
         }
         if (expected) |cold| {
             if (cold.term.exited != got.term.exited or !std.mem.eql(u8, cold.stdout, got.stdout) or !std.mem.eql(u8, cold.stderr, got.stderr)) {
-                try r.out.print("FAIL {s}: cold {s} (exit {d}):\n{s}{s}\n{s} {s} (exit {d}):\n{s}{s}\n", .{ name, command, cold.term.exited, cold.stdout, cold.stderr, pass, command, got.term.exited, got.stdout, got.stderr });
+                try r.out.print("FAIL {s}: {t} {s} (exit {d}):\n{s}{s}\n{t} {s} (exit {d}):\n{s}{s}\n", .{ name, passes[1], command, cold.term.exited, cold.stdout, cold.stderr, pass, command, got.term.exited, got.stdout, got.stderr });
                 return .failed;
             }
-        } else if (i == 1) expected = got;
+        } else expected = got;
     }
     return .passed;
+}
+
+fn fragmentDigest(dump: []const u8) [32]u8 {
+    var h: std.crypto.hash.Blake3 = .init(.{});
+    var lines = std.mem.tokenizeScalar(u8, dump, '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "frag\t")) {
+        h.update(line);
+        h.update("\n");
+    };
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return digest;
+}
+
+/// The source build can emit helpers no fixup reaches. Only definitions taken
+/// from the pack need a match, including ones with no body-store key.
+fn comparePack(out: *Io.Writer, name: []const u8, command: []const u8, source: []const u8, installed: []const u8) !bool {
+    const a = @import("../arena_backing.zig").allocator;
+    var results: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer results.deinit(a);
+    const Form = enum { hosted, written };
+    var hits: std.enums.EnumArray(Form, usize) = .initFill(0);
+    for ([_][]const u8{ source, installed }, 0..) |dump, side| {
+        var lines = std.mem.tokenizeScalar(u8, dump, '\n');
+        while (lines.next()) |line| {
+            const row = std.mem.cutPrefix(u8, line, "frag\t") orelse continue;
+            var fields = std.mem.splitScalar(u8, row, '\t');
+            const form = fields.first();
+            _ = fields.next() orelse return error.InvalidFragmentRow;
+            const symbol = row[0 .. row.len - fields.rest().len - 1]; // form and qualified name
+            const key = fields.next() orelse return error.InvalidFragmentRow;
+            const hashes = fields.rest(); // combined, code, data, fixups, PC
+            if (std.mem.countScalar(u8, hashes, '\t') != 4) return error.InvalidFragmentRow;
+            const from_pack = std.mem.startsWith(u8, key, "pack:");
+            if (side == 0) {
+                if (from_pack) return error.UnexpectedPackHit;
+                const slot = try results.getOrPut(a, symbol);
+                if (slot.found_existing) return error.DuplicateSourceFragment;
+                slot.value_ptr.* = hashes;
+            } else if (from_pack) {
+                const want = if (results.fetchRemove(symbol)) |entry| entry.value else "missing";
+                if (!std.mem.eql(u8, want, hashes)) {
+                    try out.print("FAIL {s}: {s} {s} (combined, code, data, fixups, PC)\nsource: {s}\npack:   {s}\n", .{ name, command, symbol, want, hashes });
+                    return false;
+                }
+                const image = std.meta.stringToEnum(Form, form) orelse return error.InvalidPackForm;
+                hits.getPtr(image).* += 1;
+            }
+        }
+    }
+    try out.print("std pack matched: {s} {s} hosted={d} written={d}\n", .{ name, command, hits.get(.hosted), hits.get(.written) });
+    return true;
+}
+
+test "packed definitions match by form and symbol, not cache key or source reach" {
+    var out: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const source = "frag\thosted\thelper\traw:helper\t1\t2\t3\t4\t5\n" ++
+        "frag\twritten\tf\traw:f\t6\t7\t8\t9\t0\n";
+    const hit = "frag\twritten\tf\tpack:f\t6\t7\t8\t9\t0\n";
+    try std.testing.expect(try comparePack(&out.writer, "example", "build", source, hit));
+    try std.testing.expectEqualStrings("std pack matched: example build hosted=0 written=1\n", out.written());
+    for ([_][]const u8{
+        "frag\thosted\tf\tpack:f\t6\t7\t8\t9\t0\n",
+        "frag\twritten\tg\tpack:g\t6\t7\t8\t9\t0\n",
+        "frag\twritten\tf\tpack:f\t6\t7\t8\t9\t1\n",
+    }) |wrong| try std.testing.expect(!try comparePack(&out.writer, "example", "build", source, wrong));
+    // A package build can emit several programs. One matching source definition
+    // must not cover two hits or mask another definition with different bytes.
+    try std.testing.expect(!try comparePack(&out.writer, "example", "build", source, hit ++ hit));
+    const other = "frag\twritten\tf\traw:f\t1\t2\t3\t4\t5\n";
+    try std.testing.expectError(error.DuplicateSourceFragment, comparePack(&out.writer, "example", "build", other ++ source, hit ++ hit));
+    const second = "frag\twritten\t2:f\traw:f\t1\t2\t3\t4\t5\n";
+    const second_hit = "frag\twritten\t2:f\tpack:f\t1\t2\t3\t4\t5\n";
+    try std.testing.expect(try comparePack(&out.writer, "example", "build", source ++ second, hit ++ second_hit));
+    try std.testing.expectError(error.UnexpectedPackHit, comparePack(&out.writer, "example", "build", hit, hit));
 }
 
 /// Whether a summary line counts errors, as `1 error` and `3 errors, 1 warning` do.

@@ -31,6 +31,7 @@ pub const State = struct {
     contain: bool = false,
     dumping: bool = false,
     all_fragments: bool = false,
+    pack_diff_image: ?usize = null,
     only: bool = false,
     reads: u64 = 0,
     outside: u64 = 0,
@@ -602,6 +603,12 @@ pub fn noteFragments(p: *const plan.Plan, fragments: []const image.Fragment) !vo
     const s = active orelse return;
     const form = imageForm(p);
     if (!s.dumping) return;
+    // One build can emit the root and several cmd/ programs. Qualify the
+    // differential's symbols before sorting mixes those images together.
+    const prefix = if (s.pack_diff_image) |*i| blk: {
+        i.* += 1;
+        break :blk try std.fmt.allocPrint(s.a, "{d}:", .{i.*});
+    } else "";
     for (fragments) |f| {
         const own = for (f.symbols) |sym| switch (sym.linkage) {
             .global, .exported => |d| break d.name,
@@ -635,7 +642,7 @@ pub fn noteFragments(p: *const plan.Plan, fragments: []const image.Fragment) !vo
         all.update(&hd);
         all.update(&hf);
         all.update(&hp);
-        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "frag\t{s}\t{s}\t{x}\t{x}\t{x}\t{x}\t{x}", .{ form, l, &digest(&all), &hc, &hd, &hf, &hp }));
+        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "frag\t{s}\t{s}{s}\t{x}\t{x}\t{x}\t{x}\t{x}", .{ form, prefix, l, &digest(&all), &hc, &hd, &hf, &hp }));
     }
 }
 

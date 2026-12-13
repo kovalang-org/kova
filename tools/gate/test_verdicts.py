@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from batch import (ROOT, UNITTESTS, Gate, Step, Support, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS, VALUE_FUZZ_STRIDE, batch, matrix, matrix_coverage, ownership_fuzz, routing,
+from batch import (ROOT, UNITTESTS, Gate, Step, Support, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS, VALUE_FUZZ_STRIDE, batch, matrix, matrix_coverage, ownership_fuzz, pack_cases, routing,
                    soundness_checks, summary_lines, target_cases, value_fuzz)
 import verdicts
 
@@ -31,6 +31,17 @@ def sequential(g, jobs, needs, stops):
 
 
 class Verdicts(unittest.TestCase):
+    def test_pack_diff_requires_both_forms_and_each_passing_cases_three_commands(self):
+        rows = {'hello': {'status': 'pass'}, 'other': {'status': 'not-run'}}
+        build = 'std pack matched: hello build hosted=0 written=12'
+        run = 'std pack matched: hello run hosted=12 written=0'
+        test = 'std pack matched: hello test hosted=27 written=0'
+        summary = []
+        self.assertEqual(verdicts.pack_diff([build, run, test], rows, summary), [])
+        self.assertEqual(summary, ['std pack diff: 3 commands, 39 hosted and 12 written fragments matched'])
+        for bad in ([], [build, run], [build, run, test, run], [build.replace('12', '0'), run, test]):
+            self.assertTrue(verdicts.pack_diff(bad, rows, []))
+
     def test_missing_duplicate_and_red_summary(self):
         self.assertIsNotNone(verdicts.build(['install success']))
         self.assertIsNotNone(verdicts.build(['Build Summary: 4/4 steps succeeded'], units=True))
@@ -167,6 +178,7 @@ class Receipts(unittest.TestCase):
               patch('batch.Support.at', return_value=support),
               patch('batch.dispatch', side_effect=sequential),
               patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
+              patch('batch.pack_cases', return_value=True),
               patch('batch.case_classes', return_value={}) as classes,
               patch('batch.CaseLanes') as cases,
               patch.object(g, 'check', side_effect=checks) as check,
@@ -174,6 +186,34 @@ class Receipts(unittest.TestCase):
             cases.return_value.run.return_value = {'cases': {}, 'cases-diagnostics': {}}
             batch(g)
         return check, classes, soundness
+
+    def test_pack_execution_rejects_source_fallback_even_if_hello_passes(self):
+        for hosted, written in [(0, 12), (27, 0)]:
+            g = self.driver()
+            steps = [Step('std-pack', cmd, 0, 1, 1, [f'std pack: {form} linked={hits}/38 std operator graphs=0'])
+                     for cmd, form, hits in [('test', 'hosted', hosted), ('build', 'written', written)]]
+            with patch.object(g, 'run', side_effect=steps):
+                self.assertFalse(pack_cases(g, g.prefix, {'hello'}, 'std-pack'))
+            self.assertIn('expected one verdict', g.verdicts['std-pack'][1][0])
+
+    def test_pack_diff_rejects_unexplained_not_run_even_with_real_hits(self):
+        g = self.driver()
+        g.root = self.root
+        lane = 'std-pack-diff'
+        folder = g.artifacts / lane
+        folder.mkdir()
+        (folder / 'run.log').write_text(''.join(
+            f'std pack matched: hello {cmd} hosted={hosted} written={written}\n'
+            for cmd, hosted, written in [('build', 0, 12), ('run', 12, 0), ('test', 27, 0)]))
+        (folder / 'cases.jsonl').write_text(''.join(
+            json.dumps({'case': name, 'class': 'eligible', 'status': status}) + '\n'
+            for name, status in [('hello', 'pass'), ('other', 'not-run')]))
+        with patch.object(g, 'run', return_value=Step(lane, 'run', 0, 1, 1, ['check cases: 2 cases, 0 failed'])):
+            self.assertFalse(pack_cases(g, g.prefix, {'hello', 'other'}, lane))
+            other = g.root / 'tests/cases/modules/other'
+            other.mkdir(parents=True)
+            (other / 'internals.txt').touch()
+            self.assertTrue(pack_cases(g, g.prefix, {'hello', 'other'}, lane))
 
     def test_committed_zig_format_checks_regular_files_only(self):
         g = self.driver()
@@ -208,6 +248,8 @@ class Receipts(unittest.TestCase):
         debug = g.tmp / 'debug'
         units = {'debug-units': ['zig', 'build', 'test-units', 'install', 'cases-runner', '--summary', 'all',
                                  '-p', debug, '-Doptimize=Debug'],
+                 'std-pack-build': ['zig', 'build', 'install', 'cases-runner', '-Dstd-pack=true', '--summary', 'all',
+                                    '-p', g.tmp / 'std-pack', '-Doptimize=ReleaseFast'],
                  'threaded-fixture': ['zig', 'build', 'kova-threads', '--summary', 'all', '-p', g.prefix,
                                       '-Doptimize=ReleaseSafe', '-Dverify-lowered=true'],
                  'release-units': ['zig', 'build', 'test-units', '--summary', 'all', '-p', g.prefix,

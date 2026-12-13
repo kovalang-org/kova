@@ -81,7 +81,8 @@ class Chunks(unittest.TestCase):
             self.assertEqual(out.getvalue().splitlines()[0], 'second/0000: d')
 
     def run_batch(self, root, *, full=False, lanes=None):
-        gate = Mock(root=root, directory=root, tmp=root, artifacts=root / 'run', prefix=root / 'release', commands=COMMANDS,
+        gate = Mock(root=root, directory=root, tmp=root, artifacts=root / 'run', prefix=root / 'release',
+                    commands=COMMANDS, build_slots=1,
                     tools={'zig': Path('/usr/bin/zig')}, config={
             'base': 'base', 'heap_filter': ['hello'], 'sanitized_filter': ['hello'],
             'full': full, 'lanes': routing().gate_lanes(None, full=True) if full else lanes or {},
@@ -96,6 +97,7 @@ class Chunks(unittest.TestCase):
               patch('batch.Support.at', return_value=Support(test_slow=False, probe_tier=False)),
               patch('batch.dispatch', side_effect=sequential),
               patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
+              patch('batch.pack_cases', return_value=True) as packed,
               patch('batch.target_lane', return_value=True) as target,
               patch('batch.case_classes', return_value={'unrelated': {'class': 'host-only'}}),
               patch('batch.soundness_checks'),
@@ -104,6 +106,10 @@ class Chunks(unittest.TestCase):
             run.return_value.run.return_value = {'cases': {}, 'cases-diagnostics': {}}
             gate.failed.return_value = False
             batch(gate)
+        self.assertEqual({c.args[3] for c in packed.call_args_list}, {'std-pack', 'std-pack-diff'} if full else set())
+        for call in packed.call_args_list:
+            self.assertEqual(call.args[1], root / 'std-pack')
+            self.assertEqual(gate.needs[call.args[3]], {'std-pack-build'})
         gate.targets = [c.args[1] for c in target.call_args_list]
         gate.target_calls = target.call_args_list
         # Case chunks may fill every slot of the run.
@@ -120,6 +126,7 @@ class Chunks(unittest.TestCase):
                 (root / 'tests/cases/programs' / case / 'expected.txt').write_text(oracle)
             scope = {'hello', 'unrelated'}
             gate, full = self.run_batch(root, full=True)
+            self.assertEqual(gate.needs['std-pack-build'], {'release-build'})
             self.assertEqual(gate.targets, ['linux-arm64', 'linux-arm64-16k', 'macos-arm64'])
             self.assertFalse(any(c.kwargs['sample'] for c in gate.target_calls))  # full: every case
             self.assertEqual(full['sanitized-runtime'].names, scope)
@@ -156,7 +163,7 @@ class Chunks(unittest.TestCase):
                                        'native-probes', 'release-units', 'native-accept', 'bench', 'tls-suites',
                                        'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz', 'value-fuzz', 'matrix', 'release-compile', 'facts',
                                        'facts-probes', 'facts-matrix', 'facts-value', 'core-acceptance', 'core-lox',
-                                       'linux-arm64-16k', 'runtime-conformance'})
+                                       'linux-arm64-16k', 'runtime-conformance', 'std-pack-build', 'std-pack', 'std-pack-diff'})
 
     def test_compile_sweep_runs_only_its_lane_over_the_scope(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:

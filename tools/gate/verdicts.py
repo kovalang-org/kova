@@ -7,7 +7,7 @@ import re
 
 # The lines of a command's log that REPORT.md and test.py's receipts show verbatim.
 SUMMARY = re.compile(
-    r'^\s*(?:Build Summary:|native-probes:|incremental:|(?:check|fragment) cache:|'
+    r'^\s*(?:Build Summary:|native-probes:|incremental:|(?:check|fragment) cache:|std pack:|'
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
     r'written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|ratchet|probes|units|tls-suites|times):|'
     r'facts census:|CLI smoke:|difftest:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
@@ -169,6 +169,26 @@ def unittest(lines):
     """Python's unittest: some tests ran, and all passed."""
     return (require(lines, r'Ran (\d+) tests? in .*', lambda m: int(m[1]) > 0, candidates='Ran ')
             or require(lines, r'OK(?: \(.*\))?', candidates='OK'))
+
+
+def pack_diff(lines, rows, summary):
+    """Each passing case compared every command. A silent fallback for either form is red."""
+    compared = Counter()
+    hosted = written = 0
+    for line in lines:
+        if m := re.fullmatch(r'std pack matched: (\S+) (\w+) hosted=(\d+) written=(\d+)', line.rstrip()):
+            compared[m[1], m[2]] += 1
+            hosted += int(m[3])
+            written += int(m[4])
+    wanted = Counter((name, cmd) for name, row in rows.items() if row.get('status') == 'pass'
+                     for cmd in ('build', 'run', 'test'))
+    summary.append(f'std pack diff: {len(compared)} commands, {hosted} hosted and {written} written fragments matched')
+    failures = []
+    if compared != wanted:
+        failures.append(f'std pack diff: missing {wanted - compared}, unexpected {compared - wanted}')
+    if not hosted or not written:
+        failures.append('std pack diff: expected hits in both image forms')
+    return failures
 
 
 def check(lines, count, failed=0):

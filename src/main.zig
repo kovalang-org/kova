@@ -259,6 +259,7 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
         .a = arena,
         .dumping = path != null,
         .all_fragments = env.contains("KOVA_INTERNAL_RESULT_HASHES_ALL"),
+        .pack_diff_image = if (env.contains("KOVA_INTERNAL_STD_PACK_DIFF")) 0 else null,
         .only = path != null and std.mem.eql(u8, env.get(hashes.only_env) orelse "", "1"),
         .contain = !isCheckBatch(args) and std.mem.eql(u8, env.get("KOVA_INTERNAL_CONTAIN") orelse "", "1"),
     };

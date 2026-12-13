@@ -1203,6 +1203,8 @@ class GatePlan(unittest.TestCase):
     def test_only_selects_the_lane_and_its_prerequisites(self):
         for tier, only, wanted in (
                 ('main', 'check-docs', {'check-docs'}),
+                ('full', 'std-pack', {'std-pack-build', 'std-pack'}),
+                ('full', 'std-pack-diff', {'std-pack-build', 'std-pack-diff'}),
                 ('main', 'zig-fmt', {'zig-fmt'}),
                 ('main', 'checking-heap', {'release-build', 'case-containment', 'checking-heap'}),
                 ('main', 'native-probes', {'release-build', 'threaded-fixture', 'native-probes'}),
@@ -1258,10 +1260,10 @@ class GatePlan(unittest.TestCase):
                           'cases', 'cases-diagnostics', 'checking-heap', 'test-slow', 'linux-arm64', 'macos-arm64',
                           'difftest', 'check-docs'])
         self.assertTrue(all(line.startswith('  run  ') for line in lines[1:-1]))
-        self.assertEqual(lines[-1], '  skip: matrix, ownership-fuzz, facts-matrix, release-compile, facts-probes, release-units, '
+        self.assertEqual(lines[-1], '  skip: std-pack-build, matrix, ownership-fuzz, facts-matrix, release-compile, facts-probes, release-units, '
                                     'facts, sanitized-runtime, written-static, core-acceptance, core-lox, '
                                     'incremental, check-cache, fragment-cache, hand-probes, tls-suites, native-accept, linux-arm64-16k, bench, facts-value, '
-                                    'runtime-conformance')
+                                    'runtime-conformance, std-pack, std-pack-diff')
 
     def test_dry_run_selects_hand_probes_only_in_full(self):
         self.assertFalse(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False)))
@@ -1302,13 +1304,16 @@ class GatePlan(unittest.TestCase):
         self.assertTrue(cfg['tls_suites'])
         rows = plan(cfg, Support(test_slow=True, probe_tier=True))
         # Its lane, and what every machine runs of its own.
-        self.assertEqual({lane for lane, (run, _) in rows.items() if run}, {'macos-arm64', 'runtime-conformance'})
+        self.assertEqual({lane for lane, (run, _) in rows.items() if run},
+                         {'macos-arm64', 'runtime-conformance', 'std-pack-build', 'std-pack', 'std-pack-diff'})
         self.assertIsNone(batch_not_here('runtime-conformance'))
         self.assertRegex(rows['macos-arm64'][1], r'^the ordinary pass of every case on this machine, .*the TLS suites '
                                                  r'that run on macOS$')
         # main: a sample of the cases, which REPORT.md's head says.
         main = configure('main', 'macos-arm64', Diff(()), Path('/missing.jsonl'))
-        self.assertRegex(plan(main, Support(test_slow=True, probe_tier=True))['macos-arm64'][1],
+        rows = plan(main, Support(test_slow=True, probe_tier=True))
+        self.assertFalse(any(run for lane, (run, _) in rows.items() if lane.startswith('std-pack')))
+        self.assertRegex(rows['macos-arm64'][1],
                          r'^the ordinary pass of a sample of the cases \(each pass over 3 a subject')
         self.assertEqual(sample_lines(main, ['macos-arm64', 'runtime-conformance'])[0], '')
         self.assertIn('Sample: `macos-arm64` ran each pass over a sample', sample_lines(main, ['macos-arm64'])[1])
