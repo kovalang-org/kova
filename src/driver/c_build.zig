@@ -972,9 +972,10 @@ const slow_tests = struct {
                 try std.testing.expectEqualStrings("", out.written());
             }
             if (case.std_c_calls) {
-                const functions = try arena.dupe(C.Function, m.functions);
+                // A private copy of the rows the gate reads, to mark one at a time.
                 var thread_bound = m;
-                thread_bound.functions = functions;
+                thread_bound.functions.changed = try m.functions.changed.clone(arena);
+                thread_bound.functions.local = .fromOwnedSlice(try arena.dupe(C.Function, m.functions.local.items));
                 for ([_]struct { name: []const u8, mark: ast.CCallMark }{
                     .{ .name = "kova_math_sin", .mark = .never_blocks },
                     .{ .name = "kova_crypto_sha256_init", .mark = .never_blocks },
@@ -983,8 +984,9 @@ const slow_tests = struct {
                     .{ .name = "kova_password_kdf_derive", .mark = .blocks },
                     .{ .name = "kova_password_kdf_verify", .mark = .blocks },
                     .{ .name = "kova_password_kdf_wipe_tag", .mark = .never_blocks },
-                }) |expected| {
-                    for (functions) |*f| {
+                }) |expected| found: {
+                    // The gate's two runs: the library rows this build selected, then its own.
+                    for ([_][]C.Function{ thread_bound.functions.materialized(), thread_bound.functions.local.items }) |run| for (run) |*f| {
                         if (!f.reached or !f.in_std) continue;
                         const call = f.body.foreign_call orelse continue;
                         if (!std.mem.eql(u8, call.name orelse continue, expected.name)) continue;
@@ -998,11 +1000,10 @@ const slow_tests = struct {
                         try std.testing.expectEqual(@as(usize, 1), blocked.threaded.count());
                         f.c_call_mark = expected.mark;
                         f.c_mark_site = null;
-                        break;
-                    } else {
-                        std.debug.print("expected reached std C call {s}\n", .{expected.name});
-                        return error.TestUnexpectedResult;
-                    }
+                        break :found;
+                    };
+                    std.debug.print("expected reached std C call {s}\n", .{expected.name});
+                    return error.TestUnexpectedResult;
                 }
             }
         }
