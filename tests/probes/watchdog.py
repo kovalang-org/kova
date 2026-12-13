@@ -13,6 +13,21 @@ import sys
 import time
 
 
+PF_EXITING = 0x4  # Linux include/linux/sched.h: the task has begun to exit.
+
+
+def exiting(pid):
+    """Whether `pid` has begun to exit (PF_EXITING, the flags field of /proc/PID/stat) and so becomes a zombie
+    on its own. A Bash process substitution's shell can be one when the probe ends: its reader saw end of file
+    as the kernel closed the shell's files, before the shell is a zombie, and Bash doesn't wait for it."""
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+    except OSError:
+        return True  # Already gone.
+    # The command name, in parentheses, may hold spaces and parentheses: the fields start after the last `)`.
+    return bool(int(stat.rpartition(')')[2].split()[6]) & PF_EXITING)
+
+
 def reap_leftovers():
     # As a subreaper with no other work, any remaining child belongs to this
     # probe. Killing an adopted parent brings its children here on the next pass.
@@ -25,15 +40,16 @@ def reap_leftovers():
             return leaked
         if pid:
             continue  # An already-exited child (e.g. a Bash process substitution) is not a leak.
+        late = time.monotonic() >= deadline
         for pid_text in Path('/proc/thread-self/children').read_text().split():
             pid = int(pid_text)
-            # We are the only waiter. Even an exiting child keeps its PID
-            # until this process reaps it.
-            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            # We are the only waiter: a child keeps its PID until this process reaps it.
+            # One still exiting is waited for, as one already exited is; one alive is a leak.
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None and (late or not exiting(pid)):
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
                     leaked = True
-        if time.monotonic() >= deadline:
+        if late:
             print('watchdog: could not reap all probe descendants', file=sys.stderr)
             return True
         time.sleep(0.01)

@@ -154,6 +154,33 @@ class RunnerTests(unittest.TestCase):
                                capture_output=True, timeout=10)
         self.assertEqual((child.returncode, child.stderr), (0, b''))
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc/PID/stat')
+    def test_watchdog_waits_for_an_exiting_child_and_kills_a_live_one(self):
+        # As a probe ends, a process substitution's shell may still be exiting. Here a
+        # child that exits in its own time stands for it, marked exiting only for the test.
+        for marked, leaked in ((True, False), (False, True)):
+            with self.subTest(exiting=marked):
+                child = subprocess.Popen(['sleep', '0.3'])
+                with child, patch.object(watchdog, 'exiting', return_value=marked):
+                    self.assertEqual(watchdog.reap_leftovers(), leaked)
+                    child.returncode = 0  # Reaped by reap_leftovers.
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc/PID/stat')
+    def test_watchdog_reads_the_exiting_flag(self):
+        child = subprocess.Popen(['sleep', '60'])
+        with child:
+            try:
+                self.assertFalse(watchdog.exiting(child.pid))
+            finally:
+                child.kill()
+        self.assertTrue(watchdog.exiting(child.pid))  # Gone.
+        # Fields 3 on follow the last `)`; the ninth, flags, has PF_EXITING.
+        stat = '7 (a) b) R 1 7 7 0 -1 4194372 0'
+        with patch.object(watchdog.Path, 'read_text', return_value=stat):
+            self.assertTrue(watchdog.exiting(7))
+        with patch.object(watchdog.Path, 'read_text', return_value=stat.replace('4194372', '4194368')):
+            self.assertFalse(watchdog.exiting(7))
+
     def test_watchdog_timeout_reaps_detached_child(self):
         pidfile, child = self.start_watchdog_with_detached_child('3')
         with child:
