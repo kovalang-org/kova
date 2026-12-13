@@ -55,6 +55,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`password_kdf_test.c`](password_kdf_test.c)
 - [`precompiled.zig`](precompiled.zig) — Target support and install paths for the hosted libraries and static link inputs.
 - [`result_hashes.zig`](result_hashes.zig) — `KOVA_INTERNAL_RESULT_HASHES=FILE`: sorted, tab-separated results beside their keys.
+- [`runtime_index_gen.zig`](runtime_index_gen.zig) — Host build tool: specialize the static link to each installed runtime bundle.
 - [`scratch_arena.zig`](scratch_arena.zig) — A bump arena with one user: a command's arena (`main.zig`) and the compiler's scratch that dies at a pass or body boundary.
 - [`std_c.zig`](std_c.zig) — Embedded `std` C headers and sources, with per-module materialization and object caching.
 - [`std_c_tables.zig`](std_c_tables.zig) — Build and load the target-only C declaration tables of embedded `std`.
@@ -317,6 +318,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`macho_relocatable.zig`](native/macho_relocatable.zig) — Mach-O relocatable object (`MH_OBJECT`) writer for selected arm64 code, not a linker: Apple's `ld` links it with the runtime's and `std`'s archives and `libSystem`.
 - [`merge_strings.zig`](native/merge_strings.zig) — Liveness and offset translation for a read-only sequence of terminated strings.
 - [`report.zig`](native/report.zig) — Native build declines and program fault reporting for cases.
+- [`runtime_index.zig`](native/runtime_index.zig) — The static link specialized to the installed runtime's first archive member.
 - [`static_bind.zig`](native/static_bind.zig) — Static file binding, with no object-format records or process addresses.
 - [`static_closure.zig`](native/static_closure.zig) — The runtime's part of a written executable, bound once per set of names: the start file and the archive members a program pulls in, each cut to the sections a link of it can keep.
 - [`static_input.zig`](native/static_input.zig) — File-link metadata alongside a neutral fragment.

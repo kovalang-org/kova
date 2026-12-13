@@ -24,18 +24,52 @@ product = out / package.name
 
 def build(compiler, *flags):
     return subprocess.run([compiler, 'build', '--out-dir=.', *flags, source], cwd=out,
-                          env=dict(os.environ, CC='/dev/null'), capture_output=True, timeout=30)
+                          env=dict(os.environ, CC='/dev/null', XDG_CACHE_HOME=str(scratch / 'cache'),
+                                   KOVA_CACHE_MIB='5120'), capture_output=True, timeout=30)
 
 
-for flags in ((), ('--release',)):
+def closures():
+    # A hit on the installed index never publishes a per-program runtime closure.
+    return {p for p in (scratch / 'cache/kova/store-v1').glob('??/*')
+            if p.is_file() and b'KOVARTL' in p.read_bytes()[:64]}
+
+
+for flags in ((), ('--release', '--internal-checked-heap')):
+    before = closures()
     result = build(kova, *flags)
     assert result.returncode == 0, result
     expected = product.read_bytes()
+    assert closures() == before, 'installed runtime index missed'
+    # Force the general archive path, once with an absent index, once with
+    # another compiler stamp. The executable must not change by a byte.
+    mode = 'release' if flags else 'dev'
+    index = copy_bin / bundle / f'runtime-{mode}.idx'
+    if flags:
+        data = bytearray(index.read_bytes())
+        data[8] ^= 1
+        index.write_bytes(data)
+    else:
+        index.unlink()
     result = build(copy_kova, *flags)
     assert result.returncode == 0, result
+    assert closures() - before, 'expected a closure from the archives'
     assert product.read_bytes() == expected
     assert subprocess.run([product], timeout=10).returncode == 42
     product.unlink()
+
+# InstallFile replaces an input by rename and preserves its source mtime.
+# A same-size replacement from an older build cache must invalidate the index.
+runtime = copy_bin / bundle / 'libkova-runtime-dev.a'
+replacement = runtime.with_suffix('.tmp')
+replacement.write_bytes(bytes(runtime.stat().st_size))
+shutil.copystat(runtime, replacement)
+shutil.copy2(kova.parent / bundle / 'runtime-dev.idx', copy_bin / bundle)
+assert build(copy_kova).returncode == 0
+product.unlink()
+replacement.replace(runtime)
+result = build(copy_kova)
+assert result.returncode == 1 and b'cannot read the installed static runtime bundle' in result.stderr, result
+shutil.copy2(kova.parent / bundle / runtime.name, runtime)
 
 archive = copy_bin / bundle / 'libc.a'
 with archive.open('rb') as f:

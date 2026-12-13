@@ -207,37 +207,45 @@ pub fn writeImageHead(w: *Writer, input: image.Image) !void {
 /// only the compiler's own comparisons read.
 pub fn writeFragment(w: *Writer, f: image.Fragment) !void {
     try putInts(w, .{ try count(f.sections.len), try count(f.symbols.len), try count(f.fixups.len) });
-    for (f.sections) |s| {
-        try putInts(w, .{
-            @as(u8, @backingInt(s.permissions)),
-            @as(u8, @backingInt(s.storage)),
-            @as(u8, @intFromBool(s.pc_table)),
-            @as(u8, @backingInt(s.alignment)),
-            @as(u64, s.zero_fill),
-            try count(s.bytes.len),
-        });
-        try w.writeAll(s.bytes);
+    for (f.sections) |s| try writeSection(w, s);
+    for (f.symbols) |s| try writeSymbol(w, s);
+    for (f.fixups) |r| try writeFixup(w, r);
+}
+
+pub fn writeSection(w: *Writer, s: image.Section) !void {
+    try putInts(w, .{
+        @as(u8, @backingInt(s.permissions)),
+        @as(u8, @backingInt(s.storage)),
+        @as(u8, @intFromBool(s.pc_table)),
+        @as(u8, @backingInt(s.alignment)),
+        @as(u64, s.zero_fill),
+        try count(s.bytes.len),
+    });
+    try w.writeAll(s.bytes);
+}
+
+pub fn writeSymbol(w: *Writer, s: image.Symbol) !void {
+    try putInts(w, .{ @as(u8, @backingInt(s.storage)), @as(u8, @backingInt(std.meta.activeTag(s.linkage))) });
+    switch (s.linkage) {
+        .local => |r| try putRange(w, r),
+        .global, .exported => |d| {
+            try putName(w, d.name);
+            try putRange(w, d.range);
+        },
+        .imported => |n| try putName(w, n),
     }
-    for (f.symbols) |s| {
-        try putInts(w, .{ @as(u8, @backingInt(s.storage)), @as(u8, @backingInt(std.meta.activeTag(s.linkage))) });
-        switch (s.linkage) {
-            .local => |r| try putRange(w, r),
-            .global, .exported => |d| {
-                try putName(w, d.name);
-                try putRange(w, d.range);
-            },
-            .imported => |n| try putName(w, n),
-        }
-    }
-    for (f.fixups) |r| {
-        try putInts(w, .{
-            try count(r.section),
-            try count(r.symbol),
-            @as(u64, r.offset),
-            @backingInt(r.kind),
-            r.addend,
-        });
-    }
+}
+
+pub const fixup_size = 4 + 4 + 8 + 2 + 8;
+
+pub fn writeFixup(w: *Writer, r: image.Fixup) !void {
+    try putInts(w, .{
+        try count(r.section),
+        try count(r.symbol),
+        @as(u64, r.offset),
+        @backingInt(r.kind),
+        r.addend,
+    });
 }
 
 pub const Invalid = error{NativeWire};
@@ -287,13 +295,8 @@ pub const Reader = struct {
         return a.alloc(T, n);
     }
 
-    /// A fragment `writeFragment` wrote; its tables in `a`, its bytes and names borrowed.
-    pub fn fragment(r: *Reader, a: Allocator) (Allocator.Error || Invalid)!image.Fragment {
-        const ns = try r.int(u32);
-        const ny = try r.int(u32);
-        const nf = try r.int(u32);
-        const sections = try r.records(a, image.Section, ns, 16);
-        for (sections) |*s| s.* = .{
+    pub fn readSection(r: *Reader) Invalid!image.Section {
+        return .{
             .permissions = try r.tag(image.Permissions),
             .storage = try r.tag(image.Storage),
             .pc_table = switch (try r.int(u8)) {
@@ -309,8 +312,10 @@ pub const Reader = struct {
             .zero_fill = try r.size(),
             .bytes = try r.bytes(),
         };
-        const symbols = try r.records(a, image.Symbol, ny, 11);
-        for (symbols) |*s| s.* = .{
+    }
+
+    pub fn readSymbol(r: *Reader) Invalid!image.Symbol {
+        return .{
             .storage = try r.tag(image.Storage),
             .linkage = switch (try r.tag(std.meta.Tag(@FieldType(image.Symbol, "linkage")))) {
                 .local => .{ .local = try r.range() },
@@ -319,14 +324,29 @@ pub const Reader = struct {
                 .imported => .{ .imported = try r.name() },
             },
         };
-        const fixups = try r.records(a, image.Fixup, nf, 26);
-        for (fixups) |*rel| rel.* = .{
+    }
+
+    pub fn readFixup(r: *Reader) Invalid!image.Fixup {
+        return .{
             .section = try r.int(u32),
             .symbol = try r.int(u32),
             .offset = try r.size(),
             .kind = @fromBackingInt(try r.int(u16)),
             .addend = try r.int(i64),
         };
+    }
+
+    /// A fragment `writeFragment` wrote; its tables in `a`, its bytes and names borrowed.
+    pub fn fragment(r: *Reader, a: Allocator) (Allocator.Error || Invalid)!image.Fragment {
+        const ns = try r.int(u32);
+        const ny = try r.int(u32);
+        const nf = try r.int(u32);
+        const sections = try r.records(a, image.Section, ns, 16);
+        for (sections) |*s| s.* = try r.readSection();
+        const symbols = try r.records(a, image.Symbol, ny, 11);
+        for (symbols) |*s| s.* = try r.readSymbol();
+        const fixups = try r.records(a, image.Fixup, nf, fixup_size);
+        for (fixups) |*rel| rel.* = try r.readFixup();
         return .{ .sections = sections, .symbols = symbols, .fixups = fixups };
     }
 };

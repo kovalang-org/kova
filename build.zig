@@ -69,7 +69,8 @@ pub fn build(b: *std.Build) !void {
         binding.addObjectFile(archive);
         kova.root_module.addImport("kstash_c", binding);
     }
-    cache_options.addOption([32]u8, "compiler", try compilerIdentity(b, target, optimize, verify_lowered, kstash));
+    const compiler = try compilerIdentity(b, target, optimize, verify_lowered, kstash);
+    cache_options.addOption([32]u8, "compiler", compiler);
     kova.root_module.addOptions("cache_options", cache_options);
     const std_files = b.addOptions();
     const lists = try stdFiles(b);
@@ -137,7 +138,7 @@ pub fn build(b: *std.Build) !void {
         }
     }
     installCommit(b, kova);
-    try precompileSupport(b, target, c_modules.items, cache_options);
+    try precompileSupport(b, target, c_modules.items, cache_options, compiler);
     try crossSupport(b, c_modules.items);
 
     // A file's `slow_tests`: end-to-end tests of a second or more each, which `test` leaves
@@ -534,15 +535,17 @@ fn compilerIdentity(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
 /// The hosted dev DSO also supplies the test runtime path. Every install that writes
 /// executables carries the inputs of each OS it writes for (`precompiled.writes`):
 /// a Linux `kova` macOS's archives, a macOS one Linux's static bundles.
-fn precompileSupport(b: *std.Build, requested: std.Build.ResolvedTarget, modules: []const []const u8, options: *std.Build.Step.Options) !void {
+fn precompileSupport(b: *std.Build, requested: std.Build.ResolvedTarget, modules: []const []const u8, options: *std.Build.Step.Options, compiler: [32]u8) !void {
     const precompiled = @import("src/precompiled.zig");
+    const bundles = b.step("static-inputs", "Install the static link inputs");
+    b.getInstallStep().dependOn(bundles);
     const host = requested.result;
     if (host.os.tag == .macos and host.cpu.arch == .aarch64) {
-        try darwinSupport(b, modules, options);
+        try darwinSupport(b, modules, options, bundles);
     } else if (precompiled.writes(host, .macos)) {
         const std_dir = try b.root.openDir(b.graph.io, "lib/std", .{});
         defer std_dir.close(b.graph.io);
-        try darwinArchives(b, try stdSupportSources(b, std_dir, modules), false);
+        try darwinArchives(b, try stdSupportSources(b, std_dir, modules), false, bundles);
     }
     if (precompiled.supported(host)) {
         const target = gnuTarget(b, requested.result.cpu.arch);
@@ -568,12 +571,35 @@ fn precompileSupport(b: *std.Build, requested: std.Build.ResolvedTarget, modules
             b.getInstallStep().dependOn(&b.addInstallBinFile(obj.getEmittedBin(), precompiled.gnu.runtime(arch, mode, backend, variant)).step);
         };
     }
-    if (precompiled.writes(host, .linux)) linuxBundles(b);
+    if (!precompiled.writes(host, .linux)) return;
+    linuxBundles(b, bundles);
+
+    const tool = b.addExecutable(.{ .name = "runtime-index", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/runtime_index_gen.zig"),
+        .target = b.graph.host,
+        .strip = true,
+    }) });
+    const Machine = @import("src/native/machine.zig").Machine;
+    for ([_]Machine{ .x86_64_linux_musl, .arm64_linux_musl, .arm64_macos_system }) |machine| {
+        const mac = machine.target.os == .macos;
+        for (std.enums.values(precompiled.Runtime)) |mode| for (std.enums.values(precompiled.IoBackend)) |backend| {
+            if (mac and backend != .threads) continue;
+            const run = b.addRunArtifact(tool);
+            run.step.dependOn(bundles);
+            run.addDirectoryArg(b.graph.path(.install_bin, ""));
+            run.addArgs(&.{ machine.target.name(), @tagName(mode), @tagName(backend), b.fmt("{x}", .{&compiler}) });
+            const files = @import("src/native/static_link.zig").inputs(machine, mode, backend, false);
+            for (files.slice()) |path| run.addFileInput(b.graph.path(.install_bin, path));
+            const path = try precompiled.runtimeIndex(b.allocator, machine.target, mode, backend);
+            const output = run.addOutputFileArg(std.fs.path.basename(path));
+            b.getInstallStep().dependOn(&b.addInstallBinFile(output, path).step);
+        };
+    }
 }
 
 /// The static musl bundle of each Linux architecture, `kova-runtime/<arch>-linux-musl/`, and
 /// the C headers each links for, which Zig builds and carries on any host.
-fn linuxBundles(b: *std.Build) void {
+fn linuxBundles(b: *std.Build, bundles: *std.Build.Step) void {
     const precompiled = @import("src/precompiled.zig");
     // Zig's global cache already holds the toolchain builds, not the application
     // archives. Give only the static bundle a shared local cache and stable
@@ -600,7 +626,7 @@ fn linuxBundles(b: *std.Build) void {
         }) });
         const run = b.addRunArtifact(tool);
         run.has_side_effects = true;
-        b.getInstallStep().dependOn(&run.step);
+        bundles.dependOn(&run.step);
         break :blk run;
     } else null;
     for (std.enums.values(precompiled.Arch)) |arch| for (std.enums.values(precompiled.Static)) |input| {
@@ -608,7 +634,7 @@ fn linuxBundles(b: *std.Build) void {
         // Zig's InstallFile uses Dir.updateFile: copy to a new inode and rename,
         // never update the bytes of an existing installed file.
         const install = b.addInstallBinFile(bin.path(b, path), path);
-        b.getInstallStep().dependOn(&install.step);
+        bundles.dependOn(&install.step);
         if (seal) |run| switch (input) {
             .musl_copyright, .zig_license, .heap_license => {},
             else => {
@@ -855,7 +881,7 @@ fn darwinRuntime(b: *std.Build, mode: @import("src/precompiled.zig").Runtime, li
 /// (`precompiled.darwin`); and the dynamic libraries an image loaded in memory binds, the
 /// runtime of each mode and a `std` module each, which export `kova_` names alone, by
 /// visibility at compile time.
-fn darwinSupport(b: *std.Build, modules: []const []const u8, options: *std.Build.Step.Options) !void {
+fn darwinSupport(b: *std.Build, modules: []const []const u8, options: *std.Build.Step.Options, bundles: *std.Build.Step) !void {
     const precompiled = @import("src/precompiled.zig");
     const std_dir = try b.root.openDir(b.graph.io, "lib/std", .{});
     defer std_dir.close(b.graph.io);
@@ -871,7 +897,7 @@ fn darwinSupport(b: *std.Build, modules: []const []const u8, options: *std.Build
         const lib = try stdShared(b, macosTarget(b), name, group, generated);
         install.dependOn(&b.addInstallBinFile(lib.getEmittedBin(), try precompiled.stdPath(b.allocator, "", name, .macos)).step);
     }
-    try darwinArchives(b, groups, true);
+    try darwinArchives(b, groups, true, bundles);
 }
 
 /// The archives a program for macOS links, which every install carries (`precompiled.darwin`):
@@ -879,9 +905,8 @@ fn darwinSupport(b: *std.Build, modules: []const []const u8, options: *std.Build
 /// host; and with `on_mac`, each runtime with the checking heap on from its first allocation,
 /// which Apple's linker links into a program with C under the checking heap, and each built
 /// for a C library, which a library joins.
-fn darwinArchives(b: *std.Build, groups: []const StdSupportSources, on_mac: bool) !void {
+fn darwinArchives(b: *std.Build, groups: []const StdSupportSources, on_mac: bool, install: *std.Build.Step) !void {
     const precompiled = @import("src/precompiled.zig");
-    const install = b.getInstallStep();
     for (std.enums.values(precompiled.Runtime)) |mode| for (std.enums.values(precompiled.Variant)) |variant| {
         if (variant != .program and !on_mac) continue;
         const lib = try darwinRuntime(b, mode, .static, variant);

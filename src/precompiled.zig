@@ -56,6 +56,13 @@ pub const Runtime = enum {
 
 const Os = @import("target.zig").Os;
 
+/// Sort after all the inputs so the release archive installs the index last.
+pub fn runtimeIndex(a: std.mem.Allocator, target: @import("target.zig").Target, mode: Runtime, backend: IoBackend) ![]const u8 {
+    const mac = target.os == .macos;
+    const archive = if (mac) darwin.runtime(mode, .program) else mode.staticInput(backend).installed(target.arch);
+    return std.fmt.allocPrint(a, "{s}/runtime-{s}{s}.idx", .{ std.fs.path.dirname(archive).?, @tagName(mode), if (!mac and backend == .threads) "-threads" else "" });
+}
+
 /// The file name suffix of a shared library on `os`: `so`, or `dylib` on macOS.
 pub fn sharedSuffix(os: Os) []const u8 {
     return if (os == .macos) "dylib" else "so";

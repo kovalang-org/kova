@@ -58,7 +58,7 @@ pub const Interface = struct {
         return .{ .imports = imports.items, .defines = defines.items };
     }
 
-    fn less(_: void, x: image.Name, y: image.Name) bool {
+    pub fn less(_: void, x: image.Name, y: image.Name) bool {
         return switch (std.mem.order(u8, x.scope, y.scope)) {
             .lt => true,
             .gt => false,
@@ -93,6 +93,17 @@ pub fn derive(a: Allocator, bundle: *const link.Bundle, interface: Interface) Al
 }
 
 fn deriveOrFail(a: Allocator, bundle: *const link.Bundle, interface: Interface) !?[]const u8 {
+    const objects = (try reduced(a, bundle, interface)) orelse return null;
+    var out: Writer.Allocating = .init(a);
+    try out.writer.writeAll(magic);
+    try wire.putCount(&out.writer, objects.len - 1);
+    for (objects[1..]) |object| try encode(&out.writer, object);
+    return out.written();
+}
+
+/// The stand-in followed by the runtime objects cut to the named roots. The installed
+/// index keeps the stand-in while resolving the edges of all its roots together.
+pub fn reduced(a: Allocator, bundle: *const link.Bundle, interface: Interface) !?[]const input.Object {
     const machine = bundle.machine;
     const defines = interface.defines.len;
     const symbols = try a.alloc(image.Symbol, defines + interface.imports.len);
@@ -131,18 +142,16 @@ fn deriveOrFail(a: Allocator, bundle: *const link.Bundle, interface: Interface) 
         slot.value_ptr.* = if (slot.found_existing) slot.value_ptr.* + 1 else 1;
     };
 
-    var out: Writer.Allocating = .init(a);
-    const w = &out.writer;
-    try w.writeAll(magic);
-    try wire.putCount(w, bound.objects.len - 1);
-    for (bound.objects[1..], linked.layout.placed[1..]) |m, placed| {
-        try encode(w, try cut(a, m, placed, &definitions, qualify));
+    const result = try a.alloc(input.Object, bound.objects.len);
+    result[0] = stub;
+    for (bound.objects[1..], linked.layout.placed[1..], result[1..]) |m, placed, *object| {
+        object.* = try cut(a, m, placed, &definitions, qualify);
     }
-    return out.written();
+    return result;
 }
 
 /// A name `sym` defines in the link, as binding installs it.
-fn definedName(m: binding.Member, sym: image.Symbol, si: usize) ?image.Name {
+pub fn definedName(m: binding.Member, sym: image.Symbol, si: usize) ?image.Name {
     const name = switch (sym.linkage) {
         .global, .exported => |d| d.name,
         .imported => |n| n,
@@ -242,29 +251,33 @@ fn encode(w: *Writer, o: input.Object) !void {
     std.debug.assert(o.refused == null); // binding refuses it
     try wire.writeFragment(w, o.fragment);
     try wire.putCount(w, o.sections.len);
-    for (o.sections) |s| {
-        try putOptional(w, s.group);
-        try w.writeByte(if (s.array) |array| 1 + @as(u8, @backingInt(array.kind)) else 0);
-        try putOptional(w, if (s.array) |array| if (array.priority) |p| @as(usize, p) else null else null);
-        try putOptional(w, s.string_unit);
-        try w.writeByte(@as(u8, @intFromBool(s.thread_descriptors)) | @as(u8, @intFromBool(s.retain)) << 1);
-    }
+    for (o.sections) |s| try writeSection(w, s);
     try wire.putCount(w, o.symbols.len);
-    for (o.symbols) |s| {
-        try w.writeByte(@intFromBool(s.weak));
-        try w.writeByte(if (s.debug) |d| 1 + @as(u8, @backingInt(d.kind)) else 0);
-        if (s.debug) |d| try wire.putBytes(w, d.name[0 .. d.name.len + 1]);
-        switch (s.value) {
-            .regular => try w.writeByte(0),
-            .absolute => |v| {
-                try w.writeByte(1);
-                try w.writeInt(u64, v, .little);
-            },
-            .omitted => try w.writeByte(2),
-        }
-    }
+    for (o.symbols) |s| try writeSymbol(w, s);
     try wire.putCount(w, o.groups.len);
     for (o.groups) |g| try wire.putBytes(w, g);
+}
+
+pub fn writeSection(w: *Writer, s: input.Section) !void {
+    try putOptional(w, s.group);
+    try w.writeByte(if (s.array) |array| 1 + @as(u8, @backingInt(array.kind)) else 0);
+    try putOptional(w, if (s.array) |array| if (array.priority) |p| @as(usize, p) else null else null);
+    try putOptional(w, s.string_unit);
+    try w.writeByte(@as(u8, @intFromBool(s.thread_descriptors)) | @as(u8, @intFromBool(s.retain)) << 1);
+}
+
+pub fn writeSymbol(w: *Writer, s: input.Symbol) !void {
+    try w.writeByte(@intFromBool(s.weak));
+    try w.writeByte(if (s.debug) |d| 1 + @as(u8, @backingInt(d.kind)) else 0);
+    if (s.debug) |d| try wire.putBytes(w, d.name[0 .. d.name.len + 1]);
+    switch (s.value) {
+        .regular => try w.writeByte(0),
+        .absolute => |v| {
+            try w.writeByte(1);
+            try w.writeInt(u64, v, .little);
+        },
+        .omitted => try w.writeByte(2),
+    }
 }
 
 /// The objects `derive` encoded, in binding order: on Linux musl's start file first. Their
@@ -277,47 +290,51 @@ pub fn decode(a: Allocator, data: []const u8) (Allocator.Error || wire.Invalid)!
         const fragment = try r.fragment(a);
         const sections = try r.records(a, input.Section, try r.int(u32), 14);
         if (sections.len != 0 and sections.len != fragment.sections.len) return error.NativeWire;
-        for (sections) |*s| {
-            const group = try optional(&r);
-            const array = try r.int(u8);
-            const priority = try optional(&r);
-            const string_unit = try optional(&r);
-            const flags = try r.int(u8);
-            if (flags > 3 or array > 2 or (array == 0 and priority != null)) return error.NativeWire;
-            s.* = .{
-                .group = group,
-                .array = if (array == 0) null else .{
-                    .kind = @fromBackingInt(@intCast(array - 1)),
-                    .priority = if (priority) |p| std.math.cast(u16, p) orelse return error.NativeWire else null,
-                },
-                .string_unit = string_unit,
-                .thread_descriptors = flags & 1 != 0,
-                .retain = flags & 2 != 0,
-            };
-        }
+        for (sections) |*s| s.* = try readSection(&r);
         const symbols = try r.records(a, input.Symbol, try r.int(u32), 3);
         if (symbols.len != 0 and symbols.len != fragment.symbols.len) return error.NativeWire;
-        for (symbols) |*s| {
-            const weak = try r.int(u8);
-            const debug = try r.int(u8);
-            if (weak > 1 or debug > 4) return error.NativeWire;
-            s.* = .{
-                .weak = weak == 1,
-                .debug = if (debug == 0) null else .{ .kind = @fromBackingInt(@intCast(debug - 1)), .name = try r.z() },
-                .value = switch (try r.int(u8)) {
-                    0 => .regular,
-                    1 => .{ .absolute = std.math.cast(usize, try r.int(u64)) orelse return error.NativeWire },
-                    2 => .omitted,
-                    else => return error.NativeWire,
-                },
-            };
-        }
+        for (symbols) |*s| s.* = try readSymbol(&r);
         const groups = try r.records(a, []const u8, try r.int(u32), 4);
         for (groups) |*g| g.* = try r.bytes();
         o.* = .{ .fragment = fragment, .sections = sections, .symbols = symbols, .groups = groups };
     }
     if (r.rest.len != 0) return error.NativeWire;
     return objects;
+}
+
+pub fn readSection(r: *wire.Reader) wire.Invalid!input.Section {
+    const group = try optional(r);
+    const array = try r.int(u8);
+    const priority = try optional(r);
+    const string_unit = try optional(r);
+    const flags = try r.int(u8);
+    if (flags > 3 or array > 2 or (array == 0 and priority != null)) return error.NativeWire;
+    return .{
+        .group = group,
+        .array = if (array == 0) null else .{
+            .kind = @fromBackingInt(@intCast(array - 1)),
+            .priority = if (priority) |p| std.math.cast(u16, p) orelse return error.NativeWire else null,
+        },
+        .string_unit = string_unit,
+        .thread_descriptors = flags & 1 != 0,
+        .retain = flags & 2 != 0,
+    };
+}
+
+pub fn readSymbol(r: *wire.Reader) wire.Invalid!input.Symbol {
+    const weak = try r.int(u8);
+    const debug = try r.int(u8);
+    if (weak > 1 or debug > 4) return error.NativeWire;
+    return .{
+        .weak = weak == 1,
+        .debug = if (debug == 0) null else .{ .kind = @fromBackingInt(@intCast(debug - 1)), .name = try r.z() },
+        .value = switch (try r.int(u8)) {
+            0 => .regular,
+            1 => .{ .absolute = std.math.cast(usize, try r.int(u64)) orelse return error.NativeWire },
+            2 => .omitted,
+            else => return error.NativeWire,
+        },
+    };
 }
 
 fn optional(r: *wire.Reader) wire.Invalid!?usize {
