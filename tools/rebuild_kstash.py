@@ -11,7 +11,7 @@ import tempfile
 import kova_at
 from target_cases import host_target
 
-KOVA = 'ce9c5c617971f6a72c80fd142c332c80df244f37'
+KOVA = 'd8ed5a3eaef823c87ad1f41a402bd7bfed1710b9'
 VENDOR = Path(__file__).resolve().parents[1] / 'vendor/kstash'
 
 
