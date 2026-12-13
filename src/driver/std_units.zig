@@ -1059,9 +1059,12 @@ const slow_tests = struct {
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "whole-slice", "loop-order" }), names.items);
     }
 
-    // The error-only check sees decode's error through a mark, but not encode's.
-    // Both must be reported once, alongside the invalid mark on bigger.
-    test "an error in a library body demanded by a mark doesn't hide other library errors" {
+    // A package's check never checks a body of `std`: the closed library's producer checks
+    // them all, once. An edited `std` with an error in a body has no closed form, so its first
+    // error, at its own file, is the whole result: the package isn't checked (no word on the
+    // mark on bigger), and whether anything calls the body doesn't make it a warning. A check
+    // of `std` itself reports the rest ("the check of all of std reports …").
+    test "an error in a body of an edited std is the check's whole result, at the library's file" {
         var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -1070,8 +1073,10 @@ const slow_tests = struct {
         defer tmp.cleanup();
         try tmp.dir.writeFile(io, .{ .sub_path = "marks.test.kova", .data = "import std::hex\nimport std::testing\n\ntest \"encode\" {\n    testing::expect(hex::encode(\"ab\").len() == 4)\n    testing::expect(bigger(1, 2) == 2 && valid())\n}\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = "marks.kova", .data = "import std::hex\nimport std::math\n\n#c(blocks)\npub fn bigger(a: u32, b: u32) u32 {\n    return math::max(a, b)\n}\n\n#c(never_blocks)\npub fn valid() bool {\n    return hex::decode(\"ab\").error == null\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "uncalled.kova", .data = "import std::hex\n\n#c(never_blocks)\npub fn valid() bool {\n    return hex::decode(\"ab\").error == null\n}\n\nfn main() {}\n" });
         const path = try tmp.dir.realPathFileAlloc(io, ".", arena);
-        // `let decode` in `hex::encode` shadows the module's function `decode`.
+        // `let decode` in `hex::encode` shadows the module's function `decode`, and a
+        // later body, `hex::decode`'s, names nothing declared.
         const header = "pub fn encode(bytes: []u8) String {\n";
         var texts = carried_texts;
         const k = for (std_files, 0..) |f, k| {
@@ -1080,34 +1085,19 @@ const slow_tests = struct {
         const at = std.mem.indexOf(u8, texts[k], header).? + header.len;
         texts[k] = try std.mem.concat(arena, u8, &.{ texts[k][0..at], "    let decode: u32 = 1\n", texts[k][at..] });
         texts[k] = try std.mem.replaceOwned(u8, arena, texts[k], "text.len() % 2 != 0", "text.len() % 2 != missing_digit");
-        const line: u32 = @intCast(std.mem.count(u8, texts[k][0..at], "\n") + 1);
-        // `check`, and `test`, which wants the C.
-        for ([_]bool{ false, true }) |c| {
+        const want = try std.fmt.allocPrint(arena, "std/hex/hex.kova:{d}:9 shadowing", .{std.mem.count(u8, texts[k][0..at], "\n") + 1});
+        // `check`, `test`, which wants the C, and a program that calls neither body.
+        for ([_]struct { []const u8, bool }{ .{ "marks", false }, .{ "marks", true }, .{ "uncalled", true } }) |case| {
             var env: std.process.Environ.Map = .init(arena);
             var out: Io.Writer.Allocating = .init(arena);
-            var found: Found = .{ .standalone = "marks" };
+            var found: Found = .{ .standalone = case[0] };
             defer found.dep_pins.deinit(io);
-            const d = (try diagnose(arena, io, &env, &out.writer, path, .off, false, &found, &.{}, c, &.{}, &texts)).?;
-            try std.testing.expectEqual(3, d.diags.len);
-            try std.testing.expectEqualStrings("c-call-mark", d.diags[0].name);
-            try std.testing.expectEqualStrings("marks.kova", d.diags[0].file);
-            try std.testing.expectEqualStrings("shadowing", d.diags[1].name);
-            try std.testing.expectEqualStrings("std/hex/hex.kova", d.diags[1].file);
-            try std.testing.expectEqual([2]u32{ line, 9 }, [2]u32{ d.diags[1].line, d.diags[1].col });
-            try std.testing.expectEqualStrings("unknown-name", d.diags[2].name);
-            try std.testing.expectEqualStrings("std/hex/hex.kova", d.diags[2].file);
+            const d = (try diagnose(arena, io, &env, &out.writer, path, .off, false, &found, &.{}, case[1], &.{}, &texts)).?;
+            try std.testing.expect(d.module == null);
+            var shown: std.ArrayList([]const u8) = .empty;
+            for (d.diags) |x| try shown.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}:{d} {s}{s}", .{ x.file, x.line, x.col, x.name, if (x.warning) " (warning)" else "" }));
+            try std.testing.expectEqualDeep(@as([]const []const u8, &.{want}), shown.items);
         }
-        // With no caller, the library errors are warnings. Only the complete
-        // check knows that neither body is reached, and it must still emit main.
-        try tmp.dir.writeFile(io, .{ .sub_path = "uncalled.kova", .data = "import std::hex\n\n#c(never_blocks)\npub fn valid() bool {\n    return hex::decode(\"ab\").error == null\n}\n\nfn main() {}\n" });
-        var env: std.process.Environ.Map = .init(arena);
-        var out: Io.Writer.Allocating = .init(arena);
-        var found: Found = .{ .standalone = "uncalled" };
-        defer found.dep_pins.deinit(io);
-        const built = (try diagnose(arena, io, &env, &out.writer, path, .off, false, &found, &.{}, true, &.{}, &texts)).?;
-        try std.testing.expectEqual(2, built.diags.len);
-        for (built.diags) |d| try std.testing.expect(d.warning);
-        try std.testing.expect(built.module != null);
     }
 
     test "kova check and kova test judge the same marks beside an error nothing reaches" {
