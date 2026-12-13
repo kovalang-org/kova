@@ -56,12 +56,15 @@ static const char kova_heap_runtime[] = "the runtime";
 // These blocks belong to process-lifetime services, not the program. Compare by identity.
 static const char kova_heap_thread_site[] = "a runtime thread record";
 static const char kova_heap_reaper_site[] = "the reaper of std::process";
+// A directory read can stall after any allocation, even after its caller
+// has left. Charge these to the program only when it accepts the listing.
+static const char kova_heap_snapshot_site[] = "a directory snapshot";
 
 // A site and what it holds; allocated once, so a block may point to it.
 struct kova_heap_site {
     const char *site;
     size_t made, live, live_bytes;
-    // Of the live ones, those the runtime keeps for the process's life (including abandoned DNS jobs).
+    // Of the live ones, those the runtime keeps for the process's life (including abandoned jobs).
     size_t kept, kept_bytes;
 };
 
@@ -296,6 +299,7 @@ static void *kova_heap_checked_alloc(size_t n, const char *site_text, size_t ali
         pthread_mutex_unlock(&kova_heap_lock);
         return NULL;
     }
+    const bool kept = site_text == kova_heap_snapshot_site;
     const bool large = n >= KOVA_HEAP_LARGE;
     const size_t made = site->made++;
     const bool sampled = made < KOVA_HEAP_FIRST || made % KOVA_HEAP_EVERY == 0;
@@ -306,7 +310,7 @@ static void *kova_heap_checked_alloc(size_t n, const char *site_text, size_t ali
         const size_t page = (size_t)sysconf(_SC_PAGESIZE);
         const size_t len = (n + page - 1) & ~(page - 1);
         void *m = kova_heap_map(len, alignment, page);
-        if (m != MAP_FAILED && kova_heap_guard_insert((struct kova_heap_block){(uintptr_t)m, n, site, len, false, false})) {
+        if (m != MAP_FAILED && kova_heap_guard_insert((struct kova_heap_block){(uintptr_t)m, n, site, len, false, kept})) {
             p = m;
             if (!large) kova_heap_guarded_live++;
         } else if (m != MAP_FAILED) {
@@ -317,12 +321,16 @@ static void *kova_heap_checked_alloc(size_t n, const char *site_text, size_t ali
         struct kova_heap_header *h = malloc(sizeof *h + n);
         if (h != NULL) {
             p = h + 1;
-            *h = (struct kova_heap_header){(uintptr_t)p ^ KOVA_HEAP_LIVE_TAG, n, site, 0};
+            *h = (struct kova_heap_header){(uintptr_t)p ^ KOVA_HEAP_LIVE_TAG, n, site, kept};
         }
     }
     if (p != NULL) {
         site->live++;
         site->live_bytes += n;
+        if (kept) {
+            site->kept++;
+            site->kept_bytes += n;
+        }
     }
     pthread_mutex_unlock(&kova_heap_lock);
     return p;
@@ -358,17 +366,21 @@ static struct kova_heap_block kova_heap_live(void *p, const char *what) {
     return (struct kova_heap_block){(uintptr_t)p, h->size, h->site, 0, false, h->kept};
 }
 
-// A cancelled lookup may still be inside libc when the program returns. The job is
-// process-owned from here, but its eventual free is still checked. Called exactly once,
-// under the lookup lock and while the caller still owns a reference.
-static void kova_heap_keep_lookup(void *p) {
-    if (!kova_heap_on) return;
+// A cancelled job may still be in libc at program exit. Its eventual free
+// is still checked. A snapshot moves the other way when the caller takes it.
+static void kova_heap_job_block(void *p, bool kept) {
+    if (!kova_heap_on || p == NULL) return;
     pthread_mutex_lock(&kova_heap_lock);
     struct kova_heap_block b = kova_heap_live(p, "keep");
-    if (b.mapped != 0) kova_heap_guard(b.p)->kept = true;
-    else ((struct kova_heap_header *)p - 1)->kept = true;
-    b.site->kept++;
-    b.site->kept_bytes += b.size;
+    if (b.mapped != 0) kova_heap_guard(b.p)->kept = kept;
+    else ((struct kova_heap_header *)p - 1)->kept = kept;
+    if (kept) {
+        b.site->kept++;
+        b.site->kept_bytes += b.size;
+    } else {
+        b.site->kept--;
+        b.site->kept_bytes -= b.size;
+    }
     pthread_mutex_unlock(&kova_heap_lock);
 }
 

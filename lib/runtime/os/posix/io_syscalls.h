@@ -5,6 +5,21 @@
 KOVA_FN bool kova_io_native_active(void); // io_native.h
 struct kova_stop;
 
+// First member of a heap job that can outlive its caller. Unlike a borrow,
+// neither its inputs nor its result may point into the caller's storage.
+struct kova_disk_owned {
+    void (*run)(void *);
+    void (*discard)(void *);
+    struct kova_word_lock *lock;
+    struct kova_waiter *waiter;
+    const struct kova_stop *stop;
+    bool done, abandoned;
+};
+
+// Zero transfers the completed job back to the caller. Otherwise the job
+// cleans up even if it never ran. Defined after the wait and helper code.
+static uint8_t kova_disk_until(struct kova_disk_owned *job, const struct kova_stop *stop, const char *at);
+
 // Only the private libc boundaries below, and an OS's own after them (`KOVA_LIBC_*`). Keep path/owner logic, error
 // mapping, stop checks, allocation and panic diagnostics on the caller.
 // Each typed argument record is borrowed through return, including buffers
@@ -76,6 +91,13 @@ KOVA_LIBC_4(disk, ssize_t, pread, int, void *, size_t, off_t)
 KOVA_LIBC_4(disk, ssize_t, pwrite, int, const void *, size_t, off_t)
 KOVA_LIBC_2(disk, int, ftruncate, int, off_t)
 KOVA_LIBC_2(disk, int, flock, int, int)
+
+#ifdef KOVA_INTERNAL_IO_EPOLL
+static bool kova_disk_is_release(void (*run)(void *), void *data) {
+    return run == kova_disk_run_close || run == kova_disk_run_closedir ||
+           (run == kova_disk_run_flock && ((struct kova_disk_args_flock *)data)->b == LOCK_UN);
+}
+#endif
 
 KOVA_LIBC_1(control, int, close, int)
 // libc may issue a tty ioctl on any supplied fd, including FUSE/CUSE devices.

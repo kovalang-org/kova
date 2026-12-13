@@ -1574,19 +1574,13 @@ KOVA_FN kova_string kova_walk_path(kova_string dir, kova_string name) {
     return kova_bytes_string(path);
 }
 
-KOVA_FN uint8_t kova_walk_push(struct kova_walk *walk, kova_string name, const char *at) {
+KOVA_FN uint8_t kova_walk_push(struct kova_walk *walk, kova_string name, const struct kova_stop *stop, const char *at) {
     struct kova_walk_dir level = {.parent = walk->top};
     uint8_t failure;
     if (walk->world != NULL) {
         failure = kova_walk_sim_dir(walk->world, &level, name, at);
-    } else if (level.parent != NULL) {
-        // A name copied from readdir, already NUL-terminated and with no slash.
-        failure = kova_walk_real_dir(&level, (const char *)name.ptr, at);
     } else {
-        char *path = kova_c_path(name, at);
-        if (path == NULL) return 4;
-        failure = kova_walk_real_dir(&level, path, at);
-        free(path);
+        failure = kova_walk_real_dir(&level, name, stop, at);
     }
     if (failure != 0) return failure;
     if (level.parent == NULL) {
@@ -1604,8 +1598,7 @@ KOVA_FN void kova_walk_pop(struct kova_walk *walk) {
     struct kova_walk_dir *level = walk->top;
     walk->top = level->parent;
     if (level->dir != NULL) kova_disk_closedir(level->dir);
-    for (size_t i = 0; i < level->count; i++) kova_drop_string(&level->names[i].name);
-    free(level->names);
+    kova_dir_names_free(level->names, level->count);
     kova_drop_string(&level->path);
     free(level);
 }
@@ -1624,7 +1617,7 @@ KOVA_RT uint8_t kova_native_os_walk_open(void *world, void *stop, const kova_str
     struct kova_walk walk = {.world = world == NULL ? NULL : kova_sim_here(world, at)};
     failure = (uint8_t)kova_stop_reason(stop);
     if (failure != 0) return failure;
-    failure = kova_walk_push(&walk, *root, at);
+    failure = kova_walk_push(&walk, *root, stop, at);
     if (failure != 0) return failure;
     struct kova_walk *state = kova_alloc(sizeof walk, at);
     *state = walk;
@@ -1654,7 +1647,7 @@ KOVA_RT uint8_t kova_os_walk_next(void **state, void *world, void *stop, kova_st
         if (walk->descend) {
             walk->descend = false;
             const kova_string name = level->names[level->next - 1].name;
-            const uint8_t descent_failure = kova_walk_push(walk, name, at);
+            const uint8_t descent_failure = kova_walk_push(walk, name, stop, at);
             if (descent_failure != 0) {
                 // As on successful descent, a stop during the listing ends the walk.
                 failure = (uint8_t)kova_stop_reason(stop);

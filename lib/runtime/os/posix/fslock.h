@@ -1,8 +1,7 @@
 // `fs::Lock`: `std::os`'s `file_lock` and `file_unlock`. On the real OS a lock is
 // `flock`'s exclusive lock on a file opened to read and write, made where missing;
-// its wait is a non-blocking `flock` tried again
-// after a sleep on the stop, from 1 ms, doubled to 50 ms at most (provisional): a blocked
-// `flock` can't be ended by a stop. In a simulated world it is the world's own: the node of
+// a helper blocks in `flock` while the caller waits on its stop. In a simulated
+// world the lock is the world's own: the node of
 // the file is held by one task, and a task that waits for it waits in the world's turns
 // until the one that holds it lets go, a switch point, and panics as a deadlock where no
 // task can let go.
@@ -41,14 +40,16 @@ struct kova_fslock_waiter {
 };
 
 KOVA_STATE struct {
-    pthread_mutex_t lock;
+    struct kova_word_lock lock;
+    struct kova_fslock_job *pending;
+    struct kova_subscription *real_waiters;
     struct kova_fslock *held;
     size_t held_count;
     size_t held_capacity;
     struct kova_fslock_waiter *waiting;
     size_t waiting_count;
     size_t waiting_capacity;
-} kova_fslocks = {.lock = PTHREAD_MUTEX_INITIALIZER};
+} kova_fslocks;
 
 // Native callers outside tasks also need distinct ids: a thread can end, and a
 // later one can reuse its TLS address. Use the same ids as for task records.
@@ -89,10 +90,10 @@ static void kova_fslock_add(void *world, uint64_t dev, uint64_t ino, int32_t fd,
 // chain, never on when another task requests a stop.
 static void kova_fslock_check_held(const void *world, const struct kova_stop *stop, uint64_t dev, uint64_t ino, kova_string path, const char *at) {
     if (kova_os_limited((void *)stop, at)) return;
-    pthread_mutex_lock(&kova_fslocks.lock);
+    kova_word_lock_take(&kova_fslocks.lock);
     const size_t i = kova_fslock_find(world, dev, ino);
     if (i == kova_fslocks.held_count || kova_fslocks.held[i].holder != kova_fslock_holder_id()) {
-        pthread_mutex_unlock(&kova_fslocks.lock);
+        kova_word_lock_drop(&kova_fslocks.lock);
         return;
     }
     struct kova_bytes reason = {0};
@@ -110,92 +111,116 @@ static void kova_fslock_check_held(const void *world, const struct kova_stop *st
     kova_panic(reason.f_items, at);
 }
 
-// The file at `path` opened to read and write, made where missing with the permission bits
-// `mode` less the umask, as `kova_native_os_open` opens one, given a number past the standard
-// streams': its descriptor, or the failure, negative.
-static int32_t kova_fslock_open(kova_string path, uint32_t mode, const char *at) {
-    char *p = kova_c_path(path, at);
-    if (p == NULL) return -4;
-    int fd;
-    do fd = KOVA_SYS_OPEN(p, O_RDWR | O_CREAT | O_CLOEXEC, (mode_t)mode);
-    while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-        const int e = errno;
-        free(p);
-        return -(int32_t)kova_os_failure(e);
-    }
-    free(p);
-    fd = kova_fd_move_above_stdio(fd, true);
-    return fd < 0 ? -(int32_t)kova_os_failure(errno) : fd;
-}
-
-// The shortest and the longest sleep between two tries of a lock on the real OS.
-#define KOVA_FSLOCK_FIRST_NS 1000000u
-#define KOVA_FSLOCK_LAST_NS 50000000u
-
-#ifdef KOVA_INTERNAL_IO_EPOLL
-struct kova_fslock_try {
-    int fd;
-    const struct kova_stop *retry_stop;
-    int result, stopped;
+// Reserve the inode before calling flock, not just after acquiring it. Two
+// concurrent opens must exclude each other even if the filesystem implements
+// flock with process-wide locks. Never unlock another task's lock.
+struct kova_fslock_job {
+    struct kova_disk_owned work;
+    struct kova_fslock_job *next;
+    uint64_t dev, ino;
+    int32_t fd;
+    bool just_try, acquired;
+    uint8_t failure;
 };
 
-static void kova_fslock_try_native(void *data) {
-    struct kova_fslock_try *p = data;
-    // A retry may have waited for disk capacity since its timer ended. Check
-    // before attempting the lock, never after it has been acquired.
-    p->stopped = kova_stop_reason(p->retry_stop);
-    if (p->stopped == 0) p->result = flock(p->fd, LOCK_EX | LOCK_NB);
+static bool kova_fslock_busy(uint64_t dev, uint64_t ino) {
+    if (kova_fslock_find(NULL, dev, ino) != kova_fslocks.held_count) return true;
+    for (struct kova_fslock_job *p = kova_fslocks.pending; p != NULL; p = p->next)
+        if (p->dev == dev && p->ino == ino) return true;
+    return false;
 }
-#endif
 
-// `os::file_lock` on the real OS.
-static uint8_t kova_fslock_real(const struct kova_stop *stop, kova_string path, uint32_t mode, int32_t *out, const char *at) {
-    const int32_t fd = kova_fslock_open(path, mode, at);
-    if (fd < 0) return (uint8_t)-fd;
-    struct stat st;
-    if (kova_disk_fstat(fd, &st) != 0) {
-        const int e = errno;
-        kova_disk_close(fd);
-        return kova_os_failure(e);
-    }
-    kova_fslock_check_held(NULL, stop, (uint64_t)st.st_dev, (uint64_t)st.st_ino, path, at);
-    uint64_t ns = KOVA_FSLOCK_FIRST_NS;
-#ifdef KOVA_INTERNAL_IO_EPOLL
-    const struct kova_stop *retry_stop = NULL; // An expired io still gets the first try.
-#endif
+static void kova_fslock_unreserve(struct kova_fslock_job *job) {
+    struct kova_fslock_job **p = &kova_fslocks.pending;
+    while (*p != job) p = &(*p)->next;
+    *p = job->next;
+}
+
+// Only a library's inline retry loop can borrow the caller's stop. A
+// detached helper has no such borrow, even when a signal interrupts it.
+static void kova_fslock_acquire(struct kova_fslock_job *job, const struct kova_stop *stop) {
+    const int op = LOCK_EX | (job->just_try ? LOCK_NB : 0);
     for (;;) {
-        int r;
-#ifdef KOVA_INTERNAL_IO_EPOLL
-        if (kova_io_native_active()) {
-            // LOCK_NB can still block on a remote filesystem.
-            struct kova_fslock_try p = {.fd = fd, .retry_stop = retry_stop};
-            kova_io_borrow_call(kova_fslock_try_native, &p, at);
-            if (p.stopped != 0) {
-                kova_disk_close(fd);
-                return (uint8_t)p.stopped;
-            }
-            r = p.result;
-        } else
-#endif
-            r = flock(fd, LOCK_EX | LOCK_NB);
-        if (r == 0) break;
-        const int e = errno;
-        if (e == EINTR) continue;
-        uint8_t failure = e == EWOULDBLOCK ? (uint8_t)kova_stop_reason(stop) : kova_os_failure(e);
-        if (failure == 0) failure = kova_os_sleep(NULL, (void *)stop, ns, at);
-        if (failure != 0) {
-            kova_disk_close(fd);
-            return failure;
+        job->failure = (uint8_t)kova_stop_reason(stop);
+        if (job->failure != 0) return;
+        if (flock(job->fd, op) == 0) {
+            job->acquired = true;
+            return;
         }
-#ifdef KOVA_INTERNAL_IO_EPOLL
-        retry_stop = stop;
-#endif
-        ns = ns * 2 < KOVA_FSLOCK_LAST_NS ? ns * 2 : KOVA_FSLOCK_LAST_NS;
+        if (errno == EINTR) continue;
+        job->failure = errno == EWOULDBLOCK ? KOVA_TIMED_OUT : kova_os_failure(errno);
+        return;
     }
-    pthread_mutex_lock(&kova_fslocks.lock);
-    kova_fslock_add(NULL, (uint64_t)st.st_dev, (uint64_t)st.st_ino, fd, path, at);
-    pthread_mutex_unlock(&kova_fslocks.lock);
+}
+
+static void kova_fslock_run(void *data) {
+    kova_fslock_acquire(data, NULL);
+}
+
+static void kova_fslock_unlock(int fd) {
+    while (kova_disk_flock(fd, LOCK_UN) != 0 && errno == EINTR) {
+    }
+}
+
+static void kova_fslock_discard(void *data) {
+    struct kova_fslock_job *job = data;
+    if (job->acquired) kova_fslock_unlock(job->fd);
+    kova_disk_close(job->fd);
+    kova_word_lock_take(&kova_fslocks.lock);
+    kova_fslock_unreserve(job);
+    kova_notify_subscribed(kova_fslocks.real_waiters, NULL);
+    kova_word_lock_drop(&kova_fslocks.lock);
+    free(job);
+}
+
+// `os::file_lock` on the real OS. An already expired deadline requests
+// one nonblocking try, including the open that identifies the file.
+static uint8_t kova_fslock_real(const struct kova_stop *stop, kova_string path, uint32_t mode, int32_t *out, const char *at) {
+    const bool just_try = kova_stop_reason(stop) == KOVA_TIMED_OUT;
+    const struct kova_open_result opened = kova_open_file(just_try ? NULL : stop, path, KOVA_OPEN_LOCK, mode, at);
+    const int32_t fd = opened.fd;
+    const uint64_t dev = opened.dev, ino = opened.ino;
+    if (fd < 0) return (uint8_t)-fd;
+    kova_fslock_check_held(NULL, stop, dev, ino, path, at);
+    kova_word_lock_take(&kova_fslocks.lock);
+    while (kova_fslock_busy(dev, ino)) {
+        const int stopped = kova_stop_reason(stop);
+        if (stopped != 0) {
+            kova_word_lock_drop(&kova_fslocks.lock);
+            kova_disk_close(fd);
+            return (uint8_t)stopped;
+        }
+        kova_park_subscribed(&kova_fslocks.lock, &kova_fslocks.real_waiters, NULL, stop, at);
+    }
+    struct kova_fslock_job *job = kova_alloc(sizeof *job, at);
+    *job = (struct kova_fslock_job){.work = {.run = kova_fslock_run, .discard = kova_fslock_discard},
+                                    .next = kova_fslocks.pending, .dev = dev, .ino = ino, .fd = fd, .just_try = just_try};
+    kova_fslocks.pending = job;
+    kova_word_lock_drop(&kova_fslocks.lock);
+#ifdef KOVA_LIBRARY
+    // An export must join all its threads before returning to C (dlclose).
+    // An abandoned flock would turn its timeout back into an unbounded wait.
+    job->just_try = stop != NULL;
+    for (;;) {
+        kova_fslock_acquire(job, just_try ? NULL : stop);
+        if (job->failure != KOVA_TIMED_OUT || just_try) break;
+        job->failure = kova_os_sleep(NULL, (void *)stop, 1000000, at);
+        if (job->failure != 0) break;
+    }
+#else
+    const uint8_t stopped = kova_disk_until(&job->work, just_try ? NULL : stop, at);
+    if (stopped != 0) return stopped;
+#endif
+    if (job->failure != 0) {
+        const uint8_t failure = job->failure;
+        kova_fslock_discard(job);
+        return failure;
+    }
+    kova_word_lock_take(&kova_fslocks.lock);
+    kova_fslock_unreserve(job);
+    kova_fslock_add(NULL, dev, ino, fd, path, at);
+    kova_word_lock_drop(&kova_fslocks.lock);
+    free(job);
     *out = fd;
     return 0;
 }
@@ -204,22 +229,22 @@ static uint8_t kova_fslock_real(const struct kova_stop *stop, kova_string path, 
 // for `stop` to stop: `why` and `fix` phrase a deadlock.
 static void kova_fslock_wait(struct kova_world *w, const struct kova_stop *stop, const char *why, const char *fix, const char *at) {
     struct kova_turn *me = kova_sim_me(w);
-    pthread_mutex_lock(&kova_fslocks.lock);
+    kova_word_lock_take(&kova_fslocks.lock);
     if (kova_fslocks.waiting_count == kova_fslocks.waiting_capacity) {
         kova_fslocks.waiting_capacity = kova_fslocks.waiting_capacity == 0 ? 4 : kova_fslocks.waiting_capacity * 2;
         kova_fslocks.waiting = kova_resize(kova_fslocks.waiting, kova_fslocks.waiting_capacity, sizeof *kova_fslocks.waiting, at);
     }
     kova_fslocks.waiting[kova_fslocks.waiting_count++] = (struct kova_fslock_waiter){w, me};
-    pthread_mutex_unlock(&kova_fslocks.lock);
+    kova_word_lock_drop(&kova_fslocks.lock);
     kova_sim_wait(w, stop, why, fix, at);
     // A stop may have ended the wait, which no let-go has taken out.
-    pthread_mutex_lock(&kova_fslocks.lock);
+    kova_word_lock_take(&kova_fslocks.lock);
     for (size_t i = 0; i < kova_fslocks.waiting_count; i++) {
         if (kova_fslocks.waiting[i].turn != me) continue;
         kova_fslocks.waiting[i] = kova_fslocks.waiting[--kova_fslocks.waiting_count];
         break;
     }
-    pthread_mutex_unlock(&kova_fslocks.lock);
+    kova_word_lock_drop(&kova_fslocks.lock);
 }
 
 // `os::file_lock` on a simulated world: its file opened as one to append to is, made where
@@ -241,15 +266,15 @@ static uint8_t kova_fslock_sim(void *world, const struct kova_stop *stop, kova_s
     snprintf(why, sizeof why, "waits for the fs::Lock on \"%.*s\", which another task holds", (int)(path.len < 400 ? path.len : 400), (const char *)path.ptr);
     const char *fix = "open locks in one order in every task, and wait for no other task while one is held";
     for (;;) {
-        pthread_mutex_lock(&kova_fslocks.lock);
+        kova_word_lock_take(&kova_fslocks.lock);
         const bool free_now = kova_fslock_find(world, 0, node) == kova_fslocks.held_count;
         if (free_now) {
             kova_fslock_add(world, 0, node, fd, path, at);
-            pthread_mutex_unlock(&kova_fslocks.lock);
+            kova_word_lock_drop(&kova_fslocks.lock);
             *out = fd;
             return 0;
         }
-        pthread_mutex_unlock(&kova_fslocks.lock);
+        kova_word_lock_drop(&kova_fslocks.lock);
         int stopped = kova_stop_reason(stop);
         if (stopped != 0) {
             kova_os_close(world, fd, at);
@@ -309,7 +334,7 @@ static void kova_fslock_wake(const void *world) {
 // for its end that returns finds them free. Its task, which may run on until its `io`'s
 // stop unwinds it, finds none of them left at its unlock, and only closes the file.
 static void kova_fslock_proc_ends(const void *world, const void *proc) {
-    pthread_mutex_lock(&kova_fslocks.lock);
+    kova_word_lock_take(&kova_fslocks.lock);
     bool let_go = false;
     for (size_t i = 0; i < kova_fslocks.held_count;) {
         if (kova_fslocks.held[i].world != world || kova_fslocks.held[i].proc != proc) {
@@ -320,7 +345,7 @@ static void kova_fslock_proc_ends(const void *world, const void *proc) {
         let_go = true;
     }
     if (let_go) kova_fslock_wake(world);
-    pthread_mutex_unlock(&kova_fslocks.lock);
+    kova_word_lock_drop(&kova_fslocks.lock);
 }
 
 // `os::file_unlock(world, fd)`: the lock let go, and every task of its world that waits for one
@@ -329,17 +354,15 @@ static void kova_fslock_proc_ends(const void *world, const void *proc) {
 // that fails otherwise than by a signal leaves it to the close, as a drop can't report one.
 KOVA_RT void kova_os_file_unlock(void *world, int32_t fd, const char *at) {
     if (world != NULL) kova_sim_mine(world, at);
-    pthread_mutex_lock(&kova_fslocks.lock);
+    else kova_fslock_unlock(fd);
+    kova_word_lock_take(&kova_fslocks.lock);
     for (size_t i = 0; i < kova_fslocks.held_count; i++) {
         if (kova_fslocks.held[i].world != world || kova_fslocks.held[i].fd != fd) continue;
         kova_fslock_let_go(i);
         break;
     }
-    kova_fslock_wake(world);
-    pthread_mutex_unlock(&kova_fslocks.lock);
-    if (world == NULL) {
-        while (kova_disk_flock(fd, LOCK_UN) != 0 && errno == EINTR) {
-        }
-    }
+    if (world == NULL) kova_notify_subscribed(kova_fslocks.real_waiters, NULL);
+    else kova_fslock_wake(world);
+    kova_word_lock_drop(&kova_fslocks.lock);
     kova_os_close(world, fd, at);
 }

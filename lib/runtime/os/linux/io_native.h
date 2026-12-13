@@ -22,6 +22,7 @@ struct kova_io_job {
     int error;
     bool detached, claimed, done;
     struct kova_waiter *waiter;
+    struct kova_io_job *next_release;
 };
 
 KOVA_STATE struct {
@@ -31,6 +32,7 @@ KOVA_STATE struct {
     struct kova_io_job *jobs[KOVA_NATIVE_QUEUE];
     size_t count, threads, running;
     struct kova_io_submitters submitters;
+    struct kova_io_job *last_release;
 } kova_native;
 
 static void kova_io_submit_space(void) {
@@ -54,6 +56,12 @@ static void kova_io_withdraw(struct kova_io_job *job) {
         return;
     }
     // A helper already discarded the stopped job.
+}
+
+static void kova_io_complete(struct kova_io_job *job, int error) {
+    job->error = error;
+    job->done = true;
+    if (job->waiter != NULL) kova_notify(job->waiter);
 }
 
 static void *kova_io_native_worker(void *unused) {
@@ -91,11 +99,7 @@ static void *kova_io_native_worker(void *unused) {
 
         kova_word_lock_take(&kova_native.lock);
         kova_native.running--;
-        if (job != NULL) {
-            job->error = saved;
-            job->done = true;
-            if (job->waiter != NULL) kova_notify(job->waiter);
-        }
+        if (job != NULL) kova_io_complete(job, saved);
     }
     // Coordinate retirement with submission: either this helper sees the
     // job or the next submitter sees the free slot and can replace it.
@@ -140,13 +144,39 @@ static uint8_t kova_io_submit(struct kova_io_job *job, const char *at) {
     return 0;
 }
 
+// A stopped walk still has to close its parents. Never queue that close
+// behind the stalled child that took the last helper, or an unlock behind
+// blocked lock waits. One extra thread drains only these releases. Each
+// caller waits for completion as usual, keeping its queue entry alive.
+static void kova_io_release(void *data) {
+    struct kova_io_job *job = data;
+    do {
+        errno = job->error;
+        job->run(job->data);
+        const int saved = errno;
+        kova_word_lock_take(&kova_native.lock);
+        kova_io_complete(job, saved);
+        job = job->next_release;
+        if (job == NULL) kova_native.last_release = NULL;
+        kova_word_lock_drop(&kova_native.lock);
+    } while (job != NULL);
+}
+
 // The mutex publishes both directions, including accesses to caller memory
 // (also under TSan). A stop can prevent dispatch, not undo a claimed syscall
 // or release its borrow. A claimed job waits for completion, not for stop.
 static uint8_t kova_io_borrow_until(void (*run)(void *), void *data, const struct kova_stop *stop, const char *at) {
     struct kova_io_job job = {.run = run, .data = data, .stop = stop, .error = errno};
     kova_word_lock_take(&kova_native.lock);
-    uint8_t stopped = kova_io_submit(&job, at);
+    uint8_t stopped = 0;
+    if ((kova_native.running + kova_native.count >= kova_native_threads ||
+         kova_native.count == KOVA_NATIVE_QUEUE || kova_native.submitters.first != NULL) &&
+        kova_disk_is_release(run, data)) {
+        job.claimed = true;
+        if (kova_native.last_release == NULL) kova_thread_go(kova_io_release, &job, at);
+        else kova_native.last_release->next_release = &job;
+        kova_native.last_release = &job;
+    } else stopped = kova_io_submit(&job, at);
     if (stopped == 0) {
         while (!job.done) {
             if (!job.claimed && (stopped = (uint8_t)kova_stop_reason(stop)) != 0) {

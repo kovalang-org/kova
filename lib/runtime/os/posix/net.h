@@ -231,7 +231,7 @@ static uint8_t kova_lookup_failure(int err, int native_errno) {
 static uint8_t kova_lookup_finish(struct kova_lookup *l, struct kova_word_lock *lock, int stopped, struct addrinfo **found) {
     if (stopped != 0) {
 #ifdef KOVA_CHECKED_HEAP
-        if (l->refs > 1) kova_heap_keep_lookup(l);
+        if (l->refs > 1) kova_heap_job_block(l, true);
 #endif
         kova_lookup_release(l, lock);
         return (uint8_t)stopped;

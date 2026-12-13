@@ -79,14 +79,20 @@ KOVA_RT void kova_native_os_env_into(kova_string *out, const kova_string *name, 
     *out = kova_clone_string(v, at);
 }
 
-// `path` as C takes it, its bytes and a NUL, which the caller frees; NULL where it holds a
-// NUL, which names no file C can reach: another failure.
-KOVA_FN char *kova_c_path(kova_string path, const char *at) {
+// One allocation owns the job and its NUL-terminated path, even when a
+// stopped caller leaves the job on a helper indefinitely.
+static void *kova_disk_path(size_t size, kova_string path, const char *at) {
     if (path.len > 0 && memchr(path.ptr, 0, path.len) != NULL) return NULL;
-    char *p = kova_alloc(path.len + 1, at);
-    if (path.len > 0) memcpy(p, path.ptr, path.len);
-    p[path.len] = 0;
-    return p;
+    void *job = kova_alloc(size + path.len + 1, at);
+    char *name = (char *)job + size;
+    if (path.len > 0) memcpy(name, path.ptr, path.len);
+    name[path.len] = 0;
+    return job;
+}
+
+// A caller with no job to keep needs only the path.
+KOVA_FN char *kova_c_path(kova_string path, const char *at) {
+    return kova_disk_path(0, path, at);
 }
 
 // `fd` moved past the standard streams' numbers, as `kova_native_os_open` does, since a drop leaves
@@ -105,7 +111,7 @@ KOVA_FN int kova_fd_above_stdio(int fd) {
     return kova_fd_move_above_stdio(fd, false);
 }
 
-// `os::open(path, how, mode, mut regular)`: the file at `path` opened to read (`how` 0), or to
+// `os::open(stop, path, how, mode, mut regular)`: the file at `path` opened to read (`how` 0), or to
 // write, created if missing with the permission bits `mode` less the umask, and emptied (1),
 // appended to (2), or refused when it exists (3); or for random access (4, 5).
 // Its file descriptor, or the failure,
@@ -116,12 +122,18 @@ KOVA_FN int kova_fd_above_stdio(int fd) {
 // `fstat` that finds a directory, so its reads need no wait (`os::read`); false for any other
 // open. A kernel's regular file that makes its bytes as it is read shows none, and a read of
 // one may wait (Linux's `/proc/kmsg`, a tracing `trace_pipe`): it waits through the stop.
+#define KOVA_OPEN_LOCK 6
+struct kova_open_result {
+    int32_t fd;
+    bool regular;
+    uint64_t dev, ino; // For a lock: identify aliases by the opened inode.
+};
+
 struct kova_open_job {
-    const char *path;
+    struct kova_disk_owned work;
     uint8_t how;
     mode_t mode;
-    int32_t result;
-    bool regular;
+    struct kova_open_result result;
 };
 
 static void kova_open_run(void *data) {
@@ -130,48 +142,66 @@ static void kova_open_run(void *data) {
     const int write_how = how == 1 ? O_TRUNC : how == 2 ? O_APPEND : O_EXCL;
     const bool random = how == KOVA_OPEN_RANDOM_FAIL || how == KOVA_OPEN_RANDOM_CREATE;
     // Check the opened inode, not the path. Don't block opening a FIFO or acquire a terminal.
-    const int mode = random ? O_RDWR | O_NONBLOCK | O_NOCTTY | (how == KOVA_OPEN_RANDOM_CREATE ? O_CREAT : 0)
+    const int mode = how == KOVA_OPEN_LOCK ? O_RDWR | O_CREAT :
+                     random ? O_RDWR | O_NONBLOCK | O_NOCTTY | (how == KOVA_OPEN_RANDOM_CREATE ? O_CREAT : 0)
                             : how == 0 ? O_RDONLY : O_WRONLY | O_CREAT | write_how;
     const int flags = O_CLOEXEC | mode;
     int fd;
-    do fd = KOVA_SYS_OPEN(job->path, flags, job->mode);
+    do fd = KOVA_SYS_OPEN((const char *)(job + 1), flags, job->mode);
     while (fd < 0 && errno == EINTR);
+    // Do not leave a file in a closed standard stream while fstat stalls:
+    // its caller can already have returned and be using that stream.
+    fd = kova_fd_move_above_stdio(fd, true);
     if (fd < 0) {
-        job->result = -(int32_t)kova_os_failure(errno);
+        job->result.fd = -(int32_t)kova_os_failure(errno);
         return;
     }
     struct stat st;
-    if (random) {
+    if (random || how == KOVA_OPEN_LOCK) {
         int r;
         do r = kova_disk_fstat(fd, &st);
         while (r < 0 && errno == EINTR);
-        if (r < 0 || !S_ISREG(st.st_mode)) {
+        if (r < 0 || (random && !S_ISREG(st.st_mode))) {
             const uint8_t failure = r < 0 ? kova_os_failure(errno) : S_ISDIR(st.st_mode) ? 8 : 4;
             kova_disk_close(fd);
-            job->result = -(int32_t)failure;
+            job->result.fd = -(int32_t)failure;
             return;
         }
+        job->result.dev = (uint64_t)st.st_dev;
+        job->result.ino = (uint64_t)st.st_ino;
     } else if (how == 0 && kova_disk_fstat(fd, &st) == 0) {
         if (S_ISDIR(st.st_mode)) {
             kova_disk_close(fd);
-            job->result = -8;
+            job->result.fd = -8;
             return;
         }
-        job->regular = S_ISREG(st.st_mode) && st.st_size > 0;
+        job->result.regular = S_ISREG(st.st_mode) && st.st_size > 0;
     }
-    fd = kova_fd_move_above_stdio(fd, true);
-    job->result = fd < 0 ? -(int32_t)kova_os_failure(errno) : fd;
+    job->result.fd = fd;
 }
 
-KOVA_RT int32_t kova_native_os_open(const kova_string *path, uint8_t how, uint32_t mode, bool *regular, const char *at) {
-    *regular = false;
-    char *p = kova_c_path(*path, at);
-    if (p == NULL) return -4;
-    struct kova_open_job job = {.path = p, .how = how, .mode = (mode_t)mode};
-    (void)kova_disk_job(kova_open_run, &job, NULL, at);
-    free(p);
-    *regular = job.result >= 0 && job.regular;
-    return job.result;
+static void kova_open_discard(void *data) {
+    struct kova_open_job *job = data;
+    if (job->result.fd >= 0) kova_disk_close(job->result.fd);
+    free(job);
+}
+
+static struct kova_open_result kova_open_file(const struct kova_stop *stop, kova_string path, uint8_t how, uint32_t mode, const char *at) {
+    struct kova_open_job *job = kova_disk_path(sizeof *job, path, at);
+    if (job == NULL) return (struct kova_open_result){.fd = -4};
+    *job = (struct kova_open_job){.work = {.run = kova_open_run, .discard = kova_open_discard},
+                                 .how = how, .mode = (mode_t)mode, .result.fd = -1};
+    const uint8_t stopped = kova_disk_until(&job->work, stop, at);
+    if (stopped != 0) return (struct kova_open_result){.fd = -(int32_t)stopped};
+    const struct kova_open_result result = job->result;
+    free(job);
+    return result;
+}
+
+KOVA_RT int32_t kova_native_os_open(void *stop, const kova_string *path, uint8_t how, uint32_t mode, bool *regular, const char *at) {
+    const struct kova_open_result result = kova_open_file(stop, *path, how, mode, at);
+    *regular = result.fd >= 0 && result.regular;
+    return result.fd;
 }
 
 // `os::cwd(mut text)`: the working directory into `*out`, an owned string, and 0, or the
@@ -271,6 +301,11 @@ static int kova_dir_name_order(const void *a, const void *b) {
     return kova_cmp_string(((const struct kova_dir_name *)a)->name, ((const struct kova_dir_name *)b)->name);
 }
 
+static void kova_dir_names_free(struct kova_dir_name *items, size_t n) {
+    for (size_t i = 0; i < n; i++) kova_drop_string(&items[i].name);
+    free(items);
+}
+
 // The names in the directory `d`, but `.` and `..`, each an owned string, into `*names`, and
 // their count into `*count`; 0, or the `errno` of a failed read, with nothing kept. Each kind
 // is the entry's own, a link's too: the OS's `d_type`, or `lstat`'s where it gives none. A
@@ -305,8 +340,7 @@ static int kova_dir_names(DIR *d, struct kova_dir_name **names, size_t *count, b
         items[n++] = (struct kova_dir_name){kova_clone_string(KOVA_STRING(s, strlen(s)), at), kind};
     }
     if (e != 0) {
-        for (size_t i = 0; i < n; i++) kova_drop_string(&items[i].name);
-        free(items);
+        kova_dir_names_free(items, n);
         return e;
     }
     *names = items;
@@ -386,45 +420,87 @@ struct kova_walk_dir {
 };
 
 struct kova_walk_job {
-    struct kova_walk_dir *level;
-    const char *name, *at;
+    struct kova_disk_owned work;
+    int parent;
+    bool close_parent;
+    DIR *dir;
+    struct kova_dir_name *names;
+    size_t count;
     uint8_t failure;
 };
 
-static void kova_walk_dir_run(void *data) {
+static void kova_walk_dir_discard(void *data) {
     struct kova_walk_job *job = data;
-    struct kova_walk_dir *level = job->level;
-    DIR *parent = level->parent == NULL ? NULL : level->parent->dir;
-    const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (parent == NULL ? 0 : O_NOFOLLOW);
-    int fd;
-    do fd = kova_disk_openat(parent == NULL ? AT_FDCWD : dirfd(parent), job->name, flags, 0);
-    while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-        job->failure = kova_os_failure(errno);
-        return;
-    }
-    DIR *d = kova_disk_fdopendir(fd);
-    if (d == NULL) {
-        const int e = errno;
-        kova_disk_close(fd);
-        job->failure = kova_os_failure(e);
-        return;
-    }
-    const int e = kova_dir_names(d, &level->names, &level->count, true, job->at);
-    if (e != 0) {
-        kova_disk_closedir(d);
-        job->failure = kova_os_failure(e);
-        return;
-    }
-    level->dir = d;
+    if (job->close_parent) kova_disk_close(job->parent);
+    if (job->dir != NULL) kova_disk_closedir(job->dir);
+    kova_dir_names_free(job->names, job->count);
+    free(job);
 }
 
-KOVA_FN uint8_t kova_walk_real_dir(struct kova_walk_dir *level, const char *name, const char *at) {
-    struct kova_walk_job job = {.level = level, .name = name, .at = at};
-    (void)kova_disk_job(kova_walk_dir_run, &job, NULL, at);
-    if (job.failure != 0) return job.failure;
-    if (level->count > 1) qsort(level->names, level->count, sizeof *level->names, kova_dir_name_order);
-    return 0;
+static void kova_walk_dir_run(void *data) {
+    struct kova_walk_job *job = data;
+    const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (job->parent == AT_FDCWD ? 0 : O_NOFOLLOW);
+    int fd;
+    do fd = kova_disk_openat(job->parent, (const char *)(job + 1), flags, 0);
+    while (fd < 0 && errno == EINTR);
+    fd = kova_fd_move_above_stdio(fd, true);
+    if (fd < 0) job->failure = kova_os_failure(errno);
+    if (job->close_parent) {
+        kova_disk_close(job->parent);
+        job->close_parent = false;
+    }
+    if (fd < 0) return;
+    job->dir = kova_disk_fdopendir(fd);
+    if (job->dir == NULL) {
+        job->failure = kova_os_failure(errno);
+        kova_disk_close(fd);
+        return;
+    }
+#ifdef KOVA_CHECKED_HEAP
+    const char *site = kova_heap_snapshot_site;
+#else
+    const char *site = "a directory snapshot";
+#endif
+    const int e = kova_dir_names(job->dir, &job->names, &job->count, true, site);
+    if (e != 0) {
+        kova_disk_closedir(job->dir);
+        job->dir = NULL;
+        job->failure = kova_os_failure(e);
+    } else if (job->count > 1) qsort(job->names, job->count, sizeof *job->names, kova_dir_name_order);
+}
+
+KOVA_FN uint8_t kova_walk_real_dir(struct kova_walk_dir *level, kova_string name, const struct kova_stop *stop, const char *at) {
+    struct kova_walk_job *job = kova_disk_path(sizeof *job, name, at);
+    if (job == NULL) return 4;
+    *job = (struct kova_walk_job){.work = {.run = kova_walk_dir_run, .discard = kova_walk_dir_discard}, .parent = AT_FDCWD};
+    if (level->parent != NULL) {
+        // A stop drops the entire walk. Neither the parent's DIR nor the
+        // child's name in its listing can be borrowed across that drop.
+        job->parent = dirfd(level->parent->dir);
+        if (stop != NULL) {
+            job->parent = fcntl(job->parent, F_DUPFD_CLOEXEC, 3);
+            if (job->parent < 0) {
+                const uint8_t failure = kova_os_failure(errno);
+                free(job);
+                return failure;
+            }
+            job->close_parent = true;
+        }
+    }
+    const uint8_t stopped = kova_disk_until(&job->work, stop, at);
+    if (stopped != 0) return stopped;
+    const uint8_t failure = job->failure;
+    level->dir = job->dir;
+    level->names = job->names;
+    level->count = job->count;
+#ifdef KOVA_CHECKED_HEAP
+    if (kova_heap_on) {
+        kova_heap_job_block(level->names, false);
+        for (size_t i = 0; i < level->count; i++) kova_heap_job_block((void *)level->names[i].name.ptr, false);
+    }
+#endif
+    free(job);
+    return failure;
 }
 
 // What `mkdir` finding something at `p` (`EEXIST`) means, through links: 0 where it is a

@@ -49,6 +49,8 @@ pub struct FileWriter implements std::Cleanup, std::Writer {
 }
 
 // Opens the file at `p` to read. A directory fails here, with `IsDir`.
+// A stop ends the wait, not a system call already started. A FIFO may still meet
+// a writer later. A library waits for the call to finish before returning to C.
 pub fn FileReader.open(p: String, io: std::Io) FileReader!std::IoError {
     try stopped(io)
     var regular = false
@@ -116,6 +118,9 @@ fn (from: mut FileReader)->cleanup() {
 // Opens the file at `p` to write, doing with a file already there what `if_exists` says.
 // The directory it is in must be there. A missing file is made with the OS's default
 // permissions, `0o666` less the umask; `open_mode` makes it with others.
+// `Cancelled` or `TimedOut` ends the wait, not a system call already started.
+// The OS may still create the file or, with `IfExists.Truncate`, empty it after
+// this call returns. A library waits for the system call before returning to C.
 pub fn FileWriter.open(p: String, if_exists: IfExists, io: std::Io) FileWriter!std::IoError {
     return try open_writer(p, if_exists, 0o666, io)
 }
@@ -127,6 +132,8 @@ pub fn FileWriter.open(p: String, if_exists: IfExists, io: std::Io) FileWriter!s
 // `open` leaves the bits to the user's umask; `open_mode` caps them, as `0o644` for a file
 // no one else may write whatever the umask. A secret's file is `Draft.open_private`, `0o600`
 // whatever was there: `open_mode` with `0o600` leaves a file already there at its mode.
+// As with `open`, the OS may still create the file or, with `IfExists.Truncate`,
+// empty it after this call returns `Cancelled` or `TimedOut`.
 pub fn FileWriter.open_mode(
     p: String,
     if_exists: IfExists,
@@ -199,6 +206,9 @@ pub struct RandomAccessFile implements std::Cleanup {
 
 // Opens a regular file without emptying it. A directory gives `IsDir`; other kinds give
 // `Other`. The directory containing the file must be there.
+// With `IfMissing.Create`, the OS may still create the file after this call
+// returns `Cancelled` or `TimedOut`. A stop ends the wait, not a system call
+// already started. A library waits for the system call before returning to C.
 pub fn RandomAccessFile.open(
     p: String,
     if_missing: IfMissing,
@@ -210,6 +220,8 @@ pub fn RandomAccessFile.open(
 // As `open`, but a file `IfMissing.Create` makes gets `mode`, less the umask, as
 // `FileWriter.open_mode` makes one. A file already there keeps its mode. A mode past
 // `0o777` panics, as `chmod`'s does.
+// As with `open`, `IfMissing.Create` may still create the file after this call
+// returns `Cancelled` or `TimedOut`.
 pub fn RandomAccessFile.open_mode(
     p: String,
     if_missing: IfMissing,
@@ -763,6 +775,12 @@ pub struct Lock implements std::Cleanup {
 // less the umask, or those `open_mode` is given, and waits
 // for its exclusive lock, which no other `Lock` holds, in this process or another. The file
 // stays: a removed one would let a program lock a new file while another holds the old.
+// Tasks in this process wait for each other before asking the OS. On the real disk a
+// helper can block in `flock` while the caller waits on its stop. If the caller stops,
+// the helper releases the lock as soon as it gets it. In a library a stoppable wait
+// retries after sleeps of at most 1 ms instead: no helper can outlive the call
+// from C. This bounds the sleep, not a stalled file system call. On NFS and CIFS,
+// locking between processes depends on the server.
 // The wait is `io`'s: `io.within(30s)` gives up with `TimedOut`, and `io.within(0s)` tries
 // the lock once, so a time limit passed already still tries; a stop ends the wait with
 // `Cancelled`, and one cancelled already does nothing. A task that holds a lock on the same

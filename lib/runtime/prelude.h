@@ -103,6 +103,7 @@
 #include "os/linux/io_epoll.h"
 #include "os/linux/io_native.h"
 #endif
+#include "os/posix/disk.h"
 #include "os/posix/signal.h"
 #include "core/chan.h"
 #include "core/mutex.h"

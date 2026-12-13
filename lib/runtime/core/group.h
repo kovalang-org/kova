@@ -466,8 +466,8 @@ __attribute__((unused)) static void kova_thread_go(void (*run)(void *), void *jo
 // `main`'s return: every task ends within its `taskgroup` block, and once its group counts
 // it ended (`kova_task_finish`) its thread touches only its own and, under their locks,
 // `kova_threads` and the CPU scheduler. The threads left are parked (idle ones, the one
-// signals arrive on), or look up a name whose lookup was abandoned (`kova_lookup_main`),
-// which touches only its record, under its lock. A report that ends the program (as under
+// signals arrive on), or finish a lookup or disk job whose caller left,
+// which touches only its own storage and runtime state under its locks. A report that ends the program (as under
 // `halt_on_error=1`) does so by `exit`, not Apple's default `abort()`, as AddressSanitizer's
 // (`native_asan.h`, which says why it is visible). A library defines none: they are its host's,
 // and its only global symbols are its exports.

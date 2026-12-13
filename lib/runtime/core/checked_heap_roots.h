@@ -4,7 +4,7 @@
 // The fs lock registry retains capacity for reuse. Drop empty tables before
 // counting live allocations, without hiding a lock or waiter left behind.
 static void kova_heap_release_idle_storage(void) {
-    pthread_mutex_lock(&kova_fslocks.lock);
+    kova_word_lock_take(&kova_fslocks.lock);
     if (kova_fslocks.held_count == 0) {
         free(kova_fslocks.held);
         kova_fslocks.held = NULL;
@@ -15,7 +15,7 @@ static void kova_heap_release_idle_storage(void) {
         kova_fslocks.waiting = NULL;
         kova_fslocks.waiting_capacity = 0;
     }
-    pthread_mutex_unlock(&kova_fslocks.lock);
+    kova_word_lock_drop(&kova_fslocks.lock);
 }
 
 // The line the program is at: the innermost frame's in a development build.

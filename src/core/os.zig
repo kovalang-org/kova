@@ -94,7 +94,7 @@ pub fn binding(tag: G.Runtime) ?Binding {
         .net_write => entry("kova_native_os_net_write_ref", &.{ .ptr, .ptr, .ptr, .ptr }, G.status),
         .net_write_counted => entry("kova_native_os_net_write_counted_ref", &.{ .ptr, .ptr, .ptr, .ptr, .ptr }, G.status),
         .net_write_unanswered => entry("kova_native_os_net_write_unanswered_ref", &.{ .ptr, .ptr, .ptr, .ptr, .ptr }, G.status),
-        .open => entry("kova_native_os_open", &.{ .ptr, G.status, u32_lane, .ptr }, V.signed32),
+        .open => entry("kova_native_os_open", &.{ .ptr, .ptr, G.status, u32_lane, .ptr }, V.signed32),
         .process_executable => writtenTest(entry("kova_os_process_executable", &.{ .ptr, .ptr }, G.status)),
         .process_find => entry("kova_native_os_process_find_ref", &.{ .ptr, .ptr, .ptr, .ptr, .ptr }, G.status),
         .process_output => entry("kova_os_process_output", &.{ .ptr, .ptr, .ptr, .ptr, .ptr, .ptr, .ptr }, G.status),
