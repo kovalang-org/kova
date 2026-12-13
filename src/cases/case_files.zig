@@ -396,6 +396,9 @@ pub fn caseEnv(arena: Allocator, io: Io, env: *const std.process.Environ.Map, ca
         .failed => |why| return .{ .failed = why },
     };
     try case_env.put("KOVA_TEST_FRESH", "1");
+    // Wall-time progress notices would make stderr depend on machine load. A case
+    // testing the notices sets its own interval in tests.txt.
+    try case_env.put("KOVA_INTERNAL_TEST_NOTICE_SECONDS", "0");
     const rewrite = try std.fmt.allocPrint(arena, "url.file://{s}/.insteadOf", .{into});
     try case_env.put("GIT_CONFIG_COUNT", "2");
     try case_env.put("GIT_CONFIG_KEY_0", rewrite);

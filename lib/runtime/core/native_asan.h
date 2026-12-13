@@ -76,17 +76,52 @@ KOVA_RT void kova_asan_lifetime(void *slot, size_t size, bool live) {
     if (live) __asan_unpoison_memory_region(slot, size);
     else __asan_poison_memory_region(slot, size);
 }
-// The sized compiler-rt entry points also check ranges crossing a shadow byte
-// at unaligned addresses, and are shared by scalar, vector and REP accesses.
+
+// Most native accesses fit in one eight-byte granule. A zero shadow byte clears the
+// entire granule. Use compiler-rt's mapping, including on systems that relocate it;
+// before this constructor runs (e.g. a C host's constructor), use the full check. An
+// address outside the program's memory, as a garbage pointer's, can have no readable
+// shadow byte: the read here then faults, and AddressSanitizer reports a SEGV at the
+// shadow's address in this function, its caller the access, where the full check would
+// report the access itself.
+extern void __asan_get_shadow_mapping(size_t *, size_t *);
+static uintptr_t kova_asan_offset;
+
+__attribute__((constructor)) static void kova_asan_mapping(void) {
+    size_t scale, offset;
+    __asan_get_shadow_mapping(&scale, &offset);
+    if (scale == 3) __atomic_store_n(&kova_asan_offset, offset, __ATOMIC_RELAXED);
+}
+
+__attribute__((no_sanitize("address", "undefined")))
+static inline bool kova_asan_clear(const void *p, size_t size) {
+    uintptr_t addr = (uintptr_t)p;
+    if (size > 8 - (addr & 7)) return false;
+    uintptr_t offset = __atomic_load_n(&kova_asan_offset, __ATOMIC_RELAXED);
+    return offset && *(const unsigned char *)(offset + (addr >> 3)) == 0;
+}
+
+// Keep the register saves for calling compiler-rt off the common path. It checks
+// partial granules and all crossing ranges (unaligned, vector and block accesses).
 extern void __asan_loadN(const void *, size_t);
 extern void __asan_storeN(const void *, size_t);
 
+__attribute__((noinline, preserve_all, no_sanitize("address", "undefined")))
+static void kova_asan_read_range(const void *p, size_t size) {
+    __asan_loadN(p, size);
+}
+
+__attribute__((noinline, preserve_all, no_sanitize("address", "undefined")))
+static void kova_asan_write_range(const void *p, size_t size) {
+    __asan_storeN(p, size);
+}
+
 __attribute__((preserve_all, no_sanitize("address", "undefined")))
 KOVA_RT void kova_asan_read(const void *p, size_t size) {
-    if (size) __asan_loadN(p, size);
+    if (size && !kova_asan_clear(p, size)) kova_asan_read_range(p, size);
 }
 
 __attribute__((preserve_all, no_sanitize("address", "undefined")))
 KOVA_RT void kova_asan_write(const void *p, size_t size) {
-    if (size) __asan_storeN(p, size);
+    if (size && !kova_asan_clear(p, size)) kova_asan_write_range(p, size);
 }
