@@ -22,6 +22,27 @@ import results
 ROOT = Path(__file__).resolve().parents[2]
 
 
+# The read of the alias's row is outside the operator's body key.
+ALIAS_READ = '''type Amount = u32
+
+struct Reader {
+    n: Amount,
+}
+
+fn (a: Reader) + (b: Reader) Reader {
+    return Reader{ n: a.n + b.n }
+}
+
+fn main() {
+    let x: Reader = Reader{ n: 2 }
+    let y: Reader = x + x
+    if y.n != 4 {
+        panic("bad")
+    }
+}
+'''
+
+
 def write(root, files):
     for path, text in files.items():
         dest = root / path
@@ -98,18 +119,20 @@ def witness(case, before, after):
         for dump, target in ((before, 'Score * Score'), (after, 'Score * u8')):
             if not any(target in r.name and len(r.parts) > 1 for r in dump.rows.values()):
                 raise RuntimeError(f'missing selected overload {target}')
+    # Against std's closed prefix a library body sees neither a package's
+    # generic method nor its I/O exports: neither changes its key or its code.
+    if case in ('std-context', 'std-export'):
+        shared({'std-context': 'N9:member_in', 'std-export': 'N15:by_instructions'}[case])
+        shared('N4:main')
+        return
     # Require a key change even when the generated code stays identical.
-    rekey = {'std-context': 'N9:member_in', 'std-export': 'N15:by_instructions',
-             'std-operator': 'N4:main', 'inline-operator': 'N4:main', 'operator-leaf': 'N4:main',
+    rekey = {'std-operator': 'N4:main', 'inline-operator': 'N4:main', 'operator-leaf': 'N4:main',
              'operator-derived': 'core key|equal.', 'ctx-header': 'string4:trim'}
     if case in rekey:
         symbol = rekey[case]
         keys = [{k for k, r in d.rows.items() if symbol in r.name} for d in (before, after)]
         if before.image != after.image or not all(keys) or keys[0] & keys[1]:
             raise RuntimeError(f'{case}: expected a new key for {symbol} in the same image form')
-        if case in ('std-context', 'std-export'):
-            shared('N4:main')
-            return
     if case in ('std-reader', 'std-default'):
         shared('N10:read_exact')
     if case == 'std-reach':
@@ -342,6 +365,30 @@ def package_world(p, cache):
     return (m[1], *map(int, m.groups()[1:])) if m else None
 
 
+def stale_control(kova, root, command, before, after, stale, mismatch):
+    """Positive and negative control: with the world root forced to leave out
+    the bytes outside bodies, a declaration edit keeps the world and its hits
+    go stale. The ordinary build must show the stale result, verification must
+    stop on it; without the fault neither happens."""
+    for fault in (False, True):
+        folder = root / ('stale' if fault else 'sound')
+        folder.mkdir()
+        env = dict(os.environ, XDG_CACHE_HOME=str(folder / 'cache'), KOVA_CACHE='1', KOVA_CACHE_VERIFY='0')
+        env.pop('KOVA_INTERNAL_CACHE_STATS', None)
+        if fault:
+            env['KOVA_INTERNAL_STALE_WORLD'] = '1'
+        src = folder / 'main.kova'
+        for text in (before, after):
+            src.write_text(text)
+            p = subprocess.run([kova, command, src.name], cwd=folder, env=env, capture_output=True, text=True, timeout=60)
+        if stale(p) != fault:
+            raise RuntimeError(f'{command} {"forced stale" if fault else "sound"} hit: {p}')
+        p = subprocess.run([kova, command, src.name], cwd=folder, env=dict(env, KOVA_CACHE_VERIFY='1'),
+                           capture_output=True, text=True, timeout=60)
+        if (mismatch in p.stderr) != fault or (fault and p.returncode in (0, 1, 2)):
+            raise RuntimeError(f'{command} verification of a {"forced stale" if fault else "sound"} world: {p}')
+
+
 def cache_probe(kova):
     """Require actual hits before a verify sweep can count as coverage."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -393,6 +440,11 @@ def cache_probe(kova):
             p = subprocess.run([kova, 'check', copy.name], cwd=fresh, env=env, capture_output=True, text=True, timeout=60)
             if p.returncode != int(mode == 'edit') or p.stderr != f'span hits: stat={stat} content={content}\n':
                 raise RuntimeError(f'spans {mode}: {p}')
+        # A type added after the bodies keeps their keys but moves the
+        # signatures they call: a stale summary misses the call to answer.
+        pad = 'struct Pad {\n    x: u32,\n}\n'
+        stale_control(kova, Path(tmp), 'check', answer(1), answer(1) + '\n' + pad,
+                      lambda p: 'calls `answer`' in p.stdout, 'package world summary mismatch')
     print('check cache: linked')
 
 
@@ -580,6 +632,23 @@ fn main() u8 {{
                 raise RuntimeError(f'operator overload, expected {status}: {p}')
         if sys.platform == 'linux':
             generated_entry_probe(kova, Path(tmp), env)
+        # A stale fragment returns the old constant.
+        constant = 'const LIMIT: u8 = {}\n\nfn get() u8 {{\n    return LIMIT\n}}\n\nfn main() u8 {{\n    return get()\n}}\n'
+        stale = Path(tmp) / 'stale'
+        stale.mkdir()
+        stale_control(kova, stale, 'run', constant.format(1), constant.format(2),
+                      lambda p: p.returncode == 1, 'package world fragment mismatch')
+        # A read outside the body key (an operator's literal with an aliased
+        # field) vetoes the body's publication whenever containment samples it.
+        alias = Path(tmp) / 'alias'
+        alias.mkdir()
+        write(alias, {'main.kova': ALIAS_READ})
+        for sample, written in (('1', 0), ('1000000007', 2)):
+            options = dict(env, XDG_CACHE_HOME=str(alias / sample), KOVA_INTERNAL_CONTAIN_SAMPLE=sample, KOVA_CACHE_VERIFY='0')
+            p = subprocess.run([kova, 'run', 'main.kova'], cwd=alias, env=options, capture_output=True, text=True, timeout=60)
+            world = package_world(p, 'fragment')
+            if p.returncode or not world or world[0] != 'new' or world[4] != written:
+                raise RuntimeError(f'sampled containment, one body in {sample}: {p}')
         # Coverage and specialization reports describe complete checked trees.
         reports = Path(tmp) / 'reports'
         reports.mkdir()
@@ -650,8 +719,14 @@ def main():
             args.seed += 1
             print(name, 'std' if std else 'pkg', count, flush=True)
             check(mutations(args))
-    print(f'incremental: {total} pairs, {hits} hits, {stale} stale')
-    return int(not total or (not hits and not (args.mode == 'mutations' and args.std)) or stale != 0)
+    # With the store on, verification compares each package world hit with a
+    # fresh result: a store that took none observed nothing. A replaced std
+    # keeps fine keys alone.
+    world = sum(results.observed)
+    store = os.environ.get('KOVA_CACHE') == '1' or os.environ.get('KOVA_CACHE_VERIFY') == '1'
+    std_only = args.mode == 'mutations' and args.std
+    print(f'incremental: {total} pairs, {hits} hits, {stale} stale, {world} world hits')
+    return int(not total or (not hits and not std_only) or stale != 0 or (store and not world and not std_only))
 
 
 if __name__ == '__main__':

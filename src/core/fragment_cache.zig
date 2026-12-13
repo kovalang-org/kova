@@ -105,7 +105,7 @@ pub const Cache = struct {
             return null;
         };
         const carry = if (world) |w| !w.exact else false;
-        const key = (if (carry) hashes.carriedFragmentKey(c.state, c.plan, name) else hashes.fragmentKey(c.state, c.plan, name)) orelse {
+        const key = (if (carry) hashes.carriedFragmentKey(c.state, c.plan, name) else if (world != null) try hashes.localFragmentKey(c.state, c.plan, name) else hashes.fragmentKey(c.state, c.plan, name)) orelse {
             // Not carried, but still eligible for this world.
             if (carry) try c.pending.append(c.a, at);
             return null;
@@ -165,7 +165,7 @@ pub const Cache = struct {
                 .global, .exported => |d| d.name,
                 else => unreachable,
             };
-            const key = (if (w.exact) hashes.fragmentKey(c.state, c.plan, name) else try hashes.exactFragmentKey(c.state, c.plan, name)) orelse continue;
+            const key = try hashes.localFragmentKey(c.state, c.plan, name) orelse continue;
             // An exact world keeps what it has; a new one writes the verified carry.
             if (c.db.verify and c.verified(w, f, pool, name) and w.exact) continue;
             const len = encodeWorld(w, f, pool, if (digests) |list| list[i] else null) orelse continue;
@@ -176,7 +176,7 @@ pub const Cache = struct {
     /// Whether the fragment an ordinary lookup would take matches a fresh encoding.
     fn verified(c: *Cache, w: *hashes.World, f: image.Fragment, pool: *const Pool, name: image.Name) bool {
         if (!w.probes()) return false;
-        const key = (if (w.exact) hashes.fragmentKey(c.state, c.plan, name) else hashes.carriedFragmentKey(c.state, c.plan, name)) orelse return false;
+        const key = (if (w.exact) hashes.localFragmentKey(c.state, c.plan, name) catch null else hashes.carriedFragmentKey(c.state, c.plan, name)) orelse return false;
         var fresh: std.Io.Writer = .fixed(c.buffer);
         const wire_len = encode(&fresh, f, pool) catch return false;
         return c.read(key, name, &fresh, wire_len) != null;

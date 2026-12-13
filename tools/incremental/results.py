@@ -1,9 +1,13 @@
 """Run the compiler once per tree and image form. Compare by key, not by body name."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+
+
+# Package world hits of every dump, from any thread.
+observed = []
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,9 @@ class Dump:
     rows: dict
     image: str | None
     warnings: tuple
+    # Package world hits, summaries and fragments: under verification, each
+    # one compared with a fresh result. Not a result, so not compared.
+    world_hits: int = field(default=0, compare=False)
 
 
 def dump(kova, pkg, form, *options, clean=True, std=None):
@@ -49,6 +56,7 @@ def dump(kova, pkg, form, *options, clean=True, std=None):
         warnings = []
         image = None
         reads = None
+        world_hits = 0
         for line in out.read_text().splitlines():
             kind, *fields = line.split('\t')
             if kind == 'check':
@@ -65,7 +73,10 @@ def dump(kova, pkg, form, *options, clean=True, std=None):
                 if outside:
                     raise RuntimeError(f'{form}: {outside} reads outside body keys')
                 continue
-            elif kind in ('cpu', 'diagnostic'):
+            elif kind == 'world':
+                world_hits += int(fields[1]) + int(fields[2])
+                continue
+            elif kind in ('cpu', 'diagnostic', 'store'):
                 continue
             else:
                 raise RuntimeError(f'{form}: {line}')
@@ -79,7 +90,8 @@ def dump(kova, pkg, form, *options, clean=True, std=None):
         library = not clean and form == 'build' and 'is used through `[deps]`; nothing to build' in log
         if not p.returncode and (not rows or form != 'check' and not image and not library):
             raise RuntimeError(f'{form}: no results\n{log[:1200]}')
-        return Dump(rows, image, tuple(warnings))
+        observed.append(world_hits)
+        return Dump(rows, image, tuple(warnings), world_hits)
 
 
 def compare(left, right):

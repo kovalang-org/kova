@@ -5,6 +5,9 @@
 //! BLAKE3 truncated to 64 bits. `cpu NS FUNCTIONS` times pass-1 fingerprints and keys.
 //! `global WARNING` records diagnostics recomputed across bodies, never replayed.
 //! `contain READS OUTSIDE` reports the optional declaration-read audit.
+//! `world KIND SUMMARIES FRAGMENTS`: a package world (exact, carried or new) and its
+//! hits; under verification, the hits compared with fresh results. `store HITS`: hits
+//! of the body store's own records, for keys with no package world.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -21,6 +24,9 @@ const blocks = @import("package_store.zig");
 pub const World = @import("world_cache.zig").Cache;
 
 pub const env_name = "KOVA_INTERNAL_RESULT_HASHES";
+/// The share of bodies an ordinary build that writes a new package world
+/// checks for containment: one in this many.
+pub const default_sample = 32;
 /// Set too: a build stops once its fragments are hashed, linking and running nothing.
 pub const only_env = "KOVA_INTERNAL_RESULT_HASHES_ONLY";
 
@@ -47,10 +53,23 @@ pub const State = struct {
     /// it can publish. Explicit audits, dumps and verification cover all bodies.
     summaries_only: bool = false,
     store_handle: ?*store.Store = null,
-    /// The artifact store's package directories. A dump, which records
-    /// fine keys, keeps no package worlds.
+    /// A dump, verification or containment audit: fine keys and
+    /// containment on every body, in an exact world too.
+    audit: bool = false,
+    /// An ordinary build that writes a new package world checks the
+    /// containment of one body in `sample`, chosen before checking from the
+    /// world's root: each new world a different share. Zero: every body.
+    sample: u32 = default_sample,
+    seed: u64 = 0,
+    /// Containment's common set waits for the first body it checks.
+    common_pending: bool = false,
+    /// The artifact store's package directories.
     heads: ?@import("store.zig").Store = null,
     world: ?*World = null,
+    /// Package world hits of every world this invocation opened, and the
+    /// body store's own hits (keys with no world: `--std`, a scan bypass).
+    world_hits: u64 = 0,
+    store_hits: u64 = 0,
     cache: ?*@import("checker/check_cache.zig").Cache = null,
     functions: image.NameMap(u32) = .empty,
     recipes: image.NameMap(fp.Body) = .empty,
@@ -80,39 +99,50 @@ pub const State = struct {
     pub fn begin(s: *State, arena: Allocator, table: *const tables.Table, units: []const @import("checker.zig").Unit, files: []const tables.FileScope, options: @import("checker.zig").CheckOptions, linked: ?[]const ?@import("std_pack.zig").Record) !void {
         const now = @import("host/clock.zig").processCpuNs;
         const start = now();
-        if (s.world) |w| w.finish();
+        try s.closeWorld();
         s.world = null;
-        const scan = if (s.heads != null and s.std_key == null) try world.scan(arena, table, options, null) else null;
-        if (scan) |found| {
+        // A dump scans with the store off too: its fine keys hash the scan's
+        // local digests either way.
+        const scan = if ((s.heads != null or s.dumping) and s.std_key == null) try world.scan(arena, table, options, null) else null;
+        if (s.heads != null) if (scan) |found| {
             const package = blocks.Package.init(s.heads.?, s.store_handle.?, found.hint, if (options.emit) .image else .check);
-            const w = try arena.create(World);
-            w.* = .{ .a = arena, .exact = false, .package = package, .root = found.root, .snapshot = null, .current = undefined };
+            // A command can check several times (programs under `cmd/`, a
+            // retry), each in an arena of its own. The world is published at
+            // the next check or the command's end: it lives as long as the state.
+            const w = try s.a.create(World);
+            w.* = .{ .a = s.a, .exact = false, .package = package, .root = found.root, .snapshot = null, .current = undefined };
             s.world = w;
-            if (package.open(arena, found.root)) |snapshot| if (world.Manifest.decode(found.root, snapshot.manifest) != null) {
-                // Same root and bytes, same result: no fine key, probe or containment.
+            if (package.open(s.a, found.root)) |snapshot| if (world.Manifest.decode(found.root, snapshot.manifest) != null) {
                 w.exact = true;
                 w.snapshot = snapshot;
+            };
+            if (w.exact and !s.audit) {
+                // Same root and bytes, same result: no fine key, probe or containment.
                 s.keys = try world.keys(try fp.positional(arena, table), table, found);
                 w.current = World.layout(s.keys.?.graph);
                 s.contain = false;
                 return;
-            };
-            w.snapshot = package.open(arena, null);
-        }
+            }
+            if (!w.exact) w.snapshot = package.open(s.a, null);
+        };
         if (s.heads != null) s.contain = true;
         s.keys = try fp.build(arena, table, units, files, options.target, s.std_key, s.summaries_only, linked, if (scan) |found| .{ .written = found.written, .tests = found.tests } else null);
         const keys = &s.keys.?;
-        if (scan) |found| {
-            const w = s.world.?;
+        if (s.world) |w| {
+            const found = scan.?;
             w.current = World.layout(keys.graph);
             const exact = try arena.create(fp.Keys);
             exact.* = try world.keys(try fp.positional(arena, table), table, found);
             keys.shadow = exact;
-            const shared = if (keys.index_files == found.files.len) keys.index else null;
-            try w.carry(try world.manifest(arena, keys.graph, table, found, shared));
+            // An audit of an exact world probes it by these local keys.
+            if (!w.exact) {
+                const shared = if (keys.index_files == found.files.len) keys.index else null;
+                try w.carry(try world.manifest(arena, keys.graph, table, found, shared));
+            }
         }
         if (!s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
-        if (s.contain) try keys.initCommon();
+        s.seed = if (s.sampling()) std.mem.readInt(u64, s.world.?.root[0..8], .little) else 0;
+        s.common_pending = s.contain;
         if (!s.dumping) return;
         // A diagnostic retry uses all of std; a typed-local retry uses rewritten
         // text. Check hits are probed against the first input, fragments against
@@ -145,8 +175,38 @@ pub const State = struct {
             }
         }
     }
+    /// Whether containment checks a sample of bodies, not all of them: an
+    /// ordinary build, writing a package world. Its results carry by fine
+    /// key; CI and verification check every body.
+    fn sampling(s: *const State) bool {
+        return s.sample != 0 and !s.audit and s.world != null;
+    }
+
+    /// Chosen before the body is checked, the same for each of its phases.
+    fn sampled(s: *const State, id: Subject, body: *const fp.Body) bool {
+        if (!s.sampling()) return true;
+        const n: u64 = switch (id) {
+            .function => |i| i,
+            .test_body => |i| i | 1 << 32,
+            .recipe => std.mem.readInt(u64, body.key[0..8], .little),
+        };
+        return std.hash.int(n ^ s.seed) % s.sample == 0;
+    }
+
+    /// Publish the package world, and note in a dump what it was and hit.
+    pub fn closeWorld(s: *State) !void {
+        const w = s.world orelse return;
+        if (w.closed) return;
+        w.closed = true;
+        w.finish();
+        const hits = w.hits.get(.summary) + w.hits.get(.fragment);
+        s.world_hits += hits;
+        if (s.dumping and !s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "world\t{s}\t{d}\t{d}", .{ w.describe(), w.hits.get(.summary), w.hits.get(.fragment) }));
+    }
+
     pub fn write(s: *State, io: Io, path: []const u8) !void {
         if (s.contain and !s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "contain\t{d}\t{d}", .{ s.reads, s.outside }));
+        if (s.store_hits != 0 and !s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "store\t{d}", .{s.store_hits}));
         std.mem.sort([]const u8, s.lines.items, {}, less);
         var out: Io.Writer.Allocating = .init(s.a);
         // Hit rates may differ. Keep evidence of reuse separate from the results.
@@ -178,14 +238,19 @@ pub fn watch(id: Subject, phase: []const u8) !?*Scope {
     const k = &s.keys.?;
     const g = k.graph;
     const body = id.get(k);
-    // An ordinary check never republishes a hit. A nested visit must still
-    // suspend the caller's observation while it uses another body's inputs.
-    if (s.summaries_only and (body.replayed or !body.publishable)) {
+    // An ordinary check never republishes a hit, and checks a sample. A
+    // nested visit must still suspend the caller's observation while it uses
+    // another body's inputs.
+    if ((s.summaries_only and (body.replayed or !body.publishable)) or !s.sampled(id, body)) {
         const previous = C.Reads.current orelse return null;
         const paused = try g.arena.create(Scope);
         paused.* = .{ .s = s, .id = id, .phase = phase, .previous = previous, .hook = undefined };
         C.Reads.current = null;
         return paused;
+    }
+    if (s.common_pending) {
+        try k.initCommon();
+        s.common_pending = false;
     }
     const scope = try g.arena.create(Scope);
     scope.* = .{
@@ -646,6 +711,12 @@ fn imageKey(base: store.Key, cached: *?store.Key, p: *const plan.Plan) store.Key
 pub fn fragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
     const keys = &s.keys.?;
     return familyKey(s, keys, &s.recipes, imageKey(keys.base, &s.image_key, p), own, null);
+}
+
+/// This world's local key for a fragment: fine keys beside the local ones
+/// (no exact world, or an audit of one) record aliases.
+pub fn localFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) !?store.Key {
+    return if (s.keys.?.shadow != null) exactFragmentKey(s, p, own) else fragmentKey(s, p, own);
 }
 
 /// The same fragment's local key while fine keys still probe, recording

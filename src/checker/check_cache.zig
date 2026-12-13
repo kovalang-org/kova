@@ -127,7 +127,7 @@ pub const Cache = struct {
     }
 
     fn found(c: *Cache, w: *World, root: Root) ?World.Record {
-        if (w.exact) return w.record(.summary, c.keyOf(root));
+        if (w.exact) return w.record(.summary, c.domain((c.exactBody(root) orelse c.body(root)).key));
         return w.record(.summary, c.domain(w.carried(c.body(root).key) orelse return null));
     }
 

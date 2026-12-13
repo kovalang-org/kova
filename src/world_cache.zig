@@ -65,6 +65,12 @@ pub const Cache = struct {
     /// Hits and records written by kind, for `KOVA_INTERNAL_CACHE_STATS`.
     hits: std.EnumArray(blocks.Kind, u32) = .initFill(0),
     puts: std.EnumArray(blocks.Kind, u32) = .initFill(0),
+    /// Published, and noted in a result dump.
+    closed: bool = false,
+
+    pub fn describe(c: *const Cache) []const u8 {
+        return if (c.exact) "exact" else if (c.old != null) "carried" else "new";
+    }
 
     pub fn layout(g: *const fp.Graph) Layout {
         return .{ .types = g.n_types, .sigs = g.n_sigs, .vertices = @intCast(g.fp.len) };

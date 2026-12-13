@@ -474,20 +474,27 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         local.summaries_only = cmd == .check and !db.verify;
         state.store_handle = &db;
         state.contain = true;
-        // Dumps record fine keys. Verification and containment audits take
-        // package worlds as an ordinary build does.
-        if (!state.dumping and !state.prefix_diff) state.heads = @import("store.zig").Store.open(io, env);
+        // Dumps, verification and containment audits take package worlds as
+        // an ordinary build does, and keep fine keys and containment on
+        // every body even in an exact world.
+        state.audit = prior != null or db.verify;
+        @import("checker/world.zig").stale_exterior = env.contains("KOVA_INTERNAL_STALE_WORLD");
+        // A test control: check one body in N for containment (1: all).
+        if (env.get("KOVA_INTERNAL_CONTAIN_SAMPLE")) |n| state.sample = std.fmt.parseInt(u32, n, 10) catch state.sample;
+        state.heads = @import("store.zig").Store.open(io, env);
         @import("parser.zig").collect_identifiers = true;
     }
     defer {
-        if (hashes.active) |state| if (state.world) |w| w.finish();
+        if (hashes.active) |state| state.closeWorld() catch {};
         if (env.contains("KOVA_INTERNAL_CACHE_STATS")) {
             const stats = db.stats();
             std.debug.print("{s} cache: linked={} gets={d} hits={d} written={d}\n", .{ if (cmd == .check) "check" else "fragment", @import("cache_options").body_store, stats.gets - db.spans.gets, stats.hits - db.spans.hits, stats.written - db.spans.written });
-            if (hashes.active) |state| if (state.world) |w| std.debug.print("package world: {s} summaries {d} hit {d} written, fragments {d} hit {d} written\n", .{ if (w.exact) "exact" else if (w.old != null) "carried" else "new", w.hits.get(.summary), w.puts.get(.summary), w.hits.get(.fragment), w.puts.get(.fragment) });
+            if (hashes.active) |state| if (state.world) |w| std.debug.print("package world: {s} summaries {d} hit {d} written, fragments {d} hit {d} written\n", .{ w.describe(), w.hits.get(.summary), w.puts.get(.summary), w.hits.get(.fragment), w.puts.get(.fragment) });
         }
         if (prior) |state| {
-            if (state.prefix_diff) state.body_hit = db.stats().hits > db.spans.hits;
+            const stats = db.stats();
+            state.store_hits += stats.hits - db.spans.hits;
+            if (state.prefix_diff) state.body_hit = state.store_hits != 0 or state.world_hits != 0;
             state.store_handle = null;
             state.heads = null;
             state.world = null;

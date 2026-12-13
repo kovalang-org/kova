@@ -92,6 +92,11 @@ pub fn fileDigests(a: A, text: []const u8, decls: []const @import("../ast.zig").
 /// Only clean, closed-prefix checks. A diagnostic retry, a hoist out of a
 /// body or an uncertain gap cannot certify the declaration environment.
 /// The prefix is closed: link demand is recomputed, not a declaration input.
+/// A test control (`KOVA_INTERNAL_STALE_WORLD=1`): leave the files' bytes
+/// outside bodies out of the root, so a declaration edit keeps the world and
+/// its hits go stale. Verification and the differentials must catch them.
+pub var stale_exterior = false;
+
 pub fn scan(a: A, table: *const Table, options: checker.CheckOptions, std_key: ?Key) !?Scan {
     if (options.purpose != .fast or options.facts_census != null) return null;
     const prefix = table.prefix orelse return null;
@@ -153,7 +158,7 @@ pub fn scan(a: A, table: *const Table, options: checker.CheckOptions, std_key: ?
         // A span index hit has them already; a file rewritten since doesn't.
         const digests = if (unit.file.digests) |d| (if (d.text.ptr == src.text.ptr and d.text.len == src.text.len) d.* else null) else null;
         const file_digests = digests orelse try fileDigests(a, src.text, unit.file.decls);
-        exterior.add(&file_digests.exterior);
+        if (!stale_exterior) exterior.add(&file_digests.exterior);
         var pos: usize = 0;
         var at: usize = 0;
         var body: Fp = undefined;

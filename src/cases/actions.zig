@@ -1069,6 +1069,12 @@ fn verifyCache(r: *Runner, dir: Io.Dir, name: []const u8, env: *const std.proces
             if (pass == .pack) {
                 if (!try comparePack(r.out, name, command, source.?, dump)) return .failed;
             } else if (!pack) {
+                // Reuse must replay the world the earlier passes wrote: a
+                // sweep whose fragments all missed compared nothing.
+                if (pass == .reuse and got.term.exited == 0 and keyedFragments(dump) and !replayed(dump)) {
+                    try r.out.print("FAIL {s}: reuse {s} replayed nothing from the store\n", .{ name, command });
+                    return .failed;
+                }
                 const actual = fragmentDigest(dump);
                 if (expected != null and !std.mem.eql(u8, &digest, &actual)) {
                     try r.out.print("FAIL {s}: {t} {s} fragments differ from cold\n", .{ name, pass, command });
@@ -1085,6 +1091,39 @@ fn verifyCache(r: *Runner, dir: Io.Dir, name: []const u8, env: *const std.proces
         } else expected = got;
     }
     return .passed;
+}
+
+/// A fragment row with a body or recipe key, not a pack symbol or raw name.
+fn keyedFragments(dump: []const u8) bool {
+    var lines = std.mem.tokenizeScalar(u8, dump, '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "frag\t")) {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        for (0..3) |_| _ = fields.next();
+        const key = fields.next() orelse continue;
+        if (std.mem.indexOfScalar(u8, key, ':') == null) return true;
+    };
+    return false;
+}
+
+/// A fragment hit of an exact package world, or, where a build kept no
+/// world (a diagnostic retry), a hit of the body store's own records.
+fn replayed(dump: []const u8) bool {
+    var lines = std.mem.tokenizeScalar(u8, dump, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "store\t")) return true;
+        const row = std.mem.cutPrefix(u8, line, "world\texact\t") orelse continue;
+        const fragments = row[(std.mem.indexOfScalar(u8, row, '\t') orelse continue) + 1 ..];
+        if ((std.fmt.parseInt(u32, fragments, 10) catch 0) != 0) return true;
+    }
+    return false;
+}
+
+test "a reuse pass must replay fragments" {
+    try std.testing.expect(keyedFragments("frag\thosted\tkova|main\tab12\t1\t2\t3\t4\t5\n"));
+    try std.testing.expect(!keyedFragments("frag\thosted\tkova|main\tpack:hosted:kova|main\t1\t2\t3\t4\t5\n"));
+    try std.testing.expect(replayed("cpu\t1\t2\nworld\texact\t3\t4\n"));
+    try std.testing.expect(replayed("store\t21\nworld\tnew\t0\t0\n"));
+    try std.testing.expect(!replayed("world\texact\t3\t0\nworld\tcarried\t0\t9\n"));
 }
 
 fn fragmentDigest(dump: []const u8) [32]u8 {

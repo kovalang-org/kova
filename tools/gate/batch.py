@@ -1547,7 +1547,7 @@ def soundness_checks(g, kova, checks, runs):
     if 'incremental' in runs:
         checks['incremental'] = partial(g.check, 'incremental',
             [sys.executable, ROOT / 'tools/incremental/replay_pairs.py', 'suite', '--kova', kova],
-            env={'KOVA_CACHE': '1', 'KOVA_CACHE_VERIFY': '1'}, validate=lambda lines: [verdicts.require(lines, r'incremental: 2[0-9]{3} pairs, [1-9][0-9]* hits, 0 stale')])
+            env={'KOVA_CACHE': '1', 'KOVA_CACHE_VERIFY': '1'}, validate=lambda lines: [verdicts.require(lines, r'incremental: 2[0-9]{3} pairs, [1-9][0-9]* hits, 0 stale, [1-9][0-9]* world hits')])
     if 'hand-probes' in runs:
         checks['hand-probes'] = partial(hand_probes, g, kova, tools)
     if 'ownership-fuzz' in runs:
