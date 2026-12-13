@@ -1,16 +1,38 @@
 const std = @import("std");
 
+// The store runs in the compiler, not in the programs it builds. Only the
+// GNU/Linux and Apple ABIs have prebuilt libraries (vendor/kstash/VENDOR.md).
+fn bodyStoreArchive(b: *std.Build, target: std.Target) !?std.Build.LazyPath {
+    const platform: []const u8 = if (@import("src/precompiled.zig").supported(target))
+        if (target.cpu.arch == .aarch64) "linux-arm64" else "linux-x86_64"
+    else if (target.os.tag == .macos and target.cpu.arch == .aarch64)
+        "macos-arm64"
+    else
+        return null;
+    const path = b.fmt("vendor/kstash/{s}/libkstash.a", .{platform});
+    b.root.access(b.graph.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            // Zig can't track a missing file. Look again on the next build.
+            b.graph.poisonCache();
+            return null;
+        },
+        else => return err,
+    };
+    return b.path(path);
+}
+
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const verify_lowered = b.option(bool, "verify-lowered", "Run the additional Debug lowered-IR checks in any build") orelse false;
 
+    const kstash = b.option(std.Build.LazyPath, "kstash", "Override the vendored libkstash.a (kstash.h beside it)") orelse try bodyStoreArchive(b, target.result);
     const kova = b.addExecutable(.{
         .name = "kova",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
-            // The hosted native lane loads glibc-dependent runtime DSOs.
-            .link_libc = @import("src/precompiled.zig").supported(target.result),
+            // Both kstash and the hosted runtime libraries use the system C library.
+            .link_libc = kstash != null or @import("src/precompiled.zig").supported(target.result),
             .target = target,
             .optimize = optimize,
         }),
@@ -22,7 +44,6 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(bool, "force_threaded_io", false);
     kova.root_module.addOptions("build_options", build_options);
     const cache_options = b.addOptions();
-    const kstash = b.option(std.Build.LazyPath, "kstash", "Path to libkstash.a, with kstash.h beside it (optional body cache)");
     cache_options.addOption(bool, "body_store", kstash != null);
     if (kstash) |archive| {
         const header = b.addTranslateC(.{
@@ -34,7 +55,7 @@ pub fn build(b: *std.Build) !void {
         binding.addObjectFile(archive);
         kova.root_module.addImport("kstash_c", binding);
     }
-    cache_options.addOption([32]u8, "compiler", try compilerIdentity(b, target, optimize, verify_lowered));
+    cache_options.addOption([32]u8, "compiler", try compilerIdentity(b, target, optimize, verify_lowered, kstash));
     kova.root_module.addOptions("cache_options", cache_options);
     const std_files = b.addOptions();
     const lists = try stdFiles(b);
@@ -428,7 +449,7 @@ fn docTopicsModule(b: *std.Build) !*std.Build.Module {
 
 // Content identity, not the checkout path, Git HEAD, or a manually bumped version.
 // The configure cache stat-validates these inputs; no hashing of the running binary.
-fn compilerIdentity(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, verify_lowered: bool) ![32]u8 {
+fn compilerIdentity(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, verify_lowered: bool, kstash: ?std.Build.LazyPath) ![32]u8 {
     const io = b.graph.io;
     var key = @import("src/store.zig").KeyBuilder.init(@splat(0), "compiler build", "1");
     const query = std.Target.Query.fromTarget(&target.result);
@@ -463,6 +484,19 @@ fn compilerIdentity(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     }.less);
     const dir = try b.root.openDir(io, ".", .{});
     defer dir.close(io);
+    // Hash only the selected store, not the checkout or override path.
+    if (kstash) |archive| {
+        for ([_]std.Build.LazyPath{ archive, archive.dirname().path(b, "kstash.h") }) |input| {
+            b.dependOnFileContents(input);
+            const bytes = switch (input) {
+                .src_path => |p| try dir.readFileAlloc(io, p.sub_path, b.allocator, .unlimited),
+                .cwd_relative => |p| try std.Io.Dir.cwd().readFileAlloc(io, p, b.allocator, .unlimited),
+                else => unreachable,
+            };
+            defer b.allocator.free(bytes);
+            key.add(bytes);
+        }
+    }
     for (paths.items) |path| {
         b.dependOnFileContents(b.path(path));
         const bytes = try dir.readFileAlloc(io, path, b.allocator, .unlimited);

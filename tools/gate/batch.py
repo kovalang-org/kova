@@ -1358,9 +1358,6 @@ def kova_check(g, prefix, scope, lane='kova-check'):
         mode = 'cache-probe' if lane == 'check-cache' else 'fragment-probe'
         probe = g.run(lane, 'store', [sys.executable, ROOT / 'tools/incremental/replay_pairs.py',
                                       mode, '--kova', kova])
-        if not probe.errors() and f'skip {what}: compiler built without the body store' in probe.summary:
-            g.skip(lane, 'compiler built without the body store')
-            return True
         if probe.errors() or f'{what}: linked' not in probe.summary:
             g.finish(lane, probe.errors() or ['missing body store confirmation'])
             return False
@@ -1453,7 +1450,7 @@ def soundness_checks(g, kova, checks, runs):
     if 'incremental' in runs:
         checks['incremental'] = partial(g.check, 'incremental',
             [sys.executable, ROOT / 'tools/incremental/replay_pairs.py', 'suite', '--kova', kova],
-            env={'KOVA_CACHE_VERIFY': '1'}, validate=lambda lines: [verdicts.require(lines, r'incremental: 2[0-9]{3} pairs, [1-9][0-9]* hits, 0 stale')])
+            env={'KOVA_CACHE': '1', 'KOVA_CACHE_VERIFY': '1'}, validate=lambda lines: [verdicts.require(lines, r'incremental: 2[0-9]{3} pairs, [1-9][0-9]* hits, 0 stale')])
     if 'hand-probes' in runs:
         checks['hand-probes'] = partial(hand_probes, g, kova, tools)
     if 'ownership-fuzz' in runs:

@@ -345,9 +345,6 @@ def cache_probe(kova):
             p = subprocess.run([kova, 'check', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
             if p.returncode or p.stdout:
                 raise RuntimeError(f'{mode}: {p}')
-            if mode == 'prime' and 'check cache: linked=false' in p.stderr:
-                print('skip check cache: compiler built without the body store')
-                return
             hit = re.fullmatch(r'check cache: linked=true gets=2 hits=(\d+) written=(\d+)\n', p.stderr)
             if not hit or tuple(map(int, hit.groups())) != expected:
                 raise RuntimeError(f'{mode}: {p.stderr}')
@@ -481,9 +478,6 @@ fn main() u8 {{
             p = subprocess.run([kova, 'run', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
             if p.returncode != value or p.stdout:
                 raise RuntimeError(f'{mode}: {p}')
-            if mode == 'prime' and 'fragment cache: linked=false' in p.stderr:
-                print('skip fragment cache: compiler built without the body store')
-                return
             if p.stderr != f'fragment cache: linked=true gets=12 hits={hits} written={10 - hits}\n':
                 raise RuntimeError(f'{mode}: {p.stderr}')
         # The summary is shared, but a hosted fragment cannot supply a written image.
@@ -558,6 +552,9 @@ def main():
         return cache_probe(args.kova)
     if args.mode == 'fragment-probe':
         return fragment_probe(args.kova)
+    if args.mode == 'suite':
+        # The differential counts matching keys even with no store linked.
+        cache_probe(args.kova)
     total = stale = hits = 0
 
     def check(pairs):
