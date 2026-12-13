@@ -55,7 +55,9 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(bool, "verify_lowered", verify_lowered);
     build_options.addOption(bool, "force_threaded_io", false);
     kova.root_module.addOptions("build_options", build_options);
+    const std_pack = b.option(bool, "std-pack", "Install precompiled development code for the host standard library") orelse false;
     const cache_options = b.addOptions();
+    cache_options.addOption(bool, "std_pack", std_pack);
     cache_options.addOption(bool, "body_store", kstash != null);
     if (kstash) |archive| {
         const header = b.addTranslateC(.{
@@ -125,6 +127,15 @@ pub fn build(b: *std.Build) !void {
     // Where `std`'s bodies are, so a build reads those it checks alone (`src/std_index.zig`).
     kova.root_module.addAnonymousImport("std_index", .{ .root_source_file = index.addOutputFileArg("std-index.bin") });
     b.installArtifact(kova);
+    if (std_pack) {
+        for ([_][]const u8{ "hosted", "written" }) |form| {
+            const pack = b.addRunArtifact(kova);
+            pack.addArgs(&.{ "--internal-std-pack", form });
+            const name = b.fmt("std-{s}.pack", .{form});
+            const output = pack.addOutputFileArg(name);
+            b.getInstallStep().dependOn(&b.addInstallBinFile(output, b.fmt("kova-runtime/{s}", .{name})).step);
+        }
+    }
     installCommit(b, kova);
     try precompileSupport(b, target, c_modules.items, cache_options);
     try crossSupport(b, c_modules.items);

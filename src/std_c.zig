@@ -222,9 +222,14 @@ pub fn moduleOf(file: []const u8) ?usize {
 pub fn called(module: C.Module) [modules.len]bool {
     var out: [modules.len]bool = @splat(false);
     // A file that calls C imports `c`, so its module has a `c.h`.
-    for (module.functions) |*f| if (f.in_std and f.reached and !f.generic and callsC(f.body)) {
-        out[moduleOf(f.file).?] = true;
-    };
+    for (module.functions) |*f| {
+        if (!f.reached or f.generic) continue;
+        if (f.pack_flags) |flags| {
+            for (&out, 0..) |*used, i| if ((flags.c >> @intCast(i)) & 1 != 0) {
+                used.* = true;
+            };
+        } else if (f.in_std and callsC(f.body)) out[moduleOf(f.file).?] = true;
+    }
     return out;
 }
 

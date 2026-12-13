@@ -136,8 +136,7 @@ fn encode(w: *std.Io.Writer, f: image.Fragment, pool: *const Pool) !usize {
     for (f.symbols) |sym| {
         std.debug.assert(sym.local_code == null);
         const name = constant(sym) orelse continue;
-        const id = std.fmt.parseInt(u64, name.spelling, 16) catch unreachable;
-        const s = pool.objects.keys()[pool.spelled.get(id).?];
+        const s = pool.objects.keys()[pool.spelled.get(name.spelling).?];
         try wire.putBytes(w, s.bytes);
         try wire.putCountPair(w, s.alignment, s.texts.len);
         for (s.texts) |t| {
@@ -160,7 +159,6 @@ fn decode(a: A, bytes: []const u8, pool: *Pool) !Hit {
         const texts = try r.records(a, Static.Text, try r.int(u32), 8);
         for (texts) |*t| t.* = .{ .offset = try r.int(u32), .bytes = try r.bytes() };
         const actual = try pool.name(.{ .bytes = data, .alignment = alignment, .texts = texts });
-        // A digest collision can give the object another name in this image.
         if (!std.mem.eql(u8, actual.spelling, name.spelling)) return error.NativeWire;
     }
     // Only this exact, unmodified fragment can reuse the digest. Pooled

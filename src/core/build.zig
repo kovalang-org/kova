@@ -55,6 +55,7 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@i
     }));
     var sink: Native = .{ .a = a, .planned = .{ .a = a }, .pointer_fixup = machine.pointerFixup(), .target = machine.target, .constants = .{ .a = a, .pointer = machine.pointerFixup() } };
     defer sink.rows.deinit();
+    if (p.stdPack()) |pack| sink.std_link = .{ .pack = pack };
     sink.cache = try FragmentCache.open(a, p);
     bodies(a, p, &sink) catch |err| switch (err) {
         error.DeferredGap => return .{ .gap = sink.deferred_gap.? },
@@ -67,7 +68,9 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@i
             tests.* = .{ .cache = cache.*, .pool = sink.constants };
         } else try cache.publish(sink.out.items, &sink.constants, null);
     }
+    const start = sink.out.items.len;
     try sink.constants.fragments(&sink.out);
+    if (sink.std_link) |*lib| try lib.finish(a, &sink.out, sink.out.items[start..]);
     return .{ .fragments = sink.out.items };
 }
 
@@ -195,9 +198,9 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             const g = try Compile.testsMain(tmp, @fromBackingInt(@intCast(p.witness_tables.items.len)), p.roots.len, p.startCheckedHeap());
             try ctx.body(sink, &g, plan.startup_name, .link_visible);
         }
-    } else if (!p.library) {
+    } else if (!p.library and !p.building_pack) {
         const shape = shapes[0];
-        const seeded = if (p.module.hashing) |h| p.index.contains(h.seed) or p.index.contains(h.bytes) else false;
+        const seeded = p.pack_seed or if (p.module.hashing) |h| p.index.contains(h.seed) or p.index.contains(h.bytes) else false;
         if (p.hosted_program) {
             // The hosted helper starts the runtime and owns the argv words; the
             // adapter is the image's first fragment, its entry.
@@ -312,6 +315,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     }
     for (std.enums.values(Walk.Kind)) |kind| if (p.walks(kind)) {
         scratch.reset(body_scratch_limit);
+        if (try reuse(sink, Walk.name(kind))) continue;
         const g = try Walk.runnerGraph(tmp, kind, walkShape(kind), p.sanitizer);
         try ctx.body(sink, &g, Walk.name(kind), .private);
     };
@@ -335,6 +339,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         try ctx.body(sink, &g, visit.name, .private);
     }
     for (p.witness_tables.items) |witness| {
+        // A packed table pulls in every method adapter by relocation.
+        if (@TypeOf(sink) == *Native) if (sink.std_link) |*lib| if (try lib.request(a, witness.name)) continue;
         scratch.reset(body_scratch_limit);
         const observation = try @import("../result_hashes.zig").watchRecipe(witness.name);
         defer if (observation) |watcher| watcher.end();
@@ -527,7 +533,7 @@ const Compile = struct {
 
     fn cleanup(c: Compile, sink: anytype, a: A, name: image.Name, i: usize) !void {
         const p = c.p;
-        if (i >= 2 and try reuse(sink, name)) return;
+        if (try reuse(sink, name)) return;
         const observation = if (i >= 2) try @import("../result_hashes.zig").watchRecipe(name) else null;
         defer if (observation) |watcher| watcher.end();
         const g = switch (i) {
@@ -906,6 +912,7 @@ fn box(g: *G.Graph, extent: V.Extent, at: G.Value) !G.Value {
 
 fn reuse(sink: anytype, name: image.Name) !bool {
     if (@TypeOf(sink) != *Native) return false;
+    if (sink.std_link) |*lib| if (try lib.request(sink.a, name)) return true;
     const cache = if (sink.cache) |*c| c else return false;
     const f = try cache.lookup(name, &sink.constants, sink.out.items.len) orelse return false;
     try sink.out.append(sink.a, try checked(cache.plan, f, name, &sink.planned));
@@ -913,6 +920,7 @@ fn reuse(sink: anytype, name: image.Name) !bool {
 }
 
 const Native = struct {
+    std_link: ?@import("../std_pack.zig").Link = null,
     a: A,
     /// The machine's fixup of an address in a pointer-sized slot.
     pointer_fixup: image.Kind,
@@ -964,7 +972,7 @@ const Native = struct {
         defer queue.deinit(n.a);
         for (0..count) |i| {
             const name = if (i < held.len) held[i].name else cleanups[i - held.len];
-            if (n.planned.names.contains(name)) queue.appendAssumeCapacity(@intCast(i)) else try pending.put(n.a, name, @intCast(i));
+            if (ctx.p.building_pack or n.planned.names.contains(name)) queue.appendAssumeCapacity(@intCast(i)) else try pending.put(n.a, name, @intCast(i));
         }
         var emitted: usize = 0;
         var next: usize = 0;
@@ -981,7 +989,9 @@ const Native = struct {
                 break :body n.out.items[h.at];
             } else cleanup: {
                 const ordinal = i - held.len;
+                const before = n.out.items.len;
                 try ctx.cleanup(n, scratch.allocator(), cleanups[ordinal], ordinal);
+                if (n.out.items.len == before) continue; // pack carries its own closure
                 break :cleanup n.out.getLast();
             };
             for (f.fixups) |r| switch (f.symbols[r.symbol].linkage) {

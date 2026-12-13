@@ -106,6 +106,7 @@ pub const Fixup = struct {
     addend: i64 = 0,
 };
 pub const Fragment = struct {
+    from_pack: bool = false,
     sections: []const Section,
     symbols: []const Symbol,
     fixups: []const Fixup = &.{},

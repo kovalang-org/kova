@@ -279,6 +279,13 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         const built = try @import("build.zig").fragments(tmp, &p, machine.?, &test_batch);
         switch (built) {
             .fragments => |f| {
+                if (env.contains("KOVA_INTERNAL_STD_PACK_STATS")) {
+                    var hits: usize = 0;
+                    var operators: usize = 0;
+                    for (f) |fragment| hits += @intFromBool(fragment.from_pack);
+                    for (p.operators.items) |entry| operators += @intFromBool(p.module.functionAt(p.entries.items[@backingInt(entry)].function).in_std);
+                    try stderr.print("std pack: {s} linked={d}/{d} std operator graphs={d}\n", .{ if (p.hosted()) "hosted" else "written", hits, f.len, operators });
+                }
                 const hashes = @import("../result_hashes.zig");
                 if (hashes.active) |dump| {
                     try hashes.noteFragments(&p, f);

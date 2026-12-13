@@ -454,6 +454,19 @@ const Packet = struct {
     }
 };
 
+/// A caller still needs formal modes and places when the body comes from
+/// a cache or the standard library archive.
+pub fn boundary(a: std.mem.Allocator, root: BodyKey.Root, values: []ValueRow, sig: Signature) !*const Body {
+    const n = sig.formals.len;
+    const rows = try a.alloc(Occurrence, n + 1);
+    rows[0] = .init(.root, n + 1, .root, null);
+    for (values, 0..) |*value, i| {
+        rows[i + 1] = .init(.root, @intCast(i + 2), .binding, @intCast(i));
+        value.setPlace(@fromBackingInt(@intCast(i)));
+    }
+    return store(a, .{ .occurrences = rows, .values = values, .binding_count = n, .signature = sig }, .{ .root = root });
+}
+
 pub fn store(a: std.mem.Allocator, template: Template, key: BodyKey) !*const Body {
     const size = Packet.pack(template, null);
     const bytes = try a.alignedAlloc(u8, Packet.alignment, size);

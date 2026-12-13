@@ -310,7 +310,7 @@ fn holds(types: []const TypeInfo, t: Type, h: Type) bool {
 /// `std` it reaches. The bodies of the rest go last, for the errors of the instances they
 /// call. With `every`, also make the operations only those bodies need, such as derived
 /// `==`. Check them for errors without adding them to the set passed to lowering.
-pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayList(C.Function), tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked) !struct { tables: []const C.Table, fns: []const TypeFns, used: std.AutoHashMapUnmanaged(u32, void), thunks: []const C.Thunk, hashes: bool } {
+pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayList(C.Function), tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const @import("std_demand.zig").Roots) !struct { tables: []const C.Table, fns: []const TypeFns, used: std.AutoHashMapUnmanaged(u32, void), thunks: []const C.Thunk, hashes: bool } {
     const Mono = struct {
         arena: Allocator,
         table: *const Table,
@@ -426,6 +426,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             const f = C.functionRow(m.functions.items, i);
             if (f.reached or f.generic) return;
             f.reached = true;
+            if (f.pack_flags != null) return;
             if (i >= m.visited.len) return m.queue.append(m.arena, i);
             m.visited[i] = false;
             try m.later.append(m.arena, i);
@@ -444,6 +445,10 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 _ = try m.unchecked.check(m.functions.items, i);
                 m.table.list.blame = blame;
                 if (m.sources) |sources| sources[i] = C.functionRow(m.functions.items, i).body;
+            }
+            if (C.functionRow(m.functions.items, i).pack_flags != null) {
+                m.visited[i] = true;
+                return;
             }
             const observation = try @import("../result_hashes.zig").watch(.{ .function = i }, "specialize");
             defer if (observation) |watcher| watcher.end();
@@ -593,14 +598,18 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             }
             const sig = m.table.sigAt(c.func).*;
             const types = m.table.list;
-            // Its body is checked as any is, blamed on no instance.
-            const blame = types.blame;
-            types.blame = null;
-            _ = try m.unchecked.check(m.functions.items, c.func);
-            types.blame = blame;
-            const template = C.functionRow(m.functions.items, c.func).*;
-            var f = template;
-            if (m.emit) f.identity = try @import("body_identity.zig").instance(m.arena, types.typeSlice(), template.identity, args);
+            const template = C.functionRow(m.functions.items, c.func);
+            const identity = if (m.emit) try @import("body_identity.zig").instance(m.arena, types.typeSlice(), template.identity, args) else null;
+            const record = if (m.unchecked.pack) |lib| if (sig.src.in_std and sig.operator == null) lib.function(identity) else null else null;
+            if (record == null) {
+                // Its body is checked as any is, blamed on no instance.
+                const blame = types.blame;
+                types.blame = null;
+                _ = try m.unchecked.check(m.functions.items, c.func);
+                types.blame = blame;
+            }
+            var f = template.*;
+            f.identity = identity;
             f.generic = false;
             f.reached = m.reached;
             f.ret = if (sig.ret) |r| try types.subst(r, sig.type_params, args) else null;
@@ -617,13 +626,16 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 }
             }
             const index: u32 = @intCast(m.functions.items.len);
-            if (@import("../result_hashes.zig").active) |dump| try dump.keys.?.instance(c.func, args);
+            if (record) |r| try m.unchecked.link(&f, r, c.func, args);
+            if (@import("../result_hashes.zig").active) |dump| {
+                if (record != null) try dump.keys.?.linkedInstance(c.func) else try dump.keys.?.instance(c.func, args);
+            }
             try m.functions.append(m.arena, f);
             const at: u32 = @intCast(m.made.items.len);
             try m.by_args.put(m.arena, .{ .generic = c.func, .args = args }, at);
             try m.by_index.put(m.arena, index, at);
             try m.made.append(m.arena, .{ .func = c.func, .args = args, .index = index, .parent = parent, .via = via, .root = root });
-            try m.queue.append(m.arena, index);
+            if (record == null) try m.queue.append(m.arena, index);
             return index;
         }
 
@@ -1034,7 +1046,9 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
     if (sources) |bodies| for (C.functionRows(functions.items), bodies) |f, *b| {
         b.* = f.body;
     };
-    const validate_marks = for (table.allSigs()) |sig| {
+    // Packed std's marks were checked when it was built. The driver keeps
+    // packages with marks on the full conservative reach path.
+    const validate_marks = unchecked.pack == null and for (table.allSigs()) |sig| {
         if (sig.c_call_mark != null) break true;
     } else for (tests) |t| {
         if (t.c_call_mark != null) break true;
@@ -1046,6 +1060,16 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
     m.reached = true;
     m.caller = null;
     m.caller_index = null;
+    if (std_roots) |demand| {
+        for (demand.instances.items) |call| _ = try m.callVia(call, .constraint);
+        for (demand.witnesses.items) |w| _ = try m.tableOf(w.impl, w.iface);
+        for (demand.recipes.items) |recipe| {
+            try m.use(recipe.ty.source);
+            if (recipe.op == .literal or recipe.op == .text) try m.addFormats(&.{recipe.ty.source});
+            if (recipe.op == .hash) m.hashed();
+        }
+        try m.drain();
+    }
     const test_edges: [][]const @import("c_reach.zig").Node = if (validate_marks) try arena.alloc([]const @import("c_reach.zig").Node, tests.len) else &.{};
     for (tests, 0..) |*t, i| {
         const observation = try @import("../result_hashes.zig").watch(.{ .test_body = i }, "test");

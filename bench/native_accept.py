@@ -266,7 +266,7 @@ def main():
             kova = options.installed.resolve(strict=True)
         else:
             prefix = root / 'install'
-            sp.run([executable('zig'), 'build', '-j2', '--prefix', prefix, f'-Doptimize={options.optimize}'],
+            sp.run([executable('zig'), 'build', '-j2', '-Dstd-pack=true', '--prefix', prefix, f'-Doptimize={options.optimize}'],
                    cwd=ROOT, check=True, stdout=sys.stderr)
             kova = prefix / 'bin/kova'
         with kova.open('rb') as binary:

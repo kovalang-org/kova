@@ -59,6 +59,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`std_c.zig`](std_c.zig) — Embedded `std` C headers and sources, with per-module materialization and object caching.
 - [`std_c_tables.zig`](std_c_tables.zig) — Build and load the target-only C declaration tables of embedded `std`.
 - [`std_index.zig`](std_index.zig) — An index of `std`'s files that lets a build read only the function bodies it checks (src/design/build.md, Implementation).
+- [`std_pack.zig`](std_pack.zig) — The installed standard library's development fragments.
 - [`std_reach.zig`](std_reach.zig) — What a build reaches of `std`, part by part (src/design/build.md, Implementation): a module of `std` is reached where a file of the build names it, and a file of `std`'s names count only from the parts of it the build can use.
 - [`store.zig`](store.zig) — Machine-local, disposable cache for compiler artifacts.
 - [`target.zig`](target.zig) — The target a build is for, `Target { arch, os }`, what follows from it, the layout every target shares, and the target words of file and module names (design/modules.md, Platform differences).
@@ -122,6 +123,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`short_decl.zig`](checker/short_decl.zig) — Go's short declaration, `x := v`, which the parser reads as the `let` or `var` it means (`ast.Local.go`), reported with what the fix writes: an assignment where the name is declared already, one value where Go's names a pair, and, once the body is checked, `var` where the name changes.
 - [`slice_length.zig`](checker/slice_length.zig) — Length facts about checked slice expressions, shared by the checker and lowering.
 - [`statements.zig`](checker/statements.zig) — Statements: `stmt`, discarded values, locals, assignment, `return`, `try`.
+- [`std_demand.zig`](checker/std_demand.zig) — Resolve the generated code pack roots in the standard library's own declarations.
 - [`tables.zig`](checker/tables.zig) — Tables: what pass 1 fills and every body reads: modules, file scopes, signatures, interfaces, constants; C names.
 - [`twins.zig`](checker/twins.zig) — `#also_mut` declares a writable signature beside the written read-only one.
 - [`type_args.zig`](checker/type_args.zig) — Type arguments written after a function's name (design/generics.md, Interfaces and generics): a function with a type parameter of its own that no parameter's type holds (`unheld`) is named with every one of its own, in order, called or as a value: `json::deserialize<Order>(text)`, `let read = make<Order>`, `Pair<u32, u8>.make<Order>()`.
@@ -266,6 +268,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`programs.zig`](driver/programs.zig) — Run one program or stage and publish the whole target's build outputs.
 - [`run_tests.zig`](driver/run_tests.zig) — Run native tests and report verdicts, including expected panics.
 - [`spans.zig`](driver/spans.zig) — A package file's declaration-only parse.
+- [`std_pack.zig`](driver/std_pack.zig) — Compile embedded std for one native development image form.
 - [`std_units.zig`](driver/std_units.zig) — Embed std sources and load the modules reached by a build.
 - [`target.zig`](driver/target.zig) — Resolve a command's path before reading any sources.
 - [`test_cache.zig`](driver/test_cache.zig) — A pass cache, not a build cache.

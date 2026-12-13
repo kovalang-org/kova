@@ -418,6 +418,8 @@ fn unusedForLack(arena: Allocator, table: *const Table, diags: *diag.List, lacks
 /// check (`Purpose.fast`), every one, each checked only when reached, by the calls of the bodies
 /// checked (`check`) or as the instances are made, a drop's `cleanup` included.
 pub const Unchecked = struct {
+    linked: ?[]const ?@import("std_pack.zig").Record = null,
+    pack: ?*const @import("std_pack.zig").Installed = null,
     arena: Allocator,
     body_scratch: *Scratch,
     facts_rows: @import("checker/facts.zig").Rows = .{},
@@ -454,10 +456,35 @@ pub const Unchecked = struct {
         return u.pending(i) or (i < u.table.sigCount() and (u.erred[i] or (u.skips_std and C.functionRow(functions, i).in_std)));
     }
 
+    /// The calling convention needs the specialized boundary, not the
+    /// implementation. Type indices always come from this check's signature.
+    pub fn link(u: *Unchecked, f: *C.Function, record: @import("std_pack.zig").Record, i: u32, args: []const Type) !void {
+        const F = @import("facts.zig");
+        const sig = u.table.sigAt(i);
+        const locals = if (args.len == 0) f.body.locals else try paramLocals(u.arena, sig.*);
+        const values = try u.arena.alloc(F.ValueRow, locals.len);
+        for (locals, values, record.modes[1..]) |*l, *v, mode| {
+            if (args.len != 0) l.type = try u.table.list.subst(l.type, sig.type_params, args);
+            v.* = .{ .source = l.type, .mode = @fromBackingInt(mode) };
+        }
+        f.pack_flags = record.flags;
+        f.body = .{ .locals = locals, .stmts = &.{}, .facts = try F.boundary(u.arena, .{ .ordinal = @intCast(i) }, values, .{
+            .formals = .{ .len = f.params },
+            .in_formal = sig.view,
+            .result = .{ .source = f.ret orelse .void, .mode = @fromBackingInt(record.modes[0]) },
+            .result_role = if (f.iterator) .yielded else .returned,
+        }) };
+    }
+
     /// Checks the body of function `i` into `functions`, if it is still unchecked, and gives
     /// what it calls (none where it was checked already).
     pub fn check(u: *Unchecked, functions: []C.Function, i: u32) ![]const u32 {
         if (!u.pending(i)) return &.{};
+        if (u.linked) |records| if (records[i]) |record| {
+            u.bodies[i] = null;
+            try u.link(C.functionRow(functions, i), record, i, &.{});
+            return &.{};
+        };
         // Materializing a deferred template (including generating a wire
         // body) belongs to its own key, not to the caller that demanded it.
         const observation = try @import("result_hashes.zig").watch(.{ .function = i }, "deferred");
@@ -515,6 +542,8 @@ pub const Unchecked = struct {
 };
 
 pub const CheckOptions = struct {
+    pack: ?*const @import("std_pack.zig").Installed = null,
+    std_roots: ?*@import("checker/std_demand.zig").Roots = null,
     export_facts: bool = false,
     facts_census: ?*@import("facts_census.zig").Census = null,
     purpose: Purpose,
@@ -706,10 +735,26 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     for (const_used, table.consts.all()) |*u, ct| u.* = ct.used;
     if (purpose == .fast and hasError(diags.items.items[start..])) return null;
 
+    // Resolve plain archive names before deriving any per-body keys. Keep
+    // generic templates deferred: one use may hit and the next may miss.
+    const pack = if (purpose == .fast and options.emit and for (table.exports) |ex| {
+        if (ex.info.header) break false;
+    } else true) options.pack else null;
+    const linked = if (pack) |lib| blk: {
+        const rows = try arena.alloc(?@import("std_pack.zig").Record, table.sigCount());
+        for (table.allSigs(), rows) |sig, *row| {
+            // Operators still need their graphs for development inlining.
+            row.* = if (sig.src.in_std and sig.type_params.len == 0 and sig.kind != .dispatch and sig.operator == null)
+                lib.function(try body_identity.function(arena, table.types(), sig, runtimeBody(sig.src, sig) != null))
+            else
+                null;
+        }
+        break :blk rows;
+    } else null;
     const audit = @import("result_hashes.zig").active;
     const CheckCache = @import("checker/check_cache.zig").Cache;
     if (audit) |dump| {
-        try dump.begin(arena, table, units, files, options.target);
+        try dump.begin(arena, table, units, files, options.target, linked);
         dump.cache = null;
         if (purpose == .fast and options.facts_census == null and !hasError(diags.items.items)) if (dump.store_handle) |db| {
             const cache = try arena.create(CheckCache);
@@ -734,7 +779,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     const later_on = purpose == .errors or lazy or writes;
     const generic_uses = try arena.alloc([]const GenericUse, table.sigCount());
     @memset(generic_uses, &.{});
-    var later: Unchecked = .{ .generic_uses = generic_uses, .arena = arena, .body_scratch = &body_scratch, .diags = diags, .table = table, .bodies = if (later_on) try arena.alloc(?Unchecked.Body, table.sigCount()) else &.{}, .skips_std = purpose == .errors, .erred = try arena.alloc(bool, table.sigCount()), .test_erred = try arena.alloc(bool, table.test_io.len) };
+    var later: Unchecked = .{ .pack = pack, .linked = linked, .generic_uses = generic_uses, .arena = arena, .body_scratch = &body_scratch, .diags = diags, .table = table, .bodies = if (later_on) try arena.alloc(?Unchecked.Body, table.sigCount()) else &.{}, .skips_std = purpose == .errors, .erred = try arena.alloc(bool, table.sigCount()), .test_erred = try arena.alloc(bool, table.test_io.len) };
     defer later.type_workspace.deinit();
     defer later.facts_rows.deinit();
     @memset(later.bodies, null);
@@ -821,7 +866,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                         result.body.formats = try std.mem.concat(arena, Type, &.{ result.body.formats, &.{r.unionError()} });
                     };
                     try functions.append(arena, .{
-                        .identity = if (options.emit) try body_identity.function(arena, table.types(), sig.*, runtimeBody(unit.src, sig.*) != null) else null,
+                        .identity = if (linked != null and linked.?[self.?] != null) linked.?[self.?].?.name else if (options.emit) try body_identity.function(arena, table.types(), sig.*, runtimeBody(unit.src, sig.*) != null) else null,
                         .owner = if (sig.owner) |o| table.typeAt(o).name else if (sig.builtin()) |t| (if (t.isOptional()) "optional" else @tagName(t)) else null,
                         .name = sig.short,
                         .twin = sig.twin,
@@ -991,12 +1036,17 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                 if (seen[i]) continue;
                 seen[i] = true;
                 if (unchecked) |u| if (u.pending(i)) {
+                    if (u.pack != null and C.functionRow(fns, i).generic and u.table.sigAt(i).src.in_std) continue;
                     calls[i] = try u.check(fns, i);
                 };
                 try from.appendSlice(a, calls[i]);
             }
         }
     }.walk;
+    if (options.std_roots) |demand| {
+        try demand.resolve(arena, table, functions.items);
+        for (C.functionRows(functions.items), 0..) |f, i| if (!f.generic and !f.dispatch) try roots.append(arena, @intCast(i));
+    }
     const checking: ?*Unchecked = if (lazy) &later else null;
     try walk(arena, reached, &roots, fn_calls, checking, functions.items);
     // `std`'s hashes, which the C calls where a body hashes (below), and what they call.
@@ -1121,7 +1171,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     }
     try onceEachImport(diags);
     for (C.functionRows(functions.items)[0..reached.len], reached) |*f, r| f.reached = r;
-    const made = try instantiate(arena, table, &functions, tests.items, options.every, options.emit, &later);
+    const made = try instantiate(arena, table, &functions, tests.items, options.every, options.emit, &later, options.std_roots);
     // An error in a body the compiler wrote is the compiler's.
     try wire.provenance(arena, table, diags, start);
     // An error in a body of `std` reached late, as while `std`'s source is changed.
@@ -1187,7 +1237,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
             try roots.appendSlice(arena, fn_calls[i]);
         }
     };
-    const module: C.Module = .{ .types = types, .functions = functions.items, .tests = tests.items, .main = entry, .tables = made.tables, .thunks = made.thunks, .fn_entries = try @import("checker/fn_pointers.zig").entries(arena, table.list), .hashing = table.hashing, .c_headers = try c_names.headers(arena, files, table.list), .constants = export_consts };
+    const module: C.Module = .{ .pack = pack, .types = types, .functions = functions.items, .tests = tests.items, .main = entry, .tables = made.tables, .thunks = made.thunks, .fn_entries = try @import("checker/fn_pointers.zig").entries(arena, table.list), .hashing = table.hashing, .c_headers = try c_names.headers(arena, files, table.list), .constants = export_consts };
     if (audit) |dump| {
         if (dump.cache) |cache| if (cache.summaries.count() != 0) {
             // The growable type list is freed on return. A fragment miss still

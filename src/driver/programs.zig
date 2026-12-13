@@ -26,6 +26,7 @@ pub const Build = struct {
     runtime: NativeRuntime,
     target: target.Target,
     std_texts: *const StdTexts,
+    pack: ?*const @import("../std_pack.zig").Installed = null,
     llvm_ir: ?[]const u8,
 
     const Product = struct {
@@ -37,6 +38,7 @@ pub const Build = struct {
 
     fn check(p: Build, arena: Allocator, found: *Found, programs: package.Programs, allow_empty: bool, build: bool, reported_deps: *bool) !?struct { product: ?Product, empty: bool = false } {
         found.* = .{
+            .pack = p.pack,
             .standalone = p.standalone(),
             .target = p.opts.buildTarget(),
             .programs = programs,

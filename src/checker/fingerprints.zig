@@ -272,17 +272,18 @@ pub const Graph = struct {
 };
 
 const Walker = struct {
-    g: *Graph,
+    // C declarations have no edges into the Kova declaration graph.
+    g: ?*Graph,
     h: *Hash,
     edges: *std.ArrayList(u32),
     src: ?*const diag.Source = null,
 
     fn edge(w: *Walker, v: u32) !void {
-        try w.edges.append(w.g.arena, v);
+        try w.edges.append(w.g.?.arena, v);
     }
 
     fn typeRef(w: *Walker, t: Type) !void {
-        w.g.identOfType(w.h, t);
+        w.g.?.identOfType(w.h, t);
         var x = t;
         while (true) {
             if (x.isOptional()) {
@@ -290,13 +291,13 @@ const Walker = struct {
                 continue;
             }
             if (x.isUnion()) {
-                if (x.unionError().namedIndex()) |e| if (e < w.g.n_types) try w.edge(e);
+                if (x.unionError().namedIndex()) |e| if (e < w.g.?.n_types) try w.edge(e);
                 x = x.unionValue();
                 continue;
             }
             break;
         }
-        if (x.namedIndex()) |i| if (i < w.g.n_types) try w.edge(i);
+        if (x.namedIndex()) |i| if (i < w.g.?.n_types) try w.edge(i);
     }
 
     fn int(w: *Walker, v: anytype) void {
@@ -418,14 +419,14 @@ const Walker = struct {
 
     fn typeRefOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
         const i: u32 = @intCast(v);
-        w.h.update(&w.g.ident(i));
-        if (i < w.g.n_types) try w.edge(i);
+        w.h.update(&w.g.?.ident(i));
+        if (i < w.g.?.n_types) try w.edge(i);
     }
 
     fn sigRefOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
         const i: u32 = @intCast(v);
-        w.g.sigIdent(w.h, i);
-        try w.edge(w.g.sigVertex(i));
+        w.g.?.sigIdent(w.h, i);
+        try w.edge(w.g.?.sigVertex(i));
     }
 
     fn derefOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
@@ -937,6 +938,12 @@ pub const Keys = struct {
         return if (i < k.bodies.items.len) &k.bodies.items[i] else &k.tests[i - k.bodies.items.len];
     }
 
+    pub fn linkedInstance(k: *Keys, generic: u32) !void {
+        var b: Body = .unused;
+        b.instance_of = generic;
+        try k.bodies.append(k.graph.arena, b);
+    }
+
     pub fn instance(k: *Keys, generic: u32, args: []const Type) !void {
         const template = k.bodies.items[generic];
         var b = store.KeyBuilder.init(template.key, "instance", "1");
@@ -1001,21 +1008,23 @@ pub const Keys = struct {
 /// resolved header once, not its file names or the order bodies first use it.
 fn headerHash(g: *Graph, ct: *const c_header.Table) !Fp {
     const slot = try g.headers.getOrPut(g.arena, ct);
-    if (!slot.found_existing) {
-        var h: Hash = .init(.{});
-        var edges: std.ArrayList(u32) = .empty;
-        var w: Walker = .{ .g = g, .h = &h, .edges = &edges };
-        inline for (.{ ct.functions, ct.typedefs, ct.records, ct.enums, ct.constants, ct.macros, ct.globals }) |map| {
-            w.int(map.count());
-            for (map.keys(), map.values()) |name, value| {
-                try w.walk([]const u8, name);
-                try w.walk(@TypeOf(value), value);
-            }
-        }
-        try w.walk(@TypeOf(ct.symbols), ct.symbols);
-        slot.value_ptr.* = h.digest();
-    }
+    if (!slot.found_existing) slot.value_ptr.* = try headerFingerprint(ct);
     return slot.value_ptr.*;
+}
+
+pub fn headerFingerprint(ct: *const c_header.Table) !Fp {
+    var h: Hash = .init(.{});
+    var edges: std.ArrayList(u32) = .empty;
+    var w: Walker = .{ .g = null, .h = &h, .edges = &edges };
+    inline for (.{ ct.functions, ct.typedefs, ct.records, ct.enums, ct.constants, ct.macros, ct.globals }) |map| {
+        w.int(map.count());
+        for (map.keys(), map.values()) |name, value| {
+            try w.walk([]const u8, name);
+            try w.walk(@TypeOf(value), value);
+        }
+    }
+    try w.walk(@TypeOf(ct.symbols), ct.symbols);
+    return h.digest();
 }
 
 const Resolution = struct { digest: Fp, first: usize, end: usize, last: ?u32 = null };
@@ -1077,7 +1086,7 @@ test "a body key includes both colliding spellings, not a third unused one" {
     try std.testing.expectEqual(keys[0], keys[3]);
 }
 
-pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key, summaries_only: bool) !Keys {
+pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key, summaries_only: bool, linked: ?[]const ?@import("../std_pack.zig").Record) !Keys {
     const g = try fingerprints(arena, table, std_key == null);
     const index = try buildIndex(arena, g, files);
     var common = store.KeyBuilder.init(compiler, "body", "1");
@@ -1188,6 +1197,11 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             switch (decl) {
                 .func => |f| {
                     result = &keys.bodies.items[next_fn];
+                    if (linked != null and linked.?[next_fn] != null) {
+                        result.* = .unused;
+                        next_fn += 1;
+                        continue;
+                    }
                     const sig = table.sigAt(next_fn);
                     const v = g.sigVertex(next_fn);
                     next_fn += 1;
@@ -1282,6 +1296,10 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     // Derived and dispatch entries start with their resolved signatures.
     // Written methods add their source when first reached (includeWrittenSource).
     for (table.allSigs()[next_fn..], next_fn..) |sig, i| {
+        if (linked != null and linked.?[i] != null) {
+            keys.bodies.items[i] = .unused;
+            continue;
+        }
         const v = g.sigVertex(@intCast(i));
         var b = store.KeyBuilder.init(keys.base, "generated", "1");
         b.add(&g.fp[v]);

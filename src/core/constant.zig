@@ -108,7 +108,7 @@ pub const Pool = struct {
     pointer: image.Kind,
     objects: std.ArrayHashMapUnmanaged(G.Static, image.Name, Contents, true) = .empty,
     /// The digests the objects' names spell.
-    spelled: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    spelled: std.StringHashMapUnmanaged(usize) = .empty,
 
     pub const scope = "core constant";
 
@@ -116,17 +116,25 @@ pub const Pool = struct {
     /// the caller's body: a new object keeps a copy. The name spells a digest of the
     /// contents, not the order bodies named objects in, so a body's fragment is the same
     /// bytes whatever other bodies the image holds (a test's pass is keyed by the
-    /// fragments it reaches); two contents of one digest take the next free one.
+    /// fragments it reaches). Independent pools in the compiler and the std pack
+    /// must agree on names without consulting each other's insertion order.
     pub fn name(p: *Pool, s: G.Static) Error!image.Name {
         const slot = try p.objects.getOrPut(p.a, s);
         if (!slot.found_existing) {
             const texts = try p.a.alloc(G.Static.Text, s.texts.len);
             for (texts, s.texts) |*to, from| to.* = .{ .offset = from.offset, .bytes = try p.a.dupe(u8, from.bytes) };
             slot.key_ptr.* = .{ .bytes = try p.a.dupe(u8, s.bytes), .alignment = s.alignment, .texts = texts };
-            var digest = Contents.digest(s);
-            while (p.spelled.contains(digest)) digest +%= 1;
-            try p.spelled.put(p.a, digest, slot.index);
-            slot.value_ptr.* = .{ .scope = scope, .spelling = try std.fmt.allocPrintSentinel(p.a, "{x:0>16}", .{digest}, 0) };
+            // Delimit each part: raw data can itself end with an offset and text.
+            var key = @import("../store.zig").KeyBuilder.init(@splat(0), scope, "1");
+            key.add(std.mem.asBytes(&s.alignment));
+            key.add(s.bytes);
+            for (s.texts) |t| {
+                key.add(std.mem.asBytes(&t.offset));
+                key.add(t.bytes);
+            }
+            const spelling = try std.fmt.allocPrintSentinel(p.a, "{x}", .{&key.finish()}, 0);
+            try p.spelled.putNoClobber(p.a, spelling, slot.index);
+            slot.value_ptr.* = .{ .scope = scope, .spelling = spelling };
         }
         return slot.value_ptr.*;
     }
@@ -160,16 +168,13 @@ pub const Pool = struct {
 
     const Contents = struct {
         pub fn hash(_: Contents, s: G.Static) u32 {
-            return @truncate(digest(s));
-        }
-        fn digest(s: G.Static) u64 {
             var h = std.hash.Wyhash.init(s.alignment);
             h.update(s.bytes);
             for (s.texts) |t| {
                 h.update(std.mem.asBytes(&t.offset));
                 h.update(t.bytes);
             }
-            return h.final();
+            return @truncate(h.final());
         }
         pub fn eql(_: Contents, x: G.Static, y: G.Static, _: usize) bool {
             if (x.alignment != y.alignment or x.texts.len != y.texts.len or !std.mem.eql(u8, x.bytes, y.bytes)) return false;
@@ -178,3 +183,14 @@ pub const Pool = struct {
         }
     };
 };
+
+test "separate constant pools distinguish raw bytes from a trace string fixup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var pack: Pool = .{ .a = arena.allocator(), .pointer = @fromBackingInt(0) };
+    var caller = pack;
+    const zeros: [12]u8 = @splat(0);
+    const trace = try pack.name(.{ .alignment = 8, .bytes = zeros[0..8], .texts = &.{.{ .offset = 0, .bytes = "site" }} });
+    const data = try caller.name(.{ .alignment = 8, .bytes = &zeros ++ "site" });
+    try std.testing.expect(!std.mem.eql(u8, trace.spelling, data.spelling));
+}

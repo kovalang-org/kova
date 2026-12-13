@@ -66,6 +66,10 @@ pub const Eligibility = union(enum) {
         var simulated = false;
         for (module.functions) |f| {
             if (!f.reached or f.generic) continue;
+            if (f.pack_flags) |flags| {
+                if (flags.simulated) simulated = true;
+                if (flags.threaded and f.c_call_mark != .thread_bound) return .not_considered;
+            }
             if (f.c_call_mark == .thread_bound) {
                 const site = f.c_mark_site.?;
                 try sites.put(arena, .{ .src = site.src, .at = site.at }, .{ .name = site.name });

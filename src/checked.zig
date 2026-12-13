@@ -349,6 +349,7 @@ pub const Loc = struct {
 };
 
 pub const Module = struct {
+    pack: ?*const @import("std_pack.zig").Installed = null,
     /// Every struct and enum of the module, in the order they are declared.
     types: []TypeDecl,
     /// Every function of the module. A call names one by its index here.
@@ -1065,6 +1066,7 @@ pub const Func = struct {
 pub const Place = enum { none, whole, maybe };
 
 pub const Function = struct {
+    pack_flags: ?@import("std_pack.zig").Flags = null,
     /// Checker declaration/instance identity, independent of all C spellings.
     identity: ?[]const u8 = null,
     /// The type the function is attached to, as the language writes it (`TypeDecl.name`):

@@ -437,17 +437,13 @@ const Decoder = struct {
         const mode = d.get(F.ValueTypeId.Mode);
         const n = d.get(u32);
         const sig = if (source.root.test_) null else d.c.keys.graph.table.sigAt(source.root.ordinal);
-        const rows = try a.alloc(F.Occurrence, n + 1);
         const values = try a.alloc(F.ValueRow, n);
         b.locals = try a.alloc(C.Local, n);
-        rows[0] = .init(.root, n + 1, .root, null);
-        for (values, b.locals, source.params[0..n], 0..) |*value, *l, p, i| {
-            rows[i + 1] = .init(.root, @intCast(i + 2), .binding, @intCast(i));
+        for (values, b.locals, source.params[0..n]) |*value, *l, p| {
             value.* = .{ .source = try d.typeOf(), .mode = d.get(F.ValueTypeId.Mode) };
-            value.setPlace(@fromBackingInt(@intCast(i)));
             l.* = .{ .name = p.name.text, .type = value.source, .mutable = false, .by_ref = d.get(bool), .read_only = d.get(bool), .own = d.get(bool) };
         }
-        b.facts = try F.store(a, .{ .occurrences = rows, .values = values, .binding_count = n, .signature = .{ .formals = .{ .len = n }, .in_formal = if (sig) |s| s.view else null, .result = .{ .source = if (sig) |s| s.ret orelse .void else .void, .mode = mode } } }, .{ .root = source.root });
+        b.facts = try F.boundary(a, source.root, values, .{ .formals = .{ .len = n }, .in_formal = if (sig) |s| s.view else null, .result = .{ .source = if (sig) |s| s.ret orelse .void else .void, .mode = mode } });
         var drops: std.ArrayList(F.ValueTypeId) = .empty;
         while (d.get(bool)) try drops.append(a, .{ .source = try d.typeOf(), .mode = d.get(F.ValueTypeId.Mode) });
         return drops.items;

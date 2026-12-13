@@ -177,6 +177,8 @@ pub const frame_limit = "stack frame past the x86-64 32-bit displacement limit";
 /// What a target's partial back end doesn't build, after this prefix, in the writer's words.
 pub const target_gap = "not built for the target: ";
 pub const Plan = struct {
+    building_pack: bool = false,
+    pack_seed: bool = false,
     a: std.mem.Allocator,
     module: C.Module,
     /// The target's C convention, which admits each C record by value (`Foreign.recordValue`).
@@ -327,6 +329,17 @@ pub const Plan = struct {
     /// bindings resolved through the hosted runtime.
     pub fn hosted(p: *const Plan) bool {
         return p.hostedTests() or p.hosted_program;
+    }
+
+    pub fn stdPack(p: *const Plan) ?@import("../std_pack.zig").Pack {
+        const lib = p.module.pack orelse return null;
+        std.debug.assert(!p.system_link and !p.library and !p.release);
+        return lib.packs.get(if (p.hosted()) .hosted else .written).?;
+    }
+
+    pub fn packedName(p: *const Plan, name: image.Name) bool {
+        const pack = p.stdPack() orelse return false;
+        return pack.lookup(name.scope, name.spelling) != null;
     }
 
     /// How the main adapter's result becomes the exit status.
@@ -1357,6 +1370,22 @@ fn mainInputs(p: *Plan, main: C.Function) !void {
     }
 }
 
+/// A library of private definitions: no startup, test or export adapters.
+pub fn standard(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, roots: *const @import("../checker/std_demand.zig").Roots, hosted: bool) !Plan {
+    var p: Plan = .{ .a = a, .module = module, .convention = convention, .roots = &.{}, .system_link = false, .checked_heap = false, .trace = true, .building_pack = true, .hosted_program = hosted, .optimise = .{ .dev_operators = true } };
+    for (module.allFunctions(), 0..) |f, i| if (f.reached and !f.generic and !f.dispatch) try p.request(@intCast(i));
+    for (0..module.tables.len) |i| try Scan.witnessTable(&p, @intCast(i));
+    for (roots.recipes.items) |r| switch (r.op) {
+        .drop => _ = try p.requireDrop(r.ty),
+        .clone => _ = try p.requireClone(r.ty.source),
+        .equal, .hash => _ = try p.requireKey(if (r.op == .equal) .equal else .hash, r.ty.source),
+        .literal, .text => _ = try p.requireDisplay(.{ .ty = r.ty, .literal = r.op == .literal }),
+    };
+    try discover(&p);
+    try checkCEntries(&p);
+    return p;
+}
+
 pub const ProgramAdmission = enum { allowed, unsupported_image };
 
 pub fn scan(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, roots: []const u32, admission: ProgramAdmission, system_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
@@ -1562,9 +1591,16 @@ fn discover(p: *Plan) !void {
     const module = p.module;
     var i: usize = 0;
     while (i < p.entries.items.len) : (i += 1) {
-        const observation = try @import("../result_hashes.zig").watch(.{ .function = p.entries.items[i].function }, "plan");
-        defer if (observation) |watcher| watcher.end();
         const f = module.functionAt(p.entries.items[i].function).*;
+        const observation = if (f.pack_flags == null) try @import("../result_hashes.zig").watch(.{ .function = p.entries.items[i].function }, "plan") else null;
+        defer if (observation) |watcher| watcher.end();
+        if (f.pack_flags) |flags| {
+            if (flags.seed) p.pack_seed = true;
+            if (flags.own_file) {
+                p.own_file = true;
+                if (p.tests) p.written_tests = true;
+            }
+        }
         const before = p.gaps.items.len;
         const host_recipe = if (f.runtime == .os) host_os.lookup(f.name) else null;
         if (leafRecipe(module.typeDecls(), f)) |recipe| {
@@ -1676,7 +1712,9 @@ fn discover(p: *Plan) !void {
             if (p.entries.items[i].shape == null) try p.gap(f.name, null, "entry signature");
             if (f.reader_read != null and !readerShape(module.typeDecls(), facts, ret)) try p.gap(f.name, null, "Reader.read signature");
             const summary = if (@import("../result_hashes.zig").active) |state| if (state.cache) |cache| cache.summaries.getPtr(facts.key.root) else null else null;
-            if (summary) |s| {
+            if (f.pack_flags != null) {
+                // The pack linker follows the implementation's fixup names.
+            } else if (summary) |s| {
                 // Keep every request, even one already made by another body.
                 // The planner still owns order, deduplication and discovery
                 // inside the recipes themselves.
@@ -2289,12 +2327,12 @@ const Scan = struct {
         }
         switch (tag) {
             .dyn => {
-                try s.witnessTable(id, payload.dyn.table);
+                if (payload.dyn.table >= s.plan.module.tables.len) return s.unresolved(id, "unresolved interface witness table");
+                try witnessTable(s.plan, payload.dyn.table);
                 const types = s.plan.module.typeDecls();
                 const dest = fact.?.type;
                 const operand: F.OccId = @fromBackingInt(s.cursor.next);
                 const input = s.cursor.body.value(operand).?.type;
-                if (payload.dyn.table >= s.plan.module.tables.len) return s.gap(id, "dyn witness table");
                 const table = s.plan.module.tables[payload.dyn.table];
                 if (F.layout(types, dest) != .interface or dest.source.namedIndex() != table.iface or input.source != table.impl)
                     try s.gap(id, "dyn witness type")
@@ -2636,9 +2674,7 @@ const Scan = struct {
         try w.parts(payload.*);
     }
 
-    fn witnessTable(s: *Scan, id: F.OccId, index: u32) Error!void {
-        const p = s.plan;
-        if (index >= p.module.tables.len) return s.unresolved(id, "unresolved interface witness table");
+    fn witnessTable(p: *Plan, index: u32) Error!void {
         const row = try p.witness_index.getOrPut(p.a, index);
         if (row.found_existing) return;
         const witness: G.Witness = @fromBackingInt(@intCast(p.witness_tables.items.len));
@@ -2655,7 +2691,7 @@ const Scan = struct {
         // callers in this image happen to display.
         var display: [2]u32 = undefined;
         {
-            const observation = try @import("../result_hashes.zig").watchDisplay(table.impl);
+            const observation = if (!p.packedName(name)) try @import("../result_hashes.zig").watchDisplay(table.impl) else null;
             defer if (observation) |watcher| watcher.end();
             for ([_]bool{ false, true }, &display) |literal, *entry| {
                 try p.discoverFormat(table.impl, literal);
@@ -2668,15 +2704,14 @@ const Scan = struct {
             try p.request(function);
             const f = p.module.functionAt(function).*;
             try p.discoveryRecipe("slot:{s}:{s}:{s}", .{ iface.identity orelse iface.name, impl, f.identity orelse f.name });
-            if (try s.witnessMethod(index, name, slot, dispatch, function)) |adapt| {
+            if (try witnessMethod(p, index, name, slot, dispatch, function)) |adapt| {
                 recipe.* = adapt;
             } else try p.gap(f.name, null, "witness slot ABI");
         };
-        for (table.bases) |base| try s.witnessTable(id, base);
+        for (table.bases) |base| try witnessTable(p, base);
     }
 
-    fn witnessMethod(s: *Scan, table: u32, table_name: image.Name, slot: usize, dispatch: u32, target: u32) Error!?W.Method {
-        const p = s.plan;
+    fn witnessMethod(p: *Plan, table: u32, table_name: image.Name, slot: usize, dispatch: u32, target: u32) Error!?W.Method {
         const types = p.module.typeDecls();
         const sig = p.module.functionAt(dispatch).dispatch_signature orelse return null;
         const impl = p.module.functionAt(target).*;

@@ -258,6 +258,7 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
     var dump: hashes.State = .{
         .a = arena,
         .dumping = path != null,
+        .all_fragments = env.contains("KOVA_INTERNAL_RESULT_HASHES_ALL"),
         .only = path != null and std.mem.eql(u8, env.get(hashes.only_env) orelse "", "1"),
         .contain = !isCheckBatch(args) and std.mem.eql(u8, env.get("KOVA_INTERNAL_CONTAIN") orelse "", "1"),
     };
@@ -386,6 +387,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     if (args.len == cmd_at) return showUsage(out, null, 0);
 
     const word = args[cmd_at];
+    if (eq(u8, word, "--internal-std-pack")) return @import("driver/std_pack.zig").write(arena, io, env, err_out, args[cmd_at + 1 ..]);
     const llvm_program = eq(u8, word, "--internal-llvm");
     const llvm_tests = eq(u8, word, "--internal-llvm-tests");
     const cmd = if (llvm_program) .build else if (llvm_tests) .@"test" else grammar.command(word, err_out) catch |err| switch (err) {
@@ -506,6 +508,13 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         selection = (try test_selection.discover(arena, io, resolved, out, err_out, input, opts.test_name, opts.list_tests)) orelse return 1;
         if (opts.list_tests) return 0;
     }
+    const Installed = @import("std_pack.zig").Installed;
+    var installed: Installed = if (cmd != .check and !env.contains("KOVA_INTERNAL_NO_STD_PACK") and !inspect and !release and runtime == .plain and override == null and opts.internals.items.len == 0 and build_for.eql(host_target))
+        Installed.open(arena, io, cmd == .build)
+    else
+        .{};
+    defer installed.close(io);
+    const pack = if (installed.packs.get(.written) != null and (cmd == .build or installed.packs.get(.hosted) != null)) &installed else null;
     const formatting: Formatting = if (release) .report else .write;
     if (cmd == .run or cmd == .build) return (ProgramBuild{
         .io = io,
@@ -516,9 +525,11 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         .runtime = runtime,
         .target = resolved,
         .std_texts = std_texts,
+        .pack = pack,
         .llvm_ir = llvm_ir,
     }).run(arena, cmd == .build);
     var found: Found = .{
+        .pack = pack,
         .standalone = standalone,
         .programs = resolved.programs,
         .layout_scope = resolved.layout_scope,

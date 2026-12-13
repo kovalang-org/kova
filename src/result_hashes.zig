@@ -30,6 +30,7 @@ pub const State = struct {
     a: Allocator,
     contain: bool = false,
     dumping: bool = false,
+    all_fragments: bool = false,
     only: bool = false,
     reads: u64 = 0,
     outside: u64 = 0,
@@ -62,10 +63,10 @@ pub const State = struct {
         s.image_key = null;
     }
 
-    pub fn begin(s: *State, arena: Allocator, table: *const tables.Table, units: []const @import("checker.zig").Unit, files: []const tables.FileScope, target: @import("target.zig").Target) !void {
+    pub fn begin(s: *State, arena: Allocator, table: *const tables.Table, units: []const @import("checker.zig").Unit, files: []const tables.FileScope, target: @import("target.zig").Target, linked: ?[]const ?@import("std_pack.zig").Record) !void {
         const now = @import("host/clock.zig").processCpuNs;
         const start = now();
-        s.keys = try fp.build(arena, table, units, files, target, s.std_key, s.summaries_only);
+        s.keys = try fp.build(arena, table, units, files, target, s.std_key, s.summaries_only, linked);
         const keys = &s.keys.?;
         try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
         if (s.contain) try keys.initCommon();
@@ -479,7 +480,7 @@ pub fn prepareRecipes(p: *const plan.Plan) !void {
     names.clearRetainingCapacity();
     s.operator_calls.clearRetainingCapacity();
     s.image_key = null;
-    for (p.entries.items) |e| try names.put(s.a, e.name, e.function);
+    for (p.entries.items) |e| if (p.module.functionAt(e.function).pack_flags == null) try names.put(s.a, e.name, e.function);
     for (p.exports.items) |e| try names.put(s.a, e.name, e.function);
     for (p.callbacks.items) |cb| switch (cb.target) {
         .kova => |target| try names.put(s.a, cb.name, target.function),
@@ -493,10 +494,11 @@ pub fn prepareRecipes(p: *const plan.Plan) !void {
     for (p.tasks.items) |t| for (t.names) |n| try names.put(s.a, n, t.parent);
     const recipes = &s.recipes;
     recipes.clearRetainingCapacity();
-    for (p.key_recipes.items) |r| try recipes.put(s.a, r.name, try recipeKey(keys, &.{r.ty}));
-    for (p.clone_recipes.items) |r| if (r.body) |body| try recipes.put(s.a, r.name, try recipeKey(keys, &.{body.stored.source}));
-    for (p.display_entries.items) |r| try recipes.put(s.a, r.name, try recipeKey(keys, &.{r.key.ty.source}));
+    for (p.key_recipes.items) |r| if (!p.packedName(r.name)) try recipes.put(s.a, r.name, try recipeKey(keys, &.{r.ty}));
+    for (p.clone_recipes.items) |r| if (r.body) |body| if (!p.packedName(r.name)) try recipes.put(s.a, r.name, try recipeKey(keys, &.{body.stored.source}));
+    for (p.display_entries.items) |r| if (!p.packedName(r.name)) try recipes.put(s.a, r.name, try recipeKey(keys, &.{r.key.ty.source}));
     for (p.cleanup.steps.items) |step| {
+        if (p.packedName(step.name)) continue;
         const args: []const C.Type = switch (step.body) {
             .drop, .boxed => |id| &.{p.cleanup.jobs.items[id].ty.source},
             .release, .leave_std => &.{},
@@ -509,11 +511,13 @@ pub fn prepareRecipes(p: *const plan.Plan) !void {
             .equal, .hash => p.key_recipes.items[visit.id].name,
             .clone => p.clone_recipes.items[visit.id].name,
         };
-        try recipes.put(s.a, visit.name, recipes.get(parent).?);
+        // A packed recursive stub always carries its visit.
+        if (recipes.get(parent)) |key| try recipes.put(s.a, visit.name, key);
     }
     var witnesses = p.witness_index.iterator();
     while (witnesses.next()) |row| {
         const r = p.witness_tables.items[@backingInt(row.value_ptr.*)];
+        if (p.packedName(r.name)) continue;
         const table = p.module.tables[row.key_ptr.*];
         const key = try recipeKey(keys, &.{ .ofNamed(table.iface), table.impl });
         try recipes.put(s.a, r.name, key);
@@ -603,8 +607,9 @@ pub fn noteFragments(p: *const plan.Plan, fragments: []const image.Fragment) !vo
             .global, .exported => |d| break d.name,
             else => {},
         } else continue;
-        const key = fragmentKey(s, p, own) orelse continue;
-        const l = try std.fmt.allocPrint(s.a, "{s}|{s}\t{x}", .{ own.scope, own.spelling, &key });
+        const key = if (f.from_pack) null else fragmentKey(s, p, own);
+        if (key == null and !f.from_pack and !s.all_fragments) continue;
+        const l = if (key) |k| try std.fmt.allocPrint(s.a, "{s}|{s}\t{x}", .{ own.scope, own.spelling, &k }) else try std.fmt.allocPrint(s.a, "{s}|{s}\t{s}:{s}:{s}|{s}", .{ own.scope, own.spelling, if (f.from_pack) "pack" else "raw", form, own.scope, own.spelling });
         var code: Blake3 = .init(.{});
         var data: Blake3 = .init(.{});
         var pc: Blake3 = .init(.{});

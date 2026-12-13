@@ -135,6 +135,7 @@ fn foundTarget(resolved: target.Target) Found {
 /// What `compile` finds of the packages besides the module: the name `kova.toml` gives,
 /// if there is one, and what the `[c]` of each package of the build asks for.
 pub const Found = struct {
+    pack: ?*const @import("../std_pack.zig").Installed = null,
     name: ?[]const u8 = null,
     standalone: ?[]const u8 = null,
     programs: package.Programs = .all,
@@ -516,6 +517,11 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     const timer = @import("../facts_census.zig").cpuNow;
     const check_start = if (facts_census != null) timer() else 0;
     var checking: checker.CheckOptions = .{
+        // Package C needs a system link. Mark validation also needs the
+        // checker's conservative call edges, not just code relocations.
+        .pack = if (found.pack != null and found.c.sources.len == 0 and found.c.libs.len == 0 and !ownMarks(units) and for (units) |u| {
+            if (u.c != null) break false;
+        } else try found.pack.?.matchesHeaders(std_units)) found.pack else null,
         .purpose = .fast,
         .require_std = true,
         .target = found.target,
