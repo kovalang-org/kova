@@ -36,9 +36,6 @@ pub fn write(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.M
         else => return error.StdEmissionFailed,
     };
     const bytes = try @import("../std_pack.zig").encode(a, &p, fragments);
-    var file = try std.Io.Dir.cwd().createFileAtomic(io, args[1], .{ .replace = true });
-    defer file.deinit(io);
-    try file.file.writeStreamingAll(io, bytes);
-    try file.replace(io);
+    try @import("../std_artifact.zig").install(io, args[1], bytes);
     return 0;
 }

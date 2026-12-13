@@ -389,6 +389,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
 
     const word = args[cmd_at];
     if (eq(u8, word, "--internal-std-pack")) return @import("driver/std_pack.zig").write(arena, io, env, err_out, args[cmd_at + 1 ..]);
+    if (eq(u8, word, "--internal-std-prefix-image")) return @import("driver/std_units.zig").writePrefixImage(arena, io, env, args[cmd_at + 1 ..]);
     const llvm_program = eq(u8, word, "--internal-llvm");
     const llvm_tests = eq(u8, word, "--internal-llvm-tests");
     const cmd = if (llvm_program) .build else if (llvm_tests) .@"test" else grammar.command(word, err_out) catch |err| switch (err) {
@@ -591,6 +592,7 @@ test {
     _ = @import("scratch_arena.zig");
     _ = @import("thread_owner.zig");
     _ = @import("driver/std_units.zig");
+    _ = @import("std_prefix_image.zig");
     _ = @import("driver/package_io.zig");
     _ = @import("driver/build_outputs.zig");
     _ = @import("driver/diagnose.zig");

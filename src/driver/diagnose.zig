@@ -522,10 +522,22 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     const input = try reached.checkingInput(arena, &diags, units, &checking, split);
     // Package C needs a system link. Mark validation also needs the
     // checker's conservative call edges, not just code relocations.
-    const std_units = if (checking.std_prefix) |lib| lib.units else input[units.len..];
-    checking.pack = if (found.pack != null and found.c.sources.len == 0 and found.c.libs.len == 0 and !ownMarks(units) and for (units) |u| {
+    const can_pack = found.pack != null and found.c.sources.len == 0 and found.c.libs.len == 0 and !ownMarks(units) and for (units) |u| {
         if (u.c != null) break false;
-    } else try found.pack.?.matchesHeaders(std_units)) found.pack else null;
+    } else true;
+    // Probe only: the installed container does not supply checker rows yet.
+    const probe = @import("cache_options").std_prefix_image and env.contains("KOVA_INTERNAL_STD_PREFIX_IMAGE_PROBE") and
+        internals.len == 0 and found.target.eql(@import("../host/target.zig").target) and std.meta.eql(std_texts.*, carried_texts);
+    if (can_pack or probe) {
+        const std_units = if (checking.std_prefix) |lib| lib.table.units else input[units.len..];
+        if (try @import("../std_pack.zig").headerHashes(std_units)) |hashes| {
+            if (can_pack and found.pack.?.matchesHeaders(&hashes)) checking.pack = found.pack;
+            if (probe) if (@import("../std_prefix_image.zig").Installed.open(arena, io, &hashes)) |image| {
+                defer image.close();
+                std.debug.print("std prefix image: validated {d} bytes\n", .{image.mapping.len});
+            };
+        }
+    }
     // Only std reach needs the package's name uses. A retry reparses its own trees.
     if (spans != null) {
         for (units) |*unit| unit.file.name_uses = null;

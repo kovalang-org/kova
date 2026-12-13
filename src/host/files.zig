@@ -1,5 +1,4 @@
-//! Files the host gives beyond `std.Io`'s: one in memory, and a mapping of a file that can't
-//! change, on Linux.
+//! Read-only mappings and Linux in-memory files.
 const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
@@ -18,6 +17,12 @@ pub fn memoryFile(io: Io, name: [:0]const u8) !?Io.File {
 }
 
 pub const Mapping = []align(std.heap.page_size_min) const u8;
+
+/// Unlike `Io.File.createMemoryMap`, never copy the file on mapping failure.
+/// The caller must ensure the inode is not rewritten while mapped.
+pub fn mapReadOnly(file: Io.File, size: usize) ?Mapping {
+    return posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch null;
+}
 
 /// `file`'s bytes, mapped, when the file is one fs-verity guards, which no one can change;
 /// null for any other file. `error.StreamTooLong` at `limit` bytes or more.
@@ -38,7 +43,7 @@ pub fn mapImmutable(file: Io.File, limit: u64) !?Mapping {
         return null;
     if (stat.size == 0) return null; // Let the object or archive reader diagnose empty input.
     if (stat.size >= limit) return error.StreamTooLong;
-    return posix.mmap(null, @intCast(stat.size), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch null;
+    return mapReadOnly(file, @intCast(stat.size));
 }
 
 pub fn unmap(mapping: Mapping) void {

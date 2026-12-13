@@ -64,8 +64,9 @@ def build(sha, mode, prefix):
     try:
         git('worktree', 'add', '--detach', str(tree), sha)
         queue = [str(ROOT / 'tools/heavy.sh'), 'build', '--'] if SHARED_HOST else []
-        pack = ['-Dstd-pack=true'] if '"std-pack"' in (tree / 'build.zig').read_text() else []
-        sp.run([*queue, 'zig', 'build', '-j5', f'-Doptimize={mode}', *pack,
+        script = (tree / 'build.zig').read_text()
+        options = [f'-D{name}=true' for name in ('std-pack', 'std-prefix-image') if f'"{name}"' in script]
+        sp.run([*queue, 'zig', 'build', '-j5', f'-Doptimize={mode}', *options,
                 '--prefix', str(prefix)], cwd=tree, check=True, stdout=sys.stderr)
     finally:
         if tree.exists():

@@ -57,10 +57,12 @@ See [README](README.md) for the pipeline and entry points.
 - [`result_hashes.zig`](result_hashes.zig) — `KOVA_INTERNAL_RESULT_HASHES=FILE`: sorted, tab-separated results beside their keys.
 - [`runtime_index_gen.zig`](runtime_index_gen.zig) — Host build tool: specialize the static link to each installed runtime bundle.
 - [`scratch_arena.zig`](scratch_arena.zig) — A bump arena with one user: a command's arena (`main.zig`) and the compiler's scratch that dies at a pass or body boundary.
+- [`std_artifact.zig`](std_artifact.zig) — Common header, lookup and publication of installed std packs and declarations.
 - [`std_c.zig`](std_c.zig) — Embedded `std` C headers and sources, with per-module materialization and object caching.
 - [`std_c_tables.zig`](std_c_tables.zig) — Build and load the target-only C declaration tables of embedded `std`.
 - [`std_index.zig`](std_index.zig) — An index of `std`'s files that lets a build read only the function bodies it checks (src/design/build.md, Implementation).
 - [`std_pack.zig`](std_pack.zig) — The installed standard library's development fragments.
+- [`std_prefix_image.zig`](std_prefix_image.zig) — The read-only container for the host's closed std declarations.
 - [`std_reach.zig`](std_reach.zig) — What a build reaches of `std`, part by part (src/design/build.md, Implementation): a module of `std` is reached where a file of the build names it, and a file of `std`'s names count only from the parts of it the build can use.
 - [`store.zig`](store.zig) — Machine-local, disposable cache for compiler artifacts.
 - [`target.zig`](target.zig) — The target a build is for, `Target { arch, os }`, what follows from it, the layout every target shares, and the target words of file and module names (design/modules.md, Platform differences).
@@ -284,7 +286,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`case_group.zig`](host/case_group.zig) — Case containment.
 - [`clock.zig`](host/clock.zig) — The host's clocks where no `Io` reaches: a monotonic time and CPU times, in the units their readers keep.
 - [`crash_note.zig`](host/crash_note.zig) — Where a process this one started crashed, on macOS: the signal and the hardware exception that raised it, if any (a `brk`, a bad access, an illegal instruction), its address and the return addresses of its frames, each named by its image and nearest symbol.
-- [`files.zig`](host/files.zig) — Files the host gives beyond `std.Io`'s: one in memory, and a mapping of a file that can't change, on Linux.
+- [`files.zig`](host/files.zig) — Read-only mappings and Linux in-memory files.
 - [`fresh_stack.zig`](host/fresh_stack.zig) — A fresh stack for a recursion as deep as the program writes it.
 - [`hosted.zig`](host/hosted.zig) — Hosted publication and launch: an image loaded in memory on the machine `kova` runs on.
 - [`launch.zig`](host/launch.zig) — CLI launch state, captured before the compiler starts its threaded I/O, on Linux and macOS.

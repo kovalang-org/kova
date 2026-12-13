@@ -175,7 +175,7 @@ pub const StdUnits = struct {
             if (p.table.list.target.eql(c.target)) return p;
         };
         const a = if (s.inputs) |inputs| inputs.arena else arena;
-        var reader: StdC = .{ .io = c.io, .env = c.env, .target = c.target };
+        var reader: StdC = .{ .io = c.io, .env = c.env, .target = c.target, .bare = c.bare };
         var producer: StdUnits = .{ .c = &reader };
         var diags: diag.List = .{ .arena = a };
         const units = try a.alloc(checker.Unit, std_files.len);
@@ -266,6 +266,21 @@ pub const StdUnits = struct {
         return null;
     }
 };
+
+/// Build from the same closed library as the in-memory path. For now only
+/// its C declaration dependencies are published, not the checker rows.
+pub fn writePrefixImage(a: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
+    const bare = args.len == 2 and std.mem.eql(u8, args[1], "--bare");
+    if (!bare and args.len != 1) return 2;
+    var c: StdC = .{ .io = io, .env = env, .target = @import("../host/target.zig").target, .bare = bare };
+    var all: StdUnits = .{ .c = &c };
+    const prefix = try all.prepare(a) orelse return error.InvalidEmbeddedStd;
+    const artifact = @import("../std_artifact.zig");
+    const headers = try @import("../std_pack.zig").headerHashes(prefix.table.units) orelse return error.InvalidEmbeddedStd;
+    const bytes = try @import("../std_prefix_image.zig").encode(a, &headers, .initFill(""));
+    try artifact.install(io, args[0], bytes);
+    return 0;
+}
 
 /// Whether `diags` holds an error in `std`'s own source, which a change to it in progress has.
 pub fn stdError(diags: []const diag.Diagnostic) bool {

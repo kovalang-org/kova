@@ -57,8 +57,10 @@ pub fn build(b: *std.Build) !void {
     kova.root_module.addOptions("build_options", build_options);
     const bare_pack = b.option(bool, "bare-std-pack", "Install the standard library packs for a machine without system headers") orelse false;
     const std_pack = (b.option(bool, "std-pack", "Install precompiled development code for the host standard library") orelse false) or bare_pack;
+    const prefix_image = b.option(bool, "std-prefix-image", "Install the host standard library declarations image") orelse false;
     const cache_options = b.addOptions();
     cache_options.addOption(bool, "std_pack", std_pack);
+    cache_options.addOption(bool, "std_prefix_image", prefix_image);
     cache_options.addOption(bool, "body_store", kstash != null);
     if (kstash) |archive| {
         const header = b.addTranslateC(.{
@@ -134,10 +136,13 @@ pub fn build(b: *std.Build) !void {
             const pack = b.addRunArtifact(kova);
             pack.addArgs(&.{ "--internal-std-pack", form });
             const name = b.fmt("std-{s}.pack", .{form});
-            const output = pack.addOutputFileArg(name);
-            if (bare_pack) pack.addArg("--bare");
-            b.getInstallStep().dependOn(&b.addInstallBinFile(output, b.fmt("kova-runtime/{s}", .{name})).step);
+            installStdFile(b, pack, name, bare_pack);
         }
+    }
+    if (prefix_image) {
+        const image = b.addRunArtifact(kova);
+        image.addArg("--internal-std-prefix-image");
+        installStdFile(b, image, "std-prefix.image", bare_pack);
     }
     installCommit(b, kova);
     try precompileSupport(b, target, c_modules.items, cache_options, compiler);
@@ -471,6 +476,12 @@ fn docTopicsModule(b: *std.Build) !*std.Build.Module {
     try src.writer.writeAll("};\n");
     const root_file = wf.add("topics_data.zig", src.written());
     return b.createModule(.{ .root_source_file = root_file });
+}
+
+fn installStdFile(b: *std.Build, run: *std.Build.Step.Run, name: []const u8, bare: bool) void {
+    const output = run.addOutputFileArg(name);
+    if (bare) run.addArg("--bare");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(output, b.fmt("kova-runtime/{s}", .{name})).step);
 }
 
 // Content identity, not the checkout path, Git HEAD, or a manually bumped version.

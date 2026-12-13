@@ -6,7 +6,10 @@ const A = std.mem.Allocator;
 const image = @import("native/image.zig");
 const wire = @import("native/wire.zig");
 const store = @import("store.zig");
-const host = @import("host/target.zig");
+const artifact = @import("std_artifact.zig");
+const header = artifact.header;
+const word = artifact.word;
+const put = artifact.put;
 const Plan = @import("core/plan.zig").Plan;
 
 pub const Form = enum {
@@ -14,11 +17,7 @@ pub const Form = enum {
     written,
 
     fn stamp(form: Form) store.Key {
-        // The build identity covers the compiler, embedded std and demand list.
-        var key = store.KeyBuilder.init(@import("cache_options").compiler, "std code pack", "2");
-        // A plain install over an opted-in one must ignore the leftover files.
-        key.add(&.{@intFromBool(@import("cache_options").std_pack)});
-        key.add(host.target.name());
+        var key = artifact.stamp("std code pack", "2", @import("cache_options").std_pack);
         key.add(@tagName(form));
         key.add(&.{ 0, 0, 1 }); // no handoff or checking heap, development operators
         return key.finish();
@@ -41,22 +40,26 @@ pub const Flags = packed struct(u32) {
 
 const fp = @import("checker/fingerprints.zig");
 const std_c = @import("std_c.zig");
-const Headers = [std_c.modules.len]fp.Fp;
-const header = 40 + @sizeOf(Headers); // stamp, size, slot count, C table fingerprints
+// Embedded c.h can include host headers. Hash the resolved declarations
+// once per library, without loading a header just for this check.
+pub const HeaderHashes = artifact.HeaderHashes;
+pub fn headerHashes(units: []const @import("checker.zig").Unit) !?HeaderHashes {
+    var hashes: HeaderHashes = @splat(null);
+    for (units) |unit| {
+        const h = unit.c orelse continue;
+        const i = std_c.moduleOf(h.shown) orelse return null;
+        if (hashes[i] != null) continue;
+        if (h.table == null or h.table.?.errors.len != 0) return null;
+        hashes[i] = try fp.headerFingerprint(&h.table.?);
+    }
+    return hashes;
+}
 
 fn hash(scope: []const u8, spelling: []const u8) usize {
     var h = std.hash.Wyhash.init(0);
     h.update(scope);
     h.update(spelling);
     return h.final();
-}
-
-fn word(bytes: []const u8, at: usize) u32 {
-    return std.mem.readInt(u32, bytes[at..][0..4], .little);
-}
-
-fn put(bytes: []u8, at: usize, n: usize) void {
-    std.mem.writeInt(u32, bytes[at..][0..4], @intCast(n), .little);
 }
 
 pub const Record = struct {
@@ -71,8 +74,7 @@ pub const Pack = struct {
     slots: usize,
 
     fn init(bytes: []const u8, form: Form) ?Pack {
-        if (bytes.len < header or !std.mem.eql(u8, bytes[0..32], &form.stamp()) or word(bytes, 32) != bytes.len) return null;
-        const slots = word(bytes, 36);
+        const slots = artifact.directoryCount(bytes, form.stamp()) orelse return null;
         if (slots == 0 or slots > (bytes.len - header) / 4) return null;
         return .{ .bytes = bytes, .slots = slots };
     }
@@ -105,12 +107,9 @@ pub const Installed = struct {
         const dir = std.process.executableDirPathAlloc(io, a) catch return result;
         for (std.enums.values(Form)) |form| {
             if (written and form == .hosted) continue;
-            const path = std.fs.path.join(a, &.{ dir, "kova-runtime", if (form == .written) "std-written.pack" else "std-hosted.pack" }) catch continue;
-            const file = Io.Dir.cwd().openFile(io, path, .{}) catch continue;
-            defer file.close(io);
-            const size = file.length(io) catch continue;
-            if (size < header or size > std.math.maxInt(u32)) continue;
-            var mm = file.createMemoryMap(io, .{ .len = size, .protection = .{ .read = true }, .populate = false }) catch continue;
+            const input = artifact.open(a, io, dir, if (form == .written) "std-written.pack" else "std-hosted.pack") catch continue;
+            defer input.file.close(io);
+            var mm = input.file.createMemoryMap(io, .{ .len = input.size, .protection = .{ .read = true }, .populate = false }) catch continue;
             const pack = Pack.init(mm.memory, form) orelse {
                 mm.destroy(io);
                 continue;
@@ -121,22 +120,10 @@ pub const Installed = struct {
         return result;
     }
 
-    // Embedded c.h can include host headers. Compare the declarations seen
-    // when writing each pack, but never load a header just for this check.
-    pub fn matchesHeaders(s: *const Installed, units: []const @import("checker.zig").Unit) !bool {
-        var seen: [std_c.modules.len]bool = @splat(false);
-        for (units) |unit| {
-            const h = unit.c orelse continue;
-            const i = std_c.moduleOf(h.shown) orelse return false;
-            if (seen[i]) continue;
-            seen[i] = true;
-            if (h.table == null or h.table.?.errors.len != 0) return false;
-            const digest = try fp.headerFingerprint(&h.table.?);
-            const offset = 40 + i * digest.len;
-            for (s.packs.values) |item| if (item) |pack| {
-                if (!std.mem.eql(u8, &digest, pack.bytes[offset..][0..digest.len])) return false;
-            };
-        }
+    pub fn matchesHeaders(s: *const Installed, hashes: *const HeaderHashes) bool {
+        for (s.packs.values) |item| if (item) |pack| {
+            if (!artifact.matchesHeaders(pack.bytes, hashes)) return false;
+        };
         return true;
     }
 
@@ -239,11 +226,9 @@ pub fn encode(a: A, p: *const Plan, fragments: []const image.Fragment) ![]const 
     const w = &out.writer;
     const form: Form = if (p.hosted()) .hosted else .written;
     const slots = fragments.len * 2 + 1;
-    try w.writeAll(&form.stamp());
-    try wire.putCountPair(w, 0, slots);
-    var headers: Headers = @splat(@splat(0));
+    var headers: HeaderHashes = @splat(null);
     for (p.module.c_headers) |h| headers[std_c.moduleOf(h.shown).?] = try fp.headerFingerprint(h.table);
-    try w.writeAll(std.mem.asBytes(&headers));
+    try artifact.writeHeader(w, form.stamp(), slots, &headers);
     try w.splatByteAll(0, slots * 4);
     // The checker probes declarations, not just the definitions the linker
     // will pull. Keep even colliding names out of the fragment pages.
@@ -263,6 +248,6 @@ pub fn encode(a: A, p: *const Plan, fragments: []const image.Fragment) ![]const 
         put(w.buffered(), e.body_patch, w.end);
         try wire.writeFragment(w, f);
     }
-    put(w.buffered(), 32, w.end);
+    try artifact.finish(w);
     return out.written();
 }
