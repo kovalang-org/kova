@@ -509,7 +509,7 @@ test "an object Apple's ld links: calls, pages, GOT loads, pointers and differen
             return &out;
         }
     }.of;
-    const f: image.Name = .{ .scope = "app", .spelling = "f" };
+    const f: image.Name = .init("app", "f");
     const main: image.Fragment = .{
         .sections = &.{
             // bl ext; adrp x0, text+2; add x0, x0; adrp x1, kova_x; add x1, x1; bl f; ret
@@ -518,10 +518,10 @@ test "an object Apple's ld links: calls, pages, GOT loads, pointers and differen
             .{ .permissions = .read_only, .alignment = .@"8", .bytes = &(@as([8]u8, @splat(0)) ++ @as([8]u8, @splat(0))) },
         },
         .symbols = &.{
-            .{ .linkage = .{ .exported = .{ .name = .{ .scope = "C", .spelling = "main" }, .range = .{ .section = 0, .size = 28 } } } },
-            .{ .linkage = .{ .imported = .{ .scope = "C", .spelling = "ext" } } },
+            .{ .linkage = .{ .exported = .{ .name = .init("C", "main"), .range = .{ .section = 0, .size = 28 } } } },
+            .{ .linkage = .{ .imported = .init("C", "ext") } },
             .{ .linkage = .{ .local = .{ .section = 1, .offset = 2, .size = 6 } } },
-            .{ .linkage = .{ .imported = .{ .scope = "runtime", .spelling = "kova_x" } } },
+            .{ .linkage = .{ .imported = .init("runtime", "kova_x") } },
             .{ .linkage = .{ .imported = f } },
         },
         .fixups = &.{
@@ -599,8 +599,8 @@ test "a second C name in a fragment section is refused, as it would split the se
         const body: image.Fragment = .{
             .sections = &.{.{ .permissions = .code, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6, 0xc0, 0x03, 0x5f, 0xd6 } }},
             .symbols = &.{
-                .{ .linkage = .{ .exported = .{ .name = .{ .scope = "C", .spelling = "first" }, .range = .{ .section = 0, .size = 4 } } } },
-                .{ .linkage = .{ .exported = .{ .name = .{ .scope = "C", .spelling = "second" }, .range = .{ .section = 0, .offset = offset, .size = 4 } } } },
+                .{ .linkage = .{ .exported = .{ .name = .init("C", "first"), .range = .{ .section = 0, .size = 4 } } } },
+                .{ .linkage = .{ .exported = .{ .name = .init("C", "second"), .range = .{ .section = 0, .offset = offset, .size = 4 } } } },
             },
             .fixups = &.{},
         };

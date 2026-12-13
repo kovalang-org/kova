@@ -602,7 +602,7 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
     // bytes depend on: the compiler, the machine, the runtime's flavour, the installed
     // inputs (by path, inode, size, mtime and ctime: an install or an edit changes one) and
     // the names.
-    var key = store.KeyBuilder.init(@import("cache_options").compiler, "runtime link", "1");
+    var key = store.KeyBuilder.init(@import("cache_options").compiler, "runtime link", "2");
     for ([_][]const u8{ @tagName(machine.target.arch), @tagName(machine.target.os), @tagName(machine.libc), @tagName(mode), @tagName(backend), if (checked_heap) "checking heap" else "" }) |word| key.add(word);
     interface.hash(&key);
     const stamps = try inputStamps(a, io, bin, inputs.slice());

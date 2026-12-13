@@ -1229,7 +1229,7 @@ test "a loop body linked with a bare entry exits with its result" {
     g.end(.{ .ret = try g.emit(.{ .int = .{ .bits = 8, .signed = false } }, .{ .convert = rest }) });
 
     const m = try M.select(&g, .{ .rules = &E.rules });
-    const name: image.Name = .{ .scope = "test", .spelling = "main" };
+    const name: image.Name = .init("test", "main");
     const bindings: Bindings = .{ .private = &.{}, .imports = &.{}, .callbacks = &.{}, .outlines = &.{}, .closures = &.{}, .shapes = &.{}, .import_shapes = &.{}, .pic = false, .hosted = false };
     var gap: Gap = .{ .what = "" };
     var constants: Constant.Pool = .{ .a = a, .pointer = Kind.abs64.tag() };
@@ -1285,7 +1285,7 @@ test "a conditional branch past 1 MiB goes over a `b`" {
     const bindings: Bindings = .{ .private = &.{}, .imports = &.{}, .callbacks = &.{}, .outlines = &.{}, .closures = &.{}, .shapes = &.{}, .import_shapes = &.{}, .pic = false, .hosted = false };
     var gap: Gap = .{ .what = "" };
     var constants: Constant.Pool = .{ .a = a, .pointer = Kind.abs64.tag() };
-    const f = try fragment(a, &m, .{ .scope = "test", .spelling = "f" }, bindings, &constants, .fast, &gap);
+    const f = try fragment(a, &m, .init("test", "f"), bindings, &constants, .fast, &gap);
     const bytes = f.sections[0].bytes;
     const words = try a.alloc(u32, bytes.len / 4);
     for (words, 0..) |*w, k| w.* = std.mem.readInt(u32, bytes[4 * k ..][0..4], .little);
@@ -1312,7 +1312,7 @@ test "a frame record past `stp`'s reach and a 12-bit offset goes through x16, ne
     const bindings: Bindings = .{ .private = &.{}, .imports = &.{}, .callbacks = &.{}, .outlines = &.{}, .closures = &.{}, .shapes = &.{}, .import_shapes = &.{}, .pic = false, .hosted = false };
     var gap: Gap = .{ .what = "" };
     var constants: Constant.Pool = .{ .a = a, .pointer = Kind.abs64.tag() };
-    const f = try fragment(a, &m, .{ .scope = "test", .spelling = "f" }, bindings, &constants, .fast, &gap);
+    const f = try fragment(a, &m, .init("test", "f"), bindings, &constants, .fast, &gap);
     const code = f.sections[0].bytes;
     // The record's address in x16 by two immediates, stored there, then x29 from it; the
     // epilogue loads it back from x29 as `sp`.

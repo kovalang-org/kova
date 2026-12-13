@@ -104,7 +104,7 @@ pub const Machine = struct {
 
     fn staticName(name: image.Name) image.Name {
         // Bind the hosted spellings to static C definitions, not to a DSO.
-        return if (std.mem.eql(u8, name.scope, "runtime") or std.mem.startsWith(u8, name.scope, symbols.std_c_prefix)) input.cName(name.spelling) else name;
+        return if (std.mem.eql(u8, name.scope, "runtime") or std.mem.startsWith(u8, name.scope, symbols.std_c_prefix)) name.inScope("C") else name;
     }
 
     /// The fixup that stores a symbol's absolute address in a pointer-sized slot.
@@ -140,8 +140,8 @@ const musl_synthetic = [_]binding.Policy.Synthetic{
 
 const macho_synthetic = [_]binding.Policy.Synthetic{
     // The development PC table's rows, as Apple's linker bounds a section (`os/darwin/system.h`).
-    .{ .name = .{ .scope = "Mach-O", .spelling = "section$start$__TEXT$__kova_pc" }, .value = .{ .synthetic = @fromBackingInt(@backingInt(Boundary.pc_start)) } },
-    .{ .name = .{ .scope = "Mach-O", .spelling = "section$end$__TEXT$__kova_pc" }, .value = .{ .synthetic = @fromBackingInt(@backingInt(Boundary.pc_end)) } },
+    .{ .name = .init("Mach-O", "section$start$__TEXT$__kova_pc"), .value = .{ .synthetic = @fromBackingInt(@backingInt(Boundary.pc_start)) } },
+    .{ .name = .init("Mach-O", "section$end$__TEXT$__kova_pc"), .value = .{ .synthetic = @fromBackingInt(@backingInt(Boundary.pc_end)) } },
     // The image's own header, as Apple's linker defines it: what `__cxa_atexit` is handed
     // for a C++ static's destructor (mimalloc's, in the runtime). `libSystem` has none.
     arrayBoundary("__dso_handle", .header),

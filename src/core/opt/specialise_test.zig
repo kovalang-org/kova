@@ -15,7 +15,7 @@ const callback: G.Shape = .{ .params = &.{.ptr}, .result = G.word };
 const wrapper: G.Shape = .{ .params = &.{ .ptr, .ptr }, .result = G.word };
 
 fn index(g: *const G.Graph, entries: []const G.Shape) !Ix.Index {
-    return @import("../verify.zig").indexed(.{ .scope = "opt", .spelling = "specialise fixture" }, g, entries, &.{}, 0, 0, 2, 0);
+    return @import("../verify.zig").indexed(.init("opt", "specialise fixture"), g, entries, &.{}, 0, 0, 2, 0);
 }
 
 const Resolver = struct {

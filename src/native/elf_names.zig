@@ -7,7 +7,7 @@ pub fn write(w: *Writer, name: image.Name) Writer.Error!void {
     const scope = name.scope;
     if (std.mem.eql(u8, scope, "C")) return w.writeAll(name.spelling);
     if (std.mem.eql(u8, scope, "kova")) {
-        if (Declaration.parse(name.spelling)) |d| return d.writeName(w, name.spelling);
+        if (Declaration.parse(name.spelling)) |d| return d.writeName(w, name.hash);
     }
     const specialization = std.mem.eql(u8, scope, "kova specialization");
     const closure = std.mem.eql(u8, scope, "kova closure");
@@ -16,18 +16,19 @@ pub fn write(w: *Writer, name: image.Name) Writer.Error!void {
         var key: Key = .{ .rest = name.spelling };
         const parent = if (specialization) key.part() else lexicalParent(&key);
         if (parent) |p| if (Declaration.parse(p)) |d| {
-            try d.writeName(w, p);
-            return w.print("${s}.{x}", .{ if (specialization) "spec" else if (closure) "closure" else "loop", digest(name.spelling) });
+            try d.writeName(w, digest(p));
+            return w.print("${s}.{x}", .{ if (specialization) "spec" else if (closure) "closure" else "loop", name.hash });
         };
-        return w.print("{s}.{x}", .{ if (specialization) "kova.spec" else if (closure) "kova.closure" else "kova.loop", digest(name.spelling) });
+        return w.print("{s}.{x}", .{ if (specialization) "kova.spec" else if (closure) "kova.closure" else "kova.loop", name.hash });
     }
     try word(w, scope);
     try w.writeByte('.');
     try word(w, name.spelling);
 }
 
+/// The digest of a spelling, as its name carries it (`image.Name.hash`).
 fn digest(bytes: []const u8) u64 {
-    return std.hash.Wyhash.hash(0, bytes);
+    return image.Name.hashOf(bytes);
 }
 
 fn word(w: *Writer, bytes: []const u8) Writer.Error!void {
@@ -119,7 +120,8 @@ const Declaration = struct {
         return .{ .module = module, .owner = owner, .function = function, .kind = kind, .instance = instance };
     }
 
-    fn writeName(d: Declaration, w: *Writer, key: []const u8) Writer.Error!void {
+    /// `key_digest`: the digest of the whole key, which tells instances apart.
+    fn writeName(d: Declaration, w: *Writer, key_digest: u64) Writer.Error!void {
         try w.print("{s}::", .{d.module});
         if (d.owner.len != 0) try w.print("{s}.", .{d.owner});
         if (d.kind == 'X') {
@@ -132,7 +134,7 @@ const Declaration = struct {
             'V' => try w.writeAll("$dispatch"),
             else => {},
         }
-        if (d.instance) try w.print("${x}", .{digest(key)});
+        if (d.instance) try w.print("${x}", .{key_digest});
     }
 };
 
@@ -140,20 +142,20 @@ test "symbol names keep the readable declaration and distinguish instances" {
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     const plain = "FS9:std::sortMS9:std::sort4:List4:sort";
-    try write(&out.writer, .{ .scope = "kova", .spelling = plain });
+    try write(&out.writer, .init("kova", plain));
     try std.testing.expectEqualStrings("std::sort::List.sort", out.written());
     out.clearRetainingCapacity();
-    try write(&out.writer, .{ .scope = "kova", .spelling = "FP3:pkg8:pkg::modN4:func" });
+    try write(&out.writer, .init("kova", "FP3:pkg8:pkg::modN4:func"));
     try std.testing.expectEqualStrings("pkg::mod::func", out.written());
     out.clearRetainingCapacity();
-    try write(&out.writer, .{ .scope = "kova", .spelling = "XP5:probe5:probe10:a bad read" });
+    try write(&out.writer, .init("kova", "XP5:probe5:probe10:a bad read"));
     try std.testing.expectEqualStrings("probe::test.a_bad_read", out.written());
     out.clearRetainingCapacity();
     const one = std.fmt.comptimePrint("I{d}:{s}1:B2:u8", .{ plain.len, plain });
-    try write(&out.writer, .{ .scope = "kova", .spelling = one });
+    try write(&out.writer, .init("kova", one));
     const len = out.written().len;
     try out.writer.writeByte(0);
-    try write(&out.writer, .{ .scope = "kova", .spelling = std.fmt.comptimePrint("I{d}:{s}1:B3:u16", .{ plain.len, plain }) });
+    try write(&out.writer, .init("kova", std.fmt.comptimePrint("I{d}:{s}1:B3:u16", .{ plain.len, plain })));
     const first = out.written()[0..len];
     const second = out.written()[len + 1 ..];
     try std.testing.expect(std.mem.startsWith(u8, first, "std::sort::List.sort$"));

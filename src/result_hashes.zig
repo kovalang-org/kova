@@ -777,7 +777,7 @@ fn allowed(s: *State, own: image.Name) bool {
 fn familyKey(s: *State, keys: *const fp.Keys, recipes: *image.NameMap(fp.Body), image_key: *?store.Key, p: *const plan.Plan, own: image.Name) ?store.Key {
     const body = if (s.functions.get(own)) |i| keys.body(i) else recipes.getPtr(own) orelse return null;
     if (!eligible(keys, body)) return null;
-    var k = store.KeyBuilder.init(imageKey(keys.base, image_key, p), "fragment", "1");
+    var k = store.KeyBuilder.init(imageKey(keys.base, image_key, p), "fragment", "2");
     k.add(&body.key);
     k.add(own.scope);
     k.add(own.spelling);

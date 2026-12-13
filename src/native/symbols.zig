@@ -3,7 +3,7 @@ const std = @import("std");
 const image = @import("image.zig");
 
 pub fn runtime(spelling: [:0]const u8) image.Name {
-    return .{ .scope = "runtime", .spelling = spelling };
+    return .init("runtime", spelling);
 }
 
 /// The word of the runtime's that holds the hash seed: the one piece of the runtime's data
@@ -20,10 +20,10 @@ pub const foreign_scope = "foreign";
 pub const std_c_prefix = "std-c:";
 
 pub fn foreign(a: std.mem.Allocator, spelling: []const u8, std_module: ?[]const u8) std.mem.Allocator.Error!image.Name {
-    return .{
-        .scope = if (std_module) |m| try std.mem.concat(a, u8, &.{ std_c_prefix, m }) else foreign_scope,
-        .spelling = try a.dupeSentinel(u8, spelling, 0),
-    };
+    return .init(
+        if (std_module) |m| try std.mem.concat(a, u8, &.{ std_c_prefix, m }) else foreign_scope,
+        try a.dupeSentinel(u8, spelling, 0),
+    );
 }
 
 /// A private side bridge and a verbatim import can have the same logical

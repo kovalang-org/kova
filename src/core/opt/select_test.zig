@@ -11,7 +11,7 @@ const x: G.Value = @fromBackingInt(1);
 const y: G.Value = @fromBackingInt(2);
 
 fn index(g: *const G.Graph) !Ix.Index {
-    return Verify.indexed(.{ .scope = "select", .spelling = "fixture" }, g, &.{}, &.{}, 0, 0, 0, 0);
+    return Verify.indexed(.init("select", "fixture"), g, &.{}, &.{}, 0, 0, 0, 0);
 }
 
 fn form(g: *const G.Graph, expected: u32) !?G.Graph {

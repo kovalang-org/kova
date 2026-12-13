@@ -83,7 +83,7 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
         .imported => |raw| if (prop.value == .regular) {
             // Clang may introduce libc imports when lowering LLVM memory operations.
             sym.linkage.imported = if (sink.m.links.get(raw.spelling)) |link| link.name else for ([_][:0]const u8{ "memcpy", "memmove", "memset", "bcmp" }) |libc| {
-                if (std.mem.eql(u8, raw.spelling, libc)) break image.Name{ .scope = if (p.hostedTests()) "runtime" else "C", .spelling = libc };
+                if (std.mem.eql(u8, raw.spelling, libc)) break image.Name.init(if (p.hostedTests()) "runtime" else "C", libc);
             } else {
                 try stderr.print("error[llvm-oracle]: unexpected import {s}\n", .{raw.spelling});
                 return null;

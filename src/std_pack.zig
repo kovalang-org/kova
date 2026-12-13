@@ -17,7 +17,7 @@ pub const Form = enum {
     written,
 
     fn stamp(form: Form) store.Key {
-        var key = artifact.stamp("std code pack", "2");
+        var key = artifact.stamp("std code pack", "3");
         key.add(@tagName(form));
         key.add(&.{ 0, 0, 1 }); // no handoff or checking heap, development operators
         return key.finish();
@@ -55,13 +55,6 @@ pub fn headerHashes(units: []const @import("checker.zig").Unit) !?HeaderHashes {
     return hashes;
 }
 
-fn hash(scope: []const u8, spelling: []const u8) usize {
-    var h = std.hash.Wyhash.init(0);
-    h.update(scope);
-    h.update(spelling);
-    return h.final();
-}
-
 pub const Record = struct {
     name: []const u8,
     flags: Flags,
@@ -79,8 +72,13 @@ pub const Pack = struct {
         return .{ .bytes = bytes, .slots = slots };
     }
 
-    pub fn lookup(pack: Pack, scope: []const u8, spelling: []const u8) ?Record {
-        var i = hash(scope, spelling) % pack.slots;
+    /// A name's slot starts from the hash it carries (`image.Name.hash`), so a lookup hashes nothing.
+    pub fn lookup(pack: Pack, name: image.Name) ?Record {
+        return pack.find(name.scope, name.spelling, name.hash);
+    }
+
+    fn find(pack: Pack, scope: []const u8, spelling: []const u8, hash: u64) ?Record {
+        var i = hash % pack.slots;
         for (0..pack.slots) |_| {
             const at = word(pack.bytes, header + i * 4);
             if (at == 0 or at >= pack.bytes.len) return null;
@@ -131,8 +129,9 @@ pub const Installed = struct {
     // checking a function if it is available in either eventual form.
     pub fn function(s: *const Installed, id: ?[]const u8) ?Record {
         const name = id orelse return null;
-        const record = s.packs.get(.written).?.lookup("kova", name) orelse return null;
-        if (s.packs.get(.hosted)) |other| _ = other.lookup("kova", name) orelse return null;
+        const hash = image.Name.hashOf(name);
+        const record = s.packs.get(.written).?.find("kova", name, hash) orelse return null;
+        if (s.packs.get(.hosted)) |other| _ = other.find("kova", name, hash) orelse return null;
         return record;
     }
 
@@ -150,7 +149,7 @@ pub const Link = struct {
     seen: image.NameMap(void) = .empty,
 
     pub fn request(l: *Link, a: A, name: image.Name) !bool {
-        const r = l.pack.lookup(name.scope, name.spelling) orelse return false;
+        const r = l.pack.lookup(name) orelse return false;
         if (!(try l.seen.getOrPut(a, name)).found_existing) try l.queue.append(a, r.body);
         return true;
     }
@@ -234,7 +233,7 @@ pub fn encode(a: A, p: *const Plan, fragments: []const image.Fragment) ![]const 
     // will pull. Keep even colliding names out of the fragment pages.
     for (fragments, entries) |f, *e| {
         const n = f.symbols[0].linkage.global.name;
-        var slot = hash(n.scope, n.spelling) % slots;
+        var slot = n.hash % slots;
         while (word(out.written(), header + slot * 4) != 0) slot = (slot + 1) % slots;
         put(w.buffered(), header + slot * 4, w.end);
         try wire.putBytes(w, n.scope);

@@ -51,16 +51,36 @@ pub const Section = struct {
 pub const Name = struct {
     scope: []const u8,
     spelling: [:0]const u8,
+    /// `hashOf(spelling)`, worked out once where the name is made, or read with it, and
+    /// carried: a link looks a name up once for each symbol that names it, and a map keyed
+    /// by names never hashes one again. The scope is left out, so a name moved to another
+    /// scope keeps it.
+    hash: u64,
+
+    pub fn init(scope: []const u8, spelling: [:0]const u8) Name {
+        return .{ .scope = scope, .spelling = spelling, .hash = hashOf(spelling) };
+    }
+
+    pub fn hashOf(spelling: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, spelling);
+    }
+
+    /// The same spelling in `scope`.
+    pub fn inScope(n: Name, scope: []const u8) Name {
+        return .{ .scope = scope, .spelling = n.spelling, .hash = n.hash };
+    }
 };
 pub const NameContext = struct {
     pub fn hash(_: NameContext, n: Name) u64 {
-        var h = std.hash.Wyhash.init(0);
-        h.update(n.scope);
-        h.update(n.spelling);
-        return h.final();
+        if (std.debug.runtime_safety) std.debug.assert(n.hash == Name.hashOf(n.spelling));
+        return n.hash;
     }
     pub fn eql(_: NameContext, x: Name, y: Name) bool {
-        return std.mem.eql(u8, x.scope, y.scope) and std.mem.eql(u8, x.spelling, y.spelling);
+        if (x.hash != y.hash) {
+            if (std.debug.runtime_safety) std.debug.assert(!std.mem.eql(u8, x.spelling, y.spelling));
+            return false;
+        }
+        return std.mem.eql(u8, x.spelling, y.spelling) and std.mem.eql(u8, x.scope, y.scope);
     }
 };
 

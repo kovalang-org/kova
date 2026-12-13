@@ -57,7 +57,7 @@ pub const Symbol = struct {
 };
 
 pub fn cName(spelling: [:0]const u8) image.Name {
-    return .{ .scope = "C", .spelling = spelling };
+    return .init("C", spelling);
 }
 
 pub const ReadError = std.mem.Allocator.Error || error{ InvalidObject, UnsupportedObject };

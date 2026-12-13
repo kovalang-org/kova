@@ -23,7 +23,7 @@ const macho_object = @import("macho_object.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-const magic = "KOVARTL\x01";
+const magic = "KOVARTL\x02";
 
 /// The names generated code binds the runtime by, qualified, sorted and each once.
 pub const Interface = struct {
@@ -346,14 +346,14 @@ test "the runtime interface counts qualified names once and excludes program bin
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const runtime = @import("symbols.zig").runtime;
-    const boundary: image.Name = .{ .scope = macho_object.scope, .spelling = "boundary" };
+    const boundary: image.Name = .init(macho_object.scope, "boundary");
     const interface = try Interface.of(arena.allocator(), .arm64_macos_system, &.{.{
         .sections = &.{.{ .permissions = .code, .bytes = "x" }},
         .symbols = &.{
             .{ .linkage = .{ .imported = boundary } },
             .{ .linkage = .{ .imported = runtime("kova_f") } },
             .{ .linkage = .{ .imported = input.cName("kova_f") } },
-            .{ .linkage = .{ .imported = .{ .scope = "app", .spelling = "helper" } } },
+            .{ .linkage = .{ .imported = .init("app", "helper") } },
             .{ .linkage = .{ .imported = runtime("callback") } },
             .{ .linkage = .{ .exported = .{ .name = input.cName("callback"), .range = .{ .section = 0, .size = 1 } } } },
         },

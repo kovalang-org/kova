@@ -136,6 +136,8 @@ pub const Layout = struct {
     next_fixup: [][]usize,
     arrays: std.EnumArray(Array.Kind, std.ArrayList(SectionRef)) = .initFill(.empty),
     segments: []Segment,
+    /// Each class's segment in `format`, if it has one: looked up for every fixup.
+    segment_index: std.EnumArray(Class, ?usize),
     reserved: std.EnumArray(Class, Reserve) = .initFill(.{}),
     /// Each class's initialized sections and reserve, as offsets in its segment.
     ranges: std.EnumArray(Class, struct { start: usize = 0, end: usize = 0 }) = .initFill(.{}),
@@ -156,20 +158,37 @@ pub const Layout = struct {
             .placed = try a.alloc([]Placed, bound.objects.len),
             .next_fixup = try a.alloc([]usize, bound.objects.len),
             .segments = try a.alloc(Segment, format.segments.len),
+            .segment_index = .initFill(null),
         };
-        for (l.segments, format.segments) |*seg, spec| seg.* = .{ .present = !spec.optional };
+        for (l.segments, format.segments, 0..) |*seg, spec, k| {
+            seg.* = .{ .present = !spec.optional };
+            for (spec.classes) |class| {
+                if (l.segment_index.get(class) == null) l.segment_index.set(class, k);
+            }
+        }
         const pointer = machine.pointerFixup();
         var queue: std.ArrayList(SectionRef) = .empty;
+        // One table each for every object's sections and fixups, not two per object.
+        var sections: usize = 0;
+        var fixups: usize = 0;
+        for (bound.objects) |m| {
+            sections += m.object.fragment.sections.len;
+            fixups += m.object.fragment.fixups.len;
+        }
+        var placed = try a.alloc(Placed, sections);
+        var next_fixup = try a.alloc(usize, fixups);
         for (bound.objects, 0..) |m, fi| {
             const f = m.object.fragment;
-            const ps = try a.alloc(Placed, f.sections.len);
+            const ps = placed[0..f.sections.len];
+            placed = placed[f.sections.len..];
             l.placed[fi] = ps;
             for (f.sections, ps) |s, *p| {
                 const size = try add(s.bytes.len, s.zero_fill);
                 if (s.storage == .thread_local and (!policy.static_tls or s.permissions != .writable)) return error.UnsupportedStorage;
                 p.* = .{ .size = size, .backed = if (s.permissions == .writable) s.bytes.len else size };
             }
-            l.next_fixup[fi] = try a.alloc(usize, f.fixups.len);
+            l.next_fixup[fi] = next_fixup[0..f.fixups.len];
+            next_fixup = next_fixup[f.fixups.len..];
             // Reverse insert, so each section's fixups retain input order.
             var i = f.fixups.len;
             while (i != 0) {
@@ -203,7 +222,7 @@ pub const Layout = struct {
             if (q == queue.items.len) break;
             while (q < queue.items.len) : (q += 1) {
                 const ref = queue.items[q];
-                const m = bound.objects[ref.fragment];
+                const m = &bound.objects[ref.fragment];
                 const f = m.object.fragment;
                 const s = f.sections[ref.section];
                 const p = &l.placed[ref.fragment][ref.section];
@@ -220,7 +239,7 @@ pub const Layout = struct {
                     p.backed = @max(p.backed, end); // Fixups into BSS require file backing.
                     switch (bound.resolve(.{ .fragment = ref.fragment, .symbol = rel.symbol })) {
                         .section => |dest| {
-                            const into = bound.objects[dest.fragment].object;
+                            const into = &bound.objects[dest.fragment].object;
                             // Generated code imports functions only, and the hash seed's word:
                             // never other data or thread-local storage of the runtime or libc.
                             if (m.object.sections.len == 0 and into.sections.len != 0 and f.symbols[rel.symbol].linkage == .imported and
@@ -272,7 +291,7 @@ pub const Layout = struct {
     }
 
     /// The import a fixup names, where it names no definition: its index in `imports`.
-    pub fn importOf(l: Layout, bound: binding.Bound, ref: image.Ref) ?u32 {
+    pub fn importOf(l: *const Layout, bound: binding.Bound, ref: image.Ref) ?u32 {
         const sym = bound.objects[ref.fragment].object.fragment.symbols[ref.symbol];
         const name = symbolName(sym) orelse return null;
         return l.import_index.get(bound.qualify(name));
@@ -284,10 +303,7 @@ pub const Layout = struct {
     }
 
     pub fn segmentIndex(l: *const Layout, class: Class) ?usize {
-        for (l.format.segments, 0..) |spec, k| {
-            if (std.mem.indexOfScalar(Class, spec.classes, class) != null) return k;
-        }
-        return null;
+        return l.segment_index.get(class);
     }
 
     fn mark(l: *Layout, a: Allocator, queue: *std.ArrayList(SectionRef), ref: SectionRef) Error!void {
@@ -311,7 +327,7 @@ pub const Layout = struct {
         return if (r.size == 0) .{ first, last } else .{ @min(first, r.offset), @max(last, r.offset + r.size - 1) };
     }
 
-    fn markTarget(l: *Layout, a: Allocator, queue: *std.ArrayList(SectionRef), obj: input.Object, dest: image.Ref, rel: image.Fixup, source: image.Permissions) Error!void {
+    fn markTarget(l: *Layout, a: Allocator, queue: *std.ArrayList(SectionRef), obj: *const input.Object, dest: image.Ref, rel: image.Fixup, source: image.Permissions) Error!void {
         const r = obj.fragment.symbols[dest.symbol].range().?;
         const s = obj.fragment.sections[r.section];
         const meta = obj.section(r.section);
@@ -486,7 +502,7 @@ pub const Layout = struct {
         return l.segmentOf(class).?.addr + l.reserved.get(class).offset;
     }
 
-    pub fn address(l: Layout, bound: binding.Bound, value: binding.Value) FileBinding {
+    pub fn address(l: *const Layout, bound: binding.Bound, value: binding.Value) FileBinding {
         return switch (value) {
             .absent, .undefined_symbol => unreachable,
             .weak_zero => .weak_zero,
@@ -516,7 +532,7 @@ pub const Layout = struct {
 
     /// The address a fixup binds and the addend to apply: a reference into merged strings
     /// lands on its string's new place.
-    pub fn relocationTarget(l: Layout, bound: binding.Bound, value: binding.Value, rel: image.Fixup) struct { FileBinding, i64 } {
+    pub fn relocationTarget(l: *const Layout, bound: binding.Bound, value: binding.Value, rel: image.Fixup) struct { FileBinding, i64 } {
         if (value == .section) {
             const ref = value.section;
             const r = bound.objects[ref.fragment].object.fragment.symbols[ref.symbol].range().?;

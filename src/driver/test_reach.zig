@@ -173,7 +173,7 @@ test "a test is sent what its entry reaches through code and data, in order, and
     const at: image.Fixup = .{ .section = 1, .offset = 0, .symbol = 1, .kind = kind };
     const F = struct {
         fn name(spelling: [:0]const u8) image.Name {
-            return .{ .scope = "unit test", .spelling = spelling };
+            return .init("unit test", spelling);
         }
         fn define(spelling: [:0]const u8) image.Symbol {
             return .{ .linkage = .{ .global = .{ .name = name(spelling), .range = .{ .section = 0, .size = 1 } } } };
@@ -187,7 +187,7 @@ test "a test is sent what its entry reaches through code and data, in order, and
         .{ .sections = sections, .symbols = &.{ F.define("t0"), F.import("b") }, .fixups = &.{at} },
         .{ .sections = sections, .symbols = &.{ F.define("t1"), F.import("e"), F.import("e") }, .fixups = &.{ at, .{ .section = 1, .offset = 0, .symbol = 2, .kind = kind } } },
         .{ .sections = sections, .symbols = &.{ F.define("b"), F.import("d") }, .fixups = &.{at} },
-        .{ .sections = sections, .symbols = &.{ F.define("d"), .{ .linkage = .{ .imported = .{ .scope = "runtime", .spelling = "kova_f" } } } }, .fixups = &.{at} },
+        .{ .sections = sections, .symbols = &.{ F.define("d"), .{ .linkage = .{ .imported = .init("runtime", "kova_f") } } }, .fixups = &.{at} },
         .{ .sections = sections, .symbols = &.{F.define("e")} },
     };
     const graph = (try Graph.init(arena, &fragments)).?;
@@ -213,13 +213,13 @@ test "a test is sent what its entry reaches through code and data, in order, and
     try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0 }, other.imageOf(.{ .fragment = 1, .symbol = 0 }).selection);
 
     // A function of `std`'s C is a leaf, as the runtime's are.
-    const math: image.Fragment = .{ .sections = sections, .symbols = &.{ F.define("x"), .{ .linkage = .{ .imported = .{ .scope = "std-c:math", .spelling = "sin" } } } }, .fixups = &.{at} };
+    const math: image.Fragment = .{ .sections = sections, .symbols = &.{ F.define("x"), .{ .linkage = .{ .imported = .init("std-c:math", "sin") } } }, .fixups = &.{at} };
     const with_math = (try Graph.init(arena, &.{ math, fragments[4] })).?;
     try std.testing.expectEqualSlices(bool, &.{ true, false }, with_math.std_c);
     try std.testing.expectEqual(0, with_math.calleesOf(0).len);
     // A name defined twice, or one of a scope the helper doesn't bind: the whole image.
     try std.testing.expectEqual(null, try Graph.init(arena, &.{ fragments[4], fragments[4] }));
-    const elsewhere: image.Fragment = .{ .sections = sections, .symbols = &.{ F.define("y"), .{ .linkage = .{ .imported = .{ .scope = "elsewhere", .spelling = "z" } } } }, .fixups = &.{at} };
+    const elsewhere: image.Fragment = .{ .sections = sections, .symbols = &.{ F.define("y"), .{ .linkage = .{ .imported = .init("elsewhere", "z") } } }, .fixups = &.{at} };
     try std.testing.expectEqual(null, try Graph.init(arena, &.{elsewhere}));
 
     // What a test reaches loads; a part that leaves out a definition its fixups name is

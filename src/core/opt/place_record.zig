@@ -467,11 +467,11 @@ test "placement reindexes rows without renaming receipt or edge operands" {
     try g.effect(.{ .lifetime = .{ .slot = slot, .live = false } });
     g.end(.{ .ret = g.param(join, 0) });
 
-    var ix = try Verify.indexed(.{ .scope = "test", .spelling = "placement" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+    var ix = try Verify.indexed(.init("test", "placement"), &g, &.{}, &.{}, 0, 0, 0, 0);
     var count: u32 = 0;
     const out = (try run(tmp, &ix, false, &count)).?;
     _ = scratch.reset(.free_all);
-    const result = try Verify.indexed(.{ .scope = "test", .spelling = "placement" }, &out, &.{}, &.{}, 0, 0, 0, 0);
+    const result = try Verify.indexed(.init("test", "placement"), &out, &.{}, &.{}, 0, 0, 0, 0);
     try std.testing.expectEqual(1, count);
     try std.testing.expectEqual(1, out.slots.items.len);
     try std.testing.expect(out.slots.items[0].bounded);

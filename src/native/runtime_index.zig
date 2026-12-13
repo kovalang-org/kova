@@ -10,7 +10,7 @@ const image = @import("image.zig");
 const wire = @import("wire.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const magic = "KOVARIX\x02";
+const magic = "KOVARIX\x03";
 const support = @import("../precompiled.zig");
 
 // The two Linux heaps pull many byte-identical objects, including the runtime
@@ -110,8 +110,7 @@ fn writeHeap(a: Allocator, io: Io, bin: []const u8, bundle: *const link.Bundle, 
     try w.splatByteAll(0, 4 * (imports.len + 1));
     for (imports, 0..) |name, i| {
         patch(w, offsets + 4 * i, w.end);
-        try wire.putBytes(w, name.scope);
-        try wire.putBytes(w, name.spelling[0 .. name.spelling.len + 1]);
+        try wire.putName(w, name);
         try w.writeByte(@intFromBool(names.get(name).?));
         try graph.writeMask(w, graph.destination(0, i + 1) orelse 0);
     }

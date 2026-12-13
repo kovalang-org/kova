@@ -350,12 +350,12 @@ test "arm64 code takes the address of a C import from its GOT slot, one the obje
         // adrp x0, free; add x0, x0; adrp x1, own; add x1, x1; adrp x2, main; add x2, x2; bl free; ret
         .sections = &.{.{ .permissions = .code, .alignment = .@"4", .bytes = word(&code) }},
         .symbols = &.{
-            .{ .linkage = .{ .exported = .{ .name = .{ .scope = "C", .spelling = "main" }, .range = .{ .section = 0, .size = 32 } } } },
-            .{ .linkage = .{ .imported = .{ .scope = "C", .spelling = "free" } } },
+            .{ .linkage = .{ .exported = .{ .name = .init("C", "main"), .range = .{ .section = 0, .size = 32 } } } },
+            .{ .linkage = .{ .imported = .init("C", "free") } },
             .{ .linkage = .{ .local = .{ .section = 0, .offset = 28, .size = 4 } } },
             // The object's own export, declared as a C import: a shared library's link may not
             // bind it here, as a program can interpose it.
-            .{ .linkage = .{ .imported = .{ .scope = "C", .spelling = "main" } } },
+            .{ .linkage = .{ .imported = .init("C", "main") } },
         },
         .fixups = &.{
             .{ .section = 0, .offset = 0, .symbol = 1, .kind = Arm64.adr_prel_pg_hi21.tag() },
@@ -405,7 +405,7 @@ test "a global without a name is refused, a local without one is written" {
         }
     }.of;
     const names: Names = .{ .context = undefined, .external = external };
-    const nameless: image.Name = .{ .scope = "C", .spelling = "" };
+    const nameless: image.Name = .init("C", "");
     const code = [_]u8{0xc3}; // ret
     const local: image.Symbol = .{ .linkage = .{ .local = .{ .section = 0, .size = 1 } } };
     var f: image.Fragment = .{

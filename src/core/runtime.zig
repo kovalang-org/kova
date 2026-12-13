@@ -250,8 +250,8 @@ pub fn name(rt: G.Runtime, hosted: bool) image.Name {
         .resize_aligned => runtime("kova_resize_aligned"),
         .copy_run => runtime("kova_native_copy_run"),
         .chan_new, .chan_send, .chan_sent, .chan_receive, .chan_received, .chan_clone, .chan_drop, .chan_queued, .chan_slot, .chan_free => channel.binding(rt).?.symbol(),
-        .memmove => if (hosted) runtime("memmove") else .{ .scope = "C", .spelling = "memmove" },
-        .memset => if (hosted) runtime("memset") else .{ .scope = "C", .spelling = "memset" },
+        .memmove => if (hosted) runtime("memmove") else .init("C", "memmove"),
+        .memset => if (hosted) runtime("memset") else .init("C", "memset"),
         .start => runtime("kova_start"),
         .start_checked => runtime("kova_start_checked"),
         .start_hash => runtime("kova_start_hash"),
@@ -260,7 +260,7 @@ pub fn name(rt: G.Runtime, hosted: bool) image.Name {
         .native_tests => runtime("kova_native_tests"),
         .read_c_string => runtime("kova_native_read_string"),
         .read_c_bytes => runtime("kova_native_read_bytes"),
-        .bytes_equal => if (hosted) runtime("memcmp") else .{ .scope = "C", .spelling = "memcmp" },
+        .bytes_equal => if (hosted) runtime("memcmp") else .init("C", "memcmp"),
         else => unreachable, // Checked OS bindings are defined by os.binding.
     };
 }

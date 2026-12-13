@@ -28,7 +28,7 @@ const inherited: G.Site = .{ .file = "std.kova", .line = 90, .col = 1, .inherite
 const here: G.Site = .{ .file = "caller.kova", .line = 7, .col = 3 };
 
 fn index(g: *const G.Graph, shapes: []const G.Shape) !Ix.Index {
-    return Verify.indexed(.{ .scope = "inline", .spelling = "fixture" }, g, shapes, &.{}, 0, 0, 1, 0);
+    return Verify.indexed(.init("inline", "fixture"), g, shapes, &.{}, 0, 0, 1, 0);
 }
 
 fn jump(g: *G.Graph) !void {

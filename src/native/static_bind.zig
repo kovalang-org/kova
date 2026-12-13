@@ -41,7 +41,7 @@ pub const Bound = struct {
     names: image.NameMap(Slot),
     qualify: *const fn (image.Name) image.Name,
 
-    pub fn resolve(b: Bound, ref: image.Ref) Value {
+    pub fn resolve(b: *const Bound, ref: image.Ref) Value {
         const member = &b.objects[ref.fragment];
         const cached = &member.definitions[ref.symbol];
         if (cached.*) |value| return value.*;
@@ -83,6 +83,15 @@ const State = struct {
     groups: std.StringHashMapUnmanaged(void) = .empty,
     selected: std.AutoHashMapUnmanaged(Candidate, void) = .empty,
     imports: std.ArrayList(Cursor) = .empty,
+    /// Room for the per-object tables of the inputs known up front, taken in turn.
+    flags: []bool = &.{},
+    cached: []?*const Value = &.{},
+
+    fn take(s: *State, comptime T: type, pool: *[]T, n: usize) Allocator.Error![]T {
+        if (pool.len < n) return s.a.alloc(T, n);
+        defer pool.* = pool.*[n..];
+        return pool.*[0..n];
+    }
 
     fn def(s: *State, name: image.Name, value: Value, weak: bool) Error!?input.LinkIssue {
         const slot = try s.names.getOrPut(s.a, name);
@@ -100,15 +109,15 @@ const State = struct {
         const f = obj.fragment;
         if ((obj.sections.len != 0 and obj.sections.len != f.sections.len) or
             (obj.symbols.len != 0 and obj.symbols.len != f.symbols.len)) return error.InvalidImage;
-        const discard_groups = try s.a.alloc(bool, obj.groups.len);
+        const discard_groups = try s.take(bool, &s.flags, obj.groups.len);
         for (obj.groups, discard_groups) |signature, *discard| discard.* = (try s.groups.getOrPut(s.a, signature)).found_existing;
-        const discarded = try s.a.alloc(bool, f.sections.len);
+        const discarded = try s.take(bool, &s.flags, f.sections.len);
         for (discarded, 0..) |*discard, si| {
             const group = obj.section(si).group;
             discard.* = if (group) |g| if (g < discard_groups.len) discard_groups[g] else return error.InvalidImage else false;
         }
         const fi = s.objects.items.len;
-        const definitions = try s.a.alloc(?*const Value, f.symbols.len);
+        const definitions = try s.take(?*const Value, &s.cached, f.symbols.len);
         @memset(definitions, null);
         try s.objects.append(s.a, .{ .object = obj, .discarded = discarded, .definitions = definitions });
         for (f.symbols, 0..) |sym, si| {
@@ -189,6 +198,18 @@ pub fn bind(a: Allocator, generated: []const image.Fragment, direct: []const inp
     for (direct) |obj| names += obj.fragment.symbols.len;
     for (archives) |archive| names += archive.index.len;
     try state.names.ensureTotalCapacity(a, std.math.cast(u32, names) orelse return error.OutOfMemory);
+    var flags: usize = 0;
+    var symbols: usize = 0;
+    for (generated) |f| {
+        flags += f.sections.len;
+        symbols += f.symbols.len;
+    }
+    for (direct) |obj| {
+        flags += obj.groups.len + obj.fragment.sections.len;
+        symbols += obj.fragment.symbols.len;
+    }
+    state.flags = try a.alloc(bool, flags);
+    state.cached = try a.alloc(?*const Value, symbols);
     for (policy.synthetic) |symbol| {
         if (try state.def(symbol.name, symbol.value, false)) |issue| return .{ .issue = issue };
     }

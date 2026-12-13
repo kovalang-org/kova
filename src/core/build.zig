@@ -716,7 +716,7 @@ fn Demand(comptime Sink: type) type {
                 const bindings = d.ctx.bindings;
                 if (at == bindings.private.len) {
                     const original = d.names[e];
-                    d.names[at] = .{ .scope = Specialise.scope, .spelling = try std.fmt.allocPrintSentinel(d.a, "{d}:{s}", .{ ordinal, original.spelling }, 0) };
+                    d.names[at] = .init(Specialise.scope, try std.fmt.allocPrintSentinel(d.a, "{d}:{s}", .{ ordinal, original.spelling }, 0));
                     d.shapes[at] = d.shapes[e];
                     bindings.private = d.names[0 .. at + 1];
                     bindings.shapes = d.shapes[0 .. at + 1];
@@ -1061,6 +1061,8 @@ const Native = struct {
 const Planned = struct {
     a: A,
     names: image.NameMap(void) = .empty,
+    /// Per symbol of the fragment being checked: whether a fixup named it already.
+    named: std.ArrayList(bool) = .empty,
 
     fn check(s: *Planned, p: *const plan.Plan, n: image.Name, copies: []const image.Name) A.Error!void {
         if (!(try s.names.getOrPut(s.a, n)).found_existing and !p.binding(n, copies)) @panic("core: unplanned binding");
@@ -1078,7 +1080,12 @@ fn checkedWithCopies(p: *const plan.Plan, f: image.Fragment, want: image.Name, p
         else => unreachable,
     };
     if (!eq.eql(want, own)) @panic("core: unplanned image entry");
+    // Each symbol once, however many of the fragment's fixups name it.
+    planned.named.clearRetainingCapacity();
+    try planned.named.appendNTimes(planned.a, false, f.symbols.len);
     for (f.fixups) |r| {
+        if (planned.named.items[r.symbol]) continue;
+        planned.named.items[r.symbol] = true;
         const sym = f.symbols[r.symbol];
         if (sym.linkage == .imported) try planned.check(p, sym.linkage.imported, copies);
     }

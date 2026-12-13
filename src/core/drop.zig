@@ -14,8 +14,8 @@ const Error = A.Error;
 const Key = u32;
 const TraceRun = @import("runtime.zig").TraceRun;
 
-pub const runner_name: image.Name = .{ .scope = "core cleanup", .spelling = "run" };
-pub const push_name: image.Name = .{ .scope = "core cleanup", .spelling = "push" };
+pub const runner_name: image.Name = .init("core cleanup", "run");
+pub const push_name: image.Name = .init("core cleanup", "push");
 pub const runner_shape: G.Shape = .{ .params = &.{ .ptr, .ptr, G.word }, .result = null };
 pub const push_shape: G.Shape = .{ .params = &.{ .ptr, .ptr, .ptr, G.word }, .result = null };
 

@@ -11,7 +11,7 @@ const Index = Ix.Index;
 /// The body and position being verified, kept per thread so that a failed
 /// check reports its body, operation and site as an internal compiler error.
 const Context = struct {
-    name: image.Name = .{ .scope = "core", .spelling = "body" },
+    name: image.Name = .init("core", "body"),
     g: ?*const G.Graph = null,
     /// Block index, or null before the per-block walk (control flow, witnesses).
     block: ?u32 = null,
@@ -425,7 +425,7 @@ pub fn slotHoldsArray(g: *const G.Graph, slot: G.Slot, len: u32, stride: u32) bo
 }
 
 pub fn body(g: *const G.Graph, entries: []const G.Shape, imports: []const G.Shape, callbacks: usize, outlines: usize, closures: usize) !void {
-    return withWitnesses(.{ .scope = "core", .spelling = "body" }, g, entries, imports, callbacks, outlines, closures, 0);
+    return withWitnesses(.init("core", "body"), g, entries, imports, callbacks, outlines, closures, 0);
 }
 
 /// Verify one frozen body before selection. A failed check panics with an
@@ -842,7 +842,7 @@ fn itemGraph(a: std.mem.Allocator, f: ItemFixture) !G.Graph {
 }
 
 fn expectFailure(g: *const G.Graph, reason: []const u8, expected: []const u8) !void {
-    try std.testing.expectError(error.InvalidBounds, withWitnesses(.{ .scope = "test", .spelling = "items" }, g, &.{}, &.{}, 0, 0, 0, 0));
+    try std.testing.expectError(error.InvalidBounds, withWitnesses(.init("test", "items"), g, &.{}, &.{}, 0, 0, 0, 0));
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try describe(&w, reason);
@@ -1105,7 +1105,7 @@ test "fatal check verifier rejects missing, wrong-edge, wrong-step and signed in
         const at = try g.guard(.{ .fits = .{ .op = .add, .operands = pair } }, proof_site);
         const next = try g.emit(ty, .{ .arithmetic = .{ .op = .add, .operands = pair, .checked_at = at } });
         g.end(.{ .ret = next });
-        const ix = try indexed(.{ .scope = "test", .spelling = "integer" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        const ix = try indexed(.init("test", "integer"), &g, &.{}, &.{}, 0, 0, 0, 0);
         var edges: Bounds.Edges = .{ .len = 1 };
         edges.blocks[0] = yes;
         const witness: CheckWitness = .{ .unsigned_interval = edges };
@@ -1149,7 +1149,7 @@ test "fatal check verifier rejects a descriptor clobbered between the compared a
         const later = try g.emit(G.word, .{ .load = .{ .pointer = p } });
         const at = try g.guard(.{ .index = .{ i, later } }, proof_site);
         g.end(.{ .ret = i });
-        var ix = try indexed(.{ .scope = "test", .spelling = "descriptor" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        var ix = try indexed(.init("test", "descriptor"), &g, &.{}, &.{}, 0, 0, 0, 0);
         try ix.analyse(g.a);
         const observations = try Memory.inspect(g.a, &ix);
         const witness: CheckWitness = .{ .taken_bounds = yes };
@@ -1202,7 +1202,7 @@ test "fatal check verifier rejects index witnesses from a sibling path, a weak o
         }
         const at = try g.guard(.{ .index = .{ i, if (case == .other_count) other else count } }, proof_site);
         g.end(.{ .ret = i });
-        var ix = try indexed(.{ .scope = "test", .spelling = "forged" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        var ix = try indexed(.init("test", "forged"), &g, &.{}, &.{}, 0, 0, 0, 0);
         try ix.analyse(g.a);
         const observations = try Memory.inspect(g.a, &ix);
         const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
@@ -1237,7 +1237,7 @@ test "fatal check verifier rejects a descriptor word written through an unknown 
         g.begin(yes);
         const at = try g.guard(.{ .index = .{ i, later } }, proof_site);
         g.end(.{ .ret = i });
-        var ix = try indexed(.{ .scope = "test", .spelling = "unknown-store" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        var ix = try indexed(.init("test", "unknown-store"), &g, &.{}, &.{}, 0, 0, 0, 0);
         try ix.analyse(g.a);
         const observations = try Memory.inspect(g.a, &ix);
         const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
@@ -1281,7 +1281,7 @@ test "a slice alone can use a loop test of a separately read count, not a differ
         const at = try g.guard(.{ .slice = .{ .count = count, .start = i, .end = end, .stop = end, .inclusive = false } }, proof_site);
         try g.jumpWith(head, &.{end});
 
-        var ix = try indexed(.{ .scope = "test", .spelling = "slice" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        var ix = try indexed(.init("test", "slice"), &g, &.{}, &.{}, 0, 0, 0, 0);
         try ix.analyse(g.a);
         const memory = try Memory.inspect(g.a, &ix);
         const next: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
@@ -1355,7 +1355,7 @@ test "fatal check verifier proves a constant offset below a tested sum and rejec
         };
         const at = try g.guard(pred, proof_site);
         g.end(.{ .ret = i });
-        var ix = try indexed(.{ .scope = "test", .spelling = "offset" }, &g, &.{}, &.{}, 0, 0, 0, 0);
+        var ix = try indexed(.init("test", "offset"), &g, &.{}, &.{}, 0, 0, 0, 0);
         try ix.analyse(g.a);
         const observations = try Memory.inspect(g.a, &ix);
         const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };

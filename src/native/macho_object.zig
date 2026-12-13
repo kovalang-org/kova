@@ -23,7 +23,7 @@ pub const Error = input.ReadError;
 /// What a Mach-O symbol name binds as.
 pub fn name(spelling: [:0]const u8) image.Name {
     if (spelling.len != 0 and spelling[0] == '_') return input.cName(spelling[1..]);
-    return .{ .scope = scope, .spelling = spelling };
+    return .init(scope, spelling);
 }
 
 /// The scope of a symbol name that isn't a C name.

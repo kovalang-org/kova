@@ -311,7 +311,7 @@ pub fn write(a: Allocator, program: target.FileProgram, out: *std.Io.Writer) Err
     return null;
 }
 
-const answer: image.Name = .{ .scope = "fixture", .spelling = "answer" };
+const answer: image.Name = .init("fixture", "answer");
 const fixture_code = [_]u8{
     0x0f, 0xb6, 0x3d, 0, 0, 0, 0, // movzx edi, byte ptr [rip + answer + 1]
     0x03, 0x3d, 0, 0, 0, 0, // add edi, dword ptr [rip + bss]
@@ -326,7 +326,7 @@ const fixture = target.FileProgram{ .target = .x86_64_linux_gnu, .image = .{
             .symbols = &.{
                 .{ .linkage = .{ .local = .{ .section = 0, .size = fixture_code.len } } },
                 .{ .linkage = .{ .imported = answer } },
-                .{ .linkage = .{ .imported = .{ .scope = "fixture", .spelling = "data" } } },
+                .{ .linkage = .{ .imported = .init("fixture", "data") } },
             },
             .fixups = &.{
                 .{ .section = 0, .offset = 3, .symbol = 1, .kind = reloc.Kind.rel32.tag(), .addend = -3 },
@@ -340,7 +340,7 @@ const fixture = target.FileProgram{ .target = .x86_64_linux_gnu, .image = .{
             },
             .symbols = &.{
                 .{ .linkage = .{ .exported = .{ .name = answer, .range = .{ .section = 0, .size = 3 } } } },
-                .{ .linkage = .{ .global = .{ .name = .{ .scope = "fixture", .spelling = "data" }, .range = .{ .section = 1, .size = 8193 } } } },
+                .{ .linkage = .{ .global = .{ .name = .init("fixture", "data"), .range = .{ .section = 1, .size = 8193 } } } },
             },
             .fixups = &.{.{ .section = 1, .offset = 1, .symbol = 0, .kind = reloc.Kind.abs64.tag(), .addend = 2 }},
         },

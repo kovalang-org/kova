@@ -16,7 +16,7 @@ pub const Kind = enum { display, equal, clone, hash };
 pub const scope = "core walk";
 
 pub fn name(kind: Kind) image.Name {
-    return .{ .scope = scope, .spelling = @tagName(kind) };
+    return .init(scope, @tagName(kind));
 }
 
 /// Planned recipes and the recipes each one reaches. A recipe is reserved

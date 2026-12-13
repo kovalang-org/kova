@@ -27,10 +27,10 @@ const runtime = @import("../native/symbols.zig").runtime;
 const Error = std.mem.Allocator.Error;
 const Symbolic = @typeInfo(@TypeOf(F.layout)).@"fn".return_type.?;
 
-pub const entry_name: image.Name = .{ .scope = "core entry", .spelling = "main" };
-pub const startup_name: image.Name = .{ .scope = "C", .spelling = "main" };
+pub const entry_name: image.Name = .init("core entry", "main");
+pub const startup_name: image.Name = .init("C", "main");
 /// A test image's (plain, simulated) entry pair per root.
-pub const tests_table_name: image.Name = .{ .scope = "core entry", .spelling = "tests" };
+pub const tests_table_name: image.Name = .init("core entry", "tests");
 
 const Key = struct { operation: V.KeyKind, ty: C.Type };
 pub const KeyRecipe = struct { body: ?V.KeyBody = null, name: image.Name, ty: C.Type };
@@ -339,7 +339,7 @@ pub const Plan = struct {
 
     pub fn packedName(p: *const Plan, name: image.Name) bool {
         const pack = p.stdPack() orelse return false;
-        return pack.lookup(name.scope, name.spelling) != null;
+        return pack.lookup(name) != null;
     }
 
     /// How the main adapter's result becomes the exit status.
@@ -880,10 +880,7 @@ pub const Plan = struct {
         }
         const id: G.Callback = @fromBackingInt(@intCast(p.callbacks.items.len));
         try p.c_addresses.put(p.a, symbol, .{ .entry = id });
-        try p.callbacks.append(p.a, .{ .key = symbol, .proto = proto, .target = target, .name = .{
-            .scope = "core C callback",
-            .spelling = try p.a.dupeSentinel(u8, symbol, 0),
-        } });
+        try p.callbacks.append(p.a, .{ .key = symbol, .proto = proto, .target = target, .name = .init("core C callback", try p.a.dupeSentinel(u8, symbol, 0)) });
     }
 
     pub fn typeKey(p: *const Plan, ty: C.Type) Error![]const u8 {
@@ -931,7 +928,7 @@ pub const Plan = struct {
     }
 
     fn registerName(p: *Plan, scope: []const u8, spelling: [:0]const u8) Error!image.Name {
-        const name: image.Name = .{ .scope = scope, .spelling = spelling };
+        const name: image.Name = .init(scope, spelling);
         if ((try p.internal_names.getOrPut(p.a, name)).found_existing)
             std.debug.panic("core: two internal definitions named {s}|{s}", .{ scope, spelling });
         return name;
@@ -1480,7 +1477,7 @@ pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convent
 /// ordinal, which every test added before it would change, with the bytes its process is sent
 /// and so its cached pass (`driver/test_cache.zig`).
 pub fn testName(p: *const Plan, ordinal: usize) image.Name {
-    return .{ .scope = "core test", .spelling = p.linkSpelling(p.roots[ordinal]) };
+    return .init("core test", p.linkSpelling(p.roots[ordinal]));
 }
 
 pub fn scanLibrary(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, admitted_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
@@ -1498,7 +1495,7 @@ pub fn scanLibrary(a: std.mem.Allocator, module: C.Module, convention: abi.Conve
 
 fn addExport(p: *Plan, root: u32) !void {
     try p.request(root);
-    try p.exports.append(p.a, .{ .function = root, .name = .{ .scope = "C", .spelling = try p.a.dupeSentinel(u8, p.module.functionAt(root).name, 0) } });
+    try p.exports.append(p.a, .{ .function = root, .name = .init("C", try p.a.dupeSentinel(u8, p.module.functionAt(root).name, 0)) });
 }
 
 fn checkCEntries(p: *Plan) !void {
@@ -3283,7 +3280,7 @@ const Scan = struct {
         if (captures.next() != null) return s.gap(id, "task capture absent");
         var names: [4]image.Name = undefined;
         for (std.enums.values(Task.Callback), &names) |role, *name| {
-            name.* = .{ .scope = "core task", .spelling = try std.fmt.allocPrintSentinel(p.a, "{d}.{s}.{s}", .{ @backingInt(id), @tagName(role), s.ownerSpelling() }, 0) };
+            name.* = .init("core task", try std.fmt.allocPrintSentinel(p.a, "{d}.{s}.{s}", .{ @backingInt(id), @tagName(role), s.ownerSpelling() }, 0));
         }
         try p.task_index.put(p.a, .{ .function = s.function, .lexical = s.lexical_entry, .site = id }, p.tasks.items.len);
         try p.tasks.append(p.a, .{ .parent = s.function, .body = facts, .lexical = s.lexical_entry, .occurrence = record, .worker = input.call.func, .args = args, .result = result, .error_tag = error_tag, .publication = publication, .bytes = bytes, .names = names });
@@ -3389,7 +3386,7 @@ const Scan = struct {
                 .function = s.function,
                 .lexical = s.lexical_entry,
                 .path = s.lexical_path,
-                .name = .{ .scope = "core continuation", .spelling = spelling },
+                .name = .init("core continuation", spelling),
                 .facts = row,
                 .shape = .{ .params = spec, .result = G.status },
                 .stmts = iter.body,

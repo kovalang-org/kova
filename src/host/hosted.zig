@@ -60,7 +60,7 @@ fn entryAddress(published: Publication) usize {
 test "bind a data relocation across fragments and publish constants non-writable and non-executable" {
     const machine = native_target orelse return error.SkipZigTest;
     const a = std.testing.allocator;
-    const data: image.Name = .{ .scope = "unit test", .spelling = "data" };
+    const data: image.Name = .init("unit test", "data");
     // Load the address in the slot (symbol 1), then the byte there; the slot holds `data` + 1.
     const slot: image.Fixup = .{ .section = 1, .offset = 0, .symbol = 2, .kind = machine.pointerFixup(), .addend = 1 };
     const read: []const u8, const fixups: []const image.Fixup = switch (machine.target.arch) {
@@ -97,7 +97,7 @@ test "bind a data relocation across fragments and publish constants non-writable
     const other: image.Fragment = .{
         .sections = &.{.{ .permissions = .read_only, .bytes = &.{ 0xc3, 99 } }},
         .symbols = &.{.{ .linkage = .{ .global = .{
-            .name = .{ .scope = "other test", .spelling = data.spelling },
+            .name = .init("other test", data.spelling),
             .range = .{ .section = 0, .size = 2 },
         } } }},
     };

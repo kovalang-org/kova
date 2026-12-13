@@ -134,7 +134,7 @@ pub const Pool = struct {
             }
             const spelling = try std.fmt.allocPrintSentinel(p.a, "{x}", .{&key.finish()}, 0);
             try p.spelled.putNoClobber(p.a, spelling, slot.index);
-            slot.value_ptr.* = .{ .scope = scope, .spelling = spelling };
+            slot.value_ptr.* = .init(scope, spelling);
         }
         return slot.value_ptr.*;
     }

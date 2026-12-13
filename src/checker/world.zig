@@ -105,7 +105,7 @@ pub fn scan(a: A, table: *const Table, options: checker.CheckOptions, std_key: ?
     if (options.purpose != .fast or options.facts_census != null) return null;
     const prefix = table.prefix orelse return null;
     const lib = prefix.leaves orelse return null;
-    var fence = Builder.init(compiler, "package compatibility", "1");
+    var fence = Builder.init(compiler, "package compatibility", "2");
     fence.add(options.target.name());
     fence.add(&.{ @backingInt(options.main_roots), @intFromBool(options.emit), @intFromBool(options.every), @intFromBool(options.require_std), @intFromBool(options.export_facts) });
     fence.add(if (std_key) |*k| k else "");

@@ -688,11 +688,11 @@ const fixture = target.FileProgram{
                 .{ .permissions = .read_only, .alignment = .@"8", .bytes = fixture_data[0..8] },
             },
             .symbols = &.{
-                .{ .linkage = .{ .exported = .{ .name = .{ .scope = "C", .spelling = "main" }, .range = .{ .section = 0, .size = 4 * fixture_code.len } } } },
-                .{ .linkage = .{ .imported = .{ .scope = "C", .spelling = "abs" } } },
+                .{ .linkage = .{ .exported = .{ .name = .init("C", "main"), .range = .{ .section = 0, .size = 4 * fixture_code.len } } } },
+                .{ .linkage = .{ .imported = .init("C", "abs") } },
                 .{ .linkage = .{ .local = .{ .section = 1, .size = 24 } } },
                 .{ .linkage = .{ .local = .{ .section = 2, .size = 8 } } },
-                .{ .linkage = .{ .imported = .{ .scope = "C", .spelling = "__dso_handle" } } },
+                .{ .linkage = .{ .imported = .init("C", "__dso_handle") } },
             },
             .fixups = &.{
                 .{ .section = 0, .offset = 12, .symbol = 1, .kind = Kind.call26.tag() },

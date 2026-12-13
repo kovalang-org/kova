@@ -246,8 +246,8 @@ test "arm64 fixups reach an external function through one trampoline after the c
             return .{ .ordinary = @intFromPtr(&plus) };
         }
     };
-    const far: image.Name = .{ .scope = "unit test", .spelling = "far" };
-    const near: image.Name = .{ .scope = "unit test", .spelling = "near" };
+    const far: image.Name = .init("unit test", "far");
+    const near: image.Name = .init("unit test", "near");
     // stp x29, x30, [sp, #-16]!; mov x29, sp; bl far; bl near; adrp x1, far; add x1, x1, :lo12:far
     // ldp x29, x30, [sp], #16; ret
     const code = [_]u32{ 0xa9bf7bfd, 0x910003fd, 0x94000000, 0x94000000, 0x90000001, 0x91000021, 0xa8c17bfd, 0xd65f03c0 };

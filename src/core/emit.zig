@@ -973,7 +973,7 @@ test "a rotated loop branches back to its aligned top, not the padding" {
     try g.jumpWith(head, &.{after});
 
     const m = try M.select(&g, .{ .rules = &X.rules, .block_layout = true });
-    const name: image.Name = .{ .scope = "test", .spelling = "loop" };
+    const name: image.Name = .init("test", "loop");
     const bindings: Bindings = .{
         .private = &.{},
         .imports = &.{},

@@ -53,7 +53,7 @@ const max_available = 32;
 
 /// The simplified graph in `a`, or null when no rule applies to `g`.
 pub fn run(a: A, g: *const G.Graph, ix: *Ix.Index, parts: Parts, counts: *Counts) A.Error!?G.Graph {
-    return runNamed(a, g, ix, parts, counts, .{ .scope = "core", .spelling = "body" });
+    return runNamed(a, g, ix, parts, counts, .init("core", "body"));
 }
 
 pub fn runNamed(a: A, g: *const G.Graph, ix: *Ix.Index, parts: Parts, counts: *Counts, name: Name) A.Error!?G.Graph {

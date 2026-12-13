@@ -2,7 +2,8 @@
 //! No struct layouts, process addresses or resolved bindings cross exec.
 //! Integers are little-endian, counts/indices/lengths are u32, section
 //! offsets and zero-fill sizes are u64. Strings are length-prefixed; fields
-//! used as C strings also carry a checked terminator. The target is the host
+//! used as C strings also carry a checked terminator. A name carries its hash
+//! (`image.Name.hash`), so reading one hashes nothing. The target is the host
 //! of this very executable, not a separate versioned ISA in the protocol.
 const std = @import("std");
 const image = @import("image.zig");
@@ -105,9 +106,11 @@ pub fn putBytes(w: *Writer, b: []const u8) !void {
     try w.writeAll(b);
 }
 
-fn putName(w: *Writer, name: image.Name) !void {
+/// A name as `Reader.name` reads it: its scope, its spelling and its hash.
+pub fn putName(w: *Writer, name: image.Name) !void {
     try putBytes(w, name.scope);
     try putBytes(w, name.spelling[0 .. name.spelling.len + 1]);
+    try putInts(w, .{name.hash});
 }
 
 fn putRange(w: *Writer, r: image.Range) !void {
@@ -282,7 +285,9 @@ pub const Reader = struct {
     }
 
     pub fn name(r: *Reader) Invalid!image.Name {
-        return .{ .scope = try r.bytes(), .spelling = try r.z() };
+        const n: image.Name = .{ .scope = try r.bytes(), .spelling = try r.z(), .hash = try r.int(u64) };
+        if (std.debug.runtime_safety and n.hash != image.Name.hashOf(n.spelling)) return error.NativeWire;
+        return n;
     }
 
     pub fn range(r: *Reader) Invalid!image.Range {
@@ -343,7 +348,7 @@ pub const Reader = struct {
         const nf = try r.int(u32);
         const sections = try r.records(a, image.Section, ns, 16);
         for (sections) |*s| s.* = try r.readSection();
-        const symbols = try r.records(a, image.Symbol, ny, 11);
+        const symbols = try r.records(a, image.Symbol, ny, 19);
         for (symbols) |*s| s.* = try r.readSymbol();
         const fixups = try r.records(a, image.Fixup, nf, fixup_size);
         for (fixups) |*rel| rel.* = try r.readFixup();
@@ -403,7 +408,7 @@ test "wire round trip preserves linkage, TLS, signed addends and argv boundaries
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const n: image.Name = .{ .scope = "runtime", .spelling = "kova_caller" };
+    const n: image.Name = .init("runtime", "kova_caller");
     const d: image.Symbol.Definition = .{ .name = n, .range = .{ .section = 0, .size = 7 } };
     const req: Request = .{
         .mode = .release,
@@ -488,6 +493,18 @@ test "grouped counts reject values wider than the wire" {
         .symbols = &.{},
         .fixups = &.{.{ .section = 0, .symbol = oversized, .offset = 0, .kind = @fromBackingInt(0) }},
     }));
+}
+
+test "a name whose stored hash isn't its spelling's doesn't read in a safe build" {
+    if (!std.debug.runtime_safety) return error.SkipZigTest;
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try putName(&w, .init("runtime", "kova_caller"));
+    var good: Reader = .{ .rest = w.buffered() };
+    try std.testing.expectEqualStrings("kova_caller", (try good.name()).spelling);
+    buf[w.end - 1] ^= 1;
+    var bad: Reader = .{ .rest = w.buffered() };
+    try std.testing.expectError(error.NativeWire, bad.name());
 }
 
 test "wire table budget is cumulative" {

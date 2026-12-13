@@ -420,12 +420,12 @@ test inImage {
     const code: [8]u8 = @splat(0);
     const a: image.Fragment = .{
         .sections = &.{ .{ .permissions = .code, .alignment = .@"4", .bytes = &code }, .{ .permissions = .writable, .zero_fill = 64 } },
-        .symbols = &.{.{ .linkage = .{ .global = .{ .name = .{ .scope = "C", .spelling = "a" }, .range = .{ .section = 0, .size = 8 } } } }},
+        .symbols = &.{.{ .linkage = .{ .global = .{ .name = .init("C", "a"), .range = .{ .section = 0, .size = 8 } } } }},
     };
     const b: image.Fragment = .{
         .sections = &.{.{ .permissions = .code, .alignment = .@"16", .bytes = code[0..4] }},
         .symbols = &.{
-            .{ .linkage = .{ .global = .{ .name = .{ .scope = "C", .spelling = "b" }, .range = .{ .section = 0, .size = 2 } } } },
+            .{ .linkage = .{ .global = .{ .name = .init("C", "b"), .range = .{ .section = 0, .size = 2 } } } },
             .{ .linkage = .{ .local = .{ .section = 0, .offset = 0, .size = 0 } } },
             .{ .local_code = .{ .role = "cleanup" }, .linkage = .{ .local = .{ .section = 0, .offset = 2, .size = 2 } } },
         },
