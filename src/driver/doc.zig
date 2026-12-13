@@ -870,6 +870,7 @@ pub fn buildSearchIndex(arena: Allocator) !doc_search.Index {
             .target = topic.id,
             .kind = "topic",
             .summary = topic.summary,
+            .aliases = topic.aliases,
             .name = &.{ topic.id, topic.title },
             .context = topic.aliases,
             .body = &.{ topic.summary, topic.body },
@@ -1731,14 +1732,16 @@ test "search joins positional words, handles invalid modes, and ranks real offli
     const long = try runDocTest(a, &env, dir, &.{ "--search", "async", "await" });
     try std.testing.expect(std.mem.startsWith(u8, long.out, "1. concurrency#task-groups "));
     try std.testing.expect(std.mem.indexOf(u8, long.out, "\n--- ") == null);
-    // The keyword finds the section whose heading spells it open ("Task groups").
-    const keyword = try runDocTest(a, &env, dir, &.{ "--search", "taskgroup" });
-    try std.testing.expect(std.mem.startsWith(u8, keyword.out, "1. concurrency#task-groups "));
     const module = try runDocTest(a, &env, dir, &.{ "--search", "std::base32" });
     try std.testing.expect(std.mem.startsWith(u8, module.out, "1. std::base32  module"));
     try std.testing.expect(std.mem.indexOf(u8, module.out, "\n--- ") == null);
 
     for ([_][2][]const u8{
+        // The keyword finds the "Task groups" heading. Only a trailing # promotes the topic alias.
+        .{ "taskgroup", "1. concurrency#task-groups  section" },
+        .{ "taskgroup#", "1. concurrency  topic" },
+        .{ "testing#", "1. tests  topic" },
+        .{ "cli#", "1. cli  topic" },
         .{ "Map.get", "1. Map.get  function" },
         .{ "std::json::Value", "1. json::Value  enum" },
         .{ "[]T.binary_search", "1. []T.binary_search  function" },

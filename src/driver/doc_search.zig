@@ -436,9 +436,15 @@ fn exactTarget(query: []const u8, ix: Index, row: Row, builtin: bool) bool {
 }
 
 fn matchTarget(query: []const u8, ix: Index, row: Row, builtin: bool) TargetMatch {
-    if (exactTarget(query, ix, row, builtin)) return .literal;
+    // An empty fragment asks for the topic itself. Only then promote its
+    // aliases: a bare word like `panic` can name a more specific section.
+    const topic = std.mem.eql(u8, row.kind.get(u8, ix.text), "topic");
+    const empty_fragment = topic and std.mem.endsWith(u8, query, "#");
+    const key = if (empty_fragment) query[0 .. query.len - 1] else query;
+    if (exactTarget(key, ix, row, builtin)) return .literal;
+    if (topic and !empty_fragment) return .none;
     var aliases = std.mem.tokenizeScalar(u8, row.aliases.get(u8, ix.text), 0);
-    while (aliases.next()) |alias| if (std.ascii.eqlIgnoreCase(query, alias)) return .alias;
+    while (aliases.next()) |alias| if (std.ascii.eqlIgnoreCase(key, alias)) return .alias;
     return .none;
 }
 
