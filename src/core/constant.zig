@@ -145,7 +145,10 @@ pub const Pool = struct {
         for (p.objects.keys(), p.objects.values()) |s, n| {
             var size = s.bytes.len;
             for (s.texts) |t| size += t.bytes.len + 1;
-            const bytes = try p.a.alloc(u8, size);
+            // Even an empty array needs an address. Give it a byte of storage so
+            // Mach-O has an atom to name, without changing the symbol's size.
+            const bytes = try p.a.alloc(u8, @max(1, size));
+            if (size == 0) bytes[0] = 0;
             @memcpy(bytes[0..s.bytes.len], s.bytes);
             const symbols = try p.a.alloc(image.Symbol, 1 + s.texts.len);
             const fixups = try p.a.alloc(image.Fixup, s.texts.len);
