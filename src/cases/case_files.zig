@@ -98,10 +98,12 @@ fn gateClass(arena: Allocator, io: Io, dir: Io.Dir) !GateClass {
     return .eligible;
 }
 
-/// Whether a line of the case's `tests.txt` or `runs.txt` sets a variable that
-/// names or sizes kova's cache, `HOME`, `XDG_CACHE_HOME` or `KOVA_CACHE_MIB`: such a case
-/// tests the cache, so it starts from an empty one of its own, not from the C objects the
-/// other cases share (`pool.zig`, `sharedCCache`).
+/// Whether a line of the case's `tests.txt` or `runs.txt` names kova's cache, `HOME` or
+/// `XDG_CACHE_HOME` set to a path, or sizes it, `KOVA_CACHE_MIB`: such a case tests the
+/// cache, so it starts from an empty one of its own, not from the C objects the other cases
+/// share (`pool.zig`, `sharedCCache`). A line that only empties `HOME` or `XDG_CACHE_HOME`
+/// names no cache, so its case shares theirs: else the sanitized test of `crypto_no_cache`
+/// compiles all of `std::crypto`'s C alone.
 pub fn testsCache(arena: Allocator, io: Io, case_dir: Io.Dir) !bool {
     for ([_][]const u8{ "tests.txt", "runs.txt" }) |file| {
         const text = case_dir.readFileAlloc(io, file, arena, .unlimited) catch |err| switch (err) {
@@ -114,9 +116,9 @@ pub fn testsCache(arena: Allocator, io: Io, case_dir: Io.Dir) !bool {
             const words = runWords(arena, line) catch continue; // Reported when executing the fixture.
             for (words) |w| {
                 const eq = w.eq orelse continue;
-                for ([_][]const u8{ "HOME", "XDG_CACHE_HOME", "KOVA_CACHE_MIB" }) |name| {
-                    if (std.mem.eql(u8, w.text[0..eq], name)) return true;
-                }
+                const name = w.text[0..eq];
+                if (std.mem.eql(u8, name, "KOVA_CACHE_MIB")) return true;
+                if ((std.mem.eql(u8, name, "HOME") or std.mem.eql(u8, name, "XDG_CACHE_HOME")) and w.text.len > eq + 1) return true;
             }
         }
     }

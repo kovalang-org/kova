@@ -688,11 +688,16 @@ test sharedCCache {
     }
     try tmp.dir.access(io, "run/std-c", .{});
 
-    // A case that sets the cache's variables keeps a cache of its own.
-    try tmp.dir.writeFile(io, .{ .sub_path = "runs.txt", .data = "# HOME=x\nmain\n" });
-    try std.testing.expect(!try testsCache(arena, io, tmp.dir));
-    try tmp.dir.writeFile(io, .{ .sub_path = "runs.txt", .data = "main\nHOME= XDG_CACHE_HOME= main\n" });
-    try std.testing.expect(try testsCache(arena, io, tmp.dir));
+    // A case that names or sizes a cache keeps a cache of its own; one that only empties
+    // the variables names none, and shares.
+    for ([_][]const u8{ "# HOME=x\nmain\n", "main\nHOME= XDG_CACHE_HOME= main\n", "HOME='' main\n" }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "runs.txt", .data = text });
+        try std.testing.expect(!try testsCache(arena, io, tmp.dir));
+    }
+    for ([_][]const u8{ "HOME=x main\n", "XDG_CACHE_HOME=/tmp/c main\n", "KOVA_CACHE_MIB= main\n", "HOME= KOVA_CACHE_MIB=1 main\n" }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "runs.txt", .data = text });
+        try std.testing.expect(try testsCache(arena, io, tmp.dir));
+    }
 }
 
 /// `--case=NAME`: runs the case `name` of the case directory `dir_path` alone, in a

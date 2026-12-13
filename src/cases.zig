@@ -12,7 +12,7 @@
 //! one at a time, in that order. The cases share `obj/`, `std-c/` and the optional `bodies/`
 //! across runs (see `sharedCCache` in `cases/pool.zig`). The run compiles `std` C before its
 //! cases start (`warmSharedC`), so no case's time counts it. Other cache entries are private to the case,
-//! as are all entries when a case sets its own cache variables.
+//! as are all entries when a case names or sizes a cache of its own (`testsCache`).
 //!
 //! `--times=FILE` creates an ordinary-lane JSONL receipt, one row per case in name order.
 //! `--report=FILE` adds each case's class and verdict (`pass`, `fail`, `decline`,
