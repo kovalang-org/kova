@@ -127,7 +127,7 @@ fn constant(sym: image.Symbol) ?image.Name {
     return if (std.mem.eql(u8, name.scope, Pool.scope)) name else null;
 }
 
-fn encode(w: *std.Io.Writer, f: image.Fragment, pool: *const Pool) !usize {
+pub fn encode(w: *std.Io.Writer, f: image.Fragment, pool: *const Pool) !usize {
     // The loader omits compiler-only comparison metadata. Don't cache a
     // fragment carrying it if a future dev pass starts emitting it.
     std.debug.assert(f.inlined_digests.len == 0);
@@ -149,7 +149,7 @@ fn encode(w: *std.Io.Writer, f: image.Fragment, pool: *const Pool) !usize {
 
 const Hit = struct { fragment: image.Fragment, digest: ?*const store.Key };
 
-fn decode(a: A, bytes: []const u8, pool: *Pool) !Hit {
+pub fn decode(a: A, bytes: []const u8, pool: *Pool) !Hit {
     var r: wire.Reader = .{ .rest = bytes };
     const f = try r.fragment(a);
     for (f.symbols) |sym| {

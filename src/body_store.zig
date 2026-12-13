@@ -108,7 +108,9 @@ pub const Store = struct {
         return count;
     }
 
-    fn read(s: *Store, keys: []const Key, out: []u8, lens: []u32) usize {
+    /// Raw, checksummed values. A bulk reader verifies individual results
+    /// on use, not the container (which can include unrelated bodies).
+    pub fn read(s: *Store, keys: []const Key, out: []u8, lens: []u32) usize {
         if (linked) if (s.handle) |h| {
             const bytes = std.mem.sliceAsBytes(keys);
             const n = c.kstash_get_many(h, bytes.ptr, bytes.len, out.ptr, out.len, lens.ptr, lens.len);

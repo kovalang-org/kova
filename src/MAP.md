@@ -51,6 +51,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`objects.zig`](objects.zig) — Compile and cache objects for manifest-listed C sources and `c.h` side files.
 - [`objects_text.zig`](objects_text.zig) — The object cache where nothing traces what a compile reads: macOS, where no tracer follows the system C compiler (src/design/build.md, Machine caches).
 - [`package.zig`](package.zig) — What a command reads from the directory it is given: a package, `kova.toml` beside a `src/` directory, whose files directly in `src/` are the package's root module, imported by the package's name, and each directory below a module named by its path, as `wordfreq::text` for `src/text/` (design/modules.md, Packages).
+- [`package_store.zig`](package_store.zig) — A package directory in store-v1 names immutable kstash blocks.
 - [`parser.zig`](parser.zig) — Tokens to a syntax tree.
 - [`password_kdf_test.c`](password_kdf_test.c)
 - [`precompiled.zig`](precompiled.zig) — Target support and install paths for the hosted libraries and static link inputs.

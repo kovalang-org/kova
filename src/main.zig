@@ -86,6 +86,7 @@ test {
     _ = @import("objects.zig");
     _ = @import("store.zig");
     _ = @import("body_store.zig");
+    _ = @import("package_store.zig");
     _ = @import("std_c.zig");
     _ = @import("apply.zig");
     _ = @import("io_failure.zig");

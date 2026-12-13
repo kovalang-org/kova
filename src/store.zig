@@ -105,6 +105,26 @@ pub const Store = struct {
     // The quotas count logical bytes (including envelopes), not filesystem overhead.
     shard_bytes: u64 = quota.default_share / 256,
     shard_entries: usize = max_entries_per_shard,
+    /// Bulk publishers can afford to lose a hit but not to wait on a stalled build.
+    bounded_wait: bool = false,
+
+    fn acquire(s: Store, dir: Io.Dir, mode: Io.File.Lock) !Io.File {
+        const lock = if (s.bounded_wait) .none else mode;
+        const file = if (mode == .shared)
+            try dir.openFile(s.io, ".lock", .{ .lock = lock })
+        else
+            try create(s.io, dir, ".lock", .{ .truncate = false, .lock = lock });
+        errdefer file.close(s.io);
+        if (s.bounded_wait and !try file.tryLock(s.io, mode)) {
+            const start = Io.Clock.awake.now(s.io);
+            while (Io.Clock.awake.now(s.io).nanoseconds - start.nanoseconds < 50 * std.time.ns_per_ms) {
+                try Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(1), .clock = .awake }, s.io);
+                if (try file.tryLock(s.io, mode)) return file;
+            }
+            return error.WouldBlock;
+        }
+        return file;
+    }
 
     pub fn open(io: Io, env: *const std.process.Environ.Map) ?Store {
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -128,7 +148,7 @@ pub const Store = struct {
         const path = location(key);
         const dir = s.dir.openDir(s.io, path[0..2], .{ .follow_symlinks = false }) catch return null;
         defer dir.close(s.io);
-        const lock = dir.openFile(s.io, ".lock", .{ .lock = .shared }) catch return null;
+        const lock = s.acquire(dir, .shared) catch return null;
         defer lock.close(s.io);
         const file = dir.openFile(s.io, path[3..], .{ .follow_symlinks = false }) catch return null;
         defer file.close(s.io);
@@ -161,7 +181,7 @@ pub const Store = struct {
         const path = location(key);
         const dir = s.dir.createDirPathOpen(s.io, path[0..2], .{ .open_options = .{ .iterate = true } }) catch return;
         defer dir.close(s.io);
-        const lock = create(s.io, dir, ".lock", .{ .truncate = false, .lock = .exclusive }) catch return;
+        const lock = s.acquire(dir, .exclusive) catch return;
         defer lock.close(s.io);
         const stored: []const u8 = if (dir.openFile(s.io, path[3..], .{ .follow_symlinks = false })) |file| stored: {
             defer file.close(s.io);
@@ -183,7 +203,7 @@ pub const Store = struct {
         const path = location(key);
         const dir = try s.dir.createDirPathOpen(s.io, path[0..2], .{ .open_options = .{ .iterate = true } });
         defer dir.close(s.io);
-        const lock = try create(s.io, dir, ".lock", .{ .truncate = false, .lock = .exclusive });
+        const lock = try s.acquire(dir, .exclusive);
         defer lock.close(s.io);
         try s.write(dir, key, data);
     }
@@ -494,4 +514,23 @@ test "concurrent updates of a key keep every writer's merge" {
         seen[b] = true;
     }
     try testing.expectEqual(128, bytes.len);
+}
+
+test "a bounded publisher abandons a contended shard" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Store = .{ .dir = tmp.dir, .io = testing.io, .bounded_wait = true };
+    const key: Key = @splat(5);
+    s.put(key, "first");
+    const path = location(key);
+    const dir = try s.dir.openDir(s.io, path[0..2], .{});
+    defer dir.close(s.io);
+    {
+        const lock = try s.acquire(dir, .exclusive);
+        defer lock.close(s.io);
+        s.put(key, "lost");
+    }
+    const bytes = s.get(testing.allocator, key, max_payload) orelse return error.TestExpectedEntry;
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("first", bytes);
 }
