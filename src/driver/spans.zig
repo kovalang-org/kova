@@ -84,7 +84,7 @@ pub const Cache = struct {
             c.content_hits += 1;
             if (file.stamp) |stamp| {
                 hint = .{ .key = file.key, .len = @intCast(bytes.len) };
-                c.db.putMany(&.{stamp}, std.mem.asBytes(&hint), &.{@sizeOf(Hint)});
+                c.db.stage(stamp, std.mem.asBytes(&hint));
             }
         }
         file.entry = (try index.decode(a, if (hinted) bytes else try a.dupe(u8, bytes), 0)).?;
@@ -107,11 +107,10 @@ pub const Cache = struct {
         const bytes = try index.encode(tmp, &.{entry});
         if (bytes.len > store.max_value) return;
         if (c.db.verify and try c.get(file.key, c.buffer, bytes) != null) return;
-        const len: u32 = @intCast(bytes.len);
+        c.db.stage(file.key, bytes);
         if (file.stamp) |stamp| {
-            const hint: Hint = .{ .key = file.key, .len = len };
-            const both = try std.mem.concat(tmp, u8, &.{ bytes, std.mem.asBytes(&hint) });
-            c.db.putMany(&.{ file.key, stamp }, both, &.{ len, @sizeOf(Hint) });
-        } else c.db.putMany(&.{file.key}, bytes, &.{len});
+            const hint: Hint = .{ .key = file.key, .len = @intCast(bytes.len) };
+            c.db.stage(stamp, std.mem.asBytes(&hint));
+        }
     }
 };

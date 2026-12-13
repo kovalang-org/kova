@@ -131,8 +131,14 @@ const Simple = struct {
     pub fn stmt(v: *Simple, w: Walk, st: C.Stmt) A.Error!void {
         if (!v.ok) return;
         switch (st) {
-            .assign => |x| if (x.func != null or x.bind != null or x.path.len != 0) {
-                v.ok = false;
+            .assign => |x| {
+                // Validation walks fields in declaration order; emission can
+                // evaluate the RHS first. Keep calls on the RHS alone.
+                if (x.func != null or x.bind != null) v.ok = false;
+                for (x.path) |step| switch (step) {
+                    .field, .variant_field, .payload => {},
+                    .index, .error_of => v.ok = false,
+                };
             },
             .local, .call, .eval, .block, .@"if", .loop, .@"break", .@"continue", .ret, .range, .each, .panic, .match => {},
             else => v.ok = false,
@@ -152,7 +158,11 @@ const Simple = struct {
         if (stack.low()) return stack.call(expression, .{ v, w, x });
         switch (x.kind) {
             .binary => |b| switch (b.op) {
-                .eq, .ne, .lt, .le, .gt, .ge => v.ok = builtin(b.lhs.type),
+                // A null test checks presence without requesting equality.
+                // Otherwise the planner compares the optional's payload.
+                .eq, .ne => v.ok = b.lhs.kind == .null or b.rhs.kind == .null or
+                    builtin(if (b.lhs.type.isOptional()) b.lhs.type.item() else b.lhs.type),
+                .lt, .le, .gt, .ge => v.ok = builtin(b.lhs.type),
                 else => {},
             },
             .interp => |text| for (text.pieces) |piece| {

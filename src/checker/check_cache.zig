@@ -110,25 +110,16 @@ pub const Cache = struct {
     }
 
     /// Wait for specialization's containment scopes and late diagnostics.
-    pub fn publish(c: *Cache, diags: []const diag.Diagnostic) !void {
-        if (c.pending.items.len == 0) return;
-        const keys = try c.a.alloc(store.Key, c.pending.items.len);
-        const lens = try c.a.alloc(u32, keys.len);
-        var n: usize = 0;
+    pub fn publish(c: *Cache, diags: []const diag.Diagnostic) void {
         var read_at: usize = 0;
-        var write_at: usize = 0;
         outer: for (c.pending.items) |e| {
             defer read_at += e.len;
             const b = c.body(e.root);
             if (!b.publishable) continue;
             for (diags) |d| if (d.line >= e.first and d.line <= e.last and std.mem.eql(u8, d.file, e.src.name)) continue :outer;
-            keys[n] = c.keyOf(e.root);
-            lens[n] = e.len;
-            if (write_at != read_at) std.mem.copyForwards(u8, c.values.items[write_at..][0..e.len], c.values.items[read_at..][0..e.len]);
-            write_at += e.len;
-            n += 1;
+            c.store.stage(c.keyOf(e.root), c.values.items[read_at..][0..e.len]);
         }
-        if (n != 0) c.store.putMany(keys[0..n], c.values.items[0..write_at], lens[0..n]);
+        if (!c.emit) c.store.flush();
     }
 
     pub fn replay(c: *Cache, root: Root, m: anytype) !bool {

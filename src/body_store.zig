@@ -39,6 +39,20 @@ pub const Store = struct {
     verify: bool = false,
     /// File lookups are separate from the per-body hit counts.
     spans: Stats = .{},
+    pending: ?*Batch = null,
+    /// Stop trying to stage writes after an allocation failure. Reads still work.
+    backing: ?std.mem.Allocator = @import("arena_backing.zig").allocator,
+
+    // Updating the store's index for each source file and each kind of
+    // result costs more than writing the records. Share one bounded batch
+    // across phases. Leave room to encode one more maximum-sized value.
+    const Batch = struct {
+        keys: [4096]Key,
+        lens: [4096]u32,
+        bytes: [4 * max_value]u8,
+        n: usize,
+        used: usize,
+    };
 
     /// `fresh` is the command's --no-cache. Explicit opt-out wins over verification.
     pub fn forBuild(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, fresh: bool) Store {
@@ -69,6 +83,8 @@ pub const Store = struct {
     }
 
     pub fn close(s: *Store) void {
+        s.flush();
+        if (s.pending) |batch| s.backing.?.destroy(batch);
         if (linked) c.kstash_close(s.handle);
         s.* = .{};
     }
@@ -105,16 +121,60 @@ pub const Store = struct {
         return count;
     }
 
+    /// A caller may encode straight into this space. Until commit, a failed
+    /// encode or a verification hit can simply abandon the reservation.
+    pub fn reserve(s: *Store) ?[]u8 {
+        if (s.pending == null) {
+            const allocator = s.backing orelse return null;
+            const batch = allocator.create(Batch) catch {
+                s.backing = null;
+                return null;
+            };
+            batch.n = 0;
+            batch.used = 0;
+            s.pending = batch;
+        }
+        const b = s.pending.?;
+        return b.bytes[b.used..][0..max_value];
+    }
+
+    pub fn commit(s: *Store, key: Key, len: usize) void {
+        const b = s.pending.?;
+        std.debug.assert(len <= max_value);
+        b.keys[b.n] = key;
+        b.lens[b.n] = @intCast(len);
+        b.n += 1;
+        b.used += len;
+        if (b.n == b.keys.len or b.bytes.len - b.used < max_value) s.flush();
+    }
+
+    pub fn stage(s: *Store, key: Key, value: []const u8) void {
+        if (value.len > max_value) return;
+        const dest = s.reserve() orelse return;
+        @memcpy(dest[0..value.len], value);
+        s.commit(key, value.len);
+    }
+
+    pub fn flush(s: *Store) void {
+        const b = s.pending orelse return;
+        if (b.n == 0) return;
+        s.putMany(b.keys[0..b.n], b.bytes[0..b.used], b.lens[0..b.n]);
+        b.n = 0;
+        b.used = 0;
+    }
+
     /// One length per key and the values concatenated in order. Publication
     /// is best effort: contention or an oversized entry must not fail a build.
-    pub fn putMany(s: *Store, keys: []const Key, values: []const u8, lens: []const u32) void {
+    fn putMany(s: *Store, keys: []const Key, values: []const u8, lens: []const u32) void {
         if (linked) if (s.handle) |h| {
             const bytes = std.mem.sliceAsBytes(keys);
             _ = c.kstash_put_many(h, bytes.ptr, bytes.len, values.ptr, values.len, lens.ptr, lens.len);
         };
     }
 
-    pub fn stats(s: *const Store) Stats {
+    /// A stats boundary separates the file and body write counts.
+    pub fn stats(s: *Store) Stats {
+        s.flush();
         if (linked) if (s.handle) |h| {
             var counters: c.KstashStats = undefined;
             c.kstash_stats(h, &counters);
@@ -125,6 +185,37 @@ pub const Store = struct {
         return .{};
     }
 };
+
+test "a failed staging allocation drops writes without retrying for each body" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    var db: Store = .{ .backing = failing.allocator() };
+    defer db.close();
+    db.stage(@splat(1), "abc");
+    try std.testing.expect(failing.has_induced_failure);
+    failing.fail_index = 1;
+    try std.testing.expect(db.reserve() == null);
+    try std.testing.expectEqual(Stats{}, db.stats());
+}
+
+test "staging bounds empty values and leaves room for a full record" {
+    var db: Store = .{};
+    defer db.close();
+    const key: Key = @splat(1);
+    db.stage(key, "");
+    const b = db.pending.?;
+    for (1..b.keys.len) |_| db.stage(key, "");
+    try std.testing.expectEqual(0, b.n);
+    for (0..4) |_| {
+        const value = db.reserve().?;
+        @memset(value, 1);
+        db.commit(key, value.len);
+    }
+    try std.testing.expectEqual(0, b.used);
+    (db.reserve().?)[0] = 1; // Abandon a partial encoding.
+    db.stage(key, "abc");
+    try std.testing.expectEqualStrings("abc", b.bytes[0..b.used]);
+    try std.testing.expectEqual(1, b.n);
+}
 
 test "body store: opt-in, sharing, packed hits and verification" {
     const t = std.testing;
@@ -177,7 +268,8 @@ test "body store: opt-in, sharing, packed hits and verification" {
     defer writer.close();
     try t.expectEqual(linked, writer.handle != null);
     if (!linked) return;
-    writer.putMany(&.{ keys[0], keys[2] }, "abc", &.{ 0, 3 });
+    writer.stage(keys[0], "");
+    writer.stage(keys[2], "abc");
     try t.expectEqual(2, writer.stats().written);
     try t.expectEqual(3, try writer.getMany(&keys, out, &lens, &check));
     try t.expectEqual(0, check.calls);

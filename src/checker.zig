@@ -1061,7 +1061,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     try @import("checker/type_sizes.zig").report(arena, diags, table.types(), table.decls, types);
     if (purpose == .errors) return null;
     if (purpose == .fast and hasError(diags.items.items[start..])) return null;
-    if (audit) |dump| if (dump.cache) |summaries| try summaries.publish(diags.items.items);
+    if (audit) |dump| if (dump.cache) |summaries| summaries.publish(diags.items.items);
     if (!options.emit) return null;
     for (table.allTypes(), types, 0..) |s, *out, i| {
         if (!s.open) out.identity = try body_identity.concreteType(arena, table.types(), .ofNamed(@intCast(i)));

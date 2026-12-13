@@ -54,14 +54,8 @@ pub const Cache = struct {
         return null;
     }
 
-    /// Bound staging space independently of the number of cold bodies.
+    /// Finish the image's batch, including any spans and check summaries.
     pub fn publish(c: *Cache, fragments: []const image.Fragment, pool: *const Pool) !void {
-        if (c.pending.items.len == 0) return;
-        const keys = try c.a.alloc(store.Key, 512);
-        const lens = try c.a.alloc(u32, keys.len);
-        const bytes = try c.a.alloc(u8, 2 * store.max_value);
-        var n: usize = 0;
-        var used: usize = 0;
         for (c.pending.items) |i| {
             const f = fragments[i];
             const name = switch (f.symbols[0].linkage) {
@@ -69,20 +63,17 @@ pub const Cache = struct {
                 else => unreachable,
             };
             const key = hashes.fragmentKey(c.state, c.plan, name) orelse continue;
-            var w: std.Io.Writer = .fixed(bytes[used..][0..store.max_value]);
+            const space = c.db.reserve() orelse {
+                // Publishing is optional, but verification needs the fresh bytes.
+                if (c.db.verify) return error.OutOfMemory;
+                break;
+            };
+            var w: std.Io.Writer = .fixed(space);
             encode(&w, f, pool) catch continue; // A value larger than the store limit.
             if (c.db.verify and c.read(key, name, w.buffered()) != null) continue;
-            keys[n] = key;
-            lens[n] = @intCast(w.end);
-            n += 1;
-            used += w.end;
-            if (used >= store.max_value or n == keys.len) {
-                c.db.putMany(keys[0..n], bytes[0..used], lens[0..n]);
-                n = 0;
-                used = 0;
-            }
+            c.db.commit(key, w.end);
         }
-        if (n != 0) c.db.putMany(keys[0..n], bytes[0..used], lens[0..n]);
+        c.db.flush();
     }
 };
 

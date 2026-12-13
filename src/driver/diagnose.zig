@@ -343,7 +343,8 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     var span_cache = if (!release and replaced.len == 0 and rewrite == null) try Spans.init(arena) else null;
     defer if (span_cache) |*s| s.deinit();
     const spans = if (span_cache) |*s| s else null;
-    const initial_stats = if (spans) |s| s.db.stats() else undefined;
+    const count_bodies = env.contains("KOVA_INTERNAL_CACHE_STATS");
+    const initial_stats = if (count_bodies and spans != null) spans.?.db.stats() else undefined;
     var layout: package.Layout = .{};
     const deferred_layout = if (found.layout_scope != null) &layout else null;
     const read = if (deferred_layout != null or found.programs.focused() or found.selection != null) selected: {
@@ -467,10 +468,12 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     }
     if (spans) |s| {
         if (env.contains("KOVA_INTERNAL_SPAN_STATS")) std.debug.print("span hits: stat={d} content={d}\n", .{ s.stat_hits, s.content_hits });
-        const now = s.db.stats();
-        s.db.spans.gets += now.gets - initial_stats.gets;
-        s.db.spans.hits += now.hits - initial_stats.hits;
-        s.db.spans.written += now.written - initial_stats.written;
+        if (count_bodies) {
+            const now = s.db.stats();
+            s.db.spans.gets += now.gets - initial_stats.gets;
+            s.db.spans.hits += now.hits - initial_stats.hits;
+            s.db.spans.written += now.written - initial_stats.written;
+        }
     }
     if (format_only) return null;
     try checkProgramMains(arena, units, unparsed.items, &diags);

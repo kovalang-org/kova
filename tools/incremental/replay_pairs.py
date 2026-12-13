@@ -367,14 +367,20 @@ def fragment_probe(kova):
         # cleanup steps. Only the array step references the String step.
         # Reach checks six library hash helpers; four replay.
         for mode, value, hits in [('prime', 1, 0), ('verify', 2, 8), ('reuse', 2, 10)]:
-            src.write_text(f'''fn answer() u8 {{
+            src.write_text(f'''struct Cell {{
+    value: ?u8,
+}}
+
+fn answer() ?u8 {{
     return {value}
 }}
 
 fn main() u8 {{
-    let n: u8 = answer()
+    var cell: Cell = Cell{{ value: null }}
+    cell.value = answer()
+    let n: u8 = cell.value ?? 0
     let texts: [_]String = ["${{n}}", "0"]
-    if n > 0 && texts[0] != texts[1] {{
+    if cell.value == n && cell.value != null && texts[0] != texts[1] {{
         return n
     }}
     return 0
