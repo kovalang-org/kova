@@ -991,7 +991,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                 const uses = defaults.usesOf(m.table, x.func);
                 const errors = m.table.list.diags.items.items.len;
                 try defaults.resolveUses(m.table, uses, m.from, m.to, &bindings);
-                const body = try m.walkBody(C.functionRow(m.rows, x.func).body, m.emit and f.reached, &bindings);
+                const body = try m.walkBody(C.functionRow(m.rows, x.func).body, m.emit and f.reached, &bindings, null);
                 if (body == .copied) (try m.rows.edit(m.arena, index)).body = body.copied;
                 try m.needs(C.functionRow(m.rows, index).*, body.formats());
                 try m.recordErrors(errors, m.unchecked.erred[x.func]);
@@ -1024,18 +1024,77 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         fn declaredBody(m: *@This(), root: RootKey, b: C.Body) !Walked {
             if (@import("../result_hashes.zig").active) |state| if (state.cache) |cache| {
                 if (try cache.replay(root, m)) return .{ .validated = b.formats };
+                // A summary waiting for its specialization events takes them from this walk.
+                if (m.emit) if (try cache.tee(root)) |events| {
+                    defer cache.teed(events);
+                    const outer = m.args_of;
+                    defer m.args_of = outer;
+                    var tee: Tee = .{ .m = m, .events = events, .args_of = m.args_of };
+                    return m.walkBody(b, true, &.empty, &tee);
+                };
             };
-            return m.walkBody(b, m.emit, &.empty);
+            return m.walkBody(b, m.emit, &.empty, null);
         }
 
-        fn walkBody(m: *@This(), b: C.Body, materialize: bool, defaults: *const instances.DefaultBindings) !Walked {
+        const Self = @This();
+
+        /// The specialization walk, its callbacks also told to a summary's
+        /// encoder, as a walk of the encoder alone would tell them.
+        const Tee = struct {
+            m: *Self,
+            events: *@import("check_cache.zig").Encoder,
+            args_of: ?C.Loc,
+
+            fn sync(t: *Tee) void {
+                t.m.args_of = t.args_of;
+                t.events.args_of = t.args_of;
+            }
+            pub fn ty(t: *Tee, x: Type) !Type {
+                t.sync();
+                _ = try t.events.ty(x);
+                return t.m.ty(x);
+            }
+            pub fn call(t: *Tee, c: C.Call) error{OutOfMemory}!u32 {
+                t.sync();
+                _ = try t.events.call(c);
+                return t.m.call(c);
+            }
+            pub fn funcValue(t: *Tee, x: @FieldType(C.Expr.Kind, "func"), ft: Type) error{OutOfMemory}!u32 {
+                t.sync();
+                _ = try t.events.funcValue(x, ft);
+                return t.m.funcValue(x, ft);
+            }
+            pub fn tableOf(t: *Tee, impl: Type, iface: u32) error{OutOfMemory}!u32 {
+                t.sync();
+                _ = try t.events.tableOf(impl, iface);
+                return t.m.tableOf(impl, iface);
+            }
+            pub fn observeIndirect(t: *Tee) error{OutOfMemory}!void {
+                t.sync();
+                try t.events.observeIndirect();
+                return t.m.observeIndirect();
+            }
+            pub fn hashed(t: *Tee) void {
+                t.events.hashed();
+                t.m.hashed();
+            }
+            /// The encoder's walk would visit the call and find it can't cache it.
+            pub fn omitCall(t: *Tee, c: C.Call) error{OutOfMemory}!bool {
+                t.sync();
+                const omit = try t.m.omitCall(c);
+                if (omit) t.events.failed = true;
+                return omit;
+            }
+        };
+
+        fn walkBody(m: *@This(), b: C.Body, materialize: bool, defaults: *const instances.DefaultBindings, tee: ?*Tee) !Walked {
             if (materialize) {
                 const instance = if (m.instance) |x| x.index else @import("../facts.zig").BodyKey.template;
                 const copier: instances.Copier(*@This()) = .{ .arena = m.arena, .ctx = m, .defaults = defaults, .instance = instance };
                 const timer = @import("../facts_census.zig").cpuNow;
                 const profile = m.table.facts_census;
                 const start = if (profile != null) timer() else 0;
-                const resolved = try copier.body(b);
+                const resolved = if (tee) |t| try (instances.Copier(*Tee){ .arena = m.arena, .ctx = t, .defaults = defaults, .instance = instance }).body(b) else try copier.body(b);
                 if (profile) |counts| counts.profile.copy_cpu_ns += timer() - start;
                 if (m.table.facts_census) |census| if (m.instance) |x| {
                     const key: @import("../facts.zig").BodyKey = .{ .root = .{ .ordinal = @intCast(x.func) }, .instance = x.index };

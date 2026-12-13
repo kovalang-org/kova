@@ -73,6 +73,8 @@ pub const State = struct {
     /// Package world hits of every world this invocation opened, and the
     /// body store's own hits (keys with no world: `--std`, a scan bypass).
     world_hits: u64 = 0,
+    /// Every package world this invocation opened, in order (`KOVA_INTERNAL_CACHE_STATS`).
+    worlds: std.ArrayList(*World) = .empty,
     store_hits: u64 = 0,
     cache: ?*@import("checker/check_cache.zig").Cache = null,
     functions: image.NameMap(u32) = .empty,
@@ -119,6 +121,7 @@ pub const State = struct {
             const w = try s.a.create(World);
             w.* = .{ .a = s.a, .exact = false, .package = package, .root = found.root, .snapshot = null, .current = undefined };
             s.world = w;
+            try s.worlds.append(s.a, w);
             if (package.open(s.a, found.root)) |snapshot| if (world.Manifest.decode(found.root, snapshot.manifest) != null) {
                 w.exact = true;
                 w.snapshot = snapshot;
@@ -627,6 +630,7 @@ pub fn prepareRecipes(p: *const plan.Plan) !void {
     names.clearRetainingCapacity();
     s.operator_calls.clearRetainingCapacity();
     s.image_key = null;
+    try names.ensureTotalCapacity(s.a, @intCast(p.entries.items.len + p.exports.items.len + p.callbacks.items.len + p.closures.items.len + p.passes.items.len));
     for (p.entries.items) |e| if (p.module.functionAt(e.function).pack_flags == null) try names.put(s.a, e.name, e.function);
     for (p.exports.items) |e| try names.put(s.a, e.name, e.function);
     for (p.callbacks.items) |cb| switch (cb.target) {
@@ -746,14 +750,16 @@ pub fn localFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) !?store
     const local = s.local.?;
     const main = &s.keys.?;
     if (local == main) return fragmentKey(s, p, own);
-    if (!allowed(s, own)) return null;
-    const key = familyKey(s, local, &s.local_recipes, &s.local_image_key, p, own) orelse return null;
+    // Look the name up once for both families.
+    const function = s.functions.get(own);
+    const calls = s.operator_calls.get(own) orelse &.{};
+    if (!allowedAs(s, own, function, calls)) return null;
+    const key = keyOf(local, &s.local_recipes, &s.local_image_key, p, own, function, calls) orelse return null;
     // An audit's fine keys tell the next change's oracle what they published.
     if (!s.audit) return key;
     const w = s.world.?;
-    const function = s.functions.get(own);
     if (function) |i| try w.alias(main.body(i).key, local.body(i).key);
-    for (s.operator_calls.get(own) orelse &.{}) |f| try w.alias(main.body(f).key, local.body(f).key);
+    for (calls) |f| try w.alias(main.body(f).key, local.body(f).key);
     return key;
 }
 
@@ -767,25 +773,33 @@ pub fn carriedFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?stor
 
 /// Containment vetoes and late eligibility live in the main family.
 fn allowed(s: *State, own: image.Name) bool {
+    return allowedAs(s, own, s.functions.get(own), s.operator_calls.get(own) orelse &.{});
+}
+
+fn allowedAs(s: *State, own: image.Name, function: ?u32, calls: []const u32) bool {
     const main = &s.keys.?;
-    const body = if (s.functions.get(own)) |i| main.body(i) else s.recipes.getPtr(own) orelse return false;
+    const body = if (function) |i| main.body(i) else s.recipes.getPtr(own) orelse return false;
     if (!eligible(main, body)) return false;
-    for (s.operator_calls.get(own) orelse &.{}) |f| if (!eligible(main, main.body(f))) return false;
+    for (calls) |f| if (!eligible(main, main.body(f))) return false;
     return true;
 }
 
 fn familyKey(s: *State, keys: *const fp.Keys, recipes: *image.NameMap(fp.Body), image_key: *?store.Key, p: *const plan.Plan, own: image.Name) ?store.Key {
-    const body = if (s.functions.get(own)) |i| keys.body(i) else recipes.getPtr(own) orelse return null;
+    return keyOf(keys, recipes, image_key, p, own, s.functions.get(own), s.operator_calls.get(own) orelse &.{});
+}
+
+fn keyOf(keys: *const fp.Keys, recipes: *image.NameMap(fp.Body), image_key: *?store.Key, p: *const plan.Plan, own: image.Name, function: ?u32, calls: []const u32) ?store.Key {
+    const body = if (function) |i| keys.body(i) else recipes.getPtr(own) orelse return null;
     if (!eligible(keys, body)) return null;
     var k = store.KeyBuilder.init(imageKey(keys.base, image_key, p), "fragment", "2");
     k.add(&body.key);
     k.add(own.scope);
     k.add(own.spelling);
-    if (s.operator_calls.get(own)) |calls| for (calls) |function| {
-        const op = keys.body(function);
+    for (calls) |f| {
+        const op = keys.body(f);
         if (!eligible(keys, op)) return null;
         k.add(&op.key);
-    };
+    }
     return k.finish();
 }
 

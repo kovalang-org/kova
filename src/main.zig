@@ -491,7 +491,8 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         if (env.contains("KOVA_INTERNAL_CACHE_STATS")) {
             const stats = db.stats();
             std.debug.print("{s} cache: linked={} gets={d} hits={d} written={d}\n", .{ if (cmd == .check) "check" else "fragment", @import("cache_options").body_store, stats.gets - db.spans.gets, stats.hits - db.spans.hits, stats.written - db.spans.written });
-            if (hashes.active) |state| if (state.world) |w| {
+            // One line each for every check's world: a build of `cmd/` programs opens several.
+            if (hashes.active) |state| for (state.worlds.items) |w| {
                 std.debug.print("package world: {s} summaries {d} hit {d} written, fragments {d} hit {d} written\n", .{ w.describe(), w.hits.get(.summary), w.puts.get(.summary), w.hits.get(.fragment), w.puts.get(.fragment) });
                 if (w.old != null) std.debug.print("package delta: {d} of {d} bodies carried, {d} spellings changed; fine keys: {d} carries checked, {d} unchanged not carried\n", .{ w.delta.carried, w.delta.bodies, w.delta.spellings, w.checked, w.conservative });
             };
@@ -503,6 +504,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
             state.store_handle = null;
             state.heads = null;
             state.world = null;
+            state.worlds.clearRetainingCapacity();
         }
         hashes.active = prior;
     }

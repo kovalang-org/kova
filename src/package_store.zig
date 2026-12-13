@@ -275,7 +275,8 @@ pub const Writer = struct {
     header: Header,
     generation: Id,
     parts: usize = 0,
-    written: u64,
+    /// The store's lost records when this writer began (`bodies.Store.lost`).
+    lost: u64,
     refs: [max_blocks]Block = undefined,
     n: usize = 0,
     inherited: []const Inherited = &.{},
@@ -288,16 +289,19 @@ pub const Writer = struct {
     fn start(p: Package, h: Header) Writer {
         var generation: Id = undefined;
         p.heads.io.random(&generation);
-        return .{ .package = p, .header = h, .generation = generation, .written = p.db.writtenAfterFlush() };
+        return .{ .package = p, .header = h, .generation = generation, .lost = p.db.lost() };
     }
 
     fn seal(w: *Writer) void {
+        if (w.package.db.holder) |h| if (h.context == @as(*anyopaque, w)) {
+            w.package.db.holder = null;
+        };
+        defer w.block = null;
         if (w.used == 0) return;
         const b: Block = .{ .generation = w.generation, .part = @intCast(w.n), .kind = @backingInt(w.kind), .size = @intCast(w.used), .records = w.records };
         w.refs[w.n] = b;
         w.n += 1;
         w.package.db.commit(w.package.blockKey(w.header, b), w.used);
-        w.block = null;
         w.used = 0;
         w.records = 0;
     }
@@ -309,10 +313,16 @@ pub const Writer = struct {
             max_bytes - w.limits.bytes < framing + minimum) return null;
         if (w.used != 0 and (w.kind != kind or bodies.max_value - w.used < framing + minimum)) w.seal();
         if (w.n == max_blocks) return null;
-        if (w.block == null) w.block = w.package.db.reserve() orelse return null;
+        // Anything else that uses the store's batch seals this block first.
+        if (w.block == null) w.block = w.package.db.hold(.{ .context = w, .seal = sealHeld }) orelse return null;
         w.kind = kind;
         const space = w.block.?[w.used + framing ..];
         return space[0..@min(space.len, max_bytes - w.limits.bytes - framing)];
+    }
+
+    fn sealHeld(context: *anyopaque) void {
+        const w: *Writer = @ptrCast(@alignCast(context));
+        w.seal();
     }
 
     pub fn commit(w: *Writer, key: Key, len: usize) void {
@@ -343,7 +353,9 @@ pub const Writer = struct {
     /// expire behind a stalled publisher: then nothing is published.
     pub fn finish(w: *Writer, arena: A) bool {
         w.seal();
-        if ((w.n == 0 and w.inherited.len == 0) or w.package.db.stats().written -| w.written != w.parts + w.n) return false;
+        w.package.db.flush();
+        // Every block and manifest part must be stored before the directory names them.
+        if ((w.n == 0 and w.inherited.len == 0) or w.package.db.lost() != w.lost) return false;
         const bytes = arena.alloc(u8, max_head) catch return false;
         return w.package.heads.update(arena, w.package.head, max_head, Merge{ .writer = w, .out = bytes }, Merge.run);
     }
@@ -472,6 +484,42 @@ test "package blocks: reopen by package, world and form, independent exact keys 
     try t.expectEqualStrings("edit", summaries.get(second).?);
     try t.expect(updated.load(a, .fragment).get(first) == null);
     try t.expectEqualStrings("fragment", updated.load(a, .fragment).get(second).?);
+}
+
+test "package blocks: records staged and flushed while a block is open" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const pkg = f.package(.image);
+    // A build of several programs keeps one world's block open while the
+    // next check stages its span records and a stats read flushes the batch.
+    var w = pkg.begin(root_a, "dictionary").?;
+    w.add(.summary, first, "summary");
+    f.db.stage(root_b, "span entry");
+    _ = f.db.stats();
+    w.add(.summary, second, "two");
+    w.add(.fragment, first, "fragment");
+    f.db.stage(@splat(9), "another");
+    try t.expect(w.finish(a));
+    const s = pkg.open(a, root_a).?;
+    const summaries = s.load(a, .summary);
+    try t.expectEqualStrings("summary", summaries.get(first).?);
+    try t.expectEqualStrings("two", summaries.get(second).?);
+    try t.expectEqualStrings("fragment", s.load(a, .fragment).get(first).?);
+    var out: [64]u8 = undefined;
+    var lens: [2]u32 = undefined;
+    try t.expectEqual(2, f.db.read(&.{ root_b, @splat(9) }, &out, &lens));
+    try t.expectEqualStrings("span entry", out[0..lens[0]]);
+    try t.expectEqualStrings("another", out[lens[0]..][0..lens[1]]);
+
+    // A record the store drops while a world is open (here a key repeated in
+    // one batch) leaves that world unnamed: a later miss, never a partial world.
+    var lost = pkg.begin(root_b, "dictionary").?;
+    lost.add(.summary, first, "summary");
+    f.db.stage(@splat(7), "one");
+    f.db.stage(@splat(7), "two");
+    try t.expect(!lost.finish(a));
+    try t.expect(pkg.open(a, root_b) == null);
 }
 
 test "package blocks: maximum value, oversized record, split manifest and missing parts" {

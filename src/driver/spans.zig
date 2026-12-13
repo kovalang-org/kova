@@ -14,10 +14,27 @@ const KeyBuilder = @import("../store.zig").KeyBuilder;
 const compiler = @import("cache_options").compiler;
 
 const File = struct {
+    /// The text's digest (`textDigest`), which the formatter's record of
+    /// formatted texts names it by too.
+    text: Key,
     key: Key,
     stamp: ?Key,
     entry: ?index.Entry = null,
 };
+
+/// A source text's digest, by its bytes and whether it is `std`'s. Both the
+/// span index and the formatter's set of formatted texts key by it, so a
+/// build hashes each file's bytes once.
+pub fn textDigest(src: *const diag.Source) Key {
+    // One call over the whole text takes BLAKE3's wide path, about four
+    // times fewer instructions than feeding it to a key builder.
+    var whole: Key = undefined;
+    std.crypto.hash.Blake3.hash(src.text, &whole, .{});
+    var k: KeyBuilder = .{};
+    k.add(if (src.in_std) "std" else "package");
+    k.add(&whole);
+    return k.finish();
+}
 
 pub const Cache = struct {
     db: *store.Store,
@@ -62,11 +79,12 @@ pub const Cache = struct {
     }
 
     pub fn lex(c: *Cache, a: A, io: Io, dir: Io.Dir, path: []const u8, src: *const diag.Source) !lexer.Lexed {
-        var k = KeyBuilder.init(compiler, "package spans", "1");
-        k.add(src.text);
+        const text = textDigest(src);
+        var k = KeyBuilder.init(compiler, "package spans", "2");
+        k.add(&text);
         const f = try c.files.getOrPut(a, src);
         const file = f.value_ptr;
-        file.* = .{ .key = k.finish(), .stamp = stampKey(io, dir, path) };
+        file.* = .{ .text = text, .key = k.finish(), .stamp = stampKey(io, dir, path) };
         if (c.db.verify) return lexer.tokenize(a, src.text);
         var hint: Hint = undefined;
         const hinted = if (file.stamp) |stamp| (try c.get(stamp, std.mem.asBytes(&hint), "")) != null and
@@ -85,6 +103,11 @@ pub const Cache = struct {
             }
         }
         return lexer.tokenizeSkipping(a, src.text, file.entry.?.skips);
+    }
+
+    /// `textDigest(src)`, if this cache read the file.
+    pub fn digest(c: *const Cache, src: *const diag.Source) ?Key {
+        return (c.files.getPtr(src) orelse return null).text;
     }
 
     pub fn lookup(c: *Cache, src: *const diag.Source) ?index.Entry {

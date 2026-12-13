@@ -43,6 +43,12 @@ pub const Cache = struct {
     table: tables.Table = undefined,
     pending: std.ArrayList(Entry) = .empty,
     values: std.ArrayList(u8) = .empty,
+    /// An image check takes a body's specialization events from the
+    /// specialization walk itself (`tee`), not a walk of its own: the pending
+    /// entry of each body that walk is still to visit, and the events taken.
+    waiting: std.AutoHashMapUnmanaged(Root, u32) = .empty,
+    events: std.ArrayList(u8) = .empty,
+    joined: std.ArrayList(u8) = .empty,
     /// Package worlds: references are positions in the publishing world.
     world: ?*World = null,
     /// The world's keys (`keys` unless an audit derives fine keys), and the
@@ -65,7 +71,10 @@ pub const Cache = struct {
     };
 
     /// `stored`: a carried result unchanged, published as an alias to that key.
-    const Entry = struct { root: Root, src: *const diag.Source, start: u32, end: u32, len: u32, stored: ?store.Key = null };
+    /// `later`: its events come from the specialization walk, their range in
+    /// `events`; null until then, and if the walk never visits the body or
+    /// finds it can't cache it: nothing is published.
+    const Entry = struct { root: Root, src: *const diag.Source, start: u32, end: u32, len: u32, stored: ?store.Key = null, events: ?[2]u32 = .{ 0, 0 }, later: bool = false };
 
     pub fn init(cache: *Cache, a: Allocator, db: *store.Store, keys: *fp.Keys, emit: bool, world: ?*World, local: ?*fp.Keys, carried: ?*fp.Keys, audit: bool) !void {
         cache.* = .{ .a = a, .store = db, .keys = keys, .emit = emit, .buffer = undefined, .ambiguous = &.{}, .world = world, .local = local orelse keys, .carried = carried, .audit = audit };
@@ -181,7 +190,9 @@ pub const Cache = struct {
 
     pub fn record(c: *Cache, root: Root, file: *const tables.FileScope, start: u32, end: u32, result: BodyResult, values: []const u32, clean: bool, scratch: Allocator) !void {
         const from = c.values.items.len;
-        var encoder: Encoder = .{ .c = c, .scratch = scratch, .from = from };
+        // An image summary's events come from the specialization walk, later.
+        const later = c.emit;
+        var encoder: Encoder = .{ .c = c, .scratch = scratch, .from = from, .out = &c.values };
         if (clean and c.body(root).publishable) encoder.encode(file, start, result, values) catch |err| switch (err) {
             error.Uncacheable => c.values.shrinkRetainingCapacity(from),
             error.OutOfMemory => return error.OutOfMemory,
@@ -189,14 +200,51 @@ pub const Cache = struct {
         const bytes = c.values.items[from..];
         // In verify mode check first, then probe, including when the fresh
         // check found a diagnostic or rewrite (no valid summary is empty).
-        const hit = c.store.verify and c.read(root, bytes) != null;
+        // A summary whose events come later is checked once it has them.
+        const hit = c.store.verify and (!later or bytes.len == 0) and c.read(root, bytes) != null;
         // A new world writes a verified carry again, in its own positions.
         const stored = hit and (if (c.world) |w| w.exact else true);
         if (stored or bytes.len == 0 or bytes.len > store.max_value) {
             c.values.shrinkRetainingCapacity(from);
             return;
         }
-        try c.pending.append(c.temporary.allocator(), .{ .root = root, .src = file.src, .start = start, .end = end, .len = @intCast(bytes.len) });
+        const tmp = c.temporary.allocator();
+        if (later) try c.waiting.put(tmp, root, @intCast(c.pending.items.len));
+        try c.pending.append(tmp, .{ .root = root, .src = file.src, .start = start, .end = end, .len = @intCast(bytes.len), .events = if (later) null else .{ 0, 0 }, .later = later });
+    }
+
+    /// Before the specialization walk visits a declared body: an encoder for
+    /// its events, if its summary waits for them. `teed` after the walk.
+    pub fn tee(c: *Cache, root: Root) !?*Encoder {
+        const at = (c.waiting.fetchRemove(root) orelse return null).value;
+        const tmp = c.temporary.allocator();
+        const e = try tmp.create(Encoder);
+        e.* = .{ .c = c, .scratch = tmp, .from = c.events.items.len, .out = &c.events, .entry = at };
+        try e.count(0);
+        return e;
+    }
+
+    pub fn teed(c: *Cache, e: *Encoder) void {
+        const entry = &c.pending.items[e.entry];
+        const len = c.events.items.len - e.from - 4;
+        if (e.failed or len > store.max_value) {
+            entry.events = null;
+            return;
+        }
+        c.events.items[e.from..][0..4].* = @bitCast(@as(u32, @intCast(len)));
+        entry.events = .{ @intCast(e.from), @intCast(c.events.items.len) };
+    }
+
+    /// An entry's bytes: its events, if taken apart, and the rest.
+    fn joinedBytes(c: *Cache, e: Entry, rest: []const u8) !?[]const u8 {
+        const range = e.events orelse return null;
+        if (range[0] == range[1]) return rest;
+        const events = c.events.items[range[0]..range[1]];
+        if (events.len + rest.len > store.max_value) return null;
+        c.joined.clearRetainingCapacity();
+        try c.joined.appendSlice(c.temporary.allocator(), events);
+        try c.joined.appendSlice(c.temporary.allocator(), rest);
+        return c.joined.items;
     }
 
     /// Wait for specialization's containment scopes and late diagnostics.
@@ -204,6 +252,13 @@ pub const Cache = struct {
         var read_at: usize = 0;
         outer: for (c.pending.items) |e| {
             defer read_at += e.len;
+            const joined = c.joinedBytes(e, c.values.items[read_at..][0..e.len]) catch return;
+            if (e.later and c.store.verify) {
+                // As `record` checks a summary whose events it has.
+                const hit = c.read(e.root, joined orelse &.{}) != null;
+                if (hit and (if (c.world) |w| w.exact else true)) continue;
+            }
+            const bytes = joined orelse continue;
             const b = c.body(e.root);
             if (!b.publishable) continue;
             if (diags.len != 0) {
@@ -211,7 +266,6 @@ pub const Cache = struct {
                 const last = e.src.lineCol(e.end).line;
                 for (diags) |d| if (d.line >= first and d.line <= last and std.mem.eql(u8, d.file, e.src.name)) continue :outer;
             }
-            const bytes = c.values.items[read_at..][0..e.len];
             if (c.world) |w| {
                 const local = of(c.local, e.root);
                 if (e.stored) |key| w.alias(c.domain(local.key), key) catch return else w.put(.summary, c.domain(local.key), bytes);
@@ -257,21 +311,25 @@ fn base(g: *const fp.Graph, kind: Ref) u32 {
 pub const Encoder = struct {
     c: *Cache,
     scratch: Allocator,
+    /// Where this encoding starts in `out`.
     from: usize,
+    out: *std.ArrayList(u8),
+    /// The pending entry whose events these are.
+    entry: u32 = 0,
     args_of: ?C.Loc = null,
     seen: std.AutoHashMapUnmanaged(Type, void) = .empty,
     failed: bool = false,
     hash: bool = false,
 
     inline fn put(e: *Encoder, x: anytype) !void {
-        try e.c.values.appendSlice(e.c.temporary.allocator(), std.mem.asBytes(&x));
+        try e.out.appendSlice(e.c.temporary.allocator(), std.mem.asBytes(&x));
     }
     inline fn count(e: *Encoder, n: usize) !void {
         try e.put(@as(u32, @intCast(n)));
     }
     fn text(e: *Encoder, s: []const u8) !void {
         try e.count(s.len);
-        try e.c.values.appendSlice(e.c.temporary.allocator(), s);
+        try e.out.appendSlice(e.c.temporary.allocator(), s);
     }
     fn ref(e: *Encoder, kind: Ref, i: u32) Error!void {
         const g = e.c.keys.graph;
@@ -290,7 +348,7 @@ pub const Encoder = struct {
         for (ts) |t| try e.typeOf(t);
     }
     fn typeOf(e: *Encoder, t: Type) Error!void {
-        if (e.c.values.items.len - e.from > store.max_value) return error.Uncacheable;
+        if (e.out.items.len - e.from > store.max_value) return error.Uncacheable;
         if (t.isOptional()) {
             try e.put(Shape.optional);
             return e.typeOf(t.item());
@@ -332,18 +390,14 @@ pub const Encoder = struct {
     }
 
     fn encode(e: *Encoder, file: *const tables.FileScope, start: u32, r: BodyResult, values: []const u32) Error!void {
-        // Frame the specialization events so decoding still restores
-        // formals before visiting any calls.
+        // An image summary's specialization events go in front, framed, once
+        // the specialization walk gives them (`Cache.tee`), so decoding still
+        // restores formals before visiting any calls.
         const recipes = if (e.c.emit) blk: {
             // Planning recognizes compiler-supplied library placeholders by
             // their single panic statement, not just their signatures.
             if (file.src.in_std and r.body.stmts.len == 1 and r.body.stmts[0] == .panic) return error.Uncacheable;
-            try e.count(0);
-            const plan_recipes = try bodies.recipes(e.scratch, r.body) orelse return error.Uncacheable;
-            try bodies.record(e, r.body);
-            const prefix = e.c.values.items[e.from..];
-            prefix[0..4].* = @bitCast(@as(u32, @intCast(prefix.len - 4)));
-            break :blk plan_recipes;
+            break :blk try bodies.recipes(e.scratch, r.body) orelse return error.Uncacheable;
         } else &.{};
         if (@import("c_reach.zig").hasCall(r.body)) return error.Uncacheable;
         try e.refs(.sig, r.calls);

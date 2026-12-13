@@ -40,6 +40,13 @@ pub const Store = struct {
     /// File lookups are separate from the per-body hit counts.
     spans: Stats = .{},
     pending: ?*Batch = null,
+    /// Records committed to the batch, ever: with kstash's counters, whether
+    /// any was lost (`lost`).
+    staged: u64 = 0,
+    /// A writer that encodes straight into the batch across calls (a package
+    /// world's block): sealed before anything else uses the batch, which would
+    /// overwrite or flush its bytes.
+    holder: ?Holder = null,
     /// Stop trying to stage writes after an allocation failure. Reads still work.
     backing: ?std.mem.Allocator = @import("arena_backing.zig").allocator,
 
@@ -126,6 +133,7 @@ pub const Store = struct {
     /// A caller may encode straight into this space. Until commit, a failed
     /// encode or a verification hit can simply abandon the reservation.
     pub fn reserve(s: *Store) ?[]u8 {
+        s.release();
         if (s.pending == null) {
             const allocator = s.backing orelse return null;
             const batch = allocator.create(Batch) catch {
@@ -140,13 +148,34 @@ pub const Store = struct {
         return b.bytes[b.used..][0..max_value];
     }
 
+    pub const Holder = struct {
+        context: *anyopaque,
+        seal: *const fn (*anyopaque) void,
+    };
+
+    /// Space at the batch's end, kept until the holder's next commit: its
+    /// `seal` must commit or abandon it when called.
+    pub fn hold(s: *Store, holder: Holder) ?[]u8 {
+        const space = s.reserve() orelse return null;
+        s.holder = holder;
+        return space;
+    }
+
+    fn release(s: *Store) void {
+        const h = s.holder orelse return;
+        s.holder = null;
+        h.seal(h.context);
+    }
+
     pub fn commit(s: *Store, key: Key, len: usize) void {
+        s.holder = null;
         const b = s.pending.?;
         std.debug.assert(len <= max_value);
         b.keys[b.n] = key;
         b.lens[b.n] = @intCast(len);
         b.n += 1;
         b.used += len;
+        s.staged += 1;
         if (b.n == b.keys.len or b.bytes.len - b.used < max_value) s.flush();
     }
 
@@ -158,6 +187,7 @@ pub const Store = struct {
     }
 
     pub fn flush(s: *Store) void {
+        s.release();
         const b = s.pending orelse return;
         if (b.n == 0) return;
         s.putMany(b.keys[0..b.n], b.bytes[0..b.used], b.lens[0..b.n]);
@@ -180,9 +210,12 @@ pub const Store = struct {
         return s.totals();
     }
 
-    /// Entries written once what is staged now is flushed, without a flush.
-    pub fn writtenAfterFlush(s: *Store) u64 {
-        return s.totals().written + if (s.pending) |b| b.n else 0;
+    /// Records staged and not stored, of those flushed: lost to a full
+    /// index, a size limit, contention or an I/O error, or a key repeated
+    /// in one batch. Unchanged over a span: nothing staged in it was lost.
+    pub fn lost(s: *Store) u64 {
+        const t = s.totals();
+        return s.staged -| (t.written + t.present) -| (if (s.pending) |b| b.n else 0);
     }
 
     fn totals(s: *Store) Stats {

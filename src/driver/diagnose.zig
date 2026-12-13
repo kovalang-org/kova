@@ -409,6 +409,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     defer fmt_arena.deinit();
     var formatted: Formatted = .open(arena, io, env, formatting, if (found.standalone != null) .standalone else .{ .package = found.name orelse "" });
     defer formatted.close();
+    formatted.spans = spans;
     var typed: checker.Typed = .{ .arena = arena };
     for (units, read.lexed) |*unit, input| {
         const src = unit.src;
@@ -419,7 +420,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         // file is parsed, so it too requires the original tokens.
         var lexed = input;
         if (spans) |s| if (s.lookup(src)) |entry| {
-            const digest = if (may_format) Formatted.digest(src) else null;
+            const digest = if (may_format) formatted.digestOf(src) else null;
             if (declared.count() == 0 and (digest == null or formatted.has(digest.?))) {
                 unit.file = try parser.parseSkipping(arena, src, input.tokens, entry, &diags, false);
                 if (digest) |d| {
@@ -950,6 +951,8 @@ const Formatted = struct {
     /// The digests of this build's files found formatted, and whether one isn't `known`.
     found: std.ArrayList(store.Key) = .empty,
     new: bool = false,
+    /// The build's span index, which hashes each file it reads.
+    spans: ?*const Spans = null,
 
     /// Whose texts a set holds: a package's, by its name, every standalone file's (which
     /// has no name to tell one script from another), or `std`'s own source.
@@ -974,10 +977,12 @@ const Formatted = struct {
     }
 
     fn digest(src: *const diag.Source) store.Key {
-        var k: store.KeyBuilder = .{};
-        k.add(if (src.in_std) "std" else "package");
-        k.add(src.text);
-        return k.finish();
+        return @import("spans.zig").textDigest(src);
+    }
+
+    /// The digest the span index already took, else the text hashed now.
+    fn digestOf(f: *const Formatted, src: *const diag.Source) store.Key {
+        return if (f.spans) |s| s.digest(src) orelse digest(src) else digest(src);
     }
 
     fn has(f: *const Formatted, d: store.Key) bool {
@@ -1031,7 +1036,7 @@ fn formatUnit(arena: Allocator, io: Io, out: *Io.Writer, dir: Io.Dir, path: []co
     defer _ = scratch.reset(.retain_capacity);
     const src = unit.src;
     const digest = if (formatted.store != null) d: {
-        const d = Formatted.digest(src);
+        const d = formatted.digestOf(src);
         if (formatted.has(d)) return formatted.found.append(arena, d);
         break :d d;
     } else null;

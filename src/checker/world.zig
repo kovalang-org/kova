@@ -79,16 +79,14 @@ pub fn fileDigests(a: A, text: []const u8, decls: []const @import("../ast.zig").
                 try bodies.append(a, @splat(0));
                 continue;
             }
-            exterior.add(text[pos .. d.open + 1]);
+            exterior.add(&store.bytesDigest(text[pos .. d.open + 1]));
             exterior.add(if (tag == .func) "function gap" else "test gap");
             pos = d.end;
-            var h: Hash = .init(.{});
-            h.update(text[start .. d.end + 1]);
-            try bodies.append(a, h.digest());
+            try bodies.append(a, store.bytesDigest(text[start .. d.end + 1]));
         },
         else => {},
     };
-    exterior.add(text[pos..]);
+    exterior.add(&store.bytesDigest(text[pos..]));
     exterior.add("end file");
     return .{ .exterior = exterior.hash.digest(), .bodies = bodies.items, .text = text };
 }

@@ -60,6 +60,22 @@ pub const BodyHash = struct {
 
 pub const BodyKeyBuilder = Builder(BodyHash);
 
+/// A digest of one run of bytes: BodyHash's for a short one; for a longer
+/// one, a single pass of Wyhash under each of two seeds, where BodyHash's
+/// chain would spend both of its functions on every 223 bytes (four times the
+/// instructions on a source file's bodies). Its own length class keeps it
+/// apart from a short run's digest. As BodyHash, it guards against accidental
+/// collisions only: a word equal to one of Wyhash's constants makes both
+/// seeds' hashes alike, which only chosen bytes do.
+pub fn bytesDigest(input: []const u8) [16]u8 {
+    if (input.len < @sizeOf(@FieldType(BodyHash, "bytes"))) {
+        var h: BodyHash = .init(.{});
+        h.update(input);
+        return h.digest();
+    }
+    return @bitCast([2]u64{ std.hash.Wyhash.hash(0x243f6a8885a308d3, input), std.hash.Wyhash.hash(0x13198a2e03707344, input) });
+}
+
 fn Builder(comptime Hash: type) type {
     return struct {
         const Self = @This();

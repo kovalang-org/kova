@@ -10,7 +10,6 @@ const diag = @import("../diag.zig");
 const tables = @import("tables.zig");
 const job = @import("type_job.zig");
 const Types = @import("types.zig").Types;
-const Encoder = @import("check_cache.zig").Encoder;
 
 pub const Source = struct {
     file: *const tables.FileScope,
@@ -136,13 +135,6 @@ pub fn recipes(scratch: A, b: C.Body) !?[]const Recipe {
     try w.of(b.locals);
     for (b.stmts) |st| try w.of(st);
     return if (v.ok) v.requests.items else null;
-}
-
-/// Record a body's specialization events (types held, direct calls) with
-/// the walk a fresh specialization runs, so a replay holds the same types.
-pub fn record(e: *Encoder, b: C.Body) !void {
-    const copier: @import("../instances.zig").Copier(*Encoder) = .{ .arena = e.scratch, .ctx = e };
-    _ = try copier.body(b);
 }
 
 const Simple = struct {
