@@ -332,14 +332,15 @@ pub const Encoder = struct {
     }
 
     fn encode(e: *Encoder, file: *const tables.FileScope, start: u32, r: BodyResult, values: []const u32) Error!void {
-        // The eligibility walk also emits the specialization events. Frame
-        // them so decoding still restores formals before visiting any calls.
+        // Frame the specialization events so decoding still restores
+        // formals before visiting any calls.
         const recipes = if (e.c.emit) blk: {
             // Planning recognizes compiler-supplied library placeholders by
             // their single panic statement, not just their signatures.
             if (file.src.in_std and r.body.stmts.len == 1 and r.body.stmts[0] == .panic) return error.Uncacheable;
             try e.count(0);
-            const plan_recipes = try bodies.recipes(e, r.body) orelse return error.Uncacheable;
+            const plan_recipes = try bodies.recipes(e.scratch, r.body) orelse return error.Uncacheable;
+            try bodies.record(e, r.body);
             const prefix = e.c.values.items[e.from..];
             prefix[0..4].* = @bitCast(@as(u32, @intCast(prefix.len - 4)));
             break :blk plan_recipes;

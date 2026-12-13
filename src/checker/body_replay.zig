@@ -123,25 +123,30 @@ pub const Recipe = struct {
     calls_before: u32,
 };
 
-/// Collect recipe requests while recording the specialization events of
-/// a concrete body: types and direct calls, in the same order as Copier.
-/// Additional effects (outlines, witnesses, C, constant pools, etc.) need
-/// the checked body; on null the encoder discards the partial recording.
-pub fn recipes(e: *Encoder, b: C.Body) !?[]const Recipe {
+/// Collect the recipe requests of a concrete body, each after the direct
+/// calls the Copier resolves before it. Additional effects (outlines,
+/// witnesses, C, constant pools, etc.) need the checked body: null.
+pub fn recipes(scratch: A, b: C.Body) !?[]const Recipe {
     if (b.anons.len != 0 or b.calls_c) return null;
     const facts = b.facts orelse return null;
     if (facts.template.tracked_parts.len != 0 or facts.template.replacements.len != 0) return null;
     for (facts.template.boundaries) |boundary| if (boundary.adjustment == .adapt_callback) return null;
-    var v: Simple = .{ .encoder = e };
+    var v: Simple = .{ .scratch = scratch };
     const w: Simple.Walk = .{ .hooks = &v };
     try w.of(b.locals);
-    try w.of(b.formats);
     for (b.stmts) |st| try w.of(st);
     return if (v.ok) v.requests.items else null;
 }
 
+/// Record a body's specialization events (types held, direct calls) with
+/// the walk a fresh specialization runs, so a replay holds the same types.
+pub fn record(e: *Encoder, b: C.Body) !void {
+    const copier: @import("../instances.zig").Copier(*Encoder) = .{ .arena = e.scratch, .ctx = e };
+    _ = try copier.body(b);
+}
+
 const Simple = struct {
-    encoder: *Encoder,
+    scratch: A,
     requests: std.ArrayList(Recipe) = .empty,
     calls: u32 = 0,
     ok: bool = true,
@@ -159,15 +164,9 @@ const Simple = struct {
         if (v.ok) try w.parts(st);
     }
 
-    pub const assignmentTarget = direct;
-
-    fn direct(v: *Simple, c: C.Call) A.Error!u32 {
+    pub fn assignmentTarget(v: *Simple, c: C.Call) A.Error!u32 {
         v.calls += 1;
-        return v.encoder.call(c);
-    }
-
-    pub inline fn ty(v: *Simple, t: C.Type) A.Error!C.Type {
-        return v.encoder.ty(t);
+        return c.func;
     }
 
     fn builtin(t: C.Type) bool {
@@ -184,12 +183,12 @@ const Simple = struct {
                 // Otherwise the planner compares the optional's payload.
                 .eq, .ne => if (b.lhs.kind != .null and b.rhs.kind != .null and !b.lhs.type.isLanes()) {
                     const t = if (b.lhs.type.isOptional()) b.lhs.type.item() else b.lhs.type;
-                    if (!builtin(t)) try v.requests.append(v.encoder.scratch, .{ .operation = .equal, .ty = t, .calls_before = v.calls });
+                    if (!builtin(t)) try v.requests.append(v.scratch, .{ .operation = .equal, .ty = t, .calls_before = v.calls });
                 },
                 .lt, .le, .gt, .ge => v.ok = builtin(b.lhs.type),
                 else => {},
             },
-            .clone => try v.requests.append(v.encoder.scratch, .{ .operation = .clone, .ty = x.type, .calls_before = v.calls }),
+            .clone => try v.requests.append(v.scratch, .{ .operation = .clone, .ty = x.type, .calls_before = v.calls }),
             .interp => |text| for (text.pieces) |piece| {
                 if (piece == .value and !builtin(piece.value.expr.type)) {
                     v.ok = false;
@@ -205,16 +204,12 @@ const Simple = struct {
             else => v.ok = false,
         }
         if (!v.ok) return;
-        _ = try v.ty(x.type);
         try w.parts(x.kind);
     }
     pub fn call(v: *Simple, w: Walk, c: C.Call) A.Error!void {
         if (c.through != null) v.ok = false;
         if (!v.ok) return;
-        _ = try v.direct(c);
-        const outer = v.encoder.args_of;
-        defer v.encoder.args_of = outer;
-        if (c.location()) |l| v.encoder.args_of = l;
+        v.calls += 1;
         try w.of(c.args);
     }
     pub fn funcValue(_: *Simple, _: @FieldType(C.Expr.Kind, "func"), _: C.Type) A.Error!void {
