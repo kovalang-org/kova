@@ -74,7 +74,7 @@ pub const Job = struct {
     headers: std.AutoHashMapUnmanaged(*Header, Usage) = .empty,
     function_values: std.ArrayList(u32) = .empty,
 
-    pub fn begin(j: *Job, base: *const Table, local: *Types, workspace: *Workspace, diags: *diag.List) !Table {
+    pub fn begin(j: *Job, base: *const Table, local: *Types, workspace: *Workspace, diags: *diag.List, function: ?u32) !Table {
         const from = base.list;
         std.debug.assert(from.ready and from.fns_ready and from.blame == null and from.filling.items.len == 0 and from.refill.items.len == 0);
         j.prefix = from.typeSlice().len;
@@ -104,9 +104,7 @@ pub const Job = struct {
             .fn_entries = try from.fn_entries.clone(j.scratch),
         };
         workspace.list = .empty;
-        var view = base.*;
-        view.list = local;
-        return view;
+        return base.forJob(local, function);
     }
 
     /// Transfer a completed serial job before consuming its body or diagnostics.
@@ -189,7 +187,7 @@ pub const Usage = struct {
 pub fn discard(base: *const Table, scratch: Allocator, local: *Types, job: *Job, diags: *diag.List) !Table {
     var workspace: Workspace = .{ .allocator = scratch };
     job.* = .{ .scratch = scratch };
-    const view = try job.begin(base, local, &workspace, diags);
+    const view = try job.begin(base, local, &workspace, diags, null);
     job.workspace = null;
     return view;
 }
@@ -212,12 +210,12 @@ test "a discarded body cannot establish an instance's source location or claim a
     try base.appendType(.{ .name = "Giant", .src = &real, .name_start = 7, .line = 1, .in_test_file = false, .fields = &fields, .generic = 1, .args = &args, .open = true });
     var deep: Type = .u8;
     for (0..Type.max_depth) |_| deep = deep.optional();
-    const table: Table = .{ .list = &base, .decls = 2, .sigs = &.{}, .by_name = .empty, .type_by_name = .empty, .rejected = &.{}, .consts = undefined };
+    const table: Table = .{ .list = &base, .nominal = .{ .end = 2 }, .sigs = &.{}, .by_name = .empty, .type_by_name = .empty, .rejected = &.{}, .consts = undefined };
     var trial: diag.List = .{ .arena = arena, .trial = true };
     var workspace: Workspace = .{ .allocator = arena };
     var job: Job = .{ .scratch = arena };
     var local: Types = undefined;
-    _ = try job.begin(&table, &local, &workspace, &trial);
+    _ = try job.begin(&table, &local, &workspace, &trial, null);
     local.spot = .{ .diags = &trial, .src = &synthetic, .at = 17 };
     const large = try local.array(1 << 50, .u8);
     try std.testing.expectEqual(&synthetic, local.typeAt(large.namedIndex().?).seen.?.src);
@@ -229,7 +227,7 @@ test "a discarded body cannot establish an instance's source location or claim a
 
     var accepted: diag.List = .{ .arena = arena };
     job = .{ .scratch = arena };
-    _ = try job.begin(&table, &local, &workspace, &accepted);
+    _ = try job.begin(&table, &local, &workspace, &accepted, null);
     local.spot = .{ .diags = &accepted, .src = &real, .at = 7 };
     try std.testing.expectEqual(large, try local.array(1 << 50, .u8));
     _ = try local.instance(1, &.{deep});

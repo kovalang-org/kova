@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 
 /// Bare operand declarations, with a separate slot for the one possible scalar.
 const Key = struct { op: ast.Operator, left: Type, right: Type };
-pub const Index = std.AutoHashMapUnmanaged(Key, u32);
+pub const Index = @import("type_job.zig").Overlay(std.AutoHashMapUnmanaged(Key, u32), Key, u32);
 const scalar: Type = .err;
 
 fn nominal(store: *const types.Types, t: Type) ?u32 {
@@ -198,7 +198,7 @@ pub fn register(a: Allocator, diags: *diag.List, store: *const types.Types, inde
         }
     }
     const is_scalar = number(store, r);
-    const entry = try index.getOrPut(a, key(store, op, l, if (is_scalar) scalar else r));
+    const entry = try index.own.getOrPut(a, key(store, op, l, if (is_scalar) scalar else r));
     if (entry.found_existing) {
         const first = sigs[entry.value_ptr.*];
         const what = if (is_scalar) "only one number type can scale a given left type with this operator" else "an operator can be declared once for a pair of bare operand types; type arguments don't distinguish declarations";
@@ -292,7 +292,7 @@ fn key(store: *const types.Types, op: ast.Operator, left: Type, right: Type) Key
 
 fn lookup(c: *Checker, op: ast.Operator, lhs: Type, rhs: Type, commute: bool) ?Candidate {
     const index = &c.table.operators;
-    if (index.count() == 0 or lhs == .err or rhs == .err) return null;
+    if (!index.any() or lhs == .err or rhs == .err) return null;
     // An operator must have a declared operand, even when a scalar is written first.
     if (lhs.namedIndex() == null and rhs.namedIndex() == null) return null;
     const store = c.table.list;
@@ -318,7 +318,7 @@ fn scalarFor(c: *Checker, op: ast.Operator, on: Type) ?u32 {
 
 /// Type a context-dependent scalar without rescanning or rechecking either operand.
 pub fn scalarContext(c: *Checker, op: ast.BinOp, on: Type, literal_left: bool) !?Type {
-    if (c.table.operators.count() == 0) return null;
+    if (!c.table.operators.any()) return null;
     const kind = ast.Operator.fromBinary(op) orelse return null;
     if (kind != .mul and (kind != .div or literal_left)) return null;
     const f = scalarFor(c, kind, on) orelse return null;

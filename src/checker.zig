@@ -542,6 +542,9 @@ pub const Unchecked = struct {
 };
 
 pub const CheckOptions = struct {
+    /// Whole embedded library, separate from the package. Only link inputs
+    /// are selected by module demand; it never filters the declaration rows.
+    std_prefix: ?struct { units: []const Unit, link: []const []const u8 } = null,
     pack: ?*const @import("std_pack.zig").Installed = null,
     std_roots: ?*@import("checker/std_demand.zig").Roots = null,
     export_facts: bool = false,
@@ -605,22 +608,11 @@ pub fn writtenMethods(
     method: []const u8,
 ) ![]const WrittenMethod {
     if (input.len == 0) return &.{};
-    const modules = try arena.create(Modules);
-    modules.* = try .of(arena, std_modules, input);
-    const files = try arena.alloc(FileScope, input.len);
-    for (input, files) |unit, *file| file.* = try checkImports(arena, input, unit, modules, diags);
-    for (input, files) |unit, *file| try c_names.literals(arena, file, unit.file);
-    try checkImportCycles(arena, input, files, modules, diags);
-
-    const units = try twins.expand(arena, input, diags);
-    // The methods `kova doc` shows, the same on every target.
-    var collected = try collect(arena, units, files, diags, .{ .purpose = .complete, .require_std = true }) orelse return &.{};
-    const table = &collected.table;
-    defer table.list.list.deinit(table.list.listAllocator());
-    try table.indexAttached(arena);
-    for (0..table.consts.count()) |k| try checkConstant(arena, diags, table, @intCast(k));
-    const field_defaults = @import("checker/field_defaults.zig");
-    try field_defaults.checkDeclarations(table);
+    const pass = try passOne(arena, input, std_modules, diags, .{ .purpose = .complete, .require_std = true }, null) orelse return &.{};
+    const table = &pass.table;
+    defer pass.deinit();
+    const files = table.list.files;
+    const units = table.units;
 
     var out: std.ArrayList(WrittenMethod) = .empty;
     for (table.allSigs(), 0..) |sig, idx| {
@@ -697,6 +689,33 @@ pub fn writtenMethods(
     return out.items;
 }
 
+/// Resolve one side without running any body or publishing a cache result.
+fn passOne(arena: Allocator, input: []const Unit, std_modules: []const []const u8, diags: *diag.List, options: CheckOptions, prefix: ?*const Table) !?*declarations.Collected {
+    const start = diags.items.items.len;
+    const modules = try arena.create(Modules);
+    modules.* = try .of(arena, std_modules, input);
+    const files = try arena.alloc(FileScope, input.len);
+    // Import repairs may name a declaration in either set of files.
+    const visible = if (prefix) |base| try std.mem.concat(arena, Unit, &.{ input, base.units }) else input;
+    for (input, files) |unit, *file| file.* = try checkImports(arena, visible, unit, modules, diags);
+    for (input, files) |unit, *file| try c_names.literals(arena, file, unit.file);
+    try checkImportCycles(arena, input, files, modules, diags);
+    const units = try twins.expand(arena, input, diags);
+    const pass = try arena.create(declarations.Collected);
+    pass.* = try collect(arena, units, files, diags, options, prefix) orelse return null;
+    errdefer pass.deinit();
+    const table = &pass.table;
+    if (prefix) |base| table.units = try std.mem.concat(arena, Unit, &.{ units, base.units });
+    try declarations.checkCastTargets(table, input, files, diags, start);
+    table.export_facts = options.export_facts or options.facts_census != null;
+    table.facts_census = options.facts_census;
+    try table.indexAttached(arena);
+    const first = if (prefix) |base| base.consts.count() else 0;
+    for (first..table.consts.count()) |k| try checkConstant(arena, diags, table, @intCast(k));
+    try @import("checker/field_defaults.zig").checkDeclarations(table);
+    return pass;
+}
+
 /// Checks a module: all its files together. Errors go to `diags`; return a module only
 /// for emission. `library`: the name of the
 /// directory checked, which names the library of one with no `kova.toml` (see
@@ -710,26 +729,19 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     const purpose = options.purpose;
     const start = diags.items.items.len;
     defer if (start > 0) @import("checker/match.zig").applyIfLetEdits(input, diags.items.items[0..start]);
-    const modules = try arena.create(Modules);
-    modules.* = try .of(arena, std_modules, input);
-    const files = try arena.alloc(FileScope, input.len);
-    for (input, files) |unit, *file| file.* = try checkImports(arena, input, unit, modules, diags);
-    for (input, files) |unit, *file| try c_names.literals(arena, file, unit.file);
-    try checkImportCycles(arena, input, files, modules, diags);
-
-    // Pass 1: the structs, the enums and the signatures.
-    const units = try twins.expand(arena, input, diags);
-    var collected = try collect(arena, units, files, diags, options) orelse return null;
+    // The prefix owns its scopes and indexes. Every attempt, including an
+    // error retry, starts with fresh trees and its own mutable type store.
+    const prefix = if (options.std_prefix) |lib|
+        try passOne(arena, lib.units, std_modules, diags, options, null) orelse return null
+    else
+        null;
+    defer if (prefix) |p| p.deinit();
+    const collected = try passOne(arena, input, std_modules, diags, options, if (prefix) |p| &p.table else null) orelse return null;
+    defer collected.deinit();
     const table = &collected.table;
-    defer table.list.list.deinit(table.list.listAllocator());
-    try declarations.checkCastTargets(table, input, files, diags, start);
-    table.export_facts = options.export_facts or options.facts_census != null;
-    table.facts_census = options.facts_census;
-    try table.indexAttached(arena);
-    const type_used = collected.type_used;
-    for (0..table.consts.count()) |k| try checkConstant(arena, diags, table, @intCast(k));
-    const field_defaults = @import("checker/field_defaults.zig");
-    try field_defaults.checkDeclarations(table);
+    const units = table.units;
+    const files = table.list.files;
+    const type_used = table.type_used;
     const export_consts = try exportConstants(arena, diags, table.list, table.consts, library);
     const const_used = try arena.alloc(bool, table.consts.count());
     for (const_used, table.consts.all()) |*u, ct| u.* = ct.used;
@@ -787,6 +799,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     @memset(later.erred, declarations_erred);
     @memset(later.test_erred, declarations_erred);
     var functions: std.ArrayList(C.Function) = .empty;
+    try functions.resize(arena, table.sigCount());
     var tests: std.ArrayList(C.Test) = .empty;
     var next_fn: u32 = 0;
     // Whether a body other than the function's own calls it, and whether its own does.
@@ -819,7 +832,9 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         if (options.main_roots == .commands or sig.src.root) entry = @intCast(i);
     }
     for (table.exports) |e| {
-        if (!table.sigAt(e.sig).in_test_file) try roots.append(arena, e.sig);
+        // A library callback is reached by taking its address, not by
+        // exporting it to the package's C callers.
+        if (e.sig >= table.written.start and !table.sigAt(e.sig).in_test_file) try roots.append(arena, e.sig);
         called[e.sig] = true;
     }
     // The capabilities each function's body reads and it doesn't take, and each body's calls
@@ -833,10 +848,11 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     var error_lines: ErrorLines = .{};
     // Only the file's import checks need a set. Reuse it across files; bodies list
     // their module references just like their type and constant references.
-    var names = try ModuleSet.initEmpty(arena, modules.paths.len);
+    var names = try ModuleSet.initEmpty(arena, if (files.len == 0) 0 else files[0].modules.paths.len);
     for (units, files) |unit, *file| {
         // A missing import is reported once per file and module, at its first use. The
         // message names the module.
+        const modules = file.modules;
         var reported_missing: std.ArrayList([]const u8) = .empty;
         if (std.mem.indexOfScalar(*const diag.Source, collected.missing_std, unit.src) != null) try reported_missing.append(arena, missing_std_message);
         // Only this file's imports are queried below. Clear those bits before use
@@ -853,8 +869,9 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
             switch (decl) {
                 .@"struct", .@"enum", .interface, .alias, .@"const", .builtin => continue,
                 .func => |f| {
-                    self = next_fn;
-                    const sig = table.sigAt(next_fn);
+                    self = table.written.idAt(next_fn);
+                    const sig = table.sigAt(self.?);
+                    std.debug.assert(sig.src == unit.src);
                     next_fn += 1;
                     const unchecked = (purpose == .errors or lazy) and unit.src.in_std;
                     if (unchecked and (lazy or sig.type_params.len > 0)) later.bodies[self.?] = .{ .file = file, .decl = f };
@@ -865,7 +882,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                     if (sig.is_main) if (sig.ret) |r| if (r.isUnion()) {
                         result.body.formats = try std.mem.concat(arena, Type, &.{ result.body.formats, &.{r.unionError()} });
                     };
-                    try functions.append(arena, .{
+                    C.functionRow(functions.items, self.?).* = .{
                         .identity = if (linked != null and linked.?[self.?] != null) linked.?[self.?].?.name else if (options.emit) try body_identity.function(arena, table.types(), sig.*, runtimeBody(unit.src, sig.*) != null) else null,
                         .owner = if (sig.owner) |o| table.typeAt(o).name else if (sig.builtin()) |t| (if (t.isOptional()) "optional" else @tagName(t)) else null,
                         .name = sig.short,
@@ -894,7 +911,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                             .loc = .{ .file = sig.src.name, .line = sig.line, .col = sig.src.lineCol(sig.name_start).col, .in_std = sig.src.in_std and !sig.src.own_lines },
                         } else null,
                         .body = result.body,
-                    });
+                    };
                     span = .{ f.start, f.end };
                 },
                 .@"test" => |t| {
@@ -998,12 +1015,14 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     // interface calls through a table, and one of a constraint, or one an interface requires
     // of the type itself, is never compiled, since each call names the type argument's
     // function once the instance is made.
-    for (table.allSigs()[next_fn..], next_fn..) |sig, i| {
+    std.debug.assert(next_fn == table.written.count());
+    for (table.allSigs(), 0..) |sig, i| {
+        if (table.written.contains(i)) continue;
         called[i] = true;
         if (sig.written) later.bodies[i] = .{ .file = for (files) |*file| {
             if (file.src == sig.src) break file;
         } else unreachable, .decl = null };
-        try functions.append(arena, .{
+        C.functionRow(functions.items, i).* = .{
             .identity = if (options.emit) try body_identity.function(arena, table.types(), sig, false) else null,
             .owner = table.typeAt(sig.owner.?).name,
             .name = sig.short,
@@ -1020,7 +1039,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
             else
                 null,
             .body = .{ .locals = try paramLocals(arena, sig), .stmts = &.{} },
-        });
+        };
     }
 
     // The functions the tests and `main` reach through the calls their bodies write. What
@@ -1159,7 +1178,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                 try diags.print("nothing in the module {s} `{s}`", .{ verb, name });
             try diags.warn(sig.src, sig.name_start, "unused-function", message, if (sig.iterator) "remove it, or loop over it" else "remove it, or call it");
         }
-        for (table.allTypes()[0..table.decls], type_used) |s, used| {
+        for (table.allTypes()[table.nominal.start..table.nominal.end], type_used[table.nominal.start..]) |s, used| {
             if (used or s.public or s.src.in_std) continue;
             try diags.warn(s.src, s.name_start, "unused-type", try diags.print("nothing in the module refers to `{s}`", .{ownName(s)}), "remove it, or use it");
         }
@@ -1180,7 +1199,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     // error of the declarations.
     const types = try layoutDecls(arena, table);
     C.layOut(types);
-    try @import("checker/type_sizes.zig").report(arena, diags, table.types(), table.decls, types);
+    try @import("checker/type_sizes.zig").report(arena, diags, table.types(), table.nominal, types);
     if (purpose == .errors) return null;
     if (purpose == .fast and hasError(diags.items.items[start..])) return null;
     if (audit) |dump| if (dump.cache) |summaries| summaries.publish(diags.items.items);
@@ -1237,7 +1256,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
             try roots.appendSlice(arena, fn_calls[i]);
         }
     };
-    const module: C.Module = .{ .pack = pack, .types = types, .functions = functions.items, .tests = tests.items, .main = entry, .tables = made.tables, .thunks = made.thunks, .fn_entries = try @import("checker/fn_pointers.zig").entries(arena, table.list), .hashing = table.hashing, .c_headers = try c_names.headers(arena, files, table.list), .constants = export_consts };
+    const module: C.Module = .{ .pack = pack, .types = types, .functions = functions.items, .tests = tests.items, .main = entry, .tables = made.tables, .thunks = made.thunks, .fn_entries = try @import("checker/fn_pointers.zig").entries(arena, table.list), .hashing = table.hashing, .c_headers = try c_names.headers(arena, files, table.list, if (options.std_prefix) |lib| lib.link else null), .constants = export_consts };
     if (audit) |dump| {
         if (dump.cache) |cache| if (cache.summaries.count() != 0) {
             // The growable type list is freed on return. A fragment miss still

@@ -24,9 +24,8 @@ comptime {
 }
 
 /// Reports each type of `types`, laid out, that is too big (see the file's header). `infos`:
-/// the checker's types, by the same index, the first `declared` of them the module's
-/// declarations.
-pub fn report(arena: Allocator, diags: *diag.List, infos: []const TypeInfo, declared: u32, types: []const C.TypeDecl) !void {
+/// the checker's types, by the same index, with a nominal run per side.
+pub fn report(arena: Allocator, diags: *diag.List, infos: []const TypeInfo, declared: @import("tables.zig").Runs, types: []const C.TypeDecl) !void {
     for (0..types.len) |i| {
         if (C.tooBig(types, Type.ofNamed(@intCast(i)))) break;
     } else return;
@@ -42,7 +41,7 @@ pub fn report(arena: Allocator, diags: *diag.List, infos: []const TypeInfo, decl
         while (parts.next()) |k| inner[k] = true;
     };
     for (s.states, inner, 0..) |st, held_, i| if (st == .uncovered and !held_) {
-        const seen = infoAt(infos, i).seen orelse TypeInfo.Seen{ .src = infoAt(infos, 0).src, .at = 0, .written = false };
+        const seen = infoAt(infos, i).seen orelse TypeInfo.Seen{ .src = infoAt(infos, if (declared.start < infos.len) declared.start else 0).src, .at = 0, .written = false };
         try s.tooBigError(@intCast(i), seen.src, seen.at);
         s.cover(@intCast(i));
     };
@@ -57,7 +56,7 @@ const Sizes = struct {
     arena: Allocator,
     diags: *diag.List,
     infos: []const TypeInfo,
-    declared: u32,
+    declared: @import("tables.zig").Runs,
     types: []const C.TypeDecl,
     states: []State,
 
@@ -82,7 +81,7 @@ const Sizes = struct {
         s.states[i] = .uncovered;
         if (covered) {
             s.states[i] = .covered;
-        } else if (i < s.declared) {
+        } else if (s.declared.contains(i)) {
             try s.tooBigError(i, info.src, info.name_start);
             s.cover(i);
         } else if (seen != null and seen.?.written) {

@@ -105,7 +105,8 @@ const actions = .{
     .{ c_header.CType.Pointer, .{ .to = .deref } },
     .{ c_header.CType.Array, .{ .len = .value, .item = .deref } },
     .{ types_zig.Alias, .{ .state = .skip } },
-    .{ tables.Iface, .{ .decl = .skip, .extends = .type_ref, .ancestors = .type_ref } },
+    // Own slots are also the leading entries of the flattened slot list.
+    .{ tables.Iface, .{ .decl = .skip, .own = .skip, .extends = .type_ref, .ancestors = .type_ref } },
     .{ tables.Iface.Slot, .{ .sig = .sig_ref, .decl = .skip } },
     .{ types_zig.Condition, .{ .parameter = .value, .at = .skip, .part = .skip } },
     .{ types_zig.Target, .{ .iface = .type_ref } },
@@ -559,18 +560,21 @@ fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
         const d = table.typeAt(o).decl(o);
         try hooks[d].append(arena, g.sigVertex(@intCast(k)));
     }
-    var ops = table.operators.iterator();
-    while (ops.next()) |e| for ([_]Type{ e.key_ptr.left, e.key_ptr.right }) |side| {
-        const i = side.namedIndex() orelse continue;
-        if (i >= n_types) continue;
-        try hooks[table.typeAt(i).decl(i)].append(arena, g.sigVertex(e.value_ptr.*));
-    };
+    var operators: ?*const @import("declared_operators.zig").Index = &table.operators;
+    while (operators) |index| : (operators = index.parent) {
+        var ops = index.own.iterator();
+        while (ops.next()) |e| for ([_]Type{ e.key_ptr.left, e.key_ptr.right }) |side| {
+            const i = side.namedIndex() orelse continue;
+            if (i >= n_types) continue;
+            try hooks[table.typeAt(i).decl(i)].append(arena, g.sigVertex(e.value_ptr.*));
+        };
+    }
 
     for (0..n_types) |k| {
         const i: u32 = @intCast(k);
         const info = table.typeAt(i).*;
         // Instances inherit their declaration's source, even List<User>.
-        if (carried and i < table.decls and info.src.in_std and info.isDecl(i)) {
+        if (carried and table.nominal.contains(i) and info.src.in_std and info.isDecl(i)) {
             g.own[i] = stdPath(info.src, info.name_start, 't', info.name);
             edges[i] = &.{};
             continue;
@@ -760,7 +764,7 @@ fn lessFp(_: void, a: Fp, b: Fp) bool {
 // value a body can reach is in the closure of (a parameter's, a callee's result's, a
 // field's, a named type's).
 
-const Entry = struct { vertex: u32, module: u32, public: bool, test_file: bool };
+const Entry = struct { vertex: u32, module: u32, in_std: bool, public: bool, test_file: bool };
 
 const Index = struct {
     top: std.StringHashMapUnmanaged(std.ArrayList(Entry)) = .empty,
@@ -782,12 +786,12 @@ fn buildIndex(arena: Allocator, g: *Graph, files: []const FileScope) !Index {
             try r.value_ptr.append(a, e);
         }
     };
-    for (0..table.decls) |k| {
-        const i: u32 = @intCast(k);
+    for (0..table.nominal.count()) |k| {
+        const i = table.nominal.idAt(k);
         const info = table.typeAt(i).*;
         if (!info.isDecl(i)) continue;
         const name = info.declared_name orelse lastName(info.name);
-        try put.top(arena, &x, name, .{ .vertex = i, .module = moduleIndex(files, info.src), .public = info.public, .test_file = info.in_test_file });
+        try put.top(arena, &x, name, .{ .vertex = i, .module = moduleIndex(files, info.src), .in_std = info.src.in_std, .public = info.public, .test_file = info.in_test_file });
     }
     for (table.allSigs(), 0..) |s, k| {
         const v = g.sigVertex(@intCast(k));
@@ -797,11 +801,11 @@ fn buildIndex(arena: Allocator, g: *Graph, files: []const FileScope) !Index {
             if (!r.found_existing) r.value_ptr.* = .empty;
             try r.value_ptr.append(arena, v);
         } else if (s.kind == .declared) {
-            try put.top(arena, &x, s.short, .{ .vertex = v, .module = moduleIndex(files, s.src), .public = s.public, .test_file = s.in_test_file });
+            try put.top(arena, &x, s.short, .{ .vertex = v, .module = moduleIndex(files, s.src), .in_std = s.src.in_std, .public = s.public, .test_file = s.in_test_file });
         }
     }
     for (table.consts.all(), 0..) |ct, k| {
-        try put.top(arena, &x, ct.decl.name.text, .{ .vertex = g.constVertex(@intCast(k)), .module = moduleIndex(files, ct.src), .public = ct.public, .test_file = ct.in_test_file });
+        try put.top(arena, &x, ct.decl.name.text, .{ .vertex = g.constVertex(@intCast(k)), .module = moduleIndex(files, ct.src), .in_std = ct.src.in_std, .public = ct.public, .test_file = ct.in_test_file });
     }
     return x;
 }
@@ -1117,6 +1121,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     // the receiver. Keep the ordinary name scan if the package supplies any.
     const closed = closed: {
         if (std_key != null) break :closed false;
+        if (table.prefix != null) break :closed true;
         var candidates = table.context_methods.valueIterator();
         while (candidates.next()) |bucket| for (bucket.items) |i| {
             if (!table.sigAt(i).src.in_std) break :closed false;
@@ -1130,7 +1135,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
         if (summaries_only and src.in_std) {
             for (unit.file.decls) |decl| switch (decl) {
                 .func => {
-                    keys.bodies.items[next_fn] = .unused;
+                    keys.bodies.items[table.written.idAt(next_fn)] = .unused;
                     next_fn += 1;
                 },
                 .@"test" => {
@@ -1196,14 +1201,15 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             direct.clearRetainingCapacity();
             switch (decl) {
                 .func => |f| {
-                    result = &keys.bodies.items[next_fn];
-                    if (linked != null and linked.?[next_fn] != null) {
+                    const id = table.written.idAt(next_fn);
+                    result = &keys.bodies.items[id];
+                    if (linked != null and linked.?[id] != null) {
                         result.* = .unused;
                         next_fn += 1;
                         continue;
                     }
-                    const sig = table.sigAt(next_fn);
-                    const v = g.sigVertex(next_fn);
+                    const sig = table.sigAt(id);
+                    const v = g.sigVertex(id);
                     next_fn += 1;
                     // returnedPath also inspects package pairs by name in a twin.
                     if (src.in_std and closed and sig.type_params.len == 0 and !sig.twin) {
@@ -1259,12 +1265,20 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                     fps.clearRetainingCapacity();
                     const first = vertices.items.len;
                     if (index.top.get(word)) |list| for (list.items) |e| {
+                        // A standalone file has no module path and shares the
+                        // root bit with std. It isn't in a library body's scope.
+                        if (src.in_std and table.prefix != null and !e.in_std) continue;
                         if (!visible.isSet(e.module)) continue;
                         if (e.module != own_module and !e.public and !(e.module == tables.Modules.root and src.in_std)) continue;
                         if (e.test_file and e.module != own_module) continue;
                         try vertices.append(arena, e.vertex);
                     };
-                    if (index.attached.get(word)) |list| try vertices.appendSlice(arena, list.items);
+                    if (index.attached.get(word)) |list| {
+                        for (list.items) |v| {
+                            if (src.in_std and table.prefix != null and v >= g.sigVertex(table.written.start)) continue;
+                            try vertices.append(arena, v);
+                        }
+                    }
                     for (vertices.items[first..]) |v| try fps.append(arena, g.fp[v]);
                     const digest: Fp = switch (fps.items.len) {
                         0 => @splat(0),
@@ -1289,14 +1303,12 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             result.* = .{ .key = h_body.finalResult(), .roots = try arena.dupe(u32, direct.items) };
         }
     }
-    if (summaries_only) {
-        @memset(keys.bodies.items[next_fn..], .unused);
-        return keys;
-    }
+    std.debug.assert(next_fn == table.written.count());
     // Derived and dispatch entries start with their resolved signatures.
     // Written methods add their source when first reached (includeWrittenSource).
-    for (table.allSigs()[next_fn..], next_fn..) |sig, i| {
-        if (linked != null and linked.?[i] != null) {
+    for (table.allSigs(), 0..) |sig, i| {
+        if (table.written.contains(i)) continue;
+        if (summaries_only or (linked != null and linked.?[i] != null)) {
             keys.bodies.items[i] = .unused;
             continue;
         }

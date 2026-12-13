@@ -44,7 +44,7 @@ pub const IoExport = struct {
 /// Checks the signature and the names of each `export fn`, and gives those of the package
 /// being built: each is a root of what is reached, as `main` is (design/build.md,
 /// Compilation). `sigs` are in the order of the units' functions.
-pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: []const Unit, sigs: []const Signature) !struct { roots: []const Exported, io: []const IoExport } {
+pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: []const Unit, sigs: []const Signature, first_fn: u32) !struct { roots: []const Exported, io: []const IoExport } {
     var io_exports: std.ArrayList(IoExport) = .empty;
     var list: std.ArrayList(Exported) = .empty;
     // The first `export fn` of each name in each package, by index in `sigs`: C has one name
@@ -53,7 +53,7 @@ pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: 
     // The type each name in the header stands for: of its types too.
     var header_types: std.StringHashMapUnmanaged(u32) = .empty;
     try structs(arena, diags, types, &header_types);
-    var k: u32 = 0;
+    var k = first_fn;
     for (units) |unit| for (unit.file.decls) |decl| if (decl == .func) {
         const i = k;
         k += 1;

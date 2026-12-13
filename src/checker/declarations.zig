@@ -613,14 +613,18 @@ pub fn checkImportCycles(arena: Allocator, units: []const Unit, files: []const F
     for (modules.user..n) |m| if (state[m] == .new) try Walk.visit(arena, diags, modules, edges, state, &path, @intCast(m));
 }
 
-const Collected = struct {
+const Runs = @import("tables.zig").Runs;
+
+pub const Collected = struct {
     table: Table,
-    /// Whether something other than a struct's or an enum's own declaration refers to it.
-    /// The bodies add what they refer to.
-    type_used: []bool,
+
     /// The files whose declarations name a `std::` type without `import std`, which has
     /// been reported in each.
     missing_std: []const *const diag.Source,
+
+    pub fn deinit(c: *Collected) void {
+        c.table.list.list.deinit(c.table.list.listAllocator());
+    }
 };
 
 /// Resolves the names of types for pass 1, and records which structs and enums are
@@ -628,11 +632,10 @@ const Collected = struct {
 pub const Resolver = struct {
     diags: *diag.List,
     types: *Types,
-    /// The number of structs and enums the module declares, the first of `types`.
-    decls: u32,
+    nominal: Runs,
     /// The type parameters a name may stand for: of the declaration being read.
     scope: []const Scoped = &.{},
-    type_by_name: *const std.StringHashMapUnmanaged(u32),
+    type_by_name: *const @import("tables.zig").Names,
     used: []bool,
     files: []const FileScope,
     /// The files a `std::` type is named in without `import std`, which is reported once
@@ -733,7 +736,7 @@ pub const Resolver = struct {
     /// generic target early just to find that it isn't an interface.
     pub fn aliasesInterface(r: *const Resolver, i: u32) bool {
         var k = i;
-        for (0..r.decls) |_| {
+        for (0..r.nominal.count()) |_| {
             const info = r.types.typeAt(k).*;
             const a = info.alias orelse return info.iface != null;
             if (std.mem.indexOfNone(u8, a.written.text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:") != null) return false;
@@ -779,7 +782,7 @@ pub const Resolver = struct {
         }
         try r.constType(k);
         const file = r.fileOf(src);
-        var table: Table = .{ .sigs = &.{}, .by_name = .empty, .list = r.types, .decls = r.decls, .type_by_name = r.type_by_name.*, .rejected = &.{}, .consts = consts, .resolving = r, .type_used = r.used };
+        var table: Table = .{ .sigs = &.{}, .by_name = .empty, .list = r.types, .nominal = r.nominal, .type_by_name = r.type_by_name.*, .rejected = &.{}, .consts = consts, .resolving = r, .type_used = r.used };
         const arena = r.diags.arena;
         const err_expr = try arena.create(C.Expr);
         err_expr.* = .{ .type = .err, .kind = .{ .bool = false } };
@@ -1001,7 +1004,7 @@ pub const Resolver = struct {
                     g.reported = true;
                     return .err;
                 };
-                try unknownType(n.r.diags, file, name, if (args) |a| a.texts.len else 0, n.r.decls, n.r.type_by_name, n.r.types.typeSlice());
+                try unknownType(n.r.diags, file, name, if (args) |a| a.texts.len else 0, n.r.nominal, n.r.type_by_name, n.r.types.typeSlice());
                 return .err;
             }
 
@@ -1113,19 +1116,39 @@ fn stdStorage(types: *Types) !bool {
 
 /// Pass 1: the rules about declarations' headers, the structs and enums, and the table of
 /// signatures. Null if std lacks a declaration the compiler needs.
-pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, diags: *diag.List, options: @import("../checker.zig").CheckOptions) !?Collected {
+pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, diags: *diag.List, options: @import("../checker.zig").CheckOptions, prefix: ?*const Table) !?Collected {
     // The names of the structs and enums first, so any declaration can name any of them.
     const types = try arena.create(Types);
     // Only the checker reads this growable table. Back it separately so growing it
     // can move or free the old buffer; the pointers stored in it still use `arena`.
     types.* = .{ .arena = arena, .diags = diags, .target = options.target, .list_allocator = @import("../arena_backing.zig").allocator, .files = files };
     errdefer types.list.deinit(types.listAllocator());
+    var nominal: Runs = .{};
+    var written: Runs = .{};
+    if (prefix) |base| {
+        const old = base.list;
+        nominal = .{ .prefix_end = base.nominal.end, .start = @intCast(base.types().len) };
+        written = .{ .prefix_end = base.written.end, .start = @intCast(base.sigCount()) };
+        try types.list.appendSlice(types.listAllocator(), base.types());
+        types.std_origin = old.std_origin;
+        types.std_decls = old.std_decls;
+        types.static_self = old.static_self;
+        types.lines = old.lines;
+        types.files = try std.mem.concat(arena, FileScope, &.{ files, old.files });
+        types.made.parent = &old.made;
+        types.type_spellings.parent = &old.type_spellings;
+        types.constant_spellings.parent = &old.constant_spellings;
+        types.defaults.values.parent = &old.defaults.values;
+        types.c_fns = try old.c_fns.clone(arena);
+        types.fn_entries = try old.fn_entries.clone(arena);
+    }
     // The fields each declares: a struct's own, or each variant's of an enum; and its type
     // parameters.
     const Members = union(enum) { fields: []const ast.Field, variants: []const ast.Variant };
     var decls: std.ArrayList(Members) = .empty;
     var decl_params: std.ArrayList([]const ast.TypeParam) = .empty;
-    var type_by_name: std.StringHashMapUnmanaged(u32) = .empty;
+    var type_by_name: @import("tables.zig").Names = .empty;
+    if (prefix) |base| type_by_name.parent = &base.type_by_name;
     // Each struct's and enum's declaration, by type, for its marks (`wire.validate`).
     var asts: std.ArrayList(?*const ast.Decl) = .empty;
     for (units) |unit| {
@@ -1204,9 +1227,12 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             try asts.append(arena, if (decl == .@"struct" or decl == .@"enum") decl_at else null);
         }
     }
+    // Synthetic types use the first declaration in source order. Its module
+    // determines whether a local's inferred `fn()` can be written back.
+    if (types.origin == null) types.origin = types.std_origin;
     // Even resolving signatures constructs slices. Establish the required std names
     // before making types, including during error recovery on a replacement library.
-    if (options.require_std) {
+    if (options.require_std and prefix == null) {
         const required = [_]struct { name: []const u8, file: []const u8 }{
             .{ .name = slice_decl, .file = "std/slice.kova" },
             .{ .name = "List", .file = "std/list.kova" },
@@ -1223,14 +1249,14 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             return null;
         };
     }
-    const decl_count: u32 = @intCast(types.typeSlice().len);
-    const used = try arena.alloc(bool, decl_count);
+    nominal.end = @intCast(types.typeSlice().len);
+    const used = try arena.alloc(bool, nominal.end);
     @memset(used, false);
-    var resolver: Resolver = .{ .diags = diags, .types = types, .decls = decl_count, .type_by_name = &type_by_name, .used = used, .files = files };
+    var resolver: Resolver = .{ .diags = diags, .types = types, .nominal = nominal, .type_by_name = &type_by_name, .used = used, .files = types.files };
     try resolveExtends(arena, &resolver);
     // What each struct and enum implements: `std::Error`, or an interface of the module.
     {
-        var i: u32 = 0;
+        var i = nominal.start;
         for (units, files) |unit, *file| for (unit.file.decls) |decl| {
             const keyword, const name, const params, const implements, const parts = switch (decl) {
                 .@"struct" => |st| .{ "struct", st.name, st.params, st.implements, st.conditions },
@@ -1256,8 +1282,8 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     }
     // The type parameters of each generic struct and enum, which its fields may name: the
     // declaration is its own instance, with them as its type arguments.
-    const scopes = try arena.alloc([]const Scoped, decl_count);
-    for (decl_params.items, scopes, 0..) |params, *scope, i| {
+    const scopes = try arena.alloc([]const Scoped, decl_params.items.len);
+    for (decl_params.items, scopes, nominal.start..) |params, *scope, i| {
         scope.* = &.{};
         if (params.len == 0) continue;
         const info = types.typeAt(i).*;
@@ -1274,7 +1300,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     // The conditions on each type's line, which name its type parameters, before any type
     // is checked against an interface.
     {
-        var i: u32 = 0;
+        var i = nominal.start;
         for (units, files) |unit, *file| for (unit.file.decls) |decl| {
             const implements, const parts = switch (decl) {
                 .@"struct" => |st| .{ st.implements, st.conditions },
@@ -1295,6 +1321,12 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     const consts = try arena.create(Consts);
     consts.* = .{};
     var const_list: std.ArrayList(Constant) = .empty;
+    if (prefix) |base| {
+        consts.by_name.parent = &base.consts.by_name;
+        try const_list.appendSlice(arena, base.consts.all());
+        for (const_list.items) |*ct| ct.used = false;
+    }
+    const const_start = const_list.items.len;
     for (units, files) |unit, *file| for (unit.file.decls) |decl| if (decl == .@"const") {
         const d = decl.@"const";
         const src = unit.src;
@@ -1311,15 +1343,15 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     };
     consts.list = const_list.items;
     resolver.consts = consts;
-    for (0..consts.count()) |k| try resolver.constType(@intCast(k));
-    for (0..decl_count) |k| {
+    for (const_start..consts.count()) |k| try resolver.constType(@intCast(k));
+    for (nominal.start..nominal.end) |k| {
         const info = types.typeAt(k).*;
         if (info.alias) |a| _ = try resolver.resolveAlias(@intCast(k), info.src, a.written);
     }
 
     // The fields, of a struct and of each variant of an enum. A variant's list is apart
     // from the list of types, so a field that makes an instance moves neither.
-    for (decls.items, scopes, decl_params.items, 0..) |d, scope, params, k| {
+    for (decls.items, scopes, decl_params.items, nominal.start..) |d, scope, params, k| {
         const i: u32 = @intCast(k);
         resolver.scope = scope;
         // Named as the type's own module writes it, where its fields' errors are.
@@ -1335,16 +1367,16 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         }
     }
     resolver.scope = &.{};
-    try types.fillPending();
-    if (options.require_std and !try stdStorage(types)) {
+    try types.fillPending(nominal.start);
+    if (options.require_std and prefix == null and !try stdStorage(types)) {
         types.list.deinit(types.listAllocator());
         return null;
     }
     for (resolver.result_fields.items) |r| try r.diagnose(types, diags);
-    try checkCycles(arena, diags, types.typeSlice());
+    try checkCycles(arena, diags, types.typeSlice(), nominal.start);
     try types.checkOwnPlain();
     // Plainness depends on the complete field graph, including generic instances.
-    for (consts.all()) |*ct| {
+    for (consts.all()[const_start..]) |*ct| {
         if (!aggregateConstType(types, ct.type)) continue;
         const at = ct.decl.type_name.?.start;
         if (try notConstType(diags, types, ct.src, at, ct.decl, ct.type) or
@@ -1353,12 +1385,17 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
 
     // The functions.
     var sigs: std.ArrayList(Signature) = .empty;
-    var by_name: std.StringHashMapUnmanaged(u32) = .empty;
+    var by_name: @import("tables.zig").Names = .empty;
     var operators: declared_ops.Index = .empty;
     var rejected: std.ArrayList(Table.Rejected) = .empty;
     var test_names: std.ArrayList(struct { name: []const u8, src: *const diag.Source, line: u32 }) = .empty;
-    // The declaration of each function, by its index in `sigs`.
-    var fn_decls: std.ArrayList(ast.Fn) = .empty;
+    if (prefix) |base| {
+        by_name.parent = &base.by_name;
+        operators.parent = &base.operators;
+        try sigs.appendSlice(arena, base.allSigs());
+    }
+    // Source references are local to this run. Synthetic slots have none.
+    var fn_decls: std.ArrayList(*const ast.Fn) = .empty;
     var test_io: std.ArrayList(?Type) = .empty;
     for (units) |unit| {
         const src = unit.src;
@@ -1366,7 +1403,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         // The type parameters of each generic function of the file, by its start, which a
         // function declared in its body reads (see `ast.Fn.local`).
         var fn_scopes: std.AutoHashMapUnmanaged(u32, []const Scoped) = .empty;
-        for (unit.file.decls) |decl| switch (decl) {
+        for (unit.file.decls) |*decl| switch (decl.*) {
             .@"struct", .@"enum", .interface, .alias, .@"const", .builtin => {},
             .@"test" => |t| {
                 if (!is_test_file) {
@@ -1390,7 +1427,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             .func => |f| {
                 if (f.synthetic_twin) {
                     try twins.signature(arena, &sigs, f);
-                    try fn_decls.append(arena, f);
+                    try fn_decls.append(arena, &decl.func);
                     continue;
                 }
                 const name = f.name.text;
@@ -1490,7 +1527,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                         try report(diags, src, f.name.start, "reserved-name", try diags.print("the compiler writes `clone`, and `copy` is no function, so a function attached to {s} can't be named `{s}`", .{ info.kind(), name }), try diags.print("rename it, or remove it: plain data is copied without a word, and `{s}.clone()` copies any other value", .{valueName("_", info.name)}));
                     } else if (info.field(name)) |k| {
                         try report(diags, src, f.name.start, "field-function", try diags.print("`{s}` has a field `{s}`, so a function attached to it can't take that name", .{ spelledIn(src, info.src, info.name), name }), try diags.print("rename the function or the field `{s}`, on {s}:{d}, so that `{s}` and `{s}()` don't both exist", .{ name, info.src.name, info.src.lineCol(info.fields[k].start).line, name, name }));
-                    } else for (sigs.items) |other| {
+                    } else for (sigs.items[written.start..]) |other| {
                         if (other.owner == s and std.mem.eql(u8, other.short, name)) {
                             // Point to the declaration to remove, whichever came first.
                             const separate: ?Signature = if (sig.arrow() and other.pair != null)
@@ -1521,7 +1558,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                     }
                 }
                 try sigs.append(arena, sig);
-                try fn_decls.append(arena, f);
+                try fn_decls.append(arena, &decl.func);
             },
         };
     }
@@ -1536,7 +1573,8 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             return !(info.param or info.iface != null or info.func != null or info.c_record != null or info.array != null or info.pointer or !sameModule(info.src, unit.src) or !sameSet(info.args, sig.type_params));
         }
     };
-    var i: usize = 0;
+    written.end = @intCast(sigs.items.len);
+    var i: usize = written.start;
     for (units) |unit| for (unit.file.decls) |decl| if (decl == .func) {
         const sig = &sigs.items[i];
         i += 1;
@@ -1564,16 +1602,19 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     // The functions of the interfaces, then those each constraint grants a type parameter,
     // after every declared function: pass 2 checks the bodies in the order of `sigs`.
     try interfaceSigs(arena, diags, &resolver, &sigs);
-    try constraintSigs(arena, diags, types, &sigs);
-    try @import("wire.zig").validate(arena, diags, types, asts.items, &sigs, scopes);
-    var implementing: std.ArrayList(u32) = .fromOwnedSlice(@constCast(try conformance(arena, diags, types, decl_count, sigs.items, fn_decls.items, &operators)));
-    try checkCleanups(arena, diags, types, decl_count, sigs.items, &implementing);
-    for (sigs.items[0..fn_decls.items.len], fn_decls.items) |sig, f| {
+    try constraintSigs(arena, diags, types, &sigs, nominal.start);
+    try @import("wire.zig").validate(arena, diags, types, asts.items, &sigs, scopes, nominal.start, written);
+    var implementing: std.ArrayList(u32) = .fromOwnedSlice(@constCast(try conformance(arena, diags, types, nominal, sigs.items, written, fn_decls.items, &operators)));
+    try checkCleanups(arena, diags, types, nominal, sigs.items, written, &implementing);
+    if (prefix) |base| try implementing.appendSlice(arena, base.implementing);
+    for (sigs.items[written.start..written.end], fn_decls.items) |sig, f| {
         if (!sig.twin and sig.c_call_mark == .blocks) try checkBlocksTransport(diags, types, sig, f.params);
     }
     var builtins: std.ArrayList(u32) = .empty;
-    for (sigs.items, 0..) |sig, k| if (sig.builtin() != null) try builtins.append(arena, @intCast(k));
-    try @import("interfaces.zig").builtinConformance(diags, types, sigs.items, builtins.items);
+    if (prefix == null) {
+        for (sigs.items, 0..) |sig, k| if (sig.builtin() != null) try builtins.append(arena, @intCast(k));
+        try @import("interfaces.zig").builtinConformance(diags, types, sigs.items, builtins.items);
+    }
     const hashing: ?C.Hashing = hashing: {
         var fns: [5]u32 = undefined;
         for ([_][]const u8{ "std::hash_u64", "std::hash_string", "std::hash_mix", "std::os::hash_seed", "std::os::hash_bytes" }, &fns) |key, *f| {
@@ -1584,41 +1625,42 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     };
 
     // A constant takes no function's name.
-    for (consts.all()) |ct| {
+    for (consts.all()[const_start..]) |ct| {
         const key = try keyOf(arena, ct.src.prefix(), ct.decl.name.text);
         if (consts.by_name.get(key) == null) continue;
         if (by_name.get(key)) |k| {
-            _ = consts.by_name.remove(key);
+            _ = consts.by_name.own.remove(key);
             const f = sigs.items[k];
             try report(diags, ct.src, ct.decl.name.start, "duplicate-name", try diags.print("`{s}` is the name of a function, at {s}:{d}", .{ ct.decl.name.text, f.src.name, f.line }), try duplicateFix(diags, f.src, ct.src, "rename one of them: a name means one thing throughout a module"));
         }
     }
 
-    const exported = try exports(arena, diags, types, units, sigs.items);
+    const exported = try exports(arena, diags, types, units, sigs.items, written.start);
     const function_values = try arena.alloc(bool, sigs.items.len);
     @memset(function_values, false);
 
     return .{
         .table = .{
             .sigs = sigs.items,
+            .written = written,
+            .prefix = prefix,
             .function_values = function_values,
             .by_name = by_name,
             .operators = operators,
             .list = types,
-            .decls = decl_count,
+            .nominal = nominal,
             .type_by_name = type_by_name,
             .type_used = used,
             .rejected = rejected.items,
             .implementing = implementing.items,
-            .builtins = builtins.items,
+            .builtins = if (prefix) |base| base.builtins else builtins.items,
             .hashing = hashing,
-            .exports = exported.roots,
+            .exports = if (prefix) |base| try std.mem.concat(arena, @import("exports.zig").Exported, &.{ exported.roots, base.exports }) else exported.roots,
             .io_exports = exported.io,
             .test_io = test_io.items,
             .consts = consts,
             .units = units,
         },
-        .type_used = used,
         .missing_std = resolver.missing_std.items,
     };
 }
@@ -2722,7 +2764,7 @@ pub fn checkAndPublishBody(
     var job: @import("type_job.zig").Job = .{ .scratch = scratch };
     var type_diags: diag.List = .{ .arena = arena };
     var local: Types = undefined;
-    const view = try job.begin(table, &local, workspace, &type_diags);
+    const view = try job.begin(table, &local, workspace, &type_diags, if (root.test_) null else root.ordinal);
     defer workspace.list = local.list;
     const live = table.list.diags;
     // A deferred body used one stream for both kinds of error; keep that order.

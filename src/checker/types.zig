@@ -1246,12 +1246,12 @@ pub const Types = struct {
     }
 
     /// Gives every instance made before the declarations' fields were read its own.
-    pub fn fillPending(ts: *Types) !void {
+    pub fn fillPending(ts: *Types, first: u32) !void {
         ts.ready = true;
-        for (ts.allTypes()) |*t| if (t.c_record == null) {
+        for (ts.allTypes()[first..]) |*t| if (t.c_record == null) {
             t.settled = !t.pending and !t.param;
         };
-        var i: u32 = 0;
+        var i = first;
         while (i < ts.typeSlice().len) : (i += 1) {
             if (ts.typeAt(i).pending) try ts.fill(i);
         }
@@ -2073,7 +2073,7 @@ pub fn resultSpelling(arena: Allocator, v: Type, value: []const u8, err: []const
 /// a built-in container, `List` or `Map`, by its bare name in every file. One of another
 /// module of the package is named after that module, as `text::Word`, through the file's
 /// imports; one of the file's own module, bare.
-pub fn typeIndex(map: *const std.StringHashMapUnmanaged(u32), file: *const FileScope, text: []const u8) ?u32 {
+pub fn typeIndex(map: *const @import("tables.zig").Names, file: *const FileScope, text: []const u8) ?u32 {
     const src = file.src;
     var buf: [256]u8 = undefined;
     const sep = std.mem.lastIndexOf(u8, text, "::") orelse {

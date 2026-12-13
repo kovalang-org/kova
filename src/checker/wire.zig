@@ -56,11 +56,11 @@ const Ifaces = struct {
 /// index, null for an interface or an alias), and gives each the compiler writes functions
 /// for its `Wire`. `sigs`: the declared functions, which a type's own `serialize` or
 /// `deserialize` is among.
-pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []const ?*const ast.Decl, sigs: *std.ArrayList(Signature), scopes: []const []const Scoped) !void {
+pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []const ?*const ast.Decl, sigs: *std.ArrayList(Signature), scopes: []const []const Scoped, first: u32, run: @import("tables.zig").Runs) !void {
     const ifaces = Ifaces.of(types);
     // The types that declare their own `serialize` (bit 0) or `deserialize` (bit 1).
     var own: std.AutoHashMapUnmanaged(u32, u2) = .empty;
-    for (sigs.items) |sig| {
+    for (sigs.items[run.start..run.end]) |sig| {
         if (sig.kind != .declared) continue;
         const o = sig.owner orelse continue;
         const bit: u2 = if (std.mem.eql(u8, sig.short, "serialize")) 1 else if (std.mem.eql(u8, sig.short, "deserialize")) 2 else continue;
@@ -68,10 +68,10 @@ pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []cons
         entry.value_ptr.* |= bit;
     }
     // A field can need a fix on a type declared later or in another file.
-    for (asts, 0..) |maybe, k| if (maybe) |d| {
+    for (asts, first..) |maybe, k| if (maybe) |d| {
         types.typeAt(k).marks_whole = marksWhole(d);
     };
-    for (asts, 0..) |maybe, k_| {
+    for (asts, first..) |maybe, k_| {
         const d = maybe orelse continue;
         const k: u32 = @intCast(k_);
         const info = types.typeAt(k).*;
@@ -101,8 +101,8 @@ pub fn validate(arena: Allocator, diags: *diag.List, types: *Types, asts: []cons
         if (wire.serialize) try interfaces.lineExact(diags, types, k, .{ .iface = ifaces.ser.? }, v.needs[0].items, "serialize");
         if (wire.deserialize) try interfaces.lineExact(diags, types, k, .{ .iface = ifaces.de.? }, v.needs[1].items, "deserialize");
         w.erred = diags.items.items.len > errors or v.missing;
-        if (wire.serialize) try install(arena, diags, types, sigs, k, scopes[k], ifaces.ser.?, "serialize");
-        if (wire.deserialize) try install(arena, diags, types, sigs, k, scopes[k], ifaces.de.?, "deserialize");
+        if (wire.serialize) try install(arena, diags, types, sigs, k, scopes[k - first], ifaces.ser.?, "serialize");
+        if (wire.deserialize) try install(arena, diags, types, sigs, k, scopes[k - first], ifaces.de.?, "deserialize");
     }
 }
 

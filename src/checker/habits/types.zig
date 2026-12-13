@@ -155,8 +155,9 @@ pub fn findImport(imp: ast.Import) ImportFix {
 /// Adds to `near` the types module `m` declares that `file` sees, by their names in it, as
 /// `money::Price`. One without `pub` of another module is left out: naming it doesn't
 /// compile there, and `std`'s own are no program's.
-pub fn nearModuleTypes(arena: Allocator, near: *Nearest, types: *const std.StringHashMapUnmanaged(u32), infos: []const TypeInfo, file: *const FileScope, m: u32) !void {
-    var it = types.iterator();
+pub fn nearModuleTypes(arena: Allocator, near: *Nearest, types: *const @import("../tables.zig").Names, infos: []const TypeInfo, file: *const FileScope, m: u32) !void {
+    const names = if (m < file.modules.user) types.parent orelse types else types;
+    var it = names.own.iterator();
     const prefix = file.modules.prefixes[m];
     while (it.next()) |e| {
         const key = e.key_ptr.*;

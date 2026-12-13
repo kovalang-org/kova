@@ -1503,7 +1503,7 @@ fn assignTo(c: *Checker, a: ast.Assign) !?C.Stmt {
             return null;
         }
     }
-    if (a.op != null and c.table.operators.count() != 0) {
+    if (a.op != null and c.table.operators.any()) {
         if (try declared_ops.assignment(c, a, place_type, value.type)) |result| return switch (result) {
             .invalid => null,
             .call => |call| .{ .assign = .{ .local = i, .path = before.steps, .type = place_type, .op = a.op, .value = value, .loc = c.loc(a.op_start), .func = call.func, .type_args = call.args } },

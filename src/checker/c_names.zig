@@ -810,11 +810,12 @@ fn externType(ts: *Types, h: *c_header.Header, src: *const diag.Source, ct: CTyp
 
 /// The headers needed by C interop (see `C.CHeader`): those of `files` with a name used, or
 /// an `export fn` passed as a callback.
-pub fn headers(arena: Allocator, files: []const FileScope, ts: *Types) ![]const C.CHeader {
+pub fn headers(arena: Allocator, files: []const FileScope, ts: *Types, link: ?[]const []const u8) ![]const C.CHeader {
     var seen: std.ArrayList(*const c_header.Header) = .empty;
     var out: std.ArrayList(C.CHeader) = .empty;
     for (files) |f| {
         const h = f.c orelse continue;
+        if (link) |modules| if (f.src.in_std and !@import("helpers.zig").isOneOf(f.src.module, modules)) continue;
         if (std.mem.indexOfScalar(*const c_header.Header, seen.items, h) != null or (h.used.count() == 0 and h.macro_fields.items.len == 0 and h.callbacks.items.len == 0 and h.pointer_calls.items.len == 0)) continue;
         try seen.append(arena, h);
         const t = &h.table.?;

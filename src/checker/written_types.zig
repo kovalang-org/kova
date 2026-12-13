@@ -150,7 +150,7 @@ const NameDiagnostics = enum { all, import_reported, speculative };
 /// `text::Word` the import of `text`; a missing one is reported first, when
 /// `diagnostics` is `.all`, and the name still resolves: the import is the fix, and every check
 /// after it, a habit's fix included, sees the type it will be. `.err` after any other error.
-pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, diagnostics: NameDiagnostics, types: *const std.StringHashMapUnmanaged(u32), infos: []const TypeInfo) !?Type {
+pub fn moduleType(diags: *diag.List, file: *const FileScope, name: ast.Name, diagnostics: NameDiagnostics, types: *const @import("tables.zig").Names, infos: []const TypeInfo) !?Type {
     const report_missing = diagnostics == .all;
     const src = file.src;
     var buf: [16]u8 = undefined;
@@ -1380,7 +1380,7 @@ pub fn testOnlyType(diags: *diag.List, src: *const diag.Source, name: ast.Name, 
 /// The module other than `file`'s that declares a type `name` with `pub` the file may import,
 /// as `shop::money` for `Price`: the first the file imports, else the first. `map` is the
 /// table's types by name (see `typeIndex`).
-pub fn otherModuleType(file: *const FileScope, map: *const std.StringHashMapUnmanaged(u32), types: []const TypeInfo, name: []const u8) ?u32 {
+pub fn otherModuleType(file: *const FileScope, map: *const @import("tables.zig").Names, types: []const TypeInfo, name: []const u8) ?u32 {
     const modules = file.modules;
     var found: ?u32 = null;
     var buf: [256]u8 = undefined;
@@ -1398,8 +1398,8 @@ pub fn otherModuleType(file: *const FileScope, map: *const std.StringHashMapUnma
 
 /// Reports `name`, written in `file`, which names no type. `arity` is the number of type
 /// arguments written after it, for the declaration a fix shows. `map` and `all` are the
-/// table's types, by name and in order; the first `decls` are the declared ones.
-pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, arity: usize, decls: usize, map: *const std.StringHashMapUnmanaged(u32), all: []const TypeInfo) !void {
+/// table's types, by name and in order; `nominal` selects the declared ones.
+pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, arity: usize, nominal: @import("tables.zig").Runs, map: *const @import("tables.zig").Names, all: []const TypeInfo) !void {
     // A type whose declaration failed to parse: that error is the use's.
     if (file.erred(name.text)) return;
     const src = file.src;
@@ -1421,8 +1421,8 @@ pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, ar
         return report(diags, src, name.start, "unknown-type", io.open_options_why, try io.openOptionsFix(file, diags.arena));
     }
     var near: Nearest = .{ .name = name.text };
-    const types = allInfos(all)[0..decls];
-    nearStdTypes(&near, types);
+    const types = allInfos(all)[nominal.start..nominal.end];
+    nearStdTypes(&near, all[0..if (nominal.start == 0) nominal.end else nominal.prefix_end]);
     // This module's own types, each name once: a second type of one name has an error of
     // its own. Named only when no name is near: one close name is what the writer needs.
     var own: std.ArrayList([]const u8) = .empty;
@@ -1555,7 +1555,7 @@ pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions)
                 };
                 return withArgs(n.c.diags, n.c.src, n.c.table.list, name, i, args, n.c.type_hint);
             }
-            if (n.diagnostics != .speculative) try unknownType(n.c.diags, n.c.file, name, if (args) |a| a.texts.len else 0, n.c.table.decls, &n.c.table.type_by_name, n.c.table.types());
+            if (n.diagnostics != .speculative) try unknownType(n.c.diags, n.c.file, name, if (args) |a| a.texts.len else 0, n.c.table.nominal, &n.c.table.type_by_name, n.c.table.types());
             return .err;
         }
 

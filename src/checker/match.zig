@@ -2370,7 +2370,8 @@ fn variantEnums(c: *Checker, name: []const u8, want: ?Type) ![]const []const u8 
         return c.arena.dupe([]const u8, &.{try c.named(c.table.typeAt(s).*)});
     };
     var found: std.ArrayList([]const u8) = .empty;
-    for (c.table.allTypes()[0..c.table.decls]) |t| {
+    for (0..c.table.nominal.count()) |k| {
+        const t = c.table.typeAt(c.table.nominal.idAt(k)).*;
         if (!seesVariant(c, t, name)) continue;
         // A generic enum is written with its type arguments, which its parameters stand for.
         try found.append(c.arena, if (t.generic != null) try c.print("{s}<{s}>", .{ try c.named(t), try typeArgsText(c.arena, c.table.types(), t.args, c.src) }) else try c.named(t));
@@ -2383,7 +2384,9 @@ fn variantEnums(c: *Checker, name: []const u8, want: ?Type) ![]const []const u8 
 pub fn variantEnum(c: *Checker, name: []const u8, want: ?Type) ?u32 {
     if (want) |w| if (w.namedIndex()) |s| if (c.table.typeAt(s).variant(name) != null and seesType(c.src, c.table.typeAt(s).*)) return s;
     var one: ?u32 = null;
-    for (c.table.allTypes()[0..c.table.decls], 0..) |t, i| {
+    for (0..c.table.nominal.count()) |k| {
+        const i = c.table.nominal.idAt(k);
+        const t = c.table.typeAt(i).*;
         if (!seesVariant(c, t, name)) continue;
         if (one != null or t.generic != null) return null;
         one = @intCast(i);

@@ -33,7 +33,7 @@ fn inDeclaration(table: *const Table, warnings: *diag.List, d: *const Default) !
 }
 
 pub fn checkDeclarations(table: *const Table) !void {
-    for (0..table.decls) |i| for (table.typeAt(i).fields) |field| {
+    for (table.nominal.start..table.nominal.end) |i| for (table.typeAt(i).fields) |field| {
         if (field.default) |d| try checkDeclaration(table, field, d);
     };
 }

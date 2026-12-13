@@ -120,9 +120,11 @@ const Reader = struct {
         const module = try r.part();
         const name = try r.part();
         const args = try r.arguments();
-        for (r.table.allTypes()[0..r.table.decls], 0..) |d, i| {
+        for (0..r.table.nominal.count()) |k| {
+            const i = r.table.nominal.idAt(k);
+            const d = r.table.typeAt(i);
             if (d.args.len != args.len or !std.mem.eql(u8, d.src.module, module) or !std.mem.eql(u8, d.declared_name orelse d.name, name)) continue;
-            return types.instance(@intCast(i), args);
+            return types.instance(i, args);
         }
         return error.Stale;
     }

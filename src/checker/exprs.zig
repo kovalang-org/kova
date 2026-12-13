@@ -1587,7 +1587,7 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
                     const nanos = try c.new(.i64, .{ .neg = .{ .operand = try c.nanosOf(operand), .loc = c.loc(u.op_start) } });
                     return written_types.operatorAlias(c, try c.spanOf(nanos, c.loc(u.op_start)), &.{operand});
                 }
-                if (c.table.operators.count() != 0) {
+                if (c.table.operators.any()) {
                     if (try declared.expression(c, .neg, u.op_start, &.{u.operand}, &.{operand}, null)) |v| return v;
                 }
                 if (c.isParam(operand.type)) {

@@ -67,7 +67,7 @@ pub const Workspace = struct {
         var local: Types = undefined;
         var errors: diag.List = .{ .arena = a };
         var warnings: diag.List = .{ .arena = a };
-        const view = try work.begin(table, &local, &w.types, &errors);
+        const view = try work.begin(table, &local, &w.types, &errors, if (summary.source.root.test_) null else summary.source.root.ordinal);
         defer {
             local.list.shrinkRetainingCapacity(work.prefix);
             w.types.list = local.list;

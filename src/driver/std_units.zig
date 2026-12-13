@@ -166,11 +166,25 @@ pub const StdUnits = struct {
         return units;
     }
 
-    /// The files of `std`'s root and of each module of it `files` name, by an import or in
-    /// full (`std::serde::Serialize`), and those the parts of them the build uses name, at any
-    /// depth, in `std_files`' order, without the parts it can't use (`std_reach.zig`): what
-    /// the build reaches.
-    pub fn reached(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit) ![]checker.Unit {
+    /// Each attempt owns its trees and headers. With a closed library the
+    /// reach walk selects link inputs only, never declarations or imports.
+    pub fn checkingInput(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit, options: *checker.CheckOptions, split: bool) ![]const checker.Unit {
+        if (split) {
+            s.with_c = @splat(true);
+            const whole = try s.every(arena, diags);
+            var link: std.ArrayList([]const u8) = .empty;
+            if (options.emit) {
+                try s.demand(arena, diags, files);
+                for (std_modules, s.reach) |path, live| if (live) try link.append(arena, path);
+            }
+            options.std_prefix = .{ .units = whole, .link = link.items };
+            return files;
+        }
+        const lib = if (options.purpose == .errors) try s.every(arena, diags) else try s.reached(arena, diags, files);
+        return std.mem.concat(arena, checker.Unit, &.{ files, lib });
+    }
+
+    fn demand(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit) !void {
         var queue: std.ArrayList([]const u8) = .empty;
         try queue.append(arena, "std");
         for (files) |u| for (u.file.imports) |imp| try queue.append(arena, imp.path);
@@ -178,6 +192,14 @@ pub const StdUnits = struct {
         // The functions of the vectors and masks, which a file uses with no import.
         for (files) |u| if (u.file.names_lanes) try queue.append(arena, @import("../checker/types.zig").vectors_path);
         try s.walk(arena, diags, &queue, files);
+    }
+
+    /// The files of `std`'s root and of each module of it `files` name, by an import or in
+    /// full (`std::serde::Serialize`), and those the parts of them the build uses name, at any
+    /// depth, in `std_files`' order, without the parts it can't use (`std_reach.zig`): what
+    /// the build reaches.
+    pub fn reached(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit) ![]checker.Unit {
+        try s.demand(arena, diags, files);
         var units: std.ArrayList(checker.Unit) = .empty;
         for (std_files, 0..) |f, k| if (s.reach[stdModule(f.module).?]) {
             var u = try s.unit(arena, diags, k);
@@ -350,6 +372,81 @@ fn testStdUnits(arena: Allocator, tmp: std.testing.TmpDir) !StdUnits {
     const c = try arena.create(StdC);
     c.* = .{ .io = std.testing.io, .env = env, .target = @import("../host/target.zig").target };
     return .{ .c = c };
+}
+
+test "library signature IDs include the same synthetic slots before different packages" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var baseline: ?[]const @import("../checked.zig").Function = null;
+    var keys: []const @import("../checker/fingerprints.zig").Body = &.{};
+    // main is the first package function in both. Reader and get also name
+    // library declarations; the second file needs its own twin and slots.
+    for ([_][]const u8{
+        "fn main() {}\n",
+        \\import std
+        \\fn main() {
+        \\    let f = max
+        \\    f()
+        \\    var x = Reader{ .. }
+        \\    x->get().* += 1
+        \\    let y: Reader = x + x
+        \\    if total(x, y) != 9 { panic("bad total") }
+        \\}
+        \\pub fn max() {}
+        \\pub interface Sink extends std::Writer {}
+        \\interface Counted { fn (r: Self).size() u32 }
+        \\interface Sized extends Counted {}
+        \\const START: u32 = 2
+        \\type Amount = u32
+        \\struct Reader implements Sized { n: Amount = START }
+        \\#also_mut
+        \\fn (r: Reader).get() u32 in r { return r.n }
+        \\fn (r: Reader).size() u32 { return r.get() }
+        \\fn (a: Reader) + (b: Reader) Reader { return Reader{ n: a.n + b.n } }
+        \\fn total<T: Sized>(a: T, b: T) u32 { return a.size() + b.size() }
+        \\
+    }) |text| {
+        var diags: diag.List = .{ .arena = a };
+        const src = try diag.Source.init(a, "main.kova", text);
+        var typed: checker.Typed = .{ .arena = a };
+        const unit: checker.Unit = .{ .src = &src, .file = try parser.parse(a, &src, &diags), .typed = &typed };
+        var all = try testStdUnits(a, tmp);
+        var opts: checker.CheckOptions = .{ .purpose = .fast, .require_std = true, .emit = true };
+        const input = try all.checkingInput(a, &diags, &.{unit}, &opts, true);
+        const hashes = @import("../result_hashes.zig");
+        var dump: hashes.State = .{ .a = a, .dumping = true };
+        hashes.active = &dump;
+        defer hashes.active = null;
+        const module = try checker.check(a, input, std_modules, &diags, opts, "probe");
+        for (diags.items.items) |d| std.debug.print("{s}:{d}: {s}\n", .{ d.file, d.line, d.message });
+        try std.testing.expectEqual(0, diags.items.items.len);
+        const main_id = module.?.main.?;
+        try std.testing.expectEqualStrings("-\tmain.kova\tmain", dump.keys.?.body(main_id).label orelse "");
+        const lib = module.?.allFunctions()[0..main_id];
+        try std.testing.expect(lib.len > 0);
+        for (lib) |f| if (std.mem.eql(u8, f.name, "run_program")) try std.testing.expect(!f.reached);
+        const bodies = dump.keys.?.bodies.items[0..main_id];
+        if (baseline) |before| {
+            try std.testing.expectEqual(1, typed.entries.items.len);
+            try std.testing.expectEqualStrings("fn()", typed.entries.items[0].type);
+            try std.testing.expectEqual(before.len, lib.len);
+            for (keys, bodies) |x, y| try std.testing.expectEqual(x.key, y.key);
+            for (before, lib) |x, y| {
+                // Dispatch and constraint slots need not have a link identity.
+                try std.testing.expectEqualStrings(x.identity orelse "", y.identity orelse "");
+                try std.testing.expectEqualStrings(x.owner orelse "", y.owner orelse "");
+                try std.testing.expectEqualStrings(x.name, y.name);
+                try std.testing.expectEqual(x.ret, y.ret);
+                try std.testing.expectEqual(x.dispatch, y.dispatch);
+            }
+        } else {
+            baseline = lib;
+            keys = bodies;
+        }
+    }
 }
 
 test "a build reaches std's root and the modules its files import, at any depth" {

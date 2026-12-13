@@ -1288,7 +1288,7 @@ pub fn inheritConstraints(arena: Allocator, diags: *diag.List, store: *Types, sr
 
 /// The struct a function is declared attached to, as `Point` in `fn Point.new()` and in
 /// `fn (p: Point).len()`. Null after an error: it is not a struct of the module.
-pub fn attachTo(arena: Allocator, diags: *diag.List, resolver: *Resolver, type_by_name: *const std.StringHashMapUnmanaged(u32), src: *const diag.Source, in_test_file: bool, f: ast.Fn) !?Attached {
+pub fn attachTo(arena: Allocator, diags: *diag.List, resolver: *Resolver, type_by_name: *const @import("tables.zig").Names, src: *const diag.Source, in_test_file: bool, f: ast.Fn) !?Attached {
     const o = f.owner.?;
     const base = ast.attachmentBase(o.text);
     const lt: ?usize = if (base.len < o.text.len) base.len else null;
@@ -1781,9 +1781,10 @@ const CallWalk = struct {
 /// Reports each struct or enum that holds itself by value, directly or through other
 /// types: it would have no end. Each cycle is reported once, at the first field on it,
 /// and the type of its last field becomes `.err`.
-pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo) !void {
+pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo, first_type: u32) !void {
     const state = try arena.alloc(enum { new, open, done }, types.len);
-    @memset(state, .new);
+    @memset(state[0..first_type], .done);
+    @memset(state[first_type..], .new);
     // A field of type `s`, or of its variant `variant`.
     const Edge = struct {
         s: u32,
@@ -1920,7 +1921,7 @@ pub fn checkCycles(arena: Allocator, diags: *diag.List, types: []const TypeInfo)
         }
     };
     var w: Walk = .{ .arena = arena, .diags = diags, .types = types, .state = state, .path = &path };
-    for (0..types.len) |s| {
+    for (first_type..types.len) |s| {
         if (state[s] == .new) try w.visit(@intCast(s));
     }
 }

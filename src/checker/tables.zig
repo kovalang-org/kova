@@ -987,6 +987,9 @@ pub fn modeWord(m: C.Mode) []const u8 {
 /// An interface of the module.
 pub const Iface = struct {
     decl: ast.Interface,
+    /// Before flattening. A descendant inherits these once per ancestor, not
+    /// the ancestor's already remapped receivers or its implicit format slot.
+    own: []const Slot = &.{},
     /// The interfaces it extends, written after `extends`, by index.
     extends: []const u32 = &.{},
     /// Every interface it extends, directly or through another, each once.
@@ -1101,6 +1104,31 @@ pub inline fn storedTypes(ts: *const Types) []TypeInfo {
     return allInfos(ts.typeSlice());
 }
 
+/// Each side allocates its declarations first, then constructed rows. IDs are
+/// global; searches follow source precedence (package before library).
+pub const Runs = struct {
+    prefix_end: u32 = 0,
+    start: u32 = 0,
+    end: u32 = 0,
+
+    pub fn contains(r: Runs, id: usize) bool {
+        return id < r.prefix_end or (r.start <= id and id < r.end);
+    }
+
+    pub fn count(r: Runs) u32 {
+        return r.end - r.start + r.prefix_end;
+    }
+
+    pub fn idAt(r: Runs, ordinal: usize) u32 {
+        const k: u32 = @intCast(ordinal);
+        const n = r.end - r.start;
+        return if (k < n) r.start + k else k - n;
+    }
+};
+
+const Overlay = @import("type_job.zig").Overlay;
+pub const Names = Overlay(std.StringHashMapUnmanaged(u32), []const u8, u32);
+
 /// The structs and enums and the signatures of a module's functions, in the order they
 /// are declared. A call names a function by its index in `sigs`, which is also its index
 /// in `C.Module.functions`, and the struct or enum `i` is `Type.ofNamed(i)`.
@@ -1113,26 +1141,28 @@ pub const Table = struct {
     type_used: []bool = &.{},
     function_values: []bool = &.{},
     sigs: []const Signature,
+    /// Written functions (including twins), before dispatch and generated slots.
+    written: Runs = .{},
+    nominal: Runs = .{},
+    prefix: ?*const Table = null,
     /// The first plain function of each name: of the module's own files by its name, and of
     /// `std`'s source by its module's path and its name, as `std::testing::expect`. A
     /// function attached to a type is found through its type.
-    by_name: std.StringHashMapUnmanaged(u32),
-    attached: AttachedIndex = .empty,
+    by_name: Names,
+    attached: Overlay(AttachedIndex, AttachedKey, u32) = .empty,
     /// Generic method candidates before the receiver is known, in declaration order.
     context_methods: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
     /// First paired signature of each short name, before resolving the receiver.
-    first_paired: std.StringHashMapUnmanaged(u32) = .empty,
+    first_paired: Names = .empty,
     operators: @import("declared_operators.zig").Index = .empty,
     /// Of each struct or enum, by its declaration, the first function on its value but its
     /// `cleanup`, by index in `sigs` (`held.zig`, `heldWhy`).
-    value_fns: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    value_fns: Overlay(std.AutoHashMapUnmanaged(u32, u32), u32, u32) = .empty,
     /// The structs and enums, then the type parameters and the instances of generic
     /// types. A body gets a private store over the package's published types.
     list: *Types,
-    /// The number of structs and enums the module declares, the first of `list`.
-    decls: u32,
     /// The first struct or enum of each name.
-    type_by_name: std.StringHashMapUnmanaged(u32),
+    type_by_name: Names,
     /// Functions declared attached to something that is not a struct or enum of the
     /// module, as `u32.double`. Their declaration has the error, so calls of them get none.
     rejected: []const Rejected,
@@ -1174,10 +1204,27 @@ pub const Table = struct {
         };
     };
 
+    pub fn forJob(base: *const Table, local: *Types, function: ?u32) Table {
+        // A library body, including a replay on a fragment miss, looks up
+        // names only in the library. Use the consumer's rows for pointer
+        // identity (default bindings key on the signature) and job effects.
+        const closed = function != null and function.? < base.written.start;
+        var view = if (closed) base.prefix.?.* else base.*;
+        view.sigs = base.sigs[0..view.sigCount()];
+        view.function_values = base.function_values;
+        view.list = local;
+        return view;
+    }
+
     pub fn indexAttached(t: *Table, arena: Allocator) !void {
-        for (t.allSigs(), 0..) |sig, i| {
+        if (t.prefix) |base| {
+            t.first_paired.parent = &base.first_paired;
+            t.value_fns.parent = &base.value_fns;
+            t.attached.parent = &base.attached;
+        }
+        for (t.allSigs()[t.written.start..], t.written.start..) |sig, i| {
             if (sig.pair != null) {
-                const first = try t.first_paired.getOrPut(arena, sig.short);
+                const first = try t.first_paired.own.getOrPut(arena, sig.short);
                 if (!first.found_existing) first.value_ptr.* = @intCast(i);
             }
             // mayScanCall considers twins and interface requirements too.
@@ -1187,7 +1234,7 @@ pub const Table = struct {
                 try bucket.value_ptr.append(arena, @intCast(i));
             }
             if (sig.owner) |o| if (sig.on_value and !sig.drops()) {
-                const first = try t.value_fns.getOrPut(arena, o);
+                const first = try t.value_fns.own.getOrPut(arena, o);
                 if (!first.found_existing) first.value_ptr.* = @intCast(i);
             };
             // Start from the written declaration; a call with `->` selects its twin.
@@ -1196,7 +1243,7 @@ pub const Table = struct {
             if (sig.kind == .required) continue;
             const of = sig.attachedTo() orelse continue;
             const key: AttachedKey = .{ .owner = t.typeAt(of).decl(of), .name = sig.short };
-            const entry = try t.attached.getOrPut(arena, key);
+            const entry = try t.attached.own.getOrPut(arena, key);
             if (!entry.found_existing) entry.value_ptr.* = @intCast(i);
         }
     }
@@ -1315,7 +1362,7 @@ pub const Scoped = struct { name: []const u8, type: Type };
 pub const Consts = struct {
     list: []Constant = &.{},
     /// Each constant by its name, as a function is (see `Table.by_name`).
-    by_name: std.StringHashMapUnmanaged(u32) = .empty,
+    by_name: Names = .empty,
     /// The constants being worked out, the innermost last, for the error of a cycle.
     stack: std.ArrayList(u32) = .empty,
 

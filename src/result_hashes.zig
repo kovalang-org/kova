@@ -88,7 +88,7 @@ pub const State = struct {
                     break :b &keys.tests[j];
                 } else b: {
                     defer i += 1;
-                    break :b keys.body(i);
+                    break :b keys.body(table.written.idAt(i));
                 };
                 const l = try label(s.a, unit.src, span.name);
                 body.label = l;

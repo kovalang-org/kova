@@ -3474,10 +3474,13 @@ fn mayScanCall(c: *Checker, e: *const ast.Expr) bool {
     }
     const call = e.kind.method_call;
     if (call.args.len == 0 or @import("helpers.zig").isCopyWord(call.name.text)) return false;
-    const candidates = c.table.context_methods.get(call.name.text) orelse return false;
-    for (candidates.items) |i| {
-        const f = literalSignature(c.table.sigAt(i).*, call.args, true) orelse continue;
-        if (mayNeedContext(c, f)) return true;
+    var view: ?*const @import("tables.zig").Table = c.table;
+    while (view) |t| : (view = t.prefix) {
+        const candidates = t.context_methods.get(call.name.text) orelse continue;
+        for (candidates.items) |i| {
+            const f = literalSignature(c.table.sigAt(i).*, call.args, true) orelse continue;
+            if (mayNeedContext(c, f)) return true;
+        }
     }
     return false;
 }
