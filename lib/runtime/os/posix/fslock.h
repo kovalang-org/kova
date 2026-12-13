@@ -117,17 +117,22 @@ static void kova_fslock_check_held(const void *world, const struct kova_stop *st
 struct kova_fslock_job {
     struct kova_disk_owned work;
     struct kova_fslock_job *next;
-    uint64_t dev, ino;
-    int32_t fd;
-    bool just_try, acquired;
+    struct kova_open_result file;
+    mode_t mode;
+    bool just_try, reserved, acquired;
     uint8_t failure;
 };
 
-static bool kova_fslock_busy(uint64_t dev, uint64_t ino) {
-    if (kova_fslock_find(NULL, dev, ino) != kova_fslocks.held_count) return true;
+// Under kova_fslocks.lock. A helper can take a free inode but never waits here.
+static bool kova_fslock_reserve(struct kova_fslock_job *job) {
+    const uint64_t dev = job->file.dev, ino = job->file.ino;
+    if (kova_fslock_find(NULL, dev, ino) != kova_fslocks.held_count) return false;
     for (struct kova_fslock_job *p = kova_fslocks.pending; p != NULL; p = p->next)
-        if (p->dev == dev && p->ino == ino) return true;
-    return false;
+        if (p->file.dev == dev && p->file.ino == ino) return false;
+    job->next = kova_fslocks.pending;
+    kova_fslocks.pending = job;
+    job->reserved = true;
+    return true;
 }
 
 static void kova_fslock_unreserve(struct kova_fslock_job *job) {
@@ -143,7 +148,7 @@ static void kova_fslock_acquire(struct kova_fslock_job *job, const struct kova_s
     for (;;) {
         job->failure = (uint8_t)kova_stop_reason(stop);
         if (job->failure != 0) return;
-        if (flock(job->fd, op) == 0) {
+        if (flock(job->file.fd, op) == 0) {
             job->acquired = true;
             return;
         }
@@ -154,7 +159,20 @@ static void kova_fslock_acquire(struct kova_fslock_job *job, const struct kova_s
 }
 
 static void kova_fslock_run(void *data) {
-    kova_fslock_acquire(data, NULL);
+    struct kova_fslock_job *job = data;
+    if (!job->reserved) {
+        job->file = kova_open_path((const char *)(job + 1), KOVA_OPEN_LOCK, job->mode);
+        if (job->file.fd < 0) return;
+        // Claim under the table lock: a stop while waiting for the table
+        // must still prevent both the reservation and a blocking flock.
+        kova_word_lock_take(&kova_fslocks.lock);
+        const bool reserved = kova_disk_continue(&job->work) && kova_fslock_reserve(job);
+        kova_word_lock_drop(&kova_fslocks.lock);
+        if (!reserved) return; // On contention the caller checks for self-lock and waits.
+    }
+#ifndef KOVA_LIBRARY
+    kova_fslock_acquire(job, NULL);
+#endif
 }
 
 static void kova_fslock_unlock(int fd) {
@@ -164,12 +182,14 @@ static void kova_fslock_unlock(int fd) {
 
 static void kova_fslock_discard(void *data) {
     struct kova_fslock_job *job = data;
-    if (job->acquired) kova_fslock_unlock(job->fd);
-    kova_disk_close(job->fd);
-    kova_word_lock_take(&kova_fslocks.lock);
-    kova_fslock_unreserve(job);
-    kova_notify_subscribed(kova_fslocks.real_waiters, NULL);
-    kova_word_lock_drop(&kova_fslocks.lock);
+    if (job->acquired) kova_fslock_unlock(job->file.fd);
+    if (job->file.fd >= 0) kova_disk_close(job->file.fd);
+    if (job->reserved) {
+        kova_word_lock_take(&kova_fslocks.lock);
+        kova_fslock_unreserve(job);
+        kova_notify_subscribed(kova_fslocks.real_waiters, NULL);
+        kova_word_lock_drop(&kova_fslocks.lock);
+    }
     free(job);
 }
 
@@ -177,26 +197,33 @@ static void kova_fslock_discard(void *data) {
 // one nonblocking try, including the open that identifies the file.
 static uint8_t kova_fslock_real(const struct kova_stop *stop, kova_string path, uint32_t mode, int32_t *out, const char *at) {
     const bool just_try = kova_stop_reason(stop) == KOVA_TIMED_OUT;
-    const struct kova_open_result opened = kova_open_file(just_try ? NULL : stop, path, KOVA_OPEN_LOCK, mode, at);
-    const int32_t fd = opened.fd;
-    const uint64_t dev = opened.dev, ino = opened.ino;
-    if (fd < 0) return (uint8_t)-fd;
-    kova_fslock_check_held(NULL, stop, dev, ino, path, at);
-    kova_word_lock_take(&kova_fslocks.lock);
-    while (kova_fslock_busy(dev, ino)) {
-        const int stopped = kova_stop_reason(stop);
-        if (stopped != 0) {
-            kova_word_lock_drop(&kova_fslocks.lock);
-            kova_disk_close(fd);
-            return (uint8_t)stopped;
-        }
-        kova_park_subscribed(&kova_fslocks.lock, &kova_fslocks.real_waiters, NULL, stop, at);
-    }
-    struct kova_fslock_job *job = kova_alloc(sizeof *job, at);
+    struct kova_fslock_job *job = kova_disk_path(sizeof *job, path, at);
+    if (job == NULL) return 4;
     *job = (struct kova_fslock_job){.work = {.run = kova_fslock_run, .discard = kova_fslock_discard},
-                                    .next = kova_fslocks.pending, .dev = dev, .ino = ino, .fd = fd, .just_try = just_try};
-    kova_fslocks.pending = job;
-    kova_word_lock_drop(&kova_fslocks.lock);
+                                    .file.fd = -1, .mode = (mode_t)mode, .just_try = just_try};
+    uint8_t stopped = kova_disk_until(&job->work, just_try ? NULL : stop, at);
+    if (stopped != 0) return stopped;
+    const int32_t fd = job->file.fd;
+    const uint64_t dev = job->file.dev, ino = job->file.ino;
+    if (fd < 0) {
+        free(job);
+        return (uint8_t)-fd;
+    }
+    if (!job->reserved) {
+        kova_fslock_check_held(NULL, stop, dev, ino, path, at);
+        kova_word_lock_take(&kova_fslocks.lock);
+        while ((stopped = (uint8_t)kova_stop_reason(stop)) == 0 && !kova_fslock_reserve(job))
+            kova_park_subscribed(&kova_fslocks.lock, &kova_fslocks.real_waiters, NULL, stop, at);
+        kova_word_lock_drop(&kova_fslocks.lock);
+        if (stopped != 0) {
+            kova_fslock_discard(job);
+            return stopped;
+        }
+#ifndef KOVA_LIBRARY
+        stopped = kova_disk_until(&job->work, stop, at);
+        if (stopped != 0) return stopped;
+#endif
+    }
 #ifdef KOVA_LIBRARY
     // An export must join all its threads before returning to C (dlclose).
     // An abandoned flock would turn its timeout back into an unbounded wait.
@@ -207,9 +234,6 @@ static uint8_t kova_fslock_real(const struct kova_stop *stop, kova_string path, 
         job->failure = kova_os_sleep(NULL, (void *)stop, 1000000, at);
         if (job->failure != 0) break;
     }
-#else
-    const uint8_t stopped = kova_disk_until(&job->work, just_try ? NULL : stop, at);
-    if (stopped != 0) return stopped;
 #endif
     if (job->failure != 0) {
         const uint8_t failure = job->failure;

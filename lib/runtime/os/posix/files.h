@@ -136,9 +136,7 @@ struct kova_open_job {
     struct kova_open_result result;
 };
 
-static void kova_open_run(void *data) {
-    struct kova_open_job *job = data;
-    const uint8_t how = job->how;
+static struct kova_open_result kova_open_path(const char *path, uint8_t how, mode_t permissions) {
     const int write_how = how == 1 ? O_TRUNC : how == 2 ? O_APPEND : O_EXCL;
     const bool random = how == KOVA_OPEN_RANDOM_FAIL || how == KOVA_OPEN_RANDOM_CREATE;
     // Check the opened inode, not the path. Don't block opening a FIFO or acquire a terminal.
@@ -147,15 +145,13 @@ static void kova_open_run(void *data) {
                             : how == 0 ? O_RDONLY : O_WRONLY | O_CREAT | write_how;
     const int flags = O_CLOEXEC | mode;
     int fd;
-    do fd = KOVA_SYS_OPEN((const char *)(job + 1), flags, job->mode);
+    do fd = KOVA_SYS_OPEN(path, flags, permissions);
     while (fd < 0 && errno == EINTR);
     // Do not leave a file in a closed standard stream while fstat stalls:
     // its caller can already have returned and be using that stream.
     fd = kova_fd_move_above_stdio(fd, true);
-    if (fd < 0) {
-        job->result.fd = -(int32_t)kova_os_failure(errno);
-        return;
-    }
+    if (fd < 0) return (struct kova_open_result){.fd = -(int32_t)kova_os_failure(errno)};
+    struct kova_open_result result = {.fd = fd};
     struct stat st;
     if (random || how == KOVA_OPEN_LOCK) {
         int r;
@@ -164,20 +160,23 @@ static void kova_open_run(void *data) {
         if (r < 0 || (random && !S_ISREG(st.st_mode))) {
             const uint8_t failure = r < 0 ? kova_os_failure(errno) : S_ISDIR(st.st_mode) ? 8 : 4;
             kova_disk_close(fd);
-            job->result.fd = -(int32_t)failure;
-            return;
+            return (struct kova_open_result){.fd = -(int32_t)failure};
         }
-        job->result.dev = (uint64_t)st.st_dev;
-        job->result.ino = (uint64_t)st.st_ino;
+        result.dev = (uint64_t)st.st_dev;
+        result.ino = (uint64_t)st.st_ino;
     } else if (how == 0 && kova_disk_fstat(fd, &st) == 0) {
         if (S_ISDIR(st.st_mode)) {
             kova_disk_close(fd);
-            job->result.fd = -8;
-            return;
+            return (struct kova_open_result){.fd = -8};
         }
-        job->result.regular = S_ISREG(st.st_mode) && st.st_size > 0;
+        result.regular = S_ISREG(st.st_mode) && st.st_size > 0;
     }
-    job->result.fd = fd;
+    return result;
+}
+
+static void kova_open_run(void *data) {
+    struct kova_open_job *job = data;
+    job->result = kova_open_path((const char *)(job + 1), job->how, job->mode);
 }
 
 static void kova_open_discard(void *data) {
@@ -186,21 +185,17 @@ static void kova_open_discard(void *data) {
     free(job);
 }
 
-static struct kova_open_result kova_open_file(const struct kova_stop *stop, kova_string path, uint8_t how, uint32_t mode, const char *at) {
-    struct kova_open_job *job = kova_disk_path(sizeof *job, path, at);
-    if (job == NULL) return (struct kova_open_result){.fd = -4};
+KOVA_RT int32_t kova_native_os_open(void *stop, const kova_string *path, uint8_t how, uint32_t mode, bool *regular, const char *at) {
+    *regular = false;
+    struct kova_open_job *job = kova_disk_path(sizeof *job, *path, at);
+    if (job == NULL) return -4;
     *job = (struct kova_open_job){.work = {.run = kova_open_run, .discard = kova_open_discard},
                                  .how = how, .mode = (mode_t)mode, .result.fd = -1};
     const uint8_t stopped = kova_disk_until(&job->work, stop, at);
-    if (stopped != 0) return (struct kova_open_result){.fd = -(int32_t)stopped};
+    if (stopped != 0) return -(int32_t)stopped;
     const struct kova_open_result result = job->result;
     free(job);
-    return result;
-}
-
-KOVA_RT int32_t kova_native_os_open(void *stop, const kova_string *path, uint8_t how, uint32_t mode, bool *regular, const char *at) {
-    const struct kova_open_result result = kova_open_file(stop, *path, how, mode, at);
-    *regular = result.fd >= 0 && result.regular;
+    *regular = result.regular;
     return result.fd;
 }
 

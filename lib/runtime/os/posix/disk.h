@@ -26,6 +26,16 @@ static void kova_disk_thread(void *data) {
     else if (abandoned) job->discard(job);
 }
 
+// Claim another operation on the same helper. The stop is borrowed only
+// under the caller's lock; a job with no lock has no stop.
+static bool kova_disk_continue(struct kova_disk_owned *job) {
+    if (job->lock == NULL) return true;
+    kova_word_lock_take(job->lock);
+    const bool run = !job->abandoned && kova_stop_reason(job->stop) == 0;
+    kova_word_lock_drop(job->lock);
+    return run;
+}
+
 static uint8_t kova_disk_until(struct kova_disk_owned *job, const struct kova_stop *stop, const char *at) {
     if (stop == NULL) return kova_disk_job(job->run, job, NULL, at);
     static struct kova_word_lock threads;
@@ -36,16 +46,14 @@ static uint8_t kova_disk_until(struct kova_disk_owned *job, const struct kova_st
     if (kova_io_native_active()) lock = &kova_native.lock;
 #endif
     job->lock = lock;
+    job->stop = stop;
+    job->done = false; // A completed job can be submitted again.
     kova_word_lock_take(lock);
 #ifdef KOVA_INTERNAL_IO_EPOLL
-    if (lock == &kova_native.lock) {
-        dispatched = kova_io_submit(&entry, at) == 0;
-    } else
+    if (lock == &kova_native.lock) dispatched = kova_io_submit(&entry, at) == 0;
+    else
 #endif
-    {
-        job->stop = stop;
         kova_thread_go(kova_disk_thread, job, at);
-    }
     int stopped;
     while ((stopped = kova_stop_reason(stop)) == 0 && !job->done)
         kova_park_notified(lock, &job->waiter, stop, at);
