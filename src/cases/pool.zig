@@ -723,7 +723,9 @@ pub fn runOne(init: std.process.Init, out: *Io.Writer, kova: []const u8, dir_pat
         var case_dir = try dir.openDir(io, name, .{});
         defer case_dir.close(io);
         if (c_cache) |shared| {
-            if (!try testsCache(arena, io, case_dir)) try shareCCache(arena, io, cache, shared);
+            // Prefix passes share the body store across cache settings. They
+            // never run the tests.txt or runs.txt lines that change cache paths.
+            if (env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF") or !try testsCache(arena, io, case_dir)) try shareCCache(arena, io, cache, shared);
         }
         break :io_note try caseFile(io, case_dir, "io-note.txt");
     };

@@ -106,7 +106,7 @@ class Chunks(unittest.TestCase):
             run.return_value.run.return_value = {'cases': {}, 'cases-diagnostics': {}}
             gate.failed.return_value = False
             batch(gate)
-        self.assertEqual({c.args[3] for c in packed.call_args_list}, {'std-pack', 'std-pack-diff'} if full else set())
+        self.assertEqual({c.args[3] for c in packed.call_args_list}, {'std-pack', 'std-pack-diff', 'std-prefix-diff'} if full else set())
         for call in packed.call_args_list:
             self.assertEqual(call.args[1], root / 'std-pack')
             self.assertEqual(gate.needs[call.args[3]], {'std-pack-build'})
@@ -163,7 +163,7 @@ class Chunks(unittest.TestCase):
                                        'native-probes', 'release-units', 'native-accept', 'bench', 'tls-suites',
                                        'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz', 'value-fuzz', 'matrix', 'release-compile', 'facts',
                                        'facts-probes', 'facts-matrix', 'facts-value', 'core-acceptance', 'core-lox',
-                                       'linux-arm64-16k', 'runtime-conformance', 'std-pack-build', 'std-pack', 'std-pack-diff'})
+                                       'linux-arm64-16k', 'runtime-conformance', 'std-pack-build', 'std-pack', 'std-pack-diff', 'std-prefix-diff'})
 
     def test_compile_sweep_runs_only_its_lane_over_the_scope(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:

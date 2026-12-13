@@ -260,7 +260,8 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
         .a = arena,
         .dumping = path != null,
         .all_fragments = env.contains("KOVA_INTERNAL_RESULT_HASHES_ALL"),
-        .pack_diff_image = if (env.contains("KOVA_INTERNAL_STD_PACK_DIFF")) 0 else null,
+        .prefix_diff = env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF"),
+        .diff_image = if (env.contains("KOVA_INTERNAL_STD_PACK_DIFF") or env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF")) 0 else null,
         .only = path != null and std.mem.eql(u8, env.get(hashes.only_env) orelse "", "1"),
         .contain = !isCheckBatch(args) and std.mem.eql(u8, env.get("KOVA_INTERNAL_CONTAIN") orelse "", "1"),
     };
@@ -476,7 +477,10 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
             const stats = db.stats();
             std.debug.print("{s} cache: linked={} gets={d} hits={d} written={d}\n", .{ if (cmd == .check) "check" else "fragment", @import("cache_options").body_store, stats.gets - db.spans.gets, stats.hits - db.spans.hits, stats.written - db.spans.written });
         }
-        if (prior) |state| state.store_handle = null;
+        if (prior) |state| {
+            if (state.prefix_diff) state.body_hit = db.stats().hits > db.spans.hits;
+            state.store_handle = null;
+        }
         hashes.active = prior;
     }
     const dump = hashes.active;

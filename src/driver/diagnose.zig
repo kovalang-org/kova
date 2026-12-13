@@ -343,7 +343,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     const build: package.BuildDeps = .{ .env = env, .pins = &found.dep_pins, .found = &found.dependencies };
     var span_cache = if (!release and replaced.len == 0 and rewrite == null) try Spans.init(arena) else null;
     const spans = if (span_cache) |*s| s else null;
-    const count_bodies = env.contains("KOVA_INTERNAL_CACHE_STATS");
+    const count_bodies = env.contains("KOVA_INTERNAL_CACHE_STATS") or env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF");
     const initial_stats = if (count_bodies and spans != null) spans.?.db.stats() else undefined;
     var layout: package.Layout = .{};
     const deferred_layout = if (found.layout_scope != null) &layout else null;
@@ -548,6 +548,10 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     var module = try checker.check(arena, input, std_modules, &diags, checking, library);
     const hashes = @import("../result_hashes.zig");
     const dumping = if (hashes.active) |s| s.dumping else false;
+    if (hashes.active) |s| if (s.prefix_diff) {
+        try s.lines.append(s.a, if (checking.std_prefix != null) "std-prefix" else "std-source");
+        if (s.store_handle) |db| try s.lines.append(s.a, if (db.verify) "cache-verify" else "cache-on");
+    };
     const erred = checker.hasError(diags.items.items[before.len..]);
     // The check for errors skips `std` bodies not needed for instances or marks.
     // A complete check below recovers any errors in `std` itself that it missed.

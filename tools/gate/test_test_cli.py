@@ -1205,6 +1205,7 @@ class GatePlan(unittest.TestCase):
                 ('main', 'check-docs', {'check-docs'}),
                 ('full', 'std-pack', {'std-pack-build', 'std-pack'}),
                 ('full', 'std-pack-diff', {'std-pack-build', 'std-pack-diff'}),
+                ('full', 'std-prefix-diff', {'std-pack-build', 'std-prefix-diff'}),
                 ('main', 'zig-fmt', {'zig-fmt'}),
                 ('main', 'checking-heap', {'release-build', 'case-containment', 'checking-heap'}),
                 ('main', 'native-probes', {'release-build', 'threaded-fixture', 'native-probes'}),
@@ -1263,7 +1264,7 @@ class GatePlan(unittest.TestCase):
         self.assertEqual(lines[-1], '  skip: std-pack-build, matrix, ownership-fuzz, facts-matrix, release-compile, facts-probes, release-units, '
                                     'facts, sanitized-runtime, written-static, core-acceptance, core-lox, '
                                     'incremental, check-cache, fragment-cache, hand-probes, tls-suites, native-accept, linux-arm64-16k, bench, facts-value, '
-                                    'runtime-conformance, std-pack, std-pack-diff')
+                                    'runtime-conformance, std-pack, std-pack-diff, std-prefix-diff')
 
     def test_dry_run_selects_hand_probes_only_in_full(self):
         self.assertFalse(any(line.startswith('  run   hand-probes ') for line in self.print_plan(False)))
@@ -1305,14 +1306,14 @@ class GatePlan(unittest.TestCase):
         rows = plan(cfg, Support(test_slow=True, probe_tier=True))
         # Its lane, and what every machine runs of its own.
         self.assertEqual({lane for lane, (run, _) in rows.items() if run},
-                         {'macos-arm64', 'runtime-conformance', 'std-pack-build', 'std-pack', 'std-pack-diff'})
+                         {'macos-arm64', 'runtime-conformance', 'std-pack-build', 'std-pack', 'std-pack-diff', 'std-prefix-diff'})
         self.assertIsNone(batch_not_here('runtime-conformance'))
         self.assertRegex(rows['macos-arm64'][1], r'^the ordinary pass of every case on this machine, .*the TLS suites '
                                                  r'that run on macOS$')
         # main: a sample of the cases, which REPORT.md's head says.
         main = configure('main', 'macos-arm64', Diff(()), Path('/missing.jsonl'))
         rows = plan(main, Support(test_slow=True, probe_tier=True))
-        self.assertFalse(any(run for lane, (run, _) in rows.items() if lane.startswith('std-pack')))
+        self.assertFalse(any(run for lane, (run, _) in rows.items() if lane.startswith('std-')))
         self.assertRegex(rows['macos-arm64'][1],
                          r'^the ordinary pass of a sample of the cases \(each pass over 3 a subject')
         self.assertEqual(sample_lines(main, ['macos-arm64', 'runtime-conformance'])[0], '')

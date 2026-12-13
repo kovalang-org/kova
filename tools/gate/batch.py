@@ -596,6 +596,13 @@ def case_classes(g, prefix, scope):
     return classes
 
 
+STD_CASES = ('std-pack', 'std-pack-diff', 'std-prefix-diff')
+# Execute just one development test pair per case limit. Populate the shared
+# body store before verification and reuse, once for each pack setting.
+PREFIX_PASSES = ('release', 'check', 'build', 'build-packed',
+                 *(f'test-{cache}{suffix}' for suffix in ('', '-packed') for cache in ('off', 'populate', 'verify', 'reuse')))
+
+
 # Every lane, for the plan `--dry-run` prints and REPORT.md's skips. A lane starts as soon as the lanes it
 # needs (`needs`) have passed; the last group waits for a free slot in this order, the longest first.
 STAGES = (
@@ -607,7 +614,7 @@ STAGES = (
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
                               'core-acceptance', 'core-lox', 'test-slow', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'tls-suites', 'native-accept',
                               'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'bench', 'difftest', 'check-docs', 'facts-value',
-                              'runtime-conformance', 'std-pack', 'std-pack-diff')),
+                              'runtime-conformance', *STD_CASES)),
 )
 ORDER = tuple(lane for _, lanes in STAGES for lane in lanes)
 # Lanes that run as several, each with a name of its own.
@@ -808,6 +815,7 @@ def plan(cfg, support):
             ('std-pack-build', 'ReleaseFast kova with native hosted and written std packs and case runner'),
             ('std-pack', 'native case pass with the std packs installed'),
             ('std-pack-diff', 'every packed development fragment against source, by form and symbol'),
+            ('std-prefix-diff', 'source vs closed std declarations in both tiers, with and without packs and caching'),
             ('release-compile', 'ordinary release compilations, chunks of 24'),
             ('core-acceptance', 'executed shape probes in both tiers'),
             ('core-lox', 'frozen Lox inputs on core and LLVM'),
@@ -938,7 +946,7 @@ def prerequisites(lane, *, full):
         needed.add('case-classes')
     if lane == 'kova-check':
         needed.add('debug-units')
-    if lane in ('std-pack', 'std-pack-diff'):
+    if lane in STD_CASES:
         needed.add('std-pack-build')
     if (needed & {'case-containment', 'threaded-fixture', 'case-classes'} or lane in (
             'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
@@ -1128,8 +1136,7 @@ def batch(g):
             raise ValueError('Zig format check failed')
 
     scope, diag, changed = set(), set(), set()
-    if runs.intersection((*CASE_LANES, 'kova-check', 'check-cache', 'fragment-cache', 'case-classes',
-                          'std-pack', 'std-pack-diff')):
+    if runs.intersection((*CASE_LANES, 'kova-check', 'check-cache', 'fragment-cache', 'case-classes', *STD_CASES)):
         scope = case_names(git('ls-files', '-z', '--', 'tests/cases/'))
         if not scope:
             raise ValueError('no cases in the checkout')
@@ -1263,7 +1270,7 @@ def batch(g):
             checks[lane] = partial(g.check, lane,
                 ['bash', tools / 'fuzz.sh', kova, f'--targets={target}'],
                 kind='cases', suite_cap=True, validate=lambda lines, t=target: [verdicts.require(lines, verdicts.fuzz(t))])
-    for lane in ('std-pack', 'std-pack-diff'):
+    for lane in STD_CASES:
         if lane in runs:
             checks[lane] = partial(pack_cases, g, packed, scope, lane)
     if 'runtime-conformance' in runs:
@@ -1357,17 +1364,11 @@ def dispatch(g, jobs, needs, stops):
 
 
 def pack_cases(g, prefix, scope, lane):
-    """Use this machine's own packs. The execution pass follows its native case ratchet;
-    the differential stops at emission and needs no exceptions for known run failures."""
+    """Use this machine's ReleaseFast install, including the native packs."""
     g.start(lane)
-    runner, kova = prefix / 'bin/cases', prefix / 'bin/kova'
-    report = g.artifacts / lane / 'cases.jsonl'
-    diff = lane == 'std-pack-diff'
-    native = target_cases().NATIVE.get(target_cases().host_target())
-    case_pass = native.passes[0] if native and not diff else None
-    flags = ['--mode=check'] if diff else case_pass.flags if case_pass else []
+    kova = prefix / 'bin/kova'
     failures = []
-    if not diff:
+    if lane == 'std-pack':
         # Most snapshots request release code. Prove that development tests and builds
         # actually take both packs, rather than silently falling back to embedded source.
         with tempfile.TemporaryDirectory(dir=g.tmp) as scratch:
@@ -1381,10 +1382,32 @@ def pack_cases(g, prefix, scope, lane):
                     g.alarm(lane, cmd, failures)
                     g.finish(lane, failures)
                     return False
-    step = g.run(lane, 'run', [runner, kova, g.root / 'tests/cases', *flags, f'--jobs={CASE_JOBS}',
-                               f'--report={report}'], kind='cases', cap=IN_PLACE_WALL_CAP, evidence=(report,),
-                 env={'KOVA_INTERNAL_STD_PACK_DIFF': '1'} if diff else {})
-    failures += step.errors(allowed=(0, 1, 125) if case_pass else (0,))
+    modes = PREFIX_PASSES if lane == 'std-prefix-diff' else ('run',)
+    for label in modes:
+        failures += std_case_pass(g, prefix, scope, lane, label)
+    g.finish(lane, failures)
+    return not failures
+
+
+def std_case_pass(g, prefix, scope, lane, label):
+    env = {}
+    if lane == 'std-prefix-diff':
+        mode = label.removesuffix('-packed')
+        packed = mode != label
+        env['KOVA_INTERNAL_STD_PREFIX_DIFF'] = mode
+        if not packed:
+            env['KOVA_INTERNAL_NO_STD_PACK'] = '1'
+    elif lane == 'std-pack-diff':
+        env['KOVA_INTERNAL_STD_PACK_DIFF'] = '1'
+    runner, kova = prefix / 'bin/cases', prefix / 'bin/kova'
+    report = g.artifacts / lane / ('cases.jsonl' if label == 'run' else f'{label}.jsonl')
+    diff = lane != 'std-pack'
+    native = target_cases().NATIVE.get(target_cases().host_target())
+    case_pass = native.passes[0] if native and not diff else None
+    flags = ['--mode=check'] if diff else case_pass.flags if case_pass else []
+    step = g.run(lane, label, [runner, kova, g.root / 'tests/cases', *flags, f'--jobs={CASE_JOBS}',
+                               f'--report={report}'], kind='cases', cap=IN_PLACE_WALL_CAP, evidence=(report,), env=env)
+    failures = step.errors(allowed=(0, 1, 125) if case_pass else (0,))
     try:
         rows = case_rows(report, scope)
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1399,18 +1422,20 @@ def pack_cases(g, prefix, scope, lane):
             step.summary.append(target_cases().tally(target, rows, held))
         else:
             skipped = verdicts.target_skips(step.summary)
-            if diff:
+            if lane == 'std-pack-diff':
                 skipped.update(p.parent.name for p in g.root.glob('tests/cases/*/*/internals.txt'))
             failures += check_rows(rows, None, skipped)
             failures += verdicts.cases(step.summary, 'check' if diff else None, len(scope))
         if diff:
-            log = report.with_name('run.log')
+            log = report.with_name(f'{label}.log')
             with log.open(errors='replace') as lines:
-                failures += verdicts.pack_diff(lines, rows, step.summary)
+                if lane == 'std-prefix-diff':
+                    failures += verdicts.prefix_diff(lines, rows, step.summary, mode, packed)
+                else:
+                    failures += verdicts.pack_diff(lines, rows, step.summary)
     if failures:
-        g.alarm(lane, 'run', failures)
-    g.finish(lane, failures)
-    return not failures
+        g.alarm(lane, label, failures)
+    return failures
 
 
 def kova_check(g, prefix, scope, lane='kova-check'):

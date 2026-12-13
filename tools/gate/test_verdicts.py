@@ -42,6 +42,26 @@ class Verdicts(unittest.TestCase):
         for bad in ([], [build, run], [build, run, test, run], [build.replace('12', '0'), run, test]):
             self.assertTrue(verdicts.pack_diff(bad, rows, []))
 
+    def test_prefix_diff_requires_every_pair_and_real_use_in_each_configuration(self):
+        rows = {'hello': {'status': 'pass'}, 'other': {'status': 'not-run'}}
+        lines = [f'std prefix matched: hello build {cache} used=1 packed=12 fragments=15 tests=0 warm={int(i >= 2)}'
+                 for i, cache in enumerate(('off', 'populate', 'verify', 'reuse'))]
+        self.assertEqual(verdicts.prefix_diff(lines, rows, [], 'build', True), [])
+        self.assertTrue(verdicts.prefix_diff(lines, rows, [], 'build', False))
+        for bad in [[], lines[:-1], lines * 2, [*lines, lines[0].replace('hello', 'other')],
+                    [*lines[:-1], lines[-1].replace('used=1', 'used=0')],
+                    [*lines[:-1], lines[-1].replace('packed=12', 'packed=0')],
+                    [*lines[:-1], lines[-1].replace('warm=1', 'warm=0')]]:
+            self.assertTrue(verdicts.prefix_diff(bad, rows, [], 'build', True))
+        release = [f'std prefix matched: hello {cmd} off used=1 packed=0 fragments={frags} tests={tests} warm=0'
+                   for cmd, frags, tests in [('check', 0, 0), ('build', 15, 0), ('test', 38, 4)]]
+        self.assertEqual(verdicts.prefix_diff(release, rows, [], 'release', False), [])
+        self.assertEqual(verdicts.prefix_diff(release[-1:], rows, [], 'test-off', False), [])
+        self.assertTrue(verdicts.prefix_diff(release[-1:], rows, [], 'test-verify', False))
+        for bad in (release[:-1], [line.replace('fragments=15', 'fragments=0') for line in release],
+                    [line.replace('tests=4', 'tests=0') for line in release]):
+            self.assertTrue(verdicts.prefix_diff(bad, rows, [], 'release', False))
+
     def test_missing_duplicate_and_red_summary(self):
         self.assertIsNotNone(verdicts.build(['install success']))
         self.assertIsNotNone(verdicts.build(['Build Summary: 4/4 steps succeeded'], units=True))
@@ -186,6 +206,27 @@ class Receipts(unittest.TestCase):
             cases.return_value.run.return_value = {'cases': {}, 'cases-diagnostics': {}}
             batch(g)
         return check, classes, soundness
+
+    def test_prefix_passes_run_with_and_without_the_packs_only_where_applicable(self):
+        g = self.driver()
+        lane = 'std-prefix-diff'
+        folder = g.artifacts / lane
+        folder.mkdir()
+
+        def run(lane, label, argv, *, env, evidence, **kw):
+            self.assertIn('--mode=check', argv)
+            report, = evidence
+            report.write_text(json.dumps({'case': 'hello', 'class': 'eligible', 'status': 'pass'}) + '\n')
+            (folder / f'{label}.log').touch()
+            return Step(lane, label, 0, 1, 1, ['check cases: 1 case, 0 failed'])
+
+        with patch.object(g, 'run', side_effect=run) as invoke, patch('verdicts.prefix_diff', return_value=[]):
+            self.assertTrue(pack_cases(g, g.prefix, {'hello'}, lane))
+        passes = [(c.kwargs['env']['KOVA_INTERNAL_STD_PREFIX_DIFF'], 'KOVA_INTERNAL_NO_STD_PACK' not in c.kwargs['env'])
+                  for c in invoke.call_args_list]
+        self.assertEqual(passes, [('release', False), ('check', False), ('build', False), ('build', True),
+                                  *((mode, packed) for packed in (False, True)
+                                    for mode in ('test-off', 'test-populate', 'test-verify', 'test-reuse'))])
 
     def test_pack_execution_rejects_source_fallback_even_if_hello_passes(self):
         for hosted, written in [(0, 12), (27, 0)]:

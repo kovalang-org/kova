@@ -171,6 +171,47 @@ def unittest(lines):
             or require(lines, r'OK(?: \(.*\))?', candidates='OK'))
 
 
+def prefix_diff(lines, rows, summary, mode, packed):
+    """Require every comparison, not just the case runner's exit status."""
+    command, _, setting = mode.partition('-')
+    commands = ('check', 'build', 'test') if mode == 'release' else (command,)
+    caches = ('off',) if mode == 'release' else (setting,) if setting else ('off', 'populate', 'verify', 'reuse')
+    wanted = Counter((name, cmd, cache) for name, row in rows.items() if row.get('status') == 'pass'
+                     for cmd in commands for cache in caches)
+    compared, exercised = Counter(), set()
+    uses = hits = warm_pairs = tests = 0
+    failures = []
+    for line in lines:
+        if not line.startswith('std prefix matched:'):
+            continue
+        m = re.fullmatch(r'std prefix matched: (\S+) (\w+) (\w+) used=(\d+) packed=(\d+) fragments=(\d+) tests=(\d+) warm=([01])', line.rstrip())
+        if not m:
+            failures.append('std prefix diff: malformed receipt: ' + line.rstrip())
+            continue
+        name, cmd, cache = m.groups()[:3]
+        used, linked, fragments, ran, warm = map(int, m.groups()[3:])
+        compared[name, cmd, cache] += 1
+        uses += used
+        hits += linked
+        warm_pairs += warm
+        tests += ran
+        # Early errors and empty packages compare too, but cannot prove a path ran.
+        if (used and (cmd == 'check' or fragments) and (cmd != 'test' or ran)
+                and (not packed or linked) and (cache not in ('verify', 'reuse') or warm)):
+            exercised.add((cmd, cache))
+    summary.append(f'std prefix diff: {len(compared)} comparisons, {uses} prefix uses, {hits} packed fragments, '
+                   f'{tests} tests, {warm_pairs} pairs with body hits')
+    if not packed and hits:
+        failures.append('std prefix diff: unexpected packed fragments')
+    if compared != wanted:
+        failures.append(f'std prefix diff: missing {wanted - compared}, unexpected {compared - wanted}')
+    for cmd in commands:
+        for cache in caches:
+            if (cmd, cache) not in exercised:
+                failures.append(f'std prefix diff: {cmd} {cache}: no pair exercised the configuration (packed={packed})')
+    return failures
+
+
 def pack_diff(lines, rows, summary):
     """Each passing case compared every command. A silent fallback for either form is red."""
     compared = Counter()

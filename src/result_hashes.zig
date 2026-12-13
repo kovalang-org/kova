@@ -31,7 +31,10 @@ pub const State = struct {
     contain: bool = false,
     dumping: bool = false,
     all_fragments: bool = false,
-    pack_diff_image: ?usize = null,
+    // Compare results, not the keys of two different declaration tables.
+    prefix_diff: bool = false,
+    body_hit: bool = false,
+    diff_image: ?usize = null,
     only: bool = false,
     reads: u64 = 0,
     outside: u64 = 0,
@@ -69,7 +72,7 @@ pub const State = struct {
         const start = now();
         s.keys = try fp.build(arena, table, units, files, target, s.std_key, s.summaries_only, linked);
         const keys = &s.keys.?;
-        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
+        if (!s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
         if (s.contain) try keys.initCommon();
         if (!s.dumping) return;
         // A diagnostic retry uses all of std; a typed-local retry uses rewritten
@@ -104,9 +107,11 @@ pub const State = struct {
         }
     }
     pub fn write(s: *State, io: Io, path: []const u8) !void {
-        if (s.contain) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "contain\t{d}\t{d}", .{ s.reads, s.outside }));
+        if (s.contain and !s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "contain\t{d}\t{d}", .{ s.reads, s.outside }));
         std.mem.sort([]const u8, s.lines.items, {}, less);
         var out: Io.Writer.Allocating = .init(s.a);
+        // Hit rates may differ. Keep evidence of reuse separate from the results.
+        if (s.body_hit) try out.writer.writeAll("body-hit\n");
         for (s.lines.items) |l| try out.writer.print("{s}\n", .{l});
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
     }
@@ -212,7 +217,7 @@ pub const Scope = struct {
         const key = k.diagnosticKey(body.key);
         w.reject();
         w.diagnosed_body = true;
-        if (s.dumping) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "diagnostic\t{x}\t{x}\t{d}", .{ &body.key, &key, w.diagnostic_only }));
+        if (s.dumping and !s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "diagnostic\t{x}\t{x}\t{d}", .{ &body.key, &key, w.diagnostic_only }));
     }
 
     pub fn reject(w: *Scope) void {
@@ -424,6 +429,17 @@ pub fn noteChecked(diags: []const diag.Diagnostic, files: []const *const diag.So
     const s = active orelse return;
 
     if (!s.dumping) return;
+    if (s.prefix_diff) {
+        // The rendered diagnostics don't show the exact replacement ranges. Include
+        // declaration errors and global warnings, even when no body has a key.
+        for (diags, 0..) |d, i| {
+            for (d.edit, 0..) |piece, j| try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "edit\t{d}:{d}\t{s}\t{d}-{d}\t{x}", .{ i, j, piece.file orelse d.file, piece.start, piece.end, piece.text }));
+        }
+        for (s.rewrites.keys(), s.rewrites.values()) |label_text, list| {
+            for (list.items) |text| try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "rewrite\t{s}\t{x}", .{ label_text, text }));
+        }
+        return;
+    }
     var hashes: std.StringArrayHashMapUnmanaged(struct { h: Blake3, n: u32 = 0 }) = .empty;
     const all = try s.a.alloc([]const Span, files.len);
     for (files, all) |src, *ss| {
@@ -605,16 +621,30 @@ pub fn noteFragments(p: *const plan.Plan, fragments: []const image.Fragment) !vo
     if (!s.dumping) return;
     // One build can emit the root and several cmd/ programs. Qualify the
     // differential's symbols before sorting mixes those images together.
-    const prefix = if (s.pack_diff_image) |*i| blk: {
+    const prefix = if (s.diff_image) |*i| blk: {
         i.* += 1;
         break :blk try std.fmt.allocPrint(s.a, "{d}:", .{i.*});
     } else "";
+    if (s.prefix_diff) {
+        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "image\t{s}{s}\trelease={} system={} own-file={} handoffs={d} raw-pointers={}", .{ prefix, form, p.release, p.system_link, p.own_file, p.handoff_entries, p.test_raw_pointers }));
+        for (p.roots, 0..) |root, i| {
+            const f = p.module.functionAt(root);
+            try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "root\t{s}{d}\t{s}\t{s}\t{s}", .{ prefix, i, f.file, f.identity orelse f.name, if (p.tests) @tagName(p.module.tests[i].io) else "program" }));
+        }
+        const std_c = @import("std_c.zig");
+        for (std_c.modules, std_c.called(p.module)) |name, used| {
+            if (used) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "std-c\t{s}{s}", .{ prefix, name }));
+        }
+        for (p.module.c_headers) |header| {
+            for (header.names) |name| try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "c\t{s}{s}\t{s}", .{ prefix, header.shown, name }));
+        }
+    }
     for (fragments) |f| {
         const own = for (f.symbols) |sym| switch (sym.linkage) {
             .global, .exported => |d| break d.name,
             else => {},
         } else continue;
-        const key = if (f.from_pack) null else fragmentKey(s, p, own);
+        const key = if (f.from_pack or s.prefix_diff) null else fragmentKey(s, p, own);
         if (key == null and !f.from_pack and !s.all_fragments) continue;
         const l = if (key) |k| try std.fmt.allocPrint(s.a, "{s}|{s}\t{x}", .{ own.scope, own.spelling, &k }) else try std.fmt.allocPrint(s.a, "{s}|{s}\t{s}:{s}:{s}|{s}", .{ own.scope, own.spelling, if (f.from_pack) "pack" else "raw", form, own.scope, own.spelling });
         var code: Blake3 = .init(.{});
