@@ -60,7 +60,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`scratch_arena.zig`](scratch_arena.zig) — A bump arena with one user: a command's arena (`main.zig`) and the compiler's scratch that dies at a pass or body boundary.
 - [`std_artifact.zig`](std_artifact.zig) — Common header, lookup and publication of installed std packs and declarations.
 - [`std_c.zig`](std_c.zig) — Embedded `std` C headers and sources, with per-module materialization and object caching.
-- [`std_c_tables.zig`](std_c_tables.zig) — Build and load the target-only C declaration tables of embedded `std`.
+- [`std_c_tables.zig`](std_c_tables.zig) — Build and load the C declaration tables of embedded `std`'s `c.h`s, one per target.
 - [`std_index.zig`](std_index.zig) — An index of `std`'s files that lets a build read only the function bodies it checks (src/design/build.md, Implementation).
 - [`std_pack.zig`](std_pack.zig) — The installed standard library's development fragments.
 - [`std_prefix_image.zig`](std_prefix_image.zig) — The read-only container for the host's closed std declarations.

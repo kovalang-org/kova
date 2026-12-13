@@ -84,7 +84,7 @@ pub fn readHeaders(arena: Allocator, io: Io, env: *const std.process.Environ.Map
         if (stat.kind == .directory) continue;
         // The names after `c::`, in every file that imports `c`.
         var names: std.ArrayList([]const u8) = .empty;
-        for (units) |unit| if (unit.c == h) try cNames(arena, unit.src.text, &names);
+        for (units) |unit| if (unit.c == h) try lexer.cNames(arena, unit.src.text, &names);
         h.table = try c_header.readCached(arena, io, env, target, h.path, null, names.items);
         if (skip and !target.eql(host.target)) if (h.table.?.missingSystemHeader()) |include| {
             try skipped.append(arena, .{ .header = h, .include = include });
@@ -198,16 +198,6 @@ pub fn writeLeftOut(w: *Io.Writer, target: targets.Target, left: LeftOut) !void 
 pub fn importsC(file: ast.File) bool {
     for (file.imports) |imp| if (std.mem.eql(u8, imp.path, "c")) return true;
     return false;
-}
-
-/// Adds to `names` each name after `c::` in the source `text`, in a string's `${…}` too.
-pub fn cNames(arena: Allocator, text: []const u8, names: *std.ArrayList([]const u8)) !void {
-    const toks = try lexer.codeTokens(arena, text);
-    for (toks, 0..) |t, i| {
-        if (i + 2 >= toks.len or t.tag != .ident or toks[i + 1].tag != .colon_colon) continue;
-        if (!std.mem.eql(u8, text[t.start..t.end], "c")) continue;
-        try names.append(arena, text[toks[i + 2].start..toks[i + 2].end]);
-    }
 }
 
 /// Where a file of `files`, those of the package in `dir`, includes `target` by a name in

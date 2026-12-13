@@ -5,7 +5,9 @@
 #
 #   sh tools/release/check.sh ARCHIVE EXPECTED_VERSION [bare]
 #
-# EXPECTED_VERSION is the line `kova version` must print. `bare` first checks that no Zig and no C
+# EXPECTED_VERSION is the line `kova version` must print. Without `bare`, it runs on a machine with a C
+# compiler and the C library's headers, as most developers' are, which must take std from the archive
+# as a bare one does. `bare` first checks that no Zig and no C
 # compiler is there: on Linux, none on the PATH; on a Mac, where /usr/bin always has `cc`, `clang`
 # and `xcrun` (stubs that start Xcode's or the Command Line Tools' or ask to install them), no Zig on
 # the PATH and no developer directory (`xcode-select -p` finds none). check_bare_mac.py makes a Mac
@@ -78,11 +80,10 @@ step "$expected" "$kova" version
 packed hosted 'hello, world' "$kova" run hello
 packed written '' "$kova" build hello
 step 'hello, world' ./hello/kova-out/dev/hello
-if [ "$mode" = bare ]; then
-    packed hosted 'e3' "$kova" run crypto_no_cache/main.kova
-    packed written '' "$kova" build crypto_no_cache/main.kova
-    step 'e3' ./crypto_no_cache/kova-out/dev/main
-fi
+# std's own C, whose declarations the image and the packs hold too: the same with any headers installed.
+packed hosted 'e3' "$kova" run crypto_no_cache/main.kova
+packed written '' "$kova" build crypto_no_cache/main.kova
+step 'e3' ./crypto_no_cache/kova-out/dev/main
 step '4 tests: 4 passed, 0 failed' "$kova" test hello
 step '6 tests: 6 passed, 0 failed' "$kova" test lru/lru.test.kova
 step '' "$kova" build --release hello
@@ -105,13 +106,8 @@ mv "$work/aside"/std-*.pack "$runtime/"
 mv "$runtime/std-prefix.image" "$work/aside/"
 step 'hello, world' env KOVA_CACHE=0 "$kova" run hello
 installed_std
-# Produced here, the declarations take this machine's C headers, which match the packs' bundled ones
-# only on a bare machine.
-if [ "$mode" = bare ]; then
-    packed hosted 'hello, world' "$kova" run hello
-else
-    step 'hello, world' "$kova" run hello
-fi
+# Produced here, the declarations match the packs, whatever C headers the machine has.
+packed hosted 'hello, world' "$kova" run hello
 ls "$XDG_CACHE_HOME/kova/std-prefix" 2>/dev/null | grep -q '\.image$' || {
     echo "check: without the installed image, the build left no std declarations in the machine cache" >&2
     exit 1

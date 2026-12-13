@@ -1036,6 +1036,16 @@ pub fn codeTokens(arena: Allocator, text: []const u8) ![]const Token {
     return out.items;
 }
 
+/// Adds to `names` each name after `c::` in the source `text`, in a string's `${…}` too.
+pub fn cNames(arena: Allocator, text: []const u8, names: *std.ArrayList([]const u8)) !void {
+    const toks = try codeTokens(arena, text);
+    for (toks, 0..) |t, i| {
+        if (i + 2 >= toks.len or t.tag != .ident or toks[i + 1].tag != .colon_colon) continue;
+        if (!std.mem.eql(u8, text[t.start..t.end], "c")) continue;
+        try names.append(arena, text[toks[i + 2].start..toks[i + 2].end]);
+    }
+}
+
 fn appendCode(arena: Allocator, code: []const u8, base: u32, out: *std.ArrayList(Token)) !void {
     for ((try tokenize(arena, code)).tokens) |t| {
         try out.append(arena, .{ .tag = t.tag, .start = base + t.start, .end = base + t.end });

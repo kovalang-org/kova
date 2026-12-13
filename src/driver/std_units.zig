@@ -17,7 +17,7 @@ const c_wire = @import("../c_header_wire.zig");
 const Target = @import("../target.zig").Target;
 const io_failure = @import("../io_failure.zig");
 const run = @import("../main.zig").run;
-const cNames = @import("c_build.zig").cNames;
+const cNames = @import("../lexer.zig").cNames;
 const importsC = @import("c_build.zig").importsC;
 const Found = @import("diagnose.zig").Found;
 const diagnose = @import("diagnose.zig").diagnose;
@@ -169,8 +169,8 @@ pub const StdUnits = struct {
         const reader = try a.create(rows.Reader);
         reader.* = try rows.Reader.open(a, image.sections, std_files.len);
         // Only selected modules can contribute a C call. Keep all file
-        // ordinals, but do not probe a system include path for an unrelated
-        // header. Link edges contain no references to checker or C rows.
+        // ordinals, but do not load an unrelated module's C table.
+        // Link edges contain no references to checker or C rows.
         s.reading = reader;
         try s.demand(a, diags, own);
         s.reading = null;
@@ -222,7 +222,7 @@ pub const StdUnits = struct {
             if (p.table.list.target.eql(c.target)) return p;
         };
         const a = if (s.inputs) |inputs| inputs.arena else arena;
-        var reader: StdC = .{ .io = c.io, .env = c.env, .target = c.target, .bare = c.bare, .texts = c.texts };
+        var reader: StdC = .{ .io = c.io, .env = c.env, .target = c.target, .texts = c.texts };
         var found: diag.List = .{ .arena = a };
         const prefix = try produce(a, &reader, s.internals, &found) orelse {
             // Only what stops a check: a check of the library itself reports the rest.
@@ -395,9 +395,8 @@ pub const StdUnits = struct {
 /// The installed image: the host's closed library, by the writer the
 /// machine cache uses.
 pub fn writePrefixImage(a: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
-    const bare = args.len == 2 and std.mem.eql(u8, args[1], "--bare");
-    if (!bare and args.len != 1) return 2;
-    var c: StdC = .{ .io = io, .env = env, .target = @import("../host/target.zig").target, .bare = bare };
+    if (args.len != 1) return 2;
+    var c: StdC = .{ .io = io, .env = env, .target = @import("../host/target.zig").target };
     var all: StdUnits = .{ .c = &c };
     var diags: diag.List = .{ .arena = a };
     const prefix = try all.prepare(a, &diags) orelse return error.InvalidEmbeddedStd;
@@ -444,9 +443,6 @@ pub const StdC = struct {
     env: *const std.process.Environ.Map,
     /// What the check is for.
     target: Target,
-    /// Release packs target machines without the build host's SDK or system headers.
-    /// Consumers still validate the declarations their own header search finds.
-    bare: bool = false,
     /// `std`'s source, which `StdUnits` parses too.
     texts: *const StdTexts = &carried_texts,
     /// Each module's `c.h` as read, by its index in `std_modules`; never given to a check.
@@ -469,64 +465,67 @@ pub const StdC = struct {
         return &s.read_once[m].?;
     }
 
-    fn embedded(s: *const StdC, arena: Allocator, shown: []const u8, text: []const u8) !?[]const u8 {
-        // Callers can copy the array. Compare the slices (pointer and length), not
-        // the array's address or the contents a `--std` directory happens to hold.
-        if (!std.meta.eql(s.texts.*, carried_texts) or !c_header.validSourceEpoch(s.io, s.env)) return null;
-        return std_c_tables.lookup(arena, s.target, shown, text);
-    }
-
+    /// The table of `std`'s `c.h` shown as `shown`, at `path`: read for the target alone,
+    /// never with this machine's headers, `CPATH` or SDK (`std_c_tables.zig` says why that is
+    /// sound), so it is the same on every machine. Embedded for the text `kova` carries and the
+    /// targets it makes code for; else (`--std`, whose `c::` names may differ, or a check for
+    /// another target) read here the same way.
     fn table(s: *const StdC, arena: Allocator, m: usize, shown: []const u8, path: []const u8) !c_header.Table {
         const text = std_c.text(shown["std/".len..]);
-        if (try s.embedded(arena, shown, text)) |bytes| {
+        // Callers can copy the array. Compare the slices (pointer and length), not
+        // the array's address or the contents a `--std` directory happens to hold.
+        if (std.meta.eql(s.texts.*, carried_texts)) if (try std_c_tables.lookup(arena, s.target, shown, text)) |bytes| {
             return c_wire.readTable(arena, std.fs.path.dirname(path).?, bytes, s.target);
-        }
+        };
         var names: std.ArrayList([]const u8) = .empty;
         for (std_files, s.texts) |f, t| if (std.mem.eql(u8, f.module, std_modules[m])) try cNames(arena, t, &names);
-        if (s.bare) return c_header.readTraced(arena, s.io, null, s.target, path, text, names.items, null);
-        return c_header.readCached(arena, s.io, s.env, s.target, path, text, names.items);
+        return std_c_tables.read(arena, s.io, s.target, path, text, names.items);
     }
 };
 
-test "embedded C tables match Aro for every code target and rebase to the module's tree" {
+test "std's C tables are embedded for each code target, as read for the target alone, and rebase to the module's tree" {
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const text = std_c.text("math/c.h");
-    const shown = "std/math/c.h";
-    const root = "/cache/std/math";
-    var names: std.ArrayList([]const u8) = .empty;
-    for (std_files) |f| if (std.mem.eql(u8, f.module, "std::math")) try cNames(arena, f.text, &names);
-    var texts = carried_texts;
+    // This machine's headers and an invalid source epoch change nothing.
     var env: std.process.Environ.Map = .init(arena);
     try env.put("CPATH", "/not-installed");
     try env.put("C_INCLUDE_PATH", "/other");
-    try env.put("SOURCE_DATE_EPOCH", "0");
+    try env.put("SOURCE_DATE_EPOCH", "bad");
+    var texts = carried_texts;
     var reader: StdC = .{ .io = std.testing.io, .env = &env, .target = .x86_64_linux, .texts = &texts };
-    for (Target.all) |t| {
-        reader.target = t;
-        const bytes = try reader.embedded(arena, shown, text);
-        try std.testing.expectEqual(t.codegen(), bytes != null);
-        if (bytes) |b| {
-            const fresh = try c_header.read(arena, std.testing.io, &env, t, root ++ "/c.h", text, names.items);
+    for (std_c.modules) |dir| {
+        const shown = try std.fmt.allocPrint(arena, "std/{s}/c.h", .{dir});
+        const root = try std.fmt.allocPrint(arena, "/cache/std/{s}", .{dir});
+        const path = try std.fmt.allocPrint(arena, "{s}/c.h", .{root});
+        const text = std_c.text(shown["std/".len..]);
+        const m = StdUnits.stdModule(try std.mem.replaceOwned(u8, arena, shown[0 .. shown.len - "/c.h".len], "/", "::")).?;
+        var names: std.ArrayList([]const u8) = .empty;
+        for (std_files) |f| if (std.mem.eql(u8, f.module, std_modules[m])) try cNames(arena, f.text, &names);
+        for (Target.all) |t| {
+            reader.target = t;
+            const embedded = try std_c_tables.lookup(arena, t, shown, text);
+            try std.testing.expectEqual(t.codegen(), embedded != null);
+            const fresh = try std_c_tables.read(arena, std.testing.io, t, path, text, names.items);
             try std.testing.expectEqual(0, fresh.errors.len);
-            try std.testing.expectEqualSlices(u8, try c_wire.writeTable(arena, root, &fresh), b);
-            const loaded = try c_wire.readTable(arena, root, b, t);
-            const at = loaded.functions.get("kova_math_sin").?.at;
-            try std.testing.expectEqualStrings(root ++ "/c.h", at.file);
-            try std.testing.expectEqualStrings(shown, try c_header.shownFile(arena, root ++ "/c.h", shown, at.file));
-            try std.testing.expectEqual(fresh.functions.get("kova_math_sin").?.at.line, at.line);
+            const loaded = try reader.table(arena, m, shown, path);
+            const b = try c_wire.writeTable(arena, root, &fresh);
+            try std.testing.expectEqualSlices(u8, b, try c_wire.writeTable(arena, root, &loaded));
+            if (embedded) |e| try std.testing.expectEqualSlices(u8, b, e);
+            const at = loaded.functions.values()[0].at;
+            try std.testing.expectEqualStrings(path, at.file);
+            try std.testing.expectEqualStrings(shown, try c_header.shownFile(arena, path, shown, at.file));
+            try std.testing.expectEqual(fresh.functions.values()[0].at.line, at.line);
         }
     }
+    // Text other than the carried: read, the same way.
     reader.target = .x86_64_linux;
-    try std.testing.expect(try reader.embedded(arena, shown, "") == null);
+    try std.testing.expect(try std_c_tables.lookup(arena, reader.target, "std/math/c.h", "") == null);
     texts[0] = try arena.dupe(u8, texts[0]);
-    try std.testing.expect(try reader.embedded(arena, shown, text) == null);
-    texts = carried_texts;
-    try env.put("SOURCE_DATE_EPOCH", "bad");
-    const invalid = try c_header.read(arena, std.testing.io, &env, reader.target, root ++ "/c.h", text, names.items);
-    try std.testing.expect(invalid.errors.len != 0);
-    try std.testing.expect(try reader.embedded(arena, shown, text) == null);
+    const math = StdUnits.stdModule("std::math").?;
+    const again = try reader.table(arena, math, "std/math/c.h", "/cache/std/math/c.h");
+    try std.testing.expectEqual(0, again.errors.len);
+    try std.testing.expectEqualSlices(u8, (try std_c_tables.lookup(arena, reader.target, "std/math/c.h", std_c.text("math/c.h"))).?, try c_wire.writeTable(arena, "/cache/std/math", &again));
 }
 
 /// A test's `StdUnits` that reads `std`'s `c.h`, written to the cache `env` names.

@@ -371,13 +371,6 @@ pub fn read(arena: Allocator, io: Io, env: *const std.process.Environ.Map, targe
     return readTraced(arena, io, env, target, path, text, names, null);
 }
 
-/// Aro reports an invalid source epoch even if the header uses no date macros.
-pub fn validSourceEpoch(io: Io, env: *const std.process.Environ.Map) bool {
-    const settings: aro.Compilation.Environment = .{ .source_date_epoch = env.get("SOURCE_DATE_EPOCH") };
-    _ = settings.sourceEpoch(io) catch return false;
-    return true;
-}
-
 pub const readCached = @import("c_header_cache.zig").read;
 pub const InputTrace = aro.Compilation.InputTrace;
 
@@ -442,7 +435,7 @@ fn triple(target: Target, native: bool) []const u8 {
 }
 
 /// With no environment, read for the explicit target alone, without discovering the
-/// build machine's CPU, SDK or installed headers (the embedded std table generator).
+/// build machine's CPU, SDK or installed headers (`std`'s own, `std_c_tables.zig`).
 pub fn readTraced(arena: Allocator, io: Io, environment: ?*const std.process.Environ.Map, target: Target, path: []const u8, text: ?[]const u8, names: []const []const u8, trace: ?InputTrace) !Table {
     var state: std.heap.ArenaAllocator = .init(arena_backing.allocator);
     defer state.deinit();

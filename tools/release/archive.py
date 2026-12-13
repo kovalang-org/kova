@@ -7,8 +7,8 @@ new compiler to make its hosted and written std packs and std's declarations ima
 (default DIR: `dist`) unpacks to one directory, `kova-<platform>/`:
 
     kova                    the compiler
-    kova-runtime/           what it links and loads programs with, including std's packs and declarations image
-                            made with bundled C headers
+    kova-runtime/           what it links and loads programs with, including std's packs and declarations image,
+                            which every machine of the platform takes, whatever C headers it has
     LICENSE                 Kova's licence
     THIRD_PARTY_NOTICES.md  the parts from other projects, and which licence text covers each
     licenses/               those texts, verbatim

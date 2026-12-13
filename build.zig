@@ -81,7 +81,7 @@ pub fn build(b: *std.Build) !void {
     std_files.addOption([]const []const u8, "c_modules", c_modules.items);
     kova.root_module.addOptions("std_files", std_files);
     // A Debug build of Aro reads a header ten times slower. Optimise it in kova,
-    // but not in the host tool that reads just one small header per target.
+    // but not in the host tool that reads std's few small headers per target.
     addAro(b, kova.root_module, if (optimize == .debug) .safe else optimize);
     const tables = b.addExecutable(.{ .name = "kova-std-c-tables", .root_module = b.createModule(.{
         .root_source_file = b.path("src/std_c_tables.zig"),
@@ -89,8 +89,15 @@ pub fn build(b: *std.Build) !void {
         .strip = true,
     }) });
     addAro(b, tables.root_module, .debug);
-    tables.root_module.addAnonymousImport("std/math/c.h", .{ .root_source_file = b.path("lib/std/math/c.h") });
-    kova.root_module.addAnonymousImport("std_c_tables", .{ .root_source_file = b.addRunArtifact(tables).addOutputFileArg("std-c-tables.bin") });
+    // Each `c.h` of `std`, with the module's `.kova` files, whose `c::` names it evaluates.
+    const read_tables = b.addRunArtifact(tables);
+    const std_c_tables = read_tables.addOutputFileArg("std-c-tables.bin");
+    for (c_modules.items) |dir| {
+        read_tables.addArgs(&.{ "--module", b.fmt("std/{s}/c.h", .{dir}) });
+        read_tables.addFileArg(b.path(b.fmt("lib/std/{s}/c.h", .{dir})));
+        for (lists[0]) |n| if (std.mem.eql(u8, std.fs.path.dirname(n) orelse "", dir)) read_tables.addFileArg(b.path(b.fmt("lib/std/{s}", .{n})));
+    }
+    kova.root_module.addAnonymousImport("std_c_tables", .{ .root_source_file = std_c_tables });
     const doc_topics = try docTopicsModule(b);
     kova.root_module.addImport("doc_topics", doc_topics);
     // The generator's @embedFile inputs track text changes; the directory
@@ -134,15 +141,14 @@ pub fn build(b: *std.Build) !void {
     if (platform.os.tag == host.os.tag and platform.cpu.arch == host.cpu.arch and
         (precompiled.supported(platform) or (platform.os.tag == .macos and platform.cpu.arch == .aarch64)))
     {
-        const bare = !target.query.isNativeOs();
         for ([_][]const u8{ "hosted", "written" }) |form| {
             const pack = b.addRunArtifact(kova);
             pack.addArgs(&.{ "--internal-std-pack", form });
-            installStdFile(b, pack, b.fmt("std-{s}.pack", .{form}), bare);
+            installStdFile(b, pack, b.fmt("std-{s}.pack", .{form}));
         }
         const image = b.addRunArtifact(kova);
         image.addArg("--internal-std-prefix-image");
-        installStdFile(b, image, "std-prefix.image", bare);
+        installStdFile(b, image, "std-prefix.image");
     }
     installCommit(b, kova);
     try precompileSupport(b, target, c_modules.items, cache_options, compiler);
@@ -477,9 +483,8 @@ fn docTopicsModule(b: *std.Build) !*std.Build.Module {
     return b.createModule(.{ .root_source_file = root_file });
 }
 
-fn installStdFile(b: *std.Build, run: *std.Build.Step.Run, name: []const u8, bare: bool) void {
+fn installStdFile(b: *std.Build, run: *std.Build.Step.Run, name: []const u8) void {
     const output = run.addOutputFileArg(name);
-    if (bare) run.addArg("--bare");
     b.getInstallStep().dependOn(&b.addInstallBinFile(output, b.fmt("kova-runtime/{s}", .{name})).step);
 }
 
