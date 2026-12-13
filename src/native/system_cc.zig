@@ -75,9 +75,9 @@ pub fn sideModule(a: Allocator, module: C.Module) Allocator.Error!C.Module {
 }
 
 /// The object of the image's code in `target`'s format: ELF, or Mach-O on macOS.
-pub fn writeObject(a: Allocator, prepared: Prepared, target: @import("../target.zig").Target, ns: *const Namespace, sanitizer: @import("../cflags.zig").Sanitizer, w: *std.Io.Writer) elf.Error!void {
+pub fn writeObject(a: Allocator, prepared: Prepared, target: @import("../target.zig").Target, ns: *const Namespace, _: @import("../cflags.zig").Sanitizer, w: *std.Io.Writer) elf.Error!void {
     switch (target.objectFormat()) {
-        .elf => try elf.write(a, prepared.fragments, .{ .arch = target.arch, .context = ns, .external = external, .name_local_code = sanitizer == .thread }, w),
+        .elf => try elf.write(a, prepared.fragments, .{ .arch = target.arch, .context = ns, .external = external }, w),
         .macho => {
             if (target.arch != .arm64) return error.Unsupported;
             try @import("macho_relocatable.zig").write(a, prepared.fragments, .{ .context = ns, .external = external, .prefix = target.symbolPrefix() }, w);

@@ -23,7 +23,6 @@ pub const Names = struct {
     arch: Arch = .x86_64,
     context: *const anyopaque,
     external: *const fn (*const anyopaque, Allocator, image.Name) image.Error!?[:0]const u8,
-    name_local_code: bool = false,
 };
 
 const Section = struct {
@@ -127,7 +126,7 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
             }
             const code = header.sh_flags & elf.SHF_EXECINSTR != 0;
             const spelling: ?[]const u8 = if (label) |l| l else local: {
-                if (!names.name_local_code or !code) break :local null;
+                if (!code) break :local null;
                 const n = qualified orelse break :local null;
                 display.clearRetainingCapacity();
                 @import("elf_names.zig").write(&display.writer, n) catch return error.OutOfMemory;
