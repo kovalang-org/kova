@@ -15,7 +15,7 @@ pub const Form = enum {
 
     fn stamp(form: Form) store.Key {
         // The build identity covers the compiler, embedded std and demand list.
-        var key = store.KeyBuilder.init(@import("cache_options").compiler, "std code pack", "1");
+        var key = store.KeyBuilder.init(@import("cache_options").compiler, "std code pack", "2");
         // A plain install over an opted-in one must ignore the leftover files.
         key.add(&.{@intFromBool(@import("cache_options").std_pack)});
         key.add(host.target.name());
@@ -63,12 +63,7 @@ pub const Record = struct {
     name: []const u8,
     flags: Flags,
     modes: []const u8,
-    body: []const u8,
-
-    pub fn fragment(record: Record, a: A) !image.Fragment {
-        var reader: wire.Reader = .{ .rest = record.body };
-        return reader.fragment(a);
-    }
+    body: u32,
 };
 
 pub const Pack = struct {
@@ -91,7 +86,9 @@ pub const Pack = struct {
             if (std.mem.eql(u8, r.bytes() catch return null, scope) and std.mem.eql(u8, r.bytes() catch return null, spelling)) {
                 const flags: Flags = @bitCast(r.int(u32) catch return null);
                 const modes = r.bytes() catch return null;
-                return .{ .name = spelling, .flags = flags, .modes = modes, .body = r.rest };
+                const body = r.int(u32) catch return null;
+                if (body >= pack.bytes.len) return null;
+                return .{ .name = spelling, .flags = flags, .modes = modes, .body = body };
             }
             i = if (i + 1 == pack.slots) 0 else i + 1;
         }
@@ -162,12 +159,12 @@ pub const Installed = struct {
 /// fragment can duplicate a definition here: a hit replaces emission.
 pub const Link = struct {
     pack: Pack,
-    queue: std.ArrayList(Record) = .empty,
+    queue: std.ArrayList(u32) = .empty,
     seen: image.NameMap(void) = .empty,
 
     pub fn request(l: *Link, a: A, name: image.Name) !bool {
         const r = l.pack.lookup(name.scope, name.spelling) orelse return false;
-        if (!(try l.seen.getOrPut(a, name)).found_existing) try l.queue.append(a, r);
+        if (!(try l.seen.getOrPut(a, name)).found_existing) try l.queue.append(a, r.body);
         return true;
     }
 
@@ -175,7 +172,8 @@ pub const Link = struct {
         for (constants) |f| try l.seen.put(a, f.symbols[0].linkage.global.name, {});
         var i: usize = 0;
         while (i < l.queue.items.len) : (i += 1) {
-            var f = try l.queue.items[i].fragment(a);
+            var reader: wire.Reader = .{ .rest = l.pack.bytes[l.queue.items[i]..] };
+            var f = try reader.fragment(a);
             f.from_pack = true;
             try out.append(a, f);
             for (f.fixups) |fix| switch (f.symbols[fix.symbol].linkage) {
@@ -188,7 +186,7 @@ pub const Link = struct {
     }
 };
 
-const Entry = struct { flags: Flags = .{}, modes: []const u8 = &.{} };
+const Entry = struct { flags: Flags = .{}, modes: []const u8 = &.{}, body_patch: usize = undefined };
 
 pub fn encode(a: A, p: *const Plan, fragments: []const image.Fragment) ![]const u8 {
     var index: image.NameMap(usize) = .empty;
@@ -247,7 +245,9 @@ pub fn encode(a: A, p: *const Plan, fragments: []const image.Fragment) ![]const 
     for (p.module.c_headers) |h| headers[std_c.moduleOf(h.shown).?] = try fp.headerFingerprint(h.table);
     try w.writeAll(std.mem.asBytes(&headers));
     try w.splatByteAll(0, slots * 4);
-    for (fragments, entries) |f, e| {
+    // The checker probes declarations, not just the definitions the linker
+    // will pull. Keep even colliding names out of the fragment pages.
+    for (fragments, entries) |f, *e| {
         const n = f.symbols[0].linkage.global.name;
         var slot = hash(n.scope, n.spelling) % slots;
         while (word(out.written(), header + slot * 4) != 0) slot = (slot + 1) % slots;
@@ -256,6 +256,11 @@ pub fn encode(a: A, p: *const Plan, fragments: []const image.Fragment) ![]const 
         try wire.putBytes(w, n.spelling);
         try w.writeInt(u32, @bitCast(e.flags), .little);
         try wire.putBytes(w, e.modes);
+        e.body_patch = w.end;
+        try w.writeInt(u32, 0, .little);
+    }
+    for (fragments, entries) |f, e| {
+        put(w.buffered(), e.body_patch, w.end);
         try wire.writeFragment(w, f);
     }
     put(w.buffered(), 32, w.end);
