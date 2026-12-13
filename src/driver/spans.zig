@@ -23,7 +23,6 @@ pub const Cache = struct {
     db: *store.Store,
     files: std.AutoHashMapUnmanaged(*const diag.Source, File) = .empty,
     buffer: []u8,
-    scratch: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator),
     stat_hits: usize = 0,
     content_hits: usize = 0,
 
@@ -31,10 +30,6 @@ pub const Cache = struct {
         const state = @import("../result_hashes.zig").active orelse return null;
         const db = state.store_handle orelse return null;
         return .{ .db = db, .buffer = try a.alloc(u8, store.max_value) };
-    }
-
-    pub fn deinit(c: *Cache) void {
-        c.scratch.deinit();
     }
 
     fn stampKey(io: Io, dir: Io.Dir, path: []const u8) ?Key {
@@ -97,16 +92,17 @@ pub const Cache = struct {
 
     /// Only whole parses with no diagnostics, parser repairs or declared habits.
     /// Verification deliberately took the full lexer and parser path above.
-    pub fn record(c: *Cache, src: *const diag.Source, tree: ast.File) !void {
+    pub fn record(c: *Cache, arena: A, src: *const diag.Source, tree: *ast.File) !void {
         const file = c.files.getPtr(src) orelse return;
-        if (file.entry != null or std.mem.sliceAsBytes(tree.identifiers).len > store.max_value or !index.plain(tree)) return;
-        defer _ = c.scratch.reset(.retain_capacity);
-        const tmp = c.scratch.allocator();
-        const entry = try index.indexFile(tmp, tree, null);
+        if (file.entry != null or std.mem.sliceAsBytes(tree.identifiers).len > store.max_value or !index.plain(tree.*)) return;
+        const entry = try index.indexFile(arena, tree.*, null);
+        // Reach can use this same walk even if the entry doesn't fit the store.
+        tree.name_uses = entry.uses;
         if (entry.skips.len == 0) return;
         // A failed staging allocation drops writes, not verification.
         const slot = c.db.reserve();
-        const space = slot orelse if (c.db.verify) try tmp.alloc(u8, store.max_value) else return;
+        const space = slot orelse if (c.db.verify) try arena.alloc(u8, store.max_value) else return;
+        defer if (slot == null) arena.free(space);
         const bytes = index.encodeOne(space, entry) orelse return;
         if (c.db.verify and try c.get(file.key, c.buffer, bytes) != null) return;
         if (slot == null) return;

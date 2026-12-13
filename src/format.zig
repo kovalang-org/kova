@@ -2255,12 +2255,14 @@ fn isPosition(comptime T: type, comptime name: []const u8) bool {
 /// and `null == x` (`sameExpr`), and a literal's conversion (`sameLocal`). Trailing commas
 /// are not in the tree.
 fn sameFile(a: ast.File, b: ast.File) bool {
-    // Where a module is named, which the reach of `std` reads (`ast.File.qualified`): the
-    // text's, not its meaning, which the rest of the tree holds.
+    // Ignore the indexes for std reach: the rest of the tree holds their meaning,
+    // and only the original file may have been indexed for publication.
     var x = a;
     var y = b;
     x.qualified = &.{};
     y.qualified = &.{};
+    x.name_uses = null;
+    y.name_uses = null;
     return sameNode(ast.File, x, y);
 }
 
@@ -2496,7 +2498,9 @@ test "the guard treats a trailing comma as layout, and sees the new syntax" {
         }
     }.f;
     const base = "fn f(a: u32, b: u32) u32 {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n";
-    try std.testing.expect(sameFile(try parse(a, base), try parse(a, "fn f(a: u32, b: u32,) u32 {\n    var x: u32 = g(a, b,)\n    x += 1\n    return (x)\n}\n")));
+    var original = try parse(a, base);
+    original.name_uses = (try @import("std_index.zig").indexFile(a, original, null)).uses;
+    try std.testing.expect(sameFile(original, try parse(a, "fn f(a: u32, b: u32,) u32 {\n    var x: u32 = g(a, b,)\n    x += 1\n    return (x)\n}\n")));
     const others = [_][]const u8{
         "fn f(a: u32, b: u32) u32 {\n    let x: u32 = g(a, b)\n    x += 1\n    return x\n}\n",
         "fn f(a: u32, b: u32) u32 {\n    var x: u32 = g(a, b)\n    x -= 1\n    return x\n}\n",
@@ -2510,7 +2514,7 @@ test "the guard treats a trailing comma as layout, and sees the new syntax" {
         "fn f(a: u32, b: u32) u32 {\n    var x: u32 = g(b, a)\n    x += 1\n    return x\n}\n",
         "test \"f\" {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n",
     };
-    for (others) |o| try std.testing.expect(!sameFile(try parse(a, base), try parse(a, o)));
+    for (others) |o| try std.testing.expect(!sameFile(original, try parse(a, o)));
     // C's `p->x`, kept for the checker's error: where `->` stands moves, and `.` is no `->`.
     const arrow = try parse(a, "fn f(p: P) u32 {\n    return p->x\n}\n");
     try std.testing.expect(sameFile(arrow, try parse(a, "fn f(p: P) u32 {\n    return (p)->x\n}\n")));

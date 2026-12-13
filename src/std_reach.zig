@@ -283,7 +283,7 @@ fn written(u: Unit, parts: ?Parts, part: Part, module: []const u8) bool {
     // Most files don't mention this name at all; don't walk their trees.
     if (!mentions(u.src.text, part.name)) return false;
     var uses: Uses = .{ .unit = u, .part = part, .module = module };
-    // A file of `std`'s read without its bodies lists what they write (`std_index.zig`).
+    // Indexed files already list these uses, even when read without bodies.
     if (u.file.name_uses) |listed| {
         for (listed) |x| {
             if (parts) |p| if (p.partAt(u.file, start(u.file.decls[x.decl]))) |k| if (!p.parts[k].live) continue;

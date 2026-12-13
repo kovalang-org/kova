@@ -72,7 +72,7 @@ pub fn make(arena: Allocator, texts: *const std_units.StdTexts) ![std_units.std_
 pub fn indexFile(arena: Allocator, tree: ast.File, waiting: ?*const std.StringHashMapUnmanaged(void)) !Entry {
     var skips: std.ArrayList([2]u32) = .empty;
     var collect: Collect = .{ .arena = arena, .waiting = waiting };
-    // A package records even bare names. Size the scratch list from the
+    // A package records even bare names. Size the reach list from the
     // parser's identifiers rather than copying it as it grows.
     if (waiting == null) try collect.out.ensureTotalCapacityPrecise(arena, tree.identifiers.len);
     decls: for (tree.decls, 0..) |d, k| {
@@ -153,10 +153,15 @@ fn write(w: *std.Io.Writer, entries: []const ?Entry) !void {
         try putSpans(w, e.identifiers);
         try w.writeInt(u32, @intCast(e.uses.len), .little);
         for (e.uses) |u| {
-            try w.writeInt(u32, u.decl, .little);
-            try w.writeByte(@backingInt(u.kind));
-            try putText(w, u.name);
-            try putText(w, u.prefix);
+            // Reserve once for the declaration, kind and both counted strings.
+            const row = try w.writableSlice(13 + u.name.len + u.prefix.len);
+            std.mem.writeInt(u32, row[0..4], u.decl, .little);
+            row[4] = @backingInt(u.kind);
+            std.mem.writeInt(u32, row[5..9], @intCast(u.name.len), .little);
+            @memcpy(row[9..][0..u.name.len], u.name);
+            const prefix = row[9 + u.name.len ..];
+            std.mem.writeInt(u32, prefix[0..4], @intCast(u.prefix.len), .little);
+            if (u.prefix.len != 0) @memcpy(prefix[4..], u.prefix);
         }
     }
 }
@@ -262,7 +267,9 @@ test "package spans preserve tests, identifiers inside interpolation and the who
     const made = try indexFile(a, whole, null);
     try std.testing.expectEqual(2, made.skips.len);
     try std.testing.expect(made.uses.len > 0);
-    try std.testing.expect(made.identifiers.len > 0);
+    const names = [_][]const u8{ "std", "testing", "show", "n", "u32", "String", "value", "n", "testing", "expect", "show" };
+    try std.testing.expectEqual(names.len, made.identifiers.len);
+    for (names, made.identifiers) |name, span| try std.testing.expectEqualStrings(name, src.text[span[0]..span[1]]);
     const bytes = try encode(a, &.{made});
     const space = try a.alloc(u8, bytes.len);
     try std.testing.expect(encodeOne(space[0 .. space.len - 1], made) == null);

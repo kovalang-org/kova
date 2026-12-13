@@ -112,46 +112,6 @@ pub fn pendingBody(arena: Allocator, src: *const diag.Source, pending: *ast.Fn.P
     return pending.read.?;
 }
 
-/// Whether a name of `tokens`, of `text`, is a vector or a mask type, as `f32x8`
-/// (`ast.File.names_lanes`).
-fn namesLanes(text: []const u8, tokens: []const Token) bool {
-    for (tokens) |t| {
-        if (t.tag != .ident or t.end - t.start < 5 or t.end - t.start > 9) continue;
-        const name = text[t.start..t.end];
-        if (std.mem.indexOfScalar(u8, name, 'x') == null) continue;
-        if (Type.fromName(name)) |ty| if (ty.isLanes()) return true;
-    }
-    return false;
-}
-
-/// Records the names before `::` (`ast.File.qualified`) in a file or an interpolation's
-/// tokens. Inside brackets the parser skips newlines, so conservatively skip them here too.
-fn qualifiedNames(arena: Allocator, text: []const u8, tokens: []const Token, out: *std.ArrayList(ast.Qualified)) !void {
-    var prev: Tag = .eof;
-    for (tokens, 0..) |t, i| {
-        if (t.tag == .newline) continue;
-        const after_colons = prev == .colon_colon;
-        prev = t.tag;
-        if (t.tag != .ident or after_colons) continue;
-        var j = i + 1;
-        while (tokens[j].tag == .newline) j += 1;
-        if (tokens[j].tag != .colon_colon) continue;
-        const head = text[t.start..t.end];
-        if (!std.mem.eql(u8, head, "std")) {
-            try out.append(arena, .{ .at = t.start, .module = head });
-            continue;
-        }
-        j += 1;
-        while (tokens[j].tag == .newline) j += 1;
-        const second = tokens[j];
-        if (second.tag != .ident) continue;
-        j += 1;
-        while (tokens[j].tag == .newline) j += 1;
-        if (tokens[j].tag == .colon_colon)
-            try out.append(arena, .{ .at = t.start, .module = try std.mem.concat(arena, u8, &.{ "std::", text[second.start..second.end] }) });
-    }
-}
-
 /// The explicit imports that may bring more source files into a partial build.
 /// The full parse reports errors once the input modules are known.
 pub fn explicitImports(arena: Allocator, src: *const diag.Source, tokens: []const Token) ![]const ast.Import {
@@ -619,15 +579,41 @@ pub const Parser = struct {
         }
     }
 
-    /// Records what `ast.File` takes from the tokens, not the tree, of `tokens`: the names
-    /// before `::` and whether a vector or a mask type is named. Called on the file's tokens
-    /// and on those of each `${…}`, lexed apart (`strings.zig`), so a name there counts.
+    /// Scan the file and each separately lexed interpolation once. Body keys
+    /// need every identifier, not just the names that can reach a module.
     pub fn scanNames(p: *Parser, tokens: []const Token) !void {
-        if (collect_identifiers and p.skips.len == 0) for (tokens) |t| {
-            if (t.tag == .ident) try p.found.identifiers.append(p.arena, .{ t.start, t.end });
-        };
-        try qualifiedNames(p.arena, p.src.text, tokens, &p.found.qualified);
-        if (!p.found.names_lanes) p.found.names_lanes = namesLanes(p.src.text, tokens);
+        if (p.skips.len != 0) return; // parseSkipping restores all three from the index.
+        const ids = collect_identifiers;
+        var prev: Tag = .eof;
+        for (tokens, 0..) |t, i| {
+            if (t.tag == .newline) continue;
+            const after_colons = prev == .colon_colon;
+            prev = t.tag;
+            if (t.tag != .ident) continue;
+            if (ids) try p.found.identifiers.append(p.arena, .{ t.start, t.end });
+            const head = p.text(t);
+            if (!p.found.names_lanes and head.len >= 5 and head.len <= 9 and std.mem.indexOfScalar(u8, head, 'x') != null) {
+                if (Type.fromName(head)) |ty| p.found.names_lanes = ty.isLanes();
+            }
+            // Only the head of a path names a module. Inside brackets the
+            // parser skips newlines, so conservatively skip them here too.
+            if (after_colons) continue;
+            var j = i + 1;
+            while (tokens[j].tag == .newline) j += 1;
+            if (tokens[j].tag != .colon_colon) continue;
+            if (!std.mem.eql(u8, head, "std")) {
+                try p.found.qualified.append(p.arena, .{ .at = t.start, .module = head });
+                continue;
+            }
+            j += 1;
+            while (tokens[j].tag == .newline) j += 1;
+            const second = tokens[j];
+            if (second.tag != .ident) continue;
+            j += 1;
+            while (tokens[j].tag == .newline) j += 1;
+            if (tokens[j].tag == .colon_colon)
+                try p.found.qualified.append(p.arena, .{ .at = t.start, .module = try std.mem.concat(p.arena, u8, &.{ "std::", p.text(second) }) });
+        }
     }
 
     /// Takes the reserved words a top-level function or constant is named, which

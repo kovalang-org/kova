@@ -1020,6 +1020,63 @@ fn headerHash(g: *Graph, ct: *const c_header.Table) !Fp {
 
 const Resolution = struct { digest: Fp, first: usize, end: usize, last: ?u32 = null };
 
+/// Most identifiers repeat. Keep a dense, stable index into the file's
+/// resolutions so a repeat needn't hash the spelling again. A collision
+/// costs a normal lookup; only an exact byte match can reuse a resolution.
+const Spellings = struct {
+    entries: std.StringArrayHashMapUnmanaged(Resolution) = .empty,
+    recent: [256]u32 = @splat(0),
+
+    const Slot = struct { value_ptr: *Resolution, found_existing: bool };
+
+    fn getOrPut(s: *Spellings, arena: Allocator, word: []const u8) !Slot {
+        const bucket: u8 = @truncate(word.len *% 31 +% word[0] +% word[word.len - 1]);
+        const i = s.recent[bucket];
+        if (i < s.entries.count() and std.mem.eql(u8, s.entries.keys()[i], word)) {
+            return .{ .value_ptr = &s.entries.values()[i], .found_existing = true };
+        }
+        const slot = try s.entries.getOrPut(arena, word);
+        s.recent[bucket] = @intCast(slot.index);
+        return .{ .value_ptr = slot.value_ptr, .found_existing = slot.found_existing };
+    }
+};
+
+test "a body key includes both colliding spellings, not a third unused one" {
+    const parser = @import("../parser.zig");
+    const hashes = @import("../result_hashes.zig");
+    const previous = parser.collect_identifiers;
+    parser.collect_identifiers = true;
+    defer parser.collect_identifiers = previous;
+
+    // Same length and endpoints: CAT and COT evict each other's hint.
+    const source =
+        \\pub const CAT: u32 = {d}
+        \\pub const COT: u32 = {d}
+        \\pub const CUT: u32 = {d}
+        \\pub fn sum() u32 {{ return CAT + COT + CAT }}
+        \\
+    ;
+    var keys: [4]store.Key = undefined;
+    for (&keys, [_][3]u8{ .{ 1, 2, 3 }, .{ 4, 2, 3 }, .{ 1, 4, 3 }, .{ 1, 2, 4 } }) |*key, values| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var state: hashes.State = .{ .a = a };
+        const prior = hashes.active;
+        hashes.active = &state;
+        defer hashes.active = prior;
+        const src = try diag.Source.init(a, "sum.kova", try std.fmt.allocPrint(a, source, .{ values[0], values[1], values[2] }));
+        var diags: diag.List = .{ .arena = a };
+        const unit: Unit = .{ .src = &src, .file = try parser.parse(a, &src, &diags) };
+        _ = try @import("../checker.zig").check(a, &.{unit}, &.{}, &diags, .{ .purpose = .fast }, "");
+        try std.testing.expectEqual(0, diags.items.items.len);
+        key.* = state.keys.?.bodies.items[0].key;
+    }
+    try std.testing.expect(!std.mem.eql(u8, &keys[0], &keys[1]));
+    try std.testing.expect(!std.mem.eql(u8, &keys[0], &keys[2]));
+    try std.testing.expectEqual(keys[0], keys[3]);
+}
+
 pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key, summaries_only: bool) !Keys {
     const g = try fingerprints(arena, table, std_key == null);
     const index = try buildIndex(arena, g, files);
@@ -1042,7 +1099,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     var keys: Keys = .{ .graph = g, .base = common.finish(), .tests = try arena.alloc(Body, table.test_io.len) };
     try keys.bodies.resize(arena, g.n_sigs);
     var visible = try std.DynamicBitSetUnmanaged.initEmpty(arena, if (files.len == 0) 0 else files[0].modules.paths.len);
-    var scope: std.StringHashMapUnmanaged(Resolution) = .empty;
+    var scope: Spellings = .{};
     var vertices: std.ArrayList(u32) = .empty;
     var fps: std.ArrayList(Fp) = .empty;
     var direct: std.ArrayList(u32) = .empty;
@@ -1127,7 +1184,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
         prefix.add(std.mem.sliceAsBytes(fps.items));
         var file_hash: Hash = .init(.{});
         file_hash.update(&prefix.finish());
-        scope.clearRetainingCapacity();
+        scope.entries.clearRetainingCapacity();
         vertices.clearRetainingCapacity();
         for (unit.file.decls) |decl| {
             var start: u32 = undefined;

@@ -331,8 +331,8 @@ fn reachedBy(arena: Allocator, text: []const u8) ![]const []const u8 {
     return out.items;
 }
 
-// A build reads `std`'s files without their bodies (`std_index.zig`), and reaches what it
-// reaches with them read whole: each module imported alone, and the ways of naming serde.
+// Compare package and std indexes against walking both trees. Even a body
+// kept for C literal checks must contribute its uses to the package index.
 test "what a build reaches of std is the same with its bodies unread" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -341,6 +341,7 @@ test "what a build reaches of std is the same with its bodies unread" {
     for (std_modules) |m| try texts.append(arena, try std.fmt.allocPrint(arena, "import {s}\n", .{m}));
     try texts.appendSlice(arena, &.{
         "pub fn reader() { String.read_key }\n",
+        "import c\n\npub fn reader() { c::use(String.read_key) }\n",
         "pub fn check() bool { return String.read_key(\"a\").error == null }\n",
         "import std\n\npub struct P implements std::serde::Serialize {}\n",
         "import std::testing\n\ntest \"t\" {\n    testing::expect_wire(\"a\", \"\\\"a\\\"\")\n}\n",
@@ -355,7 +356,9 @@ test "what a build reaches of std is the same with its bodies unread" {
         const own = [_]checker.Unit{.{ .src = src, .file = try parser.parseStd(arena, src, &diags) }};
         var lazy: StdUnits = .{};
         var whole: StdUnits = .{ .lazy = false };
-        const a = try lazy.reached(arena, &diags, &own);
+        var indexed = own;
+        indexed[0].file.name_uses = (try std_index.indexFile(arena, own[0].file, null)).uses;
+        const a = try lazy.reached(arena, &diags, &indexed);
         const b = try whole.reached(arena, &diags, &own);
         try std.testing.expectEqual(0, diags.items.items.len);
         try std.testing.expectEqualSlices(bool, &whole.reach, &lazy.reach);
