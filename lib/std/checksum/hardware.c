@@ -60,26 +60,31 @@
 // What shifting a register over a fixed number of zero bytes gives, by each of its four bytes.
 typedef uint32_t shift_table[4][256];
 
-// The product of a 32-by-32 matrix over GF(2), a column a word, and the vector `v`.
-static uint32_t gf2_times(const uint32_t mat[32], uint32_t v) {
-    uint32_t sum = 0;
-    for (int i = 0; v != 0; i++, v >>= 1)
-        if (v & 1) sum ^= mat[i];
-    return sum;
+// A register is a polynomial modulo the reflected polynomial `poly`: bit 31 holds the coefficient
+// of x^0, bit 0 that of x^31. Shifting it over one zero bit multiplies it by x.
+static uint32_t times_x(uint32_t a, uint32_t poly) {
+    return a & 1 ? (a >> 1) ^ poly : a >> 1;
+}
+
+static uint32_t times(uint32_t a, uint32_t b, uint32_t poly) {
+    uint32_t product = 0;
+    for (; a != 0; a <<= 1, b = times_x(b, poly))
+        if (a >> 31) product ^= b;
+    return product;
 }
 
 // `t` for shifting a register of the reflected polynomial `poly` over `n` zero bytes, `n` a
-// power of two: the operator of one zero bit, squared until it is that of `8 * n` bits.
+// power of two: multiplying it by x^(8n), which is x squared until it is that (as zlib's
+// crc32_combine). Bit `i` of the register holds x^(31 - i), so its entry is x^(8n) times that:
+// the entry of the bit above it, times x. The shift is linear: a byte's entry is the XOR of its
+// bits' entries, a few hundred XORs where a matrix product a byte cost a hundred times as much.
 static void make_shift(shift_table t, uint32_t poly, size_t n) {
-    uint32_t op[32], squared[32];
-    op[0] = poly;
-    for (int i = 1; i < 32; i++) op[i] = (uint32_t)1 << (i - 1);
-    for (size_t bits = 1; bits < 8 * n; bits *= 2) {
-        for (int i = 0; i < 32; i++) squared[i] = gf2_times(op, op[i]);
-        memcpy(op, squared, sizeof op);
-    }
-    for (uint32_t b = 0; b < 256; b++)
-        for (int k = 0; k < 4; k++) t[k][b] = gf2_times(op, b << (8 * k));
+    uint32_t power = (uint32_t)1 << 30; // x
+    for (size_t bits = 1; bits < 8 * n; bits *= 2) power = times(power, power, poly);
+    for (int i = 31; i >= 0; i--, power = times_x(power, poly)) t[i / 8][1u << (i % 8)] = power;
+    for (int k = 0; k < 4; k++)
+        for (unsigned high = 2; high < 256; high *= 2)
+            for (unsigned low = 1; low < high; low++) t[k][high | low] = t[k][high] ^ t[k][low];
 }
 
 static uint32_t shift(const shift_table t, uint32_t crc) {
