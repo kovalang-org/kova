@@ -600,6 +600,85 @@ fn (a: Item).format(out: mut String) {
     return 9
 }
 """
+    # Rematerialization must visit score before index and request the
+    # generated clone and equality helpers in order among the calls.
+    recipes = """import std
+
+struct Label implements std::Equality {
+    text: String,
+}
+
+fn index() usize {
+    return 1
+}
+
+fn label(text: String) Label {
+    return Label{ text: text.clone() }
+}
+
+fn main() u8 {
+    var scores: [2]u8 = [0, 0]
+    scores[index()] = score()
+    let a: Label = label("a")
+    let b: ?Label = a.clone()
+    if b == a && label("b") != a {
+        return scores[1]
+    }
+    return 0
+}
+"""
+    score = "fn score() u8 {\n    return 9\n}\n"
+    # A derived recipe must follow a new operator on a nested field. Both
+    # assignment calls have the same signature, so swapping them type-checks.
+    nested = """import std
+
+struct Parcel implements std::Equality {
+    ticket: Ticket,
+}
+
+fn index() usize {
+    return 1
+}
+
+fn score() usize {
+    return 7
+}
+
+fn main() u8 {
+    var scores: [2]usize = [0, 0]
+    scores[index()] = score()
+    let a: Parcel = Parcel{ ticket: Ticket{ text: "a", n: 3 } }
+    let b: Parcel = a.clone()
+    if b.ticket.n != 4 {
+        panic("wrong clone")
+    }
+    if b == a {
+        return u8.wrap(scores[1])
+    }
+    return 9
+}
+"""
+    ticket = """import std
+
+struct Ticket implements std::Cleanup, std::Clone, std::Equality {
+    text: String,
+    n: usize,
+}
+
+fn (_: mut Ticket)->cleanup() {}
+
+fn (t: Ticket).clone() Ticket {
+    return Ticket{ text: t.text.clone(), n: t.n + 1 }
+}
+"""
+    operator = """
+fn (a: Ticket) == (b: Ticket) bool {
+    if a.n != 4 {
+        panic("wrong left operand")
+    }
+    return a.text == b.text
+}
+"""
     display = """fn main() u8 {
     match "${sample(3)}" {
         "item 3" => return 7
@@ -636,6 +715,8 @@ fn main() u8 {
     return {
         'derived-equality': pair(compare, scalar, derived),
         'declared-equality': pair(compare, exact, declared),
+        'recipe-order': pair(recipes, score, score.replace('9', '7')),
+        'recipe-hooks': pair(nested, ticket, ticket + operator),
         'custom-display': pair(display, scalar, custom),
         'library-instance': pair(library, scalar, scalar.replace('u8', 'u32').replace('return n', 'return n - 1')),
     }

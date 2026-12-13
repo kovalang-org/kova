@@ -29,7 +29,9 @@ pub const Cache = struct {
     a: Allocator,
     store: *store.Store,
     keys: *fp.Keys,
-    vertices: std.AutoHashMapUnmanaged(fp.Fp, ?u32) = .empty,
+    vertices: std.HashMapUnmanaged(fp.Fp, ?u32, VertexContext, 80) = .empty,
+    ambiguous: []bool,
+
     hits: std.AutoHashMapUnmanaged(Root, []const Event) = .empty,
     buffer: []u8,
     emit: bool = false,
@@ -41,17 +43,34 @@ pub const Cache = struct {
     pending: std.ArrayList(Entry) = .empty,
     values: std.ArrayList(u8) = .empty,
 
-    const Entry = struct { root: Root, src: *const diag.Source, first: u32, last: u32, len: u32 };
+    // A fingerprint is already a digest. Use one half for bucket selection
+    // and both halves for identity.
+    const VertexContext = struct {
+        pub fn hash(_: @This(), key: fp.Fp) u64 {
+            return @bitCast(key[0..8].*);
+        }
+        pub fn eql(_: @This(), x: fp.Fp, y: fp.Fp) bool {
+            return std.mem.eql(u8, &x, &y);
+        }
+    };
+
+    const Entry = struct { root: Root, src: *const diag.Source, start: u32, end: u32, len: u32 };
 
     pub fn init(cache: *Cache, a: Allocator, db: *store.Store, keys: *fp.Keys, emit: bool) !void {
-        cache.* = .{ .a = a, .store = db, .keys = keys, .emit = emit, .buffer = undefined };
+        cache.* = .{ .a = a, .store = db, .keys = keys, .emit = emit, .buffer = undefined, .ambiguous = undefined };
         errdefer cache.temporary.deinit();
         const tmp = cache.temporary.allocator();
         cache.buffer = try tmp.alloc(u8, store.max_value);
+        cache.ambiguous = try tmp.alloc(bool, keys.graph.fp.len);
+        @memset(cache.ambiguous, false);
         try cache.vertices.ensureTotalCapacity(tmp, @intCast(keys.graph.fp.len));
         for (keys.graph.fp, 0..) |digest, i| {
             const slot = cache.vertices.getOrPutAssumeCapacity(digest);
-            slot.value_ptr.* = if (slot.found_existing) null else @intCast(i);
+            if (slot.found_existing) {
+                if (slot.value_ptr.*) |other| cache.ambiguous[other] = true;
+                cache.ambiguous[i] = true;
+                slot.value_ptr.* = null;
+            } else slot.value_ptr.* = @intCast(i);
         }
     }
 
@@ -62,8 +81,10 @@ pub const Cache = struct {
     fn keyOf(c: *Cache, root: Root) store.Key {
         const key = c.body(root).key;
         if (!c.emit) return key;
-        var k = store.KeyBuilder.init(key, "image summary", "1");
-        return k.finish();
+        // BodyHash leaves the second half of the store key zero. Separate
+        // the image domain without rehashing the body digest at get and put.
+        std.debug.assert(std.mem.allEqual(u8, key[16..], 0));
+        return key[0..16].* ++ "image summary v2".*;
     }
 
     fn read(c: *Cache, root: Root, fresh: []const u8) ?[]const u8 {
@@ -106,7 +127,7 @@ pub const Cache = struct {
             c.values.shrinkRetainingCapacity(from);
             return;
         }
-        try c.pending.append(c.temporary.allocator(), .{ .root = root, .src = file.src, .first = file.src.lineCol(start).line, .last = file.src.lineCol(end).line, .len = @intCast(bytes.len) });
+        try c.pending.append(c.temporary.allocator(), .{ .root = root, .src = file.src, .start = start, .end = end, .len = @intCast(bytes.len) });
     }
 
     /// Wait for specialization's containment scopes and late diagnostics.
@@ -116,7 +137,11 @@ pub const Cache = struct {
             defer read_at += e.len;
             const b = c.body(e.root);
             if (!b.publishable) continue;
-            for (diags) |d| if (d.line >= e.first and d.line <= e.last and std.mem.eql(u8, d.file, e.src.name)) continue :outer;
+            if (diags.len != 0) {
+                const first = e.src.lineCol(e.start).line;
+                const last = e.src.lineCol(e.end).line;
+                for (diags) |d| if (d.line >= first and d.line <= last and std.mem.eql(u8, d.file, e.src.name)) continue :outer;
+            }
             c.store.stage(c.keyOf(e.root), c.values.items[read_at..][0..e.len]);
         }
         if (!c.emit) c.store.flush();
@@ -154,7 +179,7 @@ fn base(g: *const fp.Graph, kind: Ref) u32 {
     };
 }
 
-const Encoder = struct {
+pub const Encoder = struct {
     c: *Cache,
     scratch: Allocator,
     from: usize,
@@ -163,10 +188,10 @@ const Encoder = struct {
     failed: bool = false,
     hash: bool = false,
 
-    fn put(e: *Encoder, x: anytype) !void {
+    inline fn put(e: *Encoder, x: anytype) !void {
         try e.c.values.appendSlice(e.c.temporary.allocator(), std.mem.asBytes(&x));
     }
-    fn count(e: *Encoder, n: usize) !void {
+    inline fn count(e: *Encoder, n: usize) !void {
         try e.put(@as(u32, @intCast(n)));
     }
     fn text(e: *Encoder, s: []const u8) !void {
@@ -177,9 +202,8 @@ const Encoder = struct {
         const g = e.c.keys.graph;
         const v = base(g, kind) + i;
         if (v >= g.fp.len or (kind == .decl and i >= g.n_types)) return error.Uncacheable;
-        const digest = g.fp[v];
-        if (e.c.vertices.get(digest).? == null) return error.Uncacheable;
-        try e.put(digest);
+        if (e.c.ambiguous[v]) return error.Uncacheable;
+        try e.put(g.fp[v]);
     }
     fn refs(e: *Encoder, kind: Ref, list: []const u32) Error!void {
         try e.count(list.len);
@@ -232,13 +256,18 @@ const Encoder = struct {
     }
 
     fn encode(e: *Encoder, file: *const tables.FileScope, start: u32, r: BodyResult, values: []const u32) Error!void {
-        // Decline complex image plans before encoding any references.
-        if (e.c.emit) {
+        // The eligibility walk also emits the specialization events. Frame
+        // them so decoding still restores formals before visiting any calls.
+        const recipes = if (e.c.emit) blk: {
             // Planning recognizes compiler-supplied library placeholders by
             // their single panic statement, not just their signatures.
             if (file.src.in_std and r.body.stmts.len == 1 and r.body.stmts[0] == .panic) return error.Uncacheable;
-            if (!try bodies.simple(r.body)) return error.Uncacheable;
-        }
+            try e.count(0);
+            const plan_recipes = try bodies.recipes(e, r.body) orelse return error.Uncacheable;
+            const prefix = e.c.values.items[e.from..];
+            prefix[0..4].* = @bitCast(@as(u32, @intCast(prefix.len - 4)));
+            break :blk plan_recipes;
+        } else &.{};
         if (@import("c_reach.zig").hasCall(r.body)) return error.Uncacheable;
         try e.refs(.sig, r.calls);
         try e.refs(.decl, r.types);
@@ -259,11 +288,20 @@ const Encoder = struct {
             try e.put(use.callback);
         }
         try e.types(r.body.formats);
-        if (e.c.emit) try e.plan(r.body);
-        const walk: @import("../instances.zig").Validator(*Encoder) = .{ .arena = e.scratch, .ctx = e };
-        _ = try walk.body(r.body);
+        if (e.c.emit) {
+            try e.plan(r.body);
+            try e.count(recipes.len);
+            for (recipes) |recipe| {
+                try e.put(recipe.operation);
+                try e.put(recipe.calls_before);
+                try e.typeOf(recipe.ty);
+            }
+        } else {
+            const walk: @import("../instances.zig").Validator(*Encoder) = .{ .arena = e.scratch, .ctx = e };
+            _ = try walk.body(r.body);
+            if (e.hash) try e.event(.hash);
+        }
         if (e.failed) return error.Uncacheable;
-        if (e.hash) try e.event(.hash);
     }
 
     fn plan(e: *Encoder, b: C.Body) Error!void {
@@ -295,7 +333,7 @@ const Encoder = struct {
         try e.put(false);
     }
 
-    fn event(e: *Encoder, tag: std.meta.Tag(Event)) !void {
+    inline fn event(e: *Encoder, tag: std.meta.Tag(Event)) !void {
         try e.put(@as(u8, @backingInt(tag)));
     }
     // Validator's callbacks return only allocation errors. An unsupported
@@ -306,7 +344,7 @@ const Encoder = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
     }
-    pub fn ty(e: *Encoder, t: Type) Allocator.Error!Type {
+    pub inline fn ty(e: *Encoder, t: Type) Allocator.Error!Type {
         if (t.base().namedIndex() == null and !t.base().isUnion()) return t;
         if (!(try e.seen.getOrPut(e.scratch, t)).found_existing) {
             try e.event(.held);
@@ -419,6 +457,7 @@ const Decoder = struct {
         const root = source.root;
         const start = source.start;
         const a = d.c.a;
+        const prefix = if (d.c.emit) d.text() else null;
         var r: BodyResult = .{ .body = .{ .stmts = &.{}, .locals = &.{} }, .calls = try d.refs(.sig), .types = try d.refs(.decl), .consts = try d.refs(.constant), .names = &.{} };
         const values = try d.refs(.sig);
         const names = try a.alloc(u32, d.get(u32));
@@ -436,6 +475,12 @@ const Decoder = struct {
         r.generic_uses = uses;
         r.body.formats = try d.types();
         const drops = if (d.c.emit) try d.plan(source, &r.body) else &.{};
+        const recipes = try a.alloc(bodies.Recipe, if (d.c.emit) d.get(u32) else 0);
+        for (recipes) |*recipe| recipe.* = .{ .operation = d.get(@FieldType(bodies.Recipe, "operation")), .calls_before = d.get(u32), .ty = try d.typeOf() };
+        if (prefix) |bytes| {
+            std.debug.assert(d.bytes.len == 0);
+            d.bytes = bytes;
+        }
         var events: std.ArrayList(Event) = .empty;
         var calls: usize = 0;
         while (d.bytes.len > 0) {
@@ -450,7 +495,7 @@ const Decoder = struct {
             });
         }
         for (values) |i| d.c.keys.graph.table.function_values[i] = true;
-        if (d.c.emit) try d.c.summaries.put(a, root, .{ .source = source, .drops = drops, .calls = try a.alloc(u32, calls) });
+        if (d.c.emit) try d.c.summaries.put(a, root, .{ .source = source, .drops = drops, .recipes = recipes, .calls = try a.alloc(u32, calls) });
         try d.c.hits.put(d.c.temporary.allocator(), root, events.items);
         d.c.body(root).replayed = true;
         return r;

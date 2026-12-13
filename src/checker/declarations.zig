@@ -2665,6 +2665,7 @@ const CFromC = struct {
 
 /// Pass 2: checks one body, of a function (`sig` and its `params`) or of a test. `end` is
 /// where a missing `return` is reported. Errors go to `diags` and warnings to `warnings`.
+/// A deferred parse with missing statements returns null, like a body skipped up front.
 pub fn checkAndPublishBody(
     arena: Allocator,
     body_scratch: *@import("../scratch_arena.zig"),
@@ -2688,7 +2689,7 @@ pub fn checkAndPublishBody(
     pending: ?*ast.Fn.Pending,
     /// Where a fix changes the body's header (see `Checker.header`).
     header: Checker.Header,
-) !BodyResult {
+) !?BodyResult {
     // Reuse backing for ordinary bodies without retaining an outlier's working set.
     defer body_scratch.reset(1024 * 1024);
     const scratch = body_scratch.allocator();
@@ -2699,6 +2700,12 @@ pub fn checkAndPublishBody(
         // temporary file scope; templates need the tree for substitution.
         if (file.src.in_std) {
             if (!db.emit or sig == null) break :eligible null;
+            // A deferred c:: path can register a constant for the C compiler's
+            // assertions. It must run before linking, not on a fragment miss
+            // in a private workspace. Package spans already exclude these.
+            if (pending != null and file.c != null) for (file.qualified) |q| {
+                if (q.at > pending.?.open and q.at < close and std.mem.eql(u8, q.module, "c")) break :eligible null;
+            };
         } else if (diags == table.list.diags) break :eligible null;
         if (sig) |s| {
             if (s.written or s.type_params.len != 0 or s.pair != null) break :eligible null;
@@ -2708,7 +2715,8 @@ pub fn checkAndPublishBody(
     } else null;
     var source: @import("body_replay.zig").Source = .{ .pending = pending, .root = root, .file = file, .start = start, .end = end, .close = close, .params = params, .stmts = stmts, .test_io = test_io, .header = header };
     if (cache) |db| if (try db.lookup(source)) |hit| return hit;
-    try source.read(arena, diags);
+    const errors_before = diags.items.items.len;
+    if (!try source.read(arena, diags)) return null;
     const typed = if (file.typed) |t| t.entries.items.len else 0;
     var job: @import("type_job.zig").Job = .{ .scratch = scratch };
     var type_diags: diag.List = .{ .arena = arena };
@@ -2718,7 +2726,6 @@ pub fn checkAndPublishBody(
     const live = table.list.diags;
     // A deferred body used one stream for both kinds of error; keep that order.
     const observation = try hashes.watch(if (root.test_) .{ .test_body = root.ordinal } else .{ .function = root.ordinal }, "check");
-    const errors_before = diags.items.items.len;
     const warnings_before = warnings.items.items.len;
     const result = checked: {
         defer if (observation) |watcher| watcher.end();

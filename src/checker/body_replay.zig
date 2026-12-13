@@ -1,4 +1,4 @@
-//! A declaration can reach the image planner with only its formals, cleanup
+//! A declaration can reach the image planner with only its formals, recipe
 //! requests and resolved calls. Keep its source until the fragment probe: a
 //! check hit need not have code for the image this build finally chooses.
 const std = @import("std");
@@ -10,6 +10,7 @@ const diag = @import("../diag.zig");
 const tables = @import("tables.zig");
 const job = @import("type_job.zig");
 const Types = @import("types.zig").Types;
+const Encoder = @import("check_cache.zig").Encoder;
 
 pub const Source = struct {
     file: *const tables.FileScope,
@@ -25,22 +26,26 @@ pub const Source = struct {
 
     /// A check miss and a later fragment miss need the same statements, including
     /// C literal substitutions and the locations a diagnostic's edits would use.
-    pub fn read(s: *Source, a: A, diags: *diag.List) !void {
-        const p = s.pending orelse return;
+    /// Return false for an incomplete parse: control flow is unknown.
+    pub fn read(s: *Source, a: A, diags: *diag.List) !bool {
+        const p = s.pending orelse return true;
         if (p.read == null) {
             const block = try @import("../parser.zig").pendingBody(a, s.file.src, p, s.start, s.close, diags);
             try @import("c_names.zig").literalsIn(a, s.file, block.stmts);
         }
+        if (p.read.?.incomplete) return false;
         const body = p.read.?.stmts;
         s.stmts = body;
         if (s.header.test_decl) |*t| t.body = body;
         if (body.len > 0) s.header.first = @import("match.zig").stmtStart(body[0]);
+        return true;
     }
 };
 
 pub const Summary = struct {
     source: Source,
     drops: []const F.ValueTypeId,
+    recipes: []const Recipe,
     calls: []u32,
 };
 
@@ -74,7 +79,7 @@ pub const Workspace = struct {
         if (s.pending) |p| {
             pending = p.*;
             s.pending = &pending;
-            try s.read(a, &errors);
+            if (!try s.read(a, &errors)) @panic("cached body did not parse");
         }
         const sig = if (s.root.test_) null else table.sigAt(s.root.ordinal);
         const result = try @import("declarations.zig").checkBody(a, a, &w.rows, &errors, &warnings, s.file, &view, s.root, sig, s.params, s.test_io, s.stmts, s.end, s.start, s.close, s.header.test_decl, s.header);
@@ -110,44 +115,61 @@ const Targets = struct {
     }
 };
 
-/// The compact plan describes whole-value cleanup followed by direct calls.
-/// Anything with additional discovery effects (outlines, witnesses, C,
-/// user-defined comparisons, constant pools, etc.) keeps the checked body.
-pub fn simple(b: C.Body) !bool {
-    if (b.anons.len != 0 or b.calls_c) return false;
-    const facts = b.facts orelse return false;
-    if (facts.template.tracked_parts.len != 0 or facts.template.replacements.len != 0) return false;
-    for (facts.template.boundaries) |boundary| if (boundary.adjustment == .adapt_callback) return false;
-    var v: Simple = .{};
+/// Discovery requests interleave with direct calls. Store the operand type,
+/// not the choice of built-in, written operator or generated implementation.
+pub const Recipe = struct {
+    operation: enum(u8) { equal, clone },
+    ty: C.Type,
+    calls_before: u32,
+};
+
+/// Collect recipe requests while recording the specialization events of
+/// a concrete body: types and direct calls, in the same order as Copier.
+/// Additional effects (outlines, witnesses, C, constant pools, etc.) need
+/// the checked body; on null the encoder discards the partial recording.
+pub fn recipes(e: *Encoder, b: C.Body) !?[]const Recipe {
+    if (b.anons.len != 0 or b.calls_c) return null;
+    const facts = b.facts orelse return null;
+    if (facts.template.tracked_parts.len != 0 or facts.template.replacements.len != 0) return null;
+    for (facts.template.boundaries) |boundary| if (boundary.adjustment == .adapt_callback) return null;
+    var v: Simple = .{ .encoder = e };
     const w: Simple.Walk = .{ .hooks = &v };
+    try w.of(b.locals);
+    try w.of(b.formats);
     for (b.stmts) |st| try w.of(st);
-    return v.ok;
+    return if (v.ok) v.requests.items else null;
 }
 
 const Simple = struct {
+    encoder: *Encoder,
+    requests: std.ArrayList(Recipe) = .empty,
+    calls: u32 = 0,
     ok: bool = true,
     const Walk = @import("../checked_walk.zig").Walk(*Simple, false);
 
     pub fn stmt(v: *Simple, w: Walk, st: C.Stmt) A.Error!void {
         if (!v.ok) return;
         switch (st) {
-            .assign => |x| {
-                // Validation walks fields in declaration order; emission can
-                // evaluate the RHS first. Keep calls on the RHS alone.
-                if (x.func != null or x.bind != null) v.ok = false;
-                for (x.path) |step| switch (step) {
-                    .field, .variant_field, .payload => {},
-                    .index, .error_of => v.ok = false,
-                };
+            .assign => |x| for (x.path) |step| {
+                if (step == .error_of) v.ok = false;
             },
             .local, .call, .eval, .block, .@"if", .loop, .@"break", .@"continue", .ret, .range, .each, .panic, .match => {},
             else => v.ok = false,
         }
-        try w.parts(st);
+        if (v.ok) try w.parts(st);
     }
 
-    // Only built-in comparisons and interpolation pieces: no operator,
-    // generated equality, display entry or custom formatter to discover.
+    pub const assignmentTarget = direct;
+
+    fn direct(v: *Simple, c: C.Call) A.Error!u32 {
+        v.calls += 1;
+        return v.encoder.call(c);
+    }
+
+    pub inline fn ty(v: *Simple, t: C.Type) A.Error!C.Type {
+        return v.encoder.ty(t);
+    }
+
     fn builtin(t: C.Type) bool {
         return t.isNumber() or t == .bool or t == .string;
     }
@@ -160,11 +182,14 @@ const Simple = struct {
             .binary => |b| switch (b.op) {
                 // A null test checks presence without requesting equality.
                 // Otherwise the planner compares the optional's payload.
-                .eq, .ne => v.ok = b.lhs.kind == .null or b.rhs.kind == .null or
-                    builtin(if (b.lhs.type.isOptional()) b.lhs.type.item() else b.lhs.type),
+                .eq, .ne => if (b.lhs.kind != .null and b.rhs.kind != .null and !b.lhs.type.isLanes()) {
+                    const t = if (b.lhs.type.isOptional()) b.lhs.type.item() else b.lhs.type;
+                    if (!builtin(t)) try v.requests.append(v.encoder.scratch, .{ .operation = .equal, .ty = t, .calls_before = v.calls });
+                },
                 .lt, .le, .gt, .ge => v.ok = builtin(b.lhs.type),
                 else => {},
             },
+            .clone => try v.requests.append(v.encoder.scratch, .{ .operation = .clone, .ty = x.type, .calls_before = v.calls }),
             .interp => |text| for (text.pieces) |piece| {
                 if (piece == .value and !builtin(piece.value.expr.type)) {
                     v.ok = false;
@@ -179,10 +204,17 @@ const Simple = struct {
             .int, .float, .bool, .local, .moved, .neg, .not, .bit_not, .select, .convert, .call, .field, .struct_lit, .variant, .@"if", .null, .wrap, .payload, .error_of, .ok, .fail, .default, .ref, .place_bound, .str_len, .list_index, .list_slice, .as_slice, .array_slice, .wrap_convert, .bits_convert => {},
             else => v.ok = false,
         }
+        if (!v.ok) return;
+        _ = try v.ty(x.type);
         try w.parts(x.kind);
     }
     pub fn call(v: *Simple, w: Walk, c: C.Call) A.Error!void {
         if (c.through != null) v.ok = false;
+        if (!v.ok) return;
+        _ = try v.direct(c);
+        const outer = v.encoder.args_of;
+        defer v.encoder.args_of = outer;
+        if (c.location()) |l| v.encoder.args_of = l;
         try w.of(c.args);
     }
     pub fn funcValue(_: *Simple, _: @FieldType(C.Expr.Kind, "func"), _: C.Type) A.Error!void {

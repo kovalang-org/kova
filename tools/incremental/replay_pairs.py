@@ -125,6 +125,9 @@ def witness(case, before, after):
         if not any(r.name.endswith(':broken') and r.diagnostics for r in before.rows.values()):
             raise RuntimeError('missing error in broken')
         return
+    if case == 'recipe-order':
+        shared(':main', check=True)
+        shared('N4:main')
     if case == 'N1-cleanup-ids':
         shared('N5:names')
         shared('core cleanup|drop.')
@@ -150,7 +153,8 @@ def witness(case, before, after):
         'operator-added': 'core key|equal.', 'operator-derived': 'Rank == Rank',
         'inline-operator': 'N4:main', 'std-operator': 'Delay + std::Duration', 'std-reader': 'Input4:read', 'std-default': 'N4:main',
         'H1': 'N4:main', 'H2': 'N4:main', 'H3': 'Payment9:serialize', 'H4': 'Money6:joined',
-        'derived-equality': 'N4:main', 'declared-equality': 'N4:main',
+        'derived-equality': 'N4:main', 'declared-equality': 'N4:main', 'recipe-order': 'N5:score',
+        'recipe-hooks': 'core key|equal.',
         'custom-display': 'N4:main', 'library-instance': 'N4:main', 'format-dispatch': 'Shape6:format',
         'H5a': 'N4:pick', 'H7': 'List4:push', 'H7-array': 'List4:push',
         'N1-cleanup-ids': 'N4:main', 'recursive-visit': 'N4:main',
@@ -400,6 +404,34 @@ def generated_entry_probe(kova, root, env):
         if p.returncode != 1 or 'error[c-disagree]' not in p.stderr:
             raise RuntimeError(f'{mode} C constant check: {p}')
 
+    # The same assertion is needed for constants in deferred std patterns.
+    # Force a system link and make the C compiler see a different value.
+    write(constants, {'c.h': '#define WIDTH 1\n', 'src/main.kova': '''import c
+import std::crypto
+
+fn main() !crypto::CryptoError {
+    if i32(c::WIDTH) == 1 {
+        try crypto::verify_password("pw", "invalid")
+    }
+}
+''', 'disagree.sh': r'''for file do
+    case "$file" in
+        *password_kdf-c.h.check.c) sed -i '/^#include/a #undef KOVA_PASSWORD_KDF_OK\n#define KOVA_PASSWORD_KDF_OK 99' "$file" ;;
+    esac
+done
+exec cc "$@"
+'''})
+    opts = dict(env, CC=f'sh {constants}/disagree.sh')
+    opts.pop('KOVA_INTERNAL_CACHE_STATS', None)
+    for mode in ('cold', 'warm'):
+        p = subprocess.run([kova, 'build', '.'], cwd=constants, env=opts, capture_output=True, text=True, timeout=60)
+        if p.returncode != 1 or 'error[c-disagree]' not in p.stderr or 'c::KOVA_PASSWORD_KDF_OK' not in p.stderr:
+            raise RuntimeError(f'{mode} std constant check: {p}')
+        if mode == 'cold':
+            cold = p.stderr
+        elif p.stderr != cold:
+            raise RuntimeError(f'std constant diagnostics changed: {cold!r} vs {p.stderr!r}')
+
     # A second test using real I/O introduces a blocking wrapper and runner.
     blocking = root / 'blocking'
     copy_package(ROOT / 'tests/cases/c-abi/c_call_mark_handoff_entries', blocking)
@@ -510,6 +542,10 @@ fn main() u8 {{
                                    capture_output=True, text=True, timeout=60)
                 if p.returncode:
                     raise RuntimeError(f'{case}, verify={verify}: {p}')
+                # Four library and four package summaries, including main.
+                # The first written build must recreate all six fragments.
+                if case == 'recipe-order' and verify == '0' and p.stderr != 'fragment cache: linked=true gets=16 hits=8 written=6\n':
+                    raise RuntimeError(f'expected replay across image forms: {p}')
         # Exact overloads may change the target; a second scalar overload
         # must still be rejected even with the successful caller in the store.
         root = Path(tmp) / 'overload'

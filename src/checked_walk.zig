@@ -167,17 +167,24 @@ pub fn Walk(comptime Hooks: type, comptime emit: bool) type {
                 if (value.func) |func| try w.hooks.assignmentTarget(.{ .func = func, .args = &.{}, .type_args = value.type_args, .loc = &value.loc }) else null
             else
                 value.func;
-            if (!emit) return w.parts(value);
+            // Validation records calls for the copier. A plain store visits
+            // its RHS before any calls in the destination, not in field order.
+            const first = value.rhsFirst();
+            const rhs = if (first) try w.of(value.value) else undefined;
+            const site = if (r) |replay| replay.take(.destination) else .root;
+            const bind = try w.of(value.bind);
+            const path = try w.of(value.path);
+            const resolved = try w.ty(value.type);
+            if (emit) if (r) |replay| try w.replayType(replay, site, value.type, resolved);
+            const result = if (first) rhs else try w.of(value.value);
+            if (!emit) return w.of(value.type_args);
             var out = value;
             out.func = target;
             out.type_args = &.{};
-            if (value.rhsFirst()) out.value = try w.of(value.value);
-            const site = if (r) |replay| replay.take(.destination) else .root;
-            out.bind = try w.of(value.bind);
-            out.path = try w.of(value.path);
-            out.type = try w.ty(value.type);
-            if (r) |replay| try w.replayType(replay, site, value.type, out.type);
-            if (!value.rhsFirst()) out.value = try w.of(value.value);
+            out.bind = bind;
+            out.path = path;
+            out.type = resolved;
+            out.value = result;
             return out;
         }
 

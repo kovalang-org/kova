@@ -501,13 +501,9 @@ pub const Unchecked = struct {
             }
             break :parsed tree.decls[0].func;
         };
-        const body = try bodyOf(u.arena, file, f, u.diags);
-        if (body.incomplete) {
-            u.erred[i] = true;
-            return &.{};
-        }
+        if (f.body_incomplete) return &.{};
         var warnings: diag.List = .{ .arena = u.arena };
-        const result = try checkBody(u.arena, u.body_scratch, &u.type_workspace, &u.facts_rows, u.diags, &warnings, file, u.table, .{ .ordinal = @intCast(i) }, sig, f.params, null, body.stmts, f.end, f.start, f.end, null, headerOfFn(file.src.text, f));
+        const result = try checkBody(u.arena, u.body_scratch, &u.type_workspace, &u.facts_rows, u.diags, &warnings, file, u.table, .{ .ordinal = @intCast(i) }, sig, f.params, null, f.body, f.end, f.start, f.end, f.pending, headerOfFn(file.src.text, f)) orelse return &.{};
         C.functionRow(functions, i).body = result.body;
         u.generic_uses[i] = result.generic_uses;
         // A twin's body is its `.` function's, which gives the warnings.
@@ -817,10 +813,8 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                     const unchecked = (purpose == .errors or lazy) and unit.src.in_std;
                     if (unchecked and (lazy or sig.type_params.len > 0)) later.bodies[self.?] = .{ .file = file, .decl = f };
                     // With statements missing, even the flow after a nested block is unknown.
-                    result = if (unchecked or f.body_incomplete)
-                        .{ .body = .{ .locals = try paramLocals(arena, sig.*), .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} }
-                    else
-                        try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(self.?) }, sig, f.params, null, f.body, f.end, f.start, f.end, f.pending, headerOfFn(unit.src.text, f));
+                    const checked = if (unchecked or f.body_incomplete) null else try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(self.?) }, sig, f.params, null, f.body, f.end, f.start, f.end, f.pending, headerOfFn(unit.src.text, f));
+                    result = checked orelse .{ .body = .{ .locals = try paramLocals(arena, sig.*), .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} };
                     // Start-up writes the error `main` returns to standard error.
                     if (sig.is_main) if (sig.ret) |r| if (r.isUnion()) {
                         result.body.formats = try std.mem.concat(arena, Type, &.{ result.body.formats, &.{r.unionError()} });
@@ -860,10 +854,8 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                 .@"test" => |t| {
                     const io = table.test_io[tests.items.len];
                     const mark = ast.CCallMark.of(t.marks);
-                    result = if (t.body_incomplete)
-                        .{ .body = .{ .locals = &.{}, .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} }
-                    else
-                        try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(tests.items.len), .test_ = true }, null, t.params, io, t.body, t.start, t.start, t.end, t.pending, headerOfTest(t));
+                    const checked = if (t.body_incomplete) null else try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(tests.items.len), .test_ = true }, null, t.params, io, t.body, t.start, t.start, t.end, t.pending, headerOfTest(t));
+                    result = checked orelse .{ .body = .{ .locals = &.{}, .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} };
                     try tests.append(arena, .{
                         .identity = if (options.emit) try body_identity.testBody(arena, unit.src, t.name) else null,
                         .name = t.name,
@@ -1228,17 +1220,6 @@ fn runtimeBody(src: *const diag.Source, sig: Signature) ?C.Function.Runtime {
     if (std.mem.eql(u8, src.module, "std::math") and std.meta.stringToEnum(C.Function.MathIntrinsic, sig.short) != null) return .math;
     if (std.mem.eql(u8, src.module, "std::simd")) return .lanes;
     return null;
-}
-
-/// The body of `f`, a function of `file`'s, read now where the parse left it unread
-/// (`ast.Fn.pending`), the literals of `c.h` made in it as in the rest of the file
-/// (`c_names.literals`).
-fn bodyOf(arena: Allocator, file: *const FileScope, f: ast.Fn, diags: *diag.List) !ast.Block {
-    const pending = f.pending orelse return .{ .stmts = f.body, .incomplete = f.body_incomplete, .start = f.start, .end = f.end };
-    if (pending.read) |b| return b;
-    const b = try parser.pendingBody(arena, file.src, pending, f.start, f.end, diags);
-    try c_names.literalsIn(arena, file, b.stmts);
-    return b;
 }
 
 /// The locals of a function whose body has none of its own: its parameters, as the C

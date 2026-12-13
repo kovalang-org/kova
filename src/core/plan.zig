@@ -542,7 +542,16 @@ pub const Plan = struct {
         return p.entries.items.len + p.cleanupCount();
     }
 
+    // No discovery or index entry for primitive comparisons, including
+    // string matches. Translation can derive the same operation directly.
+    fn primitiveEquality(ty: C.Type) ?V.KeyOp {
+        if (ty == .string) return .bytes;
+        if (V.scalar(ty)) |lane| return .{ .lane = lane };
+        return null;
+    }
+
     pub fn keyOp(p: *const Plan, kind: V.KeyKind, ty: C.Type) V.KeyOp {
+        if (kind == .equal) if (primitiveEquality(ty)) |op| return op;
         return p.key_index.get(.{ .operation = kind, .ty = ty }).?.?;
     }
 
@@ -555,6 +564,7 @@ pub const Plan = struct {
     }
 
     fn internKey(p: *Plan, kind: V.KeyKind, ty: C.Type) Error!?V.KeyOp {
+        if (kind == .equal) if (primitiveEquality(ty)) |op| return op;
         const key: Key = .{ .operation = kind, .ty = ty };
         const row = try p.key_index.getOrPut(p.a, key);
         if (row.found_existing) return row.value_ptr.*;
@@ -595,9 +605,8 @@ pub const Plan = struct {
         const ty: F.ValueTypeId = .{ .source = key.ty };
         if (key.operation == .equal) {
             if (key.ty == .void) return .unit;
-            if (V.scalar(key.ty)) |lane| return .{ .lane = lane };
             if (V.cPointer(types, ty) == .lane) return .{ .lane = .ptr };
-            if (key.ty == .string or V.byteSlice(types, ty) or D.byteList(types, ty)) return .bytes;
+            if (V.byteSlice(types, ty) or D.byteList(types, ty)) return .bytes;
         } else {
             const h = p.module.hashing orelse return null;
             if (key.ty == .string or key.ty.isInt() or key.ty == .bool) {
@@ -1721,7 +1730,16 @@ fn discover(p: *Plan) !void {
                 // inside the recipes themselves.
                 p.entries.items[i].summary = s;
                 for (s.drops) |ty| if (!try p.requireDrop(ty)) try p.gap(f.name, .root, "cleanup target layout");
-                for (s.calls) |callee| try p.request(callee);
+                var next: usize = 0;
+                for (s.recipes) |recipe| {
+                    for (s.calls[next..recipe.calls_before]) |callee| try p.request(callee);
+                    next = recipe.calls_before;
+                    switch (recipe.operation) {
+                        .equal => if (try p.requireKey(.equal, recipe.ty) == null) try p.gap(f.name, .root, "equality operand type"),
+                        .clone => if (try p.requireClone(recipe.ty) == null) try p.gap(f.name, .root, "owned clone"),
+                    }
+                }
+                for (s.calls[next..]) |callee| try p.request(callee);
             } else {
                 var check: Scan = .{ .plan = p, .function = p.entries.items[i].function, .name = f.name, .cursor = .init(facts), .anons = f.body.anons, .result = ret };
                 try check.body(f.body);
@@ -1739,15 +1757,14 @@ fn discover(p: *Plan) !void {
 }
 
 /// A fragment miss still owes the normal coverage checks. Rebuild text
-/// sites and built-in equality lookups in the translation's private view;
-/// neither needs an image entry. All other requests were made at discovery.
+/// sites in the translation's private view. Calls and recipes have already
+/// been planned; validation only reads their shared indexes.
 pub fn validate(view: *Plan, entry: Entry, body: C.Body) !?Gap {
     const entries = view.entries.items.len;
     const cleanups = view.cleanupCount();
     const recipes = view.key_recipes.items.len;
     view.gaps = .empty;
     view.text_sites = .empty;
-    view.key_index = .empty;
     var check: Scan = .{ .plan = view, .validation_only = true, .function = entry.function, .name = view.module.functionAt(entry.function).name, .cursor = .init(body.facts.?), .anons = &.{}, .result = entry.result };
     try check.body(body);
     std.debug.assert(view.entries.items.len == entries and view.cleanupCount() == cleanups and view.key_recipes.items.len == recipes);
@@ -2471,7 +2488,8 @@ const Scan = struct {
                     const l = if (opt == .optional) opt.optional.payload else left.type;
                     const rhs_layout = F.layout(types, right.type);
                     const r = if (rhs_layout == .optional) rhs_layout.optional.payload else right.type;
-                    if (try s.plan.requireKey(.equal, l.source)) |recipe| {
+                    const key = if (s.validation_only) s.plan.keyOp(.equal, l.source) else try s.plan.requireKey(.equal, l.source);
+                    if (key) |recipe| {
                         if (!recipe.admits(types, l, left.semantic_home) or
                             !recipe.admits(types, r, right.semantic_home)) try s.gap(id, "equality operand layout");
                     } else {
@@ -2564,7 +2582,8 @@ const Scan = struct {
                 const ty = fact.?.type;
                 const operand: F.OccId = @fromBackingInt(s.cursor.next);
                 try s.requireOwnerDisposition(operand);
-                if (try s.plan.requireClone(ty.source)) |op| {
+                const clone = if (s.validation_only) s.plan.cloneOp(ty.source) else try s.plan.requireClone(ty.source);
+                if (clone) |op| {
                     if (!op.admits(types, ty, s.cursor.body.value(operand).?.type, s.cursor.body.temporaryHome(operand) != null))
                         try s.gap(id, "clone operand layout");
                 } else try s.gap(id, "owned clone");
@@ -3005,7 +3024,7 @@ const Scan = struct {
             .local => |l| if (l.value != null) try s.checkBoundary(id, s.cursor.body.boundaryAt(id, 0), .binding),
             .assign => |v| {
                 if (v.func) |f| {
-                    try s.plan.request(f);
+                    if (s.validation_only) std.debug.assert(s.plan.index.contains(f)) else try s.plan.request(f);
                     if (!s.compoundCall(id, v, f)) try s.gap(id, "function-backed compound assignment");
                 } else if (v.op) |op| {
                     if (if (v.type.isLanes()) vectorOperator(op, v.type) == null else V.scalar(v.type) == null or !binary(op, V.scalar(v.type)))
@@ -3045,7 +3064,6 @@ const Scan = struct {
                 if (ty.isInt() and V.entryLane(types, subject) == null) try s.gap(id, "match subject");
                 if (ty != .string and !ty.isInt() and (named == null or declAt(types, named.?).variants == null))
                     try s.gap(id, "match subject");
-                if (ty == .string) _ = try s.plan.requireKey(.equal, ty);
             },
             .ret => |r| if (r.value != null) try s.scanOutput(id, .returned),
             .yield => try s.scanOutput(id, .yielded),
