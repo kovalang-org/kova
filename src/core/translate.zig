@@ -1903,6 +1903,7 @@ const Translate = struct {
         const types = t.declaredTypes();
         const shape = F.layout(types, dest.type).result;
         const leaf = if (failed) shape.err else shape.ok;
+        var pending: ?V.Value = null;
         if (operand) |x| {
             var cursor = t.cursor;
             const leaf_id = cursor.take(.expression);
@@ -1910,10 +1911,9 @@ const Translate = struct {
             const home = try V.resultAddress(&t.g, types, dest.type, dest.home, failed);
             const value = try t.exprWithOutput(x, null, null, null, &.{ .arm = .{ .home = home, .forward = if (failed) null else dest } });
             if (std.meta.eql(value.type, dest.type)) return value.repr; // Forwarded a whole result.
-            if (value.repr != .object or value.repr.object.address != home)
-                try V.installWithPadding(&t.g, types, leaf, home, value, .clear);
+            if (value.repr != .object or value.repr.object.address != home) pending = value;
         }
-        try V.finishResult(&t.g, types, dest.type, dest.home, leaf, failed);
+        try V.finishResult(&t.g, types, dest.type, dest.home, pending, failed, .preserve);
         return .{ .object = .{ .address = dest.home } };
     }
 
@@ -4012,10 +4012,17 @@ const Translate = struct {
         const types = t.p.module.typeDecls();
         const l = V.layout(types, ty).?;
         const home = try V.reserveTyped(&t.g, l, ty);
-        try V.zeroBytes(&t.g, home, l.bytes());
         const shape = F.layout(types, ty).result;
-        if (value) |v| try V.install(&t.g, types, if (failed) shape.err else shape.ok, home, v);
-        if (failed) try t.write(try V.sumTag(&t.g, types, ty, home), trace orelse try t.g.emit(.bool_, .{ .iconst = 1 }));
+        const leaf = if (failed) shape.err else shape.ok;
+        // A staged result is copied out in the same words as a direct return.
+        // A field-by-field view conversion relies on a pre-cleared home.
+        if (t.bounds and !t.p.trace and t.p.optimise.tagged_return_home and l.bytes().size <= V.inline_bytes and F.layout(types, leaf) != .copy_view) {
+            try V.finishResult(&t.g, types, ty, home, value, failed, .clear);
+        } else {
+            try V.zeroBytes(&t.g, home, l.bytes());
+            if (value) |v| try V.install(&t.g, types, leaf, home, v);
+            if (failed) try t.write(try V.sumTag(&t.g, types, ty, home), trace orelse try t.g.emit(.bool_, .{ .iconst = 1 }));
+        }
         return .{ .type = ty, .repr = .{ .object = .{ .address = home } } };
     }
 

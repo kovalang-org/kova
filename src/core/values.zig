@@ -622,9 +622,7 @@ fn copyObject(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, shape: Sha
             if (opt.niche == .zero_field) return copyRecord(g, types, dest, src, opt.payload, extent, padding);
             if (opt.niche != .none) return copyBytes(g, dest, src, extent);
             const bytes = try copyMember(g, types, dest, src, 0, opt.payload, padding);
-            try copyLaneAt(g, dest, src, bytes.size, .bool_);
-            if (padding == .clear) try zeroPadding(g, dest, bytes.size + 1, extent.size, extent.alignment);
-            return;
+            return copyTag(g, dest, src, bytes.size, .bool_, extent, padding);
         },
         .slice => {
             if (g.compact_copies) return copyBytes(g, dest, src, extent);
@@ -641,6 +639,10 @@ fn copyObject(g: *G.Graph, types: Types, dest: G.Value, src: G.Value, shape: Sha
     // that region as bytes without choosing an arm's interpretation.
     const offset = sumTagOffset(extent);
     try copyBytes(g, dest, src, .{ .size = offset, .alignment = extent.alignment });
+    try copyTag(g, dest, src, offset, tag, extent, padding);
+}
+
+fn copyTag(g: *G.Graph, dest: G.Value, src: G.Value, offset: u32, tag: G.Ty, extent: Extent, padding: Padding) !void {
     if (padding == .clear) {
         const value = try read(g, tag, try itemAddress(g, src, offset));
         try writeZeroPaddedLane(g, dest, offset, extent.size, extent.alignment, value, tag);
@@ -1641,16 +1643,65 @@ pub fn resultTagLane(types: Types) G.Ty {
 pub const signed32: G.Ty = .{ .int = .{ .bits = 32, .signed = true } };
 pub const enum_tag: G.Ty = .{ .int = .{ .bits = 32, .signed = false } };
 
-/// Finish an exact result whose active leaf has been written into fresh
-/// storage. The unwritten shared payload bytes are zero. Match copyObject's
-/// outer tag padding: copied for large results, untouched for small ones.
-pub fn finishResult(g: *G.Graph, types: Types, ty: F.ValueTypeId, out: G.Value, leaf: F.ValueTypeId, failed: bool) !void {
+/// A result copy reads whole payload words, including the inactive bytes.
+/// Write a narrow scalar and those zeros in one store, just as copyTag does
+/// for an optional inside the payload. A null value is already in place.
+pub fn finishResult(g: *G.Graph, types: Types, ty: F.ValueTypeId, out: G.Value, value: ?Value, failed: bool, padding: Padding) !void {
     const extent = layout(types, ty).?.bytes();
     const tag = sumTagOffset(extent);
-    const leaf_size = layout(types, leaf).?.bytes().size;
-    try zeroPadding(g, out, leaf_size, tag, extent.alignment);
-    try write(g, try itemAddress(g, out, tag), try g.emit(.bool_, .{ .iconst = @intFromBool(failed) }));
-    if (extent.size > inline_bytes) try zeroPadding(g, out, tag + 1, extent.size, extent.alignment);
+    const shape = F.layout(types, ty).result;
+    const leaf = if (failed) shape.err else shape.ok;
+    const l = layout(types, leaf).?;
+    const bytes = l.bytes();
+    var written = bytes.size;
+    if (l == .lane) {
+        const lane = try laneOf(g, types, leaf, value.?);
+        written = try writeWidenedLane(g, out, 0, tag, extent.alignment, lane, l.lane);
+    } else {
+        if (value) |v| try installWithPadding(g, types, leaf, out, v, .clear);
+        const width = laneBytes(extent);
+        if (extent.size <= inline_bytes and bytes.alignment < width and bytes.size > 0 and bytes.size <= width) {
+            try packResultWord(g, types, out, leaf, bytes.size, width);
+            written = width;
+        }
+    }
+    try zeroPadding(g, out, written, tag, extent.alignment);
+    // Only a direct return of a small result skips outer tag padding.
+    const flag = try g.emit(.bool_, .{ .iconst = @intFromBool(failed) });
+    if (padding == .clear or extent.size > inline_bytes) {
+        try writeZeroPaddedLane(g, out, tag, extent.size, extent.alignment, flag, .bool_);
+    } else try write(g, try itemAddress(g, out, tag), flag);
+}
+
+/// The other arm can raise the alignment: the error enum in usize!IoError
+/// occupies half a word, and both lanes of ?u16 fit in one IoError word.
+/// Pack at most one such word. Read the installed fields at their own
+/// widths, not the arm's alignment: two adjacent bytes can share a halfword.
+/// Splitting the shared copy instead would penalize the opposite arm.
+fn packResultWord(g: *G.Graph, types: Types, out: G.Value, leaf: F.ValueTypeId, size: u32, width: u8) !void {
+    var fields: RecordLanes = .{};
+    fields.member(types, leaf, 0);
+    const word: G.Ty = .{ .int = .{ .bits = width * 8, .signed = false } };
+    var bits: ?G.Value = null;
+    var at: u32 = 0;
+    while (at < size) {
+        if (!fields.covered.isSet(at)) {
+            at += 1;
+            continue;
+        }
+        var end = at + 1;
+        while (!fields.bounds.isSet(end)) end += 1;
+        const lane: G.Ty = .{ .int = .{ .bits = @intCast((end - at) * 8), .signed = false } };
+        const value = try read(g, lane, try itemAddress(g, out, at));
+        var part = try widen(g, value, lane, word);
+        if (at != 0) {
+            const scale = try g.emit(word, .{ .iconst = @as(u64, 1) << @intCast(at * 8) });
+            part = try g.emit(word, .{ .arithmetic = .{ .op = .mul, .operands = .{ part, scale } } });
+        }
+        bits = if (bits) |prev| try g.emit(word, .{ .arithmetic = .{ .op = .bit_or, .operands = .{ prev, part } } }) else part;
+        at = end;
+    }
+    try write(g, out, bits orelse try g.emit(word, .{ .iconst = 0 }));
 }
 
 /// The caller selects the active edge. A stored payload uses the layout
@@ -2318,6 +2369,37 @@ test "installs refuses a value of another type with the same extent" {
     try std.testing.expect(installs(types, bytes, bytes));
     try std.testing.expect(!installs(types, bytes, signed));
     try std.testing.expect(!readArgumentCovered(types, bytes, signed, true));
+}
+
+test "small result stores cover the words a copy reads" {
+    const Source = @import("../checked.zig").Type;
+    const fault: Source = .ofNamed(0);
+    const mixed: Source = .ofNamed(1);
+    const types: Types = &.{
+        .{ .name = "Fault", .fields = @constCast(&[_]Field{.{ .name = "code", .type = .u32 }}), .variants = null },
+        .{ .name = "Mixed", .fields = @constCast(&[_]Field{ .{ .name = "id", .type = .u16 }, .{ .name = "a", .type = .u8 }, .{ .name = "b", .type = .u8 } }), .variants = null },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .ptr, .ptr, .bool_ }, .result = null });
+    const out: G.Value = @fromBackingInt(0);
+    const flag: Value = .{ .type = .{ .source = .bool }, .repr = .{ .lane = @fromBackingInt(2) } };
+    try finishResult(&g, types, .{ .source = .errorUnion(.bool, fault) }, out, flag, false, .preserve);
+    const opt: Value = .{ .type = .{ .source = Source.u32.optional() }, .repr = .{ .object = .{ .address = @fromBackingInt(1) } } };
+    try finishResult(&g, types, .{ .source = .errorUnion(opt.type.source, fault) }, out, opt, false, .clear);
+    // In place: do not reload the two byte fields with a halfword load.
+    try finishResult(&g, types, .{ .source = .errorUnion(mixed, fault) }, out, null, false, .preserve);
+    g.end(.{ .ret = null });
+
+    var loads: std.ArrayList(u8) = .empty;
+    var stores: std.ArrayList(u8) = .empty;
+    for (g.insts.items) |inst| switch (inst.op) {
+        .load => try loads.append(arena.allocator(), g.ty(inst.result.?).bytes()),
+        .store => |s| try stores.append(arena.allocator(), g.ty(s.value).bytes()),
+        else => {},
+    };
+    try std.testing.expectEqualSlices(u8, &.{ 4, 1, 2, 1, 1 }, loads.items);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 1, 4, 4, 4, 4, 1 }, stores.items);
 }
 
 test "typed copies of nested scalar optionals use payload and tag lanes" {

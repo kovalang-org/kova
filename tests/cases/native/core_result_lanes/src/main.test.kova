@@ -1,0 +1,91 @@
+import std
+import std::ptr
+import std::testing
+
+test "forwarded booleans and errors share a word" {
+    testing::expect(read(0).error == std::IoError.NotOpen)
+    testing::expect(!read_or_miss(0))
+    testing::expect(read_or_miss(1))
+    testing::expect(!read_or_miss(2))
+}
+
+test "the optional tag survives a result copy independently of the error" {
+    let file = File{ id: 0xfedcba98 }
+    testing::expect(open_file(0, file).error == std::IoError.NotFound)
+    testing::expect(lookup(0, file) == null)
+    testing::expect(lookup(1, null) == null)
+    let found: ?File = lookup(1, file)
+    testing::expect(found != null && found.id == file.id)
+}
+
+// Both the value and its presence tag fit in the error's word.
+fn short_id(id: ?u16, fail: bool) ?u16!std::IoError {
+    if fail {
+        return std::IoError.NotFound
+    }
+    return id
+}
+
+test "two narrow lanes share the other arm's word" {
+    let found: ?u16 = try short_id(0xfedc, false)
+    testing::expect(found == 0xfedc)
+    testing::expect((try short_id(null, false)) == null)
+    testing::expect(short_id(0xffff, true).error == std::IoError.NotFound)
+}
+
+struct Mixed {
+    id: u16,
+    a: u8,
+    b: u8,
+}
+
+fn mixed(id: u16, a: u8, b: u8) Mixed!std::IoError {
+    return Mixed{ id: id, a: a, b: b }
+}
+
+fn nested(id: ??u8) ??u8!std::IoError {
+    return id
+}
+
+test "packing keeps adjacent fields and nested presence tags separate" {
+    let row: Mixed = try mixed(0xff00, 0x55, 0xab)
+    testing::expect(row.id == 0xff00 && row.a == 0x55 && row.b == 0xab)
+    let some: ?u8 = 0xfe
+    let none: ?u8 = null
+    let full: ??u8 = some
+    let half: ??u8 = none
+    testing::expect((try nested(full)) == full)
+    testing::expect((try nested(half)) == half)
+    testing::expect((try nested(null)) == null)
+}
+
+struct Fault implements std::Error {
+    code: u64,
+}
+
+fn signed(n: i16) i16!Fault {
+    if n == 0 {
+        return Fault{ code: 0xfedcba9876543210 }
+    }
+    return n
+}
+
+fn number(x: f32) f32!Fault {
+    return x
+}
+
+test "widening keeps the low bits and zeroes the rest of the payload" {
+    var result: i16!Fault = signed(-2)
+    if result.error != null {
+        panic("missing success")
+    }
+    let bytes: Ptr<u8> = ptr::cast(ptr::of(mut result))
+    testing::expect(result == -2)
+    for i in 2..<8 {
+        testing::expect(ptr::read(ptr::add(bytes, i)) == 0)
+    }
+    let bad: i16!Fault = signed(0)
+    testing::expect(bad.error != null && bad.error.code == 0xfedcba9876543210)
+    let bits: u32 = 0xffc01234
+    testing::expect(f32.to_bits(try number(f32.from_bits(bits))) == bits)
+}
