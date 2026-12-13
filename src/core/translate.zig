@@ -431,8 +431,8 @@ const Translate = struct {
     /// The address computed by an item or pointer projection, keyed by its result occurrence.
     located: []?G.Value,
     allocations: std.AutoHashMapUnmanaged(F.PlaceId, G.Value) = .empty,
-    /// Snapshot backings never allocated: the operand's bytes are passed as
-    /// they are (`borrowsText`), so their release does nothing.
+    /// Snapshot backings never allocated: the operand's items are passed as
+    /// they are, so their release does nothing.
     borrowed_runs: std.AutoHashMapUnmanaged(F.PlaceId, void) = .empty,
     conditional_temps: std.AutoHashMapUnmanaged(F.OccId, G.Value) = .empty,
     loop: ?struct { head: G.Block, leave: G.Block, breaks: bool = false } = null,
@@ -2638,6 +2638,27 @@ const Translate = struct {
         return direct and t.cursor.body.temporaryHome(text) != null;
     }
 
+    /// A snapshot of plain items can use the operand's backing if the call
+    /// finishes reading it before anything can change it. No later argument
+    /// runs, the checker excludes overlap with the writable receiver, and
+    /// List just reserves and copies. Set and heap may call user hash,
+    /// equality or order code between reads, so only admit built-in keys.
+    fn borrowsRun(t: *const Translate, row: F.Boundary, direct: ?*const C.Function) bool {
+        if (t.borrowsText(row.input, direct != null)) return true;
+        const f = direct orelse return false;
+        if (!f.in_std or row.ordinal + 1 != f.params) return false;
+        const append = std.mem.eql(u8, f.name, "append");
+        const from = std.mem.eql(u8, f.name, "from");
+        if (std.mem.eql(u8, f.file, "std/list.kova")) return append or from;
+        if ((append and std.mem.eql(u8, f.file, "std/heap.kova")) or
+            (from and std.mem.eql(u8, f.file, "std/set.kova")))
+        {
+            const item = V.list(t.p.module.typeDecls(), t.cursor.value(row.input).type).?.item.source;
+            return item.isNumber() or item == .bool;
+        }
+        return false;
+    }
+
     fn bodySite(t: *const Translate, id: F.OccId) plan.BodySite {
         return .{ .function = t.function, .lexical = t.lexical_entry, .site = id };
     }
@@ -2664,14 +2685,14 @@ const Translate = struct {
 
     fn callOperand(t: *Translate, callee: G.Entry, id: F.OccId, ordinal: u32, arg: *const C.Expr, lanes: []G.Value, direct: bool) Error!usize {
         const spec = t.p.entries.items[@backingInt(callee)];
-        const f = t.p.module.functionAt(spec.function).*;
-        const dest = plan.formalType(f, ordinal) orelse @panic("core: admitted call has no formal type");
-        return t.callArgument(id, ordinal, arg, dest, lanes, direct);
+        const f = t.p.module.functionAt(spec.function);
+        const dest = plan.formalType(f.*, ordinal) orelse @panic("core: admitted call has no formal type");
+        return t.callArgument(id, ordinal, arg, dest, lanes, if (direct) f else null);
     }
 
-    /// `direct`: the call's operand temporaries are dropped after it returns,
-    /// as a direct call's are; a task's or an iterator's live on.
-    fn callArgument(t: *Translate, id: F.OccId, ordinal: u32, arg: *const C.Expr, dest: F.ValueTypeId, lanes: []G.Value, direct: bool) Error!usize {
+    /// `direct` names a synchronous callee whose operand temporaries are
+    /// dropped after it returns; a task's or an iterator's live on.
+    fn callArgument(t: *Translate, id: F.OccId, ordinal: u32, arg: *const C.Expr, dest: F.ValueTypeId, lanes: []G.Value, direct: ?*const C.Function) Error!usize {
         const table = t.cursor.body;
         const row = t.cursor.boundary(id, ordinal);
         const copied = V.copiedArgumentType(t.p.module.typeDecls(), row, dest);
@@ -2683,10 +2704,10 @@ const Translate = struct {
             };
             return 2;
         }
-        if (row.items) |items| if (items == .snapshot and t.borrowsText(row.input, direct))
+        if (row.items) |items| if (items == .snapshot and t.borrowsRun(row, direct))
             try t.borrowed_runs.put(t.g.a, items.snapshot, {});
         // The copies made for an argument borrowed only by the call itself.
-        if (t.bounds and direct and callScoped(row)) {
+        if (t.bounds and direct != null and callScoped(row)) {
             const first = t.g.slots.items.len;
             t.g.bounding = true;
             lanes[0] = if (copied) |stored| try t.copiedArgument(stored, dest, input) else try t.argument(row, dest, input);
@@ -2814,10 +2835,10 @@ const Translate = struct {
         const mark = t.write_backs.items.len;
         if (c.reversed) {
             // Boundary rows follow evaluation order, but the ABI takes formal order.
-            const f = t.p.module.functionAt(spec.function).*;
-            const first = try t.callArgument(id, 0, c.args[0], plan.formalType(f, 1).?, args[n..], true);
+            const f = t.p.module.functionAt(spec.function);
+            const first = try t.callArgument(id, 0, c.args[0], plan.formalType(f.*, 1).?, args[n..], f);
             n += first;
-            n += try t.callArgument(id, 1, c.args[1], plan.formalType(f, 0).?, args[n..], true);
+            n += try t.callArgument(id, 1, c.args[1], plan.formalType(f.*, 0).?, args[n..], f);
             std.mem.rotate(G.Value, args[extra..], first);
         } else for (c.args, 0..) |arg, i| {
             n += try t.callOperand(callee, id, @intCast(i), arg, args[n..], true);
@@ -2869,7 +2890,7 @@ const Translate = struct {
         t.cursor = operands;
         const mark = t.write_backs.items.len;
         for (c.args, proto.formals, 0..) |arg, formal, i| {
-            n += try t.callArgument(id, @intCast(i), arg, formal, args[n..], false);
+            n += try t.callArgument(id, @intCast(i), arg, formal, args[n..], null);
         }
         std.debug.assert(n == args.len);
         try t.activateWriteBacks(mark);
