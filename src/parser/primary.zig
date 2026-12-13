@@ -717,6 +717,9 @@ pub fn parsePrimary(p: *Parser) Error!*Expr {
     const binds = p.in_pattern and lexer.isReserved(t.tag) and t.tag != .kw_true and t.tag != .kw_false and t.tag != .kw_null and (p.peekNext().tag == .comma or p.peekNext().tag == .r_brace);
     if (binds) try p.refused.append(p.arena, p.text(t));
     if (binds or p.refusedNext()) {
+        // Recovery reads a reserved token as a name. The ordinary identifier
+        // scan won't see it, but the body key needs its resolution too.
+        if (@import("../parser.zig").collect_identifiers) try p.found.identifiers.append(p.arena, .{ t.start, t.end });
         _ = p.advance();
         // A refused function's call, as `test()` after `fn test()`, is a call by name.
         if (p.peek().tag == .l_paren) {

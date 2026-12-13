@@ -514,6 +514,14 @@ fn stdPath(src: *const diag.Source, at: u32, kind: u8, name: []const u8) Fp {
     return h.digest();
 }
 
+// A copied slot keeps its source, not its receiver. For example, a package
+// interface inherits std::Format.format, but its own slots determine where
+// the generated dispatch reads the display entry.
+fn stdSignature(table: *const Table, s: Signature) bool {
+    if (!s.src.in_std) return false;
+    return if (s.owner) |o| table.typeAt(o).src.in_std else true;
+}
+
 fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
     const n_types: u32 = @intCast(table.types().len);
     const n_sigs: u32 = @intCast(table.sigCount());
@@ -543,7 +551,10 @@ fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
     @memset(hooks, .empty);
     for (table.allSigs(), 0..) |s, k| {
         const o = s.attachedTo() orelse continue;
-        if (s.fixed_by == null and !s.written and s.operator == null) continue;
+        // A generated deserializer can take T.deserialize as a value. The
+        // slot copied onto T is determined by T's constraints, but there's
+        // no source identifier to put that signature in the generated key.
+        if (s.fixed_by == null and !s.written and s.operator == null and s.kind != .constraint) continue;
         const d = table.typeAt(o).decl(o);
         try hooks[d].append(arena, g.sigVertex(@intCast(k)));
     }
@@ -585,8 +596,7 @@ fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
     }
     for (table.allSigs(), 0..) |s, k| {
         const v = g.sigVertex(@intCast(k));
-        // A constraint copy has its interface's source but a new receiver.
-        if (carried and s.src.in_std and s.kind != .constraint) {
+        if (carried and s.kind != .constraint and stdSignature(table, s)) {
             g.own[v] = stdPath(s.src, s.name_start, if (s.twin) 'w' else 's', s.name);
             edges[v] = &.{};
             continue;
@@ -889,8 +899,7 @@ pub const Keys = struct {
             if (t.decl(@intCast(i)) != i) continue;
             if (t.src.in_std or t.identity_header != null or t.pointer or t.func != null or t.array != null or (t.param and t.line == 0)) k.common.set(i);
         }
-        for (g.table.allSigs(), 0..) |s, i| if (s.src.in_std) {
-            if (s.kind == .constraint and !g.table.typeAt(s.owner.?).src.in_std) continue;
+        for (g.table.allSigs(), 0..) |s, i| if (stdSignature(g.table, s)) {
             k.common.set(g.sigVertex(@intCast(i)));
         };
         for (g.table.consts.all(), 0..) |c, i| if (c.src.in_std) {

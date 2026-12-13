@@ -1001,7 +1001,7 @@ pub const Resolver = struct {
                     g.reported = true;
                     return .err;
                 };
-                try unknownType(n.r.diags, file, name, if (args) |a| a.texts.len else 0, n.r.types.allTypes()[0..n.r.decls], n.r.type_by_name, n.r.types.typeSlice());
+                try unknownType(n.r.diags, file, name, if (args) |a| a.texts.len else 0, n.r.decls, n.r.type_by_name, n.r.types.typeSlice());
                 return .err;
             }
 

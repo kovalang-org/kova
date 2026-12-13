@@ -1398,8 +1398,8 @@ pub fn otherModuleType(file: *const FileScope, map: *const std.StringHashMapUnma
 
 /// Reports `name`, written in `file`, which names no type. `arity` is the number of type
 /// arguments written after it, for the declaration a fix shows. `map` and `all` are the
-/// table's types, by name and in order; `types`, the declared ones.
-pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, arity: usize, types: []const TypeInfo, map: *const std.StringHashMapUnmanaged(u32), all: []const TypeInfo) !void {
+/// table's types, by name and in order; the first `decls` are the declared ones.
+pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, arity: usize, decls: usize, map: *const std.StringHashMapUnmanaged(u32), all: []const TypeInfo) !void {
     // A type whose declaration failed to parse: that error is the use's.
     if (file.erred(name.text)) return;
     const src = file.src;
@@ -1421,6 +1421,7 @@ pub fn unknownType(diags: *diag.List, file: *const FileScope, name: ast.Name, ar
         return report(diags, src, name.start, "unknown-type", io.open_options_why, try io.openOptionsFix(file, diags.arena));
     }
     var near: Nearest = .{ .name = name.text };
+    const types = allInfos(all)[0..decls];
     nearStdTypes(&near, types);
     // This module's own types, each name once: a second type of one name has an error of
     // its own. Named only when no name is near: one close name is what the writer needs.
@@ -1554,7 +1555,7 @@ pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions)
                 };
                 return withArgs(n.c.diags, n.c.src, n.c.table.list, name, i, args, n.c.type_hint);
             }
-            if (n.diagnostics != .speculative) try unknownType(n.c.diags, n.c.file, name, if (args) |a| a.texts.len else 0, n.c.table.allTypes()[0..n.c.table.decls], &n.c.table.type_by_name, n.c.table.types());
+            if (n.diagnostics != .speculative) try unknownType(n.c.diags, n.c.file, name, if (args) |a| a.texts.len else 0, n.c.table.decls, &n.c.table.type_by_name, n.c.table.types());
             return .err;
         }
 

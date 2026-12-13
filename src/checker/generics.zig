@@ -634,6 +634,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             const in = try m.instanceName(instance.func, instance.args, src);
             const how = if (instance.root) |r| try d.print("`{s}`{s}, made by this call, calls it at {s}:{d}, where", .{ in, if (r.func == instance.func and std.mem.eql(Type, r.args, instance.args)) "" else try d.print(", reached from `{s}`", .{try m.instanceName(r.func, r.args, src)}), inner.file, inner.line }) else try d.print("in `{s}`", .{in});
             const message = try d.print("`{s}` hands out `?mut {s}`, and {s} it is `?mut {s}`: a place that may be absent and holds an optional is not built", .{ try namedIn(m.arena, types.typeSlice(), called, src), hands[1..], how, try typeNameIn(m.arena, types.typeSlice(), ret.item(), src) });
+            try @import("../result_hashes.zig").noteDiagnostic();
             // Copied again once reached: one error, which is no longer `unreached`.
             for (d.items.items) |*x| if (x.line == at.line and x.col == at.col and std.mem.eql(u8, x.file, at.file) and std.mem.eql(u8, x.message, message)) {
                 if (m.reached) x.unreached = null;
@@ -699,6 +700,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             else
                 "tell the nulls apart in a type of its own: an enum with a variant for each state";
             const lc = src.lineCol(spot.at);
+            try @import("../result_hashes.zig").noteDiagnostic();
             // Copied again once reached: one error, which is no longer `unreached`; and one a
             // place, as of `serde::presence`, which reads its value by `serde::optional`.
             for (d.items.items) |*x| if (x.line == lc.line and x.col == lc.col and std.mem.eql(u8, x.file, src.name) and std.mem.eql(u8, x.name, "wire-type")) {

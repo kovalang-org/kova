@@ -177,6 +177,15 @@ fn eagerSet(k: *const fp.Keys, roots: []const u32) !std.DynamicBitSetUnmanaged {
     return set;
 }
 
+/// A check can complete a parser error, or specialization can report the
+/// same error on several visits. In neither case does counting new entries
+/// in the body's diagnostic list reliably identify the diagnostic result.
+pub fn noteDiagnostic() !void {
+    const hook = C.Reads.current orelse return;
+    const scope: *Scope = @fieldParentPtr("hook", hook);
+    try scope.diagnosed();
+}
+
 pub const Scope = struct {
     hook: C.Reads,
     reference: bool = false,

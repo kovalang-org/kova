@@ -847,6 +847,12 @@ pub fn checkRepair(c: *Checker, text: []const u8, edit: Checker.Edit) !?RepairFa
     // new or changed type slots could introduce a layout error with the edit.
     if (types.typeSlice().len > job.prefix or job.edits.items.len != 0) {
         const decls = try @import("../checker.zig").layoutDecls(scratch, &table);
+        // layoutDecls already recorded the full input scan. Layout now reads
+        // only this private copy, including indices local to the trial, not
+        // the module declarations that containment tracks after freezing.
+        const reads = C.Reads.current;
+        C.Reads.current = null;
+        defer C.Reads.current = reads;
         C.layOut(decls);
         for (job.prefix..decls.len) |i| {
             if (C.tooBig(decls, Type.ofNamed(@intCast(i)))) return .{ .code = "type-too-big" };

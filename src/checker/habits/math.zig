@@ -428,6 +428,7 @@ pub fn powerLoop(c: *Checker, ty: []const u8, count: []const u8, x: []const u8) 
 
 fn write(c: *Checker, r: *ast.Power, why: []const u8, fix: Checker.Fix) !void {
     r.written = .{ .message = try c.print("{s}: {s}", .{ ast.power_message, why }), .fix = fix.text, .edit = fix.edit };
+    try @import("../../result_hashes.zig").noteDiagnostic();
 }
 
 /// The type of `x`, an operand of `**`, checked alone; null for a literal, which takes

@@ -689,6 +689,13 @@ def holes():
         'util/src/util.kova': H2_OLD,
     }
 
+    # An extra slot moves the display entry used by the inherited format dispatch.
+    dispatch = WITNESS.replace('    return "${s.area()}"', '    var out = ""\n    s.format(mut out)\n    return out')
+    wider = (dispatch.replace('interface Shape {', 'interface Shape {\n    fn (s: Self).size() u32')
+             + '\nfn (s: Square).size() u32 {\n    return s.side\n}\n')
+    # Recovery treats the reserved word as a reference to the refused constant,
+    # even before its declaration. Without it the very same token is a literal.
+    answer = 'pub fn answer() bool {\n    return true\n}\n'
     one = lambda text, name="shop": {"pkg/kova.toml": TOML.format(name), "pkg/src/main.kova": text}
     crc = lambda export: {**one(CRC), 'pkg/src/io.kova': export}
     array = H7_MAIN.replace('List<kinds::P>', 'List<[2]kinds::P>').replace('xs->push(p)', 'xs->push([p, p])')
@@ -707,6 +714,7 @@ def holes():
         "operator-budget": (operator_budget(0), operator_budget(16), ["build"]),
         "H5a": (one(PICK.format("")), one(PICK.format("    // one\n\n    // two\n")), ["build"]),
         "H6": (one(H6.format("missing(1)")), one(H6.format("1")), ["build"]),
+        "reserved-name": (one(answer + "\nconst true: u32 = 1\n"), one(answer), ["check"]),
         "inferred-import": (inferred(""), inferred(" as other"), ["build"]),
         "public-import": (private, {**private, 'api/kova.toml': TOML.format('api') + 'public = ["util"]\n'}, ["check"]),
         "direct-import": (transitive, {**transitive, 'pkg/kova.toml': app + util}, ["check"]),
@@ -724,6 +732,7 @@ def holes():
         "twin-path": (one(TWIN_PATH.replace("{0}", "")), one(TWIN_PATH.replace("{0}", "#also_mut\n")), ["check"]),
         "optional-default": (one(OPTIONAL_DEFAULT), one(OPTIONAL_DEFAULT.replace("= 1,", "= 2,")), ["build"]),
         "generic-default": (one(GENERIC_DEFAULT), one(GENERIC_DEFAULT.replace("= 1", "= 2")), ["build"]),
+        "format-dispatch": (one(dispatch), one(wider), ["build"]),
         "witness-display": (one(WITNESS), one(WITNESS.replace("${s.area()}", "${s}")), ["build"]),
         "H7": (h7("", ""), h7("\n    pub y: u32,", ", y: 2"), ["build"]),
         "H7-array": (h7("", "", array), h7("\n    pub y: u32,", ", y: 2", array), ["build"]),

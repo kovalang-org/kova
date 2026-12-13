@@ -1557,7 +1557,9 @@ fn exprOf(c: *Checker, e: *const ast.Expr, want: ?Type) error{OutOfMemory}!*C.Ex
                 if (want) |w| if (w.isOptional()) return c.new(w, .null);
                 return c.err_expr;
             }
-            if (ast.isTypeShaped(name)) if (try c.variantFix(name, want) != null) {
+            // A failed declaration already explains the use. Don't search
+            // unrelated enums for a spelling suggestion in that case.
+            if (ast.isTypeShaped(name) and !c.file.erred(name)) if (try c.variantFix(name, want) != null) {
                 try c.bareVariant(e, name, want);
                 return c.err_expr;
             };

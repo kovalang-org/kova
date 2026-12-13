@@ -45,6 +45,12 @@ def witness(case, before, after):
         if not any(r.name in old and old[r.name].changed(r) for r in after.rows.values()):
             raise RuntimeError(f'{case}: intended edit had no effect on {symbol}')
 
+    if case == 'reserved-name':
+        if not any(r.name.endswith(':answer') and r.diagnostics for r in before.rows.values()):
+            raise RuntimeError('missing diagnostic for the refused constant in answer')
+        if not any(r.name.endswith(':answer') and r.publish for r in after.rows.values()):
+            raise RuntimeError('expected a clean answer for the literal')
+        return
     if case == 'early-error':
         if not any(r.name.endswith(':bad') and r.diagnostics for r in before.rows.values()):
             raise RuntimeError('missing declaration error in bad')
@@ -145,7 +151,7 @@ def witness(case, before, after):
         'inline-operator': 'N4:main', 'std-operator': 'Delay + std::Duration', 'std-reader': 'Input4:read', 'std-default': 'N4:main',
         'H1': 'N4:main', 'H2': 'N4:main', 'H3': 'Payment9:serialize', 'H4': 'Money6:joined',
         'derived-equality': 'N4:main', 'declared-equality': 'N4:main',
-        'custom-display': 'N4:main', 'library-instance': 'N4:main',
+        'custom-display': 'N4:main', 'library-instance': 'N4:main', 'format-dispatch': 'Shape6:format',
         'H5a': 'N4:pick', 'H7': 'List4:push', 'H7-array': 'List4:push',
         'N1-cleanup-ids': 'N4:main', 'recursive-visit': 'N4:main',
         'optional-default': 'N4:main', 'generic-default': 'N4:main', 'witness-display': 'core witness|',
@@ -171,7 +177,7 @@ def fixed(kova):
             for i, tree in enumerate((before, after)):
                 with tempfile.TemporaryDirectory() as tmp:
                     write(Path(tmp), tree)
-                    rows.append(results.dump(kova, Path(tmp) / 'pkg', form, clean=case not in ('H6', 'early-error', 'twin-path') or i == 1))
+                    rows.append(results.dump(kova, Path(tmp) / 'pkg', form, clean=case not in ('H6', 'early-error', 'reserved-name', 'twin-path') or i == 1))
             witness(case, *rows)
             yield case + '/' + form, results.compare(*rows)
     with tempfile.TemporaryDirectory() as tmp:
