@@ -84,14 +84,22 @@ const Budget = struct {
 };
 
 /// Development uses only direct calls to prebuilt small operator leaves.
-/// Reuse the splice but skip loop placement and callback specialisation.
-pub fn operators(a: A, strings: A, ix: *const Ix.Index, variants: *const Operators, counts: *Counts) !?G.Graph {
-    const g = ix.g;
-    if (g.trace == .none or g.shape.foreign or g.sanitize != .none) return null;
+pub fn hasOperatorCandidate(g: *const G.Graph, variants: *const Operators) bool {
+    if (variants.count() == 0 or g.trace == .none or g.shape.foreign or g.sanitize != .none) return false;
     // A later call (including a cleanup or iterator continuation) can panic
     // under a new frame without giving this frame a new line. Conservatively
     // keep the calls in such bodies rather than write trace sites on hot edges.
-    for (g.insts.items) |inst| if (observesPriorSite(inst.op)) return null;
+    var found = false;
+    for (g.insts.items) |inst| {
+        if (observesPriorSite(inst.op)) return false;
+        if (!found and inst.op == .call) found = variants.contains(inst.op.call.callee);
+    }
+    return found;
+}
+
+/// Reuse the splice but skip loop placement and callback specialisation.
+pub fn operators(a: A, strings: A, ix: *const Ix.Index, variants: *const Operators, counts: *Counts) !?G.Graph {
+    const g = ix.g;
     var budget: Budget = .{};
     var cuts: std.ArrayList(Cut) = .empty;
     const inputs: Inputs = .{ .ix = ix };

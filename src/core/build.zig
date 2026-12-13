@@ -134,9 +134,9 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     for (witnesses[0..p.witness_tables.items.len], p.witness_tables.items) |*n, witness| n.* = witness.name;
     if (p.testImage()) witnesses[p.witness_tables.items.len] = plan.tests_table_name;
     var optimiser: Opt.Driver = .{ .config = p.optimise };
-    if (p.operators.items.len != 0) optimiser.config.passes = .initMany(&.{ .@"inline", .@"promote-after-inline", .@"simplify-after-promote" });
+    if (p.optimise.dev_operators) optimiser.config.passes = .initMany(&.{ .@"inline", .@"promote-after-inline", .@"simplify-after-promote" });
     var operators: Inline.Operators = .empty;
-    var operator_store: Variant.Store = .init(p.operators.items.len);
+    var operator_store: Variant.Store = .{};
     defer operator_store.deinit();
     var work: Opt.Work = .{};
     defer work.deinit();
@@ -341,7 +341,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         const slots = try tmp.alloc(?image.Name, witness.methods.len + witness.bases.len + witness.display.len);
         for (slots[0..witness.methods.len], witness.methods) |*n, method| n.* = if (method) |m| m.name else null;
         for (slots[witness.methods.len..][0..witness.bases.len], witness.bases) |*n, witness_base| n.* = witnesses[@backingInt(p.witness_index.get(witness_base).?)];
-        for (slots[witness.methods.len + witness.bases.len ..], witness.display) |*n, entry| n.* = if (entry) |i| names[p.displayBase() + i] else null;
+        for (slots[witness.methods.len + witness.bases.len ..], witness.display) |*n, i| n.* = names[p.displayBase() + i];
         if (!try reuse(sink, witness.name)) try sink.witness(p, witness.name, slots);
         for (witness.methods) |method| if (method) |m| {
             if (try reuse(sink, m.name)) continue;
@@ -544,13 +544,12 @@ const Compile = struct {
         // audit, allocation check and trace-line rule stay Debug/-Dverify-lowered.
         const checker: Checker = .{ .c = c, .name = name };
         const ix = try checker.verify(g, null);
-        if (c.p.operators.items.len != 0 and try @import("../result_hashes.zig").noteOperators(c.p, name, g, c.operators)) {
-            if (try reuse(sink, name)) return;
-        }
         const out = if (c.optimiser) |o| out: {
-            if (c.operators.count() != 0 and g.trace != .none)
-                break :out (try o.run(c.work, ix, checker, c.operators)).g;
-            break :out (try o.run(c.work, ix, checker, {})).g;
+            if (!o.config.dev_operators) break :out (try o.run(c.work, ix, checker, {})).g;
+            if (c.p.operators.items.len == 0) break :out g;
+            if (try @import("../result_hashes.zig").noteOperators(c.p, name, g) and try reuse(sink, name)) return;
+            if (!Inline.hasOperatorCandidate(g, c.operators)) break :out g;
+            break :out (try o.run(c.work, ix, checker, c.operators)).g;
         } else g;
         try sink.body(out, name, visibility, c.bindings.*, c.p);
     }

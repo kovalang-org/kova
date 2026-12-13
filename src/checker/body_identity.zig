@@ -139,7 +139,11 @@ fn writeType(w: *Writer, types: []const TypeInfo, t: Type) Error!bool {
         w.writeByte(if (r.function != null) 'Q' else 'C') catch return error.OutOfMemory;
         part(w, header.package) catch return error.OutOfMemory;
         part(w, header.name) catch return error.OutOfMemory;
-        if (r.function) |ft| return writeForeignFunction(w, header.table, ft);
+        if (r.function) |ft| {
+            if (!try writeForeignFunction(w, header.table, ft))
+                opaqueCallback(w, header.table, ft) catch return error.OutOfMemory;
+            return true;
+        }
         foreignRecordName(w, header.table, r.spelling) catch return error.OutOfMemory;
         return true;
     }
@@ -166,6 +170,48 @@ fn foreignRecordName(w: *Writer, table: *const foreign.Table, spelling: []const 
     }
     const path = spelling[end..];
     try w.print("{d}:{s}{s}", .{ canonical.len + path.len, canonical, path });
+}
+
+// A callback with an unsupported parameter or result can still be held and
+// passed to generics. `fn_pointers.one` keeps such signatures distinct even
+// when spelled alike. After the unsupported tag, name the exact occurrence
+// by its path back to a declaration, never by the order it was requested.
+fn opaqueCallback(w: *Writer, table: *const foreign.Table, ft: *const foreign.FnType) Writer.Error!void {
+    for (table.typedefs.keys(), table.typedefs.values()) |name, td| {
+        if (try callbackPath(w, td.type, ft)) return w.print("T{d}:{s}", .{ name.len, name });
+    }
+    for (table.records.keys(), table.records.values()) |name, record| {
+        for (record.fields) |field| if (try callbackPath(w, field.type, ft)) {
+            try w.writeByte('M');
+            try foreignRecordName(w, table, name);
+            return part(w, field.name);
+        };
+    }
+    for (table.functions.keys(), table.functions.values()) |name, f| {
+        // The direct-call signature and the address's type have separate nodes.
+        if (try callbackPath(w, .{ .function = f.type }, ft)) return w.print("F{d}:{s}", .{ name.len, name });
+        if (try signaturePath(w, f.params, f.result, ft)) return w.print("D{d}:{s}", .{ name.len, name });
+    }
+    unreachable; // C callback types come from this header's table.
+}
+
+fn callbackPath(w: *Writer, t: foreign.CType, ft: *const foreign.FnType) Writer.Error!bool {
+    return switch (t) {
+        .pointer => |p| callbackPath(w, p.to.*, ft),
+        .array => |a| callbackPath(w, a.item.*, ft),
+        .function => |f| f == ft or try signaturePath(w, f.params, f.result, ft),
+        else => false,
+    };
+}
+
+fn signaturePath(w: *Writer, params: []const foreign.CType, result: foreign.CType, ft: *const foreign.FnType) Writer.Error!bool {
+    for (params, 0..) |param, i| if (try callbackPath(w, param, ft)) {
+        try w.print("p{d}:", .{i});
+        return true;
+    };
+    if (!try callbackPath(w, result, ft)) return false;
+    try w.writeByte('r');
+    return true;
 }
 
 fn writeForeignFunction(w: *Writer, table: *const foreign.Table, ft: *const foreign.FnType) Error!bool {

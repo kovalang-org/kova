@@ -573,8 +573,8 @@ fn factor() u8 {
 
 
 def operator_budget(count):
-    # Each instance retains the panic literal. Sixteen other instances fill
-    # the 8 MiB budget before points, without changing its operator's body.
+    # Sixteen extra instances would consume an image-wide 8 MiB budget
+    # in panic literals alone. They must not change the code of points.
     op = SCORE.replace('Score', 'Score<T>').replace('    return', '''    if a.v == b.v {
         panic("%s")
     }

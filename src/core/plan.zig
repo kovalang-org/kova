@@ -148,7 +148,6 @@ pub const Public = struct { function: u32, name: image.Name, entry: ?CEntry = nu
 /// A Kova function's C entry: its C prototype and how its lanes reach the private formals.
 pub const CEntry = struct { shape: G.Shape, recipe: Inbound.Recipe };
 const Inbound = @import("c_entry.zig");
-const InterfaceDisplay = struct { iface: u32, literal: bool };
 /// What core can't build yet. `function`: the body it is in, where known. A reason that names a limit of the target, not of core, is
 /// one of `target_limits`.
 pub const Gap = struct {
@@ -186,9 +185,6 @@ pub const Plan = struct {
     entries: std.ArrayList(Entry) = .empty,
     operators: std.ArrayList(G.Entry) = .empty,
     index: std.AutoHashMapUnmanaged(u32, G.Entry) = .empty,
-    /// Functions named by their checker identity (`kova` scope), as old
-    /// lowering names them, so symbol tables and tools read them.
-    identities: std.StringHashMapUnmanaged(u32) = .empty,
     gaps: std.ArrayList(Gap) = .empty,
     covered: usize = 0,
     unresolved: std.ArrayList(Gap) = .empty,
@@ -215,11 +211,6 @@ pub const Plan = struct {
     display_index: Display.Index = .empty,
     display_book: ValueWalk.Book = .{},
     display_entries: std.ArrayList(DisplayEntry) = .empty,
-    /// Interfaces (by type index) whose values display in a form: every
-    /// reached table of that interface holds the implementing type's entry.
-    interface_displays: std.AutoHashMapUnmanaged(InterfaceDisplay, void) = .empty,
-    /// Interface displays reached while planning recipes, required after.
-    display_dynamic: std.ArrayList(InterfaceDisplay) = .empty,
     sanitizer: G.Sanitizer = .none,
     /// Development tier: user functions keep named trace frames.
     trace: bool = false,
@@ -264,7 +255,7 @@ pub const Plan = struct {
     partial: std.AutoHashMapUnmanaged(Parts.Key, *const Parts.Tree) = .empty,
     witness_tables: std.ArrayList(W.Table) = .empty,
     witness_index: std.AutoHashMapUnmanaged(u32, G.Witness) = .empty,
-    /// Every name `internalName` gave: recipes, closures and witness tables.
+    /// Checked functions and the names derived from them and their types.
     internal_names: image.NameMap(void) = .empty,
     clones: std.AutoHashMapUnmanaged(C.Type, void) = .empty,
     clone_index: std.AutoHashMapUnmanaged(C.Type, ?Clone.Op) = .empty,
@@ -453,7 +444,6 @@ pub const Plan = struct {
     /// A use site's display: planned, with everything it reaches planned too.
     fn requireDisplay(p: *Plan, key: Display.Key) Error!?u32 {
         const id = try p.internDisplay(key);
-        while (p.display_dynamic.pop()) |form| try p.requireInterfaceDisplay(form.iface, form.literal);
         return if (try p.display_book.settle(p.a, id)) id else null;
     }
 
@@ -475,8 +465,6 @@ pub const Plan = struct {
         }
         p.display_entries.items[id].step = step;
         p.display_book.define(id, children, step != null);
-        // Filled once this use site's recipes are all defined.
-        if (step != null and step.? == .dynamic) try p.display_dynamic.append(p.a, .{ .iface = key.ty.source.namedIndex().?, .literal = key.literal });
         return id;
     }
 
@@ -493,24 +481,6 @@ pub const Plan = struct {
         return .{ .custom = .{ .callee = p.index.get(f).?, .formal = formal } };
     }
 
-    /// Fills this display form's word in every table of the interface,
-    /// those reached so far and those reached later.
-    fn requireInterfaceDisplay(p: *Plan, iface: u32, literal: bool) Error!void {
-        if ((try p.interface_displays.getOrPut(p.a, .{ .iface = iface, .literal = literal })).found_existing) return;
-        var tables = p.witness_index.iterator();
-        while (tables.next()) |row| if (p.module.tables[row.key_ptr.*].iface == iface)
-            try p.tableDisplay(row.key_ptr.*, row.value_ptr.*, literal);
-    }
-
-    fn tableDisplay(p: *Plan, table: u32, witness: G.Witness, literal: bool) Error!void {
-        const impl = p.module.tables[table].impl;
-        const observation = try @import("../result_hashes.zig").watchDisplay(impl);
-        defer if (observation) |watcher| watcher.end();
-        const index = try p.requireDisplay(.{ .ty = .{ .source = impl }, .literal = literal }) orelse
-            return p.gap(try p.typeKey(impl), null, "literal format layout");
-        p.witness_tables.items[@backingInt(witness)].display[@intFromBool(literal)] = index;
-    }
-
     pub fn request(p: *Plan, function: u32) !void {
         const slot = try p.index.getOrPut(p.a, function);
         if (slot.found_existing) return;
@@ -518,22 +488,15 @@ pub const Plan = struct {
         const f = p.module.functionAt(function);
         const operator = p.optimise.dev_operators and f.declared_operator;
         if (operator) try p.operators.append(p.a, slot.value_ptr.*);
-        const identity = f.identity;
-        const named = if (identity) |key| !(try p.identities.getOrPut(p.a, key)).found_existing else false;
-        if (named) p.identities.getPtr(identity.?).?.* = function;
+        const identity = f.identity orelse std.debug.panic("core: missing identity for function {s}", .{f.name});
         try p.entries.append(p.a, .{
             .function = function,
             .dev_operator = operator,
-            .name = if (named)
-                .{ .scope = "kova", .spelling = try p.a.dupeSentinel(u8, identity.?, 0) }
-            else
-                .{ .scope = "core function", .spelling = try std.fmt.allocPrintSentinel(p.a, "f{d}", .{function}, 0) },
+            .name = try p.registerName("kova", try p.a.dupeSentinel(u8, identity, 0)),
         });
     }
 
-    /// The spelling of requested `function`'s name: its identity where it has one, so a name
-    /// made from it, ended by it, stays the same when code is added elsewhere, as a function's
-    /// index doesn't (a test's is the module's function count plus its ordinal).
+    /// The requested function's checker identity, stable across unrelated edits.
     pub fn linkSpelling(p: *const Plan, function: u32) [:0]const u8 {
         return p.entries.items[@backingInt(p.index.get(function).?)].name.spelling;
     }
@@ -924,8 +887,8 @@ pub const Plan = struct {
     /// declared or instantiated elsewhere changes, with the bytes of every test that reaches a
     /// recipe named by it (`driver/test_cache.zig`). No spelling is the start of another, so
     /// one followed by more text is read back one way: `?` and an optional's item, `!` and a
-    /// result's value and error, `B` and a built-in's length-prefixed tag, a declared type's
-    /// identity length-prefixed, or `#` and its index where it has none (a synthetic type).
+    /// result's value and error, `B` and a built-in's length-prefixed tag, or a declared
+    /// type's length-prefixed identity.
     fn writeType(p: *const Plan, w: *std.Io.Writer, ty: C.Type) std.Io.Writer.Error!void {
         if (ty.isOptional()) {
             try w.writeByte('?');
@@ -940,27 +903,25 @@ pub const Plan = struct {
             const tag = @tagName(ty);
             return w.print("B{d}:{s}", .{ tag.len, tag });
         };
-        const identity = p.module.typeAt(i).identity orelse return w.print("#{d}:", .{i});
+        const decl = p.module.typeAt(i);
+        const identity = decl.identity orelse std.debug.panic("core: missing identity for type {s}", .{decl.name});
         try w.print("{d}:{s}", .{ identity.len, identity });
     }
 
     /// An internal definition's name: `spelling`, made of fixed-form parts (numbers, tags,
     /// `writeType`'s spellings) and ended by at most one identity of another kind (a
-    /// function's link spelling), so no two keys give one spelling. Two keys can still meet
-    /// only if the checker gave two types one identity, which it never should: a checked
-    /// build of `kova` panics, so the cases catch it; another names the second `~` and a
-    /// count, which no spelling starts, as a name defined twice would be refused by the loader.
-    /// The count is a running number, so its users miss cached passes, but stay right.
+    /// function's link spelling), so no two keys give one spelling.
     fn internalName(p: *Plan, scope: []const u8, comptime fmt: []const u8, args: anytype) Error!image.Name {
         var text: std.Io.Writer.Allocating = .init(p.a);
         text.writer.print(fmt, args) catch return error.OutOfMemory;
-        const name: image.Name = .{ .scope = scope, .spelling = text.toOwnedSliceSentinel(0) catch return error.OutOfMemory };
-        const slot = try p.internal_names.getOrPut(p.a, name);
-        if (!slot.found_existing) return name;
-        if (std.debug.runtime_safety) std.debug.panic("core: two internal definitions named {s}|{s}", .{ scope, name.spelling });
-        const fallback: image.Name = .{ .scope = scope, .spelling = try std.fmt.allocPrintSentinel(p.a, "~{d}", .{p.internal_names.count()}, 0) };
-        try p.internal_names.putNoClobber(p.a, fallback, {});
-        return fallback;
+        return p.registerName(scope, text.toOwnedSliceSentinel(0) catch return error.OutOfMemory);
+    }
+
+    fn registerName(p: *Plan, scope: []const u8, spelling: [:0]const u8) Error!image.Name {
+        const name: image.Name = .{ .scope = scope, .spelling = spelling };
+        if ((try p.internal_names.getOrPut(p.a, name)).found_existing)
+            std.debug.panic("core: two internal definitions named {s}|{s}", .{ scope, spelling });
+        return name;
     }
 
     const TypeSpelling = struct {
@@ -1268,14 +1229,7 @@ pub const Plan = struct {
         };
         for (p.imports.items) |r| if (eq.eql(r.name, n)) return true;
         for (p.callbacks.items) |r| if (eq.eql(r.name, n)) return true;
-        const i = if (std.mem.eql(u8, n.scope, "kova"))
-            p.identities.get(n.spelling) orelse return false
-        else if (std.mem.eql(u8, n.scope, "core function") and n.spelling.len > 1 and n.spelling[0] == 'f')
-            std.fmt.parseInt(u32, n.spelling[1..], 10) catch return false
-        else
-            return false;
-        const e = p.index.get(i) orelse return false;
-        return eq.eql(p.entries.items[@backingInt(e)].name, n);
+        return false;
     }
 };
 
@@ -1693,8 +1647,6 @@ fn discover(p: *Plan) !void {
             };
             if (entry.shape == null) try p.gap(f.name, null, "entry recipe");
             try p.discoveryRecipe("dispatch:{s}", .{f.identity orelse f.name});
-            // Planning display entries can request functions, which moves `entry`.
-            if (entry.display_word != null) try p.requireInterfaceDisplay(f.dispatch_signature.?.formals[0].source.namedIndex().?, false);
         } else if (@import("../instances.zig").HeapCheck.of(f.in_std, f.file, f.name)) |kind| {
             const entry = &p.entries.items[i];
             if (f.body.facts) |facts| if (f.params == 1 and f.ret == null) {
@@ -2697,13 +2649,21 @@ const Scan = struct {
         const name = try p.internalName(W.table_scope, "w{f}{f}", .{ p.typeSpelling(.ofNamed(table.iface)), p.typeSpelling(table.impl) });
         const methods = try p.a.alloc(?W.Method, table.fns.len);
         @memset(methods, null);
-        try p.witness_tables.append(p.a, .{ .name = name, .methods = methods, .bases = table.bases });
-        for ([_]bool{ false, true }) |literal| if (p.interface_displays.contains(.{ .iface = table.iface, .literal = literal }))
-            try p.tableDisplay(index, witness, literal);
         const impl = try p.typeKey(table.impl);
         try p.discoveryRecipe("witness:{s}:{s}", .{ iface.identity orelse iface.name, impl });
-        try p.discoverFormat(table.impl, false);
-        try p.discoverFormat(table.impl, true);
+        // A table's fixups depend only on its types, not on which forms
+        // callers in this image happen to display.
+        var display: [2]u32 = undefined;
+        {
+            const observation = try @import("../result_hashes.zig").watchDisplay(table.impl);
+            defer if (observation) |watcher| watcher.end();
+            for ([_]bool{ false, true }, &display) |literal, *entry| {
+                try p.discoverFormat(table.impl, literal);
+                entry.* = try p.internDisplay(.{ .ty = .{ .source = table.impl }, .literal = literal });
+                if (!try p.display_book.settle(p.a, entry.*)) try p.gap(impl, null, "literal format layout");
+            }
+        }
+        try p.witness_tables.append(p.a, .{ .name = name, .methods = methods, .bases = table.bases, .display = display });
         for (table.fns, iface.interface.?.slots, methods, 0..) |method, dispatch, *recipe, slot| if (method) |function| {
             try p.request(function);
             const f = p.module.functionAt(function).*;

@@ -35,3 +35,8 @@ static inline wide_fn get_wide(void) { return wide_add; }
 static inline long_fn get_long(void) { return 0; }
 static inline int64_t apply_wide(wide_fn f, int64_t n) { return f(n); }
 unsigned long long unsigned_wide_add(unsigned long long n);
+
+typedef long double (*convert_fn)(long double);
+typedef long double (*other_fn)(long double);
+struct converters { convert_fn first, second; };
+static inline convert_fn no_converter(void) { return 0; }

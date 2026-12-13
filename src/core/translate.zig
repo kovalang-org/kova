@@ -667,11 +667,10 @@ const Translate = struct {
 
     /// Under the checking heap, the line of the raw-pointer read or write whose code starts
     /// next, which a fault on a freed block names (`G.Graph.access_lines`). A body a pass may
-    /// edit records none: the optimiser runs on every body when a pass is on or a development
-    /// build inlines operators (`build.zig`).
+    /// edit records none. Development operator inlining is off under the checking heap.
     fn accessLine(t: *Translate, at: ?*const C.Loc) !void {
         const loc = at orelse return;
-        if (!t.p.checked_heap or t.p.optimise.on() or t.p.operators.items.len != 0 or t.g.trace != .linked or loc.in_std) return;
+        if (!t.p.checked_heap or t.p.optimise.on() or t.g.trace != .linked or loc.in_std) return;
         try t.g.access_lines.append(t.g.a, .{ .inst = @intCast(t.g.insts.items.len), .site = site(loc.*) });
     }
 

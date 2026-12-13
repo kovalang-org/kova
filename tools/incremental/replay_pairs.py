@@ -84,6 +84,9 @@ def witness(case, before, after):
     if case == 'operator-budget':
         shared(':points', check=True)
         shared('Score<T> + Score<T>1:B2:u8')
+        shared('N6:points')
+    if case == 'witness-display':
+        shared('core witness|')
     if case == 'operator-dispatch':
         shared('core witness method|')
         shared('N4:read')
@@ -98,7 +101,7 @@ def witness(case, before, after):
     # Require a key change even when the generated code stays identical.
     rekey = {'std-context': 'N9:member_in', 'std-export': 'N15:by_instructions',
              'std-operator': 'N4:main', 'inline-operator': 'N4:main', 'operator-leaf': 'N4:main',
-             'operator-budget': 'N6:points', 'operator-derived': 'core key|equal.', 'ctx-header': 'string4:trim'}
+             'operator-derived': 'core key|equal.', 'ctx-header': 'string4:trim'}
     if case in rekey:
         symbol = rekey[case]
         keys = [{k for k, r in d.rows.items() if symbol in r.name} for d in (before, after)]
@@ -152,7 +155,7 @@ def witness(case, before, after):
     if case == 'ctx-file-order':
         shared('N4:pick')
     changed({
-        'operator-dispatch': 'Score5:total', 'operator-order': 'N5:later', 'operator-budget': 'N6:points',
+        'operator-dispatch': 'Score5:total', 'operator-order': 'N5:later', 'operator-budget': 'N4:main',
         'operator-leaf': 'N4:main', 'operator-default': 'N7:initial', 'operator-overload': 'N4:main',
         'operator-added': 'core key|equal.', 'operator-derived': 'Rank == Rank',
         'inline-operator': 'N4:main', 'std-operator': 'Delay + std::Duration', 'std-reader': 'Input4:read', 'std-default': 'N4:main',
@@ -163,7 +166,7 @@ def witness(case, before, after):
         'custom-display': 'N4:main', 'library-instance': 'N4:main', 'format-dispatch': 'Shape6:format',
         'H5a': 'N4:pick', 'H7': 'List4:push', 'H7-array': 'List4:push',
         'N1-cleanup-ids': 'N4:main', 'recursive-visit': 'N4:main',
-        'optional-default': 'N4:main', 'generic-default': 'N4:main', 'witness-display': 'core witness|',
+        'optional-default': 'N4:main', 'generic-default': 'N4:main', 'witness-display': 'N4:show',
         'ctx-comment-top': 'N4:pick', 'ctx-line-above': 'N5:total', 'ctx-file-renamed': 'N2:at',
         'ctx-file-order': 'N2:at', 'ctx-system-link': 'N4:main', 'ctx-header': 'N4:main',
         'ctx-use': 'N4:main', 'path dependency': 'N4:pick',

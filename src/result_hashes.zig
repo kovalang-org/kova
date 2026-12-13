@@ -43,7 +43,7 @@ pub const State = struct {
     functions: image.NameMap(u32) = .empty,
     recipes: image.NameMap(fp.Body) = .empty,
     image_key: ?store.Key = null,
-    operator_calls: image.NameMap([]const OperatorCall) = .empty,
+    operator_calls: image.NameMap([]const u32) = .empty,
     files: std.StringHashMapUnmanaged([]const Span) = .empty,
     by_label: std.StringHashMapUnmanaged(store.Key) = .empty,
     /// Formatting precedes checking. Keep its input distinct from the clean
@@ -516,17 +516,13 @@ pub fn prepareRecipes(p: *const plan.Plan) !void {
         const r = p.witness_tables.items[@backingInt(row.value_ptr.*)];
         const table = p.module.tables[row.key_ptr.*];
         const key = try recipeKey(keys, &.{ .ofNamed(table.iface), table.impl });
-        // The table, unlike its method adapters, depends on which display
-        // slots the whole image requests. Never hash image-local indices.
-        var slots = store.KeyBuilder.init(key.key, "witness slots", "1");
-        for (r.display) |entry| slots.add(if (entry) |i| p.display_entries.items[i].name.spelling else "");
-        try recipes.put(s.a, r.name, .{ .key = slots.finish(), .roots = key.roots });
+        try recipes.put(s.a, r.name, key);
         for (r.methods) |method| if (method) |m| try recipes.put(s.a, m.name, key);
     }
 }
 
-/// Populating a witness display slot plans a recipe for the implementing
-/// type, not for the body that happened to request interface formatting.
+/// A witness's display recipes belong to the implementing type, not the
+/// body that happened to request the table.
 pub fn watchDisplay(impl: C.Type) !?*Scope {
     const s = active orelse return null;
     if (!s.contain) return null;
@@ -550,23 +546,21 @@ fn eligible(keys: *const fp.Keys, body: *const fp.Body) bool {
     return true;
 }
 
-const OperatorCall = struct { function: u32, available: bool };
-
 /// The unoptimised graph depends on declarations, not other bodies. Only a
 /// graph without direct operator calls can publish under the early probe key.
 /// Discover the rest here, including calls in generated code and operators
-/// declined as leaves. The shared variant budget can change availability.
-pub fn noteOperators(p: *const plan.Plan, name: image.Name, g: *const @import("core/graph.zig").Graph, variants: *const @import("core/opt/inline.zig").Operators) !bool {
+/// declined as leaves. Eligibility depends only on the operator's body.
+pub fn noteOperators(p: *const plan.Plan, name: image.Name, g: *const @import("core/graph.zig").Graph) !bool {
     const s = active orelse return false;
     if (!s.dumping and s.store_handle == null) return false;
-    var calls: std.ArrayList(OperatorCall) = .empty;
+    var calls: std.ArrayList(u32) = .empty;
     for (g.insts.items) |inst| {
         if (inst.op != .call) continue;
         const callee = inst.op.call.callee;
         const i = @backingInt(callee);
         if (i >= p.entries.items.len) continue;
         const entry = p.entries.items[i];
-        if (entry.dev_operator) try calls.append(s.a, .{ .function = entry.function, .available = variants.contains(callee) });
+        if (entry.dev_operator) try calls.append(s.a, entry.function);
     }
     if (calls.items.len == 0) return false;
     try s.operator_calls.put(s.a, name, calls.items);
@@ -592,11 +586,10 @@ pub fn fragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
     k.add(&body.key);
     k.add(own.scope);
     k.add(own.spelling);
-    if (s.operator_calls.get(own)) |calls| for (calls) |call| {
-        const op = keys.body(call.function);
+    if (s.operator_calls.get(own)) |calls| for (calls) |function| {
+        const op = keys.body(function);
         if (!eligible(keys, op)) return null;
         k.add(&op.key);
-        k.add(&.{@intFromBool(call.available)});
     };
     return k.finish();
 }

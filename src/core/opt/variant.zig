@@ -129,7 +129,7 @@ pub const Store = struct {
 
     pub fn keepForCall(s: *Store, ix: *const Ix.Index, result_home: bool) A.Error!?*const Variant {
         if (ix.g.trace != .none or !fits(ix.g)) return null;
-        return s.keepGraph(ix, result_home);
+        return s.keepGraph(ix, result_home, s.limit - s.units);
     }
 
     pub fn keepOperator(s: *Store, ix: *const Ix.Index) A.Error!?*const Variant {
@@ -151,10 +151,12 @@ pub const Store = struct {
             var buf: [2]G.Block = undefined;
             for (Ix.successors(term, &buf)) |to| if (ix.rank[n(to)] <= ix.rank[n(b)]) return null;
         }
-        return s.keepGraph(ix, false);
+        // Bound retained literals per leaf, not per image: unrelated
+        // operators must not change which calls a development body splices.
+        return s.keepGraph(ix, false, 32 * 1024);
     }
 
-    fn keepGraph(s: *Store, ix: *const Ix.Index, result_home: bool) A.Error!?*const Variant {
+    fn keepGraph(s: *Store, ix: *const Ix.Index, result_home: bool, limit: u64) A.Error!?*const Variant {
         const g = ix.g;
         if (g.shape.foreign or g.sanitize != .none) return null;
         var slot_bytes: u64 = 0;
@@ -221,7 +223,7 @@ pub const Store = struct {
         };
         // Size the allocation and charge the graph budget in the same walk.
         // A giant static literal can fit the instruction limit, not this cap.
-        var count: Freeze = .{ .limit = s.limit - s.units };
+        var count: Freeze = .{ .limit = limit };
         _ = count.save(variant, s.arena.allocator()) catch {
             s.capped += 1;
             return null;

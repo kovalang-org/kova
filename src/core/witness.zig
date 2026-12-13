@@ -14,9 +14,8 @@ pub const Table = struct {
     name: image.Name,
     methods: []?Method,
     bases: []const u32,
-    /// Display entries (text, then literal) for the implementing type, when
-    /// a value of this interface is displayed in that form.
-    display: [2]?u32 = .{ null, null },
+    /// Display entries (text, then literal) for the implementing type.
+    display: [2]u32,
 };
 
 pub const Method = struct {
