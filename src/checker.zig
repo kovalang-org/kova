@@ -715,7 +715,7 @@ pub fn writtenMethods(
 }
 
 /// Resolve one side without running any body or publishing a cache result.
-fn passOne(arena: Allocator, input: []const Unit, std_modules: []const []const u8, diags: *diag.List, options: CheckOptions, prefix: ?*const Table) !?*declarations.Collected {
+pub fn passOne(arena: Allocator, input: []const Unit, std_modules: []const []const u8, diags: *diag.List, options: CheckOptions, prefix: ?*const Table) !?*declarations.Collected {
     const start = diags.items.items.len;
     const modules = try arena.create(Modules);
     modules.* = try .of(arena, std_modules, input);

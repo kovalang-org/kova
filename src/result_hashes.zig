@@ -667,7 +667,7 @@ fn hashSymbol(h: *Blake3, sym: image.Symbol) void {
     h.update(&.{0});
 }
 
-fn recipeKey(keys: *const fp.Keys, args: []const C.Type) !fp.Body {
+pub fn recipeKey(keys: *const fp.Keys, args: []const C.Type) !fp.Body {
     var b = store.KeyBuilder.init(keys.base, "recipe", "1");
     var roots: std.ArrayList(u32) = .empty;
     for (args) |arg| try keys.argument(&b, arg, &roots);

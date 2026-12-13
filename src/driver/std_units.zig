@@ -435,6 +435,7 @@ test "two packages in either order share read-only library templates and synthet
     const protect = std.c.mprotect;
     try std.testing.expectEqual(0, protect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, .{ .READ = true }));
     defer std.debug.assert(protect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, .{ .READ = true, .WRITE = true }) == 0);
+    try @import("../checker/world_tests.zig").edits(a, prefix);
     var baseline: ?[]const @import("../checked.zig").Function = null;
     var keys: []const @import("../checker/fingerprints.zig").Body = &.{};
     // main is the first package function in both. Reader and get also name

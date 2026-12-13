@@ -320,6 +320,32 @@ pub const Graph = struct {
         }
     }
 
+    /// A dictionary key names a declaration independently of its resolved
+    /// contents. In particular, adding an overload must not renumber its peers.
+    pub fn logical(g: *Graph, v: u32) Fp {
+        if (v < g.n_types) return g.ident(v);
+        var h: Hash = .init(.{});
+        const i = v - g.n_types;
+        if (i < g.n_sigs) {
+            const s = g.table.sigAt(i);
+            h.update("signature");
+            h.update(s.src.name);
+            h.update(&.{ 0, @backingInt(s.kind), @intFromBool(s.written), @intFromBool(s.public) });
+            if (s.owner_type) |t| g.identOfType(&h, t);
+            if (s.owner) |o| h.update(&g.ident(o));
+            g.sigIdent(&h, i);
+        } else {
+            const c = g.table.consts.at(i - g.n_sigs);
+            h.update("constant");
+            h.update(c.src.module);
+            h.update(&.{0});
+            h.update(c.src.name);
+            h.update(&.{ 0, @intFromBool(c.public), @intFromBool(c.in_test_file) });
+            h.update(c.decl.name.text);
+        }
+        return h.digest();
+    }
+
     fn sigIdent(g: *Graph, h: *Hash, i: u32) void {
         const s = g.table.sigAt(i).*;
         h.update(s.src.module);
@@ -583,7 +609,7 @@ fn stdSignature(table: *const Table, s: Signature) bool {
     return if (s.owner) |o| table.typeAt(o).src.in_std else true;
 }
 
-fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
+pub fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
     const n_types: u32 = @intCast(table.types().len);
     const n_sigs: u32 = @intCast(table.sigCount());
     const n_consts: u32 = @intCast(table.consts.count());
@@ -844,7 +870,7 @@ fn moduleIndex(files: []const FileScope, src: *const diag.Source) u32 {
     return m.by_path.get(src.module) orelse 0;
 }
 
-fn buildIndex(arena: Allocator, table: *const Table, files: []const FileScope) !Index {
+pub fn buildIndex(arena: Allocator, table: *const Table, files: []const FileScope) !Index {
     const nt: u32 = @intCast(table.types().len);
     var x: Index = .{};
     const put = struct {
@@ -956,6 +982,15 @@ pub const Keys = struct {
     pending: []u32 = undefined,
     proofs: C.Reads.Proofs = .initFill(.empty),
     diagnostic_context: ?store.Key = null,
+
+    pub fn init(g: *Graph, base: store.Key) !Keys {
+        const first = g.table.written.start;
+        var keys: Keys = .{ .graph = g, .base = base, .tests = try g.arena.alloc(Body, g.table.test_io.len) };
+        keys.library_bodies = try g.arena.alloc(Body, first);
+        keys.ready = try std.DynamicBitSetUnmanaged.initEmpty(g.arena, first);
+        try keys.bodies.resize(g.arena, g.n_sigs - first);
+        return keys;
+    }
 
     /// Nearest-name and repair searches can inspect any declaration. A
     /// diagnostic is therefore a separate, never reusable result, with the
@@ -1213,10 +1248,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     while (it.next()) |hash| try headers.append(arena, hash.*);
     std.mem.sort(Fp, headers.items, {}, lessFp);
     common.add(std.mem.sliceAsBytes(headers.items));
-    var keys: Keys = .{ .graph = g, .base = common.finish(), .tests = try arena.alloc(Body, table.test_io.len) };
-    keys.library_bodies = try arena.alloc(Body, table.written.start);
-    keys.ready = try std.DynamicBitSetUnmanaged.initEmpty(arena, table.written.start);
-    try keys.bodies.resize(arena, g.n_sigs - table.written.start);
+    var keys = try Keys.init(g, common.finish());
     var visible = try std.DynamicBitSetUnmanaged.initEmpty(arena, if (files.len == 0) 0 else files[0].modules.paths.len);
     var scope: Spellings = .{};
     var vertices: std.ArrayList(u32) = .empty;

@@ -139,6 +139,9 @@ See [README](README.md) for the pipeline and entry points.
 - [`vectors.zig`](checker/vectors.zig) — SIMD vectors and their masks (design/expressions.md, SIMD vectors): built-in types, plain data, whose operators work lane by lane (`binary`, `opOk`), and whose comparisons give a mask, never a `bool`: a mask is tested with `.any()` or `.all()` (`condition`, `boolOperand`).
 - [`views.zig`](checker/views.zig) — Views and borrows: what borrows a value, for how long, and what meets it.
 - [`wire.zig`](checker/wire.zig) — The walk's marks (design/encoding.md, Marks, and the functions the compiler writes): which of a type's `serialize` and `deserialize` the compiler writes, from `#key("…")` after a field, `#value("…")` after a variant's name and `#key("…")` above an enum with fields.
+- [`world.zig`](checker/world.zig) — Package keys at the boundary between declaration resolution and body checking.
+- [`world_manifest.zig`](checker/world_manifest.zig) — Immutable package declaration metadata.
+- [`world_tests.zig`](checker/world_tests.zig) — Controlled edits against one read-only standard library prefix.
 - [`written_types.zig`](checker/written_types.zig) — Types as written: resolving a written type, its arguments and lengths; unknown and private types.
 
 ## checker/habits

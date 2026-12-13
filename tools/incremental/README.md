@@ -14,6 +14,14 @@ The differential and the ordinary case lanes set `KOVA_INTERNAL_CONTAIN=1`. It c
 
 With a Debug compiler, `KOVA_INTERNAL_CONTAIN=1` also checks every answer against an eager walk of the full dependency graph for that scope, without reusing any constructed-type checks. The compiler stops on the first disagreement.
 
+## Package world keys
+
+The prefix unit test also compares the fine keys with `checker/world.zig`, without enabling a second cache in builds. It checks a body edit, movement of a later body, edits to the declaration environment and rebinding a reference after an insertion. The two kinds of equality are different: an unrelated declaration changes the exact world but need not change any spelling a body uses. A body moving down a line can keep the world and lose its own key.
+
+A lookup hint only selects a history. The exact root binds the closed library, target and checker environment, effective package and file scopes, resolved C headers and the length-framed bytes between parser-proven gaps. A local key covers the displayed origin, line and column, marks, signature and body, distinguishing a writable twin. The immutable manifest holds no body variants: a result needs its own local key and the root, as well as any specialization, generated source, image or inlining inputs. References are local to the publishing dictionary and a missing or ambiguous translation is a miss. On a declaration change a compatible fence alone proves nothing: the ordered spelling buckets, including additions and removals, the file scope and the body's own declaration dependencies still have to agree.
+
+## Reproducing the differential
+
 For a smaller reproduction with an installed compiler:
 
 ```sh
