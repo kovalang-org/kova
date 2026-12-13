@@ -76,6 +76,29 @@ fn main() u8 {{
 }}
 """
 
+WIRE = """import std::json
+import std::serde
+
+pub struct Line implements serde::Serialize, serde::Deserialize {
+    pub qty: u32 #key("qty"),
+}
+
+pub struct Page<T> implements
+    serde::Serialize if T: serde::Serialize,
+    serde::Deserialize if T: serde::Deserialize,
+{
+    pub item: T #key("item"),
+}
+
+test "round trip" {
+    let text: String = try json::serialize(Page<Line>{ item: Line{ qty: 2 } })
+    let page: Page<Line> = try json::deserialize<Page<Line>>(own text)
+    if page.item.qty != 2 {
+        panic("wrong quantity")
+    }
+}
+"""
+
 H4 = """const FEE: u64 = {0}
 
 struct Money {{
@@ -778,6 +801,7 @@ def holes():
     # even before its declaration. Without it the very same token is a literal.
     answer = 'pub fn answer() bool {\n    return true\n}\n'
     one = lambda text, name="shop": {"pkg/kova.toml": TOML.format(name), "pkg/src/main.kova": text}
+    wire = {'pkg/kova.toml': TOML.format('shop'), 'pkg/src/line.test.kova': WIRE}
     crc = lambda export: {**one(CRC), 'pkg/src/io.kova': export}
     array = H7_MAIN.replace('List<kinds::P>', 'List<[2]kinds::P>').replace('xs->push(p)', 'xs->push([p, p])')
     h7 = lambda extra, extra_make, main=H7_MAIN: {
@@ -789,6 +813,8 @@ def holes():
         "H1": (h1("shop::fresh::util", "shop::old::util as old_util"), h1("shop::fresh::util as old_util", "shop::old::util"), ["build"]),
         "H2": (h2("shop::old::util", "shop::fresh::util"), h2("shop::fresh::util", "shop::old::util"), ["build"]),
         "H3": (one(H3.format("type")), one(H3.format("kind")), ["build"]),
+        # Both readers rename their field slot, moving a call in the concrete body and the generic instance.
+        "wire-local": (wire, {**wire, 'pkg/src/other.kova': 'pub fn slot_0() u32 {\n    return 1\n}\n'}, ['test']),
         "H4": (one(H4.format(0)), one(H4.format(1)), ["build"]),
         **replay_edits(),
         **operator_edits(),

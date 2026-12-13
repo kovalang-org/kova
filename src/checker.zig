@@ -483,6 +483,7 @@ pub const Unchecked = struct {
         var written_file: FileScope = undefined;
         const file = if (b.decl == null) blk: {
             written_file = try wire.fileOf(u.arena, u.table, i, b.file) orelse return &.{};
+            if (@import("result_hashes.zig").active) |dump| dump.keys.?.body(i).includeWrittenSource(written_file.src.text);
             break :blk &written_file;
         } else b.file;
         const f = b.decl orelse parsed: {

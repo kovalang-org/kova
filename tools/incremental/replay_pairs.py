@@ -133,6 +133,10 @@ def witness(case, before, after):
         shared('core cleanup|drop.')
     if case == 'recursive-visit':
         shared('core visit|display.')
+    if case == 'wire-local':
+        shared('Line9:serialize')
+        shared('Page9:serialize')
+        changed('Page11:deserialize')
     if case == 'H4':
         shared(':Money.joined', check=True)
     if case == 'ctx-system-link':
@@ -153,6 +157,7 @@ def witness(case, before, after):
         'operator-added': 'core key|equal.', 'operator-derived': 'Rank == Rank',
         'inline-operator': 'N4:main', 'std-operator': 'Delay + std::Duration', 'std-reader': 'Input4:read', 'std-default': 'N4:main',
         'H1': 'N4:main', 'H2': 'N4:main', 'H3': 'Payment9:serialize', 'H4': 'Money6:joined',
+        'wire-local': 'Line11:deserialize',
         'derived-equality': 'N4:main', 'declared-equality': 'N4:main', 'recipe-order': 'N5:score',
         'recipe-hooks': 'core key|equal.',
         'custom-display': 'N4:main', 'library-instance': 'N4:main', 'format-dispatch': 'Shape6:format',

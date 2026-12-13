@@ -829,6 +829,16 @@ pub const Body = struct {
     closure: ?std.DynamicBitSetUnmanaged = null,
     expanded: bool = false,
 
+    /// A module declaration can force a fresh local name in a generated serde
+    /// method, shifting the source columns embedded in its fragment. Complete
+    /// the key when the text exists, before any instance takes the template key.
+    pub fn includeWrittenSource(body: *Body, text: []const u8) void {
+        if (!body.publishable) return;
+        var b = store.KeyBuilder.init(body.key, "written source", "1");
+        b.add(text);
+        body.key = b.finish();
+    }
+
     /// Direct references and compiler inputs often cover every read. Walk the
     /// graph only if they don't, updating the set shared by all phases in place.
     pub fn readSet(body: *Body, k: *Keys) !std.DynamicBitSetUnmanaged {
@@ -1217,7 +1227,8 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
         @memset(keys.bodies.items[next_fn..], .unused);
         return keys;
     }
-    // Derived and dispatch entries are generated from their resolved signatures.
+    // Derived and dispatch entries start with their resolved signatures.
+    // Written methods add their source when first reached (includeWrittenSource).
     for (table.allSigs()[next_fn..], next_fn..) |sig, i| {
         const v = g.sigVertex(@intCast(i));
         var b = store.KeyBuilder.init(keys.base, "generated", "1");
