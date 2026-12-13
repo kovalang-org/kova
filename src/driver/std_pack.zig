@@ -7,11 +7,12 @@ const V = @import("../core/values.zig");
 const plan = @import("../core/plan.zig");
 
 pub fn write(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, err: *std.Io.Writer, args: []const [:0]const u8) !u8 {
-    if (args.len != 2) return 2;
+    const bare = args.len == 3 and std.mem.eql(u8, args[2], "--bare");
+    if (!bare and args.len != 2) return 2;
     const hosted = std.mem.eql(u8, args[0], "hosted");
     if (!hosted and !std.mem.eql(u8, args[0], "written")) return 2;
     const machine = (if (hosted) @import("../host/hosted.zig").native_target else @import("../native/machine.zig").Machine.written(host.target, host.writes(host.target))) orelse return error.UnsupportedTarget;
-    var c: units.StdC = .{ .io = io, .env = env, .target = host.target };
+    var c: units.StdC = .{ .io = io, .env = env, .target = host.target, .bare = bare };
     var all: units.StdUnits = .{ .c = &c };
     var diags: @import("../diag.zig").List = .{ .arena = a };
     var demand: @import("../checker/std_demand.zig").Roots = .{};

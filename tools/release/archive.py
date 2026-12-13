@@ -1,13 +1,13 @@
-"""Build the release archives of `kova`, one per platform.
+"""Build the release archive of `kova` for this machine with the pinned Zig on the PATH.
 
-    python3 tools/release/archive.py [--out DIR] [--optimize MODE] [PLATFORM ...]
+    python3 tools/release/archive.py [--out DIR] [--optimize MODE] [PLATFORM]
 
-PLATFORM is linux-x86_64, linux-arm64 or macos-arm64; all three by default, each cross-built from any host
-by the pinned Zig on the PATH. Each archive, `DIR/kova-<platform>.tar.gz` (default DIR: `dist`), unpacks to
+PLATFORM, if given, must name this machine (linux-x86_64, linux-arm64 or macos-arm64): the build runs the
+new compiler to make its hosted and written std packs. `DIR/kova-<platform>.tar.gz` (default DIR: `dist`) unpacks to
 one directory, `kova-<platform>/`:
 
     kova                    the compiler
-    kova-runtime/           what it links and loads programs with, as `zig build` installs it
+    kova-runtime/           what it links and loads programs with, as `zig build -Dbare-std-pack=true` installs it
     LICENSE                 Kova's licence
     THIRD_PARTY_NOTICES.md  the parts from other projects, and which licence text covers each
     licenses/               those texts, verbatim
@@ -34,6 +34,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools'))
+from target_cases import host_target  # noqa: E402
 
 # The Zig target each archive's `kova` is built for. Linux: GNU's C library, dynamically linked, from 2.34
 # on, the oldest the in-memory runtime libraries `kova` loads support (`build.zig`, `gnuTarget`): `kova`
@@ -106,7 +108,7 @@ def commit_time():
 
 
 def build(platform, optimize, prefix):
-    subprocess.run(['zig', 'build', 'install', f'-Dtarget={PLATFORMS[platform]}', '-Dcpu=baseline',
+    subprocess.run(['zig', 'build', 'install', f'-Dtarget={PLATFORMS[platform]}', '-Dcpu=baseline', '-Dbare-std-pack=true',
                     f'-Doptimize={optimize}', '--prefix', str(prefix), '--summary', 'none'], cwd=ROOT, check=True)
 
 
@@ -155,25 +157,28 @@ def sums(out):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument('platforms', nargs='*', metavar='PLATFORM', help=', '.join(PLATFORMS))
+    host = host_target()
+    p.add_argument('platform', nargs='?', default=host, choices=PLATFORMS)
     p.add_argument('--out', type=Path, default=ROOT / 'dist')
     p.add_argument('--optimize', default=OPTIMIZE, choices=('Debug', 'ReleaseSafe', 'ReleaseFast', 'ReleaseSmall'))
     args = p.parse_args()
-    if unknown := set(args.platforms) - PLATFORMS.keys():
-        p.error(f'no platform {", ".join(sorted(unknown))}: {", ".join(PLATFORMS)}')
+    if host not in PLATFORMS or args.platform != host:
+        p.error(f'the compiler must run here to build its std packs: requested {args.platform}, host {host}')
     args.out.mkdir(parents=True, exist_ok=True)
     zig, mtime = zig_root(), commit_time()
-    for platform in args.platforms or PLATFORMS:
-        with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
-            prefix = Path(scratch)
-            build(platform, args.optimize, prefix)
-            top = f'kova-{platform}'
-            entries = list(files(platform, prefix, zig))
-            archive = args.out / f'{top}.tar.gz'
-            write(archive, top, entries, mtime)
-            commit = (prefix / 'bin/kova-runtime/commit').read_text().split() or ['(none)']
-            print(f'{archive.name}: {archive.stat().st_size / 2**20:.1f} MiB, {len(entries)} files, '
-                  f'kova {(prefix / "bin/kova").stat().st_size / 2**20:.1f} MiB, commit {" ".join(commit)}')
+    with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
+        prefix = Path(scratch)
+        build(host, args.optimize, prefix)
+        top = f'kova-{host}'
+        entries = list(files(host, prefix, zig))
+        archive = args.out / f'{top}.tar.gz'
+        write(archive, top, entries, mtime)
+        commit = (prefix / 'bin/kova-runtime/commit').read_text().split() or ['(none)']
+        installed = sum(path.stat().st_size for _, path in entries)
+        packs = sum(path.stat().st_size for path in (prefix / 'bin/kova-runtime').glob('std-*.pack'))
+        print(f'{archive.name}: {archive.stat().st_size / 2**20:.1f} MiB, {len(entries)} files, '
+              f'kova {(prefix / "bin/kova").stat().st_size / 2**20:.1f} MiB, commit {" ".join(commit)}; '
+              f'installed {installed} bytes including {packs} bytes of std packs')
     sums(args.out)
 
 

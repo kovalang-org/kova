@@ -283,6 +283,9 @@ pub const StdC = struct {
     env: *const std.process.Environ.Map,
     /// What the check is for.
     target: Target,
+    /// Release packs target machines without the build host's SDK or system headers.
+    /// Consumers still validate the declarations their own header search finds.
+    bare: bool = false,
     /// `std`'s source, which `StdUnits` parses too.
     texts: *const StdTexts = &carried_texts,
     /// Each module's `c.h` as read, by its index in `std_modules`; never given to a check.
@@ -319,6 +322,7 @@ pub const StdC = struct {
         }
         var names: std.ArrayList([]const u8) = .empty;
         for (std_files, s.texts) |f, t| if (std.mem.eql(u8, f.module, std_modules[m])) try cNames(arena, t, &names);
+        if (s.bare) return c_header.readTraced(arena, s.io, null, s.target, path, text, names.items, null);
         return c_header.readCached(arena, s.io, s.env, s.target, path, text, names.items);
     }
 };

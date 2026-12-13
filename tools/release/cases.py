@@ -5,7 +5,7 @@
 
 The release workflow runs this on each platform's runner after tools/release/check.sh, before it publishes. The
 tiers test a ReleaseSafe compiler that also verifies its lowered code; an archive holds a ReleaseFast one
-(archive.py's OPTIMIZE), built for each platform from one Linux machine. Every case's expected output came from a
+(archive.py's OPTIMIZE) and its development std packs, built on that platform. Every case's expected output came from a
 correct compiler, so a case that passes in the tiers and fails here is the released compiler's own: miscompiled by
 the optimiser, or undefined behaviour that the safety checks would have stopped.
 

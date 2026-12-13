@@ -1,7 +1,7 @@
 # Releases Kova when a push to main changes build.zig.zon's `.version` (tools/release/version.sh decides).
-# Side by side: the `main` tier runs on the commit (tests.yml, every job of it), and the archives of every
-# platform are built side by side, each on its own Linux runner (tools/release/archive.py), and each is checked
-# on a runner of its platform, first with nothing else installed (tools/release/check.sh; on macOS,
+# Alongside the `main` tier (tests.yml, every job of it), each platform's runner builds its own archive
+# (tools/release/archive.py). A fresh runner of the same platform checks it, first with nothing else
+# installed (tools/release/check.sh; on macOS,
 # check_bare_mac.py moves Xcode aside for it and fails a kova that starts a developer tool), then over the cases
 # with the tools the tiers have (tools/release/cases.py): the tiers test a ReleaseSafe compiler, the archives
 # hold a ReleaseFast one. The macOS check runs on the oldest macOS Kova supports, older than the tiers' macOS
@@ -9,7 +9,8 @@
 # run only on the newer one.
 # Only when all of them pass are tag v<version>
 # and its GitHub Release made on the commit, with the archives and SHA256SUMS. A red tier or a failed job
-# publishes nothing: fix it, then run this again by hand. A run by hand publishes only on main with `publish`
+# publishes nothing: fix it, then run this again by hand. `archives_only` builds and checks even a tagged
+# version, skipping the tier, draft and publication. Otherwise a run by hand publishes only on main with `publish`
 # ticked; otherwise it makes a draft release, which makes no tag and replaces the version's earlier drafts
 # (on another branch, the tier checks that branch as if it were main). Publishing deletes the version's drafts,
 # and a version with a pre-release part is published as a pre-release (tools/release/publish.py). A published
@@ -23,6 +24,10 @@ on:
     paths: [build.zig.zon]
   workflow_dispatch:
     inputs:
+      archives_only:
+        description: only build and check the archives (no main tier, draft or publication, even with publish ticked)
+        type: boolean
+        default: false
       publish:
         description: publish the release (on main only); unticked, the run makes a draft
         type: boolean
@@ -36,7 +41,8 @@ defaults:
     shell: bash  # with pipefail: a failed version.sh fails its step, not just tee
 
 concurrency:
-  group: release-${{ github.ref }}
+  # A new run replaces one waiting in the same group. Never let a check displace a release.
+  group: ${{ inputs.archives_only && 'archives' || 'release' }}-${{ github.ref }}
 
 jobs:
   version:
@@ -55,7 +61,7 @@ jobs:
 
   tests:
     needs: version
-    if: needs.version.outputs.release == 'true'
+    if: needs.version.outputs.release == 'true' && !inputs.archives_only
     uses: ./.github/workflows/tests.yml
     permissions:
       contents: read
@@ -63,12 +69,15 @@ jobs:
 
   build:
     needs: version
-    if: needs.version.outputs.release == 'true'
-    strategy:
+    if: needs.version.outputs.release == 'true' || inputs.archives_only
+    strategy: &platforms
       fail-fast: false
       matrix:
-        platform: [linux-x86_64, linux-arm64, macos-arm64]
-    runs-on: ubuntu-24.04
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
+          - { platform: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,13 +96,7 @@ jobs:
 
   check:
     needs: [version, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { platform: linux-x86_64, runner: ubuntu-24.04 }
-          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
-          - { platform: macos-arm64, runner: macos-15 }
+    strategy: *platforms
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -131,6 +134,7 @@ jobs:
 
   publish:
     needs: [version, tests, check]
+    if: ${{ !inputs.archives_only }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

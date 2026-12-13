@@ -9,19 +9,19 @@
 # and `xcrun` (stubs that start Xcode's or the Command Line Tools' or ask to install them), no Zig on
 # the PATH and no developer directory (`xcode-select -p` finds none). check_bare_mac.py makes a Mac
 # so and fails a `kova` that starts any of them. Run from the repository root: the programs are
-# tests/cases/programs/hello and lru. Needs only a POSIX shell, tar and gzip.
+# tests/cases/programs/hello and lru, and security/crypto_no_cache. Needs only a POSIX shell, tar and gzip.
 set -eu
-archive=$1 expected=$2
+archive=$1 expected=$2 mode=${3-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-if [ "${3-}" = bare ] && [ "$(uname -s)" = Darwin ]; then
+if [ "$mode" = bare ] && [ "$(uname -s)" = Darwin ]; then
     if command -v zig >/dev/null 2>&1 || xcode-select -p >/dev/null 2>&1; then
         echo "check: zig or a developer directory is there ($(command -v zig || xcode-select -p)); this check wants a Mac without them" >&2
         exit 1
     fi
     echo "no zig on the PATH, no Xcode or Command Line Tools"
-elif [ "${3-}" = bare ]; then
+elif [ "$mode" = bare ]; then
     for tool in zig cc gcc clang; do
         if command -v "$tool" >/dev/null 2>&1; then
             echo "check: $tool is on the PATH ($(command -v "$tool")); this check wants a machine without it" >&2
@@ -34,7 +34,7 @@ fi
 tar xzf "$archive" -C "$work"
 set -- "$work"/kova-*/kova
 kova=$1
-cp -R tests/cases/programs/hello tests/cases/programs/lru "$work/"
+cp -R tests/cases/programs/hello tests/cases/programs/lru tests/cases/security/crypto_no_cache "$work/"
 cd "$work"
 
 # Each command, then what it printed; `want`, if not empty, a line its output must hold.
@@ -49,8 +49,27 @@ step() {
     [ -z "$want" ] || grep -qxF -- "$want" out.txt || { echo "check: no line \"$want\" in the output" >&2; exit 1; }
 }
 
+# Exercise std's C declarations too: a different header on the build runner can make
+# the compiler silently fall back to source. Check linked fragments, not just files.
+packed() {
+    form=$1
+    shift
+    KOVA_INTERNAL_STD_PACK_STATS=1 step "$@"
+    grep -qE "^std pack: $form linked=[1-9][0-9]*/" out.txt || {
+        echo "check: no fragments linked from the $form std pack" >&2
+        exit 1
+    }
+}
+
 step "$expected" "$kova" version
-step 'hello, world' "$kova" run hello
+packed hosted 'hello, world' "$kova" run hello
+packed written '' "$kova" build hello
+step 'hello, world' ./hello/kova-out/dev/hello
+if [ "$mode" = bare ]; then
+    packed hosted 'e3' "$kova" run crypto_no_cache/main.kova
+    packed written '' "$kova" build crypto_no_cache/main.kova
+    step 'e3' ./crypto_no_cache/kova-out/dev/main
+fi
 step '4 tests: 4 passed, 0 failed' "$kova" test hello
 step '6 tests: 6 passed, 0 failed' "$kova" test lru/lru.test.kova
 step '' "$kova" build --release hello

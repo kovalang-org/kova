@@ -55,7 +55,8 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(bool, "verify_lowered", verify_lowered);
     build_options.addOption(bool, "force_threaded_io", false);
     kova.root_module.addOptions("build_options", build_options);
-    const std_pack = b.option(bool, "std-pack", "Install precompiled development code for the host standard library") orelse false;
+    const bare_pack = b.option(bool, "bare-std-pack", "Install the standard library packs for a machine without system headers") orelse false;
+    const std_pack = (b.option(bool, "std-pack", "Install precompiled development code for the host standard library") orelse false) or bare_pack;
     const cache_options = b.addOptions();
     cache_options.addOption(bool, "std_pack", std_pack);
     cache_options.addOption(bool, "body_store", kstash != null);
@@ -134,6 +135,7 @@ pub fn build(b: *std.Build) !void {
             pack.addArgs(&.{ "--internal-std-pack", form });
             const name = b.fmt("std-{s}.pack", .{form});
             const output = pack.addOutputFileArg(name);
+            if (bare_pack) pack.addArg("--bare");
             b.getInstallStep().dependOn(&b.addInstallBinFile(output, b.fmt("kova-runtime/{s}", .{name})).step);
         }
     }
