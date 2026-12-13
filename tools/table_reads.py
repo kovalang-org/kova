@@ -27,6 +27,7 @@ MODULE_READ = MODULE + r'\.(?:types|functions)\b' + NOT_LIST + r'|\.functions\['
 # hook, as do lookups in a sparse overlay. allTypes() already notes a scan.
 INDEX = r'\[(?![^\]\n]*\.\.)'
 DIRECT = (MODULE_READ + r'|\.frozen\[|(?<!\.allTypes\(\))\.local\[|\.local\.items\b'
+          + r'|\.(?:frozen|signatureRows\(\))\.(?:get\(|all\(|ptr\[)'
           + r'|\.changed(?:\.\?)?\.(?:get\w*|contains|iterator|valueIterator|values)\('
           + r'|\.typeDecls\(\)\[|' + FOR + r'[\w.]+\.typeDecls\(\)(?=[,)])'
           + '|' + FOR + r'[\w.]+(?:\(\))?(?<!\.allTypes\(\))\.(?:frozen|local)(?=[,)])')

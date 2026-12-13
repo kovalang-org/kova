@@ -20,13 +20,31 @@ const TypeInfo = @import("types.zig").TypeInfo;
 pub fn Overlay(comptime Map: type, comptime K: type, comptime V: type) type {
     return struct {
         own: Map = .empty,
+        closed: ?*const @import("../checked.zig").Frozen(Bucket) = null,
+
         parent: ?*const @This() = null,
         scratch: ?Allocator = null,
 
         pub const empty: @This() = .{};
 
+        // Only maps whose context hashes logical fields (never addresses)
+        // may have an installed run. Keep collision order within a bucket;
+        // a lookup decodes one row, not the whole index.
+        pub const Bucket = []const Map.KV;
+        const Context = @typeInfo(@TypeOf(Map.getContext)).@"fn".param_types[2].?;
+
+        pub fn bucket(key: K, n: usize) usize {
+            return (Context{}).hash(key) % n;
+        }
+
         pub fn get(m: *const @This(), key: K) ?V {
             if (m.own.get(key)) |value| return value;
+            if (m.closed) |rows| {
+                for (rows.get(bucket(key, rows.len)).*) |entry| {
+                    if ((Context{}).eql(key, entry.key)) return entry.value;
+                }
+                return null;
+            }
             return if (m.parent) |p| p.get(key) else null;
         }
 
@@ -35,7 +53,7 @@ pub fn Overlay(comptime Map: type, comptime K: type, comptime V: type) type {
         }
 
         pub fn any(m: *const @This()) bool {
-            return m.own.count() != 0 or (if (m.parent) |p| p.any() else false);
+            return m.own.count() != 0 or m.closed != null or (if (m.parent) |p| p.any() else false);
         }
 
         fn publish(m: *const @This(), dest: *@This(), arena: Allocator) !void {
@@ -213,7 +231,7 @@ test "a discarded body cannot establish an instance's source location or claim a
     try base.appendType(.{ .name = "Giant", .src = &real, .name_start = 7, .line = 1, .in_test_file = false, .fields = &fields, .generic = 1, .args = &args, .open = true });
     var deep: Type = .u8;
     for (0..Type.max_depth) |_| deep = deep.optional();
-    const table: Table = .{ .list = &base, .nominal = .{ .end = 2 }, .sigs = &.{}, .by_name = .empty, .type_by_name = .empty, .rejected = &.{}, .consts = undefined };
+    const table: Table = .{ .list = &base, .nominal = .{ .end = 2 }, .by_name = .empty, .type_by_name = .empty, .rejected = &.{}, .consts = undefined };
     var trial: diag.List = .{ .arena = arena, .trial = true };
     var workspace: Workspace = .{ .allocator = arena };
     var job: Job = .{ .scratch = arena };

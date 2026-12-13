@@ -53,7 +53,10 @@ pub fn directoryCount(bytes: []const u8, key: store.Key) ?u32 {
 const Input = struct { file: Io.File, size: usize };
 
 pub fn open(a: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) !Input {
-    const path = try std.fs.path.join(a, &.{ dir, "kova-runtime", name });
+    return openPath(io, try std.fs.path.join(a, &.{ dir, "kova-runtime", name }));
+}
+
+pub fn openPath(io: Io, path: []const u8) !Input {
     const file = try Io.Dir.cwd().openFile(io, path, .{});
     errdefer file.close(io);
     const size = try file.length(io);

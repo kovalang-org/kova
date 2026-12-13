@@ -444,7 +444,7 @@ pub const Unchecked = struct {
     pub fn pending(u: *const Unchecked, i: u32) bool {
         if (i < u.table.written.start) {
             const p = u.library.?;
-            return !u.loaded.isSet(i) and p.templates[i] != null;
+            return !u.loaded.isSet(i) and p.present[i] != 0;
         }
         const k = i - u.table.written.start;
         return k < u.bodies.len and u.bodies[k] != null;
@@ -495,7 +495,7 @@ pub const Unchecked = struct {
         // body) belongs to its own key, not to the caller that demanded it.
         const observation = try @import("result_hashes.zig").watch(.{ .function = i }, "deferred");
         defer if (observation) |watcher| watcher.end();
-        if (i < first) return u.library.?.templates[i].?.load(u, f_out, i);
+        if (i < first) return u.library.?.template(i).load(u, f_out, i);
         const b = u.bodies[i - first].?;
         u.bodies[i - first] = null;
         u.written_source = null;
@@ -553,13 +553,12 @@ pub const Unchecked = struct {
 const std_prefix = @import("checker/std_prefix.zig");
 pub const StdPrefix = std_prefix.Prefix;
 
-pub fn prepareStd(arena: Allocator, input: []const Unit, std_modules: []const []const u8, target: @import("target.zig").Target) !?StdPrefix {
+/// Null where the library's declarations have an error, reported to `diags`.
+pub fn prepareStd(arena: Allocator, input: []const Unit, std_modules: []const []const u8, target: @import("target.zig").Target, diags: *diag.List) !?StdPrefix {
     const hashes = @import("result_hashes.zig");
     const active = hashes.active;
     hashes.active = null;
     defer hashes.active = active;
-    const diags = try arena.create(diag.List);
-    diags.* = .{ .arena = arena };
     var result: ?StdPrefix = null;
     _ = try checkImpl(arena, input, std_modules, diags, .{ .purpose = .fast, .require_std = true, .emit = true, .export_facts = true, .target = target }, "", &result);
     return result;
@@ -721,7 +720,7 @@ pub fn passOne(arena: Allocator, input: []const Unit, std_modules: []const []con
     modules.* = try .of(arena, std_modules, input);
     const files = try arena.alloc(FileScope, input.len);
     // Import repairs may name a declaration in either set of files.
-    const library = if (prefix) |base| base.units else input;
+    const library = if (prefix) |base| base.import_members else null;
     for (input, files) |unit, *file| file.* = try checkImports(arena, input, library, unit, modules, diags);
     for (input, files) |unit, *file| try c_names.literals(arena, file, unit.file);
     try checkImportCycles(arena, input, files, modules, diags);
@@ -821,7 +820,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
     const declarations_erred = hasError(diags.items.items);
     @memset(later.erred, declarations_erred);
     @memset(later.test_erred, declarations_erred);
-    var functions: C.Functions = .{ .frozen = if (prefix) |p| p.stubs else &.{} };
+    var functions: C.Functions = .{ .frozen = if (prefix) |p| p.stubs else .{} };
     try functions.local.resize(arena, table.sigCount() - first);
     var tests: std.ArrayList(C.Test) = .empty;
     var next_fn: u32 = 0;
@@ -1092,7 +1091,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
                     if (u.pack != null and C.functionRow(fns, i).generic) continue;
                     if (u.pending(i)) _ = try u.check(fns, i);
                     if (u.loaded.isSet(i) and C.functionRow(fns, i).pack_flags == null)
-                        try from.appendSlice(a, u.library.?.templates[i].?.calls);
+                        try from.appendSlice(a, u.library.?.template(i).calls);
                     continue;
                 }
                 if (unchecked) |u| if (u.pending(i)) {
@@ -1379,7 +1378,7 @@ fn sourceLoc(src: *const diag.Source, offset: u32) C.Loc {
 
 /// Project checker types to the common layout input without making any package changes.
 pub fn layoutDecls(arena: Allocator, table: *const Table) !C.Decls {
-    const frozen = if (table.prefix) |p| p.layouts else &.{};
+    const frozen: C.Frozen(C.TypeDecl) = if (table.prefix) |p| p.layouts else .{};
     const types = try arena.alloc(C.TypeDecl, table.types().local.len);
     for (table.allTypes().local, types, frozen.len..) |s, *out, i| {
         var variants: ?[]const C.TypeDecl.Variant = null;

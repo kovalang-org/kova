@@ -840,6 +840,25 @@ pub fn runCheckCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
     return .passed;
 }
 
+/// How one side of the comparison finds std's declarations, and the path its
+/// check must report: the installed image, or, without it, the same rows
+/// produced into the machine cache and mapped, or in memory with no cache.
+const PrefixSide = enum {
+    image,
+    cached,
+    memory,
+
+    fn marker(side: PrefixSide) []const u8 {
+        return switch (side) {
+            inline else => |s| "std-" ++ @tagName(s),
+        };
+    }
+
+    fn set(side: PrefixSide, vars: *std.process.Environ.Map) !void {
+        if (side == .cached or side == .memory) try vars.put("KOVA_INTERNAL_NO_STD_PREFIX_IMAGE", "1") else _ = vars.swapRemove("KOVA_INTERNAL_NO_STD_PREFIX_IMAGE");
+    }
+};
+
 /// Release never opens the body store or the packs. A development test pair
 /// gets its own case limit: running every cache setting together can exceed it.
 fn verifyPrefix(r: *Runner, original: Io.Dir, name: []const u8, env: *const std.process.Environ.Map, mode: []const u8) !Outcome {
@@ -863,6 +882,8 @@ fn verifyPrefix(r: *Runner, original: Io.Dir, name: []const u8, env: *const std.
         for (caches) |cache| {
             try vars.put("KOVA_CACHE", if (cache == .off) "0" else "1");
             try vars.put("KOVA_CACHE_VERIFY", if (cache == .verify) "1" else "0");
+            // The installed image against the same rows produced without it.
+            const sides: [2]PrefixSide = .{ .image, if (cache == .off) .memory else .cached };
             const argv = try std.mem.concat(a, []const u8, &.{ &.{ r.kova, command }, if (release) &.{"--release"} else &.{}, internals, if (tests and cache == .off) &.{"--fixes"} else &.{}, &.{r.target} });
             const label = try std.fmt.allocPrint(a, "{s} {s} {t}", .{ name, command, cache });
             var scratch = std.heap.ArenaAllocator.init(@import("../arena_backing.zig").allocator);
@@ -877,25 +898,25 @@ fn verifyPrefix(r: *Runner, original: Io.Dir, name: []const u8, env: *const std.
                 var copy: ?Io.Dir = null;
                 const dir = try devCopy(&trial, original, name, &copy);
                 defer dir.close(r.io);
-                try vars.put("KOVA_INTERNAL_STD_PREFIX", if (side == 0) "0" else "1");
+                try sides[side].set(&vars);
                 const measured = r.startAction(if (tests) .test_default else if (std.mem.eql(u8, command, "check")) .check else .build, command);
                 defer Runner.Action.finish(measured);
                 got.* = try trial.run(.{ .argv = argv, .cwd = .{ .dir = dir }, .environ_map = &vars });
                 if (got.term != .exited or got.term.exited > 1) {
-                    try r.out.print("FAIL {s}: {s} {s}\n{s}{s}\n", .{ label, if (side == 0) "source" else "prefix", try status(a, got.term), got.stdout, got.stderr });
+                    try r.out.print("FAIL {s}: {t} {s}\n{s}{s}\n", .{ label, sides[side], try status(a, got.term), got.stdout, got.stderr });
                     return .failed;
                 }
                 dump.* = try dir.readFileAlloc(r.io, path, trial.arena, .unlimited);
                 try Io.Dir.cwd().deleteTree(r.io, try dir.realPathFileAlloc(r.io, ".", trial.arena));
                 try Io.Dir.cwd().deleteTree(r.io, tmp);
             }
-            const source, const prefix = results;
+            const first, const second = results;
             // Stack-overflow tests can exhaust the stack at different recursion depths.
-            const same_output = if (tests) snapshotMatches(source.stdout, prefix.stdout) else std.mem.eql(u8, source.stdout, prefix.stdout);
-            if (source.term.exited != prefix.term.exited or !same_output or !std.mem.eql(u8, source.stderr, prefix.stderr)) {
-                try r.out.print("FAIL {s}: source exit {d}, prefix exit {d}\n", .{ label, source.term.exited, prefix.term.exited });
-                try writeDiff(a, r.out, source.stdout, prefix.stdout);
-                try writeDiff(a, r.out, source.stderr, prefix.stderr);
+            const same_output = if (tests) snapshotMatches(first.stdout, second.stdout) else std.mem.eql(u8, first.stdout, second.stdout);
+            if (first.term.exited != second.term.exited or !same_output or !std.mem.eql(u8, first.stderr, second.stderr)) {
+                try r.out.print("FAIL {s}: {t} exit {d}, {t} exit {d}\n", .{ label, sides[0], first.term.exited, sides[1], second.term.exited });
+                try writeDiff(a, r.out, first.stdout, second.stdout);
+                try writeDiff(a, r.out, first.stderr, second.stderr);
                 return .failed;
             }
             const store: ?[]const u8 = switch (cache) {
@@ -904,10 +925,12 @@ fn verifyPrefix(r: *Runner, original: Io.Dir, name: []const u8, env: *const std.
                 .populate, .reuse => "cache-on",
             };
             if (!try comparePrefix(r.out, label, dumps, .{
-                .internals = internals.len != 0,
-                .store = store,
-                .success = source.term.exited == 0,
-                .test_output = if (tests) source.stdout else null,
+                // The installed image is of the library without internals, and
+                // the body store isn't used with them.
+                .sides = if (internals.len != 0) .{ sides[1], sides[1] } else sides,
+                .store = if (internals.len != 0) null else store,
+                .success = first.term.exited == 0,
+                .test_output = if (tests) first.stdout else null,
             })) return .failed;
         }
     }
@@ -915,37 +938,37 @@ fn verifyPrefix(r: *Runner, original: Io.Dir, name: []const u8, env: *const std.
 }
 
 const PrefixRun = struct {
-    internals: bool = false,
+    /// The path each side's checks must report.
+    sides: [2]PrefixSide = .{ .image, .memory },
     store: ?[]const u8 = null,
     success: bool = true,
     test_output: ?[]const u8 = null,
 };
 
-/// Each trip through the checker on source must consume a prefix on the other
-/// side. A command can stop earlier (e.g. at a missing manifest). Internals
-/// intentionally expose std source, so both sides must stay on that path.
+/// Each trip through the checker must report its side's path on both sides.
+/// A command can stop earlier (e.g. at a missing manifest).
 fn comparePrefix(out: *Io.Writer, label: []const u8, dumps: [2][]const u8, run: PrefixRun) !bool {
-    const internals = run.internals;
     const store = run.store;
     const left_hit = std.mem.cutPrefix(u8, dumps[0], "body-hit\n");
     const right_hit = std.mem.cutPrefix(u8, dumps[1], "body-hit\n");
-    var source = std.mem.tokenizeScalar(u8, left_hit orelse dumps[0], '\n');
-    var prefix = std.mem.tokenizeScalar(u8, right_hit orelse dumps[1], '\n');
+    var lefts = std.mem.tokenizeScalar(u8, left_hit orelse dumps[0], '\n');
+    var rights = std.mem.tokenizeScalar(u8, right_hit orelse dumps[1], '\n');
     var fragments: usize = 0;
     var roots: usize = 0;
     var used: usize = 0;
     var packed_count: usize = 0;
     var opened: usize = 0;
     while (true) {
-        const left = source.next() orelse "";
-        const right = prefix.next() orelse "";
+        const left = lefts.next() orelse "";
+        const right = rights.next() orelse "";
         if (left.len == 0 and right.len == 0) break;
-        if (!internals and std.mem.eql(u8, left, "std-source") and std.mem.eql(u8, right, "std-prefix")) {
+        if (std.mem.eql(u8, left, run.sides[0].marker()) and std.mem.eql(u8, right, run.sides[1].marker())) {
             used += 1;
             continue;
         }
-        if (!std.mem.eql(u8, left, right) or std.mem.eql(u8, left, "std-prefix") or (!internals and std.mem.eql(u8, left, "std-source"))) {
-            try out.print("FAIL {s}: different results or wrong std path\nsource: {s}\nprefix: {s}\n", .{ label, left, right });
+        const path = std.meta.stringToEnum(PrefixSide, if (std.mem.startsWith(u8, left, "std-")) left["std-".len..] else "");
+        if (!std.mem.eql(u8, left, right) or path != null) {
+            try out.print("FAIL {s}: different results or wrong std path\n{t}: {s}\n{t}: {s}\n", .{ label, run.sides[0], left, run.sides[1], right });
             return false;
         }
         if (std.mem.startsWith(u8, right, "cache-")) {
@@ -971,7 +994,7 @@ fn comparePrefix(out: *Io.Writer, label: []const u8, dumps: [2][]const u8, run: 
         return false;
     }
     // A package with no source files can succeed with zero tests and no check.
-    if (run.success and !internals and used == 0 and (tests == null or roots != 0)) {
+    if (run.success and used == 0 and (tests == null or roots != 0)) {
         try out.print("FAIL {s}: no std comparison\n", .{label});
         return false;
     }
@@ -983,17 +1006,22 @@ fn comparePrefix(out: *Io.Writer, label: []const u8, dumps: [2][]const u8, run: 
 test "prefix comparison rejects silent fallback, missing cache use and changed results" {
     var buffer: [1024]u8 = undefined;
     var out: Io.Writer = .fixed(&buffer);
-    const source = "cache-on\nedit\t1\nstd-source\n";
-    const prefix = "cache-on\nedit\t1\nstd-prefix\n";
-    const cached: PrefixRun = .{ .store = "cache-on" };
-    try std.testing.expect(try comparePrefix(&out, "ok", .{ source, prefix }, cached));
-    try std.testing.expect(!try comparePrefix(&out, "fallback", .{ source, source }, cached));
-    try std.testing.expect(!try comparePrefix(&out, "verify", .{ source, prefix }, .{ .store = "cache-verify" }));
-    try std.testing.expect(!try comparePrefix(&out, "repair", .{ source, "cache-on\nedit\t2\nstd-prefix\n" }, cached));
-    try std.testing.expect(try comparePrefix(&out, "internals", .{ "std-source", "std-source" }, .{ .internals = true }));
+    const image = "cache-on\nedit\t1\nstd-image\n";
+    const cached = "cache-on\nedit\t1\nstd-cached\n";
+    const on: PrefixRun = .{ .store = "cache-on", .sides = .{ .image, .cached } };
+    try std.testing.expect(try comparePrefix(&out, "ok", .{ image, cached }, on));
+    try std.testing.expect(!try comparePrefix(&out, "verify", .{ image, cached }, .{ .store = "cache-verify", .sides = on.sides }));
+    try std.testing.expect(!try comparePrefix(&out, "repair", .{ image, "cache-on\nedit\t2\nstd-cached\n" }, on));
+    // The image missed and the same rows were produced without it.
+    try std.testing.expect(!try comparePrefix(&out, "image miss", .{ cached, cached }, on));
+    // Without the cache, the rows were produced in memory, not mapped from it.
+    try std.testing.expect(!try comparePrefix(&out, "cache off", .{ "std-image", "std-cached" }, .{}));
+    try std.testing.expect(try comparePrefix(&out, "internals", .{ "std-memory", "std-memory" }, .{ .sides = .{ .memory, .memory } }));
+    // A result line that starts as a path does isn't one.
+    try std.testing.expect(try comparePrefix(&out, "c uses", .{ "std-image\nstd-c\t1:math\n", "std-memory\nstd-c\t1:math\n" }, .{}));
     try std.testing.expect(!try comparePrefix(&out, "empty", .{ "", "" }, .{}));
     try std.testing.expect(try comparePrefix(&out, "manifest", .{ "", "" }, .{ .success = false }));
-    try std.testing.expect(!try comparePrefix(&out, "no execution", .{ source, prefix }, .{ .store = "cache-on", .test_output = "" }));
+    try std.testing.expect(!try comparePrefix(&out, "no execution", .{ image, cached }, .{ .store = "cache-on", .sides = on.sides, .test_output = "" }));
 }
 
 /// Prime a disposable copy, so formatting and typed-local insertion precede

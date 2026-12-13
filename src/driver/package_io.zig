@@ -710,6 +710,38 @@ test "a file kova can't write or read is named, with the fix: FileNotFound, IsDi
     try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "error: can't read `<tmp>/std/{s}`: there is no such file or directory: `{s}` is a file of the `std` this `kova` was built with: name `std`'s source, or rebuild `kova`\n", .{ first, first }), try failedCli(arena, &env, root, &.{ "kova", "check", std_flag, here }));
 }
 
+test "a package is checked against a `--std` library, which reports its own errors" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    for (std_files) |f| {
+        const text = if (std.mem.eql(u8, f.name, "std/ascii/ascii.kova"))
+            try std.mem.replaceOwned(u8, arena, f.text, "pub fn is_digit(b: u8) bool {\n", "pub fn is_digit(b: u8) bool {\n    debug_print(\"digit\")\n")
+        else
+            f.text;
+        try tmp.dir.createDirPath(io, std.fs.path.dirname(f.name).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = text });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.kova", .data = "import std::ascii\n\nfn main() {\n    if ascii::is_digit(0x31) {\n        return\n    }\n}\n" });
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("KOVA_CACHE", "0");
+    const std_flag = try std.fmt.allocPrintSentinel(arena, "--std={s}/std", .{root}, 0);
+    const main = try std.fmt.allocPrintSentinel(arena, "{s}/main.kova", .{root}, 0);
+    // A `debug_print` in the library is its author's while editing it.
+    var out: Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(@as(u8, 0), runReported(arena, io, &env, &out.writer, &out.writer, &.{ "kova", "check", std_flag, main }));
+    try std.testing.expectEqualStrings("", out.written());
+    // An error in its declarations is the check's: nothing else is checked.
+    const ascii = try tmp.dir.readFileAlloc(io, "std/ascii/ascii.kova", arena, .unlimited);
+    try tmp.dir.writeFile(io, .{ .sub_path = "std/ascii/ascii.kova", .data = try std.mem.concat(arena, u8, &.{ ascii, "\npub fn broken() Missing {}\n" }) });
+    const failed = try failedCli(arena, &env, root, &.{ "kova", "check", std_flag, main });
+    try std.testing.expect(std.mem.startsWith(u8, failed, "std/ascii/ascii.kova:") and std.mem.indexOf(u8, failed, "error[unknown-type]: there is no type `Missing`") != null and std.mem.endsWith(u8, failed, "1 error\n"));
+}
+
 /// The probe runs the development write path with an in-memory file overlay.
 /// A second pass starts with the first pass's final bytes, and may not write at all.
 pub const RewriteProbe = struct {

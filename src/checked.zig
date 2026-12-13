@@ -467,11 +467,53 @@ pub const Reads = struct {
     }
 };
 
+/// A closed run has stable addresses even when first read out of order.
+/// Source runs are already populated; an installed run fills each slot at
+/// most once, shared across serial checks and speculative jobs.
+pub fn Frozen(comptime T: type) type {
+    return struct {
+        ptr: [*]const T = &.{},
+        len: usize = 0,
+        demand: ?*const Demand = null,
+
+        pub const Demand = struct {
+            context: *anyopaque,
+            ready: []bool,
+            fill: *const fn (*anyopaque, usize, *T) void,
+        };
+
+        pub fn of(items: []const T) @This() {
+            return .{ .ptr = items.ptr, .len = items.len };
+        }
+
+        pub fn until(rows: @This(), end: usize) @This() {
+            std.debug.assert(end <= rows.len);
+            return .{ .ptr = rows.ptr, .len = end, .demand = rows.demand };
+        }
+
+        pub inline fn get(rows: @This(), i: usize) *const T {
+            const slot = &rows.ptr[0..rows.len][i];
+            if (rows.demand) |d| if (!d.ready[i]) {
+                d.fill(d.context, i, @constCast(slot));
+                d.ready[i] = true;
+            };
+            return slot;
+        }
+
+        pub fn all(rows: @This()) []const T {
+            if (rows.demand != null) for (0..rows.len) |i| {
+                _ = rows.get(i);
+            };
+            return rows.ptr[0..rows.len];
+        }
+    };
+}
+
 /// Library stubs stay shared, including the parameter ABI of dispatch slots.
 /// Only demanded bodies get a writable copy. Instances append in the same ID
 /// space, without moving or copying the prefix.
 pub const Functions = struct {
-    frozen: []const Function = &.{},
+    frozen: Frozen(Function) = .{},
     changed: std.AutoArrayHashMapUnmanaged(u32, Function) = .empty,
     local: std.ArrayList(Function) = .empty,
 
@@ -486,7 +528,7 @@ pub const Functions = struct {
         Reads.note(.function, i);
         if (i >= f.frozen.len) return &f.local.items[i - f.frozen.len];
         const item = try f.changed.getOrPut(a, @intCast(i));
-        if (!item.found_existing) item.value_ptr.* = f.frozen[i];
+        if (!item.found_existing) item.value_ptr.* = f.frozen.get(i).*;
         return item.value_ptr;
     }
 };
@@ -494,7 +536,7 @@ pub const Functions = struct {
 pub inline fn functionRow(functions: *const Functions, i: usize) *const Function {
     Reads.note(.function, i);
     if (i >= functions.frozen.len) return &functions.local.items[i - functions.frozen.len];
-    return functions.changed.getPtr(@intCast(i)) orelse &functions.frozen[i];
+    return functions.changed.getPtr(@intCast(i)) orelse functions.frozen.get(i);
 }
 
 pub inline fn functionRows(functions: *const Functions) []Function {
@@ -505,7 +547,7 @@ pub inline fn functionRows(functions: *const Functions) []Function {
 /// Shared layouts are complete before any package is collected. Only a
 /// type used in this image needs a private row for its selected helpers.
 pub const Decls = struct {
-    frozen: []const TypeDecl = &.{},
+    frozen: Frozen(TypeDecl) = .{},
     local: []const TypeDecl = &.{},
     len: usize = 0,
     changed: ?*Changes = null,
@@ -522,7 +564,7 @@ pub const Decls = struct {
             d.changed.?.* = .empty;
         }
         const item = try d.changed.?.getOrPut(a, i);
-        if (!item.found_existing) item.value_ptr.* = d.frozen[i];
+        if (!item.found_existing) item.value_ptr.* = d.frozen.get(i).*;
         return item.value_ptr;
     }
 };
@@ -531,7 +573,7 @@ pub inline fn declAt(types: Decls, i: usize) *const TypeDecl {
     Reads.note(.decl, i);
     if (i >= types.frozen.len) return &types.local[i - types.frozen.len];
     if (types.changed) |map| if (map.getPtr(@intCast(i))) |row| return row;
-    return &types.frozen[i];
+    return types.frozen.get(i);
 }
 
 /// An `export const` (design/c-abi.md, Being called from C): an integer of a fixed width,

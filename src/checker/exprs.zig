@@ -193,7 +193,7 @@ fn unknownModuleConst(c: *Checker, call: @FieldType(ast.Expr.Kind, "path_call"),
     }
     var list: std.ArrayList(u8) = .empty;
     var count: usize = 0;
-    for ([_][]const @import("tables.zig").Constant{ c.table.consts.frozen, c.table.consts.local() }, [_]usize{ 0, c.table.consts.frozen.len }) |rows, offset| for (rows, offset..) |ct, k| if (std.mem.eql(u8, ct.src.module, path) and ct.src.in_std == (m < c.file.modules.user) and (ct.public or seesOwn(c.src, ct.src)) and c.constVisible(@intCast(k))) {
+    for (c.table.consts.runs(), [_]usize{ 0, c.table.consts.frozen.len }) |rows, offset| for (rows, offset..) |ct, k| if (std.mem.eql(u8, ct.src.module, path) and ct.src.in_std == (m < c.file.modules.user) and (ct.public or seesOwn(c.src, ct.src)) and c.constVisible(@intCast(k))) {
         try list.print(c.arena, "{s}`{s}::{s}`", .{ if (count == 0) "" else ", ", call.module.text, ct.decl.name.text });
         count += 1;
     };

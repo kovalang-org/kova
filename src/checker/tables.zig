@@ -1083,7 +1083,7 @@ pub const Record = struct {
 /// One numbering, two buffers. Only the suffix grows or moves during a job.
 /// Frozen rows have their memoized properties filled before publication.
 pub const Infos = struct {
-    frozen: []TypeInfo = &.{},
+    frozen: C.Frozen(TypeInfo) = .{},
     local: []TypeInfo,
     len: usize,
 
@@ -1091,19 +1091,19 @@ pub const Infos = struct {
         return .{ .local = local, .len = local.len };
     }
     pub fn until(rows: Infos, end: usize) Infos {
-        if (end <= rows.frozen.len) return .{ .frozen = rows.frozen[0..end], .local = &.{}, .len = end };
+        if (end <= rows.frozen.len) return .{ .frozen = rows.frozen.until(end), .local = &.{}, .len = end };
         return .{ .frozen = rows.frozen, .local = rows.local[0 .. end - rows.frozen.len], .len = end };
     }
 };
 
 pub inline fn infoAt(infos: Infos, i: usize) *TypeInfo {
     C.Reads.note(.info, i);
-    return if (i < infos.frozen.len) &infos.frozen[i] else &infos.local[i - infos.frozen.len];
+    return if (i < infos.frozen.len) @constCast(infos.frozen.get(i)) else &infos.local[i - infos.frozen.len];
 }
 
 pub inline fn allInfos(infos: Infos) [2][]TypeInfo {
     C.Reads.note(.info, null);
-    return .{ infos.frozen, infos.local };
+    return .{ @constCast(infos.frozen.all()), infos.local };
 }
 
 pub inline fn typeSlice(ts: *const Types) Infos {
@@ -1147,7 +1147,7 @@ pub const Names = Overlay(std.StringHashMapUnmanaged(u32), []const u8, u32);
 /// During collection only the new run can be extended or edited. Inherited
 /// slots and constraints can refer back to a signature in either run.
 pub const Signatures = struct {
-    frozen: []const Signature = &.{},
+    frozen: C.Frozen(Signature) = .{},
     local: std.ArrayList(Signature) = .empty,
     // Only the declaring module can supply an implementation. Keep the
     // first declaration (before its twin); include generated methods as
@@ -1169,7 +1169,7 @@ pub const Signatures = struct {
         return s.frozen.len + s.local.items.len;
     }
     pub fn get(s: *const Signatures, i: usize) Signature {
-        return if (i < s.frozen.len) s.frozen[i] else s.local.items[i - s.frozen.len];
+        return if (i < s.frozen.len) s.frozen.get(i).* else s.local.items[i - s.frozen.len];
     }
     pub fn edit(s: *Signatures, i: usize) *Signature {
         return &s.local.items[i - s.frozen.len];
@@ -1193,12 +1193,12 @@ pub const Table = struct {
     /// Type uses from constant expressions; bodies return their uses separately.
     type_used: []bool = &.{},
     function_values: []bool = &.{},
-    sigs: []const Signature,
+    sigs: C.Frozen(Signature) = .{},
     /// Written functions (including twins), before dispatch and generated slots.
     written: Runs = .{},
     nominal: Runs = .{},
     prefix: ?*const Table = null,
-    layouts: []const C.TypeDecl = &.{},
+    layouts: C.Frozen(C.TypeDecl) = .{},
     leaves: ?*const @import("fingerprints.zig").Library = null,
     /// The first plain function of each name: of the module's own files by its name, and of
     /// `std`'s source by its module's path and its name, as `std::testing::expect`. A
@@ -1206,7 +1206,7 @@ pub const Table = struct {
     by_name: Names,
     attached: Overlay(AttachedIndex, AttachedKey, u32) = .empty,
     /// Generic method candidates before the receiver is known, in declaration order.
-    context_methods: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    context_methods: Overlay(std.StringHashMapUnmanaged(std.ArrayList(u32)), []const u8, std.ArrayList(u32)) = .empty,
     /// First paired signature of each short name, before resolving the receiver.
     first_paired: Names = .empty,
     operators: @import("declared_operators.zig").Index = .empty,
@@ -1246,6 +1246,7 @@ pub const Table = struct {
     /// imports. Ordinary checks keep their units and scopes package-local.
     sources: std.StringHashMapUnmanaged(*const diag.Source) = .empty,
     c_files: []const FileScope = &.{},
+    import_members: C.Frozen(@import("declarations.zig").ImportMember) = .{},
 
     pub fn source(t: *const Table, name: []const u8) ?*const diag.Source {
         for (t.units) |u| if (std.mem.eql(u8, name, u.src.name)) return u.src;
@@ -1281,7 +1282,7 @@ pub const Table = struct {
             }
             // mayScanCall considers twins and interface requirements too.
             if (sig.type_params.len != sig.owner_type_params and (sig.attachedTo() != null or sig.builtin() != null)) {
-                const bucket = try t.context_methods.getOrPut(arena, sig.short);
+                const bucket = try t.context_methods.own.getOrPut(arena, sig.short);
                 if (!bucket.found_existing) bucket.value_ptr.* = .empty;
                 try bucket.value_ptr.append(arena, @intCast(i));
             }
@@ -1308,7 +1309,7 @@ pub const Table = struct {
 
     pub inline fn sigAt(t: *const Table, i: usize) *const Signature {
         C.Reads.note(.sig, i);
-        return if (i < t.written.start) &t.prefix.?.sigs[i] else &t.sigs[i - t.written.start];
+        return if (i < t.written.start) t.prefix.?.sigs.get(i) else t.sigs.get(i - t.written.start);
     }
 
     pub inline fn sigCount(t: *const Table) usize {
@@ -1323,11 +1324,14 @@ pub const Table = struct {
     }
     pub fn sigRuns(t: *const Table) [2][]const Signature {
         C.Reads.note(.sig, null);
-        return .{ if (t.prefix) |p| p.sigs else &.{}, t.sigs };
+        return .{ if (t.prefix) |p| p.sigs.all() else &.{}, t.sigs.all() };
+    }
+    pub fn signatureRows(t: *const Table) C.Frozen(Signature) {
+        return t.sigs;
     }
     pub inline fn localSigs(t: *const Table) []const Signature {
         C.Reads.note(.sig, null);
-        return t.sigs;
+        return t.sigs.all();
     }
 
     pub inline fn typeAt(t: *const Table, i: usize) *TypeInfo {
@@ -1422,7 +1426,7 @@ pub const Scoped = struct { name: []const u8, type: Type };
 /// module, so each is worked out the first time it is needed, and one met again while it
 /// is being worked out is defined through itself.
 pub const Consts = struct {
-    frozen: []Constant = &.{},
+    frozen: C.Frozen(Constant) = .{},
     list: []Constant = &.{},
     /// Each constant by its name, as a function is (see `Table.by_name`).
     by_name: Names = .empty,
@@ -1431,7 +1435,7 @@ pub const Consts = struct {
 
     pub inline fn at(k: *const Consts, i: usize) *Constant {
         C.Reads.note(.constant, i);
-        return if (i < k.frozen.len) &k.frozen[i] else &k.list[i - k.frozen.len];
+        return if (i < k.frozen.len) @constCast(k.frozen.get(i)) else &k.list[i - k.frozen.len];
     }
 
     pub inline fn count(k: *const Consts) usize {
@@ -1440,6 +1444,10 @@ pub const Consts = struct {
 
     pub fn markUsed(k: *const Consts, i: usize) void {
         if (i >= k.frozen.len) k.at(i).used = true;
+    }
+    pub fn runs(k: *const Consts) [2][]const Constant {
+        C.Reads.note(.constant, null);
+        return .{ k.frozen.all(), k.list };
     }
     pub inline fn local(k: *const Consts) []Constant {
         C.Reads.note(.constant, null);

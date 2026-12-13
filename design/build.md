@@ -21,6 +21,7 @@ Part of the [design brief](README.md). Related: [Tooling and tests](tooling.md#t
 The machine-wide job pool and loading one body per job are goals (planned); the rest holds.
 
 - **`kova check` parses and checks without generating code.** Most iterations need only the errors.
+- **A build doesn't check `std`.** The compiler ships `std`'s declarations and bodies checked, as one [closed library](../src/design/build.md#standard-library-declarations-image) it maps read-only and reads only as far as the build touches; hello reads about 400 KB of it. Another target, `--std=<dir>` or a damaged install prepares the same library once into the cache directory. A package can't change what a `std` body sees, so `std` is checked once per compiler, not once per build.
 - **Builds follow demand.** A pure in-memory test compiles only the functions it reaches; tests that need a system link share one executable, so they pay for one link, not one per test.
 - **`kova test --release` runs every selected test fresh in the release tier**, so tests exercise release code generation even when a development run passed. [Test-pass caching](tooling.md#tests) is separate.
 - **A compiler process per build; processes coordinate through the cache directory** (`$XDG_CACHE_HOME/kova/`, its size set by `KOVA_CACHE_MIB`). No service to start, crash, or fall out of step with a worktree's compiler version.

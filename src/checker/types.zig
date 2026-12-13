@@ -399,7 +399,7 @@ pub const Types = struct {
     files: []const @import("tables.zig").FileScope = &.{},
     list_allocator: ?Allocator = null,
     format_iface: ?u32 = null,
-    frozen: []TypeInfo = &.{},
+    frozen: C.Frozen(TypeInfo) = .{},
     list: std.ArrayList(TypeInfo) = .empty,
     /// Every built-in type's line `std` declares, at most one each (see `lineOf`).
     lines: []const BuiltinLine = &.{},

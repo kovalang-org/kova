@@ -44,9 +44,9 @@ pub const c_cache_base = "/var/tmp" ++ std.fs.path.sep_str ++ "kova-cases-cache"
 
 const generation_s = 2 * std.time.s_per_day;
 
-const shared_dirs = std.enums.values(enum { obj, @"std-c", bodies });
+const shared_dirs = std.enums.values(enum { obj, @"std-c", @"std-prefix", bodies });
 
-/// The directory whose C objects and body cache every case of the run shares
+/// The directory whose C objects, std declarations and body cache every case of the run shares
 /// (`shareCCache`), as later runs do: `<base>/<generation>`, one each 2 days of `now_s`. Each
 /// run deletes the generations before the last. `base` and the generation must be this
 /// user's own, `0700`, not links; else `fallback`, which only this run's cases share.

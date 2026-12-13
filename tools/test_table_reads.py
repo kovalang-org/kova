@@ -69,7 +69,8 @@ class TableReads(unittest.TestCase):
                 code = f'for (ids, {run}) |id, row| use(id, row);'
                 self.assertTrue(list(reads.findings(code, checker)), code)
             for expr in ('rows.local[1..][i]', 'rows.changed.getPtr(i)', 'rows.changed.?.get(i)',
-                         'rows.changed.values()'):
+                         'rows.changed.values()', 'rows.frozen.get(i)', 'rows.frozen.all()',
+                         'rows.frozen.ptr[i]', 'table.signatureRows().get(i)'):
                 self.assertTrue(list(reads.findings(expr, checker)), expr)
 
     def test_checked_views_keep_their_kind_in_the_checker(self):

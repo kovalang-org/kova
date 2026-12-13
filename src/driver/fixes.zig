@@ -86,7 +86,7 @@ fn checkFixes(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out
     }
     var shared: std.heap.ArenaAllocator = .init(arena_backing.allocator);
     defer shared.deinit();
-    var inputs: StdInputs = .{ .arena = shared.allocator(), .texts = std_texts, .internals = internals };
+    var inputs: StdInputs = .{ .arena = shared.allocator() };
     var first = true;
     var apart = false;
     const Recheck = struct {

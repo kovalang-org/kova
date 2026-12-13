@@ -70,7 +70,7 @@ pub const Formatting = enum {
 pub fn checkBatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, paths: []const []const u8) !u8 {
     const home = try Io.Dir.cwd().openDir(io, ".", .{});
     defer home.close(io);
-    var inputs: StdInputs = .{ .arena = arena, .texts = &carried_texts, .internals = &.{} };
+    var inputs: StdInputs = .{ .arena = arena };
     var row_arena: std.heap.ArenaAllocator = .init(arena_backing.allocator);
     defer row_arena.deinit();
     var buf: [1]u8 = undefined;
@@ -499,10 +499,11 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         units = left.units;
     }
     const library = found.name orelse found.standalone orelse std.fs.path.basename(try Io.Dir.cwd().realPathFileAlloc(io, path, arena));
-    // The check of the modules of `std` the build reaches stops at its first error: a build
-    // with one is checked again for its errors alone, with all of `std`, whose functions its
-    // fixes name (`checker.Purpose`). Each check is of trees and `c.h`s of its own
-    // (`reparsed`, `StdUnits`), over the C read once (`readHeaders`, `StdC`).
+    // Every check sees `std` as one closed library, mapped or produced once
+    // (`StdUnits.closed`). The first stops at its first error: a build with one
+    // is checked again for its errors alone, whose fixes may name any function
+    // of `std` (`checker.Purpose`). Each check is of trees of its own
+    // (`reparsed`), over the C read once (`readHeaders`, `StdC`).
     var std_c_read: StdC = .{ .io = io, .env = env, .target = found.target, .texts = std_texts };
     const before = try arena.dupe(diag.Diagnostic, diags.items.items);
     var reached: StdUnits = .{ .inputs = options.std_inputs, .c = &std_c_read, .internals = internals };
@@ -518,25 +519,21 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         .export_facts = c,
         .facts_census = facts_census,
     };
-    const split = internals.len == 0 and std.mem.eql(u8, env.get("KOVA_INTERNAL_STD_PREFIX") orelse "", "1") and std.meta.eql(std_texts.*, carried_texts);
-    const input = try reached.checkingInput(arena, &diags, units, &checking, split);
+    try reached.checkingInput(arena, &diags, units, &checking);
+    // A `--std` whose declarations have an error leaves nothing to check the package against.
+    const lib = checking.std_prefix orelse {
+        diag.sort(diags.items.items);
+        const sources = try arena.alloc(*const diag.Source, units.len);
+        for (units, sources) |u, *src| src.* = u.src;
+        return .{ .module = null, .diags = diag.dropHidden(diags.items.items), .files = sources, .unparsed = unparsed.items };
+    };
     // Package C needs a system link. Mark validation also needs the
     // checker's conservative call edges, not just code relocations.
     const can_pack = found.pack != null and found.c.sources.len == 0 and found.c.libs.len == 0 and !ownMarks(units) and for (units) |u| {
         if (u.c != null) break false;
     } else true;
-    // Probe only: the installed container does not supply checker rows yet.
-    const probe = @import("cache_options").std_prefix_image and env.contains("KOVA_INTERNAL_STD_PREFIX_IMAGE_PROBE") and
-        internals.len == 0 and found.target.eql(@import("../host/target.zig").target) and std.meta.eql(std_texts.*, carried_texts);
-    if (can_pack or probe) {
-        const headers = if (checking.std_prefix) |lib| lib.table.leaves.?.headers else try @import("../std_pack.zig").headerHashes(input[units.len..]);
-        if (headers) |hashes| {
-            if (can_pack and found.pack.?.matchesHeaders(&hashes)) checking.pack = found.pack;
-            if (probe) if (@import("../std_prefix_image.zig").Installed.open(arena, io, &hashes)) |image| {
-                defer image.close();
-                std.debug.print("std prefix image: validated {d} bytes\n", .{image.mapping.len});
-            };
-        }
+    if (can_pack) {
+        if (found.pack.?.matchesHeaders(&lib.table.leaves.?.headers)) checking.pack = found.pack;
     }
     // Only std reach needs the package's name uses. A retry reparses its own trees.
     if (spans != null) {
@@ -545,11 +542,13 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     }
     const timer = @import("../facts_census.zig").cpuNow;
     const check_start = if (facts_census != null) timer() else 0;
-    var module = try checker.check(arena, input, std_modules, &diags, checking, library);
+    var module = try checker.check(arena, units, std_modules, &diags, checking, library);
     const hashes = @import("../result_hashes.zig");
     const dumping = if (hashes.active) |s| s.dumping else false;
     if (hashes.active) |s| if (s.prefix_diff) {
-        try s.lines.append(s.a, if (checking.std_prefix != null) "std-prefix" else "std-source");
+        try s.lines.append(s.a, switch (reached.origin) {
+            inline else => |o| "std-" ++ @tagName(o),
+        });
         if (s.store_handle) |db| try s.lines.append(s.a, if (db.verify) "cache-verify" else "cache-on");
     };
     const erred = checker.hasError(diags.items.items[before.len..]);
@@ -579,20 +578,18 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     if (erred and !reach_error) {
         diags.items.clearRetainingCapacity();
         try diags.items.appendSlice(arena, before);
-        var every: StdUnits = .{ .inputs = options.std_inputs, .c = &std_c_read, .with_c = reached.reach, .internals = internals };
         module = null;
         checking.purpose = .errors;
         checking.emit = false;
         checking.export_facts = false;
+        checking.std_link = &.{};
         // The fast check can stop before a body with a pending insertion.
         // Keep collecting for the dump; Typed deduplicates by source and offset.
         const own = try reparsed(arena, units, declared, rechecked or dumping, found.selection);
-        const retry = try every.checkingInput(arena, &diags, own, &checking, split);
-        _ = try checker.check(arena, retry, std_modules, &diags, checking, library);
-        // An error all of `std` takes away was a module of it the build reaches and
-        // `reached` left out: the second check would hide it, so a debug build stops.
+        _ = try checker.check(arena, own, std_modules, &diags, checking, library);
+        // The check for errors would hide the error the first check found, so a debug build stops.
         if (std.debug.runtime_safety and !std_erred and !checker.hasError(diags.items.items[before.len..]))
-            @panic("a build has an error with the modules of `std` it reaches and none with all of them, and none in `std`'s own source: `StdUnits.reached` left one out");
+            @panic("a build has an error its check for errors doesn't find, and none in `std`'s own source");
     }
     if (dumping) for (try typed.edits(arena)) |e| try hashes.noteTyped(e.src, e.pieces);
     // A mark or instance can expose some library errors without finding all
@@ -610,8 +607,8 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         checking.purpose = .complete;
         checking.emit = emit_again;
         checking.export_facts = checking.emit;
-        const retry = try again.checkingInput(arena, &found_again, own, &checking, split);
-        const made = try checker.check(arena, retry, std_modules, &found_again, checking, library);
+        try again.checkingInput(arena, &found_again, own, &checking);
+        const made = try checker.check(arena, own, std_modules, &found_again, checking, library);
         // Keep the build's own errors from the check whose fixes may name all of `std`.
         if (stdError(found_again.items.items)) {
             // The all-library check can see additional declaration errors.

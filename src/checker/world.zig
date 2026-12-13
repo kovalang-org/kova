@@ -199,10 +199,10 @@ pub fn resolve(a: A, table: *const Table, s: Scan) !Resolved {
     };
     const files = table.list.files[0..s.files.len];
     const idx = try fp.buildIndex(a, table, files);
-    const buckets = try a.alloc(wire.Bucket, idx.top.count() + idx.attached.count());
+    const buckets = try a.alloc(wire.Bucket, idx.top.own.count() + idx.attached.own.count());
     var names: std.ArrayList(u8) = .empty;
     at = 0;
-    inline for (.{ idx.top, idx.attached }, 0..) |map, side| {
+    inline for (.{ idx.top.own, idx.attached.own }, 0..) |map, side| {
         var it = map.iterator();
         while (it.next()) |entry| {
             try names.appendSlice(a, entry.key_ptr.*);
@@ -240,5 +240,5 @@ pub fn resolve(a: A, table: *const Table, s: Scan) !Resolved {
         const i = if (io) |t| t.namedIndex() else null;
         fence.add(if (i) |v| &g.digest(v) else "");
     }
-    return .{ .keys = keys, .manifest = .{ .root = s.root, .fence = fence.finish(), .prefix = prefix, .counts = counts, .rows = rows, .files = s.files, .top = idx.top.count(), .buckets = buckets, .names = names.items } };
+    return .{ .keys = keys, .manifest = .{ .root = s.root, .fence = fence.finish(), .prefix = prefix, .counts = counts, .rows = rows, .files = s.files, .top = idx.top.own.count(), .buckets = buckets, .names = names.items } };
 }

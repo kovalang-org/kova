@@ -48,7 +48,10 @@ pub fn make(arena: Allocator, texts: *const std_units.StdTexts) ![std_units.std_
         src.* = try .init(arena, f.name, text);
         const tokens = (try lexer.tokenize(arena, text)).tokens;
         file.* = try parser.parseStdTokens(arena, src, tokens, &diags);
-        if (diags.items.items.len > 0 or !plain(file.*.?)) file.* = null;
+        // Only a package's own `debug_print`s are reported, by a release build.
+        var reported = file.*.?;
+        reported.debug_prints = &.{};
+        if (diags.items.items.len > 0 or !plain(reported)) file.* = null;
     }
     // The names of the functions that may wait, in every file: only a use of one of them
     // can wake a part.

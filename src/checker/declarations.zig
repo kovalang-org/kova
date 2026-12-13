@@ -99,7 +99,7 @@ const topBang = @import("written_types.zig").topBang;
 const unknownType = @import("written_types.zig").unknownType;
 const withArgs = @import("written_types.zig").withArgs;
 
-pub fn checkImports(arena: Allocator, units: []const Unit, library: []const Unit, unit: Unit, modules: *const Modules, diags: *diag.List) !FileScope {
+pub fn checkImports(arena: Allocator, units: []const Unit, library: ?C.Frozen(ImportMember), unit: Unit, modules: *const Modules, diags: *diag.List) !FileScope {
     const imports = try arena.alloc(?u32, modules.paths.len);
     @memset(imports, null);
     const binds = try arena.alloc(?[]const u8, modules.paths.len);
@@ -331,6 +331,32 @@ fn afterImport(text: []const u8, at: u32) u32 {
     return @intCast(if (std.mem.indexOfScalarPos(u8, text, at, '\n')) |k| k + 1 else text.len);
 }
 
+/// A repair for `import module::member` needs names in source order, not
+/// the library's parser trees or synthetic interface slots.
+pub const ImportMember = struct { src: *const diag.Source, name: ast.Name, public: bool, kind: []const u8 };
+
+pub fn importMembers(a: Allocator, units: []const Unit) ![]const ImportMember {
+    var items: std.ArrayList(ImportMember) = .empty;
+    for (units) |u| for (u.file.decls) |decl| {
+        const named: ast.Name, const public: bool, const kind: []const u8 = switch (decl) {
+            .func => |f| if (f.owner != null) continue else .{ f.name, f.public, "function" },
+            .@"struct" => |st| .{ st.name, st.public, "type" },
+            .@"enum" => |e| .{ e.name, e.public, "type" },
+            .interface => |it| .{ it.name, it.public, "interface" },
+            .alias => |alias| .{ alias.name, alias.public, "type" },
+            .@"const" => |d| .{ d.name, d.public, "constant" },
+            .@"test", .builtin => continue,
+        };
+        try items.append(a, .{ .src = u.src, .name = named, .public = public, .kind = kind });
+    };
+    return items.items;
+}
+
+fn repairMembers(a: Allocator, units: []const Unit, library: ?C.Frozen(ImportMember), modules: *const Modules, m: u32) ![]const ImportMember {
+    if (m < modules.user) if (library) |items| return items.all();
+    return importMembers(a, units);
+}
+
 /// Reports imports of `std::console` or `std::stdin`. Output uses `std::stdout` and
 /// `std::stderr`; standard input is a file. The fix removes the import so each call
 /// can get its own fix with the import it needs.
@@ -373,7 +399,7 @@ pub fn unusedStdFix(diags: *diag.List, file: *const FileScope, tree: ast.File) !
 /// Reports `imp` when it names what a module declares rather than the module, as Rust's
 /// `use` and Python's `from … import` do: `import std::testing::expect`, `import std::HandleMap`,
 /// or a built-in container, as `import std::List`. Returns whether it did.
-fn importMember(arena: Allocator, units: []const Unit, library: []const Unit, unit: Unit, modules: *const Modules, imp: ast.Import, diags: *diag.List) !bool {
+fn importMember(arena: Allocator, units: []const Unit, library: ?C.Frozen(ImportMember), unit: Unit, modules: *const Modules, imp: ast.Import, diags: *diag.List) !bool {
     const name = imp.last;
     const whole = imp.path.len == name.len;
     const m = if (whole) Modules.root else modules.find(imp.path[0 .. imp.path.len - name.len - 2]) orelse return false;
@@ -386,21 +412,11 @@ fn importMember(arena: Allocator, units: []const Unit, library: []const Unit, un
     const own = modules.ofFile(unit.src) == m;
     const Member = struct { kind: []const u8, public: bool = true, src: ?*const diag.Source = null, at: u32 = 0 };
     // `std::Hash` and the like are the compiler's, not `std`'s source.
-    const member: Member = if (m == Modules.root and StdIface.of(imp.path) != null) .{ .kind = "interface" } else found: for (if (m < modules.user) library else units) |u| {
-        if (modules.ofFile(u.src) != m) continue;
-        for (u.file.decls) |decl| {
-            const named: ast.Name, const public: bool, const kind: []const u8 = switch (decl) {
-                .func => |f| if (f.owner != null) continue else .{ f.name, f.public, "function" },
-                .@"struct" => |s| .{ s.name, s.public, "type" },
-                .@"enum" => |e| .{ e.name, e.public, "type" },
-                .interface => |i| .{ i.name, i.public, "interface" },
-                .alias => |a| .{ a.name, a.public, "type" },
-                .@"const" => |d| .{ d.name, d.public, "constant" },
-                .@"test", .builtin => continue,
-            };
-            // What `std` keeps to itself is no writer's business: the import names no module.
-            if (std.mem.eql(u8, named.text, name) and (public or own or !u.src.in_std)) break :found .{ .kind = kind, .public = public or own, .src = u.src, .at = named.start };
-        }
+    const member: Member = if (m == Modules.root and StdIface.of(imp.path) != null) .{ .kind = "interface" } else found: for (try repairMembers(arena, units, library, modules, m)) |item| {
+        if (modules.ofFile(item.src) != m) continue;
+        // What `std` keeps to itself is no writer's business: the import names no module.
+        if (std.mem.eql(u8, item.name.text, name) and (item.public or own or !item.src.in_std))
+            break :found .{ .kind = item.kind, .public = item.public or own, .src = item.src, .at = item.name.start };
     } else return false;
     const kind = member.kind;
     const path = modules.path(m);
@@ -444,7 +460,7 @@ fn stdOnlyByLast(last: []const u8) ?@import("types.zig").StdOnly {
 /// module doesn't declare, as `import std::testing::nothing`: the fix imports the module,
 /// with the names it has. After a root, as `import std::asci`, the name may be meant for
 /// a module. Returns whether it did.
-fn unknownMember(arena: Allocator, units: []const Unit, library: []const Unit, unit: Unit, modules: *const Modules, imp: ast.Import, diags: *diag.List) !bool {
+fn unknownMember(arena: Allocator, units: []const Unit, library: ?C.Frozen(ImportMember), unit: Unit, modules: *const Modules, imp: ast.Import, diags: *diag.List) !bool {
     if (imp.path.len == imp.last.len) return false;
     const before = imp.path[0 .. imp.path.len - imp.last.len - 2];
     if (std.mem.indexOf(u8, before, "::") == null) return false;
@@ -454,19 +470,11 @@ fn unknownMember(arena: Allocator, units: []const Unit, library: []const Unit, u
     const own = modules.ofFile(unit.src) == m;
     const Named = struct { name: []const u8 };
     var names: std.ArrayList(Named) = .empty;
-    for (if (m < modules.user) library else units) |u| if (modules.ofFile(u.src) == m and !(isTestFile(u.src) and !isTestFile(unit.src))) for (u.file.decls) |decl| {
-        const named: ast.Name, const public: bool = switch (decl) {
-            .func => |f| if (f.owner != null) continue else .{ f.name, f.public },
-            .@"struct" => |s| .{ s.name, s.public },
-            .@"enum" => |e| .{ e.name, e.public },
-            .interface => |i| .{ i.name, i.public },
-            .alias => |a| .{ a.name, a.public },
-            .@"const" => |d| .{ d.name, d.public },
-            .@"test", .builtin => continue,
-        };
-        if (!public and !own) continue;
-        try names.append(arena, .{ .name = named.text });
-    };
+    for (try repairMembers(arena, units, library, modules, m)) |item| {
+        if (modules.ofFile(item.src) != m or (isTestFile(item.src) and !isTestFile(unit.src))) continue;
+        if (!item.public and !own) continue;
+        try names.append(arena, .{ .name = item.name.text });
+    }
     var list: std.ArrayList(u8) = .empty;
     try writeNames(arena, &list, names.items);
     const message = try diags.print("`{s}` has no `{s}`", .{ path, imp.last });
@@ -785,7 +793,7 @@ pub const Resolver = struct {
         }
         try r.constType(k);
         const file = r.fileOf(src);
-        var table: Table = .{ .sigs = &.{}, .by_name = .empty, .list = r.types, .nominal = r.nominal, .type_by_name = r.type_by_name.*, .rejected = &.{}, .consts = consts, .resolving = r, .type_used = r.used };
+        var table: Table = .{ .by_name = .empty, .list = r.types, .nominal = r.nominal, .type_by_name = r.type_by_name.*, .rejected = &.{}, .consts = consts, .resolving = r, .type_used = r.used };
         const arena = r.diags.arena;
         const err_expr = try arena.create(C.Expr);
         err_expr.* = .{ .type = .err, .kind = .{ .bool = false } };
@@ -1132,7 +1140,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         const old = base.list;
         nominal = .{ .prefix_end = base.nominal.end, .start = @intCast(base.types().len) };
         written = .{ .prefix_end = base.written.end, .start = @intCast(base.sigCount()) };
-        types.frozen = base.types().local;
+        types.frozen = if (old.frozen.len != 0) old.frozen else .of(base.types().local);
         types.format_iface = old.format_iface;
         types.std_origin = old.std_origin;
         types.std_decls = old.std_decls;
@@ -1327,7 +1335,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     var const_list: std.ArrayList(Constant) = .empty;
     if (prefix) |base| {
         consts.by_name.parent = &base.consts.by_name;
-        consts.frozen = base.consts.local();
+        consts.frozen = if (base.consts.frozen.len != 0) base.consts.frozen else .of(base.consts.local());
     }
     const const_start = consts.frozen.len;
     for (units, files) |unit, *file| for (unit.file.decls) |decl| if (decl == .@"const") {
@@ -1395,7 +1403,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     if (prefix) |base| {
         by_name.parent = &base.by_name;
         operators.parent = &base.operators;
-        sigs.frozen = base.localSigs();
+        sigs.frozen = base.signatureRows();
     }
     // Source references are local to this run. Synthetic slots have none.
     var fn_decls: std.ArrayList(*const ast.Fn) = .empty;
@@ -1641,7 +1649,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
 
     return .{
         .table = .{
-            .sigs = sigs.building(),
+            .sigs = .of(sigs.building()),
             .written = written,
             .prefix = prefix,
             .function_values = function_values,

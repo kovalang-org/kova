@@ -13,10 +13,15 @@ const Types = @import("types.zig").Types;
 /// Keep stubs separate: even a pack hit needs the declaration, not its tree.
 /// No slice of the prefix is growable by a consumer.
 pub const Prefix = struct {
-    link: []const @import("../std_reach.zig").Parts,
+    link: C.Frozen(@import("../std_reach.zig").Parts),
     table: *const tables.Table,
-    stubs: []const C.Function,
-    templates: []const ?Template,
+    stubs: C.Frozen(C.Function),
+    templates: C.Frozen(?Template),
+    present: []const u8,
+
+    pub fn template(p: *const Prefix, i: usize) *const Template {
+        return &p.templates.get(i).*.?;
+    }
 };
 
 /// The body owns its locals, nested anonymous bodies and sealed facts. An
@@ -108,8 +113,11 @@ pub fn freeze(later: *checker.Unchecked, units: []const checker.Unit, modules: [
     for (stubs) |*stub| stub.reached = false;
     const rows = try a.alloc(?Template, stubs.len);
     @memset(rows, null);
+    const present = try a.alloc(u8, rows.len);
+    @memset(present, 0);
     for (later.bodies, rows, 0..) |pending, *row, i| {
         const file = (pending orelse continue).file;
+        present[i] = 1;
         const id: u32 = @intCast(i);
         const calls = try later.check(functions, id);
         if (later.erred[i]) return null;
@@ -128,6 +136,7 @@ pub fn freeze(later: *checker.Unchecked, units: []const checker.Unit, modules: [
             const names = try a.alloc(Name, h.used.count());
             for (names, h.used.keys(), h.used.values()) |*n, key, declares| n.* = .of(h, key, declares);
             row.*.?.names = names;
+            if (names.len == 0) continue;
             row.*.?.header = for (c_files.items, 0..) |f, k| {
                 if (f.src == file.src) break @intCast(k);
             } else unreachable;
@@ -145,6 +154,7 @@ pub fn freeze(later: *checker.Unchecked, units: []const checker.Unit, modules: [
     const frozen = try a.create(tables.Table);
     frozen.* = table.*;
     frozen.c_files = c_files.items;
+    frozen.import_members = .of(try @import("declarations.zig").importMembers(a, table.units));
     for (units) |u| try frozen.sources.put(a, u.src.name, u.src);
     frozen.function_values = &.{};
     frozen.type_used = &.{};
@@ -157,10 +167,10 @@ pub fn freeze(later: *checker.Unchecked, units: []const checker.Unit, modules: [
     try @import("type_sizes.zig").report(a, later.diags, frozen.types(), frozen.nominal, layouts);
     if (later.diags.items.items.len != 0) return null;
     try checker.layoutProperties(a, frozen, layouts, true);
-    frozen.layouts = layouts.local;
+    frozen.layouts = .of(layouts.local);
     for (stubs) |stub| if (stub.dispatch) checker.lowerParams(layouts, stub.body.locals[0..stub.params]);
     frozen.leaves = try @import("fingerprints.zig").library(a, frozen) orelse return null;
-    return .{ .table = frozen, .link = try @import("../std_reach.zig").index(a, units, modules), .stubs = stubs, .templates = rows };
+    return .{ .table = frozen, .link = .of(try @import("../std_reach.zig").index(a, units, modules)), .stubs = .of(stubs), .templates = .of(rows), .present = present };
 }
 
 /// Files importing the same module must still share one header, but only

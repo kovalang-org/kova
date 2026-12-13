@@ -406,7 +406,7 @@ const Decoder = struct {
     fn ref(d: *Decoder, kind: Ref) Error!u32 {
         const digest = d.get(fp.Fp);
         const g = d.c.keys.graph;
-        if (g.lib) |lib| if (lib.reverse.get(digest)) |id| return g.vertex(id) - base(g, kind);
+        if (g.lib) |lib| if (lib.lookup(digest)) |id| return g.vertex(id) - base(g, kind);
         const v = (d.c.vertices.get(digest) orelse return error.Uncacheable) orelse return error.Uncacheable;
         return v - base(d.c.keys.graph, kind);
     }

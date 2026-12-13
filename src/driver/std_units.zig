@@ -5,7 +5,6 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const diag = @import("../diag.zig");
 const parser = @import("../parser.zig");
-const lexer = @import("../lexer.zig");
 const checker = @import("../checker.zig");
 const std_reach = @import("../std_reach.zig");
 const std_index = @import("../std_index.zig");
@@ -72,80 +71,75 @@ fn stdSource(arena: Allocator, k: usize, text: []const u8, internals: []const []
     src.in_std = true;
     src.root = false;
     src.module = f.module;
-    src.own_lines = for (internals) |m| {
-        if (std.mem.eql(u8, m, f.module)) break true;
-    } else false;
+    src.own_lines = ownLines(internals, f.module);
     return src;
 }
 
-/// A set of independent checks with the same std text and visibility can share the
-/// source locations and tokens. Parse fresh trees: the checker rewrites the AST, and
-/// reach, C headers, diagnostics, types and instances all belong to one check.
+fn ownLines(internals: []const []const u8, module: []const u8) bool {
+    for (internals) |m| if (std.mem.eql(u8, m, module)) return true;
+    return false;
+}
+
+const image_file = @import("../std_prefix_image.zig");
+
+/// What a command may map std's declarations from, set once by the command
+/// line: the image installed beside the compiler, and the machine cache
+/// (off with `--no-cache` or `KOVA_CACHE=0`). Unit tests use neither unless
+/// they set them.
+pub var images: struct { installed: bool = false, cache: bool = false } = .{};
+var installed: ?image_file.Installed = null;
+var installed_read = false;
+
+/// A set of independent checks with the same std text and visibility shares
+/// the library produced in memory, which is immutable; reach, C headers,
+/// diagnostics, types and instances belong to one check.
 pub const StdInputs = struct {
     arena: Allocator,
-    texts: *const StdTexts,
-    internals: []const []const u8,
-    entries: [std_files.len]?Input = @splat(null),
     prefix: ?checker.StdPrefix = null,
-
-    const Input = struct { src: diag.Source, tokens: []const lexer.Token };
-
-    fn get(s: *StdInputs, k: usize) !*const Input {
-        const entry = &s.entries[k];
-        if (entry.* == null) {
-            const src = try stdSource(s.arena, k, s.texts[k], s.internals);
-            entry.* = .{ .src = src, .tokens = (try lexer.tokenize(s.arena, src.text)).tokens };
-        }
-        return &entry.*.?;
-    }
 };
 
-/// `std`'s files, each parsed the first time a check needs it: one `StdUnits` is of one check,
-/// which rewrites the trees it is given. A build parses and checks only the modules of `std`
-/// it reaches (`reached`), and all of them for its errors when it has one (`every`): a fix
-/// may name any function of `std`, as `testing::expect` to a file that doesn't import
-/// `std::testing`. A file that imports `c` gets its module's `c.h`, a `Header` of this
-/// check's over the C `StdC` read once.
+/// `std` for one check. A package's check sees it only as the closed library (`closed`,
+/// `checkingInput`), whose link edges give the modules the build reaches. The producer, a
+/// check of `std` itself, `kova doc` and the code pack's writer parse its files instead,
+/// each the first time it is needed: the modules a build reaches (`reached`) or all of them
+/// (`every`). A file that imports `c` gets its module's `c.h`, a `Header` of this check's
+/// over the C `StdC` read once.
 pub const StdUnits = struct {
     inputs: ?*StdInputs = null,
+    /// Where `closed` found the library's rows: the result dump names it.
+    origin: enum { image, cached, memory } = .memory,
     parsed: [std_files.len]?checker.Unit = @splat(null),
     /// What reads a `c.h` of `std`; null where none is read, as in a unit test of the reach,
     /// whose `import c` then binds nothing.
     c: ?*StdC = null,
     /// Each module's `c.h` in this check, by its index in `std_modules`.
     headers: [std_modules.len]?*c_header.Header = @splat(null),
-    /// The modules whose `import c` binds their `c.h`, by index in `std_modules`: each, but
-    /// in a check for errors (`every`) those the build reaches alone, where only their
-    /// bodies are checked (`checker.Unchecked`), so a build with an error reads no `c.h` of
-    /// `std`'s that the build without one wouldn't.
-    with_c: [std_modules.len]bool = @splat(true),
     /// The modules `reached` found, by index in `std_modules`.
     reach: [std_modules.len]bool = @splat(false),
     /// Each file of a module reached, as the reach reads it (`std_reach.zig`).
     parts: [std_files.len]?std_reach.Parts = @splat(null),
-    link: ?[]const std_reach.Parts = null,
+    // During the first walk, decode link edges fallibly before binding C.
+    reading: ?*@import("../checker/std_prefix_rows.zig").Reader = null,
+    link: ?@import("../checked.zig").Frozen(std_reach.Parts) = null,
     /// The modules whose files name their own lines in panics (`diag.Source.own_lines`).
     internals: []const []const u8 = &.{},
     /// Whether a file of the text `kova` carries leaves its function bodies unread until a
     /// check needs one (`std_index.zig`); `every` reads them all.
     lazy: bool = true,
+    /// The index of a text other than the one carried, made for it.
+    index: ?*const [std_files.len]?std_index.Entry = null,
 
     pub fn unit(s: *StdUnits, arena: Allocator, diags: *diag.List, k: usize) !checker.Unit {
         if (s.parsed[k]) |u| return u;
         const f = std_files[k];
         const text = if (s.c) |c| c.texts[k] else f.text;
-        var u: checker.Unit = if (s.inputs) |inputs| blk: {
-            const input = try inputs.get(k);
-            break :blk .{ .src = &input.src, .file = try parser.parseStdTokens(arena, &input.src, input.tokens, diags) };
-        } else blk: {
-            const src = try arena.create(diag.Source);
-            src.* = try stdSource(arena, k, text, s.internals);
-            // The index is of the text carried, which an edit or `--std=<dir>` replaces.
-            const entry = if (s.lazy and text.ptr == f.text.ptr) try std_index.carried(arena, k) else null;
-            break :blk .{ .src = src, .file = if (entry) |e| try parser.parseStdSkipping(arena, src, e, diags) else try parser.parseStd(arena, src, diags) };
-        };
+        const src = try arena.create(diag.Source);
+        src.* = try stdSource(arena, k, text, s.internals);
+        // The index built in is of the text carried, which an edit or `--std=<dir>` replaces.
+        const entry = if (!s.lazy) null else if (s.index) |index| index[k] else if (text.ptr == f.text.ptr) try std_index.carried(arena, k) else null;
+        var u: checker.Unit = .{ .src = src, .file = if (entry) |e| try parser.parseStdSkipping(arena, src, e, diags) else try parser.parseStd(arena, src, diags) };
         const m = stdModule(f.module).?;
-        if (s.c != null and s.with_c[m] and importsC(u.file)) u.c = try s.header(arena, m);
+        if (s.c != null and importsC(u.file)) u.c = try s.header(arena, m);
         s.parsed[k] = u;
         return u;
     }
@@ -168,42 +162,167 @@ pub const StdUnits = struct {
         return units;
     }
 
-    /// Make a prefix only from the embedded library. The producer's pending
-    /// bodies are read independently, including each body's C literals.
-    fn prepare(s: *StdUnits, arena: Allocator) !?checker.StdPrefix {
+    fn loadImage(s: *StdUnits, a: Allocator, diags: *diag.List, own: []const checker.Unit, image: *const image_file.Installed) !checker.StdPrefix {
+        const tables = @import("../checker/tables.zig");
+        const rows = @import("../checker/std_prefix_rows.zig");
+        const c = s.c.?;
+        const reader = try a.create(rows.Reader);
+        reader.* = try rows.Reader.open(a, image.sections, std_files.len);
+        // Only selected modules can contribute a C call. Keep all file
+        // ordinals, but do not probe a system include path for an unrelated
+        // header. Link edges contain no references to checker or C rows.
+        s.reading = reader;
+        try s.demand(a, diags, own);
+        s.reading = null;
+        const files = try a.alloc(tables.FileScope, std_files.len);
+        const modules = try a.create(tables.Modules);
+        modules.* = try .of(a, std_modules, &.{});
+        var hashes: @import("../std_artifact.zig").HeaderHashes = @splat(null);
+        for (files, std_files, 0..) |*file, f, i| {
+            const scope = try reader.scope(i);
+            const text = c.texts[i];
+            if (scope.imports.len != modules.paths.len or scope.binds.len != modules.paths.len or
+                scope.line_starts.len == 0 or scope.line_starts[0] != 0 or scope.line_starts[scope.line_starts.len - 1] > text.len) return error.BadImage;
+            const src = try a.create(diag.Source);
+            src.* = .{ .name = f.name, .text = text, .module = f.module, .root = false, .in_std = true, .line_starts = scope.line_starts, .own_lines = ownLines(s.internals, f.module) };
+            file.* = .{ .src = src, .is_test_file = false, .bad_imports = &.{}, .modules = modules, .imports = scope.imports, .binds = scope.binds, .c_import = scope.c_import, .last_import = scope.last_import };
+            if (scope.c_import != null and s.reach[stdModule(f.module).?]) {
+                const index = std_c.moduleOf(f.name) orelse return error.BadImage;
+                const h = try s.header(a, stdModule(f.module).?);
+                if (h.table == null or h.table.?.errors.len != 0) return error.BadImage;
+                if (hashes[index] == null) hashes[index] = try @import("../checker/fingerprints.zig").headerFingerprint(&h.table.?);
+                file.c = h;
+            }
+        }
+        if (!image.matchesHeaders(&hashes)) return error.BadImage;
+        const p = try reader.bind(files, c.target);
+        if (!image.matchesHeaders(&p.table.leaves.?.headers)) return error.BadImage;
+        // Retain the bound, immutable tables, not a pointer into this job.
+        const inputs = try a.create(Producer);
+        inputs.* = .{ .c = c.*, .internals = s.internals };
+        reader.recovery = .{ .context = inputs, .rebuild = rebuild };
+        return p;
+    }
+
+    const Producer = struct { c: StdC, internals: []const []const u8 };
+
+    fn rebuild(context: *anyopaque, a: Allocator) !image_file.Sections {
+        const inputs: *Producer = @ptrCast(@alignCast(context));
+        var diags: diag.List = .{ .arena = a };
+        const p = try produce(a, &inputs.c, inputs.internals, &diags) orelse return error.InvalidEmbeddedStd;
+        return @import("../checker/std_prefix_rows.zig").encode(a, p);
+    }
+
+    /// Make a prefix only from the library's text. The producer's pending
+    /// bodies are read independently, including each body's C literals. Null
+    /// where the library (`--std`) has an error, reported to `diags`.
+    fn prepare(s: *StdUnits, arena: Allocator, diags: *diag.List) !?checker.StdPrefix {
         const c = s.c.?;
         if (s.inputs) |inputs| if (inputs.prefix) |p| {
             if (p.table.list.target.eql(c.target)) return p;
         };
         const a = if (s.inputs) |inputs| inputs.arena else arena;
-        var reader: StdC = .{ .io = c.io, .env = c.env, .target = c.target, .bare = c.bare };
-        var producer: StdUnits = .{ .c = &reader };
-        var diags: diag.List = .{ .arena = a };
-        const units = try a.alloc(checker.Unit, std_files.len);
-        for (units, 0..) |*u, k| u.* = try producer.unit(a, &diags, k);
-        if (diags.items.items.len != 0) return null;
-        const prefix = try checker.prepareStd(a, units, std_modules, c.target);
+        var reader: StdC = .{ .io = c.io, .env = c.env, .target = c.target, .bare = c.bare, .texts = c.texts };
+        var found: diag.List = .{ .arena = a };
+        const prefix = try produce(a, &reader, s.internals, &found) orelse {
+            // Only what stops a check: a check of the library itself reports the rest.
+            for (found.items.items) |d| if (!d.warning) try diags.items.append(diags.arena, d);
+            return null;
+        };
         if (s.inputs) |inputs| inputs.prefix = prefix;
         return prefix;
     }
 
-    /// A retry keeps only immutable library rows. With a closed library the
-    /// reach walk selects link inputs and the bodies for a complete retry,
-    /// never declarations or imports.
-    pub fn checkingInput(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit, options: *checker.CheckOptions, split: bool) ![]const checker.Unit {
-        if (split and options.std_prefix == null and options.purpose == .fast) options.std_prefix = try s.prepare(arena);
-        if (options.std_prefix) |prefix| {
-            s.link = prefix.link;
-            var link: std.ArrayList([]const u8) = .empty;
-            if (options.emit or options.purpose == .complete) {
-                try s.demand(arena, diags, files);
-                for (std_modules, s.reach) |path, live| if (live) try link.append(arena, path);
-            }
-            options.std_link = link.items;
-            return files;
+    fn produce(a: Allocator, c: *StdC, internals: []const []const u8, diags: *diag.List) !?checker.StdPrefix {
+        var producer: StdUnits = .{ .c = c, .internals = internals };
+        // The producer reads only the bodies the library's declarations need,
+        // of a `--std` as of the text carried.
+        if (!std.meta.eql(c.texts.*, carried_texts)) {
+            const index = try a.create([std_files.len]?std_index.Entry);
+            index.* = try std_index.make(a, c.texts);
+            producer.index = index;
         }
-        const lib = if (options.purpose == .errors) try s.every(arena, diags) else try s.reached(arena, diags, files);
-        return std.mem.concat(arena, checker.Unit, &.{ files, lib });
+        const units = try a.alloc(checker.Unit, std_files.len);
+        for (units, 0..) |*u, k| u.* = try producer.unit(a, diags, k);
+        if (checker.hasError(diags.items.items)) return null;
+        // A body that reports to its whole file, as a habit's repair does, leaves
+        // the library without an index, and its bodies' C uses can't be told apart.
+        if (producer.index) |index| if (for (index) |e| {
+            if (e != null) break false;
+        } else true) for (units) |u| if (!std_index.plain(u.file)) {
+            try diags.add(u.src, 0, "std-not-closed", "a package can't be checked against this `std`: this file has code a check of `std` itself reports", "check `std` itself, `kova check --std=<dir> <dir>`, and fix what it reports");
+            return null;
+        };
+        const prefix = try checker.prepareStd(a, units, std_modules, c.target, diags);
+        if (prefix == null and !checker.hasError(diags.items.items)) return error.InvalidEmbeddedStd;
+        return prefix;
+    }
+
+    /// The package's check sees `std` only as the closed library. The reach
+    /// walk selects link inputs and the bodies for a complete retry, never
+    /// declarations or imports; a retry keeps the same immutable rows. Without
+    /// a library (a `--std` with an error, now in `diags`), `options.std_prefix`
+    /// stays null and nothing is to be checked.
+    pub fn checkingInput(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit, options: *checker.CheckOptions) !void {
+        if (options.std_prefix == null) options.std_prefix = try s.closed(arena, diags, files) orelse return;
+        s.link = options.std_prefix.?.link;
+        var link: std.ArrayList([]const u8) = .empty;
+        if (options.emit or options.purpose == .complete) {
+            if (!s.reach[stdModule("std").?]) try s.demand(arena, diags, files);
+            for (std_modules, s.reach) |path, live| if (live) try link.append(arena, path);
+        }
+        options.std_link = link.items;
+    }
+
+    /// The closed library: from the shipped image when it applies, else from
+    /// the machine cache's, produced into it first on a miss, else produced
+    /// in memory. Every path validates the image it maps the same way.
+    fn closed(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit) !?checker.StdPrefix {
+        const c = s.c.?;
+        const v: image_file.Variant = .{ .target = c.target, .texts = if (std.meta.eql(c.texts.*, carried_texts)) null else c.texts[0..], .internals = s.internals };
+        // The installed image is the host's, of the carried library, without internals.
+        if (images.installed and v.texts == null and v.internals.len == 0 and c.target.eql(@import("../host/target.zig").target) and
+            !c.env.contains("KOVA_INTERNAL_NO_STD_PREFIX_IMAGE"))
+        {
+            if (!installed_read) installed = image_file.Installed.open(arena, c.io);
+            installed_read = true;
+            if (installed) |*image| if (try s.tryImage(arena, diags, files, image)) |p| {
+                s.origin = .image;
+                return p;
+            };
+        }
+        // A library the installed image doesn't cover (another target,
+        // `--std`, `--internals`, a damaged install) is produced once into the
+        // machine cache and mapped from there.
+        if (!images.cache) return s.prepare(arena, diags);
+        const file = try image_file.Cached.of(arena, c.io, c.env, v) orelse return s.prepare(arena, diags);
+        if (try s.mapped(arena, diags, files, file.path, v)) |p| {
+            file.touch(c.io);
+            return p;
+        }
+        const made = try s.prepare(arena, diags) orelse return null;
+        // The writer of the shipped image; a reader maps the file only once it is whole.
+        const bytes = try image_file.encode(arena, v, &made.table.leaves.?.headers, try @import("../checker/std_prefix_rows.zig").encode(arena, made));
+        @import("../std_artifact.zig").install(c.io, file.path, bytes) catch return made;
+        file.sweep(c.io);
+        return try s.mapped(arena, diags, files, file.path, v) orelse made;
+    }
+
+    fn mapped(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit, path: []const u8, v: image_file.Variant) !?checker.StdPrefix {
+        const image = try arena.create(image_file.Installed);
+        // Mapped for the rest of the process: rows are read on demand.
+        image.* = image_file.Installed.openPath(s.c.?.io, path, v) orelse return null;
+        const p = try s.tryImage(arena, diags, files, image) orelse return null;
+        s.origin = .cached;
+        return p;
+    }
+
+    fn tryImage(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit, image: *const image_file.Installed) !?checker.StdPrefix {
+        // A miss must leave no partial reach or decoded rows behind.
+        var candidate = s.*;
+        const p = candidate.loadImage(arena, diags, files, image) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        s.* = candidate;
+        return p;
     }
 
     fn demand(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit) !void {
@@ -244,9 +363,9 @@ pub const StdUnits = struct {
                 if (s.reach[m]) continue;
                 s.reach[m] = true;
                 for (std_files, 0..) |f, k| if (std.mem.eql(u8, f.module, path)) {
-                    const parts = if (s.link) |link| std_reach.Parts{
-                        .always = link[k].always,
-                        .parts = try arena.dupe(std_reach.Part, link[k].parts),
+                    const parts = if (s.reading) |reader| try reader.parts(k) else if (s.link) |link| std_reach.Parts{
+                        .always = link.get(k).always,
+                        .parts = try arena.dupe(std_reach.Part, link.get(k).parts),
                         .order = &.{},
                         .first = &.{},
                     } else try std_reach.partsOf(arena, (try s.unit(arena, diags, k)).file, std_modules, @intCast(m));
@@ -273,16 +392,17 @@ pub const StdUnits = struct {
     }
 };
 
-/// Build from the same closed library as the in-memory path. For now only
-/// its C declaration dependencies are published, not the checker rows.
+/// The installed image: the host's closed library, by the writer the
+/// machine cache uses.
 pub fn writePrefixImage(a: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
     const bare = args.len == 2 and std.mem.eql(u8, args[1], "--bare");
     if (!bare and args.len != 1) return 2;
     var c: StdC = .{ .io = io, .env = env, .target = @import("../host/target.zig").target, .bare = bare };
     var all: StdUnits = .{ .c = &c };
-    const prefix = try all.prepare(a) orelse return error.InvalidEmbeddedStd;
+    var diags: diag.List = .{ .arena = a };
+    const prefix = try all.prepare(a, &diags) orelse return error.InvalidEmbeddedStd;
     const artifact = @import("../std_artifact.zig");
-    const bytes = try @import("../std_prefix_image.zig").encode(a, &prefix.table.leaves.?.headers, .initFill(""));
+    const bytes = try image_file.encode(a, .{ .target = c.target }, &prefix.table.leaves.?.headers, try @import("../checker/std_prefix_rows.zig").encode(a, prefix));
     try artifact.install(io, args[0], bytes);
     return 0;
 }
@@ -430,7 +550,8 @@ test "two packages in either order share read-only library templates and synthet
     defer pages.free(bytes);
     var storage = std.heap.FixedBufferAllocator.init(bytes);
     var producer = try testStdUnits(storage.allocator(), tmp);
-    const prefix = (try producer.prepare(storage.allocator())).?;
+    var none: diag.List = .{ .arena = storage.allocator() };
+    const prefix = (try producer.prepare(storage.allocator(), &none)).?;
     // host: trap even a temporary write through a nested slice of the prefix.
     const protect = std.c.mprotect;
     try std.testing.expectEqual(0, protect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, .{ .READ = true }));
@@ -508,7 +629,8 @@ test "two packages in either order share read-only library templates and synthet
                 errors.items.clearRetainingCapacity();
                 var retry = try testStdUnits(a, tmp);
                 var opts: checker.CheckOptions = .{ .purpose = purpose, .require_std = true, .std_prefix = prefix };
-                const input = try retry.checkingInput(a, &errors, &.{.{ .src = &marks, .file = try parser.parse(a, &marks, &errors) }}, &opts, true);
+                const input: []const checker.Unit = &.{.{ .src = &marks, .file = try parser.parse(a, &marks, &errors) }};
+                try retry.checkingInput(a, &errors, input, &opts);
                 _ = try checker.check(a, input, std_modules, &errors, opts, "probe");
                 try std.testing.expectEqual(1, errors.items.items.len);
                 try std.testing.expectEqualStrings("c-call-mark", errors.items.items[0].name);
@@ -522,7 +644,8 @@ test "two packages in either order share read-only library templates and synthet
         var all = try testStdUnits(a, tmp);
         var opts: checker.CheckOptions = .{ .purpose = .fast, .require_std = true, .emit = true, .export_facts = true, .std_prefix = prefix };
         const own = [_]checker.Unit{ unit, .{ .src = &test_src, .file = try parser.parse(a, &test_src, &diags) } };
-        const input = try all.checkingInput(a, &diags, own[0 .. 1 + which], &opts, true);
+        const input = own[0 .. 1 + which];
+        try all.checkingInput(a, &diags, input, &opts);
         const hashes = @import("../result_hashes.zig");
         var dump: hashes.State = .{ .a = a, .dumping = true };
         hashes.active = &dump;

@@ -389,6 +389,8 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const cmd_at: usize = if (leading_help) 2 else 1;
     if (args.len == cmd_at) return showUsage(out, null, 0);
 
+    const std_units = @import("driver/std_units.zig");
+    std_units.images = .{ .installed = true, .cache = !eq(u8, env.get("KOVA_CACHE") orelse "", "0") };
     const word = args[cmd_at];
     if (eq(u8, word, "--internal-std-pack")) return @import("driver/std_pack.zig").write(arena, io, env, err_out, args[cmd_at + 1 ..]);
     if (eq(u8, word, "--internal-std-prefix-image")) return @import("driver/std_units.zig").writePrefixImage(arena, io, env, args[cmd_at + 1 ..]);
@@ -427,6 +429,8 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         error.BadUsage => return 2,
         else => |e| return e,
     };
+    // With the cache off, a library the install doesn't cover is produced in memory.
+    if (opts.fresh) std_units.images.cache = false;
     if (cmd == .init) return @import("driver/init.zig").run(arena, io, out, err_out, opts.path orelse ".", opts.package_name);
     if (cmd == .add) return @import("driver/add.zig").run(arena, io, env, out, err_out, opts.dependency.?);
     if (cmd == .doc) return driver_doc.run(arena, io, env, out, err_out, opts, try Io.Dir.cwd().realPathFileAlloc(io, ".", arena));

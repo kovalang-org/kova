@@ -55,9 +55,7 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(bool, "verify_lowered", verify_lowered);
     build_options.addOption(bool, "force_threaded_io", false);
     kova.root_module.addOptions("build_options", build_options);
-    const prefix_image = b.option(bool, "std-prefix-image", "Install the host standard library declarations image") orelse false;
     const cache_options = b.addOptions();
-    cache_options.addOption(bool, "std_prefix_image", prefix_image);
     cache_options.addOption(bool, "body_store", kstash != null);
     if (kstash) |archive| {
         const header = b.addTranslateC(.{
@@ -142,11 +140,9 @@ pub fn build(b: *std.Build) !void {
             pack.addArgs(&.{ "--internal-std-pack", form });
             installStdFile(b, pack, b.fmt("std-{s}.pack", .{form}), bare);
         }
-        if (prefix_image) {
-            const image = b.addRunArtifact(kova);
-            image.addArg("--internal-std-prefix-image");
-            installStdFile(b, image, "std-prefix.image", bare);
-        }
+        const image = b.addRunArtifact(kova);
+        image.addArg("--internal-std-prefix-image");
+        installStdFile(b, image, "std-prefix.image", bare);
     }
     installCommit(b, kova);
     try precompileSupport(b, target, c_modules.items, cache_options, compiler);

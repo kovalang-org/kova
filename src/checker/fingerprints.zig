@@ -179,22 +179,32 @@ pub const Library = struct {
     n_sigs: u32,
     candidates: Index,
     headers: @import("../std_pack.zig").HeaderHashes,
-    fp: []Fp,
-    reverse: std.AutoHashMapUnmanaged(Fp, u32) = .empty,
+    count: u32,
+
+    // The common key already binds the entire library. Give each ordinal a
+    // reversible fingerprint instead of hashing it, storing it, and building
+    // another hash table to recover that same ordinal during cache replay.
+    const domain = "library leaf";
+    fn fingerprint(i: usize) Fp {
+        return domain.* ++ std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(i)));
+    }
+
+    pub fn lookup(lib: *const Library, fp: Fp) ?u32 {
+        if (!std.mem.startsWith(u8, &fp, domain)) return null;
+        const i = std.mem.readInt(u32, fp[domain.len..], .little);
+        return if (i < lib.count) i else null;
+    }
 };
 
 pub fn library(a: Allocator, table: *const Table) !?*Library {
-    const nt: u32 = @intCast(table.types().len);
-    const ns: u32 = @intCast(table.sigCount());
     const lib = try a.create(Library);
-    lib.* = .{ .headers = try @import("../std_pack.zig").headerHashes(table.units) orelse return null, .types = nt, .n_sigs = ns, .candidates = try buildIndex(a, table, table.list.files), .fp = try a.alloc(Fp, nt + ns + table.consts.count()) };
-    for (lib.fp, 0..) |*digest, i| {
-        var h: Hash = .init(.{});
-        h.update("library leaf");
-        h.update(std.mem.asBytes(&i));
-        digest.* = h.digest();
-        try lib.reverse.putNoClobber(a, digest.*, @intCast(i));
-    }
+    lib.* = .{
+        .headers = try @import("../std_pack.zig").headerHashes(table.units) orelse return null,
+        .types = @intCast(table.types().len),
+        .n_sigs = @intCast(table.sigCount()),
+        .count = @intCast(table.types().len + table.sigCount() + table.consts.count()),
+        .candidates = try buildIndex(a, table, table.list.files),
+    };
     return lib;
 }
 
@@ -205,7 +215,7 @@ pub const Graph = struct {
         const end = nt + g.n_sigs;
         const a = if (g.lib) |l| l.types else 0;
         const b = if (g.lib) |l| l.n_sigs else 0;
-        const c: u32 = if (g.lib) |l| @intCast(l.fp.len - a - b) else 0;
+        const c: u32 = if (g.lib) |l| @intCast(l.count - a - b) else 0;
         return .{ .{ .start = a, .end = nt }, .{ .start = nt + b, .end = end }, .{ .start = end + c, .end = @intCast(g.fp.len) } };
     }
     pub fn leaf(g: *const Graph, v: u32) ?u32 {
@@ -214,7 +224,7 @@ pub const Graph = struct {
         const i = v - g.n_types;
         if (i < g.n_sigs) return if (i < l.n_sigs) l.types + i else null;
         const k = l.types + l.n_sigs + (i - g.n_sigs);
-        return if (k < l.fp.len) k else null;
+        return if (k < l.count) k else null;
     }
     pub fn vertex(g: *const Graph, v: u32) u32 {
         const l = g.lib.?;
@@ -223,7 +233,7 @@ pub const Graph = struct {
         return if (i < l.n_sigs) g.sigVertex(i) else g.constVertex(i - l.n_sigs);
     }
     pub fn digest(g: *const Graph, v: u32) Fp {
-        return if (g.leaf(v)) |i| g.lib.?.fp[i] else g.fp[v];
+        return if (g.leaf(v)) |i| Library.fingerprint(i) else g.fp[v];
     }
     pub fn deps(g: *const Graph, v: u32) []const u32 {
         return if (g.leaf(v) != null) &.{} else g.edges[v];
@@ -257,7 +267,7 @@ pub const Graph = struct {
             h.update(g.table.typeAt(i).name);
             return h.digest();
         }
-        if (g.leaf(i)) |v| return g.lib.?.fp[v];
+        if (g.leaf(i)) |v| return Library.fingerprint(v);
         if (g.ident_done[i]) return g.idents[i];
         const info = g.table.typeAt(i).*;
         var h: Hash = .init(.{});
@@ -860,9 +870,10 @@ fn lessFp(_: void, a: Fp, b: Fp) bool {
 
 const Entry = struct { vertex: u32, module: u32, in_std: bool, public: bool, test_file: bool };
 
-const Index = struct {
-    top: std.StringHashMapUnmanaged(std.ArrayList(Entry)) = .empty,
-    attached: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+pub const Index = struct {
+    const Overlay = @import("type_job.zig").Overlay;
+    top: Overlay(std.StringHashMapUnmanaged(std.ArrayList(Entry)), []const u8, std.ArrayList(Entry)) = .empty,
+    attached: Overlay(std.StringHashMapUnmanaged(std.ArrayList(u32)), []const u8, std.ArrayList(u32)) = .empty,
 };
 
 fn moduleIndex(files: []const FileScope, src: *const diag.Source) u32 {
@@ -875,7 +886,7 @@ pub fn buildIndex(arena: Allocator, table: *const Table, files: []const FileScop
     var x: Index = .{};
     const put = struct {
         fn top(a: Allocator, idx: *Index, name: []const u8, e: Entry) !void {
-            const r = try idx.top.getOrPut(a, name);
+            const r = try idx.top.own.getOrPut(a, name);
             if (!r.found_existing) r.value_ptr.* = .empty;
             try r.value_ptr.append(a, e);
         }
@@ -891,7 +902,7 @@ pub fn buildIndex(arena: Allocator, table: *const Table, files: []const FileScop
         const v = nt + @as(u32, @intCast(k));
         // returnedPath sees pairs by name even when the receiver failed to resolve.
         if (s.pair != null or s.attachedTo() != null or s.builtin() != null or s.owner_type != null) {
-            const r = try x.attached.getOrPut(arena, s.short);
+            const r = try x.attached.own.getOrPut(arena, s.short);
             if (!r.found_existing) r.value_ptr.* = .empty;
             try r.value_ptr.append(arena, v);
         } else if (s.kind == .declared) {
@@ -1059,7 +1070,7 @@ pub const Keys = struct {
         if (i < k.library_bodies.len) {
             if (!k.ready.isSet(i)) {
                 var b = store.KeyBuilder.init(k.base, "library body", "1");
-                b.add(&k.graph.lib.?.fp[k.graph.lib.?.types + i]);
+                b.add(&Library.fingerprint(k.graph.lib.?.types + i));
                 k.library_bodies[i] = .{ .key = b.finish(), .roots = &.{} };
                 var set = k.ready;
                 set.set(i);
@@ -1104,7 +1115,7 @@ pub const Keys = struct {
         const g = k.graph;
         const offset = if (g.lib) |l| l.types else 0;
         if (i < offset) {
-            b.add(&g.lib.?.fp[i]);
+            b.add(&Library.fingerprint(i));
             return;
         }
         if (k.sealed) {
@@ -1260,7 +1271,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     const closed = closed: {
         if (std_key != null) break :closed false;
         if (table.prefix != null) break :closed true;
-        var candidates = table.context_methods.valueIterator();
+        var candidates = table.context_methods.own.valueIterator();
         while (candidates.next()) |bucket| for (bucket.items) |i| {
             if (!table.sigAt(i).src.in_std) break :closed false;
         };

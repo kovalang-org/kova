@@ -815,7 +815,7 @@ def plan(cfg, support):
             ('std-pack-build', 'ReleaseFast kova with native hosted and written std packs and case runner'),
             ('std-pack', 'native case pass with the std packs installed'),
             ('std-pack-diff', 'every packed development fragment against source, by form and symbol'),
-            ('std-prefix-diff', 'source vs closed std declarations in both tiers, with and without packs and caching'),
+            ('std-prefix-diff', 'installed std declarations image vs the same rows produced without it, in both tiers, with and without packs and caching'),
             ('release-compile', 'ordinary release compilations, chunks of 24'),
             ('core-acceptance', 'executed shape probes in both tiers'),
             ('core-lox', 'frozen Lox inputs on core and LLVM'),

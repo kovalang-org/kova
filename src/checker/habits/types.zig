@@ -159,14 +159,17 @@ pub fn findImport(imp: ast.Import) ImportFix {
 pub fn nearModuleTypes(arena: Allocator, near: *Nearest, types: *const @import("../tables.zig").Names, infos: Infos, file: *const FileScope, m: u32) !void {
     const names = if (m < file.modules.user) types.parent orelse types else types;
     var it = names.own.iterator();
+    while (it.next()) |e| try nearModuleType(arena, near, infos, file, m, e.key_ptr.*, e.value_ptr.*);
+    // `std`'s names from the closed library: a diagnostic may read every bucket.
+    if (names.closed) |rows| for (0..rows.len) |b| for (rows.get(b).*) |e| try nearModuleType(arena, near, infos, file, m, e.key, e.value);
+}
+
+fn nearModuleType(arena: Allocator, near: *Nearest, infos: Infos, file: *const FileScope, m: u32, key: []const u8, t: u32) !void {
     const prefix = file.modules.prefixes[m];
-    while (it.next()) |e| {
-        const key = e.key_ptr.*;
-        if (prefix.len > 0 and !(std.mem.startsWith(u8, key, prefix) and key.len > prefix.len + 2 and std.mem.eql(u8, key[prefix.len .. prefix.len + 2], "::") and std.mem.indexOf(u8, key[prefix.len + 2 ..], "::") == null)) continue;
-        if (prefix.len == 0 and std.mem.indexOf(u8, key, "::") != null) continue;
-        if (!seesType(file.src, infoAt(infos, e.value_ptr.*).*)) continue;
-        near.add(lastName(key), try std.fmt.allocPrint(arena, "{s}::{s}", .{ file.modules.last(m), lastName(key) }));
-    }
+    if (prefix.len > 0 and !(std.mem.startsWith(u8, key, prefix) and key.len > prefix.len + 2 and std.mem.eql(u8, key[prefix.len .. prefix.len + 2], "::") and std.mem.indexOf(u8, key[prefix.len + 2 ..], "::") == null)) return;
+    if (prefix.len == 0 and std.mem.indexOf(u8, key, "::") != null) return;
+    if (!seesType(file.src, infoAt(infos, t).*)) return;
+    near.add(lastName(key), try std.fmt.allocPrint(arena, "{s}::{s}", .{ file.modules.last(m), lastName(key) }));
 }
 
 /// Adds to `near` the types a file names without a module of its own: the language's, as

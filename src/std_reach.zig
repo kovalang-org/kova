@@ -294,25 +294,37 @@ pub const Build = struct {
 /// dependency edges of selected modules, not their source or syntax trees.
 pub fn index(a: Allocator, units: []const Unit, modules: []const []const u8) ![]const Parts {
     const files = try a.alloc(Parts, units.len);
-    const names = try a.alloc([]const ast.NameUse, units.len);
-    for (units, files, names) |u, *file, *uses| {
+    // Group uses once by spelling. The embedded index already omits names
+    // no waiting declaration has. Even a negative query must not scan the
+    // text of every file again for each declaration.
+    const Use = struct { file: u32, name: ast.NameUse };
+    var names: std.StringHashMapUnmanaged(std.ArrayList(Use)) = .empty;
+    for (units, files, 0..) |u, *file, i| {
         file.* = try partsOf(a, u.file, modules, indexIn(modules, u.src.module).?);
-        uses.* = u.file.name_uses orelse (try @import("std_index.zig").indexFile(a, u.file, null)).uses;
+        const listed = u.file.name_uses orelse (try @import("std_index.zig").indexFile(a, u.file, null)).uses;
+        for (listed) |x| {
+            const slot = try names.getOrPut(a, x.name);
+            if (!slot.found_existing) slot.value_ptr.* = .empty;
+            try slot.value_ptr.append(a, .{ .file = @intCast(i), .name = x });
+        }
     }
     for (files, units) |file, target| for (file.parts) |*part| {
         if (part.entry != null or part.header.len == 0) continue;
         var writers: std.ArrayList(Part.Writer) = .empty;
-        for (units, files, names, 0..) |u, source, listed, i| {
-            if (!mentions(u.src.text, part.name)) continue;
+        if (names.get(part.name)) |listed| for (listed.items) |x| {
+            const u = units[x.file];
             const uses: Uses = .{ .unit = u, .part = part.*, .module = target.src.module };
-            for (listed) |x| if (uses.names(x)) {
-                const k = source.partAt(u.file, start(u.file.decls[x.decl]));
-                try writers.append(a, .{ .file = @intCast(i), .part = if (k) |j| @intCast(j) else null });
-                if (k == null) break;
-            };
-        }
+            if (!uses.names(x.name)) continue;
+            const k = files[x.file].partAt(u.file, start(u.file.decls[x.name.decl]));
+            try writers.append(a, .{ .file = x.file, .part = if (k) |j| @intCast(j) else null });
+        };
         part.writers = writers.items;
     };
+    // Only the producer maps declaration offsets to parts.
+    for (files) |*file| {
+        file.order = &.{};
+        file.first = &.{};
+    }
     return files;
 }
 
