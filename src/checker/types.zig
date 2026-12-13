@@ -177,10 +177,9 @@ pub const TypeInfo = struct {
     /// and whose one field, `items`, is of that type: the C holds `N` of it (see
     /// `Types.array`).
     array: ?u64 = null,
-    /// Of an instance, `Types.Blame.base` of what it was made for: the size of its own type
-    /// arguments where a body names it. A function of it made for no body, as its `==` for
-    /// `==` on it, starts from this, so a chain of them grows toward the same limit.
-    base: u32 = 0,
+    /// Index in `Mono.made` of the function instance that introduced this
+    /// type. Its implicit operations continue that specialization path.
+    made_by: ?u32 = null,
     /// Where a type the source writes first names it (`written`), else the statement or
     /// expression it was first made for: where `type-too-big` reports a type no declaration
     /// places, an instance, an array or a C struct (`checker/type_sizes.zig`).
@@ -680,12 +679,11 @@ pub const Types = struct {
         return false;
     }
 
-    /// `base`: the size of the type arguments of the instance the nesting started from,
-    /// one a body names: an instance made for it may be `max_size` bigger (see `instance`).
+    /// `made_by`: the current function instance, if any.
     /// `reached`: whether a test reaches the function, else its error is marked `unreached`,
     /// as an error in its body is.
     /// `via`: of a function, what the instance being made was called through.
-    const Blame = struct { src: *const diag.Source, at: u32, name: []const u8, kind: enum { type, function }, base: u32, reached: bool = true, via: Route = .constraint };
+    const Blame = struct { src: *const diag.Source, at: u32, name: []const u8, kind: enum { type, function }, made_by: ?u32 = null, reached: bool = true, via: Route = .constraint };
 
     /// What calls an instance of a function, other than a call that names it: a call of
     /// the function a constraint grants, `${}` or an interface, or what is compiled for each
@@ -817,39 +815,54 @@ pub const Types = struct {
         };
     }
 
-    /// The most types an instance's type arguments are written with, counting each in
-    /// them, past those of the instance a body names that it is made for (`Blame.base`),
-    /// before it is taken to grow without end: a generic type that holds a bigger instance
-    /// of itself, as `struct L<T> { next: indirect L<Box<T>> }` does.
+    /// A wide substitution alone is not recursion: `Row<T, T, T, T>` can
+    /// quadruple the argument size in one step. Bound growth only along a
+    /// path back to the same declaration, independently of interning.
     const max_size = 64;
+
+    pub fn grewTooFar(ts: *const Types, args: []const Type, first: []const Type) bool {
+        return ts.argsSize(args) >= ts.argsSize(first) + max_size;
+    }
+
+    fn growing(ts: *const Types, g: u32, args: []const Type) bool {
+        for (ts.filling.items) |i| {
+            const ancestor = ts.typeAt(i);
+            if (ancestor.generic == g) return ts.grewTooFar(args, ancestor.args);
+        }
+        return false;
+    }
+
+    pub fn reportGrowth(ts: *Types, b: Blame) !void {
+        if (try ts.claimFor(b)) {
+            if (b.kind == .type) {
+                try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` holds an instance of a generic type whose type arguments hold its own, which holds a bigger one, and so on without end", .{b.name}), try ts.diags.print("hold `{s}` itself, with its own type parameters, where it holds an instance of itself", .{b.name}));
+            } else if (b.via == .constraint) {
+                // A cycle `endlessCalls` can't see: through a function a constraint grants.
+                try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` calls itself through a function that a constraint grants, with a type argument that holds its own, so each instance calls a bigger one, without end", .{b.name}), try ts.diags.print("where `{s}` or a function it calls gives a type argument that holds a type parameter, give the type parameter itself; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field", .{b.name}));
+            } else if (b.via.held()) |how| {
+                // Or through what is compiled for a type a body holds, as a declared `==`.
+                try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` holds a value of a bigger instance of a generic type, whose {s} is compiled with it, so each instance holds a bigger one, without end", .{ b.name, how }), try ts.diags.print("where `{s}` or a function it calls holds a value whose type arguments hold a type parameter, hold one whose type argument is the type parameter itself; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field", .{b.name}));
+            } else if (b.via == .format) {
+                try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` calls itself through `${{}}` on a bigger instance of a generic type, so each instance formats a bigger one, without end", .{b.name}), try ts.diags.print("where `{s}` or a function it calls formats a value whose type arguments hold a type parameter, format one whose type argument is the type parameter itself; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field", .{b.name}));
+            } else {
+                try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` passes a bigger instance of a generic type as an interface, whose functions are compiled with it, so each instance passes a bigger one, without end", .{b.name}), try ts.diags.print("where `{s}` or a function it calls passes as an interface a value whose type arguments hold a type parameter, pass one whose type argument is the type parameter itself; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field", .{b.name}));
+            }
+            if (b.kind == .function) ts.markUnreached(b);
+        }
+    }
 
     /// The instance of the generic struct or enum `g` with type arguments `args`.
     pub fn instance(ts: *Types, g: u32, args: []const Type) error{OutOfMemory}!Type {
         for (args) |a| if (a == .err) return .err;
         const d = ts.typeAt(g).*;
         if (std.mem.eql(Type, args, d.args)) return Type.ofNamed(g);
+        if (ts.blame) |b| if (ts.growing(g, args)) {
+            try ts.reportGrowth(b);
+            return .err;
+        };
         if (ts.made.get(.{ .instance = .{ .generic = g, .args = args } })) |i| return Type.ofNamed(i);
         var open = false;
         for (args) |a| open = open or ts.isOpen(a);
-        if (ts.blame) |b| if (ts.argsSize(args) >= b.base + max_size) {
-            if (try ts.claimFor(b)) {
-                if (b.kind == .type) {
-                    try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` holds an instance of a generic type whose type arguments hold its own, which holds a bigger one, and so on without end", .{b.name}), try ts.diags.print("hold `{s}` itself, with its own type parameters, where it holds an instance of itself", .{b.name}));
-                } else if (b.via == .constraint) {
-                    // A cycle `endlessCalls` can't see: through a function a constraint grants.
-                    try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` calls itself through a function that a constraint grants, with a type argument that holds its own, so each instance calls a bigger one, without end", .{b.name}), try ts.diags.print("where `{s}` or a function it calls gives a type argument that holds a type parameter, give the type parameter itself; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field", .{b.name}));
-                } else if (b.via.held()) |how| {
-                    // Or through what is compiled for a type a body holds, as a declared `==`.
-                    try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` holds a value of a bigger instance of a generic type, whose {s} is compiled with it, so each instance holds a bigger one, without end", .{ b.name, how }), try ts.diags.print("where `{s}` or a function it calls holds a value whose type arguments hold a type parameter, hold one whose type argument is the type parameter itself; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field", .{b.name}));
-                } else if (b.via == .format) {
-                    try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` calls itself through `${{}}` on a bigger instance of a generic type, so each instance formats a bigger one, without end", .{b.name}), try ts.diags.print("where `{s}` or a function it calls formats a value whose type arguments hold a type parameter, format one whose type argument is the type parameter itself; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field", .{b.name}));
-                } else {
-                    try ts.diags.add(b.src, b.at, "endless-instance", try ts.diags.print("`{s}` passes a bigger instance of a generic type as an interface, whose functions are compiled with it, so each instance passes a bigger one, without end", .{b.name}), try ts.diags.print("where `{s}` or a function it calls passes as an interface a value whose type arguments hold a type parameter, pass one whose type argument is the type parameter itself; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field", .{b.name}));
-                }
-                if (b.kind == .function) ts.markUnreached(b);
-            }
-            return .err;
-        };
         const name = try instanceName(ts.arena, ts.typeSlice(), d, args, null);
         var variants: ?[]TypeInfo.Variant = null;
         if (d.variants) |vs| {
@@ -878,7 +891,7 @@ pub const Types = struct {
             .func = d.func,
             .drops = d.drops,
             .array = d.array,
-            .base = if (ts.blame) |b| b.base else ts.argsSize(args),
+            .made_by = if (ts.blame) |b| b.made_by else null,
             .seen = ts.spotSeen(),
         });
         if (ts.ready) try ts.fill(i);
@@ -1223,7 +1236,7 @@ pub const Types = struct {
         const d = ts.typeAt(t.generic.?).*;
         const outer = ts.blame;
         defer ts.blame = outer;
-        if (outer == null) ts.blame = .{ .src = d.src, .at = d.name_start, .name = try std.fmt.allocPrint(ts.arena, "{s}<{s}>", .{ ownName(d), try typeArgsText(ts.arena, ts.typeSlice(), d.args, d.src) }), .kind = .type, .base = t.base };
+        if (outer == null) ts.blame = .{ .src = d.src, .at = d.name_start, .name = try std.fmt.allocPrint(ts.arena, "{s}<{s}>", .{ ownName(d), try typeArgsText(ts.arena, ts.typeSlice(), d.args, d.src) }), .kind = .type };
         const fields = try ts.substFields(d.fields, d.args, t.args);
         ts.typeAt(i).fields = fields;
         for (d.variants orelse &.{}, 0..) |v, k| {
@@ -1344,7 +1357,7 @@ pub const Types = struct {
     }
 
     /// The count of types `args` are written with (see `size`).
-    pub fn argsSize(ts: *const Types, args: []const Type) u32 {
+    fn argsSize(ts: *const Types, args: []const Type) u32 {
         var n: u32 = 0;
         for (args) |a| n += ts.size(a);
         return n;

@@ -83,7 +83,7 @@ const actions = .{
             .written_conditions = .skip, // as written; `conditions` is resolved
             .std_at = .skip,
             .array = .value,
-            .base = .skip, // where a body first named an instance
+            .made_by = .skip, // specialization path
             .seen = .skip,
             .used_up = .deref,
             .wire = .deref,
@@ -1104,12 +1104,6 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     var fps: std.ArrayList(Fp) = .empty;
     var direct: std.ArrayList(u32) = .empty;
     var inputs: std.ArrayList(Fp) = .empty;
-    // c_names.ioExport checks every C call against these header entries,
-    // even when the call names an unrelated C function.
-    var io_exports: std.ArrayList(u32) = .empty;
-    for (table.exports) |x| if (x.info.io and x.info.header) {
-        try io_exports.append(arena, g.sigVertex(x.sig));
-    };
     // mayScanCall consults generic methods by short name before it knows
     // the receiver. Keep the ordinary name scan if the package supplies any.
     const closed = closed: {
@@ -1202,9 +1196,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                         var b = file_hash;
                         b.update("std");
                         b.update(&g.fp[v]);
-                        const roots: []const u32 = if (file.c != null) io_exports.items else &.{};
-                        for (roots) |root| b.update(&g.fp[root]);
-                        result.* = .{ .key = b.finalResult(), .roots = roots };
+                        result.* = .{ .key = b.finalResult(), .roots = &.{} };
                         continue;
                     }
                     try direct.append(arena, v);
@@ -1222,7 +1214,10 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                 },
                 else => continue,
             }
-            if (file.c != null) try direct.appendSlice(arena, io_exports.items);
+            // c_names.ioExport reads only this package's C entries.
+            if (file.c != null) for (table.io_exports) |x| {
+                if (x.belongsTo(src)) try direct.append(arena, g.sigVertex(x.sig));
+            };
             var h_body = file_hash;
             const loc = src.lineCol(start);
             h_body.update(std.mem.asBytes(&loc.line));

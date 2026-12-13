@@ -6,7 +6,7 @@ const tables = @import("tables.zig");
 const Unchecked = @import("../checker.zig").Unchecked;
 
 const Allocator = std.mem.Allocator;
-pub const Node = union(enum) { function: u32, held: u32, unknown };
+pub const Node = union(enum) { function: u32, held: u32, formatted: u32, unknown };
 
 pub const Graph = struct {
     arena: Allocator,
@@ -35,22 +35,14 @@ pub const Graph = struct {
         return edges;
     }
 
-    const Ops = [6]?u32;
-    const Operations = std.AutoHashMapUnmanaged(u32, Ops);
+    pub fn formats(g: *Graph, types: []const C.Type) !void {
+        if (g.active) for (types) |t| try addType(g.arena, &g.edges, t, .formatted);
+    }
+
     const Seen = std.AutoArrayHashMapUnmanaged(Node, void);
 
-    pub fn validate(g: *Graph, table: *const tables.Table, functions: []const C.Function, tests: []const C.Test, test_edges: []const []const Node, fns: []const tables.TypeFns, unchecked: *const Unchecked) !void {
+    pub fn validate(g: *Graph, table: *const tables.Table, functions: []const C.Function, tests: []const C.Test, test_edges: []const []const Node, unchecked: *const Unchecked) !void {
         var seen: Seen = .empty;
-        // The type operations the ordinary reach pass has materialized, including concrete
-        // generic cleanup methods. More than one entry can name a type (its format separately).
-        var operations: Operations = .empty;
-        for (fns) |ops| {
-            const slot = try operations.getOrPut(g.arena, ops.type);
-            if (!slot.found_existing) slot.value_ptr.* = @splat(null);
-            for ([_]?u32{ ops.drop, ops.clone, ops.eq, ops.lt, ops.hash, ops.format }, slot.value_ptr) |f, *out| if (f) |i| {
-                out.* = i;
-            };
-        }
         for (table.allSigs(), 0..) |sig, start| {
             const mark = sig.c_call_mark orelse continue;
             // One mark on the declaration, not a different contract for each type argument.
@@ -60,14 +52,14 @@ pub const Graph = struct {
             if (unchecked.unknown(functions, @intCast(start))) continue;
             seen.clearRetainingCapacity();
             try seen.put(g.arena, .{ .function = @intCast(start) }, {});
-            if (!try g.reachesC(table, functions, &operations, unchecked, &seen)) try report(table, sig, mark);
+            if (!try g.reachesC(table, functions, unchecked, &seen)) try report(table, sig, mark);
         }
         for (tests, test_edges) |t, edges| {
             const mark = t.c_call_mark orelse continue;
             if (hasCall(t.body)) continue;
             seen.clearRetainingCapacity();
             for (edges) |edge| try seen.put(g.arena, edge, {});
-            if (!try g.reachesC(table, functions, &operations, unchecked, &seen)) {
+            if (!try g.reachesC(table, functions, unchecked, &seen)) {
                 const site = t.c_mark_site.?;
                 const diags = table.list.diags;
                 try removeMark(diags, site.src, site.at, try diags.print("test \"{s}\" has `#c({t})`, but reaches no C call", .{ t.name, mark }), try fixFor(diags, mark));
@@ -75,7 +67,7 @@ pub const Graph = struct {
         }
     }
 
-    fn reachesC(g: *Graph, table: *const tables.Table, functions: []const C.Function, operations: *const Operations, unchecked: *const Unchecked, seen: *Seen) !bool {
+    fn reachesC(g: *Graph, table: *const tables.Table, functions: []const C.Function, unchecked: *const Unchecked, seen: *Seen) !bool {
         var n: usize = 0;
         while (n < seen.count()) : (n += 1) {
             switch (seen.keys()[n]) {
@@ -83,29 +75,37 @@ pub const Graph = struct {
                 .function => |i| {
                     const f = C.functionRow(functions, i).*;
                     if (hasCall(f.body)) return true;
-                    if (f.generic or f.dispatch) return true;
-                    if (unchecked.unknown(functions, i)) return true;
+                    if (f.dispatch or unchecked.unknown(functions, i)) return true;
+                    if (f.generic) {
+                        const sig = table.sigAt(i);
+                        if (sig.kind != .declared) return true;
+                        const walk: @import("../checked_walk.zig").Walk(Template, false) = .{ .hooks = .{ .arena = g.arena, .seen = seen, .receiver = sig.owner_type } };
+                        try walk.body(f.body, false);
+                        continue;
+                    }
                     if (i < g.bodies.items.len) for (g.bodies.items[i]) |to| try seen.put(g.arena, to, {});
                 },
-                .held => |i| {
+                inline .held, .formatted => |i, op| {
                     const t = table.typeAt(i).*;
+                    // Formatting an interface dispatches through its table, just
+                    // like a method call. The concrete formatter may call C.
+                    if (t.iface != null and op == .formatted) return true;
                     if (t.pointer or t.func != null or t.iface != null) continue;
                     if (t.open or t.param) return true;
-                    const concrete = operations.get(i) orelse @as(Ops, @splat(null));
-                    // Development builds may not have instantiated a dead body's implicit operations. A declared non-generic method still
-                    // has its checked body; an unmade generic one is not evidence of purity.
+                    // Follow the declared operations, never the set of instances a
+                    // different body happened to need. Holding a value doesn't format it.
                     const d = table.typeAt(t.decl(i)).*;
-                    for ([_][]const u8{ "cleanup", "clone", "==", "<", "hash", "format" }, concrete, 0..) |name, instance, k| {
-                        if (instance) |f| {
+                    if (op == .formatted) {
+                        if (d.std_ifaces.contains(.format)) if (table.findAttached(i, "format")) |f| {
                             try seen.put(g.arena, .{ .function = f }, {});
-                            continue;
-                        }
+                            if (table.formatIsLiteral(i)) continue;
+                        };
+                    } else for ([_][]const u8{ "cleanup", "clone", "==", "<", "hash" }, 0..) |name, k| {
                         const has = switch (k) {
                             0, 1 => d.drops,
                             2 => d.std_ifaces.contains(.eq),
                             3 => d.std_ifaces.contains(.ord),
-                            4 => d.std_ifaces.contains(.hash),
-                            else => d.std_ifaces.contains(.format),
+                            else => d.std_ifaces.contains(.hash),
                         };
                         if (!has) continue;
                         const f = (if (k == 2 or k == 3)
@@ -114,9 +114,9 @@ pub const Graph = struct {
                             table.findAttached(i, name)) orelse continue;
                         try seen.put(g.arena, .{ .function = f }, {});
                     }
-                    for (t.args) |a| try addHeld(g.arena, seen, a);
-                    for (t.fields) |f| try addHeld(g.arena, seen, f.type);
-                    for (t.variants orelse &.{}) |v| for (v.fields) |f| try addHeld(g.arena, seen, f.type);
+                    for (t.args) |a| try addType(g.arena, seen, a, op);
+                    for (t.fields) |f| try addType(g.arena, seen, f.type, op);
+                    for (t.variants orelse &.{}) |v| for (v.fields) |f| try addType(g.arena, seen, f.type, op);
                 },
             }
         }
@@ -152,12 +152,43 @@ fn removeMark(d: *@import("../diag.zig").List, src: *const @import("../diag.zig"
     try d.addEdit(src, at, "c-call-mark", message, fix, try d.arena.dupe(@import("../diag.zig").Piece, &.{.{ .start = starts[line - 1], .end = end, .text = "" }}));
 }
 
-fn addHeld(arena: Allocator, seen: *std.AutoArrayHashMapUnmanaged(Node, void), t: C.Type) !void {
+// Implicit generic operations need not have a compiled instance. Follow
+// their checked templates. The held type already covers the receiver;
+// other open types, indirect calls and constraints stay conservative.
+const Template = struct {
+    arena: Allocator,
+    seen: *Graph.Seen,
+    receiver: ?C.Type,
+
+    pub fn ty(h: Template, t: C.Type) !C.Type {
+        if (t != h.receiver) try addType(h.arena, h.seen, t, .held);
+        return t;
+    }
+
+    pub fn bodyFormats(h: Template, _: anytype, types: []const C.Type, comptime _: bool) !void {
+        for (types) |t| try addType(h.arena, h.seen, t, .formatted);
+    }
+
+    pub fn assignmentTarget(h: Template, c: C.Call) !u32 {
+        try h.seen.put(h.arena, if (c.through == null) .{ .function = c.func } else .unknown, {});
+        return c.func;
+    }
+
+    pub fn call(h: Template, walk: anytype, c: C.Call) error{OutOfMemory}!void {
+        try walk.callOperands(c, try h.assignmentTarget(c));
+    }
+
+    pub fn funcValue(h: Template, f: @FieldType(C.Expr.Kind, "func"), _: C.Type) !void {
+        try h.seen.put(h.arena, .{ .function = f.func }, {});
+    }
+};
+
+fn addType(arena: Allocator, seen: *Graph.Seen, t: C.Type, comptime op: std.meta.Tag(Node)) error{OutOfMemory}!void {
     const b = t.base();
     if (b.isUnion()) {
-        try addHeld(arena, seen, b.unionValue());
-        try addHeld(arena, seen, b.unionError());
-    } else if (b.namedIndex()) |i| try seen.put(arena, .{ .held = i }, {});
+        try addType(arena, seen, b.unionValue(), op);
+        try addType(arena, seen, b.unionError(), op);
+    } else if (b.namedIndex()) |i| try seen.put(arena, @unionInit(Node, @tagName(op), i), {});
 }
 
 pub fn hasCall(body: C.Body) bool {

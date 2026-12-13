@@ -13,6 +13,7 @@ const host = @import("../host/target.zig");
 const object_symbols = @import("../object_symbols.zig");
 const Symbol = object_symbols.Symbol;
 const ar = @import("../native/ar.zig");
+const Fragment = @import("../native/image.zig").Fragment;
 
 /// The message and the fix of `c-left-out`: `who`, the file that includes it as the message
 /// names it, includes `left`; `source`, the C source of the package being built that reads
@@ -219,11 +220,46 @@ pub fn withMembers(arena: Allocator, program: []const Defining, members: []const
 /// Checked before the link, as linkers differ: one keeps a duplicate that another drops
 /// unused or merges, and one stops at the first. The program's own object, if any, is the
 /// last of `objects`.
-pub fn duplicates(arena: Allocator, out: *Io.Writer, module: C.Module, objects: []const Defining) !bool {
+pub fn duplicates(arena: Allocator, out: *Io.Writer, module: C.Module, objects: []const Defining, code: []const Fragment) !bool {
     var diags: diag.List = .{ .arena = arena };
-    if ((try duplicateErrors(&diags, module, objects)).len == 0) return false;
+    const reported = try duplicateErrors(&diags, module, objects);
+    // A dependency may only declare the name. Its c:: call or function pointer
+    // would then bind to the export, giving Kova code the real io through C.
+    for (module.functions) |f| if (f.exported) |x| {
+        if (!x.header or !x.io or contains(reported, f.name)) continue;
+        for (module.c_headers) |h| {
+            const dep = h.dep orelse continue;
+            for (h.names) |name| {
+                const decl = h.table.functions.getPtr(name) orelse continue;
+                if (decl.defined or !std.mem.eql(u8, decl.symbol, f.name)) continue;
+                if (!importsC(code, f.name)) continue;
+                try diags.items.append(arena, .{
+                    .name = "c-link",
+                    .file = x.at.file,
+                    .line = x.at.line,
+                    .col = x.at.col,
+                    .line_text = x.line_text,
+                    .message = try diags.print("`c::{s}` in dependency `{s}` would reach this export by its C name `{s}`, giving it the real `io` that only C's own call may get", .{ name, dep.name, f.name }),
+                    .fix = try diags.print("rename the export so `{s}` names only the C function `{s}` expects", .{ f.name, dep.name }),
+                });
+                break;
+            }
+        }
+    };
+    if (diags.items.items.len == 0) return false;
     try diag.render(out, diags.items.items);
     return true;
+}
+
+// The header records names in unreached bodies too. Only a reference in
+// the image can bind to an export. Look only on a possible name clash.
+fn importsC(code: []const Fragment, name: []const u8) bool {
+    for (code) |fragment| for (fragment.symbols) |sym| {
+        if (sym.linkage != .imported) continue;
+        const n = sym.linkage.imported;
+        if (std.mem.eql(u8, n.scope, @import("../native/symbols.zig").foreign_scope) and std.mem.eql(u8, n.spelling, name)) return true;
+    };
+    return false;
 }
 
 /// `duplicates`' errors, on `diags`; the names they are of.

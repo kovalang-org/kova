@@ -211,7 +211,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         };
         break :checked try std.mem.concat(a, Defining, &.{ defining, std_defining, &.{.{ .by = .kova, .symbols = own_symbols }} });
     };
-    if ((defining.len != 0 or std_called) and try duplicates(a, out, module, checked)) return .failed;
+    if ((checked.len != 0 or module.c_headers.len != 0) and try duplicates(a, out, module, checked, core)) return .failed;
     const obj_path = if (library) exe else try std.fs.path.join(a, &.{ build.path, "kova-code.o" });
     try writeTemp(io, obj_path, object.written());
     // The C compiler of a runtime compiled here, or its flags, may refuse the epoll backend
@@ -271,7 +271,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     }
     if (taken.len != 0) {
         const members = try takenMembers(a, io, taken, c.libs);
-        if (members.len != 0 and try duplicates(a, out, module, try withMembers(a, checked, members))) {
+        if (members.len != 0 and try duplicates(a, out, module, try withMembers(a, checked, members), core)) {
             Io.Dir.cwd().deleteFile(io, exe) catch {};
             return .failed;
         }

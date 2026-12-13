@@ -309,7 +309,7 @@ pub fn stmt(c: *Checker, e: *const ast.Expr) !?C.Stmt {
 /// simulated world too, reaches it neither by calling it through C nor by handing C its
 /// address, `f` where it is one. Reported.
 fn ioExport(c: *Checker, at: ast.Name, name: []const u8, f: ?c_header.Function) !bool {
-    for (c.table.exports) |x| if (x.info.io and x.info.header and std.mem.eql(u8, c.table.sigAt(x.sig).short, name)) {
+    for (c.table.io_exports) |x| if (x.belongsTo(c.src) and std.mem.eql(u8, c.table.sigAt(x.sig).short, name)) {
         const what = try c.print("`c::{s}` is the C entry of this package's `export fn {s}`, which gives it the real `io`, and only C's own call of it by name may get that one", .{ name, name });
         if (f) |given| {
             const io_less = try c.print("{s}_c", .{name});

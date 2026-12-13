@@ -1147,6 +1147,7 @@ pub const Table = struct {
     hashing: ?C.Hashing = null,
     /// The `export fn`s of the package being built, which C calls: roots, as `main` is.
     exports: []const Exported = &.{},
+    io_exports: []const @import("exports.zig").IoExport = &.{},
     /// The type of each test's parameter, in the order of the tests: `std::Io`, `err`
     /// after an error, or null for a test with none.
     test_io: []const ?Type = &.{},

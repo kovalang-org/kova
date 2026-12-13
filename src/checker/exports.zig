@@ -30,10 +30,22 @@ const Consts = @import("tables.zig").Consts;
 /// An `export fn` of the package being built, by index in `sigs`, and what C sees of it.
 pub const Exported = struct { sig: u32, info: C.Export };
 
+/// A C entry that supplies real I/O. Every package checks its own entries, even
+/// when built as a dependency, where none of them is a root of this image.
+pub const IoExport = struct {
+    src: *const diag.Source,
+    sig: u32,
+
+    pub fn belongsTo(x: IoExport, src: *const diag.Source) bool {
+        return !src.in_std and x.src.package == src.package;
+    }
+};
+
 /// Checks the signature and the names of each `export fn`, and gives those of the package
 /// being built: each is a root of what is reached, as `main` is (design/build.md,
 /// Compilation). `sigs` are in the order of the units' functions.
-pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: []const Unit, sigs: []const Signature) ![]const Exported {
+pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: []const Unit, sigs: []const Signature) !struct { roots: []const Exported, io: []const IoExport } {
+    var io_exports: std.ArrayList(IoExport) = .empty;
     var list: std.ArrayList(Exported) = .empty;
     // The first `export fn` of each name in each package, by index in `sigs`: C has one name
     // space, and a dependency's are its own library's, not this one's.
@@ -77,7 +89,9 @@ pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: 
         const ret = try resultKind(arena, diags, types, src, f, sig);
         if (ret == null) ok = false;
         if (header and sig.ret != null and !try shown(diags, types, src, f.ret.?.start, sig.ret.?, &header_types)) ok = false;
-        if (!ok or ofDep(src)) continue;
+        if (!ok) continue;
+        if (io and header) try io_exports.append(arena, .{ .src = src, .sig = i });
+        if (ofDep(src)) continue;
         var doc = try docOf(arena, src.text, at);
         // A mark may sit between the function and its documentation, as in `kova doc`.
         var mark = f.marks.len;
@@ -96,7 +110,7 @@ pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: 
             .ret = ret.?,
         } });
     };
-    return list.items;
+    return .{ .roots = list.items, .io = io_exports.items };
 }
 
 /// Checks each `export const` (design/c-abi.md, Being called from C) and gives those of the

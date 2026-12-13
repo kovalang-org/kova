@@ -362,9 +362,6 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// Local reach edges, only collected when there is a wrapper mark to validate.
         marks: @import("c_reach.zig").Graph,
         validate_marks: bool,
-        /// What the instance being visited was called through, which an instance it calls by
-        /// name was too: the last call on its way that names no function.
-        via: Types.Route = .constraint,
         /// Whether a body compiled has a `.hash()` the compiler writes, which calls `std`'s
         /// hashes (`Table.hashing`).
         hashes: bool = false,
@@ -381,9 +378,24 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// value passed there is made for that call (`Root`).
         args_of: ?C.Loc = null,
 
-        /// `base`: as `Types.Blame.base`, of the instance a body that isn't generic calls
-        /// that it is made for. `via`: as `Types.Blame.via`. `root`: as `base`, the call.
-        const Made = struct { func: u32, args: []const Type, index: u32, base: u32, via: Types.Route, root: ?Root };
+        /// `parent`: index in `made` of the enclosing specialization, including
+        /// implicit calls through a type that specialization introduced.
+        const Made = struct { func: u32, args: []const Type, index: u32, parent: ?u32, via: ?Types.Route, root: ?Root };
+
+        // Named calls are checked by endlessCalls. A cycle it cannot see
+        // must return through a constraint, table or implicit operation.
+        // Compare that operation's own arguments, not arbitrary types in
+        // its body: a fixed recursive call can have very wide locals.
+        fn growing(m: *const @This(), x: Made) bool {
+            var parent = x.parent;
+            var first: ?u32 = null;
+            while (parent) |i| {
+                const ancestor = m.made.items[i];
+                if (ancestor.func == x.func) first = i;
+                parent = ancestor.parent;
+            }
+            return m.table.list.grewTooFar(x.args, m.made.items[first orelse return false].args);
+        }
 
         /// The call in a body that isn't generic that an instance is made for, through the
         /// instances between: `func` and `args` the instance it makes, `caller` the function
@@ -457,6 +469,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         /// its body holds: the type it returns, and the `format` of each type it formats.
         fn needs(m: *@This(), f: C.Function, formats: []const Type) !void {
             if (!f.dispatch) if (f.ret) |r| try m.use(r);
+            try m.marks.formats(formats);
             try m.addFormats(formats);
         }
 
@@ -516,7 +529,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         }
 
         pub fn call(m: *@This(), c: C.Call) error{OutOfMemory}!u32 {
-            const target = try m.callVia(c, m.via);
+            const target = try m.callVia(c, null);
             try m.marks.add(.{ .function = target });
             return target;
         }
@@ -541,7 +554,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         }
 
         /// `call`, of an instance called through `via` if it makes it.
-        fn callVia(m: *@This(), c: C.Call, via: Types.Route) error{OutOfMemory}!u32 {
+        fn callVia(m: *@This(), c: C.Call, via: ?Types.Route) error{OutOfMemory}!u32 {
             const called = m.table.sigAt(c.func).*;
             // A function a constraint grants: the type argument's own.
             if (called.kind == .constraint) {
@@ -563,7 +576,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             if (args.len == 1 and called.src.in_std and std.mem.eql(u8, called.src.name, "std/streams.kova") and
                 std.mem.eql(u8, called.short, "check_reader_time") and m.buffersHttpBody(args[0]))
             {
-                const check = try m.implementation(args[0].namedIndex().?, "check_read_time", c.func, via);
+                const check = try m.implementation(args[0].namedIndex().?, "check_read_time", c.func, .constraint);
                 if (check != c.func) return check;
             }
             try m.maybeOfOptional(c, args);
@@ -591,14 +604,16 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             f.generic = false;
             f.reached = m.reached;
             f.ret = if (sig.ret) |r| try types.subst(r, sig.type_params, args) else null;
-            var base = if (types.blame) |b| b.base else types.argsSize(args);
+            var parent = if (types.blame) |b| b.made_by else null;
             if (sig.owner_type) |o| {
                 // `subst` may add an instance, which moves `types.typeSlice()`.
                 const owner = try types.subst(o, sig.type_params, args);
                 if (owner.namedIndex()) |k| {
                     if (m.emit) f.owner = types.typeAt(k).name;
-                    // Made for no body, as an equality operator used by a type a body holds.
-                    if (types.blame == null) base = types.typeAt(k).base + types.argsSize(args[sig.owner_type_params..]);
+                    // An implicit method specializes on its receiver alone.
+                    // Follow the instance that made that type, not a body
+                    // passing a fixed, already concrete type as an interface.
+                    if (via != null) parent = types.typeAt(k).made_by;
                 }
             }
             const index: u32 = @intCast(m.functions.items.len);
@@ -607,7 +622,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             const at: u32 = @intCast(m.made.items.len);
             try m.by_args.put(m.arena, .{ .generic = c.func, .args = args }, at);
             try m.by_index.put(m.arena, index, at);
-            try m.made.append(m.arena, .{ .func = c.func, .args = args, .index = index, .base = base, .via = via, .root = root });
+            try m.made.append(m.arena, .{ .func = c.func, .args = args, .index = index, .parent = parent, .via = via, .root = root });
             try m.queue.append(m.arena, index);
             return index;
         }
@@ -939,14 +954,18 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             while (m.queue.pop()) |index| {
                 const observation = try @import("../result_hashes.zig").watch(.{ .function = index }, "instance");
                 defer if (observation) |watcher| watcher.end();
-                const x = m.made.items[m.by_index.get(index).?];
+                const made = m.by_index.get(index).?;
+                const x = m.made.items[made];
                 const f = C.functionRow(m.functions.items, index).*;
                 const sig = m.table.sigAt(x.func).*;
                 m.from = sig.type_params;
                 m.to = x.args;
                 m.reached = f.reached;
-                m.via = x.via;
-                m.table.list.blame = .{ .src = sig.src, .at = sig.name_start, .name = ownName(sig), .kind = .function, .base = x.base, .reached = f.reached, .via = x.via };
+                m.table.list.blame = .{ .src = sig.src, .at = sig.name_start, .name = ownName(sig), .kind = .function, .made_by = made, .reached = f.reached, .via = x.via orelse .constraint };
+                if (x.via != null and m.growing(x)) {
+                    try m.table.list.reportGrowth(m.table.list.blame.?);
+                    continue;
+                }
                 m.instance = x;
                 m.marks.active = m.validate_marks;
                 const defaults = @import("field_defaults.zig");
@@ -961,7 +980,6 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             }
             m.from = &.{};
             m.to = &.{};
-            m.via = .constraint;
             m.table.list.blame = null;
             m.instance = null;
         }
@@ -1037,6 +1055,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         const body = try m.declaredBody(.{ .ordinal = @intCast(i), .test_ = true }, t.body);
         if (body == .copied) t.body = body.copied;
         try m.recordErrors(errors, unchecked.test_erred[i]);
+        try m.marks.formats(body.formats());
         if (validate_marks) test_edges[i] = try m.marks.take();
         try m.addFormats(body.formats());
         try m.drain();
@@ -1168,7 +1187,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
     // A body checked with an error may leave out what it calls: a mark is judged where every
     // body its function reaches was checked clean (`Unchecked.unknown`), whatever is wrong elsewhere.
     if (validate_marks)
-        try m.marks.validate(table, functions.items, tests, test_edges, fns.items, unchecked);
+        try m.marks.validate(table, functions.items, tests, test_edges, unchecked);
     if (!m.checking) live = .{ .tables = m.tables.items.len, .fns = fns.items.len, .used = m.used };
     return .{ .tables = m.tables.items[0..live.tables], .fns = fns.items[0..live.fns], .used = live.used, .thunks = m.thunks.items, .hashes = m.hashes };
 }
