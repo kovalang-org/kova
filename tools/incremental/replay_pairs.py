@@ -334,6 +334,14 @@ def commits(args):
         yield revision, results.compare(*pair)
 
 
+def package_world(p, cache):
+    """A build's package world: whether it was exact, carried or new, then its
+    summary hits and writes and its fragment hits and writes."""
+    m = re.fullmatch(cache + r' cache: linked=true gets=\d+ hits=\d+ written=\d+\n'
+                     r'package world: (\w+) summaries (\d+) hit (\d+) written, fragments (\d+) hit (\d+) written\n', p.stderr)
+    return (m[1], *map(int, m.groups()[1:])) if m else None
+
+
 def cache_probe(kova):
     """Require actual hits before a verify sweep can count as coverage."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -343,19 +351,21 @@ def cache_probe(kova):
         def answer(value):
             return f'fn answer() u32 {{\n    return {value}\n}}\n\npub fn read() u32 {{\n    return answer()\n}}\n'
 
+        # Summary hits and writes. Verification compares each hit of the
+        # package's exact world with a fresh check.
         for mode, program, audit, expected in [
             # A callee's body isn't part of the caller's key.
-            ('prime', answer(1), '1', (0, 2)),
-            ('verify', answer(2), '1', (1, 1)),
-            ('reuse', answer(2), '1', (2, 0)),
-            ('edit', answer(3), '0', (1, 1)),
-            ('verify', answer(3), '0', (2, 0)),
+            ('prime', answer(1), '1', ('new', 0, 2)),
+            ('verify', answer(2), '1', ('exact', 1, 1)),
+            ('reuse', answer(2), '1', ('exact', 2, 0)),
+            ('edit', answer(3), '0', ('exact', 1, 1)),
+            ('verify', answer(3), '0', ('exact', 2, 0)),
             # Cross the compact length boundary in a declaration. Only the two
             # source bodies probe, never the generated serializer or its helpers.
-            ('wire', holes.H3.format('x' * 254), '0', (0, 2)),
-            ('reuse', holes.H3.format('x' * 254), '0', (2, 0)),
-            ('wire-edit', holes.H3.format('x' * 255), '0', (0, 2)),
-            ('verify', holes.H3.format('x' * 255), '0', (2, 0)),
+            ('wire', holes.H3.format('x' * 254), '0', ('carried', 0, 2)),
+            ('reuse', holes.H3.format('x' * 254), '0', ('exact', 2, 0)),
+            ('wire-edit', holes.H3.format('x' * 255), '0', ('carried', 0, 2)),
+            ('verify', holes.H3.format('x' * 255), '0', ('exact', 2, 0)),
         ]:
             env['KOVA_INTERNAL_CONTAIN'] = audit
             src.write_text(program)
@@ -363,8 +373,8 @@ def cache_probe(kova):
             p = subprocess.run([kova, 'check', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
             if p.returncode or p.stdout:
                 raise RuntimeError(f'{mode}: {p}')
-            hit = re.fullmatch(r'check cache: linked=true gets=2 hits=(\d+) written=(\d+)\n', p.stderr)
-            if not hit or tuple(map(int, hit.groups())) != expected:
+            world = package_world(p, 'check')
+            if not world or world[:3] != expected:
                 raise RuntimeError(f'{mode}: {p.stderr}')
         # A new checkout can read the same spans before it has local stat hints.
         # Changing bytes while preserving size and mtime must not hide a parse error.
@@ -497,10 +507,12 @@ def fragment_probe(kova):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, XDG_CACHE_HOME=tmp, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
         src = Path(tmp) / 'test.kova'
-        # Two package summaries and four fragments: main, answer and two
-        # cleanup steps. Only the array step references the String step.
-        # Reach checks six library hash helpers; four replay.
-        for mode, value, hits in [('prime', 1, 0), ('verify', 2, 8), ('reuse', 2, 10)]:
+        # Without the library's code pack: two package summaries and four
+        # fragments, main, answer and two cleanup steps. Only the array step
+        # references the String step. Verification compares each hit of the
+        # exact world with a fresh build.
+        counted = dict(env, KOVA_INTERNAL_NO_STD_PACK='1')
+        for mode, value, world in [('prime', 1, ('new', 0, 2, 0, 4)), ('verify', 2, ('exact', 1, 1, 3, 1)), ('reuse', 2, ('exact', 2, 0, 4, 0))]:
             src.write_text(f'''struct Cell {{
     value: ?u8,
 }}
@@ -520,20 +532,21 @@ fn main() u8 {{
     return 0
 }}
 ''')
-            env['KOVA_CACHE_VERIFY'] = '1' if mode == 'verify' else '0'
-            p = subprocess.run([kova, 'run', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+            counted['KOVA_CACHE_VERIFY'] = '1' if mode == 'verify' else '0'
+            p = subprocess.run([kova, 'run', src.name], cwd=tmp, env=counted, capture_output=True, text=True, timeout=60)
             if p.returncode != value or p.stdout:
                 raise RuntimeError(f'{mode}: {p}')
-            if p.stderr != f'fragment cache: linked=true gets=12 hits={hits} written={10 - hits}\n':
+            if package_world(p, 'fragment') != world:
                 raise RuntimeError(f'{mode}: {p.stderr}')
         # The summary is shared, but a hosted fragment cannot supply a written image.
-        p = subprocess.run([kova, 'build', src.name], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
-        if p.returncode or p.stderr != 'fragment cache: linked=true gets=12 hits=6 written=4\n':
+        counted['KOVA_CACHE_VERIFY'] = '0'
+        p = subprocess.run([kova, 'build', src.name], cwd=tmp, env=counted, capture_output=True, text=True, timeout=60)
+        if p.returncode or package_world(p, 'fragment') != ('exact', 2, 0, 0, 4):
             raise RuntimeError(f'new form: {p}')
         # Compare code emitted from rematerialized bodies with a full check.
-        p = subprocess.run([kova, 'build', src.name], cwd=tmp, env=dict(env, KOVA_CACHE_VERIFY='1'),
+        p = subprocess.run([kova, 'build', src.name], cwd=tmp, env=dict(counted, KOVA_CACHE_VERIFY='1'),
                            capture_output=True, text=True, timeout=60)
-        if p.returncode or p.stderr != 'fragment cache: linked=true gets=12 hits=10 written=0\n':
+        if p.returncode or package_world(p, 'fragment') != ('exact', 2, 0, 4, 0):
             raise RuntimeError(f'verify new form: {p}')
         # Exercise ordinary replay too: verification alone never takes a summary
         # hit. Change a declaration in another file, then force code misses by
@@ -550,9 +563,10 @@ fn main() u8 {{
                                    capture_output=True, text=True, timeout=60)
                 if p.returncode:
                     raise RuntimeError(f'{case}, verify={verify}: {p}')
-                # Four library and four package summaries, including main.
-                # The first written build must recreate all six fragments.
-                if case == 'recipe-order' and verify == '0' and p.stderr != 'fragment cache: linked=true gets=16 hits=8 written=6\n':
+                # Four package summaries, including main. The first written
+                # build must recreate all six fragments; verification then
+                # compares them.
+                if case == 'recipe-order' and package_world(p, 'fragment') != ('exact', 4, 0, 6 if verify == '1' else 0, 0 if verify == '1' else 6):
                     raise RuntimeError(f'expected replay across image forms: {p}')
         # Exact overloads may change the target; a second scalar overload
         # must still be rejected even with the successful caller in the store.

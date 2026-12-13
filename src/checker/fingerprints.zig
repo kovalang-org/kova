@@ -236,7 +236,7 @@ pub const Graph = struct {
         return if (g.leaf(v)) |i| Library.fingerprint(i) else g.fp[v];
     }
     pub fn deps(g: *const Graph, v: u32) []const u32 {
-        return if (g.leaf(v) != null) &.{} else g.edges[v];
+        return if (g.leaf(v) != null or g.edges.len == 0) &.{} else g.edges[v];
     }
 
     lib: ?*const Library = null,
@@ -250,6 +250,8 @@ pub const Graph = struct {
     own: []Fp,
     edges: []const []const u32,
     fp: []Fp,
+    /// Digests are positions (`positional`), bound to one world's root.
+    positional: bool = false,
 
     fn sigVertex(g: *const Graph, i: u32) u32 {
         return g.n_types + i;
@@ -617,6 +619,31 @@ fn stdPath(src: *const diag.Source, at: u32, kind: u8, name: []const u8) Fp {
 fn stdSignature(table: *const Table, s: Signature) bool {
     if (!s.src.in_std) return false;
     return if (s.owner) |o| table.typeAt(o).src.in_std else true;
+}
+
+/// Under one exact package world every pass-one table is the same, so a
+/// vertex's position names it. Only keys and records bound to that world's
+/// root may use these digests: no edges, no closures, no containment. The
+/// prefix keeps its leaves, which the fence already fixes.
+pub fn positional(arena: Allocator, table: *const Table) !*Graph {
+    const n_types: u32 = @intCast(table.types().len);
+    const n_sigs: u32 = @intCast(table.sigCount());
+    const n = n_types + n_sigs + @as(u32, @intCast(table.consts.count()));
+    const g = try arena.create(Graph);
+    g.* = .{ .arena = arena, .table = table, .lib = if (table.prefix) |p| p.leaves.? else null, .n_types = n_types, .n_sigs = n_sigs, .idents = &.{}, .ident_done = &.{}, .own = &.{}, .edges = &.{}, .fp = try arena.alloc(Fp, n), .positional = true };
+    for (g.fp, 0..) |*d, v| d.* = position(@intCast(v));
+    return g;
+}
+
+const position_tag = "\xffposition\xff".*;
+
+pub fn position(v: u32) Fp {
+    return position_tag ++ std.mem.toBytes(std.mem.nativeToLittle(u32, v)) ++ [2]u8{ 0, 0 };
+}
+
+pub fn unposition(d: Fp) ?u32 {
+    if (!std.mem.eql(u8, d[0..position_tag.len], &position_tag) or d[14] != 0 or d[15] != 0) return null;
+    return std.mem.readInt(u32, d[position_tag.len..][0..4], .little);
 }
 
 pub fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Graph {
@@ -993,6 +1020,18 @@ pub const Keys = struct {
     pending: []u32 = undefined,
     proofs: C.Reads.Proofs = .initFill(.empty),
     diagnostic_context: ?store.Key = null,
+    /// The exact-world keys, kept in step with these fine keys while a build
+    /// that found no exact world still probes by fine key.
+    shadow: ?*Keys = null,
+    /// The candidate index the fine keys used, over `index_files` files.
+    index: ?Index = null,
+    index_files: usize = 0,
+
+    /// A written method's source, once generated, completes its key.
+    pub fn written(k: *Keys, i: usize, text: []const u8) void {
+        k.body(i).includeWrittenSource(text);
+        if (k.shadow) |s| s.body(i).includeWrittenSource(text);
+    }
 
     pub fn init(g: *Graph, base: store.Key) !Keys {
         const first = g.table.written.start;
@@ -1050,8 +1089,12 @@ pub const Keys = struct {
 
     /// Lowering runs after the checker frees its type store. Keep a fingerprint
     /// and its nominal dependencies, not a pointer back into that store.
-    pub fn freeze(k: *Keys) !void {
+    /// `readable`: the caller keeps a copy of the final table for the keys
+    /// to read. Keys by position then read it rather than freezing every type.
+    pub fn freeze(k: *Keys, readable: bool) !void {
+        if (k.shadow) |s| try s.freeze(readable);
         const g = k.graph;
+        if (readable and g.positional) return;
         const start = g.table.nominal.start;
         const frozen = try g.arena.alloc(Body, g.table.types().len - start);
         for (frozen, start..) |*out, i| {
@@ -1082,12 +1125,14 @@ pub const Keys = struct {
     }
 
     pub fn linkedInstance(k: *Keys, generic: u32) !void {
+        if (k.shadow) |s| try s.linkedInstance(generic);
         var b: Body = .unused;
         b.instance_of = generic;
         try k.bodies.append(k.graph.arena, b);
     }
 
     pub fn instance(k: *Keys, generic: u32, args: []const Type) !void {
+        if (k.shadow) |s| try s.instance(generic, args);
         const template = k.body(generic).*;
         var b = store.KeyBuilder.init(template.key, "instance", "1");
         var roots: std.ArrayList(u32) = .empty;
@@ -1234,7 +1279,11 @@ test "a body key includes both colliding spellings, not a third unused one" {
     try std.testing.expectEqual(keys[0], keys[3]);
 }
 
-pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key, summaries_only: bool, linked: ?[]const ?@import("../std_pack.zig").Record) !Keys {
+/// Digests of each written function's and test's origin, location and text,
+/// in declaration order (`world.Scan`), to key by instead of the bytes.
+pub const Locals = struct { written: []const Fp, tests: []const Fp };
+
+pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: []const FileScope, target: @import("../target.zig").Target, std_key: ?store.Key, summaries_only: bool, linked: ?[]const ?@import("../std_pack.zig").Record, locals: ?Locals) !Keys {
     const g = try fingerprints(arena, table, std_key == null);
     const index = try buildIndex(arena, table, files);
     var common = store.KeyBuilder.init(compiler, "body", "1");
@@ -1260,6 +1309,8 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
     std.mem.sort(Fp, headers.items, {}, lessFp);
     common.add(std.mem.sliceAsBytes(headers.items));
     var keys = try Keys.init(g, common.finish());
+    keys.index = index;
+    keys.index_files = files.len;
     var visible = try std.DynamicBitSetUnmanaged.initEmpty(arena, if (files.len == 0) 0 else files[0].modules.paths.len);
     var scope: Spellings = .{};
     var vertices: std.ArrayList(u32) = .empty;
@@ -1388,12 +1439,17 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                 if (x.belongsTo(src)) try direct.append(arena, g.sigVertex(x.sig));
             };
             var h_body = file_hash;
-            const loc = src.lineCol(start);
-            h_body.update(std.mem.asBytes(&loc.line));
-            h_body.update(std.mem.asBytes(&loc.col));
-            const text = src.text[start..@min(src.text.len, end + 1)];
-            h_body.update(std.mem.asBytes(&text.len));
-            h_body.update(text);
+            if (locals) |l| {
+                // The ordinal was advanced above: the body's own entry is the last.
+                h_body.update(if (decl == .func) &l.written[next_fn - 1] else &l.tests[next_test - 1]);
+            } else {
+                const loc = src.lineCol(start);
+                h_body.update(std.mem.asBytes(&loc.line));
+                h_body.update(std.mem.asBytes(&loc.col));
+                const text = src.text[start..@min(src.text.len, end + 1)];
+                h_body.update(std.mem.asBytes(&text.len));
+                h_body.update(text);
+            }
             h_body.update(std.mem.asBytes(&direct.items.len));
             for (direct.items) |v| h_body.update(&g.digest(v));
             // The raw bytes already give the names and their order. Append one

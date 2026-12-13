@@ -92,10 +92,16 @@ pub const Cache = struct {
 
     /// Only whole parses with no diagnostics, parser repairs or declared habits.
     /// Verification deliberately took the full lexer and parser path above.
-    pub fn record(c: *Cache, arena: A, src: *const diag.Source, tree: *ast.File) !void {
+    /// `keep` outlives checking: the tree's world digests.
+    pub fn record(c: *Cache, arena: A, keep: A, src: *const diag.Source, tree: *ast.File) !void {
         const file = c.files.getPtr(src) orelse return;
         if (file.entry != null or std.mem.sliceAsBytes(tree.identifiers).len > store.max_value or !index.plain(tree.*)) return;
-        const entry = try index.indexFile(arena, tree.*, null);
+        var entry = try index.indexFile(arena, tree.*, null);
+        // Hashed here once, then read from the index while the file is unchanged.
+        const digests = try keep.create(ast.Digests);
+        digests.* = try @import("../checker/world.zig").fileDigests(keep, src.text, tree.decls);
+        tree.digests = digests;
+        entry.digests = digests.*;
         // Reach can use this same walk even if the entry doesn't fit the store.
         tree.name_uses = entry.uses;
         if (entry.skips.len == 0) return;

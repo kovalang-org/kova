@@ -76,7 +76,7 @@ fn snapshot(a: A, prefix: checker.StdPrefix, in: Input) !Snapshot {
     try t.expect(world.Manifest.decode(s.hint, bytes) == null);
     const decoded = world.Manifest.decode(s.root, bytes).?;
     try t.expectEqualSlices(u8, bytes, try decoded.encode(a));
-    const fine = try fp.build(a, table, table.units, table.list.files[0..1], options.target, null, false, null);
+    const fine = try fp.build(a, table, table.units, table.list.files[0..1], options.target, null, false, null, null);
     if (s.written.len != 0 and table.sigAt(table.written.start).type_params.len != 0) {
         try resolved.keys.instance(table.written.start, &.{.u32});
         try resolved.keys.instance(table.written.start, &.{.u64});

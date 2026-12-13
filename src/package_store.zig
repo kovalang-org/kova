@@ -8,7 +8,9 @@ const bodies = @import("body_store.zig");
 const Key = store.Key;
 const Id = [16]u8;
 
-pub const Form = enum { check, hosted, written, pic, library };
+/// Check summaries differ from image summaries. Image forms share a world:
+/// a fragment's key names its form.
+pub const Form = enum { check, image };
 pub const Kind = enum(u8) { summary, fragment, metadata };
 const manifest_tag = 255;
 const framing = @sizeOf(Key) + 4;
@@ -20,7 +22,7 @@ const max_manifest = 8 << 20;
 const max_bytes = 32 << 20;
 const max_blocks = 64;
 const max_records = 65536;
-const max_head = 2 * (@sizeOf(Header) + 2 * max_blocks * @sizeOf(Block));
+const max_head = 2 * (@sizeOf(Header) + 2 * max_blocks * @sizeOf(Block) + max_blocks * @sizeOf(Inherited));
 
 // Machine-local format, bound to the compiler. Only integers and byte arrays,
 // with no padding or invalid bit patterns. The manifest is one generation;
@@ -32,6 +34,7 @@ const Header = extern struct {
     size: u32 align(1),
     patches: u8,
     base: u8,
+    inherited: u8,
 };
 
 const Block = extern struct {
@@ -40,6 +43,19 @@ const Block = extern struct {
     kind: u8,
     size: u32 align(1),
     records: u32 align(1),
+};
+
+/// Another world's block, still read under that world's key: a new world
+/// takes over results that need no rewriting instead of copying them.
+pub const Inherited = extern struct {
+    root: Key,
+    dictionary: Id,
+    size: u32 align(1),
+    block: Block,
+
+    fn origin(i: Inherited) Header {
+        return .{ .root = i.root, .dictionary = i.dictionary, .generation = undefined, .size = i.size, .patches = 0, .base = 0, .inherited = 0 };
+    }
 };
 
 const Limits = struct {
@@ -57,24 +73,30 @@ const World = struct {
     header: Header,
     patches: []const Block,
     base: []const Block,
+    inherited: []align(1) const Inherited,
 
     fn take(data: *[]const u8) ?World {
         if (data.len < @sizeOf(Header)) return null;
         const h = std.mem.bytesToValue(Header, data.*[0..@sizeOf(Header)]);
-        if (h.size > max_manifest or h.patches > max_blocks or h.base > max_blocks) return null;
-        const end = @sizeOf(Header) + (@as(usize, h.patches) + h.base) * @sizeOf(Block);
+        if (h.size > max_manifest or h.patches > max_blocks or h.base > max_blocks or h.inherited > max_blocks) return null;
+        const own = @sizeOf(Header) + (@as(usize, h.patches) + h.base) * @sizeOf(Block);
+        const end = own + @as(usize, h.inherited) * @sizeOf(Inherited);
         if (end > data.len) return null;
-        const refs = std.mem.bytesAsSlice(Block, data.*[@sizeOf(Header)..end]);
-        const w: World = .{ .header = h, .patches = refs[0..h.patches], .base = refs[h.patches..] };
+        const refs = std.mem.bytesAsSlice(Block, data.*[@sizeOf(Header)..own]);
+        const w: World = .{ .header = h, .patches = refs[0..h.patches], .base = refs[h.patches..], .inherited = std.mem.bytesAsSlice(Inherited, data.*[own..end]) };
         for ([_][]const Block{ w.patches, w.base }) |group| {
             var limits: Limits = .{};
-            for (group) |b| {
-                if (b.kind > @backingInt(Kind.metadata) or b.size > bodies.max_value or
-                    b.records == 0 or b.records > b.size / framing or !limits.include(b)) return null;
-            }
+            for (group) |b| if (!valid(b, &limits)) return null;
         }
+        var limits: Limits = .{};
+        for (w.inherited) |i| if (!valid(i.block, &limits) or i.size > max_manifest) return null;
         data.* = data.*[end..];
         return w;
+    }
+
+    fn valid(b: Block, limits: *Limits) bool {
+        return b.kind <= @backingInt(Kind.metadata) and b.size <= bodies.max_value and
+            b.records != 0 and b.records <= b.size / framing and limits.include(b);
     }
 };
 
@@ -142,6 +164,7 @@ pub const Package = struct {
             .size = @intCast(manifest.len),
             .patches = 0,
             .base = 0,
+            .inherited = 0,
         });
         w.header.generation = w.generation;
         var parts = std.mem.window(u8, manifest, bodies.max_value, bodies.max_value);
@@ -172,8 +195,25 @@ pub const Snapshot = struct {
 
     /// The index and the bytes it points to live in arena. No individual
     /// kstash probes, reassembly, or second copy for the loader to borrow.
+    /// Every block of the kinds this world reads, as another world inherits
+    /// them; null past the bounds of one set.
+    pub fn blocks(s: Snapshot, arena: A, kinds: []const Kind) !?[]const Inherited {
+        var out: std.ArrayList(Inherited) = .empty;
+        const h = s.world.header;
+        var limits: Limits = .{};
+        for (kinds) |kind| {
+            for ([_][]const Block{ s.world.patches, s.world.base }) |group| for (group) |b| {
+                if (b.kind == @backingInt(kind)) try out.append(arena, .{ .root = h.root, .dictionary = h.dictionary, .size = h.size, .block = b });
+            };
+            for (s.world.inherited) |i| if (i.block.kind == @backingInt(kind)) try out.append(arena, i);
+        }
+        if (out.items.len > max_blocks) return null;
+        for (out.items) |i| if (!limits.include(i.block)) return null;
+        return out.items;
+    }
+
     pub fn load(s: Snapshot, arena: A, kind: Kind) Index {
-        var keys: [2 * max_blocks]Key = undefined;
+        var keys: [3 * max_blocks]Key = undefined;
         var refs: [keys.len]Block = undefined;
         var n: usize = 0;
         var bytes: usize = 0;
@@ -187,6 +227,14 @@ pub const Snapshot = struct {
                 bytes += b.size;
                 count += b.records;
             }
+        }
+        for (s.world.inherited) |i| {
+            if (i.block.kind != @backingInt(kind)) continue;
+            keys[n] = s.package.blockKey(i.origin(), i.block);
+            refs[n] = i.block;
+            n += 1;
+            bytes += i.block.size;
+            count += i.block.records;
         }
         if (n == 0) return .empty;
         var out = arena.alloc(u8, bytes) catch return .empty;
@@ -230,6 +278,7 @@ pub const Writer = struct {
     written: u64,
     refs: [max_blocks]Block = undefined,
     n: usize = 0,
+    inherited: []const Inherited = &.{},
     limits: Limits = .{},
     block: ?[]u8 = null,
     kind: Kind = undefined,
@@ -239,7 +288,7 @@ pub const Writer = struct {
     fn start(p: Package, h: Header) Writer {
         var generation: Id = undefined;
         p.heads.io.random(&generation);
-        return .{ .package = p, .header = h, .generation = generation, .written = p.db.stats().written };
+        return .{ .package = p, .header = h, .generation = generation, .written = p.db.writtenAfterFlush() };
     }
 
     fn seal(w: *Writer) void {
@@ -277,6 +326,12 @@ pub const Writer = struct {
         w.limits.records += 1;
     }
 
+    /// A new world reads these blocks of another world (`Snapshot.blocks`) as its own.
+    pub fn inherit(w: *Writer, from: []const Inherited) void {
+        std.debug.assert(w.header.patches == 0 and w.header.base == 0 and from.len <= max_blocks);
+        w.inherited = from;
+    }
+
     pub fn add(w: *Writer, kind: Kind, key: Key, bytes: []const u8) void {
         const dest = w.reserve(kind, bytes.len) orelse return;
         @memcpy(dest[0..bytes.len], bytes);
@@ -286,7 +341,7 @@ pub const Writer = struct {
     /// Nothing but the small directory merge runs under the shard lock.
     pub fn finish(w: *Writer, arena: A) void {
         w.seal();
-        if (w.n == 0 or w.package.db.stats().written -| w.written != w.parts + w.n) return;
+        if ((w.n == 0 and w.inherited.len == 0) or w.package.db.stats().written -| w.written != w.parts + w.n) return;
         const bytes = arena.alloc(u8, max_head) catch return;
         w.package.heads.update(arena, w.package.head, max_head, Merge{ .writer = w, .out = bytes }, Merge.run);
     }
@@ -325,10 +380,16 @@ const Merge = struct {
             }
             h.patches = @intCast(n);
             h.base = @intCast(old.base.len);
+            // A concurrent fill of the same world keeps whichever inheritance it has.
+            const inherited = if (old.inherited.len != 0) old.inherited else w.inherited;
+            h.inherited = @intCast(inherited.len);
             out.writeAll(std.mem.sliceAsBytes(old.base)) catch unreachable;
+            out.writeAll(std.mem.sliceAsBytes(inherited)) catch unreachable;
         } else {
             h.patches = 0;
             h.base = @intCast(w.n);
+            h.inherited = @intCast(w.inherited.len);
+            out.writeAll(std.mem.sliceAsBytes(w.inherited)) catch unreachable;
         }
         m.out[0..@sizeOf(Header)].* = std.mem.asBytes(&h).*;
         out.writeAll(other) catch unreachable;
@@ -376,17 +437,17 @@ test "package blocks: reopen by package, world and form, independent exact keys 
     var f = try Fixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
-    const pkg = f.package(.written);
+    const pkg = f.package(.image);
     var w = pkg.begin(root_a, "dictionary").?;
     w.add(.summary, first, "summary");
     w.add(.fragment, second, "fragment");
     w.finish(a);
     f.db.close();
     f.db = bodies.Store.open(f.path, 256 << 20);
-    const other = f.package(.written);
-    try t.expect(f.package(.hosted).open(a, root_a) == null);
+    const other = f.package(.image);
+    try t.expect(f.package(.check).open(a, root_a) == null);
     try t.expect(other.open(a, root_b) == null);
-    try t.expect(Package.init(pkg.heads, &f.db, first, .written).open(a, root_a) == null);
+    try t.expect(Package.init(pkg.heads, &f.db, first, .image).open(a, root_a) == null);
     const snapshot = other.open(a, root_a).?;
     try t.expectEqualStrings("dictionary", snapshot.manifest);
     try t.expectEqualStrings("summary", snapshot.load(a, .summary).get(first).?);
@@ -452,16 +513,16 @@ test "package blocks: refuse damaged framing, wrong dictionary and low budget" {
     var f = try Fixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
-    var pkg = f.package(.written);
+    var pkg = f.package(.image);
     var tiny = bodies.Store.open(f.path, (1 << 20) - 1);
     defer tiny.close();
-    try t.expect(Package.init(pkg.heads, &tiny, first, .written).begin(root_a, "m") == null);
+    try t.expect(Package.init(pkg.heads, &tiny, first, .image).begin(root_a, "m") == null);
     pkg.heads.shard_bytes = 64;
     var lost = pkg.begin(root_a, "m").?;
     lost.add(.metadata, first, "not enough directory space");
     lost.finish(a);
     try t.expect(pkg.open(a, root_a) == null);
-    pkg = f.package(.written);
+    pkg = f.package(.image);
     var w = pkg.begin(root_a, "m").?;
     w.add(.metadata, first, "body guards");
     w.finish(a);
@@ -498,7 +559,7 @@ test "package blocks: concurrent patches and a new world survive the directory m
     var f = try Fixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
-    const pkg = f.package(.hosted);
+    const pkg = f.package(.check);
     var w = pkg.begin(root_a, &root_a).?;
     w.add(.summary, root_a, "base");
     w.finish(a);
@@ -521,7 +582,7 @@ test "package blocks: trim old patches without rewriting the base; keep two worl
     var f = try Fixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
-    const pkg = f.package(.written);
+    const pkg = f.package(.image);
     var w = pkg.begin(root_a, "").?;
     w.add(.fragment, first, "base");
     w.finish(a);
@@ -567,7 +628,7 @@ test "package blocks: loader borrows the exact fragment, pool and optional test 
     const wire_len = try cache.encode(&expected, fragment, &pool);
     var digest: Key = undefined;
     std.crypto.hash.Blake3.hash(expected.buffered()[0..wire_len], &digest, .{});
-    const pkg = f.package(.hosted);
+    const pkg = f.package(.check);
     var w = pkg.begin(root_a, "m").?;
     var direct: std.Io.Writer = .fixed(w.reserve(.fragment, 0).?);
     _ = try cache.encode(&direct, fragment, &pool);

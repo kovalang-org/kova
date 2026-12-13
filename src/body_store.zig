@@ -177,6 +177,15 @@ pub const Store = struct {
     /// A stats boundary separates the file and body write counts.
     pub fn stats(s: *Store) Stats {
         s.flush();
+        return s.totals();
+    }
+
+    /// Entries written once what is staged now is flushed, without a flush.
+    pub fn writtenAfterFlush(s: *Store) u64 {
+        return s.totals().written + if (s.pending) |b| b.n else 0;
+    }
+
+    fn totals(s: *Store) Stats {
         if (linked) if (s.handle) |h| {
             var counters: c.KstashStats = undefined;
             c.kstash_stats(h, &counters);

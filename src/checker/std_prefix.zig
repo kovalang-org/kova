@@ -39,7 +39,7 @@ pub const Template = struct {
     pub fn load(t: *const Template, later: *checker.Unchecked, f: *C.Function, i: u32) ![]const u32 {
         const ts = later.table.list;
         if (t.written_source) |text| if (@import("../result_hashes.zig").active) |dump| {
-            dump.keys.?.body(i).includeWrittenSource(text);
+            dump.keys.?.written(i, text);
         };
         if (t.header) |k| {
             const first = ts.files.len - later.table.prefix.?.c_files.len;

@@ -16,6 +16,7 @@ const BodyResult = @import("declarations.zig").BodyResult;
 const GenericUse = @import("generics.zig").GenericUse;
 const Capability = @import("types.zig").Capability;
 const Error = error{ OutOfMemory, Uncacheable };
+const World = @import("../world_cache.zig").Cache;
 
 const Event = union(enum) {
     held: Type,
@@ -42,6 +43,10 @@ pub const Cache = struct {
     table: tables.Table = undefined,
     pending: std.ArrayList(Entry) = .empty,
     values: std.ArrayList(u8) = .empty,
+    /// Package worlds: references are positions in the publishing world.
+    world: ?*World = null,
+    /// Verification: what the world would replay, in this world's positions.
+    expected: std.AutoHashMapUnmanaged(Root, []const u8) = .empty,
 
     // A fingerprint is already a digest. Use one half for bucket selection
     // and both halves for identity.
@@ -54,12 +59,14 @@ pub const Cache = struct {
         }
     };
 
-    const Entry = struct { root: Root, src: *const diag.Source, start: u32, end: u32, len: u32 };
+    /// `stored`: a carried result unchanged, published as an alias to that key.
+    const Entry = struct { root: Root, src: *const diag.Source, start: u32, end: u32, len: u32, stored: ?store.Key = null };
 
-    pub fn init(cache: *Cache, a: Allocator, db: *store.Store, keys: *fp.Keys, emit: bool) !void {
-        cache.* = .{ .a = a, .store = db, .keys = keys, .emit = emit, .buffer = undefined, .ambiguous = undefined };
+    pub fn init(cache: *Cache, a: Allocator, db: *store.Store, keys: *fp.Keys, emit: bool, world: ?*World) !void {
+        cache.* = .{ .a = a, .store = db, .keys = keys, .emit = emit, .buffer = undefined, .ambiguous = &.{}, .world = world };
         errdefer cache.temporary.deinit();
         const tmp = cache.temporary.allocator();
+        if (world != null) return;
         cache.buffer = try tmp.alloc(u8, store.max_value);
         cache.ambiguous = try tmp.alloc(bool, keys.graph.fp.len);
         @memset(cache.ambiguous, false);
@@ -82,7 +89,16 @@ pub const Cache = struct {
     }
 
     fn keyOf(c: *Cache, root: Root) store.Key {
-        const key = c.body(root).key;
+        return c.domain(c.body(root).key);
+    }
+
+    /// The local body while fine keys still probe.
+    fn exactBody(c: *Cache, root: Root) ?*fp.Body {
+        const exact = c.keys.shadow orelse return null;
+        return if (root.test_) &exact.tests[root.ordinal] else exact.body(root.ordinal);
+    }
+
+    fn domain(c: *Cache, key: store.Key) store.Key {
         if (!c.emit) return key;
         // BodyHash leaves the second half of the store key zero. Separate
         // the image domain without rehashing the body digest at get and put.
@@ -91,6 +107,11 @@ pub const Cache = struct {
     }
 
     fn read(c: *Cache, root: Root, fresh: []const u8) ?[]const u8 {
+        if (c.world != null) {
+            const want = c.expected.get(root) orelse return null;
+            if (!std.mem.eql(u8, want, fresh)) std.debug.panic("package world summary mismatch ({s}, {d} fresh bytes vs {d})", .{ if (root.test_) "test" else c.keys.graph.table.sigAt(root.ordinal).name, fresh.len, want.len });
+            return want;
+        }
         const Verify = struct {
             fresh: []const u8,
             pub fn recompute(v: @This(), _: usize) ![]const u8 {
@@ -105,14 +126,53 @@ pub const Cache = struct {
         return if (lens[0] == store.miss) null else c.buffer[0..lens[0]];
     }
 
+    fn found(c: *Cache, w: *World, root: Root) ?World.Record {
+        if (w.exact) return w.record(.summary, c.keyOf(root));
+        return w.record(.summary, c.domain(w.carried(c.body(root).key) orelse return null));
+    }
+
     pub fn lookup(c: *Cache, source: bodies.Source) !?BodyResult {
-        if (c.store.verify) return null;
-        const bytes = c.read(source.root, &.{}) orelse return null;
-        var d: Decoder = .{ .c = c, .bytes = bytes, .file = source.file };
-        return d.decode(source) catch |err| switch (err) {
-            error.Uncacheable => null,
-            error.OutOfMemory => error.OutOfMemory,
+        if (c.store.verify) {
+            if (c.world) |w| try c.expect(w, source);
+            return null;
+        }
+        const at: World.Record = if (c.world) |w| c.found(w, source.root) orelse return null else .{ .bytes = c.read(source.root, &.{}) orelse return null, .key = undefined };
+        const bytes = at.bytes;
+        // A result carried from another world is written again in this one's positions.
+        const carried = if (c.world) |w| !w.exact else false;
+        var d: Decoder = .{ .c = c, .bytes = bytes, .file = source.file, .start = bytes.ptr, .out = if (carried) try c.temporary.allocator().dupe(u8, bytes) else null };
+        const hit = d.decode(source) catch |err| switch (err) {
+            error.Uncacheable => return null,
+            error.OutOfMemory => return error.OutOfMemory,
         };
+        if (d.out) |out| {
+            const entry: Entry = .{ .root = source.root, .src = source.file.src, .start = source.start, .end = source.close, .len = 0 };
+            // No position moved and the new world reads the old block: an alias.
+            if (!d.moved and c.world.?.inherited != null) {
+                var stored = entry;
+                stored.stored = at.key;
+                try c.pending.append(c.temporary.allocator(), stored);
+            } else {
+                try c.values.appendSlice(c.temporary.allocator(), out);
+                var copied = entry;
+                copied.len = @intCast(out.len);
+                try c.pending.append(c.temporary.allocator(), copied);
+            }
+        }
+        return hit;
+    }
+
+    /// Decode what the world would replay without taking it, for the fresh
+    /// check to match. What an ordinary build can't decode, it misses.
+    fn expect(c: *Cache, w: *World, source: bodies.Source) !void {
+        const at = c.found(w, source.root) orelse return;
+        const out = if (w.exact) null else try c.temporary.allocator().dupe(u8, at.bytes);
+        var d: Decoder = .{ .c = c, .bytes = at.bytes, .file = source.file, .start = at.bytes.ptr, .out = out, .dry = true };
+        _ = d.decode(source) catch |err| switch (err) {
+            error.Uncacheable => return,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        try c.expected.put(c.temporary.allocator(), source.root, out orelse at.bytes);
     }
 
     pub fn record(c: *Cache, root: Root, file: *const tables.FileScope, start: u32, end: u32, result: BodyResult, values: []const u32, clean: bool, scratch: Allocator) !void {
@@ -126,7 +186,9 @@ pub const Cache = struct {
         // In verify mode check first, then probe, including when the fresh
         // check found a diagnostic or rewrite (no valid summary is empty).
         const hit = c.store.verify and c.read(root, bytes) != null;
-        if (hit or bytes.len == 0 or bytes.len > store.max_value) {
+        // A new world writes a verified carry again, in its own positions.
+        const stored = hit and (if (c.world) |w| w.exact else true);
+        if (stored or bytes.len == 0 or bytes.len > store.max_value) {
             c.values.shrinkRetainingCapacity(from);
             return;
         }
@@ -145,9 +207,17 @@ pub const Cache = struct {
                 const last = e.src.lineCol(e.end).line;
                 for (diags) |d| if (d.line >= first and d.line <= last and std.mem.eql(u8, d.file, e.src.name)) continue :outer;
             }
-            c.store.stage(c.keyOf(e.root), c.values.items[read_at..][0..e.len]);
+            const bytes = c.values.items[read_at..][0..e.len];
+            if (c.world) |w| {
+                const exact = c.exactBody(e.root) orelse {
+                    w.put(.summary, c.keyOf(e.root), bytes);
+                    continue;
+                };
+                if (e.stored) |key| w.alias(c.domain(exact.key), key) catch return else w.put(.summary, c.domain(exact.key), bytes);
+                w.alias(b.key, exact.key) catch return;
+            } else c.store.stage(c.keyOf(e.root), bytes);
         }
-        if (!c.emit) c.store.flush();
+        if (!c.emit and c.world == null) c.store.flush();
     }
 
     pub fn replay(c: *Cache, root: Root, m: anytype) !bool {
@@ -205,6 +275,7 @@ pub const Encoder = struct {
         const g = e.c.keys.graph;
         const v = base(g, kind) + i;
         if (v >= g.fp.len or (kind == .decl and i >= g.n_types)) return error.Uncacheable;
+        if (e.c.world != null) return e.put(fp.position(v));
         if (e.c.ambiguous[v]) return error.Uncacheable;
         try e.put(g.digest(v));
     }
@@ -393,6 +464,12 @@ const Decoder = struct {
     c: *Cache,
     bytes: []const u8,
     file: *const tables.FileScope,
+    start: [*]const u8,
+    /// A copy rewritten in this world's positions.
+    out: ?[]u8 = null,
+    moved: bool = false,
+    /// Verification only reads: nothing is replayed.
+    dry: bool = false,
 
     fn get(d: *Decoder, comptime T: type) T {
         defer d.bytes = d.bytes[@sizeOf(T)..];
@@ -404,8 +481,22 @@ const Decoder = struct {
         return d.bytes[0..n];
     }
     fn ref(d: *Decoder, kind: Ref) Error!u32 {
+        const at = d.bytes.ptr - d.start;
         const digest = d.get(fp.Fp);
         const g = d.c.keys.graph;
+        if (d.c.world) |w| {
+            const recorded = fp.unposition(digest) orelse return error.Uncacheable;
+            const v = w.vertex(switch (kind) {
+                .decl => .ty,
+                .sig => .sig,
+                .constant => .constant,
+            }, recorded) orelse return error.Uncacheable;
+            if (d.out) |out| {
+                out[at..][0..@sizeOf(fp.Fp)].* = fp.position(v);
+                if (v != recorded) d.moved = true;
+            }
+            return v - base(g, kind);
+        }
         if (g.lib) |lib| if (lib.lookup(digest)) |id| return g.vertex(id) - base(g, kind);
         const v = (d.c.vertices.get(digest) orelse return error.Uncacheable) orelse return error.Uncacheable;
         return v - base(d.c.keys.graph, kind);
@@ -496,6 +587,7 @@ const Decoder = struct {
                 .table => .{ .table = .{ .impl = try d.typeOf(), .iface = try d.ref(.decl) } },
             });
         }
+        if (d.dry) return r;
         for (values) |i| d.c.keys.graph.table.function_values[i] = true;
         if (d.c.emit) try d.c.summaries.put(a, root, .{ .source = source, .drops = drops, .recipes = recipes, .calls = try a.alloc(u32, calls) });
         try d.c.hits.put(d.c.temporary.allocator(), root, events.items);

@@ -32,32 +32,49 @@ pub const Cache = struct {
     plan: *const Plan,
     buffer: []u8,
     pending: std.ArrayList(usize) = .empty,
+    /// Results carried from another world, written again under this world's keys.
+    carried: std.ArrayList(struct { name: image.Name, record: hashes.World.Record }) = .empty,
     restored: std.ArrayList(struct { at: usize, digest: *const store.Key }) = .empty,
-    verify_probe: store.Key = undefined,
+    /// The last miss's key, for the second probe. Null: it had none.
+    verify_probe: ?store.Key = null,
 
     pub fn open(a: A, p: *const Plan) !?Cache {
         const state = hashes.active orelse return null;
         const db = state.store_handle orelse return null;
         if (p.release or p.sanitizer != .none or @import("../native/x86_64/spill_report.zig").active != null) return null;
-        return .{ .a = a, .state = state, .db = db, .plan = p, .buffer = try a.alloc(u8, store.max_value) };
+        // Verification encodes a world's fresh fragments here to compare them.
+        return .{ .a = a, .state = state, .db = db, .plan = p, .buffer = if (state.world != null and !db.verify) &.{} else try a.alloc(u8, store.max_value) };
+    }
+
+    /// In verify mode the fresh bytes `stored` must equal. A run or a test
+    /// that didn't need a pass can have published the same fragment without
+    /// the optional digest trailer.
+    fn expected(fresh: ?*std.Io.Writer, wire_len: usize, stored: usize) ![]const u8 {
+        const w = fresh orelse return &.{};
+        if (stored == w.end + @sizeOf(store.Key)) {
+            var d: store.Key = undefined;
+            std.crypto.hash.Blake3.hash(w.buffered()[0..wire_len], &d, .{});
+            try w.writeAll(&d);
+        }
+        return w.buffered();
     }
 
     fn read(c: *Cache, key: store.Key, name: image.Name, fresh: ?*std.Io.Writer, wire_len: usize) ?[]const u8 {
+        if (c.state.world) |w| {
+            const stored = w.get(.fragment, key) orelse return null;
+            if (c.db.verify) {
+                const want = expected(fresh, wire_len, stored.len) catch &.{};
+                if (!std.mem.eql(u8, want, stored)) std.debug.panic("package world fragment mismatch for {s}|{s}", .{ name.scope, name.spelling });
+            }
+            return stored;
+        }
         const Verify = struct {
             fresh: ?*std.Io.Writer,
             wire_len: usize,
             len: *const u32,
 
             pub fn recompute(v: @This(), _: usize) ![]const u8 {
-                const w = v.fresh orelse return &.{};
-                // A run or a test that didn't need a pass can have published
-                // the same fragment without the optional digest trailer.
-                if (v.len.* == w.end + @sizeOf(store.Key)) {
-                    var d: store.Key = undefined;
-                    std.crypto.hash.Blake3.hash(w.buffered()[0..v.wire_len], &d, .{});
-                    try w.writeAll(&d);
-                }
-                return w.buffered();
+                return expected(v.fresh, v.wire_len, v.len.*);
             }
         };
         var lens: [1]u32 = undefined;
@@ -76,20 +93,37 @@ pub const Cache = struct {
             _ = c.pending.pop();
             // Verification must also catch an erroneous early hit. No valid
             // fragment encodes to zero bytes.
-            if (c.db.verify) _ = c.read(c.verify_probe, name, null, 0);
+            if (c.db.verify) if (c.verify_probe) |key| {
+                _ = c.read(key, name, null, 0);
+            };
         }
-        const key = hashes.fragmentKey(c.state, c.plan, name) orelse return null;
-        if (!c.db.verify) if (c.read(key, name, null, 0)) |bytes| {
+        c.verify_probe = null;
+        const world = c.state.world;
+        // A new world with no previous one has nothing to probe.
+        if (world) |w| if (!w.probes()) {
+            try c.pending.append(c.a, at);
+            return null;
+        };
+        const carry = if (world) |w| !w.exact else false;
+        const key = (if (carry) hashes.carriedFragmentKey(c.state, c.plan, name) else hashes.fragmentKey(c.state, c.plan, name)) orelse {
+            // Not carried, but still eligible for this world.
+            if (carry) try c.pending.append(c.a, at);
+            return null;
+        };
+        const found: ?hashes.World.Record = if (c.db.verify) null else if (world) |w| w.record(.fragment, key) else if (c.read(key, name, null, 0)) |bytes| .{ .bytes = bytes, .key = key } else null;
+        if (found) |record| {
             // The loader borrows all names and section bytes from its input.
-            const hit = decode(c.a, try c.a.dupe(u8, bytes), pool) catch |err| switch (err) {
+            // A package world's blocks live as long as the build.
+            const hit = decode(c.a, if (world != null) record.bytes else try c.a.dupe(u8, record.bytes), pool) catch |err| switch (err) {
                 error.NativeWire => return null,
                 error.OutOfMemory => return error.OutOfMemory,
             };
+            if (carry) try c.carried.append(c.a, .{ .name = name, .record = record });
             if (hit.digest) |d| if (c.plan.hostedTests()) {
                 try c.restored.append(c.a, .{ .at = at, .digest = d });
             };
             return hit.fragment;
-        };
+        }
         if (c.db.verify) c.verify_probe = key;
         try c.pending.append(c.a, at);
         return null;
@@ -97,6 +131,7 @@ pub const Cache = struct {
 
     /// Finish the image's batch, including any spans and check summaries.
     pub fn publish(c: *Cache, fragments: []const image.Fragment, pool: *const Pool, digests: ?[]const ?store.Key) !void {
+        if (c.state.world) |w| return c.publishWorld(w, fragments, pool, digests);
         for (c.pending.items) |i| {
             const f = fragments[i];
             const name = switch (f.symbols[0].linkage) {
@@ -119,7 +154,47 @@ pub const Cache = struct {
         }
         c.db.flush();
     }
+
+    fn publishWorld(c: *Cache, w: *hashes.World, fragments: []const image.Fragment, pool: *const Pool, digests: ?[]const ?store.Key) !void {
+        for (c.carried.items) |r| {
+            try w.carryFragment(try hashes.exactFragmentKey(c.state, c.plan, r.name) orelse continue, r.record);
+        }
+        for (c.pending.items) |i| {
+            const f = fragments[i];
+            const name = switch (f.symbols[0].linkage) {
+                .global, .exported => |d| d.name,
+                else => unreachable,
+            };
+            const key = (if (w.exact) hashes.fragmentKey(c.state, c.plan, name) else try hashes.exactFragmentKey(c.state, c.plan, name)) orelse continue;
+            // An exact world keeps what it has; a new one writes the verified carry.
+            if (c.db.verify and c.verified(w, f, pool, name) and w.exact) continue;
+            const len = encodeWorld(w, f, pool, if (digests) |list| list[i] else null) orelse continue;
+            w.commit(key, len);
+        }
+    }
+
+    /// Whether the fragment an ordinary lookup would take matches a fresh encoding.
+    fn verified(c: *Cache, w: *hashes.World, f: image.Fragment, pool: *const Pool, name: image.Name) bool {
+        if (!w.probes()) return false;
+        const key = (if (w.exact) hashes.fragmentKey(c.state, c.plan, name) else hashes.carriedFragmentKey(c.state, c.plan, name)) orelse return false;
+        var fresh: std.Io.Writer = .fixed(c.buffer);
+        const wire_len = encode(&fresh, f, pool) catch return false;
+        return c.read(key, name, &fresh, wire_len) != null;
+    }
 };
+
+/// Larger than a record, or than what the block had left: retry once with
+/// a whole record's space.
+fn encodeWorld(w: *hashes.World, f: image.Fragment, pool: *const Pool, digest: ?store.Key) ?usize {
+    for ([_]usize{ 0, @import("../package_store.zig").max_record }) |minimum| {
+        const space = w.reserve(.fragment, minimum) orelse return null;
+        var out: std.Io.Writer = .fixed(space);
+        _ = encode(&out, f, pool) catch continue;
+        if (digest) |d| if (space.len - out.end >= d.len) out.writeAll(&d) catch unreachable;
+        return out.end;
+    }
+    return null;
+}
 
 fn constant(sym: image.Symbol) ?image.Name {
     if (sym.linkage != .imported) return null;

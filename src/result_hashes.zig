@@ -16,6 +16,9 @@ const store = @import("body_store.zig");
 const image = @import("native/image.zig");
 const plan = @import("core/plan.zig");
 const C = @import("checked.zig");
+const world = @import("checker/world.zig");
+const blocks = @import("package_store.zig");
+pub const World = @import("world_cache.zig").Cache;
 
 pub const env_name = "KOVA_INTERNAL_RESULT_HASHES";
 /// Set too: a build stops once its fragments are hashed, linking and running nothing.
@@ -44,10 +47,17 @@ pub const State = struct {
     /// it can publish. Explicit audits, dumps and verification cover all bodies.
     summaries_only: bool = false,
     store_handle: ?*store.Store = null,
+    /// The artifact store's package directories. A dump, which records
+    /// fine keys, keeps no package worlds.
+    heads: ?@import("store.zig").Store = null,
+    world: ?*World = null,
     cache: ?*@import("checker/check_cache.zig").Cache = null,
     functions: image.NameMap(u32) = .empty,
     recipes: image.NameMap(fp.Body) = .empty,
+    exact_recipes: image.NameMap(fp.Body) = .empty,
     image_key: ?store.Key = null,
+    exact_image_key: ?store.Key = null,
+    carried_image_key: ?store.Key = null,
     operator_calls: image.NameMap([]const u32) = .empty,
     files: std.StringHashMapUnmanaged([]const Span) = .empty,
     by_label: std.StringHashMapUnmanaged(store.Key) = .empty,
@@ -67,11 +77,40 @@ pub const State = struct {
         s.image_key = null;
     }
 
-    pub fn begin(s: *State, arena: Allocator, table: *const tables.Table, units: []const @import("checker.zig").Unit, files: []const tables.FileScope, target: @import("target.zig").Target, linked: ?[]const ?@import("std_pack.zig").Record) !void {
+    pub fn begin(s: *State, arena: Allocator, table: *const tables.Table, units: []const @import("checker.zig").Unit, files: []const tables.FileScope, options: @import("checker.zig").CheckOptions, linked: ?[]const ?@import("std_pack.zig").Record) !void {
         const now = @import("host/clock.zig").processCpuNs;
         const start = now();
-        s.keys = try fp.build(arena, table, units, files, target, s.std_key, s.summaries_only, linked);
+        if (s.world) |w| w.finish();
+        s.world = null;
+        const scan = if (s.heads != null and s.std_key == null) try world.scan(arena, table, options, null) else null;
+        if (scan) |found| {
+            const package = blocks.Package.init(s.heads.?, s.store_handle.?, found.hint, if (options.emit) .image else .check);
+            const w = try arena.create(World);
+            w.* = .{ .a = arena, .exact = false, .package = package, .root = found.root, .snapshot = null, .current = undefined };
+            s.world = w;
+            if (package.open(arena, found.root)) |snapshot| if (world.Manifest.decode(found.root, snapshot.manifest) != null) {
+                // Same root and bytes, same result: no fine key, probe or containment.
+                w.exact = true;
+                w.snapshot = snapshot;
+                s.keys = try world.keys(try fp.positional(arena, table), table, found);
+                w.current = World.layout(s.keys.?.graph);
+                s.contain = false;
+                return;
+            };
+            w.snapshot = package.open(arena, null);
+        }
+        if (s.heads != null) s.contain = true;
+        s.keys = try fp.build(arena, table, units, files, options.target, s.std_key, s.summaries_only, linked, if (scan) |found| .{ .written = found.written, .tests = found.tests } else null);
         const keys = &s.keys.?;
+        if (scan) |found| {
+            const w = s.world.?;
+            w.current = World.layout(keys.graph);
+            const exact = try arena.create(fp.Keys);
+            exact.* = try world.keys(try fp.positional(arena, table), table, found);
+            keys.shadow = exact;
+            const shared = if (keys.index_files == found.files.len) keys.index else null;
+            try w.carry(try world.manifest(arena, keys.graph, table, found, shared));
+        }
         if (!s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
         if (s.contain) try keys.initCommon();
         if (!s.dumping) return;
@@ -509,7 +548,13 @@ pub fn prepareRecipes(p: *const plan.Plan) !void {
     };
     for (p.passes.items) |x| try names.put(s.a, x.name, x.function);
     for (p.tasks.items) |t| for (t.names) |n| try names.put(s.a, n, t.parent);
-    const recipes = &s.recipes;
+    s.exact_image_key = null;
+    s.carried_image_key = null;
+    try planRecipes(s, p, keys, &s.recipes);
+    if (keys.shadow) |exact| try planRecipes(s, p, exact, &s.exact_recipes);
+}
+
+fn planRecipes(s: *State, p: *const plan.Plan, keys: *const fp.Keys, recipes: *image.NameMap(fp.Body)) !void {
     recipes.clearRetainingCapacity();
     for (p.key_recipes.items) |r| if (!p.packedName(r.name)) try recipes.put(s.a, r.name, try recipeKey(keys, &.{r.ty}));
     for (p.clone_recipes.items) |r| if (r.body) |body| if (!p.packedName(r.name)) try recipes.put(s.a, r.name, try recipeKey(keys, &.{body.stored.source}));
@@ -588,29 +633,65 @@ pub fn noteOperators(p: *const plan.Plan, name: image.Name, g: *const @import("c
     return true;
 }
 
-fn imageKey(s: *State, p: *const plan.Plan) store.Key {
-    if (s.image_key) |key| return key;
-    const keys = &s.keys.?;
-    var k = store.KeyBuilder.init(keys.base, "fragment image", "1");
+fn imageKey(base: store.Key, cached: *?store.Key, p: *const plan.Plan) store.Key {
+    if (cached.*) |key| return key;
+    var k = store.KeyBuilder.init(base, "fragment image", "1");
     k.add(imageForm(p));
     k.add(&.{ @intFromBool(p.handoff_entries != 0), @intFromBool(p.checked_heap), @intFromBool(p.optimise.dev_operators) });
-    s.image_key = k.finish();
-    return s.image_key.?;
+    cached.* = k.finish();
+    return cached.*.?;
 }
 
 /// The probe and the differential dump must agree on every input.
 pub fn fragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
     const keys = &s.keys.?;
-    const body = if (s.functions.get(own)) |i| keys.body(i) else s.recipes.getPtr(own) orelse return null;
+    return familyKey(s, keys, &s.recipes, imageKey(keys.base, &s.image_key, p), own, null);
+}
+
+/// The same fragment's local key while fine keys still probe, recording
+/// the aliases of the bodies it keys by for the next world change.
+pub fn exactFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) !?store.Key {
+    const exact = s.keys.?.shadow orelse return null;
+    const w = s.world.?;
+    // Containment vetoes in the fine family.
+    const fine = &s.keys.?;
+    const function = s.functions.get(own);
+    const body = if (function) |i| fine.body(i) else s.recipes.getPtr(own) orelse return null;
+    if (!eligible(fine, body)) return null;
+    const calls = s.operator_calls.get(own) orelse &.{};
+    for (calls) |f| if (!eligible(fine, fine.body(f))) return null;
+    const local = if (function) |i| exact.body(i) else s.exact_recipes.getPtr(own).?;
+    try w.alias(body.key, local.key);
+    var k = store.KeyBuilder.init(imageKey(exact.base, &s.exact_image_key, p), "fragment", "1");
+    k.add(&local.key);
+    k.add(own.scope);
+    k.add(own.spelling);
+    for (calls) |f| {
+        const op = exact.body(f).key;
+        try w.alias(fine.body(f).key, op);
+        k.add(&op);
+    }
+    return k.finish();
+}
+
+/// The previous world's local key for this fragment: its root, and each
+/// fine body key mapped through that world's aliases.
+pub fn carriedFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
+    const w = s.world.?;
+    return familyKey(s, &s.keys.?, &s.recipes, imageKey(w.probedRoot(), &s.carried_image_key, p), own, w);
+}
+
+fn familyKey(s: *State, keys: *const fp.Keys, recipes: *image.NameMap(fp.Body), image_key: store.Key, own: image.Name, carried: ?*World) ?store.Key {
+    const body = if (s.functions.get(own)) |i| keys.body(i) else recipes.getPtr(own) orelse return null;
     if (!eligible(keys, body)) return null;
-    var k = store.KeyBuilder.init(imageKey(s, p), "fragment", "1");
-    k.add(&body.key);
+    var k = store.KeyBuilder.init(image_key, "fragment", "1");
+    k.add(&(if (carried) |w| w.carried(body.key) orelse return null else body.key));
     k.add(own.scope);
     k.add(own.spelling);
     if (s.operator_calls.get(own)) |calls| for (calls) |function| {
         const op = keys.body(function);
         if (!eligible(keys, op)) return null;
-        k.add(&op.key);
+        k.add(&(if (carried) |w| w.carried(op.key) orelse return null else op.key));
     };
     return k.finish();
 }

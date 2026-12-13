@@ -88,6 +88,11 @@ pub fn parseSkipping(arena: Allocator, src: *const diag.Source, tokens: []const 
     file.uses_c = entry.uses_c;
     file.names_lanes = entry.names_lanes;
     file.name_uses = entry.uses;
+    if (entry.digests) |d| {
+        const kept = try arena.create(ast.Digests);
+        kept.* = .{ .exterior = d.exterior, .bodies = d.bodies, .text = src.text };
+        file.digests = kept;
+    }
     return file;
 }
 

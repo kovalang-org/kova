@@ -519,7 +519,7 @@ pub const Unchecked = struct {
         const file = if (b.decl == null) blk: {
             written_file = try wire.fileOf(u.arena, u.table, i, b.file) orelse return &.{};
             u.written_source = written_file.src.text;
-            if (@import("result_hashes.zig").active) |dump| dump.keys.?.body(i).includeWrittenSource(written_file.src.text);
+            if (@import("result_hashes.zig").active) |dump| dump.keys.?.written(i, written_file.src.text);
             break :blk &written_file;
         } else b.file;
         const f = b.decl orelse parsed: {
@@ -787,11 +787,11 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
     const audit = @import("result_hashes.zig").active;
     const CheckCache = @import("checker/check_cache.zig").Cache;
     if (audit) |dump| {
-        try dump.begin(arena, table, units, files[0..input.len], options.target, linked);
+        try dump.begin(arena, table, units, files[0..input.len], options, linked);
         dump.cache = null;
         if (purpose == .fast and options.facts_census == null and !hasError(diags.items.items)) if (dump.store_handle) |db| {
             const cache = try arena.create(CheckCache);
-            try cache.init(arena, db, &dump.keys.?, options.emit);
+            try cache.init(arena, db, &dump.keys.?, options.emit, dump.world);
             dump.cache = cache;
         };
     }
@@ -1282,7 +1282,10 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
     };
     const module: C.Module = .{ .pack = pack, .types = types, .functions = functions, .tests = tests.items, .main = entry, .tables = made.tables, .thunks = made.thunks, .fn_entries = try @import("checker/fn_pointers.zig").entries(arena, table.list), .hashing = table.hashing, .c_headers = try c_names.headers(arena, files, table.list, if (prefix != null) options.std_link else null), .constants = export_consts };
     if (audit) |dump| {
-        if (dump.cache) |cache| if (cache.summaries.count() != 0) {
+        // Keys by position read the table after checking instead of freezing every type.
+        const readable = if (dump.cache) |cache| cache.summaries.count() != 0 or dump.world != null else false;
+        if (readable) {
+            const cache = dump.cache.?;
             // The growable type list is freed on return. A fragment miss still
             // needs the final, immutable prefix for a private body job.
             cache.table = table.*;
@@ -1290,11 +1293,13 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
             cache.table.list.* = table.list.*;
             cache.table.list.list = .initBuffer(try arena.dupe(TypeInfo, table.types().local));
             cache.table.list.list.items.len = table.types().local.len;
-        };
-        try dump.keys.?.freeze();
-        if (dump.cache) |cache| if (cache.summaries.count() != 0) {
-            dump.keys.?.graph.table = &cache.table;
-        };
+        }
+        const keys = &dump.keys.?;
+        try keys.freeze(readable);
+        if (readable) {
+            keys.graph.table = &dump.cache.?.table;
+            if (keys.shadow) |exact| exact.graph.table = &dump.cache.?.table;
+        }
     }
     lowerBorrows(module);
     return module;

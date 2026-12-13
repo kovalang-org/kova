@@ -51,6 +51,19 @@ pub const File = struct {
     /// Calls and function values for the reach of `std` (`std_reach.zig`, `written`).
     /// Supplied when making or reading a span index; otherwise reach walks the tree.
     name_uses: ?[]const NameUse = null,
+    /// The package world's digests of `text` (`checker/world.zig`, `fileDigests`),
+    /// when the span index supplies them. A pointer: trees are copied by value.
+    digests: ?*const Digests = null,
+};
+
+/// A file's bytes outside its function and test bodies, and each function's or
+/// test's own bytes, as package world keys hash them.
+pub const Digests = struct {
+    exterior: [16]u8,
+    /// One per function and test, in the order they are written.
+    bodies: []const [16]u8,
+    /// The text they are of: a file rewritten since is hashed again.
+    text: []const u8,
 };
 
 /// A call or function value of a name, in declaration `decl` of a file: `member` a selector,

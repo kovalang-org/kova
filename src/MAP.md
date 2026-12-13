@@ -69,6 +69,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`target.zig`](target.zig) — The target a build is for, `Target { arch, os }`, what follows from it, the layout every target shares, and the target words of file and module names (design/modules.md, Platform differences).
 - [`thread_owner.zig`](thread_owner.zig) — Whose work a thread runs, for the single-user arenas (`scratch_arena.zig`).
 - [`value_types.zig`](value_types.zig) — Canonical checked value types and their target-independent shapes.
+- [`world_cache.zig`](world_cache.zig) — Package results by world.
 
 ## cases
 

@@ -33,6 +33,8 @@ pub const Entry = struct {
     /// Each call and function value whose name is a function's the reach may wait for
     /// (`std_reach.Part`), by its declaration's index in the file.
     uses: []const ast.NameUse,
+    /// A package file's world digests; `text` is not stored.
+    digests: ?ast.Digests = null,
 };
 
 /// The index of each of `std_units.std_files` whose text is `texts`' (null where it has none).
@@ -146,7 +148,7 @@ fn write(w: *std.Io.Writer, entries: []const ?Entry) !void {
         const at: u32 = if (entry == null) none else @intCast(w.end);
         std.mem.writeInt(u32, w.buffered()[table + 4 * k ..][0..4], at, .little);
         const e = entry orelse continue;
-        try w.writeByte(@as(u8, @intFromBool(e.uses_c)) | @as(u8, @intFromBool(e.names_lanes)) << 1);
+        try w.writeByte(@as(u8, @intFromBool(e.uses_c)) | @as(u8, @intFromBool(e.names_lanes)) << 1 | @as(u8, @intFromBool(e.digests != null)) << 2);
         try putSpans(w, e.skips);
         try w.writeInt(u32, @intCast(e.qualified.len), .little);
         for (e.qualified) |q| {
@@ -165,6 +167,11 @@ fn write(w: *std.Io.Writer, entries: []const ?Entry) !void {
             const prefix = row[9 + u.name.len ..];
             std.mem.writeInt(u32, prefix[0..4], @intCast(u.prefix.len), .little);
             if (u.prefix.len != 0) @memcpy(prefix[4..], u.prefix);
+        }
+        if (e.digests) |d| {
+            try w.writeAll(&d.exterior);
+            try w.writeInt(u32, @intCast(d.bodies.len), .little);
+            try w.writeAll(std.mem.sliceAsBytes(d.bodies));
         }
     }
 }
@@ -197,7 +204,15 @@ pub fn decode(arena: Allocator, data: []const u8, k: usize) !?Entry {
     } else r.at += 8 * count;
     const uses = try arena.alloc(ast.NameUse, r.int(u32));
     for (uses) |*u| u.* = .{ .decl = r.int(u32), .kind = @fromBackingInt(@intCast(r.byte())), .name = r.text(), .prefix = r.text() };
-    return .{ .skips = skips, .qualified = qualified, .identifiers = ids, .uses_c = flags & 1 != 0, .names_lanes = flags & 2 != 0, .uses = uses };
+    const digests: ?ast.Digests = if (flags & 4 == 0) null else digests: {
+        const exterior = r.data[r.at..][0..16].*;
+        r.at += 16;
+        const bodies = try arena.alloc([16]u8, r.int(u32));
+        @memcpy(std.mem.sliceAsBytes(bodies), r.data[r.at..][0 .. 16 * bodies.len]);
+        r.at += 16 * bodies.len;
+        break :digests .{ .exterior = exterior, .bodies = bodies, .text = "" };
+    };
+    return .{ .skips = skips, .qualified = qualified, .identifiers = ids, .uses_c = flags & 1 != 0, .names_lanes = flags & 2 != 0, .uses = uses, .digests = digests };
 }
 
 const Reader = struct {
