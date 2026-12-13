@@ -471,6 +471,11 @@ pub const Nearest = struct {
         if (std.mem.eql(u8, key, n.name)) return;
         const limit = if (n.name.len < 2) 0 else @max(1, n.name.len / 3);
         const d = edits(n.name, key, limit) orelse if (abbreviates(n.name, key)) limit + 1 else return;
+        n.addAt(d, text);
+    }
+
+    /// A known distance, including zero for the right name in another module.
+    pub fn addAt(n: *Nearest, d: usize, text: []const u8) void {
         for (n.found[0..n.len]) |f| if (std.mem.eql(u8, f.text, text)) return;
         // Nearest first; at one distance, in the order of the text, so the fix doesn't
         // depend on the order of the files.

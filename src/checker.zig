@@ -2953,7 +2953,7 @@ pub const Checker = struct {
                 return;
             };
             const fix = if (m == Modules.root)
-                try c.stdFunctionFix(last)
+                try c.stdFunctionFix(last, null)
             else if (std.mem.eql(u8, modules.path(m), "std::time") and isOneOf(last, &.{ "Duration", "Instant", "Timestamp" }))
                 try c.print("spans and points of time are types of `std`: write `std::{s}`", .{last})
             else if (std.mem.eql(u8, modules.path(m), "std::http") and std.mem.eql(u8, last, "Error"))

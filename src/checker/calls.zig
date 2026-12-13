@@ -3027,7 +3027,6 @@ pub fn pathModule(c: *Checker, e: *const ast.Expr) !?u32 {
     if (std.mem.eql(u8, module, "std")) {
         if (try habits.call(c, habits.Shape.path(e, Modules.root))) return null;
         if (try typeCalled(c, e, want)) return null;
-        _ = try argsAlone(c, call.args);
         try stdUnknown(c, e);
         return null;
     }
@@ -3084,27 +3083,71 @@ fn typeCalled(c: *Checker, e: *const ast.Expr, want: ?Type) !bool {
 /// doesn't have (see `stdFunctionFix`).
 fn stdUnknown(c: *Checker, e: *const ast.Expr) !void {
     const call = e.kind.path_call;
+    const args = try argsAlone(c, call.args);
+    const fix = try stdFunctionFix(c, call.name.text, if (call.value) null else args.types);
     if (!c.file.imported(Modules.root)) {
-        try c.report(call.module.start, "unknown-module", "`std` is not an imported module", try stdFunctionFix(c, call.name.text));
+        try c.report(call.module.start, "unknown-module", "`std` is not an imported module", fix);
         return;
     }
     try c.names.append(c.arena, Modules.root);
-    try c.report(call.name.start, "unknown-function", try c.print("`std` has no function `{s}`", .{call.name.text}), try stdFunctionFix(c, call.name.text));
+    try c.report(call.name.start, "unknown-function", try c.print("`std` has no function `{s}`", .{call.name.text}), fix);
 }
 
 /// The fix for `std::name`, a function `std` doesn't have: the module of `std`'s source that
 /// has one of that name, or those near it by spelling.
-pub fn stdFunctionFix(c: *Checker, name: []const u8) ![]const u8 {
+pub fn stdFunctionFix(c: *Checker, name: []const u8, args: ?[]const Type) ![]const u8 {
     const modules = c.file.modules;
     var near: Nearest = .{ .name = name };
-    for (2..modules.paths.len) |m_| {
+    var preferred = near;
+    var exact: ?u32 = null;
+    for (2..modules.user) |m_| {
         const m: u32 = @intCast(m_);
         if (!c.src.in_std and modules.stdOnly(m)) continue;
-        if (moduleFn(c, m, name) != null) return c.print("`{s}` is in `{s}`: write `{s}::{s}(…)`{s}", .{ name, modules.path(m), modules.last(m), name, try c.file.importIt(c.arena, m) });
-        if (m < modules.user) try nearFunctions(c, &near, m);
+        const i = moduleFn(c, m, name) orelse continue;
+        if (!c.reaches(i)) continue;
+        const sig = c.table.sigAt(i);
+        near.addAt(0, sig.name);
+        if (exact == null) exact = m;
+        if (preferFunction(c, m, sig, args)) {
+            preferred.addAt(0, sig.name);
+            exact = m;
+        }
     }
+    if (exact == null) {
+        for (c.table.allSigs(), 0..) |sig, i| {
+            if (!sig.src.in_std or sig.owner != null or sig.kind != .declared or !c.reaches(@intCast(i))) continue;
+            const m = modules.find(sig.src.module) orelse continue;
+            if (m < 2 or (!c.src.in_std and modules.stdOnly(m))) continue;
+            near.add(sig.short, sig.name);
+            if (preferFunction(c, m, &sig, args)) preferred.add(sig.short, sig.name);
+        }
+    }
+    // A better type match must not displace a closer spelling.
+    if (preferred.len != 0 and preferred.found[0].edits == near.found[0].edits) near = preferred;
+    if (exact) |m| if (args != null and near.len == 1) return c.print("`{s}` is in `{s}`: write `{s}(…)`{s}", .{ name, modules.path(m), near.found[0].text, try c.file.importIt(c.arena, m) });
     const why = "`std` holds types only; its functions are in its modules";
     return if (try near.fix(c.arena)) |f| c.print("{s}: {s}", .{ why, f }) else why;
+}
+
+/// Break spelling ties by the argument types already checked, or for a function
+/// value by which module the file already imports.
+fn preferFunction(c: *Checker, m: u32, sig: *const Signature, args: ?[]const Type) bool {
+    const types = args orelse return c.file.imported(m);
+    if (types.len != sig.params.len) return false;
+    for (types, sig.params) |t, p| {
+        if (t == .err) return false;
+        if (t == p.type) continue;
+        // A generic parameter need not equal its argument. Don't try to infer
+        // a whole call here; rule out only constraints the argument can't meet.
+        if (sig.type_params.len == 0) return false;
+        const info = c.table.typeAt(p.type.namedIndex() orelse continue);
+        if (info.numeric.count() > 0 and !numeric.meetsAll(c.table.types(), info.numeric, t)) return false;
+        if (info.lanes) |l| if (!l.meets(t)) {
+            const under = c.table.typeAt(t.namedIndex() orelse return false).lanes orelse return false;
+            if (!l.implied(under)) return false;
+        };
+    }
+    return true;
 }
 
 /// The value a fix leaves in a place of type `t` when it moves the value out with
