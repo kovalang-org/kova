@@ -247,17 +247,21 @@ test "local dependency" {
 }
 ''')
 select = ('src/use.test.kova',)
-verdicts(run(*select, cwd='consumer'), **{'local dependency': 'pass'})
-verdicts(run(*select, cwd='consumer'), **{'local dependency': 'cached'})
+# Store the reached fragments with their wire digests. A fresh encoding,
+# verification and a hit must all key the same pass.
+verdicts(run(*select, cwd='consumer', KOVA_CACHE='1'), **{'local dependency': 'pass'})
+verdicts(run(*select, cwd='consumer', KOVA_CACHE='0'), **{'local dependency': 'cached'})
+verdicts(run(*select, cwd='consumer', KOVA_CACHE_VERIFY='1', KOVA_CACHE='1'), **{'local dependency': 'cached'})
 # A layout-only change beyond the selected test's helper must fail before any cache lookup.
 misnamed = supplier.rename(supplier.with_name('Answer.kova'))
 out = run(*select, cwd='consumer', status=1)
 assert '../supplier/src/Answer.kova:1:1: error[file-name]' in out, out
 assert not has_test_rows(out), out
 misnamed.rename(supplier)
-verdicts(run(*select, cwd='consumer'), **{'local dependency': 'cached'})
+verdicts(run(*select, cwd='consumer', KOVA_CACHE='1'), **{'local dependency': 'cached'})
+# Reusing the caller's digest must not hide a change through the bridge.
 supplier.write_text(supplier.read_text().replace('42', '43'))
-verdicts(run(*select, cwd='consumer', status=1), **{'local dependency': 'FAIL'})
+verdicts(run(*select, cwd='consumer', KOVA_CACHE='1', status=1), **{'local dependency': 'FAIL'})
 
 # A real C call can observe or change the host, even without an Io parameter.
 put('foreign/kova.toml', 'name = "foreign"\nversion = "0.1.0"\n\n[c]\nsources = ["answer.c"]\n')

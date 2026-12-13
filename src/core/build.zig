@@ -44,7 +44,7 @@ pub const Built = union(enum) {
     unsupported: struct { name: image.Name, what: []const u8 },
 };
 
-pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine) !Built {
+pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@import("fragment_cache.zig").TestBatch) !Built {
     // A system link is beside the host's C library, or for another Linux the bundle's musl;
     // an image beside GNU's C library is loaded in memory and a musl one written, while one
     // beside macOS's `libSystem` is either.
@@ -62,7 +62,11 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine) !Built {
         error.Unsupported => return .{ .unsupported = .{ .name = sink.unsupported.?, .what = sink.gap.what } },
         else => |e| return e,
     };
-    if (sink.cache) |*cache| try cache.publish(sink.out.items, &sink.constants);
+    if (sink.cache) |*cache| {
+        if (p.hostedTests() and !cache.state.only and !cache.db.verify) {
+            tests.* = .{ .cache = cache.*, .pool = sink.constants };
+        } else try cache.publish(sink.out.items, &sink.constants, null);
+    }
     try sink.constants.fragments(&sink.out);
     return .{ .fragments = sink.out.items };
 }
@@ -987,6 +991,9 @@ const Native = struct {
             };
         }
         if (held.len == 0) return;
+        // The development cache tracks pending writes and wire digests by
+        // position. Only release images can compact the fragment list.
+        std.debug.assert(n.cache == null);
         var kept: usize = 0;
         for (n.out.items) |f| if (f.symbols.len != 0) {
             n.out.items[kept] = f;

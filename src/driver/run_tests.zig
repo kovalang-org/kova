@@ -117,6 +117,7 @@ pub const CoreTests = struct {
             fragments: []const @import("../native/image.zig").Fragment,
             machine: native_target.Machine,
             entries: ?[]const @import("../native/image.zig").Ref,
+            batch: ?*@import("../core/fragment_cache.zig").TestBatch,
         },
         system: @import("native_build.zig").CoreCode,
         /// One static executable for every root, selected by index.
@@ -472,6 +473,8 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
     // Writes the run's passes, after its tests have ended or been ended (`runner`'s `defer`).
     defer if (cache) |*c_pass| c_pass.close();
     // Each test's launch, and whether a pass of it is reused, before any runs.
+    const batch = if (core.code == .hosted) core.code.hosted.batch else null;
+    if (batch) |b| if (cache) |c_pass| b.restore(c_pass.digests);
     const jobs = try arena.alloc(Job, module.tests.len);
     var to_run: std.ArrayList(usize) = .empty;
     {
@@ -486,6 +489,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
             if (!job.cached) try to_run.append(arena, i);
         }
     }
+    if (batch) |b| try b.publish(core.code.hosted.fragments, if (cache) |c_pass| c_pass.digests else null);
     if (core.code == .hosted and module.tests.len != 0) core.built.* = true;
     const ran = try arena.alloc(Ran, module.tests.len);
     @memset(ran, .{});

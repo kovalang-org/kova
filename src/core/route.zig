@@ -270,12 +270,13 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     defer scratch.deinit();
     const tmp = scratch.allocator();
     var spills: Io.Writer.Allocating = .init(tmp);
+    var test_batch: ?@import("fragment_cache.zig").TestBatch = null;
     // A frame past the target's displacements shows only once its slots are
     // laid out: it is a gap like the pre-scan's, found before any link or run.
     const emitted: ?native.CoreCode = if (p.gaps.items.len == 0 and r.llvm_ir == null) emitted: {
         if (r.spill_path != null) spill_report.active = &spills.writer;
         defer spill_report.active = null;
-        const built = try @import("build.zig").fragments(tmp, &p, machine.?);
+        const built = try @import("build.zig").fragments(tmp, &p, machine.?, &test_batch);
         switch (built) {
             .fragments => |f| {
                 const hashes = @import("../result_hashes.zig");
@@ -349,6 +350,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
                 .machine = machine.?,
                 .fragments = core_code,
                 .entries = if (oracle) |o| o.tests else null,
+                .batch = if (test_batch) |*b| b else null,
             } },
             .built = &receipt.built,
             .runner = if (r.system_link or p.written_tests) try runnerOf(a, env, r.target) else &.{},

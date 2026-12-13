@@ -21,8 +21,9 @@ pub const Cache = struct {
     /// runtime or a function of `std`'s C, so a test sent it always runs.
     uncacheable: []const bool,
     /// Per fragment of the selection: the hash of its bytes as sent (`wire.writeFragment`),
-    /// once a test sent it is keyed.
+    /// restored with that fragment or computed when first needed.
     digests: []?store.Key,
+    ordered: []store.Key,
     runtime_path: []const u8,
     runtime_file: Io.File,
     runtime_stat: Io.File.Stat,
@@ -73,7 +74,7 @@ pub const Cache = struct {
         if (len != stat.size or !sameFile(stat, try file.stat(io))) return null;
         // The path still names the file hashed: the tests are sent it, or open it, after this.
         if (!sameFile(stat, Io.Dir.cwd().statFile(io, path, .{}) catch return null)) return null;
-        var base = store.KeyBuilder.init(@import("cache_options").compiler, "test pass", "2");
+        var base = store.KeyBuilder.init(@import("cache_options").compiler, "test pass", "3");
         // The helper inherits these limits. For example, finite recursion can pass
         // on a large stack and panic on a small one without any change to the image.
         for (try @import("../host/process.zig").inheritedLimits()) |limit| {
@@ -83,8 +84,9 @@ pub const Cache = struct {
         }
         base.add(@tagName(backend));
         base.add(&digest(&bytes.hasher));
+        const ordered = try a.alloc(store.Key, g.fragments.len);
         opened = true;
-        return .{ .store = cache, .passes = .open(a, cache, package), .base = base, .graph = g, .uncacheable = uncacheable, .digests = digests, .runtime_path = path, .runtime_file = file, .runtime_stat = stat };
+        return .{ .store = cache, .passes = .open(a, cache, package), .base = base, .graph = g, .uncacheable = uncacheable, .digests = digests, .ordered = ordered, .runtime_path = path, .runtime_file = file, .runtime_stat = stat };
     }
 
     /// Writes this run's passes, the new ones and those reused, to the package's set.
@@ -140,7 +142,11 @@ pub const Cache = struct {
         var head: Io.Writer = .fixed(&head_bytes);
         wire.writeImageHead(&head, part.image) catch return null;
         b.add(head.buffered());
-        for (part.selection) |i| b.add(&(c.digestOf(i) orelse return null));
+        // Fixed-width digests make one unambiguous field, even when many
+        // tests share thousands of fragments.
+        const ordered = c.ordered[0..part.selection.len];
+        for (part.selection, ordered) |i, *d| d.* = c.digestOf(i) orelse return null;
+        b.add(std.mem.sliceAsBytes(ordered));
         return b.finish();
     }
 
