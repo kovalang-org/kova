@@ -1482,8 +1482,11 @@ def python_tests(g):
 def route_checks(g, kova, checks, runs):
     def scripts(lane, commands):
         g.start(lane)
-        for mode, script, args, kind in commands:
-            step = g.run(lane, mode, [sys.executable, '-B', ROOT / 'tools' / script, *args], kind=kind)
+        for mode, script, args, kind, jobs in commands:
+            argv = [sys.executable, '-B', ROOT / 'tools' / script, *args]
+            if jobs > 1:
+                argv.extend(['--jobs', str(jobs)])
+            step = g.run(lane, mode, argv, kind=kind, cpus=jobs)
             if errors := step.errors():
                 g.alarm(lane, mode, errors)
                 g.finish(lane, errors)
@@ -1492,14 +1495,15 @@ def route_checks(g, kova, checks, runs):
         return True
 
     if 'core' in runs:
+        # Like native probes, the LLVM scale check needs a slot per worker to meet its wall limit.
         checks['core'] = partial(scripts, 'core', [
-            ('lint', 'core_lint.py', [], 'test'),
-            ('check', 'core_check.py', [kova, g.tmp / 'core', '--jobs', '3'], 'cases')])
+            ('lint', 'core_lint.py', [], 'test', 1),
+            ('check', 'core_check.py', [kova, g.tmp / 'core'], 'cases', CASE_JOBS)])
     for lane, script, args in (
             ('core-acceptance', 'core_acceptance.py', ['--kova', kova, '--out', g.artifacts / 'core-acceptance' / 'receipts']),
             ('core-lox', 'core_lox.py', [kova, g.tmp / 'core-lox'])):
         if lane in runs:
-            checks[lane] = partial(scripts, lane, [('run', script, args, 'cases')])
+            checks[lane] = partial(scripts, lane, [('run', script, args, 'cases', 1)])
     for lane, modes, kind in (
             ('facts', ('census',), 'cases'),
             # These modes take their own tokens. An outer cases token would consume a slot while they wait.
@@ -1507,7 +1511,7 @@ def route_checks(g, kova, checks, runs):
             ('facts-value', ('value',), 'test')):
         if lane in runs:
             checks[lane] = partial(scripts, lane, [
-                (mode, 'facts_check.py', [mode, kova, g.tmp / ('facts-' + mode)], kind) for mode in modes])
+                (mode, 'facts_check.py', [mode, kova, g.tmp / ('facts-' + mode)], kind, 1) for mode in modes])
 
 
 def soundness_checks(g, kova, checks, runs):

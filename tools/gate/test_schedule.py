@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from batch import Gate, Slots, green_full_receipts, lane_rank, needs, timed_lane_order
+from batch import Gate, Slots, green_full_receipts, lane_rank, needs, route_checks, timed_lane_order
 
 
 class Schedule(unittest.TestCase):
@@ -62,6 +62,18 @@ class Schedule(unittest.TestCase):
             with gate.admitted('matrix', 'cases'):
                 self.assertEqual(gate.slots.free, commands - 2)
                 self.assertEqual(gate.builds.free, builds - 1)
+
+    def test_core_reserves_a_slot_per_concurrent_section(self):
+        gate = Gate(self.root, {}, 'a' * 40)
+        checks = {}
+        route_checks(gate, 'kova', checks, {'core'})
+        with patch.object(gate, 'run') as run:
+            run.return_value.errors.return_value = []
+            self.assertTrue(checks['core']())
+        lint, check = run.call_args_list
+        self.assertEqual(lint.kwargs.get('cpus', 1), 1)
+        self.assertEqual(check.args[2][-2:], ['--jobs', '3'])
+        self.assertEqual(check.kwargs['cpus'], 3)
 
     def test_a_command_holds_a_slot_per_cpu_it_keeps_busy(self):
         gate = Gate(self.root, {}, 'a' * 40)

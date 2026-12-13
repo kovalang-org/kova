@@ -438,8 +438,12 @@ def task_panic_sites(kova, out, env, report):
                 assert untraced((made.returncode, comparable_test_output(made.stdout))) == untraced((int(status), comparable_test_output(stdout))), (flags, made)
                 # The runtime calls the run callback as a C function returning `bool`.
                 ir = (path / IR_NAME).read_text()
-                assert not re.search(r'^(?:define (?:internal|dso_local)|declare) i(?:1|8|16) ', ir, re.M), \
-                    'a narrow result must be extended as C extends it'
+                callbacks = re.findall(r'^; core task \| \d+\.run\..*\n(.*)', ir, re.M)
+                assert callbacks and all(line.startswith('define internal zeroext i1 ') for line in callbacks), callbacks
+                # LLVM intrinsics are operations, not functions with a C calling convention.
+                bare = re.search(r'^(?:define (?:internal|dso_local)|declare|  (?:%\w+ = )?call) '
+                                 r'i(?:1|8|16) (?!@llvm\.).*', ir, re.M)
+                assert not bare, f'a narrow result must be extended as C extends it: {bare[0]}'
         print(f'core: {source.name}: {len(runs)} runs name the line outside std')
 
 
