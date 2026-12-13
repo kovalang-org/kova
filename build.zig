@@ -21,6 +21,18 @@ fn bodyStoreArchive(b: *std.Build, target: std.Target) !?std.Build.LazyPath {
     return b.path(path);
 }
 
+fn addAro(b: *std.Build, module: *std.Build.Module, optimize: std.lang.Optimize) void {
+    const aro = b.createModule(.{
+        .root_source_file = b.path("vendor/aro/aro.zig"),
+        .target = module.resolved_target,
+        .optimize = optimize,
+    });
+    aro.addImport("build_options", b.createModule(.{ .root_source_file = b.path("vendor/aro/build_options.zig") }));
+    aro.addImport("system_defaults", b.createModule(.{ .root_source_file = b.path("vendor/aro/system_defaults.zig") }));
+    module.addImport("aro", aro);
+    module.addImport("aro_headers", b.createModule(.{ .root_source_file = b.path("vendor/aro/builtin_headers.zig") }));
+}
+
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -67,17 +79,17 @@ pub fn build(b: *std.Build) !void {
     for (lists[1]) |n| if (std.mem.eql(u8, std.fs.path.basename(n), "c.h")) try c_modules.append(b.allocator, std.fs.path.dirname(n).?);
     std_files.addOption([]const []const u8, "c_modules", c_modules.items);
     kova.root_module.addOptions("std_files", std_files);
-    // Aro, the C front end that reads a package's `c.h` (`vendor/aro/README.md`), is built
-    // optimised in every build: a Debug build of it reads a header ten times slower.
-    const aro = b.createModule(.{
-        .root_source_file = b.path("vendor/aro/aro.zig"),
-        .target = target,
-        .optimize = if (optimize == .debug) .safe else optimize,
-    });
-    aro.addImport("build_options", b.createModule(.{ .root_source_file = b.path("vendor/aro/build_options.zig") }));
-    aro.addImport("system_defaults", b.createModule(.{ .root_source_file = b.path("vendor/aro/system_defaults.zig") }));
-    kova.root_module.addImport("aro", aro);
-    kova.root_module.addImport("aro_headers", b.createModule(.{ .root_source_file = b.path("vendor/aro/builtin_headers.zig") }));
+    // A Debug build of Aro reads a header ten times slower. Optimise it in kova,
+    // but not in the host tool that reads just one small header per target.
+    addAro(b, kova.root_module, if (optimize == .debug) .safe else optimize);
+    const tables = b.addExecutable(.{ .name = "kova-std-c-tables", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/std_c_tables.zig"),
+        .target = b.graph.host,
+        .strip = true,
+    }) });
+    addAro(b, tables.root_module, .debug);
+    tables.root_module.addAnonymousImport("std/math/c.h", .{ .root_source_file = b.path("lib/std/math/c.h") });
+    kova.root_module.addAnonymousImport("std_c_tables", .{ .root_source_file = b.addRunArtifact(tables).addOutputFileArg("std-c-tables.bin") });
     const doc_topics = try docTopicsModule(b);
     kova.root_module.addImport("doc_topics", doc_topics);
     // The generator's @embedFile inputs track text changes; the directory

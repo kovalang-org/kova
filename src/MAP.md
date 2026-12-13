@@ -57,6 +57,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`result_hashes.zig`](result_hashes.zig) — `KOVA_INTERNAL_RESULT_HASHES=FILE`: sorted, tab-separated results beside their keys.
 - [`scratch_arena.zig`](scratch_arena.zig) — A bump arena with one user: a command's arena (`main.zig`) and the compiler's scratch that dies at a pass or body boundary.
 - [`std_c.zig`](std_c.zig) — Embedded `std` C headers and sources, with per-module materialization and object caching.
+- [`std_c_tables.zig`](std_c_tables.zig) — Build and load the target-only C declaration tables of embedded `std`.
 - [`std_index.zig`](std_index.zig) — An index of `std`'s files that lets a build read only the function bodies it checks (src/design/build.md, Implementation).
 - [`std_reach.zig`](std_reach.zig) — What a build reaches of `std`, part by part (src/design/build.md, Implementation): a module of `std` is reached where a file of the build names it, and a file of `std`'s names count only from the parts of it the build can use.
 - [`store.zig`](store.zig) — Machine-local, disposable cache for compiler artifacts.
