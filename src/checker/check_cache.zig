@@ -45,6 +45,11 @@ pub const Cache = struct {
     values: std.ArrayList(u8) = .empty,
     /// Package worlds: references are positions in the publishing world.
     world: ?*World = null,
+    /// The world's keys (`keys` unless an audit derives fine keys), and the
+    /// previous world's for the bodies a declaration change carries.
+    local: *fp.Keys,
+    carried: ?*fp.Keys = null,
+    audit: bool = false,
     /// Verification: what the world would replay, in this world's positions.
     expected: std.AutoHashMapUnmanaged(Root, []const u8) = .empty,
 
@@ -62,8 +67,8 @@ pub const Cache = struct {
     /// `stored`: a carried result unchanged, published as an alias to that key.
     const Entry = struct { root: Root, src: *const diag.Source, start: u32, end: u32, len: u32, stored: ?store.Key = null };
 
-    pub fn init(cache: *Cache, a: Allocator, db: *store.Store, keys: *fp.Keys, emit: bool, world: ?*World) !void {
-        cache.* = .{ .a = a, .store = db, .keys = keys, .emit = emit, .buffer = undefined, .ambiguous = &.{}, .world = world };
+    pub fn init(cache: *Cache, a: Allocator, db: *store.Store, keys: *fp.Keys, emit: bool, world: ?*World, local: ?*fp.Keys, carried: ?*fp.Keys, audit: bool) !void {
+        cache.* = .{ .a = a, .store = db, .keys = keys, .emit = emit, .buffer = undefined, .ambiguous = &.{}, .world = world, .local = local orelse keys, .carried = carried, .audit = audit };
         errdefer cache.temporary.deinit();
         const tmp = cache.temporary.allocator();
         if (world != null) return;
@@ -85,17 +90,15 @@ pub const Cache = struct {
     }
 
     fn body(c: *Cache, root: Root) *fp.Body {
-        return if (root.test_) &c.keys.tests[root.ordinal] else c.keys.body(root.ordinal);
+        return of(c.keys, root);
     }
 
     fn keyOf(c: *Cache, root: Root) store.Key {
         return c.domain(c.body(root).key);
     }
 
-    /// The local body while fine keys still probe.
-    fn exactBody(c: *Cache, root: Root) ?*fp.Body {
-        const exact = c.keys.shadow orelse return null;
-        return if (root.test_) &exact.tests[root.ordinal] else exact.body(root.ordinal);
+    fn of(keys: *fp.Keys, root: Root) *fp.Body {
+        return if (root.test_) &keys.tests[root.ordinal] else keys.body(root.ordinal);
     }
 
     fn domain(c: *Cache, key: store.Key) store.Key {
@@ -127,8 +130,9 @@ pub const Cache = struct {
     }
 
     fn found(c: *Cache, w: *World, root: Root) ?World.Record {
-        if (w.exact) return w.record(.summary, c.domain((c.exactBody(root) orelse c.body(root)).key));
-        return w.record(.summary, c.domain(w.carried(c.body(root).key) orelse return null));
+        if (w.exact) return w.record(.summary, c.domain(of(c.local, root).key));
+        const old = of(c.carried orelse return null, root);
+        return if (old.publishable) w.record(.summary, c.domain(old.key)) else null;
     }
 
     pub fn lookup(c: *Cache, source: bodies.Source) !?BodyResult {
@@ -209,12 +213,10 @@ pub const Cache = struct {
             }
             const bytes = c.values.items[read_at..][0..e.len];
             if (c.world) |w| {
-                const exact = c.exactBody(e.root) orelse {
-                    w.put(.summary, c.keyOf(e.root), bytes);
-                    continue;
-                };
-                if (e.stored) |key| w.alias(c.domain(exact.key), key) catch return else w.put(.summary, c.domain(exact.key), bytes);
-                w.alias(b.key, exact.key) catch return;
+                const local = of(c.local, e.root);
+                if (e.stored) |key| w.alias(c.domain(local.key), key) catch return else w.put(.summary, c.domain(local.key), bytes);
+                // An audit records each fine key's local body for the next change.
+                if (c.audit and local != b) w.alias(b.key, local.key) catch return;
             } else c.store.stage(c.keyOf(e.root), bytes);
         }
         if (!c.emit and c.world == null) c.store.flush();

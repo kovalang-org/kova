@@ -35,6 +35,9 @@ pub const Entry = struct {
     uses: []const ast.NameUse,
     /// A package file's world digests; `text` is not stored.
     digests: ?ast.Digests = null,
+    /// Made without the parser's identifier list, which a build deriving
+    /// fine keys needs: such a build reads the file again.
+    unlisted: bool = false,
 };
 
 /// The index of each of `std_units.std_files` whose text is `texts`' (null where it has none).
@@ -148,7 +151,7 @@ fn write(w: *std.Io.Writer, entries: []const ?Entry) !void {
         const at: u32 = if (entry == null) none else @intCast(w.end);
         std.mem.writeInt(u32, w.buffered()[table + 4 * k ..][0..4], at, .little);
         const e = entry orelse continue;
-        try w.writeByte(@as(u8, @intFromBool(e.uses_c)) | @as(u8, @intFromBool(e.names_lanes)) << 1 | @as(u8, @intFromBool(e.digests != null)) << 2);
+        try w.writeByte(@as(u8, @intFromBool(e.uses_c)) | @as(u8, @intFromBool(e.names_lanes)) << 1 | @as(u8, @intFromBool(e.digests != null)) << 2 | @as(u8, @intFromBool(e.unlisted)) << 3);
         try putSpans(w, e.skips);
         try w.writeInt(u32, @intCast(e.qualified.len), .little);
         for (e.qualified) |q| {
@@ -186,12 +189,20 @@ fn putText(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeAll(s);
 }
 
+/// Whether one file's entry (`encodeOne`) was made without the identifier list.
+pub fn unlisted(data: []const u8) bool {
+    if (data.len < 9) return false;
+    const at = std.mem.readInt(u32, data[4..8], .little);
+    return at < data.len and data[at] & 8 != 0;
+}
+
 /// The index of file `k` in `data` (`encode`), its texts in `data`.
 pub fn decode(arena: Allocator, data: []const u8, k: usize) !?Entry {
     var r: Reader = .{ .data = data, .at = 4 + 4 * k };
     r.at = r.int(u32);
     if (r.at == none) return null;
     const flags = r.data[r.at];
+    if (flags & 8 != 0 and parser.collect_identifiers) return null;
     r.at += 1;
     const skips = try arena.alloc([2]u32, r.int(u32));
     for (skips) |*s| s.* = .{ r.int(u32), r.int(u32) };

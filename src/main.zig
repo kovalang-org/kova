@@ -482,14 +482,19 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         // A test control: check one body in N for containment (1: all).
         if (env.get("KOVA_INTERNAL_CONTAIN_SAMPLE")) |n| state.sample = std.fmt.parseInt(u32, n, 10) catch state.sample;
         state.heads = @import("store.zig").Store.open(io, env);
-        @import("parser.zig").collect_identifiers = true;
+        // A package world needs no identifier list. Fine keys over the
+        // parser's list (audits, dumps, `--std`) are the ones containment checks.
+        if (state.audit or opts.std_dir != null) @import("parser.zig").collect_identifiers = true;
     }
     defer {
         if (hashes.active) |state| state.closeWorld() catch {};
         if (env.contains("KOVA_INTERNAL_CACHE_STATS")) {
             const stats = db.stats();
             std.debug.print("{s} cache: linked={} gets={d} hits={d} written={d}\n", .{ if (cmd == .check) "check" else "fragment", @import("cache_options").body_store, stats.gets - db.spans.gets, stats.hits - db.spans.hits, stats.written - db.spans.written });
-            if (hashes.active) |state| if (state.world) |w| std.debug.print("package world: {s} summaries {d} hit {d} written, fragments {d} hit {d} written\n", .{ w.describe(), w.hits.get(.summary), w.puts.get(.summary), w.hits.get(.fragment), w.puts.get(.fragment) });
+            if (hashes.active) |state| if (state.world) |w| {
+                std.debug.print("package world: {s} summaries {d} hit {d} written, fragments {d} hit {d} written\n", .{ w.describe(), w.hits.get(.summary), w.puts.get(.summary), w.hits.get(.fragment), w.puts.get(.fragment) });
+                if (w.old != null) std.debug.print("package delta: {d} of {d} bodies carried, {d} spellings changed; fine keys: {d} carries checked, {d} unchanged not carried\n", .{ w.delta.carried, w.delta.bodies, w.delta.spellings, w.checked, w.conservative });
+            };
         }
         if (prior) |state| {
             const stats = db.stats();

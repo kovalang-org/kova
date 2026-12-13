@@ -27,13 +27,17 @@ pub const Scan = struct {
     tests: []const Fp,
 
     pub fn key(s: Scan, local: Fp) Key {
-        var h: Hash = .init(.{});
-        h.update("package body");
-        h.update(&s.root);
-        h.update(&local);
-        return h.finalResult();
+        return bodyKey(s.root, local);
     }
 };
+
+fn bodyKey(root: Key, local: Fp) Key {
+    var h: Hash = .init(.{});
+    h.update("package body");
+    h.update(&root);
+    h.update(&local);
+    return h.finalResult();
+}
 
 fn strings(b: *Builder, list: []const []const u8) void {
     b.add(std.mem.asBytes(&list.len));
@@ -244,6 +248,254 @@ pub fn keys(g: *fp.Graph, table: *const Table, s: Scan) !fp.Keys {
     return out;
 }
 
+/// What a world change carried, for `KOVA_INTERNAL_CACHE_STATS`.
+pub const Carry = struct {
+    bodies: u32 = 0,
+    carried: u32 = 0,
+    spellings: u32 = 0,
+};
+
+/// The keys the previous world `old` published each body's result under,
+/// for every body whose result there equals its result here: that world's
+/// key function over its root, its positions and the same local digests.
+/// The candidates of every name a body mentions decide what it resolves,
+/// so a body keeps its result when its file's scope and its own signature's
+/// closure are unchanged and it mentions no spelling whose ordered candidates
+/// changed (`changedSpellings`). Anything else gets no key (`Body.unused`)
+/// and recompiles: a position that moved but kept its closure translates;
+/// a changed or ambiguous declaration poisons every key that hashes it.
+pub fn carried(a: A, table: *const Table, s: Scan, old: Manifest, current: Manifest, t: wire.Translation, stats: *Carry) !fp.Keys {
+    const back = try a.alloc(?u32, current.rows.len);
+    @memset(back, null);
+    for (t.slots, 0..) |slot, i| if (slot) |j| {
+        back[j] = @intCast(i);
+    };
+    const g = try fp.positional(a, table);
+    for (g.runs()) |run| for (g.fp[run.start..run.end], run.start..) |*d, v| {
+        const j = current.rowOf(@intCast(v)) orelse continue;
+        d.* = if (back[j]) |i| fp.position(old.vertexOf(i)) else fp.changed(@intCast(v));
+    };
+    var at_old = s;
+    at_old.root = old.root;
+    var out = try keys(g, table, at_old);
+    for (table.written.end..g.n_sigs) |i| {
+        if (fp.unposition(g.fp[g.n_types + i]) == null) out.body(i).* = .unused;
+    }
+    var scopes: std.AutoHashMapUnmanaged(Fp, ?Fp) = .empty;
+    for (old.files) |f| {
+        const slot = try scopes.getOrPut(a, f.origin);
+        slot.value_ptr.* = if (slot.found_existing) null else f.scope;
+    }
+    const changes = try changedSpellings(a, old, current);
+    stats.spellings = @intCast(changes.count());
+    // A top-level change matters to a file that sees its module.
+    const modules = if (table.units.len == 0) null else table.list.files[0].modules;
+    var visible = try std.DynamicBitSetUnmanaged.initEmpty(a, if (modules) |m| m.paths.len else 0);
+    var spellings: Spellings = .empty;
+    var ranges: std.ArrayList([2]u32) = .empty;
+    var nf: usize = 0;
+    var nt: usize = 0;
+    for (table.units, s.files, 0..) |unit, file, k_file| {
+        const before = (scopes.get(file.origin) orelse null) orelse null;
+        const same = if (before) |scope| std.mem.eql(u8, &scope, &file.scope) else false;
+        ranges.clearRetainingCapacity();
+        for (unit.file.decls) |decl| switch (decl) {
+            inline .func, .@"test" => |d| try ranges.append(a, .{ bodyStart(d), d.end }),
+            else => {},
+        };
+        const dirty = if (!same) null else dirty: {
+            spellings.clearRetainingCapacity();
+            var names = changes.global.keyIterator();
+            while (names.next()) |name| try spellings.put(a, name.*, {});
+            if (changes.scoped.items.len != 0) {
+                _ = fp.visibleFrom(&visible, table.list.files[0..table.units.len], &table.list.files[k_file], unit.src);
+                for (changes.scoped.items) |c| {
+                    const m = modules.?.by_path.get(c.module) orelse continue;
+                    if (visible.isSet(m)) try spellings.put(a, c.spelling, {});
+                }
+            }
+            break :dirty try mentions(a, unit.src.text, ranges.items, &spellings);
+        };
+        var k: usize = 0;
+        for (unit.file.decls) |decl| {
+            if (decl != .func and decl != .@"test") continue;
+            const clean = if (dirty) |list| !list[k] else false;
+            k += 1;
+            switch (decl) {
+                .func => {
+                    const i = table.written.start + nf;
+                    nf += 1;
+                    if (!clean or fp.unposition(g.fp[g.n_types + i]) == null) out.body(i).* = .unused;
+                    stats.carried += @intFromBool(out.body(i).publishable);
+                },
+                .@"test" => {
+                    nt += 1;
+                    if (!clean) out.tests[nt - 1] = .unused;
+                    stats.carried += @intFromBool(clean);
+                },
+                else => {},
+            }
+        }
+    }
+    stats.bodies = @intCast(nf + nt);
+    return out;
+}
+
+const Spellings = std.StringHashMapUnmanaged(void);
+
+/// Spellings whose candidates differ between two worlds, a bucket present
+/// on one side only included: `global` for attached functions, which every
+/// file sees, and `scoped` for top-level declarations, by the modules whose
+/// declarations of that spelling changed. Only a spelling the lexer reads
+/// as one word can be an identifier a body mentions.
+const Changes = struct {
+    global: Spellings = .empty,
+    scoped: std.ArrayList(struct { spelling: []const u8, module: []const u8 }) = .empty,
+
+    fn count(c: *const Changes) usize {
+        return c.global.count() + c.scoped.items.len;
+    }
+
+    fn note(c: *Changes, a: A, name: []const u8, attached: bool) !void {
+        const cut = if (attached) null else std.mem.indexOfScalar(u8, name, 0);
+        if (cut == null) {
+            if (word(name)) try c.global.put(a, name, {});
+            return;
+        }
+        if (word(name[0..cut.?])) try c.scoped.append(a, .{ .spelling = name[0..cut.?], .module = name[cut.? + 1 ..] });
+    }
+};
+
+fn changedSpellings(a: A, old: Manifest, current: Manifest) !Changes {
+    var out: Changes = .{};
+    for ([_]bool{ false, true }) |attached| {
+        var before: std.StringHashMapUnmanaged(Fp) = .empty;
+        defer before.deinit(a);
+        for (old.buckets, 0..) |b, i| if ((i >= old.top) == attached) {
+            try before.put(a, old.spelling(i), b.ordered);
+        };
+        for (current.buckets, 0..) |b, i| if ((i >= current.top) == attached) {
+            const name = current.spelling(i);
+            const same = if (before.fetchRemove(name)) |e| std.mem.eql(u8, &e.value, &b.ordered) else false;
+            if (!same) try out.note(a, name, attached);
+        };
+        var rest = before.keyIterator();
+        while (rest.next()) |name| try out.note(a, name.*, attached);
+    }
+    return out;
+}
+
+fn identChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn word(s: []const u8) bool {
+    if (s.len == 0 or std.ascii.isDigit(s[0])) return false;
+    for (s) |c| if (!identChar(c)) return false;
+    return true;
+}
+
+/// Up to this many changed spellings, search for each one; past it, read
+/// each body's words once.
+const sparse = 8;
+
+/// Which `ranges` (sorted inclusive offsets; a twin repeats its original's)
+/// contain a whole word spelled as one of `spellings`. Every identifier the
+/// parser records, inside `${…}` too, is such a word in the source bytes;
+/// so is a word in a comment or a string, which costs only a miss.
+fn mentions(a: A, text: []const u8, ranges: []const [2]u32, spellings: *const Spellings) ![]bool {
+    const out = try a.alloc(bool, ranges.len);
+    @memset(out, false);
+    if (spellings.count() == 0 or ranges.len == 0) return out;
+    if (spellings.count() <= sparse) {
+        const end = ranges[ranges.len - 1][1] + 1;
+        var it = spellings.keyIterator();
+        while (it.next()) |name| {
+            var search: Search = .init(name.*);
+            var at: usize = ranges[0][0];
+            while (search.next(text[0..end], at)) |p| {
+                at = p + 1;
+                if (p > 0 and identChar(text[p - 1])) continue;
+                if (p + name.len < text.len and identChar(text[p + name.len])) continue;
+                // The last range starting at or before p, and any twin before it.
+                var lo: usize = 0;
+                var hi = ranges.len;
+                while (lo < hi) {
+                    const mid = (lo + hi) / 2;
+                    if (ranges[mid][0] <= p) lo = mid + 1 else hi = mid;
+                }
+                if (lo == 0 or p > ranges[lo - 1][1]) continue;
+                var k = lo - 1;
+                while (true) {
+                    out[k] = true;
+                    if (k == 0 or ranges[k - 1][0] != ranges[k][0]) break;
+                    k -= 1;
+                }
+            }
+        }
+        return out;
+    }
+    // Most words aren't changed spellings: test a word's length and end
+    // bytes against a bit filter before hashing it.
+    var filter: [1024]u64 = @splat(0);
+    var it = spellings.keyIterator();
+    while (it.next()) |name| {
+        const b = sketch(name.len, name.*[0], name.*[name.len - 1]);
+        filter[b >> 6] |= @as(u64, 1) << @intCast(b & 63);
+    }
+    for (ranges, out) |r, *hit| {
+        var i: usize = r[0];
+        while (i <= r[1]) {
+            if (!ident[text[i]]) {
+                i += 1;
+                continue;
+            }
+            const from = i;
+            while (i < text.len and ident[text[i]]) i += 1;
+            const b = sketch(i - from, text[from], text[i - 1]);
+            if (filter[b >> 6] & (@as(u64, 1) << @intCast(b & 63)) == 0) continue;
+            if (spellings.contains(text[from..i])) {
+                hit.* = true;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+fn sketch(len: usize, first: u8, last: u8) u16 {
+    return @truncate(len *% 0x9e5 +% @as(usize, first) *% 0x2f +% @as(usize, last) *% 0x1f3);
+}
+
+const ident: [256]bool = blk: {
+    var table: [256]bool = undefined;
+    for (&table, 0..) |*t, c| t.* = identChar(c);
+    break :blk table;
+};
+
+/// Boyer-Moore-Horspool with one table per spelling: most spellings are rare.
+const Search = struct {
+    needle: []const u8,
+    skip: [256]u8,
+
+    fn init(needle: []const u8) Search {
+        var s: Search = .{ .needle = needle, .skip = @splat(@intCast(@min(needle.len, 255))) };
+        for (needle[0 .. needle.len - 1], 0..) |c, i| s.skip[c] = @intCast(@min(needle.len - 1 - i, 255));
+        return s;
+    }
+
+    fn next(s: *const Search, text: []const u8, from: usize) ?usize {
+        const n = s.needle.len;
+        var i = from;
+        while (i + n <= text.len) {
+            const last = text[i + n - 1];
+            if (last == s.needle[n - 1] and std.mem.eql(u8, text[i..][0 .. n - 1], s.needle[0 .. n - 1])) return i;
+            i += s.skip[last];
+        }
+        return null;
+    }
+};
+
 /// The dictionary and ordered candidates of a world: needs the fingerprint graph.
 /// `index`: the fine keys' candidate index over the same files, if built.
 pub fn manifest(a: A, g: *fp.Graph, table: *const Table, s: Scan, index: ?fp.Index) !Manifest {
@@ -266,25 +518,38 @@ pub fn manifest(a: A, g: *fp.Graph, table: *const Table, s: Scan, index: ?fp.Ind
     };
     const files = table.list.files[0..s.files.len];
     const idx = if (index) |shared| shared else try fp.buildIndex(a, table, files);
-    const buckets = try a.alloc(wire.Bucket, idx.top.own.count() + idx.attached.own.count());
+    // A top-level bucket per spelling and module (`spelling\x00module`): a
+    // file sees only some modules' declarations. Attached functions are
+    // seen everywhere: one bucket per spelling.
+    var buckets: std.ArrayList(wire.Bucket) = .empty;
     var names: std.ArrayList(u8) = .empty;
-    at = 0;
-    inline for (.{ idx.top.own, idx.attached.own }, 0..) |map, side| {
-        var it = map.iterator();
-        while (it.next()) |entry| {
-            try names.appendSlice(a, entry.key_ptr.*);
-            var b: Builder = .{};
-            for (entry.value_ptr.items) |candidate| {
-                if (side == 0) {
-                    b.add(files[0].modules.paths[candidate.module]);
-                    b.add(&.{ @intFromBool(candidate.public), @intFromBool(candidate.test_file), @intFromBool(candidate.in_std) });
-                }
-                const v = if (side == 0) candidate.vertex else candidate;
-                b.add(&g.fp[v]);
-            }
-            buckets[at] = .{ .ordered = b.hash.digest(), .end = @intCast(names.items.len) };
-            at += 1;
+    var modules: std.ArrayList(u32) = .empty;
+    var top: u32 = 0;
+    var it = idx.top.own.iterator();
+    while (it.next()) |entry| {
+        modules.clearRetainingCapacity();
+        for (entry.value_ptr.items) |candidate| {
+            if (std.mem.indexOfScalar(u32, modules.items, candidate.module) == null) try modules.append(a, candidate.module);
         }
+        for (modules.items) |m| {
+            try names.appendSlice(a, entry.key_ptr.*);
+            try names.append(a, 0);
+            try names.appendSlice(a, files[0].modules.paths[m]);
+            var b: Builder = .{};
+            for (entry.value_ptr.items) |candidate| if (candidate.module == m) {
+                b.add(&.{ @intFromBool(candidate.public), @intFromBool(candidate.test_file), @intFromBool(candidate.in_std) });
+                b.add(&g.fp[candidate.vertex]);
+            };
+            try buckets.append(a, .{ .ordered = b.hash.digest(), .end = @intCast(names.items.len) });
+            top += 1;
+        }
+    }
+    var attached = idx.attached.own.iterator();
+    while (attached.next()) |entry| {
+        try names.appendSlice(a, entry.key_ptr.*);
+        var b: Builder = .{};
+        for (entry.value_ptr.items) |v| b.add(&g.fp[v]);
+        try buckets.append(a, .{ .ordered = b.hash.digest(), .end = @intCast(names.items.len) });
     }
     // A test's implicit Io and header-visible exports have no spelling in
     // the body. A change to either vetoes even a spelling-independent carry.
@@ -294,5 +559,5 @@ pub fn manifest(a: A, g: *fp.Graph, table: *const Table, s: Scan, index: ?fp.Ind
         const i = if (io) |t| t.namedIndex() else null;
         fence.add(if (i) |v| &g.digest(v) else "");
     }
-    return .{ .root = s.root, .fence = fence.finish(), .prefix = prefix, .counts = counts, .rows = rows, .files = s.files, .top = idx.top.own.count(), .buckets = buckets, .names = names.items };
+    return .{ .root = s.root, .fence = fence.finish(), .prefix = prefix, .counts = counts, .rows = rows, .files = s.files, .top = top, .buckets = buckets.items, .names = names.items };
 }

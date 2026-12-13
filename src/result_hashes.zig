@@ -66,6 +66,10 @@ pub const State = struct {
     /// The artifact store's package directories.
     heads: ?@import("store.zig").Store = null,
     world: ?*World = null,
+    /// With a world: its keys (`keys` itself unless an audit derives fine
+    /// keys), and the previous world's keys for what a change carries.
+    local: ?*fp.Keys = null,
+    carried: ?*fp.Keys = null,
     /// Package world hits of every world this invocation opened, and the
     /// body store's own hits (keys with no world: `--std`, a scan bypass).
     world_hits: u64 = 0,
@@ -73,9 +77,10 @@ pub const State = struct {
     cache: ?*@import("checker/check_cache.zig").Cache = null,
     functions: image.NameMap(u32) = .empty,
     recipes: image.NameMap(fp.Body) = .empty,
-    exact_recipes: image.NameMap(fp.Body) = .empty,
+    local_recipes: image.NameMap(fp.Body) = .empty,
+    carried_recipes: image.NameMap(fp.Body) = .empty,
     image_key: ?store.Key = null,
-    exact_image_key: ?store.Key = null,
+    local_image_key: ?store.Key = null,
     carried_image_key: ?store.Key = null,
     operator_calls: image.NameMap([]const u32) = .empty,
     files: std.StringHashMapUnmanaged([]const Span) = .empty,
@@ -101,6 +106,8 @@ pub const State = struct {
         const start = now();
         try s.closeWorld();
         s.world = null;
+        s.local = null;
+        s.carried = null;
         // A dump scans with the store off too: its fine keys hash the scan's
         // local digests either way.
         const scan = if ((s.heads != null or s.dumping) and s.std_key == null) try world.scan(arena, table, options, null) else null;
@@ -119,25 +126,43 @@ pub const State = struct {
             if (w.exact and !s.audit) {
                 // Same root and bytes, same result: no fine key, probe or containment.
                 s.keys = try world.keys(try fp.positional(arena, table), table, found);
+                s.local = &s.keys.?;
                 w.current = World.layout(s.keys.?.graph);
                 s.contain = false;
                 return;
             }
             if (!w.exact) w.snapshot = package.open(s.a, null);
         };
+        // An ordinary build writing a new world keys by its root and local
+        // digests, and contains a sample of bodies by their read roots alone.
+        // An audit, a dump or a build with no world derives every fine key.
         if (s.heads != null) s.contain = true;
-        s.keys = try fp.build(arena, table, units, files, options.target, s.std_key, s.summaries_only, linked, if (scan) |found| .{ .written = found.written, .tests = found.tests } else null);
+        if (s.world == null or s.audit) {
+            s.keys = try fp.build(arena, table, units, files, options.target, s.std_key, s.summaries_only, linked, if (scan) |found| .{ .written = found.written, .tests = found.tests } else null);
+        } else {
+            s.keys = try fp.lazy(arena, try fp.fingerprints(arena, table, true), table, units, files, s.world.?.root, s.summaries_only);
+        }
         const keys = &s.keys.?;
         if (s.world) |w| {
             const found = scan.?;
+            const local = try arena.create(fp.Keys);
+            local.* = try world.keys(try fp.positional(arena, table), table, found);
+            keys.shadow = local;
+            s.local = local;
             w.current = World.layout(keys.graph);
-            const exact = try arena.create(fp.Keys);
-            exact.* = try world.keys(try fp.positional(arena, table), table, found);
-            keys.shadow = exact;
-            // An audit of an exact world probes it by these local keys.
+            // An audit of an exact world probes it by the local keys. A new
+            // world's declarations are what the next change compares by.
             if (!w.exact) {
                 const shared = if (keys.index_files == found.files.len) keys.index else null;
-                try w.carry(try world.manifest(arena, keys.graph, table, found, shared));
+                const current = try world.manifest(arena, keys.graph, table, found, shared);
+                try w.carry(current);
+                if (w.old) |old| {
+                    const carried = try arena.create(fp.Keys);
+                    carried.* = try world.carried(arena, table, found, old.manifest, current, old.translation, &w.delta);
+                    local.shadow = carried;
+                    s.carried = carried;
+                    if (s.audit) try w.oracle(keys, carried);
+                }
             }
         }
         if (!s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
@@ -252,6 +277,7 @@ pub fn watch(id: Subject, phase: []const u8) !?*Scope {
         try k.initCommon();
         s.common_pending = false;
     }
+    try k.ensureRoots(body);
     const scope = try g.arena.create(Scope);
     scope.* = .{
         .s = s,
@@ -395,7 +421,7 @@ pub const Scope = struct {
                 break :blk true;
             },
             .decl => blk: {
-                if (!w.contains(k.types[i - (if (g.lib) |l| l.types else 0)].roots)) return false;
+                if (!w.contains(k.typeRoots(i) catch return false)) return false;
                 w.remember(.decl, i);
                 break :blk true;
             },
@@ -613,10 +639,11 @@ pub fn prepareRecipes(p: *const plan.Plan) !void {
     };
     for (p.passes.items) |x| try names.put(s.a, x.name, x.function);
     for (p.tasks.items) |t| for (t.names) |n| try names.put(s.a, n, t.parent);
-    s.exact_image_key = null;
+    s.local_image_key = null;
     s.carried_image_key = null;
     try planRecipes(s, p, keys, &s.recipes);
-    if (keys.shadow) |exact| try planRecipes(s, p, exact, &s.exact_recipes);
+    if (s.local) |local| if (local != keys) try planRecipes(s, p, local, &s.local_recipes);
+    if (s.carried) |carried| try planRecipes(s, p, carried, &s.carried_recipes);
 }
 
 fn planRecipes(s: *State, p: *const plan.Plan, keys: *const fp.Keys, recipes: *image.NameMap(fp.Body)) !void {
@@ -710,59 +737,54 @@ fn imageKey(base: store.Key, cached: *?store.Key, p: *const plan.Plan) store.Key
 /// The probe and the differential dump must agree on every input.
 pub fn fragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
     const keys = &s.keys.?;
-    return familyKey(s, keys, &s.recipes, imageKey(keys.base, &s.image_key, p), own, null);
+    return familyKey(s, keys, &s.recipes, &s.image_key, p, own);
 }
 
-/// This world's local key for a fragment: fine keys beside the local ones
-/// (no exact world, or an audit of one) record aliases.
+/// The fragment's key in this build's world. The main family (an audit's
+/// fine keys, sampled containment) must allow it too.
 pub fn localFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) !?store.Key {
-    return if (s.keys.?.shadow != null) exactFragmentKey(s, p, own) else fragmentKey(s, p, own);
-}
-
-/// The same fragment's local key while fine keys still probe, recording
-/// the aliases of the bodies it keys by for the next world change.
-pub fn exactFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) !?store.Key {
-    const exact = s.keys.?.shadow orelse return null;
+    const local = s.local.?;
+    const main = &s.keys.?;
+    if (local == main) return fragmentKey(s, p, own);
+    if (!allowed(s, own)) return null;
+    const key = familyKey(s, local, &s.local_recipes, &s.local_image_key, p, own) orelse return null;
+    // An audit's fine keys tell the next change's oracle what they published.
+    if (!s.audit) return key;
     const w = s.world.?;
-    // Containment vetoes in the fine family.
-    const fine = &s.keys.?;
     const function = s.functions.get(own);
-    const body = if (function) |i| fine.body(i) else s.recipes.getPtr(own) orelse return null;
-    if (!eligible(fine, body)) return null;
-    const calls = s.operator_calls.get(own) orelse &.{};
-    for (calls) |f| if (!eligible(fine, fine.body(f))) return null;
-    const local = if (function) |i| exact.body(i) else s.exact_recipes.getPtr(own).?;
-    try w.alias(body.key, local.key);
-    var k = store.KeyBuilder.init(imageKey(exact.base, &s.exact_image_key, p), "fragment", "1");
-    k.add(&local.key);
-    k.add(own.scope);
-    k.add(own.spelling);
-    for (calls) |f| {
-        const op = exact.body(f).key;
-        try w.alias(fine.body(f).key, op);
-        k.add(&op);
-    }
-    return k.finish();
+    if (function) |i| try w.alias(main.body(i).key, local.body(i).key);
+    for (s.operator_calls.get(own) orelse &.{}) |f| try w.alias(main.body(f).key, local.body(f).key);
+    return key;
 }
 
-/// The previous world's local key for this fragment: its root, and each
-/// fine body key mapped through that world's aliases.
+/// The key the previous world stored this fragment under, if the world
+/// change carried every body it is keyed by.
 pub fn carriedFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
-    const w = s.world.?;
-    return familyKey(s, &s.keys.?, &s.recipes, imageKey(w.probedRoot(), &s.carried_image_key, p), own, w);
+    const carried = s.carried orelse return null;
+    if (!allowed(s, own)) return null;
+    return familyKey(s, carried, &s.carried_recipes, &s.carried_image_key, p, own);
 }
 
-fn familyKey(s: *State, keys: *const fp.Keys, recipes: *image.NameMap(fp.Body), image_key: store.Key, own: image.Name, carried: ?*World) ?store.Key {
+/// Containment vetoes and late eligibility live in the main family.
+fn allowed(s: *State, own: image.Name) bool {
+    const main = &s.keys.?;
+    const body = if (s.functions.get(own)) |i| main.body(i) else s.recipes.getPtr(own) orelse return false;
+    if (!eligible(main, body)) return false;
+    for (s.operator_calls.get(own) orelse &.{}) |f| if (!eligible(main, main.body(f))) return false;
+    return true;
+}
+
+fn familyKey(s: *State, keys: *const fp.Keys, recipes: *image.NameMap(fp.Body), image_key: *?store.Key, p: *const plan.Plan, own: image.Name) ?store.Key {
     const body = if (s.functions.get(own)) |i| keys.body(i) else recipes.getPtr(own) orelse return null;
     if (!eligible(keys, body)) return null;
-    var k = store.KeyBuilder.init(image_key, "fragment", "1");
-    k.add(&(if (carried) |w| w.carried(body.key) orelse return null else body.key));
+    var k = store.KeyBuilder.init(imageKey(keys.base, image_key, p), "fragment", "1");
+    k.add(&body.key);
     k.add(own.scope);
     k.add(own.spelling);
     if (s.operator_calls.get(own)) |calls| for (calls) |function| {
         const op = keys.body(function);
         if (!eligible(keys, op)) return null;
-        k.add(&(if (carried) |w| w.carried(op.key) orelse return null else op.key));
+        k.add(&op.key);
     };
     return k.finish();
 }
@@ -850,8 +872,16 @@ fn hashSymbol(h: *Blake3, sym: image.Symbol) void {
 }
 
 pub fn recipeKey(keys: *const fp.Keys, args: []const C.Type) !fp.Body {
-    var b = store.KeyBuilder.init(keys.base, "recipe", "1");
     var roots: std.ArrayList(u32) = .empty;
+    if (keys.later != null) {
+        // Containment's keys: the roots, and a cheap name for sampling.
+        for (args) |arg| try keys.argument(null, arg, &roots);
+        var h: @import("store.zig").BodyHash = .init(.{});
+        h.update(std.mem.sliceAsBytes(roots.items));
+        for (args) |arg| h.update(std.mem.asBytes(&@backingInt(arg)));
+        return .{ .key = h.finalResult(), .roots = roots.items };
+    }
+    var b = store.KeyBuilder.init(keys.base, "recipe", "1");
     for (args) |arg| try keys.argument(&b, arg, &roots);
     return .{ .key = b.finish(), .roots = roots.items };
 }

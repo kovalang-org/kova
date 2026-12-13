@@ -791,7 +791,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
         dump.cache = null;
         if (purpose == .fast and options.facts_census == null and !hasError(diags.items.items)) if (dump.store_handle) |db| {
             const cache = try arena.create(CheckCache);
-            try cache.init(arena, db, &dump.keys.?, options.emit, dump.world);
+            try cache.init(arena, db, &dump.keys.?, options.emit, dump.world, dump.local, dump.carried, dump.audit);
             dump.cache = cache;
         };
     }
@@ -1298,7 +1298,8 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
         try keys.freeze(readable);
         if (readable) {
             keys.graph.table = &dump.cache.?.table;
-            if (keys.shadow) |exact| exact.graph.table = &dump.cache.?.table;
+            var follower = keys.shadow;
+            while (follower) |f| : (follower = f.shadow) f.graph.table = &dump.cache.?.table;
         }
     }
     lowerBorrows(module);

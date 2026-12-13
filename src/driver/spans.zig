@@ -73,6 +73,8 @@ pub const Cache = struct {
             std.mem.eql(u8, &hint.key, &file.key) else false;
         const out = if (hinted) try a.alloc(u8, hint.len) else c.buffer;
         const bytes = try c.get(file.key, out, "") orelse return lexer.tokenize(a, src.text);
+        // An entry made without the identifier list can't serve fine keys.
+        file.entry = try index.decode(a, if (hinted) bytes else try a.dupe(u8, bytes), 0) orelse return lexer.tokenize(a, src.text);
         if (hinted) {
             c.stat_hits += 1;
         } else {
@@ -82,7 +84,6 @@ pub const Cache = struct {
                 c.db.stage(stamp, std.mem.asBytes(&hint));
             }
         }
-        file.entry = (try index.decode(a, if (hinted) bytes else try a.dupe(u8, bytes), 0)).?;
         return lexer.tokenizeSkipping(a, src.text, file.entry.?.skips);
     }
 
@@ -97,6 +98,7 @@ pub const Cache = struct {
         const file = c.files.getPtr(src) orelse return;
         if (file.entry != null or std.mem.sliceAsBytes(tree.identifiers).len > store.max_value or !index.plain(tree.*)) return;
         var entry = try index.indexFile(arena, tree.*, null);
+        entry.unlisted = !@import("../parser.zig").collect_identifiers;
         // Hashed here once, then read from the index while the file is unchanged.
         const digests = try keep.create(ast.Digests);
         digests.* = try @import("../checker/world.zig").fileDigests(keep, src.text, tree.decls);
@@ -110,7 +112,19 @@ pub const Cache = struct {
         const space = slot orelse if (c.db.verify) try arena.alloc(u8, store.max_value) else return;
         defer if (slot == null) arena.free(space);
         const bytes = index.encodeOne(space, entry) orelse return;
-        if (c.db.verify and try c.get(file.key, c.buffer, bytes) != null) return;
+        if (c.db.verify) {
+            var lens: [1]u32 = undefined;
+            if (c.db.read(&.{file.key}, c.buffer, &lens) == 1 and lens[0] != store.miss) {
+                // An ordinary build's entry leaves the identifier list out.
+                const stored = c.buffer[0..lens[0]];
+                var plain = entry;
+                plain.identifiers = &.{};
+                plain.unlisted = true;
+                const want = if (index.unlisted(stored)) index.encodeOne(try arena.alloc(u8, store.max_value), plain) orelse return else bytes;
+                if (!std.mem.eql(u8, want, stored)) return error.BodyCacheMismatch;
+                return;
+            }
+        }
         if (slot == null) return;
         c.db.commit(file.key, bytes.len);
         if (file.stamp) |stamp| {

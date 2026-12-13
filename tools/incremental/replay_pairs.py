@@ -359,9 +359,11 @@ def commits(args):
 
 def package_world(p, cache):
     """A build's package world: whether it was exact, carried or new, then its
-    summary hits and writes and its fragment hits and writes."""
+    summary hits and writes and its fragment hits and writes (a carried world
+    adds a line on what the declaration change kept)."""
     m = re.fullmatch(cache + r' cache: linked=true gets=\d+ hits=\d+ written=\d+\n'
-                     r'package world: (\w+) summaries (\d+) hit (\d+) written, fragments (\d+) hit (\d+) written\n', p.stderr)
+                     r'package world: (\w+) summaries (\d+) hit (\d+) written, fragments (\d+) hit (\d+) written\n'
+                     r'(?:package delta: .*\n)?', p.stderr)
     return (m[1], *map(int, m.groups()[1:])) if m else None
 
 

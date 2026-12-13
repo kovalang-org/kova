@@ -631,7 +631,10 @@ pub fn positional(arena: Allocator, table: *const Table) !*Graph {
     const n = n_types + n_sigs + @as(u32, @intCast(table.consts.count()));
     const g = try arena.create(Graph);
     g.* = .{ .arena = arena, .table = table, .lib = if (table.prefix) |p| p.leaves.? else null, .n_types = n_types, .n_sigs = n_sigs, .idents = &.{}, .ident_done = &.{}, .own = &.{}, .edges = &.{}, .fp = try arena.alloc(Fp, n), .positional = true };
-    for (g.fp, 0..) |*d, v| d.* = position(@intCast(v));
+    // A prefix vertex is a leaf: `digest` names it by its library ordinal.
+    for (g.runs()) |run| for (g.fp[run.start..run.end], run.start..) |*d, v| {
+        d.* = position(@intCast(v));
+    };
     return g;
 }
 
@@ -639,6 +642,12 @@ const position_tag = "\xffposition\xff".*;
 
 pub fn position(v: u32) Fp {
     return position_tag ++ std.mem.toBytes(std.mem.nativeToLittle(u32, v)) ++ [2]u8{ 0, 0 };
+}
+
+/// A vertex whose declaration a world change didn't keep: no world's key
+/// hashes it, so a key derived from it misses.
+pub fn changed(v: u32) Fp {
+    return position_tag ++ std.mem.toBytes(std.mem.nativeToLittle(u32, v)) ++ [2]u8{ 0xff, 0xff };
 }
 
 pub fn unposition(d: Fp) ?u32 {
@@ -951,7 +960,7 @@ fn lastName(name: []const u8) []const u8 {
 
 /// The direct vertices determine the same read set in every phase.
 pub const Body = struct {
-    const unused: Body = .{ .key = @splat(0), .roots = &.{}, .publishable = false };
+    pub const unused: Body = .{ .key = @splat(0), .roots = &.{}, .publishable = false };
 
     key: store.Key,
     roots: []const u32,
@@ -965,6 +974,8 @@ pub const Body = struct {
     arguments: []const u32 = &.{},
     closure: ?std.DynamicBitSetUnmanaged = null,
     expanded: bool = false,
+    /// Roots not worked out yet (`lazy`).
+    pending: bool = false,
 
     /// A module declaration can force a fresh local name in a generated serde
     /// method, shifting the source columns embedded in its fragment. Complete
@@ -1020,17 +1031,107 @@ pub const Keys = struct {
     pending: []u32 = undefined,
     proofs: C.Reads.Proofs = .initFill(.empty),
     diagnostic_context: ?store.Key = null,
-    /// The exact-world keys, kept in step with these fine keys while a build
-    /// that found no exact world still probes by fine key.
+    /// Another family of keys for the same bodies, kept in step with these
+    /// (instances, written sources), with its own followers: an audit's fine
+    /// keys lead the world's keys, which lead the previous world's.
     shadow: ?*Keys = null,
     /// The candidate index the fine keys used, over `index_files` files.
     index: ?Index = null,
     index_files: usize = 0,
+    /// Roots worked out on demand (`lazy`).
+    later: ?*Later = null,
+
+    pub const Later = struct {
+        units: []const Unit,
+        files: []const FileScope,
+        /// Each written function's and test's file and text, in order.
+        places: ?[]const Place = null,
+        visible: std.DynamicBitSetUnmanaged = .{},
+        scanned: std.ArrayList([2]u32) = .empty,
+        vertices: std.ArrayList(u32) = .empty,
+        seen: std.StringHashMapUnmanaged(void) = .empty,
+
+        const Place = struct { unit: u32, start: u32, end: u32 };
+    };
+
+    /// A sampled body's read roots, as `build` works them out: its own
+    /// signature or test input, C exports, and every candidate of each name
+    /// it mentions.
+    pub fn ensureRoots(k: *Keys, subject: *Body) !void {
+        if (!subject.pending) return;
+        subject.pending = false;
+        const l = k.later.?;
+        const g = k.graph;
+        const arena = g.arena;
+        const table = g.table;
+        const places = l.places orelse places: {
+            var list: std.ArrayList(Later.Place) = .empty;
+            var tests: std.ArrayList(Later.Place) = .empty;
+            for (l.units, 0..) |unit, u| for (unit.file.decls) |decl| switch (decl) {
+                inline .func, .@"test" => |d, tag| {
+                    const start = if (d.marks.len > 0) @min(d.start, d.marks[0].start) else d.start;
+                    try (if (tag == .func) &list else &tests).append(arena, .{ .unit = @intCast(u), .start = start, .end = d.end });
+                },
+                else => {},
+            };
+            try list.appendSlice(arena, tests.items);
+            l.places = list.items;
+            l.visible = try std.DynamicBitSetUnmanaged.initEmpty(arena, if (l.files.len == 0) 0 else l.files[0].modules.paths.len);
+            break :places list.items;
+        };
+        // Only written functions and tests are pending; a test image also
+        // numbers its tests after the functions.
+        const n_written = table.written.end - table.written.start;
+        const own = k.bodies.items[0..n_written];
+        const at, const function: ?usize, const test_body: ?usize = if (inside(own, subject)) |i|
+            .{ i, table.written.start + i, null }
+        else if (inside(k.tests, subject)) |t| .{ n_written + t, null, t } else return;
+        if (at >= places.len) return;
+        const place = places[at];
+        const unit = l.units[place.unit];
+        const file = &l.files[place.unit];
+        const src = unit.src;
+        var direct: std.ArrayList(u32) = .empty;
+        if (function) |i| try direct.append(arena, g.sigVertex(@intCast(i)));
+        if (test_body) |t| if (table.test_io[t]) |io| if (io.namedIndex()) |i| try direct.append(arena, i);
+        if (file.c != null) for (table.io_exports) |x| {
+            if (x.belongsTo(src)) try direct.append(arena, g.sigVertex(x.sig));
+        };
+        const own_module = visibleFrom(&l.visible, l.files, file, src);
+        const tape = @import("../parser.zig").collect_identifiers;
+        const spans = if (tape) unit.file.identifiers else try words(arena, &l.scanned, src.text, place.start, place.end);
+        l.seen.clearRetainingCapacity();
+        for (spans) |span| {
+            if (span[0] < place.start) continue;
+            if (span[0] > place.end) break;
+            const word = src.text[span[0]..span[1]];
+            if ((try l.seen.getOrPut(arena, word)).found_existing) continue;
+            try candidatesOf(arena, &direct, g, &k.index.?, word, &l.visible, own_module, src.in_std);
+        }
+        subject.roots = direct.items;
+    }
+
+    fn inside(list: []const Body, item: *const Body) ?usize {
+        const at = @intFromPtr(item);
+        const first = @intFromPtr(list.ptr);
+        if (at < first or at >= first + list.len * @sizeOf(Body)) return null;
+        return (at - first) / @sizeOf(Body);
+    }
+
+    /// A declaration's construction roots: frozen, or worked out from the
+    /// final table when the keys didn't freeze it.
+    pub fn typeRoots(k: *const Keys, i: usize) ![]const u32 {
+        const offset = if (k.graph.lib) |l| l.types else 0;
+        if (k.sealed) return k.types[i - offset].roots;
+        var roots: std.ArrayList(u32) = .empty;
+        try k.argument(null, .ofNamed(@intCast(i)), &roots);
+        return roots.items;
+    }
 
     /// A written method's source, once generated, completes its key.
     pub fn written(k: *Keys, i: usize, text: []const u8) void {
         k.body(i).includeWrittenSource(text);
-        if (k.shadow) |s| s.body(i).includeWrittenSource(text);
+        if (k.shadow) |s| s.written(i, text);
     }
 
     pub fn init(g: *Graph, base: store.Key) !Keys {
@@ -1094,7 +1195,7 @@ pub const Keys = struct {
     pub fn freeze(k: *Keys, readable: bool) !void {
         if (k.shadow) |s| try s.freeze(readable);
         const g = k.graph;
-        if (readable and g.positional) return;
+        if (readable and (g.positional or k.later != null)) return;
         const start = g.table.nominal.start;
         const frozen = try g.arena.alloc(Body, g.table.types().len - start);
         for (frozen, start..) |*out, i| {
@@ -1133,67 +1234,74 @@ pub const Keys = struct {
 
     pub fn instance(k: *Keys, generic: u32, args: []const Type) !void {
         if (k.shadow) |s| try s.instance(generic, args);
+        if (k.later != null) try k.ensureRoots(k.body(generic));
         const template = k.body(generic).*;
-        var b = store.KeyBuilder.init(template.key, "instance", "1");
+        // Containment's keys need an instance's roots, not its key.
+        var b = if (k.later == null) store.KeyBuilder.init(template.key, "instance", "1") else null;
         var roots: std.ArrayList(u32) = .empty;
         try roots.appendSlice(k.graph.arena, template.roots);
-        for (args) |arg| try k.argument(&b, arg, &roots);
-        try k.bodies.append(k.graph.arena, .{ .key = b.finish(), .roots = roots.items, .publishable = template.publishable, .instance_of = generic, .arguments = roots.items[template.roots.len..] });
+        for (args) |arg| try k.argument(if (b) |*builder| builder else null, arg, &roots);
+        try k.bodies.append(k.graph.arena, .{ .key = if (b) |*builder| builder.finish() else @splat(0), .roots = roots.items, .publishable = template.publishable, .instance_of = generic, .arguments = roots.items[template.roots.len..] });
     }
 
     /// A type interned by a body may not exist in pass 1. Hash its construction,
     /// including the fingerprints (not just identities) of every nominal leaf.
-    pub fn argument(k: *const Keys, b: *store.KeyBuilder, t: Type, roots: *std.ArrayList(u32)) Allocator.Error!void {
+    pub fn argument(k: *const Keys, b: ?*store.KeyBuilder, t: Type, roots: *std.ArrayList(u32)) Allocator.Error!void {
         if (t.isOptional()) {
-            b.add("?");
+            put(b, "?");
             return k.argument(b, t.item(), roots);
         }
         if (t.isUnion()) {
-            b.add("!");
+            put(b, "!");
             try k.argument(b, t.unionValue(), roots);
             return k.argument(b, t.unionError(), roots);
         }
         const i = t.namedIndex() orelse {
-            b.add(std.mem.asBytes(&@backingInt(t)));
+            put(b, std.mem.asBytes(&@backingInt(t)));
             return;
         };
         const g = k.graph;
         const offset = if (g.lib) |l| l.types else 0;
         if (i < offset) {
-            b.add(&Library.fingerprint(i));
+            put(b, &Library.fingerprint(i));
             return;
         }
         if (k.sealed) {
-            b.add(&k.types[i - offset].key);
+            put(b, &k.types[i - offset].key);
             return roots.appendSlice(g.arena, k.types[i - offset].roots);
         }
         const info = g.table.typeAt(i).*;
         // An `export fn` record is interned on demand from the Kova function
         // type. Its first use may or may not have been in a declaration.
         if (info.c_record) |record| if (record.export_fn) |callback| {
-            b.add("export fn");
+            put(b, "export fn");
             return k.argument(b, callback.func, roots);
         };
         const d = info.decl(i);
         if (info.identity_header) |ih| {
-            b.add("C");
-            b.add(ih.package);
-            b.add(ih.name);
-            b.add(&try headerHash(g, ih.table));
+            put(b, "C");
+            put(b, ih.package);
+            put(b, ih.name);
+            if (b != null) put(b, &try headerHash(g, ih.table));
             if (d < g.n_types) try roots.append(g.arena, d);
         } else if (d < g.n_types and info.array == null and info.func == null and !info.pointer) {
-            b.add(&g.digest(d));
+            put(b, &g.digest(d));
             try roots.append(g.arena, d);
         } else if (info.array) |n| {
-            b.add("array");
-            b.add(std.mem.asBytes(&n));
+            put(b, "array");
+            put(b, std.mem.asBytes(&n));
         } else if (info.func) |f| {
-            b.add("function");
-            b.add(std.mem.sliceAsBytes(f.modes));
-            b.add(&.{@intFromBool(f.ret)});
-        } else if (info.pointer) b.add("pointer") else b.add(info.name);
-        b.add(std.mem.asBytes(&info.args.len));
+            put(b, "function");
+            put(b, std.mem.sliceAsBytes(f.modes));
+            put(b, &.{@intFromBool(f.ret)});
+        } else if (info.pointer) put(b, "pointer") else put(b, info.name);
+        put(b, std.mem.asBytes(&info.args.len));
         for (info.args) |arg| try k.argument(b, arg, roots);
+    }
+
+    /// Without a builder (`lazy`'s keys), only the roots.
+    fn put(b: ?*store.KeyBuilder, bytes: []const u8) void {
+        if (b) |builder| builder.add(bytes);
     }
 };
 
@@ -1279,6 +1387,86 @@ test "a body key includes both colliding spellings, not a third unused one" {
     try std.testing.expectEqual(keys[0], keys[3]);
 }
 
+/// The modules a file's names can resolve in: the root and `ptr`, its own,
+/// those it imports. Returns its own module's index.
+pub fn visibleFrom(visible: *std.DynamicBitSetUnmanaged, files: []const FileScope, file: *const FileScope, src: *const diag.Source) u32 {
+    visible.unsetAll();
+    visible.set(tables.Modules.root);
+    visible.set(tables.Modules.ptr);
+    const own_module = moduleIndex(files, src);
+    visible.set(own_module);
+    for (file.imports, 0..) |imp, m| if (imp != null) {
+        visible.set(m);
+    };
+    // Missing-import recovery still checks and specializes the call.
+    // Include the module the written qualifier can name without a binder,
+    // even when a different import shadows it but lacks the member.
+    for (file.qualified) |q| if (file.modules.find(q.module)) |m| {
+        visible.set(m);
+    };
+    return own_module;
+}
+
+/// The vertices a name can resolve to in a file: visible top-level
+/// declarations of the package and the library, and every attached function.
+fn candidatesOf(arena: Allocator, out: *std.ArrayList(u32), g: *const Graph, index: *const Index, word: []const u8, visible: *const std.DynamicBitSetUnmanaged, own_module: u32, in_std: bool) !void {
+    for ([_]?*const Index{ index, if (g.lib) |l| &l.candidates else null }, 0..) |maybe, side| {
+        const candidates = maybe orelse continue;
+        if (candidates.top.get(word)) |list| for (list.items) |e| {
+            if (!visible.isSet(e.module)) continue;
+            if (e.module != own_module and !e.public and !(e.module == tables.Modules.root and in_std)) continue;
+            if (e.test_file and e.module != own_module) continue;
+            try out.append(arena, if (side == 0) e.vertex else g.vertex(e.vertex));
+        };
+        if (candidates.attached.get(word)) |list| for (list.items) |v| {
+            try out.append(arena, if (side == 0) v else g.vertex(v));
+        };
+    }
+}
+
+/// Containment's half of the fine keys, for a build whose lookups use other
+/// keys: the declaration graph and each body's read roots, worked out only
+/// for the bodies containment samples (`Keys.ensureRoots`). Body keys are
+/// not derived; a recipe's or an instance's key only names it in a sample.
+pub fn lazy(arena: Allocator, g: *Graph, table: *const Table, units: []const Unit, files: []const FileScope, base: store.Key, summaries_only: bool) !Keys {
+    var keys = try Keys.init(g, base);
+    keys.index = try buildIndex(arena, table, files);
+    keys.index_files = files.len;
+    const later = try arena.create(Keys.Later);
+    later.* = .{ .units = units, .files = files };
+    keys.later = later;
+    const pending: Body = .{ .key = @splat(0), .roots = &.{}, .pending = true };
+    for (table.written.start..table.written.end) |i| keys.body(i).* = pending;
+    @memset(keys.tests, pending);
+    for (table.written.end..g.n_sigs) |i| {
+        if (summaries_only) {
+            keys.body(i).* = .unused;
+            continue;
+        }
+        keys.body(i).* = .{ .key = @splat(0), .roots = try arena.dupe(u32, &.{g.sigVertex(@intCast(i))}) };
+    }
+    return keys;
+}
+
+/// The spans of the whole words in `text[start..end]`: runs of letters,
+/// digits and `_` that don't start with a digit, as the lexer reads names.
+fn words(arena: Allocator, out: *std.ArrayList([2]u32), text: []const u8, start: u32, end: u32) ![]const [2]u32 {
+    out.clearRetainingCapacity();
+    var i: usize = start;
+    const last = @min(text.len, @as(usize, end) + 1);
+    while (i < last) {
+        const c = text[i];
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) {
+            i += 1;
+            continue;
+        }
+        const from = i;
+        while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
+        if (!std.ascii.isDigit(c)) try out.append(arena, .{ @intCast(from), @intCast(i) });
+    }
+    return out.items;
+}
+
 /// Digests of each written function's and test's origin, location and text,
 /// in declaration order (`world.Scan`), to key by instead of the bytes.
 pub const Locals = struct { written: []const Fp, tests: []const Fp };
@@ -1328,6 +1516,10 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
         };
         break :closed true;
     };
+    // Without the parser's identifier list, every whole word of the body:
+    // a superset (comments and strings too), so the key only covers more.
+    const tape = @import("../parser.zig").collect_identifiers;
+    var scanned: std.ArrayList([2]u32) = .empty;
     var next_fn: u32 = 0;
     var next_test: u32 = 0;
     for (units, files) |unit, *file| {
@@ -1363,20 +1555,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             prefix.add(header.prefix);
             prefix.add(&try headerHash(g, ct));
         };
-        visible.unsetAll();
-        visible.set(tables.Modules.root);
-        visible.set(tables.Modules.ptr);
-        const own_module = moduleIndex(files, src);
-        visible.set(own_module);
-        for (file.imports, 0..) |imp, m| if (imp != null) {
-            visible.set(m);
-        };
-        // Missing-import recovery still checks and specializes the call.
-        // Include the module the written qualifier can name without a binder,
-        // even when a different import shadows it but lacks the member.
-        for (file.qualified) |q| if (file.modules.find(q.module)) |m| {
-            visible.set(m);
-        };
+        const own_module = visibleFrom(&visible, files, file, src);
         // A typed-local insertion can need a name absent from the body. Any
         // import can occupy that name and prevent the insertion. Hash the
         // resolved bindings once per file, independent of module order.
@@ -1455,7 +1634,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
             // The raw bytes already give the names and their order. Append one
             // fixed-size digest per distinct name, including an absent name.
             inputs.clearRetainingCapacity();
-            const spans = unit.file.identifiers;
+            const spans = if (tape) unit.file.identifiers else try words(arena, &scanned, src.text, start, end);
             var lo: usize = 0;
             var hi = spans.len;
             while (lo < hi) {
@@ -1469,18 +1648,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
                 if (!memo.found_existing) {
                     fps.clearRetainingCapacity();
                     const first = vertices.items.len;
-                    for ([_]?*const Index{ &index, if (g.lib) |l| &l.candidates else null }, 0..) |maybe, side| {
-                        const candidates = maybe orelse continue;
-                        if (candidates.top.get(word)) |list| for (list.items) |e| {
-                            if (!visible.isSet(e.module)) continue;
-                            if (e.module != own_module and !e.public and !(e.module == tables.Modules.root and src.in_std)) continue;
-                            if (e.test_file and e.module != own_module) continue;
-                            try vertices.append(arena, if (side == 0) e.vertex else g.vertex(e.vertex));
-                        };
-                        if (candidates.attached.get(word)) |list| for (list.items) |v| {
-                            try vertices.append(arena, if (side == 0) v else g.vertex(v));
-                        };
-                    }
+                    try candidatesOf(arena, &vertices, g, &index, word, &visible, own_module, src.in_std);
                     for (vertices.items[first..]) |v| try fps.append(arena, g.digest(v));
                     const digest: Fp = switch (fps.items.len) {
                         0 => @splat(0),

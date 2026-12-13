@@ -43,6 +43,31 @@ pub const Manifest = struct {
         return @fromBackingInt(m.prefixLen() + before(m.counts, kind) + (index - first));
     }
 
+    /// The local row of table vertex `v` in this world's layout (all types,
+    /// then all signatures, then all constants); null for a prefix vertex.
+    pub fn rowOf(m: Manifest, v: u32) ?u32 {
+        var start: u32 = 0;
+        var rows: u32 = 0;
+        for (m.prefix, m.counts) |p, n| {
+            if (v < start + p + n) return if (v < start + p) null else rows + (v - start - p);
+            start += p + n;
+            rows += n;
+        }
+        return null;
+    }
+
+    /// The table vertex of local row `r`: the inverse of `rowOf`.
+    pub fn vertexOf(m: Manifest, r: u32) u32 {
+        var start: u32 = 0;
+        var rows: u32 = 0;
+        for (m.prefix, m.counts) |p, n| {
+            if (r < rows + n) return start + p + (r - rows);
+            start += p + n;
+            rows += n;
+        }
+        unreachable;
+    }
+
     fn before(counts: [3]u32, kind: Kind) u32 {
         return switch (kind) {
             .ty => 0,

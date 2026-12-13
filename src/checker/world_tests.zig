@@ -20,6 +20,8 @@ const Input = struct {
     public: []const []const u8 = &.{},
     internals: []const []const u8 = &.{},
     options: bool = false,
+    /// The world this one follows: what the change carries from it.
+    previous: ?*const Snapshot = null,
 };
 const Snapshot = struct {
     scan: world.Scan,
@@ -27,6 +29,7 @@ const Snapshot = struct {
     keys: []const fp.Body,
     fine: []const fp.Body,
     recipe: ?Key,
+    carried: ?[]const fp.Body = null,
 };
 
 fn snapshot(a: A, prefix: checker.StdPrefix, in: Input) !Snapshot {
@@ -85,7 +88,32 @@ fn snapshot(a: A, prefix: checker.StdPrefix, in: Input) !Snapshot {
         (try @import("../result_hashes.zig").recipeKey(&resolved.keys, &.{.ofNamed(table.nominal.start)})).key
     else
         null;
-    return .{ .recipe = recipe, .scan = s, .manifest = decoded, .keys = resolved.keys.bodies.items, .fine = fine.bodies.items };
+    var carried: ?[]const fp.Body = null;
+    if (in.previous) |before| if (try before.manifest.translation(a, decoded)) |translation| {
+        var stats: world.Carry = .{};
+        carried = (try world.carried(a, table, s, before.manifest, decoded, translation, &stats)).bodies.items;
+    };
+    return .{ .recipe = recipe, .scan = s, .manifest = decoded, .keys = resolved.keys.bodies.items, .fine = fine.bodies.items, .carried = carried };
+}
+
+/// The oracle: a body a change carries must keep its fine key, and it is
+/// looked up under the key the previous world gave the same body. Returns
+/// which written bodies carried.
+fn carries(a: A, prefix: checker.StdPrefix, before: *const Snapshot, in: Input) ![]bool {
+    var next = in;
+    next.previous = before;
+    const after = try snapshot(a, prefix, next);
+    const carried = after.carried orelse return &.{};
+    const out = try a.alloc(bool, after.scan.written.len);
+    for (out, carried[0..out.len], after.fine[0..out.len]) |*kept, old, fine| {
+        kept.* = old.publishable;
+        if (!old.publishable) continue;
+        const j = for (before.keys[0..before.scan.written.len], 0..) |k, j| {
+            if (std.mem.eql(u8, &k.key, &old.key)) break j;
+        } else continue;
+        try t.expectEqual(before.fine[j].key, fine.key);
+    }
+    return out;
 }
 
 fn different(x: anytype, y: @TypeOf(x)) !void {
@@ -101,7 +129,8 @@ fn changed(a: A, old: world.Manifest, new: world.Manifest, expected: []const []c
                 if ((i < left.top) != (j < right.top)) continue;
                 if (std.mem.eql(u8, name, right.spelling(j)) and std.meta.eql(b.ordered, other.ordered)) continue :outer;
             }
-            try names.put(a, name, {});
+            // A top-level bucket is per module: `spelling\x00module`.
+            try names.put(a, name[0 .. std.mem.indexOfScalar(u8, name, 0) orelse name.len], {});
         }
     }
     try t.expectEqual(expected.len, names.count());
@@ -224,6 +253,24 @@ pub fn edits(a: A, prefix: checker.StdPrefix) !void {
     const ba = try snapshot(a, prefix, .{ .text = types ++ right ++ left });
     try changed(a, ab.manifest, ba.manifest, &.{"value"});
     try t.expectEqual(ab.fine[0].key, ba.fine[0].key);
+
+    // What a declaration change carries, against the fine keys.
+    try t.expectEqualSlices(bool, &.{ false, false }, try carries(a, prefix, &base, .{ .text = "pub fn read() u64 { return 1" ++ rest }));
+    try t.expectEqualSlices(bool, &.{ true, true, false }, try carries(a, prefix, &base, .{ .text = source ++ "pub fn other() {}\n" }));
+    try t.expectEqualSlices(bool, &.{ false, true, true }, try carries(a, prefix, &base, .{ .text = "pub fn other() {}\n" ++ source }));
+    // A declaration after the last body.
+    try t.expectEqualSlices(bool, &.{ true, true }, try carries(a, prefix, &base, .{ .text = source ++ "pub struct Tail { n: u32 }\n" }));
+    try t.expectEqualSlices(bool, &.{ false, false }, try carries(a, prefix, &absent, .{ .text = calls ++ "fn missing() u32 { return 5 }\n" }));
+    _ = try carries(a, prefix, &pair, .{ .text = receivers ++ "fn (b: B).value() u32 { return b.n }\n" });
+    _ = try carries(a, prefix, &plain, .{ .text = hooks ++ "fn (a: Number) + (b: Number) Number { return a }\n" });
+    _ = try carries(a, prefix, &ab, .{ .text = types ++ right ++ left });
+    const interpolated = "pub const WIDTH: u32 = 1\npub fn show() String { return \"${WIDTH}\" }\npub fn other() u32 { return 2 }\n";
+    const shown = try snapshot(a, prefix, .{ .text = interpolated });
+    try t.expectEqualSlices(bool, &.{ false, true }, try carries(a, prefix, &shown, .{ .text = "pub const WIDTH: u32 = 2\npub fn show() String { return \"${WIDTH}\" }\npub fn other() u32 { return 2 }\n" }));
+    // Past a few changed spellings each body's words are read instead.
+    const many = "pub fn p0() {}\npub fn p1() {}\npub fn p2() {}\npub fn p3() {}\npub fn p4() {}\npub fn p5() {}\npub fn p6() {}\npub fn p7() {}\npub fn p8() {}\n";
+    const broad = try carries(a, prefix, &shown, .{ .text = "pub const WIDTH: u32 = 2\npub fn show() String { return \"${WIDTH}\" }\npub fn other() u32 { return 2 }\n" ++ many });
+    try t.expectEqualSlices(bool, &.{ false, true }, broad[0..2]);
 
     parser.collect_identifiers = false;
     const no_tape = try snapshot(a, prefix, .{ .text = source });

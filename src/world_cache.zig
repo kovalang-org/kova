@@ -1,12 +1,11 @@
 //! Package results by world. An exact world replays summaries and fragments by
 //! local key, with no fine key, probe or containment: the same root and bytes
-//! give the same result. Without one the fine keys still probe, against the
-//! package's previous world, and the build writes a new world: every clean
-//! result under its local key, and for each body an alias from its fine key
-//! to its local key. A carried lookup maps the current fine body keys through
-//! the previous world's aliases and derives that world's key from its root.
-//! References in summaries are table positions in the publishing world;
-//! across worlds they translate through both dictionaries or miss.
+//! give the same result. Otherwise the build writes a new world, every clean
+//! result under its local key, and probes the package's previous world by the
+//! keys that world would have used for each body the declaration change left
+//! alone (`world.carried`). References in summaries are table positions in
+//! the publishing world; across worlds they translate through both
+//! dictionaries or miss.
 const std = @import("std");
 const A = std.mem.Allocator;
 const fp = @import("checker/fingerprints.zig");
@@ -60,8 +59,14 @@ pub const Cache = struct {
     failed: bool = false,
     /// The new world reads the previous world's summaries and fragments.
     inherited: ?[]const blocks.Inherited = null,
-    /// Fine body key → local body key, for the next world change.
+    /// A carried result's key here → the key it is stored under; in an audit,
+    /// also fine body key → local body key, for the next change's oracle.
     aliases: std.AutoArrayHashMapUnmanaged(Key, Key) = .empty,
+    delta: world.Carry = .{},
+    /// Audit: carried bodies whose fine keys the previous world recorded,
+    /// and bodies with an unchanged fine key that the change didn't carry.
+    checked: u32 = 0,
+    conservative: u32 = 0,
     /// Hits and records written by kind, for `KOVA_INTERNAL_CACHE_STATS`.
     hits: std.EnumArray(blocks.Kind, u32) = .initFill(0),
     puts: std.EnumArray(blocks.Kind, u32) = .initFill(0),
@@ -131,16 +136,33 @@ pub const Cache = struct {
         return at;
     }
 
-    /// The previous world's local key of a body with this fine key.
-    pub fn carried(c: *Cache, fine: Key) ?Key {
-        if (c.exact or !c.probes()) return null;
-        const local = c.index(.metadata).get(fine) orelse return null;
-        return if (local.len == @sizeOf(Key)) local[0..@sizeOf(Key)].* else null;
-    }
-
-    /// The root keys of the world a lookup reads.
-    pub fn probedRoot(c: *const Cache) Key {
-        return c.snapshot.?.root;
+    /// Audit, against an audited previous world: a body carried there must
+    /// have had the same fine key. Its fine key maps to the local key the
+    /// previous world published it under, and the carried key is that key.
+    pub fn oracle(c: *Cache, fine: *const fp.Keys, carried: *const fp.Keys) !void {
+        const metadata = c.index(.metadata);
+        var published: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        var it = metadata.valueIterator();
+        while (it.next()) |v| if (v.len == @sizeOf(Key)) try published.put(c.a, v.*[0..@sizeOf(Key)].*, {});
+        const table = fine.graph.table;
+        const n = table.written.end - table.written.start;
+        for (0..n + fine.tests.len) |k| {
+            const pick = struct {
+                fn body(keys: *const fp.Keys, at: usize, written: usize, first: usize) *const fp.Body {
+                    return if (at < written) keys.body(first + at) else &keys.tests[at - written];
+                }
+            }.body;
+            const f = pick(fine, k, n, table.written.start);
+            const was = if (metadata.get(f.key)) |v| (if (v.len == @sizeOf(Key)) v[0..@sizeOf(Key)].* else null) else null;
+            const old = pick(carried, k, n, table.written.start);
+            if (!old.publishable) {
+                c.conservative += @intFromBool(was != null);
+                continue;
+            }
+            if (!published.contains(old.key)) continue;
+            c.checked += 1;
+            if (was == null or !std.mem.eql(u8, &was.?, &old.key)) std.debug.panic("package world carried {s} {d} across a change of its fine key", .{ if (k < n) "function" else "test", k });
+        }
     }
 
     /// Whether any lookup can hit.

@@ -157,7 +157,7 @@ pub const Cache = struct {
 
     fn publishWorld(c: *Cache, w: *hashes.World, fragments: []const image.Fragment, pool: *const Pool, digests: ?[]const ?store.Key) !void {
         for (c.carried.items) |r| {
-            try w.carryFragment(try hashes.exactFragmentKey(c.state, c.plan, r.name) orelse continue, r.record);
+            try w.carryFragment(try hashes.localFragmentKey(c.state, c.plan, r.name) orelse continue, r.record);
         }
         for (c.pending.items) |i| {
             const f = fragments[i];
