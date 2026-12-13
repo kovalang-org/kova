@@ -362,9 +362,7 @@ pub const Purpose = enum {
     /// Check all bodies in the selected modules, without stopping at errors.
     complete,
     /// Report every error with all of `std` in scope. A body of `std` is checked only where
-    /// an instance is made of it (`Unchecked`): `std` names no function of the build's own,
-    /// so the check of any other is the same in every build, free of errors (`driver/std_units.zig`'s
-    /// test "std's own source …"), and no error of the build's own follows from it. Where
+    /// an instance is made of it or a `#c` mark needs its calls (`Unchecked`). Where
     /// `std`'s own source has one, as while it is changed, a check of the modules the build
     /// reaches finds it (`driver/diagnose.zig`).
     errors,
@@ -412,11 +410,9 @@ fn unusedForLack(arena: Allocator, table: *const Table, diags: *diag.List, lacks
     diags.items.shrinkRetainingCapacity(kept);
 }
 
-/// The bodies of `std`'s functions a check leaves unchecked, by index in the table: for its
-/// errors (`Purpose.errors`), those of the generic ones, each checked when the first instance
-/// of it is made (`instantiate`), so only those a type of the build's reaches are; for a fast
-/// check (`Purpose.fast`), every one, each checked only when reached, by the calls of the bodies
-/// checked (`check`) or as the instances are made, a drop's `cleanup` included.
+/// Deferred bodies, by signature index. A fast check demands `std` bodies as they are
+/// reached. Both fast and error-only checks also demand them for generic instances
+/// and to judge `#c` marks, even when the body won't be compiled.
 pub const Unchecked = struct {
     linked: ?[]const ?@import("std_pack.zig").Record = null,
     pack: ?*const @import("std_pack.zig").Installed = null,
@@ -427,9 +423,8 @@ pub const Unchecked = struct {
     diags: *diag.List,
     table: *const Table,
     bodies: []?Body,
-    /// `Purpose.errors`: the body of each non-generic function of `std` is left empty and
-    /// never checked, so it is in no `bodies`.
-    skips_std: bool,
+    /// `Purpose.errors` doesn't need `std` bodies for code generation.
+    errors_only: bool,
     /// By index in the table, whether the body of each function was checked with an error:
     /// one of its own, which a body recovers from by leaving out what it couldn't check, as a
     /// call; or one before the bodies, a parse's, an import's or a declaration's, which may
@@ -452,12 +447,9 @@ pub const Unchecked = struct {
         return i < u.bodies.len and u.bodies[i] != null;
     }
 
-    /// Whether what the body of function `i` of `functions` calls is unknown: it stands empty
-    /// for one still to check, or one of `std`'s a check for errors skips, or it was checked
-    /// with an error (`erred`). An instance (past the table's functions) records its own errors
-    /// during validation (`generics.zig`'s `instantiate`).
-    pub fn unknown(u: *const Unchecked, functions: []const C.Function, i: u32) bool {
-        return u.pending(i) or (i < u.table.sigCount() and (u.erred[i] or (u.skips_std and C.functionRow(functions, i).in_std)));
+    /// An instance (past the table's functions) records its own errors during validation.
+    pub fn unknown(u: *const Unchecked, i: u32) bool {
+        return u.pending(i) or (i < u.erred.len and u.erred[i]);
     }
 
     /// The calling convention needs the specialized boundary, not the
@@ -817,7 +809,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
     const later_on = purpose == .errors or lazy or writes or prefix != null;
     const generic_uses = try arena.alloc([]const GenericUse, table.sigCount());
     @memset(generic_uses, &.{});
-    var later: Unchecked = .{ .pack = pack, .linked = linked, .generic_uses = generic_uses, .arena = arena, .body_scratch = &body_scratch, .diags = diags, .table = table, .bodies = if (later_on) try arena.alloc(?Unchecked.Body, table.sigCount()) else &.{}, .skips_std = purpose == .errors, .erred = try arena.alloc(bool, table.sigCount()), .test_erred = try arena.alloc(bool, table.test_io.len) };
+    var later: Unchecked = .{ .pack = pack, .linked = linked, .generic_uses = generic_uses, .arena = arena, .body_scratch = &body_scratch, .diags = diags, .table = table, .bodies = if (later_on) try arena.alloc(?Unchecked.Body, table.sigCount()) else &.{}, .errors_only = purpose == .errors, .erred = try arena.alloc(bool, table.sigCount()), .test_erred = try arena.alloc(bool, table.test_io.len) };
     defer later.type_workspace.deinit();
     defer later.facts_rows.deinit();
     @memset(later.bodies, null);
@@ -901,7 +893,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
                     std.debug.assert(sig.src == unit.src);
                     next_fn += 1;
                     const unchecked = (purpose == .errors or lazy) and unit.src.in_std;
-                    if (unchecked and (lazy or sig.type_params.len > 0)) later.bodies[self.?] = .{ .source = .{ .file = file, .decl = f } };
+                    if (unchecked) later.bodies[self.?] = .{ .source = .{ .file = file, .decl = f } };
                     // With statements missing, even the flow after a nested block is unknown.
                     const checked = if (unchecked or f.body_incomplete) null else try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(self.?) }, sig, f.params, null, f.body, f.end, f.start, f.end, f.pending, headerOfFn(unit.src.text, f));
                     result = checked orelse .{ .body = .{ .locals = try paramLocals(arena, sig.*), .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} };
@@ -1098,9 +1090,8 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
         try demand.resolve(arena, table, functions.items);
         for (C.functionRows(functions.items), 0..) |f, i| if (!f.generic and !f.dispatch) try roots.append(arena, @intCast(i));
     }
-    // A complete retry judges C marks even on uncalled functions. As on
-    // the source path, their callees in selected modules must be known,
-    // not marked reached: pending bodies count as possible C calls.
+    // A complete retry checks every body in selected modules as on the
+    // source path, without making uncalled functions reachable.
     if (prefix != null and purpose == .complete) {
         for (table.allSigs()[0..table.written.prefix_end], 0..) |sig, i| {
             if (isOneOf(sig.src.module, options.std_link)) fn_calls[i] = try later.check(functions.items, @intCast(i));
@@ -1233,10 +1224,8 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
     const made = try instantiate(arena, table, &functions, tests.items, options.every, options.emit, &later, options.std_roots);
     // An error in a body the compiler wrote is the compiler's.
     try wire.provenance(arena, table, diags, start);
-    // An error in a body of `std` reached late, as while `std`'s source is changed.
-    if (purpose == .fast and hasError(diags.items.items[start..])) return null;
-    // What a layout reads (`C.layOut`), for every purpose: a type too big to make is an
-    // error of the declarations.
+    // Finish layout before stopping on a bad C mark: the driver doesn't retry
+    // a check whose only errors remove marks, so it would miss oversized types.
     const types = try layoutDecls(arena, table);
     C.layOut(types);
     try @import("checker/type_sizes.zig").report(arena, diags, table.types(), table.nominal, types);

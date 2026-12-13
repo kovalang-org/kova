@@ -537,15 +537,11 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     const hashes = @import("../result_hashes.zig");
     const dumping = if (hashes.active) |s| s.dumping else false;
     const erred = checker.hasError(diags.items.items[before.len..]);
-    // The check for errors leaves `std`'s bodies unchecked, as they have none
-    // (`checker.Purpose.errors`): where this check found an error in `std`'s own source, as
-    // while it is changed, a check of the modules of `std` the build reaches, every body
-    // checked, finds those (below).
+    // The check for errors skips `std` bodies not needed for instances or marks.
+    // A complete check below recovers any errors in `std` itself that it missed.
     const std_erred = erred and stdError(diags.items.items[before.len..]);
-    // Reach validity already used the checked reach result. Its fix needs no further
-    // names, and the error-only check deliberately leaves some reached std bodies out: where
-    // its marks are this check's only errors, they are the build's. Beside another, in a body
-    // of `std` reached late, the check for errors gives both.
+    // Removing a mark needs no further names. If these are the only errors,
+    // there's no need to retry with all of `std` in scope.
     const reach_error = reach: {
         var marks = false;
         for (diags.items.items[before.len..]) |d| {
@@ -583,42 +579,39 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
             @panic("a build has an error with the modules of `std` it reaches and none with all of them, and none in `std`'s own source: `StdUnits.reached` left one out");
     }
     if (dumping) for (try typed.edits(arena)) |e| try hashes.noteTyped(e.src, e.pieces);
-    // The errors of `std`'s own source the check for errors shows: its parser's, its
-    // declarations'.
-    const std_shown = stdError(diags.items.items[before.len..]);
-    // A development build with errors only in functions no test or `main` reaches is built:
-    // its C is a check's of the modules of `std` it reaches, as with none. The check for
-    // errors skips `std`'s bodies, so it judges no mark whose function or test reaches one, as
-    // `testing::expect` does (`checker.Unchecked.unknown`); this check judges every mark, so
-    // it runs beside a wrong one too, and for `kova check` where the build has a mark.
-    const unreached_only = erred and !reach_error and !release and for (diags.items.items) |d| {
-        if (!d.warning and d.unreached == null and !markReach(d)) break false;
+    // A mark or instance can expose some library errors without finding all
+    // of them or knowing which are unreached. Let the complete check decide
+    // whether they prevent a development build.
+    const recover_std = std_erred and !reach_error;
+    const emit_again = c and erred and !release and for (diags.items.items) |d| {
+        if (recover_std and inStd(d)) continue;
+        if (!d.warning and d.unreached == null) break false;
     } else true;
-    if ((unreached_only and (c or ownMarks(units))) or (std_erred and !std_shown)) {
+    if (emit_again or recover_std) {
         var found_again: diag.List = .{ .arena = arena };
         var again: StdUnits = .{ .inputs = options.std_inputs, .c = &std_c_read, .internals = internals };
         const own = try reparsed(arena, units, declared, false, found.selection);
         checking.purpose = .complete;
-        checking.emit = c and unreached_only;
+        checking.emit = emit_again;
         checking.export_facts = checking.emit;
         const retry = try again.checkingInput(arena, &found_again, own, &checking, split);
         const made = try checker.check(arena, retry, std_modules, &found_again, checking, library);
-        // The build's own errors stay those of the check for errors, whose fixes may name any
-        // function of `std`; it skipped `std`'s bodies, whose errors are this check's, and so
-        // are the marks it left.
+        // Keep the build's own errors from the check whose fixes may name all of `std`.
         if (stdError(found_again.items.items)) {
-            if (!std_shown) for (found_again.items.items) |d| if (inStd(d)) try diags.items.append(arena, d);
-        } else for (found_again.items.items) |d| if (!d.warning and d.unreached == null) {
-            if (unreached_only and markReach(d)) {
-                const shown = for (diags.items.items) |x| {
-                    if (markReach(x) and x.line == d.line and x.col == d.col and std.mem.eql(u8, x.file, d.file)) break true;
-                } else false;
-                if (!shown) try diags.items.append(arena, d);
-            } else if (std.debug.runtime_safety) @panic("a development build's check for its C has an error the check for its errors didn't, or not in a function nothing reaches");
+            // The all-library check can see additional declaration errors.
+            // Preserve them, but take reachability from the complete check.
+            const end = diags.items.items.len;
+            for (found_again.items.items) |d| if (inStd(d)) {
+                for (diags.items.items[before.len..end]) |*old| {
+                    if (old.line != d.line or old.col != d.col or !std.mem.eql(u8, old.file, d.file) or !std.mem.eql(u8, old.name, d.name)) continue;
+                    old.unreached = d.unreached;
+                    break;
+                } else try diags.items.append(arena, d);
+            };
+        } else if (std.debug.runtime_safety) for (found_again.items.items) |d| {
+            if (!d.warning and d.unreached == null) @panic("a development build's check for its C has an error the check for its errors didn't, or not in a function nothing reaches");
         };
-        if (c and unreached_only) module = for (diags.items.items) |d| {
-            if (markReach(d)) break null;
-        } else made;
+        if (emit_again) module = made;
     }
     if (facts_census) |counts| counts.profile.check_cpu_ns += timer() - check_start;
     // Only a system-cc build materializes std's C. Pure native builds use shipped objects.

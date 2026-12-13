@@ -475,21 +475,23 @@ test "two packages in either order share read-only library templates and synthet
             try std.testing.expectEqualStrings("type-too-big", errors.items.items[0].name);
             try std.testing.expectEqualStrings(big.name, errors.items.items[0].file);
 
-            // After an unrelated error a complete check judges marks even
-            // on functions no entry calls. The library callee is not unknown.
+            // Even without a caller, the mark has the same verdict before
+            // and after a diagnostic retry. The library callee is not unknown.
             const marks = try diag.Source.init(a, "marks.kova",
                 \\import std::ascii
                 \\#c(never_blocks)
                 \\pub fn digit(b: u8) bool { return ascii::is_digit(b) }
                 \\
             );
-            errors.items.clearRetainingCapacity();
-            var retry = try testStdUnits(a, tmp);
-            var opts: checker.CheckOptions = .{ .purpose = .complete, .require_std = true, .std_prefix = prefix };
-            const input = try retry.checkingInput(a, &errors, &.{.{ .src = &marks, .file = try parser.parse(a, &marks, &errors) }}, &opts, true);
-            _ = try checker.check(a, input, std_modules, &errors, opts, "probe");
-            try std.testing.expectEqual(1, errors.items.items.len);
-            try std.testing.expectEqualStrings("c-call-mark", errors.items.items[0].name);
+            for ([_]checker.Purpose{ .fast, .errors, .complete }) |purpose| {
+                errors.items.clearRetainingCapacity();
+                var retry = try testStdUnits(a, tmp);
+                var opts: checker.CheckOptions = .{ .purpose = purpose, .require_std = true, .std_prefix = prefix };
+                const input = try retry.checkingInput(a, &errors, &.{.{ .src = &marks, .file = try parser.parse(a, &marks, &errors) }}, &opts, true);
+                _ = try checker.check(a, input, std_modules, &errors, opts, "probe");
+                try std.testing.expectEqual(1, errors.items.items.len);
+                try std.testing.expectEqualStrings("c-call-mark", errors.items.items[0].name);
+            }
             continue;
         };
         var diags: diag.List = .{ .arena = a };
@@ -906,21 +908,17 @@ const slow_tests = struct {
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "whole-slice", "loop-order" }), names.items);
     }
 
-    // The check for errors leaves the bodies of `std` unchecked: where a build's error is in
-    // `std`'s own source, that check finds none, and its `#c` marks on those bodies are no
-    // evidence of a C call either way, so it judges none (`c_reach.Graph.validate`). What shows
-    // is the error itself, from the check of the modules the build reaches. A mark of the
-    // build's own whose body reaches only an instance of `std`'s, a copy of a body checked, is
-    // still judged.
-    test "an error in std's own source a build reaches shows as itself, with no c-call-mark of std's" {
+    // The error-only check sees decode's error through a mark, but not encode's.
+    // Both must be reported once, alongside the invalid mark on bigger.
+    test "an error in a library body demanded by a mark doesn't hide other library errors" {
         var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const io = std.testing.io;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(io, .{ .sub_path = "marks.test.kova", .data = "import std::hex\nimport std::testing\n\ntest \"encode\" {\n    testing::expect(hex::encode(\"ab\").len() == 4)\n    testing::expect(bigger(1, 2) == 2)\n}\n" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "marks.kova", .data = "import std::math\n\n#c(blocks)\npub fn bigger(a: u32, b: u32) u32 {\n    return math::max(a, b)\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "marks.test.kova", .data = "import std::hex\nimport std::testing\n\ntest \"encode\" {\n    testing::expect(hex::encode(\"ab\").len() == 4)\n    testing::expect(bigger(1, 2) == 2 && valid())\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "marks.kova", .data = "import std::hex\nimport std::math\n\n#c(blocks)\npub fn bigger(a: u32, b: u32) u32 {\n    return math::max(a, b)\n}\n\n#c(never_blocks)\npub fn valid() bool {\n    return hex::decode(\"ab\").error == null\n}\n" });
         const path = try tmp.dir.realPathFileAlloc(io, ".", arena);
         // `let decode` in `hex::encode` shadows the module's function `decode`.
         const header = "pub fn encode(bytes: []u8) String {\n";
@@ -930,6 +928,7 @@ const slow_tests = struct {
         } else unreachable;
         const at = std.mem.indexOf(u8, texts[k], header).? + header.len;
         texts[k] = try std.mem.concat(arena, u8, &.{ texts[k][0..at], "    let decode: u32 = 1\n", texts[k][at..] });
+        texts[k] = try std.mem.replaceOwned(u8, arena, texts[k], "text.len() % 2 != 0", "text.len() % 2 != missing_digit");
         const line: u32 = @intCast(std.mem.count(u8, texts[k][0..at], "\n") + 1);
         // `check`, and `test`, which wants the C.
         for ([_]bool{ false, true }) |c| {
@@ -938,18 +937,28 @@ const slow_tests = struct {
             var found: Found = .{ .standalone = "marks" };
             defer found.dep_pins.deinit(io);
             const d = (try diagnose(arena, io, &env, &out.writer, path, .off, false, &found, &.{}, c, &.{}, &texts)).?;
-            try std.testing.expectEqual(2, d.diags.len);
+            try std.testing.expectEqual(3, d.diags.len);
             try std.testing.expectEqualStrings("c-call-mark", d.diags[0].name);
             try std.testing.expectEqualStrings("marks.kova", d.diags[0].file);
             try std.testing.expectEqualStrings("shadowing", d.diags[1].name);
             try std.testing.expectEqualStrings("std/hex/hex.kova", d.diags[1].file);
             try std.testing.expectEqual([2]u32{ line, 9 }, [2]u32{ d.diags[1].line, d.diags[1].col });
+            try std.testing.expectEqualStrings("unknown-name", d.diags[2].name);
+            try std.testing.expectEqualStrings("std/hex/hex.kova", d.diags[2].file);
         }
+        // With no caller, the library errors are warnings. Only the complete
+        // check knows that neither body is reached, and it must still emit main.
+        try tmp.dir.writeFile(io, .{ .sub_path = "uncalled.kova", .data = "import std::hex\n\n#c(never_blocks)\npub fn valid() bool {\n    return hex::decode(\"ab\").error == null\n}\n\nfn main() {}\n" });
+        var env: std.process.Environ.Map = .init(arena);
+        var out: Io.Writer.Allocating = .init(arena);
+        var found: Found = .{ .standalone = "uncalled" };
+        defer found.dep_pins.deinit(io);
+        const built = (try diagnose(arena, io, &env, &out.writer, path, .off, false, &found, &.{}, true, &.{}, &texts)).?;
+        try std.testing.expectEqual(2, built.diags.len);
+        for (built.diags) |d| try std.testing.expect(d.warning);
+        try std.testing.expect(built.module != null);
     }
 
-    // The check for errors skips `std`'s bodies, so it leaves a mark whose function reaches one
-    // unjudged: with errors only in functions nothing reaches, `kova check` judges it as `kova
-    // test` does, in the check of the modules the build reaches (`tests/cases/native/dev_c_call_mark_unreached`).
     test "kova check and kova test judge the same marks beside an error nothing reaches" {
         var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena_state.deinit();

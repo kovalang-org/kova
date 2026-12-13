@@ -22,9 +22,7 @@ pub const Prefix = struct {
         for (C.functionRows(functions)[0..p.stubs.len], p.stubs, p.templates, 0..) |*f, stub, *row, i| {
             f.* = stub;
             if (f.dispatch) f.body.locals = try later.arena.dupe(C.Local, stub.body.locals);
-            if (row.*) |*t| {
-                if (!later.skips_std or f.generic) later.bodies[i] = .{ .template = t };
-            }
+            if (row.*) |*t| later.bodies[i] = .{ .template = t };
         }
     }
 };

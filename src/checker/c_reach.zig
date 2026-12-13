@@ -3,7 +3,6 @@ const std = @import("std");
 const C = @import("../checked.zig");
 const ast = @import("../ast.zig");
 const tables = @import("tables.zig");
-const Unchecked = @import("../checker.zig").Unchecked;
 
 const Allocator = std.mem.Allocator;
 pub const Node = union(enum) { function: u32, held: u32, formatted: u32, unknown };
@@ -41,25 +40,26 @@ pub const Graph = struct {
 
     const Seen = std.AutoArrayHashMapUnmanaged(Node, void);
 
-    pub fn validate(g: *Graph, table: *const tables.Table, functions: []const C.Function, tests: []const C.Test, test_edges: []const []const Node, unchecked: *const Unchecked) !void {
+    pub fn validate(g: *Graph, m: anytype, tests: []const C.Test, test_edges: []const []const Node) !void {
+        const table = m.table;
         var seen: Seen = .empty;
         for (table.allSigs(), 0..) |sig, start| {
             const mark = sig.c_call_mark orelse continue;
             // One mark on the declaration, not a different contract for each type argument.
             // Open bodies may call a constraint or drop a value whose type isn't known yet.
-            if (C.functionRow(functions, start).generic or sig.twin) continue;
+            if (C.functionRow(m.functions.items, start).generic or sig.twin) continue;
             // A body unchecked, or checked with an error, is no evidence that it reaches no C.
-            if (unchecked.unknown(functions, @intCast(start))) continue;
+            if (m.unchecked.unknown(@intCast(start))) continue;
             seen.clearRetainingCapacity();
             try seen.put(g.arena, .{ .function = @intCast(start) }, {});
-            if (!try g.reachesC(table, functions, unchecked, &seen)) try report(table, sig, mark);
+            if (!try g.reachesC(m, &seen)) try report(table, sig, mark);
         }
         for (tests, test_edges) |t, edges| {
             const mark = t.c_call_mark orelse continue;
             if (hasCall(t.body)) continue;
             seen.clearRetainingCapacity();
             for (edges) |edge| try seen.put(g.arena, edge, {});
-            if (!try g.reachesC(table, functions, unchecked, &seen)) {
+            if (!try g.reachesC(m, &seen)) {
                 const site = t.c_mark_site.?;
                 const diags = table.list.diags;
                 try removeMark(diags, site.src, site.at, try diags.print("test \"{s}\" has `#c({t})`, but reaches no C call", .{ t.name, mark }), try fixFor(diags, mark));
@@ -67,15 +67,21 @@ pub const Graph = struct {
         }
     }
 
-    fn reachesC(g: *Graph, table: *const tables.Table, functions: []const C.Function, unchecked: *const Unchecked, seen: *Seen) !bool {
+    fn reachesC(g: *Graph, m: anytype, seen: *Seen) !bool {
+        const table = m.table;
         var n: usize = 0;
         while (n < seen.count()) : (n += 1) {
             switch (seen.keys()[n]) {
                 .unknown => return true,
                 .function => |i| {
-                    const f = C.functionRow(functions, i).*;
+                    // A deferred std body isn't an unknown call. Visit it only if
+                    // the mark needs it, before reading rows that may move as
+                    // specialization adds instances.
+                    if (m.unchecked.pending(i) and C.functionRow(m.functions.items, i).in_std)
+                        try m.visitBody(i, false);
+                    const f = C.functionRow(m.functions.items, i).*;
                     if (hasCall(f.body)) return true;
-                    if (f.dispatch or unchecked.unknown(functions, i)) return true;
+                    if (f.dispatch or m.unchecked.unknown(i)) return true;
                     if (f.generic) {
                         const sig = table.sigAt(i);
                         if (sig.kind != .declared) return true;

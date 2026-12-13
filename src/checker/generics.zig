@@ -432,28 +432,33 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
             try m.later.append(m.arena, i);
         }
 
-        /// Visits the body of declared function `i`, unless it was visited already. A body of
-        /// `std`'s still unchecked is checked first where the function is reached, and else
-        /// left: it calls nothing of the build's, and `std` has no errors (`Unchecked`).
         fn visitDeclared(m: *@This(), i: u32) !void {
-            const f = C.functionRow(m.functions.items, i).*;
+            const f = C.functionRow(m.functions.items, i);
             if (f.generic or m.visited[i]) return;
+            if (m.unchecked.pending(i) and (!f.reached or (f.in_std and m.unchecked.errors_only))) return;
+            try m.visitBody(i, f.reached);
+        }
+
+        /// A mark can demand a deferred callee even when no entry reaches it.
+        /// Collect the same edges without making the callee or its instances live.
+        pub fn visitBody(m: *@This(), i: u32, reached: bool) !void {
             if (m.unchecked.pending(i)) {
-                if (!f.reached) return;
                 const blame = m.table.list.blame;
                 m.table.list.blame = null;
                 _ = try m.unchecked.check(m.functions.items, i);
                 m.table.list.blame = blame;
                 if (m.sources) |sources| sources[i] = C.functionRow(m.functions.items, i).body;
             }
-            if (C.functionRow(m.functions.items, i).pack_flags != null) {
+            const f = C.functionRow(m.functions.items, i);
+            if (f.generic) return; // The mark walk reads implicit operations as templates.
+            if (f.pack_flags != null) {
                 m.visited[i] = true;
                 return;
             }
             const observation = try @import("../result_hashes.zig").watch(.{ .function = i }, "specialize");
             defer if (observation) |watcher| watcher.end();
             m.visited[i] = true;
-            m.reached = f.reached;
+            m.reached = reached;
             m.recording = !f.dispatch;
             m.caller = ownName(m.table.sigAt(i).*);
             m.caller_index = i;
@@ -1208,11 +1213,17 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
         for (m.unreached_used.keys()) |i| try m.use(Type.ofNamed(i));
         try m.addFormats(m.unreached_formats.items);
     }
+    if (!m.checking) live = .{ .tables = m.tables.items.len, .fns = fns.items.len, .used = m.used };
     // A body checked with an error may leave out what it calls: a mark is judged where every
     // body its function reaches was checked clean (`Unchecked.unknown`), whatever is wrong elsewhere.
-    if (validate_marks)
-        try m.marks.validate(table, functions.items, tests, test_edges, unchecked);
-    if (!m.checking) live = .{ .tables = m.tables.items.len, .fns = fns.items.len, .used = m.used };
+    if (validate_marks) {
+        // Only the mark graph needs any further visits, not emission or the
+        // release pass over the implicit operations of unreached types.
+        m.emit = false;
+        m.every = false;
+        m.checking = false;
+        try m.marks.validate(&m, tests, test_edges);
+    }
     return .{ .tables = m.tables.items[0..live.tables], .fns = fns.items[0..live.fns], .used = live.used, .thunks = m.thunks.items, .hashes = m.hashes };
 }
 
