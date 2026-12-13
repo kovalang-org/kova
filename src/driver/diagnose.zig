@@ -511,6 +511,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     const check_start = if (facts_census != null) timer() else 0;
     var checking: checker.CheckOptions = .{
         .purpose = .fast,
+        .require_std = true,
         .target = found.target,
         .main_roots = if (found.testing) (if (found.programs.focused()) .none else .root) else if (found.programs.focused()) .commands else .all,
         .every = release,
@@ -1098,7 +1099,7 @@ pub fn diagnoseStd(arena: Allocator, io: Io, env: *const std.process.Environ.Map
             if (replaced.len == 0) u.typed = &typed;
         }
     }
-    _ = try checker.check(arena, units, std_modules, &diags, .{ .purpose = .complete, .every = release, .target = build_target }, "");
+    _ = try checker.check(arena, units, std_modules, &diags, .{ .purpose = .complete, .require_std = true, .every = release, .target = build_target }, "");
     const typing = typed.entries.items.len > 0 and !checker.hasError(diags.items.items);
     if (typing and (formatting != .write or release)) try typed.diagnostics(&diags);
     diag.sort(diags.items.items);

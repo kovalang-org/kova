@@ -1052,14 +1052,73 @@ fn undeclaredParam(diags: *diag.List, src: *const diag.Source, g: Resolver.Plain
     try diags.addEdit(src, name.start, "unknown-type", try diags.print("there is no type `{s}`, and a generic function declares each type parameter it names, in `<>` after its name", .{name.text}), try diags.print("write `{s}`", .{written}), pieces);
 }
 
+fn storageField(types: *Types, i: u32, name: []const u8) ?Type {
+    const d = types.typeAt(i);
+    return d.fields[d.field(name) orelse return null].type;
+}
+
+fn missingMember(types: *Types, i: u32, name: []const u8) !bool {
+    const decl = types.typeAt(types.typeAt(i).decl(i));
+    try @import("../checker.zig").missingBuiltin(types.diags, decl.src, decl.name_start, try types.diags.print("{s}.{s}", .{ decl.name, name }));
+    return false;
+}
+
+/// Indexing, slicing and the cleanup of live map entries read fields directly,
+/// even if no written function mentions them. Follow the actual storage types.
+fn stdStorage(types: *Types) !bool {
+    // The native list descriptor has exactly two fields for a slice, four for a list.
+    for ([_]struct { name: []const u8, fields: []const []const u8 }{
+        .{ .name = slice_decl, .fields = &.{ "items", "count" } },
+        .{ .name = "List", .fields = &.{ "items", "count", "capacity", "gap" } },
+    }) |layout| {
+        const i = types.std_decls.get(layout.name) orelse continue;
+        const d = types.typeAt(i);
+        for (layout.fields) |name| {
+            if (d.field(name) == null) return missingMember(types, i, name);
+        }
+        if (types.listOf(.ofNamed(i)) == null) return missingMember(types, i, "items: Ptr<T>");
+        if (d.fields.len != layout.fields.len) {
+            try report(types.diags, d.src, d.name_start, "missing-builtin", try types.diags.print("`std` declares {d} fields on `{s}`, but this compiler requires exactly {d}", .{ d.fields.len, d.name, layout.fields.len }), try types.diags.print("keep only `{s}`, or use the standard library that comes with this compiler", .{try std.mem.join(types.arena, "`, `", layout.fields)}));
+            return false;
+        }
+    }
+    for ([_][]const u8{ "Map", "Set" }) |name| {
+        const i = types.std_decls.get(name) orelse continue;
+        const list = storageField(types, i, "list") orelse return missingMember(types, i, "list");
+        if (types.listOf(list) == null) return missingMember(types, i, "list: List<…>");
+        const table = storageField(types, i, "table") orelse return missingMember(types, i, "table");
+        const t = table.namedIndex() orelse return missingMember(types, i, "table: Table<…>");
+        const dead = storageField(types, t, "dead") orelse return missingMember(types, t, "dead");
+        if (types.listOf(dead) == null) return missingMember(types, t, "dead: List<u64>");
+        if (storageField(types, t, "holes") == null) return missingMember(types, t, "holes");
+    }
+    const i = types.std_decls.get("std::HandleMap") orelse return true;
+    const slots = storageField(types, i, "slots") orelse return missingMember(types, i, "slots");
+    if (storageField(types, i, "used") == null) return missingMember(types, i, "used");
+    const list = types.listOf(slots) orelse return missingMember(types, i, "slots: List<HandleEntry<T>>");
+    const item = list.item.namedIndex() orelse return missingMember(types, i, "slots: List<HandleEntry<T>>");
+    const handle = storageField(types, item, "handle") orelse return missingMember(types, item, "handle");
+    if (storageField(types, item, "value") == null) return missingMember(types, item, "value");
+    if (types.handleGeneration(handle) == null) {
+        const h = types.std_decls.get("std::Handle") orelse {
+            const d = types.typeAt(i);
+            try @import("../checker.zig").missingBuiltin(types.diags, d.src, d.name_start, "std::Handle");
+            return false;
+        };
+        if (storageField(types, h, "generation") == null) return missingMember(types, h, "generation");
+        return missingMember(types, item, "handle: Handle<T>");
+    }
+    return true;
+}
+
 /// Pass 1: the rules about declarations' headers, the structs and enums, and the table of
-/// signatures.
-pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, diags: *diag.List, target: @import("../target.zig").Target) !Collected {
+/// signatures. Null if std lacks a declaration the compiler needs.
+pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, diags: *diag.List, options: @import("../checker.zig").CheckOptions) !?Collected {
     // The names of the structs and enums first, so any declaration can name any of them.
     const types = try arena.create(Types);
     // Only the checker reads this growable table. Back it separately so growing it
     // can move or free the old buffer; the pointers stored in it still use `arena`.
-    types.* = .{ .arena = arena, .diags = diags, .target = target, .list_allocator = @import("../arena_backing.zig").allocator, .files = files };
+    types.* = .{ .arena = arena, .diags = diags, .target = options.target, .list_allocator = @import("../arena_backing.zig").allocator, .files = files };
     errdefer types.list.deinit(types.listAllocator());
     // The fields each declares: a struct's own, or each variant's of an enum; and its type
     // parameters.
@@ -1144,6 +1203,25 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             try decl_params.append(arena, params);
             try asts.append(arena, if (decl == .@"struct" or decl == .@"enum") decl_at else null);
         }
+    }
+    // Even resolving signatures constructs slices. Establish the required std names
+    // before making types, including during error recovery on a replacement library.
+    if (options.require_std) {
+        const required = [_]struct { name: []const u8, file: []const u8 }{
+            .{ .name = slice_decl, .file = "std/slice.kova" },
+            .{ .name = "List", .file = "std/list.kova" },
+            .{ .name = "std::Duration", .file = "std/duration.kova" },
+            .{ .name = "std::Capability", .file = "std/io.kova" },
+            .{ .name = "std::IoError", .file = "std/io.kova" },
+        };
+        for (required) |r| if (!types.std_decls.contains(r.name)) {
+            const src = for (units) |u| {
+                if (u.src.in_std and std.mem.eql(u8, u.src.name, r.file)) break u.src;
+            } else types.std_origin orelse units[0].src;
+            try @import("../checker.zig").missingBuiltin(diags, src, 0, r.name);
+            types.list.deinit(types.listAllocator());
+            return null;
+        };
     }
     const decl_count: u32 = @intCast(types.typeSlice().len);
     const used = try arena.alloc(bool, decl_count);
@@ -1258,6 +1336,10 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     }
     resolver.scope = &.{};
     try types.fillPending();
+    if (options.require_std and !try stdStorage(types)) {
+        types.list.deinit(types.listAllocator());
+        return null;
+    }
     for (resolver.result_fields.items) |r| try r.diagnose(types, diags);
     try checkCycles(arena, diags, types.typeSlice());
     try types.checkOwnPlain();

@@ -190,6 +190,83 @@ pub fn report(diags: *diag.List, src: *const diag.Source, offset: u32, name: []c
     try diags.add(src, offset, name, message, fix);
 }
 
+pub fn missingBuiltin(diags: *diag.List, src: *const diag.Source, at: u32, name: []const u8) !void {
+    try report(diags, src, at, "missing-builtin", try diags.print("`std` is missing `{s}`, which this compiler requires", .{name}), "restore the declaration in `std` or use the standard library that comes with this compiler");
+}
+
+test "a replacement std missing a required field names the declaration" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base =
+        \\pub struct Slice<T> { items: Ptr<T>, count: usize }
+        \\pub struct List<T> { items: Ptr<T>, count: usize, capacity: usize, gap: usize }
+        \\pub struct Duration { stub: usize }
+        \\pub struct Capability { stub: usize }
+        \\pub struct IoError { stub: usize }
+        \\
+    ;
+    for ([_]struct { text: []const u8, name: []const u8 }{
+        .{ .text = try std.mem.replaceOwned(u8, a, base, "gap: usize", "gap: usize, extra: usize"), .name = "List" },
+        .{ .text = try std.mem.replaceOwned(u8, a, base, "count:", "length:"), .name = "std::Slice.count" },
+        .{ .text = try std.mem.replaceOwned(u8, a, base, "Ptr<T>", "usize"), .name = "std::Slice.items: Ptr<T>" },
+        .{ .text = base ++ "pub struct Map<K, V> { entries: List<V> }\n", .name = "Map.list" },
+        .{ .text = base ++
+            \\pub struct HandleMap<T> { slots: List<HandleEntry<T>>, used: usize }
+            \\pub struct HandleEntry<T> { handle: Handle<T>, value: T }
+            \\pub struct Handle<T> { index: u32 }
+        , .name = "std::Handle.generation" },
+    }) |case| {
+        var lib = try diag.Source.init(a, "std/slice.kova", case.text);
+        lib.in_std = true;
+        lib.root = false;
+        lib.module = "std";
+        var diags: diag.List = .{ .arena = a };
+        const units = [_]Unit{.{ .src = &lib, .file = try parser.parseStd(a, &lib, &diags) }};
+        _ = try check(a, &units, &.{"std"}, &diags, .{ .purpose = .complete, .require_std = true }, "");
+        try std.testing.expectEqual(1, diags.items.items.len);
+        const d = diags.items.items[0];
+        try std.testing.expectEqualStrings("missing-builtin", d.name);
+        try std.testing.expect(std.mem.indexOf(u8, d.message, try diags.print("`{s}`", .{case.name})) != null);
+        try std.testing.expect(std.mem.endsWith(u8, d.fix.?, "or use the standard library that comes with this compiler"));
+    }
+}
+
+test "a replacement std missing a required type or method names the declaration" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try diag.Source.init(a, "calls.kova",
+        \\import std
+        \\pub fn read(bytes: []u8) i16 { return i16.from_big_endian(bytes) }
+        \\pub fn parse(text: String) ?u32 { return u32.parse(text) }
+        \\pub fn narrow(x: f64) ?f32 { return f32.checked(x) }
+        \\pub fn duplicate(bytes: []u8) usize { return bytes.clone().len() }
+        \\pub fn work(io: std::Io) { let cpu = io.cpu() }
+    );
+    var lib = try diag.Source.init(a, "std/slice.kova",
+        \\pub struct Io { stub: Ptr<u8> }
+        \\pub struct Slice<T> { items: Ptr<T>, count: usize }
+    );
+    lib.in_std = true;
+    lib.root = false;
+    lib.module = "std";
+    for ([_]bool{ true, false }) |require_std| {
+        var diags: diag.List = .{ .arena = a };
+        const units = [_]Unit{
+            .{ .src = &src, .file = try parser.parse(a, &src, &diags) },
+            .{ .src = &lib, .file = try parser.parseStd(a, &lib, &diags) },
+        };
+        _ = try check(a, &units, &.{"std"}, &diags, .{ .purpose = .errors, .require_std = require_std }, "");
+        const required: []const []const u8 = if (require_std) &.{"`List`"} else &.{ "`u16.from_big_endian`", "`u32.parse`", "`f32.checked`", "`[]u8.clone`", "`std::Io.cpu`" };
+        try std.testing.expectEqual(required.len, diags.items.items.len);
+        for (diags.items.items, required) |d, name| {
+            try std.testing.expectEqualStrings("missing-builtin", d.name);
+            try std.testing.expect(std.mem.indexOf(u8, d.message, name) != null);
+        }
+    }
+}
+
 /// Whether code `text` is an operation outside any brackets or string, as `a +% b`.
 fn hasOperator(text: []const u8) bool {
     var scan: OperatorScan = .{};
@@ -444,6 +521,8 @@ pub const CheckOptions = struct {
     export_facts: bool = false,
     facts_census: ?*@import("facts_census.zig").Census = null,
     purpose: Purpose,
+    /// Require the types the compiler builds on. Isolated checks can supply a partial std.
+    require_std: bool = false,
     /// The entry points being checked: a command treats src/ as a library, and
     /// a test does not reach a command's main just because it is in scope.
     main_roots: enum { all, root, commands, none } = .all,
@@ -509,7 +588,7 @@ pub fn writtenMethods(
 
     const units = try twins.expand(arena, input, diags);
     // The methods `kova doc` shows, the same on every target.
-    var collected = try collect(arena, units, files, diags, @import("host/target.zig").target);
+    var collected = try collect(arena, units, files, diags, .{ .purpose = .complete, .require_std = true }) orelse return &.{};
     const table = &collected.table;
     defer table.list.list.deinit(table.list.listAllocator());
     try table.indexAttached(arena);
@@ -614,7 +693,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
 
     // Pass 1: the structs, the enums and the signatures.
     const units = try twins.expand(arena, input, diags);
-    var collected = try collect(arena, units, files, diags, options.target);
+    var collected = try collect(arena, units, files, diags, options) orelse return null;
     const table = &collected.table;
     defer table.list.list.deinit(table.list.listAllocator());
     try declarations.checkCastTargets(table, input, files, diags, start);
@@ -2070,6 +2149,13 @@ pub const Checker = struct {
 
     pub fn report(c: *Checker, offset: u32, name: []const u8, message: []const u8, fix: ?[]const u8) !void {
         try c.diags.add(c.src, offset, name, message, fix);
+    }
+
+    /// The compiler recognizes the call, but a replacement std may lack its implementation.
+    pub fn requiredMethod(c: *Checker, t: Type, name: ast.Name) !?u32 {
+        const found = if (t.namedIndex()) |s| c.table.findAttached(s, name.text) else c.table.findBuiltin(t, name.text);
+        if (found == null) try missingBuiltin(c.diags, c.src, name.start, try c.print("{s}.{s}", .{ try c.tn(t), name.text }));
+        return found;
     }
 
     pub fn warn(c: *Checker, offset: u32, name: []const u8, message: []const u8, fix: ?[]const u8) !void {

@@ -1497,8 +1497,7 @@ pub fn narrowCall(c: *Checker, e: *const ast.Expr, receiver: *C.Expr, kind: Narr
         try c.report(e.start, "cpu-initializer", "`.cpu()` must be the whole initializer of a `let`, and comes last in an `io` narrowing chain", try c.print("bind it first with `let {s} = {s}`, then pass `{s}`; to narrow by a stop first, write `let {s} = {s}.until(stop).cpu()`", .{ local, example, local, local, x }));
         return null;
     }
-    const owner = c.table.stdType(if (kind == .cpu) "std::Io" else "std::Cpu").?;
-    const i = c.table.findAttached(owner, name).?;
+    const i = try c.requiredMethod(receiver.type, call.name) orelse return null;
     const sig = c.table.sigAt(i).*;
     try c.calls.append(c.arena, i);
     const checked = try c.checkArgsOf(&sig, .{ .func = i }, e, receiver, null, call.args, &.{}) orelse return null;

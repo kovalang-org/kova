@@ -816,8 +816,7 @@ pub fn copyCall(c: *Checker, e: *const ast.Expr) !*C.Expr {
     }
     // A slice's clone is a `List` of a clone of each item, which `std` writes.
     if (c.table.list.isSlice(v.type)) {
-        const s = v.type.namedIndex().?;
-        const i = c.table.findAttached(s, "clone").?;
+        const i = try c.requiredMethod(v.type, call.name) orelse return c.err_expr;
         return c.callValue(e, try c.checkArgs(i, e, call.name.start, v, null, call.args, try c.boundBy(i, v.type, true)));
     }
     if (call.args.len > 0) {

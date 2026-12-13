@@ -525,6 +525,13 @@ fn soleArg(c: *Checker, e: *const ast.Expr, callee: []const u8, what: []const u8
     return arg;
 }
 
+/// Call std with the argument already checked. For byte order `t` is the unsigned word.
+fn numberBuiltinCall(c: *Checker, e: *const ast.Expr, t: Type, arg: *C.Expr) !?C.Call {
+    const i = try c.requiredMethod(t, e.kind.method_call.name) orelse return null;
+    try c.calls.append(c.arena, i);
+    return .{ .func = i, .args = try c.arena.dupe(*C.Expr, &.{arg}), .loc = try c.loc(e.start).save(c.arena) };
+}
+
 /// Checks `T.parse(text)`, `e`, on the number type or `bool`, `t`: for every number type
 /// `fn T.parse(text: String) ?T`, the value of the text, null when it is no number of the
 /// grammar or doesn't fit; compiler-known for `f64` (see `C.Expr.parse`), `std`'s for `f32`
@@ -580,9 +587,7 @@ fn parseCall(c: *Checker, e: *const ast.Expr, t: Type) !?Method {
     if (t == .f64) return .{ .value = try c.new(t.optional(), .{ .parse = .{ .text = v, .loc = c.loc(e.start) } }) };
     // An integer type's is `std`'s, `fn u32.parse(text: String) ?u32` (`std/string.kova`),
     // and so is `f32`'s (`std/f32.kova`), called with the text checked here.
-    const i = c.table.findBuiltin(t, name).?;
-    try c.calls.append(c.arena, i);
-    return .{ .call = .{ .func = i, .args = try c.arena.dupe(*C.Expr, &.{v}), .loc = try c.loc(e.start).save(c.arena) } };
+    return .{ .call = try numberBuiltinCall(c, e, t, v) orelse return null };
 }
 
 /// Checks `T.checked(x)`, `e`, on the number type or `bool`, `t`: for every integer type
@@ -647,7 +652,7 @@ fn checkedConvert(c: *Checker, e: *const ast.Expr, t: Type) !?Method {
     // Of a `T`: each instance's own, where a constraint grants it.
     if (numeric.setOf(c.table.types(), operand.type).count() > 0) {
         if (!try numeric.convertsOut(c, callee, arg, operand.type)) return null;
-        if (t == .f32) return try f32Checked(c, e, operand, numeric.granted(numeric.setOf(c.table.types(), operand.type), .float));
+        if (t == .f32) return f32Checked(c, e, operand, numeric.granted(numeric.setOf(c.table.types(), operand.type), .float));
         return .{ .value = try c.new(t.optional(), .{ .checked_convert = operand }) };
     }
     if (!operand.type.isNumber()) {
@@ -661,20 +666,18 @@ fn checkedConvert(c: *Checker, e: *const ast.Expr, t: Type) !?Method {
         try c.reportFix(arg.start, "type-mismatch", message, fix);
         return null;
     }
-    if (t == .f32) return try f32Checked(c, e, operand, operand.type == .f64);
+    if (t == .f32) return f32Checked(c, e, operand, operand.type == .f64);
     return .{ .value = try c.new(t.optional(), .{ .checked_convert = operand }) };
 }
 
 /// `f32.checked(operand)`, `e`: where it may be an `f64` (`float`), `std`'s
 /// `fn f32.checked(x: f64) ?f32`, given the `f64` that holds it exactly; of an integer or an
 /// `f32`, `f32(operand)`, which never fails.
-fn f32Checked(c: *Checker, e: *const ast.Expr, operand: *C.Expr, float: bool) !Method {
+fn f32Checked(c: *Checker, e: *const ast.Expr, operand: *C.Expr, float: bool) !?Method {
     const loc = c.loc(e.start);
     if (!float) return .{ .value = try c.new(Type.f32.optional(), .{ .wrap = try c.new(.f32, .{ .convert = .{ .operand = operand, .loc = loc } }) }) };
     const x = if (operand.type == .f64) operand else try c.new(.f64, .{ .convert = .{ .operand = operand, .loc = loc } });
-    const i = c.table.findBuiltin(.f32, "checked").?;
-    try c.calls.append(c.arena, i);
-    return .{ .call = .{ .func = i, .args = try c.arena.dupe(*C.Expr, &.{x}), .loc = try loc.save(c.arena) } };
+    return .{ .call = try numberBuiltinCall(c, e, .f32, x) orelse return null };
 }
 
 /// The type C gives `arg`, where it is a literal expression with a number of `c.h` in it
@@ -805,10 +808,8 @@ fn endianCall(c: *Checker, e: *const ast.Expr, t: Type, op: endian.Op) !?Method 
         try c.report(arg.start, "type-mismatch", try c.print("`{s}` takes {f}, and `{s}` is {f}", .{ callee, diag.an(@tagName(t)), given, diag.an(try c.tn(got)) }), fix);
         return null;
     }
-    const i = c.table.findBuiltin(word, @tagName(op)).?;
-    try c.calls.append(c.arena, i);
     if (!op.from() and t != word) operand = try endianBits(c, word, operand);
-    const lowered: C.Call = .{ .func = i, .args = try c.arena.dupe(*C.Expr, &.{operand}), .loc = try c.loc(e.start).save(c.arena) };
+    const lowered = try numberBuiltinCall(c, e, word, operand) orelse return null;
     if (!op.from() or t == word) return .{ .call = lowered };
     return .{ .value = try endianBits(c, t, try c.new(word, .{ .call = lowered })) };
 }
