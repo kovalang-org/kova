@@ -1121,7 +1121,7 @@ const Simplify = struct {
     /// The only path from a fatal check to a different terminator. Verify the
     /// actual replacement before forwarding can consume it.
     noinline fn discharge(s: *Simplify, b: G.Block, old: G.Term) A.Error!G.Term {
-        const taken = s.places.edge(b) orelse if (old.check.pred == .slice) s.sliceEdge(b, old.check.pred.slice) else null;
+        const taken = s.places.edge(b) orelse if (old.check.pred == .slice) try s.sliceEdge(b, old.check.pred.slice) else null;
         if (taken == null and (old.check.pred != .fits or !s.safeFits(b))) return old;
         if (try s.stillReferenced(b)) return old;
         const proof: Verify.CheckWitness = if (taken) |edge|
@@ -1142,8 +1142,9 @@ const Simplify = struct {
 
     /// A slice whose bounds its operands or one test prove, in a body
     /// whose index checks can go too.
-    noinline fn sliceEdge(s: *const Simplify, b: G.Block, slice: G.Slice) ?Places.CheckEdge {
+    noinline fn sliceEdge(s: *Simplify, b: G.Block, slice: G.Slice) A.Error!?Places.CheckEdge {
         if (s.safe_fits.len == 0 or !s.parts.places) return null;
+        try s.places.sliceWords(s.a, s.ix, slice);
         const found = if (s.places.memory) |memory|
             Bounds.search(s.ix, b, SliceClaim(Verify.Memory){ .slice = slice, .words = memory.* })
         else
@@ -1648,8 +1649,9 @@ const Simplify = struct {
         const live = try s.a.alloc(bool, s.g.types.items.len);
         @memset(live, false);
         const mark: Mark = .{ .rep = s.rep, .live = live };
-        const private_write = if (s.places.memory) |words| words.private_write else &.{};
-        const reaching = if (s.places.memory) |words| words.reaching else &.{};
+        const memory = if (s.places.dropped.len != 0) s.places.memory else null;
+        const private_write = if (memory) |words| words.private_write else &.{};
+        const reaching = if (memory) |words| words.reaching else &.{};
         const needed = try s.a.alloc(bool, private_write.len);
         @memset(needed, false);
         // A placed read uses its base, which may be an address at the entry.

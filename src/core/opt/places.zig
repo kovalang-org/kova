@@ -13,9 +13,28 @@ pub const Plan = struct {
 
     pub const Address = struct { base: Verify.Memory.Origin, index: G.Value, stride: u32, receipt: *const G.ItemBounds };
 
+    const max_insts = 4096;
+
+    fn inspect(p: *Plan, a: A, ix: *const Ix.Index) A.Error!void {
+        const memory = try a.create(Verify.Memory);
+        memory.* = try Verify.Memory.inspect(a, ix);
+        p.memory = memory;
+    }
+
+    /// A loop may slice without ever indexing. The test and the slice can
+    /// read the same count separately, even after promotion. Ask for word
+    /// identity for a computed end against a loaded count in its own right.
+    pub fn sliceWords(p: *Plan, a: A, ix: *const Ix.Index, slice: G.Slice) A.Error!void {
+        if (p.memory != null or ix.g.insts.items.len > max_insts) return;
+        const end = ix.op(slice.end orelse return) orelse return;
+        if (end.* != .arithmetic or end.arithmetic.op != .add) return;
+        const count = ix.op(slice.count) orelse return;
+        if (count.* == .load) try p.inspect(a, ix);
+    }
+
     pub fn init(a: A, ix: *const Ix.Index, enabled: bool) A.Error!Plan {
         const g = ix.g;
-        if (!enabled or g.item_bounds.items.len == 0 or g.insts.items.len > 4096) return .{};
+        if (!enabled or g.item_bounds.items.len == 0 or g.insts.items.len > max_insts) return .{};
         var p: Plan = .{};
         for (g.item_bounds.items) |*item| {
             const pair = g.basic(item.guard).term.?.check.pred.index;
@@ -23,9 +42,7 @@ pub const Plan = struct {
             if (p.memory == null) {
                 const screen: Verify.Memory.Screen = .{ .ix = ix };
                 if (facts.indexEdge(pair, screen) == null and !offsetCandidate(ix, pair, &facts)) continue;
-                const memory = try a.create(Verify.Memory);
-                memory.* = try Verify.Memory.inspect(a, ix);
-                p.memory = memory;
+                try p.inspect(a, ix);
             }
             const memory = p.memory.?;
             const side = facts.indexEdge(pair, memory.*) orelse below: {
@@ -44,7 +61,7 @@ pub const Plan = struct {
             p.edges[n(item.guard)] = side;
             p.addresses[n(item.pointer)] = .{ .base = memory.origin(elem[0]), .index = pair[0], .stride = item.stride, .receipt = item };
         }
-        return if (p.dropped.len == 0) .{} else p;
+        return p;
     }
 
     pub fn edge(p: Plan, b: G.Block) ?CheckEdge {

@@ -552,7 +552,7 @@ pub const Live = struct {
     def_at: []u32,
     /// By value: its block's index.
     def_block: []u32,
-    /// By value: recomputed at each use in another block rather than kept.
+    /// By value: recomputable at each use in another block if not kept.
     remat: []bool,
     /// By value: its global number, or `none` for a value of one block.
     gid: []u32,
@@ -643,6 +643,11 @@ pub fn analyze(a: std.mem.Allocator, m: *const M.Func, budget: usize) !?Live {
     for (m.params) |params| for (params.start..params.start + params.len) |v| {
         if (used[v]) gid[v] = 0;
     };
+    // Only hoisted literals compete for a spare register. An immediate
+    // folded at every use has no definition in the selected body.
+    for (m.spare_constants) |v| if (def_at[@backingInt(v)] != none) {
+        gid[@backingInt(v)] = 0;
+    };
     // Number the globals by defining block.
     const def_start = try a.alloc(u32, n + 1);
     @memset(def_start, 0);
@@ -692,6 +697,11 @@ pub fn analyze(a: std.mem.Allocator, m: *const M.Func, budget: usize) !?Live {
                 if (def_block[@backingInt(u.value)] != k) put(gen[k * words ..][0..words], g);
             }
         }
+    }
+    // Never displace a loop variable for a rematerializable literal.
+    for (m.spare_constants) |v| {
+        const g = gid[@backingInt(v)];
+        if (g != none) w[g] = 0;
     }
     // Live-in sets to a fixed point, in postorder.
     const live_in = try a.alloc(u64, n * words);

@@ -378,7 +378,7 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
             // and a run that takes no such call pays nothing. A call every
             // run takes costs a save each run either way, and the volatile
             // register held pushes other values out.
-            if (candidates & m.env.call_clobbers == 0 and candidates & sv.kept == 0) {
+            if (!live.remat[@backingInt(v)] and candidates & m.env.call_clobbers == 0 and candidates & sv.kept == 0) {
                 try sv.findCalls();
                 // A value written in a fixed register (a parameter, a call's
                 // result), all volatile: a preserved one also costs a move there.
@@ -407,7 +407,7 @@ pub fn assign(m: *const M.Func, pool: Mask) !?Assigned {
             }
             continue;
         }
-        try unfit.append(a, g);
+        if (!live.remat[@backingInt(v)]) try unfit.append(a, g);
     }
 
     // No register is free over the whole range of these. A volatile one that

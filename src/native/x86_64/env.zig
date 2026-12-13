@@ -73,11 +73,18 @@ pub const env: R.RegEnv = .{
     .x87 = .of(32),
 };
 
+/// Only the ten-byte movabs: neither a zero- nor a sign-extended word.
+fn wideConstant(value: u64) bool {
+    const signed: i64 = @bitCast(value);
+    return signed < std.math.minInt(i32) or signed > std.math.maxInt(u32);
+}
+
 /// The fixed registers of x86-64's instruction forms: `div` and `idiv` read rdx:rax and
 /// write rdx; a shift count is cl; the conversions and the float compare go through rax,
 /// rcx and the low xmm registers emission names.
 pub const rules: M.Rules = .{
     .env = &env,
+    .spare_constant = wideConstant,
     .pins = .init(.{
         .div = .{ .uses = .{ rax, rcx }, .def = rax, .clobbers = rdx.bit() },
         .shift = .{ .uses = .{ rax, rcx }, .def = rax },

@@ -272,16 +272,18 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
         info[v] = .{ .block = @fromBackingInt(@intCast(b)) };
     };
     if (mode == .full) {
+        for (info, full.live.remat) |*x, r| x.remat = r;
         for (full.live.globals) |v| {
+            const x = &info[@backingInt(v)];
             if (full.home[@backingInt(v)]) |r| {
-                info[@backingInt(v)].reg = r;
-            } else _ = try s.spill(v);
+                x.reg = r;
+                x.remat = false;
+            } else if (!x.remat) _ = try s.spill(v);
         }
         for (m.params) |params| for (params.start..params.start + params.len) |v| {
             const x = info[v];
             homes[v] = if (x.reg) |r| .{ .reg = r } else if (x.spill) |slot| .{ .slot = slot } else .none;
         };
-        for (info, full.live.remat) |*x, r| x.remat = r;
     } else {
         // A parameter is defined by its block's incoming jumps: it lives in its slot.
         for (m.params) |params| for (params.start..params.start + params.len) |v| {
@@ -936,6 +938,75 @@ test "an elided address keeps the reload from a global's last use" {
 
 test {
     _ = @import("frame.zig");
+}
+
+test "a loop shares a wide multiplier, rematerializing a single instruction only under pressure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{G.word}, .result = G.word });
+    const x: G.Value = @fromBackingInt(0);
+    const pre = try g.block();
+    const head = try g.blockWith(&.{G.word});
+    const body = try g.block();
+    const done = try g.block();
+    const skip = try g.block();
+    const zero = try g.emit(G.word, .{ .iconst = 0 });
+    const run = try g.emit(.bool_, .{ .compare = .{ .op = .ne, .operands = .{ x, zero } } });
+    g.end(.{ .branch = .{ .cond = run, .yes = pre, .no = skip } });
+    g.begin(skip);
+    g.end(.{ .ret = x });
+    g.begin(pre);
+    try g.jumpWith(head, &.{x});
+    g.begin(head);
+    const acc = g.param(head, 0);
+    const again = try g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ acc, x } } });
+    g.end(.{ .branch = .{ .cond = again, .yes = body, .no = done } });
+    g.begin(done);
+    g.end(.{ .ret = acc });
+    g.begin(body);
+    const prime = 0x9e3779b97f4a7c15;
+    var product = acc;
+    for (0..4) |_| {
+        const k = try g.emit(G.word, .{ .iconst = prime });
+        product = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ product, k } } });
+    }
+    try g.jumpWith(head, &.{product});
+    try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+
+    for ([_]*const M.Rules{ &X.rules, &@import("../native/arm64/env.zig").rules }) |rules| {
+        const m = try M.select(&g, .{ .rules = rules, .block_layout = true });
+        const p = try allocate(&m, 0, .full);
+        try check(&m, p);
+        try std.testing.expectEqual(.full, p.outcome);
+        var definition: ?usize = null;
+        var uses: usize = 0;
+        for (m.insts.items, 0..) |i, at| switch (i.op) {
+            .imm => |bits| if (bits == prime) {
+                try std.testing.expect(definition == null);
+                try std.testing.expectEqual(if (rules == &X.rules) pre else G.Block.entry, i.block);
+                definition = at;
+            },
+            .mul => {
+                try std.testing.expectEqual(p.points[definition.?].def.?, p.uses[i.src.start + 1]);
+                uses += 1;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(4, uses);
+        for (p.edits) |e| if (e == .remat) try std.testing.expect(e.remat.inst != definition.?);
+
+        if (rules == &X.rules) {
+            const t = testRegs(m.env);
+            const tight = try allocate(&m, ~(t.r0.bit() | t.r1.bit() | t.arg0.bit()), .full);
+            try check(&m, tight);
+            try std.testing.expectEqual(.full, tight.outcome);
+            try std.testing.expect(tight.points[definition.?].def == null);
+            for (tight.slots) |v| try std.testing.expect(v != m.insts.items[definition.?].dst.?.value);
+            for (tight.edits) |e| {
+                if (e == .remat and e.remat.inst == definition.?) break;
+            } else return error.MissingRematerialization;
+        }
+    }
 }
 
 test "full mode keeps a value read after calls in a loop in a preserved register, and the checker follows it" {

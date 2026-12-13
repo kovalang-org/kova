@@ -140,6 +140,8 @@ pub const Address = struct {
 pub const Rules = struct {
     env: *const R.RegEnv,
     pins: std.EnumArray(Form, Pins),
+    /// A single instruction worth keeping in a spare register in a loop.
+    spare_constant: ?*const fn (u64) bool = null,
     /// An add or subtract of an immediate, an address displacement `lea` computes, and a
     /// checked add or subtract.
     arith: Imm,
@@ -386,6 +388,8 @@ pub const Func = struct {
     /// By core value, set by selection and read only by it: the value a conversion that
     /// keeps the bits stands for (`convertCopy`), itself where none.
     copies: []G.Value = &.{},
+    /// Hoisted single-instruction literals: rematerialize if no register fits.
+    spare_constants: []const G.Value = &.{},
     insts: std.ArrayList(Inst) = .empty,
     operands: std.ArrayList(Operand) = .empty,
     compare_literals: std.ArrayList(u64) = .empty,
@@ -798,7 +802,13 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
     if (m.copies.len != 0) for (m.operands.items) |*u| {
         u.value = m.original(u.value);
     };
-    if (m.env.wide_constant) |wide| if (!g.shape.foreign) try hoistConstants(&m, defs, deferred.items, wide);
+    if (!g.shape.foreign) {
+        if (m.env.wide_constant) |wide| {
+            try hoistConstants(&m, defs, deferred.items, wide, null);
+        } else if (m.rules.spare_constant) |wide| {
+            if (layout) |l| if (l.hoist.len != 0) try hoistConstants(&m, defs, deferred.items, wide, l.hoist);
+        }
+    }
     try materialize(&m, defs, deferred.items);
     if (has_bitcast) try combineFloatMemory(&m);
     return m;
@@ -896,54 +906,53 @@ fn combineFloatMemory(m: *Func) !void {
 
 const Deferred = struct { before: u32, block: G.Block, value: G.Value };
 
-/// A constant the target writes in more than one instruction, used in a loop, is written
-/// once at the entry, after the inputs, instead of at each iteration; allocation then keeps
-/// it (`RegEnv.wide_constant`). Keeps `deferred` in order of position.
-fn hoistConstants(m: *Func, defs: []const ?*const G.Op, deferred: []Deferred, wide: *const fn (u64) bool) !void {
-    var any = false;
-    for (deferred) |d| {
-        const op = defs[@backingInt(d.value)].?;
-        if (op.* == .iconst and wide(op.iconst)) any = true;
-    }
-    if (!any) return;
-    // Loop depth by block, from the selected body's own blocks and edges.
-    const depth = try @import("liveness.zig").depths(m.a, m);
-    const entry: G.Block = @fromBackingInt(0);
+/// Share a wide literal at a loop's preheader, or at the function entry
+/// after the inputs for targets with multi-instruction literals.
+fn hoistConstants(m: *Func, defs: []const ?*const G.Op, deferred: []Deferred, wide: *const fn (u64) bool, preheaders: ?[]const u32) !void {
     var first: u32 = m.blocks[0].?;
-    while (first < m.insts.items.len and m.insts.items[first].block == entry and
+    while (first < m.insts.items.len and m.insts.items[first].block == .entry and
         (m.insts.items[first].op == .parameter or m.insts.items[first].op == .stack_parameter)) first += 1;
-    // One value per constant and type: the others' uses read it.
-    const Key = struct { bits: u64, ty: G.Ty };
-    var kept: std.AutoHashMapUnmanaged(Key, G.Value) = .empty;
+    const Key = struct { bits: u64, ty: G.Ty, block: G.Block };
+    var kept: std.array_hash_map.Auto(Key, G.Value) = .empty;
     var same: std.AutoHashMapUnmanaged(G.Value, G.Value) = .empty;
-    var moved = false;
+    var depth: ?[]const u8 = null;
     for (deferred) |*d| {
         const op = defs[@backingInt(d.value)].?;
-        if (op.* != .iconst or !wide(op.iconst) or depth[@backingInt(d.block)] == 0) continue;
-        d.* = .{ .before = first, .block = entry, .value = d.value };
-        moved = true;
-        const slot = try kept.getOrPut(m.a, .{ .bits = op.iconst, .ty = m.types.items[@backingInt(d.value)] });
+        if (op.* != .iconst or !wide(op.iconst)) continue;
+        const b = @backingInt(d.block);
+        const target = if (preheaders) |p| p[b] else blk: {
+            // Multi-instruction constants share one definition at entry.
+            if (depth == null) depth = try @import("liveness.zig").depths(m.a, m);
+            if (depth.?[b] == 0) continue;
+            break :blk 0;
+        };
+        if (target == std.math.maxInt(u32)) continue;
+        d.before = if (target == 0) first else m.blocks[target].?;
+        d.block = @fromBackingInt(target);
+        const slot = try kept.getOrPut(m.a, .{ .bits = op.iconst, .ty = m.types.items[@backingInt(d.value)], .block = d.block });
         if (slot.found_existing) try same.put(m.a, d.value, slot.value_ptr.*) else slot.value_ptr.* = d.value;
     }
     if (same.count() != 0) for (m.operands.items) |*u| {
         if (same.get(u.value)) |v| u.value = v;
     };
-    if (!moved) return;
-    // In order of position again: those now at `first` (every other is after it), then the
-    // rest, each in its order, as a stable sort by position would leave them.
-    const rest = try m.a.alloc(Deferred, deferred.len);
-    var at_first: usize = 0;
-    var later: usize = 0;
-    for (deferred) |d| {
-        if (d.before == first) {
-            deferred[at_first] = d;
-            at_first += 1;
-        } else {
-            rest[later] = d;
-            later += 1;
-        }
+    if (kept.count() == 0) return;
+    if (preheaders != null) m.spare_constants = kept.values();
+    // Linear stable grouping: deferred addresses can use earlier definitions
+    // at the same insertion point. Do not sort the whole body per literal.
+    const next = try m.a.alloc(u32, m.insts.items.len + 1);
+    @memset(next, 0);
+    for (deferred) |d| next[d.before] += 1;
+    var start: u32 = 0;
+    for (next) |*cursor| {
+        const count = cursor.*;
+        cursor.* = start;
+        start += count;
     }
-    @memcpy(deferred[at_first..], rest[0..later]);
+    const original = try m.a.dupe(Deferred, deferred);
+    for (original) |d| {
+        deferred[next[d.before]] = d;
+        next[d.before] += 1;
+    }
 }
 
 // Selection knows which operands survived folding (including side exits and

@@ -23,6 +23,9 @@ pub const Layout = struct {
     /// passed through and not laid out: it has nothing to emit but a jump,
     /// and no edits, since its jump uses no value.
     forward: []G.Block,
+    /// By block id: a straight-line loop's unique jump preheader,
+    /// `none` otherwise. Empty if there are no such loops.
+    hoist: []const u32 = &.{},
 };
 
 /// Lay out the blocks that start a machine block (`starts`, by block id,
@@ -78,10 +81,12 @@ pub fn layout(a: std.mem.Allocator, g: *const G.Graph, starts: []bool) !Layout {
             starts[b] = false;
         };
     }
-    return .{ .order = try order(a, g, starts, forward, cyclic), .forward = forward };
+    var result: Layout = .{ .order = undefined, .forward = forward };
+    result.order = try order(a, g, starts, forward, cyclic, &result.hoist);
+    return result;
 }
 
-fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward: []const G.Block, cyclic: bool) ![]u32 {
+fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward: []const G.Block, cyclic: bool, hoist: *[]const u32) ![]u32 {
     const blocks = g.blocks.items;
     const n = blocks.len;
     var count: usize = 0;
@@ -95,7 +100,7 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
         out[count] = @intCast(b);
         count += 1;
     };
-    if (!cyclic or count < 3 or !starts[0]) return out;
+    if (!cyclic or count < 2 or !starts[0]) return out;
 
     // Successors by block id, and each machine block's last terminator.
     const succ_start = try a.alloc(u32, n + 1);
@@ -154,6 +159,9 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
         fill[s] += 1;
     };
 
+    // Reuse the predecessor cursors for each header's hoist point.
+    const before = fill;
+    var has_preheader = false;
     // Outer loops first: an outer header comes before its inner ones.
     std.mem.sort([2]u32, back.items, pos, struct {
         fn less(p: []const u32, x: [2]u32, y: [2]u32) bool {
@@ -174,6 +182,8 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
         const first = i;
         while (i < back.items.len and back.items[i][1] == header) i += 1;
         const latches = back.items[first..i];
+        before[header] = none;
+        var straight = latches.len == 1;
         if (header == 0) continue;
         const term = blocks[last[header]].term.?;
 
@@ -188,6 +198,7 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
         };
         const reducible = while (work.pop()) |b| {
             if (b == 0) break false;
+            if (blocks[last[b]].term.? != .jump) straight = false;
             lo = @min(lo, pos[b]);
             hi = @max(hi, pos[b]);
             for (preds[pred_start[b]..pred_start[b + 1]]) |p| if (stamp[p] != header) {
@@ -196,6 +207,17 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
             };
         } else true;
         if (!reducible) continue;
+
+        // One back edge, one way in. A branch into the loop would
+        // charge the other arm for work moved before the header.
+        const incoming = preds[pred_start[header]..pred_start[header + 1]];
+        if (straight and incoming.len == 2) {
+            const p = if (incoming[0] == latches[0][0]) incoming[1] else incoming[0];
+            if (stamp[p] != header and blocks[last[p]].term.? == .jump) {
+                before[header] = p;
+                has_preheader = true;
+            }
+        }
 
         // Rotated when the header's branch leaves the loop by one side.
         var exit: u32 = none;
@@ -256,6 +278,12 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
         @memcpy(span, buffer[0..k]);
         for (span, lo..) |b, p| pos[b] = @intCast(p);
     }
+    if (!has_preheader) return out;
+    // Each block's last stamp names its innermost loop.
+    for (stamp) |*h| if (h.* != none) {
+        h.* = before[h.*];
+    };
+    hoist.* = stamp;
     return out;
 }
 
