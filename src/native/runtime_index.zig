@@ -239,29 +239,37 @@ fn writeObject(w: *Io.Writer, o: input.Object) !void {
 
 const absent = std.math.maxInt(u32);
 
-pub fn load(a: Allocator, io: Io, bin: []const u8, path: []const u8, paths: []const []const u8, checked: bool, compiler: [32]u8, interface: closure.Interface) !?[]const input.Object {
-    if (interface.defines.len != 1 or !(image.NameContext{}).eql(interface.defines[0], input.cName("main"))) return null;
+/// Section contents and names borrow the mapping until the file writer finishes.
+pub const Loaded = struct {
+    mapping: Io.File.MemoryMap,
+    objects: []const input.Object,
+};
+
+pub fn load(a: Allocator, io: Io, bin: []const u8, path: []const u8, paths: []const []const u8, checked: bool, compiler: [32]u8, interface: closure.Interface) !Loaded {
+    if (interface.defines.len != 1 or !(image.NameContext{}).eql(interface.defines[0], input.cName("main"))) return error.IndexMiss;
     const cwd = Io.Dir.cwd();
     const file = try cwd.openFile(io, try std.fs.path.join(a, &.{ bin, path }), .{});
     defer file.close(io);
     const stat = try file.stat(io);
-    if (stat.size > wire.max_size) return null;
+    if (stat.kind != .file or stat.size == 0 or stat.size > wire.max_size) return error.IndexMiss;
+    var mapping = try file.createMemoryMap(io, .{ .len = stat.size, .protection = .{ .read = true }, .populate = false });
+    errdefer mapping.destroy(io);
+    const bytes = mapping.memory;
+    var r: wire.Reader = .{ .rest = bytes };
+    if (!std.mem.eql(u8, try r.take(magic.len), magic) or !std.mem.eql(u8, try r.take(compiler.len), &compiler)) return error.IndexMiss;
+    if (try r.int(u32) != bytes.len) return error.IndexMiss;
+    const second = try r.int(u32);
+    if (second > bytes.len) return error.IndexMiss;
+    if (checked and second != 0) r.rest = bytes[second..];
     // InstallFile preserves a cached input's mtime on replacement. Also check
     // the inode change time against the index installed after these inputs.
-    const bytes = try a.alloc(u8, @intCast(stat.size));
-    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return null;
-    var r: wire.Reader = .{ .rest = bytes };
-    if (!std.mem.eql(u8, try r.take(magic.len), magic) or !std.mem.eql(u8, try r.take(compiler.len), &compiler)) return null;
-    if (try r.int(u32) != bytes.len) return null;
-    const second = try r.int(u32);
-    if (second > bytes.len) return null;
-    if (checked and second != 0) r.rest = bytes[second..];
     for (paths) |installed| {
-        if (!std.mem.eql(u8, try r.bytes(), installed)) return null;
+        if (!std.mem.eql(u8, try r.bytes(), installed)) return error.IndexMiss;
         const s = try cwd.statFile(io, try std.fs.path.join(a, &.{ bin, installed }), .{});
-        if (s.size != try r.int(u64) or s.mtime.nanoseconds > stat.mtime.nanoseconds or s.ctime.nanoseconds > stat.ctime.nanoseconds) return null;
+        if (s.size != try r.int(u64) or s.mtime.nanoseconds > stat.mtime.nanoseconds or s.ctime.nanoseconds > stat.ctime.nanoseconds) return error.IndexMiss;
     }
-    return select(a, &r, bytes, interface.imports);
+    const objects = try select(a, &r, bytes, interface.imports) orelse return error.IndexMiss;
+    return .{ .mapping = mapping, .objects = objects };
 }
 
 fn select(a: Allocator, r: *wire.Reader, bytes: []const u8, imports: []const image.Name) !?[]const input.Object {

@@ -34,27 +34,40 @@ def closures():
             if p.is_file() and b'KOVARTL' in p.read_bytes()[:64]}
 
 
-for flags in ((), ('--release', '--internal-checked-heap')):
+for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'),
+                     (('--release', '--internal-checked-heap'), 'stale')):
     before = closures()
     result = build(kova, *flags)
     assert result.returncode == 0, result
     expected = product.read_bytes()
     assert closures() == before, 'installed runtime index missed'
-    # Force the general archive path, once with an absent index, once with
-    # another compiler stamp. The executable must not change by a byte.
-    mode = 'release' if flags else 'dev'
+    # Force the general archive path. Even losing just the last byte of the
+    # other heap's data must rule out the entire index.
+    mode = 'release' if '--release' in flags else 'dev'
     index = copy_bin / bundle / f'runtime-{mode}.idx'
-    if flags:
+    if fault == 'missing':
+        index.unlink()
+    elif fault == 'truncated':
+        os.truncate(index, index.stat().st_size - 1)
+    else:
         data = bytearray(index.read_bytes())
         data[8] ^= 1
         index.write_bytes(data)
-    else:
-        index.unlink()
     result = build(copy_kova, *flags)
     assert result.returncode == 0, result
-    assert closures() - before, 'expected a closure from the archives'
+    closure, = closures() - before
     assert product.read_bytes() == expected
     assert subprocess.run([product], timeout=10).returncode == 42
+    # Restore a usable index. The exact closure should still win: the store
+    # explicitly refreshes its access time on a hit, even on noatime mounts.
+    shutil.copy2(kova.parent / bundle / index.name, index)
+    mtime = closure.stat().st_mtime_ns
+    os.utime(closure, ns=(mtime + 60_000_000_000, mtime))
+    untouched = closure.stat().st_atime_ns
+    result = build(copy_kova, *flags)
+    assert result.returncode == 0, result
+    assert closure.stat().st_atime_ns != untouched, 'expected an exact runtime closure hit'
+    assert product.read_bytes() == expected
     product.unlink()
 
 # InstallFile replaces an input by rename and preserves its source mtime.

@@ -597,9 +597,6 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
     const mode: @import("../precompiled.zig").Runtime = if (release) .release else .dev;
     const inputs = static_link.inputs(machine, mode, backend, checked_heap);
     const interface = try static_closure.Interface.of(a, machine, fragments);
-    const index = try @import("../precompiled.zig").runtimeIndex(a, machine.target, mode, backend);
-    if (@import("../native/runtime_index.zig").load(a, io, bin, index, inputs.slice(), checked_heap, @import("cache_options").compiler, interface) catch null) |runtime|
-        return linkWith(a, io, report, machine, fragments, runtime, &.{}, name, symbols);
 
     // The runtime's objects for these names, from the store; the key names everything their
     // bytes depend on: the compiler, the machine, the runtime's flavour, the installed
@@ -619,6 +616,15 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
             error.NativeWire => {}, // unreadable: bind again, and replace it
         }
     };
+
+    // An exact hit needs neither the index nor the archives. Otherwise try
+    // the installed per-import masks before binding the archives ourselves.
+    const index = try @import("../precompiled.zig").runtimeIndex(a, machine.target, mode, backend);
+    var indexed = @import("../native/runtime_index.zig").load(a, io, bin, index, inputs.slice(), checked_heap, @import("cache_options").compiler, interface) catch null;
+    if (indexed) |*runtime| {
+        defer runtime.mapping.destroy(io);
+        return linkWith(a, io, report, machine, fragments, runtime.objects, &.{}, name, symbols);
+    }
 
     var bundle = static_link.Bundle.load(a, io, bin, machine, mode, backend, checked_heap, storage) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
