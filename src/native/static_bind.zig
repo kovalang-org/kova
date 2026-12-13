@@ -29,23 +29,35 @@ pub const Policy = struct {
 pub const Value = union(enum) { section: image.Ref, absolute: usize, synthetic: SyntheticId, weak_zero, undefined_symbol: image.Name, absent };
 // The file policy and writer agree on the meaning; the binder just carries it.
 pub const SyntheticId = enum(u8) { _ };
-pub const Member = struct { object: input.Object, discarded: []const bool };
+pub const Member = struct {
+    object: input.Object,
+    discarded: []const bool,
+    // A name's winning definition, shared by every fixup of this symbol. Filled on
+    // first use, after binding: no archive can now grow the map or replace a weak def.
+    definitions: []?*const Value,
+};
 pub const Bound = struct {
     objects: []const Member,
     names: image.NameMap(Slot),
     qualify: *const fn (image.Name) image.Name,
 
     pub fn resolve(b: Bound, ref: image.Ref) Value {
-        const obj = b.objects[ref.fragment].object;
+        const member = &b.objects[ref.fragment];
+        const cached = &member.definitions[ref.symbol];
+        if (cached.*) |value| return value.*;
+        const obj = member.object;
         const sym = obj.fragment.symbols[ref.symbol];
         const prop = obj.symbol(ref.symbol);
         return switch (sym.linkage) {
-            .local => if (b.objects[ref.fragment].discarded[sym.linkage.local.section]) .absent else .{ .section = ref },
+            .local => if (member.discarded[sym.linkage.local.section]) .absent else .{ .section = ref },
             else => blk: {
                 if (prop.value == .omitted) break :blk .absent;
                 if (prop.value == .absolute and symbolName(sym).?.spelling.len == 0) break :blk .{ .absolute = prop.value.absolute };
                 const name = b.qualify(symbolName(sym).?);
-                if (b.names.get(name)) |slot| if (slot == .definition) break :blk slot.definition.value;
+                if (b.names.getPtr(name)) |slot| if (slot.* == .definition) {
+                    cached.* = &slot.definition.value;
+                    break :blk slot.definition.value;
+                };
                 break :blk if (prop.weak) .weak_zero else .{ .undefined_symbol = name };
             },
         };
@@ -96,7 +108,9 @@ const State = struct {
             discard.* = if (group) |g| if (g < discard_groups.len) discard_groups[g] else return error.InvalidImage else false;
         }
         const fi = s.objects.items.len;
-        try s.objects.append(s.a, .{ .object = obj, .discarded = discarded });
+        const definitions = try s.a.alloc(?*const Value, f.symbols.len);
+        @memset(definitions, null);
+        try s.objects.append(s.a, .{ .object = obj, .discarded = discarded, .definitions = definitions });
         for (f.symbols, 0..) |sym, si| {
             const props = obj.symbol(si);
             const range = sym.range();
@@ -119,7 +133,8 @@ const State = struct {
         for (f.fixups) |r| {
             if (r.section >= discarded.len or r.symbol >= f.symbols.len) return error.InvalidImage;
         }
-        try s.imports.append(s.a, .{ .fragment = fi });
+        // Only archive extraction needs to know about imports before a live use.
+        if (s.archives.len != 0) try s.imports.append(s.a, .{ .fragment = fi });
         return null;
     }
 
@@ -162,6 +177,7 @@ pub const Result = union(enum) { bound: Bound, issue: input.LinkIssue };
 /// Caller owns the link arena and the borrowed object/archive bytes.
 pub fn bind(a: Allocator, generated: []const image.Fragment, direct: []const input.Object, archives: []const input.Archive, policy: Policy) Error!Result {
     var state: State = .{ .a = a, .policy = policy, .archives = archives };
+    try state.objects.ensureTotalCapacityPrecise(a, generated.len + direct.len);
     // Size the names once: each is a synthetic symbol, a name a generated fragment defines,
     // a direct object's symbol or an archive's index entry (an import names one of these,
     // or is undefined). Grown entry by entry, each table it outgrew would stay in `a`.
@@ -225,6 +241,7 @@ fn fixtureMember(_: Allocator, _: []const u8, member: usize) input.ReadError!inp
     return switch (member) {
         17 => comptime .{ .fragment = .{ .sections = &.{code}, .symbols = &.{ named("one"), imported("two") }, .fixups = &.{fixup(1)} } },
         11 => comptime .{ .fragment = .{ .sections = &.{code}, .symbols = &.{named("two")} } },
+        19 => comptime .{ .fragment = .{ .sections = &.{code}, .symbols = &.{ named("two"), named("choice") } } },
         else => error.InvalidObject, // No attempt to read on a merely weak reference.
     };
 }
@@ -251,6 +268,36 @@ test "lazy archive closure follows backward references within and across archive
         try t.expectEqual(Value{ .section = .{ .fragment = 1, .symbol = 0 } }, result.resolve(.{ .fragment = 0, .symbol = 0 }));
         try t.expectEqual(Value{ .section = .{ .fragment = 2, .symbol = 0 } }, result.resolve(.{ .fragment = 1, .symbol = 1 }));
         try t.expectEqual(Value.weak_zero, result.resolve(.{ .fragment = 0, .symbol = 1 }));
+    }
+}
+
+test "a late archive pull can replace a weak definition before its first use" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const root: image.Fragment = .{ .sections = &.{code}, .symbols = &.{ imported("choice"), imported("one") }, .fixups = &.{ fixup(0), fixup(1) } };
+    const weak: input.Object = .{
+        .fragment = .{ .sections = &.{code}, .symbols = &.{named("choice")} },
+        .symbols = &.{.{ .weak = true }},
+    };
+    // Only the last archive's "one" needs "two". The first provider wins;
+    // only one of them brings in a strong "choice" with it.
+    const plain: input.Archive = .{ .bytes = "", .read = fixtureMember, .index = &.{.{ .member = 11, .name = input.cName("two") }} };
+    const overriding: input.Archive = .{ .bytes = "", .read = fixtureMember, .index = &.{
+        .{ .member = 19, .name = input.cName("two") },
+        .{ .member = 19, .name = input.cName("choice") },
+    } };
+    const last: input.Archive = .{ .bytes = "", .read = fixtureMember, .index = &.{.{ .member = 17, .name = input.cName("one") }} };
+    for ([_]bool{ false, true }) |override| {
+        const archives = if (override) &[_]input.Archive{ overriding, plain, last } else &[_]input.Archive{ plain, overriding, last };
+        const result = (try bind(arena.allocator(), &.{root}, &.{weak}, archives, .{})).bound;
+        try t.expectEqual(4, result.objects.len);
+        const want: Value = .{ .section = if (override) .{ .fragment = 3, .symbol = 1 } else .{ .fragment = 1, .symbol = 0 } };
+        for (0..2) |_| {
+            try t.expectEqual(Value{ .section = .{ .fragment = 3, .symbol = 0 } }, result.resolve(.{ .fragment = 2, .symbol = 1 }));
+            try t.expectEqual(want, result.resolve(.{ .fragment = 0, .symbol = 0 }));
+            try t.expectEqual(want, result.resolve(.{ .fragment = 1, .symbol = 0 }));
+        }
     }
 }
 

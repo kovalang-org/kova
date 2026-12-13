@@ -28,39 +28,34 @@ const magic = "KOVARTL\x01";
 /// The names generated code binds the runtime by, qualified, sorted and each once.
 pub const Interface = struct {
     imports: []const image.Name,
-    /// Only the scopes an input object's names have (C, and Mach-O's own): a Kova name can't
-    /// meet a member's, and keying on it would make every edit a miss.
     defines: []const image.Name,
+
+    // Only these scopes occur in the runtime inputs. A Kova name cannot pull a member
+    // or satisfy its imports; leave both sides of such a binding to the final link.
+    fn runtimeName(name: image.Name) bool {
+        return std.mem.eql(u8, name.scope, "C") or std.mem.eql(u8, name.scope, macho_object.scope);
+    }
 
     pub fn of(a: Allocator, machine: target.Machine, generated: []const image.Fragment) Allocator.Error!Interface {
         const qualify = machine.filePolicy().binding.qualify;
-        var defined: image.NameMap(void) = .empty;
+        // Enter definitions first, so the remaining names are distinct imports.
+        var seen: image.NameMap(void) = .empty;
         var defines: std.ArrayList(image.Name) = .empty;
         var imports: std.ArrayList(image.Name) = .empty;
         for (generated) |f| for (f.symbols) |sym| switch (sym.linkage) {
             .global, .exported => |d| {
                 const name = qualify(d.name);
-                if ((try defined.getOrPut(a, name)).found_existing) continue;
-                if (std.mem.eql(u8, name.scope, "C") or std.mem.eql(u8, name.scope, macho_object.scope)) try defines.append(a, name);
+                if (runtimeName(name) and !(try seen.getOrPut(a, name)).found_existing) try defines.append(a, name);
             },
             .local, .imported => {},
         };
         for (generated) |f| for (f.symbols) |sym| if (sym.linkage == .imported) {
             const name = qualify(sym.linkage.imported);
-            if (!defined.contains(name)) try imports.append(a, name);
+            if (runtimeName(name) and !(try seen.getOrPut(a, name)).found_existing) try imports.append(a, name);
         };
-        return .{ .imports = sorted(imports.items), .defines = sorted(defines.items) };
-    }
-
-    fn sorted(names: []image.Name) []const image.Name {
-        std.mem.sort(image.Name, names, {}, less);
-        var n: usize = 0;
-        for (names) |name| {
-            if (n != 0 and image.NameContext.eql(.{}, names[n - 1], name)) continue;
-            names[n] = name;
-            n += 1;
-        }
-        return names[0..n];
+        std.mem.sort(image.Name, imports.items, {}, less);
+        std.mem.sort(image.Name, defines.items, {}, less);
+        return .{ .imports = imports.items, .defines = defines.items };
     }
 
     fn less(_: void, x: image.Name, y: image.Name) bool {
@@ -328,6 +323,26 @@ pub fn decode(a: Allocator, data: []const u8) (Allocator.Error || wire.Invalid)!
 fn optional(r: *wire.Reader) wire.Invalid!?usize {
     const n = try r.int(u32);
     return if (n == none) null else n;
+}
+
+test "the runtime interface counts qualified names once and excludes program bindings" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const runtime = @import("symbols.zig").runtime;
+    const boundary: image.Name = .{ .scope = macho_object.scope, .spelling = "boundary" };
+    const interface = try Interface.of(arena.allocator(), .arm64_macos_system, &.{.{
+        .sections = &.{.{ .permissions = .code, .bytes = "x" }},
+        .symbols = &.{
+            .{ .linkage = .{ .imported = boundary } },
+            .{ .linkage = .{ .imported = runtime("kova_f") } },
+            .{ .linkage = .{ .imported = input.cName("kova_f") } },
+            .{ .linkage = .{ .imported = .{ .scope = "app", .spelling = "helper" } } },
+            .{ .linkage = .{ .imported = runtime("callback") } },
+            .{ .linkage = .{ .exported = .{ .name = input.cName("callback"), .range = .{ .section = 0, .size = 1 } } } },
+        },
+    }});
+    try std.testing.expectEqualDeep(@as([]const image.Name, &.{ input.cName("kova_f"), boundary }), interface.imports);
+    try std.testing.expectEqualDeep(@as([]const image.Name, &.{input.cName("callback")}), interface.defines);
 }
 
 test "an object reads back as written, every field of its metadata included" {
