@@ -16,7 +16,9 @@
 # one in three after a mutated HelloRetryRequest, on the group the second ClientHello
 # chose; a flight the client must
 # accept completes the handshake, and the records after it are mutated; a case panics
-# where the client completes on a flight, or reads past a record, it must refuse). The seed
+# where the client completes on a flight, or reads past a record, it must refuse). Before the
+# targets run, the package's tests (`kova test`, under a second) check that oracle where a case
+# found it wrong: a flight it called refused that the client may take. The seed
 # is printed, $KOVA_FUZZ_SEED or --seed sets it: a run of one seed draws the same cases on
 # the same `std` and inputs. A case that panics, or that the
 # sanitizer stops, fails the run, printed with the report's head and the commands that run
@@ -80,6 +82,11 @@ python3 "$here/limbo.py" lines "$limbo" 1767225600 >"$work/lines.txt"
 # The modules of `std` the targets reach: their panics name their own lines.
 internals="--internals=std::der --internals=std::x509 --internals=std::crypto --internals=std::tls"
 (cd "$work" && "$kova" build --out-dir=. --release --sanitize $internals "$here/fuzz" >/dev/null)
+if ! "$kova" test --release "$here/fuzz" >"$work/tests.out" 2>&1; then
+  echo "fuzz: the fuzzer's own tests failed:"
+  head -n 30 "$work/tests.out" | sed 's/^/  /'
+  exit 1
+fi
 
 echo "fuzz: seed $seed, $seconds s a target: $targets"
 # Each target's run prints `TARGET CASE` before each case: the last line names the case that
