@@ -176,19 +176,21 @@ pub const Store = struct {
     /// Replace `key`'s entry with what `merge(context, stored)` returns, `stored` being the
     /// entry as `get` would read it (empty where that is a miss), all under the shard's lock,
     /// so two writers at once each merge into what the other wrote; null leaves it.
-    /// Failure to cache is not a build failure.
-    pub fn update(s: Store, allocator: Allocator, key: Key, limit: usize, context: anytype, comptime merge: fn (@TypeOf(context), []const u8) ?[]const u8) void {
+    /// Failure to cache is not a build failure; true when the merged entry was written.
+    pub fn update(s: Store, allocator: Allocator, key: Key, limit: usize, context: anytype, comptime merge: fn (@TypeOf(context), []const u8) ?[]const u8) bool {
         const path = location(key);
-        const dir = s.dir.createDirPathOpen(s.io, path[0..2], .{ .open_options = .{ .iterate = true } }) catch return;
+        const dir = s.dir.createDirPathOpen(s.io, path[0..2], .{ .open_options = .{ .iterate = true } }) catch return false;
         defer dir.close(s.io);
-        const lock = s.acquire(dir, .exclusive) catch return;
+        const lock = s.acquire(dir, .exclusive) catch return false;
         defer lock.close(s.io);
         const stored: []const u8 = if (dir.openFile(s.io, path[3..], .{ .follow_symlinks = false })) |file| stored: {
             defer file.close(s.io);
             break :stored s.read(file, allocator, key, limit) orelse "";
         } else |_| "";
-        const data = merge(context, stored) orelse return;
-        if (s.fits(data)) s.write(dir, key, data) catch {};
+        const data = merge(context, stored) orelse return false;
+        if (!s.fits(data)) return false;
+        s.write(dir, key, data) catch return false;
+        return true;
     }
 
     /// Publish by writing a sibling then renaming. Same-key publishers may replace one
@@ -492,7 +494,7 @@ fn addMany(s: Store, key: Key, first: u8) void {
     for (first..first + 64) |item| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
-        s.update(arena.allocator(), key, max_payload, Add{ .arena = arena.allocator(), .item = @intCast(item) }, Add.merged);
+        _ = s.update(arena.allocator(), key, max_payload, Add{ .arena = arena.allocator(), .item = @intCast(item) }, Add.merged);
     }
 }
 

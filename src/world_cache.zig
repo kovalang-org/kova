@@ -217,7 +217,7 @@ pub const Cache = struct {
         if (c.writer == null) return;
         const w = &c.writer.?;
         for (c.aliases.keys(), c.aliases.values()) |fine, *local| w.add(.metadata, fine, local);
-        w.finish(c.a);
+        _ = w.finish(c.a);
         c.writer = null;
         c.aliases.clearRetainingCapacity();
         c.failed = true;

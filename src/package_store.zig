@@ -338,12 +338,14 @@ pub const Writer = struct {
         w.commit(key, bytes.len);
     }
 
-    /// Nothing but the small directory merge runs under the shard lock.
-    pub fn finish(w: *Writer, arena: A) void {
+    /// Nothing but the small directory merge runs under the shard lock. True
+    /// when the directory names the blocks. Either lock's bounded wait can
+    /// expire behind a stalled publisher: then nothing is published.
+    pub fn finish(w: *Writer, arena: A) bool {
         w.seal();
-        if ((w.n == 0 and w.inherited.len == 0) or w.package.db.stats().written -| w.written != w.parts + w.n) return;
-        const bytes = arena.alloc(u8, max_head) catch return;
-        w.package.heads.update(arena, w.package.head, max_head, Merge{ .writer = w, .out = bytes }, Merge.run);
+        if ((w.n == 0 and w.inherited.len == 0) or w.package.db.stats().written -| w.written != w.parts + w.n) return false;
+        const bytes = arena.alloc(u8, max_head) catch return false;
+        return w.package.heads.update(arena, w.package.head, max_head, Merge{ .writer = w, .out = bytes }, Merge.run);
     }
 };
 
@@ -441,7 +443,7 @@ test "package blocks: reopen by package, world and form, independent exact keys 
     var w = pkg.begin(root_a, "dictionary").?;
     w.add(.summary, first, "summary");
     w.add(.fragment, second, "fragment");
-    w.finish(a);
+    try t.expect(w.finish(a));
     f.db.close();
     f.db = bodies.Store.open(f.path, 256 << 20);
     const other = f.package(.image);
@@ -460,7 +462,7 @@ test "package blocks: reopen by package, world and form, independent exact keys 
     const before = f.db.stats();
     var patch = snapshot.patch();
     patch.add(.summary, second, "edit");
-    patch.finish(a);
+    try t.expect(patch.finish(a));
     const after = f.db.stats();
     try t.expectEqual(1, after.written - before.written);
     try t.expect(after.bytes_written - before.bytes_written < 256);
@@ -484,7 +486,7 @@ test "package blocks: maximum value, oversized record, split manifest and missin
     w.add(.summary, first, bytes[0..max_record]);
     w.add(.summary, second, bytes[0 .. max_record + 1]);
     w.add(.summary, root_b, "next");
-    w.finish(a);
+    try t.expect(w.finish(a));
     try t.expectEqual(4, f.db.stats().written);
     const s = pkg.open(a, root_a).?;
     try t.expectEqualSlices(u8, bytes, s.manifest);
@@ -520,12 +522,12 @@ test "package blocks: refuse damaged framing, wrong dictionary and low budget" {
     pkg.heads.shard_bytes = 64;
     var lost = pkg.begin(root_a, "m").?;
     lost.add(.metadata, first, "not enough directory space");
-    lost.finish(a);
+    try t.expect(!lost.finish(a));
     try t.expect(pkg.open(a, root_a) == null);
     pkg = f.package(.image);
     var w = pkg.begin(root_a, "m").?;
     w.add(.metadata, first, "body guards");
-    w.finish(a);
+    try t.expect(w.finish(a));
     const data = try a.dupe(u8, pkg.heads.get(a, pkg.head, max_head).?);
     for (0..data.len) |end| {
         var prefix: []const u8 = data[0..end];
@@ -542,7 +544,7 @@ test "package blocks: refuse damaged framing, wrong dictionary and low budget" {
     try t.expect(!indexBlock(&index, 0, &invalid));
 }
 
-fn concurrentWrite(pkg: Package, path: []const u8, root: Key, key: Key) void {
+fn concurrentWrite(pkg: Package, path: []const u8, root: Key, key: Key, published: *bool) void {
     var db = bodies.Store.open(path, 256 << 20);
     defer db.close();
     var state = std.heap.ArenaAllocator.init(t.allocator);
@@ -552,7 +554,7 @@ fn concurrentWrite(pkg: Package, path: []const u8, root: Key, key: Key) void {
     other.db = &db;
     var w = if (other.open(a, root)) |s| s.patch() else other.begin(root, &root).?;
     w.add(.summary, key, &key);
-    w.finish(a);
+    published.* = w.finish(a);
 }
 
 test "package blocks: concurrent patches and a new world survive the directory merge" {
@@ -562,19 +564,26 @@ test "package blocks: concurrent patches and a new world survive the directory m
     const pkg = f.package(.check);
     var w = pkg.begin(root_a, &root_a).?;
     w.add(.summary, root_a, "base");
-    w.finish(a);
+    try t.expect(w.finish(a));
+    const roots = [_]Key{ root_a, root_b };
+    const keys = [_]Key{ first, second };
+    var published: [roots.len][keys.len]bool = @splat(@splat(false));
     var group: std.Io.Group = .init;
     defer group.cancel(t.io);
-    for ([_]Key{ root_a, root_b }) |root| {
-        for ([_]Key{ first, second }) |key| try group.concurrent(t.io, concurrentWrite, .{ pkg, f.path, root, key });
+    for (roots, &published) |root, *row| {
+        for (keys, row) |key, *done| try group.concurrent(t.io, concurrentWrite, .{ pkg, f.path, root, key, done });
     }
     try group.await(t.io);
-    for ([_]Key{ root_a, root_b }) |root| {
-        const s = pkg.open(a, root).?;
+    // A publisher stalled past a bounded lock wait drops its own result (a
+    // later miss). The merge must keep every result that was published.
+    for (roots, published) |root, row| {
+        const s = pkg.open(a, root) orelse {
+            try t.expect(std.mem.allEqual(bool, &row, false));
+            continue;
+        };
         try t.expectEqualSlices(u8, &root, s.manifest);
         const index = s.load(a, .summary);
-        try t.expectEqualSlices(u8, &first, index.get(first).?);
-        try t.expectEqualSlices(u8, &second, index.get(second).?);
+        for (keys, row) |key, done| if (done) try t.expectEqualSlices(u8, &key, index.get(key).?);
     }
 }
 
@@ -585,12 +594,12 @@ test "package blocks: trim old patches without rewriting the base; keep two worl
     const pkg = f.package(.image);
     var w = pkg.begin(root_a, "").?;
     w.add(.fragment, first, "base");
-    w.finish(a);
+    try t.expect(w.finish(a));
     const base = pkg.open(a, root_a).?;
     for (0..max_blocks + 1) |i| {
         var patch = base.patch();
         patch.add(.fragment, @splat(@intCast(i + 10)), "edit");
-        patch.finish(a);
+        try t.expect(patch.finish(a));
     }
     const s = pkg.open(a, null).?;
     const index = s.load(a, .fragment);
@@ -602,7 +611,7 @@ test "package blocks: trim old patches without rewriting the base; keep two worl
     for ([_]Key{ root_b, second }) |root| {
         var fresh = pkg.begin(root, "other").?;
         fresh.add(.fragment, first, &root);
-        fresh.finish(a);
+        try t.expect(fresh.finish(a));
     }
     try t.expect(pkg.open(a, root_a) == null);
     try t.expect(pkg.open(a, root_b) != null);
@@ -635,7 +644,7 @@ test "package blocks: loader borrows the exact fragment, pool and optional test 
     try direct.writeAll(&digest);
     w.commit(first, direct.end);
     w.add(.fragment, second, expected.buffered());
-    w.finish(a);
+    try t.expect(w.finish(a));
     const index = pkg.open(a, root_a).?.load(a, .fragment);
     for ([_]Key{ first, second }, 0..) |key, i| {
         var restored: Pool = .{ .a = a, .pointer = pool.pointer };

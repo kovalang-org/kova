@@ -99,7 +99,7 @@ pub const Cache = struct {
         // unlike replacement, may have changed what they read.
         const after = c.runtime_file.stat(c.store.io) catch return;
         if (!sameFile(c.runtime_stat, after) or !c.current()) return;
-        c.store.update(c.passes.arena, c.passes.set, Passes.cap * Passes.record, &c.passes, Passes.merged);
+        _ = c.store.update(c.passes.arena, c.passes.set, Passes.cap * Passes.record, &c.passes, Passes.merged);
     }
 
     fn current(c: Cache) bool {
