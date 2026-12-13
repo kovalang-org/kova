@@ -344,7 +344,9 @@ const File = struct {
             } else continue;
             try w.pad(8);
             std.mem.writeInt(u32, out.items[infos + 4 * command ..][0..4], @intCast(out.items.len - starts_offset), .little);
-            const pages = std.math.divCeil(usize, seg.size, page) catch unreachable;
+            // dyld maps page_count pages from the file for page-in linking, even those
+            // with no chain. Counting zero-fill pages maps __LINKEDIT over __bss.
+            const pages = std.math.divCeil(usize, seg.backed, page) catch unreachable;
             if (pages > std.math.maxInt(u16)) return error.InvalidImage;
             try w.int(u32, @intCast(22 + 2 * pages));
             try w.int(u16, page);
