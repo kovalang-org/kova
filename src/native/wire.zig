@@ -70,8 +70,34 @@ pub const Program = struct {
     backend: support.IoBackend = .auto,
 };
 
+fn count(n: usize) !u32 {
+    return std.math.cast(u32, n) orelse error.NativeImageTooLarge;
+}
+
+// Reserve once per run of integers. writeInt through a Writer otherwise runs
+// a partial-write loop and a dynamic memcpy even for each two-byte field.
+inline fn putInts(w: *Writer, fields: anytype) !void {
+    comptime var len = 0;
+    inline for (fields) |v| len += @sizeOf(@TypeOf(v));
+    var bytes: [len]u8 = undefined;
+    comptime var at = 0;
+    inline for (fields) |v| {
+        const T = @TypeOf(v);
+        std.mem.writeInt(T, bytes[at..][0..@sizeOf(T)], v, .little);
+        at += @sizeOf(T);
+    }
+    // A streaming writer need not have room for a whole record.
+    if (w.unusedCapacityLen() < len) return w.writeAll(&bytes);
+    w.unusedCapacitySlice()[0..len].* = bytes;
+    w.advance(len);
+}
+
 pub fn putCount(w: *Writer, n: usize) !void {
-    try w.writeInt(u32, std.math.cast(u32, n) orelse return error.NativeImageTooLarge, .little);
+    try putInts(w, .{try count(n)});
+}
+
+pub fn putCountPair(w: *Writer, first: u32, second: usize) !void {
+    try putInts(w, .{ first, try count(second) });
 }
 
 pub fn putBytes(w: *Writer, b: []const u8) !void {
@@ -85,9 +111,7 @@ fn putName(w: *Writer, name: image.Name) !void {
 }
 
 fn putRange(w: *Writer, r: image.Range) !void {
-    try putCount(w, r.section);
-    try w.writeInt(u64, r.offset, .little);
-    try w.writeInt(u64, r.size, .little);
+    try putInts(w, .{ try count(r.section), @as(u64, r.offset), @as(u64, r.size) });
 }
 
 pub fn write(w: *Writer, req: Request) !void {
@@ -182,20 +206,20 @@ pub fn writeImageHead(w: *Writer, input: image.Image) !void {
 /// A fragment's sections, symbols and fixups; not `local_code` nor `inlined_digests`, which
 /// only the compiler's own comparisons read.
 pub fn writeFragment(w: *Writer, f: image.Fragment) !void {
-    try putCount(w, f.sections.len);
-    try putCount(w, f.symbols.len);
-    try putCount(w, f.fixups.len);
+    try putInts(w, .{ try count(f.sections.len), try count(f.symbols.len), try count(f.fixups.len) });
     for (f.sections) |s| {
-        try w.writeByte(@backingInt(s.permissions));
-        try w.writeByte(@backingInt(s.storage));
-        try w.writeByte(@intFromBool(s.pc_table));
-        try w.writeByte(@backingInt(s.alignment));
-        try w.writeInt(u64, s.zero_fill, .little);
-        try putBytes(w, s.bytes);
+        try putInts(w, .{
+            @as(u8, @backingInt(s.permissions)),
+            @as(u8, @backingInt(s.storage)),
+            @as(u8, @intFromBool(s.pc_table)),
+            @as(u8, @backingInt(s.alignment)),
+            @as(u64, s.zero_fill),
+            try count(s.bytes.len),
+        });
+        try w.writeAll(s.bytes);
     }
     for (f.symbols) |s| {
-        try w.writeByte(@backingInt(s.storage));
-        try w.writeByte(@backingInt(std.meta.activeTag(s.linkage)));
+        try putInts(w, .{ @as(u8, @backingInt(s.storage)), @as(u8, @backingInt(std.meta.activeTag(s.linkage))) });
         switch (s.linkage) {
             .local => |r| try putRange(w, r),
             .global, .exported => |d| {
@@ -206,11 +230,13 @@ pub fn writeFragment(w: *Writer, f: image.Fragment) !void {
         }
     }
     for (f.fixups) |r| {
-        try putCount(w, r.section);
-        try putCount(w, r.symbol);
-        try w.writeInt(u64, r.offset, .little);
-        try w.writeInt(u16, @backingInt(r.kind), .little);
-        try w.writeInt(i64, r.addend, .little);
+        try putInts(w, .{
+            try count(r.section),
+            try count(r.symbol),
+            @as(u64, r.offset),
+            @backingInt(r.kind),
+            r.addend,
+        });
     }
 }
 
@@ -383,14 +409,65 @@ test "wire round trip preserves linkage, TLS, signed addends and argv boundaries
     try std.testing.expectEqual(req.entry.program.argv.len, got.entry.program.argv.len);
     for (req.entry.program.argv, got.entry.program.argv) |want, actual| try std.testing.expectEqualStrings(want, actual);
     // Exact re-encoding checks every field, including sizes and symbol tags.
-    var again: Writer.Allocating = .init(a);
-    try write(&again.writer, got);
-    try std.testing.expectEqualSlices(u8, out.written(), again.written());
-    for (0..out.written().len) |cut| try std.testing.expectError(error.NativeWire, read(a, out.written()[0..cut]));
+    const space = try a.alloc(u8, out.written().len);
+    var again: Writer = .fixed(space);
+    try write(&again, got);
+    try std.testing.expectEqualSlices(u8, out.written(), again.buffered());
+    for (0..space.len) |cut| {
+        space[cut] = ~out.written()[cut];
+        var short: Writer = .fixed(space[0..cut]);
+        try std.testing.expectError(error.WriteFailed, write(&short, got));
+        try std.testing.expectEqual(~out.written()[cut], space[cut]);
+        try std.testing.expectError(error.NativeWire, read(a, out.written()[0..cut]));
+    }
     try out.writer.writeByte(0);
     try std.testing.expectError(error.NativeWire, read(a, out.written()));
     out.written()[6] +%= 1;
     try std.testing.expectError(error.NativeWire, read(a, out.written()[0 .. out.written().len - 1]));
+}
+
+test "a streamed fragment hashes the same little-endian bytes at every buffer boundary" {
+    if (@bitSizeOf(usize) != 64) return error.SkipZigTest;
+    const f: image.Fragment = .{
+        .sections = &.{},
+        .symbols = &.{},
+        .fixups = &.{.{
+            .section = 0x04030201,
+            .symbol = 0x08070605,
+            .offset = 0x100f0e0d0c0b0a09,
+            .kind = @fromBackingInt(0x1211),
+            .addend = -2,
+        }},
+    };
+    const expected = "\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00" ++
+        "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10" ++
+        "\x11\x12\xfe\xff\xff\xff\xff\xff\xff\xff";
+    const Blake3 = std.crypto.hash.Blake3;
+    var want: [32]u8 = undefined;
+    Blake3.hash(expected, &want, .{});
+    var buf: [expected.len]u8 = undefined;
+    for (0..buf.len + 1) |capacity| {
+        var stream: Writer.Hashing(Blake3) = .init(buf[0..capacity]);
+        try writeFragment(&stream.writer, f);
+        if (capacity == buf.len) try std.testing.expectEqualSlices(u8, expected, stream.writer.buffered());
+        try stream.writer.flush();
+        var got: [32]u8 = undefined;
+        stream.hasher.final(&got);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+    }
+}
+
+test "grouped counts reject values wider than the wire" {
+    if (@bitSizeOf(usize) <= 32) return error.SkipZigTest;
+    const oversized = std.math.maxInt(u32) + 1;
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try std.testing.expectError(error.NativeImageTooLarge, putCountPair(&w, 1, oversized));
+    try std.testing.expectError(error.NativeImageTooLarge, writeFragment(&w, .{
+        .sections = &.{},
+        .symbols = &.{},
+        .fixups = &.{.{ .section = 0, .symbol = oversized, .offset = 0, .kind = @fromBackingInt(0) }},
+    }));
 }
 
 test "wire table budget is cumulative" {

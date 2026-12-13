@@ -139,11 +139,10 @@ fn encode(w: *std.Io.Writer, f: image.Fragment, pool: *const Pool) !usize {
         const id = std.fmt.parseInt(u64, name.spelling, 16) catch unreachable;
         const s = pool.objects.keys()[pool.spelled.get(id).?];
         try wire.putBytes(w, s.bytes);
-        try wire.putCount(w, s.alignment);
-        try wire.putCount(w, s.texts.len);
+        try wire.putCountPair(w, s.alignment, s.texts.len);
         for (s.texts) |t| {
-            try wire.putCount(w, t.offset);
-            try wire.putBytes(w, t.bytes);
+            try wire.putCountPair(w, t.offset, t.bytes.len);
+            try w.writeAll(t.bytes);
         }
     }
     return wire_len;
