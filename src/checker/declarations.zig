@@ -1134,13 +1134,13 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         types.std_decls = old.std_decls;
         types.static_self = old.static_self;
         types.lines = old.lines;
-        types.files = try std.mem.concat(arena, FileScope, &.{ files, old.files });
+        types.files = try @import("std_prefix.zig").privateFiles(arena, files, old.files);
         types.made.parent = &old.made;
         types.type_spellings.parent = &old.type_spellings;
         types.constant_spellings.parent = &old.constant_spellings;
         types.defaults.values.parent = &old.defaults.values;
         types.c_fns = try old.c_fns.clone(arena);
-        types.fn_entries = try old.fn_entries.clone(arena);
+        std.debug.assert(old.fn_entries.items.len == 0);
     }
     // The fields each declares: a struct's own, or each variant's of an enum; and its type
     // parameters.
@@ -1393,6 +1393,8 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
         by_name.parent = &base.by_name;
         operators.parent = &base.operators;
         try sigs.appendSlice(arena, base.allSigs());
+        // Diagnostic indices are local to the declaration check.
+        for (sigs.items) |*sig| sig.single_type_params = &.{};
     }
     // Source references are local to this run. Synthetic slots have none.
     var fn_decls: std.ArrayList(*const ast.Fn) = .empty;
@@ -2764,7 +2766,7 @@ pub fn checkAndPublishBody(
     var job: @import("type_job.zig").Job = .{ .scratch = scratch };
     var type_diags: diag.List = .{ .arena = arena };
     var local: Types = undefined;
-    const view = try job.begin(table, &local, workspace, &type_diags, if (root.test_) null else root.ordinal);
+    const view = try job.begin(table, &local, workspace, &type_diags);
     defer workspace.list = local.list;
     const live = table.list.diags;
     // A deferred body used one stream for both kinds of error; keep that order.
@@ -2816,6 +2818,8 @@ pub fn checkBody(
     header: Checker.Header,
 ) !BodyResult {
     std.debug.assert(table.list.job != null);
+    // A consumer never checks library source, even on a fragment miss.
+    std.debug.assert(table.prefix == null or !file.src.in_std);
     const err_expr = try arena.create(C.Expr);
     err_expr.* = .{ .type = .err, .kind = .{ .bool = false } };
     var c: Checker = .{ .arena = arena, .body_scratch = body_scratch, .facts_rows = facts_rows, .diags = diags, .warnings = warnings, .src = file.src, .file = file, .table = table, .sig = sig, .facts_key = .{ .root = root }, .err_expr = err_expr, .header = header, .statement = .{ .body = stmts, .text = file.src.text[start..@min(close + 1, file.src.text.len)] } };

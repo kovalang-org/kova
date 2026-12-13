@@ -86,6 +86,7 @@ pub const StdInputs = struct {
     texts: *const StdTexts,
     internals: []const []const u8,
     entries: [std_files.len]?Input = @splat(null),
+    prefix: ?checker.StdPrefix = null,
 
     const Input = struct { src: diag.Source, tokens: []const lexer.Token };
 
@@ -166,18 +167,38 @@ pub const StdUnits = struct {
         return units;
     }
 
-    /// Each attempt owns its trees and headers. With a closed library the
-    /// reach walk selects link inputs only, never declarations or imports.
+    /// Make a prefix only from the embedded library. The producer's pending
+    /// bodies are read independently, including each body's C literals.
+    fn prepare(s: *StdUnits, arena: Allocator) !?checker.StdPrefix {
+        const c = s.c.?;
+        if (s.inputs) |inputs| if (inputs.prefix) |p| {
+            if (p.table.list.target.eql(c.target)) return p;
+        };
+        const a = if (s.inputs) |inputs| inputs.arena else arena;
+        var reader: StdC = .{ .io = c.io, .env = c.env, .target = c.target };
+        var producer: StdUnits = .{ .c = &reader };
+        var diags: diag.List = .{ .arena = a };
+        const units = try a.alloc(checker.Unit, std_files.len);
+        for (units, 0..) |*u, k| u.* = try producer.unit(a, &diags, k);
+        if (diags.items.items.len != 0) return null;
+        const prefix = try checker.prepareStd(a, units, std_modules, c.target);
+        if (s.inputs) |inputs| inputs.prefix = prefix;
+        return prefix;
+    }
+
+    /// A retry keeps only immutable library rows. With a closed library the
+    /// reach walk selects link inputs and the bodies for a complete retry,
+    /// never declarations or imports.
     pub fn checkingInput(s: *StdUnits, arena: Allocator, diags: *diag.List, files: []const checker.Unit, options: *checker.CheckOptions, split: bool) ![]const checker.Unit {
-        if (split) {
-            s.with_c = @splat(true);
-            const whole = try s.every(arena, diags);
+        if (split and options.std_prefix == null and options.purpose == .fast) options.std_prefix = try s.prepare(arena);
+        if (options.std_prefix) |prefix| {
+            for (&s.parsed, prefix.units) |*slot, u| slot.* = u;
             var link: std.ArrayList([]const u8) = .empty;
-            if (options.emit) {
+            if (options.emit or options.purpose == .complete) {
                 try s.demand(arena, diags, files);
                 for (std_modules, s.reach) |path, live| if (live) try link.append(arena, path);
             }
-            options.std_prefix = .{ .units = whole, .link = link.items };
+            options.std_link = link.items;
             return files;
         }
         const lib = if (options.purpose == .errors) try s.every(arena, diags) else try s.reached(arena, diags, files);
@@ -378,20 +399,36 @@ fn testStdUnits(arena: Allocator, tmp: std.testing.TmpDir) !StdUnits {
     return .{ .c = c };
 }
 
-test "library signature IDs include the same synthetic slots before different packages" {
+test "two packages in either order share read-only library templates and synthetic slots" {
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const pages = std.heap.page_allocator;
+    const bytes = try pages.alloc(u8, 192 * 1024 * 1024);
+    defer pages.free(bytes);
+    var storage = std.heap.FixedBufferAllocator.init(bytes);
+    var producer = try testStdUnits(storage.allocator(), tmp);
+    const prefix = (try producer.prepare(storage.allocator())).?;
+    // host: trap even a temporary write through a nested slice of the prefix.
+    const protect = std.c.mprotect;
+    try std.testing.expectEqual(0, protect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, .{ .READ = true }));
+    defer std.debug.assert(protect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, .{ .READ = true, .WRITE = true }) == 0);
     var baseline: ?[]const @import("../checked.zig").Function = null;
     var keys: []const @import("../checker/fingerprints.zig").Body = &.{};
     // main is the first package function in both. Reader and get also name
     // library declarations; the second file needs its own twin and slots.
-    for ([_][]const u8{
+    const programs = [_][]const u8{
         "fn main() {}\n",
         \\import std
+        \\import std::json
+        \\import std::serde
         \\fn main() {
+        \\    var users = List<User>.new()
+        \\    users->push(User{ .. })
+        \\    users->sort_by(fn(a: User, b: User) bool { return a.id < b.id })
+        \\    if json::serialize(users).error != null { panic("bad result") }
         \\    let f = max
         \\    f()
         \\    var x = Reader{ .. }
@@ -399,6 +436,8 @@ test "library signature IDs include the same synthetic slots before different pa
         \\    let y: Reader = x + x
         \\    if total(x, y) != 9 { panic("bad total") }
         \\}
+        \\struct User implements std::Cleanup, serde::Serialize { id: u32 = 7 #key("id") }
+        \\fn (_: mut User)->cleanup() {}
         \\pub fn max() {}
         \\pub interface Sink extends std::Writer {}
         \\interface Counted { fn (r: Self).size() u32 }
@@ -412,14 +451,55 @@ test "library signature IDs include the same synthetic slots before different pa
         \\fn (a: Reader) + (b: Reader) Reader { return Reader{ n: a.n + b.n } }
         \\fn total<T: Sized>(a: T, b: T) u32 { return a.size() + b.size() }
         \\
-    }) |text| {
+    };
+    // Only a test reaches C, through a library function taken as a value.
+    const test_src = try diag.Source.init(a, "probe.test.kova",
+        \\import std::math
+        \\struct Phase { angle: f64 = math::PI }
+        \\test "sine" {
+        \\    let sine: fn(f64) f64 = math::sin
+        \\    let phase = Phase{ .. }
+        \\    if sine(phase.angle) > 1.0 { panic("bad sine") }
+        \\}
+        \\
+    );
+    var counts: [2]?usize = @splat(null);
+    for ([_]?usize{ 0, 1, null, 1, 0 }) |attempt| {
+        const which = attempt orelse {
+            // A diagnostic retry between builds has its own layout and blame.
+            var errors: diag.List = .{ .arena = a };
+            const big = try diag.Source.init(a, "big.kova", "pub struct Big { items: [1125899906842624]u8 }\n");
+            const file = try parser.parse(a, &big, &errors);
+            _ = try checker.check(a, &.{.{ .src = &big, .file = file }}, std_modules, &errors, .{ .purpose = .errors, .require_std = true, .std_prefix = prefix }, "probe");
+            try std.testing.expectEqual(1, errors.items.items.len);
+            try std.testing.expectEqualStrings("type-too-big", errors.items.items[0].name);
+            try std.testing.expectEqualStrings(big.name, errors.items.items[0].file);
+
+            // After an unrelated error a complete check judges marks even
+            // on functions no entry calls. The library callee is not unknown.
+            const marks = try diag.Source.init(a, "marks.kova",
+                \\import std::ascii
+                \\#c(never_blocks)
+                \\pub fn digit(b: u8) bool { return ascii::is_digit(b) }
+                \\
+            );
+            errors.items.clearRetainingCapacity();
+            var retry = try testStdUnits(a, tmp);
+            var opts: checker.CheckOptions = .{ .purpose = .complete, .require_std = true, .std_prefix = prefix };
+            const input = try retry.checkingInput(a, &errors, &.{.{ .src = &marks, .file = try parser.parse(a, &marks, &errors) }}, &opts, true);
+            _ = try checker.check(a, input, std_modules, &errors, opts, "probe");
+            try std.testing.expectEqual(1, errors.items.items.len);
+            try std.testing.expectEqualStrings("c-call-mark", errors.items.items[0].name);
+            continue;
+        };
         var diags: diag.List = .{ .arena = a };
-        const src = try diag.Source.init(a, "main.kova", text);
+        const src = try diag.Source.init(a, "main.kova", programs[which]);
         var typed: checker.Typed = .{ .arena = a };
         const unit: checker.Unit = .{ .src = &src, .file = try parser.parse(a, &src, &diags), .typed = &typed };
         var all = try testStdUnits(a, tmp);
-        var opts: checker.CheckOptions = .{ .purpose = .fast, .require_std = true, .emit = true };
-        const input = try all.checkingInput(a, &diags, &.{unit}, &opts, true);
+        var opts: checker.CheckOptions = .{ .purpose = .fast, .require_std = true, .emit = true, .export_facts = true, .std_prefix = prefix };
+        const own = [_]checker.Unit{ unit, .{ .src = &test_src, .file = try parser.parse(a, &test_src, &diags) } };
+        const input = try all.checkingInput(a, &diags, own[0 .. 1 + which], &opts, true);
         const hashes = @import("../result_hashes.zig");
         var dump: hashes.State = .{ .a = a, .dumping = true };
         hashes.active = &dump;
@@ -428,14 +508,24 @@ test "library signature IDs include the same synthetic slots before different pa
         for (diags.items.items) |d| std.debug.print("{s}:{d}: {s}\n", .{ d.file, d.line, d.message });
         try std.testing.expectEqual(0, diags.items.items.len);
         const main_id = module.?.main.?;
+        try std.testing.expectEqual(which, module.?.tests.len);
+        try std.testing.expectEqual(which, module.?.c_headers.len);
+        if (which == 1) {
+            const names = module.?.c_headers[0].names;
+            try std.testing.expectEqual(1, names.len);
+            try std.testing.expectEqualStrings("kova_math_sin", names[0]);
+        }
+        const n = module.?.allFunctions().len;
+        try std.testing.expectEqual(counts[which] orelse n, n);
+        counts[which] = n;
         try std.testing.expectEqualStrings("-\tmain.kova\tmain", dump.keys.?.body(main_id).label orelse "");
         const lib = module.?.allFunctions()[0..main_id];
         try std.testing.expect(lib.len > 0);
         for (lib) |f| if (std.mem.eql(u8, f.name, "run_program")) try std.testing.expect(!f.reached);
         const bodies = dump.keys.?.bodies.items[0..main_id];
         if (baseline) |before| {
-            try std.testing.expectEqual(1, typed.entries.items.len);
-            try std.testing.expectEqualStrings("fn()", typed.entries.items[0].type);
+            try std.testing.expectEqual(which, typed.entries.items.len);
+            if (which != 0) try std.testing.expectEqualStrings("fn()", typed.entries.items[0].type);
             try std.testing.expectEqual(before.len, lib.len);
             for (keys, bodies) |x, y| try std.testing.expectEqual(x.key, y.key);
             for (before, lib) |x, y| {

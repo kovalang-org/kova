@@ -439,9 +439,13 @@ pub const Unchecked = struct {
 
     /// Typed uses in bodies checked by the endless-call checkpoint, by signature index.
     generic_uses: [][]const GenericUse,
+    written_source: ?[]const u8 = null,
 
     /// `decl` null: a body the compiler writes (`Signature.written`), in `file`'s names.
-    const Body = struct { file: *const FileScope, decl: ?ast.Fn };
+    pub const Body = union(enum) {
+        source: struct { file: *const FileScope, decl: ?ast.Fn },
+        template: *const std_prefix.Template,
+    };
 
     /// Whether the body of function `i` is still unchecked.
     pub fn pending(u: *const Unchecked, i: u32) bool {
@@ -461,7 +465,7 @@ pub const Unchecked = struct {
     pub fn link(u: *Unchecked, f: *C.Function, record: @import("std_pack.zig").Record, i: u32, args: []const Type) !void {
         const F = @import("facts.zig");
         const sig = u.table.sigAt(i);
-        const locals = if (args.len == 0) f.body.locals else try paramLocals(u.arena, sig.*);
+        const locals = if (args.len == 0 and i >= u.table.written.start) f.body.locals else try paramLocals(u.arena, sig.*);
         const values = try u.arena.alloc(F.ValueRow, locals.len);
         for (locals, values, record.modes[1..]) |*l, *v, mode| {
             if (args.len != 0) l.type = try u.table.list.subst(l.type, sig.type_params, args);
@@ -489,8 +493,12 @@ pub const Unchecked = struct {
         // body) belongs to its own key, not to the caller that demanded it.
         const observation = try @import("result_hashes.zig").watch(.{ .function = i }, "deferred");
         defer if (observation) |watcher| watcher.end();
-        const b = u.bodies[i].?;
+        const body = u.bodies[i].?;
         u.bodies[i] = null;
+        if (body == .template) return body.template.load(u, C.functionRow(functions, i), i);
+        std.debug.assert(i >= u.table.written.start);
+        const b = body.source;
+        u.written_source = null;
         // A body left empty, below, is unknown too.
         const was = u.erred[i];
         const errors = u.diags.items.items.len;
@@ -510,6 +518,7 @@ pub const Unchecked = struct {
         var written_file: FileScope = undefined;
         const file = if (b.decl == null) blk: {
             written_file = try wire.fileOf(u.arena, u.table, i, b.file) orelse return &.{};
+            u.written_source = written_file.src.text;
             if (@import("result_hashes.zig").active) |dump| dump.keys.?.body(i).includeWrittenSource(written_file.src.text);
             break :blk &written_file;
         } else b.file;
@@ -541,10 +550,26 @@ pub const Unchecked = struct {
     }
 };
 
+const std_prefix = @import("checker/std_prefix.zig");
+pub const StdPrefix = std_prefix.Prefix;
+
+pub fn prepareStd(arena: Allocator, input: []const Unit, std_modules: []const []const u8, target: @import("target.zig").Target) !?StdPrefix {
+    const hashes = @import("result_hashes.zig");
+    const active = hashes.active;
+    hashes.active = null;
+    defer hashes.active = active;
+    const diags = try arena.create(diag.List);
+    diags.* = .{ .arena = arena };
+    var result: ?StdPrefix = null;
+    _ = try checkImpl(arena, input, std_modules, diags, .{ .purpose = .fast, .require_std = true, .emit = true, .export_facts = true, .target = target }, "", &result);
+    return result;
+}
+
 pub const CheckOptions = struct {
     /// Whole embedded library, separate from the package. Only link inputs
     /// are selected by module demand; it never filters the declaration rows.
-    std_prefix: ?struct { units: []const Unit, link: []const []const u8 } = null,
+    std_prefix: ?StdPrefix = null,
+    std_link: []const []const u8 = &.{},
     pack: ?*const @import("std_pack.zig").Installed = null,
     std_roots: ?*@import("checker/std_demand.zig").Roots = null,
     export_facts: bool = false,
@@ -724,19 +749,17 @@ fn passOne(arena: Allocator, input: []const Unit, std_modules: []const []const u
 /// rewrites the trees of `units` and adds to their `c.h`s (`c_header.Header.used`): a second
 /// check is of units of its own.
 pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const u8, diags: *diag.List, options: CheckOptions, library: []const u8) !?C.Module {
+    return checkImpl(arena, input, std_modules, diags, options, library, null);
+}
+
+fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const u8, diags: *diag.List, options: CheckOptions, library: []const u8, producing: ?*?StdPrefix) !?C.Module {
     if (options.facts_census) |count| count.begin(arena);
     defer if (options.facts_census) |count| count.end();
     const purpose = options.purpose;
     const start = diags.items.items.len;
     defer if (start > 0) @import("checker/match.zig").applyIfLetEdits(input, diags.items.items[0..start]);
-    // The prefix owns its scopes and indexes. Every attempt, including an
-    // error retry, starts with fresh trees and its own mutable type store.
-    const prefix = if (options.std_prefix) |lib|
-        try passOne(arena, lib.units, std_modules, diags, options, null) orelse return null
-    else
-        null;
-    defer if (prefix) |p| p.deinit();
-    const collected = try passOne(arena, input, std_modules, diags, options, if (prefix) |p| &p.table else null) orelse return null;
+    const prefix = options.std_prefix;
+    const collected = try passOne(arena, input, std_modules, diags, options, if (prefix) |p| p.table else null) orelse return null;
     defer collected.deinit();
     const table = &collected.table;
     const units = table.units;
@@ -754,10 +777,13 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     } else true) options.pack else null;
     const linked = if (pack) |lib| blk: {
         const rows = try arena.alloc(?@import("std_pack.zig").Record, table.sigCount());
-        for (table.allSigs(), rows) |sig, *row| {
+        for (table.allSigs(), rows, 0..) |sig, *row, i| {
+            // A package constraint can copy a library signature, including
+            // its source. Only IDs inside the prefix have frozen symbols.
+            const in_library = if (prefix) |p| i < p.stubs.len else sig.src.in_std;
             // Operators still need their graphs for development inlining.
-            row.* = if (sig.src.in_std and sig.type_params.len == 0 and sig.kind != .dispatch and sig.operator == null)
-                lib.function(try body_identity.function(arena, table.types(), sig, runtimeBody(sig.src, sig) != null))
+            row.* = if (in_library and sig.type_params.len == 0 and sig.kind == .declared and sig.operator == null)
+                lib.function(if (prefix) |p| p.stubs[i].identity else try body_identity.function(arena, table.types(), sig, runtimeBody(sig.src, sig) != null))
             else
                 null;
         }
@@ -788,7 +814,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     const writes = for (table.allSigs()) |sig| {
         if (sig.written) break true;
     } else false;
-    const later_on = purpose == .errors or lazy or writes;
+    const later_on = purpose == .errors or lazy or writes or prefix != null;
     const generic_uses = try arena.alloc([]const GenericUse, table.sigCount());
     @memset(generic_uses, &.{});
     var later: Unchecked = .{ .pack = pack, .linked = linked, .generic_uses = generic_uses, .arena = arena, .body_scratch = &body_scratch, .diags = diags, .table = table, .bodies = if (later_on) try arena.alloc(?Unchecked.Body, table.sigCount()) else &.{}, .skips_std = purpose == .errors, .erred = try arena.alloc(bool, table.sigCount()), .test_erred = try arena.alloc(bool, table.test_io.len) };
@@ -800,6 +826,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     @memset(later.test_erred, declarations_erred);
     var functions: std.ArrayList(C.Function) = .empty;
     try functions.resize(arena, table.sigCount());
+    if (prefix) |p| try p.install(&later, functions.items);
     var tests: std.ArrayList(C.Test) = .empty;
     var next_fn: u32 = 0;
     // Whether a body other than the function's own calls it, and whether its own does.
@@ -849,7 +876,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     // Only the file's import checks need a set. Reuse it across files; bodies list
     // their module references just like their type and constant references.
     var names = try ModuleSet.initEmpty(arena, if (files.len == 0) 0 else files[0].modules.paths.len);
-    for (units, files) |unit, *file| {
+    for (units[0..input.len], files[0..input.len]) |unit, *file| {
         // A missing import is reported once per file and module, at its first use. The
         // message names the module.
         const modules = file.modules;
@@ -874,7 +901,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                     std.debug.assert(sig.src == unit.src);
                     next_fn += 1;
                     const unchecked = (purpose == .errors or lazy) and unit.src.in_std;
-                    if (unchecked and (lazy or sig.type_params.len > 0)) later.bodies[self.?] = .{ .file = file, .decl = f };
+                    if (unchecked and (lazy or sig.type_params.len > 0)) later.bodies[self.?] = .{ .source = .{ .file = file, .decl = f } };
                     // With statements missing, even the flow after a nested block is unknown.
                     const checked = if (unchecked or f.body_incomplete) null else try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(self.?) }, sig, f.params, null, f.body, f.end, f.start, f.end, f.pending, headerOfFn(unit.src.text, f));
                     result = checked orelse .{ .body = .{ .locals = try paramLocals(arena, sig.*), .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} };
@@ -1015,13 +1042,13 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
     // interface calls through a table, and one of a constraint, or one an interface requires
     // of the type itself, is never compiled, since each call names the type argument's
     // function once the instance is made.
-    std.debug.assert(next_fn == table.written.count());
-    for (table.allSigs(), 0..) |sig, i| {
+    std.debug.assert(next_fn == table.written.end - table.written.start);
+    for (table.allSigs()[table.written.start..], table.written.start..) |sig, i| {
         if (table.written.contains(i)) continue;
         called[i] = true;
-        if (sig.written) later.bodies[i] = .{ .file = for (files) |*file| {
+        if (sig.written) later.bodies[i] = .{ .source = .{ .file = for (files) |*file| {
             if (file.src == sig.src) break file;
-        } else unreachable, .decl = null };
+        } else unreachable, .decl = null } };
         C.functionRow(functions.items, i).* = .{
             .identity = if (options.emit) try body_identity.function(arena, table.types(), sig, false) else null,
             .owner = table.typeAt(sig.owner.?).name,
@@ -1040,6 +1067,11 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
                 null,
             .body = .{ .locals = try paramLocals(arena, sig), .stmts = &.{} },
         };
+    }
+
+    if (producing) |out| {
+        out.* = try std_prefix.freeze(&later, input, functions.items);
+        return null;
     }
 
     // The functions the tests and `main` reach through the calls their bodies write. What
@@ -1066,10 +1098,18 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
         try demand.resolve(arena, table, functions.items);
         for (C.functionRows(functions.items), 0..) |f, i| if (!f.generic and !f.dispatch) try roots.append(arena, @intCast(i));
     }
-    const checking: ?*Unchecked = if (lazy) &later else null;
+    // A complete retry judges C marks even on uncalled functions. As on
+    // the source path, their callees in selected modules must be known,
+    // not marked reached: pending bodies count as possible C calls.
+    if (prefix != null and purpose == .complete) {
+        for (table.allSigs()[0..table.written.prefix_end], 0..) |sig, i| {
+            if (isOneOf(sig.src.module, options.std_link)) fn_calls[i] = try later.check(functions.items, @intCast(i));
+        }
+    }
+    const checking: ?*Unchecked = if (lazy or (prefix != null and purpose == .complete)) &later else null;
     try walk(arena, reached, &roots, fn_calls, checking, functions.items);
     // `std`'s hashes, which the C calls where a body hashes (below), and what they call.
-    if (lazy) if (table.hashing) |h| {
+    if (checking != null) if (table.hashing) |h| {
         const seen = try arena.alloc(bool, table.sigCount());
         @memset(seen, false);
         var hashes: std.ArrayList(u32) = .empty;
@@ -1256,7 +1296,7 @@ pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const
             try roots.appendSlice(arena, fn_calls[i]);
         }
     };
-    const module: C.Module = .{ .pack = pack, .types = types, .functions = functions.items, .tests = tests.items, .main = entry, .tables = made.tables, .thunks = made.thunks, .fn_entries = try @import("checker/fn_pointers.zig").entries(arena, table.list), .hashing = table.hashing, .c_headers = try c_names.headers(arena, files, table.list, if (options.std_prefix) |lib| lib.link else null), .constants = export_consts };
+    const module: C.Module = .{ .pack = pack, .types = types, .functions = functions.items, .tests = tests.items, .main = entry, .tables = made.tables, .thunks = made.thunks, .fn_entries = try @import("checker/fn_pointers.zig").entries(arena, table.list), .hashing = table.hashing, .c_headers = try c_names.headers(arena, files, table.list, if (prefix != null) options.std_link else null), .constants = export_consts };
     if (audit) |dump| {
         if (dump.cache) |cache| if (cache.summaries.count() != 0) {
             // The growable type list is freed on return. A fragment miss still

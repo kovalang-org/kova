@@ -125,6 +125,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`slice_length.zig`](checker/slice_length.zig) — Length facts about checked slice expressions, shared by the checker and lowering.
 - [`statements.zig`](checker/statements.zig) — Statements: `stmt`, discarded values, locals, assignment, `return`, `try`.
 - [`std_demand.zig`](checker/std_demand.zig) — Resolve the generated code pack roots in the standard library's own declarations.
+- [`std_prefix.zig`](checker/std_prefix.zig) — Checked library rows before specialization, and the effects of demanding one.
 - [`tables.zig`](checker/tables.zig) — Tables: what pass 1 fills and every body reads: modules, file scopes, signatures, interfaces, constants; C names.
 - [`twins.zig`](checker/twins.zig) — `#also_mut` declares a writable signature beside the written read-only one.
 - [`type_args.zig`](checker/type_args.zig) — Type arguments written after a function's name (design/generics.md, Interfaces and generics): a function with a type parameter of its own that no parameter's type holds (`unheld`) is named with every one of its own, in order, called or as a value: `json::deserialize<Order>(text)`, `let read = make<Order>`, `Pair<u32, u8>.make<Order>()`.

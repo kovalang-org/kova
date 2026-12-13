@@ -74,7 +74,7 @@ pub const Job = struct {
     headers: std.AutoHashMapUnmanaged(*Header, Usage) = .empty,
     function_values: std.ArrayList(u32) = .empty,
 
-    pub fn begin(j: *Job, base: *const Table, local: *Types, workspace: *Workspace, diags: *diag.List, function: ?u32) !Table {
+    pub fn begin(j: *Job, base: *const Table, local: *Types, workspace: *Workspace, diags: *diag.List) !Table {
         const from = base.list;
         std.debug.assert(from.ready and from.fns_ready and from.blame == null and from.filling.items.len == 0 and from.refill.items.len == 0);
         j.prefix = from.typeSlice().len;
@@ -104,7 +104,9 @@ pub const Job = struct {
             .fn_entries = try from.fn_entries.clone(j.scratch),
         };
         workspace.list = .empty;
-        return base.forJob(local, function);
+        var view = base.*;
+        view.list = local;
+        return view;
     }
 
     /// Transfer a completed serial job before consuming its body or diagnostics.
@@ -187,7 +189,7 @@ pub const Usage = struct {
 pub fn discard(base: *const Table, scratch: Allocator, local: *Types, job: *Job, diags: *diag.List) !Table {
     var workspace: Workspace = .{ .allocator = scratch };
     job.* = .{ .scratch = scratch };
-    const view = try job.begin(base, local, &workspace, diags, null);
+    const view = try job.begin(base, local, &workspace, diags);
     job.workspace = null;
     return view;
 }
@@ -215,7 +217,7 @@ test "a discarded body cannot establish an instance's source location or claim a
     var workspace: Workspace = .{ .allocator = arena };
     var job: Job = .{ .scratch = arena };
     var local: Types = undefined;
-    _ = try job.begin(&table, &local, &workspace, &trial, null);
+    _ = try job.begin(&table, &local, &workspace, &trial);
     local.spot = .{ .diags = &trial, .src = &synthetic, .at = 17 };
     const large = try local.array(1 << 50, .u8);
     try std.testing.expectEqual(&synthetic, local.typeAt(large.namedIndex().?).seen.?.src);
@@ -227,7 +229,7 @@ test "a discarded body cannot establish an instance's source location or claim a
 
     var accepted: diag.List = .{ .arena = arena };
     job = .{ .scratch = arena };
-    _ = try job.begin(&table, &local, &workspace, &accepted, null);
+    _ = try job.begin(&table, &local, &workspace, &accepted);
     local.spot = .{ .diags = &accepted, .src = &real, .at = 7 };
     try std.testing.expectEqual(large, try local.array(1 << 50, .u8));
     _ = try local.instance(1, &.{deep});

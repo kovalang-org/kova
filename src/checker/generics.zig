@@ -981,7 +981,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *std.ArrayL
                 m.instance = x;
                 m.marks.active = m.validate_marks;
                 const defaults = @import("field_defaults.zig");
-                const uses = defaults.usesOf(m.table, m.table.sigAt(x.func));
+                const uses = defaults.usesOf(m.table, x.func);
                 const errors = m.table.list.diags.items.items.len;
                 try defaults.resolveUses(m.table, uses, m.from, m.to, &bindings);
                 const body = try m.walkBody(C.functionRow(m.functions.items, x.func).body, m.emit and f.reached, &bindings);

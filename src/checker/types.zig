@@ -471,7 +471,9 @@ pub const Types = struct {
     /// two are one (`fn_pointers.one`), which is no hash key, but no other type is scanned.
     c_fns: std.ArrayList(u32) = .empty,
     /// Each named function given an entry of an `export fn` type (`fn_pointers.zig`, `C.FnEntry`).
-    fn_entries: std.ArrayList(struct { target: C.FnEntry.Target, type: Type, symbol: []const u8 }) = .empty,
+    fn_entries: std.ArrayList(FnEntry) = .empty,
+
+    pub const FnEntry = struct { target: C.FnEntry.Target, type: Type, symbol: []const u8 };
 
     pub const typeAt = @import("tables.zig").storedTypeAt;
     pub const allTypes = @import("tables.zig").storedTypes;

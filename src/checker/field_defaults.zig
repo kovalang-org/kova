@@ -7,7 +7,6 @@ const Type = C.Type;
 const diag = @import("../diag.zig");
 const Checker = @import("../checker.zig").Checker;
 const Table = @import("tables.zig").Table;
-const Signature = @import("tables.zig").Signature;
 const Field = @import("types.zig").TypeInfo.Field;
 const Default = @import("types.zig").TypeInfo.FieldDefault;
 const exprs = @import("exprs.zig");
@@ -17,9 +16,9 @@ const Key = struct { owner: Type, default: *const Default };
 pub const State = struct {
     values: @import("type_job.zig").Overlay(std.AutoHashMapUnmanaged(Key, *C.Expr), Key, *C.Expr) = .empty,
 
-    /// Omitted fields of open types in each checked generic body, indexed
-    /// here so their concrete constants can be resolved without a body walk.
-    uses: std.AutoHashMapUnmanaged(*const Signature, std.ArrayList(Use)) = .empty,
+    /// By signature ID, stable across copies of the signature table. Each
+    /// open_value is an expression in that template, including nested anons.
+    uses: std.AutoHashMapUnmanaged(u32, std.ArrayList(Use)) = .empty,
 };
 
 const Use = struct { owner: Type, default: *Default, open_value: *const C.Expr };
@@ -144,16 +143,17 @@ pub fn use(c: *Checker, owner: Type, field: Field, index: usize, at: u32, slot: 
         slot.* = open_value;
         var outer = c;
         while (outer.statement.enclosing) |parent| outer = parent;
-        const sig = outer.iter.sig orelse outer.sig orelse return;
+        if (outer.sig == null) return;
         const arena = if (c.table.list.job) |job| job.scratch else c.arena;
-        const entry = try c.table.list.defaults.uses.getOrPut(arena, sig);
+        const entry = try c.table.list.defaults.uses.getOrPut(arena, outer.facts_key.root.ordinal);
         if (!entry.found_existing) entry.value_ptr.* = .empty;
         try entry.value_ptr.append(arena, .{ .owner = owner, .default = d, .open_value = open_value });
     }
 }
 
-pub fn usesOf(table: *const Table, sig: *const Signature) []const Use {
-    return if (table.list.defaults.uses.get(sig)) |uses| uses.items else &.{};
+pub fn usesOf(table: *const Table, id: u32) []const Use {
+    const source = if (id < table.written.start) table.prefix.? else table;
+    return if (source.list.defaults.uses.get(id)) |uses| uses.items else &.{};
 }
 
 pub fn resolveUses(table: *const Table, uses: []const Use, from: []const Type, to: []const Type, out: *DefaultBindings) !void {

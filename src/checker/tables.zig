@@ -1204,18 +1204,6 @@ pub const Table = struct {
         };
     };
 
-    pub fn forJob(base: *const Table, local: *Types, function: ?u32) Table {
-        // A library body, including a replay on a fragment miss, looks up
-        // names only in the library. Use the consumer's rows for pointer
-        // identity (default bindings key on the signature) and job effects.
-        const closed = function != null and function.? < base.written.start;
-        var view = if (closed) base.prefix.?.* else base.*;
-        view.sigs = base.sigs[0..view.sigCount()];
-        view.function_values = base.function_values;
-        view.list = local;
-        return view;
-    }
-
     pub fn indexAttached(t: *Table, arena: Allocator) !void {
         if (t.prefix) |base| {
             t.first_paired.parent = &base.first_paired;
