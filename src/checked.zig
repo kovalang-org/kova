@@ -675,6 +675,8 @@ pub const CRecord = struct {
     /// In bytes, as the table has them.
     size: u64,
     alignment: u64,
+    /// Before its own alignment attribute (see `c_header.Record.natural_alignment`).
+    natural_alignment: u64,
     members: []const Member,
     /// Of one not built: why, as an error says it, before "not built yet".
     unbuilt: ?[]const u8 = null,

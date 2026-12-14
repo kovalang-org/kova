@@ -363,7 +363,7 @@ test "C type keys ignore the first typedef choice for an anonymous record" {
         const td: foreign.Typedef = .{ .type = .{ .record = first }, .c_type = first, .at = undefined };
         try table.typedefs.put(a, "A", td);
         try table.typedefs.put(a, "B", td);
-        var record: C.CRecord = .{ .spelling = first, .header = "c.h", .size = 4, .alignment = 4, .members = &.{} };
+        var record: C.CRecord = .{ .spelling = first, .header = "c.h", .size = 4, .alignment = 4, .natural_alignment = 4, .members = &.{} };
         var info: TypeInfo = .{ .name = first, .src = &src, .c_record = &record, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .identity_header = .{ .package = "p", .name = "c.h", .table = &table } };
         keys[0] = (try instance(a, .init((&info)[0..1]), "first", &.{.ofNamed(0)})).?;
         var other = record;

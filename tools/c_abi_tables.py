@@ -284,6 +284,12 @@ CASES = [
     Case('rec_member_aligned16', ['i32', S(Al(16, 'i64'), 'i64'), 'i32', S(Al(16, 'i32'))]),
     Case('rec_aligned16_stack', ['i64'] * 8 + ['i32', S(Al(16, 'i64'), 'i64'), 'i32', S('i64', 'i64', align=16),
                                                'i32', DD, 'i32', S(Al(16, 'f64'), 'f64')]),
+    # HFAs on the stack after a float, 16-aligned by a member and by the record's attribute, and a
+    # packed one: Apple's Clang aligns each as its member, AAPCS64 to 16 where its natural
+    # alignment is, else to 8.
+    Case('rec_hfa_aligned16_stack', ['f64'] * 8 + ['f32', S(Al(16, 'f64'), 'f64'), 'f32',
+                                                   S('f32', 'f32', 'f32', 'f32', align=16), 'f32',
+                                                   S('f32', 'f32', packed=True)]),
     Case('rec_aligned32', ['i64'] * 6 + ['i32', S('i64', 'i64', 'i64', 'i64', align=32)]),
     Case('rec_small_stack', ['i64', 'f64'] * 8 + ['i8', S('i32', 'i32', 'i32'), 'i8', S('i8', 'i8'), 'i16', S('i16'),
                                            'f32', FFF, 'f32', S(A(2, 'v4f32'))]),

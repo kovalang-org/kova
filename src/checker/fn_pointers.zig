@@ -95,6 +95,7 @@ pub fn written(diags: *diag.List, src: *const diag.Source, ts: *Types, at: u32, 
         .header = "",
         .size = 0,
         .alignment = 0,
+        .natural_alignment = 0,
         .members = &.{},
         .unbuilt = "an `export fn` type points to a C function, which no value of the program is, and reading through one is",
         .pointer_shown = shown,
@@ -588,7 +589,7 @@ test "a C struct's name is of its package and header, not of where they sit on d
     var names: [places.len][]const u8 = undefined;
     for (places, &names, 0..) |place, *name, i| {
         const record = try arena.allocator().create(C.CRecord);
-        record.* = .{ .spelling = "struct counter", .header = place.path, .size = 4, .alignment = 4, .members = &.{} };
+        record.* = .{ .spelling = "struct counter", .header = place.path, .size = 4, .alignment = 4, .natural_alignment = 4, .members = &.{} };
         try ts.appendType(.{ .name = "c::struct_counter", .src = &src, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .c_record = record, .identity_header = .{ .package = place.package, .name = "c.h", .table = &table } });
         name.* = try adapterTypeName(&ts, @intCast(i));
     }

@@ -151,7 +151,9 @@ fn leavesOf(a: std.mem.Allocator, types: V.Types, source: C.Type) !?abi.Value {
     const extent = l.bytes();
     var leaves: Leaves = .{ .a = a };
     if (!try leaves.walk(types, source, 0, 0)) return null;
-    const natural = @min(extent.alignment, leaves.natural);
+    // An `export struct` has no alignment attribute: its alignment is its fields'.
+    const record = if (source.namedIndex()) |i| declAt(types, i).c_record else null;
+    const natural: u32 = if (record) |r| @intCast(r.natural_alignment) else extent.alignment;
     return .{
         .leaves = leaves.list.items,
         .size = extent.size,
@@ -167,12 +169,9 @@ const leaf_window = 64;
 const Leaves = struct {
     a: std.mem.Allocator,
     list: std.ArrayList(abi.Leaf) = .empty,
-    /// The greatest alignment of a leaf: a record's alignment without its own attribute.
-    natural: u32 = 1,
 
     fn add(l: *Leaves, offset: u64, size: u64, kind: abi.Kind) !void {
         try l.list.append(l.a, .{ .offset = @intCast(offset), .size = @intCast(size), .kind = kind });
-        if (kind != .bits and kind != .unnamed) l.natural = @max(l.natural, @as(u32, @intCast(size)));
     }
 
     fn walk(l: *Leaves, types: V.Types, t: @FieldType(F.ValueTypeId, "source"), offset: u64, depth: usize) !bool {

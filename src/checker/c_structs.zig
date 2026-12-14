@@ -91,7 +91,7 @@ pub fn recordType(ts: *Types, h: *c_header.Header, spelling: []const u8, src: *c
     const t = &h.table.?;
     const name = try shownName(arena, t, spelling);
     const record = try arena.create(C.CRecord);
-    record.* = .{ .spelling = spelling, .header = h.path, .size = 0, .alignment = 0, .members = &.{} };
+    record.* = .{ .spelling = spelling, .header = h.path, .size = 0, .alignment = 0, .natural_alignment = 0, .members = &.{} };
     // Made before its fields, which may point back to it, as `struct node *next`.
     const i: u32 = @intCast(ts.typeSlice().len);
     try ts.appendType(.{ .name = name, .src = src, .public = true, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .c_record = record, .identity_header = .{ .package = h.prefix, .name = if (std.mem.eql(u8, h.prefix, "std")) h.shown else "c.h", .table = t }, .seen = ts.spotSeen() });
@@ -100,7 +100,7 @@ pub fn recordType(ts: *Types, h: *c_header.Header, spelling: []const u8, src: *c
     try ts.made.put(arena, .{ .c_record = owned }, i);
     var fields: std.ArrayList(TypeInfo.Field) = .empty;
     if (try restated(ts, h, spelling, name, src, record, &fields)) |why| {
-        record.* = .{ .spelling = spelling, .header = h.path, .size = 0, .alignment = 0, .members = &.{}, .unbuilt = why };
+        record.* = .{ .spelling = spelling, .header = h.path, .size = 0, .alignment = 0, .natural_alignment = 0, .members = &.{}, .unbuilt = why };
         fields = .empty;
     } else try ts.useCName(h, try std.mem.replaceOwned(u8, arena, name["c::".len..], " ", "_"), true);
     record.pointer_shown = try pointerShown(arena, t, spelling);
@@ -204,7 +204,7 @@ fn restated(ts: *Types, h: *c_header.Header, spelling: []const u8, name: []const
         }
         try members.append(arena, m);
     }
-    record.* = .{ .spelling = spelling, .header = h.path, .size = rec.size, .alignment = rec.alignment, .members = members.items, .@"union" = rec.@"union" };
+    record.* = .{ .spelling = spelling, .header = h.path, .size = rec.size, .alignment = rec.alignment, .natural_alignment = rec.natural_alignment, .members = members.items, .@"union" = rec.@"union" };
     return null;
 }
 

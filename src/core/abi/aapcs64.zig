@@ -17,9 +17,9 @@ const x8 = 8;
 
 /// The knobs a platform sets.
 pub const Variant = struct {
-    /// A named scalar or HFA on the stack takes its own size and alignment,
-    /// not an eight-byte slot, and another record its alignment with its own
-    /// attribute (at least eight), not its natural one.
+    /// A named scalar or HFA on the stack takes its own size and alignment (an
+    /// HFA its member's), not an eight-byte slot, and another record its
+    /// alignment with its own attribute (at least eight), not its natural one.
     packed_stack: bool,
     /// Variadic extras all go on the stack, each in eight-byte slots.
     variadic_on_stack: bool,
@@ -129,7 +129,9 @@ pub fn placeFor(variant: Variant, a: Allocator, sig: abi.Signature) abi.Error!ab
                     continue;
                 }
                 nsrn = registers;
-                const alignment: u32 = if (variant.packed_stack) @min(p.alignment, 16) else if (p.natural() >= 16) 16 else 8;
+                // Apple's Clang passes an HFA as an array of its members, aligned as one is,
+                // whatever the record's own alignment.
+                const alignment: u32 = if (variant.packed_stack) m.size else if (p.natural() >= 16) 16 else 8;
                 const size = if (variant.packed_stack) p.size else std.mem.alignForward(u32, p.size, 8);
                 arg.* = try stacked(a, &stack, p, size, alignment);
             },

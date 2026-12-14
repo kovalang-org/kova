@@ -55,6 +55,7 @@ pub fn fnType(ts: *Types, h: *c_header.Header, ft: *const FnType, src: *const di
         .header = h.path,
         .size = 0,
         .alignment = 0,
+        .natural_alignment = 0,
         .members = &.{},
         .unbuilt = try std.fmt.allocPrint(arena, "`{s}` is a pointer to a C function, which no value of the program is, and reading through one is", .{shown}),
         .pointer_shown = shown,

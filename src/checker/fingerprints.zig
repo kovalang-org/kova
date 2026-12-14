@@ -98,7 +98,7 @@ const actions = .{
     .{ TypeInfo.Field, .{ .start = .type_site, .default = .deref, .c = .deref } },
     .{ TypeInfo.FieldDefault, .{ .expr = .skip, .file = .skip, .value = .literal, .checking = .skip } },
     .{ @import("c_structs.zig").CField, .{ .offset = .value, .size = .value, .alignment = .value } },
-    .{ C.CRecord, .{ .size = .value, .alignment = .value, .function = .deref, .export_fn = .deref } },
+    .{ C.CRecord, .{ .size = .value, .alignment = .value, .natural_alignment = .value, .function = .deref, .export_fn = .deref } },
     .{ C.CRecord.Member, .{ .offset = .value, .field = .value, .bits = .value, .bit_shift = .value } },
     .{ std.meta.Child(@FieldType(C.CRecord.Member, "long_double")), .{ .size = .value, .item = .value } },
     .{ C.Loc, .{ .line = .skip, .col = .skip } },
@@ -142,7 +142,7 @@ const actions = .{
     .{ c_header.Macro, .{ .at = .skip } },
     .{ c_header.Global, .{ .at = .skip } },
     .{ c_header.Enum, .{ .at = .skip } },
-    .{ c_header.Record, .{ .at = .skip, .size = .value, .alignment = .value } },
+    .{ c_header.Record, .{ .at = .skip, .size = .value, .alignment = .value, .natural_alignment = .value } },
     .{ c_header.Record.Field, .{ .offset_bits = .value, .bits = .value, .size = .value, .alignment = .value } },
     .{ c_header.Value, .{ .int = .value } },
     .{

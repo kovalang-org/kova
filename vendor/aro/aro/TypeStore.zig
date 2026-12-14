@@ -391,7 +391,7 @@ pub const QualType = packed struct(u32) {
                 .kind = .neon_poly,
             } },
             .@"struct", .@"union" => {
-                const layout_size = 5;
+                const layout_size = 6; // kova: 5 before `natural_alignment_bits`
                 comptime std.debug.assert(@sizeOf(Type.Record.Layout) == @sizeOf(u32) * layout_size);
                 const field_size = 9;
                 comptime std.debug.assert(@sizeOf(Type.Record.Field) == @sizeOf(u32) * field_size);
@@ -2018,6 +2018,10 @@ pub const Type = union(enum) {
             /// targets. On MSVC targets, this value restricts the effects of `#pragma pack` except
             /// in some cases involving bit-fields.
             required_alignment_bits: u32,
+            /// kova: the alignment, in bits, before the record's own alignment attribute: its
+            /// fields' greatest, as they are placed (Clang's unadjusted alignment, AAPCS64's
+            /// natural one). `field_alignment_bits` on MSVC targets.
+            natural_alignment_bits: u32,
         };
 
         pub fn isAnonymous(record: Record, comp: *const Compilation) bool {
@@ -2318,7 +2322,7 @@ pub fn set(ts: *TypeStore, gpa: std.mem.Allocator, ty: Type, index: usize) !void
             const extra_index: u32 = @intCast(ts.extra.items.len);
             repr.data[1] = extra_index;
 
-            const layout_size = 5;
+            const layout_size = 6; // kova: 5 before `natural_alignment_bits`
             comptime std.debug.assert(@sizeOf(Type.Record.Layout) == @sizeOf(u32) * layout_size);
             const field_size = 9;
             comptime std.debug.assert(@sizeOf(Type.Record.Field) == @sizeOf(u32) * field_size);

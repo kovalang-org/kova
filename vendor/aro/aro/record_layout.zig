@@ -583,7 +583,8 @@ pub fn compute(
         var context: SysVContext = .{
             .attr_packed = packed_attr,
             .max_field_align_bits = if (pragma_pack) |pak| @as(u64, pak) * BITS_PER_BYTE else null,
-            .aligned_bits = (requested_align orelse 1) * BITS_PER_BYTE,
+            // kova: the fields' alignment first, the record's own attribute after them.
+            .aligned_bits = BITS_PER_BYTE,
             .is_union = is_union,
             .size_bits = 0,
             .comp = comp,
@@ -592,6 +593,8 @@ pub fn compute(
         };
 
         try context.layoutFields(fields);
+        const natural_bits = context.aligned_bits;
+        context.aligned_bits = @max(natural_bits, (requested_align orelse 1) * BITS_PER_BYTE);
 
         context.size_bits = try alignForward(context.size_bits, context.aligned_bits);
 
@@ -600,6 +603,7 @@ pub fn compute(
             .field_alignment_bits = context.aligned_bits,
             .pointer_alignment_bits = context.aligned_bits,
             .required_alignment_bits = BITS_PER_BYTE,
+            .natural_alignment_bits = natural_bits,
         };
     } else {
         var context = MsvcContext.init(packed_attr, requested_align, is_union, comp, am, pragma_pack);
@@ -619,6 +623,7 @@ pub fn compute(
             .field_alignment_bits = context.field_align_bits,
             .pointer_alignment_bits = context.pointer_align_bits,
             .required_alignment_bits = context.req_align_bits,
+            .natural_alignment_bits = context.field_align_bits,
         };
     }
 }
@@ -635,6 +640,7 @@ fn computeLayout(qt: QualType, comp: *const Compilation) RecordLayout {
                 .pointer_alignment_bits = @max(requested, record.layout.?.pointer_alignment_bits),
                 .field_alignment_bits = @max(requested, record.layout.?.field_alignment_bits),
                 .required_alignment_bits = @max(requested, record.layout.?.required_alignment_bits),
+                .natural_alignment_bits = record.layout.?.natural_alignment_bits,
             };
         },
         else => {
@@ -644,6 +650,7 @@ fn computeLayout(qt: QualType, comp: *const Compilation) RecordLayout {
                 .pointer_alignment_bits = type_align,
                 .field_alignment_bits = type_align,
                 .required_alignment_bits = @max(requested, BITS_PER_BYTE),
+                .natural_alignment_bits = type_align,
             };
         },
     }

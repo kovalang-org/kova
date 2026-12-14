@@ -237,6 +237,10 @@ pub const Record = struct {
     @"union": bool,
     size: u64,
     alignment: u64,
+    /// Its alignment before its own alignment attribute: its fields' greatest as C places
+    /// them, a field's `_Alignas` and its type's attribute included, 1 when packed (AAPCS64's
+    /// natural alignment, Clang's unadjusted one).
+    natural_alignment: u64,
     fields: []const Field,
     /// Where it is declared, or the typedef that names one with no name of its own.
     at: Where,
@@ -866,6 +870,7 @@ const Reader = struct {
             .@"union" = qt.is(comp, .@"union"),
             .size = layout.size_bits / 8,
             .alignment = qt.alignof(comp),
+            .natural_alignment = layout.natural_alignment_bits / 8,
             .fields = fields,
             .at = try r.where(at),
             .c_type = c_type,
@@ -1302,6 +1307,15 @@ test "the table of a header written by hand" {
     try eq(64, flags.fields[3].offset_bits);
     try eq(16, t.records.get("struct vec").?.alignment);
     try eq(32, t.records.get("struct vec").?.size);
+    // The natural alignment leaves out the record's own attribute alone: a member's
+    // `_Alignas`, its record's attribute and its typedef's count; packed, it is 1.
+    try eq(16, node.natural_alignment);
+    for ([_]struct { []const u8, u64 }{ .{ "struct own16", 8 }, .{ "struct held16", 16 }, .{ "struct typed16", 16 }, .{ "struct packed16", 1 } }) |row| {
+        const r = t.records.get(row[0]).?;
+        try eq(16, r.size);
+        try eq(16, r.alignment);
+        try eq(row[1], r.natural_alignment);
+    }
     try expect(t.records.get("union value").?.@"union");
     // A field's size and its type's alignment, `_Alignas` aside: `blob` is laid out past it.
     for (node.fields) |f| if (std.mem.eql(u8, f.name, "blob")) {

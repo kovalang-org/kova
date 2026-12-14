@@ -34,6 +34,9 @@ Each is marked `kova:` in the code. `diff -ru LIB/compiler/aro vendor/aro` shows
    reads and unpinned time expansions tell Kova not to persist the result.
 8. `include/stddef.h`: on Apple targets `max_align_t` is `long double` (8 bytes, aligned to 8), as Apple's Clang
    has it. Aro's struct of a `long long` and a `long double` gave it 16 bytes there.
+9. `aro/TypeStore.zig`, `Type.Record.Layout`, and `aro/record_layout.zig`, `compute`: a record's layout keeps
+   `natural_alignment_bits`, its alignment before its own alignment attribute (its fields' greatest as placed:
+   Clang's unadjusted alignment), which AAPCS64 places a record by. Aro folded the attribute in first.
 
 Added: `build_options.zig` and `system_defaults.zig` (what Zig's build gives Aro: no Tracy, linker defaults
 reading never uses), `builtin_headers.zig` (the builtin headers embedded in `kova`).

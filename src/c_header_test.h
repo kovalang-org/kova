@@ -74,6 +74,12 @@ typedef int word __attribute__((mode(__word__)));
 typedef unsigned int byte __attribute__((__mode__(__QI__)));
 typedef float v4f __attribute__((vector_size(16)));
 struct vec { char c; v4f v; };
+// Aligned to 16 by their own attribute, a member's record, a member's typedef; packed.
+struct own16 { int64_t a, b; } __attribute__((aligned(16)));
+struct held16 { struct own16 x; };
+typedef int64_t i64a16 __attribute__((aligned(16)));
+struct typed16 { i64a16 a; int64_t b; };
+struct __attribute__((packed, aligned(16))) packed16 { int64_t a, b; };
 long double my_ld(void);
 char my_char(void);
 typedef struct { int quot; int rem; } my_div_t;
