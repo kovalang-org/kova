@@ -157,6 +157,9 @@ pub const Rules = struct {
     /// A register that reads as zero in a store's value, a select's arm and a subtraction's
     /// first operand (arm64 `xzr`), so a zero there takes no register.
     zero_register: bool = false,
+    /// A store that writes a constant from the instruction itself (x86-64 `mov $imm, mem`:
+    /// a sign-extended 32 bits, or the access's own low bytes), so it takes no register.
+    store_immediate: bool = false,
     /// An ALU operation whose second operand is shifted by a constant or inverted (arm64's
     /// shifted-register `add`, `sub`, `and`, `orr`, `eor`, and `bic`, `orn`, `eon`):
     /// `alu_shifted`. A conversion that keeps a value's bits is then no instruction either:
@@ -180,14 +183,15 @@ pub fn classOf(ty: G.Ty) R.Class {
 
 pub const Operand = struct { value: G.Value, fixed: ?Reg = null };
 /// A load or a store. Its operands, which `memoryOperands` reads: a store's value, none
-/// for a store of zero, then the address's base, unless it is `slot`, and its index.
-const Memory = struct { ty: G.Ty, slot: ?G.Slot = null, offset: i32 = 0, index_shift: ?u2 = null };
+/// for a store of a constant, `imm` (`storeImmediate`), then the address's base, unless it
+/// is `slot`, and its index.
+const Memory = struct { ty: G.Ty, slot: ?G.Slot = null, offset: i32 = 0, index_shift: ?u2 = null, imm: i32 = 0 };
 
 /// A load's or a store's operands, of a slice `S` of them (`memoryOperands`).
 pub fn MemoryOperands(comptime S: type) type {
     return struct {
-        /// What a store writes: null for a load, and for a store of zero, which has no
-        /// value operand (`Rules.zero_register`).
+        /// What a store writes: null for a load, and for a store of a constant, which has
+        /// no value operand (`storeImmediate`).
         value: ?@TypeOf(&@as(S, undefined)[0]),
         /// The address's base, unless it is the access's `slot`, then its index, if any.
         address: S,
@@ -196,7 +200,7 @@ pub fn MemoryOperands(comptime S: type) type {
 
 /// The operands `src` of a load or store `op`: its uses, or the registers allocation gave
 /// them. The only reader of a store's operands (tools/core_lint.py), so none takes an
-/// address for the value of a store of zero.
+/// address for the value of a store of a constant.
 pub fn memoryOperands(op: Op, src: anytype) MemoryOperands(@TypeOf(src)) {
     const mem = switch (op) {
         .load, .store => |mem| mem,
@@ -879,7 +883,7 @@ fn combineFloatMemory(m: *Func) !void {
         },
         .store => |mem| {
             if (mem.ty != .int) continue;
-            // A store of zero has no value operand to combine.
+            // A store of a constant has no value operand to combine.
             const operand = memoryOperands(i.op, m.operands.items[i.src.start..][0..i.src.len]).value orelse continue;
             const raw = defs[@backingInt(operand.value)];
             if (raw.uses != 1 or raw.row == no_row) continue;
@@ -1132,12 +1136,7 @@ fn canonicalImmediate(defs: []const ?*const G.Op, v: G.Value, ty: G.Ty) ?i32 {
 fn canonicalValue(defs: []const ?*const G.Op, v: G.Value, ty: G.Ty) ?i64 {
     return switch ((defs[@backingInt(v)] orelse return null).*) {
         .pnull => 0,
-        .iconst => |bits| blk: {
-            const shift: u6 = @intCast(64 - ty.bytes() * 8);
-            const low = bits << shift;
-            const signed = ty == .int and ty.int.signed;
-            break :blk if (signed) @as(i64, @bitCast(low)) >> shift else @bitCast(low >> shift);
-        },
+        .iconst => |bits| @bitCast(ty.extend(bits)),
         else => null,
     };
 }
@@ -1364,8 +1363,7 @@ fn selectMemory(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.T
     var uses: [3]Operand = undefined;
     var n: usize = 0;
     if (value) |v| {
-        // A zero register stores a zero with no register of its own.
-        if (!(m.rules.zero_register and g.sanitize == .none and !ty.isFloat() and isZero(defs, v))) {
+        if (storeImmediate(m, g, defs, ty, v)) |k| addr.imm = k else {
             uses[n] = inReg(v);
             n += 1;
         }
@@ -1379,6 +1377,18 @@ fn selectMemory(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.T
         n += 1;
     }
     try m.add(if (value != null) .{ .store = addr } else .{ .load = addr }, uses[0..n], dst, 0);
+}
+
+/// The constant a store of `v`, of type `ty`, writes from the instruction itself, with no
+/// register of its own: a zero from the zero register (`Rules.zero_register`), or an
+/// immediate (`Rules.store_immediate`), which a word's store sign-extends from 32 bits
+/// and a narrower one takes its own low bytes of.
+fn storeImmediate(m: *const Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.Ty, v: G.Value) ?i32 {
+    if (g.sanitize != .none or ty.isFloat() or @backingInt(v) >= defs.len) return null;
+    if (m.rules.zero_register) return if (isZero(defs, v)) 0 else null;
+    if (!m.rules.store_immediate) return null;
+    const bits = canonicalValue(defs, v, ty) orelse return null;
+    return if (ty.bytes() == 8) std.math.cast(i32, bits) else @truncate(bits);
 }
 
 fn selectPowerOfTwo(m: *Func, defs: []const ?*const G.Op, ty: G.Ty, dividend: G.Value, dst: Operand, divisor: u64, remainder: bool) !void {
@@ -1962,13 +1972,14 @@ test "folded addresses are absent but a join edge can demand an address chain" {
     const m = try select(&g, .{ .rules = &@import("../native/x86_64/env.zig").rules });
     const start = m.blocks[@backingInt(def)].?;
     const rows = m.insts.items[start..m.blocks[@backingInt(other)].?];
-    try expectEqual(5, rows.len);
+    // The constant is stored from the instruction (`Rules.store_immediate`).
+    try expectEqual(4, rows.len);
     try expectEqual(base, rows[0].dst.?.value);
-    try expectEqual(bits, rows[1].dst.?.value);
-    try expectEqual(slot, rows[2].op.store.slot.?);
-    try expectEqual(8, rows[2].op.store.offset);
-    try expectEqual(needed, rows[3].dst.?.value);
-    try expectEqual(16, rows[3].op.lea_disp);
+    try expectEqual(slot, rows[1].op.store.slot.?);
+    try expectEqual(8, rows[1].op.store.offset);
+    try expectEqual(9, rows[1].op.store.imm);
+    try expectEqual(needed, rows[2].dst.?.value);
+    try expectEqual(16, rows[2].op.lea_disp);
     for ([_]A.Mode{ .fast, .full }) |mode| try A.check(&m, try A.allocate(&m, 0, mode));
 }
 

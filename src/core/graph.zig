@@ -133,6 +133,14 @@ pub const Ty = union(enum) {
             .int => |i| i.bits / 8,
         };
     }
+
+    /// `bits` as a register holds a value of type `t`: its low bytes, sign- or zero-extended.
+    pub fn extend(t: Ty, bits: u64) u64 {
+        const width = t.bytes() * 8;
+        if (width == 0 or width >= 64) return bits;
+        const shift: u6 = @intCast(64 - width);
+        return if (t == .int and t.int.signed) @bitCast(@as(i64, @bitCast(bits << shift)) >> shift) else (bits << shift) >> shift;
+    }
 };
 pub const status: Ty = .{ .int = .{ .bits = 8, .signed = false } };
 pub const word: Ty = .{ .int = .{ .bits = 64, .signed = false } };

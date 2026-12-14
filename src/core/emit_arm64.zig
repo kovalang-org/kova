@@ -224,7 +224,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                             try e.e.imm(.x16, value);
                             try e.e.logic(logic, .x, dst, phys(src[0]), .x16);
                         }
-                        extended_already = extended(value, ty.?) == value;
+                        extended_already = ty.?.extend(value) == value;
                     },
                 },
                 // A narrow result is extended after unless the 32-bit form wrote it (`w32`), or
@@ -635,14 +635,6 @@ fn scalarSize(bytes: u32) ?a64.Encoder.Size {
     };
 }
 
-/// `bits` as a register holds a value of `ty`: its low bytes, sign- or zero-extended.
-fn extended(bits: u64, ty: G.Ty) u64 {
-    const width = ty.bytes() * 8;
-    if (width == 0 or width >= 64) return bits;
-    const shift: u6 = @intCast(64 - width);
-    return if (signed(ty)) @bitCast(@as(i64, @bitCast(bits << shift)) >> shift) else (bits << shift) >> shift;
-}
-
 fn rawInt(value: i128) u64 {
     return @truncate(@as(u128, @bitCast(value)));
 }
@@ -811,7 +803,7 @@ const Emit = struct {
     /// constant already extended from `ty`'s width, as an `extend` after it would.
     fn materialize(w: *Emit, op: M.Op, to: Reg, ty: G.Ty) !void {
         switch (op) {
-            .imm => |bits| try w.e.imm(to, extended(bits, ty)),
+            .imm => |bits| try w.e.imm(to, ty.extend(bits)),
             .address => |slot| {
                 const base, const offset = w.slotAt(slot);
                 try w.addImm(to, base, offset);

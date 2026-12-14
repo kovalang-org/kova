@@ -195,7 +195,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 try e.jump(f.failure, .above);
             },
             .parameter => {},
-            .imm, .address => try e.materialize(i.op, dst),
+            .imm, .address => try e.materialize(i.op, dst, m.types.items[@backingInt(i.dst.?.value)]),
             .lifetime => |life| if (!m.slots[@backingInt(life.slot)].bounded) {
                 const s = m.slots[@backingInt(life.slot)];
                 try e.e.lea(.rdi, .r15, slot_offsets[@backingInt(life.slot)]);
@@ -215,7 +215,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             .lea => |shift| try e.e.leaAddress(X.gpr(dst), .{ .base = X.gpr(src[0]), .index = X.gpr(src[1]), .shift = shift }),
             .lea_disp => |disp| if (disp == 0) try e.e.mov(X.gpr(dst), X.gpr(src[0])) else try e.e.lea(X.gpr(dst), X.gpr(src[0]), disp),
             .alu_shifted => unreachable, // `Rules.shifted_operands` is arm64's
-            .load, .store => |mem| {
+            .load, .store => |mem| access: {
                 const load = i.op == .load;
                 const operands = M.memoryOperands(i.op, src);
                 const addr_src = operands.address;
@@ -228,8 +228,9 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                         .index = if (mem.index_shift != null) X.gpr(addr_src[1]) else null,
                         .shift = mem.index_shift orelse 0,
                     };
-                // x86-64 has no zero register: a store always has a value.
-                const reg = if (load) dst else operands.value.?.*;
+                const reg = if (load) dst else if (operands.value) |v| v.* else
+                    // A constant the instruction writes (`Rules.store_immediate`).
+                    break :access try e.e.storeImm(addr, mem.ty.bytes() * 8, mem.imm);
                 if (X.isXmm(reg)) try e.e.floatAddress(load, floatWidth(mem.ty), X.xmm(reg), addr) else try e.e.laneAddress(load, X.gpr(reg), addr, mem.ty.bytes() * 8, signed(mem.ty));
             },
             // A bitcast between banks moves the bits across.
@@ -429,7 +430,8 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 if (caller_frame) |off| try sysv.leaveRealigned(&e.e, off) else try sysv.leave(&e.e);
             },
         }
-        if (i.dst) |d| if (i.op != .set_site and i.op != .compare and i.op != .load and i.op != .stack_parameter and i.op != .exit_overflow and i.op != .exit_alu and i.op != .byte_swap and !X.isXmm(dst)) {
+        // A constant is written extended (`materialize`).
+        if (i.dst) |d| if (i.op != .imm and i.op != .set_site and i.op != .compare and i.op != .load and i.op != .stack_parameter and i.op != .exit_overflow and i.op != .exit_alu and i.op != .byte_swap and !X.isXmm(dst)) {
             const ty = m.types.items[@backingInt(d.value)];
             // An unsigned 32-bit rotate's write clears the upper half already.
             const rotated32 = ty.bytes() == 4 and !signed(ty) and switch (i.op) {
@@ -551,16 +553,15 @@ const Emit = struct {
             } else try w.e.exchange(X.gpr(v.a), X.gpr(v.b)),
             .remat => |v| {
                 const i = w.m.insts.items[v.inst];
-                try w.materialize(i.op, v.to);
-                const ty = w.m.types.items[@backingInt(i.dst.?.value)];
-                try w.e.canonical(X.gpr(v.to), ty.bytes() * 8, signed(ty));
+                try w.materialize(i.op, v.to, w.m.types.items[@backingInt(i.dst.?.value)]);
             },
         }
     }
-    /// A constant or a slot address, at its instruction or recomputed at a use.
-    fn materialize(w: *Emit, op: M.Op, to: M.Reg) !void {
+    /// A constant, already extended to its type `ty`, or a slot address, at its
+    /// instruction or recomputed at a use.
+    fn materialize(w: *Emit, op: M.Op, to: M.Reg, ty: G.Ty) !void {
         switch (op) {
-            .imm => |bits| try w.e.imm(X.gpr(to), bits),
+            .imm => |bits| try w.e.imm(X.gpr(to), ty.extend(bits)),
             .address => |slot| try w.e.lea(X.gpr(to), if (w.m.inSlab(w.m.slots[@backingInt(slot)])) .r15 else .rbp, w.slot_offsets[@backingInt(slot)]),
             else => unreachable,
         }

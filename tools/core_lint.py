@@ -2,7 +2,7 @@
 """Pin checked expression tag access in core and the checked facts exporter, and the
 lines of the files that import the MIR (`core/mir.zig`) that pick out a store.
 
-A store of zero has no value operand (`Rules.zero_register`), so a store's operand 0 may be
+A store of a constant has no value operand (`Rules.zero_register`, `Rules.store_immediate`), so a store's operand 0 may be
 its address: each listed line reads a store's operands only through `mir.memoryOperands`,
 or reads none. A new one is listed once it does."""
 import collections
@@ -128,7 +128,7 @@ STORE = re.compile(r'^[ \t]*(?:inline[ \t]+)?(?:\.\w+[ \t]*,[ \t]*)*\.store\b[ \
                    r'|\.store\b.*\bactiveTag\b|\bactiveTag\b.*\.store\b|\bOp,[ \t]*"store"', re.M)
 STORE_READERS = {
     'core/emit.zig': collections.Counter({
-        '.load, .store => |mem| {': 1,
+        '.load, .store => |mem| access: {': 1,
     }),
     'core/emit_arm64.zig': collections.Counter({
         '.load, .store => |mem| if (mem.ty.isFloat())': 1,
@@ -149,8 +149,9 @@ STORE_READERS = {
         'i.op.store.ty = ty;': 1,
         # The graph's store, selected.
         '.store => |st| try selectMemory(m, g, defs, g.ty(st.value), st.pointer, null, st.value, null, frame),': 1,
-        'try expectEqual(slot, rows[2].op.store.slot.?);': 1,
-        'try expectEqual(8, rows[2].op.store.offset);': 1,
+        'try expectEqual(slot, rows[1].op.store.slot.?);': 1,
+        'try expectEqual(8, rows[1].op.store.offset);': 1,
+        'try expectEqual(9, rows[1].op.store.imm);': 1,
         'try expectEqual(.store, std.meta.activeTag(store.op));': 1,
     }),
     'core/opt/variant.zig': collections.Counter({
@@ -208,7 +209,7 @@ if __name__ == '__main__':
         name = source.relative_to(src).as_posix()
         found, expected = accesses(text, STORE), STORE_READERS.get(name, collections.Counter())
         extra, missing = found - expected, expected - found
-        assert not extra, (f'{name}: a MIR store is picked out at {list(extra)}. A store of zero has no value '
+        assert not extra, (f'{name}: a MIR store is picked out at {list(extra)}. A store of a constant has no value '
                            'operand: read its operands only through `M.memoryOperands`, then list the line in '
                            "tools/core_lint.py's STORE_READERS")
         assert not missing, (name, 'unused STORE_READERS allowance', missing)

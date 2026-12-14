@@ -336,6 +336,17 @@ pub const Encoder = struct {
         try e.addressed(bits == 64 or (load and signed), &.{opcode}, reg, a);
     }
 
+    /// A store of `value`: its low `bits`, or for 64 sign-extended from 32.
+    pub fn storeImm(e: *Encoder, a: Address, bits: u8, value: i32) Allocator.Error!void {
+        if (bits == 16) try e.emit(&.{0x66});
+        try e.addressed(bits == 64, &.{if (bits == 8) @as(u8, 0xc6) else 0xc7}, .rax, a);
+        switch (bits) {
+            8 => try e.word(@as(i8, @truncate(value))),
+            16 => try e.word(@as(i16, @truncate(value))),
+            else => try e.word(value),
+        }
+    }
+
     pub fn floatMove(e: *Encoder, w: FloatWidth, x: Xmm, g: Reg, direction: enum { into_xmm, out_of_xmm }) Allocator.Error!void {
         e.require(if (direction == .into_xmm) xm(x) else gp(&.{g}));
         try e.sse(0x66, w == .double, if (direction == .into_xmm) 0x6e else 0x7e, xmm(x), g);
@@ -635,6 +646,21 @@ test "scaled and base-only address bytes (GNU as --64; objdump -d -Mintel)" {
         0x42, 0x88, 0xb4, 0xfc, 0x80, 0x00, 0x00, 0x00, // mov byte [rsp+r15*8+128], sil, disp32
         0x49, 0x8b, 0x04, 0x24, // mov rax, [r12], no index (SIB index 100 without REX.X)
         0x48, 0x8d, 0x55, 0x00, // lea rdx, [rbp+0], disp8 without SIB
+    }, e.code.items);
+}
+
+test "store immediate bytes at each width (GNU as --64; objdump -d -Mintel)" {
+    var e: Encoder = .{ .a = std.testing.allocator };
+    defer e.code.deinit(e.a);
+    try e.storeImm(.{ .base = .r13 }, 8, -1);
+    try e.storeImm(.{ .base = .rsp, .index = .r15, .shift = 3, .disp = 128 }, 16, 0x8000);
+    try e.storeImm(.{ .base = .r12 }, 32, @bitCast(@as(u32, 0x8000_0000)));
+    try e.storeImm(.{ .base = .rbp, .disp = -8 }, 64, std.math.minInt(i32));
+    try std.testing.expectEqualSlices(u8, &.{
+        0x41, 0xc6, 0x45, 0x00, 0xff, // mov byte [r13+0], 0xff
+        0x66, 0x42, 0xc7, 0x84, 0xfc, 0x80, 0x00, 0x00, 0x00, 0x00, 0x80, // mov word [rsp+r15*8+128], 0x8000
+        0x41, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x80, // mov dword [r12], 0x80000000
+        0x48, 0xc7, 0x45, 0xf8, 0x00, 0x00, 0x00, 0x80, // mov qword [rbp-8], 0xffffffff80000000
     }, e.code.items);
 }
 

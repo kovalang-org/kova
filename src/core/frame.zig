@@ -212,7 +212,7 @@ fn bounded(m: *const M.Func, p: A.Plan, lives: []Life) !void {
             root[@backingInt(d.value)] = .{ .bit = bit[@backingInt(s)] };
         },
         .lea, .lea_disp, .canonical => propagate(m, i, root),
-        // A store of zero has no value operand.
+        // A store of a constant has no value operand.
         .store => |mem| if (flagSlot(m, mem)) if (M.memoryOperands(i.op, m.uses(i)).value) |stored| {
             const origin = root[@backingInt(stored.value)];
             if (origin.bit == L.none) continue;
@@ -280,7 +280,7 @@ fn bounded(m: *const M.Func, p: A.Plan, lives: []Life) !void {
                             if (i.dst) |d| root[@backingInt(d.value)] = flag[n];
                         }
                     }
-                    // A load and a store of zero have no value operand.
+                    // A load and a store of a constant have no value operand.
                     if (M.memoryOperands(i.op, uses).value) |stored| {
                         const origin = root[@backingInt(stored.value)];
                         if (!flagSlot(m, mem) or flag[@backingInt(mem.slot.?)].bit != origin.bit)
