@@ -237,9 +237,8 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         optimise.passes.remove(.specialise);
         optimise.passes.remove(.@"forward-snapshots");
         optimise.passes.remove(.@"path-leaves");
+        optimise.passes.remove(.@"hoist-invariants");
     }
-    // A foreign host or user C code can change the floating-point environment.
-    if (!r.release or r.system_link or r.library != null) optimise.passes.remove(.@"hoist-invariants");
     if (sanitizer != .none) optimise.passes = .empty;
     if (!r.release or sanitizer != .none) {
         optimise.owner_result_home = false;

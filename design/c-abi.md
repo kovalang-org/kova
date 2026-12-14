@@ -314,6 +314,14 @@ size_t cache_size(const Cache *cache);
 void cache_free(Cache *cache); /* cache may be NULL */
 ```
 
+## Floating-point controls
+
+- **The floating-point controls must be at their defaults whenever C calls or returns into Kova.** This applies at an `export fn`, at a callback, and on threads started by C. Use round-to-nearest, ties-to-even; mask floating-point exceptions; and leave denormals-are-zero (DAZ) and flush-to-zero (FTZ) off. Kova assumes these settings and does not check them. Breaking the rule can change floating-point results or cause a trap, but does not compromise memory safety.
+
+  Floating-point status flags after Kova code are unspecified. The compiler can compute float results at compile time or move operations before a loop, where they can set flags even if the loop never enters its body.
+
+  For example, `export fn add64(x: f64, y: f64) f64 { return x + y }` called from C with `(1, 0x1p-53)` returns `0x1p+0` under the defaults. On x86-64, if C sets round-up and flush-to-zero with `_mm_setcsr((_mm_getcsr() & ~_MM_ROUND_MASK) | _MM_ROUND_UP | _MM_FLUSH_ZERO_ON)`, that call can return `0x1.0000000000001p+0` instead. The change in rounding is what affects this sum.
+
 ## Building and linking
 
 - **Reading `c.h` uses the [embedded C front end](../src/design/build.md#implementation), not the system C compiler.** The build reads it once per target and caches the declarations; a pure executable takes [the in-memory or static ELF path](../src/design/build.md#run-paths), with the runtime's and `std`'s C shipped precompiled.
@@ -350,6 +358,7 @@ sources = ["vendor/stb_image.c"]   # or compile these with the system C compiler
 - **Checking a target needs that target's headers**, unless `c.h` writes its declarations out. A hand-written declaration can disagree with the library, as in C.
 - **Two packages that wrap the same C library can't exchange its handles**, because `c::` types stop at the package boundary.
 - **An `export fn` that returns one of our types allocates, and nothing in its body shows it.** One slice parameter is two parameters in C.
+- **C that changes the [floating-point controls](#floating-point-controls) must restore the defaults before Kova runs again.** C cannot rely on the status flags it reads after Kova runs.
 - **A NULL handle from a C caller panics**, which ends the host. So does any panic in a library.
 - **A stack overflow in a library is the host's**: a library sets no handler, as it doesn't own the thread, so the host gets what it set, usually a plain segfault with no panic line ([Errors](errors.md#panics)).
 - **A library's hash reads a flag first** (one load) to see whether its seed has been read, as it has no start-up to read it before.
@@ -437,6 +446,7 @@ sources = ["vendor/stb_image.c"]   # or compile these with the system C compiler
 | A wrapper that takes `io` because its C call does I/O, by convention | The body never reads it, and it promises what it can't keep: a limit, a stop and a simulated world reach no C call |
 | A word in a signature for "reaches C", checked both ways | On every caller it is an effect system that function types and interfaces must carry, and `strlen` would be marked as `sqlite3_step` is |
 | Raw pointers and `ptr::` calls in the body of every `export fn`, as Rust's `extern "C" fn` | The dry run changed state behind a handle by reading the value out and writing it back, and a forgotten write-back is a double free the compiler can't see |
+| Save, set and restore the floating-point controls at each entry from C, including callbacks | Every entry would pay for it, even when the controls are already at their defaults. Returns from C into Kova would still need to restore the defaults |
 | An `export fn` that returns an ordinary Kova struct by value | C would need its layout, which the compiler is free to choose |
 | A manifest key for a C library, as Cargo's `crate-type` | A second statement of what an `export fn` in a public module already says |
 | A flag that asks for a C library, as Go's `-buildmode=c-archive` | A choice per build with nothing to choose: both libraries are written |
