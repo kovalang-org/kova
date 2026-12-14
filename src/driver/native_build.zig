@@ -183,7 +183,8 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         else => |e| return e,
     };
     if (try runtimeClash(a, out, runtime_symbols, module, defining, &ns, library)) return .failed;
-    native_cc.writeObject(code, prepared, target, &ns, sanitizer_mode, &object.writer) catch |err| switch (err) {
+    const laid: native_cc.Prepared = .{ .fragments = (try layoutSeeded(a, env, out, target.arch, macos, prepared.fragments)) orelse return .failed };
+    native_cc.writeObject(code, laid, target, &ns, sanitizer_mode, &object.writer) catch |err| switch (err) {
         error.Unsupported => @panic("core: admitted C object could not be written"),
         error.InvalidImage => {
             try out.writeAll("error[native-link]: cannot write the native Kova object (InvalidImage); " ++ bug_report.report ++ "\n");
@@ -600,6 +601,24 @@ pub fn writeSpillReport(io: Io, report: *Io.Writer, path: []const u8, spills: *I
     return true;
 }
 
+/// `fragments`, their code moved by `image.padCode` when `KOVA_INTERNAL_LAYOUT_SEED` names a
+/// nonzero seed (bench/row_counts.py times a change over several); null after reporting a
+/// seed that isn't a number, or one for a Mach-O object (`macho_object`), whose writer starts
+/// each function's section at its C name, so a pad before the body can't be written.
+fn layoutSeeded(a: Allocator, env: *const std.process.Environ.Map, report: *Io.Writer, arch: @import("../target.zig").Arch, macho_object: bool, fragments: []const @import("../native/image.zig").Fragment) !?[]const @import("../native/image.zig").Fragment {
+    const text = env.get("KOVA_INTERNAL_LAYOUT_SEED") orelse return fragments;
+    const seed = std.fmt.parseInt(u64, text, 10) catch {
+        try report.print("error: KOVA_INTERNAL_LAYOUT_SEED: `{s}` is not a whole number\n", .{text});
+        return null;
+    };
+    if (seed == 0) return fragments;
+    if (macho_object) {
+        try report.writeAll("error: KOVA_INTERNAL_LAYOUT_SEED: a macOS program with C is not laid out: its object starts each function at its own symbol\n");
+        return null;
+    }
+    return try @import("../native/image.zig").padCode(a, fragments, seed, if (arch == .arm64) 4 else null);
+}
+
 // Callers can release `a` before reporting a decline; return only static reasons here.
 pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Environ.Map, report: *Io.Writer, machine: native_target.Machine, fragments: []const @import("../native/image.zig").Fragment, name: []const u8, release: bool, backend: @import("../precompiled.zig").IoBackend, checked_heap: bool, symbols: bool, storage: static_link.Storage) !NativeBuild {
     const exe = try std.process.executablePathAlloc(io, a);
@@ -607,6 +626,7 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
     const mode: @import("../precompiled.zig").Runtime = if (release) .release else .dev;
     const inputs = static_link.inputs(machine, mode, backend, checked_heap);
     const interface = try static_closure.Interface.of(a, machine, fragments);
+    const laid = (try layoutSeeded(a, env, report, machine.target.arch, false, fragments)) orelse return .failed;
 
     // The runtime's objects for these names, from the store; the key names everything their
     // bytes depend on: the compiler, the machine, the runtime's flavour, the installed
@@ -621,7 +641,7 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
     const cache = if (stamps != null) store.Store.open(io, env) else null;
     defer if (cache) |c| c.close();
     if (cache) |c| if (c.get(a, k, store.max_payload)) |data| {
-        if (static_closure.decode(a, data)) |runtime| return linkWith(a, io, report, machine, fragments, runtime, &.{}, name, symbols) else |err| switch (err) {
+        if (static_closure.decode(a, data)) |runtime| return linkWith(a, io, report, machine, laid, runtime, &.{}, name, symbols) else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NativeWire => {}, // unreadable: bind again, and replace it
         }
@@ -633,7 +653,7 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
     var indexed = @import("../native/runtime_index.zig").load(a, io, bin, index, inputs.slice(), checked_heap, @import("cache_options").compiler, interface) catch null;
     if (indexed) |*runtime| {
         defer runtime.mapping.destroy(io);
-        return linkWith(a, io, report, machine, fragments, runtime.objects, &.{}, name, symbols);
+        return linkWith(a, io, report, machine, laid, runtime.objects, &.{}, name, symbols);
     }
 
     var bundle = static_link.Bundle.load(a, io, bin, machine, mode, backend, checked_heap, storage) catch |err| switch (err) {
@@ -647,7 +667,7 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
     defer bundle.deinit();
     // A link of the names alone that fails links the archives, to fail as it reports.
     const data = (try static_closure.derive(a, &bundle, interface)) orelse
-        return linkWith(a, io, report, machine, fragments, bundle.crt, bundle.archives, name, symbols);
+        return linkWith(a, io, report, machine, laid, bundle.crt, bundle.archives, name, symbols);
     const runtime = static_closure.decode(a, data) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NativeWire => {
@@ -657,7 +677,7 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
     };
     // Kept only if no input changed while it was read.
     if (cache) |c| if (try inputStamps(a, io, bin, inputs.slice())) |after| if (std.mem.eql(u8, &after, &stamps.?)) c.put(k, data);
-    return linkWith(a, io, report, machine, fragments, runtime, &.{}, name, symbols);
+    return linkWith(a, io, report, machine, laid, runtime, &.{}, name, symbols);
 }
 
 /// The identity of each installed input, null if one is missing.

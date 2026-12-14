@@ -17,14 +17,15 @@ SCALE = {'build_scale/10k': 10_000, 'build_scale/100k': 100_000}
 SCALE_SEED = 964
 
 
-def compile_copy(work, kova, source, *, env, release):
-    """Build a copy of source in work; return the executables written there. A failed build raises with its log's end."""
+def compile_copy(work, kova, source, *, env, release, extra=(), package='.'):
+    """Build a copy of source in work (its `package` directory, with `extra` arguments); return the executables written
+    there. A failed build raises with its log's end."""
     work.mkdir(parents=True, exist_ok=True)
     # Dev builds may rewrite sources. Start from independent copies of the same bytes.
     copy = work / 'input'
     shutil.copytree(source, copy)
     env = dict(env, LC_ALL='C', XDG_CACHE_HOME=str(work / 'cache'))
-    argv = [kova, 'build', *(['--release'] if release else []), *build_output_flags(kova), copy]
+    argv = [kova, 'build', *(['--release'] if release else []), *build_output_flags(kova), *extra, copy / package]
     log = work / 'build.log'
     with log.open('wb') as out:
         code = sp.run(argv, cwd=work, env=env, stdout=out, stderr=out, timeout=180).returncode

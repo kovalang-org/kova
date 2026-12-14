@@ -139,6 +139,86 @@ pub const Image = struct {
     entry: Ref,
 };
 
+/// A measuring control (`KOVA_INTERNAL_LAYOUT_SEED`): `fragments` with zero bytes before the
+/// code of each code section, fewer than 64 (one cache line), drawn from a nonzero `seed` and
+/// the section's place among the code sections, in steps of the section's alignment, which
+/// x86-64 emission counts on (a loop kept inside one fetch line), or of `step` where nothing
+/// reads a body's alignment (arm64: one instruction). A padded section's symbols and fixups
+/// move with its code, so every writer, Kova's linker or an object for the system's, places
+/// the body that much later: the first pad moves all the code, each later one a body against
+/// the others, and the pads add up, so a body far into the code lands anywhere in a page. The
+/// zeros are never run. Placement alone moves a program's cycles by a few percent, so a
+/// change is timed over several seeds; the code grows by about 30 bytes a body.
+pub fn padCode(a: std.mem.Allocator, fragments: []const Fragment, seed: u64, step: ?usize) Error![]const Fragment {
+    const out = try a.dupe(Fragment, fragments);
+    var index: u64 = 0;
+    for (out) |*f| {
+        var pads: []usize = &.{};
+        for (f.sections, 0..) |s, i| {
+            if (s.permissions != .code or s.bytes.len == 0) continue;
+            index += 1;
+            const unit = step orelse s.alignment.toByteUnits();
+            if (unit >= 64) continue;
+            const draw = std.hash.Wyhash.hash(seed, std.mem.asBytes(&index)) % 64;
+            if (draw < unit) continue;
+            if (pads.len == 0) {
+                pads = try a.alloc(usize, f.sections.len);
+                @memset(pads, 0);
+            }
+            pads[i] = @intCast(draw - draw % unit);
+        }
+        if (pads.len == 0) continue;
+        const sections = try a.dupe(Section, f.sections);
+        for (sections, pads) |*s, pad| if (pad != 0) {
+            const bytes = try a.alloc(u8, pad + s.bytes.len);
+            @memset(bytes[0..pad], 0);
+            @memcpy(bytes[pad..], s.bytes);
+            s.bytes = bytes;
+        };
+        const symbols = try a.dupe(Symbol, f.symbols);
+        for (symbols) |*sym| switch (sym.linkage) {
+            .local => |*r| r.offset += pads[r.section],
+            .global, .exported => |*d| d.range.offset += pads[d.range.section],
+            .imported => {},
+        };
+        const fixups = try a.dupe(Fixup, f.fixups);
+        for (fixups) |*fix| fix.offset += pads[fix.section];
+        f.sections, f.symbols, f.fixups = .{ sections, symbols, fixups };
+    }
+    return out;
+}
+
+test "padCode moves each body by under 64 bytes in its steps, with its symbols and fixups" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const code = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var fragments: [16]Fragment = undefined;
+    for (&fragments) |*f| f.* = .{
+        .sections = &.{ .{ .permissions = .code, .alignment = .@"16", .bytes = &code }, .{ .permissions = .read_only, .bytes = &code } },
+        .symbols = &.{
+            .{ .linkage = .{ .local = .{ .section = 0, .offset = 4, .size = 4 } } },
+            .{ .linkage = .{ .global = .{ .name = .init("t", "data"), .range = .{ .section = 1, .size = 8 } } } },
+        },
+        .fixups = &.{ .{ .section = 0, .offset = 2, .symbol = 1, .kind = @fromBackingInt(@intCast(1)) }, .{ .section = 1, .offset = 0, .symbol = 0, .kind = @fromBackingInt(@intCast(1)) } },
+    };
+    for ([_]?usize{ null, 4 }) |step| {
+        var seen: std.bit_set.IntegerBitSet(16) = .empty;
+        for (1..4) |seed| for (try padCode(a, &fragments, seed, step)) |f| {
+            const pad = f.sections[0].bytes.len - code.len;
+            try std.testing.expect(pad < 64 and pad % (step orelse 16) == 0);
+            seen.set(pad / 4);
+            try std.testing.expectEqualSlices(u8, &code, f.sections[0].bytes[pad..]);
+            try std.testing.expectEqualSlices(u8, &code, f.sections[1].bytes);
+            try std.testing.expectEqual(4 + pad, f.symbols[0].range().?.offset);
+            try std.testing.expectEqual(0, f.symbols[1].range().?.offset);
+            try std.testing.expectEqual(2 + pad, f.fixups[0].offset);
+            try std.testing.expectEqual(0, f.fixups[1].offset);
+        };
+        try std.testing.expect(seen.count() >= @as(usize, if (step == null) 4 else 12));
+    }
+}
+
 /// A binding exists only while consuming the image. TLS bindings contain no
 /// thread address, even if a platform sampled one to compute the offset.
 pub const Binding = union(Storage) {
