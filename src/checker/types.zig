@@ -360,6 +360,15 @@ pub const AliasSpelling = struct {
     text: []const u8,
     /// The declaration index when the whole type is the alias, not a type containing it.
     declaration: ?u32,
+    /// A compound spelling can be inserted only with the same bindings.
+    references: []const Reference = &.{},
+    repeatable: bool = true,
+
+    pub const Reference = struct {
+        text: []const u8,
+        index: u32,
+        kind: enum { type, constant },
+    };
 };
 
 /// A built-in type's line, `std`'s `builtin String implements …` (design/generics.md, Interfaces and generics): what the type implements, read as a struct's line is. Of `?T`, the

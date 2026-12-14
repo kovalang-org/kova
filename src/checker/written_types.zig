@@ -413,7 +413,9 @@ pub fn builtinPath(diags: *diag.List, src: *const diag.Source, offset: u32, bare
 pub const TypeArgs = struct { types: []const Type, texts: []const []const u8 };
 
 /// The value of a constant an array's length names, null after an error, and its type.
-pub const Length = struct { value: ?i128, type: Type };
+pub const Length = struct { value: ?i128, type: Type, declaration: ?u32 = null };
+
+pub const NamedDecl = struct { index: u32, alias: bool };
 
 /// The type parameter of `scope` that `name` names, if one does. Type arguments after it
 /// are reported.
@@ -533,21 +535,24 @@ pub const ResolveOptions = struct {
 };
 
 /// Resolves `written`, a type as the parser spells it (see `parseType`), standing at `at`.
-/// `names` resolves each name in it, with `fn named(names, ast.Name, ?TypeArgs, *?u32) !Type`.
-/// It sets the alias declaration index when a name resolves to an alias.
+/// `names` resolves each name in it, with `fn named(names, ast.Name, ?TypeArgs, *?NamedDecl) !Type`.
+/// It returns the declaration alongside the resolved type, which does not retain aliases.
 /// Reports a `T!E` whose sides break the rules, a `T!E` where none can be, and a `void`
 /// anywhere: there is none. `hole` is the length of the literal the type is
 /// given for, which `_` stands for as the length of the outer array, as in `[_]u32`.
 pub fn resolveWritten(diags: *diag.List, src: *const diag.Source, ts: *Types, written: ast.Name, at: TypeAt, names: anytype, options: ResolveOptions) !Type {
     var w: Written(@TypeOf(names)) = .{ .diags = diags, .src = src, .types = ts, .whole = written, .names = names, .at = at, .hole = options.hole, .given = options.hole != null };
     const t = try w.resolve(written.text);
-    if (options.remember_spelling and t != .err) if (w.alias) |i| {
-        const plain = std.mem.indexOfAny(u8, written.text, "?[]<>()! *") == null;
+    if (options.remember_spelling and t != .err and w.alias != null) {
+        const plain = w.references.items.len == 0;
         try ts.type_spellings.put(ts.arena, .{ .src = src, .start = written.start }, .{
             .text = written.text,
-            .declaration = if (plain) i else null,
+            .declaration = if (plain) w.alias else null,
+            .references = try ts.arena.dupe(AliasSpelling.Reference, w.references.items),
+            // These spellings cannot be replayed in a different type parameter or C scope.
+            .repeatable = plain or (!ts.isOpen(t) and !w.names_c),
         });
-    };
+    }
     if (t == .err) return .err;
     const types = ts.typeSlice();
     const b = t.base();
@@ -607,8 +612,24 @@ fn Written(comptime Names: type) type {
         /// Whether the type being read stands right after a `*`, where a C struct may.
         pointee: bool = false,
         alias: ?u32 = null,
+        names_c: bool = false,
+        references: std.ArrayList(AliasSpelling.Reference) = .empty,
 
         const W = @This();
+
+        fn named(w: *W, name: ast.Name, args: ?TypeArgs) !Type {
+            w.names_c = w.names_c or std.mem.startsWith(u8, name.text, "c::");
+            var found: ?NamedDecl = null;
+            const t = try w.names.named(name, args, &found);
+            if (found) |d| {
+                if (d.alias) w.alias = d.index;
+                // A bare name needs no list. A name inside a compound spelling
+                // (including the head of a generic application) does.
+                if (name.text.len != w.whole.text.len)
+                    try w.references.append(w.diags.arena, .{ .text = name.text, .index = d.index, .kind = .type });
+            }
+            return t;
+        }
 
         pub fn resolve(w: *W, text: []const u8) error{OutOfMemory}!Type {
             const d = std.mem.indexOfNone(u8, text, "?") orelse text.len;
@@ -671,7 +692,7 @@ fn Written(comptime Names: type) type {
                     try w.diags.addEdit(w.src, at, "old-scheduler", "`std::Scheduler` was replaced by concrete `std::Cpu`", "write `std::Cpu`; callers holding `io` derive `let cpu = io.cpu()` first", try w.diags.arena.dupe(diag.Piece, &.{.{ .start = at, .end = at + @as(u32, @intCast(rest.len)), .text = "std::Cpu" }}));
                     return .err;
                 }
-                t = try w.names.named(.{ .text = rest, .start = w.partStart(rest) }, null, &w.alias);
+                t = try w.named(.{ .text = rest, .start = w.partStart(rest) }, null);
                 if (t != .err and std.mem.startsWith(u8, rest, "c::")) t = try w.cNamed(text, rest, t, behind and d == 0);
             }
             if (!w.src.in_std and w.types.capability(t) == .capability) {
@@ -824,6 +845,7 @@ fn Written(comptime Names: type) type {
                 return null;
             };
             if (found.type == .err) return null;
+            if (found.declaration) |index| try w.references.append(w.diags.arena, .{ .text = text, .index = index, .kind = .constant });
             if (!found.type.isInt()) {
                 const type_name = try typeNameIn(w.diags.arena, w.types.typeSlice(), found.type, w.src);
                 // A span is a count only in a unit: the fix names one, and keeps the span.
@@ -886,7 +908,7 @@ fn Written(comptime Names: type) type {
                     try report(w.diags, w.src, w.partStart(arg), "result-place", try w.diags.print("a type argument can't be {f}: a value or an error is only the return type of a function or the type of a local", .{diag.an(arg)}), if (b.unionValue() == .void) try w.diags.print("give the error, `?{s}`", .{err}) else try w.diags.print("give the value's type, `{s}`, or the error's, `?{s}`", .{ try typeNameIn(w.diags.arena, w.types.typeSlice(), b.unionValue(), w.src), err }));
                 }
             }
-            const t = try w.names.named(.{ .text = name, .start = w.partStart(name) }, .{ .types = types.items, .texts = texts.items }, &w.alias);
+            const t = try w.named(.{ .text = name, .start = w.partStart(name) }, .{ .types = types.items, .texts = texts.items });
             return if (ok) t else .err;
         }
 
@@ -1537,7 +1559,7 @@ pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions)
         c: *Checker,
         diagnostics: NameDiagnostics,
 
-        pub fn named(n: @This(), name: ast.Name, args: ?TypeArgs, alias: *?u32) !Type {
+        pub fn named(n: @This(), name: ast.Name, args: ?TypeArgs, decl: *?NamedDecl) !Type {
             if (try scoped(n.c.diags, n.c.src, typeScope(n.c), name, args)) |t| return t;
             if (Type.fromName(name.text)) |t| return t;
             if (std.mem.eql(u8, name.text, "Self")) {
@@ -1549,11 +1571,12 @@ pub fn resolveLocalType(c: *Checker, written: ast.Name, options: ResolveOptions)
             if (try moduleType(n.c.diags, n.c.file, name, n.diagnostics, &n.c.table.type_by_name, n.c.table.types())) |t| return t;
             if (n.c.table.findType(n.c.file, name.text)) |i| {
                 if (try useType(n.c, i, name, n.diagnostics) == .err) return .err;
-                if (args == null) if (n.c.table.typeAt(i).alias) |a| {
-                    alias.* = i;
+                const alias = if (args == null) n.c.table.typeAt(i).alias else null;
+                decl.* = .{ .index = i, .alias = alias != null };
+                if (alias) |a| {
                     if (n.c.table.resolving) |r| return r.resolveAlias(i, n.c.src, name);
                     return a.target;
-                };
+                }
                 return withArgs(n.c.diags, n.c.src, n.c.table.list, name, i, args, n.c.type_hint);
             }
             if (n.diagnostics != .speculative) try unknownType(n.c.diags, n.c.file, name, if (args) |a| a.texts.len else 0, n.c.table.nominal, &n.c.table.type_by_name, n.c.table.types());
@@ -1577,7 +1600,7 @@ pub fn lengthOf(c: *Checker, name: ast.Name, k: u32) !Length {
     const e: ast.Expr = .{ .start = name.start, .end = name.start + @as(u32, @intCast(name.text.len)), .kind = .{ .name = name.text } };
     const v = try c.constRead(&e, k);
     if (v.type == .err or v.kind != .int) return .{ .value = null, .type = v.type };
-    return .{ .value = v.kind.int, .type = v.type };
+    return .{ .value = v.kind.int, .type = v.type, .declaration = k };
 }
 
 /// Whether `text` names a type: a struct, an enum or a type parameter, with type
@@ -1608,7 +1631,7 @@ pub fn typeAt(c: *Checker, t: Type, src: *const diag.Source, start: ?u32) !TypeT
 
 const AliasSpelling = @import("types.zig").AliasSpelling;
 
-fn aliasSpelling(c: *Checker, src: *const diag.Source, start: ?u32) ?AliasSpelling {
+pub fn aliasSpelling(c: *Checker, src: *const diag.Source, start: ?u32) ?AliasSpelling {
     return c.table.list.type_spellings.get(.{ .src = src, .start = start orelse return null });
 }
 

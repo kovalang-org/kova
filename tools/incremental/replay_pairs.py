@@ -22,11 +22,10 @@ import results
 ROOT = Path(__file__).resolve().parents[2]
 
 
-# The read of the alias's row is outside the operator's body key.
-ALIAS_READ = '''type Amount = u32
-
-struct Reader {
-    n: Amount,
+# Both bodies read `Reader`, which `KOVA_INTERNAL_CONTAIN_NO_ROOTS` leaves
+# outside their keys.
+OUTSIDE_READ = '''struct Reader {
+    n: u32,
 }
 
 fn (a: Reader) + (b: Reader) Reader {
@@ -640,14 +639,15 @@ fn main() u8 {{
         stale.mkdir()
         stale_control(kova, stale, 'run', constant.format(1), constant.format(2),
                       lambda p: p.returncode == 1, 'package world fragment mismatch')
-        # A read outside the body key (an operator's literal with an aliased
-        # field) vetoes the body's publication whenever containment samples it.
-        alias = Path(tmp) / 'alias'
-        alias.mkdir()
-        write(alias, {'main.kova': ALIAS_READ})
+        # A read outside the body key vetoes the body's publication whenever
+        # containment samples it.
+        outside = Path(tmp) / 'outside'
+        outside.mkdir()
+        write(outside, {'main.kova': OUTSIDE_READ})
         for sample, written in (('1', 0), ('1000000007', 2)):
-            options = dict(env, XDG_CACHE_HOME=str(alias / sample), KOVA_INTERNAL_CONTAIN_SAMPLE=sample, KOVA_CACHE_VERIFY='0')
-            p = subprocess.run([kova, 'run', 'main.kova'], cwd=alias, env=options, capture_output=True, text=True, timeout=60)
+            options = dict(env, XDG_CACHE_HOME=str(outside / sample), KOVA_INTERNAL_CONTAIN_SAMPLE=sample,
+                           KOVA_INTERNAL_CONTAIN_NO_ROOTS='1', KOVA_CACHE_VERIFY='0')
+            p = subprocess.run([kova, 'run', 'main.kova'], cwd=outside, env=options, capture_output=True, text=True, timeout=60)
             world = package_world(p, 'fragment')
             if p.returncode or not world or world[0] != 'new' or world[4] != written:
                 raise RuntimeError(f'sampled containment, one body in {sample}: {p}')

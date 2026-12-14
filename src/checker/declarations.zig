@@ -75,6 +75,7 @@ const slice_decl = @import("types.zig").slice_decl;
 const typeIndex = @import("types.zig").typeIndex;
 const typeNameIn = @import("types.zig").typeNameIn;
 const Length = @import("written_types.zig").Length;
+const NamedDecl = @import("written_types.zig").NamedDecl;
 const TypeArgs = @import("written_types.zig").TypeArgs;
 const TypeAt = @import("written_types.zig").TypeAt;
 const declaredName = @import("written_types.zig").declaredName;
@@ -951,9 +952,9 @@ pub const Resolver = struct {
             in_test_file: bool,
             from: ?u32,
 
-            pub fn named(n: @This(), name: ast.Name, args: ?TypeArgs, alias: *?u32) !Type {
+            pub fn named(n: @This(), name: ast.Name, args: ?TypeArgs, decl: *?NamedDecl) !Type {
                 const before = n.r.diags.items.items.len;
-                const result = try n.lookup(name, args, alias);
+                const result = try n.lookup(name, args, decl);
                 if (n.from) |i| {
                     const owner = n.r.types.typeAt(i).*;
                     if (owner.alias != null) {
@@ -970,7 +971,7 @@ pub const Resolver = struct {
                 return result;
             }
 
-            fn lookup(n: @This(), name: ast.Name, args: ?TypeArgs, alias: *?u32) !Type {
+            fn lookup(n: @This(), name: ast.Name, args: ?TypeArgs, decl: *?NamedDecl) !Type {
                 if (try scoped(n.r.diags, n.src, n.r.scope, name, args)) |found| return found;
                 if (Type.fromName(name.text)) |b| return b;
                 if (std.mem.eql(u8, name.text, "Self")) {
@@ -1002,10 +1003,9 @@ pub const Resolver = struct {
                         return .err;
                     }
                     try n.r.exposes(n.src, name, i);
-                    if (s.alias != null and args == null) {
-                        alias.* = i;
-                        return n.r.resolveAlias(i, n.src, name);
-                    }
+                    const alias = s.alias != null and args == null;
+                    decl.* = .{ .index = i, .alias = alias };
+                    if (alias) return n.r.resolveAlias(i, n.src, name);
                     return withArgs(n.r.diags, n.src, n.r.types, name, i, args, null);
                 }
                 // A name shaped as a type parameter, `E`, and no module's type: one the

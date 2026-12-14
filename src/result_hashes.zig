@@ -61,6 +61,10 @@ pub const State = struct {
     /// world's root: each new world a different share. Zero: every body.
     sample: u32 = default_sample,
     seed: u64 = 0,
+    /// A test control (`KOVA_INTERNAL_CONTAIN_NO_ROOTS=1`): containment takes
+    /// each body's key to name none of the package's declarations, so a body
+    /// that reads one reads outside its key.
+    no_roots: bool = false,
     /// Containment's common set waits for the first body it checks.
     common_pending: bool = false,
     /// The artifact store's package directories.
@@ -280,7 +284,7 @@ pub fn watch(id: Subject, phase: []const u8) !?*Scope {
         try k.initCommon();
         s.common_pending = false;
     }
-    try k.ensureRoots(body);
+    if (!s.no_roots) try k.ensureRoots(body);
     const scope = try g.arena.create(Scope);
     scope.* = .{
         .s = s,
@@ -288,14 +292,14 @@ pub fn watch(id: Subject, phase: []const u8) !?*Scope {
         .phase = phase,
         .previous = C.Reads.current,
         .hook = .{
-            .set = try body.readSet(k),
+            .set = if (s.no_roots) k.common else try body.readSet(k),
             .n_types = g.n_types,
             .n_sigs = g.n_sigs,
             .fallback = Scope.fallback,
             .proofs = &k.proofs,
         },
     };
-    if (C.Reads.cross_check) scope.hook.eager = try eagerSet(k, body.roots);
+    if (C.Reads.cross_check) scope.hook.eager = try eagerSet(k, if (s.no_roots) &.{} else body.roots);
     C.Reads.current = &scope.hook;
     return scope;
 }
@@ -402,6 +406,7 @@ pub const Scope = struct {
 
     fn accepts(w: *const Scope, kind: C.Reads.Kind, index: usize) bool {
         if (w.constructed(kind, index)) return true;
+        if (w.s.no_roots) return false;
         const k = &w.s.keys.?;
         const body = w.id.get(k);
         if (body.expanded) return false;

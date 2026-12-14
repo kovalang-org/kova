@@ -480,7 +480,9 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         state.audit = prior != null or db.verify;
         @import("checker/world.zig").stale_exterior = env.contains("KOVA_INTERNAL_STALE_WORLD");
         // A test control: check one body in N for containment (1: all).
-        if (env.get("KOVA_INTERNAL_CONTAIN_SAMPLE")) |n| state.sample = std.fmt.parseInt(u32, n, 10) catch state.sample;
+        const sample = env.get("KOVA_INTERNAL_CONTAIN_SAMPLE");
+        if (sample) |n| state.sample = std.fmt.parseInt(u32, n, 10) catch state.sample;
+        state.no_roots = sample != null and eq(u8, env.get("KOVA_INTERNAL_CONTAIN_NO_ROOTS") orelse "", "1");
         state.heads = @import("store.zig").Store.open(io, env);
         // A package world needs no identifier list. Fine keys over the
         // parser's list (audits, dumps, `--std`) are the ones containment checks.

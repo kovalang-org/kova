@@ -58,6 +58,10 @@ const Action = enum {
     /// A struct's or enum's declaration, for the marks the compiler writes functions from:
     /// its text from its first mark to its end.
     decl_text,
+    /// The offset of a written type (a field's, a parameter's, a result's): hashed as the
+    /// spelling if it mentions an alias. Diagnostics repeat the text; inserted types
+    /// can look up its names again, so its references are edges.
+    type_site,
 };
 
 /// The fields of each record type whose kind doesn't say how to hash them. A field not
@@ -91,7 +95,7 @@ const actions = .{
         },
     },
     .{ std.meta.Child(@FieldType(TypeInfo, "identity_header")), .{ .table = .skip } },
-    .{ TypeInfo.Field, .{ .start = .skip, .default = .deref, .c = .deref } },
+    .{ TypeInfo.Field, .{ .start = .type_site, .default = .deref, .c = .deref } },
     .{ TypeInfo.FieldDefault, .{ .expr = .skip, .file = .skip, .value = .literal, .checking = .skip } },
     .{ @import("c_structs.zig").CField, .{ .offset = .value, .size = .value, .alignment = .value } },
     .{ C.CRecord, .{ .size = .value, .alignment = .value, .function = .deref, .export_fn = .deref } },
@@ -124,14 +128,14 @@ const actions = .{
             .name_start = .skip,
             .line = .skip,
             .owner = .type_ref,
-            .ret_at = .skip,
+            .ret_at = .type_site,
             .view = .value,
             .owner_type_params = .value,
             .single_type_params = .skip, // indices of diagnostics
             .pair = .sig_ref,
         },
     },
-    .{ Signature.Param, .{ .start = .skip } },
+    .{ Signature.Param, .{ .start = .type_site } },
     .{ c_header.Function, .{ .at = .skip, .type = .deref } },
     .{ c_header.Typedef, .{ .at = .skip } },
     .{ c_header.Constant, .{ .at = .skip } },
@@ -447,7 +451,12 @@ const Walker = struct {
             .@"struct" => |s| {
                 if (comptime isEnumSet(T)) return w.h.update(std.mem.asBytes(&v.bits));
                 if (s.layout == .@"packed") return w.h.update(std.mem.asBytes(&v));
-                if (T == TypeInfo) w.src = v.src;
+                const outer = w.src;
+                defer if (T == TypeInfo or T == Signature) {
+                    w.src = outer;
+                };
+                if (T == TypeInfo or T == Signature) w.src = v.src;
+                if (T == TypeInfo) if (v.alias) |a| try w.typeSite(a.written.start);
                 if (T == TypeInfo.FieldDefault and v.specialize) try w.walk([]const u8, v.file.src.text[v.expr.start..v.expr.end]);
                 inline for (s.field_names, s.field_types) |name, FT| try w.field(T, name, FT, @field(v, name));
             },
@@ -486,6 +495,7 @@ const Walker = struct {
             .deref => try w.each(F, v, derefOne),
             .literal => try w.each(F, v, literalOne),
             .decl_text => try w.each(F, v, declTextOne),
+            .type_site => try w.each(F, v, typeSiteOne),
         }
     }
 
@@ -579,6 +589,33 @@ const Walker = struct {
                 w.int(s.len);
                 w.h.update(s);
             },
+        }
+    }
+
+    fn typeSiteOne(w: *Walker, comptime F: type, v: F) error{OutOfMemory}!void {
+        try w.typeSite(v);
+    }
+
+    fn typeSite(w: *Walker, start: u32) !void {
+        const g = w.g orelse return;
+        const src = w.src orelse return;
+        const spelled = g.table.list.type_spellings.get(.{ .src = src, .start = start }) orelse return w.h.update(&.{0});
+        w.h.update(&.{1});
+        try w.walk([]const u8, spelled.text);
+        w.h.update(&.{ @intFromBool(spelled.repeatable), @intFromBool(spelled.declaration != null) });
+        if (spelled.declaration) |d| try w.typeRefOne(u32, d);
+        w.int(spelled.references.len);
+        for (spelled.references) |r| {
+            try w.walk(@TypeOf(r.kind), r.kind);
+            try w.walk([]const u8, r.text);
+            switch (r.kind) {
+                .type => try w.typeRefOne(u32, r.index),
+                .constant => {
+                    const v = g.constVertex(r.index);
+                    w.h.update(&g.logical(v));
+                    try w.edge(v);
+                },
+            }
         }
     }
 
@@ -760,6 +797,11 @@ pub fn fingerprints(arena: Allocator, table: *const Table, carried: bool) !*Grap
         h.update("K");
         try w.walk([]const u8, ct.decl.name.text);
         try w.walk(tables.Constant, ct);
+        // A read of the constant keeps the alias its declaration writes.
+        if (ct.decl.type_name) |written| {
+            w.src = ct.src;
+            try w.typeSite(written.start);
+        }
         g.own[v] = h.digest();
         edges[v] = list.items;
     }

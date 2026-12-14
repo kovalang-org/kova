@@ -23,6 +23,7 @@ const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
 const Type = C.Type;
 const Types = @import("types.zig").Types;
+const AliasSpelling = @import("types.zig").AliasSpelling;
 const Checker = @import("../checker.zig").Checker;
 const tables = @import("tables.zig");
 const FileScope = tables.FileScope;
@@ -280,16 +281,31 @@ fn missing(c: *Checker, l: ast.Local, as: ?Type) !Missing {
 /// file at `at` names it: bare in its own module, through an import in another.
 fn aliasOf(c: *Checker, v: *const C.Expr, at: u32, options: written_types.ResolveOptions, ty: Type) !?[]const u8 {
     const declared = written_types.valueSpelling(c, v);
-    const alias = c.expr_aliases.get(v) orelse if (declared) |w| w.declaration else null;
-    const text = if (alias) |i|
+    const text = if (c.expr_aliases.get(v)) |i|
         (try aliasName(c, i, ty)) orelse return null
     else if (declared) |w|
-        w.text
-    else if (v.kind == .func)
-        (try written_types.valueType(c, v)).written orelse return null
+        (try repeatAlias(c, w, ty)) orelse return null
     else
         return null;
     return if (try namesBack(c, text, at, options, ty)) text else null;
+}
+
+/// An annotation can travel with a value, but its names cannot bind to new
+/// declarations in the reader. Check the bindings without reading those rows.
+fn repeatAlias(c: *Checker, w: AliasSpelling, ty: Type) !?[]const u8 {
+    if (w.declaration) |i| return aliasName(c, i, ty);
+    if (!w.repeatable) return null;
+    for (w.references) |r| switch (r.kind) {
+        .type => {
+            if (std.mem.lastIndexOf(u8, r.text, "::")) |k| {
+                const m = c.file.lookup(r.text[0..k]) orelse return null;
+                if (!c.file.imported(m)) return null;
+            }
+            if (c.table.findType(c.file, r.text) != r.index) return null;
+        },
+        .constant => if (c.findConst(r.text) != r.index) return null,
+    };
+    return w.text;
 }
 
 fn aliasName(c: *Checker, i: u32, ty: Type) !?[]const u8 {
@@ -402,6 +418,13 @@ pub fn importAdvice(arena: Allocator, imports: []const []const u8) ![]const u8 {
 pub fn spelling(c: *Checker, ty: Type, v: ?*const C.Expr, at: u32, hole: ?u64) !?Spelling {
     const options: written_types.ResolveOptions = .{ .hole = hole };
     if (c.table.list.type_spellings.any()) if (v) |x| if (try aliasOf(c, x, at, options, ty)) |a| return .{ .text = a, .imports = &.{} };
+    if (c.table.list.type_spellings.any()) if (v) |x| if (x.kind == .func and x.type == ty) {
+        var s: Speller = .{ .c = c, .signature = c.table.sigAt(x.kind.func.func).* };
+        if (try s.spell(ty)) |text| {
+            if (s.used_alias and s.imports.items.len == 0 and try namesBack(c, text, at, options, ty))
+                return .{ .text = text, .imports = &.{} };
+        }
+    };
     var s: Speller = .{ .c = c, .hole = hole != null };
     const text = (try s.spell(ty)) orelse return null;
     if (s.imports.items.len > 2) return null;
@@ -422,7 +445,9 @@ pub fn placeSpelling(c: *Checker, ty: Type, value: ?*const C.Expr, at: u32, mayb
 const Speller = struct {
     c: *Checker,
     /// The value is an array literal, whose length the outermost `[_]` stands for.
-    hole: bool,
+    hole: bool = false,
+    signature: ?tables.Signature = null,
+    used_alias: bool = false,
     imports: std.ArrayList([]const u8) = .empty,
 
     fn spell(s: *Speller, t: Type) error{OutOfMemory}!?[]const u8 {
@@ -466,9 +491,18 @@ const Speller = struct {
         if (info.func) |f| {
             var out: std.ArrayList(u8) = .empty;
             try out.appendSlice(a, "fn(");
-            for (f.modes, 0..) |m, k| try out.print(a, "{s}{s}{s}", .{ if (k > 0) ", " else "", modeWord(m), (try s.spell(info.args[k])) orelse return null });
+            const sig = s.signature;
+            s.signature = null;
+            for (f.modes, 0..) |m, k| {
+                const spelling_at = if (sig) |d| d.params[k].start else null;
+                const part = (try s.functionPart(info.args[k], sig, spelling_at)) orelse return null;
+                try out.print(a, "{s}{s}{s}", .{ if (k > 0) ", " else "", modeWord(m), part });
+            }
             try out.append(a, ')');
-            if (f.ret) try out.print(a, " {s}", .{(try s.spell(info.args[f.modes.len])) orelse return null});
+            if (f.ret) {
+                const part = (try s.functionPart(info.args[f.modes.len], sig, if (sig) |d| d.ret_at else null)) orelse return null;
+                try out.print(a, " {s}", .{part});
+            }
             return out.items;
         }
         if (g == i and (info.pointer or info.array != null)) return null;
@@ -483,6 +517,14 @@ const Speller = struct {
         for (info.args, 0..) |arg, k| try out.print(a, "{s}{s}", .{ if (k > 0) ", " else "", (try s.spell(arg)) orelse return null });
         try out.append(a, '>');
         return out.items;
+    }
+
+    fn functionPart(s: *Speller, ty: Type, sig: ?tables.Signature, at: ?u32) !?[]const u8 {
+        if (sig) |d| if (written_types.aliasSpelling(s.c, d.src, at)) |w| if (try repeatAlias(s.c, w, ty)) |text| {
+            s.used_alias = true;
+            return text;
+        };
+        return s.spell(ty);
     }
 
     /// The name of struct or enum `i`, as the file writes it, adding the import it needs.
