@@ -34,7 +34,6 @@ pub const Parts = struct {
     merge: bool = true,
     reuse: bool = true,
     @"input-words": bool = true,
-    @"open-frame-leaves": bool = false,
     branches: bool = true,
     switches: bool = false,
     bounds: bool = true,
@@ -295,16 +294,16 @@ const Simplify = struct {
                         const r = inst.result.?;
                         const ty = s.g.ty(r);
                         const at = s.root(op.load.pointer);
-                        if (s.parts.reuse and !s.pinned[n(r)]) {
+                        if (!s.pinned[n(r)]) {
                             if (s.places.dropped.len != 0 and try s.reuseWord(b, i, r)) continue;
                             // The same base value at the same offset is the same address
                             // whatever chain of projections spells it.
-                            const lane = if (if (at.slot) at.inSlot(s.g, ty.bytes()) and (s.parts.@"open-frame-leaves" or s.privateSlot(at.id)) else at.exact) at else null;
-                            if (find(avail.items, op.load.pointer, lane, ty)) |v| {
+                            const lane = if (if (at.slot) at.inSlot(s.g, ty.bytes()) and s.privateSlot(at.id) else at.exact) at else null;
+                            if (s.parts.reuse) if (find(avail.items, op.load.pointer, lane, ty)) |v| {
                                 s.replace(i, r, v);
                                 s.counts.reused += 1;
                                 continue;
-                            }
+                            };
                         }
                         try s.remember(&avail, .{ .pointer = op.load.pointer, .ty = ty, .value = r, .root = at });
                     },

@@ -1,0 +1,205 @@
+import std::testing
+
+// A call that stays a call, given an item of a read-only view it is also
+// given, and a list it changes: the item's address goes in place of a copy.
+enum Node {
+    Text {
+        start: u32,
+        count: u32,
+    },
+    Byte {
+        value: u8,
+    },
+    Space,
+    Line,
+    Indent {
+        by: u32,
+    },
+    Comment {
+        start: u32,
+        count: u32,
+    },
+    Pair {
+        open: u8,
+        close: u8,
+    },
+}
+
+struct Store {
+    docs: List<Node>,
+    bytes: List<u8>,
+}
+
+struct Printer {
+    out: List<u8>,
+    col: u32,
+}
+
+fn (p: mut Printer)->step(arena: Store, d: Node) {
+    match d {
+        Node.Text => {
+            for i in 0..<d.count {
+                p.out->push(arena.bytes[usize(d.start + i)])
+                p.col += 1
+            }
+        }
+        Node.Byte => {
+            p.out->push(d.value)
+            p.col += 1
+        }
+        Node.Space => {
+            if p.col != 0 {
+                p.out->push(' ')
+                p.col += 1
+            }
+        }
+        Node.Line => {
+            p.out->push('\n')
+            p.col = 0
+        }
+        Node.Indent => {
+            for _ in 0..<d.by {
+                p.out->push(' ')
+            }
+            p.col += d.by
+        }
+        Node.Comment => {
+            p.out->append("//")
+            for i in 0..<d.count {
+                let b: u8 = arena.bytes[usize(d.start + i)]
+                if b == ' ' {
+                    p.out->push('_')
+                } else {
+                    p.out->push(b)
+                }
+            }
+            p.out->push('\n')
+            p.col = 0
+        }
+        Node.Pair => {
+            p.out->push(d.open)
+            p.out->push(d.close)
+            p.col += 2
+        }
+    }
+    if p.col > 30 {
+        p.out->push('\n')
+        p.col = 0
+    }
+}
+
+// The same, but it changes the store first: the item it is given is a copy.
+fn (p: mut Printer)->step_changing(arena: mut Store, d: Node) {
+    arena.docs[0] = Node.Line
+    arena.docs->push(Node.Space)
+    match d {
+        Node.Text => {
+            for i in 0..<d.count {
+                p.out->push(arena.bytes[usize(d.start + i)])
+                p.col += 1
+            }
+        }
+        Node.Byte => {
+            p.out->push(d.value)
+            p.col += 1
+        }
+        Node.Space => {
+            if p.col != 0 {
+                p.out->push(' ')
+                p.col += 1
+            }
+        }
+        Node.Line => {
+            p.out->push('\n')
+            p.col = 0
+        }
+        Node.Indent => {
+            for _ in 0..<d.by {
+                p.out->push(' ')
+            }
+            p.col += d.by
+        }
+        Node.Comment => {
+            p.out->append("//")
+            for i in 0..<d.count {
+                let b: u8 = arena.bytes[usize(d.start + i)]
+                if b == ' ' {
+                    p.out->push('_')
+                } else {
+                    p.out->push(b)
+                }
+            }
+            p.out->push('\n')
+            p.col = 0
+        }
+        Node.Pair => {
+            p.out->push(d.open)
+            p.out->push(d.close)
+            p.col += 2
+        }
+    }
+    if p.col > 30 {
+        p.out->push('\n')
+        p.col = 0
+    }
+}
+
+fn store() Store {
+    var a = Store{ docs: List<Node>.new(), bytes: List<u8>.new() }
+    a.bytes->append("let fn match return")
+    a.docs->push(Node.Text{ start: 0, count: 3 })
+    a.docs->push(Node.Space)
+    a.docs->push(Node.Byte{ value: 'x' })
+    a.docs->push(Node.Line)
+    a.docs->push(Node.Text{ start: 4, count: 2 })
+    a.docs->push(Node.Space)
+    a.docs->push(Node.Text{ start: 7, count: 5 })
+    a.docs->push(Node.Indent{ by: 2 })
+    a.docs->push(Node.Pair{ open: '(', close: ')' })
+    a.docs->push(Node.Comment{ start: 4, count: 8 })
+    return a
+}
+
+test "an item of a read-only view passed to a call that writes elsewhere" {
+    let a: Store = store()
+    var p = Printer{ out: List<u8>.new(), col: 0 }
+    for i in 0..<a.docs.len() {
+        p->step(a, a.docs[i])
+    }
+    testing::expect(String.from(own p.out) == "let x\nfn match  ()//fn_match\n")
+}
+
+test "an item of a store passed beside the store, which the callee changes" {
+    var a: Store = store()
+    var p = Printer{ out: List<u8>.new(), col: 0 }
+    let first: Node = a.docs[0]
+    p->step_changing(mut a, first)
+    let fifth: Node = a.docs[4]
+    p->step_changing(mut a, fifth)
+    testing::expect(String.from(own p.out) == "letfn" && a.docs.len() == 12)
+}
+
+// The callee changes the list the item came from: it must read the copy.
+fn take(docs: mut List<Node>, d: Node) u32 {
+    docs[0] = Node.Line
+    docs->push(Node.Space)
+    match d {
+        Node.Text => return d.start * 100 + d.count
+        Node.Byte => return u32(d.value)
+        Node.Space => return 1
+        Node.Line => return 2
+        _ => return 0
+    }
+}
+
+test "an item passed beside its own list, which the callee changes" {
+    var a: Store = store()
+    let first: Node = a.docs[0]
+    testing::expect(take(mut a.docs, first) == 3)
+    let third: Node = a.docs[2]
+    testing::expect(take(mut a.docs, third) == 120)
+    match a.docs[0] {
+        Node.Line => {}
+        _ => testing::expect(false)
+    }
+}

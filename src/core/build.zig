@@ -622,7 +622,7 @@ fn Demand(comptime Sink: type) type {
                 .shapes = shapes,
                 .base = base,
                 .eligible = if (extra == 0) &.{} else try a.alloc([]const G.Value, p.entries.items.len),
-                .accesses = if (p.optimise.passes.contains(.@"forward-snapshots")) try a.alloc(ForwardSnapshots.Access, p.entries.items.len) else &.{},
+                .accesses = if (p.optimise.passes.contains(.@"forward-snapshots") or p.optimise.passes.contains(.@"path-leaves") or p.optimise.passes.contains(.memory) or p.optimise.passes.contains(.@"move-homes")) try a.alloc(ForwardSnapshots.Access, p.entries.items.len) else &.{},
                 .store = .init(states.len),
             };
             @memset(states, .unbuilt);

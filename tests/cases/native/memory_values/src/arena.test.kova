@@ -1,0 +1,148 @@
+import std::testing
+
+// An arena of records holding a sum, walked through a by-value helper: the
+// item, its field and the helper's argument are three copies of which a
+// release build reads only the tag and one payload field, from the item.
+enum Kind {
+    Name {
+        id: u32,
+    },
+    Call {
+        object: u32,
+        args: u64,
+        first: u64,
+        last: u64,
+        span: u64,
+    },
+    Field {
+        object: u32,
+        name: u64,
+        span: u64,
+    },
+    Lit {
+        value: u64,
+        negative: bool,
+    },
+}
+
+struct Expr {
+    span: u64,
+    kind: Kind,
+}
+
+struct Arena {
+    exprs: List<Expr>,
+}
+
+fn (a: Arena).expr(i: u32) Expr in a {
+    return a.exprs[usize(i)]
+}
+
+fn (k: Kind).object() ?u32 {
+    match k {
+        Kind.Call => return k.object
+        Kind.Field => return k.object
+        _ => {}
+    }
+    return null
+}
+
+fn (a: Arena).depth(start: u32) u64 {
+    var n: u64 = 0
+    var at: u32 = start
+    for {
+        let k: Kind = a.expr(at).kind
+        let o: ?u32 = k.object()
+        if o == null {
+            return n
+        }
+        n += 1
+        at = o
+    }
+}
+
+fn exprs() Arena {
+    var a = Arena{ exprs: List<Expr>.new() }
+    for i in 0..<40 {
+        if i % 5 == 0 {
+            a.exprs->push(Expr{ span: 1, kind: Kind.Name{ id: 7 } })
+        } else if i % 5 == 3 {
+            a.exprs->push(
+                Expr{
+                    span: 2,
+                    kind: Kind.Call{ object: u32(i - 1), args: 1, first: 2, last: 3, span: 4 },
+                },
+            )
+        } else if i % 5 == 4 {
+            a.exprs->push(Expr{ span: 2, kind: Kind.Lit{ value: 9, negative: true } })
+        } else {
+            a.exprs->push(Expr{ span: 2, kind: Kind.Field{ object: u32(i - 1), name: 3, span: 4 } })
+        }
+    }
+    return a
+}
+
+test "a chain of item copies read for a tag and one field" {
+    let a: Arena = exprs()
+    var total: u64 = 0
+    for i in 0..<40 {
+        total = total * 3 + a.depth(u32(i))
+    }
+    testing::expect(total == 2712867499128405600)
+}
+
+// A copy taken before the item changes keeps the old bytes, through a
+// helper and through a write between the copy and the read.
+test "a copy read after its source changes" {
+    var a: Arena = exprs()
+    let k: Kind = a.exprs[3].kind
+    a.exprs[3] = Expr{ span: 5, kind: Kind.Name{ id: 1 } }
+    let o: ?u32 = k.object()
+    testing::expect(o != null && o == 2)
+    let again: ?u32 = a.exprs[3].kind.object()
+    testing::expect(again == null)
+}
+
+fn (e: mut Expr)->rename() {
+    e.kind = Kind.Lit{ value: 1, negative: false }
+}
+
+test "a copy read after a call changes its source" {
+    var a: Arena = exprs()
+    let k: Kind = a.exprs[1].kind
+    a.exprs[1]->rename()
+    testing::expect(k.object() == 0 && a.exprs[1].kind.object() == null)
+}
+
+// Narrow and wide reads of the same bytes: the payload's words, its
+// fields, and the record copied whole.
+struct Quad {
+    a: u32,
+    b: u32,
+    c: u16,
+    d: u8,
+    e: bool,
+}
+
+fn (q: Quad).sum() u64 {
+    var sum = u64(q.a) + u64(q.b) * 10 + u64(q.c) * 100 + u64(q.d) * 1000
+    if q.e {
+        sum += 10000
+    }
+    return sum
+}
+
+test "fields of a record read at other widths than they were written" {
+    var qs = List<Quad>.new()
+    for i in 0..<4 {
+        qs->push(Quad{ a: u32(i), b: u32(i + 1), c: u16(i * 2), d: u8(i), e: i % 2 == 1 })
+    }
+    var total: u64 = 0
+    for i in 0..<qs.len() {
+        var q: Quad = qs[i]
+        let r: Quad = q
+        q.c = 7
+        total += r.sum() + q.sum()
+    }
+    testing::expect(total == 56212)
+}

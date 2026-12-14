@@ -16,11 +16,12 @@ const ForwardSnapshots = @import("forward_snapshots.zig");
 const SnapshotPaths = @import("snapshot_paths.zig");
 const OptionalMiss = @import("optional_miss.zig");
 const CombineLoads = @import("combine_loads.zig");
+const Memory = @import("memory.zig");
 
 const Hoist = @import("hoist_invariants.zig");
 
 // Optional-miss checks for payload reads after hoist-invariants has moved them.
-pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", @"promote-after-inline", @"simplify-after-promote", select, @"combine-loads", @"move-homes", @"place-record", @"hoist-invariants", @"optional-miss" };
+pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", memory, @"promote-after-inline", @"simplify-after-promote", select, @"combine-loads", @"move-homes", @"place-record", @"hoist-invariants", @"optional-miss" };
 /// Debug and `-Dverify-lowered` builds verify after every pass that edited.
 const verify_each = @import("builtin").mode == .debug or @import("build_options").verify_lowered;
 
@@ -55,7 +56,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"open-frame-leaves" = true, .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -93,15 +94,11 @@ pub const Config = struct {
                 c.passes.insert(.promote);
                 c.argument_leaves = true;
             } else if (std.mem.eql(u8, word, "forward-snapshots.path-leaves")) {
-                c.passes.insert(.@"forward-snapshots");
                 c.passes.insert(.@"path-leaves");
             } else if (std.mem.eql(u8, word, "forward-snapshots.lane-loads")) {
-                c.passes.insert(.@"forward-snapshots");
                 c.passes.insert(.@"path-leaves");
                 c.lane_loads = true;
             } else if (std.mem.eql(u8, word, "inline.recursive")) {
-                // It admits calls that pass a snapshot, which that lowering marks.
-                c.passes.insert(.@"forward-snapshots");
                 c.passes.insert(.@"inline");
                 c.recursive_large = true;
             } else if (std.mem.eql(u8, word, "inline.drop-spliced")) {
@@ -131,7 +128,6 @@ pub const Config = struct {
             } else return error.UnknownPass;
         }
         if (parts) |p| c.simplify = p;
-        if (c.simplify.@"open-frame-leaves") c.simplify.reuse = true;
         if (c.passes.contains(.@"inline") and c.passes.contains(.promote)) c.passes.insert(.@"promote-after-inline");
         if (c.passes.contains(.simplify) and (c.passes.contains(.promote) or c.passes.contains(.@"inline"))) c.passes.insert(.@"simplify-after-promote");
     }
@@ -158,7 +154,7 @@ pub const Driver = struct {
     config: Config,
     totals: std.EnumArray(Pass, Total) = .initFill(.{}),
 
-    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: u32 = 0 };
+    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: u32 = 0, memory: Memory.Counts = .{} };
 
     /// The index of the optimised body, including its graph, valid until
     /// `work` is reused. Suspended callers and their callees use separate work.
@@ -183,20 +179,23 @@ pub const Driver = struct {
         var unverified: ?Pass = null;
         var promoted = false;
         var spliced = false;
+        var forwarded = false;
         // The body has snapshot copies before splicing.
         var snapshots = false;
         for (std.enums.values(Pass)) |pass| {
+            // Whether the body has snapshot copies before splicing, which
+            // splicing and path leaves ask, with forwarding on or not.
+            if (pass == .@"forward-snapshots") snapshots = interprocedural and ForwardSnapshots.hasCandidate(current);
             if (!d.config.passes.contains(pass)) continue;
             switch (pass) {
                 .specialise => if (!interprocedural) continue,
                 .@"inline" => if (@TypeOf(resolver) == void) continue,
-                .@"promote-after-inline", .@"optional-miss" => if (!spliced) continue,
-                .@"simplify-after-promote" => if (!promoted and !spliced) continue,
+                .@"promote-after-inline" => if (!spliced and !forwarded) continue,
+                .@"optional-miss" => if (!spliced) continue,
+                .@"simplify-after-promote" => if (!promoted and !spliced and !forwarded) continue,
+                .memory => if (!Memory.hasCandidate(current)) continue,
                 .select => if (index == null and !Select.hasCandidate(current, d.config.select_reductions)) continue,
-                .@"forward-snapshots" => {
-                    snapshots = interprocedural and ForwardSnapshots.hasCandidate(current);
-                    if (!snapshots) continue;
-                },
+                .@"forward-snapshots" => if (!snapshots) continue,
                 // Copies a splice brings in were placed in their own body.
                 .@"path-leaves" => if (!snapshots) continue,
                 // Which call lanes a callee keeps comes from the image.
@@ -227,9 +226,11 @@ pub const Driver = struct {
                 .@"hoist-invariants" => try Hoist.run(a, &index.?, &total.hoisted),
                 .@"optional-miss" => try OptionalMiss.run(a, &index.?, &total.narrowed),
                 .@"combine-loads" => try CombineLoads.run(a, &index.?, &total.combined),
+                .memory => if (interprocedural) try Memory.run(a, &index.?, resolver, &total.memory) else try Memory.run(a, &index.?, {}, &total.memory),
             };
             if (pass == .promote) promoted = out != null;
             if (pass == .@"inline") spliced = out != null;
+            if (pass == .memory) forwarded = out != null;
             total.bodies += 1;
             if (out) |graph| {
                 total.edited += 1;
@@ -282,6 +283,9 @@ pub const Driver = struct {
                 },
                 .@"optional-miss" => try w.print(", narrowed {d}", .{t.narrowed}),
                 .@"combine-loads" => try w.print(", words {d}", .{t.combined}),
+                .memory => inline for (@typeInfo(Memory.Counts).@"struct".field_names) |f| {
+                    try w.print(", {s} {d}", .{ f, @field(t.memory, f) });
+                },
                 .@"inline" => inline for (@typeInfo(Inline.Counts).@"struct".field_names) |f| {
                     try w.print(", {s} {d}", .{ f, @field(t.graft, f) });
                 },
@@ -296,6 +300,7 @@ pub const now = @import("../../host/clock.zig").monotonicNs;
 test {
     _ = Promote;
     _ = MoveHomes;
+    _ = Memory;
     _ = @import("specialise_test.zig");
     _ = @import("inline_test.zig");
 }
@@ -309,14 +314,14 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try c.parse("simplify.fold,simplify.dead");
     try std.testing.expect(c.simplify.fold and c.simplify.dead and !c.simplify.thread);
     try std.testing.expectError(error.UnknownPass, c.parse("simplify.nothing"));
-    try c.parse("simplify,promote,specialise,inline,select,combine-loads,forward-snapshots,path-leaves,move-homes,place-record,hoist-invariants,optional-miss");
+    try c.parse("simplify,promote,specialise,inline,select,combine-loads,forward-snapshots,path-leaves,move-homes,place-record,hoist-invariants,optional-miss,memory");
     try std.testing.expectEqual(std.EnumSet(Pass).full, c.passes);
     try std.testing.expect(!c.defer_copy and !c.argument_leaves and !c.owner_result_home);
     try c.parse("select.reductions");
     try std.testing.expect(c.select_reductions and c.passes.contains(.select));
     try std.testing.expectError(error.UnknownPass, c.parse("baseline"));
     try c.parse("forward-snapshots.path-leaves");
-    try std.testing.expect(c.passes.contains(.@"path-leaves") and c.passes.contains(.@"forward-snapshots") and !c.lane_loads);
+    try std.testing.expect(c.passes.contains(.@"path-leaves") and !c.lane_loads);
     try c.parse("forward-snapshots.lane-loads");
     try std.testing.expect(c.lane_loads and c.passes.contains(.@"path-leaves"));
     try c.parse("inline.recursive");
@@ -329,9 +334,4 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try std.testing.expect(c.optional_result_home and !c.owner_result_home);
     try c.parse("record-result-home");
     try std.testing.expect(c.record_result_home and !c.optional_result_home);
-    try std.testing.expect(!c.simplify.@"open-frame-leaves");
-    try c.parse("simplify.open-frame-leaves");
-    try std.testing.expect(c.simplify.reuse and c.simplify.@"open-frame-leaves" and !c.simplify.fold);
-    try c.parse("simplify");
-    try std.testing.expect(!c.simplify.@"open-frame-leaves");
 }

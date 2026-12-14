@@ -488,7 +488,7 @@ const Translate = struct {
         t.g.sanitize = p.sanitizer;
         t.bounds = p.release and p.sanitizer == .none;
         t.g.compact_copies = !p.release;
-        t.g.snapshot_copies = p.optimise.passes.contains(.@"forward-snapshots");
+        t.g.snapshot_copies = p.optimise.passes.contains(.@"forward-snapshots") or p.optimise.passes.contains(.@"path-leaves") or p.optimise.passes.contains(.memory);
         t.g.layout_types = p.module.typeDecls();
         @memset(t.temporaries, null);
         @memset(t.located, null);

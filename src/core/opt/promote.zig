@@ -8,11 +8,14 @@ const L = @import("../liveness.zig");
 const Rebuild = @import("rebuild.zig");
 const V = @import("../values.zig");
 const Memory = @import("../descriptor_words.zig").Memory;
+const Lanes = @import("lanes.zig");
 const A = std.mem.Allocator;
 const spend = Ix.spend;
 const none = Ix.unset;
 const Error = A.Error || error{WorkLimit};
 const max_work = 256 * 1024;
+/// The most cells a copy into a slot defines by loads.
+const max_copy_cells = 4;
 
 pub const Counts = struct {
     cells: u32 = 0,
@@ -69,7 +72,10 @@ const Access = struct {
     /// zero-extended over the padding after it (`V.writeWidenedLane`),
     /// which defines its narrow cell and zeroes the rest; or, where a cell
     /// spans the whole store, an ordinary store of that cell.
-    kind: union(enum) { load, store, literal: u64, fill: u8, bulk, argument_copy, input: Word, widened: G.Value },
+    /// `copy_in`: a copy into the slot from the address given, which
+    /// defines each cell it covers by a load of the source at the copy.
+    /// `marker`: a lifetime marker, after which no cell holds a value.
+    kind: union(enum) { load, store, literal: u64, fill: u8, bulk, copy_in: G.Value, marker, input: Word, widened: G.Value },
 
     fn narrow(x: Access) Span {
         return .{ .offset = x.span.offset, .len = x.ty.?.bytes() };
@@ -122,7 +128,7 @@ const Planner = struct {
 
     fn record(p: *Planner, block: G.Block, i: usize, pointer: G.Value, bytes: u32, ty: ?G.Ty, kind: @FieldType(Access, "kind"), pinned: bool) A.Error!void {
         const id = p.ix.slot_root[n(pointer)];
-        if (id == none or p.ix.slot_use[id] != .closed) return;
+        if (id == none or p.ix.slot_use[id] == .escaping) return;
         const slot = &p.slots[id];
         const size = p.g.slots.items[id].size;
         const offset = p.ix.slotOffset(pointer) orelse {
@@ -138,6 +144,16 @@ const Planner = struct {
         if (slot.last == none) slot.first = k else p.accesses.items[slot.last].next = k;
         slot.last = k;
         slot.widened = slot.widened or kind == .widened;
+        p.by_inst[i] = k;
+    }
+
+    fn mark(p: *Planner, block: G.Block, i: usize, id: u32) A.Error!void {
+        if (p.ix.slot_use[id] == .escaping) return;
+        const slot = &p.slots[id];
+        const k: u32 = @intCast(p.accesses.items.len);
+        try p.accesses.append(p.a, .{ .block = block, .slot = id, .span = .{ .offset = 0, .len = p.g.slots.items[id].size }, .kind = .marker });
+        if (slot.last == none) slot.first = k else p.accesses.items[slot.last].next = k;
+        slot.last = k;
         p.by_inst[i] = k;
     }
 
@@ -178,14 +194,15 @@ const Planner = struct {
                 },
                 .mem_copy => |c| {
                     try p.record(b, i, c.src, c.bytes, null, .bulk, false);
-                    const kind: AccessKind = if (c.bytes <= 64) .bulk else for (p.g.input_homes.items) |home| {
+                    const kind: AccessKind = for (p.g.input_homes.items) |home| {
                         // A binding's entry copy of a view stays a copy: lane reads at
                         // that point cost loc's scanner, whose `Rules` is one, 0.5% more instructions.
-                        if (home.address == c.src and home.bytes == c.bytes and !home.copied) break .argument_copy;
-                    } else .bulk;
+                        if (home.address == c.src and home.copied) break .bulk;
+                    } else .{ .copy_in = c.src };
                     try p.record(b, i, c.dest, c.bytes, null, kind, false);
                 },
                 .mem_fill => |f| try p.record(b, i, f.dest, f.bytes, null, if (p.literal(f.byte)) |byte| .{ .fill = @truncate(byte) } else .bulk, false),
+                .lifetime => |l| try p.mark(b, i, n(l.slot)),
                 else => {},
             };
         }
@@ -218,65 +235,13 @@ const Planner = struct {
         for (p.slots, 0..) |*slot, id| {
             if (slot.blocked or slot.first == none) continue;
             slot.cells.start = @intCast(p.cells.items.len);
-            // Only loads and nonliteral stores determine the cell layout,
-            // then widened stores, by their narrow values where no cell
-            // spans the whole store. A literal write then defines every
-            // cell it fully covers.
-            var mixed = false;
-            var k = slot.first;
-            while (k != none) : (k = p.accesses.items[k].next) {
-                const x = p.accesses.items[k];
-                if (x.kind != .load and x.kind != .store) continue;
-                if (!try p.fitCell(slot, id, x.span, x.ty.?)) {
-                    mixed = true;
-                    break;
-                }
+            var mixed = !try p.exactCells(slot, id);
+            if (mixed) {
+                p.cells.shrinkRetainingCapacity(slot.cells.start);
+                slot.cells.len = 0;
+                mixed = !try p.mergedCells(slot, id);
             }
-            k = slot.first;
-            while (slot.widened and !mixed and k != none) : (k = p.accesses.items[k].next) {
-                const x = &p.accesses.items[k];
-                if (x.kind != .widened) continue;
-                const whole = for (p.slotCells(slot)) |cell| {
-                    if (std.meta.eql(cell.span, x.span)) break true;
-                } else false;
-                if (whole) x.* = .{ .block = x.block, .slot = x.slot, .span = x.span, .ty = .{ .int = .{ .bits = @intCast(x.span.len * 8), .signed = false } }, .next = x.next, .kind = .store };
-                if (!try p.fitCell(slot, id, if (whole) x.span else x.narrow(), x.ty.?)) mixed = true;
-            }
-            k = slot.first;
-            while (!mixed and k != none) : (k = p.accesses.items[k].next) {
-                const x = p.accesses.items[k];
-                if (x.kind == .load or x.kind == .store or x.kind == .input) continue;
-                if (x.kind == .widened) {
-                    // The bytes past its narrow value hold zero, which any
-                    // cell they cover can hold.
-                    const cells = p.slotCells(slot);
-                    try spend(p.left, cells.len);
-                    const narrow = x.narrow();
-                    for (cells) |cell| {
-                        if (x.span.overlaps(cell.span) and !std.meta.eql(narrow, cell.span) and
-                            (narrow.overlaps(cell.span) or !x.defines(cell))) mixed = true;
-                    }
-                    continue;
-                }
-                if (x.kind == .argument_copy) {
-                    if (k != slot.first or x.span.offset != 0 or x.span.len != p.g.slots.items[id].size or
-                        !p.onlyReadsAfter(x)) slot.blocked = true;
-                    continue;
-                }
-                if (x.kind == .bulk) slot.blocked = true;
-                const cells = p.slotCells(slot);
-                // The emitter scans these same cell ranges again.
-                try spend(p.left, cells.len * 2);
-                for (cells) |cell| {
-                    if (!x.span.overlaps(cell.span)) continue;
-                    if (!x.defines(cell) or (x.kind == .bulk and x.span.len != cell.span.len) or
-                        (x.kind != .bulk and !representable(cell.ty, x.bits(cell))))
-                    {
-                        mixed = true;
-                        break;
-                    }
-                }
-            }
+            if (!mixed) mixed = !try p.otherWrites(slot);
             if (mixed) counts.mixed_slots += 1;
             if (mixed or slot.blocked) {
                 slot.blocked = true;
@@ -287,17 +252,142 @@ const Planner = struct {
         return changed;
     }
 
-    fn onlyReadsAfter(p: *const Planner, copy: Access) bool {
-        var k = copy.next;
+    /// Cells from the loads and nonliteral stores, each access exactly one
+    /// cell, then widened stores, by their narrow values where no cell
+    /// spans the whole store. False where accesses overlap otherwise.
+    fn exactCells(p: *Planner, slot: *Slot, id: usize) Error!bool {
+        var k = slot.first;
         while (k != none) : (k = p.accesses.items[k].next) {
-            const read = p.accesses.items[k];
-            if (read.kind != .load or !p.ix.dominates(copy.block, read.block)) return false;
+            const x = p.accesses.items[k];
+            if (x.kind != .load and x.kind != .store) continue;
+            if (!try p.fitCell(slot, id, x.span, x.ty.?)) return false;
+        }
+        k = slot.first;
+        while (slot.widened and k != none) : (k = p.accesses.items[k].next) {
+            const x = &p.accesses.items[k];
+            if (x.kind != .widened) continue;
+            const whole = for (p.slotCells(slot)) |cell| {
+                if (std.meta.eql(cell.span, x.span)) break true;
+            } else false;
+            if (whole) x.* = .{ .block = x.block, .slot = x.slot, .span = x.span, .ty = unsigned(x.span.len), .next = x.next, .kind = .store };
+            if (!try p.fitCell(slot, id, if (whole) x.span else x.narrow(), x.ty.?)) return false;
         }
         return true;
     }
 
+    /// Where loads and stores overlap at other widths (a sum's arms, a
+    /// record read as words): one cell per run of overlapping accesses, an
+    /// unsigned integer of the run's width, whose parts the accesses read
+    /// and write. False for a run no integer holds.
+    fn mergedCells(p: *Planner, slot: *Slot, id: usize) Error!bool {
+        var spans: std.ArrayList(Span) = .empty;
+        var k = slot.first;
+        while (k != none) : (k = p.accesses.items[k].next) {
+            const x = &p.accesses.items[k];
+            // The whole lane a widened store writes.
+            if (x.kind == .widened) x.* = .{ .block = x.block, .slot = x.slot, .span = x.span, .ty = unsigned(x.span.len), .next = x.next, .kind = .store };
+            if (x.kind == .load or x.kind == .store) try spans.append(p.a, x.span);
+        }
+        try spend(p.left, spans.items.len);
+        std.mem.sortUnstable(Span, spans.items, {}, struct {
+            fn lt(_: void, x: Span, y: Span) bool {
+                return x.offset < y.offset;
+            }
+        }.lt);
+        var group: ?Span = null;
+        for (spans.items) |x| {
+            if (group) |*r| if (x.offset < r.offset + r.len) {
+                r.len = @max(r.len, x.offset + x.len - r.offset);
+                continue;
+            };
+            if (group) |r| if (!try p.mergedCell(slot, id, r)) return false;
+            group = x;
+        }
+        if (group) |r| if (!try p.mergedCell(slot, id, r)) return false;
+        return true;
+    }
+
+    fn mergedCell(p: *Planner, slot: *Slot, id: usize, group: Span) Error!bool {
+        var ty: ?G.Ty = null;
+        var same = true;
+        var k = slot.first;
+        while (k != none) : (k = p.accesses.items[k].next) {
+            try spend(p.left, 1);
+            const x = p.accesses.items[k];
+            if ((x.kind != .load and x.kind != .store) or !group.covers(x.span)) continue;
+            if (!std.meta.eql(x.span, group)) {
+                same = false;
+                break;
+            }
+            ty = if (ty) |t| cellType(t, x.ty.?, p.g.trace != .none) orelse {
+                same = false;
+                break;
+            } else x.ty.?;
+        }
+        if (!same) {
+            if (group.len != 1 and group.len != 2 and group.len != 4 and group.len != 8) return false;
+            ty = unsigned(group.len);
+        }
+        try p.cells.append(p.a, .{ .slot = @intCast(id), .span = group, .ty = ty.? });
+        slot.cells.len += 1;
+        return true;
+    }
+
+    /// Whether the slot's other writes fit its cells: a literal or fill
+    /// defines each cell it covers (a literal inside an integer cell writes
+    /// its part); a copy in defines the cells it covers; a widened store
+    /// defines its narrow cell and zeroes the rest.
+    fn otherWrites(p: *Planner, slot: *Slot) Error!bool {
+        var k = slot.first;
+        while (k != none) : (k = p.accesses.items[k].next) {
+            const x = p.accesses.items[k];
+            switch (x.kind) {
+                .load, .store, .input, .marker => continue,
+                .bulk => {
+                    slot.blocked = true;
+                    return true;
+                },
+                else => {},
+            }
+            const cells = p.slotCells(slot);
+            // The emitter scans these same cell ranges again.
+            try spend(p.left, cells.len * 2);
+            if (x.kind == .copy_in) {
+                // A copy in of many cells keeps its copy: loaded at the copy,
+                // their values would all live from there to their reads, and
+                // the allocator spills such values whole (loc's `Rules`,
+                // copied once and passed on per line: +7% instructions).
+                var read: u32 = 0;
+                for (cells) |cell| read += @intFromBool(x.span.overlaps(cell.span));
+                if (read > max_copy_cells) {
+                    slot.blocked = true;
+                    return true;
+                }
+            }
+            for (cells) |cell| {
+                if (!x.span.overlaps(cell.span)) continue;
+                switch (x.kind) {
+                    .widened => {
+                        // The bytes past its narrow value hold zero, which any
+                        // cell they cover can hold.
+                        const narrow = x.narrow();
+                        if (!std.meta.eql(narrow, cell.span) and (narrow.overlaps(cell.span) or !x.defines(cell))) return false;
+                    },
+                    .copy_in => if (!x.defines(cell)) return false,
+                    .literal => if (!x.defines(cell)) {
+                        if (cell.ty != .int or !cell.span.covers(x.span)) return false;
+                    } else if (!representable(cell.ty, x.bits(cell))) return false,
+                    .fill => if (!x.defines(cell) or !representable(cell.ty, x.bits(cell))) return false,
+                    else => unreachable,
+                }
+            }
+        }
+        return true;
+    }
+
+    /// The cell a load or store reads or writes a part of.
     fn cellFor(p: *const Planner, x: Access) *Cell {
-        for (p.slotCells(&p.slots[x.slot])) |*cell| if (cell.span.offset == x.span.offset) return cell;
+        for (p.slotCells(&p.slots[x.slot])) |*cell| if (cell.span.covers(x.span)) return cell;
         unreachable;
     }
 };
@@ -437,7 +527,9 @@ fn cellType(x: G.Ty, y: G.Ty, traced: bool) ?G.Ty {
 fn plan(a: A, g: *const G.Graph, ix: *Ix.Index, counts: *Counts, left: *usize) Error!?G.Graph {
     try spend(left, g.insts.items.len + g.blocks.items.len + g.slots.items.len);
     try ix.analyse(a);
-    if (std.mem.indexOfScalar(Ix.SlotUse, ix.slot_use, .closed) == null) return null;
+    for (ix.slot_use) |use| {
+        if (use != .escaping) break;
+    } else return null;
     var p: Planner = .{ .a = a, .g = g, .ix = ix, .left = left, .slots = try a.alloc(Slot, g.slots.items.len), .by_inst = try a.alloc(u32, g.insts.items.len) };
     @memset(p.slots, .{});
     @memset(p.by_inst, none);
@@ -450,7 +542,7 @@ fn plan(a: A, g: *const G.Graph, ix: *Ix.Index, counts: *Counts, left: *usize) E
     const keep = try a.alloc(bool, p.slots.len);
     var edited = false;
     for (p.slots, keep, ix.slot_use) |*slot, *yes, kind| {
-        yes.* = kind != .closed or slot.blocked;
+        yes.* = kind == .escaping or slot.blocked;
         if (yes.* or slot.first == none) continue;
         const cells = p.slotCells(slot);
         for (cells) |cell| {
@@ -514,13 +606,15 @@ fn place(p: *Planner, params: []Params, counts: *Counts) Error!void {
         while (k != none) : (k = p.accesses.items[k].next) {
             try spend(p.left, 1);
             const x = p.accesses.items[k];
-            if (!x.defines(cell.*) or x.kind == .input) continue;
+            if (x.kind == .input or !x.span.overlaps(cell.span)) continue;
             const m = try touch(p.a, marks, &touched, x.block);
-            if (x.kind == .load) {
-                if (m.def or m.live) continue;
+            // A load reads the cell; a write of a part of it reads the rest.
+            const def = x.kind != .load and x.defines(cell.*);
+            if (!def and !m.def and !m.live) {
                 m.live = true;
                 try live.append(p.a, x.block);
-            } else if (!m.def) {
+            }
+            if (x.kind != .load and !m.def) {
                 m.def = true;
                 try defs.append(p.a, x.block);
             }
@@ -595,7 +689,7 @@ fn priorities(p: *const Planner) Error![]Rank {
         while (k != none) : (k = p.accesses.items[k].next) {
             try spend(p.left, 1);
             const x = p.accesses.items[k];
-            if (x.defines(cell)) r.weight +|= L.weight(depth[n(x.block)]);
+            if (x.span.overlaps(cell.span)) r.weight +|= L.weight(depth[n(x.block)]);
         }
     }
     std.mem.sortUnstable(Rank, order, {}, Rank.heavier);
@@ -693,13 +787,43 @@ fn rewrite(p: *const Planner, w: *Rebuild.Writer, undo: *UndoList, inst: G.Inst,
         .load, .store => {
             const cell = p.cellFor(x);
             if (cell.kept) return true;
+            const whole = std.meta.eql(x.span, cell.span) and cellType(cell.ty, x.ty.?, true) != null;
+            const shift = x.span.offset - cell.span.offset;
             if (x.kind == .load) {
-                w.bind(inst.result.?, try view(&w.g, x.ty.?, cell.value.?));
+                w.bind(inst.result.?, if (whole) try view(&w.g, x.ty.?, cell.value.?) else try Lanes.extract(&w.g, cell.value.?, cell.ty, shift, x.ty.?));
             } else {
-                const v = try view(&w.g, cell.ty, w.m.value(inst.op.store.value));
+                const value = w.m.value(inst.op.store.value);
+                const v = if (whole)
+                    try view(&w.g, cell.ty, value)
+                else if (std.meta.eql(x.span, cell.span))
+                    try Lanes.reinterpret(&w.g, value, cell.ty)
+                else
+                    try Lanes.insert(&w.g, cell.value.?, cell.ty, value, shift);
                 try define(p.a, undo, cell, v);
             }
             return false;
+        },
+        .marker => {
+            var keep = false;
+            for (p.slotCells(slot)) |*cell| {
+                if (cell.kept) keep = true else try define(p.a, undo, cell, try w.g.emit(cell.ty, literalOp(cell.ty, 0)));
+            }
+            return keep;
+        },
+        .copy_in => |from| {
+            // Read the cells' bytes at the copy; later writes may change the source.
+            const src = w.m.value(from);
+            var keep = false;
+            for (p.slotCells(slot)) |*cell| {
+                if (!x.span.overlaps(cell.span)) continue;
+                if (cell.kept) {
+                    keep = true;
+                    continue;
+                }
+                const ptr = try V.itemAddress(&w.g, src, cell.span.offset - x.span.offset);
+                try define(p.a, undo, cell, try V.read(&w.g, cell.ty, ptr));
+            }
+            return keep;
         },
         .widened => |value| {
             var keep = false;
@@ -720,9 +844,14 @@ fn rewrite(p: *const Planner, w: *Rebuild.Writer, undo: *UndoList, inst: G.Inst,
         .literal, .fill => {
             var keep = false;
             for (p.slotCells(slot)) |*cell| {
-                if (!x.defines(cell.*)) continue;
+                if (!x.span.overlaps(cell.span)) continue;
                 if (cell.kept) {
                     keep = true;
+                    continue;
+                }
+                if (!x.defines(cell.*)) {
+                    // A literal inside an integer cell writes its part.
+                    try define(p.a, undo, cell, try Lanes.insert(&w.g, cell.value.?, cell.ty, w.m.value(inst.op.store.value), x.span.offset - cell.span.offset));
                     continue;
                 }
                 const v = if (x.ty != null and std.meta.eql(x.ty.?, cell.ty) and x.span.len == cell.span.len)
@@ -738,17 +867,6 @@ fn rewrite(p: *const Planner, w: *Rebuild.Writer, undo: *UndoList, inst: G.Inst,
             w.bind(inst.result.?, try V.read(&w.g, x.ty.?, ptr));
             return false;
         },
-        .argument_copy => {
-            // Read exactly the demanded lanes, at the old snapshot point;
-            // later calls and writes may still change the original bytes.
-            const src = w.m.value(inst.op.mem_copy.src);
-            for (p.slotCells(slot)) |*cell| {
-                std.debug.assert(!cell.kept); // the sole definition dominates all reads
-                const ptr = try V.itemAddress(&w.g, src, cell.span.offset);
-                try define(p.a, undo, cell, try V.read(&w.g, cell.ty, ptr));
-            }
-            return false;
-        },
         .bulk => unreachable,
     }
 }
@@ -757,6 +875,10 @@ fn view(g: *G.Graph, ty: G.Ty, value: G.Value) A.Error!G.Value {
     const from = g.ty(value);
     if (std.meta.eql(ty, from)) return value;
     return g.emit(ty, if (ty == .int and from == .int) .{ .convert = value } else .{ .bitcast = value });
+}
+
+fn unsigned(bytes: u32) G.Ty {
+    return .{ .int = .{ .bits = @intCast(bytes * 8), .signed = false } };
 }
 
 fn mask(ty: G.Ty) u64 {
@@ -968,7 +1090,7 @@ test "a pointer written as a pointer and copied as a word stays a pointer" {
     try testing.expectEqual(@as(G.Value, @fromBackingInt(0)), folded.basic(.entry).term.?.ret.?);
 }
 
-test "float lanes cannot subsume shifted, wider, or bulk accesses" {
+test "float lanes join a word they lie in, but not a shifted lane or a copy out" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     for ([_]enum { shifted, wider, bulk }{ .shifted, .wider, .bulk }) |kind| {
@@ -994,12 +1116,19 @@ test "float lanes cannot subsume shifted, wider, or bulk accesses" {
         }
         g.end(.{ .ret = try load(&g, slot, bits) });
         var counts: Counts = .{};
-        try testing.expect(try promoted(&g, &counts) == null);
-        try testing.expectEqual(@as(u32, 1), counts.mixed_slots);
+        const out = try promoted(&g, &counts);
+        if (kind == .wider) {
+            // One word cell, its halves written as parts.
+            try testing.expectEqual(@as(u32, 1), counts.cells);
+            try testing.expectEqual(@as(usize, 0), out.?.slots.items.len);
+        } else {
+            try testing.expect(out == null);
+            try testing.expectEqual(@as(u32, @intFromBool(kind == .shifted)), counts.mixed_slots);
+        }
     }
 }
 
-test "wide literal store supplies little-endian bytes but a wide dynamic store keeps the slot" {
+test "a wide store supplies the narrower reads of its bytes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     for ([_]bool{ false, true }) |literal| {
@@ -1020,8 +1149,9 @@ test "wide literal store supplies little-endian bytes but a wide dynamic store k
             const ix = try Ix.build(g.a, &out.?, &fault);
             try testing.expectEqual(@as(u64, @bitCast(@as(i64, -2))), ix.constant(out.?.basic(.entry).term.?.ret.?).?);
         } else {
-            try testing.expectEqual(@as(u32, 1), counts.mixed_slots);
-            try testing.expect(out == null);
+            // One word cell; the reads are its parts.
+            try testing.expectEqual(@as(u32, 1), counts.cells);
+            try testing.expectEqual(@as(usize, 0), out.?.slots.items.len);
         }
     }
 }
