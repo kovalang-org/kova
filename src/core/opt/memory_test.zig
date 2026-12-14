@@ -209,3 +209,66 @@ test "a write in an irreducible region is taken out at the joins it reaches" {
     };
     try std.testing.expectEqual(2, reads);
 }
+
+test "an absent optional's fill in a slot promotion left without a copy narrows to its tag" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A spliced `?{ x, y }` with its tag word at 16: the present arm
+    // writes its lanes, the absent one zero-fills the whole home. Threading
+    // has split the tag test, so the absent path reads only the tag. No
+    // copy is left: the slot stays in memory as promotion's join budget
+    // left it.
+    var f = try Fixture.init(a, &.{ .bool_, G.word });
+    const cond: G.Value = @fromBackingInt(0);
+    const x: G.Value = @fromBackingInt(1);
+    const s = try f.slot(24);
+    const present = try f.g.block();
+    const absent = try f.g.block();
+    f.g.end(.{ .branch = .{ .cond = cond, .yes = present, .no = absent } });
+    f.g.begin(present);
+    try V.write(&f.g, s, x);
+    try V.write(&f.g, try f.at(s, 8), x);
+    try V.write(&f.g, try f.at(s, 16), try f.g.emit(G.word, .{ .iconst = 1 }));
+    const lane = try V.read(&f.g, G.word, try f.at(s, 8));
+    f.g.end(.{ .ret = lane });
+    f.g.begin(absent);
+    try f.fill(s, 24, try f.zero());
+    const tag = try V.read(&f.g, G.word, try f.at(s, 16));
+    f.g.end(.{ .ret = tag });
+    try std.testing.expect(Memory.hasFill(&f.g));
+    var fault: Ix.Fault = .{};
+    var ix = try Ix.build(a, &f.g, &fault);
+    var counts: Memory.Counts = .{};
+    const out = (try Memory.deadWrites(a, &ix, &counts)).?;
+    try Verify.body(&out, &.{}, &.{}, 0, 0, 0);
+    try std.testing.expectEqual(1, counts.narrowed);
+    for (out.insts.items) |row| if (row.op == .mem_fill) {
+        try std.testing.expectEqual(8, row.op.mem_fill.bytes);
+    };
+}
+
+test "a fill read through a projection deeper than its offset is followed keeps the bytes read" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The read at 16 goes through more zero offsets than `slotOffset`
+    // follows, so its offset is unknown: taking it as 0 would narrow the
+    // fill to bytes 0..8 and leave 16..24 unwritten.
+    var f = try Fixture.init(a, &.{});
+    const s = try f.slot(24);
+    try f.fill(s, 24, try f.zero());
+    var deep = try f.at(s, 16);
+    for (0..20) |_| deep = try f.g.emit(.ptr, .{ .ptr_add = .{ deep, try f.g.emit(G.word, .{ .iconst = 0 }) } });
+    const lane = try V.read(&f.g, G.word, deep);
+    f.g.end(.{ .ret = lane });
+    try std.testing.expect(Memory.hasFill(&f.g));
+    var fault: Ix.Fault = .{};
+    var ix = try Ix.build(a, &f.g, &fault);
+    var counts: Memory.Counts = .{};
+    const out = (try Memory.deadWrites(a, &ix, &counts)) orelse return;
+    try Verify.body(&out, &.{}, &.{}, 0, 0, 0);
+    for (out.insts.items) |row| if (row.op == .mem_fill) {
+        try std.testing.expectEqual(24, row.op.mem_fill.bytes);
+    };
+}

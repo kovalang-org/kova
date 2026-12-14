@@ -121,6 +121,7 @@ pub fn run(a: A, ix: *Ix.Index, resolver: anytype, all: bool, counts: *Counts) !
 pub fn deadWrites(a: A, ix: *Ix.Index, counts: *Counts) !?G.Graph {
     try ix.analyse(a);
     const g = ix.g;
+    if (!try leftFill(a, ix)) return null;
     const private = try a.alloc(bool, g.slots.items.len);
     @memset(private, false);
     var m: Memory = try .init(a, ix, private, {});
@@ -132,18 +133,41 @@ pub fn deadWrites(a: A, ix: *Ix.Index, counts: *Counts) !?G.Graph {
     return try m.emit(keep);
 }
 
-/// A fill and a copy: a fill whose bytes nothing reads is in a slot that
-/// promotion left in memory, as a copy into or out of it does.
+/// A fill and a slot: a fill nothing reads lies in a slot that promotion
+/// left in memory (`leftFill`).
 pub fn hasFill(g: *const G.Graph) bool {
     if (g.sanitize != .none or g.slots.items.len == 0) return false;
-    var fill = false;
-    var copy = false;
+    for (g.insts.items) |row| if (row.op == .mem_fill) return true;
+    return false;
+}
+
+/// Promotion may have left a fill in memory: a copy into or out of a slot
+/// keeps the slot there, and so do its cells' parameters at a join past
+/// the budget, as an optional's lanes read after its tag test, when
+/// another path fills it. Such a slot only loads, stores, copies, fills
+/// and markers use, and something reads it, else promotion took its
+/// writes. Without either, the mark would find nothing to remove.
+fn leftFill(a: A, ix: *const Ix.Index) A.Error!bool {
+    const g = ix.g;
+    const filled = try a.alloc(bool, g.slots.items.len);
+    @memset(filled, false);
+    var any = false;
     for (g.insts.items) |row| switch (row.op) {
-        .mem_fill => fill = true,
-        .mem_copy => copy = true,
+        .mem_copy => return true,
+        .mem_fill => |f| {
+            const slot = ix.slot_root[n(f.dest)];
+            if (slot == none or ix.slot_use[slot] == .escaping or g.slots.items[slot].exposed) continue;
+            filled[slot] = true;
+            any = true;
+        },
         else => {},
     };
-    return fill and copy;
+    if (!any) return false;
+    for (g.insts.items) |row| if (row.op == .load) {
+        const slot = ix.slot_root[n(row.op.load.pointer)];
+        if (slot != none and filled[slot]) return true;
+    };
+    return false;
 }
 
 /// Where an access lands: a slot, or a base value, and a byte offset from
@@ -1367,18 +1391,32 @@ const Memory = struct {
         // passed source takes their bytes at another point).
         const pick = try m.a.alloc(bool, g.slots.items.len);
         for (pick, l.candidate, l.read, g.slots.items) |*p, c, r, storage| p.* = c and r and storage.size <= Bytes.max;
-        var any = false;
+        // An access at no known offset (a projection deeper than
+        // `slotOffset` follows) or past the slot's end names bytes the
+        // sweep can't, so its slot is left as it is.
+        var filled = false;
         for (g.insts.items, 0..) |inst, i| {
             if (!l.insts[i]) continue;
-            switch (inst.op) {
-                .mem_fill => |f| {
-                    const slot = ix.slot_root[n(f.dest)];
-                    if (slot != none and pick[slot]) any = true;
-                },
-                else => {},
+            const first: G.Value, const second: ?G.Value, const bytes: u64 = switch (inst.op) {
+                .load => |x| .{ x.pointer, null, g.ty(inst.result.?).bytes() },
+                .store => |x| .{ x.pointer, null, g.ty(x.value).bytes() },
+                .mem_fill => |x| .{ x.dest, null, x.bytes },
+                .mem_copy => |x| .{ x.dest, x.src, x.bytes },
+                else => continue,
+            };
+            for ([_]?G.Value{ first, second }) |p| {
+                const slot = ix.slot_root[n(p orelse continue)];
+                if (slot == none or !pick[slot]) continue;
+                const at = ix.slotOffset(p.?) orelse std.math.maxInt(u64);
+                if (at > g.slots.items[slot].size or bytes > g.slots.items[slot].size - at) pick[slot] = false;
             }
         }
-        if (!any) return;
+        for (g.insts.items, 0..) |inst, i| {
+            if (!l.insts[i] or inst.op != .mem_fill) continue;
+            const slot = ix.slot_root[n(inst.op.mem_fill.dest)];
+            if (slot != none and pick[slot]) filled = true;
+        }
+        if (!filled) return;
         for (m.tracks.items) |t| {
             pick[t.slot] = false;
             const from = ix.slot_root[n(t.src)];
@@ -1467,7 +1505,7 @@ const Memory = struct {
                         else => unreachable,
                     };
                     if (ix.slot_root[n(dest)] == slot) {
-                        const at: u32 = @intCast(ix.slotOffset(dest) orelse 0);
+                        const at: u32 = @intCast(ix.slotOffset(dest).?);
                         if (apply != null) {
                             const read = live.within(at, bytes);
                             if (read == null) {
@@ -1487,7 +1525,7 @@ const Memory = struct {
                 else => {},
             }
             if (delta != none and ix.slot_root[n(pointer)] == slot) {
-                const at: u32 = @intCast((ix.slotOffset(pointer) orelse 0) + delta);
+                const at: u32 = @intCast(ix.slotOffset(pointer).? + delta);
                 const bytes = switch (inst.op) {
                     .load => g.ty(inst.result.?).bytes(),
                     .mem_copy => |c| c.bytes,

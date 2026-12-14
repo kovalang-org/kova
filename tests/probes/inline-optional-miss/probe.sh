@@ -7,10 +7,13 @@ here=$(dirname "$(realpath "$0")")
 cd "$3"
 cp "$here/main.kova" app.kova
 "$kova" build --release --internal-symbols --out-dir=. app.kova
-[[ $(./app) == '22 true' ]]
+[[ $(./app) == '440 true' ]]
 for name in sum first_miss; do
     objdump -d --no-show-raw-insn --disassemble="app::$name" app > "$name.asm"
-    grep -Fq "<app::$name>:" "$name.asm"
+    if ! grep -Fq "<app::$name>:" "$name.asm"; then
+        echo "$name: spliced into main; the probe needs it out of line" >&2
+        exit 1
+    fi
     if grep -Eq '[[:space:]]callq?[[:space:]].*<app::Row.shift>' "$name.asm"; then
         echo "$name: Row.shift stayed out of line" >&2
         exit 1
