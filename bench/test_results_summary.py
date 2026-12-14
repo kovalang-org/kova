@@ -38,6 +38,21 @@ class ResultsSummaryTest(unittest.TestCase):
         data['results'] = {'nbody-main': dict(samples=samples, errors={}, excluded={}, spread=[{}])}
         self.assertIn('| `nbody-main` | 2.00 ms | — | — | — | 2.000× |', render(data))
 
+    def test_frontend_render_has_one_runtime_row_and_phase_detail(self):
+        data = read_receipt(LATEST)
+        data['config']['reps'] = 1
+        data['prepare']['rows'] = {'frontend': {'package': 'frontend'}}
+        lanes = {'native': {}, 'zig': {}}
+        data['prepare']['packages'] = {'frontend': dict(lanes=lanes, errors={}, excluded={}, cached={})}
+        samples = [dict(lane=lane, cpu_us=whole * 1000, max_rss_kib=1024, series=0, round=0,
+                        phase_ns=dict(lex=1_000_000, parse=2_000_000, format=1_000_000, whole=whole * 1_000_000))
+                   for lane, whole in [('native', 10), ('zig', 5)]]
+        data['results'] = {'frontend': dict(samples=samples, errors={}, excluded={}, spread=[{}])}
+        text = render(data)
+        self.assertIn('| `frontend` | 10.00 ms | — | — | — | 2.000× |', text)
+        self.assertIn('| Kova | 1.00 | 2.00 | 1.00 | 10.00 |', text)
+        self.assertIn('| Zig ReleaseFast | 1.00 | 2.00 | 1.00 | 5.00 |', text)
+
     def test_edit_mark_follows_kova_via_c_figures(self):
         data = read_receipt(LATEST)
         prep = data['prepare']

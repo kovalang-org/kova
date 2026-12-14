@@ -31,17 +31,19 @@ def setUpModule():
 
 class CoreLLVMTest(unittest.TestCase):
     def test_quick_round_uses_nonquiet_timing(self):
-        with TemporaryDirectory() as d:
-            out = Path(d).resolve() / 'run'
-            argv = ['core_llvm.py', str(out), '--only', 'sort-main', '--reps', '1']
-            with (mock.patch.object(sys, 'argv', argv), mock.patch.object(board.sp, 'run') as run,
-                  mock.patch.object(inputs, 'frozen_archive')):
-                core_llvm.main()
-            prepare, timing = [call.args[0] for call in run.call_args_list]
-            self.assertEqual(prepare[:3], [board.HEAVY, 'build', '--'])
-            self.assertEqual(prepare[-3:], [out, (inputs.ROOT / 'zig-out/bin/kova').resolve(), 'sort-main'])
-            self.assertEqual(timing[:3], [board.HEAVY, 'measure', '--'])
-            self.assertEqual(timing[-3:], ['_measure', out, '1'])
+        for row in ('sort-main', 'frontend'):
+            with self.subTest(row=row), TemporaryDirectory() as d:
+                out = Path(d).resolve() / 'run'
+                argv = ['core_llvm.py', str(out), '--only', row, '--reps', '1']
+                with (mock.patch.object(sys, 'argv', argv), mock.patch.object(board.sp, 'run') as run,
+                      mock.patch.object(inputs, 'frozen_archive') as frozen):
+                    core_llvm.main()
+                self.assertEqual(frozen.call_count, 1 if row == 'sort-main' else 0)
+                prepare, timing = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(prepare[:3], [board.HEAVY, 'build', '--'])
+                self.assertEqual(prepare[-3:], [out, (inputs.ROOT / 'zig-out/bin/kova').resolve(), row])
+                self.assertEqual(timing[:3], [board.HEAVY, 'measure', '--'])
+                self.assertEqual(timing[-3:], ['_measure', out, '1'])
 
     def test_default_timing_matches_published_quiet_method(self):
         with TemporaryDirectory() as d:
@@ -50,7 +52,7 @@ class CoreLLVMTest(unittest.TestCase):
                         mock.patch.object(board.sp, 'run') as run, mock.patch.object(inputs, 'frozen_archive'):
                     core_llvm.main()
                     prepare, timing = [call.args[0] for call in run.call_args_list]
-                    self.assertEqual(tuple(prepare[-7:]), core_llvm.ROWS)
+                    self.assertEqual(tuple(prepare[prepare.index('_prepare') + 3:]), core_llvm.ROWS)
                     self.assertEqual(timing[:3 + len(opts)], [board.HEAVY, 'measure-quiet', *opts, '--'])
                     self.assertEqual(timing[-1], '7')
 
@@ -145,9 +147,11 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 43)
+        self.assertEqual(len(rows), 44)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 29)
+        self.assertEqual(len(quick), 30)
+        self.assertIn('frontend', quick)
+        self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
                       'byte_hash/order', 'byte_hash/shifts'}
         self.assertTrue(standalone <= set(quick))
@@ -197,6 +201,8 @@ class ScoreboardTest(unittest.TestCase):
               mock.patch.object(board, 'native', return_value={}),
               mock.patch.object(inputs, 'handwritten', return_value={}), mock.patch.object(inputs, 'port', return_value={}),
               mock.patch.object(inputs, 'generated_log', return_value=Path('access.log')),
+              mock.patch.object(inputs, 'zig_frontend', return_value={}),
+              mock.patch.object(inputs, 'frontend_fixture', return_value=(Path('snapshot'), Path('paths'))),
               mock.patch.object(inputs, 'seed_rust') as seed_rust):
             conf = dict(only=list(inputs.STANDALONE_OUTPUTS), compile_only=[], runtime_only=False, build_only=False,
                         kova='kova', cached=False, smoke=True, timing_cpu=5)
@@ -206,11 +212,12 @@ class ScoreboardTest(unittest.TestCase):
                 self.assertEqual(set(prep['rows']), set(inputs.STANDALONE_OUTPUTS))
                 for name in inputs.STANDALONE_PACKAGES:
                     lanes = prep['packages'][name]['lanes']
-                    ports = ['c-handwritten', 'go', 'rust'] if name in inputs.HANDWRITTEN else ['go', 'rust']
+                    ports = ['zig'] if name == 'frontend' else ['c-handwritten'] * (name in inputs.HANDWRITTEN) + ['go', 'rust']
                     self.assertEqual(list(lanes), ['native', 'base'] if pair else ['native', *ports])
                     self.assertEqual(prep['packages'][name]['errors'], {})
+                    build_ports = [lane for lane in ports if lane in board.build_cost.PORTS]
                     self.assertEqual(list(prep['build_rows'][name]['lanes']),
-                                     ['native', 'base'] if pair else ['native', 'go', 'rust'])
+                                     ['native', 'base'] if pair else ['native', *build_ports])
             frozen.assert_not_called()
             seed_rust.assert_not_called()
             # A registered C port whose directory is gone fails its lane; it is not dropped.
@@ -286,6 +293,32 @@ class ScoreboardTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'failed checksum oracle'):
                     inputs.oracle(row, 'c-handwritten', output[:-1])
 
+    def test_frontend_uses_one_frozen_corpus_and_validates_output_separately_from_times(self):
+        with TemporaryDirectory() as d:
+            action = inputs.action(Path(d), None, 'frontend')
+            root, manifest = map(Path, action['argv'])
+            paths = manifest.read_bytes().split(b'\0')
+            self.assertEqual(len(paths), 5117)
+            self.assertEqual(paths[-1], b'')
+            self.assertEqual(paths[:-1], sorted(set(paths[:-1])))
+            self.assertEqual(sum((root / name.decode()).stat().st_size for name in paths[:-1]), 12205750)
+            zig_files = (inputs.BENCH / 'frontend/zig/sources.txt').read_text().splitlines()
+            packed = {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
+            self.assertEqual(packed, set(zig_files).union(os.fsdecode(p) for p in paths[:-1]))
+            self.assertEqual(inputs.action(Path(d), None, 'frontend'), action)
+        checked = action['expected'].encode()
+        for lane in ('native', 'base', 'llvm-o2-release', 'zig'):
+            self.assertEqual(inputs.oracle(action, lane, checked + b'wall_ns lex=1 parse=2 format=3 whole=7\n'),
+                             action['work'])
+        with self.assertRaisesRegex(ValueError, 'output differs'):
+            inputs.oracle(action, 'native', checked.replace(b'output_bytes=11993982', b'output_bytes=11993981'))
+        with self.assertRaisesRegex(ValueError, 'output differs'):
+            inputs.oracle(action, 'zig', checked.replace(b'output_hash=1664', b'output_hash=2664'))
+        with self.assertRaisesRegex(ValueError, 'invalid front-end phase'):
+            inputs.oracle(action, 'native', checked)
+        with self.assertRaisesRegex(ValueError, 'phases exceed'):
+            inputs.oracle(action, 'native', checked + b'wall_ns lex=1 parse=2 format=3 whole=5\n')
+
     def test_byte_hash_modes_share_a_package_and_check_only_the_checksum(self):
         keys = ['byte_hash/order', 'byte_hash/shifts']
         self.assertEqual([rows for _, name, rows in inputs.packages() if name == 'byte_hash'], [keys])
@@ -352,6 +385,12 @@ class ScoreboardTest(unittest.TestCase):
                 package = Path(d) / name
                 package.mkdir()
                 src = inputs.BENCH / name
+                if name == 'frontend':
+                    with mock.patch.object(inputs, 'frontend_fixture', return_value=(Path(d) / 'snapshot', None)):
+                        inputs.zig_frontend(Path(d), package, src / 'zig')
+                    self.assertIn('-Dcpu=baseline', logged.call_args.args[0])
+                    self.assertIn('-Doptimize=ReleaseFast', logged.call_args.args[0])
+                    continue
                 if name in inputs.HANDWRITTEN:
                     inputs.handwritten(package, src / 'c', None)
                     cc = logged.call_args.args[0]
@@ -543,21 +582,26 @@ class ScoreboardTest(unittest.TestCase):
         self.assertEqual(board.diff(old, mixed, key, ['native'])[0][2], '+0.00%')
 
     def test_paired_cpu_weights_programs_once(self):
-        # Hash: sqrt(1 * 6.25) = 2.5. With sort unchanged: sqrt(2.5), not the cube root of 6.25.
+        # Hash: sqrt(1 * 6.25) = 2.5. With sort unchanged and frontend at 3.2: cbrt(2.5 * 1 * 3.2) = 2.
         prep = dict(git='abc', rows={}, packages={}, build_rows={})
         results = {}
-        for key, cpu in [('byte_hash/order', 100), ('byte_hash/shifts', 625), ('sort-main', 100)]:
+        for key, cpu in [('byte_hash/order', 100), ('byte_hash/shifts', 625), ('sort-main', 100), ('frontend', 320)]:
             name = key.split('/')[0].removesuffix('-main')
-            prep['rows'][key] = dict(package=name, kind='timed-checksum' if name == 'byte_hash' else 'quiet')
+            prep['rows'][key] = dict(package=name, kind=inputs.STANDALONE_OUTPUTS.get(key, {}).get('kind', 'quiet'))
             prep['packages'][name] = dict(errors={}, excluded={}, lanes={'native': {}, 'base': {}},
                                           cached={}, live={}, drift={})
             base = dict(series=0, round=0, lane='base', cpu_us=100, max_rss_kib=1, wall_ns=1, work=1,
                         **dict.fromkeys(board.EVENTS, 1))
+            if key == 'frontend':
+                base['phase_ns'] = dict(lex=1_000_000, parse=2_000_000, format=1_000_000, whole=5_000_000)
             results[key] = dict(samples=[base, dict(base, lane='native', cpu_us=cpu)], spread=[{}],
                                 checks={}, errors={}, excluded={})
         data = dict(config=dict(reps=1, build_reps=1, full=False, smoke=False, pair='base'),
                     prepare=prep, results=results, mode='pair')
-        self.assertIn('Release runtime CPU: **+58.11%**', board.report(data, None))
+        report = board.report(data, None)
+        self.assertIn('Release runtime CPU: **+100.00%** (scoreboard programs: 3)', report)
+        self.assertEqual(report.count('### frontend\n'), 1)
+        self.assertIn('| base | 1.00 | 2.00 | 1.00 | 5.00 |', report)
         results['byte_hash/shifts']['errors']['native'] = 'bad oracle'
         self.assertNotIn('Release runtime CPU:', board.report(data, None))
 

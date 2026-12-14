@@ -1,0 +1,198 @@
+import frontend::ast
+import frontend::checked
+
+pub fn is_one_of(name: String, names: []String) bool {
+    return names.contains(name)
+}
+
+pub fn needs_context(e: ast::ExprRef, arena: ast::Arena) bool {
+    var x: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = arena.expr(x).kind
+        match k {
+            ast::ExprKind.Int, ast::ExprKind.Float => return true
+            ast::ExprKind.Paren => x = k.value
+            ast::ExprKind.Unary => {
+                if k.op == ast::UnaryOp.Not {
+                    return false
+                }
+                x = k.operand
+            }
+            ast::ExprKind.Binary => {
+                if !k.op.is_arithmetic() || !needs_context(k.rhs, arena) {
+                    return false
+                }
+                x = k.lhs
+            }
+            ast::ExprKind.Match => {
+                let choice: ?ast::Choice = ast::Choice.of(x, arena)
+                if choice == null {
+                    panic("expected a match choice")
+                }
+                var any = false
+                for i in 0..<choice.len(arena) {
+                    let stmts: []ast::Stmt = arena.stmts(choice.block(i, arena).stmts)
+                    if stmts.len() == 0 {
+                        continue
+                    }
+                    let s: ast::Stmt = stmts[stmts.len() - 1]
+                    match s {
+                        ast::Stmt.Expr => {
+                            if !needs_context(s.value, arena) {
+                                return false
+                            }
+                            any = true
+                        }
+                        _ => {}
+                    }
+                }
+                return any
+            }
+            _ => return false
+        }
+    }
+}
+
+/// An inferred spelling for a literal or literal expression in a fix.
+pub fn literal_type(e: ast::ExprRef, arena: ast::Arena) ?String {
+    var x: ast::ExprRef = strip_parens(e, arena)
+    let k: ast::ExprKind = arena.expr(x).kind
+    match k {
+        ast::ExprKind.ArrayLit => {}
+        _ => return literal_item(x, arena)
+    }
+    var out = "[_]"
+    for {
+        let item: ast::ExprKind = arena.expr(x).kind
+        match item {
+            ast::ExprKind.ArrayLit => {
+                if item.items.len() == 0 {
+                    break
+                }
+                x = strip_parens(item.items[0], arena)
+                let inner: ast::ExprKind = arena.expr(x).kind
+                match inner {
+                    ast::ExprKind.ArrayLit => out->append("[${inner.items.len()}]")
+                    _ => {}
+                }
+            }
+            _ => break
+        }
+    }
+    let name: ?String = literal_item(x, arena)
+    if name == null {
+        return null
+    }
+    out->append(name)
+    return out
+}
+
+fn literal_item(e: ast::ExprRef, arena: ast::Arena) ?String {
+    if needs_context(e, arena) {
+        let from: ?ast::Ref<ast::FromC> = from_c(e, arena)
+        if from != null {
+            return arena.from_c.get(from).type.clone()
+        }
+    }
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Int => {
+            if k.negative {
+                return "i64"
+            }
+            return "usize"
+        }
+        ast::ExprKind.Float => return "f64"
+        ast::ExprKind.Bool => return "bool"
+        ast::ExprKind.String => return "String"
+        ast::ExprKind.Char => return "u8"
+        ast::ExprKind.Span => return "std::Duration"
+        ast::ExprKind.Paren => return literal_item(k.value, arena)
+        ast::ExprKind.Unary => {
+            match k.op {
+                ast::UnaryOp.Not => return "bool"
+                ast::UnaryOp.Neg => {
+                    let t: ?String = literal_item(k.operand, arena)
+                    if t != null && t == "usize" {
+                        return "i64"
+                    }
+                    return t
+                }
+                ast::UnaryOp.BitNot => return literal_item(k.operand, arena)
+                _ => return null
+            }
+        }
+        ast::ExprKind.Binary => {
+            if k.op.is_comparison() || k.op == ast::BinOp.And || k.op == ast::BinOp.Or {
+                return "bool"
+            }
+            let l: ?String = literal_item(k.lhs, arena)
+            if l == null {
+                return null
+            }
+            let r: ?String = literal_item(k.rhs, arena)
+            if r == null {
+                return null
+            }
+            if l == "std::Duration" && r == "std::Duration" && k.op == ast::BinOp.Div {
+                return "i64"
+            }
+            if r == "std::Duration" {
+                return r
+            }
+            if l == "std::Duration" {
+                return l
+            }
+            if literal_rank(r) > literal_rank(l) {
+                return r
+            }
+            return l
+        }
+        ast::ExprKind.Call => {
+            if checked::Type.from_name(k.callee.text) != null {
+                return k.callee.text.clone()
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+fn literal_rank(t: String) u8 {
+    match t {
+        "usize" => return 0
+        "i64" => return 1
+        _ => return 2
+    }
+}
+
+pub fn from_c(e: ast::ExprRef, arena: ast::Arena) ?ast::Ref<ast::FromC> {
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Int => return k.c
+        ast::ExprKind.Float => return k.c
+        ast::ExprKind.Paren => return from_c(k.value, arena)
+        ast::ExprKind.Unary => return from_c(k.operand, arena)
+        ast::ExprKind.Binary => {
+            let l: ?ast::Ref<ast::FromC> = from_c(k.lhs, arena)
+            if l != null {
+                return l
+            }
+            return from_c(k.rhs, arena)
+        }
+        _ => return null
+    }
+}
+
+/// The expression beneath parentheses and `own` prefixes.
+pub fn strip_parens(e: ast::ExprRef, arena: ast::Arena) ast::ExprRef {
+    var x: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = arena.expr(x).kind
+        match k {
+            ast::ExprKind.Paren => x = k.value
+            ast::ExprKind.Give => x = k.value
+            _ => return x
+        }
+    }
+}

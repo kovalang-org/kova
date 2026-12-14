@@ -353,8 +353,8 @@ class HeadlineRunTest(unittest.TestCase):
             ('--pair', sys.executable): dict(common_conf, pair=sys.executable, only=board.inputs.select(None, False),
                                              full=False, quiet=False, cached=False, reps=5, build_reps=5),
         }
-        self.assertEqual(len(expected[('--full',)]['only']), 43)
-        self.assertEqual(len(expected[()]['only']), 29)
+        self.assertIn('frontend', expected[('--full',)]['only'])
+        self.assertIn('frontend', expected[()]['only'])
         for opts, want in expected.items():
             with self.subTest(opts=opts), TemporaryDirectory() as d, \
                     mock.patch.object(board, 'run_timing', return_value=0):

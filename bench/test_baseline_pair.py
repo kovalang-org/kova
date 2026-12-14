@@ -129,6 +129,14 @@ class BaselinePairTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             bp.selection(['nope'])
 
+    def test_frontend_is_one_runtime_row_and_one_build_package(self):
+        self.assertEqual(bp.selection(['frontend']), (['frontend'], ['frontend']))
+        runtime, builds = bp.selection(None)
+        self.assertEqual(runtime.count('frontend'), 1)
+        self.assertEqual(builds.count('frontend'), 1)
+        skipped, runtime, builds = bp.unpaired(dict(config(), rows=['frontend'], builds=['frontend']))
+        self.assertEqual((list(skipped), runtime, builds), (['frontend'], [], []))
+
     def test_byte_hash_pairs_both_modes_without_frozen_inputs(self):
         rows = ['byte_hash/order', 'byte_hash/shifts']
         self.assertEqual(bp.selection(['byte_hash']), (rows, ['byte_hash']))
@@ -144,11 +152,12 @@ class BaselinePairTest(unittest.TestCase):
         for key in rows:
             self.assertEqual(actions[key], dict(action=bp.inputs.action(None, None, key), seed={}))
 
-    def test_release_cpu_weights_hash_once_and_excludes_build_scale(self):
+    def test_release_cpu_weights_each_program_once_and_excludes_build_scale(self):
         with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
             out = Path(folder)
             (out / 'groups').mkdir()
-            rows = {'byte_hash/order': 100, 'byte_hash/shifts': 625, 'sort-main': 100, 'build_scale/10k': 900}
+            rows = {'byte_hash/order': 100, 'byte_hash/shifts': 625, 'sort-main': 100,
+                    'frontend': 320, 'build_scale/10k': 900}
             bp.save(out / 'config.json', config(counter_runs=0))
             bp.save(out / 'plan.json', dict(builds={}, errors={}, runtime={k: dict(exes=bp.TIERS) for k in rows}))
             for key, cpu in rows.items():
@@ -158,7 +167,9 @@ class BaselinePairTest(unittest.TestCase):
                     bp.save(bp.group_path(out, f'run/{tier}/{key}'),
                             dict(samples=[[base, new]] * 3, load_start=LOAD, load_end=LOAD))
             self.assertEqual(bp.report(out), 0)
-            self.assertIn('Release runtime CPU: **+58.11%**', (out / 'REPORT.md').read_text())
+            report = (out / 'REPORT.md').read_text()
+            self.assertIn('Release runtime CPU: **+100.00%** (scoreboard programs: 3)', report)
+            self.assertEqual(report.count('| runtime CPU | release | — | frontend |'), 1)
 
     def test_standalone_rows_use_compatible_source_and_explicit_oracles(self):
         names = ['raytrace', 'nbody', 'spectralnorm', 'mandelbrot']

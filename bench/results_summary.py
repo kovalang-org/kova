@@ -8,6 +8,7 @@ from statistics import median
 
 import build_cost
 from common import ROOT, chosen, ratio, table, values
+import frontend_row
 from references import cpu_model
 from scoreboard_inputs import REPEAT_OVER, STANDALONE_OUTPUTS, rounds_note
 
@@ -16,7 +17,7 @@ LATEST = BENCH / 'results/latest.json.gz'
 # bench/targets.py's results directories under results/, in the order RESULTS.md shows them, and their titles.
 TARGETS = {'macos-arm64': 'macOS (arm64)', 'linux-arm64': 'Linux (arm64)'}
 # A target's runtime lanes: Kova release and the ports, by their names in the x86-64 receipt.
-TARGET_LANES = {'release': 'native', 'c': 'c-handwritten', 'go': 'go', 'rust': 'rust'}
+TARGET_LANES = {'release': 'native', 'c': 'c-handwritten', 'go': 'go', 'rust': 'rust', 'zig': 'zig'}
 # require_frozen_source's label for a Kova source accepted with edits since the frozen capture.
 EDITED = re.compile(r'source changed since capture: [^()]+ \((.+)\)')
 
@@ -106,13 +107,16 @@ def target_host(host):
 def target_section(name, receipt, x86, x86_commit=None):
     """A timed target's runtime CPU ratios beside x86-64's (`x86`, of `x86_commit`), for RESULTS.md."""
     rows, marked = [], False
+    lanes = {'c': 'C', 'go': 'Go', 'rust': 'Rust'}
+    if frontend_row.ROW in receipt['runtime']:
+        lanes['zig'] = 'Zig'
     for key, result in receipt['runtime'].items():
         here, there = target_samples(result), x86.get(key, {})
         kova = here.get('release')
         if not kova:
             continue
         cells = []
-        for lane in ('c', 'go', 'rust'):
+        for lane in lanes:
             if lane not in here:
                 cells += ['—', ratio(there.get('release', {}).get('cpu_us'), there.get(lane, {}).get('cpu_us'))]
                 continue
@@ -146,7 +150,7 @@ def target_section(name, receipt, x86, x86_commit=None):
         + (f', and on the Mac hosting the virtual machine {max(mac):g}' if mac else '')
         + (f'. ‡ marks a row with a reading taken above {limit + 1:g}, the limit plus the run itself.' if marked
            else '.'),
-        table('Workload / input,Kova CPU,Kova / C,x86-64,Kova / Go,x86-64,Kova / Rust,x86-64', rows),
+        table('Workload / input,Kova CPU' + ''.join(f',Kova / {lane},x86-64' for lane in lanes.values()), rows),
     ])
 
 
@@ -170,8 +174,10 @@ def render(data, targets=None):
         edits[workload] = edit_reason(changed)
         return f'`{name}` †'
 
-    show_c = any(key in STANDALONE_OUTPUTS for key in rows)
-    runtime_lanes = (*lanes, 'c-handwritten') if show_c else lanes
+    show_c = any(key != frontend_row.ROW and key in STANDALONE_OUTPUTS for key in rows)
+    show_zig = frontend_row.ROW in rows
+    runtime_lanes = (*lanes, *(['c-handwritten'] if show_c else []), *(['zig'] if show_zig else []))
+    phases = []
     for key, result in rows.items():
         workload = prep['rows'][key]['package']
         package = prep['packages'][workload]
@@ -186,10 +192,14 @@ def render(data, targets=None):
         per_op = samples['native'][0].get('variable_work')
         cpu_text = f'{cpu["native"]:.4g} µs/op' if per_op else f'{amount(cpu["native"], 1000)} ms'
         c_ratio = (ratio(cpu['native'], cpu['c-handwritten']),) if show_c else ()
-        runtime.append((label(key, workload, changed, cpu['clang']), cpu_text, *comparisons(cpu), *c_ratio))
+        zig_cpu = (ratio(cpu['native'], cpu['zig']),) if show_zig else ()
+        zig_rss = (ratio(rss['native'], rss['zig']),) if show_zig else ()
+        runtime.append((label(key, workload, changed, cpu['clang']), cpu_text, *comparisons(cpu), *c_ratio, *zig_cpu))
+        if key == frontend_row.ROW:
+            phases = frontend_row.phase_table({'Kova': samples['native'], 'Zig ReleaseFast': samples['zig']})
         delta = f'{(rss["native"] - rss["clang"]) / 1024:+.2f}' if rss['clang'] is not None else '—'
         memory.append((label(key, workload, changed, rss['clang']), amount(rss['native'], 1024),
-                       amount(rss['clang'], 1024), delta, *comparisons(rss)))
+                       amount(rss['clang'], 1024), delta, *comparisons(rss), *zig_rss))
     for name, tiers in builds.items():
         row = prep['build_rows'][name]
         changed = row.get('source_changed')
@@ -226,8 +236,9 @@ def render(data, targets=None):
            '[Edits since the C capture](#edits-since-the-c-capture).'] if edits else []),
         '## Runtime CPU time',
         'CPU time is user plus system time. Lox zoo batch CPU is per operation; other times are per input.',
-        table('Workload / input,Kova CPU,Kova via C,Go,Rust' + (',Hand-written C (Clang -O2)' if show_c else ''),
-              runtime),
+        table('Workload / input,Kova CPU,Kova via C,Go,Rust' + (',Hand-written C (Clang -O2)' if show_c else '')
+              + (',Zig ReleaseFast' if show_zig else ''), runtime),
+        *phases,
         '## Build cost',
         'Cold builds start with an empty per-build cache; for Go this includes compiling the standard library '
         'packages the program uses. Edit builds rebuild after a one-line change. The dev tier is `kova build`, '
@@ -240,8 +251,8 @@ def render(data, targets=None):
               compilation),
         '## Runtime peak memory',
         'Peak RSS is per run, not per operation.',
-        table('Workload / input,Kova (MiB),Kova via C (MiB),Δ vs Kova via C (MiB),RSS / Kova via C,RSS / Go,RSS / Rust',
-              memory),
+        table('Workload / input,Kova (MiB),Kova via C (MiB),Δ vs Kova via C (MiB),RSS / Kova via C,RSS / Go,RSS / Rust'
+              + (',RSS / Zig' if show_zig else ''), memory),
     ]
     x86 = x86_runtime(data) if targets else {}
     sections += [target_section(name, receipt, x86, prep['git']) for name, receipt in (targets or {}).items()]

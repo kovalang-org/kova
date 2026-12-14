@@ -8,12 +8,13 @@ import subprocess as sp
 import sys
 
 import bench
-from common import ROOT, capture, chosen, uptime, values
+from common import ROOT, capture, chosen, table, uptime, values
+import frontend_row
 from kova_output import build_output_flags
 import scoreboard_inputs as inputs
 
 
-ROWS = tuple(f'{name}-main' for name in inputs.FROZEN_MAINS)
+ROWS = tuple(f'{name}-main' for name in inputs.FROZEN_MAINS) + (frontend_row.ROW,)
 
 
 def core_binary(out, source, name, kova, *, oracle, release=False):
@@ -43,13 +44,21 @@ def core_binary(out, source, name, kova, *, oracle, release=False):
 
 def prepare(out, kova, selected):
     out.mkdir(parents=True)
-    manifest = inputs.open_frozen(out, selected, references=True)
+    frozen = [key for key in selected if key != frontend_row.ROW]
+    manifest = inputs.open_frozen(out, frozen, references=True) if frozen else None
     rows, packages = {}, {}
     for key in selected:
         name = key.removesuffix('-main')
         work = out / name
         work.mkdir()
         source = ROOT / 'bench' / name / 'kova'
+        if key == frontend_row.ROW:
+            rows[key] = dict(inputs.action(out, None, key), package=name)
+            lanes = {lane: core_binary(work / lane, source, name, kova, oracle=oracle, release=True)
+                     for lane, oracle in (('native', False), ('llvm-o2-release', True))}
+            lanes['zig'] = inputs.zig_frontend(out, work, source.parent / 'zig')
+            packages[name] = dict(lanes=lanes, changed=None, errors={}, excluded={})
+            continue
         changed = inputs.require_frozen_source(manifest, key, inputs.file_hashes(source, '*.kova'))
         rows[key] = dict(inputs.action(out, manifest, key), package=name)
         lanes = {
@@ -68,7 +77,7 @@ def prepare(out, kova, selected):
         packages[name] = dict(lanes=lanes, changed=changed, errors={}, excluded={})
     bench.save(out / 'prepare.json', dict(rows=rows, packages=packages, launcher=inputs.build_launcher(out),
                                          compiler=inputs.compiler_info(kova), tools=inputs.tools(),
-                                         frozen=inputs.provenance(out, manifest),
+                                         frozen=inputs.provenance(out, manifest) if manifest else None,
                                          git=capture('git', '-C', ROOT, 'rev-parse', 'HEAD')))
 
 
@@ -76,6 +85,7 @@ def measure(out, reps):
     prep = bench.read(out / 'prepare.json')
     conf = dict(smoke=False, full=True, pair=False, reps=reps)
     result = {}
+    report = ['# Core SSA runtime comparison']
     for key in prep['rows']:
         print(f'{key} before timing: {uptime()}', flush=True)
         bench.measure(out, key, conf, prep, 0)
@@ -83,12 +93,25 @@ def measure(out, reps):
         if run['errors'] or run['excluded']:
             raise ValueError(run['errors'] or run['excluded'])
         row = result[key] = {}
-        for lane in prep['packages'][prep['rows'][key]['package']]['lanes']:
-            samples = values(chosen(run, lane, reps), 'cpu_us')
+        series = {lane: chosen(run, lane, reps) for lane in prep['packages'][prep['rows'][key]['package']]['lanes']}
+        for lane, readings in series.items():
+            samples = values(readings, 'cpu_us')
             if len(samples) != reps:
                 raise ValueError(f'{key}/{lane}: missing timing samples')
             row[lane] = dict(cpu_ms=statistics.median(samples) / 1000, samples_us=samples,
                              spread=bench.spread(samples))
+        if key == frontend_row.ROW:
+            pairs = list(zip(series['native'], series['llvm-o2-release'], strict=True))
+            ratios = {p: statistics.median(a['phase_ns'][p] / b['phase_ns'][p] for a, b in pairs)
+                      for p in frontend_row.PHASES}
+            row.update(samples=series, phase_wall_ratios=ratios, load=run['series'])
+            report.extend([f'## {key}',
+                           f'Load before timing: `{run["series"][0]["load_start"]}`',
+                           table('Lane,CPU ms', [(inputs.lane_name(lane), f'{row[lane]["cpu_ms"]:.2f}') for lane in series]),
+                           *frontend_row.phase_table({inputs.lane_name(lane): s for lane, s in series.items()}),
+                           table('Comparison,Lex,Parse,Format,Whole loop',
+                                 [('Native ÷ LLVM', *(f'{r:.3f}×' for r in ratios.values()))])])
+            continue
         control = row['llvm-o2-release']['samples_us']
         row['release_cpu_ratios'] = {
             lane: statistics.median(a / b for a, b in zip(control, row[lane]['samples_us'], strict=True))
@@ -98,6 +121,9 @@ def measure(out, reps):
                               for lane, v in row.items() if 'cpu_ms' in v), flush=True)
         print('  release CPU ratios:', ' · '.join(f'{inputs.lane_name(lane)} {ratio:.3f}'
                                                   for lane, ratio in row['release_cpu_ratios'].items()), flush=True)
+        report.extend([f'## {key}', table('Lane,CPU ms',
+                      [(inputs.lane_name(lane), f'{v["cpu_ms"]:.2f}') for lane, v in row.items() if 'cpu_ms' in v])])
+    (out / 'REPORT.md').write_text('\n\n'.join(report) + '\n')
     bench.save(out / 'receipt.json', dict(preparation=prep, reps=reps, results=result))
 
 
@@ -116,7 +142,8 @@ def main():
     selected = [key for key in ROWS if args.only is None or key in args.only]
     if args.reps == 1 and (len(selected) != 1 or args.hold_tests):
         parser.error('--reps 1 requires one --only row and no --hold-tests')
-    inputs.frozen_archive()  # every row compares with it: refuse before building
+    if any(key != frontend_row.ROW for key in selected):
+        inputs.frozen_archive()  # the captured rows need it: refuse before building
     timing = ['measure' if args.reps == 1 else 'measure-quiet']
     if args.hold_tests:
         timing.append('--hold-tests')

@@ -1,0 +1,1132 @@
+//! Parse task groups, spawn, lock and hold.
+import std
+import frontend::ast
+import frontend::diag
+import frontend::lexer
+
+/// Reports the header spelling, the foreign word only, or neither.
+pub enum GroupWord implements std::Equality {
+    Taskgroup,
+    Word,
+    Quiet,
+}
+
+struct GroupHeader {
+    cap: ast::ExprRef,
+    limit: ?ast::ExprRef = null,
+    using_at: ?u32 = null,
+    misplaced: ?u32 = null,
+}
+
+struct SetLimitTarget {
+    line: u32,
+    start: u32,
+    end: u32,
+    cap: Token,
+}
+
+fn (_: Parser).header_fix(cap: String) String {
+    return "write `taskgroup (${cap}) {`"
+}
+
+fn (p: mut Parser)->no_capability(at: u32) {
+    p->report(
+        at,
+        "taskgroup-header",
+        "a `taskgroup`'s header names the capability its tasks run on, in parentheses, and this one names none",
+        "write `taskgroup (io) {` for tasks that may wait, as on I/O; or `taskgroup (cpu) {` for tasks that compute",
+    )
+}
+
+fn (_: Parser).group_header(cap: String, limit: ?String) String {
+    if limit != null {
+        return "taskgroup (${cap}, limit: ${limit})"
+    }
+    return "taskgroup (${cap})"
+}
+
+fn (p: mut Parser)->group_header_edit(
+    start: u32,
+    at: u32,
+    message: String,
+    cap: ast::ExprRef,
+    limit: ?ast::ExprRef,
+) {
+    let header: String
+    if limit != null {
+        header = p.group_header(p.source(cap), p.source(limit))
+    } else {
+        header = p.group_header(p.source(cap), null)
+    }
+    p->report_edit(at, "taskgroup-limit", message, [start, p.last_end()], header, "")
+}
+
+/// Distinguishes a foreign task-group header from a use of the same name.
+pub fn (p: mut Parser)->starts_group_header() bool {
+    let n: Token = p->peek_next()
+    var i: usize = p.pos + 1
+    match n.tag {
+        Tag.Lbrace => return true
+        Tag.Lparen, Tag.Less, Tag.Lbracket => {
+            let close: Tag
+            match n.tag {
+                Tag.Lparen => close = Tag.Rparen
+                Tag.Less => close = Tag.Greater
+                _ => close = Tag.Rbracket
+            }
+            var open: usize = 0
+            for {
+                let t: Tag = p.tokens[i].tag
+                if t == Tag.Newline || t == Tag.Eof {
+                    return false
+                }
+                if t == n.tag {
+                    open += 1
+                }
+                if t == close {
+                    open -= 1
+                    if open == 0 {
+                        break
+                    }
+                }
+                i += 1
+            }
+            i += 1
+            if p.tokens[i].tag != Tag.Lbrace && p.tokens[i].tag != Tag.Ident {
+                return false
+            }
+        }
+        Tag.Ident, Tag.KwIn => {
+            if n.start == p->peek().end {
+                return false
+            }
+        }
+        _ => return false
+    }
+    var depth: usize = 0
+    for t in p.tokens[i..] {
+        match t.tag {
+            Tag.Newline, Tag.Eof => return false
+            Tag.Lparen, Tag.Lbracket => depth += 1
+            Tag.Rparen, Tag.Rbracket => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+            Tag.Lbrace => {
+                if depth == 0 {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Whether the word can introduce a limit written as a block.
+pub fn is_limit_word(word: String) bool {
+    return LIMIT_WORDS.contains(word)
+}
+
+/// Whether the word occurs before the next newline.
+pub fn (p: Parser).line_has_word(word: String) bool {
+    for t in p.tokens[p.pos..] {
+        if t.tag == Tag.Newline || t.tag == Tag.Eof {
+            return false
+        }
+        if p.is_word(t, word) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether the keyword occurs before the next newline.
+pub fn (p: Parser).line_has_keyword(word: String) bool {
+    for t in p.tokens[p.pos..] {
+        if t.tag == Tag.Newline || t.tag == Tag.Eof {
+            return false
+        }
+        if p.is_keyword(t, word) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether a `{` occurs before the next newline.
+pub fn (p: Parser).line_has_brace() bool {
+    for t in p.tokens[p.pos..] {
+        if t.tag == Tag.Newline || t.tag == Tag.Eof {
+            return false
+        }
+        if t.tag == Tag.Lbrace {
+            return true
+        }
+    }
+    return false
+}
+
+/// Reports and skips a limit written as a block.
+pub fn (p: mut Parser)->limit_block(io: std::Io) ast::ExprRef!Error {
+    let word: Token = p->advance()
+    let in_header: bool = p.in_header
+    p.in_header = true
+    let value: ast::ExprRef = try p->parse_expr(io)
+    let cap: ?ast::ExprRef
+    let next: Token = p->peek()
+    if p.is_word(next, "using") {
+        p->advance()
+        cap = try p->parse_expr(io)
+    } else {
+        cap = null
+    }
+    p.in_header = in_header
+    let cap_text: String
+    if cap != null {
+        cap_text = p.source(cap)
+    } else {
+        cap_text = "io"
+    }
+    let until: bool = p.text(word) == "until"
+    let narrowed: String
+    let message: String
+    let effect: String
+    if until {
+        narrowed = "${cap_text}.until(${p.source(value)})"
+        message = "there is no `${p.text(word)}` block: an `io` that stops once a `std::Stop` has happened is `${cap_text}.until(stop)`, written in each call it ends, so the call shows it"
+        effect = "ends"
+    } else {
+        narrowed = "${cap_text}.within(${p.source(value)})"
+        message = "there is no `${p.text(word)}` block: a time limit is the `io` narrowed, `${cap_text}.within(d)`, written in each call it bounds, so the call shows it"
+        effect = "bounds"
+    }
+    p->report(
+        word.start,
+        "limit-block",
+        message,
+        "remove the block's line and its `}`, and pass `${narrowed}` in place of `${cap_text}` to each call in it that it ${effect}; for several calls, `let io_x = ${narrowed}` above them, and pass `io_x`",
+    )
+    try p->parse_block(word, "limit's block", "`{` after the limit", io)
+    return p->new_expr(word.start, p.last_end(), ast::ExprKind.Bad)
+}
+
+/// Reads a capability, optional limit and task-group body, including foreign headers.
+pub fn (p: mut Parser)->parse_task_group(word: GroupWord, io: std::Io) ast::TaskGroup!Error {
+    let in_header: bool = p.in_header
+    p.in_header = true
+    let result: ast::TaskGroup!Error = p->task_group_inner(word, io)
+    p.in_header = in_header
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->task_group_inner(word: GroupWord, io: std::Io) ast::TaskGroup!Error {
+    let quiet: bool = word != GroupWord.Taskgroup
+    let kw: Token = p->advance()
+    let n: Token = p->peek()
+    let cap: ast::ExprRef
+    var limit: ?ast::ExprRef = null
+    var misplaced: ?u32 = null
+    var labeled: ?u32 = null
+    match n.tag {
+        Tag.Lbrace => {
+            if !quiet {
+                p->no_capability(n.start)
+            }
+            cap = p->new_expr(n.start, n.end, ast::ExprKind.Bad)
+        }
+        Tag.Lparen, Tag.Less, Tag.Lbracket => {
+            let close: Tag
+            match n.tag {
+                Tag.Lparen => close = Tag.Rparen
+                Tag.Less => close = Tag.Greater
+                _ => close = Tag.Rbracket
+            }
+            let items: GroupHeader = try p->header_items(close, quiet, io)
+            cap = items.cap
+            limit = items.limit
+            labeled = items.using_at
+            misplaced = items.misplaced
+            if misplaced == null && limit != null && n.tag != Tag.Lparen {
+                misplaced = n.start
+            }
+            if limit == null && n.tag != Tag.Lparen && !quiet {
+                let why: String
+                if n.tag == Tag.Less {
+                    why = "`<>` holds types, and would make the word a generic type"
+                } else {
+                    why = "`[]` is an array's"
+                }
+                let fix: String = p.header_fix(p.cap_name(cap))
+                p->report(
+                    n.start,
+                    "taskgroup-header",
+                    "a `taskgroup` takes its capability in parentheses: ${why}",
+                    fix,
+                )
+            }
+        }
+        Tag.Ident, Tag.KwIn => {
+            let after: Token = p->peek_next()
+            if n.tag == Tag.Ident && after.tag == Tag.Lbrace && !p.is_word(n, "using") {
+                if !quiet {
+                    let name: String = p.text(n)
+                    let fix: String = p.header_fix(name)
+                    p->report(
+                        n.start,
+                        "taskgroup-header",
+                        "a `taskgroup` takes its capability in parentheses: `taskgroup ${name}` reads as a declaration of `${name}`",
+                        fix,
+                    )
+                }
+                cap = try p->parse_expr(io)
+            } else {
+                p->advance()
+                let next: Token = p->peek()
+                if next.tag == Tag.Lparen {
+                    let items: GroupHeader = try p->header_items(Tag.Rparen, quiet, io)
+                    cap = items.cap
+                    limit = items.limit
+                    labeled = items.using_at
+                    if limit != null {
+                        misplaced = n.start
+                    }
+                } else if next.tag == Tag.Lbrace {
+                    if !quiet {
+                        p->no_capability(n.start)
+                    }
+                    cap = p->new_expr(next.start, next.end, ast::ExprKind.Bad)
+                } else {
+                    cap = try p->parse_expr(io)
+                }
+                let kind: ast::ExprKind = p.arena.expr(cap).kind
+                if !quiet && limit == null && labeled == null {
+                    match kind {
+                        ast::ExprKind.Bad => {}
+                        _ => {
+                            let fix: String = p.header_fix(p.cap_name(cap))
+                            p->report(
+                                n.start,
+                                "taskgroup-header",
+                                "a `taskgroup` takes its capability in parentheses, as a call takes its arguments, not after `${p.text(n)}`",
+                                fix,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            return p->fail(
+                n.start,
+                "expected `(` and the capability the tasks run on after `${p.text(kw)}`, found ${p.describe(n)}",
+                "write `taskgroup (io) {`",
+            )
+        }
+    }
+    let after: Token = p->peek()
+    if (
+        limit == null
+        && after.tag == Tag.Dot
+        && p.is_word(p.peek_at(1), "limit")
+        && p.peek_at(2).tag == Tag.Lparen
+    ) {
+        p->advance()
+        p->advance()
+        let args: List<ast::ExprRef> = try p->parse_args(after.start, io)
+        if args.len() != 1 {
+            return p->fail(
+                after.start,
+                "a taskgroup limit is one value",
+                "write `taskgroup (io, limit: n) {`",
+            )
+        }
+        limit = args[0]
+        misplaced = after.start
+    } else if limit == null && (p.is_word(after, "limit") || p.is_word(after, "max")) {
+        p->advance()
+        limit = try p->parse_value(io)
+        misplaced = after.start
+    }
+    if !quiet {
+        if misplaced != null {
+            p->group_header_edit(
+                kw.start,
+                misplaced,
+                "write the concurrency cap as `limit: n` inside the `taskgroup` header",
+                cap,
+                limit,
+            )
+        } else if labeled != null {
+            p->group_header_edit(
+                kw.start,
+                labeled,
+                "the capability is the first input of a `taskgroup`, without a `using:` label",
+                cap,
+                limit,
+            )
+        }
+    }
+    if word == GroupWord.Word {
+        let fix: String
+        if limit != null {
+            fix = "write `taskgroup (${p.cap_name(cap)}, limit: ${p.source(limit)}) {`"
+        } else {
+            fix = p.header_fix(p.cap_name(cap))
+        }
+        p->report(
+            kw.start,
+            "taskgroup-header",
+            "there is no `${p.text(kw)}`: tasks run in a `taskgroup` block, whose `}` waits for every task",
+            fix,
+        )
+    }
+    p.in_header = false
+    let body: ast::Block = try p->parse_block(
+        kw,
+        "`taskgroup` block",
+        "`{` after the block's header",
+        io,
+    )
+    return ast::TaskGroup{ start: kw.start, cap: cap, limit: limit, body: body, .. }
+}
+
+fn (p: Parser).cap_name(cap: ast::ExprRef) String in p {
+    let x: ast::ExprKind = p.arena.expr(cap.strip_parens(p.arena)).kind
+    match x {
+        ast::ExprKind.Name => return x.text
+        _ => return "io"
+    }
+}
+
+fn (p: mut Parser)->header_items(close: Tag, quiet: bool, io: std::Io) GroupHeader!Error {
+    let open: Token = p->advance()
+    p.paren_depth += 1
+    let items: GroupHeader!Error = p->header_items_inner(open, close, quiet, io)
+    p.paren_depth -= 1
+    if items.error != null {
+        return items.error
+    }
+    return items
+}
+
+fn (p: mut Parser)->header_items_inner(
+    open: Token,
+    close: Tag,
+    quiet: bool,
+    io: std::Io,
+) GroupHeader!Error {
+    if p->peek().tag == close {
+        let t: Token = p->advance()
+        if !quiet {
+            p->no_capability(t.start)
+        }
+        let cap: ast::ExprRef = p->new_expr(open.start, t.end, ast::ExprKind.Bad)
+        return GroupHeader{ cap: cap, .. }
+    }
+    let using_at: ?u32
+    let next: Token = p->peek()
+    if p.is_word(next, "using") && p.peek_at(1).tag == Tag.Colon {
+        using_at = p->advance().start
+        p->advance()
+    } else {
+        using_at = null
+    }
+    let cap: ast::ExprRef
+    if close == Tag.Greater {
+        let t: Token = try p->expect(Tag.Ident, "the capability's name")
+        cap = p->new_expr(t.start, t.end, ast::ExprKind.Name{ text: p.text(t).clone() })
+    } else {
+        cap = try p->parse_expr(io)
+    }
+    var items = GroupHeader{ cap: cap, using_at: using_at, .. }
+    if p->peek().tag == Tag.Comma {
+        p->advance()
+        let t: Token = p->peek()
+        let has_label: bool = t.tag == Tag.Ident && p.peek_at(1).tag == Tag.Colon
+        if has_label {
+            p->advance()
+            p->advance()
+        }
+        if !has_label || !p.is_word(t, "limit") {
+            items.misplaced = t.start
+        }
+        let in_header: bool = p.in_header
+        p.in_header = false
+        let value: ast::ExprRef!Error = p->parse_value(io)
+        p.in_header = in_header
+        if value.error != null {
+            return value.error
+        }
+        items.limit = value
+    }
+    let t: Token = p->peek()
+    if t.tag != close {
+        let want: String
+        match close {
+            Tag.Rparen => want = ")"
+            Tag.Greater => want = ">"
+            _ => want = "]"
+        }
+        return p->fail(
+            t.start,
+            "expected `${want}`, found ${p.describe(t)}",
+            "write `taskgroup (io) {` or `taskgroup (io, limit: n) {`",
+        )
+    }
+    p->advance()
+    return items
+}
+
+/// Reads the rejected named `group` form as a task group, retaining its name.
+pub fn (p: mut Parser)->parse_old_group(io: std::Io) ast::TaskGroup!Error {
+    let kw: Token = p->advance()
+    let n: Token = p->advance()
+    let name = ast::Name{ text: p.text(n).clone(), start: n.start }
+    let items: GroupHeader = try p->header_items(Tag.Rparen, false, io)
+    let in_header: bool = p.in_header
+    p.in_header = true
+    let result: ?ast::Name
+    if p->peek().tag == Tag.Lbrace {
+        result = null
+        p.in_header = in_header
+    } else {
+        let read: ast::Name!Error = p->parse_type("the type each task gives, or `{`", io)
+        p.in_header = in_header
+        if read.error != null {
+            return read.error
+        }
+        result = own read
+    }
+    let cap: String = p.cap_name(items.cap)
+    let message: String = "there is no `group`: tasks run in a `taskgroup` block, which has no name, no result type and no `wait_all`, and each task's result goes to a place declared above the block, written at its `}`"
+    let fix: String
+    if result != null {
+        let t: String = p.src.text[usize(result.start)..<usize(p.last_end())]
+        let bang: ?usize = t.index_of("!")
+        let value: String
+        let try_: String
+        if bang != null {
+            value = t[..<bang]
+            try_ = "try "
+        } else {
+            value = t
+            try_ = ""
+        }
+        if value.len() == 0 || value == "void" {
+            fix = "write `taskgroup (${cap}) {`, and `${try_}spawn f(x)` for each task"
+        } else {
+            fix = "write `taskgroup (${cap}) {`; declare the results above it, `var results = List<${value}>.new()`, write `results->push(${try_}spawn f(x))` for each task, and use `results` after the `}`, where `${name.text}.wait_all(${cap})` gave them; a single result is `let r: ${value}` above the block and `r = ${try_}spawn f(x)`"
+        }
+    } else {
+        fix = "write `taskgroup (${cap}) {`, and `spawn f(x)` for each task"
+    }
+    let limit: ?ast::ExprRef = items.limit
+    let limit_fix: String
+    if limit != null {
+        limit_fix = "write `taskgroup (${cap}, limit: ${p.source(limit)}) {`"
+    } else {
+        limit_fix = ""
+    }
+    p->report(kw.start, "taskgroup-form", message, fix)
+    if limit != null {
+        p->report(
+            p.arena.expr(limit).start,
+            "taskgroup-limit",
+            "the old `group` form has no limit",
+            limit_fix,
+        )
+    }
+    let body: ast::Block!Error = p->parse_block(
+        kw,
+        "`group` block",
+        "`{` after the group's header",
+        io,
+    )
+    p.in_header = in_header
+    if body.error != null {
+        return body.error
+    }
+    return ast::TaskGroup{ start: kw.start, cap: items.cap, body: body, old: own name, .. }
+}
+
+/// Reads a lock and its body, with an optional writable borrow of the mutex data.
+pub fn (p: mut Parser)->parse_lock(io: std::Io) ast::Lock!Error {
+    let paren_depth: u32 = p.paren_depth
+    let in_header: bool = p.in_header
+    p.paren_depth = 0
+    p.in_header = true
+    let result: ast::Lock!Error = p->lock_inner(io)
+    p.in_header = in_header
+    p.paren_depth = paren_depth
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->lock_inner(io: std::Io) ast::Lock!Error {
+    let kw: Token = p->advance()
+    if p->peek().tag == Tag.Lparen {
+        let next: Token = p->peek_next()
+        if p.is_keyword(next, "mut") {
+            let open: Token = p->advance()
+            let m: Token = p->advance()
+            let inner: ast::ExprRef = try p->parse_expr(io)
+            let close: Token = try p->close_paren(open)
+            p->report_edit(
+                open.start,
+                "lock-form",
+                "a `lock` takes its mutex bare, as `if` takes its condition, with `mut` before it: in parentheses, `mut m` reads as `m` borrowed with `mut` by a call",
+                [kw.start, close.end],
+                "lock mut ${p.source(inner)}",
+                "",
+            )
+            let body: ast::Block = try p->parse_block(
+                kw,
+                "`lock` block",
+                "`{` after `lock mut ${p.source(inner)}`",
+                io,
+            )
+            return ast::Lock{ start: kw.start, mut_: m.start, mutex: inner, body: body }
+        }
+    }
+    let t: Token = p->peek()
+    let mutable: ?u32
+    if p.is_keyword(t, "mut") {
+        mutable = p->advance().start
+    } else {
+        mutable = null
+    }
+    let mutex: ast::ExprRef = try p->parse_expr(io)
+    let n: Token = p->peek()
+    if p.is_keyword(n, "as") {
+        p->advance()
+        let next: Token = p->peek()
+        let as_mut: bool = p.is_keyword(next, "mut")
+        if as_mut {
+            p->advance()
+        }
+        let alias: Token = p->peek()
+        if alias.tag == Tag.Ident {
+            p->advance()
+        }
+        let name: String
+        if alias.tag == Tag.Ident {
+            name = p.text(alias)
+        } else {
+            name = "x"
+        }
+        let m: String = p.source(mutex.strip_parens(p.arena))
+        let header: String
+        if mutable != null || as_mut {
+            header = "`lock mut ${m} {`"
+        } else {
+            header = "`lock ${m} {` to read, or `lock mut ${m} {` to change"
+        }
+        let prefix: String
+        if as_mut {
+            prefix = "mut "
+        } else {
+            prefix = ""
+        }
+        p->report(
+            n.start,
+            "lock-form",
+            "a `lock` gives the data no name: inside its block, `${m}` is the data",
+            "drop `as ${prefix}${name}`: write ${header}, and use `${m}` where the block uses `${name}`",
+        )
+        if p->peek().tag == Tag.Lbrace {
+            try p->parse_block(kw, "`lock` block", "`{`", io)
+        }
+        return Error.Syntax
+    }
+    let prefix: String = mutable_prefix(mutable)
+    let body: ast::Block = try p->parse_block(
+        kw,
+        "`lock` block",
+        "`{` after `lock ${prefix}${p.source(mutex.strip_parens(p.arena))}`",
+        io,
+    )
+    return ast::Lock{ start: kw.start, mut_: mutable, mutex: mutex, body: body }
+}
+
+/// Reports a lock used as a value and suggests assigning in the block instead.
+pub fn (p: mut Parser)->lock_value(kw: Token, io: std::Io) ast::ExprRef!Error {
+    let into: ?Into = p.into.clone()
+    let l: ast::Lock = try p->parse_lock(io)
+    let end: u32 = p.last_end()
+    let m: String = p.source(l.mutex.strip_parens(p.arena))
+    let prefix: String = mutable_prefix(l.mut_)
+    let header: String = "lock ${prefix}${m} {"
+    let stmts: []ast::Stmt = p.arena.stmts(l.body.stmts)
+    let last: String
+    if stmts.len() > 0 {
+        let tail: ast::Stmt = stmts[stmts.len() - 1]
+        match tail {
+            ast::Stmt.Expr => last = p.source(tail.value)
+            _ => last = "…"
+        }
+    } else {
+        last = "…"
+    }
+    let message: String = "a `lock` is a statement and gives no value, as an `if` doesn't: what leaves its block is assigned there to a `let` declared before it, or returned"
+    let fix: String
+    let lines: String
+    if into != null && into.keyword != null && into.value_start == kw.start {
+        let note: String
+        let ty: String
+        let type_text: ?String = into.type_text
+        if type_text == null {
+            note = "; write the type in place of `…`"
+            ty = "…"
+        } else {
+            note = ""
+            ty = type_text
+        }
+        fix = "declare `${into.name}` with its type and no value, and assign it in the block, an owner, not a view of `${m}`${note}:"
+        lines = "    let ${into.name}: ${ty}\n    ${header}\n        ${into.name} = ${last}\n    }\n"
+    } else {
+        fix = "declare `result` with its type and no value, and assign it in the block, an owner; write the type in place of `…`:"
+        lines = "    let result: …\n    ${header}\n        result = ${last}\n    }\n"
+    }
+    p.diags->add_detail(p.src, kw.start, "lock-value", own message, own fix, own lines)
+    return p->new_expr(kw.start, end, ast::ExprKind.Bad)
+}
+
+/// Reads a held value and the block through which it stays alive.
+pub fn (p: mut Parser)->parse_hold(io: std::Io) ast::Hold!Error {
+    let paren_depth: u32 = p.paren_depth
+    let in_header: bool = p.in_header
+    p.paren_depth = 0
+    p.in_header = true
+    let result: ast::Hold!Error = p->hold_inner(io)
+    p.in_header = in_header
+    p.paren_depth = paren_depth
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->hold_inner(io: std::Io) ast::Hold!Error {
+    let kw: Token = p->advance()
+    let next: Token = p->peek()
+    if p.is_keyword(next, "mut") {
+        let m: Token = p->advance()
+        let after: Token = p->peek()
+        p.diags->add_edit(
+            p.src,
+            m.start,
+            "hold-form",
+            "a `hold` holds a value it is given, and borrows no place: there is nothing for `mut` to change",
+            "remove `mut`",
+            List<diag::Piece>.from([diag::Piece{ start: m.start, end: after.start, text: "", .. }]),
+        )
+    }
+    var value: ast::ExprRef = try p->parse_expr(io)
+    let base: ast::ExprRef = value.strip_parens(p.arena)
+    if value.index != base.index && p.is_try_expr(base) {
+        let expr: ast::Expr = p.arena.expr(value)
+        p->report_edit(
+            expr.start,
+            "hold-form",
+            "`try` never stands inside parentheses, and a `hold` takes its value bare, as `if` takes its condition",
+            [kw.start, expr.end],
+            "hold ${p.source(base)}",
+            "",
+        )
+        value = base
+    }
+    if p->peek().tag != Tag.Lbrace {
+        let prefix: String = p.try_prefix(value)
+        let x: String = p.source(value.strip_parens(p.arena))
+        p->report(
+            kw.start,
+            "hold-form",
+            "a `hold` holds its value through the block after it, and lets go at its `}`: with no block it would hold it nowhere",
+            "write `hold ${prefix}${x} {` before the lines that need it, and `}` after them",
+        )
+        p->skip_rest_of_line()
+        return Error.Syntax
+    }
+    let body: ast::Block = try p->parse_block(
+        kw,
+        "`hold` block",
+        "`{` after `hold ${p.source(value)}`",
+        io,
+    )
+    return ast::Hold{ start: kw.start, value: value, body: body }
+}
+
+/// Recovers `try hold` by moving `try` onto the held expression.
+pub fn (p: mut Parser)->try_hold(io: std::Io) ast::Hold!Error {
+    let t: Token = p->advance()
+    var h: ast::Hold = try p->parse_hold(io)
+    let expr: ast::Expr = p.arena.expr(h.value)
+    let start: u32 = expr.start
+    let end: u32 = expr.end
+    let prefix: String = p.try_prefix(h.value)
+    p->report_edit(
+        t.start,
+        "hold-form",
+        "`try` stands after `hold`, before the value it passes the error of up: the line's second word",
+        [t.start, end],
+        "hold ${prefix}${p.source(h.value)}",
+        "",
+    )
+    if !p.is_try_expr(h.value) {
+        h.value = p->new_expr(start, end, ast::ExprKind.Try{ value: h.value })
+    }
+    return h
+}
+
+/// Reports a hold used as a value; its value is only held for the block.
+pub fn (p: mut Parser)->hold_value(kw: Token, io: std::Io) ast::ExprRef!Error {
+    let into: ?Into = p.into.clone()
+    let h: ast::Hold!Error = p->parse_hold(io)
+    if h.error != null {
+        return p->new_expr(kw.start, p.last_end(), ast::ExprKind.Bad)
+    }
+    let prefix: String = p.try_prefix(h.value)
+    let named: String
+    if into != null && into.keyword != null && into.value_start == kw.start {
+        named = " and gives `${into.name}` nothing"
+    } else {
+        named = ""
+    }
+    p->report(
+        kw.start,
+        "hold-form",
+        "a `hold` is a statement, as an `if` is: it holds its value with no name through its block${named}",
+        "write `hold ${prefix}${p.source(h.value)} {` on a line of its own, around the lines that need it; a value the block reads, as a file, is bound with `let` and closes as it goes out of scope",
+    )
+    return p->new_expr(kw.start, p.last_end(), ast::ExprKind.Bad)
+}
+
+/// Reads through Python's `with` or C#'s `using` statement for its diagnostic.
+pub fn (p: mut Parser)->with_block(io: std::Io) ast::ExprRef!Error {
+    let word: Token = p->advance()
+    if p->peek().tag == Tag.Lparen {
+        p->advance()
+    }
+    let t: Token = p->peek()
+    if t.tag == Tag.KwVar || t.tag == Tag.KwLet || p.is_word(t, "auto") {
+        if p->peek_next().tag == Tag.Ident && p.peek_at(2).tag == Tag.Equal {
+            p.pos += 3
+        }
+    }
+    let value: ast::ExprRef!Error = p->parse_expr(io)
+    p->skip_rest_of_line()
+    let x: String
+    if value.error != null {
+        x = "X"
+    } else {
+        let e: ast::ExprRef = value
+        x = p.source(e.strip_parens(p.arena))
+    }
+    let prefix: String
+    let bare: String
+    if x.starts_with("try ") {
+        prefix = ""
+        bare = x[4..]
+    } else {
+        prefix = "try "
+        bare = x
+    }
+    p->report(
+        word.start,
+        "hold-form",
+        "there is no `${p.text(word)}`: a value held only for its drop, as an `fs::Lock`, is held by a block, `hold try … {`, which lets go at its `}` on every way out",
+        "write `hold ${prefix}${x} {` around the lines that need it; a value the block reads, as a file, is bound with `let`, as `let f = try ${bare}`, and closes as it goes out of scope",
+    )
+    return p->new_expr(word.start, p.last_end(), ast::ExprKind.Bad)
+}
+
+/// Reads a spawned call or reports a group name, misplaced `try`, or block after `spawn`.
+pub fn (p: mut Parser)->parse_spawn(io: std::Io) ast::ExprRef!Error {
+    let kw: Token = p->advance()
+    let n: Token = p->peek()
+    match n.tag {
+        Tag.KwIn => {
+            p->advance()
+            let g: Token = try p->expect(Tag.Ident, "the group's name after `spawn in`")
+            let call: ast::ExprRef = try p->parse_unary(io)
+            let written: String = p.source(call)
+            p->report(
+                n.start,
+                "spawn-form",
+                "`${p.src.text[usize(kw.start)..<usize(g.end)]}` is not valid: `spawn` starts a task in the innermost enclosing `taskgroup` block without naming the group",
+                "write `spawn ${written}`, its result to a place declared above the block, written at its `}`, as `results->push(spawn ${written})`; `try spawn` passes up an error of the function's own type",
+            )
+            return p->new_expr(kw.start, p.arena.expr(call).end, ast::ExprKind.Bad)
+        }
+        Tag.KwTry => {
+            p->advance()
+            let call: ast::ExprRef = try p->parse_unary(io)
+            p->report(
+                kw.start,
+                "spawn-form",
+                "`try` comes before `spawn`, as before any call it passes an error up from",
+                "write `try spawn ${p.source(call)}`",
+            )
+            let end: u32 = p.arena.expr(call).end
+            let spawned: ast::ExprRef = p->new_expr(
+                kw.start,
+                end,
+                ast::ExprKind.Spawn{ value: call },
+            )
+            return p->new_expr(kw.start, end, ast::ExprKind.Try{ value: spawned })
+        }
+        Tag.Lbrace => {
+            let block: ast::Block = try p->parse_block(kw, "block", "`{`", io)
+            let stmts: []ast::Stmt = p.arena.stmts(block.stmts)
+            let one: String
+            if stmts.len() == 1 {
+                let s: ast::Stmt = stmts[0]
+                match s {
+                    ast::Stmt.Expr => one = p.source(s.value)
+                    _ => one = "f(x)"
+                }
+            } else {
+                one = "f(x)"
+            }
+            p->report(
+                block.start,
+                "spawn-form",
+                "a task is one call of a declared function, written after `spawn`, not a block",
+                "write `spawn ${one}`; for a task of more than one call, declare a function that makes them, and spawn a call of it",
+            )
+            return p->new_expr(kw.start, p.last_end(), ast::ExprKind.Bad)
+        }
+        _ => {
+            let call: ast::ExprRef = try p->parse_unary(io)
+            return p->new_expr(kw.start, p.arena.expr(call).end, ast::ExprKind.Spawn{ value: call })
+        }
+    }
+}
+
+/// Reports a task group used as a value, reading a following block for its own errors.
+pub fn (p: mut Parser)->task_group_value(kw: Token, io: std::Io) ast::ExprRef!Error {
+    let into: ?Into = p.into.clone()
+    let header: bool = p->starts_group_header()
+    let cap: String
+    if header {
+        let group: ast::TaskGroup = try p->parse_task_group(GroupWord.Quiet, io)
+        cap = p.cap_name(group.cap)
+    } else {
+        cap = "io"
+    }
+    let fix: String
+    if into != null && into.value_start == kw.start {
+        let keyword: String = (own into.keyword) ?? ""
+        fix = "write the block where the tasks start, with no `${keyword} ${into.name} =`: `taskgroup (${cap}) { spawn f(x) }`; a result goes to a place declared above it"
+    } else {
+        fix = "write the block where the tasks start: `taskgroup (${cap}) { spawn f(x) }`; a result goes to a place declared above it"
+    }
+    let message: String
+    if p.text(kw) == "taskgroup" {
+        message = "a `taskgroup` is a block, not a value: no `let`, `var` or argument holds one, and its `}` waits for its tasks"
+    } else {
+        message = "there is no `${p.text(kw)}`, and a `taskgroup` is a block, not a value: no `let`, `var` or argument holds one, and its `}` waits for its tasks"
+    }
+    p->report(kw.start, "taskgroup-form", message, fix)
+    if !header {
+        return Error.Syntax
+    }
+    return p->new_expr(kw.start, p.last_end(), ast::ExprKind.Bad)
+}
+
+fn (p: Parser).adds_span() bool {
+    var depth: usize = 0
+    for t in p.tokens[p.pos..] {
+        match t.tag {
+            Tag.Eof => return false
+            Tag.Lparen => depth += 1
+            Tag.Rparen => {
+                depth -= 1
+                if depth == 0 {
+                    return false
+                }
+            }
+            Tag.Int => {
+                if lexer::span_literal(p.text(t)) != lexer::SpanLiteral.None {
+                    return true
+                }
+            }
+            Tag.Ident => {
+                if p.text(t) == "time" {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+pub fn go_wait_group_type(module: String, name: String) bool {
+    return module == "sync" && name == "WaitGroup"
+}
+
+/// Reports a Go wait-group type or method, or defers ordinary calls to the caller.
+pub fn (p: mut Parser)->go_wait_group(
+    object: ast::ExprRef,
+    name: ast::Name,
+    io: std::Io,
+) ?ast::ExprRef!Error {
+    let expr: ast::Expr = p.arena.expr(object)
+    let start: u32 = expr.start
+    let kind: ast::ExprKind = expr.kind
+    let is_type: bool
+    let is_name_expr: bool
+    match kind {
+        ast::ExprKind.Name => {
+            is_type = go_wait_group_type(kind.text, name.text)
+            is_name_expr = true
+        }
+        _ => {
+            is_type = false
+            is_name_expr = false
+        }
+    }
+    let first: u8 = p.src.text[usize(start)]
+    let on_value: bool = first >= 'a' && first <= 'z'
+    let go: bool = GO_CALLS.contains(name.text)
+    let call: bool = (
+        on_value && p->peek().tag == Tag.Lparen && go && !(name.text == "Add" && p.adds_span())
+    )
+    if !is_type && !call {
+        return null
+    }
+    let args: List<ast::ExprRef>
+    if call {
+        args = try p->parse_args(start, io)
+    } else {
+        args = List<ast::ExprRef>.new()
+    }
+    if is_type && p->peek().tag == Tag.Lbrace && p->peek_next().tag == Tag.Rbrace {
+        p->advance()
+        p->advance()
+    }
+    let end: u32 = p.last_end()
+    if name.text == "SetLimit" {
+        let message: String = "a `taskgroup` is no value: its concurrency cap goes in the block's header, not in a `SetLimit` call"
+        let target: ?SetLimitTarget
+        if args.len() == 1 && is_name_expr {
+            target = p.set_limit_target(start, end)
+        } else {
+            target = null
+        }
+        let limit: String
+        if args.len() == 1 {
+            limit = p.source(args[0])
+        } else {
+            limit = "n"
+        }
+        let written: String = p.src.text[usize(start)..<usize(end)]
+        if target != null {
+            let header: String = p.group_header(p.text(target.cap), limit)
+            let fix: String = "write `${header} {` and remove `${written}`"
+            let edit = List<diag::Piece>.from([
+                diag::Piece{ start: target.line, end: p.tokens[p.pos].end, text: "", .. },
+                diag::Piece{ start: target.start, end: target.end, text: own header, .. },
+            ])
+            p.diags->add_edit(p.src, name.start, "taskgroup-limit", own message, own fix, own edit)
+        } else {
+            p->report(
+                name.start,
+                "taskgroup-limit",
+                message,
+                "write `taskgroup (io, limit: ${limit}) {` on the block that starts the tasks, and remove `${written}`",
+            )
+        }
+    } else if is_type {
+        p->report(
+            start,
+            "taskgroup-form",
+            "there is no `sync.WaitGroup`: tasks run in a `taskgroup` block, which is no value, and its `}` waits for every task",
+            "write `taskgroup (io) {`, with `spawn f(x)` for each task inside it, where `wg.Add(1)` and `go` stood; its `}` is `wg.Wait()`",
+        )
+    } else {
+        let what: String
+        match name.text {
+            "Wait" => what = "the `}` of the block waits for every task"
+            "Done" => what = "a task is done when its call returns"
+            "Add" => what = "every `spawn` counts its task"
+            _ => what = "a task is a `spawn` before a call of a declared function"
+        }
+        p->report(
+            name.start,
+            "taskgroup-form",
+            "there is no `${p.src.text[usize(start)..<usize(end)]}`: tasks run in a `taskgroup` block, which is no value, and ${what}",
+            "write `taskgroup (io) {`, with `spawn f(x)` for each task inside it, `try spawn f(x)` for one that may fail; remove `Add`, `Done` and `Wait`",
+        )
+    }
+    return p->new_expr(start, end, ast::ExprKind.Bad)
+}
+
+fn (p: Parser).set_limit_target(start: u32, end: u32) ?SetLimitTarget {
+    if p.paren_depth != 0 || p.in_header || p.tokens[p.pos].tag != Tag.Newline {
+        return null
+    }
+    let src: String = p.src.text
+    let newline: ?usize = src[..<usize(start)].last_index_of("\n")
+    let line: usize
+    if newline != null {
+        line = newline + 1
+    } else {
+        line = 0
+    }
+    for c in src[line..<usize(start)].bytes() {
+        if c != ' ' && c != '\t' {
+            return null
+        }
+    }
+    for c in src[usize(end)..<usize(p.tokens[p.pos].start)].bytes() {
+        if c != ' ' && c != '\t' && c != '\r' {
+            return null
+        }
+    }
+    let next: []Token = p.tokens[(p.pos + 1)..]
+    if (
+        next.len() < 5
+        || !p.is_keyword(next[0], "taskgroup")
+        || next[1].tag != Tag.Lparen
+        || next[2].tag != Tag.Ident
+        || next[3].tag != Tag.Rparen
+        || next[4].tag != Tag.Lbrace
+    ) {
+        return null
+    }
+    return SetLimitTarget{ line: u32(line), start: next[0].start, end: next[3].end, cap: next[2] }
+}
+
+fn mutable_prefix(at: ?u32) String {
+    if at != null {
+        return "mut "
+    }
+    return ""
+}
+
+fn (p: Parser).is_try_expr(value: ast::ExprRef) bool {
+    let kind: ast::ExprKind = p.arena.expr(value).kind
+    match kind {
+        ast::ExprKind.Try => return true
+        _ => return false
+    }
+}
+
+fn (p: Parser).try_prefix(value: ast::ExprRef) String {
+    if p.is_try_expr(value) {
+        return ""
+    }
+    return "try "
+}
+
+const LIMIT_WORDS: [5]String = ["timeout", "within", "until", "with_timeout", "deadline"]
+const GO_CALLS: [6]String = ["Add", "Done", "Wait", "Go", "TryGo", "SetLimit"]

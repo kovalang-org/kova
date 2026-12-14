@@ -1,0 +1,1103 @@
+//! Read declaration and member marks, their arguments, and export prefixes.
+import std
+import std::mem
+import frontend::ast
+import frontend::lexer
+
+/// Where `export` was written and whether `pub` followed it.
+pub struct ExportPrefix {
+    pub at: u32,
+    pub public: bool = false,
+}
+
+pub enum MemberOf implements std::Equality {
+    Field,
+    Variant,
+}
+
+pub struct MemberMark {
+    /// The first successfully read mark, including a recovered spelling.
+    pub mark: ?ast::WireMark,
+    /// Whether reading the marks added a diagnostic, even if none could be read.
+    pub marked: bool,
+}
+
+/// Reads an export prefix or a foreign spelling of it before a declaration.
+pub fn (p: mut Parser)->export_prefix() ?ExportPrefix!Error {
+    let kw: Token = p->peek()
+    if p.is_word(kw, "extern") {
+        return try p->extern_habit()
+    }
+    if kw.tag == Tag.Invalid && p.text(kw) == "@" {
+        let word: Token = p->peek_next()
+        if p.is_keyword(word, "export") {
+            if p.peek_at(2).tag == Tag.KwFn {
+                p->report_edit(
+                    kw.start,
+                    "export-habit",
+                    "there are no built-in functions with `@`: a function C calls is declared `export fn`",
+                    [kw.start, word.end],
+                    "export",
+                    "",
+                )
+                p->advance()
+                p->advance()
+                return ExportPrefix{ at: kw.start, .. }
+            }
+            p->report(
+                kw.start,
+                "export-habit",
+                "there is no `@export`: a function C calls is declared `export fn`, and C calls it by its own name",
+                "remove this line, and write `export` before the function's `fn`",
+            )
+            p->skip_statement()
+            return null
+        }
+    }
+    if !p.is_keyword(kw, "export") {
+        return null
+    }
+    p->advance()
+    let next: Token = p->peek()
+    let public: bool
+    if p.is_keyword(next, "pub") {
+        let following: Token = p->peek_next()
+        let what: String
+        if following.tag == Tag.KwStruct {
+            what = "see the struct, `export` that C has it too"
+        } else if p.is_keyword(following, "const") {
+            what = "see the constant, `export` that C has it too"
+        } else {
+            what = "see the function, `export` that C calls it too"
+        }
+        p->report_edit(
+            kw.start,
+            "export-pub",
+            "`pub` comes first, then `export`: `pub` says which modules ${what}",
+            [kw.start, next.end],
+            "pub export",
+            "",
+        )
+        p->advance()
+        public = true
+    } else {
+        public = false
+    }
+    p->async_prefix()
+    let after: Token = p->peek()
+    if p.is_word(after, "type") {
+        p->report(
+            kw.start,
+            "export-place",
+            "a type alias is another name for a Kova type, not a declaration for C",
+            "remove `export`; name the alias in the signature of an `export fn` if its type can cross to C",
+        )
+        return null
+    }
+    if (
+        after.tag == Tag.KwFn
+        || after.tag == Tag.KwStruct
+        || p.is_keyword(after, "const")
+        || p.is_keyword(after, "iterator")
+    ) {
+        return ExportPrefix{ at: kw.start, public: public }
+    }
+    if p.is_keyword(after, "interface") {
+        p->report(
+            kw.start,
+            "export-place",
+            "`export` goes on a function C calls, and an interface isn't exported in the first version",
+            "remove `export`",
+        )
+    } else if after.tag == Tag.KwTest {
+        p->report(
+            kw.start,
+            "export-place",
+            "a test is never called, by C either: `export` goes on a function C calls",
+            "remove `export`",
+        )
+    } else if after.tag == Tag.KwEnum {
+        p->report(
+            kw.start,
+            "export-place",
+            "`export` goes on a function C calls, and an enum isn't exported in the first version: C sees an enum as an integer, which an `export fn` takes or returns",
+            "remove `export`",
+        )
+    } else {
+        p->report(
+            kw.start,
+            "syntax",
+            "expected `fn`, `struct` or `const` after `export`, found ${p.describe(after)}",
+            "`export` goes before the `fn` of a function C calls, or the `const` of an integer C reads, at the top level of a file",
+        )
+    }
+    return null
+}
+
+fn (p: mut Parser)->extern_habit() ?ExportPrefix!Error {
+    for {
+        let kw: Token = p->peek()
+        if !p.is_word(kw, "extern") {
+            return try p->export_prefix()
+        }
+        var i: usize = p.pos + 1
+        if p.tokens[i].tag == Tag.String {
+            i += 1
+        }
+        let block: bool = p.tokens[i].tag == Tag.Lbrace
+        if !block && p.tokens[i].tag != Tag.KwFn {
+            return null
+        }
+        var body = false
+        if !block {
+            for tok in p.tokens[i..] {
+                if tok.tag == Tag.Lbrace {
+                    body = true
+                    break
+                }
+                if tok.tag == Tag.Newline || tok.tag == Tag.Eof || tok.tag == Tag.Semicolon {
+                    break
+                }
+            }
+        }
+        if !body {
+            p->report(
+                kw.start,
+                "c-habit",
+                "there is no `extern`: a C function is declared in C, in the package's `c.h` beside `kova.toml`, and a file with `import c` calls it as `c::name(…)`",
+                "remove this, and declare the function in `c.h`, or `#include` its library's header there",
+            )
+            p->skip_statement()
+            p->skip_newlines()
+            continue
+        }
+        p->report_edit(
+            kw.start,
+            "export-habit",
+            "there is no `extern`: a function C calls is declared `export fn`, and C calls it by its own name",
+            [kw.start, p.tokens[i].end],
+            "export fn",
+            "",
+        )
+        p.pos = i
+        return ExportPrefix{ at: kw.start, .. }
+    }
+}
+
+/// Marks a free, non-generic function with its `export` offset.
+pub fn (p: mut Parser)->mark_exported(f: mut ast::Fn, at: u32) {
+    if f.operator != null {
+        p->report(
+            at,
+            "export-place",
+            "an operator has no C symbol to export",
+            "remove `export` and write a named `export fn` that applies the operator",
+        )
+        return
+    }
+    let owner: ?ast::Name = f.owner
+    if owner != null {
+        let text: String = owner.text
+        var end: usize = text.len()
+        let args: ?usize = text.index_of("<")
+        if args != null {
+            end = args
+        }
+        let snake: String = ast::to_snake_case(text[..<end])
+        p->report(
+            at,
+            "export-place",
+            "an `export fn` is a free function: its name is the C symbol, and `${f.name.text}` is attached to `${text}`",
+            "remove `export`, and write a free function C calls, as `export fn ${snake}_${f.name.text}(…)`, which calls this one",
+        )
+        return
+    }
+    if f.type_params.len() > 0 {
+        p->report(
+            at,
+            "export-place",
+            "an `export fn` has one C signature, and `${f.name.text}` has type parameters",
+            "remove `export`, and write an `export fn` for each type C calls it with, each calling this one",
+        )
+        return
+    }
+    f.exported = at
+}
+
+/// Marks a non-generic struct with its `export` offset.
+pub fn (p: mut Parser)->mark_exported_struct(st: mut ast::Struct, at: u32) {
+    if st.params.len() > 0 {
+        p->report(
+            at,
+            "export-place",
+            "an `export struct` has one layout in C, under one name, and `${st.name.text}` has type parameters",
+            "remove `export`, and write an `export struct` for each type C needs, with the fields of each",
+        )
+        return
+    }
+    st.exported = at
+}
+
+/// Reads `#name` with optional names or `name: "text"` arguments.
+pub fn (p: mut Parser)->parse_mark() ast::Mark!Error {
+    let hash: Token = p->advance()
+    let next: Token = p->peek()
+    if next.start > hash.end || next.tag == Tag.Newline || next.tag == Tag.Eof {
+        return p->fail(
+            hash.start,
+            "a comment starts with `//`, and a `#` starts none",
+            "write `//` in place of `#`",
+        )
+    }
+    if next.tag == Tag.Lbracket {
+        if p.is_word(p.peek_at(1), "should_panic") {
+            let fix: String = p.should_panic_fix()
+            p->report(
+                hash.start,
+                "test-panics",
+                "there are no attributes: a test that expects a panic says so in its header, with the start of the message, and passes only if it ends in a panic with that message",
+                fix,
+            )
+            return Error.Syntax
+        }
+        if p.is_word(p.peek_at(1), "no_mangle") {
+            p->report(
+                hash.start,
+                "export-habit",
+                "there are no attributes: a function C calls is declared `export fn`, and C calls it by its own name",
+                "remove this line, and write `export fn`",
+            )
+            return Error.Syntax
+        }
+        return p->fail(
+            hash.start,
+            "there are no attributes: a type or a function says what it is in its declaration, and the interfaces a type has follow `implements`",
+            "remove this line",
+        )
+    }
+    let name_token: Token = try p->expect(Tag.Ident, "the name of a mark after `#`")
+    let name = ast::Name{ text: p.text(name_token).clone(), start: name_token.start }
+    if name.text == "include" {
+        p->report(
+            hash.start,
+            "c-habit",
+            "a C header is included in the package's `c.h`, beside `kova.toml`, and not in a source file",
+            "move this line to `c.h`, and write `import c` here: `c::name` is then a name of the header",
+        )
+        return Error.Syntax
+    }
+    var mark = ast::Mark{ start: hash.start, name: own name, .. }
+    if p->peek().tag == Tag.ColonColon {
+        p->library_mark(hash)
+        p->skip_statement()
+        return Error.Syntax
+    }
+    let word: String = mark.name.text
+    if word == "key" || word == "value" || word == "tag" {
+        mark.wire = try p->wire_args(hash, name_token, false)
+        mark.parens = true
+        let after: Token = p->peek()
+        if after.tag != Tag.Newline && after.tag != Tag.Eof {
+            p->report(
+                after.start,
+                "wire-mark",
+                "`#${word}(…)` above a declaration goes on a line of its own",
+                "end the line after the mark; put the enum on the next line",
+            )
+            p->skip_statement()
+        } else {
+            p->end_statement()
+        }
+        mark.wire_error = mark.wire == null
+        return mark
+    }
+    if word == "also_mut" {
+        if p->peek().tag == Tag.Lparen {
+            p->report(
+                hash.start,
+                "also-mut",
+                "`#also_mut` takes no arguments",
+                "write `#also_mut` alone on its line",
+            )
+            p->skip_statement()
+        } else {
+            p->end_statement()
+        }
+        return mark
+    }
+    if word == "c" {
+        if (
+            p->peek().tag == Tag.Lparen
+            && p.tokens[p.pos + 1].tag == Tag.Ident
+            && p.tokens[p.pos + 2].tag == Tag.Rparen
+        ) {
+            let arg: Token = p.tokens[p.pos + 1]
+            let text: String = p.text(arg)
+            if text == "never_blocks" || text == "blocks" || text == "thread_bound" {
+                p->advance()
+                let taken: Token = p->advance()
+                p->advance()
+                let after: Token = p->peek()
+                if after.tag != Tag.Newline && after.tag != Tag.Eof {
+                    p->report(
+                        after.start,
+                        "c-call-mark",
+                        "`#c(…)` goes on a line of its own",
+                        "end the line after the mark; put the function or test on the next line",
+                    )
+                } else {
+                    p->end_statement()
+                }
+                mark.parens = true
+                mark.args->push(
+                    ast::MarkArg{
+                        name: ast::Name{ text: p.text(taken).clone(), start: taken.start },
+                        ..
+                    },
+                )
+                return mark
+            }
+        }
+        p->report(
+            hash.start,
+            "c-call-mark",
+            "`#c(…)` takes exactly one word: ${ast::CHOICES}",
+            "write ${ast::CHOOSE}",
+        )
+        return Error.Syntax
+    }
+    if word == "blocks" || word == "never_blocks" {
+        p->report(
+            hash.start,
+            "syntax",
+            "`#${word}` is now written `#c(${word})`",
+            "replace this line with `#c(${word})` if the function calls or reaches C; otherwise remove it",
+        )
+        return Error.Syntax
+    }
+    if word == "compiler" {
+        if !p.std_source {
+            p->report(
+                hash.start,
+                "not-built",
+                "only `std` can write `#compiler`: it documents a function supplied by the compiler",
+                "remove this line; write a function body if this is your own function",
+            )
+        } else if p->peek().tag == Tag.Lparen {
+            p->report(
+                hash.start,
+                "compiler-mark",
+                "`#compiler` takes no arguments",
+                "write `#compiler` alone",
+            )
+        }
+        p->skip_mark_args()
+        p->end_statement()
+        return mark
+    }
+    if word != "must_use" && word != "used_up" {
+        p->report(
+            hash.start,
+            "unknown-mark",
+            "there is no mark `#${word}`: the marks above a declaration are `#also_mut`, `#c(…)` and, above an enum with fields, `#key(\"…\")`",
+            "remove this line",
+        )
+    } else if !p.std_source {
+        p->report(
+            hash.start,
+            "not-built",
+            "only `std` can write `#${word}`: packages can write `#c(…)` on functions that call C",
+            "remove this line",
+        )
+    }
+    if p.tokens[p.pos].tag != Tag.Lparen {
+        p->end_statement()
+        return mark
+    }
+    p->advance()
+    p.paren_depth += 1
+    for p->peek().tag != Tag.Rparen {
+        let arg: Token = try p->expect(Tag.Ident, "a name in the mark's parentheses")
+        let said: ?String
+        if p->peek().tag == Tag.Colon {
+            p->advance()
+            let t: Token = try p->expect(Tag.String, "a text after the name's `:`")
+            let lit: lexer::StringLiteral = lexer::decode_string(p.text(t))
+            match lit {
+                lexer::StringLiteral.Bytes => said = own lit.bytes
+                lexer::StringLiteral.BadLayout => {
+                    p->bad_string_layout(t, lit.layout)
+                    return Error.Syntax
+                }
+                _ => {
+                    return p->fail(
+                        t.start,
+                        "a mark's text has no escape but `\\` and `\\\"`, and no `\${…}`",
+                        null,
+                    )
+                }
+            }
+        } else {
+            said = null
+        }
+        mark.args->push(
+            ast::MarkArg{
+                name: ast::Name{ text: p.text(arg).clone(), start: arg.start },
+                text: own said,
+            },
+        )
+        if p->peek().tag != Tag.Comma {
+            break
+        }
+        p->advance()
+    }
+    try p->expect(Tag.Rparen, "`,` or `)` in the mark")
+    p.paren_depth -= 1
+    p->end_statement()
+    mark.parens = true
+    return mark
+}
+
+/// Applies pending marks to the indexed declaration; null reports marks with no target.
+pub fn (p: mut Parser)->attach_marks(
+    decls: mut []ast::Decl,
+    decl: ?usize,
+    all: own List<ast::Mark>,
+) {
+    if p.std_source {
+        for m in all {
+            if m.name.text != "compiler" {
+                continue
+            }
+            var allowed = false
+            if decl != null {
+                let d: ast::Decl = decls[decl]
+                match d {
+                    ast::Decl.Func => {
+                        allowed = (
+                            d.value.public
+                            && d.value.bodyless
+                            && !d.value.iterator_
+                            && d.value.exported == null
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            if !allowed || all.len() != 1 {
+                p->report(
+                    m.start,
+                    "compiler-mark",
+                    "`#compiler` goes alone above a bodyless `pub fn` that documents a compiler-provided function",
+                    "remove the mark from an ordinary declaration",
+                )
+            }
+        }
+    }
+    for m in all {
+        if m.name.text != "also_mut" {
+            continue
+        }
+        var allowed = false
+        if decl != null {
+            let d: ast::Decl = decls[decl]
+            match d {
+                ast::Decl.Func => allowed = true
+                _ => {}
+            }
+        }
+        if !allowed {
+            p->report(
+                m.start,
+                "also-mut",
+                "`#also_mut` goes on a read-only function or iterator that returns a view of its receiver",
+                "remove this mark, or move it above that declaration",
+            )
+        }
+    }
+    var has_c = false
+    for m in all {
+        if m.c_call() == null {
+            continue
+        }
+        var allowed = false
+        if decl != null {
+            let d: ast::Decl = decls[decl]
+            match d {
+                ast::Decl.Func => allowed = !d.value.iterator_
+                ast::Decl.Test => allowed = true
+                _ => {}
+            }
+        }
+        if !allowed {
+            p->report(
+                m.start,
+                "c-call-mark",
+                "`#c(…)` goes above a `fn` with a body or a `test` that calls C, not here",
+                "remove this line, or move it above the function or test that calls C",
+            )
+        } else if has_c {
+            p->report(
+                m.start,
+                "c-call-mark",
+                "only one `#c(…)` is allowed: choose ${ast::CHOICES}",
+                "keep ${ast::CHOOSE}",
+            )
+        }
+        has_c = true
+    }
+    var marks: List<ast::Mark> = own all
+    var rest = List<ast::Mark>.new()
+    for i in 0..<marks.len() {
+        let m: ast::Mark = mem::replace(
+            mut marks[i],
+            ast::Mark{ start: 0, name: ast::Name{ text: "", start: 0 }, .. },
+        )
+        if m.wire == null {
+            if m.wire_error {
+                if decl != null {
+                    let d: mut ast::Decl = mut decls[decl]
+                    match d {
+                        ast::Decl.Enum => d.value.marked = true
+                        _ => {}
+                    }
+                }
+            } else {
+                rest->push(own m)
+            }
+            continue
+        }
+        let w: ast::WireMark = own m.wire
+        let line: [2]u32 = p.src.line_span(m.start)
+        if m.name.text == "value" {
+            p->report_piece(
+                m.start,
+                "wire-mark",
+                "`#value(\"…\")` goes after a variant's name, as `Open #value(\"open\"),`, and names the text the variant is on the wire",
+                "remove this line, and give each variant its `#value` after its name",
+                line,
+                "",
+            )
+            continue
+        }
+        let what: String
+        if decl != null {
+            let d: mut ast::Decl = mut decls[decl]
+            match d {
+                ast::Decl.Enum => {
+                    let first: ?ast::WireMark = d.value.key
+                    if first != null {
+                        p->report_piece(
+                            m.start,
+                            "wire-mark",
+                            "`${d.value.name.text}` already has a `#key`, on line ${p.src.line_col(first.start).line}: an enum has one tag",
+                            "remove this line",
+                            line,
+                            "",
+                        )
+                    } else {
+                        if m.name.text == "tag" {
+                            p->report_edit(
+                                m.start,
+                                "wire-mark",
+                                "there is no `#tag`: the key of an enum's tag is its `#key`",
+                                [m.start, w.end],
+                                "#key(${w.literal})",
+                                "",
+                            )
+                        }
+                        d.value.key = own w
+                    }
+                    continue
+                }
+                ast::Decl.Struct => {
+                    what = "a struct, whose keys are its fields': `name: String #key(\"name\"),`"
+                }
+                ast::Decl.Func => what = "a function"
+                _ => what = "this declaration"
+            }
+        } else {
+            what = "nothing"
+        }
+        p->report_piece(
+            m.start,
+            "wire-mark",
+            "`#${m.name.text}(\"…\")` above a declaration names the key of an enum's tag, and goes above an enum with fields, not ${what}",
+            "remove this line, and give each field its key after it",
+            line,
+            "",
+        )
+    }
+    if rest.len() == 0 {
+        return
+    }
+    if decl == null {
+        if p.std_source && rest[0].c_call() == null {
+            p->report(
+                rest[0].start,
+                "syntax",
+                "a mark goes on the struct or the function declared after it, and none is",
+                "declare the struct or the function after it, or remove it",
+            )
+        }
+        return
+    }
+    let d: mut ast::Decl = mut decls[decl]
+    match d {
+        ast::Decl.Struct => d.value.marks = own rest
+        ast::Decl.Func => d.value.marks = own rest
+        ast::Decl.Test => {
+            d.value.marks = own rest
+            for m in d.value.marks {
+                if p.std_source && m.c_call() == null {
+                    p->report(
+                        m.start,
+                        "syntax",
+                        "only `#c(…)` goes on a test",
+                        "remove this line",
+                    )
+                }
+            }
+        }
+        _ => {
+            if p.std_source && rest[0].c_call() == null {
+                p->report(
+                    rest[0].start,
+                    "syntax",
+                    "a mark goes on the struct or the function declared after it",
+                    "move it to the line before a struct or a function",
+                )
+            }
+        }
+    }
+}
+
+fn (p: mut Parser)->skip_mark_args() {
+    if p->peek().tag == Tag.Lparen {
+        p->advance()
+        p->skip_to_close()
+    }
+}
+
+fn (p: mut Parser)->library_mark(hash: Token) {
+    var end: u32 = p.tokens[p.pos - 1].end
+    for p->peek().tag == Tag.ColonColon {
+        p->advance()
+        if p->peek().tag != Tag.Ident {
+            break
+        }
+        end = p->advance().end
+    }
+    p->report(
+        hash.start,
+        "not-built",
+        "a library's own mark, `${p.src.text[usize(hash.start)..<usize(end)]}`, is not built: the marks of the walk are the compiler's, `#key(\"…\")` after a field and `#value(\"…\")` after a variant's name",
+        "remove it, and name the field's key on the wire with `#key(\"…\")`",
+    )
+}
+
+fn (p: mut Parser)->wire_args(hash: Token, name: Token, field: bool) ?ast::WireMark!Error {
+    let shown: String
+    if p.text(name) == "value" {
+        shown = "#value(\"open\")"
+    } else {
+        shown = "#key(\"name\")"
+    }
+    if p->peek().tag != Tag.Lparen {
+        let word: String = p.text(name)
+        p->report(
+            hash.start,
+            "wire-mark",
+            "`#${word}` takes its text in parentheses, as `${shown}`",
+            "write the text it names on the wire: `${shown}`",
+        )
+        return null
+    }
+    p->advance()
+    p.paren_depth += 1
+    let mark: ?ast::WireMark = p->wire_args_inner(hash, name, field, shown)
+    p.paren_depth -= 1
+    return mark
+}
+
+fn (p: mut Parser)->wire_args_inner(
+    hash: Token,
+    name: Token,
+    field: bool,
+    shown: String,
+) ?ast::WireMark {
+    let t: Token = p->peek()
+    let word: String = p.text(name).clone()
+    if t.tag != Tag.String {
+        if t.tag == Tag.Ident && p.tokens[p.pos + 1].tag == Tag.Rparen {
+            let close: Token = p.tokens[p.pos + 1]
+            p->report_edit(
+                t.start,
+                "wire-mark",
+                "`#${word}` takes a text in quotes, as written on the wire",
+                [hash.start, close.end],
+                "#${word}(\"${p.text(t)}\")",
+                "",
+            )
+        } else {
+            p->report(
+                t.start,
+                "wire-mark",
+                "`#${word}` takes a text in quotes, as written on the wire: `${shown}`",
+                "write `${shown}`",
+            )
+        }
+        p->skip_to_close()
+        return null
+    }
+    p->advance()
+    let lit: lexer::StringLiteral = lexer::decode_string(p.text(t))
+    let bytes: String
+    match lit {
+        lexer::StringLiteral.Bytes => bytes = own lit.bytes
+        lexer::StringLiteral.Interpolation => {
+            p->report(
+                t.start,
+                "wire-mark",
+                "a mark's text is the text on the wire, so `\${` starts no value in `#${word}(…)`",
+                "write `\\\${` for the text `\${`",
+            )
+            p->skip_to_close()
+            return null
+        }
+        lexer::StringLiteral.BadEscape => {
+            let at: usize = usize(lit.at)
+            p->report(
+                t.start + lit.at,
+                "wire-mark",
+                "`${p.text(t)[at..<at + usize(lit.len)]}` starts no escape",
+                "write `\\\\` for a `\\`, `\\\"` for a `\"`, `\\n` for a new line",
+            )
+            p->skip_to_close()
+            return null
+        }
+        lexer::StringLiteral.BadLayout => {
+            p->bad_string_layout(t, lit.layout)
+            p->skip_to_close()
+            return null
+        }
+    }
+    var mark = ast::WireMark{
+        start: hash.start,
+        end: 0,
+        text: own bytes,
+        literal: p.text(t).clone(),
+        ..
+    }
+    for p->peek().tag == Tag.Comma {
+        let comma: Token = p->advance()
+        let opt: Token = p->peek()
+        if opt.tag == Tag.Rparen {
+            p->report_piece(
+                comma.start,
+                "wire-mark",
+                "a mark's parentheses end with no `,`",
+                "remove the `,`",
+                [comma.start, comma.end],
+                "",
+            )
+            p->skip_to_close()
+            return null
+        }
+        if opt.tag != Tag.Ident {
+            p->report(
+                opt.start,
+                "wire-mark",
+                "`#${word}` takes its text, and for a field `, omit_null`",
+                "remove what follows the text",
+            )
+            p->skip_to_close()
+            return null
+        }
+        p->advance()
+        if p.text(opt) == "omit_null" && field && word == "key" {
+            mark.omit_null = true
+            mark.omit_at = opt.start
+            continue
+        }
+        let span: [2]u32 = [comma.start, opt.end]
+        if p.text(opt) == "omit_null" {
+            let place: String
+            if word == "value" {
+                place = "a variant's `#value`"
+            } else {
+                place = "an enum's `#key`"
+            }
+            p->report_piece(
+                opt.start,
+                "wire-mark",
+                "`omit_null` leaves a field's null out, and goes in a field's `#key`, not in ${place}",
+                "remove `, omit_null`",
+                span,
+                "",
+            )
+        } else if p->peek().tag == Tag.Colon && p.text(opt) == "with" {
+            p->report(
+                opt.start,
+                "not-built",
+                "there is no `with:`: a field of a type with no `serialize` or `deserialize`, as a dependency's, is held in a struct of the program's own",
+                "declare a struct around it, `struct Ref implements serde::Serialize, serde::Deserialize { value: uuid::Uuid }`, with the two functions written by hand, and give the field that type",
+            )
+        } else if p.text(opt).starts_with("omit") || p.text(opt).starts_with("skip") {
+            p->report_piece(
+                opt.start,
+                "wire-mark",
+                "there is no `${p.text(opt)}`: the one choice a `#key` takes is `omit_null`, which leaves out a null of a `?T = null` field; every other value is written",
+                "remove it",
+                span,
+                "",
+            )
+        } else {
+            p->report_piece(
+                opt.start,
+                "wire-mark",
+                "`#${word}` takes no `${p.text(opt)}`: it takes its text, and for a field `, omit_null`",
+                "remove it",
+                span,
+                "",
+            )
+        }
+        p->skip_to_close()
+        return null
+    }
+    let close: Token = p->peek()
+    if close.tag != Tag.Rparen {
+        p->report(
+            close.start,
+            "wire-mark",
+            "expected `)` after the text of `#${word}`, found ${p.describe(close)}",
+            "close the mark with `)`",
+        )
+        p->skip_to_close()
+        return null
+    }
+    mark.end = p->advance().end
+    return mark
+}
+
+fn (p: mut Parser)->skip_to_close() {
+    var depth: u32 = 1
+    for {
+        let t: Token = p->peek()
+        match t.tag {
+            Tag.Eof, Tag.Lbrace, Tag.Rbrace => return
+            Tag.Lparen => depth += 1
+            Tag.Rparen => {
+                depth -= 1
+                if depth == 0 {
+                    p->advance()
+                    return
+                }
+            }
+            _ => {}
+        }
+        p->advance()
+    }
+}
+
+/// Reads a variant or field mark and reports unrecognized spellings.
+pub fn (p: mut Parser)->member_mark(of: MemberOf) MemberMark!Error {
+    var found: ?ast::WireMark = null
+    let errors: usize = p.diags.items.len()
+    for p->peek().tag == Tag.Hash {
+        let hash: Token = p->advance()
+        let name: Token = p->peek()
+        if name.tag != Tag.Ident {
+            if name.tag == Tag.Lbracket {
+                p->report(
+                    hash.start,
+                    "wire-mark",
+                    "there are no attributes: a field's key on the wire is written after it, `name: String #key(\"name\")`",
+                    "write `#key(\"…\")` after the field's type",
+                )
+            } else {
+                p->report(
+                    hash.start,
+                    "wire-mark",
+                    "a `#` after a field starts a mark, as `#key(\"name\")`",
+                    "remove it, or write `#key(\"…\")`",
+                )
+            }
+            for {
+                let tag: Tag = p->peek().tag
+                if tag == Tag.Comma || tag == Tag.Rbrace || tag == Tag.Lbrace || tag == Tag.Eof {
+                    break
+                }
+                p->advance()
+            }
+            continue
+        }
+        p->advance()
+        if p->peek().tag == Tag.ColonColon {
+            p->library_mark(hash)
+            p->skip_mark_args()
+            continue
+        }
+        let field: bool = of == MemberOf.Field
+        let own_word: String
+        let other: String
+        let what: String
+        if field {
+            own_word = "key"
+            other = "value"
+            what = "field"
+        } else {
+            own_word = "value"
+            other = "key"
+            what = "variant"
+        }
+        let word: String = p.text(name)
+        if word == own_word || word == other {
+            let wrong: bool = word == other
+            let mark: ?ast::WireMark = try p->wire_args(hash, name, field)
+            if mark == null {
+                continue
+            }
+            if wrong {
+                let fixed: String = "#${own_word}(${mark.literal})"
+                if field {
+                    p->report_edit(
+                        hash.start,
+                        "wire-mark",
+                        "`#value` names a variant's text on the wire, and goes after a variant's name; a field's key is its `#key`",
+                        [hash.start, mark.end],
+                        fixed,
+                        "",
+                    )
+                } else {
+                    p->report_edit(
+                        hash.start,
+                        "wire-mark",
+                        "`#key` names a field's key; a variant's text on the wire, after its name, is its `#value`",
+                        [hash.start, mark.end],
+                        fixed,
+                        "",
+                    )
+                }
+            }
+            if found != null {
+                p->report_piece(
+                    hash.start,
+                    "wire-mark",
+                    "this ${what} already has a `#${own_word}`, `\"${found.text}\"`: it has one ${own_word} on the wire",
+                    "remove one of them",
+                    [hash.start, mark.end],
+                    "",
+                )
+                continue
+            }
+            found = own mark
+            continue
+        }
+        p->unknown_member_mark(hash, name, field)
+    }
+    return MemberMark{ mark: own found, marked: p.diags.items.len() > errors }
+}
+
+fn (p: mut Parser)->unknown_member_mark(hash: Token, name: Token, field: bool) {
+    let key: String
+    let own_word: String
+    let place: String
+    if field {
+        key = "key"
+        own_word = "a field's key"
+        place = "a field"
+    } else {
+        key = "value"
+        own_word = "a variant's text"
+        place = "a variant's name"
+    }
+    let shown: String = "#${key}(\"…\")"
+    let renaming: bool = RENAMES.contains(p.text(name))
+    if renaming {
+        let start: usize = p.pos
+        var string: ?Token = null
+        if p->peek().tag == Tag.Lparen {
+            for t in p.tokens[p.pos..] {
+                if t.tag == Tag.Rparen || t.tag == Tag.Newline || t.tag == Tag.Eof {
+                    break
+                }
+                if t.tag == Tag.String {
+                    string = t
+                    break
+                }
+            }
+        }
+        p->skip_mark_args()
+        var end: u32 = name.end
+        if p.pos > start {
+            end = p.last_end()
+        }
+        let message: String = "there is no mark `#${p.text(name)}`: ${own_word} on the wire is its `${shown}`"
+        if string != null {
+            let lit: lexer::StringLiteral = lexer::decode_string(p.text(string))
+            match lit {
+                lexer::StringLiteral.Bytes => {
+                    p->report_edit(
+                        hash.start,
+                        "unknown-mark",
+                        message,
+                        [hash.start, end],
+                        "#${key}(${p.text(string)})",
+                        "",
+                    )
+                    return
+                }
+                _ => {}
+            }
+        }
+        p->report(hash.start, "unknown-mark", message, "write `${shown}`")
+        return
+    }
+    p->skip_mark_args()
+    let word: String = p.text(name)
+    match word {
+        "skip", "ignore", "transient" => {
+            p->report(
+                hash.start,
+                "unknown-mark",
+                "there is no `#${word}`: every field of a type on the wire is written and read, so a secret isn't sent by a mark someone forgot",
+                "remove this field, or declare the type sent as a struct of its own, without it",
+            )
+        }
+        "default" => {
+            p->report(
+                hash.start,
+                "unknown-mark",
+                "there is no `#default`: a field's default is written after its type, `retries: u32 = 3`, and a key left out reads as it",
+                "remove the mark, and give the field its default with `=`",
+            )
+        }
+        "flatten" => {
+            p->report(
+                hash.start,
+                "unknown-mark",
+                "there is no `#flatten`: a field's value is written under its own key, and fields shared by the variants of an enum are declared in each",
+                "remove the mark",
+            )
+        }
+        "omit_null", "omitempty" => {
+            p->report(
+                hash.start,
+                "unknown-mark",
+                "there is no mark `#${word}`: a null left out is the `omit_null` of a field's `#key`",
+                "write `#key(\"…\", omit_null)` on a `?T = null` field",
+            )
+        }
+        _ => {
+            p->report(
+                hash.start,
+                "unknown-mark",
+                "there is no mark `#${word}` after ${place}: the mark there is `${shown}`",
+                "remove it, or write `${shown}`",
+            )
+        }
+    }
+}
+
+const RENAMES: [8]String = ["rename", "json", "serde", "name", "alias", "field", "tag", "wire"]

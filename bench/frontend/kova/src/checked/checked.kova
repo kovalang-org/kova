@@ -1,0 +1,464 @@
+//! Types of checked expressions: built-ins and indices of declared types.
+
+import std
+
+/// A built-in type or a named type index. Optional depth and the error type of `T!E`
+/// are packed above the base type, so constructing these types needs no table.
+pub struct Type implements std::Equality {
+    raw: u64,
+}
+
+pub const TYPE_U8: Type = Type{ raw: 0 }
+pub const TYPE_U16: Type = Type{ raw: 1 }
+pub const TYPE_U32: Type = Type{ raw: 2 }
+pub const TYPE_U64: Type = Type{ raw: 3 }
+pub const USIZE: Type = Type{ raw: 4 }
+pub const TYPE_I8: Type = Type{ raw: 5 }
+pub const TYPE_I16: Type = Type{ raw: 6 }
+pub const TYPE_I32: Type = Type{ raw: 7 }
+pub const TYPE_I64: Type = Type{ raw: 8 }
+pub const ISIZE: Type = Type{ raw: 9 }
+pub const TYPE_F32: Type = Type{ raw: 10 }
+pub const TYPE_F64: Type = Type{ raw: 11 }
+pub const BOOL: Type = Type{ raw: 12 }
+/// Owned bytes or the bytes of a string literal.
+pub const STRING: Type = Type{ raw: 13 }
+pub const F32_X4: Type = Type{ raw: 14 }
+pub const F32_X8: Type = Type{ raw: 15 }
+pub const F64_X2: Type = Type{ raw: 16 }
+pub const F64_X4: Type = Type{ raw: 17 }
+pub const I8_X16: Type = Type{ raw: 18 }
+pub const I8_X32: Type = Type{ raw: 19 }
+pub const U8_X16: Type = Type{ raw: 20 }
+pub const U8_X32: Type = Type{ raw: 21 }
+pub const I16_X8: Type = Type{ raw: 22 }
+pub const I16_X16: Type = Type{ raw: 23 }
+pub const U16_X8: Type = Type{ raw: 24 }
+pub const U16_X16: Type = Type{ raw: 25 }
+pub const I32_X4: Type = Type{ raw: 26 }
+pub const I32_X8: Type = Type{ raw: 27 }
+pub const U32_X4: Type = Type{ raw: 28 }
+pub const U32_X8: Type = Type{ raw: 29 }
+pub const I64_X2: Type = Type{ raw: 30 }
+pub const I64_X4: Type = Type{ raw: 31 }
+pub const U64_X2: Type = Type{ raw: 32 }
+pub const U64_X4: Type = Type{ raw: 33 }
+pub const MASK8X16: Type = Type{ raw: 34 }
+pub const MASK8X32: Type = Type{ raw: 35 }
+pub const MASK16X8: Type = Type{ raw: 36 }
+pub const MASK16X16: Type = Type{ raw: 37 }
+pub const MASK32X4: Type = Type{ raw: 38 }
+pub const MASK32X8: Type = Type{ raw: 39 }
+pub const MASK64X2: Type = Type{ raw: 40 }
+pub const MASK64X4: Type = Type{ raw: 41 }
+/// The value side of `!E` and the pointee of `AnyPtr`; has no spelling.
+pub const VOID: Type = Type{ raw: 42 }
+/// An expression that already has an error; passes other checks silently.
+pub const ERR: Type = Type{ raw: ERR_TAG }
+
+const ERR_TAG: u64 = 43
+const FIRST_NAMED: u64 = ERR_TAG + 1
+const DEPTH_SHIFT: u64 = 24
+const ERROR_SHIFT: u64 = 32
+const OUTER_SHIFT: u64 = 56
+const POINTER_BITS: u8 = 64
+
+/// The most `?` before a type; each count occupies one byte.
+pub const MAX_DEPTH: u8 = 255
+
+pub fn Type.of_named(i: u32) Type {
+    let n: u64 = FIRST_NAMED + u64(i)
+    if n >= (1 << DEPTH_SHIFT) {
+        panic("named type index out of range")
+    }
+    return Type{ raw: n }
+}
+
+/// The index of a struct or an enum, or null for any other type, including optionals.
+pub fn (t: Type).named_index() ?u32 {
+    if (t.raw >> DEPTH_SHIFT) != 0 || t.raw < FIRST_NAMED {
+        return null
+    }
+    return u32(t.raw - FIRST_NAMED)
+}
+
+fn (t: Type).has_union() bool {
+    return ((t.raw >> ERROR_SHIFT) & 0xff_ffff) != 0
+}
+
+/// A value or an error, `T!E`, not an optional of one.
+pub fn (t: Type).is_union() bool {
+    return t.has_union() && !t.is_optional()
+}
+
+/// `T!E`, where `err` names the struct or enum `E`.
+pub fn (value: Type).error_union(err: Type) Type {
+    if value == ERR || err == ERR {
+        return ERR
+    }
+    let index: ?u32 = err.named_index()
+    if value.has_union() || index == null {
+        panic("invalid error union types")
+    }
+    return Type{ raw: value.raw | ((u64(index) + 1) << ERROR_SHIFT) }
+}
+
+/// The `T` of `T!E`.
+pub fn (t: Type).union_value() Type {
+    if !t.is_union() {
+        panic("not an error union")
+    }
+    return Type{ raw: t.raw & ((1 << ERROR_SHIFT) - 1) }
+}
+
+/// The `E` of `T!E`.
+pub fn (t: Type).union_error() Type {
+    if !t.is_union() {
+        panic("not an error union")
+    }
+    return Type.of_named(u32((t.raw >> ERROR_SHIFT) - 1))
+}
+
+/// The number of `?` before the type. For an optional of `T!E`, counts only those outside it.
+pub fn (t: Type).depth() u8 {
+    if t.has_union() {
+        return u8(t.raw >> OUTER_SHIFT)
+    }
+    return u8((t.raw >> DEPTH_SHIFT) & 0xff)
+}
+
+pub fn (t: Type).is_optional() bool {
+    return t.depth() > 0
+}
+
+fn (t: Type).shift() u64 {
+    if t.has_union() {
+        return OUTER_SHIFT
+    }
+    return DEPTH_SHIFT
+}
+
+/// `?t`. The error sentinel stays the error sentinel.
+pub fn (t: Type).optional() Type {
+    if t == ERR {
+        return ERR
+    }
+    if t.depth() == MAX_DEPTH {
+        panic("optional depth out of range")
+    }
+    return Type{ raw: t.raw + (1 << t.shift()) }
+}
+
+/// The item an optional holds: `?u8` for `??u8`.
+pub fn (t: Type).item() Type {
+    if !t.is_optional() {
+        panic("not an optional type")
+    }
+    return Type{ raw: t.raw - (1 << t.shift()) }
+}
+
+/// The type with all outer `?` removed.
+pub fn (t: Type).base() Type {
+    return Type{ raw: t.raw & ((1 << t.shift()) - 1) }
+}
+
+pub const INTEGERS: [10]Type = [
+    TYPE_U8,
+    TYPE_U16,
+    TYPE_U32,
+    TYPE_U64,
+    USIZE,
+    TYPE_I8,
+    TYPE_I16,
+    TYPE_I32,
+    TYPE_I64,
+    ISIZE,
+]
+pub const FLOATS: [2]Type = [TYPE_F32, TYPE_F64]
+pub const VECTORS: [20]Type = [
+    F32_X4,
+    F32_X8,
+    F64_X2,
+    F64_X4,
+    I8_X16,
+    I8_X32,
+    U8_X16,
+    U8_X32,
+    I16_X8,
+    I16_X16,
+    U16_X8,
+    U16_X16,
+    I32_X4,
+    I32_X8,
+    U32_X4,
+    U32_X8,
+    I64_X2,
+    I64_X4,
+    U64_X2,
+    U64_X4,
+]
+pub const MASKS: [8]Type = [
+    MASK8X16,
+    MASK8X32,
+    MASK16X8,
+    MASK16X16,
+    MASK32X4,
+    MASK32X8,
+    MASK64X2,
+    MASK64X4,
+]
+
+/// A type a name alone gives: a number, `bool`, a vector or a mask.
+pub fn Type.from_name(name: String) ?Type {
+    match name {
+        "u8" => return TYPE_U8
+        "u16" => return TYPE_U16
+        "u32" => return TYPE_U32
+        "u64" => return TYPE_U64
+        "usize" => return USIZE
+        "i8" => return TYPE_I8
+        "i16" => return TYPE_I16
+        "i32" => return TYPE_I32
+        "i64" => return TYPE_I64
+        "isize" => return ISIZE
+        "f32" => return TYPE_F32
+        "f64" => return TYPE_F64
+        "bool" => return BOOL
+        "f32x4" => return F32_X4
+        "f32x8" => return F32_X8
+        "f64x2" => return F64_X2
+        "f64x4" => return F64_X4
+        "i8x16" => return I8_X16
+        "i8x32" => return I8_X32
+        "u8x16" => return U8_X16
+        "u8x32" => return U8_X32
+        "i16x8" => return I16_X8
+        "i16x16" => return I16_X16
+        "u16x8" => return U16_X8
+        "u16x16" => return U16_X16
+        "i32x4" => return I32_X4
+        "i32x8" => return I32_X8
+        "u32x4" => return U32_X4
+        "u32x8" => return U32_X8
+        "i64x2" => return I64_X2
+        "i64x4" => return I64_X4
+        "u64x2" => return U64_X2
+        "u64x4" => return U64_X4
+        "mask8x16" => return MASK8X16
+        "mask8x32" => return MASK8X32
+        "mask16x8" => return MASK16X8
+        "mask16x16" => return MASK16X16
+        "mask32x4" => return MASK32X4
+        "mask32x8" => return MASK32X8
+        "mask64x2" => return MASK64X2
+        "mask64x4" => return MASK64X4
+        _ => return null
+    }
+}
+
+pub fn (t: Type).is_int() bool {
+    return t.raw <= ISIZE.raw
+}
+
+pub fn (t: Type).is_float() bool {
+    return t == TYPE_F32 || t == TYPE_F64
+}
+
+pub fn (t: Type).is_number() bool {
+    return t.is_int() || t.is_float()
+}
+
+pub fn (t: Type).is_vector() bool {
+    return t.raw >= F32_X4.raw && t.raw <= U64_X4.raw
+}
+
+pub fn (t: Type).is_mask() bool {
+    return t.raw >= MASK8X16.raw && t.raw <= MASK64X4.raw
+}
+
+pub fn (t: Type).is_lanes() bool {
+    return t.is_vector() || t.is_mask()
+}
+
+const LANE_TYPES: [14]Type = [
+    TYPE_F32,
+    TYPE_F64,
+    TYPE_I8,
+    TYPE_U8,
+    TYPE_I16,
+    TYPE_U16,
+    TYPE_I32,
+    TYPE_U32,
+    TYPE_I64,
+    TYPE_U64,
+    TYPE_U8,
+    TYPE_U16,
+    TYPE_U32,
+    TYPE_U64,
+]
+const LANE_COUNTS: [28]u8 = [
+    4,
+    8,
+    2,
+    4,
+    16,
+    32,
+    16,
+    32,
+    8,
+    16,
+    8,
+    16,
+    4,
+    8,
+    4,
+    8,
+    2,
+    4,
+    2,
+    4,
+    16,
+    32,
+    8,
+    16,
+    4,
+    8,
+    2,
+    4,
+]
+
+/// The element type of a vector, or the unsigned integer of a mask's lane width.
+pub fn (t: Type).lane() Type {
+    return LANE_TYPES[usize((t.raw - F32_X4.raw) / 2)]
+}
+
+/// The number of lanes of a vector or mask.
+pub fn (t: Type).lane_count() u8 {
+    return LANE_COUNTS[usize(t.raw - F32_X4.raw)]
+}
+
+/// The mask of a vector comparison, with the same width and lane count.
+pub fn (t: Type).mask_of() Type {
+    let lane: Type = t.lane()
+    let width: u8
+    if lane == TYPE_U8 || lane == TYPE_I8 {
+        width = 8
+    } else if lane == TYPE_U16 || lane == TYPE_I16 {
+        width = 16
+    } else if lane == TYPE_U32 || lane == TYPE_I32 || lane == TYPE_F32 {
+        width = 32
+    } else {
+        width = 64
+    }
+    let mask: ?Type = Type.from_name("mask${width}x${t.lane_count()}")
+    if mask == null {
+        panic("no mask for these lanes")
+    }
+    return mask
+}
+
+/// Whether `t` is a signed integer; false for floats.
+pub fn (t: Type).is_signed() bool {
+    return t.raw >= TYPE_I8.raw && t.raw <= ISIZE.raw
+}
+
+/// The fixed-width integer of this width and sign, if Kova has one.
+pub fn Type.int_of(width: u16, signed: bool) ?Type {
+    match width {
+        8 => {
+            if signed {
+                return TYPE_I8
+            }
+            return TYPE_U8
+        }
+        16 => {
+            if signed {
+                return TYPE_I16
+            }
+            return TYPE_U16
+        }
+        32 => {
+            if signed {
+                return TYPE_I32
+            }
+            return TYPE_U32
+        }
+        64 => {
+            if signed {
+                return TYPE_I64
+            }
+            return TYPE_U64
+        }
+        _ => return null
+    }
+}
+
+/// The width of an integer in bits, including pointer-width `usize` and `isize`.
+pub fn (t: Type).bits() u8 {
+    if t == TYPE_U8 || t == TYPE_I8 {
+        return 8
+    }
+    if t == TYPE_U16 || t == TYPE_I16 {
+        return 16
+    }
+    if t == TYPE_U32 || t == TYPE_I32 {
+        return 32
+    }
+    if t == TYPE_U64 || t == TYPE_I64 {
+        return 64
+    }
+    if t == USIZE || t == ISIZE {
+        return POINTER_BITS
+    }
+    panic("not an integer type")
+}
+
+/// Pairs a float and the unsigned integer of its width; null for other types.
+pub fn (t: Type).bits_pair() ?Type {
+    if t == TYPE_U64 {
+        return TYPE_F64
+    }
+    if t == TYPE_F64 {
+        return TYPE_U64
+    }
+    if t == TYPE_U32 {
+        return TYPE_F32
+    }
+    if t == TYPE_F32 {
+        return TYPE_U32
+    }
+    return null
+}
+
+/// An integer bound, wide enough for both `i64.MIN` and `u64.MAX`.
+pub struct IntBound implements std::Equality, std::Order {
+    pub negative: bool,
+    pub magnitude: u64,
+}
+
+pub fn (a: IntBound) < (b: IntBound) bool {
+    if a.negative != b.negative {
+        return a.negative
+    }
+    if a.negative {
+        return a.magnitude > b.magnitude
+    }
+    return a.magnitude < b.magnitude
+}
+
+pub fn (t: Type).min() IntBound {
+    if !t.is_signed() {
+        return IntBound{ negative: false, magnitude: 0 }
+    }
+    return IntBound{ negative: true, magnitude: 1 << (u64(t.bits()) - 1) }
+}
+
+pub fn (t: Type).max() IntBound {
+    let width = u64(t.bits()) - u64(t.is_signed())
+    return IntBound{ negative: false, magnitude: u64.MAX >> (64 - width) }
+}
+
+/// Whether every value of `from` is also a value of `to`.
+pub fn (to: Type).holds_all(from: Type) bool {
+    return to.min() <= from.min() && from.max() <= to.max()
+}

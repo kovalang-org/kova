@@ -45,6 +45,7 @@ import time
 
 import build_cost
 from common import ROOT, spread, table, values
+import frontend_row
 from kova_output import build_output_flags, executable_path
 import results_summary
 from results_summary import loaded, round_range, target_host, target_samples
@@ -63,13 +64,13 @@ GATE_WAIT = 600  # s to wait for it: the build of kova before timing raises the 
 QUIET_HOOK = '.config/kova/bench-quiet'  # under the home directory
 HOOK_WAIT = 300  # s
 SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15']
-# Rows with a hand-written C, Go or Rust port; set and text_walks have none, so no ratio. The smoke tier leaves out
+# Rows with a hand-written C, Go, Rust or Zig port; set and text_walks have none, so no ratio. The smoke tier leaves out
 # Lox's full inputs and the larger LOC trees, as x86-64's default run does.
 FULL_ROWS = [k for k in inputs.select(None, True) if k != 'set-main' and not k.startswith('text_walks/')]
 ROWS = [k for k in inputs.select(None, False) if k in FULL_ROWS]
 BUILDS = [name for _, name, _ in inputs.packages()] + list(build_cost.ONLY)
-RUNTIME_LANES = ('dev', 'release', 'c', 'go', 'rust')
-REFERENCES = {'c': 'C', 'go': 'Go', 'rust': 'Rust'}
+RUNTIME_LANES = ('dev', 'release', 'c', 'go', 'rust', 'zig')
+REFERENCES = {'c': 'C', 'go': 'Go', 'rust': 'Rust', 'zig': 'Zig ReleaseFast'}
 # Where a user-level Go or Rust install lives when a non-login shell's PATH lacks it.
 EXTRA_PATH = ('~/.cargo/bin', '~/go/bin', '/opt/homebrew/bin', '/usr/local/go/bin')
 NOT_MEASURED = ('bench mode (CPU isolation, frequency cap, cache and bandwidth partitioning)', 'CPU pinning',
@@ -194,6 +195,8 @@ def build_lanes(kova, name, wanted, work):
                 continue
             elif lane == 'c':
                 lanes[lane] = build_c(name, src / 'c', package / 'c')
+            elif lane == 'zig':
+                lanes[lane] = Path(inputs.zig_frontend(work, package, src / 'zig')['exe'])
             elif not shutil.which('go' if lane == 'go' else 'cargo'):
                 errors[lane] = 'not installed'
             else:
@@ -233,8 +236,11 @@ def measure_row(action, lanes, reps, repeat):
         except ValueError as e:  # NotComparable included
             errors[lane] = str(e)
             return None
-        return dict({k: v for k, v in r.items() if k not in ('status', 'stdout', 'stderr')}, lane=lane, work=work,
-                    load=load(), time=round(time.time(), 1), variable_work=action.get('benchmark') == 'zoo_batch')
+        sample = dict({k: v for k, v in r.items() if k not in ('status', 'stdout', 'stderr')}, lane=lane, work=work,
+                      load=load(), time=round(time.time(), 1), variable_work=action.get('benchmark') == 'zoo_batch')
+        if action['kind'] == 'frontend':
+            sample['phase_ns'] = frontend_row.phase_ns(r['stdout'])
+        return sample
 
     inputs.warm_fixture(action)
     for series in range(2 if repeat else 1):
@@ -705,15 +711,18 @@ def render(receipt):
                      cpu(key, here.get(ref)), fmt(a) + span, fmt(b), verdict))
     lines += [table('Row,Tier,Reference,Kova CPU,Reference CPU,Kova / reference,x86-64,Bar', rows), '',
               'CPU is per run, except Lox zoo batch: per operation, as its work varies with speed.', '']
+    if result := receipt['runtime'].get(frontend_row.ROW):
+        lines += [*frontend_row.phase_table(target_samples(result)), '']
+    refs = REFERENCES if frontend_row.ROW in receipt['runtime'] else {k: v for k, v in REFERENCES.items() if k != 'zig'}
     rows = []
     for key, result in receipt['runtime'].items():
         here, ref = runtime_medians(result), receipt['x86']['runtime'].get(key, {})
         for tier in ('dev', 'release'):
             if tier in here or tier in ref:
                 rows.append((f'`{key}`', tier, mib(here.get(tier, {}).get('max_rss_kib')),
-                             *(fmt(quotient(d.get(tier), d.get(r), 'max_rss_kib')) for r in REFERENCES for d in (here, ref))))
+                             *(fmt(quotient(d.get(tier), d.get(r), 'max_rss_kib')) for r in refs for d in (here, ref))))
     lines += ['## Runtime peak RSS', '',
-              table('Row,Tier,Kova MiB,RSS / C,x86-64,RSS / Go,x86-64,RSS / Rust,x86-64', rows), '']
+              table('Row,Tier,Kova MiB' + ''.join(f',RSS / {lane},x86-64' for lane in refs.values()), rows), '']
     rows = []
     for name, result in receipt['build'].items():
         ref = receipt['x86']['build'].get(name, {})

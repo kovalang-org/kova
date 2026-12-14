@@ -1,0 +1,2801 @@
+//! The syntax tree of one file, as written. Offsets are byte offsets into the file's text.
+
+import std
+import std::ascii
+import frontend::diag
+import frontend::lexer
+
+/// A link into an append-only store in the same file's arena.
+pub struct Ref<T> implements std::Equality {
+    pub index: u32,
+}
+
+pub struct Store<T> {
+    nodes: List<T> = List<T>.new(),
+}
+
+pub fn (s: mut Store<T>)->add(node: own T) Ref<T> {
+    let ref = Ref<T>{ index: u32(s.nodes.len()) }
+    s.nodes->push(own node)
+    return ref
+}
+
+#also_mut
+pub fn (s: Store<T>).get(ref: Ref<T>) T in s {
+    return s.nodes[usize(ref.index)]
+}
+
+/// An expression in the same file's arena. Its index survives growth of the arena.
+pub struct ExprRef implements std::Equality, Walkable {
+    pub index: u32,
+}
+
+/// A contiguous run in the arena's statement store.
+pub struct Stmts implements Walkable {
+    pub start: u32 = 0,
+    pub count: u32 = 0,
+}
+
+/// Owns linked nodes. The parser appends to it; readers borrow it once the file is parsed.
+pub struct Arena {
+    exprs: List<Expr> = List<Expr>.new(),
+    statements: List<Stmt> = List<Stmt>.new(),
+    pub pending: Store<Pending> = Store<Pending>{ .. },
+    pub reported: Store<Reported> = Store<Reported>{ .. },
+    pub if_lets: Store<IfLet> = Store<IfLet>{ .. },
+    pub locals: Store<Local> = Store<Local>{ .. },
+    pub from_c: Store<FromC> = Store<FromC>{ .. },
+    pub type_args: Store<TypeArgs> = Store<TypeArgs>{ .. },
+    pub go: Store<Go> = Store<Go>{ .. },
+    pub go_more: Store<GoMore> = Store<GoMore>{ .. },
+}
+
+pub fn Arena.new() Arena {
+    return Arena{ .. }
+}
+
+pub fn (a: mut Arena)->add_expr(e: own Expr) ExprRef {
+    let ref = ExprRef{ index: u32(a.exprs.len()) }
+    a.exprs->push(own e)
+    return ref
+}
+
+#also_mut
+pub fn (a: Arena).expr(ref: ExprRef) Expr in a {
+    return a.exprs[usize(ref.index)]
+}
+
+/// Moves the statements into the arena together and returns their run.
+pub fn (a: mut Arena)->add_stmts(stmts: own List<Stmt>) Stmts {
+    let span = Stmts{ start: u32(a.statements.len()), count: u32(stmts.len()) }
+    a.statements->append(own stmts)
+    return span
+}
+
+pub fn (a: Arena).stmts(span: Stmts) []Stmt in a {
+    let first = usize(span.start)
+    return a.statements[first..<(first + usize(span.count))]
+}
+
+pub struct File implements Walkable {
+    pub arena: Arena = Arena{ .. },
+    pub imports: List<Import>,
+    /// Identifier byte ranges, including interpolations, for body keys.
+    pub identifiers: List<[2]u32> = List<[2]u32>.new(),
+    /// Declarations in source order.
+    pub decls: List<Decl>,
+    /// Offsets of `debug_print`, which a release build rejects.
+    pub debug_prints: List<u32> = List<u32>.new(),
+    /// Whether a value or type uses a `c::` name, making `import c` needed.
+    pub uses_c: bool = false,
+    /// Whether a vector or mask type is named, reaching `std::vectors`.
+    pub names_lanes: bool = false,
+    /// Names before `::` that may name a module.
+    pub qualified: List<Qualified> = List<Qualified>.new(),
+    /// Offsets of constant-shaped names read as types.
+    pub constant_shaped_types: List<u32> = List<u32>.new(),
+    /// `as` targets whose edit needs a type supporting conversion.
+    pub cast_targets: List<Name> = List<Name>.new(),
+    /// Rejected range arguments whose errors the checker can revisit.
+    pub range_draws: List<RangeDraw> = List<RangeDraw>.new(),
+    /// Errors for anonymous functions with a foreign form or missing type.
+    pub anon_errors: List<Ref<Reported>> = List<Ref<Reported>>.new(),
+    /// Rejected `drain` range arguments whose errors the checker can revisit.
+    pub drain_ranges: List<DrainRange> = List<DrainRange>.new(),
+    /// Rejected `**` expressions whose errors the checker can revisit.
+    pub powers: List<Power> = List<Power>.new(),
+    /// Loop fixes whose counter types are guesses until the checker sees their bounds.
+    pub counters: List<Counter> = List<Counter>.new(),
+    /// Errors for braced variant bindings in `if let`.
+    pub if_lets: List<Ref<IfLet>> = List<Ref<IfLet>>.new(),
+    /// Names of top-level declarations lost to parse errors.
+    pub erred: List<Name> = List<Name>.new(),
+    /// Calls and function values from a span index; otherwise reach walks the tree.
+    pub name_uses: ?List<NameUse> = null,
+}
+
+/// A call or function value in declaration `decl`, without its operands.
+pub struct NameUse {
+    pub decl: u32,
+    pub kind: NameUseKind,
+    pub name: String,
+    pub prefix: String = "",
+}
+
+pub enum NameUseKind implements std::Equality {
+    Member,
+    Bare,
+    Path,
+}
+
+/// The use named by `e` itself, ignoring its children; null for other expressions.
+pub fn NameUse.of(e: Expr, decl: u32) ?NameUse {
+    let k: ExprKind = e.kind
+    match k {
+        ExprKind.MethodCall => {
+            return NameUse{ decl: decl, kind: NameUseKind.Member, name: k.name.text.clone(), .. }
+        }
+        ExprKind.Field => {
+            return NameUse{ decl: decl, kind: NameUseKind.Member, name: k.name.text.clone(), .. }
+        }
+        ExprKind.Call => {
+            return NameUse{ decl: decl, kind: NameUseKind.Bare, name: k.callee.text.clone(), .. }
+        }
+        ExprKind.Name => {
+            return NameUse{ decl: decl, kind: NameUseKind.Bare, name: k.text.clone(), .. }
+        }
+        ExprKind.PathCall => {
+            return NameUse{
+                decl: decl,
+                kind: NameUseKind.Path,
+                name: k.name.text.clone(),
+                prefix: k.module.text.clone(),
+            }
+        }
+        _ => return null
+    }
+}
+
+/// The first module part of a name written with `::`, including inside interpolations.
+pub struct Qualified {
+    pub at: u32,
+    pub module: String,
+    pub repair: Repair = Repair.None,
+}
+
+pub enum Repair implements std::Equality {
+    None,
+    Separator,
+    /// `module` names the exact import path.
+    AddImport,
+}
+
+/// Range used as an argument and read as a bad value, with an error at `at`.
+pub struct RangeDraw implements Walkable {
+    pub at: u32,
+    pub lo: ExprRef,
+    pub hi: ExprRef,
+    pub inclusive: bool,
+    pub fix: ?String = null,
+    /// Whether the checker reported the pattern itself, superseding the parser's error.
+    pub claimed: bool = false,
+}
+
+/// Range used as the only argument of `drain`, read as a bad value.
+pub struct DrainRange implements Walkable {
+    pub at: u32,
+    pub lo: ?ExprRef,
+    pub hi: ?ExprRef,
+    pub inclusive: bool,
+    pub written: ?Written = null,
+}
+
+/// `base ** exponent`, read as a bad value with the error at `at`.
+pub struct Power implements Walkable {
+    pub at: u32,
+    pub base: ExprRef,
+    pub exponent: ExprRef,
+    pub written: ?Written = null,
+}
+
+/// A checker diagnostic that replaces the parser's.
+pub struct Written {
+    pub message: String,
+    pub fix: String,
+    pub edit: List<diag::Piece>,
+}
+
+/// The counter a loop-header fix declares from an untyped literal.
+pub struct Counter implements Walkable {
+    pub at: u32,
+    pub loop: u32,
+    pub bound: ExprRef,
+    pub start: ExprRef,
+    /// The declaration in the parser's fix; `written` replaces it when the checker knows the type.
+    pub init: String,
+    pub written: ?String = null,
+    /// If false, the literal has its own error and no edit can apply cleanly.
+    pub fits: bool = true,
+}
+
+/// The start of the error of `x ** y`.
+pub const POWER_MESSAGE: String = "there is no `**`, and no power operator"
+
+pub enum Decl implements Walkable {
+    Struct {
+        value: Struct,
+    },
+    Enum {
+        value: Enum,
+    },
+    Interface {
+        value: Interface,
+    },
+    Alias {
+        value: Alias,
+    },
+    Const {
+        value: Const,
+    },
+    Func {
+        value: Fn,
+    },
+    Test {
+        value: Test,
+    },
+    Builtin {
+        value: Builtin,
+    },
+}
+
+/// A `std`-only declaration of interfaces a built-in type implements.
+pub struct Builtin {
+    pub start: u32,
+    pub public: bool = false,
+    pub name: Name,
+    pub implements_: List<Path> = List<Path>.new(),
+    pub conditions: List<Condition> = List<Condition>.new(),
+}
+
+/// A top-level `type Name = Existing`.
+pub struct Alias {
+    pub start: u32,
+    pub public: bool = false,
+    pub name: Name,
+    pub target: Name,
+}
+
+pub struct Const implements Walkable {
+    pub start: u32,
+    pub public: bool = false,
+    /// Offset of `export`, if written.
+    pub exported: ?u32 = null,
+    pub name: Name,
+    pub name_reported: bool = false,
+    /// An omitted type outside a rejected top-level `let` or `var`.
+    pub missing_type: bool = false,
+    pub type_name: ?Name,
+    pub value: ExprRef,
+}
+
+pub struct Struct implements Walkable {
+    pub start: u32,
+    pub public: bool = false,
+    pub exported: ?u32 = null,
+    pub name: Name,
+    pub params: List<TypeParam> = List<TypeParam>.new(),
+    pub implements_: List<Path> = List<Path>.new(),
+    pub conditions: List<Condition> = List<Condition>.new(),
+    pub fields: List<Field>,
+    /// Offset of the closing brace.
+    pub end: u32,
+    pub marks: List<Mark> = List<Mark>.new(),
+}
+
+/// A mark on the declaration after it.
+pub struct Mark {
+    pub start: u32,
+    pub name: Name,
+    pub args: List<MarkArg> = List<MarkArg>.new(),
+    pub parens: bool = false,
+    /// Contents of `#key(…)` before an enum with fields.
+    pub wire: ?WireMark = null,
+    pub wire_error: bool = false,
+}
+
+pub fn (m: Mark).c_call() ?CcallMark {
+    if m.name.text != "c" || m.args.len() != 1 {
+        return null
+    }
+    match m.args[0].name.text {
+        "never_blocks" => return CcallMark.NeverBlocks
+        "blocks" => return CcallMark.Blocks
+        "thread_bound" => return CcallMark.ThreadBound
+        _ => return null
+    }
+}
+
+/// The marks on a wrapper that calls C.
+pub enum CcallMark implements std::Equality {
+    NeverBlocks,
+    Blocks,
+    ThreadBound,
+}
+
+pub const CHOICES: String = "`never_blocks`, `blocks` or `thread_bound`"
+pub const CHOOSE: String = "`#c(never_blocks)` if the C work is quick, bounded and never waits; `#c(blocks)` if it may wait or take long and can run on another thread; `#c(thread_bound)` if it may wait or take long and must stay on this thread, or if unsure"
+
+/// A declaration's sole recognized `#c` mark, or null if none or more than one.
+pub fn CcallMark.of(marks: []Mark) ?CcallMark {
+    var first: ?CcallMark = null
+    for m in marks {
+        let word: ?CcallMark = m.c_call()
+        if word != null {
+            if first != null {
+                return null
+            }
+            first = word
+        }
+    }
+    return first
+}
+
+/// A name in a mark, alone or followed by text, as in `what: "…"`.
+pub struct MarkArg {
+    pub name: Name,
+    pub text: ?String = null,
+}
+
+pub struct Enum implements Walkable {
+    pub start: u32,
+    pub public: bool = false,
+    pub name: Name,
+    pub params: List<TypeParam> = List<TypeParam>.new(),
+    pub implements_: List<Path> = List<Path>.new(),
+    pub conditions: List<Condition> = List<Condition>.new(),
+    pub variants: List<Variant>,
+    pub end: u32,
+    /// The enum tag's `#key`; `marked` distinguishes a missing mark from a rejected one.
+    pub key: ?WireMark = null,
+    pub marked: bool = false,
+}
+
+/// A serde `#key` or `#value` mark.
+pub struct WireMark {
+    pub start: u32,
+    /// Offset just past `)`.
+    pub end: u32,
+    /// Decoded text and the literal as written, quotes included.
+    pub text: String,
+    pub literal: String = "",
+    pub omit_null: bool = false,
+    pub omit_at: u32 = 0,
+}
+
+pub struct Interface implements Walkable {
+    pub start: u32,
+    pub public: bool = false,
+    pub name: Name,
+    pub extends_: List<Path> = List<Path>.new(),
+    /// Signatures with empty bodies; each `end` is the end of its line.
+    pub fns: List<Fn>,
+    pub end: u32,
+}
+
+pub struct TypeParam {
+    pub name: Name,
+    pub constraints: List<Path> = List<Path>.new(),
+}
+
+/// One parameter's part of a conditional implementation, `T: A & B`.
+pub struct Condition {
+    /// Index of the interface in `implements_`.
+    pub on: u32,
+    pub param: TypeParam,
+    /// Start of `if` or `&&`, and end of the last constraint.
+    pub start: u32,
+    pub end: u32,
+    /// End of what precedes this part, for a fix removing it.
+    pub after: u32,
+}
+
+pub struct Variant implements Walkable {
+    pub name: Name,
+    pub fields: List<Field> = List<Field>.new(),
+    pub value: ?WireMark = null,
+    pub marked: bool = false,
+    /// Written with tuple syntax, recovered as named fields in order.
+    pub tuple: bool = false,
+}
+
+/// A name and optional module, with segments joined by `::`.
+pub struct Path {
+    pub start: u32,
+    pub text: String,
+    pub segments: u32,
+}
+
+pub struct Field implements Walkable {
+    pub name: Name,
+    pub public: bool = false,
+    pub type_name: Name,
+    pub default: ?ExprRef = null,
+    /// Written `indirect`, or a pointer, reference or box reported in its place.
+    pub indirect_: bool = false,
+    pub optional_indirect: ?u32 = null,
+    pub key: ?WireMark = null,
+    pub marked: bool = false,
+    /// Offset after the field's type or default, where a mark goes.
+    pub mark_at: u32 = 0,
+}
+
+/// Whether another module can reach a function through its type, if it has one.
+pub fn function_is_public(written_pub: bool, attachment_visible: bool) bool {
+    return written_pub && attachment_visible
+}
+
+/// The declared type name before the generic arguments of an attachment.
+pub fn attachment_base(owner: String) String in owner {
+    let end: ?usize = owner.index_of("<")
+    if end != null {
+        return owner[..<end]
+    }
+    return owner
+}
+
+/// `List<T>` for `List<T: std::Order>`, with the constraints stripped from the type arguments.
+pub fn without_type_constraints(text: String) String {
+    if !text.contains(": ") {
+        return text.clone()
+    }
+    var out = ""
+    var k: usize = 0
+    for k < text.len() {
+        if text[k..].starts_with(": ") {
+            for k < text.len() && text[k] != ',' && text[k] != '>' {
+                k += 1
+            }
+            continue
+        }
+        out->push(text[k])
+        k += 1
+    }
+    return out
+}
+
+/// A symbol a function can declare; unary and binary `-` have separate keys.
+pub enum Operator implements std::Equality {
+    Neg,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Lt,
+}
+
+pub fn (op: Operator).is_comparison() bool {
+    return op == Operator.Eq || op == Operator.Lt
+}
+
+pub struct Comparison {
+    pub base: Operator,
+    pub reversed: bool = false,
+    pub negate: bool = false,
+}
+
+/// A declared comparison's interpretation after both operands are evaluated.
+pub fn Operator.comparison(op: BinOp) ?Comparison {
+    match op {
+        BinOp.Eq => return Comparison{ base: Operator.Eq, .. }
+        BinOp.Ne => return Comparison{ base: Operator.Eq, negate: true, .. }
+        BinOp.Lt => return Comparison{ base: Operator.Lt, .. }
+        BinOp.Le => return Comparison{ base: Operator.Lt, reversed: true, negate: true }
+        BinOp.Gt => return Comparison{ base: Operator.Lt, reversed: true, .. }
+        BinOp.Ge => return Comparison{ base: Operator.Lt, negate: true, .. }
+        _ => return null
+    }
+}
+
+pub fn Operator.from_binary(op: BinOp) ?Operator {
+    match op {
+        BinOp.Add => return Operator.Add
+        BinOp.Sub => return Operator.Sub
+        BinOp.Mul => return Operator.Mul
+        BinOp.Div => return Operator.Div
+        BinOp.Eq => return Operator.Eq
+        BinOp.Lt => return Operator.Lt
+        _ => return null
+    }
+}
+
+pub fn (op: Operator).binary() ?BinOp {
+    match op {
+        Operator.Neg => return null
+        Operator.Add => return BinOp.Add
+        Operator.Sub => return BinOp.Sub
+        Operator.Mul => return BinOp.Mul
+        Operator.Div => return BinOp.Div
+        Operator.Eq => return BinOp.Eq
+        Operator.Lt => return BinOp.Lt
+    }
+}
+
+pub fn (op: Operator).token() lexer::Tag {
+    let b: ?BinOp = op.binary()
+    if b != null {
+        return b.syntax().first
+    }
+    return lexer::Tag.Minus
+}
+
+pub fn (op: Operator).symbol() String {
+    let b: ?BinOp = op.binary()
+    if b != null {
+        return b.symbol()
+    }
+    return "-"
+}
+
+pub struct Fn implements Walkable {
+    pub start: u32,
+    pub public: bool = false,
+    pub exported: ?u32 = null,
+    /// Attachment type, with generic parameters as written.
+    pub owner: ?Name = null,
+    pub on_value: bool = false,
+    pub iterator_: bool = false,
+    /// Offset and kind of the separator in a method header.
+    pub sep_start: u32 = 0,
+    pub arrow: bool = false,
+    pub operator: ?Operator = null,
+    pub name: Name,
+    pub type_params: List<TypeParam> = List<TypeParam>.new(),
+    pub params: List<Param>,
+    pub ret: ?Name,
+    /// Parameter named after `in` in a view-returning signature.
+    pub view: ?Name = null,
+    pub place: ?Place = null,
+    pub body: Stmts,
+    pub body_incomplete: bool = false,
+    /// Body left unread; shared by the original declaration and any twin.
+    pub pending: ?Ref<Pending> = null,
+    pub open: u32 = 0,
+    /// Closing `}`, or the end of a bodyless header.
+    pub end: u32,
+    pub bodyless: bool = false,
+    /// Only in the checker's copy, immediately after the marked declaration.
+    pub synthetic_twin: bool = false,
+    pub marks: List<Mark> = List<Mark>.new(),
+    /// A local function, reported and read as a top-level declaration.
+    pub local: ?Hoisted = null,
+}
+
+/// An interface function required on the type itself, as in `fn Self.new()`.
+pub fn (f: Fn).on_self() bool {
+    let owner: ?Name = f.owner
+    return !f.on_value && owner != null && owner.text == "Self"
+}
+
+pub fn (f: Fn).also_mut() ?Mark in f {
+    for m in f.marks {
+        if m.name.text == "also_mut" {
+            return m
+        }
+    }
+    return null
+}
+
+/// A bodyless `#compiler` function supplied by the compiler itself.
+pub fn (f: Fn).is_compiler() bool {
+    for m in f.marks {
+        if m.name.text == "compiler" {
+            return true
+        }
+    }
+    return false
+}
+
+/// The writable signature, from the header as written.
+pub fn (f: Fn).writable_header() ?FnHeader {
+    if !f.on_value || f.arrow || f.params[0].mode != null || f.place != null || f.bodyless {
+        return null
+    }
+    let r: ?Name = f.ret
+    let v: ?Name = f.view
+    if r == null || v == null || v.text != f.params[0].name.text {
+        return null
+    }
+    var h = FnHeader.of(f)
+    var value: Param = f.params[0].clone()
+    value.mode = Mode{ kind: ModeKind.Mut, start: value.name.start }
+    h.value = own value
+    h.place = Place{ start: r.start, maybe: r.text.starts_with("?") }
+    return h
+}
+
+/// Where an unread body starts, what its file imports, and the body once read.
+pub struct Pending implements Walkable {
+    pub open: u32,
+    pub kind: PendingKind,
+    pub imports: List<Import>,
+    pub read: ?Block = null,
+}
+
+pub enum PendingKind implements std::Equality {
+    Function,
+    Place,
+    Iterator,
+    TestBlock,
+}
+
+pub struct Hoisted {
+    /// Start of the enclosing top-level function, or null in a test.
+    pub around: ?u32,
+    /// Number of leading type parameters inherited from enclosing functions.
+    pub inherited: u32,
+}
+
+/// Where `mut` stands on a place's type: `mut V`, or `?mut V` when `maybe`.
+pub struct Place {
+    pub start: u32,
+    pub maybe: bool = false,
+}
+
+pub struct Param implements std::Format {
+    pub name: Name,
+    pub mode: ?Mode,
+    pub type_name: Name,
+}
+
+/// As written in a fix, e.g. `xs: mut List`.
+pub fn (p: Param).format(out: mut String) {
+    let prefix: String
+    let m: ?Mode = p.mode
+    if m != null {
+        if m.kind == ModeKind.Mut {
+            prefix = "mut "
+        } else {
+            prefix = "own "
+        }
+    } else {
+        prefix = ""
+    }
+    out->append("${p.name.text}: ${prefix}${p.type_name.text}")
+}
+
+pub fn (p: Param).is_mut() bool {
+    let m: ?Mode = p.mode
+    return m != null && m.kind == ModeKind.Mut
+}
+
+/// A function header as a fix writes it.
+pub struct FnHeader implements std::Format {
+    pub owner: ?String = null,
+    pub value: ?Param = null,
+    pub operator: ?Operator = null,
+    pub name: String,
+    pub type_params: List<TypeParam> = List<TypeParam>.new(),
+    pub params: List<Param>,
+    pub ret: ?String,
+    pub view: ?String = null,
+    pub place: ?Place = null,
+    /// Writes `…` in place of nonempty parameters.
+    pub elide: bool = false,
+    pub iterator_: bool = false,
+}
+
+/// Copies `f`'s declared signature for use in a fix.
+pub fn FnHeader.of(f: Fn) FnHeader {
+    var owner: ?String = null
+    var value: ?Param = null
+    var params_start: usize = 0
+    if f.on_value {
+        value = f.params[0].clone()
+        params_start = 1
+    } else {
+        let o: ?Name = f.owner
+        if o != null {
+            owner = o.text.clone()
+        }
+    }
+    let ret: ?String
+    let r: ?Name = f.ret
+    if r != null {
+        ret = r.text.clone()
+    } else {
+        ret = null
+    }
+    let view: ?String
+    let v: ?Name = f.view
+    if v != null {
+        view = v.text.clone()
+    } else {
+        view = null
+    }
+    return FnHeader{
+        owner: own owner,
+        value: own value,
+        operator: f.operator,
+        name: f.name.text.clone(),
+        type_params: f.type_params.clone(),
+        params: f.params[params_start..].clone(),
+        ret: own ret,
+        view: own view,
+        place: f.place,
+        iterator_: f.iterator_,
+        ..
+    }
+}
+
+pub fn (h: FnHeader).format(out: mut String) {
+    if h.iterator_ {
+        out->append("iterator ")
+    } else {
+        out->append("fn ")
+    }
+    let op: ?Operator = h.operator
+    if op != null {
+        if op.binary() != null {
+            out->append("(${h.params[0]}) ${op.symbol()} (${h.params[1]})")
+        } else {
+            out->append("-(${h.params[0]})")
+        }
+    } else {
+        h.format_named(mut out)
+    }
+    let r: ?String = h.ret
+    if r != null {
+        let place: ?Place = h.place
+        if place != null {
+            if place.maybe {
+                out->append(" ?mut ")
+                if r.len() > 0 && r[0] == '?' {
+                    out->append(r[1..])
+                } else {
+                    out->append(r)
+                }
+            } else {
+                out->append(" mut ${r}")
+            }
+        } else {
+            out->append(" ${r}")
+        }
+        let v: ?String = h.view
+        if v != null {
+            out->append(" in ${v}")
+        }
+    }
+}
+
+fn (h: FnHeader).format_named(out: mut String) {
+    let v: ?Param = h.value
+    let o: ?String = h.owner
+    if v != null {
+        if v.is_mut() {
+            out->append("(${v})->")
+        } else {
+            out->append("(${v}).")
+        }
+    } else if o != null {
+        out->append("${o}.")
+    }
+    out->append(h.name)
+    for k, t in h.type_params {
+        if k == 0 {
+            out->append("<")
+        } else {
+            out->append(", ")
+        }
+        out->append(t.name.text)
+        for i, c in t.constraints {
+            if i == 0 {
+                out->append(": ")
+            } else {
+                out->append(" & ")
+            }
+            out->append(c.text)
+        }
+    }
+    if h.type_params.len() > 0 {
+        out->append(">")
+    }
+    out->append("(")
+    if h.elide {
+        if h.params.len() > 0 {
+            out->append("…")
+        }
+    } else {
+        for k, p in h.params {
+            if k > 0 {
+                out->append(", ")
+            }
+            p.format(mut out)
+        }
+    }
+    out->append(")")
+}
+
+/// `own` or `mut` before a parameter's type.
+pub struct Mode {
+    pub kind: ModeKind,
+    pub start: u32,
+}
+
+pub enum ModeKind implements std::Equality {
+    Own,
+    Mut,
+}
+
+pub struct Import {
+    /// Offset of the first path segment.
+    pub start: u32,
+    pub path: String,
+    pub last: String,
+    pub alias: ?Name = null,
+}
+
+/// The name a call writes before `::`: the alias, else the last segment.
+pub fn (i: Import).binds() String in i {
+    let a: ?Name = i.alias
+    if a != null {
+        return a.text
+    }
+    return i.last
+}
+
+pub struct Test implements Walkable {
+    pub marks: List<Mark> = List<Mark>.new(),
+    pub start: u32,
+    pub name: String,
+    pub name_start: u32,
+    pub params: List<Param> = List<Param>.new(),
+    pub panics: ?Panics = null,
+    pub body: Stmts,
+    pub body_incomplete: bool = false,
+    pub pending: ?Ref<Pending> = null,
+    pub open: u32 = 0,
+    pub end: u32,
+}
+
+/// The expected panic prefix and its quoted form for failure reports.
+pub struct Panics {
+    pub text: String,
+    pub written: String,
+}
+
+/// Whether a name is capitalized, with neither adjacent capitals nor underscores.
+pub fn is_type_name(name: String) bool {
+    if name.len() == 0 || !is_upper(name[0]) {
+        return false
+    }
+    for i, c in name[1..].bytes() {
+        if c == '_' || (is_upper(c) && is_upper(name[i])) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The type-name form: `HTTPClient` and `http_client` become `HttpClient`.
+pub fn to_type_name(name: String) String {
+    let snake: String = to_snake_case(name)
+    var out = ""
+    var word_start = true
+    for c in snake.bytes() {
+        if c == '_' {
+            word_start = true
+            continue
+        }
+        let after_capital: bool = out.len() > 0 && is_upper(out[out.len() - 1])
+        if word_start && !after_capital {
+            if is_lower(c) {
+                out->push(c - ('a' - 'A'))
+            } else {
+                out->push(c)
+            }
+        } else {
+            out->push(c)
+        }
+        word_start = false
+    }
+    return out
+}
+
+/// Whether a name follows the constant rule: capitals with adjacent capitals or `_`.
+pub fn is_constant_name(name: String) bool {
+    if name.len() < 2 || !is_upper(name[0]) {
+        return false
+    }
+    var marked = false
+    for i, c in name[1..].bytes() {
+        if is_lower(c) {
+            return false
+        }
+        if c == '_' || (is_upper(c) && is_upper(name[i])) {
+            marked = true
+        }
+    }
+    return marked
+}
+
+/// Whether `<` after a name starts type arguments rather than a comparison.
+pub fn is_type_shaped(name: String) bool {
+    return name.len() > 0 && is_upper(name[0]) && !is_constant_name(name)
+}
+
+/// The `SCREAMING_SNAKE_CASE` form, which can still be type-shaped (`T`).
+pub fn to_constant_name(name: String) String {
+    var start: usize = 0
+    for start < name.len() && name[start] == '_' {
+        start += 1
+    }
+    return ascii::upper(to_snake_case(name[start..]))
+}
+
+/// Whether a lexed name follows the lowercase `snake_case` rule.
+pub fn is_snake_case(name: String) bool {
+    for c in name.bytes() {
+        if is_upper(c) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The lowercase `snake_case` form: `HTTPServer` is `http_server`, `parseURLs` is `parse_urls`.
+pub fn to_snake_case(name: String) String {
+    var out = ""
+    for i, c in name.bytes() {
+        if is_upper(c) {
+            let prev: u8
+            if i > 0 {
+                prev = name[i - 1]
+            } else {
+                prev = '_'
+            }
+            let next: u8 = name.get(i + 1) ?? '_'
+            let after: u8 = name.get(i + 2) ?? '_'
+            let plural: bool = next == 's' && !is_lower(after) && !(c == 'A' && is_upper(after))
+            let word_start: bool = (
+                is_lower(prev)
+                || ascii::is_digit(prev)
+                || (is_upper(prev) && is_lower(next) && !plural)
+            )
+            if word_start {
+                out->append("_")
+            }
+            out->push(c + ('a' - 'A'))
+        } else {
+            out->push(c)
+        }
+    }
+    return out
+}
+
+fn is_upper(c: u8) bool {
+    return c >= 'A' && c <= 'Z'
+}
+
+fn is_lower(c: u8) bool {
+    return c >= 'a' && c <= 'z'
+}
+
+/// Whether `word` is a name of its own in `text`.
+pub fn has_word(text: String, word: String) bool {
+    let delimiters = " \t\n()[]{}<>,.:;!?=+-*/%&|^~\"'@"
+    var start: usize = 0
+    for i, c in text.bytes() {
+        for delim in delimiters.bytes() {
+            if c == delim {
+                if i > start && text[start..<i] == word {
+                    return true
+                }
+                start = i + 1
+                break
+            }
+        }
+    }
+    return start < text.len() && text[start..] == word
+}
+
+/// The word a local or function fix uses for a type, e.g. `instant` for `?std::Instant!IoError`.
+pub fn type_word(text: String) ?String {
+    var start: usize = 0
+    for start < text.len() && text[start] == '?' {
+        start += 1
+    }
+    var end: usize = text.len()
+    let bang: ?usize = text[start..].index_of("!")
+    if bang != null {
+        end = start + bang
+    }
+    let sep: ?usize = text[start..<end].last_index_of("::")
+    if sep != null {
+        start += sep + 2
+    }
+    let t: String = text[start..<end]
+    if t.len() == 0 || !is_upper(t[0]) {
+        return null
+    }
+    for ch in t.bytes() {
+        if !ascii::is_letter(ch) && !ascii::is_digit(ch) {
+            return null
+        }
+    }
+    return to_snake_case(t)
+}
+
+/// The fix for a pack of arguments at a call.
+pub const PACK_FIX: String = "pass the callback alone, an anonymous function that reads what it needs, as `fn(x: u32) { f(x, n) }`; or write a `for` loop in place; a call that runs on another task is a `spawn` line, `spawn f(args)`, in a `taskgroup (io) { … }` block"
+
+/// The second half of an `async`, `await` or `.then` fix, showing how to run calls at once.
+pub fn at_once_fix(e: ?ExprRef, text: String, arena: Arena) String {
+    if e != null {
+        let k: ExprKind = arena.expr(e).kind
+        match k {
+            ExprKind.Call, ExprKind.MethodCall => return at_once_example(text)
+            _ => {}
+        }
+    }
+    return at_once_example("f(x)")
+}
+
+fn at_once_example(call: String) String {
+    return "to run calls at once, spawn each in a block whose `}` waits for them, as `taskgroup (io) { a = spawn ${call} }`, with `a` declared above it"
+}
+
+/// An error's message and fix.
+pub struct Words {
+    pub message: String,
+    pub fix: String,
+}
+
+pub fn no_await_message(word: String, x: String) String {
+    return "there is no `${word}`: code is written in plain blocking style, and a call returns when its result is ready, so `${x}` is the result"
+}
+
+/// The error of `x.spawn` with nothing to run, where `sep` is `.` or `->`.
+pub fn no_spawn(sep: String, x: String) Words {
+    return Words{
+        message: "there is no `${sep}spawn`: a program is started beside this one by `process::Child.open`, and a task by `spawn` before its call, written whole, inside a `taskgroup` block",
+        fix: "for a program, `process::Child.open(${x}, stdin, stdout, stderr, io)`, or `${x}.run(process::Stdin.Empty, io)` to wait for its end; for a task, `spawn f(x)` inside `taskgroup (io) { … }`",
+    }
+}
+
+/// The error of `m.lock` or `m.lock()`; `into` names a binding receiving the guard, if any.
+pub fn no_lock(sep: String, m: String, into: ?String) Words {
+    let fix: String
+    if into != null {
+        fix = "write `lock ${m} {` to read, or `lock mut ${m} {` to change, around the lines that use `${into}`, which use `${m}` in its place: inside the block `${m}` is the data, and it unlocks as the block ends"
+    } else {
+        fix = "write `lock ${m} { … }` to read, or `lock mut ${m} { … }` to change: inside the block `${m}` is the data, and it unlocks as the block ends"
+    }
+    return Words{
+        message: "there is no `${sep}lock()`: the data of a mutex is reached by the `lock` statement, and there is no guard to unlock",
+        fix: own fix,
+    }
+}
+
+/// The fix for a pack of arguments in a declaration.
+pub const PACK_TAKE_FIX: String = "take the callback alone, as `f: fn(u32)`, and the caller passes an anonymous function that reads what it needs, as `fn(x: u32) { g(x, n) }`; or write a `for` loop in place; a call that runs on another task is a `spawn` line, `spawn f(args)`, in a `taskgroup (io) { … }` block"
+
+/// `io` or `cpu` when the name is that word alone or followed by `_`.
+pub fn capability_word(name: String) ?String {
+    for cap in ["io", "cpu"] {
+        if name.starts_with(cap) && (name.len() == cap.len() || name[cap.len()] == '_') {
+            return cap.clone()
+        }
+    }
+    return null
+}
+
+pub enum Stmt implements Walkable {
+    Local {
+        value: Local,
+    },
+    Assign {
+        value: Assign,
+    },
+    Ret {
+        value: Return,
+    },
+    Yield {
+        value: Yield,
+    },
+    Expr {
+        value: ExprRef,
+    },
+    For {
+        value: For,
+    },
+    Break {
+        start: u32,
+    },
+    Continue {
+        start: u32,
+    },
+    Panic {
+        value: Panic,
+    },
+    DebugPrint {
+        value: DebugPrint,
+    },
+    Unsafe {
+        value: Unsafe,
+    },
+    Taskgroup {
+        value: TaskGroup,
+    },
+    Lock {
+        value: Lock,
+    },
+    Hold {
+        value: Hold,
+    },
+}
+
+/// Whether the statement may be the only statement on a match arm's line.
+pub fn (s: Stmt).inline_in_arm(arena: Arena) bool {
+    match s {
+        Stmt.Assign, Stmt.Ret, Stmt.Break, Stmt.Continue, Stmt.Panic, Stmt.DebugPrint => return true
+        Stmt.Expr => {
+            let inner: ExprRef = s.value.strip_parens(arena)
+            let k: ExprKind = arena.expr(inner).kind
+            match k {
+                ExprKind.If, ExprKind.Match => return false
+                _ => return true
+            }
+        }
+        _ => return false
+    }
+}
+
+/// `hold value { … }` keeps an unnamed value for its drop on exit.
+pub struct Hold implements Walkable {
+    pub start: u32,
+    pub value: ExprRef,
+    pub body: Block,
+}
+
+/// A block in which `mutex` names its data instead.
+pub struct Lock implements Walkable {
+    pub start: u32,
+    /// Offset of `mut` in a writable lock.
+    pub mut_: ?u32 = null,
+    pub mutex: ExprRef,
+    pub body: Block,
+}
+
+pub struct TaskGroup implements Walkable {
+    pub start: u32,
+    pub cap: ExprRef,
+    pub limit: ?ExprRef = null,
+    pub body: Block,
+    /// Name in the rejected `group name(cap) T!E { … }` syntax.
+    pub old: ?Name = null,
+}
+
+/// `unsafe { … }`, read for its error.
+pub struct Unsafe implements Walkable {
+    pub start: u32,
+    pub body: Block,
+}
+
+pub struct Panic implements Walkable {
+    pub start: u32,
+    /// Decoded reason, unless there was an error or it interpolates.
+    pub reason: ?String,
+    pub interp: ?ExprRef = null,
+}
+
+pub struct DebugPrint implements Walkable {
+    pub start: u32,
+    pub value: ExprRef,
+    /// Offset just past `)`.
+    pub end: u32,
+}
+
+/// A loop; `for let` is an endless loop whose body begins with the binding and a null test.
+pub struct For implements Walkable {
+    pub start: u32,
+    pub header: ForHeader,
+    pub body: Block,
+    /// Whether a written `break` leaves this loop, not a nested one.
+    pub has_break: bool,
+}
+
+/// The `let` of `for let`, if any; the written body follows the null test after it.
+pub fn (f: For).pull(arena: Arena) ?Local in arena {
+    match f.header {
+        ForHeader.Endless => {}
+        _ => return null
+    }
+    if f.body.stmts.count < 2 {
+        return null
+    }
+    let s: Stmt = arena.stmts(f.body.stmts)[0]
+    match s {
+        Stmt.Local => {
+            if s.value.pull {
+                return s.value
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+pub enum ForHeader implements Walkable {
+    Endless,
+    Cond {
+        value: ExprRef,
+    },
+    Range {
+        value: Range,
+    },
+    Each {
+        value: Each,
+    },
+}
+
+/// `for item in items`, optionally with an index or key before the item.
+pub struct Each implements Walkable {
+    pub item: Name,
+    pub position: ?Name = null,
+    /// Offset of `mut` before the items, or before the name in a rejected Rust spelling.
+    pub mut_: ?u32 = null,
+    pub items: ExprRef,
+    /// Offset of Go's `range` keyword, for the checker to interpret the bindings.
+    pub go_range: ?u32 = null,
+}
+
+/// `for counter in start..<end` or `start..=end`; `_` binds nothing.
+pub struct Range implements Walkable {
+    pub counter: Name,
+    pub start: ExprRef,
+    pub end: ExprRef,
+    pub inclusive: bool,
+    pub reversed: bool = false,
+    pub op_start: u32,
+}
+
+/// A `let` or `var` declaration.
+pub struct Local implements Walkable {
+    pub start: u32,
+    pub mutable: bool,
+    pub name: Name,
+    pub type_name: ?Name,
+    pub place: ?Place = null,
+    pub type_end: u32 = 0,
+    /// Null for `let name: Type`; a bad expression for a reported missing value.
+    pub value: ?ExprRef,
+    /// The first statement of a `for let` loop body.
+    pub pull: bool = false,
+    pub go: ?Ref<Go> = null,
+}
+
+/// Go's short declaration, `x := v`, read as a `let` or `var`.
+pub struct Go implements Walkable {
+    pub at: u32,
+    /// Names after the first, as `err` in `x, err := f()`.
+    pub more: List<Name> = List<Name>.new(),
+    pub check: ?GoCheck = null,
+    pub header: ?GoHeader = null,
+}
+
+/// Go's `if x := v; x > 0 {` declaration, which a fix moves before the `if`.
+pub struct GoHeader {
+    pub at: u32,
+    /// Condition offset, after `;`.
+    pub after: u32,
+    pub first: bool,
+    /// `switch` in place of `if`, whose fix writes `match`.
+    pub match_: bool = false,
+}
+
+/// The `if err != nil { return err }` read with a short declaration as `let x = try f()`.
+pub struct GoCheck implements Walkable {
+    pub start: u32,
+    /// Go's zero value before the error, as `0` in `return 0, err`.
+    pub zero: ?ExprRef = null,
+    pub end: u32,
+}
+
+/// `target = value` or `target op= value`.
+pub struct Assign implements Walkable {
+    pub target: ExprRef,
+    pub op: ?BinOp,
+    pub op_start: u32,
+    pub value: ExprRef,
+    pub go_more: ?Ref<GoMore> = null,
+}
+
+/// Go assignment targets and values after the first.
+pub struct GoMore implements Walkable {
+    pub targets: List<ExprRef>,
+    pub values: List<ExprRef>,
+}
+
+pub struct Yield implements Walkable {
+    pub start: u32,
+    pub value: ExprRef,
+}
+
+pub struct Return implements Walkable {
+    pub start: u32,
+    pub value: ?ExprRef,
+    /// Go return values after the first.
+    pub go_more: List<ExprRef> = List<ExprRef>.new(),
+}
+
+/// A braced block, or the single statement of an unbraced match arm.
+pub struct Block implements Walkable {
+    pub stmts: Stmts,
+    /// Recovery lost statements here or in an enclosed block.
+    pub incomplete: bool = false,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// An anonymous function, including recovered forms from other languages.
+pub struct Anon implements Walkable {
+    pub form: AnonForm = AnonForm.Fn,
+    /// A parameter whose type was omitted has empty `type_name` text.
+    pub params: List<Param>,
+    pub ret: ?Name = null,
+    /// An expression body is read as a block with a return.
+    pub body: Block,
+    pub reported: ?Ref<Reported> = null,
+}
+
+pub enum AnonForm implements std::Equality {
+    Fn,
+    Pipes,
+    Func,
+    Function,
+    Arrow,
+}
+
+/// The parser error on an anonymous function, and a replacement fix from the checker.
+pub struct Reported {
+    pub name: String,
+    pub at: u32,
+    pub fix: ?String = null,
+}
+
+pub struct If implements Walkable {
+    /// The `if` and each `else if`, in order.
+    pub branches: List<Branch>,
+    pub else_block: ?Block,
+}
+
+pub struct Branch implements Walkable {
+    pub cond: ExprRef,
+    pub block: Block,
+    /// The local in Go's header, which is also held before the `if` in the enclosing block.
+    pub go: ?Ref<Local> = null,
+}
+
+/// Number of blocks, including `else`.
+pub fn (i: If).len() usize {
+    if i.else_block != null {
+        return i.branches.len() + 1
+    }
+    return i.branches.len()
+}
+
+/// Block `k`, counting `else` last.
+pub fn (i: If).block(k: usize) Block {
+    if k < i.branches.len() {
+        return i.branches[k].block
+    }
+    let last: ?Block = i.else_block
+    if last != null {
+        return last
+    }
+    panic("if has no else block")
+}
+
+pub struct Match implements Walkable {
+    pub subject: ExprRef,
+    pub arms: List<Arm>,
+    /// An arm or pattern was lost or guessed; the checker skips its coverage judgment.
+    pub skipped: bool = false,
+    pub if_let: ?Ref<IfLet> = null,
+    /// Go's header local, also held before the `match` in the enclosing block.
+    pub go: ?Ref<Local> = null,
+}
+
+/// Recovery for `if let` with a braced variant pattern, not a source `match`.
+pub struct IfLet {
+    pub at: u32,
+    /// Null when the parser cannot safely replace the statement's source.
+    pub indent: ?u32,
+    pub edit: List<diag::Piece> = List<diag::Piece>.new(),
+}
+
+pub struct Arm implements Walkable {
+    /// Alternatives sharing one scoped statement body.
+    pub patterns: List<Pattern>,
+    /// An unsupported guard; still read by the checker for name uses.
+    pub guard: ?ExprRef = null,
+    pub body: Block,
+}
+
+/// The C spelling and Kova type, if any, of a number from `c.h`.
+pub struct FromC {
+    pub name: String,
+    pub c_type: String,
+    pub type: ?String,
+}
+
+/// A match arm's value pattern or range pattern.
+pub struct Pattern implements Walkable {
+    pub start: u32,
+    pub end: u32,
+    pub kind: PatternKind,
+}
+
+pub enum PatternKind implements Walkable {
+    Value {
+        value: ExprRef,
+    },
+    Range {
+        value: PatternRange,
+    },
+}
+
+pub struct PatternRange implements Walkable {
+    pub start: ?ExprRef,
+    pub end: ?ExprRef,
+    pub inclusive: bool,
+    /// Written `..`; with both bounds it is reported and read as `..<`.
+    pub bare: bool,
+}
+
+/// An `if` or `match` expression, of which at most one block runs.
+pub enum Choice implements Walkable {
+    If {
+        expr: ExprRef,
+    },
+    Match {
+        expr: ExprRef,
+    },
+}
+
+pub fn Choice.of(e: ExprRef, arena: Arena) ?Choice {
+    let k: ExprKind = arena.expr(e).kind
+    match k {
+        ExprKind.If => return Choice.If{ expr: e }
+        ExprKind.Match => return Choice.Match{ expr: e }
+        _ => return null
+    }
+}
+
+pub fn (c: Choice).len(arena: Arena) usize {
+    match c {
+        Choice.If => {
+            let k: ExprKind = arena.expr(c.expr).kind
+            match k {
+                ExprKind.If => return k.value.len()
+                _ => panic("expected if expression")
+            }
+        }
+        Choice.Match => {
+            let k: ExprKind = arena.expr(c.expr).kind
+            match k {
+                ExprKind.Match => return k.value.arms.len()
+                _ => panic("expected match expression")
+            }
+        }
+    }
+}
+
+pub fn (c: Choice).block(k: usize, arena: Arena) Block {
+    match c {
+        Choice.If => {
+            let i: ExprKind = arena.expr(c.expr).kind
+            match i {
+                ExprKind.If => return i.value.block(k)
+                _ => panic("expected if expression")
+            }
+        }
+        Choice.Match => {
+            let m: ExprKind = arena.expr(c.expr).kind
+            match m {
+                ExprKind.Match => return m.value.arms[k].body
+                _ => panic("expected match expression")
+            }
+        }
+    }
+}
+
+/// Whether a block always runs: an `if` with `else`, or a `match`.
+pub fn (c: Choice).complete(arena: Arena) bool {
+    match c {
+        Choice.If => {
+            let k: ExprKind = arena.expr(c.expr).kind
+            match k {
+                ExprKind.If => return k.value.else_block != null
+                _ => panic("expected if expression")
+            }
+        }
+        Choice.Match => return true
+    }
+}
+
+pub fn (c: Choice).word() String {
+    match c {
+        Choice.If => return "`if`"
+        Choice.Match => return "`match`"
+    }
+}
+
+pub fn (c: Choice).name() String {
+    match c {
+        Choice.If => return "an `if`"
+        Choice.Match => return "a `match`"
+    }
+}
+
+pub fn (c: Choice).part() String {
+    match c {
+        Choice.If => return "block"
+        Choice.Match => return "arm"
+    }
+}
+
+/// A struct or variant literal, or a pattern using that syntax.
+pub struct StructLit implements Walkable {
+    pub type_name: Name,
+    pub variant: ?Name = null,
+    pub fields: List<FieldInit>,
+    /// Offset of a final `..`, taking defaults in a literal.
+    pub rest: ?u32 = null,
+    pub rest_comma: u32 = 0,
+    pub open: u32 = 0,
+}
+
+pub struct FieldInit implements Walkable {
+    pub name: Name,
+    pub value: ExprRef,
+}
+
+/// A name or type spelling; type text joins leading `?`s without spaces.
+pub struct Name {
+    pub text: String,
+    pub start: u32,
+}
+
+/// `<u32, Order>` after a function name at a call or function value.
+pub struct TypeArgs {
+    pub list: List<Name>,
+    pub text: String,
+    /// Offset of `<`, or of `::` in Rust's `::<…>`.
+    pub start: u32,
+    pub end: u32,
+    pub colons: bool = false,
+}
+
+pub enum UnaryOp implements std::Equality {
+    Neg,
+    Not,
+    BitNot,
+    Deref,
+    DerefAfter,
+}
+
+pub enum BinOp implements std::Equality {
+    Mul,
+    Div,
+    Rem,
+    Add,
+    Sub,
+    AddWrap,
+    SubWrap,
+    MulWrap,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Default,
+}
+
+pub enum Group implements std::Equality {
+    Default,
+    Or,
+    And,
+    Comparison,
+    Bitwise,
+    Additive,
+    Multiplicative,
+}
+
+pub struct Syntax {
+    pub text: String,
+    /// Lexer tokens; the parser handles adjacency and context.
+    pub first: lexer::Tag,
+    pub second: ?lexer::Tag = null,
+    pub group: Group,
+    pub assignment: ?lexer::Tag = null,
+}
+
+pub fn (op: BinOp).syntax() Syntax {
+    match op {
+        BinOp.Mul => {
+            return Syntax{
+                text: "*",
+                first: lexer::Tag.Star,
+                group: Group.Multiplicative,
+                assignment: lexer::Tag.StarEqual,
+                ..
+            }
+        }
+        BinOp.Div => {
+            return Syntax{
+                text: "/",
+                first: lexer::Tag.Slash,
+                group: Group.Multiplicative,
+                assignment: lexer::Tag.SlashEqual,
+                ..
+            }
+        }
+        BinOp.Rem => {
+            return Syntax{
+                text: "%",
+                first: lexer::Tag.Percent,
+                group: Group.Multiplicative,
+                assignment: lexer::Tag.PercentEqual,
+                ..
+            }
+        }
+        BinOp.MulWrap => {
+            return Syntax{
+                text: "*%",
+                first: lexer::Tag.StarPercent,
+                group: Group.Multiplicative,
+                assignment: lexer::Tag.StarPercentEqual,
+                ..
+            }
+        }
+        BinOp.Add => {
+            return Syntax{
+                text: "+",
+                first: lexer::Tag.Plus,
+                group: Group.Additive,
+                assignment: lexer::Tag.PlusEqual,
+                ..
+            }
+        }
+        BinOp.Sub => {
+            return Syntax{
+                text: "-",
+                first: lexer::Tag.Minus,
+                group: Group.Additive,
+                assignment: lexer::Tag.MinusEqual,
+                ..
+            }
+        }
+        BinOp.AddWrap => {
+            return Syntax{
+                text: "+%",
+                first: lexer::Tag.PlusPercent,
+                group: Group.Additive,
+                assignment: lexer::Tag.PlusPercentEqual,
+                ..
+            }
+        }
+        BinOp.SubWrap => {
+            return Syntax{
+                text: "-%",
+                first: lexer::Tag.MinusPercent,
+                group: Group.Additive,
+                assignment: lexer::Tag.MinusPercentEqual,
+                ..
+            }
+        }
+        BinOp.BitAnd => {
+            return Syntax{
+                text: "&",
+                first: lexer::Tag.Amp,
+                group: Group.Bitwise,
+                assignment: lexer::Tag.AmpEqual,
+                ..
+            }
+        }
+        BinOp.BitOr => {
+            return Syntax{
+                text: "|",
+                first: lexer::Tag.Pipe,
+                group: Group.Bitwise,
+                assignment: lexer::Tag.PipeEqual,
+                ..
+            }
+        }
+        BinOp.BitXor => {
+            return Syntax{
+                text: "^",
+                first: lexer::Tag.Caret,
+                group: Group.Bitwise,
+                assignment: lexer::Tag.CaretEqual,
+                ..
+            }
+        }
+        BinOp.Shl => {
+            return Syntax{
+                text: "<<",
+                first: lexer::Tag.LessLess,
+                group: Group.Bitwise,
+                assignment: lexer::Tag.LessLessEqual,
+                ..
+            }
+        }
+        BinOp.Shr => {
+            return Syntax{
+                text: ">>",
+                first: lexer::Tag.Greater,
+                second: lexer::Tag.Greater,
+                group: Group.Bitwise,
+                assignment: lexer::Tag.GreaterGreaterEqual,
+            }
+        }
+        BinOp.Eq => {
+            return Syntax{ text: "==", first: lexer::Tag.EqualEqual, group: Group.Comparison, .. }
+        }
+        BinOp.Ne => {
+            return Syntax{ text: "!=", first: lexer::Tag.BangEqual, group: Group.Comparison, .. }
+        }
+        BinOp.Lt => return Syntax{ text: "<", first: lexer::Tag.Less, group: Group.Comparison, .. }
+        BinOp.Le => {
+            return Syntax{ text: "<=", first: lexer::Tag.LessEqual, group: Group.Comparison, .. }
+        }
+        BinOp.Gt => {
+            return Syntax{ text: ">", first: lexer::Tag.Greater, group: Group.Comparison, .. }
+        }
+        BinOp.Ge => {
+            return Syntax{ text: ">=", first: lexer::Tag.GreaterEqual, group: Group.Comparison, .. }
+        }
+        BinOp.And => return Syntax{ text: "&&", first: lexer::Tag.AmpAmp, group: Group.And, .. }
+        BinOp.Or => return Syntax{ text: "||", first: lexer::Tag.PipePipe, group: Group.Or, .. }
+        BinOp.Default => {
+            return Syntax{
+                text: "??",
+                first: lexer::Tag.Question,
+                second: lexer::Tag.Question,
+                group: Group.Default,
+                ..
+            }
+        }
+    }
+}
+
+pub fn (op: BinOp).symbol() String {
+    let s: Syntax = op.syntax()
+    return s.text
+}
+
+/// Looks up a single-token operator, optionally restricted to a grammar group.
+pub fn BinOp.from_token(group: ?Group, tag: lexer::Tag) ?BinOp {
+    let op: BinOp
+    match tag {
+        lexer::Tag.Star => op = BinOp.Mul
+        lexer::Tag.Slash => op = BinOp.Div
+        lexer::Tag.Percent => op = BinOp.Rem
+        lexer::Tag.StarPercent => op = BinOp.MulWrap
+        lexer::Tag.Plus => op = BinOp.Add
+        lexer::Tag.Minus => op = BinOp.Sub
+        lexer::Tag.PlusPercent => op = BinOp.AddWrap
+        lexer::Tag.MinusPercent => op = BinOp.SubWrap
+        lexer::Tag.Amp => op = BinOp.BitAnd
+        lexer::Tag.Pipe => op = BinOp.BitOr
+        lexer::Tag.Caret => op = BinOp.BitXor
+        lexer::Tag.LessLess => op = BinOp.Shl
+        lexer::Tag.EqualEqual => op = BinOp.Eq
+        lexer::Tag.BangEqual => op = BinOp.Ne
+        lexer::Tag.Less => op = BinOp.Lt
+        lexer::Tag.LessEqual => op = BinOp.Le
+        lexer::Tag.Greater => op = BinOp.Gt
+        lexer::Tag.GreaterEqual => op = BinOp.Ge
+        lexer::Tag.AmpAmp => op = BinOp.And
+        lexer::Tag.PipePipe => op = BinOp.Or
+        _ => return null
+    }
+    if group != null && op.syntax().group != group {
+        return null
+    }
+    return op
+}
+
+pub fn BinOp.from_assignment_token(tag: lexer::Tag) ?BinOp {
+    match tag {
+        lexer::Tag.StarEqual => return BinOp.Mul
+        lexer::Tag.SlashEqual => return BinOp.Div
+        lexer::Tag.PercentEqual => return BinOp.Rem
+        lexer::Tag.StarPercentEqual => return BinOp.MulWrap
+        lexer::Tag.PlusEqual => return BinOp.Add
+        lexer::Tag.MinusEqual => return BinOp.Sub
+        lexer::Tag.PlusPercentEqual => return BinOp.AddWrap
+        lexer::Tag.MinusPercentEqual => return BinOp.SubWrap
+        lexer::Tag.AmpEqual => return BinOp.BitAnd
+        lexer::Tag.PipeEqual => return BinOp.BitOr
+        lexer::Tag.CaretEqual => return BinOp.BitXor
+        lexer::Tag.LessLessEqual => return BinOp.Shl
+        lexer::Tag.GreaterGreaterEqual => return BinOp.Shr
+        _ => return null
+    }
+}
+
+/// Whether the operator gives a number of its operands' type.
+pub fn (op: BinOp).is_arithmetic() bool {
+    let group: Group = op.syntax().group
+    match group {
+        Group.Additive, Group.Multiplicative, Group.Bitwise => return true
+        _ => return false
+    }
+}
+
+/// Whether it requires parentheses beside any other binary operator.
+pub fn (op: BinOp).is_bitwise() bool {
+    return op.syntax().group == Group.Bitwise
+}
+
+pub fn (op: BinOp).is_integer_only() bool {
+    match op {
+        BinOp.AddWrap, BinOp.SubWrap, BinOp.MulWrap => return true
+        _ => return op.is_bitwise()
+    }
+}
+
+/// The comparison that holds when `op` doesn't; null for non-comparisons.
+pub fn (op: BinOp).negated() ?BinOp {
+    match op {
+        BinOp.Eq => return BinOp.Ne
+        BinOp.Ne => return BinOp.Eq
+        BinOp.Lt => return BinOp.Ge
+        BinOp.Le => return BinOp.Gt
+        BinOp.Gt => return BinOp.Le
+        BinOp.Ge => return BinOp.Lt
+        _ => return null
+    }
+}
+
+pub fn (op: BinOp).is_comparison() bool {
+    return op.syntax().group == Group.Comparison
+}
+
+/// One part of a string containing `${…}`.
+pub enum Piece implements Walkable {
+    Bytes {
+        bytes: String,
+    },
+    Value {
+        expr: ExprRef,
+        spec: Spec,
+        spec_start: u32,
+    },
+}
+
+/// Interpolation options after `:`, in `[[fill]align][+][#][0][width][.places][type]` order.
+pub struct Spec implements Walkable {
+    /// The code point to pad with.
+    pub fill: u32 = 32,
+    pub align_: Align = Align.None,
+    pub plus: bool = false,
+    pub alt: bool = false,
+    pub zero: bool = false,
+    /// Width in characters for a number or terminal columns for other text.
+    pub width: u32 = 0,
+    /// `w$` uses the value of a `usize` name for the width.
+    pub width_name: ?ExprRef = null,
+    /// Float decimal places, or a string's maximum width in terminal columns.
+    pub places: ?u32 = null,
+    pub places_name: ?ExprRef = null,
+    pub form: SpecForm = SpecForm.Plain,
+    /// `?` uses literal formatting, never the type's own `format`.
+    pub literal: bool = false,
+}
+
+pub enum Align implements std::Equality {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+pub enum SpecForm implements std::Equality {
+    Plain,
+    Hex,
+    UpperHex,
+    Octal,
+    Bin,
+    Exp,
+    UpperExp,
+    Pointer,
+    NoDotZero,
+}
+
+pub fn (s: Spec).padded() bool {
+    return s.width > 0 || s.width_name != null
+}
+
+pub fn (s: Spec).has_places() bool {
+    return s.places != null || s.places_name != null
+}
+
+pub struct Expr implements Walkable {
+    /// The span used to quote the whole expression in a fix.
+    pub start: u32,
+    pub end: u32,
+    pub kind: ExprKind,
+}
+
+/// The expression inside any enclosing parentheses, or `e` itself.
+pub fn (e: ExprRef).strip_parens(arena: Arena) ExprRef {
+    var x: ExprRef = e
+    for {
+        let k: ExprKind = arena.expr(x).kind
+        match k {
+            ExprKind.Paren => x = k.value
+            _ => return x
+        }
+    }
+}
+
+/// `x` of `x.*`, inside any parentheses, or null for other expressions.
+pub fn (e: ExprRef).whole_write(arena: Arena) ?ExprRef {
+    let x: ExprRef = e.strip_parens(arena)
+    let k: ExprKind = arena.expr(x).kind
+    match k {
+        ExprKind.Unary => {
+            if k.op == UnaryOp.DerefAfter {
+                return k.operand.strip_parens(arena)
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+pub enum ExprKind implements Walkable {
+    /// Sign belongs to the literal when written directly before it. `c` marks a C number.
+    Int {
+        magnitude: u64,
+        negative: bool,
+        c: ?Ref<FromC>,
+    },
+    /// `digits` as written, with `_` removed.
+    Float {
+        digits: String,
+        negative: bool,
+        c: ?Ref<FromC>,
+    },
+    Span {
+        nanos: u64,
+        negative: bool,
+    },
+    Bool {
+        value: bool,
+    },
+    /// Decoded bytes of a string literal.
+    String {
+        bytes: String,
+    },
+    Interp {
+        pieces: List<Piece>,
+    },
+    Char {
+        value: u8,
+    },
+    Name {
+        text: String,
+    },
+    Paren {
+        value: ExprRef,
+    },
+    Unary {
+        op: UnaryOp,
+        op_start: u32,
+        operand: ExprRef,
+    },
+    /// Zig's `catch` is read as `??` and reported according to the operand's type.
+    Binary {
+        op: BinOp,
+        op_start: u32,
+        lhs: ExprRef,
+        rhs: ExprRef,
+        catch: bool,
+    },
+    /// A conversion or a function call; the name tells which.
+    Call {
+        callee: Name,
+        args: List<ExprRef>,
+        type_args: ?Ref<TypeArgs>,
+    },
+    /// On an object or a type; `arrow` marks a call that may change its receiver.
+    MethodCall {
+        object: ExprRef,
+        name: Name,
+        args: List<ExprRef>,
+        arrow: bool,
+        type_args: ?Ref<TypeArgs>,
+    },
+    BorrowMut {
+        value: ExprRef,
+    },
+    Give {
+        value: ExprRef,
+    },
+    /// `colons` marks a reported `T::name`; `arrow` records C's `->` in place of `.`.
+    Field {
+        object: ExprRef,
+        name: Name,
+        colons: bool,
+        arrow: ?u32,
+    },
+    Index {
+        object: ExprRef,
+        index: ExprRef,
+        open: u32,
+    },
+    /// `colon` records Go's or Python's `:` instead of a range operator.
+    Slice {
+        object: ExprRef,
+        start: ?ExprRef,
+        end: ?ExprRef,
+        inclusive: bool,
+        open: u32,
+        colon: ?u32,
+    },
+    StructLit {
+        value: StructLit,
+    },
+    /// A recovered literal whose values have no field names.
+    Positional {
+        type_name: ?Name,
+        variant: ?Name,
+        items: List<ExprRef>,
+    },
+    /// A named call argument or braced item from another language.
+    NamedArg {
+        name: Name,
+        value: ExprRef,
+    },
+    ArrayLit {
+        items: List<ExprRef>,
+    },
+    /// Rust's `[item; count]`, read for its error.
+    Repeat {
+        item: ExprRef,
+        count: ExprRef,
+    },
+    /// Zig's anonymous list, `.{a, b}`, read for its error.
+    Tuple {
+        items: List<ExprRef>,
+    },
+    Spread {
+        value: ExprRef,
+    },
+    /// A variant written without its enum, read for its error.
+    DotVariant {
+        name: Name,
+    },
+    /// `value` marks a qualified function name without a call.
+    PathCall {
+        module: Name,
+        name: Name,
+        args: List<ExprRef>,
+        value: bool,
+        type_args: ?Ref<TypeArgs>,
+    },
+    TypedValue {
+        value: ExprRef,
+        type_args: Ref<TypeArgs>,
+    },
+    If {
+        value: If,
+    },
+    Match {
+        value: Match,
+    },
+    Null,
+    Try {
+        value: ExprRef,
+    },
+    /// `operand?`, read for the checker to suggest `try` or a test for null.
+    Question {
+        operand: ExprRef,
+        at: u32,
+        chained: bool,
+        unwrap: Unwrap,
+    },
+    Spawn {
+        value: ExprRef,
+    },
+    Anon {
+        value: Anon,
+    },
+    /// The parser has already reported this expression.
+    Bad,
+}
+
+/// Message, fix and detail about testing the operand of `x?` for null.
+pub struct Unwrap {
+    pub message: String,
+    pub fix: String,
+    pub detail: String,
+}
+
+/// The visitor's decision: take the next expression, descend into this one, or stop.
+pub enum Walked implements std::Equality {
+    Next,
+    Descend,
+    Stop,
+}
+
+/// On an expression, `Next` skips its children. For assignment, return and loop hooks,
+/// `Descend` is the default walk; `Next` handles the statement in place of its parts.
+pub interface Visitor {
+    fn (v: mut Self)->expr(e: ExprRef, arena: Arena) Walked
+    fn (v: mut Self)->assign(a: Assign, arena: Arena) Walked
+    fn (v: mut Self)->ret(r: Return, arena: Arena) Walked
+    fn (v: mut Self)->loop(f: For, arena: Arena) Walked
+}
+
+/// A syntax node that can schedule its expression-bearing parts in the walk.
+pub interface Walkable {
+    fn (x: Self).parts(w: mut Walker, arena: Arena, v: mut Visitor) Walked
+}
+
+/// Visits expressions in field and list order using the arena that owns their links.
+/// Pattern nodes are omitted. An expression link visits the expression itself; an
+/// `Expr` visits its children.
+pub fn walk(node: Walkable, arena: Arena, v: mut Visitor) Walked {
+    var w = Walker{ .. }
+    if node.parts(mut w, arena, mut v) == Walked.Stop {
+        return Walked.Stop
+    }
+    return w->visit(arena, mut v)
+}
+
+/// Walks a slice of syntax nodes in order, stopping before the next node if requested.
+pub fn walk_list<T: Walkable>(nodes: []T, arena: Arena, v: mut Visitor) Walked {
+    var w = Walker{ .. }
+    for node in nodes {
+        if node.parts(mut w, arena, mut v) == Walked.Stop || w->visit(arena, mut v) == Walked.Stop {
+            return Walked.Stop
+        }
+    }
+    return Walked.Next
+}
+
+/// Visit each child of `e`, including expressions in statement blocks, not patterns.
+pub fn (e: Expr).children(arena: Arena, v: mut Visitor) Walked {
+    return walk(e.kind, arena, mut v)
+}
+
+/// The pending work of a walk, separate from the call stack. Push parts in reverse order.
+pub struct Walker {
+    todo: List<Work> = List<Work>.new(),
+}
+
+enum Work {
+    Expr {
+        ref: ExprRef,
+    },
+    Stmts {
+        span: Stmts,
+    },
+}
+
+pub fn (w: mut Walker)->expr(e: ExprRef) {
+    w.todo->push(Work.Expr{ ref: e })
+}
+
+pub fn (w: mut Walker)->stmts(s: Stmts) {
+    if s.count > 0 {
+        w.todo->push(Work.Stmts{ span: s })
+    }
+}
+
+fn (w: mut Walker)->maybe_expr(e: ?ExprRef) {
+    if e != null {
+        w->expr(e)
+    }
+}
+
+fn (w: mut Walker)->exprs(es: []ExprRef) {
+    for i in 0..<es.len() {
+        w->expr(es[es.len() - 1 - i])
+    }
+}
+
+fn (w: mut Walker)->visit(arena: Arena, v: mut Visitor) Walked {
+    for let next = w.todo->pop() {
+        match next {
+            Work.Expr => {
+                let result: Walked = v->expr(next.ref, arena)
+                match result {
+                    Walked.Stop => return Walked.Stop
+                    Walked.Descend => {
+                        let k: ExprKind = arena.expr(next.ref).kind
+                        w->expr_parts(k, arena)
+                    }
+                    Walked.Next => {}
+                }
+            }
+            Work.Stmts => {
+                let s: Stmts = next.span
+                w->stmts(Stmts{ start: s.start + 1, count: s.count - 1 })
+                if arena.stmts(s)[0].parts(mut w, arena, mut v) == Walked.Stop {
+                    return Walked.Stop
+                }
+            }
+        }
+    }
+    return Walked.Next
+}
+
+pub fn (e: ExprRef).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->expr(e)
+    return Walked.Next
+}
+
+pub fn (e: Expr).parts(w: mut Walker, arena: Arena, v: mut Visitor) Walked {
+    return e.kind.parts(mut w, arena, mut v)
+}
+
+pub fn (k: ExprKind).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    w->expr_parts(k, arena)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->expr_parts(k: ExprKind, arena: Arena) {
+    match k {
+        ExprKind.Int,
+        ExprKind.Float,
+        ExprKind.Span,
+        ExprKind.Bool,
+        ExprKind.String,
+        ExprKind.Char,
+        ExprKind.Name,
+        ExprKind.DotVariant,
+        ExprKind.Null,
+        ExprKind.Bad => {}
+        ExprKind.Interp => {
+            let pieces: List<Piece> = k.pieces
+            for i in 0..<pieces.len() {
+                w->piece_parts(pieces[pieces.len() - 1 - i])
+            }
+        }
+        ExprKind.Paren => w->expr(k.value)
+        ExprKind.Unary => w->expr(k.operand)
+        ExprKind.Binary => {
+            w->expr(k.rhs)
+            w->expr(k.lhs)
+        }
+        ExprKind.Call => w->exprs(k.args)
+        ExprKind.MethodCall => {
+            w->exprs(k.args)
+            w->expr(k.object)
+        }
+        ExprKind.BorrowMut => w->expr(k.value)
+        ExprKind.Give => w->expr(k.value)
+        ExprKind.Field => w->expr(k.object)
+        ExprKind.Index => {
+            w->expr(k.index)
+            w->expr(k.object)
+        }
+        ExprKind.Slice => {
+            w->maybe_expr(k.end)
+            w->maybe_expr(k.start)
+            w->expr(k.object)
+        }
+        ExprKind.StructLit => w->field_inits(k.value.fields)
+        ExprKind.Positional => w->exprs(k.items)
+        ExprKind.NamedArg => w->expr(k.value)
+        ExprKind.ArrayLit => w->exprs(k.items)
+        ExprKind.Repeat => {
+            w->expr(k.count)
+            w->expr(k.item)
+        }
+        ExprKind.Tuple => w->exprs(k.items)
+        ExprKind.Spread => w->expr(k.value)
+        ExprKind.PathCall => w->exprs(k.args)
+        ExprKind.TypedValue => w->expr(k.value)
+        ExprKind.If => w->if_parts(k.value, arena)
+        ExprKind.Match => w->match_parts(k.value, arena)
+        ExprKind.Try => w->expr(k.value)
+        ExprKind.Question => w->expr(k.operand)
+        ExprKind.Spawn => w->expr(k.value)
+        ExprKind.Anon => w->stmts(k.value.body.stmts)
+    }
+}
+
+pub fn (s: Stmts).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->stmts(s)
+    return Walked.Next
+}
+
+pub fn (b: Block).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->stmts(b.stmts)
+    return Walked.Next
+}
+
+pub fn (s: Stmt).parts(w: mut Walker, arena: Arena, v: mut Visitor) Walked {
+    match s {
+        Stmt.Local => w->local_parts(s.value, arena)
+        Stmt.Assign => return s.value.parts(mut w, arena, mut v)
+        Stmt.Ret => return s.value.parts(mut w, arena, mut v)
+        Stmt.Yield => return s.value.parts(mut w, arena, mut v)
+        Stmt.Expr => w->expr(s.value)
+        Stmt.For => return s.value.parts(mut w, arena, mut v)
+        Stmt.Break, Stmt.Continue => {}
+        Stmt.Panic => return s.value.parts(mut w, arena, mut v)
+        Stmt.DebugPrint => return s.value.parts(mut w, arena, mut v)
+        Stmt.Unsafe => return s.value.parts(mut w, arena, mut v)
+        Stmt.Taskgroup => return s.value.parts(mut w, arena, mut v)
+        Stmt.Lock => return s.value.parts(mut w, arena, mut v)
+        Stmt.Hold => return s.value.parts(mut w, arena, mut v)
+    }
+    return Walked.Next
+}
+
+pub fn (l: Local).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    w->local_parts(l, arena)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->local_parts(l: Local, arena: Arena) {
+    let go: ?Ref<Go> = l.go
+    if go != null {
+        let check: ?GoCheck = arena.go.get(go).check
+        if check != null {
+            w->maybe_expr(check.zero)
+        }
+    }
+    w->maybe_expr(l.value)
+}
+
+pub fn (a: Assign).parts(w: mut Walker, arena: Arena, v: mut Visitor) Walked {
+    let result: Walked = v->assign(a, arena)
+    if result == Walked.Descend {
+        let more: ?Ref<GoMore> = a.go_more
+        if more != null {
+            let go: GoMore = arena.go_more.get(more)
+            w->exprs(go.values)
+            w->exprs(go.targets)
+        }
+        w->expr(a.value)
+        w->expr(a.target)
+    }
+    return result
+}
+
+pub fn (r: Return).parts(w: mut Walker, arena: Arena, v: mut Visitor) Walked {
+    let result: Walked = v->ret(r, arena)
+    if result == Walked.Descend {
+        w->exprs(r.go_more)
+        w->maybe_expr(r.value)
+    }
+    return result
+}
+
+pub fn (f: For).parts(w: mut Walker, arena: Arena, v: mut Visitor) Walked {
+    let result: Walked = v->loop(f, arena)
+    if result == Walked.Descend {
+        w->stmts(f.body.stmts)
+        w->for_header_parts(f.header)
+    }
+    return result
+}
+
+pub fn (h: ForHeader).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->for_header_parts(h)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->for_header_parts(h: ForHeader) {
+    match h {
+        ForHeader.Endless => {}
+        ForHeader.Cond => w->expr(h.value)
+        ForHeader.Range => w->range_parts(h.value)
+        ForHeader.Each => w->expr(h.value.items)
+    }
+}
+
+pub fn (i: If).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    w->if_parts(i, arena)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->if_parts(i: If, arena: Arena) {
+    let last: ?Block = i.else_block
+    if last != null {
+        w->stmts(last.stmts)
+    }
+    for n in 0..<i.branches.len() {
+        w->branch_parts(i.branches[i.branches.len() - 1 - n], arena)
+    }
+}
+
+pub fn (b: Branch).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    w->branch_parts(b, arena)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->branch_parts(b: Branch, arena: Arena) {
+    let go: ?Ref<Local> = b.go
+    if go != null {
+        w->local_parts(arena.locals.get(go), arena)
+    }
+    w->stmts(b.block.stmts)
+    w->expr(b.cond)
+}
+
+pub fn (m: Match).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    w->match_parts(m, arena)
+    return Walked.Next
+}
+
+/// Walks the selected `if` or `match` payload without visiting its enclosing expression.
+pub fn (c: Choice).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    match c {
+        Choice.If => {
+            let k: ExprKind = arena.expr(c.expr).kind
+            match k {
+                ExprKind.If => w->if_parts(k.value, arena)
+                _ => panic("expected if expression")
+            }
+        }
+        Choice.Match => {
+            let k: ExprKind = arena.expr(c.expr).kind
+            match k {
+                ExprKind.Match => w->match_parts(k.value, arena)
+                _ => panic("expected match expression")
+            }
+        }
+    }
+    return Walked.Next
+}
+
+fn (w: mut Walker)->match_parts(m: Match, arena: Arena) {
+    let go: ?Ref<Local> = m.go
+    if go != null {
+        w->local_parts(arena.locals.get(go), arena)
+    }
+    for i in 0..<m.arms.len() {
+        w->arm_parts(m.arms[m.arms.len() - 1 - i])
+    }
+    w->expr(m.subject)
+}
+
+pub fn (a: Arm).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->arm_parts(a)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->arm_parts(a: Arm) {
+    w->stmts(a.body.stmts)
+    w->maybe_expr(a.guard)
+}
+
+/// An explicit walk of the pattern payload; an enclosing tree does not walk patterns.
+pub fn (p: PatternKind).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    match p {
+        PatternKind.Value => w->expr(p.value)
+        PatternKind.Range => w->pattern_range_parts(p.value)
+    }
+    return Walked.Next
+}
+
+pub fn (p: Piece).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->piece_parts(p)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->piece_parts(p: Piece) {
+    match p {
+        Piece.Bytes => {}
+        Piece.Value => {
+            w->spec_parts(p.spec)
+            w->expr(p.expr)
+        }
+    }
+}
+
+pub fn (s: Spec).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->spec_parts(s)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->spec_parts(s: Spec) {
+    w->maybe_expr(s.places_name)
+    w->maybe_expr(s.width_name)
+}
+
+pub fn (d: Decl).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    w->decl_parts(d, arena)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->decl_parts(d: Decl, arena: Arena) {
+    match d {
+        Decl.Struct => w->fields(d.value.fields)
+        Decl.Enum => w->variants(d.value.variants)
+        Decl.Interface => w->functions(d.value.fns, arena)
+        Decl.Alias, Decl.Builtin => {}
+        Decl.Const => w->expr(d.value.value)
+        Decl.Func => w->body(d.value.body, d.value.pending, arena)
+        Decl.Test => w->body(d.value.body, d.value.pending, arena)
+    }
+}
+
+fn (w: mut Walker)->fields(fields: []Field) {
+    for i in 0..<fields.len() {
+        w->maybe_expr(fields[fields.len() - 1 - i].default)
+    }
+}
+
+fn (w: mut Walker)->body(body: Stmts, pending: ?Ref<Pending>, arena: Arena) {
+    if pending != null {
+        let read: ?Block = arena.pending.get(pending).read
+        if read != null {
+            w->stmts(read.stmts)
+        }
+    }
+    w->stmts(body)
+}
+
+pub fn (f: File).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    for i in 0..<f.counters.len() {
+        let c: Counter = f.counters[f.counters.len() - 1 - i]
+        w->counter_parts(c)
+    }
+    for i in 0..<f.powers.len() {
+        let p: Power = f.powers[f.powers.len() - 1 - i]
+        w->power_parts(p)
+    }
+    for i in 0..<f.drain_ranges.len() {
+        let r: DrainRange = f.drain_ranges[f.drain_ranges.len() - 1 - i]
+        w->drain_range_parts(r)
+    }
+    for i in 0..<f.range_draws.len() {
+        let r: RangeDraw = f.range_draws[f.range_draws.len() - 1 - i]
+        w->range_draw_parts(r)
+    }
+    for i in 0..<f.decls.len() {
+        w->decl_parts(f.decls[f.decls.len() - 1 - i], arena)
+    }
+    return Walked.Next
+}
+
+pub fn (r: RangeDraw).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->range_draw_parts(r)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->range_draw_parts(r: RangeDraw) {
+    w->expr(r.hi)
+    w->expr(r.lo)
+}
+
+pub fn (r: DrainRange).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->drain_range_parts(r)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->drain_range_parts(r: DrainRange) {
+    w->maybe_expr(r.hi)
+    w->maybe_expr(r.lo)
+}
+
+pub fn (p: Power).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->power_parts(p)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->power_parts(p: Power) {
+    w->expr(p.exponent)
+    w->expr(p.base)
+}
+
+pub fn (c: Counter).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->counter_parts(c)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->counter_parts(c: Counter) {
+    w->expr(c.start)
+    w->expr(c.bound)
+}
+
+pub fn (c: Const).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->expr(c.value)
+    return Walked.Next
+}
+
+pub fn (s: Struct).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->fields(s.fields)
+    return Walked.Next
+}
+
+pub fn (e: Enum).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->variants(e.variants)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->variants(variants: []Variant) {
+    for i in 0..<variants.len() {
+        w->fields(variants[variants.len() - 1 - i].fields)
+    }
+}
+
+pub fn (i: Interface).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    w->functions(i.fns, arena)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->functions(fns: []Fn, arena: Arena) {
+    for i in 0..<fns.len() {
+        let f: Fn = fns[fns.len() - 1 - i]
+        w->body(f.body, f.pending, arena)
+    }
+}
+
+pub fn (v: Variant).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->fields(v.fields)
+    return Walked.Next
+}
+
+pub fn (f: Field).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->maybe_expr(f.default)
+    return Walked.Next
+}
+
+pub fn (f: Fn).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    w->body(f.body, f.pending, arena)
+    return Walked.Next
+}
+
+pub fn (p: Pending).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->pending_body(p)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->pending_body(p: Pending) {
+    let read: ?Block = p.read
+    if read != null {
+        w->stmts(read.stmts)
+    }
+}
+
+pub fn (t: Test).parts(w: mut Walker, arena: Arena, _: mut Visitor) Walked {
+    w->body(t.body, t.pending, arena)
+    return Walked.Next
+}
+
+pub fn (h: Hold).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->stmts(h.body.stmts)
+    w->expr(h.value)
+    return Walked.Next
+}
+
+pub fn (l: Lock).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->stmts(l.body.stmts)
+    w->expr(l.mutex)
+    return Walked.Next
+}
+
+pub fn (t: TaskGroup).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->stmts(t.body.stmts)
+    w->maybe_expr(t.limit)
+    w->expr(t.cap)
+    return Walked.Next
+}
+
+pub fn (u: Unsafe).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->stmts(u.body.stmts)
+    return Walked.Next
+}
+
+pub fn (p: Panic).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->maybe_expr(p.interp)
+    return Walked.Next
+}
+
+pub fn (d: DebugPrint).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->expr(d.value)
+    return Walked.Next
+}
+
+pub fn (e: Each).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->expr(e.items)
+    return Walked.Next
+}
+
+pub fn (r: Range).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->range_parts(r)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->range_parts(r: Range) {
+    w->expr(r.end)
+    w->expr(r.start)
+}
+
+pub fn (g: Go).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->go_parts(g)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->go_parts(g: Go) {
+    let check: ?GoCheck = g.check
+    if check != null {
+        w->maybe_expr(check.zero)
+    }
+}
+
+pub fn (g: GoCheck).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->maybe_expr(g.zero)
+    return Walked.Next
+}
+
+pub fn (g: GoMore).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->go_more_parts(g)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->go_more_parts(g: GoMore) {
+    w->exprs(g.values)
+    w->exprs(g.targets)
+}
+
+pub fn (y: Yield).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->expr(y.value)
+    return Walked.Next
+}
+
+pub fn (a: Anon).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->stmts(a.body.stmts)
+    return Walked.Next
+}
+
+pub fn (_: Pattern).parts(_: mut Walker, _: Arena, _: mut Visitor) Walked {
+    return Walked.Next
+}
+
+pub fn (r: PatternRange).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->pattern_range_parts(r)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->pattern_range_parts(r: PatternRange) {
+    w->maybe_expr(r.end)
+    w->maybe_expr(r.start)
+}
+
+pub fn (s: StructLit).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->field_inits(s.fields)
+    return Walked.Next
+}
+
+fn (w: mut Walker)->field_inits(fields: []FieldInit) {
+    for i in 0..<fields.len() {
+        w->expr(fields[fields.len() - 1 - i].value)
+    }
+}
+
+pub fn (f: FieldInit).parts(w: mut Walker, _: Arena, _: mut Visitor) Walked {
+    w->expr(f.value)
+    return Walked.Next
+}

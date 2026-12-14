@@ -1,0 +1,5018 @@
+//! The formatter builds a document from the syntax tree, tokens and comments, and prints
+//! it in 100 columns. Comments and blank lines between statements preserve writer layout.
+//! The tree gives the structure; taking one token at a time keeps comments in order.
+
+import std
+import frontend::diag
+import frontend::doc
+import frontend::ast
+import frontend::checked
+import frontend::lexer
+
+pub const WIDTH: u32 = 100
+
+fn range_bound_needs_parens(e: ast::ExprRef, arena: ast::Arena) bool {
+    let k: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
+    match k {
+        ast::ExprKind.Binary => return true
+        _ => return false
+    }
+}
+
+/// The spelling of a generated binary bound.
+pub fn binary_range_bound(text: String) String {
+    return "(${text})"
+}
+
+/// Copies the original range bound, adding parentheses around a bare binary expression.
+pub fn range_bound_text(source: String, e: ast::ExprRef, arena: ast::Arena) String {
+    let x: ast::Expr = arena.expr(e)
+    let text: String = source[usize(x.start)..<usize(x.end)]
+    match x.kind {
+        ast::ExprKind.Paren => return text.clone()
+        _ => {}
+    }
+    if range_bound_needs_parens(e, arena) {
+        return binary_range_bound(text)
+    }
+    return text.clone()
+}
+
+/// Lays out a proposed statement at its original indentation, or returns null if it does not parse.
+pub fn replacement_stmt(text: String, indent: u32, std_source: bool, io: std::Io) ?String {
+    var src = diag::Source.init("", text.clone())
+    let lexed: lexer::Lexed = lexer::tokenize(text)
+    var diags = diag::DiagnosticList{ .. }
+    var p = Parser.new(mut src, lexed.tokens.clone(), mut diags)
+    p.std_source = std_source
+    let s: ast::Stmt!Error = p->parse_stmt(io)
+    if s.error != null {
+        return null
+    }
+    p->skip_newlines()
+    if p->peek().tag != Tag.Eof || p.diags.items.len() != 0 {
+        return null
+    }
+    var f = Formatter.init(text, lexed)
+    let d: Doc!FormatError = f->stmt(p.arena, s)
+    if d.error != null || f.next().tag != Tag.Eof || f.ci != f.comments.len() {
+        return null
+    }
+    var printer = doc::Printer.new(WIDTH, indent)
+    let root: doc::Doc = f.docs->save(Layout.FromLine, [d])
+    printer->write(f.docs, f.text, root)
+    let shown = String.from(own printer.out)
+    return shown[usize(indent)..].clone()
+}
+
+/// Renders a formatted expression flat for a fix, keeping fenced string newlines and
+/// shortening blocks whose statements could not share a line.
+pub fn one_line(text: String) String {
+    if !text.contains("\n") {
+        return text.clone()
+    }
+    let lexed: lexer::Lexed = lexer::tokenize(text)
+    var tokens = List<Token>.new()
+    for t in lexed.tokens {
+        if t.tag != Tag.Newline && t.tag != Tag.Eof {
+            tokens->push(t)
+        }
+    }
+    var out = ""
+    var i: usize = 0
+    for i < tokens.len() {
+        let t: lexer::Token = tokens[i]
+        if i > 0 {
+            let prev: lexer::Token = tokens[i - 1]
+            let gap: String = text[usize(prev.end)..<usize(t.start)]
+            if !gap.contains("\n") {
+                out->append(gap)
+            } else if !(is_open(prev.tag) || t.tag == Tag.Rparen || t.tag == Tag.Rbracket) {
+                out->append(" ")
+            }
+        }
+        if (
+            t.tag == Tag.Comma
+            && i + 1 < tokens.len()
+            && is_close(tokens[i + 1].tag)
+            && text[usize(t.end)..<usize(tokens[i + 1].start)].contains("\n")
+        ) {
+            i += 1
+            continue
+        }
+        if t.tag == Tag.Lbrace && i > 0 && tokens[i - 1].end < t.start {
+            let end: ?usize = statements_end(text, tokens, i)
+            if end != null {
+                out->append("{ … }")
+                i = end + 1
+                continue
+            }
+        }
+        out->append(text[usize(t.start)..<usize(t.end)])
+        i += 1
+    }
+    return out
+}
+
+fn statements_end(text: String, tokens: []Token, open: usize) ?usize {
+    var depth: usize = 0
+    var breaks = false
+    for k in (open + 1)..<tokens.len() {
+        let t: lexer::Token = tokens[k]
+        if is_close(t.tag) && depth == 0 {
+            if breaks {
+                return k
+            }
+            return null
+        }
+        if (
+            depth == 0
+            && k > open + 1
+            && text[usize(tokens[k - 1].end)..<usize(t.start)].contains("\n")
+        ) {
+            breaks = true
+        }
+        if is_close(t.tag) {
+            depth -= 1
+        }
+        if is_open(t.tag) || t.tag == Tag.Lbrace {
+            depth += 1
+        }
+    }
+    return null
+}
+
+fn is_open(tag: Tag) bool {
+    return tag == Tag.Lparen || tag == Tag.Lbracket
+}
+
+fn is_close(tag: Tag) bool {
+    return tag == Tag.Rparen || tag == Tag.Rbracket || tag == Tag.Rbrace
+}
+
+pub enum FormatError implements std::Error {
+    Mismatch,
+}
+
+/// Formats a file that parsed without errors.
+pub fn format(text: String, file: ast::File) String!FormatError {
+    return try format_lexed(text, file, lexer::tokenize(text))
+}
+
+fn format_lexed(text: String, file: ast::File, lexed: lexer::Lexed) String!FormatError {
+    var f = Formatter.init(text, lexed)
+    var printer = doc::Printer.new(WIDTH, 0)
+    printer.out->reserve(text.len())
+    try f->print_file(file, mut printer)
+    if f.next().tag != Tag.Eof {
+        return FormatError.Mismatch
+    }
+    return String.from(own printer.out)
+}
+
+enum Gap {
+    None,
+    Keep,
+    One,
+}
+
+struct Formatter {
+    text: String,
+    tokens: List<Token>,
+    comments: List<lexer::Comment>,
+    docs: doc::Arena,
+    ti: usize = 0,
+    ci: usize = 0,
+    last_end: u32 = 0,
+    in_header: bool = false,
+    flat_members: bool = false,
+}
+
+type Doc = doc::Doc
+
+type Layout = doc::Layout
+
+fn Formatter.init(text: String, lexed: lexer::Lexed) Formatter {
+    var tokens = List<Token>.new()
+    tokens->reserve(lexed.tokens.len())
+    for t in lexed.tokens {
+        if t.tag != Tag.Newline {
+            tokens->push(t)
+        }
+    }
+    return Formatter{
+        text: text.clone(),
+        tokens: own tokens,
+        comments: lexed.comments.clone(),
+        docs: doc::Arena.new(),
+        ..
+    }
+}
+
+fn (f: Formatter).next() Token {
+    return f.tokens[f.ti]
+}
+
+fn (f: mut Formatter)->list(docs: own List<Doc>) Doc {
+    if docs.len() == 1 {
+        let one: ?doc::Doc = docs->pop()
+        if one != null {
+            return one
+        }
+    }
+    return f.docs->save(Layout.List, docs)
+}
+
+fn (f: mut Formatter)->comment_doc(c: lexer::Comment) Doc {
+    f.last_end = c.end
+    f.ci += 1
+    return Doc.Comment{
+        start: c.start,
+        end: c.start + u32(trim_comment(f.text[usize(c.start)..<usize(c.end)]).len()),
+    }
+}
+
+fn trim_comment(text: String) String in text {
+    var end: usize = text.len()
+    for end > 0 {
+        let c: u8 = text[end - 1]
+        if c != ' ' && c != '\t' && c != '\r' {
+            break
+        }
+        end -= 1
+    }
+    return text[0..<end]
+}
+
+fn (f: mut Formatter)->pending(out: mut List<Doc>) {
+    let start: u32 = f.next().start
+    for f.has_pending(start) {
+        let c: lexer::Comment = f.comments[f.ci]
+        if f.newline_before(c.start) {
+            out->push(Doc.Hardline)
+        }
+        out->push(f->comment_doc(c))
+    }
+}
+
+fn (f: Formatter).has_pending(start: u32) bool {
+    return f.ci < f.comments.len() && f.comments[f.ci].start < start
+}
+
+fn (f: mut Formatter)->trailing(out: mut List<Doc>) {
+    if f.has_pending(f.next().start) && !f.newline_before(f.comments[f.ci].start) {
+        let c: lexer::Comment = f.comments[f.ci]
+        out->push(f->comment_doc(c))
+    }
+}
+
+fn (f: Formatter).newline_before(offset: u32) bool {
+    return (f.ti == 0 && f.ci == 0) || f.text[usize(f.last_end)..<usize(offset)].contains("\n")
+}
+
+fn (f: mut Formatter)->take(out: mut List<Doc>, tag: Tag, print: bool) !FormatError {
+    let t: Token = f.next()
+    if t.tag != tag {
+        return FormatError.Mismatch
+    }
+    if !print {
+        f.ti += 1
+        return
+    }
+    f->pending(mut out)
+    out->push(try f->token_doc(t))
+}
+
+fn (f: mut Formatter)->token_doc(t: Token) Doc!FormatError {
+    f.ti += 1
+    f.last_end = t.end
+    if t.tag == Tag.String {
+        let original: String = f.text[usize(t.start)..<usize(t.end)]
+        let raw: bool = lexer::is_raw(original)
+        if !raw && !original.contains("\n") {
+            return Doc.Source{ start: t.start, end: t.end }
+        }
+        let written: String
+        if raw {
+            written = lexer::fewest_hashes(original)
+        } else {
+            written = original.clone()
+        }
+        let first_break: ?usize = written.index_of("\n")
+        if first_break != null {
+            let layout: lexer::LayoutOrError = lexer::string_layout(written)
+            match layout {
+                lexer::LayoutOrError.Invalid => return FormatError.Mismatch
+                lexer::LayoutOrError.Layout => {
+                    if layout.layout.indent == null {
+                        return FormatError.Mismatch
+                    }
+                    return f.docs->fenced(
+                        doc::Fenced{
+                            text: own written,
+                            first_break: first_break,
+                            prefix: layout.layout.indent.clone(),
+                        },
+                    )
+                }
+            }
+        }
+        if raw {
+            return f.docs->text(written)
+        }
+    }
+    return Doc.Source{ start: t.start, end: t.end }
+}
+
+struct AfterColon {
+    docs: List<Doc> = List<Doc>.new(),
+    deeper: bool,
+}
+
+fn (f: mut Formatter)->colon(out: mut List<Doc>) AfterColon!FormatError {
+    try f->take(mut out, Tag.Colon, true)
+    var rest = AfterColon{ deeper: false, .. }
+    f->pending(mut rest.docs)
+    rest.deeper = rest.docs.len() > 0
+    if !rest.deeper {
+        out->push(Doc.Byte{ value: ' ' })
+    }
+    return rest
+}
+
+fn (f: mut Formatter)->end_colon(out: mut List<Doc>, rest: own AfterColon) {
+    if rest.deeper {
+        out->push(f.docs->save(Layout.Indent, rest.docs))
+    } else {
+        out->push(f->list(own rest.docs))
+    }
+}
+
+fn (f: mut Formatter)->token(tag: Tag) Doc!FormatError {
+    let t: Token = f.next()
+    if t.tag != tag {
+        return FormatError.Mismatch
+    }
+    if !f.has_pending(t.start) {
+        return try f->token_doc(t)
+    }
+    var out = List<Doc>.new()
+    f->pending(mut out)
+    out->push(try f->token_doc(t))
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->own_line_comments(out: mut List<Doc>, before: u32, gap: Gap) Gap {
+    var g: Gap = gap
+    for f.has_pending(before) {
+        let c: lexer::Comment = f.comments[f.ci]
+        if f.newline_before(c.start) {
+            f.line_before(mut out, c.start, g)
+            g = Gap.Keep
+        }
+        out->push(f->comment_doc(c))
+    }
+    return g
+}
+
+fn (f: Formatter).line_before(out: mut List<Doc>, start: u32, gap: Gap) {
+    let blank: bool
+    match gap {
+        Gap.None => blank = false
+        Gap.One => blank = true
+        Gap.Keep => blank = blank_line(f.text[usize(f.last_end)..<usize(start)])
+    }
+    if blank {
+        out->push(Doc.Blank)
+    }
+    out->push(Doc.Hardline)
+}
+
+fn blank_line(text: String) bool {
+    let first: ?usize = text.index_of("\n")
+    if first == null {
+        return false
+    }
+    var white = true
+    for c in text[(first + 1)..].bytes() {
+        if c == '\n' {
+            if white {
+                return true
+            }
+            white = true
+        } else if c != ' ' && c != '\t' && c != '\r' {
+            white = false
+        }
+    }
+    return false
+}
+
+fn (f: mut Formatter)->print_file(file: ast::File, printer: mut doc::Printer) !FormatError {
+    var out = List<Doc>.new()
+    var gap = Gap.None
+    for _ in file.imports {
+        gap = f->own_line_comments(mut out, f.next().start, gap)
+        f.line_before(mut out, f.next().start, gap)
+        f->print_part(mut printer, own out)
+        out = List<Doc>.new()
+        try f->take(mut out, Tag.KwImport, true)
+        out->push(Doc.Byte{ value: ' ' })
+        try f->take(mut out, Tag.Ident, true)
+        for f.next().tag == Tag.ColonColon {
+            try f->take(mut out, Tag.ColonColon, true)
+            try f->take(mut out, Tag.Ident, true)
+        }
+        let t: Token = f.next()
+        if t.tag == Tag.Keyword && f.text[usize(t.start)..<usize(t.end)] == "as" {
+            out->push(Doc.Byte{ value: ' ' })
+            try f->take(mut out, Tag.Keyword, true)
+            out->push(Doc.Byte{ value: ' ' })
+            try f->take(mut out, Tag.Ident, true)
+        }
+        gap = Gap.None
+    }
+    for i, d in file.decls {
+        let first: bool = file.imports.len() == 0 && i == 0
+        let in_row: bool = i > 0 && decls_in_row(d, file.decls[i - 1])
+        if first {
+            gap = Gap.None
+        } else if in_row {
+            gap = Gap.Keep
+        } else {
+            gap = Gap.One
+        }
+        gap = f->own_line_comments(mut out, f.next().start, gap)
+        f.line_before(mut out, f.next().start, gap)
+        f->print_part(mut printer, own out)
+        out = List<Doc>.new()
+        match d {
+            ast::Decl.Enum => {
+                if d.value.key != null {
+                    var line = List<Doc>.new()
+                    try f->wire_mark(mut line, d.value.key)
+                    out->push(f->list(own line))
+                    f->own_line_comments(mut out, f.next().start, Gap.None)
+                    out->push(Doc.Hardline)
+                }
+            }
+            _ => {}
+        }
+        for m in decl_marks(file.decls, i) {
+            out->push(try f->mark(m))
+            f->own_line_comments(mut out, f.next().start, Gap.None)
+            out->push(Doc.Hardline)
+        }
+        try f->decl_prefix(mut out, decl_public(d), is_exported(d))
+        match d {
+            ast::Decl.Struct => {
+                out->push(
+                    try f->type_decl(
+                        file.arena,
+                        Tag.KwStruct,
+                        d.value.params,
+                        d.value.implements_,
+                        d.value.conditions,
+                        d.value.fields,
+                        Formatter.field_item,
+                    ),
+                )
+            }
+            ast::Decl.Enum => {
+                out->push(
+                    try f->type_decl(
+                        file.arena,
+                        Tag.KwEnum,
+                        d.value.params,
+                        d.value.implements_,
+                        d.value.conditions,
+                        d.value.variants,
+                        Formatter.variant_item,
+                    ),
+                )
+            }
+            ast::Decl.Interface => out->push(try f->interface_decl(d.value))
+            ast::Decl.Alias => try f->alias_decl(mut out, d.value)
+            ast::Decl.Const => out->push(try f->const_decl(file.arena, d.value))
+            ast::Decl.Func => out->push(try f->fn_decl(file.arena, d.value))
+            ast::Decl.Test => out->push(try f->test_decl(file.arena, d.value))
+            ast::Decl.Builtin => try f->builtin_decl(mut out, d.value)
+        }
+    }
+    f->own_line_comments(mut out, f.next().start, Gap.Keep)
+    out->push(Doc.Hardline)
+    f->print_part(mut printer, own out)
+}
+
+fn (f: mut Formatter)->print_part(printer: mut doc::Printer, out: own List<Doc>) {
+    let d: doc::Doc = f.docs->save(Layout.List, out)
+    printer->write(f.docs, f.text, d)
+    f.docs->clear()
+}
+
+fn decl_marks(decls: []ast::Decl, index: usize) []ast::Mark in decls {
+    let d: ast::Decl = decls[index]
+    match d {
+        ast::Decl.Struct => return d.value.marks
+        ast::Decl.Func => return d.value.marks
+        ast::Decl.Test => return d.value.marks
+        _ => return []
+    }
+}
+
+fn decls_in_row(a: ast::Decl, b: ast::Decl) bool {
+    match a {
+        ast::Decl.Const => {
+            match b {
+                ast::Decl.Const => return true
+                _ => return false
+            }
+        }
+        ast::Decl.Builtin => {
+            match b {
+                ast::Decl.Builtin => return true
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fn decl_public(d: ast::Decl) bool {
+    match d {
+        ast::Decl.Struct => return d.value.public
+        ast::Decl.Enum => return d.value.public
+        ast::Decl.Interface => return d.value.public
+        ast::Decl.Alias => return d.value.public
+        ast::Decl.Const => return d.value.public
+        ast::Decl.Func => return d.value.public
+        ast::Decl.Builtin => return d.value.public
+        ast::Decl.Test => return false
+    }
+}
+
+fn is_exported(d: ast::Decl) bool {
+    match d {
+        ast::Decl.Struct => return d.value.exported != null
+        ast::Decl.Func => return d.value.exported != null
+        ast::Decl.Const => return d.value.exported != null
+        _ => return false
+    }
+}
+
+fn (f: mut Formatter)->decl_prefix(out: mut List<Doc>, public: bool, exported: bool) !FormatError {
+    for present in [public, exported] {
+        if present {
+            try f->take(mut out, Tag.Keyword, true)
+            out->push(Doc.Byte{ value: ' ' })
+        }
+    }
+}
+
+fn (f: mut Formatter)->alias_decl(out: mut List<Doc>, a: ast::Alias) !FormatError {
+    try f->take(mut out, Tag.Ident, true)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Ident, true)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Equal, true)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->type_name(mut out, a.target.text)
+}
+
+fn (f: mut Formatter)->const_decl(a: ast::Arena, c: ast::Const) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->take(mut out, Tag.Keyword, true)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Ident, true)
+    if c.type_name != null {
+        try f->take(mut out, Tag.Colon, true)
+        out->push(Doc.Byte{ value: ' ' })
+        try f->type_name(mut out, c.type_name.text)
+    }
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Equal, true)
+    out->push(Doc.Byte{ value: ' ' })
+    out->push(try f->bracketed_value(a, c.value))
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->test_decl(a: ast::Arena, t: ast::Test) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->take(mut out, Tag.KwTest, true)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.String, true)
+    out->push(Doc.Byte{ value: ' ' })
+    if t.params.len() > 0 {
+        out->push(try f->bracket_list(a, t.params, true, Formatter.param_item))
+        out->push(Doc.Byte{ value: ' ' })
+    } else if f.next().tag == Tag.Lparen {
+        try f->take(mut out, Tag.Lparen, false)
+        try f->take(mut out, Tag.Rparen, false)
+    }
+    if t.panics != null {
+        try f->take(mut out, Tag.Ident, true)
+        out->push(Doc.Byte{ value: ' ' })
+        try f->take(mut out, Tag.String, true)
+        out->push(Doc.Byte{ value: ' ' })
+    }
+    out->push(try f->block(a, t.body))
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->type_decl<T>(
+    a: ast::Arena,
+    keyword: Tag,
+    params: []ast::TypeParam,
+    impls: []ast::Path,
+    conditions: []ast::Condition,
+    items: []T,
+    item: fn(mut Formatter, ast::Arena, mut List<Doc>, T) !FormatError,
+) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->type_head(mut out, keyword, params, impls, conditions, true)
+    if impls.len() == 0 {
+        out->push(Doc.Byte{ value: ' ' })
+    }
+    out->push(try f->members(a, items, item))
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->type_head(
+    out: mut List<Doc>,
+    keyword: Tag,
+    params: []ast::TypeParam,
+    impls: []ast::Path,
+    conditions: []ast::Condition,
+    brace: bool,
+) !FormatError {
+    try f->take(mut out, keyword, true)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Ident, true)
+    try f->type_params(mut out, params)
+    try f->implements_list(mut out, impls, conditions, brace)
+}
+
+fn (f: mut Formatter)->builtin_decl(out: mut List<Doc>, b: ast::Builtin) !FormatError {
+    try f->take(mut out, Tag.Ident, true)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->type_name(mut out, b.name.text)
+    try f->implements_list(mut out, b.implements_, b.conditions, false)
+}
+
+fn (f: mut Formatter)->implements_list(
+    out: mut List<Doc>,
+    impls: []ast::Path,
+    conditions: []ast::Condition,
+    brace: bool,
+) !FormatError {
+    if impls.len() == 0 {
+        return
+    }
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Keyword, true)
+    var items = List<Doc>.new()
+    for k, path in impls {
+        items->push(Doc.Line)
+        try f->path_doc(mut items, path)
+        for c in conditions {
+            if usize(c.on) != k {
+                continue
+            }
+            items->push(Doc.Byte{ value: ' ' })
+            let sep: Tag
+            if f.next().tag == Tag.KwIf {
+                sep = Tag.KwIf
+            } else {
+                sep = Tag.AmpAmp
+            }
+            try f->take(mut items, sep, true)
+            items->push(Doc.Byte{ value: ' ' })
+            try f->take(mut items, Tag.Ident, true)
+            for n, q in c.param.constraints {
+                if n == 0 {
+                    try f->take(mut items, Tag.Colon, true)
+                } else {
+                    items->push(Doc.Byte{ value: ' ' })
+                    try f->take(mut items, Tag.Amp, true)
+                }
+                items->push(Doc.Byte{ value: ' ' })
+                try f->path_doc(mut items, q)
+            }
+        }
+        if k + 1 < impls.len() {
+            try f->take(mut items, Tag.Comma, true)
+            f->trailing(mut items)
+        } else if f.next().tag == Tag.Comma {
+            try f->take(mut items, Tag.Comma, false)
+        }
+    }
+    items->push(Doc.IfBreak{ value: ',' })
+    var whole = List<Doc>.new()
+    whole->push(f.docs->save(Layout.Indent, items))
+    if brace {
+        whole->push(Doc.Line)
+    }
+    out->push(f.docs->save(Layout.Group, whole))
+}
+
+fn (f: mut Formatter)->members<T>(
+    a: ast::Arena,
+    items: []T,
+    item: fn(mut Formatter, ast::Arena, mut List<Doc>, T) !FormatError,
+) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->take(mut out, Tag.Lbrace, true)
+    if f.flat_members {
+        for k, value in items {
+            if k == 0 {
+                out->push(Doc.Byte{ value: ' ' })
+            } else {
+                out->push(f.docs->text(", "))
+            }
+            try item(mut f, a, mut out, value)
+            if f.next().tag == Tag.Comma {
+                try f->take(mut out, Tag.Comma, false)
+            }
+        }
+        if items.len() > 0 {
+            out->push(Doc.Byte{ value: ' ' })
+        }
+        try f->take(mut out, Tag.Rbrace, true)
+        return f->list(own out)
+    }
+    var body = List<Doc>.new()
+    var gap = Gap.None
+    for value in items {
+        gap = f->own_line_comments(mut body, f.next().start, gap)
+        f.line_before(mut body, f.next().start, gap)
+        var line = List<Doc>.new()
+        try item(mut f, a, mut line, value)
+        line->push(Doc.Byte{ value: ',' })
+        if f.next().tag == Tag.Comma {
+            try f->take(mut line, Tag.Comma, false)
+        }
+        body->push(f->list(own line))
+        gap = Gap.Keep
+    }
+    f->own_line_comments(mut body, f.next().start, gap)
+    if body.len() > 0 {
+        out->push(f.docs->save(Layout.Indent, body))
+        out->push(Doc.Hardline)
+    }
+    try f->take(mut out, Tag.Rbrace, true)
+    return f.docs->save(Layout.FromLine, out)
+}
+
+fn (f: mut Formatter)->field_item(
+    a: ast::Arena,
+    out: mut List<Doc>,
+    field: ast::Field,
+) !FormatError {
+    if field.public {
+        try f->take(mut out, Tag.Keyword, true)
+        out->push(Doc.Byte{ value: ' ' })
+    }
+    try f->take(mut out, Tag.Ident, true)
+    var rest: AfterColon = try f->colon(mut out)
+    if field.indirect_ {
+        try f->take(mut rest.docs, Tag.Keyword, true)
+        rest.docs->push(Doc.Byte{ value: ' ' })
+    }
+    try f->type_name(mut rest.docs, field.type_name.text)
+    if field.default != null {
+        rest.docs->push(Doc.Byte{ value: ' ' })
+        try f->take(mut rest.docs, Tag.Equal, true)
+        rest.docs->push(Doc.Byte{ value: ' ' })
+        rest.docs->push(try f->bracketed_value(a, field.default))
+    }
+    if field.key != null {
+        rest.docs->push(Doc.Byte{ value: ' ' })
+        try f->wire_mark(mut rest.docs, field.key)
+    }
+    f->end_colon(mut out, own rest)
+}
+
+fn (f: mut Formatter)->variant_item(
+    a: ast::Arena,
+    out: mut List<Doc>,
+    variant: ast::Variant,
+) !FormatError {
+    try f->take(mut out, Tag.Ident, true)
+    if variant.value != null {
+        out->push(Doc.Byte{ value: ' ' })
+        try f->wire_mark(mut out, variant.value)
+    }
+    if variant.fields.len() == 0 {
+        return
+    }
+    out->push(Doc.Byte{ value: ' ' })
+    out->push(try f->members(a, variant.fields, Formatter.field_item))
+}
+
+fn (f: mut Formatter)->interface_decl(it: ast::Interface) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->interface_head(mut out, it)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Lbrace, true)
+    var body = List<Doc>.new()
+    var gap = Gap.None
+    for fun in it.fns {
+        gap = f->own_line_comments(mut body, f.next().start, gap)
+        f.line_before(mut body, f.next().start, gap)
+        var head = List<Doc>.new()
+        try f->fn_head(mut head, fun)
+        body->push(f->list(own head))
+        gap = Gap.Keep
+    }
+    f->own_line_comments(mut body, f.next().start, gap)
+    if body.len() > 0 {
+        out->push(f.docs->save(Layout.Indent, body))
+        out->push(Doc.Hardline)
+    }
+    try f->take(mut out, Tag.Rbrace, true)
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->interface_head(out: mut List<Doc>, it: ast::Interface) !FormatError {
+    try f->take(mut out, Tag.Keyword, true)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Ident, true)
+    if it.extends_.len() > 0 {
+        out->push(Doc.Byte{ value: ' ' })
+        try f->take(mut out, Tag.Keyword, true)
+        for k, path in it.extends_ {
+            if k > 0 {
+                try f->take(mut out, Tag.Comma, true)
+            }
+            out->push(Doc.Byte{ value: ' ' })
+            try f->path_doc(mut out, path)
+        }
+    }
+}
+
+fn (f: mut Formatter)->path_doc(out: mut List<Doc>, p: ast::Path) !FormatError {
+    try f->take(mut out, Tag.Ident, true)
+    for _ in 1..<p.segments {
+        try f->take(mut out, Tag.ColonColon, true)
+        try f->take(mut out, Tag.Ident, true)
+    }
+}
+
+fn (f: mut Formatter)->fn_decl(a: ast::Arena, fun: ast::Fn) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->fn_head(mut out, fun)
+    if !fun.bodyless {
+        out->push(Doc.Byte{ value: ' ' })
+        out->push(try f->block(a, fun.body))
+    }
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->fn_head(out: mut List<Doc>, fun: ast::Fn) !FormatError {
+    let keyword: Tag
+    if fun.iterator_ {
+        keyword = Tag.Keyword
+    } else {
+        keyword = Tag.KwFn
+    }
+    try f->take(mut out, keyword, true)
+    out->push(Doc.Byte{ value: ' ' })
+    var first: usize = 0
+    if fun.operator != null {
+        let binary: bool = fun.operator.binary() != null
+        if binary {
+            try f->take(mut out, Tag.Lparen, true)
+            out->push(try f->param(fun.params[0]))
+            try f->take(mut out, Tag.Rparen, true)
+            out->push(Doc.Byte{ value: ' ' })
+            first = 1
+        }
+        try f->take(mut out, fun.operator.token(), true)
+        if binary {
+            out->push(Doc.Byte{ value: ' ' })
+        }
+    } else if fun.on_value {
+        try f->take(mut out, Tag.Lparen, true)
+        out->push(try f->param(fun.params[0]))
+        try f->take(mut out, Tag.Rparen, true)
+        let sep: Tag
+        if fun.arrow {
+            sep = Tag.Arrow
+        } else {
+            sep = Tag.Dot
+        }
+        try f->take(mut out, sep, true)
+        first = 1
+    } else if fun.owner != null {
+        try f->type_name(mut out, fun.owner.text)
+        try f->take(mut out, Tag.Dot, true)
+    }
+    if fun.operator == null {
+        try f->take(mut out, Tag.Ident, true)
+    }
+    try f->type_params(mut out, fun.type_params)
+    out->push(
+        try f->bracket_list(ast::Arena.new(), fun.params[first..], true, Formatter.param_item),
+    )
+    if fun.ret != null {
+        out->push(Doc.Byte{ value: ' ' })
+        try f->place_type(mut out, fun.ret.text, fun.place)
+    }
+    if fun.view != null {
+        out->push(Doc.Byte{ value: ' ' })
+        try f->take(mut out, Tag.KwIn, true)
+        out->push(Doc.Byte{ value: ' ' })
+        try f->take(mut out, Tag.Ident, true)
+    }
+}
+
+fn (f: mut Formatter)->place_type(
+    out: mut List<Doc>,
+    text: String,
+    place: ?ast::Place,
+) !FormatError {
+    if place != null {
+        if place.maybe {
+            try f->take(mut out, Tag.Question, true)
+        }
+        try f->take(mut out, Tag.Keyword, true)
+        out->push(Doc.Byte{ value: ' ' })
+        if place.maybe {
+            try f->type_name(mut out, text[1..])
+        } else {
+            try f->type_name(mut out, text)
+        }
+    } else {
+        try f->type_name(mut out, text)
+    }
+}
+
+fn (f: mut Formatter)->param(p: ast::Param) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->take(mut out, Tag.Ident, true)
+    var rest: AfterColon = try f->colon(mut out)
+    if p.mode != null {
+        try f->take(mut rest.docs, Tag.Keyword, true)
+        rest.docs->push(Doc.Byte{ value: ' ' })
+    }
+    try f->type_name(mut rest.docs, p.type_name.text)
+    f->end_colon(mut out, own rest)
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->type_params(out: mut List<Doc>, params: []ast::TypeParam) !FormatError {
+    if params.len() == 0 {
+        return
+    }
+    try f->take(mut out, Tag.Less, true)
+    for k, tp in params {
+        if k > 0 {
+            try f->take(mut out, Tag.Comma, true)
+            out->push(Doc.Byte{ value: ' ' })
+        }
+        try f->take(mut out, Tag.Ident, true)
+        for n, c in tp.constraints {
+            if n == 0 {
+                try f->take(mut out, Tag.Colon, true)
+            } else {
+                out->push(Doc.Byte{ value: ' ' })
+                try f->take(mut out, Tag.Amp, true)
+            }
+            out->push(Doc.Byte{ value: ' ' })
+            try f->path_doc(mut out, c)
+        }
+    }
+    try f->take(mut out, Tag.Greater, true)
+}
+
+enum TypeGroup {
+    Both,
+    Canonical,
+    Source {
+        kept: bool,
+    },
+}
+
+fn (f: mut Formatter)->type_name(out: mut List<Doc>, written: String) !FormatError {
+    var at: usize = 0
+    var cur = List<Doc>.new()
+    var parents = List<List<Doc>>.new()
+    var groups = List<TypeGroup>.new()
+    for at < written.len() || groups.len() > 0 {
+        let c: u8 = written.get(at) ?? 0
+        let t: Token = f.next()
+        if c == ' ' {
+            cur->push(Doc.Byte{ value: ' ' })
+            at += 1
+        } else if c == '(' || t.tag == Tag.Lparen {
+            var close: usize = f.ti
+            if t.tag == Tag.Lparen && (c == '(' || f.ci < f.comments.len()) {
+                close = f.closing(f.ti)
+            }
+            let order: i32
+            if c != '(' {
+                order = 1
+            } else if t.tag != Tag.Lparen {
+                order = -1
+            } else {
+                order = f.type_group_order(close, written[at..])
+            }
+            if order == 0 {
+                try f->take(mut cur, Tag.Lparen, true)
+                groups->push(TypeGroup.Both)
+                at += 1
+            } else if order < 0 {
+                cur->push(Doc.Byte{ value: '(' })
+                groups->push(TypeGroup.Canonical)
+                at += 1
+            } else {
+                let keep: bool = f.comment_in(t.start, f.tokens[close].start)
+                try f->take(mut cur, Tag.Lparen, keep)
+                groups->push(TypeGroup.Source{ kept: keep })
+                if keep {
+                    parents->push(own cur)
+                    cur = List<Doc>.from([Doc.Softline])
+                }
+            }
+        } else if c == ')' || t.tag == Tag.Rparen {
+            let group: ?TypeGroup = groups->pop()
+            if group == null {
+                return FormatError.Mismatch
+            }
+            match group {
+                TypeGroup.Both => {
+                    if c != ')' {
+                        return FormatError.Mismatch
+                    }
+                    try f->take(mut cur, Tag.Rparen, true)
+                    at += 1
+                }
+                TypeGroup.Canonical => {
+                    if c != ')' {
+                        return FormatError.Mismatch
+                    }
+                    cur->push(Doc.Byte{ value: ')' })
+                    at += 1
+                }
+                TypeGroup.Source => {
+                    if group.kept {
+                        f->pending(mut cur)
+                        let close: doc::Doc = try f->token(Tag.Rparen)
+                        let inner: doc::Doc = f.docs->save(Layout.Indent, cur)
+                        let joined: doc::Doc = f.docs->save(
+                            Layout.Group,
+                            [inner, Doc.Softline, close],
+                        )
+                        let parent: ?List<doc::Doc> = parents->pop()
+                        if parent == null {
+                            return FormatError.Mismatch
+                        }
+                        cur = own parent
+                        cur->push(joined)
+                    } else {
+                        try f->take(mut cur, Tag.Rparen, false)
+                    }
+                }
+            }
+        } else {
+            let text: String = f.text[usize(t.start)..<usize(t.end)]
+            let len: usize = text.len()
+            if c == 0 || len == 0 || !written[at..].starts_with(text) {
+                return FormatError.Mismatch
+            }
+            try f->take(mut cur, t.tag, true)
+            at += len
+            if t.tag == Tag.KwFn && written.get(at) == '(' {
+                at += try f->fn_type_params(mut cur, written[at..])
+            }
+        }
+    }
+    out->append(own cur)
+}
+
+fn (f: Formatter).type_group_order(close: usize, written: String) i32 {
+    var source_len: u32 = 0
+    for t in f.tokens[(f.ti + 1)..<close] {
+        if t.tag != Tag.Lparen && t.tag != Tag.Rparen && t.tag != Tag.Comma {
+            source_len += t.end - t.start
+        }
+    }
+    var canonical_len: u32 = 0
+    var depth: usize = 0
+    for c in written.bytes() {
+        match c {
+            '(' => depth += 1
+            ')' => {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+            ' ', ',' => {}
+            _ => canonical_len += 1
+        }
+    }
+    if source_len < canonical_len {
+        return -1
+    }
+    if source_len > canonical_len {
+        return 1
+    }
+    return 0
+}
+
+fn (f: mut Formatter)->fn_type_params(out: mut List<Doc>, written: String) usize!FormatError {
+    var items = List<String>.new()
+    var start: usize = 1
+    var depth: usize = 0
+    for at in 1..<written.len() {
+        let c: u8 = written[at]
+        if depth == 0 && (c == ',' || c == ')') {
+            if at > start {
+                items->push(written[start..<at].clone())
+            }
+            if c == ')' {
+                out->push(
+                    try f->bracket_list(ast::Arena.new(), items, true, Formatter.fn_type_item),
+                )
+                return at + 1
+            }
+            start = at + 2
+        } else if c == '(' || c == '<' {
+            depth += 1
+        } else if c == ')' || c == '>' {
+            depth -= 1
+        }
+    }
+    return FormatError.Mismatch
+}
+
+fn (f: mut Formatter)->fn_type_item(_: ast::Arena, text: String) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->type_name(mut out, text)
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->type_args(
+    a: ast::Arena,
+    out: mut List<Doc>,
+    args: ?ast::Ref<ast::TypeArgs>,
+) !FormatError {
+    if args == null {
+        return
+    }
+    let t: ast::TypeArgs = a.type_args.get(args)
+    if t.colons {
+        try f->take(mut out, Tag.ColonColon, true)
+    }
+    try f->type_name(mut out, t.text)
+}
+
+fn (f: Formatter).closing(open: usize) usize {
+    var depth: usize = 0
+    for i in open..<f.tokens.len() {
+        let t: lexer::Token = f.tokens[i]
+        if t.tag == Tag.Lparen {
+            depth += 1
+        }
+        if t.tag == Tag.Rparen {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+    }
+    return f.tokens.len() - 1
+}
+
+fn (f: Formatter).comment_in(from: u32, to: u32) bool {
+    for c in f.comments[f.ci..] {
+        if c.start >= to {
+            return false
+        }
+        if c.start >= from {
+            return true
+        }
+    }
+    return false
+}
+
+fn (f: mut Formatter)->mark(m: ast::Mark) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->take(mut out, Tag.Hash, true)
+    try f->take(mut out, Tag.Ident, true)
+    if m.parens {
+        out->push(try f->bracket_list(ast::Arena.new(), m.args, true, Formatter.mark_item))
+    }
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->wire_mark(out: mut List<Doc>, w: ast::WireMark) !FormatError {
+    try f->take(mut out, Tag.Hash, true)
+    try f->take(mut out, Tag.Ident, true)
+    try f->take(mut out, Tag.Lparen, true)
+    try f->take(mut out, Tag.String, true)
+    if w.omit_null {
+        try f->take(mut out, Tag.Comma, true)
+        out->push(Doc.Byte{ value: ' ' })
+        try f->take(mut out, Tag.Ident, true)
+    }
+    try f->take(mut out, Tag.Rparen, true)
+}
+
+fn (f: mut Formatter)->mark_item(_: ast::Arena, arg: ast::MarkArg) Doc!FormatError {
+    var out = List<Doc>.new()
+    try f->take(mut out, Tag.Ident, true)
+    if arg.text != null {
+        try f->take(mut out, Tag.Colon, true)
+        out->push(Doc.Byte{ value: ' ' })
+        try f->take(mut out, Tag.String, true)
+    }
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->param_item(_: ast::Arena, p: ast::Param) Doc!FormatError {
+    return try f->param(p)
+}
+
+fn (f: mut Formatter)->arg_item(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    return try f->whole_value(a, e, ValueLayout.Enclosed)
+}
+
+fn (f: mut Formatter)->go_short(a: ast::Arena, out: mut List<Doc>, l: ast::Local) !FormatError {
+    if l.go == null || l.value == null {
+        return FormatError.Mismatch
+    }
+    let g: ast::Go = a.go.get(l.go)
+    let folded: bool = g.header != null && g.check != null
+    if folded {
+        try f->take(mut out, Tag.KwIf, true)
+        out->push(Doc.Byte{ value: ' ' })
+    }
+    var count: usize = g.more.len()
+    if !folded || (g.header != null && l.name.start != g.header.at) {
+        count += 1
+    }
+    for k in 0..<count {
+        if k > 0 {
+            try f->take(mut out, Tag.Comma, true)
+            out->push(Doc.Byte{ value: ' ' })
+        }
+        try f->take(mut out, Tag.Ident, true)
+    }
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Colon, true)
+    try f->take(mut out, Tag.Equal, true)
+    out->push(Doc.Byte{ value: ' ' })
+    out->push(try f->bracketed_value(a, l.value))
+    if g.header != null {
+        try f->take(mut out, Tag.Semicolon, true)
+        out->push(Doc.Byte{ value: ' ' })
+    }
+    let check: ?ast::GoCheck = g.check
+    if check == null {
+        return
+    }
+    if !folded {
+        out->push(Doc.Hardline)
+        try f->take(mut out, Tag.KwIf, true)
+        out->push(Doc.Byte{ value: ' ' })
+    }
+    for tag in [Tag.Ident, Tag.BangEqual, Tag.Ident] {
+        try f->take(mut out, tag, true)
+        out->push(Doc.Byte{ value: ' ' })
+    }
+    var test_ = List<Doc>.new()
+    try f->take(mut test_, Tag.Lbrace, true)
+    var ret = List<Doc>.from([Doc.Hardline])
+    try f->take(mut ret, Tag.KwReturn, true)
+    ret->push(Doc.Byte{ value: ' ' })
+    if check.zero != null {
+        ret->push(try f->bracketed_value(a, check.zero))
+        try f->take(mut ret, Tag.Comma, true)
+        ret->push(Doc.Byte{ value: ' ' })
+    }
+    try f->take(mut ret, Tag.Ident, true)
+    test_->push(f.docs->save(Layout.Indent, ret))
+    test_->push(Doc.Hardline)
+    try f->take(mut test_, Tag.Rbrace, true)
+    out->push(f.docs->save(Layout.FromLine, test_))
+}
+
+struct BlockFrame {
+    span: ?ast::Stmts,
+    at: usize = 0,
+    was: bool,
+    gap: Gap = Gap.None,
+    out: List<Doc>,
+    body: List<Doc> = List<Doc>.new(),
+}
+
+struct IfFrame {
+    branch: usize = 0,
+    out: List<Doc> = List<Doc>.new(),
+}
+
+enum BlockWork {
+    Block {
+        frame: BlockFrame,
+    },
+    If {
+        expr: ast::ExprRef,
+        frame: IfFrame,
+    },
+}
+
+fn (f: mut Formatter)->block(a: ast::Arena, stmts: ast::Stmts) Doc!FormatError {
+    return try f->block_stmts(a, a.stmts(stmts))
+}
+
+fn (f: mut Formatter)->open_block(span: ?ast::Stmts) BlockFrame!FormatError {
+    let was: bool = f->bracketed()
+    var out = List<Doc>.new()
+    try f->take(mut out, Tag.Lbrace, true)
+    return BlockFrame{ span: span, was: was, out: own out, .. }
+}
+
+fn (f: mut Formatter)->close_block(frame: own BlockFrame) Doc!FormatError {
+    f->own_line_comments(mut frame.body, f.next().start, frame.gap)
+    if frame.body.len() > 0 {
+        frame.out->push(f.docs->save(Layout.Indent, frame.body))
+        frame.out->push(Doc.Hardline)
+    }
+    try f->take(mut frame.out, Tag.Rbrace, true)
+    f.in_header = frame.was
+    return f.docs->save(Layout.FromLine, frame.out)
+}
+
+fn (f: mut Formatter)->block_stmts(a: ast::Arena, root_stmts: []ast::Stmt) Doc!FormatError {
+    var work = List<BlockWork>.new()
+    work->push(BlockWork.Block{ frame: try f->open_block(null) })
+    var completed: ?Doc = null
+    for let task = work->pop() {
+        match task {
+            BlockWork.Block => {
+                var frame: BlockFrame = own task.frame
+                if completed != null {
+                    frame.body->push(completed)
+                    completed = null
+                }
+                let stmts: []ast::Stmt
+                if frame.span != null {
+                    stmts = a.stmts(frame.span)
+                } else {
+                    stmts = root_stmts
+                }
+                let next: ?ast::ExprRef = try f->block_next(a, mut frame, stmts)
+                if next == null {
+                    completed = try f->close_block(own frame)
+                } else {
+                    work->push(BlockWork.Block{ frame: own frame })
+                    work->push(BlockWork.If{ expr: next, frame: IfFrame{ .. } })
+                }
+            }
+            BlockWork.If => {
+                var frame: IfFrame = own task.frame
+                if completed != null {
+                    frame.out->push(completed)
+                    completed = null
+                }
+                let k: ast::ExprKind = a.expr(task.expr).kind
+                match k {
+                    ast::ExprKind.If => {
+                        let body: ?ast::Stmts = try f->if_next(a, k.value, mut frame)
+                        if body == null {
+                            completed = f->list(own frame.out)
+                        } else {
+                            work->push(BlockWork.If{ expr: task.expr, frame: own frame })
+                            work->push(BlockWork.Block{ frame: try f->open_block(body) })
+                        }
+                    }
+                    _ => return FormatError.Mismatch
+                }
+            }
+        }
+    }
+    if completed == null {
+        return FormatError.Mismatch
+    }
+    return completed
+}
+
+fn (f: mut Formatter)->block_next(
+    a: ast::Arena,
+    frame: mut BlockFrame,
+    stmts: []ast::Stmt,
+) ?ast::ExprRef!FormatError {
+    for frame.at < stmts.len() {
+        let s: ast::Stmt = stmts[frame.at]
+        frame.at += 1
+        match s {
+            ast::Stmt.Local => {
+                if s.value.go != null {
+                    let g: ast::Go = a.go.get(s.value.go)
+                    if g.header != null && g.check == null {
+                        continue
+                    }
+                }
+            }
+            _ => {}
+        }
+        frame.gap = f->own_line_comments(mut frame.body, f.next().start, frame.gap)
+        f.line_before(mut frame.body, f.next().start, frame.gap)
+        frame.gap = Gap.Keep
+        match s {
+            ast::Stmt.Expr => {
+                match a.expr(s.value).kind {
+                    ast::ExprKind.If => return s.value
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        frame.body->push(try f->stmt(a, s))
+    }
+    return null
+}
+
+fn (f: mut Formatter)->stmt(a: ast::Arena, s: ast::Stmt) Doc!FormatError {
+    var out = List<Doc>.new()
+    match s {
+        ast::Stmt.Expr => return try f->expr_stmt(a, s.value)
+        ast::Stmt.For => return try f->for_stmt(a, s.value)
+        ast::Stmt.Break => return try f->token(Tag.KwBreak)
+        ast::Stmt.Continue => return try f->token(Tag.KwContinue)
+        ast::Stmt.Panic => {
+            for tag in [Tag.KwPanic, Tag.Lparen, Tag.String, Tag.Rparen] {
+                out->push(try f->token(tag))
+            }
+        }
+        ast::Stmt.DebugPrint => {
+            out->push(try f->token(Tag.Keyword))
+            out->push(try f->arg_list(a, [s.value.value], false, s.value.end))
+        }
+        ast::Stmt.Unsafe => {
+            out->push(try f->token(Tag.Keyword))
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->block(a, s.value.body.stmts))
+        }
+        ast::Stmt.Taskgroup => {
+            let group: ast::TaskGroup = s.value
+            try f->take(mut out, Tag.Keyword, true)
+            out->push(Doc.Byte{ value: ' ' })
+            try f->take(mut out, Tag.Lparen, true)
+            let was: bool = f->bracketed()
+            out->push(try f->whole_value(a, group.cap, ValueLayout.Bare))
+            if group.limit != null {
+                try f->take(mut out, Tag.Comma, true)
+                out->push(Doc.Byte{ value: ' ' })
+                try f->take(mut out, Tag.Ident, true)
+                try f->take(mut out, Tag.Colon, true)
+                out->push(Doc.Byte{ value: ' ' })
+                out->push(try f->closed_value(a, group.limit))
+            }
+            f.in_header = was
+            try f->take(mut out, Tag.Rparen, true)
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->block(a, group.body.stmts))
+        }
+        ast::Stmt.Lock => {
+            try f->take(mut out, Tag.Keyword, true)
+            out->push(Doc.Byte{ value: ' ' })
+            if s.value.mut_ != null {
+                try f->take(mut out, Tag.Keyword, true)
+                out->push(Doc.Byte{ value: ' ' })
+            }
+            out->push(try f->header(a, s.value.mutex))
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->block(a, s.value.body.stmts))
+        }
+        ast::Stmt.Hold => {
+            try f->take(mut out, Tag.Keyword, true)
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->header(a, s.value.value))
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->block(a, s.value.body.stmts))
+        }
+        ast::Stmt.Local => try f->local(a, mut out, s.value)
+        ast::Stmt.Assign => {
+            let assign: ast::Assign = s.value
+            out->push(try f->expr(a, assign.target))
+            if assign.go_more != null {
+                for t in a.go_more.get(assign.go_more).targets {
+                    try f->take(mut out, Tag.Comma, true)
+                    out->push(Doc.Byte{ value: ' ' })
+                    out->push(try f->expr(a, t))
+                }
+            }
+            out->push(Doc.Byte{ value: ' ' })
+            let tag: Tag
+            if assign.op != null {
+                let op: ?lexer::Tag = assign.op.syntax().assignment
+                if op == null {
+                    return FormatError.Mismatch
+                }
+                tag = op
+            } else {
+                tag = Tag.Equal
+            }
+            try f->take(mut out, tag, true)
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->bracketed_value(a, assign.value))
+            if assign.go_more != null {
+                for v in a.go_more.get(assign.go_more).values {
+                    try f->take(mut out, Tag.Comma, true)
+                    out->push(Doc.Byte{ value: ' ' })
+                    out->push(try f->bracketed_value(a, v))
+                }
+            }
+        }
+        ast::Stmt.Yield => {
+            try f->take(mut out, Tag.Keyword, true)
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->bracketed_value(a, s.value.value))
+        }
+        ast::Stmt.Ret => {
+            let r: ast::Return = s.value
+            try f->take(mut out, Tag.KwReturn, true)
+            if r.value != null {
+                out->push(Doc.Byte{ value: ' ' })
+                out->push(try f->bracketed_value(a, r.value))
+            }
+            for v in r.go_more {
+                try f->take(mut out, Tag.Comma, true)
+                out->push(Doc.Byte{ value: ' ' })
+                out->push(try f->bracketed_value(a, v))
+            }
+        }
+    }
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->local(a: ast::Arena, out: mut List<Doc>, l: ast::Local) !FormatError {
+    if l.go != null {
+        try f->go_short(a, mut out, l)
+        return
+    }
+    let tag: Tag
+    if l.mutable {
+        tag = Tag.KwVar
+    } else {
+        tag = Tag.KwLet
+    }
+    try f->take(mut out, tag, true)
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Ident, true)
+    let typed: ?Typed = f.typed_literal(a, l)
+    if typed != null {
+        try f->typed_local(a, mut out, l, typed)
+        return
+    }
+    if l.type_name != null {
+        try f->take(mut out, Tag.Colon, true)
+        out->push(Doc.Byte{ value: ' ' })
+        try f->place_type(mut out, l.type_name.text, l.place)
+    }
+    if l.value == null {
+        return
+    }
+    out->push(Doc.Byte{ value: ' ' })
+    try f->take(mut out, Tag.Equal, true)
+    out->push(Doc.Byte{ value: ' ' })
+    out->push(try f->bracketed_value(a, l.value))
+}
+
+fn (f: Formatter).typed_literal(a: ast::Arena, l: ast::Local) ?Typed {
+    let value: ?ast::ExprRef = l.value
+    if value == null {
+        return null
+    }
+    let typed: ?Typed = literal_typed(a, l.type_name, value)
+    if typed == null {
+        return null
+    }
+    for c in f.comments[f.ci..] {
+        if c.start >= a.expr(value).end {
+            break
+        }
+        if c.start >= l.name.start {
+            return null
+        }
+    }
+    return typed
+}
+
+fn (f: mut Formatter)->typed_local(
+    a: ast::Arena,
+    out: mut List<Doc>,
+    l: ast::Local,
+    typed: Typed,
+) !FormatError {
+    var dropped = List<Doc>.new()
+    if l.type_name != null {
+        try f->take(mut out, Tag.Colon, true)
+    } else {
+        out->push(Doc.Byte{ value: ':' })
+    }
+    out->push(Doc.Byte{ value: ' ' })
+    if l.type_name != null {
+        try f->type_name(mut out, l.type_name.text)
+    }
+    let eq: doc::Doc = try f->token(Tag.Equal)
+    for _ in 0..<typed.depth {
+        try f->take(mut dropped, Tag.Lparen, false)
+    }
+    if l.type_name != null {
+        try f->type_name(mut dropped, typed.name)
+    } else {
+        try f->type_name(mut out, typed.name)
+    }
+    out->append([Doc.Byte{ value: ' ' }, eq, Doc.Byte{ value: ' ' }])
+    try f->take(mut dropped, Tag.Lparen, false)
+    out->push(try f->bracketed_value(a, typed.arg))
+    if f.next().tag == Tag.Comma {
+        try f->take(mut dropped, Tag.Comma, false)
+    }
+    try f->take(mut dropped, Tag.Rparen, false)
+    for _ in 0..<typed.depth {
+        try f->take(mut dropped, Tag.Rparen, false)
+    }
+}
+
+fn (f: mut Formatter)->for_stmt(a: ast::Arena, l: ast::For) Doc!FormatError {
+    let was: bool = f.in_header
+    f.in_header = true
+    var out = List<Doc>.new()
+    try f->take(mut out, Tag.KwFor, true)
+    out->push(Doc.Byte{ value: ' ' })
+    let head: ?ast::Local = l.pull(a)
+    if head != null {
+        try f->local(a, mut out, head)
+        out->push(Doc.Byte{ value: ' ' })
+        f.in_header = false
+        out->push(try f->block_stmts(a, a.stmts(l.body.stmts)[2..]))
+    } else {
+        let h: ast::ForHeader = l.header
+        match h {
+            ast::ForHeader.Endless => {}
+            ast::ForHeader.Cond => {
+                out->push(try f->bracketed_value(a, h.value))
+                out->push(Doc.Byte{ value: ' ' })
+            }
+            ast::ForHeader.Range => {
+                let r: ast::Range = h.value
+                try f->take(mut out, Tag.Ident, true)
+                out->push(Doc.Byte{ value: ' ' })
+                try f->take(mut out, Tag.KwIn, true)
+                out->push(Doc.Byte{ value: ' ' })
+                let layout: BoundLayout
+                if r.reversed {
+                    try f->take(mut out, Tag.Lparen, true)
+                    layout = BoundLayout.Enclosed
+                } else {
+                    layout = BoundLayout.Value
+                }
+                out->push(try f->bound(a, r.start, layout))
+                let tag: Tag
+                if r.inclusive {
+                    tag = Tag.DotDotEqual
+                } else {
+                    tag = Tag.DotDotLess
+                }
+                try f->take(mut out, tag, true)
+                out->push(try f->bound(a, r.end, layout))
+                if r.reversed {
+                    for t in [Tag.Rparen, Tag.Dot, Tag.Ident, Tag.Lparen, Tag.Rparen] {
+                        try f->take(mut out, t, true)
+                    }
+                }
+                out->push(Doc.Byte{ value: ' ' })
+            }
+            ast::ForHeader.Each => try f->each(a, mut out, h.value)
+        }
+        f.in_header = was
+        out->push(try f->block(a, l.body.stmts))
+    }
+    f.in_header = was
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->each(a: ast::Arena, out: mut List<Doc>, x: ast::Each) !FormatError {
+    if x.go_range != null {
+        if x.item.start < x.go_range {
+            if x.position != null {
+                try f->take(mut out, Tag.Ident, true)
+                try f->take(mut out, Tag.Comma, true)
+                out->push(Doc.Byte{ value: ' ' })
+            }
+            try f->take(mut out, Tag.Ident, true)
+            out->push(Doc.Byte{ value: ' ' })
+            try f->take(mut out, Tag.Colon, true)
+            try f->take(mut out, Tag.Equal, true)
+            out->push(Doc.Byte{ value: ' ' })
+        }
+        try f->take(mut out, Tag.Ident, true)
+        out->push(Doc.Byte{ value: ' ' })
+    } else {
+        let position: ?ast::Name = x.position
+        let first: u32
+        if position == null {
+            first = x.item.start
+        } else {
+            first = position.start
+        }
+        let lead_mut: bool = x.mut_ != null && x.mut_ < first
+        let in_mut: bool = x.mut_ != null && x.mut_ > x.item.start
+        if lead_mut {
+            try f->take(mut out, Tag.Keyword, true)
+            out->push(Doc.Byte{ value: ' ' })
+        }
+        if position != null {
+            try f->take(mut out, Tag.Ident, true)
+            try f->take(mut out, Tag.Comma, true)
+            out->push(Doc.Byte{ value: ' ' })
+        }
+        if x.mut_ != null && !lead_mut && !in_mut {
+            try f->take(mut out, Tag.Keyword, true)
+            out->push(Doc.Byte{ value: ' ' })
+        }
+        try f->take(mut out, Tag.Ident, true)
+        out->push(Doc.Byte{ value: ' ' })
+        try f->take(mut out, Tag.KwIn, true)
+        out->push(Doc.Byte{ value: ' ' })
+        if in_mut {
+            try f->take(mut out, Tag.Keyword, true)
+            out->push(Doc.Byte{ value: ' ' })
+        }
+    }
+    out->push(try f->bracketed_value(a, x.items))
+    out->push(Doc.Byte{ value: ' ' })
+}
+
+enum BoundLayout {
+    Value,
+    Enclosed,
+    Pattern,
+}
+
+enum ValueLayout implements std::Equality {
+    Bare,
+    Enclosed,
+}
+
+fn (f: mut Formatter)->bound(a: ast::Arena, e: ast::ExprRef, layout: BoundLayout) Doc!FormatError {
+    if range_bound_needs_parens(e, a) {
+        return try f->paren(a, e)
+    }
+    match layout {
+        BoundLayout.Value => return try f->bracketed_value(a, e)
+        BoundLayout.Enclosed => return try f->value_layout(a, e)
+        BoundLayout.Pattern => return try f->closed_value(a, e)
+    }
+}
+
+fn (f: mut Formatter)->header(a: ast::Arena, cond: ast::ExprRef) Doc!FormatError {
+    let was: bool = f.in_header
+    f.in_header = true
+    let result: Doc!FormatError = f->bracketed_value(a, cond)
+    f.in_header = was
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (f: mut Formatter)->bracketed() bool {
+    let was: bool = f.in_header
+    f.in_header = false
+    return was
+}
+
+fn (f: mut Formatter)->bracketed_value(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    let inner: ast::ExprRef = e.strip_parens(a)
+    if e != inner && f.comment_needs_parens(a.expr(e), a.expr(inner)) {
+        return try f->paren(a, e)
+    }
+    return try f->value_layout(a, e)
+}
+
+fn (f: mut Formatter)->value_layout(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    if (f.in_header || has_method_chain(a, e)) && f.comment_before_close(a, e) {
+        return try f->paren(a, e)
+    }
+    var inner: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(inner).kind
+        match k {
+            ast::ExprKind.Try => inner = k.value.strip_parens(a)
+            ast::ExprKind.Spawn => inner = k.value.strip_parens(a)
+            _ => break
+        }
+    }
+    let k: ast::ExprKind = a.expr(inner).kind
+    match k {
+        ast::ExprKind.Call,
+        ast::ExprKind.PathCall,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.StructLit,
+        ast::ExprKind.ArrayLit,
+        ast::ExprKind.If,
+        ast::ExprKind.Match,
+        ast::ExprKind.Anon => return try f->whole_value(a, e, ValueLayout.Bare)
+        ast::ExprKind.Index => {
+            if has_method_chain(a, k.index) {
+                return try f->whole_value(a, e, ValueLayout.Bare)
+            }
+        }
+        _ => {
+            if !can_break(a, inner) {
+                return try f->whole_value(a, e, ValueLayout.Bare)
+            }
+        }
+    }
+    let contents: doc::Doc = try f->whole_value(a, e, ValueLayout.Bare)
+    return f->wrap_broken(contents)
+}
+
+fn (f: mut Formatter)->wrap_broken(contents: Doc) Doc {
+    let nested: doc::Doc = f.docs->save(Layout.Indent, [Doc.Softline, contents])
+    return f.docs->save(
+        Layout.Group,
+        [Doc.IfBreak{ value: '(' }, nested, Doc.Softline, Doc.IfBreak{ value: ')' }],
+    )
+}
+
+fn (f: Formatter).comment_needs_parens(e: ast::Expr, inner: ast::Expr) bool {
+    var i: usize = f.ti
+    var depth: usize = 0
+    for c in f.comments[f.ci..] {
+        if c.start < e.start {
+            continue
+        }
+        if c.start >= inner.end {
+            break
+        }
+        for f.tokens[i].start < c.start {
+            let t: lexer::Token = f.tokens[i]
+            i += 1
+            if t.start < inner.start {
+                continue
+            }
+            if is_open(t.tag) || t.tag == Tag.Lbrace {
+                depth += 1
+            }
+            if is_close(t.tag) {
+                depth -= 1
+            }
+        }
+        if depth == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+fn (f: mut Formatter)->closed_value(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    if f.comment_before_close(a, e) {
+        return try f->paren(a, e)
+    }
+    return try f->whole_value(a, e, ValueLayout.Bare)
+}
+
+fn (f: Formatter).comment_before_close(a: ast::Arena, e: ast::ExprRef) bool {
+    let inner: ast::ExprRef = e.strip_parens(a)
+    return e != inner && f.comment_in(a.expr(inner).end, a.expr(e).end)
+}
+
+fn (f: mut Formatter)->whole_value(
+    a: ast::Arena,
+    e: ast::ExprRef,
+    layout: ValueLayout,
+) Doc!FormatError {
+    var unused = List<Doc>.new()
+    var inner: ast::ExprRef = e
+    var depth: usize = 0
+    for {
+        let k: ast::ExprKind = a.expr(inner).kind
+        match k {
+            ast::ExprKind.Paren => {
+                try f->take(mut unused, Tag.Lparen, false)
+                inner = k.value
+                depth += 1
+            }
+            _ => break
+        }
+    }
+    let value: Doc
+    let k: ast::ExprKind = a.expr(inner).kind
+    if layout == ValueLayout.Enclosed && is_method_chain(a, inner) {
+        value = try f->method_chain(a, inner, ChainLayout.Enclosed)
+    } else {
+        match k {
+            ast::ExprKind.Try => {
+                if layout == ValueLayout.Enclosed {
+                    value = try f->try_expr(a, k.value, layout)
+                } else {
+                    value = try f->expr(a, inner)
+                }
+            }
+            _ => value = try f->expr(a, inner)
+        }
+    }
+    for _ in 0..<depth {
+        try f->take(mut unused, Tag.Rparen, false)
+    }
+    if depth > 0 && !f.has_pending(f.tokens[f.ti - 1].start) {
+        f.last_end = f.tokens[f.ti - 1].end
+    }
+    return value
+}
+
+struct Suffix {
+    ref: ast::ExprRef,
+    calls: usize = 0,
+    lead: ?Doc = null,
+}
+
+fn (f: mut Formatter)->expr(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    let k: ast::ExprKind = a.expr(e).kind
+    if postfix_object(k) == null {
+        return try f->expr_inner(a, e)
+    }
+    var suffixes = List<Suffix>.new()
+    var calls = List<ast::ExprRef>.new()
+    var inner: ast::ExprRef = e
+    for {
+        let kind: ast::ExprKind = a.expr(inner).kind
+        let object: ?ast::ExprRef = postfix_object(kind)
+        if object == null {
+            break
+        }
+        if is_method_chain(a, inner) {
+            let first: usize = calls.len()
+            let root: ast::ExprRef = inner
+            for {
+                let call: ast::ExprKind = a.expr(inner).kind
+                match call {
+                    ast::ExprKind.MethodCall => {
+                        calls->push(inner)
+                        inner = call.object
+                    }
+                    _ => break
+                }
+            }
+            suffixes->push(Suffix{ ref: root, calls: calls.len() - first, lead: f->leading() })
+        } else {
+            suffixes->push(Suffix{ ref: inner, .. })
+            inner = object
+        }
+    }
+    var value: doc::Doc = try f->expr_inner(a, inner)
+    for let suffix = suffixes->pop() {
+        if suffix.calls == 0 {
+            value = try f->expr_suffix(a, suffix.ref, value)
+        } else {
+            let first: usize = calls.len() - suffix.calls
+            let lead: ?Doc = suffix.lead
+            if lead == null {
+                return FormatError.Mismatch
+            }
+            value = try f->finish_method_chain(a, calls[first..], lead, value, ChainLayout.Bare)
+            calls->keep_first(first)
+        }
+    }
+    return value
+}
+
+fn postfix_object(k: ast::ExprKind) ?ast::ExprRef {
+    match k {
+        ast::ExprKind.MethodCall => return k.object
+        ast::ExprKind.Index => return k.object
+        ast::ExprKind.Slice => return k.object
+        ast::ExprKind.Field => return k.object
+        ast::ExprKind.TypedValue => return k.value
+        ast::ExprKind.Question => return k.operand
+        ast::ExprKind.Unary => {
+            if k.op == ast::UnaryOp.DerefAfter {
+                return k.operand
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (f: mut Formatter)->expr_suffix(a: ast::Arena, e: ast::ExprRef, object: Doc) Doc!FormatError {
+    let k: ast::ExprKind = a.expr(e).kind
+    var out = List<Doc>.from([object])
+    match k {
+        ast::ExprKind.Index => {
+            if has_method_chain(a, k.index) {
+                out->push(
+                    try f->bracket_list_of(
+                        a,
+                        Tag.Lbracket,
+                        Tag.Rbracket,
+                        [k.index],
+                        false,
+                        Formatter.arg_item,
+                        Layout.Group,
+                    ),
+                )
+            } else {
+                let was: bool = f->bracketed()
+                try f->take(mut out, Tag.Lbracket, true)
+                out->push(try f->whole_value(a, k.index, ValueLayout.Bare))
+                try f->take(mut out, Tag.Rbracket, true)
+                f.in_header = was
+            }
+        }
+        ast::ExprKind.Slice => {
+            let was: bool = f->bracketed()
+            try f->take(mut out, Tag.Lbracket, true)
+            if k.start != null {
+                if k.colon != null {
+                    out->push(try f->value_layout(a, k.start))
+                } else {
+                    out->push(try f->bound(a, k.start, BoundLayout.Enclosed))
+                }
+            }
+            let tag: Tag
+            if k.colon != null {
+                tag = Tag.Colon
+            } else if k.end == null {
+                tag = Tag.DotDot
+            } else if k.inclusive {
+                tag = Tag.DotDotEqual
+            } else {
+                tag = Tag.DotDotLess
+            }
+            try f->take(mut out, tag, true)
+            if k.end != null {
+                if k.colon != null {
+                    out->push(try f->value_layout(a, k.end))
+                } else {
+                    out->push(try f->bound(a, k.end, BoundLayout.Enclosed))
+                }
+            }
+            try f->take(mut out, Tag.Rbracket, true)
+            f.in_header = was
+        }
+        ast::ExprKind.Unary => {
+            out->push(try f->token(Tag.Dot))
+            out->push(try f->token(Tag.Star))
+        }
+        ast::ExprKind.MethodCall => try f->method_suffix(a, mut out, e)
+        ast::ExprKind.TypedValue => try f->type_args(a, mut out, k.type_args)
+        ast::ExprKind.Field => {
+            let sep: Tag
+            if k.colons {
+                sep = Tag.ColonColon
+            } else if k.arrow != null {
+                sep = Tag.Arrow
+            } else {
+                sep = Tag.Dot
+            }
+            out->push(try f->token(sep))
+            let name: lexer::Tag = f.next().tag
+            if name.is_reserved() {
+                out->push(try f->token(name))
+            } else {
+                out->push(try f->token(Tag.Ident))
+            }
+        }
+        ast::ExprKind.Question => out->push(try f->token(Tag.Question))
+        _ => return FormatError.Mismatch
+    }
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->expr_inner(a: ast::Arena, ref: ast::ExprRef) Doc!FormatError {
+    let e: ast::Expr = a.expr(ref)
+    let k: ast::ExprKind = e.kind
+    var out = List<Doc>.new()
+    match k {
+        ast::ExprKind.Int => return try f->number(Tag.Int, k.negative)
+        ast::ExprKind.Float => return try f->number(Tag.Float, k.negative)
+        ast::ExprKind.Span => return try f->number(Tag.Int, k.negative)
+        ast::ExprKind.Bool => {
+            if k.value {
+                return try f->token(Tag.KwTrue)
+            }
+            return try f->token(Tag.KwFalse)
+        }
+        ast::ExprKind.String, ast::ExprKind.Interp => return try f->token(Tag.String)
+        ast::ExprKind.Char => return try f->token(Tag.Char)
+        ast::ExprKind.Name => {
+            if k.text == "struct" {
+                return try f->token(Tag.KwStruct)
+            }
+            try f->type_name(mut out, k.text)
+        }
+        ast::ExprKind.Paren => return try f->paren(a, ref)
+        ast::ExprKind.Unary => return try f->unary(a, ref)
+        ast::ExprKind.Binary => return try f->chain(a, ref)
+        ast::ExprKind.Call => {
+            let commas: bool = try f->call_head(a, mut out, ref)
+            out->push(try f->arg_list(a, k.args, commas, e.end))
+        }
+        ast::ExprKind.PathCall => {
+            try f->path_call_head(a, mut out, ref)
+            if !k.value {
+                out->push(try f->arg_list(a, k.args, true, e.end))
+            }
+        }
+        ast::ExprKind.BorrowMut => try f->ownership_prefix(a, mut out, k.value, false)
+        ast::ExprKind.Give => try f->ownership_prefix(a, mut out, k.value, true)
+        ast::ExprKind.StructLit => {
+            let lit: ast::StructLit = k.value
+            return try f->struct_lit(
+                a,
+                lit.type_name.text,
+                lit.variant != null,
+                lit.fields,
+                lit.rest != null,
+            )
+        }
+        ast::ExprKind.ArrayLit => {
+            return try f->bracket_list_of(
+                a,
+                Tag.Lbracket,
+                Tag.Rbracket,
+                k.items,
+                true,
+                Formatter.arg_item,
+                Layout.Group,
+            )
+        }
+        ast::ExprKind.Repeat => {
+            out->push(try f->token(Tag.Lbracket))
+            out->push(try f->expr(a, k.item))
+            out->push(try f->token(Tag.Semicolon))
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->expr(a, k.count))
+            out->push(try f->token(Tag.Rbracket))
+        }
+        ast::ExprKind.Tuple => {
+            out->push(try f->token(Tag.Dot))
+            out->push(
+                try f->bracket_list_of(
+                    a,
+                    Tag.Lbrace,
+                    Tag.Rbrace,
+                    k.items,
+                    true,
+                    Formatter.arg_item,
+                    Layout.Group,
+                ),
+            )
+        }
+        ast::ExprKind.DotVariant => {
+            out->push(try f->token(Tag.Dot))
+            out->push(try f->token(Tag.Ident))
+        }
+        ast::ExprKind.Spread => {
+            out->push(try f->token(Tag.Ellipsis))
+            out->push(try f->expr(a, k.value))
+        }
+        ast::ExprKind.If => return try f->if_expr(a, k.value)
+        ast::ExprKind.Match => return try f->match_expr(a, k.value)
+        ast::ExprKind.Null => return try f->token(Tag.KwNull)
+        ast::ExprKind.Try => return try f->try_expr(a, k.value, ValueLayout.Bare)
+        ast::ExprKind.Spawn => {
+            out->push(try f->token(Tag.Keyword))
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->expr(a, k.value))
+        }
+        ast::ExprKind.Anon => return try f->anon(a, k.value)
+        ast::ExprKind.Positional => {
+            if k.type_name != null {
+                try f->type_name(mut out, k.type_name.text)
+            }
+            if k.variant != null {
+                try f->take(mut out, Tag.Dot, true)
+                try f->take(mut out, Tag.Ident, true)
+            }
+            out->push(
+                try f->bracket_list_of(
+                    a,
+                    Tag.Lbrace,
+                    Tag.Rbrace,
+                    k.items,
+                    true,
+                    Formatter.arg_item,
+                    Layout.Group,
+                ),
+            )
+        }
+        ast::ExprKind.NamedArg => {
+            if f.next().tag == Tag.Dot {
+                out->push(try f->token(Tag.Dot))
+            }
+            out->push(try f->token(Tag.Ident))
+            if f.next().tag == Tag.Colon {
+                out->push(try f->token(Tag.Colon))
+            } else {
+                out->push(Doc.Byte{ value: ' ' })
+                out->push(try f->token(Tag.Equal))
+            }
+            out->push(Doc.Byte{ value: ' ' })
+            out->push(try f->expr(a, k.value))
+        }
+        ast::ExprKind.Bad,
+        ast::ExprKind.Index,
+        ast::ExprKind.Slice,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.TypedValue,
+        ast::ExprKind.Field,
+        ast::ExprKind.Question => return FormatError.Mismatch
+    }
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->unary(a: ast::Arena, ref: ast::ExprRef) Doc!FormatError {
+    var out = List<Doc>.new()
+    var inner: ast::ExprRef = ref
+    for {
+        let k: ast::ExprKind = a.expr(inner).kind
+        match k {
+            ast::ExprKind.Unary => {
+                let tag: Tag
+                match k.op {
+                    ast::UnaryOp.Neg => tag = Tag.Minus
+                    ast::UnaryOp.Not => tag = Tag.Bang
+                    ast::UnaryOp.BitNot => tag = Tag.Tilde
+                    ast::UnaryOp.Deref => tag = Tag.Star
+                    ast::UnaryOp.DerefAfter => break
+                }
+                out->push(try f->token(tag))
+                inner = k.operand
+            }
+            _ => break
+        }
+    }
+    out->push(try f->expr(a, inner))
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->number(tag: Tag, negative: bool) Doc!FormatError {
+    if !negative {
+        return try f->token(tag)
+    }
+    let minus: doc::Doc = try f->token(Tag.Minus)
+    let value: doc::Doc = try f->token(tag)
+    return f.docs->save(Layout.List, [minus, value])
+}
+
+fn (f: mut Formatter)->ownership_prefix(
+    a: ast::Arena,
+    out: mut List<Doc>,
+    x: ast::ExprRef,
+    give: bool,
+) !FormatError {
+    try f->take(mut out, Tag.Keyword, true)
+    out->push(Doc.Byte{ value: ' ' })
+    let inner: ast::ExprRef = x.strip_parens(a)
+    if give && x != inner {
+        match a.expr(inner).kind {
+            ast::ExprKind.Binary, ast::ExprKind.If, ast::ExprKind.Match, ast::ExprKind.Anon => {
+                out->push(try f->expr(a, x))
+                return
+            }
+            _ => {}
+        }
+    }
+    out->push(try f->whole_value(a, x, ValueLayout.Bare))
+}
+
+fn (f: mut Formatter)->try_expr(
+    a: ast::Arena,
+    x: ast::ExprRef,
+    layout: ValueLayout,
+) Doc!FormatError {
+    let prefix: doc::Doc = try f->token(Tag.KwTry)
+    let value: Doc
+    if !is_method_chain(a, x.strip_parens(a)) {
+        value = try f->expr(a, x)
+    } else if layout == ValueLayout.Bare {
+        value = try f->bracketed_value(a, x)
+    } else {
+        value = try f->whole_value(a, x, ValueLayout.Enclosed)
+    }
+    return f.docs->save(Layout.List, [prefix, Doc.Byte{ value: ' ' }, value])
+}
+
+fn (f: mut Formatter)->anon(a: ast::Arena, fun: ast::Anon) Doc!FormatError {
+    if fun.reported != null {
+        return FormatError.Mismatch
+    }
+    var out = List<Doc>.new()
+    try f->take(mut out, Tag.KwFn, true)
+    out->push(try f->bracket_list(a, fun.params, true, Formatter.param_item))
+    if fun.ret != null {
+        out->push(Doc.Byte{ value: ' ' })
+        try f->type_name(mut out, fun.ret.text)
+    }
+    out->push(Doc.Byte{ value: ' ' })
+    out->push(try f->block(a, fun.body.stmts))
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->struct_lit(
+    a: ast::Arena,
+    type_name: String,
+    variant: bool,
+    fields: []ast::FieldInit,
+    rest: bool,
+) Doc!FormatError {
+    var count: usize = fields.len()
+    if rest {
+        count += 1
+    }
+    let lead: Doc = f->leading()
+    var written = List<Doc>.new()
+    try f->type_name(mut written, type_name)
+    if variant {
+        try f->take(mut written, Tag.Dot, true)
+        try f->take(mut written, Tag.Ident, true)
+    }
+    let name: Doc = f->list(own written)
+    let parens: bool = count == 0 && f.in_header
+    let was: bool = f->bracketed()
+    let open: doc::Doc = try f->token(Tag.Lbrace)
+    var body = List<Doc>.new()
+    for i in 0..<count {
+        body->push(Doc.Line)
+        if i == fields.len() {
+            try f->take(mut body, Tag.DotDot, true)
+            if f.next().tag == Tag.Comma {
+                try f->take(mut body, Tag.Comma, false)
+            }
+            f->trailing(mut body)
+            break
+        }
+        var field = List<Doc>.new()
+        try f->take(mut field, Tag.Ident, true)
+        var value: AfterColon = try f->colon(mut field)
+        value.docs->push(try f->whole_value(a, fields[i].value, ValueLayout.Enclosed))
+        f->end_colon(mut field, own value)
+        body->push(f->list(own field))
+        try f->item_comma(mut body, i + 1 < count, true)
+    }
+    f->pending(mut body)
+    let close: doc::Doc = try f->token(Tag.Rbrace)
+    let lit: Doc
+    if count == 0 {
+        let middle: Doc = f->list(own body)
+        lit = f.docs->save(Layout.List, [name, open, middle, close])
+    } else {
+        let middle: doc::Doc = f.docs->save(Layout.Indent, body)
+        let group: doc::Doc = f.docs->save(Layout.Group, [open, middle, Doc.Line, close])
+        lit = f.docs->save(Layout.List, [name, group])
+    }
+    f.in_header = was
+    if parens {
+        return f.docs->save(
+            Layout.List,
+            [lead, Doc.Byte{ value: '(' }, lit, Doc.Byte{ value: ')' }],
+        )
+    }
+    return f.docs->save(Layout.List, [lead, lit])
+}
+
+fn (f: mut Formatter)->if_expr(a: ast::Arena, i: ast::If) Doc!FormatError {
+    var frame = IfFrame{ .. }
+    for let body = try f->if_next(a, i, mut frame) {
+        frame.out->push(try f->block(a, body))
+    }
+    return f->list(own frame.out)
+}
+
+fn (f: mut Formatter)->if_next(
+    a: ast::Arena,
+    i: ast::If,
+    frame: mut IfFrame,
+) ?ast::Stmts!FormatError {
+    let k: usize = frame.branch
+    frame.branch += 1
+    if k < i.branches.len() {
+        let b: ast::Branch = i.branches[k]
+        if k > 0 {
+            frame.out->push(Doc.Byte{ value: ' ' })
+            try f->take(mut frame.out, Tag.KwElse, true)
+            frame.out->push(Doc.Byte{ value: ' ' })
+        }
+        try f->take(mut frame.out, Tag.KwIf, true)
+        frame.out->push(Doc.Byte{ value: ' ' })
+        if b.go != null {
+            try f->go_short(a, mut frame.out, a.locals.get(b.go))
+        }
+        frame.out->push(try f->header(a, b.cond))
+        frame.out->push(Doc.Byte{ value: ' ' })
+        return b.block.stmts
+    }
+    if k == i.branches.len() && i.else_block != null {
+        frame.out->push(Doc.Byte{ value: ' ' })
+        try f->take(mut frame.out, Tag.KwElse, true)
+        frame.out->push(Doc.Byte{ value: ' ' })
+        return i.else_block.stmts
+    }
+    return null
+}
+
+fn (f: mut Formatter)->match_expr(a: ast::Arena, m: ast::Match) Doc!FormatError {
+    var out = List<Doc>.new()
+    let tag: Tag
+    if m.go != null {
+        tag = Tag.Ident
+    } else {
+        tag = Tag.KwMatch
+    }
+    try f->take(mut out, tag, true)
+    out->push(Doc.Byte{ value: ' ' })
+    if m.go != null {
+        try f->go_short(a, mut out, a.locals.get(m.go))
+    }
+    out->push(try f->header(a, m.subject))
+    out->push(Doc.Byte{ value: ' ' })
+    let was: bool = f->bracketed()
+    try f->take(mut out, Tag.Lbrace, true)
+    var body = List<Doc>.new()
+    for arm in m.arms {
+        f->own_line_comments(mut body, f.next().start, Gap.None)
+        body->push(Doc.Hardline)
+        var patterns = List<Doc>.new()
+        for k, pat in arm.patterns {
+            patterns->push(try f->pattern(a, pat))
+            if k + 1 < arm.patterns.len() {
+                try f->take(mut patterns, Tag.Comma, true)
+                f->own_line_comments(mut patterns, f.next().start, Gap.None)
+                patterns->push(Doc.Line)
+            }
+        }
+        body->push(f.docs->save(Layout.Group, patterns))
+        body->push(Doc.Byte{ value: ' ' })
+        try f->take(mut body, Tag.FatArrow, true)
+        body->push(Doc.Byte{ value: ' ' })
+        body->push(try f->arm_body(a, arm.body))
+    }
+    let gap: Gap
+    if m.arms.len() == 0 {
+        gap = Gap.None
+    } else {
+        gap = Gap.Keep
+    }
+    f->own_line_comments(mut body, f.next().start, gap)
+    out->push(f.docs->save(Layout.Indent, body))
+    out->push(Doc.Hardline)
+    try f->take(mut out, Tag.Rbrace, true)
+    f.in_header = was
+    return f.docs->save(Layout.FromLine, out)
+}
+
+fn (f: mut Formatter)->arm_body(a: ast::Arena, body: ast::Block) Doc!FormatError {
+    let braced: bool = f.next().tag == Tag.Lbrace
+    let comments: bool = f.has_pending(body.end)
+    let stmts: []ast::Stmt = a.stmts(body.stmts)
+    if braced && (stmts.len() != 1 || !stmts[0].inline_in_arm(a) || comments) {
+        return try f->block(a, body.stmts)
+    }
+    if stmts.len() == 0 {
+        return FormatError.Mismatch
+    }
+    var unused = List<Doc>.new()
+    if braced {
+        try f->take(mut unused, Tag.Lbrace, false)
+    }
+    let start: usize = f.ti
+    let statement: doc::Doc = try f->stmt(a, stmts[0])
+    var lines = Doc.Softline
+    for t in f.tokens[start..<f.ti] {
+        if t.tag == Tag.String && f.text[usize(t.start)..<usize(t.end)].contains("\n") {
+            lines = Doc.Hardline
+            break
+        }
+    }
+    if braced {
+        f.last_end = f.next().end
+        try f->take(mut unused, Tag.Rbrace, false)
+    }
+    let nested: doc::Doc = f.docs->save(Layout.Indent, [lines, statement])
+    return f.docs->save(
+        Layout.Group,
+        [Doc.IfBreak{ value: '{' }, nested, Doc.Softline, Doc.IfBreak{ value: '}' }],
+    )
+}
+
+fn (f: mut Formatter)->pattern(a: ast::Arena, p: ast::Pattern) Doc!FormatError {
+    let k: ast::PatternKind = p.kind
+    match k {
+        ast::PatternKind.Value => return try f->closed_value(a, k.value)
+        ast::PatternKind.Range => {
+            let r: ast::PatternRange = k.value
+            var out = List<Doc>.new()
+            if r.start != null {
+                out->push(try f->bound(a, r.start, BoundLayout.Pattern))
+            }
+            let tag: Tag
+            if r.bare {
+                tag = Tag.DotDot
+            } else if r.inclusive {
+                tag = Tag.DotDotEqual
+            } else {
+                tag = Tag.DotDotLess
+            }
+            try f->take(mut out, tag, true)
+            if r.end != null {
+                out->push(try f->bound(a, r.end, BoundLayout.Pattern))
+            }
+            return f->list(own out)
+        }
+    }
+}
+
+enum ParenLayout implements std::Equality {
+    Value,
+    StatementReceiver,
+}
+
+fn (f: mut Formatter)->paren(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    return try f->paren_layout(a, e, ParenLayout.Value)
+}
+
+fn (f: mut Formatter)->paren_layout(
+    a: ast::Arena,
+    e: ast::ExprRef,
+    layout: ParenLayout,
+) Doc!FormatError {
+    return try f->operator_tree(a, e, layout)
+}
+
+struct ParenFrame {
+    inner: ast::ExprRef,
+    lead: Doc,
+    open: Doc,
+    body: List<Doc>,
+    extra: usize,
+    written: bool,
+    was: bool,
+}
+
+fn (f: mut Formatter)->open_paren(a: ast::Arena, e: ast::ExprRef) ParenFrame!FormatError {
+    let lead: Doc = f->leading()
+    let was: bool = f->bracketed()
+    let open: Doc
+    var inner: ast::ExprRef = e
+    let written: bool
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Paren => {
+            written = true
+            open = try f->token(Tag.Lparen)
+            inner = k.value
+        }
+        _ => {
+            written = false
+            open = Doc.Byte{ value: '(' }
+        }
+    }
+    var body = List<Doc>.from([Doc.Softline])
+    var extra: usize = 0
+    for {
+        let p: ast::ExprKind = a.expr(inner).kind
+        match p {
+            ast::ExprKind.Paren => {
+                try f->take(mut body, Tag.Lparen, false)
+                extra += 1
+                inner = p.value
+            }
+            _ => break
+        }
+    }
+    return ParenFrame{
+        inner: inner,
+        lead: lead,
+        open: open,
+        body: own body,
+        extra: extra,
+        written: written,
+        was: was,
+    }
+}
+
+fn (f: mut Formatter)->close_paren(
+    a: ast::Arena,
+    frame: own ParenFrame,
+    value: Doc,
+) Doc!FormatError {
+    var body: List<Doc> = own frame.body
+    body->push(value)
+    for _ in 0..<frame.extra {
+        try f->take(mut body, Tag.Rparen, false)
+    }
+    let close: Doc
+    if frame.written {
+        f->pending(mut body)
+        close = try f->token(Tag.Rparen)
+    } else {
+        close = Doc.Byte{ value: ')' }
+    }
+    f.in_header = frame.was
+    match a.expr(frame.inner).kind {
+        ast::ExprKind.If, ast::ExprKind.Match => {
+            body->drop_first(1)
+            let list: Doc = f->list(own body)
+            return f.docs->save(Layout.List, [frame.lead, frame.open, list, close])
+        }
+        _ => {}
+    }
+    let indent: doc::Doc = f.docs->save(Layout.Indent, body)
+    let group: doc::Doc = f.docs->save(Layout.Group, [frame.open, indent, Doc.Softline, close])
+    return f.docs->save(Layout.List, [frame.lead, group])
+}
+
+fn (f: mut Formatter)->leading() Doc {
+    var out = List<Doc>.new()
+    f->pending(mut out)
+    return f->list(own out)
+}
+
+fn (f: mut Formatter)->bracket_list<T>(
+    a: ast::Arena,
+    items: []T,
+    commas: bool,
+    item: fn(mut Formatter, ast::Arena, T) Doc!FormatError,
+) Doc!FormatError {
+    return try f->bracket_list_of(a, Tag.Lparen, Tag.Rparen, items, commas, item, Layout.Group)
+}
+
+fn (f: mut Formatter)->bracket_list_of<T>(
+    a: ast::Arena,
+    open_tag: Tag,
+    close_tag: Tag,
+    items: []T,
+    commas: bool,
+    item: fn(mut Formatter, ast::Arena, T) Doc!FormatError,
+    kind: Layout,
+) Doc!FormatError {
+    let lead: Doc = f->leading()
+    let was: bool = f->bracketed()
+    let open: doc::Doc = try f->token(open_tag)
+    var body = List<Doc>.new()
+    for i, element in items {
+        if i == 0 {
+            body->push(Doc.Softline)
+        } else {
+            body->push(Doc.Line)
+        }
+        body->push(try item(mut f, a, element))
+        try f->item_comma(mut body, i + 1 < items.len(), commas)
+    }
+    f->pending(mut body)
+    let close: doc::Doc = try f->token(close_tag)
+    f.in_header = was
+    if items.len() == 0 {
+        let list: Doc = f->list(own body)
+        return f.docs->save(Layout.List, [lead, open, list, close])
+    }
+    let indent: doc::Doc = f.docs->save(Layout.Indent, body)
+    let group: doc::Doc = f.docs->save(kind, [open, indent, Doc.Softline, close])
+    return f.docs->save(Layout.List, [lead, group])
+}
+
+fn (f: mut Formatter)->item_comma(body: mut List<Doc>, more: bool, commas: bool) !FormatError {
+    if more {
+        body->push(Doc.Byte{ value: ',' })
+        try f->take(mut body, Tag.Comma, false)
+    } else {
+        if commas {
+            body->push(Doc.IfBreak{ value: ',' })
+        }
+        if f.next().tag == Tag.Comma {
+            try f->take(mut body, Tag.Comma, false)
+        }
+    }
+    f->trailing(mut body)
+}
+
+fn (f: mut Formatter)->arg_list(
+    a: ast::Arena,
+    values: []ast::ExprRef,
+    commas: bool,
+    end: u32,
+) Doc!FormatError {
+    let mode: ArgMode = f.arg_mode(a, values, end)
+    let root: ArgFrame = try f->open_args(
+        null,
+        values.len(),
+        commas,
+        mode,
+        List<Doc>.new(),
+        Tag.Lparen,
+        Tag.Rparen,
+        0,
+    )
+    return try f->expr_lists(a, values, own root)
+}
+
+fn (f: Formatter).arg_mode(a: ast::Arena, values: []ast::ExprRef, end: u32) ArgMode {
+    var hugs = false
+    if values.len() > 0 {
+        match a.expr(values[values.len() - 1]).kind {
+            ast::ExprKind.Anon => hugs = true
+            _ => {}
+        }
+        if hugs {
+            for v in values[0..<(values.len() - 1)] {
+                match a.expr(v).kind {
+                    ast::ExprKind.Anon => hugs = false
+                    _ => {}
+                }
+            }
+        }
+    }
+    if hugs {
+        return ArgMode.Head
+    }
+    if f.hugs_array(a, values, end) {
+        return ArgMode.Hug
+    }
+    return ArgMode.Group
+}
+
+fn (f: Formatter).hugs_array(a: ast::Arena, values: []ast::ExprRef, end: u32) bool {
+    if values.len() != 1 {
+        return false
+    }
+    let lit: ast::Expr = a.expr(values[0].strip_parens(a))
+    let kind: ast::ExprKind = lit.kind
+    match kind {
+        ast::ExprKind.ArrayLit => {
+            if kind.items.len() == 0 {
+                return false
+            }
+        }
+        _ => return false
+    }
+    for c in f.comments[f.ci..] {
+        if c.start >= end {
+            break
+        }
+        if c.start < lit.start || c.start >= lit.end {
+            return false
+        }
+    }
+    return true
+}
+
+fn (f: mut Formatter)->expr_stmt(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let inner: ast::ExprRef = k.object.strip_parens(a)
+            match a.expr(inner).kind {
+                ast::ExprKind.MethodCall => {
+                    let receiver: Doc
+                    if inner != k.object {
+                        receiver = try f->paren_layout(a, k.object, ParenLayout.StatementReceiver)
+                    } else {
+                        receiver = try f->method_chain(a, k.object, ChainLayout.Bare)
+                    }
+                    return try f->expr_suffix(a, e, receiver)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return try f->expr(a, e)
+}
+
+fn (f: mut Formatter)->method_suffix(
+    a: ast::Arena,
+    out: mut List<Doc>,
+    e: ast::ExprRef,
+) !FormatError {
+    let x: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = x.kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let dot: Tag
+            if k.arrow {
+                dot = Tag.Arrow
+            } else {
+                dot = Tag.Dot
+            }
+            try f->take(mut out, dot, true)
+            let name: Tag
+            if f.next().tag == Tag.Keyword {
+                name = Tag.Keyword
+            } else {
+                name = Tag.Ident
+            }
+            try f->take(mut out, name, true)
+            try f->type_args(a, mut out, k.type_args)
+            out->push(try f->arg_list(a, k.args, true, x.end))
+        }
+        _ => return FormatError.Mismatch
+    }
+}
+
+enum ChainLayout {
+    Bare,
+    Enclosed,
+    Grouped,
+}
+
+fn (f: mut Formatter)->method_chain(
+    a: ast::Arena,
+    e: ast::ExprRef,
+    layout: ChainLayout,
+) Doc!FormatError {
+    var calls = List<ast::ExprRef>.new()
+    var receiver: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = a.expr(receiver).kind
+        match k {
+            ast::ExprKind.MethodCall => {
+                calls->push(receiver)
+                receiver = k.object
+            }
+            _ => break
+        }
+    }
+    let lead: Doc = f->leading()
+    let value: doc::Doc = try f->expr(a, receiver)
+    return try f->finish_method_chain(a, calls, lead, value, layout)
+}
+
+fn (f: mut Formatter)->finish_method_chain(
+    a: ast::Arena,
+    calls: []ast::ExprRef,
+    lead: Doc,
+    receiver: Doc,
+    layout: ChainLayout,
+) Doc!FormatError {
+    var out = List<Doc>.from([receiver])
+    for e in calls.reversed() {
+        f->trailing(mut out)
+        out->push(Doc.Softline)
+        try f->method_suffix(a, mut out, e)
+    }
+    let joined: Doc
+    match layout {
+        ChainLayout.Bare => {
+            let list: Doc = f->list(own out)
+            joined = f->wrap_broken(list)
+        }
+        ChainLayout.Enclosed => joined = f.docs->save(Layout.Group, out)
+        ChainLayout.Grouped => joined = f->list(own out)
+    }
+    return f.docs->save(Layout.List, [lead, joined])
+}
+
+fn (f: mut Formatter)->chain(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    return try f->operator_tree(a, e, null)
+}
+
+struct BinaryFrame {
+    lead: Doc,
+    first: ast::ExprRef,
+    rest: List<ast::ExprRef>,
+    out: List<Doc> = List<Doc>.new(),
+    tail: List<Doc> = List<Doc>.new(),
+    indent: bool,
+}
+
+enum OperatorWork {
+    Paren {
+        frame: ParenFrame,
+    },
+    Binary {
+        frame: BinaryFrame,
+    },
+}
+
+fn (f: mut Formatter)->open_chain(
+    a: ast::Arena,
+    e: ast::ExprRef,
+    indent: bool,
+) BinaryFrame!FormatError {
+    let kind: ast::ExprKind = a.expr(e).kind
+    let op: ast::BinOp
+    match kind {
+        ast::ExprKind.Binary => op = kind.op
+        _ => return FormatError.Mismatch
+    }
+    let group: ast::Group = op.syntax().group
+    var rest = List<ast::ExprRef>.new()
+    var first: ast::ExprRef = e
+    for {
+        let b: ast::ExprKind = a.expr(first).kind
+        match b {
+            ast::ExprKind.Binary => {
+                if b.op != op && (group == ast::Group.Bitwise || b.op.syntax().group != group) {
+                    break
+                }
+                rest->push(first)
+                first = b.lhs
+            }
+            _ => break
+        }
+    }
+    let lead: Doc = f->leading()
+    var tail = List<Doc>.new()
+    if rest.len() == 1 && f.null_first(a, e) {
+        let right: ast::ExprRef = try f->null_last(a, mut tail, e)
+        first = right
+        rest->clear()
+    }
+    return BinaryFrame{
+        lead: lead,
+        first: first,
+        rest: own rest,
+        tail: own tail,
+        indent: indent,
+        ..
+    }
+}
+
+fn (f: mut Formatter)->chain_next(a: ast::Arena, frame: mut BinaryFrame) ?ast::ExprRef!FormatError {
+    let step: ?ast::ExprRef = frame.rest->pop()
+    if step == null {
+        return null
+    }
+    let k: ast::ExprKind = a.expr(step).kind
+    match k {
+        ast::ExprKind.Binary => {
+            f->trailing(mut frame.out)
+            frame.out->push(Doc.Line)
+            if k.catch {
+                try f->take(mut frame.out, Tag.Ident, true)
+            } else {
+                try f->take_binary_op(mut frame.out, k.op)
+            }
+            let len: usize = frame.out.len()
+            f->trailing(mut frame.out)
+            if len == frame.out.len() {
+                frame.out->push(Doc.Byte{ value: ' ' })
+            }
+            return k.rhs
+        }
+        _ => return FormatError.Mismatch
+    }
+}
+
+fn (f: mut Formatter)->operator_tree(
+    a: ast::Arena,
+    e: ast::ExprRef,
+    paren: ?ParenLayout,
+) Doc!FormatError {
+    var work = List<OperatorWork>.new()
+    var next: ast::ExprRef = e
+    var requested: ?ParenLayout = paren
+    var nested = false
+    for {
+        let k: ast::ExprKind = a.expr(next).kind
+        match k {
+            ast::ExprKind.Paren => requested = requested ?? ParenLayout.Value
+            _ => {}
+        }
+        var value = Doc.empty()
+        if requested != null {
+            let frame: ParenFrame = try f->open_paren(a, next)
+            let inner: ast::ExprRef = frame.inner
+            if requested == ParenLayout.StatementReceiver || is_method_chain(a, inner) {
+                let result: doc::Doc = try f->method_chain(a, inner, ChainLayout.Grouped)
+                value = try f->close_paren(a, own frame, result)
+            } else {
+                work->push(OperatorWork.Paren{ frame: own frame })
+                next = inner
+                requested = null
+                nested = false
+                continue
+            }
+        } else {
+            match k {
+                ast::ExprKind.Binary => {
+                    let frame: BinaryFrame = try f->open_chain(a, next, nested)
+                    next = frame.first
+                    work->push(OperatorWork.Binary{ frame: own frame })
+                    nested = true
+                    continue
+                }
+                _ => value = try f->expr(a, next)
+            }
+        }
+        for {
+            let task: ?OperatorWork = work->pop()
+            if task == null {
+                return value
+            }
+            match task {
+                OperatorWork.Paren => value = try f->close_paren(a, own task.frame, value)
+                OperatorWork.Binary => {
+                    var frame: BinaryFrame = own task.frame
+                    frame.out->push(value)
+                    let rhs: ?ast::ExprRef = try f->chain_next(a, mut frame)
+                    if rhs != null {
+                        next = rhs
+                        nested = true
+                        requested = null
+                        work->push(OperatorWork.Binary{ frame: own frame })
+                        break
+                    }
+                    frame.out->append(own frame.tail)
+                    let group: doc::Doc = f.docs->save(Layout.Group, frame.out)
+                    value = f.docs->save(Layout.List, [frame.lead, group])
+                    if frame.indent {
+                        value = f.docs->save(Layout.Indent, [value])
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn (f: mut Formatter)->take_binary_op(out: mut List<Doc>, op: ast::BinOp) !FormatError {
+    let s: ast::Syntax = op.syntax()
+    try f->take(mut out, s.first, true)
+    if s.second != null {
+        try f->take(mut out, s.second, true)
+    }
+}
+
+fn (f: Formatter).null_first(a: ast::Arena, e: ast::ExprRef) bool {
+    let b: ast::ExprKind = a.expr(e).kind
+    match b {
+        ast::ExprKind.Binary => {
+            return (
+                is_equality(b)
+                && is_null(a, b.lhs)
+                && !is_null(a, b.rhs.strip_parens(a))
+                && !f.has_pending(a.expr(b.rhs).end)
+            )
+        }
+        _ => return false
+    }
+}
+
+fn (f: mut Formatter)->null_last(
+    a: ast::Arena,
+    tail: mut List<Doc>,
+    e: ast::ExprRef,
+) ast::ExprRef!FormatError {
+    let b: ast::ExprKind = a.expr(e).kind
+    match b {
+        ast::ExprKind.Binary => {
+            let nul: doc::Doc = try f->token(Tag.KwNull)
+            let op: doc::Doc = try f->token(b.op.syntax().first)
+            tail->append([Doc.Line, op, Doc.Byte{ value: ' ' }, nul])
+            return b.rhs
+        }
+        _ => return FormatError.Mismatch
+    }
+}
+
+fn is_null(a: ast::Arena, e: ast::ExprRef) bool {
+    match a.expr(e).kind {
+        ast::ExprKind.Null => return true
+        _ => return false
+    }
+}
+
+fn is_method_call(a: ast::Arena, e: ast::ExprRef) bool {
+    match a.expr(e).kind {
+        ast::ExprKind.MethodCall => return true
+        _ => return false
+    }
+}
+
+fn is_method_chain(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => return is_method_call(a, k.object)
+        _ => return false
+    }
+}
+
+fn has_method_chain(a: ast::Arena, e: ast::ExprRef) bool {
+    let inner: ast::ExprRef = e.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    match k {
+        ast::ExprKind.Try => return is_method_chain(a, k.value.strip_parens(a))
+        _ => return is_method_chain(a, inner)
+    }
+}
+
+fn can_break(a: ast::Arena, e: ast::ExprRef) bool {
+    var inner: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = a.expr(inner).kind
+        match k {
+            ast::ExprKind.Int,
+            ast::ExprKind.Float,
+            ast::ExprKind.Bool,
+            ast::ExprKind.String,
+            ast::ExprKind.Interp,
+            ast::ExprKind.Char,
+            ast::ExprKind.Name,
+            ast::ExprKind.Null,
+            ast::ExprKind.Bad => return false
+            ast::ExprKind.Unary => inner = k.operand
+            ast::ExprKind.Field => inner = k.object
+            ast::ExprKind.BorrowMut => inner = k.value
+            ast::ExprKind.Give => inner = k.value
+            _ => return true
+        }
+    }
+}
+
+struct Typed {
+    name: String,
+    literal: ast::ExprRef,
+    arg: ast::ExprRef,
+    depth: usize,
+}
+
+fn literal_typed(a: ast::Arena, name: ?ast::Name, v: ast::ExprRef) ?Typed {
+    let call: ?ast::ExprRef = typed_literal(v, a)
+    if call == null {
+        return null
+    }
+    let k: ast::ExprKind = a.expr(call).kind
+    match k {
+        ast::ExprKind.Call => {
+            if name != null && name.text != k.callee.text {
+                return null
+            }
+            var depth: usize = 0
+            var x: ast::ExprRef = v
+            for x != call {
+                let outer: ast::ExprKind = a.expr(x).kind
+                match outer {
+                    ast::ExprKind.Paren => {
+                        depth += 1
+                        x = outer.value
+                    }
+                    _ => return null
+                }
+            }
+            return Typed{
+                name: k.callee.text.clone(),
+                literal: k.args[0].strip_parens(a),
+                arg: k.args[0],
+                depth: depth,
+            }
+        }
+        _ => return null
+    }
+}
+
+fn is_equality(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Binary => return k.op == ast::BinOp.Eq || k.op == ast::BinOp.Ne
+        _ => return false
+    }
+}
+
+pub enum SurfaceKind {
+    Struct,
+    Field,
+    Enum,
+    Variant,
+    Interface,
+    Requirement,
+    Alias,
+    Const,
+    Builtin,
+}
+
+/// Receives formatted public declarations and members, in source order.
+pub interface SurfaceSink {
+    fn (s: mut Self)->add(
+        kind: SurfaceKind,
+        parent: ?String,
+        name: ast::Name,
+        start: u32,
+        end: u32,
+        marks: []ast::Mark,
+        text: String,
+    ) !FormatError
+    fn (s: mut Self)->function(fun: ast::Fn, start: u32, end: u32, text: String) !FormatError
+}
+
+/// Gives the sink the public surface, without comments, bodies or the column limit.
+pub fn surface(
+    text: String,
+    lexed: lexer::Lexed,
+    file: ast::File,
+    sink: mut SurfaceSink,
+) !FormatError {
+    var f = Formatter.init(text, lexed)
+    f.comments->clear()
+    f.flat_members = true
+    for d in file.decls {
+        let at: ?u32 = public_start(d)
+        if at == null {
+            continue
+        }
+        let exported: bool = is_exported(d)
+        let modifiers: usize
+        if exported {
+            modifiers = 2
+        } else {
+            modifiers = 1
+        }
+        try f->seek(at, modifiers)
+        let start: u32 = f.next().start
+        var head = List<Doc>.new()
+        try f->decl_prefix(mut head, true, exported)
+        match d {
+            ast::Decl.Struct => {
+                let st: ast::Struct = d.value
+                try f->type_head(
+                    mut head,
+                    Tag.KwStruct,
+                    st.params,
+                    st.implements_,
+                    st.conditions,
+                    false,
+                )
+                let line: String = f->surface_line(own head)
+                try sink->add(SurfaceKind.Struct, null, st.name, start, st.end + 1, st.marks, line)
+                for field in st.fields {
+                    if !field.public {
+                        continue
+                    }
+                    try f->seek(field.name.start, 1)
+                    let field_start: u32 = f.next().start
+                    head = List<Doc>.new()
+                    try f->field_item(file.arena, mut head, field)
+                    let field_line: String = f->surface_line(own head)
+                    try sink->add(
+                        SurfaceKind.Field,
+                        st.name.text,
+                        field.name,
+                        field_start,
+                        f.last_end,
+                        [],
+                        field_line,
+                    )
+                }
+            }
+            ast::Decl.Enum => {
+                let en: ast::Enum = d.value
+                try f->type_head(
+                    mut head,
+                    Tag.KwEnum,
+                    en.params,
+                    en.implements_,
+                    en.conditions,
+                    false,
+                )
+                let line: String = f->surface_line(own head)
+                try sink->add(SurfaceKind.Enum, null, en.name, start, en.end + 1, [], line)
+                for variant in en.variants {
+                    try f->seek(variant.name.start, 0)
+                    head = List<Doc>.new()
+                    try f->variant_item(file.arena, mut head, variant)
+                    let item: String = f->surface_line(own head)
+                    try sink->add(
+                        SurfaceKind.Variant,
+                        en.name.text,
+                        variant.name,
+                        variant.name.start,
+                        f.last_end,
+                        [],
+                        item,
+                    )
+                }
+            }
+            ast::Decl.Interface => {
+                let it: ast::Interface = d.value
+                try f->interface_head(mut head, it)
+                let line: String = f->surface_line(own head)
+                try sink->add(SurfaceKind.Interface, null, it.name, start, it.end + 1, [], line)
+                for fun in it.fns {
+                    try f->seek(fun.start, 0)
+                    head = List<Doc>.new()
+                    try f->fn_head(mut head, fun)
+                    let item: String = f->surface_line(own head)
+                    try sink->add(
+                        SurfaceKind.Requirement,
+                        it.name.text,
+                        fun.name,
+                        fun.start,
+                        f.last_end,
+                        [],
+                        item,
+                    )
+                }
+            }
+            ast::Decl.Alias => {
+                try f->alias_decl(mut head, d.value)
+                let line: String = f->surface_line(own head)
+                try sink->add(SurfaceKind.Alias, null, d.value.name, start, f.last_end, [], line)
+            }
+            ast::Decl.Const => {
+                head->push(try f->const_decl(file.arena, d.value))
+                let line: String = f->surface_line(own head)
+                try sink->add(SurfaceKind.Const, null, d.value.name, start, f.last_end, [], line)
+            }
+            ast::Decl.Builtin => {
+                try f->builtin_decl(mut head, d.value)
+                let line: String = f->surface_line(own head)
+                try sink->add(SurfaceKind.Builtin, null, d.value.name, start, f.last_end, [], line)
+            }
+            ast::Decl.Func => {
+                let fun: ast::Fn = d.value
+                try f->fn_head(mut head, fun)
+                let end: u32
+                if fun.bodyless {
+                    end = fun.end
+                } else {
+                    end = fun.end + 1
+                }
+                let line: String = f->surface_line(own head)
+                try sink->function(fun, start, end, line)
+            }
+            ast::Decl.Test => return FormatError.Mismatch
+        }
+    }
+}
+
+fn public_start(d: ast::Decl) ?u32 {
+    if !decl_public(d) {
+        return null
+    }
+    match d {
+        ast::Decl.Struct => return d.value.start
+        ast::Decl.Enum => return d.value.start
+        ast::Decl.Interface => return d.value.start
+        ast::Decl.Alias => return d.value.start
+        ast::Decl.Const => return d.value.start
+        ast::Decl.Func => return d.value.start
+        ast::Decl.Builtin => return d.value.start
+        ast::Decl.Test => return null
+    }
+}
+
+fn (f: mut Formatter)->seek(at: u32, modifiers: usize) !FormatError {
+    for f.next().start < at {
+        if f.next().tag == Tag.Eof {
+            return FormatError.Mismatch
+        }
+        f.ti += 1
+    }
+    if f.next().start != at || f.ti < modifiers {
+        return FormatError.Mismatch
+    }
+    f.ti -= modifiers
+    f.last_end = f.next().start
+}
+
+fn (f: mut Formatter)->surface_line(parts: own List<Doc>) String {
+    let root: doc::Doc = f.docs->save(Layout.List, parts)
+    let line: String = f.docs.print(f.text, root, u32.MAX)
+    f.docs->clear()
+    return one_line(line)
+}
+
+pub enum Outcome {
+    /// The source is already formatted.
+    Unchanged,
+    /// The formatted source and its checked syntax tree.
+    Changed {
+        src: diag::Source,
+        file: ast::File,
+    },
+    /// The formatter's output failed a guard check.
+    Bug,
+}
+
+/// Formats a parsed file and checks the resulting tree, comments and idempotence.
+pub fn format_checked(
+    src: diag::Source,
+    file: ast::File,
+    lexed: ?lexer::Lexed,
+    io: std::Io,
+) Outcome {
+    if lexed == null {
+        let tokens: lexer::Lexed = lexer::tokenize(src.text)
+        return format_checked_lexed(src, file, tokens, io)
+    }
+    return format_checked_lexed(src, file, lexed, io)
+}
+
+fn format_checked_lexed(
+    src: diag::Source,
+    file: ast::File,
+    tokens: lexer::Lexed,
+    io: std::Io,
+) Outcome {
+    let new_text: String!FormatError = format_lexed(src.text, file, tokens)
+    if new_text.error != null {
+        return Outcome.Bug
+    }
+    if new_text == src.text {
+        return Outcome.Unchanged
+    }
+
+    var new_src = diag::Source.init(src.name.clone(), own new_text)
+    new_src.in_std = src.in_std
+    new_src.module = src.module.clone()
+    new_src.source_index = src.source_index
+    let new_lexed: lexer::Lexed = lexer::tokenize(new_src.text)
+    var diags = diag::DiagnosticList{ .. }
+    let new_file: ast::File!Error
+    if src.in_std {
+        new_file = parse_std_tokens(mut new_src, new_lexed.tokens.clone(), mut diags, false, io)
+    } else {
+        new_file = parse_in(
+            mut new_src,
+            new_lexed.tokens.clone(),
+            mut diags,
+            Habits{ .. },
+            false,
+            io,
+        )
+    }
+    if diags.items.len() != 0 {
+        for d in diags.items {
+            if d.name != "nesting" {
+                return Outcome.Bug
+            }
+        }
+        return Outcome.Unchanged
+    }
+    if new_file.error != null || !same_file(file, new_file) {
+        return Outcome.Bug
+    }
+    if !same_comments(src.text, tokens.comments, new_src.text, new_lexed.comments) {
+        return Outcome.Bug
+    }
+    let again: String!FormatError = format_lexed(new_src.text, new_file, new_lexed)
+    if again.error != null || again != new_src.text {
+        return Outcome.Bug
+    }
+    return Outcome.Changed{ src: own new_src, file: own new_file }
+}
+
+fn same_comments(a: String, ca: []lexer::Comment, b: String, cb: []lexer::Comment) bool {
+    if ca.len() != cb.len() {
+        return false
+    }
+    for i, x in ca {
+        let y: lexer::Comment = cb[i]
+        if (
+            trim_comment(a[usize(x.start)..<usize(x.end)])
+            != trim_comment(b[usize(y.start)..<usize(y.end)])
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+struct ExprPair {
+    a: ast::ExprRef,
+    b: ast::ExprRef,
+}
+
+struct StmtsPair {
+    a: ast::Stmts,
+    b: ast::Stmts,
+}
+
+enum CompareWork {
+    Expr {
+        value: ExprPair,
+    },
+    Stmts {
+        value: StmtsPair,
+    },
+}
+
+struct Compare {
+    todo: List<CompareWork> = List<CompareWork>.new(),
+}
+
+fn same_file(a: ast::File, b: ast::File) bool {
+    if (
+        !same_items(a.imports, b.imports, same_import)
+        || a.decls.len() != b.decls.len()
+        || a.debug_prints.len() != b.debug_prints.len()
+        || a.uses_c != b.uses_c
+        || a.names_lanes != b.names_lanes
+        || a.constant_shaped_types != b.constant_shaped_types
+        || !same_items(a.cast_targets, b.cast_targets, same_name)
+        || !same_items(a.erred, b.erred, same_name)
+    ) {
+        return false
+    }
+    var c = Compare{ .. }
+    for i, decl in a.decls {
+        if !c->decl(a.arena, b.arena, decl, b.decls[i]) {
+            return false
+        }
+    }
+    return c->file_repairs(a, b) && c->run(a.arena, b.arena)
+}
+
+fn (c: mut Compare)->file_repairs(a: ast::File, b: ast::File) bool {
+    if (
+        a.range_draws.len() != b.range_draws.len()
+        || a.anon_errors.len() != b.anon_errors.len()
+        || a.drain_ranges.len() != b.drain_ranges.len()
+        || a.powers.len() != b.powers.len()
+        || a.counters.len() != b.counters.len()
+        || a.if_lets.len() != b.if_lets.len()
+    ) {
+        return false
+    }
+    for i, x in a.range_draws {
+        let y: ast::RangeDraw = b.range_draws[i]
+        if x.inclusive != y.inclusive || x.fix != y.fix || x.claimed != y.claimed {
+            return false
+        }
+        c->expr(x.lo, y.lo)
+        c->expr(x.hi, y.hi)
+    }
+    for i, x in a.anon_errors {
+        if !same_reported(a.arena.reported.get(x), b.arena.reported.get(b.anon_errors[i])) {
+            return false
+        }
+    }
+    for i, x in a.drain_ranges {
+        let y: ast::DrainRange = b.drain_ranges[i]
+        if (
+            x.inclusive != y.inclusive
+            || !same_optional(x.written, y.written, same_written)
+            || !c->optional_expr(x.lo, y.lo)
+            || !c->optional_expr(x.hi, y.hi)
+        ) {
+            return false
+        }
+    }
+    for i, x in a.powers {
+        let y: ast::Power = b.powers[i]
+        if !same_optional(x.written, y.written, same_written) {
+            return false
+        }
+        c->expr(x.base, y.base)
+        c->expr(x.exponent, y.exponent)
+    }
+    for i, x in a.counters {
+        let y: ast::Counter = b.counters[i]
+        if x.loop != y.loop || x.init != y.init || x.written != y.written || x.fits != y.fits {
+            return false
+        }
+        c->expr(x.bound, y.bound)
+        c->expr(x.start, y.start)
+    }
+    for i, x in a.if_lets {
+        if !same_if_let(a.arena.if_lets.get(x), b.arena.if_lets.get(b.if_lets[i])) {
+            return false
+        }
+    }
+    return true
+}
+
+fn same_items<T>(a: []T, b: []T, eq: fn(T, T) bool) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i, x in a {
+        if !eq(x, b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn same_optional<T>(a: ?T, b: ?T, eq: fn(T, T) bool) bool {
+    if a == null {
+        return b == null
+    }
+    return b != null && eq(a, b)
+}
+
+fn same_name(a: ast::Name, b: ast::Name) bool {
+    return a.text == b.text
+}
+
+fn same_path(a: ast::Path, b: ast::Path) bool {
+    return a.text == b.text && a.segments == b.segments
+}
+
+fn same_import(a: ast::Import, b: ast::Import) bool {
+    return a.path == b.path && a.last == b.last && same_optional(a.alias, b.alias, same_name)
+}
+
+fn same_param(a: ast::Param, b: ast::Param) bool {
+    return (
+        same_name(a.name, b.name)
+        && same_name(a.type_name, b.type_name)
+        && same_optional(a.mode, b.mode, same_mode)
+    )
+}
+
+fn same_mode(a: ast::Mode, b: ast::Mode) bool {
+    return a.kind == b.kind
+}
+
+fn same_place(a: ast::Place, b: ast::Place) bool {
+    return a.maybe == b.maybe
+}
+
+fn same_type_param(a: ast::TypeParam, b: ast::TypeParam) bool {
+    return same_name(a.name, b.name) && same_items(a.constraints, b.constraints, same_path)
+}
+
+fn same_condition(a: ast::Condition, b: ast::Condition) bool {
+    return a.on == b.on && same_type_param(a.param, b.param)
+}
+
+fn same_hoisted(a: ast::Hoisted, b: ast::Hoisted) bool {
+    return (a.around == null) == (b.around == null) && a.inherited == b.inherited
+}
+
+fn same_panics(a: ast::Panics, b: ast::Panics) bool {
+    return a.text == b.text && a.written == b.written
+}
+
+fn same_wire(a: ast::WireMark, b: ast::WireMark) bool {
+    return a.text == b.text && a.literal == b.literal && a.omit_null == b.omit_null
+}
+
+fn same_mark_arg(a: ast::MarkArg, b: ast::MarkArg) bool {
+    return same_name(a.name, b.name) && a.text == b.text
+}
+
+fn same_mark(a: ast::Mark, b: ast::Mark) bool {
+    return (
+        same_name(a.name, b.name)
+        && same_items(a.args, b.args, same_mark_arg)
+        && a.parens == b.parens
+        && same_optional(a.wire, b.wire, same_wire)
+        && a.wire_error == b.wire_error
+    )
+}
+
+fn same_edit(a: diag::Piece, b: diag::Piece) bool {
+    return a.text == b.text && a.file == b.file
+}
+
+fn same_if_let(a: ast::IfLet, b: ast::IfLet) bool {
+    return a.indent == b.indent && same_items(a.edit, b.edit, same_edit)
+}
+
+fn same_written(a: ast::Written, b: ast::Written) bool {
+    return a.message == b.message && a.fix == b.fix && same_items(a.edit, b.edit, same_edit)
+}
+
+fn same_reported(a: ast::Reported, b: ast::Reported) bool {
+    return a.name == b.name && a.fix == b.fix
+}
+
+fn same_c(a: ast::FromC, b: ast::FromC) bool {
+    return a.name == b.name && a.c_type == b.c_type && a.type == b.type
+}
+
+fn same_type_args(a: ast::TypeArgs, b: ast::TypeArgs) bool {
+    return a.colons == b.colons && a.text == b.text && same_items(a.list, b.list, same_name)
+}
+
+fn same_ref<T>(
+    a: ast::Store<T>,
+    x: ?ast::Ref<T>,
+    b: ast::Store<T>,
+    y: ?ast::Ref<T>,
+    eq: fn(T, T) bool,
+) bool {
+    if x == null {
+        return y == null
+    }
+    return y != null && eq(a.get(x), b.get(y))
+}
+
+fn (c: mut Compare)->expr(a: ast::ExprRef, b: ast::ExprRef) {
+    c.todo->push(CompareWork.Expr{ value: ExprPair{ a: a, b: b } })
+}
+
+fn (c: mut Compare)->optional_expr(a: ?ast::ExprRef, b: ?ast::ExprRef) bool {
+    if a == null {
+        return b == null
+    }
+    if b == null {
+        return false
+    }
+    c->expr(a, b)
+    return true
+}
+
+fn (c: mut Compare)->exprs(a: []ast::ExprRef, b: []ast::ExprRef) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i, e in a {
+        c->expr(e, b[i])
+    }
+    return true
+}
+
+fn (c: mut Compare)->stmts(a: ast::Stmts, b: ast::Stmts) bool {
+    if a.count != b.count {
+        return false
+    }
+    if a.count != 0 {
+        c.todo->push(CompareWork.Stmts{ value: StmtsPair{ a: a, b: b } })
+    }
+    return true
+}
+
+fn (c: mut Compare)->block(a: ast::Block, b: ast::Block) bool {
+    return a.incomplete == b.incomplete && c->stmts(a.stmts, b.stmts)
+}
+
+fn (c: mut Compare)->run(a: ast::Arena, b: ast::Arena) bool {
+    for let work = c.todo->pop() {
+        match work {
+            CompareWork.Expr => {
+                if !c->expr_kind(a, b, work.value) {
+                    return false
+                }
+            }
+            CompareWork.Stmts => {
+                let xs: []ast::Stmt = a.stmts(work.value.a)
+                let ys: []ast::Stmt = b.stmts(work.value.b)
+                for i, s in xs {
+                    if !c->stmt(a, b, s, ys[i]) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+/// Compares meaning while ignoring parentheses and source offsets.
+pub fn same_expr(a: ast::Arena, x: ast::ExprRef, b: ast::Arena, y: ast::ExprRef) bool {
+    var c = Compare{ .. }
+    c->expr(x, y)
+    return c->run(a, b)
+}
+
+fn (c: mut Compare)->decl(a: ast::Arena, b: ast::Arena, x: ast::Decl, y: ast::Decl) bool {
+    match x {
+        ast::Decl.Struct => {
+            match y {
+                ast::Decl.Struct => {
+                    let s: ast::Struct = x.value
+                    let t: ast::Struct = y.value
+                    return (
+                        s.public == t.public
+                        && (s.exported == null) == (t.exported == null)
+                        && same_name(s.name, t.name)
+                        && same_items(s.params, t.params, same_type_param)
+                        && same_items(s.implements_, t.implements_, same_path)
+                        && same_items(s.conditions, t.conditions, same_condition)
+                        && same_items(s.marks, t.marks, same_mark)
+                        && c->fields(s.fields, t.fields)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::Decl.Enum => {
+            match y {
+                ast::Decl.Enum => {
+                    let s: ast::Enum = x.value
+                    let t: ast::Enum = y.value
+                    if (
+                        s.public != t.public
+                        || s.marked != t.marked
+                        || !same_name(s.name, t.name)
+                        || !same_items(s.params, t.params, same_type_param)
+                        || !same_items(s.implements_, t.implements_, same_path)
+                        || !same_items(s.conditions, t.conditions, same_condition)
+                        || !same_optional(s.key, t.key, same_wire)
+                        || s.variants.len() != t.variants.len()
+                    ) {
+                        return false
+                    }
+                    for i, v in s.variants {
+                        let w: ast::Variant = t.variants[i]
+                        if (
+                            v.marked != w.marked
+                            || v.tuple != w.tuple
+                            || !same_name(v.name, w.name)
+                            || !same_optional(v.value, w.value, same_wire)
+                            || !c->fields(v.fields, w.fields)
+                        ) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::Decl.Interface => {
+            match y {
+                ast::Decl.Interface => {
+                    let s: ast::Interface = x.value
+                    let t: ast::Interface = y.value
+                    if (
+                        s.public != t.public
+                        || !same_name(s.name, t.name)
+                        || !same_items(s.extends_, t.extends_, same_path)
+                        || s.fns.len() != t.fns.len()
+                    ) {
+                        return false
+                    }
+                    for i, fun in s.fns {
+                        if !c->function(a, b, fun, t.fns[i]) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::Decl.Alias => {
+            match y {
+                ast::Decl.Alias => {
+                    return (
+                        x.value.public == y.value.public
+                        && same_name(x.value.name, y.value.name)
+                        && same_name(x.value.target, y.value.target)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::Decl.Const => {
+            match y {
+                ast::Decl.Const => {
+                    let s: ast::Const = x.value
+                    let t: ast::Const = y.value
+                    c->expr(s.value, t.value)
+                    return (
+                        s.public == t.public
+                        && (s.exported == null) == (t.exported == null)
+                        && same_name(s.name, t.name)
+                        && s.name_reported == t.name_reported
+                        && s.missing_type == t.missing_type
+                        && same_optional(s.type_name, t.type_name, same_name)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::Decl.Func => {
+            match y {
+                ast::Decl.Func => return c->function(a, b, x.value, y.value)
+                _ => return false
+            }
+        }
+        ast::Decl.Test => {
+            match y {
+                ast::Decl.Test => {
+                    let s: ast::Test = x.value
+                    let t: ast::Test = y.value
+                    return (
+                        same_items(s.marks, t.marks, same_mark)
+                        && s.name == t.name
+                        && same_items(s.params, t.params, same_param)
+                        && same_optional(s.panics, t.panics, same_panics)
+                        && s.body_incomplete == t.body_incomplete
+                        && c->stmts(s.body, t.body)
+                        && c->pending(a, b, s.pending, t.pending)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::Decl.Builtin => {
+            match y {
+                ast::Decl.Builtin => {
+                    return (
+                        x.value.public == y.value.public
+                        && same_name(x.value.name, y.value.name)
+                        && same_items(x.value.implements_, y.value.implements_, same_path)
+                        && same_items(x.value.conditions, y.value.conditions, same_condition)
+                    )
+                }
+                _ => return false
+            }
+        }
+    }
+}
+
+fn (c: mut Compare)->fields(a: []ast::Field, b: []ast::Field) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i, x in a {
+        let y: ast::Field = b[i]
+        if (
+            !same_name(x.name, y.name)
+            || x.public != y.public
+            || !same_name(x.type_name, y.type_name)
+            || !c->optional_expr(x.default, y.default)
+            || x.indirect_ != y.indirect_
+            || x.optional_indirect != y.optional_indirect
+            || x.marked != y.marked
+            || !same_optional(x.key, y.key, same_wire)
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (c: mut Compare)->function(a: ast::Arena, b: ast::Arena, x: ast::Fn, y: ast::Fn) bool {
+    return (
+        x.public == y.public
+        && (x.exported == null) == (y.exported == null)
+        && same_optional(x.owner, y.owner, same_name)
+        && x.on_value == y.on_value
+        && x.iterator_ == y.iterator_
+        && x.arrow == y.arrow
+        && x.operator == y.operator
+        && same_name(x.name, y.name)
+        && same_items(x.type_params, y.type_params, same_type_param)
+        && same_items(x.params, y.params, same_param)
+        && same_optional(x.ret, y.ret, same_name)
+        && same_optional(x.view, y.view, same_name)
+        && same_optional(x.place, y.place, same_place)
+        && x.body_incomplete == y.body_incomplete
+        && x.bodyless == y.bodyless
+        && x.synthetic_twin == y.synthetic_twin
+        && same_items(x.marks, y.marks, same_mark)
+        && same_optional(x.local, y.local, same_hoisted)
+        && c->stmts(x.body, y.body)
+        && c->pending(a, b, x.pending, y.pending)
+    )
+}
+
+fn (c: mut Compare)->pending(
+    a: ast::Arena,
+    b: ast::Arena,
+    x: ?ast::Ref<ast::Pending>,
+    y: ?ast::Ref<ast::Pending>,
+) bool {
+    if x == null {
+        return y == null
+    }
+    if y == null {
+        return false
+    }
+    let s: ast::Pending = a.pending.get(x)
+    let t: ast::Pending = b.pending.get(y)
+    if s.kind != t.kind || !same_items(s.imports, t.imports, same_import) {
+        return false
+    }
+    return c->optional_block(s.read, t.read)
+}
+
+fn (c: mut Compare)->optional_block(a: ?ast::Block, b: ?ast::Block) bool {
+    if a == null {
+        return b == null
+    }
+    return b != null && c->block(a, b)
+}
+
+fn (c: mut Compare)->stmt(a: ast::Arena, b: ast::Arena, x: ast::Stmt, y: ast::Stmt) bool {
+    match x {
+        ast::Stmt.Local => {
+            match y {
+                ast::Stmt.Local => return c->local(a, b, x.value, y.value)
+                _ => return false
+            }
+        }
+        ast::Stmt.Assign => {
+            match y {
+                ast::Stmt.Assign => {
+                    let s: ast::Assign = x.value
+                    let t: ast::Assign = y.value
+                    c->expr(s.target, t.target)
+                    c->expr(s.value, t.value)
+                    if s.op != t.op {
+                        return false
+                    }
+                    if s.go_more == null {
+                        return t.go_more == null
+                    }
+                    if t.go_more == null {
+                        return false
+                    }
+                    let sm: ast::GoMore = a.go_more.get(s.go_more)
+                    let tm: ast::GoMore = b.go_more.get(t.go_more)
+                    return c->exprs(sm.targets, tm.targets) && c->exprs(sm.values, tm.values)
+                }
+                _ => return false
+            }
+        }
+        ast::Stmt.Ret => {
+            match y {
+                ast::Stmt.Ret => {
+                    return (
+                        c->optional_expr(x.value.value, y.value.value)
+                        && c->exprs(x.value.go_more, y.value.go_more)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::Stmt.Yield => {
+            match y {
+                ast::Stmt.Yield => {
+                    c->expr(x.value.value, y.value.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::Stmt.Expr => {
+            match y {
+                ast::Stmt.Expr => {
+                    c->expr(x.value, y.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::Stmt.For => {
+            match y {
+                ast::Stmt.For => {
+                    return (
+                        x.value.has_break == y.value.has_break
+                        && c->for_header(x.value.header, y.value.header)
+                        && c->block(x.value.body, y.value.body)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::Stmt.Break => {
+            match y {
+                ast::Stmt.Break => return true
+                _ => return false
+            }
+        }
+        ast::Stmt.Continue => {
+            match y {
+                ast::Stmt.Continue => return true
+                _ => return false
+            }
+        }
+        ast::Stmt.Panic => {
+            match y {
+                ast::Stmt.Panic => {
+                    return (
+                        x.value.reason == y.value.reason
+                        && c->optional_expr(x.value.interp, y.value.interp)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::Stmt.DebugPrint => {
+            match y {
+                ast::Stmt.DebugPrint => {
+                    c->expr(x.value.value, y.value.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::Stmt.Unsafe => {
+            match y {
+                ast::Stmt.Unsafe => return c->block(x.value.body, y.value.body)
+                _ => return false
+            }
+        }
+        ast::Stmt.Taskgroup => {
+            match y {
+                ast::Stmt.Taskgroup => {
+                    c->expr(x.value.cap, y.value.cap)
+                    return (
+                        c->optional_expr(x.value.limit, y.value.limit)
+                        && same_optional(x.value.old, y.value.old, same_name)
+                        && c->block(x.value.body, y.value.body)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::Stmt.Lock => {
+            match y {
+                ast::Stmt.Lock => {
+                    c->expr(x.value.mutex, y.value.mutex)
+                    return (
+                        (x.value.mut_ == null) == (y.value.mut_ == null)
+                        && c->block(x.value.body, y.value.body)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::Stmt.Hold => {
+            match y {
+                ast::Stmt.Hold => {
+                    c->expr(x.value.value, y.value.value)
+                    return c->block(x.value.body, y.value.body)
+                }
+                _ => return false
+            }
+        }
+    }
+}
+
+fn (c: mut Compare)->local(a: ast::Arena, b: ast::Arena, x: ast::Local, y: ast::Local) bool {
+    if (
+        x.mutable != y.mutable
+        || !same_name(x.name, y.name)
+        || !same_optional(x.place, y.place, same_place)
+        || x.pull != y.pull
+    ) {
+        return false
+    }
+    let s: TypedLocal = type_on_name(a, x)
+    let t: TypedLocal = type_on_name(b, y)
+    if s.name != t.name || !c->optional_expr(s.value, t.value) {
+        return false
+    }
+    if x.go == null {
+        return y.go == null
+    }
+    if y.go == null {
+        return false
+    }
+    let g: ast::Go = a.go.get(x.go)
+    let h: ast::Go = b.go.get(y.go)
+    if (
+        !same_items(g.more, h.more, same_name) || !same_optional(g.header, h.header, same_go_header)
+    ) {
+        return false
+    }
+    if g.check == null {
+        return h.check == null
+    }
+    return h.check != null && c->optional_expr(g.check.zero, h.check.zero)
+}
+
+struct TypedLocal {
+    name: ?String,
+    value: ?ast::ExprRef,
+}
+
+fn type_on_name(a: ast::Arena, l: ast::Local) TypedLocal {
+    if l.value != null {
+        let typed: ?Typed = literal_typed(a, l.type_name, l.value)
+        if typed != null {
+            return TypedLocal{ name: own typed.name, value: typed.literal }
+        }
+    }
+    if l.type_name == null {
+        return TypedLocal{ name: null, value: l.value }
+    }
+    return TypedLocal{ name: l.type_name.text.clone(), value: l.value }
+}
+
+fn same_go_header(a: ast::GoHeader, b: ast::GoHeader) bool {
+    return a.first == b.first && a.match_ == b.match_
+}
+
+fn (c: mut Compare)->for_header(x: ast::ForHeader, y: ast::ForHeader) bool {
+    match x {
+        ast::ForHeader.Endless => {
+            match y {
+                ast::ForHeader.Endless => return true
+                _ => return false
+            }
+        }
+        ast::ForHeader.Cond => {
+            match y {
+                ast::ForHeader.Cond => {
+                    c->expr(x.value, y.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::ForHeader.Range => {
+            match y {
+                ast::ForHeader.Range => {
+                    let s: ast::Range = x.value
+                    let t: ast::Range = y.value
+                    c->expr(s.start, t.start)
+                    c->expr(s.end, t.end)
+                    return (
+                        same_name(s.counter, t.counter)
+                        && s.inclusive == t.inclusive
+                        && s.reversed == t.reversed
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ForHeader.Each => {
+            match y {
+                ast::ForHeader.Each => {
+                    let s: ast::Each = x.value
+                    let t: ast::Each = y.value
+                    c->expr(s.items, t.items)
+                    return (
+                        same_name(s.item, t.item)
+                        && same_optional(s.position, t.position, same_name)
+                        && (s.mut_ == null) == (t.mut_ == null)
+                        && (s.go_range == null) == (t.go_range == null)
+                    )
+                }
+                _ => return false
+            }
+        }
+    }
+}
+
+fn (c: mut Compare)->go_local(
+    a: ast::Arena,
+    b: ast::Arena,
+    x: ?ast::Ref<ast::Local>,
+    y: ?ast::Ref<ast::Local>,
+) bool {
+    if x == null {
+        return y == null
+    }
+    return y != null && c->local(a, b, a.locals.get(x), b.locals.get(y))
+}
+
+fn (c: mut Compare)->if_expr(a: ast::Arena, b: ast::Arena, x: ast::If, y: ast::If) bool {
+    if x.branches.len() != y.branches.len() {
+        return false
+    }
+    for i, s in x.branches {
+        let t: ast::Branch = y.branches[i]
+        c->expr(s.cond, t.cond)
+        if !c->block(s.block, t.block) || !c->go_local(a, b, s.go, t.go) {
+            return false
+        }
+    }
+    return c->optional_block(x.else_block, y.else_block)
+}
+
+fn (c: mut Compare)->match_expr(a: ast::Arena, b: ast::Arena, x: ast::Match, y: ast::Match) bool {
+    if (
+        x.skipped != y.skipped
+        || x.arms.len() != y.arms.len()
+        || !same_ref(a.if_lets, x.if_let, b.if_lets, y.if_let, same_if_let)
+        || !c->go_local(a, b, x.go, y.go)
+    ) {
+        return false
+    }
+    c->expr(x.subject, y.subject)
+    for i, s in x.arms {
+        let t: ast::Arm = y.arms[i]
+        if (
+            s.patterns.len() != t.patterns.len()
+            || !c->optional_expr(s.guard, t.guard)
+            || !c->block(s.body, t.body)
+        ) {
+            return false
+        }
+        for j, p in s.patterns {
+            if !c->pattern(p.kind, t.patterns[j].kind) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn (c: mut Compare)->pattern(x: ast::PatternKind, y: ast::PatternKind) bool {
+    match x {
+        ast::PatternKind.Value => {
+            match y {
+                ast::PatternKind.Value => {
+                    c->expr(x.value, y.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::PatternKind.Range => {
+            match y {
+                ast::PatternKind.Range => {
+                    return (
+                        x.value.inclusive == y.value.inclusive
+                        && x.value.bare == y.value.bare
+                        && c->optional_expr(x.value.start, y.value.start)
+                        && c->optional_expr(x.value.end, y.value.end)
+                    )
+                }
+                _ => return false
+            }
+        }
+    }
+}
+
+fn (c: mut Compare)->pieces(a: []ast::Piece, b: []ast::Piece) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i, x in a {
+        let y: ast::Piece = b[i]
+        match x {
+            ast::Piece.Bytes => {
+                match y {
+                    ast::Piece.Bytes => {
+                        if x.bytes != y.bytes {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+            ast::Piece.Value => {
+                match y {
+                    ast::Piece.Value => {
+                        c->expr(x.expr, y.expr)
+                        if !c->spec(x.spec, y.spec) {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn (c: mut Compare)->spec(a: ast::Spec, b: ast::Spec) bool {
+    return (
+        a.fill == b.fill
+        && a.align_ == b.align_
+        && a.plus == b.plus
+        && a.alt == b.alt
+        && a.zero == b.zero
+        && a.width == b.width
+        && a.places == b.places
+        && a.form == b.form
+        && a.literal == b.literal
+        && c->optional_expr(a.width_name, b.width_name)
+        && c->optional_expr(a.places_name, b.places_name)
+    )
+}
+
+fn (c: mut Compare)->struct_lit(a: ast::StructLit, b: ast::StructLit) bool {
+    if (
+        !same_name(a.type_name, b.type_name)
+        || !same_optional(a.variant, b.variant, same_name)
+        || (a.rest == null) != (b.rest == null)
+        || a.fields.len() != b.fields.len()
+    ) {
+        return false
+    }
+    for i, x in a.fields {
+        let y: ast::FieldInit = b.fields[i]
+        if !same_name(x.name, y.name) {
+            return false
+        }
+        c->expr(x.value, y.value)
+    }
+    return true
+}
+
+fn (c: mut Compare)->expr_kind(a: ast::Arena, b: ast::Arena, pair: ExprPair) bool {
+    let x: ast::ExprKind = a.expr(pair.a.strip_parens(a)).kind
+    let y: ast::ExprKind = b.expr(pair.b.strip_parens(b)).kind
+    match x {
+        ast::ExprKind.Int => {
+            match y {
+                ast::ExprKind.Int => {
+                    return (
+                        x.magnitude == y.magnitude
+                        && x.negative == y.negative
+                        && same_ref(a.from_c, x.c, b.from_c, y.c, same_c)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Float => {
+            match y {
+                ast::ExprKind.Float => {
+                    return (
+                        x.digits == y.digits
+                        && x.negative == y.negative
+                        && same_ref(a.from_c, x.c, b.from_c, y.c, same_c)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Span => {
+            match y {
+                ast::ExprKind.Span => return x.nanos == y.nanos && x.negative == y.negative
+                _ => return false
+            }
+        }
+        ast::ExprKind.Bool => {
+            match y {
+                ast::ExprKind.Bool => return x.value == y.value
+                _ => return false
+            }
+        }
+        ast::ExprKind.String => {
+            match y {
+                ast::ExprKind.String => return x.bytes == y.bytes
+                _ => return false
+            }
+        }
+        ast::ExprKind.Interp => {
+            match y {
+                ast::ExprKind.Interp => return c->pieces(x.pieces, y.pieces)
+                _ => return false
+            }
+        }
+        ast::ExprKind.Char => {
+            match y {
+                ast::ExprKind.Char => return x.value == y.value
+                _ => return false
+            }
+        }
+        ast::ExprKind.Name => {
+            match y {
+                ast::ExprKind.Name => return x.text == y.text
+                _ => return false
+            }
+        }
+        ast::ExprKind.Unary => {
+            match y {
+                ast::ExprKind.Unary => {
+                    c->expr(x.operand, y.operand)
+                    return x.op == y.op
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Binary => {
+            match y {
+                ast::ExprKind.Binary => {
+                    if x.op != y.op || x.catch != y.catch {
+                        return false
+                    }
+                    if is_equality(x) && is_null(a, x.lhs) && !is_null(b, y.lhs.strip_parens(b)) {
+                        c->expr(x.lhs, y.rhs)
+                        c->expr(x.rhs, y.lhs)
+                    } else {
+                        c->expr(x.lhs, y.lhs)
+                        c->expr(x.rhs, y.rhs)
+                    }
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Call => {
+            match y {
+                ast::ExprKind.Call => {
+                    return (
+                        same_name(x.callee, y.callee)
+                        && same_ref(
+                            a.type_args,
+                            x.type_args,
+                            b.type_args,
+                            y.type_args,
+                            same_type_args,
+                        )
+                        && c->exprs(x.args, y.args)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            match y {
+                ast::ExprKind.MethodCall => {
+                    c->expr(x.object, y.object)
+                    return (
+                        same_name(x.name, y.name)
+                        && x.arrow == y.arrow
+                        && same_ref(
+                            a.type_args,
+                            x.type_args,
+                            b.type_args,
+                            y.type_args,
+                            same_type_args,
+                        )
+                        && c->exprs(x.args, y.args)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.BorrowMut => {
+            match y {
+                ast::ExprKind.BorrowMut => {
+                    c->expr(x.value, y.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Give => {
+            match y {
+                ast::ExprKind.Give => {
+                    c->expr(x.value, y.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Field => {
+            match y {
+                ast::ExprKind.Field => {
+                    c->expr(x.object, y.object)
+                    return (
+                        same_name(x.name, y.name)
+                        && x.colons == y.colons
+                        && (x.arrow == null) == (y.arrow == null)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Index => {
+            match y {
+                ast::ExprKind.Index => {
+                    c->expr(x.object, y.object)
+                    c->expr(x.index, y.index)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Slice => {
+            match y {
+                ast::ExprKind.Slice => {
+                    c->expr(x.object, y.object)
+                    return (
+                        c->optional_expr(x.start, y.start)
+                        && c->optional_expr(x.end, y.end)
+                        && x.inclusive == y.inclusive
+                        && (x.colon == null) == (y.colon == null)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.StructLit => {
+            match y {
+                ast::ExprKind.StructLit => return c->struct_lit(x.value, y.value)
+                _ => return false
+            }
+        }
+        ast::ExprKind.Positional => {
+            match y {
+                ast::ExprKind.Positional => {
+                    return (
+                        same_optional(x.type_name, y.type_name, same_name)
+                        && same_optional(x.variant, y.variant, same_name)
+                        && c->exprs(x.items, y.items)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.NamedArg => {
+            match y {
+                ast::ExprKind.NamedArg => {
+                    c->expr(x.value, y.value)
+                    return same_name(x.name, y.name)
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.ArrayLit => {
+            match y {
+                ast::ExprKind.ArrayLit => return c->exprs(x.items, y.items)
+                _ => return false
+            }
+        }
+        ast::ExprKind.Repeat => {
+            match y {
+                ast::ExprKind.Repeat => {
+                    c->expr(x.item, y.item)
+                    c->expr(x.count, y.count)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Tuple => {
+            match y {
+                ast::ExprKind.Tuple => return c->exprs(x.items, y.items)
+                _ => return false
+            }
+        }
+        ast::ExprKind.Spread => {
+            match y {
+                ast::ExprKind.Spread => {
+                    c->expr(x.value, y.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.DotVariant => {
+            match y {
+                ast::ExprKind.DotVariant => return same_name(x.name, y.name)
+                _ => return false
+            }
+        }
+        ast::ExprKind.PathCall => {
+            match y {
+                ast::ExprKind.PathCall => {
+                    return (
+                        same_name(x.module, y.module)
+                        && same_name(x.name, y.name)
+                        && x.value == y.value
+                        && same_ref(
+                            a.type_args,
+                            x.type_args,
+                            b.type_args,
+                            y.type_args,
+                            same_type_args,
+                        )
+                        && c->exprs(x.args, y.args)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.TypedValue => {
+            match y {
+                ast::ExprKind.TypedValue => {
+                    c->expr(x.value, y.value)
+                    return same_type_args(
+                        a.type_args.get(x.type_args),
+                        b.type_args.get(y.type_args),
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.If => {
+            match y {
+                ast::ExprKind.If => return c->if_expr(a, b, x.value, y.value)
+                _ => return false
+            }
+        }
+        ast::ExprKind.Match => {
+            match y {
+                ast::ExprKind.Match => return c->match_expr(a, b, x.value, y.value)
+                _ => return false
+            }
+        }
+        ast::ExprKind.Null => {
+            match y {
+                ast::ExprKind.Null => return true
+                _ => return false
+            }
+        }
+        ast::ExprKind.Try => {
+            match y {
+                ast::ExprKind.Try => {
+                    c->expr(x.value, y.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Question => {
+            match y {
+                ast::ExprKind.Question => {
+                    c->expr(x.operand, y.operand)
+                    return x.chained == y.chained
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Spawn => {
+            match y {
+                ast::ExprKind.Spawn => {
+                    c->expr(x.value, y.value)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Anon => {
+            match y {
+                ast::ExprKind.Anon => {
+                    let s: ast::Anon = x.value
+                    let t: ast::Anon = y.value
+                    return (
+                        s.form == t.form
+                        && same_items(s.params, t.params, same_param)
+                        && same_optional(s.ret, t.ret, same_name)
+                        && c->block(s.body, t.body)
+                        && same_ref(a.reported, s.reported, b.reported, t.reported, same_reported)
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Bad, ast::ExprKind.Paren => return false
+    }
+}
+
+enum ArgMode implements std::Equality {
+    Group,
+    Head,
+    Hug,
+}
+
+struct ArgFrame {
+    ref: ?ast::ExprRef,
+    count: usize,
+    at: usize = 0,
+    commas: bool,
+    mode: ArgMode,
+    was_header: bool,
+    close_tag: Tag,
+    parens: usize,
+    prefix: List<Doc>,
+    lead: Doc,
+    open: Doc,
+    body: List<Doc> = List<Doc>.new(),
+}
+
+fn (f: mut Formatter)->call_head(
+    a: ast::Arena,
+    out: mut List<Doc>,
+    ref: ast::ExprRef,
+) bool!FormatError {
+    let e: ast::Expr = a.expr(ref)
+    let k: ast::ExprKind = e.kind
+    match k {
+        ast::ExprKind.Call => {
+            let conversion: bool = (
+                checked::Type.from_name(k.callee.text) != null || k.callee.text.starts_with("[")
+            )
+            if e.start < k.callee.start {
+                if f.next().tag == Tag.Dot {
+                    out->push(try f->token(Tag.Dot))
+                } else {
+                    out->push(try f->token(Tag.Ident))
+                    out->push(Doc.Byte{ value: ' ' })
+                }
+            }
+            try f->type_name(mut out, k.callee.text)
+            try f->type_args(a, mut out, k.type_args)
+            return !conversion
+        }
+        _ => return FormatError.Mismatch
+    }
+}
+
+fn (f: mut Formatter)->path_call_head(
+    a: ast::Arena,
+    out: mut List<Doc>,
+    ref: ast::ExprRef,
+) !FormatError {
+    let k: ast::ExprKind = a.expr(ref).kind
+    match k {
+        ast::ExprKind.PathCall => {
+            out->push(try f->token(Tag.Ident))
+            for _ in 0..<k.module.text.count("::") {
+                out->push(try f->token(Tag.ColonColon))
+                out->push(try f->token(Tag.Ident))
+            }
+            out->push(try f->token(Tag.ColonColon))
+            out->push(try f->token(f.next().tag))
+            try f->type_args(a, mut out, k.type_args)
+        }
+        _ => return FormatError.Mismatch
+    }
+}
+
+fn (f: mut Formatter)->open_args(
+    ref: ?ast::ExprRef,
+    count: usize,
+    commas: bool,
+    mode: ArgMode,
+    prefix: own List<Doc>,
+    open_tag: Tag,
+    close_tag: Tag,
+    parens: usize,
+) ArgFrame!FormatError {
+    let lead: Doc
+    if mode == ArgMode.Hug {
+        lead = Doc.empty()
+    } else {
+        lead = f->leading()
+    }
+    let was: bool = f->bracketed()
+    let open: doc::Doc = try f->token(open_tag)
+    return ArgFrame{
+        ref: ref,
+        count: count,
+        commas: commas,
+        mode: mode,
+        was_header: was,
+        close_tag: close_tag,
+        parens: parens,
+        prefix: own prefix,
+        lead: lead,
+        open: open,
+        ..
+    }
+}
+
+fn (f: mut Formatter)->open_nested_args(a: ast::Arena, e: ast::ExprRef) ?ArgFrame!FormatError {
+    let inner: ast::ExprRef = e.strip_parens(a)
+    let node: ast::Expr = a.expr(inner)
+    let k: ast::ExprKind = node.kind
+    let open_tag: Tag
+    let close_tag: Tag
+    match k {
+        ast::ExprKind.Call => {
+            open_tag = Tag.Lparen
+            close_tag = Tag.Rparen
+        }
+        ast::ExprKind.PathCall => {
+            if k.value {
+                return null
+            }
+            open_tag = Tag.Lparen
+            close_tag = Tag.Rparen
+        }
+        ast::ExprKind.ArrayLit => {
+            open_tag = Tag.Lbracket
+            close_tag = Tag.Rbracket
+        }
+        ast::ExprKind.Tuple, ast::ExprKind.Positional => {
+            open_tag = Tag.Lbrace
+            close_tag = Tag.Rbrace
+        }
+        _ => return null
+    }
+    var unused = List<Doc>.new()
+    var here: ast::ExprRef = e
+    var parens: usize = 0
+    for here != inner {
+        let p: ast::ExprKind = a.expr(here).kind
+        match p {
+            ast::ExprKind.Paren => {
+                try f->take(mut unused, Tag.Lparen, false)
+                parens += 1
+                here = p.value
+            }
+            _ => return FormatError.Mismatch
+        }
+    }
+    var prefix = List<Doc>.new()
+    var commas = true
+    var mode = ArgMode.Group
+    match k {
+        ast::ExprKind.Call => {
+            commas = try f->call_head(a, mut prefix, inner)
+            mode = f.arg_mode(a, k.args, node.end)
+        }
+        ast::ExprKind.PathCall => {
+            try f->path_call_head(a, mut prefix, inner)
+            mode = f.arg_mode(a, k.args, node.end)
+        }
+        ast::ExprKind.Tuple => prefix->push(try f->token(Tag.Dot))
+        ast::ExprKind.Positional => {
+            if k.type_name != null {
+                try f->type_name(mut prefix, k.type_name.text)
+            }
+            if k.variant != null {
+                try f->take(mut prefix, Tag.Dot, true)
+                try f->take(mut prefix, Tag.Ident, true)
+            }
+        }
+        _ => {}
+    }
+    return try f->open_args(
+        inner,
+        args_for(a, inner).len(),
+        commas,
+        mode,
+        own prefix,
+        open_tag,
+        close_tag,
+        parens,
+    )
+}
+
+fn args_for(a: ast::Arena, ref: ast::ExprRef) []ast::ExprRef in a {
+    let k: ast::ExprKind = a.expr(ref).kind
+    match k {
+        ast::ExprKind.Call => return k.args
+        ast::ExprKind.PathCall => return k.args
+        ast::ExprKind.ArrayLit => return k.items
+        ast::ExprKind.Tuple => return k.items
+        ast::ExprKind.Positional => return k.items
+        _ => return []
+    }
+}
+
+fn (f: mut Formatter)->expr_lists(
+    a: ast::Arena,
+    root_values: []ast::ExprRef,
+    root: own ArgFrame,
+) Doc!FormatError {
+    var cur: ArgFrame = own root
+    var stack = List<ArgFrame>.new()
+    for {
+        if cur.at == cur.count {
+            let value: doc::Doc = try f->close_args(own cur)
+            let parent: ?ArgFrame = stack->pop()
+            if parent == null {
+                return value
+            }
+            cur = own parent
+            try f->push_arg(mut cur, value)
+            continue
+        }
+        if cur.mode != ArgMode.Hug {
+            if cur.at == 0 {
+                cur.body->push(Doc.Softline)
+            } else {
+                cur.body->push(Doc.Line)
+            }
+        }
+        let e: ast::ExprRef
+        if cur.ref != null {
+            e = args_for(a, cur.ref)[cur.at]
+        } else {
+            e = root_values[cur.at]
+        }
+        let opened: ?ArgFrame = try f->open_nested_args(a, e)
+        if opened != null {
+            stack->push(own cur)
+            cur = own opened
+        } else {
+            let value: doc::Doc = try f->whole_value(a, e, ValueLayout.Enclosed)
+            try f->push_arg(mut cur, value)
+        }
+    }
+}
+
+fn (f: mut Formatter)->push_arg(frame: mut ArgFrame, value: Doc) !FormatError {
+    frame.body->push(value)
+    frame.at += 1
+    if frame.mode == ArgMode.Hug {
+        if f.next().tag == Tag.Comma {
+            try f->take(mut frame.body, Tag.Comma, false)
+        }
+    } else {
+        try f->item_comma(mut frame.body, frame.at < frame.count, frame.commas)
+    }
+}
+
+fn (f: mut Formatter)->close_args(frame: own ArgFrame) Doc!FormatError {
+    let list: Doc
+    if frame.mode == ArgMode.Hug {
+        let close: doc::Doc = try f->token(frame.close_tag)
+        let body: Doc = f->list(own frame.body)
+        list = f.docs->save(Layout.List, [frame.open, body, close])
+    } else {
+        f->pending(mut frame.body)
+        let close: doc::Doc = try f->token(frame.close_tag)
+        if frame.count == 0 {
+            let body: Doc = f->list(own frame.body)
+            list = f.docs->save(Layout.List, [frame.lead, frame.open, body, close])
+        } else {
+            let layout: Layout
+            if frame.mode == ArgMode.Head {
+                layout = Layout.Head
+            } else {
+                layout = Layout.Group
+            }
+            let indent: doc::Doc = f.docs->save(Layout.Indent, frame.body)
+            let group: doc::Doc = f.docs->save(layout, [frame.open, indent, Doc.Softline, close])
+            list = f.docs->save(Layout.List, [frame.lead, group])
+        }
+    }
+    f.in_header = frame.was_header
+    var prefix: List<Doc> = own frame.prefix
+    for _ in 0..<frame.parens {
+        try f->take(mut prefix, Tag.Rparen, false)
+    }
+    if frame.parens != 0 && !f.has_pending(f.tokens[f.ti - 1].start) {
+        f.last_end = f.tokens[f.ti - 1].end
+    }
+    prefix->push(list)
+    return f->list(own prefix)
+}

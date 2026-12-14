@@ -18,6 +18,7 @@ import build_cost
 import build_job
 from common import (ROOT, capture, cell, chosen, counts, executable, memory, memory_report, pair, perf, ratio, refusal,
                     spread, table, uptime, values)
+import frontend_row
 import headline_summary
 from kova_output import build_output_flags, executable_path, without_package_banner
 import references
@@ -101,6 +102,8 @@ def runtime_references(name, rows, conf, tools, manifest, cache):
         return [], refs
     if conf.get('headline'):
         return [lane for lane in headline_summary.LANES if lane != 'native'], refs
+    if name == frontend_row.ROW:
+        return ['zig'], refs
     if manifest is None:
         # Standalone rows require live ports, without a historical drift gauge: Go and Rust always, C where a
         # qualified C port is registered, so a missing port directory fails its lane rather than dropping it.
@@ -256,6 +259,8 @@ def sample(out, action, lane, binary, launcher, tag, timed, counted=True):
         if peak <= 0:
             raise ValueError(f'invalid thread observation in {evidence}')
         rec['peak_threads_observed'] = peak
+    if action['kind'] == 'frontend':
+        rec['phase_ns'] = frontend_row.phase_ns(output)
     if action['kind'] == 'text':
         rec['walk_ns_per_item'] = int(output.split()[1]) / work
     if action['kind'] == 'loc':
@@ -468,6 +473,8 @@ def report(data, previous):
         headline.extend([f'### {key}', *filter(None, [pkg.get('source_changed')]),
                          table('Lane,Oracle,n,Threads seen,CPU ms,CPU ratio,Peak RSS KiB,RSS ratio,'
                                'Wall s,Wall ratio,Work/s', head_rows)])
+        if key == frontend_row.ROW:
+            headline.extend(frontend_row.phase_table({inputs.lane_name(k): v for k, v in series.items()}))
         if key in inputs.C_CPU_TARGETS and (c_cpu := median_of(series.get('c-handwritten'), 'cpu_us')):
             if kova_cpu := median_of(series.get('native'), 'cpu_us'):
                 aim, maximum = inputs.C_CPU_TARGETS[key]

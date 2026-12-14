@@ -1,0 +1,956 @@
+//! Parse loops, ranges and iteration headers.
+import std
+import frontend::ast
+import frontend::checker
+import frontend::lexer
+
+/// An optional binding in `while let` recovers as `for let`; other patterns need a match.
+pub fn (p: mut Parser)->parse_while_let(io: std::Io) ast::Stmt!Error {
+    let in_header: bool = p.in_header
+    p.in_header = true
+    let stmt: ast::Stmt!Error = p->while_let(io)
+    p.in_header = in_header
+    if stmt.error != null {
+        return stmt.error
+    }
+    return stmt
+}
+
+fn (p: mut Parser)->while_let(io: std::Io) ast::Stmt!Error {
+    let kw: Token = p->advance()
+    let binding: Token = p->advance()
+    p->take_muts()
+    var skipped = false
+    let pattern: ast::Pattern = try p->parse_pattern(mut skipped, io)
+    try p->expect(Tag.Equal, "`=` and the value to match after the pattern")
+    let subject: ast::ExprRef = try p->parse_value(io)
+    let message = "there is no `while`: a loop that runs while a condition holds is a `for`, and one that works a value out each pass, until it is null, is `for let`"
+    let name: ?ast::Name = unwrapped_name(pattern, p.arena)
+    if name != null {
+        let value: String = p.source(subject)
+        let shown: String
+        if value.contains("\n") {
+            shown = "…"
+        } else {
+            shown = value
+        }
+        let y: String = name.text
+        let head = "for let ${y} = ${shown}"
+        let end: u32 = p.arena.expr(subject).end
+        p->report_piece(
+            kw.start,
+            "while-loop",
+            message,
+            "write `${head}`; past its head, `${y}` is never null",
+            [kw.start, end],
+            head,
+        )
+        return ast::Stmt.For{ value: try p->pull_loop(kw, binding.start, own name, subject, io) }
+    }
+    let outer: ?bool = p.loop_has_break
+    p.loop_has_break = false
+    let body: ast::Block!Error = p->parse_block(kw, "`while`", "`{` after the value", io)
+    p.loop_has_break = outer
+    if body.error != null {
+        return body.error
+    }
+    let pat: ?String = p.let_match_pattern_text(pattern)
+    if pat != null {
+        let detail = "    for {\n        match ${p.source(subject)} {\n            ${pat} => { … }\n            _ => break\n        }\n    }\n"
+        p.diags->add_detail(
+            p.src,
+            kw.start,
+            "while-loop",
+            own message,
+            "loop with `for`, and `match` the value in the loop, with `break` for every other value:",
+            own detail,
+        )
+    } else {
+        p->report(
+            kw.start,
+            "while-loop",
+            message,
+            "write a `match` inside a `for` loop: ${VARIANT_ARM_ADVICE}; use `_ => break` for the other variants",
+        )
+    }
+    return ast::Stmt.Expr{ value: p->new_expr(kw.start, p.last_end(), ast::ExprKind.Bad) }
+}
+
+/// Whether Zig's `while (value) |x|` comes next, from the `while`.
+pub fn (p: mut Parser)->zig_capture_ahead() bool {
+    if p->peek_next().tag != Tag.Lparen {
+        return false
+    }
+    var depth: usize = 0
+    var i: usize = p.pos + 1
+    for {
+        match p.tokens[i].tag {
+            Tag.Lparen => depth += 1
+            Tag.Rparen => {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+            Tag.Newline, Tag.Eof, Tag.Lbrace => return false
+            _ => {}
+        }
+        i += 1
+    }
+    return (
+        p.tokens[i + 1].tag == Tag.Pipe
+        && p.tokens[i + 2].tag == Tag.Ident
+        && p.tokens[i + 3].tag == Tag.Pipe
+    )
+}
+
+/// Reads Zig's optional capture as `for let` and reports that spelling.
+pub fn (p: mut Parser)->parse_zig_while(io: std::Io) ast::For!Error {
+    let in_header: bool = p.in_header
+    p.in_header = true
+    let loop: ast::For!Error = p->zig_while(io)
+    p.in_header = in_header
+    if loop.error != null {
+        return loop.error
+    }
+    return loop
+}
+
+fn (p: mut Parser)->zig_while(io: std::Io) ast::For!Error {
+    let kw: Token = p->advance()
+    p->advance()
+    let subject: ast::ExprRef = try p->parse_value(io)
+    try p->expect(Tag.Rparen, "`)` after the value")
+    p->advance()
+    let n: Token = p->advance()
+    let bar: Token = p->advance()
+    let name = ast::Name{ text: p.text(n).clone(), start: n.start }
+    let value: String = p.source(subject)
+    let shown: String
+    if value.contains("\n") {
+        shown = "…"
+    } else {
+        shown = value
+    }
+    let head = "for let ${name.text} = ${shown}"
+    p->report_piece(
+        kw.start,
+        "while-loop",
+        "there is no `while`, and no `|x|` that binds a value: a loop that works a value out each pass, until it is null, is `for let`",
+        "write `${head}`; past its head, `${name.text}` is never null",
+        [kw.start, bar.end],
+        head,
+    )
+    let start: u32 = p.arena.expr(subject).start
+    return try p->pull_loop(kw, start, own name, subject, io)
+}
+
+fn (p: mut Parser)->parenthesised_range() bool {
+    if p->peek().tag != Tag.Lparen {
+        return false
+    }
+    var depth: usize = 1
+    for t in p.tokens[(p.pos + 1)..] {
+        match t.tag {
+            Tag.Lparen, Tag.Lbracket, Tag.Lbrace => depth += 1
+            Tag.Rparen, Tag.Rbracket, Tag.Rbrace => {
+                depth -= 1
+                if depth == 0 {
+                    return false
+                }
+            }
+            Tag.Eof => return false
+            _ => {
+                if depth == 1 && is_range(t.tag) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+const REVERSE_NAMES: [4]String = ["reversed", "rev", "toReversed", "reverse"]
+
+fn reverse_name(name: String) bool {
+    return REVERSE_NAMES.contains(name)
+}
+
+fn (p: mut Parser)->range_head(
+    start: ast::ExprRef,
+    first: own ast::Name,
+    second: ?ast::Name,
+    in_mut: ?[2]u32,
+    lead_mut: ?u32,
+    open: ?Token,
+    stride: mut ?Stride,
+    io: std::Io,
+) ast::ForHeader!Error {
+    let op: Token = p->advance()
+    let end: ast::ExprRef = try p->parse_default(io)
+    p->default_bound(start, op, end)
+    let sym: String
+    if op.tag == Tag.DotDot {
+        p->bare_range(op, start, end)
+        sym = "..<"
+    } else {
+        sym = p.text(op).clone()
+    }
+    if second != null {
+        p->report(
+            second.start,
+            "range-names",
+            "a range loop has one name, its counter, and `${second.text}` is a second",
+            "write `for ${first.text} in …`; two names give the index or the key, then the item, in a loop over a list or a map",
+        )
+    }
+    if open != null {
+        let close: lexer::Token = try p->close_paren(open)
+        p.paren_depth -= 1
+        let next: lexer::Tag = p->peek().tag
+        if next != Tag.Dot && next != Tag.Arrow {
+            let lo: String = p.bound_text(start)
+            let hi: String = p.bound_text(end)
+            p->report_edit(
+                open.start,
+                "range-value",
+                "a parenthesised range stands only before `.reversed()`",
+                [open.start, close.end],
+                "${lo}${sym}${hi}",
+                "",
+            )
+        } else {
+            let separator: Token = p->advance()
+            let method: lexer::Token = try p->expect(Tag.Ident, "`reversed` after the range")
+            let args: lexer::Token = try p->expect(Tag.Lparen, "`(` after the loop form")
+            if p.is_word(method, "step_by") {
+                p.paren_depth += 1
+                let step: ast::ExprRef = try p->parse_value(io)
+                try p->close_paren(args)
+                p.paren_depth -= 1
+                let sep: lexer::Tag = p->peek().tag
+                let word: Token = p->peek_next()
+                let reversed: bool = (
+                    (sep == Tag.Dot || sep == Tag.Arrow)
+                    && word.tag == Tag.Ident
+                    && reverse_name(p.text(word))
+                    && p.tokens[p.pos + 2].tag == Tag.Lparen
+                    && p.tokens[p.pos + 3].tag == Tag.Rparen
+                )
+                if reversed {
+                    p.pos += 4
+                }
+                stride.* = Stride{
+                    at: method.start,
+                    range: ast::Range{
+                        counter: first.clone(),
+                        start: start,
+                        end: end,
+                        inclusive: op.tag == Tag.DotDotEqual,
+                        reversed: reversed,
+                        op_start: op.start,
+                    },
+                    step: step,
+                    chain: [separator.start, p.last_end()],
+                }
+            } else {
+                let end_args: lexer::Token = try p->expect(
+                    Tag.Rparen,
+                    "`)`: `.reversed()` takes no arguments",
+                )
+                if !reverse_name(p.text(method)) {
+                    p->report(
+                        method.start,
+                        "range-value",
+                        "a range is not a value: only `.reversed()` walks it backwards",
+                        "use a bare range to count forward, or `.reversed()` to count down",
+                    )
+                } else if separator.tag == Tag.Arrow || !p.is_word(method, "reversed") {
+                    let code: String
+                    if separator.tag == Tag.Arrow {
+                        code = "extra-arrow"
+                    } else {
+                        code = "reverse-loop"
+                    }
+                    p->report_edit(
+                        method.start,
+                        code,
+                        "walk a run backwards with `.reversed()`",
+                        [separator.start, end_args.end],
+                        ".reversed()",
+                        "",
+                    )
+                }
+            }
+        }
+    }
+    let m: ?[2]u32
+    if in_mut != null {
+        m = in_mut
+    } else if lead_mut != null {
+        m = [lead_mut, first.start]
+    } else {
+        m = null
+    }
+    if m != null && second == null {
+        let lo: String = p.bound_text(start)
+        let hi: String = p.bound_text(end)
+        let range: String
+        if open == null {
+            range = "for ${first.text} in ${lo}${sym}${hi}"
+        } else {
+            range = "for ${first.text} in (${lo}${sym}${hi}).reversed()"
+        }
+        p->report_piece(
+            m[0],
+            "loop-mut",
+            "`mut` makes the items of a list a loop is over changeable in place, and `${first.text}` is a range's counter, which the loop gives each pass and the body can't change",
+            "write `${range}`; to change a copy, declare a `var` from `${first.text}` in the body",
+            m,
+            "",
+        )
+    }
+    if open != null {
+        let next: Token = p->peek()
+        if next.tag == Tag.Dot || next.tag == Tag.Arrow {
+            return p->fail(
+                next.start,
+                "a reversed range loop can't be chained",
+                "use `.reversed()` alone after the range",
+            )
+        }
+    }
+    return ast::ForHeader.Range{
+        value: ast::Range{
+            counter: own first,
+            start: start,
+            end: end,
+            inclusive: op.tag == Tag.DotDotEqual,
+            reversed: open != null,
+            op_start: op.start,
+        },
+    }
+}
+
+/// Reports a range passed to a foreign random-draw method, when recognized.
+pub fn (p: mut Parser)->range_draw(start: ast::ExprRef, op: Token, end: ast::ExprRef) bool {
+    if p->peek().tag != Tag.Rparen {
+        return false
+    }
+    let at: u32 = p.arena.expr(start).start
+    var k: usize = p.pos
+    for k > 0 && p.tokens[k].start != at {
+        k -= 1
+    }
+    if k < 2 || p.tokens[k - 1].tag != Tag.Lparen || p.tokens[k - 2].tag != Tag.Ident {
+        return false
+    }
+    let word: String = p.text(p.tokens[k - 2])
+    if word != "gen_range" && word != "random_range" {
+        return false
+    }
+    let inclusive: bool = op.tag == Tag.DotDotEqual
+    let span: String
+    if inclusive {
+        span = "hi - lo + 1"
+    } else {
+        span = "hi - lo"
+    }
+    p->report(
+        at,
+        "range-value",
+        "a range is not a value",
+        "on a `random::PredictableGenerator`, draw with `rng->below(n)`; use the positive span `${span}` in an integer type that can hold it, then add `lo`",
+    )
+    p.found.range_draws->push(
+        ast::RangeDraw{ at: at, lo: start, hi: end, inclusive: inclusive, .. },
+    )
+    return true
+}
+
+/// Records a range written as the sole argument of a pattern call for checker recovery.
+pub fn (p: mut Parser)->pattern_range(start: ast::ExprRef, op: Token, end: ast::ExprRef) {
+    if !p.in_pattern || op.tag == Tag.DotDot || p->peek().tag != Tag.Rparen {
+        return
+    }
+    let at: u32 = p.arena.expr(start).start
+    var k: usize = p.pos
+    for k > 0 && p.tokens[k].start != at {
+        k -= 1
+    }
+    if k < 2 || p.tokens[k - 1].tag != Tag.Lparen || p.tokens[k - 2].tag != Tag.Ident {
+        return
+    }
+    p.found.range_draws->push(
+        ast::RangeDraw{ at: at, lo: start, hi: end, inclusive: op.tag == Tag.DotDotEqual, .. },
+    )
+}
+
+/// Reports a range passed to `drain`; otherwise leaves the arguments unread.
+pub fn (p: mut Parser)->drain_range(
+    object: ast::ExprRef,
+    name: ast::Name,
+    arrow: bool,
+    io: std::Io,
+) ?ast::ExprRef!Error {
+    if p->peek().tag != Tag.Lparen {
+        return null
+    }
+    var k: usize = p.pos + 1
+    var depth: u32 = 0
+    for {
+        let tag: lexer::Tag = p.tokens[k].tag
+        match tag {
+            Tag.Lparen, Tag.Lbracket, Tag.Lbrace => depth += 1
+            Tag.Rparen, Tag.Rbracket, Tag.Rbrace => {
+                if depth == 0 {
+                    return null
+                }
+                depth -= 1
+            }
+            Tag.Comma => {
+                if depth == 0 {
+                    return null
+                }
+            }
+            Tag.Eof => return null
+            _ => {
+                if depth == 0 && is_range(tag) {
+                    break
+                }
+            }
+        }
+        k += 1
+    }
+    let open: Token = p->advance()
+    let lo: ?ast::ExprRef
+    if is_range(p->peek().tag) {
+        lo = null
+    } else {
+        lo = try p->parse_default(io)
+    }
+    let op: Token = p->peek()
+    if !is_range(op.tag) {
+        let found: String = p.describe(op)
+        return p->fail(op.start, "expected a range in `drain(…)`, found ${found}", null)
+    }
+    p->advance()
+    let hi: ?ast::ExprRef
+    if p->peek().tag == Tag.Rparen {
+        hi = null
+    } else {
+        hi = try p->parse_default(io)
+    }
+    let close: lexer::Token = try p->close_paren(open)
+    let at: u32
+    if lo == null {
+        at = op.start
+    } else {
+        at = p.arena.expr(lo).start
+    }
+    p->report(
+        at,
+        "range-value",
+        "a range is not a value: it is written only after `in`, in a `for`",
+        "pass `drain` the numbers it takes",
+    )
+    p.found.drain_ranges->push(
+        ast::DrainRange{ at: at, lo: lo, hi: hi, inclusive: op.tag == Tag.DotDotEqual, .. },
+    )
+    let end: u32
+    if hi == null {
+        end = op.end
+    } else {
+        end = p.arena.expr(hi).end
+    }
+    let bad: ast::ExprRef = p->new_expr(at, end, ast::ExprKind.Bad)
+    let start: u32 = p.arena.expr(object).start
+    return p->new_expr(
+        start,
+        close.end,
+        ast::ExprKind.MethodCall{
+            object: object,
+            name: name.clone(),
+            args: List<ast::ExprRef>.from([bad]),
+            arrow: arrow,
+            type_args: null,
+        },
+    )
+}
+
+pub fn is_range(tag: Tag) bool {
+    return tag == Tag.DotDotLess || tag == Tag.DotDotEqual || tag == Tag.DotDot
+}
+
+/// Reads a loop and records `break` statements belonging to its body, not its header.
+pub fn (p: mut Parser)->parse_for(io: std::Io) ast::For!Error {
+    let in_header: bool = p.in_header
+    let refused: usize = p.refused.len()
+    p.in_header = true
+    let result: ast::For!Error = p->for_header_and_body(io)
+    p.refused->keep_first(refused)
+    p.in_header = in_header
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->for_header_and_body(io: std::Io) ast::For!Error {
+    let kw: Token = p->advance()
+    let t: Token = p->peek()
+    var stride: ?Stride = null
+    let header: ast::ForHeader
+    let open_what: String
+    if p->semicolon_ahead() {
+        return try p->removed_loop(kw, io)
+    }
+    if t.tag == Tag.Lbrace || t.tag == Tag.Newline {
+        header = ast::ForHeader.Endless
+        open_what = "`{` after `for`"
+    } else if (t.tag == Tag.KwVar || t.tag == Tag.KwLet) && p.declared_item() {
+        p->advance()
+        p->take_muts()
+        let first: u32 = p->peek().start
+        let line_end: u32 = p->line_end()
+        let rest: String = trim_end_bytes(p.src.text[usize(first)..<usize(line_end)], " \t\r")
+        let span: [_]u32 = [kw.start, first + u32(rest.len())]
+        let fix = "for ${rest}"
+        let message = "a `for` over a range or the items of a collection declares the name after it itself, with no `${p.text(t)}`"
+        p->report_edit(t.start, "loop-counter", message, span, fix, "")
+        header = try p->parse_range_mut(null, mut stride, io)
+        open_what = loop_open_what(header)
+    } else if t.tag == Tag.KwVar || t.tag == Tag.KwLet {
+        return try p->parse_pull(kw, io)
+    } else if p.go_range_ahead() {
+        header = try p->parse_go_range(io)
+        open_what = "`{` after what the loop is over"
+    } else if p->peek_next().tag == Tag.KwIn || p.two_names_ahead(p.pos) {
+        header = try p->parse_range_mut(null, mut stride, io)
+        open_what = loop_open_what(header)
+    } else if (
+        p.is_keyword(t, "mut")
+        && p.name_at(p.pos + 1)
+        && (p.tokens[p.pos + 2].tag == Tag.KwIn || p.two_names_ahead(p.pos + 1))
+    ) {
+        p->advance()
+        header = try p->parse_range_mut(t.start, mut stride, io)
+        open_what = loop_open_what(header)
+    } else {
+        header = ast::ForHeader.Cond{ value: try p->parse_value(io) }
+        open_what = "`{` after the condition"
+    }
+    let outer: ?bool = p.loop_has_break
+    p.loop_has_break = false
+    let head_end: u32 = p.last_end()
+    let body: ast::Block!Error = p->parse_body(kw, "`for`", open_what, kw.start, "a `for`", io)
+    let has_break: bool = p.loop_has_break == true
+    p.loop_has_break = outer
+    if body.error != null {
+        return body.error
+    }
+    if stride != null {
+        try p->stride_fix(kw, stride, head_end, body)
+        return try p->ignored(kw, body)
+    }
+    return ast::For{ start: kw.start, header: own header, body: body, has_break: has_break }
+}
+
+fn loop_open_what(header: ast::ForHeader) String {
+    match header {
+        ast::ForHeader.Range => return "`{` after the range"
+        _ => return "`{` after what the loop is over"
+    }
+}
+
+fn (p: Parser).go_range_ahead() bool {
+    var i: usize = p.pos
+    if (
+        p.is_word(p.tokens[i], "range")
+        && (p.tokens[i + 1].tag == Tag.Ident || p.tokens[i + 1].tag == Tag.Int)
+    ) {
+        return true
+    }
+    if !p.name_at(i) {
+        return false
+    }
+    if p.tokens[i + 1].tag == Tag.Comma && p.name_at(i + 2) {
+        i += 2
+    }
+    if p.tokens[i + 1].tag != Tag.Colon || p.tokens[i + 2].tag != Tag.Equal {
+        return false
+    }
+    return p.tokens[i + 1].end == p.tokens[i + 2].start && p.is_word(p.tokens[i + 3], "range")
+}
+
+fn (p: mut Parser)->parse_go_range(io: std::Io) ast::ForHeader!Error {
+    var position: ?ast::Name = null
+    var item: ?ast::Name = null
+    let next: lexer::Tag = p->peek_next().tag
+    if next == Tag.Comma || next == Tag.Colon {
+        item = try p->parse_decl_name("item", "`for`")
+        if p->peek().tag == Tag.Comma {
+            p->advance()
+            position = own item
+            item = try p->parse_decl_name("item", "`,`")
+        }
+        p->advance()
+        p->advance()
+    }
+    let word: Token = p->advance()
+    let items: ast::ExprRef = try p->parse_default(io)
+    let name: ast::Name
+    if item != null {
+        name = own item
+    } else {
+        name = ast::Name{ text: "_", start: word.start }
+    }
+    return ast::ForHeader.Each{
+        value: ast::Each{
+            item: own name,
+            position: own position,
+            items: items,
+            go_range: word.start,
+            ..
+        },
+    }
+}
+
+fn (p: mut Parser)->parse_pull(kw: Token, io: std::Io) ast::For!Error {
+    let binding: Token = p->advance()
+    let muts: ?u32 = p->take_muts()
+    let name: ast::Name = try p->parse_decl_name("local", "`for let`")
+    let name_end: u32 = name.start + u32(name.text.len())
+    let typed: bool = p->peek().tag == Tag.Colon
+    if typed {
+        p->advance()
+        try p->type_node("a type after `:`", io)
+    }
+    try p->expect(Tag.Equal, "`=` and the value after the name, as in `for let x = xs->pop() {`")
+    let mut_tok: Token = p->peek()
+    let with_mut: bool = p.is_keyword(mut_tok, "mut")
+    if with_mut {
+        p->advance()
+    }
+    let parsed: ast::ExprRef = try p->parse_value(io)
+    let value: ast::ExprRef
+    if with_mut {
+        value = p->new_expr(
+            mut_tok.start,
+            p.arena.expr(parsed).end,
+            ast::ExprKind.BorrowMut{ value: parsed },
+        )
+    } else {
+        value = parsed
+    }
+    let text: String = p.source(value)
+    let shown: String
+    if text.contains("\n") {
+        shown = "…"
+    } else {
+        shown = text
+    }
+    let head = "for let ${name.text} = ${shown}"
+    let end: u32 = p.arena.expr(value).end
+    let start: u32 = p.arena.expr(value).start
+    let span: [_]u32 = [kw.start, end]
+    if binding.tag == Tag.KwVar {
+        p->report_piece(
+            binding.start,
+            "pull-form",
+            "a loop that works a value out before every pass, and ends where it is null, binds it with `let`, which is a new binding each pass",
+            "write `${head}`",
+            span,
+            head,
+        )
+    } else if muts != null {
+        p->report_piece(
+            muts,
+            "pull-form",
+            "`${name.text}` is the value of `for let`, a `let` new each pass, which can't change: `mut` is Rust's",
+            "write `${head}`; to change a copy, declare a `var` from `${name.text}` in the body",
+            span,
+            head,
+        )
+    } else if name.text == "_" {
+        let value_text: String
+        match p.arena.expr(value).kind {
+            ast::ExprKind.Binary => value_text = "(${text})"
+            _ => value_text = text.clone()
+        }
+        let cond = "for ${value_text} != null"
+        p->report_piece(
+            name.start,
+            "pull-form",
+            "`_` binds nothing, and a loop that only tests its value for null is a `for` with that condition",
+            "write `${cond}`",
+            span,
+            cond,
+        )
+        let none: ast::ExprRef = p->new_expr(end, end, ast::ExprKind.Null)
+        let outer: ?bool = p.loop_has_break
+        p.loop_has_break = false
+        let body: ast::Block!Error = p->parse_body(
+            kw,
+            "`for`",
+            "`{` after the value",
+            kw.start,
+            "a `for`",
+            io,
+        )
+        let has_break: bool = p.loop_has_break == true
+        p.loop_has_break = outer
+        if body.error != null {
+            return body.error
+        }
+        let test_expr: ast::ExprRef = p->new_expr(
+            start,
+            end,
+            ast::ExprKind.Binary{
+                op: BinOp.Ne,
+                op_start: end,
+                lhs: value,
+                rhs: none,
+                catch: false,
+            },
+        )
+        return ast::For{
+            start: kw.start,
+            header: ast::ForHeader.Cond{ value: test_expr },
+            body: body,
+            has_break: has_break,
+        }
+    } else if typed {
+        p->report_piece(
+            name_end,
+            "pull-form",
+            "the value of `for let` has no type after its name: `${name.text}` has the value's type, less its null",
+            "write `${head}`",
+            span,
+            head,
+        )
+    }
+    return try p->pull_loop(kw, binding.start, own name, value, io)
+}
+
+fn (p: mut Parser)->pull_loop(
+    kw: Token,
+    let_start: u32,
+    item: own ast::Name,
+    value: ast::ExprRef,
+    io: std::Io,
+) ast::For!Error {
+    let outer: ?bool = p.loop_has_break
+    p.loop_has_break = false
+    var stmts = List<ast::Stmt>.new()
+    let written: ast::Block!Error = p->read_body(
+        kw,
+        "`for`",
+        "`{` after the value",
+        kw.start,
+        "a `for`",
+        mut stmts,
+        io,
+    )
+    let has_break: bool = p.loop_has_break == true
+    p.loop_has_break = outer
+    if written.error != null {
+        return written.error
+    }
+    let at: u32 = item.start
+    let name_end: u32 = at + u32(item.text.len())
+    let tested: ast::ExprRef = p->new_expr(
+        at,
+        name_end,
+        ast::ExprKind.Name{ text: item.text.clone() },
+    )
+    let none: ast::ExprRef = p->new_expr(name_end, name_end, ast::ExprKind.Null)
+    let cond: ast::ExprRef = p->new_expr(
+        at,
+        name_end,
+        ast::ExprKind.Binary{
+            op: BinOp.Eq,
+            op_start: name_end,
+            lhs: tested,
+            rhs: none,
+            catch: false,
+        },
+    )
+    let leave: ast::Stmts = p.arena->add_stmts(List<ast::Stmt>.from([ast::Stmt.Break{ start: at }]))
+    let branch = ast::Branch{
+        cond: cond,
+        block: ast::Block{ stmts: leave, start: at, end: name_end, .. },
+        ..
+    }
+    let test_expr: ast::ExprRef = p->new_expr(
+        at,
+        name_end,
+        ast::ExprKind.If{
+            value: ast::If{ branches: List<ast::Branch>.from([branch]), else_block: null },
+        },
+    )
+    stmts->insert_at(
+        0,
+        ast::Stmt.Local{
+            value: ast::Local{
+                start: let_start,
+                mutable: false,
+                name: own item,
+                type_name: null,
+                value: value,
+                pull: true,
+                ..
+            },
+        },
+    )
+    stmts->insert_at(1, ast::Stmt.Expr{ value: test_expr })
+    let run: ast::Stmts = p.arena->add_stmts(own stmts)
+    return ast::For{
+        start: kw.start,
+        header: ast::ForHeader.Endless,
+        body: ast::Block{ stmts: run, start: written.start, end: written.end, .. },
+        has_break: has_break,
+    }
+}
+
+fn (p: Parser).declared_item() bool {
+    var i: usize = p.pos + 1
+    for p.is_keyword(p.tokens[i], "mut") {
+        i += 1
+    }
+    return (p.name_at(i) && p.tokens[i + 1].tag == Tag.KwIn) || p.two_names_ahead(i)
+}
+
+fn (p: Parser).name_at(i: usize) bool {
+    let tag: lexer::Tag = p.tokens[i].tag
+    return tag == Tag.Ident || (tag.is_reserved() && tag != Tag.KwIn)
+}
+
+fn (p: Parser).two_names_ahead(i: usize) bool {
+    if i + 3 >= p.tokens.len() || !p.name_at(i) || p.tokens[i + 1].tag != Tag.Comma {
+        return false
+    }
+    var j: usize = i + 2
+    if p.is_keyword(p.tokens[j], "mut") {
+        j += 1
+    }
+    return j + 1 < p.tokens.len() && p.name_at(j) && p.tokens[j + 1].tag == Tag.KwIn
+}
+
+fn (p: mut Parser)->parse_range_mut(
+    lead_mut: ?u32,
+    stride: mut ?Stride,
+    io: std::Io,
+) ast::ForHeader!Error {
+    let first: ast::Name = try p->parse_decl_name("counter", "`for`")
+    let second: ?ast::Name
+    var item_mut: ?u32 = null
+    if p->peek().tag == Tag.Comma {
+        p->advance()
+        let m: Token = p->peek()
+        if p.is_keyword(m, "mut") {
+            item_mut = m.start
+            p->advance()
+        }
+        second = try p->parse_decl_name("item", "`,`")
+    } else {
+        second = null
+    }
+    p->advance()
+    let in_mut: ?[2]u32
+    let next: Token = p->peek()
+    if p.is_keyword(next, "mut") {
+        p->advance()
+        in_mut = [next.start, p->peek().start]
+    } else {
+        in_mut = null
+    }
+    let name_mut: ?u32
+    if lead_mut != null {
+        name_mut = lead_mut
+    } else {
+        name_mut = item_mut
+    }
+    if p->parenthesised_range() {
+        let saved: u32 = p.paren_depth
+        let open: Token = p->advance()
+        p.paren_depth += 1
+        let head: ast::ForHeader!Error = p->parenthesised_range_head(
+            own first,
+            second,
+            in_mut,
+            name_mut,
+            open,
+            mut stride,
+            io,
+        )
+        p.paren_depth = saved
+        if head.error != null {
+            return head.error
+        }
+        return head
+    }
+    let start: ast::ExprRef = try p->parse_default(io)
+    if is_range(p->peek().tag) {
+        return try p->range_head(start, own first, second, in_mut, lead_mut, null, mut stride, io)
+    }
+    if name_mut != null {
+        let names: String
+        if second == null {
+            names = first.text.clone()
+        } else if lead_mut != null && checker::index_second(first.text, second.text) {
+            names = "${second.text}, ${first.text}"
+        } else {
+            names = "${first.text}, ${second.text}"
+        }
+        let code = "${names} in mut ${p.source(start)}"
+        let end: u32 = p.arena.expr(start).end
+        p->report_piece(
+            name_mut,
+            "loop-mut",
+            "`mut` stands before the list whose items a loop changes in place, as before any place borrowed with `mut`; Rust's `mut` before a loop's name makes a copy of each item that can change",
+            "write `for ${code}`",
+            [lead_mut ?? first.start, end],
+            code,
+        )
+    }
+    let m: ?u32
+    if in_mut != null {
+        m = in_mut[0]
+    } else {
+        m = name_mut
+    }
+    if second != null {
+        return ast::ForHeader.Each{
+            value: ast::Each{ item: own second, position: own first, mut_: m, items: start, .. },
+        }
+    }
+    return ast::ForHeader.Each{ value: ast::Each{ item: own first, mut_: m, items: start, .. } }
+}
+
+fn (p: mut Parser)->parenthesised_range_head(
+    first: own ast::Name,
+    second: ?ast::Name,
+    in_mut: ?[2]u32,
+    lead_mut: ?u32,
+    open: Token,
+    stride: mut ?Stride,
+    io: std::Io,
+) ast::ForHeader!Error {
+    let lo: ast::ExprRef = try p->parse_default(io)
+    return try p->range_head(lo, own first, second, in_mut, lead_mut, open, mut stride, io)
+}
+
+/// Reports bare `..` with both valid spellings of a range.
+pub fn (p: mut Parser)->bare_range(op: Token, start: ast::ExprRef, end: ast::ExprRef) {
+    let a: String = p.bound_text(start)
+    let b: String = p.bound_text(end)
+    let word: String = p.text(op)
+    let message = "`${word}` is not a range: the end is excluded in `a..<b` and included in `a..=b`"
+    p->report(
+        op.start,
+        "bare-range",
+        message,
+        "write `${a}..<${b}` to stop before `${b}`, or `${a}..=${b}` to include it",
+    )
+}

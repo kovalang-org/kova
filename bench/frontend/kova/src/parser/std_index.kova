@@ -1,0 +1,103 @@
+//! Per-file index of deferred bodies and the names that affect their reach.
+//! The same index can describe std source or a package file.
+
+import frontend::ast
+
+/// A file's deferred body spans and whole-file name metadata.
+pub struct Entry {
+    /// Offsets of the `{` and `}` of each skipped body, in order.
+    pub skips: List<[2]u32>,
+    pub qualified: List<ast::Qualified>,
+    pub identifiers: List<[2]u32>,
+    pub uses_c: bool,
+    pub names_lanes: bool,
+    /// Calls and function values, keyed by declaration index.
+    pub uses: List<ast::NameUse>,
+}
+
+/// Indexes all eligible bodies. A package keeps every possible use; embedded std keeps
+/// only uses of the names in `waiting` and reads exported bodies eagerly.
+pub fn index_file(tree: ast::File, waiting: ?Set<String>) Entry {
+    var skips = List<[2]u32>.new()
+    var collect = Collect{ waiting: waiting.clone(), .. }
+    if waiting == null {
+        collect.out->reserve(tree.identifiers.len())
+    }
+    for k, d in tree.decls {
+        collect.decl = u32(k)
+        ast::walk(d, tree.arena, mut collect)
+        let span: [2]u32
+        match d {
+            ast::Decl.Func => {
+                let f: ast::Fn = d.value
+                if (
+                    f.bodyless
+                    || f.local != null
+                    || f.body.count == 0
+                    || (waiting != null && f.exported != null)
+                ) {
+                    continue
+                }
+                span = [f.open, f.end]
+            }
+            ast::Decl.Test => {
+                let t: ast::Test = d.value
+                if waiting != null || t.body.count == 0 {
+                    continue
+                }
+                span = [t.open, t.end]
+            }
+            _ => continue
+        }
+        if waiting == null && tree.uses_c {
+            var blocked = false
+            for q in tree.qualified {
+                if q.at > span[0] && q.at < span[1] && q.module == "c" {
+                    blocked = true
+                    break
+                }
+            }
+            if blocked {
+                continue
+            }
+        }
+        skips->push(span)
+    }
+    return Entry{
+        skips: own skips,
+        qualified: tree.qualified.clone(),
+        identifiers: tree.identifiers.clone(),
+        uses_c: tree.uses_c,
+        names_lanes: tree.names_lanes,
+        uses: own collect.out,
+    }
+}
+
+struct Collect implements ast::Visitor {
+    waiting: ?Set<String>,
+    decl: u32 = 0,
+    out: List<ast::NameUse> = List<ast::NameUse>.new(),
+}
+
+fn (c: mut Collect)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let found: ?ast::NameUse = ast::NameUse.of(arena.expr(e), c.decl)
+    if found != null {
+        let waiting: ?Set<String> = c.waiting
+        if waiting == null || waiting.contains(found.name) {
+            c.out->push(own found)
+        }
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut Collect)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut Collect)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut Collect)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}

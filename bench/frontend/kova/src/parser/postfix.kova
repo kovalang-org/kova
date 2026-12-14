@@ -1,0 +1,1070 @@
+//! Parse calls, member access, indexing and type arguments on calls.
+
+import std
+import std::mem
+import frontend::ast
+import frontend::checked
+import frontend::diag
+
+/// Whether `e` is written as a call, including a conversion such as `u8(x)`.
+pub fn is_call(e: ast::ExprRef, arena: ast::Arena) bool {
+    match arena.expr(e).kind {
+        ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => return true
+        _ => return false
+    }
+}
+
+struct PostfixContinuation {
+    index: ?usize = null,
+    joins: List<diag::Piece> = List<diag::Piece>.new(),
+    has_comment: bool = false,
+}
+
+/// Reads successive suffixes such as `.field`, `.name(args)` and `->name(args)`.
+pub fn (p: mut Parser)->parse_postfix(object: ast::ExprRef, io: std::Io) ast::ExprRef!Error {
+    var continuation = PostfixContinuation{ .. }
+    let result: ast::ExprRef!Error = p->postfix_suffixes(object, mut continuation, io)
+    let index: ?usize = continuation.index
+    if index != null {
+        if continuation.has_comment {
+            p.diags.items[index].fix = "move the intervening comments above the statement, then join the chain's lines or put it in parentheses"
+        } else if index + 1 == p.diags.items.len() {
+            p.diags.items[index].fix = "join the chain's lines; to keep it split across lines, put it in parentheses"
+            p.diags.items[index].edit = own continuation.joins
+        }
+    }
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->postfix_suffixes(
+    object: ast::ExprRef,
+    continuation: mut PostfixContinuation,
+    io: std::Io,
+) ast::ExprRef!Error {
+    var e: ast::ExprRef = object
+    for {
+        let t: Token = p->peek()
+        let start: u32 = p.arena.expr(e).start
+        match t.tag {
+            Tag.Newline => {
+                let next: usize = p.token_after(p.pos)
+                let op: Token = p.tokens[next]
+                if op.tag != Tag.Dot && op.tag != Tag.Arrow {
+                    return e
+                }
+                let name: Token = p.tokens[next + 1]
+                if name.tag != Tag.Ident || !ast::is_snake_case(p.text(name)) {
+                    return e
+                }
+                if continuation.index == null {
+                    continuation.index = p.diags.items.len()
+                    let message: String = "a newline ends this expression before `${p.text(op)}`"
+                    p->report(
+                        op.start,
+                        "line-continuation",
+                        message,
+                        "put the chain in parentheses or join its lines",
+                    )
+                }
+                let end: u32 = p.tokens[p.pos - 1].end
+                if !p.only_expr_space(end, op.start) {
+                    continuation.has_comment = true
+                }
+                if !continuation.has_comment {
+                    continuation.joins->push(diag::Piece{ start: end, end: op.start, text: "", .. })
+                }
+                p.pos = next
+                continue
+            }
+            Tag.Question => {
+                if p->at_default() || p.ternary_ahead() {
+                    return e
+                }
+                e = try p->after_question(e)
+                continue
+            }
+            Tag.Bang => {
+                p->advance()
+                let next: Token = p->peek()
+                let kind: ast::ExprKind = p.arena.expr(e).kind
+                match kind {
+                    ast::ExprKind.Name => {
+                        if kind.text == "vec" && next.tag == Tag.Lbracket {
+                            let items: ast::ExprRef = try p->array_literal(io)
+                            let fix: String = "write `List<T>.from(${p.source(items)})`, with `T` the items' type"
+                            p->report(
+                                start,
+                                "list-literal",
+                                "`vec![…]` is Rust's: a list of items is made by `List<T>.from`, which moves the items of an array in",
+                                fix,
+                            )
+                            e = p->new_expr(start, p.arena.expr(items).end, ast::ExprKind.Bad)
+                            continue
+                        }
+                        if next.tag == Tag.Lparen && is_call_macro(kind.text) {
+                            let args: List<ast::ExprRef> = try p->parse_args(start, io)
+                            let name = ast::Name{
+                                text: p.src.text[usize(start)..<usize(t.end)].clone(),
+                                start: start,
+                            }
+                            e = p->new_expr(
+                                start,
+                                p.last_end(),
+                                ast::ExprKind.Call{
+                                    callee: own name,
+                                    args: own args,
+                                    type_args: null,
+                                },
+                            )
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                p->unwrap_habit(t.start, "there is no `!` after a value", e)
+                e = p->new_expr(start, t.end, ast::ExprKind.Bad)
+                continue
+            }
+            Tag.Ident => {
+                if p.is_word(t, "orelse") {
+                    p->advance()
+                    return try p->or_else(e, t, io)
+                }
+            }
+            Tag.Keyword => {
+                if p.is_keyword(t, "as") && p.cast_type() {
+                    let cast: Token = p->advance()
+                    e = try p->parse_cast(e, cast, io)
+                    continue
+                }
+            }
+            Tag.Lbracket => {
+                e = try p->parse_index(e, io)
+                continue
+            }
+            Tag.Lparen => {
+                if p.tokens[p.pos].tag == Tag.Lparen {
+                    let args: List<ast::ExprRef> = try p->parse_args(start, io)
+                    var list = ""
+                    for k, a in args {
+                        if k > 0 {
+                            list->append(", ")
+                        }
+                        list->append(p.source(a))
+                    }
+                    let kind: ast::ExprKind = p.arena.expr(e).kind
+                    let inner: ast::ExprRef
+                    match kind {
+                        ast::ExprKind.Paren => inner = kind.value
+                        _ => inner = e
+                    }
+                    var name = "callee"
+                    for n in PLACEHOLDER_CALLEES {
+                        if !ast::has_word(p.source(e), n) && !ast::has_word(list, n) {
+                            name = n.clone()
+                            break
+                        }
+                    }
+                    let inside: ast::ExprKind = p.arena.expr(inner).kind
+                    match inside {
+                        ast::ExprKind.Unary => {
+                            if inside.op == ast::UnaryOp.Deref {
+                                let operand: ast::ExprRef = inside.operand
+                                let k: ast::ExprKind = p.arena.expr(operand).kind
+                                let typed: bool
+                                match k {
+                                    ast::ExprKind.Name => {
+                                        typed = (
+                                            (k.text[0] >= 'A' && k.text[0] <= 'Z')
+                                            || checked::Type.from_name(k.text) != null
+                                            || k.text == "void"
+                                        )
+                                    }
+                                    _ => typed = p.source(operand).starts_with("c::")
+                                }
+                                if typed {
+                                    let to: String = p.source(operand)
+                                    let pointer: String
+                                    if to == "void" {
+                                        pointer = "AnyPtr"
+                                    } else {
+                                        pointer = "Ptr<${to}>"
+                                    }
+                                    let message: String = "there is no cast: `${p.source(e)}(${list})` is C's, and changing a raw pointer type uses `ptr::cast` on a typed binding"
+                                    let fix: String = "write `let typed: ?${pointer} = ptr::cast(${list})`, or a nonoptional type if the input is known non-null"
+                                    p->report(start, "c-habit", message, fix)
+                                    e = p->new_expr(start, p.last_end(), ast::ExprKind.Bad)
+                                    continue
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let message: String = "`${p.source(e)}` gives a function value, and a function value is called through a local"
+                    let fix: String = "bind it first: `let ${name} = ${p.source(inner)}`, then `${name}(${list})`"
+                    p->report(t.start, "call-value", message, fix)
+                    e = p->new_expr(start, p.last_end(), ast::ExprKind.Bad)
+                    continue
+                }
+            }
+            _ => {}
+        }
+        if t.tag != Tag.Dot && t.tag != Tag.Arrow {
+            return e
+        }
+        p->advance()
+        let n: Token = p->peek()
+        if t.tag == Tag.Dot && n.tag == Tag.Question {
+            p->advance()
+            p->unwrap_habit(t.start, "there is no `.?`", e)
+            e = p->new_expr(start, n.end, ast::ExprKind.Bad)
+            continue
+        }
+        if t.tag == Tag.Dot && n.tag == Tag.Star {
+            p->advance()
+            e = p->new_expr(
+                start,
+                n.end,
+                ast::ExprKind.Unary{ op: ast::UnaryOp.DerefAfter, op_start: n.start, operand: e },
+            )
+            continue
+        }
+        if t.tag == Tag.Dot && n.tag != Tag.Ident && n.start == t.end {
+            match p.arena.expr(e).kind {
+                ast::ExprKind.Int => {
+                    let lit: String = p.src.text[usize(start)..<usize(t.end)]
+                    let message: String = "`${lit}` is not a float literal: a float has a digit on each side of its `.`"
+                    let code: String = "${lit}0"
+                    p->report_edit(start, "bad-literal", message, [start, t.end], code, "")
+                    e = p->new_expr(start, t.end, ast::ExprKind.Bad)
+                    continue
+                }
+                _ => {}
+            }
+        }
+        if p.is_keyword(n, "spawn") && !p.after_dot_is_field(t) {
+            p->advance()
+            let args: List<ast::ExprRef>
+            if p->peek().tag == Tag.Lparen {
+                args = try p->parse_args(start, io)
+            } else {
+                args = List<ast::ExprRef>.new()
+            }
+            if args.len() == 0 {
+                let words: ast::Words = ast::no_spawn(p.text(t), p.source(e))
+                p->report(n.start, "spawn-form", words.message, words.fix)
+            } else {
+                var call = "${p.source(args[0])}("
+                for k in 1..<args.len() {
+                    if k > 1 {
+                        call->append(", ")
+                    }
+                    call->append(p.source(args[k]))
+                }
+                call->append(")")
+                let message: String = "there is no `${p.text(t)}spawn`: a task is started by `spawn` before its call, written whole, inside a `taskgroup` block"
+                p->report(
+                    n.start,
+                    "spawn-form",
+                    message,
+                    "write `spawn ${call}`, inside `taskgroup (io) { … }`",
+                )
+            }
+            e = p->new_expr(start, p.last_end(), ast::ExprKind.Bad)
+            continue
+        }
+        if p.is_keyword(n, "lock") && p.tokens[p.pos + 1].tag == Tag.Lparen {
+            let lock_tok: Token = p->advance()
+            let args: List<ast::ExprRef> = try p->parse_args(start, io)
+            let name = ast::Name{ text: p.text(lock_tok).clone(), start: lock_tok.start }
+            e = p->new_expr(
+                start,
+                p.last_end(),
+                ast::ExprKind.MethodCall{
+                    object: e,
+                    name: own name,
+                    args: own args,
+                    arrow: t.tag == Tag.Arrow,
+                    type_args: null,
+                },
+            )
+            continue
+        }
+        if p.is_keyword(n, "lock") && !p.after_dot_is_field(t) {
+            p->advance()
+            let into: ?Into = p.into
+            let words: ast::Words
+            if into != null && into.keyword != null && into.value_start == start {
+                words = ast::no_lock(p.text(t), p.source(e), into.name)
+            } else {
+                words = ast::no_lock(p.text(t), p.source(e), null)
+            }
+            p->report(n.start, "lock-form", words.message, words.fix)
+            e = p->new_expr(start, p.last_end(), ast::ExprKind.Bad)
+            continue
+        }
+        let name_tok: Token
+        if p.after_dot_is_field(t) && n.tag.is_reserved() {
+            name_tok = p->advance()
+        } else {
+            let what: String = "a field or a function name after `${p.text(t)}`"
+            name_tok = try p->expect(Tag.Ident, what)
+        }
+        let name = ast::Name{ text: p.text(name_tok).clone(), start: name_tok.start }
+        let bad: ?ast::ExprRef = try p->go_wait_group(e, name, io)
+        if bad != null {
+            e = bad
+            continue
+        }
+        let type_args: ?ast::Ref<ast::TypeArgs> = try p->call_type_args(name, io)
+        if type_args != null {
+            let arrow: ?u32
+            if t.tag == Tag.Arrow {
+                arrow = t.start
+            } else {
+                arrow = null
+            }
+            e = try p->type_args_use(start, own name, name_tok.end, type_args, e, arrow, io)
+            continue
+        }
+        if t.tag == Tag.Arrow && p->peek().tag != Tag.Lparen {
+            e = p->new_expr(
+                start,
+                name_tok.end,
+                ast::ExprKind.Field{ object: e, name: own name, colons: false, arrow: t.start },
+            )
+            continue
+        }
+        if name.text == "drain" {
+            let call: ?ast::ExprRef = try p->drain_range(e, name, t.tag == Tag.Arrow, io)
+            if call != null {
+                e = call
+                continue
+            }
+        }
+        if p->peek().tag == Tag.Lparen {
+            let args: List<ast::ExprRef> = try p->parse_args(start, io)
+            e = p->new_expr(
+                start,
+                p.last_end(),
+                ast::ExprKind.MethodCall{
+                    object: e,
+                    name: own name,
+                    args: own args,
+                    arrow: t.tag == Tag.Arrow,
+                    type_args: null,
+                },
+            )
+        } else {
+            let lit: ?ast::ExprRef = try p->literal_after(e, name, io)
+            if lit != null {
+                e = lit
+            } else {
+                e = p->new_expr(
+                    start,
+                    name_tok.end,
+                    ast::ExprKind.Field{ object: e, name: own name, colons: false, arrow: null },
+                )
+            }
+        }
+    }
+}
+
+fn (p: mut Parser)->parse_cast(e: ast::ExprRef, cast: Token, io: std::Io) ast::ExprRef!Error {
+    let in_star: bool = p.in_star
+    p.in_star = true
+    let from: u32 = p->peek().start
+    let before: usize = p.diags.items.len()
+    let parsed: TypeNode!Error = p->type_node("a type after `as`", io)
+    p.in_star = in_star
+    if parsed.error != null {
+        return parsed.error
+    }
+    let target: TypeNode = own parsed
+    let start: u32 = p.arena.expr(e).start
+    let end: u32 = p.last_end()
+    let shown: String = target.text()
+    let x: String = p.source(e)
+    let pointer: bool
+    let kind: TypeNodeKind = target.kind
+    match kind {
+        TypeNodeKind.Pointer => pointer = true
+        TypeNodeKind.Name => pointer = kind.name == "AnyPtr"
+        _ => pointer = false
+    }
+    let code: String
+    let message: String
+    let fix: String
+    if pointer {
+        code = ""
+        message = "there is no cast: `${x} as ${p.src.text[usize(from)..<usize(end)]}` is another language's, and changing a raw pointer type uses `ptr::cast` on a typed binding"
+        fix = p.cast_fix(x, shown)
+    } else {
+        code = "${shown}(${x})"
+        message = "there is no cast with `as`"
+        fix = "write `${code}`"
+    }
+    if p.diags.items.len() == before + 1 && p.diags.items[before].name == "module-dot" {
+        p.diags.items[before].message = "${p.diags.items[before].message}; ${message}"
+        if pointer || p.diags.items[before].edit.len() == 0 {
+            if pointer {
+                p.diags.items[before].fix = "use the imported module's name before `::` in the type, then ${fix}"
+            } else {
+                let old: ?String = p.diags.items[before].fix
+                if old == null {
+                    panic("module-dot diagnostic without a fix")
+                }
+                p.diags.items[before].fix = "${old}; for a numeric conversion, write `${code}`"
+            }
+            p.diags.items[before].edit->clear()
+        } else {
+            let text: String = p.cast_replacement(e, end, shown, code)
+            let d: mut diag::Diagnostic = mut p.diags.items[before]
+            let last: usize = d.edit.len() - 1
+            let at: u32 = d.edit[last].start
+            p.found.cast_targets->push(ast::Name{ text: own shown, start: at })
+            if last > 0 {
+                let line: String = d.edit[0].text
+                var first: usize = 0
+                var stop: usize = line.len()
+                for first < stop && is_expr_space(line[first]) {
+                    first += 1
+                }
+                for stop > first && is_expr_space(line[stop - 1]) {
+                    stop -= 1
+                }
+                d.fix = "add `${line[first..<stop]}` and ${fix}"
+            } else {
+                d.fix = own fix
+            }
+            d.edit[last] = diag::Piece{ start: start, end: end, text: own text, .. }
+            d.verify_edit = diag::VerifyEdit.NumericCast
+        }
+    } else if pointer {
+        p->report(cast.start, "c-habit", message, fix)
+    } else {
+        let text: String = p.cast_replacement(e, end, shown, code)
+        p.found.cast_targets->push(ast::Name{ text: own shown, start: cast.start })
+        p->report_piece(cast.start, "c-habit", message, fix, [start, end], text)
+        p.diags.items[p.diags.items.len() - 1].verify_edit = diag::VerifyEdit.NumericCast
+    }
+    return p->new_expr(start, end, ast::ExprKind.Bad)
+}
+
+fn (p: Parser).cast_replacement(e: ast::ExprRef, end: u32, target: String, code: String) String {
+    let node: ast::Expr = p.arena.expr(e)
+    let gap: String = p.src.text[usize(node.end)..<usize(end)]
+    if !gap.contains("//") {
+        return code.clone()
+    }
+    let leading: String = p.src.text[usize(p.src.line_span(node.start)[0])..<usize(node.start)]
+    var first: usize = 0
+    for first < leading.len() && (leading[first] == ' ' || leading[first] == '\t') {
+        first += 1
+    }
+    let indent: String = leading[0..<first]
+    var out = "${target}(\n"
+    for line in gap.split("\n") {
+        let at: ?usize = line.index_of("//")
+        if at == null {
+            continue
+        }
+        var last: usize = line.len()
+        for last > at {
+            let b: u8 = line[last - 1]
+            if b != ' ' && b != '\t' && b != '\r' {
+                break
+            }
+            last -= 1
+        }
+        out->append("${indent}    ${line[at..<last]}\n")
+    }
+    out->append("${indent}    ${p.source(e)}\n${indent})")
+    return out
+}
+
+fn is_expr_space(b: u8) bool {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Reads a lowercase function's type arguments, or null if the tokens are comparisons.
+pub fn (p: mut Parser)->call_type_args(
+    name: ast::Name,
+    io: std::Io,
+) ?ast::Ref<ast::TypeArgs>!Error {
+    if name.text[0] >= 'A' && name.text[0] <= 'Z' {
+        return null
+    }
+    let first: Token = p->peek()
+    let colons: bool = first.tag == Tag.ColonColon && p->peek_next().tag == Tag.Less
+    if !colons && !(first.tag == Tag.Less && p.type_args_call_ahead()) {
+        return null
+    }
+    if colons {
+        p->advance()
+    }
+    p->advance()
+    p.paren_depth += 1
+    let result: ast::Ref<ast::TypeArgs>!Error = p->read_call_type_args(first, colons, io)
+    p.paren_depth -= 1
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->read_call_type_args(
+    first: Token,
+    colons: bool,
+    io: std::Io,
+) ast::Ref<ast::TypeArgs>!Error {
+    var list = List<ast::Name>.new()
+    var spelled = "<"
+    for {
+        let at: u32 = p->peek().start
+        let node: TypeNode = try p->type_node("a type argument", io)
+        let written: String = node.text()
+        if list.len() > 0 {
+            spelled->append(", ")
+        }
+        spelled->append(written)
+        list->push(ast::Name{ text: own written, start: at })
+        let next: Token = p->peek()
+        if next.tag == Tag.Greater {
+            break
+        }
+        if next.tag != Tag.Comma {
+            let message: String = "expected `,` or `>` after a type argument, found ${p.describe(next)}"
+            return p->fail(
+                next.start,
+                message,
+                "separate the type arguments with `,`, and close them with `>`",
+            )
+        }
+        p->advance()
+    }
+    let close: Token = p->advance()
+    spelled->append(">")
+    return p.arena.type_args->add(
+        ast::TypeArgs{
+            list: own list,
+            text: own spelled,
+            start: first.start,
+            end: close.end,
+            colons: colons,
+        },
+    )
+}
+
+/// Reads a call or function value after its type arguments.
+pub fn (p: mut Parser)->type_args_use(
+    start: u32,
+    name: own ast::Name,
+    name_end: u32,
+    type_args: ast::Ref<ast::TypeArgs>,
+    object: ?ast::ExprRef,
+    arrow: ?u32,
+    io: std::Io,
+) ast::ExprRef!Error {
+    if p->peek().tag == Tag.Lparen {
+        let args: List<ast::ExprRef> = try p->parse_args(start, io)
+        let end: u32 = p.last_end()
+        if object != null {
+            return p->new_expr(
+                start,
+                end,
+                ast::ExprKind.MethodCall{
+                    object: object,
+                    name: own name,
+                    args: own args,
+                    arrow: arrow != null,
+                    type_args: type_args,
+                },
+            )
+        }
+        return p->new_expr(
+            start,
+            end,
+            ast::ExprKind.Call{ callee: own name, args: own args, type_args: type_args },
+        )
+    }
+    let value: ast::ExprRef
+    if object != null {
+        value = p->new_expr(
+            start,
+            name_end,
+            ast::ExprKind.Field{ object: object, name: own name, colons: false, arrow: arrow },
+        )
+    } else {
+        value = p->new_expr(start, name_end, ast::ExprKind.Name{ text: own name.text })
+    }
+    return p->new_expr(
+        start,
+        p.arena.type_args.get(type_args).end,
+        ast::ExprKind.TypedValue{ value: value, type_args: type_args },
+    )
+}
+
+fn (p: Parser).type_args_call_ahead() bool {
+    let close: ?usize = p.type_args_ahead()
+    if close == null {
+        return false
+    }
+    if close + 1 < p.tokens.len() {
+        let next: Token = p.tokens[close + 1]
+        match next.tag {
+            Tag.Ident,
+            Tag.Int,
+            Tag.Float,
+            Tag.String,
+            Tag.Char,
+            Tag.KwTrue,
+            Tag.KwFalse,
+            Tag.KwNull,
+            Tag.Minus,
+            Tag.Bang,
+            Tag.Tilde => return false
+            Tag.Greater => {
+                if next.start == p.tokens[close].end {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in (p.pos + 1)..<close {
+        let t: Token = p.tokens[i]
+        if t.tag != Tag.Ident {
+            continue
+        }
+        let name: String = p.text(t)
+        let after: Tag = p.tokens[p.token_after(i)].tag
+        if after == Tag.ColonColon || after == Tag.Dot {
+            if name[0] < 'a' || name[0] > 'z' || name == "c" {
+                return false
+            }
+        } else if name[0] >= 'A' && name[0] <= 'Z' {
+            if !ast::is_type_shaped(name) && p.tokens[i - 1].tag != Tag.Lbracket {
+                return false
+            }
+        } else if checked::Type.from_name(name) == null && name != "void" {
+            return false
+        }
+    }
+    return true
+}
+
+/// Finds the matching `>` only when the tokens between the brackets can form types.
+pub fn (p: Parser).type_args_ahead() ?usize {
+    return p.type_args_end(p.pos)
+}
+
+pub fn (p: Parser).type_args_end(first: usize) ?usize {
+    var depth: usize = 0
+    var parens: usize = 0
+    var i: usize = first
+    for i < p.tokens.len() {
+        match p.tokens[i].tag {
+            Tag.Less => depth += 1
+            Tag.Greater => {
+                depth -= 1
+                if depth == 0 {
+                    if parens == 0 {
+                        return i
+                    }
+                    return null
+                }
+            }
+            Tag.Lparen => {
+                if p.tokens[i - 1].tag != Tag.KwFn {
+                    return null
+                }
+                parens += 1
+            }
+            Tag.Rparen => {
+                if parens == 0 {
+                    return null
+                }
+                parens -= 1
+            }
+            Tag.Newline => {
+                if parens == 0 {
+                    return null
+                }
+            }
+            Tag.Dot => {
+                var left: usize = i - 1
+                for p.tokens[left].tag == Tag.Newline {
+                    left -= 1
+                }
+                let t: Token = p.tokens[left]
+                if t.tag != Tag.Ident || !ast::is_snake_case(p.text(t)) {
+                    return null
+                }
+                let end: ?usize = p.dotted_type_end(i, parens > 0)
+                if end == null {
+                    return null
+                }
+                i = end
+            }
+            Tag.Ident, Tag.ColonColon, Tag.Comma, Tag.Question, Tag.Bang, Tag.KwFn => {}
+            Tag.Star, Tag.StarStar, Tag.Amp => {
+                match p.tokens[i - 1].tag {
+                    Tag.Less,
+                    Tag.Comma,
+                    Tag.Question,
+                    Tag.Star,
+                    Tag.Amp,
+                    Tag.Lparen,
+                    Tag.Rbracket => {}
+                    _ => return null
+                }
+            }
+            Tag.Lbracket => {
+                if (
+                    i + 1 >= p.tokens.len()
+                    || (p.tokens[i + 1].tag != Tag.Rbracket && p.array_length_at(i) == null)
+                ) {
+                    return null
+                }
+            }
+            Tag.Rbracket => {
+                if p.tokens[i - 1].tag != Tag.Lbracket && p.array_length_at(i - 2) == null {
+                    return null
+                }
+            }
+            Tag.Int => {
+                if p.tokens[i - 1].tag != Tag.Lbracket || p.array_length_at(i - 1) == null {
+                    return null
+                }
+            }
+            Tag.Keyword => {
+                let word: String = p.text(p.tokens[i])
+                var found = false
+                for w in TYPE_ARGUMENT_KEYWORDS {
+                    if word == w {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    return null
+                }
+            }
+            _ => return null
+        }
+        i += 1
+    }
+    return null
+}
+
+/// Finds `]` of an array type's length when an item type follows on its line.
+pub fn (p: Parser).array_length_at(i: usize) ?usize {
+    if i + 3 >= p.tokens.len() || p.tokens[i].tag != Tag.Lbracket {
+        return null
+    }
+    let len: Tag = p.tokens[i + 1].tag
+    if (len != Tag.Int && len != Tag.Ident) || p.tokens[i + 2].tag != Tag.Rbracket {
+        return null
+    }
+    let item: Token = p.tokens[i + 3]
+    match item.tag {
+        Tag.Ident, Tag.Question, Tag.Lbracket, Tag.Lparen, Tag.KwFn => return i + 2
+        Tag.Keyword => {
+            if (
+                p.is_keyword(item, "export")
+                && i + 4 < p.tokens.len()
+                && p.tokens[i + 4].tag == Tag.KwFn
+            ) {
+                return i + 2
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+fn (p: mut Parser)->parse_index(object: ast::ExprRef, io: std::Io) ast::ExprRef!Error {
+    let open: Token = p->advance()
+    p.paren_depth += 1
+    let in_header: bool = p.in_header
+    p.in_header = false
+    let result: ast::ExprRef!Error = p->index_bounds(object, open, io)
+    p.in_header = in_header
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->index_bounds(
+    object: ast::ExprRef,
+    open: Token,
+    io: std::Io,
+) ast::ExprRef!Error {
+    let start: u32 = p.arena.expr(object).start
+    let first: Token = p->peek()
+    let index: ?ast::ExprRef
+    if !is_range(first.tag) && first.tag != Tag.Colon {
+        index = try p->parse_default(io)
+    } else {
+        index = null
+    }
+    if p->peek().tag == Tag.Colon {
+        let colon: Token = p->advance()
+        let end: ?ast::ExprRef
+        if p->peek().tag != Tag.Rbracket {
+            end = try p->parse_default(io)
+        } else {
+            end = null
+        }
+        let close: Token = try p->expect(Tag.Rbracket, "`]` after the slice")
+        p.paren_depth -= 1
+        return p->new_expr(
+            start,
+            close.end,
+            ast::ExprKind.Slice{
+                object: object,
+                start: index,
+                end: end,
+                inclusive: false,
+                open: open.start,
+                colon: colon.start,
+            },
+        )
+    }
+    if is_range(p->peek().tag) {
+        let op: Token = p->advance()
+        let end: ?ast::ExprRef
+        if p->peek().tag != Tag.Rbracket {
+            end = try p->parse_default(io)
+        } else {
+            end = null
+        }
+        let close: Token = try p->expect(Tag.Rbracket, "`]` after the range")
+        p.paren_depth -= 1
+        if op.tag == Tag.DotDot {
+            if end != null {
+                if index != null {
+                    p->bare_range(op, index, end)
+                } else {
+                    let bound: String = p.bound_text(end)
+                    let x: String = p.source(object)
+                    let message: String = "`${p.text(op)}` is not a range: the end is excluded in `..<b` and included in `..=b`"
+                    let fix: String = "write `${x}[..<${bound}]` to stop before `${p.source(end)}`, or `${x}[..=${bound}]` to include it"
+                    p->report(op.start, "bare-range", message, fix)
+                }
+            } else if p.text(op).len() == 3 {
+                let bound: String
+                if index != null {
+                    bound = p.bound_text(index)
+                } else {
+                    bound = ""
+                }
+                let x: String = p.source(object)
+                let message: String = "`...` is not a range: an open end is written `..`, as in `${x}[a..]`"
+                let code: String = "${x}[${bound}..]"
+                p->report_edit(op.start, "bare-range", message, [start, close.end], code, "")
+            } else if index == null && assign_op(p->peek()) == null {
+                let x: String = p.source(object)
+                let message: String = "`${x}[..]` names all of `${x}`, which `${x}` names itself"
+                let fix: String = "write `${x}`, which is borrowed whole wherever a view is expected: an argument, a result, or of a list or an array, a `let` with the type written, `let v: []T = ${x}`"
+                p->report(op.start, "whole-slice", message, fix)
+            }
+        } else if end == null {
+            let fix: String
+            if index != null {
+                let bound: String = p.bound_text(index)
+                let x: String = p.source(object)
+                fix = "for the rest of it, from `${p.source(index)}`, write `${x}[${bound}..]`; or give the end, as in `${x}[${bound}${p.text(op)}n]`"
+            } else {
+                let x: String = p.source(object)
+                fix = "write `${x}`, or give the end, as in `${x}[${p.text(op)}n]`"
+            }
+            let message: String = "`${p.text(op)}` needs an end after it: an open end is written `..`, as in `${p.source(object)}[a..]`"
+            p->report(op.start, "slice-end", message, fix)
+        }
+        return p->new_expr(
+            start,
+            close.end,
+            ast::ExprKind.Slice{
+                object: object,
+                start: index,
+                end: end,
+                inclusive: op.tag == Tag.DotDotEqual,
+                open: open.start,
+                colon: null,
+            },
+        )
+    }
+    let close: Token = try p->expect(Tag.Rbracket, "`]` after the index")
+    p.paren_depth -= 1
+    if index == null {
+        panic("index omitted")
+    }
+    return p->new_expr(
+        start,
+        close.end,
+        ast::ExprKind.Index{ object: object, index: index, open: open.start },
+    )
+}
+
+/// Reads the arguments of the call that starts at `start`, from `(` through `)`.
+pub fn (p: mut Parser)->parse_args(start: u32, io: std::Io) List<ast::ExprRef>!Error {
+    let open: Token = p->advance()
+    p.paren_depth += 1
+    let in_header: bool = p.in_header
+    p.in_header = false
+    let outer: ?List<Spread> = mem::replace(mut p.spreads, List<Spread>.new())
+    let result: List<ast::ExprRef>!Error = p->read_args(start, open, io)
+    p.spreads = own outer
+    p.in_header = in_header
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->read_args(start: u32, open: Token, io: std::Io) List<ast::ExprRef>!Error {
+    var args = List<ast::ExprRef>.new()
+    var words = List<usize>.new()
+    for p->peek().tag != Tag.Rparen {
+        let t: Token = p->peek()
+        if p.is_word(t, "params") && p->peek_next().tag == Tag.Equal {
+            return p->fail(
+                t.start,
+                "there is no named argument `params=`: a call passes its arguments by position",
+                "for an HTTP query, build `http::Params`, call `request->set_query(params)` on a `var` request, then send it. For a form body, write `http::ClientRequest.form(method, url, params)`",
+            )
+        }
+        let word_ahead: bool = (
+            (p.is_word(t, "move") || p.is_word(t, "consume")) && p.peek_at(1).tag == Tag.Ident
+        )
+        if t.tag == Tag.Amp {
+            p->advance()
+            let m: Token = p->peek()
+            let with_mut: bool = p.is_keyword(m, "mut")
+            if with_mut {
+                p->advance()
+            }
+            let arg: ast::ExprRef = try p->parse_value(io)
+            let x: String = p.source(arg)
+            let end: u32 = p.arena.expr(arg).end
+            let c_call: bool = p.src.text[usize(start)..<usize(open.start)].starts_with("c::")
+            if with_mut {
+                let code: String = "mut ${x}"
+                let note: String
+                if c_call {
+                    note = "; for an address C keeps past the call, `ptr::of(mut ${x})`"
+                } else {
+                    note = ""
+                }
+                p->report_edit(
+                    t.start,
+                    "address-of",
+                    "there is no `&`: an argument to change is borrowed with `mut`, and the call says so with no sigil",
+                    [t.start, end],
+                    code,
+                    note,
+                )
+                args->push(p->new_expr(t.start, end, ast::ExprKind.BorrowMut{ value: arg }))
+            } else if c_call {
+                let fix: String = "write `${x}`; where C writes there, `mut ${x}`; for an address C keeps past the call, `ptr::of(${x})`"
+                p->report(
+                    t.start,
+                    "address-of",
+                    "there is no `&`: an argument is borrowed with no sigil, as each parameter borrows unless it says `mut` or `own`",
+                    fix,
+                )
+                args->push(arg)
+            } else {
+                let fix: String = "write `${x}`; if the function changes it, `mut ${x}`"
+                p->report(
+                    t.start,
+                    "address-of",
+                    "there is no `&`: an argument is borrowed with no sigil, as each parameter borrows unless it says `mut` or `own`",
+                    fix,
+                )
+                args->push(arg)
+            }
+        } else if word_ahead {
+            words->push(p.pos)
+            p->advance()
+            let arg: ast::ExprRef = try p->parse_value(io)
+            args->push(
+                p->new_expr(t.start, p.arena.expr(arg).end, ast::ExprKind.Give{ value: arg }),
+            )
+        } else {
+            let form: ?ast::AnonForm = p->habit_anon_ahead()
+            if form != null {
+                args->push(try p->parse_habit_anon(form, io))
+            } else if t.tag == Tag.Ident && p->named_arg_ahead() {
+                args->push(try p->named_arg(io))
+            } else if p.is_keyword(t, "mut") {
+                p->advance()
+                let arg: ast::ExprRef = try p->parse_value(io)
+                args->push(
+                    p->new_expr(
+                        t.start,
+                        p.arena.expr(arg).end,
+                        ast::ExprKind.BorrowMut{ value: arg },
+                    ),
+                )
+            } else {
+                args->push(try p->parse_value(io))
+            }
+        }
+        if p->peek().tag != Tag.Comma {
+            break
+        }
+        p->advance()
+    }
+    let close: Token = try p->close_paren(open)
+    p.paren_depth -= 1
+    let spreads: ?List<Spread> = mem::replace(mut p.spreads, null)
+    if spreads != null {
+        for s in spreads {
+            let dots: Token = s.dots
+            let x: String = p.source(s.arg)
+            let call: String = "${p.src.text[usize(start)..<usize(dots.start)]}${p.src.text[usize(dots.end)..<usize(close.end)]}"
+            let message: String = "there is no spread, as `${x}...`: a function takes many values of one type as one slice, as `xs: []u32`, and a slice or an array is passed to it as it is"
+            p.diags->add_edit(
+                p.src,
+                dots.start,
+                "variadic",
+                own message,
+                "write `${call}`",
+                List<diag::Piece>.from([
+                    diag::Piece{ start: dots.start, end: dots.end, text: "", .. },
+                ]),
+            )
+        }
+    }
+    if words.len() > 0 {
+        var fixed = ""
+        var from: u32 = start
+        for k in words {
+            fixed->append(p.src.text[usize(from)..<usize(p.tokens[k].start)])
+            fixed->append("own")
+            from = p.tokens[k].end
+        }
+        fixed->append(p.src.text[usize(from)..<usize(close.end)])
+        let w: Token = p.tokens[words[0]]
+        let message: String = "there is no `${p.text(w)}`: a value given away is marked `own` where it stands, as in `keep(own x)`"
+        p->report_piece(
+            w.start,
+            "move-word",
+            message,
+            "write `${fixed}`",
+            [start, close.end],
+            fixed,
+        )
+    }
+    return args
+}
+
+const PLACEHOLDER_CALLEES: [3]String = ["f", "g", "h"]
+const TYPE_ARGUMENT_KEYWORDS: [3]String = ["mut", "own", "export"]

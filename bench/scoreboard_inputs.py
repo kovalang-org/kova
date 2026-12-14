@@ -12,6 +12,7 @@ import subprocess as sp
 
 from build_job import logged_failure
 from common import ROOT, capture, values
+import frontend_row
 from loc.generate import generate
 from lox.oracle import lox_signature
 from regex_logs.generate import generate as generate_log
@@ -40,6 +41,9 @@ FROZEN_MAINS = ('sort', 'map', 'lru', 'trees', 'json', 'sieve', 'set')
 # Standalone rows check the same output in every lane and have no frozen graph. A `log` input is generated where
 # it is read (generated_log) and checked against its digest.
 STANDALONE_OUTPUTS = {
+    frontend_row.ROW: dict(kind='frontend', work=1_996_460,
+                           expected='files=5116 input_bytes=12205750 tokens=1996460 unchanged=4698 changed=63 '
+                                    'parse_rejected=355 format_failed=0 output_bytes=11993982 output_hash=16641863340703089009\n'),
     'raytrace-main': dict(expected='200 112 5089453943324736248\n', work=200 * 112 * 4),
     'nbody-main': dict(expected='-0.169075164\n-0.169083134\n', work=5_000_000),
     'spectralnorm-main': dict(expected='1.274224153\n30417.857888383\n', work=40 * 3200**2),
@@ -459,7 +463,7 @@ def marked(name, changed):
 def lane_name(lane):
     """A lane as reports name it. The frozen reference's key, `clang`, would read as C: it is Kova's own programs,
     compiled to C by Kova's earlier back end and then by Clang."""
-    return 'Kova via C' if lane == 'clang' else lane
+    return {'clang': 'Kova via C', 'zig': 'Zig ReleaseFast'}.get(lane, lane)
 
 
 def runtime(kova):
@@ -589,6 +593,24 @@ def handwritten(package, src, host_inputs):
                   hash_entropy='none: deterministic unkeyed hash' if package.name in ('map', 'lru') else 'none')
 
 
+def frontend_fixture(out):
+    snapshot, manifest = frontend_row.fixture(out)
+    if not manifest.is_file():
+        verify(frontend_row.SNAPSHOT, frontend_row.SHA256)
+        frontend_row.extract(out)
+    return snapshot, manifest
+
+
+def zig_frontend(out, package, src):
+    snapshot, _ = frontend_fixture(out)
+    dest = package / 'zig'
+    dest.mkdir()
+    cmd = ['zig', 'build', '--build-file', str(src / 'build.zig'), f'-Dupstream-src={snapshot / "src"}',
+           '-Doptimize=ReleaseFast', '-Dcpu=baseline', '--prefix', str(dest), '--cache-dir', str(dest / 'cache'), '-j2']
+    logged(cmd, dest / 'build.log', cwd=dest)
+    return binary(dest / 'bin/zig-bench', build=cmd, build_cwd=str(dest), source=file_hashes(src, '*.zig'))
+
+
 def prepare_lanes(out, package, graph, m, lanes, errors, excluded, kova, wanted):
     seed = m['hash_entropy']['bytes'] if graph else None
     hashed = bool(graph and m['graphs'][graph]['clang']['hash_return_address'] is not None)
@@ -614,6 +636,8 @@ def prepare_lanes(out, package, graph, m, lanes, errors, excluded, kova, wanted)
             elif lane == 'c-handwritten':
                 # Pinned to the capture's system libraries, as the Kova via C lane it is compared with.
                 b = handwritten(package, src, m['host_inputs'] if graph and not in_tree(m) else None)
+            elif lane == 'zig':
+                b = zig_frontend(out, package, src)
             elif lane == 'matched':
                 b = matched(out, package, graph, m, kova)
                 if hashed:
@@ -726,6 +750,8 @@ def generated_log(out, lines, sha256):
 def action(out, m, key):
     if key in STANDALONE_OUTPUTS:
         a = dict(kind='checksum', graph=key, argv=[]) | STANDALONE_OUTPUTS[key]
+        if key == frontend_row.ROW:
+            a.update(argv=list(map(str, frontend_fixture(out))), input_sha256=frontend_row.SHA256)
         if log := a.pop('log', None):
             a['argv'] = [str(generated_log(out, **log))]
             a['input_sha256'] = log['sha256']
@@ -756,6 +782,12 @@ def warm_fixture(action):
 
 
 def oracle(a, lane, output):
+    if a['kind'] == 'frontend':
+        header, _, _ = output.partition(b'\n')
+        if header + b'\n' != a['expected'].encode():
+            raise ValueError(f'{lane}: front-end output differs: {header[:240]!r}')
+        frontend_row.phase_ns(output)
+        return a['work']
     if a['kind'] == 'checksum':
         if 'expected_sha256' in a:
             actual, expected = hashlib.sha256(output).hexdigest(), a['expected_sha256']

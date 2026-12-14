@@ -1,0 +1,129 @@
+// Time the port over a NUL-separated manifest of preloaded source files.
+import std
+import std::fs
+import std::stderr
+import std::stdout
+import std::time
+import frontend::ast
+import frontend::diag
+import frontend::lexer
+import frontend::parser
+
+// Mix a file outcome, then the byte count and every byte for a changed file.
+// Unchanged output is the already verified input; rejected files have no output.
+fn mix(hash: u64, value: u64) u64 {
+    return (hash ^ value) *% 1099511628211
+}
+
+struct Input {
+    path: String,
+    text: String,
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 3 {
+        stderr::print("usage: frontend CORPUS_ROOT MANIFEST\n", io)
+        return 2
+    }
+    let root: String = args[1]
+    var paths = try fs::FileReader.open(args[2], io)
+    let manifest: String = try paths->read_all(usize.MAX, io)
+    if manifest.len() == 0 || manifest[manifest.len() - 1] != 0 {
+        stderr::print("expected a nonempty NUL-terminated path manifest\n", io)
+        return 2
+    }
+    var inputs = List<Input>.new()
+    for path in manifest[0..<(manifest.len() - 1)].split("\0") {
+        if path.len() == 0 || path.starts_with("/") {
+            stderr::print("expected a nonempty relative path: ${path}\n", io)
+            return 2
+        }
+        var reader = try fs::FileReader.open("${root}/${path}", io)
+        let text: String = try reader->read_all(usize(u32.MAX), io)
+        inputs->push(Input{ path: path.clone(), text: own text })
+    }
+    inputs->reverse()
+    return try run(own inputs, io)
+}
+
+fn run(inputs: own List<Input>, io: std::Io) u8!std::IoError {
+    var pending: List<Input> = own inputs
+    let files: usize = pending.len()
+    var input_bytes: usize = 0
+    var output_bytes: usize = 0
+    var output_hash: u64 = 14695981039346656037
+    var tokens: usize = 0
+    var rejected: usize = 0
+    var changed: usize = 0
+    var failed: usize = 0
+    var lex_ns: i64 = 0
+    var parse_ns: i64 = 0
+    var format_ns: i64 = 0
+    let start: std::Instant = time::monotonic(io)
+    for let input = pending->pop() {
+        input_bytes += input.text.len()
+        let in_std: bool = input.path.starts_with("lib/std/")
+        let before_lex: std::Instant = time::monotonic(io)
+        let lexed: lexer::Lexed = lexer::tokenize(input.text)
+        let before_parse: std::Instant = time::monotonic(io)
+        lex_ns += (before_parse - before_lex) / 1ns
+
+        var src = diag::Source.init(own input.path, own input.text)
+        src.in_std = in_std
+        var diags = diag::DiagnosticList{ .. }
+        let file: ast::File!parser::Error
+        if in_std {
+            file = parser::parse_std_tokens(mut src, lexed.tokens.clone(), mut diags, false, io)
+        } else {
+            let habits: parser::Habits = parser::declared_habits(src.text, lexed.tokens)
+            file = parser::parse_in(mut src, lexed.tokens.clone(), mut diags, habits, false, io)
+        }
+        parse_ns += (time::monotonic(io) - before_parse) / 1ns
+        tokens += lexed.tokens.len()
+        if diags.items.len() != 0 {
+            rejected += 1
+            output_hash = mix(output_hash, 0)
+            continue
+        }
+        if file.error != null {
+            panic("parser returned a syntax error without a diagnostic")
+        }
+
+        let before_format: std::Instant = time::monotonic(io)
+        let outcome: parser::Outcome = parser::format_checked(src, file, lexed, io)
+        format_ns += (time::monotonic(io) - before_format) / 1ns
+        match outcome {
+            parser::Outcome.Unchanged => {
+                output_bytes += src.text.len()
+                output_hash = mix(output_hash, 1)
+            }
+            parser::Outcome.Changed => {
+                changed += 1
+                let text: String = outcome.src.text
+                output_bytes += text.len()
+                output_hash = mix(mix(output_hash, 2), u64(text.len()))
+                for byte in text.bytes() {
+                    output_hash = mix(output_hash, u64(byte))
+                }
+            }
+            parser::Outcome.Bug => {
+                failed += 1
+                stderr::print("formatter rejected its output: ${src.name}\n", io)
+            }
+        }
+    }
+    let whole_ns: i64 = (time::monotonic(io) - start) / 1ns
+    let unchanged: usize = files - rejected - changed - failed
+    try stdout::print(
+        "files=${files} input_bytes=${input_bytes} tokens=${tokens} unchanged=${unchanged} changed=${changed} parse_rejected=${rejected} format_failed=${failed} output_bytes=${output_bytes} output_hash=${output_hash}\n",
+        io,
+    )
+    try stdout::print(
+        "wall_ns lex=${lex_ns} parse=${parse_ns} format=${format_ns} whole=${whole_ns}\n",
+        io,
+    )
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

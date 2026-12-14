@@ -1,0 +1,1431 @@
+//! Tokens to a syntax tree. On an error the parser reports it, skips to the end of the
+//! statement (balancing braces to skip a block whole) and goes on. An unreadable value
+//! of a `let`, `var` or `const` still declares its name, so its uses give no errors of their own.
+//!
+//! Subjects: declarations, marks, types, statements, loops and loop repairs, concurrency,
+//! binary and unary operators, postfix and primary expressions, functions, strings and recovery.
+
+import std
+import std::ascii
+import std::mem
+import std::math
+import frontend::ast
+import frontend::checked
+import frontend::diag
+import frontend::lexer
+
+pub type Token = lexer::Token
+
+pub type Tag = lexer::Tag
+
+pub type BinOp = ast::BinOp
+
+pub enum Error implements std::Error {
+    Syntax,
+}
+
+/// The number of nested operands, blocks and types the parser reads before recovery.
+/// Long runs of binary operators or chained calls are read in a loop and count once.
+pub const MAX_DEPTH: u32 = 1024
+
+pub fn parse(src: mut diag::Source, diags: mut diag::DiagnosticList, io: std::Io) ast::File!Error {
+    let lexed: lexer::Lexed = lexer::tokenize(src.text)
+    return try parse_in(mut src, own lexed.tokens, mut diags, Habits{ .. }, false, io)
+}
+
+/// Parses std's own source, which may write marks such as `#must_use` and `#used_up`.
+pub fn parse_std(
+    src: mut diag::Source,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ast::File!Error {
+    let lexed: lexer::Lexed = lexer::tokenize(src.text)
+    return try parse_std_tokens(mut src, own lexed.tokens, mut diags, false, io)
+}
+
+pub fn parse_std_tokens(
+    src: mut diag::Source,
+    tokens: own List<Token>,
+    diags: mut diag::DiagnosticList,
+    collect_identifiers: bool,
+    io: std::Io,
+) ast::File!Error {
+    var p = Parser.new(mut src, own tokens, mut diags)
+    p.std_source = true
+    p.collect_identifiers = collect_identifiers
+    let file: ast::File!Error = p->parse_file(io)
+    p->restore(mut src, mut diags)
+    if file.error != null {
+        return file.error
+    }
+    return file
+}
+
+/// Parses only the std source outside the bodies indexed by `entry`. The resulting file
+/// has the whole source's metadata; deferred bodies are read by `pending_body`.
+pub fn parse_std_skipping(
+    src: mut diag::Source,
+    entry: own Entry,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ast::File!Error {
+    let lexed: lexer::Lexed = lexer::tokenize_skipping(src.text, entry.skips)
+    return try parse_skipping(mut src, own lexed.tokens, own entry, mut diags, true, io)
+}
+
+pub fn parse_skipping(
+    src: mut diag::Source,
+    tokens: own List<Token>,
+    entry: own Entry,
+    diags: mut diag::DiagnosticList,
+    std_source: bool,
+    io: std::Io,
+) ast::File!Error {
+    var p = Parser.new(mut src, own tokens, mut diags)
+    p.std_source = std_source
+    p.skips = own entry.skips
+    let parsed: ast::File!Error = p->parse_file(io)
+    p->restore(mut src, mut diags)
+    if parsed.error != null {
+        return parsed.error
+    }
+    if p.next_skip != p.skips.len() {
+        panic("unconsumed parser body skips")
+    }
+    var file: ast::File = own parsed
+    file.qualified = own entry.qualified
+    file.identifiers = own entry.identifiers
+    file.uses_c = entry.uses_c
+    file.names_lanes = entry.names_lanes
+    file.name_uses = own entry.uses
+    return file
+}
+
+/// Reads a deferred body once, using the imports and kind from its original parse.
+pub fn pending_body(
+    arena: mut ast::Arena,
+    src: mut diag::Source,
+    pending: ast::Ref<ast::Pending>,
+    start: u32,
+    end: u32,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ast::Block {
+    let cached: ?ast::Block = arena.pending.get(pending).read
+    if cached != null {
+        return cached
+    }
+    let open: u32 = arena.pending.get(pending).open
+    let kind: ast::PendingKind = arena.pending.get(pending).kind
+    let lexed: lexer::Lexed = lexer::tokenize_span(src.text, [open, end])
+    let in_std: bool = src.in_std
+    let testing: bool = kind == ast::PendingKind.TestBlock
+    var p = Parser.new(mut src, own lexed.tokens, mut diags)
+    p.std_source = in_std
+    if !testing {
+        p.fn_start = start
+    }
+    p.imports = mem::replace(mut arena.pending->get(pending).imports, List<ast::Import>.new())
+    mem::swap(mut p.arena, mut arena)
+    var kw = Token{ tag: Tag.KwFn, start: start, end: start }
+    if testing {
+        kw.tag = Tag.KwTest
+    }
+    let read: ast::Block!Error
+    match kind {
+        ast::PendingKind.TestBlock => {
+            read = p->parse_block(kw, "test", "`{` after the test's name", io)
+        }
+        ast::PendingKind.Iterator => {
+            read = p->parse_fn_block(
+                kw,
+                "iterator",
+                "`{` after the iterator's signature",
+                false,
+                io,
+            )
+        }
+        _ => {
+            read = p->parse_fn_block(
+                kw,
+                "function",
+                "`{` after the function's signature",
+                kind == ast::PendingKind.Place,
+                io,
+            )
+        }
+    }
+    p->restore(mut src, mut diags)
+    mem::swap(mut p.arena, mut arena)
+    let entry: mut ast::Pending = mut arena.pending->get(pending)
+    entry.imports = own p.imports
+    if read.error != null {
+        let bad = ast::Block{ stmts: ast::Stmts{ .. }, incomplete: true, start: open, end: end }
+        entry.read = bad
+        return bad
+    }
+    entry.read = read
+    return read
+}
+
+/// Reads explicit imports for a partial build, before the full parse reports errors.
+pub fn explicit_imports(src: mut diag::Source, tokens: own List<Token>) List<ast::Import> {
+    var discard = diag::DiagnosticList{ .. }
+    var p = Parser.new(mut src, own tokens, mut discard)
+    var imports = List<ast::Import>.new()
+    for i in 0..<p.tokens.len() {
+        if p.tokens[i].tag != Tag.KwImport {
+            continue
+        }
+        p.pos = i
+        let imp: ast::Import!Error = p->parse_import()
+        if imp.error != null {
+            continue
+        }
+        imports->push(own imp)
+    }
+    p->restore(mut src, mut discard)
+    return imports
+}
+
+/// Parses a file of a module declaring types named after the given habits.
+pub fn parse_in(
+    src: mut diag::Source,
+    tokens: own List<Token>,
+    diags: mut diag::DiagnosticList,
+    declared: Habits,
+    collect_identifiers: bool,
+    io: std::Io,
+) ast::File!Error {
+    var p = Parser.new(mut src, own tokens, mut diags)
+    p.declared = declared
+    p.collect_identifiers = collect_identifiers
+    let file: ast::File!Error = p->parse_file(io)
+    p->restore(mut src, mut diags)
+    if file.error != null {
+        return file.error
+    }
+    return file
+}
+
+/// Reads only the leading `let` or `var` of the tokens, or null if it has an error.
+/// The arena owns expression and recovery links in the returned local.
+pub fn parse_local_alone(
+    arena: mut ast::Arena,
+    src: mut diag::Source,
+    tokens: own List<Token>,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?ast::Local {
+    if tokens.len() == 0 || (tokens[0].tag != Tag.KwLet && tokens[0].tag != Tag.KwVar) {
+        return null
+    }
+    for t in tokens {
+        if t.tag == Tag.Invalid {
+            return null
+        }
+    }
+    let before: usize = diags.items.len()
+    var p = Parser.new(mut src, own tokens, mut diags)
+    mem::swap(mut p.arena, mut arena)
+    let local: ast::Local!Error = p->parse_local(io)
+    mem::swap(mut p.arena, mut arena)
+    p->restore(mut src, mut diags)
+    if local.error != null || diags.items.len() > before {
+        return null
+    }
+    return local
+}
+
+/// Names that normally read as a foreign habit when given type arguments.
+pub enum Habit {
+    Box,
+    Option,
+    Result,
+    Pin,
+}
+
+pub struct Habits {
+    bits: u8 = 0,
+}
+
+fn (h: Habit).bit() u8 {
+    match h {
+        Habit.Box => return 1
+        Habit.Option => return 2
+        Habit.Result => return 4
+        Habit.Pin => return 8
+    }
+}
+
+pub fn (hs: Habits).contains(h: Habit) bool {
+    return (hs.bits & h.bit()) != 0
+}
+
+pub fn (hs: mut Habits)->insert(h: Habit) {
+    hs.bits |= h.bit()
+}
+
+/// The habit names declared in this file, whose uses in the module give no second error.
+pub fn declared_habits(text: String, tokens: []Token) Habits {
+    var found = Habits{ .. }
+    if tokens.len() < 2 {
+        return found
+    }
+    for i in 1..<tokens.len() {
+        let kw: lexer::Token = tokens[i - 1]
+        let name: lexer::Token = tokens[i]
+        let keyword: String = text[usize(kw.start)..<usize(kw.end)]
+        let decl: bool = (
+            kw.tag == Tag.KwStruct
+            || kw.tag == Tag.KwEnum
+            || (kw.tag == Tag.Ident && keyword == "type")
+            || (kw.tag == Tag.Keyword && keyword == "interface")
+        )
+        if decl && name.tag == Tag.Ident {
+            match text[usize(name.start)..<usize(name.end)] {
+                "Box" => found->insert(Habit.Box)
+                "Option" => found->insert(Habit.Option)
+                "Result" => found->insert(Habit.Result)
+                "Pin" => found->insert(Habit.Pin)
+                _ => {}
+            }
+        }
+    }
+    return found
+}
+
+pub struct Parser {
+    pub arena: ast::Arena,
+    pub src: diag::Source,
+    pub tokens: List<Token>,
+    pub pos: usize = 0,
+    pub diags: diag::DiagnosticList = diag::DiagnosticList{ .. },
+    /// Allows marks reserved for std's own source.
+    pub std_source: bool = false,
+    /// Habit names declared by the module itself.
+    pub declared: Habits = Habits{ .. },
+    /// Collect identifier spans for body keys, across the file and interpolations.
+    pub collect_identifiers: bool = false,
+    /// Inside `( )`, newlines do not end a statement.
+    pub paren_depth: u32 = 0,
+    /// Expression, block and type nesting, counted against `MAX_DEPTH`.
+    pub depth: u32 = 0,
+    /// The current declaration or statement has already had a nesting diagnostic.
+    pub deep_reported: bool = false,
+    /// Advances when recovery loses statements, including inside nested blocks.
+    pub skipped_statements: u32 = 0,
+    /// The declaration being read follows `export`.
+    pub exporting: bool = false,
+    /// Parameters of the enclosing exported function, for C pointer-cast fixes.
+    pub export_params: List<ast::Param> = List<ast::Param>.new(),
+    /// Set by a `break` in the loop being read; null outside a loop.
+    pub loop_has_break: ?bool = null,
+    /// Names chosen by loop repairs for the function at `fn_start`.
+    pub counter_names: CounterNames = CounterNames{ .. },
+    /// Field whose type is being read, for `indirect` fixes.
+    pub field: ?String = null,
+    /// Type parameters of enclosing functions, for nested-function recovery.
+    pub type_params: List<ast::TypeParam> = List<ast::TypeParam>.new(),
+    /// The start of the top-level function whose body is being read.
+    pub fn_start: ?u32 = null,
+    /// A reported foreign spelling read as `indirect` to avoid a second error.
+    pub field_indirect: bool = false,
+    /// Offset of a field's optional `indirect` error, for the checker's fix.
+    pub field_optional_indirect: ?u32 = null,
+    pub type_place: TypePlace = TypePlace.Other,
+    /// Inside a `*T` or after `as`, where the enclosing edit rewrites nested `*` types too.
+    pub in_star: bool = false,
+    /// Outside brackets in a control-flow header, `Name{}` is a name and an empty block.
+    pub in_header: bool = false,
+    /// The reported Python raw string that explains the other syntax errors on its line.
+    pub python_raw_at: ?u32 = null,
+    /// The last reported mixed bitwise chain, whose fix may extend to more operands.
+    pub chain: ?Chain = null,
+    /// Literal fields in an arm pattern bind names.
+    pub in_pattern: bool = false,
+    /// Refused reserved names in scope, read as names at uses to avoid another error.
+    pub refused: List<String> = List<String>.new(),
+    pub into: ?Into = null,
+    /// Start of the value in the current `return`, for edits to that whole value.
+    pub return_value: ?u32 = null,
+    /// The innermost function declares a writable result.
+    pub returns_place: bool = false,
+    /// Imports read so far, visible to the declaration and its interpolations.
+    pub imports: List<ast::Import> = List<ast::Import>.new(),
+    pub found: Found = Found{ .. },
+    /// Spread markers of the current call, null outside the arguments.
+    pub spreads: ?List<Spread> = null,
+    /// Brace offsets of deferred bodies, in source order.
+    pub skips: List<[2]u32> = List<[2]u32>.new(),
+    pub next_skip: usize = 0,
+}
+
+pub struct CounterNames {
+    pub in_: ?u32 = null,
+    pub names: List<String> = List<String>.new(),
+}
+
+pub enum TypePlace {
+    Other,
+    Ret,
+    Local {
+        name: String,
+    },
+}
+
+pub struct Spread {
+    pub arg: ast::ExprRef,
+    pub dots: Token,
+}
+
+pub struct Found {
+    /// Nested functions, reported and then read as top-level declarations.
+    pub hoisted: List<ast::Decl> = List<ast::Decl>.new(),
+    pub debug_prints: List<u32> = List<u32>.new(),
+    pub uses_c: bool = false,
+    pub names_lanes: bool = false,
+    pub identifiers: List<[2]u32> = List<[2]u32>.new(),
+    pub qualified: List<ast::Qualified> = List<ast::Qualified>.new(),
+    pub constant_shaped_types: List<u32> = List<u32>.new(),
+    pub cast_targets: List<ast::Name> = List<ast::Name>.new(),
+    pub range_draws: List<ast::RangeDraw> = List<ast::RangeDraw>.new(),
+    pub anon_errors: List<ast::Ref<ast::Reported>> = List<ast::Ref<ast::Reported>>.new(),
+    pub if_lets: List<ast::Ref<ast::IfLet>> = List<ast::Ref<ast::IfLet>>.new(),
+    pub drain_ranges: List<ast::DrainRange> = List<ast::DrainRange>.new(),
+    pub powers: List<ast::Power> = List<ast::Power>.new(),
+    pub counters: List<ast::Counter> = List<ast::Counter>.new(),
+    pub erred: List<ast::Name> = List<ast::Name>.new(),
+}
+
+/// The binding or assignment whose value is being read, for a fix that names its place.
+pub struct Into {
+    /// `let` or `var`; null for an assignment.
+    pub keyword: ?String,
+    pub name: String,
+    pub type_text: ?String = null,
+    pub symbol: String = "=",
+    pub value_start: u32,
+}
+
+pub enum Nesting implements std::Equality {
+    Expression,
+    Block,
+    Type,
+}
+
+pub struct Chain {
+    pub diag: usize,
+    pub node: ast::ExprRef,
+    pub operands: List<ast::ExprRef>,
+    pub ops: List<BinOp>,
+}
+
+fn Parser.new(
+    src: mut diag::Source,
+    tokens: own List<Token>,
+    diags: mut diag::DiagnosticList,
+) Parser {
+    var p = Parser{
+        arena: ast::Arena.new(),
+        src: diag::Source{ name: "", text: "", line_starts: List<u32>.new(), .. },
+        tokens: own tokens,
+        ..
+    }
+    mem::swap(mut p.src, mut src)
+    mem::swap(mut p.diags, mut diags)
+    return p
+}
+
+fn (p: mut Parser)->restore(src: mut diag::Source, diags: mut diag::DiagnosticList) {
+    mem::swap(mut p.src, mut src)
+    mem::swap(mut p.diags, mut diags)
+}
+
+pub fn (p: mut Parser)->peek() Token {
+    if p.paren_depth > 0 {
+        p->skip_newlines()
+    }
+    return p.tokens[p.pos]
+}
+
+pub fn (p: mut Parser)->peek_next() Token {
+    p->peek()
+    return p.tokens[math::min(p.pos + 1, p.tokens.len() - 1)]
+}
+
+pub fn (p: mut Parser)->advance() Token {
+    let t: Token = p->peek()
+    if t.tag != Tag.Eof {
+        p.pos += 1
+    }
+    return t
+}
+
+pub fn (p: Parser).text(t: Token) String in p {
+    return p.src.text[usize(t.start)..<usize(t.end)]
+}
+
+pub fn (p: Parser).is_word(t: Token, word: String) bool {
+    return t.tag == Tag.Ident && p.text(t) == word
+}
+
+/// Whether the next token is a refused reserved name, where only a name can stand.
+pub fn (p: mut Parser)->refused_next() bool {
+    let t: Token = p->peek()
+    if !t.tag.is_reserved() || !p.refused.contains(p.text(t)) {
+        return false
+    }
+    match t.tag {
+        Tag.Keyword, Tag.KwTest, Tag.KwTrue, Tag.KwFalse, Tag.KwNull, Tag.KwPanic => return true
+        _ => {
+            let next: lexer::Tag = p.tokens[p.pos + 1].tag
+            match next {
+                Tag.Dot, Tag.Equal, Tag.Rparen, Tag.Rbracket, Tag.Comma => return true
+                Tag.Newline, Tag.Rbrace, Tag.Eof => {
+                    return t.tag != Tag.KwReturn && t.tag != Tag.KwBreak && t.tag != Tag.KwContinue
+                }
+                _ => return is_binary_operator(next) || BinOp.from_assignment_token(next) != null
+            }
+        }
+    }
+}
+
+/// Whether `t` is the reserved word `word`, one with no tag of its own, as `export`.
+pub fn (p: Parser).is_keyword(t: Token, word: String) bool {
+    return t.tag == Tag.Keyword && p.text(t) == word
+}
+
+/// How a token is named in “found …” messages.
+pub fn (p: Parser).describe(t: Token) String {
+    match t.tag {
+        Tag.Newline => return "the end of the line"
+        Tag.Eof => return "the end of the file"
+        _ => return "`${p.text(t)}`"
+    }
+}
+
+pub fn (p: mut Parser)->report(offset: u32, name: String, message: String, fix: ?String) {
+    if name == "syntax" && p->python_raw(offset) {
+        return
+    }
+    p.diags->add(p.src, offset, name.clone(), message.clone(), fix.clone())
+}
+
+/// Reports an error whose fix writes `code` in place of `span`, or words only if `code`
+/// leaves a part to the writer (`…`).
+pub fn (p: mut Parser)->report_piece(
+    offset: u32,
+    name: String,
+    message: String,
+    fix: String,
+    span: [2]u32,
+    code: String,
+) {
+    if code.contains("…") {
+        p->report(offset, name, message, fix)
+        return
+    }
+    let piece = diag::Piece{ start: span[0], end: span[1], text: code.clone(), .. }
+    p.diags->add_edit(
+        p.src,
+        offset,
+        name.clone(),
+        message.clone(),
+        fix.clone(),
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+/// The spelling of a type without its first `depth` question marks.
+pub fn (_: Parser).type_after(node: mut TypeNode, depth: usize) String {
+    let d: usize = node.depth
+    node.depth -= depth
+    let written: String = node.text()
+    node.depth = d
+    return written
+}
+
+/// The end of the last token read.
+pub fn (p: Parser).last_end() u32 {
+    return p.tokens[p.pos - 1].end
+}
+
+/// Reports an error whose fix says “write `…`”, with `note` after it.
+pub fn (p: mut Parser)->report_edit(
+    offset: u32,
+    name: String,
+    message: String,
+    span: [2]u32,
+    code: String,
+    note: String,
+) {
+    let piece = diag::Piece{ start: span[0], end: span[1], text: code.clone(), .. }
+    p.diags->add_edit(
+        p.src,
+        offset,
+        name.clone(),
+        message.clone(),
+        "write `${code}`${note}",
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+/// Reports the `...` of a generic pack and suggests taking a callback alone.
+pub fn (p: mut Parser)->no_pack(dots: Token) {
+    let next: Token = p->peek()
+    let name: String
+    if next.tag == Tag.Ident {
+        name = p.text(next).clone()
+    } else {
+        name = "Args"
+    }
+    p->report(
+        dots.start,
+        "pack",
+        "there are no packs, as `...${name}`: a callback gets no arguments passed beside it, so a call always shows the call that runs",
+        ast::PACK_TAKE_FIX,
+    )
+}
+
+pub fn (p: mut Parser)->fail(offset: u32, message: String, fix: ?String) Error {
+    p->report(offset, "syntax", message, fix)
+    return Error.Syntax
+}
+
+/// Reports a string left open at the end of its line; hides errors after it.
+pub fn (p: mut Parser)->open_string(t: Token) Error {
+    if p->python_raw(t.start) {
+        return Error.Syntax
+    }
+    let written: String = p.text(t)
+    if lexer::is_raw(written) {
+        let fence: String = lexer::closing_fence(written)
+        p->report(
+            t.start,
+            "syntax",
+            "this raw string has no closing `${fence}`: a raw string on one line ends on the line it starts on, and the errors after it in this file show once it is closed",
+            "close it on this line with `${fence}`; for text of several lines, open it with `r\"\"\"` at the end of a line",
+        )
+    } else {
+        p->report(
+            t.start,
+            "syntax",
+            "this string has no closing `\"`: an ordinary string ends on the line it starts on, and the errors after it in this file show once it is closed",
+            "close it on this line; for text of several lines, use a `\"\"\"` fence or write `\\n` as in `\"one\\ntwo\"`",
+        )
+    }
+    p.diags.items[p.diags.items.len() - 1].hides_rest = true
+    return Error.Syntax
+}
+
+pub fn (p: mut Parser)->expect(tag: Tag, what: String) Token!Error {
+    let t: Token = p->peek()
+    if tag == Tag.String && t.tag == Tag.ForeignString {
+        p->foreign_string(t)
+        return Error.Syntax
+    }
+    if t.tag != tag {
+        let message = "expected ${what}, found ${p.describe(t)}"
+        return p->fail(t.start, message, null)
+    }
+    return p->advance()
+}
+
+pub fn (p: mut Parser)->skip_newlines() {
+    for p.tokens[p.pos].tag == Tag.Newline {
+        p.pos += 1
+    }
+}
+
+/// Reports the kind of nesting at `at`, once per declaration or statement.
+pub fn (p: mut Parser)->too_deep(at: u32, what: Nesting) {
+    if p.deep_reported {
+        return
+    }
+    p.deep_reported = true
+    let name: String
+    let fix: String
+    match what {
+        Nesting.Expression => {
+            name = "expression"
+            fix = "work out the inner values first, each named with `let`, or in functions of their own"
+        }
+        Nesting.Block => {
+            name = "block"
+            fix = "move the inner blocks into functions of their own"
+        }
+        Nesting.Type => {
+            name = "type"
+            fix = "name an inner part of it with a `type` alias at the top of the file, as in `type Inner = …`"
+        }
+    }
+    p->report(
+        at,
+        "nesting",
+        "this ${name} is nested more than ${MAX_DEPTH} levels deep, counting the expressions, blocks and types around it",
+        fix,
+    )
+}
+
+/// Reports and skips an operand one level past the nesting limit, keeping its outer closers.
+pub fn (p: mut Parser)->too_deep_operand() ast::ExprRef {
+    let start: u32 = p->peek().start
+    p->too_deep(start, Nesting.Expression)
+    let end: u32 = p->skip_nested(true) ?? start
+    return p->new_expr(start, end, ast::ExprKind.Bad)
+}
+
+fn (p: Parser).stack_boundary() bool {
+    // Joined I/O tasks give recursive descent another 8 MiB stack without a stack query.
+    return p.depth % 32 == 0
+}
+
+/// Reads a statement inside another's line, at one more level of nesting.
+pub fn (p: mut Parser)->inner_stmt(io: std::Io) ast::Stmt!Error {
+    if p.depth == MAX_DEPTH {
+        return ast::Stmt.Expr{ value: p->too_deep_operand() }
+    }
+    p.depth += 1
+    let stmt: ast::Stmt!Error
+    if p.stack_boundary() {
+        taskgroup (io) {
+            stmt = spawn p->parse_stmt_body(io)
+        }
+    } else {
+        stmt = p->parse_stmt_body(io)
+    }
+    p.depth -= 1
+    if stmt.error != null {
+        return stmt.error
+    }
+    return stmt
+}
+
+/// Reports and skips a type one level past the nesting limit.
+pub fn (p: mut Parser)->too_deep_type() Error {
+    let start: u32 = p->peek().start
+    p->too_deep(start, Nesting.Type)
+    p->skip_nested(false)
+    return Error.Syntax
+}
+
+fn (p: mut Parser)->skip_nested(items: bool) ?u32 {
+    var end: ?u32 = null
+    var depth: u32 = 0
+    for {
+        let t: lexer::Token = p.tokens[p.pos]
+        match t.tag {
+            Tag.Eof => break
+            Tag.Lparen, Tag.Lbracket => depth += 1
+            Tag.Lbrace => {
+                if depth == 0 && p.in_header {
+                    break
+                }
+                depth += 1
+            }
+            Tag.Rparen, Tag.Rbracket, Tag.Rbrace => {
+                if depth == 0 {
+                    break
+                }
+                depth -= 1
+            }
+            Tag.Comma => {
+                if depth == 0 && items {
+                    break
+                }
+            }
+            Tag.Newline => {
+                if depth == 0 && p.paren_depth == 0 {
+                    break
+                }
+            }
+            _ => {}
+        }
+        end = t.end
+        p.pos += 1
+    }
+    return end
+}
+
+/// Reports a block nested too deeply and skips through its `}`.
+pub fn (p: mut Parser)->too_deep_block(open: Token) ast::Block {
+    p->too_deep(open.start, Nesting.Block)
+    p.skipped_statements += 1
+    var depth: u32 = 0
+    for {
+        let t: lexer::Token = p.tokens[p.pos]
+        match t.tag {
+            Tag.Eof => {
+                return ast::Block{
+                    stmts: ast::Stmts{ .. },
+                    incomplete: true,
+                    start: open.start,
+                    end: t.start,
+                }
+            }
+            Tag.Lbrace => depth += 1
+            Tag.Rbrace => {
+                if depth == 0 {
+                    p.pos += 1
+                    return ast::Block{
+                        stmts: ast::Stmts{ .. },
+                        incomplete: true,
+                        start: open.start,
+                        end: t.start,
+                    }
+                }
+                depth -= 1
+            }
+            _ => {}
+        }
+        p.pos += 1
+    }
+}
+
+/// Skips to the next line, balancing `{ }` and stopping before an enclosing `}`.
+pub fn (p: mut Parser)->skip_statement() {
+    p.skipped_statements += 1
+    p.paren_depth = 0
+    var depth: u32 = 0
+    for {
+        let t: lexer::Token = p.tokens[p.pos]
+        match t.tag {
+            Tag.Eof => return
+            Tag.Lbrace => depth += 1
+            Tag.Rbrace => {
+                if depth == 0 {
+                    return
+                }
+                depth -= 1
+            }
+            Tag.Newline => {
+                if depth == 0 {
+                    p.pos += 1
+                    return
+                }
+            }
+            _ => {}
+        }
+        p.pos += 1
+    }
+}
+
+/// Skips the rest of the line, including any blocks, but not its newline or enclosing `}`.
+pub fn (p: mut Parser)->skip_rest_of_line() {
+    var depth: u32 = 0
+    for {
+        match p.tokens[p.pos].tag {
+            Tag.Eof => return
+            Tag.Lbrace => depth += 1
+            Tag.Rbrace => {
+                if depth == 0 {
+                    return
+                }
+                depth -= 1
+            }
+            Tag.Newline => {
+                if depth == 0 {
+                    return
+                }
+            }
+            _ => {}
+        }
+        p.pos += 1
+    }
+}
+
+/// A statement ends at a newline or before the `}` that closes its block.
+pub fn (p: mut Parser)->end_statement() {
+    for {
+        let t: Token = p->peek()
+        match t.tag {
+            Tag.Newline => {
+                p->advance()
+                return
+            }
+            Tag.Rbrace, Tag.Eof => return
+            Tag.Semicolon => {
+                p->report(
+                    t.start,
+                    "syntax",
+                    "a statement ends at the end of its line; there is no `;`",
+                    "remove the `;`",
+                )
+                p->advance()
+            }
+            _ => {
+                let fix: ?String
+                if (
+                    t.tag == Tag.KwLet
+                    || t.tag == Tag.KwVar
+                    || t.tag == Tag.KwReturn
+                    || t.tag == Tag.KwPanic
+                    || t.tag == Tag.Ident
+                ) {
+                    fix = "put each statement on a line of its own"
+                } else {
+                    fix = null
+                }
+                let message = "expected the end of the line, found ${p.describe(t)}"
+                p->report(t.start, "syntax", message, fix)
+                p->skip_statement()
+                return
+            }
+        }
+    }
+}
+
+/// Scans the file or separately lexed interpolation once for identifier and module names.
+pub fn (p: mut Parser)->scan_names() {
+    if p.skips.len() != 0 {
+        return
+    }
+    var prev = Tag.Eof
+    for i in 0..<p.tokens.len() {
+        let t: lexer::Token = p.tokens[i]
+        if t.tag == Tag.Newline {
+            continue
+        }
+        let after_colons: bool = prev == Tag.ColonColon
+        prev = t.tag
+        if t.tag != Tag.Ident {
+            continue
+        }
+        if p.collect_identifiers {
+            p.found.identifiers->push([t.start, t.end])
+        }
+        let head: String = p.src.text[usize(t.start)..<usize(t.end)]
+        if !p.found.names_lanes && head.len() >= 5 && head.len() <= 9 && head.contains("x") {
+            let ty: ?checked::Type = checked::Type.from_name(head)
+            if ty != null {
+                p.found.names_lanes = ty.is_lanes()
+            }
+        }
+        if after_colons {
+            continue
+        }
+        var j: usize = i + 1
+        for p.tokens[j].tag == Tag.Newline {
+            j += 1
+        }
+        if p.tokens[j].tag != Tag.ColonColon {
+            continue
+        }
+        if head != "std" {
+            p.found.qualified->push(ast::Qualified{ at: t.start, module: head.clone(), .. })
+            continue
+        }
+        j += 1
+        for p.tokens[j].tag == Tag.Newline {
+            j += 1
+        }
+        let second: lexer::Token = p.tokens[j]
+        if second.tag != Tag.Ident {
+            continue
+        }
+        j += 1
+        for p.tokens[j].tag == Tag.Newline {
+            j += 1
+        }
+        if p.tokens[j].tag == Tag.ColonColon {
+            let module = "std::${p.text(second)}"
+            p.found.qualified->push(ast::Qualified{ at: t.start, module: own module, .. })
+        }
+    }
+}
+
+fn (p: mut Parser)->refuse_top_level() {
+    if p.tokens.len() <= 2 {
+        return
+    }
+    var depth: usize = 0
+    for i in 0..<(p.tokens.len() - 2) {
+        let t: lexer::Token = p.tokens[i]
+        match t.tag {
+            Tag.Lbrace => depth += 1
+            Tag.Rbrace => {
+                if depth != 0 {
+                    depth -= 1
+                }
+            }
+            _ => {
+                let name: lexer::Token = p.tokens[i + 1]
+                if depth > 0 || !name.tag.is_reserved() || p.is_keyword(name, "Self") {
+                    continue
+                }
+                let after: lexer::Tag = p.tokens[i + 2].tag
+                let named: bool
+                if t.tag == Tag.KwFn {
+                    named = after == Tag.Lparen || after == Tag.Less
+                } else {
+                    named = (
+                        (t.tag == Tag.KwLet || t.tag == Tag.KwVar || p.is_keyword(t, "const"))
+                        && (after == Tag.Colon || after == Tag.Equal)
+                    )
+                }
+                if named {
+                    let refused: String = p.text(name).clone()
+                    p.refused->push(own refused)
+                }
+            }
+        }
+    }
+}
+
+fn (p: mut Parser)->parse_file(io: std::Io) ast::File!Error {
+    var decls = List<ast::Decl>.new()
+    if p.tokens.len() >= 2 {
+        let last: lexer::Token = p.tokens[p.tokens.len() - 2]
+        if last.tag == Tag.UnterminatedFencedString {
+            let fence: String = lexer::closing_fence(p.text(last))
+            p->report(
+                last.start,
+                "syntax",
+                "this string has no closing `${fence}`",
+                "close it with `${fence}`; for text over several lines, put the closing fence on its own line",
+            )
+            return ast::File{ imports: List<ast::Import>.new(), decls: own decls, .. }
+        }
+        if last.tag == Tag.ForeignString && usize(last.end) == p.src.text.len() {
+            let foreign: ?lexer::ForeignString = lexer::foreign_string(p.text(last), 0)
+            if foreign != null && foreign.close == null {
+                p->foreign_string(last)
+                return ast::File{ imports: List<ast::Import>.new(), decls: own decls, .. }
+            }
+        }
+    }
+    var seen_decl = false
+    var public: ?usize = null
+    var marks = List<ast::Mark>.new()
+    var marked: usize = 0
+    p->refuse_top_level()
+    let top_refused: usize = p.refused.len()
+    for {
+        p.deep_reported = false
+        p.refused->keep_first(top_refused)
+        if public != null {
+            for i in public..<decls.len() {
+                set_public(mut decls[i])
+            }
+        }
+        public = null
+        if marks.len() > 0 && decls.len() > marked {
+            p->attach_marks(mut decls, marked, own marks)
+            marks = List<ast::Mark>.new()
+        }
+        p->skip_newlines()
+        let first: Token = p->peek()
+        if first.tag == Tag.Hash {
+            seen_decl = true
+            let mark: ast::Mark!Error = p->parse_mark()
+            if mark.error != null {
+                p->skip_statement()
+                continue
+            }
+            if marks.len() == 0 {
+                marked = decls.len()
+            }
+            marks->push(own mark)
+            continue
+        }
+        p->unsafe_prefix()
+        p->async_prefix()
+        let prefix: Token = p->peek()
+        if p.is_keyword(prefix, "pub") {
+            if p->pub_prefix() {
+                public = decls.len()
+            }
+            p->skip_newlines()
+            p->unsafe_prefix()
+            p->async_prefix()
+        }
+        let exported: ?u32
+        let export_prefix: ?ExportPrefix = try p->export_prefix()
+        if export_prefix != null {
+            exported = export_prefix.at
+            if export_prefix.public {
+                public = decls.len()
+            }
+        } else {
+            exported = null
+        }
+        let t: Token = p->peek()
+        let decl_at: usize = p.pos
+        let reported: usize = p.diags.items.len()
+        if p.is_word(t, "use") && p->peek_next().tag == Tag.Ident {
+            if seen_decl {
+                p->report(
+                    t.start,
+                    "import-placement",
+                    "an `import` must come before everything else in the file",
+                    "move it to the top of the file, with the other imports",
+                )
+            }
+            let imp: ?ast::Import = p->use_habit()
+            if imp != null {
+                p.imports->push(own imp)
+            }
+            continue
+        }
+        if p.is_keyword(t, "interface") {
+            seen_decl = true
+            let decl: ast::Decl!Error = p->parse_interface(io)
+            if decl.error != null {
+                p->erred_decl(decl_at, reported)
+                p->skip_statement()
+                continue
+            }
+            decls->push(own decl)
+            continue
+        }
+        if (
+            p.is_word(t, "builtin")
+            && (p->peek_next().tag == Tag.Ident || p->peek_next().tag == Tag.Question)
+        ) {
+            seen_decl = true
+            let decl: ast::Decl!Error = p->parse_builtin()
+            if decl.error != null {
+                p->skip_statement()
+                continue
+            }
+            decls->push(own decl)
+            continue
+        }
+        if p.is_word(t, "type") {
+            seen_decl = true
+            let decl: ast::Decl!Error = p->parse_alias(io)
+            if decl.error != null {
+                p->erred_decl(decl_at, reported)
+                p->skip_statement()
+                if p->peek().tag == Tag.Rbrace {
+                    p->advance()
+                }
+                continue
+            }
+            decls->push(own decl)
+            continue
+        }
+        if t.tag == Tag.KwLet || t.tag == Tag.KwVar || p.is_keyword(t, "const") {
+            seen_decl = true
+            let parsed: ast::Decl!Error = p->parse_const(io)
+            if parsed.error != null {
+                p->erred_decl(decl_at, reported)
+                p->skip_statement()
+                continue
+            }
+            var decl: ast::Decl = own parsed
+            match decl {
+                ast::Decl.Const => decl.value.exported = exported
+                _ => panic("expected a constant declaration")
+            }
+            decls->push(own decl)
+            continue
+        }
+        if p.is_keyword(t, "iterator") {
+            seen_decl = true
+            let decl: ast::Decl!Error = p->parse_iterator(io)
+            if decl.error != null {
+                p->erred_decl(decl_at, reported)
+                p->skip_statement()
+                continue
+            }
+            if exported != null {
+                match decl {
+                    ast::Decl.Func => {
+                        let message = "an iterator has no C signature: `${decl.value.name.text}` gives its items to a `for` loop, and C has no such loop"
+                        p->report(
+                            exported,
+                            "iterator-export",
+                            message,
+                            "remove `export`, and write an `export fn` that loops over it and gives C what it needs, as a count or a list",
+                        )
+                    }
+                    _ => panic("expected an iterator declaration")
+                }
+            }
+            decls->push(own decl)
+            continue
+        }
+        if p->decl_habit(t) {
+            seen_decl = true
+            continue
+        }
+        if p.is_word(t, "package") && p->peek_next().tag == Tag.Ident {
+            p->package_line(t)
+            continue
+        }
+        var tag: lexer::Tag = t.tag
+        if p->fn_word_at(t) {
+            p->fn_word(t)
+            tag = Tag.KwFn
+        }
+        match tag {
+            Tag.Eof => break
+            Tag.KwImport => {
+                if seen_decl {
+                    p->report(
+                        t.start,
+                        "import-placement",
+                        "an `import` must come before everything else in the file",
+                        "move it to the top of the file, with the other imports",
+                    )
+                }
+                let imp: ast::Import!Error = p->parse_import()
+                if imp.error != null {
+                    p->skip_statement()
+                    continue
+                }
+                p.imports->push(own imp)
+            }
+            Tag.KwTest, Tag.KwFn, Tag.KwStruct, Tag.KwEnum => {
+                seen_decl = true
+                p.exporting = exported != null
+                let decl: ast::Decl!Error
+                match tag {
+                    Tag.KwTest => decl = p->parse_test(io)
+                    Tag.KwFn => decl = p->parse_fn(io)
+                    Tag.KwStruct => decl = p->parse_struct(io)
+                    _ => decl = p->parse_enum(io)
+                }
+                if decl.error != null {
+                    p->erred_decl(decl_at, reported)
+                    p->skip_statement()
+                    p.exporting = false
+                    continue
+                }
+                decls->push(own decl)
+                if exported != null {
+                    let last: mut ast::Decl = mut decls[decls.len() - 1]
+                    match last {
+                        ast::Decl.Func => p->mark_exported(mut last.value, exported)
+                        ast::Decl.Struct => p->mark_exported_struct(mut last.value, exported)
+                        _ => {}
+                    }
+                }
+                p.exporting = false
+            }
+            _ => {
+                seen_decl = true
+                if t.tag == Tag.Keyword {
+                    let what: ?String = not_built_prefix(p.text(t))
+                    if what != null {
+                        let fix = "remove `${p.text(t)}`"
+                        p->report(t.start, "not-built", what, fix)
+                        p->advance()
+                        continue
+                    }
+                }
+                let message = "expected `import`, `struct`, `enum`, `interface`, `const`, `fn`, `iterator` or `test`, found ${p.describe(t)}"
+                p->report(
+                    t.start,
+                    "syntax",
+                    message,
+                    "only `import` lines, structs, enums, interfaces, constants, functions, iterators and `test` blocks can be at the top of a file",
+                )
+                p->skip_statement()
+                if p->peek().tag == Tag.Rbrace {
+                    p->advance()
+                }
+            }
+        }
+    }
+    if public != null {
+        for i in public..<decls.len() {
+            set_public(mut decls[i])
+        }
+    }
+    if marks.len() > 0 {
+        let index: ?usize
+        if decls.len() > marked {
+            index = marked
+        } else {
+            index = null
+        }
+        p->attach_marks(mut decls, index, own marks)
+    }
+    decls->append(mem::replace(mut p.found.hoisted, List<ast::Decl>.new()))
+    var i: usize = 0
+    for i < decls.len() {
+        let d: ast::Decl = decls[i]
+        match d {
+            ast::Decl.Func => {
+                if d.value.bodyless && !(p.std_source && d.value.is_compiler()) {
+                    if !d.value.is_compiler() {
+                        p->bodyless(d.value, decls)
+                    }
+                    decls->remove_at(i)
+                    continue
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    let interpolated: bool = p.found.identifiers.len() != 0
+    p->scan_names()
+    if interpolated {
+        p.found.identifiers->sort_by(identifier_before)
+    }
+    let found: Found = mem::replace(mut p.found, Found{ .. })
+    return ast::File{
+        arena: mem::replace(mut p.arena, ast::Arena.new()),
+        imports: mem::replace(mut p.imports, List<ast::Import>.new()),
+        identifiers: own found.identifiers,
+        decls: own decls,
+        debug_prints: own found.debug_prints,
+        uses_c: found.uses_c,
+        names_lanes: found.names_lanes,
+        qualified: own found.qualified,
+        constant_shaped_types: own found.constant_shaped_types,
+        cast_targets: own found.cast_targets,
+        range_draws: own found.range_draws,
+        anon_errors: own found.anon_errors,
+        drain_ranges: own found.drain_ranges,
+        powers: own found.powers,
+        counters: own found.counters,
+        if_lets: own found.if_lets,
+        erred: own found.erred,
+        ..
+    }
+}
+
+fn identifier_before(a: [2]u32, b: [2]u32) bool {
+    return a[0] < b[0]
+}
+
+fn (p: mut Parser)->erred_decl(at: usize, reported: usize) {
+    if p.diags.items.len() == reported || p.tokens[at].tag == Tag.KwTest {
+        return
+    }
+    if at + 1 >= p.tokens.len() || p.tokens[at + 1].tag != Tag.Ident {
+        return
+    }
+    var k: usize = at + 2
+    if k < p.tokens.len() && p.tokens[k].tag == Tag.Less {
+        var depth: usize = 0
+        for k < p.tokens.len() {
+            match p.tokens[k].tag {
+                Tag.Less => depth += 1
+                Tag.Greater => {
+                    depth -= 1
+                    if depth == 0 {
+                        k += 1
+                        break
+                    }
+                }
+                Tag.Newline, Tag.Eof, Tag.Lbrace => break
+                _ => {}
+            }
+            k += 1
+        }
+    }
+    if k < p.tokens.len() && (p.tokens[k].tag == Tag.Dot || p.tokens[k].tag == Tag.ColonColon) {
+        return
+    }
+    let name: lexer::Token = p.tokens[at + 1]
+    let written: String = p.text(name).clone()
+    p.found.erred->push(ast::Name{ text: own written, start: name.start })
+}
+
+/// The offset of the end of the line the next token is on.
+pub fn (p: mut Parser)->line_end() u32 {
+    let from: u32 = p->peek().start
+    let newline: ?usize = p.src.text[usize(from)..].index_of("\n")
+    if newline != null {
+        return from + u32(newline)
+    }
+    return u32(p.src.text.len())
+}
+
+/// Skips through the `}` of the braces the parser is inside.
+pub fn (p: mut Parser)->skip_past_close() {
+    p.paren_depth = 0
+    var depth: u32 = 0
+    for {
+        let t: lexer::Token = p.tokens[p.pos]
+        match t.tag {
+            Tag.Eof => return
+            Tag.Lbrace => depth += 1
+            Tag.Rbrace => {
+                if depth == 0 {
+                    p.pos += 1
+                    return
+                }
+                depth -= 1
+            }
+            _ => {}
+        }
+        p.pos += 1
+    }
+}
+
+/// Looks `n` tokens ahead, ignoring newlines.
+pub fn (p: Parser).peek_at(n: usize) Token {
+    var i: usize = p.pos
+    var left: usize = n
+    for {
+        for p.tokens[i].tag == Tag.Newline {
+            i += 1
+        }
+        if left == 0 || p.tokens[i].tag == Tag.Eof {
+            return p.tokens[i]
+        }
+        i += 1
+        left -= 1
+    }
+}
+
+pub fn simple_name(name: String) bool {
+    if name.len() == 0 || !(ascii::is_letter(name[0]) || name[0] == '_') {
+        return false
+    }
+    for c in name.bytes()[1..] {
+        if !(ascii::is_letter(c) || ascii::is_digit(c) || c == '_') {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether a token can end a statement, including a comma after a `match` arm.
+pub fn ends_statement(tag: Tag) bool {
+    match tag {
+        Tag.Newline, Tag.Rbrace, Tag.Eof, Tag.Comma => return true
+        _ => return false
+    }
+}
+
+pub fn (p: mut Parser)->new_expr(start: u32, end: u32, kind: own ast::ExprKind) ast::ExprRef {
+    return p.arena->add_expr(ast::Expr{ start: start, end: end, kind: own kind })
+}
+
+pub fn (p: Parser).source(e: ast::ExprRef) String in p {
+    let expr: ast::Expr = p.arena.expr(e)
+    return p.src.text[usize(expr.start)..<usize(expr.end)]
+}
+
+/// The index of the first non-newline token after `k`; never goes past EOF.
+pub fn (p: Parser).token_after(k: usize) usize {
+    if p.tokens[k].tag == Tag.Eof {
+        return k
+    }
+    var j: usize = k + 1
+    for p.tokens[j].tag == Tag.Newline {
+        j += 1
+    }
+    return j
+}
+
+/// Expects `)`; diagnoses the opening `(` if the parser passed the line looking for it.
+pub fn (p: mut Parser)->close_paren(open: Token) Token!Error {
+    let t: Token = p->peek()
+    if t.tag != Tag.Rparen && p.src.line_col(t.start).line != p.src.line_col(open.start).line {
+        return p->fail(
+            open.start,
+            "this `(` is not closed",
+            "add the `)` where the expression ends",
+        )
+    }
+    return try p->expect(Tag.Rparen, "`)`")
+}

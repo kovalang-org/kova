@@ -50,7 +50,9 @@ class TargetsTest(unittest.TestCase):
         self.assertFalse([k for k in targets.FULL_ROWS if k == 'set-main' or k.startswith('text_walks/')])
         self.assertTrue({'byte_hash/order', 'byte_hash/shifts'} <= set(targets.ROWS))
         self.assertEqual(targets.BUILDS.count('byte_hash'), 1)
-        self.assertEqual(len(targets.FULL_ROWS), 39)
+        self.assertIn('frontend', targets.ROWS)
+        self.assertEqual(targets.BUILDS.count('frontend'), 1)
+        self.assertEqual(len(targets.FULL_ROWS), 40)
 
     def test_row_warms_each_lane_then_rotates_and_repeats_over_spread(self):
         calls, cpu = [], iter([100, 100, 100, 100, 110, 100, 100, 100, 100, 100, 100, 100])
@@ -63,7 +65,7 @@ class TargetsTest(unittest.TestCase):
         lanes = {'release': mock.Mock(parent='.', __str__=lambda _: 'k'), 'c': mock.Mock(parent='.', __str__=lambda _: 'c')}
         with mock.patch.object(targets, 'run', side_effect=run), mock.patch.object(targets.inputs, 'oracle', return_value=1), \
                 mock.patch.object(targets.inputs, 'warm_fixture'):
-            result = targets.measure_row(dict(argv=[]), lanes, 3, True)
+            result = targets.measure_row(dict(argv=[], kind='checksum'), lanes, 3, True)
         self.assertEqual(calls[:8], ['k', 'c', 'k', 'c', 'c', 'k', 'k', 'c'])
         self.assertEqual(len(result['spread']), 2)  # the first series spread 10% in Kova: timed again
         self.assertEqual(len(result['samples']), 12)

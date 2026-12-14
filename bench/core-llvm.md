@@ -4,6 +4,8 @@ The LLVM oracle is not a Kova build mode. The release control sends `--release` 
 
 Without sanitizers, the oracle prints fixed-size Core copies and fills as nonvolatile `llvm.memmove` and `llvm.memset` intrinsics with byte alignment. Core does not promise disjointness or stronger alignment for these operations. The intrinsic form lets LLVM lower short copies inline even with the IR passes disabled (`-Xclang -disable-llvm-passes`), so a codegen-only comparison does not charge the IR optimizer for recognizing those libc calls. Runtime-sized calls are unchanged. Sanitized builds keep their range checks and opaque libc calls so the sanitizer interceptors still see them.
 
+For [`frontend`](frontend/README.md), select `--reps 1 --only frontend`. It compares native release with LLVM release and the original Zig front end, without the frozen C reference. `REPORT.md` shows whole-process CPU and the native-to-LLVM ratios for lex, parse and format elapsed time.
+
 ## Results
 
 Compiler sources of 2026-12-04, compiler built with Zig 0.17.1 `ReleaseSafe`. AMD Ryzen 5 8600G, x86-64 Linux, system Clang 21.1.8 for core IR, Zig Clang 22.1.8 for matched C. Seven rotating rounds on CPU 5 under `measure-quiet`, after building all lanes and running one untimed check per lane. All 245 timed runs pass the checksum oracle. Map, LRU and set also verify that every lane reads the same pinned hash seed. CPU is user plus system; ratios are medians of within-round ratios.
