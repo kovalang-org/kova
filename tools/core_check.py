@@ -1632,9 +1632,13 @@ def asan_lifetimes(check):
     lifetimes(kova, out, env, execute)
 
 
+TEXT_TESTS = (('tests/cases/control-flow/match_string_lengths', 3),)
+
+
 def text_images(check):
     kova, out, env, report = check.kova, check.out, check.env, check.report
     byte_text(kova, out, env, report)
+    test_images(check, TEXT_TESTS)
 
 
 def bulk_memory(check):
@@ -2314,7 +2318,7 @@ SECTIONS = {
                        native=('dev_core_numeric', 'dev_core_numeric_bad_conversion', 'dev_core_numeric_bad_division')),
     'asan-lifetimes': section(asan_lifetimes, fixtures=('asan_lifetime',)),
     'bulk-memory': section(bulk_memory, fixtures=('large_array',), paths=('src/core/llvm.zig',)),
-    'text': section(text_images, paths=('bench/sort/kova',),
+    'text': section(text_images, paths=('bench/sort/kova',), hosted=TEXT_TESTS,
                     cases=('strings/dev_core_byte_text', 'effects/fs_walk', 'strings/dev_core_numeric_text',
                            'strings/dev_core_byte_bounds', 'strings/dev_core_text_range'),
                     fixtures=('octal_text', 'compared_optional_record', 'compared_owner', 'byte_text_temporary', 'byte_text_owned_interp',

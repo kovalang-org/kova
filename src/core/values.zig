@@ -2335,7 +2335,7 @@ fn invokeKeyAt(g: *G.Graph, result: G.Ty, entry: G.Entry, args: []const G.Value,
     return g.emit(result, .{ .call = .{ .callee = entry, .args = try g.a.dupe(G.Value, args), .site = site } });
 }
 
-fn equalLanes(g: *G.Graph, lhs: G.Value, rhs: G.Value) E!G.Value {
+pub fn equalLanes(g: *G.Graph, lhs: G.Value, rhs: G.Value) E!G.Value {
     return g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ lhs, rhs } } });
 }
 
@@ -2358,13 +2358,17 @@ fn byteEqual(g: *G.Graph, left: G.Value, right: G.Value) E!G.Value {
     const done = try g.blockWith(&.{.bool_});
     const differ = try g.block();
     try requireEqual(g, try equalLanes(g, len, len2), differ);
-    const args = try g.a.dupe(G.Value, &.{ try read(g, .ptr, left), try read(g, .ptr, right), len });
-    const cmp = try g.emit(signed32, .{ .runtime_call = .{ .callee = .bytes_equal, .args = args } });
-    try g.jumpWith(done, &.{try equalLanes(g, cmp, try g.emit(signed32, .{ .iconst = 0 }))});
+    try g.jumpWith(done, &.{try equalByteRuns(g, try read(g, .ptr, left), try read(g, .ptr, right), len)});
     g.begin(differ);
     try g.jumpWith(done, &.{try g.emit(.bool_, .{ .iconst = 0 })});
     g.begin(done);
     return g.param(done, 0);
+}
+
+pub fn equalByteRuns(g: *G.Graph, left: G.Value, right: G.Value, len: G.Value) E!G.Value {
+    const args = try g.a.dupe(G.Value, &.{ left, right, len });
+    const cmp = try g.emit(signed32, .{ .runtime_call = .{ .callee = .bytes_equal, .args = args } });
+    return equalLanes(g, cmp, try g.emit(signed32, .{ .iconst = 0 }));
 }
 
 test "installs refuses a value of another type with the same extent" {

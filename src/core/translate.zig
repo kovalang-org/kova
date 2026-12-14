@@ -1821,6 +1821,8 @@ const Translate = struct {
         /// call of that result type writes it there as its own result home.
         arm: struct { home: G.Value, forward: ?ReturnTarget, type: ?F.ValueTypeId = null },
         forward_call: ReturnTarget,
+        /// The literal prong can also pass its bytes to an equality consumer.
+        short_string: *?[]const u8,
 
         fn armHome(out: ?*const ExprOutput) ?G.Value {
             return if (out) |dest| if (dest.* == .arm) dest.arm.home else null else null;
@@ -1832,7 +1834,7 @@ const Translate = struct {
             return switch (dest.*) {
                 .forward_call => |target| target,
                 .arm => |arm| if (arm.type) |ty| .{ .home = arm.home, .type = ty } else null,
-                .return_result => null,
+                .return_result, .short_string => null,
             };
         }
     };
@@ -3129,7 +3131,8 @@ const Translate = struct {
 
     /// A fresh result arm can replace an expression's detached object home.
     /// Only the result injection and exact try may pass the destination on;
-    /// constructor fields and call operands evaluate without it.
+    /// constructor fields and call operands evaluate without it. A short
+    /// literal can report its bytes without changing its evaluation.
     fn exprWithOutput(t: *Translate, x: *const C.Expr, requested: ?F.ValueTypeId, cause: ?*ErrorCause, local_place: ?F.ValueTypeId, output: ?*const ExprOutput) Error!V.Value {
         const stack = @import("../host/fresh_stack.zig");
         if (stack.low()) return stack.call(exprWithOutput, .{ t, x, requested, cause, local_place, output });
@@ -3365,7 +3368,12 @@ const Translate = struct {
                 const proto = (try plan.pointerPrototype(t.g.a, t.p, t.cursor.body, id, c)).?;
                 break :blk try t.foreignCall(id, x, fact, proto, c.args, .{ .code = code });
             },
-            .string => |bytes| .{ .object = try t.stringLiteral(bytes) },
+            .string => |bytes| blk: {
+                if (output) |out| if (out.* == .short_string and bytes.len <= D.LiteralRun.inline_limit) {
+                    out.short_string.* = bytes;
+                };
+                break :blk .{ .object = try t.stringLiteral(bytes) };
+            },
             .variant => |variant| try t.aggregate(fact, variant.index, variant.fields, x.origin, cause, if (F.layout(types, fact.type) == .object) ExprOutput.armHome(output) else null),
             .ok => |value| blk: {
                 if (output) |dest_| if (dest_.* == .return_result) {
@@ -3837,11 +3845,11 @@ const Translate = struct {
     /// An operator's operand as `V.atTurn` reads it; read through a place, it
     /// is an object in a home that outlasts the operator, as an owned
     /// temporary's is (`plan.Scan.operandAtTurn`).
-    fn operandAtTurn(t: *Translate, operand: *const C.Expr, copy: bool, tag_input: ?F.OccId) Error!V.KeyInput {
+    fn operandAtTurn(t: *Translate, operand: *const C.Expr, copy: bool, tag_input: ?F.OccId, capture: ?*const ExprOutput) Error!V.KeyInput {
         const id: F.OccId = @fromBackingInt(t.cursor.next);
         const types = t.p.module.typeDecls();
         const place = if (tag_input == id) V.wideOptionalPlace(types, t.cursor.body, id) else null;
-        const value = try t.exprWithCause(operand, null, null, place);
+        const value = try t.exprWithOutput(operand, null, null, place, capture);
         const taken = try V.atTurn(&t.g, types, value, copy and (place == null or !std.meta.eql(place.?, value.type)));
         return .{ .value = taken, .semantic_home = t.cursor.body.temporaryHome(id) != null or (value.repr == .backing and taken.repr == .object) };
     }
@@ -3973,35 +3981,11 @@ const Translate = struct {
             t.g.begin(yes);
             subject = try V.project(&t.g, types, subject, .{ .type = F.layout(types, subject.type).optional.payload }, false);
         }
-        const tag = if (subject.type.source == .string) null else if (subject.repr == .lane)
-            subject.repr.lane
-        else if (subject.type.source.isInt())
-            try t.read(V.scalar(subject.type.source).?, V.address(subject))
-        else
-            try t.read(V.enum_tag, try V.sumTag(&t.g, types, subject.type, V.address(subject)));
         var join: ?G.Block = null;
-        for (x.values, x.blocks[0..x.values.len]) |values, arm| {
-            const yes = try t.g.block();
-            const no = try t.g.block();
-            const fits = if (tag) |scalar| blk: {
-                const lane = t.g.ty(scalar);
-                const first = try t.g.emit(lane, .{ .iconst = @truncate(@as(u128, @bitCast(values.min))) });
-                if (values.min == values.max)
-                    break :blk try t.g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ scalar, first } } });
-                const at_least = try t.g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ first, scalar } } });
-                const upper = try t.g.block();
-                t.g.end(.{ .branch = .{ .cond = at_least, .yes = upper, .no = no } });
-                t.g.begin(upper);
-                const last = try t.g.emit(lane, .{ .iconst = @truncate(@as(u128, @bitCast(values.max))) });
-                break :blk try t.g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ scalar, last } } });
-            } else try t.equalValues(.bytes, .{ .value = subject }, .{ .value = .{
-                .type = .{ .source = .string },
-                .repr = .{ .object = try t.stringLiteral(x.strings[@intCast(values.min)]) },
-            } }, true, null);
-            t.g.end(.{ .branch = .{ .cond = fits, .yes = yes, .no = no } });
-            t.g.begin(yes);
-            try t.matchArm(arm, &join);
-            t.g.begin(no);
+        if (subject.type.source == .string) {
+            try t.matchStrings(subject, x, &join);
+        } else {
+            try t.matchScalars(subject, x, &join);
         }
         try t.matchArm(x.blocks[x.values.len], &join);
         // The facts walker indexes the absent arm after the present arms.
@@ -4013,6 +3997,77 @@ const Translate = struct {
             t.g.begin(done);
             try t.actions(id, .scope_end);
         } else t.noFallthrough(id, .scope_end);
+    }
+
+    fn matchScalars(t: *Translate, subject: V.Value, x: C.Match, join: *?G.Block) Error!void {
+        const types = t.p.module.typeDecls();
+        const scalar = if (subject.repr == .lane)
+            subject.repr.lane
+        else if (subject.type.source.isInt())
+            try t.read(V.scalar(subject.type.source).?, V.address(subject))
+        else
+            try t.read(V.enum_tag, try V.sumTag(&t.g, types, subject.type, V.address(subject)));
+        const lane = t.g.ty(scalar);
+        for (x.values, x.blocks[0..x.values.len]) |values, arm| {
+            const yes = try t.g.block();
+            const no = try t.g.block();
+            const first = try t.g.emit(lane, .{ .iconst = @truncate(@as(u128, @bitCast(values.min))) });
+            const fits = if (values.min == values.max) try V.equalLanes(&t.g, scalar, first) else blk: {
+                const at_least = try t.g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ first, scalar } } });
+                const upper = try t.g.block();
+                t.g.end(.{ .branch = .{ .cond = at_least, .yes = upper, .no = no } });
+                t.g.begin(upper);
+                const last = try t.g.emit(lane, .{ .iconst = @truncate(@as(u128, @bitCast(values.max))) });
+                break :blk try t.g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ scalar, last } } });
+            };
+            t.g.end(.{ .branch = .{ .cond = fits, .yes = yes, .no = no } });
+            t.g.begin(yes);
+            try t.matchArm(arm, join);
+            t.g.begin(no);
+        }
+    }
+
+    fn matchStrings(t: *Translate, subject: V.Value, x: C.Match, join: *?G.Block) Error!void {
+        if (x.values.len == 0) return;
+        const g = &t.g;
+        const a = g.a;
+        const entries = try a.alloc(G.Block, x.values.len);
+        var groups: std.AutoArrayHashMapUnmanaged(usize, std.ArrayList(usize)) = .empty;
+        for (x.values, entries, 0..) |value, *arm_block, i| {
+            arm_block.* = try g.block();
+            const bucket = try groups.getOrPut(a, x.strings[@intCast(value.min)].len);
+            if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+            try bucket.value_ptr.append(a, i);
+        }
+
+        const fallback = try g.block();
+        const layout = D.layout(t.p.module.typeDecls(), subject.type).?;
+        const home = V.address(subject);
+        const count = try layout.count(g, home);
+        for (groups.keys(), groups.values(), 0..) |length, arms, i| {
+            const same_length = if (length == 0) entries[arms.items[0]] else try g.block();
+            const next_length = if (i + 1 == groups.count()) fallback else try g.block();
+            const len = try g.emit(G.word, .{ .iconst = length });
+            g.end(.{ .branch = .{ .cond = try V.equalLanes(g, count, len), .yes = same_length, .no = next_length } });
+            if (length != 0) {
+                g.begin(same_length);
+                const run = try D.LiteralRun.begin(g, try layout.items(g, home), length);
+                for (arms.items, 0..) |arm, j| {
+                    const next = if (j + 1 == arms.items.len) fallback else try g.block();
+                    try run.branch(g, x.strings[@intCast(x.values[arm].min)], entries[arm], next);
+                    if (next != fallback) g.begin(next);
+                }
+            }
+            if (next_length != fallback) g.begin(next_length);
+        }
+
+        // Tests can be reordered because checked patterns are disjoint. Keep
+        // arm emission in occurrence order to consume the same checked facts.
+        for (entries, x.blocks[0..x.values.len]) |arm_block, arm| {
+            g.begin(arm_block);
+            try t.matchArm(arm, join);
+        }
+        g.begin(fallback);
     }
 
     fn matchArm(t: *Translate, arm: C.Block, join: *?G.Block) Error!void {
@@ -4108,8 +4163,12 @@ const Translate = struct {
         } else null;
         // The right operand may change or free the left operand's place
         // (`V.atTurn`). A null test's other operand is only a literal.
-        const left_input = try t.operandAtTurn(lhs, true, tag_input);
-        const right_input = try t.operandAtTurn(rhs, false, tag_input);
+        var left_literal: ?[]const u8 = null;
+        var right_literal: ?[]const u8 = null;
+        const string_eq = t.bounds and (op == .eq or op == .ne) and
+            t.cursor.value(@fromBackingInt(t.cursor.next)).type.source == .string;
+        const left_input = try t.operandAtTurn(lhs, true, tag_input, if (string_eq) &.{ .short_string = &left_literal } else null);
+        const right_input = try t.operandAtTurn(rhs, false, tag_input, if (string_eq) &.{ .short_string = &right_literal } else null);
         const x = left_input.value;
         const y = right_input.value;
         if (x.type.source.isOptional()) {
@@ -4138,10 +4197,40 @@ const Translate = struct {
             t.g.begin(done);
             return t.g.param(done, 0);
         }
-        if (op == .eq or op == .ne) return t.equalValues(t.p.keyOp(.equal, x.type.source), left_input, right_input, op == .eq, loc);
+        if (op == .eq or op == .ne) {
+            // Keep operand evaluation and its checked actions in order. The
+            // release pipeline removes the now-unused literal descriptor.
+            if (right_literal) |bytes| return t.equalStringLiteral(x, bytes, op == .eq);
+            if (left_literal) |bytes| return t.equalStringLiteral(y, bytes, op == .eq);
+            return t.equalValues(t.p.keyOp(.equal, x.type.source), left_input, right_input, op == .eq, loc);
+        }
         if (t.p.stringOrder(op, x.type)) |cmp| return V.compareStrings(&t.g, cmp, x, y);
         if (t.p.writtenOrder(op, x.type)) |order| return t.writtenOrder(order, left_input, right_input, loc);
         return t.binaryLanes(op, .{ x.repr.lane, y.repr.lane }, loc);
+    }
+
+    fn equalStringLiteral(t: *Translate, value: V.Value, bytes: []const u8, equal: bool) Error!G.Value {
+        const g = &t.g;
+        const layout = D.layout(t.p.module.typeDecls(), value.type).?;
+        const home = V.address(value);
+        const count = try layout.count(g, home);
+        const len = try g.emit(G.word, .{ .iconst = bytes.len });
+        if (bytes.len == 0) return g.emit(.bool_, .{ .compare = .{ .op = if (equal) .eq else .ne, .operands = .{ count, len } } });
+        const same_len = try V.equalLanes(g, count, len);
+        const compare = try g.block();
+        const hit = try g.block();
+        const miss = try g.block();
+        const done = try g.blockWith(&.{.bool_});
+        g.end(.{ .branch = .{ .cond = same_len, .yes = compare, .no = miss } });
+        g.begin(compare);
+        const run = try D.LiteralRun.begin(g, try layout.items(g, home), bytes.len);
+        try run.branch(g, bytes, hit, miss);
+        g.begin(hit);
+        try g.jumpWith(done, &.{try g.emit(.bool_, .{ .iconst = @intFromBool(equal) })});
+        g.begin(miss);
+        try g.jumpWith(done, &.{try g.emit(.bool_, .{ .iconst = @intFromBool(!equal) })});
+        g.begin(done);
+        return g.param(done, 0);
     }
 
     fn writtenOrder(t: *Translate, order: plan.Order, left: V.KeyInput, right: V.KeyInput, loc: G.Site) Error!G.Value {

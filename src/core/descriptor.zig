@@ -3,6 +3,7 @@
 const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const F = @import("../facts.zig");
+const target = @import("../target.zig");
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const Types = @typeInfo(@TypeOf(F.layout)).@"fn".param_types[0].?;
@@ -142,6 +143,55 @@ fn literalBytes(g: *G.Graph, bytes: []const u8) Error!G.Op {
     stored[bytes.len] = 0;
     return .{ .static_addr = .{ .bytes = stored, .alignment = 1 } };
 }
+
+/// A nonempty byte run on the taken edge of an exact length test. Its
+/// literals share the first load. Only a prefix hit compares the rest.
+pub const LiteralRun = struct {
+    items: G.Value,
+    head: G.Value,
+    len: usize,
+
+    const max_width = target.pointer_bits / 8;
+    pub const inline_limit = 2 * max_width;
+
+    pub fn begin(g: *G.Graph, items: G.Value, len: usize) Error!LiteralRun {
+        std.debug.assert(len != 0);
+        const width = std.math.floorPowerOfTwo(usize, @min(len, max_width));
+        const lane: G.Ty = .{ .int = .{ .bits = @intCast(width * 8), .signed = false } };
+        return .{ .items = items, .head = try V.read(g, lane, items), .len = len };
+    }
+
+    pub fn branch(run: LiteralRun, g: *G.Graph, bytes: []const u8, hit: G.Block, miss: G.Block) Error!void {
+        std.debug.assert(bytes.len == run.len);
+        const word = g.ty(run.head);
+        const width = word.bytes();
+        const prefix = try equalWord(g, run.head, bytes[0..width]);
+        if (run.len == width) {
+            g.end(.{ .branch = .{ .cond = prefix, .yes = hit, .no = miss } });
+            return;
+        }
+        const tail = try g.block();
+        g.end(.{ .branch = .{ .cond = prefix, .yes = tail, .no = miss } });
+        g.begin(tail);
+        const fits = if (run.len <= inline_limit) blk: {
+            // The second load may overlap the first, but ends at the last byte.
+            const offset = run.len - width;
+            const value = try V.read(g, word, try V.itemAddress(g, run.items, offset));
+            break :blk try equalWord(g, value, bytes[offset..]);
+        } else blk: {
+            const literal = try g.emit(.ptr, try literalBytes(g, bytes[width..]));
+            const items = try V.itemAddress(g, run.items, width);
+            const len = try g.emit(G.word, .{ .iconst = run.len - width });
+            break :blk try V.equalByteRuns(g, items, literal, len);
+        };
+        g.end(.{ .branch = .{ .cond = fits, .yes = hit, .no = miss } });
+    }
+
+    fn equalWord(g: *G.Graph, word: G.Value, bytes: []const u8) Error!G.Value {
+        const bits = std.mem.readVarInt(u64, bytes, if (target.little_endian) .little else .big);
+        return V.equalLanes(g, word, try g.emit(g.ty(word), .{ .iconst = bits }));
+    }
+};
 
 pub fn stringLiteral(g: *G.Graph, bytes: []const u8) Error!V.Home {
     // Each lane once, the pointer as a pointer: a word of zero under it would
