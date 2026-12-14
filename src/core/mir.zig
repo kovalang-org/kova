@@ -35,6 +35,8 @@ pub const ArgCursor = struct {
 /// register constraints do: what the selector writes alike on every target, where only
 /// the registers differ. A target with no pins for a form leaves its operands to allocation.
 pub const Form = enum {
+    switch_wide,
+    switch_index,
     /// Integer division: dividend, divisor; quotient or remainder.
     div,
     /// A shift by a register: value, count; result.
@@ -337,6 +339,7 @@ pub const Op = union(enum) {
         no: G.Block,
         cmp: ?union(enum) { int: Compare, float: FloatCompare } = null,
     },
+    switch_: *const Switch,
     exit_bounds: G.Block,
     /// Operands: the count, then the written end if any, then the written
     /// start and the end it is compared with if a start is written.
@@ -2408,6 +2411,71 @@ const UseCounts = struct {
     }
 };
 
+/// A multi-way dispatch reads one canonical integer. Its internal branches
+/// have no allocation edits; only the named successors are CFG edges.
+pub const Switch = struct {
+    cases: []const Case,
+    default: G.Block,
+    signed: bool,
+    dispatch: union(enum) {
+        search,
+        table: []const G.Block, // indexed from the first case
+        bits: []const Mask,
+    },
+
+    pub const Case = struct { bits: u64, to: G.Block }; // GPR-extended bits, in lane order
+    pub const Mask = struct { to: G.Block, bits: u64 = 0 };
+
+    pub fn bound(sw: Switch) u64 {
+        return sw.cases[sw.cases.len - 1].bits -% sw.cases[0].bits;
+    }
+};
+
+fn selectSwitch(m: *Func, int: G.Ty.Int, sw: G.Switch, forward: ?[]const G.Block) !void {
+    const default = if (forward) |f| f[@backingInt(sw.default())] else sw.default();
+    const cases = try m.a.alloc(Switch.Case, sw.keys.len);
+    var count: usize = 0;
+    var wide = false;
+    for (sw.keys, sw.targets[0..sw.keys.len]) |key, target| {
+        const to = if (forward) |f| f[@backingInt(target)] else target;
+        if (to == default) continue;
+        const bits = int.extend(key);
+        cases[count] = .{ .bits = bits, .to = to };
+        count += 1;
+        wide = wide or std.math.cast(i32, @as(i64, @bitCast(bits))) == null;
+    }
+    if (count == 0) return m.add(.{ .jump = default }, &.{}, null, 0);
+    const p = try m.a.create(Switch);
+    p.* = .{ .cases = cases[0..count], .default = default, .signed = int.signed, .dispatch = .search };
+    if (count >= 4) {
+        const width = p.bound();
+        const base = cases[0].bits;
+        if (width < 64) {
+            var masks: [2]Switch.Mask = undefined;
+            var used: usize = 0;
+            for (p.cases) |c| {
+                const mask = for (masks[0..used]) |*mask| {
+                    if (mask.to == c.to) break mask;
+                } else new: {
+                    if (used == masks.len) break;
+                    used += 1;
+                    masks[used - 1] = .{ .to = c.to };
+                    break :new &masks[used - 1];
+                };
+                mask.bits |= @as(u64, 1) << @intCast(c.bits -% base);
+            } else p.dispatch = .{ .bits = try m.a.dupe(Switch.Mask, masks[0..used]) };
+        }
+        if (p.dispatch == .search and width < 4096 and width < count * 5) {
+            const table = try m.a.alloc(G.Block, @intCast(width + 1));
+            @memset(table, default);
+            for (p.cases) |c| table[@intCast(c.bits -% base)] = c.to;
+            p.dispatch = .{ .table = table };
+        }
+    }
+    const pins: Pins = if (p.dispatch != .search) m.rules.pins.get(.switch_index) else if (wide) m.rules.pins.get(.switch_wide) else .{};
+    try m.add(.{ .switch_ = p }, &.{.{ .value = sw.value, .fixed = pins.uses[0] }}, null, pins.clobbers);
+}
+
 /// `forward`: where a jump to each block goes (`block_order.Layout`), if laid out.
 fn selectTerm(m: *Func, g: *const G.Graph, term: *const G.Term, adjacent: bool, use_counts: *?[]const u8, forward: ?[]const G.Block) !void {
     switch (term.*) {
@@ -2451,6 +2519,7 @@ fn selectTerm(m: *Func, g: *const G.Graph, term: *const G.Term, adjacent: bool, 
             }
             try m.add(.{ .branch = .{ .yes = b.yes, .no = b.no } }, &.{inReg(b.cond)}, null, 0);
         },
+        .switch_ => |sw| try selectSwitch(m, g.ty(sw.value).int, sw, forward),
         .ret => |v| if (g.shape.foreign)
             try cReturn(m, g, v)
         else

@@ -63,6 +63,21 @@ pub const Ty = union(enum) {
         bits: u8,
         signed: bool,
 
+        pub fn mask(i: Int) u64 {
+            return @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - i.bits));
+        }
+
+        /// Monotone unsigned key for the lane's signed or unsigned order.
+        pub fn orderKey(i: Int, bits: u64) u64 {
+            return if (i.signed) bits ^ (@as(u64, 1) << @intCast(i.bits - 1)) else bits;
+        }
+
+        pub fn extend(i: Int, bits: u64) u64 {
+            if (!i.signed) return bits;
+            const sign = @as(u64, 1) << @intCast(i.bits - 1);
+            return (bits ^ sign) -% sign;
+        }
+
         pub fn min(i: Int) i128 {
             return if (i.signed) -(@as(i128, 1) << @intCast(i.bits - 1)) else 0;
         }
@@ -378,6 +393,16 @@ pub fn mapTerm(term: Term, m: anytype, a: ?std.mem.Allocator) std.mem.Allocator.
     return switch (term) {
         .jump => |e| .{ .jump = .{ .to = m.block(e.to), .args = try mapValues(e.args, m, a) } },
         .branch => |b| .{ .branch = .{ .cond = m.value(b.cond), .yes = m.block(b.yes), .no = m.block(b.no) } },
+        .switch_ => |sw| blk: {
+            const value = m.value(sw.value);
+            const keys = if (a) |alloc| try alloc.dupe(u64, sw.keys) else sw.keys;
+            const targets = if (a) |alloc| try alloc.alloc(Block, sw.targets.len) else null;
+            for (sw.targets, 0..) |to, k| {
+                const mapped = m.block(to);
+                if (targets) |out| out[k] = mapped;
+            }
+            break :blk .{ .switch_ = .{ .value = value, .keys = keys, .targets = targets orelse sw.targets } };
+        },
         .check => |c| .{ .check = .{ .pred = mapCheck(c.pred, m), .success = m.block(c.success), .failure = m.block(c.failure), .fatal = c.fatal } },
         .ret => |r| .{ .ret = if (r) |v| m.value(v) else null },
         .panic => |p| .{ .panic = .{ .site = p.site, .reason = switch (p.reason) {
@@ -444,12 +469,95 @@ pub const Edge = struct { to: Block, args: []const Value = &.{} };
 /// Fast allocation passes every argument of an edge through a register. A
 /// budget, not a refusal: a producer with more values keeps the rest in cells.
 pub const max_params = 8;
+pub const Switch = struct {
+    value: Value,
+    /// Lane-width bits, unique and sorted in the lane's integer order.
+    keys: []const u64,
+    /// One destination per key, then the default. A CFG walk reads this slice
+    /// without touching the keys or allocating a list of successors.
+    targets: []const Block,
+
+    pub fn default(sw: Switch) Block {
+        return sw.targets[sw.keys.len];
+    }
+
+    pub fn sort(keys: []u64, targets: []Block, int: Ty.Int) void {
+        std.mem.sortContext(0, keys.len, struct {
+            keys: []u64,
+            targets: []Block,
+            int: Ty.Int,
+
+            pub fn lessThan(s: @This(), a: usize, b: usize) bool {
+                return s.int.orderKey(s.keys[a]) < s.int.orderKey(s.keys[b]);
+            }
+
+            pub fn swap(s: @This(), a: usize, b: usize) void {
+                std.mem.swap(u64, &s.keys[a], &s.keys[b]);
+                std.mem.swap(Block, &s.targets[a], &s.targets[b]);
+            }
+        }{ .keys = keys, .targets = targets, .int = int });
+    }
+};
 pub const Term = union(enum) {
     jump: Edge,
     branch: struct { cond: Value, yes: Block, no: Block },
+    switch_: Switch,
     check: struct { pred: Check, success: Block, failure: Block, fatal: bool = true },
     ret: ?Value,
     panic: Panic,
+
+    /// Calls `visit.edge(to)` for each successor, in `successors` order. A hot
+    /// walk takes this form: inlined, a jump's or two-way terminator's edges
+    /// stay straight-line code and only a switch loops, where a slice of
+    /// successors costs every block a store, a reload and a loop.
+    pub inline fn eachSuccessor(t: *const Term, visit: anytype) VisitResult(@TypeOf(visit)) {
+        switch (t.*) {
+            .jump => |e| try visit.edge(e.to),
+            .branch => |br| {
+                try visit.edge(br.yes);
+                try visit.edge(br.no);
+            },
+            .check => |c| {
+                try visit.edge(c.success);
+                try visit.edge(c.failure);
+            },
+            .switch_ => |sw| for (sw.targets) |to| try visit.edge(to),
+            .panic, .ret => {},
+        }
+    }
+
+    fn VisitResult(comptime V: type) type {
+        const S = switch (@typeInfo(V)) {
+            .pointer => |p| p.child,
+            else => V,
+        };
+        return @typeInfo(@TypeOf(S.edge)).@"fn".return_type.?;
+    }
+
+    /// The successor at `k` in `successors` order, null past the last.
+    pub inline fn successorAt(t: *const Term, k: u32) ?Block {
+        return switch (t.*) {
+            .jump => |e| if (k == 0) e.to else null,
+            .branch => |br| if (k == 0) br.yes else if (k == 1) br.no else null,
+            .check => |c| if (k == 0) c.success else if (k == 1) c.failure else null,
+            .switch_ => |sw| if (k < sw.targets.len) sw.targets[k] else null,
+            .panic, .ret => null,
+        };
+    }
+
+    pub inline fn successors(t: *const Term, short: *[2]Block) []const Block {
+        switch (t.*) {
+            .jump => |e| {
+                short[0] = e.to;
+                return short[0..1];
+            },
+            .branch => |br| short.* = .{ br.yes, br.no },
+            .check => |c| short.* = .{ c.success, c.failure },
+            .switch_ => |sw| return sw.targets,
+            .panic, .ret => return short[0..0],
+        }
+        return short;
+    }
 };
 pub const Storage = struct {
     size: u32,

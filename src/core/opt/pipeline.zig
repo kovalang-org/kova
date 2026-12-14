@@ -27,6 +27,7 @@ const verify_each = @import("builtin").mode == .debug or @import("build_options"
 pub const Config = struct {
     passes: std.EnumSet(Pass) = .empty,
     dev_operators: bool = false,
+    literal_switches: bool = false,
     simplify: Simplify.Parts = .{},
     select_reductions: bool = false,
     select_branch_bools: bool = false,
@@ -53,7 +54,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"open-frame-leaves" = true, .@"known-joins" = true, .@"branch-bools" = true }, .select_reductions = true, .select_branch_bools = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"open-frame-leaves" = true, .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -61,6 +62,7 @@ pub const Config = struct {
     pub fn parse(c: *Config, text: []const u8) error{UnknownPass}!void {
         c.passes = .empty;
         c.dev_operators = false;
+        c.literal_switches = false;
         c.select_reductions = false;
         c.select_branch_bools = false;
         c.defer_copy = false;
@@ -112,6 +114,8 @@ pub const Config = struct {
                 c.tagged_return_home = true;
             } else if (std.mem.eql(u8, word, "record-result-home")) {
                 c.record_result_home = true;
+            } else if (std.mem.eql(u8, word, "literal-switches")) {
+                c.literal_switches = true;
             } else if (std.meta.stringToEnum(Pass, word)) |pass| {
                 c.passes.insert(pass);
             } else if (std.mem.startsWith(u8, word, "simplify.")) {

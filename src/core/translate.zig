@@ -3999,6 +3999,26 @@ const Translate = struct {
         } else t.noFallthrough(id, .scope_end);
     }
 
+    fn matchSwitch(t: *Translate, tag: G.Value, x: C.Match, join: *?G.Block) Error!void {
+        const int = t.g.ty(tag).int;
+        const keys = try t.g.a.alloc(u64, x.values.len);
+        const targets = try t.g.a.alloc(G.Block, keys.len + 1);
+        for (keys, targets[0..keys.len], x.values) |*key, *to, v| {
+            key.* = @as(u64, @truncate(@as(u128, @bitCast(v.min)))) & int.mask();
+            to.* = try t.g.block();
+        }
+        const other = try t.g.block();
+        targets[keys.len] = other;
+        t.g.end(.{ .switch_ = .{ .value = tag, .keys = keys, .targets = targets } });
+        // Emit the arms in facts order before sorting the dispatch keys.
+        for (targets[0..keys.len], x.blocks[0..keys.len]) |to, arm| {
+            t.g.begin(to);
+            try t.matchArm(arm, join);
+        }
+        G.Switch.sort(keys, targets, int);
+        t.g.begin(other);
+    }
+
     fn matchScalars(t: *Translate, subject: V.Value, x: C.Match, join: *?G.Block) Error!void {
         const types = t.p.module.typeDecls();
         const scalar = if (subject.repr == .lane)
@@ -4008,6 +4028,16 @@ const Translate = struct {
         else
             try t.read(V.enum_tag, try V.sumTag(&t.g, types, subject.type, V.address(subject)));
         const lane = t.g.ty(scalar);
+        // A chain tests keys in source order, one compare each, and the
+        // processor predicts a chain whose common keys come first; a switch
+        // costs every key one dispatch, a table's an indirect jump that waits
+        // on a load. Only a match with many keys gains. A chain also keeps
+        // each test's facts visible to the scalar passes.
+        if (t.p.optimise.literal_switches and x.values.len >= switch_keys and lane == .int) {
+            for (x.values) |v| {
+                if (v.min != v.max) break;
+            } else return t.matchSwitch(scalar, x, join);
+        }
         for (x.values, x.blocks[0..x.values.len]) |values, arm| {
             const yes = try t.g.block();
             const no = try t.g.block();
@@ -4026,6 +4056,10 @@ const Translate = struct {
             t.g.begin(no);
         }
     }
+
+    /// The fewest explicit keys a literal match switches on: tuned on the
+    /// benchmark rows (src/design/core-lowering.md, "Translate once, consume values").
+    const switch_keys = 12;
 
     fn matchStrings(t: *Translate, subject: V.Value, x: C.Match, join: *?G.Block) Error!void {
         if (x.values.len == 0) return;

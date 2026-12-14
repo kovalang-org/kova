@@ -775,6 +775,12 @@ const Body = struct {
         switch (t) {
             .jump => |edge| try w.print("  br label %b{d}\n", .{n(edge.to)}),
             .branch => |br| try w.print("  br i1 %v{d}, label %b{d}, label %b{d}\n", .{ n(br.cond), n(br.yes), n(br.no) }),
+            .switch_ => |sw| {
+                const width = b.g.ty(sw.value).int.bits;
+                try w.print("  switch i{d} %v{d}, label %b{d} [\n", .{ width, n(sw.value), n(sw.default()) });
+                for (sw.keys, sw.targets[0..sw.keys.len]) |key, to| try w.print("    i{d} {d}, label %b{d}\n", .{ width, key, n(to) });
+                try w.writeAll("  ]\n");
+            },
             .check => |c| {
                 const cond = b.temp();
                 switch (c.pred) {

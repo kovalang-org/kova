@@ -6,6 +6,7 @@ const abi = @import("abi.zig");
 const A = @import("allocate.zig");
 const L = @import("liveness.zig");
 const Frame = @import("frame.zig");
+const JumpTables = @import("jump_table.zig");
 const PcTable = @import("pc_table.zig");
 const image = @import("../native/image.zig");
 const enc = @import("../native/x86_64/encode.zig");
@@ -329,6 +330,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 try e.jumpOn(if (inverted) br.no else br.yes, flags, inverted);
                 if (!inverted and m.blocks[@backingInt(br.no)] != next_index) try e.jump(br.no, null);
             },
+            .switch_ => |sw| try e.dispatch(sw, X.gpr(src[0]), next_index),
             .exit_bounds => |failure| {
                 try e.e.alu(.cmp, X.gpr(src[0]), X.gpr(src[1]));
                 try e.jump(failure, .above_equal);
@@ -431,6 +433,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     }
     if (e.report_body) |*body| try body.block(a, @backingInt(report_block), report_start, e.e.code.items.len, L.weight(depth[@backingInt(report_block)]));
     const body_alignment = try e.padLoops(p.inner_loops, addresses);
+    try e.tables.patch(e.data.items, m.blocks, addresses);
     for (e.jumps.items) |j| enc.Encoder.patchRelative(e.e.code.items, j.at, addresses[m.blocks[@backingInt(j.to)].?]) catch @panic("core: branch displacement");
     if (e.report_body) |*body| {
         for (0..layout.spill_count) |slot| try body.spill(a, e.spillOffset(@intCast(slot)), 8);
@@ -485,6 +488,7 @@ const Emit = struct {
     pc: PcTable.Calls,
     report_body: ?report.Body = null,
     jumps: std.ArrayList(struct { at: usize, to: G.Block }) = .empty,
+    tables: JumpTables = .{},
     data: std.ArrayList(u8) = .empty,
     data_alignment: u32 = 1,
     literals: std.AutoHashMapUnmanaged(struct { bits: u64, width: enc.FloatWidth }, usize) = .empty,
@@ -650,6 +654,7 @@ const Emit = struct {
             }
         }.moved;
         for (w.jumps.items) |*j| j.at = moved(pads.items, j.at, true);
+        for (w.tables.list.items) |*t| t.anchor = moved(pads.items, t.anchor, true);
         for (w.fixups.items) |*f| if (f.section == 0) {
             f.offset = moved(pads.items, f.offset, true);
         };
@@ -668,6 +673,74 @@ const Emit = struct {
     fn jump(w: *Emit, to: G.Block, cond: ?enc.Cond) !void {
         try w.jumps.append(w.e.a, .{ .at = if (cond) |c| try w.e.jcc(c) else try w.e.relative(&.{0xe9}), .to = to });
     }
+    fn dispatch(w: *Emit, sw: *const M.Switch, lhs: Reg, next: u32) !void {
+        const fallthrough = w.m.blocks[@backingInt(sw.default)] == next;
+        const base = sw.cases[0].bits;
+        const index = if (base == 0) lhs else .r10;
+        switch (sw.dispatch) {
+            .search => return w.search(sw, lhs, sw.cases, fallthrough),
+            .bits, .table => {
+                // Subtract modulo the GPR width, then range-check unsigned.
+                const bias: i64 = @bitCast(0 -% base);
+                if (base != 0) if (std.math.cast(i32, bias)) |disp| {
+                    try w.e.leaAddress(.r10, .{ .base = lhs, .disp = disp });
+                } else {
+                    try w.e.imm(.r11, base);
+                    try w.e.mov(.r10, lhs);
+                    try w.e.alu(.sub, .r10, .r11);
+                };
+                try w.e.aluImm(.cmp, index, @intCast(sw.bound()));
+                try w.jump(sw.default, .above);
+            },
+        }
+        switch (sw.dispatch) {
+            .search => unreachable,
+            .bits => |masks| {
+                for (masks) |mask| {
+                    try w.e.imm(.r11, mask.bits);
+                    try w.e.bitTest(.r11, index);
+                    try w.jump(mask.to, .below);
+                }
+                if (!fallthrough) try w.jump(sw.default, null);
+            },
+            .table => |targets| {
+                const offset = try JumpTables.reserve(w.e.a, &w.data, &w.data_alignment, targets.len);
+                try w.symbolAddress(.r11, try w.dataSymbol(offset, targets.len * 4));
+                try w.e.laneAddress(true, .r10, .{ .base = .r11, .index = index, .shift = 2 }, 32, true);
+                const anchor = w.e.code.items.len;
+                const lea = try w.e.ripAddress(.r11, false);
+                try enc.Encoder.patchRelative(w.e.code.items, lea, anchor);
+                try w.e.alu(.add, .r10, .r11);
+                try w.e.jumpRegister(.r10);
+                try w.tables.add(w.e.a, offset, anchor, targets);
+            },
+        }
+    }
+
+    fn switchCompare(w: *Emit, lhs: Reg, bits: u64) !void {
+        if (std.math.cast(i32, @as(i64, @bitCast(bits)))) |imm| return w.e.aluImm(.cmp, lhs, imm);
+        try w.e.imm(.r11, bits);
+        try w.e.alu(.cmp, lhs, .r11);
+    }
+
+    fn search(w: *Emit, sw: *const M.Switch, lhs: Reg, cases: []const M.Switch.Case, fallthrough: bool) error{OutOfMemory}!void {
+        if (cases.len <= 3) {
+            for (cases) |c| {
+                try w.switchCompare(lhs, c.bits);
+                try w.jump(c.to, .equal);
+            }
+            if (!fallthrough) try w.jump(sw.default, null);
+            return;
+        }
+        const mid = cases.len / 2;
+        try w.switchCompare(lhs, cases[mid].bits);
+        try w.jump(cases[mid].to, .equal);
+        const right = try w.e.jcc(if (sw.signed) .greater else .above);
+        try w.search(sw, lhs, cases[0..mid], false);
+        w.e.patch(right) catch @panic("core: switch displacement");
+        try w.search(sw, lhs, cases[mid + 1 ..], fallthrough);
+    }
+
     fn jumpOn(w: *Emit, to: G.Block, flags: Condition, inverted: bool) !void {
         // x86 condition codes come in complement pairs.
         const cond: enc.Cond = @fromBackingInt(@backingInt(flags.cond) ^ @intFromBool(inverted));

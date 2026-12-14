@@ -654,15 +654,29 @@ fn emit(p: *Planner, params: []const Params, keep: []const bool) A.Error!G.Graph
             if (k != none and !try rewrite(p, &w, &undo, inst.*, p.accesses.items[k])) continue;
             try w.write(inst.result, &inst.op);
         }
-        var buf: [2]G.Block = undefined;
-        var values: [2][G.max_params]G.Value = undefined;
-        var args: [2][]const G.Value = .{ &.{}, &.{} };
-        for (Ix.successors(basic.term.?, &buf), 0..) |to, j| {
+        const term = basic.term.?;
+        var short: [2]G.Block = undefined;
+        const targets = term.successors(&short);
+        var small: [2][]const G.Value = undefined;
+        var local: [2][G.max_params]G.Value = undefined;
+        const args = if (targets.len <= small.len) small[0..targets.len] else many: {
+            for (targets) |to| if (params[n(to)].slice().len != 0) break :many try a.alloc([]const G.Value, targets.len);
+            try w.end(term, &.{});
+            continue;
+        };
+        var last: usize = 0;
+        for (targets, args, 0..) |to, *arg, j| {
             const ids = params[n(to)].slice();
-            for (ids, values[j][0..ids.len]) |id, *arg| arg.* = p.cells.items[id].value.?;
-            args[j] = values[j][0..ids.len];
+            if (ids.len == 0) {
+                arg.* = &.{};
+                continue;
+            }
+            const values = if (j < local.len) local[j][0..ids.len] else try a.alloc(G.Value, ids.len);
+            for (ids, values) |id, *v| v.* = p.cells.items[id].value.?;
+            arg.* = values;
+            last = j + 1;
         }
-        try w.end(basic.term.?, args);
+        try w.end(term, args[0..last]);
     }
     // A receipt whose words now come from the input home names it as their base.
     for (p.repoint.bases.items) |base| {

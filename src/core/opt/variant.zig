@@ -148,8 +148,8 @@ pub const Store = struct {
         for (ix.rpo) |b| {
             const term = g.basic(b).term.?;
             if (term == .panic and (term.panic.reason != .message or term.panic.site.inherited)) return null;
-            var buf: [2]G.Block = undefined;
-            for (Ix.successors(term, &buf)) |to| if (ix.rank[n(to)] <= ix.rank[n(b)]) return null;
+            var short: [2]G.Block = undefined;
+            for (term.successors(&short)) |to| if (ix.rank[n(to)] <= ix.rank[n(b)]) return null;
         }
         // Bound retained literals per leaf, not per image: unrelated
         // operators must not change which calls a development body splices.
@@ -174,8 +174,8 @@ pub const Store = struct {
             const basic = g.basic(b);
             const term = basic.term.?;
             returns = returns or term == .ret;
-            var buf: [2]G.Block = undefined;
-            for (Ix.successors(term, &buf)) |to| {
+            var short: [2]G.Block = undefined;
+            for (term.successors(&short)) |to| {
                 // A backward edge not dominated by its target enters a cycle
                 // from two sides. Don't import irreducible control flow.
                 if (ix.rank[n(to)] <= ix.rank[n(b)] and !ix.dominates(to, b)) return null;

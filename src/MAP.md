@@ -206,6 +206,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`heap_check.zig`](core/heap_check.zig) — The checked std heap recipes reject NaN before acquiring an item or run.
 - [`index.zig`](core/index.zig) — One index of a frozen core graph, shared by the verifier and the optimiser's passes: definitions, predecessors, reverse postorder and dominator intervals; `analyse` adds use counts, loop headers and closed slots.
 - [`intrinsic.zig`](core/intrinsic.zig) — Compiler-supplied leaf entries.
+- [`jump_table.zig`](core/jump_table.zig) — Reserve fragment-local read-only words and fill their code deltas after layout.
 - [`liveness.zig`](core/liveness.zig) — Control flow and liveness of selected instructions.
 - [`llvm.zig`](core/llvm.zig) — Print verified scalar core as LLVM IR.
 - [`mir.zig`](core/mir.zig) — Immutable selected instructions.

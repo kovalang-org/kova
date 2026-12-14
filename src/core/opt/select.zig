@@ -93,7 +93,7 @@ pub fn run(a: A, ix: *const Ix.Index, reductions: bool, branch_bools: bool, sele
         if (b != .entry) w.g.begin(w.m.block(b));
         try writeInsts(&w, edits, b);
         switch (edit.action) {
-            .keep => try w.end(g.basic(b).term.?, .{ &.{}, &.{} }),
+            .keep => try w.end(g.basic(b).term.?, &.{}),
             .choice => |choice| {
                 const v = try writeSelect(&w, edits, b, choice.ty);
                 if (choice.to) |to| try w.g.jumpWith(w.m.block(to), &.{v}) else w.g.end(.{ .ret = v });

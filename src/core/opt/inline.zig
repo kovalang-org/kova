@@ -338,8 +338,8 @@ fn loopBlocks(a: A, ix: *const Ix.Index) A.Error![]const bool {
     var work: std.ArrayList(G.Block) = .empty;
     var left = 8 * (ix.rpo.len + ix.pred_list.len);
     for (ix.rpo) |tail| {
-        var buf: [2]G.Block = undefined;
-        for (Ix.successors(g.basic(tail).term.?, &buf)) |head| {
+        var short: [2]G.Block = undefined;
+        for ((g.basic(tail).term.?).successors(&short)) |head| {
             if (!ix.dominates(head, tail)) continue;
             if (loops.len == 0) {
                 loops = try a.alloc(bool, g.blocks.items.len);
@@ -401,7 +401,7 @@ fn emit(a: A, strings: A, ix: *const Ix.Index, cuts: []Cut) A.Error!G.Graph {
         w.m.blocks = tails;
         for (old.insts.items[i .. basic.start + basic.count]) |*inst| try w.write(inst.result, &inst.op);
         w.m.blocks = heads; // incoming edges go to the original block's head
-        try w.end(basic.term.?, .{ &.{}, &.{} });
+        try w.end(basic.term.?, &.{});
     }
     w.m.blocks = tails;
     return w.finish();

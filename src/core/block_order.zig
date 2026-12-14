@@ -52,6 +52,13 @@ pub fn layout(a: std.mem.Allocator, g: *const G.Graph, starts: []bool) !Layout {
                 if (b != 0 and starts[b] and x.count == 0 and x.params.len == 0 and j.args.len == 0) try jumps_on.append(a, @intCast(b));
             },
             .branch => |br| cyclic = cyclic or @backingInt(br.yes) <= b or @backingInt(br.no) <= b,
+            .switch_ => |sw| {
+                if (cyclic) continue;
+                for (sw.targets) |to| if (@backingInt(to) <= b) {
+                    cyclic = true;
+                    break;
+                };
+            },
             .check => |c| {
                 if (!c.fatal) exit[@backingInt(c.failure)] = true;
                 cyclic = cyclic or @backingInt(c.success) <= b or (!c.fatal and @backingInt(c.failure) <= b);
@@ -116,11 +123,8 @@ fn order(a: std.mem.Allocator, g: *const G.Graph, starts: []const bool, forward:
             at = @backingInt(c.success);
         }
         last[b] = at;
-        switch (blocks[at].term.?) {
-            .jump => |j| try addEdge(a, &succ, starts, forward[@backingInt(j.to)]),
-            .branch => |br| for ([_]G.Block{ br.yes, br.no }) |to| try addEdge(a, &succ, starts, forward[@backingInt(to)]),
-            else => {},
-        }
+        var short: [2]G.Block = undefined;
+        for (blocks[at].term.?.successors(&short)) |to| try addEdge(a, &succ, starts, forward[@backingInt(to)]);
     }
     succ_start[n] = @intCast(succ.items.len);
 

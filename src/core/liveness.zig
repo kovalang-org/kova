@@ -81,6 +81,10 @@ pub const Cfg = struct {
             switch (m.insts.items[c.end[k] - 1].op) {
                 .jump => |t| try succ.append(a, index[@backingInt(t)]),
                 .branch => |b| try succ.appendSlice(a, &.{ index[@backingInt(b.yes)], index[@backingInt(b.no)] }),
+                .switch_ => |sw| {
+                    for (sw.cases) |c_| try succ.append(a, index[@backingInt(c_.to)]);
+                    try succ.append(a, index[@backingInt(sw.default)]);
+                },
                 else => {},
             }
             while (exit_at.items.len < succ.items.len) try exit_at.append(a, none);

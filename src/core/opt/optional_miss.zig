@@ -127,8 +127,8 @@ const Walk = struct {
                 .overwrite => continue :next,
                 .none, .write => {},
             };
-            var buf: [2]G.Block = undefined;
-            for (Ix.successors(block.term.?, &buf)) |to| {
+            var short: [2]G.Block = undefined;
+            for (block.term.?.successors(&short)) |to| {
                 if (w.seen[n(to)] == stamp) continue;
                 w.seen[n(to)] = stamp;
                 w.queue[len] = to;
@@ -158,7 +158,7 @@ fn rewrite(a: A, ix: *const Ix.Index, edits: []const Edit) A.Error!G.Graph {
             }
             next += 1;
         }
-        try w.end(block.term.?, .{ &.{}, &.{} });
+        try w.end(block.term.?, &.{});
     }
     return w.finish();
 }

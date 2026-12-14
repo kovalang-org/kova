@@ -43,7 +43,7 @@ pub fn layout(a: A, terms: []const ?G.Term, merge: bool) A.Error!Layout {
     const reached = try a.alloc(bool, count);
     @memset(reached, false);
     const post = try a.alloc(G.Block, count);
-    const Frame = struct { block: G.Block, next: u2 = 0 };
+    const Frame = struct { block: G.Block, next: u32 = 0 };
     const stack = try a.alloc(Frame, count);
     var first = count;
     var depth: usize = 1;
@@ -51,19 +51,16 @@ pub fn layout(a: A, terms: []const ?G.Term, merge: bool) A.Error!Layout {
     reached[0] = true;
     while (depth != 0) {
         const frame = &stack[depth - 1];
-        var buf: [2]G.Block = undefined;
-        const succ = Ix.successors(terms[n(frame.block)].?, &buf);
-        if (frame.next == succ.len) {
-            depth -= 1;
-            first -= 1;
-            post[first] = frame.block;
-        } else {
-            const to = succ[frame.next];
+        if ((&terms[n(frame.block)].?).successorAt(frame.next)) |to| {
             frame.next += 1;
             if (reached[n(to)]) continue;
             reached[n(to)] = true;
             stack[depth] = .{ .block = to };
             depth += 1;
+        } else {
+            depth -= 1;
+            first -= 1;
+            post[first] = frame.block;
         }
     }
     var out: Layout = .{ .rpo = post[first..], .reached = reached, .merged = try a.alloc(bool, count) };
@@ -71,10 +68,7 @@ pub fn layout(a: A, terms: []const ?G.Term, merge: bool) A.Error!Layout {
     if (!merge) return out;
     const preds = try a.alloc(u32, count);
     @memset(preds, 0);
-    for (out.rpo) |b| {
-        var buf: [2]G.Block = undefined;
-        for (Ix.successors(terms[n(b)].?, &buf)) |to| preds[n(to)] += 1;
-    }
+    for (out.rpo) |b| (&terms[n(b)].?).eachSuccessor(&CountPreds{ .preds = preds }) catch unreachable;
     for (out.rpo) |b| {
         const term = terms[n(b)].?;
         if (term != .jump) continue;
@@ -108,6 +102,14 @@ pub const Map = struct {
         const out = m.blocks[n(b)];
         std.debug.assert(n(out) != Ix.unset);
         return out;
+    }
+};
+
+const CountPreds = struct {
+    preds: []u32,
+
+    pub fn edge(c: *const CountPreds, to: G.Block) error{}!void {
+        c.preds[n(to)] += 1;
     }
 };
 
@@ -176,32 +178,41 @@ pub const Writer = struct {
     }
 
     /// `args` are extra parameters' operands, in output IDs, by successor.
-    /// A branch cannot carry them directly, so it targets a private jump.
-    pub fn end(w: *Writer, term: G.Term, args: [2][]const G.Value) A.Error!void {
+    /// Only a jump carries values; other edges with args get private jumps.
+    pub fn end(w: *Writer, term: G.Term, args: []const []const G.Value) A.Error!void {
         var out = try G.mapTerm(term, &w.m, w.g.a);
-        switch (out) {
-            .jump => |*j| if (args[0].len != 0) {
-                const all = try w.g.a.alloc(G.Value, j.args.len + args[0].len);
-                @memcpy(all[0..j.args.len], j.args);
-                @memcpy(all[j.args.len..], args[0]);
-                j.args = all;
-            },
-            .branch => |*br| {
-                const targets = [2]G.Block{ br.yes, br.no };
-                for ([_]*G.Block{ &br.yes, &br.no }, args) |to, values| {
-                    if (values.len != 0) to.* = try w.g.block();
-                }
-                w.g.end(out);
-                for ([_]G.Block{ out.branch.yes, out.branch.no }, targets, args) |via, to, values| {
-                    if (values.len == 0) continue;
-                    w.g.begin(via);
-                    try w.g.jumpWith(to, values);
-                }
-                return;
-            },
-            else => std.debug.assert(args[0].len == 0 and args[1].len == 0),
+        if (args.len == 0) {
+            w.g.end(out);
+            return;
+        }
+        if (out == .jump) {
+            const j = &out.jump;
+            const all = try w.g.a.alloc(G.Value, j.args.len + args[0].len);
+            @memcpy(all[0..j.args.len], j.args);
+            @memcpy(all[j.args.len..], args[0]);
+            j.args = all;
+            w.g.end(out);
+            return;
+        }
+        for (args, 0..) |values, k| {
+            if (values.len == 0) continue;
+            const to = switch (out) {
+                .branch => |*br| if (k == 0) &br.yes else &br.no,
+                .switch_ => |sw| &@constCast(sw.targets)[k],
+                else => unreachable,
+            };
+            to.* = try w.g.block();
         }
         w.g.end(out);
+        var old_short: [2]G.Block = undefined;
+        var new_short: [2]G.Block = undefined;
+        const old_edges = term.successors(&old_short);
+        const new_edges = out.successors(&new_short);
+        for (args, old_edges[0..args.len], new_edges[0..args.len]) |values, to, via| {
+            if (values.len == 0) continue;
+            w.g.begin(via);
+            try w.g.jumpWith(w.m.block(to), values);
+        }
     }
 
     pub fn finish(w: *Writer) A.Error!G.Graph {
@@ -263,7 +274,7 @@ pub fn emit(a: A, old: *const G.Graph, terms: []const ?G.Term, lay: Layout, acti
                 b = term.jump.to;
                 continue;
             }
-            try w.end(term, .{ &.{}, &.{} });
+            try w.end(term, &.{});
             break;
         }
     }

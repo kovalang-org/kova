@@ -90,7 +90,7 @@ pub fn run(a: A, ix: *Ix.Index, count: *u32) A.Error!?G.Graph {
                 w.bind(inst.result.?, if (read.swap) try w.g.emit(ty, .{ .byte_swap = loaded }) else loaded);
             } else try w.write(inst.result, &inst.op);
         }
-        try w.end(block.term.?, .{ &.{}, &.{} });
+        try w.end(block.term.?, &.{});
     }
     return try w.finish();
 }

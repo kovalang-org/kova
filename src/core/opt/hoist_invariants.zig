@@ -250,7 +250,7 @@ const Plan = struct {
                     counts.reused += 1;
                 },
             };
-            try w.end(basic.term.?, .{ &.{}, &.{} });
+            try w.end(basic.term.?, &.{});
         }
         return w.finish();
     }

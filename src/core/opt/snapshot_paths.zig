@@ -43,7 +43,7 @@ pub fn run(a: A, ix: *Ix.Index, resolver: anytype, lane_loads: bool, counts: *Co
             try w.write(row.result, &row.op);
         }
         if (try s.endInto(&w, b, basic.term.?)) continue;
-        try w.end(basic.term.?, .{ &.{}, &.{} });
+        try w.end(basic.term.?, &.{});
     }
     return try w.finish();
 }

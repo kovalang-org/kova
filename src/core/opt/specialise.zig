@@ -114,7 +114,7 @@ pub fn run(a: A, ix: *Ix.Index, resolver: anytype, counts: *Counts) !?G.Graph {
                 try w.write(inst.result, &op);
             } else try w.write(inst.result, &inst.op);
         }
-        try w.end(basic.term.?, .{ &.{}, &.{} });
+        try w.end(basic.term.?, &.{});
     }
     return try w.finish();
 }

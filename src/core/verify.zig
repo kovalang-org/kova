@@ -619,6 +619,7 @@ pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, im
                 if (!same(v.use(arg), g.ty(g.param(edge.to, k)))) return error.InvalidEdge;
             },
             .branch => |br| require(v.use(br.cond) == .bool_),
+            .switch_ => |sw| if (!validSwitch(sw, v.use(sw.value))) return error.InvalidEdge,
             .ret => |ret| require(std.meta.eql(g.shape.result, if (ret) |id| @as(?G.Ty, v.use(id)) else null)),
             .panic => |p| switch (p.reason) {
                 .index => |idx| require(same(v.pair(idx), G.word)),
@@ -706,6 +707,17 @@ fn namesLine(site: ?G.Site) bool {
 fn n(id: anytype) u32 {
     return @backingInt(id);
 }
+fn validSwitch(sw: G.Switch, ty: G.Ty) bool {
+    if (ty != .int or sw.keys.len == 0 or sw.targets.len != sw.keys.len + 1) return false;
+    var previous: ?u64 = null;
+    for (sw.keys) |bits| {
+        const key = ty.int.orderKey(bits);
+        if (bits > ty.int.mask() or (previous != null and previous.? >= key)) return false;
+        previous = key;
+    }
+    return true;
+}
+
 fn require(ok: bool) void {
     if (!ok) fail("invalid graph");
 }
@@ -1079,6 +1091,41 @@ test "a jump passes one argument of each parameter's type to a block reached onl
         const bad = try edgeGraph(a, mutate);
         try std.testing.expectError(error.InvalidEdge, body(&bad, &.{}, &.{}, 0, 0, 0));
         context = .{};
+    }
+}
+
+test "a switch takes a sorted unique integer key per parameterless case edge" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lane: G.Ty = .{ .int = .{ .bits = 8, .signed = true } };
+    for ([_]enum { good, bool_value, duplicate, unsigned_order, wide, missing_default, no_cases, parameter }{
+        .good, .bool_value, .duplicate, .unsigned_order, .wide, .missing_default, .no_cases, .parameter,
+    }) |kind| {
+        var g = try G.Graph.init(a, .{ .params = &.{if (kind == .bool_value) .bool_ else lane}, .result = null });
+        const arm = try g.block();
+        const other = try g.blockWith(if (kind == .parameter) &.{lane} else &.{});
+        const keys: []const u64 = switch (kind) {
+            .duplicate => &.{ 255, 255 },
+            .unsigned_order => &.{ 0, 255 },
+            .wide => &.{ 255, 256 },
+            .no_cases => &.{},
+            else => &.{ 255, 0 },
+        };
+        const targets = [_]G.Block{ arm, arm, other };
+        g.end(.{ .switch_ = .{
+            .value = @fromBackingInt(0),
+            .keys = keys,
+            .targets = if (kind == .missing_default) &.{ arm, other } else &targets,
+        } });
+        g.begin(arm);
+        g.end(.{ .ret = null });
+        g.begin(other);
+        g.end(.{ .ret = null });
+        if (kind == .good) try body(&g, &.{}, &.{}, 0, 0, 0) else {
+            try std.testing.expectError(error.InvalidEdge, body(&g, &.{}, &.{}, 0, 0, 0));
+            context = .{};
+        }
     }
 }
 

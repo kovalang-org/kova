@@ -228,7 +228,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     // Decide before discovery so disabled specialisation does not collect
     // callback lanes in the plan.
     const Optimise = @import("opt/pipeline.zig").Config;
-    var optimise: Optimise = if (r.release) .release else .{ .dev_operators = layouts.error_traces and !heap and sanitizer == .none };
+    var optimise: Optimise = if (r.release) .release else .{ .dev_operators = layouts.error_traces and !heap and sanitizer == .none, .literal_switches = true };
     if (env.get("KOVA_INTERNAL_OPT")) |text| optimise.parse(text) catch {
         try stderr.print("error: KOVA_INTERNAL_OPT: `{s}` is not `off` or a comma-separated list of passes, rules and switches\n", .{text});
         return 1;

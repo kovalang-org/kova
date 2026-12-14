@@ -1131,6 +1131,7 @@ PROGRAM_TESTS = (
     ('tests/cases/native/dev_core_lox_value_transfer', 1),
 )
 NUMERIC_TESTS = (
+    ('tests/cases/control-flow/dev_core_switch', 6),
     ('tests/cases/native/dev_core_string_order', 2),
     ('tests/cases/native/dev_core_float_classify', 1),
     ('tests/cases/native/core_f32_numeric', 4),

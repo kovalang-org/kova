@@ -509,6 +509,12 @@ pub const Encoder = struct {
         try e.word(base | @as(u32, @intFromBool(load)) << 22 | @as(u32, scaled) << 15 | rt2.n() << 10 | rn.n() << 5 | rt.n());
     }
 
+    /// `adr rd, .`: the address of this instruction.
+    pub fn here(e: *Encoder, rd: Reg) !void {
+        e.dest(rd);
+        try e.word(0x10000000 | rd.n());
+    }
+
     /// `adrp rd, page`: the 4 KiB page of an address, PC-relative, from a fixup.
     pub fn adrp(e: *Encoder, rd: Reg) !usize {
         e.dest(rd);

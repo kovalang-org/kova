@@ -662,6 +662,10 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
                     try flow.into(c.index[@backingInt(b.yes)], &regs);
                     try flow.into(c.index[@backingInt(b.no)], &regs);
                 },
+                .switch_ => |sw| {
+                    for (sw.cases) |case| try flow.into(c.index[@backingInt(case.to)], &regs);
+                    try flow.into(c.index[@backingInt(sw.default)], &regs);
+                },
                 else => {},
             }
         }

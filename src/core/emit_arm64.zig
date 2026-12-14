@@ -20,6 +20,7 @@ const G = @import("graph.zig");
 const M = @import("mir.zig");
 const A = @import("allocate.zig");
 const Frame = @import("frame.zig");
+const JumpTables = @import("jump_table.zig");
 const PcTable = @import("pc_table.zig");
 const image = @import("../native/image.zig");
 const a64 = @import("../native/arm64/encode.zig");
@@ -331,6 +332,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                     }
                     if (!inverted and m.blocks[@backingInt(br.no)] != next_index) try e.jump(br.no, null);
                 },
+                .switch_ => |sw| try e.dispatch(sw, phys(src[0]), next_index),
                 .exit_nonzero => |f| try e.jumpZero(f, false, phys(src[0])),
                 .exit_limit => |f| {
                     try e.compareImm(phys(src[0]), f.bound);
@@ -539,6 +541,11 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             if (long) return unsupported(gap, "a body past a branch's 128 MiB");
             continue :encode;
         };
+        for (e.local_jumps.items) |j| a64.Encoder.patch(e.e.code.items, j[0], j[1]) catch {
+            if (long) return unsupported(gap, "a body past a branch's 128 MiB");
+            continue :encode;
+        };
+        try e.tables.patch(e.data.items, m.blocks, addresses);
         e.symbols.items[0] = .{ .linkage = .{ .global = .{ .name = name, .range = .{ .section = 0, .size = e.e.code.items.len } } } };
         const code: image.Section = .{ .permissions = .code, .alignment = .@"16", .bytes = try out.dupe(u8, e.e.code.items) };
         const table: ?[]const u8 = if (m.trace != .none) try PcTable.row(out, .{
@@ -654,6 +661,8 @@ const Emit = struct {
     /// Every conditional branch to a block as the inverted one over a `b`.
     long: bool,
     jumps: std.ArrayList(struct { at: usize, to: G.Block }) = .empty,
+    tables: JumpTables = .{},
+    local_jumps: std.ArrayList([2]usize) = .empty,
     data: std.ArrayList(u8) = .empty,
     data_alignment: u32 = 1,
     /// The data's word holding the hash seed's address, once a read needs it (`hashSeed`).
@@ -1021,6 +1030,69 @@ const Emit = struct {
             return w.e.patchHere(over) catch unreachable;
         };
         try w.jumps.append(w.e.a, .{ .at = if (c) |x| try w.e.branchIf(x) else try w.e.branch(false), .to = to });
+    }
+
+    fn dispatch(w: *Emit, sw: *const M.Switch, lhs: Reg, next: u32) !void {
+        const fallthrough = w.m.blocks[@backingInt(sw.default)] == next;
+        const base = sw.cases[0].bits;
+        const index = if (base == 0) lhs else .x17;
+        switch (sw.dispatch) {
+            .search => return w.search(sw, lhs, sw.cases, fallthrough),
+            .bits, .table => {
+                if (base != 0) try w.addImm(.x17, lhs, @bitCast(0 -% base));
+                try w.compareImm(index, sw.bound());
+                try w.jump(sw.default, .hi);
+            },
+        }
+        switch (sw.dispatch) {
+            .search => unreachable,
+            .bits => |masks| {
+                for (masks) |mask| {
+                    try w.e.imm(.x16, mask.bits);
+                    try w.e.shiftReg(.x, .lsr, .x16, .x16, index);
+                    try w.e.logicImm(.ands, .x, Reg.zr, .x16, 1);
+                    try w.jump(mask.to, .ne);
+                }
+                if (!fallthrough) try w.jump(sw.default, null);
+            },
+            .table => |targets| {
+                const offset = try JumpTables.reserve(w.e.a, &w.data, &w.data_alignment, targets.len);
+                try w.symbolAddress(.x16, try w.dataSymbol(offset, targets.len * 4));
+                try w.e.memoryIndexed(.load_signed, .b4, .x17, .x16, index, true);
+                const anchor = w.e.at();
+                try w.e.here(.x16);
+                try w.e.arith(.add, .x, .x17, .x16, .x17, .lsl, 0);
+                try w.e.branchRegister(false, .x17);
+                try w.tables.add(w.e.a, offset, anchor, targets);
+            },
+        }
+    }
+
+    fn search(w: *Emit, sw: *const M.Switch, lhs: Reg, cases: []const M.Switch.Case, fallthrough: bool) error{OutOfMemory}!void {
+        if (cases.len <= 3) {
+            for (cases) |c| {
+                try w.compareImm(lhs, c.bits);
+                try w.jump(c.to, .eq);
+            }
+            if (!fallthrough) try w.jump(sw.default, null);
+            return;
+        }
+        const mid = cases.len / 2;
+        try w.compareImm(lhs, cases[mid].bits);
+        try w.jump(cases[mid].to, .eq);
+        // The local subtree can be large, even in a function whose arm
+        // targets are close. In long mode use an inverted short branch.
+        const more: a64.Cond = if (sw.signed) .gt else .hi;
+        const right = if (w.long) blk: {
+            const left = try w.e.branchIf(more.invert());
+            const right = try w.e.branch(false);
+            w.e.patchHere(left) catch unreachable;
+            break :blk right;
+        } else try w.e.branchIf(more);
+        try w.search(sw, lhs, cases[0..mid], false);
+        // Patched with the same short/long retry as branches to arm blocks.
+        try w.local_jumps.append(w.e.a, .{ right, w.e.at() });
+        try w.search(sw, lhs, cases[mid + 1 ..], fallthrough);
     }
 
     /// `cbz` (or `cbnz` when `nonzero`) to a block.

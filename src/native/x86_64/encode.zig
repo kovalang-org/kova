@@ -144,6 +144,15 @@ pub const Encoder = struct {
         return e.emitRelative(&.{ rex(true, dst, .rax), if (got) 0x8b else 0x8d, modrm(0, dst, .rbp) });
     }
 
+    pub fn jumpRegister(e: *Encoder, reg: Reg) Allocator.Error!void {
+        try e.emit(&.{ rex(false, .rax, reg), 0xff, modrm(3, .rsp, reg) });
+    }
+
+    /// The bit indexed by `index` (modulo 64) goes to carry.
+    pub fn bitTest(e: *Encoder, bits: Reg, index: Reg) Allocator.Error!void {
+        try e.emit(&.{ rex(true, index, bits), 0x0f, 0xa3, modrm(3, index, bits) });
+    }
+
     pub fn callRegister(e: *Encoder, reg: Reg) Allocator.Error!void {
         e.require(call_writes);
         try e.emit(&.{ rex(false, .rax, reg), 0xff, modrm(3, .rdx, reg) });

@@ -126,12 +126,9 @@ pub const Index = struct {
                 },
                 else => _ = G.mapOp(i.op, &uses, null) catch unreachable,
             };
-            const term = basic.term.?;
-            _ = G.mapTerm(term, &uses, null) catch unreachable;
-            var succ: [2]G.Block = undefined;
-            for (successors(term, &succ)) |to| if (ix.dominates(to, b)) {
-                ix.header[n(to)] = true;
-            };
+            const term = &g.blocks.items[n(b)].term.?;
+            _ = G.mapTerm(term.*, &uses, null) catch unreachable;
+            term.eachSuccessor(&Headers{ .ix = ix, .from = b }) catch unreachable;
         }
         for (g.item_bounds.items) |item| {
             uses.count(item.pointer);
@@ -162,6 +159,15 @@ pub const Index = struct {
     pub fn constant(ix: *const Index, v: G.Value) ?u64 {
         const o = ix.op(v) orelse return null;
         return if (o.* == .iconst) o.iconst else null;
+    }
+};
+
+const Headers = struct {
+    ix: *Index,
+    from: G.Block,
+
+    pub fn edge(h: *const Headers, to: G.Block) error{}!void {
+        if (h.ix.dominates(to, h.from)) h.ix.header[n(to)] = true;
     }
 };
 
@@ -198,17 +204,11 @@ pub fn build(a: A, g: *const G.Graph, fault: *Fault) Error!Index {
     for (defs[0..inputs]) |*d| d.* = .{ .block = .entry, .order = 0 };
     const pred_start = try a.alloc(u32, count + 1);
     @memset(pred_start, 0);
-    for (g.blocks.items, 0..) |b, i| {
-        const term = b.term orelse continue;
+    for (g.blocks.items, 0..) |*b, i| {
+        const term = if (b.term) |*t| t else continue;
         fault.* = .{ .block = @intCast(i), .order = b.count +| 1 };
-        var succ: [2]G.Block = undefined;
-        for (successors(term, &succ)) |to| {
-            if (to == .entry or n(to) >= count or g.basic(to).term == null) return error.InvalidGraph;
-            // Only a jump passes arguments, one per parameter of its target.
-            const passed = if (term == .jump) term.jump.args.len else 0;
-            if (g.basic(to).params.len != passed) return error.InvalidEdge;
-            pred_start[n(to) + 1] += 1;
-        }
+        // Only a jump passes arguments, one per parameter of its target.
+        try term.eachSuccessor(&CountEdge{ .g = g, .passed = if (term.* == .jump) term.jump.args.len else 0, .pred_start = pred_start });
         // Parameters are defined on entry to their block, before its first instruction.
         if (b.params.len > G.max_params or (i == 0 and b.params.len != 0)) return error.InvalidEdge;
         if (b.params.start > defs.len or b.params.len > defs.len - b.params.start) return error.InvalidGraph;
@@ -228,12 +228,9 @@ pub fn build(a: A, g: *const G.Graph, fault: *Fault) Error!Index {
     for (1..count + 1) |i| pred_start[i] += pred_start[i - 1];
     const pred_list = try a.alloc(G.Block, pred_start[count]);
     const fill = try a.dupe(u32, pred_start[0..count]);
-    for (g.blocks.items, 0..) |b, i| {
-        var succ: [2]G.Block = undefined;
-        for (successors(b.term orelse continue, &succ)) |to| {
-            pred_list[fill[n(to)]] = @fromBackingInt(@intCast(i));
-            fill[n(to)] += 1;
-        }
+    for (g.blocks.items, 0..) |*b, i| {
+        const term = if (b.term) |*t| t else continue;
+        term.eachSuccessor(&FillEdge{ .from = @fromBackingInt(@intCast(i)), .pred_list = pred_list, .fill = fill }) catch unreachable;
     }
     const rank = try a.alloc(u32, count);
     @memset(rank, unset);
@@ -261,21 +258,34 @@ pub fn build(a: A, g: *const G.Graph, fault: *Fault) Error!Index {
     return ix;
 }
 
-pub fn successors(term: G.Term, out: *[2]G.Block) []const G.Block {
-    switch (term) {
-        .jump => |edge| {
-            out[0] = edge.to;
-            return out[0..1];
-        },
-        .branch => |br| out.* = .{ br.yes, br.no },
-        .check => |c| out.* = .{ c.success, c.failure },
-        .panic, .ret => return out[0..0],
+const CountEdge = struct {
+    g: *const G.Graph,
+    passed: usize,
+    pred_start: []u32,
+
+    pub fn edge(c: *const CountEdge, to: G.Block) Error!void {
+        const count = c.g.blocks.items.len;
+        if (to == .entry or n(to) >= count) return error.InvalidGraph;
+        const target = &c.g.blocks.items[n(to)];
+        if (target.term == null) return error.InvalidGraph;
+        if (target.params.len != c.passed) return error.InvalidEdge;
+        c.pred_start[n(to) + 1] += 1;
     }
-    return out[0..2];
-}
+};
+
+const FillEdge = struct {
+    from: G.Block,
+    pred_list: []G.Block,
+    fill: []u32,
+
+    pub fn edge(f: *const FillEdge, to: G.Block) error{}!void {
+        f.pred_list[f.fill[n(to)]] = f.from;
+        f.fill[n(to)] += 1;
+    }
+};
 
 fn reversePostorder(a: A, g: *const G.Graph, rank: []u32) ![]G.Block {
-    const Frame = struct { block: G.Block, next: u2 = 0 };
+    const Frame = struct { block: G.Block, next: u32 = 0 };
     const stack = try a.alloc(Frame, rank.len);
     const post = try a.alloc(G.Block, rank.len);
     var first = post.len;
@@ -284,19 +294,16 @@ fn reversePostorder(a: A, g: *const G.Graph, rank: []u32) ![]G.Block {
     rank[0] = 0;
     while (depth != 0) {
         const frame = &stack[depth - 1];
-        var next: [2]G.Block = undefined;
-        const succ = successors(g.basic(frame.block).term.?, &next);
-        if (frame.next == succ.len) {
-            depth -= 1;
-            first -= 1;
-            post[first] = frame.block;
-        } else {
-            const to = succ[frame.next];
+        if ((&g.blocks.items[n(frame.block)].term.?).successorAt(frame.next)) |to| {
             frame.next += 1;
             if (rank[n(to)] != unset) continue;
             rank[n(to)] = 0;
             stack[depth] = .{ .block = to };
             depth += 1;
+        } else {
+            depth -= 1;
+            first -= 1;
+            post[first] = frame.block;
         }
     }
     const rpo = post[first..];

@@ -31,8 +31,8 @@ pub fn build(a: A, ix: *const Ix.Index, callee: G.Entry, facts: *const F.Body, t
         const b = p.blocks.items[at];
         const term = old.basic(b).term.?;
         cheap = cheap or term == .ret;
-        var buf: [2]G.Block = undefined;
-        for (Ix.successors(term, &buf)) |to| {
+        var short: [2]G.Block = undefined;
+        for (term.successors(&short)) |to| {
             if (ix.rank[n(to)] <= ix.rank[n(b)]) return null;
             if (std.mem.indexOfScalar(G.Block, p.blocks.items, to) != null) continue;
             if (!p.add(to)) slow = true;

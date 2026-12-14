@@ -319,7 +319,7 @@ pub fn run(a: A, ix: *Ix.Index, resolver: anytype, count: *u32) !?G.Graph {
             }
             try w.write(row.result, &row.op);
         }
-        try w.end(basic.term.?, .{ &.{}, &.{} });
+        try w.end(basic.term.?, &.{});
     }
     return try w.finish();
 }

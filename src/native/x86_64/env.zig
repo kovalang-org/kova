@@ -93,6 +93,8 @@ pub const rules: M.Rules = .{
         .conversion = .{ .uses = .{ rax, null }, .clobbers = rcx.bit() },
         .conversion_to_f32 = .{ .uses = .{ rax, null }, .clobbers = rcx.bit() | rdx.bit() },
         .conversion_from_float = .{ .uses = .{ rax, null }, .clobbers = rcx.bit() | xmm0.bit() | xmm1.bit() },
+        .switch_wide = .{ .uses = .{ rax, null }, .clobbers = r11.bit() },
+        .switch_index = .{ .uses = .{ rax, null }, .clobbers = r10.bit() | r11.bit() },
         .limit_wide = .{ .uses = .{ rax, null }, .clobbers = rcx.bit() },
         .int_to_float = .{ .uses = .{ rax, null } },
         .int_to_float_wide = .{ .uses = .{ rax, null }, .clobbers = rax.bit() | rcx.bit() },
