@@ -29,9 +29,12 @@ def matrix_rule():
     rule = re.search(r'^ +runner: >-\n +\$\{\{ fromJSON\((.*?)\) \}\}$', text, re.M | re.S)
     assert names and rule, 'tests.yml: no job-name lookup or matrix rule'
     runners = r"'(\[[^']*\])'"
+    def outside(m):
+        lanes = set(json.loads(m[1]))
+        return lambda only: bool(only) and only not in lanes
+
     shapes = {rf"startsWith\(inputs\.only, '([^']+)'\) && {runners}": lambda m: lambda only: only.startswith(m[1]),
-              rf"inputs\.only == '([^']+)' && {runners}": lambda m: lambda only: only == m[1],
-              rf'inputs\.only && {runners}': lambda m: bool,
+              rf"inputs\.only && !contains\(fromJSON\({runners}\), inputs\.only\) && {runners}": outside,
               runners: lambda m: lambda only: True}
     terms = []
     for term in (' '.join(t.split()) for t in rule[1].split('||')):

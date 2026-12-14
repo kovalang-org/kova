@@ -21,7 +21,9 @@ BUILD_CHECKS = {'python-tests', 'check-docs', 'debug-units', 'release-units', 't
 # needs here only what starts its command.
 TARGET_CHECKS = {'linux-arm64', 'linux-arm64-16k', 'macos-arm64'}
 # The native suites also check what they build and run themselves, without the x86-64 Linux tool list.
-EVERY_MACHINE = {'runtime-conformance', 'std-pack-build', 'std-pack', 'std-pack-diff', 'std-prefix-diff'}
+# tests.yml uses the same set to select runners for a single lane.
+EVERY_MACHINE = {'fragment-cache', 'incremental', 'runtime-conformance', 'std-pack-build', 'std-pack',
+                 'std-pack-diff', 'std-prefix-diff'}
 ALONE = TARGET_CHECKS | EVERY_MACHINE
 # GNU time and timeout, which each of a run's commands runs under: the system's on Linux, Homebrew's (g-prefixed)
 # on macOS.

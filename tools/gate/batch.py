@@ -733,6 +733,7 @@ def plan(cfg, support):
     besides the commit and the baselines they compare with: `full` reuses a lane `main` passed with an
     equal row (`lane_rows`)."""
     lanes, full = cfg['lanes'], cfg.get('full')
+    release_build = (True, 'ReleaseSafe -Dverify-lowered=true kova and case runner')
     rows = {
         'zig-fmt': (True, 'zig fmt --check on tracked Zig files outside vendor/'),
         'debug-units': (True, 'Debug units; installs the Debug kova and runner for kova-check'),
@@ -740,7 +741,7 @@ def plan(cfg, support):
             ['gate/ and tools/ Python unit tests, private references in every file, every lint'] +
             [f'{folder}: {"; ".join(why)}' for folder, why in python_suites(cfg).items()])),
         'kova-check': (True, '`kova check` of every selected case on the Debug kova'),
-        'release-build': (True, 'ReleaseSafe -Dverify-lowered=true kova and case runner'),
+        'release-build': release_build,
         'case-containment': (True, 'cgroup v2 delegation'),
         'threaded-fixture': None,  # below: only for the lanes that run it
         'case-classes': (True, 'case inventory'),
@@ -833,6 +834,10 @@ def plan(cfg, support):
         rows = {lane: (run, why) if lane in needed
                 else (False, '--only ' + only) for lane, (run, why) in rows.items()}
     rows.update((lane, (False, why)) for lane, (run, _) in rows.items() if run and (why := not_here(lane)))
+    # The native ReleaseSafe build is also needed wherever one of its consumers runs.
+    if not rows['release-build'][0] and any(run and 'release-build' in prerequisites(lane, full=full)
+                                            for lane, (run, _) in rows.items()):
+        rows['release-build'] = release_build
     if taken := cfg.get('reuse'):
         rows.update(dict.fromkeys(taken['lanes'], (False, 'reused from main ' + Path(taken['directory']).name[:12])))
     return rows
@@ -1455,9 +1460,11 @@ def kova_check(g, prefix, scope, lane='kova-check'):
         if lane == 'fragment-cache':
             # Exercise std's store keys in the case sweep as well as the separate probe.
             env['KOVA_INTERNAL_NO_STD_PACK'] = '1'
-    step = g.run(lane, 'containment', [runner, '--check-cgroups'])
-    failures = step.errors() or ([] if 'cases: cgroup v2 containment ready' in step.summary
-                                 else ['missing cgroup v2 containment confirmation'])
+    failures = []
+    if sys.platform == 'linux':
+        step = g.run(lane, 'containment', [runner, '--check-cgroups'])
+        failures = step.errors() or ([] if 'cases: cgroup v2 containment ready' in step.summary
+                                     else ['missing cgroup v2 containment confirmation'])
     if not failures:
         receipt = g.artifacts / lane / 'cases.jsonl'
         step = g.run(lane, 'run', [runner, kova, g.root / 'tests/cases', f'--jobs={CASE_JOBS}',

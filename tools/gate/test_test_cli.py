@@ -1306,14 +1306,21 @@ class GatePlan(unittest.TestCase):
         rows = plan(cfg, Support(test_slow=True, probe_tier=True))
         # Its lane, and what every machine runs of its own.
         self.assertEqual({lane for lane, (run, _) in rows.items() if run},
-                         {'macos-arm64', 'runtime-conformance', 'std-pack-build', 'std-pack', 'std-pack-diff', 'std-prefix-diff'})
+                         {'macos-arm64', 'release-build', 'fragment-cache', 'incremental', 'runtime-conformance',
+                          'std-pack-build', 'std-pack', 'std-pack-diff', 'std-prefix-diff'})
         self.assertIsNone(batch_not_here('runtime-conformance'))
         self.assertRegex(rows['macos-arm64'][1], r'^the ordinary pass of every case on this machine, .*the TLS suites '
                                                  r'that run on macOS$')
+        for lane in ('fragment-cache', 'incremental'):
+            with self.subTest(lane):
+                only = configure('full', lane, Diff(()), Path('/missing.jsonl'))
+                rows = plan(only, Support(test_slow=True, probe_tier=True))
+                self.assertEqual({name for name, (run, _) in rows.items() if run}, {'release-build', lane})
         # main: a sample of the cases, which REPORT.md's head says.
         main = configure('main', 'macos-arm64', Diff(()), Path('/missing.jsonl'))
         rows = plan(main, Support(test_slow=True, probe_tier=True))
         self.assertFalse(any(run for lane, (run, _) in rows.items() if lane.startswith('std-')))
+        self.assertFalse(rows['release-build'][0])
         self.assertRegex(rows['macos-arm64'][1],
                          r'^the ordinary pass of a sample of the cases \(each pass over 3 a subject')
         self.assertEqual(sample_lines(main, ['macos-arm64', 'runtime-conformance'])[0], '')
@@ -1675,18 +1682,25 @@ class TargetLane(unittest.TestCase):
 
 
 class KovaCheck(unittest.TestCase):
-    def test_fragment_cache_sweep_checks_std_body_keys_like_its_store_probe(self):
+    def test_fragment_cache_sweep_checks_std_body_keys_and_requires_cgroups_only_on_linux(self):
         lane = 'fragment-cache'
-        with TemporaryDirectory() as tmp:
-            g = Gate(Path(tmp), {}, 'commit')
-            steps = [Step(lane, label, 0, 1, 1, [line]) for label, line in (
-                ('store', 'fragment cache: linked'), ('containment', 'cases: cgroup v2 containment ready'),
-                ('run', 'check cases: 1 cases, 0 failed'))]
-            (g.artifacts / lane).mkdir()
-            (g.artifacts / lane / 'cases.jsonl').write_text('{"case":"hello","class":"eligible","status":"pass"}\n')
-            with patch.object(g, 'run', side_effect=steps) as run:
-                self.assertTrue(kova_check(g, g.prefix, {'hello'}, lane))
-            self.assertEqual(run.call_args.kwargs['env'].get('KOVA_INTERNAL_NO_STD_PACK'), '1')
+        scratch = self.enterContext(TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp'))
+        for platform in ('linux', 'darwin'):
+            with self.subTest(platform):
+                directory = Path(scratch) / platform
+                directory.mkdir()
+                g = Gate(directory, {}, 'commit')
+                steps = [('store', 'fragment cache: linked')]
+                if platform == 'linux':
+                    steps.append(('containment', 'cases: cgroup v2 containment ready'))
+                steps.append(('run', 'check cases: 1 cases, 0 failed'))
+                (g.artifacts / lane).mkdir()
+                (g.artifacts / lane / 'cases.jsonl').write_text('{"case":"hello","class":"eligible","status":"pass"}\n')
+                with (patch('batch.sys.platform', platform), patch.object(g, 'run', side_effect=[
+                        Step(lane, label, 0, 1, 1, [line]) for label, line in steps]) as run):
+                    self.assertTrue(kova_check(g, g.prefix, {'hello'}, lane))
+                self.assertEqual([call.args[1] for call in run.call_args_list], [label for label, _ in steps])
+                self.assertEqual(run.call_args.kwargs['env'].get('KOVA_INTERNAL_NO_STD_PACK'), '1')
 
     def test_sweeps_the_scope_on_the_debug_runner_and_reads_every_row(self):
         for statuses, verdict in [({'a': 'pass', 'b': 'not-run'}, 'pass'), ({'a': 'pass', 'b': 'fail'}, 'FAIL')]:
@@ -1704,7 +1718,8 @@ class KovaCheck(unittest.TestCase):
                     failed = list(statuses.values()).count('fail')
                     return Step(lane, label, int(bool(failed)), 1, 1, [f'check cases: 2 cases, {failed} failed'])
 
-                with patch.object(g, 'run', side_effect=run), redirect_stdout(io.StringIO()):
+                with (patch('batch.sys.platform', 'linux'), patch.object(g, 'run', side_effect=run),
+                      redirect_stdout(io.StringIO())):
                     kova_check(g, Path('/debug'), {'a', 'b'})
                 self.assertEqual(g.verdicts['kova-check'][0], verdict)
                 label, argv, kwargs = calls[1]

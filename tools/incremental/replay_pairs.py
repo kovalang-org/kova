@@ -170,6 +170,11 @@ def witness(case, before, after):
         shared(':main', check=True)
         if not any(r.name == 'C|probe' for r in after.rows.values()):
             raise RuntimeError('missing export adapter fragment for probe')
+        # The written and PIC forms may emit identical bytes, but must not share a fragment key.
+        main_keys = [{k for k, r in d.rows.items() if 'N4:main' in r.name} for d in (before, after)]
+        if not all(main_keys) or main_keys[0] & main_keys[1]:
+            raise RuntimeError('expected a different main fragment key for PIC')
+        return
     if case == 'ctx-use':
         shared(':value', check=True)
         if before.warnings != ('unused-function',) or after.warnings:
@@ -190,7 +195,7 @@ def witness(case, before, after):
         'N1-cleanup-ids': 'N4:main', 'recursive-visit': 'N4:main',
         'optional-default': 'N4:main', 'generic-default': 'N4:main', 'witness-display': 'N4:show',
         'ctx-comment-top': 'N4:pick', 'ctx-line-above': 'N5:total', 'ctx-file-renamed': 'N2:at',
-        'ctx-file-order': 'N2:at', 'ctx-system-link': 'N4:main', 'ctx-header': 'N4:main',
+        'ctx-file-order': 'N2:at', 'ctx-header': 'N4:main',
         'ctx-use': 'N4:main', 'path dependency': 'N4:pick',
     }[case])
 
@@ -254,16 +259,20 @@ def fixed(kova):
                 raise RuntimeError(f'{desc}: expected complete invalidation')
             yield desc, results.compare(left, right)
         yield 'trim in test vs build', results.compare(tests, build)
-    with tempfile.TemporaryDirectory() as tmp:
-        pkg = Path(tmp) / 'pkg'
-        copy_package(ROOT / 'tests/cases/c-abi/c_call_mark_handoff', pkg)
-        before = results.dump(kova, pkg, 'build')
-        write(pkg, {'src/a.kova': 'pub fn added() u32 {\n    return 3\n}\n'})
-        after = results.dump(kova, pkg, 'build')
-        wrappers = [key for key, row in before.rows.items() if row.name.startswith('core blocking|') and row.name.endswith('3:hop')]
-        if before.image != 'pic' or len(wrappers) != 2 or not all(key in after.rows for key in wrappers):
-            raise RuntimeError('missing or renumbered blocking C wrapper')
-        yield 'blocking C wrapper after unrelated declaration', results.compare(before, after)
+    if sys.platform == 'linux':
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / 'pkg'
+            copy_package(ROOT / 'tests/cases/c-abi/c_call_mark_handoff', pkg)
+            before = results.dump(kova, pkg, 'build')
+            write(pkg, {'src/a.kova': 'pub fn added() u32 {\n    return 3\n}\n'})
+            after = results.dump(kova, pkg, 'build')
+            wrappers = [key for key, row in before.rows.items()
+                        if row.name.startswith('core blocking|') and row.name.endswith('3:hop')]
+            if before.image != 'pic' or len(wrappers) != 2 or not all(key in after.rows for key in wrappers):
+                raise RuntimeError('missing or renumbered blocking C wrapper')
+            yield 'blocking C wrapper after unrelated declaration', results.compare(before, after)
+    else:
+        print('incremental: skipped blocking C wrapper comparison (requires the Linux epoll backend)', flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         write(root, {'libs/nums/kova.toml': holes.NUMS, 'libs/nums/src/nums.kova': holes.NUMS_SRC})
@@ -449,14 +458,22 @@ def cache_probe(kova):
     print('check cache: linked')
 
 
+def require_fragment_hit(p, label):
+    if not re.search(r'^package world: .* fragments [1-9]\d* hit \d+ written$', p.stderr, re.M):
+        raise RuntimeError(f'{label}: no package fragment hits: {p.stderr}')
+
+
 def generated_entry_probe(kova, root, env):
     """Introduce generated entries after caching callers of the original ones."""
     def check(pkg, edit):
-        def fragments(cache):
+        def fragments(cache, *, reuse=False):
             path = root / 'rows'
             options = dict(env, KOVA_CACHE=cache, KOVA_INTERNAL_RESULT_HASHES=str(path),
                            KOVA_INTERNAL_RESULT_HASHES_ONLY='1')
-            subprocess.run([kova, 'test', '.'], cwd=pkg, env=options, capture_output=True, check=True, timeout=60)
+            p = subprocess.run([kova, 'test', '.'], cwd=pkg, env=options, capture_output=True, text=True,
+                               check=True, timeout=60)
+            if reuse:
+                require_fragment_hit(p, pkg.name)
             return [line for line in path.read_text().splitlines() if line.startswith('frag\t')]
 
         fragments('1')
@@ -464,6 +481,9 @@ def generated_entry_probe(kova, root, env):
         fresh = fragments('0')
         if not fresh or fresh != fragments('1'):
             raise RuntimeError(f'{pkg.name}: cached test fragments differ after adding an entry')
+        # Adding entries can change the world key. The next run must replay its fragments.
+        if fresh != fragments('1', reuse=True):
+            raise RuntimeError(f'{pkg.name}: replayed test fragments differ after adding an entry')
 
     # The C compiler must check constants even if the only body using one hits.
     constants = root / 'constants'
@@ -474,6 +494,8 @@ def generated_entry_probe(kova, root, env):
         p = subprocess.run([kova, 'build', '.'], cwd=constants, env=env, capture_output=True, text=True, timeout=60)
         if p.returncode != 1 or 'error[c-disagree]' not in p.stderr:
             raise RuntimeError(f'{mode} C constant check: {p}')
+        if mode == 'warm':
+            require_fragment_hit(p, 'C constant check')
 
     # The same assertion is needed for constants in deferred std patterns.
     # Force a system link and make the C compiler see a different value.
@@ -493,15 +515,17 @@ done
 exec cc "$@"
 '''})
     opts = dict(env, CC=f'sh {constants}/disagree.sh')
-    opts.pop('KOVA_INTERNAL_CACHE_STATS', None)
     for mode in ('cold', 'warm'):
         p = subprocess.run([kova, 'build', '.'], cwd=constants, env=opts, capture_output=True, text=True, timeout=60)
         if p.returncode != 1 or 'error[c-disagree]' not in p.stderr or 'c::KOVA_PASSWORD_KDF_OK' not in p.stderr:
             raise RuntimeError(f'{mode} std constant check: {p}')
+        diagnostics = re.sub(r'^(?:fragment cache|package world|package delta): .*\n', '', p.stderr, flags=re.M)
         if mode == 'cold':
-            cold = p.stderr
-        elif p.stderr != cold:
-            raise RuntimeError(f'std constant diagnostics changed: {cold!r} vs {p.stderr!r}')
+            cold = diagnostics
+        else:
+            require_fragment_hit(p, 'std constant check')
+            if diagnostics != cold:
+                raise RuntimeError(f'std constant diagnostics changed: {cold!r} vs {diagnostics!r}')
 
     # A second test using real I/O introduces a blocking wrapper and runner.
     blocking = root / 'blocking'
@@ -616,6 +640,8 @@ fn main() u8 {{
                                    capture_output=True, text=True, timeout=60)
                 if p.returncode:
                     raise RuntimeError(f'{case}, verify={verify}: {p}')
+                if verify == '1':
+                    require_fragment_hit(p, case)
                 # Four package summaries, including main. The first written
                 # build must recreate all six fragments; verification then
                 # compares them.
@@ -626,13 +652,18 @@ fn main() u8 {{
         root = Path(tmp) / 'overload'
         before, after, _ = holes.operator_edits()['operator-overload']
         duplicate = {'pkg/src/extra.kova': 'fn (a: Score) * (b: u16) Score {\n    return Score{ v: a.v * u8(b) }\n}\n'}
-        for edit, status in ((before, 18), (after, 19), (duplicate, 1)):
-            write(root, edit)
+        for edit, status in ((before, 18), (after, 19), (None, 19), (duplicate, 1)):
+            if edit is not None:
+                write(root, edit)
             p = subprocess.run([kova, 'run', '.'], cwd=root / 'pkg', env=env, capture_output=True, text=True, timeout=60)
             if p.returncode != status or (status == 1 and 'error[duplicate-operator]' not in p.stderr):
                 raise RuntimeError(f'operator overload, expected {status}: {p}')
+            if edit is None:
+                require_fragment_hit(p, 'operator overload')
         if sys.platform == 'linux':
             generated_entry_probe(kova, Path(tmp), env)
+        else:
+            print('fragment cache: skipped generated entries (Linux C ABI and blocking wrappers)')
         # A stale fragment returns the old constant.
         constant = 'const LIMIT: u8 = {}\n\nfn get() u8 {{\n    return LIMIT\n}}\n\nfn main() u8 {{\n    return get()\n}}\n'
         stale = Path(tmp) / 'stale'
