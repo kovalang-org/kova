@@ -1,5 +1,6 @@
 //! Descriptor word identity: exact reaching stores, private input copies,
-//! and a short no-clobber interval at a local snapshot.
+//! a short no-clobber interval at a local snapshot, and repeated reads of a
+//! word through one pointer with nothing between that can write it.
 const std = @import("std");
 const G = @import("graph.zig");
 const Ix = @import("index.zig");
@@ -13,6 +14,9 @@ pub const Memory = struct {
     inputs: []u32,
     reaching: []u32,
     private_write: []bool,
+    /// Per load, the first read of the same word that it repeats
+    /// (`repeatedReads`), else `unset`.
+    earlier: []u32,
 
     const StoreSet = struct { valid: bool = false, writer: [4]u32 = @splat(none) };
     pub const HomeWord = struct { home: u32, offset: u32 };
@@ -26,6 +30,7 @@ pub const Memory = struct {
             .stores = try a.alloc(StoreSet, g.slots.items.len),
             .reaching = try a.alloc(u32, g.insts.items.len),
             .private_write = try a.alloc(bool, g.insts.items.len),
+            .earlier = try a.alloc(u32, g.insts.items.len),
         };
         for (g.slots.items, ix.slot_use, p.stores) |slot, use, *set| {
             // Descriptors, and the cells of their homes' addresses and of views of them.
@@ -39,7 +44,9 @@ pub const Memory = struct {
         }
         @memset(p.reaching, none);
         @memset(p.private_write, false);
+        @memset(p.earlier, none);
         p.collect();
+        try p.repeatedReads(a);
         return p;
     }
 
@@ -103,6 +110,10 @@ pub const Memory = struct {
                 continue;
             }
             if (p.stableWord(op.load.pointer, 8)) |word| return .{ .input = word };
+            if (p.earlier[i] != none) {
+                value = p.ix.g.insts.items[p.earlier[i]].result.?;
+                continue;
+            }
             value = p.localStore(value, i, op.load.pointer) orelse break;
         }
         return .{ .lane = value };
@@ -208,6 +219,201 @@ pub const Memory = struct {
                 p.private_write[w] = true;
             };
         };
+    }
+
+    /// A word read through a pointer no slot roots, `offset` bytes past
+    /// `root` (a value that is not a constant `ptr_add`).
+    const Word = struct { root: G.Value, offset: u64, first: u32 };
+    const max_words = 8;
+
+    /// A load of a receipt's count or items word repeats an earlier one of
+    /// the same word, the same root at the same offset, when that load runs
+    /// first on its single-predecessor chain (each block from the earlier
+    /// load's to the later's has one predecessor, the block before) and
+    /// nothing between can write the word: only pure operations, reads,
+    /// stores into a closed slot or to other bytes from the same root, and
+    /// stores into an item of the list or slice whose count or items pointer
+    /// the word is (`itemStore`). A call, a lifetime marker, a copy, a fill
+    /// or any other store ends every run. Discovery and the verifier read
+    /// the same table, a function of the graph alone.
+    fn repeatedReads(p: Memory, a: A) A.Error!void {
+        const ix = p.ix;
+        const g = ix.g;
+        // The descriptor words that receipts and checks read through a
+        // pointer more than once, by different loads: only those reads are
+        // worth relating.
+        var reads: std.ArrayList(Read) = .empty;
+        for (g.item_bounds.items) |item| if (item.backing == .descriptor) {
+            const term = g.basic(item.guard).term.?;
+            if (term == .check and term.check.pred == .index) try p.read(a, &reads, term.check.pred.index[1]);
+            const address = ix.op(item.pointer) orelse continue;
+            if (address.* == .ptr_add) try p.read(a, &reads, address.ptr_add[0]);
+        };
+        for (ix.rpo) |b| {
+            const term = g.basic(b).term.?;
+            if (term != .check) continue;
+            try p.read(a, &reads, switch (term.check.pred) {
+                .index => |pair| pair[1],
+                .slice => |s| s.count,
+                else => continue,
+            });
+        }
+        var tracked: std.ArrayList(Place) = .empty;
+        for (reads.items) |r| if (r.again) try tracked.append(a, r.word);
+        if (tracked.items.len == 0) return;
+        // A store into an item keeps a word only with both its receipt's
+        // words in the current runs (`itemStore`): follow a repeated word's
+        // partner too.
+        for (g.item_bounds.items) |item| if (item.backing == .descriptor) {
+            const desc = item.backing.descriptor;
+            const base = wordAt(ix, desc.base) orelse continue;
+            const pair = [2]Place{ .{ .root = base.root, .offset = base.offset +% desc.count }, .{ .root = base.root, .offset = base.offset +% desc.items } };
+            const have = [2]bool{ contains(tracked.items, pair[0]), contains(tracked.items, pair[1]) };
+            if (have[0] == have[1] or tracked.items.len == max_tracked) continue;
+            try tracked.append(a, pair[@intFromBool(have[0])]);
+        };
+        // Per value, the descriptor receipt naming it as an item's address.
+        const receipt = try a.alloc(u32, g.types.items.len);
+        @memset(receipt, none);
+        for (g.item_bounds.items, 0..) |item, k| if (item.backing == .descriptor) {
+            receipt[n(item.pointer)] = @intCast(k);
+        };
+        const ends = try a.alloc([]const Word, g.blocks.items.len);
+        @memset(ends, &.{});
+        var words: std.ArrayList(Word) = try .initCapacity(a, max_words);
+        for (ix.rpo) |b| {
+            words.clearRetainingCapacity();
+            const preds = ix.preds(b);
+            if (preds.len == 1) words.appendSliceAssumeCapacity(ends[n(preds[0])]);
+            const basic = g.basic(b);
+            for (g.insts.items[basic.start..][0..basic.count], basic.start..) |row, i| switch (row.op) {
+                .load => |l| {
+                    if (g.ty(row.result.?).bytes() != 8) continue;
+                    const at = wordAt(ix, l.pointer) orelse continue;
+                    for (tracked.items) |t| {
+                        if (std.meta.eql(t, at)) break;
+                    } else continue;
+                    for (words.items) |w| {
+                        if (w.root == at.root and w.offset == at.offset) {
+                            p.earlier[i] = w.first;
+                            break;
+                        }
+                    } else {
+                        if (words.items.len == max_words) _ = words.orderedRemove(0);
+                        words.appendAssumeCapacity(.{ .root = at.root, .offset = at.offset, .first = @intCast(i) });
+                    }
+                },
+                .store => |st| if (words.items.len != 0) p.storeOver(&words, st.pointer, g.ty(st.value).bytes(), receipt),
+                else => switch (G.effects(row.op)) {
+                    .pure, .read => {},
+                    .write, .marker, .call => words.clearRetainingCapacity(),
+                },
+            };
+            if (words.items.len != 0) ends[n(b)] = try a.dupe(Word, words.items);
+        }
+    }
+
+    /// Drop the words a store of `bytes` at `pointer` may write.
+    fn storeOver(p: Memory, words: *std.ArrayList(Word), pointer: G.Value, bytes: u32, receipt: []const u32) void {
+        const ix = p.ix;
+        // A closed slot's address stays in its own projections: no root
+        // of a word can reach it.
+        const slot = ix.slot_root[n(pointer)];
+        if (slot != none and ix.slot_use[slot] != .escaping) return;
+        const to = wordAt(ix, pointer);
+        const item = if (receipt.len != 0) p.itemStore(words.items, pointer, bytes, receipt) else null;
+        var keep: usize = 0;
+        for (words.items) |w| {
+            const kept = if (item) |own| own.count == w.first or own.items == w.first else false;
+            const apart = kept or if (to) |t| t.root == w.root and @max(t.offset, w.offset) < 1 << 62 and
+                (t.offset + bytes <= w.offset or w.offset + 8 <= t.offset) else false;
+            if (!apart) continue;
+            words.items[keep] = w;
+            keep += 1;
+        }
+        words.shrinkRetainingCapacity(keep);
+    }
+
+    /// A store of `bytes` at `pointer` inside one item of a list or slice
+    /// (a constant offset into the address a descriptor receipt checked,
+    /// within its stride), whose count and items pointer the receipt read
+    /// as words of the current runs: the first reads of those runs, which
+    /// the store leaves. The item lies in the backing those words name now,
+    /// which never holds the descriptor itself: a list's buffer belongs to
+    /// the list, so holding the list's own header would make the list own
+    /// itself, and a slice is never a field or an item.
+    fn itemStore(p: Memory, words: []const Word, pointer: G.Value, bytes: u32, receipt: []const u32) ?struct { count: u32, items: u32 } {
+        const ix = p.ix;
+        const g = ix.g;
+        var at = pointer;
+        var offset: u64 = 0;
+        const k = for (0..8) |_| {
+            if (receipt[n(at)] != none) break receipt[n(at)];
+            const op = ix.op(at) orelse return null;
+            if (op.* != .ptr_add) return null;
+            offset +%= ix.constant(op.ptr_add[1]) orelse return null;
+            at = op.ptr_add[0];
+        } else return null;
+        const item = g.item_bounds.items[k];
+        if (offset >= item.stride or bytes > item.stride - offset) return null;
+        const term = g.basic(item.guard).term.?;
+        if (term != .check or term.check.pred != .index) return null;
+        const address = ix.op(item.pointer) orelse return null;
+        if (address.* != .ptr_add) return null;
+        const desc = item.backing.descriptor;
+        const base = wordAt(ix, desc.base) orelse return null;
+        const count = p.runOf(words, base.root, base.offset +% desc.count, term.check.pred.index[1]) orelse return null;
+        const items = p.runOf(words, base.root, base.offset +% desc.items, address.ptr_add[0]) orelse return null;
+        return .{ .count = count, .items = items };
+    }
+
+    /// The run of the word at `root` and `offset` whose read `v` is.
+    fn runOf(p: Memory, words: []const Word, root: G.Value, offset: u64, v: G.Value) ?u32 {
+        const i = instIndex(p.ix, v) orelse return null;
+        const first = if (p.earlier[i] != none) p.earlier[i] else i;
+        for (words) |w| {
+            if (w.root == root and w.offset == offset and w.first == first) return first;
+        }
+        return null;
+    }
+
+    const Place = struct { root: G.Value, offset: u64 };
+
+    /// A word a receipt or check reads, by load `first`, and whether
+    /// another load reads it too.
+    const Read = struct { word: Place, first: G.Value, again: bool = false };
+    /// Words a body relates at most: each load is compared with them all.
+    const max_tracked = 64;
+
+    fn contains(words: []const Place, word: Place) bool {
+        for (words) |w| {
+            if (std.meta.eql(w, word)) return true;
+        }
+        return false;
+    }
+
+    fn read(p: Memory, a: A, reads: *std.ArrayList(Read), v: G.Value) A.Error!void {
+        const op = p.ix.op(v) orelse return;
+        if (op.* != .load or p.ix.g.ty(v).bytes() != 8) return;
+        const word = wordAt(p.ix, op.load.pointer) orelse return;
+        for (reads.items) |*r| if (std.meta.eql(r.word, word)) {
+            if (r.first != v) r.again = true;
+            return;
+        };
+        if (reads.items.len < max_tracked) try reads.append(a, .{ .word = word, .first = v });
+    }
+
+    fn wordAt(ix: *const Ix.Index, pointer: G.Value) ?Place {
+        if (ix.slot_root[n(pointer)] != none) return null;
+        var at = pointer;
+        var offset: u64 = 0;
+        for (0..8) |_| {
+            const op = ix.op(at) orelse break;
+            if (op.* != .ptr_add) break;
+            offset +%= ix.constant(op.ptr_add[1]) orelse break;
+            at = op.ptr_add[0];
+        } else return null;
+        return .{ .root = at, .offset = offset };
     }
 
     fn storeDominates(p: Memory, writer: u32, at: Ix.Def, load: u32) bool {

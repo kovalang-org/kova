@@ -1174,6 +1174,45 @@ test "fatal check verifier rejects missing, wrong-edge, wrong-step and signed in
     }
 }
 
+test "fatal check verifier proves x - 1 on the unequal side of x against zero, and nothing else" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // `if x != 0 { x - 1 }`, as a list's last index is computed; the
+    // near misses: the equal side, a test against one, a step of two, a
+    // signed `x`.
+    const Case = enum { ne_yes, eq_no, zero_first, eq_yes, against_one, step_two, signed };
+    for (std.enums.values(Case)) |case| {
+        const ty: G.Ty = .{ .int = .{ .signed = case == .signed, .bits = 64 } };
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ty}, .result = ty });
+        const x: G.Value = @fromBackingInt(0);
+        const against = try g.emit(ty, .{ .iconst = @intFromBool(case == .against_one) });
+        const op: G.Comparison = if (case == .eq_no or case == .eq_yes) .eq else .ne;
+        const operands: G.Pair = if (case == .zero_first) .{ against, x } else .{ x, against };
+        const tested = try g.emit(.bool_, .{ .compare = .{ .op = op, .operands = operands } });
+        const yes = try g.block();
+        const no = try g.block();
+        g.end(.{ .branch = .{ .cond = tested, .yes = yes, .no = no } });
+        const unequal = if (op == .ne) yes else no;
+        const equal = if (op == .ne) no else yes;
+        const side = if (case == .eq_yes) equal else unequal;
+        g.begin(if (side == yes) no else yes);
+        g.end(.{ .ret = x });
+        g.begin(side);
+        const pair: G.Pair = .{ x, try g.emit(ty, .{ .iconst = if (case == .step_two) 2 else 1 }) };
+        const at = try g.guard(.{ .fits = .{ .op = .sub, .operands = pair } }, proof_site);
+        g.end(.{ .ret = try g.emit(ty, .{ .arithmetic = .{ .op = .sub, .operands = pair, .checked_at = at } }) });
+        const ix = try indexed(.init("test", "nonzero"), &g, &.{}, &.{}, 0, 0, 0, 0);
+        var edges: Bounds.Edges = .{ .len = 1 };
+        edges.blocks[0] = side;
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const result = validateCheckEdit(&ix, at, proposed, .{ .unsigned_interval = edges }, null);
+        switch (case) {
+            .ne_yes, .eq_no, .zero_first => try result,
+            else => try std.testing.expectError(error.InvalidCheckWitness, result),
+        }
+    }
+}
+
 test "fatal check verifier rejects a descriptor clobbered between the compared and checked reads" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1206,6 +1245,196 @@ test "fatal check verifier rejects a descriptor clobbered between the compared a
         } else {
             try validateCheckEdit(&ix, at, proposed, witness, &observations);
         }
+    }
+}
+
+test "fatal check verifier proves a count less a constant below the count, and rejects a near miss" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // `xs[n - 1]`: a checked `n - 1`, or a wrapping one under `n != 0`;
+    // the near misses: `n - 0`, a wrapping `n -% 1` with no test, or the
+    // test's equal side, and `m - 1` against `n`.
+    const Case = enum { checked, tested, minus_zero, wrapping, equal_side, other_count };
+    for (std.enums.values(Case)) |case| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ G.word, G.word }, .result = G.word });
+        const count: G.Value = @fromBackingInt(0);
+        const other: G.Value = @fromBackingInt(1);
+        const zero = try g.emit(G.word, .{ .iconst = 0 });
+        const tested = try g.emit(.bool_, .{ .compare = .{ .op = .ne, .operands = .{ count, zero } } });
+        const yes = try g.block();
+        const no = try g.block();
+        g.end(.{ .branch = .{ .cond = tested, .yes = yes, .no = no } });
+        const side = if (case == .equal_side) no else yes;
+        g.begin(if (side == yes) no else yes);
+        g.end(.{ .ret = zero });
+        g.begin(side);
+        const pair: G.Pair = .{ if (case == .other_count) other else count, try g.emit(G.word, .{ .iconst = @intFromBool(case != .minus_zero) }) };
+        const last = switch (case) {
+            .checked, .minus_zero, .other_count => blk: {
+                const fits = try g.guard(.{ .fits = .{ .op = .sub, .operands = pair } }, proof_site);
+                break :blk try g.emit(G.word, .{ .arithmetic = .{ .op = .sub, .operands = pair, .checked_at = fits } });
+            },
+            else => try g.emit(G.word, .{ .arithmetic = .{ .op = .sub, .operands = pair } }),
+        };
+        const at = try g.guard(.{ .index = .{ last, count } }, proof_site);
+        g.end(.{ .ret = last });
+        var ix = try indexed(.init("test", "last"), &g, &.{}, &.{}, 0, 0, 0, 0);
+        try ix.analyse(g.a);
+        const observations = try Memory.inspect(g.a, &ix);
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const premise: ?G.Block = switch (case) {
+            .checked, .minus_zero, .other_count, .wrapping => null,
+            else => side,
+        };
+        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = premise }, &observations);
+        switch (case) {
+            .checked, .tested => try result,
+            else => try std.testing.expectError(error.InvalidCheckWitness, result),
+        }
+        if (case == .tested) try std.testing.expectError(error.InvalidCheckWitness, validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = null }, &observations));
+    }
+}
+
+test "a repeated index check reads the same descriptor word only with nothing between that can write it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // `xs[i]` twice through a list's address `p`: the count is read before
+    // each check. Between them: nothing, a store to another word of `p`
+    // or to a closed slot; or (near misses) a store to the count, a word
+    // store over its low or a narrow one over its high half, a store
+    // through another pointer, a copy, a call, or a join.
+    const Case = enum { nothing, other_word, closed_slot, count_word, low_overlap, high_overlap, unknown, copy, call, join };
+    for (std.enums.values(Case)) |case| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ G.word, .ptr, .ptr }, .result = G.word });
+        const i: G.Value = @fromBackingInt(0);
+        const p: G.Value = @fromBackingInt(1);
+        const q: G.Value = @fromBackingInt(2);
+        const first = try g.emit(G.word, .{ .load = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ p, try g.emit(G.word, .{ .iconst = 8 }) } }) } });
+        const at_first = try g.guard(.{ .index = .{ i, first } }, proof_site);
+        switch (case) {
+            .nothing => {},
+            .other_word, .count_word => try g.effect(.{ .store = .{
+                .pointer = try g.emit(.ptr, .{ .ptr_add = .{ p, try g.emit(G.word, .{ .iconst = if (case == .count_word) 8 else 16 }) } }),
+                .value = i,
+            } }),
+            .closed_slot => try g.effect(.{ .store = .{ .pointer = try g.emit(.ptr, .{ .slot_addr = try g.slot(8, 8) }), .value = i } }),
+            .low_overlap => try g.effect(.{ .store = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ p, try g.emit(G.word, .{ .iconst = 4 }) } }), .value = i } }),
+            .high_overlap => try g.effect(.{ .store = .{
+                .pointer = try g.emit(.ptr, .{ .ptr_add = .{ p, try g.emit(G.word, .{ .iconst = 12 }) } }),
+                .value = try g.emit(.{ .int = .{ .signed = false, .bits = 32 } }, .{ .iconst = 0 }),
+            } }),
+            .unknown => try g.effect(.{ .store = .{ .pointer = q, .value = i } }),
+            .copy => try g.effect(.{ .mem_copy = .{ .dest = q, .src = try g.emit(.ptr, .{ .ptr_add = .{ p, try g.emit(G.word, .{ .iconst = 16 }) } }), .bytes = 8 } }),
+            .call => try g.effect(.{ .call = .{ .callee = @fromBackingInt(0), .args = &.{}, .site = null } }),
+            .join => {
+                const yes = try g.block();
+                const no = try g.block();
+                const join = try g.block();
+                g.end(.{ .branch = .{ .cond = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ i, i } } }), .yes = yes, .no = no } });
+                for ([_]G.Block{ yes, no }) |arm| {
+                    g.begin(arm);
+                    g.end(.{ .jump = .{ .to = join } });
+                }
+                g.begin(join);
+            },
+        }
+        const later = try g.emit(G.word, .{ .load = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ p, try g.emit(G.word, .{ .iconst = 8 }) } }) } });
+        const at = try g.guard(.{ .index = .{ i, later } }, proof_site);
+        g.end(.{ .ret = i });
+        const entries = [_]G.Shape{.{ .params = &.{}, .result = null }};
+        var ix = try indexed(.init("test", "repeated"), &g, &entries, &.{}, 0, 0, 0, 0);
+        try ix.analyse(g.a);
+        const observations = try Memory.inspect(g.a, &ix);
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = g.basic(at_first).term.?.check.success }, &observations);
+        switch (case) {
+            .nothing, .other_word, .closed_slot => try result,
+            else => try std.testing.expectError(error.InvalidCheckWitness, result),
+        }
+        // The same word read twice proves nothing without the first check's taken side.
+        for ([_]?G.Block{ null, g.basic(at_first).term.?.check.failure }) |wrong| {
+            try std.testing.expectError(error.InvalidCheckWitness, validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = wrong }, &observations));
+        }
+    }
+}
+
+test "a list's count and items pointer stay across a store into one of its items, not into another list's or past the item" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // `xs[i].b += 1` then `xs[i]` again, `xs` a list at `p`: the store
+    // lies in the list's buffer, which never holds the list's header. The
+    // near misses: a store into another list `q`'s item, one past the
+    // item's 16 bytes, and one through an address no receipt checked.
+    const Case = enum { own_item, other_list, past_item, unchecked };
+    for (std.enums.values(Case)) |case| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ G.word, .ptr, .ptr }, .result = G.word });
+        const i: G.Value = @fromBackingInt(0);
+        const p: G.Value = @fromBackingInt(1);
+        const q: G.Value = @fromBackingInt(2);
+        const list = if (case == .other_list) q else p;
+        const count = try g.emit(G.word, .{ .load = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ p, try g.emit(G.word, .{ .iconst = 8 }) } }) } });
+        const at_first = try g.guard(.{ .index = .{ i, count } }, proof_site);
+        const stored_count = if (case == .other_list) other: {
+            const c = try g.emit(G.word, .{ .load = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ q, try g.emit(G.word, .{ .iconst = 8 }) } }) } });
+            break :other .{ c, try g.guard(.{ .index = .{ i, c } }, proof_site) };
+        } else .{ count, at_first };
+        _ = stored_count[0];
+        const items = try g.emit(.ptr, .{ .load = .{ .pointer = list } });
+        const offset = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ i, try g.emit(G.word, .{ .iconst = 16 }) } } });
+        const item = try g.emit(.ptr, .{ .ptr_add = .{ items, offset } });
+        if (case != .unchecked) try g.item_bounds.append(g.a, .{ .pointer = item, .guard = stored_count[1], .stride = 16, .backing = .{ .descriptor = .{ .base = list, .count = 8, .items = 0 } } });
+        const field = try g.emit(.ptr, .{ .ptr_add = .{ item, try g.emit(G.word, .{ .iconst = if (case == .past_item) 12 else 8 }) } });
+        try g.effect(.{ .store = .{ .pointer = field, .value = i } });
+        const later = try g.emit(G.word, .{ .load = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ p, try g.emit(G.word, .{ .iconst = 8 }) } }) } });
+        const at = try g.guard(.{ .index = .{ i, later } }, proof_site);
+        g.end(.{ .ret = i });
+        var ix = try indexed(.init("test", "item-store"), &g, &.{}, &.{}, 0, 0, 0, 0);
+        try ix.analyse(g.a);
+        const observations = try Memory.inspect(g.a, &ix);
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = g.basic(at_first).term.?.check.success }, &observations);
+        if (case == .own_item) try result else try std.testing.expectError(error.InvalidCheckWitness, result);
+    }
+}
+
+test "an inner list's header in an outer list's item stays across its own item stores, not across a store over the outer item" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // `outer[j][i]` twice, `outer` a list of lists at `p`, the inner
+    // list's header at its item address `oi`. Between the reads: a store
+    // into the inner list's item, or into the outer item beside the inner
+    // header's words; the near miss writes the inner count through the
+    // outer item, which the outer receipt checked.
+    const Case = enum { inner_item, beside, inner_count };
+    for (std.enums.values(Case)) |case| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ G.word, G.word, .ptr }, .result = G.word });
+        const i: G.Value = @fromBackingInt(0);
+        const j: G.Value = @fromBackingInt(1);
+        const p: G.Value = @fromBackingInt(2);
+        const outer_count = try g.emit(G.word, .{ .load = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ p, try g.emit(G.word, .{ .iconst = 8 }) } }) } });
+        const at_outer = try g.guard(.{ .index = .{ j, outer_count } }, proof_site);
+        const outer_items = try g.emit(.ptr, .{ .load = .{ .pointer = p } });
+        const oi = try g.emit(.ptr, .{ .ptr_add = .{ outer_items, try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ j, try g.emit(G.word, .{ .iconst = 32 }) } } }) } });
+        try g.item_bounds.append(g.a, .{ .pointer = oi, .guard = at_outer, .stride = 32, .backing = .{ .descriptor = .{ .base = p, .count = 8, .items = 0 } } });
+        const count = try g.emit(G.word, .{ .load = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ oi, try g.emit(G.word, .{ .iconst = 8 }) } }) } });
+        const at_first = try g.guard(.{ .index = .{ i, count } }, proof_site);
+        const items = try g.emit(.ptr, .{ .load = .{ .pointer = oi } });
+        const item = try g.emit(.ptr, .{ .ptr_add = .{ items, try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ i, try g.emit(G.word, .{ .iconst = 8 }) } } }) } });
+        try g.item_bounds.append(g.a, .{ .pointer = item, .guard = at_first, .stride = 8, .backing = .{ .descriptor = .{ .base = oi, .count = 8, .items = 0 } } });
+        const pointer = switch (case) {
+            .inner_item => item,
+            .beside, .inner_count => try g.emit(.ptr, .{ .ptr_add = .{ oi, try g.emit(G.word, .{ .iconst = if (case == .beside) 16 else 8 }) } }),
+        };
+        try g.effect(.{ .store = .{ .pointer = pointer, .value = i } });
+        const later = try g.emit(G.word, .{ .load = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ oi, try g.emit(G.word, .{ .iconst = 8 }) } }) } });
+        const at = try g.guard(.{ .index = .{ i, later } }, proof_site);
+        g.end(.{ .ret = i });
+        var ix = try indexed(.init("test", "nested-lists"), &g, &.{}, &.{}, 0, 0, 0, 0);
+        try ix.analyse(g.a);
+        const observations = try Memory.inspect(g.a, &ix);
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const result = validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = g.basic(at_first).term.?.check.success }, &observations);
+        if (case == .inner_count) try std.testing.expectError(error.InvalidCheckWitness, result) else try result;
     }
 }
 

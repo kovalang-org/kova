@@ -45,8 +45,9 @@ pub const Facts = struct {
 
     pub const Test = struct { value: G.Value, bound: G.Value, strict: bool, side: G.Block };
 
-    // Normalize `value < bound` / `value <= bound`. A single predecessor
-    // is necessary: block dominance alone does not prove which edge ran.
+    // Normalize `value < bound` / `value <= bound`, and `x != 0` on its
+    // unequal side as `0 < x`. A single predecessor is necessary: block
+    // dominance alone does not prove which edge ran.
     pub fn taken(ix: *const Ix.Index, child: G.Block) ?Test {
         if (n(child) >= ix.g.blocks.items.len) return null;
         const preds = ix.preds(child);
@@ -61,6 +62,13 @@ pub const Facts = struct {
         if (cond.* != .compare) return null;
         const c = cond.compare;
         if (Range.full(ix.g.ty(c.operands[0])) == null) return null;
+        if (c.op == .eq or c.op == .ne) {
+            if ((c.op == .ne) != (term.branch.yes == child)) return null;
+            const k = for (0..2) |side| {
+                if (ix.constant(c.operands[side]) == 0) break side;
+            } else return null;
+            return .{ .value = c.operands[k], .bound = c.operands[1 - k], .strict = true, .side = child };
+        }
         const flip = switch (c.op) {
             .lt, .le => false,
             .gt, .ge => true,
@@ -137,6 +145,9 @@ pub const Facts = struct {
         if (offsetOf(f.ix, ln)) |on| {
             if (on.exact and sameBase(ox, on, words) and need <= on.k) return true;
         }
+        if (f.decrement(lx)) |d| {
+            if (d.k >= @intFromBool(strict) and words.same(d.from, bound)) return true;
+        }
         if (f.range(lx)) |rx| if (f.range(ln)) |rn| {
             if (@as(u128, rx.hi) + @intFromBool(strict) <= rn.lo) return true;
         };
@@ -146,6 +157,18 @@ pub const Facts = struct {
             if (ov.exact and sameBase(ox, ov, words) and need <= @as(u128, ov.k) + @intFromBool(edge.strict)) return true;
         }
         return false;
+    }
+
+    /// `x` as `n - k` for a constant `k` where the subtraction cannot wrap:
+    /// a checked one has a value only where it fits, and an unchecked one
+    /// fits where the facts say so (`n != 0` before `n -% 1`).
+    fn decrement(f: *const Facts, x: G.Value) ?struct { from: G.Value, k: u64 } {
+        const o = f.ix.op(x) orelse return null;
+        if (o.* != .arithmetic or o.arithmetic.op != .sub) return null;
+        const full = Range.full(f.ix.g.ty(x)) orelse return null;
+        const k = f.ix.constant(o.arithmetic.operands[1]) orelse return null;
+        if (o.arithmetic.checked_at == null and !f.fits(.sub, o.arithmetic.operands)) return null;
+        return .{ .from = o.arithmetic.operands[0], .k = k & full.hi };
     }
 
     /// A slice's bounds hold: its written end within the count (before it
@@ -191,7 +214,12 @@ pub const Facts = struct {
             const upper = (f.ix.constant(edge.bound) orelse max) & max;
             if (edge.strict and upper == 0) continue; // don't reason from an impossible edge
             const cap = upper - @intFromBool(edge.strict);
-            if (edge.value == v) {
+            if (edge.bound == v) {
+                // `c < v` or `c <= v` for a constant `c`: a lower bound.
+                const c = f.ix.constant(edge.value) orelse continue;
+                const lo = @as(u128, c & max) + @intFromBool(edge.strict);
+                if (lo <= r.hi) r.lo = @max(r.lo, @as(u64, @intCast(lo)));
+            } else if (edge.value == v) {
                 r.hi = @min(r.hi, cap);
             } else if (offsetOf(f.ix, edge.value)) |o| {
                 // `v + k < n`, an exact sum, bounds `v` by k less: a test of
@@ -233,6 +261,8 @@ pub fn search(ix: *const Ix.Index, b: G.Block, claim: anytype) ?Premise {
 /// a claim's full proof, which the search runs on few tests.
 pub fn bears(ix: *const Ix.Index, t: Facts.Test, x: G.Value) bool {
     if (t.value == x) return true;
+    // `n != 0` lets `n -% 1` be below `n`.
+    if (ix.op(x)) |o| if (o.* == .arithmetic and o.arithmetic.op == .sub and t.bound == o.arithmetic.operands[0]) return true;
     const ov = offsetOf(ix, t.value) orelse return false;
     const ox = offsetOf(ix, x) orelse return false;
     return ov.exact and std.meta.eql(ov.base, ox.base);

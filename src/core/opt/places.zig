@@ -74,8 +74,13 @@ pub const Plan = struct {
 /// An index a constant offset may bound, worth reading descriptor memory
 /// for: a literal into a count held in a frame slot (a spliced callee's or
 /// a sub-slice's home, whose stored count may be a literal), or an index a
-/// near test of a sum of its base bounds (`i + 7` under `i + 6 < n`).
+/// near test of a sum of its base bounds (`i + 7` under `i + 6 < n`), or
+/// a count less a constant (a list's last index, `n - 1`).
 fn offsetCandidate(ix: *const Ix.Index, pair: G.Pair, facts: *const Bounds.Facts) bool {
+    if (ix.op(pair[0])) |index| if (index.* == .arithmetic and index.arithmetic.op == .sub) {
+        const from = index.arithmetic.operands[0];
+        if ((ix.constant(index.arithmetic.operands[1]) orelse 0) != 0 and (from == pair[1] or isLoad(ix, from) and isLoad(ix, pair[1]))) return true;
+    };
     const o = Bounds.offsetOf(ix, pair[0]) orelse return false;
     if (o.base == null) if (ix.op(pair[1])) |count| {
         if (count.* == .load and ix.slot_root[n(count.load.pointer)] != Ix.unset) return true;
@@ -84,6 +89,11 @@ fn offsetCandidate(ix: *const Ix.Index, pair: G.Pair, facts: *const Bounds.Facts
         if (t.value != pair[0] and Bounds.bears(ix, t, pair[0])) return true;
     }
     return false;
+}
+
+fn isLoad(ix: *const Ix.Index, v: G.Value) bool {
+    const op = ix.op(v) orelse return false;
+    return op.* == .load;
 }
 
 const Below = struct {

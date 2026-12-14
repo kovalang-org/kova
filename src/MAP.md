@@ -193,7 +193,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`clone.zig`](core/clone.zig) — Clone recipes borrow an evaluated value and initialize a distinct owner.
 - [`constant.zig`](core/constant.zig) — A constant folded to literals, laid out once as read-only storage with the program's extent.
 - [`descriptor.zig`](core/descriptor.zig) — Typed contiguous runs.
-- [`descriptor_words.zig`](core/descriptor_words.zig) — Descriptor word identity: exact reaching stores, private input copies, and a short no-clobber interval at a local snapshot.
+- [`descriptor_words.zig`](core/descriptor_words.zig) — Descriptor word identity: exact reaching stores, private input copies, a short no-clobber interval at a local snapshot, and repeated reads of a word through one pointer with nothing between that can write it.
 - [`display.zig`](core/display.zig) — Type-planned display bodies.
 - [`drop.zig`](core/drop.zig) — Typed cleanup recipes.
 - [`emit.zig`](core/emit.zig) — Lay out x86-64 frames and encode machine instructions and allocation edits.
