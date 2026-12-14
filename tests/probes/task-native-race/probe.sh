@@ -20,7 +20,9 @@ for tier in dev release; do
     fi
     for _ in 1 2 3; do
         status=0
-        ./native_race fault >race.out 2>race.err || status=$?
+        # The report's symbolizer, a child holding the program's stderr, outlives it until
+        # it reads end of file; the pipe makes this wait for it rather than leave it behind.
+        ./native_race fault 2>&1 >race.out | cat >race.err || status=$?
         if [[ $status != 66 ]] ||
             [[ $(head -n 1 race.err) != 'workers released' ]] ||
             ! grep -q '^WARNING: ThreadSanitizer: data race' race.err ||
