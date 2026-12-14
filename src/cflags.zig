@@ -134,9 +134,10 @@ pub const Build = struct {
     sanitizer: Sanitizer = .none,
     /// A shared library's: its package C and side files hidden.
     library: bool = false,
-    /// The runtime's: on the checking heap from its first allocation; passing Kova's
-    /// callbacks a trace frame; free to select the epoll runtime.
+    /// The runtime's: on the checking heap from its first allocation; using the bundled
+    /// allocation family; passing Kova's callbacks a trace frame; free to select epoll.
     checked_heap: bool = false,
+    bundled_heap: bool = false,
     traced: bool = false,
     io_auto: bool = false,
 
@@ -165,8 +166,8 @@ pub const Build = struct {
         return std.mem.concat(a, []const u8, &.{
             try b.link(a),                                                  &support,
             if (b.checked_heap) &.{"-DKOVA_LINK_CHECKED_HEAP=1"} else &.{}, &.{"-fvisibility=hidden"},
-            if (b.traced) &.{"-DKOVA_TRACE=1"} else &.{},                   if (b.library) &.{"-DKOVA_LIBRARY=1"} else &.{},
-            if (b.io_auto) &.{"-DKOVA_INTERNAL_IO_AUTO=1"} else &.{},
+            if (b.bundled_heap) &.{"-DKOVA_BUNDLED_HEAP=1"} else &.{},      if (b.traced) &.{"-DKOVA_TRACE=1"} else &.{},
+            if (b.library) &.{"-DKOVA_LIBRARY=1"} else &.{},                if (b.io_auto) &.{"-DKOVA_INTERNAL_IO_AUTO=1"} else &.{},
         });
     }
 

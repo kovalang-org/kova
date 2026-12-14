@@ -76,10 +76,10 @@ pub const CoreCode = []const @import("../native/image.zig").Fragment;
 
 /// Links `core` with C through the system C driver, for `target`. For the host, the host's C
 /// compiler links beside the host's C library, glibc, with the install's runtime object
-/// (`gnuRuntime`); none of the objects comes from the musl bundle. For another Linux, a program
-/// alone: Clang builds every object for it, the runtime too, and LLD links them with the
-/// bundle's musl into a static executable (`Cross`). For macOS, on a Mac, a program or its
-/// tests: the C driver links a Mach-O object with the install's archives of the runtime and
+/// (`gnuRuntime`); none of the objects comes from the musl bundle. For a program or test runner
+/// for another Linux, Clang builds every object, the runtime too, and LLD links them with the
+/// bundle's heap and musl into a static executable (`Cross`). For macOS, on a Mac, a program or
+/// its tests: the C driver links a Mach-O object with the install's archives of the runtime and
 /// `std`'s C (`Darwin`) and `libSystem`, through Apple's linker. Under a sanitizer the runtime
 /// is compiled per build, with it, on either OS. A library is
 /// compiled alone here, its objects given back for `library.zig` to join. The sanitizer
@@ -106,9 +106,10 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const cross = !target.eql(host.target);
     std.debug.assert(!cross or (entry != .library and runtime != .sanitized));
     const macos = target.os == .macos;
+    const checked_heap = runtime == .checked_heap;
     // The install carries no runtime for a library under the checking heap: a Mac refuses one,
     // Linux compiles it below.
-    const checked_library = library and runtime == .checked_heap;
+    const checked_library = library and checked_heap;
     if (macos and checked_library) {
         try out.print("error[not-supported]: kova builds no C library for {f} under the checking heap: build it without `{s}`\n", .{ target, native_protocol.checked_heap });
         return .failed;
@@ -142,7 +143,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         try out.print("error: the native sanitizer runtime needs `{s}` on the PATH: install clang, or leave out the sanitizer flag\n", .{program});
         return .failed;
     }
-    const other: ?Cross = if (cross) (try Cross.of(a, io, env, out, target, program, c)) orelse return .failed else null;
+    const other: ?Cross = if (cross) (try Cross.of(a, io, env, out, target, program, c, checked_heap)) orelse return .failed else null;
     // The rooted compiler: its absolute path is what the object cache keys and stamps.
     const compiler = (try startable(a, io, env, out, chosen)) orelse return .failed;
     var cc: std.ArrayList([]const u8) = .empty;
@@ -154,7 +155,8 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         .release = release,
         .sanitizer = sanitizer_mode,
         .library = library,
-        .checked_heap = runtime == .checked_heap,
+        .checked_heap = checked_heap,
+        .bundled_heap = other != null and !checked_heap,
         // The runtime passes Kova's callbacks a trace frame only where the code records frames.
         .traced = @import("../core/route.zig").traces(release, library),
         .io_auto = eligibility == .eligible,
@@ -513,7 +515,7 @@ const Darwin = struct {
 /// The system C driver for another Linux than the host's: Clang for that target with the
 /// headers, C library and start file of the bundle installed beside `kova`, never the host's
 /// (`--sysroot` at the bundle, `-nostdlibinc`, `-nostdlib`), linked by LLD into a static
-/// executable with that bundle's musl, as the written route links it.
+/// executable with that bundle's heap and musl, as the written route links them.
 const Cross = struct {
     /// Every compile's and link's, after the compiler's words: the target and its headers.
     flags: []const []const u8,
@@ -523,12 +525,12 @@ const Cross = struct {
     link: []const []const u8,
     /// The start file, before every object.
     start: []const u8,
-    /// The C library and the compiler's support, after every object.
+    /// The bundled heap (except under the checking heap), libc and compiler support, after every object.
     archives: []const []const u8,
 
     /// Null once it reports what the host lacks to build for `target`: Clang, LLD, or a copy
     /// of a system library `c` links.
-    fn of(a: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, target: Target, clang: []const u8, c: package.CBuild) !?Cross {
+    fn of(a: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, target: Target, clang: []const u8, c: package.CBuild, checked_heap: bool) !?Cross {
         std.debug.assert(target.os == .linux);
         if (c.libs.len != 0) {
             try out.print("error[not-supported]: this program links the system library `{s}`, and kova has no copy of it for {f}: a program for {f} links only the C library\n", .{ c.libs[0].name, target, target });
@@ -549,7 +551,13 @@ const Cross = struct {
         const flags = try cflags.cross(a, arch.triple(), std.fs.path.dirname(try Static.libc.path(a, bin, arch)).?, try @import("../c_header.zig").linuxIncludes(a, io, arch));
         var archives: std.ArrayList([]const u8) = .empty;
         try archives.append(a, "-Wl,--start-group");
-        for ([_]Static{ .libc, .zigc, .compiler_rt }) |input| try archives.append(a, try input.path(a, bin, arch));
+        for (Static.supportArchives(checked_heap)) |input| {
+            // Take the allocator as a unit before libc or Zig's weak fallback. Duplicate
+            // strong definitions fail the link instead of silently splitting the family.
+            if (input == .heap) try archives.append(a, "-Wl,--whole-archive");
+            try archives.append(a, try input.path(a, bin, arch));
+            if (input == .heap) try archives.append(a, "-Wl,--no-whole-archive");
+        }
         try archives.append(a, "-Wl,--end-group");
         return .{
             .flags = flags,

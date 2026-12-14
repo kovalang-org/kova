@@ -80,9 +80,9 @@ pub fn stdPath(gpa: std.mem.Allocator, bin_dir: []const u8, module: []const u8, 
 /// each, `kova-runtime/<arch>-linux-musl/`.
 pub const Arch = @import("target.zig").Arch;
 
-/// Relocatable inputs for written pure executables, never loaded into the host.
-/// Link one runtime archive (mode and I/O backend), the shared std C archive,
-/// and the pinned mimalloc and Zig/musl support.
+/// Relocatable inputs for static Linux executables, never loaded into the host.
+/// A pure executable links the runtime and std C archives. A cross system link
+/// compiles those objects itself and uses the same start file and support archives.
 pub const Static = enum {
     runtime_dev,
     runtime_release,
