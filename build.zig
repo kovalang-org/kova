@@ -572,9 +572,11 @@ fn precompileSupport(b: *std.Build, requested: std.Build.ResolvedTarget, modules
         const generated = b.addWriteFiles();
         for (std.enums.values(precompiled.Runtime)) |mode| {
             for (std.enums.values(precompiled.IoBackend)) |backend| {
-                const lib = try runtimeLibrary(b, target, mode, backend, .checkout(b, "runtime"), .dynamic);
-                b.getInstallStep().dependOn(&b.addInstallBinFile(lib.getEmittedBin(), b.fmt("kova-runtime/lib{s}.so", .{mode.name(backend)})).step);
-                if (mode == .dev and backend == .auto) options.addOptionPath("native_test_runtime", lib.getEmittedBin());
+                for ([_]bool{ false, true }) |checked_heap| {
+                    const lib = try gnuSharedRuntime(b, target, mode, backend, checked_heap);
+                    b.getInstallStep().dependOn(&b.addInstallBinFile(lib.getEmittedBin(), try mode.path(b.allocator, "", backend, .linux, checked_heap)).step);
+                    if (mode == .dev and backend == .auto and !checked_heap) options.addOptionPath("native_test_runtime", lib.getEmittedBin());
+                }
             }
         }
         for (modules, groups) |name, group| {
@@ -680,10 +682,7 @@ fn linuxBundles(b: *std.Build, bundles: *std.Build.Step) void {
 fn gnuRuntime(b: *std.Build, target: std.Build.ResolvedTarget, mode: @import("src/precompiled.zig").Runtime, backend: @import("src/precompiled.zig").IoBackend, variant: @import("src/precompiled.zig").Variant) !*std.Build.Step.Compile {
     const m = supportModule(b, target);
     try addRuntimeC(b, m, mode, mode == .dev and variant != .library, .checkout(b, "runtime"), backend, false);
-    if (variant != .checked_heap) {
-        m.addCMacro("KOVA_LINK_PRIVATE_HEAP", "1");
-        addPrivateHeap(b, m);
-    }
+    if (variant != .checked_heap) addPrivateHeap(b, m);
     switch (variant) {
         .program => {},
         .checked_heap => m.addCMacro("KOVA_LINK_CHECKED_HEAP", "1"),
@@ -773,7 +772,7 @@ pub fn buildStaticRuntime(b: *std.Build) !void {
         install.dependOn(&b.addInstallBinFile(b.path("vendor/mimalloc/LICENSE"), precompiled.Static.heap_license.installed(arch)).step);
         for (std.enums.values(precompiled.Runtime)) |mode| {
             for (std.enums.values(precompiled.IoBackend)) |backend| {
-                const lib = try runtimeLibrary(b, target, mode, backend, runtime, .static);
+                const lib = try muslRuntime(b, target, mode, backend, runtime);
                 install.dependOn(&b.addInstallBinFile(renamed(b, rename, lib), mode.staticInput(backend).installed(arch)).step);
             }
         }
@@ -795,22 +794,22 @@ fn zigArch(arch: @import("src/precompiled.zig").Arch) std.Target.Cpu.Arch {
     };
 }
 
-/// The runtime in one mode and I/O backend: static, linked with the bundled heap (the pure
-/// executable's archive), or shared, with the host's allocator (the in-memory route's).
-fn runtimeLibrary(b: *std.Build, target: std.Build.ResolvedTarget, mode: @import("src/precompiled.zig").Runtime, backend: @import("src/precompiled.zig").IoBackend, root: CTree, linkage: std.builtin.LinkMode) !*std.Build.Step.Compile {
-    const static = linkage == .static;
-    const m = if (static) muslModule(b, target) else supportModule(b, target);
-    if (static) {
-        try addRuntimeC(b, m, mode, mode == .dev, root, backend, true);
-    } else {
-        try addRuntimeC(b, m, mode, mode == .dev, root, backend, false);
-        // Code loaded beside the shared runtime binds libm's rounding functions and `fma`
-        // through it, as the dynamic linker finds them among its dependencies. Its own C
-        // need not call them (on arm64 the compiler inlines them), so libm is needed even
-        // where nothing references it.
-        m.linkSystemLibrary("m", .{ .use_pkg_config = .no, .needed = true });
-    }
-    return b.addLibrary(.{ .name = mode.name(backend), .root_module = m, .linkage = linkage });
+/// A pure Linux executable's runtime archive, linked with the bundled heap.
+fn muslRuntime(b: *std.Build, target: std.Build.ResolvedTarget, mode: @import("src/precompiled.zig").Runtime, backend: @import("src/precompiled.zig").IoBackend, root: CTree) !*std.Build.Step.Compile {
+    const m = muslModule(b, target);
+    try addRuntimeC(b, m, mode, mode == .dev, root, backend, true);
+    return b.addLibrary(.{ .name = mode.name(backend), .root_module = m, .linkage = .static });
+}
+
+/// The in-memory runtime beside glibc. The checking heap keeps its libc backing.
+fn gnuSharedRuntime(b: *std.Build, target: std.Build.ResolvedTarget, mode: @import("src/precompiled.zig").Runtime, backend: @import("src/precompiled.zig").IoBackend, checked_heap: bool) !*std.Build.Step.Compile {
+    const m = supportModule(b, target);
+    try addRuntimeC(b, m, mode, mode == .dev, .checkout(b, "runtime"), backend, false);
+    if (!checked_heap) addPrivateHeap(b, m);
+    // Generated code binds libm's rounding functions and fma through this object, even
+    // where the runtime itself uses none and the linker would otherwise drop libm.
+    m.linkSystemLibrary("m", .{ .use_pkg_config = .no, .needed = true });
+    return b.addLibrary(.{ .name = mode.name(backend), .root_module = m, .linkage = .dynamic });
 }
 
 /// One `std` module's C as a shared object, which exports its `c.h`'s functions alone.
@@ -854,7 +853,7 @@ fn crossSupport(b: *std.Build, modules: []const []const u8) !void {
     const dir = "cross/aarch64-linux-gnu";
     for (std.enums.values(precompiled.Runtime)) |mode| {
         for (std.enums.values(precompiled.IoBackend)) |backend| {
-            const lib = try runtimeLibrary(b, linux, mode, backend, .checkout(b, "runtime"), .dynamic);
+            const lib = try gnuSharedRuntime(b, linux, mode, backend, false);
             step.dependOn(&b.addInstallFile(lib.getEmittedBin(), b.fmt("{s}/lib{s}.so", .{ dir, mode.name(backend) })).step);
         }
     }
@@ -909,7 +908,7 @@ fn darwinSupport(b: *std.Build, modules: []const []const u8, options: *std.Build
     const install = b.getInstallStep();
     for (std.enums.values(precompiled.Runtime)) |mode| {
         const lib = try darwinRuntime(b, mode, .dynamic, .program);
-        install.dependOn(&b.addInstallBinFile(lib.getEmittedBin(), try mode.path(b.allocator, "", .threads, .macos)).step);
+        install.dependOn(&b.addInstallBinFile(lib.getEmittedBin(), try mode.path(b.allocator, "", .threads, .macos, false)).step);
         if (mode == .dev) options.addOptionPath("native_test_runtime", lib.getEmittedBin());
     }
     const generated = b.addWriteFiles();
@@ -950,6 +949,7 @@ fn addPrivateHeap(b: *std.Build, m: *std.Build.Module) void {
             &.{"-DMI_KOVA_LOCAL_THP=1"},
         else => unreachable,
     };
+    if (target.os.tag == .linux) m.addCMacro("KOVA_LINK_PRIVATE_HEAP", "1");
     m.addIncludePath(root.path(b, "include"));
     m.addCSourceFile(.{
         .file = root.path(b, "src/static.c"),
@@ -1054,7 +1054,7 @@ fn addRuntimeC(b: *std.Build, m: *std.Build.Module, mode: @import("src/precompil
     const cflags = @import("src/cflags.zig");
     const optimized: []const []const u8 = if (mode == .dev) &cflags.unoptimized else &cflags.release;
     const flags = try std.mem.concat(b.allocator, []const u8, &.{ if (traced) &.{"-DKOVA_TRACE=1"} else &.{}, optimized });
-    // Linked with the bundled heap or the checking heap, never the host's (`heap_growth.h`).
+    // The pure Linux bundle supplies the whole allocation family (`heap_growth.h`).
     const heap: []const []const u8 = if (bundled_heap) &.{"-DKOVA_BUNDLED_HEAP=1"} else &.{};
     m.addCSourceFile(.{
         .file = root.root.path(b, "object.c"),

@@ -74,9 +74,9 @@ def guards(kova_pid):
     return [line for line in out.splitlines() if f' --internal-parent-guard {kova_pid} ' in line]
 
 
-def started(*args, at=pkg):
+def started(*args, **options):
     """`kova test` running its tests: kova, its helper, the servers and the tests they forked."""
-    p = subprocess.Popen([kova, 'test', *args], cwd=at, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    p = subprocess.Popen([kova, 'test', *args], cwd=pkg, env=env | options, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          start_new_session=True)
     for _ in range(600):
         procs = tree(p.pid)
@@ -102,8 +102,8 @@ def ended(p, status, within=10):
     return out, err
 
 
-# Every test runs at once, each a process of its own forked from its worker's server.
-p, helper, servers, tests = started()
+# Each test forks from its worker's server even with allocator options that reserve nothing.
+p, helper, servers, tests = started(mimalloc_verbose='1')
 assert len(servers) >= 1 and len(tests) >= 1, (servers, tests)
 # kova killed: the helper, each server and each test die with the one that started it.
 os.kill(p.pid, signal.SIGKILL)

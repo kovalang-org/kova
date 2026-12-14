@@ -247,13 +247,26 @@ const LongTests = struct {
 /// - a per-test time limit: its watch reaps every process the run adopts, which would end
 ///   the servers, and can't wait for a test it didn't start;
 /// - the checking heap, which a helper starts before any runtime code, per process;
+/// - mimalloc options that reserve arenas before the first allocation;
 /// - sanitizers, tests with C and tests that read their own executable, which run a written or
 ///   system-linked file, never code loaded in memory;
 /// - a selection whose references can't be trusted (`test_reach.Graph`), whose tests are each
 ///   sent all of it, and which no loader takes;
 /// - a host where `hosted.forks_tests` is false.
-fn forksTests(core: CoreTests, runtime: NativeRuntime, timeout: ?u32, graph: ?test_reach.Graph) bool {
-    return hosted.forks_tests and core.code == .hosted and runtime == .plain and timeout == null and graph != null;
+fn forksTests(core: CoreTests, runtime: NativeRuntime, timeout: ?u32, graph: ?test_reach.Graph, env: *const std.process.Environ.Map) bool {
+    if (!hosted.forks_tests or core.code != .hosted or runtime != .plain or timeout != null or graph == null) return false;
+    // Both options can reserve large OS pages in the allocator's constructor, before
+    // any Kova allocation. Linux children don't inherit private HugeTLB reservations
+    // and can fault with SIGBUS even on first touch; macOS superpage mappings aren't
+    // inherited at all. Linux can also charge a regular committed arena again at fork.
+    // Match the option names as mimalloc does, without interpreting their values.
+    var vars = env.iterator();
+    while (vars.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (std.ascii.eqlIgnoreCase(name, "MIMALLOC_RESERVE_HUGE_OS_PAGES") or
+            std.ascii.eqlIgnoreCase(name, "MIMALLOC_RESERVE_OS_MEMORY")) return false;
+    }
+    return true;
 }
 
 /// How many tests run at once: as many as the CPUs this process may use, as the C
@@ -511,7 +524,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
     for (runner.workers, 0..) |*w, k| w.* = .{ .index = k, .arena = .init(arena_backing.allocator), .shipper = if (graph) |g| try test_reach.Shipper.init(arena, g) else null };
     defer for (runner.workers) |*w| w.arena.deinit();
     // Started from this thread, which outlives every test: the helper dies with it.
-    if (comptime hosted.forks_tests) if (to_run.items.len != 0 and forksTests(core, runtime, timeout, graph)) {
+    if (comptime hosted.forks_tests) if (to_run.items.len != 0 and forksTests(core, runtime, timeout, graph, env)) {
         const root_of = try arena.alloc(u32, module.tests.len);
         runner.root_of = root_of;
         // One that doesn't start, as its code passes what one helper is sent, leaves each test

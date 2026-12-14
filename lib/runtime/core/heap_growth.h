@@ -12,8 +12,8 @@
 // one, and a resize realloc keeps in place are realloc's. Only the old block's pages are given
 // back: mimalloc keeps a block over 64 KiB alone in its page, its metadata outside the page.
 // The pages go back by `kova_sys_drop_pages`, which on macOS maps fresh ones over them.
-// Other routes link the host's allocator (glibc remaps) or a sanitizer's: plain realloc. A
-// static link with the checking heap (Zig's backing allocator) resizes through it, never here.
+// The runtime uses mimalloc in ordinary builds and in-memory execution. The checking
+// heap resizes through its own path; sanitizers use plain realloc.
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

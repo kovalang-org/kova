@@ -8,7 +8,7 @@
 //! Do not unload after startup installs signal handlers. Generated code binds
 //! only the runtime's functions (`platform/runtime.zig`), never its data or
 //! thread-local storage.
-//! These objects use the host's C library (glibc; `libSystem`) and are for in-memory
+//! These objects link the host's C library (glibc; `libSystem`) and are for in-memory
 //! execution, not the pure ELF link. `stdPath` finds an object by its std module path;
 //! a module exports the `kova_<module>_*` functions in its `c.h`.
 
@@ -46,9 +46,12 @@ pub const Runtime = enum {
         };
     }
 
-    /// The shared runtime of a `kova` for `os`, under its `bin`.
-    pub fn path(object: Runtime, gpa: std.mem.Allocator, bin_dir: []const u8, backend: IoBackend, os: Os) ![]const u8 {
-        const installed = try std.fmt.allocPrint(gpa, "kova-runtime/lib{s}.{s}", .{ object.name(backend), sharedSuffix(os) });
+    /// The shared runtime of a `kova` for `os`, under its `bin`. Linux keeps a
+    /// separate runtime for the checking heap so its backing allocations stay on libc.
+    pub fn path(object: Runtime, gpa: std.mem.Allocator, bin_dir: []const u8, backend: IoBackend, os: Os, checked_heap: bool) ![]const u8 {
+        const suffix = if (os == .linux and checked_heap) Variant.checked_heap.suffix() else "";
+        const installed = try std.fmt.allocPrint(gpa, "kova-runtime/lib{s}{s}.{s}", .{ object.name(backend), suffix, sharedSuffix(os) });
+        if (bin_dir.len == 0) return installed;
         defer gpa.free(installed);
         return std.fs.path.join(gpa, &.{ bin_dir, installed });
     }

@@ -35,10 +35,11 @@ pub const Cache = struct {
         if (std.mem.eql(u8, env.get("KOVA_TEST_FRESH") orelse "", "1")) return null;
         // A loader/allocator override can change what the hosted image executes, and so can
         // the runtime's internal fault injection: any internal variable but a report's.
+        // mimalloc reads its environment options case-insensitively.
         var vars = env.iterator();
         while (vars.next()) |entry| {
             const name = entry.key_ptr.*;
-            if (std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_") or std.mem.startsWith(u8, name, "MIMALLOC_") or
+            if (std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_") or std.ascii.startsWithIgnoreCase(name, "MIMALLOC_") or
                 std.mem.startsWith(u8, name, "MALLOC_") or std.mem.eql(u8, name, "GLIBC_TUNABLES") or
                 (std.mem.startsWith(u8, name, "KOVA_INTERNAL_") and !reportOnly(name))) return null;
         }
@@ -61,7 +62,7 @@ pub const Cache = struct {
         if (cache.shard_bytes == 0) return null;
 
         const exe = try std.process.executablePathAlloc(io, a);
-        const path = try build.Runtime.dev.path(a, std.fs.path.dirname(exe) orelse return null, backend, @import("../host/target.zig").target.os);
+        const path = try build.Runtime.dev.path(a, std.fs.path.dirname(exe) orelse return null, backend, @import("../host/target.zig").target.os, false);
         const file = try Io.Dir.cwd().openFile(io, path, .{});
         defer if (!opened) file.close(io);
         const stat = try file.stat(io);

@@ -201,7 +201,7 @@ fn execute(fd: posix.fd_t, report: *volatile u8, loaded_at: ?*volatile u64, spec
         .test_case => |t| t.launch.backend,
         .tests => |t| t.backend,
         .program => |p| p.backend,
-    }, runtime_fd);
+    }, req.checked_heap, runtime_fd);
     // Restore the caller's launch state before user code; a forked run's helper keeps its
     // sockets and, on macOS, the guard's pipe.
     const restored = switch (req.entry) {
@@ -276,7 +276,7 @@ fn openImage(fd: posix.fd_t) ![]align(std.heap.page_size_min) u8 {
     return posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
 }
 
-fn openRuntime(a: std.mem.Allocator, mode: Mode, backend: @import("../../precompiled.zig").IoBackend, pinned: ?posix.fd_t) !Runtime {
+fn openRuntime(a: std.mem.Allocator, mode: Mode, backend: @import("../../precompiled.zig").IoBackend, checked_heap: bool, pinned: ?posix.fd_t) !Runtime {
     defer if (pinned) |fd| os.close(fd);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const bin = os.exeDir(&buf) orelse return error.NativeRuntimeMissing;
@@ -284,7 +284,7 @@ fn openRuntime(a: std.mem.Allocator, mode: Mode, backend: @import("../../precomp
     const path = if (pinned) |fd|
         try os.pinnedPath(a, fd)
     else
-        try a.dupeSentinel(u8, try mode.path(a, bin, backend, @import("../target.zig").target.os), 0);
+        try a.dupeSentinel(u8, try mode.path(a, bin, backend, @import("../target.zig").target.os, checked_heap), 0);
     var rt = try Runtime.openPath(path, mode);
     rt.std_support = .{ .a = a, .bin = try a.dupe(u8, bin) };
     return rt;
