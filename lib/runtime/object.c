@@ -9,6 +9,33 @@
 #include "core/checked_heap_roots.h"
 #include "os/posix/testdata.h"
 
+// A program linked with the static bundle (`KOVA_BUNDLED_HEAP`) compares bytes with
+// `core/compare.h` and moves them with `core/move.h`: these strong definitions come before the
+// bundle's weak ones. A library keeps its host's, which it must not replace. The development
+// runtime, compiled unoptimised, keeps the bundle's too: unoptimised, the compare takes twice
+// the bundle's time on 5 bytes and saves only a fifth on 4 KiB.
+#if defined(KOVA_BUNDLED_HEAP) && !defined(KOVA_LIBRARY) && defined(__OPTIMIZE__)
+int memcmp(const void *a, const void *b, size_t n) {
+    return kova_compare(a, b, n, 1);
+}
+
+int bcmp(const void *a, const void *b, size_t n) {
+    return kova_compare(a, b, n, 0);
+}
+
+KOVA_MOVE_FN void *memmove(void *to, const void *from, size_t n) {
+    kova_move(to, from, n);
+    return to;
+}
+
+// Without `restrict`, the C compiler keeps `kova_move`'s order of loads and stores here too, so
+// a copy between ranges that overlap moves as `memmove` does.
+KOVA_MOVE_FN void *memcpy(void *to, const void *from, size_t n) {
+    kova_move(to, from, n);
+    return to;
+}
+#endif
+
 // Install the program's signal dispositions before checking can fail. No Kova
 // allocations occur before the checking heap takes over (including argv). A runtime
 // linked with checking on has it on from its first allocation.

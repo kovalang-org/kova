@@ -167,7 +167,7 @@ test "write a PIC object without resolving its C imports" {
     try std.testing.expectEqual(@as(usize, 2), decoded.fragment.fixups.len);
 }
 
-test "the runtime's byte, substring and literal-set searches agree with byte loops at every alignment, length, page edge and random range" {
+test "the runtime's byte, substring and literal-set searches, its byte comparison and its byte moves agree with byte loops at every alignment, length, page edge and random range" {
     const io = std.testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -187,9 +187,14 @@ test "the runtime's byte, substring and literal-set searches agree with byte loo
     try tmp.dir.writeFile(io, .{ .sub_path = "teddy.h", .data = @embedFile("runtime/core/teddy.h") });
     try tmp.dir.writeFile(io, .{ .sub_path = "find_test.c", .data = @embedFile("runtime/core/find_test.c") });
     try tmp.dir.writeFile(io, .{ .sub_path = "teddy_test.c", .data = @embedFile("runtime/core/teddy_test.c") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "compare_arch.h", .data = @embedFile("runtime/arch/" ++ arch ++ "/compare.h") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "compare.h", .data = @embedFile("runtime/core/compare.h") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "compare_test.c", .data = @embedFile("runtime/core/compare_test.c") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "move.h", .data = @embedFile("runtime/core/move.h") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "move_test.c", .data = @embedFile("runtime/core/move_test.c") });
     const exe = try std.fs.path.join(arena, &.{ root, "test" });
     // The development runtime's -O0 and the release runtime's -O2.
-    for ([_][]const u8{ "find_test.c", "teddy_test.c" }) |file| for ([_][]const u8{ "-O0", "-O2" }) |opt| for ([_][]const []const u8{
+    for ([_][]const u8{ "find_test.c", "teddy_test.c", "compare_test.c", "move_test.c" }) |file| for ([_][]const u8{ "-O0", "-O2" }) |opt| for ([_][]const []const u8{
         &.{ "cc", "-std=gnu11", opt, "-Wall", "-Wextra", "-Werror", "-o", exe, try std.fs.path.join(arena, &.{ root, file }) },
         &.{exe},
     }) |argv| {
