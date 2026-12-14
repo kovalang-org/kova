@@ -18,7 +18,7 @@ from unittest import mock
 sys.path.append(str(Path(__file__).resolve().parent / 'build_compare'))
 import ape  # noqa: E402
 import swarm  # noqa: E402
-from swarm import FULL, LANES, PROGRAMS, WIDTHS, options, plan  # noqa: E402
+from swarm import DEFAULT_LANES, FULL, LANES, WIDTHS, options, plan  # noqa: E402
 import swarm_report  # noqa: E402
 from swarm_report import MIB, S, page, sig, strip, times  # noqa: E402
 from results_summary import read_receipt  # noqa: E402
@@ -64,8 +64,10 @@ class PlanTest(unittest.TestCase):
             return [('hello', 1, 'kova'), ('1k', 1, 'kova'), ('10k', 1, 'kova'),
                     *(('50k', 1, lane) for lane in order), *(('50k', 16, lane) for lane in order)]
 
-        self.assertEqual(plan(args), [cells(['kova', 'go', 'rust']), cells(['go', 'rust', 'kova']),
-                                      cells(['rust', 'kova', 'go'])])
+        self.assertEqual(DEFAULT_LANES, ('kova', 'go', 'rust', 'zig', 'cpp'))
+        self.assertEqual(plan(args), [cells(['kova', 'go', 'rust', 'zig', 'cpp']),
+                                      cells(['go', 'rust', 'zig', 'cpp', 'kova']),
+                                      cells(['rust', 'zig', 'cpp', 'kova', 'go'])])
         self.assertEqual(plan(parsed(headline=True, smoke=True)), plan(args)[:1])
         # Shared Cargo build directories at K > 1 only when asked for, as in the full run.
         lanes = ['kova', 'rust-shared']
@@ -74,7 +76,8 @@ class PlanTest(unittest.TestCase):
 
     def test_flags_override_the_headline_preset(self):
         """The largest size given is the quoted one; tuned lanes there at the widest only; ape at the widest."""
-        args = parsed(headline=True, smoke=True, sizes=['hello', '1k', REAL], widths=[1, 2], lanes=list(LANES[:4]))
+        args = parsed(headline=True, smoke=True, sizes=['hello', '1k', REAL], widths=[1, 2],
+                      lanes=['kova', 'go', 'rust', 'go-trimpath'])
         self.assertEqual(plan(args), [[('hello', 1, 'kova'), ('1k', 1, 'kova'), ('1k', 1, 'go'), ('1k', 1, 'rust'),
                                        ('1k', 2, 'kova'), ('1k', 2, 'go'), ('1k', 2, 'rust'), ('1k', 2, 'go-trimpath'),
                                        (REAL, 2, 'kova'), (REAL, 2, 'go'), (REAL, 2, 'rust')]])
@@ -86,18 +89,25 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan(parsed(headline=True, sizes=['10k', '1k'], widths=[16], lanes=['go', 'kova']))[0],
                          [('10k', 16, 'go'), ('10k', 16, 'kova'), ('1k', 16, 'kova')])
 
-    def test_full_plan_is_unchanged(self):
+    def test_full_preset_runs_the_new_lanes_on_every_generated_size(self):
         args = parsed()
         self.assertEqual((args.loop, args.tests_per_unit, args.rounds, args.sizes, args.widths, args.lanes),
-                         ('build', 1, 3, ['hello', '1k', '10k', '50k', REAL], list(WIDTHS), list(LANES)))
-        # ape, K=4 and the tuned lanes are the full run's.
-        self.assertEqual(sum(map(len, plan(args))), 3 * (5 + 4 * (5 * 4 + 1)))
+                         ('build', 1, 3, ['hello', '1k', '10k', '50k'], list(WIDTHS), list(LANES)))
+        for cells in plan(args):
+            self.assertEqual({(size, k, lane) for size, k, lane in cells if lane in ('zig', 'cpp')},
+                             {(size, k, lane) for size in FULL['sizes'] for k in WIDTHS for lane in ('zig', 'cpp')})
+
+    def test_existing_lanes_keep_their_full_matrix_order(self):
         for given in ({}, dict(smoke=True), dict(shared_k=True), dict(loop='test', sizes=[REAL], widths=[1, 8, 16]),
-                      dict(sizes=['10k'], widths=[1, 8], lanes=['rust-shared', 'go', 'kova'], rounds=5)):
+                      dict(sizes=['10k'], widths=[1, 8], rounds=5)):
             with self.subTest(given=given):
-                args = parsed(**given)
+                args = parsed(lanes=['kova', 'go', 'rust', 'go-trimpath', 'rust-shared'], **given)
                 self.assertEqual(plan(args), old_plan(args))
-        self.assertEqual(FULL['sizes'], list(PROGRAMS))
+
+    def test_real_program_refuses_zig_and_cpp_with_the_supported_sizes(self):
+        for given in ({}, dict(lanes=['go', 'zig']), dict(lanes=['cpp'])):
+            with self.subTest(given=given), self.assertRaisesRegex(ValueError, 'generated sizes \\(hello, 1k, 10k, 50k\\)'):
+                parsed(sizes=[REAL], **given)
 
 
 class FakeWatch:
@@ -195,7 +205,7 @@ def ops(scale, kinds, loop='test'):
 
 
 KINDS = ['leaf'] * 12 + ['core'] * 4 + ['signature'] * 4
-SCALE = {'kova': 1, 'go': 2, 'rust': 3, 'go-trimpath': 1.5}
+SCALE = {'kova': 1, 'go': 2, 'rust': 3, 'zig': 4, 'cpp': 5, 'go-trimpath': 1.5}
 
 
 def usage(blocks, here=None):
@@ -216,15 +226,16 @@ def fixture_cell(lane, size, k, other=0, holders=(), tests=None, loop='test', he
             if o['op'] == 'test':
                 o.update(tests_run=tests, tests=100)
     wall = sum(o['wall_ns'] for o in task)
-    machine = None if lane == 'rust' else usage(10 * MIB, 4 * MIB if here else None)
-    grown = None if lane == 'rust' else usage(int((10 + 10 * scale) * MIB), (4 + 2 * scale) * MIB if here else None)
+    no_cache = lane in ('rust', 'cpp')
+    machine = None if no_cache else usage(10 * MIB, 4 * MIB if here else None)
+    grown = None if no_cache else usage(int((10 + 10 * scale) * MIB), (4 + 2 * scale) * MIB if here else None)
     worktree = dict(sources=usage(MIB), tool=usage(int(scale * MIB)))
     disk = dict(repo=dict(sources=usage(MIB), tool=usage(MIB)),
                 machine=dict(start=machine, setup=machine, dev=grown, release=grown),
                 worktrees=[dict(dev=worktree, release=dict(worktree, **(dict(on_disk=dict(
                     disk=int(scale * MIB), uncompressed=MIB, referenced=MIB)) if here else {})))] * k)
     if here:
-        together = k * scale + (0 if lane == 'rust' else 4 + 2 * scale) - .5
+        together = k * scale + (0 if no_cache else 4 + 2 * scale) - .5
         disk['on_disk'] = dict(disk=int(together * MIB), uncompressed=MIB, referenced=MIB)
     return dict(
         lane=lane, size=size, k=k, seed=1, loop=loop, round=0, failures=[], setup={},
@@ -253,7 +264,8 @@ def fixture(real=False, loop='test', here=False):
     go4.update(dev=failed, release=failed, failures=[dict(step, phase='dev')], logs='failed/r0-50k-k4-go-0')
     del go4['disk']
     data = dict(smoke=False, headline=True, date='2026-12-10T02:42:07+08:00', duration_s=1860, loop=loop, tests_per_unit=10,
-                lines={'50k': dict(kova=51000, go=52000, rust=52500)}, tests={'50k': 501}, lanes=list(LANES),
+                lines={'50k': dict(kova=51000, go=52000, rust=52500)}, tests={'50k': 501},
+                lanes=['kova', 'go', 'rust', 'go-trimpath', 'rust-shared'],
                 sizes=['50k'], widths=[1, 4, 16], cells=cells, discarded=[],
                 machine=dict(cpu='Example CPU', cpus=list(range(12)), kernel='7.0.0', filesystem='btrfs',
                              mem_total='MemTotal:       31904428 kB'),
@@ -408,6 +420,38 @@ class PageTest(unittest.TestCase):
         # Wall to last task: 1 s + 21 × 2 s, a build with its check after each edit.
         self.assertIn('| Kova | 43.0 | 1,340 | 344 |', build)
         self.assertIn('| Leaf-body edit: build | 2.00 / 1.00 |', build)
+
+    def test_zig_and_cpp_in_all_headline_and_lifecycle_tables(self):
+        data = fixture(here=True)
+        data['lanes'] = list(LANES)
+        data['lines']['50k'].update(zig=60000, cpp=61000)
+        data['tools'].update(cpp='c++ (GCC) 15.3.1', cmake='cmake version 3.31.11', ninja='1.13.1')
+        data['cells'] += [fixture_cell(lane, '50k', k, tests=100, here=True)
+                          for k in (1, 4, 16) for lane in ('zig', 'cpp')]
+        text = page(data)
+        self.assertIn('# Many agents on one repository: Kova, Go, Rust, Zig and C++', text)
+        self.assertIn('60,000 of Zig, 61,000 of C++', text)
+        self.assertIn('c++ (GCC) 15.3.1; cmake version 3.31.11; Ninja 1.13.1', text)
+        self.assertNotIn('builds an executable before', text)
+        self.assertNotIn('first build of an executable', text)
+        self.assertIn('without a separate program build', text)
+        self.assertIn('one more test calls all modules', text)
+        self.assertIn('builds its own `build.zig` configurer', text)
+        self.assertIn('keeps the resulting Debug executables in its local cache', text)
+        self.assertIn('`-fincremental` is not used', text)
+        self.assertIn('there is no ccache', text)
+        self.assertIn('| Zig | 256 · 4.0× |', text)
+        self.assertIn('| C++ | 320 · 5.0× |', text)
+        self.assertIn('| 1 | Zig | 256 · 4.0× |', text)
+        self.assertIn('| 1 | C++ | 320 · 5.0× |', text)
+        self.assertIn('| Step | Kova | Go | Rust | Zig | C++ |', text)
+        self.assertIn('| C++ | 6.00 · 3.0× | 5.00 · 5.0× | none | none |', text)
+        self.assertTrue(all('| Zig | C++ |' in table for table in swarm_report.readme(data)))
+        tables = swarm_report.tables(data)
+        for name in ('Zig', 'C++'):
+            self.assertIn(f'| {name} | 1 | 100 [100, 100] of 100 |', tables)
+            self.assertEqual(tables.count(f'| {name} | 1 |'), 4)  # dev, release, disk and test counts
+            self.assertIn(f'| {name} | 50k |', tables)  # edits
 
     def test_one_cell_of_any_receipt_lists_kova_first(self):
         data = fixture()

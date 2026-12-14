@@ -1,10 +1,11 @@
-"""A layered program (a core module most others import) rendered in Kova, Go and Rust, and an agent task's edits."""
+"""A layered program (a core module most others import), rendered in each language, and an agent task's edits."""
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import random
 
-from gen import LANES, MANIFESTS, MASK, line_count
+from gen import MANIFESTS, MASK, line_count
+import graph_native as native
 
 HUB = 'hub'
 # Units per layer above the hub, steps per unit. Every unit imports the hub; a unit above layer 1 also imports two
@@ -16,7 +17,8 @@ SIZES = {
     '50k': ((10, 10, 10, 10, 9), 41),
 }
 EDITS = ('leaf',) * 12 + ('core',) * 4 + ('signature',) * 4
-GITIGNORE = {'kova': 'kova-out/\n', 'go': 'buildcompare\n', 'rust': 'target/\n'}
+GITIGNORE = {'kova': 'kova-out/\n', 'go': 'buildcompare\n', 'rust': 'target/\n',
+             'zig': '.zig-cache/\nzig-out/\n', 'cpp': 'build/\n'}
 
 KOVA_HUB = """\
 pub struct Record {
@@ -245,7 +247,7 @@ def tests(lane, unit, count):
             + '}\n')
 
 
-# Per lane: hub header, link, step, test, evaluate opening, step call, tune call, closing, qualifier, call prefix.
+# Per lane: hub body, link, step, evaluate opening, step call, tune call, closing, qualifier and the tune variants.
 SYNTAX = {
     'kova': dict(hub=KOVA_HUB, link=KOVA_LINK, step=KOVA_STEP,
                  begin='\npub fn evaluate(seed: u64) u64 {\n    var score: u64 = seed ^ @entry@\n',
@@ -262,7 +264,18 @@ SYNTAX = {
                  call='    score = step_@i@(score);\n', tune='    score = hub::tune(@args@);\n',
                  end='    score\n}\n', q='@unit@::', params=('x: u64', 'x: u64, bias: u64'),
                  body=('x ^ @tune@', '(x ^ @tune@).wrapping_add(bias)')),
+    'zig': dict(hub=native.ZIG_HUB, link=native.ZIG_LINK, step=native.ZIG_STEP,
+                begin='\npub fn evaluate(seed: u64) !u64 {\n    var score = seed ^ @entry@;\n',
+                call='    score = try step_@i@(score);\n', tune='    score = mod_hub.tune(@args@);\n',
+                end='    return score;\n}\n', q='mod_@unit@.', params=('x: u64', 'x: u64, bias: u64'),
+                body=('x ^ @tune@', '(x ^ @tune@) +% bias')),
+    'cpp': dict(hub=native.CPP_HUB, link=native.CPP_LINK, step=native.CPP_STEP,
+                begin='\nstd::uint64_t evaluate(std::uint64_t seed) {\n    auto score = seed ^ @entry@;\n',
+                call='    score = step_@i@(score);\n', tune='    score = hub::tune(@args@);\n',
+                end='    return score;\n}\n', q='@unit@::', params=('std::uint64_t x', 'std::uint64_t x, std::uint64_t bias'),
+                body=('x ^ @tune@', '(x ^ @tune@) + bias')),
 }
+LANGUAGES = tuple(SYNTAX)
 
 
 def render(text, **values):
@@ -375,7 +388,10 @@ class Graph:
 
     def sources(self, lane):
         """{relative path: text} of the whole project, tests included."""
-        out = {MANIFESTS[lane][0]: MANIFESTS[lane][1], '.gitignore': GITIGNORE[lane]}
+        out = {'.gitignore': GITIGNORE[lane]}
+        if lane in MANIFESTS:
+            name, text = MANIFESTS[lane]
+            out[name] = text
         out.update(main_source(lane, self))
         for u in self.units:
             out.update(unit_source(lane, u, self.mix, self.tune if u.layer <= 1 else None, self.tests))
@@ -417,6 +433,10 @@ class Graph:
 
 
 def main_source(lane, graph):
+    if lane == 'zig':
+        return {'build.zig': native.ZIG_BUILD, **native.zig_main(graph)}
+    if lane == 'cpp':
+        return native.cpp_main(graph)
     names = [u.name for u in graph.units]
     wide = bool(names) and graph.tests > 1
     if lane == 'kova':
@@ -455,12 +475,17 @@ def unit_source(lane, unit, mix, tune, count):
     s = SYNTAX[lane]
     hub = unit.name == HUB
     q = '' if hub else render(s['q'], unit=HUB)
+    deps = [d for d in unit.deps if d != unit.name]
     text = ''
+    if lane == 'zig':
+        text = 'const std = @import("std");\n' + native.zig_imports(deps)
+    elif lane == 'cpp':
+        text = (native.cpp_includes([unit.name, *deps]) + '\n#include <unordered_map>\n#include <vector>\n'
+                + f'\nnamespace {unit.name} {{\n')
     if hub:
         arity = tune.bias is not None
-        text = render(s['hub'], mix=mix, params=s['params'][arity], tune_body=render(s['body'][arity], tune=tune.value))
-    else:
-        deps = list(dict.fromkeys(unit.deps))
+        text += render(s['hub'], mix=mix, params=s['params'][arity], tune_body=render(s['body'][arity], tune=tune.value))
+    elif lane not in ('zig', 'cpp'):
         if lane == 'kova':
             text = ''.join(f'import buildcompare::{d}\n' for d in deps)
         elif lane == 'go':
@@ -483,15 +508,21 @@ def unit_source(lane, unit, mix, tune, count):
                 f'src/{unit.name}/{unit.name}.test.kova': tests(lane, unit.name, count)}
     if lane == 'go':
         return {f'{unit.name}/{unit.name}.go': text, f'{unit.name}/{unit.name}_test.go': tests(lane, unit.name, count)}
+    if lane == 'zig':
+        return {f'src/{unit.name}.zig': text + native.zig_tests(count)}
+    if lane == 'cpp':
+        types = render(native.CPP_HUB_TYPES, params=s['params'][arity]) if hub else None
+        return {f'src/{unit.name}.hpp': native.cpp_header(unit, types), f'src/{unit.name}.cpp': text + '}\n'}
     return {f'src/{unit.name}.rs': text + tests(lane, unit.name, count)}
 
 
 def source_lines(sources):
-    return sum(line_count(text) for name, text in sources.items() if name.endswith(('.kova', '.go', '.rs')))
+    return sum(line_count(text) for name, text in sources.items()
+               if name != 'build.zig' and name.endswith(('.kova', '.go', '.rs', '.zig', '.hpp', '.cpp')))
 
 
 if __name__ == '__main__':
     import sys
     for size in SIZES:
         g = Graph.seeded(size, 1611)
-        print(size, {lane: source_lines(g.sources(lane)) for lane in LANES}, g.checksum(), file=sys.stderr)
+        print(size, {lane: source_lines(g.sources(lane)) for lane in LANGUAGES}, g.checksum(), file=sys.stderr)

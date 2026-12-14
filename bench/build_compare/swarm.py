@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import subprocess as sp
@@ -19,19 +20,22 @@ from threading import Barrier, Event
 import time
 
 import ape
-from graph import SIZES, Graph, source_lines
+from graph import LANGUAGES, SIZES, Graph, source_lines
+from graph_native import ZIG_BUILD
 import run
 from run import CGROUP, LIBC, AdmissionWatch, capture, dump
 
-LANES = ('kova', 'go', 'rust', 'go-trimpath', 'rust-shared')
-DEFAULT_LANES = LANES[:3]  # each tool as installed; the others change one setting (tuned)
+DEFAULT_LANES = LANGUAGES  # each tool as installed; the others change one setting (tuned)
+LANES = (*DEFAULT_LANES, 'go-trimpath', 'rust-shared')
+GENERATED_ONLY = ('zig', 'cpp')
 PROGRAMS = (*SIZES, ape.NAME)  # the generated program's sizes, and the real program
 WIDTHS = (1, 4, 8, 16, 32)
 LOOPS = ('build', 'test')
-# What a run measures unless a flag says otherwise. The full matrix is every lane at every width, program and round.
+# What a run measures unless a flag says otherwise. The full matrix covers the generated programs;
+# the real program is selected separately with the lanes that support it.
 # The headline is what the project README quotes and nothing else: three rounds of the test loop on the 50k program,
 # the default lanes at 1 and 16 tasks at once, and Kova alone at 1 task on each smaller size (its floor per task).
-FULL = dict(loop='build', tests_per_unit=1, rounds=3, sizes=list(PROGRAMS), widths=list(WIDTHS), lanes=list(LANES))
+FULL = dict(loop='build', tests_per_unit=1, rounds=3, sizes=list(SIZES), widths=list(WIDTHS), lanes=list(LANES))
 HEADLINE = dict(loop='test', tests_per_unit=10, rounds=3, sizes=list(SIZES), widths=[1, 16], lanes=list(DEFAULT_LANES))
 BIN = run.BIN
 MEMORY_MAX = '18G'
@@ -55,8 +59,9 @@ def language(lane):
 
 # Machine-level state per lane: the directory, under a cell's scratch, that its tool keeps across projects. Cargo's
 # home is left as installed and not measured (a std-only build writes only its lock and usage database there).
-MACHINE = {'kova': 'xdg-cache', 'go': 'go-cache', 'go-trimpath': 'go-cache', 'rust': None, 'rust-shared': 'rust-build'}
-WARMED = ('xdg-cache', 'go-cache')  # warmed once per run, copied into each cell of a lane that keeps it
+MACHINE = {'kova': 'xdg-cache', 'go': 'go-cache', 'go-trimpath': 'go-cache', 'rust': None, 'rust-shared': 'rust-build',
+           'zig': 'zig-cache', 'cpp': None}
+WARMED = ('xdg-cache', 'go-cache', 'zig-cache')  # warmed once per run, copied into each cell of a lane that keeps it
 
 
 def usage(root, tracked=frozenset()):
@@ -119,8 +124,9 @@ def entries(root):
     return [path for path in sorted(Path(root).iterdir()) if path.name != '.git']
 
 
-def commands(lane, binary=BIN):
-    """Each tool's default commands. `split` is the separate step that splits the test command (ape's cells): a
+def commands(lane, binary=BIN, *, first=False):
+    """Each tool's default commands. `first` starts without a Debug build directory. `split` is the separate
+    step that splits the test command (ape's cells): a
     command that builds the tests without running any, before the test command; Kova's test command has none."""
     lang = language(lane)
     if lang == 'kova':
@@ -130,17 +136,28 @@ def commands(lane, binary=BIN):
     if lang == 'go':
         return dict(build=['go', 'build'], release=['go', 'build'], test=['go', 'test', './...'],
                     split=['go', 'test', '-run=^$', './...'], exe=binary, release_exe=binary)
+    if lang == 'zig':
+        exe = f'zig-out/bin/{binary}'
+        return dict(build=['zig', 'build'], release=['zig', 'build', '-Doptimize=ReleaseFast'],
+                    test=['zig', 'build', 'test', '--summary', 'all'], split=['zig', 'build', 'tests-build'],
+                    exe=exe, release_exe=exe)
+    if lang == 'cpp':
+        def preset(name, configure=False):
+            return ['cmake', '--workflow' if configure else '--build', '--preset', name]
+        return dict(build=preset('dev', first), release=preset('release', True), test=preset('test', first),
+                    split=preset('tests-build', first), exe=f'build/debug/{binary}', release_exe=f'build/release/{binary}')
     return dict(build=['cargo', 'build', '--offline'], release=['cargo', 'build', '--offline', '--release'],
                 test=['cargo', 'test', '--offline'], split=['cargo', 'test', '--offline', '--no-run'],
                 exe=f'target/debug/{binary}', release_exe=f'target/release/{binary}')
 
 
-def account(argv, cwd, env, log, capture_stdout=False):
+def account(argv, cwd, env, log, capture_stdout=False, merge_stderr=False):
     start = time.monotonic_ns()
     with log.open('ab') as out:
         out.write(f'$ {" ".join(map(str, argv))}\n'.encode())
         out.flush()
-        p = sp.Popen(argv, cwd=cwd, env=env, stdout=sp.PIPE if capture_stdout else out, stderr=out, stdin=sp.DEVNULL)
+        p = sp.Popen(argv, cwd=cwd, env=env, stdout=sp.PIPE if capture_stdout else out,
+                     stderr=sp.STDOUT if merge_stderr else out, stdin=sp.DEVNULL)
         stdout = p.stdout.read() if capture_stdout else b''
         _, status, usage = os.wait4(p.pid, 0)
         wall = time.monotonic_ns() - start
@@ -193,6 +210,28 @@ def task(spec, env, log, stop=None):
     return records
 
 
+# Zig's build summary is on stderr; CTest's summary is on stdout. Neither replays test results per module.
+TEST_SUMMARY = {'zig': r'^Build Summary: [^\n]*; (\d+)/(\d+) tests? passed',
+                'cpp': r'^100% tests passed, (\d+) tests? failed out of (\d+)'}
+
+
+def tests_run(lang, output, packages=None, expected=None):
+    if lang not in TEST_SUMMARY:
+        return ape.tests_run(lang, output, packages)
+    # A forced-color summary may decorate the label, counts and cached marker even when captured to a pipe.
+    output = re.sub(r'\x1b\[[0-9;]*m', '', output)
+    match = re.search(TEST_SUMMARY[lang], output, re.MULTILINE)
+    if not match:
+        if lang == 'zig' and expected is not None and re.search(r'^.*\brun test cached[ \t]*$', output, re.MULTILINE):
+            return 0, expected  # Zig can replay the whole test executable, not individual tests
+        raise ValueError(f'{lang} printed no test summary')
+    first, total = map(int, match.groups())
+    passed = first if lang == 'zig' else total - first
+    if passed != total or (expected is not None and total != expected):
+        raise ValueError(f'{lang} printed {passed}/{total} tests passed; expected {expected or total}')
+    return passed, total
+
+
 def operation(op, env, log):
     """One operation of a task: its records, none for an edit (a copy, off the clock)."""
     records = []
@@ -202,14 +241,16 @@ def operation(op, env, log):
         return records
     exe = Path(op['cwd']) / op['exe'] if 'exe' in op else None
     before = stamp(exe) if op.get('fresh') else None
+    count = op.get('count')
     if op['op'] == 'worktree':
         stdout, rec = b'', add_worktree(op, env, log)
     else:
-        stdout, rec = account(op['argv'], op['cwd'], env, log, capture_stdout='count' in op)
+        stdout, rec = account(op['argv'], op['cwd'], env, log, capture_stdout=count is not None,
+                              merge_stderr=count is not None and count['lang'] == 'zig')
     rec.setdefault('retries', 0)
     rec.update(op=op['op'], edit=op.get('edit'), kind=op.get('kind'))
-    if 'count' in op:
-        rec['tests_run'], rec['tests'] = ape.tests_run(op['count']['lang'], stdout.decode(), op['count']['packages'])
+    if count is not None:
+        rec['tests_run'], rec['tests'] = tests_run(output=stdout.decode(), **count)
     records.append(rec)
     if exe:
         if op.get('fresh') and stamp(exe) == before:
@@ -372,6 +413,28 @@ def write_tree(root, files):
         path.write_text(text)
 
 
+def warm_zig(out, env):
+    """Warm the toolchain in each mode without building a measured program."""
+    root = out / 'warm' / 'zig'
+    write_tree(root, {'build.zig': ZIG_BUILD.replace('buildcompare', 'warm'), 'src/main.zig': '''\
+const std = @import("std");
+
+pub fn main(init: std.process.Init) !void {
+    var buf: [64]u8 = undefined;
+    var writer = std.Io.File.Writer.initStreaming(.stdout(), init.io, &buf);
+    try writer.interface.writeAll("ready\\n");
+    try writer.interface.flush();
+}
+
+test "warm the test runner" {
+    try std.testing.expect(true);
+}
+'''})
+    cmd = commands('zig')
+    for step in ('build', 'test', 'release'):
+        run.checked(cmd[step], root, env, root / f'{step}.log')
+
+
 class States:
     """Each task's 20 programs and what their binary prints, shared by every lane of a cell. The generated program
     prints its checksum, which every edit changes; ape's check runs `ape version`, and its unit tests check the
@@ -396,9 +459,9 @@ class States:
         return graph, *self.cache[key]
 
 
-def lane_commands(lane, size, kova):
+def lane_commands(lane, size, kova, *, first=False):
     return {name: [kova if a == '@kova@' else a for a in argv] if isinstance(argv, list) else argv
-            for name, argv in commands(lane, ape.NAME if size == ape.NAME else BIN).items()}
+            for name, argv in commands(lane, ape.NAME if size == ape.NAME else BIN, first=first).items()}
 
 
 def tuned(lane, env, root):
@@ -446,7 +509,7 @@ def split(root, cmd, env, wt, program, seed, lang, packages):
         if cmd['split']:
             rec['tests_build'] = account(cmd['split'], wt, env, log)[1]
         stdout, rec['test'] = account(cmd['test'], wt, env, log, capture_stdout=True)
-        rec['test']['tests_run'], rec['test']['tests'] = ape.tests_run(lang, stdout.decode(), packages)
+        rec['test']['tests_run'], rec['test']['tests'] = tests_run(lang, stdout.decode(), packages)
         out.append(rec)
         before = p
     return out
@@ -467,6 +530,7 @@ def phase_failures(phase, record):
 def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     """One lane × size × K: build the repo's main checkout off the clock, then K tasks at once, then K releases."""
     cmd = lane_commands(lane, size, args.kova)
+    first_cmd = lane_commands(lane, size, args.kova, first=True)
     lang = language(lane)
     real = size == ape.NAME
     check_args = ['version'] if real else []
@@ -475,7 +539,8 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     if MACHINE[lane] in WARMED:
         sp.run(['cp', '-a', '--reflink=auto', args.out / MACHINE[lane], root / MACHINE[lane]], check=True)
     (root / 'tmp').mkdir()
-    env = dict(env, XDG_CACHE_HOME=str(root / 'xdg-cache'), GOCACHE=str(root / 'go-cache'), TMPDIR=str(root / 'tmp'))
+    env = dict(env, XDG_CACHE_HOME=str(root / 'xdg-cache'), GOCACHE=str(root / 'go-cache'),
+               ZIG_GLOBAL_CACHE_DIR=str(root / 'zig-cache'), TMPDIR=str(root / 'tmp'))
     machine = root / MACHINE[lane] if MACHINE[lane] else None
 
     # Each reading of disk use, off the clock: allocated bytes, and with `args.on_disk` what btrfs holds for the same
@@ -500,6 +565,8 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     program, _, _ = states.get(size, seed, 0)
     sources = program.sources(lang)
     count = dict(lang=lang, packages=ape.go_tests(sources) if lang == 'go' else None)
+    if lang in TEST_SUMMARY:
+        count['expected'] = program.test_count
     tracked = frozenset(sources)
     write_tree(repo, sources)
     log = root / 'setup.log'
@@ -508,7 +575,7 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
     sp.run([*GIT, 'commit', '-q', '-m', 'program'], cwd=repo, check=True, env=dict(env, GIT_AUTHOR_DATE='2026-01-01T00:00:00Z', GIT_COMMITTER_DATE='2026-01-01T00:00:00Z'))
     setup = {}
     try:
-        _, setup['build'] = account(cmd['build'], repo, env, log)
+        _, setup['build'] = account(first_cmd['build'], repo, env, log)
         if loop == 'test':
             _, setup['test'] = account(cmd['test'], repo, env, log)
     except ValueError as error:
@@ -525,11 +592,12 @@ def cell(root, lane, size, k, seed, loop, env, args, cpus, states):
         ops = [dict(op='worktree', argv=[*GIT, 'worktree', 'add', '-q', '-B', f'task{t:02}', str(wt)], cwd=str(repo))]
 
         def step(edit, kind, stdout):
+            step_cmd = cmd if edit else first_cmd
             # The test loop checks no binary here: the release build at the task's end checks the last edit's output.
             if loop == 'test':
-                ops.append(dict(op='test', argv=cmd['test'], cwd=str(wt), edit=edit, kind=kind, count=count))
+                ops.append(dict(op='test', argv=step_cmd['test'], cwd=str(wt), edit=edit, kind=kind, count=count))
             else:
-                ops.append(dict(op='build', argv=cmd['build'], cwd=str(wt), exe=cmd['exe'], args=check_args,
+                ops.append(dict(op='build', argv=step_cmd['build'], cwd=str(wt), exe=cmd['exe'], args=check_args,
                                 stdout=stdout, fresh=True, edit=edit, kind=kind))
 
         step(0, 'first', first)
@@ -614,7 +682,7 @@ def plan(args):
         for size in args.sizes:
             for k in args.widths:
                 for lane in order:
-                    if size == 'hello' and lane != 'kova':
+                    if size == 'hello' and lane not in ('kova', *GENERATED_ONLY):
                         continue
                     if args.headline and (size == ape.NAME and (k < widest or lane not in DEFAULT_LANES)
                                           or size not in (ape.NAME, top) and (lane != 'kova' or k > narrowest)
@@ -659,13 +727,16 @@ def run_matrix(args):
     began = time.monotonic()
     # The run's start in local time with its UTC offset, as the runtime benchmarks keep theirs; pages show its date.
     date = datetime.now().astimezone().isoformat(timespec='seconds')
-    env = dict(os.environ, **ape.GIT_ENV, GOCACHE=str(args.out / 'go-cache'), XDG_CACHE_HOME=str(args.out / 'xdg-cache'))
+    env = dict(os.environ, **ape.GIT_ENV, GOCACHE=str(args.out / 'go-cache'), XDG_CACHE_HOME=str(args.out / 'xdg-cache'),
+               ZIG_GLOBAL_CACHE_DIR=str(args.out / 'zig-cache'))
+    env.pop('ZIG_LOCAL_CACHE_DIR', None)  # each Zig worktree keeps its own local cache
     os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS', 'unix:path=' + os.environ['XDG_RUNTIME_DIR'] + '/bus')
     generated = [size for size in args.sizes if size != ape.NAME]
-    counts = {size: {lang: source_lines(Graph.seeded(size, 1611, args.tests_per_unit).sources(lang))
-                     for lang in ('kova', 'go', 'rust')} for size in generated}
-    tests = {size: Graph.seeded(size, 1611, args.tests_per_unit).test_count for size in generated}
+    languages = [lang for lang in LANGUAGES if lang not in GENERATED_ONLY or lang in args.lanes]
+    graphs = {size: Graph.seeded(size, 1611, args.tests_per_unit) for size in generated}
+    counts = {size: {lang: source_lines(graph.sources(lang)) for lang in languages} for size, graph in graphs.items()}
+    tests = {size: graph.test_count for size, graph in graphs.items()}
     machine = dict(cpus=cpus, cpu=next(line.partition(':')[2].strip() for line in
                                        Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')),
                    kernel=os.uname().release, mem_total=Path('/proc/meminfo').read_text().splitlines()[0],
@@ -673,6 +744,9 @@ def run_matrix(args):
     tools = dict(zip(('zig', 'go', 'rustc', 'cargo', 'git'),
                      (capture('zig', 'version'), capture('go', 'version'), capture('rustc', '-Vv'),
                       capture('cargo', '-V'), capture('git', '--version'))))
+    if 'cpp' in args.lanes:
+        tools.update(cpp=capture('c++', '--version').splitlines()[0], cmake=capture('cmake', '--version').splitlines()[0],
+                     ninja=capture('ninja', '--version'))
     tools.update(kova=args.kova, kova_sha256=capture('sha256sum', args.kova).split()[0],
                  kova_revision=kova_build(args.kova), repo_head=capture('git', '-C', run.ROOT, 'rev-parse', 'HEAD'))
     receipt = dict(smoke=args.smoke, headline=args.headline, date=date, lines=counts,
@@ -687,6 +761,8 @@ def run_matrix(args):
                               oracle=oracle(args.out, lanes, env, args.kova))
         dump(args.out / 'receipt.json', receipt)
     run.warm(args.out, env, args.kova)
+    if 'zig' in args.lanes:
+        warm_zig(args.out, env)
     states = States(args.tests_per_unit)
     if police:
         capture(args.gate, 'status')
@@ -749,7 +825,7 @@ def main():
     parser.add_argument('--smoke', action='store_true', help='one round, checksums only; use the gate test class')
     parser.add_argument('--headline', action='store_true',
                         help='the cells the project README quotes, 3 rounds of the test loop with 10 tests per '
-                        'unit: 50k at K=1 and 16 (kova, go, rust), and kova alone at K=1 on hello, 1k and 10k; '
+                        'unit: 50k at K=1 and 16 (kova, go, rust, zig, cpp), and kova alone at K=1 on hello, 1k and 10k; '
                         'records the load and gate holders instead of waiting for an idle host; flags given '
                         'override the preset (the largest size given is the quoted one)')
     parser.add_argument('--loop', choices=LOOPS)
@@ -761,7 +837,11 @@ def main():
     parser.add_argument('--tests-per-unit', type=int, metavar='N',
                         help='tests per unit; above 1, main also gets one test that calls every unit')
     parser.add_argument('--shared-k', action='store_true', help='also run rust-shared with K > 1 (fails its check)')
-    run_matrix(options(parser.parse_args()))
+    try:
+        args = options(parser.parse_args())
+    except ValueError as error:
+        parser.error(str(error))
+    run_matrix(args)
 
 
 def options(args):
@@ -769,6 +849,9 @@ def options(args):
     for name, value in (HEADLINE if args.headline else FULL).items():
         if getattr(args, name) is None:
             setattr(args, name, value)
+    if ape.NAME in args.sizes and set(GENERATED_ONLY).intersection(args.lanes):
+        raise ValueError(f'Zig and C++ require generated sizes ({", ".join(SIZES)}); '
+                         'for --sizes ape, select lanes without zig or cpp')
     return args
 
 

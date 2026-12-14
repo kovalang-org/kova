@@ -45,6 +45,42 @@ def receipt(process, retries=dict(kova=None, rust=None)):
                 machine=dict(cpu='CPU', cpus=list(range(12))), tools=dict(go='go', rustc='rustc', repo_head='0' * 40))
 
 
+class NativeCommandsTest(unittest.TestCase):
+    def test_zig_uses_debug_tests_and_releasefast_for_the_program(self):
+        self.assertEqual(swarm.commands('zig'),
+                         dict(build=['zig', 'build'], release=['zig', 'build', '-Doptimize=ReleaseFast'],
+                              test=['zig', 'build', 'test', '--summary', 'all'], split=['zig', 'build', 'tests-build'],
+                              exe='zig-out/bin/buildcompare', release_exe='zig-out/bin/buildcompare'))
+        self.assertIn(swarm.MACHINE['zig'], swarm.WARMED)
+
+    def test_cpp_configures_on_the_first_command_and_reuses_the_build_tree_after_edits(self):
+        cmd = swarm.commands('cpp')
+        for step, name in (('build', 'dev'), ('test', 'test'), ('split', 'tests-build')):
+            self.assertEqual(cmd[step], ['cmake', '--build', '--preset', name])
+            self.assertEqual(swarm.commands('cpp', first=True)[step], ['cmake', '--workflow', '--preset', name])
+        self.assertEqual(cmd['release'], ['cmake', '--workflow', '--preset', 'release'])
+        self.assertEqual((cmd['exe'], cmd['release_exe']), ('build/debug/buildcompare', 'build/release/buildcompare'))
+        self.assertIsNone(swarm.MACHINE['cpp'])
+
+    def test_counts_come_from_the_tool_summaries(self):
+        for lane, output in (('zig', 'Build Summary: 3/3 steps succeeded; 13/13 tests passed\n'),
+                             ('cpp', '100% tests passed, 0 tests failed out of 13\n')):
+            with self.subTest(lane=lane):
+                self.assertEqual(swarm.tests_run(lane, output, expected=13), (13, 13))
+                with self.assertRaisesRegex(ValueError, 'expected 12'):
+                    swarm.tests_run(lane, output, expected=12)
+                with self.assertRaisesRegex(ValueError, 'no test summary'):
+                    swarm.tests_run(lane, '', expected=13)
+        self.assertEqual(swarm.tests_run('zig', 'Build Summary: 3/3 steps succeeded; 1/1 test passed\n', expected=1), (1, 1))
+        self.assertEqual(swarm.tests_run('zig', 'test success\n+- run test cached\n', expected=13), (0, 13))
+
+    def test_zig_counts_with_forced_terminal_colors(self):
+        summary = '\x1b[36m\x1b[1mBuild Summary: \x1b[0m3/3 steps succeeded\x1b[2m\x1b[0m'
+        self.assertEqual(swarm.tests_run('zig', summary + '; 13/13 tests passed\n', expected=13), (13, 13))
+        self.assertEqual(swarm.tests_run('zig', summary + '\n\x1b(0mq\x1b(B run test\x1b[32m cached\x1b[0m\n',
+                                        expected=13), (0, 13))
+
+
 class SwarmReportTest(unittest.TestCase):
     def test_process_peak_beside_group_peak_with_ratio(self):
         data = receipt(dict(kova=40, rust=50))
