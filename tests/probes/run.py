@@ -30,6 +30,7 @@ class Probe:
     variant: str = ''
     fast: bool = True
     only: tuple = ()  # (kind, why) of each `# linux-only` or `# x86-64-only` line that covers it; (): runs anywhere
+    out_of_line: tuple = ()  # `# out-of-line:` names: functions no call splices (KOVA_INTERNAL_OUT_OF_LINE)
 
     @property
     def name(self):
@@ -45,6 +46,7 @@ class Probe:
         tier = None
         fast = []
         only = []  # (kind, its variants or None for every one, why)
+        out_of_line = []
         with script.open() as source:
             for line in source:
                 line = line.strip()
@@ -58,6 +60,8 @@ class Probe:
                     tier = line.split(':', 1)[1].strip()
                 elif line.startswith('# fast:'):
                     fast.extend(line.split(':', 1)[1].split())
+                elif line.startswith('# out-of-line:'):
+                    out_of_line.extend(line.split(':', 1)[1].split())
                 elif found := ONLY_LINE.fullmatch(line):
                     named = found['variants']
                     only.append((found['kind'], None if named is None else named.split(), found['why'].strip()))
@@ -88,7 +92,8 @@ class Probe:
                 raise ValueError(f'{name}: more than one `# {twice}` line covers {variant or "the probe"}')
             return found
 
-        probe = cls(script, tuple(needs), serial, opt_in, fast=tier is None, only=covering(''))
+        probe = cls(script, tuple(needs), serial, opt_in, fast=tier is None, only=covering(''),
+                    out_of_line=tuple(out_of_line))
         if not variants:
             return [probe]
         return [replace(probe, variant=v, fast=probe.fast and (not fast or v in fast), only=covering(v))
@@ -227,6 +232,8 @@ def run(probes, jobs, kova, zig, scratch, report, interrupted, skipped=None):
                 # a run, without writing in the user's cache or other runs' caches.
                 env = dict(os.environ, TMPDIR=str(work), XDG_CACHE_HOME=str(scratch / 'cache'),
                            KOVA_TEST_FRESH='1')
+                if probe.out_of_line:
+                    env['KOVA_INTERNAL_OUT_OF_LINE'] = ','.join(probe.out_of_line)
                 start = time.monotonic()
                 command = ['bash', probe.script, kova, zig, work]
                 if probe.variant:

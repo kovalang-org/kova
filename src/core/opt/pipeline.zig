@@ -4,6 +4,8 @@
 const std = @import("std");
 const G = @import("../graph.zig");
 const Ix = @import("../index.zig");
+const Image = @import("../../native/image.zig");
+const ElfNames = @import("../../native/elf_names.zig");
 const Simplify = @import("simplify.zig");
 const Promote = @import("promote.zig");
 const Inline = @import("inline.zig");
@@ -58,9 +60,27 @@ pub const Config = struct {
     transport: bool = false,
     /// `KOVA_INTERNAL_OPT_REPORT`: each pass's time and counts on stderr.
     report: bool = false,
+    /// `KOVA_INTERNAL_OUT_OF_LINE`: link names, separated by commas, of
+    /// functions no call splices, for the native probes that read one
+    /// function's code.
+    out_of_line: ?[]const u8 = null,
 
     pub fn on(c: Config) bool {
         return c.passes.count() != 0;
+    }
+
+    /// Whether `out_of_line` names `name` as its symbol spells it
+    /// (`app::Row.shift`).
+    pub fn outOfLine(c: Config, name: Image.Name) bool {
+        const list = c.out_of_line orelse return false;
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        ElfNames.write(&w, name) catch return false;
+        var it = std.mem.tokenizeScalar(u8, list, ',');
+        while (it.next()) |word| {
+            if (std.mem.eql(u8, word, w.buffered())) return true;
+        }
+        return false;
     }
 
     /// The development default, with operators spliced where the image traces
@@ -384,4 +404,13 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try std.testing.expect(c.optional_result_home and !c.owner_result_home);
     try c.parse("record-result-home");
     try std.testing.expect(c.record_result_home and !c.optional_result_home);
+}
+
+test "KOVA_INTERNAL_OUT_OF_LINE names functions as their symbols spell them" {
+    const func: Image.Name = .init("kova", "FP3:pkg8:pkg::modN4:func");
+    try std.testing.expect(!Config.release.outOfLine(func));
+    var c: Config = .{ .out_of_line = "pkg::mod,pkg::mod::func" };
+    try std.testing.expect(c.outOfLine(func));
+    c.out_of_line = "pkg::mod,func";
+    try std.testing.expect(!c.outOfLine(func));
 }

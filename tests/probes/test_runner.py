@@ -54,7 +54,8 @@ class RunnerTests(unittest.TestCase):
 
     def test_parallel_with_serial_barrier_and_ordered_results(self):
         probes = [self.probe(name, header) for name, header in (
-            ('a', ''), ('b', ''), ('c', '# serial\n'), ('d', ''), ('e', '# needs: missing-tool\n'))]
+            ('a', '# out-of-line: app::f\n# out-of-line: app::T.g\n'), ('b', ''), ('c', '# serial\n'), ('d', ''),
+            ('e', '# needs: missing-tool\n'))]
         scratch = self.root / 'scratch'
         scratch.mkdir()
         done = deque([(2, 0), (1, 0), (3, 124), (4, 7)])
@@ -68,6 +69,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(argv[-1], cwd)
             self.assertEqual(env['TMPDIR'], str(cwd))
             self.assertEqual(env['XDG_CACHE_HOME'], str(scratch / 'cache'))
+            self.assertEqual(env.get('KOVA_INTERNAL_OUT_OF_LINE'), 'app::f,app::T.g' if probe == 'a' else None)
             self.assertTrue(start_new_session)
             self.assertEqual(active, {1} if probe == 'b' else set())
             pid = ord(probe) - ord('a') + 1

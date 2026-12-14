@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # needs: objdump
 # x86-64-only: x86-64 copies and compares (`movups`, `ucomisd`) in the disassembly
+# out-of-line: app::sum
 set -euo pipefail
 kova=$1
 here=$(dirname "$(realpath "$0")")
 cd "$3"
 cp "$here/main.kova" app.kova
 "$kova" build --release --internal-symbols --out-dir=. app.kova
-[[ $(./app) == 440 ]]
+[[ $(./app) == 22 ]]
 objdump -d --no-show-raw-insn --disassemble=app::sum app > sum.asm
 if ! grep -Fq '<app::sum>:' sum.asm; then
-    echo 'sum: spliced into main; the probe needs it out of line' >&2
+    echo 'sum: spliced into main despite `# out-of-line`' >&2
     exit 1
 fi
 # The method is spliced and its first test reads the array item in place.

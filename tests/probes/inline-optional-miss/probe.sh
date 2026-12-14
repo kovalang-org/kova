@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # needs: objdump
 # x86-64-only: x86-64 zero fills (calls of `memset`, or a zeroed XMM register stored) counted in the disassembly
+# out-of-line: app::sum app::first_miss
 set -euo pipefail
 kova=$1
 here=$(dirname "$(realpath "$0")")
 cd "$3"
 cp "$here/main.kova" app.kova
 "$kova" build --release --internal-symbols --out-dir=. app.kova
-[[ $(./app) == '440 true' ]]
+[[ $(./app) == '99 true' ]]
 for name in sum first_miss; do
     objdump -d --no-show-raw-insn --disassemble="app::$name" app > "$name.asm"
     if ! grep -Fq "<app::$name>:" "$name.asm"; then
-        echo "$name: spliced into main; the probe needs it out of line" >&2
+        echo "$name: spliced into main despite \`# out-of-line\`" >&2
         exit 1
     fi
     if grep -Eq '[[:space:]]callq?[[:space:]].*<app::Row.shift>' "$name.asm"; then

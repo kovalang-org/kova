@@ -251,6 +251,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         return 1;
     };
     optimise.report = env.get("KOVA_INTERNAL_OPT_REPORT") != null;
+    optimise.out_of_line = env.get("KOVA_INTERNAL_OUT_OF_LINE");
     // `image` builds for a target `kova` makes code for, each with a convention.
     const convention = @import("abi.zig").ofTarget(r.target).?;
     var p: plan.Plan = if (r.library != null)

@@ -926,8 +926,12 @@ fn Demand(comptime Sink: type) type {
             const result_home = callee == .entry and resolve.resultHome(callee.entry);
             if (callee == .entry and @backingInt(callee.entry) < d.accesses.len)
                 d.accesses[@backingInt(callee.entry)] = try CallAccess.summarise(tmp, &out, result_home, &resolve);
-            const whole = try d.store.keepForCall(&out, splice_once and callee == .entry and d.calledOnce(callee.entry));
-            const guard = if (whole == null and !Variant.fits(out.g) and p.optimise.passes.contains(.@"inline"))
+            // A body kept out of line has no variant, so no call splices it,
+            // nor its specialised copies.
+            const own = if (callee == .entry and @backingInt(callee.entry) >= d.base) d.names[@backingInt(d.copies.items[@backingInt(callee.entry) - d.base].callee)] else name;
+            const splices = !p.optimise.outOfLine(own);
+            const whole = if (splices) try d.store.keepForCall(&out, splice_once and callee == .entry and d.calledOnce(callee.entry)) else null;
+            const guard = if (splices and whole == null and !Variant.fits(out.g) and p.optimise.passes.contains(.@"inline"))
                 try d.keepGuard(tmp, callee, &out, checker)
             else
                 null;
