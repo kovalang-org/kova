@@ -61,6 +61,14 @@ python3 bench/core_llvm.py /path/to/new/output --kova zig-out/bin/kova
 
 Use `--only sort-main` to repeat sort alone. Add `--reps 1` with one selected row for a single round without a quiet slot. For normal runs the driver builds all five lanes before acquiring the quiet slot; add `--hold-tests` only if test jobs should also be excluded. `receipt.json` records input provenance, build commands, per-round CPU times and paired release-control CPU ratios. Raw core IR is in `llvm-o2-release/core.ll` and `llvm-o2/core.ll` under each workload; per-round counters and oracle outcomes are in `runs/<row>/result.json`.
 
+On macOS arm64, `--macos` runs the comparison on the Mac `KOVA_REMOTE_HOST` names, through [`tools/remote_run.py`](../tools/remote_run.py), at `--at` (default `HEAD`):
+
+```sh
+KOVA_REMOTE_HOST=mac python3 bench/core_llvm.py /path/to/new/output --macos --reps 10
+```
+
+The Mac builds a Debug kova at that commit, then with it each selected row's Kova release and LLVM release lanes (the host's `clang`), and Zig `ReleaseFast` for `frontend`, the default row. `--only` takes any scoreboard row with a Kova package; rows other than `frontend` have no reference lane there. Timing waits for the Mac's one-minute load to fall to `--max-load` (default 2) and runs the Mac's bench-quiet hook, as `targets.py` does. Each lane runs once untimed, then in `--reps` rotating rounds, each output checked by the row's oracle. `REPORT.md` gives CPU time and the process's own cycle and instruction counts (macOS's per-process counters, which `/usr/bin/time -l` prints) per lane, with the front end's phases; `receipt.json` keeps every reading.
+
 For diagnosis, replace `-c` with `-S -emit-llvm` in the [oracle's Clang command](../src/driver/core_oracle.zig) and the matched C compile command in the receipt. Record user cycles with `perf record -e cycles:u -F 4999` under the same quiet wrapper, using the prepared launcher and inputs (including the pinned seed). To preserve runtime symbols in the release-control image, use `KOVA_INTERNAL_LLVM_IR=core.ll kova --internal-llvm --release --internal-symbols /path/to/package`. Match private LLVM bodies by their function-section bytes from a separately compiled object, ignoring relocation fields. The headline CPU times do not include profiling.
 
 To repeat the sort edit, build the unmodified `bench/sort/kova` in three fresh output directories using `KOVA_INTERNAL_LLVM_IR=core.ll kova --internal-llvm --release --out-dir=.` with the package's absolute path. For each edit, also set `KOVA_INTERNAL_LLVM_CLANG` to a wrapper that copies the input `.ll` (the argument after `-c`), edits the copy, then runs Clang with only the input path changed. This leaves the raw release IR intact and lets the oracle link all three variants with the same runtime.

@@ -89,7 +89,8 @@ def say(message):
 # The host's side.
 
 def run(argv, cwd, env):
-    """Run argv under LAUNCHER; its exit status, output, CPU (user + system), peak RSS and wall time."""
+    """Run argv under LAUNCHER; its exit status, output, CPU (user + system), peak RSS and wall time, and on macOS
+    its instructions and cycles."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, \
             tempfile.NamedTemporaryFile(prefix='usage-') as usage:
         p = sp.Popen([str(LAUNCHER), usage.name, *map(str, argv)], cwd=cwd, env=env, stdin=sp.DEVNULL, stdout=out,
@@ -105,10 +106,11 @@ def run(argv, cwd, env):
         err.seek(0)
         result = dict(status=p.returncode, stdout=out.read(), stderr=err.read().decode(errors='replace'))
         fields = Path(usage.name).read_text().split()
-    if p.returncode < 0 or len(fields) != 4:
+    if p.returncode < 0 or len(fields) not in (4, 6):
         return dict(result, status=p.returncode or 125, stderr=result['stderr'] + f'(no usage: exit {p.returncode})')
-    wall, user, system, rss = map(int, fields)
-    return dict(result, user_us=user, sys_us=system, cpu_us=user + system, max_rss_kib=rss, wall_ns=wall)
+    wall, user, system, rss, *counters = map(int, fields)
+    return dict(result, user_us=user, sys_us=system, cpu_us=user + system, max_rss_kib=rss, wall_ns=wall,
+                **dict(zip(('instructions', 'cycles'), counters)))
 
 
 def build_launcher(work):

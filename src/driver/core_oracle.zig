@@ -9,7 +9,10 @@ const Bindings = @import("../core/bindings.zig");
 const image = @import("../native/image.zig");
 const target = @import("../native/machine.zig");
 const elf = @import("../native/elf_object.zig");
+const macho = @import("../native/macho_object.zig");
 const Kind = @import("../native/x86_64/relocate.zig").Kind;
+const abi = @import("../core/abi.zig");
+const macos_min = @import("../target.zig").macos_min;
 const pkg = @import("package_io.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -22,10 +25,17 @@ pub const Image = struct {
 pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, p: *const plan.Plan, machine: target.Machine, ir: []const u8) !?Image {
     var text: Io.Writer.Allocating = .init(a);
     defer text.deinit();
-    var sink: Sink = .{ .m = .{ .a = a, .w = &text.writer } };
-    // The oracle's code is x86-64 Linux's (its `x86_fp80` and `byval` are SysV's).
-    std.debug.assert(machine.target.eql(.x86_64_linux));
-    const triple = try std.fmt.allocPrint(a, "x86_64-unknown-linux-{t}", .{machine.libc});
+    const os = machine.target.os;
+    if (os == .windows) {
+        try stderr.print("error[llvm-oracle]: no Clang route for {f}\n", .{machine.target});
+        return null;
+    }
+    var sink: Sink = .{ .m = .{ .a = a, .w = &text.writer, .convention = abi.ofTarget(machine.target).? } };
+    // Clang's name of the target, and macOS's from the oldest Kova supports, as Kova's Mach-O files.
+    const triple = if (os == .macos)
+        "arm64-apple-macosx" ++ macos_min
+    else
+        try std.fmt.allocPrint(a, "{s}-unknown-linux-{t}", .{ machine.target.arch.triple(), machine.libc });
     try text.writer.print("target triple = \"{s}\"\n", .{triple});
     try build.bodies(a, p, &sink);
     try sink.m.finish();
@@ -36,10 +46,14 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
     const obj = try std.fs.path.join(a, &.{ dir.path, "core.o" });
     const clang = env.get("KOVA_INTERNAL_LLVM_CLANG") orelse "clang";
     const input = if (std.mem.startsWith(u8, ir, "-")) try std.fmt.allocPrint(a, "./{s}", .{ir}) else ir;
-    const made = @import("../host/temp.zig").run(a, io, .{ .argv = &.{
+    // Mach-O's code is position-independent and split at its symbols, without asking.
+    const argv: []const []const u8 = if (os == .macos) &.{
+        clang, "-O2", "-target", triple, "-x", "ir", "-c", input, "-o", obj, "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-stack-protector",
+    } else &.{
         clang,                                                         "-O2",                "-target",                         triple,                 "-x",                  "ir",              "-c", input, "-o", obj,
         if (p.system_link or p.hostedTests()) "-fPIC" else "-fno-pic", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections",
-    } }) catch |err| switch (err) {
+    };
+    const made = @import("../host/temp.zig").run(a, io, .{ .argv = argv }) catch |err| switch (err) {
         error.FileNotFound => {
             try stderr.print("error[llvm-oracle]: cannot find {s}\n", .{clang});
             return null;
@@ -51,13 +65,17 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
         return null;
     }
     const bytes = try Io.Dir.cwd().readFileAlloc(io, obj, a, .limited(64 * 1024 * 1024));
-    const parsed = elf.read(a, bytes) catch |err| switch (err) {
+    const parsed = (if (os == .macos) macho.read(a, bytes) else elf.read(a, bytes)) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             try stderr.print("error[llvm-oracle]: cannot read the Clang object ({s})\n", .{@errorName(err)});
             return null;
         },
     };
+    if (parsed.refused) |kind| {
+        try stderr.print("error[llvm-oracle]: the Clang object has a relocation the linker doesn't encode ({s})\n", .{kind});
+        return null;
+    }
     const tests = try a.alloc(image.Ref, if (p.hostedTests()) p.roots.len else 0);
     const frags = try a.dupe(image.Fragment, &.{parsed.fragment});
 
@@ -81,8 +99,8 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
             }
         },
         .imported => |raw| if (prop.value == .regular) {
-            // Clang may introduce libc imports when lowering LLVM memory operations.
-            sym.linkage.imported = if (sink.m.links.get(raw.spelling)) |link| link.name else for ([_][:0]const u8{ "memcpy", "memmove", "memset", "bcmp" }) |libc| {
+            // Clang may introduce libc imports when lowering LLVM memory operations (`bzero`: Darwin's).
+            sym.linkage.imported = if (sink.m.links.get(raw.spelling)) |link| link.name else for ([_][:0]const u8{ "memcpy", "memmove", "memset", "bcmp", "bzero" }) |libc| {
                 if (std.mem.eql(u8, raw.spelling, libc)) break image.Name.init(if (p.hostedTests()) "runtime" else "C", libc);
             } else {
                 try stderr.print("error[llvm-oracle]: unexpected import {s}\n", .{raw.spelling});
@@ -97,7 +115,7 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
         if (parsed.symbols[fix.symbol].value != .regular) return error.UnexpectedLLVMRelocation;
         // The static ELF reader normalizes PLT32 to a direct call. In the
         // system link these undefined function references need a PLT again.
-        if (p.system_link and fix.kind == Kind.rel32.tag()) fix.kind = Kind.plt32.tag();
+        if (p.system_link and machine.target.arch == .x86_64 and fix.kind == Kind.rel32.tag()) fix.kind = Kind.plt32.tag();
     }
     // Clang's null and file symbols, and those of sections the image leaves out, are no
     // symbols of the program, and no fixup names one (above): left as imports, they would

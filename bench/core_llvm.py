@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Measure core with L9 and LLVM, including a trace-free LLVM control, against C."""
+"""Measure core with L9 and LLVM, including a trace-free LLVM control, against C; with --macos, Kova release
+against the LLVM control (and Zig for the front end) on macOS arm64, on the Mac KOVA_REMOTE_HOST names."""
 
 import argparse
+import json
+import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess as sp
 import sys
+import tempfile
 
 import bench
 from common import ROOT, capture, chosen, table, uptime, values
 import frontend_row
 from kova_output import build_output_flags
 import scoreboard_inputs as inputs
+import targets
 
 
 ROWS = tuple(f'{name}-main' for name in inputs.FROZEN_MAINS) + (frontend_row.ROW,)
+MAC_LANES = ('native', 'llvm-o2-release', 'zig')
 
 
 def core_binary(out, source, name, kova, *, oracle, release=False):
@@ -38,7 +45,8 @@ def core_binary(out, source, name, kova, *, oracle, release=False):
             raise ValueError(f'{ir}: expected {expected} call tracing')
         info['ir_sha256'] = inputs.digest(ir)
     exe = out / name
-    inputs.require_static(exe)
+    if sys.platform != 'darwin':
+        inputs.require_static(exe)
     return inputs.binary(exe, **info)
 
 
@@ -127,18 +135,117 @@ def measure(out, reps):
     bench.save(out / 'receipt.json', dict(preparation=prep, reps=reps, results=result))
 
 
+def macos(out, at, reps, max_load, selected):
+    """The rows on macOS through tools/remote_run.py, which builds a Debug kova at `at` there: the receipt and
+    REPORT.md in `out`."""
+    host = os.environ.get('KOVA_REMOTE_HOST')
+    if not host:
+        raise SystemExit('core_llvm: set KOVA_REMOTE_HOST to the Mac\'s ssh destination')
+    at = capture('git', '-C', ROOT, 'rev-parse', '--verify', at + '^{commit}')
+    out.mkdir(parents=True)
+    command = ['python3', '-B', 'bench/core_llvm.py', '_macos', str(reps), str(max_load), *selected]
+    with (out / 'receipt.json').open('w') as receipt:
+        code = sp.run([sys.executable, str(targets.REMOTE), '--host', 'macos', '--at', at, '--', *command],
+                      cwd=ROOT, stdout=receipt).returncode
+    if code:
+        raise SystemExit(f'core_llvm: the run on {host} exited {code}; see {out / "receipt.json"}')
+    data = bench.read(out / 'receipt.json')
+    data['git'] = at
+    bench.save(out / 'receipt.json', data)
+    (out / 'REPORT.md').write_text(macos_report(data))
+    print((out / 'REPORT.md').read_text(), end='')
+
+
+def measure_macos(reps, max_load, selected):
+    """On the Mac, in the checkout remote_run made: build each row's lanes with its Debug kova, wait for the load
+    to fall to `max_load`, time `reps` rotating rounds, and print the receipt."""
+    work = Path(tempfile.mkdtemp(prefix='kova-core-llvm-'))
+    try:
+        targets.build_launcher(work)
+        kova = ROOT / 'zig-out/bin/kova'
+        clang = sp.run(['clang', '--version'], capture_output=True, text=True).stdout.splitlines()[0]
+        receipt = dict(host=targets.host_info(), clang=clang, kova=dict(sha256=inputs.digest(kova), build='Debug'),
+                       reps=reps, rows={})
+        rows = {}
+        for key in selected:
+            name = key.split('/')[0].removesuffix('-main')
+            package = work / 'packages' / key.replace('/', '-')
+            package.mkdir(parents=True)
+            source = ROOT / 'bench' / name
+            lanes = {'native': targets.build_kova(kova, source / 'kova', package / 'native', True),
+                     'llvm-o2-release': Path(core_binary(package / 'llvm-o2-release', source / 'kova', name, kova,
+                                                         oracle=True, release=True)['exe'])}
+            if key == frontend_row.ROW:
+                lanes['zig'] = Path(inputs.zig_frontend(work, package, source / 'zig')['exe'])
+            rows[key] = targets.row_action(key, work), lanes
+        hook = Path.home() / targets.QUIET_HOOK
+        quiet = hook.is_file() and os.access(hook, os.X_OK)
+        try:
+            if quiet:
+                receipt['quiet'] = dict(stop=targets.quiet_hook('stop', [str(hook), 'stop'], 'this host'))
+            receipt['gate'] = targets.gate(max_load, targets.load, 'this host')
+            for key, (action, lanes) in rows.items():
+                receipt['rows'][key] = targets.measure_row(action, lanes, reps, False)
+            receipt['load_end'] = targets.load()
+        finally:
+            if quiet:
+                receipt['quiet']['start'] = targets.quiet_hook('start', [str(hook), 'start'], 'this host')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    json.dump(receipt, sys.stdout, indent=1)
+    print()
+
+
+def macos_report(data):
+    host = data['host']
+    lines = ['# Core SSA through LLVM on macOS arm64',
+             f'{host["cpu"]}, {host["os"]}; {data["clang"]}; Debug kova at `{data["git"][:12]}`; {data["reps"]} '
+             f'rotating rounds after one untimed run per lane. Load at the gate {data["gate"]["load"]}, at the end '
+             f'{data["load_end"]}. Cycles and instructions are the process\'s own counters (`proc_pid_rusage`, as '
+             '`/usr/bin/time -l`); ratios are of medians.']
+    for key, result in data['rows'].items():
+        series = {lane: s for lane in MAC_LANES if (s := chosen(result, lane, data['reps']))}
+        lines.append(f'## {key}')
+        if result['errors']:
+            lines.append('Failed: ' + '; '.join(f'{lane}: {e}' for lane, e in result['errors'].items()))
+        med = {lane: {m: statistics.median(values(s, m)) for m in ('cpu_us', 'cycles', 'instructions')}
+               for lane, s in series.items()}
+        lines.append(table('Lane,CPU ms,cycles min,cycles median,instructions median,cycles ÷ native', [
+            (inputs.lane_name(lane), f'{med[lane]["cpu_us"] / 1000:.1f}', f'{min(values(s, "cycles")) / 1e9:.3f}B',
+             f'{med[lane]["cycles"] / 1e9:.3f}B', f'{med[lane]["instructions"] / 1e9:.3f}B',
+             f'{med[lane]["cycles"] / med["native"]["cycles"]:.3f}×' if 'native' in med else '—')
+            for lane, s in series.items()]))
+        if 'zig' in med:
+            lines.append(table('Cycles ÷ Zig ReleaseFast,median,min', [
+                (inputs.lane_name(lane), f'{med[lane]["cycles"] / med["zig"]["cycles"]:.3f}×',
+                 f'{min(values(series[lane], "cycles")) / min(values(series["zig"], "cycles")):.3f}×')
+                for lane in series if lane != 'zig']))
+        lines.extend(frontend_row.phase_table({inputs.lane_name(lane): s for lane, s in series.items()}))
+    return '\n\n'.join(lines) + '\n'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path, help='fresh output directory')
     parser.add_argument('--kova', type=Path, default=ROOT / 'zig-out/bin/kova')
     parser.add_argument('--reps', type=int, default=7, help='rounds per row; 1 times one row without a quiet slot')
-    parser.add_argument('--only', nargs='+', choices=ROWS, help='select exact rows')
+    parser.add_argument('--only', nargs='+', choices=sorted({*ROWS, *targets.FULL_ROWS}), metavar='ROW',
+                        help='select exact rows (any of the scoreboard\'s with --macos)')
     parser.add_argument('--hold-tests', action='store_true', help='also exclude test jobs in the quiet slot')
+    parser.add_argument('--macos', action='store_true',
+                        help='on macOS arm64 on the Mac KOVA_REMOTE_HOST names; --only defaults to the front end')
+    parser.add_argument('--at', default='HEAD', help='with --macos: the commit whose Debug kova builds the lanes')
+    parser.add_argument('--max-load', type=float, default=targets.MAX_LOAD,
+                        help='with --macos: time once the 1-minute load is at most this')
     args = parser.parse_args()
-    if not bench.SHARED_HOST:
-        parser.error(bench.TIMING_ONLY)
     if args.reps < 1:
         parser.error('--reps must be positive')
+    if args.macos:
+        return macos(args.out.resolve(), args.at, args.reps, args.max_load, args.only or [frontend_row.ROW])
+    if args.only and (other := [key for key in args.only if key not in ROWS]):
+        parser.error(f'{", ".join(other)}: only with --macos')
+    if not bench.SHARED_HOST:
+        parser.error(bench.TIMING_ONLY)
     selected = [key for key in ROWS if args.only is None or key in args.only]
     if args.reps == 1 and (len(selected) != 1 or args.hold_tests):
         parser.error('--reps 1 requires one --only row and no --hold-tests')
@@ -161,5 +268,7 @@ if __name__ == '__main__':
         prepare(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
     elif sys.argv[1:2] == ['_measure']:
         measure(Path(sys.argv[2]), int(sys.argv[3]))
+    elif sys.argv[1:2] == ['_macos']:
+        measure_macos(int(sys.argv[2]), float(sys.argv[3]), sys.argv[4:])
     else:
         main()

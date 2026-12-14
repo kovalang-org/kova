@@ -69,6 +69,7 @@ test {
     _ = @import("core/action_audit.zig");
     _ = @import("core/values.zig");
     _ = @import("core/abi.zig");
+    _ = @import("core/llvm.zig");
     _ = @import("target.zig");
     _ = @import("checker.zig");
     _ = @import("instances.zig");

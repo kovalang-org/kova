@@ -16,11 +16,15 @@ pub const Link = struct { name: image.Name, visibility: Bindings.Visibility = .p
 pub const Module = struct {
     a: A,
     w: *W,
+    /// The target's C convention, for C prototypes and the bodies C calls.
+    convention: abi.Convention,
     labels: image.NameMap([]const u8) = .empty,
     links: std.StringHashMapUnmanaged(Link) = .empty,
     decls: std.StringArrayHashMapUnmanaged(Declaration) = .empty,
     data_count: usize = 0,
     static_count: usize = 0,
+    /// Whether a C call copies a record to the stack for the callee (`cCall`).
+    stack_saves: bool = false,
 
     const Declaration = struct { shape: G.Shape, never_returns: bool };
 
@@ -49,18 +53,18 @@ pub const Module = struct {
         m.links.getPtr(sym).?.visibility = visibility;
         const w = m.w;
         try w.print("\n; {s} | {s}\ndefine {s}", .{ name.scope, name.spelling, if (visibility == .private) "internal " else "dso_local " });
-        const plan: ?abi.Plan = if (g.shape.foreign) try cPlan(m.a, g.shape, &.{}) else null;
-        try retType(w, g.shape, plan);
+        const plan: ?abi.Plan = if (g.shape.foreign) try cPlan(m.convention, m.a, g.shape, &.{}) else null;
+        try retType(w, g.shape, plan, .of(m.convention));
         try w.print(" @{s}(", .{sym});
         if (plan) |*c| {
-            _ = try cParams(w, g.shape, c, .defined);
+            _ = try cParams(w, g.shape, c, .of(m.convention), .defined);
         } else for (g.types.items[0..g.shape.inputs()], 0..) |ty, i| {
             if (i != 0) try w.writeAll(", ");
-            try paramType(w, ty);
+            try paramType(w, ty, .of(m.convention));
             try w.print(" %v{d}", .{i});
         }
-        // A body C calls realigns its stack: some C callers only guarantee a word.
-        try w.writeAll(if (g.shape.foreign) ") \"stackrealign\" {\n" else ") {\n");
+        // A body C calls realigns its stack on x86-64: some C callers only guarantee a word.
+        try w.writeAll(if (g.shape.foreign and m.convention == .sysv) ") \"stackrealign\" {\n" else ") {\n");
         var b: Body = .{ .m = m, .g = g, .bindings = bindings, .w = w, .data_start = m.data_count, .plan = plan };
         // Each parameter is a phi over the jumps to its block.
         const Incoming = struct { from: usize, args: []const G.Value };
@@ -139,10 +143,10 @@ pub const Module = struct {
     pub fn finish(m: *const Module) Error!void {
         for (m.decls.keys(), m.decls.values()) |name, decl| {
             try m.w.writeAll("declare ");
-            const plan: ?abi.Plan = if (decl.shape.foreign) try cPlan(m.a, decl.shape, &.{}) else null;
-            try retType(m.w, decl.shape, plan);
+            const plan: ?abi.Plan = if (decl.shape.foreign) try cPlan(m.convention, m.a, decl.shape, &.{}) else null;
+            try retType(m.w, decl.shape, plan, .of(m.convention));
             try m.w.print(" @{s}(", .{name});
-            try paramTypes(m.w, decl.shape, plan);
+            try paramTypes(m.w, decl.shape, plan, .of(m.convention));
             try m.w.print("){s}\n", .{if (decl.never_returns) " cold noreturn" else ""});
         }
         try m.w.writeAll("declare ptr @llvm.returnaddress(i32 immarg)\n" ++
@@ -153,6 +157,7 @@ pub const Module = struct {
             "declare i64 @llvm.bswap.i64(i64)\n" ++
             "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n" ++
             "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)\n");
+        if (m.stack_saves) try m.w.writeAll("declare ptr @llvm.stacksave.p0()\ndeclare void @llvm.stackrestore.p0(ptr)\n");
         for ([_]u8{ 8, 16, 32, 64 }) |width| {
             for ([_][]const u8{ "sadd", "uadd", "ssub", "usub", "smul", "umul" }) |op| {
                 try m.w.print("declare {{ i{d}, i1 }} @llvm.{s}.with.overflow.i{d}(i{d}, i{d})\n", .{ width, op, width, width, width });
@@ -189,8 +194,10 @@ const Type = struct {
 };
 
 /// Every lane narrower than 32 bits is extended as C's ABI does, private entries'
-/// too: the runtime calls some (a task's run callback) as C functions.
-fn extension(ty: G.Ty) []const u8 {
+/// too: the runtime calls some (a task's run callback) as C functions. Under
+/// AAPCS64 (Linux) its upper bits are unspecified both ways, and nothing is.
+fn extension(style: Style, ty: G.Ty) []const u8 {
+    if (!style.extends) return "";
     return switch (ty) {
         .ptr, .f32, .f64 => "",
         .bool_ => "zeroext",
@@ -198,9 +205,31 @@ fn extension(ty: G.Ty) []const u8 {
     };
 }
 
-/// The oracle's C convention: x86-64's System V, the only target it runs on. A
-/// C prototype's plan, its declared parameters then a variadic call's `extras`.
-fn cPlan(a: A, shape: G.Shape, extras: []const G.Ty) A.Error!abi.Plan {
+/// How the printed types follow a convention, as Clang's do.
+const Style = struct {
+    /// A sub-word integer carries `signext` or `zeroext`: System V and Apple's arm64.
+    extends: bool,
+    /// A record travels as one LLVM value, a scalar or an array of its parts' type,
+    /// as under AAPCS64: LLVM then places it whole, in registers or on the stack,
+    /// and closes a register bank the way the convention does. System V's travels
+    /// in parts, or as a `byval` copy on the stack.
+    whole: bool,
+    /// A whole record's alignment is its natural one, before its own attribute
+    /// (AAPCS64's, Clang's unadjusted), not its declared one (Apple's arm64).
+    natural: bool,
+
+    fn of(convention: abi.Convention) Style {
+        return .{ .extends = convention != .aapcs64, .whole = convention != .sysv, .natural = convention == .aapcs64 };
+    }
+};
+
+/// A C prototype's plan under `convention`, its declared parameters then a
+/// variadic call's `extras`. Where a plan's choice is one LLVM's own lowering of
+/// the printed types also makes (which register, the stack's packing), the
+/// printed form follows LLVM's; the rest is spelled out: records in parts, a
+/// record by reference, a result's address. A whole record (`Style.whole`) has
+/// the parts it would have in registers, wherever the plan puts it.
+fn cPlan(convention: abi.Convention, a: A, shape: G.Shape, extras: []const G.Ty) A.Error!abi.Plan {
     const params = try a.alloc(abi.Value, shape.params.len + extras.len);
     for (params, 0..) |*p, i| p.* = shape.recordAt(i) orelse Foreign.scalarValue(if (i < shape.params.len) shape.params[i] else extras[i - shape.params.len]);
     const sig: abi.Signature = .{
@@ -208,20 +237,53 @@ fn cPlan(a: A, shape: G.Shape, extras: []const G.Ty) A.Error!abi.Plan {
         .result = shape.recordResult() orelse if (shape.result) |r| Foreign.scalarValue(r) else null,
         .named = if (shape.variadic) @intCast(shape.params.len) else null,
     };
-    return abi.sysv.place(a, sig) catch |err| switch (err) {
+    var plan = try place(convention, a, sig);
+    if (!Style.of(convention).whole) return plan;
+    const args = try a.dupe(abi.Arg, plan.args);
+    for (args, params) |*arg, p| if (p.record and arg.* == .direct and arg.direct[0].loc == .stack) {
+        arg.* = (try place(convention, a, .{ .params = &.{p} })).args[0];
+    };
+    plan.args = args;
+    return plan;
+}
+
+fn place(convention: abi.Convention, a: A, sig: abi.Signature) A.Error!abi.Plan {
+    return abi.place(convention, a, sig) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Unsupported, error.Disputed => unreachable,
     };
 }
 
-/// The scalar a record's part travels as: a word, a float of its size, or x87's `long double`.
+/// The scalar a record's part travels as: a word, a float of its size (arm64 Linux's
+/// `long double`, quad precision, in a `q` register), or x87's `long double`.
 fn partType(part: abi.Part) []const u8 {
     return switch (part.loc.reg) {
         .gpr => "i64",
-        .fpr => if (part.size <= 4) "float" else "double",
+        .fpr => if (part.size <= 4) "float" else if (part.size <= 8) "double" else "fp128",
         .x87 => "x86_fp80",
     };
 }
+
+/// A whole record argument's type, as Clang's: its one part's scalar, or an array of
+/// them (an AAPCS64 record's parts are all words, or all floats of one size). A pair
+/// of words aligned to 16 is an `i128`, which LLVM starts at an even register under
+/// AAPCS64 and at a multiple of 16 on the stack, as the convention does. As a
+/// parameter (`param`), floats of natural alignment 16 ask for it on Linux's stack.
+const WholeType = struct {
+    /// The parts it would have in registers (`cPlan`).
+    parts: []const abi.Part,
+    record: abi.Value,
+    style: Style,
+    param: bool = false,
+
+    pub fn format(t: WholeType, w: *W) W.Error!void {
+        const alignment = if (t.style.natural) t.record.natural() else t.record.alignment;
+        const words = t.parts[0].loc.reg == .gpr;
+        if (words and t.parts.len == 2 and alignment == 16) return w.writeAll("i128");
+        if (t.parts.len == 1) try w.writeAll(partType(t.parts[0])) else try w.print("[{d} x {s}]", .{ t.parts.len, partType(t.parts[0]) });
+        if (t.param and !words and t.style.natural and alignment >= 16) try w.writeAll(" alignstack(16)");
+    }
+};
 
 /// The LLVM aggregate whose members take a record result's registers.
 const RecordType = struct {
@@ -229,7 +291,12 @@ const RecordType = struct {
 
     pub fn format(t: RecordType, w: *W) W.Error!void {
         if (t.parts.len == 1) return w.writeAll(partType(t.parts[0]));
-        try w.print("{{ {s}, {s} }}", .{ partType(t.parts[0]), partType(t.parts[1]) });
+        try w.writeAll("{ ");
+        for (t.parts, 0..) |part, k| {
+            if (k != 0) try w.writeAll(", ");
+            try w.writeAll(partType(part));
+        }
+        try w.writeAll(" }");
     }
 };
 
@@ -250,21 +317,28 @@ const LanesType = struct {
     }
 };
 
-fn retType(w: *W, shape: G.Shape, plan: ?abi.Plan) W.Error!void {
-    if (recordParts(shape, plan)) |r| return w.print("{f}", .{RecordType{ .parts = r }});
-    if (shape.results.len != 0) return w.print("{f}", .{LanesType{ .shape = shape }});
-    if (plan != null and plan.?.ret == .indirect) return w.writeAll("ptr");
+/// A C prototype's result as its plan returns it (`plan`), else a private one: its
+/// lanes as one struct when it has several. Neither takes the other's form.
+fn retType(w: *W, shape: G.Shape, plan: ?abi.Plan, style: Style) W.Error!void {
+    if (plan) |c| {
+        std.debug.assert(shape.results.len == 0);
+        if (recordParts(shape, plan)) |r| return w.print("{f}", .{RecordType{ .parts = r }});
+        if (c.ret == .indirect) return w.writeAll(if (c.ret.indirect.echo != null) "ptr" else "void");
+    } else {
+        std.debug.assert(shape.recordResult() == null);
+        if (shape.results.len != 0) return w.print("{f}", .{LanesType{ .shape = shape }});
+    }
     const ty = shape.result orelse return w.writeAll("void");
-    const ext = extension(ty);
+    const ext = extension(style, ty);
     if (ext.len != 0) try w.print("{s} ", .{ext});
     try w.print("{f}", .{llvmTy(ty)});
 }
 
-fn paramTypes(w: *W, shape: G.Shape, plan: ?abi.Plan) W.Error!void {
-    const none = if (plan) |*c| try cParams(w, shape, c, .types) else none: {
+fn paramTypes(w: *W, shape: G.Shape, plan: ?abi.Plan, style: Style) W.Error!void {
+    const none = if (plan) |*c| try cParams(w, shape, c, style, .types) else none: {
         for (shape.params, 0..) |ty, i| {
             if (i != 0) try w.writeAll(", ");
-            try paramType(w, ty);
+            try paramType(w, ty, style);
         }
         break :none shape.params.len == 0;
     };
@@ -272,24 +346,40 @@ fn paramTypes(w: *W, shape: G.Shape, plan: ?abi.Plan) W.Error!void {
 }
 
 /// A C prototype's declared parameters as the plan passes them: a result's address
-/// first, a scalar as its lane, a record's parts in registers each as its scalar, and
-/// a record on the stack as a `byval` copy of its home. `defined`: with the names a
-/// definition gives them (`%vI` for an input, `%cI.K` for a part `prologue` stores).
-/// Whether it wrote none.
-fn cParams(w: *W, shape: G.Shape, plan: *const abi.Plan, how: enum { types, defined }) W.Error!bool {
+/// first, a scalar as its lane, a record's parts in registers each as its scalar, a
+/// record on the stack as a `byval` copy of its home, a `whole` record as one value,
+/// and one passed by reference as the address of a copy. `defined`: with the names a
+/// definition gives them (`%vI` for an input, `%cI.K` for a part `prologue` stores,
+/// `%cI` for a whole record). Whether it wrote none.
+fn cParams(w: *W, shape: G.Shape, plan: *const abi.Plan, style: Style, how: enum { types, defined }) W.Error!bool {
     var first = true;
     if (plan.ret == .indirect) {
-        try w.writeAll(if (how == .defined) "ptr %dest" else "ptr");
+        try resultAddress(w, shape, plan);
+        if (how == .defined) try w.writeAll(" %dest");
         first = false;
     }
     for (plan.args[0..shape.params.len], shape.params, 0..) |arg, ty, i| {
         const record = shape.recordAt(i) orelse {
             if (!first) try w.writeAll(", ");
             first = false;
-            try paramType(w, ty);
+            try paramType(w, ty, style);
             if (how == .defined) try w.print(" %v{d}", .{i});
             continue;
         };
+        if (arg == .indirect) {
+            if (!first) try w.writeAll(", ");
+            first = false;
+            try w.writeAll("ptr");
+            if (how == .defined) try w.print(" %v{d}", .{i});
+            continue;
+        }
+        if (style.whole) {
+            if (!first) try w.writeAll(", ");
+            first = false;
+            try w.print("{f}", .{WholeType{ .parts = arg.direct, .record = record, .style = style, .param = true }});
+            if (how == .defined) try w.print(" %c{d}", .{i});
+            continue;
+        }
         for (arg.direct, 0..) |part, k| {
             if (!first) try w.writeAll(", ");
             first = false;
@@ -308,9 +398,17 @@ fn cParams(w: *W, shape: G.Shape, plan: *const abi.Plan, how: enum { types, defi
     return first;
 }
 
-fn paramType(w: *W, ty: G.Ty) W.Error!void {
+/// The type of a record result's address: a pointer that comes back (x86-64's
+/// `rax`), or LLVM's `sret`, which arm64 passes in `x8`.
+fn resultAddress(w: *W, shape: G.Shape, plan: *const abi.Plan) W.Error!void {
+    if (plan.ret.indirect.echo != null) return w.writeAll("ptr");
+    const r = shape.recordResult().?;
+    try w.print("ptr sret([{d} x i8]) align {d}", .{ r.size, r.alignment });
+}
+
+fn paramType(w: *W, ty: G.Ty, style: Style) W.Error!void {
     try w.print("{f}", .{llvmTy(ty)});
-    const ext = extension(ty);
+    const ext = extension(style, ty);
     if (ext.len != 0) try w.print(" {s}", .{ext});
 }
 
@@ -409,11 +507,17 @@ const Body = struct {
                 offset += slabSize(slot);
             } else try b.w.print("  %s{d} = alloca [{d} x i8], align {d}\n", .{ i, @max(1, slot.size), slot.alignment });
         }
-        // A C entry's record in registers: a home of whole words its parts are stored to.
+        // A C entry's record in registers or whole: a home of whole words its parts are stored to.
+        const whole = Style.of(b.m.convention).whole;
         if (b.plan) |plan| for (plan.args[0..b.g.shape.params.len], 0..) |arg, i| {
             const record = b.g.shape.recordAt(i) orelse continue;
-            if (arg.direct[0].loc == .stack) continue;
+            // A copy on the stack or by reference is the record's home.
+            if (arg == .indirect or (!whole and arg.direct[0].loc == .stack)) continue;
             try b.w.print("  %v{d} = alloca [{d} x i8], align {d}\n", .{ i, std.mem.alignForward(u32, record.size, 8), @max(8, record.alignment) });
+            if (whole) {
+                try b.w.print("  store {f} %c{d}, ptr %v{d}, align 1\n", .{ WholeType{ .parts = arg.direct, .record = record, .style = .of(b.m.convention) }, i, i });
+                continue;
+            }
             for (arg.direct, 0..) |part, k| {
                 const at = b.temp();
                 try b.w.print("  %t{d} = getelementptr i8, ptr %v{d}, i64 {d}\n", .{ at, i, part.offset });
@@ -488,11 +592,11 @@ const Body = struct {
         const lanes = shape.results.len != 0;
         if (result) |v| try b.w.print("%{s}{d} = ", .{ if (lanes) "lanes" else "v", n(v) });
         try b.w.writeAll("call ");
-        try retType(b.w, shape, null);
+        try retType(b.w, shape, null, .of(b.m.convention));
         if (code) |v| try b.w.print(" %v{d}(", .{n(v)}) else try b.w.print(" @{s}(", .{symbol});
         for (args, 0..) |arg, i| {
             if (i != 0) try b.w.writeAll(", ");
-            try paramType(b.w, shape.params[i]);
+            try paramType(b.w, shape.params[i], .of(b.m.convention));
             try b.w.print(" %v{d}", .{n(arg)});
         }
         if (args.len != 0) try b.w.writeAll(", ");
@@ -508,41 +612,69 @@ const Body = struct {
         const args = all[hidden..];
         const extras = try b.g.a.alloc(G.Ty, args.len - shape.params.len);
         for (extras, args[shape.params.len..]) |*t, arg| t.* = b.g.ty(arg);
-        const plan = try cPlan(b.g.a, shape, extras);
-        // Each record part in a register is a word or float of its home.
-        const loaded = try b.g.a.alloc([2]usize, args.len);
-        for (plan.args, args, loaded, 0..) |arg, value, *temps, i| if (shape.recordAt(i) != null) for (arg.direct, 0..) |part, k| if (part.loc == .reg) {
-            const at = b.temp();
-            temps[k] = b.temp();
-            try b.w.print("  %t{d} = getelementptr i8, ptr %v{d}, i64 {d}\n", .{ at, n(value), part.offset });
-            try b.w.print("  %t{d} = load {s}, ptr %t{d}, align 1\n", .{ temps[k], partType(part), at });
+        const plan = try cPlan(b.m.convention, b.g.a, shape, extras);
+        // Each record part in a register is a word or float of its home; a record
+        // by reference, a copy the callee may change, for this call only.
+        const loaded = try b.g.a.alloc([4]usize, args.len);
+        var saved: ?usize = null;
+        const whole = Style.of(b.m.convention).whole;
+        for (plan.args, args, loaded, 0..) |arg, value, *temps, i| if (shape.recordAt(i)) |r| switch (arg) {
+            .direct => |parts| if (whole) {
+                temps[0] = b.temp();
+                try b.w.print("  %t{d} = load {f}, ptr %v{d}, align 1\n", .{ temps[0], WholeType{ .parts = parts, .record = r, .style = .of(b.m.convention) }, n(value) });
+            } else for (parts, 0..) |part, k| if (part.loc == .reg) {
+                const at = b.temp();
+                temps[k] = b.temp();
+                try b.w.print("  %t{d} = getelementptr i8, ptr %v{d}, i64 {d}\n", .{ at, n(value), part.offset });
+                try b.w.print("  %t{d} = load {s}, ptr %t{d}, align 1\n", .{ temps[k], partType(part), at });
+            },
+            .indirect => {
+                if (saved == null) {
+                    saved = b.temp();
+                    b.m.stack_saves = true;
+                    try b.w.print("  %t{d} = call ptr @llvm.stacksave.p0()\n", .{saved.?});
+                }
+                temps[0] = b.temp();
+                try b.w.print("  %t{d} = alloca [{d} x i8], align {d}\n", .{ temps[0], r.size, @max(16, r.alignment) });
+                try b.w.print("  call void @llvm.memmove.p0.p0.i64(ptr %t{d}, ptr %v{d}, i64 {d}, i1 false)\n", .{ temps[0], n(value), r.size });
+            },
         };
         const record = recordParts(shape, plan);
         const returned = b.temp();
         try b.w.writeAll("  ");
-        if (record != null or plan.ret == .indirect) try b.w.print("%t{d} = ", .{returned}) else if (result) |v| try b.w.print("%v{d} = ", .{n(v)});
+        if (record != null or (plan.ret == .indirect and plan.ret.indirect.echo != null))
+            try b.w.print("%t{d} = ", .{returned})
+        else if (result != null and plan.ret != .indirect) try b.w.print("%v{d} = ", .{n(result.?)});
         try b.w.writeAll("call ");
-        try retType(b.w, shape, plan);
+        try retType(b.w, shape, plan, .of(b.m.convention));
         if (shape.variadic) {
             // A variadic call names its function type; extras carry their promoted lanes.
             try b.w.writeAll(" (");
-            try paramTypes(b.w, shape, plan);
+            try paramTypes(b.w, shape, plan, .of(b.m.convention));
             try b.w.writeAll(")");
         }
         if (code) |v| try b.w.print(" %v{d}(", .{n(v)}) else try b.w.print(" @{s}(", .{symbol});
         var first = true;
         if (plan.ret == .indirect) {
-            try b.w.print("ptr %v{d}", .{n(all[0])});
+            try resultAddress(b.w, shape, &plan);
+            try b.w.print(" %v{d}", .{n(all[0])});
             first = false;
         }
         for (plan.args, args, loaded, 0..) |arg, value, temps, i| {
             const r = shape.recordAt(i) orelse {
                 if (!first) try b.w.writeAll(", ");
                 first = false;
-                try paramType(b.w, b.g.ty(value));
+                try paramType(b.w, b.g.ty(value), .of(b.m.convention));
                 try b.w.print(" %v{d}", .{n(value)});
                 continue;
             };
+            if (arg == .indirect or whole) {
+                if (!first) try b.w.writeAll(", ");
+                first = false;
+                if (arg == .indirect) try b.w.writeAll("ptr") else try b.w.print("{f}", .{WholeType{ .parts = arg.direct, .record = r, .style = .of(b.m.convention), .param = true }});
+                try b.w.print(" %t{d}", .{temps[0]});
+                continue;
+            }
             for (arg.direct, 0..) |part, k| {
                 if (!first) try b.w.writeAll(", ");
                 first = false;
@@ -553,6 +685,7 @@ const Body = struct {
             }
         }
         try b.w.writeAll(")\n");
+        if (saved) |s| try b.w.print("  call void @llvm.stackrestore.p0(ptr %t{d})\n", .{s});
         if (record) |parts| {
             // Each part's register to its place in the destination's whole words.
             for (parts, 0..) |part, k| {
@@ -895,7 +1028,7 @@ const Body = struct {
                 } else if (b.plan != null and b.plan.?.ret == .indirect) {
                     // The record's bytes to the address C gave, which goes back.
                     try w.print("  call void @llvm.memmove.p0.p0.i64(ptr %dest, ptr %v{d}, i64 {d}, i1 false)\n", .{ n(ret.?), b.g.shape.recordResult().?.size });
-                    try w.writeAll("  ret ptr %dest\n");
+                    try w.writeAll(if (b.plan.?.ret.indirect.echo != null) "  ret ptr %dest\n" else "  ret void\n");
                 } else if (ret) |v| try w.print("  ret {f} %v{d}\n", .{ llvmTy(b.g.ty(v)), n(v) }) else try w.writeAll("  ret void\n");
             },
             .panic => |p| {
@@ -926,3 +1059,41 @@ const Body = struct {
         }
     }
 };
+
+test "an arm64 C prototype's records and narrow integers as Clang prints them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const i32_: G.Ty = .{ .int = .{ .bits = 32, .signed = true } };
+    const i64s: abi.Leaf = .{ .offset = 0, .size = 8, .kind = .signed };
+    const words = [_]abi.Leaf{ i64s, .{ .offset = 8, .size = 8, .kind = .signed } };
+    const doubles = [_]abi.Leaf{ .{ .offset = 0, .size = 8, .kind = .float }, .{ .offset = 8, .size = 8, .kind = .float } };
+    // `{ _Alignas(16) int64_t a; int64_t b; }`, the same aligned by its own attribute,
+    // `{ _Alignas(16) double a; double b; }`, and an `int64_t` pair.
+    const records: G.Records = .{ .params = &.{
+        null,
+        .{ .leaves = &words, .size = 16, .alignment = 16, .record = true },
+        null,
+        .{ .leaves = &words, .size = 16, .alignment = 16, .record = true, .natural_alignment = 8 },
+        .{ .leaves = &doubles, .size = 16, .alignment = 16, .record = true },
+        .{ .leaves = &words, .size = 16, .alignment = 8, .record = true },
+        null,
+    } };
+    const shape: G.Shape = .{
+        .params = &.{ i32_, .ptr, i32_, .ptr, .ptr, .ptr, .{ .int = .{ .bits = 8, .signed = true } } },
+        .result = null,
+        .foreign = true,
+        .records = &records,
+    };
+    for ([_]struct { abi.Convention, []const u8 }{
+        .{ .aapcs64, "declare void @f(i32, i128, i32, [2 x i64], [2 x double] alignstack(16), [2 x i64], i8)\n" },
+        .{ .apple_arm64, "declare void @f(i32, i128, i32, i128, [2 x double], [2 x i64], i8 signext)\n" },
+    }) |case| {
+        var text: W.Allocating = .init(a);
+        var m: Module = .{ .a = a, .w = &text.writer, .convention = case[0] };
+        _ = try m.declare(image.Name.init("C", "f"), shape, true, false);
+        try m.finish();
+        const out = text.written();
+        try std.testing.expectEqualStrings(case[1], out[0 .. std.mem.indexOfScalar(u8, out, '\n').? + 1]);
+    }
+}
