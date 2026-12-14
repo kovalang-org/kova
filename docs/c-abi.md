@@ -19,6 +19,8 @@ aliases: [c, ffi, abi, extern, cgo, bindings, pointer, ptr, unsafe, export, call
 
 C is declared once, in C: a `c.h` header that the compiler reads. There is no `extern`, no binding file and no `unsafe` block. C calls and raw pointer operations are visible on the line; only C calls need a [C call mark](#c-call-marks).
 
+The compiler doesn't check what happens inside C or behind a raw pointer. Run `kova test --sanitize` (AddressSanitizer, LeakSanitizer, UBSan) to catch memory errors and leaks there, and `--sanitize=thread` (ThreadSanitizer) to catch data races. Both need `clang` (`kova doc cli#flags`).
+
 ## Calling C
 
 - Put a header named `c.h` beside `kova.toml` and `import c` in each file that uses it. Programs in `cmd/` share their package's `c.h` and `[c]` configuration. Use `kova init` if a standalone file needs C. It is an ordinary header: include the library's headers or declare functions by hand.

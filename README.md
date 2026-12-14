@@ -3,9 +3,9 @@
 **A native systems language for agents to write and humans to review. Memory-safe, C-class speed, and light enough for dozens of parallel builds on one machine.**
 
 > [!IMPORTANT]
-> Kova is experimental: syntax and standard library APIs change without notice. Currently, only Linux (`x86-64`, `arm64`) and macOS (Apple silicon) are supported. See [Status](#status).
+> Kova is experimental: syntax and standard library APIs change without notice. Currently, only Linux (x86-64, arm64) and macOS (Apple silicon) are supported. See [Status](#status).
 
-Kova's goals are (in priority order):
+Kova's goals are, in priority order:
 
 1. **Fast and efficient builds**: native compiler backend/linker (no LLVM) with low CPU/RAM/disk usage, allowing many agents to build efficiently across multiple git worktrees simultaneously.
 2. **Optimised for agent writers and human readers**: strict formatter and checker enforce one canonical way of writing and reading code.
@@ -44,18 +44,18 @@ Existing languages were designed for a single human writer waiting on a single b
 
 Kova optimises the whole stack (formatter, compiler, test runner, language design etc.) around running a swarm of agent writers on a single machine, each with their own git worktrees and dev loops (edit, build, test):
 
-- **Lightweight native builds**: own compiler backend and linker (no LLVM); only code reached by a test or `main` gets compiled.
-- **Incremental test runs**: `kova test` caches test runs and only reruns tests that are affected by code changes.
-- **Tight dev loop, strict release gate**: `kova check` auto-formats (zero-config, diff-friendly), and treats errors in unreached code as warnings so tests still run mid-refactor; `--release` turns them into errors; `--sanitize` (ASan/LSan/UBSan) and `--sanitize=thread` (TSan) are also supported (requires `clang`).
+- **Lightweight native builds**: custom compiler backend and linker without relying on LLVM.
+- **Incremental builds and test runs**: dev builds and tests are cached efficiently, and reruns only when affected by code changes.
+- **Tight dev loop, strict release gate**: dev builds format your code and treat errors in unreached code as warnings, so tests still run mid-refactor; `--release` turns the warnings into errors.
 
 All of that without giving up what systems code actually needs:
 
-- **Memory safety without GC or lifetime annotations**: simplified single-owner value semantics with borrow checking that also rules out data races; overflow and bounds checks stay on in release builds; anything unchecked is marked with `c::` or `ptr::` on the line.
+- **Memory safety without GC or lifetime annotations**: simplified single-owner value semantics with borrow checking; anything unchecked is marked with `c::` or `ptr::`.
 - **Structured concurrency without coloured functions**: plain blocking code runs on epoll fibers (Linux) or native threads (macOS); no `async`/`await`.
-- **Deterministic simulation tests**: `testing::World` simulates disk, network, clocks and task scheduling from a seed; a failing test prints the exact command to replay it.
+- **Deterministic simulation tests**: `testing::World` simulates disk, network, clocks and task scheduling from a seed; tests which fail provide the exact command to replay it.
 - **Direct C interop**: `import c` reads a plain `c.h` header (no bindings or `unsafe` blocks); `export fn` builds a C library together with its header.
 - **One binary, no toolchain**: `kova` is the formatter, checker, test runner, package manager and docs; pure Kova programs build without any other external deps, and `--target` cross-compiles to any supported platform.
-- **Batteries-included standard library**: HTTP server/client, TLS 1.3/1.2 client, X.509, crypto/Argon2id, JSON, SIMD vectors, files, processes, flags, and more.
+- **Batteries-included standard library**: HTTP server/client, TLS 1.3/1.2 client, X.509, crypto/Argon2id, JSON, SIMD vectors, RE2 regex, files, processes, flags, and more.
 - **Offline docs with cross-language search**: agents learn how to write Kova directly from `kova doc`; in-built lexical search allows agents to find concepts easily.
 
 For the full design rationale and tradeoffs behind every decision, see [design/README.md](design/README.md).
@@ -63,8 +63,6 @@ For the full design rationale and tradeoffs behind every decision, see [design/R
 ## What Kova Looks Like
 
 ### For The Human Reader
-
-Every notation shows something that a reviewer would otherwise have to look at another file for. No notation means nothing special is happening.
 
 ```rust
 fn (c: mut Cache)->load(path: String, io: std::Io) !std::IoError {
@@ -82,14 +80,16 @@ fn (c: mut Cache)->load(path: String, io: std::Io) !std::IoError {
 }
 ```
 
-- **`.` reads, `->` mutates**: no need to jump to a method definition to know whether a call modifies state.
+Kova's goal is to maximise information locality, allowing readers to understand the intent without having to jump to another file:
+
+- **`.` reads, `->` mutates**: no need to read the method definition to know whether a call modifies state.
 - **Moves and copies are explicit**: non-plain data moves with `own` and copies/allocates with `.clone()`; plain data (primitives, and structs of them) always copies freely.
 - **No hidden effects or control flow**: no exceptions, mutable globals, or default arguments; if a function doesn't take `std::Io`, it cannot do I/O (aside from C calls, which are marked with `c::`).
-- **Potential errors are shown clearly**: the `try` keyword shows where errors might occur.
+- **Errors are shown clearly**: the `try` keyword shows where errors might occur.
 
 ### For The Agent Writer
 
-Kova enforces one canonical way per job, and gives the exact fix where possible:
+Kova enforces one canonical way per job, and gives the exact fix where possible. Take the following snippet, which contains syntax errors:
 
 ```rust
 import std
@@ -103,6 +103,8 @@ fn main(io: std::Io) !std::IoError {
     try stdout::print(shout("hello"), io)
 }
 ```
+
+Running `kova check` shows the exact fix that's needed:
 
 ```console
 $ kova check shout.kova
@@ -160,15 +162,15 @@ Full per-workload tables, build flags, and variance across rounds: [HEADLINE.md]
 ## Status
 
 - **Experimental**: breaking changes are expected before v1.
-- **Platforms**: Linux (`x86-64`, `arm64`) and macOS (Apple silicon). Windows is planned.
+- **Platforms**: Linux (x86-64, arm64) and macOS (Apple silicon). Windows is planned.
 - **Not security-audited**: `std::tls` is Kova's own implementation, on top of vendored C crypto primitives: formally verified HACL\*, fiat-crypto, Vale, and mlkem-native, plus constant-time BearSSL AES-GCM on arm64.
 - **Issues only, no PRs for now**: bug reports are the most helpful, especially valid programs that fail to build and compiler errors that suggest a wrong fix. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Docs
 
-- [docs/overview.md](docs/overview.md): agent-facing language guides and recipes served by `kova doc`.
-- [bench/README.md](bench/README.md): benchmark suite, full results, and how to reproduce them.
-- [design/README.md](design/README.md): who Kova is for, goals, principles, and every language decision with its tradeoffs.
+- [docs/overview.md](docs/overview.md): language guides and recipes served by `kova doc`.
+- [bench/README.md](bench/README.md): benchmark suite, results, and how to reproduce them.
+- [design/README.md](design/README.md): Kova's design and every language decision with its tradeoffs.
 
 ## License
 
