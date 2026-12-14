@@ -101,6 +101,15 @@ fn Specialize(comptime Ctx: type, comptime emit: bool) type {
             return s.defaults.get(ptr) orelse ptr;
         }
 
+        /// A `Ctx` may also hear each statement and expression first (`enterStmt`, `enterExpr`).
+        pub inline fn enterStmt(s: Self, stmt: C.Stmt) Error!void {
+            if (@hasDecl(@typeInfo(Ctx).pointer.child, "enterStmt")) try s.ctx.enterStmt(stmt);
+        }
+
+        pub inline fn enterExpr(s: Self, x: *const C.Expr) Error!void {
+            if (@hasDecl(@typeInfo(Ctx).pointer.child, "enterExpr")) try s.ctx.enterExpr(x);
+        }
+
         pub fn omitStmt(s: Self, stmt: C.Stmt) Error!bool {
             if (!@hasDecl(@typeInfo(Ctx).pointer.child, "omitCall")) return false;
             return stmt == .call and try s.ctx.omitCall(stmt.call);

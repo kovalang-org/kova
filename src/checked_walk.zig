@@ -8,7 +8,8 @@ const fresh_stack = @import("host/fresh_stack.zig");
 const Error = error{OutOfMemory};
 
 /// Hooks handle body format types, calls before their operands, and function values.
-/// Specialization also supplies hooks for types, defaults and rewrites. Neither
+/// Specialization also supplies hooks for types, defaults and rewrites. `enterStmt` and
+/// `enterExpr` hear each statement and expression before its parts, in walk order. Neither
 /// the hooks nor the walk see syntax inside a checked interpolation's `Spec`.
 pub fn Walk(comptime Hooks: type, comptime emit: bool) type {
     return struct {
@@ -71,6 +72,7 @@ pub fn Walk(comptime Hooks: type, comptime emit: bool) type {
                 if (T == *C.Expr) return w.replayExpr(v, r);
             };
             if ((T == *C.Stmt or T == *const C.Stmt) and @hasDecl(HookDecl, "statementPointer")) return w.hooks.statementPointer(w, v);
+            if (T == C.Stmt and @hasDecl(HookDecl, "enterStmt")) try w.hooks.enterStmt(v);
             if (T == C.Stmt and @hasDecl(HookDecl, "stmt")) return w.hooks.stmt(w, v);
             if (T == Type or T == C.Expr) {
                 const out = if (T == Type) try w.ty(v) else try w.expr(v);
@@ -234,6 +236,7 @@ pub fn Walk(comptime Hooks: type, comptime emit: bool) type {
             if (e.kind == .binary and (!emit or w.replay == null)) return w.binaryRun(e);
             // A run of calls or fields, as `b.add(1).add(2)…`, nests as long as it is written.
             if (fresh_stack.low()) return fresh_stack.call(expr, .{ w, e });
+            if (@hasDecl(HookDecl, "enterExpr")) try w.hooks.enterExpr(&e);
             const t = try w.ty(e.type);
             const kind: Output(C.Expr.Kind) = switch (e.kind) {
                 .func => |f| try w.hooks.funcValue(f, t),
@@ -254,6 +257,7 @@ pub fn Walk(comptime Hooks: type, comptime emit: bool) type {
         /// Visit the left spine without recursion, in the same order as the fields:
         /// each node's type before both operands, then the right operands on the way back.
         fn binaryRun(w: Self, top: C.Expr) Error!if (emit) C.Expr else Type {
+            if (@hasDecl(HookDecl, "enterExpr")) try w.hooks.enterExpr(&top);
             const t = try w.ty(top.type);
             const scratch = std.heap.smp_allocator;
             var run: std.ArrayList(struct { *C.Expr, Type }) = .empty;
@@ -262,6 +266,7 @@ pub fn Walk(comptime Hooks: type, comptime emit: bool) type {
             while (true) {
                 const source = w.sourceExpr(lhs);
                 if (source.kind != .binary) break;
+                if (@hasDecl(HookDecl, "enterExpr")) try w.hooks.enterExpr(source);
                 try run.append(scratch, .{ source, try w.ty(source.type) });
                 lhs = source.kind.binary.lhs;
             }

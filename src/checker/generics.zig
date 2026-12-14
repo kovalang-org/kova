@@ -1026,11 +1026,12 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                 if (try cache.replay(root, m)) return .{ .validated = b.formats };
                 // A summary waiting for its specialization events takes them from this walk.
                 if (m.emit) if (try cache.tee(root)) |events| {
-                    defer cache.teed(events);
                     const outer = m.args_of;
                     defer m.args_of = outer;
                     var tee: Tee = .{ .m = m, .events = events, .args_of = m.args_of };
-                    return m.walkBody(b, true, &.empty, &tee);
+                    const walked = try m.walkBody(b, true, &.empty, &tee);
+                    try cache.teed(events, &tee.recipes);
+                    return walked;
                 };
             };
             return m.walkBody(b, m.emit, &.empty, null);
@@ -1039,43 +1040,58 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         const Self = @This();
 
         /// The specialization walk, its callbacks also told to a summary's
-        /// encoder, as a walk of the encoder alone would tell them.
+        /// encoder, as a walk of the encoder alone would tell them, and its
+        /// statements, expressions and direct calls to the summary's recipes.
         const Tee = struct {
             m: *Self,
             events: *@import("check_cache.zig").Encoder,
             args_of: ?C.Loc,
+            recipes: @import("body_replay.zig").Recipes = .{},
 
+            pub fn enterStmt(t: *Tee, st: C.Stmt) error{OutOfMemory}!void {
+                t.recipes.stmt(st);
+            }
+            pub fn enterExpr(t: *Tee, x: *const C.Expr) error{OutOfMemory}!void {
+                try t.recipes.expression(t.events.scratch, x);
+            }
+
+            /// Once the summary can't be published (its recipes need the
+            /// checked tree, or an event can't be encoded), the walk goes on alone.
+            fn live(t: *const Tee) bool {
+                return t.recipes.ok and !t.events.failed;
+            }
             fn sync(t: *Tee) void {
                 t.m.args_of = t.args_of;
                 t.events.args_of = t.args_of;
             }
             pub fn ty(t: *Tee, x: Type) !Type {
                 t.sync();
-                _ = try t.events.ty(x);
+                if (t.live()) _ = try t.events.ty(x);
                 return t.m.ty(x);
             }
             pub fn call(t: *Tee, c: C.Call) error{OutOfMemory}!u32 {
                 t.sync();
-                _ = try t.events.call(c);
+                t.recipes.call();
+                if (t.live()) _ = try t.events.call(c);
                 return t.m.call(c);
             }
             pub fn funcValue(t: *Tee, x: @FieldType(C.Expr.Kind, "func"), ft: Type) error{OutOfMemory}!u32 {
                 t.sync();
-                _ = try t.events.funcValue(x, ft);
+                if (t.live()) _ = try t.events.funcValue(x, ft);
                 return t.m.funcValue(x, ft);
             }
             pub fn tableOf(t: *Tee, impl: Type, iface: u32) error{OutOfMemory}!u32 {
                 t.sync();
-                _ = try t.events.tableOf(impl, iface);
+                if (t.live()) _ = try t.events.tableOf(impl, iface);
                 return t.m.tableOf(impl, iface);
             }
             pub fn observeIndirect(t: *Tee) error{OutOfMemory}!void {
                 t.sync();
-                try t.events.observeIndirect();
+                t.recipes.ok = false;
                 return t.m.observeIndirect();
             }
             pub fn hashed(t: *Tee) void {
-                t.events.hashed();
+                if (t.live()) t.events.hashed();
                 t.m.hashed();
             }
             /// The encoder's walk would visit the call and find it can't cache it.

@@ -71,10 +71,11 @@ pub const Cache = struct {
     };
 
     /// `stored`: a carried result unchanged, published as an alias to that key.
-    /// `later`: its events come from the specialization walk, their range in
-    /// `events`; null until then, and if the walk never visits the body or
-    /// finds it can't cache it: nothing is published.
-    const Entry = struct { root: Root, src: *const diag.Source, start: u32, end: u32, len: u32, stored: ?store.Key = null, events: ?[2]u32 = .{ 0, 0 }, later: bool = false };
+    /// `later`: its events and recipes come from the specialization walk,
+    /// their ranges in `events` (`tail`: the recipes, which go after the
+    /// rest); null until then, and if the walk never visits the body or finds
+    /// it can't cache it: nothing is published.
+    const Entry = struct { root: Root, src: *const diag.Source, start: u32, end: u32, len: u32, stored: ?store.Key = null, events: ?[2]u32 = .{ 0, 0 }, tail: [2]u32 = .{ 0, 0 }, later: bool = false };
 
     pub fn init(cache: *Cache, a: Allocator, db: *store.Store, keys: *fp.Keys, emit: bool, world: ?*World, local: ?*fp.Keys, carried: ?*fp.Keys, audit: bool) !void {
         cache.* = .{ .a = a, .store = db, .keys = keys, .emit = emit, .buffer = undefined, .ambiguous = &.{}, .world = world, .local = local orelse keys, .carried = carried, .audit = audit };
@@ -224,26 +225,34 @@ pub const Cache = struct {
         return e;
     }
 
-    pub fn teed(c: *Cache, e: *Encoder) void {
+    pub fn teed(c: *Cache, e: *Encoder, recipes: *const bodies.Recipes) !void {
         const entry = &c.pending.items[e.entry];
-        const len = c.events.items.len - e.from - 4;
-        if (e.failed or len > store.max_value) {
-            entry.events = null;
-            return;
+        if (e.failed or !recipes.ok) return;
+        const mid = c.events.items.len;
+        try e.count(recipes.requests.items.len);
+        for (recipes.requests.items) |recipe| {
+            try e.put(recipe.operation);
+            try e.put(recipe.calls_before);
+            try e.accept(e.typeOf(recipe.ty));
         }
+        const len = mid - e.from - 4;
+        if (e.failed or c.events.items.len - e.from > store.max_value) return;
         c.events.items[e.from..][0..4].* = @bitCast(@as(u32, @intCast(len)));
-        entry.events = .{ @intCast(e.from), @intCast(c.events.items.len) };
+        entry.events = .{ @intCast(e.from), @intCast(mid) };
+        entry.tail = .{ @intCast(mid), @intCast(c.events.items.len) };
     }
 
-    /// An entry's bytes: its events, if taken apart, and the rest.
+    /// An entry's bytes: its events, if taken apart, the rest, and its recipes.
     fn joinedBytes(c: *Cache, e: Entry, rest: []const u8) !?[]const u8 {
         const range = e.events orelse return null;
         if (range[0] == range[1]) return rest;
         const events = c.events.items[range[0]..range[1]];
-        if (events.len + rest.len > store.max_value) return null;
+        const tail = c.events.items[e.tail[0]..e.tail[1]];
+        if (events.len + rest.len + tail.len > store.max_value) return null;
         c.joined.clearRetainingCapacity();
         try c.joined.appendSlice(c.temporary.allocator(), events);
         try c.joined.appendSlice(c.temporary.allocator(), rest);
+        try c.joined.appendSlice(c.temporary.allocator(), tail);
         return c.joined.items;
     }
 
@@ -390,15 +399,16 @@ pub const Encoder = struct {
     }
 
     fn encode(e: *Encoder, file: *const tables.FileScope, start: u32, r: BodyResult, values: []const u32) Error!void {
-        // An image summary's specialization events go in front, framed, once
-        // the specialization walk gives them (`Cache.tee`), so decoding still
-        // restores formals before visiting any calls.
-        const recipes = if (e.c.emit) blk: {
+        // An image summary's specialization events go in front, framed, and
+        // its recipes at the end, once the specialization walk gives them
+        // (`Cache.tee`), so decoding still restores formals before visiting
+        // any calls.
+        if (e.c.emit) {
             // Planning recognizes compiler-supplied library placeholders by
             // their single panic statement, not just their signatures.
             if (file.src.in_std and r.body.stmts.len == 1 and r.body.stmts[0] == .panic) return error.Uncacheable;
-            break :blk try bodies.recipes(e.scratch, r.body) orelse return error.Uncacheable;
-        } else &.{};
+            if (!bodies.plannable(r.body)) return error.Uncacheable;
+        }
         if (@import("c_reach.zig").hasCall(r.body)) return error.Uncacheable;
         try e.refs(.sig, r.calls);
         try e.refs(.decl, r.types);
@@ -419,15 +429,7 @@ pub const Encoder = struct {
             try e.put(use.callback);
         }
         try e.types(r.body.formats);
-        if (e.c.emit) {
-            try e.plan(r.body);
-            try e.count(recipes.len);
-            for (recipes) |recipe| {
-                try e.put(recipe.operation);
-                try e.put(recipe.calls_before);
-                try e.typeOf(recipe.ty);
-            }
-        } else {
+        if (e.c.emit) try e.plan(r.body) else {
             const walk: @import("../instances.zig").Validator(*Encoder) = .{ .arena = e.scratch, .ctx = e };
             _ = try walk.body(r.body);
             if (e.hash) try e.event(.hash);

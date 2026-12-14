@@ -122,30 +122,26 @@ pub const Recipe = struct {
     calls_before: u32,
 };
 
-/// Collect the recipe requests of a concrete body, each after the direct
-/// calls the Copier resolves before it. Additional effects (outlines,
-/// witnesses, C, constant pools, etc.) need the checked body: null.
-pub fn recipes(scratch: A, b: C.Body) !?[]const Recipe {
-    if (b.anons.len != 0 or b.calls_c) return null;
-    const facts = b.facts orelse return null;
-    if (facts.template.tracked_parts.len != 0 or facts.template.replacements.len != 0) return null;
-    for (facts.template.boundaries) |boundary| if (boundary.adjustment == .adapt_callback) return null;
-    var v: Simple = .{ .scratch = scratch };
-    const w: Simple.Walk = .{ .hooks = &v };
-    try w.of(b.locals);
-    for (b.stmts) |st| try w.of(st);
-    return if (v.ok) v.requests.items else null;
+/// Whether a concrete body's recipe requests can stand for it. Other effects
+/// (outlines, witnesses, C, constant pools, etc.) need the checked body.
+pub fn plannable(b: C.Body) bool {
+    if (b.anons.len != 0 or b.calls_c) return false;
+    const facts = b.facts orelse return false;
+    if (facts.template.tracked_parts.len != 0 or facts.template.replacements.len != 0) return false;
+    for (facts.template.boundaries) |boundary| if (boundary.adjustment == .adapt_callback) return false;
+    return true;
 }
 
-const Simple = struct {
-    scratch: A,
+/// The recipe requests of a plannable body, each after the direct calls the
+/// Copier resolves before it, taken from the specialization walk: it tells
+/// each statement, each expression before its operands, and each direct call,
+/// in the Copier's order. `ok` false: the body needs its checked tree.
+pub const Recipes = struct {
     requests: std.ArrayList(Recipe) = .empty,
     calls: u32 = 0,
     ok: bool = true,
-    const Walk = @import("../checked_walk.zig").Walk(*Simple, false);
 
-    pub fn stmt(v: *Simple, w: Walk, st: C.Stmt) A.Error!void {
-        if (!v.ok) return;
+    pub fn stmt(v: *Recipes, st: C.Stmt) void {
         switch (st) {
             .assign => |x| for (x.path) |step| {
                 if (step == .error_of) v.ok = false;
@@ -153,34 +149,30 @@ const Simple = struct {
             .local, .call, .eval, .block, .@"if", .loop, .@"break", .@"continue", .ret, .range, .each, .panic, .match => {},
             else => v.ok = false,
         }
-        if (v.ok) try w.parts(st);
     }
 
-    pub fn assignmentTarget(v: *Simple, c: C.Call) A.Error!u32 {
+    pub fn call(v: *Recipes) void {
         v.calls += 1;
-        return c.func;
     }
 
     fn builtin(t: C.Type) bool {
         return t.isNumber() or t == .bool or t == .string;
     }
 
-    pub fn expression(v: *Simple, w: Walk, x: *const C.Expr) A.Error!void {
+    pub fn expression(v: *Recipes, scratch: A, x: *const C.Expr) A.Error!void {
         if (!v.ok) return;
-        const stack = @import("../host/fresh_stack.zig");
-        if (stack.low()) return stack.call(expression, .{ v, w, x });
         switch (x.kind) {
             .binary => |b| switch (b.op) {
                 // A null test checks presence without requesting equality.
                 // Otherwise the planner compares the optional's payload.
                 .eq, .ne => if (b.lhs.kind != .null and b.rhs.kind != .null and !b.lhs.type.isLanes()) {
                     const t = if (b.lhs.type.isOptional()) b.lhs.type.item() else b.lhs.type;
-                    if (!builtin(t)) try v.requests.append(v.scratch, .{ .operation = .equal, .ty = t, .calls_before = v.calls });
+                    if (!builtin(t)) try v.requests.append(scratch, .{ .operation = .equal, .ty = t, .calls_before = v.calls });
                 },
                 .lt, .le, .gt, .ge => v.ok = builtin(b.lhs.type),
                 else => {},
             },
-            .clone => try v.requests.append(v.scratch, .{ .operation = .clone, .ty = x.type, .calls_before = v.calls }),
+            .clone => try v.requests.append(scratch, .{ .operation = .clone, .ty = x.type, .calls_before = v.calls }),
             .interp => |text| for (text.pieces) |piece| {
                 if (piece == .value and !builtin(piece.value.expr.type)) {
                     v.ok = false;
@@ -195,16 +187,5 @@ const Simple = struct {
             .int, .float, .bool, .local, .moved, .neg, .not, .bit_not, .select, .convert, .call, .field, .struct_lit, .variant, .@"if", .null, .wrap, .payload, .error_of, .ok, .fail, .default, .ref, .place_bound, .str_len, .list_index, .list_slice, .as_slice, .array_slice, .wrap_convert, .bits_convert => {},
             else => v.ok = false,
         }
-        if (!v.ok) return;
-        try w.parts(x.kind);
-    }
-    pub fn call(v: *Simple, w: Walk, c: C.Call) A.Error!void {
-        if (c.through != null) v.ok = false;
-        if (!v.ok) return;
-        v.calls += 1;
-        try w.of(c.args);
-    }
-    pub fn funcValue(_: *Simple, _: @FieldType(C.Expr.Kind, "func"), _: C.Type) A.Error!void {
-        unreachable;
     }
 };
