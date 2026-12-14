@@ -296,9 +296,11 @@ const Simplify = struct {
                         const at = s.root(op.load.pointer);
                         if (!s.pinned[n(r)]) {
                             if (s.places.dropped.len != 0 and try s.reuseWord(b, i, r)) continue;
-                            // The same base value at the same offset is the same address
-                            // whatever chain of projections spells it.
-                            const lane = if (if (at.slot) at.inSlot(s.g, ty.bytes()) and s.privateSlot(at.id) else at.exact) at else null;
+                            // The same base value or slot at the same offset is the same
+                            // address whatever chain of projections spells it, a slot whose
+                            // address escapes included: what may write it (a call, a write
+                            // through another root) forgets the entry, as for one pointer.
+                            const lane = if (if (at.slot) at.inSlot(s.g, ty.bytes()) else at.exact) at else null;
                             if (s.parts.reuse) if (find(avail.items, op.load.pointer, lane, ty)) |v| {
                                 s.replace(i, r, v);
                                 s.counts.reused += 1;
@@ -2501,6 +2503,41 @@ test "two constant projections of one frame lane share the stored value" {
     g.end(.{ .ret = sum });
     _ = (try f.simplified(&g)).?;
     try testing.expectEqual(@as(u32, 1), f.counts.reused);
+}
+
+test "two projections of an escaped slot's lane share a load until anything may write the lane" {
+    const Case = enum { disjoint, partial, other_base, indexed, fill, copy, copy_in, call };
+    for (std.enums.values(Case)) |scenario| {
+        var f: Fixture = .init();
+        defer f.deinit();
+        var g = try f.graph(&.{ .ptr, G.word }, G.word);
+        const q: G.Value = @fromBackingInt(0);
+        const i: G.Value = @fromBackingInt(1);
+        const base = try g.emit(.ptr, .{ .slot_addr = try g.slot(24, 8) });
+        // `q` may hold the slot's address from here on.
+        try g.effect(.{ .store = .{ .pointer = q, .value = base } });
+        const a = try g.emit(.ptr, .{ .ptr_add = .{ base, try word(&g, 8) } });
+        const low = try g.emit(.ptr, .{ .ptr_add = .{ base, try word(&g, 4) } });
+        const b = try g.emit(.ptr, .{ .ptr_add = .{ low, try word(&g, 4) } });
+        const first = try g.emit(G.word, .{ .load = .{ .pointer = a } });
+        const shared = try g.emit(G.word, .{ .load = .{ .pointer = b } });
+        const byte = try g.emit(G.status, .{ .iconst = 1 });
+        switch (scenario) {
+            .disjoint => try g.effect(.{ .store = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ low, try word(&g, 12) } }), .value = first } }),
+            .partial => try g.effect(.{ .store = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ low, try word(&g, 11) } }), .value = byte } }),
+            .other_base => try g.effect(.{ .store = .{ .pointer = q, .value = first } }),
+            .indexed => try g.effect(.{ .store = .{ .pointer = try g.emit(.ptr, .{ .ptr_add = .{ base, i } }), .value = first } }),
+            .fill => try g.effect(.{ .mem_fill = .{ .dest = q, .byte = byte, .bytes = 8 } }),
+            .copy => try g.effect(.{ .mem_copy = .{ .dest = q, .src = a, .bytes = 8 } }),
+            .copy_in => try g.effect(.{ .mem_copy = .{ .dest = base, .src = q, .bytes = 24 } }),
+            .call => try g.effect(.{ .runtime_call = .{ .callee = .free, .args = try g.a.dupe(G.Value, &.{q}) } }),
+        }
+        const after = try g.emit(G.word, .{ .load = .{ .pointer = b } });
+        const sum = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ shared, after } } });
+        g.end(.{ .ret = sum });
+        _ = (try f.simplified(&g)).?;
+        try testing.expectEqual(@as(u32, if (scenario == .disjoint) 2 else 1), f.counts.reused);
+    }
 }
 
 test "a store through another base forgets a load; a disjoint field keeps it" {
