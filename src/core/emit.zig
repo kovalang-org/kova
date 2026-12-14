@@ -78,7 +78,13 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     const depth: []const u8 = if (report.active == null) &.{} else if (p.depth.len != 0) p.depth else try L.depths(a, m);
     if (report.active != null) e.report_body = .{ .mode = @tagName(p.outcome) };
     try e.symbols.append(a, undefined);
-    if (caller_frame) |off| try sysv.enterRealigned(&e.e, size, alignment, off) else try sysv.enter(&e.e, size);
+    // A release body that touches no stack, saves nothing and calls nothing
+    // but a panic needs no frame on its common path, as Go's and Clang's
+    // non-leaf frame-pointer rules leave a leaf: a panic path makes the frame
+    // before its call, so the chain a trace walks is the same.
+    const frameless = mode == .full and !protected and caller_frame == null and m.sanitize == .none and m.trace == .none and
+        m.slots.len == 0 and layout.spill_count == 0 and m.outgoing == 0 and desc.saves.len == 0 and m.leaf();
+    if (frameless) {} else if (caller_frame) |off| try sysv.enterRealigned(&e.e, size, alignment, off) else try sysv.enter(&e.e, size);
     for (desc.saves) |save| try e.e.frame(false, X.gpr(save.reg), save.offset);
     // The frame setup leaves the caller's PC at [RBP+8], realigned or not.
     if (m.sanitize == .thread) try e.threadHook("kova_tsan_enter", true);
@@ -377,6 +383,10 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             },
             .exit_overflow => |fit| try e.overflow(fit),
             .panic => |panic| {
+                if (frameless) {
+                    e.e.write_mask = enc.unrestricted;
+                    try sysv.enter(&e.e, 0);
+                }
                 switch (panic.reason) {
                     .message => |message| {
                         try e.text(.rdi, message);
@@ -427,7 +437,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 if (m.sanitize == .thread) try e.threadHook("kova_tsan_exit", false);
                 if (record) |r| try e.loadRecord(r, X.gpr(result));
                 for (desc.saves) |save| try e.e.frame(true, X.gpr(save.reg), save.offset);
-                if (caller_frame) |off| try sysv.leaveRealigned(&e.e, off) else try sysv.leave(&e.e);
+                if (frameless) try e.e.bytes(&.{0xc3}) else if (caller_frame) |off| try sysv.leaveRealigned(&e.e, off) else try sysv.leave(&e.e);
             },
         }
         // A constant is written extended (`materialize`).
@@ -1084,4 +1094,30 @@ test "a rotated loop branches back to its aligned top, not the padding" {
         try std.testing.expectEqual(0x83, code[at - 3]); // CMP r64, imm8 just before it
     };
     try std.testing.expectEqual(0, target.? % loop_alignment.toByteUnits());
+}
+
+test "a body that needs no frame makes none, and its panic path makes one before the call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // f(x) { if x == 0 { panic } else { x } }
+    var g = try G.Graph.init(a, .{ .params = &.{G.word}, .result = G.word });
+    const fail = try g.block();
+    const ok = try g.block();
+    const x: G.Value = @fromBackingInt(0);
+    const zero = try g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ x, try g.emit(G.word, .{ .iconst = 0 }) } } });
+    g.end(.{ .branch = .{ .cond = zero, .yes = fail, .no = ok } });
+    g.begin(fail);
+    g.end(.{ .panic = .{ .site = .{ .file = "f.kova", .line = 1, .col = 1 }, .reason = .{ .message = "zero" } } });
+    g.begin(ok);
+    g.end(.{ .ret = x });
+
+    const m = try M.select(&g, .{ .rules = &X.rules, .block_layout = true });
+    const bindings: Bindings = .{ .private = &.{}, .imports = &.{}, .callbacks = &.{}, .outlines = &.{}, .closures = &.{}, .shapes = &.{}, .import_shapes = &.{}, .pic = false, .hosted = false };
+    var constants: Constant.Pool = .{ .a = a, .pointer = Kind.abs64.tag() };
+    const code = (try fragment(a, &m, .init("test", "leaf"), bindings, &constants, .full)).sections[0].bytes;
+    const enter = [_]u8{ 0x55, 0x48, 0x89, 0xe5 }; // push rbp; mov rbp, rsp
+    try std.testing.expect(!std.mem.startsWith(u8, code, &enter));
+    try std.testing.expectEqual(1, std.mem.count(u8, code, &enter));
+    try std.testing.expect(std.mem.indexOf(u8, code, &.{ 0xc9, 0xc3 }) == null); // no `leave; ret`
 }

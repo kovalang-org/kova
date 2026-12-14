@@ -584,7 +584,8 @@ fn Demand(comptime Sink: type) type {
     return struct {
         const Self = @This();
         const depth_limit = 32;
-        const State = union(enum) { unbuilt, building, done: ?*const Variant.Variant };
+        /// `deferred`: unbuilt, and known to call, so past the cap it waits for a shallower caller.
+        const State = union(enum) { unbuilt, deferred, building, done: ?*const Variant.Variant };
         const Level = struct {
             translation: Scratch = .{},
             rows: G.Graph.Rows = .{},
@@ -602,7 +603,8 @@ fn Demand(comptime Sink: type) type {
         accesses: []ForwardSnapshots.Access,
         copies: Specialise.Copies = .{},
         depth: usize = 0,
-        levels: [depth_limit]Level = @splat(.{}),
+        /// One level past the cap builds only a body that calls no Kova body.
+        levels: [depth_limit + 1]Level = @splat(.{}),
         store: Variant.Store,
 
         fn init(a: A, ctx: Compile, sink: Sink, names: []image.Name, shapes: []G.Shape) A.Error!*Self {
@@ -708,7 +710,7 @@ fn Demand(comptime Sink: type) type {
             pub fn specialise(r: *Resolver, key: Specialise.Key) anyerror!?G.Entry {
                 const d = r.demand;
                 const e = @backingInt(key.callee);
-                if (d.states[e] == .unbuilt) _ = try r.resolve(.{ .entry = key.callee });
+                if (d.states[e] == .unbuilt or d.states[e] == .deferred) _ = try r.resolve(.{ .entry = key.callee });
                 if (std.mem.indexOfScalar(G.Value, d.eligible[e], key.lane) == null) return null;
                 const ordinal = d.copies.claim(key) orelse return null;
                 const id = d.copyId(ordinal);
@@ -742,8 +744,9 @@ fn Demand(comptime Sink: type) type {
                 .building => return null,
                 .done => |v| return v,
                 .unbuilt => {},
+                .deferred => if (d.depth >= depth_limit) return null,
             }
-            if (d.depth == depth_limit) return null;
+            if (d.depth > depth_limit) return null;
             mark.* = .building;
             const level = &d.levels[d.depth];
             level.translation.reset(body_scratch_limit);
@@ -777,6 +780,14 @@ fn Demand(comptime Sink: type) type {
             // a generated one (a blocking call's runner, an adapter) too.
             g.layout_types = p.module.typeDecls();
             defer level.rows.recycle(&g);
+            // Past the cap a body that calls no Kova body (C and runtime calls
+            // build nothing) still builds, as it needs no level of its own
+            // callees: a deep caller still splices its leaves. Any other body
+            // waits for a shallower caller.
+            if (d.depth > depth_limit and calls(&g)) {
+                mark.* = .deferred;
+                return null;
+            }
             const checker: Compile.Checker = .{ .c = d.ctx, .name = name };
             const ix = try checker.verify(&g, null);
             var resolve: Resolver = .{ .demand = d, .target = callee };
@@ -815,6 +826,14 @@ fn Demand(comptime Sink: type) type {
             return d.store.keep(&verified);
         }
     };
+}
+
+fn calls(g: *const G.Graph) bool {
+    for (g.insts.items) |inst| switch (inst.op) {
+        .call, .call_indirect => return true,
+        else => {},
+    };
+    return false;
 }
 
 /// A distinct C entry with the same lanes as the C function it calls. A

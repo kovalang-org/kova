@@ -248,7 +248,23 @@ pub const Book = struct {
             // which the action audit sees as the drop.
             if (b.direct(key, 0, &frees, plain_tables) and frees != 0) return b.emitDirect(g, types, key, address);
         }
+        const skip = if (plain_tables and start == null) try b.unlessEmpty(g, types, key, address) else null;
         try call(g, runner, &.{ try g.emit(.ptr, .{ .entry_addr = b.jobs.items[key].step.entry(runner) }), address, start orelse try integer(g, 0) });
+        if (skip) |done| close(g, done);
+    }
+
+    /// Enter the runner for a list only if it has a backing: most lists
+    /// dropped at a scope's end never allocated, and then the runner's work,
+    /// two calls and a walk of no items, does nothing. A list of items of
+    /// some size with no backing holds none; one of zero-size items can.
+    fn unlessEmpty(b: *const Book, g: *G.Graph, types: V.Types, key: Key, addr: G.Value) Error!?G.Block {
+        const run = switch (b.jobs.items[key].recipe) {
+            .list => |run| run,
+            else => return null,
+        };
+        if (V.layout(types, run.list.item).?.bytes().size == 0) return null;
+        const list = try V.itemAddress(g, addr, run.list_offset);
+        return try when(g, try cmp(g, .ne, try load(g, .ptr, list, run.list.items.offset), try g.emit(.ptr, .pnull)));
     }
 
     /// Whether `key`'s cleanup is dropped where it is needed, not by the

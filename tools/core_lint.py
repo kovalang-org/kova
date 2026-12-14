@@ -144,6 +144,8 @@ STORE_READERS = {
     'core/mir.zig': collections.Counter({
         # The accessor itself.
         '.load, .store => |mem| mem,': 1,
+        # `Func.leaf`: the tag alone, no operand.
+        '.parameter, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .mul, .mul_imm => {},': 1,
         'std.debug.assert(src.len == address or (op == .store and src.len == address + 1));': 1,
         '.store => |mem| {': 1,
         'i.op.store.ty = ty;': 1,

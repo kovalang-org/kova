@@ -422,6 +422,23 @@ pub const Func = struct {
     quads: Quads = .{},
     block: G.Block = .entry,
 
+    /// Whether every instruction keeps to registers and memory through
+    /// pointers: no call, stack access or hook, so the stack pointer stays where
+    /// the call left it. A check's failure path calls only after its panic
+    /// makes the frame.
+    pub fn leaf(m: *const Func) bool {
+        for (m.insts.items) |i| switch (i.op) {
+            .stack_parameter, .stack_record, .stack_arg, .stack_copy, .zero, .address, .lifetime, .sanitizer_access => return false,
+            .set_site, .note_site, .note_access, .call, .foreign_call, .runtime_call, .call_indirect => return false,
+            .parameter, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .mul, .mul_imm => {},
+            .float_const, .float_sqrt, .byte_swap, .float_alu, .float_compare, .float_convert, .int_to_float, .float_to_int, .compare => {},
+            .hash_seed, .data_addr, .static_addr, .sym_addr, .import_addr, .witness_addr, .outline_addr, .closure_addr, .entry_addr => {},
+            .exit_nonzero, .exit_conversion, .exit_limit, .exit_byte_order, .exit_bounds, .exit_slice, .exit_alu, .exit_overflow, .panic => {},
+            .scalar_select, .jump, .branch, .switch_, .ret => {},
+        };
+        return true;
+    }
+
     inline fn add(m: *Func, op: Op, src: []const Operand, dst: ?Operand, clobbers: RegSet) !void {
         const inst = if (m.insts.items.len == m.insts.capacity) blk: {
             @branchHint(.unlikely);

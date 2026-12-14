@@ -98,6 +98,11 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     const area = std.mem.alignForward(u64, fixed + layout.spill_base + 8 * @as(u64, layout.spill_count), 16);
     const top = std.mem.alignForward(u64, outgoing + area, alignment) - outgoing;
     const desc: Frame.Desc = .{ .size = outgoing + top, .cfa = @intCast(top), .saves = saves };
+    // As on x86-64: a body that touches no stack, saves nothing and calls nothing but a
+    // panic keeps `x29` and `x30` as its caller left them; a panic path makes the record
+    // before its call.
+    const frameless = mode == .full and !protected and !realigned and m.sanitize == .none and
+        m.trace == .none and !m.c_entry and m.slots.len == 0 and layout.spill_count == 0 and outgoing == 0 and saves.len == 0 and m.leaf();
     // `stack` moves `sp` by two 12-bit immediates, a realigned frame's by up to the
     // alignment more.
     if (desc.size + alignment >= 1 << 24) return unsupported(gap, "a stack frame of 16 MiB or more");
@@ -109,7 +114,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     encode: while (true) : (long = true) {
         var e: Emit = .{ .e = .{ .a = a }, .m = m, .constants = constants, .gap = gap, .slot_offsets = slot_offsets, .spill_top = top - layout.spill_base, .edits_list = layout.edits, .pc = .{ .on = m.trace == .linked }, .long = long };
         try e.symbols.append(a, undefined);
-        if (realigned) {
+        if (frameless) {} else if (realigned) {
             // `sp` rounded down from the frame's size below the caller's is at most the
             // alignment less 16 further: that much more is reserved, each page probed, and
             // `sp` rounded back up into it. x17 keeps the caller's `sp`.
@@ -123,7 +128,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             try e.e.movSp(Reg.sp, .x16);
         } else try e.reserve(desc.size);
         // `stp` reaches 504 bytes from `sp`; past that the record's address goes through x16.
-        if (outgoing <= max_pair) {
+        if (frameless) {} else if (outgoing <= max_pair) {
             try e.e.pair(false, .signed_offset, .x29, .x30, Reg.sp, @intCast(outgoing));
             try e.addImm(.x29, Reg.sp, outgoing);
         } else {
@@ -361,6 +366,11 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 .exit_alu => |fit| try e.checkedArithmetic(fit, src, dst),
                 .exit_overflow => |fit| try e.overflow(fit, src, dst),
                 .panic => |panic| {
+                    if (frameless) {
+                        e.e.writes = a64.Encoder.unrestricted;
+                        try e.e.pair(false, .pre_index, .x29, .x30, Reg.sp, -16);
+                        try e.e.movSp(.x29, Reg.sp);
+                    }
                     const site = !panic.site.inherited;
                     switch (panic.reason) {
                         .message => |message| {
@@ -417,7 +427,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                         try e.recordParts(.load, parts, if (@backingInt(base) < 8) .x16 else base);
                     }
                     try e.saves(.load, desc.saves);
-                    if (realigned) {
+                    if (frameless) {} else if (realigned) {
                         try e.e.memory(.load, .b8, .x16, .x29, @intCast(caller_sp));
                         try e.e.pair(true, .signed_offset, .x29, .x30, .x29, 0);
                         try e.e.movSp(Reg.sp, .x16);
