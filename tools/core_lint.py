@@ -132,6 +132,9 @@ STORE_READERS = {
     }),
     'core/emit_arm64.zig': collections.Counter({
         '.load, .store => |mem| if (mem.ty.isFloat())': 1,
+        # A pair's two stores: their types and places; operands through `memoryOperands`.
+        'if (second.block != first.block or first.op != .store or second.op != .store) return false;': 1,
+        'const mems = [2]M.Memory{ first.op.store, second.op.store };': 1,
     }),
     'core/frame.zig': collections.Counter({
         # Slot lifetimes and flag slots: the address and type alone.

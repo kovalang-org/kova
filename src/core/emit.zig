@@ -218,7 +218,8 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 };
                 try e.call(runtime(hook[@intFromBool(access.write)]), e.pic);
             },
-            .lea => |shift| try e.e.leaAddress(X.gpr(dst), .{ .base = X.gpr(src[0]), .index = X.gpr(src[1]), .shift = shift }),
+            // `Address.lea_shift` keeps x86-64's to a scale.
+            .lea => |shift| try e.e.leaAddress(X.gpr(dst), .{ .base = X.gpr(src[0]), .index = X.gpr(src[1]), .shift = @intCast(shift) }),
             .lea_disp => |disp| if (disp == 0) try e.e.mov(X.gpr(dst), X.gpr(src[0])) else try e.e.lea(X.gpr(dst), X.gpr(src[0]), disp),
             .alu_shifted => unreachable, // `Rules.shifted_operands` is arm64's
             .load, .store => |mem| access: {
@@ -291,7 +292,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             .int_to_float => |op| try e.intToFloat(X.floatWidth(op.width), op.wide, X.xmm(dst)),
             .float_to_int => |op| try e.floatToInt(X.floatWidth(op.width), op.wide),
             .compare => |cmp| {
-                try e.compare(cmp, src);
+                if (!cmp.again) try e.compare(cmp, src);
                 if (i.dst != null) try e.e.set(X.cond(cmp.cond), X.gpr(dst));
             },
             .set_site => |site| {

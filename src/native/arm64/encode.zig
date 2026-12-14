@@ -509,6 +509,40 @@ pub const Encoder = struct {
         try e.word(base | @as(u32, @intFromBool(load)) << 22 | @as(u32, scaled) << 15 | rt2.n() << 10 | rn.n() << 5 | rt.n());
     }
 
+    /// Whether `ldp`/`stp` of two `size` registers (4 or 8 bytes) reaches `offset` from its
+    /// base: a multiple of the size, -64 to 63 of them.
+    pub fn pairReaches(size: Size, offset: i64) bool {
+        const bytes = @as(i64, 1) << @backingInt(size);
+        return (size == .b4 or size == .b8) and @rem(offset, bytes) == 0 and @divTrunc(offset, bytes) >= -64 and @divTrunc(offset, bytes) < 64;
+    }
+
+    /// `ldp`/`stp` of two general registers of `size` (4 or 8 bytes) at `rn + offset`,
+    /// `rt` at the lower address; `ldpsw` for two sign-extended words (`load_signed`).
+    pub fn pairOf(e: *Encoder, access: Access, size: Size, rt: Reg, rt2: Reg, rn: Reg, offset: i64) !void {
+        require(pairReaches(size, offset), "a pair offset out of reach");
+        if (access != .store) {
+            e.dest(rt);
+            e.dest(rt2);
+            require(rt != rt2, "a load pair into one register");
+        }
+        const opc: u32 = if (access == .load_signed and size == .b4) 0x69400000 else if (size == .b8) 0xa9000000 else 0x29000000;
+        const load: u32 = if (access == .store) 0 else 1 << 22;
+        const scaled: u7 = @bitCast(@as(i7, @intCast(offset >> @backingInt(size))));
+        try e.word(opc | load | @as(u32, scaled) << 15 | rt2.n() << 10 | rn.n() << 5 | rt.n());
+    }
+
+    /// The flags of `rn - extend(rm)`, `rm`'s low `bits` (8, 16 or 32) zero- or
+    /// sign-extended to 64 (`cmp xn, wm, uxtb`).
+    pub fn compareExtended(e: *Encoder, rn: Reg, rm: Reg, bits: u8, signed: bool) !void {
+        const option: u32 = @as(u32, @intFromBool(signed)) << 2 | @as(u32, switch (bits) {
+            8 => 0,
+            16 => 1,
+            32 => 2,
+            else => unreachable,
+        });
+        try e.word(0xeb20001f | rm.n() << 16 | option << 13 | rn.n() << 5);
+    }
+
     /// `adr rd, .`: the address of this instruction.
     pub fn here(e: *Encoder, rd: Reg) !void {
         e.dest(rd);
@@ -709,6 +743,14 @@ pub const table = [_]struct { []const u8, u32 }{
     .{ "ldp x29, x30, [sp], #16", 0xa8c17bfd },
     .{ "stp x19, x20, [sp, #32]", 0xa90253f3 },
     .{ "ldp x0, x1, [x16]", 0xa9400600 },
+    .{ "ldp w2, w3, [x4, #-256]", 0x29600c82 },
+    .{ "ldpsw x5, x6, [x7, #252]", 0x695f98e5 },
+    .{ "stp w8, wzr, [x9, #4]", 0x2900fd28 },
+    .{ "stp x10, x11, [x12, #504]", 0xa91fad8a },
+    .{ "ldp x13, x14, [x29, #-512]", 0xa9603bad },
+    .{ "cmp x1, w2, uxtb", 0xeb22003f },
+    .{ "cmp x3, w4, sxth", 0xeb24a07f },
+    .{ "cmp x5, w6, uxtw", 0xeb2640bf },
     .{ "ldr q3, [x4, #32]", 0x3dc00883 },
     .{ "str q30, [x5]", 0x3d8000be },
     .{ "ldr d1, [x29, #4088]", 0xfd47ffa1 },
@@ -840,6 +882,14 @@ fn encodeRow(e: *Encoder, text: []const u8) !void {
     if (eq(u8, text, "ldp x29, x30, [sp], #16")) return e.pair(true, .post_index, .x29, .x30, R.sp, 16);
     if (eq(u8, text, "stp x19, x20, [sp, #32]")) return e.pair(false, .signed_offset, .x19, .x20, R.sp, 32);
     if (eq(u8, text, "ldp x0, x1, [x16]")) return e.pair(true, .signed_offset, .x0, .x1, .x16, 0);
+    if (eq(u8, text, "ldp w2, w3, [x4, #-256]")) return e.pairOf(.load, .b4, .x2, .x3, .x4, -256);
+    if (eq(u8, text, "ldpsw x5, x6, [x7, #252]")) return e.pairOf(.load_signed, .b4, .x5, .x6, .x7, 252);
+    if (eq(u8, text, "stp w8, wzr, [x9, #4]")) return e.pairOf(.store, .b4, .x8, R.zr, .x9, 4);
+    if (eq(u8, text, "stp x10, x11, [x12, #504]")) return e.pairOf(.store, .b8, .x10, .x11, .x12, 504);
+    if (eq(u8, text, "ldp x13, x14, [x29, #-512]")) return e.pairOf(.load, .b8, .x13, .x14, .x29, -512);
+    if (eq(u8, text, "cmp x1, w2, uxtb")) return e.compareExtended(.x1, .x2, 8, false);
+    if (eq(u8, text, "cmp x3, w4, sxth")) return e.compareExtended(.x3, .x4, 16, true);
+    if (eq(u8, text, "cmp x5, w6, uxtw")) return e.compareExtended(.x5, .x6, 32, false);
     if (eq(u8, text, "ldr q3, [x4, #32]")) return e.vectorMemory(true, .q, 3, .x4, 32);
     if (eq(u8, text, "str q30, [x5]")) return e.vectorMemory(false, .q, 30, .x5, 0);
     if (eq(u8, text, "ldr d1, [x29, #4088]")) return e.vectorMemory(true, .d, 1, .x29, 4088);

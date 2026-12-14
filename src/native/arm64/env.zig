@@ -94,7 +94,7 @@ pub const rules: M.Rules = .{
     .logical = .bitmask,
     .mul = .shift_add,
     .compare = .u12_or_negated,
-    .address = .{ .disp = .scaled_u12_or_s9, .index = .access_size },
+    .address = .{ .disp = .scaled_u12_or_s9, .index = .access_size, .lea_shift = 63, .lea_stride = true },
     .zero_register = true,
     .shifted_operands = true,
     .fill_inline = 256,
