@@ -187,6 +187,24 @@ pub fn traces(release: bool, library: bool) bool {
     return !release and !library;
 }
 
+const Optimise = @import("opt/pipeline.zig").Config;
+
+/// What an image's bodies are optimised with: `KOVA_INTERNAL_OPT`'s passes and
+/// switches (`opt`), else the tier's default; operators splice only where the
+/// image traces frames on the plain runtime.
+fn optimiser(release: bool, library: bool, rt: runtime, opt: ?[]const u8) error{UnknownPass}!Optimise {
+    const sanitized = rt.sanitizer() != .none;
+    var c: Optimise = if (release) .release else .development(traces(release, library) and rt != .checked_heap and !sanitized);
+    if (opt) |text| try c.parse(text);
+    return c.image(release, sanitized);
+}
+
+test "a plain development build compiles std's bodies as its prebuilt pack does" {
+    // The packs are taken only by a development build on the plain runtime
+    // with no override: a std body there must be the pack's bytes.
+    try std.testing.expectEqual(plan.pack_optimise, try optimiser(false, false, .plain, null));
+}
+
 /// The machine of an image for `t` loaded in `kova`'s process, if the host can load one.
 fn hostedMachine(t: Target) ?targets.Machine {
     const m = hosted.native_target orelse return null;
@@ -227,26 +245,11 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     defer V.Layouts.active = outer;
     // Decide before discovery so disabled specialisation does not collect
     // callback lanes in the plan.
-    const Optimise = @import("opt/pipeline.zig").Config;
-    var optimise: Optimise = if (r.release) .release else .{ .dev_operators = layouts.error_traces and !heap and sanitizer == .none, .literal_switches = true };
-    if (env.get("KOVA_INTERNAL_OPT")) |text| optimise.parse(text) catch {
-        try stderr.print("error: KOVA_INTERNAL_OPT: `{s}` is not `off` or a comma-separated list of passes, rules and switches\n", .{text});
+    const opt_text = env.get("KOVA_INTERNAL_OPT");
+    var optimise = optimiser(r.release, r.library != null, r.runtime, opt_text) catch {
+        try stderr.print("error: KOVA_INTERNAL_OPT: `{s}` is not `off` or a comma-separated list of passes, rules and switches\n", .{opt_text.?});
         return 1;
     };
-    if (!r.release) {
-        optimise.passes.remove(.specialise);
-        optimise.passes.remove(.@"forward-snapshots");
-        optimise.passes.remove(.@"path-leaves");
-        optimise.passes.remove(.@"hoist-invariants");
-    }
-    if (sanitizer != .none) optimise.passes = .empty;
-    if (!r.release or sanitizer != .none) {
-        optimise.owner_result_home = false;
-        optimise.optional_result_home = false;
-        optimise.record_result_home = false;
-        optimise.argument_leaves = false;
-        optimise.transport = false;
-    }
     optimise.report = env.get("KOVA_INTERNAL_OPT_REPORT") != null;
     // `image` builds for a target `kova` makes code for, each with a convention.
     const convention = @import("abi.zig").ofTarget(r.target).?;

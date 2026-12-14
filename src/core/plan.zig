@@ -235,8 +235,9 @@ pub const Plan = struct {
     trace: bool = false,
     /// Release tier: bodies get full register allocation.
     release: bool = false,
-    /// The optimiser passes each body runs before selection.
-    optimise: Opt.Config = .{},
+    /// The optimiser passes each body runs before selection; no default, so
+    /// every plan names `release` or `development`.
+    optimise: Opt.Config,
     tasks: std.ArrayList(Task.Record) = .empty,
     task_index: std.AutoHashMapUnmanaged(TaskSite, usize) = .empty,
     /// Interface arguments of a spawn whose receiver is a materialized copy:
@@ -1433,9 +1434,14 @@ fn mainInputs(p: *Plan, main: C.Function) !void {
     }
 }
 
+/// What std's prebuilt development fragments are optimised with: a plain
+/// development build's configuration (`route.zig`), so a body taken from the
+/// pack is the bytes the program would compile.
+pub const pack_optimise = Opt.Config.development(true).image(false, false);
+
 /// A library of private definitions: no startup, test or export adapters.
 pub fn standard(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, roots: *const @import("../checker/std_demand.zig").Roots, hosted: bool) !Plan {
-    var p: Plan = .{ .a = a, .module = module, .convention = convention, .roots = &.{}, .system_link = false, .checked_heap = false, .trace = true, .building_pack = true, .hosted_program = hosted, .optimise = .{ .dev_operators = true } };
+    var p: Plan = .{ .a = a, .module = module, .convention = convention, .roots = &.{}, .system_link = false, .checked_heap = false, .trace = true, .building_pack = true, .hosted_program = hosted, .optimise = pack_optimise };
     for (module.localFunctions(), module.firstLocal()..) |f, i| if (f.reached and !f.generic and !f.dispatch) try p.request(@intCast(i));
     for (0..module.tables.len) |i| try Scan.witnessTable(&p, @intCast(i));
     for (roots.recipes.items) |r| switch (r.op) {

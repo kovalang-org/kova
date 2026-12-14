@@ -62,6 +62,7 @@ test {
     _ = @import("core/block_order.zig");
     _ = @import("core/opt/simplify.zig");
     _ = @import("core/opt/pipeline.zig");
+    _ = @import("core/route.zig");
     _ = @import("core/allocate.zig");
     _ = @import("core/emit.zig");
     _ = @import("core/emit_arm64.zig");

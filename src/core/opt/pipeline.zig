@@ -63,6 +63,35 @@ pub const Config = struct {
         return c.passes.count() != 0;
     }
 
+    /// The development default, with operators spliced where the image traces
+    /// frames on the plain runtime.
+    pub fn development(operators: bool) Config {
+        return .{ .dev_operators = operators, .literal_switches = true };
+    }
+
+    /// What an image compiles with, from `base` (`release`, `development` or
+    /// `KOVA_INTERNAL_OPT`'s): without the passes and homes a development or
+    /// sanitized image can't take. The std pack's configuration is a plain
+    /// development image's (`plan.pack_optimise`).
+    pub fn image(base: Config, in_release: bool, sanitized: bool) Config {
+        var c = base;
+        if (!in_release) {
+            c.passes.remove(.specialise);
+            c.passes.remove(.@"forward-snapshots");
+            c.passes.remove(.@"path-leaves");
+            c.passes.remove(.@"hoist-invariants");
+        }
+        if (sanitized) c.passes = .empty;
+        if (!in_release or sanitized) {
+            c.owner_result_home = false;
+            c.optional_result_home = false;
+            c.record_result_home = false;
+            c.argument_leaves = false;
+            c.transport = false;
+        }
+        return c;
+    }
+
     /// The release default: every pass, rule and switch.
     pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true };
 
