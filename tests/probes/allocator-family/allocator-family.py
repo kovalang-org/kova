@@ -2,12 +2,40 @@
 """Check allocator pairing and clone cleanup under a glibc interposer."""
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 
 kova = Path(sys.argv[1]).resolve()
+
+
+def libc_heap_compiler(root):
+    """This `kova`, run from `root`, its plain shared runtimes swapped for the checking heap's.
+
+    The plain runtimes allocate from a heap of their own that exports no names, which an
+    interposer can't see. The checking heap's runtimes are the same code on the C library's
+    allocation functions, which stay unchecked until a run turns the checks on: so through this
+    compiler an interposer sees every allocation native code and the runtime make."""
+    support = root / 'kova-runtime'
+    support.mkdir()
+    for item in (kova.parent / 'kova-runtime').iterdir():
+        name = item.name
+        if name.startswith('libkova-runtime-') and name.endswith('.so') and not name.endswith('-checked.so'):
+            item = item.with_name(name.removesuffix('.so') + '-checked.so')
+        (support / name).symlink_to(item)
+    # The helper finds its runtime beside the executable it runs from, not through a symlink.
+    compiler = root / kova.name
+    try:
+        os.link(kova, compiler)
+    except OSError:
+        shutil.copy2(kova, compiler)
+    return compiler
+
+
+libc_root = tempfile.TemporaryDirectory(prefix='allocator-family-libc-', dir=os.environ.get('TMPDIR', '/var/tmp'))
+libc_kova = libc_heap_compiler(Path(libc_root.name))
 with tempfile.TemporaryDirectory(prefix='allocator-family-', dir=os.environ.get('TMPDIR', '/var/tmp')) as tmp:
     root = Path(tmp)
     lib = root / 'interpose.so'
@@ -28,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix='allocator-family-', dir=os.environ.get(
     env = dict(os.environ, TMPDIR=tmp, XDG_CACHE_HOME=str(root / 'cache'), LD_PRELOAD=str(lib))
     def expect_free_trace(expected):
         for tier in ((), ('--release',)):
-            result = subprocess.run([kova, 'run', *tier, entry], env=dict(env, CC='/dev/null'), capture_output=True, timeout=30)
+            result = subprocess.run([libc_kova, 'run', *tier, entry], env=dict(env, CC='/dev/null'), capture_output=True, timeout=30)
             assert (result.returncode, result.stdout, result.stderr) == (0, b'', expected), (tier, result)
 
     expect_free_trace(b'paired free\n')
@@ -78,8 +106,8 @@ with tempfile.TemporaryDirectory(prefix='list-clone-', dir=os.environ.get('TMPDI
     entry = pkg / 'main.kova'
     env = dict(os.environ, TMPDIR=tmp, XDG_CACHE_HOME=str(root / 'cache'))
 
-    def run(flags, e=env):
-        p = subprocess.run([kova, 'run', *flags, entry], env=e, capture_output=True, timeout=30)
+    def run(flags, e=env, compiler=kova):
+        p = subprocess.run([compiler, 'run', *flags, entry], env=e, capture_output=True, timeout=30)
         return p.returncode, p.stdout, p.stderr
 
     entry.write_text('''struct Unit {}
@@ -174,7 +202,7 @@ void *realloc(void *p, size_t size) {
     subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', '-o', lib, source], check=True)
     failure = dict(env, LD_PRELOAD=str(lib))
     for tier in ([], ['--release']):
-        got = run(tier, dict(failure, CC='/dev/null'))
+        got = run(tier, dict(failure, CC='/dev/null'), libc_kova)
         assert got[:2] == (128 + signal.SIGABRT, b'') and got[2].startswith(b'panic: out of memory at main.kova:7:'), got
 print('List clone: both native tiers agree on independent live runs, empty lists, cleanup and allocation failure')
 
@@ -185,8 +213,8 @@ with tempfile.TemporaryDirectory(prefix='owning-list-clone-', dir=os.environ.get
     entry = pkg / 'main.kova'
     env = dict(os.environ, TMPDIR=tmp, XDG_CACHE_HOME=str(root / 'cache'))
 
-    def run(flags, e=env):
-        p = subprocess.run([kova, 'run', *flags, entry], env=e, capture_output=True, timeout=30)
+    def run(flags, e=env, compiler=kova):
+        p = subprocess.run([compiler, 'run', *flags, entry], env=e, capture_output=True, timeout=30)
         return p.returncode, p.stdout, p.stderr
 
     entry.write_bytes(Path(__file__).with_name('owning-list-clone.kova').read_bytes())
@@ -271,7 +299,7 @@ void *mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
     subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', '-o', lib, interposer], check=True)
     failure = dict(env, LD_PRELOAD=str(lib), CC='/dev/null')
     for tier in ([], ['--release']):
-        want = run(tier, failure)
+        want = run(tier, failure, libc_kova)
         assert want[:2] == (128 + signal.SIGABRT, b''), (tier, want)
         assert want[2].startswith(panic) and b'cloned prefix freed\n' not in want[2], (tier, want)
         # Require both stages of checking heap failure and no entry-return report.
@@ -280,3 +308,4 @@ void *mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
             b'first item cloned\n', b'first item cloned in checking heap\nchecking heap fallback failed\n', 1)
         assert got == (want[0], want[1], checked_stderr), (tier, got, want)
 print('Owning List clone: both native tiers agree on independent nested and empty lists and mid-run allocation failure (also with checking heap)')
+libc_root.cleanup()

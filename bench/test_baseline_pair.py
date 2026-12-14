@@ -134,7 +134,10 @@ class BaselinePairTest(unittest.TestCase):
         runtime, builds = bp.selection(None)
         self.assertEqual(runtime.count('frontend'), 1)
         self.assertEqual(builds.count('frontend'), 1)
-        skipped, runtime, builds = bp.unpaired(dict(config(), rows=['frontend'], builds=['frontend']))
+        # A clone of the published history lacks the default base commit, which is older: git can't answer here.
+        with patch.object(bp, 'predates', return_value=True) as predates:
+            skipped, runtime, builds = bp.unpaired(dict(config(), rows=['frontend'], builds=['frontend']))
+        predates.assert_called_once_with(bp.BASE_REV, bp.NEEDS['frontend'][0])
         self.assertEqual((list(skipped), runtime, builds), (['frontend'], [], []))
 
     def test_byte_hash_pairs_both_modes_without_frozen_inputs(self):

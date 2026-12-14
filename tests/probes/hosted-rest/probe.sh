@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # needs: cc:cc sleep
 # linux-only: runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: Linux's alone
-# c-check: hosted-rest.c
-# c-check: hosted-rest.c -DKOVA_TRACE=1
+# c-check: hosted-rest.c -DSTANDIN_SHARED_RUNTIME
+# c-check: hosted-rest.c -DSTANDIN_SHARED_RUNTIME -DKOVA_TRACE=1
 # Check the hosted runtime ABI with a C caller.
 set -euo pipefail
 kova=$(realpath "$1")
@@ -18,7 +18,7 @@ for mode in dev release; do
         flags=(-O2)
     fi
 
-    "${cc[@]}" "${flags[@]}" -Wno-psabi -D_GNU_SOURCE -I "$here/../../../lib" "$here/hosted-rest.c" -pthread -lm -Wl,-rpath,"$support" \
+    "${cc[@]}" "${flags[@]}" -DSTANDIN_SHARED_RUNTIME -Wno-psabi -D_GNU_SOURCE -I "$here/../../../lib" "$here/hosted-rest.c" -pthread -lm -Wl,-rpath,"$support" \
         "$support/libkova-runtime-$mode.so" -o "$scratch/runtime-hosted"
     "$scratch/runtime-hosted"
 done

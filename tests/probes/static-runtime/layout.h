@@ -3,6 +3,17 @@
 // private prelude copy.
 #define KOVA_INTERNAL_IO_AUTO 1
 #define KOVA_RT __attribute__((unused)) static
+// A host of the shared runtime (`libkova-runtime-*.so`) defines STANDIN_SHARED_RUNTIME. That
+// runtime allocates from a heap of its own whose names it doesn't export, so this file's copy of
+// the runtime takes the same private-heap names and sends each to an entry of the shared one:
+// a block either side allocates, the other may free. A static link with the bundle needs none:
+// there the C library's allocation functions are the runtime's heap.
+#ifdef STANDIN_SHARED_RUNTIME
+#define KOVA_LINK_PRIVATE_HEAP 1
+// Renamed, so that the entries' assembly names below bind the shared runtime's.
+#define kova_alloc standin_alloc
+#define kova_resize standin_resize
+#endif
 #include "runtime/prelude.h"
 #ifdef KOVA_TRACE
 #include "runtime/core/trace.h"
@@ -10,6 +21,31 @@
 
 #define ENTRY(fn) extern __typeof__(kova_##fn) rt_##fn __asm__("kova_" #fn)
 #define SITE "standin.kova:1:1"
+
+#ifdef STANDIN_SHARED_RUNTIME
+extern void *rt_heap_alloc(size_t size, const char *at) __asm__("kova_alloc");
+extern void *rt_heap_resize(void *p, size_t n, size_t size, const char *at) __asm__("kova_resize");
+extern void *rt_heap_resize_aligned(void *p, size_t n, size_t stride, const char *at, size_t alignment)
+    __asm__("kova_resize_aligned");
+extern void rt_heap_free(void *p) __asm__("kova_free_alloc");
+// Out of memory panics in the shared runtime, as the runtime's own calls do.
+void *kova__mi_malloc(size_t n) { return rt_heap_alloc(n, SITE); }
+void *kova__mi_calloc(size_t n, size_t size) {
+    void *p = rt_heap_resize(NULL, n, size, SITE);
+    return memset(p, 0, n * size);
+}
+void *kova__mi_realloc(void *p, size_t n) { return rt_heap_resize(p, n, 1, SITE); }
+void kova__mi_free(void *p) { rt_heap_free(p); }
+int kova__mi_posix_memalign(void **p, size_t alignment, size_t n) {
+    *p = rt_heap_resize_aligned(NULL, n, 1, SITE, alignment);
+    return 0;
+}
+// Only a large block's growth asks for its size, inside the shared runtime's own resize.
+size_t kova__mi_usable_size(const void *p) {
+    (void)p;
+    abort();
+}
+#endif
 #define TEXT(s) ((kova_string){(const uint8_t *)(s), sizeof(s) - 1, 0})
 
 ENTRY(start);

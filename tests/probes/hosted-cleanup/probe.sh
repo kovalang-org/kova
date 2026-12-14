@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # needs: cc:cc
 # linux-only: runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: Linux's alone
+# c-check: hosted-cleanup.c
+# c-check: hosted-cleanup.c -DSTANDIN_SHARED_RUNTIME
 # tier: full
 # Check simulator turns, tty close and the channel cleanup ABI.
 set -euo pipefail
@@ -38,7 +40,7 @@ for mode in dev release; do
 
     support="$(dirname "$kova")/kova-runtime"
     fixture=("$opt" -Wno-psabi -D_GNU_SOURCE -I "$here/../../../lib" "$here/hosted-cleanup.c" -pthread -lm)
-    "${cc[@]}" "${fixture[@]}" -Wl,-rpath,"$support" \
+    "${cc[@]}" "${fixture[@]}" -DSTANDIN_SHARED_RUNTIME -Wl,-rpath,"$support" \
         "$support/libkova-runtime-$mode.so" -o "$scratch/cleanup-hosted"
     "$zig" cc -target "$(uname -m)-linux-musl" -static "${fixture[@]}" \
         "$support/$(uname -m)-linux-musl/libkova-runtime-$mode.a" -o "$scratch/cleanup-static"

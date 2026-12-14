@@ -153,12 +153,14 @@ test "a real errno becomes a Kova error" (io: std::Io) {
     class String(ctype.Structure):
         _fields_ = [('ptr', ctype.c_void_p), ('length', ctype.c_size_t), ('capacity', ctype.c_size_t)]
 
-    free = ctype.CDLL(None).free
-    free.argtypes = (ctype.c_void_p,)
-    free.restype = None
     for tier in ('dev', 'release'):
         # Exercise copy-on-first-write and the trailing NUL at the runtime boundary.
         runtime = ctype.CDLL(str(kova.parent / 'kova-runtime' / f'libkova-runtime-{tier}.so'))
+        # The runtime's blocks are its own heap's, not the C library's: free them through the
+        # entry native code frees with.
+        free = runtime.kova_free_alloc
+        free.argtypes = (ctype.c_void_p,)
+        free.restype = None
         append = runtime.kova_native_append_hex_byte
         append.argtypes = (ctype.POINTER(String), ctype.c_uint8)
         append.restype = None
