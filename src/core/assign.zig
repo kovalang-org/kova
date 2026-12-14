@@ -530,20 +530,18 @@ fn collectHints(m: *const M.Func, live: *const L.Live) !struct { []u32, []Hint }
             if (gu != L.none) try pairs.append(a, .{ .g = gu, .hint = .{ .reg = r }, .rank = 2 });
         };
     }
-    std.mem.sort(Pair, pairs.items, {}, struct {
-        fn less(_: void, x: Pair, y: Pair) bool {
-            return if (x.g != y.g) x.g < y.g else x.rank < y.rank;
-        }
-    }.less);
+    // By global, then rank, in the order found: a counting sort.
     const count = live.globals.len;
     const start = try a.alloc(u32, count + 1);
     @memset(start, 0);
-    const hints = try a.alloc(Hint, pairs.items.len);
-    for (pairs.items, hints) |pair, *h| {
-        start[pair.g + 1] += 1;
-        h.* = pair.hint;
-    }
+    for (pairs.items) |pair| start[pair.g + 1] += 1;
     for (1..count + 1) |g| start[g] += start[g - 1];
+    const hints = try a.alloc(Hint, pairs.items.len);
+    const fill = try a.dupe(u32, start[0..count]);
+    for (0..3) |rank| for (pairs.items) |pair| if (pair.rank == rank) {
+        hints[fill[pair.g]] = pair.hint;
+        fill[pair.g] += 1;
+    };
     return .{ start, hints };
 }
 

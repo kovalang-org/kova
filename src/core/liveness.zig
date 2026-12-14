@@ -765,23 +765,24 @@ pub fn analyze(a: std.mem.Allocator, m: *const M.Func, budget: usize) !?Live {
         const block_start = 4 * c.first[k];
         const block_end = 4 * c.end[k] - 1;
         const in = live_in[k * words ..][0..words];
-        for (0..2) |pass| {
-            // Pass 0: the globals live into the block; pass 1: those it defines.
-            var g: u32 = if (pass == 0) 0 else def_start[k];
-            const stop: u32 = if (pass == 0) count else def_start[k + 1];
-            while (g < stop) : (g += 1) {
-                if (pass == 0 and !has(in, g)) {
-                    // Skip a zero word at once.
-                    if (in[g / 64] == 0) g |= 63;
-                    continue;
-                }
-                const v = @backingInt(globals[g]);
-                const start = if (pass == 0 or def_at[v] == none) block_start else writeAt(def_at[v]);
-                // A definition is written even where nothing reads it.
-                const end = if (has(live_end, g)) block_end else @max(last[g], start);
-                try segs.append(a, .{ .g = g, .start = start, .end = end });
+        // The globals live into the block, then those it defines, each by number.
+        for (in, 0..) |word, x| {
+            var bits = word;
+            while (bits != 0) : (bits &= bits - 1) {
+                const g: u32 = @intCast(x * 64 + @ctz(bits));
+                const end = if (has(live_end, g)) block_end else @max(last[g], block_start);
+                try segs.append(a, .{ .g = g, .start = block_start, .end = end });
                 last[g] = 0;
             }
+        }
+        for (def_start[k]..def_start[k + 1]) |gi| {
+            const g: u32 = @intCast(gi);
+            const v = @backingInt(globals[g]);
+            const start = if (def_at[v] == none) block_start else writeAt(def_at[v]);
+            // A definition is written even where nothing reads it.
+            const end = if (has(live_end, g)) block_end else @max(last[g], start);
+            try segs.append(a, .{ .g = g, .start = start, .end = end });
+            last[g] = 0;
         }
     }
     seg_start[n] = @intCast(segs.items.len);

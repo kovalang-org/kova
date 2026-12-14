@@ -632,9 +632,8 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
                 if (passesItself(p.homes, params, u.value, j)) continue;
                 if ((u.fixed != null and u.fixed != r) or regs[@backingInt(r)] != u.value) return error.WrongOperand;
             }
-            for (&regs, 0..) |*r, j| if (i.clobbers & (@as(Mask, 1) << @intCast(j)) != 0) {
-                r.* = null;
-            };
+            var clobbers = i.clobbers;
+            while (clobbers != 0) : (clobbers &= clobbers - 1) regs[@ctz(clobbers)] = null;
             // A call's later result lanes stay in their registers until each
             // is defined there: no edit may write one before.
             var part = at + 1;
@@ -1079,6 +1078,49 @@ test "full mode keeps a value read after calls in a loop in a preserved register
         bad.edits = edits;
         bad.uses = uses;
         try std.testing.expectError(error.WrongOperand, check(&m, bad));
+    }
+}
+
+test "the checker clears exactly the registers a clobber mask names, its highest bit included" {
+    for (test_envs) |env| {
+        // x = 7 in the highest register a call writes; call; ret x
+        const empty: G.Range = .{ .start = 0, .len = 0 };
+        const x: G.Value = @fromBackingInt(0);
+        const top: Reg = @fromBackingInt(@intCast(63 - @clz(env.call_clobbers)));
+        var insts = [_]M.Inst{
+            .{ .block = .entry, .op = .{ .imm = 7 }, .src = empty, .dst = .{ .value = x } },
+            .{ .block = .entry, .op = .{ .call = .{ .entry = @fromBackingInt(0) } }, .src = empty, .dst = null },
+            .{ .block = .entry, .op = .{ .ret = null }, .src = .{ .start = 0, .len = 1 }, .dst = null },
+        };
+        var operands = [_]M.Operand{.{ .value = x }};
+        var blocks = [_]?u32{0};
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const m: M.Func = .{
+            .env = env,
+            .a = arena.allocator(),
+            .blocks = &blocks,
+            .params = &.{empty},
+            .types = .empty,
+            .slots = &.{},
+            .insts = .fromOwnedSlice(&insts),
+            .operands = .fromOwnedSlice(&operands),
+        };
+        var points = [_]Point{
+            .{ .before = empty, .after = empty, .def = top },
+            .{ .before = empty, .after = empty, .def = null },
+            .{ .before = empty, .after = empty, .def = null },
+        };
+        const p: Plan = .{ .points = &points, .edits = &.{}, .uses = &.{top}, .slots = &.{}, .written = bit(top), .homes = &.{} };
+        // An empty mask, and one naming every other register, keep x.
+        try check(&m, p);
+        insts[1].clobbers = env.call_clobbers & ~bit(top);
+        try check(&m, p);
+        // The highest bit alone, or with the rest, clears it.
+        insts[1].clobbers = bit(top);
+        try std.testing.expectError(error.WrongOperand, check(&m, p));
+        insts[1].clobbers = env.call_clobbers;
+        try std.testing.expectError(error.WrongOperand, check(&m, p));
     }
 }
 
