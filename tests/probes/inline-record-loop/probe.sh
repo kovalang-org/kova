@@ -7,8 +7,12 @@ here=$(dirname "$(realpath "$0")")
 cd "$3"
 cp "$here/main.kova" app.kova
 "$kova" build --release --internal-symbols --out-dir=. app.kova
-[[ $(./app) == 22 ]]
+[[ $(./app) == 440 ]]
 objdump -d --no-show-raw-insn --disassemble=app::sum app > sum.asm
+if ! grep -Fq '<app::sum>:' sum.asm; then
+    echo 'sum: spliced into main; the probe needs it out of line' >&2
+    exit 1
+fi
 # The method is spliced and its first test reads the array item in place.
 # The present result can still need a wide copy after the test.
 if grep -Eq '[[:space:]]callq?[[:space:]].*<app::Row.shift>' sum.asm; then
