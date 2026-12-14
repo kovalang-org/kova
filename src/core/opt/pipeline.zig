@@ -29,6 +29,7 @@ pub const Config = struct {
     dev_operators: bool = false,
     simplify: Simplify.Parts = .{},
     select_reductions: bool = false,
+    select_branch_bools: bool = false,
     defer_copy: bool = false,
     argument_leaves: bool = false,
     /// Path leaves load only the lanes read below a moved copy.
@@ -52,7 +53,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"open-frame-leaves" = true, .@"known-joins" = true }, .select_reductions = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"open-frame-leaves" = true, .@"known-joins" = true, .@"branch-bools" = true }, .select_reductions = true, .select_branch_bools = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -61,6 +62,7 @@ pub const Config = struct {
         c.passes = .empty;
         c.dev_operators = false;
         c.select_reductions = false;
+        c.select_branch_bools = false;
         c.defer_copy = false;
         c.argument_leaves = false;
         c.lane_loads = false;
@@ -81,6 +83,9 @@ pub const Config = struct {
             } else if (std.mem.eql(u8, word, "select.reductions")) {
                 c.passes.insert(.select);
                 c.select_reductions = true;
+            } else if (std.mem.eql(u8, word, "select.branch-bools")) {
+                c.passes.insert(.select);
+                c.select_branch_bools = true;
             } else if (std.mem.eql(u8, word, "promote.argument-leaves")) {
                 c.passes.insert(.promote);
                 c.argument_leaves = true;
@@ -207,7 +212,7 @@ pub const Driver = struct {
                 .promote, .@"promote-after-inline" => try Promote.run(a, current, &index.?, &total.promote),
                 .specialise => if (interprocedural) try Specialise.run(a, &index.?, resolver, &total.spec) else unreachable,
                 .@"inline" => if (dev) try Inline.operators(a, g.a, &index.?, resolver, &total.graft) else if (interprocedural) try Inline.run(a, g.a, current, &index.?, resolver, d.config.recursive_large and snapshots, &total.graft) else unreachable,
-                .select => try Select.run(a, &index.?, d.config.select_reductions, &total.selects),
+                .select => try Select.run(a, &index.?, d.config.select_reductions, d.config.select_branch_bools, &total.selects),
                 .@"forward-snapshots" => if (interprocedural) try ForwardSnapshots.run(a, &index.?, resolver, &total.forwarded) else unreachable,
                 .@"path-leaves" => if (interprocedural) try SnapshotPaths.run(a, &index.?, resolver, d.config.lane_loads, &total.paths) else unreachable,
                 .@"place-record" => try PlaceRecord.run(a, &index.?, d.config.defer_copy, &total.placed),

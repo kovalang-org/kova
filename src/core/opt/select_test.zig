@@ -16,7 +16,7 @@ fn index(g: *const G.Graph) !Ix.Index {
 
 fn form(g: *const G.Graph, expected: u32) !?G.Graph {
     var count: u32 = 0;
-    const out = try Select.run(g.a, &(try index(g)), true, &count);
+    const out = try Select.run(g.a, &(try index(g)), true, true, &count);
     try std.testing.expectEqual(expected, count);
     if (out) |*formed| _ = try index(formed);
     return out;
@@ -48,6 +48,22 @@ test "scalar join: hoist both arms of a diamond, or one arm of a triangle" {
         try std.testing.expectEqual(cond, picked.op.select.cond);
         try std.testing.expectEqual(out.insts.items[0].result.?, picked.op.select.yes);
         try std.testing.expectEqual(if (triangle) y else out.insts.items[1].result.?, picked.op.select.no);
+    }
+}
+
+test "a short-circuit return keeps control flow but a comparator still selects" {
+    for ([_]bool{ true, false }) |short_circuit| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .bool_, G.word, G.word }, .result = .bool_ });
+        const yes = try g.block();
+        const no = try g.block();
+        g.end(.{ .branch = .{ .cond = cond, .yes = yes, .no = no } });
+        g.begin(yes);
+        g.end(.{ .ret = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ x, y } } }) });
+        g.begin(no);
+        g.end(.{ .ret = if (short_circuit) cond else try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ y, x } } }) });
+        _ = try form(&g, if (short_circuit) 0 else 1);
     }
 }
 

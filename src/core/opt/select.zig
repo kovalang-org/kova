@@ -47,7 +47,7 @@ fn matches(yes: Choice, no: Choice, br: @FieldType(G.Term, "branch")) bool {
 
 /// Work bottom-up so a converted inner diamond can be part of a small
 /// outer arm. Count its hoisted operations against the outer budget too.
-pub fn run(a: A, ix: *const Ix.Index, reductions: bool, selects: *u32) A.Error!?G.Graph {
+pub fn run(a: A, ix: *const Ix.Index, reductions: bool, branch_bools: bool, selects: *u32) A.Error!?G.Graph {
     const g = ix.g;
     var edits: []Edit = &.{};
     var it = std.mem.reverseIterator(ix.rpo);
@@ -74,6 +74,7 @@ pub fn run(a: A, ix: *const Ix.Index, reductions: bool, selects: *u32) A.Error!?
         const yes = arm(ix, edits, head, br.yes) orelse continue;
         const no = arm(ix, edits, head, br.no) orelse continue;
         if (!matches(yes, no, br) or masksPayload(ix, br, yes.ty)) continue;
+        if (branch_bools and yes.ty == .bool_ and keepBoolBranch(ix, br, yes.to)) continue;
         const cost = yes.cost + no.cost;
         try ensureEdits(a, g, &edits);
         edits[n(head)].action = .{ .choice = .{ .to = yes.to, .ty = yes.ty, .cost = cost + 1 } };
@@ -132,6 +133,23 @@ fn leaf(g: *const G.Graph, b: G.Block) ?Choice {
     const ty = g.ty(value);
     if (ty == .ptr) return null;
     return .{ .to = if (term == .jump) term.jump.to else null, .ty = ty, .cost = basic.count };
+}
+
+/// A branch-only join needs no materialized value. Also keep a short-circuit
+/// arm in a boolean helper: when the helper is inlined, its result can become
+/// a caller's branch condition. Two computed choices (as in a comparator)
+/// still form a select for a value or return.
+fn keepBoolBranch(ix: *const Ix.Index, br: @FieldType(G.Term, "branch"), join: ?G.Block) bool {
+    if (join) |to| {
+        const basic = ix.g.basic(to);
+        const term = basic.term.?;
+        if (basic.count == 0 and term == .branch and term.branch.cond == ix.g.param(to, 0)) return true;
+    }
+    for ([_]G.Block{ br.yes, br.no }) |arm_block| {
+        const v = armValue(ix.g.basic(arm_block).term.?) orelse continue;
+        if (v == br.cond or ix.constant(v) != null) return true;
+    }
+    return false;
 }
 
 /// Keep branches for an already-computed integer payload versus zero (the

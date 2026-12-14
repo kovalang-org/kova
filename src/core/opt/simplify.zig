@@ -39,6 +39,7 @@ pub const Parts = struct {
     bounds: bool = true,
     places: bool = true,
     thread: bool = true,
+    @"branch-bools": bool = false,
     @"known-joins": bool = false,
     forward: bool = true,
     join: bool = true,
@@ -128,6 +129,9 @@ const Simplify = struct {
     /// counts don't include its substituted uses.
     pinned: []bool,
     terms: []?G.Term,
+    // Original uses with terminator edits applied, built only for a potential
+    // short-circuit join. Instruction substitutions still pin representatives.
+    edge_uses: []u32 = &.{},
     /// Surviving checked operands, counted only for a proposed success edge.
     check_refs: []const u32 = &.{},
     /// Set only in bodies with a loop. One cached exactness verdict per guard.
@@ -253,7 +257,7 @@ const Simplify = struct {
     fn replace(s: *Simplify, i: usize, result: G.Value, with: G.Value) void {
         s.acts[i] = .{ .value = with };
         s.rep[n(result)] = with;
-        if (s.parts.@"known-joins") s.pinned[n(with)] = true;
+        if (s.parts.@"known-joins" or s.parts.@"branch-bools") s.pinned[n(with)] = true;
         s.edits += 1;
     }
 
@@ -1060,9 +1064,81 @@ const Simplify = struct {
             else => |term| term,
         };
         try s.resolveBlocked();
+        if (s.parts.@"branch-bools") try s.threadBoolBranches();
         for (s.ix.rpo) |b| {
             if (!sameTerm(s.g.basic(b).term.?, s.terms[n(b)].?)) s.edits += 1;
         }
+    }
+
+    /// Walk backwards so forwarding a bool through successive short-circuit
+    /// joins or an inlined return turns into a test at each original producer.
+    /// Only ordinary jumps bind arguments; their operands are already evaluated.
+    noinline fn threadBoolBranches(s: *Simplify) A.Error!void {
+        var blocks = std.mem.reverseIterator(s.ix.rpo);
+        const before = s.counts.threaded;
+        while (blocks.next()) |b| {
+            const term = s.terms[n(b)].?;
+            if (term != .jump or term.jump.args.len == 0) continue;
+            const edge = term.jump;
+            const join = s.branchJoin(edge.to, s.terms[n(edge.to)].?) orelse continue;
+            if (s.edge_uses.len == 0) try s.countEdgeUses();
+            if (!s.branchOnly(edge.to, join.k, s.edge_uses)) continue;
+            const arg = edge.args[join.k];
+            const next = if (s.edgeLiteral(b, arg)) |yes|
+                s.jumpFrom(b, if (yes) join.yes else join.no, &.{})
+            else
+                s.branchTo(b, arg, join.yes, join.no);
+            s.countTermUses(term, false);
+            s.countTermUses(next, true);
+            s.terms[n(b)] = next;
+            s.counts.threaded += 1;
+        }
+        if (s.counts.threaded == before) return;
+        // Only a test's own edge carries this condition fact. A
+        // forwarding block that has other work is not bypassed.
+        for (s.ix.rpo) |b| {
+            const term = s.terms[n(b)].?;
+            if (term != .branch) continue;
+            const br = term.branch;
+            const yes = s.sameBoolEdge(br.yes, br.cond, true);
+            const no = s.sameBoolEdge(br.no, br.cond, false);
+            if (yes == br.yes and no == br.no) continue;
+            const next = s.branchTo(b, br.cond, yes, no);
+            s.countTermUses(term, false);
+            s.countTermUses(next, true);
+            s.terms[n(b)] = next;
+        }
+    }
+
+    fn countTermUses(s: *const Simplify, term: G.Term, comptime add: bool) void {
+        switch (term) {
+            .branch => |br| bump(&s.edge_uses[n(br.cond)], add),
+            .jump => |edge| for (edge.args) |arg| bump(&s.edge_uses[n(arg)], add),
+            else => {},
+        }
+    }
+
+    fn bump(use: *u32, comptime add: bool) void {
+        if (add) use.* += 1 else use.* -= 1;
+    }
+
+    fn countEdgeUses(s: *Simplify) A.Error!void {
+        s.edge_uses = try s.a.dupe(u32, s.ix.uses);
+        for (s.ix.rpo) |b| {
+            const old = s.g.basic(b).term.?;
+            const next = s.terms[n(b)].?;
+            if (sameTerm(old, next)) continue;
+            s.countTermUses(old, false);
+            s.countTermUses(next, true);
+        }
+    }
+
+    fn sameBoolEdge(s: *const Simplify, to: G.Block, cond: G.Value, yes: bool) G.Block {
+        const basic = s.g.basic(to);
+        if (basic.count != 0 or basic.params.len != 0 or s.ix.header[n(to)]) return to;
+        const term = s.terms[n(to)].?;
+        if (term != .branch or s.value(term.branch.cond) != s.value(cond)) return to;
+        return if (yes) term.branch.yes else term.branch.no;
     }
 
     fn branchTo(s: *Simplify, b: G.Block, cond: G.Value, to_yes: G.Block, to_no: G.Block) G.Term {
@@ -1512,17 +1588,29 @@ const Simplify = struct {
 
     /// A block whose parameter `k` is only its own branch's condition: no
     /// instructions, not a loop header, every other parameter unused.
-    fn boolJoin(s: *const Simplify, j: G.Block) ?struct { k: usize, yes: G.Block, no: G.Block } {
+    const BoolJoin = struct { k: usize, yes: G.Block, no: G.Block };
+
+    fn boolJoin(s: *const Simplify, j: G.Block) ?BoolJoin {
+        const join = s.branchJoin(j, s.g.basic(j).term.?) orelse return null;
+        return if (s.branchOnly(j, join.k, s.ix.uses)) join else null;
+    }
+
+    fn branchJoin(s: *const Simplify, j: G.Block, term: G.Term) ?BoolJoin {
         const basic = s.g.basic(j);
         if (basic.count != 0 or basic.params.len == 0 or s.ix.header[n(j)]) return null;
-        const term = basic.term.?;
         if (term != .branch or term.branch.yes == term.branch.no) return null;
         const cond = n(term.branch.cond);
         if (cond < basic.params.start or cond >= basic.params.start + basic.params.len) return null;
-        for (basic.params.start..basic.params.start + basic.params.len) |p| {
-            if (s.ix.uses[p] != @intFromBool(p == cond)) return null;
-        }
         return .{ .k = cond - basic.params.start, .yes = term.branch.yes, .no = term.branch.no };
+    }
+
+    fn branchOnly(s: *const Simplify, j: G.Block, k: usize, uses: []const u32) bool {
+        const params = s.g.basic(j).params;
+        for (0..params.len) |i| {
+            const p = params.start + i;
+            if (s.pinned[p] or uses[p] != @intFromBool(i == k)) return false;
+        }
+        return true;
     }
 
     /// The jump that ends `b`, through `bool` joins its arguments decide
@@ -2010,6 +2098,45 @@ test "a branch's own condition on its edge threads the join" {
     for (out.blocks.items) |b| branches += @intFromBool(b.term.? == .branch);
     try testing.expectEqual(@as(usize, 2), branches);
     try testing.expectEqual(@as(usize, 4), out.blocks.items.len);
+}
+
+test "threading the last bool join frees earlier short-circuit joins" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    f.parts.@"branch-bools" = true;
+    var g = try f.graph(&.{ .bool_, .bool_, .bool_ }, G.word);
+    const a: G.Value = @fromBackingInt(0);
+    const b: G.Value = @fromBackingInt(1);
+    const c: G.Value = @fromBackingInt(2);
+    const more = try g.block();
+    const short = try g.block();
+    const both = try g.blockWith(&.{.bool_});
+    const right = try g.block();
+    const skip = try g.block();
+    const either = try g.blockWith(&.{.bool_});
+    const yes = try g.block();
+    const no = try g.block();
+    g.end(.{ .branch = .{ .cond = a, .yes = more, .no = short } });
+    g.begin(more);
+    try g.jumpWith(both, &.{b});
+    g.begin(short);
+    try g.jumpWith(both, &.{a});
+    g.begin(both);
+    const both_value = g.param(both, 0);
+    g.end(.{ .branch = .{ .cond = both_value, .yes = skip, .no = right } });
+    g.begin(skip);
+    try g.jumpWith(either, &.{both_value});
+    g.begin(right);
+    try g.jumpWith(either, &.{c});
+    g.begin(either);
+    g.end(.{ .branch = .{ .cond = g.param(either, 0), .yes = yes, .no = no } });
+    g.begin(yes);
+    g.end(.{ .ret = try word(&g, 1) });
+    g.begin(no);
+    g.end(.{ .ret = try word(&g, 0) });
+
+    const out = (try f.simplified(&g)).?;
+    for (out.blocks.items) |block| try testing.expectEqual(0, block.params.len);
 }
 
 test "never threads into a loop header" {
