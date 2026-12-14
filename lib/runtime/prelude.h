@@ -21,13 +21,22 @@
 #endif
 #include "os/sys.h"
 #include "os/posix/diagnostic.h"
+// The byte search's intrinsics headers declare heap functions too.
+#if defined(__x86_64__)
+#include "arch/x86_64/find_byte.h"
+#elif defined(__aarch64__)
+#include "arch/arm64/find_byte.h"
+#else
+#error "the runtime has no arch/ files for this processor"
+#endif
 // The heap of the runtime's own blocks, where it isn't the C library's. Under a sanitizer the
 // runtime's blocks are the C library's, which the sanitizer replaces: AddressSanitizer sees
 // Kova's heap blocks only there, and ThreadSanitizer the heap's synchronization.
-#if defined(__APPLE__)
-#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
-#include "os/darwin/heap.h"
+#if defined(KOVA_LINK_PRIVATE_HEAP) || (defined(__APPLE__) && !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer))
+#if defined(__linux__)
+#include "os/linux/heap.h"
 #endif
+#include "os/posix/heap.h"
 #endif
 // `object.c`'s heaps, which take the C heap's names once the system's headers have declared
 // them, before any runtime file allocates.
@@ -41,13 +50,6 @@
 #elif defined(__APPLE__)
 #include "os/darwin/sys.h"
 #include "os/darwin/io_backend.h"
-#endif
-#if defined(__x86_64__)
-#include "arch/x86_64/find_byte.h"
-#elif defined(__aarch64__)
-#include "arch/arm64/find_byte.h"
-#else
-#error "the runtime has no arch/ files for this processor"
 #endif
 #include "core/find.h"
 #if defined(__x86_64__)

@@ -67,6 +67,7 @@ const NativeCc = union(enum) {
         objects: Bundled,
         fragments: usize,
         library_roots: []const []const u8 = &.{},
+        library_private_heap: bool = false,
     },
 };
 
@@ -226,6 +227,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         var roots: std.ArrayList([]const u8) = .empty;
         try native_cc.appendExportRoots(a, &roots, prepared, &ns, true, false);
         built.built.library_roots = roots.items;
+        built.built.library_private_heap = shipped_gnu;
         return built;
     }
     var link: std.ArrayList([]const u8) = .fromOwnedSlice(try c_build.link(a));

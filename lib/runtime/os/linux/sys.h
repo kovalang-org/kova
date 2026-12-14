@@ -84,7 +84,11 @@ KOVA_SYS inline size_t kova_sys_affinity_count(pid_t tid) {
 }
 
 KOVA_SYS size_t kova_sys_usable_size(void *p) {
+#ifdef KOVA_SYS_OWN_HEAP
+    return kova__mi_usable_size(p);
+#else
     return malloc_usable_size(p);
+#endif
 }
 
 KOVA_SYS void kova_sys_drop_pages(void *p, size_t n) {

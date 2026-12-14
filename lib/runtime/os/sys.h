@@ -96,7 +96,7 @@ KOVA_SYS void kova_sys_thread_name(const char *name);
 // `KOVA_SYS_ALT_STACK`: the bytes of that stack, room for a fault handler's frames (64 KiB on
 // Linux; 128 KiB, its `SIGSTKSZ`, on macOS).
 // The bytes the runtime's heap gave for the block at `p`, at least those asked for: the static
-// bundle's heap, whose `malloc` replaces the C library's, or macOS's own (`os/darwin/heap.h`).
+// bundle's heap, whose `malloc` replaces the C library's, or the private heap (`os/posix/heap.h`).
 KOVA_SYS size_t kova_sys_usable_size(void *p);
 // Gives the pages of `[p, p + n)`, both on a page, back to the system, out of the resident set
 // at once: their contents are dead, and the next touch finds zeroes. Linux: `MADV_DONTNEED`,

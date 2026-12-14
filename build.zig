@@ -675,12 +675,15 @@ fn linuxBundles(b: *std.Build, bundles: *std.Build.Step) void {
 }
 
 /// The runtime a system link for the host's Linux takes in `mode`, on `backend`, for `variant`
-/// (`precompiled.gnu`): the TU the shared runtime is, position-independent and hidden, as a
-/// relocatable object the link takes whole, as it took the one the host's C compiler compiled
-/// per build; a library's frames are never traced, in development too.
+/// (`precompiled.gnu`): one relocatable object with the runtime and its private heap.
+/// The checking heap keeps its original backing; a library's frames are never traced.
 fn gnuRuntime(b: *std.Build, target: std.Build.ResolvedTarget, mode: @import("src/precompiled.zig").Runtime, backend: @import("src/precompiled.zig").IoBackend, variant: @import("src/precompiled.zig").Variant) !*std.Build.Step.Compile {
     const m = supportModule(b, target);
     try addRuntimeC(b, m, mode, mode == .dev and variant != .library, .checkout(b, "runtime"), backend, false);
+    if (variant != .checked_heap) {
+        m.addCMacro("KOVA_LINK_PRIVATE_HEAP", "1");
+        addPrivateHeap(b, m);
+    }
     switch (variant) {
         .program => {},
         .checked_heap => m.addCMacro("KOVA_LINK_CHECKED_HEAP", "1"),
@@ -838,7 +841,7 @@ fn stdArchive(b: *std.Build, target: std.Build.ResolvedTarget, groups: []const S
 ///   beside x86-64's (`buildStaticRuntime`);
 /// - for `aarch64-macos` (`macosTarget`), the thread backend's runtimes, dev and
 ///   release, each as an archive and a dynamic library, with the bundled heap of its own
-///   (`addDarwinHeap`), and `std`'s C as one archive and a dynamic library per module. Each
+///   (`addPrivateHeap`), and `std`'s C as one archive and a dynamic library per module. Each
 ///   exports `kova_` names alone, by visibility at compile time.
 fn crossSupport(b: *std.Build, modules: []const []const u8) !void {
     const precompiled = @import("src/precompiled.zig");
@@ -877,14 +880,14 @@ fn crossSupport(b: *std.Build, modules: []const []const u8) !void {
 }
 
 /// The thread backend's runtime in `mode` for macOS, with the bundled heap of its own
-/// (`addDarwinHeap`): a program's; with the checking heap over it on from its first
+/// (`addPrivateHeap`): a program's; with the checking heap over it on from its first
 /// allocation (`KOVA_LINK_CHECKED_HEAP`); or a C library's, with no start-up and no traced
 /// frames (`KOVA_LIBRARY`); each as Linux's system link takes it (`gnuRuntime`).
 fn darwinRuntime(b: *std.Build, mode: @import("src/precompiled.zig").Runtime, linkage: std.builtin.LinkMode, variant: @import("src/precompiled.zig").Variant) !*std.Build.Step.Compile {
     const m = supportModule(b, macosTarget(b));
     // A library's frames are never traced, in development too, as on Linux (`gnuRuntime`).
     try addRuntimeC(b, m, mode, mode == .dev and variant != .library, .macos(b, "runtime"), .threads, false);
-    addDarwinHeap(b, m);
+    addPrivateHeap(b, m);
     switch (variant) {
         .program => {},
         .checked_heap => m.addCMacro("KOVA_LINK_CHECKED_HEAP", "1"),
@@ -932,19 +935,31 @@ fn darwinArchives(b: *std.Build, groups: []const StdSupportSources, on_mac: bool
     install.dependOn(&b.addInstallBinFile(stdArchive(b, macosTarget(b), groups, .macos(b, "std")).getEmittedBin(), precompiled.darwin.std_c).step);
 }
 
-/// The runtime's own heap on macOS (`lib/runtime/os/darwin/heap.h`): the patched mimalloc
-/// (vendor/mimalloc/README.kova.md), overriding nothing (`libSystem`'s `malloc` stays the
-/// process's), compiled hidden with each name it defines renamed into `kova__*`
-/// (`kova_names.h`, from `tools/heap_names.py`), so the runtime defines `kova_` names alone.
-fn addDarwinHeap(b: *std.Build, m: *std.Build.Module) void {
+/// The runtime's own heap (`lib/runtime/os/posix/heap.h`): mimalloc compiled hidden, with
+/// `kova_names.h` renaming its symbols into `kova__*`. It does not override the C allocator.
+fn addPrivateHeap(b: *std.Build, m: *std.Build.Module) void {
     const root = b.path("vendor/mimalloc");
+    const target = m.resolved_target.?.result;
+    // Use dynamic TLS descriptors in ELF so a library can be loaded after startup without
+    // paying for __tls_get_addr on each allocation. arm64 uses descriptors by default.
+    const platform: []const []const u8 = switch (target.os.tag) {
+        .macos => &.{"-Werror=unguarded-availability"},
+        .linux => if (target.cpu.arch == .x86_64)
+            &.{ "-DMI_KOVA_LOCAL_THP=1", "-mtls-dialect=gnu2" }
+        else
+            &.{"-DMI_KOVA_LOCAL_THP=1"},
+        else => unreachable,
+    };
     m.addIncludePath(root.path(b, "include"));
     m.addCSourceFile(.{
         .file = root.path(b, "src/static.c"),
-        .flags = b.allocator.dupe([]const u8, &.{
-            "-include",                     b.root.joinString(b.allocator, "vendor/mimalloc/kova_names.h") catch @panic("OOM"), "-O2",                     "-fvisibility=hidden",            "-ffunction-sections", "-fdata-sections", "-DNDEBUG",
-            "-Wno-builtin-macro-redefined", "-D__DATE__=\"Jan  1 1970\"",                                                       "-D__TIME__=\"00:00:00\"", "-Werror=unguarded-availability",
-        }) catch @panic("OOM"),
+        .flags = std.mem.concat(b.allocator, []const u8, &.{ &.{
+            "-include",                   b.root.joinString(b.allocator, "vendor/mimalloc/kova_names.h") catch @panic("OOM"),
+            "-O2",                        "-fvisibility=hidden",
+            "-ffunction-sections",        "-fdata-sections",
+            "-DNDEBUG",                   "-Wno-builtin-macro-redefined",
+            "-D__DATE__=\"Jan  1 1970\"", "-D__TIME__=\"00:00:00\"",
+        }, platform }) catch @panic("OOM"),
     });
 }
 

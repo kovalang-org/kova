@@ -1,5 +1,5 @@
-// Resizing a large block of the bundled heap (written static executables, and the macOS
-// runtime's own heap, `os/darwin/heap.h`: mimalloc) without holding two copies of it.
+// Resizing a large mimalloc block (the static bundle or the runtime's private heap,
+// `os/posix/heap.h`) without holding two copies of it.
 // mimalloc's realloc moves a block it can't keep in place by allocating the new one, copying
 // the whole old one and only then freeing it: for that moment
 // both are resident, and the freed one stays resident until the heap purges it. glibc moves a

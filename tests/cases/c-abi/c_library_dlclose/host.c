@@ -1,7 +1,6 @@
-// Loads the shared library beside this program, calls it from several threads, unloads it while
-// those threads still live, and loads it again: no call leaves anything of the library's behind,
-// a thread's end runs none of its code, and a descriptor or an allocation left over would show
-// (the latter in LeakSanitizer's report at exit). The `.a` on the link line goes unused.
+// Opens the shared library beside this program, calls it from several threads, closes the
+// handle before those threads end, and opens it again. A descriptor left open, or an
+// allocation LeakSanitizer sees at exit, fails the test. The `.a` on the link line goes unused.
 #include <assert.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -11,6 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef EXPECT_RESIDENT
+#include <sys/prctl.h>
+#endif
 
 #ifdef __APPLE__
 #define SHARED "libunload.dylib"
@@ -26,7 +28,7 @@ static uint32_t (*tasks)(uint32_t);
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static unsigned called;
-static bool unloaded;
+static bool handle_closed;
 
 static void calls(void) {
     uint64_t sum = 0;
@@ -35,13 +37,13 @@ static void calls(void) {
     assert(tasks(1) == 6);
 }
 
-// Calls the library, then lives on until it is unloaded, so its end comes after.
+// Calls the library, then waits for the host to close its handle before exiting.
 static void *worker(void *arg) {
     calls();
     pthread_mutex_lock(&lock);
     called++;
     pthread_cond_broadcast(&changed);
-    while (!unloaded) pthread_cond_wait(&changed, &lock);
+    while (!handle_closed) pthread_cond_wait(&changed, &lock);
     pthread_mutex_unlock(&lock);
     return arg;
 }
@@ -62,7 +64,7 @@ static void round_trip(const char *path) {
     tasks = (uint32_t (*)(uint32_t))dlsym(lib, "unload_tasks");
     assert(add != NULL && tasks != NULL);
     called = 0;
-    unloaded = false;
+    handle_closed = false;
     pthread_t workers[WORKERS];
     for (unsigned i = 0; i < WORKERS; i++) assert(pthread_create(&workers[i], NULL, worker, NULL) == 0);
     calls();
@@ -71,12 +73,17 @@ static void round_trip(const char *path) {
     pthread_mutex_unlock(&lock);
     assert(dlclose(lib) == 0);
 #ifndef __APPLE__
-    // Unloaded, so the threads' ends below run without it. macOS never unloads a library that
-    // has thread-local variables, as this one has.
-    assert(dlopen(path, RTLD_NOW | RTLD_NOLOAD) == NULL);
+    void *resident = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+#ifdef EXPECT_RESIDENT
+    // The private heap's pthread destructor must remain callable after dlclose.
+    assert(resident != NULL);
+    assert(dlclose(resident) == 0);
+#else
+    assert(resident == NULL);
+#endif
 #endif
     pthread_mutex_lock(&lock);
-    unloaded = true;
+    handle_closed = true;
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&lock);
     for (unsigned i = 0; i < WORKERS; i++) assert(pthread_join(workers[i], NULL) == 0);
@@ -92,10 +99,17 @@ int main(int argc, char **argv) {
     memcpy(path, argv[0], dir);
     memcpy(path + dir, SHARED, sizeof SHARED);
     const int fd = free_fd();
+#ifdef EXPECT_RESIDENT
+    // MIMALLOC_ALLOW_THP=0 must not change the C host's policy.
+    const int thp = prctl(PR_GET_THP_DISABLE, 0L, 0L, 0L, 0L);
+#endif
     round_trip(path);
-    puts("unloaded after calls from 5 threads, which ended after it");
+#ifdef EXPECT_RESIDENT
+    if (thp >= 0) assert(prctl(PR_GET_THP_DISABLE, 0L, 0L, 0L, 0L) == thp);
+#endif
+    puts("closed the handle before the worker threads ended");
     round_trip(path);
-    puts("loaded again, called and unloaded again");
+    puts("reopened, called and closed again");
     assert(free_fd() == fd);
     puts("no descriptor left open");
     return 0;

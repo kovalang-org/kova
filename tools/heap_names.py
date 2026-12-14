@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""Write the macOS runtime heap's names header, `vendor/mimalloc/kova_names.h`; `--check` only compares.
+"""Write the private heap's names header, `vendor/mimalloc/kova_names.h`; `--check` only compares.
 
-On macOS the runtime links the bundled mimalloc as a heap of its own, beside `libSystem`'s `malloc`
-(`lib/runtime/os/darwin/heap.h`). Compiled hidden, its names are still global inside a static link,
-so a program's own C that links a mimalloc of its own would clash with them or, worse, bind to them.
-The header renames every name mimalloc's amalgamation (`src/static.c`) defines, global or weak, into
-`kova__*` (`mi_malloc` is `kova__mi_malloc`), so a runtime archive or library defines `kova_` names
-alone; `build.zig` compiles the heap for macOS with it first, and the runtime calls the renamed
-names. The names are those the pinned `zig cc` defines compiling it for arm64 macOS, read from the
-Mach-O object's symbol table. Run it after changing `vendor/mimalloc`; `test.py fast` runs `--check`.
+Hidden names are still global inside a static link, where a program's own mimalloc could clash
+with them. Rename every global or weak definition from the Linux and macOS heap objects into
+`kova__*` (`mi_malloc` is `kova__mi_malloc`). `build.zig` includes the header when compiling the
+private heap beside the C allocator. Run this after changing `vendor/mimalloc`.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import shutil
@@ -19,16 +16,19 @@ import subprocess
 import sys
 import tempfile
 
+from std_c_names import defined_globals as elf_globals
+
 ROOT = Path(__file__).resolve().parents[1]
 HEAP = ROOT / 'vendor/mimalloc'
 HEADER = HEAP / 'kova_names.h'
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
-READS = r'(?:vendor/mimalloc/|src/target\.zig$)'
+READS = r'(?:vendor/mimalloc/|src/target\.zig$|tools/std_c_names\.py$)'
 # The runtime's target: the oldest macOS Kova supports, as `src/target.zig` names it.
-TARGET = 'aarch64-macos.' + re.search(r'^pub const macos_min = "(.+)";$', (ROOT / 'src/target.zig').read_text(), re.M)[1]
+MACOS = 'aarch64-macos.' + re.search(r'^pub const macos_min = "(.+)";$', (ROOT / 'src/target.zig').read_text(), re.M)[1]
+TARGETS = (MACOS, 'x86_64-linux-gnu.2.34', 'aarch64-linux-gnu.2.34')
 
 
-def defined_globals(obj: bytes):
+def macho_globals(obj: bytes):
     """The names a 64-bit little-endian Mach-O relocatable defines, global, weak or private extern."""
     magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IiiIIIII', obj, 0)
     if magic != 0xfeedfacf:
@@ -48,20 +48,25 @@ def defined_globals(obj: bytes):
     return names
 
 
+def compile_names(zig, target, tmp):
+    out = Path(tmp) / f'{target}.o'
+    argv = [zig, 'cc', '-target', target, '-c', '-O2', '-w', '-fPIC', '-fvisibility=hidden', '-DNDEBUG',
+            f'-I{HEAP / "include"}', '-o', str(out), str(HEAP / 'src/static.c')]
+    r = subprocess.run(argv, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f'heap_names: `{" ".join(argv)}` failed\n{r.stderr}')
+    return (macho_globals if target == MACOS else elf_globals)(out.read_bytes())
+
+
 def header():
     zig = shutil.which('zig') or sys.exit('heap_names: needs `zig` on the PATH')
-    with tempfile.TemporaryDirectory(prefix='heap-names-') as tmp:
-        out = Path(tmp) / 'heap.o'
-        argv = [zig, 'cc', '-target', TARGET, '-c', '-O2', '-w', '-fvisibility=hidden', '-DNDEBUG',
-                f'-I{HEAP / "include"}', '-o', str(out), str(HEAP / 'src/static.c')]
-        r = subprocess.run(argv, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.exit(f'heap_names: `{" ".join(argv)}` failed\n{r.stderr}')
-        names = sorted(n for n in defined_globals(out.read_bytes()) if not n.startswith('kova_'))
+    with tempfile.TemporaryDirectory(prefix='heap-names-') as tmp, ThreadPoolExecutor() as pool:
+        found = set().union(*pool.map(lambda target: compile_names(zig, target, tmp), TARGETS))
+    names = sorted(n for n in found if not n.startswith('kova_'))
     lines = [
         '// Generated from mimalloc\'s sources by tools/heap_names.py: do not edit.',
         '// Each name they define is renamed into `kova__*`, so a program\'s own C or a library may',
-        '// define it too. The macOS runtime compiles its heap with this header first.',
+        '// define it too. The runtime compiles its private heap with this header first.',
         *(f'#define {n} kova__{n}' for n in names),
     ]
     return '\n'.join(lines) + '\n'

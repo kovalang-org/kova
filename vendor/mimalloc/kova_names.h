@@ -1,6 +1,6 @@
 // Generated from mimalloc's sources by tools/heap_names.py: do not edit.
 // Each name they define is renamed into `kova__*`, so a program's own C or a library may
-// define it too. The macOS runtime compiles its heap with this header first.
+// define it too. The runtime compiles its private heap with this header first.
 #define _ZSt15get_new_handlerv kova___ZSt15get_new_handlerv
 #define _mi_abandoned_collect kova___mi_abandoned_collect
 #define _mi_abandoned_reclaim_all kova___mi_abandoned_reclaim_all

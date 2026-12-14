@@ -44,7 +44,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'lib/runtime'
-# macOS's runtime heap (`lib/runtime/os/darwin/heap.h`): the bundled mimalloc, its names renamed.
+# macOS uses the private runtime heap (`lib/runtime/os/posix/heap.h`): mimalloc under renamed symbols.
 HEAP = ROOT / 'vendor/mimalloc'
 SUITE = RUNTIME / 'os/conformance_test.c'
 STRESS = RUNTIME / 'os/stress_test.c'

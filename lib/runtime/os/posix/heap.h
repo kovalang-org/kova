@@ -1,19 +1,14 @@
-// macOS's heap for the runtime's own blocks: the bundled mimalloc, linked into the runtime under
-// names of its own (`kova__mi_*`), hidden. `libSystem`'s `malloc` stays the process's: the C library,
-// the program's C and every other library keep it, and nothing is interposed. Only the runtime's
-// calls, which `object.c` makes through the C heap's names, reach mimalloc, so a block the C
-// library allocates is never the runtime's to free, nor the other way round
-// (`KOVA_SYS_OWN_HEAP`). Why: Kova allocates small blocks at a rate C code rarely does; on an
-// M4 Pro the scoreboard's `trees` spent over half its time in `libSystem`'s allocator, and with
-// mimalloc it takes 44% less CPU.
-#ifndef KOVA_DARWIN_HEAP_H
-#define KOVA_DARWIN_HEAP_H
+// The runtime's own blocks use bundled mimalloc under hidden `kova__mi_*` names.
+// C keeps the process's allocator. Each side frees only what it allocated.
+#ifndef KOVA_POSIX_HEAP_H
+#define KOVA_POSIX_HEAP_H
 
 #include <dirent.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 void *kova__mi_malloc(size_t n);
 void *kova__mi_calloc(size_t n, size_t size);
@@ -32,6 +27,7 @@ size_t kova__mi_usable_size(const void *p);
 // here would give to mimalloc: a use doesn't compile. `realpath` with no buffer is one too; the
 // checking heap's wrapper takes the path through a buffer (`checked_heap.h`), and `getcwd` is
 // called with a buffer alone. Their headers come first, so the declarations there aren't uses.
-#pragma GCC poison strdup strndup getline getdelim asprintf vasprintf scandir open_memstream tempnam
+#pragma GCC poison strdup strndup wcsdup getline getdelim asprintf vasprintf scandir open_memstream tempnam
+#pragma GCC poison aligned_alloc reallocarray valloc
 
 #endif

@@ -171,7 +171,8 @@ pub const Variant = enum {
 /// `kova-runtime/<arch>-linux-gnu/`, built by Zig for the oldest glibc the hosted shared
 /// objects support, position-independent, so the host's C compiler compiles no runtime: each
 /// mode, I/O backend and `Variant` (a library's on threads alone), the `kova` architecture's
-/// alone, as another Linux takes the bundle's musl.
+/// alone, as another Linux takes the bundle's musl. The program and library objects
+/// include the private heap; the checking-heap objects keep the C allocator.
 pub const gnu = struct {
     /// `kova-runtime/x86_64-linux-gnu/kova-runtime-dev.o`, with the checking heap
     /// `kova-runtime-dev-checked.o`, for a library `kova-runtime-dev-threads-library.o`.

@@ -79,6 +79,9 @@ pub fn buildLibrary(arena: Allocator, io: Io, env: *std.process.Environ.Map, out
         // unasked and LLVM's lld doesn't.
         try link.appendSlice(arena, &.{ "-shared", "-pthread", "-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc" });
         try link.appendSlice(arena, native_cc.immutable_data_link_flags);
+        // Deleting mimalloc's pthread key at unload cannot wait for a host thread already
+        // running its destructor. Keep the code mapped so thread exit can finish safely.
+        if (built.library_private_heap) try link.append(arena, "-Wl,-z,nodelete");
         // Clang leaves the sanitizer runtime to the host executable.
         if (sanitize == .none) try link.append(arena, "-Wl,-z,defs");
         try link.appendSlice(arena, sanitize.flags());
