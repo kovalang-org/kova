@@ -16,14 +16,14 @@ const G = @import("../graph.zig");
 const Ix = @import("../index.zig");
 const Rebuild = @import("rebuild.zig");
 const V = @import("../values.zig");
-const ForwardSnapshots = @import("forward_snapshots.zig");
+const CallAccess = @import("access.zig");
 const A = std.mem.Allocator;
 const none = Ix.unset;
 
 pub const Counts = struct { copies: u32 = 0, moved: u32 = 0, lanes: u32 = 0 };
 
 pub fn run(a: A, ix: *Ix.Index, resolver: anytype, lane_loads: bool, counts: *Counts) !?G.Graph {
-    const private = try ForwardSnapshots.privateSlots(a, ix, resolver);
+    const private = try CallAccess.privateSlots(a, ix, resolver);
     const s = try Paths.plan(a, ix, private, resolver, lane_loads);
     if (s.edits == 0) return null;
     counts.copies += s.edits;
@@ -299,8 +299,8 @@ const Paths = struct {
         };
         if (s.apart(source, s.ix.slot_root[n(dest)])) return false;
         if (!s.result) return true;
-        const to = ForwardSnapshots.addressRoot(s.ix, dest) orelse return true;
-        const from = ForwardSnapshots.addressRoot(s.ix, source) orelse return true;
+        const to = CallAccess.addressRoot(s.ix, dest) orelse return true;
+        const from = CallAccess.addressRoot(s.ix, source) orelse return true;
         return n(to) != 0 or n(from) == 0;
     }
 

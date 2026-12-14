@@ -2994,7 +2994,7 @@ const Translate = struct {
         // A release record writes each byte only once. A sum still clears
         // the shared arm storage; its inactive bytes have no member to write.
         const bytes = layout.bytes();
-        const split = early != null or (t.p.release and t.p.optimise.passes.contains(.@"place-record") and t.g.sanitize == .none and arm == null and F.layout(types, fact.type) == .object);
+        const split = early != null or (t.p.release and t.p.optimise.passes.contains(.memory) and t.g.sanitize == .none and arm == null and F.layout(types, fact.type) == .object);
         // A copy view's members are views: each is written as one, as a
         // copy of the whole view would write it.
         const view_members = split and F.layout(types, fact.type) == .copy_view;
@@ -3051,14 +3051,14 @@ const Translate = struct {
         return if (result == .address) .{ .backing = home.address } else .{ .object = home };
     }
 
-    /// The arm a record literal is built in. One that `place-record` places
-    /// at its copy, whose zero fields it writes together, is left to it
-    /// where the arm is a record's own home.
+    /// The arm a record literal is built in. One the memory pass builds at
+    /// its copy, whose zero fields it writes together, is left to it where
+    /// the arm is a record's own home.
     fn literalHome(t: *const Translate, ty: F.ValueTypeId, output: ?*const ExprOutput) ?G.Value {
         const home = ExprOutput.armHome(output) orelse return null;
         const types = t.p.module.typeDecls();
-        if (output.?.arm.type != null and t.p.optimise.passes.contains(.@"place-record") and
-            V.layout(types, ty).?.bytes().size <= @import("opt/place_record.zig").max_bytes) return null;
+        if (output.?.arm.type != null and t.p.optimise.passes.contains(.memory) and
+            V.layout(types, ty).?.bytes().size <= @import("opt/memory.zig").max_zeros) return null;
         return if (F.layout(types, ty) == .object or t.recordHome(ty)) home else null;
     }
 
@@ -3343,8 +3343,10 @@ const Translate = struct {
                 const addr = try t.checkedItem(V.address(object), object.type, index, xidx.at.loc);
                 t.located[@backingInt(id)] = addr;
                 const run = D.layout(t.p.module.typeDecls(), object.type) orelse @panic("internal compiler error: core item has no run layout");
-                // With path leaves a checked item read is a whole snapshot too.
-                const item = if (t.p.optimise.passes.contains(.@"path-leaves")) &V.readBinding else &V.readStored;
+                // A checked item read is a whole snapshot too, whose copy the
+                // memory pass or path leaves forward or move to the paths that
+                // read it.
+                const item = if (t.p.optimise.passes.contains(.@"path-leaves") or t.p.optimise.passes.contains(.memory)) &V.readBinding else &V.readStored;
                 break :blk (try item(&t.g, t.p.module.typeDecls(), fact, run.item, addr)).repr;
             },
             .c_zero => blk: {

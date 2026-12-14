@@ -10,7 +10,7 @@ cp "$here/main.kova" app.kova
 [[ $(./app) == '9 99 999 27' ]]
 
 # Use demand order through specialise, without inlining the tested call.
-KOVA_INTERNAL_OPT=simplify,promote,specialise,forward-snapshots \
+KOVA_INTERNAL_OPT=simplify,promote,specialise,memory \
     "$kova" build --out-dir=. --release --internal-symbols app.kova
 [[ $(./app) == '9 99 999 27' ]]
 objdump -d --no-show-raw-insn --disassemble=app::private app > private.asm

@@ -668,41 +668,44 @@ fn packTestGraph(g: *const G.Graph, offsets: []u64) !void {
     }
 }
 
-test "placing a record removes the private home and keeps other extents" {
+test "building a record at its copy removes the private home and keeps other extents" {
     const Ix = @import("index.zig");
     const V = @import("values.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var g = try G.Graph.init(a, .{ .params = &.{}, .result = null });
+    var g = try G.Graph.init(a, .{ .params = &.{}, .result = G.word });
     const bytes = 72;
     const temporary = try g.emit(.ptr, .{ .slot_addr = try g.slot(bytes, 8) });
     g.bounding = true;
     const dest_slot = try g.slot(bytes, 8);
     const dest = try g.emit(.ptr, .{ .slot_addr = dest_slot });
+    // What the destination holds is seen outside the body.
+    g.slots.items[@backingInt(dest_slot)].exposed = true;
     const peer_slot = try g.slot(bytes, 8);
     const peer = try g.emit(.ptr, .{ .slot_addr = peer_slot });
     g.bounding = false;
     const word = try g.emit(G.word, .{ .iconst = 42 });
-    for ([_]G.Value{ temporary, peer }) |record| {
-        for (0..bytes / 8) |i| {
+    // The second home's last word is unknown: it is read outside its copy
+    // and keeps its extent.
+    for ([_]G.Value{ temporary, peer }, [_]usize{ bytes / 8, bytes / 8 - 1 }) |record, words| {
+        for (0..words) |i| {
             const field = if (i == 0) record else try V.itemAddress(&g, record, i * 8);
             try g.effect(.{ .store = .{ .pointer = field, .value = word } });
         }
     }
     try V.copyBytes(&g, dest, temporary, .{ .size = bytes, .alignment = 8 });
-    // The second home has a read outside its copy and keeps its extent.
-    try V.write(&g, dest, try V.read(&g, G.word, peer));
+    const last = try V.read(&g, G.word, try V.itemAddress(&g, peer, bytes - 8));
     try V.copyBytes(&g, dest, peer, .{ .size = bytes, .alignment = 8 });
     try g.effect(.{ .lifetime = .{ .slot = peer_slot, .live = false } });
     try g.effect(.{ .lifetime = .{ .slot = dest_slot, .live = false } });
-    g.end(.{ .ret = null });
+    g.end(.{ .ret = last });
 
     var fault: Ix.Fault = .{};
     var ix = try Ix.build(a, &g, &fault);
-    var placed: u32 = 0;
-    const output = (try @import("opt/place_record.zig").run(a, &ix, true, &placed)).?;
-    try std.testing.expectEqual(1, placed);
+    var counts: @import("opt/memory.zig").Counts = .{};
+    const output = (try @import("opt/memory.zig").run(a, &ix, {}, false, &counts)).?;
+    try std.testing.expectEqual(1, counts.built);
     try std.testing.expectEqual(2, output.slots.items.len);
     try @import("verify.zig").body(&output, &.{}, &.{}, 0, 0, 0);
     var offsets: [2]u64 = undefined;

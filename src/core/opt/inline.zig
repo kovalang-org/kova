@@ -138,7 +138,8 @@ fn observesPriorSite(op: G.Op) bool {
 
 /// With `rules.recursive`, a body that calls itself directly also splices a large
 /// callee at a call that passes a snapshot's address: its recursion is its
-/// hot loop, and path leaves can then read the lanes the callee reads.
+/// hot loop, and the memory pass can then read the lanes the callee reads
+/// from the snapshot's source.
 /// Placement rules a release build can turn off (`inline.recursive`,
 /// `inline.called-once`).
 pub const Rules = struct { recursive: bool = false, once: bool = false };

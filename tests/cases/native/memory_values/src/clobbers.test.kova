@@ -1,0 +1,191 @@
+// Copies and partial writes over records, against what changes them: a
+// write to the source in a loop, on one side of a branch, the destination
+// being the source, narrower writes over a whole value, and calls.
+import std::testing
+
+struct Big {
+    tag: u8,
+    a: u64,
+    b: u32,
+    c: u16,
+    d: u64,
+    e: u8,
+    f: u64,
+    g: u64,
+    h: u64,
+}
+
+fn big(k: u64) Big {
+    return Big{
+        tag: u8(k % 7),
+        a: k,
+        b: u32(k % 1000),
+        c: u16(k % 300),
+        d: k * 3,
+        e: u8(k % 200),
+        f: k + 1,
+        g: k + 2,
+        h: k + 3,
+    }
+}
+
+fn (x: Big).sum() u64 {
+    return (
+        u64(x.tag)
+        + x.a
+        + u64(x.b) * 3
+        + u64(x.c) * 5
+        + x.d * 7
+        + u64(x.e) * 11
+        + x.f * 13
+        + x.g * 17
+        + x.h * 19
+    )
+}
+
+fn (x: Big).swapped() Big {
+    return Big{ tag: x.e, a: x.h, b: x.b + 1, c: x.c, d: x.a, e: x.tag, f: x.g, g: x.f, h: x.d }
+}
+
+fn (x: Big).shifted(by: u64) Big {
+    var out: Big = x
+    out.a = x.d + by
+    out.d = x.a + by
+    out.tag = x.e
+    return out
+}
+
+// Copy before a loop, source changed inside after a read; destination read in a later trip.
+fn loop_carried(xs: mut List<Big>, n: u64) u64 {
+    var total: u64 = 0
+    let first: Big = xs[0]
+    var i: u64 = 0
+    for i < n {
+        total += first.a + first.h
+        xs[0].a = xs[0].a + 10
+        xs[0].h = i
+        total += xs[0].a
+        i += 1
+    }
+    return total + first.a
+}
+
+// A copy kept on one branch, its source changed on the other, read after the join.
+fn one_side(xs: mut List<Big>, flag: bool) u64 {
+    let b: Big = xs[1]
+    if flag {
+        xs[1].a = 999
+        xs[1].tag = 3
+    } else {
+        xs->push(big(5))
+    }
+    return b.sum() + u64(b.tag)
+}
+
+// Self assignment through the same storage: the destination is the source.
+fn self_assign(xs: mut List<Big>, i: usize, j: usize) u64 {
+    xs[i] = xs[j].swapped()
+    xs[j] = xs[i].shifted(u64(j))
+    var v: Big = xs[i]
+    v = v.swapped()
+    v = v.shifted(2)
+    xs[i] = v
+    return xs[i].sum() + xs[j].sum()
+}
+
+// Partial writes of different widths over a whole value.
+fn widths(k: u64) u64 {
+    var x: Big = big(k)
+    x.tag = 200
+    x.c = 7
+    x.e = x.tag
+    let y: Big = x
+    x.b = u32(y.c) + 1
+    x.a = u64(y.e)
+    let z: Big = x
+    return y.sum() * 3 + z.sum()
+}
+
+// A value read in a loop that a call in the loop may change.
+fn calls(xs: mut List<Big>, n: usize) u64 {
+    var total: u64 = 0
+    let keep: Big = xs[0]
+    for i in 0..<n {
+        let item: Big = xs[i % xs.len()]
+        if item.tag % 2 == 0 {
+            xs->push(item.shifted(u64(i)))
+        }
+        total += item.a + keep.d
+        if i % 3 == 0 {
+            xs[0] = xs[0].swapped()
+        }
+        total += xs[0].a
+    }
+    return total
+}
+
+fn optional_pick(xs: List<Big>, want: u64) ?Big {
+    for x in xs {
+        if x.a == want {
+            return x
+        }
+    }
+    return null
+}
+
+fn optionals(xs: mut List<Big>) u64 {
+    var total: u64 = 0
+    var last: ?Big = null
+    for k in 0..<12 {
+        let got: ?Big = optional_pick(xs, u64(k))
+        if got != null {
+            last = got
+            xs[0].a = u64(k) * 1000
+        }
+        if last != null {
+            total += last.sum() + u64(k)
+        }
+    }
+    return total
+}
+
+fn fresh() List<Big> {
+    var xs = List<Big>.new()
+    for k in 0..<6 {
+        xs->push(big(u64(k)))
+    }
+    return xs
+}
+
+test "a copy before a loop whose source the loop changes" {
+    var xs: List<Big> = fresh()
+    testing::expect(loop_carried(mut xs, 5) == 165)
+}
+
+test "a copy whose source one branch changes, read after the join" {
+    var xs: List<Big> = fresh()
+    testing::expect(one_side(mut xs, true) == 196)
+    var ys: List<Big> = fresh()
+    testing::expect(one_side(mut ys, false) == 196)
+}
+
+test "a record built from itself" {
+    var xs: List<Big> = fresh()
+    testing::expect(self_assign(mut xs, 2, 3) == 781)
+    var ys: List<Big> = fresh()
+    testing::expect(self_assign(mut ys, 4, 4) == 1140)
+}
+
+test "narrow fields written over a whole record and copied" {
+    testing::expect(widths(77) == 32864)
+}
+
+test "items copied in a loop whose calls change the list" {
+    var xs: List<Big> = fresh()
+    testing::expect(calls(mut xs, 20) == 369)
+}
+
+test "an optional kept across trips while its source changes" {
+    var xs: List<Big> = fresh()
+    testing::expect(optionals(mut xs) == 5409)
+}

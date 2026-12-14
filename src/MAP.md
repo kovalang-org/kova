@@ -240,6 +240,7 @@ See [README](README.md) for the pipeline and entry points.
 
 ## core/opt
 
+- [`access.zig`](core/opt/access.zig) — Call access summaries: what a callee does with each pointer it is passed (reads only, writes only its result home, keeps nothing), and which frame slots no call, store or terminator can reach, so no other pointer does.
 - [`combine_loads.zig`](core/opt/combine_loads.zig) — Read a word assembled from its bytes, `u64(b[0]) | (u64(b[1]) << 8) | …`, as one load once nothing between the byte reads can write or fail, and a big-endian one as that load's byte swap.
 - [`forward_snapshots.zig`](core/opt/forward_snapshots.zig) — Forward a plain-data snapshot to a direct call without changing its ABI.
 - [`hoist_invariants.zig`](core/opt/hoist_invariants.zig) — Hoist fixed scalar reads and their IEEE arithmetic out of a natural loop.
@@ -249,10 +250,9 @@ See [README](README.md) for the pipeline and entry points.
 - [`leading_guard.zig`](core/opt/leading_guard.zig) — A large callee's cheap entry paths.
 - [`lookup_table.zig`](core/opt/lookup_table.zig) — Switch to table: a body whose every path returns constants chosen by one input key, as a `match` on an enum whose arms return literal records or scalars, reads its result from a read-only table instead.
 - [`memory.zig`](core/opt/memory.zig) — The memory-value pass: a value the program keeps in memory is read from where it was last written.
+- [`memory_test.zig`](core/opt/memory_test.zig) — Graph fixtures for the memory pass's table: what a write takes out of it, which a program shows only when a stale entry happens to be read.
 - [`move_homes.zig`](core/opt/move_homes.zig) — Move a home: a whole copy out of a frame slot that nothing reaches again makes the copy's destination that slot's storage, as a value moved through a local (a `try` result bound, then passed as an owned argument) keeps the bytes its call wrote.
-- [`optional_miss.zig`](core/opt/optional_miss.zig) — Narrow a closed wide optional's absent fill to a tag store, or remove it entirely when threading has left no observer at all.
 - [`pipeline.zig`](core/opt/pipeline.zig) — The optimiser's driver: runs the passes over each body between verification and selection, alternating two arenas, and verifies the output.
-- [`place_record.zig`](core/opt/place_record.zig) — Place a private aggregate construction at its whole-value copies.
 - [`places.zig`](core/opt/places.zig) — Find checked items that can use a taken-edge proof on their input graph.
 - [`promote.zig`](core/opt/promote.zig) — Turn closed frame cells into SSA: discover disjoint cells, place live parameters at iterated dominance frontiers, and rename along the dominator tree.
 - [`rebuild.zig`](core/opt/rebuild.zig) — Write a pass's output: a new graph from the input and the edits the pass decided on it.

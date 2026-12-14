@@ -5,7 +5,7 @@
 const std = @import("std");
 const G = @import("../graph.zig");
 const Ix = @import("../index.zig");
-const ForwardSnapshots = @import("forward_snapshots.zig");
+const CallAccess = @import("access.zig");
 const A = std.mem.Allocator;
 const none = Ix.unset;
 
@@ -418,7 +418,7 @@ fn n(id: anytype) u32 {
 test "a copy moves its source's home only when nothing reaches the source again" {
     const V = @import("../values.zig");
     const Stub = struct {
-        pub fn access(_: @This(), _: G.Entry) ForwardSnapshots.Access {
+        pub fn access(_: @This(), _: G.Entry) CallAccess.Access {
             return .unknown;
         }
         pub fn resultHome(_: @This(), _: G.Entry) bool {

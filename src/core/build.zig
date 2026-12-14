@@ -28,7 +28,7 @@ const Opt = @import("opt/pipeline.zig");
 const Transport = @import("transport.zig");
 const Inline = @import("opt/inline.zig");
 const LeadingGuard = @import("opt/leading_guard.zig");
-const ForwardSnapshots = @import("opt/forward_snapshots.zig");
+const CallAccess = @import("opt/access.zig");
 const Specialise = @import("opt/specialise.zig");
 const Variant = @import("opt/variant.zig");
 const Ix = @import("index.zig");
@@ -689,7 +689,7 @@ fn Demand(comptime Sink: type) type {
         shapes: []G.Shape,
         base: usize,
         eligible: [][]const G.Value,
-        accesses: []ForwardSnapshots.Access,
+        accesses: []CallAccess.Access,
         copies: Specialise.Copies = .{},
         depth: usize = 0,
         /// One level past the cap builds only a body that calls no Kova body.
@@ -714,7 +714,7 @@ fn Demand(comptime Sink: type) type {
                 .shapes = shapes,
                 .base = base,
                 .eligible = if (extra == 0) &.{} else try a.alloc([]const G.Value, p.entries.items.len),
-                .accesses = if (p.optimise.passes.contains(.@"forward-snapshots") or p.optimise.passes.contains(.@"path-leaves") or p.optimise.passes.contains(.memory) or p.optimise.passes.contains(.@"move-homes")) try a.alloc(ForwardSnapshots.Access, p.entries.items.len) else &.{},
+                .accesses = if (p.optimise.passes.contains(.@"forward-snapshots") or p.optimise.passes.contains(.@"path-leaves") or p.optimise.passes.contains(.memory) or p.optimise.passes.contains(.@"move-homes")) try a.alloc(CallAccess.Access, p.entries.items.len) else &.{},
                 .store = .init(states.len),
             };
             @memset(states, .unbuilt);
@@ -791,7 +791,7 @@ fn Demand(comptime Sink: type) type {
                 return r.demand.eligible.len != 0;
             }
 
-            pub fn access(r: *const Resolver, e: G.Entry) ForwardSnapshots.Access {
+            pub fn access(r: *const Resolver, e: G.Entry) CallAccess.Access {
                 const entries = r.demand.accesses;
                 return if (@backingInt(e) < entries.len) entries[@backingInt(e)] else .unknown;
             }
@@ -925,7 +925,7 @@ fn Demand(comptime Sink: type) type {
             var out = try d.ctx.optimiser.?.run(&level.passes, ix, checker, &resolve);
             const result_home = callee == .entry and resolve.resultHome(callee.entry);
             if (callee == .entry and @backingInt(callee.entry) < d.accesses.len)
-                d.accesses[@backingInt(callee.entry)] = try ForwardSnapshots.summarise(tmp, &out, result_home, &resolve);
+                d.accesses[@backingInt(callee.entry)] = try CallAccess.summarise(tmp, &out, result_home, &resolve);
             const whole = try d.store.keepForCall(&out, splice_once and callee == .entry and d.calledOnce(callee.entry));
             const guard = if (whole == null and !Variant.fits(out.g) and p.optimise.passes.contains(.@"inline"))
                 try d.keepGuard(tmp, callee, &out, checker)
