@@ -160,8 +160,12 @@ STORE_READERS = {
     }),
     'core/opt/variant.zig': collections.Counter({
         # The graph's stores.
-        'inline .store, .mem_fill => |x, tag| dest: {': 1,
         '.store => |s| {': 1,
+        '.store => |st| .{ st.pointer, 1 },': 1,
+    }),
+    'core/opt/inline.zig': collections.Counter({
+        # The graph's stores: a caller's home accesses.
+        '.store => |st| {': 1,
     }),
 }
 

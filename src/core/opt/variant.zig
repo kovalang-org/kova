@@ -7,16 +7,21 @@ const Runtime = @import("../runtime.zig");
 const A = std.mem.Allocator;
 
 const Size = enum { small, large, outside };
-const small_ops = 80;
-const large_ops = 256;
+pub const small_ops = 80;
+pub const small_blocks = 24;
+// Core spells out address arithmetic, loads and stores. Calibrate the
+// large instruction limit against the final lookup variants.
+pub const large_ops = 256;
+pub const large_blocks = 40;
+/// A caller's growth caps: what one caller may splice in all.
+pub const splice_insts = 4096;
+pub const splice_blocks = 512;
 
 fn size(g: *const G.Graph) Size {
     const blocks = g.blocks.items.len;
     const ops = g.insts.items.len;
-    if (blocks <= 24 and ops <= small_ops) return .small;
-    // Core spells out address arithmetic, loads and stores. Calibrate the
-    // large instruction limit against the final lookup variants.
-    if (blocks <= 40 and ops <= large_ops) return .large;
+    if (blocks <= small_blocks and ops <= small_ops) return .small;
+    if (blocks <= large_blocks and ops <= large_ops) return .large;
     return .outside;
 }
 
@@ -26,59 +31,6 @@ pub fn small(g: *const G.Graph) bool {
 
 pub fn fits(g: *const G.Graph) bool {
     return size(g) != .outside;
-}
-
-/// Constructors used to compose whole values; a flat graph also spells
-/// out their address operands, lifetime markers and now-unused offsets.
-/// Price only work in a straight-line, fixed-projection constructor with
-/// inputs. Zero-argument factories keep the ordinary size rule: repeating
-/// large default initializers grows callers without specializing any input.
-fn smallConstructor(ix: *const Ix.Index) bool {
-    const g = ix.g;
-    if (g.blocks.items.len != 1 or g.shape.params.len <= 1) return false;
-    var data: std.StaticBitSet(large_ops) = .empty;
-    var ops: usize = 0;
-    var writes_result = false;
-    for (g.insts.items) |inst| {
-        const dest: G.Value = switch (inst.op) {
-            .ptr_add => |p| {
-                if (ix.constant(p[1]) == null) return false;
-                continue;
-            },
-            .slot_addr, .lifetime, .iconst, .pnull, .fconst => continue,
-            .load => {
-                ops += 1;
-                continue;
-            },
-            .mem_copy => |c| c.dest,
-            inline .store, .mem_fill => |x, tag| dest: {
-                const v = if (tag == .store) x.value else x.byte;
-                const d = ix.def(v) orelse return false;
-                if (d.order != 0 and ix.op(v).?.* != .load) data.set(d.order - 1);
-                break :dest if (tag == .store) x.pointer else x.dest;
-            },
-            else => return false,
-        };
-        const to_result = writesResult(ix, dest) orelse return false;
-        writes_result = writes_result or to_result;
-        ops += 1;
-    }
-    return writes_result and ops + data.count() <= small_ops;
-}
-
-/// Only construction writes: into the hidden result or a private home.
-fn writesResult(ix: *const Ix.Index, address: G.Value) ?bool {
-    var v = address;
-    for (0..16) |_| {
-        if (v == @as(G.Value, @fromBackingInt(0))) return true;
-        const op = ix.op(v) orelse return null;
-        switch (op.*) {
-            .slot_addr => return false,
-            .ptr_add => |p| v = p[0], // all offsets were screened above their uses
-            else => return null,
-        }
-    }
-    return null;
 }
 
 pub fn slotCost(s: G.Storage) u64 {
@@ -91,7 +43,6 @@ pub const Variant = struct {
     /// The block dominating every use of the inherited site, if it has one:
     /// a splice makes the call's site text there, often only on a rare path.
     site_block: ?G.Block,
-    small: bool,
     slot_bytes: usize,
     arrays: []const ArrayFormal,
     /// Receipt addresses whose items word is read before their check
@@ -99,14 +50,49 @@ pub const Variant = struct {
     early_items: []const G.Value,
     activation_homes: []const G.Slot,
     end_homes: []const G.Slot,
+    /// Per formal, the words the body reads and writes directly through it
+    /// (a load, store, copy or fill at a fixed offset): what a splice onto
+    /// a caller's slot turns into values.
+    homes: []const u32,
+    /// Branches and switches on a formal, or on a fixed-offset read through
+    /// one: a literal actual there decides them.
+    tests: []const Test,
+    /// Blocks that end in a return.
+    returns: u32,
 
     const ArrayFormal = struct { formal: u32, count: u32, stride: u32 };
+
+    /// A test of `formal`'s value, or of the `width`-byte read at `offset`
+    /// through it. `arms[i]` counts the instructions only the successor for
+    /// a value equal to `keys[i]` reaches, and the last arm those only the
+    /// successor for any other value reaches.
+    pub const Test = struct {
+        formal: u32,
+        offset: ?u32,
+        width: u8,
+        keys: []const u64,
+        arms: []const u32,
+
+        /// What a literal subject removes: the test and every arm it doesn't take.
+        pub fn removed(t: Test, value: u64) u32 {
+            const taken = std.mem.indexOfScalar(u64, t.keys, value) orelse t.keys.len;
+            var sum: u32 = 1;
+            for (t.arms, 0..) |arm, i| {
+                if (i != taken) sum += arm;
+            }
+            return sum;
+        }
+    };
 };
 
 pub const Store = struct {
     arena: std.heap.ArenaAllocator = .init(@import("../../arena_backing.zig").allocator),
     bytes: usize = 0, // physical payload, for the report only
+    /// Units charged to the budget, of variants kept past it, and of those
+    /// past the large size kept for the one call that can splice them.
     units: u64 = 0,
+    unbudgeted: u64 = 0,
+    once_units: u64 = 0,
     kept: usize = 0,
     capped: usize = 0,
     limit: u64 = min_limit,
@@ -127,9 +113,20 @@ pub const Store = struct {
         return s.keepForCall(ix, false);
     }
 
-    pub fn keepForCall(s: *Store, ix: *const Ix.Index, result_home: bool) A.Error!?*const Variant {
-        if (ix.g.trace != .none or !fits(ix.g)) return null;
-        return s.keepGraph(ix, result_home, s.limit - s.units);
+    /// `once`: the program calls the body from one site, which may splice
+    /// it at any size the per-caller caps allow.
+    pub fn keepForCall(s: *Store, ix: *const Ix.Index, once: bool) A.Error!?*const Variant {
+        const g = ix.g;
+        if (g.trace != .none) return null;
+        if (!fits(g) and !(once and g.insts.items.len <= splice_insts and g.blocks.items.len < splice_blocks)) return null;
+        // One within the small size is kept past the budget: the size
+        // bounds it, so the store stays linear in the bodies, and a trivial
+        // callee built late is never left a call. One past the large size
+        // called from one site draws on a budget of its own, so the larger
+        // variants loops splice keep theirs.
+        if (small(g)) return s.keepGraph(ix, std.math.maxInt(u64), &s.unbudgeted);
+        if (!fits(g)) return s.keepGraph(ix, s.limit -| s.once_units, &s.once_units);
+        return s.keepGraph(ix, s.limit -| s.units, &s.units);
     }
 
     pub fn keepOperator(s: *Store, ix: *const Ix.Index) A.Error!?*const Variant {
@@ -153,16 +150,17 @@ pub const Store = struct {
         }
         // Bound retained literals per leaf, not per image: unrelated
         // operators must not change which calls a development body splices.
-        return s.keepGraph(ix, false, 32 * 1024);
+        return s.keepGraph(ix, 32 * 1024, &s.units);
     }
 
-    fn keepGraph(s: *Store, ix: *const Ix.Index, result_home: bool, limit: u64) A.Error!?*const Variant {
+    /// `limit`: the units this variant may charge to `account`.
+    fn keepGraph(s: *Store, ix: *const Ix.Index, limit: u64, account: *u64) A.Error!?*const Variant {
         const g = ix.g;
         if (g.shape.foreign or g.sanitize != .none) return null;
         var slot_bytes: u64 = 0;
         for (g.slots.items) |slot| slot_bytes += slotCost(slot);
         if (slot_bytes > 4096) return null;
-        var returns = false;
+        var returns: u32 = 0;
         var uses: Uses = .{ .ix = ix, .site = @fromBackingInt(@intCast(g.shape.params.len)) };
         if (g.slots.items.len != 0) {
             uses.homes = try g.a.alloc(Uses.Home, g.slots.items.len);
@@ -173,7 +171,7 @@ pub const Store = struct {
         for (ix.rpo) |b| {
             const basic = g.basic(b);
             const term = basic.term.?;
-            returns = returns or term == .ret;
+            returns += @intFromBool(term == .ret);
             var short: [2]G.Block = undefined;
             for (term.successors(&short)) |to| {
                 // A backward edge not dominated by its target enters a cycle
@@ -185,7 +183,7 @@ pub const Store = struct {
             _ = G.mapTerm(term, &uses, null) catch unreachable;
         }
         // The splice's continuation needs at least one predecessor.
-        if (!returns) return null;
+        if (returns == 0) return null;
         var arrays: std.ArrayList(Variant.ArrayFormal) = .empty;
         for (g.item_bounds.items) |receipt| {
             if (receipt.backing != .array) continue;
@@ -214,12 +212,14 @@ pub const Store = struct {
             .g = g.*,
             .order = ix.rpo,
             .site_block = uses.site_block,
-            .small = small(g) or (result_home and smallConstructor(ix)),
             .slot_bytes = @intCast(slot_bytes),
             .arrays = arrays.items,
             .early_items = early_items.items,
             .activation_homes = activation_homes.items,
             .end_homes = end_homes.items,
+            .homes = try directAccesses(g.a, ix),
+            .tests = try formalTests(g.a, ix),
+            .returns = returns,
         };
         // Size the allocation and charge the graph budget in the same walk.
         // A giant static literal can fit the instruction limit, not this cap.
@@ -232,11 +232,133 @@ pub const Store = struct {
         var copy: Freeze = .{ .data = buffer };
         const out = copy.save(variant, s.arena.allocator()) catch unreachable;
         s.bytes += copy.pos;
-        s.units += count.units;
+        account.* += count.units;
         s.kept += 1;
         return out;
     }
 };
+
+/// Words accessed directly through each formal (see `Variant.homes`).
+fn directAccesses(a: A, ix: *const Ix.Index) A.Error![]const u32 {
+    const g = ix.g;
+    const formals = g.shape.params.len;
+    if (formals == 0) return &.{};
+    const words = try a.alloc(u32, formals);
+    @memset(words, 0);
+    const roots = try a.alloc(u32, g.types.items.len);
+    @memset(roots, std.math.maxInt(u32));
+    for (0..formals) |i| roots[i] = @intCast(i);
+    const Words = struct {
+        fn of(bytes: u32) u32 {
+            return @max(1, (bytes + 7) / 8);
+        }
+    };
+    for (ix.rpo) |b| {
+        const basic = g.basic(b);
+        for (g.insts.items[basic.start..][0..basic.count]) |inst| {
+            const access: struct { G.Value, u32 } = switch (inst.op) {
+                .ptr_add => |p| {
+                    if (ix.constant(p[1]) != null) roots[n(inst.result.?)] = roots[n(p[0])];
+                    continue;
+                },
+                .load => |l| .{ l.pointer, 1 },
+                .store => |st| .{ st.pointer, 1 },
+                .mem_fill => |f| .{ f.dest, Words.of(f.bytes) },
+                .mem_copy => |c| copy: {
+                    const src = roots[n(c.src)];
+                    if (src < formals) words[src] += Words.of(c.bytes);
+                    break :copy .{ c.dest, Words.of(c.bytes) };
+                },
+                else => continue,
+            };
+            const root = roots[n(access[0])];
+            if (root < formals) words[root] += access[1];
+        }
+    }
+    return words;
+}
+
+const max_tests = 16;
+
+/// The variant's tests on its formals (`Variant.Test`).
+fn formalTests(a: A, ix: *const Ix.Index) A.Error![]const Variant.Test {
+    const g = ix.g;
+    if (g.shape.params.len == 0) return &.{};
+    var tests: std.ArrayList(Variant.Test) = .empty;
+    var sizes: []u32 = &.{};
+    for (ix.rpo) |b| {
+        if (tests.items.len == max_tests) break;
+        const term = g.basic(b).term.?;
+        var keys: [1]u64 = undefined;
+        var targets: [2]G.Block = undefined;
+        const tested: struct { G.Value, []const u64, []const G.Block } = switch (term) {
+            .branch => |br| branch: {
+                const op = ix.op(br.cond) orelse {
+                    // A `bool` formal: zero takes `no`.
+                    keys[0] = 0;
+                    targets = .{ br.no, br.yes };
+                    break :branch .{ br.cond, &keys, &targets };
+                };
+                if (op.* != .compare or (op.compare.op != .eq and op.compare.op != .ne)) continue;
+                const x, const k = if (ix.constant(op.compare.operands[1])) |k| .{ op.compare.operands[0], k } else if (ix.constant(op.compare.operands[0])) |k| .{ op.compare.operands[1], k } else continue;
+                keys[0] = k;
+                targets = if (op.compare.op == .eq) .{ br.yes, br.no } else .{ br.no, br.yes };
+                break :branch .{ x, &keys, &targets };
+            },
+            .switch_ => |sw| .{ sw.value, sw.keys, sw.targets },
+            else => continue,
+        };
+        const subject = subjectOf(ix, tested[0]) orelse continue;
+        if (sizes.len == 0) sizes = try subtreeSizes(a, ix);
+        const arms = try a.alloc(u32, tested[2].len);
+        for (tested[2], arms) |to, *arm| arm.* = if (ix.preds(to).len == 1) sizes[n(to)] else 0;
+        try tests.append(a, .{ .formal = subject.formal, .offset = subject.offset, .width = subject.width, .keys = try a.dupe(u64, tested[1]), .arms = arms });
+    }
+    return tests.items;
+}
+
+const Subject = struct { formal: u32, offset: ?u32, width: u8 };
+
+/// A formal's value, or a read at a fixed offset through a formal, widened
+/// or not.
+fn subjectOf(ix: *const Ix.Index, v: G.Value) ?Subject {
+    const formals = ix.g.shape.params.len;
+    var x = v;
+    if (ix.op(x)) |op| switch (op.*) {
+        .convert => |c| x = c,
+        else => {},
+    };
+    if (n(x) < formals) return .{ .formal = n(x), .offset = null, .width = 0 };
+    const read = ix.op(x) orelse return null;
+    if (read.* != .load) return null;
+    const ty = ix.g.ty(x);
+    if (ty != .int) return null;
+    var p = read.load.pointer;
+    var offset: u64 = 0;
+    for (0..4) |_| {
+        if (n(p) < formals) return .{ .formal = n(p), .offset = std.math.cast(u32, offset) orelse return null, .width = @intCast(ty.int.bits / 8) };
+        const op = ix.op(p) orelse return null;
+        if (op.* != .ptr_add) return null;
+        offset +%= ix.constant(op.ptr_add[1]) orelse return null;
+        p = op.ptr_add[0];
+    }
+    return null;
+}
+
+/// Per block, the instructions of the blocks it dominates, its own too.
+fn subtreeSizes(a: A, ix: *const Ix.Index) A.Error![]u32 {
+    const g = ix.g;
+    const sizes = try a.alloc(u32, g.blocks.items.len);
+    @memset(sizes, 0);
+    var i = ix.rpo.len;
+    while (i > 0) {
+        i -= 1;
+        const b = ix.rpo[i];
+        sizes[n(b)] += g.basic(b).count;
+        if (b != .entry) sizes[n(ix.idom[n(b)])] += sizes[n(b)];
+    }
+    return sizes;
+}
 
 /// Find homes borrowed by the runtime but otherwise private. Ordinary closed
 /// slots keep their marker-free form so later passes can still promote them.
@@ -381,6 +503,8 @@ const Freeze = struct {
         v.early_items = try f.walk(in.early_items);
         v.activation_homes = try f.walk(in.activation_homes);
         v.end_homes = try f.walk(in.end_homes);
+        v.homes = try f.walk(in.homes);
+        v.tests = try f.walk(in.tests);
         if (out) |o| {
             o[0] = v;
             return &o[0];

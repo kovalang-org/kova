@@ -14,6 +14,10 @@ const max_walk = 256;
 /// next instruction to a 2, 4 or 8-byte word, as lowering writes `u64(b[k])`.
 pub fn hasCandidate(g: *const G.Graph) bool {
     if (g.insts.items.len < 2) return false;
+    for (g.insts.items) |inst| switch (inst.op) {
+        .runtime_call => |c| if (c.callee == .bytes_equal) return true,
+        else => {},
+    };
     var widened: u32 = 0;
     for (g.insts.items[1..], g.insts.items[0..g.insts.items.len -| 1]) |inst, before| {
         const operand = switch (inst.op) {
@@ -43,11 +47,15 @@ const Byte = struct { load: G.Value, pointer: G.Value, at: Address, shift: u64 }
 /// `base + index + k`, with `index` absent for a constant offset.
 const Address = struct { base: G.Value, index: ?G.Value, k: u64 };
 
-pub fn run(a: A, ix: *Ix.Index, count: *u32) A.Error!?G.Graph {
+pub const Counts = struct { words: u32 = 0, compares: u32 = 0 };
+
+pub fn run(a: A, ix: *Ix.Index, count: *Counts) A.Error!?G.Graph {
     const g = ix.g;
     try ix.analyse(a);
     var drop: []bool = &.{};
     var word: []?Word = &.{}; // per instruction: the word it reads instead
+    const compares = try Compares.find(a, ix);
+    count.compares += compares.found;
     for (ix.rpo) |b| {
         const block = g.basic(b);
         for (g.insts.items[block.start..][0..block.count], block.start..) |inst, i| {
@@ -73,18 +81,35 @@ pub fn run(a: A, ix: *Ix.Index, count: *u32) A.Error!?G.Graph {
             for (tree[0..shape.nodes]) |v| drop[position(ix, v)] = true;
             drop[i] = false;
             word[i] = first;
-            count.* += 1;
+            count.words += 1;
         }
     }
-    if (drop.len == 0) return null;
+    if (drop.len == 0 and compares.found == 0) return null;
     var w = try Rebuild.Writer.init(a, g, ix.rpo.len, null);
     for (ix.rpo) |b| try w.addBlock(b, &.{});
     for (ix.rpo) |b| {
         if (b != .entry) w.g.begin(w.m.block(b));
         const block = g.basic(b);
         for (g.insts.items[block.start..][0..block.count], block.start..) |*inst, i| {
-            if (drop[i]) continue;
-            if (word[i]) |read| {
+            if (compares.found != 0) switch (compares.at[i]) {
+                .none => {},
+                .compare => |len| {
+                    const c = inst.op.runtime_call;
+                    const runs: [2]Run = .{ .{ .base = w.m.value(c.args[0]), .bytes = literal(ix, c.args[0]) }, .{ .base = w.m.value(c.args[1]), .bytes = literal(ix, c.args[1]) } };
+                    compares.words[i] = try compareWords(&w.g, runs, len);
+                    continue;
+                },
+                .zero_test => |call| {
+                    const c = inst.op.compare;
+                    const diff = compares.words[call];
+                    const zero = try w.g.emit(w.g.ty(diff), .{ .iconst = 0 });
+                    w.bind(inst.result.?, try w.g.emit(.bool_, .{ .compare = .{ .op = c.op, .operands = .{ diff, zero } } }));
+                    continue;
+                },
+            };
+            if (drop.len != 0 and drop[i]) continue;
+            if (drop.len != 0 and word[i] != null) {
+                const read = word[i].?;
                 const ty = g.ty(inst.result.?);
                 const loaded = try w.g.emit(ty, .{ .load = .{ .pointer = w.m.value(read.pointer) } });
                 w.bind(inst.result.?, if (read.swap) try w.g.emit(ty, .{ .byte_swap = loaded }) else loaded);
@@ -93,6 +118,146 @@ pub fn run(a: A, ix: *Ix.Index, count: *u32) A.Error!?G.Graph {
         try w.end(block.term.?, &.{});
     }
     return try w.finish();
+}
+
+/// Byte runs of a literal length compared for equality only: `bytes_equal`
+/// of at most four words whose result each use tests against zero (as
+/// String and slice `==` lower it once inlining makes a length literal).
+/// The words of both runs, at offsets that cover the run and overlap where
+/// its length isn't a whole number of words, are compared instead of
+/// calling the runtime; each test of the result tests their difference.
+const max_compare = 32;
+
+const Compares = struct {
+    found: u32 = 0,
+    at: []At = &.{},
+    /// Per compare, the value that is zero exactly when the runs are equal.
+    words: []G.Value = &.{},
+
+    const At = union(enum) { none, compare: u32, zero_test: u32 };
+
+    fn find(a: A, ix: *const Ix.Index) A.Error!Compares {
+        const g = ix.g;
+        var c: Compares = .{};
+        var tests: []u32 = &.{};
+        for (g.insts.items, 0..) |inst, i| {
+            const call = switch (inst.op) {
+                .runtime_call => |call| if (call.callee == .bytes_equal) call else continue,
+                else => continue,
+            };
+            const len = ix.constant(call.args[2]) orelse guarded(ix, ix.def(inst.result.?).?.block, call.args[2]) orelse continue;
+            if (len > max_compare) continue;
+            if (c.at.len == 0) {
+                c.at = try a.alloc(At, g.insts.items.len);
+                @memset(c.at, .none);
+                c.words = try a.alloc(G.Value, g.insts.items.len);
+                tests = try a.alloc(u32, g.insts.items.len);
+            }
+            c.at[i] = .{ .compare = @intCast(len) };
+            tests[i] = 0;
+        }
+        if (c.at.len == 0) return c;
+        // Every use of a compare's result must be an equality test with zero.
+        for (g.insts.items, 0..) |inst, i| {
+            const cmp = switch (inst.op) {
+                .compare => |cmp| cmp,
+                else => continue,
+            };
+            for (cmp.operands, 0..) |v, side| {
+                const d = ix.def(v) orelse continue;
+                if (d.order == 0) continue;
+                const at = g.basic(d.block).start + d.order - 1;
+                if (c.at[at] != .compare) continue;
+                const other = cmp.operands[1 - side];
+                if ((cmp.op != .eq and cmp.op != .ne) or ix.constant(other) != 0) break;
+                c.at[i] = .{ .zero_test = @intCast(at) };
+                tests[at] += 1;
+                break;
+            }
+        }
+        for (g.insts.items, 0..) |inst, i| {
+            if (c.at[i] != .compare) continue;
+            if (ix.uses[n(inst.result.?)] != tests[i]) {
+                c.at[i] = .none;
+                continue;
+            }
+            c.found += 1;
+        }
+        // A test of a compare that stays a call stays as it is.
+        for (c.at) |*at| if (at.* == .zero_test and c.at[at.zero_test] != .compare) {
+            at.* = .none;
+        };
+        return c;
+    }
+};
+
+/// A length an equality test on the way to `block` makes a literal: the
+/// counts' test before a compare of two runs (`t == word` with `word` a
+/// literal once its caller is spliced) passes its literal on its taken
+/// edge. Follows single-predecessor blocks.
+fn guarded(ix: *const Ix.Index, block: G.Block, len: G.Value) ?u64 {
+    var b = block;
+    for (0..4) |_| {
+        const preds = ix.preds(b);
+        if (preds.len != 1) return null;
+        const p = preds[0];
+        switch (ix.g.basic(p).term.?) {
+            .branch => |br| if (ix.op(br.cond)) |op| if (op.* == .compare) {
+                const c = op.compare;
+                const taken = if (c.op == .eq) br.yes == b and br.no != b else if (c.op == .ne) br.no == b and br.yes != b else false;
+                if (taken) {
+                    if (c.operands[0] == len) if (ix.constant(c.operands[1])) |k| return k;
+                    if (c.operands[1] == len) if (ix.constant(c.operands[0])) |k| return k;
+                }
+            },
+            else => {},
+        }
+        b = p;
+    }
+    return null;
+}
+
+/// One byte run: its address in the graph being written, and its bytes
+/// when it is a literal's.
+const Run = struct { base: G.Value, bytes: ?[]const u8 };
+
+/// The OR of the differences of the runs' words, `len` bytes long: zero
+/// exactly when the runs are equal. A literal's word is its constant.
+fn compareWords(g: *G.Graph, runs: [2]Run, len: u32) A.Error!G.Value {
+    const size: u32 = if (len >= 8) 8 else if (len >= 4) 4 else if (len >= 2) 2 else 1;
+    const ty: G.Ty = .{ .int = .{ .bits = @intCast(size * 8), .signed = false } };
+    if (len == 0) return g.emit(ty, .{ .iconst = 0 });
+    var diff: ?G.Value = null;
+    var at: u32 = 0;
+    while (at < len) {
+        const offset = @min(at, len - size);
+        const x = try runWord(g, runs[0], offset, ty);
+        const y = try runWord(g, runs[1], offset, ty);
+        const d = try g.emit(ty, .{ .arithmetic = .{ .op = .bit_xor, .operands = .{ x, y } } });
+        diff = if (diff) |sum| try g.emit(ty, .{ .arithmetic = .{ .op = .bit_or, .operands = .{ sum, d } } }) else d;
+        at = offset + size;
+    }
+    return diff.?;
+}
+
+fn runWord(g: *G.Graph, r: Run, offset: u32, ty: G.Ty) A.Error!G.Value {
+    const size = ty.int.bits / 8;
+    if (r.bytes) |bytes| if (offset + size <= bytes.len) {
+        var value: u64 = 0;
+        for (bytes[offset..][0..size], 0..) |b, k| value |= @as(u64, b) << @intCast(8 * k);
+        return g.emit(ty, .{ .iconst = value });
+    };
+    const pointer = if (offset == 0) r.base else try g.emit(.ptr, .{ .ptr_add = .{ r.base, try g.emit(G.word, .{ .iconst = offset }) } });
+    return g.emit(ty, .{ .load = .{ .pointer = pointer } });
+}
+
+/// The bytes of a literal a run starts at.
+fn literal(ix: *const Ix.Index, v: G.Value) ?[]const u8 {
+    const op = ix.op(v) orelse return null;
+    return switch (op.*) {
+        .data_addr => |bytes| bytes,
+        else => null,
+    };
 }
 
 /// An `|` tree whose leaves are zero-extended byte reads, each shifted

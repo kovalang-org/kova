@@ -64,8 +64,8 @@ const Redirect = struct { inst: u32, callee: G.Entry };
 const LateEdits = struct { children: []Cut, redirects: []const Redirect };
 
 const Budget = struct {
-    insts: usize = 4096,
-    blocks: usize = 512,
+    insts: usize = V.splice_insts,
+    blocks: usize = V.splice_blocks,
     slots: usize = 4096,
 
     fn claim(b: *Budget, v: *const V.Variant, site: ?G.Site, counts: *Counts) bool {
@@ -136,10 +136,14 @@ fn observesPriorSite(op: G.Op) bool {
     };
 }
 
-/// With `recursive`, a body that calls itself directly also splices a large
+/// With `rules.recursive`, a body that calls itself directly also splices a large
 /// callee at a call that passes a snapshot's address: its recursion is its
 /// hot loop, and path leaves can then read the lanes the callee reads.
-pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: anytype, recursive: bool, counts: *Counts) !?G.Graph {
+/// Placement rules a release build can turn off (`inline.recursive`,
+/// `inline.called-once`).
+pub const Rules = struct { recursive: bool = false, once: bool = false };
+
+pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: anytype, rules: Rules, counts: *Counts) !?G.Graph {
     if (g.trace != .none or g.shape.foreign or g.sanitize != .none) return null;
     for (g.insts.items) |inst| {
         if (Call.at(inst.op, ix) != null) break;
@@ -147,39 +151,41 @@ pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: a
     const original: Inputs = .{ .ix = ix };
     const loops = try loopBlocks(a, ix);
     const wrapper = V.small(g);
-    var self: Recursion = .{ .on = recursive };
+    var self: Recursion = .{ .on = rules.recursive };
+    // A body spliced at its only call grows its caller without bound: only
+    // into a caller no other call splices (one past the large size, or one
+    // called once itself), so a small caller stays small for its callers.
+    const alone = rules.once and (!V.fits(g) or ownOnce(resolver));
+    // Price every call, then let the cheapest draw on the caps first.
+    const homes = try Homes.of(a, ix);
+    var sites: std.ArrayList(Site) = .empty;
+    for (ix.rpo) |b| {
+        const hot = loops.len != 0 and loops[n(b)];
+        const basic = g.basic(b);
+        for (g.insts.items[basic.start..][0..basic.count], basic.start..) |inst, at| {
+            const call = Call.at(inst.op, ix) orelse continue;
+            counts.calls += 1;
+            if (comptime @hasDecl(@TypeOf(resolver.*), "spliceOnce")) resolver.spliceOnce(alone and hot);
+            const callee = (try candidate(call, &original, resolver)) orelse continue;
+            const price = Price.of(callee, call, &homes);
+            const class: Class = if (price.insts <= 0 and callee.slot_bytes == 0) .shrinks else if (hot) .hot else .cold;
+            if (!price.small(callee) and !(alone and hot and once(resolver, call, callee)) and !(price.large(callee) and (hot or (wrapper and b == .entry) or try self.admits(a, ix, resolver, call)))) {
+                counts.placement += 1;
+                continue;
+            }
+            try sites.append(a, .{ .cut = .{ .block = b, .inst = @intCast(at), .variant = callee, .call = call, .hot = hot }, .class = class, .growth = price.insts, .rank = ix.rank[n(b)] });
+        }
+    }
+    std.mem.sortUnstable(Site, sites.items, {}, Site.before);
     var budget: Budget = .{};
     var cuts: std.ArrayList(Cut) = .empty;
-    const Start = struct { block: G.Block, inst: u32 };
-    var rest: std.ArrayList(Start) = .empty;
-    for ([_]bool{ true, false }) |in_loop| {
-        if (in_loop and loops.len == 0) continue;
-        rest.clearRetainingCapacity();
-        var next: usize = 0;
-        var waiting: usize = 0;
-        while (true) {
-            const start: Start = if (next < g.blocks.items.len) start: {
-                const b: G.Block = @fromBackingInt(@intCast(next));
-                next += 1;
-                if (!ix.reachable(b) or (loops.len != 0 and loops[n(b)]) != in_loop) continue;
-                break :start .{ .block = b, .inst = g.basic(b).start };
-            } else if (waiting < rest.items.len) start: {
-                waiting += 1;
-                break :start rest.items[waiting - 1];
-            } else break;
-            const b = start.block;
-            const basic = g.basic(b);
-            const end = basic.start + basic.count;
-            for (g.insts.items[start.inst..end], start.inst..) |inst, at| {
-                const call = Call.at(inst.op, ix) orelse continue;
-                const large = in_loop or (wrapper and b == .entry) or try self.admits(a, ix, resolver, call);
-                const v = (try admit(call, large, &original, resolver, &budget, counts)) orelse continue;
-                try cuts.append(a, .{ .block = b, .inst = @intCast(at), .variant = v, .call = call, .hot = in_loop });
-                counts.spliced += 1;
-                if (at + 1 < end) try rest.append(a, .{ .block = b, .inst = @intCast(at + 1) });
-                break;
-            }
+    for (sites.items) |site| {
+        if (!budget.claim(site.cut.variant, site.cut.call.site, counts)) {
+            counts.growth += 1;
+            continue;
         }
+        try cuts.append(a, site.cut);
+        counts.spliced += 1;
     }
     if (cuts.items.len == 0) return null;
     std.mem.sortUnstable(Cut, cuts.items, ix, Cut.less);
@@ -188,6 +194,71 @@ pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: a
     }
     return try emit(a, strings, ix, cuts.items);
 }
+
+/// A direct call to a body past the large size that the program calls
+/// nowhere else: splicing it leaves the program's code the same size, and
+/// closes its homes. A callee within the large size keeps the size rule,
+/// so a small or large body stays one for its own callers.
+fn once(resolver: anytype, call: Call, callee: *const V.Variant) bool {
+    if (comptime !@hasDecl(@TypeOf(resolver.*), "calledOnce")) return false;
+    return call.shape == null and call.target == .entry and !V.fits(&callee.g) and resolver.calledOnce(call.target.entry);
+}
+
+fn ownOnce(resolver: anytype) bool {
+    if (comptime !@hasDecl(@TypeOf(resolver.*), "ownCalledOnce")) return false;
+    return resolver.ownCalledOnce();
+}
+
+/// Cheapest class first (a splice that adds no instructions and no frame
+/// bytes, then one in a loop), then the smallest growth, then program order.
+const Class = enum(u2) { shrinks, hot, cold };
+
+const Site = struct {
+    cut: Cut,
+    class: Class,
+    growth: i64,
+    rank: u32,
+
+    fn before(_: void, x: Site, y: Site) bool {
+        if (x.class != y.class) return @backingInt(x.class) < @backingInt(y.class);
+        if (x.growth != y.growth) return x.growth < y.growth;
+        if (x.rank != y.rank) return x.rank < y.rank;
+        return x.cut.inst < y.cut.inst;
+    }
+};
+
+/// What a splice leaves in the caller once the passes after it have run:
+/// the variant's instructions less the call and its argument moves, and
+/// less the words read and written through each argument or result home
+/// the splice makes private, on both sides of the call.
+const Price = struct {
+    insts: i64,
+
+    fn of(v: *const V.Variant, call: Call, homes: ?*const Homes) Price {
+        var removed: i64 = @intCast(1 + call.args.len);
+        if (homes) |h| for (call.args, 0..) |arg, i| {
+            const slot = h.root(arg) orelse continue;
+            if (i < v.homes.len) removed += v.homes[i];
+            // The caller's own reads and writes go too once this call is
+            // the slot's only other use.
+            if (h.escapes[slot] == 1) removed += h.words[slot];
+        };
+        // Arms a literal actual decides go with their tests.
+        if (homes) |h| for (v.tests) |t| {
+            if (t.formal >= call.args.len) continue;
+            if (h.literal(h.ix, t, call.args[t.formal])) |value| removed += t.removed(value);
+        };
+        return .{ .insts = @as(i64, @intCast(v.g.insts.items.len)) - removed };
+    }
+
+    fn small(p: Price, v: *const V.Variant) bool {
+        return p.insts <= V.small_ops and v.g.blocks.items.len <= V.small_blocks;
+    }
+
+    fn large(p: Price, v: *const V.Variant) bool {
+        return p.insts <= V.large_ops and v.g.blocks.items.len <= V.large_blocks;
+    }
+};
 
 const Recursion = struct {
     on: bool,
@@ -219,18 +290,135 @@ const Recursion = struct {
     }
 };
 
-fn admit(call: Call, large: bool, inputs: *const Inputs, resolver: anytype, budget: *Budget, counts: *Counts) !?*const V.Variant {
-    counts.calls += 1;
+/// The caller's frame slots: words read and written directly, and how many
+/// other uses (call arguments, stored or returned addresses) each has.
+const Homes = struct {
+    ix: *const Ix.Index,
+    roots: []u32,
+    /// The byte offset into its slot of an address `roots` names, or `none`.
+    offsets: []u32 = &.{},
+    words: []u32,
+    escapes: []u32,
+    /// The literal a slot's bytes at an offset and width hold, where the
+    /// caller writes them once, with a literal.
+    literals: std.AutoHashMapUnmanaged(Place, ?u64) = .empty,
+
+    const none = std.math.maxInt(u32);
+    const Place = struct { slot: u32, offset: u32, width: u8 };
+
+    fn of(a: A, ix: *const Ix.Index) A.Error!Homes {
+        const g = ix.g;
+        const slots = g.slots.items.len;
+        var h: Homes = .{ .ix = ix, .roots = &.{}, .words = try a.alloc(u32, slots), .escapes = try a.alloc(u32, slots) };
+        @memset(h.words, 0);
+        @memset(h.escapes, 0);
+        if (slots == 0) return h;
+        h.roots = try a.alloc(u32, g.types.items.len);
+        @memset(h.roots, none);
+        h.offsets = try a.alloc(u32, g.types.items.len);
+        var uses: Uses = .{ .h = &h };
+        for (ix.rpo) |b| {
+            const basic = g.basic(b);
+            for (g.insts.items[basic.start..][0..basic.count]) |inst| {
+                switch (inst.op) {
+                    .slot_addr => |slot| {
+                        h.roots[n(inst.result.?)] = n(slot);
+                        h.offsets[n(inst.result.?)] = 0;
+                    },
+                    .ptr_add => |p| if (ix.constant(p[1])) |k| {
+                        const r = n(inst.result.?);
+                        h.roots[r] = h.roots[n(p[0])];
+                        if (h.roots[r] != none) h.offsets[r] = if (h.offsets[n(p[0])] != none) std.math.cast(u32, h.offsets[n(p[0])] +| k) orelse none else none;
+                    } else uses.escape(p[0]),
+                    .load => |l| h.access(l.pointer, 1),
+                    .store => |st| {
+                        h.access(st.pointer, 1);
+                        uses.escape(st.value);
+                        try h.written(a, ix, st.pointer, st.value);
+                    },
+                    .mem_fill => |f| h.access(f.dest, wordsOf(f.bytes)),
+                    .mem_copy => |c| {
+                        h.access(c.dest, wordsOf(c.bytes));
+                        h.access(c.src, wordsOf(c.bytes));
+                    },
+                    .lifetime => {},
+                    else => _ = G.mapOp(inst.op, &uses, null) catch unreachable,
+                }
+            }
+            _ = G.mapTerm(basic.term.?, &uses, null) catch unreachable;
+        }
+        return h;
+    }
+
+    fn wordsOf(bytes: u32) u32 {
+        return @max(1, (bytes + 7) / 8);
+    }
+
+    /// Records a slot's bytes a store writes, with the literal if it is one.
+    fn written(h: *Homes, a: A, ix: *const Ix.Index, pointer: G.Value, value: G.Value) A.Error!void {
+        const slot = h.root(pointer) orelse return;
+        const offset = h.offsets[n(pointer)];
+        const ty = ix.g.ty(value);
+        if (offset == none or ty != .int) return;
+        const entry = try h.literals.getOrPut(a, .{ .slot = slot, .offset = offset, .width = @intCast(ty.int.bits / 8) });
+        entry.value_ptr.* = if (entry.found_existing) null else ix.constant(value);
+    }
+
+    /// The literal a test's subject holds at this call, if any.
+    fn literal(h: *const Homes, ix: *const Ix.Index, t: V.Variant.Test, arg: G.Value) ?u64 {
+        const offset = t.offset orelse return ix.constant(arg);
+        const slot = h.root(arg) orelse return null;
+        const base = h.offsets[n(arg)];
+        if (base == none) return null;
+        return (h.literals.get(.{ .slot = slot, .offset = std.math.cast(u32, @as(u64, base) + offset) orelse return null, .width = t.width }) orelse return null);
+    }
+
+    fn access(h: *Homes, pointer: G.Value, count: u32) void {
+        if (h.root(pointer)) |slot| h.words[slot] += count;
+    }
+
+    fn root(h: *const Homes, v: G.Value) ?u32 {
+        if (n(v) >= h.roots.len or h.roots[n(v)] == none) return null;
+        return h.roots[n(v)];
+    }
+
+    const Uses = struct {
+        h: *Homes,
+
+        fn escape(u: *Uses, v: G.Value) void {
+            if (u.h.root(v)) |slot| u.h.escapes[slot] += 1;
+        }
+
+        pub fn value(u: *Uses, v: G.Value) G.Value {
+            u.escape(v);
+            return v;
+        }
+
+        pub fn block(_: *Uses, b: G.Block) G.Block {
+            return b;
+        }
+    };
+};
+
+/// The callee's variant if this call may splice it at all.
+fn candidate(call: Call, inputs: *const Inputs, resolver: anytype) !?*const V.Variant {
     const callee = (try resolver.resolve(call.target)) orelse return null;
     // A variant on the splice path must not be grafted into itself.
     var parent: ?*const Inputs = inputs;
     while (parent) |p| : (parent = p.outer) if (p.variant == callee) return null;
-    if (!large and !callee.small) {
+    if (call.shape) |shape| if (!sameShape(shape, callee.g.shape)) return null;
+    if (!fitsArguments(callee, call.args, inputs)) return null;
+    return callee;
+}
+
+fn admit(call: Call, large: bool, inputs: *const Inputs, resolver: anytype, budget: *Budget, counts: *Counts) !?*const V.Variant {
+    counts.calls += 1;
+    const callee = (try candidate(call, inputs, resolver)) orelse return null;
+    const price = Price.of(callee, call, null);
+    if (!price.small(callee) and !(large and price.large(callee))) {
         counts.placement += 1;
         return null;
     }
-    if (call.shape) |shape| if (!sameShape(shape, callee.g.shape)) return null;
-    if (!fitsArguments(callee, call.args, inputs)) return null;
     if (!budget.claim(callee, call.site, counts)) {
         counts.growth += 1;
         return null;

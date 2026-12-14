@@ -64,6 +64,10 @@ pub const Entry = struct {
     heap_check: ?@import("heap_check.zig").Recipe = null,
     intrinsic: ?Intrinsic.Recipe = null,
     handoff: ?Handoff = null,
+    /// Direct calls to it in the bodies the plan scanned, one per call site.
+    calls: u32 = 0,
+    /// Reached some other way too: a root, an address, a hook, a recipe.
+    referenced: bool = false,
 };
 
 /// A `#c(blocks)` function in an image that can run on epoll workers. Kova
@@ -185,6 +189,11 @@ pub const Plan = struct {
     convention: abi.Convention,
     roots: []const u32,
     entries: std.ArrayList(Entry) = .empty,
+    /// The direct calls of each scanned body, as (caller, callee) entries:
+    /// release builds its callees before it from them.
+    call_edges: std.ArrayList([2]u32) = .empty,
+    /// The entry whose body discovery is scanning.
+    scanning: ?u32 = null,
     operators: std.ArrayList(G.Entry) = .empty,
     index: std.AutoHashMapUnmanaged(u32, G.Entry) = .empty,
     gaps: std.ArrayList(Gap) = .empty,
@@ -495,8 +504,21 @@ pub const Plan = struct {
     }
 
     pub fn request(p: *Plan, function: u32) !void {
+        const e = try p.requestEntry(function);
+        p.entries.items[e].referenced = true;
+    }
+
+    /// A direct call in the body being scanned.
+    fn requestCall(p: *Plan, function: u32) !void {
+        const caller = p.scanning orelse return p.request(function);
+        const e = try p.requestEntry(function);
+        p.entries.items[e].calls +|= 1;
+        try p.call_edges.append(p.a, .{ caller, e });
+    }
+
+    fn requestEntry(p: *Plan, function: u32) !u32 {
         const slot = try p.index.getOrPut(p.a, function);
-        if (slot.found_existing) return;
+        if (slot.found_existing) return @backingInt(slot.value_ptr.*);
         slot.value_ptr.* = @fromBackingInt(@intCast(p.entries.items.len));
         const f = p.module.functionAt(function);
         const operator = p.optimise.dev_operators and f.declared_operator;
@@ -507,6 +529,7 @@ pub const Plan = struct {
             .dev_operator = operator,
             .name = try p.registerName("kova", try p.a.dupeSentinel(u8, identity, 0)),
         });
+        return @intCast(p.entries.items.len - 1);
     }
 
     /// The requested function's checker identity, stable across unrelated edits.
@@ -1588,7 +1611,9 @@ fn discover(p: *Plan) !void {
     const a = p.a;
     const module = p.module;
     var i: usize = 0;
+    defer p.scanning = null;
     while (i < p.entries.items.len) : (i += 1) {
+        p.scanning = @intCast(i);
         const f = module.functionAt(p.entries.items[i].function).*;
         const observation = if (f.pack_flags == null) try @import("../result_hashes.zig").watch(.{ .function = p.entries.items[i].function }, "plan") else null;
         defer if (observation) |watcher| watcher.end();
@@ -1720,14 +1745,14 @@ fn discover(p: *Plan) !void {
                 for (s.drops) |ty| if (!try p.requireDrop(ty)) try p.gap(f.name, .root, "cleanup target layout");
                 var next: usize = 0;
                 for (s.recipes) |recipe| {
-                    for (s.calls[next..recipe.calls_before]) |callee| try p.request(callee);
+                    for (s.calls[next..recipe.calls_before]) |callee| try p.requestCall(callee);
                     next = recipe.calls_before;
                     switch (recipe.operation) {
                         .equal => if (try p.requireKey(.equal, recipe.ty) == null) try p.gap(f.name, .root, "equality operand type"),
                         .clone => if (try p.requireClone(recipe.ty) == null) try p.gap(f.name, .root, "owned clone"),
                     }
                 }
-                for (s.calls[next..]) |callee| try p.request(callee);
+                for (s.calls[next..]) |callee| try p.requestCall(callee);
             } else {
                 var check: Scan = .{ .plan = p, .function = p.entries.items[i].function, .name = f.name, .cursor = .init(facts), .anons = f.body.anons, .result = ret };
                 try check.body(f.body);
@@ -3499,7 +3524,7 @@ const Scan = struct {
         } else if (c.through == null) {
             if (s.validation_only) {
                 std.debug.assert(s.plan.index.contains(c.func));
-            } else try s.plan.request(c.func);
+            } else try s.plan.requestCall(c.func);
         }
         // The checked owning edges number the callee after its operands.
         // Resolve its declared prototype without visiting any computations.

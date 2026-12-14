@@ -160,7 +160,7 @@ test "a splice visits only newly known code and maps the split check to its tail
     const addr = try caller.emit(.ptr, identity.address());
     caller.end(.{ .ret = try caller.emit(G.word, .{ .call = .{ .callee = entry, .args = &.{ addr, code }, .site = here } }) });
     var counts: Inline.Counts = .{};
-    const out = (try Inline.run(a, a, &caller, &(try index(&caller, &.{wrapper})), &r, false, &counts)).?;
+    const out = (try Inline.run(a, a, &caller, &(try index(&caller, &.{wrapper})), &r, .{}, &counts)).?;
     _ = try index(&out, &.{wrapper});
     try std.testing.expectEqual(2, r.requests);
     try std.testing.expectEqual(2, counts.spliced);

@@ -40,6 +40,8 @@ pub const Config = struct {
     lane_loads: bool = false,
     /// A directly self-recursive body splices large callees at any call.
     recursive_large: bool = false,
+    /// A body past the large size called from one site splices there.
+    called_once: bool = false,
     owner_result_home: bool = false,
     optional_result_home: bool = false,
     tagged_return_home: bool = false,
@@ -57,7 +59,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -72,6 +74,7 @@ pub const Config = struct {
         c.argument_leaves = false;
         c.lane_loads = false;
         c.recursive_large = false;
+        c.called_once = false;
         c.owner_result_home = false;
         c.optional_result_home = false;
         c.tagged_return_home = false;
@@ -102,6 +105,9 @@ pub const Config = struct {
             } else if (std.mem.eql(u8, word, "inline.recursive")) {
                 c.passes.insert(.@"inline");
                 c.recursive_large = true;
+            } else if (std.mem.eql(u8, word, "inline.called-once")) {
+                c.passes.insert(.@"inline");
+                c.called_once = true;
             } else if (std.mem.eql(u8, word, "inline.drop-spliced")) {
                 c.passes.insert(.@"inline");
                 c.drop_spliced = true;
@@ -155,7 +161,7 @@ pub const Driver = struct {
     config: Config,
     totals: std.EnumArray(Pass, Total) = .initFill(.{}),
 
-    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: u32 = 0, memory: Memory.Counts = .{}, tables: u32 = 0 };
+    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: CombineLoads.Counts = .{}, memory: Memory.Counts = .{}, tables: u32 = 0 };
 
     /// The index of the optimised body, including its graph, valid until
     /// `work` is reused. Suspended callers and their callees use separate work.
@@ -220,7 +226,7 @@ pub const Driver = struct {
                 .simplify, .@"simplify-after-promote" => try Simplify.runNamed(a, current, &index.?, d.config.simplify, &total.simplify, checker.name),
                 .promote, .@"promote-after-inline" => try Promote.run(a, current, &index.?, &total.promote),
                 .specialise => if (interprocedural) try Specialise.run(a, &index.?, resolver, &total.spec) else unreachable,
-                .@"inline" => if (dev) try Inline.operators(a, g.a, &index.?, resolver, &total.graft) else if (interprocedural) try Inline.run(a, g.a, current, &index.?, resolver, d.config.recursive_large and snapshots, &total.graft) else unreachable,
+                .@"inline" => if (dev) try Inline.operators(a, g.a, &index.?, resolver, &total.graft) else if (interprocedural) try Inline.run(a, g.a, current, &index.?, resolver, .{ .recursive = d.config.recursive_large and snapshots, .once = d.config.called_once }, &total.graft) else unreachable,
                 .select => try Select.run(a, &index.?, d.config.select_reductions, d.config.select_branch_bools, &total.selects),
                 .@"forward-snapshots" => if (interprocedural) try ForwardSnapshots.run(a, &index.?, resolver, &total.forwarded) else unreachable,
                 .@"path-leaves" => if (interprocedural) try SnapshotPaths.run(a, &index.?, resolver, d.config.lane_loads, &total.paths) else unreachable,
@@ -286,7 +292,7 @@ pub const Driver = struct {
                     try w.print(", {s} {d}", .{ f, @field(t.hoisted, f) });
                 },
                 .@"optional-miss" => try w.print(", narrowed {d}", .{t.narrowed}),
-                .@"combine-loads" => try w.print(", words {d}", .{t.combined}),
+                .@"combine-loads" => try w.print(", words {d}, compares {d}", .{ t.combined.words, t.combined.compares }),
                 .@"lookup-table" => try w.print(", tables {d}", .{t.tables}),
                 .memory => inline for (@typeInfo(Memory.Counts).@"struct".field_names) |f| {
                     try w.print(", {s} {d}", .{ f, @field(t.memory, f) });
@@ -331,6 +337,8 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try std.testing.expect(c.lane_loads and c.passes.contains(.@"path-leaves"));
     try c.parse("inline.recursive");
     try std.testing.expect(c.recursive_large and c.passes.contains(.@"inline") and !c.drop_spliced);
+    try c.parse("inline.called-once");
+    try std.testing.expect(c.called_once and c.passes.contains(.@"inline") and !c.recursive_large);
     try c.parse("inline.drop-spliced");
     try std.testing.expect(c.drop_spliced and c.passes.contains(.@"inline"));
     try c.parse("forward-snapshots");

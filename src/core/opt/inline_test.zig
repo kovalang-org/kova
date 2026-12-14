@@ -62,7 +62,7 @@ test "splicing a known indirect call closes its result home; checks refer to the
     caller.end(.{ .ret = try caller.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = pair, .checked_at = checked } }) });
 
     var counts: Inline.Counts = .{};
-    const out = (try Inline.run(a, a, &caller, &(try index(&caller, &.{})), &r, false, &counts)).?;
+    const out = (try Inline.run(a, a, &caller, &(try index(&caller, &.{})), &r, .{}, &counts)).?;
     try std.testing.expectEqual(1, counts.spliced);
     var ix = try index(&out, &.{});
     var promotion: Promote.Counts = .{};
@@ -105,11 +105,11 @@ test "nested inherited sites compose where they are used, copied effects stay in
     var wrapper = try G.Graph.init(a, shape);
     wrapper.end(.{ .ret = try wrapper.emit(.bool_, .{ .call = .{ .callee = @fromBackingInt(0), .args = &.{cond}, .site = inherited } }) });
     var counts: Inline.Counts = .{};
-    const mid = (try Inline.run(a, a, &wrapper, &(try index(&wrapper, &shapes)), &r, false, &counts)).?;
+    const mid = (try Inline.run(a, a, &wrapper, &(try index(&wrapper, &shapes)), &r, .{}, &counts)).?;
     r.variant = (try store.keep(&(try index(&mid, &shapes)))).?;
     var caller = try G.Graph.init(a, shape);
     caller.end(.{ .ret = try caller.emit(.bool_, .{ .call = .{ .callee = @fromBackingInt(0), .args = &.{cond}, .site = here } }) });
-    const out = (try Inline.run(a, a, &caller, &(try index(&caller, &shapes)), &r, false, &counts)).?;
+    const out = (try Inline.run(a, a, &caller, &(try index(&caller, &shapes)), &r, .{}, &counts)).?;
     const ix = try index(&out, &shapes);
     var panics: u32 = 0;
     for (out.blocks.items) |b| if (b.term.? == .panic) {
@@ -209,12 +209,128 @@ test "large callees splice in loops or a small wrapper's entry, but not its grow
         }
         g.end(.{ .ret = null });
         var counts: Inline.Counts = .{};
-        const out = try Inline.run(a, a, &g, &(try index(&g, &.{unit})), &r, false, &counts);
+        const out = try Inline.run(a, a, &g, &(try index(&g, &.{unit})), &r, .{}, &counts);
         switch (where) {
             .loop => try std.testing.expectEqualSlices(u32, &.{ 1, 3 }, try remaining(&out.?, a)),
             .entry => try std.testing.expectEqualSlices(u32, &.{}, try remaining(&out.?, a)),
             .arm => try std.testing.expect(out == null),
         }
+        if (out) |edited| _ = try index(&edited, &.{unit});
+    }
+}
+
+test "a callee past the small size splices where its reads go with an argument home the call closes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shape: G.Shape = .{ .params = &.{.ptr}, .result = G.word };
+    // 85 reads through the formal: past the small size as rows.
+    var leaf = try G.Graph.init(a, shape);
+    var last: G.Value = undefined;
+    for (0..85) |_| last = try leaf.emit(G.word, .{ .load = .{ .pointer = @fromBackingInt(0) } });
+    leaf.end(.{ .ret = last });
+    try std.testing.expect(!V.small(&leaf));
+    var store: V.Store = .{};
+    defer store.deinit();
+    var r: Resolver = .{ .variant = (try store.keep(&(try index(&leaf, &.{shape})))).? };
+    try std.testing.expectEqualSlices(u32, &.{85}, r.variant.homes);
+    for ([_]bool{ true, false }) |home| {
+        // Not in the entry block, so the wrapper rule doesn't apply.
+        var g = try G.Graph.init(a, .{ .params = &.{.ptr}, .result = G.word });
+        try jump(&g);
+        const arg = if (home) arg: {
+            const p = try g.emit(.ptr, .{ .slot_addr = try g.slot(8, 8) });
+            try g.effect(.{ .store = .{ .pointer = p, .value = try g.emit(G.word, .{ .iconst = 7 }) } });
+            break :arg p;
+        } else @as(G.Value, @fromBackingInt(0));
+        const got = try g.emit(G.word, .{ .call = .{ .callee = @fromBackingInt(0), .args = try a.dupe(G.Value, &.{arg}), .site = here } });
+        g.end(.{ .ret = got });
+        var counts: Inline.Counts = .{};
+        const out = try Inline.run(a, a, &g, &(try index(&g, &.{shape})), &r, .{}, &counts);
+        try std.testing.expectEqual(home, out != null);
+        try std.testing.expectEqual(@intFromBool(!home), counts.placement);
+        if (out) |edited| _ = try index(&edited, &.{shape});
+    }
+}
+
+test "a call that shrinks its caller draws on the caps before larger splices in loops spend them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unit: G.Shape = .{ .params = &.{}, .result = null };
+    // Entry 0: 31 blocks, within the large size; 16 of its splices
+    // would spend the 512 blocks. Entry 1: one empty block.
+    var large = try G.Graph.init(a, unit);
+    for (0..10) |_| _ = try large.emit(G.word, .{ .iconst = 0 });
+    for (0..30) |_| try jump(&large);
+    large.end(.{ .ret = null });
+    var tiny = try G.Graph.init(a, unit);
+    tiny.end(.{ .ret = null });
+    var store: V.Store = .{};
+    defer store.deinit();
+    const Two = struct {
+        variants: [2]*const V.Variant,
+        pub fn resolve(t: *@This(), target: Inline.Target) A.Error!?*const V.Variant {
+            return if (target == .entry and @backingInt(target.entry) < 2) t.variants[@backingInt(target.entry)] else null;
+        }
+    };
+    var r: Two = .{ .variants = .{ (try store.keep(&(try index(&large, &.{ unit, unit })))).?, (try store.keep(&(try index(&tiny, &.{ unit, unit })))).? } };
+    var g = try G.Graph.init(a, .{ .params = &.{.bool_}, .result = null });
+    try jump(&g);
+    const head = g.current.?;
+    for (0..16) |i| try callAt(&g, @intCast(i));
+    const exit = try g.block();
+    g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = head, .no = exit } });
+    g.begin(exit);
+    try g.effect(.{ .call = .{ .callee = @fromBackingInt(1), .args = &.{}, .site = here } });
+    g.end(.{ .ret = null });
+    var counts: Inline.Counts = .{};
+    const out = (try Inline.run(a, a, &g, &(try index(&g, &.{ unit, unit })), &r, .{}, &counts)).?;
+    _ = try index(&out, &.{ unit, unit });
+    // The tiny callee spliced; the last large call in block order didn't.
+    try std.testing.expectEqualSlices(u32, &.{15}, try remaining(&out, a));
+    try std.testing.expectEqual(1, counts.growth);
+}
+
+test "a body past the large size called from one site splices in a loop of a caller nothing else splices" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unit: G.Shape = .{ .params = &.{}, .result = null };
+    var leaf = try G.Graph.init(a, unit);
+    for (0..300) |_| _ = try leaf.emit(G.word, .{ .iconst = 0 });
+    leaf.end(.{ .ret = null });
+    try std.testing.expect(!V.fits(&leaf));
+    var store: V.Store = .{};
+    defer store.deinit();
+    const Once = struct {
+        variant: *const V.Variant,
+        pub fn resolve(o: *@This(), target: Inline.Target) A.Error!?*const V.Variant {
+            return if (target == .entry and @backingInt(target.entry) == 0) o.variant else null;
+        }
+        pub fn calledOnce(_: *const @This(), e: G.Entry) bool {
+            return @backingInt(e) == 0;
+        }
+    };
+    var r: Once = .{ .variant = (try store.keepForCall(&(try index(&leaf, &.{unit})), true)).? };
+    // Only a variant a call splices because it alone calls the body.
+    try std.testing.expect((try store.keepForCall(&(try index(&leaf, &.{unit})), false)) == null);
+    for ([_]bool{ true, false }) |large_caller| {
+        var g = try G.Graph.init(a, .{ .params = &.{.bool_}, .result = null });
+        if (large_caller) for (0..300) |_| {
+            _ = try g.emit(G.word, .{ .iconst = 1 });
+        };
+        try jump(&g);
+        const head = g.current.?;
+        try callAt(&g, 1);
+        const exit = try g.block();
+        g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = head, .no = exit } });
+        g.begin(exit);
+        g.end(.{ .ret = null });
+        var counts: Inline.Counts = .{};
+        const out = try Inline.run(a, a, &g, &(try index(&g, &.{unit})), &r, .{ .once = true }, &counts);
+        // A small caller stays small for its own callers.
+        try std.testing.expectEqual(large_caller, out != null);
         if (out) |edited| _ = try index(&edited, &.{unit});
     }
 }
@@ -232,7 +348,7 @@ test "callee admission caps padded slot bytes at 4 KiB" {
     try std.testing.expect((try store.keep(&(try index(&leaf, &.{})))) == null);
 }
 
-test "growth charges copied storage and visits hot blocks first, then each block's deferred suffix" {
+test "growth charges copied storage and admits hot calls first, then the rest in block order" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -245,7 +361,7 @@ test "growth charges copied storage and visits hot blocks first, then each block
     var r: Resolver = .{ .variant = (try store.keep(&(try index(&leaf, &.{unit})))).? };
     var caller = try G.Graph.init(a, .{ .params = &.{.bool_}, .result = null });
     try callAt(&caller, 1);
-    try callAt(&caller, 2); // deferred until after block 1
+    try callAt(&caller, 2);
     try jump(&caller);
     try callAt(&caller, 3);
     try callAt(&caller, 4);
@@ -258,12 +374,12 @@ test "growth charges copied storage and visits hot blocks first, then each block
     caller.begin(exit);
     caller.end(.{ .ret = null });
     var counts: Inline.Counts = .{};
-    const out = (try Inline.run(a, a, &caller, &(try index(&caller, &.{unit})), &r, false, &counts)).?;
+    const out = (try Inline.run(a, a, &caller, &(try index(&caller, &.{unit})), &r, .{}, &counts)).?;
     _ = try index(&out, &.{unit});
     try std.testing.expectEqual(6, r.requests);
     try std.testing.expectEqual(4, counts.spliced);
     try std.testing.expectEqual(2, counts.growth);
-    try std.testing.expectEqualSlices(u32, &.{ 2, 4 }, try remaining(&out, a));
+    try std.testing.expectEqualSlices(u32, &.{ 3, 4 }, try remaining(&out, a));
 }
 
 test "an incoming array's receipt splices only onto a slot whose stored layout is that array" {
@@ -301,7 +417,7 @@ test "an incoming array's receipt splices only onto a slot whose stored layout i
         const args: []const G.Value = &.{ slot, @fromBackingInt(0) };
         caller.end(.{ .ret = try caller.emit(G.status, .{ .call = .{ .callee = @fromBackingInt(0), .args = args, .site = here } }) });
         var counts: Inline.Counts = .{};
-        const out = try Inline.run(a, a, &caller, &(try index(&caller, &.{shape})), &r, false, &counts);
+        const out = try Inline.run(a, a, &caller, &(try index(&caller, &.{shape})), &r, .{}, &counts);
         if (named == 0) {
             try std.testing.expectEqual(1, out.?.item_bounds.items.len);
             _ = try index(&out.?, &.{shape});
@@ -360,7 +476,7 @@ test "a splice bounds runtime scratch without bounding a published address" {
     try caller.effect(.{ .call = .{ .callee = @fromBackingInt(0), .args = &.{out}, .site = null } });
     caller.end(.{ .ret = null });
     var counts: Inline.Counts = .{};
-    const spliced = (try Inline.run(a, a, &caller, &(try index(&caller, &.{shape})), &r, false, &counts)).?;
+    const spliced = (try Inline.run(a, a, &caller, &(try index(&caller, &.{shape})), &r, .{}, &counts)).?;
     _ = try index(&spliced, &.{shape});
     try std.testing.expect(spliced.slots.items[@backingInt(private)].bounded);
     try std.testing.expect(!spliced.slots.items[@backingInt(published)].bounded);

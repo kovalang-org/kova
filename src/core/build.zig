@@ -358,7 +358,12 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     }
     var workspace: @import("../checker/body_replay.zig").Workspace = .{};
     defer workspace.deinit();
-    for (jobs, 0..) |job, i| {
+    // Release builds a body's callees before it, so a deep call chain
+    // doesn't reach the build stack's cap and keep its calls there.
+    const order: []const u32 = if (ordered != null) try calleesFirst(a, p) else &.{};
+    for (0..jobs.len) |k| {
+        const i = if (ordered != null) order[k] else k;
+        const job = jobs[i];
         if (job.dev_operator) continue;
         if (try reuse(sink, job.name)) continue;
         if (ordered) |d| {
@@ -394,6 +399,62 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             try ctx.cleanup(sink, tmp, name, i);
         }
     }
+}
+
+/// Every entry, each after the entries its body calls (but along a cycle):
+/// the postorder of a depth-first walk of the plan's call edges from each
+/// entry in turn, with the bodies called from one site moved to the end.
+fn calleesFirst(a: A, p: *const plan.Plan) A.Error![]const u32 {
+    const count = p.entries.items.len;
+    const starts = try a.alloc(u32, count + 1);
+    @memset(starts, 0);
+    for (p.call_edges.items) |e| starts[e[0] + 1] += 1;
+    for (1..count + 1) |i| starts[i] += starts[i - 1];
+    const targets = try a.alloc(u32, p.call_edges.items.len);
+    const fill = try a.dupe(u32, starts[0..count]);
+    for (p.call_edges.items) |e| {
+        targets[fill[e[0]]] = e[1];
+        fill[e[0]] += 1;
+    }
+    const order = try a.alloc(u32, count);
+    var done: usize = 0;
+    // A body called from one site comes after everything else: its caller
+    // builds it on demand, knowing whether it will splice it.
+    var last = count;
+    const seen = try a.alloc(bool, count);
+    @memset(seen, false);
+    // Each frame is an entry and the next of its edges to follow.
+    var stack: std.ArrayList([2]u32) = .empty;
+    for (0..count) |root| {
+        if (seen[root]) continue;
+        seen[root] = true;
+        try stack.append(a, .{ @intCast(root), starts[root] });
+        while (stack.items.len != 0) {
+            const top = &stack.items[stack.items.len - 1];
+            if (top[1] == starts[top[0] + 1]) {
+                if (p.optimise.called_once and once(p.entries.items[top[0]])) {
+                    last -= 1;
+                    order[last] = top[0];
+                } else {
+                    order[done] = top[0];
+                    done += 1;
+                }
+                stack.items.len -= 1;
+                continue;
+            }
+            const next = targets[top[1]];
+            top[1] += 1;
+            if (seen[next]) continue;
+            seen[next] = true;
+            try stack.append(a, .{ next, starts[next] });
+        }
+    }
+    return order;
+}
+
+/// The program calls the entry from one site and reaches it no other way.
+fn once(entry: plan.Entry) bool {
+    return entry.calls == 1 and !entry.referenced;
 }
 
 fn walkShape(kind: Walk.Kind) G.Shape {
@@ -606,6 +667,9 @@ fn Demand(comptime Sink: type) type {
         /// One level past the cap builds only a body that calls no Kova body.
         levels: [depth_limit + 1]Level = @splat(.{}),
         store: Variant.Store,
+        /// The next build is for a call that may splice a body called only
+        /// there whatever its size (`Resolver.spliceOnce`).
+        once: bool = false,
 
         fn init(a: A, ctx: Compile, sink: Sink, names: []image.Name, shapes: []G.Shape) A.Error!*Self {
             const p = ctx.p;
@@ -636,6 +700,12 @@ fn Demand(comptime Sink: type) type {
             while (i < d.copies.len) : (i += 1) _ = try d.build(.{ .entry = d.copyId(i) });
         }
 
+        fn calledOnce(d: *const Self, e: G.Entry) bool {
+            const entries = d.ctx.p.entries.items;
+            const at = @backingInt(e);
+            return at < entries.len and once(entries[at]);
+        }
+
         fn copyId(d: *const Self, i: usize) G.Entry {
             return @fromBackingInt(@intCast(d.base + i));
         }
@@ -646,7 +716,7 @@ fn Demand(comptime Sink: type) type {
                 const stderr = std.debug.lockStderr(&buf);
                 defer std.debug.unlockStderr();
                 if (d.eligible.len != 0) stderr.file_writer.interface.print("opt copies: {d} kept, {d} cap refusals\n", .{ d.copies.len, d.copies.refused }) catch {};
-                stderr.file_writer.interface.print("opt variants: {d} kept, {d} / {d} units, {d} cap refusals, {d} payload bytes, {d} arena capacity\n", .{ d.store.kept, d.store.units, d.store.limit, d.store.capped, d.store.bytes, d.store.arena.queryCapacity() }) catch {};
+                stderr.file_writer.interface.print("opt variants: {d} kept, {d} / {d} units, {d} small units, {d} called-once units, {d} cap refusals, {d} payload bytes, {d} arena capacity\n", .{ d.store.kept, d.store.units, d.store.limit, d.store.unbudgeted, d.store.once_units, d.store.capped, d.store.bytes, d.store.arena.queryCapacity() }) catch {};
             }
             d.store.deinit();
             for (&d.levels) |*level| {
@@ -660,6 +730,7 @@ fn Demand(comptime Sink: type) type {
             demand: *Self,
             target: Inline.Target,
             nested_ns: u64 = 0,
+            once: bool = false,
 
             pub fn resolve(r: *Resolver, callee: Inline.Target) anyerror!?*const Variant.Variant {
                 const d = r.demand;
@@ -667,7 +738,16 @@ fn Demand(comptime Sink: type) type {
                 defer if (d.ctx.p.optimise.report) {
                     r.nested_ns += Opt.now() - start;
                 };
+                d.once = r.once;
+                r.once = false;
                 return d.build(callee);
+            }
+
+            /// The next callee resolved is for a call that splices it at
+            /// any size if the program calls it from there alone: then a
+            /// variant past the large size is kept for that splice.
+            pub fn spliceOnce(r: *Resolver, ok: bool) void {
+                r.once = ok;
             }
 
             pub fn prepare(r: *Resolver, a: A, ix: *Ix.Index) A.Error!?Specialise.Key {
@@ -702,6 +782,16 @@ fn Demand(comptime Sink: type) type {
                 return r.target == .entry and r.resultHome(r.target.entry);
             }
 
+            /// The program calls `e` from one site and reaches it no other way.
+            pub fn calledOnce(r: *const Resolver, e: G.Entry) bool {
+                return r.demand.calledOnce(e);
+            }
+
+            /// Whether the body being optimised is called once.
+            pub fn ownCalledOnce(r: *const Resolver) bool {
+                return r.target == .entry and r.demand.calledOnce(r.target.entry);
+            }
+
             pub fn codeParams(r: *const Resolver, e: G.Entry) []const G.Value {
                 const entries = r.demand.ctx.p.entries.items;
                 return if (@backingInt(e) < entries.len) entries[@backingInt(e)].code_params else &.{};
@@ -729,6 +819,8 @@ fn Demand(comptime Sink: type) type {
         };
 
         fn build(d: *Self, callee: Inline.Target) anyerror!?*const Variant.Variant {
+            const splice_once = d.once;
+            d.once = false;
             const p = d.ctx.p;
             const entries = p.entries.items;
             const closures = p.closures.items;
@@ -795,7 +887,7 @@ fn Demand(comptime Sink: type) type {
             const result_home = callee == .entry and @backingInt(callee.entry) < entries.len and entries[@backingInt(callee.entry)].result_home;
             if (callee == .entry and @backingInt(callee.entry) < d.accesses.len)
                 d.accesses[@backingInt(callee.entry)] = try ForwardSnapshots.summarise(tmp, &out, result_home, &resolve);
-            const whole = try d.store.keepForCall(&out, result_home);
+            const whole = try d.store.keepForCall(&out, splice_once and callee == .entry and d.calledOnce(callee.entry));
             const guard = if (whole == null and !Variant.fits(out.g) and p.optimise.passes.contains(.@"inline"))
                 try d.keepGuard(tmp, callee, &out, checker)
             else
