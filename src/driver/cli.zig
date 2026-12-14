@@ -9,6 +9,7 @@ const eq = std.mem.eql;
 const ShellArg = @import("test_replay.zig").Arg;
 const Target = @import("../target.zig").Target;
 const host = @import("../host/target.zig");
+const body_cache = @import("cache_options").body_store;
 
 /// The targets `--target` takes, as a fix lists them: every one for `check`, those `kova`
 /// here makes code for for `build`, and this machine's own for `run` and `test`, which run
@@ -62,6 +63,8 @@ pub const build_usage = usage: {
         \\into kova-out/<mode>/ beside `kova.toml` or the file; stdout lists their paths.
         \\
         \\  --release              optimize, reject warnings and skip automatic edits
+        \\
+    ++ (if (body_cache) "  --no-cache             bypass the development body cache\n" else "") ++
         \\  --sanitize[=thread]    use Clang sanitizers
         \\  --out-dir=DIR          write outputs directly into DIR, with no mode folder
         \\  --target=OS-ARCH       build for another platform, into kova-out/OS-ARCH/<mode>/.
@@ -99,7 +102,8 @@ pub const usage =
     \\  --apply=code,...               apply edits for named diagnostics; exit 1 if any error is left (`check`)
     \\  --name=NAME                    select tests with this exact name (`test`)
     \\  --list                         list selected tests without building (`test`)
-    \\  --no-cache                     run selected tests without the pass cache (`test`)
+    \\
+++ (if (body_cache) "  --no-cache                     bypass the body cache and, for `test`, the pass cache\n" else "  --no-cache                     run selected tests without the pass cache (`test`)\n") ++
     \\  --seed=N                       set the seed for simulated tests (`test`)
     \\  --sanitize[=thread]            use Clang sanitizers (`test`, `run`, `build`)
     \\  --out-dir=DIR                  write outputs directly into DIR (`build`)
@@ -178,7 +182,7 @@ const flags = [_]FlagSpec{
     .{ .name = "--release", .flag = .release, .on = build_commands },
     .{ .name = "--sanitize", .flag = .sanitize, .on = codegen_commands, .value = .optional },
     .{ .name = "--apply", .flag = .apply, .on = &.{.check}, .value = .yes },
-    .{ .name = "--no-cache", .flag = .fresh, .on = if (@import("cache_options").body_store) build_commands else &.{.@"test"} },
+    .{ .name = "--no-cache", .flag = .fresh, .on = if (body_cache) build_commands else &.{.@"test"} },
     .{ .name = "--seed", .flag = .seed, .on = &.{.@"test"}, .value = .yes },
     .{ .name = "--name", .flag = .name, .on = &.{ .@"test", .init }, .value = .yes },
     .{ .name = "--out-dir", .flag = .out_dir, .on = &.{.build}, .value = .yes },

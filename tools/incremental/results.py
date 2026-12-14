@@ -44,8 +44,9 @@ def dump(kova, pkg, form, *options, clean=True, std=None):
     """Input is disposable: development builds may format it or insert local types."""
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / 'results'
+        # Compare freshly computed results, not the same cached result on both sides.
         env = dict(os.environ, KOVA_INTERNAL_RESULT_HASHES=str(out), KOVA_INTERNAL_RESULT_HASHES_ONLY='1',
-                   KOVA_INTERNAL_CONTAIN='1')
+                   KOVA_INTERNAL_CONTAIN='1', KOVA_CACHE_VERIFY='1')
         if std:
             env['KOVA_INTERNAL_STD'] = str(std)
         p = subprocess.run([kova, form, '.', *options], cwd=pkg, env=env, capture_output=True, timeout=120)

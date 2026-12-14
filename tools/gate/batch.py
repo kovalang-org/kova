@@ -1204,8 +1204,8 @@ def batch(g):
     full = cfg.get('full')
 
     def case_lanes():
-        # Observe the ordinary pass, including lowering, without a second corpus run.
-        contain = {'KOVA_INTERNAL_CONTAIN': '1'}
+        # Audit the ordinary pass, including lowering. Recompute hits so no cached body skips the audit.
+        contain = {'KOVA_INTERNAL_CONTAIN': '1', 'KOVA_CACHE_VERIFY': '1'}
         lanes = [Lane('cases', executable, 18, env=contain)]
         if 'sanitized-runtime' in runs:
             lanes.append(Lane('sanitized-runtime', sanitized_cases(executable, cfg['sanitized_filter'], changed,

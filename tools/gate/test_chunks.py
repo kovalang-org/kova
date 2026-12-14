@@ -148,6 +148,9 @@ class Chunks(unittest.TestCase):
             (root / 'tests/cases/programs/hello/expected.txt').write_text('pass  main.test.kova "test"\n')
             gate, lanes = self.run_batch(root)
             self.assertEqual(set(lanes), {'cases', 'cases-diagnostics', 'checking-heap'})
+            for name in ('cases', 'cases-diagnostics'):
+                self.assertEqual(lanes[name].env['KOVA_INTERNAL_CONTAIN'], '1')
+                self.assertEqual(lanes[name].env.get('KOVA_CACHE_VERIFY'), '1')
             self.assertEqual(gate.targets, ['linux-arm64', 'macos-arm64'])
             # main: the macOS lane over its sample, the others whole.
             self.assertEqual({c.args[1]: c.kwargs['sample'] for c in gate.target_calls},

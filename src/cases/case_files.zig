@@ -397,6 +397,7 @@ pub fn caseEnv(arena: Allocator, io: Io, env: *const std.process.Environ.Map, ca
         .dir => |dir| try case_env.put("LIBRARY_PATH", if (env.get("LIBRARY_PATH")) |p| try std.fmt.allocPrint(arena, "{s}:{s}", .{ dir, p }) else dir),
         .failed => |why| return .{ .failed = why },
     };
+    // Run every test, but keep the compiler's body cache policy.
     try case_env.put("KOVA_TEST_FRESH", "1");
     // Wall-time progress notices would make stderr depend on machine load. A case
     // testing the notices sets its own interval in tests.txt.

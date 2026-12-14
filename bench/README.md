@@ -101,6 +101,11 @@ What the other lanes read from the archive is copied into [frozen/oracle](frozen
 
 [Core SSA through LLVM](core-llvm.md) is a separate runtime comparison with the frozen C reference; it uses the internal IR oracle, not a supported build mode.
 
+## Development compile rows
+
+- **Body cache off:** `build_cost.py` sets `KOVA_CACHE=0` for both cold and edit rows, including `baseline_pair.py` and `targets.py`. These rows compare compile cost without body reuse, even across compilers with different defaults.
+- **Compiler default:** the [build comparison](build_compare/README.md) (`run.py`, `swarm.py`) measures ordinary development builds and tests with the body cache on when `KOVA_CACHE` is unset. Builds to prepare binaries for runtime measurements are not timed as development compile rows.
+
 ## Development route parity
 
 The [development runtime results](dev-parity.md) pair the core route with the compiler's earlier back end, built into one compiler; they are a record, not a running check. [`baseline_pair.py`](#baseline-pair) compares with the frozen baseline.

@@ -202,6 +202,9 @@ def plan(lane, tier, cache, name, spec, conf, work):
         kova = conf['kova' if lane == 'native' else 'pair']
         argv = [kova, 'build', *(['--release'] if release else []), *build_output_flags(kova), str(src)]
         env.update(XDG_CACHE_HOME=str(work / 'cache'))
+        if not release:
+            # Compare development compile costs independently of body reuse and compiler defaults.
+            env['KOVA_CACHE'] = '0'
         if lane == 'base':
             # A build-only comparison can use a compiler from before automatic I/O was the default.
             env['KOVA_INTERNAL_IO_SELECT'] = 'auto'

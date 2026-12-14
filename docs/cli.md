@@ -104,7 +104,7 @@ There are two modes. No flag is development; `--release` is the production build
 | `--release` | all four | release mode (above) |
 | `--name=NAME` | `test` | select tests with this exact name, including matches in different modules |
 | `--list` | `test` | list the selected test files and names without building or running them |
-| `--no-cache` | `test` | run every selected test without reading or writing cached passes |
+| `--no-cache` | all four with body cache support; otherwise `test` | skip the body cache and the fallback standard library declarations cache; `test` also skips the pass cache |
 | `--seed=N` | `test` | run each test that takes `sim: testing::World` with seed `N`, which a failing one prints (`kova doc tests#seeds`) |
 | `--sanitize` | `test`, `run`, `build` | link with Clang's AddressSanitizer, LeakSanitizer and UBSan |
 | `--sanitize=thread` | `test`, `run`, `build` | link with ThreadSanitizer instead |
@@ -116,7 +116,7 @@ There are two modes. No flag is development; `--release` is the production build
 
 - Sanitizers need `clang`. `test` and `run` execute the sanitized program; `build` only writes it. On macOS, Apple's AddressSanitizer has no LeakSanitizer, so `--sanitize` reports no leaks there.
 - `--apply` repeats check-and-edit for up to 50 passes and prints what it applied, each diagnostic of a named code that is left, and a summary such as `passes 2, applied 6, left 0, 2 other errors`, counting the errors of other codes the last check found. It edits files even with `--release`. It exits 1 while any error is left, of a named code or another, as `kova check` would; 0 means the files check clean. Example: `kova check --apply=untyped-local,own-missing`
-- Environment: `CC` picks the system C compiler (`kova doc c-abi#linking`). `KOVA_CACHE_MIB` sets the machine cache budget in MiB (default 5120); evicted dependencies are fetched again. `KOVA_TEST_FRESH=1` disables pass caching like `kova test --no-cache`.
+- Environment: `CC` picks the system C compiler (`kova doc c-abi#linking`). `KOVA_CACHE=0` turns off the default development body cache and the fallback standard library declarations cache. A build still uses the prebuilt declarations when available. `KOVA_CACHE_MIB` sets the machine cache budget in MiB (default 5120); evicted dependencies are fetched again. `KOVA_TEST_FRESH=1` skips only the test-pass cache.
 
 ## Release settings
 

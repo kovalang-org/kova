@@ -1,4 +1,4 @@
-//! Optional, machine-wide store for immutable per-body results. The caller keys
+//! Machine-wide store for immutable per-body results. The caller keys
 //! every input, including the compiler identity. One handle per thread and build.
 const std = @import("std");
 const quota = @import("cache_quota.zig");
@@ -17,6 +17,10 @@ comptime {
         std.debug.assert(miss == c.KSTASH_MISS);
         std.debug.assert(max_value == c.KSTASH_MAX_VALUE);
     }
+}
+
+pub fn enabledByEnv(env: *const std.process.Environ.Map) bool {
+    return !std.mem.eql(u8, env.get("KOVA_CACHE") orelse "", "0");
 }
 
 pub const Stats = struct {
@@ -63,10 +67,7 @@ pub const Store = struct {
 
     /// `fresh` is the command's --no-cache. Explicit opt-out wins over verification.
     pub fn forBuild(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, fresh: bool) Store {
-        if (!linked or fresh) return .{};
-        const flag = env.get("KOVA_CACHE") orelse "";
-        const verify = std.mem.eql(u8, env.get("KOVA_CACHE_VERIFY") orelse "", "1");
-        if (std.mem.eql(u8, flag, "0") or (!verify and !std.mem.eql(u8, flag, "1"))) return .{};
+        if (!linked or fresh or !enabledByEnv(env)) return .{};
         const budget = quota.bytes(env, .bodies);
         if (budget < min_budget) return .{};
         // The case runner links each case's directory to the shared one. Give
@@ -74,7 +75,7 @@ pub const Store = struct {
         const path = (@import("deps.zig").cacheDir(arena, io, env, "bodies") catch null) orelse return .{};
         const root = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch return .{};
         var store = open(root, budget);
-        store.verify = verify;
+        store.verify = std.mem.eql(u8, env.get("KOVA_CACHE_VERIFY") orelse "", "1");
         return store;
     }
 
@@ -261,7 +262,7 @@ test "staging bounds empty values and leaves room for a full record" {
     try std.testing.expectEqual(1, b.n);
 }
 
-test "body store: opt-in, sharing, packed hits and verification" {
+test "body store: default on, opt-outs, sharing, packed hits and verification" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -271,12 +272,12 @@ test "body store: opt-in, sharing, packed hits and verification" {
     var env = std.process.Environ.Map.init(a);
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try env.put("XDG_CACHE_HOME", root);
-    try t.expect(Store.forBuild(a, t.io, &env, false).handle == null);
     try env.put("KOVA_CACHE_VERIFY", "1");
     try t.expect(Store.forBuild(a, t.io, &env, true).handle == null);
     try env.put("KOVA_CACHE", "0");
     try t.expect(Store.forBuild(a, t.io, &env, false).handle == null);
-    try env.put("KOVA_CACHE", "1");
+    _ = env.swapRemove("KOVA_CACHE");
+    _ = env.swapRemove("KOVA_CACHE_VERIFY");
     try env.put("KOVA_CACHE_MIB", "0");
     try t.expect(Store.forBuild(a, t.io, &env, false).handle == null);
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "kova", .{}));
@@ -307,7 +308,6 @@ test "body store: opt-in, sharing, packed hits and verification" {
     try t.expectEqual(Stats{}, disabled.stats());
 
     try env.put("KOVA_CACHE_MIB", "1280");
-    try env.put("KOVA_CACHE_VERIFY", "0");
     var writer = Store.forBuild(a, t.io, &env, false);
     defer writer.close();
     try t.expectEqual(linked, writer.handle != null);
@@ -346,7 +346,14 @@ test "body store: opt-in, sharing, packed hits and verification" {
     try tmp.dir.createDirPath(t.io, "case/kova");
     try tmp.dir.symLink(t.io, "../../kova/bodies", "case/kova/bodies", .{ .is_directory = true });
     try env.put("XDG_CACHE_HOME", try std.fs.path.join(a, &.{ root, "case" }));
-    _ = env.swapRemove("KOVA_CACHE");
+    try env.put("KOVA_CACHE", "yes");
+    {
+        var reuse = Store.forBuild(a, t.io, &env, false);
+        defer reuse.close();
+        try t.expectEqual(3, try reuse.getMany(&keys, out, &lens, &check));
+        try t.expectEqualSlices(u32, &.{ 0, miss, 3 }, &lens);
+        try t.expectEqual(0, check.calls);
+    }
     try env.put("KOVA_CACHE_VERIFY", "1");
     var reader = Store.forBuild(a, t.io, &env, false);
     defer reader.close();

@@ -47,6 +47,10 @@ class BuildCostTest(unittest.TestCase):
             self.assertFalse(Path(cold['env']['XDG_CACHE_HOME']).exists())
             self.assertNotIn('HOME', cold['env'])
             self.assertNotIn('KOVA_INTERNAL_IO_SELECT', cold['env'])
+            self.assertNotIn('KOVA_CACHE', cold['env'])
+            for lane in ('native', 'base'):
+                dev = cost.plan(lane, 'dev', 'cold', '10k', spec, dict(conf, pair='/bin/base'), root / lane)
+                self.assertEqual(dev['env']['KOVA_CACHE'], '0')
             self.assertEqual(warm['steps'][0]['argv'][:3], ['/bin/kova', 'build', '--release'])
             self.assertEqual(warm['env']['XDG_CACHE_HOME'], str(work / 'cache'))
             self.assertEqual(main.read_text(), before.replace('var score: u64 = 1', 'var score: u64 = 2', 1))

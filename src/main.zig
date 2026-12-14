@@ -390,7 +390,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     if (args.len == cmd_at) return showUsage(out, null, 0);
 
     const std_units = @import("driver/std_units.zig");
-    std_units.images = .{ .installed = true, .cache = !eq(u8, env.get("KOVA_CACHE") orelse "", "0") };
+    std_units.images = .{ .installed = true, .cache = @import("body_store.zig").enabledByEnv(env) };
     const word = args[cmd_at];
     if (eq(u8, word, "--internal-std-pack")) return @import("driver/std_pack.zig").write(arena, io, env, err_out, args[cmd_at + 1 ..]);
     if (eq(u8, word, "--internal-std-prefix-image")) return @import("driver/std_units.zig").writePrefixImage(arena, io, env, args[cmd_at + 1 ..]);

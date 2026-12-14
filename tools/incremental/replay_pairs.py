@@ -690,7 +690,7 @@ def main():
     if args.mode == 'fragment-probe':
         return fragment_probe(args.kova)
     if args.mode == 'suite':
-        # The differential counts matching keys even with no store linked.
+        # Require real store hits before comparing keys and results.
         cache_probe(args.kova)
     total = stale = hits = 0
 
@@ -725,7 +725,7 @@ def main():
     # fresh result: a store that took none observed nothing. A replaced std
     # keeps fine keys alone.
     world = sum(results.observed)
-    store = os.environ.get('KOVA_CACHE') == '1' or os.environ.get('KOVA_CACHE_VERIFY') == '1'
+    store = os.environ.get('KOVA_CACHE') != '0'
     std_only = args.mode == 'mutations' and args.std
     print(f'incremental: {total} pairs, {hits} hits, {stale} stale, {world} world hits')
     return int(not total or (not hits and not std_only) or stale != 0 or (store and not world and not std_only))
