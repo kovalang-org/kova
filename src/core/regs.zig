@@ -36,6 +36,9 @@ pub const Class = enum(u1) { gpr, vec };
 pub const Convention = struct {
     args: [2][]const PReg,
     result: [2]PReg,
+    /// A result of several lanes (`G.Shape.results`): each lane in the next
+    /// register of its class.
+    results: [2][]const PReg = .{ &.{}, &.{} },
 
     pub fn arg(c: Convention, class: Class, n: usize) PReg {
         return c.args[@backingInt(class)][n];
@@ -43,6 +46,15 @@ pub const Convention = struct {
 
     pub fn resultOf(c: Convention, class: Class) PReg {
         return c.result[@backingInt(class)];
+    }
+
+    /// The register of each lane of a result of several lanes.
+    pub fn resultLanes(c: Convention, lanes: []const Class, out: []PReg) void {
+        var next: [2]u8 = .{ 0, 0 };
+        for (lanes, out) |class, *r| {
+            r.* = c.results[@backingInt(class)][next[@backingInt(class)]];
+            next[@backingInt(class)] += 1;
+        }
     }
 };
 

@@ -1355,7 +1355,7 @@ const Simplify = struct {
                 s.counts.resolved += 1;
                 return .{ .jump = .{ .to = if (holds) c.success else c.failure } };
             },
-            .ret, .panic => return old,
+            .ret, .ret_lanes, .panic => return old,
         }
     }
 
@@ -1849,7 +1849,7 @@ const Simplify = struct {
                     if (s.testFact(v, .{ .cond = s.value(br.cond), .yes = at == br.yes }, exact)) |k| return k;
                 },
                 .jump, .check, .switch_ => {},
-                .ret, .panic => unreachable,
+                .ret, .ret_lanes, .panic => unreachable,
             }
             at = p;
         }

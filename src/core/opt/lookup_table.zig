@@ -79,8 +79,8 @@ const Byte = packed struct(u32) {
 const Lane = struct { offset: u32, bytes: u32, ty: ?G.Ty };
 /// The key: an unsigned scalar input, or one read at `offset` of an input address.
 const KeySource = struct { param: u32, offset: ?u32, ty: G.Ty };
-/// One evaluation's result: the result home's bytes, or the returned value.
-const Row = union(enum) { home: []const Byte, value: Abs };
+/// One evaluation's result: the result home's bytes, or the returned lanes.
+const Row = union(enum) { home: []const Byte, value: [G.Leaves.max]Abs };
 
 const Bail = error{Bail} || A.Error;
 
@@ -102,7 +102,7 @@ const Eval = struct {
     /// What the result home's writes cover, over every evaluation.
     lanes: std.ArrayList(Lane) = .empty,
     texts: std.ArrayList([]const u8) = .empty,
-    returned: Abs = .unset,
+    returned: [G.Leaves.max]Abs = @splat(.unset),
     /// The result home was written in this evaluation: the key is read
     /// first, as the new body reads it, in case the home overlaps its input.
     wrote_home: bool = false,
@@ -216,7 +216,11 @@ const Eval = struct {
                 .ret => |r| {
                     if (e.result_home) {
                         if (r != null and r.? != @as(G.Value, @fromBackingInt(0))) return error.Bail;
-                    } else e.returned = try e.get(r orelse return error.Bail);
+                    } else e.returned[0] = try e.get(r orelse return error.Bail);
+                    return;
+                },
+                .ret_lanes => |values| {
+                    for (values, e.returned[0..values.len]) |v, *x| x.* = try e.get(v);
                     return;
                 },
                 .check, .panic => return error.Bail,
@@ -298,7 +302,8 @@ const Eval = struct {
             const at = addr.addr;
             return e.keyValue(.{ .param = at.region - e.regions(), .offset = at.offset, .ty = ty });
         };
-        return switch (try readBytes(bytes)) {
+        // Bytes no write reached, as an absent optional's payload, read as zero.
+        return switch (try readLane(bytes)) {
             .int => |x| .{ .int = canonical(ty, x) },
             else => |x| x,
         };
@@ -496,7 +501,7 @@ fn tabulate(a: A, g: *const G.Graph, result_home: bool) Bail!?G.Graph {
         row.* = try e.output();
     }
 
-    const columns: []const Lane = if (result_home) try homeColumns(a, e.lanes.items) else &.{.{ .offset = 0, .bytes = g.shape.result.?.bytes(), .ty = g.shape.result }};
+    const columns: []const Lane = if (result_home) try homeColumns(a, e.lanes.items) else try laneColumns(a, g.shape);
     if (columns.len == 0) return null;
 
     // Rows: every key a byte holds, or the keys up to the largest compared
@@ -506,7 +511,7 @@ fn tabulate(a: A, g: *const G.Graph, result_home: bool) Bail!?G.Graph {
     for (0..all_rows) |r| {
         const row = if (r <= top) rows[r] else default.?;
         for (columns, 0..) |lane, c| cells[r * columns.len + c] = switch (row) {
-            .value => |v| v,
+            .value => |v| v[c],
             .home => |home| try readLane(home[lane.offset..][0..lane.bytes]),
         };
     }
@@ -595,7 +600,17 @@ fn tabulate(a: A, g: *const G.Graph, result_home: bool) Bail!?G.Graph {
         const home: G.Value = @fromBackingInt(0);
         for (columns, values) |lane, v| try out.effect(.{ .store = .{ .pointer = try offset(&out, home, lane.offset), .value = v } });
         out.end(.{ .ret = if (g.shape.result != null) home else null });
-    } else out.end(.{ .ret = values[0] });
+    } else out.end(if (values.len == 1) .{ .ret = values[0] } else .{ .ret_lanes = values });
+    return out;
+}
+
+/// A returned value's columns: one per lane.
+fn laneColumns(a: A, shape: G.Shape) A.Error![]const Lane {
+    const out = try a.alloc(Lane, 1 + shape.results.len);
+    for (out, 0..) |*lane, i| {
+        const ty = if (i == 0) shape.result.? else shape.results[i - 1];
+        lane.* = .{ .offset = 0, .bytes = ty.bytes(), .ty = ty };
+    }
     return out;
 }
 

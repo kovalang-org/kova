@@ -13,7 +13,12 @@ pub const Set = struct {
     witnesses: []const image.Name = &.{},
     outlines: []const image.Name,
     closures: []const image.Name,
+    /// Each private entry's shape as its body and calls are emitted: with its
+    /// transported homes as lanes (`transport.zig`).
     shapes: []const G.Shape,
+    /// The shapes translation writes calls and entries with; `shapes` where
+    /// nothing is transported.
+    logical: []const G.Shape = &.{},
     import_shapes: []const G.Shape,
     pic: bool,
     hosted: bool,

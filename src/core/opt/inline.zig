@@ -427,7 +427,7 @@ fn admit(call: Call, large: bool, inputs: *const Inputs, resolver: anytype, budg
 }
 
 fn sameShape(a: G.Shape, b: G.Shape) bool {
-    if (a.params.len != b.params.len or a.foreign or b.foreign or !std.meta.eql(a.result, b.result)) return false;
+    if (a.params.len != b.params.len or a.foreign or b.foreign or !std.meta.eql(a.result, b.result) or a.results.len != b.results.len) return false;
     for (a.params, b.params) |x, y| if (!std.meta.eql(x, y)) return false;
     return true;
 }
@@ -562,6 +562,8 @@ fn emit(a: A, strings: A, ix: *const Ix.Index, cuts: []Cut) A.Error!G.Graph {
     const heads = w.m.blocks;
     const tails = try a.alloc(G.Block, heads.len);
     var pending: []Cut = cuts;
+    // A spliced call's later result lanes are its suffix's later parameters.
+    var lanes: Lanes = .{};
     for (ix.rpo) |b| {
         try w.addBlock(b, &.{});
         var tail = heads[n(b)];
@@ -581,13 +583,16 @@ fn emit(a: A, strings: A, ix: *const Ix.Index, cuts: []Cut) A.Error!G.Graph {
         while (pending.len != 0 and pending[0].block == b) : (pending = pending[1..]) {
             const cut = pending[0];
             w.m.blocks = tails; // checked_at names the block still ending in the check
-            for (old.insts.items[i..cut.inst]) |*inst| try w.write(inst.result, &inst.op);
+            for (old.insts.items[i..cut.inst]) |*inst| if (!lanes.bind(&w.m, &w.g, inst)) try w.write(inst.result, &inst.op);
             try splice(&w.g, &w.m, strings, cut);
-            if (old.insts.items[cut.inst].result) |r| w.bind(r, w.g.param(cut.suffix, 0));
+            if (old.insts.items[cut.inst].result) |r| {
+                w.bind(r, w.g.param(cut.suffix, 0));
+                try lanes.put(a, r, cut.suffix);
+            }
             i = cut.inst + 1;
         }
         w.m.blocks = tails;
-        for (old.insts.items[i .. basic.start + basic.count]) |*inst| try w.write(inst.result, &inst.op);
+        for (old.insts.items[i .. basic.start + basic.count]) |*inst| if (!lanes.bind(&w.m, &w.g, inst)) try w.write(inst.result, &inst.op);
         w.m.blocks = heads; // incoming edges go to the original block's head
         try w.end(basic.term.?, &.{});
     }
@@ -602,8 +607,31 @@ fn layoutCut(g: *G.Graph, cut: *Cut, result: ?G.Ty) A.Error!void {
         const p = callee.basic(cb).params;
         _ = try g.blockWith(callee.types.items[p.start..][0..p.len]);
     }
-    cut.suffix = if (result) |ty| try g.blockWith(&.{ty}) else try g.block();
+    // Every result lane of the callee, the first the call's own.
+    const lanes = callee.shape.results;
+    var params: [G.Leaves.max]G.Ty = undefined;
+    params[0] = result orelse callee.shape.result orelse undefined;
+    @memcpy(params[1..][0..lanes.len], lanes);
+    cut.suffix = if (result != null or lanes.len != 0) try g.blockWith(params[0 .. 1 + lanes.len]) else try g.block();
 }
+
+/// By spliced call, in the IDs of the body it was in: its suffix, whose
+/// parameters are the result's lanes.
+const Lanes = struct {
+    suffixes: std.AutoHashMapUnmanaged(G.Value, G.Block) = .empty,
+
+    fn put(l: *Lanes, a: A, call: G.Value, suffix: G.Block) A.Error!void {
+        try l.suffixes.put(a, call, suffix);
+    }
+
+    /// A later lane of a spliced call: the suffix's parameter, bound in `m`.
+    fn bind(l: *const Lanes, m: *R.Map, g: *const G.Graph, inst: *const G.Inst) bool {
+        if (inst.op != .call_lane or l.suffixes.count() == 0) return false;
+        const suffix = l.suffixes.get(inst.op.call_lane.call) orelse return false;
+        m.values[n(inst.result.?)] = g.param(suffix, inst.op.call_lane.index);
+        return true;
+    }
+};
 
 fn splice(g: *G.Graph, parent: *R.Map, strings: A, cut: Cut) A.Error!void {
     const v = cut.variant;
@@ -630,6 +658,7 @@ fn splice(g: *G.Graph, parent: *R.Map, strings: A, cut: Cut) A.Error!void {
         for (0..p.len) |k| map.values[p.start + k] = g.param(into, k);
     }
     const heads = map.blocks;
+    var lanes: Lanes = .{};
     var children: []Cut = if (cut.late) |late| late.children else &.{};
     var redirects = if (cut.late) |late| late.redirects else &.{};
     const tails = if (children.len == 0) heads else try g.a.dupe(G.Block, heads);
@@ -664,9 +693,13 @@ fn splice(g: *G.Graph, parent: *R.Map, strings: A, cut: Cut) A.Error!void {
                 const child = children[0];
                 children = children[1..];
                 try splice(g, &map, strings, child);
-                if (inst.result) |r| map.values[n(r)] = g.param(child.suffix, 0);
+                if (inst.result) |r| {
+                    map.values[n(r)] = g.param(child.suffix, 0);
+                    try lanes.put(g.a, r, child.suffix);
+                }
                 continue;
             }
+            if (lanes.bind(&map, g, &inst)) continue;
             op = try G.mapOp(op, &map, g.a);
             switch (op) {
                 .ptr_add => |*add| if (v.early_items.len != 0) if (earlyItems(v, inst.result.?)) |desc| {
@@ -687,6 +720,7 @@ fn splice(g: *G.Graph, parent: *R.Map, strings: A, cut: Cut) A.Error!void {
             .ret => |r| {
                 if (r) |value| try g.jumpWith(cut.suffix, &.{value}) else g.end(.{ .jump = .{ .to = cut.suffix } });
             },
+            .ret_lanes => |values| try g.jumpWith(cut.suffix, values),
             else => {
                 if (term == .panic) {
                     if (term.panic.site.inherited and explicit(site)) term.panic.site = site.?;

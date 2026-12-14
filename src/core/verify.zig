@@ -610,6 +610,13 @@ pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, im
                     require(std.meta.eql(shape.result, out) and shape.params.len == c.args.len);
                     for (shape.params, c.args) |wanted, arg| require(same(wanted, v.use(arg)));
                 },
+                // Another lane of a call's result, after the call.
+                .call_lane => |c| {
+                    _ = v.use(c.call);
+                    const call = v.op(c.call, .call) orelse fail("a call lane of no call");
+                    const results = entries[n(call.callee)].results;
+                    require(c.index >= 1 and c.index <= results.len and std.meta.eql(results[c.index - 1], out.?));
+                },
             }
             v.order += 1;
         }
@@ -620,7 +627,11 @@ pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, im
             },
             .branch => |br| require(v.use(br.cond) == .bool_),
             .switch_ => |sw| if (!validSwitch(sw, v.use(sw.value))) return error.InvalidEdge,
-            .ret => |ret| require(std.meta.eql(g.shape.result, if (ret) |id| @as(?G.Ty, v.use(id)) else null)),
+            .ret => |ret| require(g.shape.results.len == 0 and std.meta.eql(g.shape.result, if (ret) |id| @as(?G.Ty, v.use(id)) else null)),
+            .ret_lanes => |lanes| {
+                require(lanes.len == g.shape.results.len + 1 and std.meta.eql(g.shape.result, v.use(lanes[0])));
+                for (lanes[1..], g.shape.results) |lane, ty| require(std.meta.eql(ty, v.use(lane)));
+            },
             .panic => |p| switch (p.reason) {
                 .index => |idx| require(same(v.pair(idx), G.word)),
                 .slice => |s| v.slice(s),

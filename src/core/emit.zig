@@ -200,7 +200,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 }
                 try e.jump(f.failure, .above);
             },
-            .parameter => {},
+            .parameter, .call_part => {},
             .imm, .address => try e.materialize(i.op, dst, m.types.items[@backingInt(i.dst.?.value)]),
             .lifetime => |life| if (!m.slots[@backingInt(life.slot)].bounded) {
                 const s = m.slots[@backingInt(life.slot)];
@@ -514,7 +514,7 @@ fn canonicalResult(m: *const M.Func, i: M.Inst) bool {
         .imm, .set_site, .compare, .load, .stack_parameter, .exit_overflow, .exit_alu, .byte_swap => return true,
         // A private body's caller and callee keep their values canonical.
         .parameter => return !m.c_entry,
-        .call => return true,
+        .call, .call_part => return true,
         // Canonical in, canonical out.
         .scalar_select => return true,
         .alu => |op| if (op == .bit_and or op == .bit_or or op == .bit_xor) return true,

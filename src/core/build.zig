@@ -25,6 +25,7 @@ const A = std.mem.Allocator;
 
 const Bindings = @import("bindings.zig");
 const Opt = @import("opt/pipeline.zig");
+const Transport = @import("transport.zig");
 const Inline = @import("opt/inline.zig");
 const LeadingGuard = @import("opt/leading_guard.zig");
 const ForwardSnapshots = @import("opt/forward_snapshots.zig");
@@ -149,7 +150,15 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         defer std.debug.unlockStderr();
         optimiser.write(&stderr.file_writer.interface) catch {};
     };
-    var bindings: Bindings.Set = .{ .private = names[0..base], .imports = imports, .callbacks = callbacks, .witnesses = witnesses, .outlines = outlines, .closures = closures, .shapes = shapes[0..base], .import_shapes = import_shapes, .pic = p.system_link, .hosted = p.hosted() };
+    // Transported entries' bodies and calls take their physical shapes.
+    const logical = if (p.optimise.transport) logical: {
+        const copy = try a.dupe(G.Shape, shapes[0..base]);
+        for (shapes[0..jobs.len]) |*s| if (s.transport) |t| {
+            s.* = try t.physical(a, s.*);
+        };
+        break :logical copy;
+    } else &.{};
+    var bindings: Bindings.Set = .{ .logical = logical, .private = names[0..base], .imports = imports, .callbacks = callbacks, .witnesses = witnesses, .outlines = outlines, .closures = closures, .shapes = shapes[0..base], .import_shapes = import_shapes, .pic = p.system_link, .hosted = p.hosted() };
     const ctx: Compile = .{ .p = p, .optimiser = if (optimiser.config.on()) &optimiser else null, .work = &work, .bindings = &bindings, .operators = &operators };
     const ordered = if (p.release and (specialise or p.optimise.passes.contains(.@"inline"))) try Demand(@TypeOf(sink)).init(a, ctx, sink, names, shapes) else null;
     defer if (ordered) |d| d.deinit();
@@ -199,7 +208,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             try ctx.body(sink, &g, plan.startup_name, .link_visible);
         }
     } else if (!p.library and !p.building_pack) {
-        const shape = shapes[0];
+        const shape = jobs[0].shape.?;
         const seeded = p.pack_seed or if (p.module.hashing) |h| p.index.contains(h.seed) or p.index.contains(h.bytes) else false;
         if (p.hosted_program) {
             // The hosted helper starts the runtime and owns the argv words; the
@@ -610,14 +619,14 @@ const Compile = struct {
         // and, when a pass edited it, the optimised one; only the action
         // audit, allocation check and trace-line rule stay Debug/-Dverify-lowered.
         const checker: Checker = .{ .c = c, .name = name };
-        const ix = try checker.verify(g, null);
+        const ix = try checker.transported(g);
         const out = if (c.optimiser) |o| out: {
             if (!o.config.dev_operators) break :out (try o.run(c.work, ix, checker, {})).g;
             if (c.p.operators.items.len == 0) break :out g;
             if (try @import("../result_hashes.zig").noteOperators(c.p, name, g) and try reuse(sink, name)) return;
             if (!Inline.hasOperatorCandidate(g, c.operators)) break :out g;
             break :out (try o.run(c.work, ix, checker, c.operators)).g;
-        } else g;
+        } else ix.g;
         try sink.body(out, name, visibility, c.bindings.*, c.p);
     }
 
@@ -626,11 +635,30 @@ const Compile = struct {
         name: image.Name,
 
         pub fn verify(k: Checker, g: *const G.Graph, pass: ?[]const u8) !@import("index.zig").Index {
+            return k.verifyWith(g, pass, k.c.bindings.shapes);
+        }
+
+        /// Verify a translated body, then give its transported form, verified,
+        /// whose index every later step takes (`transport.zig`).
+        fn transported(k: Checker, g: *const G.Graph) !@import("index.zig").Index {
+            const b = k.c.bindings;
+            if (b.logical.len == 0) return k.verify(g, null);
+            // A checked compiler verifies the translation itself first; the
+            // transported graph holds every row of it, verified as its own.
+            const translated: ?@import("index.zig").Index = if (Opt.verify_each) try k.verifyWith(g, null, b.logical) else null;
+            // In the translation's arena, which outlives the body's passes.
+            const out = try g.a.create(G.Graph);
+            out.* = (try Transport.rewrite(g.a, g, b.logical)) orelse return translated orelse k.verify(g, null);
+            // A rebuilt entry keeps no projection identities, as after a pass.
+            return k.verifyWith(out, if (g.shape.transport != null) "transport" else null, b.shapes);
+        }
+
+        fn verifyWith(k: Checker, g: *const G.Graph, pass: ?[]const u8, shapes: []const G.Shape) !@import("index.zig").Index {
             const v = @import("verify.zig");
             const b = k.c.bindings;
             v.after_pass = pass;
             defer v.after_pass = null;
-            return v.indexed(k.name, g, b.shapes, b.import_shapes, b.callbacks.len, b.outlines.len, b.closures.len, b.witnesses.len) catch |err| switch (err) {
+            return v.indexed(k.name, g, shapes, b.import_shapes, b.callbacks.len, b.outlines.len, b.closures.len, b.witnesses.len) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidBounds => v.fail("item access outside its bounds witness"),
                 error.InvalidEdge => v.fail("jump arguments do not match the target's parameters"),
@@ -774,7 +802,7 @@ fn Demand(comptime Sink: type) type {
                 const at = @backingInt(e);
                 const source = if (at < d.base) at else if (at - d.base < d.copies.len) @backingInt(d.copies.items[at - d.base].callee) else return false;
                 const entries = d.ctx.p.entries.items;
-                return source < entries.len and entries[source].result_home;
+                return source < entries.len and entries[source].homeLane();
             }
 
             /// Whether the body being optimised takes a hidden result home.
@@ -881,10 +909,10 @@ fn Demand(comptime Sink: type) type {
                 return null;
             }
             const checker: Compile.Checker = .{ .c = d.ctx, .name = name };
-            const ix = try checker.verify(&g, null);
+            const ix = try checker.transported(&g);
             var resolve: Resolver = .{ .demand = d, .target = callee };
             var out = try d.ctx.optimiser.?.run(&level.passes, ix, checker, &resolve);
-            const result_home = callee == .entry and @backingInt(callee.entry) < entries.len and entries[@backingInt(callee.entry)].result_home;
+            const result_home = callee == .entry and resolve.resultHome(callee.entry);
             if (callee == .entry and @backingInt(callee.entry) < d.accesses.len)
                 d.accesses[@backingInt(callee.entry)] = try ForwardSnapshots.summarise(tmp, &out, result_home, &resolve);
             const whole = try d.store.keepForCall(&out, splice_once and callee == .entry and d.calledOnce(callee.entry));
@@ -911,7 +939,7 @@ fn Demand(comptime Sink: type) type {
             const p = d.ctx.p;
             if (callee != .entry or @backingInt(callee.entry) >= p.entries.items.len) return null;
             const entry = p.entries.items[@backingInt(callee.entry)];
-            if (entry.result_home or entry.yielded != null or entry.handoff != null) return null;
+            if (entry.homeLane() or entry.yielded != null or entry.handoff != null) return null;
             const facts = p.module.functionAt(entry.function).body.facts orelse return null;
             const graph = (try LeadingGuard.build(a, ix, callee.entry, facts, p.module.typeDecls())) orelse return null;
             const verified = try checker.verify(&graph, "leading guard");
@@ -1143,6 +1171,7 @@ const Native = struct {
             .shifted_operands = p.release,
             .block_layout = p.release,
             .read_seed = !p.library,
+            .shapes = bindings.shapes,
         }, &n.rows);
         defer n.rows.recycle(&selected);
         const mode: @import("allocate.zig").Mode = if (p.release) .full else .fast;

@@ -50,6 +50,9 @@ fn span(lo: u6, hi: u6) R.RegSet {
 const gp_args = [_]PReg{ x(0), x(1), x(2), x(3), x(4), x(5), x(6), x(7) };
 const vec_args = [_]PReg{ v(0), v(1), v(2), v(3), v(4), v(5), v(6), v(7) };
 const aapcs64: R.Convention = .{ .args = .{ &gp_args, &vec_args }, .result = .{ x(0), v(0) } };
+/// Private calls return a small value's lanes in caller-clobbered registers
+/// (src/design/core-lowering.md, small values in registers).
+const private_convention: R.Convention = .{ .args = .{ &gp_args, &vec_args }, .result = .{ x(0), v(0) }, .results = .{ &.{ x(0), x(1), x(2) }, &.{ v(0), v(1), v(2) } } };
 
 pub const env: R.RegEnv = .{
     .classes = .{ span(0, 15) | span(19, 28), span(32, 61) },
@@ -57,7 +60,7 @@ pub const env: R.RegEnv = .{
     // vector register under the private convention.
     .call_clobbers = span(0, 18) | x(30).bit() | span(32, 63),
     .scratch = x(16).bit() | x(17).bit() | v(30).bit() | v(31).bit(),
-    .private = aapcs64,
+    .private = private_convention,
     .c = aapcs64,
     .c_saved_low = span(40, 47),
     .two_address = false,

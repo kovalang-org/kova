@@ -61,12 +61,15 @@ const vec_args = blk: {
 };
 /// SysV's placement, which Kova-to-Kova calls share.
 const sysv_convention: R.Convention = .{ .args = .{ &gp_args, &vec_args }, .result = .{ rax, xmm0 } };
+/// Private calls return a small value's lanes in caller-clobbered registers
+/// (src/design/core-lowering.md, small values in registers).
+const private_convention: R.Convention = .{ .args = .{ &gp_args, &vec_args }, .result = .{ rax, xmm0 }, .results = .{ &.{ rax, rdx, rcx }, &.{ xmm0, xmm1, xm(.x2) } } };
 
 pub const env: R.RegEnv = .{
     .classes = .{ 0xffff & ~(rsp.bit() | rbp.bit()), 0xffff_0000 },
     .call_clobbers = enc.call_writes,
     .scratch = 0,
-    .private = sysv_convention,
+    .private = private_convention,
     .c = sysv_convention,
     .two_address = true,
     .vec_base = 16,

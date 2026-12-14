@@ -548,6 +548,9 @@ fn transfer(s: *Scan, homes: []const Home, params: G.Range, args: []const M.Oper
 const SpillWrite = struct { inst: usize, edit: usize, entry: bool = false };
 const State = [64]?G.Value;
 
+/// What a register holds between a call and the definition of a later lane of its result.
+const call_lane: G.Value = @fromBackingInt(std.math.maxInt(u32));
+
 pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, InvalidSpill, WrongArgument, WrongOperand, WrongResult }!void {
     const written = try m.a.alloc(?SpillWrite, p.slots.len);
     @memset(written, null);
@@ -632,6 +635,13 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
             for (&regs, 0..) |*r, j| if (i.clobbers & (@as(Mask, 1) << @intCast(j)) != 0) {
                 r.* = null;
             };
+            // A call's later result lanes stay in their registers until each
+            // is defined there: no edit may write one before.
+            var part = at + 1;
+            while (part < c.end[k] and m.insts.items[part].op == .call_part) : (part += 1) {
+                regs[@backingInt(m.insts.items[part].dst.?.fixed.?)] = call_lane;
+            }
+            if (i.op == .call_part and regs[@backingInt(i.dst.?.fixed.?)] != call_lane) return error.WrongResult;
             if (q.def) |r| {
                 const d = i.dst.?;
                 if (d.fixed != null and d.fixed != q.def) return error.WrongResult;

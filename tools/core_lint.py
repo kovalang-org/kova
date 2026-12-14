@@ -145,7 +145,7 @@ STORE_READERS = {
         # The accessor itself.
         '.load, .store => |mem| mem,': 1,
         # `Func.leaf`: the tag alone, no operand.
-        '.parameter, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .alu_mem, .alu_rmw, .mul, .mul_imm => {},': 1,
+        '.parameter, .call_part, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .alu_mem, .alu_rmw, .mul, .mul_imm => {},': 1,
         'std.debug.assert(src.len == address or (op == .store and src.len == address + 1));': 1,
         '.store => |mem| {': 1,
         'i.op.store.ty = ty;': 1,

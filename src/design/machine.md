@@ -7,7 +7,7 @@
 ## Verdict: a separate form, write-once
 
 The target-independent graph cannot hold machine code:
-- An instruction has one typed result: no flags, no tuple (divide's quotient and remainder, widening multiply, add with overflow, two-register call results).
+- An instruction has one typed result: no flags, no tuple (divide's quotient and remainder, widening multiply, add with overflow). A call of several result lanes defines its first, and each later lane is a pure `call_lane` of it ([small values in registers](core-lowering.md#small-values-in-registers)); selection defines every lane at the call, each in its fixed register as a `call_part` right after it, and the allocation checker holds those registers from the call to each definition.
 - A `check` computes its own predicate; it cannot consume a flags value.
 - Its instruction tags are switched over exhaustively in lowering, the verifier and the selector. Per-target tags there would put machine facts in the layers every target shares.
 
@@ -63,7 +63,7 @@ The allocator reads only operands, clobber sets and a register environment. It h
 | Fixed registers | shift count rcx; `div` rax:rdx; `rep movs` | – | `fixed(preg)` use or def; an early def keeps a fixed output off the inputs |
 | Memory operand | `add r, [slot]` folds a reload | none | `any` (register or spill slot) on x86 only; arm64 rules never ask |
 | Pairs | – | `ldp`/`stp`, results in x0:x1 | two uses or two defs; nothing special |
-| Calls | SysV: rdi… ; rax, rdx; xmm0–7 | AAPCS64: x0–x7; v0–v7; x8 a result's address | fixed uses and defs from the call's plan; clobbers = what the plan says the callee changes; stack arguments are stores selection writes to the outgoing slot |
+| Calls | SysV: rdi… ; rax, rdx; xmm0–7; a private result's lanes rax, rdx, rcx / xmm0–2 | AAPCS64: x0–x7; v0–v7; x8 a result's address; a private result's lanes x0–x2 / v0–v2 | fixed uses and defs from the call's plan; clobbers = what the plan says the callee changes; stack arguments are stores selection writes to the outgoing slot |
 | Callee-saved | rbx, r12–r15 | x19–x28; v8–v15 low 64 bits only | environment data per class and width: a 128-bit vector value crossing a call has no callee-saved `vec` register on arm64; the emitter saves what was used |
 | Reserved | rsp, rbp; r15 under AddressSanitizer (the frame's slab) | sp, x29, x30, x18; x16–x17 (linker veneers, the emitter's scratch); v30–v31 (the emitter's vector scratch); x28 under AddressSanitizer (the frame's slab) | removed from the allocatable list per function |
 

@@ -154,12 +154,72 @@ pub const Records = struct {
     params: []const ?abi.Value = &.{},
     result: ?abi.Value = null,
 };
+/// A small object that travels as lanes instead of in a home
+/// (src/design/core-lowering.md, small values in registers): its scalar
+/// leaves, each read and written at its own offset and type, as the
+/// object's own accesses are, so promotion keeps each in a cell of its own.
+pub const Leaves = struct {
+    size: u32,
+    alignment: u32,
+    parts: [max]Leaf = undefined,
+    len: u8 = 0,
+
+    pub const max = 3;
+    pub const Leaf = struct { offset: u32, ty: Ty };
+
+    pub fn lanes(p: *const Leaves) []const Leaf {
+        return p.parts[0..p.len];
+    }
+};
+
+/// Which homes of a private prototype travel as lanes: a hidden result
+/// destination and, by logical parameter, the per-call argument homes whose
+/// address the parameter is. One per prototype, never per caller.
+pub const Transport = struct {
+    result: ?Leaves = null,
+    params: []const ?Leaves,
+
+    /// The shape a transported body has and its calls take: each home's
+    /// address replaced by its lanes, the destination by result lanes.
+    pub fn physical(t: *const Transport, a: std.mem.Allocator, logical: Shape) !Shape {
+        var params: std.ArrayList(Ty) = .empty;
+        for (logical.params, t.params, 0..) |ty, home, i| {
+            if (i == 0 and t.result != null) continue;
+            if (home) |p| {
+                for (p.lanes()) |leaf| try params.append(a, leaf.ty);
+            } else try params.append(a, ty);
+        }
+        var out: Shape = .{ .params = params.items, .result = logical.result };
+        if (t.result) |r| {
+            const lanes = try a.alloc(Ty, r.len);
+            for (lanes, r.lanes()) |*l, leaf| l.* = leaf.ty;
+            out.result = lanes[0];
+            out.results = lanes[1..];
+        }
+        return out;
+    }
+
+    /// The physical index of logical parameter `i`'s first lane.
+    pub fn physicalIndex(t: *const Transport, i: usize) usize {
+        var at: usize = 0;
+        for (t.params[0..i], 0..) |home, j| {
+            if (j == 0 and t.result != null) continue;
+            at += if (home) |p| p.len else 1;
+        }
+        return at;
+    }
+};
+
 pub const Shape = struct {
     params: []const Ty,
     /// A record result is `.ptr`: the address of its home, which a call is
     /// given as its destination before `params` and gives back, and which a
-    /// C entry returns.
+    /// C entry returns. A transported result's first lane; `results` the rest.
     result: ?Ty,
+    results: []const Ty = &.{},
+    /// A private entry's homes that travel as lanes in a release image:
+    /// set on the shape translation uses, null on the one the rewrite gives.
+    transport: ?*const Transport = null,
     foreign: bool = false,
     /// A C prototype ending in `...`: `params` is its fixed prefix. Each call
     /// passes promoted extras after it (`foreign.promoted`).
@@ -293,6 +353,9 @@ pub const Op = union(enum) {
     /// `shape` repeats the import's prototype for selection: variadic and record results.
     foreign_call: struct { callee: Import, shape: Shape, args: []const Value, site: ?Site },
     call: struct { callee: Entry, args: []const Value, site: ?Site },
+    /// Result lane `index` (1 or more) of a `call` whose shape has `results`;
+    /// the call itself is lane 0. Pure: it reads only what the call returned.
+    call_lane: struct { call: Value, index: u8 },
     convert: Value, // total integer conversion (including explicit truncation)
     numeric_convert: struct { value: Value, checked_at: ?Block = null },
     bitcast: Value,
@@ -346,7 +409,7 @@ pub const Effect = enum {
 
 pub fn effects(op: Op) Effect {
     return switch (op) {
-        .iconst, .fconst, .slot_addr, .ptr_add, .sym_addr, .import_addr, .witness_addr, .outline_addr, .closure_addr, .entry_addr, .pnull, .select, .data_addr, .static_addr, .convert, .numeric_convert, .bitcast, .float_sqrt, .byte_swap, .arithmetic, .compare => .pure,
+        .iconst, .fconst, .slot_addr, .ptr_add, .sym_addr, .import_addr, .witness_addr, .outline_addr, .closure_addr, .entry_addr, .pnull, .select, .data_addr, .static_addr, .convert, .numeric_convert, .bitcast, .float_sqrt, .byte_swap, .arithmetic, .compare, .call_lane => .pure,
         .load => .read,
         .store, .mem_copy, .mem_fill => .write,
         .lifetime => .marker,
@@ -380,6 +443,7 @@ fn mapOpInto(out: *Op, op: *const Op, m: anytype, a: ?std.mem.Allocator) std.mem
         .runtime_call => |c| .{ .runtime_call = .{ .callee = c.callee, .args = try mapValues(c.args, m, a) } },
         .foreign_call => |c| .{ .foreign_call = .{ .callee = c.callee, .shape = c.shape, .args = try mapValues(c.args, m, a), .site = c.site } },
         .call => |c| .{ .call = .{ .callee = c.callee, .args = try mapValues(c.args, m, a), .site = c.site } },
+        .call_lane => |c| .{ .call_lane = .{ .call = m.value(c.call), .index = c.index } },
         .convert => |v| .{ .convert = m.value(v) },
         .numeric_convert => |c| .{ .numeric_convert = .{ .value = m.value(c.value), .checked_at = if (c.checked_at) |b| m.block(b) else null } },
         .bitcast => |v| .{ .bitcast = m.value(v) },
@@ -413,6 +477,7 @@ pub fn mapTerm(term: Term, m: anytype, a: ?std.mem.Allocator) std.mem.Allocator.
         },
         .check => |c| .{ .check = .{ .pred = mapCheck(c.pred, m), .success = m.block(c.success), .failure = m.block(c.failure), .fatal = c.fatal } },
         .ret => |r| .{ .ret = if (r) |v| m.value(v) else null },
+        .ret_lanes => |values| .{ .ret_lanes = try mapValues(values, m, a) },
         .panic => |p| .{ .panic = .{ .site = p.site, .reason = switch (p.reason) {
             .message, .inline_message => p.reason,
             .dynamic => |v| .{ .dynamic = m.value(v) },
@@ -512,6 +577,8 @@ pub const Term = union(enum) {
     switch_: Switch,
     check: struct { pred: Check, success: Block, failure: Block, fatal: bool = true },
     ret: ?Value,
+    /// A return of a shape with `results`: its `result` lane, then each of them.
+    ret_lanes: []const Value,
     panic: Panic,
 
     /// Calls `visit.edge(to)` for each successor, in `successors` order. A hot
@@ -530,7 +597,7 @@ pub const Term = union(enum) {
                 try visit.edge(c.failure);
             },
             .switch_ => |sw| for (sw.targets) |to| try visit.edge(to),
-            .panic, .ret => {},
+            .panic, .ret, .ret_lanes => {},
         }
     }
 
@@ -549,7 +616,7 @@ pub const Term = union(enum) {
             .branch => |br| if (k == 0) br.yes else if (k == 1) br.no else null,
             .check => |c| if (k == 0) c.success else if (k == 1) c.failure else null,
             .switch_ => |sw| if (k < sw.targets.len) sw.targets[k] else null,
-            .panic, .ret => null,
+            .panic, .ret, .ret_lanes => null,
         };
     }
 
@@ -562,7 +629,7 @@ pub const Term = union(enum) {
             .branch => |br| short.* = .{ br.yes, br.no },
             .check => |c| short.* = .{ c.success, c.failure },
             .switch_ => |sw| return sw.targets,
-            .panic, .ret => return short[0..0],
+            .panic, .ret, .ret_lanes => return short[0..0],
         }
         return short;
     }

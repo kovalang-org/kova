@@ -239,8 +239,20 @@ fn recordParts(shape: G.Shape, plan: ?abi.Plan) ?[]const abi.Part {
     return if (plan.?.ret == .direct) plan.?.ret.direct else null;
 }
 
+/// A private result of several lanes as a first-class struct.
+const LanesType = struct {
+    shape: G.Shape,
+
+    pub fn format(t: LanesType, w: *W) W.Error!void {
+        try w.print("{{ {f}", .{llvmTy(t.shape.result.?)});
+        for (t.shape.results) |ty| try w.print(", {f}", .{llvmTy(ty)});
+        try w.writeAll(" }");
+    }
+};
+
 fn retType(w: *W, shape: G.Shape, plan: ?abi.Plan) W.Error!void {
     if (recordParts(shape, plan)) |r| return w.print("{f}", .{RecordType{ .parts = r }});
+    if (shape.results.len != 0) return w.print("{f}", .{LanesType{ .shape = shape }});
     if (plan != null and plan.?.ret == .indirect) return w.writeAll("ptr");
     const ty = shape.result orelse return w.writeAll("void");
     const ext = extension(ty);
@@ -350,6 +362,21 @@ const Body = struct {
     slab: u32 = 0,
     /// A C entry's plan.
     plan: ?abi.Plan = null,
+    /// By call value: the callee's shape where it has several result lanes,
+    /// all of which `%lanes<call>` holds.
+    lane_calls: ?std.AutoHashMapUnmanaged(G.Value, G.Shape) = null,
+
+    fn laneShape(b: *Body, of: G.Value) A.Error!G.Shape {
+        if (b.lane_calls == null) {
+            var map: std.AutoHashMapUnmanaged(G.Value, G.Shape) = .empty;
+            for (b.g.insts.items) |i| if (i.op == .call) {
+                const shape = b.bindings.shapes[n(i.op.call.callee)];
+                if (shape.results.len != 0) try map.put(b.g.a, i.result.?, shape);
+            };
+            b.lane_calls = map;
+        }
+        return b.lane_calls.?.get(of).?;
+    }
 
     fn temp(b: *Body) usize {
         defer b.temps += 1;
@@ -458,7 +485,8 @@ const Body = struct {
         if (shape.foreign) return b.cCall(result, symbol, code, shape, args);
         const literal = if (loc != null and loc.?.passed()) try b.site(loc.?) else null;
         try b.w.writeAll("  ");
-        if (result) |v| try b.w.print("%v{d} = ", .{n(v)});
+        const lanes = shape.results.len != 0;
+        if (result) |v| try b.w.print("%{s}{d} = ", .{ if (lanes) "lanes" else "v", n(v) });
         try b.w.writeAll("call ");
         try retType(b.w, shape, null);
         if (code) |v| try b.w.print(" %v{d}(", .{n(v)}) else try b.w.print(" @{s}(", .{symbol});
@@ -470,6 +498,7 @@ const Body = struct {
         if (args.len != 0) try b.w.writeAll(", ");
         try b.siteArg(literal);
         try b.w.writeAll(")\n");
+        if (lanes) if (result) |v| try b.w.print("  %v{d} = extractvalue {f} %lanes{d}, 0\n", .{ n(v), LanesType{ .shape = shape }, n(v) });
     }
 
     /// A call of a C prototype as its plan passes it: `all` is a record result's
@@ -656,6 +685,9 @@ const Body = struct {
                 try b.call(i.result, sym, null, shape, c.args, c.site);
             },
             .call => |c| try b.call(i.result, try b.m.label(b.bindings.private[n(c.callee)]), null, b.bindings.shapes[n(c.callee)], c.args, c.site),
+            .call_lane => |c| {
+                try w.print("  %v{d} = extractvalue {f} %lanes{d}, {d}\n", .{ out, LanesType{ .shape = try b.laneShape(c.call) }, n(c.call), c.index });
+            },
             .convert => |v| try b.cast('v', out, bits(b.g.ty(i.result.?)), v),
             .bitcast => |v| {
                 const from = b.g.ty(v);
@@ -825,6 +857,18 @@ const Body = struct {
                 }
                 const overflow = c.pred == .fits;
                 try w.print("  br i1 %t{d}, label %b{d}, label %b{d}\n", .{ cond, n(if (overflow) c.failure else c.success), n(if (overflow) c.success else c.failure) });
+            },
+            .ret_lanes => |values| {
+                const lanes: LanesType = .{ .shape = b.g.shape };
+                var aggregate: ?usize = null;
+                for (values, 0..) |v, k| {
+                    const next = b.temp();
+                    try w.print("  %t{d} = insertvalue {f} ", .{ next, lanes });
+                    if (aggregate) |prev| try w.print("%t{d}", .{prev}) else try w.writeAll("undef");
+                    try w.print(", {f} %v{d}, {d}\n", .{ llvmTy(b.g.ty(v)), n(v), k });
+                    aggregate = next;
+                }
+                try w.print("  ret {f} %t{d}\n", .{ lanes, aggregate.? });
             },
             .ret => |ret| {
                 if (b.slab != 0) try w.print("  call void @{s}(ptr %slab)\n", .{try b.rt("kova_asan_frame_leave", &.{.ptr}, null, false)});

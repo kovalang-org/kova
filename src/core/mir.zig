@@ -271,6 +271,8 @@ pub const FloatCompare = struct {
 };
 pub const Op = union(enum) {
     parameter,
+    /// A later lane of the call just before: defined in its fixed register.
+    call_part,
     stack_parameter: u32,
     /// The address of a C record parameter's bytes on the incoming stack.
     stack_record: u32,
@@ -420,6 +422,10 @@ pub const Func = struct {
     memories: std.ArrayList(Memory) = .empty,
     /// Hoisted single-instruction literals: rematerialize if no register fits.
     spare_constants: []const G.Value = &.{},
+    /// By call: the values of its later result lanes (`G.Op.call_lane`), defined at the call.
+    call_lanes: std.AutoHashMapUnmanaged(G.Value, [G.Leaves.max]?G.Value) = .empty,
+    /// Each private entry's shape, for a call's result lanes.
+    shapes: []const G.Shape = &.{},
     insts: std.ArrayList(Inst) = .empty,
     operands: std.ArrayList(Operand) = .empty,
     compare_literals: std.ArrayList(u64) = .empty,
@@ -452,7 +458,7 @@ pub const Func = struct {
         for (m.insts.items) |i| switch (i.op) {
             .stack_parameter, .stack_record, .stack_arg, .stack_copy, .zero, .address, .lifetime, .sanitizer_access => return false,
             .set_site, .note_site, .note_access, .call, .foreign_call, .runtime_call, .call_indirect => return false,
-            .parameter, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .alu_mem, .alu_rmw, .mul, .mul_imm => {},
+            .parameter, .call_part, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .alu_mem, .alu_rmw, .mul, .mul_imm => {},
             .float_const, .float_sqrt, .byte_swap, .float_alu, .float_compare, .float_convert, .int_to_float, .float_to_int, .compare => {},
             .hash_seed, .data_addr, .static_addr, .sym_addr, .import_addr, .witness_addr, .outline_addr, .closure_addr, .entry_addr => {},
             .exit_nonzero, .exit_conversion, .exit_limit, .exit_byte_order, .exit_bounds, .exit_slice, .exit_alu, .exit_overflow, .panic => {},
@@ -615,6 +621,8 @@ pub const Options = struct {
     /// sets it before any body runs. A library, which C may call first, keeps the call, which
     /// sets it on the first read.
     read_seed: bool = false,
+    /// Each private entry's shape: where a call's result lanes are.
+    shapes: []const G.Shape = &.{},
 };
 
 pub const Rows = struct {
@@ -672,9 +680,15 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
     const defs = try a.alloc(?*const G.Op, g.types.items.len);
     @memset(defs, null);
     var has_bitcast = false;
+    m.shapes = options.shapes;
     for (g.insts.items) |*i| if (i.result) |v| {
         defs[@backingInt(v)] = &i.op;
         has_bitcast = has_bitcast or i.op == .bitcast;
+        if (i.op == .call_lane) {
+            const slot = try m.call_lanes.getOrPut(a, i.op.call_lane.call);
+            if (!slot.found_existing) slot.value_ptr.* = @splat(null);
+            slot.value_ptr[i.op.call_lane.index] = v;
+        }
     };
     const side = try a.alloc(bool, g.blocks.items.len);
     const joined = try a.alloc(bool, g.blocks.items.len);
@@ -2254,8 +2268,32 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
             else
                 try privateCall(m, g, .{ .call_indirect = .{} }, c.args, &c.site, c.code, dst_call);
         },
-        .call => |*c| try privateCall(m, g, .{ .call = .{ .entry = c.callee } }, c.args, &c.site, null, callResult(m, g, i.result)),
+        .call => |*c| {
+            const shape = if (m.shapes.len != 0) m.shapes[@backingInt(c.callee)] else null;
+            if (shape == null or shape.?.results.len == 0)
+                return privateCall(m, g, .{ .call = .{ .entry = c.callee } }, c.args, &c.site, null, callResult(m, g, i.result));
+            // A result of several lanes: the first is the call's, each later one
+            // is defined in its register right after it.
+            var regs: [G.Leaves.max]Reg = undefined;
+            const lanes = resultLanes(m, shape.?, &regs);
+            try privateCall(m, g, .{ .call = .{ .entry = c.callee } }, c.args, &c.site, null, at(lanes[0], i.result.?));
+            if (m.call_lanes.get(i.result.?)) |later| for (later[1..lanes.len], lanes[1..]) |v, r| if (v) |lane| {
+                try m.add(.call_part, &.{}, at(r, lane), 0);
+            };
+        },
+        // Defined at its call.
+        .call_lane => {},
     }
+}
+
+/// The registers of a result of several lanes.
+fn resultLanes(m: *const Func, shape: G.Shape, regs: *[G.Leaves.max]Reg) []const Reg {
+    var classes: [G.Leaves.max]R.Class = undefined;
+    classes[0] = classOf(shape.result.?);
+    for (shape.results, classes[1..][0..shape.results.len]) |ty, *c| c.* = classOf(ty);
+    const n = shape.results.len + 1;
+    m.env.private.resultLanes(classes[0..n], regs[0..n]);
+    return regs[0..n];
 }
 
 /// Keep scalar accesses for store-to-load and frame-cache forwarding. Widening
@@ -2930,6 +2968,12 @@ fn selectTerm(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, term: *co
             try cReturn(m, g, v)
         else
             try m.add(.{ .ret = null }, if (callResult(m, g, v)) |result| &.{result} else &.{}, null, 0),
+        .ret_lanes => |values| {
+            var regs: [G.Leaves.max]Reg = undefined;
+            var uses: [G.Leaves.max]Operand = undefined;
+            for (resultLanes(m, g.shape, &regs), values, uses[0..values.len]) |r, v, *u| u.* = at(r, v);
+            try m.add(.{ .ret = null }, uses[0..values.len], null, 0);
+        },
         .panic => |*p| {
             var operands: [4]Operand = undefined;
             var count: usize = 0;

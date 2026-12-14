@@ -171,7 +171,7 @@ pub const Store = struct {
         for (ix.rpo) |b| {
             const basic = g.basic(b);
             const term = basic.term.?;
-            returns += @intFromBool(term == .ret);
+            returns += @intFromBool(term == .ret or term == .ret_lanes);
             var short: [2]G.Block = undefined;
             for (term.successors(&short)) |to| {
                 // A backward edge not dominated by its target enters a cycle

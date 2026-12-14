@@ -245,6 +245,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         optimise.optional_result_home = false;
         optimise.record_result_home = false;
         optimise.argument_leaves = false;
+        optimise.transport = false;
     }
     optimise.report = env.get("KOVA_INTERNAL_OPT_REPORT") != null;
     // `image` builds for a target `kova` makes code for, each with a convention.

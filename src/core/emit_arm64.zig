@@ -191,7 +191,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             const lane: a64.Width = if (w32) .w else .x;
             var extended_already = false;
             switch (i.op) {
-                .parameter => {},
+                .parameter, .call_part => {},
                 .imm, .address => try e.materialize(i.op, dst, ty.?),
                 .canonical => |to| extended_already = try e.canonical(to, point.def.?, src[0]),
                 .alu => |op| {

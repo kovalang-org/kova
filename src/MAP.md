@@ -223,6 +223,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`task_record.zig`](core/task_record.zig) — Typed layout and callback roles for a CPU spawn record.
 - [`text.zig`](core/text.zig) — Typed text recipes: select from value types and static formatting options, then append to the destination String.
 - [`translate.zig`](core/translate.zig) — Translate checked computations once.
+- [`transport.zig`](core/transport.zig) — Small values in registers (src/design/core-lowering.md): in an unsanitized release image, the homes a private prototype's plan names travel as lanes.
 - [`values.zig`](core/values.zig) — Realize admitted layouts and transport typed values at use sites.
 - [`verify.zig`](core/verify.zig) — Verify lane definitions, control flow, and the scalar and fixed-array witnesses.
 - [`walk.zig`](core/walk.zig) — Recursive value recipes.

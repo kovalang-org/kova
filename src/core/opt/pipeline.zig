@@ -24,7 +24,7 @@ const Hoist = @import("hoist_invariants.zig");
 // Optional-miss checks for payload reads after hoist-invariants has moved them.
 pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", memory, @"promote-after-inline", @"simplify-after-promote", select, @"combine-loads", @"move-homes", @"place-record", @"hoist-invariants", @"optional-miss", @"lookup-table" };
 /// Debug and `-Dverify-lowered` builds verify after every pass that edited.
-const verify_each = @import("builtin").mode == .debug or @import("build_options").verify_lowered;
+pub const verify_each = @import("builtin").mode == .debug or @import("build_options").verify_lowered;
 
 /// Which passes run, from the tier and `KOVA_INTERNAL_OPT`.
 pub const Config = struct {
@@ -51,6 +51,9 @@ pub const Config = struct {
     /// The image holds a body whose whole variant is kept and emits it only
     /// if an emitted fragment still names it.
     drop_spliced: bool = false,
+    /// Small homes of private entries travel as lanes (`transport.zig`); the
+    /// image's convention, so unsanitized release images only.
+    transport: bool = false,
     /// `KOVA_INTERNAL_OPT_REPORT`: each pass's time and counts on stderr.
     report: bool = false,
 
@@ -59,7 +62,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .defer_copy = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -80,6 +83,7 @@ pub const Config = struct {
         c.tagged_return_home = false;
         c.record_result_home = false;
         c.drop_spliced = false;
+        c.transport = false;
         c.simplify = .{};
         if (std.mem.eql(u8, text, "off")) return;
         var parts: ?Simplify.Parts = null;
@@ -119,6 +123,8 @@ pub const Config = struct {
                 c.tagged_return_home = true;
             } else if (std.mem.eql(u8, word, "record-result-home")) {
                 c.record_result_home = true;
+            } else if (std.mem.eql(u8, word, "transport")) {
+                c.transport = true;
             } else if (std.mem.eql(u8, word, "literal-switches")) {
                 c.literal_switches = true;
             } else if (std.meta.stringToEnum(Pass, word)) |pass| {

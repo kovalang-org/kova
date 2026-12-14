@@ -7,6 +7,7 @@ const F = @import("../facts.zig");
 const G = @import("graph.zig");
 const host_os = @import("os.zig");
 const Intrinsic = @import("intrinsic.zig");
+const Transport = @import("transport.zig");
 const V = @import("values.zig");
 const Prototype = @import("callable.zig").Prototype;
 const Parts = @import("parts.zig");
@@ -68,6 +69,13 @@ pub const Entry = struct {
     calls: u32 = 0,
     /// Reached some other way too: a root, an address, a hook, a recipe.
     referenced: bool = false,
+
+    /// Whether the body takes its hidden result home as a lane once its
+    /// transported homes are lanes (`transport.zig`).
+    pub fn homeLane(e: Entry) bool {
+        const t = if (e.shape) |s| s.transport else null;
+        return e.result_home and (t == null or t.?.result == null);
+    }
 };
 
 /// A `#c(blocks)` function in an image that can run on epoll workers. Kova
@@ -852,7 +860,8 @@ pub const Plan = struct {
             }
             adapted = adapted or arg.adapt != .identity;
         }
-        if (!adapted and !key.scoped) return .direct;
+        // A transported entry is called directly, never through its bare address.
+        if (!adapted and !key.scoped and !try transports(p, decl)) return .direct;
         if (key.scoped) try p.discoveryRecipe("named callback:{s}:{s}", .{ decl.identity orelse decl.name, try p.typeKey(key.source) }) else if (!thunk)
             try p.discoveryRecipe("function adapter:{s}:{s}", .{ decl.identity orelse decl.name, try p.typeKey(key.source) });
         return .{ .adapter = try p.addClosure(proto, .{ .named = .{ .function = key.function, .source = key.source, .scoped = key.scoped, .arguments = arguments } }) };
@@ -1289,28 +1298,62 @@ fn bindingOrder(a: image.Name, b: image.Name) std.math.Order {
 }
 
 /// Entry shape uses only checked formal/result declarations, never argument values.
-fn shape(a: std.mem.Allocator, types: C.Decls, decl: C.Function, facts: *const F.Body, code: ?*[]const G.Value) !?G.Shape {
+/// `transported`: an image whose small homes travel as lanes (`transport.zig`);
+/// `code` then names physical lanes, which the optimiser sees.
+fn shape(a: std.mem.Allocator, types: C.Decls, decl: C.Function, facts: *const F.Body, code: ?*[]const G.Value, transported: bool) !?G.Shape {
     const signature = facts.signature(decl.ret orelse .void);
     const producer = signature.result_role == .yielded;
     const result_layout = V.layout(types, signature.result) orelse return null;
     const shifted: usize = @intFromBool(result_layout.isHome() and !producer);
     var args: std.ArrayList(G.Ty) = .empty;
     var lanes: std.ArrayList(G.Value) = .empty;
+    var homes: std.ArrayList(?G.Leaves) = .empty;
     if (signature.convention != .kova) return null;
-    if (shifted != 0) try args.append(a, .ptr);
+    if (shifted != 0) {
+        try args.append(a, .ptr);
+        try homes.append(a, null);
+    }
     for (0..signature.formals.len) |i| {
         const ty = facts.binding(facts.formal(@intCast(i))).type;
         if (code != null and (ty.mode == .callback or (ty.mode == .value and if (ty.source.namedIndex()) |type_index| declAt(types, type_index).func != null else false)))
             try lanes.append(a, @fromBackingInt(@intCast(args.items.len)));
+        const before = args.items.len;
         if (!try appendFormal(a, types, &args, ty)) return null;
+        for (before..args.items.len) |_| try homes.append(a, if (args.items.len == before + 1) Transport.leaves(types, ty) else null);
     }
     if (producer) {
         if (code != null) try lanes.append(a, @fromBackingInt(@intCast(args.items.len)));
         try args.appendSlice(a, &.{ .ptr, .ptr });
     }
-    if (code) |out| out.* = lanes.items;
     const result = result_layout.laneFor();
-    return .{ .params = args.items, .result = if (producer) G.status else if (shifted == 0) result else null };
+    var out: G.Shape = .{ .params = args.items, .result = if (producer) G.status else if (shifted == 0) result else null };
+    if (transported and !producer) if (try transportOf(a, types, signature.result, shifted != 0, homes.items)) |t| {
+        out.transport = t;
+        for (lanes.items) |*lane| lane.* = @fromBackingInt(@intCast(t.physicalIndex(@backingInt(lane.*))));
+    };
+    if (code) |out_code| out_code.* = lanes.items;
+    return out;
+}
+
+/// The plan of a prototype whose homes (`homes`, by logical parameter) may
+/// travel as lanes, or null where none does.
+fn transportOf(a: std.mem.Allocator, types: C.Decls, result: F.ValueTypeId, home: bool, homes: []?G.Leaves) !?*const G.Transport {
+    const r = if (home) Transport.leaves(types, result) else null;
+    var any = r != null;
+    for (homes) |h| any = any or h != null;
+    if (!any) return null;
+    const t = try a.create(G.Transport);
+    t.* = .{ .result = r, .params = homes };
+    return t;
+}
+
+/// Whether a private entry of this declaration takes some home as lanes.
+fn transports(p: *const Plan, decl: C.Function) !bool {
+    if (!p.optimise.transport) return false;
+    const facts = decl.body.facts orelse return false;
+    if (decl.dispatch_signature != null or decl.iterator) return false;
+    const s = (try shape(p.a, p.module.typeDecls(), decl, facts, null, true)) orelse return false;
+    return s.transport != null;
 }
 
 pub fn formalType(f: C.Function, ordinal: u32) ?F.ValueTypeId {
@@ -1629,7 +1672,7 @@ fn discover(p: *Plan) !void {
         if (leafRecipe(module.typeDecls(), f)) |recipe| {
             const entry = &p.entries.items[i];
             if (f.body.facts) |facts| {
-                entry.shape = try shape(a, module.typeDecls(), f, facts, null);
+                entry.shape = try shape(a, module.typeDecls(), f, facts, null, false);
                 entry.result = facts.signature(f.ret orelse .void).result;
                 if (V.layout(module.typeDecls(), entry.result)) |l| entry.result_home = l.isHome();
             }
@@ -1638,7 +1681,7 @@ fn discover(p: *Plan) !void {
             const binding = host_os.binding(recipe).?;
             const facts = f.body.facts.?;
             const ret = facts.signature(f.ret orelse .void).result;
-            const private = try shape(a, module.typeDecls(), f, facts, null);
+            const private = try shape(a, module.typeDecls(), f, facts, null, false);
             if (binding.written_test) p.own_file = true;
             if (binding.written_test and p.tests and !p.system_link) p.written_tests = true;
             if (private != null and Foreign.sameLanes(private.?, binding.private())) {
@@ -1711,7 +1754,7 @@ fn discover(p: *Plan) !void {
             if (f.body.facts) |facts| if (f.params == 1 and f.ret == null) {
                 const input = facts.binding(facts.formal(0)).type;
                 entry.heap_check = @import("heap_check.zig").Recipe.from(module.typeDecls(), kind, input);
-                if (entry.heap_check != null) entry.shape = try shape(a, module.typeDecls(), f, facts, null);
+                if (entry.heap_check != null) entry.shape = try shape(a, module.typeDecls(), f, facts, null, false);
             };
             if (entry.shape == null) try p.gap(f.name, null, "heap NaN check signature");
         } else if (f.in_std and f.body.stmts.len == 1 and f.body.stmts[0] == .panic and
@@ -1724,7 +1767,7 @@ fn discover(p: *Plan) !void {
                 try p.unresolvedEdge(f.identity orelse f.name, null, "compiler-supplied entry has no declared intrinsic recipe");
         } else if (f.body.facts) |facts| {
             const code = if (p.optimise.passes.contains(.specialise)) &p.entries.items[i].code_params else null;
-            p.entries.items[i].shape = try shape(a, module.typeDecls(), f, facts, code);
+            p.entries.items[i].shape = try shape(a, module.typeDecls(), f, facts, code, p.optimise.transport and !f.iterator);
             const ret = facts.signature(f.ret orelse .void).result;
             if (f.iterator) {
                 p.entries.items[i].yielded = ret;

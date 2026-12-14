@@ -1,0 +1,184 @@
+import std
+import std::testing
+
+// Small results and arguments travel as their leaves in registers in a
+// release build; these calls stay calls (recursion, or no splicing at all
+// under KOVA_INTERNAL_OPT=transport) so that the transport itself runs.
+enum Fault implements std::Error {
+    Odd,
+    Big,
+}
+
+enum Group {
+    Low,
+    Mid,
+    High,
+}
+
+struct Pair {
+    x: f64,
+    y: f64,
+}
+
+struct Mixed {
+    tag: u8,
+    scale: f32,
+    count: i64,
+}
+
+struct Span {
+    start: u32,
+    len: u32,
+}
+
+enum Shape {
+    Dot,
+    Box {
+        w: u32,
+        h: u32,
+    },
+    Ring {
+        r: u32,
+        t: u32,
+    },
+}
+
+fn halve(n: u32, depth: u32) u32!Fault {
+    if n > 1000000 {
+        return Fault.Big
+    }
+    if depth == 0 {
+        if n % 2 == 1 {
+            return Fault.Odd
+        }
+        return n / 2
+    }
+    let inner: u32 = try halve(n, depth - 1)
+    return inner
+}
+
+fn (g: Group).pick(n: u8, depth: u32) ?u8 {
+    if depth != 0 {
+        return g.pick(n, depth - 1)
+    }
+    match g {
+        Group.Low => {
+            if n < 10 {
+                return n
+            }
+        }
+        Group.Mid => {
+            if n >= 10 && n < 20 {
+                return n - 10
+            }
+        }
+        Group.High => {
+            if n >= 20 {
+                return n - 20
+            }
+        }
+    }
+    return null
+}
+
+fn (p: Pair).swap(depth: u32) Pair {
+    if depth != 0 {
+        return p.swap(depth - 1)
+    }
+    return Pair{ x: p.y, y: p.x }
+}
+
+fn (m: Mixed).bump(depth: u32) Mixed {
+    if depth != 0 {
+        return m.bump(depth - 1)
+    }
+    return Mixed{ tag: m.tag + 1, scale: m.scale * 2.0, count: m.count - 7 }
+}
+
+fn (s: Shape).grow(by: u32, depth: u32) Shape {
+    if depth != 0 {
+        return s.grow(by, depth - 1)
+    }
+    match s {
+        Shape.Dot => return Shape.Box{ w: by, h: by }
+        Shape.Box => return Shape.Ring{ r: s.w + by, t: s.h }
+        Shape.Ring => return Shape.Dot
+    }
+}
+
+fn (s: Span).widen(extra: u32, depth: u32) ?Span {
+    if depth != 0 {
+        return s.widen(extra, depth - 1)
+    }
+    if extra == 0 {
+        return null
+    }
+    return Span{ start: s.start, len: s.len + extra }
+}
+
+fn (a: Span).many(b: Span, c: Span, d: Pair, e: Mixed, f: u64, g: u64) u64 {
+    return (
+        u64(a.start + a.len + b.start + b.len + c.start + c.len)
+        + u64(d.x + d.y)
+        + u64(e.tag)
+        + u64(e.count)
+        + f
+        + g
+    )
+}
+
+test "a value or its error in two lanes" {
+    let half: u32!Fault = halve(10, 3)
+    testing::expect(half.error == null)
+    if half.error == null {
+        testing::expect(half == 5)
+    }
+    let odd: u32!Fault = halve(7, 2)
+    testing::expect(odd.error != null)
+    let big: u32!Fault = halve(2000000, 1)
+    testing::expect(big.error != null)
+}
+
+test "an enum argument and an optional byte" {
+    testing::expect(Group.Low.pick(3, 2) == 3)
+    testing::expect(Group.Mid.pick(13, 1) == 3)
+    testing::expect(Group.High.pick(25, 0) == 5)
+    testing::expect(Group.High.pick(2, 3) == null)
+}
+
+test "float leaves and mixed leaves" {
+    let p: Pair = Pair{ x: 1.5, y: -2.25 }.swap(3)
+    testing::expect(p.x == -2.25 && p.y == 1.5)
+    let m: Mixed = Mixed{ tag: 4, scale: 0.75, count: 3 }.bump(2)
+    testing::expect(m.tag == 5 && m.count == -4 && m.scale == 1.5)
+}
+
+test "a variant's arms share their lanes" {
+    let a: Shape = Shape.Dot.grow(3, 1)
+    let b: Shape = a.grow(2, 2)
+    let c: Shape = b.grow(1, 0)
+    match b {
+        Shape.Ring => testing::expect(b.r == 5 && b.t == 3)
+        _ => testing::expect(false)
+    }
+    match c {
+        Shape.Dot => {}
+        _ => testing::expect(false)
+    }
+}
+
+test "an optional record and arguments past the registers" {
+    let w: ?Span = Span{ start: 4, len: 6 }.widen(3, 2)
+    testing::expect(w != null && w.start == 4 && w.len == 9)
+    testing::expect(Span{ start: 1, len: 1 }.widen(0, 1) == null)
+    let s = Span{ start: 1, len: 2 }
+    let total: u64 = s.many(
+        s,
+        s,
+        Pair{ x: 0.5, y: 1.5 },
+        Mixed{ tag: 9, scale: 1.0, count: 10 },
+        100,
+        1000,
+    )
+    testing::expect(total == 9 + 2 + 9 + 10 + 1100)
+}
