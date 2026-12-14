@@ -13,6 +13,11 @@ const A = std.mem.Allocator;
 const Resolver = struct {
     variant: *const V.Variant,
     requests: usize = 0,
+    producer: bool = false,
+
+    pub fn ownProducer(r: *const Resolver) bool {
+        return r.producer;
+    }
 
     pub fn resolve(r: *Resolver, target: Inline.Target) A.Error!?*const V.Variant {
         r.requests += 1;
@@ -216,6 +221,58 @@ test "large callees splice in loops or a small wrapper's entry, but not its grow
             .arm => try std.testing.expect(out == null),
         }
         if (out) |edited| _ = try index(&edited, &.{unit});
+    }
+}
+
+test "a large callee splices on a loop's rare side only into a caller it keeps within the large size, or one past it or small" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unit: G.Shape = .{ .params = &.{}, .result = null };
+    var leaf = try G.Graph.init(a, unit);
+    for (0..29) |_| try jump(&leaf);
+    leaf.end(.{ .ret = null });
+    try std.testing.expect(!V.small(&leaf));
+    var store: V.Store = .{};
+    defer store.deinit();
+    var r: Resolver = .{ .variant = (try store.keep(&(try index(&leaf, &.{unit})))).?, .producer = true };
+    // A producer past the small size: head: one side calls 2 (and, with
+    // `both`, the other 1, which makes neither side rare); the sides join
+    // at the latch, which calls 3 (not `within`) and goes back to head.
+    // Spliced at 3, the caller is past the large size, so 2 stays a call,
+    // unless the caller was past it already (`past`) or is small (`small`);
+    // without 3, it splices 2 and stays within it.
+    const Case = enum { rare, within, both, past, small };
+    for (std.enums.values(Case)) |case| {
+        const both = case == .both;
+        var g = try G.Graph.init(a, .{ .params = &.{.bool_}, .result = null });
+        if (case != .small) for (0..81) |_| {
+            _ = try g.emit(G.word, .{ .iconst = 0 });
+        };
+        if (case == .past) for (0..40) |_| try jump(&g);
+        const head = try g.block();
+        const plain = try g.block();
+        const side = try g.block();
+        const latch = try g.block();
+        const exit = try g.block();
+        g.end(.{ .jump = .{ .to = head } });
+        g.begin(head);
+        g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = plain, .no = side } });
+        g.begin(plain);
+        if (both) try callAt(&g, 1);
+        g.end(.{ .jump = .{ .to = latch } });
+        g.begin(side);
+        try callAt(&g, 2);
+        g.end(.{ .jump = .{ .to = latch } });
+        g.begin(latch);
+        if (case != .within) try callAt(&g, 3);
+        g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = head, .no = exit } });
+        g.begin(exit);
+        g.end(.{ .ret = null });
+        var counts: Inline.Counts = .{};
+        const out = (try Inline.run(a, a, &g, &(try index(&g, &.{unit})), &r, .{}, &counts)).?;
+        try std.testing.expectEqualSlices(u32, if (case == .rare) &.{2} else &.{}, try remaining(&out, a));
+        _ = try index(&out, &.{unit});
     }
 }
 

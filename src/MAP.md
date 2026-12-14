@@ -262,6 +262,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`snapshot_paths.zig`](core/opt/snapshot_paths.zig) — Path leaves: read a snapshot's lanes from its unchanged source, and copy only on the paths that need the copy.
 - [`specialise.zig`](core/opt/specialise.zig) — Release copies for known callback or continuation code, never for context.
 - [`specialise_test.zig`](core/opt/specialise_test.zig) — Structural checks for copy admission, recursive routing and late splices.
+- [`switches.zig`](core/opt/switches.zig) — Tests of one key: a chain of equality tests of one integer against literals, however the source wrote it (an or-chain of `==`, an and-chain of `!=`, `if`/`else if`, a small `match`), becomes a `switch` where `G.Switch.plan` dispatches its keys better than the chain does (src/design/optimiser.md, "Tests of one key").
 - [`variant.zig`](core/opt/variant.zig) — Compact image-owned copies of final graphs, never their build arenas or indexes.
 
 ## driver

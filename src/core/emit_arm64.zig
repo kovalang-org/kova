@@ -358,7 +358,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                     }
                     if (!inverted and m.blocks[@backingInt(br.no)] != next_index) try e.jump(br.no, null);
                 },
-                .switch_ => |sw| try e.dispatch(sw, phys(src[0]), next_index),
+                .switch_ => |sw| try e.dispatch(sw, src, next_index),
                 .exit_nonzero => |f| try e.jumpZero(f, false, phys(src[0])),
                 // A bound of low ones past an immediate's reach (`u32.MAX`): a test of the
                 // bits above it, `tst x0, #0xffffffff00000000`.
@@ -1155,26 +1155,28 @@ const Emit = struct {
         try w.jumps.append(w.e.a, .{ .at = if (c) |x| try w.e.branchIf(x) else try w.e.branch(false), .to = to, .inst = w.inst });
     }
 
-    fn dispatch(w: *Emit, sw: *const M.Switch, lhs: Reg, next: u32) !void {
+    fn dispatch(w: *Emit, sw: *const M.Switch, src: []const M.Reg, next: u32) !void {
         const fallthrough = w.m.blocks[@backingInt(sw.default)] == next;
-        const base = sw.cases[0].bits;
-        const index = if (base == 0) lhs else .x17;
-        switch (sw.dispatch) {
-            .search => return w.search(sw, lhs, sw.cases, fallthrough),
-            .bits, .table => {
-                if (base != 0) try w.addImm(.x17, lhs, @bitCast(0 -% base));
-                try w.compareImm(index, sw.bound());
-                try w.jump(sw.default, .hi);
-            },
-        }
+        const index = phys(src[0]);
+        if (sw.dispatch == .search) return w.search(sw, index, sw.cases, fallthrough);
+        // Range-check the index (the key less `origin()`) unsigned.
+        try w.compareImm(index, sw.bound());
+        try w.jump(sw.default, .hi);
         switch (sw.dispatch) {
             .search => unreachable,
             .bits => |masks| {
+                var k: usize = 1;
                 for (masks) |mask| {
-                    try w.e.imm(.x16, mask.bits);
-                    try w.e.shiftReg(.x, .lsr, .x16, .x16, index);
+                    // One key is one compare.
+                    if (@popCount(mask.bits) == 1) {
+                        try w.compareImm(index, @ctz(mask.bits));
+                        try w.jump(mask.to, .eq);
+                        continue;
+                    }
+                    try w.e.shiftReg(.x, .lsr, .x16, phys(src[k]), index);
                     try w.e.logicImm(.ands, .x, Reg.zr, .x16, 1);
                     try w.jump(mask.to, .ne);
+                    k += 1;
                 }
                 if (!fallthrough) try w.jump(sw.default, null);
             },

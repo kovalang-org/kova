@@ -10,6 +10,7 @@ const Inline = @import("inline.zig");
 const Specialise = @import("specialise.zig");
 const Variant = @import("variant.zig");
 const Select = @import("select.zig");
+const Switches = @import("switches.zig");
 const PlaceRecord = @import("place_record.zig");
 const MoveHomes = @import("move_homes.zig");
 const ForwardSnapshots = @import("forward_snapshots.zig");
@@ -22,7 +23,7 @@ const LookupTable = @import("lookup_table.zig");
 const Hoist = @import("hoist_invariants.zig");
 
 // Optional-miss checks for payload reads after hoist-invariants has moved them.
-pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", memory, @"promote-after-inline", @"simplify-after-promote", select, @"combine-loads", @"move-homes", @"place-record", @"hoist-invariants", @"optional-miss", @"lookup-table" };
+pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", memory, @"promote-after-inline", @"simplify-after-promote", switches, select, @"combine-loads", @"move-homes", @"place-record", @"hoist-invariants", @"optional-miss", @"lookup-table" };
 /// Debug and `-Dverify-lowered` builds verify after every pass that edited.
 pub const verify_each = @import("builtin").mode == .debug or @import("build_options").verify_lowered;
 
@@ -167,7 +168,7 @@ pub const Driver = struct {
     config: Config,
     totals: std.EnumArray(Pass, Total) = .initFill(.{}),
 
-    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: CombineLoads.Counts = .{}, memory: Memory.Counts = .{}, tables: u32 = 0 };
+    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, switches: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: CombineLoads.Counts = .{}, memory: Memory.Counts = .{}, tables: u32 = 0 };
 
     /// The index of the optimised body, including its graph, valid until
     /// `work` is reused. Suspended callers and their callees use separate work.
@@ -207,6 +208,7 @@ pub const Driver = struct {
                 .@"optional-miss" => if (!spliced) continue,
                 .@"simplify-after-promote" => if (!promoted and !spliced and !forwarded) continue,
                 .memory => if (!Memory.hasCandidate(current)) continue,
+                .switches => if (!Switches.hasCandidate(current)) continue,
                 .select => if (index == null and !Select.hasCandidate(current, d.config.select_reductions)) continue,
                 .@"forward-snapshots" => if (!snapshots) continue,
                 // Copies a splice brings in were placed in their own body.
@@ -233,6 +235,7 @@ pub const Driver = struct {
                 .promote, .@"promote-after-inline" => try Promote.run(a, current, &index.?, &total.promote),
                 .specialise => if (interprocedural) try Specialise.run(a, &index.?, resolver, &total.spec) else unreachable,
                 .@"inline" => if (dev) try Inline.operators(a, g.a, &index.?, resolver, &total.graft) else if (interprocedural) try Inline.run(a, g.a, current, &index.?, resolver, .{ .recursive = d.config.recursive_large and snapshots, .once = d.config.called_once }, &total.graft) else unreachable,
+                .switches => try Switches.run(a, &index.?, &total.switches),
                 .select => try Select.run(a, &index.?, d.config.select_reductions, d.config.select_branch_bools, &total.selects),
                 .@"forward-snapshots" => if (interprocedural) try ForwardSnapshots.run(a, &index.?, resolver, &total.forwarded) else unreachable,
                 .@"path-leaves" => if (interprocedural) try SnapshotPaths.run(a, &index.?, resolver, d.config.lane_loads, &total.paths) else unreachable,
@@ -289,6 +292,7 @@ pub const Driver = struct {
                     try w.print(", {s} {d}", .{ f, @field(t.promote, f) });
                 },
                 .specialise => try w.print(", redirected {d}", .{t.spec.redirected}),
+                .switches => try w.print(", formed {d}", .{t.switches}),
                 .select => try w.print(", formed {d}", .{t.selects}),
                 .@"forward-snapshots" => try w.print(", forwarded {d}", .{t.forwarded}),
                 .@"path-leaves" => try w.print(", copies {d}, moved {d}, lanes {d}", .{ t.paths.copies, t.paths.moved, t.paths.lanes }),
@@ -331,7 +335,7 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try c.parse("simplify.fold,simplify.dead");
     try std.testing.expect(c.simplify.fold and c.simplify.dead and !c.simplify.thread);
     try std.testing.expectError(error.UnknownPass, c.parse("simplify.nothing"));
-    try c.parse("simplify,promote,specialise,inline,select,combine-loads,forward-snapshots,path-leaves,move-homes,place-record,hoist-invariants,optional-miss,memory,lookup-table");
+    try c.parse("simplify,promote,specialise,inline,switches,select,combine-loads,forward-snapshots,path-leaves,move-homes,place-record,hoist-invariants,optional-miss,memory,lookup-table");
     try std.testing.expectEqual(std.EnumSet(Pass).full, c.passes);
     try std.testing.expect(!c.defer_copy and !c.argument_leaves and !c.owner_result_home);
     try c.parse("select.reductions");

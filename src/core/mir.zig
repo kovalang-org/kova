@@ -36,7 +36,7 @@ pub const ArgCursor = struct {
 /// the registers differ. A target with no pins for a form leaves its operands to allocation.
 pub const Form = enum {
     switch_wide,
-    switch_index,
+    switch_table,
     /// Integer division: dividend, divisor; quotient or remainder.
     div,
     /// A shift by a register: value, count; result.
@@ -2957,7 +2957,10 @@ fn privateCall(m: *Func, g: *const G.Graph, op: Op, args: []const G.Value, loc: 
 }
 
 /// A multi-way dispatch reads one canonical integer. Its internal branches
-/// have no allocation edits; only the named successors are CFG edges.
+/// have no allocation edits; only the named successors are CFG edges. A
+/// search's first operand is the key; a table's and masks' is the key less
+/// `origin()`, which selection computes, and masks of more than one key
+/// follow it, in `bits` order, each a register selection writes.
 pub const Switch = struct {
     cases: []const Case,
     default: G.Block,
@@ -2971,8 +2974,16 @@ pub const Switch = struct {
     pub const Case = struct { bits: u64, to: G.Block }; // GPR-extended bits, in lane order
     pub const Mask = struct { to: G.Block, bits: u64 = 0 };
 
+    /// What dispatch subtracts before its range check: nothing for masks whose
+    /// keys all lie below 64, which then test the key's own bit.
+    pub fn origin(sw: Switch) u64 {
+        const first = sw.cases[0].bits;
+        // In lane order: a first key below 64 is no negative one.
+        return if (sw.dispatch == .bits and first < 64 and sw.cases[sw.cases.len - 1].bits < 64) 0 else first;
+    }
+
     pub fn bound(sw: Switch) u64 {
-        return sw.cases[sw.cases.len - 1].bits -% sw.cases[0].bits;
+        return sw.cases[sw.cases.len - 1].bits -% sw.origin();
     }
 };
 
@@ -2992,33 +3003,67 @@ fn selectSwitch(m: *Func, int: G.Ty.Int, sw: G.Switch, forward: ?[]const G.Block
     if (count == 0) return m.add(.{ .jump = default }, &.{}, null, 0);
     const p = try m.a.create(Switch);
     p.* = .{ .cases = cases[0..count], .default = default, .signed = int.signed, .dispatch = .search };
-    if (count >= 4) {
-        const width = p.bound();
-        const base = cases[0].bits;
-        if (width < 64) {
+    const targets = if (forward) |f| blk: {
+        const to = try m.a.alloc(G.Block, sw.keys.len);
+        for (to, sw.targets[0..sw.keys.len]) |*t, target| t.* = f[@backingInt(target)];
+        break :blk to;
+    } else sw.targets;
+    switch (G.Switch.plan(int, sw.keys, targets, default)) {
+        .chain, .search => {},
+        .bits => {
+            p.dispatch = .{ .bits = &.{} };
+            const base = p.origin();
             var masks: [2]Switch.Mask = undefined;
             var used: usize = 0;
             for (p.cases) |c| {
                 const mask = for (masks[0..used]) |*mask| {
                     if (mask.to == c.to) break mask;
                 } else new: {
-                    if (used == masks.len) break;
                     used += 1;
                     masks[used - 1] = .{ .to = c.to };
                     break :new &masks[used - 1];
                 };
                 mask.bits |= @as(u64, 1) << @intCast(c.bits -% base);
-            } else p.dispatch = .{ .bits = try m.a.dupe(Switch.Mask, masks[0..used]) };
-        }
-        if (p.dispatch == .search and width < 4096 and width < count * 5) {
-            const table = try m.a.alloc(G.Block, @intCast(width + 1));
+            }
+            p.dispatch = .{ .bits = try m.a.dupe(Switch.Mask, masks[0..used]) };
+        },
+        .table => {
+            const table = try m.a.alloc(G.Block, @intCast(p.bound() + 1));
             @memset(table, default);
-            for (p.cases) |c| table[@intCast(c.bits -% base)] = c.to;
+            for (p.cases) |c| table[@intCast(c.bits -% p.cases[0].bits)] = c.to;
             p.dispatch = .{ .table = table };
-        }
+        },
     }
-    const pins: Pins = if (p.dispatch != .search) m.rules.pins.get(.switch_index) else if (wide) m.rules.pins.get(.switch_wide) else .{};
-    try m.add(.{ .switch_ = p }, &.{.{ .value = sw.value, .fixed = pins.uses[0] }}, null, pins.clobbers);
+    var uses: [3]Operand = .{ inReg(sw.value), undefined, undefined };
+    var n: usize = 1;
+    if (p.dispatch != .search) {
+        // The index and the masks are values like any other: allocation keeps
+        // them where it can, and a mask a loop tests stays in its register.
+        const word: G.Ty = .{ .int = .{ .bits = 64, .signed = false } };
+        const bias: i64 = @bitCast(0 -% p.origin());
+        if (bias != 0) {
+            const index = inReg(try m.temp(word));
+            if (m.rules.arith.fits(bias)) {
+                try m.add(.{ .alu_imm = .{ .op = .add, .value = bias } }, &.{inReg(sw.value)}, index, 0);
+            } else {
+                const k = inReg(try m.temp(word));
+                try m.add(.{ .imm = p.origin() }, &.{}, k, 0);
+                try m.add(.{ .alu = .sub }, &.{ inReg(sw.value), k }, index, 0);
+            }
+            uses[0] = index;
+        }
+        if (p.dispatch == .bits) for (p.dispatch.bits) |mask| if (@popCount(mask.bits) > 1) {
+            uses[n] = inReg(try m.temp(word));
+            try m.add(.{ .imm = mask.bits }, &.{}, uses[n], 0);
+            n += 1;
+        };
+    }
+    const pins: Pins = switch (p.dispatch) {
+        .search => if (wide) m.rules.pins.get(.switch_wide) else .{},
+        .table => m.rules.pins.get(.switch_table),
+        .bits => .{},
+    };
+    try m.add(.{ .switch_ = p }, uses[0..n], null, pins.clobbers);
 }
 
 /// `forward`: where a jump to each block goes (`block_order.Layout`), if laid out.

@@ -156,9 +156,19 @@ pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: a
     // into a caller no other call splices (one past the large size, or one
     // called once itself), so a small caller stays small for its callers.
     const alone = rules.once and (!V.fits(g) or ownOnce(resolver));
+    // An iterator's producer between the small and large sizes keeps its
+    // size for a large splice on a loop's rare side: its consumers splice
+    // it so its loop and their body run as one, and past the large size it
+    // would stay a call. A small one that refused would only become a
+    // callee that splices anywhere, moving the growth to its callers; in
+    // other callers the shape can't tell a side a loop seldom takes from
+    // one it takes on most trips.
+    const keeps = V.fits(g) and !wrapper and ownProducer(resolver);
     // Price every call, then let the cheapest draw on the caps first.
     const homes = try Homes.of(a, ix);
     var sites: std.ArrayList(Site) = .empty;
+    // Sites a rare side would make keep the caller's size.
+    var doubtful: std.ArrayList(u32) = .empty;
     for (ix.rpo) |b| {
         const hot = loops.len != 0 and loops[n(b)];
         const basic = g.basic(b);
@@ -168,24 +178,48 @@ pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: a
             if (comptime @hasDecl(@TypeOf(resolver.*), "spliceOnce")) resolver.spliceOnce(alone and hot);
             const callee = (try candidate(call, &original, resolver)) orelse continue;
             const price = Price.of(callee, call, &homes);
+            const small = price.small(callee);
+            const spliced_once = alone and hot and once(resolver, call, callee);
             const class: Class = if (price.insts <= 0 and callee.slot_bytes == 0) .shrinks else if (hot) .hot else .cold;
-            if (!price.small(callee) and !(alone and hot and once(resolver, call, callee)) and !(price.large(callee) and (hot or (wrapper and b == .entry) or try self.admits(a, ix, resolver, call)))) {
+            if (!small and !spliced_once and !(price.large(callee) and (hot or (wrapper and b == .entry) or try self.admits(a, ix, resolver, call)))) {
                 counts.placement += 1;
                 continue;
             }
+            if (keeps and hot and !small and !spliced_once) try doubtful.append(a, @intCast(sites.items.len));
             try sites.append(a, .{ .cut = .{ .block = b, .inst = @intCast(at), .variant = callee, .call = call, .hot = hot }, .class = class, .growth = price.insts, .rank = ix.rank[n(b)] });
+        }
+    }
+    if (doubtful.items.len != 0) {
+        const rare = rareBlocks(ix);
+        for (doubtful.items) |k| {
+            if (rare[n(sites.items[k].cut.block)]) sites.items[k].class = .keep;
         }
     }
     std.mem.sortUnstable(Site, sites.items, {}, Site.before);
     var budget: Budget = .{};
     var cuts: std.ArrayList(Cut) = .empty;
+    // The caller's size once the claimed splices are in and the passes
+    // after them have run: its instructions grow by each splice's price,
+    // its blocks by the callee's less the one it continues in.
+    var insts: i64 = @intCast(g.insts.items.len);
+    var blocks: usize = g.blocks.items.len;
     for (sites.items) |site| {
-        if (!budget.claim(site.cut.variant, site.cut.call.site, counts)) {
+        const v = site.cut.variant;
+        const grown = blocks + v.g.blocks.items.len - 1;
+        // These come last: a caller the others took past the large size
+        // has nothing to keep.
+        if (site.class == .keep and insts <= V.large_ops and blocks <= V.large_blocks and (insts + site.growth > V.large_ops or grown > V.large_blocks)) {
+            counts.placement += 1;
+            continue;
+        }
+        if (!budget.claim(v, site.cut.call.site, counts)) {
             counts.growth += 1;
             continue;
         }
         try cuts.append(a, site.cut);
         counts.spliced += 1;
+        insts += site.growth;
+        blocks = grown;
     }
     if (cuts.items.len == 0) return null;
     std.mem.sortUnstable(Cut, cuts.items, ix, Cut.less);
@@ -204,14 +238,21 @@ fn once(resolver: anytype, call: Call, callee: *const V.Variant) bool {
     return call.shape == null and call.target == .entry and !V.fits(&callee.g) and resolver.calledOnce(call.target.entry);
 }
 
+fn ownProducer(resolver: anytype) bool {
+    if (comptime !@hasDecl(@TypeOf(resolver.*), "ownProducer")) return false;
+    return resolver.ownProducer();
+}
+
 fn ownOnce(resolver: anytype) bool {
     if (comptime !@hasDecl(@TypeOf(resolver.*), "ownCalledOnce")) return false;
     return resolver.ownCalledOnce();
 }
 
 /// Cheapest class first (a splice that adds no instructions and no frame
-/// bytes, then one in a loop), then the smallest growth, then program order.
-const Class = enum(u2) { shrinks, hot, cold };
+/// bytes, then one in a loop), then the rest, then a large one on a loop's
+/// rare side that must keep its caller's size; within one, the smallest
+/// growth, then program order.
+const Class = enum(u2) { shrinks, hot, cold, keep };
 
 const Site = struct {
     cut: Cut,
@@ -554,6 +595,107 @@ fn loopBlocks(a: A, ix: *const Ix.Index) A.Error![]const bool {
         }
     }
     return loops;
+}
+
+/// By block id, whether a block is on a loop's rare side, judged by the
+/// loop's shape alone, as code layout and register assignment judge it
+/// (`block_order.zig` `Paths`, `liveness.zig` `blockWeights`): of a
+/// branch's two sides in a loop, the one that calls is rare when the other
+/// doesn't (the path a loop takes on every trip seldom calls), and so is
+/// what only rare blocks lead to, up to the next loop.
+fn rareBlocks(ix: *const Ix.Index) [V.large_blocks]bool {
+    const g = ix.g;
+    // Only a caller within the large size asks: its blocks fit these.
+    std.debug.assert(g.blocks.items.len <= V.large_blocks);
+    // Loop depth: each loop's blocks, found from its back edges, count it.
+    var depth: [V.large_blocks]u8 = @splat(0);
+    var seen: [V.large_blocks]G.Block = @splat(.entry); // the entry can't have a back edge
+    var work: [V.large_blocks]G.Block = undefined;
+    for (ix.rpo) |head| for (ix.preds(head)) |tail| {
+        if (!ix.reachable(tail) or !ix.dominates(head, tail)) continue;
+        if (seen[n(head)] != head) {
+            seen[n(head)] = head;
+            depth[n(head)] +|= 1;
+        }
+        if (seen[n(tail)] == head) continue;
+        seen[n(tail)] = head;
+        // Each block goes on the list once per loop.
+        work[0] = tail;
+        var len: usize = 1;
+        while (len != 0) {
+            len -= 1;
+            const b = work[len];
+            depth[n(b)] +|= 1;
+            for (ix.preds(b)) |p| {
+                if (seen[n(p)] == head or !ix.reachable(p) or !ix.dominates(head, p)) continue;
+                seen[n(p)] = head;
+                work[len] = p;
+                len += 1;
+            }
+        }
+    };
+    const Shape = struct {
+        ix: *const Ix.Index,
+        depth: []const u8,
+
+        /// `b`'s one predecessor, in `b`'s loop, or null.
+        fn up(s: @This(), b: G.Block) ?G.Block {
+            const preds = s.ix.preds(b);
+            if (preds.len != 1 or s.depth[n(preds[0])] != s.depth[n(b)]) return null;
+            return preds[0];
+        }
+
+        /// The other side of the two-way branch in its loop that `b` is a
+        /// side of, or null (a side that leaves the loop is no side).
+        fn other(s: @This(), b: G.Block) ?G.Block {
+            const p = s.up(b) orelse return null;
+            const br = switch (s.ix.g.basic(p).term.?) {
+                .branch => |br| br,
+                else => return null,
+            };
+            if (br.yes == br.no) return null;
+            const o = if (br.yes == b) br.no else br.yes;
+            return if (s.depth[n(o)] >= s.depth[n(b)]) o else null;
+        }
+    };
+    const shape: Shape = .{ .ix = ix, .depth = &depth };
+    // The sides that call: going up from a call through blocks of one
+    // predecessor in its loop, the first side of a branch.
+    var calls: [V.large_blocks]bool = @splat(false);
+    for (ix.rpo) |b| if (depth[n(b)] != 0 and hasCall(g, b)) {
+        var at = b;
+        while (true) {
+            if (shape.other(at) != null) {
+                calls[n(at)] = true;
+                break;
+            }
+            const p = shape.up(at) orelse break;
+            if (g.basic(p).term.? == .switch_) break; // no arm is the rare one
+            at = p;
+        }
+    };
+    // Rare: a calling side whose other side doesn't call, a side of a rare
+    // block, or a block every way into which, in its loop, is rare. A loop's
+    // header, and a block after an inner loop, are not.
+    var rare: [V.large_blocks]bool = @splat(false);
+    for (ix.rpo) |b| {
+        if (depth[n(b)] == 0) continue;
+        rare[n(b)] = if (shape.up(b)) |p| side: {
+            const o = shape.other(b) orelse break :side rare[n(p)];
+            break :side rare[n(p)] or (calls[n(b)] and !calls[n(o)]);
+        } else for (ix.preds(b)) |p| {
+            if (ix.rank[n(p)] >= ix.rank[n(b)] or depth[n(p)] != depth[n(b)] or !rare[n(p)]) break false;
+        } else true;
+    }
+    return rare;
+}
+
+fn hasCall(g: *const G.Graph, b: G.Block) bool {
+    const basic = g.basic(b);
+    for (g.insts.items[basic.start..][0..basic.count]) |inst| {
+        if (G.effects(inst.op) == .call) return true;
+    }
+    return false;
 }
 
 fn emit(a: A, strings: A, ix: *const Ix.Index, cuts: []Cut) A.Error!G.Graph {

@@ -3987,7 +3987,7 @@ const Translate = struct {
         } else {
             try t.matchScalars(subject, x, &join);
         }
-        try t.matchArm(x.blocks[x.values.len], &join);
+        try t.matchArm(x.blocks[x.blocks.len - 1], &join);
         // The facts walker indexes the absent arm after the present arms.
         if (absent) |no| {
             t.g.begin(no);
@@ -3999,19 +3999,33 @@ const Translate = struct {
         } else t.noFallthrough(id, .scope_end);
     }
 
+    /// The index of `x`'s last block, which runs when no other does: its
+    /// arm's values need no test.
+    fn defaultArm(x: C.Match) u32 {
+        return @intCast(x.blocks.len - 1);
+    }
+
     fn matchSwitch(t: *Translate, tag: G.Value, x: C.Match, join: *?G.Block) Error!void {
         const int = t.g.ty(tag).int;
-        const keys = try t.g.a.alloc(u64, x.values.len);
-        const targets = try t.g.a.alloc(G.Block, keys.len + 1);
-        for (keys, targets[0..keys.len], x.values) |*key, *to, v| {
-            key.* = @as(u64, @truncate(@as(u128, @bitCast(v.min)))) & int.mask();
-            to.* = try t.g.block();
+        const default_arm = defaultArm(x);
+        var count: usize = 0;
+        for (x.arms) |arm| count += @intFromBool(arm != default_arm);
+        const blocks = try t.g.a.alloc(G.Block, default_arm);
+        const keys = try t.g.a.alloc(u64, count);
+        const targets = try t.g.a.alloc(G.Block, count + 1);
+        for (blocks) |*to| to.* = try t.g.block();
+        var k: usize = 0;
+        for (x.values, x.arms) |v, arm| {
+            if (arm == default_arm) continue;
+            keys[k] = @as(u64, @truncate(@as(u128, @bitCast(v.min)))) & int.mask();
+            targets[k] = blocks[arm];
+            k += 1;
         }
         const other = try t.g.block();
-        targets[keys.len] = other;
+        targets[count] = other;
         t.g.end(.{ .switch_ = .{ .value = tag, .keys = keys, .targets = targets } });
         // Emit the arms in facts order before sorting the dispatch keys.
-        for (targets[0..keys.len], x.blocks[0..keys.len]) |to, arm| {
+        for (blocks, x.blocks[0..default_arm]) |to, arm| {
             t.g.begin(to);
             try t.matchArm(arm, join);
         }
@@ -4028,67 +4042,84 @@ const Translate = struct {
         else
             try t.read(V.enum_tag, try V.sumTag(&t.g, types, subject.type, V.address(subject)));
         const lane = t.g.ty(scalar);
-        // A chain tests keys in source order, one compare each, and the
-        // processor predicts a chain whose common keys come first; a switch
-        // costs every key one dispatch, a table's an indirect jump that waits
-        // on a load. Only a match with many keys gains. A chain also keeps
-        // each test's facts visible to the scalar passes.
-        if (t.p.optimise.literal_switches and x.values.len >= switch_keys and lane == .int) {
-            for (x.values) |v| {
-                if (v.min != v.max) break;
-            } else return t.matchSwitch(scalar, x, join);
+        const default_arm = defaultArm(x);
+        // A chain tests keys in source order, one compare each, and keeps
+        // each test's facts visible to the scalar passes; the one rule for
+        // tests of one key (`G.Switch.plan`) says when a switch does better.
+        if (t.p.optimise.literal_switches and lane == .int) plan: {
+            const keys = try t.g.a.alloc(u64, x.values.len);
+            const targets = try t.g.a.alloc(G.Block, x.values.len);
+            for (x.values, x.arms, keys, targets) |v, arm, *key, *to| {
+                if (v.min != v.max) break :plan;
+                key.* = @as(u64, @truncate(@as(u128, @bitCast(v.min)))) & lane.int.mask();
+                to.* = @fromBackingInt(arm);
+            }
+            if (G.Switch.plan(lane.int, keys, targets, @fromBackingInt(default_arm)) == .chain) break :plan;
+            return t.matchSwitch(scalar, x, join);
         }
-        for (x.values, x.blocks[0..x.values.len]) |values, arm| {
+        var k: usize = 0;
+        while (k < x.values.len) {
+            const arm = x.arms[k];
+            if (arm == default_arm) {
+                k += 1;
+                continue;
+            }
+            // An arm's keys are tested in turn before its one body.
             const yes = try t.g.block();
-            const no = try t.g.block();
-            const first = try t.g.emit(lane, .{ .iconst = @truncate(@as(u128, @bitCast(values.min))) });
-            const fits = if (values.min == values.max) try V.equalLanes(&t.g, scalar, first) else blk: {
-                const at_least = try t.g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ first, scalar } } });
-                const upper = try t.g.block();
-                t.g.end(.{ .branch = .{ .cond = at_least, .yes = upper, .no = no } });
-                t.g.begin(upper);
-                const last = try t.g.emit(lane, .{ .iconst = @truncate(@as(u128, @bitCast(values.max))) });
-                break :blk try t.g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ scalar, last } } });
-            };
-            t.g.end(.{ .branch = .{ .cond = fits, .yes = yes, .no = no } });
+            var no: G.Block = undefined;
+            while (k < x.values.len and x.arms[k] == arm) : (k += 1) {
+                const values = x.values[k];
+                no = try t.g.block();
+                const first = try t.g.emit(lane, .{ .iconst = @truncate(@as(u128, @bitCast(values.min))) });
+                const fits = if (values.min == values.max) try V.equalLanes(&t.g, scalar, first) else blk: {
+                    const at_least = try t.g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ first, scalar } } });
+                    const upper = try t.g.block();
+                    t.g.end(.{ .branch = .{ .cond = at_least, .yes = upper, .no = no } });
+                    t.g.begin(upper);
+                    const last = try t.g.emit(lane, .{ .iconst = @truncate(@as(u128, @bitCast(values.max))) });
+                    break :blk try t.g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ scalar, last } } });
+                };
+                t.g.end(.{ .branch = .{ .cond = fits, .yes = yes, .no = no } });
+                if (k + 1 < x.values.len and x.arms[k + 1] == arm) t.g.begin(no);
+            }
             t.g.begin(yes);
-            try t.matchArm(arm, join);
+            try t.matchArm(x.blocks[arm], join);
             t.g.begin(no);
         }
     }
-
-    /// The fewest explicit keys a literal match switches on: tuned on the
-    /// benchmark rows (src/design/core-lowering.md, "Translate once, consume values").
-    const switch_keys = 12;
 
     fn matchStrings(t: *Translate, subject: V.Value, x: C.Match, join: *?G.Block) Error!void {
         if (x.values.len == 0) return;
         const g = &t.g;
         const a = g.a;
+        const default_arm = defaultArm(x);
+        const bodies = try a.alloc(G.Block, default_arm);
+        for (bodies) |*b| b.* = try g.block();
+        const fallback = try g.block();
+        // Per value: its arm's body, or the fallback for the last block's.
         const entries = try a.alloc(G.Block, x.values.len);
         var groups: std.AutoArrayHashMapUnmanaged(usize, std.ArrayList(usize)) = .empty;
-        for (x.values, entries, 0..) |value, *arm_block, i| {
-            arm_block.* = try g.block();
+        for (x.values, entries, x.arms, 0..) |value, *arm_block, arm, i| {
+            arm_block.* = if (arm == default_arm) fallback else bodies[arm];
             const bucket = try groups.getOrPut(a, x.strings[@intCast(value.min)].len);
             if (!bucket.found_existing) bucket.value_ptr.* = .empty;
             try bucket.value_ptr.append(a, i);
         }
 
-        const fallback = try g.block();
         const layout = D.layout(t.p.module.typeDecls(), subject.type).?;
         const home = V.address(subject);
         const count = try layout.count(g, home);
-        for (groups.keys(), groups.values(), 0..) |length, arms, i| {
-            const same_length = if (length == 0) entries[arms.items[0]] else try g.block();
+        for (groups.keys(), groups.values(), 0..) |length, members, i| {
+            const same_length = if (length == 0) entries[members.items[0]] else try g.block();
             const next_length = if (i + 1 == groups.count()) fallback else try g.block();
             const len = try g.emit(G.word, .{ .iconst = length });
             g.end(.{ .branch = .{ .cond = try V.equalLanes(g, count, len), .yes = same_length, .no = next_length } });
             if (length != 0) {
                 g.begin(same_length);
                 const run = try D.LiteralRun.begin(g, try layout.items(g, home), length);
-                for (arms.items, 0..) |arm, j| {
-                    const next = if (j + 1 == arms.items.len) fallback else try g.block();
-                    try run.branch(g, x.strings[@intCast(x.values[arm].min)], entries[arm], next);
+                for (members.items, 0..) |member, j| {
+                    const next = if (j + 1 == members.items.len) fallback else try g.block();
+                    try run.branch(g, x.strings[@intCast(x.values[member].min)], entries[member], next);
                     if (next != fallback) g.begin(next);
                 }
             }
@@ -4097,16 +4128,15 @@ const Translate = struct {
 
         // Tests can be reordered because checked patterns are disjoint. Keep
         // arm emission in occurrence order to consume the same checked facts.
-        for (entries, x.blocks[0..x.values.len]) |arm_block, arm| {
-            g.begin(arm_block);
+        for (bodies, x.blocks[0..default_arm]) |arm_entry, arm| {
+            g.begin(arm_entry);
             try t.matchArm(arm, join);
         }
         g.begin(fallback);
     }
 
     fn matchArm(t: *Translate, arm: C.Block, join: *?G.Block) Error!void {
-        // The alternatives of one arm each have a copy of its block, with the
-        // same bindings: a cell chosen in one copy doesn't dominate the next.
+        // A cell an arm chose doesn't dominate the next arm.
         const chosen = t.chosen.items.len;
         try t.scope(arm.stmts, arm.end);
         for (t.chosen.items[chosen..]) |i| t.cells[i] = unallocated_cell;

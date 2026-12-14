@@ -1862,13 +1862,15 @@ pub const If = struct {
     blocks: []Block,
 };
 
-/// A `match` on an enum, a number or a `String`: `subject` is evaluated once, and the first
-/// block whose values hold it runs, or the last block when none does. There is one more
-/// block than `values`: the last block is the `_` arm, or the last arm when the arms cover
-/// every value. Arms that can never match are left out.
+/// A `match` on an enum, a number or a `String`: `subject` is evaluated once, and the
+/// block of the value that holds it runs, or the last block when none does. One block per
+/// arm, however many values it lists, in the arms' order: the last block is the `_` arm, or
+/// the last arm when the arms cover every value. Arms that can never match are left out.
 pub const Match = struct {
     subject: *Expr,
     values: []const Values,
+    /// Per value: the index of its arm's block. Values of the last block's arm need no test.
+    arms: []const u32,
     blocks: []Block,
     /// On an optional: the block that runs where `subject` is null. `values` and `blocks`
     /// then match what it holds.

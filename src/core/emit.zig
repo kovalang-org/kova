@@ -357,7 +357,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 try e.jumpOn(if (inverted) br.no else br.yes, flags, inverted);
                 if (!inverted and m.blocks[@backingInt(br.no)] != next_index) try e.jump(br.no, null);
             },
-            .switch_ => |sw| try e.dispatch(sw, X.gpr(src[0]), next_index),
+            .switch_ => |sw| try e.dispatch(sw, src, next_index),
             .exit_bounds => |b| {
                 if (b.mem) |k| {
                     const mem = m.memories.items[k];
@@ -985,45 +985,48 @@ const Emit = struct {
         }
         return lo;
     }
-    fn dispatch(w: *Emit, sw: *const M.Switch, lhs: Reg, next: u32) !void {
+    fn dispatch(w: *Emit, sw: *const M.Switch, src: []const M.Reg, next: u32) !void {
         const fallthrough = w.m.blocks[@backingInt(sw.default)] == next;
-        const base = sw.cases[0].bits;
-        const index = if (base == 0) lhs else .r10;
-        switch (sw.dispatch) {
-            .search => return w.search(sw, lhs, sw.cases, fallthrough),
-            .bits, .table => {
-                // Subtract modulo the GPR width, then range-check unsigned.
-                const bias: i64 = @bitCast(0 -% base);
-                if (base != 0) if (std.math.cast(i32, bias)) |disp| {
-                    try w.e.leaAddress(.r10, .{ .base = lhs, .disp = disp });
-                } else {
-                    try w.e.imm(.r11, base);
-                    try w.e.mov(.r10, lhs);
-                    try w.e.alu(.sub, .r10, .r11);
-                };
-                try w.e.aluImm(.cmp, index, @intCast(sw.bound()));
-                try w.jump(sw.default, .above);
-            },
+        const index = X.gpr(src[0]);
+        if (sw.dispatch == .search) {
+            // A wide key compares through r11, so the key moves out of it.
+            const key: Reg = if (index == .r11) .r10 else index;
+            if (index == .r11) try w.e.mov(.r10, .r11);
+            return w.search(sw, key, sw.cases, fallthrough);
         }
+        // Range-check the index (the key less `origin()`) unsigned.
+        try w.e.aluImm(.cmp, index, @intCast(sw.bound()));
+        try w.jump(sw.default, .above);
         switch (sw.dispatch) {
             .search => unreachable,
             .bits => |masks| {
+                var k: usize = 1;
                 for (masks) |mask| {
-                    try w.e.imm(.r11, mask.bits);
-                    try w.e.bitTest(.r11, index);
+                    // One key is one compare.
+                    if (@popCount(mask.bits) == 1) {
+                        try w.e.aluImm(.cmp, index, @ctz(mask.bits));
+                        try w.jump(mask.to, .equal);
+                        continue;
+                    }
+                    try w.e.bitTest(X.gpr(src[k]), index);
                     try w.jump(mask.to, .below);
+                    k += 1;
                 }
                 if (!fallthrough) try w.jump(sw.default, null);
             },
             .table => |targets| {
+                // The table's address and the entry take the two scratch
+                // registers the index isn't in.
+                const at: Reg = if (index == .r11) .r10 else .r11;
+                const entry: Reg = if (index == .r11) .r11 else .r10;
                 const offset = try JumpTables.reserve(w.e.a, &w.data, &w.data_alignment, targets.len);
-                try w.dataAddress(.r11, try w.dataSymbol(offset, targets.len * 4));
-                try w.e.laneAddress(true, .r10, .{ .base = .r11, .index = index, .shift = 2 }, 32, true);
+                try w.dataAddress(at, try w.dataSymbol(offset, targets.len * 4));
+                try w.e.laneAddress(true, entry, .{ .base = at, .index = index, .shift = 2 }, 32, true);
                 const anchor = w.e.code.items.len;
-                const lea = try w.e.ripAddress(.r11, false);
+                const lea = try w.e.ripAddress(at, false);
                 try enc.Encoder.patchRelative(w.e.code.items, lea, anchor);
-                try w.e.alu(.add, .r10, .r11);
-                try w.e.jumpRegister(.r10);
+                try w.e.alu(.add, entry, at);
+                try w.e.jumpRegister(entry);
                 try w.tables.add(w.e.a, offset, anchor, targets);
             },
         }

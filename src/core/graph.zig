@@ -554,6 +554,43 @@ pub const Switch = struct {
         return sw.targets[sw.keys.len];
     }
 
+    /// How a test of one integer against literal keys is dispatched: the one rule that
+    /// lowering, simplify's formation and selection share (src/design/optimiser.md,
+    /// "Tests of one key"). `chain` tests the keys one by one in their order.
+    pub const Plan = enum { chain, bits, table, search };
+
+    /// Fewest keys one membership mask (one target besides the default) and two
+    /// masks dispatch; fewest keys reaching more targets that leave a chain.
+    pub const bit_keys = [2]usize{ 3, 5 };
+    pub const many_keys = 12;
+
+    /// `targets[i]` is key `i`'s; a key whose target is `default` is no case.
+    pub fn plan(int: Ty.Int, keys: []const u64, targets: []const Block, default_to: Block) Plan {
+        var count: usize = 0;
+        var low: u64 = std.math.maxInt(u64);
+        var high: u64 = 0;
+        var arms: [2]Block = undefined;
+        var used: usize = 0;
+        var more = false;
+        for (keys, targets[0..keys.len]) |key, to| {
+            if (to == default_to) continue;
+            count += 1;
+            const at = int.orderKey(key);
+            low = @min(low, at);
+            high = @max(high, at);
+            if (std.mem.indexOfScalar(Block, arms[0..used], to) != null) continue;
+            if (used == arms.len) more = true else {
+                arms[used] = to;
+                used += 1;
+            }
+        }
+        if (count == 0) return .chain;
+        const width = high - low;
+        if (!more and width < 64 and count >= bit_keys[used - 1]) return .bits;
+        if (count < many_keys) return .chain;
+        return if (width < 4096 and width < count * 5) .table else .search;
+    }
+
     pub fn sort(keys: []u64, targets: []Block, int: Ty.Int) void {
         std.mem.sortContext(0, keys.len, struct {
             keys: []u64,

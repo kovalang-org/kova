@@ -338,12 +338,20 @@ const Paths = struct {
             // A child that follows a change needs the copy here if anything
             // below it uses the slot. So does a join, unless every other
             // way into it comes from below it, as into a loop: then the
-            // copy goes on the edge from this block.
+            // copy goes on the edge from this block; or every way into it
+            // comes from this block through blocks that leave the source
+            // and the slot alone, as one arm's several keys reach its body:
+            // then the copy goes at the join's top.
             const edges = sinks.items.len;
             if (!need) for (s.children[n(b)].items) |child| {
                 if (!usedBelow(uses, ix.dom[n(child)])) continue;
                 if (dirty) need = true else if (ix.preds(child).len != 1) {
-                    if (entered(ix, b, child)) try sinks.append(s.a, .{ .block = b, .to = child }) else need = true;
+                    if (entered(ix, b, child))
+                        try sinks.append(s.a, .{ .block = b, .to = child })
+                    else if (s.quietJoin(b, child, copy.src, slot))
+                        try sinks.append(s.a, .{ .block = child })
+                    else
+                        need = true;
                 }
             };
             if (need) {
@@ -456,6 +464,27 @@ const Paths = struct {
             if (pred == b) from_b += 1 else if (!ix.dominates(child, pred)) return false;
         }
         return from_b == 1;
+    }
+
+    /// Every way into `join` comes from `b`, directly or through blocks
+    /// below it, each entered only from the one above, whose instructions
+    /// and terminators neither change the source nor use the slot.
+    fn quietJoin(s: *const Paths, b: G.Block, join: G.Block, source: G.Value, slot: u32) bool {
+        const ix = s.ix;
+        for (ix.preds(join)) |pred| {
+            var x = pred;
+            var steps: usize = 0;
+            while (x != b) : (steps += 1) {
+                if (steps == 8 or !ix.dominates(b, x) or ix.preds(x).len != 1) return false;
+                const basic = ix.g.basic(x);
+                for (ix.g.insts.items[basic.start..][0..basic.count]) |row| {
+                    if (usesSlot(ix, row.op, slot) or s.clobbers(source, row.op)) return false;
+                }
+                if (usesSlotTerm(ix, basic.term.?, slot)) return false;
+                x = ix.preds(x)[0];
+            }
+        }
+        return true;
     }
 
     fn kept(s: *const Paths, v: G.Value) bool {

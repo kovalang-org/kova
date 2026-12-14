@@ -805,6 +805,17 @@ fn Demand(comptime Sink: type) type {
                 return source < entries.len and entries[source].homeLane();
             }
 
+            /// Whether the body being optimised is an iterator's producer,
+            /// or a copy of one.
+            pub fn ownProducer(r: *const Resolver) bool {
+                if (r.target != .entry) return false;
+                const d = r.demand;
+                const at = @backingInt(r.target.entry);
+                const source = if (at < d.base) at else if (at - d.base < d.copies.len) @backingInt(d.copies.items[at - d.base].callee) else return false;
+                const entries = d.ctx.p.entries.items;
+                return source < entries.len and entries[source].yielded != null;
+            }
+
             /// Whether the body being optimised takes a hidden result home.
             pub fn ownResultHome(r: *const Resolver) bool {
                 return r.target == .entry and r.resultHome(r.target.entry);

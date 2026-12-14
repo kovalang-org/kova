@@ -35,7 +35,6 @@ pub const Parts = struct {
     reuse: bool = true,
     @"input-words": bool = true,
     branches: bool = true,
-    switches: bool = false,
     bounds: bool = true,
     places: bool = true,
     thread: bool = true,
@@ -257,7 +256,7 @@ const Simplify = struct {
     fn replace(s: *Simplify, i: usize, result: G.Value, with: G.Value) void {
         s.acts[i] = .{ .value = with };
         s.rep[n(result)] = with;
-        if (s.parts.@"known-joins" or s.parts.@"branch-bools" or s.parts.switches) s.pinned[n(with)] = true;
+        if (s.parts.@"known-joins" or s.parts.@"branch-bools") s.pinned[n(with)] = true;
         s.edits += 1;
     }
 
@@ -1066,19 +1065,13 @@ const Simplify = struct {
         for (s.ix.rpo) |b| s.terms[n(b)] = try s.decide(b, s.g.basic(b).term.?);
         // Forward again through what the first sweep decided for blocks
         // after each one: an edge it threaded may have left a block empty.
-        var branches: u32 = 0;
         for (s.ix.rpo) |b| s.terms[n(b)] = switch (s.terms[n(b)].?) {
-            .branch => |br| blk: {
-                branches += 1;
-                break :blk s.branchTo(b, br.cond, br.yes, br.no);
-            },
+            .branch => |br| s.branchTo(b, br.cond, br.yes, br.no),
             .jump => |e| s.jumpFrom(b, e.to, e.args),
             else => |term| term,
         };
         try s.resolveBlocked();
-        const before = s.counts.threaded;
         if (s.parts.@"branch-bools") try s.threadBoolBranches();
-        if (s.parts.switches and branches + (s.counts.threaded - before) >= min_switch_cases) try s.formSwitches();
         for (s.ix.rpo) |b| {
             if (!sameTerm(s.g.basic(b).term.?, s.terms[n(b)].?)) s.edits += 1;
         }
@@ -1154,149 +1147,6 @@ const Simplify = struct {
         const term = s.terms[n(to)].?;
         if (term != .branch or s.value(term.branch.cond) != s.value(cond)) return to;
         return if (yes) term.branch.yes else term.branch.no;
-    }
-
-    const min_switch_cases = 4;
-    const Equality = struct { value: G.Value, bits: u64, yes: G.Block, no: G.Block };
-
-    fn equality(s: *const Simplify, b: G.Block) ?Equality {
-        const term = s.terms[n(b)].?;
-        if (term != .branch) return null;
-        const br = term.branch;
-        const op = s.defOp(s.value(br.cond)) orelse return null;
-        if (op.* != .compare or (op.compare.op != .eq and op.compare.op != .ne)) return null;
-        const x, const y = op.compare.operands;
-        const subject, const bits = if (s.literal(y)) |k| .{ s.value(x), k } else .{ s.value(y), s.literal(x) orelse return null };
-        const ty = s.g.ty(subject);
-        if (ty != .int) return null;
-        return if (op.compare.op == .eq)
-            .{ .value = subject, .bits = bits & ty.int.mask(), .yes = br.yes, .no = br.no }
-        else
-            .{ .value = subject, .bits = bits & ty.int.mask(), .yes = br.no, .no = br.yes };
-    }
-
-    /// Bypass only a private block that computed one test and its literal.
-    /// In particular no effects, proof metadata or definitions used outside
-    /// it can be skipped, and a backedge never moves up to a different header.
-    fn privateTest(s: *const Simplify, from: G.Block, to: G.Block) bool {
-        if (s.ix.rank[n(to)] <= s.ix.rank[n(from)]) return false;
-        const preds = s.ix.preds(to);
-        if (preds.len != 1 or preds[0] != from) return false;
-        const basic = s.g.basic(to);
-        if (basic.params.len != 0 or basic.count > 2 or basic.term.? != .branch) return false;
-        const cond = basic.term.?.branch.cond;
-        const compare = s.ix.op(cond) orelse return false;
-        if (compare.* != .compare) return false;
-        for (s.g.insts.items[basic.start..][0..basic.count]) |inst| {
-            const v = inst.result orelse return false;
-            if (s.pinned[n(v)] or s.ix.uses[n(v)] != 1) return false;
-            if (v != cond and (inst.op != .iconst or (v != compare.compare.operands[0] and v != compare.compare.operands[1]))) return false;
-        }
-        return true;
-    }
-
-    noinline fn formSwitches(s: *Simplify) A.Error!void {
-        var incoming: []u32 = &.{};
-        for (s.ix.rpo) |b| {
-            // Shape screen: a chain head branches to a test block it alone enters.
-            const term = s.terms[n(b)].?;
-            if (term != .branch or !(s.testShaped(term.branch.yes) or s.testShaped(term.branch.no))) continue;
-            if (s.equality(b)) |first| try s.formSwitch(b, first, &incoming);
-        }
-    }
-
-    /// What `privateTest` needs of a block's own form, read without its definitions.
-    fn testShaped(s: *const Simplify, b: G.Block) bool {
-        const basic = s.g.basic(b);
-        return basic.params.len == 0 and basic.count <= 2 and basic.term.? == .branch;
-    }
-
-    noinline fn formSwitch(s: *Simplify, head: G.Block, first: Equality, incoming: *[]u32) A.Error!void {
-        if (incoming.*.len != 0 and incoming.*[n(head)] == 0 and head != .entry) return;
-        if (!s.privateTest(head, first.no)) return;
-        var keys: [64]u64 = undefined;
-        var targets: [keys.len]G.Block = undefined;
-        var blocks: [keys.len]G.Block = undefined;
-        var count: usize = 0;
-        var at = head;
-        var eq = first;
-        while (true) {
-            // Moving an edge back into a loop could create another entry.
-            if (s.ix.rank[n(eq.yes)] <= s.ix.rank[n(at)] or s.ix.rank[n(eq.no)] <= s.ix.rank[n(at)]) break;
-            for (keys[0..count]) |key| {
-                if (key == eq.bits) break;
-            } else {
-                blocks[count] = at;
-                keys[count] = eq.bits;
-                targets[count] = eq.yes;
-                count += 1;
-                const next = eq.no;
-                if (count == keys.len or !s.privateTest(at, next) or (incoming.*.len != 0 and incoming.*[n(next)] != 1)) break;
-                const after = s.equality(next) orelse break;
-                if (after.value != first.value) break;
-                at = next;
-                eq = after;
-                continue;
-            }
-            break;
-        }
-        const int = s.g.ty(first.value).int;
-        if (count < min_switch_cases or !compactChain(int, keys[0..count], targets[0..count])) return;
-        // Threading can add entries absent in the original index. Count
-        // decided entries once, on demand, for a compact candidate.
-        if (incoming.*.len == 0) {
-            incoming.* = try s.a.alloc(u32, s.terms.len);
-            @memset(incoming.*, 0);
-            for (s.ix.rpo) |b| {
-                var short: [2]G.Block = undefined;
-                for (s.terms[n(b)].?.successors(&short)) |to| incoming.*[n(to)] += 1;
-            }
-            // A placement can write a definition into a block that held
-            // only the test in the input. Treat it as an additional use of
-            // that entry so we never bypass the new definition.
-            for (s.seed_moves) |move| incoming.*[n(move.to)] += 1;
-            for (s.placed_reads.items) |read| incoming.*[n(read.at)] += 1;
-            for (blocks[1..count], 1..) |b, k| {
-                if (incoming.*[n(b)] == 1) continue;
-                count = k;
-                break;
-            }
-            if (count < min_switch_cases or !compactChain(int, keys[0..count], targets[0..count])) return;
-        }
-        const default = s.equality(blocks[count - 1]).?.no;
-        const out_keys = try s.a.dupe(u64, keys[0..count]);
-        const out_targets = try s.a.alloc(G.Block, count + 1);
-        @memcpy(out_targets[0..count], targets[0..count]);
-        out_targets[count] = default;
-        for (blocks[0..count]) |b| {
-            const br = s.terms[n(b)].?.branch;
-            incoming.*[n(br.yes)] -= 1;
-            incoming.*[n(br.no)] -= 1;
-        }
-        for (out_targets) |to| incoming.*[n(to)] += 1;
-        G.Switch.sort(out_keys, out_targets, int);
-        s.terms[n(head)] = .{ .switch_ = .{ .value = first.value, .keys = out_keys, .targets = out_targets } };
-    }
-
-    /// Preserve the order of sparse tests: even a cold sparse tail can
-    /// change the layout and allocation of the loop containing it. Nearby
-    /// keys sharing a destination can justify more holes than distinct arms.
-    fn compactChain(int: G.Ty.Int, keys: []const u64, targets: []const G.Block) bool {
-        var low = int.orderKey(keys[0]);
-        var high = low;
-        for (keys[1..]) |key| {
-            const at = int.orderKey(key);
-            low = @min(low, at);
-            high = @max(high, at);
-        }
-        if (high - low < keys.len * 5) return true;
-        if (high - low >= keys.len * 16) return false;
-        const first = targets[0];
-        const other = for (targets[1..]) |to| {
-            if (to != first) break to;
-        } else first;
-        for (targets) |to| if (to != first and to != other) return false;
-        return true;
     }
 
     fn branchTo(s: *Simplify, b: G.Block, cond: G.Value, to_yes: G.Block, to_no: G.Block) G.Term {

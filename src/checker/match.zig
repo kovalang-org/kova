@@ -470,23 +470,29 @@ fn choiceEnd(c: *Checker, e: *const ast.Expr, h: Head, start: State, block_ends:
 /// of them as the one that runs when no other does.
 fn matchOf(c: *Checker, h: MatchHead, blocks: []C.Block) !C.Match {
     var values: std.ArrayList(C.Values) = .empty;
+    var arms: std.ArrayList(u32) = .empty;
     var live: std.ArrayList(C.Block) = .empty;
     var null_block: ?C.Block = null;
     for (h.alternatives, blocks) |alternatives, arm_block| {
+        // An arm's block appears once, however many of its values can match.
+        var index: ?u32 = null;
         for (alternatives) |a| {
-            switch (a) {
-                .dead => {},
-                .values => |v| {
-                    try values.append(c.arena, v);
-                    try live.append(c.arena, arm_block);
-                },
-                .wildcard => try live.append(c.arena, arm_block),
-                .null => null_block = arm_block,
+            if (a == .dead) continue;
+            if (a == .null) {
+                null_block = arm_block;
+                continue;
+            }
+            if (index == null) {
+                index = @intCast(live.items.len);
+                try live.append(c.arena, arm_block);
+            }
+            if (a == .values) {
+                try values.append(c.arena, a.values);
+                try arms.append(c.arena, index.?);
             }
         }
     }
-    if (values.items.len == live.items.len) _ = values.pop();
-    return .{ .subject = h.optional orelse h.subject, .values = values.items, .blocks = live.items, .strings = h.strings, .null_block = null_block };
+    return .{ .subject = h.optional orelse h.subject, .values = values.items, .arms = arms.items, .blocks = live.items, .strings = h.strings, .null_block = null_block };
 }
 
 /// Checks the value a `match` is on and the patterns of its arms, and that the arms
