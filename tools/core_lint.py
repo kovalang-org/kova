@@ -145,12 +145,14 @@ STORE_READERS = {
         # The accessor itself.
         '.load, .store => |mem| mem,': 1,
         # `Func.leaf`: the tag alone, no operand.
-        '.parameter, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .mul, .mul_imm => {},': 1,
+        '.parameter, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .alu_mem, .alu_rmw, .mul, .mul_imm => {},': 1,
         'std.debug.assert(src.len == address or (op == .store and src.len == address + 1));': 1,
         '.store => |mem| {': 1,
         'i.op.store.ty = ty;': 1,
         # The graph's store, selected.
         '.store => |st| try selectMemory(m, g, defs, g.ty(st.value), st.pointer, null, st.value, null, frame),': 1,
+        # The graph's store a read-modify-write writes (`rmwOf`): its pointer and value.
+        '.store => |st| st,': 1,
         'try expectEqual(slot, rows[1].op.store.slot.?);': 1,
         'try expectEqual(8, rows[1].op.store.offset);': 1,
         'try expectEqual(9, rows[1].op.store.imm);': 1,

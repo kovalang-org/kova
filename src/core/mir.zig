@@ -160,6 +160,10 @@ pub const Rules = struct {
     /// A store that writes a constant from the instruction itself (x86-64 `mov $imm, mem`:
     /// a sign-extended 32 bits, or the access's own low bytes), so it takes no register.
     store_immediate: bool = false,
+    /// An ALU operation, a compare or a branch's test that reads one operand from memory
+    /// (x86-64 `add 8(%rdi),%rax`, `cmp (%rsi),%eax`, `cmpb $0,(%rdx)`): a load read once,
+    /// by such a user, with no effect between them, is that user's operand (`Sink.memory`).
+    memory_operands: bool = false,
     /// An ALU operation whose second operand is shifted by a constant or inverted (arm64's
     /// shifted-register `add`, `sub`, `and`, `orr`, `eor`, and `bic`, `orn`, `eon`):
     /// `alu_shifted`. A conversion that keeps a value's bits is then no instruction either:
@@ -185,7 +189,7 @@ pub const Operand = struct { value: G.Value, fixed: ?Reg = null };
 /// A load or a store. Its operands, which `memoryOperands` reads: a store's value, none
 /// for a store of a constant, `imm` (`storeImmediate`), then the address's base, unless it
 /// is `slot`, and its index.
-const Memory = struct { ty: G.Ty, slot: ?G.Slot = null, offset: i32 = 0, index_shift: ?u2 = null, imm: i32 = 0 };
+pub const Memory = struct { ty: G.Ty, slot: ?G.Slot = null, offset: i32 = 0, index_shift: ?u2 = null, imm: i32 = 0 };
 
 /// A load's or a store's operands, of a slice `S` of them (`memoryOperands`).
 pub fn MemoryOperands(comptime S: type) type {
@@ -248,7 +252,9 @@ pub const Shift = enum(u8) {
 };
 pub const FloatWidth = enum(u8) { single, double };
 pub const FloatOp = enum(u8) { add, sub, mul, div };
-pub const Compare = struct { cond: Cond, imm: ?i32 = null };
+/// A compare's operands: two registers, or a register and `imm`; with `mem` (an index into
+/// `Func.memories`) the second is that memory operand, or with `imm` the first is.
+pub const Compare = struct { cond: Cond, imm: ?i32 = null, mem: ?u32 = null };
 pub const Shifted = struct { op: Alu, shift: Shift = .left, count: u8 = 0, invert: bool = false };
 /// A select's operands: its `no` arm, then its `yes` arm, but an arm `zero` names, which
 /// reads zero (`Rules.zero_register`), then, unless `cond` reads the preceding compare's
@@ -301,6 +307,12 @@ pub const Op = union(enum) {
     /// `op` of the first operand and the second shifted by `count`, and where `invert`
     /// inverted (`Rules.shifted_operands`); with one operand, of zero and it (`neg`).
     alu_shifted: Shifted,
+    /// `op` of the first operand and the memory operand `mem` (`Func.memories`), whose
+    /// address registers are the other operands.
+    alu_mem: struct { op: Alu, mem: u32 },
+    /// `op` of the memory operand `mem` (`Func.memories`) and the first operand, or `imm`,
+    /// written back to that memory: no result (`Sink.rmw`).
+    alu_rmw: struct { op: Alu, mem: u32, imm: ?i32 = null },
     mul,
     mul_imm: i32,
     float_const: u64,
@@ -345,7 +357,9 @@ pub const Op = union(enum) {
         cmp: ?union(enum) { int: Compare, float: FloatCompare } = null,
     },
     switch_: *const Switch,
-    exit_bounds: G.Block,
+    /// Fails unless the first operand, an index, is below the second, a count, or below
+    /// the memory operand `mem` (`Func.memories`), whose address registers follow it.
+    exit_bounds: struct { failure: G.Block, mem: ?u32 = null },
     /// Operands: the count, then the written end if any, then the written
     /// start and the end it is compared with if a start is written.
     exit_slice: struct { failure: G.Block, start: bool, end: bool, inclusive: bool },
@@ -396,6 +410,14 @@ pub const Func = struct {
     /// By core value, set by selection and read only by it: the value a conversion that
     /// keeps the bits stands for (`convertCopy`), itself where none.
     copies: []G.Value = &.{},
+    /// By core value, set by selection and read only by it: a producer its sole user
+    /// absorbs (`Sink`), written at that user and nowhere else.
+    sinks: []Sink = &.{},
+    /// Set by selection and read only by it: each multiply's `lea` index (`strideIndex`),
+    /// the last written and its block.
+    strides: std.AutoHashMapUnmanaged(G.Value, struct { value: G.Value, block: G.Block }) = .empty,
+    /// The memory operands of instructions other than loads and stores (`Rules.memory_operands`).
+    memories: std.ArrayList(Memory) = .empty,
     /// Hoisted single-instruction literals: rematerialize if no register fits.
     spare_constants: []const G.Value = &.{},
     insts: std.ArrayList(Inst) = .empty,
@@ -430,7 +452,7 @@ pub const Func = struct {
         for (m.insts.items) |i| switch (i.op) {
             .stack_parameter, .stack_record, .stack_arg, .stack_copy, .zero, .address, .lifetime, .sanitizer_access => return false,
             .set_site, .note_site, .note_access, .call, .foreign_call, .runtime_call, .call_indirect => return false,
-            .parameter, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .mul, .mul_imm => {},
+            .parameter, .copy, .div, .shift, .shift_imm, .imm, .lea, .lea_disp, .load, .store, .canonical, .alu, .alu_imm, .alu_shifted, .alu_mem, .alu_rmw, .mul, .mul_imm => {},
             .float_const, .float_sqrt, .byte_swap, .float_alu, .float_compare, .float_convert, .int_to_float, .float_to_int, .compare => {},
             .hash_seed, .data_addr, .static_addr, .sym_addr, .import_addr, .witness_addr, .outline_addr, .closure_addr, .entry_addr => {},
             .exit_nonzero, .exit_conversion, .exit_limit, .exit_byte_order, .exit_bounds, .exit_slice, .exit_alu, .exit_overflow, .panic => {},
@@ -509,6 +531,10 @@ pub const Func = struct {
         return m.sanitize == .address and s.exposed;
     }
 
+    inline fn sunk(m: *const Func, v: G.Value) Sink {
+        return if (@backingInt(v) < m.sinks.len) m.sinks[@backingInt(v)] else .none;
+    }
+
     /// The value `v` stands for, through conversions that keep the bits (`convertCopy`).
     inline fn original(m: *const Func, v: G.Value) G.Value {
         if (m.copies.len == 0) return v;
@@ -536,8 +562,8 @@ const FloatInt = struct { width: FloatWidth, wide: bool };
 /// The block an exit jumps to when its check fails: an edge from the middle of its block.
 pub fn exitTarget(op: Op) ?G.Block {
     return switch (op) {
-        .exit_nonzero, .exit_bounds => |b| b,
-        inline .exit_conversion, .exit_limit, .exit_slice, .exit_alu, .exit_overflow, .exit_byte_order => |x| x.failure,
+        .exit_nonzero => |b| b,
+        inline .exit_conversion, .exit_limit, .exit_slice, .exit_alu, .exit_overflow, .exit_byte_order, .exit_bounds => |x| x.failure,
         else => null,
     };
 }
@@ -549,7 +575,7 @@ pub fn reusesFirst(m: *const Func, op: Op) bool {
 }
 
 pub fn reusesFirstOp(op: Op) bool {
-    return op == .alu or op == .alu_imm or op == .exit_alu or op == .shift_imm or op == .mul or op == .canonical or op == .scalar_select or op == .float_alu or op == .byte_swap;
+    return op == .alu or op == .alu_imm or op == .alu_mem or op == .exit_alu or op == .shift_imm or op == .mul or op == .canonical or op == .scalar_select or op == .float_alu or op == .byte_swap;
 }
 fn alu(op: G.Arithmetic, signed: bool) Op {
     return switch (op) {
@@ -574,7 +600,9 @@ pub const Options = struct {
     rules: *const Rules,
     direct_code: bool = false,
     mul_immediate: bool = false,
-    select_flags: bool = false,
+    /// Release selection: the facts and the rules that read them (`Selection` in
+    /// machine.md), sinking compares and loads and scaling indexes.
+    matcher: bool = false,
     scalar_float: bool = false,
     schedule_float: bool = false,
     /// Read a shift by a constant or an inversion in place in its one ALU use, where the
@@ -661,7 +689,14 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
     // Emit the private panic blocks after the normal blocks, in check order.
     var exits: std.ArrayList(G.Block) = .empty;
     var deferred: std.ArrayList(Deferred) = .empty;
-    var use_counts: ?[]const u8 = null;
+    // Release selection reads the facts throughout; development only for a few rules.
+    var use_counts: ?Facts = null;
+    const facts: ?Facts = if (options.matcher) try Facts.scan(g) else null;
+    if (facts) |f| {
+        use_counts = f;
+        m.sinks = try a.alloc(Sink, g.types.items.len);
+        @memset(m.sinks, .none);
+    }
     const layout: ?BlockOrder.Layout = if (options.block_layout) blk: {
         const starts = try a.alloc(bool, g.blocks.items.len);
         for (g.blocks.items, starts, side, joined) |basic, *s, failure, success| s.* = !failure and !success and basic.term != null;
@@ -716,21 +751,13 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
                         }
                         try deferred.append(a, .{ .before = @intCast(m.insts.items.len), .block = m.block, .value = i.result.? });
                     },
-                    .compare => {
-                        if (options.select_flags and k + 1 < insts.len) {
-                            const consumed = try selectWithFlags(&m, g, defs, insts[k..], &deferred, &use_counts);
-                            if (consumed != 0) {
-                                k += consumed - 1;
-                                continue;
-                            }
-                            const unwrapped = try selectUnwrapped(&m, g, defs, insts[k..], &deferred, &use_counts);
-                            if (unwrapped != 0) {
-                                k += unwrapped - 1;
-                                continue;
-                            }
-                        }
-                        try selectInst(&m, g, defs, i, &frame, options);
-                    },
+                    .compare => if (facts) |f| {
+                        if (!sinkCompare(&m, g, defs, f, core_block, start + k))
+                            try selectInst(&m, g, defs, i, &frame, options);
+                    } else try selectInst(&m, g, defs, i, &frame, options),
+                    .load => if (facts != null and m.rules.memory_operands and g.sanitize == .none and g.access_lines.items.len == 0 and
+                        sinkLoad(&m, g, defs, facts.?, core_block, start + k, &frame))
+                    {} else try selectInst(&m, g, defs, i, &frame, options),
                     .arithmetic => {
                         if (options.schedule_float and insts.len - k >= 3 and schedulable(g, i)) {
                             k += try selectFloatRun(&m, g, defs, insts[k..], &frame, options) - 1;
@@ -749,7 +776,7 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
                 // Preserve the original comparison/branch selection even if
                 // materialization later drops the intervening definitions.
                 const adjacent = if (deferred.getLastOrNull()) |last| last.before != m.insts.items.len else true;
-                try selectTerm(&m, g, term, adjacent, &use_counts, forward);
+                try selectTerm(&m, g, defs, term, adjacent, &use_counts, forward);
                 break;
             }
             const c = term.check;
@@ -802,7 +829,12 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
                     else
                         try m.add(op, &.{m.use(.limit_wide, 0, v.value)}, null, m.clobbersOf(.limit_wide));
                 },
-                .index => |args| try m.add(.{ .exit_bounds = c.failure }, &registers(args), null, 0),
+                .index => |args| if (m.sunk(args[1]) == .memory) {
+                    const o = try memoryOperand(&m, g, defs, args[1]);
+                    var uses: [3]Operand = .{ inReg(args[0]), undefined, undefined };
+                    @memcpy(uses[1..][0..o.n], o.uses[0..o.n]);
+                    try m.add(.{ .exit_bounds = .{ .failure = c.failure, .mem = o.mem } }, uses[0 .. 1 + o.n], null, 0);
+                } else try m.add(.{ .exit_bounds = .{ .failure = c.failure } }, &registers(args), null, 0),
                 .byte_order => |order| try m.add(.{ .exit_byte_order = .{ .width = order.width, .failure = c.failure } }, &.{inReg(order.count)}, null, 0),
                 .slice => |s| {
                     var operands: [4]Operand = undefined;
@@ -822,7 +854,7 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
         const n = @backingInt(exit);
         m.block = exit;
         m.blocks[n] = @intCast(m.insts.items.len);
-        try selectTerm(&m, g, &g.blocks.items[n].term.?, true, &use_counts, forward);
+        try selectTerm(&m, g, defs, &g.blocks.items[n].term.?, true, &use_counts, forward);
     }
     if (m.copies.len != 0) for (m.operands.items) |*u| {
         u.value = m.original(u.value);
@@ -841,7 +873,7 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
 
 /// Whether a register holding `from` canonically (`Func`: sign- or zero-extended) holds
 /// the same bits as `to`: `canonical` would only copy it.
-fn sameBits(from: G.Ty, to: G.Ty) bool {
+pub fn sameBits(from: G.Ty, to: G.Ty) bool {
     if (to != .int) return false;
     const to_bits = to.bytes() * 8;
     const from_bits, const from_signed = switch (from) {
@@ -1093,9 +1125,9 @@ fn operandFold(m: *const Func, defs: []const ?*const G.Op, v: G.Value) ?Fold {
 
 /// Whether to defer `v`, a `Fold`, for an ALU use to read in place: it has one use, so
 /// reading it there leaves no instruction behind. Records its block.
-fn deferFold(m: *Func, g: *const G.Graph, v: G.Value, use_counts: *?[]const u8) !bool {
-    if (use_counts.* == null) use_counts.* = try UseCounts.scan(g);
-    if (use_counts.*.?[@backingInt(v)] != 1) return false;
+fn deferFold(m: *Func, g: *const G.Graph, v: G.Value, use_counts: *?Facts) !bool {
+    if (use_counts.* == null) use_counts.* = try Facts.scan(g);
+    if (use_counts.*.?.uses[@backingInt(v)] != 1) return false;
     if (m.folds.len == 0) {
         m.folds = try m.a.alloc(?G.Block, g.types.items.len);
         @memset(m.folds, null);
@@ -1262,6 +1294,27 @@ fn unsignedBound(g: *const G.Graph, defs: []const ?*const G.Op, v: G.Value, dept
 }
 
 const Index = struct { value: G.Value, shift: u2 = 0 };
+
+/// An index `source × (2^times + 1) × 2^shift`, a multiply by 3, 5 or 9 times a scale: one
+/// `lea (source, source, 2^times)` gives the index the address scales (`Rules.address`).
+const Stride = struct { mul: G.Value, source: G.Value, times: u2, shift: u2 };
+
+fn strideOf(defs: []const ?*const G.Op, value: G.Value) ?Stride {
+    const op = defs[@backingInt(value)] orelse return null;
+    if (op.* != .arithmetic or op.arithmetic.op != .mul or op.arithmetic.checked_at != null) return null;
+    const source, const scale = op.arithmetic.operands;
+    const stride = displacement(defs, scale) orelse return null;
+    if (stride <= 0) return null;
+    const shift: u5 = @intCast(@ctz(@as(u32, @intCast(stride))));
+    if (shift > 3) return null;
+    const times: u2 = switch (stride >> shift) {
+        3 => 1,
+        5 => 2,
+        9 => 3,
+        else => return null,
+    };
+    return .{ .mul = value, .source = source, .times = times, .shift = @intCast(shift) };
+}
 const LeaOffset = union(enum) { disp: i32, index: Index };
 
 inline fn leaOffset(m: *const Func, defs: []const ?*const G.Op, value: G.Value) LeaOffset {
@@ -1329,46 +1382,17 @@ const FrameValues = struct {
     }
 };
 
+/// An access's address as the target encodes it: the memory operand, and its base (unless
+/// a slot) and index registers.
+const Addressed = struct { mem: Memory, base: G.Value, index: ?G.Value, stride: ?Stride = null };
+
 fn selectMemory(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.Ty, ptr: G.Value, offset: ?i32, value: ?G.Value, dst: ?Operand, frame: *FrameValues) !void {
+    if (value) |v| if (m.sunk(v) == .rmw) return selectRmw(m, g, defs, v, frame);
     if (g.sanitize != .none) try m.access(g, value != null, ptr, .{ .scalar = ty.bytes() });
-    var addr: Memory = .{ .ty = ty, .offset = offset orelse 0 };
-    var base = ptr;
-    // A field of a field: each displacement the address adds is the access's own.
-    while (defs[@backingInt(base)]) |def| {
-        if (def.* != .ptr_add) break;
-        const off = std.math.add(i32, addr.offset, displacement(defs, def.ptr_add[1]) orelse break) catch break;
-        if (!m.rules.address.fitsDisp(off, ty)) break;
-        addr.offset = off;
-        base = def.ptr_add[0];
-    }
-    var index: ?G.Value = null;
-    if (g.sanitize == .none) {
-        // Use an indexed address, optionally with the outer field offset.
-        // Leave sanitized accesses on the pointer passed to the access hook.
-        if (defs[@backingInt(base)]) |def| if (def.* == .ptr_add and displacement(defs, def.ptr_add[1]) == null) fold: {
-            var idx = addressIndex(defs, def.ptr_add[1]);
-            // `p + (i + 8)`: the literal is a displacement, the same address.
-            if (idx.shift == 0) fold_sum: {
-                const sum = defs[@backingInt(idx.value)] orelse break :fold_sum;
-                if (sum.* != .arithmetic or sum.arithmetic.op != .add) break :fold_sum;
-                const k = displacement(defs, sum.arithmetic.operands[1]) orelse break :fold_sum;
-                const off = std.math.add(i32, addr.offset, k) catch break :fold_sum;
-                if (!m.rules.address.fitsIndex(0, off, ty) or !m.rules.address.fitsDisp(off, ty)) break :fold_sum;
-                idx.value = sum.arithmetic.operands[0];
-                addr.offset = off;
-            }
-            if (!m.rules.address.fitsIndex(idx.shift, addr.offset, ty)) break :fold;
-            index = idx.value;
-            addr.index_shift = idx.shift;
-            base = def.ptr_add[0];
-        };
-    }
-    if (defs[@backingInt(base)]) |def| if (def.* == .slot_addr and g.sanitize == .none and index == null) {
-        // Frame accesses use their own slot; no pointer needs a spill home.
-        // Slot and valid field offsets are added by the frame layout.
-        const size = g.slots.items[@backingInt(def.slot_addr)].size;
-        if (addr.offset >= 0 and @as(u32, @intCast(addr.offset)) + ty.bytes() <= size) addr.slot = def.slot_addr;
-    };
+    const where = addressOf(m, g, defs, ty, ptr, offset);
+    var addr = where.mem;
+    const base = where.base;
+    const index = if (where.stride) |s| try strideIndex(m, s) else where.index;
     if (g.sanitize == .none) {
         if (value) |v| {
             if (addr.slot != null) frame.store(addr, v) else frame.clear();
@@ -1394,6 +1418,89 @@ fn selectMemory(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.T
         n += 1;
     }
     try m.add(if (value != null) .{ .store = addr } else .{ .load = addr }, uses[0..n], dst, 0);
+}
+
+/// The address `ptr + offset` of an access of type `ty`, folding what the target's
+/// address modes take (`Rules.address`).
+fn addressOf(m: *const Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.Ty, ptr: G.Value, offset: ?i32) Addressed {
+    var addr: Memory = .{ .ty = ty, .offset = offset orelse 0 };
+    var base = ptr;
+    // A field of a field: each displacement the address adds is the access's own.
+    while (defs[@backingInt(base)]) |def| {
+        if (def.* != .ptr_add) break;
+        const off = std.math.add(i32, addr.offset, displacement(defs, def.ptr_add[1]) orelse break) catch break;
+        if (!m.rules.address.fitsDisp(off, ty)) break;
+        addr.offset = off;
+        base = def.ptr_add[0];
+    }
+    var index: ?G.Value = null;
+    if (g.sanitize == .none) {
+        // Use an indexed address, optionally with the outer field offset.
+        // Leave sanitized accesses on the pointer passed to the access hook.
+        if (defs[@backingInt(base)]) |def| if (def.* == .ptr_add and displacement(defs, def.ptr_add[1]) == null) fold: {
+            var idx = addressIndex(defs, def.ptr_add[1]);
+            // A stride the address can scale: on arm64 only by the access's size, with no
+            // displacement.
+            const stride = if (idx.shift == 0 and m.sinks.len != 0) if (strideOf(defs, idx.value)) |s|
+                if (m.rules.address.fitsIndex(s.shift, addr.offset, ty)) s else null
+            else
+                null else null;
+            if (stride) |s| idx.shift = s.shift;
+            // `p + (i + 8)`: the literal is a displacement, the same address.
+            if (idx.shift == 0 and stride == null) fold_sum: {
+                const sum = defs[@backingInt(idx.value)] orelse break :fold_sum;
+                if (sum.* != .arithmetic or sum.arithmetic.op != .add) break :fold_sum;
+                const k = displacement(defs, sum.arithmetic.operands[1]) orelse break :fold_sum;
+                const off = std.math.add(i32, addr.offset, k) catch break :fold_sum;
+                if (!m.rules.address.fitsIndex(0, off, ty) or !m.rules.address.fitsDisp(off, ty)) break :fold_sum;
+                idx.value = sum.arithmetic.operands[0];
+                addr.offset = off;
+            }
+            if (!m.rules.address.fitsIndex(idx.shift, addr.offset, ty)) break :fold;
+            index = idx.value;
+            addr.index_shift = idx.shift;
+            base = def.ptr_add[0];
+            // An indexed access is never a slot's own.
+            if (stride) |s| return .{ .mem = addr, .base = base, .index = index, .stride = s };
+        };
+    }
+    if (defs[@backingInt(base)]) |def| if (def.* == .slot_addr and g.sanitize == .none and index == null) {
+        // Frame accesses use their own slot; no pointer needs a spill home.
+        // Slot and valid field offsets are added by the frame layout.
+        const size = g.slots.items[@backingInt(def.slot_addr)].size;
+        if (addr.offset >= 0 and @as(u32, @intCast(addr.offset)) + ty.bytes() <= size) addr.slot = def.slot_addr;
+    };
+    return .{ .mem = addr, .base = base, .index = index };
+}
+
+/// The index register of an address with a stride (`Stride`): one `lea` of its source,
+/// shared by the accesses after it in its block. The multiply itself is left to accesses
+/// that don't scale it, and dropped when none reads it.
+fn strideIndex(m: *Func, s: Stride) !G.Value {
+    if (m.strides.get(s.mul)) |kept| if (kept.block == m.block) return kept.value;
+    const v = try m.temp(G.word);
+    try m.add(.{ .lea = s.times }, &.{ inReg(s.source), inReg(s.source) }, inReg(v), 0);
+    try m.strides.put(m.a, s.mul, .{ .value = v, .block = m.block });
+    return v;
+}
+
+/// A load sunk to its user (`Sink.memory`) as that user's memory operand: its index in
+/// `Func.memories` and its address registers, which the user takes as uses.
+const Operands = struct { mem: u32, uses: [2]Operand, n: usize };
+
+fn memoryOperand(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, v: G.Value) !Operands {
+    const where = addressOf(m, g, defs, g.ty(v), defs[@backingInt(v)].?.load.pointer, null);
+    var o: Operands = .{ .mem = @intCast(m.memories.items.len), .uses = undefined, .n = 0 };
+    try m.memories.append(m.a, where.mem);
+    if (where.mem.slot == null) {
+        o.uses[o.n] = inReg(where.base);
+        o.n += 1;
+    }
+    if (where.index) |idx| {
+        o.uses[o.n] = inReg(if (where.stride) |s| try strideIndex(m, s) else idx);
+        o.n += 1;
+    }
+    return o;
 }
 
 /// The constant a store of `v`, of type `ty`, writes from the instruction itself, with no
@@ -1506,42 +1613,9 @@ fn literalSecond(m: *const Func, defs: []const ?*const G.Op, ty: G.Ty, cmp: IntC
     return .{ .op = op, .operands = .{ y, x } };
 }
 
-fn selectIntCompare(m: *Func, defs: []const ?*const G.Op, ty: G.Ty, written: IntComparison, dst: ?Operand) !void {
-    const cmp = literalSecond(m, defs, ty, written);
-    const imm = immediate(m.rules.compare, canonicalImmediate(defs, cmp.operands[1], ty));
-    const operands = registers(cmp.operands);
-    try m.add(.{ .compare = .{ .cond = intCond(ty, cmp.op), .imm = imm } }, operands[0..@as(usize, if (imm == null) 2 else 1)], dst, 0);
-}
-
-/// A compare whose bool only a second compare reads, against a literal `false` or
-/// `true` (`(x != 0) == false`, as a negated loop test is), is the second's value: one
-/// compare of the first's operands, its condition negated where the second inverts it. A
-/// branch on it then reads the flags of that one compare. The number of instructions it
-/// covers, or 0.
-fn selectUnwrapped(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, insts: []const G.Inst, deferred: *std.ArrayList(Deferred), use_counts: *?[]const u8) !usize {
-    const first = &insts[0];
-    const ty = g.ty(first.op.compare.operands[0]);
-    if (ty.isFloat()) return 0;
-    // The flags are those of the compare as selected, its literal second.
-    const cmp = literalSecond(m, defs, ty, first.op.compare);
-    const end = for (insts[1..@min(insts.len, 4)], 1..) |*i, n| switch (i.op) {
-        .iconst => {},
-        .compare => |other| {
-            if (other.operands[0] != first.result.? or (other.op != .eq and other.op != .ne)) return 0;
-            const imm = canonicalImmediate(defs, other.operands[1], .bool_) orelse return 0;
-            if (imm != 0 and imm != 1) return 0;
-            break n;
-        },
-        else => return 0,
-    } else return 0;
-    if (use_counts.* == null) use_counts.* = try UseCounts.scan(g);
-    if (use_counts.*.?[@backingInt(first.result.?)] != 1) return 0;
-    const wrapper = &insts[end];
-    const other = wrapper.op.compare;
-    const keeps = (other.op == .eq) == (canonicalImmediate(defs, other.operands[1], .bool_).? == 1);
-    for (insts[1..end]) |i| try deferred.append(m.a, .{ .before = @intCast(m.insts.items.len), .block = m.block, .value = i.result.? });
-    try selectIntCompare(m, defs, ty, .{ .op = if (keeps) cmp.op else negated(cmp.op), .operands = cmp.operands }, inReg(wrapper.result.?));
-    return end + 1;
+fn selectIntCompare(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.Ty, written: IntComparison, dst: ?Operand) !void {
+    const s = try intCompare(m, g, defs, ty, written);
+    try m.add(.{ .compare = s.op }, s.uses[0..s.n], dst, 0);
 }
 
 fn negated(op: G.Comparison) G.Comparison {
@@ -1555,77 +1629,382 @@ fn negated(op: G.Comparison) G.Comparison {
     };
 }
 
-/// Cover a compare and select in one core block, through only integer
-/// compares and literals. In particular, do not sink a predicate past an
-/// arithmetic instruction, call, check or memory access.
-noinline fn selectWithFlags(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, insts: []const G.Inst, deferred: *std.ArrayList(Deferred), use_counts: *?[]const u8) !usize {
-    const first = &insts[0];
-    const ty = g.ty(first.op.compare.operands[0]);
-    if (ty.isFloat()) return 0;
-    // The flags are those of the compare as selected, its literal second.
-    const cmp = literalSecond(m, defs, ty, first.op.compare);
+/// A producer its sole user absorbs (`Selection` in machine.md).
+pub const Sink = enum(u8) {
+    none,
+    /// An integer compare, written at its flags reader (a branch or a select), or as the
+    /// compare of its bool with a literal `false` or `true` that reads it: one compare of
+    /// its operands, negated where that one inverts it.
+    flags,
+    /// A load, read as its user's memory operand (`Rules.memory_operands`).
+    memory,
+    /// An ALU operation of a load sunk into it, whose result only a store to the load's
+    /// own address reads: the store writes it in place (`alu_rmw`, `add $1,0x8(%r10)`).
+    rmw,
+};
 
-    var test_value = first.result.?;
-    var cond = intCond(ty, cmp.op);
-    var wrapper: ?*const G.Inst = null;
-    const tail = insts[1..@min(insts.len, 6)];
-    const end = for (tail, 0..) |*i, n| switch (i.op) {
-        .iconst => {},
-        .compare => |other| {
-            const t = g.ty(other.operands[0]);
-            if (t.isFloat()) return 0;
-            if (wrapper == null and other.operands[0] == test_value and (other.op == .eq or other.op == .ne)) {
-                const imm = canonicalImmediate(defs, other.operands[1], .bool_) orelse continue;
-                if (imm != 0 and imm != 1) continue;
-                if ((other.op == .eq) == (imm == 0)) cond = opposite(cond);
-                test_value = i.result.?;
-                wrapper = i;
+/// The slot or memory an instruction other than a load or a store reads, if any: a sunk
+/// load's (`Sink.memory`).
+pub fn memoryRead(m: *const Func, op: Op) ?Memory {
+    const k = switch (op) {
+        .compare => |c| c.mem,
+        .branch => |b| if (b.cmp) |c| switch (c) {
+            .int => |int| int.mem,
+            .float => null,
+        } else null,
+        .alu_mem => |x| x.mem,
+        .alu_rmw => |x| x.mem,
+        .exit_bounds => |x| x.mem,
+        else => null,
+    } orelse return null;
+    return m.memories.items[k];
+}
+
+/// What selection knows of the core values before its pass: how often each is read and,
+/// for one read once, by what (`user_term` and the block, for a terminator).
+const Facts = struct {
+    uses: []u8,
+    user: []u32,
+
+    const user_term: u32 = 1 << 31;
+    /// How far a producer is followed to its user, in instructions.
+    const window = 64;
+
+    fn scan(g: *const G.Graph) !Facts {
+        const f: Facts = .{ .uses = try g.a.alloc(u8, g.types.items.len), .user = try g.a.alloc(u32, g.types.items.len) };
+        @memset(f.uses, 0);
+        var visit: Visit = .{ .f = f, .at = 0 };
+        for (g.blocks.items, 0..) |b, n| {
+            const term = b.term orelse continue;
+            for (g.insts.items[b.start..][0..b.count], b.start..) |i, k| {
+                visit.at = @intCast(k);
+                _ = G.mapOp(i.op, visit, null) catch unreachable;
             }
+            visit.at = user_term | @as(u32, @intCast(n));
+            _ = G.mapTerm(term, visit, null) catch unreachable;
+        }
+        return f;
+    }
+
+    const Visit = struct {
+        f: Facts,
+        at: u32,
+
+        pub fn value(u: Visit, v: G.Value) G.Value {
+            u.f.uses[@backingInt(v)] +|= 1;
+            u.f.user[@backingInt(v)] = u.at;
+            return v;
+        }
+
+        pub fn block(_: Visit, b: G.Block) G.Block {
+            return b;
+        }
+    };
+
+    /// The sole user of `v`, if it reads `v` once.
+    fn sole(f: Facts, v: G.Value) ?u32 {
+        return if (f.uses[@backingInt(v)] == 1) f.user[@backingInt(v)] else null;
+    }
+
+    /// Whether `user` comes after instruction `at` of core block `block` in the same MIR
+    /// block (its own instructions and terminator, then through each check to its success
+    /// block, as selection walks them), and if so whether an effect comes between them.
+    fn reach(g: *const G.Graph, block: G.Block, from: usize, user: u32) ?bool {
+        var n = @backingInt(block);
+        var k = from + 1;
+        var effect = false;
+        var steps: usize = 0;
+        while (true) {
+            const b = &g.blocks.items[n];
+            while (k < b.start + b.count) : (k += 1) {
+                if (k == user) return effect;
+                steps += 1;
+                if (steps > window) return null;
+                switch (G.effects(g.insts.items[k].op)) {
+                    .pure, .read => {},
+                    .write, .marker, .call => effect = true,
+                }
+            }
+            if (user == user_term | n) return effect;
+            const term = b.term.?;
+            if (term != .check) return null;
+            n = @backingInt(term.check.success);
+            k = g.blocks.items[n].start;
+        }
+    }
+};
+
+/// Sinks integer compare `k`, of core block `block`, to the flags reader that reads its
+/// bool, its sole user later in the same MIR block. Whether it did.
+fn sinkCompare(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, f: Facts, block: G.Block, k: usize) bool {
+    const i = &g.insts.items[k];
+    if (g.ty(i.op.compare.operands[0]).isFloat() or !readsFlags(g, defs, f, block, k, k)) return false;
+    m.sinks[@backingInt(i.result.?)] = .flags;
+    return true;
+}
+
+/// Sinks load `k`, of core block `block`, to its sole user later in the same MIR block with
+/// no effect between them, where that user can read it as a memory operand: an integer
+/// compare, an ALU operation with a register other operand, a branch on it. Whether it did.
+fn sinkLoad(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, f: Facts, block: G.Block, k: usize, frame: *const FrameValues) bool {
+    const i = &g.insts.items[k];
+    const v = i.result.?;
+    const ty = g.ty(v);
+    if (ty.isFloat()) return false;
+    if (f.uses[@backingInt(v)] == 2 and boundsCount(g, block, k, v)) {
+        m.sinks[@backingInt(v)] = .memory;
+        return true;
+    }
+    const user = f.sole(v) orelse return false;
+    if (rmwOf(m, g, defs, f, block, k, user)) |x| {
+        if (!inFrameCache(m, g, defs, ty, i.op.load.pointer, frame)) {
+            m.sinks[@backingInt(v)] = .memory;
+            m.sinks[@backingInt(x)] = .rmw;
+            return true;
+        }
+    }
+    // A compare is written where its bool's reader is, when sunk to it: the load is read there.
+    // `sinkCompare` decides from the compare's own place, whose window may reach a reader this
+    // load's doesn't: follow every reader that could take it, so one out of reach sinks nothing.
+    var read = user;
+    while (read & Facts.user_term == 0 and g.insts.items[read].op == .compare)
+        read = flagsReader(g, defs, f, read) orelse break;
+    if (Facts.reach(g, block, k, read) orelse true) return false;
+    const reads = if (user & Facts.user_term != 0) switch (g.blocks.items[user & ~Facts.user_term].term.?) {
+        .branch => |br| br.cond == v,
+        else => false,
+    } else switch (g.insts.items[user].op) {
+        .compare => |c| m.sunk(c.operands[0]) != .memory and m.sunk(c.operands[1]) != .memory,
+        .arithmetic => |x| x.checked_at == null and x.overflow_at == null and switch (x.op) {
+            .add, .bit_and, .bit_or, .bit_xor => true,
+            .sub => x.operands[1] == v,
+            else => false,
+        } and blk: {
+            // A constant other operand is an immediate: the load is the register.
+            const other = if (x.operands[0] == v) x.operands[1] else x.operands[0];
+            break :blk canonicalValue(defs, other, ty) == null and m.sunk(other) != .memory;
         },
-        .select => |s| if (s.cond == test_value) break n else return 0,
-        else => return 0,
-    } else return 0;
-    const sel = &tail[end];
-    const sel_ty = g.ty(sel.result.?);
-    if (sel_ty != .bool_ and sel_ty != .int) return 0;
-    const s = sel.op.select;
+        else => false,
+    };
+    if (!reads or inFrameCache(m, g, defs, ty, i.op.load.pointer, frame)) return false;
+    m.sinks[@backingInt(v)] = .memory;
+    return true;
+}
 
-    if (use_counts.* == null) use_counts.* = try UseCounts.scan(g);
-    const counts = use_counts.*.?;
-    if (counts[@backingInt(first.result.?)] != 1 or counts[@backingInt(test_value)] != 1) return 0;
+/// Whether a load of `ty` at `ptr` is a frame access forwarded from a store in this block,
+/// which reads no memory, or of a flag slot, which frame layout follows by its loads.
+fn inFrameCache(m: *const Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.Ty, ptr: G.Value, frame: *const FrameValues) bool {
+    const where = addressOf(m, g, defs, ty, ptr, null);
+    const slot = where.mem.slot orelse return false;
+    return frame.lookup(where.mem) != null or g.slots.items[@backingInt(slot)].temporary_flag;
+}
 
-    // An arm's compare of the same bits can supply ZF as well as its own
-    // bool. Keep that bool in the default CMOV operand so the def can reuse it.
-    var arms = G.Pair{ s.no, s.yes };
-    var shared: ?*const G.Inst = null;
-    for (tail[0..end]) |*i| {
-        if (i == wrapper) continue;
-        if (i.op == .iconst) {
-            try deferred.append(m.a, .{ .before = @intCast(m.insts.items.len), .block = m.block, .value = i.result.? });
-            continue;
-        }
-        const other = i.op.compare;
-        const v = i.result.?;
-        if (shared == null and (cmp.op == .eq or cmp.op == .ne) and (v == arms[0] or v == arms[1]) and
-            counts[@backingInt(v)] == 1 and (std.meta.eql(cmp.operands, other.operands) or
-            std.meta.eql(cmp.operands, G.Pair{ other.operands[1], other.operands[0] })))
-        {
-            shared = i;
-            if (v != arms[0]) {
-                std.mem.swap(G.Value, &arms[0], &arms[1]);
-                cond = opposite(cond);
+/// The ALU operation at `user` that load `k` (of core block `block`) is the first operand
+/// of, or either of where it commutes, when only a store of its result to the load's own
+/// address reads it, with no effect between the load and the store: that store writes it
+/// in place (`Sink.rmw`).
+fn rmwOf(m: *const Func, g: *const G.Graph, defs: []const ?*const G.Op, f: Facts, block: G.Block, k: usize, user: u32) ?G.Value {
+    if (user & Facts.user_term != 0) return null;
+    const v = g.insts.items[k].result.?;
+    const x = switch (g.insts.items[user].op) {
+        .arithmetic => |x| x,
+        else => return null,
+    };
+    if (x.checked_at != null or x.overflow_at != null) return null;
+    const first = x.operands[0] == v;
+    switch (x.op) {
+        .add, .bit_and, .bit_or, .bit_xor => {},
+        .sub => if (!first) return null,
+        else => return null,
+    }
+    const other = if (first) x.operands[1] else x.operands[0];
+    if (other == v or m.sunk(other) == .memory) return null;
+    const r = g.insts.items[user].result.?;
+    if (!std.meta.eql(g.ty(r), g.ty(v))) return null;
+    const store = f.sole(r) orelse return null;
+    if (store & Facts.user_term != 0) return null;
+    const st = switch (g.insts.items[store].op) {
+        .store => |st| st,
+        else => return null,
+    };
+    if (st.value != r) return null;
+    // The same address, however each computes it.
+    const ty = g.ty(v);
+    const load = g.insts.items[k].op.load.pointer;
+    if (st.pointer != load) {
+        const from = addressOf(m, g, defs, ty, load, null);
+        const to = addressOf(m, g, defs, ty, st.pointer, null);
+        if (!std.meta.eql(from.mem, to.mem) or from.index != to.index or from.stride != null or to.stride != null or
+            (from.mem.slot == null and from.base != to.base)) return null;
+    }
+    if (Facts.reach(g, block, k, store) orelse true) return null;
+    return r;
+}
+
+/// A store of an ALU result written in place (`Sink.rmw`): the operation of its memory,
+/// the load sunk into it, and its other operand, a register or an immediate.
+fn selectRmw(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, v: G.Value, frame: *FrameValues) !void {
+    const x = defs[@backingInt(v)].?.arithmetic;
+    const k: usize = if (m.sunk(x.operands[0]) == .memory) 0 else 1;
+    const other = x.operands[1 - k];
+    const kind = alu(x.op, false).alu;
+    const rule = if (kind == .add or kind == .sub) m.rules.arith else m.rules.logical;
+    const imm = immediate(rule, displacement(defs, other));
+    const o = try memoryOperand(m, g, defs, x.operands[k]);
+    const mem = m.memories.items[o.mem];
+    if (mem.slot) |slot| frame.forget(slot) else frame.clear();
+    var uses: [3]Operand = undefined;
+    var n: usize = 0;
+    if (imm == null) {
+        uses[0] = inReg(other);
+        n = 1;
+    }
+    @memcpy(uses[n..][0..o.n], o.uses[0..o.n]);
+    try m.add(.{ .alu_rmw = .{ .op = kind, .mem = o.mem, .imm = imm } }, uses[0 .. n + o.n], null, 0);
+}
+
+/// Whether load `v`, at instruction `k` of core block `block` and read twice, is the count of
+/// a bounds check later in its MIR block, with no effect between them, and the count its
+/// panic reports: the check reads it as its memory operand, and the panic again from the
+/// same address, which nothing has written since.
+fn boundsCount(g: *const G.Graph, block: G.Block, k: usize, v: G.Value) bool {
+    var n = @backingInt(block);
+    var next = k + 1;
+    var steps: usize = 0;
+    while (true) {
+        const b = &g.blocks.items[n];
+        while (next < b.start + b.count) : (next += 1) {
+            steps += 1;
+            if (steps > Facts.window) return false;
+            switch (G.effects(g.insts.items[next].op)) {
+                .pure, .read => {},
+                .write, .marker, .call => return false,
             }
-        } else {
-            try selectIntCompare(m, defs, g.ty(other.operands[0]), other, inReg(v));
         }
+        const term = b.term.?;
+        if (term != .check) return false;
+        if (term.check.pred == .index and term.check.pred.index[1] == v and term.check.pred.index[0] != v) {
+            // Compared at the count's width, which must be the index's.
+            if (!std.meta.eql(g.ty(term.check.pred.index[0]), g.ty(v))) return false;
+            const panic = g.blocks.items[@backingInt(term.check.failure)].term.?;
+            return term.check.fatal and panic == .panic and panic.panic.reason == .index and panic.panic.reason.index[1] == v and
+                panic.panic.reason.index[0] != v;
+        }
+        n = @backingInt(term.check.success);
+        next = g.blocks.items[n].start;
     }
-    if (shared) |i| {
-        try selectIntCompare(m, defs, ty, i.op.compare, inReg(i.result.?));
-    } else {
-        try selectIntCompare(m, defs, ty, cmp, null);
+}
+
+/// Whether the bool of compare `of` has one reader that takes it as a compare: a branch, a
+/// select, or a compare of it with a literal `false` or `true`, later in the MIR block that
+/// instruction `from` of core block `block` is in.
+fn readsFlags(g: *const G.Graph, defs: []const ?*const G.Op, f: Facts, block: G.Block, from: usize, of: usize) bool {
+    const user = flagsReader(g, defs, f, of) orelse return false;
+    return Facts.reach(g, block, from, user) != null;
+}
+
+/// The one reader of compare `of`'s bool, if it takes it as a compare (`readsFlags`), wherever
+/// it is.
+fn flagsReader(g: *const G.Graph, defs: []const ?*const G.Op, f: Facts, of: usize) ?u32 {
+    const v = g.insts.items[of].result.?;
+    const user = f.sole(v) orelse return null;
+    const takes = if (user & Facts.user_term != 0) switch (g.blocks.items[user & ~Facts.user_term].term.?) {
+        .branch => |br| br.cond == v,
+        else => false,
+    } else switch (g.insts.items[user].op) {
+        .select => |sel| sel.cond == v and sel.yes != v and sel.no != v,
+        .compare => |c| c.operands[0] == v and (c.op == .eq or c.op == .ne) and boolLiteral(defs, c.operands[1]) != null,
+        else => false,
+    };
+    return if (takes) user else null;
+}
+
+fn boolLiteral(defs: []const ?*const G.Op, v: G.Value) ?bool {
+    const k = canonicalImmediate(defs, v, .bool_) orelse return null;
+    return if (k == 0) false else if (k == 1) true else null;
+}
+
+/// The comparison a flags reader of `v` makes, when `v` is a compare sunk to it.
+fn sunkComparison(m: *const Func, defs: []const ?*const G.Op, v: G.Value) ?IntComparison {
+    return if (m.sunk(v) == .flags) comparisonOf(m, defs, defs[@backingInt(v)].?.compare) else null;
+}
+
+/// The comparison compare `c` makes: its own, or, when it tests the bool of a compare sunk
+/// to it against a literal (`(x < y) == false`), that one's, negated where `c` inverts it.
+fn comparisonOf(m: *const Func, defs: []const ?*const G.Op, c: IntComparison) IntComparison {
+    const inner = sunkComparison(m, defs, c.operands[0]) orelse return c;
+    const keeps = (c.op == .eq) == boolLiteral(defs, c.operands[1]).?;
+    return if (keeps) inner else .{ .op = negated(inner.op), .operands = inner.operands };
+}
+
+/// A compare's instruction and operands as selected: a literal second, as an immediate
+/// where the target takes it.
+const Selected = struct { op: Compare, uses: [3]Operand, n: usize };
+
+fn intCompare(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: G.Ty, written: IntComparison) !Selected {
+    var cmp = literalSecond(m, defs, ty, written);
+    var imm = immediate(m.rules.compare, canonicalImmediate(defs, cmp.operands[1], ty));
+    // A memory operand goes second, but before an immediate.
+    if (imm == null and m.sunk(cmp.operands[0]) == .memory) {
+        // Through locals: a literal assigned to `cmp` must not read `cmp` as it writes it.
+        const x, const y = cmp.operands;
+        const op = swapped(cmp.op);
+        cmp = .{ .op = op, .operands = .{ y, x } };
     }
-    try addSelect(m, defs, cond, arms, null, inReg(sel.result.?));
-    return end + 2;
+    const loaded: ?usize = if (m.sunk(cmp.operands[1]) == .memory) 1 else if (m.sunk(cmp.operands[0]) == .memory) 0 else null;
+    if (loaded) |k| {
+        const o = try memoryOperand(m, g, defs, cmp.operands[k]);
+        var s: Selected = .{ .op = .{ .cond = intCond(ty, cmp.op), .imm = imm, .mem = o.mem }, .uses = undefined, .n = 0 };
+        if (imm == null) {
+            s.uses[0] = inReg(cmp.operands[0]);
+            s.n = 1;
+        }
+        for (o.uses[0..o.n]) |u| {
+            s.uses[s.n] = u;
+            s.n += 1;
+        }
+        return s;
+    }
+    imm = immediate(m.rules.compare, canonicalImmediate(defs, cmp.operands[1], ty));
+    const regs = registers(cmp.operands);
+    return .{ .op = .{ .cond = intCond(ty, cmp.op), .imm = imm }, .uses = .{ regs[0], regs[1], undefined }, .n = if (imm == null) 2 else 1 };
+}
+
+/// `op` with its operands swapped: `a < b` is `b > a`.
+fn swapped(op: G.Comparison) G.Comparison {
+    return switch (op) {
+        .lt => .gt,
+        .le => .ge,
+        .gt => .lt,
+        .ge => .le,
+        .eq, .ne => op,
+    };
+}
+
+/// Whether the instruction just selected, in this block, compares the operands `s` does,
+/// so that its flags answer `s` too: in the same order, or in either for equality, as
+/// a select's arm `a < b` and its condition `a == b` share one compare.
+fn sameFlags(m: *const Func, s: Selected) bool {
+    const last = m.insts.getLastOrNull() orelse return false;
+    if (last.block != m.block or last.op != .compare) return false;
+    const c = last.op.compare;
+    if (c.mem != null or s.op.mem != null or !std.meta.eql(c.imm, s.op.imm)) return false;
+    const uses = m.uses(last);
+    if (uses.len != s.n) return false;
+    if (s.n == 1) return uses[0].value == s.uses[0].value;
+    if (uses[0].value == s.uses[0].value and uses[1].value == s.uses[1].value) return true;
+    const equality = s.op.cond == .equal or s.op.cond == .not_equal;
+    return equality and uses[0].value == s.uses[1].value and uses[1].value == s.uses[0].value;
+}
+
+/// The flags a reader of `cond` tests: those of its sunk compare, which it writes just
+/// before itself (with no result); null where `cond` is a bool in a register.
+fn flagsFor(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, cond: G.Value) !?Cond {
+    const cmp = sunkComparison(m, defs, cond) orelse return null;
+    const s = try intCompare(m, g, defs, g.ty(cmp.operands[0]), cmp);
+    if (sameFlags(m, s)) return s.op.cond;
+    try m.add(.{ .compare = s.op }, s.uses[0..s.n], null, 0);
+    return s.op.cond;
 }
 
 /// A select of `arms`, `no` then `yes`, on `cond`, or else on the bool `test_`. A zero arm
@@ -1699,6 +2078,8 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
         },
         .mem_fill => |f| if (!try fillInline(m, g, defs, f, frame)) try bulk(m, g, .memset, f.dest, f.byte, f.bytes),
         .arithmetic => |op| {
+            // Written in place by the store that reads it.
+            if (m.sunk(i.result.?) == .rmw) return;
             const ty = g.ty(i.result.?);
             if (ty.isFloat()) {
                 const code: FloatOp = switch (op.op) {
@@ -1753,6 +2134,15 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                     try m.add(.{ .shift = shift }, &m.pair(.shift, op.operands), m.def(.shift, i.result.?), m.clobbersOf(.shift)),
                 .alu => |kind| {
                     if (m.rules.shifted_operands and try selectShifted(m, defs, kind, op.operands, dst.?)) return;
+                    if (m.sunk(op.operands[0]) == .memory or m.sunk(op.operands[1]) == .memory) {
+                        // The memory operand second; only `sub` doesn't commute, and sinks only its second.
+                        const k: usize = if (m.sunk(op.operands[1]) == .memory) 1 else 0;
+                        const o = try memoryOperand(m, g, defs, op.operands[k]);
+                        var uses: [3]Operand = undefined;
+                        uses[0] = inReg(op.operands[1 - k]);
+                        @memcpy(uses[1..][0..o.n], o.uses[0..o.n]);
+                        return m.add(.{ .alu_mem = .{ .op = kind, .mem = o.mem } }, uses[0 .. 1 + o.n], dst, 0);
+                    }
                     const rule = if (kind == .add or kind == .sub) m.rules.arith else m.rules.logical;
                     // A bitmask is a whole register's pattern; the other rules take a small displacement.
                     const imm: ?i64 = if (rule == .bitmask) wide: {
@@ -1803,7 +2193,8 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                 try m.add(.{ .float_compare = fc }, &operands, m.def(.float_compare, i.result.?), m.clobbersOf(.float_compare));
                 return;
             }
-            try selectIntCompare(m, defs, ty, cmp, dst);
+            const own = comparisonOf(m, defs, cmp);
+            try selectIntCompare(m, g, defs, g.ty(own.operands[0]), own, dst);
         },
         .sym_addr => |c| try m.add(.{ .sym_addr = c }, &.{}, dst, 0),
         .import_addr => |c| try m.add(.{ .import_addr = c }, &.{}, dst, 0),
@@ -1823,7 +2214,10 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                 try m.add(.{ .canonical = bits }, &.{inReg(v.no)}, inReg(no), 0);
                 try m.add(.{ .canonical = bits }, &.{inReg(v.yes)}, inReg(yes), 0);
             }
-            try addSelect(m, defs, null, .{ no, yes }, v.cond, result);
+            if (try flagsFor(m, g, defs, v.cond)) |cond|
+                try addSelect(m, defs, cond, .{ no, yes }, null, result)
+            else
+                try addSelect(m, defs, null, .{ no, yes }, v.cond, result);
             if (ty.isFloat()) try m.add(.{ .canonical = ty }, &.{result}, dst, 0);
         },
         .data_addr => |data| try m.add(.{ .data_addr = data }, &.{}, dst, 0),
@@ -1927,7 +2321,7 @@ test "a byte-order count of a literal or a range `[a..<a + k]` selects without a
     }
 }
 
-test "a negated test of a compare's bool selects one compare its branch reads" {
+test "a negated test of a compare's bool is one compare in its branch" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var g = try G.Graph.init(arena.allocator(), .{ .params = &.{G.word}, .result = G.word });
@@ -1945,14 +2339,11 @@ test "a negated test of a compare's bool selects one compare its branch reads" {
     g.end(.{ .ret = x });
     try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
     for ([_]*const Rules{ &@import("../native/x86_64/env.zig").rules, &@import("../native/arm64/env.zig").rules }) |rules| {
-        const m = try select(&g, .{ .rules = rules, .select_flags = true });
-        // The one compare defines the second's bool, which allocation drops, and the
-        // branch reads its flags.
+        const m = try select(&g, .{ .rules = rules, .matcher = true });
+        // Both compares are the branch's one, negated.
         const entry = m.insts.items[g.shape.inputs()..m.blocks[@backingInt(yes)].?];
-        try std.testing.expectEqual(2, entry.len);
-        try std.testing.expectEqual(Op{ .compare = .{ .cond = .not_equal, .imm = 0 } }, entry[0].op);
-        try std.testing.expectEqual(nonzero, entry[0].dst.?.value);
-        const cmp = entry[1].op.branch.cmp.?.int;
+        try std.testing.expectEqual(1, entry.len);
+        const cmp = entry[0].op.branch.cmp.?.int;
         try std.testing.expectEqual(Cond.not_equal, cmp.cond);
         try std.testing.expectEqual(@as(?i32, 0), cmp.imm);
     }
@@ -2416,31 +2807,6 @@ fn privateCall(m: *Func, g: *const G.Graph, op: Op, args: []const G.Value, loc: 
     try m.add(op, uses[0..count], dst, m.env.call_clobbers);
 }
 
-const UseCounts = struct {
-    counts: []u8,
-
-    fn scan(g: *const G.Graph) ![]const u8 {
-        const counts = try g.a.alloc(u8, g.types.items.len);
-        @memset(counts, 0);
-        const uses: UseCounts = .{ .counts = counts };
-        for (g.blocks.items) |b| {
-            const term = b.term orelse continue;
-            for (g.insts.items[b.start..][0..b.count]) |i| _ = G.mapOp(i.op, uses, null) catch unreachable;
-            _ = G.mapTerm(term, uses, null) catch unreachable;
-        }
-        return counts;
-    }
-
-    pub fn value(u: UseCounts, v: G.Value) G.Value {
-        u.counts[@backingInt(v)] +|= 1;
-        return v;
-    }
-
-    pub fn block(_: UseCounts, b: G.Block) G.Block {
-        return b;
-    }
-};
-
 /// A multi-way dispatch reads one canonical integer. Its internal branches
 /// have no allocation edits; only the named successors are CFG edges.
 pub const Switch = struct {
@@ -2507,7 +2873,7 @@ fn selectSwitch(m: *Func, int: G.Ty.Int, sw: G.Switch, forward: ?[]const G.Block
 }
 
 /// `forward`: where a jump to each block goes (`block_order.Layout`), if laid out.
-fn selectTerm(m: *Func, g: *const G.Graph, term: *const G.Term, adjacent: bool, use_counts: *?[]const u8, forward: ?[]const G.Block) !void {
+fn selectTerm(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, term: *const G.Term, adjacent: bool, use_counts: *?Facts, forward: ?[]const G.Block) !void {
     switch (term.*) {
         .jump => |edge| {
             var args: [G.max_params]Operand = undefined;
@@ -2520,12 +2886,22 @@ fn selectTerm(m: *Func, g: *const G.Graph, term: *const G.Term, adjacent: bool, 
                 b.yes = f[@backingInt(b.yes)];
                 b.no = f[@backingInt(b.no)];
             }
+            if (sunkComparison(m, defs, b.cond)) |cmp| {
+                const s = try intCompare(m, g, defs, g.ty(cmp.operands[0]), cmp);
+                return m.add(.{ .branch = .{ .yes = b.yes, .no = b.no, .cmp = .{ .int = s.op } } }, s.uses[0..s.n], null, 0);
+            }
+            if (m.sunk(b.cond) == .memory) {
+                // A bool read where it lies: `cmpb $0`.
+                const o = try memoryOperand(m, g, defs, b.cond);
+                const cmp: Compare = .{ .cond = .not_equal, .imm = 0, .mem = o.mem };
+                return m.add(.{ .branch = .{ .yes = b.yes, .no = b.no, .cmp = .{ .int = cmp } } }, o.uses[0..o.n], null, 0);
+            }
             if (adjacent and m.insts.items.len != 0) {
                 const prev = &m.insts.items[m.insts.items.len - 1];
                 if (prev.block == m.block and prev.dst != null and prev.dst.?.value == b.cond) switch (prev.op) {
                     .compare => |cmp| {
                         // Keep the definition for any other uses; allocation drops it if dead.
-                        var operands: [2]Operand = undefined;
+                        var operands: [3]Operand = undefined;
                         const uses = m.uses(prev.*);
                         @memcpy(operands[0..uses.len], uses);
                         return m.add(.{ .branch = .{ .yes = b.yes, .no = b.no, .cmp = .{ .int = cmp } } }, operands[0..uses.len], null, 0);
@@ -2533,8 +2909,8 @@ fn selectTerm(m: *Func, g: *const G.Graph, term: *const G.Term, adjacent: bool, 
                     .float_compare => |cmp| {
                         // Only scan uses in bodies with a candidate. If the bool is
                         // live elsewhere, keep one comparison and branch on the bool.
-                        if (use_counts.* == null) use_counts.* = try UseCounts.scan(g);
-                        if (use_counts.*.?[@backingInt(b.cond)] == 1) {
+                        if (use_counts.* == null) use_counts.* = try Facts.scan(g);
+                        if (use_counts.*.?.uses[@backingInt(b.cond)] == 1) {
                             prev.* = .{
                                 .block = m.block,
                                 .op = .{ .branch = .{ .yes = b.yes, .no = b.no, .cmp = .{ .float = cmp } } },
@@ -2578,7 +2954,14 @@ fn selectTerm(m: *Func, g: *const G.Graph, term: *const G.Term, adjacent: bool, 
             }
             if (p.reason == .index) {
                 operands[0] = m.cArg(0, p.reason.index[0]);
-                operands[1] = m.cArg(1, p.reason.index[1]);
+                // A count its check read in place (`boundsCount`) is read again here.
+                const counted = p.reason.index[1];
+                operands[1] = m.cArg(1, if (m.sunk(counted) == .memory) again: {
+                    const t = try m.temp(g.ty(counted));
+                    var none: FrameValues = .{};
+                    try selectMemory(m, g, defs, g.ty(counted), defs[@backingInt(counted)].?.load.pointer, null, null, inReg(t), &none);
+                    break :again t;
+                } else counted);
                 count = 2;
             }
             if (p.reason == .byte_order) {

@@ -116,6 +116,7 @@ pub const rules: M.Rules = .{
     .compare = .i32,
     .address = .{ .disp = .i32, .index = .any },
     .store_immediate = true,
+    .memory_operands = true,
     .convention = .sysv,
 };
 

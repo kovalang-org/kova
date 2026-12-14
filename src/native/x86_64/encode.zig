@@ -102,6 +102,18 @@ pub const Encoder = struct {
         return 0x40 | (@as(u8, @intFromBool(w)) << 3) | ((@as(u8, @backingInt(r)) >> 3) << 2) | (@as(u8, @backingInt(b)) >> 3);
     }
 
+    /// Writes a REX prefix only where one is needed: a 64-bit width, an extended register,
+    /// or `byte` (the low byte of rsp, rbp, rsi or rdi, which without one names a legacy
+    /// high byte).
+    fn rexPrefix(e: *Encoder, rex_byte: u8, byte: bool) Allocator.Error!void {
+        if (rex_byte != 0x40 or byte) try e.emit(&.{rex_byte});
+    }
+
+    /// Whether `r`'s low byte needs a REX prefix to be named (`spl`, `bpl`, `sil`, `dil`).
+    fn lowByte(r: Reg) bool {
+        return @backingInt(r) >= 4 and @backingInt(r) < 8;
+    }
+
     fn modrm(mode: u8, r: Reg, b: Reg) u8 {
         return (mode << 6) | ((@as(u8, @backingInt(r)) & 7) << 3) | (@as(u8, @backingInt(b)) & 7);
     }
@@ -145,7 +157,8 @@ pub const Encoder = struct {
     }
 
     pub fn jumpRegister(e: *Encoder, reg: Reg) Allocator.Error!void {
-        try e.emit(&.{ rex(false, .rax, reg), 0xff, modrm(3, .rsp, reg) });
+        try e.rexPrefix(rex(false, .rax, reg), false);
+        try e.emit(&.{ 0xff, modrm(3, .rsp, reg) });
     }
 
     /// The bit indexed by `index` (modulo 64) goes to carry.
@@ -155,7 +168,8 @@ pub const Encoder = struct {
 
     pub fn callRegister(e: *Encoder, reg: Reg) Allocator.Error!void {
         e.require(call_writes);
-        try e.emit(&.{ rex(false, .rax, reg), 0xff, modrm(3, .rdx, reg) });
+        try e.rexPrefix(rex(false, .rax, reg), false);
+        try e.emit(&.{ 0xff, modrm(3, .rdx, reg) });
     }
 
     pub fn mov(e: *Encoder, dst: Reg, src: Reg) Allocator.Error!void {
@@ -173,14 +187,8 @@ pub const Encoder = struct {
         try e.memory(load, reg, .rbp, off);
     }
 
-    fn baseDisp32(e: *Encoder, base: Reg, off: i32) Allocator.Error!void {
-        if (@backingInt(base) & 7 == 4) try e.emit(&.{0x24}); // SIB: no index, base RSP/R12
-        try e.word(off);
-    }
-
     fn mem(e: *Encoder, opcode: u8, reg: Reg, base: Reg, off: i32) Allocator.Error!void {
-        try e.emit(&.{ rex(true, reg, base), opcode, modrm(2, reg, base) });
-        try e.baseDisp32(base, off);
+        try e.addressed(true, &.{opcode}, reg, .{ .base = base, .disp = off }, false);
     }
 
     pub fn memory(e: *Encoder, load: bool, reg: Reg, base: Reg, off: i32) Allocator.Error!void {
@@ -191,49 +199,60 @@ pub const Encoder = struct {
     /// FLD / FSTP m80fp: transfers the ten value bytes and pushes / pops ST(0).
     pub fn x87Frame(e: *Encoder, load: bool, off: i32) Allocator.Error!void {
         e.require(x87);
-        try e.emit(&.{ 0xdb, modrm(2, if (load) .rbp else .rdi, .rbp) }); // /5, /7
-        try e.word(off);
+        try e.addressed(false, &.{0xdb}, if (load) .rbp else .rdi, .{ .base = .rbp, .disp = off }, false); // /5, /7
     }
 
     /// FLD / FSTP m80fp at `base + off`, as `x87Frame`; the caller checks the access.
     pub fn x87Memory(e: *Encoder, load: bool, base: Reg, off: i32) Allocator.Error!void {
         e.require(x87);
-        try e.addressed(false, &.{0xdb}, if (load) .rbp else .rdi, .{ .base = base, .disp = off }); // /5, /7
+        try e.addressed(false, &.{0xdb}, if (load) .rbp else .rdi, .{ .base = base, .disp = off }, false); // /5, /7
     }
 
     /// Zero-extending narrow read or exact-width write, at any alignment.
     pub fn access(e: *Encoder, load: bool, reg: Reg, base: Reg, off: i32, width: u8) Allocator.Error!void {
-        if (load) e.require(gp(&.{reg}));
-        if (width == 8) return e.memory(load, reg, base, off);
-        if (!load and width == 2) try e.emit(&.{0x66});
-        try e.emit(&.{rex(false, reg, base)});
-        if (load and width < 4) {
-            try e.emit(&.{ 0x0f, if (width == 1) 0xb6 else 0xb7 });
-        } else try e.emit(&.{if (load) 0x8b else if (width == 1) 0x88 else 0x89});
-        try e.emit(&.{modrm(2, reg, base)});
-        try e.baseDisp32(base, off);
+        return e.laneAddress(load, reg, .{ .base = base, .disp = off }, width * 8, false);
     }
 
-    fn addressed(e: *Encoder, w: bool, op: []const u8, reg: Reg, a: Address) Allocator.Error!void {
+    /// `byte`: `reg` is an 8-bit operand, whose low byte some registers name only with REX.
+    fn addressed(e: *Encoder, w: bool, op: []const u8, reg: Reg, a: Address, byte: bool) Allocator.Error!void {
         const sib = a.index != null or @backingInt(a.base) & 7 == 4;
         const index = a.index orelse .rsp;
         std.debug.assert(a.index != .rsp);
         const mode: u8 = if (a.disp == 0 and @backingInt(a.base) & 7 != 5) 0 else if (std.math.cast(i8, a.disp) != null) 1 else 2;
         const x = (@as(u8, @backingInt(index)) >> 3) << 1;
-        try e.emit(&.{rex(w, reg, a.base) | x});
-        try e.emit(op);
-        try e.emit(&.{modrm(mode, reg, if (sib) .rsp else a.base)});
-        if (sib) try e.emit(&.{(@as(u8, a.shift) << 6) | ((@as(u8, @backingInt(index)) & 7) << 3) | (@backingInt(a.base) & 7)});
+        // Gathered first, then written at once.
+        var out: [16]u8 = undefined;
+        var n: usize = 0;
+        const prefix = rex(w, reg, a.base) | x;
+        if (prefix != 0x40 or (byte and lowByte(reg))) {
+            out[0] = prefix;
+            n = 1;
+        }
+        @memcpy(out[n..][0..op.len], op);
+        n += op.len;
+        out[n] = modrm(mode, reg, if (sib) .rsp else a.base);
+        n += 1;
+        if (sib) {
+            out[n] = (@as(u8, a.shift) << 6) | ((@as(u8, @backingInt(index)) & 7) << 3) | (@backingInt(a.base) & 7);
+            n += 1;
+        }
         switch (mode) {
             0 => {},
-            1 => try e.word(@as(i8, @intCast(a.disp))),
-            else => try e.word(a.disp),
+            1 => {
+                out[n] = @bitCast(@as(i8, @intCast(a.disp)));
+                n += 1;
+            },
+            else => {
+                std.mem.writeInt(i32, out[n..][0..4], a.disp, .little);
+                n += 4;
+            },
         }
+        try e.emit(out[0..n]);
     }
 
     pub fn leaAddress(e: *Encoder, reg: Reg, a: Address) Allocator.Error!void {
         e.require(gp(&.{reg}));
-        try e.addressed(true, &.{0x8d}, reg, a);
+        try e.addressed(true, &.{0x8d}, reg, a, false);
     }
 
     pub fn shiftImm(e: *Encoder, op: Shift, dst: Reg, n: u8) Allocator.Error!void {
@@ -260,7 +279,8 @@ pub const Encoder = struct {
         if (op != .cmp and op != .test_) e.require(gp(&.{dst}));
         if (bits == 16) try e.emit(&.{0x66});
         // REX also selects the low bytes of rsp/rbp/rsi/rdi for 8-bit ALU.
-        try e.emit(&.{ rex(bits == 64, src, dst), @backingInt(op) - @intFromBool(bits == 8), modrm(3, src, dst) });
+        try e.rexPrefix(rex(bits == 64, src, dst), bits == 8 and (lowByte(src) or lowByte(dst)));
+        try e.emit(&.{ @backingInt(op) - @intFromBool(bits == 8), modrm(3, src, dst) });
     }
 
     pub fn mul(e: *Encoder, dst: Reg, src: Reg) Allocator.Error!void {
@@ -271,7 +291,8 @@ pub const Encoder = struct {
         e.require(gp(&.{dst}));
         std.debug.assert(bits != 8);
         if (bits == 16) try e.emit(&.{0x66});
-        try e.emit(&.{ rex(bits == 64, dst, src), 0x0f, 0xaf, modrm(3, dst, src) });
+        try e.rexPrefix(rex(bits == 64, dst, src), false);
+        try e.emit(&.{ 0x0f, 0xaf, modrm(3, dst, src) });
     }
 
     pub fn aluImm(e: *Encoder, op: Alu, dst: Reg, value: i32) Allocator.Error!void {
@@ -286,7 +307,40 @@ pub const Encoder = struct {
         const small = std.math.cast(i8, value);
         const opcode: u8 = if (bits == 8) 0x80 else if (small != null) 0x83 else 0x81;
         if (bits == 16) try e.emit(&.{0x66});
-        try e.emit(&.{ rex(bits == 64, .rax, dst), opcode, modrm(3, ext, dst) });
+        try e.rexPrefix(rex(bits == 64, .rax, dst), bits == 8 and lowByte(dst));
+        try e.emit(&.{ opcode, modrm(3, ext, dst) });
+        if (bits == 8) return e.word(@as(i8, @truncate(value)));
+        if (small) |byte| return e.word(byte);
+        if (bits == 16) return e.word(@as(i16, @truncate(value)));
+        try e.word(value);
+    }
+
+    /// `op` of `reg` and the `bits`-wide memory at `a`, into `reg` (`cmp`: the flags alone).
+    pub fn aluMem(e: *Encoder, op: Alu, reg: Reg, a: Address, bits: u8) Allocator.Error!void {
+        if (op != .cmp) e.require(gp(&.{reg}));
+        std.debug.assert(op != .test_);
+        if (bits == 16) try e.emit(&.{0x66});
+        // The `r, r/m` forms follow the `r/m, r` ones `Alu` names: 8-bit, then wider.
+        try e.addressed(bits == 64, &.{@backingInt(op) + @as(u8, if (bits == 8) 1 else 2)}, reg, a, bits == 8);
+    }
+
+    /// `op` of the `bits`-wide memory at `a` and `reg`, into that memory (`add %rax,(%rdx)`).
+    pub fn aluToMem(e: *Encoder, op: Alu, reg: Reg, a: Address, bits: u8) Allocator.Error!void {
+        std.debug.assert(op != .test_ and op != .cmp);
+        if (bits == 16) try e.emit(&.{0x66});
+        try e.addressed(bits == 64, &.{@backingInt(op) - @intFromBool(bits == 8)}, reg, a, bits == 8);
+    }
+
+    /// `op $value, mem`: the `bits`-wide memory at `a` and `value`, sign-extended, into that
+    /// memory, or for `cmp` the flags alone (`addq $1,8(%rdx)`, `cmpb $0,(%rsi)`).
+    pub fn aluMemImm(e: *Encoder, op: Alu, a: Address, bits: u8, value: i32) Allocator.Error!void {
+        std.debug.assert(op != .test_);
+        // The group-1 extension is the operation's index in the opcode map.
+        const ext: Reg = @fromBackingInt(@as(u4, @intCast(@backingInt(op) >> 3)));
+        const small = std.math.cast(i8, value);
+        if (bits == 16) try e.emit(&.{0x66});
+        const opcode: u8 = if (bits == 8) 0x80 else if (small != null) 0x83 else 0x81;
+        try e.addressed(bits == 64, &.{opcode}, ext, a, false);
         if (bits == 8) return e.word(@as(i8, @truncate(value)));
         if (small) |byte| return e.word(byte);
         if (bits == 16) return e.word(@as(i16, @truncate(value)));
@@ -326,20 +380,21 @@ pub const Encoder = struct {
     pub fn laneAddress(e: *Encoder, load: bool, reg: Reg, a: Address, bits: u8, signed: bool) Allocator.Error!void {
         if (load) e.require(gp(&.{reg}));
         if (load and bits < 32) {
+            // A 32-bit zero extension clears the upper half too.
             const extend: u8 = if (signed) 0xbe else 0xb6;
-            return e.addressed(true, &.{ 0x0f, extend + @intFromBool(bits == 16) }, reg, a);
+            return e.addressed(signed, &.{ 0x0f, extend + @intFromBool(bits == 16) }, reg, a, false);
         }
         if (bits == 16) try e.emit(&.{0x66});
         const opcode: u8 = if (load)
             (if (bits == 32 and signed) 0x63 else 0x8b)
         else if (bits == 8) 0x88 else 0x89;
-        try e.addressed(bits == 64 or (load and signed), &.{opcode}, reg, a);
+        try e.addressed(bits == 64 or (load and signed), &.{opcode}, reg, a, !load and bits == 8);
     }
 
     /// A store of `value`: its low `bits`, or for 64 sign-extended from 32.
     pub fn storeImm(e: *Encoder, a: Address, bits: u8, value: i32) Allocator.Error!void {
         if (bits == 16) try e.emit(&.{0x66});
-        try e.addressed(bits == 64, &.{if (bits == 8) @as(u8, 0xc6) else 0xc7}, .rax, a);
+        try e.addressed(bits == 64, &.{if (bits == 8) @as(u8, 0xc6) else 0xc7}, .rax, a, false);
         switch (bits) {
             8 => try e.word(@as(i8, @truncate(value))),
             16 => try e.word(@as(i16, @truncate(value))),
@@ -367,13 +422,13 @@ pub const Encoder = struct {
     pub fn floatAddress(e: *Encoder, load: bool, w: FloatWidth, dst: Xmm, a: Address) Allocator.Error!void {
         if (load) e.require(xm(dst));
         try e.emit(&.{@backingInt(w)});
-        try e.addressed(false, &.{ 0x0f, if (load) 0x10 else 0x11 }, xmm(dst), a);
+        try e.addressed(false, &.{ 0x0f, if (load) 0x10 else 0x11 }, xmm(dst), a, false);
     }
 
     /// MOVUPS: 16 bytes between an XMM register and memory at any alignment.
     pub fn vectorMem(e: *Encoder, load: bool, x: Xmm, base: Reg, off: i32) Allocator.Error!void {
         if (load) e.require(xm(x));
-        try e.addressed(false, &.{ 0x0f, if (load) 0x10 else 0x11 }, xmm(x), .{ .base = base, .disp = off });
+        try e.addressed(false, &.{ 0x0f, if (load) 0x10 else 0x11 }, xmm(x), .{ .base = base, .disp = off }, false);
     }
 
     pub fn floatAlu(e: *Encoder, w: FloatWidth, op: FloatAlu, dst: Xmm, src: Xmm) Allocator.Error!void {
@@ -461,20 +516,26 @@ pub const Encoder = struct {
 
     pub fn set(e: *Encoder, cond: Cond, dst: Reg) Allocator.Error!void {
         e.require(gp(&.{dst}));
-        // A REX prefix selects sil/dil etc. instead of the legacy high bytes.
-        try e.emit(&.{ rex(false, .rax, dst), 0x0f, 0x90 | @as(u8, @backingInt(cond)), modrm(3, .rax, dst) });
-        try e.emit(&.{ rex(true, dst, dst), 0x0f, 0xb6, modrm(3, dst, dst) });
+        // A REX prefix selects sil/dil etc. instead of the legacy high bytes; the 32-bit
+        // zero extension clears the upper half too.
+        try e.rexPrefix(rex(false, .rax, dst), lowByte(dst));
+        try e.emit(&.{ 0x0f, 0x90 | @as(u8, @backingInt(cond)), modrm(3, .rax, dst) });
+        try e.rexPrefix(rex(false, dst, dst), lowByte(dst));
+        try e.emit(&.{ 0x0f, 0xb6, modrm(3, dst, dst) });
     }
 
     pub fn canonical(e: *Encoder, dst: Reg, bits: u8, signed: bool) Allocator.Error!void {
         if (bits != 64) e.require(gp(&.{dst}));
         if (bits == 64) return;
         if (bits == 32 and !signed) {
-            try e.emit(&.{ rex(false, dst, dst), 0x89, modrm(3, dst, dst) });
+            try e.rexPrefix(rex(false, dst, dst), false);
+            try e.emit(&.{ 0x89, modrm(3, dst, dst) });
         } else if (bits == 32) {
             try e.emit(&.{ rex(true, dst, dst), 0x63, modrm(3, dst, dst) });
         } else {
-            try e.emit(&.{ rex(true, dst, dst), 0x0f, @as(u8, if (signed) 0xbe else 0xb6) + @intFromBool(bits == 16), modrm(3, dst, dst) });
+            // A 32-bit zero extension clears the upper half too.
+            try e.rexPrefix(rex(signed, dst, dst), bits == 8 and lowByte(dst));
+            try e.emit(&.{ 0x0f, @as(u8, if (signed) 0xbe else 0xb6) + @intFromBool(bits == 16), modrm(3, dst, dst) });
         }
     }
 
@@ -519,15 +580,14 @@ test "scalar instruction bytes (GNU as --64; objdump -d -Mintel)" {
     var e: Encoder = .{ .a = std.testing.allocator };
     defer e.code.deinit(e.a);
     try e.imm(.r10, 0x1122334455667788); // movabs r10, 0x1122334455667788
-    try e.frame(false, .r12, -24); // mov [rbp-24], r12 (disp32)
+    try e.frame(false, .r12, -24); // mov [rbp-24], r12 (disp8)
     try e.mul(.r9, .r10); // imul r9, r10
-    try e.set(.less, .r9); // setl r9b; movzx r9, r9b
+    try e.set(.less, .r9); // setl r9b; movzx r9d, r9b
     try e.canonical(.r9, 16, true); // movsx r9, r9w
     try std.testing.expectEqualSlices(u8, &.{
         0x49, 0xba, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
-        0x4c, 0x89, 0xa5, 0xe8, 0xff, 0xff, 0xff, 0x4d, 0x0f, 0xaf,
-        0xca, 0x41, 0x0f, 0x9c, 0xc1, 0x4d, 0x0f, 0xb6, 0xc9, 0x4d,
-        0x0f, 0xbf, 0xc9,
+        0x4c, 0x89, 0x65, 0xe8, 0x4d, 0x0f, 0xaf, 0xca, 0x41, 0x0f,
+        0x9c, 0xc1, 0x45, 0x0f, 0xb6, 0xc9, 0x4d, 0x0f, 0xbf, 0xc9,
     }, e.code.items);
 }
 
@@ -615,10 +675,10 @@ test "SSE2 moves, arithmetic, comparisons and conversions (objdump -d -Mintel)" 
         0x5a, 0xca, 0xf3, 0x48, 0x0f, 0x2a, 0xc8, 0xf2, 0x4d, 0x0f,
         0x2a, 0xc1, 0xf3, 0x4c, 0x0f, 0x2c, 0xd7, 0xf2, 0x49, 0x0f,
         0x2c, 0xcc, 0x48, 0x83, 0xe1, 0x01, 0x48, 0xd1, 0xe8,
-        // Encoder always prefixes SETcc with REX, then zero-extends.
-        0x40,
-        0x0f, 0x9a, 0xc1, 0x48, 0x0f, 0xb6, 0xc9, 0x40, 0x0f, 0x9b,
-        0xc0, 0x48, 0x0f, 0xb6, 0xc0,
+        // SETcc, then a 32-bit zero extension; no REX for the legacy low bytes.
+        0x0f,
+        0x9a, 0xc1, 0x0f, 0xb6, 0xc9, 0x0f, 0x9b, 0xc0, 0x0f, 0xb6,
+        0xc0,
     }, e.code.items);
 }
 
@@ -627,10 +687,11 @@ test "development trace frame and slot addressing (objdump -d -Mintel)" {
     defer e.code.deinit(e.a);
     try e.memory(true, .r10, .r15, 0); // mov r10,[r15]
     try e.memory(false, .r11, .r10, 16); // mov [r10+16],r11
-    try e.lea(.r10, .r12, -32); // lea r10,[r12-32], disp32 + SIB
+    try e.lea(.r10, .r12, -32); // lea r10,[r12-32], disp8 + SIB
+    try e.set(.equal, .rsi); // sete sil; movzx esi, sil
     try std.testing.expectEqualSlices(u8, &.{
-        0x4d, 0x8b, 0x97, 0,    0,    0,    0,    0x4d, 0x89, 0x9a, 0x10, 0, 0, 0,
-        0x4d, 0x8d, 0x94, 0x24, 0xe0, 0xff, 0xff, 0xff,
+        0x4d, 0x8b, 0x17, 0x4d, 0x89, 0x5a, 0x10, 0x4d, 0x8d, 0x54,
+        0x24, 0xe0, 0x40, 0x0f, 0x94, 0xc6, 0x40, 0x0f, 0xb6, 0xf6,
     }, e.code.items);
 }
 

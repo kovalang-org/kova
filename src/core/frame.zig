@@ -91,7 +91,10 @@ fn pack(m: *const M.Func, p: A.Plan, start: u64, positions: []u64) !Layout {
                 const initializes = i.op == .store and mem.offset == 0 and mem.ty.bytes() == m.slots[k].size;
                 lives[k].record(i.block, at, initializes);
             },
-            else => {},
+            // A load another instruction reads in place (`M.memoryRead`).
+            else => if (M.memoryRead(m, i.op)) |mem| if (mem.slot) |s| if (!m.slots[@backingInt(s)].bounded) {
+                lives[@backingInt(s)].record(i.block, at, false);
+            },
         }
         for ([_]G.Range{ point.before, point.after }) |span| {
             for (p.edits[span.start..][0..span.len]) |edit| recordEdit(lives, m, i.block, at, edit);
@@ -292,7 +295,13 @@ fn bounded(m: *const M.Func, p: A.Plan, lives: []Life) !void {
                     root[@backingInt(uses[0].value)].pin(lives, owner);
                 } else propagate(m, i, root),
                 .jump, .ret, .foreign_call, .call_indirect, .stack_arg, .scalar_select => for (uses) |o| root[@backingInt(o.value)].pin(lives, owner),
-                else => {},
+                // A load another instruction reads in place, as `.load` above: no result
+                // holds what it read, so a flag slot it reads keeps its bytes.
+                else => if (M.memoryRead(m, i.op)) |mem| if (mem.slot) |slot| {
+                    const n = @backingInt(slot);
+                    if (bit[n] != L.none and !isLive(live, bit[n])) return error.OutsideExtent;
+                    flag[n].pin(lives, owner);
+                },
             }
             if (i.dst) |d| defined.set(@backingInt(d.value));
         }

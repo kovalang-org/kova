@@ -1045,7 +1045,7 @@ const Native = struct {
             },
             .direct_code = p.release and p.optimise.passes.contains(.specialise),
             .mul_immediate = p.release,
-            .select_flags = p.release,
+            .matcher = p.release,
             .scalar_float = p.release,
             .schedule_float = p.release and !p.system_link and p.sanitizer == .none,
             .shifted_operands = p.release,

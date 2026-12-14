@@ -224,16 +224,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             .load, .store => |mem| access: {
                 const load = i.op == .load;
                 const operands = M.memoryOperands(i.op, src);
-                const addr_src = operands.address;
-                const addr: enc.Address = if (mem.slot) |slot|
-                    .{ .base = .rbp, .disp = mem.offset + slot_offsets[@backingInt(slot)] }
-                else
-                    .{
-                        .base = X.gpr(addr_src[0]),
-                        .disp = mem.offset,
-                        .index = if (mem.index_shift != null) X.gpr(addr_src[1]) else null,
-                        .shift = mem.index_shift orelse 0,
-                    };
+                const addr = e.operandAddress(mem, operands.address);
                 const reg = if (load) dst else if (operands.value) |v| v.* else
                     // A constant the instruction writes (`Rules.store_immediate`).
                     break :access try e.e.storeImm(addr, mem.ty.bytes() * 8, mem.imm);
@@ -250,18 +241,35 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 try e.e.mov(X.gpr(dst), X.gpr(src[0])),
             .alu => |op| {
                 try e.e.mov(X.gpr(dst), X.gpr(src[0]));
-                try e.e.alu(X.alu(op), X.gpr(dst), X.gpr(src[1]));
+                try e.e.aluLane(X.alu(op), X.gpr(dst), X.gpr(src[1]), laneBits(m, i));
+            },
+            .alu_mem => |op| {
+                try e.e.mov(X.gpr(dst), X.gpr(src[0]));
+                const mem = m.memories.items[op.mem];
+                try e.e.aluMem(X.alu(op.op), X.gpr(dst), e.operandAddress(mem, src[1..]), mem.ty.bytes() * 8);
+            },
+            .alu_rmw => |x| {
+                const mem = m.memories.items[x.mem];
+                const bits: u8 = @intCast(mem.ty.bytes() * 8);
+                if (x.imm) |k|
+                    try e.e.aluMemImm(X.alu(x.op), e.operandAddress(mem, src), bits, k)
+                else
+                    try e.e.aluToMem(X.alu(x.op), X.gpr(src[0]), e.operandAddress(mem, src[1..]), bits);
             },
             .alu_imm => |op| {
                 try e.e.mov(X.gpr(dst), X.gpr(src[0]));
                 // x86-64's rules give only a sign-extended imm32.
-                try e.e.aluImm(X.alu(op.op), X.gpr(dst), @intCast(op.value));
+                try e.e.aluImmLane(X.alu(op.op), X.gpr(dst), @intCast(op.value), laneBits(m, i));
             },
             .mul => {
                 try e.e.mov(X.gpr(dst), X.gpr(src[0]));
-                try e.e.mul(X.gpr(dst), X.gpr(src[1]));
+                try e.e.mulLane(X.gpr(dst), X.gpr(src[1]), laneBits(m, i));
             },
-            .mul_imm => |imm| try e.e.mulImm(X.gpr(dst), X.gpr(src[0]), imm),
+            // A power of two in the register it multiplies is a shift: a cycle, not three.
+            .mul_imm => |imm| if (dst == src[0] and imm > 0 and std.math.isPowerOfTwo(imm))
+                try e.e.shiftImm(.left, X.gpr(dst), @ctz(@as(u32, @intCast(imm))))
+            else
+                try e.e.mulImm(X.gpr(dst), X.gpr(src[0]), imm),
             .float_const => |bits| if (bits == 0)
                 try e.e.floatXor(X.xmm(dst), X.xmm(dst))
             else {
@@ -349,9 +357,12 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 if (!inverted and m.blocks[@backingInt(br.no)] != next_index) try e.jump(br.no, null);
             },
             .switch_ => |sw| try e.dispatch(sw, X.gpr(src[0]), next_index),
-            .exit_bounds => |failure| {
-                try e.e.alu(.cmp, X.gpr(src[0]), X.gpr(src[1]));
-                try e.jump(failure, .above_equal);
+            .exit_bounds => |b| {
+                if (b.mem) |k| {
+                    const mem = m.memories.items[k];
+                    try e.e.aluMem(.cmp, X.gpr(src[0]), e.operandAddress(mem, src[1..]), @intCast(mem.ty.bytes() * 8));
+                } else try e.e.alu(.cmp, X.gpr(src[0]), X.gpr(src[1]));
+                try e.jump(b.failure, .above_equal);
             },
             .exit_byte_order => |f| {
                 try e.e.aluImm(.cmp, X.gpr(src[0]), f.width);
@@ -440,24 +451,28 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 if (frameless) try e.e.bytes(&.{0xc3}) else if (caller_frame) |off| try sysv.leaveRealigned(&e.e, off) else try sysv.leave(&e.e);
             },
         }
-        // A constant is written extended (`materialize`).
-        if (i.dst) |d| if (i.op != .imm and i.op != .set_site and i.op != .compare and i.op != .load and i.op != .stack_parameter and i.op != .exit_overflow and i.op != .exit_alu and i.op != .byte_swap and !X.isXmm(dst)) {
+        if (i.dst) |d| if (!X.isXmm(dst) and !canonicalResult(m, i)) {
             const ty = m.types.items[@backingInt(d.value)];
-            // An unsigned 32-bit rotate's write clears the upper half already.
-            const rotated32 = ty.bytes() == 4 and !signed(ty) and switch (i.op) {
-                .shift => |shift| shift.rotates(),
-                .shift_imm => |shift| shift.op.rotates(),
-                else => false,
-            };
-            if (!rotated32) try e.e.canonical(X.gpr(dst), ty.bytes() * 8, signed(ty));
+            try e.e.canonical(X.gpr(dst), ty.bytes() * 8, signed(ty));
         };
         e.e.write_mask = enc.unrestricted;
         if (i.op != .jump) try e.edits(layout.edits, point.after);
     }
     if (e.report_body) |*body| try body.block(a, @backingInt(report_block), report_start, e.e.code.items.len, L.weight(depth[@backingInt(report_block)]));
+    try e.shorten(p.inner_loops, addresses);
     const body_alignment = try e.padLoops(p.inner_loops, addresses);
     try e.tables.patch(e.data.items, m.blocks, addresses);
-    for (e.jumps.items) |j| enc.Encoder.patchRelative(e.e.code.items, j.at, addresses[m.blocks[@backingInt(j.to)].?]) catch @panic("core: branch displacement");
+    for (e.jumps.items) |j| {
+        const dest = switch (j.to) {
+            .block => |b| addresses[m.blocks[@backingInt(b)].?],
+            .offset => |off| off,
+        };
+        if (j.form == .gone) continue;
+        if (j.form == .short) {
+            const delta = std.math.cast(i8, @as(i64, @intCast(dest)) - @as(i64, @intCast(j.at + 1))) orelse @panic("core: short branch displacement");
+            e.e.code.items[j.at] = @bitCast(delta);
+        } else enc.Encoder.patchRelative(e.e.code.items, j.at, dest) catch @panic("core: branch displacement");
+    }
     if (e.report_body) |*body| {
         for (0..layout.spill_count) |slot| try body.spill(a, e.spillOffset(@intCast(slot)), 8);
         try body.write(name, e.e.code.items);
@@ -483,6 +498,63 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     };
 }
 
+/// The width an integer operation writes: a `u32` result in the 32-bit form, which clears
+/// the upper half as its canonical form needs (`canonicalResult`); any other in 64 bits.
+fn laneBits(m: *const M.Func, i: M.Inst) u8 {
+    const ty = m.types.items[@backingInt(i.dst.?.value)];
+    return if (ty.bytes() == 4 and !signed(ty)) 32 else 64;
+}
+
+/// Whether instruction `i` leaves its result canonical already (`Selection` in machine.md,
+/// known extension), so that no extension follows it.
+fn canonicalResult(m: *const M.Func, i: M.Inst) bool {
+    // The operation first: most say without the type.
+    switch (i.op) {
+        // Written extended, or read so.
+        .imm, .set_site, .compare, .load, .stack_parameter, .exit_overflow, .exit_alu, .byte_swap => return true,
+        // A private body's caller and callee keep their values canonical.
+        .parameter => return !m.c_entry,
+        .call => return true,
+        // Canonical in, canonical out.
+        .scalar_select => return true,
+        .alu => |op| if (op == .bit_and or op == .bit_or or op == .bit_xor) return true,
+        .alu_imm, .mul, .alu_mem, .shift, .shift_imm, .canonical => {},
+        else => return isWord(m, i),
+    }
+    const ty = m.types.items[@backingInt(i.dst.?.value)];
+    const int = switch (ty) {
+        .int => |int| int,
+        else => return ty.bytes() == 8,
+    };
+    if (int.bits == 64) return true;
+    const unsigned = !int.signed;
+    const u32_form = unsigned and int.bits == 32;
+    return switch (i.op) {
+        .alu => u32_form,
+        // An immediate is the literal's own bits, the canonical value of an unsigned one only.
+        .alu_imm => |op| (unsigned and (op.op == .bit_and or op.op == .bit_or or op.op == .bit_xor)) or u32_form,
+        .mul => u32_form,
+        // At the type's width: the bits above an unsigned operand's stay clear; a signed
+        // one's are its first operand's, whose sign isn't the result's.
+        .alu_mem => unsigned,
+        // Bits shifted in as the type's extension, or a 32-bit rotate's write.
+        inline .shift, .shift_imm => |sh| switch (if (@TypeOf(sh) == M.Shift) sh else sh.op) {
+            .right => unsigned,
+            .arithmetic_right => !unsigned,
+            .rotate_left, .rotate_right => u32_form,
+            .left => false,
+        },
+        // A conversion that keeps the bits only copies a canonical value.
+        .canonical => |to| M.sameBits(m.types.items[@backingInt(m.uses(i)[0].value)], to),
+        else => unreachable,
+    };
+}
+
+/// Whether `i`'s result is a word, which has nothing to extend.
+fn isWord(m: *const M.Func, i: M.Inst) bool {
+    return m.types.items[@backingInt(i.dst.?.value)].bytes() == 8;
+}
+
 fn floatWidth(t: G.Ty) enc.FloatWidth {
     return if (t == .f32) .single else .double;
 }
@@ -501,6 +573,15 @@ fn saves(a: std.mem.Allocator, written: M.RegSet) ![]const Frame.Desc.Save {
     };
     return out[0..n];
 }
+/// A jump emission writes in its long form and `Emit.shorten` may shorten: to a block, or
+/// to an offset in the body's code (a jump inside one instruction's sequence).
+const Jump = struct {
+    /// The displacement's offset: a rel32 field, or a rel8 one once shortened.
+    at: usize,
+    to: union(enum) { block: G.Block, offset: usize },
+    form: enum { long, short, gone } = .long,
+};
+
 const Emit = struct {
     e: enc.Encoder,
     m: *const M.Func,
@@ -510,7 +591,7 @@ const Emit = struct {
     pic: bool,
     pc: PcTable.Calls,
     report_body: ?report.Body = null,
-    jumps: std.ArrayList(struct { at: usize, to: G.Block }) = .empty,
+    jumps: std.ArrayList(Jump) = .empty,
     tables: JumpTables = .{},
     data: std.ArrayList(u8) = .empty,
     data_alignment: u32 = 1,
@@ -648,7 +729,7 @@ const Emit = struct {
             k -= 1;
             const pad = pads.items[k];
             const tail = from - pad.at;
-            std.mem.copyBackwards(u8, code.items[to - tail .. to], code.items[pad.at..from]);
+            @memmove(code.items[to - tail .. to], code.items[pad.at..from]);
             to -= tail;
             enc.Encoder.nops(code.items[to - pad.bytes .. to]);
             to -= pad.bytes;
@@ -675,7 +756,10 @@ const Emit = struct {
                 return off + by;
             }
         }.moved;
-        for (w.jumps.items) |*j| j.at = moved(pads.items, j.at, true);
+        for (w.jumps.items) |*j| {
+            j.at = moved(pads.items, j.at, true);
+            if (j.to == .offset) j.to.offset = moved(pads.items, j.to.offset, true);
+        }
         for (w.tables.list.items) |*t| t.anchor = moved(pads.items, t.anchor, true);
         for (w.fixups.items) |*f| if (f.section == 0) {
             f.offset = moved(pads.items, f.offset, true);
@@ -693,7 +777,212 @@ const Emit = struct {
     }
 
     fn jump(w: *Emit, to: G.Block, cond: ?enc.Cond) !void {
-        try w.jumps.append(w.e.a, .{ .at = if (cond) |c| try w.e.jcc(c) else try w.e.relative(&.{0xe9}), .to = to });
+        try w.jumps.append(w.e.a, .{ .at = if (cond) |c| try w.e.jcc(c) else try w.e.relative(&.{0xe9}), .to = .{ .block = to } });
+    }
+
+    /// A conditional jump forward inside one instruction's sequence, to where `land` is
+    /// called with what this returns.
+    fn local(w: *Emit, cond: enc.Cond) !usize {
+        try w.jumps.append(w.e.a, .{ .at = try w.e.jcc(cond), .to = .{ .offset = undefined } });
+        return w.jumps.items.len - 1;
+    }
+
+    fn land(w: *Emit, jump_: usize) void {
+        w.jumps.items[jump_].to = .{ .offset = w.e.code.items.len };
+    }
+
+    /// Writes in two bytes each jump whose target a signed 8-bit displacement reaches, as
+    /// assemblers relax branches. Every jump starts short; one out of reach grows, and the
+    /// layout is measured again until none grows, so the loop ends. Loop padding comes
+    /// later (`padLoops`) and only moves targets apart: a jump counts the most padding each
+    /// loop top between it and its target may take, so it stays in reach. A jump to its own
+    /// end goes, as blocks that write no code put it there, and a branch's `jcc L; jmp M;
+    /// L:` is `j!cc M`. Moves every code offset taken so far.
+    fn shorten(w: *Emit, loops: []const L.LoopAlign, addresses: []usize) !void {
+        const jumps = w.jumps.items;
+        if (jumps.len == 0) return;
+        const a = w.e.a;
+        const code = w.e.code.items;
+        // A jump's instruction: `0f 8x rel32` or `e9 rel32`, to `0x7x rel8` or `eb rel8`.
+        const Rel = struct { start: usize, end: usize, target: usize, long: usize };
+        const rels = try a.alloc(Rel, jumps.len);
+        for (jumps, rels) |*j, *r| {
+            const long: usize = if (code[j.at - 1] == 0xe9) 5 else 6;
+            const start = j.at + 4 - long;
+            r.* = .{ .start = start, .end = j.at + 4, .target = switch (j.to) {
+                .block => |b| addresses[w.m.blocks[@backingInt(b)].?],
+                .offset => |off| off,
+            }, .long = long };
+            j.form = .short;
+        }
+        // A jump to a jump goes where that one goes, through at most a few.
+        for (jumps, rels) |*j, *r| {
+            var hops: usize = 0;
+            while (hops < 4) : (hops += 1) {
+                const k = startsAt(rels, r.target) orelse break;
+                if (code[rels[k].start] != 0xe9 or rels[k].target == rels[k].start) break;
+                r.target = rels[k].target;
+                j.to = jumps[k].to;
+            }
+        }
+        // A jump something else reaches stays: one a table dispatches to (the table doesn't
+        // follow it), or one a jump still targets.
+        const reached = try a.alloc(bool, jumps.len);
+        @memset(reached, false);
+        for (w.tables.list.items) |t| for (t.targets) |b| if (startsAt(rels, addresses[w.m.blocks[@backingInt(b)].?])) |k| {
+            reached[k] = true;
+        };
+        for (rels) |r| if (startsAt(rels, r.target)) |k| {
+            reached[k] = true;
+        };
+        for (jumps, rels, 0..) |*j, r, k| {
+            if (r.target == r.end) {
+                j.form = .gone;
+            } else if (k != 0 and r.long == 5 and !reached[k] and jumps[k - 1].form != .gone and rels[k - 1].long == 6 and
+                rels[k - 1].end == r.start and rels[k - 1].target == r.end)
+            {
+                const first = &rels[k - 1];
+                code[first.start + 1] ^= 1;
+                first.target = r.target;
+                jumps[k - 1].to = j.to;
+                j.form = .gone;
+            }
+        }
+        // The most padding a loop top may take, summed in code order.
+        const tops = try a.alloc(usize, loops.len);
+        const most = try a.alloc(usize, loops.len + 1);
+        most[0] = 0;
+        for (loops, tops, 0..) |l, *top, k| {
+            top.* = addresses[l.first];
+            const pad: usize = if (l.run_end != L.none) fetch_line.toByteUnits() - 1 else switch (l.skip) {
+                .none => 0,
+                .short => max_larger_loop_padding,
+                .full => loop_alignment.toByteUnits() - 1,
+            };
+            most[k + 1] = most[k] + pad;
+        }
+        // Fixed by the layout before: how many jumps end at or before each target, and the
+        // most padding between each jump and its target.
+        const before = try a.alloc(usize, jumps.len);
+        const pads = try a.alloc(usize, jumps.len);
+        for (rels, before, pads) |r, *b, *pad| {
+            b.* = endsBefore(rels, r.target);
+            // Padding at the nearer end moves the jump and its target alike.
+            pad.* = most[topsBefore(tops, @max(r.start, r.target) + 1)] - most[topsBefore(tops, @min(r.start, r.target) + 1)];
+        }
+        // Bytes saved by the short jumps ending at or before each jump's end.
+        const saved = try a.alloc(usize, jumps.len + 1);
+        while (true) {
+            saved[0] = 0;
+            for (rels, jumps, 0..) |r, j, k| saved[k + 1] = saved[k] + switch (j.form) {
+                .long => 0,
+                .short => r.long - 2,
+                .gone => r.long,
+            };
+            var grew = false;
+            for (rels, jumps, 0..) |r, *j, k| {
+                if (j.form != .short) continue;
+                // The jumps before this one end at or before its start.
+                const start = r.start - saved[k];
+                const target = r.target - saved[before[k]];
+                const delta = @as(i64, @intCast(target)) - @as(i64, @intCast(start + 2));
+                const far = if (delta >= 0) delta + @as(i64, @intCast(pads[k])) else delta - @as(i64, @intCast(pads[k]));
+                if (far < -128 or far > 127) {
+                    j.form = .long;
+                    grew = true;
+                }
+            }
+            if (!grew) break;
+        }
+        if (saved[jumps.len] == 0) return;
+
+        // In place: every byte moves down, never past one not yet moved.
+        var to: usize = 0;
+        var from: usize = 0;
+        for (jumps, rels) |*j, r| {
+            if (j.form == .long) {
+                j.at -= saved[endsBefore(rels, j.at)];
+                continue;
+            }
+            @memmove(code[to..][0 .. r.start - from], code[from..r.start]);
+            to += r.start - from;
+            from = r.end;
+            if (j.form == .gone) continue;
+            code[to] = if (r.long == 5) 0xeb else 0x70 | (code[r.start + 1] & 0x0f);
+            j.at = to + 1;
+            to += 2;
+        }
+        @memmove(code[to..][0 .. code.len - from], code[from..]);
+        w.e.code.items.len = to + code.len - from;
+
+        // Offsets in code order move by a cursor over the jumps; the rest by a search.
+        const Moved = struct {
+            rels: []const Rel,
+            cut: []const usize,
+            k: usize = 0,
+            fn of(m: *@This(), off: usize) usize {
+                if (m.k != 0 and m.rels[m.k - 1].end > off) m.k = 0;
+                while (m.k < m.rels.len and m.rels[m.k].end <= off) m.k += 1;
+                return off - m.cut[m.k];
+            }
+        };
+        var moved: Moved = .{ .rels = rels, .cut = saved };
+        for (jumps) |*j| if (j.to == .offset) {
+            j.to.offset -= saved[endsBefore(rels, j.to.offset)];
+        };
+        for (addresses) |*address| address.* = moved.of(address.*);
+        moved.k = 0;
+        for (w.tables.list.items) |*t| t.anchor = moved.of(t.anchor);
+        moved.k = 0;
+        for (w.fixups.items) |*f| if (f.section == 0) {
+            f.offset = moved.of(f.offset);
+        };
+        moved.k = 0;
+        for (w.pc.list.items) |*ret| ret[0] = @intCast(moved.of(ret[0]));
+        moved.k = 0;
+        for (w.pc.accesses.items) |*access| access[0] = @intCast(moved.of(access[0]));
+        if (w.report_body) |*body| {
+            moved.k = 0;
+            for (body.blocks.items) |*b| {
+                b.start = moved.of(b.start);
+                b.end = moved.of(b.end);
+            }
+            moved.k = 0;
+            for (body.edits.items) |*e| e.offset = moved.of(e.offset);
+        }
+    }
+
+    /// How many of `rels`, in code order, end at or before `off`.
+    fn endsBefore(rels: anytype, off: usize) usize {
+        var lo: usize = 0;
+        var hi = rels.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (rels[mid].end <= off) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// The jump of `rels`, in code order, that starts at `off`, if one does.
+    fn startsAt(rels: anytype, off: usize) ?usize {
+        var lo: usize = 0;
+        var hi = rels.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (rels[mid].start < off) lo = mid + 1 else hi = mid;
+        }
+        return if (lo < rels.len and rels[lo].start == off) lo else null;
+    }
+
+    /// How many of `tops`, in code order, are before `off`.
+    fn topsBefore(tops: []const usize, off: usize) usize {
+        var lo: usize = 0;
+        var hi = tops.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (tops[mid] < off) lo = mid + 1 else hi = mid;
+        }
+        return lo;
     }
     fn dispatch(w: *Emit, sw: *const M.Switch, lhs: Reg, next: u32) !void {
         const fallthrough = w.m.blocks[@backingInt(sw.default)] == next;
@@ -727,7 +1016,7 @@ const Emit = struct {
             },
             .table => |targets| {
                 const offset = try JumpTables.reserve(w.e.a, &w.data, &w.data_alignment, targets.len);
-                try w.symbolAddress(.r11, try w.dataSymbol(offset, targets.len * 4));
+                try w.dataAddress(.r11, try w.dataSymbol(offset, targets.len * 4));
                 try w.e.laneAddress(true, .r10, .{ .base = .r11, .index = index, .shift = 2 }, 32, true);
                 const anchor = w.e.code.items.len;
                 const lea = try w.e.ripAddress(.r11, false);
@@ -757,9 +1046,9 @@ const Emit = struct {
         const mid = cases.len / 2;
         try w.switchCompare(lhs, cases[mid].bits);
         try w.jump(cases[mid].to, .equal);
-        const right = try w.e.jcc(if (sw.signed) .greater else .above);
+        const right = try w.local(if (sw.signed) .greater else .above);
         try w.search(sw, lhs, cases[0..mid], false);
-        w.e.patch(right) catch @panic("core: switch displacement");
+        w.land(right);
         try w.search(sw, lhs, cases[mid + 1 ..], fallthrough);
     }
 
@@ -767,14 +1056,35 @@ const Emit = struct {
         // x86 condition codes come in complement pairs.
         const cond: enc.Cond = @fromBackingInt(@backingInt(flags.cond) ^ @intFromBool(inverted));
         const skip = if (flags.unordered) |truth| p: {
-            if (truth == inverted) break :p try w.e.jcc(.parity);
+            if (truth == inverted) break :p try w.local(.parity);
             try w.jump(to, .parity);
             break :p null;
         } else null;
         try w.jump(to, cond);
-        if (skip) |at| try w.e.patch(at);
+        if (skip) |at| w.land(at);
     }
+    /// The address of a memory operand `mem` whose registers are `regs`: its base, unless
+    /// it is a slot, then its index.
+    fn operandAddress(w: *const Emit, mem: M.Memory, regs: []const M.Reg) enc.Address {
+        return if (mem.slot) |slot|
+            .{ .base = .rbp, .disp = mem.offset + w.slot_offsets[@backingInt(slot)] }
+        else
+            .{
+                .base = X.gpr(regs[0]),
+                .disp = mem.offset,
+                .index = if (mem.index_shift != null) X.gpr(regs[1]) else null,
+                .shift = mem.index_shift orelse 0,
+            };
+    }
+
     fn compare(w: *Emit, cmp: M.Compare, src: []const M.Reg) !void {
+        if (cmp.mem) |k| {
+            // At the operands' own width: both sides are canonical, so it orders as theirs.
+            const mem = w.m.memories.items[k];
+            const bits: u8 = @intCast(mem.ty.bytes() * 8);
+            if (cmp.imm) |rhs| return w.e.aluMemImm(.cmp, w.operandAddress(mem, src), bits, rhs);
+            return w.e.aluMem(.cmp, X.gpr(src[0]), w.operandAddress(mem, src[1..]), bits);
+        }
         const lhs = X.gpr(src[0]);
         if (cmp.imm) |rhs| {
             if (rhs == 0 and (cmp.cond == .equal or cmp.cond == .not_equal))
@@ -796,7 +1106,7 @@ const Emit = struct {
     /// Writes a site's text to the data, at the offset it returns.
     fn location(w: *Emit, reg: Reg, site: G.Site) !u32 {
         const at = try w.siteText(site);
-        try w.symbolAddress(reg, try w.dataSymbol(at, w.data.items.len - at));
+        try w.dataAddress(reg, try w.dataSymbol(at, w.data.items.len - at));
         return at;
     }
     fn siteText(w: *Emit, site: G.Site) !u32 {
@@ -814,7 +1124,7 @@ const Emit = struct {
         const n = try w.dataSymbol(w.data.items.len, s.len + 1);
         try w.data.appendSlice(w.e.a, s);
         try w.data.append(w.e.a, 0);
-        try w.symbolAddress(reg, n);
+        try w.dataAddress(reg, n);
     }
     fn alignedData(w: *Emit, bytes: []const u8, alignment: u32) !struct { symbol: usize, offset: usize } {
         w.data_alignment = @max(w.data_alignment, alignment);
@@ -857,6 +1167,11 @@ const Emit = struct {
             .kind = Kind.got_pc32.tag(),
             .addend = -4,
         });
+    }
+    /// The address of the body's own data, which is in its image wherever it is loaded:
+    /// seven bytes relative to the instruction, as its pooled float literals are read.
+    fn dataAddress(w: *Emit, reg: Reg, n: usize) !void {
+        try w.fixups.append(w.e.a, .{ .section = 0, .offset = try w.e.ripAddress(reg, false), .symbol = n, .kind = Kind.rel32.tag(), .addend = -4 });
     }
     fn symbolAddress(w: *Emit, reg: Reg, n: usize) !void {
         try w.fixups.append(w.e.a, .{
@@ -1020,11 +1335,11 @@ const Emit = struct {
     fn overflow(w: *Emit, fit: @FieldType(M.Op, "exit_overflow")) !void {
         if (fit.op == .div) {
             try w.e.aluImm(.cmp, .rcx, -1);
-            const ok = try w.e.jcc(.not_equal);
+            const ok = try w.local(.not_equal);
             try w.e.imm(.rcx, rawInt(fit.int.min()));
             try w.e.alu(.cmp, .rax, .rcx);
             try w.jump(fit.failure, .equal);
-            return w.e.patch(ok);
+            return w.land(ok);
         }
         if (fit.int.bits == 64 and !fit.int.signed and fit.op == .mul) {
             try w.e.mulWide(.rcx, false);
@@ -1084,14 +1399,13 @@ test "a rotated loop branches back to its aligned top, not the padding" {
     const f = try fragment(a, &m, name, bindings, &constants, .full);
     const code = f.sections[0].bytes;
     // Rotated: the entry jumps to the test at the bottom, whose conditional
-    // branch (`0f 8x rel32`) is the only backward one, to the body's top.
+    // branch (`7x rel8`, in reach) is the only backward one, to the body's top.
     var target: ?usize = null;
-    for (4..code.len - 5) |at| if (code[at] == 0x0f and code[at + 1] & 0xf0 == 0x80) {
-        const back = std.mem.readInt(i32, code[at + 2 ..][0..4], .little);
+    for (4..code.len - 1) |at| if (code[at] & 0xf0 == 0x70 and code[at - 3] == 0x83) {
+        const back: i8 = @bitCast(code[at + 1]);
         if (back >= 0) continue;
         try std.testing.expectEqual(null, target);
-        target = @intCast(@as(i64, @intCast(at + 6)) + back);
-        try std.testing.expectEqual(0x83, code[at - 3]); // CMP r64, imm8 just before it
+        target = @intCast(@as(i64, @intCast(at + 2)) + back);
     };
     try std.testing.expectEqual(0, target.? % loop_alignment.toByteUnits());
 }

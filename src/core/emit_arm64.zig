@@ -235,6 +235,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 // A narrow result is extended after unless the 32-bit form wrote it (`w32`), or
                 // a bitwise operation of canonical inputs did: of an operand shifted in its
                 // type's kind, and inverted only for `bic`, as `~` of a zero-extended value isn't.
+                .alu_mem, .alu_rmw => unreachable, // `Rules.memory_operands` is x86-64's
                 .alu_shifted => |s| {
                     const rn = if (src.len == 2) phys(src[0]) else Reg.zr;
                     const rm = phys(src[src.len - 1]);
@@ -345,7 +346,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 },
                 .exit_bounds => |f| {
                     try e.e.arith(.subs, .x, Reg.zr, phys(src[0]), phys(src[1]), .lsl, 0);
-                    try e.jump(f, .hs);
+                    try e.jump(f.failure, .hs);
                 },
                 .exit_byte_order => |f| {
                     try e.compareImm(phys(src[0]), f.width);
