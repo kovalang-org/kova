@@ -11,6 +11,7 @@ const Specialise = @import("specialise.zig");
 const Variant = @import("variant.zig");
 const Select = @import("select.zig");
 const PlaceRecord = @import("place_record.zig");
+const MoveHomes = @import("move_homes.zig");
 const ForwardSnapshots = @import("forward_snapshots.zig");
 const SnapshotPaths = @import("snapshot_paths.zig");
 const OptionalMiss = @import("optional_miss.zig");
@@ -19,7 +20,7 @@ const CombineLoads = @import("combine_loads.zig");
 const Hoist = @import("hoist_invariants.zig");
 
 // Optional-miss checks for payload reads after hoist-invariants has moved them.
-pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", @"promote-after-inline", @"simplify-after-promote", select, @"combine-loads", @"place-record", @"hoist-invariants", @"optional-miss" };
+pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", @"promote-after-inline", @"simplify-after-promote", select, @"combine-loads", @"move-homes", @"place-record", @"hoist-invariants", @"optional-miss" };
 /// Debug and `-Dverify-lowered` builds verify after every pass that edited.
 const verify_each = @import("builtin").mode == .debug or @import("build_options").verify_lowered;
 
@@ -157,7 +158,7 @@ pub const Driver = struct {
     config: Config,
     totals: std.EnumArray(Pass, Total) = .initFill(.{}),
 
-    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: u32 = 0 };
+    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: u32 = 0 };
 
     /// The index of the optimised body, including its graph, valid until
     /// `work` is reused. Suspended callers and their callees use separate work.
@@ -198,6 +199,8 @@ pub const Driver = struct {
                 },
                 // Copies a splice brings in were placed in their own body.
                 .@"path-leaves" => if (!snapshots) continue,
+                // Which call lanes a callee keeps comes from the image.
+                .@"move-homes" => if (!interprocedural or !MoveHomes.hasCandidate(current)) continue,
                 .@"place-record" => if (!PlaceRecord.hasCandidate(current)) continue,
                 .@"combine-loads" => if (!CombineLoads.hasCandidate(current)) continue,
                 .@"hoist-invariants" => if (!Hoist.hasCandidate(current)) continue,
@@ -219,6 +222,7 @@ pub const Driver = struct {
                 .select => try Select.run(a, &index.?, d.config.select_reductions, d.config.select_branch_bools, &total.selects),
                 .@"forward-snapshots" => if (interprocedural) try ForwardSnapshots.run(a, &index.?, resolver, &total.forwarded) else unreachable,
                 .@"path-leaves" => if (interprocedural) try SnapshotPaths.run(a, &index.?, resolver, d.config.lane_loads, &total.paths) else unreachable,
+                .@"move-homes" => if (interprocedural) try MoveHomes.run(a, &index.?, resolver, &total.moved) else unreachable,
                 .@"place-record" => try PlaceRecord.run(a, &index.?, d.config.defer_copy, &total.placed),
                 .@"hoist-invariants" => try Hoist.run(a, &index.?, &total.hoisted),
                 .@"optional-miss" => try OptionalMiss.run(a, &index.?, &total.narrowed),
@@ -229,9 +233,9 @@ pub const Driver = struct {
             total.bodies += 1;
             if (out) |graph| {
                 total.edited += 1;
-                // Placement retains IDs and the input arena's operand lists.
+                // Placement and moves retain IDs and the input arena's operand lists.
                 // All other edits own their output in the next arena.
-                const shares_input = pass == .@"place-record";
+                const shares_input = pass == .@"place-record" or pass == .@"move-homes";
                 const dest = if (shares_input) next ^ 1 else next;
                 work.graphs[dest] = graph;
                 current = &work.graphs[dest];
@@ -271,6 +275,7 @@ pub const Driver = struct {
                 .select => try w.print(", formed {d}", .{t.selects}),
                 .@"forward-snapshots" => try w.print(", forwarded {d}", .{t.forwarded}),
                 .@"path-leaves" => try w.print(", copies {d}, moved {d}, lanes {d}", .{ t.paths.copies, t.paths.moved, t.paths.lanes }),
+                .@"move-homes" => try w.print(", moved {d}", .{t.moved}),
                 .@"place-record" => try w.print(", placed {d}", .{t.placed}),
                 .@"hoist-invariants" => inline for (@typeInfo(Hoist.Counts).@"struct".field_names) |f| {
                     try w.print(", {s} {d}", .{ f, @field(t.hoisted, f) });
@@ -290,6 +295,7 @@ pub const now = @import("../../host/clock.zig").monotonicNs;
 
 test {
     _ = Promote;
+    _ = MoveHomes;
     _ = @import("specialise_test.zig");
     _ = @import("inline_test.zig");
 }
@@ -303,7 +309,7 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try c.parse("simplify.fold,simplify.dead");
     try std.testing.expect(c.simplify.fold and c.simplify.dead and !c.simplify.thread);
     try std.testing.expectError(error.UnknownPass, c.parse("simplify.nothing"));
-    try c.parse("simplify,promote,specialise,inline,select,combine-loads,forward-snapshots,path-leaves,place-record,hoist-invariants,optional-miss");
+    try c.parse("simplify,promote,specialise,inline,select,combine-loads,forward-snapshots,path-leaves,move-homes,place-record,hoist-invariants,optional-miss");
     try std.testing.expectEqual(std.EnumSet(Pass).full, c.passes);
     try std.testing.expect(!c.defer_copy and !c.argument_leaves and !c.owner_result_home);
     try c.parse("select.reductions");

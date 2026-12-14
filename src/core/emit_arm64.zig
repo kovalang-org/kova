@@ -477,11 +477,12 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                     const load = pass == 0;
                     try e.e.vectorMemory(load, .q, @intCast(k), phys(src[@intFromBool(load)]), @intCast(k * 16));
                 },
-                // Pairs of the zero register, a last word alone.
+                // Pairs of the zero register, then words; a shorter last part by a word
+                // that ends at the last byte.
                 .zero => |bytes| {
                     var off: u32 = 0;
                     while (off + 16 <= bytes) : (off += 16) try e.e.pair(false, .signed_offset, Reg.zr, Reg.zr, phys(src[0]), @intCast(off));
-                    if (off < bytes) try e.e.memory(.store, .b8, Reg.zr, phys(src[0]), off);
+                    while (off < bytes) : (off += 8) try e.e.memory(.store, .b8, Reg.zr, phys(src[0]), @min(off, bytes - 8));
                 },
                 // A bounded home's markers emit nothing: frame layout reads them. Another's
                 // are a slab slot's, poisoned outside its lifetime.

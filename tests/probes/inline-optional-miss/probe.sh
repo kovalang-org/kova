@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # needs: objdump
-# x86-64-only: x86-64 calls of `memset` counted in the disassembly
+# x86-64-only: x86-64 zero fills (calls of `memset`, or a zeroed XMM register stored) counted in the disassembly
 set -euo pipefail
 kova=$1
 here=$(dirname "$(realpath "$0")")
@@ -16,14 +16,22 @@ for name in sum first_miss; do
         exit 1
     fi
 done
+# A fill of up to 256 bytes is written in place: `xorps %xmm0,%xmm0`, then
+# its stores.
+fills() {
+    awk '/[[:space:]]callq?[[:space:]].*<memset>/ { n++ }
+         zeroed && /movups[[:space:]]+%xmm0,/ { n++ }
+         { zeroed = /xorps[[:space:]]+%xmm0,%xmm0/ }
+         END { print n + 0 }' "$1"
+}
 # The tag-only traversal needs no fill. The other loop copies the absent
 # value out through its result ABI and must keep the fill inside the loop,
 # as well as its own fill when the loop finishes without an early return.
-if grep -Eq '[[:space:]]callq?[[:space:]].*<memset>' sum.asm; then
+if [[ $(fills sum.asm) != 0 ]]; then
     echo 'sum: a miss still clears the optional payload' >&2
     exit 1
 fi
-if [[ $(grep -Ec '[[:space:]]callq?[[:space:]].*<memset>' first_miss.asm) != 2 ]]; then
+if [[ $(fills first_miss.asm) != 2 ]]; then
     echo 'first_miss: expected both whole-result fills' >&2
     exit 1
 fi

@@ -85,6 +85,7 @@ fn wideConstant(value: u64) bool {
 pub const rules: M.Rules = .{
     .env = &env,
     .spare_constant = wideConstant,
+    .fill_inline = 256,
     .pins = .init(.{
         .div = .{ .uses = .{ rax, rcx }, .def = rax, .clobbers = rdx.bit() },
         .shift = .{ .uses = .{ rax, rcx }, .def = rax },

@@ -14,10 +14,18 @@ pub const Access = struct {
     /// Pointer lanes whose addresses can only be read through, not written,
     /// observed or retained. Useful even when the callee has other effects.
     reads: u64 = 0,
+    /// Pointer lanes whose addresses the callee neither keeps nor hands
+    /// back, though it may write through them: what a lane addresses is
+    /// reached only during the call.
+    free: u64 = 0,
 
     pub const unknown: Access = .{};
 
-    fn readsArg(access: Access, i: usize) bool {
+    pub fn freeArg(access: Access, i: usize) bool {
+        return access.memory != .unknown or access.free & laneBit(i) != 0;
+    }
+
+    pub fn readsArg(access: Access, i: usize) bool {
         return switch (access.memory) {
             .read => true,
             .result => i != 0,
@@ -55,6 +63,12 @@ const Uses = struct {
     access: Access = .unknown,
 
     pub fn value(u: *Uses, v: G.Value) G.Value {
+        return u.lane(v, true);
+    }
+
+    /// A value used as data: `kept` when the address may outlive the use,
+    /// else only written through, as by a callee that keeps nothing of it.
+    fn lane(u: *Uses, v: G.Value, kept: bool) G.Value {
         const slot = u.ix.slot_root[n(v)];
         if (u.private) |p| {
             if (slot != none) p[slot] = false;
@@ -62,7 +76,7 @@ const Uses = struct {
             if (slot != none) {
                 u.access.memory = .unknown;
             } else if (addressRoot(u.ix, v)) |root| {
-                u.rejectInput(root);
+                u.rejectInput(root, kept);
             } else u.access = .unknown;
         }
         return v;
@@ -76,10 +90,11 @@ const Uses = struct {
         _ = G.mapOp(op, u, null) catch unreachable;
     }
 
-    fn rejectInput(u: *Uses, root: G.Value) void {
+    fn rejectInput(u: *Uses, root: G.Value, kept: bool) void {
         if (n(root) >= u.ix.g.shape.inputs()) return;
         u.access.memory = .unknown;
         u.access.reads &= ~laneBit(n(root));
+        if (kept) u.access.free &= ~laneBit(n(root));
     }
 
     fn write(u: *Uses, dest: G.Value, result: bool) void {
@@ -90,7 +105,7 @@ const Uses = struct {
         };
         if (result and n(root) == 0) return;
         u.access.memory = .unknown;
-        u.rejectInput(root);
+        u.rejectInput(root, false);
     }
 };
 
@@ -104,6 +119,10 @@ pub fn summarise(a: A, ix: *Ix.Index, result: bool, resolver: anytype) A.Error!A
     const params = ix.g.shape.params;
     for (params[first..@min(params.len, 64)], first..) |ty, i| {
         if (ty == .ptr) uses.access.reads |= laneBit(i);
+    }
+    // The result lane is written, never kept.
+    for (params[0..@min(params.len, 64)], 0..) |ty, i| {
+        if (ty == .ptr) uses.access.free |= laneBit(i);
     }
     for (ix.rpo) |b| {
         const basic = ix.g.basic(b);
@@ -129,7 +148,7 @@ pub fn summarise(a: A, ix: *Ix.Index, result: bool, resolver: anytype) A.Error!A
                         .unknown => {
                             uses.access.memory = .unknown;
                             for (c.args, 0..) |arg, i| if (!access.readsArg(i)) {
-                                _ = uses.value(arg);
+                                _ = uses.lane(arg, !access.freeArg(i));
                             };
                         },
                     }
@@ -140,10 +159,10 @@ pub fn summarise(a: A, ix: *Ix.Index, result: bool, resolver: anytype) A.Error!A
                 },
                 else => uses.unknownUse(row.op),
             }
-            if (uses.access.memory == .unknown and uses.access.reads == 0) return .unknown;
+            if (uses.access.memory == .unknown and uses.access.reads == 0 and uses.access.free == 0) return .unknown;
         }
         _ = G.mapTerm(basic.term.?, &uses, null) catch unreachable;
-        if (uses.access.memory == .unknown and uses.access.reads == 0) return .unknown;
+        if (uses.access.memory == .unknown and uses.access.reads == 0 and uses.access.free == 0) return .unknown;
     }
     return uses.access;
 }

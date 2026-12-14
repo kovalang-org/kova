@@ -1,0 +1,146 @@
+import std::ptr
+import std::testing
+
+// A whole copy out of a local shares the local's storage only while the two
+// are never live together: each test below keeps one of them live, or lets
+// the source's address out, where sharing would change the other's bytes.
+struct Slab {
+    id: u64,
+    words: [40]u64,
+}
+
+fn slab(id: u64) Slab {
+    return Slab{ id: id, words: [40]u64.filled(id + 1) }
+}
+
+// Hands back the address of what it was given.
+fn (s: mut Slab)->handle() Ptr<u64> {
+    s.words[1] += 1
+    let p: Ptr<u64> = ptr::cast(ptr::of(mut s))
+    return p
+}
+
+// Keeps the address of what it was given in a list the caller holds.
+fn (s: mut Slab)->stash(out: mut List<Ptr<u64>>) {
+    let p: Ptr<u64> = ptr::cast(ptr::of(mut s))
+    out->push(p)
+}
+
+test "a copy used after its source is written again keeps its own bytes" {
+    var a: Slab = slab(1)
+    var c: Slab = a
+    c.id = 5
+    a = slab(2)
+    testing::expect(c.id == 5 && c.words[3] == 2 && a.id == 2 && a.words[3] == 3)
+    for k in 0..<2 {
+        var b: Slab = slab(1)
+        var d: Slab = b
+        if k == 1 {
+            b = slab(3)
+        }
+        d.id += 1
+        testing::expect(d.id == 2 && d.words[0] == 2 && b.id == 1 + 2 * u64(k))
+    }
+    var e: Slab = slab(1)
+    var f: Slab = e
+    f.id = 7
+    e = f
+    f.id = 8
+    testing::expect(e.id == 7 && f.id == 8 && e.words[0] == 2)
+}
+
+test "a copy in a loop stays apart from a source the loop changes" {
+    var a: Slab = slab(1)
+    var kept = List<Slab>.new()
+    for i in 0..<3 {
+        var c: Slab = a
+        c.id += 100
+        a.words[0] = u64(i) + 50
+        kept->push(c)
+    }
+    testing::expect(kept[0].words[0] == 2 && kept[1].words[0] == 50 && kept[2].words[0] == 51)
+    var b: Slab = slab(1)
+    var last: Slab = slab(0)
+    for i in 0..<3 {
+        var d: Slab = b
+        d.id += 100
+        if i == 1 {
+            last = d
+        }
+        b = slab(u64(i) + 10)
+        testing::expect((i == 0 && d.id == 101) || (i != 0 && d.id == u64(i) + 109))
+    }
+    testing::expect(last.id == 110 && b.id == 12)
+}
+
+test "a source whose address a callee keeps or hands back keeps its bytes" {
+    var a: Slab = slab(1)
+    let p: Ptr<u64> = a->handle()
+    var c: Slab = a
+    c.id = 9
+    c.words[1] = 0
+    testing::expect(ptr::read(p) == 1 && ptr::read(ptr::add(p, 2)) == 3 && c.words[5] == 2)
+    var held = List<Ptr<u64>>.new()
+    var b: Slab = slab(1)
+    b->stash(mut held)
+    var d: Slab = b
+    d.id = 9
+    testing::expect(ptr::read(held[0]) == 1 && d.id == 9)
+}
+
+struct SlabPair {
+    left: Plain,
+    right: Plain,
+}
+
+fn poke(p: Ptr<u64>, v: u64) u64 {
+    ptr::write(p, v)
+    return v
+}
+
+test "a literal reads a copied-in local at its turn though a pointer changes it later" {
+    var src: Plain = plain(1)
+    let p: Ptr<u64> = ptr::cast(ptr::of(mut src))
+    let q = SlabPair{ left: src, right: plain(poke(p, 5)) }
+    testing::expect(q.left.id == 1 && q.right.id == 5 && src.id == 5)
+}
+
+// Over 256 bytes: the result's clearing fill gives the zero fields, the
+// literal's fields the rest.
+struct Broad {
+    a: u32,
+    flag: bool = false,
+    mid: [40]u64,
+    b: u16,
+    tail: [10]u64,
+    c: u8,
+}
+
+fn broad(a: u32, stop: bool) Broad!Stop {
+    if stop {
+        return Stop.Stopped
+    }
+    return Broad{ a: a, mid: [40]u64.filled(0), b: 7, tail: [10]u64.filled(0), c: 9, .. }
+}
+
+test "a literal over 256 bytes over a cleared result writes every byte" {
+    var bs = List<Broad>.new()
+    let ones: [40]u64 = [40]u64.filled(0xffff_ffff_ffff_ffff)
+    bs->push(
+        Broad{ a: 0xffff_ffff, flag: true, mid: ones, b: 0xffff, tail: [10]u64.filled(1), c: 0xff },
+    )
+    testing::expect(bs->pop() != null)
+    for i in 0..<3 {
+        bs->push(try broad(u32(i) + 1, false))
+        testing::expect(broad(1, true).error == Stop.Stopped)
+        var set: usize = 0
+        for k in 0..<40 {
+            if bs[i].mid[k] != 0 || (k < 10 && bs[i].tail[k] != 0) {
+                set += 1
+            }
+        }
+        testing::expect(
+            bs[i].a == u32(i) + 1 && bs[i].b == 7 && bs[i].c == 9 && !bs[i].flag && set == 0,
+        )
+    }
+}

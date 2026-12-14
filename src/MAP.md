@@ -245,6 +245,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`inline.zig`](core/opt/inline.zig) — Splice a batch selected against the frozen caller.
 - [`inline_test.zig`](core/opt/inline_test.zig) — Graph fixtures for splice policy and invariants that program output alone cannot distinguish from leaving the call in place.
 - [`leading_guard.zig`](core/opt/leading_guard.zig) — A large callee's cheap entry paths.
+- [`move_homes.zig`](core/opt/move_homes.zig) — Move a home: a whole copy out of a frame slot that nothing reaches again makes the copy's destination that slot's storage, as a value moved through a local (a `try` result bound, then passed as an owned argument) keeps the bytes its call wrote.
 - [`optional_miss.zig`](core/opt/optional_miss.zig) — Narrow a closed wide optional's absent fill to a tag store, or remove it entirely when threading has left no observer at all.
 - [`pipeline.zig`](core/opt/pipeline.zig) — The optimiser's driver: runs the passes over each body between verification and selection, alternating two arenas, and verifies the output.
 - [`place_record.zig`](core/opt/place_record.zig) — Place a private aggregate construction at its whole-value copies.

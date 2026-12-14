@@ -1,0 +1,126 @@
+import std
+import std::testing
+
+enum Halt implements std::Error, std::Equality {
+    Stopped,
+}
+
+// 320 bytes: over the size a record copies as words, and over 256.
+struct Head {
+    id: u64,
+    words: [36]u64,
+    names: List<u64>,
+}
+
+enum Decl {
+    Func {
+        value: Head,
+    },
+    Gap {
+        at: u32,
+    },
+}
+
+fn head(id: u64, stop: bool) Head!Halt {
+    if stop {
+        return Halt.Stopped
+    }
+    return Head{ id: id, words: [36]u64.filled(id + 1), names: List<u64>.from([id, id + 2]) }
+}
+
+struct Parser {
+    finished: u64,
+}
+
+// The head is moved from the call's result through `f` into the argument
+// home, and from the parameter into the returned variant.
+fn (p: mut Parser)->finish(h: own Head, tail: u64) Decl!Halt {
+    var f: Head = own h
+    f.words[35] = tail
+    p.finished += 1
+    if tail == 0 {
+        return Halt.Stopped
+    }
+    return Decl.Func{ value: own f }
+}
+
+fn (p: mut Parser)->parse(id: u64, stop: bool) Decl!Halt {
+    let f: Head = try head(id, stop)
+    let parsed: Decl!Halt = p->finish(own f, id + 9)
+    p.finished += 10
+    if parsed.error != null {
+        return parsed.error
+    }
+    return parsed
+}
+
+test "a value moved through locals and returned keeps every byte" {
+    var p = Parser{ finished: 0 }
+    for id in 1..<4 {
+        let d: Decl = try p->parse(u64(id), false)
+        match d {
+            Decl.Func => {
+                testing::expect(d.value.id == u64(id) && d.value.words[0] == u64(id) + 1)
+                testing::expect(d.value.words[35] == u64(id) + 9 && d.value.names[1] == u64(id) + 2)
+            }
+            Decl.Gap => testing::expect(false)
+        }
+        testing::expect(p->parse(u64(id), true).error == Halt.Stopped)
+    }
+    testing::expect(p.finished == 33)
+}
+
+// A literal built from another local's fields reads each field at its
+// turn, before the install writes the destination.
+struct Plain {
+    id: u64,
+    words: [36]u64,
+}
+
+struct Pair {
+    left: Plain,
+    right: Plain,
+}
+
+fn plain(id: u64) Plain {
+    return Plain{ id: id, words: [36]u64.filled(id + 1) }
+}
+
+fn (p: Pair).swap_sides() Pair {
+    return Pair{ left: p.right, right: p.left }
+}
+
+test "a literal of another local's fields reads them before its install" {
+    var p = Pair{ left: plain(1), right: plain(2) }
+    p = p.swap_sides()
+    testing::expect(p.left.id == 2 && p.right.id == 1 && p.left.words[3] == 3)
+    p = Pair{ left: p.right, right: p.left }
+    testing::expect(p.left.id == 1 && p.right.id == 2 && p.right.words[3] == 3)
+    let q = Pair{ left: p.right, right: p.left }
+    p.left.id = 7
+    testing::expect(q.left.id == 2 && q.right.id == 1 && p.left.id == 7)
+}
+
+test "a loop moves each item while a copy stays apart from its source" {
+    var heads = List<Head>.new()
+    for i in 0..<4 {
+        let h: Head = try head(u64(i), false)
+        heads->push(own h)
+    }
+    for i in 0..<4 {
+        testing::expect(
+            heads[i].id == u64(i)
+            && heads[i].words[35] == u64(i) + 1
+            && heads[i].names[1] == u64(i) + 2,
+        )
+    }
+    var a: Plain = plain(3)
+    for i in 0..<3 {
+        var c: Plain = a
+        c.id = u64(i)
+        c.words[0] = 1
+        testing::expect(a.id == 3 + u64(i) && a.words[0] == 4)
+        a.id += 1
+        testing::expect(c.id == u64(i) && c.words[0] == 1)
+    }
+}

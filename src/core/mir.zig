@@ -271,7 +271,8 @@ pub const Op = union(enum) {
     /// `bytes` from the second operand's address to the first's, all read
     /// into XMM registers before any is written, so the ranges may overlap.
     copy: u32,
-    /// `bytes`, whole words, of zeros at the operand's address (`Rules.fill_inline`).
+    /// `bytes`, at least a word, of zeros at the operand's address (`Rules.fill_inline`). A
+    /// last part shorter than the stores is written by one that ends at the last byte.
     zero: u32,
     div: struct { remainder: bool, signed: bool },
     shift: Shift,
@@ -2039,14 +2040,15 @@ fn bulk(m: *Func, g: *const G.Graph, callee: G.Runtime, dest: G.Value, src_or_by
     try m.add(.{ .runtime_call = callee }, &.{ m.cArg(0, dest), m.cArg(1, src_or_byte), m.cArg(2, count.?) }, null, m.env.call_clobbers);
 }
 
-/// A fill of whole words of zeros no longer than the target's `fill_inline`, as one `zero`:
-/// a fresh record's fields, which `memset` would spend a call on, and the call's clobbers.
+/// A fill of zeros, at least a word and no longer than the target's `fill_inline`, as one
+/// `zero`: a fresh record's fields, which `memset` would spend a call on, and the call's
+/// clobbers.
 fn fillInline(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, f: @FieldType(G.Op, "mem_fill"), frame: *FrameValues) !bool {
-    const width = G.word.bytes();
-    if (f.bytes == 0 or f.bytes > m.rules.fill_inline or f.bytes % width != 0 or g.sanitize != .none) return false;
+    if (f.bytes < G.word.bytes() or f.bytes > m.rules.fill_inline or g.sanitize != .none) return false;
     if ((integerLiteral(g, defs, f.byte) orelse return false) != 0) return false;
     frame.clear();
-    try m.add(.{ .zero = f.bytes }, &.{inReg(f.dest)}, null, 0);
+    // Without a zero register (x86-64) the zeros come from the lowest vector register.
+    try m.add(.{ .zero = f.bytes }, &.{inReg(f.dest)}, null, if (m.rules.zero_register) 0 else m.env.lowest(.vec, 1));
     return true;
 }
 

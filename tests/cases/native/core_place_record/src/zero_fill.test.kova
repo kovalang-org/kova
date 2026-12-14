@@ -1,0 +1,95 @@
+import std
+import std::ptr
+import std::testing
+
+enum Stop implements std::Error, std::Equality {
+    Stopped,
+}
+
+struct Frame {
+    id: u32,
+    at: usize = 0,
+    count: usize,
+    flag: bool = false,
+    items: List<u64>,
+    extra: List<u64> = List<u64>.new(),
+    tail: u64 = 0,
+}
+
+// The success arm's tag and the defaults are zeros the result's clearing
+// fill writes; the fields overwrite the rest of it.
+fn open(id: u32, stop: bool, items: own List<u64>) Frame!Stop {
+    if stop {
+        return Stop.Stopped
+    }
+    let count: usize = items.len()
+    return Frame{ id: id, count: count, items: own items, .. }
+}
+
+fn opened(id: u32, stop: bool) usize!Stop {
+    let f: Frame = try open(id, stop, List<u64>.from([u64(id), 5]))
+    testing::expect(f.id == id && f.at == 0 && f.flag == false && f.tail == 0)
+    testing::expect(f.extra.len() == 0 && f.items[0] == u64(id) && f.items[1] == 5)
+    return f.count
+}
+
+test "a literal returned as a result keeps its fields over the cleared home" {
+    for id in 1..<4 {
+        testing::expect(try opened(u32(id), false) == 2)
+        testing::expect(opened(u32(id), true).error == Stop.Stopped)
+    }
+}
+
+fn nested(id: u32, kind: u32) ?Frame!Stop {
+    if kind == 0 {
+        return null
+    }
+    if kind == 1 {
+        return Stop.Stopped
+    }
+    return Frame{ id: id, count: 1, items: List<u64>.from([u64(id)]), tail: 9, .. }
+}
+
+fn nested_tail(kind: u32) ?u64!Stop {
+    let f: ?Frame = try nested(7, kind)
+    if f == null {
+        return null
+    }
+    testing::expect(f.id == 7 && f.items[0] == 7 && f.flag == false && f.at == 0)
+    return f.tail
+}
+
+test "an absent or present optional result is written whole" {
+    for _ in 0..<2 {
+        testing::expect(try nested_tail(0) == null)
+        testing::expect(nested_tail(1).error == Stop.Stopped)
+        testing::expect(try nested_tail(2) == 9)
+    }
+}
+
+// A run of zeros that ends off a word boundary (bytes 4 to 136), between
+// two written fields.
+struct Gap {
+    a: u32,
+    b: u32 = 0,
+    low: [8]u64 = [0, 0, 0, 0, 0, 0, 0, 0],
+    high: [8]u64 = [0, 0, 0, 0, 0, 0, 0, 0],
+    z: u32,
+}
+
+test "a zero run that ends off a word clears its bytes and no others" {
+    var gaps = List<Gap>.new()
+    let ones: [8]u64 = [8]u64.filled(0xffff_ffff_ffff_ffff)
+    gaps->push(Gap{ a: 1, b: 2, low: ones, high: ones, z: 3 })
+    testing::expect(gaps->pop() != null)
+    for n in 0..<3 {
+        gaps->push(Gap{ a: u32(n) + 7, z: u32(n) + 9, .. })
+        let g: Gap = gaps[n]
+        testing::expect(g.a == u32(n) + 7 && g.b == 0 && g.z == u32(n) + 9)
+        for i in 0..<8 {
+            testing::expect(g.low[i] == 0 && g.high[i] == 0)
+        }
+        let p: Ptr<u8> = ptr::cast(ptr::of(mut gaps[n]))
+        testing::expect(ptr::read(ptr::add(p, 140)) == 0 && ptr::read(ptr::add(p, 143)) == 0)
+    }
+}

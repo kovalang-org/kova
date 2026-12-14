@@ -155,7 +155,18 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                     try e.e.vectorMem(pass == 0, x, if (pass == 0) X.gpr(src[1]) else X.gpr(src[0]), off);
                 };
             },
-            .zero => unreachable, // x86-64's `fill_inline` is 0: a fill calls `memset`
+            // One zeroed XMM register, stored 16 bytes at a time or, under 16, a word at a
+            // time; a shorter last part by a store that ends at the last byte.
+            .zero => |bytes| {
+                const x0: enc.Xmm = @fromBackingInt(0);
+                try e.e.floatXor(x0, x0);
+                const width: u32 = if (bytes >= 16) 16 else 8;
+                var off: u32 = 0;
+                while (off < bytes) : (off += width) {
+                    const at: i32 = @intCast(@min(off, bytes - width));
+                    if (width == 16) try e.e.vectorMem(false, x0, X.gpr(src[0]), at) else try e.e.floatMem(false, .double, x0, X.gpr(src[0]), at);
+                }
+            },
             .div => |d| try e.divide(d),
             // A rotate is of its type's width: the bits above it would rotate in.
             .shift => |shift| if (shift.rotates())

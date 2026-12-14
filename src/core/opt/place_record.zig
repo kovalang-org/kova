@@ -9,7 +9,8 @@ const Ix = @import("../index.zig");
 const V = @import("../values.zig");
 const A = std.mem.Allocator;
 const none = Ix.unset;
-const Bits = u256;
+const Bits = u512;
+const Shift = std.math.Log2Int(Bits);
 pub const max_bytes = @bitSizeOf(Bits);
 const max_writes = 64;
 const max_depth = 8;
@@ -29,10 +30,16 @@ const Slot = struct {
     head: u32 = none,
     tail: u32 = none,
     covered: Bits = 0,
+    /// Bytes whose last write stores zero: a later write may replace them,
+    /// as a literal's fields overwrite its home's clearing fill.
+    zeros: Bits = 0,
     writes: u8 = 0,
     depth: u8 = 1,
     blocked: bool = false,
     placed: bool = false,
+    /// The recipe, or a nested one, copies from another frame slot, which
+    /// it reads at the install: that slot must keep its bytes until then.
+    deferred: bool = false,
 
     fn sameBlock(s: *Slot, b: G.Block) bool {
         if (s.block == null) s.block = b;
@@ -57,7 +64,7 @@ const Plan = struct {
         return id;
     }
 
-    fn add(p: *Plan, b: G.Block, at: u32, dest: G.Value, bytes: u32) A.Error!void {
+    fn add(p: *Plan, b: G.Block, at: u32, dest: G.Value, bytes: u32, zero: bool) A.Error!void {
         const id = p.root(dest) orelse return;
         const s = &p.slots[id];
         if (s.blocked) return;
@@ -67,13 +74,20 @@ const Plan = struct {
             return;
         }
         const mask = bits(bytes) << @intCast(off);
-        // All bytes written exactly once: a hole would lose data and an
-        // overlapping store would need a different (last-writer) recipe.
+        // Every byte is written, and a byte with a value is written once: a
+        // hole would lose data and a store over a value would need a
+        // last-writer recipe. Only zeros give way to a later write, so the
+        // recipe writes each byte once, the zeros together.
         if (s.covered & mask != 0) {
             s.blocked = true;
             return;
         }
-        s.covered |= mask;
+        if (zero) {
+            s.zeros |= mask;
+        } else {
+            s.zeros &= ~mask;
+            s.covered |= mask;
+        }
         s.writes += 1;
         const next: u32 = @intCast(p.writes.items.len);
         try p.writes.append(p.a, .{ .inst = at, .offset = @intCast(off) });
@@ -90,8 +104,8 @@ const Plan = struct {
                     .load => |l| if (p.root(l.pointer)) |id| {
                         p.slots[id].blocked = true;
                     },
-                    .store => |s| try p.add(b, at, s.pointer, p.g.ty(s.value).bytes()),
-                    .mem_fill => |f| try p.add(b, at, f.dest, f.bytes),
+                    .store => |s| try p.add(b, at, s.pointer, p.g.ty(s.value).bytes(), p.isZero(s.value)),
+                    .mem_fill => |f| try p.add(b, at, f.dest, f.bytes, p.isZero(f.byte)),
                     .mem_copy => |c| {
                         if (p.root(c.src)) |id| {
                             const s = &p.slots[id];
@@ -104,7 +118,7 @@ const Plan = struct {
                                 s.other_copy = b;
                             } else s.blocked = true;
                         }
-                        try p.add(b, at, c.dest, c.bytes);
+                        try p.add(b, at, c.dest, c.bytes, false);
                     },
                     else => {},
                 }
@@ -112,24 +126,27 @@ const Plan = struct {
         }
     }
 
-    /// A copy can read its closed source at the final install when only a
-    /// chain of single-predecessor blocks intervenes and none writes the
-    /// source. This admits a destination check and cleanup of the old value
-    /// without moving them or deferring a read of potentially freed backing.
-    fn unchanged(p: *Plan, s: *const Slot, use_block: G.Block, use: usize) bool {
-        const at = p.writes.items[s.head].inst;
-        const from = s.snapshot.?;
+    /// A copy can read its source slot at the final install when only a
+    /// chain of single-predecessor blocks intervenes and none can write the
+    /// source: no write rooted in it, and, unless it is closed, no call, no
+    /// marker of it and no write through an address of unknown root. A frame
+    /// slot is never freed, so this admits a destination check and cleanup
+    /// of the old value without moving them or deferring a read of
+    /// potentially freed backing.
+    fn unchanged(p: *Plan, s: *const Slot, row: u32, from: G.Value, closed_only: bool, use_block: G.Block, use: usize) bool {
         const source = p.ix.slot_root[n(from)];
-        if (source == none or p.ix.slot_use[source] != .closed) return false;
+        if (source == none) return false;
+        const closed = p.ix.slot_use[source] == .closed;
+        if (closed_only and !closed) return false;
         const extent = p.g.slots.items[source].size;
         const offset = p.ix.slotOffset(from) orelse return false;
-        const bytes = p.g.insts.items[at].op.mem_copy.bytes;
+        const bytes = p.g.insts.items[row].op.mem_copy.bytes;
         if (offset > extent or bytes > extent - offset) return false;
         var b = use_block;
         var end = use;
         while (true) {
             const same = b == s.block.?;
-            const start = if (same) at + 1 else p.g.basic(b).start;
+            const start = if (same) row + 1 else p.g.basic(b).start;
             if (start > end or end - start >= p.fuel) return false;
             p.fuel -= end - start + 1;
             for (p.g.insts.items[start..end]) |inst| {
@@ -137,9 +154,11 @@ const Plan = struct {
                     .store => |x| x.pointer,
                     .mem_copy => |x| x.dest,
                     .mem_fill => |x| x.dest,
-                    else => continue,
+                    .lifetime => |l| if (n(l.slot) == source) return false else continue,
+                    else => if (!closed and G.effects(inst.op) == .call) return false else continue,
                 };
-                if (p.ix.slot_root[n(dest)] == source) return false;
+                const root_ = p.ix.slot_root[n(dest)];
+                if (root_ == source or !closed and root_ == none) return false;
             }
             if (same) return true;
             const preds = p.ix.preds(b);
@@ -152,15 +171,52 @@ const Plan = struct {
 
     fn canPlace(p: *Plan, id: u32, b: G.Block, at: usize) bool {
         const s = &p.slots[id];
-        if (s.blocked or s.copy != at or s.covered != bits(p.g.slots.items[id].size) or s.writes > max_writes or s.depth > max_depth) return false;
-        if (s.snapshot != null) {
-            return s.other_copy == null and p.ix.slot_use[id] == .closed and p.unchanged(s, b, at);
+        if (s.blocked or s.copy != at or s.covered | s.zeros != bits(p.g.slots.items[id].size) or s.writes > max_writes or s.depth > max_depth) return false;
+        if (s.snapshot) |from| {
+            return s.other_copy == null and p.ix.slot_use[id] == .closed and p.unchanged(s, p.writes.items[s.head].inst, from, true, b, at);
         }
         // All writes are in one dominating block; only those writes move.
         // A check or cleanup between construction and copy sees the old
         // destination, and cannot read this constructor's private slot.
-        return p.ix.dominates(s.block.?, b) and
-            (if (s.other_copy) |other| p.ix.dominates(s.block.?, other) else true);
+        if (!p.ix.dominates(s.block.?, b)) return false;
+        if (s.other_copy) |other| return !s.deferred and p.ix.dominates(s.block.?, other);
+        return !s.deferred or p.sourcesKept(id, b, at, p.g.insts.items[at].op.mem_copy.dest);
+    }
+
+    /// Whether each slot the recipe copies from keeps its bytes from that
+    /// copy to the install at `b`/`at`, nested recipes included, and lies
+    /// apart from the install's destination `dest`, which the recipe's other
+    /// writes change before or after the copy reads it.
+    fn sourcesKept(p: *Plan, id: u32, b: G.Block, at: usize, dest: G.Value) bool {
+        const s = &p.slots[id];
+        var next = s.head;
+        while (next != none) : (next = p.writes.items[next].next) {
+            const write = p.writes.items[next];
+            const op = p.g.insts.items[write.inst].op;
+            if (op != .mem_copy) continue;
+            if (p.placed(op.mem_copy.src)) |child| {
+                if (p.slots[child].deferred and !p.sourcesKept(child, b, at, dest)) return false;
+            } else if (!p.apart(op.mem_copy.src, dest) or !p.unchanged(s, write.inst, op.mem_copy.src, false, b, at)) return false;
+        }
+        return true;
+    }
+
+    /// Whether the frame slot `source` is in can't overlap `dest`: another
+    /// slot, or, for a slot whose address stays private, an incoming
+    /// address (an input, or a constant projection of one).
+    fn apart(p: *const Plan, source: G.Value, dest: G.Value) bool {
+        const from = p.ix.slot_root[n(source)];
+        const to = p.ix.slot_root[n(dest)];
+        if (to != none) return to != from;
+        if (p.ix.slot_use[from] != .closed) return false;
+        var v = dest;
+        for (0..16) |_| {
+            if (n(v) < p.g.shape.inputs()) return true;
+            const op = p.ix.op(v) orelse return false;
+            if (op.* != .ptr_add or p.ix.constant(op.ptr_add[1]) == null) return false;
+            v = op.ptr_add[0];
+        }
+        return false;
     }
 
     /// Resolve in program order: a child's copy precedes any read of the
@@ -187,8 +243,12 @@ const Plan = struct {
                     if (child != null and child.?.snapshot == null) {
                         s.writes +|= child.?.writes;
                         s.depth = @max(s.depth, child.?.depth + 1);
+                        s.deferred = s.deferred or child.?.deferred;
                     } else if (s.writes == 1 and p.fuel != 0) {
                         s.snapshot = if (child) |r| r.snapshot.? else c.src;
+                    } else if (child == null and p.fuel != 0 and p.ix.slot_root[n(c.src)] != none and p.ix.slot_root[n(c.src)] != id) {
+                        // Another frame slot's bytes, read again at the install.
+                        s.deferred = true;
                     } else s.blocked = true;
                 }
             }
@@ -196,7 +256,7 @@ const Plan = struct {
         // Lane forwarding can leave the old stores of an inner constructor
         // with no reader at all. Remove that home too. An unresolved copy
         // from memory is still a read, not a disposable store recipe.
-        for (p.slots) |*s| if (!s.blocked and s.writes != 0 and s.copy == none and s.snapshot == null) {
+        for (p.slots) |*s| if (!s.blocked and s.writes != 0 and s.copy == none and s.snapshot == null and !s.deferred) {
             s.placed = true;
             count += 1;
         };
@@ -277,9 +337,9 @@ const Plan = struct {
                         // may combine leaves across member bounds.
                         while (zero != 0) {
                             const first: u32 = @ctz(zero);
-                            const len: u32 = @ctz(~(zero >> @as(u8, @intCast(first))));
+                            const len: u32 = @ctz(~(zero >> @as(Shift, @intCast(first))));
                             try V.zeroPadding(&out, c.dest, first, first + len, G.word.bytes());
-                            zero &= ~(bits(len) << @as(u8, @intCast(first)));
+                            zero &= ~(bits(len) << @as(Shift, @intCast(first)));
                         }
                     },
                     else => {},
@@ -312,18 +372,21 @@ const Plan = struct {
             const off = base + write.offset;
             const op = p.g.insts.items[write.inst].op;
             if (op == .mem_copy) {
-                try p.place(out, p.placed(op.mem_copy.src).?, dest, off, zero);
+                if (p.placed(op.mem_copy.src)) |child| {
+                    try p.place(out, child, dest, off, zero);
+                } else {
+                    // A deferred read of another frame slot: `sourcesKept`.
+                    const ptr = if (off == 0) dest else try V.itemAddress(out, dest, off);
+                    try out.effect(.{ .mem_copy = .{ .dest = ptr, .src = op.mem_copy.src, .bytes = op.mem_copy.bytes } });
+                }
                 continue;
             }
-            const zero_bytes: u32 = switch (op) {
-                .store => |s| if (p.isZero(s.value)) p.g.ty(s.value).bytes() else 0,
-                .mem_fill => |f| if (p.isZero(f.byte)) f.bytes else 0,
+            // Zeros join the slot's surviving zero bytes, below.
+            if (switch (op) {
+                .store => |s| p.isZero(s.value),
+                .mem_fill => |f| p.isZero(f.byte),
                 else => unreachable,
-            };
-            if (zero_bytes != 0) {
-                zero.* |= bits(zero_bytes) << @as(u8, @intCast(off));
-                continue;
-            }
+            }) continue;
             const ptr = if (off == 0) dest else try V.itemAddress(out, dest, off);
             try out.effect(switch (op) {
                 .store => |s| .{ .store = .{ .pointer = ptr, .value = s.value } },
@@ -331,6 +394,7 @@ const Plan = struct {
                 else => unreachable,
             });
         }
+        zero.* |= recipe.zeros << @as(Shift, @intCast(base));
     }
 };
 
@@ -353,7 +417,7 @@ pub fn run(a: A, ix: *Ix.Index, defer_copy: bool, count: *u32) A.Error!?G.Graph 
 }
 
 fn bits(len: u32) Bits {
-    return @as(Bits, std.math.maxInt(Bits)) >> @as(u8, @intCast(max_bytes - len));
+    return @as(Bits, std.math.maxInt(Bits)) >> @as(Shift, @intCast(max_bytes - len));
 }
 
 fn n(id: anytype) u32 {
@@ -425,6 +489,55 @@ test "closed construction follows both installs but not an uninitialised path or
             try std.testing.expectEqual(before, ops[2].op.store.value);
             try std.testing.expectEqual(bytes - 8, ops[ops.len - 1].op.mem_fill.bytes);
         }
+    }
+}
+
+test "fields written over a clearing fill place it as zeros only around them" {
+    for ([_]bool{ false, true }) |zero_after_value| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var g = try G.Graph.init(a, .{ .params = &.{ .ptr, G.word }, .result = null });
+        const dest: G.Value = @fromBackingInt(0);
+        const word: G.Value = @fromBackingInt(1);
+        const home = try V.slot(&g, .{ .size = 32, .alignment = 8 });
+        try g.effect(.{ .mem_fill = .{ .dest = home, .bytes = 32, .byte = try g.emit(G.status, .{ .iconst = 0 }) } });
+        try V.write(&g, try V.itemAddress(&g, home, 8), word);
+        const narrow: G.Ty = .{ .int = .{ .bits = 32, .signed = false } };
+        try V.write(&g, try V.itemAddress(&g, home, 16), try g.emit(narrow, .{ .iconst = 5 }));
+        // A zero over a written value would need the last writer's recipe.
+        if (zero_after_value) try V.write(&g, try V.itemAddress(&g, home, 8), try g.emit(G.word, .{ .iconst = 0 }));
+        try g.effect(.{ .mem_copy = .{ .dest = dest, .src = home, .bytes = 32 } });
+        g.end(.{ .ret = null });
+
+        var fault: Ix.Fault = .{};
+        var ix = try Ix.build(a, &g, &fault);
+        var placed: u32 = 0;
+        const out = try run(a, &ix, true, &placed);
+        if (zero_after_value) {
+            try std.testing.expect(out == null);
+            continue;
+        }
+        const output = out.?;
+        try std.testing.expectEqual(1, placed);
+        try std.testing.expectEqual(0, output.slots.items.len);
+        try @import("../verify.zig").body(&output, &.{}, &.{}, 0, 0, 0);
+        // The two values, then zeros for bytes 0..8 and 20..32 only.
+        var out_ix = try Ix.build(a, &output, &fault);
+        try out_ix.analyse(a);
+        var stored: u32 = 0;
+        var zeros: u32 = 0;
+        for (output.insts.items) |inst| switch (inst.op) {
+            .mem_fill => return error.TestUnexpectedResult,
+            .store => |s| {
+                const bytes = output.ty(s.value).bytes();
+                const op = out_ix.op(s.value);
+                if (op != null and op.?.* == .iconst and op.?.iconst == 0) zeros += bytes else stored += bytes;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(12, stored);
+        try std.testing.expectEqual(20, zeros);
     }
 }
 
