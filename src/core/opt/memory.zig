@@ -466,10 +466,11 @@ const Memory = struct {
                     .mem_copy => |c| c.dest,
                     .mem_fill => |f| f.dest,
                     .lifetime => null,
-                    // A read can't fault in a slot, a checked item or an
-                    // input home; elsewhere it stays.
+                    // A read can't fault in a slot, a checked item, an
+                    // input home or a static object; elsewhere it stays.
                     .load => |x| {
-                        if (ix.slot_root[n(x.pointer)] == none and !m.within(m.root(x.pointer), g.ty(inst.result.?).bytes()))
+                        const bytes = g.ty(inst.result.?).bytes();
+                        if (ix.slot_root[n(x.pointer)] == none and !m.within(m.root(x.pointer), bytes) and !ix.inStatic(x.pointer, bytes))
                             l.work.appendAssumeCapacity(@intCast(i));
                         continue;
                     },

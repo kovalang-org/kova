@@ -1,0 +1,182 @@
+import std
+import std::testing
+
+// Each arm returns a literal record, so a release build reads the result from a
+// table indexed by the operator; a caller that reads one field reads one entry.
+enum Op {
+    Mul,
+    Div,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Land,
+    Lor,
+    Other,
+}
+
+enum Group implements std::Equality {
+    Default,
+    Logic,
+    Comparison,
+    Bitwise,
+    Additive,
+    Multiplicative,
+}
+
+struct Syntax {
+    text: String,
+    second: ?u8 = null,
+    group: Group,
+    assignment: ?u8 = null,
+}
+
+fn (op: Op).syntax() Syntax {
+    match op {
+        Op.Mul => return Syntax{ text: "*", group: Group.Multiplicative, assignment: 1, .. }
+        Op.Div => return Syntax{ text: "/", group: Group.Multiplicative, assignment: 2, .. }
+        Op.Add => return Syntax{ text: "+", group: Group.Additive, assignment: 3, .. }
+        Op.Sub => return Syntax{ text: "-", group: Group.Additive, assignment: 4, .. }
+        Op.And => return Syntax{ text: "&", group: Group.Bitwise, assignment: 5, .. }
+        Op.Or => return Syntax{ text: "|", group: Group.Bitwise, assignment: 6, .. }
+        Op.Xor => return Syntax{ text: "^", group: Group.Bitwise, assignment: 7, .. }
+        Op.Shl => return Syntax{ text: "<<", group: Group.Bitwise, assignment: 8, .. }
+        Op.Eq => return Syntax{ text: "==", group: Group.Comparison, .. }
+        Op.Ne => return Syntax{ text: "!=", group: Group.Comparison, .. }
+        Op.Lt => return Syntax{ text: "<", group: Group.Comparison, .. }
+        Op.Gt => return Syntax{ text: ">", second: 9, group: Group.Comparison, .. }
+        Op.Land => return Syntax{ text: "&&", group: Group.Logic, .. }
+        Op.Lor => return Syntax{ text: "||", group: Group.Logic, .. }
+        Op.Other => return Syntax{ text: "?", group: Group.Default, .. }
+    }
+}
+
+fn (op: Op).is_bitwise() bool {
+    return op.syntax().group == Group.Bitwise
+}
+
+const OPS: [15]Op = [
+    Op.Mul,
+    Op.Div,
+    Op.Add,
+    Op.Sub,
+    Op.And,
+    Op.Or,
+    Op.Xor,
+    Op.Shl,
+    Op.Eq,
+    Op.Ne,
+    Op.Lt,
+    Op.Gt,
+    Op.Land,
+    Op.Lor,
+    Op.Other,
+]
+
+test "one field of a literal record chosen by an operator" {
+    var bitwise = ""
+    var texts = ""
+    for op in OPS {
+        if op.is_bitwise() {
+            bitwise->append("b")
+        } else {
+            bitwise->append(".")
+        }
+        texts->append(op.syntax().text)
+    }
+    testing::expect(bitwise == "....bbbb.......")
+    testing::expect(texts == "*/+-&|^<<==!=<>&&||?")
+}
+
+test "optional fields and the whole record" {
+    var sum: u32 = 0
+    for op in OPS {
+        let s: Syntax = op.syntax()
+        if s.assignment != null {
+            sum += u32(s.assignment)
+        }
+        if s.second != null {
+            sum += 100 * u32(s.second)
+        }
+    }
+    testing::expect(sum == 936)
+    let gt: Syntax = Op.Gt.syntax()
+    testing::expect(
+        gt.text == ">" && gt.second == 9 && gt.group == Group.Comparison && gt.assignment == null,
+    )
+}
+
+// Tested keys with gaps and a default arm: an untested key reads the last row.
+fn precedence(c: u8) u32 {
+    match c {
+        '*' => return 7
+        '/' => return 7
+        '+' => return 6
+        '-' => return 6
+        '<' => return 4
+        '=' => return 3
+        _ => return 0
+    }
+}
+
+test "a scalar chosen by a byte, with gaps and a default" {
+    var sum: u32 = 0
+    for b in "*/+-<=x!~ \xff".bytes() {
+        sum = sum * 3 + precedence(b)
+    }
+    testing::expect(sum == 607257)
+}
+
+struct Token {
+    line: u32,
+    op: Op,
+}
+
+// The key is a field of a record argument.
+fn (t: Token).group() Group {
+    return t.op.syntax().group
+}
+
+test "the key read from a field of the argument" {
+    var groups = ""
+    for op in OPS {
+        let t = Token{ line: 3, op: op }
+        match t.group() {
+            Group.Default => groups->append("d")
+            Group.Logic => groups->append("l")
+            Group.Comparison => groups->append("c")
+            Group.Bitwise => groups->append("b")
+            Group.Additive => groups->append("a")
+            Group.Multiplicative => groups->append("m")
+        }
+    }
+    testing::expect(groups == "mmaabbbbcccclld")
+}
+
+// An arm with a call is not a table.
+fn (op: Op).counted(log: mut List<u32>) u32 {
+    match op {
+        Op.Mul => return 1
+        Op.Div => return 2
+        Op.Add => {
+            log->push(3)
+            return 3
+        }
+        _ => return 0
+    }
+}
+
+test "an arm that pushes is still a call" {
+    var log = List<u32>.new()
+    var sum: u32 = 0
+    for op in OPS {
+        sum += op.counted(mut log)
+    }
+    testing::expect(sum == 6 && log.len() == 1)
+}

@@ -933,6 +933,12 @@ const Simplify = struct {
                     .ne, .lt, .gt => false,
                 });
                 if (t == .ptr) {
+                    // A frame slot's address, or one inside it, is never
+                    // null: a cleanup's test of a result home it passed
+                    // folds, and the home is left to loads and stores.
+                    if ((c.op == .eq or c.op == .ne) and (s.isNull(c.operands[0]) and s.root(c.operands[1]).inSlot(s.g, 0) or
+                        s.isNull(c.operands[1]) and s.root(c.operands[0]).inSlot(s.g, 0)))
+                        return boolean(c.op == .ne);
                     if (!s.isNull(c.operands[0]) or !s.isNull(c.operands[1])) return null;
                     return boolean(c.op == .eq or c.op == .le or c.op == .ge);
                 }
@@ -1916,7 +1922,7 @@ const Simplify = struct {
                 const inst = &s.g.insts.items[i];
                 const op = if (act.* == .op) &s.ops.items[act.op] else &inst.op;
                 const dead = if (inst.result) |r|
-                    !live[n(r)] and s.deletable(op)
+                    !live[n(r)] and s.deletable(op, r)
                 else
                     needed.len != 0 and private_write[i] and !needed[i];
                 if (dead) {
@@ -1934,11 +1940,12 @@ const Simplify = struct {
         }
     }
 
-    /// Pure operations and reads of a slot go when unused.
-    fn deletable(s: *const Simplify, op: *const G.Op) bool {
+    /// Pure operations, reads of a slot and reads inside a static object
+    /// go when unused.
+    fn deletable(s: *const Simplify, op: *const G.Op, result: G.Value) bool {
         return switch (G.effects(op.*)) {
             .pure => true,
-            .read => s.root(op.load.pointer).slot,
+            .read => s.root(op.load.pointer).slot or s.ix.inStatic(op.load.pointer, s.g.ty(result).bytes()),
             else => false,
         };
     }

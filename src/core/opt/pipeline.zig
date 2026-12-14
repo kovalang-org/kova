@@ -17,11 +17,12 @@ const SnapshotPaths = @import("snapshot_paths.zig");
 const OptionalMiss = @import("optional_miss.zig");
 const CombineLoads = @import("combine_loads.zig");
 const Memory = @import("memory.zig");
+const LookupTable = @import("lookup_table.zig");
 
 const Hoist = @import("hoist_invariants.zig");
 
 // Optional-miss checks for payload reads after hoist-invariants has moved them.
-pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", memory, @"promote-after-inline", @"simplify-after-promote", select, @"combine-loads", @"move-homes", @"place-record", @"hoist-invariants", @"optional-miss" };
+pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", memory, @"promote-after-inline", @"simplify-after-promote", select, @"combine-loads", @"move-homes", @"place-record", @"hoist-invariants", @"optional-miss", @"lookup-table" };
 /// Debug and `-Dverify-lowered` builds verify after every pass that edited.
 const verify_each = @import("builtin").mode == .debug or @import("build_options").verify_lowered;
 
@@ -154,7 +155,7 @@ pub const Driver = struct {
     config: Config,
     totals: std.EnumArray(Pass, Total) = .initFill(.{}),
 
-    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: u32 = 0, memory: Memory.Counts = .{} };
+    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, placed: u32 = 0, hoisted: Hoist.Counts = .{}, narrowed: u32 = 0, combined: u32 = 0, memory: Memory.Counts = .{}, tables: u32 = 0 };
 
     /// The index of the optimised body, including its graph, valid until
     /// `work` is reused. Suspended callers and their callees use separate work.
@@ -203,6 +204,8 @@ pub const Driver = struct {
                 .@"place-record" => if (!PlaceRecord.hasCandidate(current)) continue,
                 .@"combine-loads" => if (!CombineLoads.hasCandidate(current)) continue,
                 .@"hoist-invariants" => if (!Hoist.hasCandidate(current)) continue,
+                // Whether the body returns through a hidden home comes from the image.
+                .@"lookup-table" => if (!interprocedural or !LookupTable.hasCandidate(current)) continue,
                 else => {},
             }
             const total = d.totals.getPtr(pass);
@@ -227,6 +230,7 @@ pub const Driver = struct {
                 .@"optional-miss" => try OptionalMiss.run(a, &index.?, &total.narrowed),
                 .@"combine-loads" => try CombineLoads.run(a, &index.?, &total.combined),
                 .memory => if (interprocedural) try Memory.run(a, &index.?, resolver, &total.memory) else try Memory.run(a, &index.?, {}, &total.memory),
+                .@"lookup-table" => if (interprocedural) try LookupTable.run(a, &index.?, resolver.ownResultHome(), &total.tables) else unreachable,
             };
             if (pass == .promote) promoted = out != null;
             if (pass == .@"inline") spliced = out != null;
@@ -283,6 +287,7 @@ pub const Driver = struct {
                 },
                 .@"optional-miss" => try w.print(", narrowed {d}", .{t.narrowed}),
                 .@"combine-loads" => try w.print(", words {d}", .{t.combined}),
+                .@"lookup-table" => try w.print(", tables {d}", .{t.tables}),
                 .memory => inline for (@typeInfo(Memory.Counts).@"struct".field_names) |f| {
                     try w.print(", {s} {d}", .{ f, @field(t.memory, f) });
                 },
@@ -314,7 +319,7 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try c.parse("simplify.fold,simplify.dead");
     try std.testing.expect(c.simplify.fold and c.simplify.dead and !c.simplify.thread);
     try std.testing.expectError(error.UnknownPass, c.parse("simplify.nothing"));
-    try c.parse("simplify,promote,specialise,inline,select,combine-loads,forward-snapshots,path-leaves,move-homes,place-record,hoist-invariants,optional-miss,memory");
+    try c.parse("simplify,promote,specialise,inline,select,combine-loads,forward-snapshots,path-leaves,move-homes,place-record,hoist-invariants,optional-miss,memory,lookup-table");
     try std.testing.expectEqual(std.EnumSet(Pass).full, c.passes);
     try std.testing.expect(!c.defer_copy and !c.argument_leaves and !c.owner_result_home);
     try c.parse("select.reductions");

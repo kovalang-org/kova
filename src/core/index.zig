@@ -155,6 +155,60 @@ pub const Index = struct {
         return null;
     }
 
+    /// Whether `bytes` read at `pointer` lie inside one read-only static
+    /// object: its address plus offsets whose largest value is known, so the
+    /// read can't fault and, unused, may go.
+    pub fn inStatic(ix: *const Index, pointer: G.Value, bytes: u32) bool {
+        var v = pointer;
+        var reach: u64 = bytes;
+        for (0..4) |_| switch ((ix.op(v) orelse return false).*) {
+            .static_addr => |s| return reach <= s.bytes.len,
+            .ptr_add => |p| {
+                reach = std.math.add(u64, reach, ix.largest(p[1], 4) orelse return false) catch return false;
+                v = p[0];
+            },
+            else => return false,
+        };
+        return false;
+    }
+
+    /// The largest value unsigned `v` can have, if a constant, a clamp
+    /// `select(x < y, x, y)`, a narrower unsigned value widened, or sums,
+    /// products and masks of them bound it. A signed value is held
+    /// sign-extended, so a wrap makes it huge: none is bounded.
+    fn largest(ix: *const Index, v: G.Value, depth: u8) ?u64 {
+        if (depth == 0) return null;
+        const ty = ix.g.ty(v);
+        if (ty != .int or ty.int.signed) return null;
+        const o = ix.op(v) orelse return null;
+        return switch (o.*) {
+            .iconst => |bits| bits,
+            .convert => |x| switch (ix.g.ty(x)) {
+                .bool_ => 1,
+                .int => |i| if (i.signed) null else @min(i.mask(), ix.largest(x, depth - 1) orelse i.mask()),
+                else => null,
+            },
+            .select => |s| {
+                const no = ix.largest(s.no, depth - 1) orelse return null;
+                // A clamp: the smaller of the two.
+                if (ix.op(s.cond)) |c| if (c.* == .compare and c.compare.op == .lt and c.compare.operands[0] == s.yes and
+                    c.compare.operands[1] == s.no and ix.g.ty(s.yes) == .int and !ix.g.ty(s.yes).int.signed) return no;
+                return @max(no, ix.largest(s.yes, depth - 1) orelse return null);
+            },
+            .arithmetic => |x| {
+                const l = ix.largest(x.operands[0], depth - 1);
+                const r = ix.largest(x.operands[1], depth - 1);
+                return switch (x.op) {
+                    .add => std.math.add(u64, l orelse return null, r orelse return null) catch null,
+                    .mul => std.math.mul(u64, l orelse return null, r orelse return null) catch null,
+                    .bit_and => if (l == null) r else if (r == null) l else @min(l.?, r.?),
+                    else => null,
+                };
+            },
+            else => null,
+        };
+    }
+
     /// The literal bits of an `iconst` value.
     pub fn constant(ix: *const Index, v: G.Value) ?u64 {
         const o = ix.op(v) orelse return null;
