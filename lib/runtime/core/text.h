@@ -4,11 +4,16 @@ KOVA_FN bool kova_eq_string(kova_string a, kova_string b) {
 }
 
 // Bytes in order: the first byte that differs decides, and a prefix comes first.
+KOVA_FN int kova_cmp_bytes(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
+    size_t n = a_len < b_len ? a_len : b_len;
+    int d = n == 0 ? 0 : memcmp(a, b, n);
+    // Keep the length tie-break off the path where the bytes decide.
+    if (__builtin_expect(d != 0, 1)) return d;
+    return a_len < b_len ? -1 : a_len > b_len;
+}
+
 KOVA_FN int kova_cmp_string(kova_string a, kova_string b) {
-    size_t n = a.len < b.len ? a.len : b.len;
-    int d = n == 0 ? 0 : memcmp(a.ptr, b.ptr, n);
-    if (d != 0) return d;
-    return a.len < b.len ? -1 : a.len > b.len;
+    return kova_cmp_bytes(a.ptr, a.len, b.ptr, b.len);
 }
 
 KOVA_FN void kova_drop_string(kova_string *v) {

@@ -4275,7 +4275,14 @@ const Translate = struct {
             if (left_literal) |bytes| return t.equalStringLiteral(y, bytes, op == .eq);
             return t.equalValues(t.p.keyOp(.equal, x.type.source), left_input, right_input, op == .eq, loc);
         }
-        if (t.p.stringOrder(op, x.type)) |cmp| return V.compareStrings(&t.g, cmp, x, y);
+        if (t.p.stringOrder(op, x.type)) |cmp| {
+            const a = try t.runOf(x);
+            const b = try t.runOf(y);
+            const args = try t.g.a.dupe(G.Value, &.{ a.items, a.count, b.items, b.count });
+            const order = try t.g.emit(V.signed32, .{ .runtime_call = .{ .callee = .compare_string, .args = args } });
+            const zero = try t.g.emit(V.signed32, .{ .iconst = 0 });
+            return t.g.emit(.bool_, .{ .compare = .{ .op = cmp, .operands = .{ order, zero } } });
+        }
         if (t.p.writtenOrder(op, x.type)) |order| return t.writtenOrder(order, left_input, right_input, loc);
         return t.binaryLanes(op, .{ x.repr.lane, y.repr.lane }, loc);
     }

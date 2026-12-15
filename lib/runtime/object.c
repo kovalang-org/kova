@@ -191,8 +191,8 @@ KOVA_RT void kova_native_read_string(kova_string *out, const void *p) {
 KOVA_RT void kova_native_read_bytes(struct kova_bytes *out, const void *p, size_t n, const char *at) {
     *out = kova_read_bytes(p, n, at);
 }
-KOVA_RT int kova_native_compare_string(const kova_string *left, const kova_string *right) {
-    return kova_cmp_string(*left, *right);
+KOVA_RT int kova_native_compare_bytes(const uint8_t *left, size_t left_len, const uint8_t *right, size_t right_len) {
+    return kova_cmp_bytes(left, left_len, right, right_len);
 }
 KOVA_RT void kova_native_clone_string(kova_string *out, const kova_string *value, const char *at) {
     *out = kova_clone_string(*value, at);

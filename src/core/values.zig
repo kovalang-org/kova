@@ -2343,15 +2343,6 @@ pub fn byteSlice(types: Types, ty: F.ValueTypeId) bool {
     return F.layout(types, ty) == .slice and declAt(types, ty.source.namedIndex().?).slice == .u8;
 }
 
-/// The runtime compares the byte prefix and then the lengths; the ownership
-/// bit is not part of the order. The caller retains both evaluated Strings.
-pub fn compareStrings(g: *G.Graph, op: G.Comparison, left: Value, right: Value) E!G.Value {
-    const args = try g.a.dupe(G.Value, &.{ address(left), address(right) });
-    const order = try g.emit(signed32, .{ .runtime_call = .{ .callee = .compare_string, .args = args } });
-    const zero = try g.emit(signed32, .{ .iconst = 0 });
-    return g.emit(.bool_, .{ .compare = .{ .op = op, .operands = .{ order, zero } } });
-}
-
 fn byteEqual(g: *G.Graph, left: G.Value, right: G.Value) E!G.Value {
     const len = try read(g, G.word, try itemAddress(g, left, 8));
     const len2 = try read(g, G.word, try itemAddress(g, right, 8));
