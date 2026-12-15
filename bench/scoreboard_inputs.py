@@ -40,8 +40,8 @@ NEEDS_ARCHIVE = ('the Kova via C and matched C lanes need the frozen C reference
 FROZEN_MAINS = ('sort', 'map', 'lru', 'trees', 'json', 'sieve', 'set')
 # The Kova mains that check their checksum inside the program and print nothing; the others print it.
 QUIET_MAINS = ('json-main', 'set-main')
-# Standalone rows check the same output in every lane and have no frozen graph. A `log` input is generated where
-# it is read (generated_log) and checked against its digest.
+# Standalone rows check their output without a frozen graph. A `log` input is generated where it is read
+# (generated_log) and checked against its digest.
 STANDALONE_OUTPUTS = {
     frontend_row.ROW: dict(kind='frontend', work=1_996_460,
                            expected='files=5116 input_bytes=12205750 tokens=1996460 unchanged=4698 changed=63 '
@@ -101,6 +101,14 @@ STANDALONE_OUTPUTS = {
     'wide_ints/pidigits': dict(kind='timed-checksum', argv=['pidigits'], work=5000, checksum=13124335889109293308),
     'wide_ints/mulhash': dict(kind='timed-checksum', argv=['mulhash'], work=100_000_000,
                               checksum='13637911440367556603 11900787461508787339'),
+    # Work is lines. Rust lowercases rather than case-folding, so its output digest differs.
+    'unicode_text/fold': dict(kind='timed-checksum', argv=['fold'], work=200_000,
+                              checksum='6810792644751005300 6215549572673459997',
+                              lane_checksums={'rust': '6810792644751005300 15367788043612215222'}),
+    'unicode_text/graphemes': dict(kind='timed-checksum', argv=['graphemes'], work=200_000,
+                                   checksum='6810792644751005300 9739093754965371973'),
+    'unicode_text/width': dict(kind='timed-checksum', argv=['width'], work=200_000,
+                               checksum='6810792644751005300 10659829317909005027'),
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
@@ -675,17 +683,20 @@ def matched(out, package, graph, m, kova):
                   io=m['graphs'][graph]['clang']['io_backend'])
 
 
+def go_offline_env():
+    env = dict(GOTOOLCHAIN='local', GOPROXY='off', GOSUMDB='off', GOENV='off', GOWORK='off', CGO_ENABLED='0')
+    if 'GOMODCACHE' in os.environ:
+        env['GOMODCACHE'] = os.environ['GOMODCACHE']
+    return env
+
+
 def port(package, src, lane):
     dest = package / lane
     dest.mkdir()
-    home = Path.home()
-    env = dict(PATH=os.environ['PATH'], LC_ALL='C', GOTOOLCHAIN='local', GOPROXY='off', GOSUMDB='off',
-               GOENV='off', GOCACHE=str(package.parent.parent / 'go-cache'))
-    env.update({k: os.environ[k] for k in ('RUSTUP_HOME', 'CARGO_HOME') if k in os.environ})
-    # Rustup needs HOME. The lockfile and offline flag disallow a dependency resolution over the network.
-    env.update(HOME=str(home), CARGO_TARGET_DIR=str(dest / 'target'), CGO_ENABLED='0')
+    env = dict(PATH=os.environ['PATH'], LC_ALL='C', HOME=str(Path.home()))
     env.update(PORT_ENV.get(package.name, {}).get(lane, {}))
     if lane == 'go':
+        env.update(go_offline_env(), GOCACHE=str(package.parent.parent / 'go-cache'))
         exe = dest / 'program'
         cmd = ['go', 'build', '-p', '2', '-trimpath', '-o', str(exe), '.']
     elif lane == 'cpp':
@@ -696,6 +707,8 @@ def port(package, src, lane):
         exe = dest / 'bin' / package.name
         cmd = [*ZIG_BUILD, '--prefix', str(dest), '--cache-dir', str(dest / 'cache'), '-j2']
     else:
+        env.update({k: os.environ[k] for k in ('RUSTUP_HOME', 'CARGO_HOME') if k in os.environ})
+        env['CARGO_TARGET_DIR'] = str(dest / 'target')
         exe = dest / 'target/release' / re.search(r'^name = "([^"]+)"', (src / 'Cargo.toml').read_text(), re.M)[1]
         cmd = ['cargo', 'build', '--release', '--locked', '--offline', '-j2']
     logged(cmd, dest / 'build.log', env=env, cwd=src)
@@ -943,7 +956,8 @@ def oracle(a, lane, output):
             raise NotComparable(f'C port checksum {text[:80]!r} differs from scoreboard {want!r}')
     elif a['kind'] in ('text', 'timed-checksum'):
         # The checksum, then the number of times the program reports (one unless the row says otherwise).
-        if re.fullmatch(fr"{a['checksum']}( [0-9]+){{{a.get('times', 1)}}}\n", text):
+        checksum = a.get('lane_checksums', {}).get(lane, a['checksum'])
+        if re.fullmatch(fr"{checksum}( [0-9]+){{{a.get('times', 1)}}}\n", text):
             return TEXT_WORK[a['argv'][0]] if a['kind'] == 'text' else a['work']
     elif a['kind'] == 'loc':
         if text == a['expected']:

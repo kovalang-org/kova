@@ -147,9 +147,9 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 67)
+        self.assertEqual(len(rows), 70)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 53)
+        self.assertEqual(len(quick), 56)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
@@ -160,7 +160,8 @@ class ScoreboardTest(unittest.TestCase):
                       'output_volume/lines', 'output_volume/fasta', 'output_volume/print',
                       'ownership_churn/nested', 'ownership_churn/records',
                       *(f'concurrency/{k}' for k in ('pingpong', 'spawn', 'mapreduce', 'lock')),
-                      'wide_ints/pidigits', 'wide_ints/mulhash'}
+                      'wide_ints/pidigits', 'wide_ints/mulhash',
+                      'unicode_text/fold', 'unicode_text/graphemes', 'unicode_text/width'}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
@@ -382,6 +383,19 @@ class ScoreboardTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'failed timed-checksum oracle'):
                 inputs.oracle(row, 'native', output.encode())
 
+    def test_unicode_fold_checks_shared_input_and_lane_specific_result(self):
+        row = inputs.action(None, None, 'unicode_text/fold')
+        stream = b'6810792644751005300'
+        folded, lowered = b'6215549572673459997', b'15367788043612215222'
+        for lane, want, wrong in (('native', folded, lowered), ('go', folded, lowered),
+                                  ('base', folded, lowered), ('rust', lowered, folded)):
+            with self.subTest(lane=lane):
+                self.assertEqual(inputs.oracle(row, lane, b' '.join((stream, want, b'1234\n'))), 200_000)
+                for output in (b' '.join((stream, wrong, b'1234\n')), b' '.join((b'1', want, b'1234\n')),
+                               b' '.join((stream, want)) + b'\n'):
+                    with self.assertRaisesRegex(ValueError, 'failed timed-checksum oracle'):
+                        inputs.oracle(row, lane, output)
+
     def test_output_volume_discards_payload_and_checks_stderr(self):
         row = inputs.action(None, None, 'output_volume/print')
         argv = ['-c', 'echo payload; printf "%s\\n" "$1" >&2', 'sh', '12000000 6923735972753133104 123']
@@ -525,6 +539,24 @@ class ScoreboardTest(unittest.TestCase):
                     spec = dict(source=src / lane, binary=name)
                     plan = board.build_cost.plan(lane, 'release', 'cold', name, spec, {}, package / f'build-{lane}')
                     self.assertEqual(plan['env'][key], value)
+
+    def test_go_module_cache_is_shared_by_offline_runtime_and_build_ports(self):
+        with (TemporaryDirectory() as d, mock.patch.object(inputs, 'logged') as logged,
+              mock.patch.object(inputs, 'binary'), mock.patch.dict(os.environ, {'GOWORK': '/other/go.work',
+                                                                               'GOPROXY': 'https://example.org'})):
+            root = Path(d)
+            modules = str(root / 'go-modules')
+            package = root / 'unicode_text'
+            package.mkdir()
+            src = inputs.BENCH / 'unicode_text/go'
+            with mock.patch.dict(os.environ, {'GOMODCACHE': modules}):
+                inputs.port(package, src, 'go')
+                plan = board.build_cost.plan('go', 'release', 'cold', 'unicode_text',
+                                             dict(source=src, binary='program'), {}, root / 'build')
+            for env in (logged.call_args.kwargs['env'], plan['env']):
+                self.assertEqual(env['GOMODCACHE'], modules)
+                self.assertEqual(env['GOPROXY'], 'off')
+                self.assertEqual(env['GOWORK'], 'off')
 
     def test_changed_handwritten_port_is_not_built(self):
         with TemporaryDirectory() as d:

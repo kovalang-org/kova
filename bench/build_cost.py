@@ -60,6 +60,7 @@ KOVA_EDITS = {
     'ownership_churn': ('src/main.kova', 'const PASSES: usize = 100', 'const PASSES: usize = 101'),
     'concurrency': ('src/main.kova', 'const ROUNDS: usize = 1_000_000', 'const ROUNDS: usize = 1_000_001'),
     'wide_ints': ('src/main.kova', 'const DIGITS: usize = 5000', 'const DIGITS: usize = 5001'),
+    'unicode_text': ('src/main.kova', 'const COLUMNS: usize = 40', 'const COLUMNS: usize = 41'),
     'frontend': ('src/main.kova', 'usize(u32.MAX)', 'usize(u32.MAX - 1)'),
     'lox': ('src/interpreter.kova', 'Io) Value!Fault {\n    if id == 0 {', 'Io) Value!Fault {\n    if id < 1 {'),
     'loc': ('src/main.kova', 'name == "zig-out"', 'name == "zig-result"'),
@@ -223,8 +224,7 @@ def plan(lane, tier, cache, name, spec, conf, work):
         cwd = src
         env.update(HOME=str(Path.home()))
         if lane == 'go':
-            env.update(XDG_CONFIG_HOME=str(work / 'config'), GOCACHE=str(work / 'cache'),
-                       GOTOOLCHAIN='local', GOPROXY='off', GOSUMDB='off', GOENV='off', GOWORK='off', CGO_ENABLED='0', GOFLAGS='')
+            env.update(inputs.go_offline_env(), XDG_CONFIG_HOME=str(work / 'config'), GOCACHE=str(work / 'cache'))
             if cache == 'cold':
                 mode = work / 'config/go/telemetry/mode'
                 mode.parent.mkdir(parents=True)
