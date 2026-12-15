@@ -42,8 +42,6 @@ struct kova_io_worker {
     uint64_t generation, age;
     size_t page;
     int epoll;
-    size_t stack_count;
-    void *stacks[16];
     // Buffered kernel records contain only tokens, never pointers to arms.
     struct epoll_event events[32];
     size_t event_next, event_count;
@@ -62,12 +60,27 @@ struct kova_io_pool {
     struct kova_group *root;
     struct kova_word_lock lock; // Below the group lock. Never held across dispatch.
     bool quit;
+    // The block's end waits on `reaped` (under `lock`) while another worker still reaps a
+    // stack its last tasks ended on; each reap with `ending` set changes the word.
+    bool ending;
+    uint32_t reaped;
+    // Which pool this is, of those the process made: its maker's `kova_io_made`, whose
+    // stack drives worker 0.
+    uint64_t serial;
     size_t count;
 #ifdef KOVA_TRACE
     pthread_t hold_watch;
 #endif
     struct kova_io_worker workers[KOVA_IO_MAX_WORKERS];
 };
+
+// The blocks a pool and its workers' indexes take, kept with the pool for the process's
+// life (`kova_io_kept`): the checking heap counts none as a leak.
+#ifdef KOVA_CHECKED_HEAP
+#define KOVA_IO_POOL_SITE kova_heap_thread_site
+#else
+#define KOVA_IO_POOL_SITE "the internal epoll workers"
+#endif
 
 struct kova_io_locals {
     const char *caller;
@@ -205,29 +218,48 @@ static void kova_io_restore(struct kova_io_locals l) {
     errno = l.error;
 }
 
+// A finished fiber's stack waits, idle, for the next task of any worker and any later block:
+// up to `KOVA_IO_STACKS_IDLE` of them, as many as the threaded backend's idle threads
+// (`KOVA_THREADS_IDLE`), each keeping what its tasks touched of its top `KOVA_IO_STACK_KEEP`
+// bytes and giving the pages below back. So a task that starts on one finds backed what most
+// tasks reach, and the idle stacks hold at most 16 MiB. In a run of the self-hosted front
+// end, whose parser opens a block every 32 nesting levels, keeping 256 KiB took page faults
+// from 13.8k to 3.4k and peak RSS up 2 MB; 128 KiB, 7.1k; the whole stack, 3.0k and 3.4 MB.
+#define KOVA_IO_STACK_KEEP ((size_t)256 << 10)
+#define KOVA_IO_STACKS_IDLE 64
+KOVA_STATE struct {
+    struct kova_word_lock lock;
+    size_t count;
+    void *stacks[KOVA_IO_STACKS_IDLE];
+} kova_io_stacks;
+
 static void kova_io_unmap_stack(struct kova_io_worker *w, void *mapping) {
     if (munmap(mapping, w->page + KOVA_STACK_SIZE) != 0)
         kova_panic("can't release an internal fiber stack", "a block's wait");
 }
 
 static void kova_io_cache_stack(struct kova_io_worker *w, void *mapping) {
-    // Keep the guard and at most the top 16 KiB (the stack grows down).
-    // The advised range has physical pages only where the fiber touched it.
-    const size_t keep = (16 * 1024 / w->page) * w->page;
-    if (w->stack_count < sizeof w->stacks / sizeof w->stacks[0] &&
-        madvise((char *)mapping + w->page, KOVA_STACK_SIZE - keep, MADV_DONTNEED) == 0) {
-        w->stacks[w->stack_count++] = mapping;
-    } else {
-        kova_io_unmap_stack(w, mapping);
+    // The stack grows down: what goes back is below the kept top, above the guard page.
+    const size_t keep = (KOVA_IO_STACK_KEEP + w->page - 1) / w->page * w->page;
+    bool kept = madvise((char *)mapping + w->page, KOVA_STACK_SIZE - keep, MADV_DONTNEED) == 0;
+    if (kept) {
+        kova_word_lock_take(&kova_io_stacks.lock);
+        kept = kova_io_stacks.count < KOVA_IO_STACKS_IDLE;
+        if (kept) kova_io_stacks.stacks[kova_io_stacks.count++] = mapping;
+        kova_word_lock_drop(&kova_io_stacks.lock);
     }
+    if (!kept) kova_io_unmap_stack(w, mapping);
 }
 
 // A fiber's stack is a thread's (`KOVA_STACK_SIZE`), as a #c(never_blocks) body calls C on
 // it directly, above a guard page; the anonymous mapping is backed only as touched.
 static char *kova_io_stack(struct kova_io_worker *w, const char *at) {
-    if (w->stack_count != 0) return w->stacks[--w->stack_count];
+    kova_word_lock_take(&kova_io_stacks.lock);
+    char *stack = kova_io_stacks.count != 0 ? kova_io_stacks.stacks[--kova_io_stacks.count] : NULL;
+    kova_word_lock_drop(&kova_io_stacks.lock);
+    if (stack != NULL) return stack;
     const size_t len = w->page + KOVA_STACK_SIZE;
-    char *stack = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    stack = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     if (stack == MAP_FAILED || mprotect(stack, w->page, PROT_NONE) != 0)
         kova_panic("can't make a guarded internal fiber stack", at);
     return stack;
@@ -489,9 +521,13 @@ static void kova_io_run(struct kova_io_fiber *f) {
 #endif
     kova_io_cache_stack(w, (void *)f->guard.lo);
     free(f);
-    kova_word_lock_take(&w->pool->lock);
+    struct kova_io_pool *pool = w->pool;
+    kova_word_lock_take(&pool->lock);
     w->load--;
-    kova_word_lock_drop(&w->pool->lock);
+    const bool ending = pool->ending;
+    if (ending) __atomic_add_fetch(&pool->reaped, 1, __ATOMIC_RELAXED);
+    kova_word_lock_drop(&pool->lock);
+    if (ending) kova_sys_address_wake(&pool->reaped, 1);
 }
 
 static void kova_io_yield(struct kova_io_fiber *f, bool done) {
@@ -534,6 +570,8 @@ static struct kova_task *kova_io_take(struct kova_io_worker *w) {
         if (w->first == NULL) w->last = NULL;
         w->queued--;
         t->queued = NULL;
+        // A kept pool serves block after block: a task is of the current one.
+        kova_io_group = w->pool->root;
     }
     kova_word_lock_drop(&w->pool->lock);
     return t;
@@ -585,8 +623,9 @@ static void kova_io_grow_fds(struct kova_io_worker *w, const char *at) {
     const size_t old_cap = w->fd_cap;
     struct kova_io_bucket *old = w->fds;
     w->fd_cap = old_cap != 0 ? 2 * old_cap : 16;
-    w->fds = calloc(w->fd_cap, sizeof *w->fds);
+    w->fds = kova_try_resize_items(NULL, w->fd_cap, sizeof *w->fds, KOVA_IO_POOL_SITE);
     if (w->fds == NULL) kova_panic("can't index internal epoll file descriptors", at);
+    memset(w->fds, 0, w->fd_cap * sizeof *w->fds);
     for (size_t i = 0; i < old_cap; i++) {
         for (struct kova_io_fd *p = old[i].by_fd, *next; p != NULL; p = next) {
             next = p->fd_next;
@@ -676,7 +715,7 @@ static void kova_io_heap_add(struct kova_io_heap *h, struct kova_io_wait *wait, 
     if (h->len == h->cap) {
         const size_t cap = h->cap != 0 ? 2 * h->cap : 16;
         if (cap > SIZE_MAX / sizeof *h->items) kova_panic("too many internal epoll waits", "a block's wait");
-        void *items = realloc(h->items, cap * sizeof *h->items);
+        void *items = kova_try_resize_items(h->items, cap, sizeof *h->items, KOVA_IO_POOL_SITE);
         if (items == NULL) kova_panic("can't index internal epoll waits", "a block's wait");
         h->items = items;
         h->cap = cap;
@@ -855,18 +894,44 @@ static void *kova_io_worker_main(void *arg) {
     return NULL;
 }
 
-static void kova_io_boot(struct kova_group *g, const char *at) {
-    const int saved = errno;
+// The pool of the outermost block that ended last, kept for the next one its opener opens:
+// its workers parked in their epoll, and its watchdog. Outermost blocks are opened by code
+// outside any task, as `main`'s loop, one after another, and each started its workers anew:
+// 2,000 blocks of four short tasks took 140 µs a block on four CPUs (18 µs on one, with no
+// worker thread to start). Kept, the workers serve every block, as idle threads serve the
+// threaded backend's tasks. A child of `fork` has the forking thread alone, so it forgets the
+// pool and the idle stacks (`kova_io_forget`).
+KOVA_STATE struct kova_io_pool *kova_io_kept;
+KOVA_STATE pthread_once_t kova_io_fork_once = PTHREAD_ONCE_INIT;
+// The serial of the pool this thread made last, 0 for none. Worker 0, its watchdog's thread
+// ID and CPU clock, and its stack bounds are its maker's, so only the maker reuses it. A
+// `pthread_t` can't tell: a thread started after another ended often gets the same one.
+KOVA_STATE uint64_t kova_io_serials;
+KOVA_STATE _Thread_local uint64_t kova_io_made;
+
+static void kova_io_forget(void) {
+    kova_io_kept = NULL;
+    // Its idle stacks stay mapped, unused: the lock may have been held by another thread.
+    kova_io_stacks.lock = (struct kova_word_lock)KOVA_WORD_LOCK_INIT;
+    kova_io_stacks.count = 0;
+}
+
+static void kova_io_fork_watch(void) {
+    if (pthread_atfork(NULL, NULL, kova_io_forget) != 0)
+        kova_panic("can't start the internal epoll worker", "a block's wait");
+}
+
+static struct kova_io_pool *kova_io_make(struct kova_group *g, const char *at) {
     bool compatible = kova_fiber_abi_supported();
     const long page = sysconf(_SC_PAGESIZE);
     compatible = compatible && page >= 16 && KOVA_STACK_SIZE % (size_t)page == 0;
-    if (!compatible) {
-        errno = saved;
-        return; // No worker or stack exists yet; the group runs on threads.
-    }
-    struct kova_io_pool *pool = kova_alloc(sizeof *pool, at);
+    if (!compatible) return NULL; // No worker or stack exists yet; the group runs on threads.
+    pthread_once(&kova_io_fork_once, kova_io_fork_watch);
+    struct kova_io_pool *pool = kova_alloc(sizeof *pool, KOVA_IO_POOL_SITE);
     pool->root = g;
     pool->quit = false;
+    pool->ending = false;
+    pool->reaped = 0;
 #if defined(KOVA_INTERNAL_IO_WORKERS)
     pool->count = KOVA_INTERNAL_IO_WORKERS;
 #elif defined(KOVA_INTERNAL_IO_AUTO)
@@ -879,6 +944,7 @@ static void kova_io_boot(struct kova_group *g, const char *at) {
     pool->lock = (struct kova_word_lock)KOVA_WORD_LOCK_INIT;
     for (size_t i = 0; i < pool->count; i++)
         kova_io_init_worker(&pool->workers[i], pool, (size_t)page, at);
+    pool->serial = kova_io_made = __atomic_add_fetch(&kova_io_serials, 1, __ATOMIC_RELAXED);
     kova_io_enter_worker(&pool->workers[0], at);
     for (size_t i = 1; i < pool->count; i++) {
         struct kova_io_worker *w = &pool->workers[i];
@@ -889,6 +955,55 @@ static void kova_io_boot(struct kova_group *g, const char *at) {
     if (pthread_create(&pool->hold_watch, NULL, kova_io_hold_watch, pool) != 0)
         kova_panic("can't start the internal I/O worker watchdog", at);
 #endif
+    return pool;
+}
+
+// Stops and joins a pool's workers and watchdog, and frees it: one no block uses, which
+// isn't the kept one.
+static void kova_io_free(struct kova_io_pool *pool) {
+    const char *at = "a block's wait";
+    kova_word_lock_take(&pool->lock);
+    pool->quit = true;
+    for (size_t i = 1; i < pool->count; i++) kova_sys_wakeup_post(pool->workers[i].wake.fd);
+    kova_word_lock_drop(&pool->lock);
+#ifdef KOVA_TRACE
+    // Deferred cancellation also wakes a reporter blocked on redirected stderr.
+    if (pthread_cancel(pool->hold_watch) != 0 || pthread_join(pool->hold_watch, NULL) != 0)
+        kova_panic("can't stop the internal I/O worker watchdog", at);
+#endif
+    for (size_t i = 1; i < pool->count; i++) {
+        if (pthread_join(pool->workers[i].thread, NULL) != 0) kova_panic("can't join the internal I/O worker", at);
+    }
+    for (size_t i = 0; i < pool->count; i++) {
+        struct kova_io_worker *w = &pool->workers[i];
+        free(w->fds);
+        free(w->timers.items);
+        free(w->ready.items);
+#ifdef KOVA_TRACE
+        if (w->held_proc_fd >= 0) close(w->held_proc_fd);
+#endif
+        close(w->epoll);
+        close(w->wake.fd);
+    }
+    free(pool);
+}
+
+static void kova_io_boot(struct kova_group *g, const char *at) {
+    const int saved = errno;
+    struct kova_io_pool *pool = __atomic_exchange_n(&kova_io_kept, NULL, __ATOMIC_ACQUIRE);
+    if (pool != NULL && pool->serial != kova_io_made) {
+        kova_io_free(pool);
+        pool = NULL;
+    }
+    if (pool == NULL) {
+        pool = kova_io_make(g, at);
+    } else {
+        kova_word_lock_take(&pool->lock);
+        pool->root = g;
+        kova_word_lock_drop(&pool->lock);
+        kova_io_owner = &pool->workers[0];
+        kova_io_group = g;
+    }
     errno = saved;
 }
 
@@ -992,38 +1107,35 @@ static void kova_io_end(struct kova_group *g) {
     const char *at = "a block's wait";
     const int saved = errno;
     // The structured join retired all subscriptions, including nested groups
-    // and source publications. Remote dispatchers can still be reaping the
-    // last stack off-fiber. Join them before closing any of their wake fds.
+    // and source publications. Other workers can still be reaping the last
+    // stacks off-fiber: wait for them, so no task's record or stack outlives the block.
     struct kova_io_pool *pool = g->io_worker->pool;
     kova_word_lock_take(&pool->lock);
-    pool->quit = true;
-    for (size_t i = 1; i < pool->count; i++) kova_sys_wakeup_post(pool->workers[i].wake.fd);
+    for (;;) {
+        size_t load = 0;
+        for (size_t i = 1; i < pool->count; i++) {
+            if (pool->workers[i].first != NULL) kova_panic("internal epoll group did not drain", at);
+            load += pool->workers[i].load;
+        }
+        if (load == 0) break;
+        pool->ending = true;
+        const uint32_t reaped = __atomic_load_n(&pool->reaped, __ATOMIC_RELAXED);
+        kova_word_lock_drop(&pool->lock);
+        kova_sys_address_wait(&pool->reaped, reaped);
+        kova_word_lock_take(&pool->lock);
+    }
+    pool->ending = false;
+    pool->root = NULL;
     kova_word_lock_drop(&pool->lock);
-#ifdef KOVA_TRACE
-    // Deferred cancellation also wakes a reporter blocked on redirected stderr.
-    if (pthread_cancel(pool->hold_watch) != 0 || pthread_join(pool->hold_watch, NULL) != 0)
-        kova_panic("can't stop the internal I/O worker watchdog", at);
-#endif
-    for (size_t i = 1; i < pool->count; i++) {
-        if (pthread_join(pool->workers[i].thread, NULL) != 0) kova_panic("can't join the internal I/O worker", at);
-    }
-    for (size_t i = 0; i < pool->count; i++) {
-        struct kova_io_worker *w = &pool->workers[i];
-        if (w->first != NULL || w->load != 0 || w->parked != NULL)
-            kova_panic("internal epoll group did not drain", at);
-        if (w->timers.len != 0 || w->ready.len != 0 || w->wake.pending != NULL || w->fd_count != 0)
-            kova_panic("internal epoll wait indexes did not drain", at);
-        while (w->stack_count != 0) kova_io_unmap_stack(w, w->stacks[--w->stack_count]);
-        free(w->fds);
-        free(w->timers.items);
-        free(w->ready.items);
-#ifdef KOVA_TRACE
-        if (w->held_proc_fd >= 0) close(w->held_proc_fd);
-#endif
-        close(w->epoll);
-        close(w->wake.fd);
-    }
-    free(pool);
+    // Only this worker's own indexes: another's belong to its thread, which runs on.
+    struct kova_io_worker *w = &pool->workers[0];
+    if (w->first != NULL || w->load != 0 || w->parked != NULL)
+        kova_panic("internal epoll group did not drain", at);
+    if (w->timers.len != 0 || w->ready.len != 0 || w->wake.pending != NULL || w->fd_count != 0)
+        kova_panic("internal epoll wait indexes did not drain", at);
+    struct kova_io_pool *none = NULL;
+    if (!__atomic_compare_exchange_n(&kova_io_kept, &none, pool, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        kova_io_free(pool);
     g->io_worker = NULL;
     kova_io_owner = NULL;
     kova_io_group = NULL;

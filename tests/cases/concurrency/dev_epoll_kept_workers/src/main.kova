@@ -1,0 +1,309 @@
+import c
+import std
+import std::stdout
+import std::time
+
+// Why a task of the cancelled blocks failed.
+pub enum Fail implements std::Error, std::Equality, std::Format {
+    Bad,
+}
+
+pub fn (_: Fail).format(out: mut String) {
+    out->append("the task failed")
+}
+
+// Recurses `n` frames of about 4 KiB each, touching each.
+fn deep(n: usize) usize {
+    var pad = [4000]u8.filled(0)
+    pad[n % 4000] = 1
+    if n == 0 {
+        return usize(pad[0])
+    }
+    return deep(n - 1) % 1000 + usize(pad[n % 4000])
+}
+
+// `i`, after a sleep for one in three; one in five reaches 400 KiB down its stack instead.
+fn leaf(i: usize, io: std::Io) usize {
+    if i % 3 == 0 {
+        let slept: !std::IoError = time::sleep(1ms, io)
+        if slept.error != null {
+            return 1000000
+        }
+    }
+    if i % 5 == 0 {
+        return deep(100)
+    }
+    return i
+}
+
+fn leaf_value(i: usize) usize {
+    if i % 5 == 0 {
+        return 101
+    }
+    return i
+}
+
+fn branch(i: usize, io: std::Io) usize {
+    let a: usize
+    let b: usize
+    taskgroup (io) {
+        a = spawn leaf(2 * i, io)
+        b = spawn leaf(2 * i + 1, io)
+    }
+    return a + b
+}
+
+// `n` blocks one after another, each of 4 tasks that open a block of 2.
+fn blocks(n: usize, io: std::Io) bool {
+    for round in 0..<n {
+        var sum: usize = 0
+        taskgroup (io) {
+            for k in 0..<4 {
+                sum += spawn branch(round * 4 + k, io)
+            }
+        }
+        var want: usize = 0
+        for k in 0..<4 {
+            let i: usize = round * 4 + k
+            want += leaf_value(2 * i) + leaf_value(2 * i + 1)
+        }
+        if sum != want {
+            return false
+        }
+    }
+    return true
+}
+
+// Says it has started, then sleeps an hour: only a cancel ends it in time.
+pub fn nap(started: own std::Sender<u8>, io: std::Io) !Fail {
+    if started.send(1, io).error != null {
+        return Fail.Bad
+    }
+    let slept: !std::IoError = time::sleep(1h, io)
+    if slept.error != null {
+        return Fail.Bad
+    }
+}
+
+pub fn fail_after(started: own std::Receiver<u8>, cpu: std::Cpu) !Fail {
+    if started.receive(cpu) == null {
+        return Fail.Bad
+    }
+    return Fail.Bad
+}
+
+pub fn sleep_then_fail(io: std::Io) !Fail {
+    let cpu = io.cpu()
+    let started = std::Channel<u8>.new(1)
+    taskgroup (io) {
+        try spawn nap(own started.sender, io)
+        try spawn fail_after(own started.receiver, cpu)
+    }
+}
+
+pub fn inner(started: own std::Sender<u8>, io: std::Io) !Fail {
+    let slept: !Fail
+    taskgroup (io) {
+        slept = spawn nap(own started, io)
+    }
+    if slept.error != null {
+        return slept.error
+    }
+}
+
+pub fn nested(io: std::Io) !Fail {
+    let cpu = io.cpu()
+    let started = std::Channel<u8>.new(1)
+    taskgroup (io) {
+        try spawn inner(own started.sender, io)
+        try spawn fail_after(own started.receiver, cpu)
+    }
+}
+
+// Sleeps an hour once started; the sleep ends only by a cancel.
+pub fn doze(started: own std::Sender<u8>, io: std::Io) {
+    if started.send(1, io).error != null {
+        return
+    }
+    let slept: !std::IoError = time::sleep(1h, io)
+    if slept.error == null {
+        panic("slept an hour")
+    }
+}
+
+// A `return` out of the block, once a task has started, cancels both.
+pub fn leave(io: std::Io) {
+    let started = std::Channel<u8>.new(1)
+    let other = std::Channel<u8>.new(1)
+    taskgroup (io) {
+        spawn doze(own started.sender, io)
+        spawn doze(own other.sender, io)
+        if started.receiver.receive(io) != null {
+            return
+        }
+    }
+}
+
+fn cancels(n: usize, io: std::Io) bool {
+    for _ in 0..<n {
+        if sleep_then_fail(io).error == null || nested(io).error == null {
+            return false
+        }
+        leave(io)
+    }
+    return true
+}
+
+fn wait_out(gate: std::Receiver<u8>, cpu: std::Cpu) usize {
+    if gate.receive(cpu) == null {
+        return 0
+    }
+    return deep(2)
+}
+
+// `n` tasks waiting at once, each on a stack of its own, then short blocks.
+fn burst(n: usize, io: std::Io) bool {
+    let cpu = io.cpu()
+    let gate = std::Channel<u8>.new(n)
+    var sum: usize = 0
+    taskgroup (io) {
+        for _ in 0..<n {
+            sum += spawn wait_out(gate.receiver, cpu)
+        }
+        for _ in 0..<n {
+            if gate.sender.send(1, io).error != null {
+                return false
+            }
+        }
+    }
+    return sum == 3 * n && blocks(20, io)
+}
+
+// Computes for 300 ms outside any block, its workers idle.
+fn busy(io: std::Io) bool {
+    let before: bool = blocks(2, io)
+    let start: std::Instant = time::monotonic(io)
+    var spins: u64 = 0
+    for time::monotonic(io) - start < 300ms {
+        spins += 1
+    }
+    return before && spins > 0 && blocks(2, io)
+}
+
+fn until_stopped(io: std::Io) !std::IoError {
+    let stop = std::Stop.on([std::Signal.Terminate], io)
+    try stdout::print("ready\n", io)
+    var started: usize = 0
+    for !stop.requested() {
+        if !blocks(1, io) {
+            return
+        }
+        started += 1
+    }
+    try stdout::print("stopped after a block: ${started > 0}\n", io)
+}
+
+export fn kept_blocks(rounds: u32, io: std::Io) i32 {
+    if blocks(usize(rounds), io) {
+        return 0
+    }
+    return 1
+}
+
+#c(never_blocks)
+fn fork_now() i32 {
+    return c::fork_child()
+}
+
+#c(never_blocks)
+fn exit_now(code: i32) {
+    c::child_exit(code)
+}
+
+#c(blocks)
+fn wait_for(pid: i32) i32 {
+    return c::wait_child(pid)
+}
+
+#c(blocks)
+fn hosts(one_at_a_time: bool, rounds: u32) i32 {
+    let flag: i32
+    if one_at_a_time {
+        flag = 1
+    } else {
+        flag = 0
+    }
+    return c::run_hosts(flag, rounds)
+}
+
+// Forks in a task: the child ends at once, with 9.
+fn fork_in_task() i32 {
+    let pid: i32 = fork_now()
+    if pid == 0 {
+        exit_now(9)
+    }
+    return pid
+}
+
+fn forks(io: std::Io) !std::IoError {
+    let before: bool = blocks(5, io)
+    let pid: i32 = fork_now()
+    if pid == 0 {
+        // The child has the forking thread alone, and starts workers of its own.
+        if blocks(20, io) {
+            exit_now(0)
+        }
+        exit_now(1)
+    }
+    let after: bool = blocks(5, io)
+    try stdout::print("between blocks: ${before} ${after}, the child's exit ${wait_for(pid)}\n", io)
+    let a: i32
+    let b: i32
+    taskgroup (io) {
+        a = spawn fork_in_task()
+        b = spawn fork_in_task()
+    }
+    let again: bool = blocks(5, io)
+    try stdout::print(
+        "in tasks: the children's exits ${wait_for(a)} ${wait_for(b)}, then ${again}\n",
+        io,
+    )
+}
+
+fn threads(io: std::Io) !std::IoError {
+    let first: bool = blocks(3, io)
+    let one_at_a_time: i32 = hosts(true, 5)
+    let at_once: i32 = hosts(false, 20)
+    let mine: bool = blocks(3, io)
+    let theirs: i32
+    let meanwhile: bool
+    taskgroup (io) {
+        theirs = spawn hosts(false, 20)
+        meanwhile = spawn blocks(20, io)
+    }
+    let last: bool = blocks(3, io)
+    try stdout::print("main: ${first} ${mine} ${meanwhile} ${last}\n", io)
+    try stdout::print(
+        "C threads one at a time: ${one_at_a_time}, at once: ${at_once}, beside main: ${theirs}\n",
+        io,
+    )
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let mode: String = args[1]
+    if mode == "many" {
+        try stdout::print("many: ${blocks(200, io)}\n", io)
+    } else if mode == "cancel" {
+        try stdout::print("cancel: ${cancels(40, io)}\n", io)
+    } else if mode == "burst" {
+        try stdout::print("burst: ${burst(300, io)}\n", io)
+    } else if mode == "busy" {
+        try stdout::print("busy: ${busy(io)}\n", io)
+    } else if mode == "stop" {
+        try until_stopped(io)
+    } else if mode == "fork" {
+        try forks(io)
+    } else {
+        try threads(io)
+    }
+}
