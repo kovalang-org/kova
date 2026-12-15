@@ -332,7 +332,9 @@ pub fn noteDiagnostic() !void {
 
 pub const Scope = struct {
     hook: C.Reads,
-    reference: bool = false,
+    /// Debug: set on the copy that walks the eager reference graph, to the hook of the
+    /// scope it checks, which marks the copy's proofs in their own table.
+    reference: ?*const C.Reads = null,
     previous: ?*C.Reads,
     s: *State,
     id: Subject,
@@ -386,8 +388,9 @@ pub const Scope = struct {
         const accepted = index != C.Reads.scan and ((C.Reads.cross_check and hook.proved(kind, index)) or w.accepts(kind, index));
         if (C.Reads.cross_check) {
             var eager = w.*;
-            eager.reference = true;
+            eager.reference = hook;
             eager.hook.set = hook.eager;
+            eager.hook.proofs = &w.s.keys.?.reference_proofs;
             const expected = index != C.Reads.scan and (eager.hook.covers(kind, index) or eager.constructed(kind, index));
             if (accepted != expected) std.debug.panic("{s}: {t} {d} accepted: lazy {}, eager {}", .{ w.phase, kind, index, accepted, expected });
         }
@@ -417,6 +420,7 @@ pub const Scope = struct {
     fn constructed(w: *const Scope, kind: C.Reads.Kind, i: usize) bool {
         const k = &w.s.keys.?;
         const g = k.graph;
+        if (w.reference != null and w.proved(kind, i)) return true;
         return switch (kind) {
             .constant, .sig => false,
             .function => blk: {
@@ -449,7 +453,7 @@ pub const Scope = struct {
         // Only memoize successful checks of published rows. A private index
         // can be reused; a different scope (even a nested one) has its own
         // arena-allocated hook and must prove the construction for itself.
-        if (!w.reference and w.hook.proved(.info, i)) return true;
+        if (w.proved(.info, i)) return true;
         const infos = g.table.types();
         if (i >= infos.len) return true;
         if (!w.validConstruction(tables.infoAt(infos, i), i)) return false;
@@ -457,13 +461,23 @@ pub const Scope = struct {
         return true;
     }
 
+    /// Each walk's proofs share one table, each marked with its scope's hook: the
+    /// lazy walk's, and in Debug the reference walk's, kept apart so the cross-check
+    /// never accepts what only the walk it checks proved. A scope's reference set
+    /// never changes, so its own proofs stay good for as long as it lasts.
+    fn proved(w: *const Scope, kind: C.Reads.Kind, i: usize) bool {
+        const own = w.reference orelse return w.hook.proved(kind, i);
+        if (kind == .sig or kind == .constant) return false;
+        const rows = w.hook.proofs.get(kind).items;
+        return i < rows.len and rows[i] == own;
+    }
+
     fn remember(w: *const Scope, comptime kind: C.Reads.Kind, i: usize) void {
-        if (w.reference) return;
         const rows = w.hook.proofs.getPtr(kind);
         if (i >= rows.items.len) {
             rows.appendNTimes(w.s.keys.?.graph.arena, null, i + 1 - rows.items.len) catch return;
         }
-        rows.items[i] = &w.hook;
+        rows.items[i] = w.reference orelse &w.hook;
     }
 
     fn validConstruction(w: *const Scope, t: *const @import("checker/types.zig").TypeInfo, i: usize) bool {

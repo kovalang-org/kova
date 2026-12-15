@@ -371,8 +371,8 @@ class InventoryTests(unittest.TestCase):
         fast = run.discover(root, None, tier='fast')
         self.assertTrue(set(fast) < set(full))
         self.assertEqual({p.name for p in set(full) - set(fast) if not p.name.startswith('epoll-')},
-                         {'hosted-cleanup', 'warm-object-cache-library-and-pure', 'warm-object-cache-sanitized',
-                          'warm-object-cache-system'})
+                         {'hosted-cleanup', 'warm-object-cache-library-and-pure', 'warm-object-cache-sanitized-build',
+                          'warm-object-cache-sanitized-run', 'warm-object-cache-system'})
         # Each epoll fixture keeps rows in the fast tier, none of a development build, the
         # checking heap or ASan: those stay in the full matrix.
         self.assertEqual({p.script for p in fast if p.name.startswith('epoll-')},

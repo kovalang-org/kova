@@ -1072,6 +1072,9 @@ pub const Keys = struct {
     common: std.DynamicBitSetUnmanaged = undefined,
     pending: []u32 = undefined,
     proofs: C.Reads.Proofs = .initFill(.empty),
+    /// Debug: containment's reference walk's proofs, apart from the lazy walk's
+    /// (`result_hashes.Scope.proved`).
+    reference_proofs: if (C.Reads.cross_check) C.Reads.Proofs else void = if (C.Reads.cross_check) .initFill(.empty) else {},
     diagnostic_context: ?store.Key = null,
     /// Another family of keys for the same bodies, kept in step with these
     /// (instances, written sources), with its own followers: an audit's fine
@@ -1082,6 +1085,10 @@ pub const Keys = struct {
     index_files: usize = 0,
     /// Roots worked out on demand (`lazy`).
     later: ?*Later = null,
+    /// Each named type's key and roots as `argument` worked them out before
+    /// `freeze`: a type nested N deep is hashed once, not once per enclosing
+    /// type and per instance that names it.
+    type_keys: *std.AutoHashMapUnmanaged(u32, Body),
 
     pub const Later = struct {
         units: []const Unit,
@@ -1178,7 +1185,9 @@ pub const Keys = struct {
 
     pub fn init(g: *Graph, base: store.Key) !Keys {
         const first = g.table.written.start;
-        var keys: Keys = .{ .graph = g, .base = base, .tests = try g.arena.alloc(Body, g.table.test_io.len) };
+        const type_keys = try g.arena.create(std.AutoHashMapUnmanaged(u32, Body));
+        type_keys.* = .empty;
+        var keys: Keys = .{ .graph = g, .base = base, .tests = try g.arena.alloc(Body, g.table.test_io.len), .type_keys = type_keys };
         keys.library_bodies = try g.arena.alloc(Body, first);
         keys.ready = try std.DynamicBitSetUnmanaged.initEmpty(g.arena, first);
         try keys.bodies.resize(g.arena, g.n_sigs - first);
@@ -1240,12 +1249,7 @@ pub const Keys = struct {
         if (readable and (g.positional or k.later != null)) return;
         const start = g.table.nominal.start;
         const frozen = try g.arena.alloc(Body, g.table.types().len - start);
-        for (frozen, start..) |*out, i| {
-            var b = store.KeyBuilder.init(k.base, "type", "1");
-            var roots: std.ArrayList(u32) = .empty;
-            try k.argument(&b, .ofNamed(@intCast(i)), &roots);
-            out.* = .{ .key = b.finish(), .roots = roots.items };
-        }
+        for (frozen, start..) |*out, i| out.* = try k.typeKey(@intCast(i));
         k.types = frozen;
         k.sealed = true;
         g.table = undefined;
@@ -1308,10 +1312,26 @@ pub const Keys = struct {
             put(b, &Library.fingerprint(i));
             return;
         }
-        if (k.sealed) {
-            put(b, &k.types[i - offset].key);
-            return roots.appendSlice(g.arena, k.types[i - offset].roots);
-        }
+        const named = if (k.sealed) k.types[i - offset] else try k.typeKey(i);
+        put(b, &named.key);
+        return roots.appendSlice(g.arena, named.roots);
+    }
+
+    /// A named type's key and roots, from its construction, where each named
+    /// type it nests stands as its own key.
+    fn typeKey(k: *const Keys, i: u32) Allocator.Error!Body {
+        if (k.type_keys.get(i)) |found| return found;
+        const g = k.graph;
+        var b = store.KeyBuilder.init(k.base, "type", "1");
+        var roots: std.ArrayList(u32) = .empty;
+        try k.construction(&b, i, &roots);
+        const named: Body = .{ .key = b.finish(), .roots = roots.items };
+        try k.type_keys.put(g.arena, i, named);
+        return named;
+    }
+
+    fn construction(k: *const Keys, b: *store.KeyBuilder, i: u32, roots: *std.ArrayList(u32)) Allocator.Error!void {
+        const g = k.graph;
         const info = g.table.typeAt(i).*;
         // An `export fn` record is interned on demand from the Kova function
         // type. Its first use may or may not have been in a declaration.
@@ -1324,7 +1344,7 @@ pub const Keys = struct {
             put(b, "C");
             put(b, ih.package);
             put(b, ih.name);
-            if (b != null) put(b, &try headerHash(g, ih.table));
+            put(b, &try headerHash(g, ih.table));
             if (d < g.n_types) try roots.append(g.arena, d);
         } else if (d < g.n_types and info.array == null and info.func == null and !info.pointer) {
             put(b, &g.digest(d));

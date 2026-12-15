@@ -54,7 +54,9 @@ pub const Name = struct {
     /// `hashOf(spelling)`, worked out once where the name is made, or read with it, and
     /// carried: a link looks a name up once for each symbol that names it, and a map keyed
     /// by names never hashes one again. The scope is left out, so a name moved to another
-    /// scope keeps it.
+    /// scope keeps it. Only `init` and the fragment wire's reader make a name, and a safe
+    /// build's reader checks the hash it reads, so no lookup checks it again: a spelling
+    /// as long as a deeply nested type's would make each lookup cost its length.
     hash: u64,
 
     pub fn init(scope: []const u8, spelling: [:0]const u8) Name {
@@ -72,7 +74,6 @@ pub const Name = struct {
 };
 pub const NameContext = struct {
     pub fn hash(_: NameContext, n: Name) u64 {
-        if (std.debug.runtime_safety) std.debug.assert(n.hash == Name.hashOf(n.spelling));
         return n.hash;
     }
     pub fn eql(_: NameContext, x: Name, y: Name) bool {

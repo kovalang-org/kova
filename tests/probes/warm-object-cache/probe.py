@@ -112,8 +112,9 @@ def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixe
 
 
 def main(kova, work, variant):
-    # Each route gets its own cold cache. Bound the number of cold builds per watchdog.
-    if variant in ('system', 'sanitized'):
+    # Each route gets its own cold cache. Bound the number of cold builds per watchdog: a
+    # sanitized build compiles the runtime, so runs and builds under a sanitizer are two variants.
+    if variant in ('system', 'sanitized-run', 'sanitized-build'):
         mixed = work / 'mixed'
         write_package(mixed)
         if variant == 'system':
@@ -127,13 +128,14 @@ def main(kova, work, variant):
                 other = 'linux-arm64' if os.uname().machine == 'x86_64' else 'linux-x86_64'
                 check(kova, work, mixed, 'cross', 'clang', ['build', '--release', f'--target={other}'],
                       written=True, runs=False, runtime=True)
-        else:
+        elif variant == 'sanitized-run':
             check(kova, work, mixed, 'sanitized', 'clang', ['run', '--release', '--sanitize'], runtime=True)
             # The versioned spelling must also reuse the runtime from another temporary directory.
             clang = Path(shutil.which('clang')).resolve()
             if clang.name.startswith('clang-') and clang.name[6:].isdigit():
                 check(kova, work, mixed, 'sanitized-versioned', str(clang), ['run', '--release', '--sanitize'], runtime=True)
             check(kova, work, mixed, 'thread-sanitized', 'clang', ['run', '--release', '--sanitize=thread'], runtime=True)
+        else:
             check(kova, work, mixed, 'written-sanitized', 'clang', ['build', '--release', '--sanitize'], written=True,
                   runtime=True)
             check(kova, work, mixed, 'tests-sanitized', 'clang', ['test', '--release', '--sanitize'], runtime=True)
