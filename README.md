@@ -144,14 +144,14 @@ Method, fairness notes, step-by-step and release-build numbers, and reproduction
 
 Kova compiles straight to native code with its own backend and linker.
 
-Across all 9 single-input workloads with a hand-written C port (`sort`, `map`, `lru`, `trees`, `sieve`, `raytrace`, `nbody`, `spectralnorm`, `mandelbrot`), release builds (`kova build --release`), with Kova's runtime checks on, take less CPU time on the median workload than C, C++, Rust, Zig and Go: each of them takes 3–8% more (Zig's 3% is at the edge of the spread between rounds, 1.00–1.06×). Every program is the ordinary one in its language, with its standard library only and nothing tuned ([how the ports are written](bench/README.md#how-ports-are-written)).
+Kova's release builds (`kova build --release`), with runtime checks on, run even with Zig and Rust across all 9 single-input workloads with a hand-written C port (`sort`, `map`, `lru`, `trees`, `sieve`, `raytrace`, `nbody`, `spectralnorm`, `mandelbrot`): on the geometric mean of the workloads, Zig takes 1.00× Kova's CPU time and Rust 1.02×. C takes 7% more, C++ 14% more and Go 1.53×. Every program is the ordinary one in its language, with its standard library only and nothing tuned ([how the ports are written](bench/README.md#how-ports-are-written)).
 
-| Median of 9 workloads | Kova | C | C++ | Rust | Zig | Go |
+| Geometric mean of 9 workloads | Kova | C | C++ | Rust | Zig | Go |
 | --- | --- | --- | --- | --- | --- | --- |
-| CPU time | **1×** | 1.05× | 1.05× | 1.05× | 1.03× | 1.08× |
-| Peak memory | 1× | 0.97× | 1.19× | 1.00× | **0.35×** | 1.27× |
+| CPU time | **1×** | 1.07× | 1.14× | 1.02× | **1.00×** | 1.53× |
+| Peak memory | 1× | 0.99× | 1.05× | 0.98× | **0.44×** | 1.21× |
 
-The medians hide a wide spread: per workload, the other languages take from 0.43× Kova's CPU time (Zig's sieve, on its standard bit set) to 3.72× (Go's sort). Zig's low peak memory is mostly its programs needing no C library: on the four numeric workloads its process holds under 1 MiB where the others hold 2–4 MiB.
+Per workload the spread is wide: the other languages take from 0.43× Kova's CPU time (Zig's sieve, on its standard bit set) to 3.72× (Go's sort), and Kova is faster than each of them on 5 to 8 of the 9 workloads and slower on 1 to 3. Zig's low peak memory comes mostly from two things: its programs need no C library, so on the four numeric workloads its process holds under 1 MiB where the others hold about 2–4 MiB, and its sieve stores a bit per number where Kova's stores a byte (6.55 MiB against 48.2 MiB).
 
 Method, per-workload tables, build flags, what each language checks at run time, and variance across rounds: [HEADLINE.md](bench/results/HEADLINE.md).
 

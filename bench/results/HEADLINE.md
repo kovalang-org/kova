@@ -10,17 +10,17 @@ Every program was built and timed in this session, on one CPU. Each workload ran
 
 ## Ratios
 
-The figures to compare between machines are these: each language's CPU time relative to Kova's, all six measured on the same CPU in the same session. Absolute times, in the tables below, depend on the CPU. Each figure is the median of the workloads' ratios, the median row of [CPU time](#cpu-time); its range is the same median of their lowest and of their highest round, from [Between rounds](#between-rounds).
+The figures to compare between machines are these: each language's CPU time relative to Kova's, all six measured on the same CPU in the same session. Absolute times, in the tables below, depend on the CPU. Each figure is the geometric mean of the workloads' ratios, the last row of [CPU time](#cpu-time), so a workload at 2× Kova's time and one at 0.5× cancel out. Its range is the same mean of their lowest and of their highest round, from [Between rounds](#between-rounds). The counts say on how many workloads Kova is faster or slower in every round.
 
-- C: the median workload takes 1.05× Kova's CPU time (rounds 1.02–1.06×) across 9 workloads.
-- C++: the median workload takes 1.05× Kova's CPU time (rounds 1.02–1.07×) across 9 workloads.
-- Rust: the median workload takes 1.05× Kova's CPU time (rounds 1.03–1.06×) across 9 workloads.
-- Zig: the median workload takes 1.03× Kova's CPU time (rounds 1.00–1.06×) across 9 workloads.
-- Go: the median workload takes 1.08× Kova's CPU time (rounds 1.07–1.10×) across 9 workloads; Kova is faster on 8 of 9, slower on 1 and too close to call on 0.
+- C: 1.07× Kova's CPU time, the geometric mean of 9 workloads (rounds 1.05–1.09×); Kova is faster on 5 of 9, slower on 3 and too close to call on 1.
+- C++: 1.14× Kova's CPU time, the geometric mean of 9 workloads (rounds 1.12–1.16×); Kova is faster on 5 of 9, slower on 3 and too close to call on 1.
+- Rust: 1.02× Kova's CPU time, the geometric mean of 9 workloads (rounds 1.00–1.04×); Kova is faster on 6 of 9, slower on 2 and too close to call on 1.
+- Zig: 1.00× Kova's CPU time, the geometric mean of 9 workloads (rounds 0.98–1.02×), too close to call; Kova is faster on 6 of 9, slower on 3 and too close to call on 0.
+- Go: 1.53× Kova's CPU time, the geometric mean of 9 workloads (rounds 1.51–1.56×); Kova is faster on 8 of 9, slower on 1 and too close to call on 0.
 
 ## CPU time
 
-Each program's CPU time, the median of the 3 rounds; in brackets, that time relative to Kova's. Lower is better; the lowest in each row is bold. The median row is the median of each language's ratios over the workloads.
+Each program's CPU time, the median of the 3 rounds; in brackets, that time relative to Kova's. Lower is better; the lowest in each row is bold. The last row is the geometric mean of each language's ratios over the workloads.
 
 | Workload | Kova | C | C++ | Rust | Zig | Go |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -33,13 +33,13 @@ Each program's CPU time, the median of the 3 rounds; in brackets, that time rela
 | `nbody` | 307 ms<br>(1×) | 267 ms<br>(0.87×) | 270 ms<br>(0.88×) | 186 ms<br>(0.61×) | **178 ms**<br>(0.58×) | 290 ms<br>(0.95×) |
 | `spectralnorm` | **477 ms**<br>(1×) | 484 ms<br>(1.01×) | 512 ms<br>(1.07×) | 510 ms<br>(1.07×) | 489 ms<br>(1.02×) | 509 ms<br>(1.07×) |
 | `mandelbrot` | 523 ms<br>(1×) | **499 ms**<br>(0.95×) | 507 ms<br>(0.97×) | 545 ms<br>(1.04×) | 512 ms<br>(0.98×) | 549 ms<br>(1.05×) |
-| Median | **1×** | 1.05× | 1.05× | 1.05× | 1.03× | 1.08× |
+| Geometric mean | **1×** | 1.07× | 1.14× | 1.02× | **1.00×** | 1.53× |
 
 Differences under 2% are within the spread between rounds: see [Between rounds](#between-rounds).
 
 ## Peak memory
 
-Each program's peak resident memory (max RSS), the median of the 3 rounds; in brackets, relative to Kova's. Lower is better; the lowest in each row is bold. Where every program of a workload stays under 4 MiB, it holds almost no data and its peak is the process's own baseline (loader, C library, stack): those workloads share one row, with each language's lowest and highest value and ratio. Kova, Zig and Go programs are linked statically; C, C++ and Rust programs load the C library (and C++ its standard library) at startup, which adds to their baseline. The median row counts every workload.
+Each program's peak resident memory (max RSS), the median of the 3 rounds; in brackets, relative to Kova's. Lower is better; the lowest in each row is bold. Where every program of a workload stays under 4 MiB, it holds almost no data and its peak is the process's own baseline (loader, C library, stack): those workloads share one row, with each language's lowest and highest value and ratio. Kova, Zig and Go programs are linked statically; C, C++ and Rust programs load the C library (and C++ its standard library) at startup, which adds to their baseline. The geometric mean counts every workload.
 
 | Workload | Kova | C | C++ | Rust | Zig | Go |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Each program's peak resident memory (max RSS), the median of the 3 rounds; in br
 | `nbody` | 2.19 MiB<br>(1×) | 2.05 MiB<br>(0.94×) | 4.12 MiB<br>(1.89×) | 2.06 MiB<br>(0.94×) | **0.723 MiB**<br>(0.33×) | 1.83 MiB<br>(0.84×) |
 | `spectralnorm` | 2.25 MiB<br>(1×) | 2.12 MiB<br>(0.94×) | 4.11 MiB<br>(1.83×) | 2.14 MiB<br>(0.95×) | **0.766 MiB**<br>(0.34×) | 2.02 MiB<br>(0.90×) |
 | `raytrace`, `mandelbrot` | 2.18–2.19 MiB<br>(1×) | 2.05–2.11 MiB<br>(0.94–0.97×) | 3.83–3.86 MiB<br>(1.75–1.77×) | 2.14–2.18 MiB<br>(0.97–1.01×) | 0.723–0.770 MiB<br>(0.33–0.36×) | 2.04–3.11 MiB<br>(0.93–1.43×) |
-| Median | 1× | 0.97× | 1.19× | 1.00× | **0.35×** | 1.27× |
+| Geometric mean | 1× | 0.99× | 1.05× | 0.98× | **0.44×** | 1.21× |
 
 ## How it was built and run
 

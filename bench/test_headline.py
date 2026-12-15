@@ -107,25 +107,28 @@ class HeadlineTest(unittest.TestCase):
                       'Every table uses this set, chosen by which ports exist, not by any result.', text)
         self.assertIn('CPU time (user plus system, not wall time)', text)
         # Each cell: the median and its ratio to Kova's, Kova 1×; the lowest value of a row bold, ties included; the
-        # median row the median of each lane's ratios, the lowest bold.
+        # last row the geometric mean of each lane's ratios, the lowest bold. Go's 1.80× and 0.90× give 1.27×.
         self.assertIn('| Workload | Kova | C | Rust | Go |\n| --- | --- | --- | --- | --- |\n'
                       '| `nbody` | 1,110 ms<br>(1×) | **1,000 ms**<br>(0.90×) | 1,110 ms<br>(1.00×) | 2,000 ms<br>(1.80×) |\n'
                       '| `sort` | 1,000 ms<br>(1×) | 1,000 ms<br>(1.00×) | 1,000 ms<br>(1.00×) | **900 ms**<br>(0.90×) |\n'
-                      '| Median | 1× | **0.95×** | 1.00× | 1.35× |', text)
+                      '| Geometric mean | 1× | **0.95×** | 1.00× | 1.27× |', text)
         self.assertIn('Lower is better', text)
         self.assertIn('Differences under 2% are within the spread between rounds', text)
         # One workload under 4 MiB keeps its own row.
         self.assertIn('| `nbody` | 2.15 MiB<br>(1×) | **2.05 MiB**<br>(0.95×) | 2.25 MiB<br>(1.05×) | 2.93 MiB<br>(1.36×) |\n'
                       '| `sort` | 126 MiB<br>(1×) | **115 MiB**<br>(0.91×) | 116 MiB<br>(0.92×) | 254 MiB<br>(2.02×) |\n'
-                      '| Median | 1× | **0.93×** | 0.98× | 1.69× |', text)
+                      '| Geometric mean | 1× | **0.93×** | 0.98× | 1.66× |', text)
         # Between rounds: two decimals, ranges rounded outwards (0.893–0.909 → 0.89–0.91), the verdict Kova's.
         self.assertIn('| `nbody` | 0.89–0.91×<br>Kova slower | 0.98–1.02×<br>too close to call | 1.78–1.82×<br>Kova faster |',
                       text)
-        self.assertIn("- C: the median workload takes 0.95× Kova's CPU time (rounds 0.94–0.96×) across 2 workloads.", text)
+        # Every figure counts the rows Kova wins and loses.
+        self.assertIn("- C: 0.95× Kova's CPU time, the geometric mean of 2 workloads (rounds 0.94–0.96×); Kova is faster "
+                      "on 0 of 2, slower on 1 and too close to call on 1.", text)
         # Rounds straddling 1.0× make the figure too close to call, not a bare ratio.
-        self.assertIn("- Rust: the median workload takes 1.00× Kova's CPU time (rounds 0.98–1.02×) across 2 workloads, "
-                      "too close to call.", text)
-        self.assertIn('Kova is faster on 1 of 2, slower on 1 and too close to call on 0.', text)
+        self.assertIn("- Rust: 1.00× Kova's CPU time, the geometric mean of 2 workloads (rounds 0.98–1.02×), too close "
+                      "to call; Kova is faster on 0 of 2, slower on 0 and too close to call on 2.", text)
+        self.assertIn("- Go: 1.27× Kova's CPU time, the geometric mean of 2 workloads (rounds 1.26–1.29×); Kova is "
+                      "faster on 1 of 2, slower on 1 and too close to call on 0.", text)
         # One C command builds every row.
         self.assertIn('- C: `clang --no-default-config -march=x86-64 -std=gnu11 -O2 -ffp-contract=off -lm`\n', text)
         self.assertIn('- Rust: `cargo build --release` with `RUSTFLAGS=-Ctarget-cpu=x86-64` (`nbody-main`)', text)
@@ -173,9 +176,14 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('| Workload | Kova | C | C++ | Rust | Zig | Go |\n| --- | --- | --- | --- | --- | --- | --- |\n'
                       '| `nbody` | 1,110 ms<br>(1×) | **1,000 ms**<br>(0.90×) | **1,000 ms**<br>(0.90×) | 1,110 ms<br>(1.00×) '
                       '| 1,200 ms<br>(1.08×) | 2,000 ms<br>(1.80×) |', text)
-        self.assertIn('| Median of 2 workloads | Kova | C | C++ | Rust | Zig | Go |', headline.readme_summary(data))
-        self.assertIn("- C++: the median workload takes 0.95× Kova's CPU time", text)
-        self.assertIn("- Zig: the median workload takes 1.14× Kova's CPU time", text)
+        self.assertEqual(headline.readme_summary(data),
+                         '| Geometric mean of 2 workloads | Kova | C | C++ | Rust | Zig | Go |\n'
+                         '| --- | --- | --- | --- | --- | --- | --- |\n'
+                         '| CPU time | 1× | **0.95×** | **0.95×** | 1.00× | 1.14× | 1.27× |\n'
+                         '| Peak memory | 1× | **0.93×** | 1.19× | 0.98× | 1.19× | 1.66× |')
+        self.assertIn("- C++: 0.95× Kova's CPU time, the geometric mean of 2 workloads", text)
+        self.assertIn("- Zig: 1.14× Kova's CPU time, the geometric mean of 2 workloads (rounds 1.12–1.15×); Kova is "
+                      "faster on 2 of 2, slower on 0 and too close to call on 0.", text)
         self.assertIn('| Workload | C / Kova | C++ / Kova | Rust / Kova | Zig / Kova | Go / Kova |', text)
         self.assertIn('in Kova and in hand-written C, C++, Rust, Zig and Go, on all 2', text)
         self.assertIn('all six measured on the same CPU', text)
@@ -247,7 +255,7 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('Not in the Go figure (a lane failed or was not comparable): `sort-main`.', text)
         # Without Go, three lanes tie for the lowest: each is bold.
         self.assertIn('| `sort` | **1,000 ms**<br>(1×) | **1,000 ms**<br>(1.00×) | **1,000 ms**<br>(1.00×) | — |', text)
-        self.assertIn('| Median | 1× | **0.95×** | 1.00× | 1.80× |', text)
+        self.assertIn('| Geometric mean | 1× | **0.95×** | 1.00× | 1.80× |', text)
 
     def test_small_workloads_share_a_memory_row(self):
         data = receipt()
@@ -257,7 +265,7 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('those workloads share one row', text)
         self.assertIn('| `nbody`, `sort` | 1.26–2.15 MiB<br>(1×) | 1.15–2.05 MiB<br>(0.91–0.96×) | '
                       '1.16–2.25 MiB<br>(0.92–1.05×) | 2.54–2.93 MiB<br>(1.36–2.02×) |\n'
-                      '| Median | 1× | **0.93×** | 0.98× | 1.69× |', text)
+                      '| Geometric mean | 1× | **0.93×** | 0.98× | 1.66× |', text)
 
     def test_smoke_lists_output_checks_without_figures(self):
         data = receipt()
@@ -270,7 +278,7 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('**Untimed check (`--smoke`): no figures.**', text)
         self.assertIn('output checked once in this session, without timing.', text)
         self.assertIn('| `sort-main` | pass | pass | failed | pass |', text)
-        self.assertNotIn('median workload', text)
+        self.assertNotIn('geometric mean of', text)
         self.assertNotIn('## CPU time', text)
         self.assertNotIn('## Between rounds', text)
 
@@ -304,7 +312,7 @@ class HeadlineTest(unittest.TestCase):
         page = (BENCH / 'results/HEADLINE.md').read_text()
         data = read_receipt(path)
         self.assertEqual(headline.render(data), page)
-        # The project README quotes the median summary table.
+        # The project README quotes the summary table.
         readme = (BENCH.parent / 'README.md').read_text()
         self.assertIn(headline.readme_summary(data), readme)
 
@@ -363,13 +371,15 @@ class HeadlineTest(unittest.TestCase):
             return dict(config=dict(reps=len(rows[0])), prepare=dict(rows={f'r{i}': {} for i in range(len(rows))}),
                         results={f'r{i}': dict(samples=samples(r), errors={}, spread=[{}]) for i, r in enumerate(rows)})
 
-        # Three rows fast in two rounds each, each in another round; every round's own median is 1.00×, while the
-        # median row is 0.88×. The range is the same median of the rows' lowest and highest rounds.
+        # Three rows fast in two rounds each, each in another round; every round's own mean is 0.88^(2/5) = 0.950×,
+        # while the figure is 0.88^(3/5) = 0.926×. The range is the same mean of the rows' lowest and highest rounds.
         noisy = [(1, .88, .88), (.88, 1, .88), (.88, .88, 1), (1, 1, 1), (1, 1, 1)]
         c = headline.comparison(data(noisy), 'c-handwritten')
-        self.assertEqual((round(c['median'], 6), *(round(v, 6) for v in c['spread'])), (.88, .88, 1))
-        self.assertEqual(headline.figure(c, 'C'), "C: the median workload takes 0.88× Kova's CPU time (rounds "
-                                                  "0.88–1.00×) across 5 workloads, too close to call.")
+        self.assertEqual((round(c['mean'], 6), *(round(v, 6) for v in c['spread'])),
+                         (round(.88 ** .6, 6), round(.88 ** .6, 6), 1))
+        self.assertEqual(headline.figure(c, 'C'), "C: 0.93× Kova's CPU time, the geometric mean of 5 workloads "
+                                                  "(rounds 0.92–1.00×), too close to call; Kova is faster on 0 of 5, "
+                                                  "slower on 0 and too close to call on 5.")
         rng = random.Random(1)
         for _ in range(500):
             reps, n = rng.randint(3, 5), rng.randint(1, 9)
@@ -377,8 +387,8 @@ class HeadlineTest(unittest.TestCase):
             receipt_['results'] = {k: dict(r, samples=[dict(s, cpu_us=round(s['cpu_us'] * rng.uniform(.8, 1.2)))
                                                        for s in r['samples']]) for k, r in receipt_['results'].items()}
             c = headline.comparison(receipt_, 'c-handwritten')
-            self.assertLessEqual(c['spread'][0], c['median'] + 1e-12)
-            self.assertLessEqual(c['median'], c['spread'][1] + 1e-12)
+            self.assertLessEqual(c['spread'][0], c['mean'] + 1e-12)
+            self.assertLessEqual(c['mean'], c['spread'][1] + 1e-12)
 
 
 class HeadlineRunTest(unittest.TestCase):

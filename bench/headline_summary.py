@@ -4,7 +4,7 @@ context. `bench.py --headline` measures; `render()` turns its receipt into HEADL
 from math import ceil, floor, log10
 import os
 from pathlib import Path
-from statistics import median
+from statistics import geometric_mean, median
 
 from common import chosen, memory, stalls, uptime
 from references import cpu_model
@@ -158,10 +158,10 @@ def provenance(kova):
 
 
 def comparison(data, lane):
-    """Per row: the lane's time against Kova's (median and per round). Over complete rows: the median of the rows'
-    ratios, the figure (the CPU table's median row), and its range, the same median of the rows' lowest and of their
-    highest round. A row's ratio of medians lies within its rounds' range, and a median never falls as its inputs rise,
-    so the figure always lies within its range; the median of each round alone need not contain it."""
+    """Per row: the lane's time against Kova's (median and per round). Over complete rows: the geometric mean of the
+    rows' ratios, the figure (the CPU table's last row), and its range, the same mean of the rows' lowest and of their
+    highest round. A row's ratio of medians lies within its rounds' range, and a geometric mean never falls as its
+    inputs rise, so the figure always lies within its range; the mean of each round alone need not contain it."""
     reps = data['config']['reps']
     rows, missing = [], []
     for key in data['prepare']['rows']:
@@ -175,8 +175,9 @@ def comparison(data, lane):
         rows.append(dict(key=key, ratio=cpu[1] / cpu[0], rounds=rounds))
     if not rows:
         return dict(rows=rows, missing=missing)
-    return dict(rows=rows, missing=missing, median=median(r['ratio'] for r in rows),
-                spread=(median(min(r['rounds']) for r in rows), median(max(r['rounds']) for r in rows)))
+    return dict(rows=rows, missing=missing, mean=geometric_mean(r['ratio'] for r in rows),
+                spread=(geometric_mean(min(r['rounds']) for r in rows),
+                        geometric_mean(max(r['rounds']) for r in rows)))
 
 
 def verdict(low, high):
@@ -226,9 +227,9 @@ def row_cells(values, fmt, lanes, base='native'):
             for lane in lanes]
 
 
-def median_cells(table, lanes):
-    """The median row: each lane's median ratio to Kova over the rows with both; the lowest bold."""
-    ratios = {lane: median(v[lane] / v['native'] for v in table.values() if lane in v and 'native' in v)
+def mean_cells(table, lanes):
+    """The summary row: each lane's geometric mean ratio to Kova over the rows with both; the lowest bold."""
+    ratios = {lane: geometric_mean(v[lane] / v['native'] for v in table.values() if lane in v and 'native' in v)
               for lane in lanes if any(lane in v and 'native' in v for v in table.values())}
     best = min(ratios.values(), default=None)
     return ['—' if r is None else (f'**{text}**' if x(r) == x(best) else text)
@@ -240,21 +241,22 @@ def head(lanes, first='Workload'):
 
 
 def cpu_table(data):
-    """CPU time per workload and lane, ratios to Kova, and the median row."""
+    """CPU time per workload and lane, ratios to Kova, and the geometric mean row."""
     lanes, table = receipt_lanes(data), medians(data, 'cpu_us')
     lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, lambda us: f'{us / 1000:,.0f} ms', lanes)) + ' |'
              for key, v in table.items()]
-    return '\n'.join([head(lanes), *lines, '| Median | ' + ' | '.join(median_cells(table, lanes)) + ' |'])
+    return '\n'.join([head(lanes), *lines, '| Geometric mean | ' + ' | '.join(mean_cells(table, lanes)) + ' |'])
 
 
 def readme_summary(data):
-    """Median CPU time and peak memory ratios to Kova across all workloads: the table the project README quotes."""
+    """Geometric mean CPU time and peak memory ratios to Kova across all workloads: the table the project README
+    quotes."""
     lanes = receipt_lanes(data)
-    cpu = median_cells(medians(data, 'cpu_us'), lanes)
-    mem = median_cells(medians(data, 'max_rss_kib'), lanes)
+    cpu = mean_cells(medians(data, 'cpu_us'), lanes)
+    mem = mean_cells(medians(data, 'max_rss_kib'), lanes)
     n = len(data['prepare']['rows'])
     return '\n'.join([
-        head(lanes, f'Median of {n} workloads'),
+        head(lanes, f'Geometric mean of {n} workloads'),
         '| CPU time | ' + ' | '.join(cpu) + ' |',
         '| Peak memory | ' + ' | '.join(mem) + ' |',
     ])
@@ -266,7 +268,7 @@ def mib(kib):
 
 def memory_table(data):
     """Peak memory (max RSS) per workload and lane, like cpu_table; the rows where every lane stays under
-    SMALL_RSS_KIB share one row of ranges. The median row counts each workload."""
+    SMALL_RSS_KIB share one row of ranges. The geometric mean row counts each workload."""
     lanes, table = receipt_lanes(data), medians(data, 'max_rss_kib')
     small = [key for key, v in table.items() if len(v) == len(lanes) and max(v.values()) < SMALL_RSS_KIB]
     small = small if len(small) > 1 else []
@@ -280,7 +282,7 @@ def memory_table(data):
             cells.append(f'{sig(min(values) / 1024)}–{mib(max(values))}<br>('
                          + ('1×' if lane == 'native' else span(min(ratios), max(ratios))) + ')')
         lines.append(f'| {", ".join(name(key) for key in small)} | ' + ' | '.join(cells) + ' |')
-    return '\n'.join([head(lanes), *lines, '| Median | ' + ' | '.join(median_cells(table, lanes)) + ' |']), small
+    return '\n'.join([head(lanes), *lines, '| Geometric mean | ' + ' | '.join(mean_cells(table, lanes)) + ' |']), small
 
 
 def between_rounds(data):
@@ -300,7 +302,8 @@ def between_rounds(data):
 
 
 def ratios(data):
-    """The lead section: each language's median CPU time ratio to Kova's, with its range over the rounds."""
+    """The lead section: each language's geometric mean CPU time ratio to Kova's, with its range over the rounds and
+    its wins and losses."""
     comps = {lane: comparison(data, lane) for lane in receipt_lanes(data)[1:]}
     notes = [figure(c, NAMES[lane]) for lane, c in comps.items()]
     notes += [f'Not in the {NAMES[lane]} figure (a lane failed or was not comparable): {rows_text(c["missing"], None)}.'
@@ -309,28 +312,28 @@ def ratios(data):
             'The figures to compare between machines are these: each language\'s CPU time relative to Kova\'s, all '
             f'{WORDS[len(comps) + 1]} '
             'measured on the same CPU in the same session. Absolute times, in the tables below, depend on the CPU. Each '
-            'figure is the median of the workloads\' ratios, the median row of [CPU time](#cpu-time); its range is the '
-            'same median of their lowest and of their highest round, from [Between rounds](#between-rounds).',
+            'figure is the geometric mean of the workloads\' ratios, the last row of [CPU time](#cpu-time), so a '
+            'workload at 2× Kova\'s time and one at 0.5× cancel out. Its range is the same mean of their lowest and of '
+            'their highest round, from [Between rounds](#between-rounds). The counts say on how many workloads Kova is '
+            'faster or slower in every round.',
             '\n'.join(f'- {n}' for n in notes)]
 
 
 def figure(c, other):
-    """A lane's median against Kova with its range over the rounds; too close to call where that range straddles
-    1.0×."""
-    if 'median' not in c:
+    """A lane's geometric mean against Kova with its range over the rounds, too close to call where that range
+    straddles 1.0×; then the rows where Kova is faster, slower and too close to call."""
+    if 'mean' not in c:
         return f'{other}: no figure, no workload has complete Kova and {other} measurements.'
     low, high = c['spread']
     n = len(c['rows'])
-    text = (f'{other}: the median workload takes {x(c["median"])} Kova\'s CPU time (rounds {span(low, high)}) across '
-            f'{n} workload{"s" * (n != 1)}')
+    text = (f'{other}: {x(c["mean"])} Kova\'s CPU time, the geometric mean of {n} workload{"s" * (n != 1)} '
+            f'(rounds {span(low, high)})')
     if verdict(low, high) == 'too close to call':
         text += ', too close to call'
-    if other == 'Go':
-        counts = {v: sum(verdict(min(r['rounds']), max(r['rounds'])) == v for r in c['rows'])
-                  for v in ('Kova faster', 'Kova slower', 'too close to call')}
-        text += (f'; Kova is faster on {counts["Kova faster"]} of {n}, slower on {counts["Kova slower"]} and too '
-                 f'close to call on {counts["too close to call"]}')
-    return text + '.'
+    counts = {v: sum(verdict(min(r['rounds']), max(r['rounds'])) == v for r in c['rows'])
+              for v in ('Kova faster', 'Kova slower', 'too close to call')}
+    return text + (f'; Kova is faster on {counts["Kova faster"]} of {n}, slower on {counts["Kova slower"]} and too '
+                   f'close to call on {counts["too close to call"]}.')
 
 
 def builds(prep, lanes):
@@ -461,8 +464,8 @@ def render(data):
         memory, small = memory_table(data)
         parts += [*ratios(data), '## CPU time',
                   f'Each program\'s CPU time, the median of the {conf["reps"]} rounds; in brackets, that time relative '
-                  'to Kova\'s. Lower is better; the lowest in each row is bold. The median row is the median of each '
-                  'language\'s ratios over the workloads.', cpu_table(data),
+                  'to Kova\'s. Lower is better; the lowest in each row is bold. The last row is the geometric mean of '
+                  'each language\'s ratios over the workloads.', cpu_table(data),
                   'Differences under 2% are within the spread between rounds: see [Between rounds](#between-rounds).',
                   '## Peak memory',
                   f'Each program\'s peak resident memory (max RSS), the median of the {conf["reps"]} rounds; in '
@@ -471,7 +474,7 @@ def render(data):
                      'data and its peak is the process\'s own baseline (loader, C library, stack): those workloads '
                      'share one row, with each language\'s lowest and highest value and ratio. ' if small else '')
                   + (linking(lanes) if small and {'cpp', 'zig-port'} & set(lanes) else '')
-                  + 'The median row counts every workload.', memory]
+                  + 'The geometric mean counts every workload.', memory]
     lines = []
     for lane, commands in builds(prep, lanes).items():
         lines += [f'- {NAMES[lane]}: {command}' + ('' if keys == every else f' ({rows_text(keys, every)})')
