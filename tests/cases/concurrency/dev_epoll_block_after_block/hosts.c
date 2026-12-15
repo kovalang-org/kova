@@ -6,7 +6,7 @@
 #include "c.h"
 
 // The program's own export, which C calls by name: it takes no `io` here.
-int32_t kept_blocks(uint32_t rounds);
+int32_t run_blocks(uint32_t rounds);
 
 int fork_child(void) {
     return fork();
@@ -23,7 +23,7 @@ int wait_child(int pid) {
 }
 
 static void *host(void *arg) {
-    return kept_blocks((uint32_t)(uintptr_t)arg) == 0 ? NULL : arg;
+    return run_blocks((uint32_t)(uintptr_t)arg) == 0 ? NULL : arg;
 }
 
 // One at a time, each thread often has the `pthread_t` of the one before, which ended.
