@@ -1,0 +1,182 @@
+import std
+import std::math
+import std::mem
+import std::stderr
+import std::stdout
+import std::time
+
+// edit: pairs of runs of a random text over four letters, each run 2,000 to 5,000 bytes long.
+const TEXT_BYTES: usize = 65_536
+const PAIRS: usize = 10
+const RUN_MIN: usize = 2_000
+const RUN_SPREAD: u32 = 3_001
+// life: a square grid of bytes, 1 alive and 0 dead, with a dead border.
+const SIDE: usize = 1_024
+const GENERATIONS: usize = 30
+// bfs: each node has 0 to 16 edges to random nodes, 8 on average.
+const NODES: u32 = 1_048_576
+const MAX_DEGREE: u32 = 16
+const SOURCES: usize = 2
+const UNSEEN: u32 = u32.MAX
+const USAGE: String = "usage: index_loops edit|life|bfs\n"
+
+// Marsaglia's xorshift32: the same numbers, from the same seed, in every language.
+struct Xorshift {
+    state: u32,
+}
+
+fn (gen: mut Xorshift)->next() u32 {
+    gen.state ^= gen.state << 13
+    gen.state ^= gen.state >> 17
+    gen.state ^= gen.state << 5
+    return gen.state
+}
+
+// Levenshtein distance: the fewest byte insertions, deletions and substitutions that turn `a` into `b`, from two
+// rows of the table.
+fn distance(a: []u8, b: []u8) usize {
+    var prev = List<usize>.new()
+    prev->reserve(b.len() + 1)
+    for j in 0..=b.len() {
+        prev->push(j)
+    }
+    var cur = List<usize>.filled(b.len() + 1, 0)
+    for i, ca in a {
+        cur[0] = i + 1
+        for j in 1..=b.len() {
+            let left: usize = j - 1
+            let cost: usize = usize(ca != b[left])
+            cur[j] = math::min(math::min(prev[j], cur[left]) + 1, prev[left] + cost)
+        }
+        mem::swap(mut prev, mut cur)
+    }
+    return prev[b.len()]
+}
+
+// One generation of Conway's Game of Life: writes `grid`'s next generation into `next` and returns how many cells
+// are alive in it. Cells on the border stay dead.
+fn step(grid: []u8, next: mut []u8, width: usize) usize {
+    var alive: usize = 0
+    for y in 1..<(grid.len() / width - 1) {
+        let row: usize = y * width
+        for x in 1..<(width - 1) {
+            let i: usize = row + x
+            let neighbours: u8 = (
+                grid[i - width - 1]
+                + grid[i - width]
+                + grid[i - width + 1]
+                + grid[i - 1]
+                + grid[i + 1]
+                + grid[i + width - 1]
+                + grid[i + width]
+                + grid[i + width + 1]
+            )
+            let cell: u8 = u8(neighbours == 3 || (neighbours == 2 && grid[i] == 1))
+            next[i] = cell
+            alive += usize(cell)
+        }
+    }
+    return alive
+}
+
+// Breadth-first search of a graph in compressed sparse row form: node `u`'s edges go to
+// `targets[offsets[u]..<offsets[u + 1]]`. Returns the sum of the distances from `source` to every node it reaches.
+fn bfs(offsets: []u32, targets: []u32, source: u32) u64 {
+    let nodes: usize = offsets.len() - 1
+    var dist = List<u32>.filled(nodes, UNSEEN)
+    var queue = List<u32>.new()
+    queue->reserve(nodes)
+    dist[usize(source)] = 0
+    queue->push(source)
+    var total: u64 = 0
+    var head: usize = 0
+    for head < queue.len() {
+        let u: usize = usize(queue[head])
+        head += 1
+        let d: u32 = dist[u] + 1
+        for v in targets[usize(offsets[u])..<usize(offsets[u + 1])] {
+            let entry: mut u32 = mut dist[usize(v)]
+            if entry == UNSEEN {
+                entry.* = d
+                total += u64(d)
+                queue->push(v)
+            }
+        }
+    }
+    return total
+}
+
+// Folds one result into the checksum.
+fn mix(check: u64, result: u64) u64 {
+    return check *% 31 +% result
+}
+
+// `main edit|life|bfs`: makes that kernel's input, runs it, then prints a checksum of every result and the
+// nanoseconds the kernel took.
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 2 {
+        stderr::print(USAGE, io)
+        return 2
+    }
+    let kernel: String = args[1]
+    var random = Xorshift{ state: 2463534242 }
+    var check: u64 = 0
+    let nanos: i64
+    // No result is reused: each pair of runs, each generation and each source is new input.
+    if kernel == "edit" {
+        var text = List<u8>.new()
+        text->reserve(TEXT_BYTES)
+        for _ in 0..<TEXT_BYTES {
+            text->push('a' + u8(random->next() % 4))
+        }
+        let start: std::Instant = time::monotonic(io)
+        for _ in 0..<PAIRS {
+            let a_len: usize = RUN_MIN + usize(random->next() % RUN_SPREAD)
+            let b_len: usize = RUN_MIN + usize(random->next() % RUN_SPREAD)
+            let a_at: usize = usize(random->next()) % (TEXT_BYTES - a_len)
+            let b_at: usize = usize(random->next()) % (TEXT_BYTES - b_len)
+            check = mix(
+                check,
+                u64(distance(text[a_at..<(a_at + a_len)], text[b_at..<(b_at + b_len)])),
+            )
+        }
+        nanos = (time::monotonic(io) - start) / 1ns
+    } else if kernel == "life" {
+        var grid = List<u8>.filled(SIDE * SIDE, 0)
+        for y in 1..<(SIDE - 1) {
+            for x in 1..<(SIDE - 1) {
+                grid[y * SIDE + x] = u8(random->next() >> 31)
+            }
+        }
+        var next = List<u8>.filled(SIDE * SIDE, 0)
+        let start: std::Instant = time::monotonic(io)
+        for _ in 0..<GENERATIONS {
+            check = mix(check, u64(step(grid, mut next, SIDE)))
+            mem::swap(mut grid, mut next)
+        }
+        nanos = (time::monotonic(io) - start) / 1ns
+    } else if kernel == "bfs" {
+        var offsets = List<u32>.new()
+        var targets = List<u32>.new()
+        offsets->reserve(usize(NODES) + 1)
+        targets->reserve(usize(NODES) * usize(MAX_DEGREE / 2))
+        offsets->push(0)
+        for _ in 0..<NODES {
+            let degree: u32 = random->next() % (MAX_DEGREE + 1)
+            for _ in 0..<degree {
+                targets->push(random->next() % NODES)
+            }
+            offsets->push(u32(targets.len()))
+        }
+        let start: std::Instant = time::monotonic(io)
+        for _ in 0..<SOURCES {
+            check = mix(check, bfs(offsets, targets, random->next() % NODES))
+        }
+        nanos = (time::monotonic(io) - start) / 1ns
+    } else {
+        stderr::print(USAGE, io)
+        return 2
+    }
+    try stdout::print("${check} ${nanos}\n", io)
+    return 0
+}

@@ -147,14 +147,15 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 51)
+        self.assertEqual(len(rows), 54)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 37)
+        self.assertEqual(len(quick), 40)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
                       'byte_hash/order', 'byte_hash/shifts', 'num_text/prices', 'num_text/roundtrip',
-                      *(f'int_loops/{k}' for k in ('sum', 'dot', 'histogram', 'prefix', 'adler'))}
+                      *(f'int_loops/{k}' for k in ('sum', 'dot', 'histogram', 'prefix', 'adler')),
+                      *(f'index_loops/{k}' for k in ('edit', 'life', 'bfs'))}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])

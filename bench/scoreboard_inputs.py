@@ -70,12 +70,17 @@ STANDALONE_OUTPUTS = {
                                       ('histogram', 16742348716246500656, 1_000 * 262_144),
                                       ('prefix', 17522968415890804372, 10_000 * 32_768),
                                       ('adler', 10019365163226436660, 2_000 * 262_144))},
+    # Work is table cells filled (edit), cells stepped (life) and edges scanned from all sources (bfs).
+    **{f'index_loops/{kernel}': dict(kind='timed-checksum', argv=[kernel], checksum=checksum, work=work)
+       for kernel, checksum, work in (('edit', 12874104744250343, 111_073_406),
+                                      ('life', 17273188149332551775, 30 * 1_022 * 1_022),
+                                      ('bfs', 235740478, 2 * 8_383_393))},
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
     STANDALONE_PACKAGES.setdefault(key.split('/')[0].removesuffix('-main'), []).append(key)
 # Workloads that also measure the same Kova package with release checks off.
-UNCHECKED = ('int_loops',)
+UNCHECKED = ('int_loops', 'index_loops')
 UNCHECKED_LANE = 'kova-unchecked'
 # Workloads with a live handwritten C runtime target: aim, maximum (Kova CPU / C CPU).
 C_CPU_TARGETS = {'raytrace-main': (1.5, 2.0)}
@@ -103,6 +108,7 @@ HANDWRITTEN = {
     'byte_hash': '18a967acc97dd7af174004daec606b5267f7b2e927323b09c20090bf344935bf',
     'num_text': 'c72b6701b9571f741296306d34899d7a4c8573eccbe467ce9f77ca692249dfbf',
     'int_loops': '56b3364f8d3d3bbdda9f9984c9a237cefdeb01195702d3ed6d1d1f335b3c9e83',
+    'index_loops': 'b29c54164c052079b665bf5a28b6038490d295da2c37fe30eb0a9946ea4549be',
 }
 # Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
 # for a newer CPU.
