@@ -155,6 +155,14 @@ class BaselinePairTest(unittest.TestCase):
         for key in rows:
             self.assertEqual(actions[key], dict(action=bp.inputs.action(None, None, key), seed={}))
 
+    def test_string_keys_is_unpaired_before_string_builders_and_sort_by(self):
+        rows = ['string_keys/count', 'string_keys/sort']
+        self.assertEqual(bp.selection(['string_keys']), (rows, ['string_keys']))
+        conf = dict(config(), rows=rows, builds=['string_keys'])
+        with patch.object(bp, 'predates', return_value=True):
+            skipped, runtime, builds = bp.unpaired(conf)
+        self.assertEqual((list(skipped), runtime, builds), (['string_keys'], [], []))
+
     def test_release_cpu_weights_each_program_once_and_excludes_build_scale(self):
         with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
             out = Path(folder)

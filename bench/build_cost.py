@@ -55,6 +55,7 @@ KOVA_EDITS = {
     'num_text': ('src/main.kova', 'const PRICE_LINES: usize = 4_000_000', 'const PRICE_LINES: usize = 4_000_001'),
     'int_loops': ('src/main.kova', 'const SUM_PASSES: usize = 20_000', 'const SUM_PASSES: usize = 20_001'),
     'index_loops': ('src/main.kova', 'const PAIRS: usize = 10', 'const PAIRS: usize = 11'),
+    'string_keys': ('src/main.kova', 'const SORT_PASSES: usize = 8', 'const SORT_PASSES: usize = 10'),
     'frontend': ('src/main.kova', 'usize(u32.MAX)', 'usize(u32.MAX - 1)'),
     'lox': ('src/interpreter.kova', 'Io) Value!Fault {\n    if id == 0 {', 'Io) Value!Fault {\n    if id < 1 {'),
     'loc': ('src/main.kova', 'name == "zig-out"', 'name == "zig-result"'),

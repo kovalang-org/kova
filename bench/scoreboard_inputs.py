@@ -75,6 +75,11 @@ STANDALONE_OUTPUTS = {
        for kernel, checksum, work in (('edit', 12874104744250343, 111_073_406),
                                       ('life', 17273188149332551775, 30 * 1_022 * 1_022),
                                       ('bfs', 235740478, 2 * 8_383_393))},
+    # The input and result digests precede the kernel time. Work is tokens counted or distinct entries sorted.
+    'string_keys/count': dict(kind='timed-checksum', argv=['count'], work=20_000_000,
+                              checksum='9719311799121192162 17089258235630426689'),
+    'string_keys/sort': dict(kind='timed-checksum', argv=['sort'], work=793_180,
+                             checksum='6619222625727800190 16471908714236941330'),
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
@@ -109,6 +114,7 @@ HANDWRITTEN = {
     'num_text': 'c72b6701b9571f741296306d34899d7a4c8573eccbe467ce9f77ca692249dfbf',
     'int_loops': '56b3364f8d3d3bbdda9f9984c9a237cefdeb01195702d3ed6d1d1f335b3c9e83',
     'index_loops': 'b29c54164c052079b665bf5a28b6038490d295da2c37fe30eb0a9946ea4549be',
+    'string_keys': '55cce710ac033f55822289bdadd543f8e29a1a75db2597ae45fcc1bdb57424c5',
 }
 # Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
 # for a newer CPU.
