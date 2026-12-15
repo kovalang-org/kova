@@ -779,6 +779,7 @@ const Lanes = struct {
 fn splice(g: *G.Graph, parent: *R.Map, strings: A, cut: Cut) A.Error!void {
     const v = cut.variant;
     const callee = &v.g;
+    g.checks = g.checks and callee.checks;
     const site = cut.call.site;
     const m = try R.Map.init(g.a, callee);
     var map = m;

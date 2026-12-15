@@ -749,6 +749,11 @@ pub const Graph = struct {
     current: ?Block = null,
     sanitize: Sanitizer = .none,
     trace: Trace = .none,
+    /// False in a release build with checks off: `check` emits no language
+    /// check, so overflow wraps and a division, shift or conversion may
+    /// lack its witness (a failed check is undefined there). A splice keeps
+    /// it false if either side is.
+    checks: bool = true,
     /// Ordinary development bodies keep small fixed word copies whole in
     /// the graph; selection can still forward their individual word accesses.
     compact_copies: bool = false,
@@ -862,15 +867,23 @@ pub const Graph = struct {
         g.current = null;
     }
 
+    /// A language check (overflow, bounds, division, shift, conversion), or
+    /// none where the build has checks off: the block a protected operation
+    /// names as its witness, or null.
+    pub fn check(g: *Graph, pred: Check, site: Site) !?Block {
+        return if (g.checks) try g.guard(pred, site) else null;
+    }
+
+    /// A check that stays in every build.
     pub fn guard(g: *Graph, pred: Check, site: Site) !Block {
-        const check = g.current.?;
+        const at = g.current.?;
         const success = try g.block();
         const failure = try g.block();
         g.end(.{ .check = .{ .pred = pred, .success = success, .failure = failure } });
         g.begin(failure);
         g.end(.{ .panic = .{ .site = site, .reason = pred.fault() } });
         g.begin(success);
-        return check;
+        return at;
     }
 
     pub fn basic(g: *const Graph, id: Block) Basic {

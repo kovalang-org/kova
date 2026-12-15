@@ -36,6 +36,8 @@ pub const Request = struct {
     llvm_ir: ?[]const u8 = null,
     module: C.Module,
     release: bool,
+    /// The manifest's `checks`: false only for a release program or library.
+    checks: bool = true,
     runtime: runtime,
     library: ?@import("../package.zig").CBuild = null,
     output: ?@import("../driver/build_outputs.zig").Outputs = null,
@@ -270,6 +272,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     try p.planCHandoff(r.target);
     p.trace = layouts.error_traces;
     p.release = r.release;
+    p.checks = r.checks;
     var scratch: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();

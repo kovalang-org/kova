@@ -579,6 +579,7 @@ fn tabulate(a: A, g: *const G.Graph, result_home: bool) Bail!?G.Graph {
     var out = try G.Graph.init(a, g.shape);
     out.sanitize = g.sanitize;
     out.trace = g.trace;
+    out.checks = g.checks;
     out.compact_copies = g.compact_copies;
     out.layout_types = g.layout_types;
     out.input_homes = g.input_homes;

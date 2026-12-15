@@ -160,6 +160,7 @@ const Prefix = struct {
             }
         }.less);
         var g = try G.Graph.init(a, old.shape);
+        g.checks = old.checks;
         for (p.blocks.items[1..]) |_| _ = try g.block();
         p.fallback = try g.block();
         for (p.blocks.items) |b| {

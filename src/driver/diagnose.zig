@@ -146,6 +146,8 @@ pub const Found = struct {
     program_tests: bool = true,
     testing: bool = false,
     c: package.CBuild = .{},
+    /// The built package's `[release]` `checks`.
+    checks: bool = true,
     dep_pins: deps.Pins = .{},
     dependencies: []const deps.Found = &.{},
     link: enum { automatic, written, forced } = .automatic,
@@ -398,6 +400,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     var packages: std.ArrayList(*const package.Package) = .empty;
     for (units) |unit| if (unit.src.package) |p| {
         if (!p.dep and found.name == null) found.name = p.name;
+        if (!p.dep) found.checks = p.checks;
         if (std.mem.indexOfScalar(*const package.Package, packages.items, p) == null) try packages.append(arena, p);
     };
     found.c = try io_failure.at(.{ .read_package = path }, package.cBuild(arena, io, packages.items, path));

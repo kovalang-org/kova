@@ -129,6 +129,7 @@ pub const Writer = struct {
         try g.blocks.ensureTotalCapacity(a, blocks);
         g.sanitize = old.sanitize;
         g.trace = old.trace;
+        g.checks = old.checks;
         g.compact_copies = old.compact_copies;
         g.layout_types = old.layout_types;
         g.input_homes = old.input_homes;

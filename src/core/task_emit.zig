@@ -10,6 +10,7 @@ pub fn emit(a: std.mem.Allocator, p: *const Plan, record: Task.Record, role: Tas
     if (role == .publish) return @import("translate.zig").publication(a, p, record);
     var g = try G.Graph.init(a, Task.shape(role));
     g.sanitize = p.sanitizer;
+    g.checks = p.checks;
     // A development trace ends at the task's own frame.
     if (p.trace and role == .run) g.trace = .stop;
     const payload: G.Value = @fromBackingInt(0);

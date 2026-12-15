@@ -494,6 +494,7 @@ const Freeze = struct {
             .slots = .fromOwnedSlice(try f.slice(in.g.slots.items)),
             .item_bounds = .fromOwnedSlice(try f.slice(in.g.item_bounds.items)),
             .trace = in.g.trace, // the declaration name is image-owned
+            .checks = in.g.checks,
             // Slots keep their stored layouts; a late splice checks an array
             // actual against them. The module's table outlives the image.
             .layout_types = in.g.layout_types,

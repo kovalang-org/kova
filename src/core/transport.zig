@@ -170,6 +170,7 @@ pub fn rewrite(a: A, old: *const G.Graph, shapes: []const G.Shape) A.Error!?G.Gr
     const g = &w.g;
     g.sanitize = old.sanitize;
     g.trace = old.trace;
+    g.checks = old.checks;
     g.compact_copies = old.compact_copies;
     g.snapshot_copies = old.snapshot_copies;
     g.layout_types = old.layout_types;

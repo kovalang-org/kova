@@ -868,6 +868,18 @@ const Body = struct {
                     try w.print("  %t{d} = icmp eq {f} %v{d}, -1\n", .{ neg_one, llvmTy(ty), n(rhs) });
                     try w.print("  %t{d} = select i1 %t{d}, {f} 1, {f} %v{d}\n", .{ safe, neg_one, llvmTy(ty), llvmTy(ty), n(rhs) });
                     try w.print("  %v{d} = srem {f} %v{d}, %t{d}\n", .{ out, llvmTy(ty), n(lhs), safe });
+                } else if (ty.int.signed and a.op == .div and a.overflow_at == null) {
+                    // With checks off, MIN / -1 wraps to MIN, as `+%` would; the quotient
+                    // by -1 is the wrapping negation.
+                    const neg_one = b.temp();
+                    const safe = b.temp();
+                    const quotient = b.temp();
+                    const negated = b.temp();
+                    try w.print("  %t{d} = icmp eq {f} %v{d}, -1\n", .{ neg_one, llvmTy(ty), n(rhs) });
+                    try w.print("  %t{d} = select i1 %t{d}, {f} 1, {f} %v{d}\n", .{ safe, neg_one, llvmTy(ty), llvmTy(ty), n(rhs) });
+                    try w.print("  %t{d} = sdiv {f} %v{d}, %t{d}\n", .{ quotient, llvmTy(ty), n(lhs), safe });
+                    try w.print("  %t{d} = sub {f} 0, %v{d}\n", .{ negated, llvmTy(ty), n(lhs) });
+                    try w.print("  %v{d} = select i1 %t{d}, {f} %t{d}, {f} %t{d}\n", .{ out, neg_one, llvmTy(ty), negated, llvmTy(ty), quotient });
                 } else if (a.op == .rotl or a.op == .rotr) {
                     // A funnel shift of a value with itself is a rotate; its amount is
                     // taken modulo the width.

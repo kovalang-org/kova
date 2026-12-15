@@ -50,9 +50,10 @@ pub const Recipe = union(enum) {
     rotate: struct { left: bool, lane: G.Ty },
 };
 
-pub fn body(a: std.mem.Allocator, types: V.Types, shape: G.Shape, result: F.ValueTypeId, recipe: Recipe, sanitize: G.Sanitizer) !G.Graph {
+pub fn body(a: std.mem.Allocator, types: V.Types, shape: G.Shape, result: F.ValueTypeId, recipe: Recipe, sanitize: G.Sanitizer, checks: bool) !G.Graph {
     var g = try G.Graph.init(a, shape);
     g.sanitize = sanitize;
+    g.checks = checks;
     const first: G.Value = @fromBackingInt(0);
     const second: G.Value = @fromBackingInt(1);
     const at: G.Value = @fromBackingInt(@intCast(shape.params.len));
@@ -76,7 +77,7 @@ pub fn body(a: std.mem.Allocator, types: V.Types, shape: G.Shape, result: F.Valu
             const swap = spec.big == targets.little_endian;
             if (spec.read) {
                 const count = try V.read(&g, G.word, try V.itemAddress(&g, first, 8));
-                _ = try g.guard(.{ .byte_order = .{ .count = count, .width = spec.lane.bytes() } }, inherited);
+                _ = try g.check(.{ .byte_order = .{ .count = count, .width = spec.lane.bytes() } }, inherited);
                 const bits = try V.read(&g, spec.lane, try V.read(&g, .ptr, first));
                 g.end(.{ .ret = if (swap) try g.emit(spec.lane, .{ .byte_swap = bits }) else bits });
             } else {
@@ -108,7 +109,7 @@ fn scalarMath(g: *G.Graph, op: Math, lane: G.Ty, args: []const G.Value) !G.Value
         const done = try g.blockWith(&.{lane});
         g.end(.{ .branch = .{ .cond = try compare(g, .lt, x, zero), .yes = negative, .no = nonnegative } });
         g.begin(negative);
-        const check = try g.guard(.{ .fits = .{ .op = .sub, .operands = .{ zero, x } } }, inherited);
+        const check = try g.check(.{ .fits = .{ .op = .sub, .operands = .{ zero, x } } }, inherited);
         const abs = try g.emit(lane, .{ .arithmetic = .{ .op = .sub, .operands = .{ zero, x }, .checked_at = check } });
         try g.jumpWith(done, &.{abs});
         g.begin(nonnegative);
@@ -303,8 +304,9 @@ pub const Vector = struct {
             },
             else => {
                 const math = v.op.laneMath();
-                if (math == .abs and v.lanes.lane == .int) {
-                    // Find a MIN lane before constructing any result.
+                if (math == .abs and v.lanes.lane == .int and g.checks) {
+                    // Find a MIN lane before constructing any result. With checks
+                    // off, `scalarMath` wraps a MIN lane's magnitude to MIN.
                     const bad = try g.block();
                     const min = try g.emit(v.lanes.lane, .{ .iconst = @truncate(@as(u128, @bitCast(v.lanes.lane.int.min()))) });
                     const pass = try g.block();
@@ -410,7 +412,7 @@ pub fn vectorBinary(g: *G.Graph, types: V.Types, result: F.ValueTypeId, op: Oper
             .compare => |c| try maskBits(g, outputs.lane, try compare(g, c, a, b)),
             .arithmetic => |code| blk: {
                 const checked_at = if (code == .shl or code == .shr)
-                    try g.guard(.{ .unsigned_limit = .{ .value = b, .bound = inputs.lane.int.bits - 1 } }, site)
+                    try g.check(.{ .unsigned_limit = .{ .value = b, .bound = inputs.lane.int.bits - 1 } }, site)
                 else
                     null;
                 break :blk try g.emit(inputs.lane, .{ .arithmetic = .{ .op = code, .operands = .{ a, b }, .checked_at = checked_at } });

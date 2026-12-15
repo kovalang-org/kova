@@ -752,7 +752,8 @@ fn imageKey(base: store.Key, cached: *?store.Key, p: *const plan.Plan) store.Key
     if (cached.*) |key| return key;
     var k = store.KeyBuilder.init(base, "fragment image", "1");
     k.add(imageForm(p));
-    k.add(&.{ @intFromBool(p.handoff_entries != 0), @intFromBool(p.checked_heap), @intFromBool(p.optimise.dev_operators) });
+    // `checks` is false only in release, which stores no fragments today; keyed so that can change.
+    k.add(&.{ @intFromBool(p.handoff_entries != 0), @intFromBool(p.checked_heap), @intFromBool(p.optimise.dev_operators), @intFromBool(p.checks) });
     cached.* = k.finish();
     return cached.*.?;
 }

@@ -66,6 +66,9 @@ pub const Package = struct {
     dir: []const u8 = "",
     /// What its `[c]` lists.
     c: CTable = .{},
+    /// `[release]`'s `checks`: a release build of this package, when it is the one built,
+    /// keeps the checks.
+    checks: bool = true,
     /// For a dependency the package being built doesn't list, the one it lists that brings
     /// this one in.
     via: ?*const Package = null,
@@ -153,6 +156,7 @@ pub const Manifest = struct {
     /// End of the `[deps]` header or its last entry (including that line’s newline).
     deps_end: ?usize = null,
     c: CTable = .{},
+    checks: bool = true,
 };
 
 /// The names no module can take: `std` and `c`, those kept for capability values, and
@@ -455,7 +459,7 @@ pub fn packageOf(arena: Allocator, m: Manifest, dep: bool) !Package {
     for (m.public, public[1..]) |p, *x| x.* = try std.fmt.allocPrint(arena, "{s}::{s}", .{ m.name, p.path });
     const names = try arena.alloc([]const u8, m.requires.len);
     for (m.requires, names) |r, *n| n.* = r.name;
-    return .{ .name = m.name, .version = m.version, .dep = dep, .public = public, .deps = names, .c = m.c };
+    return .{ .name = m.name, .version = m.version, .dep = dep, .public = public, .deps = names, .c = m.c, .checks = m.checks };
 }
 
 /// A directory of `.kova` files being read: the one given, or a dependency's in the cache.
@@ -693,9 +697,10 @@ pub fn manifest(arena: Allocator, io: Io, path: []const u8, src: *const diag.Sou
     var deps_ok = true;
     var deps_end: ?usize = null;
     var c: CLines = .{ .table = .{ .src = src } };
-    // The table the lines are in: the top, `[deps]`, `[c]`, or one not built yet, as
-    // `[release]`, whose lines have had their error.
-    var table: enum { top, deps, c, skip } = .top;
+    var checks: ?bool = null;
+    // The table the lines are in: the top, `[deps]`, `[c]`, `[release]`, or one with an
+    // error, whose lines have had theirs.
+    var table: enum { top, deps, c, release, skip } = .top;
     var offset: u32 = 0;
     var lines = std.mem.splitScalar(u8, src.text, '\n');
     while (lines.next()) |raw| : (offset += @intCast(raw.len + 1)) {
@@ -715,13 +720,13 @@ pub fn manifest(arena: Allocator, io: Io, path: []const u8, src: *const diag.Sou
                 table = .deps;
                 try diags.add(src, at, "manifest-key", "`kova.toml` lists the dependencies under `[deps]`", "write `[deps]`");
             } else if (std.mem.eql(u8, t, "release")) {
-                try diags.add(src, at, "not-built", "the release settings are not built yet: a release build keeps every check and optimises for speed", "remove `[release]` and its lines");
+                table = .release;
             } else if (std.mem.eql(u8, t, "package")) {
                 // Cargo's and Python's table for the package's own keys.
                 table = .top;
                 try diags.add(src, at, "manifest-key", "`kova.toml` has no table `[package]`: the package's keys are at the top of the file", "remove `[package]`, and keep `name` and `version` above every table");
             } else {
-                try diags.add(src, at, "manifest-key", try diags.print("`kova.toml` has no table `[{s}]`", .{t}), "remove it and its lines: the keys so far are `name`, `version` and `public`, at the top of the file, and the tables `[deps]` and `[c]`");
+                try diags.add(src, at, "manifest-key", try diags.print("`kova.toml` has no table `[{s}]`", .{t}), "remove it and its lines: the keys so far are `name`, `version` and `public`, at the top of the file, and the tables `[deps]`, `[c]` and `[release]`");
             }
             continue;
         }
@@ -729,6 +734,8 @@ pub fn manifest(arena: Allocator, io: Io, path: []const u8, src: *const diag.Sou
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse {
             if (table == .c) {
                 try diags.add(src, at, "manifest-syntax", "a line of `[c]` is a list: `libs = [\"z\"]` or `sources = [\"vendor/crc.c\"]`", "remove the line, or write it as `libs = [\"…\"]` or `sources = [\"…\"]`");
+            } else if (table == .release) {
+                try diags.add(src, at, "manifest-syntax", "a line of `[release]` is `key = value`, as `checks = false`", "remove the line, or write it as `checks = false`");
             } else if (table == .deps) {
                 deps_ok = false;
                 try diags.add(src, at, "manifest-syntax", dep_line_syntax, "remove this line and " ++ dep_add_fix);
@@ -747,6 +754,10 @@ pub fn manifest(arena: Allocator, io: Io, path: []const u8, src: *const diag.Sou
         }
         if (table == .c) {
             try c.line(arena, io, path, src, at, key, value, value_at, diags);
+            continue;
+        }
+        if (table == .release) {
+            try releaseLine(src, at, key, value, value_at, &checks, diags);
             continue;
         }
         if (std.mem.eql(u8, key, "targets")) {
@@ -807,7 +818,31 @@ pub fn manifest(arena: Allocator, io: Io, path: []const u8, src: *const diag.Sou
     if (!name_ok) return null;
     c.table.libs = c.libs.items;
     c.table.sources = c.sources.items;
-    return .{ .dir = path, .src = src, .name = name.?, .version = version_text, .public = if (public) |p| p.items else &.{}, .requires = requires.items, .deps_ok = deps_ok, .deps_end = deps_end, .c = c.table };
+    return .{ .dir = path, .src = src, .name = name.?, .version = version_text, .public = if (public) |p| p.items else &.{}, .requires = requires.items, .deps_ok = deps_ok, .deps_end = deps_end, .c = c.table, .checks = checks orelse true };
+}
+
+/// A line of `[release]`: `checks` is built; `optimize` and `min_cpu` are not yet.
+fn releaseLine(src: *const diag.Source, at: u32, key: []const u8, value: []const u8, value_at: u32, checks: *?bool, diags: *diag.List) !void {
+    if (std.mem.eql(u8, key, "optimize")) {
+        return diags.add(src, at, "not-built", "`optimize` is not built yet: a release build optimises for speed", "remove the line `optimize = …`");
+    }
+    if (std.mem.eql(u8, key, "min_cpu")) {
+        return diags.add(src, at, "not-built", "`min_cpu` is not built yet: a release build runs on every CPU of its architecture", "remove the line `min_cpu = …`");
+    }
+    if (!std.mem.eql(u8, key, "checks")) {
+        return diags.add(src, at, "manifest-key", try diags.print("`[release]` has no key `{s}`", .{key}), "remove the line: `[release]` takes `checks = false`, which builds a release binary without its checks");
+    }
+    if (checks.* != null) return diags.add(src, at, "manifest-key", "`checks` is already given", "remove this line");
+    const end = std.mem.indexOfScalar(u8, value, '#') orelse value.len;
+    const word = std.mem.trim(u8, value[0..end], " \t");
+    if (std.mem.eql(u8, word, "false")) {
+        checks.* = false;
+    } else if (std.mem.eql(u8, word, "true")) {
+        checks.* = true;
+    } else {
+        checks.* = true;
+        try diags.add(src, value_at, "manifest-value", try diags.print("`checks` is `true` or `false`, and `{s}` is neither", .{word}), "write `checks = false`, which builds a release binary without its checks, or remove the line to keep them");
+    }
 }
 
 /// Table headers allow a comment after the closing bracket.

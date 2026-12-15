@@ -180,6 +180,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             };
             var g = try G.Graph.init(tmp, .{ .params = params, .result = null, .foreign = true });
             g.sanitize = p.sanitizer;
+            g.checks = p.checks;
             // A development trace ends at the test's own frame.
             if (p.trace) g.trace = .stop;
             const args = switch (input) {
@@ -297,6 +298,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         else
             try body.emit(tmp, p.module.typeDecls(), p.keyBase(), p.trace);
         g.sanitize = p.sanitizer;
+        g.checks = p.checks;
         try ctx.body(sink, &g, recipe.name, .private);
     }
     for (p.clone_recipes.items, 0..) |recipe, i| {
@@ -309,6 +311,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         else
             try recipe.body.?.emit(tmp, p.module.typeDecls(), p.cloneBase(), p.trace);
         g.sanitize = p.sanitizer;
+        g.checks = p.checks;
         try ctx.body(sink, &g, recipe.name, .private);
     }
     for (p.display_entries.items, 0..) |entry, i| {
@@ -335,6 +338,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         defer if (observation) |watcher| watcher.end();
         var g = try G.Graph.init(tmp, Walk.visitShape(visit.operation));
         g.sanitize = p.sanitizer;
+        g.checks = p.checks;
         var v = try Walk.Visit.begin(&g, p.visitBase(), p.walkBook(visit.operation), visit.id, p.trace);
         switch (visit.operation) {
             .display => {
@@ -1002,6 +1006,7 @@ fn adapter(a: A, p: *const plan.Plan, function: u32, shape: G.Shape, r: Inbound.
     defer if (observation) |watcher| watcher.end();
     var g = try G.Graph.init(a, shape);
     g.sanitize = p.sanitizer;
+    g.checks = p.checks;
     const entry = p.cCallee(function);
     const spec = p.entries.items[@backingInt(entry)];
     const private = spec.shape.?;

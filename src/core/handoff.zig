@@ -31,6 +31,7 @@ pub fn body(a: std.mem.Allocator, p: *const plan.Plan, entry: plan.Entry) !?G.Gr
 fn wrapper(a: std.mem.Allocator, p: *const plan.Plan, shape: G.Shape, target: G.Entry, runner: G.Entry) !G.Graph {
     var g = try G.Graph.init(a, shape);
     g.sanitize = p.sanitizer;
+    g.checks = p.checks;
     const inputs = try a.alloc(G.Value, shape.params.len);
     for (inputs, 0..) |*input, i| input.* = @fromBackingInt(@intCast(i));
     const site: G.Value = @fromBackingInt(@intCast(shape.params.len));
@@ -57,6 +58,7 @@ fn wrapper(a: std.mem.Allocator, p: *const plan.Plan, shape: G.Shape, target: G.
 fn run(a: std.mem.Allocator, p: *const plan.Plan, shape: G.Shape, target: G.Entry) !G.Graph {
     var g = try G.Graph.init(a, run_shape);
     g.sanitize = p.sanitizer;
+    g.checks = p.checks;
     const saved: G.Value = @fromBackingInt(0);
     const inputs = try a.alloc(G.Value, shape.params.len);
     for (inputs, shape.params, 0..) |*input, ty, i| input.* = try V.read(&g, ty, try field(&g, saved, i));

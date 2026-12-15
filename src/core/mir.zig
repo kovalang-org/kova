@@ -296,7 +296,9 @@ pub const Op = union(enum) {
     /// `bytes`, at least a word, of zeros at the operand's address (`Rules.fill_inline`). A
     /// last part shorter than the stores is written by one that ends at the last byte.
     zero: u32,
-    div: struct { remainder: bool, signed: bool },
+    /// `wraps`: a signed 64-bit quotient with no overflow check (a build with checks
+    /// off), where MIN / -1 wraps to MIN, as `+%` would, rather than fault.
+    div: struct { remainder: bool, signed: bool, wraps: bool = false },
     shift: Shift,
     shift_imm: struct { op: Shift, count: u8 },
     exit_nonzero: G.Block,
@@ -2194,7 +2196,9 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                 return;
             }
             switch (alu(op.op, ty.int.signed)) {
-                .div => |d| {
+                .div => |plain| {
+                    var d = plain;
+                    d.wraps = d.signed and !d.remainder and op.overflow_at == null and ty.int.bits == 64;
                     const divisor = if (d.signed) 0 else integerLiteral(g, defs, op.operands[1]) orelse 0;
                     if (divisor != 0 and std.math.isPowerOfTwo(divisor))
                         try selectPowerOfTwo(m, defs, ty, op.operands[0], dst.?, divisor, d.remainder)

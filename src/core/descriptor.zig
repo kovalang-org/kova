@@ -93,7 +93,7 @@ pub const Run = struct {
             try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ end, try g.emit(G.word, .{ .iconst = 1 }) } } })
         else
             end else r.count;
-        _ = try g.guard(.{ .slice = .{ .count = r.count, .start = bounds.start, .end = bounds.end, .stop = stop, .inclusive = bounds.inclusive } }, site);
+        _ = try g.check(.{ .slice = .{ .count = r.count, .start = bounds.start, .end = bounds.end, .stop = stop, .inclusive = bounds.inclusive } }, site);
         const start = bounds.start orelse return .{ .items = r.items, .count = stop, .layout = r.layout };
         const count = try g.emit(G.word, .{ .arithmetic = .{ .op = .sub, .operands = .{ stop, start } } });
         return .{ .items = try r.item(g, start), .count = count, .layout = r.layout };

@@ -327,6 +327,7 @@ const Plan = struct {
             .shape = old.shape,
             .sanitize = old.sanitize,
             .trace = old.trace,
+            .checks = old.checks,
             .layout_types = old.layout_types,
             .input_homes = old.input_homes,
             .item_bounds = old.item_bounds,

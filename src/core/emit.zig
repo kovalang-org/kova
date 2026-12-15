@@ -1188,14 +1188,15 @@ const Emit = struct {
     }
     fn divide(w: *Emit, d: @FieldType(M.Op, "div")) !void {
         // MIN % -1 is zero, not a fault; IDIV would trap at the full width.
-        if (d.signed and d.remainder) {
+        // An unchecked MIN / -1 wraps: the quotient by -1 is the negation.
+        if (d.signed and (d.remainder or d.wraps)) {
             try w.e.aluImm(.cmp, .rcx, -1);
             const regular = try w.e.jcc(.not_equal);
-            try w.e.alu(.bit_xor, .rax, .rax);
+            if (d.remainder) try w.e.alu(.bit_xor, .rax, .rax) else try w.e.neg(.rax);
             const end = try w.e.relative(&.{0xe9});
             try w.e.patch(regular);
             try w.e.divide(.rcx, true);
-            try w.e.mov(.rax, .rdx);
+            if (d.remainder) try w.e.mov(.rax, .rdx);
             try w.e.patch(end);
         } else {
             try w.e.divide(.rcx, d.signed);

@@ -19,7 +19,7 @@ section_aliases:
 - [Documentation Lint](#documentation-lint): Check public API comments and links with `kova doc --lint`.
 - [Dev and Release](#dev-and-release): Dev checks may rewrite source; `--release` does not.
 - [Flags](#flags): Select tests, skip cached passes, apply fixes or turn on sanitizers.
-- [Release Settings](#release-settings): `--release` optimizes and keeps runtime checks; no manifest settings.
+- [Release Settings](#release-settings): `--release` optimizes and keeps runtime checks unless `kova.toml` sets `checks = false`.
 - [Build Outputs](#build-outputs): Look in `kova-out/` for executables and C libraries.
 
 One binary makes packages, formats, checks, tests, runs, builds and prints docs. It runs on x86-64 and arm64 Linux and on Apple-silicon macOS, and builds for the machine it runs on unless `--target` names another platform (`kova doc platforms`).
@@ -120,7 +120,14 @@ There are two modes. No flag is development; `--release` is the production build
 
 ## Release Settings
 
-`kova.toml` does not accept a `[release]` table (`not-built`). Release keeps runtime checks, optimizes for speed, and doesn't take `checks`, `optimize` or `min_cpu` settings.
+Release keeps runtime checks and optimizes for speed. The manifest of the package being built can turn the checks off for its release builds, dependencies included:
+
+```toml
+[release]
+checks = false
+```
+
+Integer overflow then wraps, as `+%` does (`i64.MIN / -1` is `i64.MIN`), and every other failed check (an index, a narrowing conversion, a shift amount, a division by zero) is undefined behaviour, as in C. A `panic(…)` stays, and so does `std::HandleMap`'s panic on a stale handle, which every build keeps. `kova build --release` and `kova run --release` read it; development builds and `kova test`, with `--release` too, keep every check. A dependency's `[release]` has no effect. `optimize` and `min_cpu` are not built yet (`not-built`).
 
 ## Build Outputs
 

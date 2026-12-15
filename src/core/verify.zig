@@ -529,7 +529,8 @@ pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, im
                     const to = out.?;
                     require((to == .int and (from.isFloat() or from == .int or from == .bool_)) or
                         (to.isFloat() and (from == .int or (from.isFloat() and !same(to, from)))));
-                    require(to.needsConversionCheck(from) == (x.checked_at != null));
+                    // Unchecked only where it can't fail, or with checks off.
+                    if (x.checked_at == null) require(!g.checks or !to.needsConversionCheck(from)) else require(to.needsConversionCheck(from));
                     if (x.checked_at) |at| {
                         const proof = v.guard(at, .conversion);
                         require(proof.value == x.value and std.meta.eql(proof.to, to));
@@ -543,7 +544,7 @@ pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, im
                             (x.op == .add or x.op == .sub or x.op == .mul or x.op == .div));
                     } else {
                         require(ty == .int);
-                        if (x.op == .div or x.op == .rem or x.op == .shl or x.op == .shr) require(x.checked_at != null);
+                        if (x.op == .div or x.op == .rem or x.op == .shl or x.op == .shr) require(x.checked_at != null or !g.checks);
                         if (x.checked_at) |at| {
                             switch (x.op) {
                                 .div, .rem => require(v.guard(at, .nonzero) == x.operands[1]),
@@ -558,10 +559,11 @@ pub fn indexed(name: image.Name, g: *const G.Graph, entries: []const G.Shape, im
                                 else => require(false),
                             }
                         }
-                        require((x.op == .div and ty.int.signed) == (x.overflow_at != null));
+                        const signed_div = x.op == .div and ty.int.signed;
+                        if (x.overflow_at == null) require(!signed_div or !g.checks) else require(signed_div);
                         if (x.overflow_at) |at| {
                             const proof = v.guard(at, .fits);
-                            require(proof.op == .div and std.meta.eql(proof.operands, x.operands));
+                            require(proof.op == .div and std.meta.eql(proof.operands, x.operands) and x.checked_at != null);
                             require(v.dominates(v.checkAt(x.checked_at.?).?.success, at));
                         }
                     }

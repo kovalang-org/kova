@@ -34,6 +34,7 @@ pub const Build = struct {
         module: C.Module,
         library: bool,
         c: package.CBuild,
+        checks: bool,
     };
 
     fn check(p: Build, arena: Allocator, found: *Found, programs: package.Programs, allow_empty: bool, build: bool, reported_deps: *bool) !?struct { product: ?Product, empty: bool = false } {
@@ -63,7 +64,7 @@ pub const Build = struct {
         const name = if (programs == .one) programs.one else try p.rootName(arena, found);
         const library = programs == .none and module.main == null and native.hasProgramExports(module);
         return .{
-            .product = if (module.main != null or (build and library)) .{ .name = name, .module = module, .library = library, .c = found.c } else null,
+            .product = if (module.main != null or (build and library)) .{ .name = name, .module = module, .library = library, .c = found.c, .checks = found.checks } else null,
         };
     }
 
@@ -192,6 +193,8 @@ pub const Build = struct {
             .llvm_ir = p.llvm_ir,
             .module = product.module,
             .release = p.opts.release,
+            // `kova test` keeps them: its request is another.
+            .checks = !p.opts.release or product.checks,
             .runtime = p.runtime,
             .name = product.name,
             .library = if (product.library) product.c else null,

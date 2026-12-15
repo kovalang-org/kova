@@ -235,6 +235,8 @@ pub const Plan = struct {
     trace: bool = false,
     /// Release tier: bodies get full register allocation.
     release: bool = false,
+    /// False for a release program built with `checks = false` (`G.Graph.checks`).
+    checks: bool = true,
     /// The optimiser passes each body runs before selection; no default, so
     /// every plan names `release` or `development`.
     optimise: Opt.Config,

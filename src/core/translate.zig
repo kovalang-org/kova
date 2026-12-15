@@ -26,13 +26,14 @@ pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entr
     const observation = try @import("../result_hashes.zig").watch(.{ .function = entry.function }, "lower");
     defer if (observation) |watcher| watcher.end();
     if (try @import("handoff.zig").body(a, p, entry)) |g| return g;
-    if (entry.intrinsic) |recipe| return Intrinsic.body(a, p.module.typeDecls(), entry.shape.?, entry.result, recipe, p.sanitizer);
+    if (entry.intrinsic) |recipe| return Intrinsic.body(a, p.module.typeDecls(), entry.shape.?, entry.result, recipe, p.sanitizer, p.checks);
     if (entry.os) |recipe| {
         const channel = @import("channel.zig");
         if (channel.binding(recipe)) |primitive| return channel.body(a, recipe, primitive);
         const proto = entry.shape.?;
         var g = try G.Graph.init(a, proto);
         g.sanitize = p.sanitizer;
+        g.checks = p.checks;
         const inherited: G.Value = @fromBackingInt(@intCast(proto.params.len));
         if (recipe == .string_append or recipe == .string_push) {
             try stringGrow(&g, recipe, inherited);
@@ -323,6 +324,7 @@ pub fn closure(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, e
         const scoped = spec.binding != .named or spec.binding.named.scoped;
         var g = try G.Graph.init(a, if (scoped) proto.scoped else proto.bare);
         g.sanitize = p.sanitizer;
+        g.checks = p.checks;
         var owners: std.ArrayList(struct { ty: F.ValueTypeId, address: G.Value }) = .empty;
         const call_op: G.Op = switch (spec.binding) {
             .named => |adapter| blk: {
@@ -486,6 +488,7 @@ const Translate = struct {
         t.g = try .initWithRows(a, shape, rows);
         errdefer if (rows) |r| r.recycle(&t.g);
         t.g.sanitize = p.sanitizer;
+        t.g.checks = p.checks;
         t.bounds = p.release and p.sanitizer == .none;
         t.g.compact_copies = !p.release;
         t.g.snapshot_copies = p.optimise.passes.contains(.@"forward-snapshots") or p.optimise.passes.contains(.@"path-leaves") or p.optimise.passes.contains(.memory);
@@ -2368,12 +2371,14 @@ const Translate = struct {
         const l = D.layout(t.p.module.typeDecls(), object) orelse @panic("internal compiler error: core item has no run layout");
         const stride_ = l.stride orelse @panic("internal compiler error: core item has no stride");
         const count = try l.count(&t.g, base);
-        const check = try t.g.guard(.{ .index = .{ index, count } }, site(loc));
+        const check = try t.g.check(.{ .index = .{ index, count } }, site(loc));
         const run: D.Run = .{ .items = try l.items(&t.g, base), .count = count, .layout = l };
         const pointer = try run.item(&t.g, index);
+        // The bounds receipt names its check; an unchecked item has neither.
+        const guard = check orelse return pointer;
         try t.g.item_bounds.append(t.g.a, .{
             .pointer = pointer,
-            .guard = check,
+            .guard = guard,
             .stride = stride_,
             .backing = switch (l.backing) {
                 .inline_array => |len| .{ .array = len },
@@ -2489,7 +2494,7 @@ const Translate = struct {
         const index = try t.read(G.word, t.cells[@backingInt(effect.effect.take_prefix.index)]);
         const progress = try t.read(G.word, t.run_progress.get(effect.run).?);
         const at: G.Site = if (origin) |loc| site(loc.*) else .{ .file = "", .line = 0, .col = 0, .inherited = true };
-        _ = try t.g.guard(.{ .index = .{ index, count } }, at);
+        _ = try t.g.check(.{ .index = .{ index, count } }, at);
         const same = try t.g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ index, progress } } });
         const take = try t.g.block();
         const invalid = try t.g.block();
@@ -4321,7 +4326,7 @@ const Translate = struct {
     fn numericConvert(t: *Translate, value: G.Value, to: G.Ty, loc: G.Site) Error!G.Value {
         const from = t.g.ty(value);
         if (std.meta.eql(from, to)) return value;
-        const at = if (to.needsConversionCheck(from)) try t.g.guard(.{ .conversion = .{ .value = value, .to = to } }, loc) else null;
+        const at = if (to.needsConversionCheck(from)) try t.g.check(.{ .conversion = .{ .value = value, .to = to } }, loc) else null;
         return t.g.emit(to, .{ .numeric_convert = .{ .value = value, .checked_at = at } });
     }
 
@@ -4360,13 +4365,13 @@ const Translate = struct {
         if (ty.isFloat() and op == .rem)
             return t.g.emit(ty, .{ .runtime_call = .{ .callee = if (ty == .f32) .rem_f32 else .rem_f64, .args = try t.g.a.dupe(G.Value, &operands) } });
         const at = if (ty.isFloat()) null else switch (op) {
-            .div, .rem => try t.g.guard(.{ .nonzero = operands[1] }, loc),
-            .shl, .shr => try t.g.guard(.{ .unsigned_limit = .{ .value = operands[1], .bound = ty.int.bits - 1 } }, loc),
-            .add, .sub, .mul => try t.g.guard(.{ .fits = .{ .op = code, .operands = operands } }, loc),
+            .div, .rem => try t.g.check(.{ .nonzero = operands[1] }, loc),
+            .shl, .shr => try t.g.check(.{ .unsigned_limit = .{ .value = operands[1], .bound = ty.int.bits - 1 } }, loc),
+            .add, .sub, .mul => try t.g.check(.{ .fits = .{ .op = code, .operands = operands } }, loc),
             else => null,
         };
         const overflow = if (op == .div and ty == .int and ty.int.signed)
-            try t.g.guard(.{ .fits = .{ .op = .div, .operands = operands } }, loc)
+            try t.g.check(.{ .fits = .{ .op = .div, .operands = operands } }, loc)
         else
             null;
         return t.g.emit(ty, .{ .arithmetic = .{ .op = code, .operands = operands, .checked_at = at, .overflow_at = overflow } });
