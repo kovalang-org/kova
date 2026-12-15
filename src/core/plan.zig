@@ -249,6 +249,7 @@ pub const Plan = struct {
     /// whole String: an `own []u8` operand that views a literal or a fresh
     /// temporary text needs no snapshot (`Translate.borrowsText`).
     text_sites: std.AutoHashMapUnmanaged(BodySite, void) = .empty,
+    loop_text: std.AutoHashMapUnmanaged(BodySite, std.ArrayList(F.OccId)) = .empty,
     /// Each constant array's storage as a type holds it, laid out at its first read,
     /// or null when it has no static layout: every read of it names the same bytes.
     constants: std.AutoHashMapUnmanaged(ConstantRead, ?G.Static) = .empty,
@@ -1829,6 +1830,7 @@ pub fn validate(view: *Plan, entry: Entry, body: C.Body) !?Gap {
     const recipes = view.key_recipes.items.len;
     view.gaps = .empty;
     view.text_sites = .empty;
+    view.loop_text = .empty;
     var check: Scan = .{ .plan = view, .validation_only = true, .function = entry.function, .name = view.module.functionAt(entry.function).name, .cursor = .init(body.facts.?), .anons = &.{}, .result = entry.result };
     try check.body(body);
     std.debug.assert(view.entries.items.len == entries and view.cleanupCount() == cleanups and view.key_recipes.items.len == recipes);
@@ -2054,6 +2056,8 @@ const Scan = struct {
     /// The owning array literal whose items are scanned: its translation
     /// installs each item into the array, which then has its own disposition.
     owning_items: ?F.OccId = null,
+    text_loop: ?F.OccId = null,
+    text_call: ?F.OccId = null,
     const Walk = @import("../checked_walk.zig").Walk(*Scan, false);
     const OpenGroup = struct { local: u32, errors: []const C.Type, outer: ?*const OpenGroup };
 
@@ -2593,6 +2597,7 @@ const Scan = struct {
                     try w.parts(piece.value);
                 };
                 if (byte_pieces and text.out == null) try s.checkOwnerDisposition(id, fact);
+                if (text.out == null and s.text_call != null) try s.loopText(id);
                 return;
             },
             .format => {
@@ -2746,6 +2751,38 @@ const Scan = struct {
         }
         if (tag == .str_bytes) try s.plan.text_sites.put(s.plan.a, .{ .function = s.function, .lexical = s.lexical_entry, .site = id }, {});
         try w.parts(payload.*);
+    }
+
+    /// Only a direct read-only argument, or the same argument's byte view,
+    /// can borrow the loop's scratch String. The checked owner still ends at
+    /// its usual full expression; only the backing allocation is retained.
+    fn loopText(s: *Scan, id: F.OccId) Error!void {
+        const table = s.cursor.body;
+        const loop = s.text_loop.?;
+        const call_id = s.text_call.?;
+        var input = id;
+        var parent = table.occurrence(id).?.parent;
+        if (parent != call_id) {
+            if (!s.plan.text_sites.contains(.{ .function = s.function, .lexical = s.lexical_entry, .site = parent })) return;
+            input = parent;
+            parent = table.occurrence(parent).?.parent;
+        }
+        if (parent != call_id) return;
+        // A header expression is not part of the loop's pass scope.
+        parent = call_id;
+        while (table.occurrence(parent).?.parent != loop) parent = table.occurrence(parent).?.parent;
+        if (table.occurrence(parent).?.meta.role != .block) return;
+        var arguments = table.boundaryPrefix(call_id);
+        while (arguments.next()) |arg| {
+            if (arg.input != input) continue;
+            if (arg.adjustment != .borrow or arg.destination.mode != .read_view or arg.borrow_result != null or
+                arg.borrow_group != null or arg.items != null or arg.write_back) return;
+            const key: BodySite = .{ .function = s.function, .lexical = s.lexical_entry, .site = loop };
+            const list = try s.plan.loop_text.getOrPut(s.plan.a, key);
+            if (!list.found_existing) list.value_ptr.* = .empty;
+            try list.value_ptr.append(s.plan.a, id);
+            return;
+        }
     }
 
     fn witnessTable(p: *Plan, index: u32) Error!void {
@@ -3155,8 +3192,13 @@ const Scan = struct {
             },
             .group => |input| return s.group(w, id, input),
             .spawn => |input| return s.spawn(w, id, input),
-            .iterate => |iter| return s.iterate(w, id, iter),
-            .range => {},
+            .iterate => |iter| {
+                const outer = s.text_loop;
+                s.text_loop = null;
+                defer s.text_loop = outer;
+                return s.iterate(w, id, iter);
+            },
+            .loop, .range => return s.loopParts(w, id, st),
             .panic, .debug_print => {},
             .each => |loop| {
                 const types = s.plan.module.typeDecls();
@@ -3176,10 +3218,19 @@ const Scan = struct {
                     };
                 } else try s.gap(id, "built-in iteration layout");
                 if (loop.reversed and loop.chunk != null) try s.gap(id, "reversed item iteration");
+                return s.loopParts(w, id, st);
             },
             .ptr_write, .ptr_copy, .ptr_free => s.noteRawPointer(),
-            .call, .eval, .block, .@"if", .loop, .@"break", .@"continue" => {},
+            .call, .eval, .block, .@"if", .@"break", .@"continue" => {},
         }
+        try w.parts(st);
+    }
+
+    fn loopParts(s: *Scan, w: Walk, id: F.OccId, st: C.Stmt) Error!void {
+        if (!s.plan.optimise.loop_text) return w.parts(st);
+        const outer = s.text_loop;
+        s.text_loop = id;
+        defer s.text_loop = outer;
         try w.parts(st);
     }
 
@@ -3585,6 +3636,10 @@ const Scan = struct {
             break :blk try s.plan.prototype(after.body.value(@fromBackingInt(after.next)).?.type.source);
         } else null;
         if (c.through != null and (indirect == null or indirect.?.formals.len != c.args.len)) try s.gap(id, "indirect call prototype");
+        const outer_call = s.text_call;
+        s.text_call = if (s.text_loop != null and c.through == null and c.func < s.plan.module.functionCount() and
+            !s.plan.module.functionAt(c.func).iterator) id else null;
+        defer s.text_call = outer_call;
         for (c.args, 0..) |arg, i| {
             const ordinal: u32 = @intCast(i);
             const row = s.cursor.body.boundaryAt(id, ordinal);

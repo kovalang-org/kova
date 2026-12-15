@@ -438,6 +438,8 @@ const Translate = struct {
     borrowed_runs: std.AutoHashMapUnmanaged(F.PlaceId, void) = .empty,
     conditional_temps: std.AutoHashMapUnmanaged(F.OccId, G.Value) = .empty,
     loop: ?struct { head: G.Block, leave: G.Block, breaks: bool = false } = null,
+    text_buffers: std.AutoHashMapUnmanaged(F.OccId, G.Value) = .empty,
+    text_loop: ?*const TextLoop = null,
 
     producer: ?struct { code: G.Value, context: G.Value, stop: G.Value, item: F.ValueTypeId } = null,
     in_pass: ?F.IteratorPass = null,
@@ -467,6 +469,7 @@ const Translate = struct {
     /// containing that occurrence ends it (`endExtents`).
     extents: std.ArrayList(Extent) = .empty,
 
+    const TextLoop = struct { buffers: []const G.Value, outer: ?*const TextLoop };
     const ErrorCause = struct { tag: ?G.Value = null, wrapped: bool = false };
     const WriteBack = struct { place: G.Value, copy: G.Value, extent: V.Extent };
     const Extent = struct { slot: G.Slot, site: u32 };
@@ -876,6 +879,10 @@ const Translate = struct {
         return t.p.module.typeDecls();
     }
 
+    fn retainsTextBuilder(t: *const Translate, acquisition: F.Storage.Acquisition) bool {
+        return acquisition == .text_builder and t.text_buffers.contains(acquisition.text_builder);
+    }
+
     pub fn actionEffect(t: *const Translate, a: F.Action) audit.Effect {
         const table = t.cursor.body;
         const decls = t.declaredTypes();
@@ -897,11 +904,12 @@ const Translate = struct {
                 break :effect if (cell == null and home == null) .none else .{ .lifetime = .{ cell, home } };
             } else .none,
             .advance_cursor => .{ .store = t.run_progress.get(a.target.binding).? },
-            .release_storage => if (a.target == .storage and t.borrowed_runs.contains(a.target.storage)) .none else .release,
+            .release_storage => if (a.target == .storage and (t.borrowed_runs.contains(a.target.storage) or
+                t.retainsTextBuilder(table.storageAt(a.target.storage).?.acquisition))) .none else .release,
             .drop_remainder => if (V.remainderType(table, a).?.needsDrop(decls)) .drop else .none,
             .drop => if (switch (a.target) {
                 .binding => table.ownerHome(a.target.binding).?.type.needsDrop(decls),
-                .temporary => t.cursor.value(a.target.temporary).type.needsDrop(decls),
+                .temporary => !t.text_buffers.contains(a.target.temporary) and t.cursor.value(a.target.temporary).type.needsDrop(decls),
                 .projection => (F.ValueTypeId{ .source = table.placeType(a.target.projection, decls).? }).needsDrop(decls),
                 else => true,
             }) .drop else .none,
@@ -941,6 +949,7 @@ const Translate = struct {
                 .part => try V.free(&t.g, t.taken_box.?),
                 .storage => |id| if (!t.borrowed_runs.contains(id)) {
                     const backing = t.cursor.body.storageAt(id).?;
+                    if (t.retainsTextBuilder(backing.acquisition)) return;
                     const addr = t.allocations.get(id).?;
                     if (backing.acquisition == .text_builder) try @import("drop.zig").string(&t.g, addr) else try V.free(&t.g, addr);
                 },
@@ -1039,6 +1048,7 @@ const Translate = struct {
                 try t.dropTracked(.{ .body = table, .root = owner.place }, owner.type, t.homeCell(@backingInt(id)));
             },
             .temporary => |id| {
+                if (t.text_buffers.contains(id)) return;
                 const ty = t.cursor.value(id).type;
                 if (!ty.needsDrop(types)) return;
                 var end: ?G.Block = null;
@@ -1880,6 +1890,7 @@ const Translate = struct {
     }
 
     fn hasReturnWork(t: *const Translate, id: F.OccId, role: F.Point.Role) bool {
+        if (t.text_loop != null) return true;
         var rows = t.cursor.body.actionsAt(.{ .site = id, .role = role }) orelse return false;
         while (rows.next(t.declaredTypes())) |row| switch (row[1].kind) {
             // Type/move bookkeeping, and sanitizer-only lifetimes.
@@ -1957,6 +1968,8 @@ const Translate = struct {
 
     fn finishReturn(t: *Translate, dest: F.ValueTypeId, lane: ?G.Value) !void {
         if (t.output) |home| if (t.reader_buffer) |buf| try t.checkReaderResult(dest, home, buf);
+        var text = t.text_loop;
+        while (text) |loop| : (text = loop.outer) try t.dropLoopText(loop.buffers);
         if (t.in_pass != null) {
             try t.endStatus(2);
         } else if (t.producer != null) {
@@ -2205,7 +2218,31 @@ const Translate = struct {
         if (reaches_done) t.g.begin(done);
     }
 
+    fn openLoopText(t: *Translate, id: F.OccId) Error!TextLoop {
+        const none: TextLoop = .{ .buffers = &.{}, .outer = t.text_loop };
+        // Suspendable producers and outlined passes have their own exit protocol.
+        if (t.producer != null or t.in_pass != null) return none;
+        const sites = t.p.loop_text.get(t.bodySite(id)) orelse return none;
+        const buffers = try t.g.a.alloc(G.Value, sites.items.len);
+        for (sites.items, buffers) |expr_id, *buffer| {
+            buffer.* = try Text.buffer(&t.g);
+            try t.text_buffers.putNoClobber(t.g.a, expr_id, buffer.*);
+        }
+        return .{ .buffers = buffers, .outer = t.text_loop };
+    }
+
+    fn dropLoopText(t: *Translate, buffers: []const G.Value) Error!void {
+        var i = buffers.len;
+        while (i != 0) {
+            i -= 1;
+            try @import("drop.zig").string(&t.g, buffers[i]);
+        }
+    }
+
     fn repeat(t: *Translate, id: F.OccId, x: C.Loop) Error!void {
+        const text = try t.openLoopText(id);
+        if (text.buffers.len != 0) t.text_loop = &text;
+        defer t.text_loop = text.outer;
         const head = try t.g.block();
         const done = try t.g.block();
         t.g.end(.{ .jump = .{ .to = head } });
@@ -2223,6 +2260,7 @@ const Translate = struct {
         if (x.cond != null or t.loop.?.breaks) {
             t.g.begin(done);
             try t.actions(id, .loop_exhausted);
+            try t.dropLoopText(text.buffers);
         } else t.noFallthrough(id, .loop_exhausted);
         t.loop = outer;
     }
@@ -2230,6 +2268,9 @@ const Translate = struct {
     fn range(t: *Translate, id: F.OccId, x: C.Range) Error!void {
         const first = try t.operandLane(x.start);
         const last = try t.operandLane(x.end);
+        const text = try t.openLoopText(id);
+        if (text.buffers.len != 0) t.text_loop = &text;
+        defer t.text_loop = text.outer;
         const lane = t.g.ty(first);
         const head = try t.g.blockWith(&.{lane});
         const pass = try t.g.block();
@@ -2274,6 +2315,7 @@ const Translate = struct {
         t.g.begin(done);
         t.loop = outer;
         try t.actions(id, .loop_exhausted);
+        try t.dropLoopText(text.buffers);
     }
 
     fn each(t: *Translate, id: F.OccId, x: C.Each) Error!void {
@@ -2299,6 +2341,9 @@ const Translate = struct {
             t.g.end(.{ .panic = .{ .site = site(x.loc.?), .reason = .{ .message = "chunks(0): a run holds at least one item" } } });
             t.g.begin(ready);
         }
+        const text = try t.openLoopText(id);
+        if (text.buffers.len != 0) t.text_loop = &text;
+        defer t.text_loop = text.outer;
         const head = try t.g.blockWith(&.{G.word});
         const pass = try t.g.block();
         const step = try t.g.block();
@@ -2349,6 +2394,7 @@ const Translate = struct {
         t.loop = outer;
         t.cursor = after;
         try t.actions(id, .loop_exhausted);
+        try t.dropLoopText(text.buffers);
     }
 
     fn chunkLength(t: *Translate, count: G.Value, index: G.Value, width: G.Value) Error!G.Value {
@@ -3774,6 +3820,10 @@ const Translate = struct {
     fn interpolate(t: *Translate, id: F.OccId, text: @FieldType(C.Expr.Kind, "interp")) Error!@FieldType(V.Value, "repr") {
         const buffer = if (text.out) |out| V.address(try t.expr(out)) else fresh: {
             // The facts acquire a new buffer before any piece: a failed piece releases it.
+            if (t.text_buffers.get(id)) |buffer| {
+                try Text.call(&t.g, .string_keep_first, &.{ buffer, try t.g.emit(G.word, .{ .iconst = 0 }), try t.g.emit(.ptr, .pnull) });
+                break :fresh buffer;
+            }
             const buffer = try Text.buffer(&t.g);
             for (t.cursor.body.template.storage) |row| {
                 if (row.begin.site == id and row.acquisition == .text_builder) {

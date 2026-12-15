@@ -1,0 +1,214 @@
+import std
+import std::fs
+import std::stdout
+import std::testing
+
+fn advance(n: mut u32) u32 {
+    n.* += 1
+    return n
+}
+
+test "loop interpolation writes the same bytes to both kinds of stream" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    var n: u32 = 98
+    let samples: [_]String = ["é longer than the previous line", "skipped", "", "short", "skipped"]
+    for i in 0..<samples.len() {
+        if i == 1 {
+            continue
+        }
+        if i == 4 {
+            break
+        }
+        try stdout::print("${n}:${advance(mut n)}\n", io)
+        try out->write("${samples[i]}", io)
+    }
+    try (own out).finish(io)
+    testing::expect(sim.stdout() == "98:99\n99:100\n100:101\né longer than the previous lineshort")
+}
+
+fn consume(text: String) {
+    testing::expect(text == "0")
+}
+
+enum Failure implements std::Error, std::Equality {
+    Stopped,
+}
+
+fn check(i: usize) usize!Failure {
+    if i == 1 {
+        return Failure.Stopped
+    }
+    return i
+}
+
+fn stop_after_one() !Failure {
+    for i in 0..<3 {
+        consume("${try check(i)}")
+    }
+}
+
+fn return_after_one(io: std::Io) !std::IoError {
+    for i in 0..<3 {
+        if i == 1 {
+            return
+        }
+        try stdout::print("${i}\n", io)
+    }
+}
+
+test "a failed hole and an early return leave the loop" (sim: testing::World) {
+    testing::expect(stop_after_one().error == Failure.Stopped)
+    try return_after_one(sim.io())
+    testing::expect(sim.stdout() == "0\n")
+}
+
+test "owned interpolations keep independent backing" {
+    var saved = List<String>.new()
+    for i in 0..<3 {
+        saved->push("owned ${i}")
+    }
+    testing::expect(saved[0] == "owned 0")
+    testing::expect(saved[1] == "owned 1")
+    testing::expect(saved[2] == "owned 2")
+}
+
+fn first_word(text: String) ?String in text {
+    let at: ?usize = text.index_of(" ")
+    if at == null {
+        return null
+    }
+    return text[..<at]
+}
+
+test "a callee that returns a view of the text keeps fresh text" {
+    var words = List<String>.new()
+    for i in 0..<3 {
+        let w: ?String = first_word("w${i} rest").clone()
+        if w != null {
+            words->push(own w)
+        }
+        if first_word("v${i} more") != null {
+            words->push("v${i}")
+        }
+    }
+    testing::expect(words.len() == 6)
+    testing::expect(words[0] == "w0")
+    testing::expect(words[1] == "v0")
+    testing::expect(words[4] == "w2")
+}
+
+fn length(text: String) usize {
+    return text.len()
+}
+
+fn weigh(a: String, b: String) usize {
+    return a.len() * 100 + b.len()
+}
+
+fn shown<T: std::Equality>(x: T, y: T) usize {
+    if x == y {
+        return 1
+    }
+    return "${x}".len()
+}
+
+test "two texts in one call, a text in a hole, a generic callee" {
+    var total: usize = 0
+    let samples: [_]String = ["a much longer string than the others", "b", ""]
+    for s in samples {
+        total += weigh("${s}${s}", "${length("${s}!")}")
+        total += shown("${s}?", "${s}!")
+        total += length("${s}.")
+    }
+    testing::expect(total == 7484)
+}
+
+fn nested(stop_outer: usize, stop_inner: usize) usize!Failure {
+    var total: usize = 0
+    for o in 0..<4 {
+        total += length("outer ${o} and some more text to grow")
+        for i in 0..=3 {
+            if i == 2 {
+                continue
+            }
+            total += length("inner ${o}:${try stop_at(i + 10 * o, stop_inner)}")
+            if o == stop_outer {
+                break
+            }
+        }
+        if o == stop_outer {
+            return total
+        }
+    }
+    return total
+}
+
+fn stop_at(i: usize, stop: usize) usize!Failure {
+    if i == stop {
+        return Failure.Stopped
+    }
+    return i
+}
+
+test "an inner loop left by break, continue, return and a failed hole" {
+    testing::expect(try nested(9, 99) == 4 * 34 + 9 * 3 + 10 * 9)
+    testing::expect(try nested(1, 99) == 2 * 34 + 9 * 3 + 10)
+    testing::expect(nested(9, 11).error == Failure.Stopped)
+    testing::expect(nested(0, 1).error == null)
+}
+
+fn recurse(depth: usize) usize {
+    var total: usize = 0
+    for i in (0..<2).reversed() {
+        total += length("${depth}/${i}:${deeper(depth, i)}")
+    }
+    return total
+}
+
+fn deeper(depth: usize, i: usize) usize {
+    if depth == 0 || i == 0 {
+        return 0
+    }
+    return recurse(depth - 1)
+}
+
+fn until_found(limit: usize) usize {
+    var i: usize = 0
+    var total: usize = 0
+    for {
+        total += length("pass ${i}")
+        if i == limit {
+            return total
+        }
+        i += 1
+    }
+}
+
+test "a recursive call in a hole and an endless loop left by return" {
+    testing::expect(recurse(2) == 11)
+    testing::expect(until_found(5) == 36)
+}
+
+fn emit(out: mut std::Writer, n: usize, io: std::Io) !std::IoError {
+    for i in 0..<n {
+        try out->write("<${i}>", io)
+    }
+}
+
+fn noisy(i: usize, io: std::Io) usize {
+    let wrote: !std::IoError = stdout::print("[${i}]", io)
+    testing::expect(wrote.error == null)
+    return i
+}
+
+test "a writer through its interface and holes that print" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try emit(mut out, 3, io)
+    try (own out).finish(io)
+    for i in 0..<3 {
+        try stdout::print("(${noisy(i, io)}|${noisy(i + 10, io)})", io)
+    }
+    testing::expect(sim.stdout() == "<0><1><2>[0][10](0|10)[1][11](1|11)[2][12](2|12)")
+}

@@ -58,6 +58,7 @@ pub const Config = struct {
     /// Small homes of private entries travel as lanes (`transport.zig`); the
     /// image's convention, so unsanitized release images only.
     transport: bool = false,
+    loop_text: bool = false,
     /// A small counted loop that checks runs four iterations a test of its
     /// trip count, as its body is emitted (`unroll.zig`).
     unroll: bool = false,
@@ -115,12 +116,13 @@ pub const Config = struct {
             c.record_result_home = false;
             c.argument_leaves = false;
             c.transport = false;
+            c.loop_text = false;
         }
         return c;
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true, .unroll = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true, .loop_text = true, .unroll = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -142,6 +144,7 @@ pub const Config = struct {
         c.drop_spliced = false;
         c.memory_all = false;
         c.transport = false;
+        c.loop_text = false;
         c.unroll = false;
         c.simplify = .{};
         if (std.mem.eql(u8, text, "off")) return;
@@ -184,6 +187,8 @@ pub const Config = struct {
                 c.memory_all = true;
             } else if (std.mem.eql(u8, word, "transport")) {
                 c.transport = true;
+            } else if (std.mem.eql(u8, word, "loop-text")) {
+                c.loop_text = true;
             } else if (std.mem.eql(u8, word, "unroll")) {
                 c.unroll = true;
             } else if (std.mem.eql(u8, word, "literal-switches")) {
