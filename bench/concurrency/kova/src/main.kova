@@ -1,0 +1,177 @@
+import std
+import std::math
+import std::stderr
+import std::stdout
+import std::time
+
+const ROUNDS: usize = 1_000_000
+const TASKS: usize = 1_000_000
+const BATCH: usize = 1024
+const ADDS: usize = 1_000_000
+const TILE: usize = 4096
+const COPIES: usize = 24_576
+
+fn echo(
+    input: own std::Receiver<u64>,
+    output: own std::Sender<u64>,
+    cpu: std::Cpu,
+) !std::ChannelError {
+    for _ in 0..<ROUNDS {
+        let n: ?u64 = input.receive(cpu)
+        if n == null {
+            panic("missing ping")
+        }
+        try output.send(n + 1, cpu)
+    }
+}
+
+fn exchange(
+    output: own std::Sender<u64>,
+    input: own std::Receiver<u64>,
+    cpu: std::Cpu,
+) u64!std::ChannelError {
+    var n: u64 = 0
+    for _ in 0..<ROUNDS {
+        try output.send(n, cpu)
+        let reply: ?u64 = input.receive(cpu)
+        if reply == null {
+            panic("missing pong")
+        }
+        n = reply
+    }
+    return n
+}
+
+fn pingpong(io: std::Io) u64!std::ChannelError {
+    let ping = std::Channel<u64>.new(0)
+    let pong = std::Channel<u64>.new(0)
+    let result: u64
+    let cpu = io.cpu()
+    taskgroup (io) {
+        try spawn echo(own ping.receiver, own pong.sender, cpu)
+        result = try spawn exchange(own ping.sender, own pong.receiver, cpu)
+    }
+    return result
+}
+
+fn increment(i: usize) u64 {
+    return u64(i) + 1
+}
+
+fn spawn_join(cpu: std::Cpu) u64 {
+    var total: u64 = 0
+    for batch in 0..<((TASKS + BATCH - 1) / BATCH) {
+        let base: usize = batch * BATCH
+        let end: usize = math::min(base + BATCH, TASKS)
+        taskgroup (cpu) {
+            for i in base..<end {
+                total += spawn increment(i)
+            }
+        }
+    }
+    return total
+}
+
+fn map_input() List<u8> {
+    var tile = [TILE]u8.filled(0)
+    for i, byte in mut tile {
+        byte.* = u8(i % 256)
+    }
+    var xs = List<u8>.new()
+    xs->reserve(TILE * COPIES)
+    for _ in 0..<COPIES {
+        xs->append(tile)
+    }
+    return xs
+}
+
+fn sum_squares(part: []u8) u64 {
+    var total: u64 = 0
+    for byte in part {
+        let n = u64(byte)
+        total += n * n + 3
+    }
+    return total
+}
+
+fn mapreduce(xs: []u8, cpu: std::Cpu) u64 {
+    let workers: usize = cpu.parallelism()
+    let width: usize = (xs.len() + workers - 1) / workers
+    var total: u64 = 0
+    taskgroup (cpu) {
+        for part in xs.chunks(width) {
+            total += spawn sum_squares(part)
+        }
+    }
+    return total
+}
+
+fn add(counter: std::Mutex<u64>, count: usize) {
+    for _ in 0..<count {
+        lock mut counter {
+            counter.* += 1
+        }
+    }
+}
+
+fn locked_count(cpu: std::Cpu) u64 {
+    let workers: usize = cpu.parallelism()
+    let counter = std::Mutex<u64>.new(0)
+    taskgroup (cpu) {
+        for i in 0..<workers {
+            var count: usize = ADDS / workers
+            if i < ADDS % workers {
+                count += 1
+            }
+            spawn add(counter, count)
+        }
+    }
+    lock counter {
+        return counter
+    }
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 2 {
+        stderr::print("usage: concurrency pingpong|spawn|mapreduce|lock\n", io)
+        return 2
+    }
+    let kernel: String = args[1]
+    let xs: List<u8>
+    var input_digest: u64 = 0
+    if kernel == "mapreduce" {
+        xs = map_input()
+        input_digest = 14695981039346656037
+        for byte in xs[0..<TILE] {
+            input_digest = (input_digest ^ u64(byte)) *% 1099511628211
+        }
+    } else {
+        xs = List<u8>.new()
+    }
+    let cpu = io.cpu()
+    let start: std::Instant = time::monotonic(io)
+    let total: u64
+    match kernel {
+        "pingpong" => {
+            let result: u64!std::ChannelError = pingpong(io)
+            if result.error != null {
+                panic("channel handoff failed")
+            }
+            total = result
+        }
+        "spawn" => total = spawn_join(cpu)
+        "mapreduce" => total = mapreduce(xs, cpu)
+        "lock" => total = locked_count(cpu)
+        _ => {
+            stderr::print("usage: concurrency pingpong|spawn|mapreduce|lock\n", io)
+            return 2
+        }
+    }
+    let elapsed: i64 = (time::monotonic(io) - start) / 1ns
+    if kernel == "mapreduce" {
+        try stdout::print("${input_digest} ${total} ${elapsed}\n", io)
+    } else {
+        try stdout::print("${total} ${elapsed}\n", io)
+    }
+    return 0
+}

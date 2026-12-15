@@ -286,7 +286,9 @@ def measure(out, key, conf, prep, series):
     if series == 0:
         here.mkdir(parents=True)
         long = conf.get('long_rows') and inputs.long_row(key)
-        result = {'samples': [], 'checks': {}, 'errors': {}, 'excluded': {}, 'series': [],
+        excluded = {lane: reason for lane, reason in action.get('excluded', {}).items()
+                    if lane in lanes or lane in package['errors']}
+        result = {'samples': [], 'checks': {}, 'errors': {}, 'excluded': excluded, 'series': [],
                   'reps': long[1] if long else conf['reps']}
     else:
         result = read(path)
@@ -348,8 +350,9 @@ def measure(out, key, conf, prep, series):
     save(path, result)
     label = chunk_label(key, record)
     passed = result['checks'].keys() | {s['lane'] for s in result['samples']}
+    failed = (result['errors'].keys() | package['errors'].keys()) - result['excluded'].keys()
     print(f'{label}: {len(passed)} lane(s) pass the oracle, {len(result["samples"])} timed runs, '
-          f'{len(result["errors"]) + len(package["errors"])} blocked or failed'
+          f'{len(failed)} blocked or failed'
           + (f', {n} not comparable' if (n := len(result['excluded']) + len(package['excluded'])) else ''),
           flush=True)
 
@@ -421,7 +424,8 @@ def report(data, previous):
     for key, r in results.items():
         action = prep['rows'][key]
         pkg = prep['packages'][action['package']]
-        errors = {**pkg['errors'], **r['errors']}
+        errors = {lane: error for lane, error in {**pkg['errors'], **r['errors']}.items()
+                  if lane not in action.get('excluded', {})}
         failures.extend((key, inputs.lane_name(lane), msg) for lane, msg in errors.items())
         if not pkg['lanes']:
             # Nothing was built (e.g. the source differs from the frozen capture): no row to compare cached lanes to.

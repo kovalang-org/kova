@@ -91,6 +91,13 @@ STANDALONE_OUTPUTS = {
                                    checksum='13416470938677027593 1172364563467615458'),
     'ownership_churn/records': dict(kind='timed-checksum', argv=['records'], work=3 * 32_768 * 100,
                                     checksum='9944445185867953536 18424693843957646268'),
+    # Work is round trips, tasks joined, bytes mapped, or mutex acquisitions by the workers.
+    'concurrency/pingpong': dict(kind='timed-checksum', argv=['pingpong'], work=1_000_000, checksum=1_000_000),
+    'concurrency/spawn': dict(kind='timed-checksum', argv=['spawn'], work=1_000_000, checksum=500_000_500_000,
+                              excluded={'rust': 'standard-library spawn starts an OS thread, not a lightweight task'}),
+    'concurrency/mapreduce': dict(kind='timed-checksum', argv=['mapreduce'], work=96 * 2**20,
+                                  checksum='9860295309544084261 2186457120768'),
+    'concurrency/lock': dict(kind='timed-checksum', argv=['lock'], work=1_000_000, checksum=1_000_000),
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:

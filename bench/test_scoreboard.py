@@ -147,9 +147,9 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 61)
+        self.assertEqual(len(rows), 65)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 47)
+        self.assertEqual(len(quick), 51)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
@@ -158,7 +158,8 @@ class ScoreboardTest(unittest.TestCase):
                       *(f'index_loops/{k}' for k in ('edit', 'life', 'bfs')),
                       'string_keys/count', 'string_keys/sort',
                       'output_volume/lines', 'output_volume/fasta', 'output_volume/print',
-                      'ownership_churn/nested', 'ownership_churn/records'}
+                      'ownership_churn/nested', 'ownership_churn/records',
+                      *(f'concurrency/{k}' for k in ('pingpong', 'spawn', 'mapreduce', 'lock'))}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
@@ -359,6 +360,18 @@ class ScoreboardTest(unittest.TestCase):
             calls = seed_rust.call_args_list
             self.assertEqual({call.args[2] for call in calls}, {'0123456789abcdef' * 2})
             self.assertEqual(sorted(call.kwargs['required'] for call in calls), [False, False, False, True, True])
+
+    def test_concurrency_checks_result_and_requires_kernel_time(self):
+        action = inputs.action(None, None, 'concurrency/mapreduce')
+        input_digest = 14695981039346656037
+        for b in bytes(range(256)) * 16:
+            input_digest = ((input_digest ^ b) * 1099511628211) % 2**64
+        expected = sum(n * n + 3 for n in range(256)) * (96 * 2**20 // 256)
+        self.assertEqual(inputs.oracle(action, 'rust', f'{input_digest} {expected} 1234\n'.encode()), 96 * 2**20)
+        for output in (f'{input_digest + 1} {expected} 1234\n', f'{input_digest} {expected + 1} 1234\n',
+                       f'{input_digest} {expected}\n'):
+            with self.assertRaisesRegex(ValueError, 'failed timed-checksum oracle'):
+                inputs.oracle(action, 'rust', output.encode())
 
     def test_output_volume_discards_payload_and_checks_stderr(self):
         row = inputs.action(None, None, 'output_volume/print')

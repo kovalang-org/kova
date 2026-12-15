@@ -418,10 +418,13 @@ def measure(args):
             say(f'timing at load {receipt["load_start"]}')
             for key, action in actions.items():
                 lanes, errors = packages[key.split('/')[0].removesuffix('-main')]
+                excluded = {lane: reason for lane, reason in action.get('excluded', {}).items()
+                            if lane in lanes or lane in errors}
                 long = args.full and not args.reps and inputs.long_row(key)
-                result = measure_row(action, lanes, long[1] if long else reps, args.full)
-                failed = result['errors']
-                result['errors'] = {**errors, **failed}
+                result = measure_row(action, {lane: exe for lane, exe in lanes.items() if lane not in excluded},
+                                     long[1] if long else reps, args.full)
+                result['excluded'] = excluded
+                result['errors'].update({lane: error for lane, error in errors.items() if lane not in excluded})
                 receipt['runtime'][key] = result
                 last = target_samples(result)
                 say(f'{key}' + ' (repeat)' * (len(result['spread']) > 1) + ': '
@@ -746,6 +749,8 @@ def render(receipt):
                     'x86-64 Kova CPU ms,x86-64 Kova RSS MiB,x86-64 / Kova via C,x86-64 / Go,x86-64 / Rust', rows), '']
     failures = [(f'`{key}`', lane, msg) for key, result in receipt['runtime'].items()
                 for lane, msg in result.get('errors', {}).items()]
+    failures += [(f'`{key}`', lane, why) for key, result in receipt['runtime'].items()
+                 for lane, why in result.get('excluded', {}).items()]
     failures += [(f'`{name}` build', f'{lane} {tier} {cache}', r['error']) for name, result in receipt['build'].items()
                  for tier in ('dev', 'release') for cache in ('cold', 'edit')
                  for lane, r in result.get(tier, {}).get(cache, {}).items() if 'error' in r]
