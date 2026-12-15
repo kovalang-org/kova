@@ -8,7 +8,10 @@
 // development and the release runtime are, with each I/O backend.
 #include "object.c"
 
+#include <inttypes.h>
 #include <limits.h>
+#include <locale.h>
+#include <math.h>
 #include <stdio.h>
 
 static const char *const here = "the conformance suite";
@@ -882,9 +885,93 @@ static void test_fibers(void) {
 }
 #endif
 
+static void check_fixed(kova_string *out, uint64_t bits, int places) {
+    double v;
+    memcpy(&v, &bits, sizeof v);
+    char want[512] = ">";
+    int n = isfinite(v) ? snprintf(want + 1, sizeof want - 1, "%.*f", places, v)
+                       : snprintf(want + 1, sizeof want - 1, "%s", isnan(v) ? "nan" : v < 0 ? "-inf" : "inf");
+    out->len = 0;
+    kova_text_putc(out, '>');
+    kova_native_fmt_fixed(out, v, places);
+    const bool same = n > 0 && (size_t)n < sizeof want - 1 && out->len == (size_t)n + 1 &&
+                      memcmp(out->ptr, want, out->len + 1) == 0;
+    CHECK(same);
+    if (!same) fprintf(stderr, "  %016" PRIx64 " at .%d: got %s; want %s\n", bits, places, out->ptr, want);
+}
+
+static void check_fixed_signs(kova_string *out, double v, int places) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    check_fixed(out, bits, places);
+    check_fixed(out, bits ^ (UINT64_C(1) << 63), places);
+}
+
+static void check_fixed_neighbors(kova_string *out, double v, int places) {
+    check_fixed_signs(out, nextafter(v, 0.0), places);
+    check_fixed_signs(out, v, places);
+    check_fixed_signs(out, nextafter(v, INFINITY), places);
+}
+
+static void test_fixed(void) {
+    kova_string out = {0};
+    const double edges[] = {
+        0.0, DBL_TRUE_MIN, nextafter(DBL_MIN, 0.0), DBL_MIN, DBL_MAX, INFINITY, NAN,
+        2.675, 0.9999, nextafter(0x1p53, 0.0), 0x1p53, nextafter(0x1p53, INFINITY),
+        nextafter(0x1p64, 0.0), 0x1p64, nextafter(0x1p128, 0.0), 0x1p128,
+    };
+    uint64_t random = UINT64_C(0x8afc34e562d19b07);
+    const int extra[] = {23, 24, 32, 50, 99, 100};
+    for (int i = 0; i < 23 + (int)(sizeof extra / sizeof extra[0]); i++) {
+        const int places = i <= 22 ? i : extra[i - 23];
+        for (size_t j = 0; j < sizeof edges / sizeof edges[0]; j++) check_fixed_signs(&out, edges[j], places);
+        // odd * 2^(-places-1) scales to odd * 5^places / 2: exact ties of both parities.
+        for (int odd = 1; odd <= 3; odd += 2) {
+            check_fixed_neighbors(&out, ldexp(odd, -places - 1), places);
+        }
+        if (places <= 22) {
+            const double scale = kova_exact_pow10[places];
+            check_fixed_neighbors(&out, 0.5 / scale, places); // zero to one unit
+            check_fixed_neighbors(&out, 10.0 - 0.5 / scale, places); // carry into a new digit
+            // Bracket the last scaled integer that fits in 128 bits. Since 2^128 is
+            // exact and the division rounds once, an adjacent float is on each side.
+            check_fixed_neighbors(&out, 0x1p128 / scale, places);
+            // A full significand with shifts of -127 and -128, then +127 and +128.
+            check_fixed_signs(&out, 0x1.fffffffffffffp52 * ldexp(1.0, -127 - places), places);
+            check_fixed_signs(&out, 0x1.fffffffffffffp52 * ldexp(1.0, -128 - places), places);
+            check_fixed_signs(&out, ldexp(0x1p52, 127 - places), places);
+            check_fixed_signs(&out, ldexp(0x1p52, 128 - places), places);
+        }
+        for (int j = 0; j < 4096; j++) {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            check_fixed(&out, random, places);
+            // Also sample densely around exponents that exercise the integer path.
+            const uint64_t exponent = 943 + (random >> 52 & 0xff);
+            check_fixed(&out, (random & UINT64_C(0x800fffffffffffff)) | (exponent << 52), places);
+        }
+    }
+    const int modes[] = {FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        CHECK(fesetround(modes[i]) == 0);
+        check_fixed(&out, UINT64_C(0x3fc0000000000000), 2); // 0.125
+        check_fixed(&out, UINT64_C(0xbfc0000000000000), 2);
+        check_fixed(&out, 1, 2);
+    }
+    CHECK(fesetround(FE_TONEAREST) == 0);
+    if (setlocale(LC_NUMERIC, "de_DE.UTF-8")) {
+        check_fixed(&out, UINT64_C(0x3ff4000000000000), 2); // 1.25
+        check_fixed(&out, UINT64_C(0xffefffffffffffff), 100);
+        CHECK(setlocale(LC_NUMERIC, "C") != NULL);
+    }
+    kova_drop_string(&out);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     kova_start();
+    test_fixed();
     test_address();
     test_wakeup();
     test_process_event();

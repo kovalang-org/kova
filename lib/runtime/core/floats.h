@@ -1,3 +1,6 @@
+#include <fenv.h>
+#include <limits.h>
+
 // The shortest decimal of a float, by Schubfach (Giulietti, "The Schubfach way to render
 // doubles"), as Java's `DoubleToDecimal` does it. The paper's g for 10^e is
 // floor(10^e 2^(125 - floor(log2 10^e))) + 1, a 126-bit number. Of the 617 a double uses,
@@ -494,6 +497,76 @@ KOVA_FN void kova_fmt_exp(kova_string *o, double v, bool single, int places, boo
     kova_fmt_int(o, x < 0, (uint64_t)(x < 0 ? -x : x));
 }
 
+// Pop one digit or a pair. Keep the division narrow once the remaining digits fit in a word.
+KOVA_FN unsigned kova_fixed_pop(unsigned __int128 *n, uint64_t base) {
+    const unsigned __int128 q = *n >> 64 ? *n / base : (uint64_t)*n / base;
+    const unsigned r = (unsigned)(*n - q * base);
+    *n = q;
+    return r;
+}
+
+KOVA_FN void kova_fixed_pair(char *out, unsigned pair) {
+    static const char digits[] =
+        "00010203040506070809" "10111213141516171819" "20212223242526272829"
+        "30313233343536373839" "40414243444546474849" "50515253545556575859"
+        "60616263646566676869" "70717273747576777879" "80818283848586878889"
+        "90919293949596979899";
+    memcpy(out, digits + 2 * pair, 2);
+}
+
+// The rounded integer counts units of 10^-places; split its digits at the point.
+KOVA_FN void kova_fixed_digits(kova_string *o, unsigned __int128 n, bool neg, int places) {
+    char buf[39 + 1 + 1]; // Up to 39 digits in 128 bits, plus point and sign.
+    char *const end = buf + sizeof buf;
+    char *p = end;
+    if (places > 0) {
+        if (places & 1) *--p = (char)('0' + kova_fixed_pop(&n, 10));
+        for (int i = 0; i < places / 2; i++) {
+            p -= 2;
+            kova_fixed_pair(p, kova_fixed_pop(&n, 100));
+        }
+        *--p = '.';
+    }
+    while (n >= 100) {
+        p -= 2;
+        kova_fixed_pair(p, kova_fixed_pop(&n, 100));
+    }
+    if (n >= 10) {
+        p -= 2;
+        kova_fixed_pair(p, (unsigned)n);
+    } else {
+        *--p = (char)('0' + (unsigned)n);
+    }
+    if (neg) *--p = '-';
+    kova_text_put(o, p, (size_t)(end - p));
+}
+
+KOVA_FN bool kova_fmt_fixed_exact(kova_string *o, uint64_t raw, int places) {
+    if ((unsigned)places > 22 || fegetround() != FE_TONEAREST) return false;
+    // Keep libc's decimal separator in C hosts that change the numeric locale.
+    if (places > 0 && strcmp(nl_langinfo(RADIXCHAR), ".") != 0) return false;
+
+    const int biased = (int)(raw >> 52) & 0x7ff;
+    const uint64_t frac = raw & ((UINT64_C(1) << 52) - 1);
+    const uint64_t m = biased ? frac | (UINT64_C(1) << 52) : frac;
+    // Scale m * 2^e by 10^places: 5^22 < 2^52, so the product fits before shifting.
+    const int shift = (biased ? biased - 1075 : -1074) + places;
+    const unsigned __int128 scaled = (unsigned __int128)m * kova_pow5[places];
+    unsigned __int128 n = 0;
+    if (shift >= 0) {
+        if (shift >= 128 || scaled > (~(unsigned __int128)0 >> shift)) return false;
+        n = scaled << shift;
+    } else if (shift > -128) {
+        const int down = -shift;
+        n = scaled >> down;
+        const unsigned __int128 rest = scaled - (n << down);
+        const unsigned __int128 half = (unsigned __int128)1 << (down - 1);
+        n += rest > half || (rest == half && (n & 1));
+    } // With at least 128 bits shifted out, the product is strictly below halfway.
+    kova_fixed_digits(o, n, raw >> 63, places);
+    return true;
+}
+
 // `${x:.2}`: a float with `places` digits after the `.`, rounded, as C's `%.*f` writes it.
 // A NaN or an infinity is written as without the option.
 KOVA_FN void kova_fmt_fixed(kova_string *o, double v, int places) {
@@ -501,10 +574,15 @@ KOVA_FN void kova_fmt_fixed(kova_string *o, double v, int places) {
         kova_fmt_float(o, v, false, false);
         return;
     }
-    const int n = snprintf(NULL, 0, "%.*f", places, v);
-    kova_string_reserve(o, (size_t)n, "a value being formatted");
-    snprintf((char *)o->ptr + o->len, (size_t)n + 1, "%.*f", places, v);
-    o->len += (size_t)n;
+    uint64_t raw;
+    memcpy(&raw, &v, sizeof raw);
+    if (kova_fmt_fixed_exact(o, raw, places)) return;
+
+    // Sign, 309 integral digits, the locale's point, up to 100 fractional digits, and NUL.
+    char buf[1 + 309 + MB_LEN_MAX + 100 + 1];
+    const int n = snprintf(buf, sizeof buf, "%.*f", places, v);
+    if (n < 0 || (size_t)n >= sizeof buf) kova_panic("could not format a float", "a value being formatted");
+    kova_text_put(o, buf, (size_t)n);
 }
 
 KOVA_FN void kova_fmt_f64(kova_string *o, double v) { kova_fmt_float(o, v, false, false); }
