@@ -170,7 +170,7 @@ Declaring arithmetic grants [no generic constraint](generics.md#interfaces-and-g
 
 ## SIMD vectors
 
-Why they matter more here than in C: a checked integer loop isn't vectorised by the C compiler, as its overflow checks stop it ([Builds](build.md#costs-accepted)), so a checked sum runs at 3.6× C's time, and a vector pays one bounds check per load, not one per item. Vectors are how a program, and `std` inside its own functions (`s.index_of`, the `Map`'s groups, UTF-8, hex), opts in to speed.
+Why they matter more here than in C: the release back end doesn't vectorise or split a loop, and a checked one couldn't be reordered anyway, as a different order panics on different inputs ([Builds](build.md#costs-accepted)); so a checked `i64` sum runs at 3.5× C's time, with `+%` too, and a vector pays one bounds check per load, not one per item. Vectors are how a program, and `std` inside its own functions (`s.index_of`, the `Map`'s groups, UTF-8, hex), opts in to speed.
 
 - **A fixed list of built-in types, named lane type × count:** `f32x4`, `f32x8`, `f64x2`, `f64x4`, `i8x16`, `i8x32`, `u8x16`, `u8x32`, `i16x8`, `i16x16`, `u16x8`, `u16x16`, `i32x4`, `i32x8`, `u32x4`, `u32x8`, `i64x2`, `i64x4`, `u64x2`, `u64x4`: 128 and 256 bits, the spelling of Rust's portable SIMD and Go's `simd/archsimd`.
 - **The lane count is written, never chosen per target.** A type means the same in every build; `min_cpu` ([Builds](build.md#build-modes-and-checks)) only changes how many registers an `f32x8` takes.
@@ -265,6 +265,7 @@ if hit != null {
 | A `cmp` module for `min`, `max` and `clamp`, as Rust's `std::cmp` | It would hold nothing else, and cost numeric code a second import |
 | The library's functions (`sin` … `pow`) generic over `std::Float` | An `f32` version would be the `f64` code rounded: the generic signature hides the conversion `f32(math::sin(f64(x)))` shows, and costs `math::cos` as a function value |
 | Reductions as free functions, `math::sum(xs)`, as Python, Julia and Go's `slices.Max` | Go's are free because Go can't attach a function to its built-in slices; a slice's functions here are its own (`join`, `sort`); `min` and `max` need only `std::Order`, so a `String` slice has them, which isn't `math`'s |
+| The optimiser splitting a sum loop into lanes, wrapping, or checked behind a per-block guard that reruns a failing block in written order | Measured: four scalar lanes take a `+%` `i64` sum from 3.5× to 1.9× C, and C's speed needs vector lanes in both back ends. Across `std`, the benchmark programs and a ported compiler front end, no loop had the shape but two benchmark loops; the loops that do have it are mostly `xs.sum()`'s job, which can be made fast in the runtime at no compile cost |
 | Float `xs.sum()` left to right, as Rust and Python | Never vectorised: 8 partial sums ran 7–8× faster in C at `-O2` with no fast-math, and are more accurate |
 | `f64.MIN` | The smallest positive in C, Python and Zig and the most negative in Rust: either meaning surprises half its writers. Its error gives both values, and `-f64.INF` for a running maximum's start |
 | `signum`, `fract`, degrees and radians, integer `pow`, `gcd`, `div_ceil`, `e` and other constants, as Rust has | Go's `math` has none of `signum`, `fract` or degrees, and each is a line of what is built, which its error gives: `x - math::trunc(x)` for `fract`, `x * (math::PI / 180.0)`, an `if` for `signum` |
@@ -291,7 +292,7 @@ if hit != null {
 - **`%`, bitwise and wrapping operators on declared types, operators across instances such as `Quantity<U> * Quantity<V>`, and units of measure** are outside the declared arithmetic rules.
 - **Typed vector conversions and `Vector4<f32>` ↔ `f32x4` conversions** wait for a need beyond explicit field conversions and SIMD loads and stores. Passing geometry vectors in an `export fn` is a separate [C ABI question](c-abi.md#open-questions).
 - **Conversions between lane types and shuffles** (`i32x8` to `f32x8`, `u8x32` widened to two `u16x16`), and a function compiled for more CPU features behind a run-time test, as Rust and Go have ([Builds](build.md#build-modes-and-checks) defers it). They come with the first program that needs them.
-- **A fast copy of a checked loop behind one guard (loop versioning)**, the general fix for checked loops the C compiler doesn't vectorise. A separate decision.
+- **A fast copy of a checked loop behind one guard (loop versioning)**, for checked loops other than sums (sums: Alternatives considered). A separate decision.
 - **Correctly rounded math.** What would bring it: a common kind of program that compares trigonometric digits exactly with an outside source; a correctly rounded library fast without FMA; or glibc moving `sin`, `exp`, `log` and `pow` to correctly rounded code. A move changes last bits only, no source.
 - **`std::math`'s transcendental functions written in Kova**, checked bit for bit against musl's C. Not needed for the same digits everywhere.
 - **A shift amount of any integer type**, as Rust and Go take, if programs ask: loosening breaks nothing.
