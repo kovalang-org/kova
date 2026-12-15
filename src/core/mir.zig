@@ -428,6 +428,9 @@ pub const Func = struct {
     /// By core value, set by selection and read only by it: a producer its sole user
     /// absorbs (`Sink`), written at that user and nowhere else.
     sinks: []Sink = &.{},
+    /// Core use counts from release selection, for deciding whether folding an
+    /// index offset would leave the original arithmetic live.
+    index_uses: []const u8 = &.{},
     /// By core value, set by release selection where `Address.lea_stride` and read only by
     /// it: whether only element addresses read it, as their index (`Facts.indexed`).
     index_only: []const bool = &.{},
@@ -724,6 +727,7 @@ pub fn selectWithRows(g: *const G.Graph, options: Options, rows: ?*Rows) !Func {
     const facts: ?Facts = if (options.matcher) try Facts.scan(g, options.rules.address.lea_stride) else null;
     if (facts) |f| {
         use_counts = f;
+        m.index_uses = f.uses;
         if (f.indexed.len != 0) {
             const only = try a.alloc(bool, f.uses.len);
             // Both counts saturate: at the most, other reads may hide among them.
@@ -1490,15 +1494,41 @@ fn addressOf(m: *const Func, g: *const G.Graph, defs: []const ?*const G.Op, ty: 
             else
                 null else null;
             if (stride) |s| idx.shift = s.shift;
-            // `p + (i + 8)`: the literal is a displacement, the same address.
-            if (idx.shift == 0 and stride == null) fold_sum: {
-                const sum = defs[@backingInt(idx.value)] orelse break :fold_sum;
-                if (sum.* != .arithmetic or sum.arithmetic.op != .add) break :fold_sum;
-                const k = displacement(defs, sum.arithmetic.operands[1]) orelse break :fold_sum;
-                const off = std.math.add(i32, addr.offset, k) catch break :fold_sum;
-                if (!m.rules.address.fitsIndex(0, off, ty) or !m.rules.address.fitsDisp(off, ty)) break :fold_sum;
-                idx.value = sum.arithmetic.operands[0];
-                addr.offset = off;
+            const indexed_disp = m.rules.address.index == .any;
+            const fold_sub = indexed_disp and (!g.checks or
+                (m.index_uses.len != 0 and m.index_uses[@backingInt(def.ptr_add[1])] == 1));
+            if (stride == null and (fold_sub or idx.shift == 0)) {
+                var value = idx.value;
+                var outer = addr.offset;
+                var subtracted = false;
+                // A ptr_add offset is a word; addressIndex peels only a word
+                // multiply, and each add or sub has word operands. Don't look
+                // through a conversion: narrow arithmetic wraps before widening.
+                // Fold modulo 2^64, then require an encodable displacement.
+                for (0..@as(usize, if (fold_sub) 4 else 1)) |depth| {
+                    const sum = defs[@backingInt(value)] orelse break;
+                    if (sum.* != .arithmetic) break;
+                    const x = sum.arithmetic;
+                    if (x.op != .add and !(fold_sub and x.op == .sub)) break;
+                    const k: i64 = @bitCast(wordLiteral(defs, x.operands[1]) orelse break);
+                    // For addition alone keep the single unscaled fold. It can
+                    // use the address directly without changing a separate check.
+                    const single_add = depth == 0 and x.op == .add and idx.shift == 0 and std.math.cast(i32, k) != null;
+                    // In checked code an index may still feed a check or a loop
+                    // edge. Don't keep both the adjusted index and its input live.
+                    const peel = fold_sub and x.checked_at == null and (!g.checks or m.index_uses[@backingInt(value)] == 1);
+                    if (!peel and !single_add) break;
+                    const delta = (if (x.op == .sub) 0 -% k else k) << idx.shift;
+                    outer = std.math.cast(i32, @as(i64, outer) +% delta) orelse break;
+                    if (!indexed_disp and outer != 0) break;
+                    value = x.operands[0];
+                    subtracted = subtracted or x.op == .sub;
+                    if (subtracted or single_add) {
+                        idx.value = value;
+                        addr.offset = outer;
+                    }
+                    if (!peel) break;
+                }
             }
             if (!m.rules.address.fitsIndex(idx.shift, addr.offset, ty)) break :fold;
             index = idx.value;
