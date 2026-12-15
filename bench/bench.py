@@ -86,7 +86,7 @@ def reference_info(package, lane):
     if lane == 'clang':
         return {}
     info = {'source': inputs.file_hashes(inputs.reference_source(package, lane))}
-    return dict(info, flags=list(inputs.handwritten_flags(package))) if lane == 'c-handwritten' else info
+    return dict(info, flags=list(inputs.C_FLAGS)) if lane == 'c-handwritten' else info
 
 
 def runtime_references(name, rows, conf, tools, manifest, cache):

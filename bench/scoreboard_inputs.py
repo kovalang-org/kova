@@ -74,9 +74,9 @@ CHECKSUM_WORK = dict(sort=10_000_000, map=9_000_000, lru=10_000_000, trees=68_33
                      json=45_000, sieve=200_000_000, set=9_000_000)
 # Single-file ports qualified against the scoreboard's fixed inputs and checksums.
 HANDWRITTEN = {
-    'sort': 'fa358eaf0e4aab570bd06f79470e903292a7ecde598b3935c58c06b4e1693445',
-    'map': 'd95bb81e418f3b15735503db92d0e8db8512eeb20d6972d1da1328ea9a1dcdba',
-    'lru': '98a2caae563b6e168665cdbb4761d2e223a3f78e6008d272ce0fc828678257b2',
+    'sort': '1c3207aebb620baf48c568bd7eb36cf77cd3ecced06edecfc6958859a40d4372',
+    'map': '2a9ecfb549cf771e8554f048547ea2d7a54344a69a926d3ee6686b3ce2c51461',
+    'lru': 'f780d971ebacb3f6e33802a1a1479f61134c654b2671a8ae1b7b7e8060b30f9f',
     'trees': 'e87fe97b0fbe86789a48233537901a52a4291bc9443418f26e58f5e1007e9326',
     'sieve': 'ec742488ef4a905c5a57a492d8984fe7c1d52080871f8eac1d5f1ae884b467a9',
     'raytrace': '6a0e6d8c9dc5e855065565e5b8d05757b8052159eac41c63a16aca526fcf3961',
@@ -85,15 +85,14 @@ HANDWRITTEN = {
     'mandelbrot': '6973054d2dd44fdac4eab04dc341e7e19f00210429eb8a85edfd26998a09ce49',
     'byte_hash': '18a967acc97dd7af174004daec606b5267f7b2e927323b09c20090bf344935bf',
 }
-STANDALONE_CFLAGS = ('--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm')
+# Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
+# for a newer CPU.
+C_FLAGS = ('--no-default-config', '-march=x86-64', '-std=gnu11', '-O2', '-ffp-contract=off', '-lm')
 # Use the baseline ISA even if the local toolchain is configured for a newer CPU.
 PORT_ENV = dict.fromkeys(STANDALONE_PACKAGES, {
     'go': {'GOAMD64': 'v1'},
     'rust': {'RUSTFLAGS': '-Ctarget-cpu=x86-64', 'RUSTC_WRAPPER': '', 'RUSTC_WORKSPACE_WRAPPER': ''},
 })
-REL_CFLAGS = ('-std=gnu11', '-O2', '-fstack-clash-protection', '-ffp-contract=off',
-              '--param=max-inline-insns-single=200', '--param=max-inline-insns-auto=30',
-              '-Wno-unused-command-line-argument')
 
 
 class NotComparable(ValueError):
@@ -574,10 +573,6 @@ def port(package, src, lane):
     return binary(exe, build=cmd, build_env=env, source=file_hashes(src))
 
 
-def handwritten_flags(name):
-    return STANDALONE_CFLAGS if name in STANDALONE_PACKAGES else REL_CFLAGS
-
-
 def handwritten(package, src, host_inputs):
     source = file_hashes(src)
     want = HANDWRITTEN.get(package.name)
@@ -586,7 +581,7 @@ def handwritten(package, src, host_inputs):
     dest = package / 'c-handwritten'
     dest.mkdir()
     exe = dest / 'program'
-    cmd = ['clang', '-o', str(exe), str(src / 'main.c'), *handwritten_flags(package.name)]
+    cmd = ['clang', '-o', str(exe), str(src / 'main.c'), *C_FLAGS]
     env = dict(PATH=os.environ['PATH'], LC_ALL='C')
     logged(cmd, dest / 'build.log', env=env)
     return binary(exe, build=cmd, build_env=env, source=source, host=verify_host(exe, host_inputs),

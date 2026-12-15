@@ -25,9 +25,8 @@ def receipt(runtime, x86_runtime):
 
 class TargetsTest(unittest.TestCase):
     def test_c_flags_drop_only_the_x86_baseline(self):
-        self.assertNotIn('-march=x86-64', targets.c_flags('nbody'))
-        self.assertIn('-ffp-contract=off', targets.c_flags('nbody'))
-        self.assertEqual(targets.c_flags('sort'), list(targets.inputs.REL_CFLAGS))
+        self.assertNotIn('-march=x86-64', targets.C_FLAGS)
+        self.assertEqual(set(targets.inputs.C_FLAGS) - set(targets.C_FLAGS), {'-march=x86-64'})
 
     def test_bar_is_fifteen_percent_over_the_x86_ratio(self):
         r = receipt({'sort-main': dict(samples=[sample('release', 115), sample('c', 100), sample('go', 99)],

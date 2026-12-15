@@ -445,8 +445,11 @@ def render(data):
     parts += ['## How it was built and run',
               'Kova programs are optimised release builds with runtime safety checks on: each package manifest leaves '
               'the release settings at their defaults (`checks = true`, `optimize = "speed"`, `min_cpu` the '
-              'baseline). C, Rust and Go are idiomatic ports of the same algorithm and data layout, checked against '
-              'the same output.',
+              'baseline). Every program does the same task and prints the same output. Each is written the ordinary way '
+              'in its language, with its standard library only and nothing tuned; where a workload names an '
+              'algorithm, every program uses it. So `sort` uses each language\'s standard sort (`qsort` in C), and '
+              '`map` and `lru` its standard hash map and containers; C has no hash map, so its programs use a plain '
+              'open-addressing table.',
               '\n'.join([*lines,
               '- What each language checks at run time: Kova checks integer overflow, bounds, handles to removed '
               'entries, narrowing conversions, shift amounts and division by zero. Rust checks bounds and division by '

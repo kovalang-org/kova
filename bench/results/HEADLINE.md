@@ -49,7 +49,7 @@ Each program's peak resident memory (max RSS), the median of the 3 rounds; in br
 
 ## How it was built and run
 
-Kova programs are optimised release builds with runtime safety checks on: each package manifest leaves the release settings at their defaults (`checks = true`, `optimize = "speed"`, `min_cpu` the baseline). C, Rust and Go are idiomatic ports of the same algorithm and data layout, checked against the same output.
+Kova programs are optimised release builds with runtime safety checks on: each package manifest leaves the release settings at their defaults (`checks = true`, `optimize = "speed"`, `min_cpu` the baseline). Every program does the same task and prints the same output. Each is written the ordinary way in its language, with its standard library only and nothing tuned; where a workload names an algorithm, every program uses it. So `sort` uses each language's standard sort (`qsort` in C), and `map` and `lru` its standard hash map and containers; C has no hash map, so its programs use a plain open-addressing table.
 
 - Kova: `kova build --release`
 - C: `clang -std=gnu11 -O2 -fstack-clash-protection -ffp-contract=off --param=max-inline-insns-single=200 --param=max-inline-insns-auto=30 -Wno-unused-command-line-argument` (`sort-main`, `map-main`, `lru-main`, `trees-main`, `sieve-main`)

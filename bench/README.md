@@ -106,8 +106,6 @@ A port answers one question: how fast is this program when a competent programme
 
 Someone fluent in the language reviews a port once against these rules; then it is frozen. It changes when a line breaks a rule, not when a faster version exists: the fastest possible program is a different benchmark (the Benchmarks Game's), and the headline measures ordinary code. The headline is a median over nine rows, so one debatable port barely moves it.
 
-The C ports of `sort`, `map` and `lru` don't meet rule 3 yet: they are Kova's own `std` algorithms written in C without its checks, as each file's header says, so on those rows C measures what Kova's checks and code generation cost rather than ordinary C.
-
 ## Frozen C reference
 
 The archive, `final-c.tar.zst` under `bench/frozen/`, is a private capture, not published: it records the paths and toolchain of the machine it was captured on. Only the Kova via C and matched C lanes need it: their figures in [RESULTS.md](RESULTS.md) and [Core SSA through LLVM](core-llvm.md) were captured once and reproduce only where it is present, and `core_llvm.py` uses it for the captured rows. Other lanes use in-tree inputs, so `bench.py` (the [headline run](#headline-run) included), `baseline_pair.py` and `targets.py remote` do not need this archive. A `bench.py` run without it reports those two lanes as not comparable, with the reason, and runs the rest; `core_llvm.py` stops before building with a message that points here (except when selecting only `frontend`, which has no C reference); the unit test that compares the copy with the archive is skipped.

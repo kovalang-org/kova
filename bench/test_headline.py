@@ -27,7 +27,7 @@ def setUpModule():
         system=lambda: 'Linux', machine=lambda: 'x86_64')))
     unittest.enterModuleContext(mock.patch.object(board, 'shutil', SimpleNamespace(which=lambda tool: f'/usr/bin/{tool}')))
 
-FLAGS = ['--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm']
+FLAGS = ['--no-default-config', '-march=x86-64', '-std=gnu11', '-O2', '-ffp-contract=off', '-lm']
 # CPU ms per round: Kova is 10-12% slower than C on nbody and level on sort; level with Rust; faster than Go on
 # nbody and slower on sort. Peak memory in KiB: every nbody program stays under 4 MiB.
 CPU = {'nbody-main': dict(native=[1100, 1120, 1110], **{'c-handwritten': [1000] * 3}, rust=[1120, 1100, 1110],
@@ -47,7 +47,7 @@ def receipt():
         env = dict(RUSTFLAGS='-Ctarget-cpu=x86-64', GOAMD64='v1') if standalone else {}
         return {'native': dict(build=['<run>/kova', 'build', '--release']),
                 'c-handwritten': dict(build=['clang', '-o', '<run>/program', '<checkout>/main.c',
-                                             *(FLAGS if standalone else ['-std=gnu11', '-O2'])]),
+                                             *FLAGS]),
                 'rust': dict(build=['cargo', 'build', '--release'], build_env=env),
                 'go': dict(build=['go', 'build'], build_env=env)}
 
@@ -117,8 +117,8 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn("- Rust: the median workload takes 1.00× Kova's CPU time (rounds 0.98–1.02×) across 2 workloads, "
                       "too close to call.", text)
         self.assertIn('Kova is faster on 1 of 2, slower on 1 and too close to call on 0.', text)
-        self.assertIn('- C: `clang --no-default-config -march=x86-64 -O2 -ffp-contract=off -lm` (`nbody-main`)', text)
-        self.assertIn('- C: `clang -std=gnu11 -O2` (`sort-main`)', text)
+        # One C command builds every row.
+        self.assertIn('- C: `clang --no-default-config -march=x86-64 -std=gnu11 -O2 -ffp-contract=off -lm`\n', text)
         self.assertIn('- Rust: `cargo build --release` with `RUSTFLAGS=-Ctarget-cpu=x86-64` (`nbody-main`)', text)
         self.assertIn('- Kova: `kova build --release`\n', text)
         self.assertIn('runtime safety checks on', text)

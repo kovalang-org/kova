@@ -394,7 +394,8 @@ class ScoreboardTest(unittest.TestCase):
                 if name in inputs.HANDWRITTEN:
                     inputs.handwritten(package, src / 'c', None)
                     cc = logged.call_args.args[0]
-                    self.assertEqual(cc[4:], ['--no-default-config', '-march=x86-64', '-O2', '-ffp-contract=off', '-lm'])
+                    self.assertEqual(cc[4:], ['--no-default-config', '-march=x86-64', '-std=gnu11', '-O2',
+                                              '-ffp-contract=off', '-lm'])
                 for lane, key, value in (('go', 'GOAMD64', 'v1'), ('rust', 'RUSTFLAGS', '-Ctarget-cpu=x86-64')):
                     inputs.port(package, src / lane, lane)
                     call = logged.call_args
