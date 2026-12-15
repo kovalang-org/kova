@@ -1,4 +1,5 @@
-//! Sort records by score, then id, with `sort_by_key`.
+//! Sort records by score, then id, with `sort_unstable_by_key`: ids are unique, so no two
+//! keys tie and an unstable sort gives the same order.
 
 const COUNT: u32 = 10_000_000;
 const SCORES: u32 = 1_000_000;
@@ -35,6 +36,6 @@ fn main() {
         let score = random.next_u32() % SCORES;
         records.push(Record { id, score });
     }
-    records.sort_by_key(|r| (r.score, r.id));
+    records.sort_unstable_by_key(|r| (r.score, r.id));
     println!("{}", checksum(&records));
 }

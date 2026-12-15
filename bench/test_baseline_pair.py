@@ -306,6 +306,7 @@ class BaselinePairTest(unittest.TestCase):
             if argv[0] == 'launcher':
                 executed.append(cwd)
                 Path(env['SCORE_USAGE_LOG']).write_text('10000 10 1 20\n')
+                return bp.sp.CompletedProcess(argv, 0, b'725857544\n', b'')  # sort's checksum
             else:
                 lane = Path(argv[0]).parents[1].name
                 tier = 'release' if '--release' in argv else 'dev'

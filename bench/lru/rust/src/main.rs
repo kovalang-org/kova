@@ -50,7 +50,12 @@ impl Lru {
             return;
         }
         let i = if self.nodes.len() < self.cap {
-            self.nodes.push(Node { key, value, prev: None, next: None });
+            self.nodes.push(Node {
+                key,
+                value,
+                prev: None,
+                next: None,
+            });
             self.nodes.len() - 1
         } else {
             let i = self.tail.expect("a full cache has a tail");

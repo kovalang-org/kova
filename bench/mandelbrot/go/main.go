@@ -13,11 +13,11 @@ const (
 	maxIterations = 50
 )
 
-func inSet(real, imag float64) bool {
+func inSet(cr, ci float64) bool {
 	var zr, zi, zrSquared, ziSquared float64
 	for range maxIterations {
-		zi = 2*zr*zi + imag
-		zr = zrSquared - ziSquared + real
+		zi = 2*zr*zi + ci
+		zr = zrSquared - ziSquared + cr
 		zrSquared, ziSquared = zr*zr, zi*zi
 		if zrSquared+ziSquared > 4 {
 			return false
@@ -32,10 +32,10 @@ func writePBM(out io.Writer) error {
 	}
 	for y := range size {
 		var row [(size + 7) / 8]byte
-		imag := 2*float64(y)/size - 1
+		ci := 2*float64(y)/size - 1
 		for x := range size {
-			real := 2*float64(x)/size - 1.5
-			if inSet(real, imag) {
+			cr := 2*float64(x)/size - 1.5
+			if inSet(cr, ci) {
 				row[x/8] |= 0x80 >> (x % 8)
 			}
 		}

@@ -5,11 +5,6 @@ package main
 
 import "fmt"
 
-const (
-	minDepth = 4
-	maxDepth = 18
-)
-
 // Node holds two subtrees, or none (both nil).
 type Node struct {
 	left, right *Node
@@ -48,5 +43,6 @@ func binaryTrees(minDepth, maxDepth int) uint64 {
 }
 
 func main() {
+	const minDepth, maxDepth = 4, 18
 	fmt.Println(binaryTrees(minDepth, maxDepth))
 }

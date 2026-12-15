@@ -48,7 +48,7 @@ impl Tally {
 fn main() {
     let mut random = Xorshift::new();
     let mut keys = Vec::with_capacity(KEY_COUNT);
-    // Each key's value is its top 24 bits, so the sum of the values found stays exact in JS.
+    // Each key's value is its top 24 bits, so the sum of the values found stays below 2^53.
     // The map starts empty and grows, as in the other languages.
     let mut map = HashMap::new();
     for _ in 0..KEY_COUNT {

@@ -9,29 +9,26 @@ const (
 	rounds = 4
 )
 
-// sieve marks which numbers below limit are prime: isPrime[n] says whether n is. Each
-// prime p crosses out its multiples from p*p on, as the smaller ones were crossed out by a
-// smaller prime.
+// sieve marks which numbers below limit are composite: composite[n] says whether n is, and
+// every n from 2 on that isn't is prime. Each prime p crosses out its multiples from p*p
+// on, as the smaller ones were crossed out by a smaller prime.
 func sieve(limit int) []bool {
-	isPrime := make([]bool, limit)
-	for n := 2; n < limit; n++ {
-		isPrime[n] = true
-	}
+	composite := make([]bool, limit)
 	for p := 2; p*p < limit; p++ {
-		if isPrime[p] {
+		if !composite[p] {
 			for multiple := p * p; multiple < limit; multiple += p {
-				isPrime[multiple] = false
+				composite[multiple] = true
 			}
 		}
 	}
-	return isPrime
+	return composite
 }
 
-// countPlusSum is the number of primes the sieve marked, plus their sum.
-func countPlusSum(isPrime []bool) uint64 {
+// countPlusSum is the number of primes the sieve left, plus their sum.
+func countPlusSum(composite []bool) uint64 {
 	var count, sum uint64
-	for n, prime := range isPrime {
-		if prime {
+	for n := 2; n < len(composite); n++ {
+		if !composite[n] {
 			count++
 			sum += uint64(n)
 		}

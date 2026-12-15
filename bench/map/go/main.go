@@ -25,7 +25,7 @@ func (r *xorshift) nextU64() uint64 {
 func main() {
 	random := xorshift{state: 2463534242}
 	keys := make([]uint64, keyCount)
-	// Each key's value is its top 24 bits, so the sum of the values found stays exact in JS.
+	// Each key's value is its top 24 bits, so the sum of the values found stays below 2^53.
 	m := make(map[uint64]uint64)
 	for i := range keys {
 		keys[i] = random.nextU64()

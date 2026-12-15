@@ -1,5 +1,6 @@
 """Benchmark status builds; each runs under the host gate."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -49,6 +50,17 @@ def prepare_benchmark(name, pkg):
     shutil.copytree(ROOT / BENCHMARKS[name], pkg, symlinks=True)
 
 
+def expected_output(name):
+    """What a classic fixture or sieve prints: 42 from Lox's smoke script; nothing from json and set, which check
+    their checksum inside the program; the checksum the frozen oracle records from the others."""
+    if name == 'lox':
+        return b'42\n'
+    if name in ('json', 'set'):
+        return b''
+    actions = json.loads((ROOT / 'bench/frozen/oracle/manifest.json').read_bytes())['actions']
+    return f'{actions[name + "-main"]["checksum"]}\n'.encode()
+
+
 def benchmark_tiers(name):
     return ('release',) if name in CLASSIC else ('dev', 'release')
 
@@ -79,13 +91,10 @@ def benchmark(name, kova, work):
                 if name == 'lox':
                     (out / 'smoke.lox').write_text('print 42;\n')
                     args = ['smoke.lox']
-                if name == 'sieve':
-                    call([exe], out, env)
-                else:
-                    run = call([exe, *args], out, env, capture_output=True)
-                    expected = b'42\n' if name == 'lox' else b''
-                    if run.stdout != expected or run.stderr:
-                        raise ValueError(f'{name}: unexpected output: {run.stdout!r}, {run.stderr!r}')
+                run = call([exe, *args], out, env, capture_output=True)
+                expected = expected_output(name)
+                if run.stdout != expected or run.stderr:
+                    raise ValueError(f'{name}: unexpected output: {run.stdout!r}, {run.stderr!r}')
         print(f'bench: {name} {tier}: pass', flush=True)
 
 

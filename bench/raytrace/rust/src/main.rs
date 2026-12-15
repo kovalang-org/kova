@@ -2,7 +2,7 @@
 // 200×112 pixels, 4 samples per pixel, depth 50, seed 42.
 // Prints width, height and the FNV-1a checksum of the RGB bytes.
 
-use std::ops::{Add, Mul, Neg, Sub};
+use std::ops::{Add, AddAssign, Mul, Neg, Sub};
 
 #[derive(Clone, Copy)]
 struct Vec3 {
@@ -65,6 +65,12 @@ impl Add for Vec3 {
 
     fn add(self, rhs: Self) -> Self {
         Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
+    }
+}
+
+impl AddAssign for Vec3 {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
     }
 }
 
@@ -441,10 +447,11 @@ impl Camera {
         let scale = 1.0 / f64::from(self.samples_per_pixel);
         for row in 0..self.height {
             for column in 0..self.width {
-                let color = (0..self.samples_per_pixel).fold(Vec3::ZERO, |color, _| {
+                let mut color = Vec3::ZERO;
+                for _ in 0..self.samples_per_pixel {
                     let ray = self.sample_ray(column, row, rng);
-                    color + ray.color(self.max_depth, world, rng)
-                });
+                    color += ray.color(self.max_depth, world, rng);
+                }
                 let rgb = color * scale;
                 for channel in [rgb.x, rgb.y, rgb.z] {
                     checksum = hash_byte(checksum, to_byte(channel));

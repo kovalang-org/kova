@@ -38,6 +38,8 @@ C_LANES = ('clang', 'matched')
 NEEDS_ARCHIVE = ('the Kova via C and matched C lanes need the frozen C reference, a private capture '
                  '(bench/README.md, "Frozen C reference")')
 FROZEN_MAINS = ('sort', 'map', 'lru', 'trees', 'json', 'sieve', 'set')
+# The Kova mains that check their checksum inside the program and print nothing; the others print it.
+QUIET_MAINS = ('json-main', 'set-main')
 # Standalone rows check the same output in every lane and have no frozen graph. A `log` input is generated where
 # it is read (generated_log) and checked against its digest.
 STANDALONE_OUTPUTS = {
@@ -397,22 +399,22 @@ def c_source(graph, m):
 # Only these exact source changes may be compared against the captured C build.
 # Each affected row still has to pass the captured oracle.
 SOURCE_CHANGES = {
-    'sort-main': ({'main.kova': '21dcba1057ae984c9521b59681defe8e123e7cc578d294bc44391671c147475f'},
-                  'the comparator sort is spelled sort_by; same comparator and stable sort; the test comparison is spelled testing::expect(a == b)'),
-    'map-main': ({'main.kova': '2382ee3be1966f57aa3abc9685d835517add258991b6e532d2251c070b2a5042'},
-                 'key pairs using keys.chunks(2), with unchanged removals; the test comparison is spelled testing::expect(a == b)'),
-    'trees-main': ({'main.kova': 'b013c1f45a4398a6a8f8f27bde6c683c39d11ae88be0f182359998861be799a2',
+    'sort-main': ({'main.kova': '8a87c4bcb67e555de9e4189c4dd79cbf48717a4820335b36507f2f0747755f4a'},
+                  'the comparator sort is spelled sort_by; same comparator and stable sort; prints the checksum the capture asserted'),
+    'map-main': ({'main.kova': '6c63ad368813b537c6087b83521fa33740a2ff7fc86535bd970090acda7e51f3'},
+                 'key pairs using keys.chunks(2), with unchanged removals; prints the checksum the capture asserted'),
+    'trees-main': ({'main.kova': 'a98de918b2735584d8cb5b87d1c0dec6c3f9ff94d8b1a12fd99a4010fd51fb8a',
                     'trees.kova': 'e36e3c4e7465254cd503bcca59d3d81b6fe52f2ed9fd71e1f2744ecbaae9451d'},
-                   'loop and match syntax differ from the capture; the test comparison is spelled testing::expect(a == b)'),
-    'lru-main': ({'main.kova': '42b20c8e5275d6fd0b2c37dc3fffcac8f1f8075f8e56f73af2a5d525bf5236cf'},
-                 'the test comparison is spelled testing::expect(a == b)'),
+                   'loop and match syntax differ from the capture; prints the checksum the capture asserted'),
+    'lru-main': ({'main.kova': '50f874d5aa5af4e106e495d393b09b445461da812c63ac60325889a7628e50f4'},
+                 'prints the checksum the capture asserted'),
     'json-main': ({'json.kova': '47e3a5a86d0b7097086bf7fc2920f28bcf999ab35b15d375b1e1af9fe13b5550',
                    'main.kova': 'b733257ac192c814cf5aad7b530a30f9a0339cd57aa187eb4e51a9b232688880',
                    'parse.kova': '3924536d5bff6aaa8666fa4ae2e884e413c190c38979b4789e726f5e0b6a38e6',
                    'write.kova': '5bfc0b331be9d2c33d7c7d9b1d31ec6ad20a629a00830a9b47273b6ccfe56fa5'},
                   'match syntax, range bounds, result spelling, byte indexing, the byte-to-string constructor name and the test comparison testing::expect(a == b) differ from the capture; strings are built in place and unescaped runs copied whole'),
-    'sieve-main': ({'main.kova': '24ea4b78f1d8e66111e03aa4df1b8b93b8fd83ba4370d6d79f7ef107461429ee'},
-                   'three-part loops as condition loops; the test comparison is spelled testing::expect(a == b)'),
+    'sieve-main': ({'main.kova': '9963a258be43beae5e4edbd56e414821dac02aac4b2e8bb5adf9ec940580478f'},
+                   'three-part loops as condition loops; prints the checksum the capture asserted'),
     'set-main': ({'main.kova': '907ec1f658ff41be78ffab5bd68a724bf57c1bb58656c06bd579b10116667cbb'},
                  'range bounds parenthesised; the test comparison is spelled testing::expect(a == b)'),
     'loc': ({'src/count.kova': 'ebc8d37066f6fc21f8a9539ca8dc135f701f5b7a9a1f0064f898f5acaead657f',
@@ -441,7 +443,6 @@ SOURCE_CHANGES = {
 def require_frozen_source(m, graph, source):
     """Refuse a Kova application that differs from the frozen capture, unless SOURCE_CHANGES allows exactly that
     drift; return the report label for an allowed drift, else None."""
-    # The quiet mains in particular rely on their own assertions at runtime.
     expected = captured_kova(m, graph)
     # Flat captures name files from the root module; packaged sources put that module in src/.
     if all('/' not in p for p in expected):
@@ -793,8 +794,12 @@ def oracle(a, lane, output):
         return a['work']
     text = output.decode()
     if a['kind'] == 'quiet':
-        want = f"{a['checksum']}\n" if lane in ('go', 'rust', 'c-handwritten') else ''
-        if text == want:
+        # Every program prints the checksum except a Kova main that checks it inside the program and prints
+        # nothing: the captured build's, a base revision's from before its main printed, and today's json and set.
+        want = f"{a['checksum']}\n"
+        checks_itself = lane in ('base', *C_LANES) or (a['graph'] in QUIET_MAINS and
+                                                        lane not in ('go', 'rust', 'c-handwritten'))
+        if text == want or (text == '' and checks_itself):
             return CHECKSUM_WORK[a['graph'].removesuffix('-main')]
         if lane == 'c-handwritten':
             raise NotComparable(f'C port checksum {text[:80]!r} differs from scoreboard {want!r}')

@@ -9,24 +9,19 @@ import (
 	"math/bits"
 )
 
-// Explicit float64 conversions at multiply-add boundaries prevent FP contraction.
 type vec3 struct{ x, y, z float64 }
 
-func (v vec3) add(w vec3) vec3 { return vec3{v.x + w.x, v.y + w.y, v.z + w.z} }
-func (v vec3) sub(w vec3) vec3 { return vec3{v.x - w.x, v.y - w.y, v.z - w.z} }
-func (v vec3) mul(w vec3) vec3 { return vec3{v.x * w.x, v.y * w.y, v.z * w.z} }
-func (v vec3) scale(t float64) vec3 {
-	return vec3{float64(v.x * t), float64(v.y * t), float64(v.z * t)}
-}
-func (v vec3) neg() vec3 { return vec3{-v.x, -v.y, -v.z} }
-func (v vec3) dot(w vec3) float64 {
-	return float64(v.x*w.x) + float64(v.y*w.y) + float64(v.z*w.z)
-}
+func (v vec3) add(w vec3) vec3      { return vec3{v.x + w.x, v.y + w.y, v.z + w.z} }
+func (v vec3) sub(w vec3) vec3      { return vec3{v.x - w.x, v.y - w.y, v.z - w.z} }
+func (v vec3) mul(w vec3) vec3      { return vec3{v.x * w.x, v.y * w.y, v.z * w.z} }
+func (v vec3) scale(t float64) vec3 { return vec3{v.x * t, v.y * t, v.z * t} }
+func (v vec3) neg() vec3            { return vec3{-v.x, -v.y, -v.z} }
+func (v vec3) dot(w vec3) float64   { return v.x*w.x + v.y*w.y + v.z*w.z }
 func (v vec3) cross(w vec3) vec3 {
 	return vec3{
-		float64(v.y*w.z) - float64(v.z*w.y),
-		float64(v.z*w.x) - float64(v.x*w.z),
-		float64(v.x*w.y) - float64(v.y*w.x),
+		v.y*w.z - v.z*w.y,
+		v.z*w.x - v.x*w.z,
+		v.x*w.y - v.y*w.x,
 	}
 }
 func (v vec3) lengthSquared() float64 { return v.dot(v) }
@@ -75,7 +70,7 @@ func (r *rng) nextUint64() uint64 {
 
 func (r *rng) nextFloat64() float64 { return float64(r.nextUint64()>>11) / 9007199254740992.0 }
 func (r *rng) between(lo, hi float64) float64 {
-	return lo + float64((hi-lo)*r.nextFloat64())
+	return lo + (hi-lo)*r.nextFloat64()
 }
 
 func randomVec(r *rng, lo, hi float64) vec3 {
@@ -137,8 +132,8 @@ func (s *sphere) intersect(r ray, tMin, tMax float64) (float64, bool) {
 	oc := s.center.sub(r.origin)
 	a := r.dir.lengthSquared()
 	h := r.dir.dot(oc)
-	c := oc.lengthSquared() - float64(s.radius*s.radius)
-	discriminant := float64(h*h) - float64(a*c)
+	c := oc.lengthSquared() - s.radius*s.radius
+	discriminant := h*h - a*c
 	if discriminant < 0.0 {
 		return 0, false
 	}
@@ -182,10 +177,10 @@ func (w world) hit(r ray, tMin, tMax float64) (hitRecord, bool) {
 // Schlick's approximation for reflection from glass.
 func reflectance(cosine, ri float64) float64 {
 	r0 := (1.0 - ri) / (1.0 + ri)
-	r0 = float64(r0 * r0)
+	r0 *= r0
 	x := 1.0 - cosine
 	x2 := x * x
-	return r0 + float64((1.0-r0)*(x2*x2*x))
+	return r0 + (1.0-r0)*(x2*x2*x)
 }
 
 func (m *material) scatter(in ray, h *hitRecord, rng *rng) (vec3, ray, bool) {
@@ -211,7 +206,7 @@ func (m *material) scatter(in ray, h *hitRecord, rng *rng) (vec3, ray, bool) {
 		}
 		unitDir := in.dir.unit()
 		cosTheta := min(unitDir.neg().dot(h.normal), 1.0)
-		sinTheta := math.Sqrt(1.0 - float64(cosTheta*cosTheta))
+		sinTheta := math.Sqrt(1.0 - cosTheta*cosTheta)
 		if ri*sinTheta > 1.0 || reflectance(cosTheta, ri) > rng.nextFloat64() {
 			dir = unitDir.reflect(h.normal)
 		} else {
@@ -248,8 +243,8 @@ func randomScene(rng *rng) world {
 	for a := -11; a < 11; a++ {
 		for b := -11; b < 11; b++ {
 			choose := rng.nextFloat64()
-			x := float64(a) + float64(0.9*rng.nextFloat64())
-			z := float64(b) + float64(0.9*rng.nextFloat64())
+			x := float64(a) + 0.9*rng.nextFloat64()
+			z := float64(b) + 0.9*rng.nextFloat64()
 			center := vec3{x, 0.2, z}
 			if center.sub(vec3{4, 0.2, 0}).length() <= 0.9 {
 				continue

@@ -1,53 +1,101 @@
-// LRU cache benchmark: a map from key to an element of a container/list, most recently
-// used at the front.
+// LRU cache benchmark: a map from key to a node index, the nodes a doubly-linked list in a
+// slice, most recently used at the head.
 package main
 
-import (
-	"container/list"
-	"fmt"
-)
+import "fmt"
 
-type entry struct {
+// none marks a missing neighbour, head or tail.
+const none = -1
+
+type node struct {
 	key, value uint64
+	prev, next int32
 }
 
-// LRU is a cache of at most cap entries that evicts the least recently used.
+// LRU is a cache of at most capacity entries that evicts the least recently used.
 type LRU struct {
-	cap   int
-	order *list.List // of *entry, most recently used first
-	items map[uint64]*list.Element
+	nodes      []node
+	index      map[uint64]int32
+	head, tail int32 // most and least recently used
+	capacity   int
 }
 
-func NewLRU(cap int) *LRU {
-	return &LRU{cap: cap, order: list.New(), items: make(map[uint64]*list.Element, cap)}
+func NewLRU(capacity int) *LRU {
+	return &LRU{
+		nodes:    make([]node, 0, capacity),
+		index:    make(map[uint64]int32, capacity),
+		head:     none,
+		tail:     none,
+		capacity: capacity,
+	}
 }
+
+func (c *LRU) Len() int { return len(c.nodes) }
 
 // Get returns the value of key and marks it most recently used.
 func (c *LRU) Get(key uint64) (uint64, bool) {
-	el, ok := c.items[key]
+	i, ok := c.index[key]
 	if !ok {
 		return 0, false
 	}
-	c.order.MoveToFront(el)
-	return el.Value.(*entry).value, true
+	c.moveToFront(i)
+	return c.nodes[i].value, true
 }
 
-// Put sets the value of key, evicting the least recently used entry when full.
+// Put sets the value of key; when the cache is full, a new key takes the slot of the least
+// recently used.
 func (c *LRU) Put(key, value uint64) {
-	if el, ok := c.items[key]; ok {
-		el.Value.(*entry).value = value
-		c.order.MoveToFront(el)
+	if i, ok := c.index[key]; ok {
+		c.nodes[i].value = value
+		c.moveToFront(i)
 		return
 	}
-	if c.order.Len() == c.cap {
-		oldest := c.order.Back()
-		c.order.Remove(oldest)
-		delete(c.items, oldest.Value.(*entry).key)
+	var i int32
+	if len(c.nodes) < c.capacity {
+		c.nodes = append(c.nodes, node{key: key, value: value})
+		i = int32(len(c.nodes) - 1)
+	} else {
+		i = c.tail
+		c.unlink(i)
+		delete(c.index, c.nodes[i].key)
+		c.nodes[i].key = key
+		c.nodes[i].value = value
 	}
-	c.items[key] = c.order.PushFront(&entry{key, value})
+	c.index[key] = i
+	c.pushFront(i)
 }
 
-func (c *LRU) Len() int { return c.order.Len() }
+func (c *LRU) moveToFront(i int32) {
+	if c.head != i {
+		c.unlink(i)
+		c.pushFront(i)
+	}
+}
+
+func (c *LRU) unlink(i int32) {
+	prev, next := c.nodes[i].prev, c.nodes[i].next
+	if prev != none {
+		c.nodes[prev].next = next
+	} else {
+		c.head = next
+	}
+	if next != none {
+		c.nodes[next].prev = prev
+	} else {
+		c.tail = prev
+	}
+}
+
+func (c *LRU) pushFront(i int32) {
+	c.nodes[i].prev = none
+	c.nodes[i].next = c.head
+	if c.head != none {
+		c.nodes[c.head].prev = i
+	} else {
+		c.tail = i
+	}
+	c.head = i
+}
 
 // The suite's generator.
 type xorshift32 uint32

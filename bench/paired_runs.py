@@ -53,15 +53,12 @@ def plan_actions(out, rows):
     # Hash-table rows must see the same hash seed, not merely the same keys.
     hashed = {'map-main', 'lru-main', 'set-main'} & set(rows)
     fixtures = [*external, *sorted(hashed)]
-    manifest = inputs.open_frozen(out, fixtures, ()) if fixtures else None
+    manifest = inputs.open_frozen(out, fixtures, ()) if frozen & set(rows) else None
     launcher = inputs.build_launcher(out)['exe'] if rows else None
     actions = {}
     for row in rows:
         if row in SCALE:
             action = {'kind': 'scale', 'argv': []}
-        elif row in frozen and row.endswith('-main'):
-            # The frozen Kova mains assert the checksum inside the program.
-            action = {'kind': 'quiet', 'argv': [], 'graph': row}
         else:
             action = inputs.action(out, manifest, row)
         seed = {}

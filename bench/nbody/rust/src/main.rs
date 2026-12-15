@@ -1,4 +1,9 @@
-use std::ops::{Add, Mul, Sub};
+#![allow(
+    clippy::excessive_precision,
+    reason = "the Benchmarks Game's initial conditions, written digit for digit as in every port"
+)]
+
+use std::ops::{Add, AddAssign, Mul, Sub, SubAssign};
 
 const SOLAR_MASS: f64 = 4.0 * std::f64::consts::PI * std::f64::consts::PI;
 const DAYS_PER_YEAR: f64 = 365.24;
@@ -29,11 +34,23 @@ impl Add for Vec3 {
     }
 }
 
+impl AddAssign for Vec3 {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
 impl Sub for Vec3 {
     type Output = Self;
 
     fn sub(self, rhs: Self) -> Self {
         Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
+    }
+}
+
+impl SubAssign for Vec3 {
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
     }
 }
 
@@ -136,13 +153,13 @@ fn advance(bodies: &mut [Body], dt: f64) {
             let delta = a.position - b.position;
             let distance = delta.length_squared().sqrt();
             let magnitude = dt / (distance * distance * distance);
-            a.velocity = a.velocity - delta * b.mass * magnitude;
-            b.velocity = b.velocity + delta * a.mass * magnitude;
+            a.velocity -= delta * b.mass * magnitude;
+            b.velocity += delta * a.mass * magnitude;
         }
         remaining = tail;
     }
     for body in bodies {
-        body.position = body.position + body.velocity * dt;
+        body.position += body.velocity * dt;
     }
 }
 

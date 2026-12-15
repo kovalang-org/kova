@@ -40,6 +40,15 @@ LOC_TABLE = ('Language\tFiles\tBlank\tComment\tCode\n'
 TEXT_WALKS = {'lines': 317232048, 'split': 317652054, 'words': 317232048}
 
 
+def bench_output(name):
+    """What the bench main `name` prints: its checksum, as the frozen oracle records it, or nothing from `set`,
+    which checks its checksum inside the program."""
+    if name == 'set':
+        return b''
+    actions = json.loads((ROOT / 'bench/frozen/oracle/manifest.json').read_bytes())['actions']
+    return f'{actions[name + "-main"]["checksum"]}\n'.encode()
+
+
 def text_score(stdout, variant):
     checksum = TEXT_WALKS[variant]
     if re.fullmatch(fr'{checksum} [0-9]+\n', stdout):
@@ -588,7 +597,7 @@ def byte_text(kova, out, env, report):
     made, r = action(ROOT / 'bench/sort/kova', 'build', heap, name='sort-main')
     assert made.returncode == 0 and r['built'], (made, r)
     ran = run_command([out / 'sort'], cwd=out, capture_output=True, timeout=60)
-    assert ran.returncode == 0 and not ran.stderr, ran
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, bench_output('sort'), b''), ran
 
 
 def addressed_outputs(kova, out, env, report, test_agreement):
@@ -782,9 +791,7 @@ def collections(kova, out, env, report, llvm_build, test_agreement):
         if artifact:
             artifact = fixture_program(source)
         flags = ['--internal-checked-heap'] + ([] if artifact else ['--release'])
-        if is_bench:
-            expected = (0, b'', b'')  # The written mains assert the actual checksums.
-        elif artifact:
+        if artifact:
             expected = (1, b'', b'f\n')  # The checked error follows the cleanup assertions.
         else:
             stdout, status = (source / 'expected.txt').read_bytes().split(b'\n\n', 1)[0].rsplit(b'exit: ', 1)
@@ -808,9 +815,12 @@ def collections(kova, out, env, report, llvm_build, test_agreement):
         if artifact and r['built']:
             ran = run_command([path / artifact], cwd=path, env=env, capture_output=True, timeout=120)
         actual = test_outcome(ran) if action == 'test' else outcome(ran)
-        matches = actual == expected
-        if artifact and not is_bench:
+        if is_bench:
+            matches = actual == (0, bench_output(artifact), b'')
+        elif artifact:
             matches = actual[:2] == expected[:2] and error_stderr(actual[2], expected[2], 'dev')
+        else:
+            matches = actual == expected
         if (not matches or r['requested_roots'] != r['admitted_roots'] or
                 not all(r['nonempty_roots']) or not r['nonempty_roots'] or
                 (action == 'test' and not all(v in ('pass', 'fail', 'expected_panic') for v in r['root_results'])) or
@@ -1330,7 +1340,7 @@ def workloads(check):
         assert r['built'] and r['closure_complete'] and not r['gaps'], r
         # Time out the full workload generously: fast selection keeps most values on the stack.
         ran = short(path / case, timeout=120)
-        assert ran == (0, b'', []), (case, ran)
+        assert ran == (0, bench_output(case), []), (case, ran)
         agree(source, path / case, flags, run_timeout=120)
 
 

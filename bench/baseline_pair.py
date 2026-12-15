@@ -70,6 +70,8 @@ REWRITTEN_FILES = {
             'src/number.kova', 'src/parser.kova', 'src/resolver.kova', 'src/scanner.kova', 'src/value.kova'},
     'nbody': {'src/main.kova'},
     'raytrace': {'src/camera.kova', 'src/main.kova', 'src/scene.kova', 'src/vec.kova'},
+    # The checksum printed rather than asserted inside the program.
+    **{name: {'src/main.kova'} for name in ('lru', 'map', 'sieve', 'sort', 'trees')},
 }
 # (label, group kind, metric, unit divisor, unit)
 STATS = (('compile CPU', 'build', 'cpu_us', 1e3, 'ms'), ('compile RSS', 'build', 'max_rss_kib', 1024, 'MiB'),
