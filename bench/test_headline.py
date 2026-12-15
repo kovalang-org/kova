@@ -177,7 +177,7 @@ class HeadlineTest(unittest.TestCase):
                       '| `nbody` | 1,110 ms<br>(1×) | **1,000 ms**<br>(0.90×) | **1,000 ms**<br>(0.90×) | 1,110 ms<br>(1.00×) '
                       '| 1,200 ms<br>(1.08×) | 2,000 ms<br>(1.80×) |', text)
         self.assertEqual(headline.readme_summary(data),
-                         '| Geometric mean of 2 workloads | Kova | C | C++ | Rust | Zig | Go |\n'
+                         '| | Kova | C | C++ | Rust | Zig | Go |\n'
                          '| --- | --- | --- | --- | --- | --- | --- |\n'
                          '| CPU time | 1× | **0.95×** | **0.95×** | 1.00× | 1.14× | 1.27× |\n'
                          '| Peak memory | 1× | **0.93×** | 1.19× | 0.98× | 1.19× | 1.66× |')

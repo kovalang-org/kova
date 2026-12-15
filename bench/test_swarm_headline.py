@@ -64,10 +64,10 @@ class PlanTest(unittest.TestCase):
             return [('hello', 1, 'kova'), ('1k', 1, 'kova'), ('10k', 1, 'kova'),
                     *(('50k', 1, lane) for lane in order), *(('50k', 16, lane) for lane in order)]
 
-        self.assertEqual(DEFAULT_LANES, ('kova', 'go', 'rust', 'zig', 'cpp'))
-        self.assertEqual(plan(args), [cells(['kova', 'go', 'rust', 'zig', 'cpp']),
-                                      cells(['go', 'rust', 'zig', 'cpp', 'kova']),
-                                      cells(['rust', 'zig', 'cpp', 'kova', 'go'])])
+        self.assertEqual(DEFAULT_LANES, ('kova', 'cpp', 'rust', 'zig', 'go'))
+        self.assertEqual(plan(args), [cells(['kova', 'cpp', 'rust', 'zig', 'go']),
+                                      cells(['cpp', 'rust', 'zig', 'go', 'kova']),
+                                      cells(['rust', 'zig', 'go', 'kova', 'cpp'])])
         self.assertEqual(plan(parsed(headline=True, smoke=True)), plan(args)[:1])
         # Shared Cargo build directories at K > 1 only when asked for, as in the full run.
         lanes = ['kova', 'rust-shared']
@@ -307,10 +307,10 @@ class PageTest(unittest.TestCase):
         self.assertIn('| 4 | Kova † | 64.0 | 128 | 50.0 |', text)
         self.assertIn('| 16 | Rust | 192 · 3.0× | 1,540 · 3.0× | 150 · 3.0× |', text)
         # Steps at K=16, wall / CPU: the test command alone after each edit, tasks summed from their own steps.
-        self.assertIn('| Step | Kova | Go | Rust | Go `-trimpath` (tuned) |', text)
-        self.assertIn('| Add the worktree (`git worktree add`) | 1.00 / 0.500 | 2.00 / 1.00 |', text)
+        self.assertIn('| Step | Kova | Rust | Go | Go `-trimpath` (tuned) |', text)
+        self.assertIn('| Add the worktree (`git worktree add`) | 1.00 / 0.500 | 3.00 / 1.50 | 2.00 / 1.00 |', text)
         self.assertIn('| First test run in the new worktree | 3.00 / 1.50 |', text)
-        self.assertIn('| Core-signature edit: tests | 3.00 / 1.50 | 6.00 / 3.00 | 9.00 / 4.50 | 4.50 / 2.25 |', text)
+        self.assertIn('| Core-signature edit: tests | 3.00 / 1.50 | 9.00 / 4.50 | 6.00 / 3.00 | 4.50 / 2.25 |', text)
         self.assertNotIn(': build |', text)
         self.assertIn('| Release build at the end | 4.00 / 2.00 |', text)
         self.assertIn('| Task of 5 edits | 19.0 / 9.50 |', text)
@@ -319,7 +319,7 @@ class PageTest(unittest.TestCase):
         # Disk: 16 worktrees of 2 MiB and 10 MiB of cache growth; default Cargo keeps no machine-level state.
         self.assertIn('| Kova | 2.00 | 10.0 | 42.0 |', text)
         self.assertIn('| Rust | 4.00 · 2.0× | none | 64.0 · 1.5× |', text)
-        self.assertIn('This run, 1 round: the 50k program: Kova, Go and Rust with 1, 4 and 16 tasks at once and Go '
+        self.assertIn('This run, 1 round: the 50k program: Kova, Rust and Go with 1, 4 and 16 tasks at once and Go '
                       '`-trimpath` with 16 tasks at once.', text)
         self.assertNotIn('## A real program', text)
         self.assertNotIn('earlier run', text)
@@ -356,7 +356,7 @@ class PageTest(unittest.TestCase):
         earlier['tools']['kova_revision'] = ['fedcba987654', 'ReleaseFast']
         text = page(data, (earlier, 'SWARM-EARLIER.md'))
         self.assertIn('This run, 3 rounds (the 3 values\' median [lowest, highest] in the tables): the 50k program: '
-                      'Kova, Go and Rust with 1 and 16 tasks at once; the hello, 1k and 10k programs: Kova alone with '
+                      'Kova, Rust and Go with 1 and 16 tasks at once; the hello, 1k and 10k programs: Kova alone with '
                       '1 task at once. Kova\'s cells on smaller programs give its fixed cost per task', text)
         # Wall 64 s at the first round, × 1.25 and × 0.75 after; CPU the same each round; a ratio of the medians.
         self.assertIn('| Kova | 64.0 [48.0, 80.0] | 900 [720, 1,200] | 512 [512, 512] | 100 [100, 100] | 50.0 [50.0, '
@@ -375,8 +375,8 @@ class PageTest(unittest.TestCase):
         self.assertIn('so it runs at K=1 only. Neither is in this run: see the [earlier run]', text)
         self.assertIn('An earlier run has more cells: [below](#cells-from-an-earlier-run).', text)
         earlier_section = text.split('## Cells from an earlier run')[1].split('## How it was measured')[0]
-        self.assertIn('An earlier headline run measured cells this one doesn\'t: the 50k program: Kova, Go and Rust with '
-                      '4 tasks at once and Go `-trimpath` with 16 tasks at once; ape: Kova, Go and Rust with 16 tasks '
+        self.assertIn('An earlier headline run measured cells this one doesn\'t: the 50k program: Kova, Rust and Go with '
+                      '4 tasks at once and Go `-trimpath` with 16 tasks at once; ape: Kova, Rust and Go with 16 tasks '
                       'at once. It ran on 2026-12-09 with compiler `fedcba987` (ReleaseFast), 1 round', earlier_section)
         self.assertIn('[its page](SWARM-EARLIER.md)', earlier_section)
         self.assertNotIn('## A real program', text)
@@ -433,8 +433,8 @@ class PageTest(unittest.TestCase):
         data['cells'] += [fixture_cell(lane, '50k', k, tests=100, here=True)
                           for k in (1, 4, 16) for lane in ('zig', 'cpp')]
         text = page(data)
-        self.assertIn('# Many agents on one repository: Kova, Go, Rust, Zig and C++', text)
-        self.assertIn('60,000 of Zig, 61,000 of C++', text)
+        self.assertIn('# Many agents on one repository: Kova, C++, Rust, Zig and Go', text)
+        self.assertIn('(61,000 of C++, 52,500 of Rust, 60,000 of Zig, 52,000 of Go)', text)
         self.assertIn('c++ (GCC) 15.3.1; cmake version 3.31.11; Ninja 1.13.1', text)
         self.assertNotIn('builds an executable before', text)
         self.assertNotIn('first build of an executable', text)
@@ -448,9 +448,9 @@ class PageTest(unittest.TestCase):
         self.assertIn('| C++ | 320 · 5.0× |', text)
         self.assertIn('| 1 | Zig | 256 · 4.0× |', text)
         self.assertIn('| 1 | C++ | 320 · 5.0× |', text)
-        self.assertIn('| Step | Kova | Go | Rust | Zig | C++ |', text)
+        self.assertIn('| Step | Kova | C++ | Rust | Zig | Go |', text)
         self.assertIn('| C++ | 6.00 · 3.0× | 5.00 · 5.0× | none | none |', text)
-        self.assertIn('| 16 tasks at once | Kova | Rust | Go | Zig | C++ |', swarm_report.readme(data))
+        self.assertIn('| | Kova | C++ | Rust | Zig | Go |', swarm_report.readme(data))
         tables = swarm_report.tables(data)
         for name in ('Zig', 'C++'):
             self.assertIn(f'| {name} | 1 | 100 [100, 100] of 100 |', tables)
@@ -462,7 +462,7 @@ class PageTest(unittest.TestCase):
         data['lanes'] = ['rust', 'go-trimpath', 'go', 'kova', 'rust-shared']
         text = swarm_report.headline(data, '50k', 16)
         lanes = [line.split(' |')[0] for line in text.splitlines() if line.startswith('| ') and '---' not in line]
-        self.assertEqual(lanes[1:], ['| Kova', '| Go', '| Rust', '| Go `-trimpath` (tuned)'])
+        self.assertEqual(lanes[1:], ['| Kova', '| Rust', '| Go', '| Go `-trimpath` (tuned)'])
 
     def test_page_with_the_real_program(self):
         text = page(fixture(real=True))
@@ -616,14 +616,15 @@ class StoreTest(unittest.TestCase):
         """The widest K, every row the development loop's: disk at its end, the compressed row only where the
         receipt read it, in MiB; peak memory in GiB, the processes' or, by choice, the group's."""
         self.assertEqual(swarm_report.readme(fixture(here=True), 'group'),
-                         '| 16 tasks at once | Kova | Rust | Go |\n| --- | --- | --- | --- |\n'
-                         '| Wall time till last task | **64.0 s**<br>(1×) | 192 s<br>(3.00×) | 128 s<br>(2.00×) |\n'
-                         '| CPU time, all tasks | **512 s**<br>(1×) | 1,540 s<br>(3.00×) | 1,020 s<br>(2.00×) |\n'
-                         '| Peak memory, all tasks | **0.0977 GiB**<br>(1×) | 0.293 GiB<br>(3.00×) | 0.195 GiB<br>(2.00×) |\n'
-                         '| Disk, all tasks (uncompressed) | **34.0 MiB**<br>(1×) | 40.0 MiB<br>(1.18×) | 52.0 MiB<br>(1.53×) |\n'
+                         '| | Kova | Rust | Go |\n| --- | --- | --- | --- |\n'
+                         '| Wall time | **64.0 s**<br>(1×) | 192 s<br>(3.00×) | 128 s<br>(2.00×) |\n'
+                         '| CPU time | **512 s**<br>(1×) | 1,540 s<br>(3.00×) | 1,020 s<br>(2.00×) |\n'
+                         '| Peak memory (page cache included) | **0.0977 GiB**<br>(1×) | 0.293 GiB<br>(3.00×) | 0.195 GiB<br>'
+                         '(2.00×) |\n'
+                         '| Disk (uncompressed) | **34.0 MiB**<br>(1×) | 40.0 MiB<br>(1.18×) | 52.0 MiB<br>(1.53×) |\n'
                          '| Disk (btrfs, zstd) | **10.0 MiB**<br>(1×) | 24.0 MiB<br>(2.40×) | 20.0 MiB<br>(2.00×) |')
         table = swarm_report.readme(fixture(), 'process')
-        self.assertIn('| Peak memory, all processes | **0.0488 GiB**<br>(1×) | 0.146 GiB<br>(3.00×) | 0.0977 GiB<br>'
+        self.assertIn('| Peak memory | **0.0488 GiB**<br>(1×) | 0.146 GiB<br>(3.00×) | 0.0977 GiB<br>'
                       '(2.00×) |', table)
         self.assertNotIn('btrfs', table)
 
@@ -641,14 +642,14 @@ class StoreTest(unittest.TestCase):
         zig['release'] = dict(failed='out of memory: 10 processes killed', cgroup='x')
         del zig['disk']['on_disk']
         data = swarm_report.joined(first, second)
-        self.assertEqual(data['lanes'], ['kova', 'go', 'rust', 'zig', 'cpp'])
+        self.assertEqual(data['lanes'], ['kova', 'cpp', 'rust', 'zig', 'go'])
         self.assertEqual(swarm_report.joined(first), first)
         # Zig's disk after its development loop: 16 worktrees of 1 + 2 MiB, its cache 10 + 40 MiB from 10.
-        self.assertIn('| Kova | Rust | Go | Zig | C++ |', swarm_report.readme(data))
+        self.assertIn('| | Kova | C++ | Rust | Zig | Go |', swarm_report.readme(data))
         self.assertIn('| 88.0 MiB<br>(2.59×) |', swarm_report.readme(data))
         text = page(data)
         self.assertIn('**Run time:** 31 and 47 minutes, in 2 runs.', text)
-        self.assertIn('These 2 runs, 1 round: the 50k program: Kova, Go, Rust, Zig and C++ with 1, 4 and 16 tasks at '
+        self.assertIn('These 2 runs, 1 round: the 50k program: Kova, C++, Rust, Zig and Go with 1, 4 and 16 tasks at '
                       'once. The lanes ran in 2 runs with the same compiler and checkout on the same host: run 1, Kova, '
                       'Go and Rust, started 2026-12-10 02:42, 31 minutes; run 2, Zig and C++, started 2026-12-10 03:30, '
                       '47 minutes.', text)

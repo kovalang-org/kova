@@ -237,7 +237,9 @@ def mean_cells(table, lanes):
 
 
 def head(lanes, first='Workload'):
-    return f'| {first} | ' + ' | '.join(NAMES[lane] for lane in lanes) + ' |\n| --- |' + ' --- |' * len(lanes)
+    """A table's header row and rule; an empty `first` leaves the top-left cell blank."""
+    return (f'| {first} |' if first else '| |') + ''.join(f' {NAMES[lane]} |' for lane in lanes) + \
+        '\n| --- |' + ' --- |' * len(lanes)
 
 
 def cpu_table(data):
@@ -254,9 +256,8 @@ def readme_summary(data):
     lanes = receipt_lanes(data)
     cpu = mean_cells(medians(data, 'cpu_us'), lanes)
     mem = mean_cells(medians(data, 'max_rss_kib'), lanes)
-    n = len(data['prepare']['rows'])
     return '\n'.join([
-        head(lanes, f'Geometric mean of {n} workloads'),
+        head(lanes, ''),
         '| CPU time | ' + ' | '.join(cpu) + ' |',
         '| Peak memory | ' + ' | '.join(mem) + ' |',
     ])

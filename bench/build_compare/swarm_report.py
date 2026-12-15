@@ -181,7 +181,7 @@ def lifecycle(data, size):
     rows, release, notes = [], [], ''
     for k in data['widths']:
         base = stats(cells[('kova', size, k)]) if ('kova', size, k) in cells else None
-        for lane in data['lanes']:
+        for lane in ordered(data):
             if (lane, size, k) not in cells:
                 continue
             s, n = stats(cells[(lane, size, k)]), len(cells[(lane, size, k)])
@@ -221,7 +221,7 @@ def disk(data, size):
     rows = []
     for k in data['widths']:
         base = stats(cells[('kova', size, k)]) if ('kova', size, k) in cells else None
-        for lane in data['lanes']:
+        for lane in ordered(data):
             if (lane, size, k) not in cells:
                 continue
             s = stats(cells[(lane, size, k)])
@@ -244,7 +244,7 @@ def versus(lane, s, base, key, f=median, how=ratio):
 
 
 def ordered(data):
-    """The receipt's lanes, Kova's first, the tuned ones last."""
+    """The receipt's lanes in the order every table shows them (LANES), whatever order they ran in."""
     return [lane for lane in LANES if lane in data['lanes']]
 
 
@@ -321,8 +321,12 @@ def native_lanes(data, size):
 
 def program_lines(lines, extra):
     return (f'{lines["kova"]:,} lines of Kova ('
-            + ', '.join(f'{lines[lang]:,} of {NAMES[lang]}'
-                        for lang in ('go', 'rust', *[lang for lang in GENERATED_ONLY if lang in extra])) + ')')
+            + ', '.join(f'{lines[lang]:,} of {NAMES[lang]}' for lang in languages(extra) if lang != 'kova') + ')')
+
+
+def languages(extra):
+    """The default lanes a program was written for: Zig and C++ only where they ran on it."""
+    return [lang for lang in DEFAULT_LANES if lang not in GENERATED_ONLY or lang in extra]
 
 
 def test_step(extra):
@@ -361,13 +365,12 @@ def headline(data, size, k):
     return caption + '\n\n' + table(FIGURES, rows) + notes + note
 
 
-# The project README's build table: its lanes in its order, and which memory its peak row shows. 'group' is the
+# The project README's build table: the default lanes, and which memory its peak row shows. 'group' is the
 # development loop's group peak, the page cache of the files the tasks read and write included; 'process' is what the
-# processes hold alone. Each choice: its key and its row's label. The README's sentence on what peak memory counts
-# follows this choice.
-README_LANES = ('kova', 'rust', 'go', 'zig', 'cpp')
+# processes hold alone. Each choice: its key and its row's label.
+README_LANES = DEFAULT_LANES
 README_MEMORY = 'process'
-MEMORY = {'group': ('peak', 'Peak memory, all tasks'), 'process': ('proc', 'Peak memory, all processes')}
+MEMORY = {'group': ('peak', 'Peak memory (page cache included)'), 'process': ('proc', 'Peak memory')}
 GIB = 1024 * MIB
 
 
@@ -392,12 +395,12 @@ def readme(data, memory=README_MEMORY):
     s = {lane: stats(cells[(lane, size, k)]) for lane in lanes}
     peak, label = MEMORY[memory]
     machine = data['machine']
-    rows = [('Wall time till last task', 'wall', seconds), ('CPU time, all tasks', 'cpu', seconds),
-            (label, peak, gib), ('Disk, all tasks (uncompressed)', 'dev_total', mib)]
+    rows = [('Wall time', 'wall', seconds), ('CPU time', 'cpu', seconds), (label, peak, gib),
+            ('Disk (uncompressed)', 'dev_total', mib)]
     # What this host's compressing disk holds for the same files, where every lane read it: `zstd:1` is named zstd.
     if machine.get('compression', 'none') != 'none' and all(s[lane]['dev_total_here'] for lane in lanes):
         rows.append((f'Disk ({machine["filesystem"]}, {machine["compression"].split(":")[0]})', 'dev_total_here', mib))
-    lines = [f'| {k} tasks at once | ' + ' | '.join(NAMES[lane] for lane in lanes) + ' |',
+    lines = ['| | ' + ' | '.join(NAMES[lane] for lane in lanes) + ' |',
              '| --- |' + ' --- |' * len(lanes)]
     for name, key, fmt in rows:
         if missing := [NAMES[lane] for lane in lanes if not s[lane][key]]:
@@ -413,7 +416,7 @@ def edits(data, sizes, k=1):
     cells = group(data['cells'])
     rows = []
     for size in sizes:
-        for lane in data['lanes']:
+        for lane in ordered(data):
             rounds = [c for c in cells.get((lane, size, k), []) if 'failed' not in c['dev']]
             if not rounds:
                 continue
@@ -465,7 +468,7 @@ def ran(data, size=NAME, widths=None):
     cells = group(data['cells'])
     rows = []
     for k in widths or data['widths']:
-        for lane in data['lanes']:
+        for lane in ordered(data):
             row = [tests_ran(cells.get((lane, size, k), []), kind) for kind in KINDS]
             if any(row):
                 rows.append([NAMES[lane], k, *(c or '—' for c in row)])
@@ -484,7 +487,7 @@ def split(data):
                 f'{median(r["user_us"] + r["sys_us"] for r in records) / 1e6:.3f}') if records else '—'
 
     for k in data['widths']:
-        for lane in data['lanes']:
+        for lane in ordered(data):
             steps = [s for c in cells.get((lane, NAME, k), []) for s in c.get('split', ())]
             if not steps:
                 continue
@@ -816,7 +819,8 @@ def conditions(data):
 
 
 def runs(data):
-    """The runs a joined receipt comes from (`joined`): each one's lanes, start and duration."""
+    """The runs a joined receipt comes from (`joined`): each one's lanes in the order it ran them, its start and
+    duration."""
     return (f'The lanes ran in {len(data["runs"])} runs with the same compiler and checkout on the same host: '
             + '; '.join(f'run {i}, {listed(NAMES[lane] for lane in run["lanes"])}, started {run["date"][:10]} '
                         f'{run["date"][11:16]}' + (f', {sig(run["duration_s"] / 60, 2)} minutes'
@@ -850,8 +854,8 @@ def joined(first, *more):
         lines={size: {lang: n for data in receipts for lang, n in data['lines'].get(size, {}).items()}
                for data in receipts for size in data['lines']},
         duration_s=sum(data.get('duration_s', 0) for data in receipts),
-        runs=[dict(date=data['date'], lanes=ordered(data), **({'duration_s': data['duration_s']}
-                                                               if 'duration_s' in data else {})) for data in receipts])
+        runs=[dict(date=data['date'], lanes=data['lanes'], **({'duration_s': data['duration_s']}
+                                                              if 'duration_s' in data else {})) for data in receipts])
 
 
 def cpp_tools(tools):
@@ -986,8 +990,7 @@ def page(data, earlier=None):
     rounds_said = f'{rounds} round{"s" if rounds > 1 else ""}' + (f' (the {rounds} values\' median [lowest, highest] in '
                                                                  'the tables)' if rounds > 1 else '')
     parts = [
-        '# Many agents on one repository: ' + listed(['Kova', 'Go', 'Rust',
-                                                     *(NAMES[lang] for lang in GENERATED_ONLY if lang in extra)]),
+        '# Many agents on one repository: ' + listed(NAMES[lang] for lang in languages(extra)),
         f'**Date:** {day(data)} · **Benchmark checkout:** `{tools["repo_head"][:12]}` · **Compiler:** '
         f'{compiler} · **Host:** {machine["cpu"]}, {len(machine["cpus"])} logical CPUs{minutes}.',
         f'K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git '

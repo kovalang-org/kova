@@ -25,8 +25,11 @@ from graph_native import ZIG_BUILD
 import run
 from run import CGROUP, LIBC, AdmissionWatch, capture, dump
 
-DEFAULT_LANES = LANGUAGES  # each tool as installed; the others change one setting (tuned)
-LANES = (*DEFAULT_LANES, 'go-trimpath', 'rust-shared')
+# Every lane in the one order the presets run them in and the reports show them: Kova, then the other languages as
+# the project README orders them, each tuned lane right after its language's. The default lanes run each tool as
+# installed; the others change one setting (tuned).
+LANES = ('kova', 'cpp', 'rust', 'rust-shared', 'zig', 'go', 'go-trimpath')
+DEFAULT_LANES = tuple(lane for lane in LANES if lane in LANGUAGES)
 GENERATED_ONLY = ('zig', 'cpp')
 PROGRAMS = (*SIZES, ape.NAME)  # the generated program's sizes, and the real program
 WIDTHS = (1, 4, 8, 16, 32)
@@ -825,7 +828,7 @@ def main():
     parser.add_argument('--smoke', action='store_true', help='one round, checksums only; use the gate test class')
     parser.add_argument('--headline', action='store_true',
                         help='the cells the project README quotes, 3 rounds of the test loop with 10 tests per '
-                        'unit: 50k at K=1 and 16 (kova, go, rust, zig, cpp), and kova alone at K=1 on hello, 1k and 10k; '
+                        'unit: 50k at K=1 and 16 (kova, cpp, rust, zig, go), and kova alone at K=1 on hello, 1k and 10k; '
                         'records the load and gate holders instead of waiting for an idle host; flags given '
                         'override the preset (the largest size given is the quoted one)')
     parser.add_argument('--loop', choices=LOOPS)

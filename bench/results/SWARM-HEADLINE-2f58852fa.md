@@ -1,10 +1,10 @@
-# Many agents on one repository: Kova, Go and Rust
+# Many agents on one repository: Kova, Rust and Go
 
 **Date:** 2026-12-10 · **Benchmark checkout:** `2f58852fa23e` · **Compiler:** `2f58852fa` (ReleaseFast) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics, 12 logical CPUs · **Run time:** 47 minutes.
 
-K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git worktree of the repository, whose main checkout is already built; runs the program's tests; makes 20 edits, each followed by the tests alone, with no build; and ends with one release build, its only build of an executable. The program is generated, the same in each language: 51,449 lines of Kova (52,658 of Go, 52,046 of Rust) and 501 tests, standard library only. Each task's 20 edits are 12 to bodies of leaf modules, 4 to bodies of the core module every module imports and 4 that change a core function's signature with its callers, shuffled per task; every lane gets the same tasks. Go and Rust run their default commands (`go test ./...`, `cargo test`, then `go build`, `cargo build --release`); a row marked tuned changes one setting a Go or Rust user might.
+K agents work on one git repository at once, each on its own task in its own worktree. A task adds a git worktree of the repository, whose main checkout is already built; runs the program's tests; makes 20 edits, each followed by the tests alone, with no build; and ends with one release build, its only build of an executable. The program is generated, the same in each language: 51,449 lines of Kova (52,046 of Rust, 52,658 of Go) and 501 tests, standard library only. Each task's 20 edits are 12 to bodies of leaf modules, 4 to bodies of the core module every module imports and 4 that change a core function's signature with its callers, shuffled per task; every lane gets the same tasks. Go and Rust run their default commands (`go test ./...`, `cargo test`, then `go build`, `cargo build --release`); a row marked tuned changes one setting a Go or Rust user might.
 
-This run, 1 round: the 50k program: Kova, Go and Rust with 1, 4 and 16 tasks at once and Go `-trimpath` with 16 tasks at once; ape: Kova, Go and Rust with 16 tasks at once.
+This run, 1 round: the 50k program: Kova, Rust and Go with 1, 4 and 16 tasks at once and Go `-trimpath` with 16 tasks at once; ape: Kova, Rust and Go with 16 tasks at once.
 
 ## 16 tasks at once
 
@@ -13,8 +13,8 @@ Every lane, 16 tasks at once on the generated program; ratios against Kova.
 | Lane | Wall to last task s | Tasks/hour | Total CPU s | Group peak MiB | Group peak process memory MiB | Disk per worktree MiB | Machine-level disk MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Kova | 24.8 | 2,320 | 290 | 2,710 | 2,660 | 7.02 | 1.25 |
-| Go | 404 · 16× | 143 · 0.061× | 4,620 · 16× | 9,280 · 3.4× | 4,760 · 1.8× | 6.98 · 0.99× | 6,460 · 5,200× |
 | Rust | 67.4 · 2.7× | 855 · 0.37× | 775 · 2.7× | 5,420 · 2.0× | 4,850 · 1.8× | 138 · 20× | none |
+| Go | 404 · 16× | 143 · 0.061× | 4,620 · 16× | 9,280 · 3.4× | 4,760 · 1.8× | 6.98 · 0.99× | 6,460 · 5,200× |
 | Go `-trimpath` (tuned) | 367 · 15× | 157 · 0.068× | 4,200 · 14× | 9,060 · 3.3× | 3,620 · 1.4× | 6.98 · 0.99× | 5,730 · 4,600× |
 
 Not run in this cell: Rust shared build dir: worktrees sharing one Cargo build directory get each other's binaries, so it runs at K=1 only.
@@ -43,30 +43,30 @@ The default lanes at each width; ratios against Kova at the same width.
 | Tasks at once | Lane | Wall to last task s | Total CPU s | Group peak process memory MiB |
 | --- | --- | --- | --- | --- |
 | 1 | Kova | 9.17 | 11.7 | 246 |
-| 1 | Go | 24.8 · 2.7× | 255 · 22× | 352 · 1.4× |
 | 1 | Rust | 18.0 · 2.0× | 33.8 · 2.9× | 333 · 1.4× |
+| 1 | Go | 24.8 · 2.7× | 255 · 22× | 352 · 1.4× |
 | 4 | Kova | 10.1 | 50.0 | 907 |
-| 4 | Go | 93.5 · 9.3× | 1,080 · 22× | 990 · 1.1× |
 | 4 | Rust | 23.4 · 2.3× | 153 · 3.1× | 1,280 · 1.4× |
+| 4 | Go | 93.5 · 9.3× | 1,080 · 22× | 990 · 1.1× |
 | 16 | Kova | 24.8 | 290 | 2,660 |
-| 16 | Go | 404 · 16× | 4,620 · 16× | 4,760 · 1.8× |
 | 16 | Rust | 67.4 · 2.7× | 775 · 2.7× | 4,850 · 1.8× |
+| 16 | Go | 404 · 16× | 4,620 · 16× | 4,760 · 1.8× |
 
 ## What one task costs, step by step, at K=16
 
 Median wall seconds / CPU seconds of each step, over the 16 tasks, with 16 tasks running at once. After each edit a task runs the test command only. The release build includes running the new binary once to check the last edit's output; it is timed apart, after the 16 development loops. A task of 5, 10 or 20 edits sums each task's own recorded steps, from adding its worktree through its first test run to its 5th, 10th or 20th edit, then takes the median over the tasks; the kinds of edit are shuffled per task, so its first edits mix them differently. It leaves out the release build: add that row for one. The release build is each task's first build of an executable.
 
-| Step | Kova | Go | Rust | Go `-trimpath` (tuned) |
+| Step | Kova | Rust | Go | Go `-trimpath` (tuned) |
 | --- | --- | --- | --- | --- |
-| Add the worktree (`git worktree add`) | 0.0571 / 0.0209 | 0.0537 / 0.0199 | 0.0293 / 0.0127 | 0.0618 / 0.0204 |
-| First test run in the new worktree | 0.842 / 0.642 | 37.3 / 26.5 | 12.1 / 8.58 | 0.542 / 0.273 |
-| Leaf-body edit: tests | 1.13 / 0.746 | 11.8 / 6.57 | 2.71 / 1.89 | 11.8 / 6.52 |
-| Core-body edit: tests | 1.25 / 1.15 | 26.6 / 24.2 | 2.63 / 1.87 | 26.0 / 24.4 |
-| Core-signature edit: tests | 1.15 / 0.919 | 26.7 / 25.6 | 2.97 / 2.46 | 28.0 / 25.6 |
-| Release build at the end | 2.00 / 1.51 | 0.439 / 0.320 | 138 / 102 | 0.435 / 0.317 |
-| Task of 5 edits | 6.71 / 4.67 | 127 / 93.2 | 25.6 / 18.4 | 93.6 / 66.7 |
-| Task of 10 edits | 12.7 / 9.34 | 209 / 155 | 39.5 / 28.4 | 172 / 129 |
-| Task of 20 edits | 24.2 / 18.2 | 397 / 292 | 66.3 / 48.4 | 360 / 266 |
+| Add the worktree (`git worktree add`) | 0.0571 / 0.0209 | 0.0293 / 0.0127 | 0.0537 / 0.0199 | 0.0618 / 0.0204 |
+| First test run in the new worktree | 0.842 / 0.642 | 12.1 / 8.58 | 37.3 / 26.5 | 0.542 / 0.273 |
+| Leaf-body edit: tests | 1.13 / 0.746 | 2.71 / 1.89 | 11.8 / 6.57 | 11.8 / 6.52 |
+| Core-body edit: tests | 1.25 / 1.15 | 2.63 / 1.87 | 26.6 / 24.2 | 26.0 / 24.4 |
+| Core-signature edit: tests | 1.15 / 0.919 | 2.97 / 2.46 | 26.7 / 25.6 | 28.0 / 25.6 |
+| Release build at the end | 2.00 / 1.51 | 138 / 102 | 0.439 / 0.320 | 0.435 / 0.317 |
+| Task of 5 edits | 6.71 / 4.67 | 25.6 / 18.4 | 127 / 93.2 | 93.6 / 66.7 |
+| Task of 10 edits | 12.7 / 9.34 | 39.5 / 28.4 | 209 / 155 | 172 / 129 |
+| Task of 20 edits | 24.2 / 18.2 | 66.3 / 48.4 | 397 / 292 | 360 / 266 |
 
 ## Disk at K=16
 
@@ -77,8 +77,8 @@ Allocated MiB, first after the 16 development loops, before the release builds, 
 | Lane | Per worktree MiB | Added outside the worktrees by 16 tasks MiB | Total for 16 tasks MiB |
 | --- | --- | --- | --- |
 | Kova | 2.16 | 0.863 | 35.4 |
-| Go | 1.97 · 0.91× | 6,460 · 7,500× | 6,490 · 180× |
 | Rust | 133 · 61× | none | 2,130 · 60× |
+| Go | 1.97 · 0.91× | 6,460 · 7,500× | 6,490 · 180× |
 | Go `-trimpath` (tuned) | 1.97 · 0.91× | 5,730 · 6,600× | 5,760 · 160× |
 
 ### When the tasks end
@@ -86,8 +86,8 @@ Allocated MiB, first after the 16 development loops, before the release builds, 
 | Lane | Per worktree MiB | Added outside the worktrees by 16 tasks MiB | Total for 16 tasks MiB |
 | --- | --- | --- | --- |
 | Kova | 7.02 | 1.25 | 114 |
-| Go | 6.98 · 0.99× | 6,460 · 5,200× | 6,570 · 58× |
 | Rust | 138 · 20× | none | 2,220 · 20× |
+| Go | 6.98 · 0.99× | 6,460 · 5,200× | 6,570 · 58× |
 | Go `-trimpath` (tuned) | 6.98 · 0.99× | 5,730 · 4,600× | 5,840 · 51× |
 
 ## A real program: ape, at K=16
@@ -97,8 +97,8 @@ ape, a command-line task board kept as Markdown files in a git repository (githu
 | Lane | Wall to last task s | Tasks/hour | Total CPU s | Group peak MiB | Group peak process memory MiB | Disk per worktree MiB | Machine-level disk MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Kova | 488 | 118 | 2,970 | 1,880 | 1,760 | 1.45 | 0.754 |
-| Go | 412 · 0.84× | 140 · 1.2× | 3,160 · 1.1× | 4,240 · 2.3× | 2,530 · 1.4× | 3.91 · 2.7× | 2,100 · 2,800× |
 | Rust | 529 · 1.1× | 109 · 0.92× | 3,280 · 1.1× | 3,590 · 1.9× | 2,870 · 1.6× | 92.9 · 64× | none |
+| Go | 412 · 0.84× | 140 · 1.2× | 3,160 · 1.1× | 4,240 · 2.3× | 2,530 · 1.4× | 3.91 · 2.7× | 2,100 · 2,800× |
 
 Kova: 1 of 16 worktree adds retried (1 retry), on the task's clock.
 
@@ -107,8 +107,8 @@ Tests each test command ran, median [min, max] over the 16 tasks. Each tool's de
 | Lane | K | First run in the worktree | After a leaf edit | After a core edit | After a signature edit |
 | --- | --- | --- | --- | --- | --- |
 | Kova | 16 | 72 [72, 72] of 102 | 78 [78, 78] of 102 | 75 [75, 81] of 102 | 78 [72, 79] of 102 |
-| Go | 16 | 101 [101, 101] of 101 | 60 [60, 60] of 101 | 73 [73, 73] of 101 | 73 [61, 73] of 101 |
 | Rust | 16 | 102 [102, 102] of 102 | 102 [102, 102] of 102 | 102 [102, 102] of 102 | 102 [102, 102] of 102 |
+| Go | 16 | 101 [101, 101] of 101 | 60 [60, 60] of 101 | 73 [73, 73] of 101 | 73 [61, 73] of 101 |
 
 ## How it was measured
 
