@@ -95,6 +95,12 @@ PORT_ENV = dict.fromkeys(STANDALONE_PACKAGES, {
     'go': {'GOAMD64': 'v1'},
     'rust': {'RUSTFLAGS': '-Ctarget-cpu=x86-64', 'RUSTC_WRAPPER': '', 'RUSTC_WORKSPACE_WRAPPER': ''},
 })
+# Every C++ port builds with these flags: C_FLAGS for C++20, with libstdc++, Clang's standard library on Linux. No
+# `_GLIBCXX_ASSERTIONS`: an ordinary release build leaves libstdc++'s checks off.
+CXX_FLAGS = ('--no-default-config', '-march=x86-64', '-std=c++20', '-O2', '-ffp-contract=off')
+# Every Zig port builds with this one command. ReleaseSafe keeps Zig's runtime checks on, as Kova's release builds keep
+# Kova's.
+ZIG_BUILD = ('zig', 'build', '-Doptimize=ReleaseSafe', '-Dcpu=baseline')
 
 
 class NotComparable(ValueError):
@@ -463,7 +469,8 @@ def marked(name, changed):
 def lane_name(lane):
     """A lane as reports name it. The frozen reference's key, `clang`, would read as C: it is Kova's own programs,
     compiled to C by Kova's earlier back end and then by Clang."""
-    return {'clang': 'Kova via C', 'zig': 'Zig ReleaseFast'}.get(lane, lane)
+    names = {'clang': 'Kova via C', 'zig': 'Zig ReleaseFast', 'cpp': 'C++', 'zig-port': 'Zig ReleaseSafe'}
+    return names.get(lane, lane)
 
 
 def runtime(kova):
@@ -509,10 +516,25 @@ def tools(timing_cpu=TIMING_CPU):
         except (OSError, sp.SubprocessError):
             pass
     for tool, flag in [('zig', 'version'), ('go', 'version'), ('rustc', '--version'), ('cargo', '--version'),
-                       ('ldd', '--version'), ('clang', '--version'), ('cc', '--version')]:
+                       ('ldd', '--version'), ('clang', '--version'), ('clang++', '--version'), ('cc', '--version')]:
         if shutil.which(tool):
             result[tool] = capture(tool, flag).splitlines()[0]
+    if shutil.which('zig'):
+        # The LLVM that compiles Zig's programs: the Clang that `zig cc` bundles has its version.
+        result['zig_llvm'] = re.search(r'clang version (\S+)', capture('zig', 'cc', '--version'))[1]
+    if shutil.which('clang++') and (library := libstdcxx()):
+        result['libstdc++'] = library
     return result
+
+
+def libstdcxx():
+    """The libstdc++ the C++ lane compiles against, as `libstdc++ 15 (20260722)`: its major release and the date of
+    its GCC snapshot, which names one release. None if clang++ uses another library or has none."""
+    macros = sp.run(['clang++', *CXX_FLAGS, '-x', 'c++', '-E', '-dM', '-'], input='#include <version>\n',
+                    capture_output=True, text=True, env=dict(os.environ, LC_ALL='C')).stdout
+    release, date = (re.search(fr'^#define {macro} (\d+)$', macros, re.M)
+                     for macro in ('_GLIBCXX_RELEASE', '__GLIBCXX__'))
+    return f'libstdc++ {release[1]} ({date[1]})' if release and date else None
 
 
 def logged(cmd, out, **kw):
@@ -567,11 +589,20 @@ def port(package, src, lane):
     if lane == 'go':
         exe = dest / 'program'
         cmd = ['go', 'build', '-p', '2', '-trimpath', '-o', str(exe), '.']
+    elif lane == 'cpp':
+        exe = dest / 'program'
+        cmd = ['clang++', '-o', str(exe), str(src / 'main.cpp'), *CXX_FLAGS]
+    elif lane == 'zig-port':
+        # Each port's build.zig names its executable after the workload.
+        exe = dest / 'bin' / package.name
+        cmd = [*ZIG_BUILD, '--prefix', str(dest), '--cache-dir', str(dest / 'cache'), '-j2']
     else:
         exe = dest / 'target/release' / re.search(r'^name = "([^"]+)"', (src / 'Cargo.toml').read_text(), re.M)[1]
         cmd = ['cargo', 'build', '--release', '--locked', '--offline', '-j2']
     logged(cmd, dest / 'build.log', env=env, cwd=src)
-    return binary(exe, build=cmd, build_env=env, source=file_hashes(src))
+    # The C++ programs load libstdc++ and the C library: record which.
+    host = dict(host=verify_host(exe, None)) if lane == 'cpp' else {}
+    return binary(exe, build=cmd, build_env=env, source=file_hashes(src), **host)
 
 
 def handwritten(package, src, host_inputs):
@@ -640,11 +671,11 @@ def prepare_lanes(out, package, graph, m, lanes, errors, excluded, kova, wanted)
                     b.update(seed=seed, entropy='getrandom8')
             else:
                 b = port(package, src, lane)
-                if graph:
-                    if lane == 'go':
-                        b.update(seed=seed * 2, entropy='aux')
-                    else:
-                        seed_rust(out, b, seed * 2, required=hashed)
+                # C++'s std::hash and Zig's hash maps take no random seed.
+                if graph and lane == 'go':
+                    b.update(seed=seed * 2, entropy='aux')
+                elif graph and lane == 'rust':
+                    seed_rust(out, b, seed * 2, required=hashed)
             lanes[lane] = b
         except NotComparable as e:
             (excluded if graph else errors)[lane] = str(e)
@@ -797,8 +828,7 @@ def oracle(a, lane, output):
         # Every program prints the checksum except a Kova main that checks it inside the program and prints
         # nothing: the captured build's, a base revision's from before its main printed, and today's json and set.
         want = f"{a['checksum']}\n"
-        checks_itself = lane in ('base', *C_LANES) or (a['graph'] in QUIET_MAINS and
-                                                        lane not in ('go', 'rust', 'c-handwritten'))
+        checks_itself = lane in ('base', *C_LANES) or (a['graph'] in QUIET_MAINS and lane == 'native')
         if text == want or (text == '' and checks_itself):
             return CHECKSUM_WORK[a['graph'].removesuffix('-main')]
         if lane == 'c-handwritten':

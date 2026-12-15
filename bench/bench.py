@@ -313,9 +313,12 @@ def measure(out, key, conf, prep, series):
         save(path, result)
     valid = [lane for lane in valid if lane not in result['excluded'] and lane not in result['errors']]
     if not conf['smoke'] and (not conf['pair'] or len(valid) == 2):
+        # Each row's rotation starts where the previous row's ended, so that over a run every lane leads about equally
+        # often, whatever the number of lanes and rounds.
+        start = list(prep['rows']).index(key) * conf['reps']
         for round_ in range(result['reps']):
             # Keep the original rotation even when a lane fails mid-series.
-            for lane in pair(valid, round_) if valid else ():
+            for lane in pair(valid, start + round_) if valid else ():
                 if lane in result['errors'] or lane in result['excluded']:
                     continue
                 try:
@@ -871,7 +874,7 @@ def main():
     if args.headline:
         # Runtime only, every lane live, in one exclusive session like --full.
         conf.update(headline=True, runtime_only=True, quiet=not args.smoke, cached=False,
-                    reps=args.reps or headline_summary.REPS)
+                    reps=args.reps or headline_summary.REPS, lanes=list(headline_summary.LANES))
     save(out / 'config.json', conf)
     # A full run times arm64 on the Mac beside it, from the start: that side takes longer.
     arm64 = start_arm64(out, args) if args.full and not args.smoke else None

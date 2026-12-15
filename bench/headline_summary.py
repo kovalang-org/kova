@@ -12,8 +12,28 @@ import scoreboard_inputs as inputs
 
 # One row per workload: the single-input programs with a qualified hand-written C port.
 ROWS = tuple(keys[0] for _, name, keys in inputs.packages() if len(keys) == 1 and name in inputs.HANDWRITTEN)
-LANES = ('native', 'c-handwritten', 'rust', 'go')
-NAMES = {'native': 'Kova', 'c-handwritten': 'C', 'rust': 'Rust', 'go': 'Go'}
+LANES = ('native', 'c-handwritten', 'cpp', 'rust', 'zig-port', 'go')
+NAMES = {'native': 'Kova', 'c-handwritten': 'C', 'cpp': 'C++', 'rust': 'Rust', 'zig-port': 'Zig', 'go': 'Go'}
+# The lanes of a receipt that doesn't list its own (config `lanes`): one from before C++ and Zig joined.
+FIRST_LANES = ('native', 'c-handwritten', 'rust', 'go')
+WORDS = {2: 'two', 3: 'three', 4: 'four', 5: 'five', 6: 'six', 7: 'seven'}
+# What each lane checks at run time, in the order the page lists them.
+CHECKS = {
+    'native': 'Kova checks integer overflow, bounds, handles to removed entries, narrowing conversions, shift amounts '
+              'and division by zero.',
+    'rust': 'Rust checks bounds and division by zero; integer overflow wraps, because Cargo\'s release profile turns '
+            'overflow checks off (the ports set no profile and use no `unsafe`).',
+    'zig-port': 'Zig, built ReleaseSafe, checks integer overflow, bounds, unwrapped nulls, narrowing conversions, '
+                'access to an inactive union field and division by zero.',
+    'go': 'Go checks bounds, nil pointers and division by zero; integer overflow wraps.',
+    'c-handwritten': 'C checks nothing.',
+    'cpp': 'C++ checks nothing either: libstdc++\'s assertions (`_GLIBCXX_ASSERTIONS`) are off, as in an ordinary '
+           'release build.',
+}
+# The lanes whose toolchains target the baseline x86-64 instruction set by default, with the flag that says so; C and
+# C++ share Clang's. Zig targets the building machine's CPU unless told otherwise.
+TARGET = {'c-handwritten': 'Clang `-march=x86-64`', 'cpp': 'Clang `-march=x86-64`',
+          'rust': 'Rust `-Ctarget-cpu=x86-64`', 'go': 'Go `GOAMD64=v1`'}
 REPS = 3  # median of three rejects one outlier; the full run's per-row spread is mostly 1-4%
 # Free 2 MiB blocks below this read as fragmented: the bench-mode helper's compaction target (1 GiB). Read at the
 # start of timing, after the helper compacted memory, so it warns only when compaction could not free them.
@@ -27,12 +47,23 @@ SYSTEM_SHARE_POINTS = .02
 SMALL_RSS_KIB = 4 * 1024
 # What a headline run calls, with what provides it: it refuses to start without one, rather than publish a page short a
 # lane.
-TOOLS = {'clang': 'Clang', 'cargo': 'Rust with Cargo', 'rustc': 'Rust with Cargo', 'go': 'Go',
-         'cc': 'a C compiler as cc', 'readelf': 'GNU binutils', 'nm': 'GNU binutils', 'lscpu': 'util-linux',
-         'uptime': 'procps'}
+TOOLS = {'clang': 'Clang', 'clang++': 'Clang', 'cargo': 'Rust with Cargo', 'rustc': 'Rust with Cargo', 'go': 'Go',
+         'zig': 'Zig', 'cc': 'a C compiler as cc', 'readelf': 'GNU binutils', 'nm': 'GNU binutils',
+         'lscpu': 'util-linux', 'uptime': 'procps'}
 # A plain machine keeps no CPU free for timing: other work on more than this share of its CPUs (the 1-minute load
 # average, less the run itself) competes for caches, memory bandwidth and the timing CPU, so the page warns.
 BUSY_SHARE = .5
+
+
+def receipt_lanes(data):
+    """The lanes a headline receipt measured, Kova's first."""
+    return tuple(data['config'].get('lanes', FIRST_LANES))
+
+
+def listed(words):
+    """'A, B and C'."""
+    *rest, last = words
+    return f'{", ".join(rest)} and {last}' if rest else last
 
 
 def host_state():
@@ -178,13 +209,13 @@ def medians(data, field):
     reps, out = data['config']['reps'], {}
     for key in data['prepare']['rows']:
         result = data['results'].get(key, dict(samples=[], errors={}))
-        for lane in LANES:
+        for lane in receipt_lanes(data):
             if samples := chosen(result, lane, reps):
                 out.setdefault(key, {})[lane] = median(s[field] for s in samples)
     return out
 
 
-def row_cells(values, fmt, lanes=LANES, base='native'):
+def row_cells(values, fmt, lanes, base='native'):
     """A cell per lane: the value and, in brackets, its ratio to Kova's (lane `base`); the lowest value bold."""
     kova = values.get(base)
     shown = {lane: fmt(v) for lane, v in values.items()}
@@ -195,36 +226,35 @@ def row_cells(values, fmt, lanes=LANES, base='native'):
             for lane in lanes]
 
 
-def median_cells(table):
+def median_cells(table, lanes):
     """The median row: each lane's median ratio to Kova over the rows with both; the lowest bold."""
     ratios = {lane: median(v[lane] / v['native'] for v in table.values() if lane in v and 'native' in v)
-              for lane in LANES if any(lane in v and 'native' in v for v in table.values())}
+              for lane in lanes if any(lane in v and 'native' in v for v in table.values())}
     best = min(ratios.values(), default=None)
     return ['—' if r is None else (f'**{text}**' if x(r) == x(best) else text)
-            for r, text in ((ratios.get(lane), '1×' if lane == 'native' else x(ratios.get(lane, 1))) for lane in LANES)]
+            for r, text in ((ratios.get(lane), '1×' if lane == 'native' else x(ratios.get(lane, 1))) for lane in lanes)]
 
 
-HEAD = '| Workload | ' + ' | '.join(NAMES[lane] for lane in LANES) + ' |\n| --- |' + ' --- |' * len(LANES)
+def head(lanes, first='Workload'):
+    return f'| {first} | ' + ' | '.join(NAMES[lane] for lane in lanes) + ' |\n| --- |' + ' --- |' * len(lanes)
 
 
 def cpu_table(data):
     """CPU time per workload and lane, ratios to Kova, and the median row."""
-    table = medians(data, 'cpu_us')
-    lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, lambda us: f'{us / 1000:,.0f} ms')) + ' |'
+    lanes, table = receipt_lanes(data), medians(data, 'cpu_us')
+    lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, lambda us: f'{us / 1000:,.0f} ms', lanes)) + ' |'
              for key, v in table.items()]
-    return '\n'.join([HEAD, *lines, '| Median | ' + ' | '.join(median_cells(table)) + ' |'])
+    return '\n'.join([head(lanes), *lines, '| Median | ' + ' | '.join(median_cells(table, lanes)) + ' |'])
 
 
 def readme_summary(data):
     """Median CPU time and peak memory ratios to Kova across all workloads: the table the project README quotes."""
-    cpu = median_cells(medians(data, 'cpu_us'))
-    mem = median_cells(medians(data, 'max_rss_kib'))
+    lanes = receipt_lanes(data)
+    cpu = median_cells(medians(data, 'cpu_us'), lanes)
+    mem = median_cells(medians(data, 'max_rss_kib'), lanes)
     n = len(data['prepare']['rows'])
-    head = (f'| Median of {n} workloads | '
-            + ' | '.join(NAMES[lane] for lane in LANES)
-            + ' |\n| --- |' + ' --- |' * len(LANES))
     return '\n'.join([
-        head,
+        head(lanes, f'Median of {n} workloads'),
         '| CPU time | ' + ' | '.join(cpu) + ' |',
         '| Peak memory | ' + ' | '.join(mem) + ' |',
     ])
@@ -237,25 +267,26 @@ def mib(kib):
 def memory_table(data):
     """Peak memory (max RSS) per workload and lane, like cpu_table; the rows where every lane stays under
     SMALL_RSS_KIB share one row of ranges. The median row counts each workload."""
-    table = medians(data, 'max_rss_kib')
-    small = [key for key, v in table.items() if len(v) == len(LANES) and max(v.values()) < SMALL_RSS_KIB]
+    lanes, table = receipt_lanes(data), medians(data, 'max_rss_kib')
+    small = [key for key, v in table.items() if len(v) == len(lanes) and max(v.values()) < SMALL_RSS_KIB]
     small = small if len(small) > 1 else []
-    lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, mib)) + ' |' for key, v in table.items() if key not in small]
+    lines = [f'| {name(key)} | ' + ' | '.join(row_cells(v, mib, lanes)) + ' |' for key, v in table.items()
+             if key not in small]
     if small:
         cells = []
-        for lane in LANES:
+        for lane in lanes:
             values = [table[key][lane] for key in small]
             ratios = [table[key][lane] / table[key]['native'] for key in small]
             cells.append(f'{sig(min(values) / 1024)}–{mib(max(values))}<br>('
                          + ('1×' if lane == 'native' else span(min(ratios), max(ratios))) + ')')
         lines.append(f'| {", ".join(name(key) for key in small)} | ' + ' | '.join(cells) + ' |')
-    return '\n'.join([HEAD, *lines, '| Median | ' + ' | '.join(median_cells(table)) + ' |']), small
+    return '\n'.join([head(lanes), *lines, '| Median | ' + ' | '.join(median_cells(table, lanes)) + ' |']), small
 
 
 def between_rounds(data):
     """Per row and lane, the range of other / Kova over the rounds with its verdict; then each lane's figure, with
     the rows it missed."""
-    comps = {lane: comparison(data, lane) for lane in LANES[1:]}
+    comps = {lane: comparison(data, lane) for lane in receipt_lanes(data)[1:]}
     lines = ['| Workload | ' + ' | '.join(f'{NAMES[lane]} / Kova' for lane in comps) + ' |',
              '| --- |' + ' --- |' * len(comps)]
     for key in data['prepare']['rows']:
@@ -270,12 +301,13 @@ def between_rounds(data):
 
 def ratios(data):
     """The lead section: each language's median CPU time ratio to Kova's, with its range over the rounds."""
-    comps = {lane: comparison(data, lane) for lane in LANES[1:]}
+    comps = {lane: comparison(data, lane) for lane in receipt_lanes(data)[1:]}
     notes = [figure(c, NAMES[lane]) for lane, c in comps.items()]
     notes += [f'Not in the {NAMES[lane]} figure (a lane failed or was not comparable): {rows_text(c["missing"], None)}.'
               for lane, c in comps.items() if c['missing']]
     return ['## Ratios',
-            'The figures to compare between machines are these: each language\'s CPU time relative to Kova\'s, all four '
+            'The figures to compare between machines are these: each language\'s CPU time relative to Kova\'s, all '
+            f'{WORDS[len(comps) + 1]} '
             'measured on the same CPU in the same session. Absolute times, in the tables below, depend on the CPU. Each '
             'figure is the median of the workloads\' ratios, the median row of [CPU time](#cpu-time); its range is the '
             'same median of their lowest and of their highest round, from [Between rounds](#between-rounds).',
@@ -301,26 +333,36 @@ def figure(c, other):
     return text + '.'
 
 
-def builds(prep):
+def builds(prep, lanes):
     """How each lane was built, grouped by command, with the rows each command built."""
     out = {}
     for key, row in prep['rows'].items():
-        lanes = prep['packages'][row['package']]['lanes']
-        for lane in LANES:
-            b = lanes.get(lane)
+        built = prep['packages'][row['package']]['lanes']
+        for lane in lanes:
+            b = built.get(lane)
             if not b:
                 continue
             env = b.get('build_env', {})
             if lane == 'native':
                 text = '`kova build --release`'
-            elif lane == 'c-handwritten':
-                text = '`clang ' + ' '.join(b['build'][4:]) + '`'
+            elif lane in ('c-handwritten', 'cpp'):
+                text = f'`{b["build"][0]} ' + ' '.join(b['build'][4:]) + '`'
+            elif lane == 'zig-port':
+                text = '`' + ' '.join(b['build'][:4]) + '`'
             elif lane == 'rust':
                 text = '`cargo build --release`' + (f' with `RUSTFLAGS={env["RUSTFLAGS"]}`' if 'RUSTFLAGS' in env else '')
-            else:
+            elif lane == 'go':
                 text = '`go build -trimpath`' + (f' with `GOAMD64={env["GOAMD64"]}`' if 'GOAMD64' in env else '')
             out.setdefault(lane, {}).setdefault(text, []).append(key)
     return out
+
+
+def linking(lanes):
+    """How the programs are linked, which sets their memory baseline."""
+    static = [NAMES[lane] for lane in lanes if lane in ('native', 'zig-port', 'go')]
+    dynamic = [NAMES[lane] for lane in lanes if lane in ('c-handwritten', 'cpp', 'rust')]
+    return (f'{listed(static)} programs are linked statically; {listed(dynamic)} programs load the C library '
+            '(and C++ its standard library) at startup, which adds to their baseline. ')
 
 
 def rows_text(keys, every):
@@ -335,7 +377,7 @@ def system_table(data):
     shares, lines, flagged = reference.get('shares', {}) if same_host else {}, [], []
     for key in data['prepare']['rows']:
         result = data['results'].get(key, dict(samples=[], errors={}))
-        for lane in LANES:
+        for lane in receipt_lanes(data):
             samples = chosen(result, lane, reps)
             if not samples:
                 continue
@@ -372,7 +414,9 @@ def render(data):
     if data.get('schema') != 3 or not data['config'].get('headline'):
         raise ValueError('not a --headline receipt')
     conf, prep = data['config'], data['prepare']
-    tools, smoke = prep['tools'], conf['smoke']
+    tools, smoke, lanes = prep['tools'], conf['smoke'], receipt_lanes(data)
+    others = [NAMES[lane] for lane in lanes[1:]]
+    defaults = [lane for lane in lanes[1:] if lane in TARGET]
     every = list(prep['rows'])
     kernel = tools['kernel'].split()
     stamp = prep.get('kova_revision')
@@ -383,15 +427,15 @@ def render(data):
              f'**Date:** {data["date"][:10]} · **Benchmark checkout:** `{prep["git"]}` · **Compiler:** {compiler} · '
              f'**Host:** {cpu_model(tools)} ({kernel[0]} {kernel[1]}), {machine}.',
              f'CPU time (user plus system, not wall time) and peak memory of the same programs in Kova and in '
-             f'hand-written C, Rust and Go, on all {len(every)} single-input workloads with a hand-written C port: '
+             f'hand-written {listed(others)}, on all {len(every)} single-input workloads with a hand-written C port: '
              f'{rows_text(every, None)}. Every table uses this set, chosen by which ports exist, not by any result. '
              'The full results (`bench/RESULTS.md`) '
              'also compare Kova with Rust and Go on workloads that have no C port.',
              'Every program was built '
              + ('and its output checked once in this session, without timing.' if smoke else
                 'and timed in this session, on one CPU. Each workload ran one untimed output check per program, then '
-                f'{conf["reps"]} rounds back to back; a round runs the four programs once, in an order that rotates '
-                'from round to round, and checks each output.')]
+                f'{conf["reps"]} rounds back to back; a round runs the {WORDS[len(lanes)]} programs once, in an order '
+                'that rotates from round to round, and checks each output.')]
     host = data.get('host') or {}
     chunks = [c for r in data['results'].values() for c in r.get('series', [])]
     fragmented = sum(bool((s := stalls(c)) and s['fragmented']) for c in chunks)
@@ -404,14 +448,14 @@ def render(data):
         warnings.append(f'System time above the full run\'s highest round on {", ".join(flagged)}.')
     parts += [f'**Warning:** {w}' for w in warnings]
     if smoke:
-        lines = ['| Workload | ' + ' | '.join(NAMES[lane] for lane in LANES) + ' |', '| --- |' + ' --- |' * len(LANES)]
+        lines = [head(lanes)]
         for key in every:
             result = data['results'].get(key, dict(checks={}))
             pkg = prep['packages'][prep['rows'][key]['package']]
             lines.append(f'| `{key}` | ' + ' | '.join(
                 'pass' if lane in result['checks'] else 'failed' if lane in {**pkg['errors'], **result.get('errors', {})}
                 else 'not comparable' if lane in {**pkg['excluded'], **result.get('excluded', {})} else '—'
-                for lane in LANES) + ' |')
+                for lane in lanes) + ' |')
         parts += ['**Untimed check (`--smoke`): no figures.** Output checks per lane:', '\n'.join(lines)]
     else:
         memory, small = memory_table(data)
@@ -426,13 +470,14 @@ def render(data):
                   + (f'Where every program of a workload stays under {SMALL_RSS_KIB // 1024} MiB, it holds almost no '
                      'data and its peak is the process\'s own baseline (loader, C library, stack): those workloads '
                      'share one row, with each language\'s lowest and highest value and ratio. ' if small else '')
+                  + (linking(lanes) if small and {'cpp', 'zig-port'} & set(lanes) else '')
                   + 'The median row counts every workload.', memory]
     lines = []
-    for lane, commands in builds(prep).items():
+    for lane, commands in builds(prep, lanes).items():
         lines += [f'- {NAMES[lane]}: {command}' + ('' if keys == every else f' ({rows_text(keys, every)})')
                   for command, keys in commands.items()]
-    toolchain = ', '.join(('zig ' if k == 'zig' else '') + tools[k]
-                          for k in ('clang', 'rustc', 'cargo', 'go', 'zig', 'ldd') if k in tools)
+    names = dict(tools, zig=f'zig {tools.get("zig")}' + (f' (LLVM {tools["zig_llvm"]})' if 'zig_llvm' in tools else ''))
+    toolchain = ', '.join(names[k] for k in ('clang', 'libstdc++', 'rustc', 'cargo', 'go', 'zig', 'ldd') if k in tools)
     isolation = ('plain machine: pinned to that CPU, other work not kept off it' if plain else
                  'shared host, bench mode (isolated CPU, cache and memory bandwidth)' if host.get('isolated') else
                  'shared host, CPU affinity only, no bench mode') if host else '—'
@@ -451,14 +496,12 @@ def render(data):
               '`map` and `lru` its standard hash map and containers; C has no hash map, so its programs use a plain '
               'open-addressing table.',
               '\n'.join([*lines,
-              '- What each language checks at run time: Kova checks integer overflow, bounds, handles to removed '
-              'entries, narrowing conversions, shift amounts and division by zero. Rust checks bounds and division by '
-              'zero; integer overflow wraps, because Cargo\'s release profile turns overflow checks off (the ports set '
-              'no profile and use no `unsafe`). Go checks bounds, nil pointers and division by zero; integer overflow '
-              'wraps. C checks nothing.',
+              '- What each language checks at run time: ' + ' '.join(CHECKS[lane] for lane in CHECKS if lane in lanes),
               '- Target CPU: every lane builds for the baseline x86-64 instruction set (SSE2, no AVX): Kova by its '
-              'release default; C, Rust and Go by their toolchains\' defaults (Clang `-march=x86-64`, Rust '
-              '`-Ctarget-cpu=x86-64`, Go `GOAMD64=v1`), which some of the commands above also state.',
+              f'release default; {listed([NAMES[lane] for lane in defaults])} by their toolchains\' defaults '
+              f'({", ".join(dict.fromkeys(TARGET[lane] for lane in defaults))}), which some of the commands above '
+              'also state' + ('; Zig, which targets the building machine\'s CPU by default, by `-Dcpu=baseline`.'
+                              if 'zig-port' in lanes else '.'),
               '- Go runs with `GOMAXPROCS=1`, what Go itself picks on the one CPU the programs run on; its garbage '
               'collector\'s work still counts, as CPU time includes every thread.',
               f'- Toolchains: {toolchain}.',

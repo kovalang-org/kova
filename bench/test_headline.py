@@ -91,6 +91,15 @@ class HeadlineTest(unittest.TestCase):
                 self.assertNotIn('[profile', (BENCH / name / 'rust/Cargo.toml').read_text())
                 for source in (BENCH / name / 'rust').rglob('*.rs'):
                     self.assertNotRegex(source.read_text(), r'\bunsafe\b')
+                # libstdc++'s assertions stay off, as the page says.
+                self.assertNotIn('_GLIBCXX', (BENCH / name / 'cpp/main.cpp').read_text())
+                # Zig's checks stay on: no file turns them off, and the program allocates from smp_allocator, not
+                # the leak-checking allocator a safe build hands main.
+                zig = (BENCH / name / 'zig-port/src/main.zig').read_text()
+                self.assertNotIn('@setRuntimeSafety', zig)
+                self.assertNotIn('init.gpa', zig)
+                if 'gpa' in zig:
+                    self.assertIn('std.heap.smp_allocator', zig)
 
     def test_figures_rows_and_host(self):
         text = headline.render(receipt())
@@ -143,6 +152,80 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn('| `sort-main` | Kova | 800.0 | 200.0 | **20.0%** | 4.0%–5.0% |', text)
         self.assertIn('| `nbody-main` | Kova | 888.0 | 222.0 | 20.0% | 15.0%–19.0% |', text)
         self.assertIn("**Warning:** System time above the full run's highest round on `sort-main` Kova.", text)
+
+    def test_six_lanes_render_from_the_receipts_own_list(self):
+        # A receipt without `lanes` is one of the first four-lane runs (the published one renders unchanged); a newer
+        # one lists its lanes, and every table, figure and paragraph follows them.
+        data = receipt()
+        data['config']['lanes'] = list(headline.LANES)
+        data['prepare']['tools'].update({'libstdc++': 'libstdc++ 15 (20260722)', 'zig_llvm': '22.1.8'})
+        for key, factor in (('nbody-main', 1), ('sort-main', 100)):
+            result = data['results'][key]
+            for lane, cpu in (('cpp', 1000), ('zig-port', 1200)):
+                result['samples'] += [dict(lane=lane, series=0, round=i, cpu_us=cpu * 1000, sys_us=0, user_us=cpu * 1000,
+                                           max_rss_kib=2000 * factor) for i in range(3)]
+        for package in data['prepare']['packages'].values():
+            package['lanes'].update({
+                'cpp': dict(build=['clang++', '-o', '<run>/program', '<checkout>/main.cpp', '--no-default-config',
+                                   '-march=x86-64', '-std=c++20', '-O2', '-ffp-contract=off']),
+                'zig-port': dict(build=['zig', 'build', '-Doptimize=ReleaseSafe', '-Dcpu=baseline', '--prefix', '<run>'])})
+        text = headline.render(data)
+        self.assertIn('| Workload | Kova | C | C++ | Rust | Zig | Go |\n| --- | --- | --- | --- | --- | --- | --- |\n'
+                      '| `nbody` | 1,110 ms<br>(1×) | **1,000 ms**<br>(0.90×) | **1,000 ms**<br>(0.90×) | 1,110 ms<br>(1.00×) '
+                      '| 1,200 ms<br>(1.08×) | 2,000 ms<br>(1.80×) |', text)
+        self.assertIn('| Median of 2 workloads | Kova | C | C++ | Rust | Zig | Go |', headline.readme_summary(data))
+        self.assertIn("- C++: the median workload takes 0.95× Kova's CPU time", text)
+        self.assertIn("- Zig: the median workload takes 1.14× Kova's CPU time", text)
+        self.assertIn('| Workload | C / Kova | C++ / Kova | Rust / Kova | Zig / Kova | Go / Kova |', text)
+        self.assertIn('in Kova and in hand-written C, C++, Rust, Zig and Go, on all 2', text)
+        self.assertIn('all six measured on the same CPU', text)
+        self.assertIn('a round runs the six programs once', text)
+        self.assertIn('- C++: `clang++ --no-default-config -march=x86-64 -std=c++20 -O2 -ffp-contract=off`\n', text)
+        self.assertIn('- Zig: `zig build -Doptimize=ReleaseSafe -Dcpu=baseline`\n', text)
+        self.assertIn('Go checks bounds, nil pointers and division by zero; integer overflow wraps. C checks nothing. C++ '
+                      'checks nothing either: libstdc++\'s assertions (`_GLIBCXX_ASSERTIONS`) are off', text)
+        self.assertIn('(the ports set no profile and use no `unsafe`). Zig, built ReleaseSafe, checks integer overflow',
+                      text)
+        self.assertIn('Kova by its release default; C, C++, Rust and Go by their toolchains\' defaults (Clang '
+                      '`-march=x86-64`, Rust `-Ctarget-cpu=x86-64`, Go `GOAMD64=v1`), which some of the commands above '
+                      'also state; Zig, which targets the building machine\'s CPU by default, by `-Dcpu=baseline`.',
+                      text)
+        self.assertIn('- Toolchains: clang 21, libstdc++ 15 (20260722), rustc 1.98, go 1.26, zig 0.17.1 (LLVM 22.1.8), '
+                      'glibc 2.42.', text)
+        self.assertIn('| `sort-main` | C++ | 1,000.0 | 0.0 | 0.0% | — |', text)
+        # The memory table's small row says which programs carry a dynamic loader and C library.
+        for sample in data['results']['sort-main']['samples']:
+            sample['max_rss_kib'] = 2000
+        text = headline.render(data)
+        self.assertIn('Kova, Zig and Go programs are linked statically; C, C++ and Rust programs load the C library '
+                      '(and C++ its standard library) at startup', text)
+        data['config']['smoke'] = True
+        self.assertIn('| `sort-main` | pass | pass | pass | pass | pass | pass |', headline.render(data))
+
+    def test_every_lane_leads_about_equally_often(self):
+        # Three rounds of six lanes: rotating within a row alone, the last three would never run first. Each row
+        # continues the rotation where the previous one ended.
+        lanes = list(headline.LANES)
+        prep = dict(rows={key: dict(package='p', kind='quiet', argv=[]) for key in headline.ROWS},
+                    packages=dict(p=dict(lanes={lane: dict(exe=lane, sha256='x') for lane in lanes}, errors={},
+                                        excluded={})),
+                    launcher=dict(exe='launch', sha256='x'))
+        conf = dict(smoke=False, full=False, headline=True, pair=None, reps=3, machine='plain')
+        order = []
+
+        def sample(out, action, lane, binary, launcher, tag, timed, *rest):
+            if timed:
+                order.append(lane)
+            return dict(lane=lane, cpu_us=1)
+
+        with TemporaryDirectory() as d, mock.patch.object(board, 'digest', return_value='x'), \
+                mock.patch.object(board, 'sample', sample), mock.patch.object(board, 'uptime', return_value=''), \
+                mock.patch.object(board, 'memory', return_value=None), redirect_stdout(io.StringIO()):
+            for key in headline.ROWS:
+                board.measure(Path(d), key, conf, prep, 0)
+        first = [order[i] for i in range(0, len(order), len(lanes))]
+        self.assertEqual(len(first), 27)
+        self.assertEqual(sorted(first.count(lane) for lane in lanes), [4, 4, 4, 5, 5, 5])
 
     def test_system_shares_from_another_cpu_are_not_compared(self):
         data = receipt()
@@ -226,7 +309,8 @@ class HeadlineTest(unittest.TestCase):
         self.assertIn(headline.readme_summary(data), readme)
 
     def test_containerfile_pins_the_published_toolchains(self):
-        """bench/Containerfile gives a reader the published receipt's Zig, Go, Rust and Clang, and the project's Zig."""
+        """bench/Containerfile gives a reader the published receipt's Zig, Go, Rust, Clang and libstdc++, and the
+        project's Zig."""
         path = BENCH / 'results/headline.json.gz'
         if not path.exists():
             self.skipTest('no published headline receipt')
@@ -238,6 +322,14 @@ class HeadlineTest(unittest.TestCase):
         self.assertEqual(tools['cargo'].split()[1], pins['RUST'])
         self.assertEqual(tools['clang'].split()[2], pins['LLVM'])
         self.assertEqual(tools['zig'], pins['ZIG'])
+        # A receipt with a C++ lane names its libstdc++ by release and snapshot date; the image checks that its
+        # package defines that date.
+        if 'clang++' in tools:
+            self.assertEqual(tools['clang++'].split()[2], pins['LLVM'])
+        if 'libstdc++' in tools:
+            self.assertEqual(tools['libstdc++'],
+                             f'libstdc++ {pins["LIBSTDCXX"].split(".")[0]} ({pins["LIBSTDCXX_SNAPSHOT"]})')
+        self.assertIn('grep -qx "#define __GLIBCXX__ $LIBSTDCXX_SNAPSHOT"', text)
         from remote_run import ZIG, ZIG_LINUX_X64_SHA256
         self.assertEqual((pins['ZIG'], pins['ZIG_SHA256']), (ZIG, ZIG_LINUX_X64_SHA256))
         # The distribution, and so the C library, of the receipt's host.
@@ -301,18 +393,21 @@ class HeadlineRunTest(unittest.TestCase):
             board.main()
         return board.read(out / 'config.json'), run, timing, stderr.getvalue()
 
-    def test_headline_times_nine_rows_four_lanes_in_one_quiet_session(self):
+    def test_headline_times_nine_rows_six_lanes_in_one_quiet_session(self):
         with TemporaryDirectory() as d:
             out = Path(d) / 'run'
             conf, run, timing, _ = self.run_main(out, '--headline', '--hold-tests')
             self.assertEqual(conf['only'], list(headline.ROWS))
             self.assertEqual((conf['compile_only'], conf['runtime_only'], conf['cached'], conf['reps'], conf['quiet'],
                               conf['full'], board.mode(conf)), ([], True, False, 3, True, False, 'headline'))
+            # The receipt names its lanes, so that the page renders from them.
+            self.assertEqual(conf['lanes'], ['native', 'c-handwritten', 'cpp', 'rust', 'zig-port', 'go'])
             run.assert_called_once_with([board.HEAVY, 'test', '--', *board.SCRIPT, '_prepare', out])
             timing.assert_called_once_with(
                 [board.HEAVY, 'measure-quiet', '--hold-tests', '--', *board.SCRIPT, '_timing', out], None)
         self.assertEqual(board.runtime_references('sort', ['sort-main'], conf, {}, 'm', None),
-                         (['c-handwritten', 'rust', 'go'], dict(keys={}, cached={}, live={}, drift={})))
+                         (['c-handwritten', 'cpp', 'rust', 'zig-port', 'go'],
+                          dict(keys={}, cached={}, live={}, drift={})))
         with TemporaryDirectory() as d:
             out = Path(d) / 'run'
             conf, run, timing, _ = self.run_main(out, '--headline', '--smoke')

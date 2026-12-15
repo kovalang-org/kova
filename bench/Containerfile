@@ -1,5 +1,7 @@
 # The toolchains of the published headline receipt (results/HEADLINE.md), each its upstream release pinned by SHA-256,
 # on the distribution that receipt ran on (Fedora 43, glibc 2.42): what `bench.py --headline` needs on a plain machine.
+# The C++ standard library is that distribution's libstdc++, the one Clang uses on Linux, as packaged by Fedora's
+# build system (Koji, which keeps every build): Fedora's mirrors keep only a release's first and latest builds.
 # A unit test (test_headline.py) checks these versions against the receipt's. How to build and run it: README.md "Run".
 FROM registry.fedoraproject.org/fedora:43
 
@@ -14,6 +16,11 @@ ARG RUST=1.98.0
 ARG RUST_SHA256=ed8ee2df70909c88cbaf87a6cfa3920dac00b537de12a6abe6906641e0f5952f
 ARG LLVM=21.1.8
 ARG LLVM_SHA256=b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b
+# libstdc++ and its headers from GCC's Fedora build; the snapshot date its headers define as __GLIBCXX__.
+ARG LIBSTDCXX=15.3.1-1.fc43
+ARG LIBSTDCXX_SNAPSHOT=20260722
+ARG LIBSTDCXX_SHA256=025b3f236c6ca67481897c85a568555266696fca79f80444ed9faad4d3858d83
+ARG LIBSTDCXX_DEVEL_SHA256=38d059c0e6047d0c9a4baf0b4c89ed75c568207c6ebc1fde6bc9c9b48b09a523
 
 # fetch URL SHA256: the archive at URL, checked, as /tmp/archive.
 RUN fetch() { curl -fsSL --retry 3 -o /tmp/archive "$1" && echo "$2  /tmp/archive" | sha256sum -c -; } \
@@ -29,10 +36,19 @@ RUN fetch() { curl -fsSL --retry 3 -o /tmp/archive "$1" && echo "$2  /tmp/archiv
     && fetch https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM/LLVM-$LLVM-Linux-X64.tar.xz \
        $LLVM_SHA256 \
     && mkdir /opt/llvm && tar -xf /tmp/archive -C /opt/llvm --strip-components=1 --wildcards \
-       "LLVM-$LLVM-Linux-X64/bin/clang" "LLVM-$LLVM-Linux-X64/bin/clang-${LLVM%%.*}" \
+       "LLVM-$LLVM-Linux-X64/bin/clang" "LLVM-$LLVM-Linux-X64/bin/clang++" "LLVM-$LLVM-Linux-X64/bin/clang-${LLVM%%.*}" \
        "LLVM-$LLVM-Linux-X64/lib/clang/${LLVM%%.*}/include" \
-    && rm /tmp/archive
+    && rm /tmp/archive \
+    && koji=https://kojipkgs.fedoraproject.org/packages/gcc/${LIBSTDCXX%-*}/${LIBSTDCXX##*-}/x86_64 \
+    && fetch $koji/libstdc++-$LIBSTDCXX.x86_64.rpm $LIBSTDCXX_SHA256 && mv /tmp/archive /tmp/libstdc++.rpm \
+    && fetch $koji/libstdc++-devel-$LIBSTDCXX.x86_64.rpm $LIBSTDCXX_DEVEL_SHA256 \
+    && mv /tmp/archive /tmp/libstdc++-devel.rpm \
+    && dnf -y install --setopt=install_weak_deps=False /tmp/libstdc++.rpm /tmp/libstdc++-devel.rpm \
+    && dnf clean all && rm /tmp/libstdc++.rpm /tmp/libstdc++-devel.rpm
 
 ENV PATH=/opt/zig:/opt/go/bin:/opt/rust/bin:/opt/llvm/bin:$PATH HOME=/tmp
-RUN zig version && go version && rustc --version && cargo --version && clang --version \
-    && printf 'int main(void) { return 0; }\n' > /tmp/t.c && clang -O2 -o /tmp/t /tmp/t.c && /tmp/t && rm /tmp/t /tmp/t.c
+RUN zig version && go version && rustc --version && cargo --version && clang --version && clang++ --version \
+    && printf 'int main(void) { return 0; }\n' > /tmp/t.c && clang -O2 -o /tmp/t /tmp/t.c && /tmp/t && rm /tmp/t /tmp/t.c \
+    && printf '#include <vector>\nint main() { return std::vector<int>(1).at(0); }\n' > /tmp/t.cpp \
+    && clang++ -std=c++20 -O2 -o /tmp/t /tmp/t.cpp && /tmp/t && rm /tmp/t /tmp/t.cpp \
+    && echo '#include <version>' | clang++ -std=c++20 -x c++ -E -dM - | grep -qx "#define __GLIBCXX__ $LIBSTDCXX_SNAPSHOT"
