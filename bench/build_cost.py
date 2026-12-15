@@ -52,6 +52,7 @@ KOVA_EDITS = {
     'mandelbrot': ('src/main.kova', 'const SIZE: usize = 3001', 'const SIZE: usize = 3002'),
     'regex_logs': ('src/main.kova', 'workers > 65536', 'workers > 65535'),
     'byte_hash': ('src/main.kova', 'const PASSES: u64 = 50', 'const PASSES: u64 = 51'),
+    'num_text': ('src/main.kova', 'const PRICE_LINES: usize = 4_000_000', 'const PRICE_LINES: usize = 4_000_001'),
     'frontend': ('src/main.kova', 'usize(u32.MAX)', 'usize(u32.MAX - 1)'),
     'lox': ('src/interpreter.kova', 'Io) Value!Fault {\n    if id == 0 {', 'Io) Value!Fault {\n    if id < 1 {'),
     'loc': ('src/main.kova', 'name == "zig-out"', 'name == "zig-result"'),

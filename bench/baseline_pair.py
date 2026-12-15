@@ -48,6 +48,7 @@ BASE_PACKAGE_REVS = {
 NEEDS = {
     'regex_logs': ('d733de9471684fa57315e1d33ed5d6dfacc5ca07', 'std::regex with groups by name'),
     'byte_hash': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`!E` returns and branch-initialized `let`'),
+    'num_text': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`String.append`'),
     'frontend': ('8847a3f42b9d14556a4a38f3806af294e24426d5', 'the earliest compiler verified on the front-end port'),
 }
 # Compare spellings without rewriting the sources each compiler actually builds.

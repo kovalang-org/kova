@@ -58,6 +58,11 @@ STANDALONE_OUTPUTS = {
                                      sha256='6c4eb2f5a7fde58f2205a29ced2d5e8de304807c6dfdffba2bcbf99f841bd42c')),
     **{f'byte_hash/{mode}': dict(kind='timed-checksum', argv=[mode], checksum=12146181511007890542,
                                 work=50 * 5000 * 1024) for mode in ('order', 'shifts')},
+    # The checksum is two sums; the program's own write and read times follow it.
+    'num_text/prices': dict(kind='timed-checksum', argv=['prices'], checksum='1999477658804 16030704977772229106',
+                            times=2, work=4_000_000),
+    'num_text/roundtrip': dict(kind='timed-checksum', argv=['roundtrip'],
+                               checksum='12106049773124395480 13484062361086785023', times=2, work=300_000),
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
@@ -86,6 +91,7 @@ HANDWRITTEN = {
     'spectralnorm': '40d8ed83a631a7e5d90df07a6867bc27fcb1f77165fca2ffbd8f8acad8b948c9',
     'mandelbrot': '6973054d2dd44fdac4eab04dc341e7e19f00210429eb8a85edfd26998a09ce49',
     'byte_hash': '18a967acc97dd7af174004daec606b5267f7b2e927323b09c20090bf344935bf',
+    'num_text': 'c72b6701b9571f741296306d34899d7a4c8573eccbe467ce9f77ca692249dfbf',
 }
 # Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
 # for a newer CPU.
@@ -834,7 +840,8 @@ def oracle(a, lane, output):
         if lane == 'c-handwritten':
             raise NotComparable(f'C port checksum {text[:80]!r} differs from scoreboard {want!r}')
     elif a['kind'] in ('text', 'timed-checksum'):
-        if re.fullmatch(fr"{a['checksum']} [0-9]+\n", text):
+        # The checksum, then the number of times the program reports (one unless the row says otherwise).
+        if re.fullmatch(fr"{a['checksum']}( [0-9]+){{{a.get('times', 1)}}}\n", text):
             return TEXT_WORK[a['argv'][0]] if a['kind'] == 'text' else a['work']
     elif a['kind'] == 'loc':
         if text == a['expected']:

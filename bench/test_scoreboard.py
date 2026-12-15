@@ -147,13 +147,13 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 44)
+        self.assertEqual(len(rows), 46)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 30)
+        self.assertEqual(len(quick), 32)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
-                      'byte_hash/order', 'byte_hash/shifts'}
+                      'byte_hash/order', 'byte_hash/shifts', 'num_text/prices', 'num_text/roundtrip'}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
@@ -344,9 +344,18 @@ class ScoreboardTest(unittest.TestCase):
             for nanos in (0, 345678):
                 output = f'12146181511007890542 {nanos}\n'.encode()
                 self.assertEqual(inputs.oracle(row, 'native', output), 256_000_000)
-            for bad in (b'12146181511007890543 0\n', b'12146181511007890542 0\nextra\n'):
+            for bad in (b'12146181511007890543 0\n', b'12146181511007890542 0\nextra\n', b'12146181511007890542 0 0\n'):
                 with self.assertRaises(ValueError):
                     inputs.oracle(row, 'c-handwritten', bad)
+
+    def test_num_text_checks_both_sums_before_the_times(self):
+        row = inputs.action(None, None, 'num_text/prices')
+        self.assertEqual(row['argv'], ['prices'])
+        self.assertEqual(inputs.oracle(row, 'native', b'1999477658804 16030704977772229106 230 64\n'), 4_000_000)
+        for bad in (b'1999477658804 16030704977772229106\n', b'1999477658804 16030704977772229106 230\n',
+                    b'1999477658804 16030704977772229107 230 64\n', b'1999477658804 230 64\n'):
+            with self.assertRaises(ValueError):
+                inputs.oracle(row, 'go', bad)
 
     def test_text_oracles_reject_one_fewer_step(self):
         for name, output in (

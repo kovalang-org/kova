@@ -1,0 +1,105 @@
+import std
+import std::stderr
+import std::stdout
+import std::time
+
+// Lines per input: `prices` reads quickly, `roundtrip` slowly.
+const PRICE_LINES: usize = 4_000_000
+const ROUNDTRIP_LINES: usize = 300_000
+
+// Marsaglia's xorshift32: the same numbers, from the same seed, in every language.
+struct Xorshift {
+    state: u32,
+}
+
+fn (gen: mut Xorshift)->next() u32 {
+    gen.state ^= gen.state << 13
+    gen.state ^= gen.state >> 17
+    gen.state ^= gen.state << 5
+    return gen.state
+}
+
+fn (gen: mut Xorshift)->next64() u64 {
+    let high: u64 = u64(gen->next())
+    return (high << 32) | u64(gen->next())
+}
+
+// The values one line holds.
+struct Row {
+    int: i64,
+    float: f64,
+}
+
+// `prices`: counts below 10^6 and amounts below 10^6 with two decimals. `roundtrip`: any
+// `i64`, and any finite `f64` from its bits.
+fn rows(roundtrip: bool) List<Row> {
+    var random = Xorshift{ state: 2463534242 }
+    var out = List<Row>.new()
+    let lines: usize
+    if roundtrip {
+        lines = ROUNDTRIP_LINES
+    } else {
+        lines = PRICE_LINES
+    }
+    for _ in 0..<lines {
+        if roundtrip {
+            let int: i64 = i64.wrap(random->next64())
+            var bits: u64 = random->next64()
+            for ((bits >> 52) & 0x7FF) == 0x7FF {
+                bits = random->next64()
+            }
+            out->push(Row{ int: int, float: f64.from_bits(bits) })
+        } else {
+            let int: i64 = i64(random->next() % 1_000_000)
+            out->push(Row{ int: int, float: f64(random->next() % 100_000_000) / 100.0 })
+        }
+    }
+    return out
+}
+
+// `main [prices|roundtrip]`: writes every row as a line `int,float`, reads every line back,
+// and prints the sums of the ints and of the floats' bits, then the nanoseconds the writing
+// and the reading took.
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    let want: List<Row> = rows(args.len() > 1 && args[1] == "roundtrip")
+    let start: std::Instant = time::monotonic(io)
+    var text = ""
+    for row in want {
+        text->append("${row.int},${row.float}\n")
+    }
+    let written: std::Instant = time::monotonic(io)
+    var int_sum: u64 = 0
+    var float_sum: u64 = 0
+    var at: usize = 0
+    for line in text.lines() {
+        let fields: ?std::Cut = line.cut(",")
+        if fields == null {
+            stderr::print("no comma: ${line}\n", io)
+            return 1
+        }
+        let int: ?i64 = i64.parse(fields.before)
+        let float: ?f64 = f64.parse(fields.after)
+        if (
+            int == null
+            || float == null
+            || int != want[at].int
+            || f64.to_bits(float) != f64.to_bits(want[at].float)
+        ) {
+            stderr::print("does not read back: ${line}\n", io)
+            return 1
+        }
+        int_sum = int_sum +% u64.wrap(int)
+        float_sum = float_sum +% f64.to_bits(float)
+        at += 1
+    }
+    let read: std::Instant = time::monotonic(io)
+    if at != want.len() {
+        stderr::print("${at} lines\n", io)
+        return 1
+    }
+    try stdout::print(
+        "${int_sum} ${float_sum} ${(written - start) / 1ns} ${(read - written) / 1ns}\n",
+        io,
+    )
+    return 0
+}
