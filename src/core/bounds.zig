@@ -1,6 +1,9 @@
-//! Small, use-site bounds for unsigned counters. A dominating taken test
-//! describes the current SSA value, not an induction hypothesis about its
-//! next value. There is no loop fixed point and no speculation onto an exit.
+//! Small, use-site bounds for integers. A dominating taken test of unsigned
+//! values describes the current SSA value, not an induction hypothesis about
+//! its next value. There is no loop fixed point and no speculation onto an
+//! exit. Definitions bound signed values too: a constant, a conversion that
+//! keeps its operand's value (`i64(x)` of an `i32` is within ±2^31), exact
+//! arithmetic of bounded operands.
 const std = @import("std");
 const G = @import("graph.zig");
 const Ix = @import("index.zig");
@@ -15,28 +18,54 @@ pub const Edges = struct {
 };
 const max_expression = 6;
 
+/// The mathematical values an integer may hold, signed or not.
 pub const Range = struct {
-    lo: u64 = 0,
-    hi: u64,
+    lo: i128 = 0,
+    hi: i128,
 
     fn full(ty: G.Ty) ?Range {
-        if (ty != .int or ty.int.signed) return null;
-        return .{ .hi = @intCast(ty.int.max()) };
+        if (ty != .int) return null;
+        return .{ .lo = ty.int.min(), .hi = ty.int.max() };
+    }
+
+    fn within(r: Range, outer: Range) bool {
+        return outer.lo <= r.lo and r.hi <= outer.hi;
     }
 
     /// A mathematical interval, or null if the operation could wrap.
-    fn exact(op: G.Arithmetic, x: Range, y: Range, limit: u64) ?Range {
-        const lo: u128, const hi: u128 = switch (op) {
-            .add => .{ @as(u128, x.lo) + y.lo, @as(u128, x.hi) + y.hi },
-            .sub => if (x.lo >= y.hi) .{ x.lo - y.hi, x.hi - y.lo } else return null,
-            .mul => .{ @as(u128, x.lo) * y.lo, @as(u128, x.hi) * y.hi },
-            .div => if (y.lo != 0) .{ x.lo / y.hi, x.hi / y.lo } else return null,
+    fn exact(op: G.Arithmetic, x: Range, y: Range, limit: Range) ?Range {
+        const lo: i128, const hi: i128 = switch (op) {
+            .add => .{ x.lo + y.lo, x.hi + y.hi },
+            .sub => .{ x.lo - y.hi, x.hi - y.lo },
+            .mul => corners: {
+                // |x|, |y| <= 2^64, so a product may not fit an i128.
+                var lo: i128 = std.math.maxInt(i128);
+                var hi: i128 = std.math.minInt(i128);
+                for ([_]i128{ x.lo, x.hi }) |a| for ([_]i128{ y.lo, y.hi }) |b| {
+                    const p = std.math.mul(i128, a, b) catch return null;
+                    lo = @min(lo, p);
+                    hi = @max(hi, p);
+                };
+                break :corners .{ lo, hi };
+            },
+            .div => if (x.lo >= 0 and y.lo > 0) .{ @divTrunc(x.lo, y.hi), @divTrunc(x.hi, y.lo) } else return null,
             else => return null,
         };
-        if (hi > limit) return null;
-        return .{ .lo = @intCast(lo), .hi = @intCast(hi) };
+        const r: Range = .{ .lo = lo, .hi = hi };
+        return if (r.within(limit)) r else null;
     }
 };
+
+fn unsigned(ty: G.Ty) bool {
+    return ty == .int and !ty.int.signed;
+}
+
+/// `bits` read at `ty`'s width as the integer they mean.
+fn valueOf(ty: G.Ty, bits: u64) i128 {
+    const t = ty.int;
+    const low = bits & t.mask();
+    return if (t.signed) @as(i64, @bitCast(t.extend(low))) else low;
+}
 
 pub const Facts = struct {
     ix: *const Ix.Index,
@@ -61,7 +90,7 @@ pub const Facts = struct {
         const cond = ix.op(term.branch.cond) orelse return null;
         if (cond.* != .compare) return null;
         const c = cond.compare;
-        if (Range.full(ix.g.ty(c.operands[0])) == null) return null;
+        if (!unsigned(ix.g.ty(c.operands[0]))) return null;
         if (c.op == .eq or c.op == .ne) {
             if ((c.op == .ne) != (term.branch.yes == child)) return null;
             const k = for (0..2) |side| {
@@ -123,7 +152,7 @@ pub const Facts = struct {
     fn squareOf(f: *const Facts, square: G.Value, v: G.Value) bool {
         const o = f.ix.op(square) orelse return false;
         if (o.* != .arithmetic or o.arithmetic.op != .mul or o.arithmetic.operands[0] != v or o.arithmetic.operands[1] != v or
-            Range.full(f.ix.g.ty(v)) == null) return false;
+            !unsigned(f.ix.g.ty(v))) return false;
         const guard = o.arithmetic.checked_at orelse return false;
         if (n(guard) >= f.ix.g.blocks.items.len) return false;
         const term = f.ix.g.basic(guard).term.?;
@@ -149,7 +178,7 @@ pub const Facts = struct {
             if (d.k >= @intFromBool(strict) and words.same(d.from, bound)) return true;
         }
         if (f.range(lx)) |rx| if (f.range(ln)) |rn| {
-            if (@as(u128, rx.hi) + @intFromBool(strict) <= rn.lo) return true;
+            if (rx.hi + @intFromBool(strict) <= rn.lo) return true;
         };
         for (f.tests[0..f.len]) |edge| {
             if (!words.same(edge.bound, bound)) continue;
@@ -165,10 +194,11 @@ pub const Facts = struct {
     fn decrement(f: *const Facts, x: G.Value) ?struct { from: G.Value, k: u64 } {
         const o = f.ix.op(x) orelse return null;
         if (o.* != .arithmetic or o.arithmetic.op != .sub) return null;
-        const full = Range.full(f.ix.g.ty(x)) orelse return null;
+        const ty = f.ix.g.ty(x);
+        if (!unsigned(ty)) return null;
         const k = f.ix.constant(o.arithmetic.operands[1]) orelse return null;
         if (o.arithmetic.checked_at == null and !f.fits(.sub, o.arithmetic.operands)) return null;
-        return .{ .from = o.arithmetic.operands[0], .k = k & full.hi };
+        return .{ .from = o.arithmetic.operands[0], .k = k & ty.int.mask() };
     }
 
     /// A slice's bounds hold: its written end within the count (before it
@@ -192,33 +222,45 @@ pub const Facts = struct {
         const x = f.get(xs[0], depth - 1) orelse return null;
         const y = if (xs[0] == xs[1]) x else f.get(xs[1], depth - 1) orelse return null;
         const full = Range.full(f.ix.g.ty(xs[0])) orelse return null;
-        return Range.exact(op, x, y, full.hi);
+        return Range.exact(op, x, y, full);
     }
 
     fn get(f: *const Facts, v: G.Value, depth: u8) ?Range {
         const ty = f.ix.g.ty(v);
         var r = Range.full(ty) orelse return null;
         if (f.ix.constant(v)) |c| {
-            const bits = c & r.hi;
-            return .{ .lo = bits, .hi = bits };
+            const value = valueOf(ty, c);
+            return .{ .lo = value, .hi = value };
         }
-        if (f.ix.op(v)) |o| if (o.* == .arithmetic) {
-            if (difference(f.ix, o.arithmetic)) |k| {
-                const bits = k & r.hi;
-                return .{ .lo = bits, .hi = bits };
-            }
-            if (f.calculate(o.arithmetic.op, o.arithmetic.operands, depth)) |exact| r = exact;
+        if (f.ix.op(v)) |o| switch (o.*) {
+            .arithmetic => |x| {
+                if (difference(f.ix, x)) |k| {
+                    const value = valueOf(ty, k);
+                    return .{ .lo = value, .hi = value };
+                }
+                if (f.calculate(x.op, x.operands, depth)) |exact| r = exact;
+            },
+            // A conversion keeps its operand's value where that fits the
+            // result type: a wrapping one by its range, a checked one by
+            // its check, as its value exists only once that passed.
+            .convert => |from| if (depth != 0) if (f.get(from, depth - 1)) |source| {
+                if (source.within(r)) r = source;
+            },
+            .numeric_convert => |c| if (depth != 0 and f.ix.g.ty(c.value) == .int) if (f.get(c.value, depth - 1)) |source| {
+                r = .{ .lo = @max(r.lo, source.lo), .hi = @min(r.hi, source.hi) };
+            },
+            else => {},
         };
         for (f.tests[0..f.len]) |edge| {
             const max = (Range.full(f.ix.g.ty(edge.bound)) orelse continue).hi;
-            const upper = (f.ix.constant(edge.bound) orelse max) & max;
+            const upper = valueOf(f.ix.g.ty(edge.bound), f.ix.constant(edge.bound) orelse @intCast(max));
             if (edge.strict and upper == 0) continue; // don't reason from an impossible edge
             const cap = upper - @intFromBool(edge.strict);
             if (edge.bound == v) {
                 // `c < v` or `c <= v` for a constant `c`: a lower bound.
                 const c = f.ix.constant(edge.value) orelse continue;
-                const lo = @as(u128, c & max) + @intFromBool(edge.strict);
-                if (lo <= r.hi) r.lo = @max(r.lo, @as(u64, @intCast(lo)));
+                const lo = valueOf(ty, c) + @intFromBool(edge.strict);
+                if (lo <= r.hi) r.lo = @max(r.lo, lo);
             } else if (edge.value == v) {
                 r.hi = @min(r.hi, cap);
             } else if (offsetOf(f.ix, edge.value)) |o| {
@@ -229,7 +271,7 @@ pub const Facts = struct {
                 // that square is exact. Its own checked multiply establishes
                 // this on the continuing path; a wrapping square does not.
                 if (f.squareOf(edge.value, v))
-                    r.hi = @min(r.hi, std.math.sqrt(cap));
+                    r.hi = @min(r.hi, std.math.sqrt(@as(u64, @intCast(cap))));
             }
         }
         return if (r.lo <= r.hi) r else Range.full(ty);
@@ -282,12 +324,14 @@ const max_search = 160;
 pub const Offset = struct { base: ?G.Value, k: u64, exact: bool };
 
 pub fn offsetOf(ix: *const Ix.Index, v: G.Value) ?Offset {
-    const full = Range.full(ix.g.ty(v)) orelse return null;
-    if (ix.constant(v)) |c| return .{ .base = null, .k = c & full.hi, .exact = true };
+    const ty = ix.g.ty(v);
+    if (!unsigned(ty)) return null;
+    const mask = ty.int.mask();
+    if (ix.constant(v)) |c| return .{ .base = null, .k = c & mask, .exact = true };
     if (ix.op(v)) |o| if (o.* == .arithmetic and o.arithmetic.op == .add) {
         const x = o.arithmetic;
         for (0..2) |side| if (ix.constant(x.operands[1 - side])) |c| {
-            return .{ .base = x.operands[side], .k = c & full.hi, .exact = x.checked_at != null };
+            return .{ .base = x.operands[side], .k = c & mask, .exact = x.checked_at != null };
         };
     };
     return .{ .base = v, .k = 0, .exact = true };

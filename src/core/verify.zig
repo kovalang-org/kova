@@ -313,7 +313,7 @@ pub const Memory = @import("descriptor_words.zig").Memory;
 /// supplies the claim (including types, operands and destination), not the
 /// producer of the proof. These receipts are consumed before IDs are remapped.
 pub const CheckWitness = union(enum) {
-    unsigned_interval: Bounds.Edges,
+    interval: Bounds.Edges,
     /// An index or slice check: its operands' definitions and at most one
     /// taken edge, with descriptor words compared by the observations.
     taken_bounds: ?G.Block,
@@ -337,7 +337,7 @@ fn checkedSuccess(ix: *const Index, b: G.Block, witness: ?CheckWitness, memory: 
     if (term != .check or !term.check.fatal) return error.InvalidCheckWitness;
     const c = term.check;
     switch (witness orelse return error.InvalidCheckWitness) {
-        .unsigned_interval => |edges| {
+        .interval => |edges| {
             if (c.pred != .fits or c.pred.fits.op == .div) return error.InvalidCheckWitness;
             const facts = replay(ix, b, &edges) orelse return error.InvalidCheckWitness;
             if (!facts.fits(c.pred.fits.op, c.pred.fits.operands)) return error.InvalidCheckWitness;
@@ -1142,7 +1142,7 @@ test "a switch takes a sorted unique integer key per parameterless case edge" {
 
 const proof_site: G.Site = .{ .file = "proof.kova", .line = 9, .col = 4 };
 
-test "fatal check verifier rejects missing, wrong-edge, wrong-step and signed interval witnesses" {
+test "fatal check verifier rejects missing, wrong-edge, wrong-step and signed-test interval witnesses" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -1166,7 +1166,7 @@ test "fatal check verifier rejects missing, wrong-edge, wrong-step and signed in
         const ix = try indexed(.init("test", "integer"), &g, &.{}, &.{}, 0, 0, 0, 0);
         var edges: Bounds.Edges = .{ .len = 1 };
         edges.blocks[0] = yes;
-        const witness: CheckWitness = .{ .unsigned_interval = edges };
+        const witness: CheckWitness = .{ .interval = edges };
         const bad = error.InvalidCheckWitness; // checkEdit reports this as an ICE in all builds
         const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
         if (signed) {
@@ -1177,7 +1177,7 @@ test "fatal check verifier rejects missing, wrong-edge, wrong-step and signed in
         try std.testing.expectError(bad, validateCheckEdit(&ix, at, .{ .jump = .{ .to = no } }, witness, null));
         try std.testing.expectError(bad, validateCheckEdit(&ix, at, proposed, null, null));
         edges.blocks[0] = no;
-        try std.testing.expectError(bad, validateCheckEdit(&ix, at, proposed, .{ .unsigned_interval = edges }, null));
+        try std.testing.expectError(bad, validateCheckEdit(&ix, at, proposed, .{ .interval = edges }, null));
         // The witness is still on the correct edge, but no longer proves
         // the actual step. i may be MAX-1 when i < limit.
         g.insts.items[ix.def(step).?.order - 1].op = .{ .iconst = 2 };
@@ -1216,7 +1216,7 @@ test "fatal check verifier proves x - 1 on the unequal side of x against zero, a
         var edges: Bounds.Edges = .{ .len = 1 };
         edges.blocks[0] = side;
         const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
-        const result = validateCheckEdit(&ix, at, proposed, .{ .unsigned_interval = edges }, null);
+        const result = validateCheckEdit(&ix, at, proposed, .{ .interval = edges }, null);
         switch (case) {
             .ne_yes, .eq_no, .zero_first => try result,
             else => try std.testing.expectError(error.InvalidCheckWitness, result),
@@ -1651,7 +1651,7 @@ test "fatal check verifier proves a constant offset below a tested sum and rejec
             .constant_inside, .constant_past, .below_sum, .below_wrapping_sum => null,
             else => yes,
         };
-        const witness: CheckWitness = if (pred == .fits) .{ .unsigned_interval = one: {
+        const witness: CheckWitness = if (pred == .fits) .{ .interval = one: {
             var edges: Bounds.Edges = .{ .len = 1 };
             edges.blocks[0] = yes;
             break :one edges;
@@ -1663,5 +1663,185 @@ test "fatal check verifier proves a constant offset below a tested sum and rejec
         }
         // No premise at all proves only what the operands prove alone.
         if (case == .index_inside) try std.testing.expectError(error.InvalidCheckWitness, validateCheckEdit(&ix, at, proposed, .{ .taken_bounds = null }, &observations));
+    }
+}
+
+test "fatal check verifier proves checks from a widened operand's range, and rejects a range that does not fit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const int = struct {
+        fn of(signed: bool, bits: u8) G.Ty {
+            return .{ .int = .{ .signed = signed, .bits = bits } };
+        }
+    };
+    // `counts[usize(byte)]` into 256 items, `i64(x) * i64(y)` of two i32s;
+    // the near misses: a u16 index, 255 items, an index one past the byte,
+    // a u64 read as an i64, a product of three, a checked narrowing.
+    const Case = enum { byte_index, wide_index, short_count, byte_past, product, reinterpreted, three, narrowed };
+    for (std.enums.values(Case)) |case| {
+        const source = switch (case) {
+            .byte_index, .short_count, .byte_past => int.of(false, 8),
+            .wide_index => int.of(false, 16),
+            .reinterpreted => int.of(false, 64),
+            .narrowed => int.of(true, 64),
+            .product, .three => int.of(true, 32),
+        };
+        const index = case == .byte_index or case == .wide_index or case == .short_count or case == .byte_past;
+        const to = if (index) G.word else int.of(true, 64);
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ source, source }, .result = to });
+        const x: G.Value = @fromBackingInt(0);
+        const y: G.Value = @fromBackingInt(1);
+        const widened = switch (case) {
+            // `i64(i32(x))`: the check leaves an i32's range.
+            .narrowed => wide: {
+                const narrow = int.of(true, 32);
+                const at = try g.guard(.{ .conversion = .{ .value = x, .to = narrow } }, proof_site);
+                const n32 = try g.emit(narrow, .{ .numeric_convert = .{ .value = x, .checked_at = at } });
+                break :wide .{ try g.emit(to, .{ .convert = n32 }), try g.emit(to, .{ .convert = n32 }) };
+            },
+            else => [2]G.Value{ try g.emit(to, .{ .convert = x }), try g.emit(to, .{ .convert = y }) },
+        };
+        const pred: G.Check = if (index) .{ .index = .{
+            if (case == .byte_past) try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ widened[0], try g.emit(G.word, .{ .iconst = 1 }) } } }) else widened[0],
+            try g.emit(G.word, .{ .iconst = if (case == .short_count) 255 else 256 }),
+        } } else if (case == .three) three: {
+            const pair: G.Pair = .{ widened[0], widened[1] };
+            const at = try g.guard(.{ .fits = .{ .op = .mul, .operands = pair } }, proof_site);
+            const square = try g.emit(to, .{ .arithmetic = .{ .op = .mul, .operands = pair, .checked_at = at } });
+            break :three .{ .fits = .{ .op = .mul, .operands = .{ square, widened[1] } } };
+        } else .{ .fits = .{ .op = .mul, .operands = widened } };
+        const at = try g.guard(pred, proof_site);
+        g.end(.{ .ret = widened[0] });
+        const ix = try indexed(.init("test", "widened"), &g, &.{}, &.{}, 0, 0, 0, 0);
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const witness: CheckWitness = if (index) .{ .taken_bounds = null } else .{ .interval = .{} };
+        const result = validateCheckEdit(&ix, at, proposed, witness, null);
+        switch (case) {
+            .byte_index, .product, .narrowed => try result,
+            else => try std.testing.expectError(error.InvalidCheckWitness, result),
+        }
+    }
+}
+
+test "fatal check verifier keeps checks a wrapping conversion, a loop-carried value or a mixed-sign range leaves open" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const int = struct {
+        fn of(signed: bool, bits: u8) G.Ty {
+            return .{ .int = .{ .signed = signed, .bits = bits } };
+        }
+    };
+    const i64_ = int.of(true, 64);
+    const Case = enum {
+        /// `usize(x)` of an `i8` checked: at most 127, so below 128 items.
+        checked_signed_index,
+        /// The same into 127 items.
+        checked_signed_short,
+        /// `u64.wrap(x)` of an `i8`: -1 is `u64.MAX`, so no bound at all.
+        wrapped_signed_index,
+        /// `i16(x) * i16(x)` of an `i8`: at most 2^14.
+        byte_square,
+        /// That square times 2: 2^15 does not fit.
+        byte_square_doubled,
+        /// `i64(x) * i64(x)` of a `u32`: nearly 2^64.
+        unsigned_square,
+        /// `i64(x) * i64(x) + i64(y) * i64(y)` of `i32`s: 2^63 at the minimum.
+        products_sum,
+        /// `i64(x) - i64(y)` of `u64`s whose checks passed: within ±(2^63 - 1).
+        checked_difference,
+        /// `i64(x) + i64(y)` of the same: 2^64 - 2.
+        checked_sum,
+        /// A loop's `i64` total times a widened `i32`: the total is unbounded.
+        carried_total,
+        /// A loop's `i32` widened and squared: any `i32` fits.
+        carried_narrow,
+    };
+    for (std.enums.values(Case)) |case| {
+        const source = switch (case) {
+            .checked_signed_index, .checked_signed_short, .wrapped_signed_index, .byte_square, .byte_square_doubled => int.of(true, 8),
+            .unsigned_square => int.of(false, 32),
+            .checked_difference, .checked_sum => int.of(false, 64),
+            .products_sum, .carried_total, .carried_narrow => int.of(true, 32),
+        };
+        const index = case == .checked_signed_index or case == .checked_signed_short or case == .wrapped_signed_index;
+        const to = if (index) G.word else if (case == .byte_square or case == .byte_square_doubled) int.of(true, 16) else i64_;
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ source, source }, .result = to });
+        const x: G.Value = @fromBackingInt(0);
+        const y: G.Value = @fromBackingInt(1);
+        // The loop's head and its carried value, when there is one.
+        const loop: ?struct { head: G.Block, value: G.Value } = switch (case) {
+            .carried_total, .carried_narrow => loop: {
+                const ty = if (case == .carried_total) i64_ else source;
+                const first = if (case == .carried_total) try g.emit(ty, .{ .iconst = 1 }) else x;
+                const head = try g.blockWith(&.{ty});
+                g.end(.{ .jump = .{ .to = head, .args = try arena.allocator().dupe(G.Value, &.{first}) } });
+                g.begin(head);
+                break :loop .{ .head = head, .value = g.param(head, 0) };
+            },
+            else => null,
+        };
+        const carried = if (loop) |l| l.value else null;
+        const widen = struct {
+            fn checked(h: *G.Graph, v: G.Value, ty: G.Ty) !G.Value {
+                const at = try h.guard(.{ .conversion = .{ .value = v, .to = ty } }, proof_site);
+                return h.emit(ty, .{ .numeric_convert = .{ .value = v, .checked_at = at } });
+            }
+            fn product(h: *G.Graph, ty: G.Ty, pair: G.Pair) !G.Value {
+                const at = try h.guard(.{ .fits = .{ .op = .mul, .operands = pair } }, proof_site);
+                return h.emit(ty, .{ .arithmetic = .{ .op = .mul, .operands = pair, .checked_at = at } });
+            }
+        };
+        const pred: G.Check = switch (case) {
+            .checked_signed_index, .checked_signed_short => .{ .index = .{
+                try widen.checked(&g, x, to),
+                try g.emit(G.word, .{ .iconst = if (case == .checked_signed_index) 128 else 127 }),
+            } },
+            .wrapped_signed_index => .{ .index = .{ try g.emit(to, .{ .convert = x }), try g.emit(G.word, .{ .iconst = 256 }) } },
+            .byte_square, .unsigned_square => square: {
+                const w = try g.emit(to, .{ .convert = x });
+                break :square .{ .fits = .{ .op = .mul, .operands = .{ w, w } } };
+            },
+            .byte_square_doubled => doubled: {
+                const w = try g.emit(to, .{ .convert = x });
+                break :doubled .{ .fits = .{ .op = .mul, .operands = .{ try widen.product(&g, to, .{ w, w }), try g.emit(to, .{ .iconst = 2 }) } } };
+            },
+            .products_sum => sum: {
+                const wx = try g.emit(to, .{ .convert = x });
+                const wy = try g.emit(to, .{ .convert = y });
+                break :sum .{ .fits = .{ .op = .add, .operands = .{ try widen.product(&g, to, .{ wx, wx }), try widen.product(&g, to, .{ wy, wy }) } } };
+            },
+            .checked_difference, .checked_sum => .{ .fits = .{
+                .op = if (case == .checked_sum) .add else .sub,
+                .operands = .{ try widen.checked(&g, x, to), try widen.checked(&g, y, to) },
+            } },
+            .carried_total => .{ .fits = .{ .op = .mul, .operands = .{ carried.?, try g.emit(to, .{ .convert = x }) } } },
+            .carried_narrow => narrow: {
+                const w = try g.emit(to, .{ .convert = carried.? });
+                break :narrow .{ .fits = .{ .op = .mul, .operands = .{ w, w } } };
+            },
+        };
+        const at = try g.guard(pred, proof_site);
+        if (loop) |l| {
+            // Around again with a wrapped value the check never saw.
+            const again = try g.block();
+            const out = try g.block();
+            g.end(.{ .branch = .{ .cond = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ x, y } } }), .yes = again, .no = out } });
+            g.begin(again);
+            const next = try g.emit(g.ty(l.value), .{ .arithmetic = .{ .op = .mul, .operands = .{ l.value, l.value } } });
+            g.end(.{ .jump = .{ .to = l.head, .args = try arena.allocator().dupe(G.Value, &.{next}) } });
+            g.begin(out);
+        }
+        g.end(.{ .ret = switch (pred) {
+            .index => |pair| pair[0],
+            else => try g.emit(to, .{ .iconst = 0 }),
+        } });
+        const ix = try indexed(.init("test", "widened"), &g, &.{}, &.{}, 0, 0, 0, 0);
+        const proposed: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const witness: CheckWitness = if (index) .{ .taken_bounds = null } else .{ .interval = .{} };
+        const result = validateCheckEdit(&ix, at, proposed, witness, null);
+        switch (case) {
+            .checked_signed_index, .byte_square, .checked_difference, .carried_narrow => try result,
+            else => try std.testing.expectError(error.InvalidCheckWitness, result),
+        }
     }
 }

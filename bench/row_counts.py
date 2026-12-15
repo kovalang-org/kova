@@ -259,7 +259,9 @@ def chunk(out, row, round_):
             elif action['kind'] == 'scale':
                 score = paired_runs.check_output(item, lane, exe, raw, ran.stdout, score)
             else:
-                work = paired_runs.check_output(item, lane, exe, raw, ran.stdout, score)
+                # Both lanes are today's mains built by a native compiler: json's and set's check their checksum
+                # inside and print nothing, which the oracle takes from a native lane alone.
+                work = paired_runs.check_output(item, 'native', exe, raw, ran.stdout, score)
                 if action.get('benchmark') == 'zoo_batch':
                     sample.update(work=work, variable_work=True)
             samples.append(sample)
@@ -318,7 +320,7 @@ def mac_measure(remote_dir):
                         if r['status'] or r['stderr']:
                             raise ValueError(f'{lane} layout {layout}: exit {r["status"]}, '
                                              f'stderr {r["stderr"][:200]!r}')
-                        work_done = inputs.oracle(action, 'release', r['stdout'])
+                        work_done = inputs.oracle(action, 'native', r['stdout'])
                         samples.append(dict(lane=lane, layout=layout, round=round_, instructions=r['instructions'],
                                             cycles=r['cycles'], work=work_done,
                                             variable_work=action.get('benchmark') == 'zoo_batch'))

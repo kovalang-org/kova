@@ -75,8 +75,11 @@ pub const Plan = struct {
 /// for: a literal into a count held in a frame slot (a spliced callee's or
 /// a sub-slice's home, whose stored count may be a literal), or an index a
 /// near test of a sum of its base bounds (`i + 7` under `i + 6 < n`), or
-/// a count less a constant (a list's last index, `n - 1`).
+/// a count less a constant (a list's last index, `n - 1`), or an index
+/// whose definitions keep it below the count's (`usize(byte)` into 256
+/// items).
 fn offsetCandidate(ix: *const Ix.Index, pair: G.Pair, facts: *const Bounds.Facts) bool {
+    if (facts.range(pair[0])) |index| if (facts.range(pair[1])) |count| if (index.hi < count.lo) return true;
     if (ix.op(pair[0])) |index| if (index.* == .arithmetic and index.arithmetic.op == .sub) {
         const from = index.arithmetic.operands[0];
         if ((ix.constant(index.arithmetic.operands[1]) orelse 0) != 0 and (from == pair[1] or isLoad(ix, from) and isLoad(ix, pair[1]))) return true;

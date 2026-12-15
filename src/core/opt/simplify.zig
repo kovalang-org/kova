@@ -806,8 +806,7 @@ const Simplify = struct {
         const known = &s.safe_fits[n(at)];
         if (known.*) |holds| return holds;
         const pred = s.g.basic(at).term.?.check.pred.fits;
-        const ty = s.g.ty(pred.operands[0]);
-        if (ty.int.signed or pred.op == .div) {
+        if (pred.op == .div) {
             known.* = false;
             return false;
         }
@@ -819,7 +818,7 @@ const Simplify = struct {
     /// A loop's `i + 32 <= n` far above bounds `i += 32` below a long body:
     /// a sum of a constant, tested as a sum of a larger one.
     noinline fn farFits(s: *Simplify, at: G.Block, op: G.Arithmetic, operands: G.Pair) bool {
-        if (op != .add or s.ix.constant(operands[1]) == null or s.ix.constant(operands[0]) != null) return false;
+        if (op != .add or s.g.ty(operands[0]).int.signed or s.ix.constant(operands[1]) == null or s.ix.constant(operands[0]) != null) return false;
         const claim: FitsClaim = .{ .ix = s.ix, .op = op, .operands = operands };
         const found = Bounds.search(s.ix, at, claim) orelse return false;
         s.far_fits[n(at)] = found.side orelse return false; // the near walk saw every proof with no premise
@@ -1218,13 +1217,13 @@ const Simplify = struct {
         const proof: Verify.CheckWitness = if (taken) |edge|
             .{ .taken_bounds = edge.side }
         else if (s.far_fits.len != 0 and n(s.far_fits[n(b)]) != Ix.unset)
-            .{ .unsigned_interval = one: {
+            .{ .interval = one: {
                 var edges: Bounds.Edges = .{ .len = 1 };
                 edges.blocks[0] = s.far_fits[n(b)];
                 break :one edges;
             } }
         else
-            .{ .unsigned_interval = Bounds.Facts.at(s.ix, b).edges() };
+            .{ .interval = Bounds.Facts.at(s.ix, b).edges() };
         const next: G.Term = .{ .jump = .{ .to = old.check.success } };
         Verify.checkEdit(s.name, s.ix, b, next, proof, s.places.memory);
         s.counts.resolved += 1;
@@ -2608,8 +2607,9 @@ test "a missed place proof leaves the fatal check and item receipt together" {
         var g = try f.graph(&.{.ptr}, G.word);
         const base: G.Value = @fromBackingInt(0);
         const count = try word(&g, 3);
-        // Both alternatives imply index < count, but not by word identity
-        // on the frozen graph: one needs a bound relation, the other folding.
+        // Each implies index < count, but not by word identity on the
+        // frozen graph: the tighter literal by intervals, the sum only once
+        // folded.
         const bound = switch (scenario) {
             .same_count => count,
             .tighter_count => try word(&g, 2),
@@ -2636,7 +2636,7 @@ test "a missed place proof leaves the fatal check and item receipt together" {
         g.end(.{ .ret = g.param(head, 1) });
 
         const out = (try f.simplified(&g)) orelse g;
-        const kept: usize = @intFromBool(scenario != .same_count);
+        const kept: usize = @intFromBool(scenario == .folded_count);
         var checks: usize = 0;
         for (out.blocks.items) |b| checks += @intFromBool(b.term.? == .check);
         try testing.expectEqual(kept, checks);

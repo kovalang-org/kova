@@ -184,7 +184,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`assign.zig`](core/assign.zig) — Full allocation's global registers: a value that crosses blocks keeps one register for its whole life, or none and its slot.
 - [`bindings.zig`](core/bindings.zig) — Image-wide names and prototypes shared by the core code consumers.
 - [`block_order.zig`](core/block_order.zig) — The order release selection lays a body's blocks out in, which is the emission order, for every target.
-- [`bounds.zig`](core/bounds.zig) — Small, use-site bounds for unsigned counters.
+- [`bounds.zig`](core/bounds.zig) — Small, use-site bounds for integers.
 - [`build.zig`](core/build.zig) — Compile exactly the admitted image, using scratch that is reset per body.
 - [`c_entry.zig`](core/c_entry.zig) — Inbound C entries of Kova functions: an `export fn`, a header callback or a function given an `export fn` type.
 - [`callable.zig`](core/callable.zig) — Private prototypes for code addresses and scoped code/context pairs.
