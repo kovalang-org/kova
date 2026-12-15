@@ -31,6 +31,7 @@ const LeadingGuard = @import("opt/leading_guard.zig");
 const CallAccess = @import("opt/access.zig");
 const Specialise = @import("opt/specialise.zig");
 const Variant = @import("opt/variant.zig");
+const Unroll = @import("opt/unroll.zig");
 const Ix = @import("index.zig");
 const Inbound = @import("c_entry.zig");
 const body_scratch_limit = 1024 * 1024;
@@ -1176,7 +1177,8 @@ const Native = struct {
         }
     }
 
-    fn fragment(n: *Native, g: *const G.Graph, name: image.Name, visibility: Bindings.Visibility, bindings: Bindings.Set, p: *const plan.Plan) !image.Fragment {
+    fn fragment(n: *Native, built: *const G.Graph, name: image.Name, visibility: Bindings.Visibility, bindings: Bindings.Set, p: *const plan.Plan) !image.Fragment {
+        const g = if (p.optimise.unroll) try unrolled(built, name, bindings, p.optimise.report) else built;
         const selected = try Mir.selectWithRows(g, .{
             .rules = switch (n.target.arch) {
                 .x86_64 => &@import("../native/x86_64/env.zig").rules,
@@ -1213,6 +1215,36 @@ const Native = struct {
         return f;
     }
 };
+
+/// `g` with its small counted loops that check unrolled (`opt/unroll.zig`),
+/// verified as a pass's output is, or `g` itself. In the body's arena.
+fn unrolled(g: *const G.Graph, name: image.Name, bindings: Bindings.Set, report: bool) !*const G.Graph {
+    if (!Unroll.hasCandidate(g)) return g;
+    var fault: Ix.Fault = .{};
+    var ix = Ix.build(g.a, g, &fault) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Every graph is verified before it is emitted.
+        error.InvalidGraph, error.InvalidEdge => unreachable,
+    };
+    const out = try g.a.create(G.Graph);
+    var loops: u32 = 0;
+    out.* = (try Unroll.run(g.a, &ix, &loops)) orelse return g;
+    if (report) {
+        var buf: [256]u8 = undefined;
+        const stderr = std.debug.lockStderr(&buf);
+        defer std.debug.unlockStderr();
+        stderr.file_writer.interface.print("opt unroll {s}:{s}: {d} loops\n", .{ name.scope, name.spelling, loops }) catch {};
+    }
+    const v = @import("verify.zig");
+    v.after_pass = "unroll";
+    defer v.after_pass = null;
+    _ = v.indexed(name, out, bindings.shapes, bindings.import_shapes, bindings.callbacks.len, bindings.outlines.len, bindings.closures.len, bindings.witnesses.len) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidBounds => v.fail("item access outside its bounds witness"),
+        error.InvalidEdge => v.fail("jump arguments do not match the target's parameters"),
+    };
+    return out;
+}
 
 /// Imported names the plan admitted for one image. Fragments import the same
 /// names many times over, and the plan's answer for a name is fixed while the

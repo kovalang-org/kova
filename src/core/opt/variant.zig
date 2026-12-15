@@ -462,6 +462,9 @@ const Freeze = struct {
             G.Inst => 128,
             G.Basic => 96,
             G.Block, G.Value, G.Ty => 4,
+            // A few words a body, kept so an emitted held body verifies
+            // as it did; weighed as nothing, so admission is unchanged.
+            G.InputHome => 0,
             u8 => 1,
             else => 32, // slot rows, bounds receipts, and other metadata
         };
@@ -474,7 +477,7 @@ const Freeze = struct {
         f.pos = start +| (count *| @sizeOf(T));
         const data = f.data orelse {
             const unit_weight = comptime weight(T);
-            if (count > (f.limit - f.units) / unit_weight) return error.Full;
+            if (unit_weight != 0 and count > (f.limit - f.units) / unit_weight) return error.Full;
             f.units += @as(u64, count) * unit_weight;
             return null;
         };
@@ -493,6 +496,7 @@ const Freeze = struct {
             .blocks = .fromOwnedSlice(try f.slice(in.g.blocks.items)),
             .slots = .fromOwnedSlice(try f.slice(in.g.slots.items)),
             .item_bounds = .fromOwnedSlice(try f.slice(in.g.item_bounds.items)),
+            .input_homes = .fromOwnedSlice(try f.slice(in.g.input_homes.items)),
             .trace = in.g.trace, // the declaration name is image-owned
             .checks = in.g.checks,
             // Slots keep their stored layouts; a late splice checks an array

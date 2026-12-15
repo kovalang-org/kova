@@ -58,6 +58,9 @@ pub const Config = struct {
     /// Small homes of private entries travel as lanes (`transport.zig`); the
     /// image's convention, so unsanitized release images only.
     transport: bool = false,
+    /// A small counted loop that checks runs four iterations a test of its
+    /// trip count, as its body is emitted (`unroll.zig`).
+    unroll: bool = false,
     /// `KOVA_INTERNAL_OPT_REPORT`: each pass's time and counts on stderr.
     report: bool = false,
     /// `KOVA_INTERNAL_OUT_OF_LINE`: link names, separated by commas, of
@@ -100,8 +103,12 @@ pub const Config = struct {
             c.passes.remove(.@"forward-snapshots");
             c.passes.remove(.@"path-leaves");
             c.passes.remove(.@"hoist-invariants");
+            c.unroll = false;
         }
-        if (sanitized) c.passes = .empty;
+        if (sanitized) {
+            c.passes = .empty;
+            c.unroll = false;
+        }
         if (!in_release or sanitized) {
             c.owner_result_home = false;
             c.optional_result_home = false;
@@ -113,7 +120,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true, .unroll = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -135,6 +142,7 @@ pub const Config = struct {
         c.drop_spliced = false;
         c.memory_all = false;
         c.transport = false;
+        c.unroll = false;
         c.simplify = .{};
         if (std.mem.eql(u8, text, "off")) return;
         var parts: ?Simplify.Parts = null;
@@ -176,6 +184,8 @@ pub const Config = struct {
                 c.memory_all = true;
             } else if (std.mem.eql(u8, word, "transport")) {
                 c.transport = true;
+            } else if (std.mem.eql(u8, word, "unroll")) {
+                c.unroll = true;
             } else if (std.mem.eql(u8, word, "literal-switches")) {
                 c.literal_switches = true;
             } else if (std.meta.stringToEnum(Pass, word)) |pass| {
@@ -367,6 +377,7 @@ test {
     _ = MoveHomes;
     _ = Memory;
     _ = @import("specialise_test.zig");
+    _ = @import("unroll.zig");
     _ = @import("inline_test.zig");
     _ = @import("memory_test.zig");
 }
@@ -404,6 +415,8 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try std.testing.expect(c.optional_result_home and !c.owner_result_home);
     try c.parse("record-result-home");
     try std.testing.expect(c.record_result_home and !c.optional_result_home);
+    try c.parse("unroll");
+    try std.testing.expect(c.unroll and !c.on());
 }
 
 test "KOVA_INTERNAL_OUT_OF_LINE names functions as their symbols spell them" {

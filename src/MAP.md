@@ -263,6 +263,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`specialise.zig`](core/opt/specialise.zig) — Release copies for known callback or continuation code, never for context.
 - [`specialise_test.zig`](core/opt/specialise_test.zig) — Structural checks for copy admission, recursive routing and late splices.
 - [`switches.zig`](core/opt/switches.zig) — Tests of one key: a chain of equality tests of one integer against literals, however the source wrote it (an or-chain of `==`, an and-chain of `!=`, `if`/`else if`, a small `match`), becomes a `switch` where `G.Switch.plan` dispatches its keys better than the chain does (src/design/optimiser.md, "Tests of one key").
+- [`unroll.zig`](core/opt/unroll.zig) — Unroll a small counted loop that checks (src/design/optimiser.md, "Unrolled checked loops"): `factor` iterations a pass behind one test of the trip count, then the loop as written for the rest.
 - [`variant.zig`](core/opt/variant.zig) — Compact image-owned copies of final graphs, never their build arenas or indexes.
 
 ## driver

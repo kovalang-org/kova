@@ -252,6 +252,9 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         try stderr.print("error: KOVA_INTERNAL_OPT: `{s}` is not `off` or a comma-separated list of passes, rules and switches\n", .{opt_text.?});
         return 1;
     };
+    // On arm64, reducing the trip tests doesn't pay: the wider loops can
+    // take almost twice the cycles even where they retire fewer instructions.
+    if (opt_text == null and r.target.arch != .x86_64) optimise.unroll = false;
     optimise.report = env.get("KOVA_INTERNAL_OPT_REPORT") != null;
     optimise.out_of_line = env.get("KOVA_INTERNAL_OUT_OF_LINE");
     // `image` builds for a target `kova` makes code for, each with a convention.
