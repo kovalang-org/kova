@@ -161,7 +161,7 @@ KOVA_RT double kova_native_rem_f64(double a, double b) { return __builtin_fmod(a
 
 // Bind the runtime reductions: the exact total/order and the original panic site.
 #define KOVA_NATIVE_SUM(T, N) \
-    KOVA_RT T kova_core_slice_sum_##N(const T *items, size_t count, const char *at) { \
+    KOVA_RT T kova_core_slice_sum_##N(const void *items, size_t count, const char *at) { \
         return kova_sum_##N(items, count, at); \
     }
 KOVA_NATIVE_SUM(float, f32)

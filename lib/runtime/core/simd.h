@@ -95,30 +95,66 @@ KOVA_RT_COLD kova_slice_sum_fail(const char *type, const char *at) {
         if (__builtin_add_overflow(total, (TOTAL)0, &r)) kova_slice_sum_fail(#N, at);            \
         return r;                                                                                \
     }
-// 64-bit items are added as a checked sum does, which notes an overflow and goes on: as
-// fast as one, and where no running total overflowed, it is the total. Where one did, the
-// total is added again in `TOTAL`, 128 bits, and decides.
-#define KOVA_SLICE_SUM_WIDE(T, N, TOTAL)                                                         \
-    KOVA_FN T kova_sum_##N(const T *items, size_t count, const char *at) {                       \
-        T t = 0;                                                                                 \
-        bool over = false;                                                                       \
-        for (size_t i = 0; i < count; i++) over |= __builtin_add_overflow(t, items[i], &t);      \
-        if (!over) return t;                                                                     \
-        TOTAL total = 0;                                                                         \
-        for (size_t i = 0; i < count; i++) total += items[i];                                    \
-        if (__builtin_add_overflow(total, (TOTAL)0, &t)) kova_slice_sum_fail(#N, at);            \
-        return t;                                                                                \
+// Sum in wrapping lanes and OR the same values to bound the items. For signed items,
+// choose the largest power of two with count * bias < 2^63 (or zero if none fits).
+// With a nonzero bias, an OR below 2 * bias means every biased item is in [0, 2 * bias),
+// so every original item is in [-bias, bias) and the total fits. Subtract count * bias
+// modulo 2^64 to recover the total's bits, even if the biased total crossed 2^63.
+// For unsigned items the OR bounds each item directly; multiply in 128 bits so the
+// bound itself can't wrap. If the bound proves nothing, sum again in 128 bits:
+// even 2^64 - 1 items can't overflow the wider type.
+// A packed C array may be read as a slice, with only byte alignment.
+typedef uint64_t kova_sum2_u64 __attribute__((vector_size(16), aligned(8)));
+#define KOVA_SLICE_SUM_WIDE(T, N, TOTAL, SIGNED)                                              \
+    KOVA_FN T kova_sum_load_##N(const unsigned char *items, size_t i) {                        \
+        T item;                                                                               \
+        memcpy(&item, items + i * sizeof item, sizeof item);                                  \
+        return item;                                                                          \
+    }                                                                                         \
+    KOVA_FN T kova_sum_##N(const void *data, size_t count, const char *at) {                    \
+        const unsigned char *items = data;                                                    \
+        if (count <= 1) return count ? kova_sum_load_##N(items, 0) : 0;                        \
+        uint64_t bias = SIGNED ? (UINT64_C(1) << __builtin_clzll(count)) >> 1 : 0;            \
+        kova_sum2_u64 sums[4] = {0}, bounds[4] = {0};                                         \
+        size_t i = 0;                                                                         \
+        for (; count - i >= 8; i += 8) {                                                      \
+            _Pragma("GCC unroll 4") for (size_t j = 0; j < 4; j++) {                          \
+                kova_sum2_u64 x;                                                              \
+                memcpy(&x, items + i * sizeof(T) + j * sizeof x, sizeof x);                  \
+                x += bias;                                                                    \
+                sums[j] += x;                                                                 \
+                bounds[j] |= x;                                                               \
+            }                                                                                 \
+        }                                                                                     \
+        kova_sum2_u64 s = (sums[0] + sums[1]) + (sums[2] + sums[3]);                          \
+        kova_sum2_u64 b = bounds[0] | bounds[1] | bounds[2] | bounds[3];                      \
+        uint64_t sum = s[0] + s[1], bound = b[0] | b[1];                                      \
+        for (; i < count; i++) {                                                              \
+            uint64_t x = (uint64_t)kova_sum_load_##N(items, i) + bias;                          \
+            sum += x;                                                                         \
+            bound |= x;                                                                       \
+        }                                                                                     \
+        T t;                                                                                  \
+        if (SIGNED ? bound < 2 * bias : (unsigned __int128)count * bound <= UINT64_MAX) {     \
+            sum -= count * bias;                                                              \
+            memcpy(&t, &sum, sizeof t);                                                        \
+            return t;                                                                         \
+        }                                                                                     \
+        TOTAL total = 0;                                                                      \
+        for (size_t j = 0; j < count; j++) total += kova_sum_load_##N(items, j);               \
+        if (__builtin_add_overflow(total, (TOTAL)0, &t)) kova_slice_sum_fail(#N, at);         \
+        return t;                                                                             \
     }
 KOVA_SLICE_SUM_INT(uint8_t, u8, uint64_t, unsigned __int128)
 KOVA_SLICE_SUM_INT(uint16_t, u16, uint64_t, unsigned __int128)
 KOVA_SLICE_SUM_INT(uint32_t, u32, uint64_t, unsigned __int128)
-KOVA_SLICE_SUM_WIDE(uint64_t, u64, unsigned __int128)
-KOVA_SLICE_SUM_WIDE(size_t, usize, unsigned __int128)
+KOVA_SLICE_SUM_WIDE(uint64_t, u64, unsigned __int128, 0)
+KOVA_SLICE_SUM_WIDE(size_t, usize, unsigned __int128, 0)
 KOVA_SLICE_SUM_INT(int8_t, i8, int64_t, __int128)
 KOVA_SLICE_SUM_INT(int16_t, i16, int64_t, __int128)
 KOVA_SLICE_SUM_INT(int32_t, i32, int64_t, __int128)
-KOVA_SLICE_SUM_WIDE(int64_t, i64, __int128)
-KOVA_SLICE_SUM_WIDE(ptrdiff_t, isize, __int128)
+KOVA_SLICE_SUM_WIDE(int64_t, i64, __int128, 1)
+KOVA_SLICE_SUM_WIDE(ptrdiff_t, isize, __int128, 1)
 
 // Given fewer items than a vector's, the fix is the padded load or the partial store; given
 // more, a slice of a vector's items.
