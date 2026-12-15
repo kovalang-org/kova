@@ -91,7 +91,22 @@ Three more numeric rows check whether improvements to the ray tracer carry over 
 
 In compiler comparisons (`bench.py --pair` and `baseline_pair.py`), **Release runtime CPU** gives each scoreboard program one vote. Take the median paired new/base CPU ratio for each input (CPU per addition for Lox's `zoo_batch`), then the geometric mean within each program and finally the geometric mean across programs. This uses the selected, paired scoreboard inputs, not the generated `build_scale` mains. It is separate from the [headline run](#headline-run) and from the baseline pair's per-row verdicts.
 
-To add a workload, put its package and any measured ports in one directory. For runtime, register the package, inputs and oracle in `scoreboard_inputs.py`. Add input preparation there for inputs not in the frozen C reference, and select only lanes with an equivalent program. Keep the input deterministic and compare equivalent work across lanes; a new workload cannot acquire a Kova via C lane by rebuilding unrelated C. For build-only, register the package and a one-line edit in `build_cost.py`. Check the new row with `--smoke --only ROW` before timing it.
+To add a workload, put its package and any measured ports in one directory. For runtime, register the package, inputs and oracle in `scoreboard_inputs.py`. Add input preparation there for inputs not in the frozen C reference, and select only lanes with an equivalent program. Keep the input deterministic, write its ports by [How ports are written](#how-ports-are-written) and compare equivalent work across lanes; a new workload cannot acquire a Kova via C lane by rebuilding unrelated C. For build-only, register the package and a one-line edit in `build_cost.py`. Check the new row with `--smoke --only ROW` before timing it.
+
+## How ports are written
+
+A port answers one question: how fast is this program when a competent programmer writes it the ordinary way in that language? Every lane, Kova's included, follows these rules:
+
+1. The workload fixes the task, not the implementation: the input, what is computed and the output, which every lane must print exactly. Where a workload names an algorithm (the Benchmarks Game rows, the ray tracer's book), that algorithm is part of the task.
+2. Standard library only, built by the toolchain's ordinary release build: no third-party packages, no tuning flags, no garbage-collector or allocator settings. The only settings every lane shares are the ones the task needs: baseline x86-64, and no fused multiply-add where the output must match bit for bit.
+3. The standard library's obvious tool for the job: its sort, its hash map, its growable array. Where it has none (C), the textbook version: `qsort`, a plain open-addressing table.
+4. A line is written as a fluent reviewer would ask for it in an ordinary code review. Speed alone is no reason: no `unsafe`, intrinsics, SIMD, manual unrolling, custom allocators or branch hints, unless they are the language's ordinary way to do the job.
+5. Where two forms are equally ordinary (Rust's `sort_by_key` and `sort_unstable_by_key` on a total order), the port takes the one that is faster in its own language, never the one that flatters Kova.
+6. Kova's programs follow its own guides ([docs/overview.md](../docs/overview.md)) the same way: the types and recipes they name, nothing tuned.
+
+Someone fluent in the language reviews a port once against these rules; then it is frozen. It changes when a line breaks a rule, not when a faster version exists: the fastest possible program is a different benchmark (the Benchmarks Game's), and the headline measures ordinary code. The headline is a median over nine rows, so one debatable port barely moves it.
+
+The C ports of `sort`, `map` and `lru` don't meet rule 3 yet: they are Kova's own `std` algorithms written in C without its checks, as each file's header says, so on those rows C measures what Kova's checks and code generation cost rather than ordinary C.
 
 ## Frozen C reference
 
