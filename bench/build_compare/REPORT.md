@@ -85,19 +85,19 @@ The lifecycle also runs on ape, a real program (`--sizes ape`), in a section of 
 
 From the [headline run](README.md#headline-run): its stored receipt, [`swarm-headline.json.gz`](../results/swarm-headline.json.gz), rendered by `swarm_report.py ../results/swarm-headline.json.gz`. Its page for readers, [SWARM-HEADLINE.md](../results/SWARM-HEADLINE.md), gives the same numbers to three significant figures, with each step of a task at K=16. The cells, three rounds of each: the test loop (each lane's test command alone after each edit) with 10 tests per unit, on the 50k program with Kova, Go and Rust at K=1 and 16, and with Kova alone at K=1 on `hello`, 1k and 10k, which gives the Kova floor per task at the end. K=4, the tuned lanes and ape are the full run's; an earlier headline run measured them, [below](#worktree-swarm-lifecycle-an-earlier-headline-run). Ratios are lane / Kova at the same width.
 
-Run started 2026-12-10, 38 minutes; a headline run (`--headline`). Test run after each edit; 3 rounds per cell. Kova compiler `e9a8ee780` (ReleaseFast), built with Zig 0.17.1, at benchmark checkout `a04a9be06bd3`. Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; git version 2.56.0. Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, every one of its 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs (compress=zstd:1). Cells ran one at a time. No cell ran beside other work: no `tools/heavy.sh` ticket holder before, during or after any cell, and the host's other processes used at most 4.0% of its CPU time during any cell's development loop or release builds (a cell is marked above 5%). Group peak process memory is read every 5 ms, so it is a lower bound; what each memory column counts: the fairness notes.
+Run started 2026-12-15, 37 minutes; a headline run (`--headline`). Test run after each edit; 3 rounds per cell. Kova compiler `4a37c1496` (ReleaseFast), built with Zig 0.17.1, at benchmark checkout `4a37c1496865`. Toolchains: go version go1.26.10-X:nodwarf5 linux/amd64; rustc 1.98.0 (88d9e12ae 2026-08-18); cargo 1.98.0 (797e8a9bc 2026-08-05); Zig 0.17.1; git version 2.56.0. Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics, every one of its 12 logical CPUs available to the tasks; 30.4 GiB of memory; Linux 7.2.13-100.fc43.x86_64; worktrees on btrfs (compress=zstd:1). Cells ran one at a time. Ran beside other work: Kova hello at K=1: other processes used 22.3% of the host's CPU time during its development loop. Group peak process memory is read every 5 ms, so it is a lower bound; what each memory column counts: the fairness notes.
 
 ### 1k: development loop
 
 | Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.559 | 0.561 | 0.559 [0.558, 0.561] | 0.735 [0.729, 0.738] | 36.770 [36.648, 36.938] | 31.340 [30.281, 31.844] | 6,445 | 0.025 | 0.026 |
+| Kova | 1 | 0.269 | 0.272 | 0.269 [0.262, 0.272] | 0.574 [0.559, 0.583] | 39.789 [38.570, 41.082] | 29.797 [29.504, 32.879] | 13,400 | 0.007 | 0.012 |
 
 ### 1k: release build at the end
 
 | Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.048 [0.045, 0.048] | 0.042 [0.041, 0.044] | 37.605 [37.547, 37.797] | 35.926 [35.523, 35.930] | 0.047 |
+| Kova | 1 | 0.037 [0.036, 0.038] | 0.031 [0.031, 0.033] | 27.477 [27.402, 27.480] | 25.840 [25.684, 26.188] | 0.037 |
 
 ### 1k: disk at the end of the tasks (allocated MiB, and on disk here)
 
@@ -105,7 +105,7 @@ Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4;
 
 | Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here (btrfs zstd:1) MiB | Main checkout output MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.078 | 0.270 | 0.348 | 0.122 | 0.398 | 0.152 | 0.355 |
+| Kova | 1 | 0.078 | 0.254 | 0.332 | 0.122 | 0.707 | 0.273 | 0.348 |
 
 ### 1k: tests run per test command (median [min, max] of all)
 
@@ -119,13 +119,13 @@ Each tool's default replays passing tests its own way, so the lanes' test comman
 
 | Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 2.170 | 2.173 | 2.170 [2.134, 2.173] | 2.535 [2.493, 2.536] | 75.484 [75.266, 75.969] | 69.145 [68.387, 69.809] | 1,659 | 0.092 | 0.103 |
+| Kova | 1 | 0.649 | 0.655 | 0.649 [0.638, 0.655] | 1.173 [1.169, 1.184] | 58.863 [57.777, 60.164] | 49.059 [44.953, 50.965] | 5,544 | 0.017 | 0.030 |
 
 ### 10k: release build at the end
 
 | Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.196 [0.192, 0.207] | 0.191 [0.187, 0.202] | 72.578 [72.371, 73.004] | 68.930 [68.211, 70.152] | 0.195 |
+| Kova | 1 | 0.200 [0.200, 0.208] | 0.195 [0.193, 0.203] | 61.664 [61.430, 61.836] | 58.348 [57.504, 59.723] | 0.199 |
 
 ### 10k: disk at the end of the tasks (allocated MiB, and on disk here)
 
@@ -133,7 +133,7 @@ Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4;
 
 | Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here (btrfs zstd:1) MiB | Main checkout output MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.441 | 1.113 | 1.555 | 0.201 | 0.406 | 0.157 | 1.207 |
+| Kova | 1 | 0.441 | 0.949 | 1.391 | 0.197 | 1.633 | 0.427 | 1.145 |
 
 ### 10k: tests run per test command (median [min, max] of all)
 
@@ -147,29 +147,25 @@ Each tool's default replays passing tests its own way, so the lanes' test comman
 
 | Lane | K | Task wall s (median) | Task wall s (p95) | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Tasks/hour | First test run s (median) | Edit test run s (median) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 9.291 | 9.315 | 9.291 [9.280, 9.315] | 10.418 [10.400, 10.453] | 243.539 [241.348, 245.766] | 234.707 [232.965, 234.996] | 387 | 0.405 | 0.442 |
-| Go | 1 | 25.504 · 2.745× | 25.823 | 25.504 [25.210, 25.823] | 259.746 [255.813, 264.715] · 24.933× | 781.496 [773.086, 823.195] · 3.209× | 348.289 [341.852, 349.188] · 1.484× | 141 | 2.123 | 0.665 |
-| Rust | 1 | 18.320 · 1.972× | 18.387 | 18.320 [18.301, 18.387] | 34.403 [34.077, 34.428] · 3.302× | 388.473 [387.000, 405.391] · 1.595× | 336.398 [334.797, 337.020] · 1.433× | 197 | 2.999 | 0.754 |
-| Kova | 16 | 22.380 | 22.846 | 22.834 [22.572, 22.932] | 264.922 [260.387, 265.301] | 2,717.605 [2,694.941, 2,753.051] | 2,669.961 [2,641.504, 2,710.617] | 2,523 | 0.850 | 1.056 |
-| Go | 16 | 399.238 · 17.839× | 404.886 | 401.591 [400.981, 405.647] | 4,562.187 [4,560.584, 4,614.729] · 17.221× | 9,706.156 [9,694.238, 9,840.711] · 3.572× | 5,274.875 [4,819.309, 5,286.992] · 1.976× | 143 | 37.357 | 15.139 |
-| Rust | 16 | 66.833 · 2.986× | 67.706 | 67.687 [67.484, 67.734] | 772.948 [772.680, 776.562] · 2.918× | 5,273.801 [4,975.566, 5,440.414] · 1.941× | 4,619.238 [4,205.770, 4,851.324] · 1.730× | 851 | 12.144 | 2.734 |
-
-Kova at K=16: 3 of 48 worktree adds retried (3 retries), on the task's clock.
+| Kova | 1 | 2.267 | 2.292 | 2.267 [2.265, 2.292] | 3.952 [3.921, 3.952] | 122.543 [122.391, 123.555] | 113.547 [111.465, 113.824] | 1,588 | 0.060 | 0.103 |
+| Go | 1 | 25.976 · 11.457× | 26.368 | 25.976 [25.808, 26.368] | 263.969 [261.967, 268.773] · 66.799× | 816.957 [767.324, 819.918] · 6.667× | 358.469 [346.457, 359.605] · 3.157× | 139 | 2.163 | 0.673 |
+| Rust | 1 | 18.649 · 8.225× | 18.750 | 18.649 [18.575, 18.750] | 34.666 [34.597, 34.853] · 8.773× | 390.746 [388.613, 398.594] · 3.189× | 336.477 [333.562, 337.344] · 2.963× | 193 | 3.012 | 0.767 |
+| Kova | 16 | 7.883 | 8.042 | 8.030 [7.977, 8.083] | 90.175 [89.891, 90.720] | 1,186.988 [1,105.039, 1,211.395] | 1,110.527 [1,021.855, 1,117.641] | 7,173 | 0.126 | 0.364 |
+| Go | 16 | 409.042 · 51.890× | 413.507 | 411.042 [410.284, 414.226] | 4,635.052 [4,623.378, 4,678.405] · 51.401× | 9,666.125 [9,554.457, 10,548.199] · 8.143× | 5,103.859 [4,843.430, 5,195.332] · 4.596× | 140 | 38.073 | 15.487 |
+| Rust | 16 | 67.981 · 8.624× | 68.733 | 68.637 [68.630, 68.849] | 778.120 [776.967, 780.190] · 8.629× | 5,457.176 [5,079.715, 5,508.098] · 4.597× | 4,766.695 [4,503.527, 4,772.340] · 4.292× | 839 | 12.280 | 2.783 |
 
 Go at K=16: 2 of 48 worktree adds retried (2 retries), on the task's clock.
-
-Rust at K=16: 1 of 48 worktree adds retried (1 retry), on the task's clock.
 
 ### 50k: release build at the end
 
 | Lane | K | Wall to last s | Total CPU s | Group peak MiB | Group peak process memory MiB | Build wall s (median) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 0.880 [0.872, 0.892] | 0.860 [0.856, 0.865] | 224.113 [224.000, 224.441] | 217.527 [217.520, 217.527] | 0.878 |
-| Go | 1 | 0.131 [0.129, 0.139] | 0.238 [0.233, 0.244] · 0.276× | 63.363 [62.719, 63.559] · 0.283× | 55.871 [54.789, 55.883] · 0.257× | 0.128 |
-| Rust | 1 | 11.610 [11.579, 11.648] | 81.966 [81.908, 82.071] · 95.265× | 980.543 [977.973, 995.820] · 4.375× | 977.660 [971.457, 993.047] · 4.494× | 11.607 |
-| Kova | 16 | 2.189 [2.122, 2.213] | 23.192 [23.185, 23.348] | 2,979.066 [2,977.246, 3,002.277] | 2,969.906 [2,968.719, 2,994.387] | 1.954 |
-| Go | 16 | 0.466 [0.466, 0.471] | 5.001 [4.996, 5.014] · 0.216× | 653.918 [640.098, 668.035] · 0.220× | 626.293 [617.648, 628.289] · 0.211× | 0.431 |
-| Rust | 16 | 138.727 [138.522, 138.750] | 1,626.975 [1,623.208, 1,627.461] · 70.151× | 10,335.469 [9,891.871, 10,840.223] · 3.469× | 10,316.000 [9,872.664, 10,816.277] · 3.474× | 137.938 |
+| Kova | 1 | 0.944 [0.940, 0.953] | 0.933 [0.929, 0.944] | 211.777 [211.316, 212.277] | 206.660 [205.609, 206.660] | 0.941 |
+| Go | 1 | 0.133 [0.133, 0.139] | 0.238 [0.233, 0.248] · 0.255× | 64.059 [63.336, 64.383] · 0.302× | 56.645 [56.488, 57.469] · 0.274× | 0.129 |
+| Rust | 1 | 11.756 [11.678, 11.821] | 82.423 [82.115, 82.547] · 88.329× | 974.969 [974.875, 978.973] · 4.604× | 972.508 [972.496, 974.539] · 4.706× | 11.753 |
+| Kova | 16 | 2.230 [2.218, 2.235] | 24.697 [24.479, 24.710] | 2,967.301 [2,953.887, 2,968.391] | 2,960.762 [2,947.199, 2,960.879] | 2.087 |
+| Go | 16 | 0.481 [0.478, 0.487] | 5.037 [4.975, 5.061] · 0.204× | 666.051 [658.020, 674.738] · 0.224× | 632.305 [622.918, 645.012] · 0.214× | 0.437 |
+| Rust | 16 | 140.236 [140.149, 140.360] | 1,634.478 [1,633.699, 1,634.703] · 66.181× | 10,556.074 [10,491.082, 10,666.613] · 3.557× | 10,537.461 [10,468.652, 10,646.031] · 3.559× | 139.488 |
 
 ### 50k: disk at the end of the tasks (allocated MiB, and on disk here)
 
@@ -177,12 +173,12 @@ Allocated bytes are uncompressed: what a filesystem that doesn't compress (ext4;
 
 | Lane | K | Sources per worktree MiB | Tool output per worktree MiB | Worktree MiB | Worktree on disk here (btrfs zstd:1) MiB | Machine-level growth MiB | Machine-level growth on disk here (btrfs zstd:1) MiB | Main checkout output MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kova | 1 | 2.160 | 4.855 | 7.016 | 0.603 | 0.441 | 0.194 | 4.984 |
-| Go | 1 | 1.969 | 5.008 | 6.977 · 0.994× | 5.222 · 8.663× | 403.625 · 914.407× | 55.452 · 286.342× | 5.008 |
-| Rust | 1 | 1.773 | 136.293 | 138.066 · 19.680× | 62.125 · 103.061× | — | — | 145.797 |
-| Kova | 16 | 2.160 | 4.855 | 7.016 | 0.603 | 1.250 | 1.002 | 4.984 |
-| Go | 16 | 1.969 | 5.008 | 6.977 · 0.994× | 5.222 · 8.663× | 6,459.504 · 5167.603× | 886.405 · 884.415× | 5.008 |
-| Rust | 16 | 1.773 | 136.289 | 138.062 · 19.679× | 62.266 · 103.294× | — | — | 145.797 |
+| Kova | 1 | 2.160 | 4.027 | 6.188 | 0.603 | 2.738 | 0.933 | 4.668 |
+| Go | 1 | 1.969 | 5.008 | 6.977 · 1.128× | 5.222 · 8.665× | 403.652 · 147.411× | 55.388 · 59.397× | 5.008 |
+| Rust | 1 | 1.773 | 136.293 | 138.066 · 22.314× | 62.074 · 102.993× | — | — | 145.797 |
+| Kova | 16 | 2.160 | 4.027 | 6.188 | 0.560 | 37.102 | 7.807 | 4.668 |
+| Go | 16 | 1.969 | 5.008 | 6.977 · 1.128× | 5.222 · 9.330× | 6,459.770 · 174.110× | 887.441 · 113.677× | 5.008 |
+| Rust | 16 | 1.773 | 136.289 | 138.062 · 22.313× | 62.328 · 111.354× | — | — | 145.797 |
 
 ### 50k: tests run per test command (median [min, max] of all)
 
@@ -201,20 +197,20 @@ Each tool's default replays passing tests its own way, so the lanes' test comman
 
 | Lane | Size | First test run | Leaf body edit | Core body edit | Core signature edit |
 | --- | --- | --- | --- | --- | --- |
-| Kova | hello | 0.012 / 0.012 | 0.012 / 0.012 | 0.012 / 0.012 | 0.012 / 0.012 |
-| Kova | 1k | 0.025 / 0.025 | 0.026 / 0.033 | 0.027 / 0.040 | 0.026 / 0.037 |
-| Kova | 10k | 0.092 / 0.091 | 0.102 / 0.113 | 0.103 / 0.139 | 0.103 / 0.126 |
-| Kova | 50k | 0.405 / 0.403 | 0.440 / 0.453 | 0.457 / 0.629 | 0.447 / 0.522 |
-| Go | 50k | 2.123 / 22.506 | 0.583 / 5.368 | 2.044 / 21.819 | 2.118 / 22.442 |
-| Rust | 50k | 2.999 / 5.724 | 0.754 / 1.351 | 0.746 / 1.347 | 0.824 / 1.740 |
+| Kova | hello | 0.004 / 0.004 | 0.004 / 0.004 | 0.004 / 0.004 | 0.004 / 0.004 |
+| Kova | 1k | 0.007 / 0.007 | 0.012 / 0.022 | 0.013 / 0.037 | 0.013 / 0.035 |
+| Kova | 10k | 0.017 / 0.016 | 0.029 / 0.043 | 0.033 / 0.089 | 0.034 / 0.069 |
+| Kova | 50k | 0.060 / 0.060 | 0.101 / 0.117 | 0.125 / 0.374 | 0.119 / 0.231 |
+| Go | 50k | 2.163 / 22.920 | 0.594 / 5.430 | 2.083 / 22.189 | 2.176 / 22.894 |
+| Rust | 50k | 3.012 / 5.718 | 0.764 / 1.372 | 0.766 / 1.368 | 0.839 / 1.758 |
 
 ### Kova floor per task
 
 | Size | K | Hello task CPU s | Task CPU s | Floor share | Grows with the program s |
 | --- | --- | --- | --- | --- | --- |
-| 1k | 1 | 0.258 | 0.735 | 35% | 0.477 |
-| 10k | 1 | 0.258 | 2.535 | 10% | 2.277 |
-| 50k | 1 | 0.258 | 10.418 | 2% | 10.159 |
+| 1k | 1 | 0.085 | 0.574 | 15% | 0.489 |
+| 10k | 1 | 0.085 | 1.173 | 7% | 1.088 |
+| 50k | 1 | 0.085 | 3.952 | 2% | 3.867 |
 
 
 ## Worktree-swarm lifecycle: an earlier headline run

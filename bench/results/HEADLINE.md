@@ -1,6 +1,6 @@
 # Kova runtime headline
 
-**Date:** 2026-12-10 · **Benchmark checkout:** `96a8da7d9cbd0b6410e645180f19b3b1d40884be` · **Compiler:** `e9a8ee780` (ReleaseFast) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics (Linux 7.2.13-100.fc43.x86_64), shared host.
+**Date:** 2026-12-15 · **Benchmark checkout:** `4a37c149686522e5671fa9883149cfcd32652129` · **Compiler:** `4a37c1496` (ReleaseFast) · **Host:** AMD Ryzen 5 8600G w/ Radeon 760M Graphics (Linux 7.2.13-100.fc43.x86_64), shared host.
 
 CPU time (user plus system, not wall time) and peak memory of the same programs in Kova and in hand-written C, Rust and Go, on all 9 single-input workloads with a hand-written C port: `sort-main`, `map-main`, `lru-main`, `trees-main`, `sieve-main`, `raytrace-main`, `nbody-main`, `spectralnorm-main`, `mandelbrot-main`. Every table uses this set, chosen by which ports exist, not by any result. The full results (`bench/RESULTS.md`) also compare Kova with Rust and Go on workloads that have no C port.
 
@@ -10,9 +10,9 @@ Every program was built and timed in this session, on one CPU. Each workload ran
 
 The figures to compare between machines are these: each language's CPU time relative to Kova's, all four measured on the same CPU in the same session. Absolute times, in the tables below, depend on the CPU. Each figure is the median of the workloads' ratios, the median row of [CPU time](#cpu-time); its range is the same median of their lowest and of their highest round, from [Between rounds](#between-rounds).
 
-- C: the median workload takes 0.96× Kova's CPU time (rounds 0.94–0.99×) across 9 workloads.
-- Rust: the median workload takes 1.03× Kova's CPU time (rounds 1.03–1.06×) across 9 workloads.
-- Go: the median workload takes 1.55× Kova's CPU time (rounds 1.52–1.58×) across 9 workloads; Kova is faster on 8 of 9, slower on 1 and too close to call on 0.
+- C: the median workload takes 1.00× Kova's CPU time (rounds 0.99–1.02×) across 9 workloads, too close to call.
+- Rust: the median workload takes 1.05× Kova's CPU time (rounds 1.04–1.06×) across 9 workloads.
+- Go: the median workload takes 1.80× Kova's CPU time (rounds 1.77–1.85×) across 9 workloads; Kova is faster on 8 of 9, slower on 1 and too close to call on 0.
 
 ## CPU time
 
@@ -20,16 +20,16 @@ Each program's CPU time, the median of the 3 rounds; in brackets, that time rela
 
 | Workload | Kova | C | Rust | Go |
 | --- | --- | --- | --- | --- |
-| `sort` | 625 ms<br>(1×) | 555 ms<br>(0.89×) | **461 ms**<br>(0.74×) | 2,172 ms<br>(3.48×) |
-| `map` | 373 ms<br>(1×) | **326 ms**<br>(0.87×) | 611 ms<br>(1.64×) | 577 ms<br>(1.55×) |
-| `lru` | 582 ms<br>(1×) | **380 ms**<br>(0.65×) | 416 ms<br>(0.72×) | 1,079 ms<br>(1.86×) |
-| `trees` | **752 ms**<br>(1×) | 839 ms<br>(1.12×) | 929 ms<br>(1.24×) | 1,998 ms<br>(2.66×) |
-| `sieve` | **910 ms**<br>(1×) | 990 ms<br>(1.09×) | 1,011 ms<br>(1.11×) | 1,140 ms<br>(1.25×) |
-| `raytrace` | **227 ms**<br>(1×) | 228 ms<br>(1.00×) | 230 ms<br>(1.01×) | 445 ms<br>(1.96×) |
-| `nbody` | 313 ms<br>(1×) | 271 ms<br>(0.86×) | **183 ms**<br>(0.59×) | 291 ms<br>(0.93×) |
-| `spectralnorm` | 488 ms<br>(1×) | **478 ms**<br>(0.98×) | 513 ms<br>(1.05×) | 511 ms<br>(1.05×) |
-| `mandelbrot` | 523 ms<br>(1×) | **502 ms**<br>(0.96×) | 541 ms<br>(1.03×) | 547 ms<br>(1.05×) |
-| Median | 1× | **0.96×** | 1.03× | 1.55× |
+| `sort` | 575 ms<br>(1×) | 554 ms<br>(0.96×) | **460 ms**<br>(0.80×) | 2,191 ms<br>(3.81×) |
+| `map` | **323 ms**<br>(1×) | 331 ms<br>(1.03×) | 613 ms<br>(1.90×) | 582 ms<br>(1.80×) |
+| `lru` | 433 ms<br>(1×) | **373 ms**<br>(0.86×) | 427 ms<br>(0.99×) | 1,107 ms<br>(2.56×) |
+| `trees` | **746 ms**<br>(1×) | 828 ms<br>(1.11×) | 928 ms<br>(1.24×) | 2,005 ms<br>(2.69×) |
+| `sieve` | **909 ms**<br>(1×) | 994 ms<br>(1.09×) | 1,014 ms<br>(1.12×) | 1,135 ms<br>(1.25×) |
+| `raytrace` | **219 ms**<br>(1×) | 232 ms<br>(1.06×) | 232 ms<br>(1.06×) | 436 ms<br>(1.99×) |
+| `nbody` | 303 ms<br>(1×) | 269 ms<br>(0.89×) | **184 ms**<br>(0.61×) | 293 ms<br>(0.97×) |
+| `spectralnorm` | **484 ms**<br>(1×) | 485 ms<br>(1.00×) | 509 ms<br>(1.05×) | 514 ms<br>(1.06×) |
+| `mandelbrot` | 515 ms<br>(1×) | **503 ms**<br>(0.98×) | 543 ms<br>(1.05×) | 547 ms<br>(1.06×) |
+| Median | **1×** | **1.00×** | 1.05× | 1.80× |
 
 Differences under 2% are within the spread between rounds: see [Between rounds](#between-rounds).
 
@@ -39,13 +39,13 @@ Each program's peak resident memory (max RSS), the median of the 3 rounds; in br
 
 | Workload | Kova | C | Rust | Go |
 | --- | --- | --- | --- | --- |
-| `sort` | 126 MiB<br>(1×) | **116 MiB**<br>(0.92×) | 117 MiB<br>(0.92×) | 255 MiB<br>(2.03×) |
-| `map` | 86.0 MiB<br>(1×) | **67.3 MiB**<br>(0.78×) | 118 MiB<br>(1.38×) | 110 MiB<br>(1.28×) |
-| `lru` | 11.5 MiB<br>(1×) | **8.17 MiB**<br>(0.71×) | 12.9 MiB<br>(1.13×) | 26.0 MiB<br>(2.27×) |
-| `trees` | 34.2 MiB<br>(1×) | **33.6 MiB**<br>(0.98×) | 34.1 MiB<br>(1.00×) | 44.7 MiB<br>(1.31×) |
-| `sieve` | **48.2 MiB**<br>(1×) | 49.2 MiB<br>(1.02×) | 49.6 MiB<br>(1.03×) | 98.0 MiB<br>(2.03×) |
-| `raytrace`, `nbody`, `spectralnorm`, `mandelbrot` | 2.18–2.25 MiB<br>(1×) | 2.05–2.16 MiB<br>(0.94–0.99×) | 2.10–2.26 MiB<br>(0.95–1.03×) | 2.02–3.11 MiB<br>(0.89–1.43×) |
-| Median | 1× | **0.96×** | 1.01× | 1.31× |
+| `sort` | 126 MiB<br>(1×) | **116 MiB**<br>(0.92×) | 117 MiB<br>(0.92×) | 289 MiB<br>(2.29×) |
+| `map` | 86.0 MiB<br>(1×) | **67.4 MiB**<br>(0.78×) | 118 MiB<br>(1.37×) | 110 MiB<br>(1.28×) |
+| `lru` | 11.4 MiB<br>(1×) | **8.18 MiB**<br>(0.71×) | 12.9 MiB<br>(1.13×) | 25.6 MiB<br>(2.24×) |
+| `trees` | 34.2 MiB<br>(1×) | **33.6 MiB**<br>(0.98×) | 34.1 MiB<br>(1.00×) | 41.7 MiB<br>(1.22×) |
+| `sieve` | **48.2 MiB**<br>(1×) | 49.1 MiB<br>(1.02×) | 49.7 MiB<br>(1.03×) | 98.0 MiB<br>(2.03×) |
+| `raytrace`, `nbody`, `spectralnorm`, `mandelbrot` | 2.18–2.25 MiB<br>(1×) | 1.92–2.27 MiB<br>(0.87–1.01×) | 2.03–2.21 MiB<br>(0.92–1.02×) | 1.89–3.11 MiB<br>(0.86–1.43×) |
+| Median | 1× | **0.94×** | 1.00× | 1.28× |
 
 ## How it was built and run
 
@@ -63,8 +63,8 @@ Kova programs are optimised release builds with runtime safety checks on: each p
 - Go runs with `GOMAXPROCS=1`, what Go itself picks on the one CPU the programs run on; its garbage collector's work still counts, as CPU time includes every thread.
 - Toolchains: clang version 21.1.8 (Fedora 21.1.8-6.fc43), rustc 1.98.0 (88d9e12ae 2026-08-18), cargo 1.98.0 (797e8a9bc 2026-08-05), go version go1.26.10-X:nodwarf5 linux/amd64, zig 0.17.1, ldd (GNU libc) 2.42.
 - Host: AMD Ryzen 5 8600G w/ Radeon 760M Graphics; Linux 7.2.13-100.fc43.x86_64; timing CPU 5, governor powersave, 2.38–5.08 GHz; shared host, bench mode (isolated CPU, cache and memory bandwidth); test jobs held.
-- Load at the start of timing: load average: 0.37, 1.38, 25.84; at the end: load average: 1.27, 1.38, 23.46; highest 1-minute load during timing 1.27.
-- Free 2 MiB blocks (order 9 and up in `/proc/buddyinfo`) at the start of timing, after bench mode compacted memory: 1,432; at the end: 1,453. Fewer than 512 reads as fragmented.
+- Load at the start of timing: load average: 1.82, 32.00, 45.37; at the end: load average: 1.52, 23.66, 41.09; highest 1-minute load during timing 1.82 on 12 CPUs.
+- Free 2 MiB blocks (order 9 and up in `/proc/buddyinfo`) at the start of timing, after bench mode compacted memory: 2,774; at the end: 2,779. Fewer than 512 reads as fragmented.
 
 ## Between rounds
 
@@ -72,55 +72,55 @@ Each language's time relative to Kova's, computed from each round alone: the low
 
 | Workload | C / Kova | Rust / Kova | Go / Kova |
 | --- | --- | --- | --- |
-| `sort` | 0.88–0.90×<br>Kova slower | 0.72–0.75×<br>Kova slower | 3.44–3.49×<br>Kova faster |
-| `map` | 0.85–0.88×<br>Kova slower | 1.62–1.66×<br>Kova faster | 1.52–1.58×<br>Kova faster |
-| `lru` | 0.65–0.66×<br>Kova slower | 0.70–0.74×<br>Kova slower | 1.85–1.88×<br>Kova faster |
-| `trees` | 1.09–1.12×<br>Kova faster | 1.20–1.25×<br>Kova faster | 2.59–2.68×<br>Kova faster |
-| `sieve` | 1.08–1.11×<br>Kova faster | 1.09–1.12×<br>Kova faster | 1.25–1.26×<br>Kova faster |
-| `raytrace` | 0.99–1.01×<br>too close to call | 1.00–1.02×<br>Kova faster | 1.94–1.97×<br>Kova faster |
-| `nbody` | 0.85–0.90×<br>Kova slower | 0.58–0.61×<br>Kova slower | 0.92–0.97×<br>Kova slower |
-| `spectralnorm` | 0.96–1.01×<br>too close to call | 1.03–1.06×<br>Kova faster | 1.03–1.07×<br>Kova faster |
-| `mandelbrot` | 0.94–0.99×<br>Kova slower | 1.03–1.06×<br>Kova faster | 1.03–1.07×<br>Kova faster |
+| `sort` | 0.96–0.98×<br>Kova slower | 0.79–0.82×<br>Kova slower | 3.79–3.82×<br>Kova faster |
+| `map` | 1.00–1.04×<br>Kova faster | 1.87–1.93×<br>Kova faster | 1.77–1.85×<br>Kova faster |
+| `lru` | 0.84–0.89×<br>Kova slower | 0.98–1.01×<br>too close to call | 2.53–2.59×<br>Kova faster |
+| `trees` | 1.09–1.16×<br>Kova faster | 1.22–1.29×<br>Kova faster | 2.67–2.76×<br>Kova faster |
+| `sieve` | 1.07–1.10×<br>Kova faster | 1.10–1.13×<br>Kova faster | 1.24–1.26×<br>Kova faster |
+| `raytrace` | 1.04–1.07×<br>Kova faster | 1.05–1.08×<br>Kova faster | 1.98–2.04×<br>Kova faster |
+| `nbody` | 0.88–0.93×<br>Kova slower | 0.60–0.63×<br>Kova slower | 0.95–0.98×<br>Kova slower |
+| `spectralnorm` | 0.99–1.02×<br>too close to call | 1.04–1.06×<br>Kova faster | 1.06–1.08×<br>Kova faster |
+| `mandelbrot` | 0.95–0.99×<br>Kova slower | 1.04–1.06×<br>Kova faster | 1.05–1.07×<br>Kova faster |
 
 ## User and system time
 
-Medians of the 3 rounds. Kova's heap asks for transparent huge pages; on a host short of free 2 MiB blocks, Kova rows pay direct compaction as system time. "Full run" is the lowest and highest system share of one round in the project's full benchmark run of 2026-12-10 (commit `876fc5bb8`); a share more than 2 percentage points above its highest is bold: read that row as inflated.
+Medians of the 3 rounds. Kova's heap asks for transparent huge pages; on a host short of free 2 MiB blocks, Kova rows pay direct compaction as system time. "Full run" is the lowest and highest system share of one round in the project's full benchmark run of 2026-12-11 (commit `8ad490cad`); a share more than 2 percentage points above its highest is bold: read that row as inflated.
 
 | Workload | Lane | User (ms) | System (ms) | System share | Full run |
 | --- | --- | --- | --- | --- | --- |
-| `sort-main` | Kova | 604.2 | 23.9 | 3.8% | 3.1%–4.5% |
-| `sort-main` | C | 504.9 | 49.9 | 9.0% | 7.1%–9.2% |
-| `sort-main` | Rust | 414.7 | 45.8 | 9.9% | 8.8%–12.7% |
-| `sort-main` | Go | 2,046.4 | 121.5 | 5.6% | 5.0%–5.9% |
-| `map-main` | Kova | 365.4 | 9.9 | 2.7% | 1.6%–2.7% |
-| `map-main` | C | 289.5 | 36.8 | 11.3% | 8.9%–11.7% |
-| `map-main` | Rust | 543.2 | 67.7 | 11.1% | 9.9%–12.0% |
-| `map-main` | Go | 531.2 | 45.8 | 7.9% | 7.1%–9.2% |
-| `lru-main` | Kova | 580.5 | 1.0 | 0.2% | 0.0%–0.2% |
-| `lru-main` | C | 373.0 | 5.0 | 1.3% | 0.3%–1.6% |
-| `lru-main` | Rust | 411.2 | 5.0 | 1.2% | 0.9%–1.4% |
-| `lru-main` | Go | 1,070.3 | 12.9 | 1.2% | 1.1%–1.7% |
-| `trees-main` | Kova | 748.7 | 3.0 | 0.4% | 0.1%–0.6% |
-| `trees-main` | C | 820.8 | 14.9 | 1.8% | 1.3%–2.1% |
-| `trees-main` | Rust | 914.4 | 13.9 | 1.5% | 1.3%–2.0% |
-| `trees-main` | Go | 1,966.9 | 30.9 | 1.5% | 1.0%–1.9% |
-| `sieve-main` | Kova | 906.5 | 2.0 | 0.2% | 0.3%–0.4% |
-| `sieve-main` | C | 913.5 | 81.6 | 8.2% | 7.5%–8.4% |
-| `sieve-main` | Rust | 931.7 | 77.7 | 7.7% | 7.5%–8.5% |
-| `sieve-main` | Go | 1,095.6 | 45.8 | 4.0% | 3.1%–4.4% |
-| `raytrace-main` | Kova | 227.3 | 0.0 | 0.0% | 0.0%–0.0% |
-| `raytrace-main` | C | 228.0 | 0.0 | 0.0% | 0.0%–0.8% |
-| `raytrace-main` | Rust | 229.1 | 0.0 | 0.0% | 0.0%–0.9% |
-| `raytrace-main` | Go | 445.4 | 0.0 | 0.0% | 0.0%–0.2% |
-| `nbody-main` | Kova | 312.2 | 0.0 | 0.0% | 0.0%–0.3% |
-| `nbody-main` | C | 268.7 | 1.0 | 0.4% | 0.0%–0.4% |
-| `nbody-main` | Rust | 183.3 | 0.0 | 0.0% | 0.0%–0.5% |
-| `nbody-main` | Go | 290.9 | 1.0 | 0.3% | 0.0%–0.3% |
-| `spectralnorm-main` | Kova | 487.0 | 1.0 | 0.2% | 0.0%–0.4% |
-| `spectralnorm-main` | C | 477.4 | 1.0 | 0.2% | 0.0%–0.4% |
-| `spectralnorm-main` | Rust | 511.3 | 0.0 | 0.0% | 0.0%–0.2% |
-| `spectralnorm-main` | Go | 511.3 | 0.0 | 0.0% | 0.0%–0.6% |
-| `mandelbrot-main` | Kova | 519.3 | 3.0 | 0.6% | 0.2%–0.8% |
-| `mandelbrot-main` | C | 499.5 | 1.0 | 0.2% | 0.2%–0.9% |
-| `mandelbrot-main` | Rust | 538.6 | 1.0 | 0.2% | 0.0%–0.5% |
-| `mandelbrot-main` | Go | 544.4 | 3.0 | 0.5% | 0.6%–1.3% |
+| `sort-main` | Kova | 555.7 | 20.9 | 3.6% | 4.4%–5.1% |
+| `sort-main` | C | 509.1 | 50.8 | 9.2% | 8.5%–10.2% |
+| `sort-main` | Rust | 410.9 | 48.7 | 10.6% | 10.0%–11.9% |
+| `sort-main` | Go | 2,044.5 | 147.3 | 6.7% | 5.7%–8.0% |
+| `map-main` | Kova | 317.9 | 7.0 | 2.2% | 2.4%–3.3% |
+| `map-main` | C | 295.4 | 36.9 | 11.1% | 10.3%–13.5% |
+| `map-main` | Rust | 551.3 | 61.7 | 10.1% | 9.4%–11.4% |
+| `map-main` | Go | 535.2 | 51.7 | 8.9% | 6.2%–9.8% |
+| `lru-main` | Kova | 431.8 | 1.0 | 0.2% | 0.0%–0.4% |
+| `lru-main` | C | 370.5 | 3.0 | 0.8% | 0.5%–1.3% |
+| `lru-main` | Rust | 421.4 | 6.0 | 1.4% | 1.3%–1.3% |
+| `lru-main` | Go | 1,095.1 | 11.9 | 1.1% | 1.0%–1.2% |
+| `trees-main` | Kova | 744.1 | 2.0 | 0.3% | 0.2%–0.7% |
+| `trees-main` | C | 815.4 | 15.9 | 1.9% | 1.6%–2.2% |
+| `trees-main` | Rust | 913.9 | 16.9 | 1.8% | 1.3%–2.0% |
+| `trees-main` | Go | 1,970.7 | 35.9 | 1.8% | 1.5%–2.2% |
+| `sieve-main` | Kova | 906.7 | 2.0 | 0.2% | 0.1%–0.3% |
+| `sieve-main` | C | 915.9 | 78.7 | 7.9% | 8.1%–8.9% |
+| `sieve-main` | Rust | 937.8 | 82.6 | 8.2% | 8.3%–9.0% |
+| `sieve-main` | Go | 1,088.4 | 46.8 | 4.1% | 4.1%–4.5% |
+| `raytrace-main` | Kova | 218.2 | 1.0 | 0.5% | 0.0%–0.4% |
+| `raytrace-main` | C | 232.0 | 1.0 | 0.4% | 0.0%–0.4% |
+| `raytrace-main` | Rust | 231.4 | 1.0 | 0.4% | 0.0%–0.4% |
+| `raytrace-main` | Go | 434.8 | 1.0 | 0.2% | 0.2%–0.4% |
+| `nbody-main` | Kova | 301.8 | 1.0 | 0.3% | 0.0%–0.3% |
+| `nbody-main` | C | 269.2 | 0.0 | 0.0% | 0.0%–0.4% |
+| `nbody-main` | Rust | 183.6 | 0.0 | 0.0% | 0.0%–0.5% |
+| `nbody-main` | Go | 292.1 | 1.0 | 0.3% | 0.3%–0.7% |
+| `spectralnorm-main` | Kova | 482.3 | 1.0 | 0.2% | 0.0%–0.2% |
+| `spectralnorm-main` | C | 484.9 | 1.0 | 0.2% | 0.0%–0.2% |
+| `spectralnorm-main` | Rust | 508.5 | 0.0 | 0.0% | 0.0%–0.4% |
+| `spectralnorm-main` | Go | 513.1 | 1.0 | 0.2% | 0.2%–0.4% |
+| `mandelbrot-main` | Kova | 513.2 | 2.0 | 0.4% | 0.4%–0.8% |
+| `mandelbrot-main` | C | 501.4 | 2.0 | 0.4% | 0.0%–0.2% |
+| `mandelbrot-main` | Rust | 539.9 | 3.0 | 0.5% | 0.0%–0.7% |
+| `mandelbrot-main` | Go | 544.8 | 4.0 | 0.7% | 0.4%–0.7% |

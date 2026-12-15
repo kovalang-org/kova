@@ -12,7 +12,7 @@ Kova's goals are, in priority order:
 3. **C-class runtime performance**: runtime speed goals close to C, with safety checks in release builds (integer overflow, bounds etc.).
 4. **Direct C interop with no separate runtime**: import C libraries directly into Kova, or export C ABI compatible libraries.
 
-With 16 tasks running concurrently on one 12-thread machine, Kova finishes ~3x faster than Rust and 18x faster than Go, using at least 20x less disk space. See [Benchmarks](#benchmarks).
+With 16 tasks running concurrently on one 12-thread machine, Kova finishes ~8.5x faster than Rust and 51x faster than Go, using at least 16x less disk space. See [Benchmarks](#benchmarks).
 
 ## Quick Start
 
@@ -132,13 +132,13 @@ Median of 3 rounds, lower is better:
 
 | 16 tasks at once | Kova | Rust | Go |
 | --- | --- | --- | --- |
-| Wall time till last task | **22.8 s**<br>(1×) | 67.7 s<br>(2.96×) | 402 s<br>(18×) |
-| CPU time, all tasks | **265 s**<br>(1×) | 773 s<br>(2.92×) | 4,560 s<br>(17×) |
-| Peak memory, all processes | **2.61 GiB**<br>(1×) | 4.51 GiB<br>(1.73×) | 5.15 GiB<br>(1.98×) |
-| Disk, all tasks (uncompressed) | **114 MiB**<br>(1×) | 2.17 GiB<br>(20×) | 6.42 GiB<br>(58×) |
-| Disk (btrfs, zstd) | **10.6 MiB**<br>(1×) | 999 MiB<br>(94×) | 970 MiB<br>(91×) |
+| Wall time till last task | **8.03 s**<br>(1×) | 68.6 s<br>(8.55×) | 411 s<br>(51×) |
+| CPU time, all tasks | **90.2 s**<br>(1×) | 778 s<br>(8.63×) | 4,640 s<br>(51×) |
+| Peak memory, all processes | **1.08 GiB**<br>(1×) | 4.65 GiB<br>(4.29×) | 4.98 GiB<br>(4.60×) |
+| Disk, all tasks (uncompressed) | **136 MiB**<br>(1×) | 2.17 GiB<br>(16×) | 6.42 GiB<br>(48×) |
+| Disk (btrfs, zstd) | **17.0 MiB**<br>(1×) | 1,000 MiB<br>(59×) | 971 MiB<br>(57×) |
 
-_Note 1_: Go still wins a single-task release build (`0.13 s` vs Kova's `0.88 s` and Rust's `11.6 s`) since `go build` reuses cached dev packages rather than running a separate release optimiser.
+_Note 1_: Go still wins a single-task release build (`0.13 s` vs Kova's `0.94 s` and Rust's `11.8 s`) since `go build` reuses cached dev packages rather than running a separate release optimiser.
 
 _Note 2_: The Rust baseline is a single crate with no dependencies (workspaces rebuild less per edit, while real dependencies add per-worktree compile time and disk). `kova test` also replays pure tests across worktrees when reachable code is unchanged.
 
@@ -148,12 +148,12 @@ Full single-task, release-build, step-by-step numbers, fairness notes, and repro
 
 Kova compiles straight to native code with its own backend and linker.
 
-Across all 9 single-input workloads with a hand-written C port (`sort`, `map`, `lru`, `trees`, `sieve`, `raytrace`, `nbody`, `spectralnorm`, `mandelbrot`), release builds (`kova build --release`) are within ~4% of hand-written C (`clang -O2`) on the median workload:
+Across all 9 single-input workloads with a hand-written C port (`sort`, `map`, `lru`, `trees`, `sieve`, `raytrace`, `nbody`, `spectralnorm`, `mandelbrot`), release builds (`kova build --release`) take the same CPU time as hand-written C (`clang -O2`) on the median workload, within the 2% its rounds vary by:
 
 | Median of 9 workloads | Kova | C | Rust | Go |
 | --- | --- | --- | --- | --- |
-| CPU time | 1× | **0.96×** | 1.03× | 1.55× |
-| Peak memory | 1× | **0.96×** | 1.01× | 1.31× |
+| CPU time | **1×** | **1.00×** | 1.05× | 1.80× |
+| Peak memory | 1× | **0.94×** | 1.00× | 1.28× |
 
 _Note_: Kova keeps its runtime checks on in these builds (integer overflow, bounds, narrowing conversions, shift amounts, division by zero). Rust and Go release builds wrap on integer overflow, and C does not have any checks at all.
 
