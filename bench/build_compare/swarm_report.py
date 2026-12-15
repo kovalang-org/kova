@@ -56,7 +56,9 @@ def stats(rounds):
     dev = [c for c in rounds if 'failed' not in c['dev']]
     done = [c for c in rounds if 'failed' not in c['release']]
     measured = [c for c in done if 'disk' in c]
+    looped = [c for c in dev if 'disk' in c]
     return dict(
+        **disk_at(looped, 'dev', 'dev_'), **disk_at(measured, 'release', ''),
         killed=tuple(sum(lost(c[phase]) == 'killed' for c in rounds) for phase in ('dev', 'release')),
         failed=tuple(sum(lost(c[phase]) == 'failed' for c in rounds) for phase in ('dev', 'release')),
         task=[t['end_ns'] for c in dev for t in c['dev']['tasks']], wall=[c['dev']['wall_ns'] for c in dev],
@@ -72,27 +74,52 @@ def stats(rounds):
         rpeak=[c['release']['peak_bytes'] for c in done],
         rproc=[c['release']['process_peak_bytes'] for c in done if 'process_peak_bytes' in c['release']],
         rbuild=[o['wall_ns'] for c in done for o in ops(c, 'release', 'release')],
-        # Disk, allocated bytes: each worktree at the task's end (after its release build), split into sources and
-        # what the tool wrote; the machine-level state's growth over the K tasks; the built main checkout's output.
-        # Receipts from before disk was measured have none.
+        # At the task's end, each worktree's allocated bytes split into sources and what the tool wrote, and the built
+        # main checkout's output. Receipts from before disk was measured have none.
         sources=[w['release']['sources']['blocks'] for c in measured for w in c['disk']['worktrees']],
         output=[w['release']['tool']['blocks'] for c in measured for w in c['disk']['worktrees']],
-        worktree=[w['release']['sources']['blocks'] + w['release']['tool']['blocks']
-                  for c in measured for w in c['disk']['worktrees']],
-        machine=[c['disk']['machine']['release']['blocks'] - c['disk']['machine']['setup']['blocks']
-                 for c in measured if c['disk']['machine']['setup']],
         repo=[c['disk']['repo']['tool']['blocks'] for c in measured],
-        # What the disk holds for the same files after compression, where the run could read it (`compsize`): each
-        # worktree whole, the machine-level state's growth, and the K worktrees with that growth, read together so an
-        # extent they share counts once. Receipts from before it was read, or from a host that can't, have none.
-        worktree_here=[w['release']['on_disk']['disk'] for c in measured for w in c['disk']['worktrees']
-                       if 'on_disk' in w['release']],
-        machine_here=[c['disk']['machine']['release']['on_disk']['disk'] - c['disk']['machine']['setup']['on_disk']['disk']
-                      for c in measured if 'on_disk' in (c['disk']['machine']['setup'] or {})],
-        total_here=[c['disk']['on_disk']['disk'] - (c['disk']['machine']['setup'] or {}).get('on_disk', {}).get('disk', 0)
-                    for c in measured if 'on_disk' in c['disk']],
         # Retries per worktree add; receipts from before adds were retried have none.
         adds=[o.get('retries', 0) for c in dev for o in ops(c, 'dev', 'worktree')])
+
+
+def disk_at(rounds, phase, prefix):
+    """Disk at the end of a phase ('dev': the development loop, before the release builds; 'release': the task's
+    end), its keys prefixed. Allocated bytes: each worktree (its sources and what the tool wrote), the machine-level
+    state's growth over the K tasks, and per round the K worktrees with that growth. With `_here`, what the disk holds
+    for the same files after compression, where the run could read it (`compsize`): at the task's end the K worktrees
+    and the state were also read together, so an extent they share counts once in the total; after the development
+    loop each was read alone, and the total is their sum. Receipts from before disk was measured, or from a host that
+    can't read it compressed, have none."""
+    def worktrees(c):
+        return [w[phase] for w in c['disk']['worktrees']]
+
+    def setup(c):
+        return c['disk']['machine']['setup'] or {}  # empty: the lane keeps no machine-level state
+
+    def grown(c, unit='blocks'):
+        state = c['disk']['machine']
+        if not state['setup']:
+            return 0
+        return (state[phase]['on_disk']['disk'] - state['setup']['on_disk']['disk'] if unit == 'here' else
+                state[phase]['blocks'] - state['setup']['blocks'])
+
+    def allocated(w):
+        return w['sources']['blocks'] + w['tool']['blocks']
+
+    if phase == 'release':
+        total_here = [c['disk']['on_disk']['disk'] - setup(c).get('on_disk', {}).get('disk', 0)
+                      for c in rounds if 'on_disk' in c['disk']]
+    else:
+        total_here = [sum(w['on_disk']['disk'] for w in worktrees(c)) + grown(c, 'here') for c in rounds
+                      if all('on_disk' in w for w in worktrees(c)) and (not setup(c) or 'on_disk' in setup(c))]
+    return {prefix + key: values for key, values in dict(
+        worktree=[allocated(w) for c in rounds for w in worktrees(c)],
+        machine=[grown(c) for c in rounds if setup(c)],
+        total=[sum(map(allocated, worktrees(c))) + grown(c) for c in rounds],
+        worktree_here=[w['on_disk']['disk'] for c in rounds for w in worktrees(c) if 'on_disk' in w],
+        machine_here=[grown(c, 'here') for c in rounds if 'on_disk' in setup(c)],
+        total_here=total_here).items()}
 
 
 def retried(name, s, k=None):
@@ -119,10 +146,15 @@ def lost(phase):
 
 
 def unfinished(s, rounds, phase=None):
-    """What a row's label says of the rounds whose phase (both, by default) didn't finish."""
-    killed, failed = ((s[key][phase] if phase is not None else max(s[key])) for key in ('killed', 'failed'))
-    return (f' (killed, out of memory, in {killed} of {rounds} rounds)' if killed else '') + (
-        f' (a command failed in {failed} of {rounds} rounds)' if failed else '')
+    """What a row's label says of the rounds whose phase didn't finish. By default, of either: a development loop
+    that didn't finish ends its cell; where only the release builds didn't, the label names them."""
+    what = ''
+    if phase is None:
+        phase = 0 if s['killed'][0] or s['failed'][0] else 1
+        what = 'release builds: ' if phase else ''
+    killed, failed = s['killed'][phase], s['failed'][phase]
+    return (f' ({what}killed, out of memory, in {killed} of {rounds} rounds)' if killed else '') + (
+        f' ({what}a command failed in {failed} of {rounds} rounds)' if failed else '')
 
 
 def failures(data):
@@ -329,66 +361,50 @@ def headline(data, size, k):
     return caption + '\n\n' + table(FIGURES, rows) + notes + note
 
 
-# The project README's build tables: their lanes in its order, and which memory their peak rows show. 'group' is each
-# phase's group peak, the page cache of the files the tasks read and write included; 'process' is what the processes
-# hold alone. Each choice: the development loop's and the release build's key, the 16-task row's label and the others'.
-# The README's sentence on what peak memory counts follows this choice.
-README_LANES = ('kova', 'rust', 'go')
+# The project README's build table: its lanes in its order, and which memory its peak row shows. 'group' is the
+# development loop's group peak, the page cache of the files the tasks read and write included; 'process' is what the
+# processes hold alone. Each choice: its key and its row's label. The README's sentence on what peak memory counts
+# follows this choice.
+README_LANES = ('kova', 'rust', 'go', 'zig', 'cpp')
 README_MEMORY = 'process'
-MEMORY = {'group': ('peak', 'rpeak', 'Peak memory, all tasks', 'Peak memory'),
-          'process': ('proc', 'rproc', 'Peak memory, all processes', 'Peak memory, processes')}
+MEMORY = {'group': ('peak', 'Peak memory, all tasks'), 'process': ('proc', 'Peak memory, all processes')}
+GIB = 1024 * MIB
 
 
 def seconds(ns):
     return f'{sig(ns / S)} s'
 
 
-def size_of(n):
-    return f'{sig(n / MIB / 1024)} GiB' if n >= 1024 * MIB else f'{sig(n / MIB)} MiB'
+def gib(n):
+    return f'{sig(n / GIB)} GiB'
 
 
-def disk_total(rounds):
-    """Per round: allocated bytes of the K worktrees at their tasks' end and of what the tasks added outside them."""
-    return [sum(stats([c])['worktree']) + sum(stats([c])['machine']) for c in rounds if 'disk' in c]
+def mib(n):
+    return f'{sig(n / MIB)} MiB'
 
 
 def readme(data, memory=README_MEMORY):
-    """The project README's three build tables at the quoted size: the widest K at once, one task, and one task's
-    release build. Each value is the median of the rounds with its ratio to Kova's in brackets, the lowest bold."""
-    size, wide = quoted(data['sizes']), max(data['widths'])
+    """The project README's build table: the widest K at once on the quoted size, every row the development loop's,
+    disk at its end. Each value is the median of the rounds with its ratio to Kova's in brackets, the lowest bold."""
+    size, k = quoted(data['sizes']), max(data['widths'])
     cells = group(data['cells'])
-    peak, release_peak, wide_label, label = MEMORY[memory]
-    extra = native_lanes(data, size)
-    lanes = (*README_LANES, *(lane for lane in GENERATED_ONLY if lane in extra))
-
-    def block(head, k, rows):
-        rounds = {lane: cells[(lane, size, k)] for lane in lanes}
-        s = {lane: stats(r) for lane, r in rounds.items()}
-        lines = [f'| {head} | ' + ' | '.join(NAMES[lane] for lane in lanes) + ' |',
-                 '| --- |' + ' --- |' * len(lanes)]
-        for label, values, fmt in rows:
-            got = {lane: values(s[lane], rounds[lane]) for lane in lanes}
-            if missing := [NAMES[lane] for lane, v in got.items() if not v]:
-                raise SystemExit(f'{", ".join(missing)}: no {label.lower()} at {size}, K={k}')
-            shown = row_cells({lane: median(v) for lane, v in got.items()}, fmt, lanes, 'kova')
-            lines.append(f'| {label} | ' + ' | '.join(shown) + ' |')
-        return '\n'.join(lines)
-
-    def key(name):
-        return lambda s, _: s[name]
-
+    lanes = [lane for lane in README_LANES if (lane, size, k) in cells]
+    s = {lane: stats(cells[(lane, size, k)]) for lane in lanes}
+    peak, label = MEMORY[memory]
     machine = data['machine']
-    # What this host's compressing disk holds for the same files, where the receipt has it: `zstd:1` is named zstd.
-    compressed = ([(f'Disk ({machine["filesystem"]}, {machine["compression"].split(":")[0]})', key('total_here'),
-                    size_of)] if here(data) and machine.get('compression', 'none') != 'none' else [])
-    return [block(f'{wide} tasks at once', wide, [
-                ('Wall time till last task', key('wall'), seconds), ('CPU time, all tasks', key('cpu'), seconds),
-                (wide_label, key(peak), size_of),
-                ('Disk, all tasks (uncompressed)', lambda _, r: disk_total(r), size_of), *compressed]),
-            block('1 task', 1, [('Time', key('wall'), seconds), ('CPU time', key('cpu'), seconds),
-                                (label, key(peak), size_of)]),
-            block('Release build, 1 task', 1, [('Time', key('rbuild'), seconds),
-                                               (label, key(release_peak), size_of)])]
+    rows = [('Wall time till last task', 'wall', seconds), ('CPU time, all tasks', 'cpu', seconds),
+            (label, peak, gib), ('Disk, all tasks (uncompressed)', 'dev_total', mib)]
+    # What this host's compressing disk holds for the same files, where every lane read it: `zstd:1` is named zstd.
+    if machine.get('compression', 'none') != 'none' and all(s[lane]['dev_total_here'] for lane in lanes):
+        rows.append((f'Disk ({machine["filesystem"]}, {machine["compression"].split(":")[0]})', 'dev_total_here', mib))
+    lines = [f'| {k} tasks at once | ' + ' | '.join(NAMES[lane] for lane in lanes) + ' |',
+             '| --- |' + ' --- |' * len(lanes)]
+    for name, key, fmt in rows:
+        if missing := [NAMES[lane] for lane in lanes if not s[lane][key]]:
+            raise SystemExit(f'{", ".join(missing)}: no {name.lower()} at {size}, K={k}')
+        shown = row_cells({lane: median(s[lane][key]) for lane in lanes}, fmt, lanes, 'kova')
+        lines.append(f'| {name} | ' + ' | '.join(shown) + ' |')
+    return '\n'.join(lines)
 
 
 def edits(data, sizes, k=1):
@@ -527,7 +543,9 @@ def real(data):
 # 12-CPU host it was written on, a desktop session's own processes and services read 1–2% over 10 s windows; one
 # process that keeps one CPU busy reads 8%.
 OTHERS = .05
-PUBLISHED = Path(__file__).resolve().parent.parent / 'results/swarm-headline.json.gz'
+RESULTS = Path(__file__).resolve().parent.parent / 'results'
+# The published headline: Kova, Go and Rust in one run, Zig and C++ in a second of the same compiler and checkout.
+PUBLISHED = (RESULTS / 'swarm-headline.json.gz', RESULTS / 'swarm-headline-zig-cpp.json.gz')
 
 
 def sig(x, n=3):
@@ -683,28 +701,26 @@ def phases(data, size, k):
                  [[label, *(rows[lane][i] for lane in lanes)] for i, label in enumerate(labels)])
 
 
-def disk_totals(data, size, k):
-    """Per worktree at the tasks' end, what the K tasks added outside the worktrees, and the two together."""
+def disk_totals(data, size, k, phase):
+    """At the end of a phase ('dev_': the development loop; '': the task, after its release build): per worktree,
+    what the K tasks added outside the worktrees, and the two together."""
     cells = group(data['cells'])
     label = here(data)
     rows, base = [], None
     for lane in ordered(data):
-        measured = [c for c in cells.get((lane, size, k), []) if 'disk' in c and 'failed' not in c['release']]
-        if not measured:
+        if (lane, size, k) not in cells or not (s := stats(cells[(lane, size, k)]))[phase + 'total']:
             continue
-        s = stats(measured)
-        s['total'] = [sum(stats([c])['worktree']) + sum(stats([c])['machine']) for c in measured]
         base = s if lane == 'kova' else base
 
         def vs(key):  # a worktree's bytes pooled over the rounds' worktrees; the rest per round
-            return (three if key.startswith('worktree') else rounds3)(s[key], MIB) + versus(lane, s, base, key,
-                                                                                               how=times)
+            key = phase + key
+            return (three if 'worktree' in key else rounds3)(s[key], MIB) + versus(lane, s, base, key, how=times)
 
         def both(key):  # allocated bytes, then what this disk holds where the receipt has it
             return [vs(key), vs(key + '_here')] if label else [vs(key)]
 
         rows.append([NAMES[lane] + TUNED.get(lane, ''), *both('worktree'),
-                     *(both('machine') if s['machine'] else ['none'] * len(both('machine'))), *both('total')])
+                     *(both('machine') if s[phase + 'machine'] else ['none'] * len(both('machine'))), *both('total')])
 
     def heads(head):
         return [head, label.capitalize() + ' MiB'] if label else [head]
@@ -718,16 +734,20 @@ def on_disk(data):
     label = here(data)
     if not label:
         return ''
+    zig = 'zig' in data['lanes']
     return ('Allocated bytes are uncompressed: what a filesystem that doesn\'t compress (ext4; APFS and NTFS by '
             f'default) holds for these files. {label.capitalize()}: what this host\'s disk holds for the same files '
             'after its filesystem compressed them, an extent shared between files (a copy the filesystem cloned) '
-            'counted once, read with `compsize`. Two things weigh on it beside the files\' contents. Go\'s linker '
-            'reserves its executable\'s space before writing it, and btrfs doesn\'t compress data written into '
-            'reserved space; each cell keeps its temporary files on the same disk, so `go build` moves the '
-            'executable into the worktree as the linker wrote it, uncompressed (with temporary files on another '
-            'filesystem, such as a `/tmp` in memory, `go build` copies it and the copy compresses). And the generated '
-            'program\'s modules are near-copies of one another, so Kova\'s executable of it, much of whose machine '
-            'code repeats, compresses far more than a real program\'s would.')
+            f'counted once, read with `compsize`. {"Three" if zig else "Two"} things weigh on it beside the files\' '
+            'contents. Go\'s linker reserves its executable\'s space before writing it, and btrfs doesn\'t compress '
+            'data written into reserved space; each cell keeps its temporary files on the same disk, so `go build` '
+            'moves the executable into the worktree as the linker wrote it, uncompressed (with temporary files on '
+            'another filesystem, such as a `/tmp` in memory, `go build` copies it and the copy compresses). '
+            + ('Zig\'s linker rewrites its executables in place, a few blocks at a time; btrfs marks such a file not '
+               'to compress and keeps an extent whole while any of its blocks is in use, so a Zig worktree holds more '
+               'on disk here than its allocated bytes. ' if zig else '')
+            + 'And the generated program\'s modules are near-copies of one another, so Kova\'s executable of it, much '
+            'of whose machine code repeats, compresses far more than a real program\'s would.')
 
 
 def disk_section(data, size, name):
@@ -778,9 +798,9 @@ def conditions(data):
                      f'cell\'s development loop or release builds (a cell is marked above {OTHERS:.0%})'
                      if shares else '') + '.')
     return ' '.join([
-        f'Run started {day(data)}'
-        + (f', {sig(data["duration_s"] / 60, 2)} minutes' if 'duration_s' in data else '')
-        + ('; a headline run (`--headline`)' if data.get('headline') else '')
+        (runs(data) + ('; headline runs (`--headline`)' if data.get('headline') else '') if 'runs' in data else
+         f'Run started {day(data)}' + (f', {sig(data["duration_s"] / 60, 2)} minutes' if 'duration_s' in data else '')
+         + ('; a headline run (`--headline`)' if data.get('headline') else ''))
         + ('; an untimed check (`--smoke`): these numbers are not results' if data['smoke'] else '') + '.',
         f'{STEP[data["loop"]].capitalize()} after each edit; {rounds} round{"s" if rounds > 1 else ""} per cell'
         + (', so values are single readings without a spread' if rounds == 1 else '') + '.',
@@ -793,6 +813,45 @@ def conditions(data):
         + (f'; worktrees on {filesystem(machine)}' if 'filesystem' in machine else '')
         + '. Cells ran one at a time.',
         shared])
+
+
+def runs(data):
+    """The runs a joined receipt comes from (`joined`): each one's lanes, start and duration."""
+    return (f'The lanes ran in {len(data["runs"])} runs with the same compiler and checkout on the same host: '
+            + '; '.join(f'run {i}, {listed(NAMES[lane] for lane in run["lanes"])}, started {run["date"][:10]} '
+                        f'{run["date"][11:16]}' + (f', {sig(run["duration_s"] / 60, 2)} minutes'
+                                                   if 'duration_s' in run else '')
+                        for i, run in enumerate(data['runs'], 1)))
+
+
+def joined(first, *more):
+    """Receipts of runs of different lanes with one compiler and checkout on one host, as one receipt: every run's
+    cells, each marked with its run's index, and `runs`, each run's start, duration and lanes. One receipt alone is
+    returned as it is."""
+    if not more:
+        return first
+    receipts = (first, *more)
+    same = ('machine', 'loop', 'tests_per_unit', 'headline', 'smoke', 'tests')
+    for other in more:
+        if ([other[key] for key in same] != [first[key] for key in same]
+                or [other['tools'][key] for key in ('repo_head', 'kova_sha256')]
+                != [first['tools'][key] for key in ('repo_head', 'kova_sha256')]):
+            raise SystemExit(f'receipts of {first["date"]} and {other["date"]} differ in host, compiler, checkout or '
+                             'settings; they can\'t be shown as one')
+    lanes = [lane for data in receipts for lane in data['lanes']]
+    if len(set(lanes)) < len(lanes):
+        raise SystemExit('receipts to be joined share a lane')
+    return dict(
+        first, lanes=[lane for lane in LANES if lane in lanes],
+        sizes=list(dict.fromkeys(size for data in receipts for size in data['sizes'])), widths=sorted({k for data in receipts for k in data['widths']}),
+        cells=[dict(c, run=i) for i, data in enumerate(receipts) for c in data['cells']],
+        discarded=[d for data in receipts for d in data['discarded']],
+        tools={key: value for data in receipts for key, value in data['tools'].items()},
+        lines={size: {lang: n for data in receipts for lang, n in data['lines'].get(size, {}).items()}
+               for data in receipts for size in data['lines']},
+        duration_s=sum(data.get('duration_s', 0) for data in receipts),
+        runs=[dict(date=data['date'], lanes=ordered(data), **({'duration_s': data['duration_s']}
+                                                               if 'duration_s' in data else {})) for data in receipts])
 
 
 def cpp_tools(tools):
@@ -916,7 +975,11 @@ def page(data, earlier=None):
     extra = native_lanes(data, size)
     executable = 'the program executable' if extra else 'an executable'
     compiler = kova(tools)
-    minutes = f' · **Run time:** {sig(data["duration_s"] / 60, 2)} minutes' if 'duration_s' in data else ''
+    if 'runs' in data:
+        minutes = (f' · **Run time:** {listed(sig(run["duration_s"] / 60, 2) for run in data["runs"])} minutes, in '
+                   f'{len(data["runs"])} runs')
+    else:
+        minutes = f' · **Run time:** {sig(data["duration_s"] / 60, 2)} minutes' if 'duration_s' in data else ''
     tuned = [lane for lane in ordered(data) if lane in TUNED and any(c['lane'] == lane for c in data['cells'])]
     # The cells an earlier run has and this one hasn't: where the page sends a reader for them.
     before = earlier and [c for c in earlier[0]['cells'] if (c['lane'], c['size'], c['k']) not in cells]
@@ -941,7 +1004,8 @@ def page(data, earlier=None):
         + ('`go test ./...`, `cargo test`, then `go build`, `cargo build --release`' if test else
            '`go build`, `cargo build`, `cargo build --release`')
         + ')' + ('; a row marked tuned changes one setting a Go or Rust user might' if tuned else '') + '.',
-        f'This run, {rounds_said}: {covered(data)}.'
+        (f'These {len(data["runs"])} runs' if 'runs' in data else 'This run') + f', {rounds_said}: {covered(data)}.'
+        + (f' {runs(data)}.' if 'runs' in data else '')
         + (f' Kova\'s cells on smaller programs give its fixed cost per task: [the full tables]'
            '(../build_compare/REPORT.md#worktree-swarm-lifecycle-results).'
            if any(c['size'] not in (size, NAME) for c in data['cells']) else '')
@@ -988,14 +1052,17 @@ def page(data, earlier=None):
                  'the program\'s tests.' if counted else ''),
               phases(data, size, k),
               f'## Disk at K={k}',
-              f'Allocated MiB when the tasks end. Per worktree: its sources and {written(test, extra)}. Outside the '
-              f'worktrees: what the {k} tasks added to the cache each tool keeps across projects '
-              f'({machine_caches(extra)}). The total is {k} worktrees and that.'
+              f'Allocated MiB, first after the {k} development loops, before the release builds, then when the tasks '
+              f'end. Per worktree: its sources and what the {"test commands" if test else "development builds"} wrote, '
+              f'then {written(test, extra)}. Outside the worktrees: what the {k} tasks added to the cache each tool '
+              f'keeps across projects ({machine_caches(extra)}). The total is {k} worktrees and that.'
               + (f' Per worktree is the median over the worktrees of every round; the rest per round, as above.'
                  if rounds > 1 else '')
-              + (on_disk(data) and f' {on_disk(data)} The total on disk reads the {k} worktrees and the cache '
-                 'together, less the cache before the tasks.'),
-              disk_totals(data, size, k)]
+              + (on_disk(data) and f' {on_disk(data)} After the development loops each worktree and the cache was '
+                 f'read alone, and the total on disk is their sum; when the tasks end the total on disk reads the {k} '
+                 'worktrees and the cache together, less the cache before the tasks.'),
+              '### After the development loops', disk_totals(data, size, k, 'dev_'),
+              '### When the tasks end', disk_totals(data, size, k, '')]
     if (NAME in data['sizes']) and ('kova', NAME, k) in cells:
         rows, missing, notes = figures(data, NAME, k, rounds3, rounds3, times, lambda lane: mark(lane, NAME), three)
         red = [NAMES[lane] for lane in missing if lane in data[NAME]['oracle']]
@@ -1030,7 +1097,10 @@ def page(data, earlier=None):
         + 'Values are rounded to three significant figures and ratios to two. Cells ran one at a time; at '
         f'{k} tasks the lanes ran in this order'
         + (' in the first round, each later round starting one lane further on' if rounds > 1 else '') + ': '
-        + ', '.join(NAMES[c['lane']] for c in data['cells'] if (c['size'], c['k'], c['round']) == (size, k, 0)) + '.',
+        + '; '.join(('' if run == 0 else f'in run {run + 1}, ')
+                    + ', '.join(NAMES[c['lane']] for c in data['cells']
+                                if (c['size'], c['k'], c['round'], c.get('run', 0)) == (size, k, 0, run))
+                    for run in range(len(data.get('runs', [0])))) + '.',
         f'- Host: {machine["cpu"]}, {len(machine["cpus"])} logical CPUs available to the tasks; '
         f'{int(machine["mem_total"].split()[1]) / 1024**2:.1f} GiB of memory; Linux {machine["kernel"]}; worktrees '
         f'on {filesystem(machine)}. Each cell\'s tasks run in a fresh systemd scope that may not swap.',
@@ -1113,14 +1183,17 @@ def main():
     parser.add_argument('--earlier', nargs=2, metavar=('RECEIPT', 'PAGE'),
                         help='with --headline alone: an earlier headline receipt and its page\'s link, for the cells '
                         'it has that this receipt hasn\'t')
+    parser.add_argument('--with', dest='more', type=Path, action='append', default=[], metavar='RECEIPT',
+                        help='another run\'s receipt of the same compiler and checkout on the same host, other lanes: '
+                        'its cells join the first receipt\'s')
     parser.add_argument('--readme', action='store_true',
-                        help='the project README\'s build tables, from the receipt (by default the published one)')
+                        help='the project README\'s build table, from the receipts (by default the published ones)')
     parser.add_argument('--store', type=Path, metavar='DEST',
                         help=f'write the receipt, machine-local paths replaced, to DEST (gzipped), such as '
-                        f'{PUBLISHED.relative_to(PUBLISHED.parents[2])}')
+                        f'{PUBLISHED[0].relative_to(RESULTS.parents[1])}')
     args = parser.parse_args()
     if args.readme:
-        print('\n\n'.join(readme(read_receipt(args.receipt or PUBLISHED))))
+        print(readme(joined(*map(read_receipt, [args.receipt, *args.more] if args.receipt else PUBLISHED))))
         return
     if args.receipt is None and args.headline:  # `--headline RECEIPT`
         args.receipt = Path(args.headline.pop(0))
@@ -1128,9 +1201,12 @@ def main():
         parser.error('give a receipt, and --headline alone or with SIZE K')
     data = read_receipt(args.receipt)
     if args.store:
+        if args.more:
+            parser.error('--store stores one receipt')
         with args.store.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0) as f:
             f.write((json.dumps(strip(data, args.receipt.resolve().parent), indent=1) + '\n').encode())
         return
+    data = joined(data, *map(read_receipt, args.more))
     if args.headline:
         print(headline(data, args.headline[0], int(args.headline[1])))
         return

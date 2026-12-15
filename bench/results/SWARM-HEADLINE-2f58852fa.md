@@ -70,7 +70,18 @@ Median wall seconds / CPU seconds of each step, over the 16 tasks, with 16 tasks
 
 ## Disk at K=16
 
-Allocated MiB when the tasks end. Per worktree: its sources and what the test commands and the release build wrote (Rust's test builds and its release profile; Kova's and Go's release executable: `kova test` and `go test` write nothing there). Outside the worktrees: what the 16 tasks added to the cache each tool keeps across projects (Go keeps its compiled packages there; default Cargo keeps none). The total is 16 worktrees and that.
+Allocated MiB, first after the 16 development loops, before the release builds, then when the tasks end. Per worktree: its sources and what the test commands wrote, then what the test commands and the release build wrote (Rust's test builds and its release profile; Kova's and Go's release executable: `kova test` and `go test` write nothing there). Outside the worktrees: what the 16 tasks added to the cache each tool keeps across projects (Go keeps its compiled packages there; default Cargo keeps none). The total is 16 worktrees and that.
+
+### After the development loops
+
+| Lane | Per worktree MiB | Added outside the worktrees by 16 tasks MiB | Total for 16 tasks MiB |
+| --- | --- | --- | --- |
+| Kova | 2.16 | 0.863 | 35.4 |
+| Go | 1.97 · 0.91× | 6,460 · 7,500× | 6,490 · 180× |
+| Rust | 133 · 61× | none | 2,130 · 60× |
+| Go `-trimpath` (tuned) | 1.97 · 0.91× | 5,730 · 6,600× | 5,760 · 160× |
+
+### When the tasks end
 
 | Lane | Per worktree MiB | Added outside the worktrees by 16 tasks MiB | Total for 16 tasks MiB |
 | --- | --- | --- | --- |
