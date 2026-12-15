@@ -55,7 +55,9 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual(targets.BUILDS.count('ownership_churn'), 1)
         self.assertTrue({f'concurrency/{k}' for k in ('pingpong', 'spawn', 'mapreduce', 'lock')} <= set(targets.ROWS))
         self.assertEqual(targets.BUILDS.count('concurrency'), 1)
-        self.assertEqual(len(targets.FULL_ROWS), 61)
+        self.assertTrue({'wide_ints/pidigits', 'wide_ints/mulhash'} <= set(targets.ROWS))
+        self.assertEqual(targets.BUILDS.count('wide_ints'), 1)
+        self.assertEqual(len(targets.FULL_ROWS), 63)
 
     def test_row_warms_each_lane_then_rotates_and_repeats_over_spread(self):
         calls, cpu = [], iter([100, 100, 100, 100, 110, 100, 100, 100, 100, 100, 100, 100])

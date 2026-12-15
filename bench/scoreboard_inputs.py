@@ -98,6 +98,9 @@ STANDALONE_OUTPUTS = {
     'concurrency/mapreduce': dict(kind='timed-checksum', argv=['mapreduce'], work=96 * 2**20,
                                   checksum='9860295309544084261 2186457120768'),
     'concurrency/lock': dict(kind='timed-checksum', argv=['lock'], work=1_000_000, checksum=1_000_000),
+    'wide_ints/pidigits': dict(kind='timed-checksum', argv=['pidigits'], work=5000, checksum=13124335889109293308),
+    'wide_ints/mulhash': dict(kind='timed-checksum', argv=['mulhash'], work=100_000_000,
+                              checksum='13637911440367556603 11900787461508787339'),
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
@@ -135,6 +138,7 @@ HANDWRITTEN = {
     'string_keys': '55cce710ac033f55822289bdadd543f8e29a1a75db2597ae45fcc1bdb57424c5',
     'output_volume': '3614583c88b47be14e1db4d3bf5f33054903eaa5172fd1a474488b06d4eecdc8',
     'ownership_churn': '38ea2e4c85e49ab6fd746ee16ae3667dc5c109a0b3f2083b3ba55db070da9558',
+    'wide_ints': '64204a81b86af3a6991ef356d42545ada325ffa0ffae760b4c9428520970bff1',
 }
 # Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
 # for a newer CPU.

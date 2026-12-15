@@ -1,0 +1,191 @@
+import std
+import std::stderr
+import std::stdout
+import std::time
+
+const DIGITS: usize = 5000
+const ITEMS: usize = 100_000_000
+const SEED: u64 = 88172645463325252
+
+// Three little-endian bigints interleaved by limb. They grow together because
+// the spigot reads and updates all three in the same order.
+struct Limb {
+    n: u32,
+    q: u32,
+    t: u32,
+}
+
+fn refine(xs: mut List<Limb>, k: u16) {
+    let factor: u64 = 2 * u64(k) + 1
+    let extra: u16 = k - 1
+    var nc: u64 = 0
+    var qc: u64 = 0
+    var tc: u64 = 0
+    for x in mut xs {
+        let n: u64 = u64(x.n) * factor + u64(x.q) * u64(extra) + nc
+        let q: u64 = u64(x.q) * u64(k) + qc
+        let t: u64 = u64(x.t) * factor + tc
+        x.* = Limb{ n: u32.wrap(n), q: u32.wrap(q), t: u32.wrap(t) }
+        nc = n >> 32
+        qc = q >> 32
+        tc = t >> 32
+    }
+    if (nc | qc | tc) != 0 {
+        xs->push(Limb{ n: u32(nc), q: u32(qc), t: u32(tc) })
+    }
+}
+
+// Exact comparison, needed only if the high limbs don't decide it.
+fn at_least(xs: []Limb, with_q: bool, factor: u64) bool {
+    var lc: u64 = 0
+    var rc: u64 = 0
+    var ge = true
+    for x in xs {
+        var lhs: u64 = u64(x.n) + lc
+        if with_q {
+            lhs += u64(x.q)
+        }
+        let rhs: u64 = u64(x.t) * factor + rc
+        let l: u32 = u32.wrap(lhs)
+        let r: u32 = u32.wrap(rhs)
+        if l != r {
+            ge = l > r
+        }
+        lc = lhs >> 32
+        rc = rhs >> 32
+    }
+    if lc == rc {
+        return ge
+    }
+    return lc > rc
+}
+
+fn extract(xs: []Limb) ?u64 {
+    let i: usize = xs.len() - 1
+    let hi: Limb = xs[i]
+    var n: u64 = u64(hi.n) >> 4
+    var q: u64 = u64(hi.q) >> 4
+    var t: u64 = u64(hi.t) >> 4
+    if hi.t < 65536 {
+        n = u64(hi.n)
+        q = u64(hi.q)
+        t = u64(hi.t)
+        if i != 0 {
+            let next: Limb = xs[i - 1]
+            n = (n << 32) | u64(next.n)
+            q = (q << 32) | u64(next.q)
+            t = (t << 32) | u64(next.t)
+        }
+    }
+    // Each prefix omitted a fraction in [0, 1) of the same place value.
+    var d: u64 = n / t
+    if n >= d * (t + 1) && n + q + 2 <= (d + 1) * t {
+        return d
+    }
+    if n + 1 <= (d + 1) * t && n + q >= (d + 1) * (t + 1) {
+        return null
+    }
+    for !at_least(xs, false, d) {
+        d -= 1
+    }
+    if at_least(xs, true, d + 1) {
+        return null
+    }
+    return d
+}
+
+fn emit(xs: mut List<Limb>, digit: u8) {
+    var borrow: u64 = 0
+    var nc: u64 = 0
+    var qc: u64 = 0
+    for x in mut xs {
+        let p: u64 = u64(x.t) * u64(digit) + borrow
+        let sub: u32 = u32.wrap(p)
+        let n: u64 = u64(x.n -% sub) * 10 + nc
+        let q: u64 = u64(x.q) * 10 + qc
+        borrow = (p >> 32) + u64(x.n < sub)
+        x.n = u32.wrap(n)
+        x.q = u32.wrap(q)
+        nc = n >> 32
+        qc = q >> 32
+    }
+    if (nc | qc) != 0 {
+        xs->push(Limb{ n: u32(nc), q: u32(qc), t: 0 })
+    }
+}
+
+fn pidigits() u64 {
+    // The interval is [n/t, (n+q)/t]; refine until its floors agree.
+    var xs = List<Limb>.new()
+    xs->push(Limb{ n: 3, q: 1, t: 1 })
+    var k: u16 = 0
+    var digest: u64 = 14695981039346656037
+    for _ in 0..<DIGITS {
+        var digit: ?u64 = extract(xs)
+        for digit == null {
+            k += 1
+            refine(mut xs, k)
+            digit = extract(xs)
+        }
+        digest = (digest ^ digit) *% 1099511628211
+        emit(mut xs, u8(digit))
+    }
+    return digest
+}
+
+fn mul_fold(a: u64, b: u64) u64 {
+    // Build the high word from exact partial products and compute the low word directly.
+    let a0: u64 = u64(u32.wrap(a))
+    let a1: u64 = u64(u32(a >> 32))
+    let b0: u64 = u64(u32.wrap(b))
+    let b1: u64 = u64(u32(b >> 32))
+    let p: u64 = a0 * b0
+    let upper_cross: u64 = a1 * b0 + (p >> 32)
+    let lower_cross: u64 = a0 * b1 + u64(u32.wrap(upper_cross))
+    let hi: u64 = a1 * b1 + (upper_cross >> 32) + (lower_cross >> 32)
+    let lo: u64 = a *% b
+    return hi ^ lo
+}
+
+struct HashResult {
+    input: u64,
+    hash: u64,
+}
+
+fn mulhash() HashResult {
+    var x: u64 = SEED
+    var hash: u64 = 0xa0761d6478bd642f
+    for _ in 0..<ITEMS {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        hash = mul_fold(hash ^ 0xe7037ed1a0b428db, x)
+    }
+    return HashResult{ input: x, hash: hash }
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 2 {
+        stderr::print("usage: wide_ints pidigits|mulhash\n", io)
+        return 2
+    }
+    let kernel: String = args[1]
+    let start: std::Instant = time::monotonic(io)
+    match kernel {
+        "pidigits" => {
+            let digest: u64 = pidigits()
+            let elapsed: i64 = (time::monotonic(io) - start) / 1ns
+            try stdout::print("${digest} ${elapsed}\n", io)
+        }
+        "mulhash" => {
+            let result: HashResult = mulhash()
+            let elapsed: i64 = (time::monotonic(io) - start) / 1ns
+            try stdout::print("${result.input} ${result.hash} ${elapsed}\n", io)
+        }
+        _ => {
+            stderr::print("usage: wide_ints pidigits|mulhash\n", io)
+            return 2
+        }
+    }
+    return 0
+}

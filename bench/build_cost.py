@@ -59,6 +59,7 @@ KOVA_EDITS = {
     'output_volume': ('src/main.kova', 'const PRINT_LINES: usize = 1_000_000', 'const PRINT_LINES: usize = 1_000_001'),
     'ownership_churn': ('src/main.kova', 'const PASSES: usize = 100', 'const PASSES: usize = 101'),
     'concurrency': ('src/main.kova', 'const ROUNDS: usize = 1_000_000', 'const ROUNDS: usize = 1_000_001'),
+    'wide_ints': ('src/main.kova', 'const DIGITS: usize = 5000', 'const DIGITS: usize = 5001'),
     'frontend': ('src/main.kova', 'usize(u32.MAX)', 'usize(u32.MAX - 1)'),
     'lox': ('src/interpreter.kova', 'Io) Value!Fault {\n    if id == 0 {', 'Io) Value!Fault {\n    if id < 1 {'),
     'loc': ('src/main.kova', 'name == "zig-out"', 'name == "zig-result"'),
