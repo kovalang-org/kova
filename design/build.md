@@ -33,7 +33,7 @@ The machine-wide job pool and loading one body per job are goals (planned); the 
 
 ## Build modes and checks
 
-- **The checks are defined once, and failing one is always a bug.** They cover integer overflow, bounds, handles, narrowing conversions, shift amounts and division by zero. A `panic(…)` is not one: the writer wrote it out, and `checks = false` leaves it in.
+- **The checks are defined once, and failing one is always a bug.** They cover integer overflow, bounds, narrowing conversions, shift amounts and division by zero. A `panic(…)` is not one: the writer wrote it out, and `checks = false` leaves it in. Nor is a stale handle: `std::HandleMap` checks it in every build ([Memory](memory.md)), since without it a stale handle reads another live item, and the check costs about 3% of a lookup.
 - **Development builds and the default release build keep checks on.** A failed check panics; optimisation preserves the first panic and preceding effects.
 - **`std`'s lowest layer reads an item and adds without a check where its code proves the bound**, with a line that says why (`ptr::item`, private to `std`, and the wrapping `+%`, `-%`, `*%`). These shared hot paths (sorting, map tables, list and handle-map counts) are where removing a redundant check lets the optimiser simplify the whole function; elsewhere the checked operation stays.
 
