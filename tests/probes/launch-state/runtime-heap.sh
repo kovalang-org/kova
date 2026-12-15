@@ -10,7 +10,13 @@ for tier in dev release; do
             exit 1
         fi
         readelf -Wr "$so" > relocations
-        grep -Eq 'R_(X86_64|AARCH64)_TLSDESC\b' relocations
+        grep -Eq 'R_(X86_64_DTPMOD64|AARCH64_TLSDESC)\b' relocations
+        # Its thread-locals, the heap's among them, need no static TLS space at load.
+        readelf -Wd "$so" > dynamic
+        if grep -Eq 'R_(X86_64_TPOFF|AARCH64_TLS_TPREL)' relocations || grep -q '\bSTATIC_TLS\b' dynamic; then
+            echo "$so requires static TLS" >&2
+            exit 1
+        fi
     done
 done
 

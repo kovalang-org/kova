@@ -939,14 +939,15 @@ fn darwinArchives(b: *std.Build, groups: []const StdSupportSources, on_mac: bool
 fn addPrivateHeap(b: *std.Build, m: *std.Build.Module) void {
     const root = b.path("vendor/mimalloc");
     const target = m.resolved_target.?.result;
-    // Use dynamic TLS descriptors in ELF so a library can be loaded after startup without
-    // paying for __tls_get_addr on each allocation. arm64 uses descriptors by default.
+    // Its thread-locals keep the C compiler's dynamic model for position-independent code, as
+    // the runtime's do: a C library's shared object stays loadable by `dlopen`, and an
+    // executable's link relaxes them to its own. Not x86-64's TLS descriptors
+    // (`-mtls-dialect=gnu2`), whose access to a library's own thread-locals names the
+    // linker-defined `_TLS_MODULE_BASE_`, which Zig's linker doesn't define, so a host linking
+    // the `.a` with it fails.
     const platform: []const []const u8 = switch (target.os.tag) {
         .macos => &.{"-Werror=unguarded-availability"},
-        .linux => if (target.cpu.arch == .x86_64)
-            &.{ "-DMI_KOVA_LOCAL_THP=1", "-mtls-dialect=gnu2" }
-        else
-            &.{"-DMI_KOVA_LOCAL_THP=1"},
+        .linux => &.{"-DMI_KOVA_LOCAL_THP=1"},
         else => unreachable,
     };
     if (target.os.tag == .linux) m.addCMacro("KOVA_LINK_PRIVATE_HEAP", "1");
