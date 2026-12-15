@@ -1025,8 +1025,18 @@ pub fn endViewsWith(c: *Checker, p: Path, at: u32, how: []const u8, string_from:
             if (try c.borrowMetIn(w.place, p, at, how, through)) return;
         };
     }
+    const via = if (placeIn(d)) d.views.holds else &.{};
     // A change to a list a loop is over, or to what holds it, while the loop runs.
-    for (c.loop.frozen.items) |fr| if (if (fr.over == .literal or fr.capture != null) placesMeet(c, fr.path, p) else fr.path.holds(p) or p.holds(fr.path)) {
+    // Read-only runs hold the backing even against writes through a writable name
+    // made before the loop; one made in the body had its error where it was made.
+    for (c.loop.frozen.items) |fr| {
+        const overlaps = if (fr.over == .literal or fr.capture != null)
+            placesMeet(c, fr.path, p)
+        else if (fr.read_only_list)
+            try viewMeets(c, &.{.{ .place = fr.path }}, p, if (d.start < fr.at) via else &.{}, null) != null
+        else
+            fr.path.holds(p) or p.holds(fr.path);
+        if (!overlaps) continue;
         if (fr.over == .mutex) {
             const message = if (fr.index)
                 try c.print("`{s}` is {s} in the `lock` of `{s}` on line {d}, whose index it is, so it can't change or move: every mention of `{s}` in the block is the same data", .{ p.text, how, fr.list, c.lineOf(fr.at), fr.list })
@@ -1073,13 +1083,12 @@ pub fn endViewsWith(c: *Checker, p: Path, at: u32, how: []const u8, string_from:
         try c.report(at, "loop-change", message, fix);
         // The views of the list's items are not reported again at their reads.
         return;
-    };
+    }
     // A change through a name of a place (`placeIn`: the item of a `for x in mut xs` or a
     // writable `let`) changes what the name lies in where it lies, so
     // a view of that, or of anything that holds it, ends too. A different field reached
     // through the names is a place of its own (`viewMeets`); the names the change is made
     // through stay.
-    const via = if (placeIn(d)) d.views.holds else &.{};
     for (c.locals.items, 0..) |*l, li| {
         if (l.hidden or l.views.holds.len == 0) continue;
         if (placeIn(l.*) and changesThrough(c, root, @intCast(li))) continue;

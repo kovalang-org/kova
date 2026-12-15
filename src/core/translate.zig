@@ -2359,10 +2359,19 @@ const Translate = struct {
         const idx = if (x.reversed) try t.g.emit(G.word, .{ .arithmetic = .{ .op = .sub, .operands = .{ cursor, try t.g.emit(G.word, .{ .iconst = 1 }) } } }) else cursor;
         const amount = if (width) |n| try t.chunkLength(run.count, idx, n) else try t.g.emit(G.word, .{ .iconst = 1 });
         t.cursor = body_cursor;
+        const item_ptr = if (x.item != null) try run.item(&t.g, idx) else null;
+        const in_place = if (x.item) |item| blk: {
+            const ty = t.stored[item];
+            // The checker holds the run and its backing unchanged through the
+            // body. An inline array binding can use the item's storage without
+            // changing its representation or the semantics of by-value reads.
+            break :blk V.layout(types, ty).? == .array and V.sameRepr(types, ty, run.layout.item);
+        } else false;
+        if (in_place) t.cells[x.item.?] = item_ptr.?;
         try t.beginStorage(scope_id, .install);
         if (x.index) |index| try t.write(t.cells[index], idx);
-        if (x.item) |item| {
-            const ptr = try run.item(&t.g, idx);
+        if (!in_place) if (x.item) |item| {
+            const ptr = item_ptr.?;
             const ty = t.stored[item];
             if (width == null and t.g.snapshot_copies and V.plainSnapshot(types, ty) and
                 ty.source == run.layout.item.source and V.sameRepr(types, ty, run.layout.item))
@@ -2377,7 +2386,7 @@ const Translate = struct {
                 } else try V.readStored(&t.g, types, .{ .type = ty }, run.layout.item, ptr);
                 try V.install(&t.g, types, ty, t.cells[item], value);
             }
-        }
+        };
         const outer = t.loop;
         t.loop = .{ .head = step, .leave = done };
         try t.scopeBody(scope_id, x.body, id, x.body_end);

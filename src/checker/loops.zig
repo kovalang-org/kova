@@ -121,6 +121,7 @@ const Frozen = struct {
     at: u32,
     over: Over,
     held: bool = false,
+    read_only_list: bool = false,
     exclusive: bool = false,
     capture: ?u32 = null,
     index: bool = false,
@@ -966,9 +967,9 @@ fn each(c: *Checker, f: ast.For, written: ast.For.Each, br: *Branches) !?C.Stmt 
     // The list, and what it holds when it is a view or a writable `let`: the
     // owner of the view, or the place named. A `let` declared without a value holds
     // only what the paths here gave it.
-    if (p.local != null and found != null) try c.loop.frozen.append(c.arena, .{ .path = p, .list = text_, .at = f.start, .over = .list });
+    if (p.local != null and found != null) try c.loop.frozen.append(c.arena, .{ .path = p, .list = text_, .at = f.start, .over = .list, .read_only_list = !mut_item });
     const held = if (p.local) |i| (if (c.locals.items[i].once) c.viewsHere(i) else c.locals.items[i].views.holds) else lies;
-    if (!literal and found != null) for (held) |w| if (w == .place) try c.loop.frozen.append(c.arena, .{ .path = w.place, .list = text_, .at = f.start, .over = .list, .held = true });
+    if (!literal and found != null) for (held) |w| if (w == .place) try c.loop.frozen.append(c.arena, .{ .path = w.place, .list = text_, .at = f.start, .over = .list, .held = true, .read_only_list = !mut_item });
     // The list may be empty, and the loop then assigns nothing.
     try c.exitLoop(br, .zero);
     const changes = c.spawn.change_log.items.len;
