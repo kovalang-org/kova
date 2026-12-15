@@ -183,10 +183,15 @@ def prepare(out, conf):
                 continue
             package = out / 'packages' / name
             package.mkdir(parents=True)
-            for lane, path in [('native', conf['kova']), ('base', conf['pair'])]:
+            # The checks off lane measures the checks' cost, not a compiler change or the README's figures.
+            unchecked = name in inputs.UNCHECKED and not conf['pair'] and not conf.get('headline')
+            for lane, path in [('native', conf['kova']), ('base', conf['pair']),
+                               (inputs.UNCHECKED_LANE, unchecked and conf['kova'])]:
                 if path and 'source' not in errors:
                     try:
-                        lanes[lane] = native(package / lane, path, src, name, counted(conf) and not conf['smoke'])
+                        lane_src = (inputs.unchecked_package(src, package / 'unchecked-source')
+                                    if lane == inputs.UNCHECKED_LANE else src)
+                        lanes[lane] = native(package / lane, path, lane_src, name, counted(conf) and not conf['smoke'])
                     except (OSError, ValueError, sp.SubprocessError) as e:
                         errors[lane] = str(e)
             wanted, refs = runtime_references(name, keys, conf, tools, frozen['manifest'] if graph else None, cache)

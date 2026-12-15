@@ -38,6 +38,20 @@ class ResultsSummaryTest(unittest.TestCase):
         data['results'] = {'nbody-main': dict(samples=samples, errors={}, excluded={}, spread=[{}])}
         self.assertIn('| `nbody-main` | 2.00 ms | — | — | — | 2.000× |', render(data))
 
+    def test_checks_off_lane_shows_beside_kova(self):
+        data = read_receipt(LATEST)
+        data['config']['reps'] = 1
+        data['prepare']['rows'] = {'int_loops/dot': {'package': 'int_loops'}}
+        lanes = {'native': {}, 'kova-unchecked': {}, 'c-handwritten': {}}
+        data['prepare']['packages'] = {'int_loops': dict(lanes=lanes, errors={}, excluded={}, cached={})}
+        samples = [dict(lane=lane, cpu_us=cpu, max_rss_kib=1024, series=0, round=0)
+                   for lane, cpu in [('native', 3000), ('kova-unchecked', 2000), ('c-handwritten', 1000)]]
+        data['results'] = {'int_loops/dot': dict(samples=samples, errors={}, excluded={}, spread=[{}])}
+        text = render(data)
+        self.assertIn('| Workload / input | Kova CPU | Kova checks off | Kova via C | Go | Rust |', text)
+        self.assertIn('| `int_loops/dot` | 3.00 ms | 1.500× | — | — | — | 3.000× |', text)
+        self.assertIn('**Kova checks off** is the same Kova program', text)
+
     def test_frontend_render_has_one_runtime_row_and_phase_detail(self):
         data = read_receipt(LATEST)
         data['config']['reps'] = 1

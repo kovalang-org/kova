@@ -10,7 +10,7 @@ import build_cost
 from common import ROOT, chosen, ratio, table, values
 import frontend_row
 from references import cpu_model
-from scoreboard_inputs import REPEAT_OVER, STANDALONE_OUTPUTS, rounds_note
+from scoreboard_inputs import REPEAT_OVER, STANDALONE_OUTPUTS, UNCHECKED_LANE, rounds_note
 
 BENCH = ROOT / 'bench'
 LATEST = BENCH / 'results/latest.json.gz'
@@ -176,7 +176,9 @@ def render(data, targets=None):
 
     show_c = any(key != frontend_row.ROW and key in STANDALONE_OUTPUTS for key in rows)
     show_zig = frontend_row.ROW in rows
-    runtime_lanes = (*lanes, *(['c-handwritten'] if show_c else []), *(['zig'] if show_zig else []))
+    show_unchecked = any(UNCHECKED_LANE in package['lanes'] for package in prep['packages'].values())
+    runtime_lanes = (*lanes, *(['c-handwritten'] if show_c else []), *(['zig'] if show_zig else []),
+                     *([UNCHECKED_LANE] if show_unchecked else []))
     phases = []
     for key, result in rows.items():
         workload = prep['rows'][key]['package']
@@ -191,10 +193,12 @@ def render(data, targets=None):
                     for metric in ('cpu_us', 'max_rss_kib'))
         per_op = samples['native'][0].get('variable_work')
         cpu_text = f'{cpu["native"]:.4g} µs/op' if per_op else f'{amount(cpu["native"], 1000)} ms'
+        unchecked = (ratio(cpu['native'], cpu[UNCHECKED_LANE]),) if show_unchecked else ()
         c_ratio = (ratio(cpu['native'], cpu['c-handwritten']),) if show_c else ()
         zig_cpu = (ratio(cpu['native'], cpu['zig']),) if show_zig else ()
         zig_rss = (ratio(rss['native'], rss['zig']),) if show_zig else ()
-        runtime.append((label(key, workload, changed, cpu['clang']), cpu_text, *comparisons(cpu), *c_ratio, *zig_cpu))
+        runtime.append((label(key, workload, changed, cpu['clang']), cpu_text, *unchecked, *comparisons(cpu), *c_ratio,
+                        *zig_cpu))
         if key == frontend_row.ROW:
             phases = frontend_row.phase_table({'Kova': samples['native'], 'Zig ReleaseFast': samples['zig']})
         delta = f'{(rss["native"] - rss["clang"]) / 1024:+.2f}' if rss['clang'] is not None else '—'
@@ -230,13 +234,17 @@ def render(data, targets=None):
         '**Kova via C** is the same Kova programs compiled to C by Kova\'s earlier back end and then by Clang `-O2`, '
         'captured once ([frozen C reference](README.md#frozen-c-reference), not published, so its figures reproduce only '
         'where it is present): runtime rows run the captured executables, and build rows replay the captured Clang steps. '
-        '**Hand-written C** (Clang `-O2`), **Go** and **Rust** are ports of the same programs to those languages.',
+        '**Hand-written C** (Clang `-O2`), **Go** and **Rust** are ports of the same programs to those languages.'
+        + (' **Kova checks off** is the same Kova program built with `checks = false`. The ratio shows the CPU '
+           'time effect of disabling compiler-inserted checks, including overflow and bounds checks.'
+           if show_unchecked else ''),
         *(['† marks a workload whose Kova source was edited after its Kova via C capture: there the Kova via C figures '
            'come from the earlier source, and both pass the same output check. The edits are listed under '
            '[Edits since the C capture](#edits-since-the-c-capture).'] if edits else []),
         '## Runtime CPU time',
         'CPU time is user plus system time. Lox zoo batch CPU is per operation; other times are per input.',
-        table('Workload / input,Kova CPU,Kova via C,Go,Rust' + (',Hand-written C (Clang -O2)' if show_c else '')
+        table('Workload / input,Kova CPU' + (',Kova checks off' if show_unchecked else '') + ',Kova via C,Go,Rust'
+              + (',Hand-written C (Clang -O2)' if show_c else '')
               + (',Zig ReleaseFast' if show_zig else ''), runtime),
         *phases,
         '## Build cost',

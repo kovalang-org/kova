@@ -74,6 +74,9 @@ STANDALONE_OUTPUTS = {
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
     STANDALONE_PACKAGES.setdefault(key.split('/')[0].removesuffix('-main'), []).append(key)
+# Workloads that also measure the same Kova package with release checks off.
+UNCHECKED = ('int_loops',)
+UNCHECKED_LANE = 'kova-unchecked'
 # Workloads with a live handwritten C runtime target: aim, maximum (Kova CPU / C CPU).
 C_CPU_TARGETS = {'raytrace-main': (1.5, 2.0)}
 LOX_INPUTS = ('binary_trees', 'equality', 'fib', 'instantiation', 'invocation', 'method_call',
@@ -483,7 +486,8 @@ def marked(name, changed):
 def lane_name(lane):
     """A lane as reports name it. The frozen reference's key, `clang`, would read as C: it is Kova's own programs,
     compiled to C by Kova's earlier back end and then by Clang."""
-    names = {'clang': 'Kova via C', 'zig': 'Zig ReleaseFast', 'cpp': 'C++', 'zig-port': 'Zig ReleaseSafe'}
+    names = {'clang': 'Kova via C', 'zig': 'Zig ReleaseFast', 'cpp': 'C++', 'zig-port': 'Zig ReleaseSafe',
+             UNCHECKED_LANE: 'Kova checks off'}
     return names.get(lane, lane)
 
 
@@ -493,6 +497,51 @@ def runtime(kova):
 
 def matched_runtime(kova):
     return {name: digest(runtime(kova) / name) for name in MATCHED_RUNTIME}
+
+
+def unchecked_package(src, dest):
+    """Copy the package afresh, changing only the release check setting and rebasing local dependency paths."""
+    home = src.resolve()
+    scratch = dest.resolve()
+    if scratch.is_relative_to(home):
+        raise ValueError('the checks off copy needs a run directory outside the source package')
+    prefix = os.path.relpath(home, scratch)
+    manifest = src / 'kova.toml'
+    lines = manifest.read_bytes().decode().split('\n')
+    table = release_at = None
+    set_checks = False
+    for i, line in enumerate(lines):
+        text = line.rstrip('\r')
+        if header := re.fullmatch(r'[ \t]*\[([^\]]+)\][ \t]*(?:#.*)?', text):
+            table = header[1].strip(' \t')
+            if table == 'release':
+                release_at = i
+        elif table == 'deps':
+            # Kova path dependencies have one field on one line. Keep their paths relative to the original package,
+            # including dependencies inside it: a dependency's own relative paths then still resolve from its home.
+            dep = re.match(r'[ \t]*[\w-]+[ \t]*=[ \t]*\{[ \t]*path[ \t]*=[ \t]*"([^"\r\n]+)"', text)
+            if dep and not Path(dep[1]).is_absolute():
+                if any(c in prefix for c in '"\r\n'):
+                    raise ValueError(f'{manifest}: cannot rebase a dependency path through {prefix!r}')
+                lines[i] = line[:dep.start(1)] + prefix + '/' + line[dep.start(1):]
+        elif table == 'release':
+            checks = re.fullmatch(r'[ \t]*checks[ \t]*=[ \t]*(true|false)[ \t]*(?:#.*)?', text)
+            if checks:
+                if checks[1] == 'false':
+                    raise ValueError(f'{manifest} already disables release checks')
+                lines[i] = line[:checks.start(1)] + 'false' + line[checks.end(1):]
+                set_checks = True
+    if release_at is None:
+        if lines[-1]:
+            lines.append('')
+        lines.extend(('[release]', 'checks = false', ''))
+    elif not set_checks:
+        lines.insert(release_at + 1, 'checks = false')
+    shutil.copytree(src, dest, symlinks=True, ignore=shutil.ignore_patterns('kova-out'))
+    copied = dest / manifest.name
+    copied.unlink()  # Never write through a copied symlink.
+    copied.write_bytes('\n'.join(lines).encode())
+    return dest
 
 
 def reference_source(package, lane):
@@ -656,7 +705,7 @@ def prepare_lanes(out, package, graph, m, lanes, errors, excluded, kova, wanted)
     seed = m['hash_entropy']['bytes'] if graph else None
     hashed = bool(graph and m['graphs'][graph]['clang']['hash_return_address'] is not None)
     if hashed:
-        for lane in ('native', 'base'):
+        for lane in ('native', UNCHECKED_LANE, 'base'):
             if lane in lanes:
                 lanes[lane].update(seed=seed, entropy='getrandom8')
     for lane in wanted:
@@ -842,7 +891,7 @@ def oracle(a, lane, output):
         # Every program prints the checksum except a Kova main that checks it inside the program and prints
         # nothing: the captured build's, a base revision's from before its main printed, and today's json and set.
         want = f"{a['checksum']}\n"
-        checks_itself = lane in ('base', *C_LANES) or (a['graph'] in QUIET_MAINS and lane == 'native')
+        checks_itself = lane in ('base', *C_LANES) or (a['graph'] in QUIET_MAINS and lane in ('native', UNCHECKED_LANE))
         if text == want or (text == '' and checks_itself):
             return CHECKSUM_WORK[a['graph'].removesuffix('-main')]
         if lane == 'c-handwritten':

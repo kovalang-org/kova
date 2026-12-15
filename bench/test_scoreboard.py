@@ -172,7 +172,7 @@ class ScoreboardTest(unittest.TestCase):
     def test_oracles(self):
         row = dict(kind='quiet', graph='map-main', checksum=25154809613445)
         self.assertEqual(inputs.oracle(row, 'native', b'25154809613445\n'), 9_000_000)
-        for lane, output in (('native', b'1\n'), ('native', b''), ('new', b'')):
+        for lane, output in (('native', b'1\n'), ('native', b''), ('new', b''), (inputs.UNCHECKED_LANE, b'')):
             with self.assertRaisesRegex(ValueError, 'failed quiet oracle'):
                 inputs.oracle(row, lane, output)
         # The captured build and an older base revision check the checksum inside the program; so do today's set and
@@ -180,7 +180,8 @@ class ScoreboardTest(unittest.TestCase):
         for lane in ('clang', 'matched', 'base'):
             self.assertEqual(inputs.oracle(row, lane, b''), 9_000_000)
         set_row = dict(kind='quiet', graph='set-main', checksum=2000000)
-        self.assertEqual(inputs.oracle(set_row, 'native', b''), 9_000_000)
+        for lane in ('native', inputs.UNCHECKED_LANE):
+            self.assertEqual(inputs.oracle(set_row, lane, b''), 9_000_000)
         self.assertEqual(inputs.oracle(row, 'go', b'25154809613445\n'), 9_000_000)
         self.assertEqual(inputs.oracle(row, 'c-handwritten', b'25154809613445\n'), 9_000_000)
         with self.assertRaisesRegex(inputs.NotComparable, 'differs from scoreboard'):
@@ -229,17 +230,75 @@ class ScoreboardTest(unittest.TestCase):
                 for name in inputs.STANDALONE_PACKAGES:
                     lanes = prep['packages'][name]['lanes']
                     ports = ['zig'] if name == 'frontend' else ['c-handwritten'] * (name in inputs.HANDWRITTEN) + ['go', 'rust']
-                    self.assertEqual(list(lanes), ['native', 'base'] if pair else ['native', *ports])
+                    unchecked = [inputs.UNCHECKED_LANE] * (name in inputs.UNCHECKED)
+                    self.assertEqual(list(lanes), ['native', 'base'] if pair else ['native', *unchecked, *ports])
                     self.assertEqual(prep['packages'][name]['errors'], {})
+                    for field in ('keys', 'cached'):
+                        self.assertNotIn('native', prep['packages'][name][field])
+                        self.assertNotIn(inputs.UNCHECKED_LANE, prep['packages'][name][field])
                     build_ports = [lane for lane in ports if lane in board.build_cost.PORTS]
                     self.assertEqual(list(prep['build_rows'][name]['lanes']),
                                      ['native', 'base'] if pair else ['native', *build_ports])
+            # The checks off lane builds a copy of the package whose manifest turns checks off.
+            built = {call.args[3]: call.args[2] for call in board.native.call_args_list
+                     if call.args[0].name == inputs.UNCHECKED_LANE}
+            self.assertEqual(set(built), set(inputs.UNCHECKED))
+            for name, copy in built.items():
+                self.assertEqual((copy / 'kova.toml').read_text(),
+                                 (inputs.BENCH / name / 'kova/kova.toml').read_text() + '\n[release]\nchecks = false\n')
+                self.assertEqual(inputs.file_hashes(copy, '*.kova'), inputs.file_hashes(inputs.BENCH / name / 'kova', '*.kova'))
+            # Never in a headline run.
+            with mock.patch.object(board.headline_summary, 'provenance', return_value=None):
+                prep = board.prepare(Path(d) / 'headline', dict(conf, pair=None, headline=True))
+            for name in inputs.UNCHECKED:
+                self.assertNotIn(inputs.UNCHECKED_LANE, prep['packages'][name]['lanes'])
             frozen.assert_not_called()
             seed_rust.assert_not_called()
             # A registered C port whose directory is gone fails its lane; it is not dropped.
             with mock.patch.object(inputs, 'reference_source', return_value=None):
                 prep = board.prepare(Path(d) / 'missing', dict(conf, only=['raytrace-main'], pair=None))
             self.assertEqual(set(prep['packages']['raytrace']['errors']), {'c-handwritten', 'go', 'rust'})
+
+    def test_checks_off_copy_keeps_dependencies_and_uses_fresh_sources(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            src, dep = root / 'checkout/pkg', root / 'checkout/shared/dep'
+            src.mkdir(parents=True)
+            dep.mkdir(parents=True)
+            manifest = 'name = "pkg"\nversion = "0.1.0"\n[ deps ] # local libraries\n'
+            (src / 'kova.toml').write_text(manifest + 'dep = { path = "../shared/dep" } # sibling\n')
+            (src / 'kova-out').mkdir()
+            (src / 'kova-out/pkg').write_text('old build')
+            main = src / 'main.kova'
+            for revision in ('old', 'new'):
+                main.write_text(revision)
+                copy = inputs.unchecked_package(src, root / 'runs' / revision / 'unchecked-source')
+                copied = (copy / 'kova.toml').read_text()
+                self.assertTrue(copied.startswith(manifest))
+                path = copied.split('path = "', 1)[1].split('"', 1)[0]
+                self.assertFalse(Path(path).is_absolute())
+                self.assertEqual((copy / path).resolve(strict=True), dep.resolve())
+                self.assertTrue(copied.endswith('[release]\nchecks = false\n'))
+                self.assertEqual((copy / main.name).read_text(), revision)
+                self.assertFalse((copy / 'kova-out').exists())
+            self.assertEqual((src / 'kova.toml').read_text(), manifest + 'dep = { path = "../shared/dep" } # sibling\n')
+
+    def test_checks_off_copy_preserves_existing_release_table(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / 'pkg'
+            src.mkdir()
+            manifest = src / 'kova.toml'
+            settings = 'name = "pkg"\nversion = "0.1.0"\n[ release ] # build settings\n'
+            manifest.write_text(settings + 'checks = true # default\n')
+            copy = inputs.unchecked_package(src, root / 'out')
+            self.assertEqual((copy / manifest.name).read_text(), settings + 'checks = false # default\n')
+            manifest.write_text(settings + '\n[deps]\n')
+            copy = inputs.unchecked_package(src, root / 'default')
+            self.assertEqual((copy / manifest.name).read_text(), settings + 'checks = false\n\n[deps]\n')
+            manifest.write_text(settings + 'checks = false\n')
+            with self.assertRaisesRegex(ValueError, 'already disables release checks'):
+                inputs.unchecked_package(src, root / 'another')
 
     def test_rows_read_the_in_tree_copy_without_the_frozen_archive(self):
         # Not published: only what needs it stops, saying so, with no fetch command.
@@ -679,12 +738,16 @@ class ScoreboardTest(unittest.TestCase):
             loc=dict(errors={'source': refused}, excluded={}, lanes={}, live={}, drift={},
                      cached={'go': {'loc': dict(date='2026-12-01', samples=[go])}}),
             n=dict(errors={'native': 'build failed'}, excluded={}, lanes={'clang': {}}, cached={}, live={}, drift={}))
+        prep['packages']['p']['lanes'][inputs.UNCHECKED_LANE] = {}
+        r['errors'][inputs.UNCHECKED_LANE] = 'output failed checksum oracle'
         empty = dict(samples=[], checks={}, errors={}, excluded={})
         report = board.report(dict(config=conf, prepare=prep, results={'loc': empty, 'n': r, 'r': r},
                                    mode='shared'), None)
         self.assertIn(f'### loc\n\nrefused: source: {refused}\n\n### n', report)
         self.assertIn(f'| loc | source | {refused} |', report)
         self.assertIn('| n | native | build failed |', report)
+        self.assertIn('| r | Kova checks off | output failed checksum oracle |', report)
+        self.assertIn('| Kova checks off | — | 0 |', report)
         self.assertIn('| Kova via C | pass | 1 | 4 | 4.000 [4.000, 4.000] | — |', report)
         self.assertIn('### r', report)
         # An allowed drift runs and labels the row beside its ratios.
@@ -709,7 +772,8 @@ class ScoreboardTest(unittest.TestCase):
         key = lambda lane, **kw: references.runtime_key(lane, dict(tools, **kw), 'm', board.reference_info('sort', lane))
         entry = lambda key: dict(key=key, rows={'sort-main': dict(date='2026-12-01', samples=[])})
         cache = dict(runtime={'sort': {'clang': entry(key('clang')), 'c-handwritten': entry(key('c-handwritten')),
-                                       'go': entry(key('go', go='older')), 'matched': entry({})}}, build={})
+                                       'go': entry(key('go', go='older')), 'matched': entry({}),
+                                       'native': entry(key('clang')), inputs.UNCHECKED_LANE: entry(key('clang'))}}, build={})
         conf = dict(pair=None, full=False)
         wanted, refs = board.runtime_references('sort', ['sort-main'], conf, tools, 'm', cache)
         self.assertEqual(wanted, ['clang', 'matched', 'go', 'rust'])
