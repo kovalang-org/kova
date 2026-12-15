@@ -156,7 +156,8 @@ class BaselinePairTest(unittest.TestCase):
             self.assertEqual(actions[key], dict(action=bp.inputs.action(None, None, key), seed={}))
 
     def test_standalone_workloads_unpaired_when_base_predates_required_features(self):
-        for name, modes in (('string_keys', ('count', 'sort')), ('output_volume', ('lines', 'fasta', 'print'))):
+        for name, modes in (('string_keys', ('count', 'sort')), ('output_volume', ('lines', 'fasta', 'print')),
+                            ('ownership_churn', ('nested', 'records'))):
             with self.subTest(name=name):
                 rows = [f'{name}/{mode}' for mode in modes]
                 self.assertEqual(bp.selection([name]), (rows, [name]))

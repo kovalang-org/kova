@@ -51,6 +51,7 @@ NEEDS = {
     'num_text': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`String.append`'),
     'string_keys': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', 'growable `String` and `sort_by`'),
     'output_volume': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`BufferedWriter` and formatting options'),
+    'ownership_churn': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', 'growable `String`'),
     'frontend': ('8847a3f42b9d14556a4a38f3806af294e24426d5', 'the earliest compiler verified on the front-end port'),
 }
 # Compare spellings without rewriting the sources each compiler actually builds.

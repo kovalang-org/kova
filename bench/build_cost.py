@@ -57,6 +57,7 @@ KOVA_EDITS = {
     'index_loops': ('src/main.kova', 'const PAIRS: usize = 10', 'const PAIRS: usize = 11'),
     'string_keys': ('src/main.kova', 'const SORT_PASSES: usize = 8', 'const SORT_PASSES: usize = 10'),
     'output_volume': ('src/main.kova', 'const PRINT_LINES: usize = 1_000_000', 'const PRINT_LINES: usize = 1_000_001'),
+    'ownership_churn': ('src/main.kova', 'const PASSES: usize = 100', 'const PASSES: usize = 101'),
     'frontend': ('src/main.kova', 'usize(u32.MAX)', 'usize(u32.MAX - 1)'),
     'lox': ('src/interpreter.kova', 'Io) Value!Fault {\n    if id == 0 {', 'Io) Value!Fault {\n    if id < 1 {'),
     'loc': ('src/main.kova', 'name == "zig-out"', 'name == "zig-result"'),

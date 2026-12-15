@@ -1,0 +1,316 @@
+import std
+import std::stderr
+import std::stdout
+import std::time
+
+const SEED: u32 = 2463534242
+const OFFSET: u64 = 14695981039346656037
+const KEYS: usize = 50_000
+const BATCHES: usize = 12
+const ITEMS: usize = 4
+const WORD_LEN: usize = 12
+const ROWS: usize = 32_768
+const PASSES: usize = 100
+const REJECTED: u64 = 11400714819323198485
+
+type Picks = [ITEMS]usize
+
+fn next(state: mut u32) u32 {
+    state.* ^= state << 13
+    state.* ^= state >> 17
+    state.* ^= state << 5
+    return state
+}
+
+fn mix(hash: u64, value: u64) u64 {
+    return (hash ^ value) *% 1099511628211
+}
+
+fn hash_word(hash: u64, word: String) u64 {
+    var h: u64 = hash
+    for b in word.bytes() {
+        h = mix(h, u64(b))
+    }
+    return h
+}
+
+fn vocabulary(state: mut u32, digest: mut u64) List<String> {
+    var pool = List<String>.new()
+    pool->reserve(KEYS)
+    for rank in 0..<KEYS {
+        var code: usize = rank
+        var word = ""
+        word->reserve(WORD_LEN)
+        for _ in 0..<4 {
+            word->push('a' + u8(code % 26))
+            code /= 26
+        }
+        for _ in 4..<WORD_LEN {
+            word->push('a' + u8(next(mut state) % 26))
+        }
+        digest.* = hash_word(digest, word)
+        pool->push(own word)
+    }
+    return pool
+}
+
+fn selections(state: mut u32, digest: mut u64) List<Picks> {
+    var input = List<Picks>.new()
+    input->reserve(BATCHES * KEYS)
+    for _ in 0..<(BATCHES * KEYS) {
+        var picks = Picks.filled(0)
+        for i in mut picks {
+            i.* = usize(next(mut state)) % KEYS
+            digest.* = mix(digest, u64(i))
+        }
+        input->push(picks)
+    }
+    return input
+}
+
+fn build_map(pool: []String, picks: []Picks) Map<String, List<String>> {
+    var map = Map<String, List<String>>.new()
+    map->reserve(picks.len())
+    for i, row in picks {
+        var items = List<String>.new()
+        items->reserve(ITEMS)
+        for k in row {
+            items->push(pool[k].clone())
+        }
+        map->put(pool[i].clone(), own items)
+    }
+    return map
+}
+
+fn read_map(map: Map<String, List<String>>) u64 {
+    var result: u64 = 0
+    for entry in map.entries() {
+        var hash: u64 = hash_word(OFFSET, entry.key)
+        for word in entry.value {
+            hash = hash_word(hash, word)
+        }
+        result +%= hash
+    }
+    return result
+}
+
+struct Batch {
+    result: u64,
+    build: i64,
+    read: i64,
+    dropping: std::Instant,
+}
+
+fn nested_pass(pool: []String, picks: []Picks, io: std::Io) Batch {
+    let before: std::Instant = time::monotonic(io)
+    let map: Map<String, List<String>> = build_map(pool, picks)
+    let built: std::Instant = time::monotonic(io)
+    let result: u64 = read_map(map)
+    let dropping: std::Instant = time::monotonic(io)
+    return Batch{
+        result: result,
+        build: (built - before) / 1ns,
+        read: (dropping - built) / 1ns,
+        dropping: dropping,
+    }
+}
+
+fn nested(io: std::Io) !std::IoError {
+    var state: u32 = SEED
+    var digest: u64 = OFFSET
+    let pool: List<String> = vocabulary(mut state, mut digest)
+    let picks: List<Picks> = selections(mut state, mut digest)
+    var build: i64 = 0
+    var read: i64 = 0
+    var drop_nanos: i64 = 0
+    var result: u64 = 0
+    let start: std::Instant = time::monotonic(io)
+    for batch in 0..<BATCHES {
+        let pass: Batch = nested_pass(pool, picks[(batch * KEYS)..<((batch + 1) * KEYS)], io)
+        drop_nanos += (time::monotonic(io) - pass.dropping) / 1ns
+        build += pass.build
+        read += pass.read
+        result +%= pass.result
+    }
+    let elapsed: i64 = (time::monotonic(io) - start) / 1ns
+    try stdout::print("${digest} ${result} ${elapsed} ${build} ${read} ${drop_nanos}\n", io)
+}
+
+interface Payload {
+    fn (p: mut Self)->fill(state: mut u32, digest: mut u64)
+    fn (p: Self).len() u32
+    fn (p: Self).sample(index: u32) u64
+}
+
+struct Small implements Payload {
+    words: [7]u64,
+}
+
+struct Medium implements Payload {
+    words: [15]u64,
+}
+
+struct Large implements Payload {
+    words: [31]u64,
+}
+
+fn (p: mut Small)->fill(state: mut u32, digest: mut u64) {
+    fill_words(mut p.words, mut state, mut digest)
+}
+
+fn (p: mut Medium)->fill(state: mut u32, digest: mut u64) {
+    fill_words(mut p.words, mut state, mut digest)
+}
+
+fn (p: mut Large)->fill(state: mut u32, digest: mut u64) {
+    fill_words(mut p.words, mut state, mut digest)
+}
+
+fn (p: Small).sample(index: u32) u64 {
+    return p.words[usize(index)]
+}
+
+fn (p: Small).len() u32 {
+    return u32(p.words.len())
+}
+
+fn (p: Medium).sample(index: u32) u64 {
+    return p.words[usize(index)]
+}
+
+fn (p: Medium).len() u32 {
+    return u32(p.words.len())
+}
+
+fn (p: Large).sample(index: u32) u64 {
+    return p.words[usize(index)]
+}
+
+fn (p: Large).len() u32 {
+    return u32(p.words.len())
+}
+
+struct Record<T> {
+    code: u32,
+    index: u32,
+    payload: T,
+}
+
+enum ParseError implements std::Error {
+    MissingCode,
+}
+
+fn (r: Record<T: std::Clone>).decode() ?Record<T> {
+    if (r.code & 31) == 0 {
+        return null
+    }
+    return Record<T>{ code: r.code >> 5, index: r.index, payload: r.payload.clone() }
+}
+
+fn (r: Record<T: std::Clone>).parse() Record<T>!ParseError {
+    let decoded: ?Record<T> = r.decode()
+    if decoded == null {
+        return ParseError.MissingCode
+    }
+    return decoded
+}
+
+fn (r: Record<T: std::Clone>).normalize() Record<T>!ParseError {
+    var row: Record<T> = try r.parse()
+    row.code ^= row.code >> 11
+    return row
+}
+
+fn (r: Record<T: std::Clone>).translate() Record<T>!ParseError {
+    var row: Record<T> = try r.normalize()
+    row.code ^= row.code << 7
+    return row
+}
+
+fn (r: Record<T: std::Clone>).prepare() Record<T>!ParseError {
+    var row: Record<T> = try r.translate()
+    row.code ^= row.code >> 3
+    return row
+}
+
+fn fill_words(words: mut []u64, state: mut u32, digest: mut u64) {
+    for word in mut words {
+        word.* = u64(next(mut state))
+        digest.* = mix(digest, word)
+    }
+}
+
+fn record_input<T: Payload & std::Clone>(
+    blank: T,
+    state: mut u32,
+    digest: mut u64,
+) List<Record<T>> {
+    var rows = List<Record<T>>.new()
+    rows->reserve(ROWS)
+    let width: u32 = blank.len()
+    for _ in 0..<ROWS {
+        let code: u32 = next(mut state)
+        let index: u32 = code % width
+        digest.* = mix(mix(digest, u64(code)), u64(index))
+        var payload: T = blank.clone()
+        payload->fill(mut state, mut digest)
+        rows->push(Record<T>{ code: code, index: index, payload: own payload })
+    }
+    return rows
+}
+
+fn (r: Record<T: Payload>).checksum() u64 {
+    return u64(r.code) ^ r.payload.sample(r.index)
+}
+
+fn fold_records<T: Payload & std::Clone>(input: []Record<T>) u64 {
+    var sum: u64 = 0
+    for _ in 0..<PASSES {
+        for r in input {
+            let row: Record<T>!ParseError = r.prepare()
+            if row.error != null {
+                sum +%= REJECTED
+                continue
+            }
+            sum +%= row.checksum()
+        }
+    }
+    return sum
+}
+
+fn records(io: std::Io) !std::IoError {
+    var state: u32 = SEED
+    var digest: u64 = OFFSET
+    let small: List<Record<Small>> = record_input(
+        Small{ words: [7]u64.filled(0) },
+        mut state,
+        mut digest,
+    )
+    let medium: List<Record<Medium>> = record_input(
+        Medium{ words: [15]u64.filled(0) },
+        mut state,
+        mut digest,
+    )
+    let large: List<Record<Large>> = record_input(
+        Large{ words: [31]u64.filled(0) },
+        mut state,
+        mut digest,
+    )
+    let start: std::Instant = time::monotonic(io)
+    let result: u64 = fold_records(small) +% fold_records(medium) +% fold_records(large)
+    let elapsed: i64 = (time::monotonic(io) - start) / 1ns
+    try stdout::print("${digest} ${result} ${elapsed}\n", io)
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 2 || (args[1] != "nested" && args[1] != "records") {
+        stderr::print("usage: ownership_churn nested|records\n", io)
+        return 2
+    }
+    if args[1] == "nested" {
+        try nested(io)
+    } else {
+        try records(io)
+    }
+    return 0
+}

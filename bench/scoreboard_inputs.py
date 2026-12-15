@@ -86,6 +86,11 @@ STANDALONE_OUTPUTS = {
        for kernel, size, digest in (('lines', 165_000_000, 8894571510148746608),
                                     ('fasta', 255_852_544, 16347611707032679532),
                                     ('print', 12_000_000, 6923735972753133104))},
+    # Input and result digests precede the elapsed time; work is entries built or records attempted.
+    'ownership_churn/nested': dict(kind='timed-checksum', argv=['nested'], times=4, work=12 * 50_000,
+                                   checksum='13416470938677027593 1172364563467615458'),
+    'ownership_churn/records': dict(kind='timed-checksum', argv=['records'], work=3 * 32_768 * 100,
+                                    checksum='9944445185867953536 18424693843957646268'),
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
@@ -122,6 +127,7 @@ HANDWRITTEN = {
     'index_loops': 'b29c54164c052079b665bf5a28b6038490d295da2c37fe30eb0a9946ea4549be',
     'string_keys': '55cce710ac033f55822289bdadd543f8e29a1a75db2597ae45fcc1bdb57424c5',
     'output_volume': '3614583c88b47be14e1db4d3bf5f33054903eaa5172fd1a474488b06d4eecdc8',
+    'ownership_churn': '38ea2e4c85e49ab6fd746ee16ae3667dc5c109a0b3f2083b3ba55db070da9558',
 }
 # Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
 # for a newer CPU.

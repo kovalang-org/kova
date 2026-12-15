@@ -51,7 +51,9 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual(targets.BUILDS.count('byte_hash'), 1)
         self.assertIn('frontend', targets.ROWS)
         self.assertEqual(targets.BUILDS.count('frontend'), 1)
-        self.assertEqual(len(targets.FULL_ROWS), 55)
+        self.assertTrue({'ownership_churn/nested', 'ownership_churn/records'} <= set(targets.ROWS))
+        self.assertEqual(targets.BUILDS.count('ownership_churn'), 1)
+        self.assertEqual(len(targets.FULL_ROWS), 57)
 
     def test_row_warms_each_lane_then_rotates_and_repeats_over_spread(self):
         calls, cpu = [], iter([100, 100, 100, 100, 110, 100, 100, 100, 100, 100, 100, 100])

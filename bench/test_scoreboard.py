@@ -147,9 +147,9 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 59)
+        self.assertEqual(len(rows), 61)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 45)
+        self.assertEqual(len(quick), 47)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
@@ -157,7 +157,8 @@ class ScoreboardTest(unittest.TestCase):
                       *(f'int_loops/{k}' for k in ('sum', 'dot', 'histogram', 'prefix', 'adler')),
                       *(f'index_loops/{k}' for k in ('edit', 'life', 'bfs')),
                       'string_keys/count', 'string_keys/sort',
-                      'output_volume/lines', 'output_volume/fasta', 'output_volume/print'}
+                      'output_volume/lines', 'output_volume/fasta', 'output_volume/print',
+                      'ownership_churn/nested', 'ownership_churn/records'}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
