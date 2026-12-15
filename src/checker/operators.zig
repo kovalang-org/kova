@@ -584,7 +584,7 @@ fn parseCall(c: *Checker, e: *const ast.Expr, t: Type) !?Method {
     }
     if (decimal and try parse_radix.prefix(c, e, arg, t)) return null;
     if (t == .f64) if (try math_habits.parseConstant(c, e, arg)) return null;
-    if (t == .f64) return .{ .value = try c.new(t.optional(), .{ .parse = .{ .text = v, .loc = c.loc(e.start) } }) };
+    if (t == .f64) return .{ .value = try c.new(t.optional(), .{ .parse = v }) };
     // An integer type's is `std`'s, `fn u32.parse(text: String) ?u32` (`std/string.kova`),
     // and so is `f32`'s (`std/f32.kova`), called with the text checked here.
     return .{ .call = try numberBuiltinCall(c, e, t, v) orelse return null };

@@ -636,7 +636,7 @@ const Builder = struct {
                 try b.borrowOperand(w, e.seed);
             },
             .str_len, .str_bytes, .bytes_str, .as_slice, .array_slice => |e| try b.borrowOperand(w, e),
-            .parse => |e| try b.borrowOperand(w, e.text),
+            .parse => |text| try b.borrowOperand(w, text),
             .list_index => |e| {
                 try b.borrowOperand(w, e.object);
                 try w.of(e.at);

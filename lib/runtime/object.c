@@ -178,7 +178,7 @@ KOVA_NATIVE_SUM(int64_t, i64)
 KOVA_NATIVE_SUM(ptrdiff_t, isize)
 #undef KOVA_NATIVE_SUM
 
-KOVA_RT double kova_native_parse_f64(const kova_string *s, const char *at) { return kova_parse_f64(*s, at); }
+KOVA_RT double kova_native_parse_f64(const kova_string *s) { return kova_parse_f64(*s); }
 
 // Every free native code makes: the same heap as kova_alloc and kova_resize.
 KOVA_RT void kova_free_alloc(void *p) { free(p); }

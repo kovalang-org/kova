@@ -3460,9 +3460,9 @@ const Translate = struct {
                 try t.formatValue(out.repr.backing, value, t.cursor.body.temporaryHome(operand) != null, .{}, null, &f.loc);
                 break :blk .unit;
             },
-            .parse => |p| blk: {
-                const text = try t.expr(p.text);
-                break :blk .{ .object = try Text.parseFloat(&t.g, t.p.module.typeDecls(), fact.type, text, try t.siteValue(p.loc)) };
+            .parse => |operand| blk: {
+                const text = try t.expr(operand);
+                break :blk .{ .object = try Text.parseFloat(&t.g, t.p.module.typeDecls(), fact.type, text) };
             },
             .checked_convert => |operand| blk: {
                 const value = try t.operandLane(operand);

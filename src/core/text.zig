@@ -242,8 +242,8 @@ pub fn format(g: *G.Graph, types: Types, out: G.Value, value: V.Value, how: Reci
     }
 }
 
-pub fn parseFloat(g: *G.Graph, types: Types, dest: F.ValueTypeId, text: V.Value, at: G.Value) Error!V.Home {
-    const value = try g.emit(.f64, .{ .runtime_call = .{ .callee = .parse_f64, .args = try g.a.dupe(G.Value, &.{ V.address(text), at }) } });
+pub fn parseFloat(g: *G.Graph, types: Types, dest: F.ValueTypeId, text: V.Value) Error!V.Home {
+    const value = try g.emit(.f64, .{ .runtime_call = .{ .callee = .parse_f64, .args = try g.a.dupe(G.Value, &.{V.address(text)}) } });
     // The runtime's NaN is a failed parse, not a present floating payload.
     const present = try g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ value, value } } });
     return V.optionalLane(g, types, dest, .{ .condition = present }, .{ .value = value });

@@ -2052,10 +2052,9 @@ pub const Expr = struct {
         /// of a copy of it held for the call.
         borrowed_slice: *Expr,
         /// `f64.parse(text)`: the value of `text`, a `String`, as a `?f64`, null when it is
-        /// no number of the grammar or rounds to an infinity. Running out of memory for a
-        /// copy of a long text panics at `loc`. An integer type's `parse` is `std`'s
-        /// (`std/string.kova`).
-        parse: struct { text: *Expr, loc: Loc },
+        /// no number of the grammar or rounds to an infinity. An integer type's `parse` is
+        /// `std`'s (`std/string.kova`).
+        parse: *Expr,
         /// `T.checked(operand)`, of a number: the optional `type` of the integer `T`, null
         /// where the conversion `T(operand)` would fail its check.
         checked_convert: *Expr,

@@ -109,7 +109,7 @@ pub fn shape(rt: G.Runtime) G.Shape {
         .text_pad, .text_pad_columns => .{ &.{ .ptr, G.word, G.word, V.signed32, .ptr, G.word }, null },
         .text_pad_zeros => .{ &.{ .ptr, G.word, G.word, G.word }, null },
         .text_plus, .text_pretty => .{ &.{ .ptr, G.word }, null },
-        .parse_f64 => .{ &.{ .ptr, .ptr }, .f64 },
+        .parse_f64 => .{ &.{.ptr}, .f64 },
         .rem_f32 => .{ &.{ .f32, .f32 }, .f32 },
         .rem_f64 => .{ &.{ .f64, .f64 }, .f64 },
         .text_u64 => .{ &.{ .ptr, G.word }, null },
