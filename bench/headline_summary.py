@@ -10,8 +10,9 @@ from common import chosen, memory, stalls, uptime
 from references import cpu_model
 import scoreboard_inputs as inputs
 
-# One row per workload: the single-input programs with a qualified hand-written C port.
-ROWS = tuple(keys[0] for _, name, keys in inputs.packages() if len(keys) == 1 and name in inputs.HANDWRITTEN)
+# One row per workload: the single-input `*-main` programs with a qualified hand-written C port.
+ROWS = tuple(keys[0] for _, name, keys in inputs.packages()
+             if keys == [f'{name}-main'] and name in inputs.HANDWRITTEN)
 LANES = ('native', 'c-handwritten', 'cpp', 'rust', 'zig-port', 'go')
 NAMES = {'native': 'Kova', 'c-handwritten': 'C', 'cpp': 'C++', 'rust': 'Rust', 'zig-port': 'Zig', 'go': 'Go'}
 # The lanes of a receipt that doesn't list its own (config `lanes`): one from before C++ and Zig joined.

@@ -170,6 +170,14 @@ class BaselinePairTest(unittest.TestCase):
                     skipped, runtime, builds = bp.unpaired(conf)
                 self.assertEqual((list(skipped), runtime, builds), ([name], [], []))
 
+    def test_startup_rows_unpaired_when_base_predates_required_features(self):
+        rows = ['startup/hello', 'startup/cli']
+        names = ['startup_hello', 'startup_cli']
+        self.assertEqual(bp.selection(['startup']), (rows, []))
+        with patch.object(bp, 'predates', return_value=True):
+            skipped, runtime, builds = bp.unpaired(dict(config(), rows=rows, builds=names))
+        self.assertEqual((list(skipped), runtime, builds), (names, [], []))
+
     def test_release_cpu_weights_each_program_once_and_excludes_build_scale(self):
         with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
             out = Path(folder)
@@ -284,6 +292,8 @@ class BaselinePairTest(unittest.TestCase):
 
     def test_other_base_revision_builds_its_own_sources(self):
         names = ['raytrace', 'nbody', 'spectralnorm', 'mandelbrot']
+        rows = [f'{name}-main' for name in names] + ['startup/cli']
+        names.append('startup_cli')
         archived = {}
 
         def archive(dest, rev, paths):
@@ -292,17 +302,19 @@ class BaselinePairTest(unittest.TestCase):
                 if path.endswith('/kova'):
                     bp.build_cost.stage(bp.ROOT / path, dest / path, ('**/*.kova', 'kova.toml'))
 
-        conf = dict(config(), rows=[f'{name}-main' for name in names], builds=names)
+        conf = dict(config(), rows=rows, builds=names)
         conf['lanes']['base']['rev'], conf['lanes']['new']['rev'] = 'start', 'candidate'
         with (TemporaryDirectory() as folder, redirect_stdout(io.StringIO()),
               patch.object(bp, 'archive', side_effect=archive), patch.object(bp, 'generator'),
               patch.object(bp, 'present', side_effect=lambda rev, paths: set(paths)),
+              patch.object(bp, 'predates', return_value=False),
               patch.object(bp.inputs, 'build_launcher', return_value={'exe': 'launcher'}),
               patch.object(bp.inputs, 'tools', return_value={}),
               patch.object(bp, 'compile_runtime', return_value='exe') as compile_runtime):
             plan = bp.prepare(Path(folder), conf)
         self.assertEqual(plan['errors'], {})
-        self.assertEqual(archived, {rev: {f'bench/{name}/kova' for name in names} for rev in ('start', 'candidate')})
+        expected = {f'bench/{name}/kova' for name in names[:-1]} | {'bench/startup/cli/kova'}
+        self.assertEqual(archived, dict.fromkeys(('start', 'candidate'), expected))
         self.assertEqual({(call.args[1], call.kwargs['release']) for call in compile_runtime.call_args_list},
                          {(f'/kova/{lane}/bin/kova', release) for lane in bp.LANES for release in (False, True)})
 

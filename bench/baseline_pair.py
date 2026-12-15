@@ -56,6 +56,8 @@ NEEDS = {
     'wide_ints': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', 'writable `List` iteration and wrapping conversions'),
     'unicode_text': ('aeb4b9747bc862d58872cf9985eaea7d417e0a02', '`std::unicode` with `case_fold`, graphemes and width'),
     'math_fns': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`!E` returns and slice `max`'),
+    'startup_hello': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`!E` returns'),
+    'startup_cli': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`std::flags` and `FileReader.read_all`'),
     'frontend': ('8847a3f42b9d14556a4a38f3806af294e24426d5', 'the earliest compiler verified on the front-end port'),
 }
 # Compare spellings without rewriting the sources each compiler actually builds.
@@ -201,19 +203,19 @@ def prepare(out, conf):
     packages.update(name for name in conf['builds'] if name not in build_cost.SIZES)
     # Another base revision builds its own sources of every package it has.
     pinned = BASE_PACKAGE_REVS if lanes['base']['rev'] == BASE_REV else {}
-    own = present(lanes['base']['rev'], [f'bench/{p}/kova' for p in sorted(packages - pinned.keys())])
-    shared = {p for p in packages - pinned.keys() if f'bench/{p}/kova' not in own}
+    paths = {p: f'bench/{inputs.package_dir(p)}/kova' for p in packages}
+    own = present(lanes['base']['rev'], [paths[p] for p in sorted(packages - pinned.keys())])
+    shared = {p for p in packages - pinned.keys() if paths[p] not in own}
     trees, write = {}, {}
     for lane in LANES:
         trees[lane] = out / 'src' / lane
-        paths = [f'bench/{p}/kova' for p in sorted(packages if lane == 'new' else
-                                                  packages - shared - pinned.keys())]
-        archive(trees[lane], lanes[lane]['rev'], ['bench/build_scale/gen.py', *paths])
+        selected = packages if lane == 'new' else packages - shared - pinned.keys()
+        archive(trees[lane], lanes[lane]['rev'], ['bench/build_scale/gen.py', *(paths[p] for p in sorted(selected))])
         write[lane] = generator(lane, trees[lane] / 'bench/build_scale/gen.py')
     for name in sorted(packages & pinned.keys()):
-        archive(trees['base'], pinned[name], [f'bench/{name}/kova'])
-    for name in sorted(packages & shared):
-        path = Path('bench') / name / 'kova'
+        archive(trees['base'], pinned[name], [paths[name]])
+    for name in sorted(shared):
+        path = paths[name]
         build_cost.stage(trees['new'] / path, trees['base'] / path, ('**/*.kova', 'kova.toml'))
     errors = {}
 
@@ -254,7 +256,7 @@ def prepare(out, conf):
             if name in build_cost.SIZES:
                 write[lane](dest, build_cost.SIZES[name], paired_runs.SCALE_SEED)
             else:
-                build_cost.stage(trees[lane] / 'bench' / name / 'kova', dest, ('**/*.kova', 'kova.toml'))
+                build_cost.stage(trees[lane] / paths[name], dest, ('**/*.kova', 'kova.toml'))
             spec = build_cost.KOVA_EDITS.get(name, build_cost.SCALE_EDIT)
             if (dest / spec[0]).read_text().count(spec[1]) != 1:
                 errors[name] = f'{lane}: expected exactly one edit anchor {spec[1]!r} in {spec[0]}'

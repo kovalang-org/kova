@@ -20,6 +20,7 @@ import references
 from regex_logs.generate import generate as generate_log
 import scoreboard_inputs as inputs
 from spills import classify, count_body
+from startup.measure import report as startup_report
 
 
 def setUpModule():
@@ -147,9 +148,9 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 73)
+        self.assertEqual(len(rows), 75)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 59)
+        self.assertEqual(len(quick), 61)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
@@ -162,7 +163,8 @@ class ScoreboardTest(unittest.TestCase):
                       *(f'concurrency/{k}' for k in ('pingpong', 'spawn', 'mapreduce', 'lock')),
                       'wide_ints/pidigits', 'wide_ints/mulhash',
                       'unicode_text/fold', 'unicode_text/graphemes', 'unicode_text/width',
-                      'math_fns/blackscholes', 'math_fns/softmax', 'math_fns/trig'}
+                      'math_fns/blackscholes', 'math_fns/softmax', 'math_fns/trig',
+                      'startup/hello', 'startup/cli'}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
@@ -409,6 +411,36 @@ class ScoreboardTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'failed timed-checksum oracle'):
                         inputs.oracle(row, lane, bad.encode())
 
+    def test_startup_has_separate_programs_and_checks_the_cli_input(self):
+        rows = ['startup/hello', 'startup/cli']
+        self.assertEqual(inputs.select(['startup'], False), rows)
+        packages = {key: (path, name) for path, name, keys in inputs.packages() for key in keys}
+        for key in rows:
+            path, name = packages[key]
+            self.assertEqual(path, inputs.BENCH / key / 'kova')
+            self.assertEqual(inputs.PORT_ENV[name]['go']['GOAMD64'], 'v1')
+            for lane in ('c-handwritten', 'go', 'rust'):
+                self.assertEqual(inputs.reference_source(name, lane).parent, path.parent)
+        self.assertEqual(inputs.action(None, None, rows[0])['argv'], [])
+        with TemporaryDirectory() as d:
+            cli = inputs.action(Path(d), None, rows[1])
+            self.assertEqual(cli['argv'][:2], ['-l', '-w'])
+            fixture = Path(cli['argv'][-1])
+            self.assertEqual(fixture.stat().st_size, 4041)
+            self.assertEqual(inputs.oracle(cli, 'native', b'lines=193 words=770\n'), 1)
+            with self.assertRaisesRegex(ValueError, 'failed checksum oracle'):
+                inputs.oracle(cli, 'native', b'lines=192 words=770\n')
+            fixture.write_bytes(b'wrong input')
+            with self.assertRaises(ValueError):
+                inputs.action(Path(d), None, rows[1])
+
+    def test_startup_reports_unavailable_rss_but_keeps_zero_fault_counts(self):
+        report = startup_report('startup/hello', {
+            'native': (1000, [(125, 100, 128, 22, 0)]),
+            'musl': (2000, [(100, 80, 0, 5, 0), (110, 90, 24, 5, 0), (105, 85, 0, 5, 0)]),
+        })
+        self.assertIn('| C (static musl) | 105 / 110 | 85 / 90 | — / 24 | 5 / 5 | 0 / 0 |', report)
+
     def test_output_volume_discards_payload_and_checks_stderr(self):
         row = inputs.action(None, None, 'output_volume/print')
         argv = ['-c', 'echo payload; printf "%s\\n" "$1" >&2', 'sh', '12000000 6923735972753133104 123']
@@ -531,7 +563,7 @@ class ScoreboardTest(unittest.TestCase):
             for name in inputs.STANDALONE_PACKAGES:
                 package = Path(d) / name
                 package.mkdir()
-                src = inputs.BENCH / name
+                src = inputs.BENCH / inputs.package_dir(name)
                 if name == 'frontend':
                     with mock.patch.object(inputs, 'frontend_fixture', return_value=(Path(d) / 'snapshot', None)):
                         inputs.zig_frontend(Path(d), package, src / 'zig')
@@ -541,8 +573,8 @@ class ScoreboardTest(unittest.TestCase):
                 if name in inputs.HANDWRITTEN:
                     inputs.handwritten(package, src / 'c', None)
                     cc = logged.call_args.args[0]
-                    self.assertEqual(cc[4:], ['--no-default-config', '-march=x86-64', '-std=gnu11', '-O2',
-                                              '-ffp-contract=off', '-lm'])
+                    flags = ['--no-default-config', '-march=x86-64', '-std=gnu11', '-O2', '-ffp-contract=off']
+                    self.assertEqual(cc[4:], flags if name.startswith('startup_') else [*flags, '-lm'])
                 for lane, key, value in (('go', 'GOAMD64', 'v1'), ('rust', 'RUSTFLAGS', '-Ctarget-cpu=x86-64')):
                     inputs.port(package, src / lane, lane)
                     call = logged.call_args

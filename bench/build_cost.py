@@ -16,7 +16,7 @@ import time
 import tomllib
 
 from build_job import job, read_log, with_tail
-from common import ROOT, cell, counts, memory, pair, perf, ratio, table, uptime
+from common import cell, counts, memory, pair, perf, ratio, table, uptime
 from kova_output import build_output_flags
 import scoreboard_inputs as inputs
 
@@ -62,6 +62,8 @@ KOVA_EDITS = {
     'wide_ints': ('src/main.kova', 'const DIGITS: usize = 5000', 'const DIGITS: usize = 5001'),
     'unicode_text': ('src/main.kova', 'const COLUMNS: usize = 40', 'const COLUMNS: usize = 41'),
     'math_fns': ('src/main.kova', 'const TRIG_PASSES: usize = 2800', 'const TRIG_PASSES: usize = 2801'),
+    'startup_hello': ('src/main.kova', 'hello, world', 'hello, reader'),
+    'startup_cli': ('src/main.kova', 'const FILE_LIMIT: usize = 16', 'const FILE_LIMIT: usize = 32'),
     'frontend': ('src/main.kova', 'usize(u32.MAX)', 'usize(u32.MAX - 1)'),
     'lox': ('src/interpreter.kova', 'Io) Value!Fault {\n    if id == 0 {', 'Io) Value!Fault {\n    if id < 1 {'),
     'loc': ('src/main.kova', 'name == "zig-out"', 'name == "zig-result"'),
@@ -169,8 +171,8 @@ def kova_spec(name, src, dest):
 def port_spec(name, lane, dest):
     """Stage a package's Go or Rust port at dest; its lane spec, or None without a port."""
     file, line, patterns = PORTS[lane]
-    src = ROOT / 'bench' / name / lane
-    if not src.is_dir():
+    src = inputs.reference_source(name, lane)
+    if src is None:
         return None
     stage(src, dest, patterns)
     binary = 'program' if lane == 'go' else tomllib.loads((dest / 'Cargo.toml').read_text())['package']['name']

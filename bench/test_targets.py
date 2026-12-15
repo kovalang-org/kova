@@ -25,8 +25,9 @@ def receipt(runtime, x86_runtime):
 
 class TargetsTest(unittest.TestCase):
     def test_c_flags_drop_only_the_x86_baseline(self):
-        self.assertNotIn('-march=x86-64', targets.C_FLAGS)
-        self.assertEqual(set(targets.inputs.C_FLAGS) - set(targets.C_FLAGS), {'-march=x86-64'})
+        for name in ('nbody', 'startup_hello'):
+            self.assertEqual(set(targets.inputs.c_flags(name)) - set(targets.c_flags(name)), {'-march=x86-64'})
+        self.assertNotIn('-lm', targets.c_flags('startup_hello'))
 
     def test_bar_is_fifteen_percent_over_the_x86_ratio(self):
         r = receipt({'sort-main': dict(samples=[sample('release', 115), sample('c', 100), sample('go', 99)],
@@ -61,7 +62,9 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual(targets.BUILDS.count('unicode_text'), 1)
         self.assertTrue({'math_fns/blackscholes', 'math_fns/softmax', 'math_fns/trig'} <= set(targets.ROWS))
         self.assertEqual(targets.BUILDS.count('math_fns'), 1)
-        self.assertEqual(len(targets.FULL_ROWS), 69)
+        self.assertTrue({'startup/hello', 'startup/cli'} <= set(targets.ROWS))
+        self.assertTrue({'startup_hello', 'startup_cli'} <= set(targets.BUILDS))
+        self.assertEqual(len(targets.FULL_ROWS), 71)
 
     def test_row_warms_each_lane_then_rotates_and_repeats_over_spread(self):
         calls, cpu = [], iter([100, 100, 100, 100, 110, 100, 100, 100, 100, 100, 100, 100])

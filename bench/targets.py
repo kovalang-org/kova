@@ -149,7 +149,8 @@ def host_info():
 
 
 # The x86-64 C flags less the baseline ISA: each target's default is its baseline.
-C_FLAGS = [f for f in inputs.C_FLAGS if not f.startswith('-march=')]
+def c_flags(name):
+    return [f for f in inputs.c_flags(name) if not f.startswith('-march=')]
 
 
 def build_kova(kova, src, dest, release):
@@ -175,7 +176,7 @@ def build_c(name, src, dest):
         raise ValueError('C port source is not qualified for this scoreboard input')
     dest.mkdir(parents=True)
     exe = dest / 'program'
-    p = sp.run(['clang', '-o', str(exe), str(src / 'main.c'), *C_FLAGS], capture_output=True, text=True,
+    p = sp.run(['clang', '-o', str(exe), str(src / 'main.c'), *c_flags(name)], capture_output=True, text=True,
                env=dict(os.environ, LC_ALL='C'), timeout=180)
     if p.returncode:
         raise ValueError(f'clang exit {p.returncode}: {first_error(p.stderr)}')
@@ -185,7 +186,7 @@ def build_c(name, src, dest):
 def build_lanes(kova, name, wanted, work):
     """Each runtime lane's executable or the reason it has none."""
     lanes, errors = {}, {}
-    src = inputs.BENCH / name
+    src = inputs.BENCH / inputs.package_dir(name)
     package = work / 'packages' / name
     package.mkdir(parents=True)
     for lane in wanted:
@@ -307,18 +308,18 @@ def clang_plan(name, tier, cache, work):
     src = work / 'input' / name
     if cache == 'cold':
         work.mkdir(parents=True)
-        shutil.copytree(inputs.BENCH / name / 'c', src)
+        shutil.copytree(inputs.reference_source(name, 'c-handwritten'), src)
     else:
         build_cost.edit(src, ('main.c', None, 'int kova_scoreboard_edit_marker = 1;'))
     exe = work / 'program'
-    return dict(steps=[dict(argv=['clang', '-o', str(exe), str(src / 'main.c'), *C_FLAGS])],
+    return dict(steps=[dict(argv=['clang', '-o', str(exe), str(src / 'main.c'), *c_flags(name)])],
                 cwd=str(work), env=dict(PATH=os.environ['PATH'], LC_ALL='C', TZ='UTC'), exe=str(exe))
 
 
 def measure_build(kova, name, work):
     """Cold then edit builds per tier and lane, one reading each, as the x86-64 build rows."""
     root = work / 'build-inputs' / name
-    src = inputs.BENCH / name / 'kova' if name not in build_cost.SIZES else None
+    src = inputs.BENCH / inputs.package_dir(name) / 'kova' if name not in build_cost.SIZES else None
     specs = {'kova': build_cost.kova_spec(name, src, root / 'kova')}
     excluded = {}
     for lane in build_cost.PORTS:
@@ -390,7 +391,7 @@ def measure(args):
                        date=datetime.now().astimezone().isoformat(timespec='seconds'),
                        git=sp.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True).stdout.strip()
                        or None, host=host_info(), reps=reps, kova=dict(sha256=inputs.digest(kova)),
-                       c_flags={n: C_FLAGS for n in inputs.HANDWRITTEN},
+                       c_flags={n: c_flags(n) for n in inputs.HANDWRITTEN},
                        not_measured=[*NOT_MEASURED, *([] if args.full else [SMOKE_LEFT_OUT])], runtime={}, build={})
         # Prepare everything before timing: the inputs, then each package's lanes (the smoke tier adds Kova dev).
         lanes_wanted = [lane for lane in RUNTIME_LANES if lane != 'dev' or not args.full]

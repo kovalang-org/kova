@@ -42,6 +42,8 @@ FROZEN_MAINS = ('sort', 'map', 'lru', 'trees', 'json', 'sieve', 'set')
 QUIET_MAINS = ('json-main', 'set-main')
 # Standalone rows check their output without a frozen graph. A `log` input is generated where it is read
 # (generated_log) and checked against its digest.
+STARTUP_PACKAGES = {'startup/hello': 'startup_hello', 'startup/cli': 'startup_cli'}
+PACKAGE_DIRS = {name: key for key, name in STARTUP_PACKAGES.items()}
 STANDALONE_OUTPUTS = {
     frontend_row.ROW: dict(kind='frontend', work=1_996_460,
                            expected='files=5116 input_bytes=12205750 tokens=1996460 unchanged=4698 changed=63 '
@@ -115,10 +117,13 @@ STANDALONE_OUTPUTS = {
            ('blackscholes', '6039398262292879560 250675476 144353549', 8192 * 1220),
            ('softmax', '8397270718828761063 51200000 518136', 32 * 1000 * 1600),
            ('trig', '2445140225569258427 -147251008 7475909840', 2 * 8192 * 2800))},
+    'startup/hello': dict(expected='hello, world\n', work=1),
+    'startup/cli': dict(expected='lines=193 words=770\n', argv=['-l', '-w'], work=1),
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
-    STANDALONE_PACKAGES.setdefault(key.split('/')[0].removesuffix('-main'), []).append(key)
+    name = STARTUP_PACKAGES.get(key, key.split('/')[0].removesuffix('-main'))
+    STANDALONE_PACKAGES.setdefault(name, []).append(key)
 # Workloads that also measure the same Kova package with release checks off.
 UNCHECKED = ('int_loops', 'index_loops')
 UNCHECKED_LANE = 'kova-unchecked'
@@ -154,10 +159,11 @@ HANDWRITTEN = {
     'ownership_churn': '38ea2e4c85e49ab6fd746ee16ae3667dc5c109a0b3f2083b3ba55db070da9558',
     'wide_ints': '64204a81b86af3a6991ef356d42545ada325ffa0ffae760b4c9428520970bff1',
     'math_fns': '73c46f260cdb787cc5a9999b6906d4630108463f65ef3304c59f8222ca225cf2',
+    'startup_hello': '460e6af571abf3bc9770b40b62ca44baef05aff20a3b2e396f9127337a330aa3',
+    'startup_cli': 'c8e173b6788c921420e7d8384974b449d1b30f8458c9a3c42bf01bc3d8e9f850',
 }
-# Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
-# for a newer CPU.
-C_FLAGS = ('--no-default-config', '-march=x86-64', '-std=gnu11', '-O2', '-ffp-contract=off', '-lm')
+# Build for the baseline ISA even if the local toolchain is configured for a newer CPU.
+C_FLAGS = ('--no-default-config', '-march=x86-64', '-std=gnu11', '-O2', '-ffp-contract=off')
 # Use the baseline ISA even if the local toolchain is configured for a newer CPU.
 PORT_ENV = dict.fromkeys(STANDALONE_PACKAGES, {
     'go': {'GOAMD64': 'v1'},
@@ -175,12 +181,16 @@ class NotComparable(ValueError):
     pass
 
 
+def package_dir(name):
+    return Path(PACKAGE_DIRS.get(name, name))
+
+
 def packages():
     """Yield (source directory, executable name, action names), once per build."""
     for name in FROZEN_MAINS:
         yield BENCH / name / 'kova', name, [f'{name}-main']
     for name, keys in STANDALONE_PACKAGES.items():
-        yield BENCH / name / 'kova', name, keys
+        yield BENCH / package_dir(name) / 'kova', name, keys
     yield BENCH / 'lox/kova', 'lox', LOX_ROWS
     yield BENCH / 'loc/kova', 'loc', [f'loc/{case}' for case in LOC]
     yield BENCH / 'text_walks/kova', 'text_walks', [f'text_walks/{mode}' for mode in TEXT_WORK]
@@ -597,7 +607,7 @@ def unchecked_package(src, dest):
 
 def reference_source(package, lane):
     """The checkout directory a C or port lane builds from, or None if the package has none."""
-    src = BENCH / package / ('c' if lane == 'c-handwritten' else lane)
+    src = BENCH / package_dir(package) / ('c' if lane == 'c-handwritten' else lane)
     return src if src.is_dir() else None
 
 
@@ -724,6 +734,11 @@ def port(package, src, lane):
     return binary(exe, build=cmd, build_env=env, source=file_hashes(src), **host)
 
 
+def c_flags(name):
+    # An unused dynamic library would change startup cost, even though no code calls it.
+    return C_FLAGS if name in PACKAGE_DIRS else (*C_FLAGS, '-lm')
+
+
 def handwritten(package, src, host_inputs):
     source = file_hashes(src)
     want = HANDWRITTEN.get(package.name)
@@ -732,7 +747,7 @@ def handwritten(package, src, host_inputs):
     dest = package / 'c-handwritten'
     dest.mkdir()
     exe = dest / 'program'
-    cmd = ['clang', '-o', str(exe), str(src / 'main.c'), *C_FLAGS]
+    cmd = ['clang', '-o', str(exe), str(src / 'main.c'), *c_flags(package.name)]
     env = dict(PATH=os.environ['PATH'], LC_ALL='C')
     logged(cmd, dest / 'build.log', env=env)
     return binary(exe, build=cmd, build_env=env, source=source, host=verify_host(exe, host_inputs),
@@ -902,11 +917,25 @@ def generated_log(out, lines, sha256):
     return path
 
 
+STARTUP_CLI_SHA256 = '7edba94a8d6d5832491666825001955ef323f80bb0b839e70bfe431edeae0979'
+
+
+def startup_cli_fixture(out):
+    path = out / 'inputs' / 'startup-cli.txt'
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'  the quick brown fox\tjumps over the lazy dog\n\nwords\tand lines\n' * 64 + b'last line')
+    verify(path, STARTUP_CLI_SHA256)
+    return path
+
+
 def action(out, m, key):
     if key in STANDALONE_OUTPUTS:
         a = dict(kind='checksum', graph=key, argv=[]) | STANDALONE_OUTPUTS[key]
         if key == frontend_row.ROW:
             a.update(argv=list(map(str, frontend_fixture(out))), input_sha256=frontend_row.SHA256)
+        if key == 'startup/cli':
+            a.update(argv=[*a['argv'], str(startup_cli_fixture(out))], input_sha256=STARTUP_CLI_SHA256)
         if log := a.pop('log', None):
             a['argv'] = [str(generated_log(out, **log))]
             a['input_sha256'] = log['sha256']
