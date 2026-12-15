@@ -11,14 +11,14 @@ section_aliases:
 # Types
 
 - [Numbers](#numbers): Pick an integer or float width; ordinary integer overflow panics.
-- [Scalar math](#scalar-math): Use numeric methods for wraparound and scalar math.
-- [Geometry vectors](#geometry-vectors): Work with points, directions and colors using named components.
+- [Scalar Math](#scalar-math): Use numeric methods for wraparound and scalar math.
+- [Geometry Vectors](#geometry-vectors): Work with points, directions and colors using named components.
 - [Conversions](#conversions): Write conversions explicitly; check whether one can fail.
 - [Structs](#structs): Declare records with `struct`, then construct them with named fields.
 - [Tuples](#tuples): None; several results are a struct.
 - [Enums](#enums): Declare cases and their payloads with `enum`.
-- [Type aliases](#type-aliases): Give an existing type another spelling with `type`.
-- [Arrays and slices](#arrays-and-slices): `[N]T` is a fixed array, `[]T` a borrowed slice, `List<T>` a growable owner.
+- [Type Aliases](#type-aliases): Give an existing type another spelling with `type`.
+- [Arrays and Slices](#arrays-and-slices): `[N]T` is a fixed array, `[]T` a borrowed slice, `List<T>` a growable owner.
 
 Built-in types need no import: the numbers, `bool`, `String`, `[N]T`, `[]T`, `?T`, `List<T>`, `Map<K, V>`, `Set<T>`, and the raw pointers `Ptr<T>` and `AnyPtr` (`kova doc c-abi`). Copy or move: `kova doc ownership#plain-data`. Optionals and `T!E`: `kova doc errors`.
 
@@ -57,13 +57,13 @@ test "wrapping and checked arithmetic" {
 }
 ```
 
-## Scalar math
+## Scalar Math
 
 Import `std::math` for scalar math: `sqrt`, `floor` and `fma` take either float type; `sin`, `log` and `pow` take `f64`. Reductions over items belong to the slice (`kova doc types#arrays-and-slices`). For `math::pow(x, 2.0)` the compiler asks for `x * x` instead.
 
 The transcendental functions use musl's math library and are not guaranteed correctly rounded. See the function's API entry for its accuracy bound, for example `kova doc math::pow`. Compare numerical results with a tolerance, not by assuming the last bit.
 
-## Geometry vectors
+## Geometry Vectors
 
 Import `std::math` for `Vector2<T>`, `Vector3<T>` and `Vector4<T>`. They are plain-data structs with fields `x`, `y`, `z` and `w` as applicable. Their fields have C struct layout in that order with the alignment of `T`; `Vector3<f32>` has no fourth lane. For packed arithmetic see `kova doc simd-vectors`.
 
@@ -194,11 +194,11 @@ A closed tagged union with at least one variant. A variant has no payload, or na
 - An enum doesn't convert to a number: `Low = 1` and `Read = "read"` are `enum-value` (a variant's text on the wire is its `#value`). `==` needs `implements std::Equality`, as for structs.
 - A recursive variant needs an `indirect` field: `kova doc ownership#recursive-data`.
 
-## Type aliases
+## Type Aliases
 
 `type Scores = List<u32>` gives an existing concrete type a second name; values of the two are interchangeable, and `Scores.new()` works. An alias takes no type parameters and has no functions of its own (`alias-attach`).
 
-## Arrays and slices
+## Arrays and Slices
 
 - `[N]T` is a fixed-length value holding its items inline; `N` is a literal or a constant. Build it with a literal or `[N]T.filled(x)`. `[_]T` takes a literal's length, in a `let`, `var`, `const` or conversion only.
 - An array of plain data copies (`.clone()` on it is `copy-word`); an array of owners moves.

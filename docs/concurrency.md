@@ -8,18 +8,18 @@ aliases: [async, await, goroutine, thread, threads, spawn, taskgroup, waitgroup,
 
 # Concurrency, Channels, and Mutexes
 
-- [Task groups](#task-groups): Run bounded child work in `taskgroup`; its tasks join at the end.
-- [Spawn rules](#spawn-rules): `spawn` must be in the group; borrowed arguments stay borrowed until it ends.
+- [Task Groups](#task-groups): Run bounded child work in `taskgroup`; its tasks join at the end.
+- [Spawn Rules](#spawn-rules): `spawn` must be in the group; borrowed arguments stay borrowed until it ends.
 - [Channels](#channels): Move values between tasks through channels.
 - [Mutexes](#mutexes): Use `lock` or `lock mut` to access shared data; every exit unlocks.
-- [Concurrent streams](#concurrent-streams): Drain independent streams in separate I/O tasks.
+- [Concurrent Streams](#concurrent-streams): Drain independent streams in separate I/O tasks.
 - [Cancellation](#cancellation): Request a `std::Stop` and pass `io.until(stop)` to waits.
 - [Signals](#signals): Turn OS signals into a stop you can pass to tasks.
-- [Thread safety](#thread-safety): Check what may move to another thread or be shared.
+- [Thread Safety](#thread-safety): Check what may move to another thread or be shared.
 
 Plain blocking code: no `async`/`await`, no detached tasks, no group object. Every task runs inside a `taskgroup` block, and the block's `}` waits for all of them.
 
-## Task groups
+## Task Groups
 
 `taskgroup (cap) { ... }` or `taskgroup (cap, limit: n) { ... }`. The header names a capability local, not an expression: `taskgroup (io.cpu())` is `taskgroup-header`.
 
@@ -74,7 +74,7 @@ test "count newlines" (sim: testing::World) {
 }
 ```
 
-## Spawn rules
+## Spawn Rules
 
 A `spawn` line is checked as the plain call; arguments are evaluated on that line. Pass `io` explicitly to a function that does I/O, as in `try spawn collect(own reader, io)`; `taskgroup (io)` doesn't pass it for you.
 
@@ -169,7 +169,7 @@ test "count hits" (sim: testing::World) {
 }
 ```
 
-## Concurrent streams
+## Concurrent Streams
 
 Read child stdout and stderr concurrently with one I/O task per stream, rather than polling several streams at once. If you just need both streams after one child exits, `process::Command.run` already collects them. For your own pipes or live output, see the runnable recipe in [Processes](files-and-os.md#processes).
 
@@ -223,7 +223,7 @@ test "tell shutdown signals apart" (sim: testing::World) {
 
 `std::Signal` variants: `Interrupt`, `Terminate`, `Hangup`, `Quit`, `Kill`, `Abort`, `Alarm`, `BrokenPipe`, `User1`, `User2`, `Pause`, `Suspend`, `Continue`, `WindowChange`, `SegmentationFault`, `BusError`, `Arithmetic`, `IllegalInstruction`, and `Other{ number: u8 }` for the remaining signal numbers. For delivery in a test, see `kova doc tests#simulated-worlds`.
 
-## Thread safety
+## Thread Safety
 
 - Every argument, result and error on a `spawn` line must implement `std::AnyThread` (`thread-bound`). Types get it from their fields, no annotation.
 - A type holding a raw pointer `Ptr<T>` lacks it unless its struct declares `implements std::AnyThread` (only where the C library allows; `kova doc c-abi#c-types-and-handles`).

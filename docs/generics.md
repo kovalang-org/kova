@@ -14,12 +14,12 @@ section_aliases:
 # Interfaces and Generics
 
 - [Interfaces](#interfaces): A type says which interfaces it implements; an interface parameter borrows.
-- [Generic code](#generic-code): Generic bodies see only operations granted by their constraints.
+- [Generic Code](#generic-code): Generic bodies see only operations granted by their constraints.
 - [Constraints](#constraints): Combine constraints with `&`.
 - [Equality](#equality): `std::Equality` gives `==` and `!=`.
 - [Order](#order): `std::Order` gives the ordering operators.
 - [Hash](#hash): Map keys and set items need hashing and equality.
-- [Function values](#function-values): Pass a named function or write an anonymous one.
+- [Function Values](#function-values): Pass a named function or write an anonymous one.
 
 Interfaces are nominal and stated on the implementing type's own line. Generic code is compiled per type argument and may use only what its constraints grant: no specialisation, no reflection.
 
@@ -67,7 +67,7 @@ pub fn area_of<T: Shape>(s: T) f64 {
 }
 ```
 
-## Generic code
+## Generic Code
 
 - Type parameters follow the declared name, bounds joined by `&`: `struct Stack<T>`, `fn biggest<T: std::Order>(a: own T, b: own T) T`, `fn Stack<T>.new()`, `fn (s: mut Stack<T>)->push(x: own T)`.
 - An attached function inherits the type's constraints and may add some on the receiver: `fn (s: Stack<T: std::Order>).largest()`. Naming an instance, `fn (p: Pair<u32, B>).f()`, is `specialisation`: write a plain function.
@@ -142,7 +142,7 @@ Only `std` can attach interfaces to built-in types with `builtin` declarations (
 
 `std::Hash` grants `.hash() u64`; keys in `Map` and values in `Set` need it. Integers, `bool` and `String` have it; floats do not. A struct or enum names `implements std::Equality, std::Hash` (`missing-interface` if equality is omitted). The compiler hashes the fields (and enum tag) when it also derives equality and the fields are hashable. If you write equality by hand, also write `fn (a: Key).hash() u64` (`missing-function`). Equal values must have the same hash. For cryptographic hashes, see `crypto::Sha256`.
 
-## Function values
+## Function Values
 
 - A function type drops parameter names: `fn(u32, u32) bool`, `fn(mut List<u32>)`. A method's receiver is parameter 0: `User.younger`, declared `fn (u: User).younger(o: User) bool`, is a `fn(User, User) bool`.
 - Operators aren’t function values. Use `xs->sort()` by the type’s order, or pass a function to `xs->sort_by(less)` for a different order (`kova doc collections#sorting`).

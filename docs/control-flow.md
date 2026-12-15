@@ -16,7 +16,7 @@ section_aliases:
 - [Match](#match): Cover all enum variants or use a fallback arm.
 - [Loops](#loops): Use `for` for traversal, conditions and ranges.
 - [Iterators](#iterators): Write `iterator` and `yield` for custom traversal.
-- [Break and continue](#break-and-continue): Leave or skip a loop iteration, optionally by label.
+- [Break and Continue](#break-and-continue): Leave or skip a loop iteration, optionally by label.
 
 `if`, `match` and `for` are statements; no block gives a value. `match` is exhaustive and its patterns never overlap. `for` is the only loop.
 
@@ -149,7 +149,7 @@ test "oldest first" {
 }
 ```
 
-## Break and continue
+## Break and Continue
 
 - `break` and `continue` act on the nearest `for`, also from inside a `match`. Outside a loop they are `outside-loop`; `for break { }` is `exit-value`.
 - No labels: to leave nested loops, move them into a function and `return`.

@@ -9,11 +9,11 @@ aliases: [json, serde, serialize, deserialize, marshal, unmarshal, encode, decod
 # JSON and Serde
 
 - [Structs](#structs): Derive JSON reading and writing for structs with `std::serde`.
-- [Optional fields](#optional-fields): Use optionals and defaults to handle absent fields.
+- [Optional Fields](#optional-fields): Use optionals and defaults to handle absent fields.
 - [Enums](#enums): Choose the tag and payload representation for an enum.
 - [Dynamic JSON](#dynamic-json): Use `json::Value` for JSON whose shape is not known in advance.
-- [Custom codecs](#custom-codecs): Write your own codec when the default shape does not fit.
-- [Wire tests](#wire-tests): Use `testing::expect_wire` to pin the JSON and check a round trip.
+- [Custom Codecs](#custom-codecs): Write your own codec when the default shape does not fit.
+- [Wire Tests](#wire-tests): Use `testing::expect_wire` to pin the JSON and check a round trip.
 
 `std::serde` is the format-neutral walk between a value and a document; `std::json` is the JSON format on it.
 
@@ -48,7 +48,7 @@ test "orders read and write" {
 }
 ```
 
-## Optional fields
+## Optional Fields
 
 | Field | Key missing | `null` read | Written |
 |---|---|---|---|
@@ -137,7 +137,7 @@ test "order_id keeps the number's text" {
 }
 ```
 
-## Custom codecs
+## Custom Codecs
 
 A serde mark needs a generated codec to read it. A marked type that declares neither interface is `unread-mark`: add the relevant `implements` or remove the mark.
 
@@ -149,6 +149,6 @@ For a scalar, call its reader, such as `u32.deserialize(mut d)`. To pass a reade
 
 JSON and MessagePack readers accept at most 64 nested containers; the 65th is `Depth`.
 
-## Wire tests
+## Wire Tests
 
 `testing::expect_wire(value, text)` checks that `value` writes exactly `text` (compact, byte for byte) and that `text` reads back equal to `value`. The type needs `serde::Serialize`, `serde::Deserialize` and `std::Equality`. A failure names the failed stage and, for different text, shows both with a caret where they part. For a type that is only written, use `testing::expect(try json::serialize(reply) == text)`.

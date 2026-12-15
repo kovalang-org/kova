@@ -9,10 +9,10 @@ aliases: [net, tcp, socket, dns, tls, crypto, x509, certificate, secret, hmac, s
 # TCP and Cryptography
 
 - [TCP](#tcp): Open a connection or listen and accept through `std::net`.
-- [Length-prefixed frames](#length-prefixed-frames): Use `stream::read_exact` for a fixed-size field, not one `read`.
+- [Length-Prefixed Frames](#length-prefixed-frames): Use `stream::read_exact` for a fixed-size field, not one `read`.
 - [Testing TCP](#testing-tcp): Run both TCP peers inside the same simulated world.
 - [Certificates](#certificates): Read and verify certificates with `std::x509`.
-- [Keys and verification](#keys-and-verification): Authenticate with HMAC or verify public-key signatures.
+- [Keys and Verification](#keys-and-verification): Authenticate with HMAC or verify public-key signatures.
 - [Passwords](#passwords): Hash and verify passwords with the password API.
 - [Checksums](#checksums): Use a checksum for accidental corruption, not authentication.
 
@@ -22,7 +22,7 @@ aliases: [net, tcp, socket, dns, tls, crypto, x509, certificate, secret, hmac, s
 
 Read and write through one connection, or use `(own conn).split()` to get `Halves` with `reader` and `writer` fields for separate tasks. See `kova doc http-tls#direct-tls` to secure a TCP connection with TLS.
 
-## Length-prefixed frames
+## Length-Prefixed Frames
 
 For a four-byte big-endian length followed by a body, use `stream::read_exact` for both reads. Null at the header ends the frame loop normally. After the header, even a close before the first body byte is `UnexpectedEof`. Bound the length before allocating; an empty body needs no read.
 
@@ -99,7 +99,7 @@ test "read a byte over TCP" (sim: testing::World) {
 
 `x509::Certificate.parse(der)` reads DER; `x509::parse_pem(text)` reads PEM certificates. Parsing is not verification. `x509::verify(chain, roots, name, at)` verifies against supplied trust roots for the given name and `std::Timestamp`, so verification need not read a clock itself.
 
-## Keys and verification
+## Keys and Verification
 
 `crypto::Secret.from(bytes)` copies key bytes into a secret whose cleanup wipes its storage; `crypto::Secret.random(n, io)` draws a key through `io`. Use `key.hmac(algorithm, message)` to produce a tag and `try key.verify_hmac(algorithm, message, tag)` to verify the entire tag. Don't compare tags with `==`. For other secret byte comparisons use `crypto::constant_time_equal`.
 

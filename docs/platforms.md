@@ -12,7 +12,7 @@ aliases: [target, cross, cross-compile, cross-compilation, platform, os-arch, go
 - [Building](#building): `kova build --target=macos-arm64` writes `kova-out/macos-arm64/<mode>/`.
 - [Programs with C](#programs-with-c): C for another Linux needs `clang` and `ld.lld`, on Linux or a Mac; C for macOS needs a Mac.
 - [Checking](#checking): `kova check --target=OS-ARCH` checks for any target without building.
-- [Tests and runs](#tests-and-runs): Run tests and programs on a machine of their target.
+- [Tests and Runs](#tests-and-runs): Run tests and programs on a machine of their target.
 
 ## Targets
 
@@ -48,6 +48,6 @@ A program that imports `c`, or has `[c]` sources, compiles that C for its target
 
 `kova check --target=OS-ARCH` checks a package as it would build for that target: the same rules, with the C types of that target. A module whose `c.h` includes the C library's headers is checked only where `kova` has that target's headers: it has those of every Linux target, on Linux and on a Mac, macOS's on a Mac alone, and none of Windows'. Such modules are left out with a note naming them.
 
-## Tests and runs
+## Tests and Runs
 
 `kova test` and `kova run` run code on the machine they run on, so `--target` there names this machine's own target alone. For another platform, build the program with `kova build --target=OS-ARCH`, copy it to a machine of that target and run it there; run the tests with `kova test` on such a machine.

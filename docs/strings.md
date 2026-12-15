@@ -10,18 +10,18 @@ section_aliases:
 
 # Strings and Formatting
 
-- [Strings and bytes](#strings-and-bytes): `String` counts bytes; `s[i]` reads one and a slice borrows them.
-- [Building text](#building-text): Build text with `var out = ""` and `out->append(...)`.
-- [Multiline strings](#multiline-strings): Use triple quotes for multiline text; a blank final line keeps a newline.
+- [Strings and Bytes](#strings-and-bytes): `String` counts bytes; `s[i]` reads one and a slice borrows them.
+- [Building Text](#building-text): Build text with `var out = ""` and `out->append(...)`.
+- [Multiline Strings](#multiline-strings): Use triple quotes for multiline text; a blank final line keeps a newline.
 - [Interpolation](#interpolation): Interpolate with `${...}`; a colon introduces format options.
-- [Custom formatting](#custom-formatting): Implement `std::Format` to append custom text to an output string.
+- [Custom Formatting](#custom-formatting): Implement `std::Format` to append custom text to an output string.
 - [Searching](#searching): Search, trim and split without copying the pieces.
 - [ASCII and UTF-8](#ascii-and-utf-8): Use `std::ascii` for protocol text, `std::unicode` for text a person wrote, and `std::utf8` to decode code points.
-- [Byte encodings](#byte-encodings): Encode or decode bytes with hex or a base encoding.
+- [Byte Encodings](#byte-encodings): Encode or decode bytes with hex or a base encoding.
 
 `String` holds bytes, UTF-8 by convention (nothing checks it). An owned `String` in a writable place can grow in place. There is no `char`: a character literal such as `'+'` is a `u8` and must be ASCII; a decoded code point is a `u32`.
 
-## Strings and bytes
+## Strings and Bytes
 
 - A `String` owns its bytes or is a view into another value. A literal without `${}` allocates nothing.
 - Slices (`s[a..<b]`, `s[a..=b]`, `s[a..]`, `s[..<b]`), `trim`, `cut` and the pieces of `lines`, `split` and `words` are views into `s`: store one as `view.clone()` (`kova doc ownership#views`).
@@ -43,7 +43,7 @@ pub fn has_slash(path: String) bool {
 }
 ```
 
-## Building text
+## Building Text
 
 Start with an empty string, append the pieces, and return the string itself. Use `List<u8>` for binary data or a buffer that needs writable byte slices, not for building text (`text-builder`).
 
@@ -62,7 +62,7 @@ pub fn report(lines: []String) String {
 - Interpolation passed directly to `out->append("…${x}…")` writes into `out` without making a temporary string. All holes are evaluated before any text is appended. A hole cannot read or borrow `out`, even for `out.len()` (`same-value`); compute the value first and clone it if it borrows `out`.
 - Use `out->append(text)` instead of `out += text` or `out = out + text`. In a loop, write `out->append("${line}\n")` instead of `out = "${out}${line}\n"` (`self-interpolation`): copying the growing prefix on every pass takes quadratic time.
 
-## Multiline strings
+## Multiline Strings
 
 `"""` starts a literal in which `"` needs no escape. Escapes and `${}` work as in `"..."`; a literal `${` is `\${`. Text containing `"""` uses a longer fence, `""""`.
 
@@ -88,7 +88,7 @@ test "multiline text and JSON escapes" {
 }
 ```
 
-## Raw strings
+## Raw Strings
 
 `r"…"` is a string in which nothing is an escape and `${` is text, for text another interpreter reads with escapes of its own, as a regular expression: `r"^(\w+)=(\d+)$"` is the text `"^(\\w+)=(\\d+)$"` writes. `r"\n"` is two characters.
 
@@ -139,7 +139,7 @@ An option that doesn't apply to the type is `format-spec`, as `${n:.2}` of a `u3
 
 An earlier interpolation hole cannot borrow a value that a later hole changes (`same-value`). Compute the text of the first hole before changing the value, or move the change to a separate statement.
 
-## Custom formatting
+## Custom Formatting
 
 Every type formats as its literal form. For your own text, name `std::Format` and write `fn (x: Self).format(out: mut String)`, which appends bytes and takes no `io`.
 
@@ -270,7 +270,7 @@ test "cells line up by columns" {
 }
 ```
 
-## Byte encodings
+## Byte Encodings
 
 Import `std::hex`, `std::base64`, `std::base64url` or `std::base32`. Each `encode(bytes)` returns an ASCII `String`; each `decode(text)` returns `List<u8>!std::DecodeError`. Both take `[]u8`, so you can pass a string directly.
 

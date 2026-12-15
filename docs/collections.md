@@ -9,12 +9,12 @@ aliases: [array, slice, list, vec, vector, stack, queue, deque, sort, sorting, s
 # Collections
 
 - [Sorting](#sorting): Sort in place with `xs->sort()` or `xs->sort_by(less)`.
-- [Binary search](#binary-search): Search a sorted slice or find a boundary.
+- [Binary Search](#binary-search): Search a sorted slice or find a boundary.
 - [Filtering](#filtering): Keep matching items in place or build a new collection.
 - [Lists](#lists): Use `List<T>` for growable items, stacks and queues.
 - [Maps](#maps): Use `Map<K, V>` for insertion-ordered lookups, not `m[k]`.
 - [Sets](#sets): Use `Set<T>` for membership and set operations.
-- [Handle maps](#handle-maps): Keep stable handles to items in `std::HandleMap<T>`.
+- [Handle Maps](#handle-maps): Keep stable handles to items in `std::HandleMap<T>`.
 - [Heaps](#heaps): Take the next priority item from a min or max heap.
 
 `List<T>`, `Map<K, V>` and `Set<T>` are built in; `std::HandleMap<T>`, `std::MinHeap<T>` and `std::MaxHeap<T>` need `import std`. A `List<T>` or `[N]T` is borrowed as a `[]T` wherever one is expected, so slice methods work on all three (`kova doc types#arrays-and-slices`).
@@ -43,7 +43,7 @@ pub fn rank(players: mut List<Player>) {
 }
 ```
 
-## Binary search
+## Binary Search
 
 `xs.binary_search(passes) usize` returns the first index whose item passes, or `xs.len()` if none does. The items must fail `passes` for a prefix and pass it for the rest, as in a list sorted by what the test reads. `>=` gives the lower bound, `>` the upper bound.
 
@@ -130,7 +130,7 @@ pub fn keep_shared(tags: mut Set<String>, other: Set<String>) {
 
 Methods: `Set<T>.from(own items)`, `->add(own x)` (an item already held stays, the new one is dropped), `.contains(x)`, `->remove(x) ?T`, `for x in s.items()`, `(own s).into_list() List<T>`.
 
-## Handle maps
+## Handle Maps
 
 `std::HandleMap<T>` owns values and hands out `std::Handle<T>` keys: plain data with `std::Hash` and `std::Equality`, so handles go in lists, sets and map keys. For graphs: `kova doc ownership#handle-maps`.
 

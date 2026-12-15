@@ -13,8 +13,8 @@ aliases: [module, package, import, use, pub, public, private, visibility, toml, 
 - [Visibility](#visibility): `pub` exposes a name; `public` exposes submodules to other packages.
 - [Packages](#packages): Put package settings at the top of `kova.toml`, not in `[package]`.
 - [Dependencies](#dependencies): Use a path for live local edits or Git for a tagged, hashed dependency.
-- [Local Git dependencies](#local-git-dependencies): Use a `file://` Git URL to test a tag before publishing it.
-- [File names](#file-names): Name source files and module directories in `snake_case`.
+- [Local Git Dependencies](#local-git-dependencies): Use a `file://` Git URL to test a tag before publishing it.
+- [File Names](#file-names): Name source files and module directories in `snake_case`.
 
 A module is a directory. Imports name modules, never items. A package is `kova.toml` plus `src/`, with git dependencies pinned by content hash and no lockfile or build script.
 
@@ -142,7 +142,7 @@ The directory must contain a package (`kova.toml` and `src/`). The compiler read
 
 A local package can list another local path, but a Git dependency can't. As with Git dependencies, only the library's public API is available to callers. If another package asks for the same name from Git, the whole build uses the local copy and prints a note on standard error.
 
-## Local Git dependencies
+## Local Git Dependencies
 
 Use a path dependency for live edits. To exercise the same tag and hash checks as a published dependency, commit the library (including `kova.toml` and `src/`) to a local Git repository. For a library whose manifest version is `"0.1.0"`, run these commands from the consuming package, with `prices` next to it:
 
@@ -155,7 +155,7 @@ The `file://` URL is absolute and machine-local; don't publish that entry. Allow
 
 `kova test ../prices` tests the library's working tree, not the tagged copy. To test the tag itself, check it out in a separate Git worktree and run `kova test` there.
 
-## File names
+## File Names
 
 - Source files are `<name>.kova` and tests `<name>.test.kova`, `<name>` in snake_case (`file-name`). Module directories are snake_case with no dots (`module-name`).
 - Any other dotted part is `file-name`, fixed by joining with `_` (`parser.gen.kova` to `parser_gen.kova`).

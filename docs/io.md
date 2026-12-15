@@ -13,7 +13,7 @@ section_aliases:
 - [Capabilities](#capabilities): Pass `std::Io` last for effects; use `std::Cpu` for CPU-only work.
 - [Main](#main): `main` receives only the arguments and `io` it needs; it may return an exit status.
 - [Deadlines](#deadlines): Narrow `io` to set a deadline or to stop a wait.
-- [Standard streams](#standard-streams): Print with `stdout::print` or read and write streams as files.
+- [Standard Streams](#standard-streams): Print with `stdout::print` or read and write streams as files.
 - [Time](#time): Use the monotonic clock for elapsed time and the calendar clock for dates.
 - [IoError](#ioerror): I/O calls return `std::IoError`; see its variants and printed messages.
 
@@ -73,7 +73,7 @@ test "a deadline stops only the narrowed io" (sim: testing::World) {
 }
 ```
 
-## Standard streams
+## Standard Streams
 
 For a fixed-size field from any `std::Reader`, use `stream::read_exact(mut from, mut buf, io)`; it returns the filled buffer, null if the stream ends before the first byte, or `UnexpectedEof` if the stream ends partway through. An empty buffer succeeds without reading. See [Length-prefixed frames](network.md#length-prefixed-frames) for using it over TCP.
 

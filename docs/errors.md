@@ -10,17 +10,17 @@ section_aliases:
 
 # Errors, Optionals and Panics
 
-- [Error unions](#error-unions): `T!E` holds a value or a specific error type.
+- [Error Unions](#error-unions): `T!E` holds a value or a specific error type.
 - [Propagation](#propagation): `try f()` passes the error up unchanged.
-- [Checking results](#checking-results): Test `.error` to handle it where it occurs.
-- [Error traces](#error-traces): Development traces show where an escaping error travelled.
+- [Checking Results](#checking-results): Test `.error` to handle it where it occurs.
+- [Error Traces](#error-traces): Development traces show where an escaping error travelled.
 - [Optionals](#optionals): Test `?T` against `null` before using the value.
 - [Panics](#panics): `panic` aborts; it is not a recoverable error.
-- [Stack size](#stack-size): 8 MiB for a task; `main` and tests get the shell's limit.
+- [Stack Size](#stack-size): 8 MiB for a task; `main` and tests get the shell's limit.
 
 An expected failure is a value, `T!E`. Absence is `?T`. A bug is a `panic`. No exceptions, no unwinding, no catch-all error type, no `?.` and no `.unwrap()`: a test narrows the value instead.
 
-## Error unions
+## Error Unions
 
 - `T!E`: value first, error second. A function that may fail and returns nothing writes the error type alone: `fn save(doc: Doc, io: std::Io) !std::IoError`. There is no `void` (`void-type`); Zig's `!u8`, with no error type right of `!`, is `error-order`.
 - An error type is an enum or struct that declares `implements std::Error` (needs `import std`). No catch-all: `T!std::Error` is `error-type`. A parameter `e: std::Error` borrows any error, to format or log it.
@@ -66,7 +66,7 @@ pub fn parse_all(items: []String) List<u16>!ParseError {
 }
 ```
 
-## Checking results
+## Checking Results
 
 `r.error` is a `?E`, null on success. Testing it narrows both sides:
 
@@ -129,7 +129,7 @@ test "report a missing config and return null" (sim: testing::World) {
 }
 ```
 
-## Error traces
+## Error Traces
 
 When an error leaves `main` or fails a test in development mode, look below the error for `error trace:`. It lists recorded sites, such as where the error was returned and the `try` calls it passed through. Release builds still report the error but don't print this trace. A panic is different: it aborts rather than returning an error.
 
@@ -182,7 +182,7 @@ A narrowing learned inside `hold` or `lock` ends at the closing brace. Test outs
 - A development build also prints a stack trace.
 - A test expects one with `test "name" panics "message prefix" { ... }`: `kova doc tests#panic-tests`.
 
-## Stack size
+## Stack Size
 
 A call deeper than its stack is a stack overflow, a panic.
 

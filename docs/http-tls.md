@@ -10,11 +10,11 @@ aliases: [http, https, tls, ssl, server, client, router, routes, handler, reques
 
 - [Routes](#routes): Register handlers on `http::Routes<A>`; each borrows the app.
 - [Cookies](#cookies): Read request cookies and add response cookies.
-- [JSON bodies](#json-bodies): Decode bounded JSON bodies and return JSON responses.
+- [JSON Bodies](#json-bodies): Decode bounded JSON bodies and return JSON responses.
 - [Streaming](#streaming): Own a request to open a streaming response.
 - [Serving](#serving): Use `http::serve` with a listener and a shutdown stop.
-- [Testing handlers](#testing-handlers): Call a handler through its routes with `httptest::call`.
-- [Testing clients](#testing-clients): Run a simulated origin to test client code without a live server.
+- [Testing Handlers](#testing-handlers): Call a handler through its routes with `httptest::call`.
+- [Testing Clients](#testing-clients): Run a simulated origin to test client code without a live server.
 - [Client](#client): Reuse a client and give its sends and reads a deadline.
 - [Direct TLS](#direct-tls): Open a TLS connection and choose its certificate roots.
 
@@ -75,7 +75,7 @@ test "routing" (sim: testing::World) {
 
 Read a cookie with `req.cookie(name)`; send one with `answer.headers->add_cookie(http::Cookie{ name: "theme", value: "dark", .. })`. The defaults are `secure: true`, `http_only: true`, `SameSite.Lax`, path `/`, current host only, and session lifetime. Set `max_age` for a persistent cookie.
 
-## JSON bodies
+## JSON Bodies
 
 - `try req->read_json<T>(limit, io)` reads the whole body as a `T` (unknown keys skipped). Propagating its failure with `try` lets `std` answer: 415 unless the content type is `application/json` or `application/...+json`, 413 over `limit`, 400 with the decode error as the body. If you test the error yourself, your response is sent instead, but you see only the `std::IoError` kind.
 - `http::Response.json(status, value)` takes any `serde::Serialize`. A `String` is `json-text`: send JSON text you already have with `http::Response.bytes(status, "application/json", text)`. Marks: `kova doc json-and-serde`.
@@ -192,14 +192,14 @@ pub fn serve_until_signal(address: String, io: std::Io) !std::IoError {
 
 The handler borrows the mutex, and only the `lock mut` block accesses the state. Copy the count out so the lock is released before the response is made.
 
-## Testing handlers
+## Testing Handlers
 
 `httptest::call(routes, app, request, io)` borrows `app` and serves one `http::ClientRequest` through the table as `serve` would, with the same routing and limits. It gives an `httptest::Recorded`: `status`, `headers`, `body`, and the `exchange` record.
 
 - With `sim.io()` it runs in memory. The URL must be `http://` (its host is never looked up). A handler that fails shows up as status 500, with the error's text in `got.exchange.server_fault`.
 - `httptest::call_and_leave(routes, app, request, bytes, io)` reads `bytes` of the answer and disconnects, for handlers that must notice a client leaving.
 
-## Testing clients
+## Testing Clients
 
 To exercise the real client code without a real server, open a listener in the simulated world and start `http::serve` in a task. Run the client with `io` from the same world. Request a stop so the server leaves the task group when the client is done.
 

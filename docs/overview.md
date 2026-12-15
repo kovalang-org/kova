@@ -8,19 +8,16 @@ aliases: [start, intro, cheatsheet, quickstart, kova, help, index, rosetta]
 
 # Kova Overview
 
-- [Kova](#kova): Kova is native, with one owner per value and no garbage collector.
-- [Getting started](#getting-started): Run `kova init hello`, then `kova run` and `kova test` inside `hello`.
+- [Getting Started](#getting-started): Run `kova init hello`, then `kova run` and `kova test` inside `hello`.
 - [Rosetta Stone](#rosetta-stone): Read one program showing views, moves, optionals, errors and `io`.
-- [Key differences](#key-differences): `let` binds once, `var` changes; `->` changes a receiver and `own` moves a value.
+- [Key Differences](#key-differences): `let` binds once, `var` changes; `->` changes a receiver and `own` moves a value.
 - [Using kova doc](#using-kova-doc): Use `kova doc <topic>#<section>` or search with `kova doc --search`.
 - [Topics](#topics): Find the language guide or recipe by topic name.
-- [Standard library](#standard-library): Find a module by what it does; list its API with `kova doc <module>`.
-
-## Kova
+- [Standard Library](#standard-library): Find a module by what it does; list its API with `kova doc <module>`.
 
 A compiled systems language with value semantics: one owner per value, no GC, no exceptions, no hidden I/O, and a native C ABI. Syntax is close to C, Rust, Go and Zig; most compiler errors carry the fix.
 
-## Getting started
+## Getting Started
 
 ```sh
 kova init hello
@@ -70,7 +67,7 @@ fn main(io: std::Io) !std::IoError {
 }
 ```
 
-## Key differences
+## Key Differences
 
 - **Calls show effects.** `x.f()` reads `x`; `x->f()` may change it; `f(mut x)` borrows `x` writable; `own x` moves.
 - **Copy or move.** Plain data (numbers, `bool`, and structs, enums, arrays and optionals made only of them) copies. Anything else moves: passing a name on is written `own x` (`own-missing` without it, `moved` on a later use); `return x` needs no `own`. `.clone()` is the only written copy.
@@ -130,7 +127,7 @@ Quote a name with `->`, `<`, `>` or `[]` for the shell: `kova doc 'fs::RandomAcc
 
 - `network`: TCP, certificates, cryptography and passwords
 
-## Standard library
+## Standard Library
 
 `String`, `List<T>`, `Map<K, V>`, `Set<T>` and the numbers need no import; the rest is in `std` and `std::<name>`.
 

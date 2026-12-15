@@ -15,12 +15,12 @@ section_aliases:
 - [Init](#init): Start a package with `kova init`.
 - [Add](#add): Record a Git or local dependency with `kova add`.
 - [Targets](#targets): Name a package, a target inside it, or a standalone `.kova` file.
-- [Flags and exit status](#flags-and-exit-status): Put program arguments after `--`; a usage error exits 2.
-- [Documentation lint](#documentation-lint): Check public API comments and links with `kova doc --lint`.
-- [Dev and release](#dev-and-release): Dev checks may rewrite source; `--release` does not.
+- [Flags and Exit Status](#flags-and-exit-status): Put program arguments after `--`; a usage error exits 2.
+- [Documentation Lint](#documentation-lint): Check public API comments and links with `kova doc --lint`.
+- [Dev and Release](#dev-and-release): Dev checks may rewrite source; `--release` does not.
 - [Flags](#flags): Select tests, skip cached passes, apply fixes or turn on sanitizers.
-- [Release settings](#release-settings): `--release` optimizes and keeps runtime checks; no manifest settings.
-- [Build outputs](#build-outputs): Look in `kova-out/` for executables and C libraries.
+- [Release Settings](#release-settings): `--release` optimizes and keeps runtime checks; no manifest settings.
+- [Build Outputs](#build-outputs): Look in `kova-out/` for executables and C libraries.
 
 One binary makes packages, formats, checks, tests, runs, builds and prints docs. It runs on x86-64 and arm64 Linux and on Apple-silicon macOS, and builds for the machine it runs on unless `--target` names another platform (`kova doc platforms`).
 
@@ -60,7 +60,7 @@ kova version                         print the version and commit of the compile
 - A missing path, a file that isn't `.kova`, or a path inside `testdata/` is an error. A directory outside a package needs a `kova.toml`; to run a single file there, name the file instead.
 - `kova doc` finds the nearest package from the working directory. Outside a package it serves the guides and standard library. It takes no directory argument: change directory to inspect another package. Use `kova doc --list` for signatures, `kova doc --json` for structured output, or add `std` to either to export only the standard library's API.
 
-## Flags and exit status
+## Flags and Exit Status
 
 Flags go before or after the path, as in `kova run app --release -- input.txt`. Write flag values with `=`, as in `kova test --seed=7`. Program arguments always follow `--`, even when no target path is given: `kova run -- input.txt`.
 
@@ -70,7 +70,7 @@ A decline, a crash of `kova` itself, or an error that says it is a bug in kova: 
 
 Git dependencies are fetched when missing from the machine cache (`kova doc modules#dependencies`).
 
-## Documentation lint
+## Documentation Lint
 
 Run `kova doc --lint` in your package. It warns about missing module overviews, missing doc comments on public declarations, and unresolved backticked qualified links in those comments. It checks the root module and any modules listed in `public`. Add a `//` comment directly above a declaration or its marks; for a module overview, put a `//` comment block followed by a blank line before the module's primary file's first `import` or declaration (a licence header may come first, set off by a blank line; a block starting `Copyright`, `SPDX-License-Identifier` or `Licensed` is never the overview).
 
@@ -78,7 +78,7 @@ Every public type, function, constant and interface requirement needs a doc comm
 
 Links can name symbols from your package, `std`, and cached direct dependencies. Use a module's full path or the name bound by an import in the same file. Lint never fetches or rewrites files. If a dependency is missing from the cache, run `kova check` from the package to fetch it, then retry lint. Lint exits 1 on warnings or if it cannot finish, and 0 when clean. Ordinary builds don't check documentation.
 
-## Dev and release
+## Dev and Release
 
 There are two modes. No flag is development; `--release` is the production build and treats warnings as errors.
 
@@ -118,11 +118,11 @@ There are two modes. No flag is development; `--release` is the production build
 - `--apply` repeats check-and-edit for up to 50 passes and prints what it applied, each diagnostic of a named code that is left, and a summary such as `passes 2, applied 6, left 0, 2 other errors`, counting the errors of other codes the last check found. It edits files even with `--release`. It exits 1 while any error is left, of a named code or another, as `kova check` would; 0 means the files check clean. Example: `kova check --apply=untyped-local,own-missing`
 - Environment: `CC` picks the system C compiler (`kova doc c-abi#linking`). `KOVA_CACHE=0` turns off the default development body cache and the fallback standard library declarations cache. A build still uses the prebuilt declarations when available. `KOVA_CACHE_MIB` sets the machine cache budget in MiB (default 5120); evicted dependencies are fetched again. `KOVA_TEST_FRESH=1` skips only the test-pass cache.
 
-## Release settings
+## Release Settings
 
 `kova.toml` does not accept a `[release]` table (`not-built`). Release keeps runtime checks, optimizes for speed, and doesn't take `checks`, `optimize` or `min_cpu` settings.
 
-## Build outputs
+## Build Outputs
 
 `kova build` writes to `kova-out/<mode>/` beside `kova.toml` or beside the standalone file, or to `kova-out/<os-arch>/<mode>/` for another platform (`--target`). The mode is `dev` or `release`, with `-sanitize` or `-sanitize-thread` appended for sanitizer builds. Kova adds a `.gitignore` containing `*` to `kova-out/` if it doesn't have one. With `--out-dir=DIR`, Kova writes directly into that directory, without adding a mode subdirectory or ignore file.
 

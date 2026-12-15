@@ -10,18 +10,18 @@ section_aliases:
 
 # Ownership and Views
 
-- [Plain data](#plain-data): Plain data copies; owners move or are explicitly cloned.
+- [Plain Data](#plain-data): Plain data copies; owners move or are explicitly cloned.
 - [Modes](#modes): A bare parameter borrows to read, `mut` borrows to write, `own` takes.
 - [Moves](#moves): Use `own x` to move a named owner, but not on `return`.
 - [Views](#views): Return a view with `in`; copy it with `.clone()` if you need to keep it.
-- [Borrows in one call](#borrows-in-one-call): A call cannot take conflicting borrows, even through separate arguments.
-- [Recursive data](#recursive-data): Put recursive data behind an indirect field or a collection.
-- [Handle maps](#handle-maps): Use handles for stable links to movable items.
+- [Borrows in One Call](#borrows-in-one-call): A call cannot take conflicting borrows, even through separate arguments.
+- [Recursive Data](#recursive-data): Put recursive data behind an indirect field or a collection.
+- [Handle Maps](#handle-maps): Use handles for stable links to movable items.
 - [Cleanup](#cleanup): Drops clean up owners; use `hold` for a resource with a block lifetime.
 
 Every value has one owner and is dropped when the owner's scope ends or the owner is assigned a new value. No GC, no `free`, no `defer`, no lifetime annotations. A borrow never outlives the function body that makes it: references can't be stored or returned, except a view returned through `in`.
 
-## Plain data
+## Plain Data
 
 Whether a type copies or moves follows from its fields. There is no `Copy` marker.
 
@@ -146,7 +146,7 @@ pub fn add_and_measure(names: mut List<String>) usize {
 }
 ```
 
-## Borrows in one call
+## Borrows in One Call
 
 A call borrows its arguments together, after evaluating them. `f(mut a, a)` can't borrow the same place for writing and reading (`same-value`). A later argument also can't change the place an earlier one will borrow: `f(s, grow(mut s))` is rejected when `f` borrows `s`. Compare after the change or save the old value first; `p != p->shifted()` has the same conflict.
 
@@ -175,7 +175,7 @@ test "read from literals without taking their parts" {
 }
 ```
 
-## Recursive data
+## Recursive Data
 
 A field holding its own type needs `indirect` before the field type (`recursive-type` otherwise). The value lives on the heap; reading it needs no dereference. End a chain with an enum variant (`indirect ?Node` is not built).
 
@@ -190,7 +190,7 @@ pub enum Tree {
 }
 ```
 
-## Handle maps
+## Handle Maps
 
 Graphs, cycles and shared nodes use `std::HandleMap<T>`, which owns the values, and `std::Handle<T>`, a plain index plus generation that copies freely.
 

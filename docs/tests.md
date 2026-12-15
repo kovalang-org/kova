@@ -8,16 +8,16 @@ aliases: [test, testing, unit-test, assert, expect, mock, fake, stub, simulation
 
 # Tests and Simulation
 
-- [Test files](#test-files): Put tests in `.test.kova` files; narrow by path or exact name, or use `--list`.
-- [Cached passes](#cached-passes): `cached` is a reused pass; force a fresh run with `--no-cache`.
-- [Simulated worlds](#simulated-worlds): Take `testing::World` to run against simulated I/O, including files you create.
+- [Test Files](#test-files): Put tests in `.test.kova` files; narrow by path or exact name, or use `--list`.
+- [Cached Passes](#cached-passes): `cached` is a reused pass; force a fresh run with `--no-cache`.
+- [Simulated Worlds](#simulated-worlds): Take `testing::World` to run against simulated I/O, including files you create.
 - [Seeds](#seeds): A test's seed comes from its name and fixes its hashes; use the printed seed to replay a simulated failure.
 - [Assertions](#assertions): Compare values with `expect(got == want)`, which shows both on a failure; test an optional for null before reading its fields.
-- [Panic tests](#panic-tests): Use `panics "prefix"` for a test that must abort with that message.
-- [Debug printing](#debug-printing): `debug_print` writes to real stderr even with simulated I/O.
-- [Test output](#test-output): A passing test shows its `debug_print` lines; a failing one shows all it wrote; a long one is named on stderr.
+- [Panic Tests](#panic-tests): Use `panics "prefix"` for a test that must abort with that message.
+- [Debug Printing](#debug-printing): `debug_print` writes to real stderr even with simulated I/O.
+- [Test Output](#test-output): A passing test shows its `debug_print` lines; a failing one shows all it wrote; a long one is named on stderr.
 
-## Test files
+## Test Files
 
 - Tests live in `*.test.kova` files beside the code. A `test` block in any other file is `test-placement`.
 - A test file belongs to its module and sees private declarations. Ordinary files can't refer to anything declared in a test file.
@@ -48,13 +48,13 @@ A failed test prints a `replay:` command. Run it from the same working directory
 - A test taking `std::Io` runs with its module's folder as its working directory, so `testdata/input.json` works no matter where you start `kova test`.
 - A test taking `testing::World` starts with a read-only copy of the module's fixture files and directories at `/work/testdata`, also reachable as `testdata/input.json`. Symbolic links keep their target text; the runner never follows them on the host, and a link to a target outside the copied tree resolves to nothing in the simulation. Write temporary files elsewhere in the simulated world, for example under `/tmp`.
 
-## Cached passes
+## Cached Passes
 
 Development runs can reuse passing results of tests that take no `std::Io` and don't reach host-dependent operations like `debug_print`, C calls, or raw-pointer operations in package code. A simulated test with a `testdata` entry always runs, and so does a test that reaches `std`'s own C code, as `math::sin` and `std::crypto` do. Kova still checks and compiles the selection, then reuses a test's pass while the code it can reach compiles to the same bytes: an edit reruns the tests that reach the code it changed, and adding a test or other declarations elsewhere, or copying the package elsewhere, reruns none of the others. One exception: freeing a kind of value nothing in the package freed before, as a new `List<T>` or a struct that holds a `String`, reruns every test that frees a value, since they share the code that frees values.
 
 A cached result says `cached` instead of `pass`; the cached count is part of the passed total. Use `kova test --no-cache` to run every selected test without reading or writing cached passes. Release, explicit seeds, and sanitizers always run fresh, and so does every test when the environment sets a loader or allocator variable such as `LD_PRELOAD` or `MALLOC_CONF`. Failures and panics caused by resource exhaustion are never cached.
 
-## Simulated worlds
+## Simulated Worlds
 
 A `testing::World` simulates disk, network, clocks, randomness, environment, processes, signals and terminal, with tasks run in seeded turns. `sim` is read-only and `std::AnyThread`; call its methods with `.`. `testing::World.new(seed)` makes one yourself.
 
@@ -194,7 +194,7 @@ test "check a field of an optional record" {
 }
 ```
 
-## Panic tests
+## Panic Tests
 
 A panic can't be caught. A test that must panic says so after any parameter: `panics "start of message"`.
 
@@ -213,7 +213,7 @@ test "a full channel with no receiver deadlocks" (sim: testing::World) panics "a
 }
 ```
 
-## Debug printing
+## Debug Printing
 
 `debug_print(expr)` is a built-in statement: no import, no `io`. It writes `file:line: expr = value` (value as a literal), or `file:line: text` for a string literal, to the real standard error, even in a simulated world (not to `sim.stderr()`). `kova test` shows these lines under each test, passed or failed. Every `--release` command rejects it:
 
@@ -224,7 +224,7 @@ pub fn next_id(last: u32) u32 {
 }
 ```
 
-## Test output
+## Test Output
 
 `kova test` reports on its standard output, one test after another in file and source order, each result as soon as it and those before it are known. What a test wrote shows under its line:
 

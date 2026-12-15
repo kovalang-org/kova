@@ -10,9 +10,9 @@ section_aliases:
 
 # Files, Paths, Flags, Env, and Processes
 
-- [Reading files](#reading-files): Open a `FileReader`; bound a whole-file read with a byte limit.
-- [Reading lines](#reading-lines): Use a `BufferedReader` for line-by-line input; clone a line to keep it.
-- [Writing files](#writing-files): Open a `FileWriter` or use a `Draft` to replace a file; `fs::sync_dir` makes new names survive a crash.
+- [Reading Files](#reading-files): Open a `FileReader`; bound a whole-file read with a byte limit.
+- [Reading Lines](#reading-lines): Use a `BufferedReader` for line-by-line input; clone a line to keep it.
+- [Writing Files](#writing-files): Open a `FileWriter` or use a `Draft` to replace a file; `fs::sync_dir` makes new names survive a crash.
 - [Directories](#directories): Stat, list or walk directories; use `try` to stop a walk on error.
 - [Paths](#paths): `std::path` manipulates `/`-separated names without touching disk.
 - [Flags](#flags): Parse command arguments with `flags::Parser`.
@@ -22,14 +22,14 @@ section_aliases:
 
 Every call here that touches the OS takes `io` last (`kova doc io#capabilities`); its errors are `std::IoError` (`kova doc io#ioerror`). `std::path` and `std::flags` are pure. A path is a plain `String`.
 
-## Reading files
+## Reading Files
 
 - `fs::` functions act on names, a file's methods on contents. No `fs::read` or `fs::read_to_string` (`file-habit`): `var f = try fs::FileReader.open(path, io)`, which fails with `NotFound`, `IsDir`, ...
 - `f->read_all(limit, io) String!std::IoError`: reads the remaining bytes into memory. For a whole file, give the largest file size you accept, in bytes. More than `limit` gives `TooLarge`, not a prefix. A regular file's size can guide the initial allocation; the buffer grows if needed. Use a `read` loop to avoid holding the whole file.
 - `f->read(mut buf, io) ?[]u8!std::IoError in buf`: the filled part of `buf` (at least one byte), null at the end; loop with `for let piece = try f->read(mut buf, io) { ... }`. Dropping its result is `dropped-result`.
 - `f.read_exact_at(offset, mut buf, io)` (else `UnexpectedEof`), `f.stat(io)`. No `close`: dropping closes. Code over any byte source takes `input: mut std::Reader`.
 
-## Reading lines
+## Reading Lines
 
 - `std::BufferedReader<fs::FileReader>.new(own file)`; `input->read_line(longest, io) ?String!std::IoError in input`: the next line without `\n` (or `\r\n`), the last one even with no `\n`, then null. Longer than `longest` bytes is `LineTooLong`.
 - The line is a view into the buffer, valid until the next read: keep it with `.clone()`; reading again while it is in use is `borrowed`. `??` on it gives a view of the buffer or of the default.
@@ -52,7 +52,7 @@ pub fn matching_lines(path: String, prefix: String, io: std::Io) List<String>!st
 }
 ```
 
-## Writing files
+## Writing Files
 
 - `fs::FileWriter.open(path, if_exists, io)` creates a missing file. `fs::IfExists.Truncate` empties an existing one, `.Append` writes at its end, `.Fail` fails with `AlreadyExists`. `w->write(bytes, io)` writes all or fails; `w.sync(io)` waits for the disk. No `flush`, no `close`.
 - `std::BufferedWriter<W>.new(own w)` buffers any `std::Writer`; `out->flush(io)`. It must end in `try (own out).finish(io)` (returns `W`) or `(own out).discard()`, else `unfinished-writer`. After a failed write every later one fails. Writes smaller than 4096 bytes copy into the buffer, flushing first if they won't fit. A write of at least 4096 bytes goes straight to the underlying writer after any pending bytes; it isn't copied into that buffer.
@@ -242,7 +242,7 @@ pub fn branch_exists(name: String, io: std::Io) bool!GitError {
 }
 ```
 
-### Read stdout and stderr together
+### Read stdout and stderr Together
 
 When you manage the child's pipes yourself, drain both before waiting. A child can fill either pipe and block before it closes the other. Use one reader per stream in a `taskgroup (io)` rather than polling file descriptors; see `kova doc concurrency#concurrent-streams`.
 

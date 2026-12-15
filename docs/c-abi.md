@@ -9,10 +9,10 @@ aliases: [c, ffi, abi, extern, cgo, bindings, pointer, ptr, unsafe, export, call
 # C Interop and Raw Pointers
 
 - [Calling C](#calling-c): Declare C names in `c.h` and write `import c`.
-- [C types and handles](#c-types-and-handles): Pass C scalar types and opaque handles with their C types.
-- [C fields and unions](#c-fields-and-unions): Read packed fields and union members through their C spelling.
-- [Raw pointers](#raw-pointers): Use `std::ptr` for raw addresses and C strings.
-- [C call marks](#c-call-marks): Mark restricted C calls in `c.h`.
+- [C Types and Handles](#c-types-and-handles): Pass C scalar types and opaque handles with their C types.
+- [C Fields and Unions](#c-fields-and-unions): Read packed fields and union members through their C spelling.
+- [Raw Pointers](#raw-pointers): Use `std::ptr` for raw addresses and C strings.
+- [C Call Marks](#c-call-marks): Mark restricted C calls in `c.h`.
 - [Exports](#exports): Write `export fn` for a C entry point; the build emits its header.
 - [Exports with io](#exports-with-io): Take `io: std::Io` last; C's call gives the real one, a test a simulated one.
 - [Linking](#linking): Set `[c]` in `kova.toml` to link sources and libraries.
@@ -50,7 +50,7 @@ The compiler doesn't check what happens inside C or behind a raw pointer. Run `k
 - Variadic arguments (`c::printf`) take typed numbers, C strings, pointers and `null`. A bare integer literal or `c::` constant needs its C type written: `c::fcntl(fd, c::F_SETFD, i32(c::FD_CLOEXEC))` (else `untyped-literal`). A float literal passes as a `double`.
 - `c::` types stay inside the package: a `pub` signature or field in a module other packages import can't name one (`c-in-pub`). A `pub const` may take its value from a `c::` number.
 
-## C types and handles
+## C Types and Handles
 
 - A C struct or union is named by its typedef when it has one (`c::div_t`, `c::z_stream`). A tagged one with no typedef is `c::struct_timespec`, `c::union_sigval`.
 - C structs have no literal (`c-literal`): make one with `c::T.zero()`, then assign fields with `.`. A `char name[N]` field is `[N]u8`. A C struct is plain data, copied by `=`.
@@ -95,7 +95,7 @@ fn (b: mut HeapBytes)->cleanup() {
 }
 ```
 
-## C fields and unions
+## C Fields and Unions
 
 Read a union member with `u.field`, with no extra mark. All members are one place for borrow checking. `c::union_name.zero()` initializes its storage to all zeroes. You must know which member C wrote before interpreting it.
 
@@ -103,7 +103,7 @@ After `.` on a C value, C field names include keywords, fields promoted from ano
 
 Read or assign a packed field normally. A `mut` argument for an off-alignment field uses a temporary copy and writes it back; taking its address with `ptr::of` is `off-alignment`. Bit-fields and fields without a Kova type can be carried in a whole C value, but need a C accessor to read or change them individually. A struct or union with an unnamed bit-field that GCC and Clang pass differently on the target, as `union { float value; unsigned : 0; }` on Linux, can't cross by value to or from C (`c-by-value`): pass its address, `mut` in Kova and a pointer in C.
 
-## Raw pointers
+## Raw Pointers
 
 A raw pointer is `Ptr<T>`, and C's `void*` is `AnyPtr`; both are built in, and no module declares either name (`builtin-name`). `*` writes no type: C's, Zig's and Rust's `*T` is `star-type`, whose fix writes `Ptr<T>`, and `*void` `AnyPtr`. There is no `void` (`void-type`). `Ptr<T>` is never null, `?Ptr<T>` may be. There is no `*p`, `&x`, `p[i]` or `p + i`, and `unsafe { }` is `unsafe`. Everything goes through `import std::ptr`. A pointee is a number, `bool`, raw pointer, `export struct` or `c::` type; `Ptr<String>` and other Kova owners are `pointer-type`.
 
@@ -150,7 +150,7 @@ pub fn write_at(base: Ptr<u8>, off: usize, bytes: []u8) {
 - The slice written carries `mut`, so swapped arguments don't compile (`copy-order`), and neither does a count (`ptr::copy(dst, src, n)`). Two slices copy with `dst[..] = src`.
 - `c::memcpy` or `c::memmove` given a slice, a list, an array or a string is `c-memcpy`: nothing checks its count against the buffer. Its fix is `ptr::copy`. Between two raw pointers, `c::memcpy` is allowed.
 
-## C call marks
+## C Call Marks
 
 Every named function, method, `export fn`, `cleanup` or `test` whose own body calls `c::...` or `ptr::call` carries one mark on the line above. A missing mark, or a mark on a function that can't reach C at all, is `c-call-mark`. Other `ptr::` operations, such as `ptr::of`, `ptr::read` and `ptr::write`, don't need a mark. Callers of a marked wrapper need none. Anonymous functions and iterators can't call C directly.
 
