@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check tracked contents for references that public readers cannot follow."""
+"""Check tracked contents, or commit messages, for references that public readers cannot follow."""
 
 import argparse
 from collections import Counter
@@ -190,6 +190,25 @@ def scan(root, paths=None):
                         findings.add((rule, token))
 
 
+def messages(root, revisions):
+    """Each line of a commit message in `git log REVISIONS` with a private reference, as (commit, line number, rule,
+    token, line). A message is prose in whole: none of the files' exemptions apply, the ported board's included."""
+    raw = subprocess.check_output(['git', 'log', '-z', '--format=%H%n%B', *revisions, '--'], cwd=root)
+    for record in raw.split(b'\0'):
+        commit, _, body = record.decode('utf-8', errors='surrogateescape').partition('\n')
+        for number, line in enumerate(body.split('\n'), 1):
+            for rule, token in matches(line, PRIVATE_SCAN):
+                yield commit, number, rule, token, line
+
+
+def check_messages(root, revisions):
+    hits = 0
+    for commit, number, rule, token, line in messages(root, revisions):
+        print(f'{commit[:12]} message line {number}: {rule}: {token!r}\n    {line}')
+        hits += 1
+    return not hits, f'private references in commit messages: {hits} hit(s)'
+
+
 def check(root, *, strict, paths=None):
     counts = Counter()
     for path, line, rule, token in scan(root, paths):
@@ -205,9 +224,14 @@ def check(root, *, strict, paths=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--strict', action='store_true', help='exit 1 on findings')
+    parser.add_argument('--messages', action='store_true',
+                        help='check the messages of the commits `git log ARGS` lists instead of files; always strict')
     parser.add_argument('paths', nargs='*', help='check only these files (and what a Zig file among them embeds)')
     args = parser.parse_args(argv)
-    ok, summary = check(ROOT, strict=args.strict, paths=args.paths or None)
+    if args.messages:
+        ok, summary = check_messages(ROOT, args.paths or ['HEAD'])
+    else:
+        ok, summary = check(ROOT, strict=args.strict, paths=args.paths or None)
     print(summary)
     return 0 if ok else 1
 

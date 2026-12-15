@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Git's pre-push hook: refuse a push whose new commits' messages, or whose destination ref names, hold a reference
+public readers cannot follow (tools/private_refs.py's rules, as a message has them).
+
+Only what the remote reports in this push counts as already published: the old value of each ref pushed to. A
+new ref has its whole history checked (a tenth of a second for a few hundred commits). Remote-tracking refs are
+not trusted: they outlive the remote's branches, and a stale one can hold commits the remote no longer has. A
+deleted ref is not checked: deleting publishes nothing. Any failure of the check refuses the push. Install for every
+worktree of a clone with `git config core.hooksPath PATH`, PATH being this directory.
+"""
+
+from pathlib import Path
+import subprocess
+import sys
+
+
+def absent(sha):
+    return set(sha) == {'0'} or subprocess.run(['git', 'cat-file', '-e', sha + '^{commit}'],
+                                              stderr=subprocess.DEVNULL).returncode != 0
+
+
+def findings(refs, updates):
+    """Each hit as a line or two of text, for `updates`: git's `LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA` lines."""
+    tips, known = [], []
+    for update in updates:
+        _, local, remote_ref, old = update.split()
+        if set(local) == {'0'}:
+            continue
+        for rule, token in refs.matches(remote_ref, refs.PRIVATE_SCAN):
+            yield f'ref {remote_ref}: {rule}: {token!r}'
+        tips.append(local)
+        if not absent(old):
+            known.append(old)
+    if tips:
+        for commit, number, rule, token, line in refs.messages('.', [*tips, '--not', *known]):
+            yield f'commit {commit[:12]} message line {number}: {rule}: {token!r}\n    {line}'
+
+
+def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import private_refs
+    hits = list(findings(private_refs, sys.stdin.read().splitlines()))
+    if not hits:
+        return 0
+    print('push refused: a private reference would become public', *hits,
+          'Reword the commit (git rebase -i, "reword") or push to another ref name.', sep='\n', file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as exc:  # Fail closed: a check that can't run publishes nothing.
+        sys.exit(f'push refused: the private-reference check failed: {type(exc).__name__}: {exc}')

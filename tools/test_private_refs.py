@@ -3,6 +3,7 @@
 import contextlib
 import gzip
 import io
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -186,6 +187,94 @@ class PrivateReferences(unittest.TestCase):
         self.write('other.txt', macro)
         self.assertEqual(list(refs.scan(self.root)), [('other.txt', 1, 'batch ID', macro),
                                                      (path, 1, 'batch ID', macro)])
+
+
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME='A', GIT_AUTHOR_EMAIL='a@example.com', GIT_COMMITTER_NAME='A',
+               GIT_COMMITTER_EMAIL='a@example.com', GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+HOOKS = Path(refs.__file__).resolve().parent / 'hooks'
+
+
+class CommitMessages(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.git('init', '-q', '-b', 'main', 'repo')
+        self.git('init', '-q', '--bare', 'remote.git')
+        self.repo = self.root / 'repo'
+        self.git('remote', 'add', 'origin', self.root / 'remote.git')
+
+    def git(self, *args):
+        cwd = self.repo if hasattr(self, 'repo') else self.root
+        return subprocess.run(['git', '-c', f'core.hooksPath={HOOKS}', *map(str, args)], cwd=cwd, env=GIT_ENV,
+                              capture_output=True, text=True)
+
+    def commit(self, message):
+        self.assertEqual(self.git('commit', '-q', '--allow-empty', '-m', message).returncode, 0)
+        return self.git('rev-parse', 'HEAD').stdout.strip()
+
+    def test_a_message_is_prose_without_the_files_exemptions(self):
+        port = 'bench/ap' 'e/rust/'
+        self.commit(f'perf(bench): the ap' f'e port in {port} runs its swarm\n\nNo citation.')
+        bad = self.commit(f'fix(bench): {port} keeps its order\n\nSince T' '123 built it, see D' '5.')
+        self.assertEqual(list(refs.messages(self.repo, ['HEAD'])), [
+            (bad, 3, 'task ID', 'T' '123', 'Since T' '123 built it, see D' '5.'),
+            (bad, 3, 'decision ID', 'D' '5', 'Since T' '123 built it, see D' '5.')])
+        out = io.StringIO()
+        with patch.object(refs, 'ROOT', self.repo), contextlib.redirect_stdout(out):
+            self.assertEqual(refs.main(['--messages', 'HEAD~1']), 0)
+            self.assertEqual(refs.main(['--messages']), 1)
+        self.assertEqual(out.getvalue().splitlines()[-3:], [
+            f"{bad[:12]} message line 3: decision ID: 'D" "5'", '    Since T' '123 built it, see D' '5.',
+            'private references in commit messages: 2 hit(s)'])
+
+    def test_the_hook_refuses_a_push_that_would_publish_a_private_reference(self):
+        self.commit('feat: first')
+        self.assertEqual(self.git('push', '-q', 'origin', 'main').returncode, 0)
+        for message in ('fix(cache): faster (T' '123)', 'docs: per D' '5', 'chore: what the orchestr' 'ator asked'):
+            with self.subTest(message=message):
+                self.commit('feat: clean on top')
+                self.commit(f'{message}\n\nBody.')
+                push = self.git('push', 'origin', 'main')
+                self.assertEqual(push.returncode, 1, push.stderr)
+                self.assertIn('push refused', push.stderr)
+                self.assertIn('message line 1: ', push.stderr)
+                self.assertIn(f'\n    {message}\n', push.stderr)
+                self.git('reset', '-q', '--hard', 'origin/main')
+        self.assertEqual(self.git('ls-remote', 'origin').stdout.split(), [self.git('rev-parse', 'HEAD').stdout.strip(),
+                                                                            'refs/heads/main'])
+        # A ref name is published too.
+        branch = 'ap' 'e/T' '123-fix'
+        push = self.git('push', 'origin', f'main:refs/heads/{branch}')
+        self.assertEqual(push.returncode, 1, push.stderr)
+        self.assertIn(f'ref refs/heads/{branch}: private directory', push.stderr)
+        self.assertIn(f"task ID: 'T" "123-fix'", push.stderr)
+        # The commits a ref already holds on the remote are not checked again; deleting publishes nothing.
+        leaked = self.commit('fix: per D' '5')
+        self.assertEqual(self.git('push', '-q', '--no-verify', 'origin', 'main:refs/heads/side').returncode, 0)
+        self.commit('feat: clean')
+        self.assertEqual(self.git('push', '-q', 'origin', 'HEAD:refs/heads/side').returncode, 0)
+        self.assertEqual(self.git('push', '-q', 'origin', ':refs/heads/side').returncode, 0)
+        # A remote-tracking ref is no proof the remote has a commit: it outlives the remote's branch.
+        self.git('update-ref', 'refs/remotes/origin/stale', leaked)
+        for target in ('origin', self.root / 'remote.git'):
+            with self.subTest(target=target):
+                push = self.git('push', target, 'HEAD:refs/heads/next')
+                self.assertEqual(push.returncode, 1, push.stderr)
+                self.assertIn(f"commit {leaked[:12]} message line 1: decision ID: 'D" "5'", push.stderr)
+        # One bad ref among several refuses the whole push.
+        before = self.git('ls-remote', 'origin').stdout
+        self.git('reset', '-q', '--hard', 'origin/main')
+        self.commit('feat: clean again')
+        push = self.git('push', 'origin', 'HEAD:refs/heads/main', f'{leaked}:refs/heads/other')
+        self.assertEqual(push.returncode, 1, push.stderr)
+        self.assertEqual(self.git('ls-remote', 'origin').stdout, before)
+
+    def test_the_hook_refuses_when_its_check_fails(self):
+        self.commit('feat: first')
+        # Three fields where git writes four.
+        run = subprocess.run([HOOKS / 'pre-push', 'origin', 'x'], input='refs/heads/main 0123 refs/heads/main\n',
+                             cwd=self.repo, env=GIT_ENV, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn('push refused: the private-reference check failed: ValueError', run.stderr)
 
 
 if __name__ == '__main__':
