@@ -160,7 +160,8 @@ class BaselinePairTest(unittest.TestCase):
                             ('ownership_churn', ('nested', 'records')),
                             ('concurrency', ('pingpong', 'spawn', 'mapreduce', 'lock')),
                             ('wide_ints', ('pidigits', 'mulhash')),
-                            ('unicode_text', ('fold', 'graphemes', 'width'))):
+                            ('unicode_text', ('fold', 'graphemes', 'width')),
+                            ('math_fns', ('blackscholes', 'softmax', 'trig'))):
             with self.subTest(name=name):
                 rows = [f'{name}/{mode}' for mode in modes]
                 self.assertEqual(bp.selection([name]), (rows, [name]))

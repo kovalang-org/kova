@@ -147,9 +147,9 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 70)
+        self.assertEqual(len(rows), 73)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 56)
+        self.assertEqual(len(quick), 59)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
@@ -161,7 +161,8 @@ class ScoreboardTest(unittest.TestCase):
                       'ownership_churn/nested', 'ownership_churn/records',
                       *(f'concurrency/{k}' for k in ('pingpong', 'spawn', 'mapreduce', 'lock')),
                       'wide_ints/pidigits', 'wide_ints/mulhash',
-                      'unicode_text/fold', 'unicode_text/graphemes', 'unicode_text/width'}
+                      'unicode_text/fold', 'unicode_text/graphemes', 'unicode_text/width',
+                      'math_fns/blackscholes', 'math_fns/softmax', 'math_fns/trig'}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
@@ -395,6 +396,18 @@ class ScoreboardTest(unittest.TestCase):
                                b' '.join((stream, want)) + b'\n'):
                     with self.assertRaisesRegex(ValueError, 'failed timed-checksum oracle'):
                         inputs.oracle(row, lane, output)
+
+    def test_math_fns_checks_input_and_both_rounded_sums(self):
+        row = inputs.action(None, None, 'math_fns/trig')
+        digest, sine, cosine = 2445140225569258427, -147251008, 7475909840
+        for lane in ('native', 'c-handwritten', 'go', 'rust'):
+            with self.subTest(lane=lane):
+                output = f'{digest} {sine} {cosine} 1234\n'
+                self.assertEqual(inputs.oracle(row, lane, output.encode()), 2 * 8192 * 2800)
+                for bad in (f'{digest ^ 1} {sine} {cosine} 1234\n', f'{digest} {sine + 1} {cosine} 1234\n',
+                            f'{digest} {sine} {cosine + 1} 1234\n', f'{digest} {sine} {cosine}\n'):
+                    with self.assertRaisesRegex(ValueError, 'failed timed-checksum oracle'):
+                        inputs.oracle(row, lane, bad.encode())
 
     def test_output_volume_discards_payload_and_checks_stderr(self):
         row = inputs.action(None, None, 'output_volume/print')

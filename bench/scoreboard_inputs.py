@@ -109,6 +109,12 @@ STANDALONE_OUTPUTS = {
                                    checksum='6810792644751005300 9739093754965371973'),
     'unicode_text/width': dict(kind='timed-checksum', argv=['width'], work=200_000,
                                checksum='6810792644751005300 10659829317909005027'),
+    # Input digest and two rounded sums; work is options, exponentials, or trig calls respectively.
+    **{f'math_fns/{kernel}': dict(kind='timed-checksum', argv=[kernel], checksum=checksum, work=work)
+       for kernel, checksum, work in (
+           ('blackscholes', '6039398262292879560 250675476 144353549', 8192 * 1220),
+           ('softmax', '8397270718828761063 51200000 518136', 32 * 1000 * 1600),
+           ('trig', '2445140225569258427 -147251008 7475909840', 2 * 8192 * 2800))},
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
@@ -147,6 +153,7 @@ HANDWRITTEN = {
     'output_volume': '3614583c88b47be14e1db4d3bf5f33054903eaa5172fd1a474488b06d4eecdc8',
     'ownership_churn': '38ea2e4c85e49ab6fd746ee16ae3667dc5c109a0b3f2083b3ba55db070da9558',
     'wide_ints': '64204a81b86af3a6991ef356d42545ada325ffa0ffae760b4c9428520970bff1',
+    'math_fns': '73c46f260cdb787cc5a9999b6906d4630108463f65ef3304c59f8222ca225cf2',
 }
 # Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
 # for a newer CPU.

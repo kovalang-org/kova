@@ -1,0 +1,170 @@
+import std
+import std::math
+import std::stderr
+import std::stdout
+import std::time
+
+const OPTIONS: usize = 8192
+const PRICE_PASSES: usize = 1220
+const ROWS: usize = 32
+const WIDTH: usize = 1000
+const SOFTMAX_PASSES: usize = 1600
+const ANGLES: usize = 8192
+const TRIG_PASSES: usize = 2800
+
+struct Rng {
+    state: u32,
+    digest: u64,
+}
+
+fn Rng.new() Rng {
+    return Rng{ state: 0x12345678, digest: 14695981039346656037 }
+}
+
+fn (rng: mut Rng)->unit() f64 {
+    var x: u32 = rng.state
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    rng.state = x
+    rng.digest = (rng.digest ^ u64(x)) *% 1099511628211
+    return f64(x) / 4294967296.0
+}
+
+fn report(digest: u64, a: f64, b: f64, scale: f64, start: std::Instant, io: std::Io) !std::IoError {
+    let elapsed: i64 = (time::monotonic(io) - start) / 1ns
+    let left: i64 = i64(math::round(a * scale))
+    let right: i64 = i64(math::round(b * scale))
+    try stdout::print("${digest} ${left} ${right} ${elapsed}\n", io)
+}
+
+fn normal_cdf(x: f64) f64 {
+    let z: f64 = math::abs(x)
+    let k: f64 = 1.0 / (1.0 + 0.2316419 * z)
+    let p: f64 = (
+        k
+        * (
+            0.319381530
+            + k * (-0.356563782 + k * (1.781477937 + k * (-1.821255978 + k * 1.330274429)))
+        )
+    )
+    let tail: f64 = 0.3989422804014327 * math::exp(-0.5 * z * z) * p
+    if x < 0.0 {
+        return tail
+    }
+    return 1.0 - tail
+}
+
+struct OptionInput {
+    spot: f64,
+    strike: f64,
+    years: f64,
+}
+
+fn blackscholes(io: std::Io) !std::IoError {
+    let rate: f64 = 0.05
+    let vol: f64 = 0.2
+    var rng = Rng.new()
+    var input = [OPTIONS]OptionInput.filled(OptionInput{ spot: 0.0, strike: 0.0, years: 0.0 })
+    for slot in mut input {
+        slot.* = OptionInput{
+            spot: 50.0 + 100.0 * rng->unit(),
+            strike: 50.0 + 100.0 * rng->unit(),
+            years: 0.25 + 4.0 * rng->unit(),
+        }
+    }
+    var calls: f64 = 0.0
+    var puts: f64 = 0.0
+    let start: std::Instant = time::monotonic(io)
+    for _ in 0..<PRICE_PASSES {
+        for o in input {
+            let v: f64 = vol * math::sqrt(o.years)
+            let d1: f64 = (math::log(o.spot / o.strike) + (rate + 0.5 * vol * vol) * o.years) / v
+            let d2: f64 = d1 - v
+            let n1: f64 = normal_cdf(d1)
+            let n2: f64 = normal_cdf(d2)
+            let strike: f64 = o.strike * math::exp(-rate * o.years)
+            calls += o.spot * n1 - strike * n2
+            puts += strike * (1.0 - n2) - o.spot * (1.0 - n1)
+        }
+    }
+    try report(rng.digest, calls, puts, 1.0, start, io)
+}
+
+fn softmax(io: std::Io) !std::IoError {
+    var rng = Rng.new()
+    var input = [ROWS][WIDTH]f64.filled([WIDTH]f64.filled(0.0))
+    for row in mut input {
+        for slot in mut row {
+            slot.* = 20.0 * rng->unit() - 10.0
+        }
+    }
+    var weights = [WIDTH]f64.filled(0.0)
+    var mass: f64 = 0.0
+    var squares: f64 = 0.0
+    let start: std::Instant = time::monotonic(io)
+    for _ in 0..<SOFTMAX_PASSES {
+        for i in 0..<ROWS {
+            let row: []f64 = input[i][0..]
+            let max: f64 = row.max() ?? -f64.INF
+            var sum: f64 = 0.0
+            for j, x in row {
+                let weight: f64 = math::exp(x - max)
+                weights[j] = weight
+                sum += weight
+            }
+            let inverse: f64 = 1.0 / sum
+            for weight in weights {
+                let p: f64 = weight * inverse
+                mass += p
+                squares += p * p
+            }
+        }
+    }
+    try report(rng.digest, mass, squares, 1000.0, start, io)
+}
+
+struct AnglePair {
+    sine: f64,
+    cosine: f64,
+}
+
+fn trig(io: std::Io) !std::IoError {
+    var rng = Rng.new()
+    let scales: [3]f64 = [0.5, 1000.0, 1000000.0]
+    var input = [ANGLES]AnglePair.filled(AnglePair{ sine: 0.0, cosine: 0.0 })
+    for i, slot in mut input {
+        let scale: f64 = scales[i % scales.len()]
+        slot.* = AnglePair{
+            sine: (2.0 * rng->unit() - 1.0) * scale,
+            cosine: (2.0 * rng->unit() - 1.0) * scale,
+        }
+    }
+    var sines: f64 = 0.0
+    var cosines: f64 = 0.0
+    let start: std::Instant = time::monotonic(io)
+    for _ in 0..<TRIG_PASSES {
+        for a in input {
+            sines += math::sin(a.sine)
+            cosines += math::cos(a.cosine)
+        }
+    }
+    try report(rng.digest, sines, cosines, 1000.0, start, io)
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() != 2 {
+        stderr::print("usage: math_fns blackscholes|softmax|trig\n", io)
+        return 2
+    }
+    match args[1] {
+        "blackscholes" => try blackscholes(io)
+        "softmax" => try softmax(io)
+        "trig" => try trig(io)
+        _ => {
+            stderr::print("usage: math_fns blackscholes|softmax|trig\n", io)
+            return 2
+        }
+    }
+    return 0
+}

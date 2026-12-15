@@ -61,6 +61,7 @@ KOVA_EDITS = {
     'concurrency': ('src/main.kova', 'const ROUNDS: usize = 1_000_000', 'const ROUNDS: usize = 1_000_001'),
     'wide_ints': ('src/main.kova', 'const DIGITS: usize = 5000', 'const DIGITS: usize = 5001'),
     'unicode_text': ('src/main.kova', 'const COLUMNS: usize = 40', 'const COLUMNS: usize = 41'),
+    'math_fns': ('src/main.kova', 'const TRIG_PASSES: usize = 2800', 'const TRIG_PASSES: usize = 2801'),
     'frontend': ('src/main.kova', 'usize(u32.MAX)', 'usize(u32.MAX - 1)'),
     'lox': ('src/interpreter.kova', 'Io) Value!Fault {\n    if id == 0 {', 'Io) Value!Fault {\n    if id < 1 {'),
     'loc': ('src/main.kova', 'name == "zig-out"', 'name == "zig-result"'),

@@ -59,7 +59,9 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual(targets.BUILDS.count('wide_ints'), 1)
         self.assertTrue({'unicode_text/fold', 'unicode_text/graphemes', 'unicode_text/width'} <= set(targets.ROWS))
         self.assertEqual(targets.BUILDS.count('unicode_text'), 1)
-        self.assertEqual(len(targets.FULL_ROWS), 66)
+        self.assertTrue({'math_fns/blackscholes', 'math_fns/softmax', 'math_fns/trig'} <= set(targets.ROWS))
+        self.assertEqual(targets.BUILDS.count('math_fns'), 1)
+        self.assertEqual(len(targets.FULL_ROWS), 69)
 
     def test_row_warms_each_lane_then_rotates_and_repeats_over_spread(self):
         calls, cpu = [], iter([100, 100, 100, 100, 110, 100, 100, 100, 100, 100, 100, 100])
