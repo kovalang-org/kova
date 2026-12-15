@@ -1,5 +1,7 @@
 """Row counts: the bar's verdict, the figures per layout, and the commands each phase runs."""
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -171,6 +173,29 @@ class PlumbingTest(unittest.TestCase):
                          [('head', 0, 1001, 2000), ('base', 0, 1000, 2000), ('base', 1, 1000, 2000),
                           ('head', 1, 1001, 2000)])
         self.assertEqual(len(found['load']), 2)
+
+    def test_mac_counts_use_the_stderr_summary_for_discarded_payloads(self):
+        row = 'output_volume/fasta'
+        with TemporaryDirectory() as folder:
+            out = Path(folder)
+            exe = out / 'program'
+            exe.write_text('#!/bin/sh\nprintf "payload\\n"\nprintf "255852544 16347611707032679532 123\\n" >&2\n')
+            exe.chmod(0o755)
+            rc.save(out / 'plan.json', dict(layouts=1, rounds=1, rows={row: {lane: [exe.name] for lane in rc.LANES}}))
+
+            def run(argv, cwd, env):
+                proc = rc.sp.run(argv, cwd=cwd, env=env, capture_output=True)
+                return dict(status=proc.returncode, stdout=proc.stdout, stderr=proc.stderr, instructions=1, cycles=1)
+
+            report = StringIO()
+            with mock.patch('targets.build_launcher'), mock.patch('targets.run', side_effect=run), \
+                 redirect_stdout(report), mock.patch.object(rc, 'say'):
+                rc.mac_measure(out)
+        result = json.loads(report.getvalue())['rows'][row]
+        self.assertIsInstance(result, list, result)
+        samples = result[0]['samples']
+        self.assertEqual([s['work'] for s in samples], [255_852_544] * 2)
+
 
 if __name__ == '__main__':
     unittest.main()

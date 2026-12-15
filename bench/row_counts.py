@@ -316,7 +316,7 @@ def mac_measure(remote_dir):
                 for layout in range(conf['layouts']):
                     for lane in pair(list(LANES), max(round_, 0) + layout):
                         exe = remote_dir / exes[lane][layout]
-                        r = targets.run([str(exe), *action['argv']], exe.parent, env)
+                        r = targets.run(inputs.runtime_argv(action, str(exe)), exe.parent, env)
                         if r['status'] or r['stderr']:
                             raise ValueError(f'{lane} layout {layout}: exit {r["status"]}, '
                                              f'stderr {r["stderr"][:200]!r}')

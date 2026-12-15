@@ -147,16 +147,17 @@ class ScoreboardTest(unittest.TestCase):
 
     def test_inventory(self):
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 56)
+        self.assertEqual(len(rows), 59)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 42)
+        self.assertEqual(len(quick), 45)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
                       'byte_hash/order', 'byte_hash/shifts', 'num_text/prices', 'num_text/roundtrip',
                       *(f'int_loops/{k}' for k in ('sum', 'dot', 'histogram', 'prefix', 'adler')),
                       *(f'index_loops/{k}' for k in ('edit', 'life', 'bfs')),
-                      'string_keys/count', 'string_keys/sort'}
+                      'string_keys/count', 'string_keys/sort',
+                      'output_volume/lines', 'output_volume/fasta', 'output_volume/print'}
         self.assertTrue(standalone <= set(quick))
         self.assertTrue(standalone.isdisjoint(core_llvm.ROWS))
         self.assertEqual([k for k in quick if k.startswith('loc/')], ['loc/5000'])
@@ -357,6 +358,16 @@ class ScoreboardTest(unittest.TestCase):
             calls = seed_rust.call_args_list
             self.assertEqual({call.args[2] for call in calls}, {'0123456789abcdef' * 2})
             self.assertEqual(sorted(call.kwargs['required'] for call in calls), [False, False, False, True, True])
+
+    def test_output_volume_discards_payload_and_checks_stderr(self):
+        row = inputs.action(None, None, 'output_volume/print')
+        argv = ['-c', 'echo payload; printf "%s\\n" "$1" >&2', 'sh', '12000000 6923735972753133104 123']
+        cmd = inputs.runtime_argv(dict(row, argv=argv), '/bin/sh')
+        ran = sp.run(cmd, capture_output=True, check=True)
+        self.assertFalse(ran.stderr)
+        self.assertEqual(inputs.oracle(row, 'native', ran.stdout), 12_000_000)
+        with self.assertRaisesRegex(ValueError, 'failed timed-checksum oracle'):
+            inputs.oracle(row, 'native', ran.stdout + b'unexpected diagnostic\n')
 
     def test_standalone_text_oracles(self):
         for name, output, work in (

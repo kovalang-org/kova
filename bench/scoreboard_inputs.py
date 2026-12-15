@@ -80,6 +80,12 @@ STANDALONE_OUTPUTS = {
                               checksum='9719311799121192162 17089258235630426689'),
     'string_keys/sort': dict(kind='timed-checksum', argv=['sort'], work=793_180,
                              checksum='6619222625727800190 16471908714236941330'),
+    # Payload goes to /dev/null; the byte count, input digest and kernel time come from stderr. Work is bytes.
+    **{f'output_volume/{kernel}': dict(kind='timed-checksum', argv=[kernel], discard_stdout=True,
+                                      checksum=f'{size} {digest}', work=size)
+       for kernel, size, digest in (('lines', 165_000_000, 8894571510148746608),
+                                    ('fasta', 255_852_544, 16347611707032679532),
+                                    ('print', 12_000_000, 6923735972753133104))},
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
@@ -115,6 +121,7 @@ HANDWRITTEN = {
     'int_loops': '56b3364f8d3d3bbdda9f9984c9a237cefdeb01195702d3ed6d1d1f335b3c9e83',
     'index_loops': 'b29c54164c052079b665bf5a28b6038490d295da2c37fe30eb0a9946ea4549be',
     'string_keys': '55cce710ac033f55822289bdadd543f8e29a1a75db2597ae45fcc1bdb57424c5',
+    'output_volume': '3614583c88b47be14e1db4d3bf5f33054903eaa5172fd1a474488b06d4eecdc8',
 }
 # Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
 # for a newer CPU.
@@ -808,7 +815,16 @@ def seed_rust(out, binary, seed, *, required):
     binary.update(seed=seed, rust_shim=str(shim), hash_range=[f'{start:x}', f'{start + size:x}'])
 
 
-def launch(launcher, exe, argv, binary, log, env):
+def runtime_argv(action, *command):
+    argv = [*command, *action['argv']]
+    if action.get('discard_stdout'):
+        # Capture the checksum on the original stdout, and give the program a redirected fd 1.
+        # Any other stderr text still fails the checksum oracle.
+        return ['/bin/sh', '-c', 'exec "$@" 2>&1 >/dev/null', 'sh', *argv]
+    return argv
+
+
+def launch(launcher, exe, action, binary, log, env):
     if 'rust_shim' in binary:
         path = log.with_suffix('.seed')
         path.touch(exist_ok=False)
@@ -820,8 +836,8 @@ def launch(launcher, exe, argv, binary, log, env):
         just.touch(exist_ok=False)
         env = dict(env, SCORE_PRELOAD=binary['interposer'], FROZEN_HASH_SITE=binary['site'], FROZEN_HASH_EXE=exe,
                    FROZEN_HASH_BYTES=binary['seed'], FROZEN_HASH_LOG=str(just))
-    return [launcher, binary.get('entropy', 'none'), binary.get('seed', '0' * 16),
-            str(log.with_suffix('.seed')), exe, *argv], env
+    return runtime_argv(action, launcher, binary.get('entropy', 'none'), binary.get('seed', '0' * 16),
+                        str(log.with_suffix('.seed')), exe), env
 
 
 def verify_seed(binary, log):

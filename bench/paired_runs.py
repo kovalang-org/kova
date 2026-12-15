@@ -75,7 +75,7 @@ def plan_actions(out, rows):
 def runtime_command(item, launcher, exe, log, **evidence):
     env = dict(os.environ, LC_ALL='C', **item['action'].get('env', {}))
     env.update(evidence)
-    return inputs.launch(launcher, str(exe), item['action']['argv'], item['seed'], log, env)
+    return inputs.launch(launcher, str(exe), item['action'], item['seed'], log, env)
 
 
 def check_output(item, label, exe, log, stdout, score):

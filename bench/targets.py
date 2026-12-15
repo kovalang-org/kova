@@ -229,7 +229,7 @@ def measure_row(action, lanes, reps, repeat):
     env = dict(ENV, PATH=os.environ['PATH'], **action.get('env', {}))
 
     def one(lane):
-        r = run([str(lanes[lane]), *action['argv']], lanes[lane].parent, env)
+        r = run(inputs.runtime_argv(action, str(lanes[lane])), lanes[lane].parent, env)
         try:
             if r['status'] or r['stderr']:
                 raise ValueError(f'exit {r["status"]}, stderr {r["stderr"][:200]!r}')
