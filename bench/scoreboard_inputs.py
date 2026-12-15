@@ -63,6 +63,13 @@ STANDALONE_OUTPUTS = {
                             times=2, work=4_000_000),
     'num_text/roundtrip': dict(kind='timed-checksum', argv=['roundtrip'],
                                checksum='12106049773124395480 13484062361086785023', times=2, work=300_000),
+    # Work is items summed, counted or read: passes times items per pass.
+    **{f'int_loops/{kernel}': dict(kind='timed-checksum', argv=[kernel], checksum=checksum, work=work)
+       for kernel, checksum, work in (('sum', 1741554132549712474, 20_000 * 32_768),
+                                      ('dot', 16995404406283855133, 10_000 * 32_768),
+                                      ('histogram', 16742348716246500656, 1_000 * 262_144),
+                                      ('prefix', 17522968415890804372, 10_000 * 32_768),
+                                      ('adler', 10019365163226436660, 2_000 * 262_144))},
 }
 STANDALONE_PACKAGES = {}
 for key in STANDALONE_OUTPUTS:
@@ -92,6 +99,7 @@ HANDWRITTEN = {
     'mandelbrot': '6973054d2dd44fdac4eab04dc341e7e19f00210429eb8a85edfd26998a09ce49',
     'byte_hash': '18a967acc97dd7af174004daec606b5267f7b2e927323b09c20090bf344935bf',
     'num_text': 'c72b6701b9571f741296306d34899d7a4c8573eccbe467ce9f77ca692249dfbf',
+    'int_loops': '56b3364f8d3d3bbdda9f9984c9a237cefdeb01195702d3ed6d1d1f335b3c9e83',
 }
 # Every hand-written C port builds with this one command, for the baseline ISA even if the local toolchain is configured
 # for a newer CPU.
