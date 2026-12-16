@@ -1,0 +1,1790 @@
+//! Selection of checks, terminators, calls and C entries, and the passes
+//! that finish a body: hoisted and deferred definitions, and float memory.
+
+import std
+import kova_selfhost::core
+import kova_selfhost::abi
+
+fn (m: mut Func)->reset(isa: Isa) {
+    m.isa = isa
+    m.insts->clear()
+    m.operands->clear()
+    m.types->clear()
+    m.blocks->clear()
+    m.params->clear()
+    m.spare_constants->clear()
+    m.memories->clear()
+    m.compare_literals->clear()
+    m.switches->clear()
+    m.switch_cases->clear()
+    m.switch_table->clear()
+    m.switch_masks->clear()
+    m.parts->clear()
+    m.quad_args->clear()
+    m.quad_inputs->clear()
+    m.homes->clear()
+    m.graph_slots = 0
+    m.trace = core::Trace.None
+    m.sanitize = core::Sanitizer.None
+    m.outgoing = 0
+    m.outgoing_alignment = 16
+    m.c_entry = false
+    m.c_ret = EntryRet.None
+    m.c_dest = null
+    m.sse_inputs = 0
+}
+
+// Checks.
+
+fn (s: Selector).word_literal(g: core::Graph, v: ValueId) ?u64 {
+    return s.iconst(g, v)
+}
+
+/// A word count known from how it is computed: a literal, or the count of a
+/// range `[a..<a + k]` with `k` a literal.
+fn (s: Selector).exact_count(g: core::Graph, v: ValueId) ?u64 {
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return null
+    }
+    match op {
+        core::Op.Iconst => return op.bits
+        core::Op.Arithmetic => {
+            if op.kind != core::Arithmetic.Sub {
+                return null
+            }
+            let stop = op.pair[0]
+            let start = op.pair[1]
+            let s0: ?u64 = s.word_literal(g, start)
+            if s0 != null {
+                let e: ?u64 = s.word_literal(g, stop)
+                if e == null {
+                    return null
+                }
+                return e -% s0
+            }
+            let end: ?core::Op = s.def(g, stop)
+            if end == null {
+                return null
+            }
+            match end {
+                core::Op.Arithmetic => {
+                    if end.kind != core::Arithmetic.Add {
+                        return null
+                    }
+                    if end.pair[0] == start {
+                        return s.word_literal(g, end.pair[1])
+                    }
+                    if end.pair[1] == start {
+                        return s.word_literal(g, end.pair[0])
+                    }
+                    return null
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (int: IntLane).int_max() u64 {
+    if int.signed {
+        return (1 << u64(int.bits - 1)) - 1
+    }
+    return u64.MAX >> (64 - u64(int.bits))
+}
+
+/// The most an unsigned value can be, from how it is computed.
+fn (s: Selector).unsigned_bound(g: core::Graph, v: ValueId, depth: u8) ?u64 {
+    let ty: Lane = g.lane(v)
+    let bits: u8
+    match ty {
+        Lane.Int => {
+            if ty.signed {
+                return null
+            }
+            bits = ty.bits
+        }
+        _ => return null
+    }
+    let max = IntLane{ bits: bits, signed: false }.int_max()
+    if depth == 0 {
+        return max
+    }
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return max
+    }
+    match op {
+        core::Op.Iconst => return op.bits & max
+        core::Op.Convert => {
+            let f: Lane = g.lane(op.value)
+            match f {
+                Lane.Bool => return 1
+                Lane.Int => {
+                    if f.signed || f.bits > bits {
+                        return max
+                    }
+                    return s.unsigned_bound(g, op.value, depth - 1) ?? max
+                }
+                _ => return max
+            }
+        }
+        core::Op.Arithmetic => {
+            let k: ?u64 = s.integer_literal(g, op.pair[1])
+            match op.kind {
+                core::Arithmetic.BitAnd => {
+                    let l: u64 = s.unsigned_bound(g, op.pair[0], depth - 1) ?? max
+                    let r: u64 = s.unsigned_bound(g, op.pair[1], depth - 1) ?? max
+                    if l < r {
+                        return l
+                    }
+                    return r
+                }
+                core::Arithmetic.Shl => {
+                    if k == null || k >= u64(bits) {
+                        return max
+                    }
+                    let l: ?u64 = s.unsigned_bound(g, op.pair[0], depth - 1)
+                    if l == null {
+                        return max
+                    }
+                    if l <= (max >> k) {
+                        return l << k
+                    }
+                    return max
+                }
+                core::Arithmetic.Shr => {
+                    if k == null || k >= u64(bits) {
+                        return max
+                    }
+                    let l: u64 = s.unsigned_bound(g, op.pair[0], depth - 1) ?? max
+                    return l >> k
+                }
+                core::Arithmetic.Rem => {
+                    if k == null {
+                        return max
+                    }
+                    if k != 0 {
+                        return k - 1
+                    }
+                    return max
+                }
+                _ => return max
+            }
+        }
+        _ => return max
+    }
+}
+
+fn (s: Selector).literal_check_holds(g: core::Graph, pred: core::Predicate) bool {
+    match pred {
+        core::Predicate.Nonzero => return (s.integer_literal(g, pred.value) ?? 0) != 0
+        core::Predicate.UnsignedLimit => {
+            let most: ?u64 = s.unsigned_bound(g, pred.value, 4)
+            if most != null {
+                return most <= pred.bound
+            }
+            let imm: ?i32 = s.canonical_immediate(g, pred.value, g.lane(pred.value))
+            if imm == null {
+                return false
+            }
+            return imm >= 0 && u64(imm) <= pred.bound
+        }
+        core::Predicate.ByteOrder => return s.exact_count(g, pred.count) == u64(pred.width)
+        _ => return false
+    }
+}
+
+/// A check's exit: the rows of its success block the exit already selected
+/// (its first instruction, fused with an overflow test).
+fn (s: mut Selector)->select_check(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    pred: core::Predicate,
+    core_block: BlockId,
+    next: usize,
+    failure: BlockId,
+) usize {
+    var skip: usize = 0
+    match pred {
+        core::Predicate.Fits => {
+            let ty: Lane = g.lane(pred.pair[0])
+            let int = int_of(ty)
+            // The successor has only the check as predecessor: its first
+            // operation can both produce the result and test the witness.
+            var result: ?ValueId = null
+            let b: core::Basic = g.block_rows()[next]
+            if pred.kind != core::Arithmetic.Div && b.insts.count != 0 {
+                let first: core::Inst = g.inst_rows()[usize(b.insts.start)]
+                match first.op {
+                    core::Op.Arithmetic => {
+                        if (
+                            first.op.checked_at == core_block
+                            && first.op.kind == pred.kind
+                            && first.op.pair[0] == pred.pair[0]
+                            && first.op.pair[1] == pred.pair[1]
+                        ) {
+                            skip = 1
+                            result = first.result
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if (
+                pred.kind == core::Arithmetic.Add
+                || pred.kind == core::Arithmetic.Sub
+                || (pred.kind == core::Arithmetic.Mul && int.signed && int.bits >= 16)
+            ) {
+                let imm: ?i32
+                if pred.kind != core::Arithmetic.Mul {
+                    imm = s.rules.arith.immediate(s.canonical_immediate(g, pred.pair[1], ty))
+                } else {
+                    imm = null
+                }
+                // A check without a fused result still needs an ALU destination.
+                let d: ValueId
+                if result == null {
+                    d = s.temp(mut m, ty)
+                } else {
+                    d = result
+                }
+                let op = Op.ExitAlu{ kind: pred.kind, int: int, imm: imm, failure: failure }
+                if imm == null {
+                    s.add2(mut m, op, in_reg(pred.pair[0]), in_reg(pred.pair[1]), in_reg(d), 0)
+                } else {
+                    s.add1(mut m, op, in_reg(pred.pair[0]), in_reg(d), 0)
+                }
+            } else {
+                let form: Form
+                if pred.kind == core::Arithmetic.Div {
+                    form = Form.OverflowDiv
+                } else {
+                    form = Form.OverflowMul
+                }
+                let dst: ?Operand
+                if result != null {
+                    dst = s.def_of(form, result)
+                } else {
+                    dst = null
+                }
+                s.add2(
+                    mut m,
+                    Op.ExitOverflow{ kind: pred.kind, int: int, failure: failure },
+                    s.use_of(form, 0, pred.pair[0]),
+                    s.use_of(form, 1, pred.pair[1]),
+                    dst,
+                    s.clobbers_of(form),
+                )
+            }
+        }
+        core::Predicate.Nonzero => {
+            s.add1(mut m, Op.ExitNonzero{ failure: failure }, in_reg(pred.value), null, 0)
+        }
+        core::Predicate.Conversion => {
+            let from: Lane = g.lane(pred.value)
+            let form: Form
+            if pred.to == Lane.F32 {
+                form = Form.ConversionToF32
+            } else if lane_float(from) {
+                form = Form.ConversionFromFloat
+            } else {
+                form = Form.Conversion
+            }
+            s.add1(
+                mut m,
+                Op.ExitConversion{ from: from, to: pred.to, failure: failure },
+                s.use_of(form, 0, pred.value),
+                null,
+                s.clobbers_of(form),
+            )
+        }
+        core::Predicate.UnsignedLimit => {
+            let op = Op.ExitLimit{ bound: pred.bound, failure: failure }
+            if s.rules.compare.fits_unsigned(pred.bound) {
+                s.add1(mut m, op, in_reg(pred.value), null, 0)
+            } else {
+                s.add1(
+                    mut m,
+                    op,
+                    s.use_of(Form.LimitWide, 0, pred.value),
+                    null,
+                    s.clobbers_of(Form.LimitWide),
+                )
+            }
+        }
+        core::Predicate.Index => {
+            if s.sunk(pred.pair[1]) == Sink.Memory {
+                let o: Operands = s->memory_operand(mut m, g, pred.pair[1])
+                var uses: [3]Operand = [in_reg(pred.pair[0]), no_operand(), no_operand()]
+                for j in 0..<o.n {
+                    uses[1 + j] = o.uses[j]
+                }
+                s.add(
+                    mut m,
+                    Op.ExitBounds{ failure: failure, mem: o.mem },
+                    uses[0..<(1 + o.n)],
+                    null,
+                    0,
+                )
+            } else {
+                s.add2(
+                    mut m,
+                    Op.ExitBounds{ failure: failure, mem: null },
+                    in_reg(pred.pair[0]),
+                    in_reg(pred.pair[1]),
+                    null,
+                    0,
+                )
+            }
+        }
+        core::Predicate.ByteOrder => {
+            s.add1(
+                mut m,
+                Op.ExitByteOrder{ width: pred.width, failure: failure },
+                in_reg(pred.count),
+                null,
+                0,
+            )
+        }
+        core::Predicate.Slice => {
+            let b: core::SliceCheck = pred.bounds
+            var operands: [4]Operand = [in_reg(b.count), no_operand(), no_operand(), no_operand()]
+            var n: usize = 1
+            let end: ?ValueId = b.end
+            if end != null {
+                operands[n] = in_reg(end)
+                n += 1
+            }
+            let start: ?ValueId = b.start
+            if start != null {
+                operands[n] = in_reg(start)
+                operands[n + 1] = in_reg(b.stop)
+                n += 2
+            }
+            s.add(
+                mut m,
+                Op.ExitSlice{
+                    failure: failure,
+                    start: start != null,
+                    end: end != null,
+                    inclusive: b.inclusive,
+                },
+                operands[0..<n],
+                null,
+                0,
+            )
+        }
+    }
+    return skip
+}
+
+// Calls.
+
+fn (s: Selector).call_result(g: core::Graph, result: ?ValueId) ?Operand {
+    if result == null {
+        return null
+    }
+    return pinned(s.env().private.result_of(class_of(g.lane(result))), result)
+}
+
+/// The registers of a result of several lanes, into `regs`: their count.
+fn (s: Selector).result_lanes(x: core::Prototypes, shape: core::Shape, regs: mut [3]Preg) usize {
+    var classes: [3]abi::Class = [abi::Class.Gpr, abi::Class.Gpr, abi::Class.Gpr]
+    let result: ?Lane = shape.result
+    classes[0] = class_of(result ?? Lane.Ptr)
+    let later: []Lane = x.result_lanes(shape)
+    for k in 0..<later.len() {
+        classes[1 + k] = class_of(later[k])
+    }
+    let n = later.len() + 1
+    s.env().private.result_lanes(classes[0..<n], mut regs[0..<n])
+    return n
+}
+
+fn (s: Selector).call_arg(m: mut Func, uses: mut List<Operand>, loc: Arg, value: ValueId) {
+    match loc {
+        Arg.InReg => uses->push(pinned(loc.reg, value))
+        Arg.Stack => {
+            if loc.offset + 8 > m.outgoing {
+                m.outgoing = loc.offset + 8
+            }
+            s.add1(
+                mut m,
+                Op.StackArg{ offset: loc.offset, bytes: lane_bytes(m.types[usize(value.index)]) },
+                in_reg(value),
+                null,
+                0,
+            )
+        }
+    }
+}
+
+/// A traced frame's PC table names the line of a call that passes no site.
+fn (s: Selector).note_site(m: mut Func, g: core::Graph, p: core::Payloads, site: ?SiteId) {
+    if site == null {
+        return
+    }
+    let row: core::Site = p.site(site)
+    match g.trace {
+        core::Trace.Linked => {}
+        _ => return
+    }
+    if row.inherited || row.line == 0 {
+        return
+    }
+    s.add0(mut m, Op.NoteSite{ site: site }, null)
+}
+
+fn scalar_value(sig: mut abi::Signature, ty: Lane) abi::Value {
+    match ty {
+        Lane.Bool => return sig->scalar(abi::LeafKind.Unsigned, 1)
+        Lane.Ptr => return sig->scalar(abi::LeafKind.Unsigned, 8)
+        Lane.F32 => return sig->scalar(abi::LeafKind.Float, 4)
+        Lane.F64 => return sig->scalar(abi::LeafKind.Float, 8)
+        Lane.Int => {
+            if ty.signed {
+                return sig->scalar(abi::LeafKind.Signed, ty.bits / 8)
+            }
+            return sig->scalar(abi::LeafKind.Unsigned, ty.bits / 8)
+        }
+    }
+}
+
+/// A runtime entry's call: each lane in the C convention's next register of
+/// its class, or its next stack word; on Apple's arm64 as its plan places
+/// them.
+fn (s: mut Selector)->runtime_call(
+    m: mut Func,
+    g: core::Graph,
+    callee: u32,
+    args: []ValueId,
+    result: ?ValueId,
+) {
+    var uses = List<Operand>.new()
+    if s.rules.convention == abi::Convention.AppleArm64 {
+        s.sig->clear()
+        for arg in args {
+            let v: abi::Value = scalar_value(mut s.sig, g.lane(arg))
+            s.sig.params->push(v)
+        }
+        let placed: ?abi::PlaceError = (
+            abi::Convention.AppleArm64.place_call(s.sig, mut s.plan).error
+        )
+        if placed != null {
+            panic("a runtime entry's scalars are placed")
+        }
+        for k in 0..<args.len() {
+            let placed_arg: abi::Arg = s.plan.args[k]
+            match placed_arg {
+                abi::Arg.Direct => {
+                    let part: abi::Part = s.plan.parts[usize(placed_arg.parts.start)]
+                    s.place_scalar(mut m, mut uses, part.loc, args[k])
+                }
+                abi::Arg.Indirect => panic("a runtime scalar travels in place")
+            }
+        }
+    } else {
+        var cursor = ArgCursor{ private: false, .. }
+        for arg in args {
+            s.call_arg(mut m, mut uses, cursor->next(s.env(), g.lane(arg)), arg)
+        }
+    }
+    let dst: ?Operand
+    if result != null {
+        dst = pinned(s.env().c.result_of(class_of(g.lane(result))), result)
+    } else {
+        dst = null
+    }
+    s.add(mut m, Op.RuntimeCall{ callee: callee }, uses[0..<uses.len()], dst, s.env().call_clobbers)
+}
+
+/// The plan of a C prototype's call or entry: the declared operands `args`
+/// (a record's lane its home's address), then a variadic call's extras.
+fn (s: mut Selector)->c_plan(
+    g: core::Graph,
+    x: core::Prototypes,
+    shape: core::Shape,
+    args: []ValueId,
+) {
+    s.sig->clear()
+    for i in 0..<args.len() {
+        let record: ?abi::Value = x.record_at(shape, i)
+        if record != null {
+            let v: abi::Value = s.sig->adopt(x.leaves[0..<x.leaves.len()], record)
+            s.sig.params->push(v)
+        } else {
+            let v: abi::Value = scalar_value(mut s.sig, g.lane(args[i]))
+            s.sig.params->push(v)
+        }
+    }
+    let rr: ?abi::Value = shape.record_result
+    if rr != null {
+        s.sig.result = s.sig->adopt(x.leaves[0..<x.leaves.len()], rr)
+    } else {
+        let r: ?Lane = shape.result
+        if r != null {
+            s.sig.result = scalar_value(mut s.sig, r)
+        }
+    }
+    if shape.variadic {
+        s.sig.named = shape.params.count
+    }
+    let placed: ?abi::PlaceError = s.rules.convention.place_call(s.sig, mut s.plan).error
+    if placed != null {
+        panic("internal compiler error: a C prototype its convention doesn't place passed admission")
+    }
+}
+
+/// Where a scalar travels: its register, or a store to the outgoing area.
+fn (s: Selector).place_scalar(m: mut Func, uses: mut List<Operand>, loc: abi::Loc, value: ValueId) {
+    match loc {
+        abi::Loc.InReg => {
+            s.call_arg(mut m, mut uses, Arg.InReg{ reg: s.env().abi_reg(loc.reg) }, value)
+        }
+        abi::Loc.Stack => s.call_arg(mut m, mut uses, Arg.Stack{ offset: loc.offset }, value)
+    }
+}
+
+/// The lane a record's part travels in a register of `reg`'s class.
+fn part_type(reg: abi::Reg, size: u32) Lane {
+    match reg {
+        abi::Reg.Gpr => return word_lane()
+        abi::Reg.Fpr => {
+            if size <= 4 {
+                return Lane.F32
+            }
+            return Lane.F64
+        }
+        abi::Reg.X87 => panic("a record part is never on the x87 stack")
+    }
+}
+
+/// Whether a part travels in a vector register as a quad.
+pub fn is_quad(part: abi::Part) bool {
+    match part.loc {
+        abi::Loc.InReg => {
+            match part.loc.reg {
+                abi::Reg.Fpr => return part.size == 16
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+/// One argument as its plan places it.
+fn (s: mut Selector)->place_arg(
+    m: mut Func,
+    uses: mut List<Operand>,
+    arg: abi::Arg,
+    value: ValueId,
+    record: bool,
+) {
+    let parts: abi::Span
+    match arg {
+        abi::Arg.Indirect => {
+            s.place_scalar(mut m, mut uses, arg.loc, value)
+            return
+        }
+        abi::Arg.Direct => parts = arg.parts
+    }
+    if !record {
+        s.place_scalar(mut m, mut uses, s.plan.parts[usize(parts.start)].loc, value)
+        return
+    }
+    var base: ?u8 = null
+    for k in usize(parts.start)..<parts.end() {
+        let part: abi::Part = s.plan.parts[k]
+        match part.loc {
+            abi::Loc.InReg => {
+                if is_quad(part) {
+                    if base == null {
+                        base = u8(uses.len())
+                        uses->push(in_reg(value))
+                    }
+                    m.quad_args->push(QuadArg{ base: base, part: part })
+                } else {
+                    let ty = part_type(part.loc.reg, part.size)
+                    let word = s.temp(mut m, ty)
+                    s.add1(
+                        mut m,
+                        Op.Load{ mem: Memory{ ty: ty, offset: i32(part.offset), .. } },
+                        in_reg(value),
+                        in_reg(word),
+                        0,
+                    )
+                    uses->push(pinned(s.env().abi_reg(part.loc.reg), word))
+                }
+            }
+            abi::Loc.Stack => {
+                let from: ValueId
+                if part.offset != 0 {
+                    from = s.temp(mut m, Lane.Ptr)
+                    s.add1(
+                        mut m,
+                        Op.LeaDisp{ disp: i32(part.offset) },
+                        in_reg(value),
+                        in_reg(from),
+                        0,
+                    )
+                } else {
+                    from = value
+                }
+                s.add1(
+                    mut m,
+                    Op.StackCopy{ offset: part.loc.offset, bytes: part.size },
+                    s.use_of(Form.StackCopy, 0, from),
+                    null,
+                    s.clobbers_of(Form.StackCopy),
+                )
+            }
+        }
+    }
+}
+
+/// The plan's parts `span`, copied into the body's part rows.
+fn (s: Selector).keep_parts(m: mut Func, parts_run: abi::Span) Run<abi::Part> {
+    let start = u32(m.parts.len())
+    m.parts->append(s.plan.parts[usize(parts_run.start)..<parts_run.end()])
+    return Run<abi::Part>{ start: start, count: parts_run.count }
+}
+
+/// A call of a C prototype, lowered from its convention's plan: `all` is a
+/// record result's destination, then the declared operands and extras.
+fn (s: mut Selector)->foreign_call(
+    m: mut Func,
+    g: core::Graph,
+    x: core::Prototypes,
+    p: core::Payloads,
+    op: Op,
+    all: []ValueId,
+    code: ?ValueId,
+    shape: core::Shape,
+    result: ?ValueId,
+) {
+    let hidden = shape.hidden()
+    let args: []ValueId = all[hidden..<all.len()]
+    s->c_plan(g, x, shape, args)
+    var uses = List<Operand>.new()
+    var dst: ?Operand = null
+    var call = op
+    var echo: ?ValueId = null
+    match s.plan.ret {
+        abi::Ret.None => {}
+        abi::Ret.Direct => {
+            let parts_run: abi::Span = s.plan.ret.parts
+            if hidden != 0 {
+                // The destination survives the call; the registers are stored
+                // there before any allocation edit, and it is the result.
+                let dest = all[0]
+                if g.sanitizer != core::Sanitizer.None {
+                    s.access(mut m, g, true, dest, u8.wrap(record_size(shape.record_result)), null)
+                }
+                uses->push(s.use_of(Form.RecordCall, 0, dest))
+                if result != null {
+                    dst = s.def_of(Form.RecordCall, result)
+                }
+                let record: Run<abi::Part> = s.keep_parts(mut m, parts_run)
+                match call {
+                    Op.ForeignCall => {
+                        call = Op.ForeignCall{ callee: call.callee, record: record, quads: 0 }
+                    }
+                    Op.CallIndirect => call = Op.CallIndirect{ record: record, quads: 0 }
+                    _ => panic("a C call")
+                }
+            } else if result != null {
+                dst = pinned(s.env().abi_loc_reg(s.plan.parts[usize(parts_run.start)].loc), result)
+            }
+        }
+        abi::Ret.Indirect => {
+            uses->push(pinned(s.env().abi_reg(s.plan.ret.address), all[0]))
+            if result != null {
+                let e: ?abi::Reg = s.plan.ret.echo
+                if e != null {
+                    dst = pinned(s.env().abi_reg(e), result)
+                } else {
+                    echo = result
+                }
+            }
+        }
+    }
+    if s.plan.stack_bytes > m.outgoing {
+        m.outgoing = s.plan.stack_bytes
+    }
+    if s.plan.stack_align > m.outgoing_alignment {
+        m.outgoing_alignment = s.plan.stack_align
+    }
+    let quads = m.quad_args.len()
+    for i in 0..<args.len() {
+        let arg: abi::Arg = s.plan.args[i]
+        s->place_arg(mut m, mut uses, arg, args[i], x.record_at(shape, i) != null)
+    }
+    if code != null {
+        uses->push(s.use_of(Form.CallTarget, 0, code))
+    }
+    let vc: ?abi::VectorCount = s.plan.vector_count
+    if vc != null {
+        // An upper bound on the vector registers a variadic callee saves.
+        let vectors = s.temp(mut m, core::STATUS)
+        s.add0(mut m, Op.Imm{ bits: u64(vc.count) }, in_reg(vectors))
+        uses->push(pinned(s.env().abi_reg(vc.reg), vectors))
+    }
+    let count = u8(m.quad_args.len() - quads)
+    match call {
+        Op.ForeignCall => {
+            call = Op.ForeignCall{ callee: call.callee, record: call.record, quads: count }
+        }
+        Op.CallIndirect => call = Op.CallIndirect{ record: call.record, quads: count }
+        _ => panic("a C call")
+    }
+    s.add(mut m, call, uses[0..<uses.len()], dst, s.env().abi_clobbers(s.plan.clobbers))
+    // A convention that doesn't give the destination back: the result is
+    // the address passed.
+    if echo != null {
+        s.add1(mut m, Op.Canonical{ lane: Lane.Ptr }, in_reg(all[0]), in_reg(echo), 0)
+    }
+}
+
+/// A stack input read through a GPR at its own size, a float's bits then
+/// moved across to its bank.
+fn (s: Selector).stack_parameter(m: mut Func, g: core::Graph, offset: u32, v: ValueId) {
+    let ty: Lane = g.lane(v)
+    if lane_float(ty) {
+        let raw = s.temp(mut m, float_bits(ty))
+        s.add0(mut m, Op.StackParameter{ offset: offset }, in_reg(raw))
+        s.add1(mut m, Op.Canonical{ lane: ty }, in_reg(raw), in_reg(v), 0)
+    } else {
+        s.add0(mut m, Op.StackParameter{ offset: offset }, in_reg(v))
+    }
+}
+
+struct HomeRow {
+    value: ValueId,
+    record: abi::Value,
+    parts: abi::Span,
+    words: u32,
+}
+
+/// A C entry's inputs from its convention's plan.
+fn (s: mut Selector)->c_entry(m: mut Func, g: core::Graph, x: core::Prototypes) {
+    let shape = s.entry
+    var inputs = List<ValueId>.new()
+    for i in 0..<usize(shape.params.count) {
+        inputs->push(ValueId{ index: u32(i) })
+    }
+    s->c_plan(g, x, shape, inputs[0..<inputs.len()])
+    match s.plan.ret {
+        abi::Ret.None => m.c_ret = EntryRet.None
+        abi::Ret.Direct => m.c_ret = EntryRet.Direct{ parts: s.keep_parts(mut m, s.plan.ret.parts) }
+        abi::Ret.Indirect => {
+            m.c_ret = EntryRet.Indirect{ address: s.plan.ret.address, echo: s.plan.ret.echo }
+        }
+    }
+    if s.plan.stack_align > m.outgoing_alignment {
+        m.outgoing_alignment = s.plan.stack_align
+    }
+    var fp: u8 = 0
+    match s.plan.ret {
+        abi::Ret.Indirect => {
+            let dest = s.temp(mut m, Lane.Ptr)
+            s.add0(mut m, Op.Parameter, pinned(s.env().abi_reg(s.plan.ret.address), dest))
+            m.c_dest = dest
+        }
+        _ => {}
+    }
+    // Records in registers, each with the parts it stores.
+    var homes = List<HomeRow>.new()
+    var words = List<ValueId>.new()
+    for i in 0..<inputs.len() {
+        let v = inputs[i]
+        let loc: abi::Loc
+        let placed_arg: abi::Arg = s.plan.args[i]
+        match placed_arg {
+            abi::Arg.Indirect => loc = placed_arg.loc
+            abi::Arg.Direct => {
+                let parts_run: abi::Span = placed_arg.parts
+                let first: abi::Part = s.plan.parts[usize(parts_run.start)]
+                let record: ?abi::Value = x.record_at(shape, i)
+                if record == null || !is_reg(first.loc) {
+                    loc = first.loc
+                } else {
+                    let w = u32(words.len())
+                    for k in usize(parts_run.start)..<parts_run.end() {
+                        let part: abi::Part = s.plan.parts[k]
+                        let r: abi::Reg = reg_of(part.loc)
+                        match r {
+                            abi::Reg.Fpr => {
+                                if r.n + 1 > fp {
+                                    fp = r.n + 1
+                                }
+                            }
+                            _ => {}
+                        }
+                        if is_quad(part) {
+                            words->push(v)
+                            continue
+                        }
+                        let word = s.temp(mut m, part_type(r, part.size))
+                        s.add0(mut m, Op.Parameter, pinned(s.env().abi_reg(r), word))
+                        words->push(word)
+                    }
+                    homes->push(HomeRow{ value: v, record: record, parts: parts_run, words: w })
+                    continue
+                }
+            }
+        }
+        if is_reg(loc) {
+            let r: abi::Reg = reg_of(loc)
+            s.add0(mut m, Op.Parameter, pinned(s.env().abi_reg(r), v))
+            match r {
+                abi::Reg.Fpr => {
+                    if r.n + 1 > fp {
+                        fp = r.n + 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    m.sse_inputs = fp
+    for h in homes {
+        var alignment = h.record.alignment
+        if alignment < 8 {
+            alignment = 8
+        }
+        let slot = SlotId{ index: m.graph_slots + u32(m.homes.len()) }
+        m.homes->push(Home{ size: (h.record.size + 7) / 8 * 8, alignment: alignment })
+        for k in 0..<usize(h.parts.count) {
+            let part: abi::Part = s.plan.parts[usize(h.parts.start) + k]
+            let word = words[usize(h.words) + k]
+            if is_quad(part) {
+                m.quad_inputs->push(QuadInput{ slot: slot, part: part })
+            } else {
+                s.add1(
+                    mut m,
+                    Op.Store{
+                        mem: Memory{
+                            ty: m.types[usize(word.index)],
+                            slot: slot,
+                            offset: i32(part.offset),
+                            ..
+                        },
+                    },
+                    in_reg(word),
+                    null,
+                    0,
+                )
+            }
+        }
+        s.add0(mut m, Op.Address{ slot: slot }, in_reg(h.value))
+    }
+    for i in 0..<inputs.len() {
+        let v = inputs[i]
+        let placed_arg: abi::Arg = s.plan.args[i]
+        match placed_arg {
+            abi::Arg.Indirect => {
+                let loc: abi::Loc = placed_arg.loc
+                match loc {
+                    abi::Loc.Stack => s.stack_parameter(mut m, g, loc.offset, v)
+                    _ => {}
+                }
+            }
+            abi::Arg.Direct => {
+                let first: abi::Part = s.plan.parts[usize(placed_arg.parts.start)]
+                match first.loc {
+                    abi::Loc.Stack => {
+                        if x.record_at(shape, i) != null {
+                            s.add0(mut m, Op.StackRecord{ offset: first.loc.offset }, in_reg(v))
+                        } else {
+                            s.stack_parameter(mut m, g, first.loc.offset, v)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn record_size(v: ?abi::Value) u32 {
+    if v == null {
+        panic("a record result has a size")
+    }
+    return v.size
+}
+
+fn is_reg(loc: abi::Loc) bool {
+    match loc {
+        abi::Loc.InReg => return true
+        _ => return false
+    }
+}
+
+fn reg_of(loc: abi::Loc) abi::Reg {
+    match loc {
+        abi::Loc.InReg => return loc.reg
+        _ => panic("a stack location has no register")
+    }
+}
+
+/// A C entry's return from its plan.
+fn (s: mut Selector)->c_return(m: mut Func, g: core::Graph, v: ?ValueId) {
+    match m.c_ret {
+        EntryRet.None => s.add0(mut m, Op.Ret{ record: null }, null)
+        EntryRet.Direct => {
+            let parts: Run<abi::Part> = m.c_ret.parts
+            if s.entry.record_result != null {
+                s.add1(
+                    mut m,
+                    Op.Ret{ record: parts },
+                    s.use_of(Form.RecordRet, 0, v ?? ValueId{ index: 0 }),
+                    null,
+                    0,
+                )
+            } else {
+                let first: abi::Part = m.parts[usize(parts.start)]
+                s.add1(
+                    mut m,
+                    Op.Ret{ record: null },
+                    pinned(s.env().abi_loc_reg(first.loc), v ?? ValueId{ index: 0 }),
+                    null,
+                    0,
+                )
+            }
+        }
+        EntryRet.Indirect => {
+            let echo: ?abi::Reg = m.c_ret.echo
+            let dest: ValueId = m.c_dest ?? NO_RESULT
+            s->bulk(
+                mut m,
+                g,
+                core::RUNTIME_MEMMOVE,
+                dest,
+                v ?? NO_RESULT,
+                record_size(s.entry.record_result),
+            )
+            if echo != null {
+                s.add1(mut m, Op.Ret{ record: null }, pinned(s.env().abi_reg(echo), dest), null, 0)
+            } else {
+                s.add0(mut m, Op.Ret{ record: null }, null)
+            }
+        }
+    }
+}
+
+fn (s: mut Selector)->private_call(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    op: Op,
+    args: []ValueId,
+    loc: ?SiteId,
+    code: ?ValueId,
+    dst: ?Operand,
+) {
+    var uses = List<Operand>.new()
+    var cursor = ArgCursor{ private: true, .. }
+    for arg in args {
+        s.call_arg(mut m, mut uses, cursor->next(s.env(), g.lane(arg)), arg)
+    }
+    let inherited = ValueId{ index: s.entry.params.count }
+    let site_arg: Arg = cursor->next(s.env(), Lane.Ptr)
+    var site_value = inherited
+    let passed: bool
+    if loc != null {
+        let row: core::Site = p.site(loc)
+        passed = !row.inherited && !row.relayed
+    } else {
+        passed = false
+    }
+    if passed {
+        let v = s.temp(mut m, Lane.Ptr)
+        match site_arg {
+            Arg.InReg => {
+                s.add0(
+                    mut m,
+                    Op.SetSite{ site: loc ?? SiteId{ index: 0 } },
+                    pinned(site_arg.reg, v),
+                )
+            }
+            Arg.Stack => {
+                s.add0(
+                    mut m,
+                    Op.SetSite{ site: loc ?? SiteId{ index: 0 } },
+                    s.def_of(Form.StackSite, v),
+                )
+            }
+        }
+        site_value = v
+    } else {
+        s.note_site(mut m, g, p, loc)
+    }
+    s.call_arg(mut m, mut uses, site_arg, site_value)
+    if code != null {
+        uses->push(s.use_of(Form.CallTarget, 0, code))
+    }
+    s.add(mut m, op, uses[0..<uses.len()], dst, s.env().call_clobbers)
+}
+
+// Terminators.
+
+fn (s: Selector).forward(b: BlockId, laid: bool) BlockId {
+    if laid {
+        return s.layout.forward[usize(b.index)]
+    }
+    return b
+}
+
+fn (s: mut Selector)->select_switch(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    value: ValueId,
+    keys_run: core::Run<u64>,
+    targets_run: core::Run<BlockId>,
+    laid: bool,
+) {
+    let int = int_of(g.lane(value))
+    let keys: []u64 = p.switch_keys(keys_run)
+    let targets: []BlockId = p.edges(targets_run)
+    let default = s.forward(targets[keys.len()], laid)
+    let start = u32(m.switch_cases.len())
+    var wide = false
+    // The plan's arms and key range, in lane order.
+    var low: u64 = u64.MAX
+    var high: u64 = 0
+    var arms: [2]BlockId = [default, default]
+    var used: usize = 0
+    var more = false
+    for k in 0..<keys.len() {
+        let to = s.forward(targets[k], laid)
+        if to == default {
+            continue
+        }
+        let bits = int.int_extend(keys[k])
+        m.switch_cases->push(SwitchCase{ bits: bits, to: to })
+        wide = wide || !fits_i32(i64.wrap(bits))
+        let order = int.int_order_key(keys[k])
+        if order < low {
+            low = order
+        }
+        if order > high {
+            high = order
+        }
+        if (used >= 1 && arms[0] == to) || (used >= 2 && arms[1] == to) {
+            continue
+        }
+        if used == 2 {
+            more = true
+        } else {
+            arms[used] = to
+            used += 1
+        }
+    }
+    let count = u32(m.switch_cases.len()) - start
+    if count == 0 {
+        s.add0(mut m, Op.Jump{ to: default }, null)
+        return
+    }
+    let cases = Run<SwitchCase>{ start: start, count: count }
+    var sw = Switch{ cases: cases, default: default, signed: int.signed, dispatch: Dispatch.Search }
+    // The one dispatch rule lowering, simplify and selection share.
+    let width = high - low
+    var bits_plan = false
+    var table_plan = false
+    if !more && width < 64 && usize(count) >= [_]usize([3, 5])[used - 1] {
+        bits_plan = true
+    } else if usize(count) >= 12 && width < 4096 && width < u64(count) * 5 {
+        table_plan = true
+    }
+    let first = m.switch_cases[usize(start)].bits
+    let last = m.switch_cases[usize(start + count - 1)].bits
+    let origin: u64
+    if bits_plan && first < 64 && last < 64 {
+        origin = 0
+    } else {
+        origin = first
+    }
+    if bits_plan {
+        let mstart = u32(m.switch_masks.len())
+        for k in 0..<usize(count) {
+            let c: SwitchCase = m.switch_cases[usize(start) + k]
+            var found: ?usize = null
+            for j in usize(mstart)..<m.switch_masks.len() {
+                if m.switch_masks[j].to == c.to {
+                    found = j
+                    break
+                }
+            }
+            if found == null {
+                m.switch_masks->push(SwitchMask{ to: c.to, bits: 0 })
+                found = m.switch_masks.len() - 1
+            }
+            m.switch_masks[found].bits |= 1 << ((c.bits -% origin) & 63)
+        }
+        sw.dispatch = Dispatch.Bits{
+            masks: Run<SwitchMask>{ start: mstart, count: u32(m.switch_masks.len()) - mstart },
+        }
+    } else if table_plan {
+        let tstart = u32(m.switch_table.len())
+        let bound = last -% origin
+        for _ in 0..<(usize(bound) + 1) {
+            m.switch_table->push(default)
+        }
+        for k in 0..<usize(count) {
+            let c: SwitchCase = m.switch_cases[usize(start) + k]
+            m.switch_table[usize(tstart) + usize(c.bits -% first)] = c.to
+        }
+        sw.dispatch = Dispatch.Table{
+            targets: Run<BlockId>{ start: tstart, count: u32(bound) + 1 },
+        }
+    }
+    var uses: [3]Operand = [in_reg(value), no_operand(), no_operand()]
+    var n: usize = 1
+    if bits_plan || table_plan {
+        let bias = i64.wrap(0 -% origin)
+        if bias != 0 {
+            let index = in_reg(s.temp(mut m, word_lane()))
+            if s.rules.arith.fits(bias) {
+                s.add1(mut m, Op.AluImm{ kind: Alu.Add, value: bias }, in_reg(value), index, 0)
+            } else {
+                let kk = in_reg(s.temp(mut m, word_lane()))
+                s.add0(mut m, Op.Imm{ bits: origin }, kk)
+                s.add2(mut m, Op.Alu{ kind: Alu.Sub }, in_reg(value), kk, index, 0)
+            }
+            uses[0] = index
+        }
+        match sw.dispatch {
+            Dispatch.Bits => {
+                for j in usize(sw.dispatch.masks.start)..<sw.dispatch.masks.end() {
+                    let mask: SwitchMask = m.switch_masks[j]
+                    if (mask.bits & (mask.bits - 1)) != 0 {
+                        uses[n] = in_reg(s.temp(mut m, word_lane()))
+                        s.add0(mut m, Op.Imm{ bits: mask.bits }, uses[n])
+                        n += 1
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let clobbers: u64
+    if table_plan {
+        clobbers = s.clobbers_of(Form.SwitchTable)
+    } else if !bits_plan && wide {
+        clobbers = s.clobbers_of(Form.SwitchWide)
+    } else {
+        clobbers = 0
+    }
+    let id = u32(m.switches.len())
+    m.switches->push(sw)
+    s.add(mut m, Op.Switch{ id: id }, uses[0..<n], null, clobbers)
+}
+
+fn (s: mut Selector)->select_term(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    x: core::Prototypes,
+    term: core::Term,
+    adjacent: bool,
+) {
+    let laid = s.o.block_layout
+    match term {
+        core::Term.Jump => {
+            let args: []ValueId = p.values(term.args)
+            let start = u32(m.operands.len())
+            for v in args {
+                m.operands->push(in_reg(v))
+            }
+            m.insts->push(
+                Inst{
+                    block: s.block,
+                    op: Op.Jump{ to: s.forward(term.to, laid) },
+                    src: Run<Operand>{ start: start, count: u32(args.len()) },
+                    dst: null,
+                    clobbers: 0,
+                },
+            )
+        }
+        core::Term.Branch => {
+            let yes = s.forward(term.yes, laid)
+            let no = s.forward(term.no, laid)
+            let cmp: ?IntComparison = s.sunk_comparison(g, term.cond)
+            if cmp != null {
+                let sel: Selected = s->int_compare(mut m, g, g.lane(cmp.pair[0]), cmp)
+                s.add(
+                    mut m,
+                    Op.Branch{ yes: yes, no: no, cmp: BranchCompare.Int{ cmp: sel.op } },
+                    sel.uses[0..<sel.n],
+                    null,
+                    0,
+                )
+                return
+            }
+            if s.sunk(term.cond) == Sink.Memory {
+                // A bool read where it lies: `cmpb $0`.
+                let o: Operands = s->memory_operand(mut m, g, term.cond)
+                let c = Compare{ cond: Cond.NotEqual, imm: 0, mem: o.mem, again: false }
+                s.add(
+                    mut m,
+                    Op.Branch{ yes: yes, no: no, cmp: BranchCompare.Int{ cmp: c } },
+                    o.uses[0..<o.n],
+                    null,
+                    0,
+                )
+                return
+            }
+            if adjacent && m.insts.len() != 0 {
+                let last = m.insts.len() - 1
+                let prev: Inst = m.insts[last]
+                let d: ?Operand = prev.dst
+                if prev.block == s.block && d != null && d.value == term.cond {
+                    match prev.op {
+                        Op.Compare => {
+                            // A compare that only sets its bool from flags has no operands.
+                            if !prev.op.cmp.again {
+                                let uses: []Operand = m.uses(prev)
+                                var copy: [3]Operand = [no_operand(), no_operand(), no_operand()]
+                                for j in 0..<uses.len() {
+                                    copy[j] = uses[j]
+                                }
+                                let n = uses.len()
+                                s.add(
+                                    mut m,
+                                    Op.Branch{
+                                        yes: yes,
+                                        no: no,
+                                        cmp: BranchCompare.Int{ cmp: prev.op.cmp },
+                                    },
+                                    copy[0..<n],
+                                    null,
+                                    0,
+                                )
+                                return
+                            }
+                        }
+                        Op.FloatCompare => {
+                            // If the bool is live elsewhere, keep one comparison
+                            // and branch on the bool.
+                            if !s.facts {
+                                s->scan(g, p, false)
+                            }
+                            if s.uses[usize(term.cond.index)] == 1 {
+                                m.insts[last] = Inst{
+                                    block: s.block,
+                                    op: Op.Branch{
+                                        yes: yes,
+                                        no: no,
+                                        cmp: BranchCompare.Float{ cmp: prev.op.cmp },
+                                    },
+                                    src: prev.src,
+                                    dst: null,
+                                    clobbers: 0,
+                                }
+                                return
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            s.add1(mut m, Op.Branch{ yes: yes, no: no, cmp: null }, in_reg(term.cond), null, 0)
+        }
+        core::Term.Switch => {
+            s->select_switch(mut m, g, p, term.value, term.keys, term.targets, laid)
+        }
+        core::Term.Ret => {
+            if s.entry.foreign {
+                s->c_return(mut m, g, term.value)
+                return
+            }
+            let r: ?Operand = s.call_result(g, term.value)
+            if r != null {
+                s.add1(mut m, Op.Ret{ record: null }, r, null, 0)
+            } else {
+                s.add0(mut m, Op.Ret{ record: null }, null)
+            }
+        }
+        core::Term.RetLanes => {
+            var regs: [3]Preg = [Preg.of(0), Preg.of(0), Preg.of(0)]
+            s.result_lanes(x, s.entry, mut regs)
+            let values: []ValueId = p.values(term.values)
+            let start = u32(m.operands.len())
+            for k in 0..<values.len() {
+                m.operands->push(pinned(regs[k], values[k]))
+            }
+            m.insts->push(
+                Inst{
+                    block: s.block,
+                    op: Op.Ret{ record: null },
+                    src: Run<Operand>{ start: start, count: u32(values.len()) },
+                    dst: null,
+                    clobbers: 0,
+                },
+            )
+        }
+        core::Term.Panic => {
+            let row: core::PanicRow = p.panic_payload(term.payload)
+            var operands: [4]Operand = [no_operand(), no_operand(), no_operand(), no_operand()]
+            var count: usize = 0
+            let site_arg: usize
+            match row.reason {
+                core::PanicReason.Slice => {
+                    // `kova_native_slice_fail(count, start, end, flags, at)`.
+                    let b: core::SliceCheck = row.reason.bounds
+                    operands[0] = s.c_arg(0, b.count)
+                    count = 1
+                    let start: ?ValueId = b.start
+                    if start != null {
+                        operands[count] = s.c_arg(1, start)
+                        count += 1
+                    }
+                    let end: ?ValueId = b.end
+                    if end != null {
+                        operands[count] = s.c_arg(2, end)
+                        count += 1
+                    }
+                    site_arg = 4
+                }
+                core::PanicReason.Dynamic => {
+                    operands[0] = s.c_arg(0, row.reason.address)
+                    count = 1
+                    site_arg = 1
+                }
+                core::PanicReason.Index => {
+                    operands[0] = s.c_arg(0, row.reason.pair[0])
+                    // A count its check read in place is read again here.
+                    let counted = row.reason.pair[1]
+                    var read = counted
+                    if s.sunk(counted) == Sink.Memory {
+                        read = s.temp(mut m, g.lane(counted))
+                        var none = FrameValues.new()
+                        let pointer = pointer_of(op_of(g, s.defs[usize(counted.index)]))
+                        s->select_memory(
+                            mut m,
+                            g,
+                            p,
+                            g.lane(counted),
+                            pointer,
+                            null,
+                            null,
+                            in_reg(read),
+                            mut none,
+                        )
+                    }
+                    operands[1] = s.c_arg(1, read)
+                    count = 2
+                    site_arg = 2
+                }
+                core::PanicReason.ByteOrder => {
+                    // `kova_endian_length(width, count, at)`.
+                    operands[0] = s.c_arg(1, row.reason.count)
+                    count = 1
+                    site_arg = 2
+                }
+                _ => site_arg = 1
+            }
+            if p.site(row.site).inherited {
+                // The site follows the reported values.
+                operands[count] = s.c_arg(site_arg, ValueId{ index: s.entry.params.count })
+                count += 1
+            }
+            s.add(
+                mut m,
+                Op.Panic{ payload: term.payload },
+                operands[0..<count],
+                null,
+                s.env().call_clobbers,
+            )
+        }
+        core::Term.Check => panic("a check is selected with its block")
+    }
+}
+
+// Deferred and hoisted definitions.
+
+/// Share a wide literal at a loop's preheader (`preheaders`), or at the
+/// function entry after the inputs for targets with multi-instruction
+/// literals.
+fn (s: mut Selector)->hoist_constants(m: mut Func, g: core::Graph, preheaders: bool) {
+    var first = m.blocks[0]
+    for (
+        usize(first) < m.insts.len()
+        && m.insts[usize(first)].block.index == 0
+        && m.insts[usize(first)].op.is_input()
+    ) {
+        first += 1
+    }
+    s.kept->clear()
+    s.same->clear()
+    var depths_ready = false
+    for d in 0..<s.deferred.len() {
+        let v = s.deferred[d].value
+        let bits: ?u64 = s.iconst(g, v)
+        if bits == null {
+            continue
+        }
+        let wide: bool
+        if preheaders {
+            wide = x86_wide(bits)
+        } else {
+            wide = s.env().wide_constant.wide(bits)
+        }
+        if !wide {
+            continue
+        }
+        let b = usize(s.deferred[d].block.index)
+        var target: u32 = 0
+        if preheaders {
+            target = s.layout.hoist[b]
+        } else {
+            if !depths_ready {
+                panic("arm64 constant hoisting needs MIR loop depths, which allocation's liveness computes")
+            }
+        }
+        if target == u32.MAX {
+            continue
+        }
+        if target == 0 {
+            s.deferred[d].before = first
+        } else {
+            s.deferred[d].before = m.blocks[usize(target)]
+        }
+        s.deferred[d].block = BlockId{ index: target }
+        let ty: Lane = m.types[usize(v.index)]
+        var found = false
+        for k in s.kept {
+            if k.bits == bits && k.ty == ty && k.block.index == target {
+                // The first definition at this point stands for the rest.
+                for s.same.len() < s.core_values {
+                    s.same->push(ValueId{ index: u32(s.same.len()) })
+                }
+                s.same[usize(v.index)] = k.value
+                found = true
+                break
+            }
+        }
+        if !found {
+            s.kept->push(Kept{ bits: bits, ty: ty, block: BlockId{ index: target }, value: v })
+        }
+    }
+    if s.same.len() != 0 {
+        for i in 0..<m.operands.len() {
+            let u = m.operands[i].value
+            if usize(u.index) < s.same.len() {
+                m.operands[i].value = s.same[usize(u.index)]
+            }
+        }
+    }
+    if s.kept.len() == 0 {
+        return
+    }
+    if preheaders {
+        for k in s.kept {
+            m.spare_constants->push(k.value)
+        }
+    }
+    // Linear stable grouping by insertion point.
+    fill_list(mut s.cursor, m.insts.len() + 1, 0)
+    for d in s.deferred {
+        s.cursor[usize(d.before)] += 1
+    }
+    var start: u32 = 0
+    for i in 0..<s.cursor.len() {
+        let c = s.cursor[i]
+        s.cursor[i] = start
+        start += c
+    }
+    s.scratch->clear()
+    s.scratch->append(s.deferred[0..<s.deferred.len()])
+    for d in s.scratch {
+        s.deferred[usize(s.cursor[usize(d.before)])] = d
+        s.cursor[usize(d.before)] += 1
+    }
+}
+
+fn (op: Op).is_input() bool {
+    match op {
+        Op.Parameter, Op.StackParameter => return true
+        _ => return false
+    }
+}
+
+fn (s: mut Selector)->mark(g: core::Graph, v: ValueId) {
+    let n = usize(s.original(v).index)
+    // Selector temporaries already have their definitions in MIR.
+    if n >= s.core_values || s.live[n] {
+        return
+    }
+    s.live[n] = true
+    let op: ?core::Op = s.def(g, ValueId{ index: u32(n) })
+    if op == null {
+        return
+    }
+    var follow = n < s.folds.len() && s.folds[n] != NO_DEF
+    match op {
+        core::Op.PtrAdd => follow = true
+        _ => {}
+    }
+    if follow {
+        s.pending->push(ValueId{ index: u32(n) })
+    }
+}
+
+/// Write the deferred definitions whose values a surviving use reads, at
+/// their recorded positions.
+fn (s: mut Selector)->materialize(m: mut Func, g: core::Graph) {
+    if s.deferred.len() == 0 {
+        return
+    }
+    fill_list(mut s.live, s.core_values, false)
+    s.pending->clear()
+    for i in 0..<m.operands.len() {
+        s->mark(g, m.operands[i].value)
+    }
+    for s.pending.len() != 0 {
+        let v = s.pending[s.pending.len() - 1]
+        s.pending->pop()
+        let op: core::Op = s.def(g, v) ?? core::Op.Pnull
+        match op {
+            core::Op.PtrAdd => {
+                let pair: [2]ValueId = op.pair
+                s->mark(g, pair[0])
+                if s.lea_disp(g, pair[1]) == null {
+                    let idx: Index = s.address_index(m, g, pair[1])
+                    s->mark(g, idx.value)
+                }
+            }
+            core::Op.Arithmetic => s->mark(g, op.pair[0])
+            _ => panic("a deferred definition with inputs is an address or a fold")
+        }
+    }
+    var count: usize = 0
+    for d in s.deferred {
+        if s.live[usize(d.value.index)] {
+            count += 1
+        }
+    }
+    if count == 0 {
+        return
+    }
+    // Write the definitions last to first, as their operand runs are
+    // numbered, then rebuild the rows with each before its position.
+    let original = m.insts.len()
+    var d = s.deferred.len()
+    for d != 0 {
+        d -= 1
+        let def: Deferred = s.deferred[d]
+        if s.live[usize(def.value.index)] {
+            s.block = def.block
+            s->write_def(mut m, g, def.value)
+        }
+    }
+    s.rows->clear()
+    s.rows->append(m.insts[0..<m.insts.len()])
+    m.insts->clear()
+    var next: usize = 0
+    var written = s.rows.len()
+    for e in 0..<s.deferred.len() {
+        let def: Deferred = s.deferred[e]
+        if !s.live[usize(def.value.index)] {
+            continue
+        }
+        for next < usize(def.before) {
+            m.insts->push(s.rows[next])
+            next += 1
+        }
+        written -= 1
+        m.insts->push(s.rows[written])
+    }
+    for next < original {
+        m.insts->push(s.rows[next])
+        next += 1
+    }
+    m->index_blocks()
+}
+
+fn (m: mut Func)->index_blocks() {
+    var block: ?BlockId = null
+    for k in 0..<m.insts.len() {
+        let b = m.insts[k].block
+        if block != b {
+            block = b
+            m.blocks[usize(b.index)] = u32(k)
+        }
+    }
+}
+
+fn (s: mut Selector)->write_def(m: mut Func, g: core::Graph, v: ValueId) {
+    let dst = in_reg(v)
+    let op: core::Op = s.def(g, v) ?? core::Op.Pnull
+    match op {
+        core::Op.Iconst => s.add0(mut m, Op.Imm{ bits: op.bits }, dst)
+        core::Op.Fconst => s.add0(mut m, Op.FloatConst{ bits: op.bits }, dst)
+        core::Op.Pnull => s.add0(mut m, Op.Imm{ bits: 0 }, dst)
+        core::Op.SlotAddr => s.add0(mut m, Op.Address{ slot: op.slot }, dst)
+        core::Op.PtrAdd => {
+            let pair: [2]ValueId = op.pair
+            let off: ?i32 = s.lea_disp(g, pair[1])
+            if off != null {
+                s.add1(mut m, Op.LeaDisp{ disp: off }, in_reg(s.original(pair[0])), dst, 0)
+            } else {
+                let idx: Index = s.address_index(m, g, pair[1])
+                s.add2(
+                    mut m,
+                    Op.Lea{ shift: idx.shift },
+                    in_reg(s.original(pair[0])),
+                    in_reg(s.original(idx.value)),
+                    dst,
+                    0,
+                )
+            }
+        }
+        // A fold its use didn't read in place.
+        core::Op.Arithmetic => {
+            let f: ?Fold = s.operand_fold(g, m, v)
+            if f == null {
+                panic("a deferred fold folds")
+            }
+            if f.invert {
+                let k: ?i64 = s.canonical_value(g, op.pair[1], m.types[usize(v.index)])
+                s.add1(
+                    mut m,
+                    Op.AluImm{ kind: Alu.BitXor, value: k ?? 0 },
+                    in_reg(s.original(f.value)),
+                    dst,
+                    0,
+                )
+            } else {
+                s.add1(
+                    mut m,
+                    Op.ShiftImm{ kind: f.shift, count: f.count },
+                    in_reg(s.original(f.value)),
+                    dst,
+                    0,
+                )
+            }
+        }
+        _ => panic("a deferred definition is a literal, an address or a fold")
+    }
+}
+
+/// Match a same-block scalar access whose integer lane lives only between
+/// memory and a bitcast, keeping the access at its position.
+fn (s: mut Selector)->combine_float_memory(m: mut Func) {
+    fill_list(mut s.def_rows, m.types.len(), NO_DEF)
+    fill_list(mut s.def_uses, m.types.len(), 0)
+    for row in 0..<m.insts.len() {
+        let i: Inst = m.insts[row]
+        let d: ?Operand = i.dst
+        if d != null {
+            s.def_rows[usize(d.value.index)] = u32(row)
+        }
+        for u in m.uses(i) {
+            s.def_uses[usize(u.value.index)] = sat_add(s.def_uses[usize(u.value.index)])
+        }
+    }
+    var changed = false
+    for row in 0..<m.insts.len() {
+        let i: Inst = m.insts[row]
+        match i.op {
+            Op.Canonical => {
+                let ty: Lane = i.op.lane
+                if !lane_float(ty) {
+                    continue
+                }
+                let raw = m.operands[usize(i.src.start)].value
+                let at_row = s.def_rows[usize(raw.index)]
+                if s.def_uses[usize(raw.index)] != 1 || at_row == NO_DEF {
+                    continue
+                }
+                let load: Inst = m.insts[usize(at_row)]
+                if load.block != i.block {
+                    continue
+                }
+                match load.op {
+                    Op.Load => {
+                        if load.op.mem.ty != float_bits(ty) {
+                            continue
+                        }
+                        var mem = load.op.mem
+                        mem.ty = ty
+                        m.insts[usize(at_row)].op = Op.Load{ mem: mem }
+                        m.insts[usize(at_row)].dst = i.dst
+                        m.insts[row].dst = null
+                        changed = true
+                    }
+                    _ => {}
+                }
+            }
+            Op.Store => {
+                let mem: Memory = i.op.mem
+                match mem.ty {
+                    Lane.Int => {}
+                    _ => continue
+                }
+                // A store of a constant has no value operand to combine.
+                var address: u32 = 0
+                if mem.slot == null {
+                    address += 1
+                }
+                if mem.index_shift != null {
+                    address += 1
+                }
+                if i.src.count == address {
+                    continue
+                }
+                let operand: Operand = m.operands[usize(i.src.start)]
+                let at_row = s.def_rows[usize(operand.value.index)]
+                if s.def_uses[usize(operand.value.index)] != 1 || at_row == NO_DEF {
+                    continue
+                }
+                let cast: Inst = m.insts[usize(at_row)]
+                if cast.block != i.block {
+                    continue
+                }
+                match cast.op {
+                    Op.Canonical => {
+                        let src: Operand = m.operands[usize(cast.src.start)]
+                        let ty: Lane = m.types[usize(src.value.index)]
+                        if !lane_float(ty) || mem.ty != float_bits(ty) {
+                            continue
+                        }
+                        var out = mem
+                        out.ty = ty
+                        m.insts[row].op = Op.Store{ mem: out }
+                        m.operands[usize(i.src.start)] = src
+                        m.insts[usize(at_row)].dst = null
+                        changed = true
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if !changed {
+        return
+    }
+    // Only combined canonical rows lose their destinations.
+    var count: usize = 0
+    for row in 0..<m.insts.len() {
+        let i: Inst = m.insts[row]
+        var dropped = false
+        match i.op {
+            Op.Canonical => dropped = i.dst == null
+            _ => {}
+        }
+        if dropped {
+            continue
+        }
+        m.insts[count] = i
+        count += 1
+    }
+    m.insts->keep_first(count)
+    m->index_blocks()
+}

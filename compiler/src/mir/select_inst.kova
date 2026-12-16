@@ -1,0 +1,1307 @@
+//! Selection of one core instruction, its compares and its calls.
+
+import std
+import kova_selfhost::core
+import kova_selfhost::abi
+
+pub enum Arg implements std::Equality {
+    InReg {
+        reg: Preg,
+    },
+    Stack {
+        offset: u32,
+    },
+}
+
+/// Scalar placement by a convention's registers. Exhausting one class does
+/// not affect the other; only spilled arguments take stack slots.
+pub struct ArgCursor {
+    /// The private convention's registers, else the C one's.
+    pub private: bool = true,
+    pub gp: u8 = 0,
+    pub fp: u8 = 0,
+    pub stack: u32 = 0,
+}
+
+pub fn (a: mut ArgCursor)->next(env: abi::RegEnv, ty: Lane) Arg {
+    let conv: abi::RegConvention
+    if a.private {
+        conv = env.private
+    } else {
+        conv = env.c
+    }
+    if lane_float(ty) {
+        if usize(a.fp) < usize(conv.vec_count) {
+            let r = conv.vec_args[usize(a.fp)]
+            a.fp += 1
+            return Arg.InReg{ reg: r }
+        }
+    } else if usize(a.gp) < usize(conv.gpr_count) {
+        let r = conv.gpr_args[usize(a.gp)]
+        a.gp += 1
+        return Arg.InReg{ reg: r }
+    }
+    let offset = a.stack
+    a.stack += 8
+    return Arg.Stack{ offset: offset }
+}
+
+/// `from` as a value of type `to`. On a three-address target a conversion
+/// that keeps the bits selects nothing: its uses read `from`.
+fn (s: mut Selector)->convert_copy(
+    m: mut Func,
+    g: core::Graph,
+    to: Lane,
+    from: ValueId,
+    dst: ?Operand,
+) {
+    let d: ?Operand = dst
+    if d == null {
+        panic("a conversion has a result")
+    }
+    if (
+        s.rules.shifted_operands
+        && d.fixed == null
+        && usize(d.value.index) < s.core_values
+        && usize(from.index) < s.core_values
+        && same_bits(m.types[usize(from.index)], to)
+    ) {
+        if s.copies.len() == 0 {
+            for n in 0..<s.core_values {
+                s.copies->push(ValueId{ index: u32(n) })
+            }
+        }
+        s.copies[usize(d.value.index)] = from
+        return
+    }
+    s.add1(mut m, Op.Canonical{ lane: to }, in_reg(from), d, 0)
+}
+
+fn (s: mut Selector)->select_power_of_two(
+    m: mut Func,
+    g: core::Graph,
+    ty: Lane,
+    dividend: ValueId,
+    dst: Operand,
+    divisor: u64,
+    remainder: bool,
+) {
+    let src = in_reg(dividend)
+    if !remainder {
+        if divisor == 1 {
+            s->convert_copy(mut m, g, ty, dividend, dst)
+            return
+        }
+        s.add1(mut m, Op.ShiftImm{ kind: Shift.Right, count: ctz64(divisor) }, src, dst, 0)
+        return
+    }
+    let mask = divisor - 1
+    if mask == 0 {
+        s.add0(mut m, Op.Imm{ bits: 0 }, dst)
+        return
+    }
+    if s.rules.logical.fits_unsigned(mask) {
+        s.add1(mut m, Op.AluImm{ kind: Alu.BitAnd, value: i64(mask) }, src, dst, 0)
+        return
+    }
+    let wide = in_reg(s.temp(mut m, ty))
+    s.add0(mut m, Op.Imm{ bits: mask }, wide)
+    s.add2(mut m, Op.Alu{ kind: Alu.BitAnd }, src, wide, dst, 0)
+}
+
+fn schedulable(g: core::Graph, i: core::Inst) bool {
+    match i.op {
+        core::Op.Arithmetic => {
+            let r: ValueId = i.result ?? NO_RESULT
+            if !lane_float(g.lane(r)) {
+                return false
+            }
+            match i.op.kind {
+                core::Arithmetic.Add, core::Arithmetic.Sub, core::Arithmetic.Mul => return true
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+/// Start independent chains early in a short run of exact scalar
+/// arithmetic. The rows selected: the run's length.
+fn (s: mut Selector)->select_float_run(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    x: core::Prototypes,
+    emitted: []u32,
+    start: usize,
+    end: usize,
+    frame: mut FrameValues,
+) usize {
+    var rows: [12]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var levels: [12]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var len: usize = 0
+    var deepest: u8 = 0
+    var interleave = false
+    var limit = end - start
+    if limit > 12 {
+        limit = 12
+    }
+    for k in 0..<limit {
+        let i: core::Inst = g.inst_rows()[start + k]
+        if !schedulable(g, i) {
+            break
+        }
+        var level: u8 = 0
+        var pair: [2]ValueId = [ValueId{ index: 0 }, ValueId{ index: 0 }]
+        match i.op {
+            core::Op.Arithmetic => pair = i.op.pair
+            _ => {}
+        }
+        for j in 0..<len {
+            let prev: ?ValueId = g.inst_rows()[start + j].result
+            if prev == pair[0] || prev == pair[1] {
+                if levels[j] + 1 > level {
+                    level = levels[j] + 1
+                }
+            }
+        }
+        rows[len] = u8(len)
+        levels[len] = level
+        interleave = interleave || level < deepest
+        if level > deepest {
+            deepest = level
+        }
+        len += 1
+    }
+    if interleave {
+        // Stable insertion sort by level, then row.
+        for i in 1..<len {
+            let r = rows[i]
+            let l = levels[i]
+            var j = i
+            for j > 0 && (levels[j - 1] > l || (levels[j - 1] == l && rows[j - 1] > r)) {
+                rows[j] = rows[j - 1]
+                levels[j] = levels[j - 1]
+                j -= 1
+            }
+            rows[j] = r
+            levels[j] = l
+        }
+    }
+    for k in 0..<len {
+        s->select_inst(mut m, g, p, x, emitted, start + usize(rows[k]), mut frame)
+    }
+    return len
+}
+
+fn int_cond(ty: Lane, op: core::Comparison) Cond {
+    var signed = false
+    match ty {
+        Lane.Int => signed = ty.signed
+        _ => {}
+    }
+    match op {
+        core::Comparison.Eq => return Cond.Equal
+        core::Comparison.Ne => return Cond.NotEqual
+        core::Comparison.Lt => {
+            if signed {
+                return Cond.Less
+            }
+            return Cond.Below
+        }
+        core::Comparison.Le => {
+            if signed {
+                return Cond.LessEqual
+            }
+            return Cond.BelowEqual
+        }
+        core::Comparison.Gt => {
+            if signed {
+                return Cond.Greater
+            }
+            return Cond.Above
+        }
+        core::Comparison.Ge => {
+            if signed {
+                return Cond.GreaterEqual
+            }
+            return Cond.AboveEqual
+        }
+    }
+}
+
+fn swapped(op: core::Comparison) core::Comparison {
+    match op {
+        core::Comparison.Lt => return core::Comparison.Gt
+        core::Comparison.Le => return core::Comparison.Ge
+        core::Comparison.Gt => return core::Comparison.Lt
+        core::Comparison.Ge => return core::Comparison.Le
+        _ => return op
+    }
+}
+
+fn negated(op: core::Comparison) core::Comparison {
+    match op {
+        core::Comparison.Eq => return core::Comparison.Ne
+        core::Comparison.Ne => return core::Comparison.Eq
+        core::Comparison.Lt => return core::Comparison.Ge
+        core::Comparison.Ge => return core::Comparison.Lt
+        core::Comparison.Le => return core::Comparison.Gt
+        core::Comparison.Gt => return core::Comparison.Le
+    }
+}
+
+/// A literal first operand goes second, where an instruction takes it as an
+/// immediate: `8 <= n` compares `n >= 8`.
+fn (s: Selector).literal_second(g: core::Graph, ty: Lane, cmp: IntComparison) IntComparison {
+    let x = cmp.pair[0]
+    let y = cmp.pair[1]
+    if (
+        s.rules.compare.immediate(s.canonical_immediate(g, x, ty)) == null
+        || s.rules.compare.immediate(s.canonical_immediate(g, y, ty)) != null
+    ) {
+        return cmp
+    }
+    return IntComparison{ op: swapped(cmp.op), pair: [y, x] }
+}
+
+fn (s: mut Selector)->int_compare(
+    m: mut Func,
+    g: core::Graph,
+    ty: Lane,
+    written: IntComparison,
+) Selected {
+    var cmp: IntComparison = s.literal_second(g, ty, written)
+    var imm: ?i32 = s.rules.compare.immediate(s.canonical_immediate(g, cmp.pair[1], ty))
+    // A memory operand goes second, but before an immediate.
+    if imm == null && s.sunk(cmp.pair[0]) == Sink.Memory {
+        cmp = IntComparison{ op: swapped(cmp.op), pair: [cmp.pair[1], cmp.pair[0]] }
+    }
+    let loaded: ?usize
+    if s.sunk(cmp.pair[1]) == Sink.Memory {
+        loaded = 1
+    } else if s.sunk(cmp.pair[0]) == Sink.Memory {
+        loaded = 0
+    } else {
+        loaded = null
+    }
+    if loaded != null {
+        let o: Operands = s->memory_operand(mut m, g, cmp.pair[loaded])
+        var sel = Selected{
+            op: Compare{ cond: int_cond(ty, cmp.op), imm: imm, mem: o.mem, again: false },
+            uses: [no_operand(), no_operand(), no_operand()],
+            n: 0,
+        }
+        if imm == null {
+            sel.uses[0] = in_reg(cmp.pair[0])
+            sel.n = 1
+        }
+        for j in 0..<o.n {
+            sel.uses[sel.n] = o.uses[j]
+            sel.n += 1
+        }
+        return sel
+    }
+    imm = s.rules.compare.immediate(s.canonical_immediate(g, cmp.pair[1], ty))
+    let n: usize
+    if imm != null {
+        n = 1
+    } else {
+        n = 2
+    }
+    return Selected{
+        op: Compare{ cond: int_cond(ty, cmp.op), imm: imm, mem: null, again: false },
+        uses: [in_reg(cmp.pair[0]), in_reg(cmp.pair[1]), no_operand()],
+        n: n,
+    }
+}
+
+fn (s: mut Selector)->select_int_compare(
+    m: mut Func,
+    g: core::Graph,
+    ty: Lane,
+    written: IntComparison,
+    dst: ?Operand,
+) {
+    let sel: Selected = s->int_compare(mut m, g, ty, written)
+    s.add(mut m, Op.Compare{ cmp: sel.op }, sel.uses[0..<sel.n], dst, 0)
+}
+
+/// The comparison a flags reader of `v` makes, when `v` is a compare sunk
+/// to it.
+fn (s: Selector).sunk_comparison(g: core::Graph, v: ValueId) ?IntComparison {
+    if s.sunk(v) != Sink.Flags {
+        return null
+    }
+    let c: ?IntComparison = s.compare_of(g, v)
+    if c == null {
+        return null
+    }
+    return s.comparison_of(g, c)
+}
+
+/// The comparison compare `c` makes: its own, or that of a compare sunk to
+/// it whose bool it tests against a literal, negated where it inverts it.
+fn (s: Selector).comparison_of(g: core::Graph, c: IntComparison) IntComparison {
+    let inner: ?IntComparison = s.sunk_comparison(g, c.pair[0])
+    if inner == null {
+        return c
+    }
+    let literal: ?bool = s.bool_literal(g, c.pair[1])
+    let keeps = (c.op == core::Comparison.Eq) == literal
+    if keeps {
+        return inner
+    }
+    return IntComparison{ op: negated(inner.op), pair: inner.pair }
+}
+
+/// Whether the preceding compare survives allocation and its flags answer
+/// `sel` too.
+fn (s: Selector).same_flags(m: Func, sel: Selected, arms: [2]ValueId, ordered: bool) bool {
+    if m.insts.len() == 0 {
+        return false
+    }
+    let last: Inst = m.insts[m.insts.len() - 1]
+    if last.block != s.block {
+        return false
+    }
+    let c: Compare
+    match last.op {
+        Op.Compare => c = last.op.cmp
+        _ => return false
+    }
+    let d: ?Operand = last.dst
+    if d != null && d.value != arms[0] && d.value != arms[1] {
+        return false
+    }
+    if c.mem != null || sel.op.mem != null || c.imm != sel.op.imm {
+        return false
+    }
+    let uses: []Operand = m.uses(last)
+    if uses.len() != sel.n {
+        return false
+    }
+    if sel.n == 1 {
+        return uses[0].value == sel.uses[0].value
+    }
+    if uses[0].value == sel.uses[0].value && uses[1].value == sel.uses[1].value {
+        return true
+    }
+    let equality = sel.op.cond == Cond.Equal || sel.op.cond == Cond.NotEqual
+    return (
+        !ordered
+        && equality
+        && uses[0].value == sel.uses[1].value
+        && uses[1].value == sel.uses[0].value
+    )
+}
+
+/// The flags a reader of `cond` tests: those of its sunk compare, written
+/// just before itself; null where `cond` is a bool in a register.
+fn (s: mut Selector)->flags_for(
+    m: mut Func,
+    g: core::Graph,
+    cond: ValueId,
+    arms: [2]ValueId,
+    ordered: bool,
+) ?Cond {
+    let cmp: ?IntComparison = s.sunk_comparison(g, cond)
+    if cmp == null {
+        return null
+    }
+    let sel: Selected = s->int_compare(mut m, g, g.lane(cmp.pair[0]), cmp)
+    if s.same_flags(m, sel, arms, ordered) {
+        return sel.op.cond
+    }
+    s.add(mut m, Op.Compare{ cmp: sel.op }, sel.uses[0..<sel.n], null, 0)
+    return sel.op.cond
+}
+
+/// A select of `arms`, `no` then `yes`, on `cond`, or else on the bool
+/// `test`.
+fn (s: Selector).add_select(
+    m: mut Func,
+    g: core::Graph,
+    cond: ?Cond,
+    arms: [2]ValueId,
+    tested: ?ValueId,
+    dst: Operand,
+) {
+    var uses: [3]Operand = [no_operand(), no_operand(), no_operand()]
+    var n: usize = 0
+    var sel = Select{ cond: cond, zero: null }
+    for k in 0..<2 {
+        if sel.zero == null && s.rules.zero_register && s.is_zero(g, arms[k]) {
+            if k == 0 {
+                sel.zero = Arm.No
+            } else {
+                sel.zero = Arm.Yes
+            }
+            continue
+        }
+        uses[n] = in_reg(arms[k])
+        n += 1
+    }
+    if tested != null {
+        uses[n] = in_reg(tested)
+        n += 1
+    }
+    s.add(mut m, Op.ScalarSelect{ select: sel }, uses[0..<n], dst, 0)
+}
+
+/// The line of a raw-pointer access whose code starts at instruction `inst`.
+fn (s: Selector).note_access(m: mut Func, g: core::Graph, inst: usize) {
+    let lines: []core::AccessLine = g.access_rows()
+    var lo: usize = 0
+    var hi = lines.len()
+    for lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if usize(lines[mid].inst.index) <= inst {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo != 0 && usize(lines[lo - 1].inst.index) == inst {
+        s.add0(mut m, Op.NoteAccess{ site: lines[lo - 1].site }, null)
+    }
+}
+
+fn (s: Selector).float_compare_literal(m: mut Func, bits: u64) u32 {
+    let k = u32(m.compare_literals.len())
+    m.compare_literals->push(bits)
+    return k
+}
+
+fn (s: mut Selector)->select_inst(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    x: core::Prototypes,
+    emitted: []u32,
+    k: usize,
+    frame: mut FrameValues,
+) {
+    let i: core::Inst = g.inst_rows()[k]
+    let result: ValueId = i.result ?? NO_RESULT
+    let dst: ?Operand
+    if i.result != null {
+        dst = in_reg(result)
+    } else {
+        dst = null
+    }
+    match i.op {
+        core::Op.RuntimeCall => {
+            if s.o.read_seed && p.call(i.op.call).callee == core::RUNTIME_HASH_SEED {
+                s.add0(mut m, Op.HashSeed, dst)
+                return
+            }
+        }
+        _ => {}
+    }
+    match i.op {
+        core::Op.Call,
+        core::Op.CallIndirect,
+        core::Op.ForeignCall,
+        core::Op.RuntimeCall,
+        core::Op.MemFill => frame->clear()
+        _ => {}
+    }
+    match i.op {
+        core::Op.Iconst, core::Op.Pnull, core::Op.SlotAddr, core::Op.PtrAdd => {
+            panic("a deferred definition is selected where it is used")
+        }
+        core::Op.Fconst => {
+            // Bits into a GPR, then across to the vector bank.
+            let ty: Lane = g.lane(result)
+            let raw = s.temp(mut m, float_bits(ty))
+            s.add0(mut m, Op.Imm{ bits: i.op.bits }, in_reg(raw))
+            s.add1(mut m, Op.Canonical{ lane: ty }, in_reg(raw), dst, 0)
+        }
+        core::Op.Lifetime => {
+            let storage: core::SlotRow = g.slot_rows()[usize(i.op.slot.index)]
+            // A bounded home's markers emit nothing: frame layout reads them.
+            if storage.bounded {
+                frame->forget(i.op.slot)
+                s.add0(mut m, Op.Lifetime{ slot: i.op.slot, live: i.op.live }, null)
+            } else if storage.exposed {
+                s.add(
+                    mut m,
+                    Op.Lifetime{ slot: i.op.slot, live: i.op.live },
+                    [],
+                    null,
+                    s.env().call_clobbers,
+                )
+            }
+        }
+        core::Op.Load => {
+            s->select_memory(mut m, g, p, g.lane(result), i.op.pointer, null, null, dst, mut frame)
+        }
+        core::Op.Store => {
+            s->select_memory(
+                mut m,
+                g,
+                p,
+                g.lane(i.op.value),
+                i.op.pointer,
+                null,
+                i.op.value,
+                null,
+                mut frame,
+            )
+        }
+        core::Op.MemCopy => {
+            let bytes = i.op.bytes
+            let compact = (
+                g.compact_copies
+                && g.sanitizer == core::Sanitizer.None
+                && bytes >= 16
+                && bytes <= MAX_COMPACT_COPY_WORDS * 8
+                && bytes % 8 == 0
+            )
+            if (
+                compact
+                || (
+                    i.op.snapshot
+                    && bytes >= 32
+                    && bytes <= MAX_COMPACT_COPY_WORDS * 8
+                    && bytes % 8 == 0
+                )
+            ) {
+                s->copy_words(mut m, g, p, i.op.dest, i.op.source, bytes, mut frame)
+            } else {
+                frame->clear()
+                s->bulk(mut m, g, core::RUNTIME_MEMMOVE, i.op.dest, i.op.source, bytes)
+            }
+        }
+        core::Op.MemFill => {
+            if !s->fill_inline(mut m, g, i.op.dest, i.op.byte, i.op.bytes, mut frame) {
+                s->bulk(mut m, g, core::RUNTIME_MEMSET, i.op.dest, i.op.byte, i.op.bytes)
+            }
+        }
+        core::Op.Arithmetic => s->select_arithmetic(mut m, g, i, mut frame)
+        core::Op.FloatSqrt => {
+            s.add1(
+                mut m,
+                Op.FloatSqrt{ width: float_width(g.lane(i.op.value)) },
+                in_reg(i.op.value),
+                dst,
+                0,
+            )
+        }
+        core::Op.ByteSwap => {
+            s.add1(
+                mut m,
+                Op.ByteSwap{ bits: int_of(g.lane(i.op.value)).bits },
+                in_reg(i.op.value),
+                dst,
+                0,
+            )
+        }
+        core::Op.NumericConvert => {
+            let from: Lane = g.lane(i.op.value)
+            let to: Lane = g.lane(result)
+            if lane_float(to) && lane_float(from) {
+                s.add1(
+                    mut m,
+                    Op.FloatConvert{ from: float_width(from) },
+                    in_reg(i.op.value),
+                    dst,
+                    0,
+                )
+            } else if lane_float(to) {
+                let f = int_of(from)
+                let wide = !f.signed && f.bits == 64
+                let form: Form
+                if wide {
+                    form = Form.IntToFloatWide
+                } else {
+                    form = Form.IntToFloat
+                }
+                s.add1(
+                    mut m,
+                    Op.IntToFloat{ width: float_width(to), wide: wide },
+                    s.use_of(form, 0, i.op.value),
+                    dst,
+                    s.clobbers_of(form),
+                )
+            } else if lane_float(from) {
+                let t = int_of(to)
+                let wide = !t.signed && t.bits == 64
+                let form: Form
+                if wide {
+                    form = Form.FloatToIntWide
+                } else {
+                    form = Form.FloatToInt
+                }
+                s.add1(
+                    mut m,
+                    Op.FloatToInt{ width: float_width(from), wide: wide },
+                    s.use_of(form, 0, i.op.value),
+                    s.def_of(form, result),
+                    s.clobbers_of(form),
+                )
+            } else {
+                s->convert_copy(mut m, g, to, i.op.value, dst)
+            }
+        }
+        core::Op.Bitcast => s->convert_copy(mut m, g, g.lane(result), i.op.value, dst)
+        core::Op.Convert => s->convert_copy(mut m, g, g.lane(result), i.op.value, dst)
+        core::Op.Compare => {
+            let ty: Lane = g.lane(i.op.pair[0])
+            if lane_float(ty) {
+                var fc = FloatCompare{ width: float_width(ty), op: i.op.kind, literal: null }
+                let operands: [2]Operand = [in_reg(i.op.pair[0]), in_reg(i.op.pair[1])]
+                if s.o.scalar_float {
+                    let lhs: usize
+                    if fc.reversed() {
+                        lhs = 1
+                    } else {
+                        lhs = 0
+                    }
+                    // Positive zero is cheaper to synthesize than to pool.
+                    let bits: u64 = s.fconst(g, i.op.pair[1 - lhs]) ?? 0
+                    if bits != 0 {
+                        fc.literal = s.float_compare_literal(mut m, bits)
+                        s.add1(
+                            mut m,
+                            Op.FloatCompare{ cmp: fc },
+                            operands[lhs],
+                            s.def_of(Form.FloatCompare, result),
+                            s.clobbers_of(Form.FloatCompare),
+                        )
+                        return
+                    }
+                }
+                s.add2(
+                    mut m,
+                    Op.FloatCompare{ cmp: fc },
+                    operands[0],
+                    operands[1],
+                    s.def_of(Form.FloatCompare, result),
+                    s.clobbers_of(Form.FloatCompare),
+                )
+                return
+            }
+            let own_cmp: IntComparison = s.comparison_of(
+                g,
+                IntComparison{ op: i.op.kind, pair: i.op.pair },
+            )
+            s->select_int_compare(mut m, g, g.lane(own_cmp.pair[0]), own_cmp, dst)
+        }
+        core::Op.SymAddr => s.add0(mut m, Op.SymAddr{ ordinal: i.op.ordinal }, dst)
+        core::Op.ImportAddr => s.add0(mut m, Op.ImportAddr{ ordinal: i.op.ordinal }, dst)
+        core::Op.WitnessAddr => s.add0(mut m, Op.WitnessAddr{ ordinal: i.op.ordinal }, dst)
+        core::Op.ClosureAddr => s.add0(mut m, Op.ClosureAddr{ ordinal: i.op.ordinal }, dst)
+        core::Op.EntryAddr => s.add0(mut m, Op.EntryAddr{ ordinal: i.op.ordinal }, dst)
+        core::Op.OutlineAddr => s.add0(mut m, Op.OutlineAddr{ ordinal: i.op.ordinal }, dst)
+        core::Op.Select => s->select_select(mut m, g, i, dst)
+        core::Op.DataAddr => s.add0(mut m, Op.DataAddr{ bytes: i.op.bytes }, dst)
+        core::Op.StaticAddr => s.add0(mut m, Op.StaticAddr{ data: i.op.data }, dst)
+        core::Op.RuntimeCall => {
+            let call: core::CallRow = p.call(i.op.call)
+            let args: []ValueId = p.values(call.args)
+            // A count folded to a constant: the copy needs no call.
+            if call.callee == core::RUNTIME_MEMMOVE && g.sanitizer == core::Sanitizer.None {
+                let bytes: ?u64 = s.integer_literal(g, args[2])
+                if bytes != null && bytes <= u64(INLINE_COPY_BYTES) {
+                    if bytes != 0 {
+                        s->copy_inline(mut m, args[0], args[1], u32(bytes))
+                    }
+                    return
+                }
+            }
+            if (
+                g.sanitizer != core::Sanitizer.None
+                && (call.callee == core::RUNTIME_MEMMOVE || call.callee == core::RUNTIME_MEMSET)
+            ) {
+                if call.callee == core::RUNTIME_MEMMOVE {
+                    s.add2(
+                        mut m,
+                        Op.SanitizerAccess{ write: false, size: null },
+                        s.c_arg(0, args[1]),
+                        s.c_arg(1, args[2]),
+                        null,
+                        s.env().call_clobbers,
+                    )
+                }
+                s.add2(
+                    mut m,
+                    Op.SanitizerAccess{ write: true, size: null },
+                    s.c_arg(0, args[0]),
+                    s.c_arg(1, args[2]),
+                    null,
+                    s.env().call_clobbers,
+                )
+            }
+            s->runtime_call(mut m, g, call.callee, args, i.result)
+        }
+        core::Op.ForeignCall => {
+            let call: core::CallRow = p.call(i.op.call)
+            s.note_site(mut m, g, p, call.site)
+            s->foreign_call(
+                mut m,
+                g,
+                x,
+                p,
+                Op.ForeignCall{ callee: call.callee, record: null, quads: 0 },
+                p.values(call.args),
+                null,
+                x.shape(call.prototype ?? 0),
+                i.result,
+            )
+        }
+        core::Op.CallIndirect => {
+            let call: core::CallRow = p.call(i.op.call)
+            let shape: core::Shape = x.shape(call.prototype ?? 0)
+            if shape.foreign {
+                s.note_site(mut m, g, p, call.site)
+                s->foreign_call(
+                    mut m,
+                    g,
+                    x,
+                    p,
+                    Op.CallIndirect{ record: null, quads: 0 },
+                    p.values(call.args),
+                    i.op.code,
+                    shape,
+                    i.result,
+                )
+            } else {
+                var code: ?Code = null
+                if s.o.direct_code {
+                    let def: ?core::Op = s.def(g, i.op.code)
+                    if def != null {
+                        match def {
+                            core::Op.EntryAddr => code = Code.Entry{ ordinal: def.ordinal }
+                            core::Op.ClosureAddr => code = Code.Closure{ ordinal: def.ordinal }
+                            core::Op.OutlineAddr => code = Code.Outline{ ordinal: def.ordinal }
+                            _ => {}
+                        }
+                    }
+                }
+                let dst_call: ?Operand = s.call_result(g, i.result)
+                if code != null {
+                    s->private_call(
+                        mut m,
+                        g,
+                        p,
+                        Op.Call{ code: code },
+                        p.values(call.args),
+                        call.site,
+                        null,
+                        dst_call,
+                    )
+                } else {
+                    s->private_call(
+                        mut m,
+                        g,
+                        p,
+                        Op.CallIndirect{ record: null, quads: 0 },
+                        p.values(call.args),
+                        call.site,
+                        i.op.code,
+                        dst_call,
+                    )
+                }
+            }
+        }
+        core::Op.Call => {
+            let call: core::CallRow = p.call(i.op.call)
+            let op = Op.Call{ code: Code.Entry{ ordinal: call.callee } }
+            let several: bool
+            let shape: core::Shape
+            if emitted.len() != 0 {
+                shape = x.shape(emitted[usize(call.callee)])
+                several = shape.results.count != 0
+            } else {
+                several = false
+                shape = core::Shape{ .. }
+            }
+            if !several {
+                s->private_call(
+                    mut m,
+                    g,
+                    p,
+                    op,
+                    p.values(call.args),
+                    call.site,
+                    null,
+                    s.call_result(g, i.result),
+                )
+                return
+            }
+            // A result of several lanes: the first is the call's, each later
+            // one is defined in its register right after it.
+            var regs: [3]Preg = [Preg.of(0), Preg.of(0), Preg.of(0)]
+            let n = s.result_lanes(x, shape, mut regs)
+            s->private_call(
+                mut m,
+                g,
+                p,
+                op,
+                p.values(call.args),
+                call.site,
+                null,
+                pinned(regs[0], result),
+            )
+            if usize(result.index) < s.lanes_of.len() && s.lanes_of[usize(result.index)] != NO_DEF {
+                let later: [3]?ValueId = s.later_lanes[usize(s.lanes_of[usize(result.index)])]
+                for j in 1..<n {
+                    let lane: ?ValueId = later[j]
+                    if lane != null {
+                        s.add0(mut m, Op.CallPart, pinned(regs[j], lane))
+                    }
+                }
+            }
+        }
+        // Defined at its call.
+        core::Op.CallLane => {}
+    }
+}
+
+fn (s: mut Selector)->select_arithmetic(
+    m: mut Func,
+    g: core::Graph,
+    i: core::Inst,
+    frame: mut FrameValues,
+) {
+    let result: ValueId = i.result ?? NO_RESULT
+    // Written in place by the store that reads it.
+    if s.sunk(result) == Sink.Rmw {
+        return
+    }
+    let kind: core::Arithmetic
+    let pair: [2]ValueId
+    let overflow_at: ?BlockId
+    match i.op {
+        core::Op.Arithmetic => {
+            kind = i.op.kind
+            pair = i.op.pair
+            overflow_at = i.op.overflow_at
+        }
+        _ => panic("arithmetic")
+    }
+    let dst = in_reg(result)
+    let ty: Lane = g.lane(result)
+    if lane_float(ty) {
+        let code: FloatOp
+        match kind {
+            core::Arithmetic.Add => code = FloatOp.Add
+            core::Arithmetic.Sub => code = FloatOp.Sub
+            core::Arithmetic.Mul => code = FloatOp.Mul
+            core::Arithmetic.Div => code = FloatOp.Div
+            _ => panic("a float operation adds, subtracts, multiplies or divides")
+        }
+        let width = float_width(ty)
+        if s.o.scalar_float && code == FloatOp.Mul {
+            let two: u64
+            if width == FloatWidth.Single {
+                two = 0x4000_0000
+            } else {
+                two = 0x4000_0000_0000_0000
+            }
+            for k in 0..<2 {
+                if s.fconst(g, pair[k]) == two {
+                    // x+x and 2*x round the same exact value once.
+                    s.add1(
+                        mut m,
+                        Op.FloatAlu{ width: width, kind: FloatOp.Add },
+                        in_reg(pair[1 - k]),
+                        dst,
+                        0,
+                    )
+                    return
+                }
+            }
+        }
+        s.add2(
+            mut m,
+            Op.FloatAlu{ width: width, kind: code },
+            in_reg(pair[0]),
+            in_reg(pair[1]),
+            dst,
+            0,
+        )
+        return
+    }
+    let int = int_of(ty)
+    match kind {
+        core::Arithmetic.Div, core::Arithmetic.Rem => {
+            let remainder = kind == core::Arithmetic.Rem
+            let wraps = int.signed && !remainder && overflow_at == null && int.bits == 64
+            let divisor: u64
+            if !int.signed {
+                divisor = s.integer_literal(g, pair[1]) ?? 0
+            } else {
+                divisor = 0
+            }
+            if divisor != 0 && is_pow2(divisor) {
+                s->select_power_of_two(mut m, g, ty, pair[0], dst, divisor, remainder)
+            } else {
+                s.add2(
+                    mut m,
+                    Op.Div{ remainder: remainder, signed: int.signed, wraps: wraps },
+                    s.use_of(Form.Div, 0, pair[0]),
+                    s.use_of(Form.Div, 1, pair[1]),
+                    s.def_of(Form.Div, result),
+                    s.clobbers_of(Form.Div),
+                )
+            }
+        }
+        core::Arithmetic.Mul => {
+            // Only element addresses read it: its odd part, which each shifts.
+            if s.index_only_of(m, result) {
+                let st: ?Stride = s.strided(g, result)
+                if st != null {
+                    s.add2(
+                        mut m,
+                        Op.Lea{ shift: st.times },
+                        in_reg(st.source),
+                        in_reg(st.source),
+                        dst,
+                        0,
+                    )
+                    return
+                }
+            }
+            let imm: ?i32
+            if s.o.mul_immediate {
+                imm = s.rules.mul.immediate(s.canonical_immediate(g, pair[1], ty))
+            } else {
+                imm = null
+            }
+            if imm != null {
+                s.add1(mut m, Op.MulImm{ value: imm }, in_reg(pair[0]), dst, 0)
+            } else {
+                s.add2(mut m, Op.Mul, in_reg(pair[0]), in_reg(pair[1]), dst, 0)
+            }
+        }
+        core::Arithmetic.Shl,
+        core::Arithmetic.Shr,
+        core::Arithmetic.Rotl,
+        core::Arithmetic.Rotr => {
+            var shift = Shift.Left
+            match kind {
+                core::Arithmetic.Shr => {
+                    shift = Shift.Right
+                    if int.signed {
+                        shift = Shift.ArithmeticRight
+                    }
+                }
+                core::Arithmetic.Rotl => shift = Shift.RotateLeft
+                core::Arithmetic.Rotr => shift = Shift.RotateRight
+                _ => {}
+            }
+            if shift == Shift.RotateLeft || shift == Shift.RotateRight {
+                let count: ?u64 = s.integer_literal(g, pair[1])
+                if count != null {
+                    s.add1(
+                        mut m,
+                        Op.ShiftImm{ kind: shift, count: u8(count & (u64(int.bits) - 1)) },
+                        in_reg(pair[0]),
+                        dst,
+                        0,
+                    )
+                } else {
+                    s.add2(
+                        mut m,
+                        Op.Shift{ kind: shift },
+                        s.use_of(Form.Shift, 0, pair[0]),
+                        s.use_of(Form.Shift, 1, pair[1]),
+                        s.def_of(Form.Shift, result),
+                        s.clobbers_of(Form.Shift),
+                    )
+                }
+                return
+            }
+            let count: ?i32 = s.displacement(g, pair[1])
+            if count != null {
+                s.add1(
+                    mut m,
+                    Op.ShiftImm{ kind: shift, count: u8.wrap(count) },
+                    in_reg(pair[0]),
+                    dst,
+                    0,
+                )
+            } else {
+                s.add2(
+                    mut m,
+                    Op.Shift{ kind: shift },
+                    s.use_of(Form.Shift, 0, pair[0]),
+                    s.use_of(Form.Shift, 1, pair[1]),
+                    s.def_of(Form.Shift, result),
+                    s.clobbers_of(Form.Shift),
+                )
+            }
+        }
+        _ => {
+            let alu = alu_kind(kind)
+            if s.rules.shifted_operands && s->select_shifted(mut m, g, alu, pair, dst) {
+                return
+            }
+            if s.sunk(pair[0]) == Sink.Memory || s.sunk(pair[1]) == Sink.Memory {
+                // The memory operand second; only `sub` doesn't commute.
+                let k: usize
+                if s.sunk(pair[1]) == Sink.Memory {
+                    k = 1
+                } else {
+                    k = 0
+                }
+                let o: Operands = s->memory_operand(mut m, g, pair[k])
+                var uses: [3]Operand = [in_reg(pair[1 - k]), no_operand(), no_operand()]
+                for j in 0..<o.n {
+                    uses[1 + j] = o.uses[j]
+                }
+                s.add(mut m, Op.AluMem{ kind: alu, mem: o.mem }, uses[0..<(1 + o.n)], dst, 0)
+                return
+            }
+            var rule = s.rules.logical
+            if alu == Alu.Add || alu == Alu.Sub {
+                rule = s.rules.arith
+            }
+            // A bitmask is a whole register's pattern; the other rules take a
+            // small displacement.
+            var imm: ?i64 = null
+            if rule == Imm.Bitmask {
+                let value: ?i64 = s.canonical_value(g, pair[1], ty)
+                if value != null && rule.fits(value) {
+                    imm = value
+                }
+            } else {
+                let value: ?i32 = rule.immediate(s.displacement(g, pair[1]))
+                if value != null {
+                    imm = i64(value)
+                }
+            }
+            if imm != null {
+                s.add1(mut m, Op.AluImm{ kind: alu, value: imm }, in_reg(pair[0]), dst, 0)
+            } else {
+                s.add2(mut m, Op.Alu{ kind: alu }, in_reg(pair[0]), in_reg(pair[1]), dst, 0)
+            }
+        }
+    }
+}
+
+fn (s: mut Selector)->select_select(m: mut Func, g: core::Graph, i: core::Inst, dst: ?Operand) {
+    let result: ValueId = i.result ?? NO_RESULT
+    let cond: ValueId
+    let vyes: ValueId
+    let vno: ValueId
+    match i.op {
+        core::Op.Select => {
+            cond = i.op.cond
+            vyes = i.op.yes
+            vno = i.op.no
+        }
+        _ => panic("select")
+    }
+    let ty: Lane = g.lane(result)
+    var no = vno
+    var yes = vyes
+    var out: Operand = dst ?? in_reg(result)
+    if lane_float(ty) {
+        // Select the exact bits; the bank moves are flag-neutral.
+        let bits = float_bits(ty)
+        no = s.temp(mut m, bits)
+        yes = s.temp(mut m, bits)
+        out = in_reg(s.temp(mut m, bits))
+        s.add1(mut m, Op.Canonical{ lane: bits }, in_reg(vno), in_reg(no), 0)
+        s.add1(mut m, Op.Canonical{ lane: bits }, in_reg(vyes), in_reg(yes), 0)
+    }
+    // An arm that compares the condition's operands: set from the
+    // condition's flags, else compared before them.
+    var again: [2]?Selected = [null, null]
+    let shared: ?IntComparison = s.sunk_comparison(g, cond)
+    let arm_values: [2]ValueId = [vno, vyes]
+    for k in 0..<2 {
+        let arm = arm_values[k]
+        if s.sunk(arm) != Sink.Arm {
+            continue
+        }
+        let found: ?IntComparison = s.compare_of(g, arm)
+        if found == null {
+            panic("an arm sunk to its select is a compare")
+        }
+        let cmp: IntComparison = found
+        let operand: Lane = g.lane(cmp.pair[0])
+        if (
+            shared != null
+            && shared.pair[0] != shared.pair[1]
+            && !lane_float(g.lane(shared.pair[0]))
+        ) {
+            let a: [2]ValueId = [s.original(cmp.pair[0]), s.original(cmp.pair[1])]
+            let b: [2]ValueId = [s.original(shared.pair[0]), s.original(shared.pair[1])]
+            let ordered: ?IntComparison
+            if a[0] == b[0] && a[1] == b[1] {
+                ordered = IntComparison{ op: cmp.op, pair: shared.pair }
+            } else if a[0] == b[1] && a[1] == b[0] {
+                ordered = IntComparison{ op: swapped(cmp.op), pair: shared.pair }
+            } else {
+                ordered = null
+            }
+            if ordered != null && g.lane(ordered.pair[0]) == g.lane(cmp.pair[0]) {
+                let sel: Selected = s->int_compare(mut m, g, operand, ordered)
+                if sel.op.mem == null {
+                    again[k] = sel
+                    continue
+                }
+            }
+        }
+        s->select_int_compare(mut m, g, operand, cmp, in_reg(arm))
+    }
+    let arms: [2]ValueId = [no, yes]
+    let flags: ?Cond = s->flags_for(mut m, g, cond, arms, again[0] != null || again[1] != null)
+    for k in 0..<2 {
+        let set: ?Selected = again[k]
+        if set == null {
+            continue
+        }
+        if flags == null {
+            s.add(mut m, Op.Compare{ cmp: set.op }, set.uses[0..<set.n], in_reg(arm_values[k]), 0)
+        } else {
+            s.add0(
+                mut m,
+                Op.Compare{ cmp: Compare{ cond: set.op.cond, imm: null, mem: null, again: true } },
+                in_reg(arm_values[k]),
+            )
+        }
+    }
+    if flags != null {
+        s.add_select(mut m, g, flags, arms, null, out)
+    } else {
+        s.add_select(mut m, g, null, arms, cond, out)
+    }
+    if lane_float(ty) {
+        s.add1(mut m, Op.Canonical{ lane: ty }, out, dst, 0)
+    }
+}
+
+/// Scalar accesses, keeping store-to-load and frame-cache forwarding: read
+/// the entire source before writing anything, as the ranges may overlap.
+fn (s: mut Selector)->copy_words(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    dest: ValueId,
+    source: ValueId,
+    bytes: u32,
+    frame: mut FrameValues,
+) {
+    let n = usize(bytes / 8)
+    var words: [8]ValueId = [source, source, source, source, source, source, source, source]
+    for i in 0..<n {
+        words[i] = s.temp(mut m, word_lane())
+        s->select_memory(
+            mut m,
+            g,
+            p,
+            word_lane(),
+            source,
+            i32(i * 8),
+            null,
+            in_reg(words[i]),
+            mut frame,
+        )
+    }
+    for i in 0..<n {
+        s->select_memory(mut m, g, p, word_lane(), dest, i32(i * 8), words[i], null, mut frame)
+    }
+}
+
+fn (s: mut Selector)->bulk(
+    m: mut Func,
+    g: core::Graph,
+    callee: u32,
+    dest: ValueId,
+    src_or_byte: ValueId,
+    bytes: u32,
+) {
+    if bytes == 0 {
+        return
+    }
+    let inline_copy = callee == core::RUNTIME_MEMMOVE && bytes >= 16 && bytes <= INLINE_COPY_BYTES
+    var count = dest
+    if !inline_copy || g.sanitizer != core::Sanitizer.None {
+        count = s.temp(mut m, word_lane())
+        s.add0(mut m, Op.Imm{ bits: u64(bytes) }, in_reg(count))
+    }
+    if g.sanitizer != core::Sanitizer.None {
+        if callee == core::RUNTIME_MEMMOVE {
+            s.access(mut m, g, false, src_or_byte, 0, count)
+        }
+        s.access(mut m, g, true, dest, 0, count)
+    }
+    if inline_copy {
+        s->copy_inline(mut m, dest, src_or_byte, bytes)
+        return
+    }
+    let uses: [3]Operand = [s.c_arg(0, dest), s.c_arg(1, src_or_byte), s.c_arg(2, count)]
+    s.add(mut m, Op.RuntimeCall{ callee: callee }, uses[0..<3], null, s.env().call_clobbers)
+}
+
+/// A fill of zeros, at least a word and no longer than the target's
+/// `fill_inline`, as one `zero`.
+fn (s: mut Selector)->fill_inline(
+    m: mut Func,
+    g: core::Graph,
+    dest: ValueId,
+    byte: ValueId,
+    bytes: u32,
+    frame: mut FrameValues,
+) bool {
+    if bytes < 8 || bytes > s.rules.fill_inline || g.sanitizer != core::Sanitizer.None {
+        return false
+    }
+    let k: ?u64 = s.integer_literal(g, byte)
+    if k == null || k != 0 {
+        return false
+    }
+    frame->clear()
+    let clobbers: u64
+    if !s.rules.zero_register {
+        clobbers = s.env().lowest(abi::Class.Vec, 1)
+    } else {
+        clobbers = 0
+    }
+    s.add1(mut m, Op.Zero{ bytes: bytes }, in_reg(dest), null, clobbers)
+    return true
+}
+
+fn (s: mut Selector)->copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u32) {
+    let chunks = bytes / 16
+    let prefix = chunks * 16
+    let clobbers = s.env().lowest(abi::Class.Vec, u8(chunks))
+    // The tail uses disjoint scalar lanes, captured before the vector stores.
+    var lanes: [4]Memory = [
+        Memory{ ty: Lane.Bool, .. },
+        Memory{ ty: Lane.Bool, .. },
+        Memory{ ty: Lane.Bool, .. },
+        Memory{ ty: Lane.Bool, .. },
+    ]
+    var values: [4]ValueId = [dest, dest, dest, dest]
+    var n: usize = 0
+    var offset = prefix
+    for width in [_]u32([8, 4, 2, 1]) {
+        if bytes - offset < u32(width) {
+            continue
+        }
+        let lane = Memory{
+            ty: Lane.Int{ bits: u8(width) * 8, signed: false },
+            offset: i32(offset),
+            ..
+        }
+        let value = s.temp(mut m, lane.ty)
+        s.add1(mut m, Op.Load{ mem: lane }, in_reg(src), in_reg(value), 0)
+        lanes[n] = lane
+        values[n] = value
+        n += 1
+        offset += u32(width)
+    }
+    if prefix != 0 {
+        s.add2(mut m, Op.Copy{ bytes: prefix }, in_reg(dest), in_reg(src), null, clobbers)
+    }
+    for k in 0..<n {
+        s.add2(mut m, Op.Store{ mem: lanes[k] }, in_reg(values[k]), in_reg(dest), null, 0)
+    }
+}

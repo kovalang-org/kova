@@ -1,0 +1,302 @@
+//! C calling conventions as data: one pure placement function per convention
+//! maps a signature, each by-value record flattened to its scalar leaves, to a
+//! `Plan` that says where every byte of every argument and of the result
+//! travels. The plan is the whole contract between a convention and the code
+//! that lowers calls and entries.
+
+import std
+
+/// A half-open run of rows in a list its owner names: a signature's leaves,
+/// a plan's parts.
+pub struct Span implements std::Equality {
+    pub start: u32 = 0,
+    pub count: u32 = 0,
+}
+
+pub fn (s: Span).end() usize {
+    return usize(s.start) + usize(s.count)
+}
+
+pub enum Convention implements std::Equality {
+    Sysv,
+    Aapcs64,
+    AppleArm64,
+    Win64,
+    Private,
+}
+
+/// What a leaf holds: an integer or a pointer (`Signed`, `Unsigned`), a
+/// binary float (a sixteen-byte one is a `long double`: x87's on x86-64, IEEE
+/// quad precision on arm64 Linux), a SIMD vector, the bytes a named
+/// bit-field's bits occupy (`Bits`), or those of an unnamed one (`Unnamed`).
+pub enum LeafKind implements std::Equality {
+    Signed,
+    Unsigned,
+    Float,
+    Vector,
+    Bits,
+    Unnamed,
+}
+
+/// One scalar of a value, at byte `offset` from its start.
+pub struct Leaf implements std::Equality {
+    pub offset: u32,
+    pub size: u8,
+    pub kind: LeafKind,
+}
+
+/// An argument or a result as C passes it: its leaves are a run of the
+/// signature's leaf rows. A scalar is one leaf at offset 0 with `record`
+/// false.
+pub struct Value implements std::Equality {
+    pub leaves: Span,
+    pub size: u32,
+    pub alignment: u32,
+    pub record: bool = false,
+    /// A record's alignment before its own alignment attribute: AAPCS64's
+    /// natural alignment. Null where it is `alignment`.
+    pub natural_alignment: ?u32 = null,
+}
+
+pub fn (v: Value).natural() u32 {
+    let n: ?u32 = v.natural_alignment
+    if n == null {
+        return v.alignment
+    }
+    return n
+}
+
+pub enum Extend implements std::Equality {
+    None,
+    Sign,
+    Zero,
+}
+
+/// A signature owns its values' leaf rows. `named`: a call of a variadic
+/// function, whose `params[named..]` are the promoted extras.
+pub struct Signature {
+    pub params: List<Value> = List<Value>.new(),
+    pub result: ?Value = null,
+    pub named: ?u32 = null,
+    pub leaves: List<Leaf> = List<Leaf>.new(),
+}
+
+pub fn Signature.new() Signature {
+    return Signature{ .. }
+}
+
+pub fn (s: mut Signature)->clear() {
+    s.params->clear()
+    s.leaves->clear()
+    s.result = null
+    s.named = null
+}
+
+/// A value of one leaf: a scalar argument or result.
+pub fn (s: mut Signature)->scalar(kind: LeafKind, size: u8) Value {
+    let at = u32(s.leaves.len())
+    s.leaves->push(Leaf{ offset: 0, size: size, kind: kind })
+    return Value{ leaves: Span{ start: at, count: 1 }, size: u32(size), alignment: u32(size), .. }
+}
+
+/// A copy of `v`, whose leaves are rows of `from`, with its leaves appended here.
+pub fn (s: mut Signature)->adopt(from: []Leaf, v: Value) Value {
+    let at = u32(s.leaves.len())
+    s.leaves->append(from[usize(v.leaves.start)..<v.leaves.end()])
+    var out = v
+    out.leaves = Span{ start: at, count: v.leaves.count }
+    return out
+}
+
+pub fn (s: Signature).leaves_of(v: Value) []Leaf in s {
+    return s.leaves[usize(v.leaves.start)..<v.leaves.end()]
+}
+
+pub fn (s: Signature).leaf(v: Value) Leaf {
+    if v.record || v.leaves.count != 1 {
+        panic("a scalar value has one leaf")
+    }
+    return s.leaves[usize(v.leaves.start)]
+}
+
+pub fn (s: Signature).variadic(i: usize) bool {
+    let n: ?u32 = s.named
+    return n != null && i >= usize(n)
+}
+
+/// How a scalar integer narrower than C's 32-bit `int` widens to it.
+pub fn (s: Signature).extension(v: Value) Extend {
+    if v.record || v.size >= 4 {
+        return Extend.None
+    }
+    match s.leaves[usize(v.leaves.start)].kind {
+        LeafKind.Signed => return Extend.Sign
+        LeafKind.Unsigned => return Extend.Zero
+        _ => return Extend.None
+    }
+}
+
+/// A register by its number in the architecture's encoding: x86-64 `rax` 0,
+/// `rcx` 1, `rdx` 2, `rsi` 6, `rdi` 7, `r8`… 8…, `xmm0`… 0…; arm64 `x0`… 0…,
+/// `v0`… 0…. `X87` is the top of the x87 stack.
+pub enum Reg implements std::Equality {
+    Gpr {
+        n: u8,
+    },
+    Fpr {
+        n: u8,
+    },
+    X87,
+}
+
+/// Where bytes travel: a register, or the outgoing stack area at a byte
+/// offset from the stack pointer at the call.
+pub enum Loc implements std::Equality {
+    InReg {
+        reg: Reg,
+    },
+    Stack {
+        offset: u32,
+    },
+}
+
+/// Bytes `[offset, offset + size)` of a value, at `loc`.
+pub struct Part implements std::Equality {
+    pub offset: u32,
+    pub size: u32,
+    pub loc: Loc,
+    pub extend: Extend = Extend.None,
+}
+
+pub enum Arg implements std::Equality {
+    /// The value's bytes in place: a run of the plan's parts.
+    Direct {
+        parts: Span,
+    },
+    /// The caller passes the address of its own copy at `loc`.
+    Indirect {
+        loc: Loc,
+    },
+}
+
+pub enum Ret implements std::Equality {
+    None,
+    Direct {
+        parts: Span,
+    },
+    /// The caller passes the address of fresh memory in `address`; the
+    /// callee returns it in `echo` where set.
+    Indirect {
+        address: Reg,
+        echo: ?Reg,
+    },
+}
+
+/// Registers by bit, `1 << n` for register `n`.
+pub struct Clobbers implements std::Equality {
+    pub gpr: u32,
+    pub fpr: u32,
+    pub fpr_upper: u32 = 0,
+    pub x87: bool = false,
+    pub reserved: u32 = 0,
+}
+
+/// The count of vector registers a variadic call passes, in `reg`'s low byte.
+pub struct VectorCount implements std::Equality {
+    pub reg: Reg,
+    pub count: u8,
+}
+
+/// A placement's result. Reused across calls: `place` clears it first.
+pub struct Plan {
+    /// One per `Signature.params`.
+    pub args: List<Arg> = List<Arg>.new(),
+    pub ret: Ret = Ret.None,
+    pub stack_bytes: u32 = 0,
+    pub stack_align: u32 = 16,
+    pub shadow: u32 = 0,
+    pub clobbers: Clobbers = Clobbers{ gpr: 0, fpr: 0, .. },
+    pub vector_count: ?VectorCount = null,
+    pub parts: List<Part> = List<Part>.new(),
+}
+
+pub fn Plan.new() Plan {
+    return Plan{ .. }
+}
+
+pub fn (p: mut Plan)->clear() {
+    p.args->clear()
+    p.parts->clear()
+    p.ret = Ret.None
+    p.stack_bytes = 0
+    p.stack_align = 16
+    p.shadow = 0
+    p.clobbers = Clobbers{ gpr: 0, fpr: 0, .. }
+    p.vector_count = null
+}
+
+pub fn (p: Plan).parts_of(s: Span) []Part in p {
+    return p.parts[usize(s.start)..<s.end()]
+}
+
+/// One part, appended: its run.
+pub fn (p: mut Plan)->one(part: Part) Span {
+    let at = u32(p.parts.len())
+    p.parts->push(part)
+    return Span{ start: at, count: 1 }
+}
+
+pub fn reg_bit(n: u8) u32 {
+    return 1 << u32(n)
+}
+
+pub fn reg_bits(ns: []u8) u32 {
+    var m: u32 = 0
+    for n in ns {
+        m |= reg_bit(n)
+    }
+    return m
+}
+
+fn align_forward(x: u32, alignment: u32) u32 {
+    return (x + alignment - 1) / alignment * alignment
+}
+
+/// A plan's outgoing area: offsets handed out in order, each from a
+/// multiple of its alignment.
+pub struct Stack {
+    pub next: u32 = 0,
+    pub alignment: u32 = 16,
+}
+
+pub fn (s: mut Stack)->take(size: u32, alignment: u32) u32 {
+    let at = align_forward(s.next, alignment)
+    s.next = at + size
+    if alignment > s.alignment {
+        s.alignment = alignment
+    }
+    return at
+}
+
+pub fn (s: Stack).bytes() u32 {
+    return align_forward(s.next, 8)
+}
+
+pub enum PlaceError implements std::Equality, std::Error {
+    /// A shape the convention's placement doesn't admit yet.
+    Unsupported,
+    /// A record GCC and Clang pass differently.
+    Disputed,
+}
+
+/// The plan of `sig` under `convention`, into `plan`.
+pub fn (convention: Convention).place_call(sig: Signature, plan: mut Plan) !PlaceError {
+    plan->clear()
+    match convention {
+        Convention.Sysv => try sig.sysv_place(mut plan)
+        Convention.Aapcs64 => try sig.aapcs64_place(mut plan, false)
+        Convention.AppleArm64 => try sig.aapcs64_place(mut plan, true)
+        Convention.Win64 => try sig.win64_place(mut plan)
+        Convention.Private => try sig.private_place(mut plan)
+    }
+}

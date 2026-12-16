@@ -1,0 +1,810 @@
+//! The placement of each C convention, and of Kova's private one on x86-64.
+//!
+//! x86-64 System V (Linux): each eightbyte of a value takes a class from the
+//! leaves in it, and a value goes whole into registers of its classes or
+//! whole onto the stack; a MEMORY result is written through a hidden first
+//! argument. AAPCS64: a homogeneous float or vector aggregate takes one SIMD
+//! register per member; another record of at most sixteen bytes takes
+//! consecutive GPRs; a larger one is passed by reference and returned through
+//! `x8`. Apple's variant packs named stack arguments by their own size, puts
+//! every variadic extra on the stack, widens sub-word integers and never
+//! writes `x18`. Windows x64: four register slots shared by both banks, 32
+//! bytes of home space, and records other than 1, 2, 4 or 8 bytes by
+//! reference.
+
+import std
+
+const SYSV_GPRS: [6]u8 = [7, 6, 2, 1, 8, 9]
+const SYSV_FPRS: u8 = 8
+const X86_RAX: u8 = 0
+const X86_RDX: u8 = 2
+
+pub fn sysv_clobbers() Clobbers {
+    return Clobbers{ gpr: reg_bits([0, 1, 2, 6, 7, 8, 9, 10, 11]), fpr: 0xffff, x87: true, .. }
+}
+
+enum SysvClass implements std::Equality {
+    None,
+    Integer,
+    Sse,
+    Sseup,
+    X87,
+    X87up,
+    Memory,
+}
+
+fn (a: SysvClass).merge(b: SysvClass) SysvClass {
+    if a == b {
+        return a
+    }
+    if a == SysvClass.None {
+        return b
+    }
+    if b == SysvClass.None {
+        return a
+    }
+    if a == SysvClass.Memory || b == SysvClass.Memory {
+        return SysvClass.Memory
+    }
+    if a == SysvClass.Integer || b == SysvClass.Integer {
+        return SysvClass.Integer
+    }
+    if a == SysvClass.X87 || a == SysvClass.X87up || b == SysvClass.X87 || b == SysvClass.X87up {
+        return SysvClass.Memory
+    }
+    return SysvClass.Sse
+}
+
+fn is_pow2(x: u32) bool {
+    return x != 0 && (x & (x - 1)) == 0
+}
+
+fn (l: Leaf).leaf_classes() [2]SysvClass!PlaceError {
+    match l.kind {
+        LeafKind.Signed, LeafKind.Unsigned => {
+            if l.size <= 8 && is_pow2(u32(l.size)) {
+                return [SysvClass.Integer, SysvClass.None]
+            }
+            return PlaceError.Unsupported
+        }
+        LeafKind.Float => {
+            if l.size == 4 || l.size == 8 {
+                return [SysvClass.Sse, SysvClass.None]
+            }
+            if l.size == 16 {
+                return [SysvClass.X87, SysvClass.X87up]
+            }
+            return PlaceError.Unsupported
+        }
+        LeafKind.Vector => {
+            if l.size == 8 {
+                return [SysvClass.Sse, SysvClass.None]
+            }
+            if l.size == 16 {
+                return [SysvClass.Sse, SysvClass.Sseup]
+            }
+            return PlaceError.Unsupported
+        }
+        LeafKind.Bits, LeafKind.Unnamed => panic("a bit-field leaf has no class of its own")
+    }
+}
+
+/// The classes of a value's two eightbytes; `Memory` in the first for a
+/// value passed in memory.
+fn (sig: Signature).classify(v: Value) [2]SysvClass!PlaceError {
+    if v.size == 0 {
+        return PlaceError.Unsupported
+    }
+    var classes: [2]SysvClass = [SysvClass.None, SysvClass.None]
+    var unnamed: [2]bool = [false, false]
+    for l in sig.leaves_of(v) {
+        if l.kind == LeafKind.Bits || l.kind == LeafKind.Unnamed {
+            if !v.record {
+                return PlaceError.Unsupported
+            }
+            if v.size > 16 {
+                classes[0] = SysvClass.Memory
+                continue
+            }
+            var width = u32(l.size)
+            if width == 0 {
+                width = 1
+            }
+            for k in usize(l.offset / 8)..<usize((l.offset + width - 1) / 8 + 1) {
+                if l.kind == LeafKind.Bits {
+                    classes[k] = classes[k].merge(SysvClass.Integer)
+                } else {
+                    unnamed[k] = true
+                }
+            }
+            continue
+        }
+        let leaf: [2]SysvClass = try l.leaf_classes()
+        if v.size > 16 || l.offset % u32(l.size) != 0 {
+            classes[0] = SysvClass.Memory
+            continue
+        }
+        let first = usize(l.offset / 8)
+        for k in 0..<2 {
+            if leaf[k] != SysvClass.None {
+                classes[first + k] = classes[first + k].merge(leaf[k])
+            }
+        }
+    }
+    if classes[0] == SysvClass.Memory || classes[1] == SysvClass.Memory {
+        return [SysvClass.Memory, SysvClass.None]
+    }
+    for k in 0..<2 {
+        if unnamed[k] && classes[k] != SysvClass.Integer {
+            return PlaceError.Disputed
+        }
+    }
+    if classes[1] == SysvClass.X87up && classes[0] != SysvClass.X87 {
+        return [SysvClass.Memory, SysvClass.None]
+    }
+    if classes[0] == SysvClass.X87 && classes[1] != SysvClass.X87up {
+        return [SysvClass.Memory, SysvClass.None]
+    }
+    if classes[1] == SysvClass.Sseup && classes[0] != SysvClass.Sse {
+        classes[1] = SysvClass.Sse
+    }
+    if classes[0] == SysvClass.Sseup {
+        classes[0] = SysvClass.Sse
+    }
+    if classes[0] == SysvClass.None {
+        return PlaceError.Unsupported
+    }
+    return classes
+}
+
+fn min32(a: u32, b: u32) u32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn max32(a: u32, b: u32) u32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+/// The register parts of a value whose classes fit the banks left.
+fn (plan: mut Plan)->sysv_take(
+    gp: mut u8,
+    fp: mut u8,
+    v: Value,
+    classes: [2]SysvClass,
+    extend: Extend,
+) Span {
+    let start = u32(plan.parts.len())
+    for k in 0..<2 {
+        let c = classes[k]
+        if c == SysvClass.None || c == SysvClass.Sseup {
+            continue
+        }
+        let offset = u32(8 * k)
+        let size = min32(8, v.size - offset)
+        if c == SysvClass.Integer {
+            plan.parts->push(
+                Part{
+                    offset: offset,
+                    size: size,
+                    loc: Loc.InReg{ reg: Reg.Gpr{ n: SYSV_GPRS[usize(gp)] } },
+                    extend: extend,
+                },
+            )
+            gp.* += 1
+        } else if c == SysvClass.Sse {
+            let whole: u32
+            if k == 0 && classes[1] == SysvClass.Sseup {
+                whole = v.size
+            } else {
+                whole = size
+            }
+            plan.parts->push(
+                Part{ offset: offset, size: whole, loc: Loc.InReg{ reg: Reg.Fpr{ n: fp } }, .. },
+            )
+            fp.* += 1
+        }
+    }
+    return Span{ start: start, count: u32(plan.parts.len()) - start }
+}
+
+fn (plan: mut Plan)->on_stack(stack: mut Stack, v: Value) Arg {
+    let at = stack->take(align_forward(v.size, 8), max32(8, v.alignment))
+    return Arg.Direct{
+        parts: plan->one(Part{ offset: 0, size: v.size, loc: Loc.Stack{ offset: at }, .. }),
+    }
+}
+
+pub fn (sig: Signature).sysv_place(plan: mut Plan) !PlaceError {
+    var gp: u8 = 0
+    var fp: u8 = 0
+    var stack = Stack{ .. }
+    let result: ?Value = sig.result
+    if result != null {
+        let classes: [2]SysvClass = try sig.classify(result)
+        if classes[0] == SysvClass.Memory {
+            gp = 1
+            plan.ret = Ret.Indirect{
+                address: Reg.Gpr{ n: SYSV_GPRS[0] },
+                echo: Reg.Gpr{ n: X86_RAX },
+            }
+        } else if classes[0] == SysvClass.X87 {
+            plan.ret = Ret.Direct{
+                parts: plan->one(Part{ offset: 0, size: 10, loc: Loc.InReg{ reg: Reg.X87 }, .. }),
+            }
+        } else {
+            let start = u32(plan.parts.len())
+            var rgp: u8 = X86_RAX
+            var rfp: u8 = 0
+            for k in 0..<2 {
+                let c = classes[k]
+                if c == SysvClass.None || c == SysvClass.Sseup {
+                    continue
+                }
+                let offset = u32(8 * k)
+                let size = min32(8, result.size - offset)
+                if c == SysvClass.Integer {
+                    plan.parts->push(
+                        Part{
+                            offset: offset,
+                            size: size,
+                            loc: Loc.InReg{ reg: Reg.Gpr{ n: rgp } },
+                            ..
+                        },
+                    )
+                    rgp = X86_RDX
+                } else if c == SysvClass.Sse {
+                    let whole: u32
+                    if k == 0 && classes[1] == SysvClass.Sseup {
+                        whole = result.size
+                    } else {
+                        whole = size
+                    }
+                    plan.parts->push(
+                        Part{
+                            offset: offset,
+                            size: whole,
+                            loc: Loc.InReg{ reg: Reg.Fpr{ n: rfp } },
+                            ..
+                        },
+                    )
+                    rfp += 1
+                }
+            }
+            plan.ret = Ret.Direct{
+                parts: Span{ start: start, count: u32(plan.parts.len()) - start },
+            }
+        }
+    }
+    for p in sig.params {
+        let classes: [2]SysvClass = try sig.classify(p)
+        var need: [2]u8 = [0, 0]
+        for c in classes {
+            if c == SysvClass.Integer {
+                need[0] += 1
+            } else if c == SysvClass.Sse {
+                need[1] += 1
+            }
+        }
+        let fits = gp + need[0] <= 6 && fp + need[1] <= SYSV_FPRS
+        if classes[0] != SysvClass.Memory && classes[0] != SysvClass.X87 && fits {
+            plan.args->push(
+                Arg.Direct{ parts: plan->sysv_take(mut gp, mut fp, p, classes, sig.extension(p)) },
+            )
+        } else {
+            plan.args->push(plan->on_stack(mut stack, p))
+        }
+    }
+    plan.stack_bytes = stack.bytes()
+    plan.stack_align = stack.alignment
+    plan.clobbers = sysv_clobbers()
+    if sig.named != null {
+        plan.vector_count = VectorCount{ reg: Reg.Gpr{ n: X86_RAX }, count: fp }
+    }
+}
+
+/// The private convention of Kova-to-Kova calls on x86-64: scalar lanes
+/// only, each bank on its own, a lane whose bank is spent in the next
+/// eight-byte stack slot.
+pub fn (sig: Signature).private_place(plan: mut Plan) !PlaceError {
+    if sig.named != null {
+        return PlaceError.Unsupported
+    }
+    let result: ?Value = sig.result
+    if result != null {
+        let reg: Reg
+        if try sig.private_float(result) {
+            reg = Reg.Fpr{ n: 0 }
+        } else {
+            reg = Reg.Gpr{ n: X86_RAX }
+        }
+        plan.ret = Ret.Direct{
+            parts: plan->one(Part{ offset: 0, size: result.size, loc: Loc.InReg{ reg: reg }, .. }),
+        }
+    }
+    var gp: usize = 0
+    var fp: u8 = 0
+    var stack = Stack{ .. }
+    for p in sig.params {
+        let loc: Loc
+        if try sig.private_float(p) {
+            if fp < SYSV_FPRS {
+                loc = Loc.InReg{ reg: Reg.Fpr{ n: fp } }
+                fp += 1
+            } else {
+                loc = Loc.Stack{ offset: stack->take(8, 8) }
+            }
+        } else if gp < 6 {
+            loc = Loc.InReg{ reg: Reg.Gpr{ n: SYSV_GPRS[gp] } }
+            gp += 1
+        } else {
+            loc = Loc.Stack{ offset: stack->take(8, 8) }
+        }
+        plan.args->push(
+            Arg.Direct{ parts: plan->one(Part{ offset: 0, size: p.size, loc: loc, .. }) },
+        )
+    }
+    plan.stack_bytes = stack.bytes()
+    plan.stack_align = 16
+    // What a C call writes but the stack pointer, which the private
+    // convention shares.
+    plan.clobbers = sysv_clobbers()
+}
+
+fn (sig: Signature).private_float(v: Value) bool!PlaceError {
+    if v.record || v.size == 0 {
+        return PlaceError.Unsupported
+    }
+    let l: Leaf = sig.leaf(v)
+    match l.kind {
+        LeafKind.Signed, LeafKind.Unsigned => {
+            if l.size <= 8 && is_pow2(u32(l.size)) {
+                return false
+            }
+            return PlaceError.Unsupported
+        }
+        LeafKind.Float => {
+            if l.size == 4 || l.size == 8 {
+                return true
+            }
+            return PlaceError.Unsupported
+        }
+        _ => return PlaceError.Unsupported
+    }
+}
+
+const A64_REGISTERS: u8 = 8
+const A64_X8: u8 = 8
+
+struct Variant {
+    packed_stack: bool,
+    variadic_on_stack: bool,
+    widens: bool,
+    even_pairs: bool,
+    gcc: bool,
+    clobbers: Clobbers,
+}
+
+pub fn aapcs64_clobbers() Clobbers {
+    return Clobbers{ gpr: 0x7ffff | reg_bit(30), fpr: 0xffff_00ff, fpr_upper: 0xff00, .. }
+}
+
+fn variant(apple: bool) Variant {
+    if apple {
+        let linux = aapcs64_clobbers()
+        return Variant{
+            packed_stack: true,
+            variadic_on_stack: true,
+            widens: true,
+            even_pairs: false,
+            gcc: false,
+            clobbers: Clobbers{
+                gpr: linux.gpr & ~reg_bit(18),
+                fpr: linux.fpr,
+                fpr_upper: linux.fpr_upper,
+                reserved: reg_bit(18),
+                ..
+            },
+        }
+    }
+    return Variant{
+        packed_stack: false,
+        variadic_on_stack: false,
+        widens: false,
+        even_pairs: true,
+        gcc: true,
+        clobbers: aapcs64_clobbers(),
+    }
+}
+
+enum A64Shape implements std::Equality {
+    Simd {
+        members: u8,
+        size: u8,
+    },
+    Gpr,
+    Reference,
+}
+
+fn (sig: Signature).a64_shape(w: Variant, v: Value) A64Shape!PlaceError {
+    if v.size == 0 {
+        return PlaceError.Unsupported
+    }
+    for l in sig.leaves_of(v) {
+        match l.kind {
+            LeafKind.Signed, LeafKind.Unsigned => {
+                if l.size > 8 || !is_pow2(u32(l.size)) {
+                    return PlaceError.Unsupported
+                }
+            }
+            LeafKind.Float => {
+                if l.size != 4 && l.size != 8 && l.size != 16 {
+                    return PlaceError.Unsupported
+                }
+            }
+            LeafKind.Vector => {
+                if l.size != 8 && l.size != 16 {
+                    return PlaceError.Unsupported
+                }
+            }
+            LeafKind.Bits, LeafKind.Unnamed => {
+                if !v.record {
+                    return PlaceError.Unsupported
+                }
+            }
+        }
+    }
+    if !v.record {
+        let l: Leaf = sig.leaf(v)
+        if l.kind == LeafKind.Float || l.kind == LeafKind.Vector {
+            return A64Shape.Simd{ members: 1, size: l.size }
+        }
+        return A64Shape.Gpr
+    }
+    let h: ?A64Shape = sig.homogeneous(v)
+    if h != null {
+        for l in sig.leaves_of(v) {
+            if l.size == 0 && w.gcc {
+                return PlaceError.Disputed
+            }
+        }
+        return h
+    }
+    if v.size > 16 {
+        return A64Shape.Reference
+    }
+    return A64Shape.Gpr
+}
+
+fn (sig: Signature).homogeneous(v: Value) ?A64Shape {
+    var first: ?Leaf = null
+    var seen: [4]bool = [false, false, false, false]
+    for l in sig.leaves_of(v) {
+        if l.size == 0 {
+            continue
+        }
+        if first == null {
+            if l.kind != LeafKind.Float && l.kind != LeafKind.Vector {
+                return null
+            }
+            if v.size % u32(l.size) != 0 || v.size / u32(l.size) > 4 {
+                return null
+            }
+            first = l
+        }
+        let f: Leaf = first
+        if l.kind != f.kind || l.size != f.size || l.offset % u32(l.size) != 0 {
+            return null
+        }
+        seen[usize(l.offset / u32(l.size))] = true
+    }
+    if first == null {
+        return null
+    }
+    let size = first.size
+    let members = u8(v.size / u32(size))
+    for k in 0..<usize(members) {
+        if !seen[k] {
+            return null
+        }
+    }
+    return A64Shape.Simd{ members: members, size: size }
+}
+
+fn (plan: mut Plan)->simd_parts(members: u8, size: u8, first: u8) Span {
+    let start = u32(plan.parts.len())
+    for k in 0..<members {
+        plan.parts->push(
+            Part{
+                offset: u32(k) * u32(size),
+                size: u32(size),
+                loc: Loc.InReg{ reg: Reg.Fpr{ n: first + k } },
+                ..
+            },
+        )
+    }
+    return Span{ start: start, count: u32(members) }
+}
+
+fn (plan: mut Plan)->gpr_parts(v: Value, first: u8, extend: Extend) Span {
+    let start = u32(plan.parts.len())
+    let words = (v.size + 7) / 8
+    for k in 0..<words {
+        let offset = 8 * k
+        plan.parts->push(
+            Part{
+                offset: offset,
+                size: min32(8, v.size - offset),
+                loc: Loc.InReg{ reg: Reg.Gpr{ n: first + u8(k) } },
+                extend: extend,
+            },
+        )
+    }
+    return Span{ start: start, count: words }
+}
+
+fn (plan: mut Plan)->stacked(stack: mut Stack, v: Value, size: u32, alignment: u32) Arg {
+    let at = stack->take(size, alignment)
+    return Arg.Direct{
+        parts: plan->one(Part{ offset: 0, size: v.size, loc: Loc.Stack{ offset: at }, .. }),
+    }
+}
+
+pub fn (sig: Signature).aapcs64_place(plan: mut Plan, apple: bool) !PlaceError {
+    let w = variant(apple)
+    var ngrn: u8 = 0
+    var nsrn: u8 = 0
+    var stack = Stack{ .. }
+    let result: ?Value = sig.result
+    if result != null {
+        let s: A64Shape = try sig.a64_shape(w, result)
+        match s {
+            A64Shape.Simd => plan.ret = Ret.Direct{ parts: plan->simd_parts(s.members, s.size, 0) }
+            A64Shape.Gpr => {
+                let extend: Extend
+                if w.widens {
+                    extend = sig.extension(result)
+                } else {
+                    extend = Extend.None
+                }
+                plan.ret = Ret.Direct{ parts: plan->gpr_parts(result, 0, extend) }
+            }
+            A64Shape.Reference => {
+                plan.ret = Ret.Indirect{ address: Reg.Gpr{ n: A64_X8 }, echo: null }
+            }
+        }
+    }
+    for i, p in sig.params {
+        let s: A64Shape = try sig.a64_shape(w, p)
+        if w.variadic_on_stack && sig.variadic(i) {
+            if s == A64Shape.Reference {
+                plan.args->push(Arg.Indirect{ loc: Loc.Stack{ offset: stack->take(8, 8) } })
+            } else {
+                plan.args->push(
+                    plan->stacked(mut stack, p, align_forward(p.size, 8), max32(8, p.alignment)),
+                )
+            }
+            continue
+        }
+        match s {
+            A64Shape.Simd => {
+                if nsrn + s.members <= A64_REGISTERS {
+                    plan.args->push(Arg.Direct{ parts: plan->simd_parts(s.members, s.size, nsrn) })
+                    nsrn += s.members
+                    continue
+                }
+                nsrn = A64_REGISTERS
+                let alignment: u32
+                if w.packed_stack {
+                    alignment = u32(s.size)
+                } else if p.natural() >= 16 {
+                    alignment = 16
+                } else {
+                    alignment = 8
+                }
+                var size = align_forward(p.size, 8)
+                if w.packed_stack {
+                    size = p.size
+                }
+                plan.args->push(plan->stacked(mut stack, p, size, alignment))
+            }
+            A64Shape.Reference => {
+                if ngrn < A64_REGISTERS {
+                    plan.args->push(Arg.Indirect{ loc: Loc.InReg{ reg: Reg.Gpr{ n: ngrn } } })
+                    ngrn += 1
+                } else {
+                    plan.args->push(Arg.Indirect{ loc: Loc.Stack{ offset: stack->take(8, 8) } })
+                }
+            }
+            A64Shape.Gpr => {
+                if p.record && p.natural() == 16 && w.even_pairs {
+                    ngrn = (ngrn + 1) / 2 * 2
+                }
+                let words = u8((p.size + 7) / 8)
+                if ngrn + words <= A64_REGISTERS {
+                    let extend: Extend
+                    if w.widens {
+                        extend = sig.extension(p)
+                    } else {
+                        extend = Extend.None
+                    }
+                    plan.args->push(Arg.Direct{ parts: plan->gpr_parts(p, ngrn, extend) })
+                    ngrn += words
+                    continue
+                }
+                ngrn = A64_REGISTERS
+                var alignment = p.natural()
+                if w.packed_stack {
+                    alignment = p.alignment
+                }
+                if w.packed_stack && !p.record {
+                    plan.args->push(plan->stacked(mut stack, p, p.size, p.alignment))
+                } else {
+                    plan.args->push(
+                        plan->stacked(
+                            mut stack,
+                            p,
+                            align_forward(p.size, 8),
+                            max32(8, min32(alignment, 16)),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    plan.stack_bytes = stack.bytes()
+    plan.stack_align = stack.alignment
+    plan.clobbers = w.clobbers
+}
+
+const WIN64_GPRS: [4]u8 = [1, 2, 8, 9]
+const WIN64_SHADOW: u32 = 32
+
+pub fn win64_clobbers() Clobbers {
+    return Clobbers{ gpr: reg_bits([0, 1, 2, 8, 9, 10, 11]), fpr: 0x3f, x87: true, .. }
+}
+
+enum WinShape implements std::Equality {
+    Integer,
+    Float,
+    Reference,
+}
+
+fn (sig: Signature).win_shape(v: Value) WinShape!PlaceError {
+    if v.size == 0 {
+        return PlaceError.Unsupported
+    }
+    for l in sig.leaves_of(v) {
+        match l.kind {
+            LeafKind.Signed, LeafKind.Unsigned => {
+                if l.size > 8 || !is_pow2(u32(l.size)) {
+                    return PlaceError.Unsupported
+                }
+            }
+            LeafKind.Float => {
+                if l.size != 4 && l.size != 8 {
+                    return PlaceError.Unsupported
+                }
+            }
+            LeafKind.Vector => {
+                if l.size != 8 && l.size != 16 {
+                    return PlaceError.Unsupported
+                }
+            }
+            LeafKind.Bits, LeafKind.Unnamed => {
+                if !v.record {
+                    return PlaceError.Unsupported
+                }
+            }
+        }
+    }
+    if v.record {
+        if v.size <= 8 && is_pow2(v.size) {
+            return WinShape.Integer
+        }
+        return WinShape.Reference
+    }
+    match sig.leaf(v).kind {
+        LeafKind.Signed, LeafKind.Unsigned => return WinShape.Integer
+        LeafKind.Float => return WinShape.Float
+        _ => return WinShape.Reference
+    }
+}
+
+pub fn (sig: Signature).win64_place(plan: mut Plan) !PlaceError {
+    var slot: u32 = 0
+    let result: ?Value = sig.result
+    if result != null {
+        match try sig.win_shape(result) {
+            WinShape.Integer => {
+                plan.ret = Ret.Direct{
+                    parts: plan->one(
+                        Part{
+                            offset: 0,
+                            size: result.size,
+                            loc: Loc.InReg{ reg: Reg.Gpr{ n: X86_RAX } },
+                            ..
+                        },
+                    ),
+                }
+            }
+            WinShape.Float => {
+                plan.ret = Ret.Direct{
+                    parts: plan->one(
+                        Part{
+                            offset: 0,
+                            size: result.size,
+                            loc: Loc.InReg{ reg: Reg.Fpr{ n: 0 } },
+                            ..
+                        },
+                    ),
+                }
+            }
+            WinShape.Reference => {
+                if !result.record && sig.leaf(result).kind == LeafKind.Vector {
+                    plan.ret = Ret.Direct{
+                        parts: plan->one(
+                            Part{
+                                offset: 0,
+                                size: result.size,
+                                loc: Loc.InReg{ reg: Reg.Fpr{ n: 0 } },
+                                ..
+                            },
+                        ),
+                    }
+                } else {
+                    slot = 1
+                    plan.ret = Ret.Indirect{
+                        address: Reg.Gpr{ n: WIN64_GPRS[0] },
+                        echo: Reg.Gpr{ n: X86_RAX },
+                    }
+                }
+            }
+        }
+    }
+    for p in sig.params {
+        let in_register = slot < 4
+        var gpr: Loc = Loc.Stack{ offset: WIN64_SHADOW + 8 * (slot - min32(slot, 4)) }
+        if in_register {
+            gpr = Loc.InReg{ reg: Reg.Gpr{ n: WIN64_GPRS[usize(slot)] } }
+        }
+        let fpr: Loc = Loc.InReg{ reg: Reg.Fpr{ n: u8(min32(slot, 255)) } }
+        match try sig.win_shape(p) {
+            WinShape.Integer => {
+                plan.args->push(
+                    Arg.Direct{ parts: plan->one(Part{ offset: 0, size: p.size, loc: gpr, .. }) },
+                )
+            }
+            WinShape.Reference => plan.args->push(Arg.Indirect{ loc: gpr })
+            WinShape.Float => {
+                if !in_register {
+                    plan.args->push(
+                        Arg.Direct{
+                            parts: plan->one(Part{ offset: 0, size: p.size, loc: gpr, .. }),
+                        },
+                    )
+                } else if sig.named != null {
+                    let both: Span = plan->one(Part{ offset: 0, size: p.size, loc: fpr, .. })
+                    plan.parts->push(Part{ offset: 0, size: p.size, loc: gpr, .. })
+                    plan.args->push(Arg.Direct{ parts: Span{ start: both.start, count: 2 } })
+                } else {
+                    plan.args->push(
+                        Arg.Direct{
+                            parts: plan->one(Part{ offset: 0, size: p.size, loc: fpr, .. }),
+                        },
+                    )
+                }
+            }
+        }
+        slot += 1
+    }
+    plan.stack_bytes = WIN64_SHADOW + 8 * (max32(slot, 4) - 4)
+    plan.stack_align = 16
+    plan.shadow = WIN64_SHADOW
+    plan.clobbers = win64_clobbers()
+}

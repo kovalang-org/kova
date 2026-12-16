@@ -1,0 +1,845 @@
+//! Instruction selection: one frozen core graph to a `Func`.
+//!
+//! The selector owns its scratch between bodies; the graph, its payloads and
+//! the prototypes are borrowed for the call. Its definition table maps a core
+//! value to the instruction that defines it, not to a view of its op.
+//! Instruction, operand, block and edge order are the existing selector's:
+//! deferred definitions (literals, addresses, folded shifts) are written at
+//! their recorded positions once the uses that survived folding are known.
+
+import std
+import kova_selfhost::core
+import kova_selfhost::abi
+
+const NO_DEF: u32 = u32.MAX
+/// Register arguments a call can take, across both classes.
+const REGISTER_ARGS: usize = 16
+/// How far a producer is followed to its user, in instructions.
+const WINDOW: usize = 64
+const USER_TERM: u32 = 1 << 31
+pub const MAX_COMPACT_COPY_WORDS: u32 = 8
+pub const INLINE_COPY_BYTES: u32 = 16 * 16
+
+pub struct Options {
+    pub direct_code: bool = false,
+    pub mul_immediate: bool = false,
+    /// Release selection: the facts and the rules that read them.
+    pub matcher: bool = false,
+    pub scalar_float: bool = false,
+    pub schedule_float: bool = false,
+    pub shifted_operands: bool = false,
+    pub block_layout: bool = false,
+    pub read_seed: bool = false,
+}
+
+/// The options a native body is selected with.
+pub fn Options.of(release: bool, direct_code: bool, schedule_float: bool, read_seed: bool) Options {
+    return Options{
+        direct_code: direct_code,
+        mul_immediate: release,
+        matcher: release,
+        scalar_float: release,
+        schedule_float: schedule_float,
+        shifted_operands: release,
+        block_layout: release,
+        read_seed: read_seed,
+    }
+}
+
+/// A producer its sole user absorbs.
+pub enum Sink implements std::Equality {
+    None,
+    /// An integer compare, written at its flags reader.
+    Flags,
+    /// A load, read as its user's memory operand.
+    Memory,
+    /// An integer compare a select reads as an arm, written at that select.
+    Arm,
+    /// An ALU operation of a load sunk into it, written in place by the store.
+    Rmw,
+}
+
+struct Deferred {
+    before: u32,
+    block: BlockId,
+    value: ValueId,
+}
+
+struct FrameEntry {
+    memory: Memory,
+    value: ValueId,
+}
+
+/// Direct frame accesses in one selected block: exact lanes forwarded from
+/// stores; unknown writes and calls clear it.
+struct FrameValues {
+    recent: [16]FrameEntry,
+    occupied: u16 = 0,
+    next: u8 = 0,
+}
+
+struct StrideKept {
+    value: ValueId,
+    block: BlockId,
+}
+
+/// A shift or inversion an ALU instruction can apply to its second operand.
+struct Fold {
+    value: ValueId,
+    shift: Shift = Shift.Left,
+    count: u8 = 0,
+    invert: bool = false,
+}
+
+/// An index as an address adds it: `value` shifted left by `shift`.
+struct Index {
+    value: ValueId,
+    shift: u8 = 0,
+}
+
+/// An index `source × (2^times + 1) × 2^shift`.
+struct Stride implements std::Equality {
+    mul: ValueId,
+    source: ValueId,
+    times: u8,
+    shift: u8,
+}
+
+/// An access's address as the target encodes it.
+struct Addressed {
+    mem: Memory,
+    base: ValueId,
+    index: ?ValueId,
+    stride: ?Stride = null,
+}
+
+/// A sunk load as its user's memory operand.
+struct Operands {
+    mem: u32,
+    uses: [2]Operand,
+    n: usize,
+}
+
+/// A compare's instruction and operands as selected.
+struct Selected {
+    op: Compare,
+    uses: [3]Operand,
+    n: usize,
+}
+
+struct IntComparison {
+    op: core::Comparison,
+    pair: [2]ValueId,
+}
+
+pub struct Selector {
+    rules: Rules,
+    o: Options = Options{ .. },
+    entry: core::Shape = core::Shape{ .. },
+    block: BlockId = BlockId{ index: 0 },
+    defs: List<u32> = List<u32>.new(),
+    core_values: usize = 0,
+    folds: List<u32> = List<u32>.new(),
+    copies: List<ValueId> = List<ValueId>.new(),
+    sinks: List<Sink> = List<Sink>.new(),
+    index_uses: bool = false,
+    index_only: List<bool> = List<bool>.new(),
+    strides: List<?StrideKept> = List<?StrideKept>.new(),
+    lanes_of: List<u32> = List<u32>.new(),
+    later_lanes: List<[3]?ValueId> = List<[3]?ValueId>.new(),
+    facts: bool = false,
+    uses: List<u8> = List<u8>.new(),
+    user: List<u32> = List<u32>.new(),
+    indexed: List<u8> = List<u8>.new(),
+    side: List<bool> = List<bool>.new(),
+    joined: List<bool> = List<bool>.new(),
+    exits: List<BlockId> = List<BlockId>.new(),
+    deferred: List<Deferred> = List<Deferred>.new(),
+    layout: Layout = Layout{ .. },
+    starts: List<bool> = List<bool>.new(),
+    plan: abi::Plan = abi::Plan{ .. },
+    sig: abi::Signature = abi::Signature{ .. },
+    live: List<bool> = List<bool>.new(),
+    pending: List<ValueId> = List<ValueId>.new(),
+    cursor: List<u32> = List<u32>.new(),
+    scratch: List<Deferred> = List<Deferred>.new(),
+    rows: List<Inst> = List<Inst>.new(),
+    same: List<ValueId> = List<ValueId>.new(),
+    kept: List<Kept> = List<Kept>.new(),
+    def_rows: List<u32> = List<u32>.new(),
+    def_uses: List<u8> = List<u8>.new(),
+    visit: List<ValueId> = List<ValueId>.new(),
+}
+
+struct Kept {
+    bits: u64,
+    ty: Lane,
+    block: BlockId,
+    value: ValueId,
+}
+
+pub fn Selector.new() Selector {
+    return Selector{ rules: Isa.X8664.rules_of(), .. }
+}
+
+fn fill_list<T: std::Clone>(rows: mut List<T>, n: usize, x: T) {
+    rows->clear()
+    for _ in 0..<n {
+        rows->push(x.clone())
+    }
+}
+
+fn op_of(g: core::Graph, k: u32) core::Op {
+    return g.inst_rows()[usize(k)].op
+}
+
+fn in_reg(v: ValueId) Operand {
+    return Operand{ value: v, fixed: null }
+}
+
+fn pinned(r: Preg, v: ValueId) Operand {
+    return Operand{ value: v, fixed: r }
+}
+
+/// The result word of an instruction without one.
+const NO_RESULT: ValueId = ValueId{ index: u32.MAX }
+
+fn no_operand() Operand {
+    return Operand{ value: ValueId{ index: 0 }, fixed: null }
+}
+
+pub fn lane_float(ty: Lane) bool {
+    return ty == Lane.F32 || ty == Lane.F64
+}
+
+pub fn float_bits(ty: Lane) Lane {
+    return Lane.Int{ bits: lane_bytes(ty) * 8, signed: false }
+}
+
+fn class_of(ty: Lane) abi::Class {
+    if lane_float(ty) {
+        return abi::Class.Vec
+    }
+    return abi::Class.Gpr
+}
+
+fn float_width(ty: Lane) FloatWidth {
+    if ty == Lane.F32 {
+        return FloatWidth.Single
+    }
+    if ty != Lane.F64 {
+        panic("a float width of a lane that isn't a float")
+    }
+    return FloatWidth.Double
+}
+
+/// A register's bits of a constant of type `ty`: sign- or zero-extended.
+pub fn lane_extend(ty: Lane, bits: u64) u64 {
+    let width = u64(lane_bytes(ty)) * 8
+    if width == 0 || width >= 64 {
+        return bits
+    }
+    let shift = 64 - width
+    match ty {
+        Lane.Int => {
+            if ty.signed {
+                return u64.wrap(i64.wrap(bits << shift) >> i64(shift))
+            }
+        }
+        _ => {}
+    }
+    return (bits << shift) >> shift
+}
+
+fn (int: IntLane).int_extend(bits: u64) u64 {
+    if !int.signed {
+        return bits
+    }
+    let sign: u64 = 1 << u64(int.bits - 1)
+    return (bits ^ sign) -% sign
+}
+
+fn (int: IntLane).int_order_key(bits: u64) u64 {
+    if int.signed {
+        return bits ^ (1 << u64(int.bits - 1))
+    }
+    return bits
+}
+
+fn int_of(ty: Lane) IntLane {
+    match ty {
+        Lane.Int => return IntLane{ bits: ty.bits, signed: ty.signed }
+        _ => panic("an integer lane is an integer")
+    }
+}
+
+fn is_pow2(x: u64) bool {
+    return x != 0 && (x & (x - 1)) == 0
+}
+
+fn fits_i32(v: i64) bool {
+    return v >= i64(i32.MIN) && v <= i64(i32.MAX)
+}
+
+fn word_lane() Lane {
+    return core::WORD
+}
+
+/// Whether a register holding `from` canonically holds the same bits as `to`.
+pub fn same_bits(from: Lane, to: Lane) bool {
+    let to_bits: u32
+    let to_signed: bool
+    match to {
+        Lane.Int => {
+            to_bits = u32(to.bits / 8) * 8
+            to_signed = to.signed
+        }
+        _ => return false
+    }
+    let from_bits: u32
+    var from_signed = false
+    match from {
+        Lane.Bool => from_bits = 8
+        Lane.Int => {
+            from_bits = u32(from.bits / 8) * 8
+            from_signed = from.signed
+        }
+        _ => return false
+    }
+    if to_bits >= 64 {
+        return true
+    }
+    if from_signed {
+        return to_signed && from_bits <= to_bits
+    }
+    return from_bits < to_bits || (from_bits == to_bits && !to_signed)
+}
+
+// Rows.
+
+fn (s: Selector).env() abi::RegEnv {
+    return s.rules.isa.env_of()
+}
+
+fn (s: Selector).add(m: mut Func, op: Op, src: []Operand, dst: ?Operand, clobbers: u64) {
+    let start = u32(m.operands.len())
+    m.operands->append(src)
+    m.insts->push(
+        Inst{
+            block: s.block,
+            op: op,
+            src: Run<Operand>{ start: start, count: u32(src.len()) },
+            dst: dst,
+            clobbers: clobbers,
+        },
+    )
+}
+
+fn (s: Selector).add0(m: mut Func, op: Op, dst: ?Operand) {
+    let start = u32(m.operands.len())
+    m.insts->push(
+        Inst{
+            block: s.block,
+            op: op,
+            src: Run<Operand>{ start: start, count: 0 },
+            dst: dst,
+            clobbers: 0,
+        },
+    )
+}
+
+fn (s: Selector).add1(m: mut Func, op: Op, u: Operand, dst: ?Operand, clobbers: u64) {
+    let start = u32(m.operands.len())
+    m.operands->push(u)
+    m.insts->push(
+        Inst{
+            block: s.block,
+            op: op,
+            src: Run<Operand>{ start: start, count: 1 },
+            dst: dst,
+            clobbers: clobbers,
+        },
+    )
+}
+
+fn (s: Selector).add2(m: mut Func, op: Op, u: Operand, w: Operand, dst: ?Operand, clobbers: u64) {
+    let start = u32(m.operands.len())
+    m.operands->push(u)
+    m.operands->push(w)
+    m.insts->push(
+        Inst{
+            block: s.block,
+            op: op,
+            src: Run<Operand>{ start: start, count: 2 },
+            dst: dst,
+            clobbers: clobbers,
+        },
+    )
+}
+
+fn (s: Selector).temp(m: mut Func, ty: Lane) ValueId {
+    let v = ValueId{ index: u32(m.types.len()) }
+    m.types->push(ty)
+    return v
+}
+
+fn (s: Selector).use_of(form: Form, k: usize, value: ValueId) Operand {
+    return Operand{ value: value, fixed: s.rules.pins(form).uses[k] }
+}
+
+fn (s: Selector).def_of(form: Form, value: ValueId) Operand {
+    return Operand{ value: value, fixed: s.rules.pins(form).def }
+}
+
+fn (s: Selector).clobbers_of(form: Form) u64 {
+    return s.rules.pins(form).clobbers
+}
+
+/// C argument register `n` of the general class.
+fn (s: Selector).c_arg(n: usize, value: ValueId) Operand {
+    return pinned(s.env().c.arg(abi::Class.Gpr, n), value)
+}
+
+fn (s: Selector).sunk(v: ValueId) Sink {
+    if usize(v.index) < s.sinks.len() {
+        return s.sinks[usize(v.index)]
+    }
+    return Sink.None
+}
+
+/// The value `v` stands for, through conversions that keep the bits.
+fn (s: Selector).original(v: ValueId) ValueId {
+    if s.copies.len() == 0 {
+        return v
+    }
+    var x = v
+    for usize(x.index) < s.copies.len() && s.copies[usize(x.index)] != x {
+        x = s.copies[usize(x.index)]
+    }
+    return x
+}
+
+/// The op that defines core value `v`, if a core instruction does.
+fn (s: Selector).def(g: core::Graph, v: ValueId) ?core::Op {
+    if usize(v.index) >= s.defs.len() {
+        return null
+    }
+    let k = s.defs[usize(v.index)]
+    if k == NO_DEF {
+        return null
+    }
+    return op_of(g, k)
+}
+
+fn (s: Selector).iconst(g: core::Graph, v: ValueId) ?u64 {
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return null
+    }
+    match op {
+        core::Op.Iconst => return op.bits
+        _ => return null
+    }
+}
+
+fn (s: Selector).fconst(g: core::Graph, v: ValueId) ?u64 {
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return null
+    }
+    match op {
+        core::Op.Fconst => return op.bits
+        _ => return null
+    }
+}
+
+fn (s: Selector).displacement(g: core::Graph, v: ValueId) ?i32 {
+    let k: ?u64 = s.iconst(g, v)
+    if k == null {
+        return null
+    }
+    return i32.checked(i64.wrap(k))
+}
+
+/// A constant operand as a register holds it.
+fn (s: Selector).canonical_value(g: core::Graph, v: ValueId, ty: Lane) ?i64 {
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return null
+    }
+    match op {
+        core::Op.Pnull => return 0
+        core::Op.Iconst => return i64.wrap(lane_extend(ty, op.bits))
+        _ => return null
+    }
+}
+
+fn (s: Selector).canonical_immediate(g: core::Graph, v: ValueId, ty: Lane) ?i32 {
+    let x: ?i64 = s.canonical_value(g, v, ty)
+    if x == null {
+        return null
+    }
+    return i32.checked(x)
+}
+
+fn (rule: Imm).immediate(value: ?i32) ?i32 {
+    if value == null {
+        return null
+    }
+    if rule.fits(i64(value)) {
+        return value
+    }
+    return null
+}
+
+fn (s: Selector).is_zero(g: core::Graph, v: ValueId) bool {
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return false
+    }
+    match op {
+        core::Op.Iconst => return op.bits == 0
+        core::Op.Pnull => return true
+        _ => return false
+    }
+}
+
+fn (s: Selector).is_constant(g: core::Graph, v: ValueId) bool {
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return false
+    }
+    match op {
+        core::Op.Iconst, core::Op.Pnull => return true
+        _ => return false
+    }
+}
+
+fn (s: Selector).integer_literal(g: core::Graph, v: ValueId) ?u64 {
+    let k: ?u64 = s.iconst(g, v)
+    if k == null {
+        return null
+    }
+    let shift = 64 - u64(int_of(g.lane(v)).bits)
+    return (k << shift) >> shift
+}
+
+fn (s: Selector).bool_literal(g: core::Graph, v: ValueId) ?bool {
+    let k: ?i32 = s.canonical_immediate(g, v, Lane.Bool)
+    if k == null {
+        return null
+    }
+    if k == 0 {
+        return false
+    }
+    if k == 1 {
+        return true
+    }
+    return null
+}
+
+/// The driver: select every laid-out block of `g` into `m`.
+pub fn (s: mut Selector)->select(
+    g: core::Graph,
+    p: core::Payloads,
+    x: core::Prototypes,
+    entry: u32,
+    emitted: []u32,
+    isa: Isa,
+    o: Options,
+    m: mut Func,
+) {
+    m->reset(isa)
+    s.rules = isa.rules_of()
+    s.o = o
+    s.entry = x.shape(entry)
+    let blocks: []core::Basic = g.block_rows()
+    let nb = blocks.len()
+    let nv = g.lane_rows().len()
+    s.core_values = nv
+    for b in blocks {
+        m.blocks->push(NO_START)
+        m.params->push(b.params)
+    }
+    m.types->append(g.lane_rows())
+    m.graph_slots = u32(g.slot_rows().len())
+    m.trace = g.trace
+    m.sanitize = g.sanitizer
+    m.c_entry = s.entry.foreign
+    fill_list(mut s.defs, nv, NO_DEF)
+    s.folds->clear()
+    s.copies->clear()
+    s.sinks->clear()
+    s.index_only->clear()
+    s.strides->clear()
+    s.lanes_of->clear()
+    s.later_lanes->clear()
+    s.facts = false
+    s.index_uses = false
+    var has_bitcast = false
+    for k, inst in g.inst_rows() {
+        let r: ?ValueId = inst.result
+        if r == null {
+            continue
+        }
+        s.defs[usize(r.index)] = u32(k)
+        match inst.op {
+            core::Op.Bitcast => has_bitcast = true
+            core::Op.CallLane => {
+                if s.lanes_of.len() == 0 {
+                    fill_list(mut s.lanes_of, nv, NO_DEF)
+                }
+                let call = usize(inst.op.call.index)
+                if s.lanes_of[call] == NO_DEF {
+                    s.lanes_of[call] = u32(s.later_lanes.len())
+                    s.later_lanes->push([null, null, null])
+                }
+                s.later_lanes[usize(s.lanes_of[call])][usize(inst.op.lane)] = r
+            }
+            _ => {}
+        }
+    }
+    fill_list(mut s.side, nb, false)
+    fill_list(mut s.joined, nb, false)
+    for b in blocks {
+        let t: ?core::Term = b.term
+        if t == null {
+            continue
+        }
+        match t {
+            core::Term.Check => {
+                s.side[usize(t.failure.index)] = t.fatal
+                s.joined[usize(t.success.index)] = true
+            }
+            _ => {}
+        }
+    }
+    s.exits->clear()
+    s.deferred->clear()
+    if o.matcher {
+        s->scan(g, p, s.rules.address.lea_stride)
+        s.index_uses = true
+        if s.indexed.len() != 0 {
+            s.index_only->clear()
+            for v in 0..<nv {
+                let all = s.uses[v]
+                s.index_only->push(all == s.indexed[v] && all != 0 && all != u8.MAX)
+            }
+        }
+        fill_list(mut s.sinks, nv, Sink.None)
+    }
+    let laid: bool
+    if o.block_layout {
+        s.starts->clear()
+        for b in 0..<nb {
+            s.starts->push(!s.side[b] && !s.joined[b] && blocks[b].term != null)
+        }
+        s.layout->lay_out(g, p, mut s.starts)
+        laid = true
+    } else {
+        laid = false
+    }
+    let count: usize
+    if laid {
+        count = s.layout.order.len()
+    } else {
+        count = nb
+    }
+    for place in 0..<count {
+        let n: usize
+        if laid {
+            n = usize(s.layout.order[place])
+        } else {
+            n = place
+        }
+        if !laid && (s.side[n] || s.joined[n] || blocks[n].term == null) {
+            continue
+        }
+        s.block = BlockId{ index: u32(n) }
+        m.blocks[n] = u32(m.insts.len())
+        if n == 0 && s.entry.foreign {
+            s->c_entry(mut m, g, x)
+        } else if n == 0 {
+            // Every register input is defined before any stack input is read.
+            for stack in [false, true] {
+                var args = ArgCursor{ private: true, .. }
+                for i in 0..<s.entry.inputs() {
+                    let v = ValueId{ index: u32(i) }
+                    let arg: Arg = args->next(s.env(), g.lane(v))
+                    match arg {
+                        Arg.InReg => {
+                            if !stack {
+                                s.add0(mut m, Op.Parameter, pinned(arg.reg, v))
+                            }
+                        }
+                        Arg.Stack => {
+                            if stack {
+                                s.stack_parameter(mut m, g, arg.offset, v)
+                            }
+                        }
+                    }
+                }
+                m.sse_inputs = args.fp
+            }
+        }
+        var frame = FrameValues.new()
+        var core_block = BlockId{ index: u32(n) }
+        var bi = n
+        var skip: usize = 0
+        for {
+            let start = usize(blocks[bi].insts.start) + skip
+            let end = blocks[bi].insts.end()
+            var k = start
+            for k < end {
+                let i: core::Inst = g.inst_rows()[k]
+                if g.access_rows().len() != 0 {
+                    s.note_access(mut m, g, k)
+                }
+                match i.op {
+                    core::Op.Fconst => {
+                        if o.scalar_float {
+                            s->defer(m, i.result)
+                        } else {
+                            s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                        }
+                    }
+                    core::Op.Iconst, core::Op.Pnull, core::Op.PtrAdd, core::Op.SlotAddr => {
+                        match i.op {
+                            core::Op.SlotAddr => {
+                                if g.sanitizer == core::Sanitizer.Address {
+                                    let storage: core::SlotRow = (
+                                        g.slot_rows()[usize(i.op.slot.index)]
+                                    )
+                                    if storage.exposed && !storage.source {
+                                        s.add(
+                                            mut m,
+                                            Op.Lifetime{ slot: i.op.slot, live: true },
+                                            [],
+                                            null,
+                                            s.env().call_clobbers,
+                                        )
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        s->defer(m, i.result)
+                    }
+                    core::Op.Compare => {
+                        if o.matcher {
+                            if (
+                                !s->sink_compare(g, p, core_block, k)
+                                && !s->sink_arm(g, p, core_block, k)
+                            ) {
+                                s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                            }
+                        } else {
+                            s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                        }
+                    }
+                    core::Op.Load => {
+                        if (
+                            !(
+                                o.matcher
+                                && s.rules.memory_operands
+                                && g.sanitizer == core::Sanitizer.None
+                                && g.access_rows().len() == 0
+                                && s->sink_load(m, g, p, core_block, k, frame)
+                            )
+                        ) {
+                            s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                        }
+                    }
+                    core::Op.Arithmetic => {
+                        if o.schedule_float && end - k >= 3 && schedulable(g, i) {
+                            k += s->select_float_run(mut m, g, p, x, emitted, k, end, mut frame) - 1
+                        } else if (
+                            o.shifted_operands
+                            && s.rules.shifted_operands
+                            && s.operand_fold(g, m, i.result) != null
+                            && s->defer_fold(g, p, i.result)
+                        ) {
+                            s->defer(m, i.result)
+                        } else {
+                            s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                        }
+                    }
+                    _ => s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                }
+                k += 1
+            }
+            skip = 0
+            let term: core::Term = last_term(g, bi)
+            let success: core::Id<core::BlockKey>
+            let failure: core::Id<core::BlockKey>
+            let fatal: bool
+            let check: core::Id<core::CheckKey>
+            match term {
+                core::Term.Check => {
+                    success = term.success
+                    failure = term.failure
+                    fatal = term.fatal
+                    check = term.pred
+                }
+                _ => {
+                    // Preserve the original comparison and branch selection even
+                    // if materialization later drops the definitions between.
+                    let adjacent: bool
+                    if s.deferred.len() != 0 {
+                        adjacent = s.deferred[s.deferred.len() - 1].before != u32(m.insts.len())
+                    } else {
+                        adjacent = true
+                    }
+                    s->select_term(mut m, g, p, x, term, adjacent)
+                    break
+                }
+            }
+            let pred: core::Predicate = p.check(check)
+            let next = usize(success.index)
+            if fatal && s.literal_check_holds(g, pred) {
+                core_block = success
+                bi = next
+                continue
+            }
+            if fatal {
+                s.exits->push(failure)
+            }
+            skip = s->select_check(mut m, g, p, pred, core_block, next, failure)
+            core_block = success
+            bi = next
+        }
+    }
+    for e in 0..<s.exits.len() {
+        let exit = s.exits[e]
+        s.block = exit
+        m.blocks[usize(exit.index)] = u32(m.insts.len())
+        s->select_term(mut m, g, p, x, last_term(g, usize(exit.index)), true)
+    }
+    if s.copies.len() != 0 {
+        for i in 0..<m.operands.len() {
+            m.operands[i].value = s.original(m.operands[i].value)
+        }
+    }
+    if !s.entry.foreign {
+        if s.env().wide_constant != abi::WideConstant.None {
+            s->hoist_constants(mut m, g, false)
+        } else if s.rules.spare_constant && laid && s.layout.hoist.len() != 0 {
+            s->hoist_constants(mut m, g, true)
+        }
+    }
+    s->materialize(mut m, g)
+    if has_bitcast {
+        s->combine_float_memory(mut m)
+    }
+}
+
+fn last_term_of(g: core::Graph, b: BlockId) core::Term {
+    return last_term(g, usize(b.index))
+}
+
+fn (s: mut Selector)->defer(m: Func, v: ?ValueId) {
+    if v == null {
+        panic("a deferred definition has a result")
+    }
+    s.deferred->push(Deferred{ before: u32(m.insts.len()), block: s.block, value: v })
+}

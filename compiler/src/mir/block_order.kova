@@ -1,0 +1,733 @@
+//! The order release selection lays a body's blocks out in, which is the
+//! emission order, for every target. It is the graph's order, except that a
+//! loop whose header ends in the branch that leaves it is rotated: its other
+//! blocks come first, its latch last among them, then the header, then the
+//! header's exit. An innermost loop is laid out along its likely path, and a
+//! block that only jumps on is passed through rather than laid out. Nothing
+//! is copied: only the emitted jumps change.
+
+import std
+import kova_selfhost::core
+
+const NONE: u32 = u32.MAX
+
+/// The layout and its scratch, reused across bodies.
+pub struct Layout {
+    /// The blocks to select, in emission order; the entry first.
+    pub order: List<u32> = List<u32>.new(),
+    /// By block id: where a jump or branch to it goes.
+    pub forward: List<BlockId> = List<BlockId>.new(),
+    /// By block id: a straight-line loop's unique jump preheader, `NONE`
+    /// otherwise. Empty if there are no such loops.
+    pub hoist: List<u32> = List<u32>.new(),
+    exit: List<bool> = List<bool>.new(),
+    jumps_on: List<u32> = List<u32>.new(),
+    pos: List<u32> = List<u32>.new(),
+    succ_start: List<u32> = List<u32>.new(),
+    last: List<u32> = List<u32>.new(),
+    succ: List<u32> = List<u32>.new(),
+    state: List<u8> = List<u8>.new(),
+    stack: List<[2]u32> = List<[2]u32>.new(),
+    back: List<[2]u32> = List<[2]u32>.new(),
+    pred_start: List<u32> = List<u32>.new(),
+    before: List<u32> = List<u32>.new(),
+    preds: List<u32> = List<u32>.new(),
+    stamp: List<u32> = List<u32>.new(),
+    is_header: List<bool> = List<bool>.new(),
+    buffer: List<u32> = List<u32>.new(),
+    work: List<u32> = List<u32>.new(),
+    paths: Paths = Paths{ .. },
+}
+
+pub fn Layout.new() Layout {
+    return Layout{ .. }
+}
+
+fn fill<T: std::Clone>(rows: mut List<T>, n: usize, x: T) {
+    rows->clear()
+    for _ in 0..<n {
+        rows->push(x.clone())
+    }
+}
+
+fn last_term(g: core::Graph, b: usize) core::Term {
+    let t: ?core::Term = g.block_rows()[b].term
+    if t == null {
+        panic("a laid-out block has a terminator")
+    }
+    return t
+}
+
+fn is_jump(t: core::Term) bool {
+    match t {
+        core::Term.Jump => return true
+        _ => return false
+    }
+}
+
+fn is_check(t: core::Term) bool {
+    match t {
+        core::Term.Check => return true
+        _ => return false
+    }
+}
+
+/// Whether `b` only jumps on, with no arguments: where a jump to it goes.
+fn (l: Layout).passes(g: core::Graph, starts: []bool, b: BlockId) ?BlockId {
+    let k = usize(b.index)
+    let x: core::Basic = g.block_rows()[k]
+    if k == 0 || !starts[k] || l.exit[k] || x.insts.count != 0 || x.params.count != 0 {
+        return null
+    }
+    let t: core::Term = last_term(g, k)
+    match t {
+        core::Term.Jump => {
+            if t.args.count == 0 {
+                return t.to
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+/// Lay out the blocks that start a machine block (`starts`, by block id,
+/// cleared here for the blocks passed through). A machine block runs
+/// through the success blocks of its checks.
+pub fn (l: mut Layout)->lay_out(g: core::Graph, p: core::Payloads, starts: mut List<bool>) {
+    let blocks: []core::Basic = g.block_rows()
+    let n = blocks.len()
+    l.forward->clear()
+    fill(mut l.exit, n, false)
+    l.jumps_on->clear()
+    l.hoist->clear()
+    var cyclic = false
+    for b in 0..<n {
+        l.forward->push(BlockId{ index: u32(b) })
+        let t: ?core::Term = blocks[b].term
+        if t == null {
+            continue
+        }
+        match t {
+            core::Term.Jump => {
+                cyclic = cyclic || usize(t.to.index) <= b
+                if (
+                    b != 0
+                    && starts[b]
+                    && blocks[b].insts.count == 0
+                    && blocks[b].params.count == 0
+                    && t.args.count == 0
+                ) {
+                    l.jumps_on->push(u32(b))
+                }
+            }
+            core::Term.Branch => {
+                cyclic = cyclic || usize(t.yes.index) <= b || usize(t.no.index) <= b
+            }
+            core::Term.Switch => {
+                if !cyclic {
+                    for to in p.edges(t.targets) {
+                        if usize(to.index) <= b {
+                            cyclic = true
+                            break
+                        }
+                    }
+                }
+            }
+            core::Term.Check => {
+                if !t.fatal {
+                    l.exit[usize(t.failure.index)] = true
+                }
+                cyclic = (
+                    cyclic
+                    || usize(t.success.index) <= b
+                    || (!t.fatal && usize(t.failure.index) <= b)
+                )
+            }
+            _ => {}
+        }
+    }
+    if l.jumps_on.len() != 0 {
+        // Follow at most a few in a row: a longer chain, or a cycle, stays.
+        for k in 0..<l.jumps_on.len() {
+            let b = usize(l.jumps_on[k])
+            if l.exit[b] {
+                continue
+            }
+            let t: core::Term = last_term(g, b)
+            var to = BlockId{ index: 0 }
+            match t {
+                core::Term.Jump => to = t.to
+                _ => panic("a block that jumps on ends in a jump")
+            }
+            for _ in 0..<8 {
+                let next: ?BlockId = l.passes(g, starts, to)
+                if next == null {
+                    break
+                }
+                to = next
+            }
+            if l.passes(g, starts, to) == null {
+                l.forward[b] = to
+            }
+        }
+        for k in 0..<l.jumps_on.len() {
+            let b = usize(l.jumps_on[k])
+            if usize(l.forward[b].index) != b {
+                starts[b] = false
+            }
+        }
+    }
+    l->order_blocks(g, p, starts, cyclic)
+}
+
+fn (l: mut Layout)->add_edge(starts: []bool, to: BlockId) {
+    if starts[usize(to.index)] {
+        l.succ->push(to.index)
+    }
+}
+
+fn (l: mut Layout)->order_blocks(g: core::Graph, p: core::Payloads, starts: []bool, cyclic: bool) {
+    let blocks: []core::Basic = g.block_rows()
+    let n = blocks.len()
+    l.order->clear()
+    fill(mut l.pos, n, NONE)
+    for b in 0..<n {
+        if starts[b] {
+            l.pos[b] = u32(l.order.len())
+            l.order->push(u32(b))
+        }
+    }
+    let count = l.order.len()
+    if !cyclic || count < 2 || !starts[0] {
+        return
+    }
+    // Successors by block id, and each machine block's last terminator.
+    fill(mut l.succ_start, n + 1, 0)
+    fill(mut l.last, n, 0)
+    l.succ->clear()
+    for b in 0..<n {
+        l.succ_start[b] = u32(l.succ.len())
+        if !starts[b] {
+            continue
+        }
+        var last_at = b
+        for is_check(last_term(g, last_at)) {
+            let c: core::Term = last_term(g, last_at)
+            match c {
+                core::Term.Check => {
+                    if !c.fatal {
+                        l->add_edge(starts, c.failure)
+                    }
+                    last_at = usize(c.success.index)
+                }
+                _ => {}
+            }
+        }
+        l.last[b] = u32(last_at)
+        let t: core::Term = last_term(g, last_at)
+        var k: u32 = 0
+        for {
+            let to: ?BlockId = p.successor(t, k)
+            if to == null {
+                break
+            }
+            let forwarded = l.forward[usize(to.index)]
+            l->add_edge(starts, forwarded)
+            k += 1
+        }
+    }
+    l.succ_start[n] = u32(l.succ.len())
+    // Back edges of a depth-first walk from the entry.
+    fill(mut l.state, n, 0)
+    l.stack->clear()
+    l.back->clear()
+    l.state[0] = 1
+    l.stack->push([0, l.succ_start[0]])
+    for l.stack.len() != 0 {
+        let top = l.stack.len() - 1
+        let tb = l.stack[top][0]
+        let next = l.stack[top][1]
+        if next == l.succ_start[usize(tb) + 1] {
+            l.state[usize(tb)] = 2
+            l.stack->pop()
+            continue
+        }
+        let s = l.succ[usize(next)]
+        l.stack[top][1] = next + 1
+        if l.state[usize(s)] == 0 {
+            l.state[usize(s)] = 1
+            l.stack->push([s, l.succ_start[usize(s)]])
+        } else if l.state[usize(s)] == 1 {
+            l.back->push([tb, s])
+        }
+    }
+    if l.back.len() == 0 {
+        return
+    }
+    fill(mut l.pred_start, n + 1, 0)
+    for s in l.succ {
+        l.pred_start[usize(s) + 1] += 1
+    }
+    for b in 1..<(n + 1) {
+        l.pred_start[b] += l.pred_start[b - 1]
+    }
+    l.before->clear()
+    l.before->append(l.pred_start[0..<n])
+    fill(mut l.preds, l.succ.len(), 0)
+    for b in 0..<n {
+        for k in usize(l.succ_start[b])..<usize(l.succ_start[b + 1]) {
+            let s = usize(l.succ[k])
+            l.preds[usize(l.before[s])] = u32(b)
+            l.before[s] += 1
+        }
+    }
+    // Reuse the predecessor cursors for each header's hoist point.
+    var has_preheader = false
+    // Outer loops first: an outer header comes before its inner ones. Stable.
+    for i in 1..<l.back.len() {
+        let edge = l.back[i]
+        var j = i
+        for j > 0 && l.pos[usize(l.back[j - 1][1])] > l.pos[usize(edge[1])] {
+            l.back[j] = l.back[j - 1]
+            j -= 1
+        }
+        l.back[j] = edge
+    }
+    fill(mut l.stamp, n, NONE)
+    fill(mut l.is_header, n, false)
+    for edge in l.back {
+        l.is_header[usize(edge[1])] = true
+    }
+    fill(mut l.buffer, count, 0)
+    l.work->clear()
+    l.paths.ready = false
+    var i: usize = 0
+    for i < l.back.len() {
+        let header = l.back[i][1]
+        let first = i
+        for i < l.back.len() && l.back[i][1] == header {
+            i += 1
+        }
+        l.before[usize(header)] = NONE
+        var straight = i - first == 1
+        if header == 0 {
+            continue
+        }
+        let term: core::Term = last_term(g, usize(l.last[usize(header)]))
+        // The natural loop: what reaches a latch without passing the header.
+        l.stamp[usize(header)] = header
+        var lo = l.pos[usize(header)]
+        var hi = lo
+        l.work->clear()
+        for e in first..<i {
+            let latch = l.back[e][0]
+            if l.stamp[usize(latch)] != header {
+                l.stamp[usize(latch)] = header
+                l.work->push(latch)
+            }
+        }
+        var reducible = true
+        for l.work.len() != 0 {
+            let b = l.work[l.work.len() - 1]
+            l.work->pop()
+            if b == 0 {
+                reducible = false
+                break
+            }
+            if !is_jump(last_term(g, usize(l.last[usize(b)]))) {
+                straight = false
+            }
+            if l.pos[usize(b)] < lo {
+                lo = l.pos[usize(b)]
+            }
+            if l.pos[usize(b)] > hi {
+                hi = l.pos[usize(b)]
+            }
+            for k in usize(l.pred_start[usize(b)])..<usize(l.pred_start[usize(b) + 1]) {
+                let q = l.preds[k]
+                if l.stamp[usize(q)] != header {
+                    l.stamp[usize(q)] = header
+                    l.work->push(q)
+                }
+            }
+        }
+        if !reducible {
+            continue
+        }
+        // One back edge, one way in.
+        let h = usize(header)
+        if straight && l.pred_start[h + 1] - l.pred_start[h] == 2 {
+            var q = l.preds[usize(l.pred_start[h])]
+            if q == l.back[first][0] {
+                q = l.preds[usize(l.pred_start[h]) + 1]
+            }
+            if l.stamp[usize(q)] != header && is_jump(last_term(g, usize(l.last[usize(q)]))) {
+                l.before[h] = q
+                has_preheader = true
+            }
+        }
+        // Rotated when the header's branch leaves the loop by one side.
+        var exit: u32 = NONE
+        match term {
+            core::Term.Branch => {
+                let yes = l.forward[usize(term.yes.index)].index
+                let no = l.forward[usize(term.no.index)].index
+                if (l.stamp[usize(yes)] == header) != (l.stamp[usize(no)] == header) {
+                    if l.stamp[usize(yes)] == header {
+                        exit = no
+                    } else {
+                        exit = yes
+                    }
+                }
+            }
+            _ => {}
+        }
+        var innermost = true
+        for k in usize(lo)..<(usize(hi) + 1) {
+            let b = l.order[k]
+            if b != header && l.stamp[usize(b)] == header && l.is_header[usize(b)] {
+                innermost = false
+                break
+            }
+        }
+        if innermost {
+            if !l.paths.ready {
+                l.paths->init(n)
+            }
+            if l->arrange(g, p, header, usize(lo), usize(hi) + 1, exit) {
+                for k in usize(lo)..<(usize(hi) + 1) {
+                    l.pos[usize(l.order[k])] = u32(k)
+                }
+                continue
+            }
+        }
+        if exit == NONE {
+            continue
+        }
+        // The latch that falls into the header: the last in the layout, one
+        // that jumps rather than branches if there is one.
+        var latch: u32 = NONE
+        for e in first..<i {
+            let x = l.back[e][0]
+            if x == header {
+                continue
+            }
+            let jumps = is_jump(last_term(g, usize(l.last[usize(x)])))
+            if latch == NONE {
+                latch = x
+                continue
+            }
+            let latch_jumps = is_jump(last_term(g, usize(l.last[usize(latch)])))
+            if (
+                (jumps && !latch_jumps)
+                || (jumps == latch_jumps && l.pos[usize(x)] > l.pos[usize(latch)])
+            ) {
+                latch = x
+            }
+        }
+        if latch == NONE {
+            continue
+        }
+        var k: usize = 0
+        for place in usize(lo)..<(usize(hi) + 1) {
+            let b = l.order[place]
+            if l.stamp[usize(b)] == header && b != header && b != latch {
+                l.buffer[k] = b
+                k += 1
+            }
+        }
+        l.buffer[k] = latch
+        l.buffer[k + 1] = header
+        k += 2
+        if l.pos[usize(exit)] >= lo && l.pos[usize(exit)] <= hi {
+            l.buffer[k] = exit
+            k += 1
+        }
+        for place in usize(lo)..<(usize(hi) + 1) {
+            let b = l.order[place]
+            if l.stamp[usize(b)] != header && b != exit {
+                l.buffer[k] = b
+                k += 1
+            }
+        }
+        if k != usize(hi - lo) + 1 {
+            panic("a rotated loop's span lost a block")
+        }
+        for j in 0..<k {
+            l.order[usize(lo) + j] = l.buffer[j]
+            l.pos[usize(l.buffer[j])] = u32(usize(lo) + j)
+        }
+    }
+    if !has_preheader {
+        return
+    }
+    // Each block's last stamp names its innermost loop.
+    l.hoist->clear()
+    for b in 0..<n {
+        let h = l.stamp[b]
+        if h == NONE {
+            l.hoist->push(NONE)
+        } else {
+            l.hoist->push(l.before[usize(h)])
+        }
+    }
+}
+
+/// The likely path through an innermost loop, by the loop's shape alone: a
+/// branch's side that stays in the loop over one that leaves it, a side that
+/// doesn't call over one that calls on every way through it, else `yes`.
+struct Paths {
+    ready: bool = false,
+    placed: List<u32> = List<u32>.new(),
+    side: List<u32> = List<u32>.new(),
+    calls: List<bool> = List<bool>.new(),
+    inside: List<u32> = List<u32>.new(),
+    seen: List<u32> = List<u32>.new(),
+    count: List<u32> = List<u32>.new(),
+    query: u32 = 0,
+    region: List<u32> = List<u32>.new(),
+    hot: List<u32> = List<u32>.new(),
+    rest: List<u32> = List<u32>.new(),
+}
+
+fn (p: mut Paths)->init(n: usize) {
+    fill(mut p.placed, n, NONE)
+    fill(mut p.side, n, NONE)
+    fill(mut p.calls, n, false)
+    fill(mut p.inside, n, 0)
+    fill(mut p.seen, n, 0)
+    fill(mut p.count, n, 0)
+    p.query = 0
+    p.ready = true
+}
+
+fn (l: Layout).in_loop(header: u32, b: u32) bool {
+    return l.stamp[usize(b)] == header
+}
+
+fn (l: Layout).to(b: BlockId) u32 {
+    return l.forward[usize(b.index)].index
+}
+
+/// Whether the machine block `b` starts holds a call.
+fn has_call(g: core::Graph, p: core::Payloads, b: u32) bool {
+    var cur = usize(b)
+    for {
+        let x: core::Basic = g.block_rows()[cur]
+        for k in usize(x.insts.start)..<x.insts.end() {
+            if p.effect_of(g.inst_rows()[k].op) == core::Effect.Call {
+                return true
+            }
+        }
+        let t: core::Term = last_term(g, cur)
+        match t {
+            core::Term.Check => cur = usize(t.success.index)
+            _ => return false
+        }
+    }
+}
+
+/// Whether `x`, a side of a two-way branch inside the loop, calls on every
+/// way through it.
+fn (l: mut Layout)->side_calls(g: core::Graph, p: core::Payloads, header: u32, x: u32) bool {
+    if l.paths.side[usize(x)] == header {
+        return l.paths.calls[usize(x)]
+    }
+    l.paths.query += 1
+    let q = l.paths.query
+    l.paths.region->clear()
+    l.paths.region->push(x)
+    l.paths.inside[usize(x)] = q
+    var i: usize = 0
+    for i < l.paths.region.len() {
+        let b = usize(l.paths.region[i])
+        for k in usize(l.succ_start[b])..<usize(l.succ_start[b + 1]) {
+            let t = l.succ[k]
+            if t == header || !l.in_loop(header, t) || l.paths.inside[usize(t)] == q {
+                continue
+            }
+            if l.paths.seen[usize(t)] != q {
+                l.paths.seen[usize(t)] = q
+                l.paths.count[usize(t)] = 0
+            }
+            l.paths.count[usize(t)] += 1
+            if l.paths.count[usize(t)] == l.pred_start[usize(t) + 1] - l.pred_start[usize(t)] {
+                l.paths.inside[usize(t)] = q
+                l.paths.region->push(t)
+            }
+        }
+        i += 1
+    }
+    // Last to first, so each block's successors inside are known.
+    var k = l.paths.region.len()
+    for k != 0 {
+        k -= 1
+        let b = usize(l.paths.region[k])
+        var calls = has_call(g, p, u32(b))
+        if !calls {
+            var all = true
+            for e in usize(l.succ_start[b])..<usize(l.succ_start[b + 1]) {
+                let t = l.succ[e]
+                if (
+                    t == header
+                    || (
+                        l.in_loop(header, t)
+                        && (l.paths.inside[usize(t)] != q || l.paths.count[usize(t)] == 0)
+                    )
+                ) {
+                    all = false
+                    break
+                }
+            }
+            if all {
+                for e in usize(l.succ_start[b])..<usize(l.succ_start[b + 1]) {
+                    if l.in_loop(header, l.succ[e]) {
+                        calls = true
+                        break
+                    }
+                }
+            }
+        }
+        if calls {
+            l.paths.count[b] = 1
+        } else {
+            l.paths.count[b] = 0
+        }
+    }
+    l.paths.side[usize(x)] = header
+    l.paths.calls[usize(x)] = l.paths.count[usize(x)] != 0
+    return l.paths.calls[usize(x)]
+}
+
+/// The successor the path through `b` likely takes next, or `NONE`.
+fn (l: mut Layout)->likely(g: core::Graph, p: core::Payloads, header: u32, b: u32) u32 {
+    let t: core::Term = last_term(g, usize(l.last[usize(b)]))
+    match t {
+        core::Term.Jump => return l.to(t.to)
+        core::Term.Branch => {
+            let yes = l.to(t.yes)
+            let no = l.to(t.no)
+            if l.in_loop(header, yes) != l.in_loop(header, no) {
+                if l.in_loop(header, yes) {
+                    return yes
+                }
+                return no
+            }
+            if !l.in_loop(header, yes) {
+                return NONE
+            }
+            if yes != no && l->side_calls(g, p, header, yes) && !l->side_calls(g, p, header, no) {
+                return no
+            }
+            return yes
+        }
+        _ => return NONE
+    }
+}
+
+/// Appends the path from `from` through blocks of the loop not placed yet,
+/// short of the header, to `hot` or `rest`; returns where it was going next.
+fn (l: mut Layout)->follow(
+    g: core::Graph,
+    p: core::Payloads,
+    header: u32,
+    from: u32,
+    hot: bool,
+) u32 {
+    var b = from
+    for {
+        l.paths.placed[usize(b)] = header
+        if hot {
+            l.paths.hot->push(b)
+        } else {
+            l.paths.rest->push(b)
+        }
+        let next = l->likely(g, p, header, b)
+        if (
+            next == NONE
+            || next == header
+            || !l.in_loop(header, next)
+            || l.paths.placed[usize(next)] == header
+        ) {
+            return next
+        }
+        b = next
+    }
+}
+
+/// Lays the loop's span `order[lo..<hi]` out along its likely path. False,
+/// with the span unchanged, when a rotated loop's path from the top doesn't
+/// come back to the header.
+fn (l: mut Layout)->arrange(
+    g: core::Graph,
+    p: core::Payloads,
+    header: u32,
+    lo: usize,
+    hi: usize,
+    exit: u32,
+) bool {
+    let top: u32
+    if exit != NONE {
+        let t: core::Term = last_term(g, usize(l.last[usize(header)]))
+        match t {
+            core::Term.Branch => {
+                if l.to(t.yes) == exit {
+                    top = l.to(t.no)
+                } else {
+                    top = l.to(t.yes)
+                }
+            }
+            _ => panic("a rotated loop's header branches")
+        }
+        if top == header {
+            return false
+        }
+    } else {
+        top = header
+    }
+    l.paths.hot->clear()
+    l.paths.rest->clear()
+    l.paths.placed[usize(header)] = header
+    if l->follow(g, p, header, top, true) != header && exit != NONE {
+        return false
+    }
+    for k in lo..<hi {
+        let b = l.order[k]
+        if l.in_loop(header, b) && l.paths.placed[usize(b)] != header {
+            l->follow(g, p, header, b, false)
+        }
+    }
+    // The laid list: `rest` then `hot` and the header when rotated, else
+    // `hot` then `rest`.
+    l.buffer->clear()
+    if exit != NONE {
+        l.buffer->append(l.paths.rest[0..<l.paths.rest.len()])
+        l.buffer->append(l.paths.hot[0..<l.paths.hot.len()])
+        l.buffer->push(header)
+    } else {
+        l.buffer->append(l.paths.hot[0..<l.paths.hot.len()])
+        l.buffer->append(l.paths.rest[0..<l.paths.rest.len()])
+    }
+    let exit_in = exit != NONE && usize(l.pos[usize(exit)]) >= lo && usize(l.pos[usize(exit)]) < hi
+    if exit_in {
+        l.buffer->push(exit)
+    }
+    for k in lo..<hi {
+        let b = l.order[k]
+        if !l.in_loop(header, b) && !(exit_in && b == exit) {
+            l.buffer->push(b)
+        }
+    }
+    if l.buffer.len() != hi - lo {
+        panic("a laid-out loop's span lost a block")
+    }
+    for k in 0..<l.buffer.len() {
+        l.order[lo + k] = l.buffer[k]
+    }
+    // Keep the scratch the rotation fallback writes into its full width.
+    for l.buffer.len() < l.order.len() {
+        l.buffer->push(0)
+    }
+    return true
+}

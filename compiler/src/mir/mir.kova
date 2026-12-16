@@ -1,0 +1,685 @@
+//! Selected machine instructions (MIR): the row contract between selection,
+//! allocation and emission. Fixed operands and clobbers are explicit.
+//!
+//! A `Func` owns its rows and runs; it holds no view. Values, blocks, slots,
+//! sites, panics, static data and data bytes are IDs into the frozen core
+//! graph and its payload store, which the reader borrows beside the `Func`
+//! until emission returns. Values past the graph's are selection's
+//! temporaries; their lanes are `Func.types` past the graph's. A slot past
+//! the graph's is a C entry's record home (`Func.homes`).
+
+import std
+import kova_selfhost::core
+import kova_selfhost::abi
+
+pub type ValueId = core::ValueId
+
+pub type BlockId = core::BlockId
+
+pub type SlotId = core::SlotId
+
+pub type SiteId = core::SiteId
+
+pub type PanicId = core::PanicId
+
+pub type StaticId = core::StaticId
+
+pub type Lane = core::Lane
+
+pub type Preg = abi::Preg
+
+pub const NO_REG: u32 = u32.MAX
+/// `Func.blocks` for a block selection laid out no instruction for.
+pub const NO_START: u32 = u32.MAX
+
+/// A half-open run of a `Func` column.
+pub struct Run<T> implements std::Equality {
+    pub start: u32 = 0,
+    pub count: u32 = 0,
+}
+
+pub fn (r: Run<T>).end() usize {
+    return usize(r.start) + usize(r.count)
+}
+
+/// A use or a definition: a value, pinned to `fixed` where the form or the
+/// convention says.
+pub struct Operand implements std::Equality {
+    pub value: ValueId,
+    pub fixed: ?Preg = null,
+}
+
+/// A load or a store, or the memory operand of another instruction. Its
+/// operands: a store's value (none for a store of a constant, `imm`), then
+/// the address's base unless it is `slot`, then its index.
+pub struct Memory implements std::Equality {
+    pub ty: Lane,
+    pub slot: ?SlotId = null,
+    pub offset: i32 = 0,
+    pub index_shift: ?u8 = null,
+    pub imm: i32 = 0,
+}
+
+/// A condition on the flags, numbered in pairs: flipping the low bit negates
+/// it. `number` is the encoders' condition number.
+pub enum Cond implements std::Equality {
+    Overflow,
+    NotOverflow,
+    Below,
+    AboveEqual,
+    Equal,
+    NotEqual,
+    BelowEqual,
+    Above,
+    Unordered,
+    Ordered,
+    Less,
+    GreaterEqual,
+    LessEqual,
+    Greater,
+}
+
+pub enum Alu implements std::Equality {
+    Add,
+    Sub,
+    BitAnd,
+    BitOr,
+    BitXor,
+}
+
+pub enum Shift implements std::Equality {
+    Left,
+    Right,
+    ArithmeticRight,
+    RotateLeft,
+    RotateRight,
+}
+
+pub enum FloatWidth implements std::Equality {
+    Single,
+    Double,
+}
+
+pub enum FloatOp implements std::Equality {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// A compare's operands: two registers, or a register and `imm`; with `mem`
+/// (an index into `Func.memories`) the second is that memory operand, or
+/// with `imm` the first is. `again`: the flags are the preceding compare's.
+pub struct Compare implements std::Equality {
+    pub cond: Cond,
+    pub imm: ?i32 = null,
+    pub mem: ?u32 = null,
+    pub again: bool = false,
+}
+
+pub struct Shifted implements std::Equality {
+    pub op: Alu,
+    pub shift: Shift = Shift.Left,
+    pub count: u8 = 0,
+    pub invert: bool = false,
+}
+
+pub enum Arm implements std::Equality {
+    No,
+    Yes,
+}
+
+/// A select's operands: its `no` arm, then its `yes` arm, but an arm `zero`
+/// names, then, unless `cond` reads the preceding compare's flags, a bool.
+pub struct Select implements std::Equality {
+    pub cond: ?Cond = null,
+    pub zero: ?Arm = null,
+}
+
+pub struct FloatCompare implements std::Equality {
+    pub width: FloatWidth,
+    pub op: core::Comparison,
+    /// An index into `Func.compare_literals`.
+    pub literal: ?u32 = null,
+}
+
+pub fn (c: FloatCompare).reversed() bool {
+    return c.op == core::Comparison.Lt || c.op == core::Comparison.Le
+}
+
+pub enum BranchCompare implements std::Equality {
+    Int {
+        cmp: Compare,
+    },
+    Float {
+        cmp: FloatCompare,
+    },
+}
+
+/// An integer lane's width and signedness, as an exit's check reads it.
+pub struct IntLane implements std::Equality {
+    pub bits: u8,
+    pub signed: bool,
+}
+
+/// A constant code address: the space its ordinal is in.
+pub enum Code implements std::Equality {
+    Entry {
+        ordinal: u32,
+    },
+    Closure {
+        ordinal: u32,
+    },
+    Outline {
+        ordinal: u32,
+    },
+}
+
+pub enum Op {
+    Parameter,
+    /// A later lane of the call just before: defined in its fixed register.
+    CallPart,
+    StackParameter {
+        offset: u32,
+    },
+    /// The address of a C record parameter's bytes on the incoming stack.
+    StackRecord {
+        offset: u32,
+    },
+    StackArg {
+        offset: u32,
+        bytes: u8,
+    },
+    StackCopy {
+        offset: u32,
+        bytes: u32,
+    },
+    Copy {
+        bytes: u32,
+    },
+    Zero {
+        bytes: u32,
+    },
+    Div {
+        remainder: bool,
+        signed: bool,
+        wraps: bool,
+    },
+    Shift {
+        kind: Shift,
+    },
+    ShiftImm {
+        kind: Shift,
+        count: u8,
+    },
+    ExitNonzero {
+        failure: BlockId,
+    },
+    ExitConversion {
+        from: Lane,
+        to: Lane,
+        failure: BlockId,
+    },
+    ExitLimit {
+        bound: u64,
+        failure: BlockId,
+    },
+    ExitByteOrder {
+        width: u8,
+        failure: BlockId,
+    },
+    Imm {
+        bits: u64,
+    },
+    Address {
+        slot: SlotId,
+    },
+    Lifetime {
+        slot: SlotId,
+        live: bool,
+    },
+    SanitizerAccess {
+        write: bool,
+        size: ?u8,
+    },
+    /// The first operand plus the second shifted left by `shift`.
+    Lea {
+        shift: u8,
+    },
+    LeaDisp {
+        disp: i32,
+    },
+    Load {
+        mem: Memory,
+    },
+    Store {
+        mem: Memory,
+    },
+    Canonical {
+        lane: Lane,
+    },
+    Alu {
+        kind: Alu,
+    },
+    AluImm {
+        kind: Alu,
+        value: i64,
+    },
+    AluShifted {
+        shifted: Shifted,
+    },
+    AluMem {
+        kind: Alu,
+        mem: u32,
+    },
+    AluRmw {
+        kind: Alu,
+        mem: u32,
+        imm: ?i32,
+    },
+    Mul,
+    MulImm {
+        value: i32,
+    },
+    FloatConst {
+        bits: u64,
+    },
+    FloatSqrt {
+        width: FloatWidth,
+    },
+    ByteSwap {
+        bits: u8,
+    },
+    FloatAlu {
+        width: FloatWidth,
+        kind: FloatOp,
+    },
+    FloatCompare {
+        cmp: FloatCompare,
+    },
+    /// Source precision.
+    FloatConvert {
+        from: FloatWidth,
+    },
+    IntToFloat {
+        width: FloatWidth,
+        wide: bool,
+    },
+    FloatToInt {
+        width: FloatWidth,
+        wide: bool,
+    },
+    Compare {
+        cmp: Compare,
+    },
+    SetSite {
+        site: SiteId,
+    },
+    /// No code: the line of the next call.
+    NoteSite {
+        site: SiteId,
+    },
+    /// No code: the line of the raw-pointer access whose code follows.
+    NoteAccess {
+        site: SiteId,
+    },
+    Call {
+        code: Code,
+    },
+    /// A record result in registers is stored through the first operand
+    /// after the call; the call's `quads` are the next of `Func.quad_args`.
+    ForeignCall {
+        callee: u32,
+        record: ?Run<abi::Part>,
+        quads: u8,
+    },
+    /// A runtime entry's ordinal.
+    RuntimeCall {
+        callee: u32,
+    },
+    HashSeed,
+    DataAddr {
+        bytes: core::Run<u8>,
+    },
+    StaticAddr {
+        data: StaticId,
+    },
+    SymAddr {
+        ordinal: u32,
+    },
+    ImportAddr {
+        ordinal: u32,
+    },
+    WitnessAddr {
+        ordinal: u32,
+    },
+    OutlineAddr {
+        ordinal: u32,
+    },
+    ClosureAddr {
+        ordinal: u32,
+    },
+    EntryAddr {
+        ordinal: u32,
+    },
+    CallIndirect {
+        record: ?Run<abi::Part>,
+        quads: u8,
+    },
+    ScalarSelect {
+        select: Select,
+    },
+    Jump {
+        to: BlockId,
+    },
+    Branch {
+        yes: BlockId,
+        no: BlockId,
+        cmp: ?BranchCompare,
+    },
+    Switch {
+        id: u32,
+    },
+    /// Fails unless the first operand, an index, is below the second, or
+    /// below the memory operand `mem`.
+    ExitBounds {
+        failure: BlockId,
+        mem: ?u32,
+    },
+    /// Operands: the count, then the written end if any, then the written
+    /// start and the end it is compared with if a start is written.
+    ExitSlice {
+        failure: BlockId,
+        start: bool,
+        end: bool,
+        inclusive: bool,
+    },
+    ExitAlu {
+        kind: core::Arithmetic,
+        int: IntLane,
+        imm: ?i32,
+        failure: BlockId,
+    },
+    ExitOverflow {
+        kind: core::Arithmetic,
+        int: IntLane,
+        failure: BlockId,
+    },
+    Panic {
+        payload: PanicId,
+    },
+    /// A record result in registers is loaded from the first operand's
+    /// address.
+    Ret {
+        record: ?Run<abi::Part>,
+    },
+}
+
+pub struct Inst {
+    pub block: BlockId,
+    pub op: Op,
+    pub src: Run<Operand>,
+    pub dst: ?Operand = null,
+    pub clobbers: u64 = 0,
+}
+
+pub struct SwitchCase implements std::Equality {
+    /// GPR-extended bits, in lane order.
+    pub bits: u64,
+    pub to: BlockId,
+}
+
+pub struct SwitchMask implements std::Equality {
+    pub to: BlockId,
+    pub bits: u64 = 0,
+}
+
+pub enum Dispatch implements std::Equality {
+    Search,
+    /// Indexed from the first case: a run of `Func.switch_table`.
+    Table {
+        targets: Run<BlockId>,
+    },
+    Bits {
+        masks: Run<SwitchMask>,
+    },
+}
+
+/// A multi-way dispatch on one canonical integer. Only the named successors
+/// are CFG edges. A search's first operand is the key; a table's and masks'
+/// is the key less `origin`, and masks of more than one key follow it.
+pub struct Switch {
+    pub cases: Run<SwitchCase>,
+    pub default: BlockId,
+    pub signed: bool,
+    pub dispatch: Dispatch,
+}
+
+/// A call's quad-precision record part, loaded from the home whose address
+/// is the call's use `base`.
+pub struct QuadArg {
+    pub base: u8,
+    pub part: abi::Part,
+}
+
+/// A C entry's quad part, stored to its home `slot` before the body.
+pub struct QuadInput {
+    pub slot: SlotId,
+    pub part: abi::Part,
+}
+
+/// A C entry's record home: a slot past the graph's.
+pub struct Home {
+    pub size: u32,
+    pub alignment: u32,
+}
+
+/// What C gives a body back: a C entry's result as its convention returns it.
+pub enum EntryRet implements std::Equality {
+    None,
+    Direct {
+        parts: Run<abi::Part>,
+    },
+    Indirect {
+        address: abi::Reg,
+        echo: ?abi::Reg,
+    },
+}
+
+pub enum Isa implements std::Equality {
+    X8664,
+    Arm64,
+    AppleArm64,
+}
+
+pub struct Func {
+    pub isa: Isa = Isa.X8664,
+    pub insts: List<Inst> = List<Inst>.new(),
+    pub operands: List<Operand> = List<Operand>.new(),
+    /// Every value's lane: the graph's, then selection's temporaries.
+    pub types: List<Lane> = List<Lane>.new(),
+    /// By core block: its first instruction, `NO_START` where none.
+    pub blocks: List<u32> = List<u32>.new(),
+    /// Each core block's parameters; a jump's uses are its arguments.
+    pub params: List<core::Run<ValueId>> = List<core::Run<ValueId>>.new(),
+    /// Hoisted single-instruction literals: rematerialize if no register fits.
+    pub spare_constants: List<ValueId> = List<ValueId>.new(),
+    pub memories: List<Memory> = List<Memory>.new(),
+    pub compare_literals: List<u64> = List<u64>.new(),
+    pub switches: List<Switch> = List<Switch>.new(),
+    pub switch_cases: List<SwitchCase> = List<SwitchCase>.new(),
+    pub switch_table: List<BlockId> = List<BlockId>.new(),
+    pub switch_masks: List<SwitchMask> = List<SwitchMask>.new(),
+    pub parts: List<abi::Part> = List<abi::Part>.new(),
+    pub quad_args: List<QuadArg> = List<QuadArg>.new(),
+    pub quad_inputs: List<QuadInput> = List<QuadInput>.new(),
+    /// The graph's slot count; `homes` are the slots after them.
+    pub graph_slots: u32 = 0,
+    pub homes: List<Home> = List<Home>.new(),
+    pub trace: core::Trace = core::Trace.None,
+    pub sanitize: core::Sanitizer = core::Sanitizer.None,
+    pub outgoing: u32 = 0,
+    pub outgoing_alignment: u32 = 16,
+    /// C calls this body.
+    pub c_entry: bool = false,
+    pub c_ret: EntryRet = EntryRet.None,
+    pub c_dest: ?ValueId = null,
+    pub sse_inputs: u8 = 0,
+}
+
+pub fn Func.new() Func {
+    return Func{ .. }
+}
+
+pub fn (m: Func).uses(i: Inst) []Operand in m {
+    return m.operands[usize(i.src.start)..<i.src.end()]
+}
+
+pub fn (m: Func).env() abi::RegEnv {
+    return m.isa.env_of()
+}
+
+/// The block an exit jumps to when its check fails: an edge from the middle
+/// of its block.
+pub fn (op: Op).exit_target() ?BlockId {
+    match op {
+        Op.ExitNonzero => return op.failure
+        Op.ExitConversion => return op.failure
+        Op.ExitLimit => return op.failure
+        Op.ExitByteOrder => return op.failure
+        Op.ExitBounds => return op.failure
+        Op.ExitSlice => return op.failure
+        Op.ExitAlu => return op.failure
+        Op.ExitOverflow => return op.failure
+        _ => return null
+    }
+}
+
+/// On a two-address target, emission copies the first input to the
+/// destination before reading later inputs.
+pub fn (op: Op).reuses_first_op() bool {
+    match op {
+        Op.Alu,
+        Op.AluImm,
+        Op.AluMem,
+        Op.ExitAlu,
+        Op.ShiftImm,
+        Op.Mul,
+        Op.Canonical,
+        Op.ScalarSelect,
+        Op.FloatAlu,
+        Op.ByteSwap => return true
+        _ => return false
+    }
+}
+
+pub fn (m: Func).reuses_first(op: Op) bool {
+    return m.env().two_address && op.reuses_first_op()
+}
+
+/// AddressSanitizer keeps an exposed slot in a poisoned frame of its own.
+pub fn (m: Func).in_slab(exposed: bool) bool {
+    return m.sanitize == core::Sanitizer.Address && exposed
+}
+
+/// The slot or memory an instruction other than a load or a store reads.
+pub fn (m: Func).memory_read(op: Op) ?Memory {
+    var k: ?u32 = null
+    match op {
+        Op.Compare => k = op.cmp.mem
+        Op.Branch => {
+            let cmp: ?BranchCompare = op.cmp
+            if cmp != null {
+                match cmp {
+                    BranchCompare.Int => k = cmp.cmp.mem
+                    BranchCompare.Float => {}
+                }
+            }
+        }
+        Op.AluMem => k = op.mem
+        Op.AluRmw => k = op.mem
+        Op.ExitBounds => k = op.mem
+        _ => {}
+    }
+    if k == null {
+        return null
+    }
+    return m.memories[usize(k)]
+}
+
+/// Whether every instruction keeps to registers and memory through pointers:
+/// no call, stack access or hook. Every operation is named, so a new one
+/// is decided here.
+pub fn (m: Func).leaf() bool {
+    for i in m.insts {
+        match i.op {
+            Op.StackParameter,
+            Op.StackRecord,
+            Op.StackArg,
+            Op.StackCopy,
+            Op.Zero,
+            Op.Address,
+            Op.Lifetime,
+            Op.SanitizerAccess,
+            Op.SetSite,
+            Op.NoteSite,
+            Op.NoteAccess,
+            Op.Call,
+            Op.ForeignCall,
+            Op.RuntimeCall,
+            Op.CallIndirect => return false
+            Op.Parameter,
+            Op.CallPart,
+            Op.Copy,
+            Op.Div,
+            Op.Shift,
+            Op.ShiftImm,
+            Op.Imm,
+            Op.Lea,
+            Op.LeaDisp,
+            Op.Load,
+            Op.Store,
+            Op.Canonical,
+            Op.Alu,
+            Op.AluImm,
+            Op.AluShifted,
+            Op.AluMem,
+            Op.AluRmw,
+            Op.Mul,
+            Op.MulImm,
+            Op.FloatConst,
+            Op.FloatSqrt,
+            Op.ByteSwap,
+            Op.FloatAlu,
+            Op.FloatCompare,
+            Op.FloatConvert,
+            Op.IntToFloat,
+            Op.FloatToInt,
+            Op.Compare,
+            Op.HashSeed,
+            Op.DataAddr,
+            Op.StaticAddr,
+            Op.SymAddr,
+            Op.ImportAddr,
+            Op.WitnessAddr,
+            Op.OutlineAddr,
+            Op.ClosureAddr,
+            Op.EntryAddr,
+            Op.ExitNonzero,
+            Op.ExitConversion,
+            Op.ExitLimit,
+            Op.ExitByteOrder,
+            Op.ExitBounds,
+            Op.ExitSlice,
+            Op.ExitAlu,
+            Op.ExitOverflow,
+            Op.Panic,
+            Op.ScalarSelect,
+            Op.Jump,
+            Op.Branch,
+            Op.Switch,
+            Op.Ret => {}
+        }
+    }
+    return true
+}

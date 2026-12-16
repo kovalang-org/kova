@@ -1,0 +1,179 @@
+//! The `MIR2` words: the projection of a selected body that register
+//! allocation reads, little-endian `u32` words. A body's header (row counts,
+//! mode, sanitizer and environment flags), the register banks, call
+//! clobbers and reserved registers as two words each, each block's
+//! parameter run, each value's float flag, the spare constants, each
+//! operand's value and pin, then each instruction's block, allocation tag,
+//! operand run, result and pin, two edge words and its clobbers, a switch's
+//! case targets after it. The first body is preceded by the magic; the
+//! caller ends the run.
+
+import std
+import kova_selfhost::core
+import kova_selfhost::abi
+
+pub const MIR2_MAGIC: u32 = 0x3252494d
+pub const MIR2_NONE: u32 = u32.MAX
+
+/// Allocation's mode: release selection is allocated in full.
+pub enum Mode implements std::Equality {
+    Fast,
+    Full,
+}
+
+fn put(out: mut List<u8>, word: u32) {
+    out->push(u8(word & 255))
+    out->push(u8((word >> 8) & 255))
+    out->push(u8((word >> 16) & 255))
+    out->push(u8(word >> 24))
+}
+
+fn put_wide(out: mut List<u8>, value: u64) {
+    put(mut out, u32(value & 0xffff_ffff))
+    put(mut out, u32(value >> 32))
+}
+
+fn flag(x: bool) u32 {
+    if x {
+        return 1
+    }
+    return 0
+}
+
+fn reg_word(r: ?Preg) u32 {
+    if r == null {
+        return MIR2_NONE
+    }
+    return u32(r.n)
+}
+
+/// The registers a body reserves beside its environment: the
+/// AddressSanitizer slab's base, where a slot lives in the slab.
+pub fn (m: Func).reserved(g: core::Graph) u64 {
+    if m.sanitize != core::Sanitizer.Address {
+        return 0
+    }
+    for slot in g.slot_rows() {
+        if slot.exposed {
+            if m.isa == Isa.X8664 {
+                return 1 << u64(X86_R15)
+            }
+            return 1 << u64(ARM_SLAB)
+        }
+    }
+    return 0
+}
+
+/// Append body `m`'s words, with the magic first when `out` is empty.
+pub fn (m: Func).write_mir2(out: mut List<u8>, reserved: u64, mode: Mode) {
+    if out.len() == 0 {
+        put(mut out, MIR2_MAGIC)
+    }
+    let env = m.env()
+    put(mut out, u32(m.insts.len()))
+    put(mut out, u32(m.operands.len()))
+    put(mut out, u32(m.types.len()))
+    put(mut out, u32(m.blocks.len()))
+    put(mut out, u32(m.spare_constants.len()))
+    put(mut out, flag(mode == Mode.Full))
+    put(mut out, flag(m.sanitize != core::Sanitizer.None))
+    put(mut out, flag(env.two_address))
+    put(mut out, flag(env.preserve_across_calls))
+    put_wide(mut out, env.classes[0])
+    put_wide(mut out, env.classes[1])
+    put_wide(mut out, env.call_clobbers)
+    put_wide(mut out, reserved)
+    for p in m.params {
+        put(mut out, p.start)
+        put(mut out, p.count)
+    }
+    for ty in m.types {
+        put(mut out, flag(lane_float(ty)))
+    }
+    for v in m.spare_constants {
+        put(mut out, v.index)
+    }
+    for u in m.operands {
+        put(mut out, u.value.index)
+        put(mut out, reg_word(u.fixed))
+    }
+    for i in m.insts {
+        var x: u32 = 0
+        var y: u32 = 0
+        var tag: u32 = 0
+        let exit: ?BlockId = i.op.exit_target()
+        if exit != null {
+            x = exit.index
+            tag = 7
+            if i.op.reuses_first_op() {
+                tag = 8
+            }
+        } else {
+            match i.op {
+                Op.Imm => {
+                    tag = 4
+                    if env.wide_constant.wide(i.op.bits) {
+                        tag = 5
+                    }
+                }
+                Op.Address => tag = 6
+                Op.Jump => {
+                    x = i.op.to.index
+                    tag = 9
+                }
+                Op.Branch => {
+                    x = i.op.yes.index
+                    y = i.op.no.index
+                    tag = 10
+                }
+                Op.Switch => {
+                    let sw: Switch = m.switches[usize(i.op.id)]
+                    x = sw.cases.count
+                    y = sw.default.index
+                    tag = 11
+                }
+                Op.Lea, Op.LeaDisp, Op.Compare, Op.Load, Op.AluShifted => tag = 1
+                Op.Mul, Op.MulImm, Op.Alu, Op.AluImm, Op.ShiftImm, Op.Canonical => {
+                    tag = 1
+                    if i.op.reuses_first_op() {
+                        tag = 3
+                    }
+                }
+                _ => {
+                    if i.op.reuses_first_op() {
+                        tag = 2
+                    }
+                }
+            }
+        }
+        put(mut out, i.block.index)
+        put(mut out, tag)
+        put(mut out, i.src.start)
+        put(mut out, i.src.count)
+        let d: ?Operand = i.dst
+        if d == null {
+            put(mut out, MIR2_NONE)
+            put(mut out, MIR2_NONE)
+        } else {
+            put(mut out, d.value.index)
+            put(mut out, reg_word(d.fixed))
+        }
+        put(mut out, x)
+        put(mut out, y)
+        put_wide(mut out, i.clobbers)
+        match i.op {
+            Op.Switch => {
+                let sw: Switch = m.switches[usize(i.op.id)]
+                for k in usize(sw.cases.start)..<sw.cases.end() {
+                    put(mut out, m.switch_cases[k].to.index)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// End a run of bodies.
+pub fn end_mir2(out: mut List<u8>) {
+    put(mut out, MIR2_NONE)
+}

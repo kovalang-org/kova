@@ -1,0 +1,657 @@
+//! The selection seam's input (`KSM` v1): one post-Opt graph as the existing
+//! compiler emitted it, with its request, bindings and options, then the
+//! selected `MIR2` words, the allocation receipt and the emitted fragment,
+//! which stay opaque byte ranges here.
+//!
+//! The graph run is the graph kernel's wire: little-endian words; a node is
+//! a header (value, block and run counts and the run's kind, then the byte
+//! sizes of its metadata, run and keys) followed by its values, blocks, run,
+//! keys and the metadata bytes in field order. Metadata words are unaligned
+//! after a byte slice.
+
+import std
+import kova_selfhost::abi
+
+const NO_VALUE: u32 = u32.MAX
+
+/// One node's separate cursors over the same graph run.
+struct Node {
+    values: Reader,
+    blocks: Reader,
+    run: Reader,
+    run_count: u32,
+    keys: Reader,
+    key_count: u32,
+    meta: Reader,
+    meta_end: usize,
+}
+
+fn (r: mut Reader)->node(bytes: []u8) Node {
+    let flags: u32 = r->word(bytes)
+    let meta: u32 = r->word(bytes)
+    let run: u32 = r->word(bytes)
+    let keys: u32 = r->word(bytes)
+    let v = r.at
+    let b = v + 4 * usize(flags & 255)
+    let run_at = b + 4 * usize((flags >> 8) & 255)
+    let keys_at = run_at + 4 * usize(run)
+    let meta_at = keys_at + 8 * usize(keys)
+    r.at = meta_at + usize(meta)
+    if r.at > bytes.len() {
+        panic("truncated selection fixture node")
+    }
+    return Node{
+        values: Reader{ at: v },
+        blocks: Reader{ at: b },
+        run: Reader{ at: run_at },
+        run_count: run,
+        keys: Reader{ at: keys_at },
+        key_count: keys,
+        meta: Reader{ at: meta_at },
+        meta_end: r.at,
+    }
+}
+
+fn (n: Node).finish() {
+    if n.meta.at != n.meta_end {
+        panic("wrong selection fixture node shape")
+    }
+}
+
+fn (n: mut Node)->value(bytes: []u8) ValueId {
+    return n.values->id<ValueKey>(bytes)
+}
+
+fn (n: mut Node)->pair(bytes: []u8) [2]ValueId {
+    return [n->value(bytes), n->value(bytes)]
+}
+
+fn (n: mut Node)->maybe_value(bytes: []u8) ?ValueId {
+    if n.meta->flag(bytes) {
+        return n->value(bytes)
+    }
+    return null
+}
+
+fn (n: mut Node)->block(bytes: []u8) BlockId {
+    return n.blocks->id<BlockKey>(bytes)
+}
+
+fn (n: mut Node)->maybe_block(bytes: []u8) ?BlockId {
+    if n.meta->flag(bytes) {
+        return n->block(bytes)
+    }
+    return null
+}
+
+fn (n: mut Node)->run_values(bytes: []u8, p: mut Payloads) Run<ValueId> {
+    let start = u32(p.operands.rows.len())
+    for _ in 0..<n.run_count {
+        p.operands.rows->push(n.run->id<ValueKey>(bytes))
+    }
+    return Run<ValueId>{ start: start, count: n.run_count }
+}
+
+fn (n: mut Node)->run_blocks(bytes: []u8, p: mut Payloads) Run<BlockId> {
+    let start = u32(p.targets.rows.len())
+    for _ in 0..<n.run_count {
+        p.targets.rows->push(n.run->id<BlockKey>(bytes))
+    }
+    return Run<BlockId>{ start: start, count: n.run_count }
+}
+
+fn (n: mut Node)->run_keys(bytes: []u8, p: mut Payloads) Run<u64> {
+    let start = u32(p.keys.rows.len())
+    for _ in 0..<n.key_count {
+        p.keys.rows->push(n.keys->wide(bytes))
+    }
+    return Run<u64>{ start: start, count: n.key_count }
+}
+
+/// The request, options and inputs of one recorded selection.
+pub struct BackendFixture {
+    bytes: String = "",
+    pub key: Run<u8> = Run<u8>{ .. },
+    pub ordinal: u32 = 0,
+    /// 0 hosted, 1 system, 2 written.
+    pub route: u32 = 0,
+    /// The existing compiler's `Arch`, `Os` and `Libc` ordinals.
+    pub arch: u32 = 0,
+    pub os: u32 = 0,
+    pub libc: u32 = 0,
+    pub direct_code: bool = false,
+    pub release: bool = false,
+    pub schedule_float: bool = false,
+    pub read_seed: bool = false,
+    pub scope: Run<u8> = Run<u8>{ .. },
+    pub spelling: Run<u8> = Run<u8>{ .. },
+    pub visibility: u32 = 0,
+    pub checks: bool = true,
+    /// Every shape: the body's own first, then each private entry's as its
+    /// body and calls are emitted (`emitted`), as translation wrote them
+    /// (`logical`, empty where nothing is transported), each C import's,
+    /// then each call's own prototype.
+    pub shapes: Prototypes = Prototypes{ .. },
+    pub entry: u32 = 0,
+    pub emitted: List<u32> = List<u32>.new(),
+    pub logical: List<u32> = List<u32>.new(),
+    pub imports: List<u32> = List<u32>.new(),
+    pub g: Graph = Graph{ .. },
+    pub payloads: Payloads = Payloads{ .. },
+    selected: Run<u8> = Run<u8>{ .. },
+    allocation: Run<u8> = Run<u8>{ .. },
+    fragment: Run<u8> = Run<u8>{ .. },
+}
+
+pub fn BackendFixture.new() BackendFixture {
+    return BackendFixture{ .. }
+}
+
+pub fn (f: BackendFixture).text(r: Run<u8>) []u8 in f {
+    let all: []u8 = f.bytes
+    return all[usize(r.start)..<r.end()]
+}
+
+/// The `MIR2` words selection gives allocation, as recorded.
+pub fn (f: BackendFixture).selected_words() []u8 in f {
+    return f.text(f.selected)
+}
+
+pub fn (f: BackendFixture).allocation_words() []u8 in f {
+    return f.text(f.allocation)
+}
+
+pub fn (f: BackendFixture).fragment_bytes() []u8 in f {
+    return f.text(f.fragment)
+}
+
+fn (r: mut Reader)->span(bytes: []u8) Run<u8> {
+    let count: u32 = r->word(bytes)
+    let start = u32(r.at)
+    r->take(bytes, usize(count))
+    return Run<u8>{ start: start, count: count }
+}
+
+fn (r: mut Reader)->skip_name(bytes: []u8) {
+    r->chunk(bytes)
+    r->chunk(bytes)
+    r->wide(bytes)
+}
+
+fn (r: mut Reader)->skip_names(bytes: []u8) {
+    let count: u32 = r->word(bytes)
+    for _ in 0..<count {
+        r->skip_name(bytes)
+    }
+}
+
+fn (r: mut Reader)->lanes(bytes: []u8, p: mut Prototypes) Run<Lane> {
+    let count: u32 = r->word(bytes)
+    let start = u32(p.lanes.len())
+    for _ in 0..<count {
+        p.lanes->push(r->lane(bytes))
+    }
+    return Run<Lane>{ start: start, count: count }
+}
+
+/// Transported homes' lanes: what selection doesn't read.
+fn (r: mut Reader)->skip_leaves(bytes: []u8, flat: bool) {
+    r->word(bytes)
+    r->word(bytes)
+    if flat {
+        let count: u32 = r->word(bytes)
+        for _ in 0..<count {
+            r->word(bytes)
+            r->word(bytes)
+        }
+    } else {
+        // Three leaves, initialized or not, then the count.
+        for _ in 0..<7 {
+            r->word(bytes)
+        }
+    }
+}
+
+fn (r: mut Reader)->abi_value(bytes: []u8, p: mut Prototypes) abi::Value {
+    let count: u32 = r->word(bytes)
+    let start = u32(p.leaves.len())
+    for _ in 0..<count {
+        let offset: u32 = r->word(bytes)
+        let size = u8(r->word(bytes))
+        let kind: abi::LeafKind
+        match r->word(bytes) {
+            0 => kind = abi::LeafKind.Signed
+            1 => kind = abi::LeafKind.Unsigned
+            2 => kind = abi::LeafKind.Float
+            3 => kind = abi::LeafKind.Vector
+            4 => kind = abi::LeafKind.Bits
+            5 => kind = abi::LeafKind.Unnamed
+            _ => panic("unknown C leaf kind in selection fixture")
+        }
+        p.leaves->push(abi::Leaf{ offset: offset, size: size, kind: kind })
+    }
+    let size: u32 = r->word(bytes)
+    let alignment: u32 = r->word(bytes)
+    let record: bool = r->flag(bytes)
+    let natural: ?u32
+    if r->flag(bytes) {
+        natural = r->word(bytes)
+    } else {
+        natural = null
+    }
+    return abi::Value{
+        leaves: abi::Span{ start: start, count: count },
+        size: size,
+        alignment: alignment,
+        record: record,
+        natural_alignment: natural,
+    }
+}
+
+fn (r: mut Reader)->maybe_abi_value(bytes: []u8, p: mut Prototypes) ?abi::Value {
+    if r->flag(bytes) {
+        return r->abi_value(bytes, mut p)
+    }
+    return null
+}
+
+/// A shape, flat (with its byte length first) or inside a node.
+fn (r: mut Reader)->shape(bytes: []u8, p: mut Prototypes, flat: bool) u32 {
+    let end: usize
+    if flat {
+        let length: u32 = r->word(bytes)
+        end = r.at + usize(length)
+    } else {
+        end = 0
+    }
+    var s = Shape{ .. }
+    s.params = r->lanes(bytes, mut p)
+    s.result = r->maybe_lane(bytes)
+    s.results = r->lanes(bytes, mut p)
+    if r->flag(bytes) {
+        s.transported = true
+        if r->flag(bytes) {
+            r->skip_leaves(bytes, flat)
+        }
+        let homes: u32 = r->word(bytes)
+        for _ in 0..<homes {
+            if r->flag(bytes) {
+                r->skip_leaves(bytes, flat)
+            }
+        }
+    }
+    s.foreign = r->flag(bytes)
+    s.variadic = r->flag(bytes)
+    if r->flag(bytes) {
+        let count: u32 = r->word(bytes)
+        let start = u32(p.records.len())
+        for _ in 0..<count {
+            let v: ?abi::Value = r->maybe_abi_value(bytes, mut p)
+            p.records->push(v)
+        }
+        s.records = Run<?abi::Value>{ start: start, count: count }
+        s.record_result = r->maybe_abi_value(bytes, mut p)
+    }
+    if flat && r.at != end {
+        panic("wrong shape length in selection fixture")
+    }
+    let id = u32(p.rows.len())
+    p.rows->push(s)
+    return id
+}
+
+fn (r: mut Reader)->shapes(bytes: []u8, p: mut Prototypes, out: mut List<u32>) {
+    let count: u32 = r->word(bytes)
+    for _ in 0..<count {
+        out->push(r->shape(bytes, mut p, true))
+    }
+}
+
+fn (n: mut Node)->site(bytes: []u8, p: mut Payloads) SiteId {
+    return n.meta->site(bytes, mut p)
+}
+
+fn (n: mut Node)->maybe_site(bytes: []u8, p: mut Payloads) ?SiteId {
+    return n.meta->maybe_site(bytes, mut p)
+}
+
+fn (n: mut Node)->call(
+    bytes: []u8,
+    f: mut BackendFixture,
+    callee: u32,
+    prototype: ?u32,
+    has_site: bool,
+) CallId {
+    let args: Run<ValueId> = n->run_values(bytes, mut f.payloads)
+    let site: ?SiteId
+    if has_site {
+        site = n->maybe_site(bytes, mut f.payloads)
+    } else {
+        site = null
+    }
+    return f.payloads->add_call(
+        CallRow{ callee: callee, args: args, prototype: prototype, site: site },
+    )
+}
+
+fn (n: mut Node)->op(bytes: []u8, f: mut BackendFixture) Op {
+    let tag: u32 = n.meta->word(bytes)
+    match tag {
+        0 => return Op.Iconst{ bits: n.meta->wide(bytes) }
+        1 => return Op.Fconst{ bits: n.meta->wide(bytes) }
+        2 => return Op.SlotAddr{ slot: n.meta->id<SlotKey>(bytes) }
+        3 => return Op.PtrAdd{ pair: n->pair(bytes) }
+        4 => return Op.Load{ pointer: n->value(bytes) }
+        5 => return Op.Store{ pointer: n->value(bytes), value: n->value(bytes) }
+        6 => {
+            return Op.MemCopy{
+                dest: n->value(bytes),
+                source: n->value(bytes),
+                bytes: n.meta->word(bytes),
+                snapshot: n.meta->flag(bytes),
+            }
+        }
+        7 => {
+            return Op.MemFill{
+                dest: n->value(bytes),
+                byte: n->value(bytes),
+                bytes: n.meta->word(bytes),
+            }
+        }
+        8 => return Op.SymAddr{ ordinal: n.meta->word(bytes) }
+        9 => return Op.ImportAddr{ ordinal: n.meta->word(bytes) }
+        10 => return Op.WitnessAddr{ ordinal: n.meta->word(bytes) }
+        11 => return Op.OutlineAddr{ ordinal: n.meta->word(bytes) }
+        12 => return Op.ClosureAddr{ ordinal: n.meta->word(bytes) }
+        13 => return Op.EntryAddr{ ordinal: n.meta->word(bytes) }
+        14 => {
+            let code: ValueId = n->value(bytes)
+            let prototype: u32 = n.meta->shape(bytes, mut f.shapes, false)
+            return Op.CallIndirect{ code: code, call: n->call(bytes, mut f, 0, prototype, true) }
+        }
+        15 => return Op.Pnull
+        16 => return Op.Select{ cond: n->value(bytes), yes: n->value(bytes), no: n->value(bytes) }
+        17 => return Op.DataAddr{ bytes: n.meta->data(bytes, mut f.payloads) }
+        18 => return Op.StaticAddr{ data: n.meta->static_row(bytes, mut f.payloads) }
+        19 => return Op.Lifetime{ slot: n.meta->id<SlotKey>(bytes), live: n.meta->flag(bytes) }
+        20 => {
+            let callee: u32 = n.meta->word(bytes)
+            return Op.RuntimeCall{ call: n->call(bytes, mut f, callee, null, false) }
+        }
+        21 => {
+            let callee: u32 = n.meta->word(bytes)
+            let prototype: u32 = n.meta->shape(bytes, mut f.shapes, false)
+            return Op.ForeignCall{ call: n->call(bytes, mut f, callee, prototype, true) }
+        }
+        22 => {
+            let callee: u32 = n.meta->word(bytes)
+            return Op.Call{ call: n->call(bytes, mut f, callee, null, true) }
+        }
+        23 => return Op.CallLane{ call: n->value(bytes), lane: u8(n.meta->word(bytes)) }
+        24 => return Op.Convert{ value: n->value(bytes) }
+        25 => return Op.NumericConvert{ value: n->value(bytes), checked_at: n->maybe_block(bytes) }
+        26 => return Op.Bitcast{ value: n->value(bytes) }
+        27 => return Op.FloatSqrt{ value: n->value(bytes) }
+        28 => return Op.ByteSwap{ value: n->value(bytes) }
+        29 => {
+            return Op.Arithmetic{
+                kind: n.meta->arithmetic(bytes),
+                pair: n->pair(bytes),
+                checked_at: n->maybe_block(bytes),
+                overflow_at: n->maybe_block(bytes),
+            }
+        }
+        30 => return Op.Compare{ kind: n.meta->comparison(bytes), pair: n->pair(bytes) }
+        _ => panic("unknown op tag in selection fixture")
+    }
+}
+
+fn (n: mut Node)->slice_check(bytes: []u8) SliceCheck {
+    return SliceCheck{
+        count: n->value(bytes),
+        start: n->maybe_value(bytes),
+        end: n->maybe_value(bytes),
+        stop: n->value(bytes),
+        inclusive: n.meta->flag(bytes),
+    }
+}
+
+fn (n: mut Node)->predicate(bytes: []u8) Predicate {
+    match n.meta->word(bytes) {
+        0 => return Predicate.Fits{ kind: n.meta->arithmetic(bytes), pair: n->pair(bytes) }
+        1 => return Predicate.Nonzero{ value: n->value(bytes) }
+        2 => return Predicate.Conversion{ value: n->value(bytes), to: n.meta->lane(bytes) }
+        3 => return Predicate.UnsignedLimit{ value: n->value(bytes), bound: n.meta->wide(bytes) }
+        4 => return Predicate.Index{ pair: n->pair(bytes) }
+        5 => return Predicate.Slice{ bounds: n->slice_check(bytes) }
+        6 => return Predicate.ByteOrder{ count: n->value(bytes), width: u8(n.meta->word(bytes)) }
+        _ => panic("unknown predicate tag in selection fixture")
+    }
+}
+
+fn (n: mut Node)->panic_row(bytes: []u8, p: mut Payloads) PanicId {
+    let site: SiteId = n->site(bytes, mut p)
+    let reason: PanicReason
+    match n.meta->word(bytes) {
+        0 => reason = PanicReason.Message{ text: n.meta->data(bytes, mut p) }
+        1 => {
+            reason = PanicReason.InlineMessage{
+                text: n.meta->data(bytes, mut p),
+                name: n.meta->data(bytes, mut p),
+                caller: n->site(bytes, mut p),
+            }
+        }
+        2 => reason = PanicReason.Dynamic{ address: n->value(bytes) }
+        3 => reason = PanicReason.Index{ pair: n->pair(bytes) }
+        4 => reason = PanicReason.Slice{ bounds: n->slice_check(bytes) }
+        5 => {
+            reason = PanicReason.ByteOrder{ count: n->value(bytes), width: u8(n.meta->word(bytes)) }
+        }
+        _ => panic("unknown panic reason in selection fixture")
+    }
+    return p->add_panic(PanicRow{ site: site, reason: reason })
+}
+
+fn (n: mut Node)->term(bytes: []u8, p: mut Payloads) Term {
+    match n.meta->word(bytes) {
+        0 => return Term.Jump{ to: n->block(bytes), args: n->run_values(bytes, mut p) }
+        1 => return Term.Branch{ cond: n->value(bytes), yes: n->block(bytes), no: n->block(bytes) }
+        2 => {
+            return Term.Switch{
+                value: n->value(bytes),
+                keys: n->run_keys(bytes, mut p),
+                targets: n->run_blocks(bytes, mut p),
+            }
+        }
+        3 => {
+            let pred: Predicate = n->predicate(bytes)
+            return Term.Check{
+                pred: p->add_check(pred),
+                success: n->block(bytes),
+                failure: n->block(bytes),
+                fatal: n.meta->flag(bytes),
+            }
+        }
+        4 => return Term.Ret{ value: n->maybe_value(bytes) }
+        5 => return Term.RetLanes{ values: n->run_values(bytes, mut p) }
+        6 => return Term.Panic{ payload: n->panic_row(bytes, mut p) }
+        _ => panic("unknown terminator tag in selection fixture")
+    }
+}
+
+fn (n: mut Node)->item(bytes: []u8) ItemBounds {
+    let pointer: ValueId = n->value(bytes)
+    let guard: BlockId = n->block(bytes)
+    let stride: u32 = n.meta->word(bytes)
+    let backing: Backing
+    match n.meta->word(bytes) {
+        0 => backing = Backing.Array{ count: n.meta->word(bytes) }
+        1 => {
+            backing = Backing.Descriptor{
+                base: n->value(bytes),
+                count: n.meta->word(bytes),
+                items: n.meta->word(bytes),
+            }
+        }
+        2 => backing = Backing.Lanes{ items: n->value(bytes), count: n->value(bytes) }
+        _ => panic("unknown item bounds in selection fixture")
+    }
+    return ItemBounds{ pointer: pointer, guard: guard, stride: stride, backing: backing }
+}
+
+pub enum FixtureError implements std::Equality, std::Error {
+    BadMagic,
+    Trailing,
+}
+
+/// Read a `KSM` file's bytes. The fixture keeps them; its graph and
+/// payloads are rebuilt from them.
+pub fn (f: mut BackendFixture)->read(input: own String) !FixtureError {
+    f.g->reset()
+    f.payloads->reset()
+    f.shapes->clear()
+    f.emitted->clear()
+    f.logical->clear()
+    f.imports->clear()
+    let all: []u8 = input
+    if all.len() < 4 || all[0] != 75 || all[1] != 83 || all[2] != 77 || all[3] != 1 {
+        return FixtureError.BadMagic
+    }
+    var outer = Reader{ at: 4 }
+    let graph: Run<u8> = outer->span(all)
+    f.selected = outer->span(all)
+    f.allocation = outer->span(all)
+    f.fragment = outer->span(all)
+    if outer.at != all.len() {
+        return FixtureError.Trailing
+    }
+    let bytes: []u8 = all[0..<graph.end()]
+    var r = Reader{ at: usize(graph.start) }
+    f.arch = r->word(bytes)
+    f.os = r->word(bytes)
+    f.libc = r->word(bytes)
+    f.key = r->span(bytes)
+    f.ordinal = r->word(bytes)
+    f.route = r->word(bytes)
+    let opt_arch: u32 = r->word(bytes)
+    let opt_os: u32 = r->word(bytes)
+    if opt_arch != f.arch || opt_os != f.os {
+        panic("selection fixture options name another target")
+    }
+    f.direct_code = r->flag(bytes)
+    f.release = r->flag(bytes)
+    f.schedule_float = r->flag(bytes)
+    f.read_seed = r->flag(bytes)
+    f.scope = r->span(bytes)
+    f.spelling = r->span(bytes)
+    r->wide(bytes)
+    // Bindings: private, copies, imports, callbacks, witnesses, outlines and
+    // closures by name, then the shapes, `pic` and `hosted`.
+    for _ in 0..<7 {
+        r->skip_names(bytes)
+    }
+    r->shapes(bytes, mut f.shapes, mut f.emitted)
+    r->shapes(bytes, mut f.shapes, mut f.logical)
+    r->shapes(bytes, mut f.shapes, mut f.imports)
+    r->flag(bytes)
+    r->flag(bytes)
+    f.visibility = r->word(bytes)
+    f.entry = r->shape(bytes, mut f.shapes, true)
+    match r->word(bytes) {
+        0 => f.g.trace = Trace.None
+        1 => {
+            let name: ?Run<u8>
+            if r->flag(bytes) {
+                name = r->data(bytes, mut f.payloads)
+            } else {
+                name = null
+            }
+            f.g.trace = Trace.Linked{ name: name }
+        }
+        2 => f.g.trace = Trace.Stop
+        _ => panic("unknown trace in selection fixture")
+    }
+    match r->word(bytes) {
+        0 => f.g.sanitizer = Sanitizer.None
+        1 => f.g.sanitizer = Sanitizer.Address
+        2 => f.g.sanitizer = Sanitizer.Thread
+        _ => panic("unknown sanitizer in selection fixture")
+    }
+    f.checks = r->flag(bytes)
+    f.g.checked = f.checks
+    f.g.compact_copies = r->flag(bytes)
+    let lines: u32 = r->word(bytes)
+    for _ in 0..<lines {
+        let inst = InstId{ index: r->word(bytes) }
+        let site: SiteId = r->site(bytes, mut f.payloads)
+        f.g->add_access(AccessLine{ inst: inst, site: site })
+    }
+    let lanes: u32 = r->word(bytes)
+    let blocks: u32 = r->word(bytes)
+    let insts: u32 = r->word(bytes)
+    let slots: u32 = r->word(bytes)
+    let items: u32 = r->word(bytes)
+    for _ in 0..<lanes {
+        f.g.lanes->push(r->lane(bytes))
+    }
+    for _ in 0..<blocks {
+        let start: u32 = r->word(bytes)
+        let count: u32 = r->word(bytes)
+        let params = Run<ValueId>{ start: r->word(bytes), count: r->word(bytes) }
+        let term: ?Term
+        if r->flag(bytes) {
+            var n: Node = r->node(bytes)
+            term = n->term(bytes, mut f.payloads)
+            n.finish()
+        } else {
+            term = null
+        }
+        f.g.blocks->push(
+            Basic{ insts: Run<Inst>{ start: start, count: count }, params: params, term: term },
+        )
+    }
+    if f.g.insts.len() < usize(insts) {
+        f.g.insts = List<Inst>.filled(usize(insts), Inst{ .. })
+    }
+    for i in 0..<usize(insts) {
+        let word: u32 = r->word(bytes)
+        let result: ?ValueId
+        if word != NO_VALUE {
+            result = ValueId{ index: word }
+        } else {
+            result = null
+        }
+        var n: Node = r->node(bytes)
+        let op: Op = n->op(bytes, mut f)
+        n.finish()
+        f.g.insts[i] = Inst{ result: result, op: op }
+    }
+    f.g.live_insts = usize(insts)
+    for _ in 0..<slots {
+        let size: u32 = r->word(bytes)
+        let alignment: u32 = r->word(bytes)
+        let flags: u32 = r->word(bytes)
+        let stored: u64 = r->wide(bytes)
+        f.g->add_slot(
+            SlotRow{
+                size: size,
+                alignment: alignment,
+                exposed: (flags & 1) != 0,
+                source: (flags & 2) != 0,
+                bounded: (flags & 4) != 0,
+                temporary_flag: (flags & 8) != 0,
+                stored: stored,
+                mode: u8(flags >> 8),
+            },
+        )
+    }
+    for _ in 0..<items {
+        var n: Node = r->node(bytes)
+        f.g->add_item(n->item(bytes))
+        n.finish()
+    }
+    if r.at != bytes.len() {
+        return FixtureError.Trailing
+    }
+    f.bytes = own input
+}

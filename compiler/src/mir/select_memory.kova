@@ -1,0 +1,1264 @@
+//! Selection's facts (use counts and sole users), sinking, the frame-value
+//! cache and address folding.
+
+import std
+import kova_selfhost::core
+
+// Facts.
+
+/// The values op `op` reads, into `out`, in operand order.
+fn op_values(p: core::Payloads, op: core::Op, out: mut List<ValueId>) {
+    out->clear()
+    match op {
+        core::Op.PtrAdd => out->append(op.pair[0..<2])
+        core::Op.Load => out->push(op.pointer)
+        core::Op.Store => {
+            out->push(op.pointer)
+            out->push(op.value)
+        }
+        core::Op.MemCopy => {
+            out->push(op.dest)
+            out->push(op.source)
+        }
+        core::Op.MemFill => {
+            out->push(op.dest)
+            out->push(op.byte)
+        }
+        core::Op.CallIndirect => {
+            out->push(op.code)
+            let call = op.call
+            out->append(p.values(p.call(call).args))
+        }
+        core::Op.Select => {
+            out->push(op.cond)
+            out->push(op.yes)
+            out->push(op.no)
+        }
+        core::Op.RuntimeCall => out->append(p.values(p.call(op.call).args))
+        core::Op.ForeignCall => out->append(p.values(p.call(op.call).args))
+        core::Op.Call => out->append(p.values(p.call(op.call).args))
+        core::Op.CallLane => out->push(op.call)
+        core::Op.Convert => out->push(op.value)
+        core::Op.NumericConvert => out->push(op.value)
+        core::Op.Bitcast => out->push(op.value)
+        core::Op.FloatSqrt => out->push(op.value)
+        core::Op.ByteSwap => out->push(op.value)
+        core::Op.Arithmetic => out->append(op.pair[0..<2])
+        core::Op.Compare => out->append(op.pair[0..<2])
+        _ => {}
+    }
+}
+
+fn slice_values(b: core::SliceCheck, out: mut List<ValueId>) {
+    out->push(b.count)
+    let start: ?ValueId = b.start
+    if start != null {
+        out->push(start)
+    }
+    let end: ?ValueId = b.end
+    if end != null {
+        out->push(end)
+    }
+    out->push(b.stop)
+}
+
+/// The values terminator `t` reads, into `out`.
+fn term_values(p: core::Payloads, t: core::Term, out: mut List<ValueId>) {
+    out->clear()
+    match t {
+        core::Term.Jump => out->append(p.values(t.args))
+        core::Term.Branch => out->push(t.cond)
+        core::Term.Switch => out->push(t.value)
+        core::Term.Check => {
+            let pred: core::Predicate = p.check(t.pred)
+            match pred {
+                core::Predicate.Fits => out->append(pred.pair[0..<2])
+                core::Predicate.Nonzero => out->push(pred.value)
+                core::Predicate.Conversion => out->push(pred.value)
+                core::Predicate.UnsignedLimit => out->push(pred.value)
+                core::Predicate.Index => out->append(pred.pair[0..<2])
+                core::Predicate.Slice => slice_values(pred.bounds, mut out)
+                core::Predicate.ByteOrder => out->push(pred.count)
+            }
+        }
+        core::Term.Ret => {
+            let v: ?ValueId = t.value
+            if v != null {
+                out->push(v)
+            }
+        }
+        core::Term.RetLanes => out->append(p.values(t.values))
+        core::Term.Panic => {
+            let reason: core::PanicReason = p.panic_payload(t.payload).reason
+            match reason {
+                core::PanicReason.Dynamic => out->push(reason.address)
+                core::PanicReason.Index => out->append(reason.pair[0..<2])
+                core::PanicReason.Slice => slice_values(reason.bounds, mut out)
+                core::PanicReason.ByteOrder => out->push(reason.count)
+                _ => {}
+            }
+        }
+    }
+}
+
+fn sat_add(x: u8) u8 {
+    if x == u8.MAX {
+        return x
+    }
+    return x + 1
+}
+
+/// How often each core value is read and, for one read once, by what.
+fn (s: mut Selector)->scan(g: core::Graph, p: core::Payloads, indexes: bool) {
+    let nv = g.lane_rows().len()
+    fill_list(mut s.uses, nv, 0)
+    fill_list(mut s.user, nv, 0)
+    s.indexed->clear()
+    if indexes {
+        fill_list(mut s.indexed, nv, 0)
+    }
+    let blocks: []core::Basic = g.block_rows()
+    for n in 0..<blocks.len() {
+        let t: ?core::Term = blocks[n].term
+        if t == null {
+            continue
+        }
+        for k in usize(blocks[n].insts.start)..<blocks[n].insts.end() {
+            let op: core::Op = g.inst_rows()[k].op
+            op_values(p, op, mut s.visit)
+            for v in s.visit {
+                s.uses[usize(v.index)] = sat_add(s.uses[usize(v.index)])
+                s.user[usize(v.index)] = u32(k)
+            }
+            if indexes {
+                match op {
+                    core::Op.PtrAdd => {
+                        if op.pair[0] != op.pair[1] {
+                            let at = usize(op.pair[1].index)
+                            s.indexed[at] = sat_add(s.indexed[at])
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        term_values(p, t, mut s.visit)
+        for v in s.visit {
+            s.uses[usize(v.index)] = sat_add(s.uses[usize(v.index)])
+            s.user[usize(v.index)] = USER_TERM | u32(n)
+        }
+    }
+    s.facts = true
+}
+
+/// The sole user of `v`, if it reads `v` once.
+fn (s: Selector).sole(v: ValueId) ?u32 {
+    if s.uses[usize(v.index)] == 1 {
+        return s.user[usize(v.index)]
+    }
+    return null
+}
+
+/// Whether `user` comes after instruction `from` of core block `block` in the
+/// same MIR block, and if so whether an effect comes between them.
+fn reach(g: core::Graph, p: core::Payloads, block: BlockId, from: usize, user: u32) ?bool {
+    var n = usize(block.index)
+    var k = from + 1
+    var effect = false
+    var steps: usize = 0
+    for {
+        let b: core::Basic = g.block_rows()[n]
+        for k < b.insts.end() {
+            if u32(k) == user {
+                return effect
+            }
+            steps += 1
+            if steps > WINDOW {
+                return null
+            }
+            match p.effect_of(g.inst_rows()[k].op) {
+                core::Effect.Pure, core::Effect.Read => {}
+                _ => effect = true
+            }
+            k += 1
+        }
+        if user == (USER_TERM | u32(n)) {
+            return effect
+        }
+        let t: core::Term = last_term(g, n)
+        match t {
+            core::Term.Check => {
+                n = usize(t.success.index)
+                k = usize(g.block_rows()[n].insts.start)
+            }
+            _ => return null
+        }
+    }
+}
+
+fn (s: Selector).compare_of(g: core::Graph, v: ValueId) ?IntComparison {
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return null
+    }
+    match op {
+        core::Op.Compare => return IntComparison{ op: op.kind, pair: op.pair }
+        _ => return null
+    }
+}
+
+/// The one reader of compare `of`'s bool, if it takes it as a compare.
+fn (s: Selector).flags_reader(g: core::Graph, of: usize) ?u32 {
+    let v: ValueId = g.inst_rows()[of].result ?? NO_RESULT
+    let user: ?u32 = s.sole(v)
+    if user == null {
+        return null
+    }
+    var takes = false
+    if (user & USER_TERM) != 0 {
+        let t: core::Term = last_term(g, usize(user & ~USER_TERM))
+        match t {
+            core::Term.Branch => takes = t.cond == v
+            _ => {}
+        }
+    } else {
+        let op: core::Op = op_of(g, user)
+        match op {
+            core::Op.Select => takes = op.cond == v && op.yes != v && op.no != v
+            core::Op.Compare => {
+                takes = (
+                    op.pair[0] == v
+                    && (op.kind == core::Comparison.Eq || op.kind == core::Comparison.Ne)
+                    && s.bool_literal(g, op.pair[1]) != null
+                )
+            }
+            _ => {}
+        }
+    }
+    if takes {
+        return user
+    }
+    return null
+}
+
+fn (s: Selector).reads_flags(
+    g: core::Graph,
+    p: core::Payloads,
+    block: BlockId,
+    from: usize,
+    of: usize,
+) bool {
+    let user: ?u32 = s.flags_reader(g, of)
+    if user == null {
+        return false
+    }
+    return reach(g, p, block, from, user) != null
+}
+
+/// Sinks integer compare `k` to the flags reader that reads its bool.
+fn (s: mut Selector)->sink_compare(
+    g: core::Graph,
+    p: core::Payloads,
+    block: BlockId,
+    k: usize,
+) bool {
+    let i: core::Inst = g.inst_rows()[k]
+    match i.op {
+        core::Op.Compare => {
+            if lane_float(g.lane(i.op.pair[0])) || !s.reads_flags(g, p, block, k, k) {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let r: ValueId = i.result ?? NO_RESULT
+    s.sinks[usize(r.index)] = Sink.Flags
+    return true
+}
+
+/// Sinks integer compare `k` to the select that reads its bool as an arm.
+fn (s: mut Selector)->sink_arm(g: core::Graph, p: core::Payloads, block: BlockId, k: usize) bool {
+    let i: core::Inst = g.inst_rows()[k]
+    let v: ValueId = i.result ?? NO_RESULT
+    let cmp: ?IntComparison = s.compare_of(g, v)
+    if cmp == null || lane_float(g.lane(cmp.pair[0])) {
+        return false
+    }
+    let user: ?u32 = s.sole(v)
+    if user == null || (user & USER_TERM) != 0 {
+        return false
+    }
+    let sel: core::Op = op_of(g, user)
+    match sel {
+        core::Op.Select => {
+            if sel.cond == v || (sel.yes != v && sel.no != v) || sel.yes == sel.no {
+                return false
+            }
+            let cond: ?IntComparison = s.compare_of(g, sel.cond)
+            if cond == null || lane_float(g.lane(cond.pair[0])) {
+                return false
+            }
+            if s.sole(sel.cond) != user || reach(g, p, block, k, user) == null {
+                return false
+            }
+        }
+        _ => return false
+    }
+    for o in cmp.pair {
+        if s.sunk(o) != Sink.None {
+            return false
+        }
+    }
+    s.sinks[usize(v.index)] = Sink.Arm
+    return true
+}
+
+fn pointer_of(op: core::Op) ValueId {
+    match op {
+        core::Op.Load => return op.pointer
+        _ => panic("a sunk load is a load")
+    }
+}
+
+/// Sinks load `k` to its sole user later in the same MIR block with no
+/// effect between them, where that user can read it as a memory operand.
+fn (s: mut Selector)->sink_load(
+    m: Func,
+    g: core::Graph,
+    p: core::Payloads,
+    block: BlockId,
+    k: usize,
+    frame: FrameValues,
+) bool {
+    let i: core::Inst = g.inst_rows()[k]
+    let v: ValueId = i.result ?? NO_RESULT
+    let ty: Lane = g.lane(v)
+    if lane_float(ty) {
+        return false
+    }
+    let pointer = pointer_of(i.op)
+    if s.uses[usize(v.index)] == 2 && bounds_count(g, p, block, k, v) {
+        s.sinks[usize(v.index)] = Sink.Memory
+        return true
+    }
+    let user: ?u32 = s.sole(v)
+    if user == null {
+        return false
+    }
+    let x: ?ValueId = s.rmw_of(m, g, p, block, k, user)
+    if x != null {
+        if !s.in_frame_cache(m, g, ty, pointer, frame) {
+            s.sinks[usize(v.index)] = Sink.Memory
+            s.sinks[usize(x.index)] = Sink.Rmw
+            return true
+        }
+    }
+    // Follow every reader that could take a compare's flags.
+    var read: u32 = user
+    for (read & USER_TERM) == 0 {
+        match op_of(g, read) {
+            core::Op.Compare => {
+                let next: ?u32 = s.flags_reader(g, usize(read))
+                if next == null {
+                    break
+                }
+                read = next
+            }
+            _ => break
+        }
+    }
+    let r: ?bool = reach(g, p, block, k, read)
+    if r == null || r {
+        return false
+    }
+    var reads = false
+    if (user & USER_TERM) != 0 {
+        let t: core::Term = last_term(g, usize(user & ~USER_TERM))
+        match t {
+            core::Term.Branch => reads = t.cond == v
+            _ => {}
+        }
+    } else {
+        let op: core::Op = op_of(g, user)
+        match op {
+            core::Op.Compare => {
+                reads = s.sunk(op.pair[0]) != Sink.Memory && s.sunk(op.pair[1]) != Sink.Memory
+            }
+            core::Op.Arithmetic => {
+                if op.checked_at == null && op.overflow_at == null {
+                    var kind_ok = false
+                    match op.kind {
+                        core::Arithmetic.Add,
+                        core::Arithmetic.BitAnd,
+                        core::Arithmetic.BitOr,
+                        core::Arithmetic.BitXor => kind_ok = true
+                        core::Arithmetic.Sub => kind_ok = op.pair[1] == v
+                        _ => {}
+                    }
+                    if kind_ok {
+                        var other = op.pair[0]
+                        if op.pair[0] == v {
+                            other = op.pair[1]
+                        }
+                        reads = (
+                            s.canonical_value(g, other, ty) == null && s.sunk(other) != Sink.Memory
+                        )
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !reads || s.in_frame_cache(m, g, ty, pointer, frame) {
+        return false
+    }
+    s.sinks[usize(v.index)] = Sink.Memory
+    return true
+}
+
+/// Whether a load of `ty` at `ptr` is forwarded from a store in this block,
+/// or of a flag slot.
+fn (s: Selector).in_frame_cache(
+    m: Func,
+    g: core::Graph,
+    ty: Lane,
+    ptr: ValueId,
+    frame: FrameValues,
+) bool {
+    let where: Addressed = s.address_of(m, g, ty, ptr, null)
+    let slot: ?SlotId = where.mem.slot
+    if slot == null {
+        return false
+    }
+    return frame.lookup(where.mem) != null || g.slot_rows()[usize(slot.index)].temporary_flag
+}
+
+/// The ALU operation at `user` load `k` is the first operand of, or either
+/// where it commutes, when only a store of its result to the load's own
+/// address reads it.
+fn (s: Selector).rmw_of(
+    m: Func,
+    g: core::Graph,
+    p: core::Payloads,
+    block: BlockId,
+    k: usize,
+    user: u32,
+) ?ValueId {
+    if (user & USER_TERM) != 0 {
+        return null
+    }
+    let v: ValueId = g.inst_rows()[k].result ?? NO_RESULT
+    let x: core::Op = op_of(g, user)
+    match x {
+        core::Op.Arithmetic => {
+            if x.checked_at != null || x.overflow_at != null {
+                return null
+            }
+            let first = x.pair[0] == v
+            match x.kind {
+                core::Arithmetic.Add,
+                core::Arithmetic.BitAnd,
+                core::Arithmetic.BitOr,
+                core::Arithmetic.BitXor => {}
+                core::Arithmetic.Sub => {
+                    if !first {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+            var other = x.pair[0]
+            if first {
+                other = x.pair[1]
+            }
+            if other == v || s.sunk(other) == Sink.Memory {
+                return null
+            }
+            let r: ValueId = g.inst_rows()[usize(user)].result ?? NO_RESULT
+            if g.lane(r) != g.lane(v) {
+                return null
+            }
+            let store: ?u32 = s.sole(r)
+            if store == null || (store & USER_TERM) != 0 {
+                return null
+            }
+            let st: core::Op = op_of(g, store)
+            match st {
+                core::Op.Store => {
+                    if st.value != r {
+                        return null
+                    }
+                    let ty: Lane = g.lane(v)
+                    let load = pointer_of(g.inst_rows()[k].op)
+                    if st.pointer != load {
+                        let from: Addressed = s.address_of(m, g, ty, load, null)
+                        let to: Addressed = s.address_of(m, g, ty, st.pointer, null)
+                        if (
+                            from.mem != to.mem
+                            || from.index != to.index
+                            || from.stride != null
+                            || to.stride != null
+                            || (from.mem.slot == null && from.base != to.base)
+                        ) {
+                            return null
+                        }
+                    }
+                    let e: ?bool = reach(g, p, block, k, store)
+                    if e == null || e {
+                        return null
+                    }
+                    return r
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+/// Whether load `v`, read twice, is the count of a bounds check later in its
+/// MIR block with no effect between, and the count its panic reports.
+fn bounds_count(g: core::Graph, p: core::Payloads, block: BlockId, k: usize, v: ValueId) bool {
+    var n = usize(block.index)
+    var next = k + 1
+    var steps: usize = 0
+    for {
+        let b: core::Basic = g.block_rows()[n]
+        for next < b.insts.end() {
+            steps += 1
+            if steps > WINDOW {
+                return false
+            }
+            match p.effect_of(g.inst_rows()[next].op) {
+                core::Effect.Pure, core::Effect.Read => {}
+                _ => return false
+            }
+            next += 1
+        }
+        let t: core::Term = last_term(g, n)
+        match t {
+            core::Term.Check => {
+                let pred: core::Predicate = p.check(t.pred)
+                match pred {
+                    core::Predicate.Index => {
+                        if pred.pair[1] == v && pred.pair[0] != v {
+                            if g.lane(pred.pair[0]) != g.lane(v) {
+                                return false
+                            }
+                            let pt: core::Term = last_term(g, usize(t.failure.index))
+                            match pt {
+                                core::Term.Panic => {
+                                    let reason: core::PanicReason = (
+                                        p.panic_payload(pt.payload).reason
+                                    )
+                                    match reason {
+                                        core::PanicReason.Index => {
+                                            return (
+                                                t.fatal
+                                                && reason.pair[1] == v
+                                                && reason.pair[0] != v
+                                            )
+                                        }
+                                        _ => return false
+                                    }
+                                }
+                                _ => return false
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                n = usize(t.success.index)
+                next = usize(g.block_rows()[n].insts.start)
+            }
+            _ => return false
+        }
+    }
+}
+
+// The frame-value cache.
+
+fn FrameValues.new() FrameValues {
+    let blank = FrameEntry{ memory: Memory{ ty: Lane.Bool, .. }, value: ValueId{ index: 0 } }
+    return FrameValues{
+        recent: [
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+            blank,
+        ],
+        ..
+    }
+}
+
+fn (f: mut FrameValues)->clear() {
+    f.occupied = 0
+    f.next = 0
+}
+
+fn (f: FrameValues).has(i: usize) bool {
+    return (f.occupied & (1 << u16(i))) != 0
+}
+
+fn (f: mut FrameValues)->forget(slot: SlotId) {
+    for i in 0..<16 {
+        if f.has(i) && f.recent[i].memory.slot == slot {
+            f.occupied &= ~(1 << u16(i))
+        }
+    }
+}
+
+fn (f: mut FrameValues)->store(dest: Memory, value: ValueId) {
+    for i in 0..<16 {
+        if !f.has(i) {
+            continue
+        }
+        let e: FrameEntry = f.recent[i]
+        if (
+            e.memory.slot == dest.slot
+            && i64(e.memory.offset) < i64(dest.offset) + i64(lane_bytes(dest.ty))
+            && i64(dest.offset) < i64(e.memory.offset) + i64(lane_bytes(e.memory.ty))
+        ) {
+            f.occupied &= ~(1 << u16(i))
+        }
+    }
+    f->remember(dest, value)
+}
+
+fn (f: mut FrameValues)->remember(memory: Memory, value: ValueId) {
+    f.recent[usize(f.next)] = FrameEntry{ memory: memory, value: value }
+    f.occupied |= 1 << u16(f.next)
+    f.next = (f.next + 1) & 15
+}
+
+fn (f: FrameValues).lookup(address: Memory) ?ValueId {
+    for i in 0..<16 {
+        if !f.has(i) {
+            continue
+        }
+        let e: FrameEntry = f.recent[i]
+        if (
+            address.slot == e.memory.slot
+            && address.offset == e.memory.offset
+            && lane_bytes(address.ty) == lane_bytes(e.memory.ty)
+        ) {
+            return e.value
+        }
+    }
+    return null
+}
+
+// Addresses.
+
+fn (s: Selector).strided(g: core::Graph, value: ValueId) ?Stride {
+    let op: ?core::Op = s.def(g, value)
+    if op == null {
+        return null
+    }
+    match op {
+        core::Op.Arithmetic => {
+            if op.kind != core::Arithmetic.Mul || op.checked_at != null {
+                return null
+            }
+            let stride: ?i32 = s.displacement(g, op.pair[1])
+            if stride == null || stride <= 0 {
+                return null
+            }
+            let most = s.rules.address.lea_shift
+            let shift = ctz64(u64(stride))
+            if shift > most {
+                return null
+            }
+            let odd = u64(stride) >> u64(shift)
+            if odd < 3 || !is_pow2(odd - 1) {
+                return null
+            }
+            let times = ctz64(odd - 1)
+            if times > most {
+                return null
+            }
+            return Stride{ mul: value, source: op.pair[0], times: times, shift: shift }
+        }
+        _ => return null
+    }
+}
+
+fn (s: Selector).index_only_of(m: Func, v: ValueId) bool {
+    return (
+        usize(v.index) < s.index_only.len()
+        && s.index_only[usize(v.index)]
+        && lane_bytes(m.types[usize(v.index)]) == 8
+    )
+}
+
+fn (s: Selector).address_index(m: Func, g: core::Graph, value: ValueId) Index {
+    let op: ?core::Op = s.def(g, value)
+    if op != null {
+        match op {
+            core::Op.Arithmetic => {
+                if op.kind == core::Arithmetic.Mul && op.checked_at == null {
+                    let stride: ?i32 = s.displacement(g, op.pair[1])
+                    if (
+                        stride != null
+                        && stride > 0
+                        && is_pow2(u64(stride))
+                        && ctz64(u64(stride)) <= s.rules.address.lea_shift
+                    ) {
+                        return Index{ value: op.pair[0], shift: ctz64(u64(stride)) }
+                    }
+                    if s.index_only_of(m, value) {
+                        let st: ?Stride = s.strided(g, value)
+                        if st != null {
+                            return Index{ value: value, shift: st.shift }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return Index{ value: value, .. }
+}
+
+/// A `ptr_add`'s offset as a displacement, or as an index.
+fn (s: Selector).lea_disp(g: core::Graph, value: ValueId) ?i32 {
+    return s.rules.arith.immediate(s.displacement(g, value))
+}
+
+fn (s: Selector).ptr_add_of(g: core::Graph, v: ValueId) ?[2]ValueId {
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return null
+    }
+    match op {
+        core::Op.PtrAdd => return op.pair
+        _ => return null
+    }
+}
+
+/// The address `ptr + offset` of an access of type `ty`.
+fn (s: Selector).address_of(
+    m: Func,
+    g: core::Graph,
+    ty: Lane,
+    ptr: ValueId,
+    offset: ?i32,
+) Addressed {
+    var addr = Memory{ ty: ty, offset: offset ?? 0, .. }
+    var base = ptr
+    // A field of a field: each displacement the address adds is the access's own.
+    for {
+        let pa: ?[2]ValueId = s.ptr_add_of(g, base)
+        if pa == null {
+            break
+        }
+        let d: ?i32 = s.displacement(g, pa[1])
+        if d == null {
+            break
+        }
+        let off: ?i32 = i32.checked(i64(addr.offset) + i64(d))
+        if off == null || !s.rules.address.fits_disp(off, ty) {
+            break
+        }
+        addr.offset = off
+        base = pa[0]
+    }
+    var index: ?ValueId = null
+    if g.sanitizer == core::Sanitizer.None {
+        let pa: ?[2]ValueId = s.ptr_add_of(g, base)
+        if pa != null && s.displacement(g, pa[1]) == null {
+            var idx: Index = s.address_index(m, g, pa[1])
+            var stride: ?Stride = null
+            if idx.shift == 0 && s.sinks.len() != 0 && !s.rules.address.lea_stride {
+                let st: ?Stride = s.strided(g, idx.value)
+                if st != null && s.rules.address.fits_index(st.shift, addr.offset, ty) {
+                    stride = st
+                }
+            }
+            if stride != null {
+                idx.shift = stride.shift
+            }
+            let indexed_disp = s.rules.address.index == IndexRule.Any
+            let fold_sub = (
+                indexed_disp && (!g.checked || (s.index_uses && s.uses[usize(pa[1].index)] == 1))
+            )
+            if stride == null && (fold_sub || idx.shift == 0) {
+                var value = idx.value
+                var outer = addr.offset
+                var subtracted = false
+                let depths: usize
+                if fold_sub {
+                    depths = 4
+                } else {
+                    depths = 1
+                }
+                for depth in 0..<depths {
+                    let sum: ?core::Op = s.def(g, value)
+                    if sum == null {
+                        break
+                    }
+                    let kind: core::Arithmetic
+                    let pair: [2]ValueId
+                    let checked: bool
+                    match sum {
+                        core::Op.Arithmetic => {
+                            kind = sum.kind
+                            pair = sum.pair
+                            checked = sum.checked_at != null
+                        }
+                        _ => break
+                    }
+                    if kind != core::Arithmetic.Add && !(fold_sub && kind == core::Arithmetic.Sub) {
+                        break
+                    }
+                    let lit: ?u64 = s.iconst(g, pair[1])
+                    if lit == null {
+                        break
+                    }
+                    let k = i64.wrap(lit)
+                    let single_add = (
+                        depth == 0 && kind == core::Arithmetic.Add && idx.shift == 0 && fits_i32(k)
+                    )
+                    let peel = (
+                        fold_sub && !checked && (!g.checked || s.uses[usize(value.index)] == 1)
+                    )
+                    if !peel && !single_add {
+                        break
+                    }
+                    var delta = k
+                    if kind == core::Arithmetic.Sub {
+                        delta = 0 -% k
+                    }
+                    delta = i64.wrap(u64.wrap(delta) << u64(idx.shift))
+                    let sum_outer: ?i32 = i32.checked(i64(outer) +% delta)
+                    if sum_outer == null {
+                        break
+                    }
+                    outer = sum_outer
+                    if !indexed_disp && outer != 0 {
+                        break
+                    }
+                    value = pair[0]
+                    subtracted = subtracted || kind == core::Arithmetic.Sub
+                    if subtracted || single_add {
+                        idx.value = value
+                        addr.offset = outer
+                    }
+                    if !peel {
+                        break
+                    }
+                }
+            }
+            if s.rules.address.fits_index(idx.shift, addr.offset, ty) {
+                index = idx.value
+                addr.index_shift = idx.shift
+                base = pa[0]
+                if stride != null {
+                    return Addressed{ mem: addr, base: base, index: index, stride: stride }
+                }
+            }
+        }
+    }
+    let op: ?core::Op = s.def(g, base)
+    if op != null && g.sanitizer == core::Sanitizer.None && index == null {
+        match op {
+            core::Op.SlotAddr => {
+                // Frame accesses use their own slot.
+                let size = g.slot_rows()[usize(op.slot.index)].size
+                if addr.offset >= 0 && u64(addr.offset) + u64(lane_bytes(ty)) <= u64(size) {
+                    addr.slot = op.slot
+                }
+            }
+            _ => {}
+        }
+    }
+    return Addressed{ mem: addr, base: base, index: index, .. }
+}
+
+/// The index register of an address with a stride: one `lea` of its source,
+/// shared by the accesses after it in its block.
+fn (s: mut Selector)->stride_index(m: mut Func, st: Stride) ValueId {
+    let at = usize(st.mul.index)
+    if at < s.strides.len() {
+        let kept: ?StrideKept = s.strides[at]
+        if kept != null && kept.block == s.block {
+            return kept.value
+        }
+    }
+    let v = s.temp(mut m, word_lane())
+    s.add2(mut m, Op.Lea{ shift: st.times }, in_reg(st.source), in_reg(st.source), in_reg(v), 0)
+    if s.strides.len() <= at {
+        for s.strides.len() < s.core_values {
+            s.strides->push(null)
+        }
+    }
+    s.strides[at] = StrideKept{ value: v, block: s.block }
+    return v
+}
+
+fn (s: mut Selector)->memory_operand(m: mut Func, g: core::Graph, v: ValueId) Operands {
+    let pointer = pointer_of(op_of(g, s.defs[usize(v.index)]))
+    let where: Addressed = s.address_of(m, g, g.lane(v), pointer, null)
+    var o = Operands{ mem: u32(m.memories.len()), uses: [no_operand(), no_operand()], n: 0 }
+    m.memories->push(where.mem)
+    if where.mem.slot == null {
+        o.uses[o.n] = in_reg(where.base)
+        o.n += 1
+    }
+    let index: ?ValueId = where.index
+    if index != null {
+        let st: ?Stride = where.stride
+        if st != null {
+            o.uses[o.n] = in_reg(s->stride_index(mut m, st))
+        } else {
+            o.uses[o.n] = in_reg(index)
+        }
+        o.n += 1
+    }
+    return o
+}
+
+/// The constant a store writes from the instruction itself.
+fn (s: Selector).store_immediate(g: core::Graph, ty: Lane, v: ValueId) ?i32 {
+    if g.sanitizer != core::Sanitizer.None || lane_float(ty) || usize(v.index) >= s.defs.len() {
+        return null
+    }
+    if s.rules.zero_register {
+        if s.is_zero(g, v) {
+            return 0
+        }
+        return null
+    }
+    if !s.rules.store_immediate {
+        return null
+    }
+    let bits: ?i64 = s.canonical_value(g, v, ty)
+    if bits == null {
+        return null
+    }
+    if lane_bytes(ty) == 8 {
+        return i32.checked(bits)
+    }
+    return i32.wrap(bits)
+}
+
+fn (s: mut Selector)->select_memory(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    ty: Lane,
+    ptr: ValueId,
+    offset: ?i32,
+    value: ?ValueId,
+    dst: ?Operand,
+    frame: mut FrameValues,
+) {
+    if value != null && s.sunk(value) == Sink.Rmw {
+        s->select_rmw(mut m, g, value, mut frame)
+        return
+    }
+    if g.sanitizer != core::Sanitizer.None {
+        s.access(mut m, g, value != null, ptr, lane_bytes(ty), null)
+    }
+    let where: Addressed = s.address_of(m, g, ty, ptr, offset)
+    var addr = where.mem
+    let index: ?ValueId
+    let st: ?Stride = where.stride
+    if st != null {
+        index = s->stride_index(mut m, st)
+    } else {
+        index = where.index
+    }
+    if g.sanitizer == core::Sanitizer.None {
+        if value != null {
+            if addr.slot != null {
+                frame->store(addr, value)
+            } else {
+                frame->clear()
+            }
+        } else if addr.slot != null {
+            let known: ?ValueId = frame.lookup(addr)
+            let d: ?Operand = dst
+            if known != null {
+                s->convert_copy(mut m, g, ty, known, d)
+                return
+            }
+            frame->remember(addr, (d ?? no_operand()).value)
+        }
+    }
+    var uses: [3]Operand = [no_operand(), no_operand(), no_operand()]
+    var n: usize = 0
+    if value != null {
+        let k: ?i32 = s.store_immediate(g, ty, value)
+        if k != null {
+            addr.imm = k
+        } else {
+            uses[n] = in_reg(value)
+            n += 1
+        }
+    }
+    if addr.slot == null {
+        uses[n] = in_reg(where.base)
+        n += 1
+    }
+    if index != null {
+        uses[n] = in_reg(index)
+        n += 1
+    }
+    if value != null {
+        s.add(mut m, Op.Store{ mem: addr }, uses[0..<n], dst, 0)
+    } else {
+        s.add(mut m, Op.Load{ mem: addr }, uses[0..<n], dst, 0)
+    }
+}
+
+/// The sanitizer's hook for a native access through a pointer: `bulk` the
+/// count's value for a bulk one.
+fn (s: Selector).access(
+    m: mut Func,
+    g: core::Graph,
+    write: bool,
+    ptr: ValueId,
+    size: u8,
+    bulk: ?ValueId,
+) {
+    let op: ?core::Op = s.def(g, ptr)
+    if op != null {
+        match op {
+            core::Op.SlotAddr => {
+                if !g.slot_rows()[usize(op.slot.index)].exposed {
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    if bulk == null {
+        s.add1(
+            mut m,
+            Op.SanitizerAccess{ write: write, size: size },
+            s.c_arg(0, ptr),
+            null,
+            s.env().call_clobbers,
+        )
+    } else {
+        s.add2(
+            mut m,
+            Op.SanitizerAccess{ write: write, size: null },
+            s.c_arg(0, ptr),
+            s.c_arg(1, bulk),
+            null,
+            s.env().call_clobbers,
+        )
+    }
+}
+
+/// A store of an ALU result written in place.
+fn (s: mut Selector)->select_rmw(m: mut Func, g: core::Graph, v: ValueId, frame: mut FrameValues) {
+    let x: core::Op = op_of(g, s.defs[usize(v.index)])
+    let pair: [2]ValueId
+    let kind: Alu
+    match x {
+        core::Op.Arithmetic => {
+            pair = x.pair
+            kind = alu_kind(x.kind)
+        }
+        _ => panic("a store written in place stores an ALU result")
+    }
+    let k: usize
+    if s.sunk(pair[0]) == Sink.Memory {
+        k = 0
+    } else {
+        k = 1
+    }
+    let other = pair[1 - k]
+    var rule = s.rules.logical
+    if kind == Alu.Add || kind == Alu.Sub {
+        rule = s.rules.arith
+    }
+    let imm: ?i32 = rule.immediate(s.displacement(g, other))
+    let o: Operands = s->memory_operand(mut m, g, pair[k])
+    let mem: Memory = m.memories[usize(o.mem)]
+    let slot: ?SlotId = mem.slot
+    if slot != null {
+        frame->forget(slot)
+    } else {
+        frame->clear()
+    }
+    var uses: [3]Operand = [no_operand(), no_operand(), no_operand()]
+    let n: usize
+    if imm == null {
+        uses[0] = in_reg(other)
+        n = 1
+    } else {
+        n = 0
+    }
+    for j in 0..<o.n {
+        uses[n + j] = o.uses[j]
+    }
+    s.add(mut m, Op.AluRmw{ kind: kind, mem: o.mem, imm: imm }, uses[0..<(n + o.n)], null, 0)
+}
+
+fn alu_kind(op: core::Arithmetic) Alu {
+    match op {
+        core::Arithmetic.Add => return Alu.Add
+        core::Arithmetic.Sub => return Alu.Sub
+        core::Arithmetic.BitAnd => return Alu.BitAnd
+        core::Arithmetic.BitOr => return Alu.BitOr
+        core::Arithmetic.BitXor => return Alu.BitXor
+        _ => panic("not an ALU operation")
+    }
+}
+
+// Folds.
+
+/// A shift by a constant below its type's width, or an inversion, which an
+/// ALU instruction can apply to its second operand.
+fn (s: Selector).operand_fold(g: core::Graph, m: Func, v: ?ValueId) ?Fold {
+    if v == null || usize(v.index) >= s.defs.len() {
+        return null
+    }
+    let op: ?core::Op = s.def(g, v)
+    if op == null {
+        return null
+    }
+    match op {
+        core::Op.Arithmetic => {
+            let ty: Lane = m.types[usize(v.index)]
+            let bits: u8
+            let signed: bool
+            match ty {
+                Lane.Int => {
+                    bits = ty.bits
+                    signed = ty.signed
+                }
+                _ => return null
+            }
+            let literal: ?u64 = s.iconst(g, op.pair[1])
+            if literal == null {
+                return null
+            }
+            if bits == 0 || bits > 64 {
+                return null
+            }
+            let ones = u64.MAX >> (64 - u64(bits))
+            let k = literal & ones
+            match op.kind {
+                core::Arithmetic.Shl => {
+                    if k < u64(bits) {
+                        return Fold{ value: op.pair[0], shift: Shift.Left, count: u8(k), .. }
+                    }
+                    return null
+                }
+                core::Arithmetic.Shr => {
+                    if k < u64(bits) {
+                        let shift: Shift
+                        if signed {
+                            shift = Shift.ArithmeticRight
+                        } else {
+                            shift = Shift.Right
+                        }
+                        return Fold{ value: op.pair[0], shift: shift, count: u8(k), .. }
+                    }
+                    return null
+                }
+                core::Arithmetic.BitXor => {
+                    if k == ones {
+                        return Fold{ value: op.pair[0], invert: true, .. }
+                    }
+                    return null
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+/// Whether to defer `v`, a fold, for an ALU use to read in place: it has one
+/// use. Records its block.
+fn (s: mut Selector)->defer_fold(g: core::Graph, p: core::Payloads, value: ?ValueId) bool {
+    let v: ValueId = value ?? NO_RESULT
+    if !s.facts {
+        s->scan(g, p, false)
+    }
+    if s.uses[usize(v.index)] != 1 {
+        return false
+    }
+    if s.folds.len() == 0 {
+        fill_list(mut s.folds, g.lane_rows().len(), NO_DEF)
+    }
+    s.folds[usize(v.index)] = s.block.index
+    return true
+}
+
+/// `kind` of `operands` in a shifted-register form: reading a fold deferred
+/// in this block in place, or a zero first operand of a subtraction as the
+/// zero register. Whether it selected one.
+fn (s: mut Selector)->select_shifted(
+    m: mut Func,
+    g: core::Graph,
+    kind: Alu,
+    operands: [2]ValueId,
+    dst: Operand,
+) bool {
+    var pair = operands
+    var fold: ?Fold = null
+    for k in [_]usize([1, 0]) {
+        if k == 0 && kind == Alu.Sub {
+            break
+        }
+        let v = pair[k]
+        if usize(v.index) >= s.folds.len() || s.folds[usize(v.index)] != s.block.index {
+            continue
+        }
+        let f: ?Fold = s.operand_fold(g, m, v)
+        if f == null {
+            panic("a deferred fold folds")
+        }
+        if f.invert && (kind == Alu.Add || kind == Alu.Sub) {
+            continue
+        }
+        let other = pair[1 - k]
+        if (
+            s.is_constant(g, other)
+            && !(kind == Alu.Sub && s.rules.zero_register && s.is_zero(g, other))
+        ) {
+            continue
+        }
+        if k == 0 {
+            pair = [pair[1], pair[0]]
+        }
+        fold = f
+        break
+    }
+    let zero_first = kind == Alu.Sub && s.rules.zero_register && s.is_zero(g, pair[0])
+    if fold == null && !zero_first {
+        return false
+    }
+    var f = Fold{ value: pair[1], .. }
+    if fold != null {
+        f = fold
+    }
+    let op = Op.AluShifted{
+        shifted: Shifted{ op: kind, shift: f.shift, count: f.count, invert: f.invert },
+    }
+    if zero_first {
+        s.add1(mut m, op, in_reg(f.value), dst, 0)
+    } else {
+        s.add2(mut m, op, in_reg(pair[0]), in_reg(f.value), dst, 0)
+    }
+    return true
+}
