@@ -4,7 +4,8 @@ source line, an accepted/rejected pair of bodies with locals, assignments and sc
 accepted/rejected pair of constants and bodies whose values are worked out, an
 accepted/rejected pair of calls of the file's functions, an accepted/rejected pair of
 bodies that move owned records, an accepted/rejected pair of operators declared on a
-record of the file, and a rejected package of dereferences and calls of `std::ptr`."""
+record of the file, an accepted/rejected pair of bodies with views, and a rejected
+package of dereferences and calls of `std::ptr`."""
 
 import argparse
 from pathlib import Path
@@ -392,6 +393,172 @@ fn after_abort() Res {
 fn main(io: std::Io) !std::IoError {
     try stdout::print(
         "${twice().peek()} ${branch(true, false).peek()} ${joined(true).peek()} ${either(true).peek()} ${unmarked().peek()} ${unmarked_used().peek()} ${returned().peek()} ${plain(1)} ${fresh().peek()} ${renewed().peek()} ${after_error(true).peek()} ${aborted(true)} ${after_abort().peek()}\\n",
+        io,
+    )
+}
+"""
+
+VIEWS_HEAD = LOCALS_HEAD + """struct Res implements std::Cleanup {}
+
+fn (_: mut Res)->cleanup() {}
+
+fn (_: Res).peek() u64 {
+    return 1
+}
+
+"""
+
+VIEWS = VIEWS_HEAD + """fn pick(n: u64, a: Res, b: Res) Res in a {
+    return a
+}
+
+fn second(n: u64, a: Res, b: Res) Res in b {
+    let v: Res = b
+    return v
+}
+
+fn chain(n: u64, a: Res) Res in a {
+    let v: Res = a
+    let w: Res = v
+    return w
+}
+
+fn either(first: bool, a: Res) Res in a {
+    let v: Res = a
+    if first {
+        return v
+    }
+    return a
+}
+
+fn look(n: u64, a: Res) u64 {
+    let v: Res = a
+    let w: Res = v
+    return n +% STEP
+}
+
+fn named() Res {
+    let g = Res{}
+    let v: Res = g
+    let w: Res = v
+    return g
+}
+
+fn renamed(first: bool) Res {
+    var g = Res{}
+    let v: Res = g
+    if first {
+        let w: Res = v
+    }
+    g = Res{}
+    return g
+}
+
+fn sibling(first: bool) Res {
+    var g = Res{}
+    let v: Res = g
+    if first {
+        g = Res{}
+    } else {
+        let w: Res = v
+    }
+    return g
+}
+
+fn main(io: std::Io) !std::IoError {
+    let r = Res{}
+    try stdout::print(
+        "${pick(1, r, r).peek()} ${second(1, r, r).peek()} ${chain(1, r).peek()} ${either(true, r).peek()} ${look(1, r)} ${named().peek()} ${renamed(true).peek()} ${sibling(false).peek()}\\n",
+        io,
+    )
+}
+"""
+
+VIEWS_REJECTED = VIEWS_HEAD + """fn other(n: u64, a: Res, b: Res) Res in b {
+    let v: Res = a
+    return v
+}
+
+fn wrong(n: u64, a: Res, b: Res) Res in a {
+    return b
+}
+
+fn owned(n: u64, a: Res) Res in a {
+    let g = Res{}
+    return g
+}
+
+fn fresh(n: u64, a: Res) Res in a {
+    return Res{}
+}
+
+fn through(n: u64, a: Res) Res in a {
+    let g = Res{}
+    let v: Res = g
+    return v
+}
+
+fn escape() Res {
+    let g = Res{}
+    let v: Res = g
+    return v
+}
+
+fn chained() Res {
+    let g = Res{}
+    let v: Res = g
+    let w: Res = v
+    return w
+}
+
+fn borrowed(n: u64, a: Res) Res {
+    let v: Res = a
+    return v
+}
+
+fn stored() Res {
+    let g = Res{}
+    let v: Res = g
+    var h = Res{}
+    h = v
+    return h
+}
+
+fn stored_own() Res {
+    let g = Res{}
+    let v: Res = g
+    var h = Res{}
+    h = own v
+    return h
+}
+
+fn given() u64 {
+    let g = Res{}
+    let v: Res = g
+    let h: Res = own v
+    return STEP
+}
+
+fn kept() u64 {
+    let g = Res{}
+    let v: Res = g
+    var w: Res = v
+    return STEP
+}
+
+fn branch(first: bool) Res {
+    let g = Res{}
+    let v: Res = g
+    if first {
+        return v
+    }
+    return g
+}
+
+fn main(io: std::Io) !std::IoError {
+    let r = Res{}
+    try stdout::print(
+        "${other(1, r, r).peek()} ${wrong(1, r, r).peek()} ${owned(1, r).peek()} ${fresh(1, r).peek()} ${through(1, r).peek()} ${escape().peek()} ${chained().peek()} ${borrowed(1, r).peek()} ${stored().peek()} ${stored_own().peek()} ${given()} ${kept()} ${branch(true).peek()}\\n",
         io,
     )
 }
@@ -1196,6 +1363,13 @@ def main():
         parent = args.scratch / dirname
         parent.mkdir(parents=True, exist_ok=True)
         (parent / 'operators.kova').write_text(text, encoding='utf-8')
+    # Views of owned locals and read-only parameters, and functions whose
+    # result is a view into a parameter; the rejected package has one escaping
+    # or moved view per body.
+    for dirname, text in (('views', VIEWS), ('views-reject', VIEWS_REJECTED)):
+        parent = args.scratch / dirname
+        parent.mkdir(parents=True, exist_ok=True)
+        (parent / 'views.kova').write_text(text, encoding='utf-8')
     # Each body has one error of a dereference or of a function of `std::ptr`
     # given values that are no raw pointers; a function that returns a value
     # is called by `main`, so each is reached.

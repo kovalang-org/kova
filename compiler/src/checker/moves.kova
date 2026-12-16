@@ -20,13 +20,16 @@
 //! implements `std::Cleanup` itself and has no copy (`Ownership.Owner`), so
 //! the errors' words about plain data and copies are that type's. Not in this
 //! slice, and left to the body's other steps: a part moved out of a local (a
-//! field or a variant's binding), views (a `let` given a place, which names
-//! it), loops and their passes, anonymous functions' captures, parameters
-//! taken `mut` or `own` and parameters of a record type, `own` where nothing
-//! is taken (each such `own` leaves the slice), a `let` declared without a
-//! value, the narrowing of optionals and the guard a `bool` local's test
-//! gives a move, and the move a diagnostic names as its cause, which no
-//! recorded row shows.
+//! field or a variant's binding), loops and their passes, anonymous
+//! functions' captures, parameters taken `mut` or `own` and a move out of a
+//! read-only parameter of a record type, `own` where nothing is taken (each
+//! such `own` leaves the slice), a `let` declared without a value, the
+//! narrowing of optionals and the guard a `bool` local's test gives a move,
+//! borrows (a move out of a place or an assignment to it while a view of it
+//! is read later, whose ended views `views.kova` records in each local's
+//! flow), and the move a diagnostic names as its cause, which no recorded row
+//! shows. A `let` given a place names it instead, and a view never moves
+//! (`views.kova`).
 
 import std
 import kova_selfhost::ast
@@ -72,6 +75,8 @@ struct Flow {
     /// Set when the value is moved on some path: the first move on the first
     /// path that moved it.
     moved: ?Move = null,
+    /// For a view: a place it lies in changed on some path, which ended it.
+    ended: bool = false,
 }
 
 /// The ends of the paths through an open `if` so far, and the state its
@@ -87,8 +92,8 @@ struct Branch {
     after: ?bool = null,
 }
 
-/// One saved flow is three words and a tag.
-const FLOW_BYTES: usize = 24
+/// One saved flow is three words, a tag and a flag.
+const FLOW_BYTES: usize = 32
 
 const BRANCH_BYTES: usize = 16
 
@@ -134,10 +139,12 @@ fn (m: mut MoveState)->declared(locals: usize) {
 
 /// What `a` and `b`, the flows at the ends of two paths, are where they meet.
 fn (a: Flow).join(b: Flow) Flow {
+    var out: Flow = b
     if a.moved != null {
-        return a
+        out.moved = a.moved
     }
-    return b
+    out.ended = a.ended || b.ended
+    return out
 }
 
 /// Start an `if` where `locals` are declared.
@@ -241,10 +248,20 @@ fn past_own(arena: ast::Arena, value: ast::ExprRef) ast::ExprRef {
 struct Taken {
     written: ast::ExprRef,
     into: Sink,
-    /// A `let`'s value: a place given it without `own` would be named, a
-    /// read-only view of it, and nothing would move.
-    names: bool,
+    to: To,
+    /// A `let` or a `var` from its keyword to its value's end; else empty.
+    span: checked::Span = checked::Span{ start: 0, end: 0 },
     errors: usize,
+}
+
+/// What holds a value in a moving position.
+enum To implements std::Equality {
+    /// A `let`: a place given it without `own` is named, a read-only view of
+    /// it, and nothing moves.
+    Let,
+    Var,
+    Assign,
+    Returned,
 }
 
 /// The record row of a type, if the file declares it.
@@ -337,16 +354,24 @@ fn (w: mut BodyWorkspace)->move_out(
         }
         return
     }
-    let place: bool
-    match value.kind {
-        checked::ExprKind.Local => place = true
-        _ => place = false
-    }
-    if t.names && mark == null && place {
-        // A `let` given a place names it, a read-only view of it, and
-        // nothing moves: no view is in this slice.
-        w.refused = "a `let` that names a place, a read-only view"
-        return BodyError.OutsideSlice
+    // A view is never moved: only a `let` can hold one, and `own` before
+    // it gives nothing up.
+    let lies: ?Lies = w.view_of(out, v)
+    if lies != null {
+        try w.view_moved(out, source, arena, input, t, v, lies, mut diagnostics)
+        if diagnostics.items.len() > t.errors || mark == null {
+            return
+        }
+        let x: String = owned_text(source, arena, mark)
+        diagnostics->add_edit(
+            source,
+            arena.expr(mark).start,
+            "own-new",
+            "`${x}` is a view, which is never given away, so nothing is given up here",
+            "remove `own`: `${x}`",
+            drop_own(source, arena, mark),
+        )
+        return
     }
     let inner: ast::ExprRef = past_own(arena, t.written).strip_parens(arena)
     var taken: bool = false
@@ -469,6 +494,7 @@ fn (w: mut BodyWorkspace)->take(
         w.refused = "`own` of a parameter"
         return BodyError.OutsideSlice
     }
+    w->end_views(decl)
     row.kind = checked::ExprKind.Moved{ local: local }
     row.intent.take = true
     out->set_expr(v, row)

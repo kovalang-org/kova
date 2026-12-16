@@ -1,0 +1,451 @@
+//! Views: a `let` given a place names it, a read-only view that moves
+//! nothing, and what each view lies in; and where a returned view lies,
+//! which the function's `in` names.
+//!
+//! A view lies in the places that own what it shows: `let v = g` lies in
+//! `g`, `let w = v` where `v` already does, and a read-only parameter is a
+//! view of what the caller owns. Each local's places are a range of one
+//! body-local list, so a view that lies in several places takes no storage
+//! of its own. A view is never moved: a `var` can't hold one, an assignment
+//! can't store one, and a function that returns an owner can't return one.
+//! A function whose result is marked `in p` returns only a view that lies
+//! in `p`.
+//!
+//! A change to a place a view lies in, a move out of it or an assignment
+//! to it, ends the view on that path: the view's flow (`moves.kova`) marks
+//! it, and an `if` joins the marks of its paths as it joins their moves.
+//! Reading a view that ended on a path to the read is the borrow error at
+//! the change, which names the view's last read: borrow checking reports
+//! it, and until then such a body leaves the slice. Not here either: a view
+//! of a part of a local or of an item, a `let` declared without a value,
+//! views of anything but whole locals and parameters of a record the file
+//! declares, and a `let` that names a place without its type written, which
+//! the check writes.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// What a view lies in.
+pub enum Within implements std::Equality {
+    /// A local or a parameter of the body, by its declaration index: the
+    /// owner the view holds borrowed.
+    Place {
+        local: u32,
+    },
+    /// A value that nothing names, written from `start` to `end`, which is
+    /// dropped at the end of its statement.
+    Temp {
+        start: u32,
+        end: u32,
+    },
+}
+
+/// A local's places, as rows `start..<start + count` of the body's list.
+pub struct Lies implements std::Equality {
+    start: u32 = 0,
+    count: u32 = 0,
+}
+
+/// One place is a tag and two words.
+const WITHIN_BYTES: usize = 12
+
+/// Bytes of places kept between bodies.
+const VIEW_KEEP_BYTES: usize = 16384
+
+/// The views of the body being checked.
+pub struct ViewState {
+    /// What each view lies in, a range per local.
+    rows: List<Within> = List<Within>.new(),
+}
+
+fn (v: mut ViewState)->reset() {
+    if v.rows.len() > VIEW_KEEP_BYTES / WITHIN_BYTES {
+        v.rows = List<Within>.new()
+    } else {
+        v.rows->clear()
+    }
+}
+
+/// Store `ws` as a local's places.
+fn (v: mut ViewState)->add(ws: []Within) Lies {
+    let start = u32(v.rows.len())
+    for x in ws {
+        v.rows->push(x)
+    }
+    return Lies{ start: start, count: u32(ws.len()) }
+}
+
+fn (v: ViewState).at(l: Lies) []Within in v {
+    return v.rows[usize(l.start)..<usize(l.start + l.count)]
+}
+
+/// How the binding of local `decl` holds its value, for the body's facts:
+/// the parameter `in` names is read where the caller's value is, any other
+/// read-only parameter or view of a record views it, and the rest own it.
+fn (w: BodyWorkspace).binding_mode(input: BodyInput, decl: usize) checked::Mode {
+    let l: LocalDecl = w.decls[decl]
+    if l.param && input.owner_type(l.type) {
+        if input.view == u32(decl) {
+            return checked::Mode.ReadPlace
+        }
+        return checked::Mode.ReadView
+    }
+    if l.lies.count != 0 {
+        return checked::Mode.ReadView
+    }
+    return checked::Mode.Value
+}
+
+/// The local `v` reads, by declaration index, if it is a read of one.
+fn (w: BodyWorkspace).read_of(out: checked::Bodies, v: checked::ExprId) ?usize {
+    let kind: checked::ExprKind = out.expr(v).kind
+    match kind {
+        checked::ExprKind.Local => return usize(kind.local)
+        _ => return null
+    }
+}
+
+/// What `v`, a checked value, lies in when it is a view: a read of a local
+/// that holds one. Null for any other value: an owner, a new value, or a
+/// parameter, which has the rules of a parameter.
+fn (w: BodyWorkspace).view_of(out: checked::Bodies, v: checked::ExprId) ?Lies {
+    let reads: ?usize = w.read_of(out, v)
+    if reads == null || w.decls[reads].lies.count == 0 {
+        return null
+    }
+    return w.decls[reads].lies
+}
+
+/// What `v`, the value `written`, lies in: what a view lies in, the place a
+/// local or a parameter is, or else the value itself, which nothing names.
+fn (w: mut BodyWorkspace)->within_of(
+    out: checked::Bodies,
+    arena: ast::Arena,
+    written: ast::ExprRef,
+    v: checked::ExprId,
+) Lies {
+    let lies: ?Lies = w.view_of(out, v)
+    if lies != null {
+        return lies
+    }
+    let reads: ?usize = w.read_of(out, v)
+    if reads != null {
+        return w.views->add([Within.Place{ local: u32(reads) }])
+    }
+    let x: ast::Expr = arena.expr(written.strip_parens(arena))
+    return w.views->add([Within.Temp{ start: x.start, end: x.end }])
+}
+
+/// What `ws` names, for a message: "`g`", "`a` or `b`".
+fn (w: BodyWorkspace).within_text(source: diag::Source, ws: []Within) String {
+    var out = ""
+    for k, x in ws {
+        if k > 0 {
+            out->append(" or ")
+        }
+        match x {
+            Within.Place => out->append("`${local_name(source, w.decls[usize(x.local)])}`")
+            Within.Temp => {
+                out->append(
+                    "`${source.text[usize(x.start)..<usize(x.end)]}`, a value that nothing names",
+                )
+            }
+        }
+    }
+    return out
+}
+
+/// The value written `t.written`, checked as `v` and given to a `let`
+/// without `own`, where it names a place of a value that moves: a local the
+/// function owns or a read-only parameter, which isn't a view already. The
+/// `let` holds that place until its last read, and nothing moves. Null for
+/// any other value, which moves or is copied as usual.
+fn (w: mut BodyWorkspace)->name_place(
+    out: checked::Bodies,
+    arena: ast::Arena,
+    input: BodyInput,
+    t: Taken,
+    v: checked::ExprId,
+) ?Lies {
+    if (
+        t.to != To.Let
+        || own_mark(arena, t.written) != null
+        || !input.owner_type(out.expr(v).type)
+        || w.view_of(out, v) != null
+    ) {
+        return null
+    }
+    let reads: ?usize = w.read_of(out, v)
+    if reads == null {
+        return null
+    }
+    return w.views->add([Within.Place{ local: u32(reads) }])
+}
+
+/// The place `written`, a view, names with `own` before it, where the
+/// function may take it: the view is a `let` of a place (`name_place`) that
+/// is a local the function owns. Null for any other.
+fn (w: BodyWorkspace).named_take(
+    source: diag::Source,
+    out: checked::Bodies,
+    v: checked::ExprId,
+) ?String {
+    let reads: ?usize = w.read_of(out, v)
+    if reads == null || !w.decls[reads].named {
+        return null
+    }
+    let first: Within = w.views.at(w.decls[reads].lies)[0]
+    match first {
+        Within.Place => {
+            let owner: LocalDecl = w.decls[usize(first.local)]
+            if owner.param || owner.lies.count != 0 {
+                return null
+            }
+            return "own ${local_name(source, owner)}"
+        }
+        _ => return null
+    }
+}
+
+/// The words of a fix where a value of `record`, which has no copy, is a
+/// view: no copy stands in for it.
+fn no_copy(record: String) String {
+    return "${diag::an(record)} has no copy, so no copy stands in for it: move what it is a view of instead"
+}
+
+/// `v`, the value written `t.written`, is a view that lies in `lies` and
+/// goes to `t.into`: a view is never moved, so only a `let` takes it. A
+/// `var`, an assignment and the result of a function that returns an owner
+/// can't.
+fn (w: BodyWorkspace).view_moved(
+    out: checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    t: Taken,
+    v: checked::ExprId,
+    lies: Lies,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    // The error is at the view, past `own`.
+    let e: ast::Expr = arena.expr(past_own(arena, t.written))
+    let inner: ast::Expr = arena.expr(past_own(arena, t.written).strip_parens(arena))
+    let x: String = source.text[usize(inner.start)..<usize(inner.end)]
+    let ws: []Within = w.views.at(lies)
+    let of: String = w.within_text(source, ws)
+    let record: ?HeldType = input.record_of(out.expr(v).type)
+    if record == null {
+        panic("a view of no record")
+    }
+    let fix: String = no_copy(source.spelling(record.name))
+    match t.to {
+        To.Let => {}
+        To.Var => {
+            // A `var` declared with the view: a `let` names it, with no word.
+            let decl: String = source.text[usize(t.span.start)..<usize(t.span.end)]
+            let at: usize = usize(inner.start - t.span.start)
+            let as_let: String
+            if decl[..<at].ends_with("own ") {
+                as_let = "let${decl[3..<(at - 4)]}${decl[at..]}"
+            } else {
+                as_let = "let${decl[3..]}"
+            }
+            diagnostics->add(
+                source,
+                e.start,
+                "view-var",
+                "`${x}` is a view of ${of}, and a `var` can't hold a view: a view is bound with `let`",
+                "bind it with `let`: `${as_let}`",
+            )
+        }
+        To.Assign => {
+            diagnostics->add(
+                source,
+                e.start,
+                "view-store",
+                "`${x}` is a view of ${of}, so it can't be moved ${into_text(source, t.into)}: only an owner can",
+                own fix,
+            )
+        }
+        To.Returned => {
+            // A view of a parameter is returned where the result names it.
+            var borrow: ?String = null
+            var places: usize = 0
+            for p in ws {
+                match p {
+                    Within.Place => {
+                        let l: LocalDecl = w.decls[usize(p.local)]
+                        if borrow == null && l.param && usize(p.local) < input.params.len() {
+                            borrow = local_name(source, l)
+                        }
+                    }
+                    _ => {}
+                }
+                places += 1
+            }
+            let given: ?String = w.named_take(source, out, v)
+            let words: String
+            if places == 1 && borrow != null {
+                words = "return a view: `${view_header(source, input, borrow)}`; or ${fix}"
+            } else if given != null {
+                words = "return the place itself, which gives it up: `return ${given[4..]}`; or ${fix}"
+            } else {
+                words = own fix
+            }
+            diagnostics->add(
+                source,
+                e.start,
+                "view-return",
+                "`${input.name}` returns an owner, and `${x}` is a view of ${of}",
+                own words,
+            )
+        }
+    }
+}
+
+/// The header of the function being checked, with its result marked `in
+/// view`, or with no `in`, as a fix writes it: `fn first(…) Res in a`.
+fn view_header(source: diag::Source, input: BodyInput, view: ?String) String {
+    let params: String
+    if input.params.len() > 0 {
+        params = "…"
+    } else {
+        params = ""
+    }
+    let result: ?checked::Type = input.result
+    if result == null {
+        panic("a view header of a function that returns nothing")
+    }
+    let head: String = "fn ${input.name}(${params}) ${input.type_text(source, result)}"
+    if view == null {
+        return head
+    }
+    return "${head} in ${view}"
+}
+
+/// `v`, the value of a `return` written `value`, in a function whose result
+/// is a view into its parameter `k`: the value lies there, in a literal,
+/// or nowhere it outlives. The `return`'s value where it does, else the
+/// body's error expression.
+fn (w: mut BodyWorkspace)->view_return(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    value: ast::ExprRef,
+    v: checked::ExprId,
+    k: u32,
+    diagnostics: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    if out.expr(v).type == checked::ERR {
+        return v
+    }
+    let inner: ast::Expr = arena.expr(value.strip_parens(arena))
+    let x: String = source.text[usize(inner.start)..<usize(inner.end)]
+    let lies: Lies = w->within_of(out, arena, value, v)
+    let p: String = local_name(source, w.decls[usize(k)])
+    let owner: String = view_header(source, input, null)
+    for i in 0..<usize(lies.count) {
+        let q: Within = w.views.rows[usize(lies.start) + i]
+        match q {
+            Within.Place => {
+                if q.local == k {
+                    continue
+                }
+                let l: LocalDecl = w.decls[usize(q.local)]
+                let name: String = local_name(source, l)
+                if l.param {
+                    let message: String
+                    if x == name {
+                        message = "`${input.name}` returns a view into `${p}`, and `${x}` is the parameter `${name}`"
+                    } else {
+                        message = "`${input.name}` returns a view into `${p}`, and `${x}` lies in the parameter `${name}`"
+                    }
+                    diagnostics->add(
+                        source,
+                        inner.start,
+                        "view-lies",
+                        own message,
+                        "name the parameter it lies in: `${view_header(source, input, name)}`; or return an owner, `${x}`, from `${owner}`",
+                    )
+                } else {
+                    let message: String
+                    if x == name {
+                        message = "`${input.name}` returns a view into `${p}`, and `${x}` is a value the function owns, which it drops as it returns"
+                    } else {
+                        message = "`${input.name}` returns a view into `${p}`, and `${x}` lies in `${name}`, which the function owns and drops as it returns"
+                    }
+                    diagnostics->add(
+                        source,
+                        inner.start,
+                        "view-lies",
+                        own message,
+                        "return an owner, `${x}`, from `${owner}`, without `in ${p}`",
+                    )
+                }
+                return w->err(mut out)
+            }
+            Within.Temp => {
+                // Every new value of this slice is a literal of a record
+                // with a `cleanup`, which no copy views.
+                let t: String = source.text[usize(q.start)..<usize(q.end)]
+                if t != x {
+                    w.refused = "a returned view of a part of a new value"
+                    return BodyError.OutsideSlice
+                }
+                match out.expr(v).kind {
+                    checked::ExprKind.StructLit => {}
+                    _ => {
+                        w.refused = "a returned view of a new value other than a literal"
+                        return BodyError.OutsideSlice
+                    }
+                }
+                let r: ?HeldType = input.record_of(out.expr(v).type)
+                if r == null {
+                    panic("a returned view of no record")
+                }
+                diagnostics->add(
+                    source,
+                    inner.start,
+                    "view-lies",
+                    "`${input.name}` returns a view into `${p}`, and `${x}` is a new value: a struct literal that owns nothing is returned as a view only where its type's fields are numbers, `bool`s, `String`s, optionals of them, or such structs or enums, and `${source.spelling(r.name)}` has a `cleanup`",
+                    "return an owner from `${owner}`, without `in ${p}`",
+                )
+                return w->err(mut out)
+            }
+        }
+    }
+    return v
+}
+
+/// A change to local `decl` on the path being checked: a move out of it or
+/// an assignment to it. Each view that lies in it ends here.
+fn (w: mut BodyWorkspace)->end_views(decl: usize) {
+    if w.moves.dead {
+        return
+    }
+    w.moves->declared(w.decls.len())
+    for i in 0..<w.decls.len() {
+        for p in w.views.at(w.decls[i].lies) {
+            if p == Within.Place{ local: u32(decl) } {
+                w.moves.flows[i].ended = true
+            }
+        }
+    }
+}
+
+/// A read of local `decl`, a view: one that ended on a path here is the
+/// borrow error at the change that ended it, which needs the view's last
+/// read, so the body is left to borrow checking.
+fn (w: mut BodyWorkspace)->read_view(decl: usize) !BodyError {
+    if w.moves.dead || w.decls[decl].lies.count == 0 {
+        return
+    }
+    w.moves->declared(w.decls.len())
+    if w.moves.flows[decl].ended {
+        w.refused = "a view read after a change to the place it lies in, which borrow checking reports"
+        return BodyError.OutsideSlice
+    }
+}

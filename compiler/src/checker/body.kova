@@ -41,6 +41,8 @@ pub struct BodyInput {
     pub params: List<checked::Type>,
     /// Null for a function that returns nothing.
     pub result: ?checked::Type,
+    /// The parameter its result is a view into, by index, as `in` names it.
+    pub view: ?u32 = null,
     /// The file's records, by name.
     pub empty_held_types: List<HeldType> = List<HeldType>.new(),
     /// The file's functions by name, with the line each is declared on: a
@@ -93,6 +95,10 @@ struct LocalDecl {
     value: ?ast::ExprRef = null,
     /// The call the first assignment to it that runs one runs.
     assigned_call: ?ast::ExprRef = null,
+    /// For a view, what it lies in.
+    lies: Lies = Lies{ .. },
+    /// A `let` of a place, which a fix gives away with `own` before it.
+    named: bool = false,
 }
 
 /// A block's statements so far: the pending rows from `base` up.
@@ -357,6 +363,9 @@ pub struct BodyWorkspace {
     warnings: diag::DiagnosticList = diag::DiagnosticList{ .. },
     seal: SealWork,
     moves: MoveState,
+    views: ViewState = ViewState{ .. },
+    /// How each binding holds its value, for the body's facts.
+    modes: List<checked::Mode> = List<checked::Mode>.new(),
     fold: FoldWork,
     /// The file's constants, worked out before its bodies.
     constants: Constants = Constants{ .. },
@@ -400,6 +409,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.args->reset(ARG_BYTES, CHECK_KEEP_BYTES)
     w.seal->reset()
     w.moves->reset()
+    w.views->reset()
     w.fold->reset()
     w.refused = ""
     w.unsealed = false
@@ -484,7 +494,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         return walked.error
     }
     // A warning's fix this slice doesn't write leaves the body outside it.
-    let warned: !BodyError = w->warn_unused(source, file.arena, mut diagnostics)
+    let warned: !BodyError = w->warn_unused(source, file.arena, input, mut diagnostics)
     if warned.error != null {
         w->abandon(mut out, mark, first_diag, mut diagnostics)
         return warned.error
@@ -500,7 +510,20 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     if erred || w.unsealed {
         facts = null
     } else {
-        facts = w.seal->body(mut out, root.stmts, locals, formals, input.result, input.fact_key)
+        w.modes->clear()
+        for i in 0..<w.decls.len() {
+            w.modes->push(w.binding_mode(input, i))
+        }
+        facts = w.seal->body(
+            mut out,
+            root.stmts,
+            locals,
+            formals,
+            input.result,
+            input.view,
+            w.modes,
+            input.fact_key,
+        )
     }
     let body: checked::BodyId = out->publish(
         checked::Body{
@@ -541,13 +564,29 @@ fn (w: mut BodyWorkspace)->walk(
 ) checked::Block!BodyError {
     match decl {
         ast::Decl.Func => {
+            // The slice's views are of records that move: a number, a `bool`
+            // or plain data returned from a function marked `in` has the
+            // existing compiler's other rules.
+            let k: ?u32 = input.view
+            if k != null {
+                let result: ?checked::Type = input.result
+                if (
+                    result == null
+                    || !input.owner_type(result)
+                    || !input.owner_type(input.params[usize(k)])
+                ) {
+                    w.refused = "a result marked `in` that isn't a view of a record that moves"
+                    return BodyError.OutsideSlice
+                }
+            }
             for i, param in decl.value.params {
                 if param.mode != null {
                     w.refused = "a parameter taken `mut` or `own`"
                     return BodyError.OutsideSlice
                 }
-                if !scalar(input.params[i]) && !input.plain_type(input.params[i]) {
-                    w.refused = "a parameter of a type other than an integer, a `bool` or a record of plain data"
+                // A read-only parameter of a record views what the caller owns.
+                if !input.local_type(input.params[i]) {
+                    w.refused = "a parameter of a type other than an integer, a `bool` or a record of plain data or that moves"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(
@@ -785,6 +824,22 @@ fn (w: mut BodyWorkspace)->statement(
                     w.refused = "an untyped local whose value runs a call"
                     return BodyError.OutsideSlice
                 }
+                // Nor does a place a `let` names or a view.
+                let x: ast::Expr = arena.expr(value.strip_parens(arena))
+                match x.kind {
+                    ast::ExprKind.Name => {
+                        let found: ?usize = w.find_local(source, source.spelling(x.kind.text))
+                        if (
+                            found != null
+                            && input.owner_type(w.decls[found].type)
+                            && (!l.mutable || w.decls[found].lies.count != 0)
+                        ) {
+                            w.refused = "a `let` or `var` of a place or a view with no type written, which the check writes"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    _ => {}
+                }
                 declared = null
             } else {
                 let spelled: String = written.text(source)
@@ -987,15 +1042,41 @@ fn (w: mut BodyWorkspace)->resume(
             )
         }
         CheckFrame.Ret => {
-            let taken = Taken{
-                written: frame.value,
-                into: Sink.Returned,
-                names: false,
-                errors: frame.errors,
+            let k: ?u32 = input.view
+            var returned: checked::ExprId = v
+            if k != null {
+                if own_mark(arena, frame.value) != null {
+                    w.refused = "`own` before the value a view's `return` gives"
+                    return BodyError.OutsideSlice
+                }
+                returned = try w->view_return(
+                    mut out,
+                    source,
+                    arena,
+                    input,
+                    frame.value,
+                    v,
+                    k,
+                    mut diagnostics,
+                )
+                // The caller borrows the view the `return` hands back.
+                if out.expr(returned).type != checked::ERR {
+                    var row: checked::Expr = out.expr(returned)
+                    row.intent.output = checked::OutputIntent.Borrow
+                    out->set_expr(returned, row)
+                }
+            } else {
+                let taken = Taken{
+                    written: frame.value,
+                    into: Sink.Returned,
+                    to: To.Returned,
+                    errors: frame.errors,
+                    ..
+                }
+                try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
             }
-            try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
             // A `return` of a value that failed is left out of the tree.
-            if out.expr(v).type != checked::ERR {
+            if out.expr(returned).type != checked::ERR {
                 let loc: checked::Loc = w.loc(source, frame.span.start)
                 w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
             }
@@ -1051,15 +1132,35 @@ fn (w: mut BodyWorkspace)->resume(
             if written == null {
                 panic("a local waiting for no value")
             }
+            let to: To
+            if l.mutable {
+                to = To.Var
+            } else {
+                to = To.Let
+            }
             let taken = Taken{
                 written: written,
                 into: Sink.Local{ name: l.name.spelling },
-                names: !l.mutable,
+                to: to,
+                span: checked::Span{ start: l.start, end: pending.end },
                 errors: pending.errors,
             }
-            try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
+            // A `let` given a place names it, and nothing moves; given a
+            // view, it is one too.
+            var lies: ?Lies = w->name_place(out, arena, input, taken, v)
+            let named: bool = lies != null
+            if lies == null {
+                try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
+                if !l.mutable {
+                    lies = w.view_of(out, v)
+                }
+            }
             try w->declare(mut out, source, input, l.name, ty, l.mutable, false, mut diagnostics)
             let k: usize = w.decls.len() - 1
+            if lies != null {
+                w.decls[k].lies = lies
+                w.decls[k].named = named
+            }
             w.decls[k].declared = LocalSpan{ start: l.start, end: pending.end }
             w.decls[k].short = pending.short
             w.decls[k].value = l.value
@@ -1103,11 +1204,13 @@ fn (w: mut BodyWorkspace)->resume(
                 let taken = Taken{
                     written: a.value,
                     into: Sink.Local{ name: named },
-                    names: false,
+                    to: To.Assign,
                     errors: a.errors,
+                    ..
                 }
                 try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
             }
+            w->end_views(usize(a.decl))
             if a.op == null {
                 // The local holds the new value on this path.
                 if !w.moves.dead {
@@ -1455,8 +1558,18 @@ fn (w: mut BodyWorkspace)->declare(
             )
         }
     }
+    // The parameter `in` names is the caller's value, reached by its
+    // address, so a view of it lies where that value does.
+    let in_formal: bool = param && input.view == u32(w.decls.len())
     let local: checked::LocalId = out->add_local(
-        checked::Local{ name: out->intern(name), type: ty, mutable: mutable, .. },
+        checked::Local{
+            name: out->intern(name),
+            type: ty,
+            mutable: mutable,
+            by_ref: in_formal,
+            read_only: in_formal,
+            ..
+        },
     )
     w.decls->push(
         LocalDecl{
@@ -1558,6 +1671,7 @@ fn missing_return(
 fn (w: mut BodyWorkspace)->warn_unused(
     source: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
     for i in 0..<w.decls.len() {
@@ -1618,7 +1732,7 @@ fn (w: mut BodyWorkspace)->warn_unused(
             if l.type == checked::ERR {
                 fix = "remove it, or name it `_` if the signature is fixed from outside"
             } else {
-                fix = "remove it, or name it `_` if the signature is fixed from outside: `_: ${try scalar_type_name(l.type)}`"
+                fix = "remove it, or name it `_` if the signature is fixed from outside: `_: ${input.type_text(source, l.type)}`"
             }
             w->warn(
                 source,
@@ -1750,6 +1864,15 @@ fn typed(name: String, ty: checked::Type, written: String) String {
 fn scalar_type_name(ty: checked::Type) String!BodyError {
     if !scalar(ty) {
         return BodyError.OutsideSlice
+    }
+    return number_name(ty)
+}
+
+/// The name of `ty`, a scalar or a record of the file, as the source writes it.
+fn (input: BodyInput).type_text(source: diag::Source, ty: checked::Type) String {
+    let r: ?HeldType = input.record_of(ty)
+    if r != null {
+        return source.spelling(r.name).clone()
     }
     return number_name(ty)
 }

@@ -4,6 +4,7 @@
 //! the existing compiler's fact builder for the statement and expression
 //! kinds this checker publishes; the pending ones are frames on one stack.
 
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::work
@@ -72,10 +73,12 @@ const KEEP_BYTES: usize = 16384
 
 pub struct SealWork {
     frames: work::Work<SealFrame>,
+    /// How each binding holds its value, kept between bodies.
+    modes: List<checked::Mode> = List<checked::Mode>.new(),
 }
 
 fn SealWork.new() SealWork {
-    return SealWork{ frames: work::Work<SealFrame>.new() }
+    return SealWork{ frames: work::Work<SealFrame>.new(), .. }
 }
 
 pub fn (w: SealWork).peak() usize {
@@ -84,11 +87,18 @@ pub fn (w: SealWork).peak() usize {
 
 fn (w: mut SealWork)->reset() {
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
+    if w.modes.len() > KEEP_BYTES {
+        w.modes = List<checked::Mode>.new()
+    }
 }
 
 struct Seal {
     mark: checked::FactMark,
     locals: checked::Run<checked::Local>,
+    /// How each binding holds its value.
+    modes: List<checked::Mode>,
+    /// How the result is handed back: a view marked `in` is borrowed.
+    result: checked::Mode,
     tail: ?checked::TailId = null,
     current: checked::OccId = checked::ROOT,
 }
@@ -111,9 +121,11 @@ fn (s: mut Seal)->close(out: mut checked::Bodies, id: checked::OccId) {
     s.current = out.fact_rows().open_parent(s.mark, id)
 }
 
-/// Only a record owns a value in the bodies this checker publishes.
-fn drops(local: checked::Local) bool {
-    return local.type.named_index() != null
+/// Only a record held as a value owns one in the bodies this checker
+/// publishes, which binding `i` drops: a view or a parameter only borrows it.
+fn (s: Seal).drops(out: checked::Bodies, i: u32) bool {
+    let local: checked::Local = out.local_run(s.locals)[usize(i)]
+    return s.modes[usize(i)] == checked::Mode.Value && local.type.named_index() != null
 }
 
 /// Whether `value` makes a value its destination owns: a new record, or one
@@ -235,25 +247,44 @@ fn (s: mut Seal)->owns(out: mut checked::Bodies, binding: u32) {
 
 /// Seal the body whose statements are `stmts`. Its locals are its bindings,
 /// formals first.
+/// A result marked `in` is a view, which the caller never drops.
+fn result_mode(view: ?u32) checked::Mode {
+    if view != null {
+        return checked::Mode.ReadView
+    }
+    return checked::Mode.Value
+}
+
 fn (w: mut SealWork)->body(
     out: mut checked::Bodies,
     stmts: checked::Run<checked::Stmt>,
     locals: checked::Run<checked::Local>,
     formals: u32,
     result: ?checked::Type,
+    view: ?u32,
+    modes: []checked::Mode,
     key: checked::FactKey,
 ) checked::FactsId {
     let base: usize = w.frames.len()
-    var s = Seal{ mark: out.fact_rows().mark(), locals: locals, .. }
+    var s = Seal{
+        mark: out.fact_rows().mark(),
+        locals: locals,
+        modes: mem::replace(mut w.modes, List<checked::Mode>.new()),
+        result: result_mode(view),
+        ..
+    }
+    s.modes->clear()
+    for mode in modes {
+        s.modes->push(mode)
+    }
     let root: checked::OccId = s->open(mut out, checked::Role.Root, null)
     for i in 0..<locals.count {
         let local: checked::Local = out.local_run(locals)[usize(i)]
-        let value = checked::ValueType{ source: local.type, .. }
+        let mode: checked::Mode = modes[usize(i)]
+        let value = checked::ValueType{ source: local.type, mode: mode }
         let id: checked::OccId = s->open(mut out, checked::Role.Binding, value)
-        if drops(local) {
-            out->fact_rows()->add_owner(
-                checked::BindingOwner{ binding: i, mode: checked::Mode.Value },
-            )
+        if s.drops(out, i) {
+            out->fact_rows()->add_owner(checked::BindingOwner{ binding: i, mode: mode })
         }
         out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: i })
         s->close(mut out, id)
@@ -345,9 +376,11 @@ fn (w: mut SealWork)->body(
     }
     let signature = checked::Signature{
         formals: checked::Range{ start: 0, len: formals },
-        result: checked::ValueType{ source: returned, .. },
+        result: checked::ValueType{ source: returned, mode: s.result },
+        in_formal: view,
         ..
     }
+    w.modes = mem::replace(mut s.modes, List<checked::Mode>.new())
     return out->fact_rows()->seal(s.mark, locals.count, signature, key)
 }
 
@@ -437,7 +470,7 @@ fn (s: mut Seal)->destination(
             )
             // The local's old value is dropped, where it still holds one,
             // before the new one is installed.
-            if drops(out.local_run(s.locals)[usize(local)]) {
+            if s.drops(out, local) {
                 let target = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
                 let drop = checked::Action{
                     target: target,
@@ -483,7 +516,7 @@ fn (s: mut Seal)->end_statement(
                 binding,
                 checked::Extent.Scope,
             )
-            if drops(out.local_run(s.locals)[usize(binding)]) {
+            if s.drops(out, binding) {
                 // Only a value-owning initializer sets the flag.
                 let value: ?checked::ExprId = row.value
                 s.install(mut out, id, binding, value != null && owns_value(out, value))
@@ -492,13 +525,21 @@ fn (s: mut Seal)->end_statement(
         }
         checked::Stmt.Ret => {
             if row.value != null {
+                // A view is handed back borrowed; any other value is the
+                // caller's to own.
+                let adjustment: checked::Adjustment
+                if s.result == checked::Mode.ReadView {
+                    adjustment = checked::Adjustment.Borrow
+                } else {
+                    adjustment = handed(out, row.value)
+                }
                 out->fact_rows()->add_boundary(
                     checked::Boundary{
                         site: id,
                         role: checked::BoundaryRole.Returned,
                         input: input,
-                        destination: checked::Destination.Mode{ mode: checked::Mode.Value },
-                        adjustment: handed(out, row.value),
+                        destination: checked::Destination.Mode{ mode: s.result },
+                        adjustment: adjustment,
                         ..
                     },
                 )
@@ -529,11 +570,14 @@ fn (w: mut SealWork)->operand(id: checked::OccId, operand: checked::ExprId) {
 /// its flag where it is taken.
 fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: checked::ExprId) {
     let node: checked::Expr = out.expr(expr)
-    // A local's value that isn't plain data is read as a view of it.
+    // A local's value that isn't plain data is read as a view of it, or
+    // where its binding is the caller's place, as that place.
     var mode = checked::Mode.Value
     match node.kind {
         checked::ExprKind.Local => {
-            if node.type.named_index() != null {
+            if s.modes[usize(node.kind.local)] == checked::Mode.ReadPlace {
+                mode = checked::Mode.ReadPlace
+            } else if node.type.named_index() != null {
                 mode = checked::Mode.ReadView
             }
         }
@@ -551,7 +595,7 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
         }
         checked::ExprKind.Moved => {
             let binding: u32 = node.kind.local
-            if drops(out.local_run(s.locals)[usize(binding)]) {
+            if s.drops(out, binding) {
                 let clear = checked::Action{
                     target: checked::Target.Binding{
                         binding: checked::BindingId{ index: binding },
