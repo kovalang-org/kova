@@ -1,0 +1,888 @@
+// CFG, weights, fixed point and segments in selected block order.
+import std::math
+
+struct Frame {
+    k: u32,
+    next: u32,
+}
+
+struct Back {
+    latch: u32,
+    header: u32,
+}
+
+struct LoopAlign {
+    first: u32,
+    skip: u32,
+    run_end: u32,
+}
+
+struct Cfg {
+    index: List<u32>,
+    ids: List<u32>,
+    first: List<u32>,
+    end: List<u32>,
+    succ_start: List<u32>,
+    term_start: List<u32>,
+    succ: List<u32>,
+    exit_at: List<u32>,
+    post: List<u32>,
+    depth: List<u8>,
+    state: List<u8>,
+    stack: List<Frame>,
+    back: List<Back>,
+    pred_start: List<u32>,
+    preds: List<u32>,
+    fill: List<u32>,
+    stamp: List<u32>,
+    work: List<u32>,
+    loops: List<LoopAlign>,
+}
+
+fn (c: mut Cfg)->build(m: Input, b: Body) {
+    fit(mut c.index, b.nb, NONE)
+    paint(mut c.index[0..<b.nb], NONE)
+    c.ids->clear()
+    c.first->clear()
+    c.succ->clear()
+    c.exit_at->clear()
+    for at in 0..<b.ni {
+        let id: u32 = m.insts[at].block
+        if at != 0 && m.insts[at - 1].block == id {
+            continue
+        }
+        c.index[usize(id)] = u32(c.ids.len())
+        c.ids->push(id)
+        c.first->push(u32(at))
+    }
+    let n: usize = c.ids.len()
+    fit(mut c.end, n, 0)
+    fit(mut c.succ_start, n + 1, 0)
+    fit(mut c.term_start, n, 0)
+    for k in 0..<n {
+        var end: usize = b.ni
+        if k + 1 < n {
+            end = usize(c.first[k + 1])
+        }
+        c.end[k] = u32(end)
+        c.succ_start[k] = u32(c.succ.len())
+        for at in usize(c.first[k])..<end {
+            let i: Inst = m.insts[at]
+            if i.tag == EXIT || i.tag == EXIT_REUSE {
+                c.succ->push(c.index[usize(i.x)])
+                c.exit_at->push(u32(at))
+            }
+        }
+        c.term_start[k] = u32(c.succ.len())
+        let last: Inst = m.insts[end - 1]
+        match last.tag {
+            JUMP => c.succ->push(c.index[usize(last.x)])
+            BRANCH, MULTIWAY => {
+                let at = usize(last.x)
+                let count = usize(m.targets[at])
+                for to in m.targets[(at + 1)..<(at + 1 + count)] {
+                    c.succ->push(c.index[usize(to)])
+                }
+            }
+            _ => {}
+        }
+        for c.exit_at.len() < c.succ.len() {
+            c.exit_at->push(NONE)
+        }
+    }
+    c.succ_start[n] = u32(c.succ.len())
+}
+
+fn (c: Cfg).successors(k: usize) []u32 in c {
+    return c.succ[usize(c.succ_start[k])..<usize(c.succ_start[k + 1])]
+}
+
+fn (c: Cfg).targets(k: usize) []u32 in c {
+    return c.succ[usize(c.term_start[k])..<usize(c.succ_start[k + 1])]
+}
+
+fn (c: Cfg).predecessors(k: usize) []u32 in c {
+    return c.preds[usize(c.pred_start[k])..<usize(c.pred_start[k + 1])]
+}
+
+fn (c: Cfg).fallthrough(k: usize) bool {
+    if k == 0 {
+        return false
+    }
+    for to in c.targets(k - 1) {
+        if usize(to) == k {
+            return true
+        }
+    }
+    return false
+}
+
+fn (c: Cfg).branch_only_body(header: usize) u32 {
+    var body: u32 = NONE
+    for to in c.targets(header) {
+        if usize(c.stamp[usize(to)]) != header {
+            continue
+        }
+        if body != NONE || usize(to) == header || to == 0 || c.fallthrough(usize(to)) {
+            return NONE
+        }
+        body = to
+    }
+    return body
+}
+
+fn (c: Cfg).only_guard_exit(header: u32, members: []u32) bool {
+    for k in members {
+        for to in c.targets(usize(k)) {
+            if c.stamp[usize(to)] != header {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn (c: Cfg).straight_run(header: usize) ?[2]usize {
+    var top: usize = header
+    for to in c.targets(header) {
+        if usize(to) < header && usize(c.stamp[usize(to)]) == header {
+            top = usize(to)
+        }
+    }
+    for k in top..<c.ids.len() {
+        if k != top && (usize(c.stamp[k]) != header || !c.fallthrough(k)) {
+            return null
+        }
+        for to in c.targets(k) {
+            if usize(to) == top {
+                if k >= header || top == header {
+                    return [top, k]
+                }
+                return null
+            }
+        }
+    }
+    return null
+}
+
+fn inc_depth(d: u8) u8 {
+    if d == u8.MAX {
+        return d
+    }
+    return d + 1
+}
+
+fn (c: mut Cfg)->order(layout: bool) {
+    let n: usize = c.ids.len()
+    fit(mut c.depth, n, 0)
+    fit(mut c.state, n, 0)
+    paint(mut c.depth[0..<n], 0)
+    paint(mut c.state[0..<n], 0)
+    c.post->clear()
+    c.stack->clear()
+    c.back->clear()
+    c.loops->clear()
+    if n != 0 {
+        c.state[0] = 1
+        c.stack->push(Frame{ k: 0, next: c.succ_start[0] })
+    }
+    for c.stack.len() != 0 {
+        let last: usize = c.stack.len() - 1
+        let top: Frame = c.stack[last]
+        if top.next < c.succ_start[usize(top.k) + 1] {
+            let s = usize(c.succ[usize(top.next)])
+            c.stack[last].next += 1
+            if c.state[s] == 0 {
+                c.state[s] = 1
+                c.stack->push(Frame{ k: u32(s), next: c.succ_start[s] })
+            } else if c.state[s] == 1 {
+                c.back->push(Back{ latch: top.k, header: u32(s) })
+            }
+            continue
+        }
+        c.state[usize(top.k)] = 2
+        c.post->push(top.k)
+        c.stack->keep_first(last)
+    }
+    for k in 0..<n {
+        if c.state[k] == 0 {
+            c.post->push(u32(k))
+        }
+    }
+    fit(mut c.pred_start, n + 1, 0)
+    fit(mut c.fill, n, 0)
+    fit(mut c.preds, c.succ.len(), 0)
+    paint(mut c.pred_start[0..<(n + 1)], 0)
+    for s in c.succ {
+        c.pred_start[usize(s) + 1] += 1
+    }
+    for k in 0..<n {
+        c.pred_start[k + 1] += c.pred_start[k]
+        c.fill[k] = c.pred_start[k]
+    }
+    for k in 0..<n {
+        for j in usize(c.succ_start[k])..<usize(c.succ_start[k + 1]) {
+            let s = usize(c.succ[j])
+            c.preds[usize(c.fill[s])] = u32(k)
+            c.fill[s] += 1
+        }
+    }
+    if c.back.len() == 0 {
+        return
+    }
+    c.back->sort_by(fn(x: Back, y: Back) bool {
+        return x.header < y.header
+    })
+    fit(mut c.stamp, n, NONE)
+    paint(mut c.stamp[0..<n], NONE)
+    c.work->clear()
+    if layout {
+        paint(mut c.state[0..<n], 0)
+        for edge in c.back {
+            c.state[usize(edge.header)] = 1
+        }
+    }
+    var at: usize = 0
+    for at < c.back.len() {
+        let h: u32 = c.back[at].header
+        let header = usize(h)
+        c.stamp[header] = h
+        c.depth[header] = inc_depth(c.depth[header])
+        for at < c.back.len() && c.back[at].header == h {
+            let latch = usize(c.back[at].latch)
+            at += 1
+            if c.stamp[latch] == h {
+                continue
+            }
+            c.stamp[latch] = h
+            c.depth[latch] = inc_depth(c.depth[latch])
+            c.work->push(u32(latch))
+        }
+        var rows: u32 = c.end[header] - c.first[header]
+        var innermost: bool = layout && header != 0
+        var leaf: bool = innermost && rows <= 32
+        var members = [32]u32.filled(0)
+        var nm: usize = 0
+        for c.work.len() != 0 {
+            let last: usize = c.work.len() - 1
+            let k = usize(c.work[last])
+            c.work->keep_first(last)
+            innermost = innermost && c.state[k] == 0
+            if leaf {
+                rows += c.end[k] - c.first[k]
+                leaf = innermost && rows <= 32
+                if leaf {
+                    members[nm] = u32(k)
+                    nm += 1
+                }
+            }
+            for j in usize(c.pred_start[k])..<usize(c.pred_start[k + 1]) {
+                let p = usize(c.preds[j])
+                if c.stamp[p] != h {
+                    c.stamp[p] = h
+                    c.depth[p] = inc_depth(c.depth[p])
+                    c.work->push(u32(p))
+                }
+            }
+        }
+        if !innermost {
+            continue
+        }
+        var entry = LoopAlign{ first: NONE, skip: 0, run_end: NONE }
+        if leaf {
+            let tight: bool = rows <= 16
+            let target: u32
+            if c.fallthrough(header) && !(tight && c.stamp[header - 1] != h) {
+                target = c.branch_only_body(header)
+            } else {
+                target = h
+            }
+            if target != NONE {
+                entry.first = c.first[usize(target)]
+                entry.skip = 1
+                if tight || (target != h && c.only_guard_exit(h, members[0..<nm])) {
+                    entry.skip = 2
+                }
+            }
+        }
+        let run: ?[2]usize = c.straight_run(header)
+        if run != null && c.end[run[1]] - c.first[run[0]] <= 32 {
+            if entry.first != c.first[run[0]] {
+                entry.first = c.first[run[0]]
+                entry.skip = 0
+            }
+            entry.run_end = c.end[run[1]]
+        }
+        if entry.first != NONE {
+            c.loops->push(entry)
+        }
+    }
+    c.loops->sort_by(fn(x: LoopAlign, y: LoopAlign) bool {
+        return x.first < y.first
+    })
+}
+
+struct Segment {
+    g: u32,
+    start: u32,
+    end: u32,
+}
+
+struct Live {
+    cfg: Cfg,
+    def_at: List<u32>,
+    def_block: List<u32>,
+    remat: List<bool>,
+    gid: List<u32>,
+    used: List<bool>,
+    def_start: List<u32>,
+    fill: List<u32>,
+    globals: List<u32>,
+    call_weight: List<u64>,
+    block_weight: List<u64>,
+    calls: List<bool>,
+    side: List<bool>,
+    rank: List<u32>,
+    weight: List<u64>,
+    gen: List<u64>,
+    live_in: List<u64>,
+    out: List<u64>,
+    last: List<u32>,
+    seg_start: List<u32>,
+    segs: List<Segment>,
+}
+
+fn loop_weight(depth: u8) u64 {
+    return 1 << (5 * u64(math::min(depth, 11)) + 6)
+}
+
+fn (c: Cfg).up(k: usize) u32 {
+    let preds: []u32 = c.predecessors(k)
+    if preds.len() == 1 && c.depth[usize(preds[0])] == c.depth[k] {
+        return preds[0]
+    }
+    return NONE
+}
+
+fn (c: Cfg).other_side(k: usize) u32 {
+    let p: u32 = c.up(k)
+    if p == NONE {
+        return NONE
+    }
+    let to: []u32 = c.targets(usize(p))
+    if to.len() != 2 || to[0] == to[1] {
+        return NONE
+    }
+    let o: u32
+    if usize(to[0]) == k {
+        o = to[1]
+    } else {
+        o = to[0]
+    }
+    if c.depth[usize(o)] >= c.depth[k] {
+        return o
+    }
+    return NONE
+}
+
+fn (l: mut Live)->weigh_blocks(m: Input, b: Body) bool {
+    let n: usize = l.cfg.ids.len()
+    fit(mut l.call_weight, n, 0)
+    fit(mut l.calls, n, false)
+    fit(mut l.side, n, false)
+    fit(mut l.rank, n, 0)
+    paint(mut l.side[0..<n], false)
+    let mask: u64 = b.volatile_gprs()
+    for k in 0..<n {
+        l.call_weight[k] = loop_weight(l.cfg.depth[k])
+        l.calls[k] = false
+        for at in usize(l.cfg.first[k])..<usize(l.cfg.end[k]) {
+            if (m.insts[at].clobbers & mask) == mask {
+                l.calls[k] = true
+                break
+            }
+        }
+    }
+    for k in 0..<n {
+        if !l.calls[k] {
+            continue
+        }
+        var x: usize = k
+        for _ in 0..<n {
+            if l.cfg.other_side(x) != NONE {
+                l.side[x] = true
+                break
+            }
+            let p: u32 = l.cfg.up(x)
+            if p == NONE {
+                break
+            }
+            x = usize(p)
+        }
+    }
+    for at in 0..<n {
+        l.rank[usize(l.cfg.post[at])] = u32(n - 1 - at)
+    }
+    for at in 0..<n {
+        let k = usize(l.cfg.post[n - 1 - at])
+        let full: u64 = l.call_weight[k]
+        let preds: []u32 = l.cfg.predecessors(k)
+        if preds.len() == 0 {
+            continue
+        }
+        var sum: u64 = 0
+        for pred in preds {
+            let p = usize(pred)
+            if l.rank[p] >= l.rank[k] {
+                continue
+            }
+            if l.cfg.depth[p] != l.cfg.depth[k] {
+                sum = full
+                break
+            }
+            let to: []u32 = l.cfg.targets(p)
+            let pw: u64 = l.call_weight[p]
+            if to.len() != 2 {
+                sum = plus_sat(sum, pw)
+                continue
+            }
+            let o: usize
+            if usize(to[0]) == k {
+                o = usize(to[1])
+            } else {
+                o = usize(to[0])
+            }
+            let share: u64
+            if to[0] == to[1] {
+                share = pw / 2
+            } else if l.cfg.depth[o] < l.cfg.depth[k] {
+                share = pw
+            } else if l.side[k] && !l.side[o] {
+                share = pw / 8
+            } else if l.cfg.depth[k] == 0 && !l.side[k] {
+                share = pw
+            } else if l.side[o] && !l.side[k] {
+                share = pw - pw / 8
+            } else {
+                share = pw / 2
+            }
+            sum = plus_sat(sum, share)
+        }
+        l.call_weight[k] = math::max(full >> 5, math::min(sum, full))
+    }
+    // The ordinary path uses the same weights for calls and uses, without a copy.
+    var separate = false
+    for k in 0..<n {
+        if l.cfg.depth[k] != 0 || l.call_weight[k] == 64 {
+            continue
+        }
+        if !separate {
+            separate = true
+            fit(mut l.block_weight, n, 0)
+            for j in 0..<n {
+                l.block_weight[j] = l.call_weight[j]
+            }
+        }
+        l.block_weight[k] = 64
+    }
+    return separate
+}
+
+fn read_at(at: usize) u32 {
+    return u32(at * 4)
+}
+
+fn write_at(at: usize) u32 {
+    return read_at(at) + 2
+}
+
+fn has(bits: []u64, g: u32) bool {
+    return (bits[usize(g / 64)] & reg_bit(u8(g % 64))) != 0
+}
+
+fn join_bits(out: mut []u64, from: []u64) {
+    for j in 0..<out.len() {
+        out[j] |= from[j]
+    }
+}
+
+fn (i: Inst).reuse_end(uses: []Operand, j: usize, two_address: bool) bool {
+    if j != 0 || !two_address || !i.reuses_first() || uses[0].fixed != NO_REG {
+        return false
+    }
+    let first: u32 = uses[0].value
+    for u in uses[1..] {
+        if u.value == first {
+            return false
+        }
+    }
+    return true
+}
+
+fn (l: mut Live)->analyze(m: Input, b: Body) bool {
+    l.cfg->build(m, b)
+    l.cfg->order(b.layout)
+    let n: usize = l.cfg.ids.len()
+    fit(mut l.def_at, b.nv, NONE)
+    fit(mut l.def_block, b.nv, NONE)
+    fit(mut l.remat, b.nv, false)
+    fit(mut l.gid, b.nv, NONE)
+    fit(mut l.used, b.nv, false)
+    paint(mut l.def_at[0..<b.nv], NONE)
+    paint(mut l.def_block[0..<b.nv], NONE)
+    paint(mut l.remat[0..<b.nv], false)
+    paint(mut l.gid[0..<b.nv], NONE)
+    paint(mut l.used[0..<b.nv], false)
+    for k in 0..<b.nb {
+        let params: Range = m.params[k]
+        for v in usize(params.start)..<usize(params.end()) {
+            l.def_block[v] = l.cfg.index[k]
+        }
+    }
+    for at in 0..<b.ni {
+        let i: Inst = m.insts[at]
+        if i.dst != NONE {
+            let v = usize(i.dst)
+            l.def_at[v] = u32(at)
+            l.def_block[v] = l.cfg.index[usize(i.block)]
+            l.remat[v] = i.fixed == NO_REG && (i.tag == IMM || i.tag == ADDRESS)
+        }
+    }
+    for i in m.insts[0..<b.ni] {
+        let k: u32 = l.cfg.index[usize(i.block)]
+        for u in m.uses(i.src) {
+            let v = usize(u.value)
+            l.used[v] = true
+            if l.def_block[v] != k && !l.remat[v] {
+                l.gid[v] = 0
+            }
+        }
+    }
+    for params in m.params[0..<b.nb] {
+        for v in usize(params.start)..<usize(params.end()) {
+            if l.used[v] {
+                l.gid[v] = 0
+            }
+        }
+    }
+    for v in m.spare[0..<b.ns] {
+        if l.def_at[usize(v)] != NONE {
+            l.gid[usize(v)] = 0
+        }
+    }
+    fit(mut l.def_start, n + 1, 0)
+    paint(mut l.def_start[0..<(n + 1)], 0)
+    for v in 0..<b.nv {
+        if l.gid[v] != NONE {
+            l.def_start[usize(l.def_block[v]) + 1] += 1
+        }
+    }
+    for k in 0..<n {
+        l.def_start[k + 1] += l.def_start[k]
+    }
+    let count = usize(l.def_start[n])
+    let words: usize = (count + 63) / 64
+    if n * words > LIVE_WORD_BUDGET {
+        return false
+    }
+    fit(mut l.globals, count, 0)
+    fit(mut l.fill, n, 0)
+    for k in 0..<n {
+        l.fill[k] = l.def_start[k]
+    }
+    for v in 0..<b.nv {
+        if l.gid[v] != NONE {
+            let k = usize(l.def_block[v])
+            let g: u32 = l.fill[k]
+            l.gid[v] = g
+            l.globals[usize(g)] = u32(v)
+            l.fill[k] += 1
+        }
+    }
+    let separate: bool = l->weigh_blocks(m, b)
+    let bw: []u64
+    if separate {
+        bw = l.block_weight[0..<n]
+    } else {
+        bw = l.call_weight[0..<n]
+    }
+    fit(mut l.weight, count, 0)
+    for g in 0..<count {
+        let v = usize(l.globals[g])
+        l.weight[g] = 0
+        if l.def_at[v] != NONE {
+            l.weight[g] = bw[usize(l.def_block[v])]
+        }
+    }
+    fit(mut l.gen, n * words, 0)
+    paint(mut l.gen[0..<(n * words)], 0)
+    for k in 0..<n {
+        let weight: u64 = bw[k]
+        let gen: mut []u64 = mut l.gen[(k * words)..<((k + 1) * words)]
+        for at in usize(l.cfg.first[k])..<usize(l.cfg.end[k]) {
+            let i: Inst = m.insts[at]
+            let params: Range = m.jump_params(i)
+            let uses: []Operand = m.uses(i.src)
+            for j in 0..<uses.len() {
+                let v: u32 = uses[j].value
+                let param = usize(params.start) + j
+                let itself: bool = j < usize(params.size) && usize(v) == param
+                if j < usize(params.size) && !itself && l.gid[param] != NONE {
+                    let g = usize(l.gid[param])
+                    l.weight[g] = plus_sat(l.weight[g], weight)
+                }
+                let g: u32 = l.gid[usize(v)]
+                if g == NONE {
+                    continue
+                }
+                if !itself {
+                    l.weight[usize(g)] = plus_sat(l.weight[usize(g)], weight)
+                }
+                if usize(l.def_block[usize(v)]) != k {
+                    gen[usize(g / 64)] |= reg_bit(u8(g % 64))
+                }
+            }
+        }
+    }
+    for v in m.spare[0..<b.ns] {
+        let g: u32 = l.gid[usize(v)]
+        if g != NONE {
+            l.weight[usize(g)] = 0
+        }
+    }
+    l->solve(words)
+    l->segments(m, b, words, count)
+    return true
+}
+
+fn (l: mut Live)->solve(words: usize) {
+    let n: usize = l.cfg.ids.len()
+    fit(mut l.live_in, n * words, 0)
+    fit(mut l.out, words, 0)
+    let plane: mut []u64 = mut l.live_in[0..<(n * words)]
+    let temp: mut []u64 = mut l.out[0..<words]
+    paint(mut plane, 0)
+    var changed = true
+    for changed {
+        changed = false
+        for block in l.cfg.post {
+            let k = usize(block)
+            paint(mut temp, 0)
+            for succ in l.cfg.successors(k) {
+                let s = usize(succ) * words
+                join_bits(mut temp, plane[s..<(s + words)])
+            }
+            for g in u64(l.def_start[k])..<u64(l.def_start[k + 1]) {
+                temp[usize(g / 64)] &= ~(1 << (g % 64))
+            }
+            let base: usize = k * words
+            let incoming: mut []u64 = mut plane[base..<(base + words)]
+            let gen: []u64 = l.gen[base..<(base + words)]
+            for x in 0..<words {
+                let next: u64 = temp[x] | gen[x]
+                if next != incoming[x] {
+                    incoming[x] = next
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+fn (l: mut Live)->segments(m: Input, b: Body, words: usize, count: usize) {
+    let n: usize = l.cfg.ids.len()
+    fit(mut l.seg_start, n + 1, 0)
+    fit(mut l.last, count, 0)
+    paint(mut l.last[0..<count], 0)
+    l.segs->clear()
+    let live_end: mut []u64 = mut l.out[0..<words]
+    for k in 0..<n {
+        l.seg_start[k] = u32(l.segs.len())
+        paint(mut live_end, 0)
+        for target in l.cfg.targets(k) {
+            let s = usize(target) * words
+            join_bits(mut live_end, l.live_in[s..<(s + words)])
+        }
+        var edge = usize(l.cfg.succ_start[k])
+        for at in usize(l.cfg.first[k])..<usize(l.cfg.end[k]) {
+            let i: Inst = m.insts[at]
+            let uses: []Operand = m.uses(i.src)
+            for j in 0..<uses.len() {
+                let g: u32 = l.gid[usize(uses[j].value)]
+                if g != NONE {
+                    var pos: u32 = write_at(at)
+                    if i.reuse_end(uses, j, b.two_address) {
+                        pos -= 1
+                    }
+                    l.last[usize(g)] = math::max(l.last[usize(g)], pos)
+                }
+            }
+            for edge < usize(l.cfg.term_start[k]) && usize(l.cfg.exit_at[edge]) == at {
+                let target = usize(l.cfg.succ[edge]) * words
+                for x in 0..<words {
+                    var bits: u64 = l.live_in[target + x]
+                    for bits != 0 {
+                        let g: usize = 64 * x + usize(low_bit(bits))
+                        l.last[g] = math::max(l.last[g], write_at(at) + 1)
+                        bits &= bits - 1
+                    }
+                }
+                edge += 1
+            }
+        }
+        let start: u32 = 4 * l.cfg.first[k]
+        let end: u32 = 4 * l.cfg.end[k] - 1
+        for x in 0..<words {
+            var bits: u64 = l.live_in[k * words + x]
+            for bits != 0 {
+                let g = u32(64 * x + usize(low_bit(bits)))
+                append_segment(mut l.segs, mut l.last, live_end, g, start, end)
+                bits &= bits - 1
+            }
+        }
+        for g in usize(l.def_start[k])..<usize(l.def_start[k + 1]) {
+            let v = usize(l.globals[g])
+            let def: u32
+            if l.def_at[v] != NONE {
+                def = write_at(usize(l.def_at[v]))
+            } else {
+                def = start
+            }
+            append_segment(mut l.segs, mut l.last, live_end, u32(g), def, end)
+        }
+    }
+    l.seg_start[n] = u32(l.segs.len())
+}
+
+fn append_segment(
+    segs: mut List<Segment>,
+    last: mut []u32,
+    live_end: []u64,
+    g: u32,
+    start: u32,
+    end: u32,
+) {
+    let stop: u32
+    if has(live_end, g) {
+        stop = end
+    } else {
+        stop = math::max(last[usize(g)], start)
+    }
+    segs->push(Segment{ g: g, start: start, end: stop })
+    last[usize(g)] = 0
+}
+
+// Full allocation hands the CFG on to frame layout. Check the flat columns
+// too, not just the edit plan they produced.
+fn (c: Cfg).receipt(block_ids: usize, out: mut List<u8>) {
+    let n: usize = c.ids.len()
+    word(mut out, u32(n))
+    word(mut out, u32(c.succ.len()))
+    write_words(mut out, c.ids)
+    write_words(mut out, c.index[0..<block_ids])
+    write_words(mut out, c.first)
+    write_words(mut out, c.end[0..<n])
+    write_words(mut out, c.succ_start[0..<(n + 1)])
+    write_words(mut out, c.term_start[0..<n])
+    write_words(mut out, c.succ)
+    write_words(mut out, c.exit_at)
+    write_words(mut out, c.post)
+}
+
+fn Cfg.new() Cfg {
+    return Cfg{
+        index: List<u32>.new(),
+        ids: List<u32>.new(),
+        first: List<u32>.new(),
+        end: List<u32>.new(),
+        succ_start: List<u32>.new(),
+        term_start: List<u32>.new(),
+        succ: List<u32>.new(),
+        exit_at: List<u32>.new(),
+        post: List<u32>.new(),
+        depth: List<u8>.new(),
+        state: List<u8>.new(),
+        stack: List<Frame>.new(),
+        back: List<Back>.new(),
+        pred_start: List<u32>.new(),
+        preds: List<u32>.new(),
+        fill: List<u32>.new(),
+        stamp: List<u32>.new(),
+        work: List<u32>.new(),
+        loops: List<LoopAlign>.new(),
+    }
+}
+
+fn (x: mut Cfg)->trim_after_body() {
+    if x.ids.len() > WARM_BYTES / 16 {
+        x.stack = List<Frame>.new()
+        x.work = List<u32>.new()
+    }
+    trim(mut x.index, 4)
+    trim(mut x.ids, 4)
+    trim(mut x.first, 4)
+    trim(mut x.end, 4)
+    trim(mut x.succ_start, 4)
+    trim(mut x.term_start, 4)
+    trim(mut x.succ, 4)
+    trim(mut x.exit_at, 4)
+    trim(mut x.post, 4)
+    trim(mut x.depth, 1)
+    trim(mut x.state, 1)
+    trim(mut x.back, 8)
+    trim(mut x.pred_start, 4)
+    trim(mut x.preds, 4)
+    trim(mut x.fill, 4)
+    trim(mut x.stamp, 4)
+    trim(mut x.loops, 12)
+}
+
+fn Live.new() Live {
+    return Live{
+        cfg: Cfg.new(),
+        def_at: List<u32>.new(),
+        def_block: List<u32>.new(),
+        remat: List<bool>.new(),
+        gid: List<u32>.new(),
+        used: List<bool>.new(),
+        def_start: List<u32>.new(),
+        fill: List<u32>.new(),
+        globals: List<u32>.new(),
+        call_weight: List<u64>.new(),
+        block_weight: List<u64>.new(),
+        calls: List<bool>.new(),
+        side: List<bool>.new(),
+        rank: List<u32>.new(),
+        weight: List<u64>.new(),
+        gen: List<u64>.new(),
+        live_in: List<u64>.new(),
+        out: List<u64>.new(),
+        last: List<u32>.new(),
+        seg_start: List<u32>.new(),
+        segs: List<Segment>.new(),
+    }
+}
+
+fn (x: mut Live)->trim_after_body() {
+    x.cfg->trim_after_body()
+    trim(mut x.def_at, 4)
+    trim(mut x.def_block, 4)
+    trim(mut x.remat, 1)
+    trim(mut x.gid, 4)
+    trim(mut x.used, 1)
+    trim(mut x.def_start, 4)
+    trim(mut x.fill, 4)
+    trim(mut x.globals, 4)
+    trim(mut x.call_weight, 8)
+    trim(mut x.block_weight, 8)
+    trim(mut x.calls, 1)
+    trim(mut x.side, 1)
+    trim(mut x.rank, 4)
+    trim(mut x.weight, 8)
+    trim(mut x.gen, 8)
+    trim(mut x.live_in, 8)
+    trim(mut x.out, 8)
+    trim(mut x.last, 4)
+    trim(mut x.seg_start, 4)
+    trim(mut x.segs, 12)
+}

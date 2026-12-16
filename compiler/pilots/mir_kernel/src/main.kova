@@ -1,0 +1,163 @@
+import std
+import std::fs
+import std::stderr
+
+fn reg_word(r: u8) u32 {
+    if r == NO_REG {
+        return NONE
+    }
+    return u32(r)
+}
+
+fn (s: Scan).receipt(m: Input, b: Body, l: Live, outcome: u32, out: mut List<u8>) {
+    let depth: usize
+    let loops: usize
+    if outcome == 1 {
+        depth = b.nb
+        loops = l.cfg.loops.len()
+    } else {
+        depth = 0
+        loops = 0
+    }
+    word(mut out, outcome)
+    word(mut out, u32(b.ni))
+    word(mut out, u32(s.edits.len()))
+    word(mut out, u32(s.slots.len()))
+    word(mut out, u32(b.nv))
+    word(mut out, u32(depth))
+    word(mut out, u32(loops))
+    word(mut out, u32(s.written & 0xffffffff))
+    word(mut out, u32(s.written >> 32))
+    for n in 0..<b.ni {
+        let p: Point = s.points[n]
+        let i: Inst = m.insts[n]
+        word(mut out, p.before.start)
+        word(mut out, p.before.size)
+        word(mut out, p.after.start)
+        word(mut out, p.after.size)
+        word(mut out, reg_word(p.def))
+        if i.dst == NONE || p.def != NO_REG {
+            for r in s.uses[usize(i.src.start)..<usize(i.src.end())] {
+                word(mut out, reg_word(r))
+            }
+        }
+    }
+    for e in s.edits {
+        word(mut out, e.tag)
+        word(mut out, u32(e.a))
+        word(mut out, e.data)
+    }
+    for v in s.slots {
+        word(mut out, v)
+    }
+    for h in s.homes[0..<b.nv] {
+        word(mut out, u32(h.kind))
+        word(mut out, h.data)
+    }
+    for d in s.depth[0..<depth] {
+        word(mut out, u32(d))
+    }
+    for row in l.cfg.loops[0..<loops] {
+        word(mut out, row.first)
+        word(mut out, row.skip)
+        word(mut out, row.run_end)
+    }
+    if outcome == 1 {
+        l.cfg.receipt(b.nb, mut out)
+    }
+}
+
+struct Work {
+    m: Input,
+    live: Live,
+    assigned: Assigned,
+    scan: Scan,
+}
+
+fn (w: mut Work)->replay(bytes: []u8, out: mut List<u8>, times: usize, decode_only: bool) {
+    var c = Cursor{ at: 0 }
+    if c->word(bytes) != 0x3252494d {
+        panic("not a MIR tape")
+    }
+    for {
+        let ni: u32 = c->word(bytes)
+        if ni == NONE {
+            break
+        }
+        let b: Body = w.m->decode(mut c, bytes, ni)
+        if decode_only {
+            var summary: u32 = 0
+            for i in w.m.insts[0..<b.ni] {
+                summary +%= i.block +% i.src.size
+            }
+            word(mut out, summary)
+        } else {
+            for round in 0..<times {
+                var outcome: u32 = 0
+                if b.full {
+                    outcome = 2
+                    if w.live->analyze(w.m, b) {
+                        w.assigned->assign(w.m, b, w.live)
+                        if w.scan->local(w.m, b, true, w.live, w.assigned) {
+                            outcome = 1
+                        } else {
+                            outcome = 3
+                        }
+                    }
+                }
+                if outcome != 1 && !w.scan->local(w.m, b, false, w.live, w.assigned) {
+                    panic("fast register allocation cannot place a value")
+                }
+                if round + 1 == times {
+                    w.scan.receipt(w.m, b, w.live, outcome, mut out)
+                }
+                w.scan->trim_after_body()
+                if b.full {
+                    w.live->trim_after_body()
+                    w.assigned->trim_after_body()
+                }
+            }
+        }
+        w.m->trim_after_body()
+    }
+    if c.at != bytes.len() {
+        panic("trailing words in MIR tape")
+    }
+}
+
+fn main(args: []String, io: std::Io) u8 {
+    if args.len() < 2 || args.len() > 4 {
+        stderr::print("usage: mir_kernel TRACE [REPETITIONS [decode]]\n", io)
+        return 2
+    }
+    let times: usize
+    if args.len() >= 3 {
+        let n: ?usize = usize.parse(args[2])
+        if n == null || n == 0 {
+            return 2
+        }
+        times = n
+    } else {
+        times = 1
+    }
+    let decode_only: bool = args.len() == 4 && args[3] == "decode"
+    var file: fs::FileReader!std::IoError = fs::FileReader.open(args[1], io)
+    if file.error != null {
+        stderr::print("${args[1]}: ${file.error}\n", io)
+        return 2
+    }
+    let data: String!std::IoError = file->read_all(usize(u32.MAX), io)
+    if data.error != null {
+        stderr::print("${args[1]}: ${data.error}\n", io)
+        return 2
+    }
+    var work = Work{ m: Input.new(), live: Live.new(), assigned: Assigned.new(), scan: Scan.new() }
+    var out = List<u8>.new()
+    work->replay(data, mut out, times, decode_only)
+    var dest = fs::FileWriter.stdout(io)
+    let result: !std::IoError = dest->write(out, io)
+    if result.error != null {
+        return 2
+    }
+    return 0
+}

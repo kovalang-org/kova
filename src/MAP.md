@@ -50,6 +50,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`io_failure.zig`](io_failure.zig) — A failed read or write of a file, as `kova` reports it: the operation, the path and a fix (design/tooling.md, Tooling).
 - [`lexer.zig`](lexer.zig) — Source text to tokens.
 - [`main.zig`](main.zig) — The `kova` command: parse flags and dispatch to the package driver.
+- [`mir_replay.zig`](mir_replay.zig) — Command-line entry point for the MIR allocation replay.
 - [`object_symbols.zig`](object_symbols.zig) — The external symbols of a compiled object, ELF or Mach-O, by C name and what the object does with each: what checks of the program's C names read, before the link.
 - [`objects.zig`](objects.zig) — Compile and cache objects for manifest-listed C sources and `c.h` side files.
 - [`objects_text.zig`](objects_text.zig) — The object cache where nothing traces what a compile reads: macOS, where no tracer follows the system C compiler (src/design/build.md, Machine caches).
@@ -217,6 +218,8 @@ See [README](README.md) for the pipeline and entry points.
 - [`liveness.zig`](core/liveness.zig) — Control flow and liveness of selected instructions.
 - [`llvm.zig`](core/llvm.zig) — Print verified scalar core as LLVM IR.
 - [`mir.zig`](core/mir.zig) — Immutable selected instructions.
+- [`mir_replay.zig`](core/mir_replay.zig) — Standalone ReleaseFast baseline: replay the compiler's actual allocator.
+- [`mir_tape.zig`](core/mir_tape.zig) — Portable projection of the selected MIR read by register allocation.
 - [`occurrence.zig`](core/occurrence.zig) — Subtree cursor over owning-edge identities, including holes in instances.
 - [`os.zig`](core/os.zig) — Checked std::os declarations bind to C shims with scalar and address operands.
 - [`parts.zig`](core/parts.zig) — A partial drop walks only the tracked paths.

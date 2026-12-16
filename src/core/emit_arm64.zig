@@ -57,7 +57,10 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     const protected = for (m.slots) |s| {
         if (m.inSlab(s)) break true;
     } else false;
-    const p = try A.allocate(m, if (protected) E.x(@backingInt(slab)).bit() else 0, mode);
+    const reg_reserved = if (protected) E.x(@backingInt(slab)).bit() else 0;
+    const p = try A.allocate(m, reg_reserved, mode);
+    const tape = @import("mir_tape.zig");
+    if (comptime tape.enabled) if (tape.active) |trace| trace.body(m, reg_reserved, mode, p);
     if (@import("builtin").mode == .debug or @import("build_options").verify_lowered) {
         A.check(m, p) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

@@ -248,29 +248,43 @@ fn cliHere(io: Io, arena: Allocator, env: *std.process.Environ.Map, args: []cons
     var stderr_writer: Io.File.Writer = .initStreaming(.stderr(), io, &err_buffer);
 
     if (comptime @import("build_options").graph_kernel) return runGraphRecordingCli(arena, io, env, &stdout_writer, &stderr_writer, args);
-    if (enable_checker_kernel) return runRecordingCli(arena, io, env, &stdout_writer, &stderr_writer, args);
-    return runCli(arena, io, env, &stdout_writer, &stderr_writer, args);
+    return runAfterGraph(arena, io, env, &stdout_writer, &stderr_writer, args);
 }
+
+// Skipping a tape request still runs the next enabled recorder.
+const runAfterGraph = if (enable_mir_kernel) runMirRecordingCli else runAfterMir;
+const runAfterMir = if (enable_checker_kernel) runCheckerRecordingCli else runCli;
 
 fn runGraphRecordingCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.File.Writer, stderr: *Io.File.Writer, args: []const [:0]const u8) u8 {
     const recorder = @import("core/opt/kernel_trace.zig");
     const path = if (isCheckBatch(args)) null else env.get(recorder.env_name);
-    const dest = path orelse {
-        if (enable_checker_kernel) return runRecordingCli(arena, io, env, stdout, stderr, args);
-        return runCli(arena, io, env, stdout, stderr, args);
-    };
+    const dest = path orelse return runAfterGraph(arena, io, env, stdout, stderr, args);
     var graph_trace: recorder.Trace = .init(std.heap.page_allocator, std.mem.eql(u8, env.get(recorder.mode_env) orelse "", "transport"));
     defer graph_trace.deinit();
     recorder.active = &graph_trace;
     defer recorder.active = null;
-    const result = if (enable_checker_kernel) runRecordingCli(arena, io, env, stdout, stderr, args) else runCli(arena, io, env, stdout, stderr, args);
+    const result = runAfterGraph(arena, io, env, stdout, stderr, args);
     if (result == 0) graph_trace.write(io, dest) catch {};
     return result;
 }
 
+pub const enable_mir_kernel = @import("build_options").mir_kernel;
 pub const enable_checker_kernel = @import("build_options").checker_kernel;
 
-fn runRecordingCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.File.Writer, stderr: *Io.File.Writer, args: []const [:0]const u8) u8 {
+fn runMirRecordingCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.File.Writer, stderr: *Io.File.Writer, args: []const [:0]const u8) u8 {
+    const recorder = @import("core/mir_tape.zig");
+    const path = if (isCheckBatch(args)) null else env.get(recorder.env_name);
+    const dest = path orelse return runAfterMir(arena, io, env, stdout, stderr, args);
+    var kernel: recorder.Trace = .{};
+    defer kernel.deinit();
+    recorder.active = &kernel;
+    defer recorder.active = null;
+    const result = runAfterMir(arena, io, env, stdout, stderr, args);
+    if (result == 0) kernel.write(io, dest) catch {};
+    return result;
+}
+
+fn runCheckerRecordingCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.File.Writer, stderr: *Io.File.Writer, args: []const [:0]const u8) u8 {
     const recorder = @import("checker/kernel_trace.zig");
     const path = if (isCheckBatch(args)) null else env.get(recorder.env_name);
     const dest = path orelse return runCli(arena, io, env, stdout, stderr, args);

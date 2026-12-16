@@ -32,7 +32,10 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     const protected = for (m.slots) |s| {
         if (m.inSlab(s)) break true;
     } else false;
-    const p = try A.allocate(m, if (protected) X.r15.bit() else 0, mode);
+    const reserved = if (protected) X.r15.bit() else 0;
+    const p = try A.allocate(m, reserved, mode);
+    const tape = @import("mir_tape.zig");
+    if (comptime tape.enabled) if (tape.active) |trace| trace.body(m, reserved, mode, p);
     if (@import("builtin").mode == .debug or @import("build_options").verify_lowered) {
         // A retreat is full mode failing on its own assignment: a bug, which a
         // release compiler survives in fast mode and a checked one reports.

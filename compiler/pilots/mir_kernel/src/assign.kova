@@ -1,0 +1,710 @@
+// Full-mode global register assignment, before the backward sweep.
+import std::math
+
+struct Act {
+    at: u32,
+    value: u32,
+    reg: u8,
+    late: bool,
+}
+
+struct Save {
+    at: u32,
+    value: u32,
+    reg: u8,
+    store: bool,
+}
+
+struct Partial {
+    start: u32,
+    end: u32,
+    next: u32,
+    reg: u8,
+}
+
+struct Pressure {
+    touched: u64,
+    slack: [2]i32,
+    calls: u32,
+}
+
+const EMPTY_PRESSURE: Pressure = Pressure{ touched: 0, slack: [i32.MAX, i32.MAX], calls: 0 }
+
+struct Hint {
+    value: u32,
+    fixed: bool,
+}
+
+const EMPTY_HINT: Hint = Hint{ value: 0, fixed: false }
+
+struct HintPair {
+    g: u32,
+    hint: Hint,
+    rank: u8,
+}
+
+struct Ranked {
+    weight: u64,
+    g: u32,
+}
+
+struct Assigned {
+    pressure: List<Pressure>,
+    writes: List<u64>,
+    room: List<[2]i32>,
+    local_live: List<bool>,
+    load: List<[2]i32>,
+    through_count: List<[2]i32>,
+    through_mask: List<u64>,
+    partial_mask: List<u64>,
+    partial_head: List<u32>,
+    partials: List<Partial>,
+    by_global_start: List<u32>,
+    by_global: List<u32>,
+    seg_block: List<u32>,
+    fill: List<u32>,
+    order: List<Ranked>,
+    hint_start: List<u32>,
+    pairs: List<HintPair>,
+    hints: List<Hint>,
+    home: List<u8>,
+    saves: List<Save>,
+    acts: List<Act>,
+    act_start: List<u32>,
+    block_regs: List<u64>,
+    unfit: List<u32>,
+    calls: List<u32>,
+    rare: List<bool>,
+    asks: List<bool>,
+    kept: u64,
+    found_calls: bool,
+}
+
+fn (i: Inst).is_call(volatile_gprs: u64) bool {
+    return (i.clobbers & volatile_gprs) == volatile_gprs
+}
+
+fn (i: Inst).counted(uses: []Operand, v: u32) bool {
+    if i.dst == v {
+        return true
+    }
+    for u in uses {
+        if u.value == v && u.fixed == NO_REG {
+            return true
+        }
+    }
+    return false
+}
+
+fn fixed_uses(uses: []Operand, except: u32) u64 {
+    var mask: u64 = 0
+    for u in uses {
+        if u.fixed != NO_REG && u.value != except {
+            mask |= reg_bit(u.fixed)
+        }
+    }
+    return mask
+}
+
+fn (i: Inst).forbidden(uses: []Operand, v: u32, seg: Segment, at: usize, writes: u64) u64 {
+    let pos: u32 = write_at(at)
+    if seg.start == pos {
+        if i.fixed == NO_REG {
+            return writes
+        }
+        return 0
+    }
+    if seg.end > pos {
+        return writes
+    }
+    var mask: u64 = fixed_uses(uses, v)
+    for u in uses {
+        if u.value == v && u.fixed == NO_REG {
+            mask |= i.fixed_def()
+        }
+    }
+    return mask
+}
+
+fn (l: Live).is_local(v: usize, k: usize) bool {
+    return l.gid[v] == NONE && usize(l.def_block[v]) == k
+}
+
+fn (seg: Segment).is_through(c: Cfg, k: usize) bool {
+    return seg.start == 4 * c.first[k] && seg.end == 4 * c.end[k] - 1
+}
+
+fn (seg: Segment).crosses(i: Inst, at: usize, volatile_gprs: u64) bool {
+    return seg.end > write_at(at) && seg.start < write_at(at) && i.is_call(volatile_gprs)
+}
+
+fn (seg: Segment).crossings(calls: []u32) usize {
+    var lo: usize = 0
+    var hi: usize = calls.len()
+    for lo < hi {
+        let mid: usize = (lo + hi) / 2
+        if write_at(usize(calls[mid])) > seg.start {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    var end: usize = lo
+    for end < calls.len() && write_at(usize(calls[end])) < seg.end {
+        end += 1
+    }
+    return end - lo
+}
+
+fn (a: mut Assigned)->compute_pressure(m: Input, b: Body, l: Live, n: usize) {
+    fit(mut a.pressure, n, EMPTY_PRESSURE)
+    fit(mut a.writes, b.ni, 0)
+    fit(mut a.room, b.ni, [0, 0])
+    fit(mut a.local_live, b.nv, false)
+    paint(mut a.local_live[0..<b.nv], false)
+    let volatile_gprs: u64 = b.volatile_gprs()
+    for k in 0..<n {
+        var pressure: Pressure = EMPTY_PRESSURE
+        var across: [2]i32 = [0, 0]
+        var at = usize(l.cfg.end[k])
+        let first = usize(l.cfg.first[k])
+        for at > first {
+            at -= 1
+            let i: Inst = m.insts[at]
+            if i.dst != NONE && a.local_live[usize(i.dst)] {
+                let v = usize(i.dst)
+                a.local_live[v] = false
+                across[usize(m.bank[v])] -= 1
+            }
+            var blocked: u64 = i.fixed_def() | i.clobbers
+            let uses: []Operand = m.uses(i.src)
+            var need: [2]i32 = [0, 0]
+            for j in 0..<uses.len() {
+                let u: Operand = uses[j]
+                if u.fixed != NO_REG {
+                    blocked |= reg_bit(u.fixed)
+                    continue
+                }
+                var dup = false
+                for prev in uses[0..<j] {
+                    if prev.value == u.value && prev.fixed == NO_REG {
+                        dup = true
+                        break
+                    }
+                }
+                let v = usize(u.value)
+                if !dup && !(l.is_local(v, k) && a.local_live[v]) {
+                    need[usize(m.bank[v])] += 1
+                }
+            }
+            if i.dst != NONE && i.fixed == NO_REG {
+                need[usize(m.bank[usize(i.dst)])] += 1
+            }
+            a.writes[at] = blocked
+            pressure.touched |= blocked
+            pressure.calls += u32(i.is_call(volatile_gprs))
+            for bi in 0..<2 {
+                let free: i32 = population(b.pool & b.banks[bi] & ~blocked)
+                let left: i32 = free - math::min(across[bi], free) - need[bi]
+                a.room[at][bi] = left
+                pressure.slack[bi] = math::min(pressure.slack[bi], left)
+            }
+            for u in uses {
+                let v = usize(u.value)
+                if l.is_local(v, k) && !a.local_live[v] {
+                    a.local_live[v] = true
+                    across[usize(m.bank[v])] += 1
+                }
+            }
+        }
+        a.pressure[k] = pressure
+    }
+}
+
+fn (a: mut Assigned)->index_segments(l: Live, n: usize, count: usize) {
+    fit(mut a.by_global_start, count + 1, 0)
+    paint(mut a.by_global_start[0..<(count + 1)], 0)
+    for seg in l.segs {
+        a.by_global_start[usize(seg.g) + 1] += 1
+    }
+    fit(mut a.fill, count, 0)
+    for g in 0..<count {
+        a.by_global_start[g + 1] += a.by_global_start[g]
+        a.fill[g] = a.by_global_start[g]
+    }
+    fit(mut a.by_global, l.segs.len(), 0)
+    fit(mut a.seg_block, l.segs.len(), 0)
+    for k in 0..<n {
+        for x in usize(l.seg_start[k])..<usize(l.seg_start[k + 1]) {
+            let g = usize(l.segs[x].g)
+            a.by_global[usize(a.fill[g])] = u32(x)
+            a.fill[g] += 1
+            a.seg_block[x] = u32(k)
+        }
+    }
+}
+
+fn (a: mut Assigned)->pair(g: u32, value: u32, rank: u8) {
+    if g != NONE {
+        a.pairs->push(HintPair{ g: g, hint: Hint{ value: value, fixed: rank != 0 }, rank: rank })
+    }
+}
+
+fn (a: mut Assigned)->collect_hints(m: Input, b: Body, l: Live, count: usize) {
+    a.pairs->clear()
+    for i in m.insts[0..<b.ni] {
+        let uses: []Operand = m.uses(i.src)
+        if i.tag == JUMP {
+            let ps: Range = m.params[usize(i.x)]
+            for x in 0..<usize(ps.size) {
+                let p: u32 = ps.start + u32(x)
+                let v: u32 = uses[x].value
+                a->pair(l.gid[usize(p)], v, 0)
+                a->pair(l.gid[usize(v)], p, 0)
+            }
+        }
+        if i.dst == NONE {
+            continue
+        }
+        let gd: u32 = l.gid[usize(i.dst)]
+        if uses.len() != 0 && b.two_address && i.reuses_first() && uses[0].fixed == NO_REG {
+            let u: u32 = uses[0].value
+            a->pair(gd, u, 0)
+            a->pair(l.gid[usize(u)], i.dst, 0)
+        }
+        if i.fixed != NO_REG {
+            a->pair(gd, u32(i.fixed), 1)
+        }
+        for u in uses {
+            if u.fixed != NO_REG {
+                a->pair(l.gid[usize(u.value)], u32(u.fixed), 2)
+            }
+        }
+    }
+    fit(mut a.hint_start, count + 1, 0)
+    paint(mut a.hint_start[0..<(count + 1)], 0)
+    for pair in a.pairs {
+        a.hint_start[usize(pair.g) + 1] += 1
+    }
+    for g in 0..<count {
+        a.hint_start[g + 1] += a.hint_start[g]
+        a.fill[g] = a.hint_start[g]
+    }
+    fit(mut a.hints, a.pairs.len(), EMPTY_HINT)
+    for rank in 0..<3 {
+        for pair in a.pairs {
+            if usize(pair.rank) == rank {
+                let g = usize(pair.g)
+                a.hints[usize(a.fill[g])] = pair.hint
+                a.fill[g] += 1
+            }
+        }
+    }
+}
+
+fn (a: Assigned).hint(g: usize, candidates: u64, clobbers: u64) u8 {
+    for h in a.hints[usize(a.hint_start[g])..<usize(a.hint_start[g + 1])] {
+        let r: u8
+        if h.fixed {
+            r = u8(h.value)
+        } else {
+            r = a.home[usize(h.value)]
+        }
+        if r != NO_REG && (candidates & reg_bit(r)) != 0 {
+            return r
+        }
+    }
+    return prefer(candidates, clobbers)
+}
+
+fn (a: Assigned).forbid_partials(k: usize, seg: Segment, candidates: u64) u64 {
+    var allowed: u64 = candidates
+    var p: u32 = a.partial_head[k]
+    for p != NONE {
+        let q: Partial = a.partials[usize(p)]
+        if q.start <= seg.end && seg.start <= q.end {
+            allowed &= ~reg_bit(q.reg)
+        }
+        p = q.next
+    }
+    return allowed
+}
+
+fn (a: mut Assigned)->find_calls(m: Input, b: Body, c: Cfg) {
+    if a.found_calls {
+        return
+    }
+    a.found_calls = true
+    let volatile_gprs: u64 = b.volatile_gprs()
+    for k in 0..<c.ids.len() {
+        if a.pressure[k].calls == 0 {
+            continue
+        }
+        for at in usize(c.first[k])..<usize(c.end[k]) {
+            if m.insts[at].is_call(volatile_gprs) {
+                a.calls->push(u32(at))
+            }
+        }
+    }
+}
+
+fn (a: mut Assigned)->partial(k: usize, seg: Segment, r: u8) {
+    a.partial_mask[k] |= reg_bit(r)
+    a.partials->push(Partial{ start: seg.start, end: seg.end, next: a.partial_head[k], reg: r })
+    a.partial_head[k] = u32(a.partials.len() - 1)
+}
+
+fn (a: mut Assigned)->raise_load(m: Input, k: usize, at: usize, bi: usize, v: u32) {
+    let i: Inst = m.insts[at]
+    let load: i32 = a.load[at][bi] + i32(!i.counted(m.uses(i.src), v))
+    a.load[at][bi] = load
+    a.pressure[k].slack[bi] = math::min(a.pressure[k].slack[bi], a.room[at][bi] - load)
+}
+
+fn (a: mut Assigned)->save_global(
+    m: Input,
+    b: Body,
+    l: Live,
+    g: usize,
+    limit: u64,
+    rare_only: bool,
+) bool {
+    let v: u32 = l.globals[g]
+    let bi = usize(m.bank[usize(v)])
+    let first = usize(a.by_global_start[g])
+    let end = usize(a.by_global_start[g + 1])
+    var cost: u64 = 0
+    for x in a.by_global[first..<end] {
+        let k = usize(a.seg_block[usize(x)])
+        if a.pressure[k].calls == 0 {
+            continue
+        }
+        let seg: Segment = l.segs[usize(x)]
+        let crossed: usize
+        if seg.is_through(l.cfg, k) {
+            crossed = usize(a.pressure[k].calls)
+        } else {
+            crossed = seg.crossings(a.calls)
+        }
+        if crossed == 0 {
+            continue
+        }
+        if rare_only && l.call_weight[k] >= loop_weight(l.cfg.depth[k]) {
+            return false
+        }
+        cost = plus_sat(cost, times_sat(l.call_weight[k], u64(crossed + 1)))
+        if cost >= limit {
+            return false
+        }
+    }
+    if cost == 0 {
+        return false
+    }
+    let volatile_gprs: u64 = b.volatile_gprs()
+    var candidates: u64 = b.pool & b.banks[bi] & b.clobbers
+    for x in a.by_global[first..<end] {
+        let k = usize(a.seg_block[usize(x)])
+        let seg: Segment = l.segs[usize(x)]
+        if seg.end == seg.start {
+            return false
+        }
+        candidates &= ~a.through_mask[k]
+        for at in usize(seg.start / 4)..<(usize(seg.end / 4) + 1) {
+            let i: Inst = m.insts[at]
+            let uses: []Operand = m.uses(i.src)
+            if seg.crosses(i, at, volatile_gprs) {
+                candidates &= ~(fixed_uses(uses, v) | i.fixed_def())
+                continue
+            }
+            if a.through_count[k][bi] + a.load[at][bi] + i32(!i.counted(uses, v)) > a.room[at][bi] {
+                return false
+            }
+            candidates &= ~i.forbidden(uses, v, seg, at, a.writes[at])
+        }
+        candidates = a.forbid_partials(k, seg, candidates)
+        if candidates == 0 {
+            return false
+        }
+    }
+    let r: u8 = a.hint(g, candidates, b.clobbers)
+    a.home[usize(v)] = r
+    for ix in first..<end {
+        let x = usize(a.by_global[ix])
+        let k = usize(a.seg_block[x])
+        let seg: Segment = l.segs[x]
+        a->partial(k, seg, r)
+        var stored = false
+        for at in usize(seg.start / 4)..<(usize(seg.end / 4) + 1) {
+            if seg.crosses(m.insts[at], at, volatile_gprs) {
+                a.saves->push(Save{ at: u32(at), value: v, reg: r, store: !stored })
+                stored = true
+            } else {
+                a->raise_load(m, k, at, bi, v)
+            }
+        }
+    }
+    return true
+}
+
+// Null means a dead global: keep its slot but don't ask the rare-call pass.
+fn (a: Assigned).candidates(m: Input, b: Body, l: Live, g: usize, bi: usize, v: u32) ?u64 {
+    var candidates: u64 = b.pool & b.banks[bi]
+    for x in a.by_global[usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1])] {
+        let seg: Segment = l.segs[usize(x)]
+        let k = usize(a.seg_block[usize(x)])
+        if seg.end == seg.start {
+            return null
+        }
+        candidates &= ~a.through_mask[k]
+        if seg.is_through(l.cfg, k) {
+            if a.through_count[k][bi] + 1 > a.pressure[k].slack[bi] {
+                return 0
+            }
+            candidates &= ~(a.pressure[k].touched | a.partial_mask[k])
+        } else {
+            var fixed: u64 = 0
+            for at in usize(seg.start / 4)..<(usize(seg.end / 4) + 1) {
+                let i: Inst = m.insts[at]
+                let uses: []Operand = m.uses(i.src)
+                if (
+                    a.through_count[k][bi] + a.load[at][bi] + i32(!i.counted(uses, v))
+                    > a.room[at][bi]
+                ) {
+                    return 0
+                }
+                fixed |= i.forbidden(uses, v, seg, at, a.writes[at])
+            }
+            candidates &= ~fixed
+            if (candidates & a.partial_mask[k]) != 0 {
+                candidates = a.forbid_partials(k, seg, candidates)
+            }
+        }
+        if candidates == 0 {
+            break
+        }
+    }
+    return candidates
+}
+
+fn (a: mut Assigned)->place_globals(m: Input, b: Body, l: Live) {
+    for ix in 0..<a.order.len() {
+        let g = usize(a.order[ix].g)
+        let v: u32 = l.globals[g]
+        let vi = usize(v)
+        let bi = usize(m.bank[vi])
+        let candidates: ?u64 = a.candidates(m, b, l, g, bi, v)
+        if candidates == null {
+            continue
+        }
+        if candidates == 0 {
+            if !l.remat[vi] {
+                a.unfit->push(u32(g))
+            }
+            continue
+        }
+        if !l.remat[vi] && (candidates & b.clobbers) == 0 && (candidates & a.kept) == 0 {
+            a->find_calls(m, b, l.cfg)
+            let at: u32 = l.def_at[vi]
+            var limit: u64 = 128
+            if at != NONE && m.insts[usize(at)].fixed != NO_REG {
+                let k = usize(l.def_block[vi])
+                if l.cfg.depth[k] == 0 {
+                    limit += 64
+                } else {
+                    limit += l.call_weight[k]
+                }
+            }
+            if a->save_global(m, b, l, g, limit, true) {
+                continue
+            }
+        }
+        let r: u8 = a.hint(g, candidates, b.clobbers)
+        a.home[vi] = r
+        a.kept |= reg_bit(r) & ~b.clobbers
+        for ix2 in usize(a.by_global_start[g])..<usize(a.by_global_start[g + 1]) {
+            let x = usize(a.by_global[ix2])
+            let seg: Segment = l.segs[x]
+            let k = usize(a.seg_block[x])
+            if seg.is_through(l.cfg, k) {
+                a.through_count[k][bi] += 1
+                a.through_mask[k] |= reg_bit(r)
+                continue
+            }
+            a->partial(k, seg, r)
+            for at in usize(seg.start / 4)..<(usize(seg.end / 4) + 1) {
+                a->raise_load(m, k, at, bi, v)
+            }
+        }
+    }
+}
+
+fn (a: mut Assigned)->place_rare(m: Input, b: Body, l: Live, n: usize, count: usize) {
+    if a.unfit.len() == 0 {
+        return
+    }
+    var rare = false
+    for k in 0..<n {
+        if a.pressure[k].calls == 0 || l.call_weight[k] >= loop_weight(l.cfg.depth[k]) {
+            continue
+        }
+        if !rare {
+            rare = true
+            fit(mut a.rare, n, false)
+            paint(mut a.rare[0..<n], false)
+        }
+        a.rare[k] = true
+    }
+    if !rare {
+        return
+    }
+    a->find_calls(m, b, l.cfg)
+    fit(mut a.asks, count, false)
+    paint(mut a.asks[0..<count], false)
+    for k in 0..<n {
+        if !a.rare[k] {
+            continue
+        }
+        for seg in l.segs[usize(l.seg_start[k])..<usize(l.seg_start[k + 1])] {
+            let g = usize(seg.g)
+            if a.asks[g] || a.home[usize(l.globals[g])] != NO_REG {
+                continue
+            }
+            if seg.is_through(l.cfg, k) || seg.crossings(a.calls) != 0 {
+                a.asks[g] = true
+            }
+        }
+    }
+    for ix in 0..<a.unfit.len() {
+        let g = usize(a.unfit[ix])
+        if a.asks[g] {
+            a->save_global(m, b, l, g, l.weight[g], false)
+        }
+    }
+}
+
+fn (a: mut Assigned)->assign(m: Input, b: Body, l: Live) {
+    let n: usize = l.cfg.ids.len()
+    let count = usize(l.def_start[n])
+    a->compute_pressure(m, b, l, n)
+    fit(mut a.load, b.ni, [0, 0])
+    fit(mut a.through_count, n, [0, 0])
+    fit(mut a.through_mask, n, 0)
+    fit(mut a.partial_mask, n, 0)
+    fit(mut a.partial_head, n, NONE)
+    paint(mut a.load[0..<b.ni], [0, 0])
+    paint(mut a.through_count[0..<n], [0, 0])
+    paint(mut a.through_mask[0..<n], 0)
+    paint(mut a.partial_mask[0..<n], 0)
+    paint(mut a.partial_head[0..<n], NONE)
+    a.partials->clear()
+    a->index_segments(l, n, count)
+    a.order->clear()
+    for g in 0..<count {
+        a.order->push(Ranked{ weight: l.weight[g], g: u32(g) })
+    }
+    a.order->sort_by(fn(x: Ranked, y: Ranked) bool {
+        if x.weight != y.weight {
+            return x.weight > y.weight
+        }
+        return x.g < y.g
+    })
+    a->collect_hints(m, b, l, count)
+    fit(mut a.home, b.nv, NO_REG)
+    paint(mut a.home[0..<b.nv], NO_REG)
+    a.saves->clear()
+    a.unfit->clear()
+    a.calls->clear()
+    a.kept = 0
+    a.found_calls = false
+    a->place_globals(m, b, l)
+    a->place_rare(m, b, l, n, count)
+    a.acts->clear()
+    fit(mut a.act_start, n + 1, 0)
+    fit(mut a.block_regs, n, 0)
+    for k in 0..<n {
+        let start: usize = a.acts.len()
+        a.act_start[k] = u32(start)
+        a.block_regs[k] = a.through_mask[k] | a.partial_mask[k]
+        for seg in l.segs[usize(l.seg_start[k])..<usize(l.seg_start[k + 1])] {
+            let v: u32 = l.globals[usize(seg.g)]
+            let r: u8 = a.home[usize(v)]
+            if r != NO_REG {
+                a.acts->push(Act{ at: seg.end / 4, value: v, reg: r, late: seg.end % 4 != 3 })
+            }
+        }
+        a.acts[start..]->sort_by(fn(x: Act, y: Act) bool {
+            if x.at != y.at {
+                return x.at > y.at
+            }
+            return !x.late && y.late
+        })
+    }
+    a.act_start[n] = u32(a.acts.len())
+    a.saves->sort_by(fn(x: Save, y: Save) bool {
+        return x.at > y.at
+    })
+}
+
+fn Assigned.new() Assigned {
+    return Assigned{
+        pressure: List<Pressure>.new(),
+        writes: List<u64>.new(),
+        room: List<[2]i32>.new(),
+        local_live: List<bool>.new(),
+        load: List<[2]i32>.new(),
+        through_count: List<[2]i32>.new(),
+        through_mask: List<u64>.new(),
+        partial_mask: List<u64>.new(),
+        partial_head: List<u32>.new(),
+        partials: List<Partial>.new(),
+        by_global_start: List<u32>.new(),
+        by_global: List<u32>.new(),
+        seg_block: List<u32>.new(),
+        fill: List<u32>.new(),
+        order: List<Ranked>.new(),
+        hint_start: List<u32>.new(),
+        pairs: List<HintPair>.new(),
+        hints: List<Hint>.new(),
+        home: List<u8>.new(),
+        saves: List<Save>.new(),
+        acts: List<Act>.new(),
+        act_start: List<u32>.new(),
+        block_regs: List<u64>.new(),
+        unfit: List<u32>.new(),
+        calls: List<u32>.new(),
+        rare: List<bool>.new(),
+        asks: List<bool>.new(),
+        kept: 0,
+        found_calls: false,
+    }
+}
+
+fn (x: mut Assigned)->trim_after_body() {
+    trim(mut x.pressure, 24)
+    trim(mut x.writes, 8)
+    trim(mut x.room, 8)
+    trim(mut x.local_live, 1)
+    trim(mut x.load, 8)
+    trim(mut x.through_count, 8)
+    trim(mut x.through_mask, 8)
+    trim(mut x.partial_mask, 8)
+    trim(mut x.partial_head, 4)
+    trim(mut x.partials, 16)
+    trim(mut x.by_global_start, 4)
+    trim(mut x.by_global, 4)
+    trim(mut x.seg_block, 4)
+    trim(mut x.fill, 4)
+    trim(mut x.order, 16)
+    trim(mut x.hint_start, 4)
+    trim(mut x.pairs, 16)
+    trim(mut x.hints, 8)
+    trim(mut x.home, 1)
+    trim(mut x.saves, 12)
+    trim(mut x.acts, 12)
+    trim(mut x.act_start, 4)
+    trim(mut x.block_regs, 8)
+    trim(mut x.unfit, 4)
+    trim(mut x.calls, 4)
+    trim(mut x.rare, 1)
+    trim(mut x.asks, 1)
+}
