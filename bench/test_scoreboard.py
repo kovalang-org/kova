@@ -182,7 +182,8 @@ class ScoreboardTest(unittest.TestCase):
     def test_oracles(self):
         row = dict(kind='quiet', graph='map-main', checksum=25154809613445)
         self.assertEqual(inputs.oracle(row, 'native', b'25154809613445\n'), 9_000_000)
-        for lane, output in (('native', b'1\n'), ('native', b''), ('new', b''), (inputs.UNCHECKED_LANE, b'')):
+        for lane, output in (('native', b'1\n'), ('native', b''), ('new', b''), (inputs.UNCHECKED_LANE, b''),
+                             ('llvm-o2-release', b'')):
             with self.assertRaisesRegex(ValueError, 'failed quiet oracle'):
                 inputs.oracle(row, lane, output)
         # The captured build and an older base revision check the checksum inside the program; so do today's set and
@@ -190,7 +191,7 @@ class ScoreboardTest(unittest.TestCase):
         for lane in ('clang', 'matched', 'base'):
             self.assertEqual(inputs.oracle(row, lane, b''), 9_000_000)
         set_row = dict(kind='quiet', graph='set-main', checksum=2000000)
-        for lane in ('native', inputs.UNCHECKED_LANE):
+        for lane in ('native', inputs.UNCHECKED_LANE, 'llvm-o2-release'):
             self.assertEqual(inputs.oracle(set_row, lane, b''), 9_000_000)
         self.assertEqual(inputs.oracle(row, 'go', b'25154809613445\n'), 9_000_000)
         self.assertEqual(inputs.oracle(row, 'c-handwritten', b'25154809613445\n'), 9_000_000)
@@ -328,7 +329,7 @@ class ScoreboardTest(unittest.TestCase):
                     inputs.frozen_archive()
         message = str(stop.exception)
         self.assertIn('not published', message)
-        self.assertIn('Kova via C and matched C lanes and core_llvm.py', message)
+        self.assertIn('Only the Kova via C and matched C lanes need it', message)
         self.assertIn('bench/README.md', message)
         self.assertNotIn('download', message)
 

@@ -222,27 +222,31 @@ def row_action(key, work):
     return inputs.action(dest, inputs.open_frozen(dest, [key], False), key)
 
 
+def runtime_sample(action, lane, exe):
+    env = dict(ENV, PATH=os.environ['PATH'], **action.get('env', {}))
+    r = run(inputs.runtime_argv(action, str(exe)), exe.parent, env)
+    if r['status'] or r['stderr']:
+        raise ValueError(f'exit {r["status"]}, stderr {r["stderr"][:200]!r}')
+    work = inputs.oracle(action, 'c-handwritten' if lane == 'c' else lane, r['stdout'])
+    sample = dict({k: v for k, v in r.items() if k not in ('status', 'stdout', 'stderr')}, lane=lane, work=work,
+                  load=load(), time=round(time.time(), 1), variable_work=action.get('benchmark') == 'zoo_batch')
+    if action['kind'] == 'frontend':
+        sample['phase_ns'] = frontend_row.phase_ns(r['stdout'])
+    return sample
+
+
 def measure_row(action, lanes, reps, repeat):
     """A series: one untimed run per lane, which checks its output and warms it (on macOS a fresh binary's first
     run is cold), then `reps` rounds, the lanes in an order that rotates each round. With `repeat`, a second series
     when a lane's rounds spread more than bench.py --full allows; the reports read the last series."""
     samples, errors, spreads = [], {}, []
-    env = dict(ENV, PATH=os.environ['PATH'], **action.get('env', {}))
 
     def one(lane):
-        r = run(inputs.runtime_argv(action, str(lanes[lane])), lanes[lane].parent, env)
         try:
-            if r['status'] or r['stderr']:
-                raise ValueError(f'exit {r["status"]}, stderr {r["stderr"][:200]!r}')
-            work = inputs.oracle(action, 'c-handwritten' if lane == 'c' else lane, r['stdout'])
+            return runtime_sample(action, lane, lanes[lane])
         except ValueError as e:  # NotComparable included
             errors[lane] = str(e)
             return None
-        sample = dict({k: v for k, v in r.items() if k not in ('status', 'stdout', 'stderr')}, lane=lane, work=work,
-                      load=load(), time=round(time.time(), 1), variable_work=action.get('benchmark') == 'zoo_batch')
-        if action['kind'] == 'frontend':
-            sample['phase_ns'] = frontend_row.phase_ns(r['stdout'])
-        return sample
 
     inputs.warm_fixture(action)
     for series in range(2 if repeat else 1):

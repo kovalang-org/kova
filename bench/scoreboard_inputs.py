@@ -309,7 +309,7 @@ def frozen_archive(required=True):
         return None
     raise FrozenMissing(
         f'{archive} missing: the frozen C reference is a private capture, not published (it records the capture '
-        'machine\'s paths and toolchain). Only the Kova via C and matched C lanes and core_llvm.py need it; every '
+        'machine\'s paths and toolchain). Only the Kova via C and matched C lanes need it; every '
         'other lane reads its in-tree copy (bench/README.md, "Frozen C reference").')
 
 
@@ -985,7 +985,8 @@ def oracle(a, lane, output):
         # Every program prints the checksum except a Kova main that checks it inside the program and prints
         # nothing: the captured build's, a base revision's from before its main printed, and today's json and set.
         want = f"{a['checksum']}\n"
-        checks_itself = lane in ('base', *C_LANES) or (a['graph'] in QUIET_MAINS and lane in ('native', UNCHECKED_LANE))
+        checks_itself = lane in ('base', *C_LANES) or (
+            a['graph'] in QUIET_MAINS and lane in ('native', UNCHECKED_LANE, 'llvm-o2-release'))
         if text == want or (text == '' and checks_itself):
             return CHECKSUM_WORK[a['graph'].removesuffix('-main')]
         if lane == 'c-handwritten':

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Measure core with L9 and LLVM, including a trace-free LLVM control, against C; with --macos, Kova release
-against the LLVM control (and Zig for the front end) on macOS arm64, on the Mac KOVA_REMOTE_HOST names."""
+against the LLVM control (and Zig for the front end) on macOS arm64, on the Mac KOVA_REMOTE_HOST names.
+Use --scoreboard for paired release CPU across every scoreboard input on either host."""
 
 import argparse
 import json
@@ -13,7 +14,8 @@ import sys
 import tempfile
 
 import bench
-from common import ROOT, capture, chosen, table, uptime, values
+import build_cost
+from common import ROOT, capture, chosen, pair, table, uptime, values
 import frontend_row
 from kova_output import build_output_flags
 import scoreboard_inputs as inputs
@@ -21,12 +23,13 @@ import targets
 
 
 ROWS = tuple(f'{name}-main' for name in inputs.FROZEN_MAINS) + (frontend_row.ROW,)
-MAC_LANES = ('native', 'llvm-o2-release', 'zig')
+RELEASE_LANES = ('native', 'llvm-o2-release')
+MAC_LANES = (*RELEASE_LANES, 'zig')
 
 
 def core_binary(out, source, name, kova, *, oracle, release=False):
     out.mkdir()
-    env = dict(bench.ENV, XDG_CACHE_HOME=str(out / 'cache'))
+    env = dict(bench.ENV, XDG_CACHE_HOME=str(out / 'cache'), TMPDIR=str(out))
     ir = out / 'core.ll'
     if oracle:
         env['KOVA_INTERNAL_LLVM_IR'] = str(ir)
@@ -135,7 +138,128 @@ def measure(out, reps):
     bench.save(out / 'receipt.json', dict(preparation=prep, reps=reps, results=result))
 
 
-def macos(out, at, reps, max_load, selected):
+def prepare_scoreboard(out, kova):
+    if not kova.is_file():
+        raise ValueError(f'{kova}: build Kova first or use --kova')
+    jobs = list(inputs.packages())
+    if not jobs:
+        raise ValueError('no scoreboard programs')
+    for _, name, keys in jobs:
+        if not keys:
+            raise ValueError(f'{name}: no scoreboard inputs')
+    out.mkdir(parents=True)
+    mac = sys.platform == 'darwin'
+    manifest = inputs.open_frozen(out, inputs.oracle_rows(), references=False)
+    launcher = None if mac else inputs.build_launcher(out)['exe']
+    packages, actions, failures = {}, {}, {}
+    for source, name, keys in jobs:
+        work = out / 'packages' / name
+        work.mkdir(parents=True)
+        lanes = {}
+        for lane in RELEASE_LANES:
+            try:
+                lanes[lane] = core_binary(work / lane, source, build_cost.manifest_name(source, name), kova,
+                                          oracle=lane != 'native', release=True)
+            except (OSError, ValueError, sp.SubprocessError) as e:
+                failures.setdefault(name, {})[lane] = str(e)
+                print(f'{name} ({lane} build): {e}', file=sys.stderr, flush=True)
+        if name in failures:
+            continue
+        for key in keys:
+            actions[key] = inputs.action(out, manifest, key)
+        graph = actions[keys[0]]['graph']
+        if not mac and graph in manifest['graphs'] and manifest['graphs'][graph]['clang']['hash_return_address'] is not None:
+            for binary in lanes.values():
+                binary.update(seed=manifest['hash_entropy']['bytes'], entropy='getrandom8')
+        packages[name] = dict(lanes=lanes, keys=keys)
+        print(f'{name}: built both lanes', file=sys.stderr, flush=True)
+    plan = dict(packages=packages, actions=actions, launcher=launcher, build_failures=failures,
+                git=capture('git', '-C', ROOT, 'rev-parse', 'HEAD'), kova=inputs.digest(kova))
+    bench.save(out / 'prepare.json', plan)
+
+
+def sample_scoreboard(out, action, lane, binary, launcher, tag, timed):
+    if launcher is None:
+        return targets.runtime_sample(action, lane, Path(binary['exe']))
+    return bench.sample(out, action, lane, binary, launcher, tag, timed, counted=False)
+
+
+def scoreboard_row(out, action, lanes, launcher, index):
+    """One checked warm-up per lane, then adjacent CPU pairs; reverse the second pair near parity."""
+    samples = []
+    order = pair(RELEASE_LANES, index)
+    lane = 'input'
+    try:
+        out.mkdir(parents=True)
+        inputs.warm_fixture(action)
+        for lane in order:
+            sample_scoreboard(out, action, lane, lanes[lane], launcher, 'check', False)
+        ratios = []
+        for rep in range(2):
+            cpu = {}
+            for lane in pair(order, rep):
+                s = sample_scoreboard(out, action, lane, lanes[lane], launcher, str(rep), True)
+                samples.append(dict(s, round=rep))
+                cpu[lane] = s['cpu_us'] / (s['work'] if action.get('benchmark') == 'zoo_batch' else 1)
+                if cpu[lane] <= 0:
+                    raise ValueError('nonpositive CPU time per unit of work')
+            ratios.append(cpu['native'] / cpu['llvm-o2-release'])
+            if not .95 <= ratios[0] <= 1.05:
+                break
+        return dict(ratio=statistics.median(ratios), samples=samples)
+    except (OSError, ValueError, sp.SubprocessError, ZeroDivisionError) as e:
+        return dict(error=f'{lane}: {e}', samples=samples)
+
+
+def measure_scoreboard(out):
+    plan = bench.read(out / 'prepare.json')
+    if plan['launcher'] is None:
+        targets.build_launcher(out)
+    results, programs = {}, {}
+    data = dict(host=targets.host_info(), git=plan['git'], kova=plan['kova'], build_failures=plan['build_failures'],
+                inputs=results, programs=programs, load_start=targets.load())
+    for name, package in plan['packages'].items():
+        keys = package['keys']
+        for key in keys:
+            row = scoreboard_row(out / 'runs' / key, plan['actions'][key], package['lanes'], plan['launcher'],
+                                 len(results))
+            results[key] = dict(row, program=name)
+            status = row['error'] if 'error' in row else f'{row["ratio"]:.3f}×'
+            print(f'{key}: {status}', file=sys.stderr, flush=True)
+        if all('error' not in results[key] for key in keys):
+            programs[name] = dict(inputs=len(keys), ratio=statistics.geometric_mean(results[k]['ratio'] for k in keys))
+    data['load_end'] = targets.load()
+    return data
+
+
+def scoreboard_report(out, data):
+    programs = data['programs']
+    errors = [f'Excluded {row["program"]} (input {key}): {row["error"]}'
+              for key, row in data['inputs'].items() if 'error' in row]
+    lines = []
+    if programs:
+        ratios = {name: p['ratio'] for name, p in programs.items()}
+        worst = max(ratios, key=ratios.get)
+        count = sum(p['inputs'] for p in programs.values())
+        lines.append(f'same graph through Clang -O2: geomean {statistics.geometric_mean(ratios.values()):.3f}× '
+                     f'({len(programs)} programs, {count} inputs); worst {worst} {ratios[worst]:.2f}×')
+        lines.append(table('Program,Inputs,Native ÷ LLVM CPU',
+                           [(name, p['inputs'], f'{p["ratio"]:.3f}×') for name, p in programs.items()]))
+    else:
+        lines.append('same graph through Clang -O2: no geomean (no paired programs)')
+    host = data['host']
+    lines.append(f'{host["cpu"]} ({host["target"]}), checkout `{data["git"][:12]}`; '
+                 f'1-minute load {data["load_start"][0]:.2f} → {data["load_end"][0]:.2f}.')
+    for name, failures in data['build_failures'].items():
+        lines.extend(f'Excluded {name} ({lane} build): {error}' for lane, error in failures.items())
+    lines.extend(errors)
+    text = '\n\n'.join(lines) + '\n'
+    (out / 'REPORT.md').write_text(text)
+    print(text, end='')
+    return int(not programs or bool(errors))
+
+
+def macos(out, at, reps, max_load, selected, *, scoreboard=False):
     """The rows on macOS through tools/remote_run.py, which builds a Debug kova at `at` there: the receipt and
     REPORT.md in `out`."""
     host = os.environ.get('KOVA_REMOTE_HOST')
@@ -143,15 +267,22 @@ def macos(out, at, reps, max_load, selected):
         raise SystemExit('core_llvm: set KOVA_REMOTE_HOST to the Mac\'s ssh destination')
     at = capture('git', '-C', ROOT, 'rev-parse', '--verify', at + '^{commit}')
     out.mkdir(parents=True)
-    command = ['python3', '-B', 'bench/core_llvm.py', '_macos', str(reps), str(max_load), *selected]
-    with (out / 'receipt.json').open('w') as receipt:
+    command = ['python3', '-B', 'bench/core_llvm.py']
+    command += ['_macos_scoreboard'] if scoreboard else ['_macos', str(reps), str(max_load), *selected]
+    with tempfile.TemporaryFile(mode='w+', encoding='utf-8', dir=out) as receipt:
         code = sp.run([sys.executable, str(targets.REMOTE), '--host', 'macos', '--at', at, '--', *command],
                       cwd=ROOT, stdout=receipt).returncode
-    if code:
-        raise SystemExit(f'core_llvm: the run on {host} exited {code}; see {out / "receipt.json"}')
-    data = bench.read(out / 'receipt.json')
+        if code:
+            raise SystemExit(f'core_llvm: the run on {host} exited {code}; no receipt written')
+        receipt.seek(0)
+        try:
+            data = json.load(receipt)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise SystemExit(f'core_llvm: invalid receipt from {host}: {e}') from e
     data['git'] = at
     bench.save(out / 'receipt.json', data)
+    if scoreboard:
+        return scoreboard_report(out, data)
     (out / 'REPORT.md').write_text(macos_report(data))
     print((out / 'REPORT.md').read_text(), end='')
 
@@ -228,7 +359,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path, help='fresh output directory')
     parser.add_argument('--kova', type=Path, default=ROOT / 'zig-out/bin/kova')
-    parser.add_argument('--reps', type=int, default=7, help='rounds per row; 1 times one row without a quiet slot')
+    parser.add_argument('--reps', type=int, help='rounds per row (default: 7); 1 times one row without a quiet slot')
+    parser.add_argument('--scoreboard', action='store_true', help='compare release CPU over all scoreboard inputs')
     parser.add_argument('--only', nargs='+', choices=sorted({*ROWS, *targets.FULL_ROWS}), metavar='ROW',
                         help='select exact rows (any of the scoreboard\'s with --macos)')
     parser.add_argument('--hold-tests', action='store_true', help='also exclude test jobs in the quiet slot')
@@ -238,6 +370,21 @@ def main():
     parser.add_argument('--max-load', type=float, default=targets.MAX_LOAD,
                         help='with --macos: time once the 1-minute load is at most this')
     args = parser.parse_args()
+    if args.scoreboard:
+        if args.only is not None or args.reps is not None or args.hold_tests:
+            parser.error('--scoreboard does not take --only, --reps or --hold-tests')
+        out = args.out.resolve()
+        if args.macos:
+            return macos(out, args.at, None, None, (), scoreboard=True)
+        if not bench.SHARED_HOST:
+            parser.error(bench.TIMING_ONLY)
+        script = [sys.executable, '-B', Path(__file__).resolve()]
+        sp.run([bench.HEAVY, 'build', '--', *script, '_prepare_scoreboard', out, args.kova.resolve()], check=True)
+        env = dict(os.environ, KOVA_BENCH_MODE='1')
+        sp.run([bench.HEAVY, 'measure-quiet', '--', *script, '_measure_scoreboard', out], env=env, check=True)
+        return scoreboard_report(out, bench.read(out / 'receipt.json'))
+    if args.reps is None:
+        args.reps = 7
     if args.reps < 1:
         parser.error('--reps must be positive')
     if args.macos:
@@ -270,5 +417,16 @@ if __name__ == '__main__':
         measure(Path(sys.argv[2]), int(sys.argv[3]))
     elif sys.argv[1:2] == ['_macos']:
         measure_macos(int(sys.argv[2]), float(sys.argv[3]), sys.argv[4:])
+    elif sys.argv[1:2] == ['_prepare_scoreboard']:
+        prepare_scoreboard(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif sys.argv[1:2] == ['_measure_scoreboard']:
+        out = Path(sys.argv[2])
+        bench.save(out / 'receipt.json', measure_scoreboard(out))
+    elif sys.argv[1:2] == ['_macos_scoreboard']:
+        with tempfile.TemporaryDirectory(prefix='kova-scoreboard-') as scratch:
+            out = Path(scratch) / 'run'
+            prepare_scoreboard(out, ROOT / 'zig-out/bin/kova')
+            json.dump(measure_scoreboard(out), sys.stdout, indent=1)
+            print()
     else:
-        main()
+        sys.exit(main())
