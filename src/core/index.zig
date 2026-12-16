@@ -445,10 +445,13 @@ pub fn loopNest(ix: *const Index, a: A, left: *usize) (A.Error || error{WorkLimi
 
 /// Definitions whose shape the verifier re-reads, not just their values.
 pub fn shapeUses(ix: *const Index, a: A) A.Error![]bool {
-    return shapeUsesExcept(ix, a, &.{});
+    return shapeUsesAfter(ix, a, .{});
 }
 
-pub fn shapeUsesExcept(ix: *const Index, a: A, discharged: []const bool) A.Error![]bool {
+pub fn shapeUsesAfter(ix: *const Index, a: A, edits: struct {
+    discharged: []const bool = &.{},
+    item_lanes: []const ?G.ItemBounds.Lanes = &.{},
+}) A.Error![]bool {
     const g = ix.g;
     const pinned = try a.alloc(bool, g.types.items.len);
     @memset(pinned, false);
@@ -461,13 +464,14 @@ pub fn shapeUsesExcept(ix: *const Index, a: A, discharged: []const bool) A.Error
         },
         else => {},
     };
-    for (g.item_bounds.items) |item| {
-        if (discharged.len != 0 and discharged[n(item.guard)]) continue;
+    for (g.item_bounds.items, 0..) |item, k| {
+        if (edits.discharged.len != 0 and edits.discharged[n(item.guard)]) continue;
         pinned[n(item.pointer)] = true;
         const add = (ix.op(item.pointer) orelse continue).*;
         if (add != .ptr_add) continue;
-        pinned[n(add.ptr_add[0])] = true;
         pinned[n(add.ptr_add[1])] = true;
+        if (item.backing == .lanes or (edits.item_lanes.len != 0 and edits.item_lanes[k] != null)) continue;
+        pinned[n(add.ptr_add[0])] = true;
         const term = g.basic(item.guard).term orelse continue;
         if (term == .check and term.check.pred == .index) pinned[n(term.check.pred.index[1])] = true;
     }

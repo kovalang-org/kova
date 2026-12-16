@@ -115,10 +115,13 @@ pub const Run = struct {
         std.debug.assert(std.meta.eql(r.layout.item, d.item));
         const fields = d.backing.descriptor;
         const l = V.layout(types, dest).?;
-        const home = try V.reserve(g, l);
+        const shape = F.layout(types, dest);
+        // Promotion only needs the slice layout in the non-compact graph.
+        const stored: F.ValueTypeId = if (!g.compact_copies and shape == .slice) dest else .{ .source = .void };
+        const home = try V.reserveTyped(g, l, stored);
         var items = r.items;
-        if (F.layout(types, dest) == .string) {
-            std.debug.assert(F.layout(types, dest).string == .non_owning);
+        if (shape == .string) {
+            std.debug.assert(shape.string == .non_owning);
             try V.zeroBytes(g, home, l.bytes());
             const nonempty = try g.emit(.bool_, .{ .compare = .{ .op = .ne, .operands = .{ r.count, try g.emit(G.word, .{ .iconst = 0 }) } } });
             items = try g.emit(.ptr, .{ .select = .{ .cond = nonempty, .yes = items, .no = try g.emit(.ptr, .{ .data_addr = "" }) } });

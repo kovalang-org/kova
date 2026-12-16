@@ -170,7 +170,7 @@ const Simplify = struct {
             .parts = parts,
             .rep = try a.alloc(G.Value, g.types.items.len),
             .acts = try a.alloc(Action, g.insts.items.len),
-            .pinned = try Ix.shapeUsesExcept(ix, a, places.dropped),
+            .pinned = try Ix.shapeUsesAfter(ix, a, .{ .discharged = places.dropped }),
             .places = places,
             .terms = try a.alloc(?G.Term, g.blocks.items.len),
             .safe_fits = if (parts.bounds and loop)

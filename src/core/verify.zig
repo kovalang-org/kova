@@ -260,6 +260,9 @@ const Verifier = struct {
                     .cell => |cell| if (!holdsArray(v.g.layout_types orelse .{}, cell.ty, cell.room, len, item.stride)) return false,
                 }
             },
+            .lanes => |l| {
+                if (l.items != base or l.count != count or v.g.ty(base) != .ptr or !std.meta.eql(v.g.ty(count), G.word)) return false;
+            },
             .descriptor => |desc| {
                 const count_ptr = (v.op(count, .load) orelse return false).pointer;
                 const items_ptr = (v.op(base, .load) orelse return false).pointer;
@@ -992,6 +995,30 @@ test "descriptor item bounds use count and items from one descriptor, reading it
     // The store through the item address doesn't write the home; one through the home does.
     store.pointer = base;
     try expectReadOnly(&g, false);
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+}
+
+test "lane receipt names the exact items pointer and checked count" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .ptr, .ptr, G.word, G.word }, .result = null });
+    const items: G.Value = @fromBackingInt(0);
+    const other: G.Value = @fromBackingInt(1);
+    const index: G.Value = @fromBackingInt(2);
+    const count: G.Value = @fromBackingInt(3);
+    const guard = try g.guard(.{ .index = .{ index, count } }, .{ .file = "test.kova", .line = 1, .col = 1 });
+    const stride = try g.emit(G.word, .{ .iconst = 8 });
+    const offset = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ index, stride } } });
+    const pointer = try g.emit(.ptr, .{ .ptr_add = .{ items, offset } });
+    try g.effect(.{ .store = .{ .pointer = pointer, .value = index } });
+    g.end(.{ .ret = null });
+    try g.item_bounds.append(g.a, .{ .pointer = pointer, .guard = guard, .stride = 8, .backing = .{ .lanes = .{ .items = items, .count = count } } });
+    try body(&g, &.{}, &.{}, 0, 0, 0);
+    const lanes = &g.item_bounds.items[0].backing.lanes;
+    lanes.items = other;
+    try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
+    lanes.items = items;
+    lanes.count = index;
     try std.testing.expectError(error.InvalidBounds, body(&g, &.{}, &.{}, 0, 0, 0));
 }
 

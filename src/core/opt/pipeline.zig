@@ -281,7 +281,7 @@ pub const Driver = struct {
             }
             const out = switch (pass) {
                 .simplify, .@"simplify-after-promote" => try Simplify.runNamed(a, current, &index.?, d.config.simplify, &total.simplify, checker.name),
-                .promote, .@"promote-after-inline" => try Promote.run(a, current, &index.?, &total.promote),
+                .promote, .@"promote-after-inline" => try Promote.run(a, current, &index.?, interprocedural, &total.promote),
                 .specialise => if (interprocedural) try Specialise.run(a, &index.?, resolver, &total.spec) else unreachable,
                 .@"inline" => if (dev) try Inline.operators(a, g.a, &index.?, resolver, &total.graft) else if (interprocedural) try Inline.run(a, g.a, current, &index.?, resolver, .{ .recursive = d.config.recursive_large and snapshots, .once = d.config.called_once }, &total.graft) else unreachable,
                 .switches => try Switches.run(a, &index.?, &total.switches),

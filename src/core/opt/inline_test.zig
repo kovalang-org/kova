@@ -71,7 +71,7 @@ test "splicing a known indirect call closes its result home; checks refer to the
     try std.testing.expectEqual(1, counts.spliced);
     var ix = try index(&out, &.{});
     var promotion: Promote.Counts = .{};
-    const promoted = (try Promote.run(a, &out, &ix, &promotion)).?;
+    const promoted = (try Promote.run(a, &out, &ix, false, &promotion)).?;
     _ = try index(&promoted, &.{});
     try std.testing.expectEqual(0, promoted.slots.items.len);
 }

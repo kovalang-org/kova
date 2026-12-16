@@ -504,6 +504,7 @@ pub fn mapItem(item: ItemBounds, m: anytype) ItemBounds {
     return .{ .pointer = m.value(item.pointer), .guard = m.block(item.guard), .stride = item.stride, .backing = switch (item.backing) {
         .array => item.backing,
         .descriptor => |d| .{ .descriptor = .{ .base = m.value(d.base), .count = d.count, .items = d.items } },
+        .lanes => |l| .{ .lanes = .{ .items = m.value(l.items), .count = m.value(l.count) } },
     } };
 }
 
@@ -533,7 +534,10 @@ pub const ItemBounds = struct {
     backing: union(enum) {
         array: u32,
         descriptor: struct { base: Value, count: u32, items: u32 },
+        lanes: Lanes,
     },
+
+    pub const Lanes = struct { items: Value, count: Value };
 };
 pub const Inst = struct { result: ?Value, op: Op };
 /// Only a jump carries arguments: one per parameter of `to`, bound together

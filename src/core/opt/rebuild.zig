@@ -121,6 +121,7 @@ pub const Writer = struct {
     m: Map,
     slots: []G.Slot = &.{},
     discharged_items: []const bool = &.{},
+    item_lanes: []const ?G.ItemBounds.Lanes = &.{}, // Replaces backing in input IDs.
 
     pub fn init(a: A, old: *const G.Graph, blocks: usize, keep_slots: ?[]const bool) A.Error!Writer {
         var g = try G.Graph.init(a, old.shape);
@@ -217,9 +218,13 @@ pub const Writer = struct {
     }
 
     pub fn finish(w: *Writer) A.Error!G.Graph {
-        for (w.old.item_bounds.items) |item| {
-            if (w.discharged_items.len != 0 and w.discharged_items[n(item.guard)]) continue;
-            if (n(w.m.values[n(item.pointer)]) == Ix.unset) continue;
+        for (w.old.item_bounds.items, 0..) |old, k| {
+            if (w.discharged_items.len != 0 and w.discharged_items[n(old.guard)]) continue;
+            if (n(w.m.values[n(old.pointer)]) == Ix.unset) continue;
+            var item = old;
+            if (w.item_lanes.len != 0) if (w.item_lanes[k]) |l| {
+                item.backing = .{ .lanes = l };
+            };
             try w.g.item_bounds.append(w.g.a, G.mapItem(item, &w.m));
         }
         return w.g;

@@ -3,6 +3,7 @@
 //! dominator tree. A failed analysis budget leaves the graph untouched.
 const std = @import("std");
 const G = @import("../graph.zig");
+const F = @import("../../facts.zig");
 const Ix = @import("../index.zig");
 const L = @import("../liveness.zig");
 const Rebuild = @import("rebuild.zig");
@@ -27,11 +28,11 @@ pub const Counts = struct {
     receipts: u32 = 0,
 };
 
-pub fn run(a: A, g: *const G.Graph, ix: *Ix.Index, counts: *Counts) A.Error!?G.Graph {
+pub fn run(a: A, g: *const G.Graph, ix: *Ix.Index, slice_values: bool, counts: *Counts) A.Error!?G.Graph {
     if (g.slots.items.len == 0) return null;
     var left: usize = max_work;
     var local: Counts = .{};
-    const out = plan(a, g, ix, &local, &left) catch |err| switch (err) {
+    const out = plan(a, g, ix, slice_values, &local, &left) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WorkLimit => {
             counts.bounded += 1;
@@ -125,6 +126,7 @@ const Planner = struct {
     accesses: std.ArrayList(Access) = .empty,
     cells: std.ArrayList(Cell) = .empty,
     repoint: Repoint = .{},
+    item_lanes: []?G.ItemBounds.Lanes = &.{},
 
     fn record(p: *Planner, block: G.Block, i: usize, pointer: G.Value, bytes: u32, ty: ?G.Ty, kind: @FieldType(Access, "kind"), pinned: bool) A.Error!void {
         const id = p.ix.slot_root[n(pointer)];
@@ -167,9 +169,35 @@ const Planner = struct {
         };
     }
 
-    fn collect(p: *Planner) A.Error!void {
-        const pinned = try Ix.shapeUses(p.ix, p.a);
+    /// Only an addressed receipt on the whole typed snapshot can become a
+    /// lane receipt. Its verified loads will be renamed like any other use.
+    /// Keep this release-only scan out of the shared promotion code.
+    noinline fn sliceReceipts(p: *Planner) A.Error!void {
+        const types = p.g.layout_types orelse return;
+        for (p.g.item_bounds.items, 0..) |item, k| {
+            if (item.backing != .descriptor) continue;
+            const d = item.backing.descriptor;
+            const op = p.ix.op(d.base) orelse continue;
+            if (op.* != .slot_addr or p.ix.slot_use[n(op.slot_addr)] != .closed) continue;
+            const slot = p.g.slots.items[n(op.slot_addr)];
+            if (slot.source or slot.exposed or slot.bounded or slot.size != 2 * G.word.bytes() or
+                d.items != 0 or d.count != G.word.bytes() or F.layout(types, slot.stored) != .slice) continue;
+            const count, const items = countAndItems(p.ix, item) orelse continue;
+            // Keep reading directly from an immutable input when Repoint can
+            // do so; in particular do not extend lifetimes across calls.
+            if (p.repoint.word(count) != null) continue;
+            if (p.item_lanes.len == 0) {
+                p.item_lanes = try p.a.alloc(?G.ItemBounds.Lanes, p.g.item_bounds.items.len);
+                @memset(p.item_lanes, null);
+            }
+            p.item_lanes[k] = .{ .items = items, .count = count };
+        }
+    }
+
+    fn collect(p: *Planner, slice_values: bool) A.Error!void {
         p.repoint = try .plan(p.a, p.ix);
+        if (slice_values) try p.sliceReceipts();
+        const pinned = try Ix.shapeUsesAfter(p.ix, p.a, .{ .item_lanes = p.item_lanes });
         for (p.ix.rpo) |b| {
             const block = p.g.basic(b);
             for (p.g.insts.items[block.start..][0..block.count], block.start..) |inst, i| switch (inst.op) {
@@ -477,14 +505,6 @@ const Repoint = struct {
         return if (root != none and ix.slot_use[root] == .closed) root else null;
     }
 
-    fn countAndItems(ix: *const Ix.Index, item: G.ItemBounds) ?[2]G.Value {
-        const term = ix.g.basic(item.guard).term.?;
-        if (term != .check or term.check.pred != .index) return null;
-        const add = ix.op(item.pointer) orelse return null;
-        if (add.* != .ptr_add) return null;
-        return .{ term.check.pred.index[1], add.ptr_add[0] };
-    }
-
     /// The count and items loads, both in `root`, and the home whose words
     /// they hold, `delta` bytes past the receipt's offsets.
     fn inputWords(ix: *const Ix.Index, memory: Memory, item: G.ItemBounds, root: u32) ?struct { G.Value, G.Value, G.Value, u32 } {
@@ -510,6 +530,14 @@ const Repoint = struct {
     }
 };
 
+fn countAndItems(ix: *const Ix.Index, item: G.ItemBounds) ?[2]G.Value {
+    const term = ix.g.basic(item.guard).term.?;
+    if (term != .check or term.check.pred != .index) return null;
+    const add = ix.op(item.pointer) orelse return null;
+    if (add.* != .ptr_add) return null;
+    return .{ term.check.pred.index[1], add.ptr_add[0] };
+}
+
 /// Byte copies use unsigned lanes. A float and its exact bits can share
 /// one cell, with a float value at joins regardless of access order; so can
 /// a pointer and a word, as a pointer (a string's pointer, written as one,
@@ -524,7 +552,7 @@ fn cellType(x: G.Ty, y: G.Ty, traced: bool) ?G.Ty {
     return null;
 }
 
-fn plan(a: A, g: *const G.Graph, ix: *Ix.Index, counts: *Counts, left: *usize) Error!?G.Graph {
+fn plan(a: A, g: *const G.Graph, ix: *Ix.Index, slice_values: bool, counts: *Counts, left: *usize) Error!?G.Graph {
     try spend(left, g.insts.items.len + g.blocks.items.len + g.slots.items.len);
     try ix.analyse(a);
     for (ix.slot_use) |use| {
@@ -533,7 +561,7 @@ fn plan(a: A, g: *const G.Graph, ix: *Ix.Index, counts: *Counts, left: *usize) E
     var p: Planner = .{ .a = a, .g = g, .ix = ix, .left = left, .slots = try a.alloc(Slot, g.slots.items.len), .by_inst = try a.alloc(u32, g.insts.items.len) };
     @memset(p.slots, .{});
     @memset(p.by_inst, none);
-    try p.collect();
+    try p.collect(slice_values);
     if (!try p.discover(counts)) return null;
 
     const params = try a.alloc(Params, g.blocks.items.len);
@@ -776,6 +804,7 @@ fn emit(p: *Planner, params: []const Params, keep: []const bool) A.Error!G.Graph
     for (p.repoint.bases.items) |base| {
         if (!p.slots[p.ix.slot_root[n(base.slot)]].blocked) w.bind(base.slot, p.repoint.start(&w, base.home, base.delta));
     }
+    w.item_lanes = p.item_lanes;
     return w.finish();
 }
 
@@ -913,7 +942,7 @@ fn promoted(g: *const G.Graph, counts: *Counts) !?G.Graph {
     try Verify.body(g, &.{}, &.{}, 0, 0, 0);
     var fault: Ix.Fault = .{};
     var ix = try Ix.build(g.a, g, &fault);
-    const out = try run(g.a, g, &ix, counts);
+    const out = try run(g.a, g, &ix, true, counts);
     if (out) |edited| try Verify.body(&edited, &.{}, &.{}, 0, 0, 0);
     return out;
 }
@@ -956,6 +985,60 @@ test "pruned promotion splits a branch to a live join and supplies the typed ent
     try testing.expectEqual(out.insts.items[0].result.?, edge.args[0]);
     try testing.expectEqual(@as(u64, 0), out.insts.items[0].op.iconst);
     try testing.expectEqual(out.param(edge.to, 0), out.basic(edge.to).term.?.ret.?);
+}
+
+test "a checked slice uses the reaching stores only while its descriptor is private" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const types: V.Types = .init(&.{.{ .name = "words", .fields = &.{}, .variants = null, .slice = .u64 }});
+    const ty: F.ValueTypeId = .{ .source = .ofNamed(0) };
+    for ([_]bool{ false, true }) |aliased| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .bool_, .ptr, G.word, .ptr, G.word, G.word, .ptr }, .result = G.word });
+        g.layout_types = types;
+        const home = try V.reserveTyped(&g, V.layout(types, ty).?, ty);
+        const bytes = G.word.bytes();
+        const len = try V.itemAddress(&g, home, bytes);
+        try store(&g, home, @fromBackingInt(1));
+        try store(&g, len, @fromBackingInt(2));
+        const update = try g.block();
+        const checked = try g.block();
+        g.end(.{ .branch = .{ .cond = @fromBackingInt(0), .yes = update, .no = checked } });
+        g.begin(update);
+        const dest = if (aliased) dest: {
+            const sink: G.Value = @fromBackingInt(6);
+            try store(&g, sink, home);
+            break :dest try load(&g, sink, .ptr);
+        } else home;
+        try store(&g, dest, @fromBackingInt(3));
+        try store(&g, try V.itemAddress(&g, dest, bytes), @fromBackingInt(4));
+        g.end(.{ .jump = .{ .to = checked } });
+        g.begin(checked);
+        const index: G.Value = @fromBackingInt(5);
+        const count = try load(&g, len, G.word);
+        const guard = try g.guard(.{ .index = .{ index, count } }, .{ .file = "test.kova", .line = 1, .col = 1 });
+        const items = try load(&g, home, .ptr);
+        const stride = try g.emit(G.word, .{ .iconst = bytes });
+        const offset = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ index, stride } } });
+        const pointer = try g.emit(.ptr, .{ .ptr_add = .{ items, offset } });
+        g.end(.{ .ret = try load(&g, pointer, G.word) });
+        try g.item_bounds.append(g.a, .{ .pointer = pointer, .guard = guard, .stride = bytes, .backing = .{ .descriptor = .{ .base = home, .count = bytes, .items = 0 } } });
+
+        var counts: Counts = .{};
+        const out = try promoted(&g, &counts);
+        if (aliased) {
+            try testing.expect(out == null);
+        } else {
+            try testing.expectEqual(@as(usize, 0), out.?.slots.items.len);
+            const receipt = out.?.item_bounds.items[0];
+            try testing.expect(receipt.backing == .lanes);
+            const lanes = receipt.backing.lanes;
+            try testing.expectEqual(out.?.param(receipt.guard, 0), lanes.items);
+            try testing.expectEqual(out.?.param(receipt.guard, 1), lanes.count);
+            const branch = out.?.basic(.entry).term.?.branch;
+            try testing.expectEqualSlices(G.Value, &.{ @fromBackingInt(1), @fromBackingInt(2) }, out.?.basic(branch.no).term.?.jump.args);
+            try testing.expectEqualSlices(G.Value, &.{ @fromBackingInt(3), @fromBackingInt(4) }, out.?.basic(branch.yes).term.?.jump.args);
+        }
+    }
 }
 
 test "loop header keeps the lightest of nine live cells in memory" {
