@@ -7,31 +7,45 @@ KOVA is an installed compiler (`bin/kova`, its C reader archive in `lib/` and he
 tree's Zig sources; PACKAGE is a copy of compiler/; drivers build into OUT and recordings go under SCRATCH. CC and
 CPATH name the install's and kstash's archives and headers, as for building compiler/.
 
-Each slice driver under PACKAGE/tests is built, its small programs are recorded by KOVA (`seam_fixtures.py`, about
-a tenth of a second each with an optimised compiler), and its receipt runs over them; a driver exits non-zero when a
-comparison differs or a row is unmatched. Recording with the compiler that runs here keeps the receipts in step
-with the Zig sources: a stored recording would go stale with each change to them or to std.
+Every driver under PACKAGE/tests with a `receipt.toml` is built, the small programs it declares are recorded by KOVA
+(`seam_fixtures.py`, about a tenth of a second each with an optimised compiler), and its receipt runs over them; a
+driver exits non-zero when a comparison differs or a row is unmatched. Recording with the compiler that runs here
+keeps the receipts in step with the Zig sources: a stored recording would go stale with each change to them or to
+std. The receipts run one after another, drivers in name order.
 
-- body_slice: the deferred-body controls `small` and `reject` (four operators) and `statements` and
-  `statements-reject`, from a 128 KiB stack. The 32,768-operator bodies are its README's.
-- types_slice: its generated programs (two accepted, one refused per written-type error), not the listed cases.
-- mir_slice and alloc_slice: tools/selfhost/seam_smoke.kova, development and release.
-- checked_image: the same two recordings' checked images, read into the store and written back byte for byte.
-- std_assets: KOVA's installed std assets, and tests/cases/programs/hello recorded with the packs off and on and
-  wordfreq with them on.
+A driver's `receipt.toml` holds, in its strings, `{root}` (the repository), `{dir}` (the driver's directory in
+PACKAGE), `{in}` (a directory of its own for generated programs), `{bin}` (KOVA's directory), `{python}` (this
+interpreter) and `{fixtures}` (its recordings, each `{fixtures}/NAME/one`):
+
+  generate = ["{python}", "-B", "{dir}/generate.py", "{in}"]   # optional: writes programs into {in} first
+  stack_kib = 128                                              # optional: the receipt's stack limit
+  argv = ["receipt", "{fixtures}/small/one", "{fixtures}/smoke/one/mir-*.ksm"]
+
+  [record]                                                     # NAME = the program and seam_fixtures.py's flags
+  small = { source = "{in}/small/branch.kova" }
+  "bad_*" = { source = "{in}/bad/*/bad.kova", flags = ["--invalid"] }   # one per match, `*` named as matched
+
+An argument with `*` stands for the paths it matches, sorted, and must match one. Drivers that record the same
+program with the same flags share one recording.
+
+Migrating a driver from the old list here (a branch that added its receipt to this file's `drivers` and `receipts`,
+to test.py's `compiler receipts` route and to tools/gate/README.md's list): move its generate step, recordings and
+receipt argv into `compiler/tests/<driver>/receipt.toml` and drop the other three edits. The route already covers
+`compiler/src/` and `compiler/tests/`, and the README names no driver.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import glob
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 SEAM_FIXTURES = ROOT / 'tools/selfhost/seam_fixtures.py'
-SMOKE = ROOT / 'tools/selfhost/seam_smoke.kova'
-STACK = 128 * 1024  # the deep-input entry the slices must run from
 JOBS = 4
 
 
@@ -49,6 +63,43 @@ class Failure(Exception):
     pass
 
 
+def expand(pattern, label):
+    if '*' not in pattern:
+        return [pattern]
+    matches = sorted(glob.glob(pattern))
+    if not matches:
+        raise Failure(f'{label}: nothing matches {pattern}')
+    return matches
+
+
+class Driver:
+    def __init__(self, declaration, names):
+        self.name = declaration.parent.name
+        self.spec = tomllib.loads(declaration.read_text())
+        unknown = set(self.spec) - {'generate', 'stack_kib', 'argv', 'record'}
+        if unknown or 'argv' not in self.spec:
+            raise Failure(f'{declaration}: unknown keys {sorted(unknown)} or no argv')
+        self.names = dict(names, dir=declaration.parent, **{'in': names['in'] / self.name},
+                          fixtures=names['fixtures'] / self.name)
+
+    def fill(self, text):
+        return text.format_map({key: str(value) for key, value in self.names.items()})
+
+    def recordings(self):
+        """(name, source, flags) for each program it records, after its generate step."""
+        for name, spec in self.spec.get('record', {}).items():
+            pattern, flags = self.fill(spec['source']), tuple(spec.get('flags', ()))
+            if '*' not in name:
+                yield name, Path(pattern), flags
+                continue
+            star = re.compile(re.escape(pattern).replace(r'\*', '([^/]*)'))
+            for source in expand(pattern, f'{self.name} {name}'):
+                yield name.replace('*', star.fullmatch(source)[1]), Path(source), flags
+
+    def argv(self):
+        return [path for arg in self.spec['argv'] for path in expand(self.fill(arg), f'{self.name} receipt')]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('kova', type=Path)
@@ -56,51 +107,42 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('scratch', type=Path)
     args = parser.parse_args()
-    kova, tests, scratch = args.kova.resolve(), args.package.resolve() / 'tests', args.scratch.resolve()
-    inputs, fixtures = scratch / 'in', scratch / 'fixtures'
-    fixtures.mkdir(parents=True)
-    run([sys.executable, '-B', tests / 'body_slice/generate.py', inputs / 'body', '--depth', '4'], 'body_slice inputs')
-    run([sys.executable, '-B', tests / 'types_slice/generate.py', inputs / 'types'], 'types_slice inputs')
+    kova, scratch = args.kova.resolve(), args.scratch.resolve()
+    names = {'root': ROOT, 'bin': kova.parent, 'python': sys.executable, 'in': scratch / 'in',
+             'fixtures': scratch / 'fixtures'}
+    drivers = [Driver(d, names) for d in sorted((args.package.resolve() / 'tests').glob('*/receipt.toml'))]
+    recorded = scratch / 'recorded'
+    recorded.mkdir(parents=True)
 
-    # (name, source, flags) for each recording.
-    body = [('small', inputs / 'body/small/branch.kova', ()),
-            ('reject', inputs / 'body/reject/branch.kova', ('--invalid',)),
-            ('statements', inputs / 'body/statements/locals.kova', ()),
-            ('statements-reject', inputs / 'body/statements-reject/locals.kova', ('--invalid',))]
-    types = [(name, inputs / f'types/{name}/{name}.kova', ()) for name in ('types', 'types2')]
-    types += [(f'bad_{d.name}', d / 'bad.kova', ('--invalid',)) for d in sorted((inputs / 'types/bad').iterdir())]
-    smoke = [('smoke-dev', SMOKE, ()), ('smoke-release', SMOKE, ('--release',))]
-    programs = ROOT / 'tests/cases/programs'
-    assets = [('hello', programs / 'hello', ()), ('pack-hello', programs / 'hello', ('--pack',)),
-              ('pack-wordfreq', programs / 'wordfreq', ('--pack',))]
-    drivers = ('body_slice', 'types_slice', 'mir_slice', 'alloc_slice', 'checked_image', 'std_assets')
-
-    def record(name, source, flags):
-        run([sys.executable, '-B', SEAM_FIXTURES, *flags, kova, source, fixtures / name], f'recording {name}')
+    def generate(driver):
+        if 'generate' in driver.spec:
+            run([driver.fill(a) for a in driver.spec['generate']], f'{driver.name} inputs')
 
     def build(driver):
-        run([kova, 'build', f'--out-dir={args.out / driver}', tests / driver], f'building {driver}')
+        run([kova, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']], f'building {driver.name}')
+
+    def record(key, into):
+        source, flags = key
+        run([sys.executable, '-B', SEAM_FIXTURES, *flags, kova, source, into], f'recording {source} {" ".join(flags)}')
 
     with ThreadPoolExecutor(JOBS) as pool:
-        for future in [pool.submit(build, d) for d in drivers] + [pool.submit(record, *r) for r in body + types + smoke + assets]:
+        for future in [pool.submit(generate, d) for d in drivers]:
+            future.result()
+        # Each distinct program and flags once, linked into the fixtures of every driver that declares it.
+        shared = {}
+        for driver in drivers:
+            driver.names['fixtures'].mkdir(parents=True)
+            for name, source, flags in driver.recordings():
+                key = (source.resolve(), flags)
+                shared.setdefault(key, recorded / str(len(shared)))
+                (driver.names['fixtures'] / name).symlink_to(shared[key])
+        for future in [pool.submit(build, d) for d in drivers] + [pool.submit(record, *r) for r in shared.items()]:
             future.result()
 
-    def one(names):
-        return [fixtures / name / 'one' for name, _, _ in names]
-
-    ksm = sorted(p for d in one(smoke) for p in d.glob('mir-*.ksm'))
-    receipts = [
-        ('body_slice', ['receipt', *one(body)], STACK),
-        ('types_slice', ['receipt', kova.parent / 'kova-runtime/std-prefix.image', *one(types)], None),
-        ('mir_slice', ['receipt', *ksm], None),
-        ('alloc_slice', ['receipt', *ksm], None),
-        ('checked_image', ['receipt', *(d / 'core-0.ksc' for d in one(smoke))], None),
-        # No generated std C tables beside an install: their row is the README's.
-        ('std_assets', ['receipt', kova.parent, ROOT / 'lib/std', '-',
-                        *[('pack:' if flags else '') + str(fixtures / name / 'one') for name, _, flags in assets]], None),
-    ]
-    for driver, argv, stack in receipts:
-        print(run([args.out / driver / driver, *argv], f'{driver} receipt', stack=stack), end='')
+    for driver in drivers:
+        stack = driver.spec.get('stack_kib')
+        print(run([args.out / driver.name / driver.name, *driver.argv()], f'{driver.name} receipt',
+                  stack=stack and stack * 1024), end='')
 
 
 if __name__ == '__main__':
