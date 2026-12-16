@@ -1,4 +1,5 @@
 //! `KOVA_INTERNAL_RESULT_HASHES=FILE`: sorted, tab-separated results beside their keys.
+//! Package worlds report their local keys unless explicitly audited. Audits report fine keys.
 //! `check MODULE FILE NAME KEY HASH DIAGS REWRITES`: diagnostics, with places and fixes,
 //! and pending rewrites. `frag FORM SYMBOL KEY HASH CODE DATA FIXUPS PC`: code, data
 //! (locations included), symbols and fixups by name, and PC-table rows. Results are
@@ -34,6 +35,9 @@ pub const env_name = "KOVA_INTERNAL_RESULT_HASHES";
 pub const default_sample = 32;
 /// Set too: a build stops once its fragments are hashed, linking and running nothing.
 pub const only_env = "KOVA_INTERNAL_RESULT_HASHES_ONLY";
+pub const all_env = "KOVA_INTERNAL_RESULT_HASHES_ALL";
+pub const prefix_diff_env = "KOVA_INTERNAL_STD_PREFIX_DIFF";
+pub const pack_diff_env = "KOVA_INTERNAL_STD_PACK_DIFF";
 
 // The same serial scope as C.Reads.current, including on a fresh stack.
 pub var active: ?*State = null;
@@ -42,6 +46,7 @@ const Blake3 = std.crypto.hash.Blake3;
 
 pub const State = struct {
     a: Allocator,
+    /// Whether the current check observes declaration reads.
     contain: bool = false,
     dumping: bool = false,
     all_fragments: bool = false,
@@ -56,11 +61,11 @@ pub const State = struct {
     std_key: ?store.Key = null,
     keys: ?fp.Keys = null,
     /// An ordinary check only needs keys and containment for the summaries
-    /// it can publish. Explicit audits, dumps and verification cover all bodies.
+    /// it can publish. Explicit containment and verification cover all bodies.
     summaries_only: bool = false,
     store_handle: ?*store.Store = null,
-    /// A dump, verification or containment audit: fine keys and
-    /// containment on every body, in an exact world too.
+    /// Explicit containment or verification: fine keys and containment on
+    /// every body, in an exact world too. Observation alone never sets this.
     audit: bool = false,
     /// An ordinary build that writes a new package world checks the
     /// containment of one body in `sample`, chosen before checking from the
@@ -115,14 +120,16 @@ pub const State = struct {
 
     pub fn begin(s: *State, arena: Allocator, table: *const tables.Table, units: []const @import("checker.zig").Unit, files: []const tables.FileScope, options: @import("checker.zig").CheckOptions, linked: ?[]const ?@import("std_pack.zig").Record) !void {
         const now = @import("host/clock.zig").processCpuNs;
-        const start = now();
+        const timing = s.dumping and !s.prefix_diff;
+        const start = if (timing) now() else 0;
         try s.closeWorld();
         s.world = null;
         s.local = null;
         s.carried = null;
-        // A dump scans with the store off too: its fine keys hash the scan's
-        // local digests either way.
-        const scan = if ((s.heads != null or s.dumping) and s.std_key == null) try world.scan(arena, table, options, null) else null;
+        s.contain = s.audit or s.store_handle != null;
+        // Without a store, use the scan's body digests for comparison with
+        // a store-backed audit. An audit uses the same inputs with or without a dump.
+        const scan = if ((s.audit or s.heads != null or s.store_handle == null) and s.std_key == null) try world.scan(arena, table, options, null) else null;
         if (s.heads != null) if (scan) |found| {
             const package = blocks.Package.init(s.heads.?, s.store_handle.?, found.hint, if (options.emit) .image else .check);
             // A command can check several times (programs under `cmd/`, a
@@ -142,14 +149,14 @@ pub const State = struct {
                 s.local = &s.keys.?;
                 w.current = World.layout(s.keys.?.graph);
                 s.contain = false;
+                if (s.dumping) try s.noteSources(table, units);
                 return;
             }
             if (!w.exact) w.snapshot = package.open(s.a, null);
         };
         // An ordinary build writing a new world keys by its root and local
         // digests, and contains a sample of bodies by their read roots alone.
-        // An audit, a dump or a build with no world derives every fine key.
-        if (s.heads != null) s.contain = true;
+        // An audit or a build with no world derives fine keys.
         if (s.world == null or s.audit) {
             s.keys = try fp.build(arena, table, units, files, options.target, s.std_key, s.summaries_only, linked, if (scan) |found| .{ .written = found.written, .tests = found.tests } else null);
         } else {
@@ -178,10 +185,19 @@ pub const State = struct {
                 }
             }
         }
-        if (!s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
+        if (timing) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "cpu\t{d}\t{d}", .{ now() - start, keys.bodies.items.len }));
         s.seed = if (s.sampling()) std.mem.readInt(u64, s.world.?.root[0..8], .little) else 0;
         s.common_pending = s.contain;
-        if (!s.dumping) return;
+        if (s.dumping) try s.noteSources(table, units);
+    }
+
+    fn reportedKeys(s: *State) *fp.Keys {
+        return if (s.audit) &s.keys.? else s.local orelse &s.keys.?;
+    }
+
+    fn noteSources(s: *State, table: *const tables.Table, units: []const @import("checker.zig").Unit) !void {
+        const keys = &s.keys.?;
+        const reported = s.reportedKeys();
         // A diagnostic retry uses all of std; a typed-local retry uses rewritten
         // text. Check hits are probed against the first input, fragments against
         // the module actually emitted. Locate diagnostics on the final source.
@@ -194,22 +210,23 @@ pub const State = struct {
             try s.files.put(s.a, unit.src.name, ss);
 
             for (ss) |span| {
-                const body = if (span.test_body) b: {
+                const id: Subject = if (span.test_body) b: {
                     defer j += 1;
-                    break :b &keys.tests[j];
+                    break :b .{ .test_body = j };
                 } else b: {
                     defer i += 1;
-                    break :b keys.body(table.written.start + i);
+                    break :b .{ .function = table.written.start + i };
                 };
                 const l = try label(s.a, unit.src, span.name);
-                body.label = l;
+                id.get(keys).label = l;
                 if (!first) continue;
+                const key = id.get(reported).key;
                 const slot = try s.by_label.getOrPut(s.a, l);
                 if (slot.found_existing) {
                     var k = store.KeyBuilder.init(slot.value_ptr.*, "overload", "1");
-                    k.add(&body.key);
+                    k.add(&key);
                     slot.value_ptr.* = k.finish();
-                } else slot.value_ptr.* = body.key;
+                } else slot.value_ptr.* = key;
             }
         }
     }
@@ -243,7 +260,8 @@ pub const State = struct {
     }
 
     pub fn write(s: *State, io: Io, path: []const u8) !void {
-        if (s.contain and !s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "contain\t{d}\t{d}", .{ s.reads, s.outside }));
+        // An explicit audit can reach no bodies (for example, a declaration error).
+        if ((s.audit or s.contain) and !s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "contain\t{d}\t{d}", .{ s.reads, s.outside }));
         if (s.store_hits != 0 and !s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "store\t{d}", .{s.store_hits}));
         std.mem.sort([]const u8, s.lines.items, {}, less);
         var out: Io.Writer.Allocating = .init(s.a);
@@ -358,11 +376,13 @@ pub const Scope = struct {
     pub fn diagnosed(w: *Scope) !void {
         const s = w.s;
         const k = &s.keys.?;
-        const body = w.id.get(k);
-        const key = k.diagnosticKey(body.key);
         w.reject();
         w.diagnosed_body = true;
-        if (s.dumping and !s.prefix_diff) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "diagnostic\t{x}\t{x}\t{d}", .{ &body.key, &key, w.diagnostic_only }));
+        if (s.audit and s.dumping and !s.prefix_diff) {
+            const probe = w.id.get(k).key;
+            const key = k.diagnosticKey(probe);
+            try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "diagnostic\t{x}\t{x}\t{d}", .{ &probe, &key, w.diagnostic_only }));
+        }
     }
 
     pub fn reject(w: *Scope) void {
@@ -379,7 +399,7 @@ pub const Scope = struct {
         if (w.missed == 0) return;
         const s = w.s;
         const body = w.id.get(&s.keys.?);
-        if ((s.store_handle == null or s.dumping or s.store_handle.?.verify) and s.outside < 100) std.debug.print("outside {s} {s} {t}: {t} {?d} ({d} reads)\n", .{ w.phase, body.label orelse "generated", w.id, w.first_kind, w.first_index, w.missed });
+        if (s.audit and s.outside < 100) std.debug.print("outside {s} {t}: {t} {?d} ({d} reads)\n", .{ w.phase, w.id, w.first_kind, w.first_index, w.missed });
         s.outside += w.missed;
         w.reject();
         if (body.label) |l| _ = s.by_label.remove(l);
@@ -770,6 +790,14 @@ pub fn fragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
     return familyKey(s, keys, &s.recipes, &s.image_key, p, own);
 }
 
+/// Observe the actual world key on ordinary builds, without registering an alias.
+fn observedFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) ?store.Key {
+    const keys = s.reportedKeys();
+    if (keys == &s.keys.?) return fragmentKey(s, p, own);
+    if (!allowed(s, own)) return null;
+    return familyKey(s, keys, &s.local_recipes, &s.local_image_key, p, own);
+}
+
 /// The fragment's key in this build's world. The main family (an audit's
 /// fine keys, sampled containment) must allow it too.
 pub fn localFragmentKey(s: *State, p: *const plan.Plan, own: image.Name) !?store.Key {
@@ -884,7 +912,7 @@ pub fn noteFragments(s: *State, p: *const plan.Plan, fragments: []const image.Fr
             .global, .exported => |d| break d.name,
             else => {},
         } else continue;
-        const key = if (f.from_pack or s.prefix_diff) null else fragmentKey(s, p, own);
+        const key = if (f.from_pack or s.prefix_diff) null else observedFragmentKey(s, p, own);
         if (key == null and !f.from_pack and !s.all_fragments) continue;
         const l = if (key) |k| try std.fmt.allocPrint(s.a, "{s}|{s}\t{x}", .{ own.scope, own.spelling, &k }) else try std.fmt.allocPrint(s.a, "{s}|{s}\t{s}:{s}:{s}|{s}", .{ own.scope, own.spelling, if (f.from_pack) "pack" else "raw", form, own.scope, own.spelling });
         try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "frag\t{s}\t{s}{s}\t{x}\t{x}\t{x}\t{x}\t{x}", .{ form, prefix, l, &payload, &hc, &hd, &hf, &hp }));

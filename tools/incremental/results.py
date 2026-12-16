@@ -77,7 +77,8 @@ def dump(kova, pkg, form, *options, clean=True, std=None):
             elif kind == 'world':
                 world_hits += int(fields[1]) + int(fields[2])
                 continue
-            elif kind in ('cpu', 'diagnostic', 'store'):
+            elif kind in ('cpu', 'diagnostic', 'store', 'frag-order'):
+                # Emission positions are not per-body results; edits can move a fragment.
                 continue
             else:
                 raise RuntimeError(f'{form}: {line}')

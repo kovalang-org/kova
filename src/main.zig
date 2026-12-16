@@ -250,31 +250,32 @@ fn cliHere(io: Io, arena: Allocator, env: *std.process.Environ.Map, args: []cons
 fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.File.Writer, stderr: *Io.File.Writer, args: []const [:0]const u8) u8 {
     const out = &stdout.interface;
     const err_out = &stderr.interface;
+    const batch = isCheckBatch(args);
     const instances = @import("instances.zig");
     var census: instances.Census = .{};
     // Batch stdout is a per-row protocol; the optional process-wide census
     // would accumulate across rows and add an unrelated stderr trailer.
-    instances.census = if (!isCheckBatch(args) and env.contains("KOVA_INTERNAL_INSTANCE_CENSUS")) &census else null;
+    instances.census = if (!batch and env.contains("KOVA_INTERNAL_INSTANCE_CENSUS")) &census else null;
     defer instances.census = null;
     const hashes = @import("result_hashes.zig");
-    const path = if (isCheckBatch(args)) null else env.get(hashes.env_name);
+    const path = if (batch) null else env.get(hashes.env_name);
+    const contain = !batch and std.mem.eql(u8, env.get("KOVA_INTERNAL_CONTAIN") orelse "", "1");
+    const verify = !batch and std.mem.eql(u8, env.get("KOVA_CACHE_VERIFY") orelse "", "1");
     var dump: hashes.State = .{
         .a = arena,
         .dumping = path != null,
-        .all_fragments = env.contains("KOVA_INTERNAL_RESULT_HASHES_ALL"),
-        .prefix_diff = env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF"),
-        .qualify_images = env.contains("KOVA_INTERNAL_STD_PACK_DIFF") or env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF"),
+        .all_fragments = env.contains(hashes.all_env),
+        .prefix_diff = env.contains(hashes.prefix_diff_env),
+        .qualify_images = env.contains(hashes.pack_diff_env) or env.contains(hashes.prefix_diff_env),
         .only = path != null and std.mem.eql(u8, env.get(hashes.only_env) orelse "", "1"),
-        .contain = !isCheckBatch(args) and std.mem.eql(u8, env.get("KOVA_INTERNAL_CONTAIN") orelse "", "1"),
+        .audit = contain,
     };
-    if (path != null or dump.contain) {
-        hashes.active = &dump;
-        @import("parser.zig").collect_identifiers = true;
-    }
+    if (path != null or contain or verify) hashes.active = &dump;
+    @import("parser.zig").collect_identifiers = contain;
     defer hashes.active = null;
     defer @import("parser.zig").collect_identifiers = false;
     const checked_bodies = @import("checker/body_receipt.zig");
-    const receipt_path = if (isCheckBatch(args)) null else env.get(checked_bodies.env_name);
+    const receipt_path = if (batch) null else env.get(checked_bodies.env_name);
     var code = if (receipt_path) |dest| observe: {
         var receipt: checked_bodies.Dump = .{ .a = arena };
         checked_bodies.active = &receipt;
@@ -285,10 +286,13 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
         break :observe result;
     } else runReported(arena, io, env, out, err_out, args);
     if (path) |dest| dump.write(io, dest) catch {
-        err_out.print("error: could not write {s}\n", .{dest}) catch {};
-        code = 1;
+        // Only dump-only mode makes the dump itself the command's result.
+        if (dump.only) {
+            err_out.print("error: could not write {s}\n", .{dest}) catch {};
+            code = 1;
+        }
     };
-    if (dump.outside != 0) {
+    if (dump.audit and dump.outside != 0) {
         err_out.print("body keys: {d} of {d} declaration reads outside the key\n", .{ dump.outside, dump.reads }) catch {};
         code = 2;
     }
@@ -473,7 +477,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const input = opts.path orelse ".";
     const hashes = @import("result_hashes.zig");
     const prior = hashes.active;
-    var local: hashes.State = .{ .a = arena, .contain = true };
+    var local: hashes.State = .{ .a = arena };
     // Reports inspect full checked bodies or measure work that a hit skips.
     const inspect = llvm_ir != null or opts.spill_path != null or env.contains("KOVA_INTERNAL_OPT") or
         env.contains("KOVA_INTERNAL_OPT_REPORT") or env.contains("KOVA_INTERNAL_BACKEND_REPORT") or
@@ -483,22 +487,20 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     if (db.handle != null) {
         const state = prior orelse &local;
         hashes.active = state;
-        local.summaries_only = cmd == .check and !db.verify;
         state.store_handle = &db;
-        state.contain = true;
-        // Dumps, verification and containment audits take package worlds as
-        // an ordinary build does, and keep fine keys and containment on
-        // every body even in an exact world.
-        state.audit = prior != null or db.verify;
+        state.audit = state.audit or db.verify;
+        state.summaries_only = cmd == .check and !state.audit;
         @import("checker/world.zig").stale_exterior = env.contains("KOVA_INTERNAL_STALE_WORLD");
         // A test control: check one body in N for containment (1: all).
         const sample = env.get("KOVA_INTERNAL_CONTAIN_SAMPLE");
         if (sample) |n| state.sample = std.fmt.parseInt(u32, n, 10) catch state.sample;
         state.no_roots = sample != null and eq(u8, env.get("KOVA_INTERNAL_CONTAIN_NO_ROOTS") orelse "", "1");
         state.heads = @import("store.zig").Store.open(io, env);
-        // A package world needs no identifier list. Fine keys over the
-        // parser's list (audits, dumps, `--std`) are the ones containment checks.
+        // A package world needs no identifier list except for a full audit.
         if (state.audit or opts.std_dir != null) @import("parser.zig").collect_identifiers = true;
+    } else if (prior) |state| {
+        // Verification has no work without a store.
+        if (!state.dumping and !state.audit) hashes.active = null;
     }
     defer {
         if (hashes.active) |state| state.closeWorld() catch {};
@@ -526,6 +528,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const override = opts.std_dir orelse if (dump != null and dump.?.dumping) env.get("KOVA_INTERNAL_STD") else null;
     const std_texts = if (override) |d| try readStd(arena, io, d) else &carried_texts;
     if (dump) |s| if (override != null) {
+        if (opts.std_dir == null) @import("parser.zig").collect_identifiers = true;
         var b = @import("store.zig").KeyBuilder.init(@import("cache_options").compiler, "std", "1");
         for (std_texts) |text| b.add(text);
         s.std_key = b.finish();

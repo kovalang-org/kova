@@ -91,7 +91,8 @@ pub const Cache = struct {
             std.mem.eql(u8, &hint.key, &file.key) else false;
         const out = if (hinted) try a.alloc(u8, hint.len) else c.buffer;
         const bytes = try c.get(file.key, out, "") orelse return lexer.tokenize(a, src.text);
-        // An entry made without the identifier list can't serve fine keys.
+        // A full audit needs the identifier tape; ordinary lookups can use
+        // either entry, including when results are being dumped.
         file.entry = try index.decode(a, if (hinted) bytes else try a.dupe(u8, bytes), 0) orelse return lexer.tokenize(a, src.text);
         if (hinted) {
             c.stat_hits += 1;

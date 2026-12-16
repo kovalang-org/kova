@@ -604,6 +604,10 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
             const saved = hashes.active;
             hashes.active = null;
             defer hashes.active = saved;
+            const receipts = @import("../checker/body_receipt.zig");
+            const receipt = receipts.active;
+            receipts.active = null;
+            defer receipts.active = receipt;
             const instances = @import("../instances.zig");
             const census = instances.census;
             instances.census = null;

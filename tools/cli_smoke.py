@@ -99,6 +99,87 @@ def acceptance(kova, work):
         native_accept.test_labels(tested.returncode, tested.stdout, tested.stderr, tests)
 
 
+def dump_cache_controls(kova, work, env):
+    shutil.copyfile(ROOT / 'tools/incremental/outside_read.kova', work / 'main.kova')
+    dump = work / 'results.tsv'
+    # Both bodies read Reader. With its roots removed, a full audit must
+    # fail, while the ordinary sample should pick neither body.
+    options = dict(env, KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CONTAIN='0',
+                   KOVA_INTERNAL_CACHE_STATS='1', KOVA_INTERNAL_SPAN_STATS='1',
+                   KOVA_INTERNAL_CONTAIN_NO_ROOTS='1', KOVA_INTERNAL_CONTAIN_SAMPLE='1000000007')
+    for name in ('KOVA_INTERNAL_RESULT_HASHES_ONLY', 'KOVA_INTERNAL_RESULT_HASHES', 'KOVA_INTERNAL_CHECKED_BODIES'):
+        options.pop(name, None)
+    observers = {'KOVA_INTERNAL_RESULT_HASHES': str(dump), 'KOVA_INTERNAL_CHECKED_BODIES': str(work / 'cache-bodies.tsv')}
+
+    def invoke(cache, **switches):
+        return subprocess.run([kova, 'run', 'main.kova'], cwd=work,
+                              env=dict(options, XDG_CACHE_HOME=str(work / cache), **switches),
+                              capture_output=True, timeout=30)
+
+    rows = None
+    for world, fragments in [(b'new', b'0 hit 2 written'), (b'exact', b'2 hit 0 written')]:
+        plain = invoke('plain-cache')
+        assert plain.returncode == 0, plain
+        if world == b'new':
+            cold_result = (plain.returncode, plain.stdout, plain.stderr)
+        for switch, path in observers.items():
+            observed = invoke(switch, **{switch: path})
+            assert (plain.returncode, plain.stdout, plain.stderr) == (observed.returncode, observed.stdout, observed.stderr), (plain, observed)
+            assert Path(path).stat().st_size > 0, path
+        assert b'package world: ' + world in plain.stderr and b'fragments ' + fragments in plain.stderr, plain
+        if world == b'exact':
+            assert b'span hits: stat=1 content=0' in plain.stderr, plain
+        current = [line for line in dump.read_bytes().splitlines() if line.startswith((b'check\t', b'frag\t'))]
+        assert any(line.startswith(b'check\t') for line in current) and any(line.startswith(b'frag\t') for line in current), current
+        assert rows is None or current == rows, (rows, current)
+        rows = current
+
+    missing = invoke('unwritable-dump-cache', KOVA_INTERNAL_RESULT_HASHES=str(work / 'missing' / dump.name))
+    assert (missing.returncode, missing.stdout, missing.stderr) == cold_result, missing
+
+    for audit in ('KOVA_INTERNAL_CONTAIN', 'KOVA_CACHE_VERIFY'):
+        plain = invoke(audit, **{audit: '1'})
+        observed = invoke(audit + '-dump', **{audit: '1'}, **observers)
+        assert plain.returncode == observed.returncode == 2, (plain, observed)
+        assert (plain.stdout, plain.stderr) == (observed.stdout, observed.stderr), (plain, observed)
+        assert b'outside the key' in plain.stderr and b'fragments 0 hit 0 written' in plain.stderr, plain
+
+    # A rejected input can stop before the checker opens any body.
+    rejected = subprocess.run([kova, 'check', 'absent.kova'], cwd=work,
+                              env=dict(options, KOVA_INTERNAL_CONTAIN='1', KOVA_INTERNAL_RESULT_HASHES=str(dump)),
+                              capture_output=True, timeout=30)
+    assert rejected.returncode == 1 and b'contain\t0\t0' in dump.read_bytes().splitlines(), rejected
+
+
+def dump_test_cache(kova, work, env):
+    source = work / 'pass-cache.test.kova'
+    source.write_text('test "pure" {}\n')
+    options = dict(env, KOVA_CACHE='1', KOVA_TEST_FRESH='0', KOVA_INTERNAL_CACHE_STATS='1',
+                   KOVA_INTERNAL_SPAN_STATS='1', KOVA_INTERNAL_STD_PACK_STATS='1')
+    results = {'KOVA_INTERNAL_RESULT_HASHES': str(work / 'pass-results.tsv')}
+    receipts = {'KOVA_INTERNAL_CHECKED_BODIES': str(work / 'pass-bodies.tsv')}
+    all_fragments = {'KOVA_INTERNAL_RESULT_HASHES_ALL': '1'}
+    prefix = {'KOVA_INTERNAL_STD_PREFIX_DIFF': '1'}
+    pack = {'KOVA_INTERNAL_STD_PACK_DIFF': '1'}
+    switches = (results, receipts, all_fragments, {'KOVA_INTERNAL_RESULT_HASHES_ONLY': '1'},
+                dict(results, **all_fragments), dict(results, **prefix), dict(results, **pack))
+    for extra in switches:
+        for name in extra:
+            options.pop(name, None)
+
+    def invoke(cache, extra):
+        return subprocess.run([kova, 'test', source.name], cwd=work,
+                              env=dict(options, XDG_CACHE_HOME=str(work / cache), **extra),
+                              capture_output=True, timeout=30)
+
+    for expected in (b'pass  ', b'cached  '):
+        plain = invoke('pass-plain', {})
+        assert plain.returncode == 0 and plain.stdout.startswith(expected), plain
+        for i, extra in enumerate(switches):
+            result = invoke(f'pass-{i}', extra)
+            assert (result.returncode, result.stdout, result.stderr) == (plain.returncode, plain.stdout, plain.stderr), (plain, result)
+
+
 def checked_bodies(kova, work, env):
     source = work / 'receipt.kova'
     source.write_text('''fn answer() u32 {
@@ -140,6 +221,13 @@ fn main() {
                for e in (plain, env, no_destination))
     assert a.returncode == b.returncode == c.returncode != 0
     assert (a.stdout, a.stderr) == (b.stdout, b.stderr) == (c.stdout, c.stderr)
+    # The result dump can recover pending edits in a private check. That
+    # check must not add an attempt to the checked-body receipt.
+    before = dump.read_bytes()
+    both = dict(env, KOVA_INTERNAL_RESULT_HASHES=str(work / 'error-results.tsv'))
+    paired = subprocess.run(command, cwd=work, env=both, capture_output=True, timeout=30)
+    assert (b.returncode, b.stdout, b.stderr) == (paired.returncode, paired.stdout, paired.stderr), paired
+    assert dump.read_bytes() == before
 
     # An inherited witness calls a specialized method. Observing it must not
     # affect either the executable or which summaries/fragments are used.
@@ -224,7 +312,9 @@ def main(kova, work):
     soundness(kova, work, env, tested)
     acceptance(kova, work)
     checked_bodies(kova, work, env)
-    print('CLI smoke: difftest, core, bench, checked heap, docs, soundness, acceptance and checked bodies passed', flush=True)
+    dump_cache_controls(kova, work, env)
+    dump_test_cache(kova, work, env)
+    print('CLI smoke: difftest, core, bench, checked heap, docs, soundness, acceptance, checked bodies and result dumps passed', flush=True)
 
 
 if __name__ == '__main__':

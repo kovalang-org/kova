@@ -358,7 +358,17 @@ comptime {
 /// the tests it sends are the same bytes, and their keys hash those. (A run that writes the
 /// backend report still runs every test, for the report's rows: `runWithCore`'s `receipt`.)
 fn reportOnly(name: []const u8) bool {
+    const hashes = @import("../result_hashes.zig");
     for ([_][]const u8{
+        hashes.env_name,
+        hashes.all_env,
+        hashes.only_env, // When selected with a dump, it stops before running tests.
+        hashes.prefix_diff_env,
+        hashes.pack_diff_env,
+        @import("../checker/body_receipt.zig").env_name,
+        "KOVA_INTERNAL_CACHE_STATS",
+        "KOVA_INTERNAL_SPAN_STATS",
+        "KOVA_INTERNAL_STD_PACK_STATS",
         "KOVA_INTERNAL_FACTS_CENSUS",
         "KOVA_INTERNAL_INSTANCE_CENSUS",
         "KOVA_INTERNAL_BACKEND_REPORT",

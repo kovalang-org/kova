@@ -22,26 +22,6 @@ import results
 ROOT = Path(__file__).resolve().parents[2]
 
 
-# Both bodies read `Reader`, which `KOVA_INTERNAL_CONTAIN_NO_ROOTS` leaves
-# outside their keys.
-OUTSIDE_READ = '''struct Reader {
-    n: u32,
-}
-
-fn (a: Reader) + (b: Reader) Reader {
-    return Reader{ n: a.n + b.n }
-}
-
-fn main() {
-    let x: Reader = Reader{ n: 2 }
-    let y: Reader = x + x
-    if y.n != 4 {
-        panic("bad")
-    }
-}
-'''
-
-
 def write(root, files):
     for path, text in files.items():
         dest = root / path
@@ -468,8 +448,9 @@ def generated_entry_probe(kova, root, env):
     def check(pkg, edit):
         def fragments(cache, *, reuse=False):
             path = root / 'rows'
+            # Compare fine keys even across store settings.
             options = dict(env, KOVA_CACHE=cache, KOVA_INTERNAL_RESULT_HASHES=str(path),
-                           KOVA_INTERNAL_RESULT_HASHES_ONLY='1')
+                           KOVA_INTERNAL_RESULT_HASHES_ONLY='1', KOVA_INTERNAL_CONTAIN='1')
             p = subprocess.run([kova, 'test', '.'], cwd=pkg, env=options, capture_output=True, text=True,
                                check=True, timeout=60)
             if reuse:
@@ -674,7 +655,7 @@ fn main() u8 {{
         # containment samples it.
         outside = Path(tmp) / 'outside'
         outside.mkdir()
-        write(outside, {'main.kova': OUTSIDE_READ})
+        shutil.copyfile(Path(__file__).with_name('outside_read.kova'), outside / 'main.kova')
         for sample, written in (('1', 0), ('1000000007', 2)):
             options = dict(env, XDG_CACHE_HOME=str(outside / sample), KOVA_INTERNAL_CONTAIN_SAMPLE=sample,
                            KOVA_INTERNAL_CONTAIN_NO_ROOTS='1', KOVA_CACHE_VERIFY='0')
