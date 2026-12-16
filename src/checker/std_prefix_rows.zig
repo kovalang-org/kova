@@ -1,6 +1,8 @@
 //! Row directories of the installed standard library.
 const std = @import("std");
 const image = @import("../std_prefix_image.zig");
+const artifact = @import("../std_artifact.zig");
+const Target = @import("../target.zig").Target;
 const wire = @import("std_prefix_wire.zig");
 const prefix = @import("std_prefix.zig");
 const C = @import("../checked.zig");
@@ -29,7 +31,7 @@ const Indexes = struct {
     values: Owned(@FieldType(Types, "defaults"), "values"),
     uses: @FieldType(@FieldType(Types, "defaults"), "uses"),
     c_fns: std.ArrayList(u32),
-    headers: @import("../std_artifact.zig").HeaderHashes,
+    headers: artifact.HeaderHashes,
     n_types: u32,
     count: u32,
     present: []const u8,
@@ -64,9 +66,26 @@ const Indexes = struct {
     }
 };
 
+pub const File = struct { name: []const u8, text: []const u8, module: []const u8 };
+
+pub const ImageInputs = struct {
+    files: []const File,
+    texts: []const []const u8,
+    modules: []const []const u8,
+    internals: []const []const u8,
+    target: Target,
+};
+
+pub const HeaderBinding = struct { index: usize, header: *C.Header };
+
+pub fn ownLines(internals: []const []const u8, module: []const u8) bool {
+    for (internals) |m| if (std.mem.eql(u8, m, module)) return true;
+    return false;
+}
+
 /// Text, module and filename are in the compiler already. Scope ordinals
 /// also identify sources, including in constant and default expressions.
-pub const Scope = struct {
+const Scope = struct {
     line_starts: []const u32,
     imports: []const ?u32,
     binds: []const ?[]const u8,
@@ -147,7 +166,7 @@ pub const Reader = struct {
         return r;
     }
 
-    pub fn scope(r: *Reader, i: usize) wire.Error!Scope {
+    fn scope(r: *Reader, i: usize) wire.Error!Scope {
         return r.rows.get(.scopes).row(&r.decoder, Scope, i);
     }
 
@@ -194,7 +213,36 @@ pub const Reader = struct {
         return .{ .closed = rows };
     }
 
-    pub fn bind(r: *Reader, files: []const tables.FileScope, target: @import("../target.zig").Target) wire.Error!prefix.Prefix {
+    /// Interpret the scopes after the caller has walked the link rows. Bind
+    /// C headers on demand in scope order, before decoding rows that name them.
+    pub fn bindImage(r: *Reader, installed: *const image.Installed, in: ImageInputs, context: anytype, comptime headerFor: anytype) !prefix.Prefix {
+        const a = r.decoder.a;
+        const files = try a.alloc(tables.FileScope, in.files.len);
+        const modules = try a.create(tables.Modules);
+        modules.* = try .of(a, in.modules, &.{}, .{});
+        var hashes: artifact.HeaderHashes = @splat(null);
+        for (files, in.files, 0..) |*file, f, i| {
+            const row = try r.scope(i);
+            const text = in.texts[i];
+            if (row.imports.len != modules.paths.len or row.binds.len != modules.paths.len or
+                row.line_starts.len == 0 or row.line_starts[0] != 0 or row.line_starts[row.line_starts.len - 1] > text.len) return error.BadImage;
+            const src = try a.create(diag.Source);
+            src.* = .{ .name = f.name, .text = text, .module = f.module, .root = false, .in_std = true, .line_starts = row.line_starts, .own_lines = ownLines(in.internals, f.module) };
+            file.* = .{ .src = src, .is_test_file = false, .bad_imports = &.{}, .modules = modules, .imports = row.imports, .binds = row.binds, .c_import = row.c_import, .last_import = row.last_import };
+            if (row.c_import != null) if (try headerFor(context, a, f)) |binding| {
+                const h = binding.header;
+                if (h.table == null or h.table.?.errors.len != 0) return error.BadImage;
+                if (hashes[binding.index] == null) hashes[binding.index] = try fingerprints.headerFingerprint(&h.table.?);
+                file.c = h;
+            };
+        }
+        if (!installed.matchesHeaders(&hashes)) return error.BadImage;
+        const p = try r.bind(files, in.target);
+        if (!installed.matchesHeaders(&p.table.leaves.?.headers)) return error.BadImage;
+        return p;
+    }
+
+    fn bind(r: *Reader, files: []const tables.FileScope, target: Target) wire.Error!prefix.Prefix {
         const d = &r.decoder;
         const a = d.a;
         d.bindings.files = files;
@@ -309,4 +357,30 @@ test "late damage keeps the addresses of previously demanded objects" {
     try std.testing.expect(rows.get(1).*.next.? == first);
     try std.testing.expect(r.recovery == null);
     try std.testing.expect(rows.get(0).* == first);
+}
+
+test "std declarations: row order, shared objects, damaged references and unread rows" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Node = struct { child: ?*const @This(), label: []const u8, size: u23 };
+    const one: Node = .{ .child = null, .label = "leaf", .size = 3 };
+    const two: Node = .{ .child = &one, .label = "branch", .size = 100 };
+    var writer: wire.Encoder = .{ .a = a, .bindings = .{ .files = &.{} } };
+    const bytes = try a.dupe(u8, try writer.rows(*const Node, &.{ &one, &two, &two }));
+    const rows = try wire.Rows.open(bytes);
+    var d: wire.Decoder = .{ .a = a, .bindings = writer.bindings, .objects = writer.objects.items };
+    bytes[bytes.len - 1] ^= 1;
+    const branch = try rows.row(&d, *const Node, 1);
+    const leaf = try rows.row(&d, *const Node, 0);
+    try std.testing.expect(branch.child.? == leaf);
+    try std.testing.expectEqualStrings("leaf", leaf.label);
+    try std.testing.expectEqual(100, branch.size);
+    try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 2));
+    try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 3));
+    var truncated: wire.Decoder = .{ .a = a, .bindings = d.bindings, .objects = d.objects[0 .. d.objects.len - 1] };
+    try std.testing.expectError(error.BadImage, rows.row(&truncated, *const Node, 1));
+    artifact.put(bytes, 4, std.math.maxInt(u32));
+    try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 0));
+    try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 1));
 }

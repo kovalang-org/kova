@@ -3,7 +3,7 @@
 //! compiler starts runtime state.
 const std = @import("std");
 const wire = @import("../../native/wire.zig");
-const std_modules = @import("../../std_c.zig").modules;
+const std_modules = @import("../../std_c_slots.zig").modules;
 const precompiled = @import("../../precompiled.zig");
 const names = @import("../../native/symbols.zig");
 const image = @import("../../native/image.zig");

@@ -121,7 +121,7 @@ pub fn build(b: *std.Build) !void {
     b.getInstallStep().dependOn(reader_step);
     installPilot(b, target, reader, kstash);
     const tables = b.addExecutable(.{ .name = "kova-std-c-tables", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/std_c_tables.zig"),
+        .root_source_file = b.path("src/std_c_tables_gen.zig"),
         .target = b.graph.host,
         .strip = true,
     }) });

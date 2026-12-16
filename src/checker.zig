@@ -119,6 +119,7 @@ const typeArity = @import("checker/written_types.zig").typeArity;
 const otherModuleType = @import("checker/written_types.zig").otherModuleType;
 
 test {
+    _ = @import("checker/std_prefix_rows.zig");
     _ = @import("checker/body_receipt.zig");
     _ = @import("checker/tables.zig");
     _ = @import("checker/iterators.zig");

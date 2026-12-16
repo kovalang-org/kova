@@ -7,13 +7,16 @@ const Allocator = std.mem.Allocator;
 const diag = @import("../diag.zig");
 const parser = @import("../parser.zig");
 const checker = @import("../checker.zig");
+const prefix_rows = @import("../checker/std_prefix_rows.zig");
 const std_reach = @import("../std_reach.zig");
 const std_index = @import("../std_index.zig");
 const format = @import("../format.zig");
 const ast = @import("../ast.zig");
 const c_header = @import("../c_header_table.zig");
 const std_c = @import("../std_c.zig");
+const std_c_slots = @import("../std_c_slots.zig");
 const std_c_tables = @import("../std_c_tables.zig");
+const c_reader = @import("../c_header.zig");
 const c_wire = @import("../c_header_wire.zig");
 const Target = @import("../target.zig").Target;
 const io_failure = @import("../io_failure.zig");
@@ -31,7 +34,7 @@ const diagnose = @import("diagnose.zig").diagnose;
 pub const std_files = files: {
     @setEvalBranchQuota(100_000);
     const names = @import("std_files").names;
-    var files: [names.len]struct { name: []const u8, text: []const u8, module: []const u8 } = undefined;
+    var files: [names.len]prefix_rows.File = undefined;
     for (names, &files) |n, *f| {
         const name = "std/" ++ n;
         var module: []const u8 = "";
@@ -95,13 +98,8 @@ fn stdSource(arena: Allocator, k: usize, text: []const u8, internals: []const []
     src.in_std = true;
     src.root = false;
     src.module = f.module;
-    src.own_lines = ownLines(internals, f.module);
+    src.own_lines = prefix_rows.ownLines(internals, f.module);
     return src;
-}
-
-fn ownLines(internals: []const []const u8, module: []const u8) bool {
-    for (internals) |m| if (std.mem.eql(u8, m, module)) return true;
-    return false;
 }
 
 const image_file = @import("../std_prefix_image.zig");
@@ -143,7 +141,7 @@ pub const StdUnits = struct {
     /// Each file of a module reached, as the reach reads it (`std_reach.zig`).
     parts: [std_files.len]?std_reach.Parts = @splat(null),
     // During the first walk, decode link edges fallibly before binding C.
-    reading: ?*@import("../checker/std_prefix_rows.zig").Reader = null,
+    reading: ?*prefix_rows.Reader = null,
     link: ?@import("../checked.zig").Frozen(std_reach.Parts) = null,
     /// The modules whose files name their own lines in panics (`diag.Source.own_lines`).
     internals: []const []const u8 = &.{},
@@ -187,45 +185,33 @@ pub const StdUnits = struct {
     }
 
     fn loadImage(s: *StdUnits, a: Allocator, diags: *diag.List, own: []const checker.Unit, image: *const image_file.Installed) !checker.StdPrefix {
-        const tables = @import("../checker/tables.zig");
-        const rows = @import("../checker/std_prefix_rows.zig");
         const c = s.c.?;
-        const reader = try a.create(rows.Reader);
-        reader.* = try rows.Reader.open(a, image.sections, std_files.len);
+        const reader = try a.create(prefix_rows.Reader);
+        reader.* = try prefix_rows.Reader.open(a, image.sections, std_files.len);
         // Only selected modules can contribute a C call. Keep all file
         // ordinals, but do not load an unrelated module's C table.
         // Link edges contain no references to checker or C rows.
         s.reading = reader;
         try s.demand(a, diags, own);
         s.reading = null;
-        const files = try a.alloc(tables.FileScope, std_files.len);
-        const modules = try a.create(tables.Modules);
-        modules.* = try .of(a, std_modules, &.{}, .{});
-        var hashes: @import("../std_artifact.zig").HeaderHashes = @splat(null);
-        for (files, std_files, 0..) |*file, f, i| {
-            const scope = try reader.scope(i);
-            const text = c.texts[i];
-            if (scope.imports.len != modules.paths.len or scope.binds.len != modules.paths.len or
-                scope.line_starts.len == 0 or scope.line_starts[0] != 0 or scope.line_starts[scope.line_starts.len - 1] > text.len) return error.BadImage;
-            const src = try a.create(diag.Source);
-            src.* = .{ .name = f.name, .text = text, .module = f.module, .root = false, .in_std = true, .line_starts = scope.line_starts, .own_lines = ownLines(s.internals, f.module) };
-            file.* = .{ .src = src, .is_test_file = false, .bad_imports = &.{}, .modules = modules, .imports = scope.imports, .binds = scope.binds, .c_import = scope.c_import, .last_import = scope.last_import };
-            if (scope.c_import != null and s.reach[stdModule(f.module).?]) {
-                const index = std_c.moduleOf(f.name) orelse return error.BadImage;
-                const h = try s.header(a, stdModule(f.module).?);
-                if (h.table == null or h.table.?.errors.len != 0) return error.BadImage;
-                if (hashes[index] == null) hashes[index] = try @import("../checker/fingerprints.zig").headerFingerprint(&h.table.?);
-                file.c = h;
-            }
-        }
-        if (!image.matchesHeaders(&hashes)) return error.BadImage;
-        const p = try reader.bind(files, c.target);
-        if (!image.matchesHeaders(&p.table.leaves.?.headers)) return error.BadImage;
+        const p = try reader.bindImage(image, .{
+            .files = &std_files,
+            .texts = c.texts,
+            .modules = std_modules,
+            .internals = s.internals,
+            .target = c.target,
+        }, s, imageHeader);
         // Retain the bound, immutable tables, not a pointer into this job.
         const inputs = try a.create(Producer);
         inputs.* = .{ .c = c.*, .internals = s.internals };
         reader.recovery = .{ .context = inputs, .rebuild = rebuild };
         return p;
+    }
+
+    fn imageHeader(s: *StdUnits, a: Allocator, f: prefix_rows.File) !?prefix_rows.HeaderBinding {
+        if (!s.reach[stdModule(f.module).?]) return null;
+        const index = std_c_slots.moduleOf(f.name) orelse return error.BadImage;
+        return .{ .index = index, .header = try s.header(a, stdModule(f.module).?) };
     }
 
     const Producer = struct { c: StdC, internals: []const []const u8 };
@@ -234,7 +220,7 @@ pub const StdUnits = struct {
         const inputs: *Producer = @ptrCast(@alignCast(context));
         var diags: diag.List = .{ .arena = a };
         const p = try produce(a, &inputs.c, inputs.internals, &diags) orelse return error.InvalidEmbeddedStd;
-        return @import("../checker/std_prefix_rows.zig").encode(a, p);
+        return prefix_rows.encode(a, p);
     }
 
     /// Make a prefix only from the library's text. The producer's pending
@@ -326,7 +312,7 @@ pub const StdUnits = struct {
         }
         const made = try s.prepare(arena, diags) orelse return null;
         // The writer of the shipped image; a reader maps the file only once it is whole.
-        const bytes = try image_file.encode(arena, v, &made.table.leaves.?.headers, try @import("../checker/std_prefix_rows.zig").encode(arena, made));
+        const bytes = try image_file.encode(arena, v, &made.table.leaves.?.headers, try prefix_rows.encode(arena, made));
         @import("../std_artifact.zig").install(c.io, file.path, bytes) catch return made;
         file.sweep(c.io);
         return try s.mapped(arena, diags, files, file.path, v) orelse made;
@@ -425,7 +411,7 @@ pub fn writePrefixImage(a: Allocator, io: Io, env: *const std.process.Environ.Ma
     var diags: diag.List = .{ .arena = a };
     const prefix = try all.prepare(a, &diags) orelse return error.InvalidEmbeddedStd;
     const artifact = @import("../std_artifact.zig");
-    const bytes = try image_file.encode(a, .{ .target = c.target }, &prefix.table.leaves.?.headers, try @import("../checker/std_prefix_rows.zig").encode(a, prefix));
+    const bytes = try image_file.encode(a, .{ .target = c.target }, &prefix.table.leaves.?.headers, try prefix_rows.encode(a, prefix));
     try artifact.install(io, args[0], bytes);
     return 0;
 }
@@ -479,7 +465,7 @@ pub const StdC = struct {
         const rel = try std.mem.replaceOwned(u8, arena, std_modules[m]["std::".len..], "::", "/");
         const shown = try std.fmt.allocPrint(arena, "std/{s}/c.h", .{rel});
         // Where the tree puts it; with no cache, where no build compiles it.
-        const path = if (try std_c.treePath(arena, s.env, std_c.moduleOf(shown).?)) |root| try std.fs.path.join(arena, &.{ root, rel, "c.h" }) else shown;
+        const path = if (try std_c.treePath(arena, s.env, std_c_slots.moduleOf(shown).?)) |root| try std.fs.path.join(arena, &.{ root, rel, "c.h" }) else shown;
         s.read_once[m] = .{
             .prefix = "std",
             .path = path,
@@ -490,7 +476,7 @@ pub const StdC = struct {
     }
 
     /// The table of `std`'s `c.h` shown as `shown`, at `path`: read for the target alone,
-    /// never with this machine's headers, `CPATH` or SDK (`std_c_tables.zig` says why that is
+    /// never with this machine's headers, `CPATH` or SDK (`std_c_tables_gen.zig` says why that is
     /// sound), so it is the same on every machine. Embedded for the text `kova` carries and the
     /// targets it makes code for; else (`--std`, whose `c::` names may differ, or a check for
     /// another target) read here the same way.
@@ -503,7 +489,7 @@ pub const StdC = struct {
         };
         var names: std.ArrayList([]const u8) = .empty;
         for (std_files, s.texts) |f, t| if (std.mem.eql(u8, f.module, std_modules[m])) try cNames(arena, t, &names);
-        return std_c_tables.read(arena, s.io, s.target, path, text, names.items);
+        return c_reader.read(arena, s.io, null, s.target, path, text, names.items);
     }
 };
 
@@ -518,7 +504,7 @@ test "std's C tables are embedded for each code target, as read for the target a
     try env.put("SOURCE_DATE_EPOCH", "bad");
     var texts = carried_texts;
     var reader: StdC = .{ .io = std.testing.io, .env = &env, .target = .x86_64_linux, .texts = &texts };
-    for (std_c.modules) |dir| {
+    for (std_c_slots.modules) |dir| {
         const shown = try std.fmt.allocPrint(arena, "std/{s}/c.h", .{dir});
         const root = try std.fmt.allocPrint(arena, "/cache/std/{s}", .{dir});
         const path = try std.fmt.allocPrint(arena, "{s}/c.h", .{root});
@@ -530,7 +516,7 @@ test "std's C tables are embedded for each code target, as read for the target a
             reader.target = t;
             const embedded = try std_c_tables.lookup(arena, t, shown, text);
             try std.testing.expectEqual(t.codegen(), embedded != null);
-            const fresh = try std_c_tables.read(arena, std.testing.io, t, path, text, names.items);
+            const fresh = try c_reader.read(arena, std.testing.io, null, t, path, text, names.items);
             try std.testing.expectEqual(0, fresh.errors.len);
             const loaded = try reader.table(arena, m, shown, path);
             const b = try c_wire.writeTable(arena, root, &fresh);

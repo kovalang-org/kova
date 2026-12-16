@@ -9,14 +9,12 @@ const store = @import("store.zig");
 const artifact = @import("std_artifact.zig");
 const header = artifact.header;
 const word = artifact.word;
-const put = artifact.put;
-const Plan = @import("core/plan.zig").Plan;
 
 pub const Form = enum {
     hosted,
     written,
 
-    fn stamp(form: Form) store.Key {
+    pub fn stamp(form: Form) store.Key {
         var key = artifact.stamp("std code pack", "3");
         key.add(@tagName(form));
         key.add(&.{ 0, 0, 1 }); // no handoff or checking heap, development operators
@@ -37,23 +35,6 @@ pub const Flags = packed struct(u32) {
         f.* = @bitCast(@as(u32, @bitCast(f.*)) | @as(u32, @bitCast(other)));
     }
 };
-
-const fp = @import("checker/fingerprints.zig");
-const std_c = @import("std_c.zig");
-// Embedded c.h can include host headers. Hash the resolved declarations
-// once per library, without loading a header just for this check.
-pub const HeaderHashes = artifact.HeaderHashes;
-pub fn headerHashes(units: []const @import("checker.zig").Unit) !?HeaderHashes {
-    var hashes: HeaderHashes = @splat(null);
-    for (units) |unit| {
-        const h = unit.c orelse continue;
-        const i = std_c.moduleOf(h.shown) orelse return null;
-        if (hashes[i] != null) continue;
-        if (h.table == null or h.table.?.errors.len != 0) return null;
-        hashes[i] = try fp.headerFingerprint(&h.table.?);
-    }
-    return hashes;
-}
 
 pub const Record = struct {
     name: []const u8,
@@ -118,7 +99,7 @@ pub const Installed = struct {
         return result;
     }
 
-    pub fn matchesHeaders(s: *const Installed, hashes: *const HeaderHashes) bool {
+    pub fn matchesHeaders(s: *const Installed, hashes: *const artifact.HeaderHashes) bool {
         for (s.packs.values) |item| if (item) |pack| {
             if (!artifact.matchesHeaders(pack.bytes, hashes)) return false;
         };
@@ -171,82 +152,3 @@ pub const Link = struct {
         }
     }
 };
-
-const Entry = struct { flags: Flags = .{}, modes: []const u8 = &.{}, body_patch: usize = undefined };
-
-pub fn encode(a: A, p: *const Plan, fragments: []const image.Fragment) ![]const u8 {
-    var index: image.NameMap(usize) = .empty;
-    const entries = try a.alloc(Entry, fragments.len);
-    @memset(entries, .{});
-    for (fragments, 0..) |f, i| {
-        const name = f.symbols[0].linkage.global.name;
-        try index.putNoClobber(a, name, i);
-        for (f.symbols) |sym| std.debug.assert(sym.local_code == null);
-    }
-    for (p.entries.items) |job| {
-        const e = &entries[index.get(job.name).?];
-        const f = p.module.functionAt(job.function);
-        if (f.c_call_mark == .thread_bound) e.flags.threaded = true;
-        if (f.runtime == .os and std.mem.eql(u8, f.name, "sim_new")) e.flags.simulated = true;
-        if (job.os) |op| if (@import("core/os.zig").binding(op)) |binding| {
-            e.flags.own_file = binding.written_test;
-        };
-        if (p.module.hashing) |h| e.flags.seed = job.function == h.seed or job.function == h.bytes;
-        if (f.body.facts) |facts| {
-            const modes = try a.alloc(u8, f.params + 1);
-            modes[0] = @backingInt(facts.template.signature.result.mode);
-            for (modes[1..], 0..) |*m, i| m.* = @backingInt(facts.binding(facts.formal(@intCast(i))).type.mode);
-            e.modes = modes;
-        }
-    }
-    // Cycles (including recursive value recipes) share all image requirements.
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (fragments, entries) |f, *e| {
-            const before: u32 = @bitCast(e.flags);
-            for (f.fixups) |fix| switch (f.symbols[fix.symbol].linkage) {
-                .imported => |n| {
-                    if (index.get(n)) |i| {
-                        e.flags.merge(entries[i].flags);
-                    } else if (std.mem.startsWith(u8, n.scope, @import("native/symbols.zig").std_c_prefix)) {
-                        const module = n.scope[@import("native/symbols.zig").std_c_prefix.len..];
-                        for (@import("std_c.zig").modules, 0..) |m, i| if (std.mem.eql(u8, m, module)) {
-                            e.flags.c |= @as(u28, 1) << @intCast(i);
-                        };
-                    }
-                },
-                else => {},
-            };
-            if (before != @as(u32, @bitCast(e.flags))) changed = true;
-        }
-    }
-    var out: Io.Writer.Allocating = .init(a);
-    const w = &out.writer;
-    const form: Form = if (p.hosted()) .hosted else .written;
-    const slots = fragments.len * 2 + 1;
-    var headers: HeaderHashes = @splat(null);
-    for (p.module.c_headers) |h| headers[std_c.moduleOf(h.shown).?] = try fp.headerFingerprint(h.table);
-    try artifact.writeHeader(w, form.stamp(), slots, &headers);
-    try w.splatByteAll(0, slots * 4);
-    // The checker probes declarations, not just the definitions the linker
-    // will pull. Keep even colliding names out of the fragment pages.
-    for (fragments, entries) |f, *e| {
-        const n = f.symbols[0].linkage.global.name;
-        var slot = n.hash % slots;
-        while (word(out.written(), header + slot * 4) != 0) slot = (slot + 1) % slots;
-        put(w.buffered(), header + slot * 4, w.end);
-        try wire.putBytes(w, n.scope);
-        try wire.putBytes(w, n.spelling);
-        try w.writeInt(u32, @bitCast(e.flags), .little);
-        try wire.putBytes(w, e.modes);
-        e.body_patch = w.end;
-        try w.writeInt(u32, 0, .little);
-    }
-    for (fragments, entries) |f, e| {
-        put(w.buffered(), e.body_patch, w.end);
-        try wire.writeFragment(w, f);
-    }
-    try artifact.finish(w);
-    return out.written();
-}

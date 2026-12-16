@@ -167,37 +167,6 @@ pub const Cached = struct {
     }
 };
 
-test {
-    _ = @import("checker/std_prefix_rows.zig");
-}
-
-test "std declarations: row order, shared objects, damaged references and unread rows" {
-    const wire = @import("checker/std_prefix_wire.zig");
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const Node = struct { child: ?*const @This(), label: []const u8, size: u23 };
-    const one: Node = .{ .child = null, .label = "leaf", .size = 3 };
-    const two: Node = .{ .child = &one, .label = "branch", .size = 100 };
-    var writer: wire.Encoder = .{ .a = a, .bindings = .{ .files = &.{} } };
-    const bytes = try a.dupe(u8, try writer.rows(*const Node, &.{ &one, &two, &two }));
-    const rows = try wire.Rows.open(bytes);
-    var d: wire.Decoder = .{ .a = a, .bindings = writer.bindings, .objects = writer.objects.items };
-    bytes[bytes.len - 1] ^= 1;
-    const branch = try rows.row(&d, *const Node, 1);
-    const leaf = try rows.row(&d, *const Node, 0);
-    try std.testing.expect(branch.child.? == leaf);
-    try std.testing.expectEqualStrings("leaf", leaf.label);
-    try std.testing.expectEqual(100, branch.size);
-    try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 2));
-    try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 3));
-    var truncated: wire.Decoder = .{ .a = a, .bindings = d.bindings, .objects = d.objects[0 .. d.objects.len - 1] };
-    try std.testing.expectError(error.BadImage, rows.row(&truncated, *const Node, 1));
-    artifact.put(bytes, 4, std.math.maxInt(u32));
-    try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 0));
-    try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 1));
-}
-
 test "std declarations: mapped sections, stamp, size, header dependencies and directory bounds" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

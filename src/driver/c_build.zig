@@ -23,6 +23,7 @@ const targets = @import("../target.zig");
 const host = @import("../host/target.zig");
 const c_side = @import("../c_side.zig");
 const std_c = @import("../std_c.zig");
+const std_c_slots = @import("../std_c_slots.zig");
 const Found = @import("diagnose.zig").Found;
 const compile = @import("fixes.zig").compile;
 const leftOut = @import("link_report.zig").leftOut;
@@ -349,7 +350,7 @@ fn unstartable(io: Io, env: *const std.process.Environ.Map, program: []const u8)
 /// (`std_c.called`).
 pub fn withoutStdHeaders(arena: Allocator, module: C.Module, calls: []const bool) !C.Module {
     var kept: std.ArrayList(C.CHeader) = .empty;
-    for (module.c_headers) |h| if (!h.in_std or calls[std_c.moduleOf(h.shown).?]) try kept.append(arena, h);
+    for (module.c_headers) |h| if (!h.in_std or calls[std_c_slots.moduleOf(h.shown).?]) try kept.append(arena, h);
     var out = module;
     out.c_headers = kept.items;
     return out;

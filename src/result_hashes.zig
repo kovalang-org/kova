@@ -871,7 +871,7 @@ pub fn noteFragments(s: *State, p: *const plan.Plan, fragments: []const image.Fr
             try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "root\t{s}{d}\t{s}\t{s}\t{s}", .{ prefix, i, f.file, f.identity orelse f.name, if (p.tests) @tagName(p.module.tests[i].io) else "program" }));
         }
         const std_c = @import("std_c.zig");
-        for (std_c.modules, std_c.called(p.module)) |name, used| {
+        for (@import("std_c_slots.zig").modules, std_c.called(p.module)) |name, used| {
             if (used) try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "std-c\t{s}{s}", .{ prefix, name }));
         }
         for (p.module.c_headers) |header| {

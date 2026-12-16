@@ -15,6 +15,7 @@ const diff = @import("../diff.zig");
 const C = @import("../checked.zig");
 const package = @import("../package.zig");
 const std_c = @import("../std_c.zig");
+const std_c_slots = @import("../std_c_slots.zig");
 const io_failure = @import("../io_failure.zig");
 const store = @import("../store.zig");
 const compiler = @import("cache_options").compiler;
@@ -660,7 +661,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     if (facts_census) |counts| counts.profile.check_cpu_ns += timer() - check_start;
     // Only a system-cc build materializes std's C. Pure native builds use shipped objects.
     if (c and module != null and found.external(module.?)) if (std.mem.indexOfScalar(bool, &std_c.called(module.?), true)) |m| if (try std_c.treePath(arena, env, m) == null) {
-        const named = try std.mem.replaceOwned(u8, arena, std_c.modules[m], "/", "::");
+        const named = try std.mem.replaceOwned(u8, arena, std_c_slots.modules[m], "/", "::");
         try stdCMissing(arena, &diags, units, StdUnits.stdModule(try std.mem.concat(arena, u8, &.{ "std::", named })).?);
         module = null;
     };

@@ -2,8 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const store = @import("store.zig");
-const std_c = @import("std_c.zig");
-const fp = @import("checker/fingerprints.zig");
+const slots = @import("std_c_slots.zig");
 const options = @import("cache_options");
 
 pub fn stamp(domain: []const u8, schema: []const u8) store.KeyBuilder {
@@ -21,10 +20,12 @@ pub fn put(bytes: []u8, at: usize, n: usize) void {
     std.mem.writeInt(u32, bytes[at..][0..4], @intCast(n), .little);
 }
 
-// Stamp, file size, directory count, one fingerprint per std C module.
-pub const header = 40 + std_c.modules.len * @sizeOf(fp.Fp);
+const Fp = [16]u8;
 
-pub const HeaderHashes = [std_c.modules.len]?fp.Fp;
+// Stamp, file size, directory count, one fingerprint per std C module.
+pub const header = 40 + slots.modules.len * @sizeOf(Fp);
+
+pub const HeaderHashes = [slots.modules.len]?Fp;
 
 pub fn matchesHeaders(bytes: []const u8, hashes: *const HeaderHashes) bool {
     for (hashes.*, 0..) |entry, i| if (entry) |digest| {
@@ -37,7 +38,7 @@ pub fn matchesHeaders(bytes: []const u8, hashes: *const HeaderHashes) bool {
 pub fn writeHeader(w: *Io.Writer, key: store.Key, count: usize, hashes: *const HeaderHashes) !void {
     try w.writeAll(&key);
     try @import("native/wire.zig").putCountPair(w, 0, count);
-    for (hashes.*) |entry| try w.writeAll(&(entry orelse @as(fp.Fp, @splat(0))));
+    for (hashes.*) |entry| try w.writeAll(&(entry orelse @as(Fp, @splat(0))));
 }
 
 pub fn finish(w: *Io.Writer) !void {

@@ -19,6 +19,7 @@ const objects = @import("../objects.zig");
 const diag = @import("../diag.zig");
 const store = @import("../store.zig");
 const std_c = @import("../std_c.zig");
+const std_c_slots = @import("../std_c_slots.zig");
 const io_failure = @import("../io_failure.zig");
 const launch = @import("../host/launch.zig");
 const host = @import("../host/target.zig");
@@ -116,7 +117,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     // A sanitized build compiles the runtime and `std`'s C with the sanitizer, not from the
     // install's archives.
     const darwin: ?Darwin = if (macos and runtime != .sanitized) (try Darwin.of(a, io, out, target, cross, release, runtime, library)) orelse return .failed else null;
-    const std_calls: [std_c.modules.len]bool = if (env.get(native_protocol.every_std_c) != null) @splat(true) else std_c.called(all);
+    const std_calls: [std_c_slots.modules.len]bool = if (env.get(native_protocol.every_std_c) != null) @splat(true) else std_c.called(all);
     const std_called = std.mem.indexOfScalar(bool, &std_calls, true) != null;
     const module = try withoutStdHeaders(a, all, &std_calls);
     const eligibility = try io_backend.select(a, module, switch (entry) {
@@ -379,7 +380,7 @@ fn own(name: []const u8) bool {
 }
 
 /// `std`'s C the program links, `objs`, as one `Defining` for each module whose C it calls
-/// (`calls`), by what it defines: on Linux each such module's object, in `std_c.modules`'
+/// (`calls`), by what it defines: on Linux each such module's object, in `std_c_slots.modules`'
 /// order; on macOS (`archive`) the install's archive of every module, whose index names
 /// what its members define, each name the module's whose namespace holds it (`kova_<id>_*`,
 /// `kova__<id>_*`, `<id>` its path with `_` for `/`), as no other module's C defines one.
@@ -390,7 +391,7 @@ fn stdDefining(a: Allocator, io: Io, calls: []const bool, objs: []const []const 
     if (!archive) {
         var k: usize = 0;
         for (calls, 0..) |called, m| if (called) {
-            try out.append(a, .{ .by = .{ .std = std_c.modules[m] }, .symbols = try symbolsOf(a, io, objs[k]) });
+            try out.append(a, .{ .by = .{ .std = std_c_slots.modules[m] }, .symbols = try symbolsOf(a, io, objs[k]) });
             k += 1;
         };
         return out.items;
@@ -400,12 +401,12 @@ fn stdDefining(a: Allocator, io: Io, calls: []const bool, objs: []const []const 
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidStdArchive,
     }).index;
-    var ids: [std_c.modules.len][]u8 = undefined;
-    for (&ids, std_c.modules) |*id, module| {
+    var ids: [std_c_slots.modules.len][]u8 = undefined;
+    for (&ids, std_c_slots.modules) |*id, module| {
         id.* = try a.dupe(u8, module);
         std.mem.replaceScalar(u8, id.*, '/', '_');
     }
-    var names: [std_c.modules.len]std.ArrayList(object_symbols.Symbol) = @splat(.empty);
+    var names: [std_c_slots.modules.len]std.ArrayList(object_symbols.Symbol) = @splat(.empty);
     for (index) |entry| if (std.mem.eql(u8, entry.name.scope, "C")) {
         const name = entry.name.spelling;
         const rest = if (std.mem.startsWith(u8, name, "kova__")) name["kova__".len..] else if (std.mem.startsWith(u8, name, "kova_")) name["kova_".len..] else continue;
@@ -416,7 +417,7 @@ fn stdDefining(a: Allocator, io: Io, calls: []const bool, objs: []const []const 
         };
         if (of) |m| if (calls[m]) try names[m].append(a, .{ .name = name, .kind = .strong });
     };
-    for (calls, names, std_c.modules) |called, n, module| if (called) try out.append(a, .{ .by = .{ .std = module }, .symbols = n.items });
+    for (calls, names, std_c_slots.modules) |called, n, module| if (called) try out.append(a, .{ .by = .{ .std = module }, .symbols = n.items });
     return out.items;
 }
 

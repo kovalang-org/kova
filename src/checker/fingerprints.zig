@@ -23,6 +23,8 @@ const C = @import("../checked.zig");
 const Type = C.Type;
 const c_header = @import("../c_header_table.zig");
 const diag = @import("../diag.zig");
+const std_c_slots = @import("../std_c_slots.zig");
+const HeaderHashes = @import("../std_artifact.zig").HeaderHashes;
 
 const tables = @import("tables.zig");
 const Table = tables.Table;
@@ -182,7 +184,7 @@ pub const Library = struct {
     types: u32,
     n_sigs: u32,
     candidates: Index,
-    headers: @import("../std_pack.zig").HeaderHashes,
+    headers: HeaderHashes,
     count: u32,
 
     // The common key already binds the entire library. Give each ordinal a
@@ -203,7 +205,7 @@ pub const Library = struct {
 pub fn library(a: Allocator, table: *const Table) !?*Library {
     const lib = try a.create(Library);
     lib.* = .{
-        .headers = try @import("../std_pack.zig").headerHashes(table.units) orelse return null,
+        .headers = try headerHashes(table.units) orelse return null,
         .types = @intCast(table.types().len),
         .n_sigs = @intCast(table.sigCount()),
         .count = @intCast(table.types().len + table.sigCount() + table.consts.count()),
@@ -1374,6 +1376,27 @@ fn headerHash(g: *Graph, ct: *const c_header.Table) !Fp {
     const slot = try g.headers.getOrPut(g.arena, ct);
     if (!slot.found_existing) slot.value_ptr.* = try headerFingerprint(ct);
     return slot.value_ptr.*;
+}
+
+// Embedded c.h can include host headers. Hash the resolved declarations
+// once per library, without loading a header just for this check.
+fn headerHashes(units: []const Unit) !?HeaderHashes {
+    var hashes: HeaderHashes = @splat(null);
+    for (units) |unit| {
+        const h = unit.c orelse continue;
+        const i = std_c_slots.moduleOf(h.shown) orelse return null;
+        if (hashes[i] != null) continue;
+        if (h.table == null or h.table.?.errors.len != 0) return null;
+        hashes[i] = try headerFingerprint(&h.table.?);
+    }
+    return hashes;
+}
+
+/// Pack production has one row per emitted C header, in checked module order.
+pub fn packHeaderHashes(headers: []const C.CHeader) !HeaderHashes {
+    var hashes: HeaderHashes = @splat(null);
+    for (headers) |h| hashes[std_c_slots.moduleOf(h.shown).?] = try headerFingerprint(h.table);
+    return hashes;
 }
 
 pub fn headerFingerprint(ct: *const c_header.Table) !Fp {

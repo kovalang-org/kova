@@ -31,6 +31,8 @@
 //! `[c] sources`, and its names header written by `tools/std_c_names.py`; nothing here changes.
 
 const std = @import("std");
+const slots = @import("std_c_slots.zig");
+const modules = slots.modules;
 const bug_report = @import("bug_report.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -165,8 +167,8 @@ test dir {
     var env: std.process.Environ.Map = .init(arena);
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     try env.put("XDG_CACHE_HOME", root);
-    const crypto = moduleOf("std/crypto/c.h").?;
-    const math = moduleOf("std/math/c.h").?;
+    const crypto = slots.moduleOf("std/crypto/c.h").?;
+    const math = slots.moduleOf("std/math/c.h").?;
     const first = (try dir(arena, io, &env, crypto)).?;
     try std.testing.expectEqualStrings(first, (try dir(arena, io, &env, crypto)).?);
     try std.testing.expectEqualStrings(first, (try treePath(arena, &env, crypto)).?);
@@ -203,19 +205,6 @@ test dir {
     try std.testing.expectEqual(null, try dir(arena, io, &.init(arena), crypto));
 }
 
-/// The modules of `std` with C, each by its directory under `std/` (`crypto`): those that
-/// hold a `c.h`, sorted, as `build.zig` lists them for the case runner too.
-pub const modules = @import("std_files").c_modules;
-
-/// The index in `modules` of the module of `std`'s file `file` (`std/crypto/p384.kova`), null
-/// where its module has no C.
-pub fn moduleOf(file: []const u8) ?usize {
-    const d = std.fs.path.dirname(file) orelse return null;
-    if (!std.mem.startsWith(u8, d, "std/")) return null;
-    for (modules, 0..) |m, k| if (std.mem.eql(u8, m, d["std/".len..])) return k;
-    return null;
-}
-
 /// The modules whose C a function of `std` that `module` reaches calls, its body or one of
 /// its anonymous functions, by index in `modules`: the program links their objects
 /// (`moduleObjects`), and no other's.
@@ -228,7 +217,7 @@ pub fn called(module: C.Module) [modules.len]bool {
             for (&out, 0..) |*used, i| if ((flags.c >> @intCast(i)) & 1 != 0) {
                 used.* = true;
             };
-        } else if (f.in_std and callsC(f.body)) out[moduleOf(f.file).?] = true;
+        } else if (f.in_std and callsC(f.body)) out[slots.moduleOf(f.file).?] = true;
     };
     return out;
 }
@@ -381,9 +370,9 @@ test "each of std's C files is of a module with a c.h" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     for (try package.cSources(arena_state.allocator(), text("kova.toml"))) |s| try std.testing.expect(owner(modules, s) != null);
-    try std.testing.expectEqual(moduleOf("std/crypto/p384.kova"), owner(modules, "crypto/hacl/Hacl_P256.c"));
-    try std.testing.expectEqual(null, moduleOf("std/os/os.kova"));
-    try std.testing.expectEqual(null, moduleOf("std/list.kova"));
+    try std.testing.expectEqual(slots.moduleOf("std/crypto/p384.kova"), owner(modules, "crypto/hacl/Hacl_P256.c"));
+    try std.testing.expectEqual(null, slots.moduleOf("std/os/os.kova"));
+    try std.testing.expectEqual(null, slots.moduleOf("std/list.kova"));
     const nested: []const []const u8 = &.{ "a", "a/b", "ab" };
     try std.testing.expectEqual(.{ 0, 1, 2, null }, .{ owner(nested, "a/x.c"), owner(nested, "a/b/y/z.c"), owner(nested, "ab/w.c"), owner(nested, "c/v.c") });
 }
@@ -497,7 +486,7 @@ test "password KDF: RFC 9106, bounds, allocation failure and wipes" {
     // Apple's `ld` lacks.
     if (!@import("host/target.zig").linux) return error.SkipZigTest;
     try env.put("XDG_CACHE_HOME", root);
-    const m = moduleOf("std/password_kdf/password_kdf.kova").?;
+    const m = slots.moduleOf("std/password_kdf/password_kdf.kova").?;
     const tree = (try dir(arena, io, &env, m)).?;
     try tmp.dir.writeFile(io, .{ .sub_path = "test.c", .data = @embedFile("password_kdf_test.c") });
     const test_c = try std.fs.path.join(arena, &.{ root, "test.c" });
@@ -534,7 +523,7 @@ const slow_tests = struct {
         var env: std.process.Environ.Map = .init(arena);
         if (!objects.trustedDriver(io, &env, "cc")) return error.SkipZigTest;
         var calls: [modules.len]bool = @splat(false);
-        calls[moduleOf("std/math/c.h").?] = true;
+        calls[slots.moduleOf("std/math/c.h").?] = true;
         var out: Io.Writer.Allocating = .init(arena);
         try env.put("XDG_CACHE_HOME", root);
         var build: objects.BuildDir = .{ .path = root };
