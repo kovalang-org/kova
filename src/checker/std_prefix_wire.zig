@@ -150,7 +150,9 @@ pub fn unplaced(comptime T: type, comptime field: []const u8) bool {
     return T == C.ExportFn and std.mem.eql(u8, field, "kinds");
 }
 
-const Object = struct { address: usize, kind: u64, extent: usize = 0 };
+/// Every object read or written passes through a map with this key: at 16
+/// bytes it stays on the hash's short path.
+const Object = struct { address: usize, kind: u64 };
 
 pub const Encoder = struct {
     a: Allocator,
@@ -159,6 +161,10 @@ pub const Encoder = struct {
     ids: std.AutoHashMapUnmanaged(Object, u32) = .empty,
     scratch: Buffer = .empty,
     pending: ?std.ArrayList(WriteObject) = null,
+    /// A fixture's item runs, by first item and length.
+    runs: std.AutoHashMapUnmanaged(Run, u32) = .empty,
+
+    const Run = struct { address: usize, len: usize };
 
     const WriteObject = struct {
         obj: *const anyopaque,
@@ -216,7 +222,11 @@ pub const Encoder = struct {
         if (comptime Bindings.optional(T)) if (e.pending == null) return e.bindings.identify(T, obj);
         const key: Object = .{ .address = @intFromPtr(obj), .kind = typeKey(T) };
         if (e.ids.get(key)) |id| return id;
-        if (e.pending != null) return e.enqueue(key, .of(T, obj));
+        if (e.pending != null) {
+            const id = try e.enqueue(.of(T, obj));
+            try e.ids.put(e.a, key, id);
+            return id;
+        }
         // Children precede their parent. A reference can only point back,
         // never form a cycle or name an unfinished object.
         const start = e.scratch.items.len;
@@ -237,11 +247,10 @@ pub const Encoder = struct {
         return .{ .bound = if (T == c.Function) .{ at.table, at.item } else at.table };
     }
 
-    fn enqueue(e: *Encoder, key: Object, task: WriteObject) Error!u32 {
+    fn enqueue(e: *Encoder, task: WriteObject) Error!u32 {
         const queue = &e.pending.?;
         const id = std.math.cast(u32, queue.items.len) orelse return error.BadImage;
         try queue.append(e.a, task);
-        try e.ids.put(e.a, key, id);
         return id;
     }
 
@@ -251,8 +260,12 @@ pub const Encoder = struct {
     /// every empty run is the same object.
     fn itemRun(e: *Encoder, value: Items) Error!void {
         const address = if (value.len == 0) 0 else @intFromPtr(value.ptr);
-        const key: Object = .{ .address = address, .kind = typeKey(Items), .extent = value.len };
-        const id = e.ids.get(key) orelse try e.enqueue(key, .items(value));
+        const key: Run = .{ .address = address, .len = value.len };
+        const id = e.runs.get(key) orelse id: {
+            const id = try e.enqueue(.items(value));
+            try e.runs.put(e.a, key, id);
+            break :id id;
+        };
         try word(e.a, &e.scratch, id);
     }
 
@@ -369,6 +382,7 @@ pub const Decoder = struct {
     a: Allocator,
     bindings: Bindings,
     objects: []const u8,
+    /// By image offset, which already tells item runs apart.
     loaded: std.AutoHashMapUnmanaged(Object, *anyopaque) = .empty,
     budget: usize = 256 * 1024 * 1024,
     offsets: ?[]const u32 = null,
@@ -408,22 +422,32 @@ pub const Decoder = struct {
 
     fn reference(d: *Decoder, comptime T: type, ref: usize, limit: usize, depth: usize) Error!*T {
         if (comptime Bindings.external(T) and !Bindings.optional(T)) return @constCast(try d.bindings.resolve(T, Bindings.unpack(T, @intCast(ref))));
-        if (comptime Bindings.optional(T)) if (d.offsets == null) return @constCast(try d.bindings.resolve(T, Bindings.unpack(T, @intCast(ref))));
-        const offset = if (d.offsets) |offsets| if (ref < offsets.len) offsets[ref] else return error.BadImage else ref;
-        if (offset > limit or limit - offset < 12) return error.BadImage;
-        const key: Object = .{ .address = offset, .kind = typeKey(T) };
+        if (d.offsets) |offsets| return d.queued(T, offsets, ref, limit);
+        if (comptime Bindings.optional(T)) return @constCast(try d.bindings.resolve(T, Bindings.unpack(T, @intCast(ref))));
+        // Children precede their parent: a reference points back, never forward.
+        if (ref > limit or limit - ref < 12) return error.BadImage;
+        const key: Object = .{ .address = ref, .kind = typeKey(T) };
         if (d.loaded.get(key)) |p| return @ptrCast(@alignCast(p));
-        var cursor: Cursor = .{ .rest = try d.payload(key, limit), .limit = offset };
+        var cursor: Cursor = .{ .rest = try d.payload(key, limit), .limit = ref };
         const obj = &(try d.allocate(T, 1))[0];
-        if (d.offsets != null) {
-            cursor.limit = limit;
-            try d.loaded.put(d.a, key, obj);
-            try d.pending.append(d.a, .of(T, obj, cursor));
-            return obj;
-        }
         obj.* = try cursor.read(d, T, depth);
         if (cursor.rest.len != 0) return error.BadImage;
         try d.loaded.put(d.a, key, obj);
+        return obj;
+    }
+
+    /// A fixture names objects by ordinal and reads them in encounter order:
+    /// the object is reserved now and filled by `drain`.
+    noinline fn queued(d: *Decoder, comptime T: type, offsets: []const u32, ordinal: usize, limit: usize) Error!*T {
+        if (ordinal >= offsets.len) return error.BadImage;
+        const offset = offsets[ordinal];
+        if (offset > limit or limit - offset < 12) return error.BadImage;
+        const key: Object = .{ .address = offset, .kind = typeKey(T) };
+        if (d.loaded.get(key)) |p| return @ptrCast(@alignCast(p));
+        const cursor: Cursor = .{ .rest = try d.payload(key, limit), .limit = limit };
+        const obj = &(try d.allocate(T, 1))[0];
+        try d.loaded.put(d.a, key, obj);
+        try d.pending.append(d.a, .of(T, obj, cursor));
         return obj;
     }
 
