@@ -1,0 +1,317 @@
+//! Replays the optimiser's `simplify` and `simplify-after-promote` stages of
+//! recorded graph-row fixtures: each stage's input is the same body's
+//! previous frame, and the Kova pass's output must verify and equal the
+//! recorded frame byte for byte, or leave the graph unchanged where the
+//! recording did.
+
+import std
+import std::fs
+import std::stdout
+import kova_selfhost::core
+import kova_selfhost::opt
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn receipt(args, io)
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize.MAX, io)
+}
+
+struct SimplifyStage implements core::StagePass {
+    simplify: opt::Simplify,
+    parts: core::SimplifyParts = core::SimplifyParts{ .. },
+    cleanup: bool = false,
+    counts: opt::Counts = opt::Counts{ .. },
+}
+
+fn (s: mut SimplifyStage)->apply(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    out: mut core::Graph,
+) bool {
+    return s.simplify->run(g, mut p, mut ix, inputs, s.parts, s.cleanup, mut out, mut s.counts)
+}
+
+/// Where a frame's part lies in the fixture.
+struct Part {
+    kind: u32,
+    start: usize,
+    end: usize,
+}
+
+fn word(bytes: []u8, at: usize) u32 {
+    return (
+        u32(bytes[at])
+        | (u32(bytes[at + 1]) << 8)
+        | (u32(bytes[at + 2]) << 16)
+        | (u32(bytes[at + 3]) << 24)
+    )
+}
+
+fn frame_key(lane: u32, ordinal: u32) u64 {
+    return (u64(lane) << 32) | u64(ordinal)
+}
+
+/// Every frame's part by lane and ordinal.
+fn parts(bytes: []u8) Map<u64, Part> {
+    var out = Map<u64, Part>.new()
+    if bytes.len() < 8 || bytes[0..<4] != [67, 71, 73, 51] {
+        panic("not a CGI3 graph-row fixture")
+    }
+    var at: usize = 4
+    for {
+        let size = usize(word(bytes, at))
+        at += 4
+        if size == 0 {
+            break
+        }
+        let lane: u32 = word(bytes, at)
+        let ordinal: u32 = word(bytes, at + 4)
+        let kind: u32 = word(bytes, at + 8)
+        let part = usize(word(bytes, at + 12))
+        out->put(frame_key(lane, ordinal), Part{ kind: kind, start: at + 16, end: at + 16 + part })
+        at += size
+    }
+    return out
+}
+
+/// The latest frame of one body and variant: its pre-opt frame and the
+/// last frame that holds its graph.
+struct Body {
+    pre: u32,
+    last: u32,
+}
+
+struct Totals {
+    rows: usize = 0,
+    edited: usize = 0,
+    unchanged: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+    /// Edited and equal, verified without Plan's bindings: the output calls
+    /// a binding the recording has no shape for.
+    local: usize = 0,
+}
+
+/// `simplify_slice receipt DIR...`: each DIR holds a capture's `graphs.tsv`
+/// and `graphs.rows`. One line per capture, then the totals; fails if a
+/// stage is unmatched.
+fn receipt(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || args[1] != "receipt" {
+        panic("usage: simplify_slice receipt DIR...")
+    }
+    let first_dir: usize
+    let dump: ?String
+    if args[2] == "--dump" {
+        dump = args[3].clone()
+        first_dir = 4
+    } else {
+        dump = null
+        first_dir = 2
+    }
+    var replay = core::StageReplay.new()
+    var stage = SimplifyStage{ simplify: opt::Simplify.new(), .. }
+    var all = Totals{ .. }
+    for k in first_dir..<args.len() {
+        let dir: String = args[k]
+        let tsv: String = try load("${dir}/graphs.tsv", io)
+        let rows: String = try load("${dir}/graphs.rows", io)
+        let bytes: []u8 = rows
+        let frames: Map<u64, Part> = parts(bytes)
+        var totals = Totals{ .. }
+        replay->begin_lane()
+        var bodies = Map<String, Body>.new()
+        var configs = Map<u32, core::Config>.new()
+        let text: []u8 = tsv
+        var line_start: usize = 0
+        for line_start < text.len() {
+            var line_end: usize = line_start
+            for line_end < text.len() && text[line_end] != 10 {
+                line_end += 1
+            }
+            let line: []u8 = text[line_start..<line_end]
+            line_start = line_end + 1
+            var fields = List<String>.new()
+            var f: usize = 0
+            for j in 0..<(line.len() + 1) {
+                if j == line.len() || line[j] == 9 {
+                    fields->push(String.over(line[f..<j]).clone())
+                    f = j + 1
+                }
+            }
+            if fields.len() == 4 && fields[0] == "copy-created" {
+                // `(entry:ORIGINAL,(…),COPY,N)`: a specialised copy of a
+                // private entry has its shape.
+                let value: String = fields[3]
+                let open: ?std::Cut = value.cut("(entry:")
+                if open != null {
+                    let original: ?std::Cut = open.after.cut(",")
+                    let tail: ?std::Cut = value.cut_last("),")
+                    if original != null && tail != null {
+                        let copy: ?std::Cut = tail.after.cut(",")
+                        let from: ?u32 = u32.parse(original.before)
+                        if copy != null && from != null {
+                            let to: ?u32 = u32.parse(copy.before)
+                            if to != null {
+                                replay->note_copy(from, to)
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            if fields.len() < 12 || fields[0] != "graph" {
+                continue
+            }
+            let lane: u32 = u32.parse(fields[1]) ?? 0
+            let ordinal: u32 = u32.parse(fields[2]) ?? 0
+            if configs.get(lane) == null {
+                let header: ?Part = frames.get(frame_key(lane, u32.MAX))
+                if header == null {
+                    panic("${dir}: lane ${lane} has no header frame")
+                }
+                var words = List<u32>.new()
+                var at: usize = header.start
+                for at + 4 <= header.end {
+                    words->push(word(bytes, at))
+                    at += 4
+                }
+                let config: ?core::Config = core::Config.from_receipt(words[0..<words.len()])
+                if config == null {
+                    panic("${dir}: lane ${lane}'s header is not an optimiser configuration")
+                }
+                configs->put(lane, config)
+            }
+            let key = "${fields[1]}\t${fields[3]}\t${fields[4]}\t${fields[5]}\t${fields[6]}\t${fields[7]}\t${fields[8]}\t${fields[9]}"
+            let name = "${fields[3]} ${fields[4]} ${fields[5]}..${fields[6]} ${fields[7]} ${fields[8]} ${fields[9]}"
+            let stage_name: String = fields[10]
+            let status: String = fields[11]
+            if stage_name == "pre-opt" {
+                let part: ?Part = frames.get(frame_key(lane, ordinal))
+                if part != null {
+                    replay->note_pre_opt(bytes[part.start..<part.end])
+                }
+                bodies->put(own key, Body{ pre: ordinal, last: ordinal })
+                continue
+            }
+            let known: ?Body = bodies.get(key)
+            if known == null {
+                continue
+            }
+            var body: Body = known
+            let simplify: bool = stage_name == "simplify" || stage_name == "simplify-after-promote"
+            if !simplify {
+                if status != "unchanged" && status != "skipped" {
+                    body.last = ordinal
+                    bodies->put(key.clone(), body)
+                }
+                continue
+            }
+            totals.rows += 1
+            if status == "skipped" {
+                // The pipeline did not run the pass: nothing to replay.
+                totals.skipped += 1
+                continue
+            }
+            let pre: ?Part = frames.get(frame_key(lane, body.pre))
+            let input: ?Part = frames.get(frame_key(lane, body.last))
+            let recorded: ?Part = frames.get(frame_key(lane, ordinal))
+            if pre == null || input == null || recorded == null {
+                panic("${dir}: a graph row without its frame at lane ${lane}, ordinal ${ordinal}")
+            }
+            let config: core::Config = configs.get(lane) ?? core::Config{ .. }
+            stage.parts = config.simplify
+            stage.cleanup = config.dev_operators && stage_name == "simplify-after-promote"
+            replay->begin_body(bytes[pre.start..<pre.end])
+            let outcome: core::StageOutcome = replay->run(
+                bytes[input.start..<input.end],
+                input.kind == 0,
+                mut stage,
+            )
+            var problem: String = ""
+            if outcome.fault != null && !outcome.output_fault {
+                problem = "input fault: ${replay.describe(outcome)}"
+            } else if status == "edited" {
+                if !outcome.changed {
+                    problem = "left unchanged, recorded edited"
+                } else {
+                    let mine: []u8 = replay.rows()
+                    let theirs: []u8 = bytes[recorded.start..<recorded.end]
+                    if mine != theirs {
+                        var first: usize = 0
+                        for (
+                            first < mine.len()
+                            && first < theirs.len()
+                            && mine[first] == theirs[first]
+                        ) {
+                            first += 1
+                        }
+                        problem = "rows differ at byte ${first} (${mine.len()} written, ${theirs.len()} recorded)"
+                        if dump != null {
+                            var w = try fs::FileWriter.open(
+                                "${dump}/${ordinal}.mine",
+                                fs::IfExists.Truncate,
+                                io,
+                            )
+                            try w->write(mine, io)
+                            var t = try fs::FileWriter.open(
+                                "${dump}/${ordinal}.theirs",
+                                fs::IfExists.Truncate,
+                                io,
+                            )
+                            try t->write(theirs, io)
+                        }
+                    }
+                }
+            } else if outcome.changed {
+                problem = "edited, recorded ${status}"
+            }
+            if problem.len() == 0 && outcome.output_fault {
+                problem = "rows equal, output refused: ${replay.describe(outcome)}"
+            }
+            if problem.len() != 0 {
+                totals.unmatched += 1
+                if totals.unmatched <= 20 {
+                    try stdout::print(
+                        "  unmatched: lane ${lane} ordinal ${ordinal} ${name} ${stage_name}: ${problem}\n",
+                        io,
+                    )
+                }
+            } else if status == "edited" {
+                totals.edited += 1
+                if outcome.local {
+                    totals.local += 1
+                }
+            } else {
+                totals.unchanged += 1
+            }
+            if status == "edited" {
+                body.last = ordinal
+                bodies->put(key.clone(), body)
+            }
+        }
+        try stdout::print(
+            "${dir}: ${totals.rows} simplify stages: ${totals.edited} edited equal (${totals.local} verified without the bindings of calls the recording has no shape for), ${totals.unchanged} unchanged as recorded, ${totals.skipped} skipped by the pipeline, ${totals.unmatched} unmatched\n",
+            io,
+        )
+        all.rows += totals.rows
+        all.edited += totals.edited
+        all.unchanged += totals.unchanged
+        all.skipped += totals.skipped
+        all.unmatched += totals.unmatched
+        all.local += totals.local
+    }
+    try stdout::print(
+        "expected ${all.rows}, matched ${all.edited + all.unchanged} (${all.edited} edited, ${all.local} of them verified without call bindings, ${all.unchanged} unchanged), skipped ${all.skipped} (not run by the pipeline), unmatched ${all.unmatched}\n",
+        io,
+    )
+    if all.unmatched != 0 {
+        panic("simplify stages unmatched")
+    }
+}

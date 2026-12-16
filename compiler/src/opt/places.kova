@@ -1,0 +1,211 @@
+//! Find checked items that can use a taken-edge proof on their input graph.
+
+import kova_selfhost::core
+
+const MAX_INSTS: usize = 4096
+
+/// An item's address: a descriptor word's origin, the index and the stride
+/// its receipt (`receipt`, by position) checked.
+struct Address {
+    base: Origin,
+    index: ValueId,
+    stride: u32,
+    receipt: u32,
+}
+
+/// The fatal index checks of one graph whose proof a taken edge gives.
+struct Places {
+    /// The descriptor memory analysis, once a check needed it.
+    memory: ?Memory = null,
+    /// Per block: a guard whose check goes (empty: none).
+    dropped: List<bool> = List<bool>.new(),
+    /// Per dropped guard: the taken side that proves it, if one is needed.
+    edges: List<?BlockId> = List<?BlockId>.new(),
+    /// Per value: the address of a dropped guard's item.
+    addresses: List<?Address> = List<?Address>.new(),
+}
+
+/// A taken edge proving a dropped check, when the proof needs one.
+struct CheckEdge {
+    side: ?BlockId,
+}
+
+fn (pl: mut Places)->inspect(g: Graph, p: Payloads, ix: Index, inputs: u32) {
+    pl.memory = core::Memory.inspect(g, p, ix, inputs)
+}
+
+/// The places of `g`, when enabled; `ix` is analysed and `inputs` is the
+/// number of the body's input values.
+fn Places.find(g: Graph, p: Payloads, ix: Index, inputs: u32, enabled: bool) Places {
+    var pl = Places{ .. }
+    if !enabled || g.item_rows().len() == 0 || g.inst_rows().len() > MAX_INSTS {
+        return pl
+    }
+    for k, item in g.item_rows() {
+        let pair: [2]ValueId = index_pair(g, p, item.guard)
+        let facts: Facts = core::Facts.at(g, p, ix, item.guard)
+        if pl.memory == null {
+            if (
+                facts.index_edge(g, p, ix, pair, core::Screen{}) == null
+                && !offset_candidate(g, p, ix, pair, facts)
+            ) {
+                continue
+            }
+            pl->inspect(g, p, ix, inputs)
+        }
+        let memory: ?Memory = pl.memory
+        if memory == null {
+            panic("memory was inspected")
+        }
+        var side: ?BlockId = facts.index_edge(g, p, ix, pair, memory)
+        if side == null {
+            let found: ?core::Premise = ix.search(g, p, item.guard, Below{ pair: pair }, memory)
+            if found == null {
+                continue
+            }
+            side = found.side
+        }
+        if pl.dropped.len() == 0 {
+            pl.dropped = List<bool>.filled(g.block_rows().len(), false)
+            pl.edges = List<?BlockId>.filled(g.block_rows().len(), null)
+            pl.addresses = List<?Address>.filled(g.lane_rows().len(), null)
+        }
+        let elem: ?Op = ix.op(g, item.pointer)
+        let base: ValueId
+        match elem {
+            Op.PtrAdd => base = elem.pair[0]
+            null, _ => panic("an item receipt's address is not an offset")
+        }
+        pl.dropped[usize(item.guard.index)] = true
+        pl.edges[usize(item.guard.index)] = side
+        pl.addresses[usize(item.pointer.index)] = Address{
+            base: memory.origin(g, p, ix, base),
+            index: pair[0],
+            stride: item.stride,
+            receipt: u32(k),
+        }
+    }
+    return pl
+}
+
+fn index_pair(g: Graph, p: Payloads, guard: BlockId) [2]ValueId {
+    let term: Term = g.term_at(guard)
+    match term {
+        Term.Check => {
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Index => return pred.pair
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    panic("an item receipt's guard is not an index check")
+}
+
+/// A loop may slice without ever indexing. The test and the slice can read
+/// the same count separately, even after promotion. Ask for word identity
+/// for a computed end against a loaded count in its own right.
+fn (pl: mut Places)->slice_words(g: Graph, p: Payloads, ix: Index, inputs: u32, slice: SliceCheck) {
+    if pl.memory != null || g.inst_rows().len() > MAX_INSTS {
+        return
+    }
+    let end: ?ValueId = slice.end
+    if end == null {
+        return
+    }
+    let end_op: ?Op = ix.op(g, end)
+    match end_op {
+        Op.Arithmetic => {
+            if end_op.kind != Arithmetic.Add {
+                return
+            }
+        }
+        null, _ => return
+    }
+    let count: ?Op = ix.op(g, slice.count)
+    match count {
+        Op.Load => pl->inspect(g, p, ix, inputs)
+        null, _ => {}
+    }
+}
+
+fn (pl: Places).edge(b: BlockId) ?CheckEdge {
+    if pl.dropped.len() != 0 && pl.dropped[usize(b.index)] {
+        return CheckEdge{ side: pl.edges[usize(b.index)] }
+    }
+    return null
+}
+
+/// An index a constant offset may bound, worth reading descriptor memory
+/// for: a literal into a count held in a frame slot (a spliced callee's or a
+/// sub-slice's home, whose stored count may be a literal), or an index a
+/// near test of a sum of its base bounds (`i + 7` under `i + 6 < n`), or a
+/// count less a constant (a list's last index, `n - 1`), or an index whose
+/// definitions keep it below the count's (`usize(byte)` into 256 items).
+fn offset_candidate(g: Graph, p: Payloads, ix: Index, pair: [2]ValueId, facts: Facts) bool {
+    let index: ?Range = facts.range(g, p, ix, pair[0])
+    if index != null {
+        let count: ?Range = facts.range(g, p, ix, pair[1])
+        if count != null && index.hi < count.lo {
+            return true
+        }
+    }
+    let op: ?Op = ix.op(g, pair[0])
+    match op {
+        Op.Arithmetic => {
+            if op.kind == Arithmetic.Sub {
+                let from: ValueId = op.pair[0]
+                let k: u64 = ix.constant(g, op.pair[1]) ?? 0
+                if (
+                    k != 0 && (from == pair[1] || (is_load(g, ix, from) && is_load(g, ix, pair[1])))
+                ) {
+                    return true
+                }
+            }
+        }
+        null, _ => {}
+    }
+    let o: ?core::Offset = ix.offset_of(g, pair[0])
+    if o == null {
+        return false
+    }
+    if o.base == null {
+        let count: ?Op = ix.op(g, pair[1])
+        match count {
+            Op.Load => {
+                if ix.slot_root(count.pointer) != null {
+                    return true
+                }
+            }
+            null, _ => {}
+        }
+    }
+    for i in 0..<facts.len {
+        let t: Test = facts.tests[i]
+        if t.value != pair[0] && ix.bears(g, t, pair[0]) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_load(g: Graph, ix: Index, v: ValueId) bool {
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.Load => return true
+        null, _ => return false
+    }
+}
+
+struct Below implements Claim {
+    pair: [2]ValueId,
+}
+
+fn (c: Below).holds(g: Graph, p: Payloads, ix: Index, words: WordIdentity, facts: Facts) bool {
+    return facts.below(g, p, ix, c.pair[0], c.pair[1], true, words)
+}
+
+fn (c: Below).bears(g: Graph, p: Payloads, ix: Index, words: WordIdentity, t: Test) bool {
+    return ix.bears(g, t, words.lane(g, p, ix, c.pair[0]))
+}

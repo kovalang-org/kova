@@ -1,0 +1,1440 @@
+//! simplify's terminator rules: constant branches and checks, known join
+//! tests threaded past their joins, bool branches threaded to their
+//! producers, empty blocks forwarded, discharged fatal checks; and dead code.
+
+import std
+import kova_selfhost::core
+
+const MAX_TEST_OPS: usize = 12
+
+/// A branch edge taken: its condition and the side.
+struct EdgeTest {
+    cond: ValueId,
+    yes: bool,
+}
+
+/// May a known edge skip the join: `tests`, its test can be decided on an
+/// edge; `yes`/`no`, for that arm. `outside`: its definitions are used past
+/// it, `yes`/`no` set only once `sided`, at the first edge that decides the
+/// test. `blocked`: an edge knew an arm it could not skip to.
+struct Skip {
+    tests: bool = false,
+    yes: bool = false,
+    no: bool = false,
+    outside: bool = false,
+    sided: bool = false,
+    blocked: bool = false,
+}
+
+/// Where the uses of a value outside its test lie (`TestChain`): `inside`,
+/// none there; `yes`/`no`, all under that arm of the test's branch.
+struct Under {
+    inside: bool = true,
+    yes: bool = true,
+    no: bool = true,
+}
+
+const NOWHERE: Under = Under{ inside: false, yes: false, no: false }
+
+fn (x: Under).within(y: Under) Under {
+    return Under{ inside: x.inside && y.inside, yes: x.yes && y.yes, no: x.no && y.no }
+}
+
+/// The blocks a test runs through from a block: it, then each block that
+/// only the one before enters, by a jump without arguments (a join
+/// promotion split from the test of its value), the last one ending in
+/// anything else.
+struct TestChain {
+    blocks: [8]BlockId,
+    len: usize = 0,
+}
+
+fn TestChain.of(g: Graph, ix: Index, from: BlockId) TestChain {
+    var c = TestChain{ blocks: [8]BlockId.filled(core::ENTRY), len: 0 }
+    var at: BlockId = from
+    for {
+        c.blocks[c.len] = at
+        c.len += 1
+        let term: Term = g.term_at(at)
+        match term {
+            Term.Jump => {
+                if term.args.count != 0 || c.len == MAX_STEPS {
+                    return c
+                }
+                at = term.to
+                if at == from || ix.preds(at).len() != 1 {
+                    return c
+                }
+            }
+            _ => return c
+        }
+    }
+}
+
+fn (c: TestChain).last() BlockId {
+    return c.blocks[c.len - 1]
+}
+
+fn (c: TestChain).find(b: BlockId) ?usize {
+    for k in 0..<c.len {
+        if c.blocks[k] == b {
+            return k
+        }
+    }
+    return null
+}
+
+/// The branch ending a test chain.
+fn (c: TestChain).branch(g: Graph) Term {
+    return g.term_at(c.last())
+}
+
+/// An edge of a decided jump: its target and arguments.
+struct Edge {
+    to: BlockId,
+    args: core::Run<ValueId>,
+}
+
+const NO_ARGS: core::Run<ValueId> = core::Run<ValueId>{ start: 0, count: 0 }
+
+fn (s: mut Simplify)->terminators(g: Graph, p: Payloads, ix: Index) {
+    for b in ix.rpo() {
+        s.terms[usize(b.index)] = s->decide(g, p, ix, b, g.term_at(b))
+    }
+    // Forward again through what the first sweep decided for blocks after
+    // each one: an edge it threaded may have left a block empty.
+    for b in ix.rpo() {
+        let term: ?Term = s.terms[usize(b.index)]
+        match term {
+            Term.Branch => {
+                s.terms[usize(b.index)] = s->branch_to(g, p, ix, b, term.cond, term.yes, term.no)
+            }
+            Term.Jump => s.terms[usize(b.index)] = s->jump_from(g, p, ix, b, term.to, term.args)
+            null, _ => {}
+        }
+    }
+    s->resolve_blocked(g, p, ix)
+    if s.parts.branch_bools {
+        s->thread_bool_branches(g, p, ix)
+    }
+    for b in ix.rpo() {
+        let decided: ?Term = s.terms[usize(b.index)]
+        if decided == null || !same_term(p, g.term_at(b), decided) {
+            s.edits += 1
+        }
+    }
+}
+
+fn same_term(p: Payloads, x: Term, y: Term) bool {
+    match x {
+        Term.Jump => {
+            match y {
+                Term.Jump => return x.to == y.to && p.values(x.args) == p.values(y.args)
+                _ => return false
+            }
+        }
+        Term.Branch => {
+            match y {
+                Term.Branch => return x.cond == y.cond && x.yes == y.yes && x.no == y.no
+                _ => return false
+            }
+        }
+        Term.Switch => {
+            match y {
+                Term.Switch => return true
+                _ => return false
+            }
+        }
+        Term.Check => {
+            match y {
+                Term.Check => return true
+                _ => return false
+            }
+        }
+        Term.Ret => {
+            match y {
+                Term.Ret => return true
+                _ => return false
+            }
+        }
+        Term.RetLanes => {
+            match y {
+                Term.RetLanes => return true
+                _ => return false
+            }
+        }
+        Term.Panic => {
+            match y {
+                Term.Panic => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+/// Walk backwards so forwarding a bool through successive short-circuit
+/// joins or an inlined return turns into a test at each original producer.
+/// Only ordinary jumps bind arguments; their operands are already evaluated.
+fn (s: mut Simplify)->thread_bool_branches(g: Graph, p: Payloads, ix: Index) {
+    let before: u32 = s.counts.threaded
+    let rpo: []BlockId = ix.rpo()
+    var k: usize = rpo.len()
+    for k > 0 {
+        k -= 1
+        let b: BlockId = rpo[k]
+        let term: ?Term = s.terms[usize(b.index)]
+        let to: BlockId
+        let args: core::Run<ValueId>
+        match term {
+            Term.Jump => {
+                to = term.to
+                args = term.args
+            }
+            null, _ => continue
+        }
+        if args.count == 0 {
+            continue
+        }
+        let join: ?BoolJoin = s.branch_join(g, ix, to, s.terms[usize(to.index)])
+        if join == null {
+            continue
+        }
+        if !s.edge_counted {
+            s->count_edge_uses(g, p, ix)
+        }
+        if !s.branch_only(g, to, join.k) {
+            continue
+        }
+        let arg: ValueId = p.values(args)[join.k]
+        let known: ?bool = s.edge_literal(g, ix, b, arg)
+        let next: Term
+        if known != null {
+            let target: BlockId
+            if known {
+                target = join.yes
+            } else {
+                target = join.no
+            }
+            next = s->jump_from(g, p, ix, b, target, NO_ARGS)
+        } else {
+            next = s->branch_to(g, p, ix, b, arg, join.yes, join.no)
+        }
+        s->count_term_uses(p, term, false)
+        s->count_term_uses(p, next, true)
+        s.terms[usize(b.index)] = next
+        s.counts.threaded += 1
+    }
+    if s.counts.threaded == before {
+        return
+    }
+    // Only a test's own edge carries this condition fact. A forwarding block
+    // that has other work is not bypassed.
+    for b in ix.rpo() {
+        let term: ?Term = s.terms[usize(b.index)]
+        match term {
+            Term.Branch => {
+                let yes: BlockId = s.same_bool_edge(g, ix, term.yes, term.cond, true)
+                let no: BlockId = s.same_bool_edge(g, ix, term.no, term.cond, false)
+                if yes == term.yes && no == term.no {
+                    continue
+                }
+                let next: Term = s->branch_to(g, p, ix, b, term.cond, yes, no)
+                s->count_term_uses(p, term, false)
+                s->count_term_uses(p, next, true)
+                s.terms[usize(b.index)] = next
+            }
+            null, _ => {}
+        }
+    }
+}
+
+fn (s: mut Simplify)->count_term_uses(p: Payloads, term: Term, add: bool) {
+    match term {
+        Term.Branch => s->bump(term.cond, add)
+        Term.Switch => s->bump(term.value, add)
+        Term.Jump => {
+            for arg in p.values(term.args) {
+                s->bump(arg, add)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn (s: mut Simplify)->bump(v: ValueId, add: bool) {
+    if add {
+        s.edge_uses[usize(v.index)] += 1
+    } else {
+        s.edge_uses[usize(v.index)] -= 1
+    }
+}
+
+fn (s: mut Simplify)->count_edge_uses(g: Graph, p: Payloads, ix: Index) {
+    s.edge_uses->clear()
+    s.edge_uses->append(ix.all_uses())
+    s.edge_counted = true
+    for b in ix.rpo() {
+        let old: Term = g.term_at(b)
+        let next: ?Term = s.terms[usize(b.index)]
+        if next == null || same_term(p, old, next) {
+            continue
+        }
+        s->count_term_uses(p, old, false)
+        s->count_term_uses(p, next, true)
+    }
+}
+
+fn (s: Simplify).same_bool_edge(
+    g: Graph,
+    ix: Index,
+    to: BlockId,
+    cond: ValueId,
+    yes: bool,
+) BlockId {
+    let basic: Basic = g.basic(to)
+    if basic.insts.count != 0 || basic.params.count != 0 || ix.header(to) {
+        return to
+    }
+    let term: ?Term = s.terms[usize(to.index)]
+    match term {
+        Term.Branch => {
+            if s.value(term.cond) != s.value(cond) {
+                return to
+            }
+            if yes {
+                return term.yes
+            }
+            return term.no
+        }
+        null, _ => return to
+    }
+}
+
+fn (s: mut Simplify)->branch_to(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    b: BlockId,
+    cond: ValueId,
+    to_yes: BlockId,
+    to_no: BlockId,
+) Term {
+    let yes: BlockId = s->forward(g, to_yes)
+    let no: BlockId = s->forward(g, to_no)
+    if s.parts.branches && yes == no {
+        s.counts.resolved += 1
+        return s->jump_from(g, p, ix, b, yes, NO_ARGS)
+    }
+    return Term.Branch{ cond: cond, yes: yes, no: no }
+}
+
+fn (s: mut Simplify)->decide(g: Graph, p: Payloads, ix: Index, b: BlockId, old: Term) Term {
+    match old {
+        Term.Switch => {
+            if !s.parts.branches {
+                return old
+            }
+            let lit: ?u64 = s.literal(g, ix, old.value)
+            if lit == null {
+                return old
+            }
+            let bits: u64 = lit & g.lane(old.value).mask()
+            let keys: []u64 = p.switch_keys(old.keys)
+            var k: usize = keys.len()
+            for j, key in keys {
+                if key == bits {
+                    k = j
+                    break
+                }
+            }
+            s.counts.resolved += 1
+            return s->jump_from(g, p, ix, b, p.edges(old.targets)[k], NO_ARGS)
+        }
+        Term.Branch => {
+            if s.parts.branches {
+                let bits: ?u64 = s.literal(g, ix, old.cond)
+                if bits != null {
+                    s.counts.resolved += 1
+                    let to: BlockId
+                    if (bits & 1) != 0 {
+                        to = old.yes
+                    } else {
+                        to = old.no
+                    }
+                    return s->jump_from(g, p, ix, b, to, NO_ARGS)
+                }
+                if old.yes == old.no {
+                    s.counts.resolved += 1
+                    return s->jump_from(g, p, ix, b, old.yes, NO_ARGS)
+                }
+            }
+            if s.parts.known_joins {
+                let cond: ValueId = s.value(old.cond)
+                let yes: BlockId = s->thread_test(
+                    g,
+                    p,
+                    ix,
+                    b,
+                    old.yes,
+                    NO_ARGS,
+                    EdgeTest{ cond: cond, yes: true },
+                )
+                let no: BlockId = s->thread_test(
+                    g,
+                    p,
+                    ix,
+                    b,
+                    old.no,
+                    NO_ARGS,
+                    EdgeTest{ cond: cond, yes: false },
+                )
+                return s->branch_to(g, p, ix, b, old.cond, yes, no)
+            }
+            return s->branch_to(g, p, ix, b, old.cond, old.yes, old.no)
+        }
+        Term.Jump => {
+            if s.parts.known_joins {
+                let to: BlockId = s->thread_test(g, p, ix, b, old.to, old.args, null)
+                if to != old.to {
+                    return s->jump_from(g, p, ix, b, to, NO_ARGS)
+                }
+            }
+            return s->jump_from(g, p, ix, b, old.to, old.args)
+        }
+        Term.Check => {
+            if !s.parts.branches {
+                return old
+            }
+            if old.fatal {
+                if s.safe_fits.len() == 0 && s.places.dropped.len() == 0 {
+                    return old
+                }
+                return s->discharge(g, p, ix, b, old)
+            }
+            let holds: ?bool = s.decide_check(g, ix, p.check(old.pred))
+            if holds == null {
+                return old
+            }
+            if holds && s->still_referenced(g, b) {
+                return old
+            }
+            s.counts.resolved += 1
+            if holds {
+                return Term.Jump{ to: old.success, args: NO_ARGS }
+            }
+            return Term.Jump{ to: old.failure, args: NO_ARGS }
+        }
+        _ => return old
+    }
+}
+
+// Scan the decided instructions at most once, and only if a check would
+// otherwise become a jump to success.
+fn (s: mut Simplify)->still_referenced(g: Graph, b: BlockId) bool {
+    if !s.checks_counted {
+        s.checks_counted = true
+        s.check_refs = List<u32>.filled(g.block_rows().len(), 0)
+        for i in 0..<g.inst_rows().len() {
+            let act: Action = s.acts[i]
+            match act {
+                Action.Keep, Action.Rewrite => {}
+                _ => continue
+            }
+            let op: Op = s.op_at(g, i)
+            match op {
+                Op.Arithmetic => {
+                    let checked: ?BlockId = op.checked_at
+                    if checked != null {
+                        s.check_refs[usize(checked.index)] += 1
+                    }
+                    let overflow: ?BlockId = op.overflow_at
+                    if overflow != null {
+                        s.check_refs[usize(overflow.index)] += 1
+                    }
+                }
+                Op.NumericConvert => {
+                    let at: ?BlockId = op.checked_at
+                    if at != null {
+                        s.check_refs[usize(at.index)] += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return s.check_refs[usize(b.index)] != 0
+}
+
+/// The only path from a fatal check to a different terminator. Verify the
+/// actual replacement before forwarding can consume it.
+fn (s: mut Simplify)->discharge(g: Graph, p: Payloads, ix: Index, b: BlockId, old: Term) Term {
+    let success: BlockId
+    let pred: Predicate
+    match old {
+        Term.Check => {
+            success = old.success
+            pred = p.check(old.pred)
+        }
+        _ => return old
+    }
+    var taken: ?CheckEdge = s.places.edge(b)
+    if taken == null {
+        match pred {
+            Predicate.Slice => taken = s->slice_edge(g, p, ix, b, pred.bounds)
+            _ => {}
+        }
+    }
+    var fits = false
+    match pred {
+        Predicate.Fits => fits = true
+        _ => {}
+    }
+    if taken == null && (!fits || !s->safe_fits_at(g, p, ix, b)) {
+        return old
+    }
+    if s->still_referenced(g, b) {
+        return old
+    }
+    let proof: CheckWitness
+    if taken != null {
+        proof = CheckWitness.TakenBounds{ side: taken.side }
+    } else if s.far_fits.len() != 0 && s.far_fits[usize(b.index)].index != UNSET {
+        proof = CheckWitness.Interval{ edges: core::Edges.one(s.far_fits[usize(b.index)]) }
+    } else {
+        proof = CheckWitness.Interval{ edges: core::Facts.at(g, p, ix, b).edges() }
+    }
+    let next = Term.Jump{ to: success, args: NO_ARGS }
+    g.check_edit(p, ix, b, next, proof, s.places.memory)
+    s.counts.resolved += 1
+    return next
+}
+
+/// A slice whose bounds its operands or one test prove, in a body whose
+/// index checks can go too.
+fn (s: mut Simplify)->slice_edge(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    b: BlockId,
+    slice: SliceCheck,
+) ?CheckEdge {
+    if s.safe_fits.len() == 0 || !s.parts.places {
+        return null
+    }
+    s.places->slice_words(g, p, ix, s.inputs, slice)
+    let memory: ?Memory = s.places.memory
+    let found: ?core::Premise
+    if memory != null {
+        found = ix.search(g, p, b, SliceClaim{ slice: slice }, memory)
+    } else {
+        found = ix.search(g, p, b, SliceClaim{ slice: slice }, core::Values{})
+    }
+    if found == null {
+        return null
+    }
+    return CheckEdge{ side: found.side }
+}
+
+struct SliceClaim implements Claim {
+    slice: SliceCheck,
+}
+
+fn (c: SliceClaim).holds(g: Graph, p: Payloads, ix: Index, words: WordIdentity, facts: Facts) bool {
+    return facts.slice(g, p, ix, c.slice, words)
+}
+
+fn (c: SliceClaim).bears(g: Graph, p: Payloads, ix: Index, words: WordIdentity, t: Test) bool {
+    let end: ?ValueId = c.slice.end
+    if end == null {
+        return false
+    }
+    return ix.bears(g, t, words.lane(g, p, ix, end))
+}
+
+/// Only thread original ordinary edges. Tests never create arguments or
+/// jump to a check successor; the chosen arm was already a branch target.
+fn (s: mut Simplify)->thread_test(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    from: BlockId,
+    to: BlockId,
+    args: core::Run<ValueId>,
+    taken: ?EdgeTest,
+) BlockId {
+    if ix.header(to) || ix.preds(to).len() < 2 {
+        return to
+    }
+    return s->thread_known(g, p, ix, from, to, args, taken) ?? to
+}
+
+fn (s: mut Simplify)->thread_known(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    from: BlockId,
+    to: BlockId,
+    args: core::Run<ValueId>,
+    taken: ?EdgeTest,
+) ?BlockId {
+    // Most joins define a value used after them: settle that once per join
+    // before evaluating the test on each incoming edge.
+    let at = usize(to.index)
+    if s.skippable[at] == null {
+        s.skippable[at] = s->skippable_join(g, p, ix, to, false)
+    }
+    var known: Skip = s.skippable[at] ?? Skip{ .. }
+    if !known.tests {
+        return null
+    }
+    let chain: TestChain = TestChain.of(g, ix, to)
+    let br: Term = chain.branch(g)
+    let cond: ValueId
+    let yes_to: BlockId
+    let no_to: BlockId
+    match br {
+        Term.Branch => {
+            cond = br.cond
+            yes_to = br.yes
+            no_to = br.no
+        }
+        _ => return null
+    }
+    let query = Join{ from: from, chain: chain, args: args, taken: taken }
+    let bits: ?u64 = s.join_bits(g, p, ix, query, cond, MAX_STEPS)
+    if bits == null {
+        return null
+    }
+    let yes: bool = (bits & 1) != 0
+    // Where the values used past the join are used costs a walk of the body:
+    // only once an edge decides its test.
+    if known.outside && !known.sided {
+        known = s->skippable_join(g, p, ix, to, true)
+    }
+    let skips: bool
+    if yes {
+        skips = known.yes
+    } else {
+        skips = known.no
+    }
+    if !skips {
+        known.blocked = true
+        s.skippable[at] = known
+        s.any_blocked = true
+        return null
+    }
+    s.skippable[at] = known
+    s.counts.threaded += 1
+    if yes {
+        return yes_to
+    }
+    return no_to
+}
+
+enum Seen implements std::Equality {
+    Blocked,
+    Unseen,
+    Yes,
+    No,
+    Mixed,
+}
+
+/// A join that edges reached knowing their arm but could not skip, its
+/// values being used under that arm, tests nothing when every edge still
+/// reaching it takes the same arm: the optional an inlined lookup returns,
+/// absent edges threaded past it, present ones left. Edges are the decided
+/// ones, from every input block: one from a block no longer reached only
+/// keeps the test.
+fn (s: mut Simplify)->resolve_blocked(g: Graph, p: Payloads, ix: Index) {
+    if !s.any_blocked {
+        return
+    }
+    var seen = List<Seen>.new()
+    for known in s.skippable {
+        if known != null && known.blocked {
+            seen->push(Seen.Blocked)
+        } else {
+            seen->push(Seen.Unseen)
+        }
+    }
+    for b in ix.rpo() {
+        let term: ?Term = s.terms[usize(b.index)]
+        if term == null {
+            continue
+        }
+        var e: u32 = 0
+        for let to = p.successor(term, e) {
+            e += 1
+            let at = usize(to.index)
+            if seen[at] == Seen.Unseen || seen[at] == Seen.Mixed {
+                continue
+            }
+            let chain: TestChain = TestChain.of(g, ix, to)
+            var query = Join{ from: b, chain: chain, args: NO_ARGS, taken: null }
+            match term {
+                Term.Jump => query.args = term.args
+                Term.Branch => {
+                    if term.yes == term.no {
+                        seen[at] = Seen.Mixed
+                        continue
+                    }
+                    query.taken = EdgeTest{ cond: s.value(term.cond), yes: to == term.yes }
+                }
+                _ => {
+                    seen[at] = Seen.Mixed
+                    continue
+                }
+            }
+            let br: Term = chain.branch(g)
+            let cond: ValueId
+            match br {
+                Term.Branch => cond = br.cond
+                _ => panic("a blocked join without its test")
+            }
+            let bits: ?u64 = s.join_bits(g, p, ix, query, cond, MAX_STEPS)
+            if bits == null {
+                seen[at] = Seen.Mixed
+                continue
+            }
+            let arm: Seen
+            if (bits & 1) != 0 {
+                arm = Seen.Yes
+            } else {
+                arm = Seen.No
+            }
+            if seen[at] == Seen.Blocked || seen[at] == arm {
+                seen[at] = arm
+            } else {
+                seen[at] = Seen.Mixed
+            }
+        }
+    }
+    for k, arm in seen {
+        if arm != Seen.Yes && arm != Seen.No {
+            continue
+        }
+        let last: BlockId = TestChain.of(g, ix, core::BlockId{ index: u32(k) }).last()
+        let br: Term = g.term_at(last)
+        match br {
+            Term.Branch => {
+                s.counts.resolved += 1
+                let to: BlockId
+                if arm == Seen.Yes {
+                    to = br.yes
+                } else {
+                    to = br.no
+                }
+                s.terms[usize(last.index)] = s->jump_from(g, p, ix, last, to, NO_ARGS)
+            }
+            _ => panic("a resolved join without its test")
+        }
+    }
+}
+
+/// The bits a join's test reads on one incoming edge.
+struct Join {
+    from: BlockId,
+    chain: TestChain,
+    args: core::Run<ValueId>,
+    taken: ?EdgeTest,
+}
+
+fn (s: Simplify).join_bits(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    j: Join,
+    v: ValueId,
+    fuel: usize,
+) ?u64 {
+    if fuel == 0 {
+        return null
+    }
+    let r: ValueId = s.value(v)
+    let ty: Lane = g.lane(r)
+    if !small_int(ty) {
+        return null
+    }
+    let lit: ?u64 = s.literal(g, ix, r)
+    if lit != null {
+        return lit
+    }
+    let d: Def = ix.definition(r) ?? core::Def{ .. }
+    // Only the join has parameters: the blocks after it are entered without arguments.
+    if j.chain.find(d.block) == null {
+        return s.join_incoming(g, ix, j, r)
+    }
+    if d.order == 0 {
+        let first: Basic = g.basic(j.chain.blocks[0])
+        let arg: ValueId = p.values(j.args)[usize(r.index - first.params.start)]
+        return s.join_incoming(g, ix, j, s.value(arg))
+    }
+    let op: ?Op = s.def_op(g, ix, r)
+    match op {
+        Op.Compare => {
+            let t: Lane = g.lane(op.pair[0])
+            if !small_int(t) {
+                return null
+            }
+            let x: ?u64 = s.join_bits(g, p, ix, j, op.pair[0], fuel - 1)
+            if x == null {
+                return null
+            }
+            let y: ?u64 = s.join_bits(g, p, ix, j, op.pair[1], fuel - 1)
+            if y == null {
+                return null
+            }
+            return u64(compare_ints(t, op.kind, x, y))
+        }
+        Op.Select => {
+            let c: ?u64 = s.join_bits(g, p, ix, j, op.cond, fuel - 1)
+            if c == null {
+                return null
+            }
+            if (c & 1) != 0 {
+                return s.join_bits(g, p, ix, j, op.yes, fuel - 1)
+            }
+            return s.join_bits(g, p, ix, j, op.no, fuel - 1)
+        }
+        Op.Convert => {
+            let x: ?u64 = s.join_bits(g, p, ix, j, op.value, fuel - 1)
+            if x == null {
+                return null
+            }
+            return ty.extend(g.lane(op.value).extend(x))
+        }
+        Op.Load => return s.join_load(g, ix, j, op.pointer, ty)
+        null, _ => return null
+    }
+}
+
+/// A bool, or an integer of at most four bytes.
+fn small_int(ty: Lane) bool {
+    match ty {
+        Lane.Bool => return true
+        Lane.Int => return ty.bytes() <= 4
+        _ => return false
+    }
+}
+
+fn (s: Simplify).join_incoming(g: Graph, ix: Index, j: Join, r: ValueId) ?u64 {
+    let lit: ?u64 = s.literal(g, ix, r)
+    if lit != null {
+        return lit
+    }
+    let taken: ?EdgeTest = j.taken
+    if taken != null {
+        let k: ?u64 = s.test_fact(g, ix, r, taken, true)
+        if k != null {
+            return k
+        }
+    }
+    return s.edge_fact(g, ix, j.from, r, true)
+}
+
+fn (s: Simplify).join_load(g: Graph, ix: Index, j: Join, pointer: ValueId, ty: Lane) ?u64 {
+    let lane: ?Root = s.closed_lane(g, ix, pointer, ty.bytes())
+    if lane == null {
+        return null
+    }
+    // The join itself must contain no writes. From the incoming edge, stop
+    // at the first possible clobber or an ambiguous path.
+    var at: BlockId = j.from
+    var fuel: usize = 24
+    for _ in 0..<MAX_STEPS {
+        let basic: Basic = g.basic(at)
+        var i: usize = basic.insts.end()
+        for i > usize(basic.insts.start) {
+            i -= 1
+            if fuel == 0 {
+                return null
+            }
+            fuel -= 1
+            let op: Op = g.inst_rows()[i].op
+            match op {
+                Op.Store => {
+                    let dest: Root = s.root(g, ix, op.pointer)
+                    let stored: Lane = g.lane(op.value)
+                    if !s.may_alias(g, ix, dest, stored.bytes(), lane, ty.bytes()) {
+                        continue
+                    }
+                    if stored != ty || !dest.exact || !dest.slot || dest.offset != lane.offset {
+                        return null
+                    }
+                    return s.literal(g, ix, op.value)
+                }
+                Op.MemCopy => {
+                    if s.may_alias(g, ix, s.root(g, ix, op.dest), op.bytes, lane, ty.bytes()) {
+                        return null
+                    }
+                }
+                Op.MemFill => {
+                    let dest: Root = s.root(g, ix, op.dest)
+                    if !s.may_alias(g, ix, dest, op.bytes, lane, ty.bytes()) {
+                        continue
+                    }
+                    if (
+                        !dest.exact
+                        || !dest.slot
+                        || dest.offset > lane.offset
+                        || !within_fill(dest.offset, op.bytes, lane.offset, ty.bytes())
+                    ) {
+                        return null
+                    }
+                    if s.literal(g, ix, op.byte) == 0 {
+                        return 0
+                    }
+                    return null
+                }
+                // A closed slot has no markers and cannot reach a call.
+                _ => {}
+            }
+        }
+        let preds: []BlockId = ix.preds(at)
+        if preds.len() != 1 {
+            break
+        }
+        at = preds[0]
+    }
+    return null
+}
+
+/// `lane + bytes <= dest + fill`: the read lies inside the fill.
+fn within_fill(dest: i64, fill: u32, lane: i64, bytes: u32) bool {
+    let end: Num = core::Num.signed(lane).plus(core::Num.of(u64(bytes))) ?? core::Num.signed(lane)
+    let limit: Num = core::Num.signed(dest).plus(core::Num.of(u64(fill))) ?? core::Num.signed(dest)
+    return end.at_most(limit)
+}
+
+/// All skipped instructions must be harmless. An edge may skip the join for
+/// an arm when the test's definitions (including the join's parameters) are
+/// used only inside it or under the other arm, entered only from the test:
+/// every path to such a use still runs the test after the skipping edge.
+fn (s: mut Simplify)->skippable_join(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    to: BlockId,
+    sides: bool,
+) Skip {
+    let chain: TestChain = TestChain.of(g, ix, to)
+    let term: Term = chain.branch(g)
+    let br_yes: BlockId
+    let br_no: BlockId
+    let cond: ValueId
+    match term {
+        Term.Branch => {
+            br_yes = term.yes
+            br_no = term.no
+            cond = term.cond
+        }
+        _ => return Skip{ .. }
+    }
+    var base = [8]u32.filled(0)
+    var total: u32 = 0
+    for k in 0..<chain.len {
+        base[k] = total
+        total += g.basic(chain.blocks[k]).insts.count
+    }
+    if usize(total) > MAX_TEST_OPS {
+        return Skip{ .. }
+    }
+    var ops = [12]u32.filled(0)
+    var params = [8]u32.filled(0)
+    // The branch's own use of its condition.
+    local_use(g, ix, chain, base, mut ops, mut params, cond)
+    var past = Under{ .. }
+    var k: usize = chain.len
+    for k > 0 {
+        k -= 1
+        let basic: Basic = g.basic(chain.blocks[k])
+        var index: u32 = base[k] + basic.insts.count
+        var i: usize = basic.insts.end()
+        for i > usize(basic.insts.start) {
+            i -= 1
+            index -= 1
+            let row: Inst = g.inst_rows()[i]
+            let r: ?ValueId = row.result
+            if r == null || s.pinned[usize(r.index)] {
+                return Skip{ .. }
+            }
+            let op: Op = row.op
+            match op {
+                Op.Iconst, Op.SlotAddr, Op.PtrAdd, Op.Convert, Op.Select => {}
+                Op.Compare => {
+                    if g.lane(op.pair[0]).is_float() {
+                        return Skip{ .. }
+                    }
+                }
+                Op.Load => {
+                    if s.closed_lane(g, ix, op.pointer, g.lane(r).bytes()) == null {
+                        return Skip{ .. }
+                    }
+                }
+                _ => return Skip{ .. }
+            }
+            if ops[usize(index)] != ix.uses(r) {
+                past = past.within(s->used_under(g, p, ix, r, sides))
+            }
+            s.operands->clear()
+            p.op_uses(op, mut s.operands)
+            for v in s.operands {
+                local_use(g, ix, chain, base, mut ops, mut params, v)
+            }
+        }
+    }
+    let run: core::Run<ValueId> = g.basic(to).params
+    for i in 0..<run.count {
+        let v = core::ValueId{ index: run.start + i }
+        if s.pinned[usize(v.index)] {
+            return Skip{ .. }
+        }
+        if params[usize(i)] != ix.uses(v) {
+            past = past.within(s->used_under(g, p, ix, v, sides))
+        }
+    }
+    return Skip{
+        tests: true,
+        yes: past.inside || (past.no && alone(ix, to, br_no)),
+        no: past.inside || (past.yes && alone(ix, to, br_yes)),
+        outside: !past.inside,
+        sided: sides,
+        blocked: false,
+    }
+}
+
+fn alone(ix: Index, j: BlockId, b: BlockId) bool {
+    return b != j && ix.preds(b).len() == 1
+}
+
+/// Count a use inside a test, by its instructions' positions across its
+/// blocks and by the join's parameters.
+fn local_use(
+    g: Graph,
+    ix: Index,
+    chain: TestChain,
+    base: [8]u32,
+    ops: mut [12]u32,
+    params: mut [8]u32,
+    v: ValueId,
+) {
+    let d: Def = ix.definition(v) ?? core::Def{ .. }
+    let k: ?usize = chain.find(d.block)
+    if k == null {
+        return
+    }
+    if d.order != 0 {
+        ops[usize(base[k] + d.order - 1)] += 1
+    } else {
+        params[usize(v.index - g.basic(d.block).params.start)] += 1
+    }
+}
+
+/// Where the uses of `v` outside the test from its block lie, when `sides`
+/// asks; else nowhere. One walk over the body, at the first need.
+fn (s: mut Simplify)->used_under(g: Graph, p: Payloads, ix: Index, v: ValueId, sides: bool) Under {
+    if !sides {
+        return NOWHERE
+    }
+    if !s.under_done {
+        s.under_done = true
+        for i in 0..<s.under.len() {
+            s.under[i] = Under{ .. }
+        }
+        for b in ix.rpo() {
+            let basic: Basic = g.basic(b)
+            for i in usize(basic.insts.start)..<basic.insts.end() {
+                s.operands->clear()
+                p.op_uses(g.inst_rows()[i].op, mut s.operands)
+                for k in 0..<s.operands.len() {
+                    let u: ValueId = s.operands[k]
+                    s->note_under(g, ix, b, u)
+                }
+            }
+            s.operands->clear()
+            p.term_uses(g.term_at(b), mut s.operands)
+            for k in 0..<s.operands.len() {
+                let u: ValueId = s.operands[k]
+                s->note_under(g, ix, b, u)
+            }
+        }
+        // A receipt's use is in no block.
+        for item in g.item_rows() {
+            s.under[usize(item.pointer.index)] = NOWHERE
+            let backing: Backing = item.backing
+            match backing {
+                Backing.Descriptor => s.under[usize(backing.base.index)] = NOWHERE
+                _ => {}
+            }
+        }
+    }
+    return s.under[usize(v.index)]
+}
+
+fn (s: mut Simplify)->note_under(g: Graph, ix: Index, at: BlockId, v: ValueId) {
+    let d: ?Def = ix.definition(v)
+    if d == null || d.block == at {
+        return
+    }
+    let chain: TestChain = TestChain.of(g, ix, d.block)
+    if chain.find(at) != null {
+        return
+    }
+    var u: Under = s.under[usize(v.index)]
+    u.inside = false
+    let term: Term = chain.branch(g)
+    match term {
+        Term.Branch => {
+            u.yes = u.yes && ix.dominates(term.yes, at)
+            u.no = u.no && ix.dominates(term.no, at)
+        }
+        _ => {}
+    }
+    s.under[usize(v.index)] = u
+}
+
+fn (s: Simplify).closed_lane(g: Graph, ix: Index, pointer: ValueId, bytes: u32) ?Root {
+    let lane: Root = s.root(g, ix, pointer)
+    if (
+        !lane.in_slot(g, bytes)
+        || ix.slot_use(lane.id) != SlotUse.Closed
+        || g.slot_rows()[usize(lane.id)].exposed
+    ) {
+        return null
+    }
+    return lane
+}
+
+struct BoolJoin {
+    k: usize,
+    yes: BlockId,
+    no: BlockId,
+}
+
+/// An empty block that branches on one of its own parameters, not a loop
+/// header.
+fn (_: Simplify).branch_join(g: Graph, ix: Index, j: BlockId, term: ?Term) ?BoolJoin {
+    let basic: Basic = g.basic(j)
+    if basic.insts.count != 0 || basic.params.count == 0 || ix.header(j) {
+        return null
+    }
+    match term {
+        Term.Branch => {
+            if term.yes == term.no {
+                return null
+            }
+            let cond: u32 = term.cond.index
+            if cond < basic.params.start || cond >= basic.params.start + basic.params.count {
+                return null
+            }
+            return BoolJoin{ k: usize(cond - basic.params.start), yes: term.yes, no: term.no }
+        }
+        null, _ => return null
+    }
+}
+
+fn (s: Simplify).branch_only(g: Graph, j: BlockId, k: usize) bool {
+    let params: core::Run<ValueId> = g.basic(j).params
+    for i in 0..<params.count {
+        let v = usize(params.start + i)
+        let want: u32
+        if usize(i) == k {
+            want = 1
+        } else {
+            want = 0
+        }
+        if s.pinned[v] || s.edge_uses[v] != want {
+            return false
+        }
+    }
+    return true
+}
+
+/// The jump that ends `b`, through empty blocks and any join their
+/// arguments decide.
+fn (s: mut Simplify)->jump_from(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    b: BlockId,
+    to: BlockId,
+    args: core::Run<ValueId>,
+) Term {
+    var target: BlockId = to
+    var passed: core::Run<ValueId> = args
+    for _ in 0..<MAX_STEPS {
+        let next: ?Edge = s.forward_once(g, target)
+        if next == null {
+            break
+        }
+        if next.args.count != 0 && passed.count != 0 {
+            break
+        }
+        s.counts.forwarded += 1
+        target = next.to
+        passed = next.args
+        // The join an empty block passes values to, as from `b`.
+        if s.parts.known_joins && passed.count != 0 {
+            let known: BlockId = s->thread_test(g, p, ix, b, target, passed, null)
+            if known != target {
+                target = known
+                passed = NO_ARGS
+            }
+        }
+    }
+    return Term.Jump{ to: target, args: passed }
+}
+
+/// The jump of an empty block without parameters.
+fn (s: Simplify).forward_once(g: Graph, e: BlockId) ?Edge {
+    if !s.parts.forward || e == core::ENTRY {
+        return null
+    }
+    let basic: Basic = g.basic(e)
+    if basic.insts.count != 0 || basic.params.count != 0 {
+        return null
+    }
+    let term: Term = s.terms[usize(e.index)] ?? g.term_at(e)
+    match term {
+        Term.Jump => {
+            if term.to == e {
+                return null
+            }
+            return Edge{ to: term.to, args: term.args }
+        }
+        _ => return null
+    }
+}
+
+/// A branch target through empty blocks that pass no arguments.
+fn (s: mut Simplify)->forward(g: Graph, to: BlockId) BlockId {
+    var target: BlockId = to
+    for _ in 0..<MAX_STEPS {
+        let next: ?Edge = s.forward_once(g, target)
+        if next == null || next.args.count != 0 {
+            break
+        }
+        s.counts.forwarded += 1
+        target = next.to
+    }
+    return target
+}
+
+/// The value `v` has at the end of `b`, when it is a `bool` literal or the
+/// condition of a branch every path to `b` takes one way.
+fn (s: Simplify).edge_literal(g: Graph, ix: Index, b: BlockId, v: ValueId) ?bool {
+    let lit: ?u64 = s.literal(g, ix, v)
+    if lit != null {
+        return (lit & 1) != 0
+    }
+    let bits: ?u64 = s.edge_fact(g, ix, b, s.value(v), false)
+    if bits == null {
+        return null
+    }
+    return (bits & 1) != 0
+}
+
+fn (s: Simplify).edge_fact(g: Graph, ix: Index, from: BlockId, v: ValueId, exact: bool) ?u64 {
+    var at: BlockId = from
+    for _ in 0..<MAX_STEPS {
+        let preds: []BlockId = ix.preds(at)
+        if preds.len() != 1 {
+            return null
+        }
+        let pred: BlockId = preds[0]
+        let term: Term = g.term_at(pred)
+        match term {
+            Term.Branch => {
+                if term.yes != term.no {
+                    let k: ?u64 = s.test_fact(
+                        g,
+                        ix,
+                        v,
+                        EdgeTest{ cond: s.value(term.cond), yes: at == term.yes },
+                        exact,
+                    )
+                    if k != null {
+                        return k
+                    }
+                }
+            }
+            _ => {}
+        }
+        at = pred
+    }
+    return null
+}
+
+fn (s: Simplify).test_fact(g: Graph, ix: Index, v: ValueId, taken: EdgeTest, exact: bool) ?u64 {
+    if taken.cond == v {
+        return u64(taken.yes)
+    }
+    if !exact {
+        return null
+    }
+    let op: ?Op = s.def_op(g, ix, taken.cond)
+    match op {
+        Op.Compare => {
+            let want: Comparison
+            if taken.yes {
+                want = Comparison.Eq
+            } else {
+                want = Comparison.Ne
+            }
+            if op.kind != want {
+                return null
+            }
+            if s.value(op.pair[0]) == v {
+                return s.literal(g, ix, op.pair[1])
+            }
+            if s.value(op.pair[1]) == v {
+                return s.literal(g, ix, op.pair[0])
+            }
+            return null
+        }
+        null, _ => return null
+    }
+}
+
+fn (s: Simplify).decide_check(g: Graph, ix: Index, pred: Predicate) ?bool {
+    match pred {
+        Predicate.Fits => {
+            let ty: Lane = g.lane(pred.pair[0])
+            let x: ?u64 = s.literal(g, ix, pred.pair[0])
+            if x == null {
+                return null
+            }
+            let y: ?u64 = s.literal(g, ix, pred.pair[1])
+            if y == null {
+                return null
+            }
+            return exact_fits(ty, pred.kind, x, y)
+        }
+        Predicate.Nonzero => {
+            let x: ?u64 = s.literal(g, ix, pred.value)
+            if x == null {
+                return null
+            }
+            return (x & g.lane(pred.value).mask()) != 0
+        }
+        Predicate.Conversion => {
+            let from: Lane = g.lane(pred.value)
+            if !is_int(pred.to) || from.is_float() {
+                return null
+            }
+            let x: ?u64 = s.literal(g, ix, pred.value)
+            if x == null {
+                return null
+            }
+            return fits_lane(pred.to, from, x)
+        }
+        Predicate.UnsignedLimit => {
+            let x: ?u64 = s.literal(g, ix, pred.value)
+            if x == null {
+                return null
+            }
+            return (x & g.lane(pred.value).mask()) <= pred.bound
+        }
+        Predicate.Index => {
+            let x: ?u64 = s.literal(g, ix, pred.pair[0])
+            if x == null {
+                return null
+            }
+            let y: ?u64 = s.literal(g, ix, pred.pair[1])
+            if y == null {
+                return null
+            }
+            return x < y
+        }
+        Predicate.Slice => return null
+        Predicate.ByteOrder => {
+            let x: ?u64 = s.literal(g, ix, pred.count)
+            if x == null {
+                return null
+            }
+            return x == u64(pred.width)
+        }
+    }
+}
+
+// ---- dead code ----
+
+fn (s: mut Simplify)->dead_code(g: Graph, p: Payloads, ix: Index) {
+    var live = List<bool>.filled(g.lane_rows().len(), false)
+    let memory: ?Memory = s.places.memory
+    let watch: bool = s.places.dropped.len() != 0 && memory != null
+    var needed = List<bool>.new()
+    if watch {
+        needed = List<bool>.filled(g.inst_rows().len(), false)
+    }
+    // A use precedes its defining instruction in this walk. Even on a back
+    // edge the jump reads an argument, not the target's parameter.
+    let rpo: []BlockId = s.lay.rpo()
+    var k: usize = rpo.len()
+    for k > 0 {
+        k -= 1
+        let b: BlockId = rpo[k]
+        s.operands->clear()
+        p.term_uses(s.terms[usize(b.index)] ?? g.term_at(b), mut s.operands)
+        for v in s.operands {
+            live[usize(s.value(v).index)] = true
+        }
+        let basic: Basic = g.basic(b)
+        var i: usize = basic.insts.end()
+        for i > usize(basic.insts.start) {
+            i -= 1
+            let act: Action = s.acts[i]
+            match act {
+                Action.Value, Action.Drop => continue
+                _ => {}
+            }
+            let op: Op = s.op_at(g, i)
+            let result: ?ValueId = g.inst_rows()[i].result
+            let dead: bool
+            if result != null {
+                dead = !live[usize(s.value(result).index)] && s.deletable(g, p, ix, op, result)
+            } else if watch && memory != null {
+                dead = memory.writes_privately(i) && !needed[i]
+            } else {
+                dead = false
+            }
+            if dead {
+                s.acts[i] = Action.Drop
+                s.counts.dead += 1
+                s.edits += 1
+                continue
+            }
+            if watch && memory != null {
+                match op {
+                    Op.Load => {
+                        let writer: ?usize = memory.reaching_store(i)
+                        if writer != null {
+                            needed[writer] = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            s.operands->clear()
+            p.op_uses(op, mut s.operands)
+            for v in s.operands {
+                live[usize(s.value(v).index)] = true
+            }
+        }
+    }
+}
+
+/// Pure operations, reads of a slot and reads inside a static object go
+/// when unused.
+fn (s: Simplify).deletable(g: Graph, p: Payloads, ix: Index, op: Op, result: ValueId) bool {
+    match p.effect_of(op) {
+        Effect.Pure => return true
+        Effect.Read => {
+            let pointer: ValueId = load_pointer(op)
+            return (
+                s.root(g, ix, pointer).slot || ix.in_static(g, p, pointer, g.lane(result).bytes())
+            )
+        }
+        _ => return false
+    }
+}

@@ -1,0 +1,486 @@
+//! What the optimiser's passes read from an index beyond what the verifier
+//! needs: use counts, loop headers, slot roots and closed slots, and small
+//! queries over a value's definition.
+
+import std
+import std::math
+
+/// How a slot's address is used: only in constant projections and as the
+/// address of loads, stores, copies and fills (`Closed`); also by lifetime
+/// markers (`Marked`), which pin an extent without making the address
+/// observable; or anywhere else (`Escaping`).
+pub enum SlotUse implements std::Equality {
+    Closed,
+    Marked,
+    Escaping,
+}
+
+pub const UNSET_SLOT: u32 = u32.MAX
+
+/// Index `g` without verifying it: what a pass's output needs before the
+/// next pass reads it. Null on success, else the first malformed position.
+pub fn (ix: mut Index)->index(g: Graph, p: Payloads, inputs: u32) ?Fault {
+    return ix->build(g, p, inputs)
+}
+
+/// The terminator of a block the index reached.
+pub fn (g: Graph).term_at(b: BlockId) Term {
+    let term: ?Term = g.blocks[usize(b.index)].term
+    if term == null {
+        panic("an open block in an indexed graph")
+    }
+    return term
+}
+
+/// The instruction defining `value`, null for a parameter or an input.
+pub fn (ix: Index).inst_of(g: Graph, value: ValueId) ?InstId {
+    return ix.defining_inst(g, value)
+}
+
+/// The operation defining `value`, if an instruction defines it.
+pub fn (ix: Index).op(g: Graph, value: ValueId) ?Op {
+    let id: ?InstId = ix.defining_inst(g, value)
+    if id == null {
+        return null
+    }
+    return g.inst(id).op
+}
+
+/// The literal bits of an `Iconst` value.
+pub fn (ix: Index).constant(g: Graph, value: ValueId) ?u64 {
+    let op: ?Op = ix.op(g, value)
+    match op {
+        Op.Iconst => return op.bits
+        null, _ => return null
+    }
+}
+
+/// The immediate dominator of a reached block; the entry's is itself.
+pub fn (ix: Index).parent(b: BlockId) BlockId {
+    return ix.parents[usize(b.index)]
+}
+
+pub fn (ix: Index).reachable(block: BlockId) bool {
+    return ix.ranks[usize(block.index)] != UNSET
+}
+
+/// Use counts, loop headers and closed slots, which the passes read and the
+/// verifier does not need. Uses count instruction and terminator operands,
+/// edge arguments, check predicates, panic operands and item receipts, each
+/// time a value is named.
+pub fn (ix: mut Index)->analyse(g: Graph, p: Payloads) {
+    if ix.analysed {
+        return
+    }
+    prepare(mut ix.use_counts, ix.values, 0)
+    prepare(mut ix.headers, ix.blocks, false)
+    prepare(mut ix.slot_roots, ix.values, UNSET_SLOT)
+    prepare(mut ix.slot_uses, g.slots.len(), SlotUse.Closed)
+    var operands = List<ValueId>.new()
+    for k in ix.first..<ix.blocks {
+        let b: BlockId = ix.post[k]
+        let basic: Basic = g.basic(b)
+        // A definition dominates its uses, so each operand's root is known
+        // when visited. Count uses and check escapes together.
+        for i in usize(basic.insts.start)..<basic.insts.end() {
+            let row: Inst = g.insts[i]
+            let op: Op = row.op
+            match op {
+                Op.SlotAddr => {
+                    if row.result != null {
+                        ix.slot_roots[usize(row.result.index)] = op.slot.index
+                    }
+                }
+                Op.PtrAdd => {
+                    if ix.constant(g, op.pair[1]) != null {
+                        if row.result != null {
+                            ix.slot_roots[usize(row.result.index)] = (
+                                ix.slot_roots[usize(op.pair[0].index)]
+                            )
+                        }
+                        ix->count(op.pair[0])
+                    } else {
+                        ix->escape(op.pair[0])
+                    }
+                    ix->count(op.pair[1])
+                }
+                Op.Load => ix->count(op.pointer)
+                Op.Store => {
+                    ix->count(op.pointer)
+                    ix->escape(op.value)
+                }
+                Op.MemCopy => {
+                    ix->count(op.dest)
+                    ix->count(op.source)
+                }
+                Op.MemFill => {
+                    ix->count(op.dest)
+                    ix->count(op.byte)
+                }
+                Op.Lifetime => {
+                    let s = usize(op.slot.index)
+                    if ix.slot_uses[s] == SlotUse.Closed {
+                        ix.slot_uses[s] = SlotUse.Marked
+                    }
+                }
+                _ => {
+                    operands->clear()
+                    p.op_uses(op, mut operands)
+                    for v in operands {
+                        ix->escape(v)
+                    }
+                }
+            }
+        }
+        let term: Term = g.term_at(b)
+        operands->clear()
+        p.term_uses(term, mut operands)
+        for v in operands {
+            ix->escape(v)
+        }
+        var e: u32 = 0
+        for let to = p.successor(term, e) {
+            if ix.dominates(to, b) {
+                ix.headers[usize(to.index)] = true
+            }
+            e += 1
+        }
+    }
+    for item in g.item_rows() {
+        ix->count(item.pointer)
+        // A verifier use does not leak the descriptor's address.
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Descriptor => ix->count(backing.base)
+            _ => {}
+        }
+    }
+    ix.analysed = true
+}
+
+fn (ix: mut Index)->count(v: ValueId) {
+    ix.use_counts[usize(v.index)] += 1
+}
+
+fn (ix: mut Index)->escape(v: ValueId) {
+    ix->count(v)
+    let root: u32 = ix.slot_roots[usize(v.index)]
+    if root != UNSET_SLOT {
+        ix.slot_uses[usize(root)] = SlotUse.Escaping
+    }
+}
+
+/// Uses of `v` (`analyse`).
+pub fn (ix: Index).uses(v: ValueId) u32 {
+    return ix.use_counts[usize(v.index)]
+}
+
+/// The use counts of every value (`analyse`).
+pub fn (ix: Index).all_uses() []u32 in ix {
+    return ix.use_counts[0..<ix.values]
+}
+
+/// Whether `b` is the target of a back edge (`analyse`).
+pub fn (ix: Index).header(b: BlockId) bool {
+    return ix.headers[usize(b.index)]
+}
+
+/// Whether any block is a loop header (`analyse`).
+pub fn (ix: Index).has_loop() bool {
+    for i in 0..<ix.blocks {
+        if ix.headers[i] {
+            return true
+        }
+    }
+    return false
+}
+
+/// The slot `v`'s address is rooted in through constant `PtrAdd`s
+/// (`analyse`).
+pub fn (ix: Index).slot_root(v: ValueId) ?u32 {
+    let root: u32 = ix.slot_roots[usize(v.index)]
+    if root == UNSET_SLOT {
+        return null
+    }
+    return root
+}
+
+pub fn (ix: Index).slot_use(slot: u32) SlotUse {
+    return ix.slot_uses[usize(slot)]
+}
+
+/// Byte offset of a slot-rooted address (`slot_root`). A deep projection
+/// stays in memory rather than increasing per-access work.
+pub fn (ix: Index).slot_offset(g: Graph, pointer: ValueId) ?u64 {
+    var v: ValueId = pointer
+    var at: u64 = 0
+    for _ in 0..<16 {
+        let op: ?Op = ix.op(g, v)
+        match op {
+            Op.SlotAddr => return at
+            Op.PtrAdd => {
+                let k: ?u64 = ix.constant(g, op.pair[1])
+                if k == null {
+                    panic("a slot root through a computed offset")
+                }
+                at = at +% k
+                v = op.pair[0]
+            }
+            null, _ => panic("a slot root through another operation")
+        }
+    }
+    return null
+}
+
+/// Whether `bytes` read at `pointer` lie inside one read-only static object:
+/// its address plus offsets whose largest value is known, so the read can't
+/// fault and, unused, may go.
+pub fn (ix: Index).in_static(g: Graph, p: Payloads, pointer: ValueId, bytes: u32) bool {
+    var v: ValueId = pointer
+    var reach: u64 = u64(bytes)
+    for _ in 0..<4 {
+        let op: ?Op = ix.op(g, v)
+        match op {
+            Op.StaticAddr => return reach <= u64(p.static_data(op.data).bytes.count)
+            Op.PtrAdd => {
+                let most: ?u64 = ix.largest(g, op.pair[1], 4)
+                if most == null {
+                    return false
+                }
+                let sum: ?u64 = math::checked_add(reach, most)
+                if sum == null {
+                    return false
+                }
+                reach = sum
+                v = op.pair[0]
+            }
+            null, _ => return false
+        }
+    }
+    return false
+}
+
+/// The largest value unsigned `v` can have, if a constant, a clamp
+/// `select(x < y, x, y)`, a narrower unsigned value widened, or sums,
+/// products and masks of them bound it. A signed value is held
+/// sign-extended, so a wrap makes it huge: none is bounded.
+fn (ix: Index).largest(g: Graph, v: ValueId, depth: u8) ?u64 {
+    if depth == 0 {
+        return null
+    }
+    let ty: Lane = g.lane(v)
+    match ty {
+        Lane.Int => {
+            if ty.signed {
+                return null
+            }
+        }
+        _ => return null
+    }
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.Iconst => return op.bits
+        Op.Convert => {
+            let from: Lane = g.lane(op.value)
+            match from {
+                Lane.Bool => return 1
+                Lane.Int => {
+                    if from.signed {
+                        return null
+                    }
+                    let mask: u64 = from.mask()
+                    let inner: ?u64 = ix.largest(g, op.value, depth - 1)
+                    if inner == null || inner > mask {
+                        return mask
+                    }
+                    return inner
+                }
+                _ => return null
+            }
+        }
+        Op.Select => {
+            let no: ?u64 = ix.largest(g, op.no, depth - 1)
+            if no == null {
+                return null
+            }
+            // A clamp: the smaller of the two.
+            let cond: ?Op = ix.op(g, op.cond)
+            match cond {
+                Op.Compare => {
+                    if (
+                        cond.kind == Comparison.Lt
+                        && cond.pair[0] == op.yes
+                        && cond.pair[1] == op.no
+                        && g.lane(op.yes).unsigned()
+                    ) {
+                        return no
+                    }
+                }
+                null, _ => {}
+            }
+            let yes: ?u64 = ix.largest(g, op.yes, depth - 1)
+            if yes == null {
+                return null
+            }
+            return math::max(no, yes)
+        }
+        Op.Arithmetic => {
+            let l: ?u64 = ix.largest(g, op.pair[0], depth - 1)
+            let r: ?u64 = ix.largest(g, op.pair[1], depth - 1)
+            match op.kind {
+                Arithmetic.Add => {
+                    if l == null || r == null {
+                        return null
+                    }
+                    return math::checked_add(l, r)
+                }
+                Arithmetic.Mul => {
+                    if l == null || r == null {
+                        return null
+                    }
+                    return math::checked_mul(l, r)
+                }
+                Arithmetic.BitAnd => {
+                    if l == null {
+                        return r
+                    }
+                    if r == null {
+                        return l
+                    }
+                    return math::min(l, r)
+                }
+                _ => return null
+            }
+        }
+        null, _ => return null
+    }
+}
+
+/// Spend `count` against an analysis bound; false once it runs out.
+pub fn spend(left: mut usize, count: usize) bool {
+    if count > left {
+        return false
+    }
+    left.* -= count
+    return true
+}
+
+/// The loop depth of each block: the natural loop of each header is the
+/// union of the loops of its back edges. Null when `left` runs out.
+pub fn (ix: Index).loop_depth(left: mut usize) ?List<u16> {
+    var depth = List<u16>.filled(ix.blocks, 0)
+    var stamp = List<u32>.filled(ix.blocks, UNSET)
+    var work = List<BlockId>.new()
+    for k in ix.first..<ix.blocks {
+        let h: BlockId = ix.post[k]
+        let hi = usize(h.index)
+        if !ix.headers[hi] {
+            continue
+        }
+        stamp[hi] = h.index
+        if depth[hi] < u16.MAX {
+            depth[hi] += 1
+        }
+        if !spend(mut left, ix.preds(h).len()) {
+            return null
+        }
+        for pred in ix.preds(h) {
+            let pi = usize(pred.index)
+            if ix.reachable(pred) && ix.dominates(h, pred) && stamp[pi] != h.index {
+                stamp[pi] = h.index
+                work->push(pred)
+            }
+        }
+        for let b = work->pop() {
+            let bi = usize(b.index)
+            if depth[bi] < u16.MAX {
+                depth[bi] += 1
+            }
+            if !spend(mut left, ix.preds(b).len()) {
+                return null
+            }
+            for pred in ix.preds(b) {
+                let pi = usize(pred.index)
+                if ix.reachable(pred) && stamp[pi] != h.index {
+                    stamp[pi] = h.index
+                    work->push(pred)
+                }
+            }
+        }
+    }
+    return depth
+}
+
+/// Definitions whose shape the verifier re-reads, not just their values,
+/// after a pass discharges the guards `discharged` names (empty: none) and
+/// moves the item receipts `item_lanes` names onto lanes.
+pub fn (ix: Index).shape_uses_after(
+    g: Graph,
+    p: Payloads,
+    discharged: []bool,
+    item_lanes: []bool,
+) List<bool> {
+    var pinned = List<bool>.filled(ix.values, false)
+    for b in ix.rpo() {
+        let term: Term = g.term_at(b)
+        match term {
+            Term.Check => {
+                let pred: Predicate = p.check(term.pred)
+                match pred {
+                    Predicate.Slice => {
+                        if pred.bounds.inclusive {
+                            pinned[usize(pred.bounds.stop.index)] = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Term.Panic => {
+                let reason: PanicReason = p.panic_payload(term.payload).reason
+                match reason {
+                    PanicReason.Slice => {
+                        if reason.bounds.inclusive {
+                            pinned[usize(reason.bounds.stop.index)] = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    for k, item in g.item_rows() {
+        if discharged.len() != 0 && discharged[usize(item.guard.index)] {
+            continue
+        }
+        pinned[usize(item.pointer.index)] = true
+        let add: ?Op = ix.op(g, item.pointer)
+        match add {
+            Op.PtrAdd => {
+                pinned[usize(add.pair[1].index)] = true
+                let backing: Backing = item.backing
+                match backing {
+                    Backing.Lanes => continue
+                    _ => {}
+                }
+                if item_lanes.len() != 0 && item_lanes[k] {
+                    continue
+                }
+                pinned[usize(add.pair[0].index)] = true
+                let term: ?Term = g.basic(item.guard).term
+                match term {
+                    Term.Check => {
+                        let pred: Predicate = p.check(term.pred)
+                        match pred {
+                            Predicate.Index => pinned[usize(pred.pair[1].index)] = true
+                            _ => {}
+                        }
+                    }
+                    null, _ => {}
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return pinned
+}

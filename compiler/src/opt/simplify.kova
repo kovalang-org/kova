@@ -1,0 +1,634 @@
+//! simplify: fold constants and identities, reuse loads along
+//! single-predecessor chains, place reads of the hash seed, resolve constant
+//! branches, thread known join tests, forward empty jumps, merge
+//! single-predecessor blocks and delete dead operations, in one walk over
+//! the input and one rebuild.
+//!
+//! A `Simplify` is a pass owner: its columns are reset for each body and
+//! keep their capacity, and every query borrows the input graph, its payload
+//! store and its index. Decisions are in input IDs until the rebuild.
+
+import std
+import std::math
+import std::mem
+import kova_selfhost::core
+
+/// Chains followed upwards for a branch's condition or forwards through
+/// empty blocks; the bound keeps a pass linear.
+const MAX_STEPS: usize = 8
+/// Loads and stores remembered along a single-predecessor chain.
+const MAX_AVAILABLE: usize = 32
+const UNSET: u32 = u32.MAX
+
+pub struct Counts implements std::Equality {
+    pub folded: u32 = 0,
+    pub merged: u32 = 0,
+    pub reused: u32 = 0,
+    pub dead: u32 = 0,
+    pub resolved: u32 = 0,
+    pub threaded: u32 = 0,
+    pub forwarded: u32 = 0,
+    pub joined: u32 = 0,
+}
+
+pub fn (c: mut Counts)->add(other: Counts) {
+    c.folded += other.folded
+    c.merged += other.merged
+    c.reused += other.reused
+    c.dead += other.dead
+    c.resolved += other.resolved
+    c.threaded += other.threaded
+    c.forwarded += other.forwarded
+    c.joined += other.joined
+}
+
+/// Where an access is rooted: a slot, or a value whose address the access
+/// is rooted in, at a byte offset.
+struct Root implements std::Equality {
+    slot: bool,
+    id: u32,
+    offset: i64,
+    /// False past the walk's bound: the chain may still reach a slot, a
+    /// closed one included, so the access may overlap anything.
+    exact: bool = true,
+}
+
+/// A value known to be in memory at `pointer`, whose access is rooted at
+/// `root`.
+struct Available {
+    pointer: ValueId,
+    ty: Lane,
+    value: ValueId,
+    root: Root,
+}
+
+struct PlaceLoad {
+    origin: Origin,
+    value: ValueId,
+}
+
+struct PlaceItem {
+    address: Address,
+    value: ValueId,
+}
+
+/// What folding puts in place of an instruction.
+enum Fold {
+    Value {
+        value: ValueId,
+    },
+    Rewrite {
+        op: Op,
+    },
+}
+
+struct SpliceKey implements std::Equality, std::Hash {
+    tag: u8,
+    ty: Lane,
+    input: ValueId,
+    offset: u64 = 0,
+}
+
+pub struct Simplify implements core::Remap {
+    parts: SimplifyParts = SimplifyParts{ .. },
+    counts: Counts = Counts{ .. },
+    edits: u32 = 0,
+    inputs: u32 = 0,
+    rep: List<ValueId> = List<ValueId>.new(),
+    acts: List<Action> = List<Action>.new(),
+    /// The operations folding put in place of instructions.
+    ops: List<Op> = List<Op>.new(),
+    /// Values a receipt names, which keep their own definition. A new
+    /// representative is also pinned against threading: the input use
+    /// counts don't include its substituted uses.
+    pinned: List<bool> = List<bool>.new(),
+    terms: List<?Term> = List<?Term>.new(),
+    // Original uses with terminator edits applied, built only for a
+    // potential short-circuit join (empty until then).
+    edge_uses: List<u32> = List<u32>.new(),
+    edge_counted: bool = false,
+    /// Surviving checked operands, counted only for a proposed success edge.
+    check_refs: List<u32> = List<u32>.new(),
+    checks_counted: bool = false,
+    /// Set only in bodies with a loop. One cached exactness verdict per guard.
+    safe_fits: List<?bool> = List<?bool>.new(),
+    /// Per fits check proved by one test far above it, that test's side.
+    far_fits: List<BlockId> = List<BlockId>.new(),
+    /// Set only with `known_joins`. Whether a join may be skipped does not
+    /// depend on the incoming edge: one verdict per block.
+    skippable: List<?Skip> = List<?Skip>.new(),
+    /// Set only with `known_joins`, filled at the first join whose values
+    /// are used past it: per value, where its uses outside its own block lie.
+    under: List<Under> = List<Under>.new(),
+    under_done: bool = false,
+    /// A join's verdict is `blocked` (`resolve_blocked`).
+    any_blocked: bool = false,
+    places: Places = Places{ .. },
+    loads: List<PlaceLoad> = List<PlaceLoad>.new(),
+    items: List<PlaceItem> = List<PlaceItem>.new(),
+    /// The loads and stores known at the end of each block: a run of `saved`.
+    available: List<core::Run<Available>> = List<core::Run<Available>>.new(),
+    saved: List<Available> = List<Available>.new(),
+    /// The hash seed's reads, in reverse postorder.
+    seeds: List<u32> = List<u32>.new(),
+    /// The reads that move out of their loops.
+    seed_moves: List<Moved> = List<Moved>.new(),
+    lay: Layout,
+    operands: List<ValueId> = List<ValueId>.new(),
+}
+
+pub fn Simplify.new() Simplify {
+    return Simplify{ lay: core::Layout.new(), .. }
+}
+
+/// Simplify `g`, whose index `ix` was built for it, into `out`, a graph
+/// owner this pass may reset, sharing `p`. `inputs` is the number of the
+/// body's input values; `splice_cleanup` reuses the address calculations
+/// and conversions development operator splices repeat. Returns whether a
+/// rule applied: when it did, `out` holds the simplified graph and `counts`
+/// what changed; otherwise `out` is untouched.
+pub fn (s: mut Simplify)->run(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    parts: core::SimplifyParts,
+    splice_cleanup: bool,
+    out: mut core::Graph,
+    counts: mut Counts,
+) bool {
+    ix->analyse(g, p)
+    s->prepare(g, p, ix, inputs, parts)
+    s->values(g, p, ix, splice_cleanup)
+    s->place_seed(g, p, ix)
+    s->terminators(g, p, ix)
+    s.lay->compute(p, s.terms[0..<s.terms.len()], parts.join)
+    if parts.dead {
+        s->dead_code(g, p, ix)
+    }
+    let changed: bool = s.edits != 0 || s.lay.merges != 0 || s.lay.rpo().len() != ix.rpo().len()
+    s.counts.joined = s.lay.merges
+    if !changed {
+        return false
+    }
+    counts->add(s.counts)
+    let target: core::Graph = mem::replace(mut out, core::Graph.new())
+    out.* = g.rebuild(
+        own target,
+        mut p,
+        inputs,
+        s.terms[0..<s.terms.len()],
+        s.lay,
+        s.acts[0..<s.acts.len()],
+        s.ops[0..<s.ops.len()],
+        s.places.dropped[0..<s.places.dropped.len()],
+        s.seed_moves[0..<s.seed_moves.len()],
+    )
+    return true
+}
+
+fn (s: mut Simplify)->prepare(g: Graph, p: Payloads, ix: Index, inputs: u32, parts: SimplifyParts) {
+    let values: usize = g.lane_rows().len()
+    let blocks: usize = g.block_rows().len()
+    let insts: usize = g.inst_rows().len()
+    s.parts = parts
+    s.counts = Counts{ .. }
+    s.edits = 0
+    s.inputs = inputs
+    let looped: bool = (parts.bounds || parts.places) && parts.branches && ix.has_loop()
+    s.places = Places.find(g, p, ix, inputs, looped && parts.places && parts.dead)
+    s.rep->clear()
+    for i in 0..<values {
+        s.rep->push(ValueId{ index: u32(i) })
+    }
+    s.acts = List<Action>.filled(insts, Action.Keep)
+    s.ops->clear()
+    s.pinned = ix.shape_uses_after(g, p, s.places.dropped[0..<s.places.dropped.len()], [])
+    s.terms = List<?Term>.filled(blocks, null)
+    s.edge_uses->clear()
+    s.edge_counted = false
+    s.check_refs->clear()
+    s.checks_counted = false
+    if parts.bounds && looped {
+        s.safe_fits = List<?bool>.filled(blocks, null)
+        s.far_fits = List<BlockId>.filled(blocks, BlockId{ index: UNSET })
+    } else {
+        s.safe_fits->clear()
+        s.far_fits->clear()
+    }
+    if parts.known_joins {
+        s.skippable = List<?Skip>.filled(blocks, null)
+        s.under = List<Under>.filled(values, Under{ .. })
+    } else {
+        s.skippable->clear()
+        s.under->clear()
+    }
+    s.under_done = false
+    s.any_blocked = false
+    s.loads->clear()
+    s.items->clear()
+    s.available = List<core::Run<Available>>.filled(blocks, core::Run<Available>{ .. })
+    s.saved->clear()
+    s.seeds->clear()
+    s.seed_moves->clear()
+}
+
+/// The representative now standing for `v`, as `map_inline` asks for it.
+fn (s: Simplify).value(v: ValueId) ValueId {
+    return s.rep[usize(v.index)]
+}
+
+/// Blocks keep their IDs until the rebuild.
+fn (_: Simplify).block(b: BlockId) BlockId {
+    return b
+}
+
+fn (_: Simplify).inst_index(g: Graph, ix: Index, v: ValueId) ?usize {
+    let id: ?core::InstId = ix.inst_of(g, v)
+    if id == null {
+        return null
+    }
+    return usize(id.index)
+}
+
+/// The operation instruction `i` now has.
+fn (s: Simplify).op_at(g: Graph, i: usize) Op {
+    let act: Action = s.acts[i]
+    match act {
+        Action.Rewrite => return s.ops[usize(act.op)]
+        _ => return g.inst_rows()[i].op
+    }
+}
+
+/// The operation now defining a representative value.
+fn (s: Simplify).def_op(g: Graph, ix: Index, v: ValueId) ?Op {
+    let i: ?usize = s.inst_index(g, ix, v)
+    if i == null {
+        return null
+    }
+    return s.op_at(g, i)
+}
+
+/// The bits of a constant value (`Iconst` or `Fconst`).
+fn (s: Simplify).literal(g: Graph, ix: Index, v: ValueId) ?u64 {
+    let op: ?Op = s.def_op(g, ix, s.value(v))
+    match op {
+        Op.Iconst => return op.bits
+        Op.Fconst => return op.bits
+        null, _ => return null
+    }
+}
+
+fn (s: Simplify).is_null(g: Graph, ix: Index, v: ValueId) bool {
+    let op: ?Op = s.def_op(g, ix, s.value(v))
+    match op {
+        Op.Pnull => return true
+        null, _ => return false
+    }
+}
+
+fn (s: mut Simplify)->replace(i: usize, result: ValueId, with: ValueId) {
+    s.acts[i] = Action.Value{ value: with }
+    s.rep[usize(result.index)] = with
+    if s.parts.known_joins || s.parts.branch_bools {
+        s.pinned[usize(with.index)] = true
+    }
+    s.edits += 1
+}
+
+fn (s: mut Simplify)->rewrite(i: usize, op: Op) {
+    s.acts[i] = Action.Rewrite{ op: u32(s.ops.len()) }
+    s.ops->push(op)
+    s.edits += 1
+}
+
+// ---- values: folding, merging and load reuse ----
+
+fn (s: mut Simplify)->values(g: Graph, p: Payloads, ix: Index, splice_cleanup: bool) {
+    var splice_values = Map<SpliceKey, ValueId>.new()
+    var avail = List<Available>.new()
+    for b in ix.rpo() {
+        avail->clear()
+        let preds: []BlockId = ix.preds(b)
+        if s.parts.reuse && preds.len() == 1 {
+            let run: core::Run<Available> = s.available[usize(preds[0].index)]
+            avail->append(s.saved[usize(run.start)..<run.end()])
+        }
+        let basic: Basic = g.basic(b)
+        for i in usize(basic.insts.start)..<basic.insts.end() {
+            let inst: Inst = g.inst_rows()[i]
+            let effect: Effect = p.effect_of(inst.op)
+            // Calls and markers keep their operands as they are.
+            let op: Op
+            if effect != Effect.Call && effect != Effect.Marker {
+                op = inst.op.map_inline(s)
+            } else {
+                op = inst.op
+            }
+            match effect {
+                Effect.Pure => {
+                    let r: ValueId = inst.result ?? ValueId{ index: UNSET }
+                    match op {
+                        Op.RuntimeCall => {
+                            s.seeds->push(u32(i))
+                            continue
+                        }
+                        _ => {}
+                    }
+                    if s.places.addresses.len() != 0 && !s.pinned[usize(r.index)] {
+                        let address: ?Address = s.places.addresses[usize(r.index)]
+                        if address != null && s->reuse_item(g, p, ix, b, i, r, address) {
+                            continue
+                        }
+                    }
+                    s->pure(g, p, ix, b, i, r, op)
+                    if splice_cleanup && s.acts[i] == Action.Keep {
+                        s->reuse_after_splice(g, p, ix, mut splice_values, b, i, r, op)
+                    }
+                }
+                Effect.Read => {
+                    // A read of an input word the entry's read serves.
+                    if s.acts[i] != Action.Keep {
+                        continue
+                    }
+                    let r: ValueId = inst.result ?? ValueId{ index: UNSET }
+                    let ty: Lane = g.lane(r)
+                    let pointer: ValueId = load_pointer(op)
+                    let at: Root = s.root(g, ix, pointer)
+                    if !s.pinned[usize(r.index)] {
+                        if s.places.dropped.len() != 0 && s->reuse_word(g, p, ix, b, i, r) {
+                            continue
+                        }
+                        // The same base value or slot at the same offset is the
+                        // same address whatever chain of projections spells it, a
+                        // slot whose address escapes included: what may write it
+                        // (a call, a write through another root) forgets the
+                        // entry, as for one pointer.
+                        let inside: bool
+                        if at.slot {
+                            inside = at.in_slot(g, ty.bytes())
+                        } else {
+                            inside = at.exact
+                        }
+                        let lane: ?Root
+                        if inside {
+                            lane = at
+                        } else {
+                            lane = null
+                        }
+                        if s.parts.reuse {
+                            let found: ?ValueId = find(avail[0..<avail.len()], pointer, lane, ty)
+                            if found != null {
+                                s->replace(i, r, found)
+                                s.counts.reused += 1
+                                continue
+                            }
+                        }
+                    }
+                    remember(mut avail, Available{ pointer: pointer, ty: ty, value: r, root: at })
+                }
+                Effect.Write => {
+                    match op {
+                        Op.Store => {
+                            let ty: Lane = g.lane(op.value)
+                            let at: Root = s.root(g, ix, op.pointer)
+                            s.clobber(g, ix, mut avail, at, ty.bytes())
+                            remember(
+                                mut avail,
+                                Available{ pointer: op.pointer, ty: ty, value: op.value, root: at },
+                            )
+                            // A narrow value stored over the padding after it
+                            // reads back at its own width.
+                            if ty.unsigned() && ty.bytes() > 1 {
+                                let w: ?Widened = s.widened(g, ix, op.value)
+                                if w != null {
+                                    remember(
+                                        mut avail,
+                                        Available{
+                                            pointer: op.pointer,
+                                            ty: g.lane(w.bits),
+                                            value: w.bits,
+                                            root: at,
+                                        },
+                                    )
+                                    let source: ?ValueId = w.source
+                                    if source != null {
+                                        remember(
+                                            mut avail,
+                                            Available{
+                                                pointer: op.pointer,
+                                                ty: g.lane(source),
+                                                value: source,
+                                                root: at,
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Op.MemCopy => s.clobber(g, ix, mut avail, s.root(g, ix, op.dest), op.bytes)
+                        Op.MemFill => s.clobber(g, ix, mut avail, s.root(g, ix, op.dest), op.bytes)
+                        _ => panic("a write that is not a store, copy or fill")
+                    }
+                }
+                // A marker begins or ends its slot's contents: a write of the whole slot.
+                Effect.Marker => {
+                    match op {
+                        Op.Lifetime => {
+                            let size: u32 = g.slot_rows()[usize(op.slot.index)].size
+                            s.clobber(
+                                g,
+                                ix,
+                                mut avail,
+                                Root{ slot: true, id: op.slot.index, offset: 0, .. },
+                                math::max(1, size),
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+                Effect.Call => {
+                    // A call reaches every slot but a closed one.
+                    var keep: usize = 0
+                    for k in 0..<avail.len() {
+                        let e: Available = avail[k]
+                        if e.root.slot && s.private_slot(g, ix, e.root.id) {
+                            avail[keep] = e
+                            keep += 1
+                        }
+                    }
+                    avail->keep_first(keep)
+                }
+            }
+        }
+        if s.parts.reuse {
+            s.available[usize(b.index)] = core::Run<Available>{
+                start: u32(s.saved.len()),
+                count: u32(avail.len()),
+            }
+            s.saved->append(avail[0..<avail.len()])
+        }
+    }
+}
+
+fn load_pointer(op: Op) ValueId {
+    match op {
+        Op.Load => return op.pointer
+        _ => panic("a read that is not a load")
+    }
+}
+
+fn (r: Root).in_slot(g: Graph, bytes: u32) bool {
+    if !r.slot || !r.exact || r.offset < 0 {
+        return false
+    }
+    let size = i64(g.slot_rows()[usize(r.id)].size)
+    return r.offset <= size && i64(bytes) <= size - r.offset
+}
+
+fn remember(avail: mut List<Available>, e: Available) {
+    if avail.len() == MAX_AVAILABLE {
+        avail->remove_at(0)
+    }
+    avail->push(e)
+}
+
+fn find(avail: []Available, pointer: ValueId, at: ?Root, ty: Lane) ?ValueId {
+    var k: usize = avail.len()
+    for k > 0 {
+        k -= 1
+        let e: Available = avail[k]
+        var same: bool = e.pointer == pointer
+        if !same && at != null {
+            same = (
+                e.root.slot == at.slot
+                && e.root.exact
+                && e.root.id == at.id
+                && e.root.offset == at.offset
+            )
+        }
+        if same && e.ty == ty {
+            return e.value
+        }
+    }
+    return null
+}
+
+/// Forget what a write of `bytes` at `at` may overwrite.
+fn (s: Simplify).clobber(g: Graph, ix: Index, avail: mut List<Available>, at: Root, bytes: u32) {
+    if bytes == 0 {
+        return
+    }
+    var keep: usize = 0
+    for k in 0..<avail.len() {
+        let e: Available = avail[k]
+        if !s.may_alias(g, ix, at, bytes, e.root, e.ty.bytes()) {
+            avail[keep] = e
+            keep += 1
+        }
+    }
+    avail->keep_first(keep)
+}
+
+fn (s: Simplify).root(g: Graph, ix: Index, pointer: ValueId) Root {
+    var v: ValueId = s.value(pointer)
+    var offset: i64 = 0
+    for _ in 0..<16 {
+        let op: ?Op = s.def_op(g, ix, v)
+        match op {
+            Op.SlotAddr => return Root{ slot: true, id: op.slot.index, offset: offset, .. }
+            Op.PtrAdd => {
+                let bits: ?u64 = s.literal(g, ix, op.pair[1])
+                if bits == null {
+                    return Root{ slot: false, id: v.index, offset: offset, .. }
+                }
+                offset = offset +% i64.wrap(bits)
+                v = s.value(op.pair[0])
+            }
+            null, _ => return Root{ slot: false, id: v.index, offset: offset, .. }
+        }
+    }
+    return Root{ slot: false, id: v.index, offset: offset, exact: false }
+}
+
+fn (_: Simplify).private_slot(g: Graph, ix: Index, id: u32) bool {
+    return ix.slot_use(id) != SlotUse.Escaping && !g.slot_rows()[usize(id)].exposed
+}
+
+/// The alias query: storage identity only. Accesses rooted in different
+/// slots, or in disjoint ranges of one slot or one base address, are apart;
+/// a closed slot is apart from every access not rooted in it.
+fn (s: Simplify).may_alias(g: Graph, ix: Index, x: Root, p_bytes: u32, y: Root, q_bytes: u32) bool {
+    if !x.exact || !y.exact {
+        return true
+    }
+    if x.slot == y.slot && x.id == y.id {
+        // Offsets and sizes are far from the ends of an i64 in any frame;
+        // a wrapped offset only makes the ranges look apart as Zig's do.
+        return overlap(x.offset, p_bytes, y.offset, q_bytes)
+    }
+    if x.slot && y.slot {
+        return false
+    }
+    if x.slot && s.private_slot(g, ix, x.id) {
+        return false
+    }
+    if y.slot && s.private_slot(g, ix, y.id) {
+        return false
+    }
+    return true
+}
+
+/// `lo < other + q && other < lo + p` in exact arithmetic.
+fn overlap(lo: i64, p: u32, other: i64, q: u32) bool {
+    let a: Num = core::Num.signed(lo)
+    let b: Num = core::Num.signed(other)
+    let b_end: Num = b.plus(core::Num.of(u64(q))) ?? b
+    let a_end: Num = a.plus(core::Num.of(u64(p))) ?? a
+    return a < b_end && b < a_end
+}
+
+/// The hash seed's reads: `widened`'s answer for a store's value.
+struct Widened {
+    bits: ValueId,
+    source: ?ValueId,
+}
+
+/// What a store of `value` holds in its low bytes where `value` widens a
+/// narrower lane: the unsigned lane `bits` (or a bool), zero-extended, and
+/// the signed or float `source` it holds the bits of, if any.
+fn (s: Simplify).widened(g: Graph, ix: Index, value: ValueId) ?Widened {
+    let op: ?Op = s.def_op(g, ix, value)
+    let to: Lane = g.lane(value)
+    let bits: ValueId
+    match op {
+        Op.Convert => bits = op.value
+        null, _ => return null
+    }
+    if !to.unsigned() {
+        return null
+    }
+    let from: Lane = g.lane(bits)
+    match from {
+        Lane.Bool => return Widened{ bits: bits, source: null }
+        Lane.Int => {
+            if from.signed || from.bytes() >= to.bytes() {
+                return null
+            }
+        }
+        _ => return null
+    }
+    let inner: ?Op = s.def_op(g, ix, bits)
+    let source: ValueId
+    match inner {
+        Op.Convert => source = inner.value
+        Op.Bitcast => source = inner.value
+        null, _ => return Widened{ bits: bits, source: null }
+    }
+    let ty: Lane = g.lane(source)
+    let signed: bool = !ty.unsigned() && !ty.is_float() && ty != Lane.Bool && ty != Lane.Ptr
+    if ty.bytes() == from.bytes() && (ty.is_float() || signed) {
+        return Widened{ bits: bits, source: source }
+    }
+    return Widened{ bits: bits, source: null }
+}

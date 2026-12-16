@@ -1,0 +1,887 @@
+//! Small, use-site bounds for integers. A dominating taken test of unsigned
+//! values describes the current SSA value, not an induction hypothesis about
+//! its next value. There is no loop fixed point and no speculation onto an
+//! exit. Definitions bound signed values too: a constant, a conversion that
+//! keeps its operand's value (`i64(x)` of an `i32` is within ±2^31), exact
+//! arithmetic of bounded operands.
+
+import std
+import std::math
+
+const MAX_WALK: usize = 48
+const MAX_TESTS: usize = 12
+const MAX_EXPRESSION: u8 = 6
+/// A loop test far above a run of byte reads still bounds them: one block
+/// or more per byte, 32 bytes a block of a hash.
+const MAX_SEARCH: usize = 160
+
+/// A comparison premise names the entered side, not just the test block.
+/// The checker obtains the source and predicate from the frozen input.
+pub struct Edges {
+    pub blocks: [12]BlockId,
+    pub len: usize = 0,
+}
+
+pub fn Edges.new(len: usize) Edges {
+    return Edges{ blocks: [12]BlockId.filled(ENTRY), len: len }
+}
+
+pub fn Edges.one(side: BlockId) Edges {
+    var out = Edges.new(1)
+    out.blocks[0] = side
+    return out
+}
+
+/// A mathematical integer within ±(2^64 - 1): every value of a lane, and
+/// the sums, differences and products that stay in that span. Arithmetic
+/// past it gives null: such a value lies outside every lane's range.
+pub struct Num implements std::Equality, std::Order {
+    neg: bool = false,
+    mag: u64 = 0,
+}
+
+pub fn Num.of(v: u64) Num {
+    return Num{ mag: v, .. }
+}
+
+pub fn Num.signed(v: i64) Num {
+    if v >= 0 {
+        return Num{ mag: u64(v), .. }
+    }
+    return Num{ neg: true, mag: u64.wrap(0 -% v) }
+}
+
+fn Num.make(neg: bool, mag: u64) Num {
+    return Num{ neg: neg && mag != 0, mag: mag }
+}
+
+pub fn (x: Num) < (y: Num) bool {
+    if x.neg != y.neg {
+        return x.neg
+    }
+    if x.neg {
+        return x.mag > y.mag
+    }
+    return x.mag < y.mag
+}
+
+pub fn (x: Num).at_most(y: Num) bool {
+    return !(y < x)
+}
+
+pub fn (x: Num).negate() Num {
+    return Num.make(!x.neg, x.mag)
+}
+
+pub fn (x: Num).plus(y: Num) ?Num {
+    if x.neg == y.neg {
+        let sum: ?u64 = math::checked_add(x.mag, y.mag)
+        if sum == null {
+            return null
+        }
+        return Num.make(x.neg, sum)
+    }
+    if x.mag >= y.mag {
+        return Num.make(x.neg, x.mag - y.mag)
+    }
+    return Num.make(y.neg, y.mag - x.mag)
+}
+
+pub fn (x: Num).minus(y: Num) ?Num {
+    return x.plus(y.negate())
+}
+
+pub fn (x: Num).times(y: Num) ?Num {
+    let product: ?u64 = math::checked_mul(x.mag, y.mag)
+    if product == null {
+        return null
+    }
+    return Num.make(x.neg != y.neg, product)
+}
+
+/// The quotient rounded toward zero; `y` is not zero.
+pub fn (x: Num).over(y: Num) Num {
+    return Num.make(x.neg != y.neg, x.mag / y.mag)
+}
+
+pub fn (x: Num).min(y: Num) Num {
+    if y < x {
+        return y
+    }
+    return x
+}
+
+pub fn (x: Num).max(y: Num) Num {
+    if x < y {
+        return y
+    }
+    return x
+}
+
+/// The value as a word, for a value known to be at least zero.
+pub fn (x: Num).word() u64 {
+    if x.neg {
+        panic("a negative bound read as a word")
+    }
+    return x.mag
+}
+
+/// The mathematical values an integer may hold, signed or not.
+pub struct Range implements std::Equality {
+    pub lo: Num,
+    pub hi: Num,
+}
+
+pub fn Range.full(ty: Lane) ?Range {
+    match ty {
+        Lane.Int => {
+            if ty.signed {
+                return Range{ lo: Num.signed(ty.signed_min()), hi: Num.signed(ty.signed_max()) }
+            }
+            return Range{ lo: Num.of(0), hi: Num.of(ty.mask()) }
+        }
+        _ => return null
+    }
+}
+
+fn (r: Range).within(outer: Range) bool {
+    return outer.lo.at_most(r.lo) && r.hi.at_most(outer.hi)
+}
+
+/// A mathematical interval, or null if the operation could wrap.
+fn Range.exact(op: Arithmetic, x: Range, y: Range, limit: Range) ?Range {
+    var lo: Num = Num.of(0)
+    var hi: Num = Num.of(0)
+    match op {
+        Arithmetic.Add => {
+            let l: ?Num = x.lo.plus(y.lo)
+            let h: ?Num = x.hi.plus(y.hi)
+            if l == null || h == null {
+                return null
+            }
+            lo = l
+            hi = h
+        }
+        Arithmetic.Sub => {
+            let l: ?Num = x.lo.minus(y.hi)
+            let h: ?Num = x.hi.minus(y.lo)
+            if l == null || h == null {
+                return null
+            }
+            lo = l
+            hi = h
+        }
+        Arithmetic.Mul => {
+            // A corner past the span lies outside every limit.
+            let corners: [4]?Num = [
+                x.lo.times(y.lo),
+                x.lo.times(y.hi),
+                x.hi.times(y.lo),
+                x.hi.times(y.hi),
+            ]
+            let first: ?Num = corners[0]
+            if first == null {
+                return null
+            }
+            lo = first
+            hi = first
+            for c in corners {
+                if c == null {
+                    return null
+                }
+                lo = lo.min(c)
+                hi = hi.max(c)
+            }
+        }
+        Arithmetic.Div => {
+            if x.lo.neg || !(Num.of(0) < y.lo) {
+                return null
+            }
+            lo = x.lo.over(y.hi)
+            hi = x.hi.over(y.lo)
+        }
+        _ => return null
+    }
+    let r = Range{ lo: lo, hi: hi }
+    if r.within(limit) {
+        return r
+    }
+    return null
+}
+
+/// `bits` read at `ty`'s width as the integer they mean.
+fn (ty: Lane).value_of(bits: u64) Num {
+    let low: u64 = bits & ty.mask()
+    match ty {
+        Lane.Int => {
+            if ty.signed {
+                return Num.signed(i64.wrap(ty.extend(low)))
+            }
+        }
+        _ => {}
+    }
+    return Num.of(low)
+}
+
+/// Which descriptor words are equal, and the value a word holds.
+pub interface WordIdentity {
+    fn (w: Self).same(g: Graph, p: Payloads, ix: Index, x: ValueId, y: ValueId) bool
+    fn (w: Self).lane(g: Graph, p: Payloads, ix: Index, v: ValueId) ValueId
+}
+
+/// WordIdentity compared by identity and constants alone: no descriptor memory.
+pub struct Values implements WordIdentity {}
+
+pub fn (_: Values).same(g: Graph, _: Payloads, ix: Index, x: ValueId, y: ValueId) bool {
+    if x == y {
+        return true
+    }
+    let c: ?u64 = ix.constant(g, x)
+    if c == null {
+        return false
+    }
+    return ix.constant(g, y) == c && g.lane(x) == g.lane(y)
+}
+
+pub fn (_: Values).lane(_: Graph, _: Payloads, _: Index, v: ValueId) ValueId {
+    return v
+}
+
+/// A taken test: `value < bound` (`strict`) or `value <= bound` on the
+/// entered `side`.
+pub struct Test implements std::Equality {
+    pub value: ValueId = ValueId{ index: 0 },
+    pub bound: ValueId = ValueId{ index: 0 },
+    pub strict: bool = false,
+    pub side: BlockId = ENTRY,
+}
+
+pub struct Facts {
+    pub tests: [12]Test,
+    pub len: usize = 0,
+}
+
+pub fn Facts.new() Facts {
+    return Facts{ tests: [12]Test.filled(Test{ .. }), len: 0 }
+}
+
+/// Normalize `value < bound` / `value <= bound`, and `x != 0` on its unequal
+/// side as `0 < x`. A single predecessor is necessary: block dominance alone
+/// does not prove which edge ran.
+pub fn Facts.taken(g: Graph, p: Payloads, ix: Index, child: BlockId) ?Test {
+    if usize(child.index) >= g.blocks.len() {
+        return null
+    }
+    let preds: []BlockId = ix.preds(child)
+    if preds.len() != 1 {
+        return null
+    }
+    let term: Term = g.term_at(preds[0])
+    match term {
+        Term.Check => {
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Index => {
+                    if term.success == child && term.failure != child {
+                        return Test{
+                            value: pred.pair[0],
+                            bound: pred.pair[1],
+                            strict: true,
+                            side: child,
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return null
+        }
+        Term.Branch => {
+            if term.yes == term.no {
+                return null
+            }
+            let cond: ?Op = ix.op(g, term.cond)
+            match cond {
+                Op.Compare => {
+                    if !g.lane(cond.pair[0]).unsigned() {
+                        return null
+                    }
+                    let kind: Comparison = cond.kind
+                    if kind == Comparison.Eq || kind == Comparison.Ne {
+                        if (kind == Comparison.Ne) != (term.yes == child) {
+                            return null
+                        }
+                        for side in 0..<2 {
+                            if ix.constant(g, cond.pair[side]) == 0 {
+                                return Test{
+                                    value: cond.pair[side],
+                                    bound: cond.pair[1 - side],
+                                    strict: true,
+                                    side: child,
+                                }
+                            }
+                        }
+                        return null
+                    }
+                    var flip: bool = false
+                    match kind {
+                        Comparison.Lt, Comparison.Le => flip = false
+                        Comparison.Gt, Comparison.Ge => flip = true
+                        _ => return null
+                    }
+                    let on_no: bool = term.no == child
+                    flip = flip != on_no
+                    let strict: bool = (kind == Comparison.Lt || kind == Comparison.Gt) != on_no
+                    let x: usize
+                    if flip {
+                        x = 1
+                    } else {
+                        x = 0
+                    }
+                    return Test{
+                        value: cond.pair[x],
+                        bound: cond.pair[1 - x],
+                        strict: strict,
+                        side: child,
+                    }
+                }
+                null, _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+/// The tests taken on the dominator path above `b`. Discovery only.
+pub fn Facts.at(g: Graph, p: Payloads, ix: Index, b: BlockId) Facts {
+    var out = Facts.new()
+    var child: BlockId = b
+    for _ in 0..<MAX_WALK {
+        if child == ENTRY || out.len == MAX_TESTS {
+            break
+        }
+        let parent: BlockId = ix.parent(child)
+        let t: ?Test = Facts.taken(g, p, ix, child)
+        if t != null {
+            out.tests[out.len] = t
+            out.len += 1
+        }
+        child = parent
+    }
+    return out
+}
+
+pub fn (f: Facts).edges() Edges {
+    var out = Edges.new(f.len)
+    for i in 0..<f.len {
+        out.blocks[i] = f.tests[i].side
+    }
+    return out
+}
+
+/// The facts of the given taken sides, each dominating `b`.
+pub fn Facts.replay(g: Graph, p: Payloads, ix: Index, b: BlockId, sides: []BlockId) ?Facts {
+    if sides.len() > MAX_TESTS {
+        return null
+    }
+    var out = Facts.new()
+    for i, side in sides {
+        let t: ?Test = Facts.taken(g, p, ix, side)
+        if t == null || !ix.dominates(side, b) {
+            return null
+        }
+        out.tests[i] = t
+    }
+    out.len = sides.len()
+    return out
+}
+
+pub fn (f: Facts).index_edge(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    pair: [2]ValueId,
+    words: WordIdentity,
+) ?BlockId {
+    for i in 0..<f.len {
+        let edge: Test = f.tests[i]
+        if !edge.strict || !words.same(g, p, ix, edge.bound, pair[1]) {
+            continue
+        }
+        if words.same(g, p, ix, edge.value, pair[0]) {
+            return edge.side
+        }
+        // For an exact unsigned square, p <= p*p even at p=0 or 1.
+        if f.square_of(g, p, ix, edge.value, pair[0]) {
+            return edge.side
+        }
+    }
+    return null
+}
+
+fn (_: Facts).square_of(g: Graph, p: Payloads, ix: Index, square: ValueId, v: ValueId) bool {
+    let op: ?Op = ix.op(g, square)
+    match op {
+        Op.Arithmetic => {
+            if (
+                op.kind != Arithmetic.Mul
+                || op.pair[0] != v
+                || op.pair[1] != v
+                || !g.lane(v).unsigned()
+            ) {
+                return false
+            }
+            let guard: ?BlockId = op.checked_at
+            if guard == null || usize(guard.index) >= g.blocks.len() {
+                return false
+            }
+            let term: ?Term = g.basic(guard).term
+            match term {
+                Term.Check => return p.square_check(ix, term, op.pair, square)
+                null, _ => return false
+            }
+        }
+        null, _ => return false
+    }
+}
+
+fn (p: Payloads).square_check(ix: Index, term: Term, operands: [2]ValueId, square: ValueId) bool {
+    match term {
+        Term.Check => {
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Fits => {
+                    let d: ?Def = ix.definition(square)
+                    return (
+                        pred.kind == Arithmetic.Mul
+                        && pred.pair == operands
+                        && d != null
+                        && ix.dominates(term.success, d.block)
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+/// Whether `x < n` (`strict`) or `x <= n` holds where the facts hold: from
+/// the operands' own definitions (a constant offset from the same base, or
+/// intervals), or from one test of a constant offset from that base against
+/// the same bound, `i + 7 < n` from `i + 8 <= n`.
+pub fn (f: Facts).below(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    x: ValueId,
+    bound: ValueId,
+    strict: bool,
+    words: WordIdentity,
+) bool {
+    let lx: ValueId = words.lane(g, p, ix, x)
+    let ln: ValueId = words.lane(g, p, ix, bound)
+    let ox: ?Offset = ix.offset_of(g, lx)
+    if ox == null {
+        return false
+    }
+    // `need` is ox.k plus one when strict; past a word it bounds nothing.
+    let need: ?u64 = math::checked_add(ox.k, u64(strict))
+    let on: ?Offset = ix.offset_of(g, ln)
+    if on != null && need != null {
+        if on.exact && ix.same_base(g, p, ox, on, words) && need <= on.k {
+            return true
+        }
+    }
+    let d: ?Decrement = f.decrement(g, p, ix, lx)
+    if d != null {
+        if d.k >= u64(strict) && words.same(g, p, ix, d.from, bound) {
+            return true
+        }
+    }
+    let rx: ?Range = f.range(g, p, ix, lx)
+    if rx != null {
+        let rn: ?Range = f.range(g, p, ix, ln)
+        if rn != null {
+            let top: ?Num = rx.hi.plus(Num.of(u64(strict)))
+            if top != null && top.at_most(rn.lo) {
+                return true
+            }
+        }
+    }
+    for i in 0..<f.len {
+        let edge: Test = f.tests[i]
+        if !words.same(g, p, ix, edge.bound, bound) {
+            continue
+        }
+        let ov: ?Offset = ix.offset_of(g, edge.value)
+        if ov == null {
+            continue
+        }
+        // need <= ov.k + strict, both up to 2^64 (null).
+        let room: ?u64 = math::checked_add(ov.k, u64(edge.strict))
+        let enough: bool
+        if need != null && room != null {
+            enough = need <= room
+        } else {
+            enough = room == null
+        }
+        if ov.exact && ix.same_base(g, p, ox, ov, words) && enough {
+            return true
+        }
+    }
+    return false
+}
+
+struct Decrement {
+    from: ValueId,
+    k: u64,
+}
+
+/// `x` as `n - k` for a constant `k` where the subtraction cannot wrap: a
+/// checked one has a value only where it fits, and an unchecked one fits
+/// where the facts say so (`n != 0` before `n -% 1`).
+fn (f: Facts).decrement(g: Graph, p: Payloads, ix: Index, x: ValueId) ?Decrement {
+    let op: ?Op = ix.op(g, x)
+    match op {
+        Op.Arithmetic => {
+            let ty: Lane = g.lane(x)
+            if op.kind != Arithmetic.Sub || !ty.unsigned() {
+                return null
+            }
+            let k: ?u64 = ix.constant(g, op.pair[1])
+            if k == null {
+                return null
+            }
+            if op.checked_at == null && !f.fits(g, p, ix, Arithmetic.Sub, op.pair) {
+                return null
+            }
+            return Decrement{ from: op.pair[0], k: k & ty.mask() }
+        }
+        null, _ => return null
+    }
+}
+
+/// A slice's bounds hold: its written end within the count (before it when
+/// `inclusive`), its written start at most the end it names.
+pub fn (f: Facts).slice(g: Graph, p: Payloads, ix: Index, s: SliceCheck, words: WordIdentity) bool {
+    let end: ?ValueId = s.end
+    if end != null && !f.below(g, p, ix, end, s.count, s.inclusive, words) {
+        return false
+    }
+    let start: ?ValueId = s.start
+    if start != null && !f.below(g, p, ix, start, s.stop, false, words) {
+        return false
+    }
+    return true
+}
+
+pub fn (f: Facts).fits(g: Graph, p: Payloads, ix: Index, op: Arithmetic, xs: [2]ValueId) bool {
+    return f.calculate(g, p, ix, op, xs, MAX_EXPRESSION) != null
+}
+
+pub fn (f: Facts).range(g: Graph, p: Payloads, ix: Index, v: ValueId) ?Range {
+    return f.get(g, p, ix, v, MAX_EXPRESSION)
+}
+
+fn (f: Facts).calculate(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    op: Arithmetic,
+    xs: [2]ValueId,
+    depth: u8,
+) ?Range {
+    if depth == 0 {
+        return null
+    }
+    let x: ?Range = f.get(g, p, ix, xs[0], depth - 1)
+    if x == null {
+        return null
+    }
+    var y: Range = x
+    if xs[0] != xs[1] {
+        let other: ?Range = f.get(g, p, ix, xs[1], depth - 1)
+        if other == null {
+            return null
+        }
+        y = other
+    }
+    let full: ?Range = Range.full(g.lane(xs[0]))
+    if full == null {
+        return null
+    }
+    return Range.exact(op, x, y, full)
+}
+
+fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Range {
+    let ty: Lane = g.lane(v)
+    let whole: ?Range = Range.full(ty)
+    if whole == null {
+        return null
+    }
+    var r: Range = whole
+    let c: ?u64 = ix.constant(g, v)
+    if c != null {
+        let value: Num = ty.value_of(c)
+        return Range{ lo: value, hi: value }
+    }
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.Arithmetic => {
+            let k: ?u64 = ix.difference(g, op.kind, op.pair)
+            if k != null {
+                let value: Num = ty.value_of(k)
+                return Range{ lo: value, hi: value }
+            }
+            let exact: ?Range = f.calculate(g, p, ix, op.kind, op.pair, depth)
+            if exact != null {
+                r = exact
+            }
+        }
+        // A conversion keeps its operand's value where that fits the
+        // result type: a wrapping one by its range, a checked one by its
+        // check, as its value exists only once that passed.
+        Op.Convert => {
+            if depth != 0 {
+                let source: ?Range = f.get(g, p, ix, op.value, depth - 1)
+                if source != null && source.within(r) {
+                    r = source
+                }
+            }
+        }
+        Op.NumericConvert => {
+            let from: Lane = g.lane(op.value)
+            match from {
+                Lane.Int => {
+                    if depth != 0 {
+                        let source: ?Range = f.get(g, p, ix, op.value, depth - 1)
+                        if source != null {
+                            r = Range{ lo: r.lo.max(source.lo), hi: r.hi.min(source.hi) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        null, _ => {}
+    }
+    for i in 0..<f.len {
+        let edge: Test = f.tests[i]
+        let bound_range: ?Range = Range.full(g.lane(edge.bound))
+        if bound_range == null {
+            continue
+        }
+        let bound_bits: ?u64 = ix.constant(g, edge.bound)
+        let upper: Num
+        if bound_bits != null {
+            upper = g.lane(edge.bound).value_of(bound_bits)
+        } else {
+            upper = bound_range.hi
+        }
+        if edge.strict && upper == Num.of(0) {
+            continue  // don't reason from an impossible edge
+        }
+        let cap: Num
+        if edge.strict {
+            cap = upper.minus(Num.of(1)) ?? upper
+        } else {
+            cap = upper
+        }
+        if edge.bound == v {
+            // `c < v` or `c <= v` for a constant `c`: a lower bound.
+            let lit: ?u64 = ix.constant(g, edge.value)
+            if lit == null {
+                continue
+            }
+            let lo: ?Num = ty.value_of(lit).plus(Num.of(u64(edge.strict)))
+            if lo != null && lo.at_most(r.hi) {
+                r.lo = r.lo.max(lo)
+            }
+        } else if edge.value == v {
+            r.hi = r.hi.min(cap)
+        } else {
+            let o: ?Offset = ix.offset_of(g, edge.value)
+            if o != null {
+                // `v + k < n`, an exact sum, bounds `v` by k less: a test of
+                // the next byte's index bounds the counter it is built from.
+                if o.exact && o.base == v && o.k != 0 && Num.of(o.k).at_most(cap) {
+                    r.hi = r.hi.min(cap.minus(Num.of(o.k)) ?? cap)
+                }
+                // The sieve-like guard `p * p < limit` bounds `p` only if
+                // that square is exact. Its own checked multiply establishes
+                // this on the continuing path; a wrapping square does not.
+                if f.square_of(g, p, ix, edge.value, v) {
+                    r.hi = r.hi.min(Num.of(isqrt(cap.word())))
+                }
+            }
+        }
+    }
+    if r.lo.at_most(r.hi) {
+        return r
+    }
+    return whole
+}
+
+/// The largest `s` with `s * s <= x`.
+fn isqrt(x: u64) u64 {
+    if x < 2 {
+        return x
+    }
+    var lo: u64 = 1
+    var hi: u64 = 4294967295
+    if x < hi {
+        hi = x
+    }
+    for lo < hi {
+        let mid: u64 = lo + (hi - lo + 1) / 2
+        if mid <= x / mid {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    return lo
+}
+
+/// The claim a premise search proves: with the facts found, and whether a
+/// test may bear on it, a cheap screen before the full proof.
+pub interface Claim {
+    fn (c: Self).holds(g: Graph, p: Payloads, ix: Index, words: WordIdentity, facts: Facts) bool
+    fn (c: Self).bears(g: Graph, p: Payloads, ix: Index, words: WordIdentity, t: Test) bool
+}
+
+/// A bounds check's premise: the operands' definitions, and at most one
+/// taken edge.
+pub struct Premise {
+    pub side: ?BlockId,
+}
+
+/// The search for one premise of a bounds check: none at all, or the first
+/// test on the dominator path that `claim.holds` with alone. Discovery only;
+/// the witness is the side found, which the verifier replays.
+pub fn (ix: Index).search(
+    g: Graph,
+    p: Payloads,
+    b: BlockId,
+    claim: Claim,
+    words: WordIdentity,
+) ?Premise {
+    var facts = Facts.new()
+    if claim.holds(g, p, ix, words, facts) {
+        return Premise{ side: null }
+    }
+    var child: BlockId = b
+    for _ in 0..<MAX_SEARCH {
+        if child == ENTRY {
+            break
+        }
+        let parent: BlockId = ix.parent(child)
+        let t: ?Test = Facts.taken(g, p, ix, child)
+        if t != null && claim.bears(g, p, ix, words, t) {
+            facts.tests[0] = t
+            facts.len = 1
+            if claim.holds(g, p, ix, words, facts) {
+                return Premise{ side: child }
+            }
+        }
+        child = parent
+    }
+    return null
+}
+
+/// Whether a test can bear on `x`: it tests `x` itself, or an exact sum of
+/// `x`'s base (none for a literal) and a constant.
+pub fn (ix: Index).bears(g: Graph, t: Test, x: ValueId) bool {
+    if t.value == x {
+        return true
+    }
+    // `n != 0` lets `n -% 1` be below `n`.
+    let op: ?Op = ix.op(g, x)
+    match op {
+        Op.Arithmetic => {
+            if op.kind == Arithmetic.Sub && t.bound == op.pair[0] {
+                return true
+            }
+        }
+        null, _ => {}
+    }
+    let ov: ?Offset = ix.offset_of(g, t.value)
+    if ov == null {
+        return false
+    }
+    let ox: ?Offset = ix.offset_of(g, x)
+    if ox == null {
+        return false
+    }
+    return ov.exact && ov.base == ox.base
+}
+
+/// `v` as `base + k`: a constant (no base), the value itself, or an
+/// addition of a constant. `exact` when that sum is the value itself, not
+/// its remainder modulo the width: not a wrapping addition. A checked
+/// addition is exact, as its value exists only once its check passed.
+pub struct Offset {
+    pub base: ?ValueId,
+    pub k: u64,
+    pub exact: bool,
+}
+
+pub fn (ix: Index).offset_of(g: Graph, v: ValueId) ?Offset {
+    let ty: Lane = g.lane(v)
+    if !ty.unsigned() {
+        return null
+    }
+    let mask: u64 = ty.mask()
+    let c: ?u64 = ix.constant(g, v)
+    if c != null {
+        return Offset{ base: null, k: c & mask, exact: true }
+    }
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.Arithmetic => {
+            if op.kind == Arithmetic.Add {
+                for side in 0..<2 {
+                    let k: ?u64 = ix.constant(g, op.pair[1 - side])
+                    if k != null {
+                        return Offset{
+                            base: op.pair[side],
+                            k: k & mask,
+                            exact: op.checked_at != null,
+                        }
+                    }
+                }
+            }
+        }
+        null, _ => {}
+    }
+    return Offset{ base: v, k: 0, exact: true }
+}
+
+fn (ix: Index).same_base(g: Graph, p: Payloads, x: Offset, y: Offset, words: WordIdentity) bool {
+    let a: ?ValueId = x.base
+    let b: ?ValueId = y.base
+    if a == null {
+        return b == null
+    }
+    if b == null {
+        return false
+    }
+    return words.same(g, p, ix, a, b)
+}
+
+/// `(q + k) - (q + j)` is `k - j` modulo the width whether or not any of
+/// the operations wraps; a checked subtraction has a value only where it is.
+fn (ix: Index).difference(g: Graph, kind: Arithmetic, pair: [2]ValueId) ?u64 {
+    if kind != Arithmetic.Sub {
+        return null
+    }
+    let x: ?Offset = ix.offset_of(g, pair[0])
+    if x == null {
+        return null
+    }
+    let y: ?Offset = ix.offset_of(g, pair[1])
+    if y == null || x.base == null || y.base == null || x.base != y.base {
+        return null
+    }
+    return x.k -% y.k
+}

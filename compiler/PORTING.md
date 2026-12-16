@@ -173,6 +173,14 @@ There are no changes to Zig's parser subjects or its document printer in that ra
 - `verify_local` is `verify` for a producer without Plan's bindings: calls, runtime calls, binding addresses and array layouts get only their local checks. Lowering moves to `verify` once Plan's bindings are ported.
 - Receipt scratch (per-value item strides, walked projections, read-only inputs) lives in the index and is evicted with it; the read-only input scan allocates only when a descriptor receipt needs it.
 
+## Optimiser passes: Zig shape → Kova shape
+
+- `core/rebuild.zig` → `core::Rewriter`, `Layout` and `Graph.rebuild`. A pass decides in input IDs (`Action` per instruction, a decided `Term` per block, rewritten `Op`s in a list) and the rewriter writes a new version into a graph owner the caller gives, sharing the body's `Payloads`: an operand run, call row, check or panic payload whose values don't change is named again, a changed one appended. Projections and access lines stay lowering's, and `snapshot_copies` is reset, as the existing rewrite does; a rebuilt block's empty parameter run starts at the lane count (`Graph.block_with`).
+- `G.mapOp(op, m, null)` visitors → `Op.map_inline(m)` over the `Remap` interface for inline operands, and `Payloads.op_uses`/`term_uses` for visitors that only count or mark operands. A pass that keeps state per value or block holds it in its own owner (`opt::Simplify`), reset for each body; nothing holds a view of the graph, its payloads or its index, which every query takes as parameters.
+- `Index.analyse` → columns of the same `core::Index` (use counts, headers, slot roots and uses), evicted with it. `Bounds.Facts`, descriptor words (`Memory`) and the check-edit witnesses (`core/edits.kova`) take the graph, payloads and index per call; `anytype` words and claims are the `Words` and `Claim` interfaces.
+- `i128`/`i256` arithmetic → `core::Num`, a sign and a 64-bit magnitude: lane ranges, sums, differences and products within ±(2^64 − 1), null past that, where a value lies outside every lane. Folding works on 64-bit words, whose low bits are the same at any width; division, remainders and right shifts read the operands at their type.
+- `opt_policy.zig` → `core::Config`: the pass set is a bit per pass in pipeline order, as the graph receipt's lane header records it; `Config.from_receipt` reads that header. `out_of_line` stays with inline, which spells link names.
+
 ## C declaration tables
 
 - **Own at the seam.** The native `libkova_cread.a` borrows the request only for the call. A `std::Cleanup` owner frees the foreign result on every return. Copy its bytes once, then decode after that owner is gone.

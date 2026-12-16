@@ -1,0 +1,1105 @@
+//! Descriptor word identity: exact reaching stores, private input copies, a
+//! short no-clobber interval at a local snapshot, and repeated reads of a
+//! word through one pointer with nothing between that can write it. Columns
+//! are per value, instruction and slot of one indexed graph, which every
+//! query takes alongside.
+
+import std
+import std::math
+
+const NONE: u32 = u32.MAX
+/// WordIdentity a block's run of repeated reads remembers.
+const MAX_WORDS: usize = 8
+/// WordIdentity a body relates at most: each load is compared with them all.
+const MAX_TRACKED: usize = 64
+
+struct StoreSet {
+    valid: bool = false,
+    writer: [4]u32 = [NONE, NONE, NONE, NONE],
+}
+
+pub struct HomeWord implements std::Equality {
+    pub home: u32,
+    pub offset: u32,
+}
+
+/// Where a word's value comes from: a value of the graph, or a word of a
+/// read-only input home.
+pub enum Origin implements std::Equality {
+    Lane {
+        value: ValueId,
+    },
+    Input {
+        word: HomeWord,
+    },
+}
+
+pub struct Memory implements WordIdentity {
+    stores: List<StoreSet> = List<StoreSet>.new(),
+    /// Per input value, the read-only input home at its address, else NONE.
+    inputs: List<u32> = List<u32>.new(),
+    /// Per load, the instruction of its exact reaching store, else NONE.
+    reaching: List<u32> = List<u32>.new(),
+    /// Per instruction, a store into a closed descriptor slot.
+    private_write: List<bool> = List<bool>.new(),
+    /// Per load, the first read of the same word that it repeats, else NONE.
+    earlier: List<u32> = List<u32>.new(),
+}
+
+/// The analysis of `g`, whose index `ix` is analysed; `inputs` is the
+/// number of the body's input values.
+pub fn Memory.inspect(g: Graph, p: Payloads, ix: Index, inputs: u32) Memory {
+    let insts: usize = g.live_insts
+    var m = Memory{
+        inputs: List<u32>.filled(usize(inputs), NONE),
+        reaching: List<u32>.filled(insts, NONE),
+        private_write: List<bool>.filled(insts, false),
+        earlier: List<u32>.filled(insts, NONE),
+        ..
+    }
+    for i, slot in g.slot_rows() {
+        // Descriptors, and the cells of their homes' addresses and of views of them.
+        m.stores->push(
+            StoreSet{
+                valid: ix.slot_use(u32(i)) == SlotUse.Closed
+                && !slot.bounded
+                && !slot.exposed
+                && slot.size % 8 == 0
+                && slot.size != 0
+                && slot.size <= 32,
+                ..
+            },
+        )
+    }
+    let homes: []InputHome = g.home_rows()
+    if homes.len() != 0 {
+        let read_only: List<bool> = ix.read_only_counted(g, p, inputs)
+        for h, home in homes {
+            if read_only[h] && home.address.index < inputs {
+                m.inputs[usize(home.address.index)] = u32(h)
+            }
+        }
+    }
+    m->collect(g, ix)
+    m->repeated_reads(g, p, ix)
+    return m
+}
+
+/// The instruction defining `v`, as an index into the graph's rows.
+fn (ix: Index).inst_index(g: Graph, v: ValueId) ?usize {
+    let id: ?InstId = ix.defining_inst(g, v)
+    if id == null {
+        return null
+    }
+    return usize(id.index)
+}
+
+// Inlining leaves single-predecessor continuation parameters. Rebuilding
+// will erase them; follow their one argument before comparing observations.
+fn (ix: Index).single_incoming(g: Graph, p: Payloads, value: ValueId) ?ValueId {
+    let d: ?Def = ix.definition(value)
+    if d == null || d.order != 0 || d.block == ENTRY {
+        return null
+    }
+    let preds: []BlockId = ix.preds(d.block)
+    if preds.len() != 1 {
+        return null
+    }
+    let term: Term = g.term_at(preds[0])
+    match term {
+        Term.Jump => return p.values(term.args)[usize(value.index - g.basic(d.block).params.start)]
+        _ => return null
+    }
+}
+
+/// A negative answer needs no memory analysis. Without a load or a
+/// continuation argument, origin leaves a value unchanged.
+pub struct Screen implements WordIdentity {}
+
+pub fn (_: Screen).same(g: Graph, p: Payloads, ix: Index, x: ValueId, y: ValueId) bool {
+    if x == y {
+        return true
+    }
+    if g.lane(x) != g.lane(y) {
+        return false
+    }
+    if g.can_follow(p, ix, x) || g.can_follow(p, ix, y) {
+        return true
+    }
+    let c: ?u64 = ix.constant(g, x)
+    if c == null {
+        return false
+    }
+    return ix.constant(g, y) == c
+}
+
+pub fn (_: Screen).lane(_: Graph, _: Payloads, _: Index, v: ValueId) ValueId {
+    return v
+}
+
+fn (g: Graph).can_follow(p: Payloads, ix: Index, v: ValueId) bool {
+    let op: ?Op = ix.op(g, v)
+    if op != null {
+        match op {
+            Op.Load => return g.lane(v).bytes() == 8
+            _ => return false
+        }
+    }
+    return ix.single_incoming(g, p, v) != null
+}
+
+pub fn (m: Memory).same(g: Graph, p: Payloads, ix: Index, x: ValueId, y: ValueId) bool {
+    if x == y {
+        return true
+    }
+    if g.lane(x) != g.lane(y) {
+        return false
+    }
+    let ox: Origin = m.origin(g, p, ix, x)
+    let oy: Origin = m.origin(g, p, ix, y)
+    match ox {
+        Origin.Lane => {
+            let v: ValueId = ox.value
+            if v == y {
+                return true
+            }
+            match oy {
+                Origin.Lane => {
+                    let w: ValueId = oy.value
+                    if v == w || w == x {
+                        return true
+                    }
+                    let c: ?u64 = ix.constant(g, v)
+                    return c != null && ix.constant(g, w) == c
+                }
+                _ => return false
+            }
+        }
+        Origin.Input => return ox == oy
+    }
+}
+
+/// The value a word holds, followed through its exact reaching store: a
+/// count stored as a literal reads as that literal.
+pub fn (m: Memory).lane(g: Graph, p: Payloads, ix: Index, v: ValueId) ValueId {
+    let o: Origin = m.origin(g, p, ix, v)
+    match o {
+        Origin.Lane => return o.value
+        Origin.Input => return v
+    }
+}
+
+pub fn (m: Memory).origin(g: Graph, p: Payloads, ix: Index, v: ValueId) Origin {
+    var value: ValueId = v
+    for _ in 0..<8 {
+        let at: ?usize = ix.inst_index(g, value)
+        if at == null {
+            let next: ?ValueId = ix.single_incoming(g, p, value)
+            if next == null {
+                break
+            }
+            value = next
+            continue
+        }
+        let i: usize = at
+        let op: Op = g.insts[i].op
+        let pointer: ValueId
+        match op {
+            Op.Load => pointer = op.pointer
+            _ => break
+        }
+        if g.lane(value).bytes() != 8 {
+            break
+        }
+        if m.reaching[i] != NONE {
+            let store: Op = g.insts[usize(m.reaching[i])].op
+            match store {
+                Op.Store => {
+                    let root: ?u32 = ix.slot_root(store.pointer)
+                    if root == null || !m.stores[usize(root)].valid {
+                        break
+                    }
+                    value = store.value
+                    continue
+                }
+                _ => panic("a reaching store that is not a store")
+            }
+        }
+        let word: ?HomeWord = m.stable_word(g, p, ix, pointer, 8)
+        if word != null {
+            return Origin.Input{ word: word }
+        }
+        if m.earlier[i] != NONE {
+            let first: ?ValueId = g.insts[usize(m.earlier[i])].result
+            if first == null {
+                break
+            }
+            value = first
+            continue
+        }
+        let stored: ?ValueId = m.local_store(g, p, ix, value, i, pointer)
+        if stored == null {
+            break
+        }
+        value = stored
+    }
+    return Origin.Lane{ value: value }
+}
+
+/// The read-only input home word that `pointer` addresses, `bytes` wide and
+/// within the home: its address, a constant `PtrAdd` from it, or such an
+/// address kept in a closed cell (a view's binding, before promotion), at
+/// most a few steps away.
+pub fn (m: Memory).stable_word(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    pointer: ValueId,
+    bytes: u32,
+) ?HomeWord {
+    var at: ValueId = pointer
+    var offset: u64 = 0
+    for _ in 0..<8 {
+        let k = usize(at.index)
+        if k < m.inputs.len() && m.inputs[k] != NONE {
+            let h: u32 = m.inputs[k]
+            let home: InputHome = g.home_rows()[usize(h)]
+            // A slice copy's words are its address and its count word, nothing between.
+            if home.slice && offset != 0 && offset != 8 {
+                return null
+            }
+            if offset + u64(bytes) <= u64(home.bytes) {
+                return HomeWord{ home: h, offset: u32(offset) }
+            }
+            return null
+        }
+        let i: ?usize = ix.inst_index(g, at)
+        if i == null {
+            let next: ?ValueId = ix.single_incoming(g, p, at)
+            if next == null {
+                return null
+            }
+            at = next
+            continue
+        }
+        let op: Op = g.insts[i].op
+        match op {
+            Op.PtrAdd => {
+                let c: ?u64 = ix.constant(g, op.pair[1])
+                if c == null {
+                    return null
+                }
+                offset += c
+                at = op.pair[0]
+            }
+            Op.Load => {
+                if m.reaching[i] == NONE {
+                    return null
+                }
+                let store: Op = g.insts[usize(m.reaching[i])].op
+                match store {
+                    Op.Store => {
+                        let root: ?u32 = ix.slot_root(store.pointer)
+                        if root == null || !m.stores[usize(root)].valid {
+                            return null
+                        }
+                        at = store.value
+                    }
+                    _ => return null
+                }
+            }
+            _ => return null
+        }
+    }
+    return null
+}
+
+/// An open descriptor can still feed a private copy: from the last exact
+/// store to its load, require no intervening writes or calls at all. This
+/// fact is about the value loaded, not stability of its home.
+fn (_: Memory).local_store(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    v: ValueId,
+    i: usize,
+    pointer: ValueId,
+) ?ValueId {
+    let root: ?u32 = ix.slot_root(pointer)
+    if root == null {
+        return null
+    }
+    let offset: ?u64 = ix.slot_offset(g, pointer)
+    if offset == null {
+        return null
+    }
+    let size = u64(g.slot_rows()[usize(root)].size)
+    if offset > size || 8 > size - offset {
+        return null
+    }
+    let at: ?Def = ix.definition(v)
+    if at == null {
+        return null
+    }
+    let block: Basic = g.basic(at.block)
+    var stop = usize(block.insts.start)
+    if i >= 8 && i - 8 > stop {
+        stop = i - 8
+    }
+    var j: usize = i
+    for j > stop {
+        j -= 1
+        let op: Op = g.insts[j].op
+        match p.effect_of(op) {
+            Effect.Pure, Effect.Read => continue
+            Effect.Marker, Effect.Call => return null
+            Effect.Write => {
+                match op {
+                    Op.Store => {
+                        if g.lane(op.value).bytes() != 8 {
+                            return null
+                        }
+                        if (
+                            ix.slot_root(op.pointer) == root
+                            && ix.slot_offset(g, op.pointer) == offset
+                        ) {
+                            return op.value
+                        }
+                        return null
+                    }
+                    _ => return null
+                }
+            }
+        }
+    }
+    return null
+}
+
+struct StoreWord {
+    slot: usize,
+    word: usize,
+}
+
+fn (m: mut Memory)->collect(g: Graph, ix: Index) {
+    let insts: []Inst = g.inst_rows()
+    for i, row in insts {
+        let op: Op = row.op
+        match op {
+            Op.Store => {
+                let w: ?StoreWord = m->store_word(g, ix, op.pointer, g.lane(op.value).bytes())
+                if w != null {
+                    if m.stores[w.slot].writer[w.word] == NONE {
+                        m.stores[w.slot].writer[w.word] = u32(i)
+                    } else {
+                        m->invalidate(ix, op.pointer)
+                    }
+                }
+            }
+            Op.MemCopy => {
+                m->invalidate(ix, op.dest)
+                m->invalidate(ix, op.source)
+            }
+            Op.MemFill => m->invalidate(ix, op.dest)
+            _ => {}
+        }
+    }
+    for i, row in insts {
+        let op: Op = row.op
+        let result: ?ValueId = row.result
+        match op {
+            Op.Load => {
+                if result == null {
+                    continue
+                }
+                let w: ?StoreWord = m->store_word(g, ix, op.pointer, g.lane(result).bytes())
+                if w == null {
+                    continue
+                }
+                let writer: u32 = m.stores[w.slot].writer[w.word]
+                if writer == NONE {
+                    m->invalidate(ix, op.pointer)
+                    continue
+                }
+                let at: ?Def = ix.definition(result)
+                // An address may have been defined well before its store. Use
+                // the store's block, not the block that computed its address.
+                m.reaching[i] = writer
+                if at == null || !g.store_dominates(ix, writer, at, u32(i)) {
+                    m->invalidate(ix, op.pointer)
+                }
+            }
+            _ => {}
+        }
+    }
+    for set in m.stores {
+        if set.valid {
+            for w in set.writer {
+                if w != NONE {
+                    m.private_write[usize(w)] = true
+                }
+            }
+        }
+    }
+}
+
+fn (g: Graph).store_dominates(ix: Index, writer: u32, at: Def, load: u32) bool {
+    let b: Basic = g.basic(at.block)
+    if writer >= b.insts.start && writer - b.insts.start < b.insts.count {
+        return writer < load
+    }
+    var parent: BlockId = at.block
+    for _ in 0..<48 {
+        if parent == ENTRY {
+            break
+        }
+        parent = ix.parent(parent)
+        let block: Basic = g.basic(parent)
+        if writer >= block.insts.start && writer - block.insts.start < block.insts.count {
+            return true
+        }
+    }
+    return false
+}
+
+fn (m: mut Memory)->store_word(g: Graph, ix: Index, pointer: ValueId, bytes: u32) ?StoreWord {
+    let id: ?u32 = ix.slot_root(pointer)
+    if id == null || !m.stores[usize(id)].valid {
+        return null
+    }
+    let offset: u64 = ix.slot_offset(g, pointer) ?? u64.MAX
+    if bytes == 8 && offset % 8 == 0 && offset < u64(g.slot_rows()[usize(id)].size) {
+        return StoreWord{ slot: usize(id), word: usize(offset / 8) }
+    }
+    m.stores[usize(id)].valid = false
+    return null
+}
+
+fn (m: mut Memory)->invalidate(ix: Index, pointer: ValueId) {
+    let id: ?u32 = ix.slot_root(pointer)
+    if id != null {
+        m.stores[usize(id)].valid = false
+    }
+}
+
+/// A word read through a pointer no slot roots, `offset` bytes past `root`
+/// (a value that is not a constant `PtrAdd`), and the first read of it in
+/// the current run.
+struct Word {
+    root: ValueId,
+    offset: u64,
+    first: u32,
+}
+
+struct Place implements std::Equality {
+    root: ValueId,
+    offset: u64,
+}
+
+/// A word a receipt or check reads, by load `first`, and whether another
+/// load reads it too.
+struct Read {
+    word: Place,
+    first: ValueId,
+    again: bool = false,
+}
+
+fn (g: Graph).word_at(ix: Index, pointer: ValueId) ?Place {
+    if ix.slot_root(pointer) != null {
+        return null
+    }
+    var at: ValueId = pointer
+    var offset: u64 = 0
+    for _ in 0..<8 {
+        let op: ?Op = ix.op(g, at)
+        match op {
+            Op.PtrAdd => {
+                let c: ?u64 = ix.constant(g, op.pair[1])
+                if c == null {
+                    return Place{ root: at, offset: offset }
+                }
+                offset = offset +% c
+                at = op.pair[0]
+            }
+            null, _ => return Place{ root: at, offset: offset }
+        }
+    }
+    return null
+}
+
+fn (g: Graph).note_read(ix: Index, reads: mut List<Read>, v: ValueId) {
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.Load => {
+            if g.lane(v).bytes() != 8 {
+                return
+            }
+            let word: ?Place = g.word_at(ix, op.pointer)
+            if word == null {
+                return
+            }
+            for k in 0..<reads.len() {
+                if reads[k].word == word {
+                    if reads[k].first != v {
+                        reads[k].again = true
+                    }
+                    return
+                }
+            }
+            if reads.len() < MAX_TRACKED {
+                reads->push(Read{ word: word, first: v, .. })
+            }
+        }
+        null, _ => {}
+    }
+}
+
+fn contains(words: []Place, word: Place) bool {
+    for w in words {
+        if w == word {
+            return true
+        }
+    }
+    return false
+}
+
+/// A load of a receipt's count or items word repeats an earlier one of the
+/// same word, the same root at the same offset, when that load runs first on
+/// its single-predecessor chain (each block from the earlier load's to the
+/// later's has one predecessor, the block before) and nothing between can
+/// write the word: only pure operations, reads, stores into a closed slot or
+/// to other bytes from the same root, and stores into an item of the list or
+/// slice whose count or items pointer the word is (`item_store`). A call, a
+/// lifetime marker, a copy, a fill or any other store ends every run.
+/// Discovery and the verifier read the same table, a function of the graph
+/// alone.
+fn (m: mut Memory)->repeated_reads(g: Graph, p: Payloads, ix: Index) {
+    // The descriptor words that receipts and checks read through a pointer
+    // more than once, by different loads: only those reads are worth
+    // relating.
+    var reads = List<Read>.new()
+    for item in g.item_rows() {
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Descriptor => {}
+            _ => continue
+        }
+        let term: ?Term = g.basic(item.guard).term
+        match term {
+            Term.Check => {
+                let pred: Predicate = p.check(term.pred)
+                match pred {
+                    Predicate.Index => g.note_read(ix, mut reads, pred.pair[1])
+                    _ => {}
+                }
+            }
+            null, _ => {}
+        }
+        let address: ?Op = ix.op(g, item.pointer)
+        match address {
+            Op.PtrAdd => g.note_read(ix, mut reads, address.pair[0])
+            null, _ => {}
+        }
+    }
+    for b in ix.rpo() {
+        let term: Term = g.term_at(b)
+        match term {
+            Term.Check => {
+                let pred: Predicate = p.check(term.pred)
+                match pred {
+                    Predicate.Index => g.note_read(ix, mut reads, pred.pair[1])
+                    Predicate.Slice => g.note_read(ix, mut reads, pred.bounds.count)
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    var tracked = List<Place>.new()
+    for r in reads {
+        if r.again {
+            tracked->push(r.word)
+        }
+    }
+    if tracked.len() == 0 {
+        return
+    }
+    // A store into an item keeps a word only with both its receipt's words
+    // in the current runs (`item_store`): follow a repeated word's partner
+    // too.
+    for item in g.item_rows() {
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Descriptor => {
+                let base: ?Place = g.word_at(ix, backing.base)
+                if base == null {
+                    continue
+                }
+                let count = Place{ root: base.root, offset: base.offset +% u64(backing.count) }
+                let items = Place{ root: base.root, offset: base.offset +% u64(backing.items) }
+                let has_count: bool = contains(tracked[0..<tracked.len()], count)
+                let has_items: bool = contains(tracked[0..<tracked.len()], items)
+                if has_count == has_items || tracked.len() == MAX_TRACKED {
+                    continue
+                }
+                if has_count {
+                    tracked->push(items)
+                } else {
+                    tracked->push(count)
+                }
+            }
+            _ => {}
+        }
+    }
+    // Per value, the descriptor receipt naming it as an item's address.
+    var receipt = List<u32>.filled(g.lanes.len(), NONE)
+    for k, item in g.item_rows() {
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Descriptor => receipt[usize(item.pointer.index)] = u32(k)
+            _ => {}
+        }
+    }
+    // Each block's run at its end: a range of `saved`.
+    var ends = List<Run<Word>>.filled(g.blocks.len(), Run<Word>{ .. })
+    var saved = List<Word>.new()
+    var words = List<Word>.new()
+    for b in ix.rpo() {
+        words->clear()
+        let preds: []BlockId = ix.preds(b)
+        if preds.len() == 1 {
+            let end: Run<Word> = ends[usize(preds[0].index)]
+            for k in usize(end.start)..<end.end() {
+                words->push(saved[k])
+            }
+        }
+        let basic: Basic = g.basic(b)
+        for i in usize(basic.insts.start)..<basic.insts.end() {
+            let row: Inst = g.insts[i]
+            let op: Op = row.op
+            match op {
+                Op.Load => {
+                    if row.result == null || g.lane(row.result).bytes() != 8 {
+                        continue
+                    }
+                    let at: ?Place = g.word_at(ix, op.pointer)
+                    if at == null || !contains(tracked[0..<tracked.len()], at) {
+                        continue
+                    }
+                    var seen = false
+                    for w in words {
+                        if w.root == at.root && w.offset == at.offset {
+                            m.earlier[i] = w.first
+                            seen = true
+                            break
+                        }
+                    }
+                    if !seen {
+                        if words.len() == MAX_WORDS {
+                            words->remove_at(0)
+                        }
+                        words->push(Word{ root: at.root, offset: at.offset, first: u32(i) })
+                    }
+                }
+                Op.Store => {
+                    if words.len() != 0 {
+                        m.store_over(
+                            g,
+                            p,
+                            ix,
+                            mut words,
+                            op.pointer,
+                            g.lane(op.value).bytes(),
+                            receipt[0..<receipt.len()],
+                        )
+                    }
+                }
+                _ => {
+                    match p.effect_of(op) {
+                        Effect.Pure, Effect.Read => {}
+                        _ => words->clear()
+                    }
+                }
+            }
+        }
+        if words.len() != 0 {
+            ends[usize(b.index)] = Run<Word>{ start: u32(saved.len()), count: u32(words.len()) }
+            saved->append(words[0..<words.len()])
+        }
+    }
+}
+
+struct ItemRuns {
+    count: u32,
+    items: u32,
+}
+
+/// Drop the words a store of `bytes` at `pointer` may write.
+fn (m: Memory).store_over(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    words: mut List<Word>,
+    pointer: ValueId,
+    bytes: u32,
+    receipt: []u32,
+) {
+    // A closed slot's address stays in its own projections: no root of a
+    // word can reach it.
+    let slot: ?u32 = ix.slot_root(pointer)
+    if slot != null && ix.slot_use(slot) != SlotUse.Escaping {
+        return
+    }
+    let to: ?Place = g.word_at(ix, pointer)
+    let item: ?ItemRuns = m.item_store(g, p, ix, words[0..<words.len()], pointer, bytes, receipt)
+    var keep: usize = 0
+    for k in 0..<words.len() {
+        let w: Word = words[k]
+        var apart = false
+        if item != null {
+            apart = item.count == w.first || item.items == w.first
+        }
+        if !apart && to != null {
+            apart = (
+                to.root == w.root
+                && math::max(to.offset, w.offset) < (u64(1) << 62)
+                && (to.offset + u64(bytes) <= w.offset || w.offset + 8 <= to.offset)
+            )
+        }
+        if !apart {
+            continue
+        }
+        words[keep] = w
+        keep += 1
+    }
+    words->keep_first(keep)
+}
+
+/// A store of `bytes` at `pointer` inside one item of a list or slice (a
+/// constant offset into the address a descriptor receipt checked, within its
+/// stride), whose count and items pointer the receipt read as words of the
+/// current runs: the first reads of those runs, which the store leaves. The
+/// item lies in the backing those words name now, which never holds the
+/// descriptor itself.
+fn (m: Memory).item_store(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    words: []Word,
+    pointer: ValueId,
+    bytes: u32,
+    receipt: []u32,
+) ?ItemRuns {
+    var at: ValueId = pointer
+    var offset: u64 = 0
+    var found: u32 = NONE
+    for _ in 0..<8 {
+        if receipt[usize(at.index)] != NONE {
+            found = receipt[usize(at.index)]
+            break
+        }
+        let op: ?Op = ix.op(g, at)
+        match op {
+            Op.PtrAdd => {
+                let c: ?u64 = ix.constant(g, op.pair[1])
+                if c == null {
+                    return null
+                }
+                offset = offset +% c
+                at = op.pair[0]
+            }
+            null, _ => return null
+        }
+    }
+    if found == NONE {
+        return null
+    }
+    let item: ItemBounds = g.item_rows()[usize(found)]
+    if offset >= u64(item.stride) || u64(bytes) > u64(item.stride) - offset {
+        return null
+    }
+    let term: ?Term = g.basic(item.guard).term
+    let count_word: ValueId
+    match term {
+        Term.Check => {
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Index => count_word = pred.pair[1]
+                _ => return null
+            }
+        }
+        null, _ => return null
+    }
+    let address: ?Op = ix.op(g, item.pointer)
+    let items_word: ValueId
+    match address {
+        Op.PtrAdd => items_word = address.pair[0]
+        null, _ => return null
+    }
+    let backing: Backing = item.backing
+    match backing {
+        Backing.Descriptor => {
+            let base: ?Place = g.word_at(ix, backing.base)
+            if base == null {
+                return null
+            }
+            let count: ?u32 = m.run_of(
+                g,
+                ix,
+                words,
+                base.root,
+                base.offset +% u64(backing.count),
+                count_word,
+            )
+            if count == null {
+                return null
+            }
+            let items: ?u32 = m.run_of(
+                g,
+                ix,
+                words,
+                base.root,
+                base.offset +% u64(backing.items),
+                items_word,
+            )
+            if items == null {
+                return null
+            }
+            return ItemRuns{ count: count, items: items }
+        }
+        _ => return null
+    }
+}
+
+/// The run of the word at `root` and `offset` whose read `v` is.
+fn (m: Memory).run_of(
+    g: Graph,
+    ix: Index,
+    words: []Word,
+    root: ValueId,
+    offset: u64,
+    v: ValueId,
+) ?u32 {
+    let i: ?usize = ix.inst_index(g, v)
+    if i == null {
+        return null
+    }
+    var first = u32(i)
+    if m.earlier[i] != NONE {
+        first = m.earlier[i]
+    }
+    for w in words {
+        if w.root == root && w.offset == offset && w.first == first {
+            return first
+        }
+    }
+    return null
+}
+
+/// Whether a store instruction writes a closed descriptor slot only.
+pub fn (m: Memory).writes_privately(i: usize) bool {
+    return m.private_write[i]
+}
+
+/// The exact reaching store of load `i`, if any.
+pub fn (m: Memory).reaching_store(i: usize) ?usize {
+    if m.reaching[i] == NONE {
+        return null
+    }
+    return usize(m.reaching[i])
+}
+
+/// Per input home, whether each of its words holds one value for the whole
+/// call and stays readable from entry to exit, with the use counts of an
+/// analysed index: a by-value slice copy the body only reads, or a read-only
+/// view or place formal the body writes nothing through.
+pub fn (ix: Index).read_only_counted(g: Graph, p: Payloads, inputs: u32) List<bool> {
+    if !ix.analysed {
+        return ix.read_only_inputs(g, p)
+    }
+    let homes: []InputHome = g.home_rows()
+    var ok = List<bool>.new()
+    var slices = false
+    var views = false
+    for home in homes {
+        let yes: bool = (home.slice && home.bytes >= 16) || home.view
+        ok->push(yes)
+        slices = slices || (yes && home.slice)
+        views = views || (yes && home.view)
+    }
+    if views {
+        ix.counted_view_uses(g, p, mut ok)
+    }
+    if slices {
+        ix.counted_uses(g, inputs, mut ok)
+    }
+    return ok
+}
+
+/// The admitted uses of a view home's address and of the pointers derived
+/// from it are all their uses: loads through them, stored values, copy
+/// sources, private call arguments, returned values and receipt bases.
+fn (ix: Index).counted_view_uses(g: Graph, p: Payloads, ok: mut List<bool>) {
+    let homes: []InputHome = g.home_rows()
+    var home = List<u32>.filled(g.lanes.len(), NONE)
+    // Admitted uses, all uses.
+    var admitted = List<u64>.filled(homes.len(), 0)
+    var all = List<u64>.filled(homes.len(), 0)
+    for h, input in homes {
+        if ok[h] && input.view {
+            home[usize(input.address.index)] = u32(h)
+            all[h] = u64(ix.uses(input.address))
+        }
+    }
+    var args = List<ValueId>.new()
+    for b in ix.rpo() {
+        let basic: Basic = g.basic(b)
+        for i in usize(basic.insts.start)..<basic.insts.end() {
+            let row: Inst = g.insts[i]
+            let op: Op = row.op
+            args->clear()
+            match op {
+                Op.PtrAdd => {
+                    let h: u32 = home[usize(op.pair[0].index)]
+                    if h != NONE && row.result != null {
+                        home[usize(row.result.index)] = h
+                        admitted[usize(h)] += 1
+                        all[usize(h)] += u64(ix.uses(row.result))
+                    }
+                }
+                Op.Load => args->push(op.pointer)
+                Op.Store => args->push(op.value)
+                Op.MemCopy => args->push(op.source)
+                Op.Call => args->append(p.values(p.call(op.call).args))
+                Op.CallIndirect => args->append(p.values(p.call(op.call).args))
+                _ => {}
+            }
+            for v in args {
+                let h: u32 = home[usize(v.index)]
+                if h != NONE {
+                    admitted[usize(h)] += 1
+                }
+            }
+        }
+        let term: Term = g.term_at(b)
+        match term {
+            Term.Ret => {
+                let v: ?ValueId = term.value
+                if v != null && home[usize(v.index)] != NONE {
+                    admitted[usize(home[usize(v.index)])] += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    for item in g.item_rows() {
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Descriptor => {
+                let h: u32 = home[usize(backing.base.index)]
+                if h != NONE {
+                    admitted[usize(h)] += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    for h, input in homes {
+        if ok[h] && input.view {
+            ok[h] = admitted[h] == all[h]
+        }
+    }
+}
+
+/// With use counts: every use of a slice home's address is a load within
+/// its extent, its count word's projection or a receipt's base, and every
+/// use of that projection a load.
+fn (ix: Index).counted_uses(g: Graph, inputs: u32, ok: mut List<bool>) {
+    let homes: []InputHome = g.home_rows()
+    // Homes are inputs: the slice copy each input value addresses.
+    var slice_of = List<u32>.filled(usize(inputs), NONE)
+    for h, home in homes {
+        if ok[h] && home.slice && home.address.index < inputs {
+            slice_of[usize(home.address.index)] = u32(h)
+        }
+    }
+    // Admitted uses, projected loads, projection uses.
+    var admitted = List<u32>.filled(homes.len(), 0)
+    var projected = List<u32>.filled(homes.len(), 0)
+    var projections = List<u32>.filled(homes.len(), 0)
+    for row in g.inst_rows() {
+        let op: Op = row.op
+        match op {
+            Op.Load => {
+                let via: ?Op = ix.op(g, op.pointer)
+                let pointer: ValueId
+                let offset: u32
+                if via == null {
+                    pointer = op.pointer
+                    offset = 0
+                } else {
+                    match via {
+                        Op.PtrAdd => {
+                            if ix.constant(g, via.pair[1]) != 8 {
+                                continue
+                            }
+                            pointer = via.pair[0]
+                            offset = 8
+                        }
+                        _ => continue
+                    }
+                }
+                let h: u32 = slice_home(slice_of[0..<slice_of.len()], pointer)
+                if h == NONE {
+                    continue
+                }
+                let hi = usize(h)
+                if row.result != null && g.lane(row.result).bytes() > homes[hi].bytes - offset {
+                    ok[hi] = false
+                }
+                if offset != 0 {
+                    projected[hi] += 1
+                } else {
+                    admitted[hi] += 1
+                }
+            }
+            Op.PtrAdd => {
+                let h: u32 = slice_home(slice_of[0..<slice_of.len()], op.pair[0])
+                if h != NONE {
+                    let hi = usize(h)
+                    if ix.constant(g, op.pair[1]) != 8 {
+                        ok[hi] = false
+                    }
+                    admitted[hi] += 1
+                    if row.result != null {
+                        projections[hi] += ix.uses(row.result)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for item in g.item_rows() {
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Descriptor => {
+                let h: u32 = slice_home(slice_of[0..<slice_of.len()], backing.base)
+                if h != NONE {
+                    admitted[usize(h)] += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    for h, home in homes {
+        if ok[h] && home.slice {
+            ok[h] = admitted[h] == ix.uses(home.address) && projected[h] == projections[h]
+        }
+    }
+}
+
+fn slice_home(slice_of: []u32, v: ValueId) u32 {
+    if usize(v.index) < slice_of.len() {
+        return slice_of[usize(v.index)]
+    }
+    return NONE
+}

@@ -1,0 +1,742 @@
+//! Write a pass's output: a new graph version from the input and the edits
+//! the pass decided on it. Blocks are created first, in reverse postorder of
+//! the reachable ones with their final parameters, then filled with
+//! instructions whose operands go through an old → new value map. Slots and
+//! item-bounds receipts are carried over with remapped IDs. Both versions
+//! share the body's payload store: an unchanged run is named again, a
+//! changed one appended.
+
+import std
+
+const UNSET_ID: u32 = u32.MAX
+
+/// What becomes of one instruction of the input.
+pub enum Action implements std::Equality {
+    Keep,
+    /// Not emitted: unused, or its block is gone.
+    Drop,
+    /// Not emitted: its result is another value of the input, available
+    /// wherever this one was used.
+    Value {
+        value: ValueId,
+    },
+    /// Emitted as another operation of the same result type, in input IDs:
+    /// the one at this index of the pass's list.
+    Rewrite {
+        op: u32,
+    },
+    /// Convert a u64 fitting in i64 to float via signed conversion.
+    SignedFloat {
+        value: ValueId,
+    },
+}
+
+/// Remapping a value and a block of one graph version to another's.
+pub interface Remap {
+    fn (m: Self).value(v: ValueId) ValueId
+    fn (m: Self).block(b: BlockId) BlockId
+}
+
+/// `op` with each value it names inline passed through `m.value` and each
+/// block through `m.block`. Payload runs (call arguments) and slots are
+/// kept as they are.
+pub fn (op: Op).map_inline(m: Remap) Op {
+    match op {
+        Op.PtrAdd => return Op.PtrAdd{ pair: [m.value(op.pair[0]), m.value(op.pair[1])] }
+        Op.Load => return Op.Load{ pointer: m.value(op.pointer) }
+        Op.Store => return Op.Store{ pointer: m.value(op.pointer), value: m.value(op.value) }
+        Op.MemCopy => {
+            return Op.MemCopy{
+                dest: m.value(op.dest),
+                source: m.value(op.source),
+                bytes: op.bytes,
+                snapshot: op.snapshot,
+            }
+        }
+        Op.MemFill => {
+            return Op.MemFill{ dest: m.value(op.dest), byte: m.value(op.byte), bytes: op.bytes }
+        }
+        Op.CallIndirect => return Op.CallIndirect{ code: m.value(op.code), call: op.call }
+        Op.Select => {
+            return Op.Select{ cond: m.value(op.cond), yes: m.value(op.yes), no: m.value(op.no) }
+        }
+        Op.CallLane => return Op.CallLane{ call: m.value(op.call), lane: op.lane }
+        Op.Convert => return Op.Convert{ value: m.value(op.value) }
+        Op.NumericConvert => {
+            let at: ?BlockId = op.checked_at
+            let checked: ?BlockId
+            if at != null {
+                checked = m.block(at)
+            } else {
+                checked = null
+            }
+            return Op.NumericConvert{ value: m.value(op.value), checked_at: checked }
+        }
+        Op.Bitcast => return Op.Bitcast{ value: m.value(op.value) }
+        Op.FloatSqrt => return Op.FloatSqrt{ value: m.value(op.value) }
+        Op.ByteSwap => return Op.ByteSwap{ value: m.value(op.value) }
+        Op.Arithmetic => {
+            let checked_at: ?BlockId = op.checked_at
+            let overflow_at: ?BlockId = op.overflow_at
+            let checked: ?BlockId
+            if checked_at != null {
+                checked = m.block(checked_at)
+            } else {
+                checked = null
+            }
+            let overflow: ?BlockId
+            if overflow_at != null {
+                overflow = m.block(overflow_at)
+            } else {
+                overflow = null
+            }
+            return Op.Arithmetic{
+                kind: op.kind,
+                pair: [m.value(op.pair[0]), m.value(op.pair[1])],
+                checked_at: checked,
+                overflow_at: overflow,
+            }
+        }
+        Op.Compare => {
+            return Op.Compare{ kind: op.kind, pair: [m.value(op.pair[0]), m.value(op.pair[1])] }
+        }
+        _ => return op
+    }
+}
+
+/// The blocks of the output, from the terminators the pass decided.
+pub struct Layout {
+    /// Input blocks reachable through the decided terminators, in reverse
+    /// postorder: `post[first..]`.
+    post: List<BlockId> = List<BlockId>.new(),
+    first: usize = 0,
+    /// Per input block: reached through the decided terminators.
+    reach: List<bool> = List<bool>.new(),
+    /// Per input block: emitted at the end of its only predecessor, whose
+    /// decided terminator is a jump to it.
+    joined: List<bool> = List<bool>.new(),
+    pub merges: u32 = 0,
+    stack: List<LayoutFrame> = List<LayoutFrame>.new(),
+    preds: List<u32> = List<u32>.new(),
+}
+
+struct LayoutFrame {
+    block: BlockId,
+    next: u32 = 0,
+}
+
+pub fn Layout.new() Layout {
+    return Layout{ .. }
+}
+
+pub fn (l: Layout).rpo() []BlockId in l {
+    return l.post[l.first..<l.post.len()]
+}
+
+pub fn (l: Layout).reached(b: BlockId) bool {
+    return l.reach[usize(b.index)]
+}
+
+pub fn (l: Layout).merged(b: BlockId) bool {
+    return l.joined[usize(b.index)]
+}
+
+/// Lay out the blocks `terms` reach: the decided terminator of every
+/// reachable input block in input IDs, null for blocks the pass did not
+/// reach. With `merge`, a block whose only predecessor jumps to it joins
+/// that predecessor.
+pub fn (l: mut Layout)->compute(p: Payloads, terms: []?Term, merge: bool) {
+    let count: usize = terms.len()
+    l.reach = List<bool>.filled(count, false)
+    l.joined = List<bool>.filled(count, false)
+    l.post = List<BlockId>.filled(count, ENTRY)
+    l.stack->clear()
+    l.merges = 0
+    var first: usize = count
+    l.stack->push(LayoutFrame{ block: ENTRY, .. })
+    l.reach[0] = true
+    for l.stack.len() != 0 {
+        let top: usize = l.stack.len() - 1
+        let frame: LayoutFrame = l.stack[top]
+        let term: ?Term = terms[usize(frame.block.index)]
+        if term == null {
+            panic("a reached block without a decided terminator")
+        }
+        let to: ?BlockId = p.successor(term, frame.next)
+        if to != null {
+            l.stack[top].next += 1
+            if l.reach[usize(to.index)] {
+                continue
+            }
+            l.reach[usize(to.index)] = true
+            l.stack->push(LayoutFrame{ block: to, .. })
+        } else {
+            l.stack->pop()
+            first -= 1
+            l.post[first] = frame.block
+        }
+    }
+    l.first = first
+    if !merge {
+        return
+    }
+    l.preds = List<u32>.filled(count, 0)
+    for k in l.first..<count {
+        let term: ?Term = terms[usize(l.post[k].index)]
+        var e: u32 = 0
+        for let to = p.successor(term ?? Term.Ret{ value: null }, e) {
+            l.preds[usize(to.index)] += 1
+            e += 1
+        }
+    }
+    for k in l.first..<count {
+        let b: BlockId = l.post[k]
+        let term: ?Term = terms[usize(b.index)]
+        match term {
+            Term.Jump => {
+                let to: BlockId = term.to
+                if to != b && to != ENTRY && l.preds[usize(to.index)] == 1 {
+                    l.joined[usize(to.index)] = true
+                    l.merges += 1
+                }
+            }
+            null, _ => {}
+        }
+    }
+}
+
+/// An old → new value and block map, `UNSET` where none is bound yet.
+pub struct Remapping implements Remap {
+    values: List<ValueId> = List<ValueId>.new(),
+    blocks: List<BlockId> = List<BlockId>.new(),
+}
+
+pub fn (m: Remapping).value(v: ValueId) ValueId {
+    let out: ValueId = m.values[usize(v.index)]
+    if out.index == UNSET_ID {
+        panic("a value used before the rebuild bound it")
+    }
+    return out
+}
+
+pub fn (m: Remapping).block(b: BlockId) BlockId {
+    let out: BlockId = m.blocks[usize(b.index)]
+    if out.index == UNSET_ID {
+        panic("a block used before the rebuild placed it")
+    }
+    return out
+}
+
+/// The new value bound to `v`, if any.
+pub fn (m: Remapping).bound(v: ValueId) ?ValueId {
+    let out: ValueId = m.values[usize(v.index)]
+    if out.index == UNSET_ID {
+        return null
+    }
+    return out
+}
+
+fn (p: mut Payloads)->map_values(run: Run<ValueId>, m: Remapping) Run<ValueId> {
+    var same = true
+    for v in p.values(run) {
+        if m.value(v) != v {
+            same = false
+            break
+        }
+    }
+    if same {
+        return run
+    }
+    var out = List<ValueId>.new()
+    for v in p.values(run) {
+        out->push(m.value(v))
+    }
+    return p->add_values(out[0..<out.len()])
+}
+
+fn (p: mut Payloads)->map_targets(run: Run<BlockId>, m: Remapping) Run<BlockId> {
+    var same = true
+    for b in p.edges(run) {
+        if m.block(b) != b {
+            same = false
+            break
+        }
+    }
+    if same {
+        return run
+    }
+    var out = List<BlockId>.new()
+    for b in p.edges(run) {
+        out->push(m.block(b))
+    }
+    return p->add_targets(out[0..<out.len()])
+}
+
+fn (p: mut Payloads)->map_call(id: CallId, m: Remapping) CallId {
+    let row: CallRow = p.call(id)
+    let args: Run<ValueId> = p->map_values(row.args, m)
+    if args == row.args {
+        return id
+    }
+    return p->add_call(
+        CallRow{ callee: row.callee, args: args, prototype: row.prototype, site: row.site },
+    )
+}
+
+fn (bounds: SliceCheck).mapped(m: Remap) SliceCheck {
+    let start: ?ValueId = bounds.start
+    let end: ?ValueId = bounds.end
+    let s: ?ValueId
+    if start != null {
+        s = m.value(start)
+    } else {
+        s = null
+    }
+    let e: ?ValueId
+    if end != null {
+        e = m.value(end)
+    } else {
+        e = null
+    }
+    return SliceCheck{
+        count: m.value(bounds.count),
+        start: s,
+        end: e,
+        stop: m.value(bounds.stop),
+        inclusive: bounds.inclusive,
+    }
+}
+
+/// A check predicate's operands through `m`.
+pub fn (pred: Predicate).mapped(m: Remap) Predicate {
+    match pred {
+        Predicate.Fits => {
+            return Predicate.Fits{
+                kind: pred.kind,
+                pair: [m.value(pred.pair[0]), m.value(pred.pair[1])],
+            }
+        }
+        Predicate.Nonzero => return Predicate.Nonzero{ value: m.value(pred.value) }
+        Predicate.Conversion => {
+            return Predicate.Conversion{ value: m.value(pred.value), to: pred.to }
+        }
+        Predicate.UnsignedLimit => {
+            return Predicate.UnsignedLimit{ value: m.value(pred.value), bound: pred.bound }
+        }
+        Predicate.Index => {
+            return Predicate.Index{ pair: [m.value(pred.pair[0]), m.value(pred.pair[1])] }
+        }
+        Predicate.Slice => return Predicate.Slice{ bounds: pred.bounds.mapped(m) }
+        Predicate.ByteOrder => {
+            return Predicate.ByteOrder{ count: m.value(pred.count), width: pred.width }
+        }
+    }
+}
+
+fn (reason: PanicReason).mapped(m: Remap) PanicReason {
+    match reason {
+        PanicReason.Dynamic => return PanicReason.Dynamic{ address: m.value(reason.address) }
+        PanicReason.Index => {
+            return PanicReason.Index{ pair: [m.value(reason.pair[0]), m.value(reason.pair[1])] }
+        }
+        PanicReason.Slice => return PanicReason.Slice{ bounds: reason.bounds.mapped(m) }
+        PanicReason.ByteOrder => {
+            return PanicReason.ByteOrder{ count: m.value(reason.count), width: reason.width }
+        }
+        _ => return reason
+    }
+}
+
+/// `op` in the output's IDs: values and blocks through `m`, a changed call
+/// argument run appended as a new call row.
+pub fn (p: mut Payloads)->map_op(op: Op, m: Remapping) Op {
+    let inline: Op = op.map_inline(m)
+    match inline {
+        Op.CallIndirect => {
+            return Op.CallIndirect{ code: inline.code, call: p->map_call(inline.call, m) }
+        }
+        Op.RuntimeCall => return Op.RuntimeCall{ call: p->map_call(inline.call, m) }
+        Op.ForeignCall => return Op.ForeignCall{ call: p->map_call(inline.call, m) }
+        Op.Call => return Op.Call{ call: p->map_call(inline.call, m) }
+        _ => return inline
+    }
+}
+
+/// `term` in the output's IDs: its operands, edge arguments, successors,
+/// check predicate and panic operands.
+pub fn (p: mut Payloads)->map_term(term: Term, m: Remapping) Term {
+    match term {
+        Term.Jump => return Term.Jump{ to: m.block(term.to), args: p->map_values(term.args, m) }
+        Term.Branch => {
+            return Term.Branch{
+                cond: m.value(term.cond),
+                yes: m.block(term.yes),
+                no: m.block(term.no),
+            }
+        }
+        Term.Switch => {
+            return Term.Switch{
+                value: m.value(term.value),
+                keys: term.keys,
+                targets: p->map_targets(term.targets, m),
+            }
+        }
+        Term.Check => {
+            let pred: Predicate = p.check(term.pred)
+            let mapped: Predicate = pred.mapped(m)
+            var id: CheckId = term.pred
+            if mapped != pred {
+                id = p->add_check(mapped)
+            }
+            return Term.Check{
+                pred: id,
+                success: m.block(term.success),
+                failure: m.block(term.failure),
+                fatal: term.fatal,
+            }
+        }
+        Term.Ret => {
+            let value: ?ValueId = term.value
+            if value == null {
+                return term
+            }
+            return Term.Ret{ value: m.value(value) }
+        }
+        Term.RetLanes => return Term.RetLanes{ values: p->map_values(term.values, m) }
+        Term.Panic => {
+            let row: PanicRow = p.panic_payload(term.payload)
+            let reason: PanicReason = row.reason.mapped(m)
+            if reason == row.reason {
+                return term
+            }
+            return Term.Panic{ payload: p->add_panic(PanicRow{ site: row.site, reason: reason }) }
+        }
+    }
+}
+
+fn (item: ItemBounds).mapped(m: Remapping) ItemBounds {
+    let backing: Backing = item.backing
+    var out: Backing = backing
+    match backing {
+        Backing.Array => {}
+        Backing.Descriptor => {
+            out = Backing.Descriptor{
+                base: m.value(backing.base),
+                count: backing.count,
+                items: backing.items,
+            }
+        }
+        Backing.Lanes => {
+            out = Backing.Lanes{ items: m.value(backing.items), count: m.value(backing.count) }
+        }
+    }
+    return ItemBounds{
+        pointer: m.value(item.pointer),
+        guard: m.block(item.guard),
+        stride: item.stride,
+        backing: out,
+    }
+}
+
+/// Shared emission: one value/block map for original IDs. A pass can also
+/// introduce values (parameters or instructions) in output IDs directly.
+pub struct Rewriter {
+    pub g: Graph,
+    pub m: Remapping = Remapping{ .. },
+    /// Old slot → new slot when the pass keeps only some slots; empty when
+    /// it keeps them all.
+    slots: List<SlotId> = List<SlotId>.new(),
+}
+
+/// Start writing the output into `out`, from `old` and its signature's
+/// `inputs`. `keep_slots`, when not empty, says which of `old`'s slots stay.
+pub fn Rewriter.start(out: own Graph, old: Graph, inputs: u32, keep_slots: []bool) Rewriter {
+    var w = Rewriter{ g: own out, .. }
+    w.g->start(old.lanes[0..<usize(inputs)])
+    w.g.sanitizer = old.sanitizer
+    w.g.trace = old.trace
+    w.g.checked = old.checked
+    w.g.compact_copies = old.compact_copies
+    // Input homes are the signature's, kept by every version; projections
+    // and access lines are lowering's only, and snapshot copies stay whole
+    // only until the first rewrite.
+    w.g.homes->append(old.home_rows())
+    if keep_slots.len() != 0 {
+        for i, yes in keep_slots {
+            if !yes {
+                w.slots->push(SlotId{ index: UNSET_ID })
+                continue
+            }
+            w.slots->push(w.g->add_slot(old.slots[i]))
+        }
+    } else {
+        w.g.slots->append(old.slot_rows())
+    }
+    w.m.values = List<ValueId>.filled(old.lanes.len(), ValueId{ index: UNSET_ID })
+    w.m.blocks = List<BlockId>.filled(old.blocks.len(), BlockId{ index: UNSET_ID })
+    for i in 0..<usize(inputs) {
+        w.m.values[i] = ValueId{ index: u32(i) }
+    }
+    return w
+}
+
+/// Create the output block for input block `b`, with its parameters and
+/// `extra` new ones after them.
+pub fn (w: mut Rewriter)->add_block(old: Graph, b: BlockId, extra: []Lane) {
+    let params: Run<ValueId> = old.basic(b).params
+    let block: BlockId
+    if b != ENTRY {
+        var lanes = List<Lane>.new()
+        lanes->append(old.lanes[usize(params.start)..<params.end()])
+        lanes->append(extra)
+        block = w.g->block_with(lanes[0..<lanes.len()])
+    } else {
+        block = ENTRY
+    }
+    w.m.blocks[usize(b.index)] = block
+    let start: u32 = w.g.basic(block).params.start
+    for k in 0..<params.count {
+        w.m.values[usize(params.start + k)] = ValueId{ index: start + k }
+    }
+}
+
+/// Emit `op` (in input IDs) for the input instruction with `result`.
+pub fn (w: mut Rewriter)->write(old: Graph, p: mut Payloads, result: ?ValueId, op: Op) {
+    var row: Op = p->map_op(op, w.m)
+    if w.slots.len() != 0 {
+        match row {
+            Op.SlotAddr => row = Op.SlotAddr{ slot: w.slot(row.slot) }
+            Op.Lifetime => row = Op.Lifetime{ slot: w.slot(row.slot), live: row.live }
+            _ => {}
+        }
+    }
+    if result == null {
+        w.g->effect(row)
+        return
+    }
+    let value: ValueId = w.g->emit(old.lane(result), row)
+    w->bind(result, value)
+}
+
+fn (w: Rewriter).slot(old: SlotId) SlotId {
+    let out: SlotId = w.slots[usize(old.index)]
+    if out.index == UNSET_ID {
+        panic("a dropped slot is still used")
+    }
+    return out
+}
+
+pub fn (w: mut Rewriter)->bind(old: ValueId, new: ValueId) {
+    w.m.values[usize(old.index)] = new
+}
+
+/// End the current block with `term` (in input IDs). `args` are extra
+/// parameters' operands, in output IDs, by successor. Only a jump carries
+/// values; other edges with arguments get private jumps.
+pub fn (w: mut Rewriter)->end(p: mut Payloads, term: Term, args: []Run<ValueId>) {
+    let out: Term = p->map_term(term, w.m)
+    if args.len() == 0 {
+        w.g->end(out)
+        return
+    }
+    match out {
+        Term.Jump => {
+            var all = List<ValueId>.new()
+            all->append(p.values(out.args))
+            all->append(p.values(args[0]))
+            let joined: Run<ValueId> = p->add_values(all[0..<all.len()])
+            w.g->end(Term.Jump{ to: out.to, args: joined })
+            return
+        }
+        _ => {}
+    }
+    var edges = List<BlockId>.new()
+    var vias = List<BlockId>.new()
+    var e: u32 = 0
+    for let to = p.successor(term, e) {
+        if usize(e) < args.len() && args[usize(e)].count != 0 {
+            edges->push(to)
+            vias->push(w.g->block([]))
+        }
+        e += 1
+    }
+    let routed: Term
+    var k: usize = 0
+    match out {
+        Term.Branch => {
+            var yes: BlockId = out.yes
+            var no: BlockId = out.no
+            if args[0].count != 0 {
+                yes = vias[k]
+                k += 1
+            }
+            if args.len() > 1 && args[1].count != 0 {
+                no = vias[k]
+            }
+            routed = Term.Branch{ cond: out.cond, yes: yes, no: no }
+        }
+        Term.Switch => {
+            var targets = List<BlockId>.new()
+            targets->append(p.edges(out.targets))
+            for j in 0..<args.len() {
+                if args[j].count != 0 {
+                    targets[j] = vias[k]
+                    k += 1
+                }
+            }
+            routed = Term.Switch{
+                value: out.value,
+                keys: out.keys,
+                targets: p->add_targets(targets[0..<targets.len()]),
+            }
+        }
+        _ => panic("edge arguments on a terminator without a jump or a choice")
+    }
+    w.g->end(routed)
+    var j: usize = 0
+    for i in 0..<args.len() {
+        if args[i].count == 0 {
+            continue
+        }
+        w.g->begin(vias[j])
+        w.g->end(Term.Jump{ to: w.m.block(edges[j]), args: args[i] })
+        j += 1
+    }
+}
+
+/// The finished output: item receipts carried over whose pointer is still
+/// defined and whose guard the pass did not discharge (`discharged`, per
+/// input block; empty for none), with backings `item_lanes` replaces (per
+/// input receipt; empty for none).
+pub fn (w: own Rewriter).finish(old: Graph, discharged: []bool, item_lanes: []?Backing) Graph {
+    var g: Graph = own w.g
+    for k, item in old.item_rows() {
+        if discharged.len() != 0 && discharged[usize(item.guard.index)] {
+            continue
+        }
+        if w.m.bound(item.pointer) == null {
+            continue
+        }
+        var kept: ItemBounds = item
+        if item_lanes.len() != 0 {
+            let lanes: ?Backing = item_lanes[k]
+            if lanes != null {
+                kept.backing = lanes
+            }
+        }
+        g->add_item(kept.mapped(w.m))
+    }
+    return g
+}
+
+/// An instruction without operands written at the end of a block that
+/// dominates its uses and stays in the output, not where it was.
+pub struct Moved implements std::Equality {
+    pub inst: u32,
+    pub to: BlockId,
+}
+
+fn moved_at(moved: []Moved, i: usize) bool {
+    for mv in moved {
+        if usize(mv.inst) == i {
+            return true
+        }
+    }
+    return false
+}
+
+/// The output graph, written into `out`. `actions` has one entry per input
+/// instruction; `ops` holds the operations they replace instructions with.
+pub fn (old: Graph).rebuild(
+    out: own Graph,
+    p: mut Payloads,
+    inputs: u32,
+    terms: []?Term,
+    lay: Layout,
+    actions: []Action,
+    ops: []Op,
+    discharged: []bool,
+    moved: []Moved,
+) Graph {
+    var w: Rewriter = Rewriter.start(own out, old, inputs, [])
+    for b in lay.rpo() {
+        if !lay.merged(b) {
+            w->add_block(old, b, [])
+        }
+    }
+    for head in lay.rpo() {
+        if lay.merged(head) {
+            continue
+        }
+        let into: BlockId = w.m.block(head)
+        if head != ENTRY {
+            w.g->begin(into)
+        }
+        var b: BlockId = head
+        for {
+            w.m.blocks[usize(b.index)] = into
+            let basic: Basic = old.basic(b)
+            for i in usize(basic.insts.start)..<basic.insts.end() {
+                let inst: Inst = old.insts[i]
+                let act: Action = actions[i]
+                match act {
+                    Action.Drop => {}
+                    Action.Keep => {
+                        if !moved_at(moved, i) {
+                            w->write(old, mut p, inst.result, inst.op)
+                        }
+                    }
+                    // Unset when neither is used.
+                    Action.Value => {
+                        let result: ?ValueId = inst.result
+                        if result != null {
+                            let same: ValueId = w.m.values[usize(act.value.index)]
+                            w->bind(result, same)
+                        }
+                    }
+                    Action.Rewrite => w->write(old, mut p, inst.result, ops[usize(act.op)])
+                    Action.SignedFloat => {
+                        let result: ?ValueId = inst.result
+                        if result == null {
+                            panic("a signed conversion without a result")
+                        }
+                        let signed: ValueId = w.g->emit(
+                            Lane.Int{ bits: 64, signed: true },
+                            Op.Convert{ value: w.m.value(act.value) },
+                        )
+                        let value: ValueId = w.g->emit(
+                            old.lane(result),
+                            Op.NumericConvert{ value: signed, checked_at: null },
+                        )
+                        w->bind(result, value)
+                    }
+                }
+            }
+            for mv in moved {
+                if mv.to == b && actions[usize(mv.inst)] != Action.Drop {
+                    let inst: Inst = old.insts[usize(mv.inst)]
+                    w->write(old, mut p, inst.result, inst.op)
+                }
+            }
+            let term: ?Term = terms[usize(b.index)]
+            match term {
+                Term.Jump => {
+                    if lay.merged(term.to) {
+                        let params: Run<ValueId> = old.basic(term.to).params
+                        let args: []ValueId = p.values(term.args)
+                        for k in 0..<args.len() {
+                            w->bind(ValueId{ index: params.start + u32(k) }, w.m.value(args[k]))
+                        }
+                        b = term.to
+                        continue
+                    }
+                }
+                null => panic("a laid out block without a decided terminator")
+                _ => {}
+            }
+            w->end(mut p, term, [])
+            break
+        }
+    }
+    return (own w).finish(old, discharged, [])
+}

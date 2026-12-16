@@ -1,0 +1,276 @@
+//! Replay one optimiser stage of a graph-row fixture: decode the body's
+//! input graph as the stage before left it, run a pass on it, verify what
+//! the pass wrote and write that graph's rows as a later-stage frame part,
+//! for comparison with the recorded one. The pass is given; this file knows
+//! only the fixture and the verifier.
+
+import std::math
+
+/// A pass a stage replay runs: from `g`, indexed by `ix`, write a new
+/// version into `out` sharing the payload store `p`, and say whether it did.
+/// `inputs` is the number of the body's input values.
+pub interface StagePass {
+    fn (s: mut Self)->apply(
+        g: Graph,
+        p: mut Payloads,
+        ix: mut Index,
+        inputs: u32,
+        out: mut Graph,
+    ) bool
+}
+
+/// What a stage replay found.
+pub struct StageOutcome {
+    /// The pass wrote a new version.
+    pub changed: bool = false,
+    /// The input graph failed to index or verify, or the output failed the
+    /// verifier: the first fault.
+    pub fault: ?Fault = null,
+    /// The fault is the output's.
+    pub output_fault: bool = false,
+    /// The output calls a binding the recording holds no shape for, or a
+    /// different one (a specialised copy), and was verified without
+    /// Plan's bindings: every rule but a call's binding shape.
+    pub local: bool = false,
+}
+
+/// The owners one body's stage replays reuse: the pre-opt frame, the
+/// stage's input, the pass's output and its index, and the rows written.
+pub struct StageReplay {
+    pre: Fixture = Fixture{ .. },
+    current: Fixture = Fixture{ .. },
+    out: Graph = Graph{ .. },
+    check: Index = Index{ .. },
+    written: Writer = Writer{ .. },
+    /// Plan's binding shapes the lane's pre-opt frames recorded, by
+    /// ordinal: a pass's output may call what its own frame didn't, as a
+    /// spliced callee's calls.
+    lane: VerifyInputs = VerifyInputs{ .. },
+    /// The layout answers of the lane's pre-opt frames.
+    layouts: RecordedLayouts = RecordedLayouts{ .. },
+    scratch: Fixture = Fixture{ .. },
+    /// The output calls a binding its input's frame recorded no shape for.
+    unrecorded: bool = false,
+}
+
+pub fn StageReplay.new() StageReplay {
+    return StageReplay{ .. }
+}
+
+/// Read a body's pre-opt frame part (kind 0): its graph, verifier inputs
+/// and recorded index rows. Later stages of the body verify with its
+/// inputs.
+pub fn (r: mut StageReplay)->begin_body(part: []u8) {
+    r.pre->read(part)
+}
+
+/// Start a lane: forget the bindings an earlier lane's frames recorded.
+pub fn (r: mut StageReplay)->begin_lane() {
+    r.lane->reset()
+    r.layouts->reset()
+}
+
+/// Note the binding shapes a pre-opt frame part of the lane recorded.
+pub fn (r: mut StageReplay)->note_pre_opt(part: []u8) {
+    r.scratch->read(part)
+    r.layouts->absorb(r.scratch.layouts)
+    let counts: VerifyInputs = r.scratch.inputs
+    r.lane.entry_count = math::max(r.lane.entry_count, counts.entry_count)
+    r.lane.import_count = math::max(r.lane.import_count, counts.import_count)
+    r.lane.callbacks = math::max(r.lane.callbacks, counts.callbacks)
+    r.lane.outlines = math::max(r.lane.outlines, counts.outlines)
+    r.lane.closures = math::max(r.lane.closures, counts.closures)
+    r.lane.witnesses = math::max(r.lane.witnesses, counts.witnesses)
+    for e in r.scratch.inputs.entries.entries() {
+        if r.lane.entries.get(e.key) == null {
+            let id: u32 = r.lane.shapes->copy_shape(r.scratch.inputs.shapes, e.value)
+            r.lane.entries->put(e.key, id)
+        }
+    }
+    for e in r.scratch.inputs.imports.entries() {
+        if r.lane.imports.get(e.key) == null {
+            let id: u32 = r.lane.shapes->copy_shape(r.scratch.inputs.shapes, e.value)
+            r.lane.imports->put(e.key, id)
+        }
+    }
+    for e in r.scratch.inputs.runtime.entries() {
+        if r.lane.runtime.get(e.key) == null {
+            let id: u32 = r.lane.shapes->copy_shape(r.scratch.inputs.shapes, e.value)
+            r.lane.runtime->put(e.key, id)
+        }
+    }
+}
+
+/// Note a specialised copy of entry `original` made as entry `copy`: it
+/// has the original's shape.
+pub fn (r: mut StageReplay)->note_copy(original: u32, copy: u32) {
+    let id: ?u32 = r.lane.entries.get(original)
+    if id != null && r.lane.entries.get(copy) == null {
+        r.lane.entries->put(copy, id)
+    }
+    r.lane.entry_count = math::max(r.lane.entry_count, copy + 1)
+}
+
+/// Give the output's calls the lane's shapes of callees the input's own
+/// frame didn't record.
+fn (r: mut StageReplay)->bind_calls() {
+    r.unrecorded = false
+    // Bindings Plan or a pass added since the input's frame was recorded.
+    r.current.inputs.entry_count = math::max(r.current.inputs.entry_count, r.lane.entry_count)
+    r.current.inputs.import_count = math::max(r.current.inputs.import_count, r.lane.import_count)
+    r.current.inputs.callbacks = math::max(r.current.inputs.callbacks, r.lane.callbacks)
+    r.current.inputs.outlines = math::max(r.current.inputs.outlines, r.lane.outlines)
+    r.current.inputs.closures = math::max(r.current.inputs.closures, r.lane.closures)
+    r.current.inputs.witnesses = math::max(r.current.inputs.witnesses, r.lane.witnesses)
+    for row in r.out.inst_rows() {
+        let op: Op = row.op
+        var space: u32 = 3
+        var callee: u32 = 0
+        match op {
+            Op.Call => {
+                space = 0
+                callee = r.current.payloads.call(op.call).callee
+            }
+            Op.ForeignCall => {
+                space = 1
+                callee = r.current.payloads.call(op.call).callee
+            }
+            Op.RuntimeCall => {
+                space = 2
+                callee = r.current.payloads.call(op.call).callee
+            }
+            _ => {}
+        }
+        if space == 0 && r.current.inputs.entries.get(callee) == null {
+            r.unrecorded = true
+            let id: ?u32 = r.lane.entries.get(callee)
+            if id != null {
+                r.current.inputs.entries->put(
+                    callee,
+                    r.current.inputs.shapes->copy_shape(r.lane.shapes, id),
+                )
+            }
+        } else if space == 1 && r.current.inputs.imports.get(callee) == null {
+            r.unrecorded = true
+            let id: ?u32 = r.lane.imports.get(callee)
+            if id != null {
+                r.current.inputs.imports->put(
+                    callee,
+                    r.current.inputs.shapes->copy_shape(r.lane.shapes, id),
+                )
+            }
+        } else if space == 2 && r.current.inputs.runtime.get(callee) == null {
+            r.unrecorded = true
+            let id: ?u32 = r.lane.runtime.get(callee)
+            if id != null {
+                r.current.inputs.runtime->put(
+                    callee,
+                    r.current.inputs.shapes->copy_shape(r.lane.shapes, id),
+                )
+            }
+        }
+    }
+}
+
+/// Run `pass` on the body's graph at `input`: the pre-opt frame's part when
+/// `pre_opt`, verified as recorded, else a later stage's part, indexed. When
+/// the pass changes it, its output is verified as a pass's output and its
+/// rows are `rows()`.
+pub fn (r: mut StageReplay)->run(input: []u8, pre_opt: bool, pass: mut StagePass) StageOutcome {
+    var outcome = StageOutcome{ .. }
+    reset_column(mut r.written.bytes, 1)
+    if pre_opt {
+        r.current->read(input)
+        let verified: !Fault = r.current.g.verify(
+            r.current.payloads,
+            r.current.sig,
+            r.current.results[0..<r.current.results.len()],
+            r.current.inputs,
+            r.current.layouts,
+            mut r.current.ix,
+        )
+        if verified.error != null {
+            outcome.fault = verified.error
+            return outcome
+        }
+    } else {
+        r.current->read_stage(input, r.pre)
+        let bad: ?Fault = r.current.ix->index(r.current.g, r.current.payloads, r.current.sig.inputs)
+        if bad != null {
+            outcome.fault = bad
+            return outcome
+        }
+    }
+    outcome.changed = pass->apply(
+        r.current.g,
+        mut r.current.payloads,
+        mut r.current.ix,
+        r.current.sig.inputs,
+        mut r.out,
+    )
+    if !outcome.changed {
+        return outcome
+    }
+    r.current.inputs.rules.after_pass = true
+    r->bind_calls()
+    let checked: !Fault = r.out.verify(
+        r.current.payloads,
+        r.current.sig,
+        r.current.results[0..<r.current.results.len()],
+        r.current.inputs,
+        r.layouts,
+        mut r.check,
+    )
+    if checked.error != null && r.unrecorded && r.at_call(checked.error) {
+        let local: !Fault = r.out.verify_local(
+            r.current.payloads,
+            r.current.sig,
+            r.current.results[0..<r.current.results.len()],
+            mut r.check,
+        )
+        outcome.local = true
+        if local.error != null {
+            outcome.fault = local.error
+            outcome.output_fault = true
+        }
+    } else if checked.error != null {
+        outcome.fault = checked.error
+        outcome.output_fault = true
+    }
+    r.written->graph_rows(r.out, r.current.payloads, r.current)
+    return outcome
+}
+
+/// The rows of the last changed output, as a later stage's frame part.
+pub fn (r: StageReplay).rows() []u8 in r {
+    return r.written.bytes[0..<r.written.bytes.len()]
+}
+
+/// The first fault's words, about the graph it was found in.
+pub fn (r: StageReplay).describe(outcome: StageOutcome) String {
+    let fault: ?Fault = outcome.fault
+    if fault == null {
+        return ""
+    }
+    if outcome.output_fault {
+        return fault.describe(r.out, r.current.payloads, r.current.inputs.rules)
+    }
+    return fault.describe(r.current.g, r.current.payloads, r.current.inputs.rules)
+}
+
+/// Whether `fault` is at a call of the output.
+fn (r: StageReplay).at_call(fault: Fault) bool {
+    let block: ?BlockId = fault.block
+    if block == null || fault.order == 0 {
+        return false
+    }
+    let b: Basic = r.out.basic(block)
+    if fault.order > b.insts.count {
+        return false
+    }
+    let op: Op = r.out.insts[usize(b.insts.start + fault.order - 1)].op
+    match op {
+        Op.Call, Op.ForeignCall, Op.RuntimeCall => return true
+        _ => return false
+    }
+}

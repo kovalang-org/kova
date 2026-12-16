@@ -1,0 +1,1017 @@
+//! simplify's value rules: the hash seed's reads, descriptor word and item
+//! reuse, operator splice cleanup, folding and exact checked arithmetic.
+
+import std::math
+import kova_selfhost::core
+
+struct SeedRead {
+    inst: u32,
+    within: BlockId,
+    out: BlockId,
+    entered: bool,
+    key: u64,
+}
+
+struct Served {
+    value: ValueId,
+    at: BlockId,
+}
+
+/// The hash seed is the same word for the whole run, so a read that a read
+/// before it dominates takes its value. A read in a loop leaves the loop for
+/// the nearest block outside it, where an earlier read may serve it, when
+/// every loop it leaves runs at least once whenever entered (its first test
+/// is decided by literals): at most one read per entry of a loop that runs,
+/// never one for a loop that doesn't. A moved read's block has one
+/// predecessor and instructions (or is the entry): threading and forwarding
+/// bypass only joins and empty blocks, so it still dominates the reads it
+/// serves.
+fn (s: mut Simplify)->place_seed(g: Graph, p: Payloads, ix: Index) {
+    if s.seeds.len() == 0 || !s.parts.hash_seed {
+        return
+    }
+    var left: usize = 16 * g.block_rows().len() + 4096
+    let depth: List<u16>
+    if ix.has_loop() {
+        depth = ix.loop_depth(mut left) ?? List<u16>.new()
+    } else {
+        depth = List<u16>.new()
+    }
+    // Where each read would go out of its loops, and whether it may.
+    var plan = List<SeedRead>.new()
+    for i in s.seeds {
+        let result: ValueId = g.inst_rows()[usize(i)].result ?? core::ValueId{ index: UNSET }
+        let within: BlockId = (ix.definition(result) ?? core::Def{ .. }).block
+        var out: BlockId = within
+        var entered = true
+        if depth.len() != 0 {
+            for depth[usize(out.index)] != 0 {
+                if ix.header(out) && s.first_trip(g, p, ix, out, depth[0..<depth.len()]) == null {
+                    entered = false
+                }
+                out = ix.parent(out)
+            }
+        }
+        for (
+            out != within
+            && out != core::ENTRY
+            && (ix.preds(out).len() != 1 || g.basic(out).insts.count == 0)
+        ) {
+            out = ix.parent(out)
+        }
+        let moves_out: bool = entered && out != within
+        let at: BlockId
+        if moves_out {
+            at = out
+        } else {
+            at = within
+        }
+        // Dominators first; in a block, the reads in it before one moved to its end.
+        let rank = u64(ix.rank(at) ?? 0)
+        plan->push(
+            SeedRead{
+                inst: i,
+                within: within,
+                out: out,
+                entered: moves_out,
+                key: (rank << 33) | (u64(moves_out) << 32) | u64(i),
+            },
+        )
+    }
+    plan->sort_by(fn(x: SeedRead, y: SeedRead) bool {
+        return x.key < y.key
+    })
+    // Each read that serves later ones, and the block it is (or ends up) in.
+    var served = List<Served>.new()
+    for read in plan {
+        let r: ValueId = g.inst_rows()[usize(read.inst)].result ?? core::ValueId{ index: UNSET }
+        var done = false
+        if !s.pinned[usize(r.index)] {
+            for e in served {
+                if ix.dominates(e.at, read.out) || ix.dominates(e.at, read.within) {
+                    s->replace(usize(read.inst), r, e.value)
+                    s.counts.merged += 1
+                    done = true
+                    break
+                }
+            }
+        }
+        if done {
+            continue
+        }
+        if read.entered {
+            s.seed_moves->push(core::Moved{ inst: read.inst, to: read.out })
+            s.edits += 1
+            served->push(Served{ value: r, at: read.out })
+        } else {
+            served->push(Served{ value: r, at: read.within })
+        }
+    }
+}
+
+/// Where a loop header `b` goes on its first test, if into the loop: an
+/// unconditional edge, or a branch on a comparison of literals and the
+/// values the loop's only entry passes.
+fn (s: Simplify).first_trip(g: Graph, p: Payloads, ix: Index, b: BlockId, depth: []u16) ?BlockId {
+    let basic: Basic = g.basic(b)
+    let term: Term = g.term_at(b)
+    let cond: ValueId
+    let yes: BlockId
+    let no: BlockId
+    match term {
+        Term.Jump => return term.to
+        Term.Check => {
+            if term.fatal {
+                return term.success
+            }
+            return null
+        }
+        Term.Branch => {
+            cond = term.cond
+            yes = term.yes
+            no = term.no
+        }
+        _ => return null
+    }
+    var entry: ?core::Run<ValueId> = null
+    for pred in ix.preds(b) {
+        if ix.dominates(b, pred) {
+            continue
+        }
+        if entry != null {
+            return null
+        }
+        let from: Term = g.term_at(pred)
+        match from {
+            Term.Jump => entry = from.args
+            _ => return null
+        }
+    }
+    if entry == null {
+        return null
+    }
+    let args: []ValueId = p.values(entry)
+    let op: ?Op = s.def_op(g, ix, s.value(cond))
+    match op {
+        Op.Compare => {
+            var bits: [_]u64 = [u64(0), u64(0)]
+            for k in 0..<2 {
+                let rep: ValueId = s.value(op.pair[k])
+                var lit: ?u64 = s.literal(g, ix, rep)
+                if lit == null {
+                    let params: core::Run<ValueId> = basic.params
+                    if rep.index < params.start || rep.index >= params.start + params.count {
+                        return null
+                    }
+                    lit = s.literal(g, ix, args[usize(rep.index - params.start)])
+                    if lit == null {
+                        return null
+                    }
+                }
+                bits[k] = lit
+            }
+            let ty: Lane = g.lane(op.pair[0])
+            match ty {
+                Lane.Int => {}
+                _ => return null
+            }
+            let into: BlockId
+            if compare_ints(ty, op.kind, bits[0], bits[1]) {
+                into = yes
+            } else {
+                into = no
+            }
+            if depth[usize(into.index)] >= depth[usize(b.index)] {
+                return into
+            }
+            return null
+        }
+        null, _ => return null
+    }
+}
+
+fn (s: mut Simplify)->reuse_word(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    b: BlockId,
+    i: usize,
+    result: ValueId,
+) bool {
+    let ty: Lane = g.lane(result)
+    if ty.bytes() != 8 || s.loads.len() >= 128 {
+        return false
+    }
+    let memory: ?Memory = s.places.memory
+    if memory == null {
+        panic("dropped guards without their memory analysis")
+    }
+    let origin: Origin = memory.origin(g, p, ix, result)
+    var other: ?ValueId = null
+    match origin {
+        Origin.Lane => {
+            if origin.value == result {
+                return false
+            }
+            if g.lane(origin.value) == ty {
+                other = origin.value
+            }
+        }
+        // A view's other words stay where they are read: reused across
+        // calls, a record's fields lived longer and spilled (`map`, `set`).
+        Origin.Input => {
+            if !g.home_rows()[usize(origin.word.home)].slice {
+                return false
+            }
+        }
+    }
+    if other != null {
+        g.reuse_word(p, ix, memory, result, other)
+        s->replace(i, result, s.value(other))
+        s.counts.reused += 1
+        return true
+    }
+    for k in 0..<s.loads.len() {
+        let load: PlaceLoad = s.loads[k]
+        let d: ?Def = ix.definition(load.value)
+        if (
+            load.origin == origin
+            && g.lane(load.value) == ty
+            && d != null
+            && ix.dominates(d.block, b)
+        ) {
+            g.reuse_word(p, ix, memory, result, load.value)
+            s->replace(i, result, load.value)
+            s.counts.reused += 1
+            return true
+        }
+    }
+    s.loads->push(PlaceLoad{ origin: origin, value: result })
+    return false
+}
+
+fn (s: mut Simplify)->reuse_item(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    b: BlockId,
+    i: usize,
+    result: ValueId,
+    address: Address,
+) bool {
+    if s.items.len() >= 128 {
+        return false
+    }
+    let memory: ?Memory = s.places.memory
+    if memory == null {
+        panic("item addresses without their memory analysis")
+    }
+    for k in 0..<s.items.len() {
+        let item: PlaceItem = s.items[k]
+        let d: ?Def = ix.definition(item.value)
+        if (
+            item.address.base == address.base
+            && item.address.index == address.index
+            && item.address.stride == address.stride
+            && d != null
+            && ix.dominates(d.block, b)
+        ) {
+            let receipts: []ItemBounds = g.item_rows()
+            g.reuse_item(
+                p,
+                ix,
+                memory,
+                receipts[usize(address.receipt)],
+                receipts[usize(item.address.receipt)],
+            )
+            s->replace(i, result, s.value(item.value))
+            s.counts.merged += 1
+            return true
+        }
+    }
+    s.items->push(PlaceItem{ address: address, value: result })
+    return false
+}
+
+fn (s: mut Simplify)->pure(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    b: BlockId,
+    i: usize,
+    result: ValueId,
+    op: Op,
+) {
+    if s.pinned[usize(result.index)] {
+        return
+    }
+    let ty: Lane = g.lane(result)
+    if s.parts.fold {
+        let f: ?Fold = s.fold(g, ix, op, ty)
+        if f != null {
+            s.counts.folded += 1
+            match f {
+                Fold.Value => s->replace(i, result, f.value)
+                Fold.Rewrite => s->rewrite(i, f.op)
+            }
+            return
+        }
+    }
+    if s.safe_fits.len() == 0 {
+        return
+    }
+    match op {
+        Op.Arithmetic => {
+            let at: ?BlockId = op.checked_at
+            if at != null && fits_check(g, p, at) && s->safe_fits_at(g, p, ix, at) {
+                s->rewrite(
+                    i,
+                    Op.Arithmetic{
+                        kind: op.kind,
+                        pair: op.pair,
+                        checked_at: null,
+                        overflow_at: op.overflow_at,
+                    },
+                )
+            }
+        }
+        Op.NumericConvert => {
+            if ty.is_float() && g.lane(op.value) == core::WORD {
+                let facts: Facts = core::Facts.at(g, p, ix, b)
+                let range: ?Range = facts.range(g, p, ix, op.value)
+                if range != null && range.hi.at_most(core::Num.signed(i64.MAX)) {
+                    g.signed_float(p, ix, b, op.value, facts.edges())
+                    s.acts[i] = Action.SignedFloat{ value: op.value }
+                    s.edits += 1
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fits_check(g: Graph, p: Payloads, at: BlockId) bool {
+    let term: ?Term = g.basic(at).term
+    match term {
+        Term.Check => {
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Fits => return true
+                _ => return false
+            }
+        }
+        null, _ => return false
+    }
+}
+
+fn op_tag(op: Op) u8 {
+    match op {
+        Op.PtrAdd => return 1
+        Op.Convert => return 2
+        Op.NumericConvert => return 3
+        Op.Arithmetic => return 4
+        _ => return 0
+    }
+}
+
+/// Development splices can repeat address calculations and conversions.
+/// Remember one candidate per key; only scales compare literal bits.
+fn (s: mut Simplify)->reuse_after_splice(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    table: mut Map<SpliceKey, ValueId>,
+    b: BlockId,
+    i: usize,
+    result: ValueId,
+    op: Op,
+) {
+    var key = SpliceKey{ tag: op_tag(op), ty: g.lane(result), input: result, .. }
+    match op {
+        Op.PtrAdd => {
+            key.input = op.pair[0]
+            key.offset = u64(op.pair[1].index)
+        }
+        Op.Convert => key.input = op.value
+        Op.NumericConvert => {
+            if op.checked_at != null {
+                return
+            }
+            key.input = op.value
+        }
+        Op.Arithmetic => {
+            if (
+                op.kind != Arithmetic.Mul
+                || !is_int(key.ty)
+                || op.checked_at != null
+                || op.overflow_at != null
+            ) {
+                return
+            }
+            let right: ?u64 = s.literal(g, ix, op.pair[1])
+            if right != null {
+                key.input = op.pair[0]
+                key.offset = right
+            } else {
+                let left: ?u64 = s.literal(g, ix, op.pair[0])
+                if left == null {
+                    return
+                }
+                key.input = op.pair[1]
+                key.offset = left
+            }
+        }
+        _ => return
+    }
+    let prior: ?ValueId = table.get(key)
+    if prior != null && !s.pinned[usize(result.index)] {
+        let at: ?Def = ix.definition(prior)
+        if (
+            at != null
+            && ix.dominates(at.block, b)
+            && (op_tag(op) != 4 || s.call_free(g, p, ix, at, b, i))
+        ) {
+            s->replace(i, result, prior)
+            s.counts.merged += 1
+            return
+        }
+    }
+    table->put(key, result)
+}
+
+fn is_int(ty: Lane) bool {
+    match ty {
+        Lane.Int => return true
+        _ => return false
+    }
+}
+
+/// Only reuse a scale along a short stretch without calls. A fresh multiply
+/// is cheaper than keeping its result live across a call.
+fn (_: Simplify).call_free(g: Graph, p: Payloads, ix: Index, at: Def, b: BlockId, i: usize) bool {
+    let before: Basic = g.basic(at.block)
+    let from = usize(before.insts.start + at.order)
+    let insts: []core::Inst = g.inst_rows()
+    let first_end: usize
+    var second_start: usize = 0
+    var second_end: usize = 0
+    if at.block == b {
+        first_end = i
+    } else if ix.parent(b) == at.block && ix.preds(b).len() == 1 {
+        first_end = before.insts.end()
+        second_start = usize(g.basic(b).insts.start)
+        second_end = i
+    } else {
+        return false
+    }
+    let first: []core::Inst = insts[from..<first_end]
+    let second: []core::Inst = insts[second_start..<second_end]
+    if first.len() + second.len() > 64 {
+        return false
+    }
+    for inst in first {
+        if p.effect_of(inst.op) == Effect.Call {
+            return false
+        }
+    }
+    for inst in second {
+        if p.effect_of(inst.op) == Effect.Call {
+            return false
+        }
+    }
+    return true
+}
+
+fn (s: mut Simplify)->safe_fits_at(g: Graph, p: Payloads, ix: Index, at: BlockId) bool {
+    if s.safe_fits.len() == 0 {
+        return false
+    }
+    let known: ?bool = s.safe_fits[usize(at.index)]
+    if known != null {
+        return known
+    }
+    let term: Term = g.term_at(at)
+    let kind: Arithmetic
+    let pair: [2]ValueId
+    match term {
+        Term.Check => {
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Fits => {
+                    kind = pred.kind
+                    pair = pred.pair
+                }
+                _ => panic("a fits verdict for another check")
+            }
+        }
+        _ => panic("a fits verdict for a block without a check")
+    }
+    if kind == Arithmetic.Div {
+        s.safe_fits[usize(at.index)] = false
+        return false
+    }
+    let holds: bool = (
+        core::Facts.at(g, p, ix, at).fits(g, p, ix, kind, pair)
+        || s->far_fits_at(g, p, ix, at, kind, pair)
+    )
+    s.safe_fits[usize(at.index)] = holds
+    return holds
+}
+
+/// A loop's `i + 32 <= n` far above bounds `i += 32` below a long body: a
+/// sum of a constant, tested as a sum of a larger one.
+fn (s: mut Simplify)->far_fits_at(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    at: BlockId,
+    kind: Arithmetic,
+    pair: [2]ValueId,
+) bool {
+    if (
+        kind != Arithmetic.Add
+        || !g.lane(pair[0]).unsigned()
+        || ix.constant(g, pair[1]) == null
+        || ix.constant(g, pair[0]) != null
+    ) {
+        return false
+    }
+    let found: ?core::Premise = ix.search(
+        g,
+        p,
+        at,
+        FitsClaim{ kind: kind, pair: pair },
+        core::Values{},
+    )
+    if found == null {
+        return false
+    }
+    let side: ?BlockId = found.side
+    if side == null {
+        return false  // the near walk saw every proof with no premise
+    }
+    s.far_fits[usize(at.index)] = side
+    return true
+}
+
+struct FitsClaim implements Claim {
+    kind: Arithmetic,
+    pair: [2]ValueId,
+}
+
+fn (c: FitsClaim).holds(g: Graph, p: Payloads, ix: Index, _: WordIdentity, facts: Facts) bool {
+    return facts.fits(g, p, ix, c.kind, c.pair)
+}
+
+fn (c: FitsClaim).bears(g: Graph, _: Payloads, ix: Index, _: WordIdentity, t: Test) bool {
+    return ix.bears(g, t, c.pair[0])
+}
+
+// ---- folding ----
+
+/// The result of `op` at its operands where it is total there; never a
+/// division by zero, a signed `MIN / -1`, a shift by the width or more, or a
+/// conversion out of range: their checks fail at run time.
+fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane) ?Fold {
+    match op {
+        Op.Arithmetic => {
+            let l: ?u64 = s.literal(g, ix, op.pair[0])
+            let r: ?u64 = s.literal(g, ix, op.pair[1])
+            if ty.is_float() {
+                if l == null || r == null {
+                    return null
+                }
+                return float_arithmetic(ty, op.kind, l, r)
+            }
+            if l != null && r != null {
+                return int_arithmetic(ty, op.kind, l, r)
+            }
+            if op.kind == Arithmetic.BitOr {
+                let rotl: ?Op = s.rotation(g, ix, op.pair, ty)
+                if rotl != null {
+                    return Fold.Rewrite{ op: rotl }
+                }
+            }
+            return identity(ty, op.kind, op.pair, l, r)
+        }
+        Op.Compare => {
+            let t: Lane = g.lane(op.pair[0])
+            if t.is_float() {
+                return null
+            }
+            if op.pair[0] == op.pair[1] {
+                let k: Comparison = op.kind
+                return boolean(k == Comparison.Eq || k == Comparison.Le || k == Comparison.Ge)
+            }
+            if t == Lane.Ptr {
+                // A frame slot's address, or one inside it, is never null: a
+                // cleanup's test of a result home it passed folds, and the
+                // home is left to loads and stores.
+                let eq: bool = op.kind == Comparison.Eq || op.kind == Comparison.Ne
+                if (
+                    eq
+                    && (
+                        (s.is_null(g, ix, op.pair[0]) && s.root(g, ix, op.pair[1]).in_slot(g, 0))
+                        || (s.is_null(g, ix, op.pair[1]) && s.root(g, ix, op.pair[0]).in_slot(g, 0))
+                    )
+                ) {
+                    return boolean(op.kind == Comparison.Ne)
+                }
+                if !s.is_null(g, ix, op.pair[0]) || !s.is_null(g, ix, op.pair[1]) {
+                    return null
+                }
+                let k: Comparison = op.kind
+                return boolean(k == Comparison.Eq || k == Comparison.Le || k == Comparison.Ge)
+            }
+            let x: ?u64 = s.literal(g, ix, op.pair[0])
+            if x == null {
+                return null
+            }
+            let y: ?u64 = s.literal(g, ix, op.pair[1])
+            if y == null {
+                return null
+            }
+            return boolean(compare_ints(t, op.kind, x, y))
+        }
+        Op.Convert => {
+            let from: Lane = g.lane(op.value)
+            if from == ty {
+                return Fold.Value{ value: op.value }
+            }
+            let bits: ?u64 = s.literal(g, ix, op.value)
+            if bits == null {
+                return null
+            }
+            return konst(ty, from.extend(bits))
+        }
+        Op.NumericConvert => {
+            let from: Lane = g.lane(op.value)
+            if !is_int(ty) || from.is_float() {
+                return null
+            }
+            let bits: ?u64 = s.literal(g, ix, op.value)
+            if bits == null || !fits_lane(ty, from, bits) {
+                return null
+            }
+            return konst(ty, from.extend(bits))
+        }
+        Op.Bitcast => {
+            let inner: ?Op = s.def_op(g, ix, op.value)
+            let raw: u64
+            match inner {
+                // A verified bitcast changes only the view of a word's bits;
+                // a second one back to the first type restores the value. One
+                // to a third type (`ptr` to `u64` to `f64`) stays.
+                Op.Bitcast => {
+                    if g.lane(inner.value) == ty {
+                        return Fold.Value{ value: s.value(inner.value) }
+                    }
+                    return null
+                }
+                Op.Iconst => raw = inner.bits
+                Op.Fconst => raw = inner.bits
+                null, _ => return null
+            }
+            if ty == Lane.Ptr {
+                return null
+            }
+            let masked: u64 = raw & ty.mask()
+            if ty.is_float() {
+                return Fold.Rewrite{ op: Op.Fconst{ bits: masked } }
+            }
+            return Fold.Rewrite{ op: Op.Iconst{ bits: masked } }
+        }
+        Op.Select => {
+            if op.yes == op.no {
+                return Fold.Value{ value: op.yes }
+            }
+            let cond: ?u64 = s.literal(g, ix, op.cond)
+            if cond == null {
+                return null
+            }
+            if (cond & 1) != 0 {
+                return Fold.Value{ value: op.yes }
+            }
+            return Fold.Value{ value: op.no }
+        }
+        _ => return null
+    }
+}
+
+/// `(x << k) | (x >> (w - k))` of an unsigned `x` is a rotation left by
+/// `k`: each shift's literal amount already passed its check.
+fn (s: Simplify).rotation(g: Graph, ix: Index, pair: [2]ValueId, ty: Lane) ?Op {
+    if !ty.unsigned() {
+        return null
+    }
+    for k in 0..<2 {
+        let left: ?Op = s.def_op(g, ix, s.value(pair[k]))
+        let right: ?Op = s.def_op(g, ix, s.value(pair[1 - k]))
+        match left {
+            Op.Arithmetic => {
+                match right {
+                    Op.Arithmetic => {
+                        if left.kind != Arithmetic.Shl || right.kind != Arithmetic.Shr {
+                            continue
+                        }
+                        let x: ValueId = left.pair[0]
+                        if s.value(x) != s.value(right.pair[0]) {
+                            continue
+                        }
+                        let a: ?u64 = s.literal(g, ix, left.pair[1])
+                        let b: ?u64 = s.literal(g, ix, right.pair[1])
+                        if a == null || b == null || a == 0 || b == 0 {
+                            continue
+                        }
+                        let sum: ?u64 = math::checked_add(a, b)
+                        if sum == null || sum != u64(ty.bytes()) * 8 {
+                            continue
+                        }
+                        return Op.Arithmetic{
+                            kind: Arithmetic.Rotl,
+                            pair: [x, left.pair[1]],
+                            checked_at: null,
+                            overflow_at: null,
+                        }
+                    }
+                    null, _ => continue
+                }
+            }
+            null, _ => continue
+        }
+    }
+    return null
+}
+
+fn identity(ty: Lane, kind: Arithmetic, pair: [2]ValueId, l: ?u64, r: ?u64) ?Fold {
+    let a: ValueId = pair[0]
+    let b: ValueId = pair[1]
+    let ones: u64 = ty.extend(u64.MAX)
+    let width = u64(ty.bytes()) * 8
+    if r != null {
+        let zero: bool = r == 0
+        match kind {
+            Arithmetic.Add,
+            Arithmetic.Sub,
+            Arithmetic.BitOr,
+            Arithmetic.BitXor,
+            Arithmetic.Shl,
+            Arithmetic.Shr => {
+                if zero {
+                    return Fold.Value{ value: a }
+                }
+            }
+            Arithmetic.Rotl, Arithmetic.Rotr => {
+                if (r & (width - 1)) == 0 {
+                    return Fold.Value{ value: a }
+                }
+            }
+            Arithmetic.Mul, Arithmetic.Div => {
+                if r == 1 {
+                    return Fold.Value{ value: a }
+                }
+            }
+            _ => {}
+        }
+        if zero && (kind == Arithmetic.BitAnd || kind == Arithmetic.Mul) {
+            return konst(ty, 0)
+        }
+        if kind == Arithmetic.BitAnd && r == ones {
+            return Fold.Value{ value: a }
+        }
+    }
+    if l != null {
+        let zero: bool = l == 0
+        match kind {
+            Arithmetic.Add, Arithmetic.BitOr, Arithmetic.BitXor => {
+                if zero {
+                    return Fold.Value{ value: b }
+                }
+            }
+            Arithmetic.Mul => {
+                if l == 1 {
+                    return Fold.Value{ value: b }
+                }
+            }
+            _ => {}
+        }
+        if zero && (kind == Arithmetic.BitAnd || kind == Arithmetic.Mul) {
+            return konst(ty, 0)
+        }
+        if kind == Arithmetic.BitAnd && l == ones {
+            return Fold.Value{ value: b }
+        }
+    }
+    if a == b {
+        match kind {
+            Arithmetic.Sub, Arithmetic.BitXor => return konst(ty, 0)
+            Arithmetic.BitAnd, Arithmetic.BitOr => return Fold.Value{ value: a }
+            _ => {}
+        }
+    }
+    return null
+}
+
+/// `v` wrapped to the type's width, as translation writes literals: signed
+/// ones sign-extended to 64 bits, unsigned ones and `bool` zero-extended.
+fn konst(ty: Lane, bits: u64) Fold {
+    return Fold.Rewrite{ op: Op.Iconst{ bits: ty.extend(bits) } }
+}
+
+fn boolean(b: bool) Fold {
+    return Fold.Rewrite{ op: Op.Iconst{ bits: u64(b) } }
+}
+
+fn signed_lane(ty: Lane) bool {
+    match ty {
+        Lane.Int => return ty.signed
+        _ => return false
+    }
+}
+
+/// A literal's value at its type: the low bits, sign- or zero-extended.
+fn value_num(ty: Lane, bits: u64) Num {
+    if signed_lane(ty) {
+        return core::Num.signed(i64.wrap(ty.extend(bits)))
+    }
+    return core::Num.of(bits & ty.mask())
+}
+
+/// Whether `n` lies in the range of integer lane `ty`.
+fn in_lane(ty: Lane, n: Num) bool {
+    let r: ?Range = core::Range.full(ty)
+    return r != null && r.lo.at_most(n) && n.at_most(r.hi)
+}
+
+/// Whether the literal `bits` of lane `from` is a value of lane `to`.
+fn fits_lane(to: Lane, from: Lane, bits: u64) bool {
+    return in_lane(to, value_num(from, bits))
+}
+
+fn compare_ints(ty: Lane, kind: Comparison, l: u64, r: u64) bool {
+    let x: Num = value_num(ty, l)
+    let y: Num = value_num(ty, r)
+    match kind {
+        Comparison.Eq => return x == y
+        Comparison.Ne => return x != y
+        Comparison.Lt => return x < y
+        Comparison.Le => return x.at_most(y)
+        Comparison.Gt => return y < x
+        Comparison.Ge => return y.at_most(x)
+    }
+}
+
+fn int_arithmetic(ty: Lane, kind: Arithmetic, l: u64, r: u64) ?Fold {
+    let signed: bool = signed_lane(ty)
+    // Operands at their type, as words: sums, products and bit operations
+    // keep their low bits whatever the width they are worked at.
+    let x: u64 = ty.extend(l)
+    let y: u64 = ty.extend(r)
+    let width = u64(ty.bytes()) * 8
+    match kind {
+        Arithmetic.Add => return konst(ty, x +% y)
+        Arithmetic.Sub => return konst(ty, x -% y)
+        Arithmetic.Mul => return konst(ty, x *% y)
+        Arithmetic.BitAnd => return konst(ty, x & y)
+        Arithmetic.BitOr => return konst(ty, x | y)
+        Arithmetic.BitXor => return konst(ty, x ^ y)
+        Arithmetic.Div, Arithmetic.Rem => {
+            if y == 0 {
+                return null
+            }
+            if signed {
+                let sx: i64 = i64.wrap(x)
+                let sy: i64 = i64.wrap(y)
+                if sy == -1 && sx == ty.signed_min() {
+                    return null
+                }
+                if sy == -1 {
+                    // Only i64's minimum overflows, excluded above.
+                    if kind == Arithmetic.Div {
+                        return konst(ty, u64.wrap(0 -% sx))
+                    }
+                    return konst(ty, 0)
+                }
+                if kind == Arithmetic.Div {
+                    return konst(ty, u64.wrap(sx / sy))
+                }
+                return konst(ty, u64.wrap(sx % sy))
+            }
+            if kind == Arithmetic.Div {
+                return konst(ty, x / y)
+            }
+            return konst(ty, x % y)
+        }
+        Arithmetic.Shl, Arithmetic.Shr => {
+            // A negative amount or one past the width fails its check.
+            if (signed && i64.wrap(y) < 0) || y >= width {
+                return null
+            }
+            if kind == Arithmetic.Shl {
+                return konst(ty, x << y)
+            }
+            if signed {
+                return konst(ty, u64.wrap(i64.wrap(x) >> i64.wrap(y)))
+            }
+            return konst(ty, x >> y)
+        }
+        Arithmetic.Rotl, Arithmetic.Rotr => {
+            return konst(ty, rotate(ty, kind == Arithmetic.Rotl, l, r))
+        }
+    }
+}
+
+/// `l`'s bits rotated by `r`'s modulo `ty`'s width, a power of two, so a
+/// negative `r` rotates the other way.
+fn rotate(ty: Lane, left: bool, l: u64, r: u64) u64 {
+    let width = u64(ty.bytes()) * 8
+    let x: u64 = l & ty.mask()
+    let k: u64 = r % width
+    if k == 0 {
+        return x
+    }
+    let up: u64
+    if left {
+        up = k
+    } else {
+        up = width - k
+    }
+    return ((x << up) | (x >> (width - up))) & ty.mask()
+}
+
+fn float_arithmetic(ty: Lane, kind: Arithmetic, l: u64, r: u64) ?Fold {
+    match ty {
+        Lane.F32 => {
+            let x: f32 = f32.from_bits(u32.wrap(l))
+            let y: f32 = f32.from_bits(u32.wrap(r))
+            if !math::is_finite(x) || !math::is_finite(y) {
+                return null
+            }
+            let z: f32
+            match kind {
+                Arithmetic.Add => z = x + y
+                Arithmetic.Sub => z = x - y
+                Arithmetic.Mul => z = x * y
+                Arithmetic.Div => {
+                    if y == 0 {
+                        return null
+                    }
+                    z = x / y
+                }
+                _ => return null
+            }
+            if !math::is_finite(z) {
+                return null
+            }
+            return Fold.Rewrite{ op: Op.Fconst{ bits: u64(f32.to_bits(z)) } }
+        }
+        Lane.F64 => {
+            let x: f64 = f64.from_bits(l)
+            let y: f64 = f64.from_bits(r)
+            if !math::is_finite(x) || !math::is_finite(y) {
+                return null
+            }
+            let z: f64
+            match kind {
+                Arithmetic.Add => z = x + y
+                Arithmetic.Sub => z = x - y
+                Arithmetic.Mul => z = x * y
+                Arithmetic.Div => {
+                    if y == 0 {
+                        return null
+                    }
+                    z = x / y
+                }
+                _ => return null
+            }
+            if !math::is_finite(z) {
+                return null
+            }
+            return Fold.Rewrite{ op: Op.Fconst{ bits: f64.to_bits(z) } }
+        }
+        _ => return null
+    }
+}
+
+/// The exact result of a checked operation on literals lies in its type's
+/// range; null when the operands aren't both literals or the operation
+/// isn't one a check guards so.
+fn exact_fits(ty: Lane, kind: Arithmetic, l: u64, r: u64) ?bool {
+    let x: Num = value_num(ty, l)
+    let y: Num = value_num(ty, r)
+    let exact: ?Num
+    match kind {
+        Arithmetic.Add => exact = x.plus(y)
+        Arithmetic.Sub => exact = x.minus(y)
+        Arithmetic.Mul => exact = x.times(y)
+        Arithmetic.Div => {
+            if y == core::Num.of(0) {
+                return null
+            }
+            exact = x.over(y)
+        }
+        _ => return null
+    }
+    // Past ±(2^64 - 1) a value lies outside every lane.
+    return exact != null && in_lane(ty, exact)
+}
