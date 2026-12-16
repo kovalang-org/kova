@@ -70,32 +70,42 @@ test "an `if` whose every block leaves ends the path" {
     testing::expect(m.dead && m.saved.len() == 0)
 }
 
-test "a view ended on one path is ended after the join, and its sibling path starts with it live" {
+/// A change at `at` to local 0.
+fn change_at(at: u32) Change {
+    return Change{ at: at, place: 0, how: How.Assigned, replaceable: false }
+}
+
+test "a view changed on either path is changed after the join, each change once, in path order" {
     var m = MoveState.new()
     m->branch_start(1)
     m->arm_start()
-    m.flows[0].ended = true
+    m.flows[0].changed = m.changes->add(m.flows[0].changed, change_at(3))
     m->arm_end()
-    testing::expect(!m.flows[0].ended)
+    // The sibling path starts with the view live.
+    testing::expect(m.flows[0].changed.count == 0)
     m->arm_start()
+    m.flows[0].changed = m.changes->add(m.flows[0].changed, change_at(7))
+    m.flows[0].changed = m.changes->add(m.flows[0].changed, change_at(3))
     m->arm_end()
     m->branch_end(true)
-    testing::expect(m.flows[0].ended)
+    let joined: []Change = m.changes.of(m.flows[0].changed)
+    testing::expect(joined.len() == 2 && joined[0].at == 3 && joined[1].at == 7)
 }
 
 test "a join keeps the first move and the outermost loop a value comes from" {
+    var c = ChangeRows{ .. }
     let a: Flow = moved_at(4)
     var b: Flow = moved_at(9)
     b.pending = 2
-    let joined: Flow = a.join(b)
+    let joined: Flow = a.join(b, mut c)
     testing::expect(joined.moved_offset() == 4 && joined.pending == 2)
-    var c = Flow{ pending: 1, .. }
-    testing::expect(b.join(c).pending == 1 && c.join(b).pending == 1)
-    c.pending = 3
-    testing::expect(b.join(c).pending == 2 && b.join(Flow{ .. }).pending == 2)
+    var d = Flow{ pending: 1, .. }
+    testing::expect(b.join(d, mut c).pending == 1 && d.join(b, mut c).pending == 1)
+    d.pending = 3
+    testing::expect(b.join(d, mut c).pending == 2 && b.join(Flow{ .. }, mut c).pending == 2)
 }
 
-test "a view read in a loop whose pass ends it leaves the body to borrow checking" {
+test "a view read in a loop whose pass then changes its place is the error at the change" {
     var w = BodyWorkspace.new()
     let input = BodyInput{
         span: checked::Span{ start: 0, end: 0 },
@@ -106,7 +116,8 @@ test "a view read in a loop whose pass ends it leaves the body to borrow checkin
         types: TypeStore.new(null),
         ..
     }
-    let source: diag::Source = diag::Source.init("f.kova", "")
+    // The place, the view, its read in the pass and the change after it.
+    let source: diag::Source = diag::Source.init("f.kova", "g\nv\nv\ng = x\n")
     var diagnostics = diag::DiagnosticList{ .. }
     w.decls->push(
         LocalDecl{
@@ -115,15 +126,27 @@ test "a view read in a loop whose pass ends it leaves the body to borrow checkin
             type: checked::TYPE_U64,
             start: 0,
             line: 1,
-            lies: Lies{ count: 1, .. },
+            ..
+        },
+    )
+    let lies: Lies = w.views->add([Within.Place{ local: 0 }])
+    w.decls->push(
+        LocalDecl{
+            name: null,
+            local: checked::LocalId{ index: 1 },
+            type: checked::TYPE_U64,
+            start: 2,
+            line: 2,
+            lies: lies,
             ..
         },
     )
     w->loop_start(input)
-    testing::expect(w.moves.flows[0].pending == 1)
-    // The pass reads the view, then changes the place it lies in.
-    w->use_local(source, input, 0, 4, mut diagnostics)
-    w.moves.flows[0].ended = true
-    testing::expect(w->loop_end(source, input, mut diagnostics).error != null)
-    testing::expect(w.refused != "" && diagnostics.items.len() == 0)
+    testing::expect(w.moves.flows[1].pending == 1)
+    w->use_local(source, input, 1, 4, mut diagnostics)
+    let none: Changes = w.moves.flows[1].changed
+    w.moves.flows[1].changed = w.moves.changes->add(none, change_at(6))
+    w->loop_end(source, input, mut diagnostics)
+    testing::expect(diagnostics.items.len() == 1 && diagnostics.items[0].name == "borrowed")
+    testing::expect(diagnostics.items[0].fix == "make the change after the loop")
 }

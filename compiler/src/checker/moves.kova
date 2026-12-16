@@ -28,18 +28,20 @@
 //!
 //! Every move this slice makes is of a record the file declares that
 //! implements `std::Cleanup` itself and has no copy (`Ownership.Owner`), so
-//! the errors' words about plain data and copies are that type's. Not in this
-//! slice, and left to the body's other steps: a part moved out of a local (a
-//! field or a variant's binding), anonymous functions' captures, parameters
-//! taken `mut` or `own` and a move out of a read-only parameter of a record
-//! type, `own` where nothing is taken (each
-//! such `own` leaves the slice), a `let` declared without a value, the
-//! narrowing of optionals and the guard a `bool` local's test gives a move,
-//! borrows (a move out of a place or an assignment to it while a view of it
-//! is read later, whose ended views `views.kova` records in each local's
-//! flow), and the move a diagnostic names as its cause, which no recorded row
-//! shows. A `let` given a place names it instead, and a view never moves
-//! (`views.kova`).
+//! the errors' words about plain data and copies are that type's. A
+//! read-only parameter of such a record borrows what the caller owns: a
+//! move out of it is an error, and moves nothing. A move out of a place or
+//! an assignment to it ends the views that lie in it (`views.kova`). Not in
+//! this slice, and left to the body's other steps: a part moved out of a
+//! local (a field or a variant's binding), anonymous functions' captures,
+//! parameters taken `mut` or `own`, a `let` given a read-only parameter with
+//! `own` (whose fix makes the `let` a view where no later statement breaks
+//! one), a move of a parameter of a function declared on a value, exported,
+//! an iterator or an operator, `own` where nothing is taken (each such `own`
+//! leaves the slice), a `let` declared without a value, the narrowing of
+//! optionals and the guard a `bool` local's test gives a move, and the move
+//! a diagnostic names as its cause, which no recorded row shows. A `let`
+//! given a place names it instead, and a view never moves (`views.kova`).
 
 import std
 import kova_selfhost::ast
@@ -87,8 +89,9 @@ struct Flow {
     /// Set when the value is moved on some path: the first move on the first
     /// path that moved it.
     moved: ?Move = null,
-    /// For a view: a place it lies in changed on some path, which ended it.
-    ended: bool = false,
+    /// For a view: the changes, on the paths here, to a place it lies in,
+    /// each of which ended it.
+    changed: Changes = Changes{ .. },
     /// The depth of the outermost loop whose head the value comes from,
     /// unchanged since: a use of it is a use each later pass makes too.
     pending: ?u32 = null,
@@ -154,8 +157,11 @@ pub struct MoveState {
     loops: work::Work<LoopRows>,
     /// The uses in the open loops of values from their heads, in order.
     uses: work::Work<PendingUse>,
-    /// The moves whose later use has had its error, by local and offset.
+    /// The moves whose later use has had its error, by local and offset,
+    /// and the changes that ended a view read after them, by offset.
     reported: List<u64> = List<u64>.new(),
+    /// Every flow's changes, a range each (`views.kova`).
+    changes: ChangeRows = ChangeRows{ .. },
 }
 
 pub fn MoveState.new() MoveState {
@@ -178,6 +184,7 @@ fn (m: mut MoveState)->reset() {
     m.branches->reset(BRANCH_BYTES, MOVE_KEEP_BYTES)
     m.loops->reset(LOOP_BYTES, MOVE_KEEP_BYTES)
     m.uses->reset(USE_BYTES, MOVE_KEEP_BYTES)
+    m.changes->reset()
     m.reported->clear()
     m.dead = false
 }
@@ -191,13 +198,14 @@ fn (m: mut MoveState)->declared(locals: usize) {
 }
 
 /// What `a` and `b`, the flows at the ends of two paths, are where they meet:
-/// moved by `a`'s move, else by `b`'s, and from the outer loop's head.
-fn (a: Flow).join(b: Flow) Flow {
+/// moved by `a`'s move, else by `b`'s, changed by the changes of both, and
+/// from the outer loop's head.
+fn (a: Flow).join(b: Flow, changes: mut ChangeRows) Flow {
     var out: Flow = b
     if a.moved != null {
         out.moved = a.moved
     }
-    out.ended = a.ended || b.ended
+    out.changed = changes->join(a.changed, b.changed)
     let x: ?u32 = a.pending
     let y: ?u32 = b.pending
     if x != null && (y == null || x < y) {
@@ -245,7 +253,7 @@ fn (m: mut MoveState)->arrive() {
         return
     }
     for i in 0..<usize(b.n) {
-        m.saved->at(ends + i).* = m.saved.at(ends + i).join(m.flows[i])
+        m.saved->at(ends + i).* = m.saved.at(ends + i).join(m.flows[i], mut m.changes)
     }
 }
 
@@ -329,7 +337,7 @@ fn (m: mut MoveState)->leave_loop(out: bool) {
         }
         for i in 0..<usize(l.n) {
             if had {
-                m.saved->at(rows + i).* = m.saved.at(rows + i).join(m.flows[i])
+                m.saved->at(rows + i).* = m.saved.at(rows + i).join(m.flows[i], mut m.changes)
             } else {
                 m.saved->at(rows + i).* = m.flows[i]
             }
@@ -358,22 +366,22 @@ fn (m: mut MoveState)->join_rows(
         return state
     }
     for i in 0..<n {
-        m.saved->at(into + i).* = m.saved.at(into + i).join(m.saved.at(from + i))
+        m.saved->at(into + i).* = m.saved.at(into + i).join(m.saved.at(from + i), mut m.changes)
     }
     return false
 }
 
 /// End the innermost loop after its body. A value the end of a pass, or a
 /// `continue`, leaves moved is reported at its first use that came from the
-/// loop's head, which the next pass would make. A view read so whose place
-/// the pass changed is the borrow error at the change, which borrow checking
-/// reports: such a body leaves the slice. Then the code after the loop
-/// starts from its `break`s, its exit and the end of a pass.
+/// loop's head, which the next pass would make. A view read so, whose place
+/// the pass changed, is the error at each change, which the next pass's
+/// read needs it before. Then the code after the loop starts from its
+/// `break`s, its exit and the end of a pass.
 fn (w: mut BodyWorkspace)->loop_end(
     source: diag::Source,
     input: BodyInput,
     diagnostics: mut diag::DiagnosticList,
-) !BodyError {
+) {
     let l: LoopRows = w.moves.loops->pop(0)
     let n: usize = usize(l.n)
     let depth = u32(w.moves.loops.len() + 1)
@@ -385,7 +393,11 @@ fn (w: mut BodyWorkspace)->loop_end(
     if l.continues {
         if !w.moves.dead {
             for i in 0..<n {
-                w.moves.saved->at(back + i).* = w.moves.saved.at(back + i).join(w.moves.flows[i])
+                w.moves.saved->at(back + i).* = (
+                    w.moves.saved
+                    .at(back + i)
+                    .join(w.moves.flows[i], mut w.moves.changes)
+                )
             }
         }
         back_dead = false
@@ -399,7 +411,7 @@ fn (w: mut BodyWorkspace)->loop_end(
         for i in 0..<n {
             let flow: Flow = w.moves.saved.at(back + i)
             let moved: ?Move = flow.moved
-            if moved == null && !flow.ended {
+            if moved == null && flow.changed.count == 0 {
                 continue
             }
             var at: ?u32 = null
@@ -412,9 +424,9 @@ fn (w: mut BodyWorkspace)->loop_end(
             if at == null {
                 continue
             }
-            if flow.ended {
-                w.refused = "a view read in a loop whose pass changes the place it lies in, which borrow checking reports"
-                return BodyError.OutsideSlice
+            for k in 0..<usize(flow.changed.count) {
+                let c: Change = w.moves.changes.rows[usize(flow.changed.start) + k]
+                w->report_held(source, input, i, at, c, true, mut diagnostics)
             }
             if moved != null {
                 w->report_moved(source, input, i, at, moved, true, mut diagnostics)
@@ -438,7 +450,11 @@ fn (w: mut BodyWorkspace)->loop_end(
                     earlier.earlier = true
                     from.moved = earlier
                 }
-                w.moves.saved->at(breaks + i).* = w.moves.saved.at(breaks + i).join(from)
+                w.moves.saved->at(breaks + i).* = (
+                    w.moves.saved
+                    .at(breaks + i)
+                    .join(from, mut w.moves.changes)
+                )
             }
         }
         after = false
@@ -699,6 +715,18 @@ fn (w: mut BodyWorkspace)->move_out(
         ast::ExprKind.Name => {
             match value.kind {
                 checked::ExprKind.Local => {
+                    let decl = usize(value.kind.local)
+                    if w.decls[decl].param {
+                        try w->move_parameter(
+                            source,
+                            input,
+                            t,
+                            arena.expr(inner).start,
+                            decl,
+                            mut diagnostics,
+                        )
+                        return
+                    }
                     try w->take(mut out, arena, inner, t.into, v)
                     taken = true
                 }
@@ -804,20 +832,54 @@ fn (w: mut BodyWorkspace)->take(
     // Each local is declared once, in order: its index is its declaration's.
     let decl = usize(local)
     w.moves->declared(w.decls.len())
-    if w.decls[decl].param {
-        // A parameter borrows what the caller owns: not in this slice.
-        w.refused = "`own` of a parameter"
-        return BodyError.OutsideSlice
-    }
-    w->end_views(decl)
+    let x: ast::Expr = arena.expr(name)
+    w->end_views(decl, x.start, How.Moved{ into: into })
     row.kind = checked::ExprKind.Moved{ local: local }
     row.intent.take = true
     out->set_expr(v, row)
     if w.moves.dead || w.moves.flows[decl].moved != null {
         return
     }
-    let x: ast::Expr = arena.expr(name)
     w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into, .. }
+}
+
+/// `x`, written at `at`, a read-only parameter of a record whose value moves,
+/// in a moving position, `t`: it borrows what the caller owns, so nothing
+/// moves, and the error says how to take it `own` or, for a `return`, to
+/// return a view of it.
+fn (w: mut BodyWorkspace)->move_parameter(
+    source: diag::Source,
+    input: BodyInput,
+    t: Taken,
+    at: u32,
+    decl: usize,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    // A `let`'s fix rewrites it as a view of the parameter, where no later
+    // statement breaks one; a fixed signature's has other words.
+    if t.to == To.Let {
+        w.refused = "a `let` given a parameter with `own`, whose fix makes it a view"
+        return BodyError.OutsideSlice
+    }
+    if w.fixed_signature {
+        w.refused = "a move of a parameter of a function whose signature is given or read elsewhere"
+        return BodyError.OutsideSlice
+    }
+    let l: LocalDecl = w.decls[decl]
+    let x: String = local_name(source, l)
+    let record: String = input.types.type_name(l.type)
+    var fix: String = "take it with `own`, `${x}: own ${record}`, so its callers give it away, with `own` before it"
+    let result: ?checked::Type = input.result
+    if t.to == To.Returned && result != null && result != checked::ERR {
+        fix = "return a view: `${input.view_header(x)}`; or ${fix}"
+    }
+    diagnostics->add(
+        source,
+        at,
+        "move-parameter",
+        "`${x}` is a parameter, which borrows ${diag::an(record)} the caller still owns, so it can't be moved ${into_text(source, t.into)}",
+        own fix,
+    )
 }
 
 /// A read, at `at`, of local `decl`: a value moved on a path here can't be

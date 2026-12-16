@@ -12,11 +12,12 @@
 //! in `p`.
 //!
 //! A change to a place a view lies in, a move out of it or an assignment
-//! to it, ends the view on that path: the view's flow (`moves.kova`) marks
-//! it, and an `if` joins the marks of its paths as it joins their moves.
-//! Reading a view that ended on a path to the read is the borrow error at
-//! the change, which names the view's last read: borrow checking reports
-//! it, and until then such a body leaves the slice. Not here either: a view
+//! to it, ends the view on that path: the view's flow (`moves.kova`) keeps
+//! the change, and an `if` or a loop joins the changes of its paths as it
+//! joins their moves, each change once. Reading a view that a change on a
+//! path to the read ended is the error at the change, once per change, which
+//! names the read the view was still needed for; a read in a loop before a
+//! change later in the pass is the error for the next pass. Not here: a view
 //! of a part of a local or of an item, a `let` declared without a value,
 //! views of anything but whole locals and parameters of a record the file
 //! declares, and a `let` that names a place without its type written, which
@@ -420,32 +421,270 @@ fn (w: mut BodyWorkspace)->view_return(
     return v
 }
 
-/// A change to local `decl` on the path being checked: a move out of it or
-/// an assignment to it. Each view that lies in it ends here.
-fn (w: mut BodyWorkspace)->end_views(decl: usize) {
+/// How a change ends the views of the place it changes.
+enum How {
+    Assigned,
+    /// Moved into a sink: a local, by name, or the returned value.
+    Moved {
+        into: Sink,
+    },
+}
+
+/// A change, on a path, to a place a view lies in, which ended the view: a
+/// read of the view after it is the error at the change.
+struct Change {
+    /// Where the place changed is written.
+    at: u32,
+    /// The local changed, by its declaration index: the place the view lies
+    /// in, which only a whole local is in this slice.
+    place: u32,
+    how: How,
+    /// Made in the block the view is bound in, with the view not read yet:
+    /// a `let` of the place can move down to the change as `mem::replace`.
+    replaceable: bool,
+}
+
+/// One change is a tag and five words.
+const CHANGE_BYTES: usize = 24
+
+/// A view's changes, as rows `start..<start + count` of the body's list.
+struct Changes implements std::Equality {
+    start: u32 = 0,
+    count: u32 = 0,
+}
+
+/// The changes of every view on the paths of the body being checked, a
+/// range per flow. Rows are only added, so a saved flow's range stays.
+pub struct ChangeRows {
+    rows: List<Change> = List<Change>.new(),
+}
+
+fn (c: mut ChangeRows)->reset() {
+    if c.rows.len() > VIEW_KEEP_BYTES / CHANGE_BYTES {
+        c.rows = List<Change>.new()
+    } else {
+        c.rows->clear()
+    }
+}
+
+fn (c: ChangeRows).of(r: Changes) []Change in c {
+    return c.rows[usize(r.start)..<usize(r.start + r.count)]
+}
+
+/// The changes `to` and `x` after them: in place where `to` are the newest
+/// rows.
+fn (c: mut ChangeRows)->add(to: Changes, x: Change) Changes {
+    if usize(to.start + to.count) == c.rows.len() {
+        c.rows->push(x)
+        return Changes{ start: to.start, count: to.count + 1 }
+    }
+    let start = u32(c.rows.len())
+    for i in 0..<usize(to.count) {
+        c.rows->push(c.rows[usize(to.start) + i])
+    }
+    c.rows->push(x)
+    return Changes{ start: start, count: to.count + 1 }
+}
+
+/// The changes on either of two paths, `a`'s then those of `b` that `a`
+/// lacks, each once.
+fn (c: mut ChangeRows)->join(a: Changes, b: Changes) Changes {
+    var missing: usize = 0
+    for x in c.of(b) {
+        if !changed_at(c.of(a), x.at) {
+            missing += 1
+        }
+    }
+    if missing == 0 {
+        return a
+    }
+    if a.count == 0 {
+        return b
+    }
+    let start = u32(c.rows.len())
+    for i in 0..<usize(a.count) {
+        c.rows->push(c.rows[usize(a.start) + i])
+    }
+    for i in 0..<usize(b.count) {
+        let x: Change = c.rows[usize(b.start) + i]
+        if !changed_at(c.of(a), x.at) {
+            c.rows->push(x)
+        }
+    }
+    return Changes{ start: start, count: a.count + u32(missing) }
+}
+
+fn changed_at(cs: []Change, at: u32) bool {
+    for x in cs {
+        if x.at == at {
+            return true
+        }
+    }
+    return false
+}
+
+/// The start of the innermost block being checked.
+fn (w: BodyWorkspace).block_start() u32 {
+    var k: usize = w.frames.len()
+    for k > 0 {
+        k -= 1
+        let frame: CheckFrame = w.frames.at(k)
+        match frame {
+            CheckFrame.Scope => return frame.scope.block.start
+            _ => {}
+        }
+    }
+    panic("a change outside any block")
+}
+
+/// A change to local `decl` on the path being checked, written at `at`: a
+/// move out of it or an assignment to it. Each view that lies in it ends
+/// here, and a read of one after it is the error at this change.
+fn (w: mut BodyWorkspace)->end_views(decl: usize, at: u32, how: How) {
     if w.moves.dead {
         return
     }
     w.moves->declared(w.decls.len())
     for i in 0..<w.decls.len() {
-        for p in w.views.at(w.decls[i].lies) {
-            if p == Within.Place{ local: u32(decl) } {
-                w.moves.flows[i].ended = true
-            }
+        let l: LocalDecl = w.decls[i]
+        if l.hidden || !w.views.at(l.lies).contains(Within.Place{ local: u32(decl) }) {
+            continue
         }
+        // A view still in scope is bound in this block where this block
+        // holds its `let`.
+        let c = Change{
+            at: at,
+            place: u32(decl),
+            how: how,
+            replaceable: l.reads == 0 && l.start > w.block_start(),
+        }
+        let had: Changes = w.moves.flows[i].changed
+        w.moves.flows[i].changed = w.moves.changes->add(had, c)
     }
 }
 
-/// A read of local `decl`, a view: one that ended on a path here is the
-/// borrow error at the change that ended it, which needs the view's last
-/// read, so the body is left to borrow checking.
-fn (w: mut BodyWorkspace)->read_view(decl: usize) !BodyError {
+/// A read, at `at`, of local `decl`: where it is a view that a change on a
+/// path here ended, the error at each such change, once per change.
+fn (w: mut BodyWorkspace)->read_view(
+    source: diag::Source,
+    input: BodyInput,
+    decl: usize,
+    at: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
     if w.moves.dead || w.decls[decl].lies.count == 0 {
         return
     }
     w.moves->declared(w.decls.len())
-    if w.moves.flows[decl].ended {
-        w.refused = "a view read after a change to the place it lies in, which borrow checking reports"
-        return BodyError.OutsideSlice
+    let changed: Changes = w.moves.flows[decl].changed
+    for k in 0..<usize(changed.count) {
+        let c: Change = w.moves.changes.rows[usize(changed.start) + k]
+        w->report_held(source, input, decl, at, c, false, mut diagnostics)
     }
+}
+
+/// Report change `c` to the place view `decl` lies in, now that the view
+/// is read at `at` after it: in this pass of a loop or, for `next_pass`, in
+/// the next. Each change is reported once, at the change, with the read
+/// the view was still needed for.
+fn (w: mut BodyWorkspace)->report_held(
+    source: diag::Source,
+    input: BodyInput,
+    decl: usize,
+    at: u32,
+    c: Change,
+    next_pass: bool,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    // Keyed apart from the moves, by the change alone: a change that ended
+    // several views is reported at the first read of one.
+    let key: u64 = (u64(0xFFFFFFFF) << 32) | u64(c.at)
+    for k in w.moves.reported {
+        if k == key {
+            return
+        }
+    }
+    w.moves.reported->push(key)
+    let l: LocalDecl = w.decls[decl]
+    let v: String = local_name(source, l)
+    let place: String = local_name(source, w.decls[usize(c.place)])
+    let line: u32 = source.line_col(at).line
+    let same_line: bool = !next_pass && line == source.line_col(c.at).line
+    let how: String
+    match c.how {
+        How.Assigned => how = "assigned"
+        How.Moved => how = "moved ${into_text(source, c.how.into)}"
+    }
+    let when: String
+    if next_pass {
+        when = "is read on line ${line} in the next pass of the loop"
+    } else if same_line {
+        when = "is read after it on this line"
+    } else {
+        when = "is read on line ${line}"
+    }
+    // A view of this slice is of a value with no copy: no owner stands in
+    // for it, and the change must wait.
+    let fix: String
+    if next_pass {
+        fix = "make the change after the loop"
+    } else if same_line {
+        fix = "make the change on a line after the last read of `${v}`"
+    } else {
+        let below: String = "move the change below the last read of `${v}`, on line ${line} or later"
+        let r: ?String = w.replace_fix(source, input, l, c)
+        if r != null {
+            fix = "${r}; or ${below}"
+        } else {
+            fix = own below
+        }
+    }
+    diagnostics->add(
+        source,
+        c.at,
+        "borrowed",
+        "`${place}` is borrowed while `${v}` is in use, so it can't be ${how}: `${v}`, bound on line ${l.line}, is a view of `${place}` and ${when}",
+        own fix,
+    )
+}
+
+/// For `l`, a `let` of a place, and `c`, a plain `=` to that place on a line
+/// of its own, the fix that keeps the old value as the new one goes in: the
+/// `let` moved down to the change as `mem::replace`. Null for any other.
+fn (w: BodyWorkspace).replace_fix(
+    source: diag::Source,
+    input: BodyInput,
+    l: LocalDecl,
+    c: Change,
+) ?String {
+    if !l.named || !c.replaceable {
+        return null
+    }
+    match c.how {
+        How.Assigned => {}
+        _ => return null
+    }
+    let place: String = local_name(source, w.decls[usize(c.place)])
+    let text: String = source.text
+    var end: usize = usize(c.at)
+    for end < text.len() && text[end] != '\n' {
+        end += 1
+    }
+    let rest: String = text[usize(c.at)..<end]
+    if !rest.starts_with(place) {
+        return null
+    }
+    var k: usize = place.len()
+    for k < rest.len() && rest[k] == ' ' {
+        k += 1
+    }
+    if !rest[k..].starts_with("= ") {
+        return null
+    }
+    let value: String = rest[(k + 2)..].trim()
+    if value.len() == 0 {
+        return null
+    }
+    let name: String = typed(local_name(source, l), l.type, input.types.type_name(l.type))
+    return "to keep the value it replaces, write `let ${name} = mem::replace(mut ${place}, ${value})` here, in place of the `let` on line ${l.line}"
 }
