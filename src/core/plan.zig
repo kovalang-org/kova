@@ -1238,11 +1238,21 @@ pub const Plan = struct {
         return try std.fmt.allocPrintSentinel(p.a, "{s}.{s}{s}", .{ owner, f.name, f.traceSuffix() }, 0);
     }
 
-    /// A read of a constant is keyed by its folded items, which all its reads share.
-    pub const ConstantRead = struct { items: [*]const *C.Expr, type: F.ValueTypeId };
+    /// A read of a constant is keyed by its folded items, which all its reads
+    /// share. An empty run has no items to identify it and an arbitrary
+    /// address, so every empty run of a type is one key (null): its storage
+    /// depends on the type alone.
+    pub const ConstantRead = struct {
+        items: ?[*]const *C.Expr,
+        type: F.ValueTypeId,
+
+        fn of(ty: F.ValueTypeId, items: []const *C.Expr) ConstantRead {
+            return .{ .items = if (items.len == 0) null else items.ptr, .type = ty };
+        }
+    };
 
     fn layOutConstant(p: *Plan, ty: F.ValueTypeId, items: []const *C.Expr, x: *const C.Expr) Error!?G.Static {
-        const slot = try p.constants.getOrPut(p.a, .{ .items = items.ptr, .type = ty });
+        const slot = try p.constants.getOrPut(p.a, .of(ty, items));
         if (!slot.found_existing) {
             const types = p.module.typeDecls();
             const stored = V.layout(types, ty);
@@ -1254,7 +1264,7 @@ pub const Plan = struct {
 
     /// The storage of a constant read the plan admitted, of folded `items`.
     pub fn constant(p: *const Plan, ty: F.ValueTypeId, items: []const *C.Expr) G.Static {
-        return p.constants.get(.{ .items = items.ptr, .type = ty }).?.?;
+        return p.constants.get(.of(ty, items)).?.?;
     }
 
     pub fn binding(p: *const Plan, n: image.Name, copies: []const image.Name) bool {
