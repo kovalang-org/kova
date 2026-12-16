@@ -159,6 +159,15 @@ void        _mi_os_free(void* p, size_t size, mi_memid_t memid);
 void        _mi_os_free_ex(void* p, size_t size, bool still_committed, mi_memid_t memid);
 
 size_t      _mi_os_page_size(void);
+
+// Kova: sizing an allocation can precede process initialization. On POSIX,
+// libc already knows the page size; do not read mimalloc's OS config yet.
+#if defined(MI_KOVA_LAZY_INIT)
+#include <unistd.h>
+#define mi_request_page_size() ((size_t)getpagesize())
+#else
+#define mi_request_page_size() _mi_os_page_size()
+#endif
 size_t      _mi_os_good_alloc_size(size_t size);
 bool        _mi_os_has_overcommit(void);
 bool        _mi_os_has_virtual_reserve(void);

@@ -192,6 +192,12 @@ void _mi_prim_mem_init( mi_os_mem_config_t* config )
   config->has_partial_free = true;    // mmap can free in parts
   config->has_virtual_reserve = true; // todo: check if this true for NetBSD?  (for anonymous mmap with PROT_NONE)
 
+#if defined(MI_KOVA_LAZY_INIT)
+}
+
+// Kova: process-wide policy takes effect even for programs that never allocate.
+static void mi_prim_init_process_thp(void) {
+#endif
   // Kova: the private heap can skip its own THP requests, but must not change the host's policy.
   #if (defined(__linux__) || defined(__ANDROID__)) && defined(PR_GET_THP_DISABLE) && !defined(MI_KOVA_LOCAL_THP)
   #if defined(MI_NO_THP)
@@ -783,7 +789,19 @@ void _mi_prim_process_info(mi_process_info_t* pinfo)
 //----------------------------------------------------------------
 
 void _mi_prim_out_stderr( const char* msg ) {
+  #if defined(MI_KOVA_LAZY_INIT)
+  // Kova: the first caller may be a worker while its caller owns the stdio lock.
+  const int err = errno;
+  size_t len = _mi_strlen(msg);
+  while (len > 0) {
+    const ssize_t n = syscall(SYS_write, STDERR_FILENO, msg, len);
+    if (n > 0) { msg += n; len -= (size_t)n; }
+    else if (n == 0 || errno != EINTR) break;
+  }
+  errno = err;
+  #else
   fputs(msg,stderr);
+  #endif
 }
 
 

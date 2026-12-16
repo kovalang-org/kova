@@ -39,7 +39,15 @@ terms of the MIT license. A copy of the license can be found in the file
     #define mi_attr_destructor  __attribute__((destructor))
   #endif
   static void mi_attr_constructor mi_process_attach(void) {
+    #if defined(MI_KOVA_LAZY_INIT)
+    // Kova: keep the initial thread's identity and reserve the cleanup key,
+    // but attach no heap.
+    mi_atomic_store_relaxed(&mi_kova_initial_thread, _mi_thread_id());
+    mi_kova_reserve_thread_key();
+    mi_prim_init_process_thp();
+    #else
     _mi_auto_process_init();
+    #endif
   }
   static void mi_attr_destructor mi_process_detach(void) {
     _mi_auto_process_done();

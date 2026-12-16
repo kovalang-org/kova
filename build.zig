@@ -980,6 +980,7 @@ fn heapArchive(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.LazyPa
     const Static = @import("src/precompiled.zig").Static;
     const root = b.path("vendor/mimalloc");
     const m = muslModule(b, target);
+    m.addCMacro("MI_KOVA_LAZY_INIT", "1");
     m.addIncludePath(root.path(b, "include"));
     m.addCSourceFile(.{
         .file = root.path(b, "src/static.c"),

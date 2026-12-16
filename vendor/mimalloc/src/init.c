@@ -222,6 +222,20 @@ void _mi_heap_guarded_init(mi_heap_t* heap) {
 #endif
 
 
+#if defined(MI_KOVA_LAZY_INIT) // Kova: the static musl bundle only
+#include <pthread.h>
+
+static _Atomic(uintptr_t) mi_kova_initial_thread;
+static _Atomic(bool) mi_kova_process_ready;
+static void mi_process_init_body(void);
+
+static void mi_kova_reserve_thread_key(void) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, _mi_prim_thread_init_auto_done);
+}
+
+#endif
+
 static void mi_heap_main_init(void) {
   if (_mi_heap_main.cookie == 0) {
     _mi_heap_main.thread_id = _mi_thread_id();
@@ -479,16 +493,25 @@ static bool _mi_thread_heap_done(mi_heap_t* heap) {
 
 // Set up handlers so `mi_thread_done` is called automatically
 static void mi_process_setup_auto_thread_done(void) {
+  #if defined(MI_KOVA_LAZY_INIT) // Kova: also handle callers before the key constructor
+  mi_kova_reserve_thread_key();
+  #else
   static bool tls_initialized = false; // fine if it races
   if (tls_initialized) return;
   tls_initialized = true;
   _mi_prim_thread_init_auto_done();
+  #endif
   _mi_heap_set_default_direct(&_mi_heap_main);
 }
 
 
 bool _mi_is_main_thread(void) {
+  #if defined(MI_KOVA_LAZY_INIT)
+  // Kova: a worker can bootstrap the process but must not keep the main heap.
+  return (_mi_heap_main.thread_id == _mi_thread_id());
+  #else
   return (_mi_heap_main.thread_id==0 || _mi_heap_main.thread_id == _mi_thread_id());
+  #endif
 }
 
 static _Atomic(size_t) thread_count = MI_ATOMIC_VAR_INIT(1);
@@ -577,8 +600,13 @@ mi_decl_nodiscard bool mi_is_redirected(void) mi_attr_noexcept {
   return _mi_is_redirected();
 }
 
-// Called once by the process loader from `src/prim/prim.c`
+// Called once by the process loader, or by the first allocation (Kova).
 void _mi_auto_process_init(void) {
+  #if defined(MI_KOVA_LAZY_INIT)
+  // Kova: a deferred cancellation at an OS probe must not leave partial setup.
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  #endif
   mi_heap_main_init();
   #if defined(__APPLE__) || defined(MI_TLS_RECURSE_GUARD)
   volatile mi_heap_t* dummy = _mi_heap_default; // access TLS to allocate it before setting tls_initialized to true;
@@ -588,7 +616,11 @@ void _mi_auto_process_init(void) {
   mi_assert_internal(_mi_is_main_thread());
   _mi_options_init();
   mi_process_setup_auto_thread_done();
+  #if defined(MI_KOVA_LAZY_INIT)
+  mi_process_init_body();  // Kova: no recursive entry into pthread_once
+  #else
   mi_process_init();
+  #endif
   if (_mi_is_redirected()) _mi_verbose_message("malloc is redirected.\n");
 
   // show message from the redirector (if present)
@@ -600,6 +632,18 @@ void _mi_auto_process_init(void) {
 
   // reseed random
   _mi_random_reinit_if_weak(&_mi_heap_main.random);
+
+  #if defined(MI_KOVA_LAZY_INIT) // Kova
+  if (mi_atomic_load_relaxed(&mi_kova_initial_thread) != _mi_thread_id()) {
+    // The bootstrap heap is only needed for the initialization above. Do not
+    // give it to a worker: it cannot abandon its segments on thread exit.
+    _mi_heap_main.thread_id = 0;
+    _mi_heap_set_default_direct((mi_heap_t*)&_mi_heap_empty);
+  }
+  _mi_process_is_initialized = true;
+  mi_atomic_store_release(&mi_kova_process_ready, true);
+  pthread_setcancelstate(cancel_state, NULL);
+  #endif
 }
 
 #if defined(_WIN32) && (defined(_M_IX86) || defined(_M_X64))
@@ -622,6 +666,15 @@ static void mi_detect_cpu_features(void) {
 #endif
 
 // Initialize the process; called by thread_init or the process loader
+#if defined(MI_KOVA_LAZY_INIT)
+void mi_process_init(void) mi_attr_noexcept {
+  // Kova: wait for process setup on the existing empty-heap path.
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, _mi_auto_process_init);
+}
+
+static void mi_process_init_body(void) {
+#else
 void mi_process_init(void) mi_attr_noexcept {
   // ensure we are called once
   static mi_atomic_once_t process_init;
@@ -630,13 +683,18 @@ void mi_process_init(void) mi_attr_noexcept {
 	#endif
   if (!mi_atomic_once(&process_init)) return;
   _mi_process_is_initialized = true;
+#endif
   _mi_verbose_message("process init: 0x%zx\n", _mi_thread_id());
+  #if !defined(MI_KOVA_LAZY_INIT)
   mi_process_setup_auto_thread_done();
+  #endif
 
   mi_detect_cpu_features();
   _mi_os_init();
+  #if !defined(MI_KOVA_LAZY_INIT)
   mi_heap_main_init();
   mi_thread_init();
+  #endif
 
   #if defined(_WIN32)
   // On windows, when building as a static lib the FLS cleanup happens to early for the main thread.
@@ -668,7 +726,11 @@ void mi_process_init(void) mi_attr_noexcept {
 // Called when the process is done (cdecl as it is used with `at_exit` on some platforms)
 void mi_cdecl mi_process_done(void) mi_attr_noexcept {
   // only shutdown if we were initialized
+  #if defined(MI_KOVA_LAZY_INIT) // Kova: another thread can be initializing during exit
+  if (!mi_atomic_load_acquire(&mi_kova_process_ready)) return;
+  #else
   if (!_mi_process_is_initialized) return;
+  #endif
   // ensure we are called once
   static bool process_done = false;
   if (process_done) return;
@@ -710,6 +772,9 @@ void mi_cdecl mi_process_done(void) mi_attr_noexcept {
 }
 
 void mi_cdecl _mi_auto_process_done(void) mi_attr_noexcept {
+  #if defined(MI_KOVA_LAZY_INIT)
+  if (!mi_atomic_load_acquire(&mi_kova_process_ready)) return; // Kova: options may not be published yet
+  #endif
   if (_mi_option_get_fast(mi_option_destroy_on_exit)>1) return;
   mi_process_done();
 }

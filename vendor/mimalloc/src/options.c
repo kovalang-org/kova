@@ -664,7 +664,12 @@ static void mi_option_init(mi_option_desc_t* desc) {
     }
     mi_assert_internal(desc->init != UNINIT);
   }
-  else if (!_mi_preloading()) {
+  else if (!_mi_preloading()
+           #if defined(MI_KOVA_LAZY_INIT)
+           // Kova: the constructor already settles the process-wide option.
+           || desc->option == mi_option_allow_thp
+           #endif
+  ) {
     desc->init = DEFAULTED;
   }
 }

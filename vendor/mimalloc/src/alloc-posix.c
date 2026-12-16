@@ -73,11 +73,11 @@ mi_decl_nodiscard mi_decl_restrict void* mi_memalign(size_t alignment, size_t si
 }
 
 mi_decl_nodiscard mi_decl_restrict void* mi_valloc(size_t size) mi_attr_noexcept {
-  return mi_memalign( _mi_os_page_size(), size );
+  return mi_memalign( mi_request_page_size(), size );
 }
 
 mi_decl_nodiscard mi_decl_restrict void* mi_pvalloc(size_t size) mi_attr_noexcept {
-  size_t psize = _mi_os_page_size();
+  size_t psize = mi_request_page_size();
   if (size >= SIZE_MAX - psize) return NULL; // overflow
   size_t asize = _mi_align_up(size, psize);
   return mi_malloc_aligned(asize, psize);

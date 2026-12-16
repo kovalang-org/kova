@@ -373,8 +373,15 @@ static void _mi_stats_print(mi_stats_t* stats, mi_output_fun* out0, void* arg0) 
 static mi_msecs_t mi_process_start; // = 0
 
 static mi_stats_t* mi_stats_get_default(void) {
+  #if defined(MI_KOVA_LAZY_INIT)
+  // Kova: resetting stats inside process init must not re-enter pthread_once.
+  // Reporting stats at shutdown must not create a thread heap, either.
+  mi_heap_t* heap = mi_prim_get_default_heap();
+  return (mi_heap_is_initialized(heap) ? &heap->tld->stats : &_mi_stats_main);
+  #else
   mi_heap_t* heap = mi_heap_get_default();
   return &heap->tld->stats;
+  #endif
 }
 
 static void mi_stats_merge_from(mi_stats_t* stats) {
