@@ -1,0 +1,160 @@
+import std::testing
+
+fn check_x86_file(
+    tag: u16,
+    place: u64,
+    binding: FileBinding,
+    addend: i64,
+    initial: u64,
+    len: usize,
+    want: ?u64,
+) {
+    let kind: ?X86Fixup = X86Fixup.from_tag(tag)
+    if kind == null {
+        panic("missing x86-64 fixup ${tag}")
+    }
+    testing::expect(kind.tag() == tag)
+    var field: [8]u8 = u64.to_little_endian(initial)
+    let result: !RelocationError = kind.apply_file(mut field[0..<len], place, binding, addend)
+    check_relocation(tag, place, addend, initial, want, field, result.error != null)
+}
+
+fn check_x86_hosted(
+    tag: u16,
+    place: u64,
+    binding: Binding,
+    addend: i64,
+    initial: u64,
+    len: usize,
+    want: ?u64,
+) {
+    let kind: ?X86Fixup = X86Fixup.from_tag(tag)
+    if kind == null {
+        panic("missing x86-64 fixup ${tag}")
+    }
+    testing::expect(kind.tag() == tag)
+    var field: [8]u8 = u64.to_little_endian(initial)
+    let result: !RelocationError = kind.apply(mut field[0..<len], place, binding, addend)
+    check_relocation(tag, place, addend, initial, want, field, result.error != null)
+}
+
+fn check_arm_file(
+    tag: u16,
+    place: u64,
+    binding: FileBinding,
+    addend: i64,
+    initial: u64,
+    len: usize,
+    want: ?u64,
+) {
+    let kind: ?ArmFixup = ArmFixup.from_tag(tag)
+    if kind == null {
+        panic("missing arm64 fixup ${tag}")
+    }
+    testing::expect(kind.tag() == tag)
+    var field: [8]u8 = u64.to_little_endian(initial)
+    let result: !RelocationError = kind.apply_file(mut field[0..<len], place, binding, addend)
+    check_relocation(tag, place, addend, initial, want, field, result.error != null)
+}
+
+fn check_arm_hosted(
+    tag: u16,
+    place: u64,
+    binding: Binding,
+    addend: i64,
+    initial: u64,
+    len: usize,
+    want: ?u64,
+) {
+    let kind: ?ArmFixup = ArmFixup.from_tag(tag)
+    if kind == null {
+        panic("missing arm64 fixup ${tag}")
+    }
+    testing::expect(kind.tag() == tag)
+    var field: [8]u8 = u64.to_little_endian(initial)
+    let result: !RelocationError = kind.apply(mut field[0..<len], place, binding, addend)
+    check_relocation(tag, place, addend, initial, want, field, result.error != null)
+}
+
+fn check_relocation(
+    tag: u16,
+    place: u64,
+    addend: i64,
+    initial: u64,
+    want: ?u64,
+    field: [8]u8,
+    failed: bool,
+) {
+    let actual = u64.from_little_endian(field)
+    let expected: u64 = want ?? initial
+    if failed != (want == null) || actual != expected {
+        panic("kind ${tag:x}, place ${place:x}, addend ${addend}: expected refusal ${want == null} and bytes ${expected:x}; got refusal ${failed} and bytes ${actual:x}")
+    }
+}
+
+test "arm64 relocation classification and trampoline bytes match Zig" {
+    testing::expect(try ArmFixup.from_elf(0) == null)
+    testing::expect(try ArmFixup.from_elf(282) == ArmFixup.Call26)
+    testing::expect(try ArmFixup.from_elf(311) == ArmFixup.AdrPrelPgHi21)
+    testing::expect(try ArmFixup.from_elf(312) == ArmFixup.AddAbsLo12Nc)
+    testing::expect(try ArmFixup.from_elf(549) == ArmFixup.TlsleAddTprelHi12)
+    testing::expect(try ArmFixup.from_elf(551) == ArmFixup.TlsleAddTprelLo12Nc)
+    testing::expect(ArmFixup.from_elf(562).error != null)
+    testing::expect(ArmFixup.from_tag(0) == null)
+    testing::expect(X86Fixup.from_tag(0x100) == null)
+    testing::expect(arm_relax_got_load(0xf9400043) == 0x91000043)
+    testing::expect(arm_relax_got_load(0xb9400043) == null)
+    testing::expect(arm_relax_got_load(0xf940005f) == null)
+    testing::expect(arm_page_offset(0x11000000) == ArmFixup.AddAbsLo12Nc)
+    testing::expect(arm_page_offset(0x91400000) == ArmFixup.AddAbsLo12Nc)
+    testing::expect(arm_page_offset(0x39400001) == ArmFixup.Ldst8AbsLo12Nc)
+    testing::expect(arm_page_offset(0x79400001) == ArmFixup.Ldst16AbsLo12Nc)
+    testing::expect(arm_page_offset(0xb9400001) == ArmFixup.Ldst32AbsLo12Nc)
+    testing::expect(arm_page_offset(0xf9400001) == ArmFixup.Ldst64AbsLo12Nc)
+    testing::expect(arm_page_offset(0x3dc00001) == ArmFixup.Ldst128AbsLo12Nc)
+    testing::expect(ArmFixup.Abs64.file_width() == 8)
+    testing::expect(ArmFixup.Prel64.file_width() == 8)
+    testing::expect(ArmFixup.GotLoadPage21.file_width() == 4)
+    expect_bytes(
+        arm_trampoline(0x1122_3344_5566_7788),
+        [0x50, 0, 0, 0x58, 0, 0x02, 0x1f, 0xd6, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+    )
+}
+
+test "wide relocation helpers keep carries, borrows and signed bounds distinct" {
+    let below = Wide.word(0).plus(i64.MIN).minus(u64.MAX)
+    testing::expect(below.checked_signed() == null)
+    testing::expect(below.checked_word() == null)
+    testing::expect(below.lo == 0x8000_0000_0000_0001)
+    testing::expect(below.hi == -2)
+    let above = Wide.word(u64.MAX).plus(i64.MAX)
+    testing::expect(above.checked_signed() == null)
+    testing::expect(above.checked_word() == null)
+    testing::expect(above.minus(u64.MAX).checked_signed() == i64.MAX)
+    testing::expect(Wide.word(1 << 63).plus(i64.MIN).checked_word() == 0)
+    testing::expect(Wide.word(0).plus(i64.MIN).checked_signed() == i64.MIN)
+    testing::expect(Wide.word(u64.MAX).plus(1).pages().checked_word() == (1 << 52))
+    testing::expect(Wide.word(0).plus(-1).pages().checked_signed() == -1)
+    testing::expect(arm_page_delta(0x7fff_ffff_ffff_f123, 0x8000_0000_0000_0999) == null)
+    testing::expect(arm_page_delta(u64.MAX, 0) == -4096)
+}
+
+test "local x86-64 patches check the complete signed displacement" {
+    var field: [4]u8 = i32.to_little_endian(123)
+    try x86_patch_relative(mut field, 0, 0x8000_0003)
+    testing::expect(i32.from_little_endian(field) == i32.MAX)
+    testing::expect(x86_patch_relative(mut field, 0, 0x8000_0004).error != null)
+    testing::expect(x86_patch_relative(mut field, 0, u64.MAX).error != null)
+    testing::expect(i32.from_little_endian(field) == i32.MAX)
+}
+
+test "local arm64 branch patches keep other fields and check signed reach" {
+    var code: [4]u8 = u32.to_little_endian(0x5400_0001)
+    try arm_patch_branch(mut code, 0, (1 << 20) - 4)
+    testing::expect(u32.from_little_endian(code) == 0x547f_ffe1)
+    testing::expect(arm_patch_branch(mut code, 0, 1 << 20).error != null)
+    testing::expect(u32.from_little_endian(code) == 0x547f_ffe1)
+    // Local offsets use an arithmetic shift, unlike external branch fixups.
+    try arm_patch_branch(mut code, 0, 7)
+    testing::expect(u32.from_little_endian(code) == 0x5400_0021)
+}

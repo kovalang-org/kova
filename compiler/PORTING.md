@@ -1,4 +1,4 @@
-# Porting Kova's front end
+# Porting Kova's compiler
 
 The lexer, syntax tree, parser, document printer and formatter mirror the Zig front end at `666185402`, with the omissions below. This package builds the `kova_format` command, not the full compiler. It uses the repository's [licence](../LICENSE).
 
@@ -136,6 +136,28 @@ There are no changes to Zig's parser subjects or its document printer in that ra
 - The formatter guard compares fields explicitly instead of reflecting them, and uses arena-relative expression and statement work items. It ignores the same offset fields and source indexes, and preserves the parser’s `nesting` exception.
 - A repeated run can clear and reuse lexing, source line and spelling buffers, and the parser's scratch and AST arena lists after each file. The tree's handles and spellings are valid only until their arena and source buffers are reused.
 - The single-file CLI scans the input for declared habit names before parsing, as the Zig driver does across its inputs; it shares the initial lexing with the formatter guard.
+
+### Target facts, instruction fields and fixups
+
+- Zig target reflection and bitsets → ordered target constants and typed platform words. Target names used for builds are exact; filename diagnostics accept the same aliases and share their snake-case conversion with the front end.
+- Zig encoder allocators and sub-byte operands → one reusable `List<u8>` per encoder, typed register banks and operation enums, with explicit masks, shifts and little-endian stores. The operand and clobber checks are explicit; no byte stream depends on Kova's memory layout.
+- Zig's open relocation kind and `i128` expressions → an opaque `u16` image tag decoded by the selected ISA, typed bindings, and a signed high limb plus an unsigned low limb. Range checks precede writes; only modulo words and no-check fields keep low bits intentionally. The local A64 branch patch still rounds to word units; external branches reject misalignment.
+- The package tests use the Zig instruction vectors and recorded relocation bytes, including unchanged bytes on refusal. From the repository root, with the pinned Zig and a built `zig-out/bin/kova`, refresh the relocation vectors with:
+
+  ```sh
+  (
+    set -e
+    scratch=$(mktemp -d)
+    trap 'rm -r -- "$scratch"' EXIT
+    ln -s "$PWD/src" "$scratch/src"
+    cp tools/selfhost/record_target_vectors.zig "$scratch/"
+    (cd "$scratch" && zig run record_target_vectors.zig) > "$scratch/relocation_vectors.test.kova"
+    cp "$scratch/relocation_vectors.test.kova" compiler/src/abi/
+    zig-out/bin/kova check compiler/
+  )
+  ```
+
+  The recorder prints the supplemental instruction bytes, patch results and logical-immediate digest on stderr. No Kova MIR or image placement code calls these encoders yet.
 
 ## C declaration tables
 

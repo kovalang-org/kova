@@ -1,0 +1,331 @@
+//! Reserved platform words and spelling repairs.
+
+import std::ascii
+
+/// The lowercase `snake_case` form: `HTTPServer` is `http_server`, `parseURLs` is `parse_urls`.
+pub fn to_snake_case(name: String) String {
+    var out = ""
+    for i, c in name.bytes() {
+        if is_upper(c) {
+            let prev: u8
+            if i > 0 {
+                prev = name[i - 1]
+            } else {
+                prev = '_'
+            }
+            let next: u8 = name.get(i + 1) ?? '_'
+            let after: u8 = name.get(i + 2) ?? '_'
+            let plural: bool = next == 's' && !is_lower(after) && !(c == 'A' && is_upper(after))
+            let word_start: bool = (
+                is_lower(prev)
+                || ascii::is_digit(prev)
+                || (is_upper(prev) && is_lower(next) && !plural)
+            )
+            if word_start {
+                out->append("_")
+            }
+            out->push(c + ('a' - 'A'))
+        } else {
+            out->push(c)
+        }
+    }
+    return out
+}
+
+fn is_upper(c: u8) bool {
+    return c >= 'A' && c <= 'Z'
+}
+
+fn is_lower(c: u8) bool {
+    return c >= 'a' && c <= 'z'
+}
+
+/// The file/module rule is stricter than checking a name already lexed as an identifier.
+pub fn snake_case(name: String) bool {
+    if name.len() == 0 || !is_lower(name[0]) {
+        return false
+    }
+    for c in name.bytes() {
+        if !is_lower(c) && !ascii::is_digit(c) && c != '_' {
+            return false
+        }
+    }
+    return true
+}
+
+enum Word {
+    OsOnly {
+        os: Os,
+    },
+    ArchOnly {
+        arch: Arch,
+    },
+    One {
+        target: Target,
+    },
+    Unix,
+}
+
+fn (w: Word).text() String {
+    match w {
+        Word.OsOnly => return w.os.word()
+        Word.ArchOnly => {
+            if w.arch == Arch.X8664 {
+                return "x86_64"
+            }
+            return "arm64"
+        }
+        Word.One => return w.target.name()
+        Word.Unix => return "unix"
+    }
+}
+
+fn (w: Word).covers(t: Target) bool {
+    match w {
+        Word.OsOnly => return w.os == t.os
+        Word.ArchOnly => return w.arch == t.arch
+        Word.One => return w.target == t
+        Word.Unix => return t.os != Os.Windows
+    }
+}
+
+fn (a: Word).overlaps(b: Word) bool {
+    for t in ALL {
+        if a.covers(t) && b.covers(t) {
+            return true
+        }
+    }
+    return false
+}
+
+fn single(text: String) ?Word {
+    match ascii::lower(text) {
+        "linux" => return Word.OsOnly{ os: Os.Linux }
+        "macos", "darwin", "osx" => return Word.OsOnly{ os: Os.Macos }
+        "windows", "win32", "win64" => return Word.OsOnly{ os: Os.Windows }
+        "unix", "posix" => return Word.Unix
+        "x86_64", "amd64", "x64" => return Word.ArchOnly{ arch: Arch.X8664 }
+        "arm64", "aarch64" => return Word.ArchOnly{ arch: Arch.Arm64 }
+        _ => return null
+    }
+}
+
+fn (a: Word).pair(b: Word) ?Word {
+    match a {
+        Word.OsOnly => {
+            match b {
+                Word.ArchOnly => return Word.One{ target: Target{ arch: b.arch, os: a.os } }
+                _ => {}
+            }
+        }
+        Word.ArchOnly => {
+            match b {
+                Word.OsOnly => return Word.One{ target: Target{ arch: a.arch, os: b.os } }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn word(text: String) ?Word {
+    let dash: ?usize = text.index_of("-")
+    if dash == null {
+        return single(text)
+    }
+    let left: ?Word = single(text[..<dash])
+    let right: ?Word = single(text[(dash + 1)..])
+    if left == null || right == null {
+        return null
+    }
+    return left.pair(right)
+}
+
+pub struct NameProblem {
+    pub message: String,
+    pub fix: String,
+}
+
+/// The first `.test` stays separate. All other dotted parts become part of the
+/// unsuffixed suggestion; the future spelling leaves the target separate too.
+pub fn file_name(name: String) ?NameProblem {
+    if !name.ends_with(".kova") {
+        return null
+    }
+    let stem: String = name[..<(name.len() - 5)]
+    let first_dot: ?usize = stem.index_of(".")
+    if first_dot == null || stem[first_dot..] == ".test" {
+        return null
+    }
+    var all: String = stem[..<first_dot].clone()
+    var rest: String = all.clone()
+    var tested = false
+    var twice = false
+    var found: ?Word = null
+    var second: ?Word = null
+    var other_at: ?usize = null
+    var at: usize = first_dot + 1
+    for part in stem[at..].split(".") {
+        let start: usize = at
+        at += part.len() + 1
+        if part == "test" {
+            if !tested {
+                tested = true
+                continue
+            }
+            twice = true
+        }
+        all->append("_")
+        all->append(part)
+        let platform: ?Word = word(part)
+        if platform != null {
+            if found == null {
+                found = platform
+                continue
+            }
+            let both: ?Word = found.pair(platform)
+            if both != null {
+                found = both
+                continue
+            }
+            if second == null {
+                second = platform
+            }
+        }
+        if other_at == null {
+            other_at = start
+        }
+        rest->append("_")
+        rest->append(part)
+    }
+    let test_part: String
+    if tested {
+        test_part = ".test"
+    } else {
+        test_part = ""
+    }
+    let today: String = rename(all, test_part)
+    if twice {
+        return NameProblem{
+            message: "`${name}` has the part `.test` twice, and a test file's name has it once, last",
+            fix: own today,
+        }
+    }
+    if found != null {
+        let label: String = found.text()
+        let kept = "and files for one target aren't built yet"
+        let fix = "until they are, ${today}, a file for every target"
+        if second != null {
+            return NameProblem{
+                message: "`${name}` names two targets, `${label}` and `${second.text()}`, and a file is for at most one (an OS, an architecture, `os-arch`, or `unix`), ${kept}",
+                fix: own fix,
+            }
+        }
+        let base: String = to_snake_case(rest.replace_all("-", "_"))
+        let spelled = "${base}.${label}${test_part}.kova"
+        let message: String
+        if spelled == name {
+            message = "`${name}` names a target, `${label}`, ${kept}: the word is kept for them"
+        } else {
+            message = "`${name}` names a target, written `${spelled}`, ${kept}"
+        }
+        return NameProblem{ message: own message, fix: own fix }
+    }
+    if other_at == null {
+        return null
+    }
+    let tail: String = stem[other_at..]
+    let end: usize = tail.index_of(".") ?? tail.len()
+    return NameProblem{
+        message: "a dotted part of a file's name is a target or `test`, and `.${tail[..<end]}` in `${name}` is neither",
+        fix: own today,
+    }
+}
+
+pub fn rename(name: String, parts: String) String {
+    let snake: String = to_snake_case(name.replace_all("-", "_"))
+    if !snake_case(snake) {
+        return "rename it with a name of lowercase letters, digits and `_` that starts with a letter, as `word_count${parts}.kova`"
+    }
+    return "rename it `${snake}${parts}.kova`"
+}
+
+pub fn is_test(path: String) bool {
+    return basename(path).contains(".test.")
+}
+
+pub fn directory_name(name: String) ?String {
+    let dot: ?usize = name.index_of(".")
+    if dot == null {
+        return null
+    }
+    for part in name[(dot + 1)..].split(".") {
+        if word(part) != null {
+            return "its name takes no dotted part: `.${part}` names a target, which only a file's name can, and files for one target aren't built yet"
+        }
+    }
+    return "its name takes no dotted part, and `${name[dot..]}` is one"
+}
+
+fn basename(path: String) String in path {
+    let slash: ?usize = path.last_index_of("/")
+    if slash != null {
+        return path[(slash + 1)..]
+    }
+    return path
+}
+
+struct Suffix {
+    target: Word,
+    start: usize,
+    end: usize,
+    tested: bool,
+}
+
+fn suffixed(file: String) ?Suffix {
+    if !file.ends_with(".kova") {
+        return null
+    }
+    var end: usize = file.len() - 5
+    let tested: bool = file[..<end].ends_with(".test")
+    if tested {
+        end -= 5
+    }
+    let stem: String = file[..<end]
+    if stem.contains(".") {
+        return null
+    }
+    // Use the first underscore after which the remainder is a platform word;
+    // x86_64 itself contains an underscore.
+    for i in 1..<end {
+        if stem[i] != '_' {
+            continue
+        }
+        let platform: ?Word = word(stem[(i + 1)..])
+        if platform != null {
+            return Suffix{ target: platform, start: i, end: end, tested: tested }
+        }
+    }
+    return null
+}
+
+fn (suffix: Suffix).dotted(file: String) String {
+    let start: usize = suffix.start
+    let platform: String = suffix.target.text()
+    if suffix.tested {
+        return "${file[..<start]}.${platform}.test.kova"
+    }
+    return "${file[..<start]}.${platform}.kova"
+}
+
+pub fn duplicate_fix(a: String, b: String) ?String {
+    let file_a: String = basename(a)
+    let file_b: String = basename(b)
+    let x: ?Suffix = suffixed(file_a)
+    let y: ?Suffix = suffixed(file_b)
+    if x == null || y == null || x.target.overlaps(y.target) {
+        return null
+    }
+    return "`${file_a[x.start..<x.end]}` and `${file_b[y.start..<y.end]}` are part of the files' names, so each is for every target; files for one target will be `${x.dotted(file_a)}` and `${y.dotted(file_b)}`, which aren't built yet: until then, keep one declaration"
+}

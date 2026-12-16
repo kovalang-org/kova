@@ -1,0 +1,89 @@
+//! A64 logical and scalar floating-point immediates.
+
+import std::math
+
+/// Encodes a repeated, rotated run of ones as N:immr:imms, with the
+/// smallest possible element and a rotation relative to that element.
+pub fn arm_bitmask(value: u64) ?u32 {
+    if value == 0 || value == u64.MAX {
+        return null
+    }
+    var size: u64 = 64
+    var mask: u64 = u64.MAX
+    for size > 2 {
+        let half: u64 = size / 2
+        let low: u64 = (u64(1) << half) - 1
+        if (value & low) != ((value >> half) & low) {
+            break
+        }
+        size = half
+        mask = low
+    }
+    let element: u64 = value & mask
+    // In a rotated run there is one 0->1 transition. Rotating left from that
+    // transition recovers the unrotated run without a separate popcount.
+    let previous: u64 = ((element << 1) & mask) | (element >> (size - 1))
+    let start: u64 = element & ~previous
+    if (start & (start - 1)) != 0 {
+        return null
+    }
+    var position: u64 = 0
+    var bit: u64 = start
+    for bit > 1 {
+        bit >>= 1
+        position += 1
+    }
+    let immr: u64
+    var run: u64 = element
+    if position != 0 {
+        immr = size - position
+        run = (element >> position) | ((element << immr) & mask)
+    } else {
+        immr = 0
+    }
+    var ones: u32 = 0
+    for run != 0 {
+        ones += 1
+        run >>= 1
+    }
+    let imms: u32 = ((~u32(size - 1) << 1) | (ones - 1)) & 63
+    return (u32(size == 64) << 12) | (u32(immr) << 6) | imms
+}
+
+/// Encodes a scalar FMOV immediate: ±(16 + m)/16 × 2^e, m in 0–15 and e in −3–4.
+pub fn (width: ArmFloat).immediate(bits: u64) ?u8 {
+    let exponent_bits: u64
+    let fraction_bits: u64
+    if width == ArmFloat.Single {
+        if (bits >> 32) != 0 {
+            return null
+        }
+        exponent_bits = 8
+        fraction_bits = 23
+    } else {
+        exponent_bits = 11
+        fraction_bits = 52
+    }
+    let fraction_shift: u64 = fraction_bits - 4
+    if (bits & ((u64(1) << fraction_shift) - 1)) != 0 {
+        return null
+    }
+    let exponent: u64 = (bits >> fraction_bits) & ((u64(1) << exponent_bits) - 1)
+    // The exponent is !b, then b repeated, then free bits cd.
+    let b: u64 = (exponent >> (exponent_bits - 2)) & 1
+    let repeated_mask: u64 = (u64(1) << (exponent_bits - 3)) - 1
+    if (
+        (exponent >> (exponent_bits - 1)) == b
+        || ((exponent >> 2) & repeated_mask) != b * repeated_mask
+    ) {
+        return null
+    }
+    let sign: u64 = bits >> (exponent_bits + fraction_bits)
+    return u8((sign << 7) | (b << 6) | ((exponent & 3) << 4) | ((bits >> fraction_shift) & 15))
+}
+
+/// Difference between the 4 KiB page addresses, using the signed address
+/// interpretation of the encoder. Null if the difference doesn't fit i64.
+pub fn arm_page_delta(target: u64, place: u64) ?i64 {
+    return math::checked_sub(i64.wrap(target & ~u64(0xfff)), i64.wrap(place & ~u64(0xfff)))
+}

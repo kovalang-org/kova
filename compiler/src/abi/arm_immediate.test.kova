@@ -1,0 +1,147 @@
+import std::testing
+
+// The Zig encoder's canonical fields and refusals, in element/run/rotation
+// order. The adjacent vectors identify a disagreement in the byte encoders.
+test "arm64 logical immediates and every one-bit neighbour match Zig" {
+    var hash: u64 = 0xcbf2_9ce4_8422_2325
+    for size in [u64(2), 4, 8, 16, 32, 64] {
+        let mask = u64.MAX >> (64 - size)
+        for ones in 1..<size {
+            let run: u64 = (u64(1) << ones) - 1
+            for rotation in 0..<size {
+                let element: u64
+                if rotation != 0 {
+                    element = ((run >> rotation) | (run << (size - rotation))) & mask
+                } else {
+                    element = run
+                }
+                var value: u64 = 0
+                var at: u64 = 0
+                for at < 64 {
+                    value |= element << at
+                    at += size
+                }
+                let field: ?u32 = arm_bitmask(value)
+                testing::expect(field != null)
+                hash = fold_mask(hash, field)
+                for k in 0..<64 {
+                    hash = fold_mask(hash, arm_bitmask(value ^ (u64(1) << u64(k))))
+                }
+            }
+        }
+    }
+    testing::expect(hash == 0x0b54_149b_fffa_90b9)
+    for value in [
+        u64(0),
+        u64.MAX,
+        0x0001_0203_0405_0607,
+        0xbf58_476d_1ce4_e5b9,
+        5,
+        0x00ff_00ff_00ff_00fe,
+    ] {
+        testing::expect(arm_bitmask(value) == null)
+    }
+}
+
+fn fold_mask(hash: u64, field: ?u32) u64 {
+    if field == null {
+        return (hash ^ u64.MAX) *% 0x0100_0000_01b3
+    }
+    return (hash ^ u64(field)) *% 0x0100_0000_01b3
+}
+
+// Architectural VFPExpandImm, independent of the encoder's validity checks.
+fn (width: ArmFloat).expand_imm(imm8: u64) u64 {
+    let sign: u64 = imm8 >> 7
+    let b: u64 = (imm8 >> 6) & 1
+    let cd: u64 = (imm8 >> 4) & 3
+    let fraction: u64 = imm8 & 15
+    if width == ArmFloat.Double {
+        return (sign << 63) | ((b ^ 1) << 62) | ((b * 255) << 54) | (cd << 52) | (fraction << 48)
+    }
+    return (sign << 31) | ((b ^ 1) << 30) | ((b * 31) << 25) | (cd << 23) | (fraction << 19)
+}
+
+test "arm64 scalar FMOV accepts exactly its 256 immediates at each width" {
+    for width in [ArmFloat.Single, ArmFloat.Double] {
+        let bits: u64 = 32 + (u64(width == ArmFloat.Double) << 5)
+        for imm8 in u64(0)..<256 {
+            let value: u64 = width.expand_imm(imm8)
+            testing::expect(width.immediate(value) == u8(imm8))
+            for k in 0..<bits {
+                let near: u64 = value ^ (u64(1) << k)
+                let encoded: ?u8 = width.immediate(near)
+                if encoded != null {
+                    testing::expect(width.expand_imm(u64(encoded)) == near)
+                }
+            }
+        }
+        testing::expect(width.immediate(0) == null)
+        testing::expect(width.immediate(1) == null)
+    }
+    testing::expect(ArmFloat.Single.immediate(0x103f80_0000) == null)
+    testing::expect(ArmFloat.Single.immediate(0x7f80_0000) == null)
+    testing::expect(ArmFloat.Double.immediate(0x7ff0_0000_0000_0000) == null)
+}
+
+test "arm64 wide constants and wide memory offset match Zig" {
+    var e = ArmEncoder.new()
+    e->imm(ArmReg.of(0), 0)
+    e->imm(ArmReg.of(1), u64.MAX)
+    e->imm(ArmReg.of(2), 0xffff_ffff_ffff_fffe)
+    e->imm(ArmReg.of(3), 0x1234_0000_5678_0000)
+    e->memory(ArmAccess.Load, ArmSize.B8, ArmReg.of(0), ARM_FP, 0x8000)
+    let words: [7]u32 = [
+        0xd2800000,
+        0x92800001,
+        0x92800022,
+        0xd2aacf03,
+        0xf2e24683,
+        0xd2900011,
+        0xf8716ba0,
+    ]
+    testing::expect(e.at() == 4 * words.len())
+    for i, word in words {
+        testing::expect(u32.from_little_endian(e.code[(4 * i)..<(4 * i + 4)]) == word)
+    }
+}
+
+test "arm64 immediate planning counts exactly the words it emits" {
+    var e = ArmEncoder.new()
+    let dst = ArmReg.of(0)
+    for value in [
+        u64(0),
+        1,
+        0xffff,
+        0x1_0000,
+        0x1e_8480,
+        0x5555_5555,
+        0x0101_0101_0101_0101,
+        0x8080_8080_8080_8080,
+        0x0001_0203_0405_0607,
+        0xbf58_476d_1ce4_e5b9,
+        u64.MAX,
+        0xffff_ffff_ffff_0000,
+        0xffff_1234_ffff_ffff,
+    ] {
+        e->imm(dst, value)
+        testing::expect(e.at() == 4 * usize(arm_imm_count(value)))
+        e.code->clear()
+    }
+    var x: u64 = 0x9e37_79b9_7f4a_7c15
+    for _ in 0..<4096 {
+        x = (x *% 0x5851_f42d_4c95_7f2d) +% 1
+        var value: u64 = x
+        for k in 0..<4 {
+            let halfword = u64(0xffff) << (16 * u64(k))
+            match (x >> (60 - 2 * u64(k))) & 3 {
+                0 => value &= ~halfword
+                1 => value |= halfword
+                _ => {}
+            }
+        }
+        e->imm(dst, value)
+        testing::expect(e.at() == 4 * usize(arm_imm_count(value)))
+        e.code->clear()
+    }
+}

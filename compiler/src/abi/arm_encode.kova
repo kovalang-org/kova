@@ -1,0 +1,1005 @@
+//! A64 instruction words and local patches. Explicit fields are independent
+//! of the host's layout and byte order.
+
+import std
+
+pub struct ArmReg implements std::Equality {
+    number: u32,
+}
+
+pub struct ArmVector implements std::Equality {
+    number: u32,
+}
+
+pub fn ArmReg.of(number: u32) ArmReg {
+    require_arm(number < 32, "general register number")
+    return ArmReg{ number: number }
+}
+
+pub fn ArmVector.of(number: u32) ArmVector {
+    require_arm(number < 32, "SIMD register number")
+    return ArmVector{ number: number }
+}
+
+pub fn (r: ArmReg).index() u32 {
+    return r.number
+}
+
+pub fn (r: ArmVector).index() u32 {
+    return r.number
+}
+
+// The instruction chooses whether register 31 names SP or ZR.
+pub const ARM_SP: ArmReg = ArmReg{ number: 31 }
+pub const ARM_ZR: ArmReg = ArmReg{ number: 31 }
+pub const ARM_FP: ArmReg = ArmReg{ number: 29 }
+pub const ARM_LR: ArmReg = ArmReg{ number: 30 }
+const ARM_IP1: ArmReg = ArmReg{ number: 17 }
+const ARM_SCRATCH: u32 = (1 << 16) | (1 << 17) | (1 << 31)
+pub const ARM_UNRESTRICTED: u32 = u32.MAX
+
+pub enum ArmCondition implements std::Equality {
+    Eq,
+    Ne,
+    Hs,
+    Lo,
+    Mi,
+    Pl,
+    Vs,
+    Vc,
+    Hi,
+    Ls,
+    Ge,
+    Lt,
+    Gt,
+    Le,
+    Al,
+}
+
+pub enum ArmWidth implements std::Equality {
+    W,
+    X,
+}
+
+pub enum ArmLogic {
+    And,
+    Or,
+    Xor,
+    Ands,
+}
+
+pub enum ArmShift implements std::Equality {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+}
+
+pub enum ArmArith {
+    Add,
+    Adds,
+    Sub,
+    Subs,
+}
+
+pub enum ArmWideMove {
+    Movn,
+    Movz,
+    Movk,
+}
+
+pub enum ArmSize implements std::Equality {
+    B1,
+    B2,
+    B4,
+    B8,
+}
+
+pub enum ArmAccess implements std::Equality {
+    Store,
+    Load,
+    LoadSigned,
+}
+
+pub enum ArmVectorSize {
+    S,
+    D,
+    Q,
+}
+
+pub enum ArmFloat implements std::Equality {
+    Single,
+    Double,
+}
+
+pub enum ArmFloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+pub enum ArmPair {
+    Offset,
+    PreIndex,
+    PostIndex,
+}
+
+pub enum ArmPatchError implements std::Error {
+    OutOfRange,
+}
+
+fn (c: ArmCondition).bits() u32 {
+    match c {
+        ArmCondition.Eq => return 0
+        ArmCondition.Ne => return 1
+        ArmCondition.Hs => return 2
+        ArmCondition.Lo => return 3
+        ArmCondition.Mi => return 4
+        ArmCondition.Pl => return 5
+        ArmCondition.Vs => return 6
+        ArmCondition.Vc => return 7
+        ArmCondition.Hi => return 8
+        ArmCondition.Ls => return 9
+        ArmCondition.Ge => return 10
+        ArmCondition.Lt => return 11
+        ArmCondition.Gt => return 12
+        ArmCondition.Le => return 13
+        ArmCondition.Al => return 14
+    }
+}
+
+pub fn (c: ArmCondition).invert() ArmCondition {
+    match c {
+        ArmCondition.Eq => return ArmCondition.Ne
+        ArmCondition.Ne => return ArmCondition.Eq
+        ArmCondition.Hs => return ArmCondition.Lo
+        ArmCondition.Lo => return ArmCondition.Hs
+        ArmCondition.Mi => return ArmCondition.Pl
+        ArmCondition.Pl => return ArmCondition.Mi
+        ArmCondition.Vs => return ArmCondition.Vc
+        ArmCondition.Vc => return ArmCondition.Vs
+        ArmCondition.Hi => return ArmCondition.Ls
+        ArmCondition.Ls => return ArmCondition.Hi
+        ArmCondition.Ge => return ArmCondition.Lt
+        ArmCondition.Lt => return ArmCondition.Ge
+        ArmCondition.Gt => return ArmCondition.Le
+        ArmCondition.Le => return ArmCondition.Gt
+        ArmCondition.Al => panic("arm64 encoder: cannot invert AL")
+    }
+}
+
+fn (op: ArmShift).bits() u32 {
+    match op {
+        ArmShift.Lsl => return 0
+        ArmShift.Lsr => return 1
+        ArmShift.Asr => return 2
+        ArmShift.Ror => return 3
+    }
+}
+
+fn (op: ArmLogic).bits() u32 {
+    match op {
+        ArmLogic.And => return 0
+        ArmLogic.Or => return 1
+        ArmLogic.Xor => return 2
+        ArmLogic.Ands => return 3
+    }
+}
+
+fn (op: ArmArith).bits() u32 {
+    match op {
+        ArmArith.Add => return 0
+        ArmArith.Adds => return 1
+        ArmArith.Sub => return 2
+        ArmArith.Subs => return 3
+    }
+}
+
+fn (width: ArmWidth).sf() u32 {
+    return u32(width == ArmWidth.X) << 31
+}
+
+fn (width: ArmWidth).count() u32 {
+    return 32 + (u32(width == ArmWidth.X) << 5)
+}
+
+fn (width: ArmFloat).ftype() u32 {
+    return u32(width == ArmFloat.Double) << 22
+}
+
+pub struct ArmEncoder {
+    pub code: List<u8>,
+    pub write_mask: u32,
+}
+
+pub fn ArmEncoder.new() ArmEncoder {
+    return ArmEncoder{ code: List<u8>.new(), write_mask: ARM_UNRESTRICTED }
+}
+
+pub fn (e: ArmEncoder).at() usize {
+    return e.code.len()
+}
+
+fn require_arm(ok: bool, reason: String) {
+    if !ok {
+        panic("arm64 encoder: ${reason}")
+    }
+}
+
+fn (e: ArmEncoder).dest(reg: ArmReg) {
+    require_arm(
+        ((e.write_mask | ARM_SCRATCH) & (u32(1) << reg.number)) != 0,
+        "write outside the declared clobber mask",
+    )
+}
+
+pub fn (e: mut ArmEncoder)->word(word: u32) {
+    e.code->append(u32.to_little_endian(word))
+}
+
+fn (e: mut ArmEncoder)->placeholder(word: u32) usize {
+    let at: usize = e.at()
+    e->word(word)
+    return at
+}
+
+// The D/N/M positions are shared by the arithmetic and memory families, including
+// SIMD. Pass numbers only at this boundary, so callers cannot mix GPRs and vectors.
+fn dn(d: u32, n: u32) u32 {
+    return (n << 5) | d
+}
+
+fn dnm(d: u32, n: u32, m: u32) u32 {
+    return (m << 16) | dn(d, n)
+}
+
+pub fn (e: mut ArmEncoder)->arith(
+    op: ArmArith,
+    width: ArmWidth,
+    rd: ArmReg,
+    rn: ArmReg,
+    rm: ArmReg,
+    shift: ArmShift,
+    amount: u32,
+) {
+    require_arm(shift != ArmShift.Ror && amount < width.count(), "arithmetic shift")
+    e.dest(rd)
+    e->word(
+        0x0b00_0000
+        | width.sf()
+        | (op.bits() << 29)
+        | (shift.bits() << 22)
+        | (amount << 10)
+        | dnm(rd.number, rn.number, rm.number),
+    )
+}
+
+pub fn (e: mut ArmEncoder)->arith_imm(
+    op: ArmArith,
+    width: ArmWidth,
+    rd: ArmReg,
+    rn: ArmReg,
+    value: u32,
+    high: bool,
+) {
+    require_arm(value < 4096, "arithmetic immediate outside 12 bits")
+    e.dest(rd)
+    e->word(
+        0x1100_0000
+        | width.sf()
+        | (op.bits() << 29)
+        | (u32(high) << 22)
+        | (value << 10)
+        | dn(rd.number, rn.number),
+    )
+}
+
+pub fn (e: mut ArmEncoder)->logic(
+    op: ArmLogic,
+    width: ArmWidth,
+    rd: ArmReg,
+    rn: ArmReg,
+    rm: ArmReg,
+) {
+    e->logic_shifted(op, width, rd, rn, rm, ArmShift.Lsl, 0, false)
+}
+
+pub fn (e: mut ArmEncoder)->logic_shifted(
+    op: ArmLogic,
+    width: ArmWidth,
+    rd: ArmReg,
+    rn: ArmReg,
+    rm: ArmReg,
+    shift: ArmShift,
+    amount: u32,
+    invert: bool,
+) {
+    require_arm(amount < width.count(), "logical shift")
+    e.dest(rd)
+    e->word(
+        0x0a00_0000
+        | width.sf()
+        | (op.bits() << 29)
+        | (shift.bits() << 22)
+        | (u32(invert) << 21)
+        | (amount << 10)
+        | dnm(rd.number, rn.number, rm.number),
+    )
+}
+
+/// The 32-bit form takes a 32-bit immediate; its logical mask repeats twice.
+pub fn (e: mut ArmEncoder)->logic_imm(
+    op: ArmLogic,
+    width: ArmWidth,
+    rd: ArmReg,
+    rn: ArmReg,
+    value: u64,
+) {
+    var repeated: u64 = value
+    if width == ArmWidth.W {
+        require_arm((value >> 32) == 0, "32-bit logical immediate")
+        repeated |= value << 32
+    }
+    let mask: ?u32 = arm_bitmask(repeated)
+    if mask == null {
+        panic("arm64 encoder: unencodable logical immediate")
+    }
+    e->logic_mask(op, width, rd, rn, mask)
+}
+
+fn (e: mut ArmEncoder)->logic_mask(
+    op: ArmLogic,
+    width: ArmWidth,
+    rd: ArmReg,
+    rn: ArmReg,
+    mask: u32,
+) {
+    e.dest(rd)
+    e->word(0x1200_0000 | width.sf() | (op.bits() << 29) | (mask << 10) | dn(rd.number, rn.number))
+}
+
+pub fn (e: mut ArmEncoder)->invert_bits(rd: ArmReg, rm: ArmReg) {
+    e->logic_shifted(ArmLogic.Or, ArmWidth.X, rd, ARM_ZR, rm, ArmShift.Lsl, 0, true)
+}
+
+pub fn (e: mut ArmEncoder)->mov(width: ArmWidth, rd: ArmReg, rm: ArmReg) {
+    e->logic(ArmLogic.Or, width, rd, ARM_ZR, rm)
+}
+
+pub fn (e: mut ArmEncoder)->mov_sp(rd: ArmReg, rn: ArmReg) {
+    e->arith_imm(ArmArith.Add, ArmWidth.X, rd, rn, 0, false)
+}
+
+pub fn (e: mut ArmEncoder)->mov_wide(
+    op: ArmWideMove,
+    width: ArmWidth,
+    rd: ArmReg,
+    value: u16,
+    halfword: u32,
+) {
+    require_arm(halfword < width.count() / 16, "wide move halfword")
+    e.dest(rd)
+    let bits: u32
+    match op {
+        ArmWideMove.Movn => bits = 0
+        ArmWideMove.Movz => bits = 2
+        ArmWideMove.Movk => bits = 3
+    }
+    e->word(
+        0x1280_0000 | width.sf() | (bits << 29) | (halfword << 21) | (u32(value) << 5) | rd.number,
+    )
+}
+
+/// `movz` or `movn` and a `movk` per remaining halfword, or a single ORR
+/// when a mask is shorter. The plan also supplies the exact instruction count.
+struct ArmImmediate {
+    width: ArmWidth,
+    mask: ?u32,
+    fill: u16,
+    count: u8,
+}
+
+fn ArmImmediate.plan(value: u64) ArmImmediate {
+    var zeros: u8 = 0
+    var ones: u8 = 0
+    for k in 0..<4 {
+        let half: u16 = arm_halfword(value, u32(k))
+        zeros += u8(half == 0)
+        ones += u8(half == u16.MAX)
+    }
+    var count: u8 = 4 - zeros
+    let fill: u16
+    if ones > zeros {
+        count = 4 - ones
+        fill = u16.MAX
+    } else {
+        fill = 0
+    }
+    if count > 1 {
+        let full: ?u32 = arm_bitmask(value)
+        if full != null {
+            return ArmImmediate{ width: ArmWidth.X, mask: full, fill: 0, count: 1 }
+        }
+        if (value >> 32) == 0 {
+            let low: ?u32 = arm_bitmask(value | (value << 32))
+            if low != null {
+                return ArmImmediate{ width: ArmWidth.W, mask: low, fill: 0, count: 1 }
+            }
+        }
+    }
+    if count == 0 {
+        count = 1
+    }
+    return ArmImmediate{ width: ArmWidth.X, mask: null, fill: fill, count: count }
+}
+
+fn arm_halfword(value: u64, k: u32) u16 {
+    return u16.wrap(value >> (16 * u64(k)))
+}
+
+pub fn arm_imm_count(value: u64) u8 {
+    return ArmImmediate.plan(value).count
+}
+
+pub fn (e: mut ArmEncoder)->imm(rd: ArmReg, value: u64) {
+    let plan = ArmImmediate.plan(value)
+    let mask: ?u32 = plan.mask
+    if mask != null {
+        e->logic_mask(ArmLogic.Or, plan.width, rd, ARM_ZR, mask)
+        return
+    }
+    let seed: ArmWideMove
+    if plan.fill != 0 {
+        seed = ArmWideMove.Movn
+    } else {
+        seed = ArmWideMove.Movz
+    }
+    var first = true
+    for k in 0..<4 {
+        let half: u16 = arm_halfword(value, u32(k))
+        if half == plan.fill {
+            continue
+        }
+        if first {
+            e->mov_wide(seed, ArmWidth.X, rd, half ^ plan.fill, u32(k))
+            first = false
+        } else {
+            e->mov_wide(ArmWideMove.Movk, ArmWidth.X, rd, half, u32(k))
+        }
+    }
+    if first {
+        e->mov_wide(seed, ArmWidth.X, rd, 0, 0)
+    }
+}
+
+/// `madd`/`msub`: `rd = ra ± rn * rm`; `mul` uses ZR as `ra`.
+pub fn (e: mut ArmEncoder)->multiply_add(
+    width: ArmWidth,
+    subtract: bool,
+    rd: ArmReg,
+    rn: ArmReg,
+    rm: ArmReg,
+    ra: ArmReg,
+) {
+    e.dest(rd)
+    e->word(
+        0x1b00_0000
+        | width.sf()
+        | (u32(subtract) << 15)
+        | (ra.number << 10)
+        | dnm(rd.number, rn.number, rm.number),
+    )
+}
+
+pub fn (e: mut ArmEncoder)->mul_high(signed: bool, rd: ArmReg, rn: ArmReg, rm: ArmReg) {
+    e.dest(rd)
+    e->word(0x9b40_7c00 | (u32(!signed) << 23) | dnm(rd.number, rn.number, rm.number))
+}
+
+pub fn (e: mut ArmEncoder)->divide(
+    width: ArmWidth,
+    signed: bool,
+    rd: ArmReg,
+    rn: ArmReg,
+    rm: ArmReg,
+) {
+    e.dest(rd)
+    e->word(0x1ac0_0800 | (u32(signed) << 10) | width.sf() | dnm(rd.number, rn.number, rm.number))
+}
+
+pub fn (e: mut ArmEncoder)->byte_swap(width: ArmWidth, rd: ArmReg, rn: ArmReg) {
+    e.dest(rd)
+    let x = u32(width == ArmWidth.X)
+    e->word(0x5ac0_0800 | (x << 31) | (x << 10) | dn(rd.number, rn.number))
+}
+
+pub fn (e: mut ArmEncoder)->shift_reg(
+    width: ArmWidth,
+    op: ArmShift,
+    rd: ArmReg,
+    rn: ArmReg,
+    rm: ArmReg,
+) {
+    e.dest(rd)
+    e->word(0x1ac0_2000 | width.sf() | (op.bits() << 10) | dnm(rd.number, rn.number, rm.number))
+}
+
+/// `ubfm`/`sbfm`, used by immediate shifts and extensions.
+pub fn (e: mut ArmEncoder)->bitfield(
+    width: ArmWidth,
+    signed: bool,
+    rd: ArmReg,
+    rn: ArmReg,
+    immr: u32,
+    imms: u32,
+) {
+    e.dest(rd)
+    let count: u32 = width.count()
+    require_arm(immr < count && imms < count, "bitfield position")
+    e->word(
+        0x1300_0000
+        | (u32(!signed) << 30)
+        | width.sf()
+        | (u32(width == ArmWidth.X) << 22)
+        | (immr << 16)
+        | (imms << 10)
+        | dn(rd.number, rn.number),
+    )
+}
+
+pub fn (e: mut ArmEncoder)->shift_imm(
+    width: ArmWidth,
+    op: ArmShift,
+    rd: ArmReg,
+    rn: ArmReg,
+    count: u32,
+) {
+    let bits: u32 = width.count()
+    require_arm(count < bits, "immediate shift count")
+    match op {
+        ArmShift.Lsl => {
+            e->bitfield(width, false, rd, rn, (bits - count) & (bits - 1), bits - 1 - count)
+        }
+        ArmShift.Lsr => e->bitfield(width, false, rd, rn, count, bits - 1)
+        ArmShift.Asr => e->bitfield(width, true, rd, rn, count, bits - 1)
+        ArmShift.Ror => e->rotate_imm(width, rd, rn, count)
+    }
+}
+
+pub fn (e: mut ArmEncoder)->rotate_imm(width: ArmWidth, rd: ArmReg, rn: ArmReg, count: u32) {
+    e.dest(rd)
+    require_arm(count < width.count(), "immediate rotate count")
+    e->word(
+        0x1380_0000
+        | width.sf()
+        | (u32(width == ArmWidth.X) << 22)
+        | (count << 10)
+        | dnm(rd.number, rn.number, rn.number),
+    )
+}
+
+pub fn (e: mut ArmEncoder)->extend(rd: ArmReg, rn: ArmReg, bits: u32, signed: bool) {
+    if bits == 0 || bits >= 64 {
+        if rd != rn {
+            e->mov(ArmWidth.X, rd, rn)
+        }
+        return
+    }
+    if signed {
+        e->bitfield(ArmWidth.X, true, rd, rn, 0, bits - 1)
+    } else if bits == 32 {
+        e->mov(ArmWidth.W, rd, rn)
+    } else {
+        let width: ArmWidth
+        if bits < 32 {
+            width = ArmWidth.W
+        } else {
+            width = ArmWidth.X
+        }
+        e->bitfield(width, false, rd, rn, 0, bits - 1)
+    }
+}
+
+pub fn (e: mut ArmEncoder)->select(rd: ArmReg, rn: ArmReg, rm: ArmReg, cond: ArmCondition) {
+    e.dest(rd)
+    e->word(0x9a80_0000 | (cond.bits() << 12) | dnm(rd.number, rn.number, rm.number))
+}
+
+pub fn (e: mut ArmEncoder)->set(rd: ArmReg, cond: ArmCondition) {
+    e.dest(rd)
+    let inverted: ArmCondition = cond.invert()
+    e->word(0x9a80_0400 | (inverted.bits() << 12) | dnm(rd.number, ARM_ZR.number, ARM_ZR.number))
+}
+
+pub fn (e: mut ArmEncoder)->branch(link: bool) usize {
+    return e->placeholder(0x1400_0000 | (u32(link) << 31))
+}
+
+pub fn (e: mut ArmEncoder)->branch_if(cond: ArmCondition) usize {
+    return e->placeholder(0x5400_0000 | cond.bits())
+}
+
+pub fn (e: mut ArmEncoder)->branch_zero(nonzero: bool, rt: ArmReg) usize {
+    return e->placeholder(0xb400_0000 | (u32(nonzero) << 24) | rt.number)
+}
+
+pub fn (e: mut ArmEncoder)->patch_here(at: usize) !ArmPatchError {
+    let end: usize = e.at()
+    return try arm_patch_branch(mut e.code, at, u64(end))
+}
+
+/// Patches a local B/BL, B.cond or CBZ/CBNZ. Offsets are byte positions in the
+/// body. As in Zig, this local patch takes word units by arithmetic shift;
+/// external fixups separately refuse a misaligned displacement.
+pub fn arm_patch_branch(code: mut []u8, at: usize, target: u64) !ArmPatchError {
+    if at > code.len() || code.len() - at < 4 {
+        return ArmPatchError.OutOfRange
+    }
+    return try arm_patch_branch_field(mut code[at..<(at + 4)], u64(at), target)
+}
+
+fn arm_patch_branch_field(field: mut []u8, at: u64, target: u64) !ArmPatchError {
+    let word = u32.from_little_endian(field)
+    let delta: ?i64 = Wide.word(target).minus(at).checked_signed()
+    if delta == null {
+        return ArmPatchError.OutOfRange
+    }
+    let words = Wide.signed(delta >> 2)
+    if (word & 0x7c00_0000) == 0x1400_0000 {
+        let bits: ?u32 = words.signed_field(26)
+        if bits == null {
+            return ArmPatchError.OutOfRange
+        }
+        field[0..<4] = u32.to_little_endian((word & 0xfc00_0000) | bits)
+    } else {
+        let bits: ?u32 = words.signed_field(19)
+        if bits == null {
+            return ArmPatchError.OutOfRange
+        }
+        field[0..<4] = u32.to_little_endian((word & 0xff00_001f) | (bits << 5))
+    }
+}
+
+pub fn (e: mut ArmEncoder)->branch_register(link: bool, rn: ArmReg) {
+    e->word(0xd61f_0000 | (u32(link) << 21) | (rn.number << 5))
+}
+
+pub fn (e: mut ArmEncoder)->ret() {
+    e->word(0xd65f_03c0)
+}
+
+pub fn (size: ArmSize).scale() u32 {
+    match size {
+        ArmSize.B1 => return 0
+        ArmSize.B2 => return 1
+        ArmSize.B4 => return 2
+        ArmSize.B8 => return 3
+    }
+}
+
+fn (size: ArmSize).access_bits(access: ArmAccess) u32 {
+    var opc = u32(access != ArmAccess.Store)
+    if access == ArmAccess.LoadSigned && size != ArmSize.B8 {
+        opc = 2
+    }
+    return (size.scale() << 30) | (opc << 22)
+}
+
+// The scalar and vector forms share immediate limits and scratch fallback.
+fn arm_scaled_offset(offset: i64, scale: u32) ?u32 {
+    let bytes = i64(1) << i64(scale)
+    if offset >= 0 && (offset & (bytes - 1)) == 0 && offset < 4096 * bytes {
+        return u32(offset >> i64(scale))
+    }
+    return null
+}
+
+fn arm_unscaled_bits(offset: i64) ?u32 {
+    if offset >= -256 && offset <= 255 {
+        return u32.wrap(offset) & 0x1ff
+    }
+    return null
+}
+
+fn (e: mut ArmEncoder)->memory_at(opcode: u32, base: u32, rn: ArmReg, offset: i64, scale: u32) {
+    let scaled: ?u32 = arm_scaled_offset(offset, scale)
+    if scaled != null {
+        e->word(opcode | base | (scaled << 10))
+        return
+    }
+    let unscaled: ?u32 = arm_unscaled_bits(offset)
+    let unscaled_opcode: u32 = opcode ^ 0x0100_0000
+    if unscaled != null {
+        e->word(unscaled_opcode | base | (unscaled << 12))
+        return
+    }
+    require_arm(rn != ARM_IP1, "wide memory offset with x17 as base")
+    e->imm(ARM_IP1, u64.wrap(offset))
+    e->word(unscaled_opcode | 0x0020_6800 | base | (ARM_IP1.number << 16))
+}
+
+pub fn (e: mut ArmEncoder)->memory(
+    access: ArmAccess,
+    size: ArmSize,
+    rt: ArmReg,
+    rn: ArmReg,
+    offset: i64,
+) {
+    if access != ArmAccess.Store {
+        e.dest(rt)
+    }
+    e->memory_at(
+        0x3900_0000,
+        size.access_bits(access) | dn(rt.number, rn.number),
+        rn,
+        offset,
+        size.scale(),
+    )
+}
+
+pub fn (e: mut ArmEncoder)->memory_scaled(
+    access: ArmAccess,
+    size: ArmSize,
+    rt: ArmReg,
+    rn: ArmReg,
+    units: u32,
+) {
+    if access != ArmAccess.Store {
+        e.dest(rt)
+    }
+    require_arm(units < 4096, "scaled memory offset")
+    e->word(0x3900_0000 | size.access_bits(access) | (units << 10) | dn(rt.number, rn.number))
+}
+
+pub fn (e: mut ArmEncoder)->memory_unscaled(
+    access: ArmAccess,
+    size: ArmSize,
+    rt: ArmReg,
+    rn: ArmReg,
+    offset: i64,
+) {
+    if access != ArmAccess.Store {
+        e.dest(rt)
+    }
+    let bits: ?u32 = arm_unscaled_bits(offset)
+    if bits == null {
+        panic("arm64 encoder: unscaled memory offset")
+    }
+    e->word(0x3800_0000 | size.access_bits(access) | (bits << 12) | dn(rt.number, rn.number))
+}
+
+pub fn (e: mut ArmEncoder)->memory_indexed(
+    access: ArmAccess,
+    size: ArmSize,
+    rt: ArmReg,
+    rn: ArmReg,
+    rm: ArmReg,
+    scaled: bool,
+) {
+    if access != ArmAccess.Store {
+        e.dest(rt)
+    }
+    e->word(
+        0x3820_6800
+        | size.access_bits(access)
+        | (u32(scaled) << 12)
+        | dnm(rt.number, rn.number, rm.number),
+    )
+}
+
+fn (size: ArmVectorSize).access_bits(load: bool) u32 {
+    let base: u32
+    match size {
+        ArmVectorSize.S => base = 0x8000_0000
+        ArmVectorSize.D => base = 0xc000_0000
+        ArmVectorSize.Q => base = 0x0080_0000
+    }
+    return base | (u32(load) << 22)
+}
+
+fn (size: ArmVectorSize).scale() u32 {
+    match size {
+        ArmVectorSize.S => return 2
+        ArmVectorSize.D => return 3
+        ArmVectorSize.Q => return 4
+    }
+}
+
+pub fn (e: mut ArmEncoder)->vector_memory(
+    load: bool,
+    size: ArmVectorSize,
+    vt: ArmVector,
+    rn: ArmReg,
+    offset: i64,
+) {
+    e->memory_at(
+        0x3d00_0000,
+        size.access_bits(load) | dn(vt.number, rn.number),
+        rn,
+        offset,
+        size.scale(),
+    )
+}
+
+pub fn (e: mut ArmEncoder)->vector_indexed(
+    load: bool,
+    size: ArmVectorSize,
+    vt: ArmVector,
+    rn: ArmReg,
+    rm: ArmReg,
+    scaled: bool,
+) {
+    e->word(
+        0x3c20_6800
+        | size.access_bits(load)
+        | (u32(scaled) << 12)
+        | dnm(vt.number, rn.number, rm.number),
+    )
+}
+
+pub fn (e: mut ArmEncoder)->float_arith(
+    width: ArmFloat,
+    op: ArmFloatOp,
+    vd: ArmVector,
+    vn: ArmVector,
+    vm: ArmVector,
+) {
+    let bits: u32
+    match op {
+        ArmFloatOp.Mul => bits = 0x0800
+        ArmFloatOp.Div => bits = 0x1800
+        ArmFloatOp.Add => bits = 0x2800
+        ArmFloatOp.Sub => bits = 0x3800
+    }
+    e->word(0x1e20_0000 | bits | width.ftype() | dnm(vd.number, vn.number, vm.number))
+}
+
+pub fn (e: mut ArmEncoder)->float_sqrt(width: ArmFloat, vd: ArmVector, vn: ArmVector) {
+    e->word(0x1e21_c000 | width.ftype() | dn(vd.number, vn.number))
+}
+
+pub fn (e: mut ArmEncoder)->float_move(width: ArmFloat, vd: ArmVector, vn: ArmVector) {
+    e->word(0x1e20_4000 | width.ftype() | dn(vd.number, vn.number))
+}
+
+pub fn (e: mut ArmEncoder)->float_move_imm(width: ArmFloat, vd: ArmVector, imm8: u8) {
+    e->word(0x1e20_1000 | width.ftype() | (u32(imm8) << 13) | vd.number)
+}
+
+pub fn (e: mut ArmEncoder)->vector_move(vd: ArmVector, vn: ArmVector) {
+    e->word(0x4ea0_1c00 | dnm(vd.number, vn.number, vn.number))
+}
+
+pub fn (e: mut ArmEncoder)->float_from_bits(width: ArmFloat, vd: ArmVector, rn: ArmReg) {
+    let wide = u32(width == ArmFloat.Double)
+    e->word(0x1e27_0000 | (wide << 31) | width.ftype() | dn(vd.number, rn.number))
+}
+
+pub fn (e: mut ArmEncoder)->float_to_bits(width: ArmFloat, rd: ArmReg, vn: ArmVector) {
+    e.dest(rd)
+    let wide = u32(width == ArmFloat.Double)
+    e->word(0x1e26_0000 | (wide << 31) | width.ftype() | dn(rd.number, vn.number))
+}
+
+pub fn (e: mut ArmEncoder)->float_compare(width: ArmFloat, vn: ArmVector, vm: ArmVector) {
+    e->word(0x1e20_2000 | width.ftype() | dnm(0, vn.number, vm.number))
+}
+
+pub fn (e: mut ArmEncoder)->float_convert(from: ArmFloat, vd: ArmVector, vn: ArmVector) {
+    let opcode: u32
+    if from == ArmFloat.Double {
+        opcode = 0x1e62_4000
+    } else {
+        opcode = 0x1e22_c000
+    }
+    e->word(opcode | dn(vd.number, vn.number))
+}
+
+pub fn (e: mut ArmEncoder)->int_to_float(width: ArmFloat, signed: bool, vd: ArmVector, rn: ArmReg) {
+    e->word(0x9e22_0000 | (u32(!signed) << 16) | width.ftype() | dn(vd.number, rn.number))
+}
+
+pub fn (e: mut ArmEncoder)->float_to_int(width: ArmFloat, signed: bool, rd: ArmReg, vn: ArmVector) {
+    e.dest(rd)
+    e->word(0x9e38_0000 | (u32(!signed) << 16) | width.ftype() | dn(rd.number, vn.number))
+}
+
+/// A pair can reach a multiple of the size, from -64 through 63 units.
+pub fn (size: ArmSize).pair_reaches(offset: i64) bool {
+    let bytes = i64(1) << i64(size.scale())
+    return (
+        (size == ArmSize.B4 || size == ArmSize.B8)
+        && (offset & (bytes - 1)) == 0
+        && offset >= -64 * bytes
+        && offset < 64 * bytes
+    )
+}
+
+fn (rt: ArmReg).pair_fields(rt2: ArmReg, rn: ArmReg, units: i64) u32 {
+    return ((u32.wrap(units) & 0x7f) << 15) | (rt2.number << 10) | dn(rt.number, rn.number)
+}
+
+/// X-register pairs, with optional pre- or post-indexed writeback.
+pub fn (e: mut ArmEncoder)->pair(
+    load: bool,
+    mode: ArmPair,
+    rt: ArmReg,
+    rt2: ArmReg,
+    rn: ArmReg,
+    offset: i64,
+) {
+    require_arm(ArmSize.B8.pair_reaches(offset), "pair offset out of reach")
+    if load {
+        e.dest(rt)
+        e.dest(rt2)
+    }
+    let opcode: u32
+    match mode {
+        ArmPair.Offset => opcode = 0xa900_0000
+        ArmPair.PreIndex => opcode = 0xa980_0000
+        ArmPair.PostIndex => opcode = 0xa880_0000
+    }
+    e->word(opcode | (u32(load) << 22) | rt.pair_fields(rt2, rn, offset >> 3))
+}
+
+pub fn (e: mut ArmEncoder)->pair_of(
+    access: ArmAccess,
+    size: ArmSize,
+    rt: ArmReg,
+    rt2: ArmReg,
+    rn: ArmReg,
+    offset: i64,
+) {
+    require_arm(size.pair_reaches(offset), "pair offset out of reach")
+    if access != ArmAccess.Store {
+        e.dest(rt)
+        e.dest(rt2)
+        require_arm(rt != rt2, "load pair into one register")
+    }
+    let opcode: u32
+    if size == ArmSize.B8 {
+        opcode = 0xa900_0000
+    } else if access == ArmAccess.LoadSigned {
+        opcode = 0x6940_0000
+    } else {
+        opcode = 0x2900_0000
+    }
+    e->word(
+        opcode
+        | (u32(access != ArmAccess.Store) << 22)
+        | rt.pair_fields(rt2, rn, offset >> i64(size.scale())),
+    )
+}
+
+pub fn (e: mut ArmEncoder)->compare_extended(rn: ArmReg, rm: ArmReg, size: ArmSize, signed: bool) {
+    require_arm(size != ArmSize.B8, "extended comparison needs 8, 16 or 32 bits")
+    let option: u32 = (u32(signed) << 2) | size.scale()
+    e->word(0xeb20_001f | (option << 13) | dnm(0, rn.number, rm.number))
+}
+
+pub fn (e: mut ArmEncoder)->here(rd: ArmReg) {
+    e.dest(rd)
+    e->word(0x1000_0000 | rd.number)
+}
+
+pub fn (e: mut ArmEncoder)->adrp(rd: ArmReg) usize {
+    e.dest(rd)
+    return e->placeholder(0x9000_0000 | rd.number)
+}
+
+pub fn (e: mut ArmEncoder)->load_literal(rt: ArmReg, offset: i64) {
+    let bits: u32!RelocationError = Wide.signed(offset).arm_branch_field(19)
+    if bits.error != null {
+        panic("arm64 encoder: literal offset off a word boundary or out of reach")
+    }
+    e->word(0x5800_0000 | (bits << 5) | rt.number)
+}
+
+pub fn (e: mut ArmEncoder)->svc() {
+    e->word(0xd400_0001)
+}
+
+pub fn (e: mut ArmEncoder)->brk(value: u16) {
+    e->word(0xd420_0000 | (u32(value) << 5))
+}

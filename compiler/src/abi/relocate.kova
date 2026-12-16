@@ -1,0 +1,194 @@
+//! Relocation field encoders. The image carries an opaque u16 kind, a field
+//! offset and an i64 addend; only the selected ISA interprets the kind.
+
+import std
+
+pub enum RelocationError implements std::Error, std::Equality {
+    Unsupported,
+}
+
+pub enum Binding {
+    Ordinary {
+        address: u64,
+    },
+    ThreadLocal {
+        module: u64,
+        offset: u64,
+    },
+}
+
+pub enum FileBinding {
+    Address {
+        address: u64,
+    },
+    ThreadOffset {
+        offset: i64,
+    },
+    WeakZero,
+}
+
+fn (b: FileBinding).base(tls: bool) Wide!RelocationError {
+    match b {
+        FileBinding.Address => {
+            if !tls {
+                return Wide.word(b.address)
+            }
+        }
+        FileBinding.ThreadOffset => {
+            if tls {
+                return Wide.signed(b.offset)
+            }
+        }
+        FileBinding.WeakZero => return Wide.word(0)
+    }
+    return RelocationError.Unsupported
+}
+
+pub enum X86Fixup implements std::Equality {
+    Rel32,
+    Abs64,
+    TlsModule64,
+    TlsOffset64,
+    Abs32,
+    Abs32Signed,
+    ThreadPointer32,
+    Plt32,
+    GotPc32,
+}
+
+pub fn (k: X86Fixup).tag() u16 {
+    match k {
+        X86Fixup.Rel32 => return 0
+        X86Fixup.Abs64 => return 1
+        X86Fixup.TlsModule64 => return 2
+        X86Fixup.TlsOffset64 => return 3
+        X86Fixup.Abs32 => return 4
+        X86Fixup.Abs32Signed => return 5
+        X86Fixup.ThreadPointer32 => return 6
+        X86Fixup.Plt32 => return 7
+        X86Fixup.GotPc32 => return 8
+    }
+}
+
+pub fn X86Fixup.from_tag(tag: u16) ?X86Fixup {
+    match tag {
+        0 => return X86Fixup.Rel32
+        1 => return X86Fixup.Abs64
+        2 => return X86Fixup.TlsModule64
+        3 => return X86Fixup.TlsOffset64
+        4 => return X86Fixup.Abs32
+        5 => return X86Fixup.Abs32Signed
+        6 => return X86Fixup.ThreadPointer32
+        7 => return X86Fixup.Plt32
+        8 => return X86Fixup.GotPc32
+        _ => return null
+    }
+}
+
+/// `place` is the field address, not the next IP. The addend includes the
+/// instruction bias (e.g. -4 for a call's last four bytes).
+pub fn (k: X86Fixup).apply(
+    field: mut []u8,
+    place: u64,
+    binding: Binding,
+    addend: i64,
+) !RelocationError {
+    match binding {
+        Binding.Ordinary => {
+            let sum = Wide.word(binding.address).plus(addend)
+            if k == X86Fixup.Rel32 {
+                return try write_signed32(mut field, sum.minus(place))
+            }
+            if k == X86Fixup.Abs64 {
+                return try write_checked64(mut field, sum)
+            }
+        }
+        Binding.ThreadLocal => {
+            if k == X86Fixup.TlsModule64 && addend == 0 {
+                return try write_checked64(mut field, Wide.word(binding.module))
+            }
+            if k == X86Fixup.TlsOffset64 {
+                return try write_checked64(mut field, Wide.word(binding.offset).plus(addend))
+            }
+        }
+    }
+    return RelocationError.Unsupported
+}
+
+pub fn (k: X86Fixup).file_width() ?usize {
+    match k {
+        X86Fixup.Abs64 => return 8
+        X86Fixup.Rel32, X86Fixup.Abs32, X86Fixup.Abs32Signed, X86Fixup.ThreadPointer32 => return 4
+        _ => return null
+    }
+}
+
+pub fn (k: X86Fixup).apply_file(
+    field: mut []u8,
+    place: u64,
+    binding: FileBinding,
+    addend: i64,
+) !RelocationError {
+    let width: ?usize = k.file_width()
+    if width == null || field.len() < width {
+        return RelocationError.Unsupported
+    }
+    let base: Wide = try binding.base(k == X86Fixup.ThreadPointer32)
+    let sum: Wide = base.plus(addend)
+    match k {
+        X86Fixup.Rel32 => return try write_signed32(mut field, sum.minus(place).elf_signed_word())
+        X86Fixup.Abs32Signed => return try write_signed32(mut field, sum.elf_signed_word())
+        X86Fixup.ThreadPointer32 => return try write_signed32(mut field, sum)
+        X86Fixup.Abs32 => {
+            let word: ?u64 = sum.checked_word()
+            if word != null {
+                let bits: ?u32 = u32.checked(word)
+                if bits != null {
+                    field[0..<4] = u32.to_little_endian(bits)
+                    return
+                }
+            }
+        }
+        // The file word is modulo 2^64, unlike the hosted absolute field.
+        X86Fixup.Abs64 => {
+            field[0..<8] = u64.to_little_endian(sum.lo)
+            return
+        }
+        _ => {}
+    }
+    return RelocationError.Unsupported
+}
+
+// Absolute ELF symbols are unsigned words, including sign-extended values
+// like -1. Do not reinterpret a sum that has already crossed 2^64.
+fn (n: Wide).elf_signed_word() Wide {
+    if n.hi == 0 {
+        return Wide.signed(i64.wrap(n.lo))
+    }
+    return n
+}
+
+fn write_signed32(field: mut []u8, n: Wide) !RelocationError {
+    if field.len() >= 4 {
+        let signed: ?i64 = n.checked_signed()
+        if signed != null {
+            let value: ?i32 = i32.checked(signed)
+            if value != null {
+                field[0..<4] = i32.to_little_endian(value)
+                return
+            }
+        }
+    }
+    return RelocationError.Unsupported
+}
+
+fn write_checked64(field: mut []u8, n: Wide) !RelocationError {
+    if field.len() >= 8 {
+        let value: ?u64 = n.checked_word()
+        if value != null {
+            field[0..<8] = u64.to_little_endian(value)
+            return
+        }
+    }
+    return RelocationError.Unsupported
+}

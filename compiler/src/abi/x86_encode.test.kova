@@ -1,0 +1,620 @@
+import std::testing
+
+fn expect_bytes(got: []u8, want: []u8) {
+    testing::expect(got.len() == want.len())
+    for i, b in want {
+        if got[i] != b {
+            panic("byte ${i}: expected ${b:x}, got ${got[i]:x}")
+        }
+    }
+}
+
+test "x86-64 scalar instruction bytes (GNU as --64; objdump -d -Mintel)" {
+    var e = X86Encoder.new()
+    e->imm(X86Reg.of(10), 0x1122334455667788)
+    e->frame(false, X86Reg.of(12), -24)
+    e->mul(X86Reg.of(9), X86Reg.of(10), X86Width.Qword)
+    e->set(X86Condition.Less, X86Reg.of(9))
+    e->canonical(X86Reg.of(9), X86Width.Word, true)
+    expect_bytes(
+        e.code,
+        [
+            0x49,
+            0xba,
+            0x88,
+            0x77,
+            0x66,
+            0x55,
+            0x44,
+            0x33,
+            0x22,
+            0x11,
+            0x4c,
+            0x89,
+            0x65,
+            0xe8,
+            0x4d,
+            0x0f,
+            0xaf,
+            0xca,
+            0x41,
+            0x0f,
+            0x9c,
+            0xc1,
+            0x45,
+            0x0f,
+            0xb6,
+            0xc9,
+            0x4d,
+            0x0f,
+            0xbf,
+            0xc9,
+        ],
+    )
+}
+
+test "x86-64 backward rel32 is measured from the end of the field" {
+    var e = X86Encoder.new()
+    let at: usize = e->jcc(X86Condition.NotEqual)
+    try x86_patch_relative(mut e.code, at, 0)
+    expect_bytes(e.code, [0x0f, 0x85, 0xfa, 0xff, 0xff, 0xff])
+}
+
+test "x86-64 checked integer instruction bytes (objdump -d -Mintel)" {
+    var e = X86Encoder.new()
+    e->alu_imm(X86Alu.Compare, X86Reg.of(9), -1, X86Width.Qword)
+    e->mul_wide(X86Reg.of(10), false)
+    e->mul_wide(X86Reg.of(1), true)
+    e->divide(X86Reg.of(11), true)
+    e->divide(X86Reg.of(1), false)
+    e->shift(X86Shift.Left, X86Reg.of(8), X86Width.Qword, null)
+    e->shift(X86Shift.Right, X86Reg.of(9), X86Width.Qword, null)
+    e->shift(X86Shift.ArithmeticRight, X86Reg.of(0), X86Width.Qword, null)
+    e->neg(X86Reg.of(12))
+    e->jcc(X86Condition.Overflow)
+    e->jcc(X86Condition.AboveEqual)
+    expect_bytes(
+        e.code,
+        [
+            0x49,
+            0x83,
+            0xf9,
+            0xff,
+            0x49,
+            0xf7,
+            0xe2,
+            0x48,
+            0xf7,
+            0xe9,
+            0x48,
+            0x99,
+            0x49,
+            0xf7,
+            0xfb,
+            0x48,
+            0x31,
+            0xd2,
+            0x48,
+            0xf7,
+            0xf1,
+            0x49,
+            0xd3,
+            0xe0,
+            0x49,
+            0xd3,
+            0xe9,
+            0x48,
+            0xd3,
+            0xf8,
+            0x49,
+            0xf7,
+            0xdc,
+            0x0f,
+            0x80,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x0f,
+            0x83,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ],
+    )
+}
+
+test "x86-64 rotate bytes at each width (GNU as --64; objdump -d -Mintel)" {
+    var e = X86Encoder.new()
+    e->shift(X86Shift.RotateLeft, X86Reg.of(0), X86Width.Qword, null)
+    e->shift(X86Shift.RotateRight, X86Reg.of(9), X86Width.Dword, null)
+    e->shift(X86Shift.RotateLeft, X86Reg.of(6), X86Width.Word, 3)
+    e->shift(X86Shift.RotateRight, X86Reg.of(7), X86Width.Byte, null)
+    e->shift(X86Shift.RotateLeft, X86Reg.of(10), X86Width.Byte, 7)
+    expect_bytes(
+        e.code,
+        [
+            0x48,
+            0xd3,
+            0xc0,
+            0x41,
+            0xd3,
+            0xc9,
+            0x66,
+            0xc1,
+            0xc6,
+            0x03,
+            0x40,
+            0xd2,
+            0xcf,
+            0x41,
+            0xc0,
+            0xc2,
+            0x07,
+        ],
+    )
+}
+
+test "x86-64 byte swap instruction bytes (objdump -d -Mintel)" {
+    var e = X86Encoder.new()
+    e->byte_swap(X86Reg.of(0), true)
+    e->byte_swap(X86Reg.of(9), true)
+    e->byte_swap(X86Reg.of(1), false)
+    e->byte_swap(X86Reg.of(10), false)
+    expect_bytes(e.code, [0x48, 0x0f, 0xc8, 0x49, 0x0f, 0xc9, 0x0f, 0xc9, 0x41, 0x0f, 0xca])
+}
+
+test "x86-64 SSE2 moves, arithmetic, comparisons and conversions (objdump -d -Mintel)" {
+    var e = X86Encoder.new()
+    e->float_move(X86Float.Single, Xmm.of(7), X86Reg.of(9), XmmDirection.IntoXmm)
+    e->float_move(X86Float.Double, Xmm.of(12), X86Reg.of(10), XmmDirection.OutOfXmm)
+    e->float_alu(X86Float.Single, X86FloatAlu.Add, Xmm.of(0), Xmm.of(1))
+    e->float_alu(X86Float.Double, X86FloatAlu.Sub, Xmm.of(1), Xmm.of(2))
+    e->float_alu(X86Float.Single, X86FloatAlu.Mul, Xmm.of(2), Xmm.of(3))
+    e->float_alu(X86Float.Double, X86FloatAlu.Div, Xmm.of(3), Xmm.of(4))
+    e->float_compare(X86Float.Single, Xmm.of(5), Xmm.of(6))
+    e->float_compare(X86Float.Double, Xmm.of(11), Xmm.of(9))
+    e->float_convert(X86Float.Single, Xmm.of(5), Xmm.of(0))
+    e->float_convert(X86Float.Double, Xmm.of(1), Xmm.of(2))
+    e->int_to_float(X86Float.Single, Xmm.of(1), X86Reg.of(0))
+    e->int_to_float(X86Float.Double, Xmm.of(8), X86Reg.of(9))
+    e->float_to_int(X86Float.Single, X86Reg.of(10), Xmm.of(7))
+    e->float_to_int(X86Float.Double, X86Reg.of(1), Xmm.of(12))
+    e->alu_imm(X86Alu.And, X86Reg.of(1), 1, X86Width.Qword)
+    e->shr_one(X86Reg.of(0))
+    e->set(X86Condition.Parity, X86Reg.of(1))
+    e->set(X86Condition.NotParity, X86Reg.of(0))
+    expect_bytes(
+        e.code,
+        [
+            0x66,
+            0x41,
+            0x0f,
+            0x6e,
+            0xf9,
+            0x66,
+            0x4d,
+            0x0f,
+            0x7e,
+            0xe2,
+            0xf3,
+            0x0f,
+            0x58,
+            0xc1,
+            0xf2,
+            0x0f,
+            0x5c,
+            0xca,
+            0xf3,
+            0x0f,
+            0x59,
+            0xd3,
+            0xf2,
+            0x0f,
+            0x5e,
+            0xdc,
+            0x0f,
+            0x2e,
+            0xee,
+            0x66,
+            0x45,
+            0x0f,
+            0x2e,
+            0xd9,
+            0xf3,
+            0x0f,
+            0x5a,
+            0xe8,
+            0xf2,
+            0x0f,
+            0x5a,
+            0xca,
+            0xf3,
+            0x48,
+            0x0f,
+            0x2a,
+            0xc8,
+            0xf2,
+            0x4d,
+            0x0f,
+            0x2a,
+            0xc1,
+            0xf3,
+            0x4c,
+            0x0f,
+            0x2c,
+            0xd7,
+            0xf2,
+            0x49,
+            0x0f,
+            0x2c,
+            0xcc,
+            0x48,
+            0x83,
+            0xe1,
+            0x01,
+            0x48,
+            0xd1,
+            0xe8,
+            0x0f,
+            0x9a,
+            0xc1,
+            0x0f,
+            0xb6,
+            0xc9,
+            0x0f,
+            0x9b,
+            0xc0,
+            0x0f,
+            0xb6,
+            0xc0,
+        ],
+    )
+}
+
+test "x86-64 development trace frame and slot addressing (objdump -d -Mintel)" {
+    var e = X86Encoder.new()
+    e->memory(true, X86Reg.of(10), X86Reg.of(15), 0)
+    e->memory(false, X86Reg.of(11), X86Reg.of(10), 16)
+    e->lea(X86Reg.of(10), X86Reg.of(12), -32)
+    e->set(X86Condition.Equal, X86Reg.of(6))
+    expect_bytes(
+        e.code,
+        [
+            0x4d,
+            0x8b,
+            0x17,
+            0x4d,
+            0x89,
+            0x5a,
+            0x10,
+            0x4d,
+            0x8d,
+            0x54,
+            0x24,
+            0xe0,
+            0x40,
+            0x0f,
+            0x94,
+            0xc6,
+            0x40,
+            0x0f,
+            0xb6,
+            0xf6,
+        ],
+    )
+}
+
+test "x86-64 scaled and base-only address bytes (GNU as --64; objdump -d -Mintel)" {
+    var e = X86Encoder.new()
+    e->lane_address(
+        true,
+        X86Reg.of(9),
+        X86Address{ base: X86Reg.of(13), index: X86Reg.of(12), shift: 1, .. },
+        X86Width.Word,
+        true,
+    )
+    e->lane_address(
+        false,
+        X86Reg.of(6),
+        X86Address{ base: X86Reg.of(4), index: X86Reg.of(15), shift: 3, displacement: 128 },
+        X86Width.Byte,
+        false,
+    )
+    e->lane_address(
+        true,
+        X86Reg.of(0),
+        X86Address{ base: X86Reg.of(12), .. },
+        X86Width.Qword,
+        false,
+    )
+    e->lea_address(X86Reg.of(2), X86Address{ base: X86Reg.of(5), .. })
+    expect_bytes(
+        e.code,
+        [
+            0x4f,
+            0x0f,
+            0xbf,
+            0x4c,
+            0x65,
+            0x00,
+            0x42,
+            0x88,
+            0xb4,
+            0xfc,
+            0x80,
+            0x00,
+            0x00,
+            0x00,
+            0x49,
+            0x8b,
+            0x04,
+            0x24,
+            0x48,
+            0x8d,
+            0x55,
+            0x00,
+        ],
+    )
+}
+
+test "x86-64 store immediate bytes at each width (GNU as --64; objdump -d -Mintel)" {
+    var e = X86Encoder.new()
+    e->store_imm(X86Address{ base: X86Reg.of(13), .. }, X86Width.Byte, -1)
+    e->store_imm(
+        X86Address{ base: X86Reg.of(4), index: X86Reg.of(15), shift: 3, displacement: 128 },
+        X86Width.Word,
+        0x8000,
+    )
+    e->store_imm(X86Address{ base: X86Reg.of(12), .. }, X86Width.Dword, i32.MIN)
+    e->store_imm(X86Address{ base: X86Reg.of(5), displacement: -8, .. }, X86Width.Qword, i32.MIN)
+    expect_bytes(
+        e.code,
+        [
+            0x41,
+            0xc6,
+            0x45,
+            0x00,
+            0xff,
+            0x66,
+            0x42,
+            0xc7,
+            0x84,
+            0xfc,
+            0x80,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x80,
+            0x41,
+            0xc7,
+            0x04,
+            0x24,
+            0x00,
+            0x00,
+            0x00,
+            0x80,
+            0x48,
+            0xc7,
+            0x45,
+            0xf8,
+            0x00,
+            0x00,
+            0x00,
+            0x80,
+        ],
+    )
+}
+
+test "x86-64 materialize low-32, sign-extended and zero literals" {
+    var e = X86Encoder.new()
+    e->imm(X86Reg.of(0), 0)
+    e->imm(X86Reg.of(9), 0xffff_ffff)
+    e->imm(X86Reg.of(10), 0xffff_ffff_8000_0000)
+    e->zero_reg(X86Reg.of(0))
+    e->zero_reg(X86Reg.of(9))
+    let at: usize = e->address(X86Reg.of(0))
+    testing::expect(at == 25)
+    expect_bytes(
+        e.code,
+        [
+            0xb8,
+            0,
+            0,
+            0,
+            0,
+            0x41,
+            0xb9,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0x49,
+            0xc7,
+            0xc2,
+            0,
+            0,
+            0,
+            0x80,
+            0x31,
+            0xc0,
+            0x45,
+            0x31,
+            0xc9,
+            0x48,
+            0xb8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+
+// Supplemental bytes and field offsets from tools/selfhost/record_target_vectors.zig.
+test "x86-64 RIP-relative addresses and SSE literals match Zig" {
+    var e = X86Encoder.new()
+    testing::expect(e->rip_address(X86Reg.of(10), false) == 3)
+    testing::expect(e->rip_address(RAX, true) == 10)
+    testing::expect(e->float_rip(X86Float.Single, Xmm.of(2), true) == 18)
+    testing::expect(e->float_rip(X86Float.Double, Xmm.of(11), true) == 27)
+    testing::expect(e->float_rip(X86Float.Single, Xmm.of(12), false) == 35)
+    testing::expect(e->float_rip(X86Float.Double, Xmm.of(3), false) == 43)
+    expect_bytes(
+        e.code,
+        "\x4C\x8D\x15\x00\x00\x00\x00\x48\x8B\x05\x00\x00\x00\x00\xF3\x0F\x10\x15\x00\x00\x00\x00\xF2\x44\x0F\x10\x1D\x00\x00\x00\x00\x44\x0F\x2E\x25\x00\x00\x00\x00\x66\x0F\x2E\x1D\x00\x00\x00\x00",
+    )
+}
+
+test "x86-64 direct and indirect transfers match Zig" {
+    var e = X86Encoder.new()
+    testing::expect(e->relative(true) == 1)
+    testing::expect(e->relative(false) == 6)
+    e->call_register(RAX)
+    e->call_register(X86Reg.of(11))
+    e->jump_register(RDX)
+    e->jump_register(X86Reg.of(12))
+    expect_bytes(
+        e.code,
+        "\xE8\x00\x00\x00\x00\xE9\x00\x00\x00\x00\xFF\xD0\x41\xFF\xD3\xFF\xE2\x41\xFF\xE4",
+    )
+}
+
+test "x86-64 register operations and trap match Zig" {
+    var e = X86Encoder.new()
+    e->bit_test(X86Reg.of(12), X86Reg.of(9))
+    e->cmov(X86Condition.BelowEqual, X86Reg.of(14), RAX)
+    e->exchange(RAX, X86Reg.of(12))
+    e->exchange(X86Reg.of(9), X86Reg.of(13))
+    e->mov(X86Reg.of(10), X86Reg.of(10))
+    e->mov(X86Reg.of(10), X86Reg.of(13))
+    e->trap()
+    expect_bytes(
+        e.code,
+        "\x4D\x0F\xA3\xCC\x4C\x0F\x46\xF0\x49\x87\xC4\x4D\x87\xCD\x4D\x89\xEA\x0F\x0B",
+    )
+}
+
+test "x86-64 folded ALU and immediate IMUL match Zig" {
+    var e = X86Encoder.new()
+    e->alu_from_memory(
+        X86Alu.Sub,
+        X86Reg.of(6),
+        X86Address{ base: X86Reg.of(13), index: X86Reg.of(9), shift: 2, .. },
+        X86Width.Byte,
+    )
+    e->alu_from_memory(
+        X86Alu.Compare,
+        X86Reg.of(11),
+        X86Address{ base: RBP, displacement: 128, .. },
+        X86Width.Word,
+    )
+    e->alu_to_memory(
+        X86Alu.Xor,
+        X86Reg.of(9),
+        X86Address{ base: X86Reg.of(12), displacement: -128, .. },
+        X86Width.Qword,
+    )
+    e->alu_to_memory(X86Alu.Add, X86Reg.of(7), X86Address{ base: RBP, .. }, X86Width.Byte)
+    e->alu_memory_imm(X86Alu.Compare, X86Address{ base: X86Reg.of(12), .. }, X86Width.Word, 0x8000)
+    e->alu_memory_imm(
+        X86Alu.Add,
+        X86Address{ base: X86Reg.of(13), displacement: -8, .. },
+        X86Width.Qword,
+        -128,
+    )
+    e->alu_memory_imm(X86Alu.Sub, X86Address{ base: X86Reg.of(7), .. }, X86Width.Byte, 0x123)
+    e->mul_imm(X86Reg.of(10), X86Reg.of(9), -128)
+    e->mul_imm(RCX, X86Reg.of(12), 128)
+    expect_bytes(
+        e.code,
+        "\x43\x2A\x74\x8D\x00\x66\x44\x3B\x9D\x80\x00\x00\x00\x4D\x31\x4C\x24\x80\x40\x00\x7D\x00\x66\x41\x81\x3C\x24\x00\x80\x49\x83\x45\xF8\x80\x80\x2F\x23\x4D\x6B\xD1\x80\x49\x69\xCC\x80\x00\x00\x00",
+    )
+}
+
+test "x86-64 scalar and vector memory moves match Zig" {
+    var e = X86Encoder.new()
+    e->memory(true, X86Reg.of(8), X86Reg.of(13), 0)
+    e->memory(false, RAX, RSP, 24)
+    e->float_memory(true, X86Float.Single, Xmm.of(0), RAX, 0)
+    e->float_memory(false, X86Float.Double, Xmm.of(13), X86Reg.of(12), -8)
+    e->vector_memory(true, Xmm.of(14), X86Reg.of(13), 0)
+    e->vector_memory(false, Xmm.of(2), RSP, 128)
+    expect_bytes(
+        e.code,
+        "\x4D\x8B\x45\x00\x48\x89\x44\x24\x18\xF3\x0F\x10\x00\xF2\x45\x0F\x11\x6C\x24\xF8\x45\x0F\x10\x75\x00\x0F\x11\x94\x24\x80\x00\x00\x00",
+    )
+}
+
+test "x86-64 SSE and x87 operations match Zig" {
+    var e = X86Encoder.new()
+    e->float_copy(Xmm.of(8), Xmm.of(8))
+    e->float_copy(Xmm.of(9), Xmm.of(10))
+    e->float_xor(Xmm.of(3), Xmm.of(11))
+    e->float_alu(X86Float.Single, X86FloatAlu.Sqrt, Xmm.of(8), Xmm.of(0))
+    e->float_alu(X86Float.Double, X86FloatAlu.Sqrt, Xmm.of(1), Xmm.of(12))
+    e->x87_frame(true, -32)
+    e->x87_memory(false, X86Reg.of(12), 128)
+    expect_bytes(
+        e.code,
+        "\x45\x0F\x28\xCA\x41\x0F\x57\xDB\xF3\x44\x0F\x51\xC0\xF2\x41\x0F\x51\xCC\xDB\x6D\xE0\x41\xDB\xBC\x24\x80\x00\x00\x00",
+    )
+}
+
+test "x86-64 TLS thread words match Zig" {
+    var e = X86Encoder.new()
+    testing::expect(e->thread_word(true, X86Reg.of(9)) == 5)
+    testing::expect(e->thread_word(false, RAX) == 14)
+    expect_bytes(e.code, "\x64\x4C\x8B\x0C\x25\x00\x00\x00\x00\x64\x48\x89\x04\x25\x00\x00\x00\x00")
+}
+
+test "x86-64 stack reservation and probe match Zig" {
+    var e = X86Encoder.new()
+    e->reserve_frame(0)
+    e->reserve_frame(32)
+    e->probe_stack()
+    e->reserve_frame(4096)
+    expect_bytes(e.code, "\x48\x81\xEC\x20\x00\x00\x00\xF6\x04\x24\x00\x48\x81\xEC\x00\x10\x00\x00")
+}
+
+test "x86-64 NOP padding matches Zig" {
+    let pads: [12]String = [
+        "",
+        "\x90",
+        "\x66\x90",
+        "\x0F\x1F\x00",
+        "\x0F\x1F\x40\x00",
+        "\x0F\x1F\x44\x00\x00",
+        "\x66\x0F\x1F\x44\x00\x00",
+        "\x0F\x1F\x80\x00\x00\x00\x00",
+        "\x0F\x1F\x84\x00\x00\x00\x00\x00",
+        "\x66\x0F\x1F\x84\x00\x00\x00\x00\x00",
+        "\x66\x2E\x0F\x1F\x84\x00\x00\x00\x00\x00",
+        "\x66\x2E\x0F\x1F\x84\x00\x00\x00\x00\x00\x66\x2E\x0F\x1F\x84\x00\x00\x00\x00\x00\x0F\x1F\x00",
+    ]
+    for want in pads {
+        let size: usize = want.bytes().len()
+        var buf = [23]u8.filled(0xcc)
+        x86_nops(mut buf[0..<size])
+        expect_bytes(buf[0..<size], want)
+        for b in buf[size..<buf.len()] {
+            testing::expect(b == 0xcc)
+        }
+    }
+}
+
+test "x86-64 local rel32 accepts signed minimum and rejects one below" {
+    // Vector origins are logical code positions, not offsets into this test's field buffer.
+    var field: [4]u8 = u32.to_little_endian(0x12345678)
+    try x86_patch_rel32_field(mut field, 0x7fff_fffc, 0)
+    testing::expect(u32.from_little_endian(field) == 0x8000_0000)
+    field = u32.to_little_endian(0x12345678)
+    testing::expect(x86_patch_rel32_field(mut field, 0x7fff_fffd, 0).error != null)
+    testing::expect(u32.from_little_endian(field) == 0x12345678)
+}
