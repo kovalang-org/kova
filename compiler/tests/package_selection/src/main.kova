@@ -24,14 +24,30 @@ fn main(args: []String, io: std::Io) !std::IoError {
 /// `DIR` from the same working directory and environment.
 /// `package_selection fail DIR OUTPUT`: selects the package `DIR`, which must
 /// fail, and compares its diagnostics with those `OUTPUT` holds.
+/// `package_selection receipt (select DIR KSF | fail DIR OUTPUT)...`: makes
+/// each comparison, and fails if any row is unmatched.
 fn run(args: []String, io: std::Io) !std::IoError {
-    if args.len() != 4 || (args[1] != "select" && args[1] != "fail") {
-        panic("usage: package_selection select DIR KSF | fail DIR OUTPUT")
+    let receipt: bool = args.len() > 1 && args[1] == "receipt"
+    let first: usize = usize(receipt) + 1
+    var at: usize = first
+    for at + 2 < args.len() && (args[at] == "select" || args[at] == "fail") {
+        at += 3
     }
-    if args[1] == "select" {
-        try select(args[2], args[3], io)
-    } else {
-        try fail(args[2], args[3], io)
+    if at == first || at != args.len() || (!receipt && at != 4) {
+        panic("usage: package_selection [receipt] (select DIR KSF | fail DIR OUTPUT), several after receipt")
+    }
+    var unmatched: usize = 0
+    at = first
+    for at < args.len() {
+        if args[at] == "select" {
+            unmatched += try select(args[at + 1], args[at + 2], io)
+        } else {
+            unmatched += try fail(args[at + 1], args[at + 2], io)
+        }
+        at += 3
+    }
+    if receipt && unmatched != 0 {
+        panic("${unmatched} rows unmatched")
     }
 }
 
@@ -179,7 +195,7 @@ fn packages_at(row: []u8) usize!seam::WireError {
     return c.at
 }
 
-fn select(dir: String, ksf: String, io: std::Io) !std::IoError {
+fn select(dir: String, ksf: String, io: std::Io) usize!std::IoError {
     let read: seam::Recorded!seam::WireError = seam::read_request(try load(ksf, io))
     if read.error != null {
         panic("invalid seam fixture ${ksf}")
@@ -333,7 +349,7 @@ fn select(dir: String, ksf: String, io: std::Io) !std::IoError {
     for src in sources.sources {
         names->push(src.name.clone())
     }
-    try incoming(dir, recorded.fixture, diags.items, names, io)
+    return rows.unmatched + units.unmatched + try incoming(dir, recorded.fixture, diags.items, names, io)
 }
 
 /// A recorded diagnostic's fields, its source line aside.
@@ -431,7 +447,7 @@ fn incoming(
     mine: []diag::Diagnostic,
     read: []String,
     io: std::Io,
-) !std::IoError {
+) usize!std::IoError {
     let count_read: usize!seam::WireError = f.rows(seam::KSF_DIAGNOSTICS)
     if count_read.error != null {
         panic("a malformed diagnostics section")
@@ -495,6 +511,7 @@ fn incoming(
         "${dir}: ${t.line("incoming diagnostic rows")} (each row's source line is the renderer's, not compared)\n",
         io,
     )
+    return t.unmatched
 }
 
 /// Whether a diagnostic named `name` on `file` comes from a step after the
@@ -574,7 +591,7 @@ fn blocks(text: String) List<Block> {
     return out
 }
 
-fn fail(dir: String, output: String, io: std::Io) !std::IoError {
+fn fail(dir: String, output: String, io: std::Io) usize!std::IoError {
     var pins = package::Pins.new()
     var diags = diag::DiagnosticList{ .. }
     let local: package::Local = try package::selected_files(
@@ -615,7 +632,7 @@ fn fail(dir: String, output: String, io: std::Io) !std::IoError {
             }
         }
         try stdout::print("${dir}: ${t.line("diagnostic rows")} (skipped: a later step's)\n", io)
-        return
+        return t.unmatched
     }
     if local.files.len() != 0 {
         try stdout::print(
@@ -664,4 +681,5 @@ fn fail(dir: String, output: String, io: std::Io) !std::IoError {
         "${dir}: ${t.line("diagnostic rows")} (each row's source line and caret are the renderer's, not compared)\n",
         io,
     )
+    return t.unmatched
 }
