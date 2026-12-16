@@ -29,6 +29,11 @@ const FETCH_LINE: u64 = 64
 const PAGE: i32 = 4096
 const SYSV_STACK_ALIGNMENT: u64 = 16
 
+/// The least f64 bits, sign aside, that round to an f32 infinity, and an
+/// f64 infinity's.
+const F32_ROUNDS_TO_INFINITY: u64 = 0x47ef_ffff_f000_0000
+const F64_INFINITY: u64 = 0x7ff0_0000_0000_0000
+
 const JUMP_LONG: u8 = 0
 const JUMP_SHORT: u8 = 1
 const JUMP_GONE: u8 = 2
@@ -313,16 +318,7 @@ pub fn (w: mut Emitter)->x86_fragment(
     }
     let outcome: Outcome = x->allocate(m, reserved, mode)
     if w.check {
-        // A retreat is full mode failing on its own assignment: a bug,
-        // which a release compiler survives in fast mode and a checked one
-        // reports.
-        if outcome == Outcome.Retreat {
-            panic("internal compiler error: core allocation in ${String.over(scope)}:${String.over(spelling)}: full mode retreated")
-        }
-        let checked: !AllocationFault = x.check(m)
-        if checked.error != null {
-            panic("internal compiler error: core allocation in ${String.over(scope)}:${String.over(spelling)}: ${checked.error.name()}")
-        }
+        x.check_allocation(m, outcome, scope, spelling)
     }
     // Fixed area below the saved registers: AddressSanitizer's r15 in its
     // reserved save slot, argument saves at -48..-88, then floating
@@ -520,7 +516,21 @@ pub fn (w: mut Emitter)->x86_fragment(
     } else {
         pc = null
     }
-    return w.s->finish(mut out, w.e.code, body_alignment, name, exported, pc)
+    return w.s->finish(mut out, w.e.code, w.e.code.len(), body_alignment, name, exported, pc)
+}
+
+/// The allocation checker's verdict on the plan `x` just made for `m`, as a
+/// development compiler checks each body before emitting it.
+fn (x: Allocator).check_allocation(m: Func, outcome: Outcome, scope: []u8, spelling: []u8) {
+    // A retreat is full mode failing on its own assignment: a bug, which a
+    // release compiler survives in fast mode and a checked one reports.
+    if outcome == Outcome.Retreat {
+        panic("internal compiler error: core allocation in ${String.over(scope)}:${String.over(spelling)}: full mode retreated")
+    }
+    let checked: !AllocationFault = x.check(m)
+    if checked.error != null {
+        panic("internal compiler error: core allocation in ${String.over(scope)}:${String.over(spelling)}: ${checked.error.name()}")
+    }
 }
 
 fn (op: Op).jumps() bool {
@@ -1122,8 +1132,8 @@ fn (w: mut Emitter)->conversion_exit(from: Lane, to: Lane, failure: BlockId) {
     if to == core::Lane.F32 {
         // Fail where rounds_to_infinity <= |bits| < infinity, unsigned:
         // doubling drops the sign, then one subtraction tests the range.
-        let rounds: u64 = 0x47ef_ffff_f000_0000
-        let infinity: u64 = 0x7ff0_0000_0000_0000
+        let rounds: u64 = F32_ROUNDS_TO_INFINITY
+        let infinity: u64 = F64_INFINITY
         w.e->mov(x86_reg(X86_RCX), x86_reg(X86_RAX))
         w.e->alu(abi::X86Alu.Add, x86_reg(X86_RCX), x86_reg(X86_RCX), abi::X86Width.Qword)
         w.e->imm(x86_reg(X86_RDX), rounds << 1)

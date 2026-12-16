@@ -1,0 +1,3096 @@
+//! arm64 fragments, for Linux and Apple targets alike: lay out a body's
+//! frame from its allocation and encode its instructions and the
+//! allocation's edits. The sections beside the code, the frame layout, the
+//! PC table and jump tables are the x86-64 emitter's (`Sections`, `Frame`).
+//!
+//! A frame keeps its record (`x29`, `x30`) at its low end, above the
+//! outgoing area, with `x29` pointing at it, the preserved registers the
+//! body writes just above (and, in a body C calls, the low halves of
+//! `v8`–`v15` C expects kept), then every slot and spill at a positive
+//! offset from `x29`; a frame of a page or more probes each page on the way
+//! down. A frame holding something aligned past 16 bytes rounds `sp` down
+//! to it and keeps the caller's `sp` in a word above the saves. `x16` and
+//! `x17` are the emitter's scratch, `v30` and `v31` its vector scratch;
+//! `x18` is never touched. Under AddressSanitizer the slots whose addresses
+//! leave the frame are in a slab of their own, its base in `x28`.
+//!
+//! A conditional branch reaches ±1 MiB, and a body without a PC table keeps
+//! its texts and jump tables after its code, where one `adr` reaches them
+//! within as much. A body past either is encoded again with each
+//! conditional branch as the inverted one over a `b`, which reaches
+//! ±128 MiB, and those bytes in its data; a body past that is refused.
+//! Jumps are rewritten once the body is encoded (`fuse_jumps`), which moves
+//! every code offset taken so far. The emitter's columns are reused from
+//! body to body.
+
+import kova_selfhost::abi
+import kova_selfhost::core
+import kova_selfhost::image
+
+const ARM_PAGE: u64 = 4096
+/// The farthest offset from its base `stp` and `ldp` of two words reach.
+const ARM_MAX_PAIR: u64 = 504
+const ARM_STACK_ALIGNMENT: u64 = 16
+/// How far an `adr` reaches.
+const ARM_NEAR_REACH: i64 = 1 << 20
+
+fn xr(n: u32) abi::ArmReg {
+    return abi::ArmReg.of(n)
+}
+
+fn general(r: u8) abi::ArmReg {
+    if r >= 31 {
+        panic("arm64: a vector register where a general one belongs")
+    }
+    return abi::ArmReg.of(u32(r))
+}
+
+fn vreg(r: u8) abi::ArmVector {
+    if r < 32 {
+        panic("arm64: a general register where a vector one belongs")
+    }
+    return abi::ArmVector.of(u32(r - 32))
+}
+
+fn is_vec(r: u8) bool {
+    return r >= 32
+}
+
+/// The first vector scratch register: a float swap's third register, a
+/// compared literal, a narrowed conversion check's value.
+fn vec_scratch() abi::ArmVector {
+    return abi::ArmVector.of(31)
+}
+
+/// The second: a conversion check's bound.
+fn vec_bound() abi::ArmVector {
+    return abi::ArmVector.of(30)
+}
+
+fn word_at(code: []u8, at: usize) u32 {
+    return u32.from_little_endian(code[at..<(at + 4)])
+}
+
+/// A jump to a block: its word, the block and the instruction that wrote
+/// it.
+struct ArmJump {
+    at: usize,
+    to: BlockId,
+    inst: u32,
+}
+
+/// A branch inside one instruction's sequence, to an offset in the code.
+struct LocalJump {
+    at: usize,
+    to: usize,
+}
+
+/// An `adr` of the byte at `offset` in the body's tail.
+struct NearAddress {
+    at: usize,
+    offset: usize,
+}
+
+/// A preserved register the body writes, in its word above `x29`.
+struct ArmSave {
+    reg: u8,
+    offset: i64,
+}
+
+/// A slot's base register and its offset from it.
+struct ArmPlace {
+    base: abi::ArmReg,
+    offset: i64,
+}
+
+/// A body's frame as encoding reads it. `sp` moves down by `size`: the
+/// outgoing area, then `top` bytes up to the frame's top, where homes are
+/// placed down from.
+struct ArmFrame {
+    size: u64,
+    top: u64,
+    outgoing: u64,
+    /// The word above the saves holding the caller's `sp` in a realigned
+    /// frame.
+    caller_sp: u64,
+    alignment: u64,
+    slab_alignment: u64,
+    realigned: bool,
+    frameless: bool,
+    protected: bool,
+}
+
+/// The arm64 fragment emitter: its encoder, frame layout and columns,
+/// reused from body to body.
+pub struct ArmEmitter {
+    /// Check each body's allocation (`Allocator.check`) before emitting it.
+    pub check: bool,
+    /// What the last body refused (`EmitError.Unsupported`) uses that this
+    /// back end doesn't build, in the writer's words.
+    pub gap: String,
+    e: abi::ArmEncoder,
+    s: Sections,
+    frame: Frame,
+    jumps: List<ArmJump>,
+    local_jumps: List<LocalJump>,
+    /// A body with no PC table keeps its texts and jump tables after its
+    /// code, in one section with it (`near`): the tail and the `adr`s to
+    /// patch.
+    tail: List<u8>,
+    tail_alignment: u32,
+    nears: List<NearAddress>,
+    addresses: List<usize>,
+    /// By slot: its offset from `x29`, or from the slab's base.
+    slot_offsets: List<u64>,
+    saves: List<ArmSave>,
+    landings: List<bool>,
+    gone: List<usize>,
+    /// Spill `k` is at `x29 + spill_top - 8 * (Frame.spill[k] + 1)`.
+    spill_top: u64,
+    /// The code's bytes before a near body's tail.
+    body_size: usize,
+    /// Every conditional branch to a block as the inverted one over a `b`.
+    long: bool,
+    near: bool,
+    /// The instruction being written.
+    at_inst: u32,
+    /// The data's word holding the hash seed's address, once a read needs
+    /// it.
+    seed_slot: ?u32,
+    retain: Retain,
+}
+
+pub fn ArmEmitter.new() ArmEmitter {
+    return ArmEmitter{
+        check: false,
+        gap: "",
+        e: abi::ArmEncoder.new(),
+        s: Sections.new(),
+        frame: Frame.new(),
+        jumps: List<ArmJump>.new(),
+        local_jumps: List<LocalJump>.new(),
+        tail: List<u8>.new(),
+        tail_alignment: 4,
+        nears: List<NearAddress>.new(),
+        addresses: List<usize>.new(),
+        slot_offsets: List<u64>.new(),
+        saves: List<ArmSave>.new(),
+        landings: List<bool>.new(),
+        gone: List<usize>.new(),
+        spill_top: 0,
+        body_size: 0,
+        long: false,
+        near: false,
+        at_inst: 0,
+        seed_slot: null,
+        retain: Retain{ .. },
+    }
+}
+
+/// Done with the last body: measured and released as `Emitter.end_body`
+/// does.
+pub fn (w: mut ArmEmitter)->end_body() {
+    w.retain->start(false)
+    keep_pushed(mut w.e.code, 1, 0, mut w.retain)
+    w.s->retain(mut w.retain)
+    w.frame->retain(mut w.retain)
+    keep_pushed(mut w.jumps, 16, 0, mut w.retain)
+    keep_pushed(mut w.local_jumps, 16, 0, mut w.retain)
+    keep_pushed(mut w.tail, 1, 0, mut w.retain)
+    keep_pushed(mut w.nears, 16, 0, mut w.retain)
+    keep(mut w.addresses, 8, mut w.retain)
+    keep(mut w.slot_offsets, 8, mut w.retain)
+    keep_pushed(mut w.saves, 16, 0, mut w.retain)
+    keep(mut w.landings, 1, mut w.retain)
+    keep_pushed(mut w.gone, 8, 0, mut w.retain)
+    if w.retain.bytes > WORKSPACE_BYTES {
+        let check: bool = w.check
+        w.* = ArmEmitter.new()
+        w.check = check
+    }
+}
+
+/// Allocate `m`'s registers in `mode` with `x`, lay out its frame and
+/// append its fragment to `out`, naming the constants it reads in `pool`.
+/// Returns the fragment's index in `out`; a refusal says why in `gap`.
+pub fn (w: mut ArmEmitter)->arm64_fragment(
+    g: core::Graph,
+    p: core::Payloads,
+    m: Func,
+    x: mut Allocator,
+    mode: Mode,
+    scope: []u8,
+    spelling: []u8,
+    exported: bool,
+    b: core::Bindings,
+    pool: mut Constants,
+    out: mut image::Packet<image::Image>,
+) u32!EmitError {
+    w.gap = ""
+    w.frame->read_slots(g, m)
+    let slots: usize = w.frame.shapes.len()
+    var protected = false
+    for s in w.frame.shapes {
+        if s.slab {
+            protected = true
+        }
+    }
+    let slab_bit: u64 = 1 << u64(ARM_SLAB)
+    let reserved: u64
+    if protected {
+        reserved = slab_bit
+    } else {
+        reserved = 0
+    }
+    let outcome: Outcome = x->allocate(m, reserved, mode)
+    if w.check {
+        x.check_allocation(m, outcome, scope, spelling)
+    }
+    // Calls' stack arguments at the bottom of the frame, the frame record
+    // above them.
+    let outgoing: u64 = align_up(u64(m.outgoing), 16)
+    // A slot or an outgoing stack record aligned past the 16 bytes AAPCS64
+    // keeps `sp` at realigns the frame: `sp` goes down to a multiple of the
+    // strictest, and a word above the saves keeps the caller's `sp`, where
+    // the stack inputs are and the return goes.
+    var alignment: u64 = u64(m.outgoing_alignment)
+    var slab_alignment: u64 = ARM_STACK_ALIGNMENT
+    for s in w.frame.shapes {
+        if s.slab {
+            if u64(s.alignment) > slab_alignment {
+                slab_alignment = u64(s.alignment)
+            }
+        } else if u64(s.alignment) > alignment {
+            alignment = u64(s.alignment)
+        }
+    }
+    let realigned: bool = alignment > ARM_STACK_ALIGNMENT
+    // A body C calls saves the low halves of v8–v15 C expects kept that it,
+    // or a call it makes, may change: Kova's convention keeps no vector
+    // register.
+    let env: abi::RegEnv = m.env()
+    var preserved: u64 = x.scan.written & env.preserved()
+    if m.c_entry {
+        var changed: u64 = x.scan.written
+        for i in m.insts {
+            changed |= i.clobbers
+        }
+        preserved |= changed & env.c_saved_low
+    }
+    if protected {
+        preserved |= slab_bit
+    }
+    w.saves->clear()
+    for preserved != 0 {
+        w.saves->push(ArmSave{ reg: low_bit(preserved), offset: 16 + 8 * i64(w.saves.len()) })
+        preserved &= preserved - 1
+    }
+    let caller_sp: u64 = 16 + 8 * u64(w.saves.len())
+    var fixed: u64 = caller_sp
+    if realigned {
+        fixed += 8
+    }
+    let laid: ?FrameError = w.frame->layout(m, x, 0, mode).error
+    if laid != null {
+        panic("internal compiler error: core frame layout in ${String.over(scope)}:${String.over(spelling)}: a bounded home is used outside its extent")
+    }
+    // Positions keep their alignment down from the area's top, so a
+    // realigned frame's top, `sp + outgoing + top`, is a multiple of the
+    // strictest too.
+    let area: u64 = align_up(fixed + w.frame.spill_base + 8 * u64(w.frame.spill_count), 16)
+    let top: u64 = align_up(outgoing + area, alignment) - outgoing
+    let size: u64 = outgoing + top
+    // As on x86-64: a body that touches no stack, saves nothing and calls
+    // nothing but a panic keeps `x29` and `x30` as its caller left them; a
+    // panic path makes the record before its call.
+    let frameless: bool = (
+        mode == Mode.Full
+        && !protected
+        && !realigned
+        && m.sanitize == core::Sanitizer.None
+        && trace_none(m.trace)
+        && !m.c_entry
+        && slots == 0
+        && w.frame.spill_count == 0
+        && outgoing == 0
+        && w.saves.len() == 0
+        && m.leaf()
+    )
+    // `stack` moves `sp` by two 12-bit immediates, a realigned frame's by up
+    // to the alignment more.
+    if size + alignment >= (1 << 24) {
+        w.gap = "a stack frame of 16 MiB or more"
+        return EmitError.Unsupported
+    }
+    fit(mut w.slot_offsets, slots, 0)
+    for k in 0..<slots {
+        if w.frame.shapes[k].slab {
+            w.slot_offsets[k] = w.frame.positions[k]
+        } else {
+            w.slot_offsets[k] = top - w.frame.positions[k]
+        }
+    }
+    w.spill_top = top - w.frame.spill_base
+    let frame = ArmFrame{
+        size: size,
+        top: top,
+        outgoing: outgoing,
+        caller_sp: caller_sp,
+        alignment: alignment,
+        slab_alignment: slab_alignment,
+        realigned: realigned,
+        frameless: frameless,
+        protected: protected,
+    }
+    var done: bool = try w->encode(p, m, x, frame, false, b, mut pool, mut out)
+    if !done {
+        done = try w->encode(p, m, x, frame, true, b, mut pool, mut out)
+        if !done {
+            panic("arm64: a body encoded long still reaches for its tail")
+        }
+    }
+    let name: image::Name = named(mut out, scope, spelling)
+    let pc: ?[16]u8
+    if !trace_none(m.trace) {
+        pc = w.s->pc_row(p, w.e.code.len(), m.trace, abi::ArmFixup.Prel32.tag())
+    } else {
+        pc = null
+    }
+    return w.s->finish(mut out, w.e.code, w.body_size, 16, name, exported, pc)
+}
+
+/// Encode the body: near, or `long`. False when a near body's branch or
+/// `adr` is out of reach, to encode it again long.
+fn (w: mut ArmEmitter)->encode(
+    p: core::Payloads,
+    m: Func,
+    x: Allocator,
+    frame: ArmFrame,
+    long: bool,
+    b: core::Bindings,
+    pool: mut Constants,
+    out: mut image::Packet<image::Image>,
+) bool!EmitError {
+    w.long = long
+    w.near = !long && trace_none(m.trace)
+    w.e.code->clear()
+    w.e.write_mask = abi::ARM_UNRESTRICTED
+    w.s->start(trace_linked(m.trace))
+    w.jumps->clear()
+    w.local_jumps->clear()
+    w.tail->clear()
+    w.tail_alignment = 4
+    w.nears->clear()
+    w.seed_slot = null
+    w.at_inst = 0
+    if !frame.frameless {
+        if frame.realigned {
+            // `sp` rounded down from the frame's size below the caller's is
+            // at most the alignment less 16 further: that much more is
+            // reserved, each page probed, and `sp` rounded back up into it.
+            // x17 keeps the caller's `sp`.
+            let reserved: u64 = frame.size + frame.alignment - 16
+            w->reserve(reserved)
+            w->add_imm(xr(17), abi::ARM_SP, i64(reserved))
+            w->add_imm(xr(16), abi::ARM_SP, i64(frame.alignment - 1))
+            let bits = u32(ctz64(frame.alignment))
+            w.e->shift_imm(abi::ArmWidth.X, abi::ArmShift.Lsr, xr(16), xr(16), bits)
+            w.e->shift_imm(abi::ArmWidth.X, abi::ArmShift.Lsl, xr(16), xr(16), bits)
+            w.e->mov_sp(abi::ARM_SP, xr(16))
+        } else {
+            w->reserve(frame.size)
+        }
+        // `stp` reaches 504 bytes from `sp`; past that the record's address
+        // goes through x16.
+        if frame.outgoing <= ARM_MAX_PAIR {
+            w.e->pair(
+                false,
+                abi::ArmPair.Offset,
+                abi::ARM_FP,
+                abi::ARM_LR,
+                abi::ARM_SP,
+                i64(frame.outgoing),
+            )
+            w->add_imm(abi::ARM_FP, abi::ARM_SP, i64(frame.outgoing))
+        } else {
+            w->add_imm(xr(16), abi::ARM_SP, i64(frame.outgoing))
+            w.e->pair(false, abi::ArmPair.Offset, abi::ARM_FP, abi::ARM_LR, xr(16), 0)
+            w.e->mov(abi::ArmWidth.X, abi::ARM_FP, xr(16))
+        }
+    }
+    if frame.realigned {
+        w.e->memory(
+            abi::ArmAccess.Store,
+            abi::ArmSize.B8,
+            xr(17),
+            abi::ARM_FP,
+            i64(frame.caller_sp),
+        )
+    }
+    w->saved(abi::ArmAccess.Store)
+    // The sanitizer's entry hooks, with the inputs kept around them: every
+    // argument register but the vector ones no input is in, and x8, a C
+    // result's address.
+    if m.sanitize == core::Sanitizer.Thread || frame.protected {
+        var inputs = [17]u8.filled(0)
+        for k in 0..<9 {
+            inputs[k] = u8(k)
+        }
+        for k in 0..<usize(m.sse_inputs) {
+            inputs[9 + k] = u8(32 + k)
+        }
+        let kept: usize = 9 + usize(m.sse_inputs)
+        w->keep(abi::ArmAccess.Store, inputs[0..<kept])
+        if frame.protected {
+            w.e->imm(xr(0), w.frame.slab)
+            w.e->imm(xr(1), frame.slab_alignment)
+            w->call_runtime(mut out, "kova_asan_frame_enter")
+            w.e->mov(abi::ArmWidth.X, general(ARM_SLAB), xr(0))
+        } else {
+            // The caller's PC, from the frame record.
+            w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, xr(0), abi::ARM_FP, 8)
+            w->call_runtime(mut out, "kova_tsan_enter")
+        }
+        w->keep(abi::ArmAccess.Load, inputs[0..<kept])
+    }
+    for q in m.quad_inputs {
+        let at: ArmPlace = w.slot_at(q.slot)
+        w.e->vector_memory(
+            false,
+            abi::ArmVectorSize.Q,
+            part_vector(q.part),
+            at.base,
+            at.offset + i64(q.part.offset),
+        )
+    }
+    var quad: usize = 0
+    let ni: usize = m.insts.len()
+    fit(mut w.addresses, ni, 0)
+    // The instruction before was written as a pair with this one (`pair`).
+    var paired = false
+    for n in 0..<ni {
+        let i: Inst = m.insts[n]
+        let point: Point = x.scan.points[n]
+        w.addresses[n] = w.e.at()
+        w.at_inst = u32(n)
+        if paired {
+            paired = false
+            w->edits(m, x, point.after)
+            continue
+        }
+        if i.dst != null && point.def == NO_PREG {
+            w->edits(m, x, point.after)
+            continue
+        }
+        w->edits(m, x, point.before)
+        let jump: bool = i.op.jumps()
+        if jump {
+            w->edits(m, x, point.after)
+        }
+        let src: []u8 = x.scan.uses[usize(i.src.start)..<i.src.end()]
+        // An instruction with no result that still computes one writes
+        // scratch: x16, or v31 for a floating-point result.
+        let def_vec: bool = point.def != NO_PREG && is_vec(point.def)
+        var dst: abi::ArmReg = xr(16)
+        if point.def != NO_PREG && !def_vec {
+            dst = general(point.def)
+        }
+        var vdst: abi::ArmVector = vec_scratch()
+        if def_vec {
+            vdst = vreg(point.def)
+        }
+        var mask: u64 = i.clobbers
+        if point.def != NO_PREG {
+            mask |= 1 << u64(point.def)
+        }
+        w.e.write_mask = u32.wrap(mask)
+        let pairs: bool = point.after.size == 0 && n + 1 < ni
+        paired = try w->inst(
+            p,
+            m,
+            x,
+            i,
+            n,
+            point.def,
+            dst,
+            vdst,
+            src,
+            pairs,
+            frame,
+            b,
+            mut quad,
+            mut pool,
+            mut out,
+        )
+        w.e.write_mask = abi::ARM_UNRESTRICTED
+        if !jump {
+            w->edits(m, x, point.after)
+        }
+    }
+    if !long {
+        w->fuse_jumps(m, x)
+    }
+    for k in 0..<w.jumps.len() {
+        let j: ArmJump = w.jumps[k]
+        let to: usize = w.block_address(m, j.to)
+        if abi::arm_patch_branch(mut w.e.code, j.at, u64(to)).error != null {
+            if long {
+                w.gap = "a body past a branch's 128 MiB"
+                return EmitError.Unsupported
+            }
+            return false
+        }
+    }
+    for k in 0..<w.local_jumps.len() {
+        let j: LocalJump = w.local_jumps[k]
+        if abi::arm_patch_branch(mut w.e.code, j.at, u64(j.to)).error != null {
+            if long {
+                w.gap = "a body past a branch's 128 MiB"
+                return EmitError.Unsupported
+            }
+            return false
+        }
+    }
+    w.body_size = w.e.code.len()
+    if !w.near {
+        if !w.s->patch_tables(m, w.addresses) {
+            return EmitError.Unsupported
+        }
+        return true
+    }
+    // The body's own texts and tables after its code, each reached by one
+    // `adr`.
+    let base = usize(align_up(u64(w.e.code.len()), u64(w.tail_alignment)))
+    for w.e.code.len() < base {
+        w.e.code->push(0)
+    }
+    let tail: []u8 = w.tail
+    w.e.code->append(tail)
+    for k in 0..<w.nears.len() {
+        let near: NearAddress = w.nears[k]
+        let delta: i64 = i64(base + near.offset) - i64(near.at)
+        if delta >= ARM_NEAR_REACH {
+            return false
+        }
+        let imm: u32 = u32(delta)
+        let word: u32 = word_at(w.e.code, near.at) | ((imm & 3) << 29) | ((imm >> 2) << 5)
+        put_at(mut w.e.code, near.at, word)
+    }
+    for k in 0..<w.s.tables.len() {
+        w.s.tables[k].anchor = base + w.s.tables[k].offset
+    }
+    if !fill_tables(w.s.tables, mut w.e.code[base..], m, w.addresses) {
+        return EmitError.Unsupported
+    }
+    return true
+}
+
+/// The code offset of block `b`'s first instruction.
+fn (w: ArmEmitter).block_address(m: Func, b: BlockId) usize {
+    return w.addresses[usize(m.blocks[usize(b.index)])]
+}
+
+/// Whether a branch on `cmp` tests a register against zero, and if so
+/// whether it takes its `yes` edge when the register is nonzero: a bool (no
+/// compare), or an integer compared with an immediate 0 for equality, or
+/// unsigned `<= 0` and `> 0`.
+fn yes_when_nonzero(cmp: ?BranchCompare) ?bool {
+    if cmp == null {
+        return true
+    }
+    match cmp {
+        BranchCompare.Int => {
+            let imm: ?i32 = cmp.cmp.imm
+            if imm == null || imm != 0 {
+                return null
+            }
+            match cmp.cmp.cond {
+                Cond.NotEqual, Cond.Above => return true
+                Cond.Equal, Cond.BelowEqual => return false
+                _ => return null
+            }
+        }
+        BranchCompare.Float => return null
+    }
+}
+
+fn (s: Shift).arm_shift() abi::ArmShift {
+    match s {
+        Shift.Left => return abi::ArmShift.Lsl
+        Shift.Right => return abi::ArmShift.Lsr
+        Shift.ArithmeticRight => return abi::ArmShift.Asr
+        Shift.RotateLeft, Shift.RotateRight => panic("a rotate is `rotate`'s")
+    }
+}
+
+fn (width: FloatWidth).arm_float() abi::ArmFloat {
+    if width == FloatWidth.Single {
+        return abi::ArmFloat.Single
+    }
+    return abi::ArmFloat.Double
+}
+
+fn arm_single(single: bool) abi::ArmFloat {
+    if single {
+        return abi::ArmFloat.Single
+    }
+    return abi::ArmFloat.Double
+}
+
+fn u32_lane(ty: Lane) bool {
+    match ty {
+        Lane.Int => return ty.bits == 32 && !ty.signed
+        _ => return false
+    }
+}
+
+fn arm_width(x: bool) abi::ArmWidth {
+    if x {
+        return abi::ArmWidth.X
+    }
+    return abi::ArmWidth.W
+}
+
+/// Whether a right shift of a canonical `ty` keeps it canonical: a logical
+/// one of an unsigned value, an arithmetic one of a signed value.
+fn (op: Shift).right_in_kind(ty: Lane) bool {
+    match ty {
+        Lane.Int => {
+            match op {
+                Shift.Right => return !ty.signed
+                Shift.ArithmeticRight => return ty.signed
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+/// The general-register access of a scalar of `bytes`, if one has that
+/// width.
+fn scalar_size(bytes: u32) ?abi::ArmSize {
+    match bytes {
+        1 => return abi::ArmSize.B1
+        2 => return abi::ArmSize.B2
+        4 => return abi::ArmSize.B4
+        8 => return abi::ArmSize.B8
+        _ => return null
+    }
+}
+
+/// The access of an integer lane narrower than 64 bits, for an extended
+/// compare.
+fn narrow_size(bits: u8) abi::ArmSize {
+    match bits {
+        8 => return abi::ArmSize.B1
+        16 => return abi::ArmSize.B2
+        32 => return abi::ArmSize.B4
+        _ => panic("an extended compare of 8, 16 or 32 bits")
+    }
+}
+
+fn (op: Op).dispatches() bool {
+    match op {
+        Op.Branch, Op.Switch => return true
+        _ => return false
+    }
+}
+
+/// The vector register a C record's part is in.
+fn part_vector(part: abi::Part) abi::ArmVector {
+    match part.loc {
+        abi::Loc.InReg => {
+            let r: abi::Reg = part.loc.reg
+            match r {
+                abi::Reg.Fpr => return abi::ArmVector.of(u32(r.n))
+                _ => panic("a quad part is in a vector register")
+            }
+        }
+        abi::Loc.Stack => panic("a quad part is in a register")
+    }
+}
+
+/// The stored value's register of a load or a store: none for a load, or a
+/// store of zero.
+fn (mem: Memory).value_reg(src: []u8) ?u8 {
+    if src.len() > mem.address_regs(src).len() {
+        return src[0]
+    }
+    return null
+}
+
+fn (cmp: FloatCompare).arm_cond() abi::ArmCondition {
+    match cmp.op {
+        core::Comparison.Eq => return abi::ArmCondition.Eq
+        core::Comparison.Ne => return abi::ArmCondition.Ne
+        core::Comparison.Lt => return abi::ArmCondition.Mi
+        core::Comparison.Le => return abi::ArmCondition.Ls
+        core::Comparison.Gt => return abi::ArmCondition.Gt
+        core::Comparison.Ge => return abi::ArmCondition.Ge
+    }
+}
+
+/// `sp` moved down by `size`, touching each page on the way so a frame
+/// never steps over the guard page below the stack: the caller's call wrote
+/// the page `sp` is in.
+fn (w: mut ArmEmitter)->reserve(size: u64) {
+    if size < ARM_PAGE {
+        w->stack(abi::ArmArith.Sub, size)
+        return
+    }
+    let pages: u64 = size & ~(ARM_PAGE - 1)
+    if pages == ARM_PAGE {
+        w.e->arith_imm(abi::ArmArith.Sub, abi::ArmWidth.X, abi::ARM_SP, abi::ARM_SP, 1, true)
+        w.e->memory(abi::ArmAccess.Store, abi::ArmSize.B8, abi::ARM_ZR, abi::ARM_SP, 0)
+    } else {
+        // x16: where the page loop stops.
+        w.e->mov_sp(xr(16), abi::ARM_SP)
+        w.e->imm(xr(17), pages)
+        w.e->arith(abi::ArmArith.Sub, abi::ArmWidth.X, xr(16), xr(16), xr(17), abi::ArmShift.Lsl, 0)
+        let top: usize = w.e.at()
+        w.e->arith_imm(abi::ArmArith.Sub, abi::ArmWidth.X, abi::ARM_SP, abi::ARM_SP, 1, true)
+        w.e->memory(abi::ArmAccess.Store, abi::ArmSize.B8, abi::ARM_ZR, abi::ARM_SP, 0)
+        w.e->mov_sp(xr(17), abi::ARM_SP)
+        w.e->arith(
+            abi::ArmArith.Subs,
+            abi::ArmWidth.X,
+            abi::ARM_ZR,
+            xr(17),
+            xr(16),
+            abi::ArmShift.Lsl,
+            0,
+        )
+        let back: usize = w.e->branch_if(abi::ArmCondition.Ne)
+        if abi::arm_patch_branch(mut w.e.code, back, u64(top)).error != null {
+            panic("arm64: a page loop out of a branch's reach")
+        }
+    }
+    if size != pages {
+        w->stack(abi::ArmArith.Sub, size - pages)
+        w.e->memory(abi::ArmAccess.Store, abi::ArmSize.B8, abi::ARM_ZR, abi::ARM_SP, 0)
+    }
+}
+
+/// `sp` moved down (`Sub`) or up (`Add`) by a frame of under 16 MiB.
+fn (w: mut ArmEmitter)->stack(op: abi::ArmArith, size: u64) {
+    if (size >> 12) != 0 {
+        w.e->arith_imm(op, abi::ArmWidth.X, abi::ARM_SP, abi::ARM_SP, u32(size >> 12), true)
+    }
+    if (size & 0xfff) != 0 {
+        w.e->arith_imm(op, abi::ArmWidth.X, abi::ARM_SP, abi::ARM_SP, u32(size & 0xfff), false)
+    }
+}
+
+/// `rd = rn + value`: below 16 MiB as one or two 12-bit immediates, so
+/// either may be `sp`; past that through x16, and neither may be `sp`,
+/// which the register form reads as the zero register.
+fn (w: mut ArmEmitter)->add_imm(rd: abi::ArmReg, rn: abi::ArmReg, value: i64) {
+    let op: abi::ArmArith
+    let magnitude: u64
+    if value < 0 {
+        op = abi::ArmArith.Sub
+        magnitude = 0 -% u64.wrap(value)
+    } else {
+        op = abi::ArmArith.Add
+        magnitude = u64(value)
+    }
+    if magnitude < (1 << 24) {
+        if (magnitude >> 12) == 0 {
+            w.e->arith_imm(op, abi::ArmWidth.X, rd, rn, u32(magnitude), false)
+            return
+        }
+        w.e->arith_imm(op, abi::ArmWidth.X, rd, rn, u32(magnitude >> 12), true)
+        if (magnitude & 0xfff) != 0 {
+            w.e->arith_imm(op, abi::ArmWidth.X, rd, rd, u32(magnitude & 0xfff), false)
+        }
+        return
+    }
+    if rd == abi::ARM_SP || rn == abi::ARM_SP {
+        panic("internal compiler error: arm64: an offset from sp past 16 MiB")
+    }
+    w.e->imm(xr(16), u64.wrap(value))
+    w.e->arith(abi::ArmArith.Add, abi::ArmWidth.X, rd, rn, xr(16), abi::ArmShift.Lsl, 0)
+}
+
+/// `rd = rn * value`, a multiplier selection admits: `value` is `2^k`,
+/// `2^k + 1` or `2^k - 1` times `2^j`, made of a shift, an add or subtract
+/// of a shifted register, and a shift.
+fn (w: mut ArmEmitter)->multiply_by(rd: abi::ArmReg, rn: abi::ArmReg, value: u32) {
+    let j = u32(ctz64(u64(value)))
+    let odd: u32 = value >> j
+    if odd == 1 {
+        w.e->shift_imm(abi::ArmWidth.X, abi::ArmShift.Lsl, rd, rn, j)
+        return
+    }
+    if is_pow2(u64(odd - 1)) {
+        w.e->arith(
+            abi::ArmArith.Add,
+            abi::ArmWidth.X,
+            rd,
+            rn,
+            rn,
+            abi::ArmShift.Lsl,
+            u32(ctz64(u64(odd - 1))),
+        )
+    } else {
+        w.e->shift_imm(abi::ArmWidth.X, abi::ArmShift.Lsl, xr(16), rn, u32(ctz64(u64(odd + 1))))
+        w.e->arith(abi::ArmArith.Sub, abi::ArmWidth.X, rd, xr(16), rn, abi::ArmShift.Lsl, 0)
+    }
+    if j != 0 {
+        w.e->shift_imm(abi::ArmWidth.X, abi::ArmShift.Lsl, rd, rd, j)
+    }
+}
+
+/// The saved registers at their offsets from x29, two general ones in
+/// adjacent words by one `stp` or `ldp`.
+fn (w: mut ArmEmitter)->saved(how: abi::ArmAccess) {
+    let load: bool = how != abi::ArmAccess.Store
+    var k: usize = 0
+    for k < w.saves.len() {
+        let s: ArmSave = w.saves[k]
+        if k + 1 < w.saves.len() {
+            let next: ArmSave = w.saves[k + 1]
+            if (
+                !is_vec(s.reg)
+                && !is_vec(next.reg)
+                && next.offset == s.offset + 8
+                && s.offset % 8 == 0
+                && s.offset >= -512
+                && s.offset <= i64(ARM_MAX_PAIR)
+            ) {
+                w.e->pair(
+                    load,
+                    abi::ArmPair.Offset,
+                    general(s.reg),
+                    general(next.reg),
+                    abi::ARM_FP,
+                    s.offset,
+                )
+                k += 2
+                continue
+            }
+        }
+        // A general register whole, a vector one's low half.
+        if is_vec(s.reg) {
+            w.e->vector_memory(load, abi::ArmVectorSize.D, vreg(s.reg), abi::ARM_FP, s.offset)
+        } else {
+            w.e->memory(how, abi::ArmSize.B8, general(s.reg), abi::ARM_FP, s.offset)
+        }
+        k += 1
+    }
+}
+
+fn (w: mut ArmEmitter)->edits(m: Func, x: Allocator, run: Span) {
+    var k = usize(run.start)
+    let end = usize(run.end())
+    for k < end {
+        if k + 1 < end && w->spill_pair(x.scan.edits[k], x.scan.edits[k + 1]) {
+            k += 2
+            continue
+        }
+        w->edit(m, x.scan.edits[k])
+        k += 1
+    }
+}
+
+fn (k: EditKind).stores() bool {
+    return k == EditKind.Spill || k == EditKind.Save || k == EditKind.Argument
+}
+
+fn (w: ArmEmitter).spill_offset(slot: u32) i64 {
+    return i64(w.spill_top) - 8 * (i64(w.frame.spill[usize(slot)]) + 1)
+}
+
+/// Two spills of general registers to adjacent spill slots as one `stp`
+/// where it reaches them: whether it wrote them. Reloads stay apart
+/// (`pair`).
+fn (w: mut ArmEmitter)->spill_pair(first: Edit, second: Edit) bool {
+    if !first.kind.stores() || !second.kind.stores() || is_vec(first.a) || is_vec(second.a) {
+        return false
+    }
+    // Spill slot `k + 1` is the word below slot `k`.
+    var high: u8 = first.a
+    var low: u8 = second.a
+    var high_slot: u32 = w.frame.spill[usize(first.data)]
+    var low_slot: u32 = w.frame.spill[usize(second.data)]
+    if high_slot == low_slot + 1 {
+        high = second.a
+        low = first.a
+        let slot: u32 = high_slot
+        high_slot = low_slot
+        low_slot = slot
+    }
+    if low_slot != high_slot + 1 {
+        return false
+    }
+    let offset: i64 = i64(w.spill_top) - 8 * (i64(low_slot) + 1)
+    if !abi::ArmSize.B8.pair_reaches(offset) {
+        return false
+    }
+    w.e->pair_of(
+        abi::ArmAccess.Store,
+        abi::ArmSize.B8,
+        general(low),
+        general(high),
+        abi::ARM_FP,
+        offset,
+    )
+    return true
+}
+
+/// Store `k` and the next instruction, two stores of adjacent words of one
+/// base with no allocation edit between them, as one `stp` where it reaches
+/// them: whether it wrote them. Loads stay apart: on Apple's cores an `ldp`
+/// whose upper word a store still in flight wrote alone waits about five
+/// cycles more than two `ldr`s.
+fn (w: mut ArmEmitter)->pair(m: Func, x: Allocator, k: usize) bool {
+    let first: Inst = m.insts[k]
+    let second: Inst = m.insts[k + 1]
+    if second.block != first.block {
+        return false
+    }
+    let a: ?Memory = first.op.stored()
+    let c: ?Memory = second.op.stored()
+    if a == null || c == null {
+        return false
+    }
+    let ty: Lane = a.ty
+    let bytes: u8 = lane_bytes(ty)
+    if (
+        ty == core::Lane.F32
+        || ty == core::Lane.F64
+        || c.ty == core::Lane.F32
+        || c.ty == core::Lane.F64
+        || bytes != lane_bytes(c.ty)
+        || (bytes != 4 && bytes != 8)
+    ) {
+        return false
+    }
+    if x.scan.points[k + 1].before.size != 0 {
+        return false
+    }
+    if a.index_shift != null || c.index_shift != null {
+        return false
+    }
+    let first_src: []u8 = x.scan.uses[usize(first.src.start)..<first.src.end()]
+    let second_src: []u8 = x.scan.uses[usize(second.src.start)..<second.src.end()]
+    let at0: ArmPlace = w.stored_at(a, first_src)
+    let at1: ArmPlace = w.stored_at(c, second_src)
+    if at0.base != at1.base {
+        return false
+    }
+    let width = i64(bytes)
+    let low: usize
+    if at1.offset == at0.offset + width {
+        low = 0
+    } else if at0.offset == at1.offset + width {
+        low = 1
+    } else {
+        return false
+    }
+    let size: abi::ArmSize
+    if bytes == 8 {
+        size = abi::ArmSize.B8
+    } else {
+        size = abi::ArmSize.B4
+    }
+    let regs: [2]abi::ArmReg = [a.stored_reg(first_src), c.stored_reg(second_src)]
+    let offsets: [2]i64 = [at0.offset, at1.offset]
+    if !size.pair_reaches(offsets[low]) {
+        return false
+    }
+    w.e->pair_of(abi::ArmAccess.Store, size, regs[low], regs[1 - low], at0.base, offsets[low])
+    return true
+}
+
+fn (op: Op).stored() ?Memory {
+    match op {
+        Op.Store => return op.mem
+        _ => return null
+    }
+}
+
+/// Where a store or a load of `mem` without an index goes: its slot's base
+/// and offset, or its base register and offset.
+fn (w: ArmEmitter).stored_at(mem: Memory, src: []u8) ArmPlace {
+    if mem.slot != null {
+        let at: ArmPlace = w.slot_at(mem.slot)
+        return ArmPlace{ base: at.base, offset: at.offset + i64(mem.offset) }
+    }
+    return ArmPlace{ base: general(mem.address_regs(src)[0]), offset: i64(mem.offset) }
+}
+
+/// A store's value: its register, or zero.
+fn (mem: Memory).stored_reg(src: []u8) abi::ArmReg {
+    let v: ?u8 = mem.value_reg(src)
+    if v == null {
+        return abi::ARM_ZR
+    }
+    return general(v)
+}
+
+fn (w: mut ArmEmitter)->edit(m: Func, e: Edit) {
+    match e.kind {
+        EditKind.Move => {
+            let to: u8 = e.a
+            let from = u8(e.data)
+            if to == from {
+                return
+            }
+            if is_vec(to) && is_vec(from) {
+                w.e->vector_move(vreg(to), vreg(from))
+            } else if is_vec(to) {
+                w.e->float_from_bits(abi::ArmFloat.Double, vreg(to), general(from))
+            } else if is_vec(from) {
+                w.e->float_to_bits(abi::ArmFloat.Double, general(to), vreg(from))
+            } else {
+                w.e->mov(abi::ArmWidth.X, general(to), general(from))
+            }
+        }
+        EditKind.Reload => w->spill_slot(true, e.a, e.data)
+        EditKind.Spill, EditKind.Save, EditKind.Argument => w->spill_slot(false, e.a, e.data)
+        // Through the environment's scratch: three moves, no flags.
+        EditKind.Swap => {
+            let other = u8(e.data)
+            if is_vec(e.a) {
+                w.e->vector_move(vec_scratch(), vreg(e.a))
+                w.e->vector_move(vreg(e.a), vreg(other))
+                w.e->vector_move(vreg(other), vec_scratch())
+            } else {
+                w.e->mov(abi::ArmWidth.X, xr(16), general(e.a))
+                w.e->mov(abi::ArmWidth.X, general(e.a), general(other))
+                w.e->mov(abi::ArmWidth.X, general(other), xr(16))
+            }
+        }
+        EditKind.Remat => {
+            let i: Inst = m.insts[usize(e.data)]
+            let ty: Lane = m.dst_lane(i)
+            w->materialize(i.op, general(e.a), ty)
+            match i.op {
+                Op.Imm => {}
+                _ => {
+                    w.e->extend(
+                        general(e.a),
+                        general(e.a),
+                        u32(lane_bytes(ty)) * 8,
+                        signed_lane(ty),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn (w: mut ArmEmitter)->spill_slot(load: bool, r: u8, slot: u32) {
+    let offset: i64 = w.spill_offset(slot)
+    if is_vec(r) {
+        w.e->vector_memory(load, abi::ArmVectorSize.D, vreg(r), abi::ARM_FP, offset)
+    } else if load {
+        w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, general(r), abi::ARM_FP, offset)
+    } else {
+        w.e->memory(abi::ArmAccess.Store, abi::ArmSize.B8, general(r), abi::ARM_FP, offset)
+    }
+}
+
+/// A constant or a slot's address, at its instruction or recomputed at a
+/// use: a constant already extended from `ty`'s width, as an extension
+/// after it would.
+fn (w: mut ArmEmitter)->materialize(op: Op, to: abi::ArmReg, ty: Lane) {
+    match op {
+        Op.Imm => w.e->imm(to, lane_extend(ty, op.bits))
+        Op.Address => {
+            let at: ArmPlace = w.slot_at(op.slot)
+            w->add_imm(to, at.base, at.offset)
+        }
+        _ => panic("only a constant or an address is recomputed")
+    }
+}
+
+/// A slot's base register and offset: the slab's for a slot in it, else
+/// the frame's.
+fn (w: ArmEmitter).slot_at(slot: SlotId) ArmPlace {
+    let k = usize(slot.index)
+    if w.frame.shapes[k].slab {
+        return ArmPlace{ base: general(ARM_SLAB), offset: i64(w.slot_offsets[k]) }
+    }
+    return ArmPlace{ base: abi::ARM_FP, offset: i64(w.slot_offsets[k]) }
+}
+
+/// `regs` stored below `sp` (`Store`, `sp` moved down first) or loaded back
+/// (`Load`, `sp` moved up after), around a call that may change them: 16
+/// bytes each.
+fn (w: mut ArmEmitter)->keep(how: abi::ArmAccess, regs: []u8) {
+    if regs.len() == 0 {
+        return
+    }
+    let size = u64(16 * regs.len())
+    if how == abi::ArmAccess.Store {
+        w->stack(abi::ArmArith.Sub, size)
+    }
+    for k in 0..<regs.len() {
+        let at = i64(16 * k)
+        if is_vec(regs[k]) {
+            w.e->vector_memory(
+                how != abi::ArmAccess.Store,
+                abi::ArmVectorSize.Q,
+                vreg(regs[k]),
+                abi::ARM_SP,
+                at,
+            )
+        } else {
+            w.e->memory(how, abi::ArmSize.B8, general(regs[k]), abi::ARM_SP, at)
+        }
+    }
+    if how != abi::ArmAccess.Store {
+        w->stack(abi::ArmArith.Add, size)
+    }
+}
+
+fn (w: mut ArmEmitter)->access(load: bool, mem: Memory, src: []u8, dst: abi::ArmReg) !EmitError {
+    let size: ?abi::ArmSize = scalar_size(u32(lane_bytes(mem.ty)))
+    if size == null {
+        w.gap = "a load of this width"
+        return EmitError.Unsupported
+    }
+    let how: abi::ArmAccess
+    let reg: abi::ArmReg
+    if !load {
+        how = abi::ArmAccess.Store
+        reg = mem.stored_reg(src)
+    } else if signed_lane(mem.ty) {
+        how = abi::ArmAccess.LoadSigned
+        reg = dst
+    } else {
+        how = abi::ArmAccess.Load
+        reg = dst
+    }
+    if mem.slot != null {
+        let at: ArmPlace = w.slot_at(mem.slot)
+        w.e->memory(how, size, reg, at.base, at.offset + i64(mem.offset))
+        return
+    }
+    let address: []u8 = mem.address_regs(src)
+    let base: abi::ArmReg = general(address[0])
+    let shift: ?u8 = mem.index_shift
+    if shift == null {
+        w.e->memory(how, size, reg, base, i64(mem.offset))
+        return
+    }
+    let index: abi::ArmReg = general(address[1])
+    if mem.offset == 0 && (shift == 0 || u32(shift) == size.scale()) {
+        w.e->memory_indexed(how, size, reg, base, index, shift != 0)
+        return
+    }
+    w.e->arith(
+        abi::ArmArith.Add,
+        abi::ArmWidth.X,
+        xr(16),
+        base,
+        index,
+        abi::ArmShift.Lsl,
+        u32(shift),
+    )
+    w.e->memory(how, size, reg, xr(16), i64(mem.offset))
+}
+
+/// A float load or store: `s` or `d`, at a slot, a base and offset, or a
+/// base and an index unscaled or scaled by the access's size.
+fn (w: mut ArmEmitter)->float_access(load: bool, mem: Memory, src: []u8, def: abi::ArmVector) {
+    let size: abi::ArmVectorSize
+    let scale: u32
+    if mem.ty == core::Lane.F32 {
+        size = abi::ArmVectorSize.S
+        scale = 2
+    } else {
+        size = abi::ArmVectorSize.D
+        scale = 3
+    }
+    // Only an integer is stored as zero: a float store has a value.
+    let reg: abi::ArmVector
+    if load {
+        reg = def
+    } else {
+        reg = vreg(src[0])
+    }
+    if mem.slot != null {
+        let at: ArmPlace = w.slot_at(mem.slot)
+        w.e->vector_memory(load, size, reg, at.base, at.offset + i64(mem.offset))
+        return
+    }
+    let address: []u8 = mem.address_regs(src)
+    let base: abi::ArmReg = general(address[0])
+    let shift: ?u8 = mem.index_shift
+    if shift == null {
+        w.e->vector_memory(load, size, reg, base, i64(mem.offset))
+        return
+    }
+    let index: abi::ArmReg = general(address[1])
+    if mem.offset == 0 && (shift == 0 || u32(shift) == scale) {
+        w.e->vector_indexed(load, size, reg, base, index, shift != 0)
+        return
+    }
+    w.e->arith(
+        abi::ArmArith.Add,
+        abi::ArmWidth.X,
+        xr(16),
+        base,
+        index,
+        abi::ArmShift.Lsl,
+        u32(shift),
+    )
+    w.e->vector_memory(load, size, reg, xr(16), i64(mem.offset))
+}
+
+/// A rotate of `ty`'s bits by a register's low bits (`by`) or by `count`,
+/// below the width: one `ror`, after a `neg` of a register amount for a
+/// left one, as `ror` takes its amount modulo the width. A u8 or u16 has no
+/// rotate of its own: its bits are repeated through the 32 bits of `x16`
+/// first, whose 32-bit `ror` then rotates them, and the result is extended
+/// after. Whether the result is extended already: an unsigned 32-bit write
+/// clears the upper half.
+fn (w: mut ArmEmitter)->rotate(
+    left: bool,
+    ty: Lane,
+    dst: abi::ArmReg,
+    value: abi::ArmReg,
+    by: ?abi::ArmReg,
+    count: u8,
+) bool {
+    let int: IntLane = int_of(ty)
+    let bits = u32(int.bits)
+    let lane: abi::ArmWidth = arm_width(bits == 64)
+    var from: abi::ArmReg = value
+    if bits < 32 {
+        // A signed value's sign-extended bits would repeat into the
+        // pattern.
+        if int.signed {
+            w.e->extend(xr(16), value, bits, false)
+            from = xr(16)
+        }
+        w.e->logic_shifted(
+            abi::ArmLogic.Or,
+            abi::ArmWidth.W,
+            xr(16),
+            from,
+            from,
+            abi::ArmShift.Lsl,
+            bits,
+            false,
+        )
+        if bits == 8 {
+            w.e->logic_shifted(
+                abi::ArmLogic.Or,
+                abi::ArmWidth.W,
+                xr(16),
+                xr(16),
+                xr(16),
+                abi::ArmShift.Lsl,
+                16,
+                false,
+            )
+        }
+        from = xr(16)
+    }
+    if by == null {
+        var k = u32(count)
+        if left && k != 0 {
+            k = bits - k
+        }
+        w.e->rotate_imm(lane, dst, from, k)
+    } else if left {
+        w.e->arith(abi::ArmArith.Sub, lane, xr(17), abi::ARM_ZR, by, abi::ArmShift.Lsl, 0)
+        w.e->shift_reg(lane, abi::ArmShift.Ror, dst, from, xr(17))
+    } else {
+        w.e->shift_reg(lane, abi::ArmShift.Ror, dst, from, by)
+    }
+    return bits == 64 || (bits == 32 && !int.signed)
+}
+
+/// A value given another type of the same bits or lane: between general
+/// registers a move that extends it to `to`, between a general and a vector
+/// register its bits (a float selected as an integer). Whether the result
+/// is extended already.
+fn (w: mut ArmEmitter)->canonical(to: Lane, def: u8, from: u8) bool {
+    if !is_vec(def) && !is_vec(from) {
+        w.e->extend(general(def), general(from), u32(lane_bytes(to)) * 8, signed_lane(to))
+        return true
+    }
+    if def == from {
+        return false
+    }
+    if is_vec(def) && is_vec(from) {
+        w.e->vector_move(vreg(def), vreg(from))
+    } else if is_vec(from) {
+        w.e->float_to_bits(arm_single(lane_bytes(to) == 4), general(def), vreg(from))
+    } else {
+        w.e->float_from_bits(arm_single(to == core::Lane.F32), vreg(def), general(from))
+    }
+    return false
+}
+
+/// `fcmp` of a float compare's operands, in their order, one maybe a pooled
+/// literal (in `v31`); the condition that holds when the comparison does.
+/// Unordered operands set C and V: `eq`, `mi` (less), `ls`, `gt` and `ge`
+/// then fail and `ne` holds, as IEEE's do, and each inverted condition
+/// holds.
+fn (w: mut ArmEmitter)->float_compare(m: Func, cmp: FloatCompare, src: []u8) abi::ArmCondition {
+    let width: abi::ArmFloat = cmp.width.arm_float()
+    let literal: ?u32 = cmp.literal
+    if literal != null {
+        w->float_const(width, vec_scratch(), m.compare_literals[usize(literal)])
+        // The literal is the operand `reversed` names first.
+        if cmp.reversed() {
+            w.e->float_compare(width, vec_scratch(), vreg(src[0]))
+        } else {
+            w.e->float_compare(width, vreg(src[0]), vec_scratch())
+        }
+    } else {
+        w.e->float_compare(width, vreg(src[0]), vreg(src[1]))
+    }
+    return cmp.arm_cond()
+}
+
+/// A float's `bits` in `vd`: `fmov` of zero or of an 8-bit immediate when
+/// it has one, else through x16.
+fn (w: mut ArmEmitter)->float_const(width: abi::ArmFloat, vd: abi::ArmVector, bits: u64) {
+    if bits == 0 {
+        w.e->float_from_bits(abi::ArmFloat.Double, vd, abi::ARM_ZR)
+        return
+    }
+    let imm8: ?u8 = width.immediate(bits)
+    if imm8 != null {
+        w.e->float_move_imm(width, vd, imm8)
+        return
+    }
+    w.e->imm(xr(16), bits)
+    w.e->float_from_bits(width, vd, xr(16))
+}
+
+/// Fails where a finite f64 would round to an f32 infinity: unsigned,
+/// doubling drops the sign, then one subtraction tests the range of bits.
+fn (w: mut ArmEmitter)->rounds_to_infinity(failure: BlockId, value: abi::ArmVector) {
+    w.e->float_to_bits(abi::ArmFloat.Double, xr(16), value)
+    w.e->arith(abi::ArmArith.Add, abi::ArmWidth.X, xr(16), xr(16), xr(16), abi::ArmShift.Lsl, 0)
+    w.e->imm(xr(17), F32_ROUNDS_TO_INFINITY << 1)
+    w.e->arith(abi::ArmArith.Sub, abi::ArmWidth.X, xr(16), xr(16), xr(17), abi::ArmShift.Lsl, 0)
+    w.e->imm(xr(17), (F64_INFINITY - F32_ROUNDS_TO_INFINITY) << 1)
+    w.e->arith(
+        abi::ArmArith.Subs,
+        abi::ArmWidth.X,
+        abi::ARM_ZR,
+        xr(16),
+        xr(17),
+        abi::ArmShift.Lsl,
+        0,
+    )
+    w->jump(failure, abi::ArmCondition.Lo)
+}
+
+/// Fails where a float truncated toward zero is outside the integer type,
+/// or is NaN, compared in double precision against the type's exact
+/// bounds.
+fn (w: mut ArmEmitter)->float_outside(
+    from: Lane,
+    to: Lane,
+    failure: BlockId,
+    value: abi::ArmVector,
+) {
+    var v: abi::ArmVector = value
+    if from == core::Lane.F32 {
+        v = vec_scratch()
+        w.e->float_convert(abi::ArmFloat.Single, v, value)
+    }
+    let int: IntLane = int_of(to)
+    let inclusive: bool = int.signed && int.bits == 64
+    let upper: f64 = f64.from_bits(power_of_two(int.int_max_exponent()))
+    var lower: f64 = -1.0
+    if int.signed {
+        lower = -f64.from_bits(power_of_two(u32(int.bits) - 1))
+        if !inclusive {
+            lower -= 1.0
+        }
+    }
+    w.e->imm(xr(16), f64.to_bits(lower))
+    w.e->float_from_bits(abi::ArmFloat.Double, vec_bound(), xr(16))
+    w.e->float_compare(abi::ArmFloat.Double, v, vec_bound())
+    // Unordered holds `lt` and `le`: NaN fails here.
+    if inclusive {
+        w->jump(failure, abi::ArmCondition.Lt)
+    } else {
+        w->jump(failure, abi::ArmCondition.Le)
+    }
+    w.e->imm(xr(16), f64.to_bits(upper))
+    w.e->float_from_bits(abi::ArmFloat.Double, vec_bound(), xr(16))
+    w.e->float_compare(abi::ArmFloat.Double, v, vec_bound())
+    w->jump(failure, abi::ArmCondition.Ge)
+}
+
+fn (w: mut ArmEmitter)->cond(c: Cond) abi::ArmCondition!EmitError {
+    match c {
+        Cond.Overflow => return abi::ArmCondition.Vs
+        Cond.NotOverflow => return abi::ArmCondition.Vc
+        Cond.Below => return abi::ArmCondition.Lo
+        Cond.AboveEqual => return abi::ArmCondition.Hs
+        Cond.Equal => return abi::ArmCondition.Eq
+        Cond.NotEqual => return abi::ArmCondition.Ne
+        Cond.BelowEqual => return abi::ArmCondition.Ls
+        Cond.Above => return abi::ArmCondition.Hi
+        Cond.Less => return abi::ArmCondition.Lt
+        Cond.GreaterEqual => return abi::ArmCondition.Ge
+        Cond.LessEqual => return abi::ArmCondition.Le
+        Cond.Greater => return abi::ArmCondition.Gt
+        Cond.Unordered, Cond.Ordered => {
+            w.gap = "a floating-point value's order"
+            return EmitError.Unsupported
+        }
+    }
+}
+
+fn (w: mut ArmEmitter)->compare(cmp: Compare, src: []u8) {
+    let lhs: abi::ArmReg = general(src[0])
+    let imm: ?i32 = cmp.imm
+    if imm != null {
+        if imm == 0 && (cmp.cond == Cond.Equal || cmp.cond == Cond.NotEqual) {
+            w.e->logic(abi::ArmLogic.Ands, abi::ArmWidth.X, abi::ARM_ZR, lhs, lhs)
+            return
+        }
+        w->compare_imm(lhs, u64.wrap(i64(imm)))
+        return
+    }
+    w.e->arith(
+        abi::ArmArith.Subs,
+        abi::ArmWidth.X,
+        abi::ARM_ZR,
+        lhs,
+        general(src[1]),
+        abi::ArmShift.Lsl,
+        0,
+    )
+}
+
+/// Flags of `lhs - value`, a 64-bit pattern.
+fn (w: mut ArmEmitter)->compare_imm(lhs: abi::ArmReg, value: u64) {
+    let v: i64 = i64.wrap(value)
+    if v >= 0 && v < 4096 {
+        w.e->arith_imm(abi::ArmArith.Subs, abi::ArmWidth.X, abi::ARM_ZR, lhs, u32(v), false)
+        return
+    }
+    if v < 0 && v > -4096 {
+        w.e->arith_imm(abi::ArmArith.Adds, abi::ArmWidth.X, abi::ARM_ZR, lhs, u32(-v), false)
+        return
+    }
+    w.e->imm(xr(16), value)
+    w.e->arith(abi::ArmArith.Subs, abi::ArmWidth.X, abi::ARM_ZR, lhs, xr(16), abi::ArmShift.Lsl, 0)
+}
+
+/// A jump to a block, on `cond` or always; a long one on `cond` is the
+/// inverted branch over a `b`.
+fn (w: mut ArmEmitter)->jump(to: BlockId, cond: ?abi::ArmCondition) {
+    if cond != null && w.long {
+        let over: usize = w.e->branch_if(cond.invert())
+        w->jump(to, null)
+        w->land(over)
+        return
+    }
+    let at: usize
+    if cond != null {
+        at = w.e->branch_if(cond)
+    } else {
+        at = w.e->branch(false)
+    }
+    w.jumps->push(ArmJump{ at: at, to: to, inst: w.at_inst })
+}
+
+/// `cbz` (or `cbnz` when `nonzero`) to a block.
+fn (w: mut ArmEmitter)->jump_zero(to: BlockId, nonzero: bool, reg: abi::ArmReg) {
+    if w.long {
+        let over: usize = w.e->branch_zero(!nonzero, reg)
+        w->jump(to, null)
+        w->land(over)
+        return
+    }
+    let at: usize = w.e->branch_zero(nonzero, reg)
+    w.jumps->push(ArmJump{ at: at, to: to, inst: w.at_inst })
+}
+
+/// The branch at `at` lands here, a few words on.
+fn (w: mut ArmEmitter)->land(at: usize) {
+    if w.e->patch_here(at).error != null {
+        panic("arm64: a branch over one instruction's sequence out of reach")
+    }
+}
+
+fn (w: mut ArmEmitter)->dispatch(m: Func, sw: Switch, src: []u8, next: u32) {
+    let fallthrough: bool = m.blocks[usize(sw.default.index)] == next
+    let index: abi::ArmReg = general(src[0])
+    match sw.dispatch {
+        Dispatch.Search => {
+            w->search(m, sw, index, usize(sw.cases.start), sw.cases.end(), fallthrough)
+            return
+        }
+        _ => {}
+    }
+    // Range-check the index (the key less `origin`) unsigned.
+    let last: u64 = m.switch_cases[sw.cases.end() - 1].bits
+    w->compare_imm(index, last -% m.origin(sw))
+    w->jump(sw.default, abi::ArmCondition.Hi)
+    match sw.dispatch {
+        Dispatch.Bits => {
+            let masks: Run<SwitchMask> = sw.dispatch.masks
+            var k: usize = 1
+            for mask in m.switch_masks[usize(masks.start)..<masks.end()] {
+                // One key is one compare.
+                if population(mask.bits) == 1 {
+                    w->compare_imm(index, u64(low_bit(mask.bits)))
+                    w->jump(mask.to, abi::ArmCondition.Eq)
+                    continue
+                }
+                w.e->shift_reg(abi::ArmWidth.X, abi::ArmShift.Lsr, xr(16), general(src[k]), index)
+                w.e->logic_imm(abi::ArmLogic.Ands, abi::ArmWidth.X, abi::ARM_ZR, xr(16), 1)
+                w->jump(mask.to, abi::ArmCondition.Ne)
+                k += 1
+            }
+            if !fallthrough {
+                w->jump(sw.default, null)
+            }
+        }
+        // After the body's code, a table's words count from the table
+        // itself.
+        Dispatch.Table => {
+            let targets: Run<BlockId> = sw.dispatch.targets
+            let count = usize(targets.count)
+            let offset: usize
+            if w.near {
+                offset = reserve_words(mut w.tail, mut w.tail_alignment, count)
+                w->near_address(xr(16), offset)
+            } else {
+                offset = w.s->reserve_table(count)
+                let n: u32 = w.s->data_symbol(offset, count * 4)
+                w->symbol_address(xr(16), n)
+            }
+            w.e->memory_indexed(
+                abi::ArmAccess.LoadSigned,
+                abi::ArmSize.B4,
+                xr(17),
+                xr(16),
+                index,
+                true,
+            )
+            // A near table's anchor is the table itself, known once the code
+            // is (`encode`).
+            let anchor: usize
+            if w.near {
+                anchor = 0
+            } else {
+                anchor = w.e.at()
+                w.e->here(xr(16))
+            }
+            w.e->arith(
+                abi::ArmArith.Add,
+                abi::ArmWidth.X,
+                xr(17),
+                xr(16),
+                xr(17),
+                abi::ArmShift.Lsl,
+                0,
+            )
+            w.e->branch_register(false, xr(17))
+            w.s.tables->push(JumpTable{ offset: offset, anchor: anchor, targets: targets })
+        }
+        Dispatch.Search => {}
+    }
+}
+
+/// A binary search over the cases, at most three compares at a leaf.
+fn (w: mut ArmEmitter)->search(
+    m: Func,
+    sw: Switch,
+    lhs: abi::ArmReg,
+    start: usize,
+    end: usize,
+    fallthrough: bool,
+) {
+    if end - start <= 3 {
+        for k in start..<end {
+            let c: SwitchCase = m.switch_cases[k]
+            w->compare_imm(lhs, c.bits)
+            w->jump(c.to, abi::ArmCondition.Eq)
+        }
+        if !fallthrough {
+            w->jump(sw.default, null)
+        }
+        return
+    }
+    let mid: usize = start + (end - start) / 2
+    let c: SwitchCase = m.switch_cases[mid]
+    w->compare_imm(lhs, c.bits)
+    w->jump(c.to, abi::ArmCondition.Eq)
+    // The local subtree can be large, even in a function whose arm targets
+    // are close. In long mode use an inverted short branch.
+    let more: abi::ArmCondition
+    if sw.signed {
+        more = abi::ArmCondition.Gt
+    } else {
+        more = abi::ArmCondition.Hi
+    }
+    let right: usize
+    if w.long {
+        let left: usize = w.e->branch_if(more.invert())
+        right = w.e->branch(false)
+        w->land(left)
+    } else {
+        right = w.e->branch_if(more)
+    }
+    w->search(m, sw, lhs, start, mid, false)
+    // Patched with the same near and long retry as branches to blocks.
+    w.local_jumps->push(LocalJump{ at: right, to: w.e.at() })
+    w->search(m, sw, lhs, mid + 1, end, fallthrough)
+}
+
+/// A block whose one instruction is a jump with no edits: where it goes.
+fn (m: Func).onward(x: Allocator, b: BlockId) ?BlockId {
+    let n: u32 = m.blocks[usize(b.index)]
+    if n == NO_START {
+        return null
+    }
+    let i: Inst = m.insts[usize(n)]
+    let point: Point = x.scan.points[usize(n)]
+    if point.before.size != 0 || point.after.size != 0 {
+        return null
+    }
+    if usize(n) + 1 < m.insts.len() && m.insts[usize(n) + 1].block == b {
+        return null
+    }
+    match i.op {
+        Op.Jump => return i.op.to
+        _ => return null
+    }
+}
+
+/// How many of the sorted offsets `gone` are below `off`.
+fn gone_before(gone: []usize, off: usize) usize {
+    var lo: usize = 0
+    var hi: usize = gone.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if gone[mid] < off {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+/// An offset in the code moved down past the words removed before it.
+fn moved(gone: []usize, off: usize) usize {
+    return off - 4 * gone_before(gone, off)
+}
+
+/// Jumps rewritten once the body's code is written, as x86-64's are: a jump
+/// to a block that only jumps on, with no edits, goes where that one goes;
+/// then a branch or switch's `b.cc L; b M; L:` is `b.!cc M` (`cbz` as
+/// `cbnz`) where nothing else reaches the `b`, which comes from the branch
+/// itself or from a block that is only that jump. Moves every code offset
+/// taken so far.
+fn (w: mut ArmEmitter)->fuse_jumps(m: Func, x: Allocator) {
+    for k in 0..<w.jumps.len() {
+        var hops: u32 = 0
+        for hops < 4 {
+            let on: ?BlockId = m.onward(x, w.jumps[k].to)
+            if on == null {
+                break
+            }
+            w.jumps[k].to = on
+            hops += 1
+        }
+    }
+    w.gone->clear()
+    var landed = false
+    var k: usize = 0
+    for k + 1 < w.jumps.len() {
+        let first: ArmJump = w.jumps[k]
+        let second: ArmJump = w.jumps[k + 1]
+        let inverted: ?u32 = w->fused(m, first, second, mut landed)
+        if inverted == null {
+            k += 1
+            continue
+        }
+        put_at(mut w.e.code, first.at, inverted)
+        w.jumps[k].to = second.to
+        w.gone->push(second.at)
+        k += 2
+    }
+    if w.gone.len() == 0 {
+        return
+    }
+    // In place, each word moves down past the `b`s before it.
+    let size: usize = w.e.code.len()
+    var to: usize = 0
+    var from: usize = 0
+    for g in 0..<w.gone.len() {
+        let at: usize = w.gone[g]
+        for from < at {
+            w.e.code[to] = w.e.code[from]
+            to += 1
+            from += 1
+        }
+        from = at + 4
+    }
+    for from < size {
+        w.e.code[to] = w.e.code[from]
+        to += 1
+        from += 1
+    }
+    w.e.code->keep_first(to)
+    var kept: usize = 0
+    for j in 0..<w.jumps.len() {
+        let jump: ArmJump = w.jumps[j]
+        let before: usize = gone_before(w.gone, jump.at)
+        if before < w.gone.len() && w.gone[before] == jump.at {
+            continue
+        }
+        w.jumps[kept] = ArmJump{ at: jump.at - 4 * before, to: jump.to, inst: jump.inst }
+        kept += 1
+    }
+    w.jumps->keep_first(kept)
+    for j in 0..<w.local_jumps.len() {
+        let local: LocalJump = w.local_jumps[j]
+        w.local_jumps[j] = LocalJump{ at: moved(w.gone, local.at), to: moved(w.gone, local.to) }
+    }
+    for j in 0..<w.nears.len() {
+        w.nears[j].at = moved(w.gone, w.nears[j].at)
+    }
+    for j in 0..<m.insts.len() {
+        w.addresses[j] = moved(w.gone, w.addresses[j])
+    }
+    for j in 0..<w.s.tables.len() {
+        w.s.tables[j].anchor = moved(w.gone, w.s.tables[j].anchor)
+    }
+    for j in 0..<w.s.fixups.len() {
+        if w.s.fixups[j].section == 0 {
+            w.s.fixups[j].offset = u64(moved(w.gone, usize(w.s.fixups[j].offset)))
+        }
+    }
+    for j in 0..<w.s.calls.list.len() {
+        w.s.calls.list[j].offset = u32(moved(w.gone, usize(w.s.calls.list[j].offset)))
+    }
+    for j in 0..<w.s.calls.accesses.len() {
+        w.s.calls.accesses[j].offset = u32(moved(w.gone, usize(w.s.calls.accesses[j].offset)))
+    }
+}
+
+/// The inverted branch that replaces `first` and the `b` after it, if the
+/// pair fuses (`fuse_jumps`). The code words something lands on are found
+/// once, when a `b` first could go (`landed`): one there stays.
+fn (w: mut ArmEmitter)->fused(m: Func, first: ArmJump, second: ArmJump, landed: mut bool) ?u32 {
+    if second.at != first.at + 4 || w.block_address(m, first.to) != second.at + 4 {
+        return null
+    }
+    if !m.insts[usize(first.inst)].op.dispatches() {
+        return null
+    }
+    if second.inst != first.inst && !m.insts[usize(second.inst)].op.jumps() {
+        return null
+    }
+    if !landed {
+        w->find_landings(m)
+        landed.* = true
+    }
+    if w.landings[second.at / 4] {
+        return null
+    }
+    let op: u32 = word_at(w.e.code, first.at)
+    let then: u32 = word_at(w.e.code, second.at)
+    if (then & 0xfc00_0000) != 0x1400_0000 {
+        return null
+    }
+    // `b.cc`: the condition's low bit; `cbz` and `cbnz`: bit 24.
+    if (op & 0xff00_0010) == 0x5400_0000 {
+        return op ^ 1
+    }
+    if (op & 0x7e00_0000) == 0x3400_0000 {
+        return op ^ (1 << 24)
+    }
+    return null
+}
+
+/// The code words a jump, a local branch or a jump table lands on, and the
+/// body's first.
+fn (w: mut ArmEmitter)->find_landings(m: Func) {
+    let words: usize = w.e.code.len() / 4 + 1
+    fit(mut w.landings, words, false)
+    paint(mut w.landings[0..<words], false)
+    w.landings[0] = true
+    for j in 0..<w.jumps.len() {
+        w.landings[w.block_address(m, w.jumps[j].to) / 4] = true
+    }
+    for j in 0..<w.local_jumps.len() {
+        w.landings[w.local_jumps[j].to / 4] = true
+    }
+    for t in 0..<w.s.tables.len() {
+        let targets: Run<BlockId> = w.s.tables[t].targets
+        for target in m.switch_table[usize(targets.start)..<targets.end()] {
+            w.landings[w.block_address(m, target) / 4] = true
+        }
+    }
+}
+
+/// An add, subtract or multiply that fails when its result leaves the lane.
+/// A narrow lane computes on the canonical 64-bit inputs and fails when the
+/// result isn't its own extension; an add or subtract of 64 or 32 bits
+/// reads the flags of its own width, a 64-bit multiply the high product.
+fn (w: mut ArmEmitter)->checked_arithmetic(
+    kind: core::Arithmetic,
+    int: IntLane,
+    imm: ?i32,
+    failure: BlockId,
+    src: []u8,
+    dst: abi::ArmReg,
+) !EmitError {
+    let lhs: abi::ArmReg = general(src[0])
+    let bits: u8 = int.bits
+    let additive: bool = kind == core::Arithmetic.Add || kind == core::Arithmetic.Sub
+    let width: abi::ArmWidth = arm_width(bits == 64)
+    // An add or subtract of an immediate that fits keeps it in the
+    // instruction, a negative one as the opposite operation, which sets the
+    // same flags.
+    if imm != null && additive && imm != 0 && imm > -4096 && imm < 4096 {
+        let add: bool = (kind == core::Arithmetic.Add) == (imm > 0)
+        var k = u32(imm)
+        if imm < 0 {
+            k = u32(-imm)
+        }
+        if bits == 64 || bits == 32 {
+            let op: abi::ArmArith
+            if add {
+                op = abi::ArmArith.Adds
+            } else {
+                op = abi::ArmArith.Subs
+            }
+            w.e->arith_imm(op, width, dst, lhs, k, false)
+            w->checked_lane(kind, int, failure, dst)
+            return
+        }
+        let op: abi::ArmArith
+        if add {
+            op = abi::ArmArith.Add
+        } else {
+            op = abi::ArmArith.Sub
+        }
+        w.e->arith_imm(op, abi::ArmWidth.X, dst, lhs, k, false)
+        w.e->compare_extended(dst, dst, narrow_size(bits), int.signed)
+        w->jump(failure, abi::ArmCondition.Ne)
+        return
+    }
+    var rhs: abi::ArmReg = xr(16)
+    if imm != null {
+        w.e->imm(xr(16), u64.wrap(i64(imm)))
+    } else {
+        rhs = general(src[1])
+    }
+    if additive && (bits == 64 || bits == 32) {
+        let op: abi::ArmArith
+        if kind == core::Arithmetic.Add {
+            op = abi::ArmArith.Adds
+        } else {
+            op = abi::ArmArith.Subs
+        }
+        w.e->arith(op, width, dst, lhs, rhs, abi::ArmShift.Lsl, 0)
+        w->checked_lane(kind, int, failure, dst)
+        return
+    }
+    if bits == 64 {
+        if kind != core::Arithmetic.Mul {
+            w.gap = "this arithmetic"
+            return EmitError.Unsupported
+        }
+        w.e->mul_high(int.signed, xr(17), lhs, rhs)
+        w.e->multiply_add(abi::ArmWidth.X, false, dst, lhs, rhs, abi::ARM_ZR)
+        if int.signed {
+            // The high half is the low half's sign.
+            w.e->arith(
+                abi::ArmArith.Subs,
+                abi::ArmWidth.X,
+                abi::ARM_ZR,
+                xr(17),
+                dst,
+                abi::ArmShift.Asr,
+                63,
+            )
+            w->jump(failure, abi::ArmCondition.Ne)
+            return
+        }
+        w->jump_zero(failure, true, xr(17))
+        return
+    }
+    match kind {
+        core::Arithmetic.Add => {
+            w.e->arith(abi::ArmArith.Add, abi::ArmWidth.X, dst, lhs, rhs, abi::ArmShift.Lsl, 0)
+        }
+        core::Arithmetic.Sub => {
+            w.e->arith(abi::ArmArith.Sub, abi::ArmWidth.X, dst, lhs, rhs, abi::ArmShift.Lsl, 0)
+        }
+        core::Arithmetic.Mul => {
+            w.e->multiply_add(abi::ArmWidth.X, false, dst, lhs, rhs, abi::ARM_ZR)
+        }
+        _ => {
+            w.gap = "this arithmetic"
+            return EmitError.Unsupported
+        }
+    }
+    // The 64-bit result against its own extension from the lane, in one
+    // compare.
+    w.e->compare_extended(dst, dst, narrow_size(bits), int.signed)
+    w->jump(failure, abi::ArmCondition.Ne)
+}
+
+/// The branch of a checked add or subtract written in its lane's own width
+/// (64 or 32 bits), whose flags hold its overflow: on overflow when signed,
+/// else on a carry out of an add or a borrow of a subtract (carry clear). A
+/// signed 32-bit result is then sign-extended, as its 32-bit write cleared
+/// the upper half.
+fn (w: mut ArmEmitter)->checked_lane(
+    kind: core::Arithmetic,
+    int: IntLane,
+    failure: BlockId,
+    dst: abi::ArmReg,
+) {
+    if int.signed {
+        w->jump(failure, abi::ArmCondition.Vs)
+    } else if kind == core::Arithmetic.Add {
+        w->jump(failure, abi::ArmCondition.Hs)
+    } else {
+        w->jump(failure, abi::ArmCondition.Lo)
+    }
+    if int.bits == 32 && int.signed {
+        w.e->extend(dst, dst, 32, true)
+    }
+}
+
+/// An integer conversion that fails when the canonical value is outside the
+/// target type.
+fn (w: mut ArmEmitter)->conversion(from: Lane, to: Lane, failure: BlockId, value: abi::ArmReg) {
+    let source: IntLane = int_of(from)
+    let target: IntLane = int_of(to)
+    // To a narrower lane: the value fits when its low bits, extended as the
+    // target's, give it back, in one extended-register compare. Not from a
+    // `u64` to a signed lane, whose top bit the extension can repeat.
+    if target.bits < 64 && !(source.bits == 64 && !source.signed && target.signed) {
+        w.e->compare_extended(value, value, narrow_size(target.bits), target.signed)
+        w->jump(failure, abi::ArmCondition.Ne)
+        return
+    }
+    // The source's least value is below the target's.
+    if source.signed && (!target.signed || source.bits > target.bits) {
+        w->compare_imm(value, target.int_min_bits())
+        w->jump(failure, abi::ArmCondition.Lt)
+    }
+    if source.int_max_exponent() > target.int_max_exponent() {
+        w->compare_imm(value, target.int_max_bits())
+        if source.signed {
+            w->jump(failure, abi::ArmCondition.Gt)
+        } else {
+            w->jump(failure, abi::ArmCondition.Hi)
+        }
+    }
+}
+
+/// A division's overflow (the most negative value by -1) or a multiply's.
+fn (w: mut ArmEmitter)->overflow(
+    kind: core::Arithmetic,
+    int: IntLane,
+    failure: BlockId,
+    src: []u8,
+    dst: abi::ArmReg,
+) !EmitError {
+    let lhs: abi::ArmReg = general(src[0])
+    let rhs: abi::ArmReg = general(src[1])
+    if kind == core::Arithmetic.Div {
+        w.e->arith_imm(abi::ArmArith.Adds, abi::ArmWidth.X, abi::ARM_ZR, rhs, 1, false)
+        let ok: usize = w.e->branch_if(abi::ArmCondition.Ne)
+        w->compare_imm(lhs, int.int_min_bits())
+        w->jump(failure, abi::ArmCondition.Eq)
+        w->land(ok)
+        return
+    }
+    if kind != core::Arithmetic.Mul {
+        w.gap = "this arithmetic"
+        return EmitError.Unsupported
+    }
+    // The product is computed whether or not a value reads it: into scratch
+    // when none does.
+    if int.bits == 64 {
+        w.e->mul_high(int.signed, xr(17), lhs, rhs)
+        w.e->multiply_add(abi::ArmWidth.X, false, dst, lhs, rhs, abi::ARM_ZR)
+        if int.signed {
+            w.e->arith(
+                abi::ArmArith.Subs,
+                abi::ArmWidth.X,
+                abi::ARM_ZR,
+                xr(17),
+                dst,
+                abi::ArmShift.Asr,
+                63,
+            )
+            w->jump(failure, abi::ArmCondition.Ne)
+        } else {
+            w->jump_zero(failure, true, xr(17))
+        }
+        return
+    }
+    w.e->multiply_add(abi::ArmWidth.X, false, dst, lhs, rhs, abi::ARM_ZR)
+    w.e->compare_extended(dst, dst, narrow_size(int.bits), int.signed)
+    w->jump(failure, abi::ArmCondition.Ne)
+}
+
+/// A C record's parts between their registers and the record's home at
+/// `base`, as whole words, floats or quads.
+fn (w: mut ArmEmitter)->record_parts(
+    m: Func,
+    load: bool,
+    parts: Run<abi::Part>,
+    base: abi::ArmReg,
+) {
+    for part in m.parts[usize(parts.start)..<parts.end()] {
+        let off = i64(part.offset)
+        match part.loc {
+            abi::Loc.InReg => {
+                let r: abi::Reg = part.loc.reg
+                match r {
+                    abi::Reg.Gpr => {
+                        if load {
+                            w.e->memory(
+                                abi::ArmAccess.Load,
+                                abi::ArmSize.B8,
+                                xr(u32(r.n)),
+                                base,
+                                off,
+                            )
+                        } else {
+                            w.e->memory(
+                                abi::ArmAccess.Store,
+                                abi::ArmSize.B8,
+                                xr(u32(r.n)),
+                                base,
+                                off,
+                            )
+                        }
+                    }
+                    abi::Reg.Fpr => {
+                        let size: abi::ArmVectorSize
+                        if part.size <= 4 {
+                            size = abi::ArmVectorSize.S
+                        } else if part.size <= 8 {
+                            size = abi::ArmVectorSize.D
+                        } else {
+                            size = abi::ArmVectorSize.Q
+                        }
+                        w.e->vector_memory(load, size, abi::ArmVector.of(u32(r.n)), base, off)
+                    }
+                    abi::Reg.X87 => panic("an arm64 record part in an x87 register")
+                }
+            }
+            abi::Loc.Stack => panic("a C record's part in registers is in one")
+        }
+    }
+}
+
+/// A call's `count` quads, the body's next from `next` on, each loaded from
+/// the home its use names into its vector register, which the call writes
+/// and no operand holds.
+fn (w: mut ArmEmitter)->quad_args(m: Func, next: mut usize, count: u8, src: []u8) {
+    let first: usize = next
+    for q in m.quad_args[first..<(first + usize(count))] {
+        w.e->vector_memory(
+            true,
+            abi::ArmVectorSize.Q,
+            part_vector(q.part),
+            general(src[usize(q.base)]),
+            i64(q.part.offset),
+        )
+    }
+    next.* = first + usize(count)
+}
+
+fn (w: mut ArmEmitter)->call(name: image::Name) {
+    let n: u32 = w.s->import_name(name)
+    let at: usize = w.e->branch(true)
+    w.s->fixup(at, n, abi::ArmFixup.Call26.tag(), 0)
+    w.s.calls->called(w.e.at())
+}
+
+fn (w: mut ArmEmitter)->call_runtime(out: mut image::Packet<image::Image>, spelling: []u8) {
+    w->call(named(mut out, "runtime", spelling))
+}
+
+/// A site's text in the data, its address in `reg`; returns the text's
+/// offset. A body with no PC table keeps it after its code instead
+/// (`near`).
+fn (w: mut ArmEmitter)->location(p: core::Payloads, reg: abi::ArmReg, site: SiteId) u32 {
+    if w.near {
+        let at: u32 = write_site(mut w.tail, p, site)
+        w->near_address(reg, usize(at))
+        return at
+    }
+    let at: u32 = w.s->site_text(p, site)
+    let n: u32 = w.s->data_symbol(usize(at), w.s.data.len() - usize(at))
+    w->symbol_address(reg, n)
+    return at
+}
+
+/// `text` and a NUL, its address in `reg`.
+fn (w: mut ArmEmitter)->text(reg: abi::ArmReg, text: []u8) {
+    if w.near {
+        let at: usize = w.tail.len()
+        w.tail->append(text)
+        w.tail->push(0)
+        w->near_address(reg, at)
+        return
+    }
+    let n: u32 = w.s->text(text)
+    w->symbol_address(reg, n)
+}
+
+fn (w: mut ArmEmitter)->code_address(reg: abi::ArmReg, name: image::Name) {
+    let n: u32 = w.s->import_name(name)
+    w->symbol_address(reg, n)
+}
+
+/// The runtime's hash seed, loaded through a word of the data that holds
+/// its address: an image in memory is at no fixed distance from the
+/// runtime's shared object, which only a doubleword's fixup reaches, and a
+/// written image binds the word as any other.
+fn (w: mut ArmEmitter)->hash_seed(out: mut image::Packet<image::Image>, reg: abi::ArmReg) {
+    var slot: ?u32 = w.seed_slot
+    if slot == null {
+        if w.s.data_alignment < 8 {
+            w.s.data_alignment = 8
+        }
+        let offset = usize(align_up(u64(w.s.data.len()), 8))
+        for w.s.data.len() < offset + 8 {
+            w.s.data->push(0)
+        }
+        let seed: u32 = w.s->import_name(named(mut out, "runtime", image::HASH_SEED_SPELLING))
+        w.s.fixups->push(
+            image::Fixup{
+                section: 1,
+                offset: u64(offset),
+                symbol: seed,
+                kind: abi::ArmFixup.Abs64.tag(),
+                addend: 0,
+            },
+        )
+        slot = w.s->data_symbol(offset, 8)
+        w.seed_slot = slot
+    }
+    let page: usize = w.e->adrp(reg)
+    w.s->fixup(page, slot, abi::ArmFixup.AdrPrelPgHi21.tag(), 0)
+    w.s->fixup(w.e.at(), slot, abi::ArmFixup.Ldst64AbsLo12Nc.tag(), 0)
+    w.e->memory_scaled(abi::ArmAccess.Load, abi::ArmSize.B8, reg, reg, 0)
+    w.e->memory_scaled(abi::ArmAccess.Load, abi::ArmSize.B8, reg, reg, 0)
+}
+
+/// `adr` of the byte at `offset` in the body's tail (`near`), patched once
+/// the code's size is known.
+fn (w: mut ArmEmitter)->near_address(reg: abi::ArmReg, offset: usize) {
+    w.nears->push(NearAddress{ at: w.e.at(), offset: offset })
+    w.e->here(reg)
+}
+
+/// `adrp` + `add`: a PC-relative address within ±4 GiB.
+fn (w: mut ArmEmitter)->symbol_address(reg: abi::ArmReg, n: u32) {
+    let page: usize = w.e->adrp(reg)
+    w.s->fixup(page, n, abi::ArmFixup.AdrPrelPgHi21.tag(), 0)
+    w.s->fixup(w.e.at(), n, abi::ArmFixup.AddAbsLo12Nc.tag(), 0)
+    w.e->arith_imm(abi::ArmArith.Add, abi::ArmWidth.X, reg, reg, 0, false)
+}
+
+fn (w: mut ArmEmitter)->binding_call(
+    out: mut image::Packet<image::Image>,
+    b: core::Bindings,
+    space: core::BindingSpace,
+    k: u32,
+) {
+    w->call(binding_name(mut out, b, space, k))
+}
+
+fn (w: mut ArmEmitter)->binding_address(
+    out: mut image::Packet<image::Image>,
+    reg: abi::ArmReg,
+    b: core::Bindings,
+    space: core::BindingSpace,
+    k: u32,
+) {
+    w->code_address(reg, binding_name(mut out, b, space, k))
+}
+
+/// One selected instruction's code, then the extension of a narrow result
+/// it leaves unextended. Every integer register value is canonical: its
+/// type's low bits, sign- or zero-extended to 64. Where the result is
+/// canonical already, nothing follows: a bitwise result of canonical
+/// inputs, a right shift's in the type's own signedness, a conversion
+/// extended as it moves, a select of canonical arms, a private body's
+/// parameters and a private call's result, which the other side made
+/// canonical, and an add, subtract, multiply or left shift of a u32 in the
+/// 32-bit form, whose write clears the upper half. Returns whether it wrote
+/// the next instruction too, as a pair with this one (`pairs`: no edit
+/// after this one).
+fn (w: mut ArmEmitter)->inst(
+    p: core::Payloads,
+    m: Func,
+    x: Allocator,
+    i: Inst,
+    n: usize,
+    def: u8,
+    dst: abi::ArmReg,
+    vdst: abi::ArmVector,
+    src: []u8,
+    pairs: bool,
+    frame: ArmFrame,
+    b: core::Bindings,
+    quad: mut usize,
+    pool: mut Constants,
+    out: mut image::Packet<image::Image>,
+) bool!EmitError {
+    let next = u32(n + 1)
+    let d: ?Operand = i.dst
+    let def_vec: bool = def != NO_PREG && is_vec(def)
+    // An instruction without a result reads no lane.
+    let ty: Lane
+    if d != null {
+        ty = m.types[usize(d.value.index)]
+    } else {
+        ty = core::WORD
+    }
+    let w32: bool = !def_vec && d != null && u32_lane(ty)
+    let lane: abi::ArmWidth = arm_width(!w32)
+    var extended = false
+    var after = true
+    let op: Op = i.op
+    match op {
+        // A private caller and callee keep their values canonical; C
+        // doesn't.
+        Op.Parameter => extended = !m.c_entry
+        // A later lane of a private call's result, which the callee made
+        // canonical.
+        Op.CallPart => extended = true
+        Op.Imm => {
+            w->materialize(op, dst, ty)
+            after = false
+        }
+        Op.Address => w->materialize(op, dst, ty)
+        Op.Canonical => extended = w->canonical(op.lane, def, src[0])
+        Op.Alu => {
+            let a: abi::ArmReg = general(src[0])
+            let c: abi::ArmReg = general(src[1])
+            match op.kind {
+                Alu.Add => w.e->arith(abi::ArmArith.Add, lane, dst, a, c, abi::ArmShift.Lsl, 0)
+                Alu.Sub => w.e->arith(abi::ArmArith.Sub, lane, dst, a, c, abi::ArmShift.Lsl, 0)
+                Alu.BitAnd => w.e->logic(abi::ArmLogic.And, abi::ArmWidth.X, dst, a, c)
+                Alu.BitOr => w.e->logic(abi::ArmLogic.Or, abi::ArmWidth.X, dst, a, c)
+                Alu.BitXor => w.e->logic(abi::ArmLogic.Xor, abi::ArmWidth.X, dst, a, c)
+            }
+            extended = w32 || (op.kind != Alu.Add && op.kind != Alu.Sub)
+        }
+        Op.AluImm => {
+            let a: abi::ArmReg = general(src[0])
+            if op.kind == Alu.Add || op.kind == Alu.Sub {
+                var value: i64 = op.value
+                if op.kind == Alu.Sub {
+                    value = -op.value
+                }
+                if w32 && value > -4096 && value < 4096 {
+                    if value < 0 {
+                        w.e->arith_imm(
+                            abi::ArmArith.Sub,
+                            abi::ArmWidth.W,
+                            dst,
+                            a,
+                            u32(-value),
+                            false,
+                        )
+                    } else {
+                        w.e->arith_imm(
+                            abi::ArmArith.Add,
+                            abi::ArmWidth.W,
+                            dst,
+                            a,
+                            u32(value),
+                            false,
+                        )
+                    }
+                    extended = true
+                } else {
+                    w->add_imm(dst, a, value)
+                }
+            } else {
+                let value: u64 = u64.wrap(op.value)
+                let logic: abi::ArmLogic
+                if op.kind == Alu.BitAnd {
+                    logic = abi::ArmLogic.And
+                } else if op.kind == Alu.BitOr {
+                    logic = abi::ArmLogic.Or
+                } else {
+                    logic = abi::ArmLogic.Xor
+                }
+                if value == u64.MAX {
+                    if op.kind == Alu.BitAnd {
+                        w.e->mov(abi::ArmWidth.X, dst, a)
+                    } else if op.kind == Alu.BitOr {
+                        w.e->imm(dst, value)
+                    } else {
+                        w.e->invert_bits(dst, a)
+                    }
+                } else if abi::arm_bitmask(value) != null {
+                    w.e->logic_imm(logic, abi::ArmWidth.X, dst, a, value)
+                } else {
+                    w.e->imm(xr(16), value)
+                    w.e->logic(logic, abi::ArmWidth.X, dst, a, xr(16))
+                }
+                extended = lane_extend(ty, value) == value
+            }
+        }
+        // A narrow result is extended after unless the 32-bit form wrote
+        // it, or a bitwise operation of canonical inputs did: of an operand
+        // shifted in its type's kind, and inverted only for `bic`, as `~` of
+        // a zero-extended value isn't.
+        Op.AluShifted => {
+            let sh: Shifted = op.shifted
+            let rn: abi::ArmReg
+            if src.len() == 2 {
+                rn = general(src[0])
+            } else {
+                rn = abi::ARM_ZR
+            }
+            let rm: abi::ArmReg = general(src[src.len() - 1])
+            let shift: abi::ArmShift = sh.shift.arm_shift()
+            let count = u32(sh.count)
+            match sh.op {
+                Alu.Add => w.e->arith(abi::ArmArith.Add, lane, dst, rn, rm, shift, count)
+                Alu.Sub => w.e->arith(abi::ArmArith.Sub, lane, dst, rn, rm, shift, count)
+                Alu.BitAnd => {
+                    w.e->logic_shifted(
+                        abi::ArmLogic.And,
+                        lane,
+                        dst,
+                        rn,
+                        rm,
+                        shift,
+                        count,
+                        sh.invert,
+                    )
+                }
+                Alu.BitOr => {
+                    w.e->logic_shifted(abi::ArmLogic.Or, lane, dst, rn, rm, shift, count, sh.invert)
+                }
+                Alu.BitXor => {
+                    w.e->logic_shifted(
+                        abi::ArmLogic.Xor,
+                        lane,
+                        dst,
+                        rn,
+                        rm,
+                        shift,
+                        count,
+                        sh.invert,
+                    )
+                }
+            }
+            extended = (
+                w32
+                || (
+                    sh.op != Alu.Add
+                    && sh.op != Alu.Sub
+                    && (sh.count == 0 || sh.shift.right_in_kind(ty))
+                    && (!sh.invert || sh.op == Alu.BitAnd)
+                )
+            )
+        }
+        Op.AluMem, Op.AluRmw => panic("memory operands are x86-64's")
+        Op.Mul => {
+            w.e->multiply_add(lane, false, dst, general(src[0]), general(src[1]), abi::ARM_ZR)
+            extended = w32
+        }
+        Op.MulImm => w->multiply_by(dst, general(src[0]), u32.wrap(op.value))
+        Op.Div => {
+            let a: abi::ArmReg = general(src[0])
+            let c: abi::ArmReg = general(src[1])
+            if op.remainder {
+                w.e->divide(abi::ArmWidth.X, op.signed, xr(16), a, c)
+                w.e->multiply_add(abi::ArmWidth.X, true, dst, xr(16), c, a)
+            } else {
+                w.e->divide(abi::ArmWidth.X, op.signed, dst, a, c)
+            }
+        }
+        Op.Shift => {
+            if op.kind.rotates() {
+                extended = w->rotate(
+                    op.kind == Shift.RotateLeft,
+                    ty,
+                    dst,
+                    general(src[0]),
+                    general(src[1]),
+                    0,
+                )
+            } else {
+                w.e->shift_reg(
+                    abi::ArmWidth.X,
+                    op.kind.arm_shift(),
+                    dst,
+                    general(src[0]),
+                    general(src[1]),
+                )
+                extended = op.kind.right_in_kind(ty)
+            }
+        }
+        // A count past 63 wraps, as x86-64's does.
+        Op.ShiftImm => {
+            if op.kind.rotates() {
+                extended = w->rotate(
+                    op.kind == Shift.RotateLeft,
+                    ty,
+                    dst,
+                    general(src[0]),
+                    null,
+                    op.count,
+                )
+            } else if w32 && op.kind == Shift.Left && op.count < 32 {
+                w.e->shift_imm(
+                    abi::ArmWidth.W,
+                    abi::ArmShift.Lsl,
+                    dst,
+                    general(src[0]),
+                    u32(op.count),
+                )
+                extended = true
+            } else {
+                w.e->shift_imm(
+                    abi::ArmWidth.X,
+                    op.kind.arm_shift(),
+                    dst,
+                    general(src[0]),
+                    u32(op.count & 63),
+                )
+                extended = op.kind.right_in_kind(ty)
+            }
+        }
+        Op.Lea => {
+            w.e->arith(
+                abi::ArmArith.Add,
+                abi::ArmWidth.X,
+                dst,
+                general(src[0]),
+                general(src[1]),
+                abi::ArmShift.Lsl,
+                u32(op.shift),
+            )
+        }
+        // A copy as `mov`, which the core renames away; `add #0` takes a
+        // cycle.
+        Op.LeaDisp => {
+            if op.disp == 0 {
+                w.e->mov(abi::ArmWidth.X, dst, general(src[0]))
+            } else {
+                w->add_imm(dst, general(src[0]), i64(op.disp))
+            }
+        }
+        Op.Load => {
+            let mem: Memory = op.mem
+            if mem.ty == core::Lane.F32 || mem.ty == core::Lane.F64 {
+                w->float_access(true, mem, src, vdst)
+            } else {
+                try w->access(true, mem, src, dst)
+            }
+            after = false
+        }
+        Op.Store => {
+            let mem: Memory = op.mem
+            if mem.ty == core::Lane.F32 || mem.ty == core::Lane.F64 {
+                w->float_access(false, mem, src, vdst)
+            } else if pairs && w->pair(m, x, n) {
+                return true
+            } else {
+                try w->access(false, mem, src, dst)
+            }
+        }
+        Op.Compare => {
+            if !op.cmp.again {
+                w->compare(op.cmp, src)
+            }
+            if d != null {
+                let on: abi::ArmCondition = try w->cond(op.cmp.cond)
+                w.e->set(dst, on)
+            }
+            after = false
+        }
+        Op.ScalarSelect => {
+            let s: Select = op.select
+            var arms: [2]abi::ArmReg = [abi::ARM_ZR, abi::ARM_ZR]
+            var k: usize = 0
+            let zero: ?Arm = s.zero
+            if zero != Arm.No {
+                arms[0] = general(src[k])
+                k += 1
+            }
+            if zero != Arm.Yes {
+                arms[1] = general(src[k])
+                k += 1
+            }
+            let on: abi::ArmCondition
+            let cond: ?Cond = s.cond
+            if cond != null {
+                on = try w->cond(cond)
+            } else {
+                w.e->logic(
+                    abi::ArmLogic.Ands,
+                    abi::ArmWidth.X,
+                    abi::ARM_ZR,
+                    general(src[k]),
+                    general(src[k]),
+                )
+                on = abi::ArmCondition.Ne
+            }
+            w.e->select(dst, arms[1], arms[0], on)
+            // Canonical arms, a canonical result.
+            extended = true
+        }
+        Op.SetSite => {
+            let at: u32 = w->location(p, dst, op.site)
+            w.s.calls->note(p.site(op.site), at)
+            after = false
+        }
+        Op.NoteSite => {
+            let at: u32 = w.s->site_text(p, op.site)
+            w.s.calls->note(p.site(op.site), at)
+        }
+        Op.NoteAccess => {
+            let start: usize = w.e.at()
+            let at: u32 = w.s->site_text(p, op.site)
+            w.s.calls->access(start, at)
+        }
+        Op.DataAddr => w->text(dst, p.data(op.bytes))
+        // A constant's storage is the image's, laid out once whatever reads
+        // it.
+        Op.StaticAddr => w->code_address(dst, pool->name(p, op.data, mut out))
+        Op.SymAddr => w->binding_address(mut out, dst, b, core::BindingSpace.Callbacks, op.ordinal)
+        Op.WitnessAddr => {
+            w->binding_address(mut out, dst, b, core::BindingSpace.Witnesses, op.ordinal)
+        }
+        Op.ClosureAddr => {
+            w->binding_address(mut out, dst, b, core::BindingSpace.Closures, op.ordinal)
+        }
+        Op.EntryAddr => w->binding_address(mut out, dst, b, core::BindingSpace.Private, op.ordinal)
+        Op.OutlineAddr => {
+            w->binding_address(mut out, dst, b, core::BindingSpace.Outlines, op.ordinal)
+        }
+        Op.ImportAddr => w->binding_address(mut out, dst, b, core::BindingSpace.Imports, op.ordinal)
+        Op.Call => {
+            match op.code {
+                Code.Entry => {
+                    w->binding_call(mut out, b, core::BindingSpace.Private, op.code.ordinal)
+                }
+                Code.Closure => {
+                    w->binding_call(mut out, b, core::BindingSpace.Closures, op.code.ordinal)
+                }
+                Code.Outline => {
+                    w->binding_call(mut out, b, core::BindingSpace.Outlines, op.code.ordinal)
+                }
+            }
+            // The private callee returns it canonical.
+            extended = true
+        }
+        Op.CallIndirect => {
+            w->quad_args(m, mut quad, op.quads, src)
+            w.e->branch_register(true, general(src[src.len() - 1]))
+            w.s.calls->called(w.e.at())
+            let record: ?Run<abi::Part> = op.record
+            if record != null {
+                w->record_parts(m, false, record, general(src[0]))
+            }
+        }
+        Op.ForeignCall => {
+            w->quad_args(m, mut quad, op.quads, src)
+            w->binding_call(mut out, b, core::BindingSpace.Imports, op.callee)
+            let record: ?Run<abi::Part> = op.record
+            if record != null {
+                w->record_parts(m, false, record, general(src[0]))
+            }
+        }
+        Op.RuntimeCall => {
+            let entry: RuntimeEntry = runtime_entry(op.callee, b.hosted)
+            if entry.c {
+                w->call(named(mut out, "C", entry.spelling))
+            } else {
+                w->call_runtime(mut out, entry.spelling)
+            }
+        }
+        Op.HashSeed => w->hash_seed(mut out, dst)
+        Op.Jump => {
+            if m.blocks[usize(op.to.index)] != next {
+                w->jump(op.to, null)
+            }
+        }
+        Op.Branch => {
+            let inverted: bool = m.blocks[usize(op.yes.index)] == next
+            let to: BlockId
+            if inverted {
+                to = op.no
+            } else {
+                to = op.yes
+            }
+            let cmp: ?BranchCompare = op.cmp
+            // A test of a register against zero is one `cbz` or `cbnz`, no
+            // flags.
+            let nonzero: ?bool = yes_when_nonzero(cmp)
+            if nonzero != null {
+                w->jump_zero(to, nonzero != inverted, general(src[0]))
+            } else {
+                let on: abi::ArmCondition
+                match cmp {
+                    BranchCompare.Int => {
+                        w->compare(cmp.cmp, src)
+                        on = try w->cond(cmp.cmp.cond)
+                    }
+                    BranchCompare.Float => on = w->float_compare(m, cmp.cmp, src)
+                    null => panic("a branch without a compare tests a register against zero")
+                }
+                if inverted {
+                    w->jump(to, on.invert())
+                } else {
+                    w->jump(to, on)
+                }
+            }
+            if !inverted && m.blocks[usize(op.no.index)] != next {
+                w->jump(op.no, null)
+            }
+        }
+        Op.Switch => w->dispatch(m, m.switches[usize(op.id)], src, next)
+        Op.ExitNonzero => w->jump_zero(op.failure, false, general(src[0]))
+        // A bound of low ones past an immediate's reach (`u32.MAX`): a test
+        // of the bits above it, `tst x0, #0xffffffff00000000`.
+        Op.ExitLimit => {
+            if op.bound >= 4096 && op.bound != u64.MAX && is_pow2(op.bound + 1) {
+                w.e->logic_imm(
+                    abi::ArmLogic.Ands,
+                    abi::ArmWidth.X,
+                    abi::ARM_ZR,
+                    general(src[0]),
+                    ~op.bound,
+                )
+                w->jump(op.failure, abi::ArmCondition.Ne)
+            } else {
+                w->compare_imm(general(src[0]), op.bound)
+                w->jump(op.failure, abi::ArmCondition.Hi)
+            }
+        }
+        Op.ExitBounds => {
+            w.e->arith(
+                abi::ArmArith.Subs,
+                abi::ArmWidth.X,
+                abi::ARM_ZR,
+                general(src[0]),
+                general(src[1]),
+                abi::ArmShift.Lsl,
+                0,
+            )
+            w->jump(op.failure, abi::ArmCondition.Hs)
+        }
+        Op.ExitByteOrder => {
+            w->compare_imm(general(src[0]), u64(op.width))
+            w->jump(op.failure, abi::ArmCondition.Ne)
+        }
+        Op.ExitSlice => {
+            var k: usize = 1
+            if op.end {
+                w.e->arith(
+                    abi::ArmArith.Subs,
+                    abi::ArmWidth.X,
+                    abi::ARM_ZR,
+                    general(src[k]),
+                    general(src[0]),
+                    abi::ArmShift.Lsl,
+                    0,
+                )
+                if op.inclusive {
+                    w->jump(op.failure, abi::ArmCondition.Hs)
+                } else {
+                    w->jump(op.failure, abi::ArmCondition.Hi)
+                }
+                k += 1
+            }
+            if op.start {
+                w.e->arith(
+                    abi::ArmArith.Subs,
+                    abi::ArmWidth.X,
+                    abi::ARM_ZR,
+                    general(src[k]),
+                    general(src[k + 1]),
+                    abi::ArmShift.Lsl,
+                    0,
+                )
+                w->jump(op.failure, abi::ArmCondition.Hi)
+            }
+        }
+        Op.ExitAlu => {
+            try w->checked_arithmetic(op.kind, op.int, op.imm, op.failure, src, dst)
+            after = false
+        }
+        Op.ExitOverflow => {
+            try w->overflow(op.kind, op.int, op.failure, src, dst)
+            after = false
+        }
+        Op.ExitConversion => {
+            if op.to == core::Lane.F32 {
+                w->rounds_to_infinity(op.failure, vreg(src[0]))
+            } else if op.from == core::Lane.F32 || op.from == core::Lane.F64 {
+                w->float_outside(op.from, op.to, op.failure, vreg(src[0]))
+            } else {
+                w->conversion(op.from, op.to, op.failure, general(src[0]))
+            }
+        }
+        Op.Panic => w->panic_call(p, op.payload, frame, mut out)
+        Op.Ret => w->ret(m, op.record, src, frame, mut out)
+        // The caller's stack arguments start where its `sp` was: the top of
+        // this frame, or the address a realigned one keeps. Each is read at
+        // its own size and widened by its sign: the rest of its slot is the
+        // caller's to leave undefined, and on Apple's arm64, which packs
+        // them, the next arguments' bytes.
+        Op.StackParameter => {
+            let size: ?abi::ArmSize = scalar_size(u32(lane_bytes(ty)))
+            if size == null {
+                w.gap = "a stack parameter of this width"
+                return EmitError.Unsupported
+            }
+            let how: abi::ArmAccess
+            if signed_lane(ty) {
+                how = abi::ArmAccess.LoadSigned
+            } else {
+                how = abi::ArmAccess.Load
+            }
+            if frame.realigned {
+                w.e->memory(
+                    abi::ArmAccess.Load,
+                    abi::ArmSize.B8,
+                    xr(16),
+                    abi::ARM_FP,
+                    i64(frame.caller_sp),
+                )
+                w.e->memory(how, size, dst, xr(16), i64(op.offset))
+            } else {
+                w.e->memory(how, size, dst, abi::ARM_FP, i64(frame.top) + i64(op.offset))
+            }
+            after = false
+        }
+        Op.StackRecord => {
+            if frame.realigned {
+                w.e->memory(
+                    abi::ArmAccess.Load,
+                    abi::ArmSize.B8,
+                    xr(16),
+                    abi::ARM_FP,
+                    i64(frame.caller_sp),
+                )
+                w->add_imm(dst, xr(16), i64(op.offset))
+            } else {
+                w->add_imm(dst, abi::ARM_FP, i64(frame.top) + i64(op.offset))
+            }
+        }
+        // Exactly the argument's bytes: Apple's arm64 packs stack arguments
+        // by size, so a wider store would reach the next one's.
+        Op.StackArg => {
+            if is_vec(src[0]) {
+                let size: abi::ArmVectorSize
+                if op.bytes == 4 {
+                    size = abi::ArmVectorSize.S
+                } else {
+                    size = abi::ArmVectorSize.D
+                }
+                w.e->vector_memory(false, size, vreg(src[0]), abi::ARM_SP, i64(op.offset))
+            } else {
+                let size: ?abi::ArmSize = scalar_size(u32(op.bytes))
+                if size == null {
+                    w.gap = "a stack argument of this width"
+                    return EmitError.Unsupported
+                }
+                w.e->memory(
+                    abi::ArmAccess.Store,
+                    size,
+                    general(src[0]),
+                    abi::ARM_SP,
+                    i64(op.offset),
+                )
+            }
+        }
+        // Whole words: the record's home and its outgoing slot are rounded to
+        // them.
+        Op.StackCopy => {
+            var k: u32 = 0
+            for k < op.bytes {
+                w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, xr(16), general(src[0]), i64(k))
+                w.e->memory(
+                    abi::ArmAccess.Store,
+                    abi::ArmSize.B8,
+                    xr(16),
+                    abi::ARM_SP,
+                    i64(op.offset + k),
+                )
+                k += 8
+            }
+        }
+        // Every chunk is read before any is written: the ranges may overlap.
+        Op.Copy => {
+            for pass in 0..<2 {
+                let load: bool = pass == 0
+                var base: u8 = src[0]
+                if load {
+                    base = src[1]
+                }
+                for k in 0..<usize(op.bytes / 16) {
+                    w.e->vector_memory(
+                        load,
+                        abi::ArmVectorSize.Q,
+                        abi::ArmVector.of(u32(k)),
+                        general(base),
+                        i64(k * 16),
+                    )
+                }
+            }
+        }
+        // Pairs of the zero register, then words; a shorter last part by a
+        // word that ends at the last byte.
+        Op.Zero => {
+            var off: u32 = 0
+            for off + 16 <= op.bytes {
+                w.e->pair(
+                    false,
+                    abi::ArmPair.Offset,
+                    abi::ARM_ZR,
+                    abi::ARM_ZR,
+                    general(src[0]),
+                    i64(off),
+                )
+                off += 16
+            }
+            for off < op.bytes {
+                var at: u32 = off
+                if op.bytes - 8 < at {
+                    at = op.bytes - 8
+                }
+                w.e->memory(
+                    abi::ArmAccess.Store,
+                    abi::ArmSize.B8,
+                    abi::ARM_ZR,
+                    general(src[0]),
+                    i64(at),
+                )
+                off += 8
+            }
+        }
+        // A bounded home's markers emit nothing: frame layout reads them.
+        // Another's are a slab slot's, poisoned outside its lifetime.
+        Op.Lifetime => {
+            let k = usize(op.slot.index)
+            let shape: SlotShape = w.frame.shapes[k]
+            if !shape.bounded {
+                let at: ArmPlace = w.slot_at(op.slot)
+                w->add_imm(xr(0), at.base, at.offset)
+                w.e->imm(xr(1), align_up(u64(at_least_one(shape.size)), 8))
+                w.e->imm(xr(2), u64(op.live))
+                w->call_runtime(mut out, "kova_asan_lifetime")
+            }
+        }
+        // The address is in x0 and a block's size in x1, as selection
+        // placed them.
+        Op.SanitizerAccess => {
+            let size: ?u8 = op.size
+            if size != null {
+                w.e->imm(xr(1), u64(size))
+            }
+            if m.sanitize == core::Sanitizer.Address && op.write {
+                w->call_runtime(mut out, "kova_asan_write")
+            } else if m.sanitize == core::Sanitizer.Address {
+                w->call_runtime(mut out, "kova_asan_read")
+            } else if op.write {
+                w->call_runtime(mut out, "kova_tsan_write")
+            } else {
+                w->call_runtime(mut out, "kova_tsan_read")
+            }
+        }
+        Op.FloatConst => w->float_const(arm_single(ty == core::Lane.F32), vdst, op.bits)
+        Op.FloatSqrt => w.e->float_sqrt(op.width.arm_float(), vdst, vreg(src[0]))
+        // A 32-bit `rev` clears the upper half; a u16's swapped bytes are
+        // the top two of the 32-bit swap.
+        Op.ByteSwap => {
+            if op.bits == 64 {
+                w.e->byte_swap(abi::ArmWidth.X, dst, general(src[0]))
+            } else {
+                w.e->byte_swap(abi::ArmWidth.W, dst, general(src[0]))
+            }
+            if op.bits == 16 {
+                w.e->shift_imm(abi::ArmWidth.X, abi::ArmShift.Lsr, dst, dst, 16)
+            }
+            extended = true
+        }
+        // A one-input form reads the same value twice.
+        Op.FloatAlu => {
+            let fop: abi::ArmFloatOp
+            match op.kind {
+                FloatOp.Add => fop = abi::ArmFloatOp.Add
+                FloatOp.Sub => fop = abi::ArmFloatOp.Sub
+                FloatOp.Mul => fop = abi::ArmFloatOp.Mul
+                FloatOp.Div => fop = abi::ArmFloatOp.Div
+            }
+            w.e->float_arith(
+                op.width.arm_float(),
+                fop,
+                vdst,
+                vreg(src[0]),
+                vreg(src[src.len() - 1]),
+            )
+        }
+        Op.FloatCompare => {
+            let on: abi::ArmCondition = w->float_compare(m, op.cmp, src)
+            w.e->set(dst, on)
+        }
+        Op.FloatConvert => w.e->float_convert(op.from.arm_float(), vdst, vreg(src[0]))
+        // An integer below 64 bits is canonical in 64, so converts as a
+        // signed one.
+        Op.IntToFloat => w.e->int_to_float(op.width.arm_float(), !op.wide, vdst, general(src[0]))
+        // The core guard before it proves the value fits.
+        Op.FloatToInt => w.e->float_to_int(op.width.arm_float(), !op.wide, dst, vreg(src[0]))
+    }
+    if d != null && !def_vec && !extended && after {
+        w.e->extend(dst, dst, u32(lane_bytes(ty)) * 8, signed_lane(ty))
+    }
+    return false
+}
+
+fn (w: mut ArmEmitter)->panic_call(
+    p: core::Payloads,
+    payload: PanicId,
+    frame: ArmFrame,
+    out: mut image::Packet<image::Image>,
+) {
+    if frame.frameless {
+        w.e.write_mask = abi::ARM_UNRESTRICTED
+        w.e->pair(false, abi::ArmPair.PreIndex, abi::ARM_FP, abi::ARM_LR, abi::ARM_SP, -16)
+        w.e->mov_sp(abi::ARM_FP, abi::ARM_SP)
+    }
+    let row: core::PanicRow = p.panic_payload(payload)
+    let site: core::Site = p.site(row.site)
+    let reason: core::PanicReason = row.reason
+    match reason {
+        core::PanicReason.Message => {
+            w->text(xr(0), p.data(reason.text))
+            if !site.inherited {
+                w->location(p, xr(1), row.site)
+            }
+            w->call_runtime(mut out, "kova_panic")
+        }
+        core::PanicReason.InlineMessage => {
+            w->text(xr(0), p.data(reason.text))
+            w->location(p, xr(1), row.site)
+            w->text(xr(2), p.data(reason.name))
+            // The suspended caller's line is that of the inlined call.
+            w.s.calls.next = w->location(p, xr(3), reason.caller)
+            w->call_runtime(mut out, "kova_inline_panic")
+        }
+        core::PanicReason.Dynamic => {
+            if !site.inherited {
+                w->location(p, xr(1), row.site)
+            }
+            w->call_runtime(mut out, "kova_panic")
+        }
+        core::PanicReason.Index => {
+            if !site.inherited {
+                w->location(p, xr(2), row.site)
+            }
+            w->call_runtime(mut out, "kova_index_fail")
+        }
+        core::PanicReason.ByteOrder => {
+            w.e->imm(xr(0), u64(reason.width))
+            if !site.inherited {
+                w->location(p, xr(2), row.site)
+            }
+            w->call_runtime(mut out, "kova_endian_length")
+        }
+        core::PanicReason.Slice => {
+            let s: core::SliceCheck = reason.bounds
+            if s.start == null {
+                w.e->imm(xr(1), 0)
+            }
+            if s.end == null {
+                w.e->imm(xr(2), 0)
+            }
+            var flags: u64 = 0
+            if s.start != null {
+                flags |= 1
+            }
+            if s.end != null {
+                flags |= 2
+            }
+            if s.inclusive {
+                flags |= 4
+            }
+            w.e->imm(xr(3), flags)
+            if !site.inherited {
+                w->location(p, xr(4), row.site)
+            }
+            w->call_runtime(mut out, "kova_native_slice_fail")
+        }
+    }
+    w.e->brk(1)
+}
+
+fn (w: mut ArmEmitter)->ret(
+    m: Func,
+    record: ?Run<abi::Part>,
+    src: []u8,
+    frame: ArmFrame,
+    out: mut image::Packet<image::Image>,
+) {
+    w.e.write_mask = abi::ARM_UNRESTRICTED
+    // The slab retired and the sanitizer's exit hook, with the results
+    // kept.
+    if m.sanitize == core::Sanitizer.Thread || frame.protected {
+        w->keep(abi::ArmAccess.Store, src)
+        if frame.protected {
+            w.e->mov(abi::ArmWidth.X, xr(0), general(ARM_SLAB))
+            w->call_runtime(mut out, "kova_asan_frame_leave")
+        } else {
+            w->call_runtime(mut out, "kova_tsan_exit")
+        }
+        w->keep(abi::ArmAccess.Load, src)
+    }
+    if record != null {
+        // The record's address out of the registers its parts load into.
+        var base: abi::ArmReg = general(src[0])
+        if src[0] < 8 {
+            w.e->mov(abi::ArmWidth.X, xr(16), base)
+            base = xr(16)
+        }
+        w->record_parts(m, true, record, base)
+    }
+    w->saved(abi::ArmAccess.Load)
+    if frame.frameless {} else if frame.realigned {
+        w.e->memory(abi::ArmAccess.Load, abi::ArmSize.B8, xr(16), abi::ARM_FP, i64(frame.caller_sp))
+        w.e->pair(true, abi::ArmPair.Offset, abi::ARM_FP, abi::ARM_LR, abi::ARM_FP, 0)
+        w.e->mov_sp(abi::ARM_SP, xr(16))
+    } else if frame.outgoing <= ARM_MAX_PAIR {
+        w.e->pair(
+            true,
+            abi::ArmPair.Offset,
+            abi::ARM_FP,
+            abi::ARM_LR,
+            abi::ARM_SP,
+            i64(frame.outgoing),
+        )
+        w->stack(abi::ArmArith.Add, frame.size)
+    } else {
+        w.e->mov_sp(abi::ARM_SP, abi::ARM_FP)
+        w.e->pair(true, abi::ArmPair.Offset, abi::ARM_FP, abi::ARM_LR, abi::ARM_SP, 0)
+        w->stack(abi::ArmArith.Add, frame.top)
+    }
+    w.e->ret()
+}

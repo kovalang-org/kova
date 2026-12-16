@@ -4,7 +4,10 @@
 
 import std
 import std::fs
+import std::hex
+import std::math
 import std::stdout
+import kova_selfhost::abi
 import kova_selfhost::core
 import kova_selfhost::image
 import kova_selfhost::mir
@@ -195,6 +198,19 @@ fn op_index(op: mir::Op) usize {
     }
 }
 
+/// Up to 16 bytes of `bytes` from `at`, in hex.
+fn around(bytes: []u8, at: usize) String {
+    let start: usize = math::min(at, bytes.len())
+    return hex::encode(bytes[start..<math::min(start + 16, bytes.len())])
+}
+
+fn pointer_fixup(isa: mir::Isa) u16 {
+    if isa == mir::Isa.X8664 {
+        return abi::X86Fixup.Abs64.tag()
+    }
+    return abi::ArmFixup.Abs64.tag()
+}
+
 struct Counts {
     expected: usize = 0,
     matched: usize = 0,
@@ -216,6 +232,8 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
     var allocator = mir::Allocator.new()
     var emitter = mir::Emitter.new()
     emitter.check = true
+    var arm = mir::ArmEmitter.new()
+    arm.check = true
     var bodies = Counts{ .. }
     var seen = [66]usize.filled(0)
     var rows = Counts{ .. }
@@ -226,10 +244,13 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         if read != null {
             panic("invalid selection fixture ${path}")
         }
-        if fixture.arch != 0 {
-            bodies.skipped += 1
-            try stdout::print("${path}: SKIPPED (arm64 emission is not ported)\n", io)
-            continue
+        let isa: mir::Isa
+        if fixture.arch == 1 && fixture.os == 1 {
+            isa = mir::Isa.AppleArm64
+        } else if fixture.arch == 1 {
+            isa = mir::Isa.Arm64
+        } else {
+            isa = mir::Isa.X8664
         }
         let options = mir::Options.of(
             fixture.release,
@@ -243,7 +264,7 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
             fixture.shapes,
             fixture.entry,
             fixture.emitted[0..<fixture.emitted.len()],
-            mir::Isa.X8664,
+            isa,
             options,
             mut func,
         )
@@ -253,27 +274,53 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         } else {
             mode = mir::Mode.Fast
         }
-        // The image's x86-64 pointer fixup: `abs64`.
-        var pool = mir::Constants.new(1)
+        // The image's pointer fixup: `abs64`.
+        var pool = mir::Constants.new(pointer_fixup(isa))
         var out = image::Packet<image::Image>.new(image::Image.new())
-        let emitted: u32!mir::EmitError = emitter->x86_fragment(
-            fixture.g,
-            fixture.payloads,
-            func,
-            mut allocator,
-            mode,
-            fixture.text(fixture.scope),
-            fixture.text(fixture.spelling),
-            fixture.visibility == 2,
-            fixture.bindings,
-            mut pool,
-            mut out,
-        )
+        let emitted: u32!mir::EmitError
+        if isa == mir::Isa.X8664 {
+            emitted = emitter->x86_fragment(
+                fixture.g,
+                fixture.payloads,
+                func,
+                mut allocator,
+                mode,
+                fixture.text(fixture.scope),
+                fixture.text(fixture.spelling),
+                fixture.visibility == 2,
+                fixture.bindings,
+                mut pool,
+                mut out,
+            )
+            emitter->end_body()
+        } else {
+            emitted = arm->arm64_fragment(
+                fixture.g,
+                fixture.payloads,
+                func,
+                mut allocator,
+                mode,
+                fixture.text(fixture.scope),
+                fixture.text(fixture.spelling),
+                fixture.visibility == 2,
+                fixture.bindings,
+                mut pool,
+                mut out,
+            )
+            arm->end_body()
+        }
         allocator->end_body()
-        emitter->end_body()
         if emitted.error != null {
             bodies.unmatched += 1
-            try stdout::print("${path}: fragment REFUSED\n", io)
+            // Only the arm64 emitter words its refusals; an x86-64 one
+            // mustn't show the last arm64 body's.
+            let why: String
+            if isa == mir::Isa.X8664 {
+                why = ""
+            } else {
+                why = " (${arm.gap})"
+            }
+            try stdout::print("${path}: fragment REFUSED${why}\n", io)
             continue
         }
         for i in func.insts {
@@ -338,8 +385,9 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         if differs == null {
             try stdout::print("${path}: fragment equal (${detail})\n", io)
         } else {
+            let at: usize = differs
             try stdout::print(
-                "${path}: fragment UNMATCHED at byte ${differs} of ${want.len()} (emitted ${encoded.len()}; ${detail})\n",
+                "${path}: fragment UNMATCHED at byte ${at} of ${want.len()} (emitted ${encoded.len()}; ${detail}): expected ${around(want, at)}, got ${around(encoded, at)}\n",
                 io,
             )
         }
