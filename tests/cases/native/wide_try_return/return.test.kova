@@ -1,0 +1,108 @@
+import std
+import std::ptr
+import std::testing
+
+struct Row {
+    code: u32,
+    words: [31]u64,
+}
+
+struct Fault implements std::Error {
+    code: u32,
+}
+
+fn (input: Row).read(fail: bool) Row!Fault {
+    if fail {
+        return Fault{ code: input.code }
+    }
+    return input
+}
+
+fn (input: Row).normalize(fail: bool) Row!Fault {
+    var row: Row = try input.read(fail)
+    row.code ^= row.code >> 1
+    return row
+}
+
+fn (input: Row).prepare(fail: bool) Row!Fault {
+    var row: Row = try input.normalize(fail)
+    row.code += 10
+    return row
+}
+
+fn (r: Row).check(code: u32) {
+    testing::expect(r.code == code)
+    for i, word in r.words {
+        testing::expect(word == u64(i) + 1)
+    }
+}
+
+fn sample() Row {
+    var words = [31]u64.filled(0)
+    for i, word in mut words {
+        word.* = u64(i) + 1
+    }
+    return Row{ code: 12, words: words }
+}
+
+test "a wide result keeps its payload and propagates the original error" {
+    let input: Row = sample()
+    (try input.prepare(false)).check(20)
+    let failure: Row!Fault = input.prepare(true)
+    if failure.error == null {
+        panic("missing error")
+    }
+    testing::expect(failure.error.code == 12)
+    input.check(12)
+}
+
+struct Reset implements std::Cleanup {
+    code: Ptr<u32>,
+}
+
+fn (r: mut Reset)->cleanup() {
+    ptr::write(r.code, 99)
+}
+
+fn (input: mut Row)->with_cleanup(fail: bool) Row!Fault {
+    let guard = Reset{ code: ptr::of(mut input.code) }
+    let old: u32 = ptr::read(guard.code)
+    var row: Row = try input.prepare(fail)
+    row.code += old
+    return row
+}
+
+test "both exits still clean up after securing their values" {
+    var input: Row = sample()
+    (try input->with_cleanup(false)).check(32)
+    input.check(99)
+    input.code = 12
+    let failure: Row!Fault = input->with_cleanup(true)
+    if failure.error == null {
+        panic("missing error")
+    }
+    testing::expect(failure.error.code == 12)
+    input.check(99)
+}
+
+fn (input: Row).with_alias() Row!Fault {
+    var row: Row = try input.read(false)
+    let guard = Reset{ code: ptr::of(mut row.code) }
+    row.code = ptr::read(guard.code) + 1
+    return row
+}
+
+test "cleanup through an alias cannot change the returned copy" {
+    (try sample().with_alias()).check(13)
+}
+
+fn (input: Row).keep_original(fail: bool) Row!Fault {
+    let original: Row = input
+    var row: Row = try input.read(fail)
+    row.code += row.code
+    return original
+}
+
+test "a different success replaces the call's payload" {
+    (try sample().keep_original(false)).check(12)
+}

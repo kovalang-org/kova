@@ -1635,18 +1635,108 @@ const Translate = struct {
         return t.g.emit(.ptr, .{ .outline_addr = t.p.taskOutline(index, role) });
     }
 
+    /// Find the last declaration and its field stores. The occurrence
+    /// facts below decide which operands and exits can use its destination.
+    fn tryReturnTail(statements: []const C.Stmt) ?usize {
+        if (statements.len < 2 or statements[statements.len - 1] != .ret) return null;
+        var local: ?u32 = null;
+        var i = statements.len - 1;
+        while (i > 0) {
+            i -= 1;
+            switch (statements[i]) {
+                .local => |decl| return if ((local orelse decl.local) == decl.local and decl.value != null) i else null,
+                .assign => |a| {
+                    if ((local orelse a.local) != a.local or a.bind != null or a.func != null or a.path.len != 1 or a.path[0] != .field) return null;
+                    local = a.local;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    /// Only detached scalars and the inline bases of their field reads can
+    /// occur here: no call operands, early exits or exposed addresses.
+    fn tailScalar(table: *const F.Body, rhs: F.OccId) bool {
+        if (V.scalar(table.value(rhs).?.type.source) == null) return false;
+        const end = table.occurrence(rhs).?.end;
+        for (@backingInt(rhs)..end) |at| {
+            const id: F.OccId = @fromBackingInt(@intCast(at));
+            const row = table.occurrence(id) orelse continue;
+            if (row.meta.role != .expression or table.actionsAt(.{ .site = id, .role = .failed_try }) != null) return false;
+            if (table.boundaryAt(id, 0)) |use| if (use.role == .foreign_argument) return false;
+            const fact = table.value(id).?;
+            switch (fact.type.mode) {
+                .value, .copy => if (V.scalar(fact.type.source) != null) continue,
+                .read_view => {}, // Admitted only as the base of a field read below.
+                else => return false,
+            }
+            const place = fact.place orelse return false;
+            const parent = table.value(row.parent) orelse return false;
+            const projection = table.place(parent.place orelse return false);
+            if (projection != .projected or projection.projected.step != .field or
+                projection.projected.base != .place or projection.projected.base.place != place) return false;
+        }
+        return true;
+    }
+
+    fn tryBindingTarget(t: *const Translate, id: F.OccId, local: u32, updates: usize, home: G.Value, dest: F.ValueTypeId) ?ReturnTarget {
+        const types = t.declaredTypes();
+        const leaf = F.layout(types, dest).result.ok;
+        if (leaf.mode != .value or !V.plainObject(types, leaf) or V.layout(types, leaf).?.bytes().size < V.inline_bytes) return null;
+        const row = t.cursor.boundary(id, 0);
+        if (row.select != null or t.cells[local] != unallocated_cell or !std.meta.eql(t.stored[local], leaf)) return null;
+        var ahead = t.cursor;
+        const initializer = ahead.take(.expression);
+        if (!std.meta.eql(ahead.value(initializer).type, leaf) or !t.forwardsExpression(initializer) or
+            ahead.body.actionsAt(.{ .site = initializer, .role = .failed_try }) == null) return null;
+        const table = ahead.body;
+        ahead.finish(id);
+        for (0..updates) |_| {
+            const update = ahead.take(.statement);
+            if (!tailScalar(table, ahead.boundary(update, 0).input)) return null;
+            ahead.finish(update);
+        }
+        const returned = ahead.take(.statement);
+        const result = table.boundaryAt(returned, 0) orelse return null;
+        const inject = table.boundaryAt(result.input, 0) orelse return null;
+        if (inject.adjustment != .inject_success or !std.meta.eql(ahead.value(inject.input).type, leaf)) return null;
+        // The return may read a different value. It must not evaluate
+        // anything that could expose the local before replacing its bytes.
+        if (table.occurrence(inject.input).?.end != @backingInt(inject.input) + 1 or t.hasReturnWork(returned, .returned)) return null;
+        return .{ .home = home, .type = dest };
+    }
+
     fn stmts(t: *Translate, statements: []const C.Stmt) Error!void {
-        for (statements) |s| {
+        const dest = t.closure_result orelse t.entry().result;
+        const home = if (t.p.optimise.tagged_return_home and dest.mode == .value and dest.source.isUnion()) t.privateResultOutput() else null;
+        const tail = if (home != null) tryReturnTail(statements) else null;
+        var placed: ?G.Value = null;
+        for (statements, 0..) |s, i| {
             const id = t.cursor.take(.statement);
             // A drop at the statement's end, or as it reassigns or leaves, names its
             // line; where the statement has none, the latest call's.
             t.g.drop_site = if (s.location()) |at| site(at.*) else null;
             if (t.g.current != null) {
-                try t.statement(id, s);
+                const target = if (tail == i) t.tryBindingTarget(id, s.local.local, statements.len - i - 2, home.?, dest) else null;
+                if (target) |out| {
+                    try t.tryBinding(id, s.local, .{ .target = out, .placed = &placed });
+                } else if (placed != null and i + 1 == statements.len) {
+                    try t.returnStmt(id, s.ret.value, placed);
+                } else try t.statement(id, s);
                 if (t.g.current != null) try t.actions(id, .expression_end) else t.noFallthrough(id, .expression_end);
             } else if (audit.enabled) t.consumption.deadSubtree(t.cursor.body.*, id);
             t.cursor.finish(id);
         }
+    }
+
+    fn tryBinding(t: *Translate, id: F.OccId, local: C.LocalInit, binding: TryBinding) Error!void {
+        const input = try t.exprWithOutput(local.value.?, null, null, null, &.{ .try_binding = binding });
+        if (binding.placed.*) |payload| {
+            try t.chosen.append(t.g.a, local.local);
+            t.cells[local.local] = payload;
+        } else try t.declare(t.cursor.boundary(id, 0), input);
+        try t.actions(id, .install);
     }
 
     fn statement(t: *Translate, id: F.OccId, s: C.Stmt) Error!void {
@@ -1662,7 +1752,7 @@ const Translate = struct {
             },
             .assign => |x| try t.assign(id, x),
             .copy_run => |x| try t.copyRun(x),
-            .ret => |r| try t.returnStmt(id, r.value),
+            .ret => |r| try t.returnStmt(id, r.value, null),
             .yield => |y| try t.yieldValue(id, y),
             .lock => |input| try t.lock(id, input),
             .group => |input| try t.group(id, input),
@@ -1826,19 +1916,28 @@ const Translate = struct {
     const ReturnTarget = struct {
         home: G.Value,
         type: F.ValueTypeId,
+        /// Set when the success local and its enclosing result are already installed.
+        placed: ?G.Value = null,
     };
+
+    const TryBinding = struct { target: ReturnTarget, placed: *?G.Value };
 
     const ExprOutput = union(enum) {
         return_result: ReturnTarget,
         /// `type`, where given, is what the home holds exactly: a direct
         /// call of that result type writes it there as its own result home.
-        arm: struct { home: G.Value, forward: ?ReturnTarget, type: ?F.ValueTypeId = null },
+        arm: struct { home: G.Value, forward: ?ReturnTarget, type: ?F.ValueTypeId = null, placed: ?G.Value = null },
         forward_call: ReturnTarget,
+        try_binding: TryBinding,
         /// The literal prong can also pass its bytes to an equality consumer.
         short_string: *?[]const u8,
 
         fn armHome(out: ?*const ExprOutput) ?G.Value {
             return if (out) |dest| if (dest.* == .arm) dest.arm.home else null else null;
+        }
+
+        fn placedArm(out: ?*const ExprOutput) ?G.Value {
+            return if (out) |dest| if (dest.* == .arm) dest.arm.placed else null else null;
         }
 
         /// The fresh home a direct call's result can be written in.
@@ -1847,12 +1946,12 @@ const Translate = struct {
             return switch (dest.*) {
                 .forward_call => |target| target,
                 .arm => |arm| if (arm.type) |ty| .{ .home = arm.home, .type = ty } else null,
-                .return_result, .short_string => null,
+                .return_result, .try_binding, .short_string => null,
             };
         }
     };
 
-    fn returnStmt(t: *Translate, id: F.OccId, operand: ?*const C.Expr) Error!void {
+    fn returnStmt(t: *Translate, id: F.OccId, operand: ?*const C.Expr, placed: ?G.Value) Error!void {
         const dest = t.closure_result orelse t.entry().result;
         const ret = if (operand) |x| value: {
             t.checkOutputOperand(id);
@@ -1862,7 +1961,7 @@ const Translate = struct {
             const record = t.recordHome(dest);
             const target: ?ReturnTarget = if (tagged or record) target: {
                 const home = t.privateResultOutput() orelse break :target null;
-                break :target if (t.hasReturnWork(id, .returned)) null else .{ .home = home, .type = dest };
+                break :target if (t.hasReturnWork(id, .returned)) null else .{ .home = home, .type = dest, .placed = placed };
             } else null;
             // A record is built in the result home as a fresh arm is.
             const output: ?ExprOutput = if (target) |out| if (record) .{ .arm = .{ .home = out.home, .forward = null, .type = dest } } else .{ .return_result = out } else null;
@@ -1924,8 +2023,10 @@ const Translate = struct {
             const leaf_id = cursor.take(.expression);
             if (!std.meta.eql(cursor.value(leaf_id).type, leaf) or !t.forwardsExpression(leaf_id)) return null;
             const home = try V.resultAddress(&t.g, types, dest.type, dest.home, failed);
-            const value = try t.exprWithOutput(x, null, null, null, &.{ .arm = .{ .home = home, .forward = if (failed) null else dest } });
+            const placed = if (failed) null else dest.placed;
+            const value = try t.exprWithOutput(x, null, null, null, &.{ .arm = .{ .home = home, .forward = if (failed) null else dest, .placed = placed } });
             if (std.meta.eql(value.type, dest.type)) return value.repr; // Forwarded a whole result.
+            if (value.repr == .object and value.repr.object.address == placed) return .{ .object = .{ .address = dest.home } };
             if (value.repr != .object or value.repr.object.address != home) pending = value;
         }
         try V.finishResult(&t.g, types, dest.type, dest.home, pending, failed, .preserve);
@@ -3222,20 +3323,22 @@ const Translate = struct {
                     .binding, .selection => |b| b,
                     else => t.cursor.fail(id, "local value does not denote a binding", .{}),
                 };
+                const i = @backingInt(binding);
+                if (ExprOutput.placedArm(output) == t.cells[i] and std.meta.eql(fact.type, t.stored[i])) break :blk .{ .object = .{ .address = t.cells[i] } };
                 // A whole read into a fresh home is the snapshot itself.
-                if (ExprOutput.armHome(output)) |home| if (t.recordHome(fact.type)) {
-                    const i = @backingInt(binding);
-                    if (V.sameRepr(types, fact.type, t.stored[i])) {
-                        try V.copyBytes(&t.g, home, t.cells[i], V.layout(types, fact.type).?.bytes());
-                        break :blk .{ .object = .{ .address = home } };
-                    }
+                if (ExprOutput.armHome(output)) |home| if (t.recordHome(fact.type) and V.sameRepr(types, fact.type, t.stored[i])) {
+                    try V.copyBytes(&t.g, home, t.cells[i], V.layout(types, fact.type).?.bytes());
+                    break :blk .{ .object = .{ .address = home } };
                 };
                 break :blk (try t.localValue(fact, binding)).repr;
             },
             .moved => |i| blk: {
-                const v = try t.localValue(fact, @fromBackingInt(i));
+                const repr_: @FieldType(V.Value, "repr") = if (ExprOutput.placedArm(output) == t.cells[i] and std.meta.eql(fact.type, t.stored[i]))
+                    .{ .object = .{ .address = t.cells[i] } }
+                else
+                    (try t.localValue(fact, @fromBackingInt(i))).repr;
                 try t.actions(id, .take);
-                break :blk v.repr;
+                break :blk repr_;
             },
             .taken => |take| blk: {
                 if (take.projection != null) {
@@ -3454,10 +3557,11 @@ const Translate = struct {
                 break :blk (try t.sum(fact.type, error_value, true, trace)).repr;
             },
             .@"try" => |op| blk: {
-                const forward = if (output) |dest_| if (dest_.* == .arm) dest_.arm.forward else null else null;
+                const binding = if (output) |out| if (out.* == .try_binding) out.try_binding else null else null;
+                const forward = if (binding) |b| b.target else if (output) |out| if (out.* == .arm) out.arm.forward else null else null;
                 // The successful expression normally produces a leaf. An
                 // exact forwarded call instead supplies its enclosing result.
-                switch (try t.tryResult(id, fact, op, forward)) {
+                switch (try t.tryResult(id, fact, op, forward, if (binding) |b| b.placed else null)) {
                     .payload => |payload| break :blk payload,
                     .forwarded => |result| return result,
                 }
@@ -4233,13 +4337,14 @@ const Translate = struct {
 
     const TryValue = union(enum) { payload: @FieldType(V.Value, "repr"), forwarded: V.Value };
 
-    fn tryResult(t: *Translate, id: F.OccId, result: F.Value, op: @FieldType(C.Expr.Kind, "try"), output: ?ReturnTarget) Error!TryValue {
+    fn tryResult(t: *Translate, id: F.OccId, result: F.Value, op: @FieldType(C.Expr.Kind, "try"), output: ?ReturnTarget, placed: ?*?G.Value) Error!TryValue {
         if (t.selected_error != null) return .{ .payload = try t.selectedFailure(id, op) };
         const types = t.declaredTypes();
         const forward = if (output) |dest| op.ret == dest.type.source and !t.hasReturnWork(id, .failed_try) and
             std.meta.eql(result.type, F.layout(types, dest.type).result.ok) else false;
         const v = try t.exprWithOutput(op.operand, null, null, null, if (forward) &.{ .forward_call = output.? } else null);
-        if (forward and v.repr == .object and v.repr.object.address == output.?.home) {
+        const forwarded = forward and v.repr == .object and v.repr.object.address == output.?.home;
+        if (forwarded and placed == null) {
             // Neither edge has work besides handing on its leaf. Preserve
             // call actions; consume both checked transfers without a branch.
             try t.actions(id, .failed_try);
@@ -4253,6 +4358,16 @@ const Translate = struct {
         const good = try t.g.block();
         t.g.end(.{ .branch = .{ .cond = failed, .yes = bad, .no = good } });
         t.g.begin(bad);
+        if (forwarded) {
+            // The callee has already installed the exact error. Only the
+            // success edge lends the payload to the local.
+            try t.actions(id, .failed_try);
+            try t.finishReturn(v.type, null);
+            t.g.begin(good);
+            const payload = try V.resultAddress(&t.g, types, v.type, home, false);
+            placed.?.* = payload;
+            return .{ .payload = .{ .object = .{ .address = payload } } };
+        }
         const err = F.layout(types, v.type).result.err;
         const error_value = try V.project(&t.g, types, v, .{ .type = err }, true);
         const trace = if (t.p.trace) try t.errorTraceStep(try t.errorTraceTag(v.type, home), op.loc, if (t.group_error != null) .@"task group" else .@"try") else null;

@@ -1,0 +1,107 @@
+import std
+import std::ptr
+import std::testing
+
+struct PacketData {
+    words: [9]u64,
+}
+
+fn PacketData.filled(word: u64) PacketData {
+    return PacketData{ words: [9]u64.filled(word) }
+}
+
+struct Packet {
+    data: PacketData,
+    code: u32,
+}
+
+struct Rejected implements std::Error {
+    code: u32,
+    data: [16]u64,
+}
+
+fn checked_code(code: u32, fail: bool) u32!Rejected {
+    if fail {
+        return Rejected{ code: code, data: [16]u64.filled(77) }
+    }
+    return code
+}
+
+fn (input: mut Packet)->prepare(fail: bool) Packet!Rejected {
+    input.data.words[0] = 9
+    // The wide first field can be written into the result before code fails.
+    return Packet{ data: PacketData.filled(42), code: try checked_code(input.code, fail) }
+}
+
+fn (input: mut Packet)->relay(fail: bool) Packet!Rejected {
+    var packet: Packet = try input->prepare(fail)
+    packet.code += 1
+    return packet
+}
+
+fn (packet: mut Packet)->replace(fail: bool) !Rejected {
+    packet.* = try packet->relay(fail)
+}
+
+test "a failed assignment leaves the old packet except for explicit argument writes" {
+    var packet = Packet{ data: PacketData.filled(3), code: 18 }
+    let failure: !Rejected = packet->replace(true)
+    if failure.error == null {
+        panic("expected a rejected packet")
+    }
+    let error_copy: Rejected = failure.error
+    testing::expect(error_copy.code == 18)
+    for item in error_copy.data {
+        testing::expect(item == 77)
+    }
+    testing::expect(packet.code == 18)
+    testing::expect(packet.data.words[0] == 9)
+    testing::expect(packet.data.words[1] == 3)
+    try packet->replace(false)
+    testing::expect(packet.code == 19)
+    for item in packet.data.words {
+        testing::expect(item == 42)
+    }
+}
+
+struct OwnedPacket implements std::Cleanup {
+    packet: Packet,
+    log: Ptr<u32>,
+}
+
+fn (value: mut OwnedPacket)->cleanup() {
+    ptr::write(value.log, ptr::read(value.log) * 10 + value.packet.code)
+}
+
+fn make_owned(log: Ptr<u32>, fail: bool) OwnedPacket!Rejected {
+    if fail {
+        return Rejected{ code: 8, data: [16]u64.filled(77) }
+    }
+    return OwnedPacket{ packet: Packet{ data: PacketData.filled(42), code: 2 }, log: log }
+}
+
+fn relay_owned(log: Ptr<u32>, fail: bool) OwnedPacket!Rejected {
+    var value: OwnedPacket = try make_owned(log, fail)
+    value.packet = Packet{ data: PacketData.filled(42), code: 3 }
+    return value
+}
+
+fn (value: mut OwnedPacket)->replace(log: Ptr<u32>, fail: bool) !Rejected {
+    value.* = try relay_owned(log, fail)
+}
+
+fn check_overwrite(log: Ptr<u32>) !Rejected {
+    var value = OwnedPacket{ packet: Packet{ data: PacketData.filled(3), code: 1 }, log: log }
+    testing::expect(value->replace(log, true).error != null)
+    testing::expect(ptr::read(log) == 0)
+    testing::expect(value.packet.code == 1)
+    try value->replace(log, false)
+    testing::expect(ptr::read(log) == 1)
+    testing::expect(value.packet.code == 3)
+}
+
+test "only a successful assignment drops the old owner before replacing it" {
+    var trace: u32 = 0
+    try check_overwrite(ptr::of(mut trace))
+    testing::expect(trace == 13)
+}
