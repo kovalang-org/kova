@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -134,8 +135,63 @@ fn main() {
     command = [kova, 'check', str(broken)]
     plain = dict(env)
     del plain['KOVA_INTERNAL_CHECKED_BODIES']
-    a, b = (subprocess.run(command, cwd=work, env=e, capture_output=True, timeout=30) for e in (plain, env))
-    assert a.returncode == b.returncode != 0 and (a.stdout, a.stderr) == (b.stdout, b.stderr)
+    no_destination = dict(env, KOVA_INTERNAL_CHECKED_BODIES=str(work / 'missing' / dump.name))
+    a, b, c = (subprocess.run(command, cwd=work, env=e, capture_output=True, timeout=30)
+               for e in (plain, env, no_destination))
+    assert a.returncode == b.returncode == c.returncode != 0
+    assert (a.stdout, a.stderr) == (b.stdout, b.stderr) == (c.stdout, c.stderr)
+
+    # An inherited witness calls a specialized method. Observing it must not
+    # affect either the executable or which summaries/fragments are used.
+    witness = work / 'witness.kova'
+    witness.write_text('''interface Measure {
+    fn (m: Self).read() u32
+}
+
+interface Child extends Measure {}
+
+struct Meter<T> implements Child {
+    tag: T,
+    value: u32,
+}
+
+fn (m: Meter<T>).read() u32 {
+    return m.value
+}
+
+fn read_child(m: Child) u32 {
+    return m.read()
+}
+
+fn main() {
+    if read_child(Meter<u8>{ tag: 0, value: 42 }) != 42 {
+        panic("wrong witness")
+    }
+}
+''')
+    command = [kova, 'build', '--out-dir=.', witness.name]
+    executable = witness.with_suffix('')
+
+    def builds(e, cache):
+        e = dict(e, XDG_CACHE_HOME=str(work / cache), KOVA_INTERNAL_CACHE_STATS='1')
+        for warm in (False, True):
+            dump.unlink(missing_ok=True)
+            result = subprocess.run(command, cwd=work, env=e, capture_output=True, timeout=30)
+            assert result.returncode == 0, result
+            hits = re.search(rb'fragment cache: .* hits=(\d+)', result.stderr)
+            assert hits and (int(hits[1]) > 0) == warm, result
+            if 'KOVA_INTERNAL_CHECKED_BODIES' in e:
+                _, rows = read(dump.read_bytes())
+                if not warm:
+                    assert any(key[-1].startswith('concrete') and row[0] == 'specialized'
+                               for key, row in rows.items())
+            else:
+                assert not dump.exists()
+            yield result.stdout, result.stderr, executable.read_bytes()
+            executable.unlink()
+
+    cold_warm = list(builds(plain, 'witness-off'))
+    assert cold_warm == list(builds(env, 'witness-on'))
 
     # A foreign function pointer's formal has an ABI shape but no declaration site.
     callback = shutil.copytree(ROOT / 'tests/cases/c-abi/c_function_pointer_calls', work / 'callback')

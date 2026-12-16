@@ -1359,6 +1359,11 @@ pub const Table = struct {
         return t.list.std_decls.get(name);
     }
 
+    /// Specialization diagnoses a nested optional passed as Serialize but admits no witness.
+    pub fn invalidOptionalWitness(t: *const Table, impl: Type, iface: u32) bool {
+        return impl.depth() > 1 and t.stdType("serde::Serialize") == iface;
+    }
+
     /// The function named `name` that `std` attaches to the built-in type `ty`, as
     /// `String.trim` (see `Signature.builtin`).
     pub fn findBuiltin(t: *const Table, ty: Type, name: []const u8) ?u32 {

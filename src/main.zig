@@ -280,10 +280,8 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
         checked_bodies.active = &receipt;
         defer checked_bodies.active = null;
         const result = runReported(arena, io, env, out, err_out, args);
-        receipt.write(io, dest) catch {
-            err_out.print("error: could not write {s}\n", .{dest}) catch {};
-            break :observe 1;
-        };
+        // A failed observation must not replace the command's result.
+        receipt.write(io, dest) catch {};
         break :observe result;
     } else runReported(arena, io, env, out, err_out, args);
     if (path) |dest| dump.write(io, dest) catch {

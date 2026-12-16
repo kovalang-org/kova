@@ -481,7 +481,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             try m.recordErrors(errors, false);
             try m.marks.finish(i);
             if (m.table.receipt) |l| if (body == .copied and !m.unchecked.erred[i] and !dispatch) {
-                try l.record(m.table, .{ .ordinal = @intCast(i) }, null, .specialized, body.copied, m.table.list.diags.items.items[errors..], null);
+                try l.recordSpecialization(m.table, .{ .ordinal = @intCast(i) }, null, body.copied, if (reached) m.tables.items else null, m.table.list.diags.items.items[errors..]);
             };
             try m.drain();
         }
@@ -932,7 +932,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             // A generic body can pass a `?T` as `Serialize` before it knows `T` is
             // optional. Don't cache that invalid table: each use must reach the
             // optional writer's check at the call that instantiated the body.
-            const invalid_optional = impl.depth() > 1 and m.table.stdType("serde::Serialize") == iface;
+            const invalid_optional = m.table.invalidOptionalWitness(impl, iface);
             for (m.tables.items, 0..) |t, k| if (t.impl == impl and t.iface == iface) {
                 if (m.reached or m.marks.active) try m.reachTable(@intCast(k));
                 return @intCast(k);
@@ -1006,8 +1006,11 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                 if (body == .copied) (try m.rows.edit(m.arena, index)).body = body.copied;
                 if (m.table.receipt) |l| {
                     const checked = !m.unchecked.erred[x.func] or source.stmts.len != 0;
-                    const kind: @import("body_receipt.zig").Status = if (!checked) .refused else if (body == .copied) .specialized else .validated;
-                    try l.record(m.table, .{ .ordinal = @intCast(x.func) }, x.args, kind, if (kind == .specialized) body.copied else null, m.table.list.diags.items.items[errors..], null);
+                    const root: RootKey = .{ .ordinal = @intCast(x.func) };
+                    const edits = m.table.list.diags.items.items[errors..];
+                    if (checked and body == .copied) {
+                        try l.recordSpecialization(m.table, root, x.args, body.copied, m.tables.items, edits);
+                    } else try l.record(m.table, root, x.args, if (checked) .validated else .refused, null, edits, null);
                 }
                 try m.needs(C.functionRow(m.rows, index).*, body.formats());
                 try m.recordErrors(errors, m.unchecked.erred[x.func]);
@@ -1178,7 +1181,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         const body = try m.declaredBody(.{ .ordinal = @intCast(i), .test_ = true }, t.body);
         if (body == .copied) t.body = body.copied;
         if (table.receipt) |l| if (body == .copied and !unchecked.test_erred[i]) {
-            try l.record(table, .{ .ordinal = @intCast(i), .test_ = true }, null, .specialized, body.copied, table.list.diags.items.items[errors..], null);
+            try l.recordSpecialization(table, .{ .ordinal = @intCast(i), .test_ = true }, null, body.copied, m.tables.items, table.list.diags.items.items[errors..]);
         };
         try m.recordErrors(errors, unchecked.test_erred[i]);
         try m.marks.formats(body.formats());
