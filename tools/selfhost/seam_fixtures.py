@@ -48,7 +48,7 @@ def checker_lanes(path):
 
 
 def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False, pack=False,
-        link_refused=False):
+        link_refused=False, no_prefix=False):
     work.mkdir()
     target = source.name
     # Apple's linker otherwise hashes its input objects' modification times
@@ -56,6 +56,10 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
     controls = {'ZERO_AR_DATE': '1'}
     if not pack:
         controls['KOVA_INTERNAL_NO_STD_PACK'] = '1'
+    if no_prefix:
+        # The library is produced from std's source instead of read from the
+        # installed declarations image.
+        controls['KOVA_INTERNAL_NO_STD_PREFIX_IMAGE'] = '1'
     if out_of_line:
         controls['KOVA_INTERNAL_OUT_OF_LINE'] = out_of_line
     if archive:
@@ -337,6 +341,8 @@ def arguments():
     parser.add_argument('--budget', action='store_true', help='require release splices past the growth budget')
     parser.add_argument('--pack', action='store_true', help='use the installed std packs and require packed fragments')
     parser.add_argument('--link-refused', action='store_true', help='expect the system C link to refuse the build')
+    parser.add_argument('--no-prefix', action='store_true',
+                        help="produce std's declarations from source, not from the installed image")
     parser.add_argument('--lease', type=int, action='append', default=[], help=argparse.SUPPRESS)
     return parser
 
@@ -363,7 +369,7 @@ def main():
     # A store capture's worker holds the store's locks until it and its commands exit.
     oracle.CAPTURE_FDS = tuple(args.lease)
     run(compiler[0].resolve(), source.resolve(), work.resolve(), args.release, args.invalid, args.warm,
-        args.archive, args.out_of_line, args.budget, args.pack, args.link_refused)
+        args.archive, args.out_of_line, args.budget, args.pack, args.link_refused, args.no_prefix)
 
 
 if __name__ == '__main__':

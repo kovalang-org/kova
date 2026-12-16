@@ -1,6 +1,6 @@
 # Type store, name tables and C uses
 
-`symbols IMAGE DIR...` checks `checker::{TypeStore, Names}` and the type lookup through declaration intake's `Modules` and `FileScope` against recorded package checks. `IMAGE` is the install's `kova-runtime/std-prefix.image`; each `DIR` is one capture's `one` directory (`front-0.ksf`, `front-0.ksd`, and `core-0.ksc` for an accepted check). Per directory it prints one line per receipt: expected, matched (and how many of those were carried, below), unmatched, skipped by reason, and the first difference. It exits nonzero if any row is unmatched.
+`symbols IMAGE STD_DIR DIR...` checks `checker::{TypeStore, Names}` and the type lookup through declaration intake's `Modules` and `FileScope` against recorded package checks. `IMAGE` is the install's `kova-runtime/std-prefix.image`, opened through `std_assets::PrefixImage` under the stamp it carries, and `STD_DIR` the `lib/std` it was written from (its files number the image's and place its header fingerprints); each `DIR` is one capture's `one` directory (`front-0.ksf`, `front-0.ksd`, and `core-0.ksc` for an accepted check). Per directory it prints one line per receipt: expected, matched (and how many of those were carried, below), unmatched, skipped by reason, and the first difference. It exits nonzero if any row is unmatched.
 
 - **Prefix rows round trip.** Each type row of the installed prefix decodes and encodes back to the same bytes. Every capture shares the prefix, so this line is printed once, for `IMAGE`, not per directory.
 - **Type rows, no job.** The package's type rows (`front-0.ksd`, `TypeInfo`) are replayed in recorded order with no job open. Instances, array, pointer and function declarations, and the bare function type are made by the store's own interning (`instance`, `array_decl`, `pointer_decl`, `function_decl`, `function`), including the rows their fields make. Each row is then encoded in the fixture's row format and compared byte for byte. The replay stops at the first row whose index differs from the recording.
@@ -29,6 +29,6 @@ done
 stash=$PWD/vendor/kstash/linux-x86_64
 CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
     "$install/bin/kova" build --release compiler/tests/symbols
-compiler/tests/symbols/kova-out/release/symbols "$install/bin/kova-runtime/std-prefix.image" "$work"/*/one
+compiler/tests/symbols/kova-out/release/symbols "$install/bin/kova-runtime/std-prefix.image" lib/std "$work"/*/one
 rm -r -- "$work"
 ```

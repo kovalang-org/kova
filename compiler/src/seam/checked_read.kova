@@ -12,6 +12,7 @@
 //! writer to pass through.
 
 import std
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::checker
@@ -127,6 +128,19 @@ struct Reader {
     depth: u32 = 0,
     /// Facts whose overlay is checked once every template is read.
     facts: List<checked::FactsId> = List<checked::FactsId>.new(),
+    /// Reading the installed std prefix's form (`read_prefix_function`).
+    form: ?ImageForm = null,
+}
+
+/// The installed std prefix's form of the same rows: an object is named by its
+/// offset in the objects, an item run is written in place, and a source or C
+/// prototype is bound by one word to a file of `std`.
+struct ImageForm {
+    /// Each offset seen, by the ordinal it is read as, and back.
+    ordinals: Map<u32, u32> = Map<u32, u32>.new(),
+    offsets: List<u32> = List<u32>.new(),
+    /// For each file of `std`, the module's C table its prototypes are bound in.
+    c_tables: List<?u32> = List<?u32>.new(),
 }
 
 /// Read `core-N.ksc`. A malformed file, including a fact template or
@@ -177,6 +191,96 @@ pub fn read_checked_image(bytes: own String) CheckedImage!WireError {
     return CheckedImage{ module: own r.m, passed: own passed }
 }
 
+/// A function of the installed std prefix as a check that demanded it loads
+/// it, before the check specializes it.
+pub struct PrefixRead {
+    pub function: checked::Function,
+    /// The function slots its body calls, which the check reaches next.
+    pub calls: List<u32> = List<u32>.new(),
+    /// The generic functions and types its body uses, which the check's
+    /// specialization rewrites to their instances.
+    pub generic_uses: u32 = 0,
+    /// Its calls written with type arguments, which the check's
+    /// specialization rewrites to calls of the instances.
+    pub generic_calls: u32 = 0,
+}
+
+/// The installed std prefix's function as a check that demanded it loads it,
+/// read into `m`: its stub row `stub`, with the body of its template row
+/// `template` (a `?Template`) when it has one. `objects` are the prefix's
+/// objects (`Fixture.of_objects`); `c_tables` gives, for each file of `std`,
+/// the C table of `m` its prototypes are bound in. Of the template's other
+/// fields, its calls and the count of its generic uses are read.
+pub fn read_prefix_function(
+    m: mut checked::Module,
+    objects: Fixture,
+    stub: []u8,
+    template: []u8,
+    c_tables: []?u32,
+) PrefixRead!WireError {
+    var form = ImageForm{ .. }
+    for t in c_tables {
+        form.c_tables->push(t)
+    }
+    var r = Reader{ m: mem::replace(mut m, checked::Module.new()), form: own form, .. }
+    let function: PrefixRead!WireError = r->prefix_function(objects, stub, template)
+    m.* = own r.m
+    if function.error != null {
+        return function.error
+    }
+    return function
+}
+
+fn (r: mut Reader)->prefix_function(f: Fixture, stub: []u8, template: []u8) PrefixRead!WireError {
+    let first: u32 = r.m.bodies.expr_count()
+    let first_stmt: u32 = r.m.bodies.stmt_count()
+    var c = Cursor{ .. }
+    var row = PrefixRead{ function: try r->function(f, mut c, stub), .. }
+    try c.done(stub)
+    var t = Cursor{ .. }
+    if try t->flag(template) {
+        row.function.body = try r->body(f, mut t, template)
+        for _ in 0..<try t->count(template, 4) {
+            row.calls->push(try t->word(template))
+        }
+        row.generic_uses = try t->count(template, 1)
+    }
+    try r->drain(f)
+    for id in r.facts {
+        let checked_: !checked::FactError = (
+            r.m.bodies
+            .fact_rows()
+            .check_overlay(r.m.bodies.fact_rows().facts(id))
+        )
+        if checked_.error != null {
+            return WireError.BadFixture
+        }
+    }
+    for k in first..<r.m.bodies.expr_count() {
+        let e: checked::Expr = r.m.bodies.expr(checked::ExprId{ index: k })
+        match e.kind {
+            checked::ExprKind.Call => {
+                if e.kind.call.type_args.count != 0 {
+                    row.generic_calls += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    for k in first_stmt..<r.m.bodies.stmt_count() {
+        let st: checked::Stmt = r.m.bodies.stmt(checked::StmtId{ index: k })
+        match st {
+            checked::Stmt.Call => {
+                if st.call.type_args.count != 0 {
+                    row.generic_calls += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    return row
+}
+
 fn (c: Cursor).done(row: []u8) !WireError {
     if c.at != row.len() {
         return WireError.BadFixture
@@ -199,12 +303,12 @@ fn (r: mut Reader)->section_row(f: Fixture, s: usize, c: mut Cursor, b: []u8) !W
             r.m->add_prefix_type(checked::PrefixType{ slot: slot, row: row })
         }
         7 => {
-            let row: checked::Function = try r->function(f, mut c, b)
+            let row: checked::Function = try r->keyed_function(f, mut c, b)
             r.m->add_function(row)
         }
         8 => {
             let slot: u32 = try c->word(b)
-            let row: checked::Function = try r->function(f, mut c, b)
+            let row: checked::Function = try r->keyed_function(f, mut c, b)
             r.m->add_prefix_function(checked::PrefixFunction{ slot: slot, function: row })
         }
         9 => {
@@ -224,7 +328,37 @@ fn (r: mut Reader)->section_row(f: Fixture, s: usize, c: mut Cursor, b: []u8) !W
 
 fn (r: mut Reader)->object(c: mut Cursor, b: []u8, k: ObjectKind) u32!WireError {
     let ordinal: u32 = try c->word(b)
-    return try r->named(ordinal, k)
+    if r.form == null {
+        return try r->named(ordinal, k)
+    }
+    return try r->named(r->ordinal_at(ordinal), k)
+}
+
+/// The ordinal the object at `offset` of the prefix's objects is read as.
+fn (r: mut Reader)->ordinal_at(offset: u32) u32 {
+    var form: ImageForm = mem::replace(mut r.form, null) ?? ImageForm{ .. }
+    let seen: ?u32 = form.ordinals.get(offset)
+    let ordinal: u32
+    if seen != null {
+        ordinal = seen
+    } else {
+        ordinal = u32(form.offsets.len())
+        form.ordinals->put(offset, ordinal)
+        form.offsets->push(offset)
+        r.ids->push(NO_ID)
+        r.kinds->push(null)
+    }
+    r.form = own form
+    return ordinal
+}
+
+/// The fields of object `ordinal`, or null when its check does not name `key`.
+fn (r: Reader).object_of(f: Fixture, ordinal: u32, key: u64) ?[]u8!WireError in f {
+    let form: ?ImageForm = r.form
+    if form == null {
+        return try f.object(usize(ordinal), key)
+    }
+    return try f.object_at(usize(form.offsets[usize(ordinal)]), key)
 }
 
 fn (r: mut Reader)->named(ordinal: u32, k: ObjectKind) u32!WireError {
@@ -370,7 +504,7 @@ fn (r: mut Reader)->drain(f: Fixture) !WireError {
     for i < r.queue.len() {
         let next: Named = r.queue[i]
         i += 1
-        let found: ?[]u8 = try f.object(usize(next.ordinal), next.kind.key())
+        let found: ?[]u8 = try r.object_of(f, next.ordinal, next.kind.key())
         if found == null {
             return WireError.BadFixture
         }
@@ -581,6 +715,9 @@ fn (r: mut Reader)->fn_type_ref(c: mut Cursor, b: []u8) checked::FnTypeId!WireEr
 
 /// An expression item run: one object per run, read when first named.
 fn (r: mut Reader)->items(f: Fixture, c: mut Cursor, b: []u8) checked::ExprRun!WireError {
+    if r.form != null {
+        return try r->expr_list(mut c, b)
+    }
     let ordinal: u32 = try c->word(b)
     let seen: ?checked::ExprRun = r.runs.get(ordinal)
     if seen != null {
@@ -771,6 +908,21 @@ fn (r: mut Reader)->extern_types(
 
 /// A C prototype: tag 0 is bound to a C table, 1 is a standalone object.
 fn (r: mut Reader)->prototype(c: mut Cursor, b: []u8) checked::PrototypeRef!WireError {
+    let form: ?ImageForm = r.form
+    if form != null {
+        // The prefix packs a file's ordinal and the prototype's position in
+        // its table into one word.
+        let both: u32 = try c->word(b)
+        let file = usize(both & 0xffff)
+        if file >= form.c_tables.len() {
+            return WireError.BadFixture
+        }
+        let table: ?u32 = form.c_tables[file]
+        if table == null {
+            return WireError.Unsupported
+        }
+        return checked::PrototypeRef.Table{ table: table, item: both >> 16 }
+    }
     match try c->int(b, 1) {
         0 => {
             let table: u32 = try c->word(b)
@@ -1314,6 +1466,12 @@ fn (r: mut Reader)->mark_site(c: mut Cursor, b: []u8) ?checked::MarkSite!WireErr
         return null
     }
     let src: checked::SourceRef
+    if r.form != null {
+        // A file of `std`, by its ordinal.
+        src = checked::SourceRef.File{ file: try c->word(b) }
+        let at: u32 = try c->word(b)
+        return checked::MarkSite{ src: src, at: at, name: try r->text(mut c, b) }
+    }
     match try c->int(b, 1) {
         0 => src = checked::SourceRef.File{ file: try c->word(b) }
         1 => {
@@ -1441,8 +1599,15 @@ fn (r: mut Reader)->function(f: Fixture, c: mut Cursor, b: []u8) checked::Functi
         c_call_mark: c_call_mark,
         c_mark_site: c_mark_site,
         body: body,
-        key: try r->key(mut c, b),
+        ..
     }
+}
+
+/// A function row of `core-N.ksc`: the function, then its body key.
+fn (r: mut Reader)->keyed_function(f: Fixture, c: mut Cursor, b: []u8) checked::Function!WireError {
+    var row: checked::Function = try r->function(f, mut c, b)
+    row.key = try r->key(mut c, b)
+    return row
 }
 
 fn (r: mut Reader)->test_row(f: Fixture, c: mut Cursor, b: []u8) checked::Test!WireError {

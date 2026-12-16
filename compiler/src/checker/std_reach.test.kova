@@ -1,0 +1,82 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+const MODULES: [3]String = ["std", "std::serde", "std::box"]
+
+fn std_unit(name: String, module: String, text: String, io: std::Io) StdUnit {
+    var src = diag::Source.init(name.clone(), text.clone())
+    src.in_std = true
+    src.module = module.clone()
+    var diags = diag::DiagnosticList{ .. }
+    let parsed: ast::File!parser::Error = parser::parse_std(mut src, mut diags, io)
+    if parsed.error != null || diags.items.len() != 0 {
+        panic("the sample does not parse")
+    }
+    let file: ast::File = own parsed
+    return StdUnit{ src: own src, file: own file }
+}
+
+test "a line's interface and a function's header of another module wait for it" (io: std::Io) {
+    let box: StdUnit = std_unit(
+        "std/box/box.kova",
+        "std::box",
+        "import std::serde\n\npub struct Crate implements serde::Serialize {\n    n: u32 #key(\"n\"),\n}\n\npub fn (b: Crate).save(s: mut serde::Serializer) {}\n\npub fn plain() u32 {\n    return 1\n}\n",
+        io,
+    )
+    let parts: Parts = parts_of(box.file, box.src, MODULES, 2)
+    testing::expect(parts.parts.len() == 2)
+    let line: Part = parts.parts[0]
+    testing::expect(line.decl == 0 && line.entry == 0)
+    testing::expect(
+        line.needs.len() == 1 && line.needs[0].module == 1 && line.needs[0].name == "Serialize",
+    )
+    let save: Part = parts.parts[1]
+    testing::expect(save.entry == null && save.name == "save" && save.attached)
+    testing::expect(save.header.len() == 1 && save.header[0] == 1)
+    testing::expect(save.needs.len() == 1 && save.needs[0].name == "Serializer")
+    // `serde::` is written only inside parts, so the file alone reaches nothing.
+    testing::expect(parts.always.len() == 0)
+    testing::expect(line.names.len() == 1 && line.names[0] == 1)
+}
+
+test "a writer of a waiting function is the part it is written in" (io: std::Io) {
+    let box: StdUnit = std_unit(
+        "std/box/box.kova",
+        "std::box",
+        "import std::serde\n\npub fn (b: u32).save(s: mut serde::Serializer) {}\n",
+        io,
+    )
+    let user: StdUnit = std_unit(
+        "std/box/user.kova",
+        "std::box",
+        "pub fn keep(n: u32) {\n    n.save\n}\n\npub fn other(n: u32) u32 {\n    return n\n}\n",
+        io,
+    )
+    let units: List<StdUnit> = List<StdUnit>.from([own box, own user])
+    let files: List<Parts> = index(units, MODULES)
+    let writers: ?List<Writer> = files[0].parts[0].writers
+    if writers == null {
+        panic("an indexed function part has no writers")
+    }
+    // `keep` is in no part, so its use names `save` unconditionally.
+    testing::expect(writers.len() == 1 && writers[0].file == 1 && writers[0].part == null)
+    testing::expect(files[0].order.len() == 0 && files[1].first.len() == 0)
+}
+
+test "std's files are numbered by path, and each module once in file order" {
+    let files: StdFiles = StdFiles.of([
+        "testing/testing.kova",
+        "std.kova",
+        "list.kova",
+        "math/c.h",
+        "math/math.kova",
+    ])
+    testing::expect(files.len() == 4)
+    testing::expect(files.at(0).name == "std/list.kova" && files.at(0).module == "std")
+    testing::expect(files.at(1).name == "std/math/math.kova" && files.at(1).module == "std::math")
+    testing::expect(files.at(3).module == "std::testing")
+    testing::expect(files.modules().len() == 3 && files.module_index("std::testing") == 2)
+}

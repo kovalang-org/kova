@@ -35,7 +35,7 @@ while read -r source; do
 done < compiler/tests/types_slice/cases.txt
 stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
 CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" "$install/bin/kova" build compiler/tests/types_slice
-compiler/tests/types_slice/kova-out/dev/types_slice receipt "$install/bin/kova-runtime/std-prefix.image" "$work"/*/one
+compiler/tests/types_slice/kova-out/dev/types_slice receipt "$install/bin/kova-runtime/std-prefix.image" lib/std "$work"/*/one
 rm -r -- "$work"
 ```
 

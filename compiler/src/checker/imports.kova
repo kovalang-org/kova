@@ -368,15 +368,42 @@ fn sibling_import(
     return false
 }
 
-/// A declaration an import may name in place of its module, in source order.
+/// A declaration an import may name in place of its module, in source order:
+/// one of a unit's, or one of the installed library's.
 struct Member {
-    file: usize,
-    name: ast::Name,
+    /// The unit declaring it; null for one of the installed library's.
+    unit: ?usize,
+    module: ?u32,
+    test_file: bool,
+    in_std: bool,
+    name: String,
+    at: u32,
     public: bool,
     kind: String,
 }
 
-fn members_of(units: []Unit) List<Member> {
+/// Unit `k`'s declaration `name`.
+fn Member.declared(
+    u: Unit,
+    k: usize,
+    modules: Modules,
+    name: ast::Name,
+    public: bool,
+    kind: String,
+) Member {
+    return Member{
+        unit: k,
+        module: modules.of_file(u.src),
+        test_file: is_test_file(u.src.name),
+        in_std: u.src.in_std,
+        name: name.text(u.src).clone(),
+        at: name.start,
+        public: public,
+        kind: kind.clone(),
+    }
+}
+
+fn members_of(units: []Unit, modules: Modules) List<Member> {
     var out = List<Member>.new()
     for k, u in units {
         for d in u.file.decls {
@@ -384,48 +411,34 @@ fn members_of(units: []Unit) List<Member> {
                 ast::Decl.Func => {
                     if d.value.owner == null {
                         out->push(
-                            Member{
-                                file: k,
-                                name: d.value.name,
-                                public: d.value.public,
-                                kind: "function",
-                            },
+                            Member.declared(
+                                u,
+                                k,
+                                modules,
+                                d.value.name,
+                                d.value.public,
+                                "function",
+                            ),
                         )
                     }
                 }
                 ast::Decl.Struct => {
-                    out->push(
-                        Member{ file: k, name: d.value.name, public: d.value.public, kind: "type" },
-                    )
+                    out->push(Member.declared(u, k, modules, d.value.name, d.value.public, "type"))
                 }
                 ast::Decl.Enum => {
-                    out->push(
-                        Member{ file: k, name: d.value.name, public: d.value.public, kind: "type" },
-                    )
+                    out->push(Member.declared(u, k, modules, d.value.name, d.value.public, "type"))
                 }
                 ast::Decl.Interface => {
                     out->push(
-                        Member{
-                            file: k,
-                            name: d.value.name,
-                            public: d.value.public,
-                            kind: "interface",
-                        },
+                        Member.declared(u, k, modules, d.value.name, d.value.public, "interface"),
                     )
                 }
                 ast::Decl.Alias => {
-                    out->push(
-                        Member{ file: k, name: d.value.name, public: d.value.public, kind: "type" },
-                    )
+                    out->push(Member.declared(u, k, modules, d.value.name, d.value.public, "type"))
                 }
                 ast::Decl.Const => {
                     out->push(
-                        Member{
-                            file: k,
-                            name: d.value.name,
-                            public: d.value.public,
-                            kind: "constant",
-                        },
+                        Member.declared(u, k, modules, d.value.name, d.value.public, "constant"),
                     )
                 }
                 _ => {}
@@ -435,15 +448,47 @@ fn members_of(units: []Unit) List<Member> {
     return out
 }
 
+/// The declarations a repair of an import of module `m` may name: for a module of
+/// `std` with an installed library, the library's (its files are not units here);
+/// else the units'.
+fn repair_members(units: []Unit, library: ?Prefix, modules: Modules, m: u32) List<Member> {
+    if m >= modules.user || library == null {
+        return members_of(units, modules)
+    }
+    let items: List<ImportMember>!RowError = library.import_members()
+    if items.error != null {
+        panic("the installed prefix's import members are malformed")
+    }
+    let files: StdFiles = library.std_files()
+    var out = List<Member>.new()
+    for item in items {
+        let f: StdFile = files.at(usize(item.file))
+        out->push(
+            Member{
+                unit: null,
+                module: modules.of_module(f.module, true),
+                test_file: is_test_file(f.name),
+                in_std: true,
+                name: item.name.text.clone(),
+                at: item.name.start,
+                public: item.public,
+                kind: item.kind.clone(),
+            },
+        )
+    }
+    return out
+}
+
 /// Reports `imp` when it names what a module declares rather than the module, as
 /// `import std::testing::expect`, or a built-in container, as `import std::List`.
-/// Returns whether it did. The units' own declarations are the candidates; std's
-/// files of an installed prefix are not units here.
+/// Returns whether it did. The candidates are the units' declarations, and for a
+/// module of `std` with an installed library, the library's (`repair_members`).
 fn import_member(
     units: []Unit,
     k: usize,
     modules: Modules,
     rows: package::Packages,
+    library: ?Prefix,
     imp: ast::Import,
     diags: mut diag::DiagnosticList,
 ) bool {
@@ -478,22 +523,22 @@ fn import_member(
     let own_module: bool = modules.of_file(src) == m
     var kind: String = ""
     var public: bool = true
-    var at_file: usize = 0
+    var at_unit: ?usize = null
     var at: u32 = 0
     if m == ROOT_MODULE && is_std_iface(imp.path) {
         kind = "interface"
     } else {
         var found = false
-        for item in members_of(units) {
-            let item_src: diag::Source = units[item.file].src
-            if modules.of_file(item_src) != m {
+        for item in repair_members(units, library, modules, m) {
+            if item.module != m {
                 continue
             }
-            if item.name.text(item_src) == name && (item.public || own_module || !item_src.in_std) {
+            // What `std` keeps to itself is no writer's business: the import names no module.
+            if item.name == name && (item.public || own_module || !item.in_std) {
                 kind = item.kind.clone()
                 public = item.public || own_module
-                at_file = item.file
-                at = item.name.start
+                at_unit = item.unit
+                at = item.at
                 found = true
                 break
             }
@@ -552,11 +597,12 @@ fn import_member(
     let fix: String
     if public {
         fix = "${head}, and ${use}"
-    } else if units[at_file].src.in_dependency() {
+    } else if units[at_unit ?? 0].src.in_dependency() {
         // A dependency's code is its author's: the fix is what it gives.
         fix = "${head}, and use what it marks `pub`"
     } else {
-        let declared: diag::Source = units[at_file].src
+        // Only a unit's declaration is found without `pub`.
+        let declared: diag::Source = units[at_unit ?? 0].src
         fix = "${head}, ${use}, and write `pub` before its declaration, at ${declared.name}:${declared.line_col(at).line}"
     }
     report(mut diags, src, imp.start, "import-member", own message, own fix)
@@ -570,6 +616,7 @@ fn unknown_member(
     k: usize,
     modules: Modules,
     rows: package::Packages,
+    library: ?Prefix,
     imp: ast::Import,
     diags: mut diag::DiagnosticList,
 ) bool {
@@ -593,18 +640,14 @@ fn unknown_member(
     }
     let own_module: bool = modules.of_file(src) == m
     var names = List<String>.new()
-    for item in members_of(units) {
-        let item_src: diag::Source = units[item.file].src
-        if (
-            modules.of_file(item_src) != m
-            || (is_test_file(item_src.name) && !is_test_file(src.name))
-        ) {
+    for item in repair_members(units, library, modules, m) {
+        if item.module != m || (item.test_file && !is_test_file(src.name)) {
             continue
         }
         if !item.public && !own_module {
             continue
         }
-        names->push(item.name.text(item_src).clone())
+        names->push(item.name.clone())
     }
     let message: String = "`${path}` has no `${last}`"
     let fix: String
@@ -731,6 +774,7 @@ pub fn check_imports(
     k: usize,
     modules: Modules,
     request: Request,
+    library: ?Prefix,
     diags: mut diag::DiagnosticList,
 ) FileScope {
     let unit: Unit = units[k]
@@ -821,7 +865,7 @@ pub fn check_imports(
                         RejectedImport{ name: bind.clone(), handles_uses: true },
                     )
                 }
-            } else if import_member(units, k, modules, rows, imp, mut diags) {
+            } else if import_member(units, k, modules, rows, library, imp, mut diags) {
                 scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
             } else if !src.in_std && stream_import(src, imp, mut diags) {
                 removed = true
@@ -841,7 +885,9 @@ pub fn check_imports(
                         fix = "remove this line: `${by_last.path}` holds ${by_last.holds}, which only `std` imports so far, and ${by_last.instead}"
                     }
                 }
-                if fix != null || !unknown_member(units, k, modules, rows, imp, mut diags) {
+                if (
+                    fix != null || !unknown_member(units, k, modules, rows, library, imp, mut diags)
+                ) {
                     if fix == null {
                         fix = modules.near(imp.path, rows)
                     }

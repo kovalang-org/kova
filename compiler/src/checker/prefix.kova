@@ -1,43 +1,23 @@
-//! The installed std prefix's rows: its type rows and the closed indexes
-//! the type store and the name tables read through. The image is a stamped
-//! header (stamp, size, section count and one fingerprint per C module of
-//! `std`), the sections' exclusive ends, then the sections in order.
+//! The installed std prefix: the image `std_assets::PrefixImage` checked the
+//! frame and directory of, read as the checker's rows. Each section but the
+//! objects is a counted row section: its row count, each row's exclusive end,
+//! then the rows, each after an eight-byte check of its type and position.
+//! Opening checks the sections' shapes and that their counts agree, without
+//! reading a row; an image that fails is another build's, and the caller
+//! produces the library instead.
 
-pub enum PrefixSection {
-    Scopes,
-    ByName,
-    TypeByName,
-    Made,
-    Types,
-    Signatures,
-    Objects,
-}
-
-fn (s: PrefixSection).index() usize {
-    match s {
-        PrefixSection.Scopes => return 0
-        PrefixSection.ByName => return 4
-        PrefixSection.TypeByName => return 5
-        PrefixSection.Made => return 12
-        PrefixSection.Types => return 15
-        PrefixSection.Signatures => return 16
-        PrefixSection.Objects => return 20
-    }
-}
-
-const SECTIONS: usize = 22
-const STAMP: usize = 32
-const FINGERPRINT: usize = 16
-// More C modules than `std` could have: the header search stops here.
-const MOST_C_MODULES: usize = 256
+import kova_selfhost::std_assets
+import kova_selfhost::store
 
 const TYPE_INFO: String = "checker.types.TypeInfo"
 
-/// The frozen prefix. Its type rows are decoded once, when it is opened;
-/// nothing writes to it afterwards.
+/// The frozen prefix over the files of `std` it was written from. Its type
+/// rows are decoded once, when it is opened (the type store hands out views
+/// of them); every other row is decoded where it is read. Nothing writes to
+/// it afterwards.
 pub struct Prefix {
-    bytes: String,
-    sections: List<[2]usize> = List<[2]usize>.new(),
+    image: std_assets::PrefixImage,
+    files: StdFiles,
     rows: List<TypeRow> = List<TypeRow>.new(),
 }
 
@@ -46,71 +26,108 @@ fn le(bytes: []u8, at: usize) usize!RowError {
     return usize(try c->word(bytes))
 }
 
-pub fn Prefix.open(bytes: own String) Prefix!RowError {
-    var p = Prefix{ bytes: own bytes, .. }
-    let all: []u8 = p.bytes
-    if (
-        all.len() < STAMP + 8
-        || try le(all, STAMP) != all.len()
-        || try le(all, STAMP + 4) != SECTIONS
-    ) {
+/// Whether `data` is a counted row section: a count, that many ends, each
+/// past the last and the directory, the last at the section's end.
+fn row_section(data: []u8) usize!RowError {
+    if data.len() < 4 {
         return RowError.Malformed
     }
-    // The fingerprints' count is the build's; the directory's last end is
-    // the file's size, which places it.
-    var header: ?usize = null
-    for n in 0..<MOST_C_MODULES {
-        let at: usize = STAMP + 8 + n * FINGERPRINT
-        if at + 4 * SECTIONS > all.len() {
-            break
-        }
-        if (
-            try le(all, at + 4 * (SECTIONS - 1)) == all.len()
-            && try le(all, at) >= at + 4 * SECTIONS
-        ) {
-            header = at
-            break
-        }
-    }
-    if header == null {
-        return RowError.Malformed
-    }
-    var start: usize = header + 4 * SECTIONS
-    for k in 0..<SECTIONS {
-        let end: usize = try le(all, header + 4 * k)
-        if end < start || end > all.len() {
-            return RowError.Malformed
-        }
-        p.sections->push([start, end])
-        start = end
-    }
-    let n: usize = try p.count(PrefixSection.Types)
-    let key: u64 = row_kind(TYPE_INFO)
-    var rows = List<TypeRow>.new()
-    rows->reserve(n)
-    for i in 0..<n {
-        rows->push(try decode_type_row(try p.row(PrefixSection.Types, i, key), RefForm.Image))
-    }
-    p.rows = own rows
-    return p
-}
-
-pub fn (p: Prefix).section(s: PrefixSection) []u8 in p {
-    let span: [2]usize = p.sections[s.index()]
-    return p.bytes.bytes()[span[0]..<span[1]]
-}
-
-pub fn (p: Prefix).count(s: PrefixSection) usize!RowError {
-    let data: []u8 = p.section(s)
     let n: usize = try le(data, 0)
     if n > (data.len() - 4) / 12 {
+        return RowError.Malformed
+    }
+    var last: usize = 4 + 4 * n
+    for i in 0..<n {
+        let end: usize = try le(data, 4 + 4 * i)
+        if end < last + 8 {
+            return RowError.Malformed
+        }
+        last = end
+    }
+    if last != data.len() {
         return RowError.Malformed
     }
     return n
 }
 
+/// The prefix in `image`, written from `files`: refused unless every row
+/// section is whole, there is one index row, one scope row and one link row
+/// per file, one layout per type, and one stub and one template per
+/// signature.
+pub fn Prefix.open(image: own std_assets::PrefixImage, files: own StdFiles) Prefix!RowError {
+    var p = Prefix{ image: own image, files: own files, .. }
+    // Every section but the objects is a counted row section.
+    for s in std_assets::PREFIX_SECTIONS {
+        if s != std_assets::PrefixSection.Objects {
+            try row_section(p.image.section(s))
+        }
+    }
+    let n_files: usize = p.files.len()
+    let signatures: usize = try p.count(std_assets::PrefixSection.Signatures)
+    if (
+        try p.count(std_assets::PrefixSection.Indexes) != 1
+        || try p.count(std_assets::PrefixSection.Scopes) != n_files
+        || try p.count(std_assets::PrefixSection.Link) != n_files
+        || try p.count(std_assets::PrefixSection.Types)
+            != try p.count(std_assets::PrefixSection.Layouts)
+        || try p.count(std_assets::PrefixSection.Stubs) != signatures
+        || try p.count(std_assets::PrefixSection.Templates) != signatures
+    ) {
+        return RowError.Malformed
+    }
+    let n: usize = try p.count(std_assets::PrefixSection.Types)
+    let key: u64 = row_kind(TYPE_INFO)
+    var rows = List<TypeRow>.new()
+    rows->reserve(n)
+    for i in 0..<n {
+        rows->push(
+            try decode_type_row(try p.row(std_assets::PrefixSection.Types, i, key), RefForm.Image),
+        )
+    }
+    p.rows = own rows
+    return p
+}
+
+/// The prefix in `bytes`, stamped `stamp`, written from `std`'s files
+/// `paths`, each relative to `std`'s directory (`testing/testing.kova`): its
+/// `.kova` files number the prefix's files, and its `c.h` files place the
+/// frame's header fingerprints. Refused as `open` refuses, or when the frame
+/// isn't `std_assets::PrefixImage`'s.
+pub fn Prefix.read(bytes: own String, stamp: store::Key, paths: []String) Prefix!RowError {
+    let image: ?std_assets::PrefixImage = std_assets::PrefixImage.read(
+        own bytes,
+        stamp,
+        header_slots(paths),
+    )
+    if image == null {
+        return RowError.Malformed
+    }
+    return try Prefix.open(own image, StdFiles.of(paths))
+}
+
+/// The header slots of `std`'s files `paths`, each relative to `std`'s
+/// directory: one per module whose directory holds a `c.h`, in path order.
+pub fn header_slots(paths: []String) std_assets::HeaderSlots {
+    var sorted: List<String> = paths.clone()
+    sorted->sort()
+    return std_assets::HeaderSlots.of(sorted)
+}
+
+pub fn (p: Prefix).section(s: std_assets::PrefixSection) []u8 in p {
+    return p.image.section(s)
+}
+
+/// The files of `std` the prefix was written from.
+pub fn (p: Prefix).std_files() StdFiles in p {
+    return p.files
+}
+
+pub fn (p: Prefix).count(s: std_assets::PrefixSection) usize!RowError {
+    return try le(p.section(s), 0)
+}
+
 /// Row `i` of section `s`, past its check, which must name `key` when it isn't 0.
-pub fn (p: Prefix).row(s: PrefixSection, i: usize, key: u64) []u8!RowError in p {
+pub fn (p: Prefix).row(s: std_assets::PrefixSection, i: usize, key: u64) []u8!RowError in p {
     let data: []u8 = p.section(s)
     let n: usize = try p.count(s)
     if i >= n {
@@ -147,12 +164,12 @@ pub fn (p: Prefix).type_count() u32 {
 
 /// The row a key was interned at in the prefix: its bucket, decoded, compared in full.
 pub fn (p: Prefix).made(key: Made, hash: u64) ?u32!RowError {
-    let n: usize = try p.count(PrefixSection.Made)
+    let n: usize = try p.count(std_assets::PrefixSection.Made)
     if n == 0 {
         return null
     }
-    let bucket: []u8 = try p.row(PrefixSection.Made, usize(hash % u64(n)), 0)
-    let objects: []u8 = p.section(PrefixSection.Objects)
+    let bucket: []u8 = try p.row(std_assets::PrefixSection.Made, usize(hash % u64(n)), 0)
+    let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
     var c = In{ form: RefForm.Image, .. }
     for _ in 0..<try c->count(bucket) {
         let k: Made = try c->made(bucket, objects, [])
@@ -168,7 +185,7 @@ pub fn (p: Prefix).made(key: Made, hash: u64) ?u32!RowError {
 }
 
 /// The value a closed name index (`by_name`, `type_by_name`) gives `key`.
-pub fn (p: Prefix).name(s: PrefixSection, key: []u8) ?u32!RowError {
+pub fn (p: Prefix).name(s: std_assets::PrefixSection, key: []u8) ?u32!RowError {
     let n: usize = try p.count(s)
     if n == 0 {
         return null

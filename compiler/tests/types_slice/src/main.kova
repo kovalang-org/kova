@@ -13,6 +13,8 @@ import kova_selfhost::checker
 import kova_selfhost::diag
 import kova_selfhost::parser
 import kova_selfhost::seam
+import kova_selfhost::std_assets
+import kova_selfhost::store
 
 fn main(args: []String, io: std::Io) !std::IoError {
     taskgroup (io) {
@@ -20,18 +22,18 @@ fn main(args: []String, io: std::Io) !std::IoError {
     }
 }
 
-/// `types_slice receipt IMAGE DIR...` reads the installed std prefix `IMAGE`
-/// and, for each recorded check in `DIR` (`front-0.ksf`, `front-0.ksd`,
+/// `types_slice receipt IMAGE STD_DIR DIR...` reads the installed std prefix
+/// `IMAGE`, written from the `lib/std` at `STD_DIR`, and, for each recorded check in `DIR` (`front-0.ksf`, `front-0.ksd`,
 /// `front-0.tsv` and `core-0.ksc` when the check was accepted), compares the
 /// port's rows with the recorded ones.
 fn replay(args: []String, io: std::Io) !std::IoError {
-    if args.len() < 4 || args[1] != "receipt" {
-        panic("usage: types_slice receipt STD_PREFIX_IMAGE FIXTURE_DIR...")
+    if args.len() < 5 || args[1] != "receipt" {
+        panic("usage: types_slice receipt STD_PREFIX_IMAGE STD_DIR FIXTURE_DIR...")
     }
-    let image: String = try load(args[2], io)
+    let image = Installed{ bytes: try load(args[2], io), std_paths: try std_paths(args[3], io) }
     var failed = false
-    for dir in args[3..] {
-        if !try one(image, dir, io) {
+    for dir in args[4..] {
+        if !try image.one(dir, io) {
             failed = true
         }
     }
@@ -244,15 +246,44 @@ fn alias_target(ksd: seam::Fixture, field: []u8) ?checked::Type!seam::WireError 
     return checked::Type.of_word(try o->wide(body))
 }
 
-/// The installed prefix's `types` and `layouts` sections.
-struct Prefix {
-    types: [2]usize,
-    layouts: [2]usize,
+/// The installed prefix's bytes and the files of `std` it was written from,
+/// each relative to `std`'s directory.
+struct Installed {
+    bytes: String,
+    std_paths: List<String>,
 }
 
-const PREFIX_SECTIONS: usize = 22
-const PREFIX_TYPES: usize = 15
-const PREFIX_LAYOUTS: usize = 18
+fn std_paths(std_dir: String, io: std::Io) List<String>!std::IoError {
+    var walk = try fs::Walk.open(std_dir, io)
+    var out = List<String>.new()
+    for {
+        let next: ?fs::WalkEntry = try walk->next(io)
+        if next == null {
+            break
+        }
+        let e: fs::WalkEntry = own next
+        out->push(e.path.trim_prefix("${std_dir}/").clone())
+    }
+    return out
+}
+
+/// The prefix, under the stamp it carries: the stamps hash the Zig compiler's
+/// identity, which the port doesn't compute.
+fn (image: Installed).open_prefix() checker::Prefix {
+    let stamp: ?store::Key = std_assets::recorded_stamp(image.bytes)
+    if stamp == null {
+        bad("std prefix image stamp")
+    }
+    let opened: checker::Prefix!checker::RowError = checker::Prefix.read(
+        image.bytes.clone(),
+        stamp ?? [32]u8.filled(0),
+        image.std_paths,
+    )
+    if opened.error != null {
+        panic("invalid recorded rows: std prefix image")
+    }
+    return opened
+}
 
 fn word_at(bytes: []u8, at: usize) usize {
     var v: usize = 0
@@ -260,53 +291,6 @@ fn word_at(bytes: []u8, at: usize) usize {
         v |= usize(bytes[at + k]) << (8 * k)
     }
     return v
-}
-
-/// The image is a 40-byte header, a digest per C module of `std`, a
-/// directory of section ends, then the sections. The digest count is the
-/// one whose directory ends at the file's end.
-fn open_prefix(bytes: []u8) Prefix {
-    if (
-        bytes.len() < 40
-        || word_at(bytes, 32) != bytes.len()
-        || word_at(bytes, 36) != PREFIX_SECTIONS
-    ) {
-        bad("std prefix image header")
-    }
-    var found: ?usize = null
-    for m in 0..<64 {
-        let dir: usize = 40 + 16 * m
-        let payload: usize = dir + 4 * PREFIX_SECTIONS
-        if payload > bytes.len() {
-            break
-        }
-        var start: usize = payload
-        var ok = true
-        for k in 0..<PREFIX_SECTIONS {
-            let end: usize = word_at(bytes, dir + 4 * k)
-            if end < start || end > bytes.len() {
-                ok = false
-                break
-            }
-            start = end
-        }
-        if ok && start == bytes.len() {
-            if found != null {
-                bad("ambiguous std prefix directory")
-            }
-            found = dir
-        }
-    }
-    let dir: usize = found ?? 0
-    if found == null {
-        bad("std prefix directory")
-    }
-    let types_start: usize = word_at(bytes, dir + 4 * (PREFIX_TYPES - 1))
-    let layouts_start: usize = word_at(bytes, dir + 4 * (PREFIX_LAYOUTS - 1))
-    return Prefix{
-        types: [types_start, word_at(bytes, dir + 4 * PREFIX_TYPES)],
-        layouts: [layouts_start, word_at(bytes, dir + 4 * PREFIX_LAYOUTS)],
-    }
 }
 
 /// Counts of one row kind: recorded, matched, skipped and unmatched.
@@ -360,7 +344,7 @@ struct Outcome {
     ok: bool,
 }
 
-fn one(image: String, dir: String, io: std::Io) bool!std::IoError {
+fn (image: Installed).one(dir: String, io: std::Io) bool!std::IoError {
     let core_path: String = "${dir}/core-0.ksc"
     let core: ?String
     if try exists(core_path, io) {
@@ -374,7 +358,7 @@ fn one(image: String, dir: String, io: std::Io) bool!std::IoError {
         core: own core,
         diagnostics: try load("${dir}/front-0.tsv", io),
     }
-    let out: Outcome!seam::WireError = receipt(image, inputs, io)
+    let out: Outcome!seam::WireError = image.receipt(inputs, io)
     if out.error != null {
         bad(dir)
         return false
@@ -383,7 +367,7 @@ fn one(image: String, dir: String, io: std::Io) bool!std::IoError {
     return out.ok
 }
 
-fn receipt(image: String, inputs: Inputs, io: std::Io) Outcome!seam::WireError {
+fn (image: Installed).receipt(inputs: Inputs, io: std::Io) Outcome!seam::WireError {
     let front: seam::Front = try seam::read_front(inputs.front.clone())
     let ksd: seam::Fixture = try seam::Fixture.open(inputs.declarations.clone(), "KSD\x03")
     let info_fields: List<seam::FieldShape> = seam::type_info_fields()
@@ -394,16 +378,11 @@ fn receipt(image: String, inputs: Inputs, io: std::Io) Outcome!seam::WireError {
     // The table: the prefix's rows, then the package's, made by the store
     // as declaration collection made them, then given their recorded
     // columns: the store's plainness reads their fields and held cache.
-    let prefix: Prefix = open_prefix(image)
-    let types_data: []u8 = image.bytes()[prefix.types[0]..<prefix.types[1]]
-    let layouts_data: []u8 = image.bytes()[prefix.layouts[0]..<prefix.layouts[1]]
+    let prefix: checker::Prefix = image.open_prefix()
+    let types_data: []u8 = prefix.section(std_assets::PrefixSection.Types)
+    let layouts_data: []u8 = prefix.section(std_assets::PrefixSection.Layouts)
     let n_prefix: usize = try seam::section_rows(types_data)
-    let installed: checker::Prefix!checker::RowError = checker::Prefix.open(image.clone())
-    if installed.error != null {
-        bad("std prefix image")
-        return seam::WireError.BadFixture
-    }
-    var store = checker::TypeStore.new(own installed)
+    var store = checker::TypeStore.new(image.open_prefix())
     if usize(store.frozen_len()) != n_prefix {
         bad("std prefix rows")
     }

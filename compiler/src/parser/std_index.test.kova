@@ -191,3 +191,77 @@ test "reading a deferred body preserves the header and appends to its arena and 
         _ => panic("expected a function")
     }
 }
+
+fn sample() Entry {
+    var uses = List<ast::NameUse>.new()
+    uses->push(ast::NameUse{ decl: 0, kind: ast::NameUseKind.Member, name: "push", .. })
+    uses->push(
+        ast::NameUse{ decl: 2, kind: ast::NameUseKind.Path, name: "expect", prefix: "testing" },
+    )
+    var qualified = List<ast::Qualified>.new()
+    qualified->push(ast::Qualified{ at: 40, module: "testing", .. })
+    return Entry{
+        skips: List<[2]u32>.from([[8, 30], [52, 90]]),
+        qualified: own qualified,
+        identifiers: List<[2]u32>.from([[3, 5], [44, 50]]),
+        uses_c: true,
+        names_lanes: false,
+        uses: own uses,
+        ..
+    }
+}
+
+test "an index encodes and decodes to the same bytes, with and without digests" {
+    var digested: Entry = sample()
+    digested.digests = ast::Digests{
+        exterior: [16]u8.filled(7),
+        bodies: List<[16]u8>.from([[16]u8.filled(1), [16]u8.filled(2)]),
+    }
+    let entries: List<?Entry> = List<?Entry>.from([sample(), null, own digested])
+    let bytes: List<u8> = encode(entries)
+    var again = List<?Entry>.new()
+    for k in 0..<3 {
+        let read: ?Entry!IndexError = decode(bytes, k, true)
+        if read.error != null {
+            panic("a written index is refused")
+        }
+        again->push(own read)
+    }
+    testing::expect(again[1] == null)
+    testing::expect(encode(again) == bytes)
+    // Without identifiers, the list is left unread.
+    let lean: ?Entry!IndexError = decode(bytes, 0, false)
+    if lean.error != null || lean == null {
+        panic("a written index is refused")
+    }
+    testing::expect(lean.identifiers.len() == 0)
+    testing::expect(lean.uses.len() == 2 && lean.uses[1].prefix == "testing")
+}
+
+test "one file's index fits its room or is none, and says whether it lists identifiers" {
+    let whole: ?List<u8> = sample().encode_one(1000)
+    if whole == null {
+        panic("a small index doesn't fit")
+    }
+    let fits: List<u8> = own whole
+    testing::expect(sample().encode_one(fits.len() - 1) == null)
+    testing::expect(!unlisted(fits))
+    var bare: Entry = sample()
+    bare.unlisted = true
+    let without: List<u8> = bare.encode_one(1000) ?? List<u8>.new()
+    testing::expect(unlisted(without))
+    // A build that collects identifiers reads such a file whole.
+    let read: ?Entry!IndexError = decode(without, 0, true)
+    testing::expect(read.error == null && read == null)
+}
+
+test "a damaged index is refused" {
+    let bytes: List<u8> = encode(List<?Entry>.from([sample()]))
+    testing::expect(decode(bytes[..<(bytes.len() - 3)], 0, true).error != null)
+    testing::expect(decode(bytes, 1, true).error != null)
+    var past = List<u8>.new()
+    past->append(bytes[0..])
+    past[4] = 0xff
+    past[5] = 0xff
+    testing::expect(decode(past, 0, true).error != null)
+}

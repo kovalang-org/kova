@@ -1,6 +1,7 @@
 //! Per-file index of deferred bodies and the names that affect their reach.
 //! The same index can describe std source or a package file.
 
+import std
 import kova_selfhost::ast
 import kova_selfhost::diag
 
@@ -149,4 +150,263 @@ fn (_: mut Collect)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
 
 fn (_: mut Collect)->loop(_: ast::For, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
+}
+
+// The encoding a build writes and a check reads: the count of files, then
+// each file's offset in the data, `NO_ENTRY` for one with no index; each
+// file its flags, its skips, its names before `::`, identifiers and uses,
+// each list its count first, then its digests when it has them.
+// Little-endian; a text is its length, a `u32`, then its bytes.
+
+const NO_ENTRY: u32 = 0xffffffff
+const USES_C: u8 = 1
+const NAMES_LANES: u8 = 2
+const DIGESTS: u8 = 4
+const UNLISTED: u8 = 8
+
+/// An encoding that doesn't decode as an index.
+pub enum IndexError implements std::Error, std::Equality {
+    Malformed,
+}
+
+fn put_word(out: mut List<u8>, v: u32) {
+    out->append(u32.to_little_endian(v))
+}
+
+fn put_text(out: mut List<u8>, s: String) {
+    put_word(mut out, u32(s.len()))
+    out->append(s)
+}
+
+fn put_spans(out: mut List<u8>, spans: [][2]u32) {
+    put_word(mut out, u32(spans.len()))
+    for s in spans {
+        put_word(mut out, s[0])
+        put_word(mut out, s[1])
+    }
+}
+
+/// The index of each file, null for one read whole.
+pub fn encode(entries: []?Entry) List<u8> {
+    var out = List<u8>.new()
+    put_word(mut out, u32(entries.len()))
+    let table: usize = out.len()
+    for _ in entries {
+        put_word(mut out, 0)
+    }
+    for k, entry in entries {
+        let at: u32
+        if entry == null {
+            at = NO_ENTRY
+        } else {
+            at = u32(out.len())
+        }
+        let w: [4]u8 = u32.to_little_endian(at)
+        for i in 0..<4 {
+            out[table + 4 * k + i] = w[i]
+        }
+        if entry != null {
+            put_entry(mut out, entry)
+        }
+    }
+    return out
+}
+
+/// One package file's index, when it takes at most `room` bytes: one that
+/// doesn't fit leaves the file to a whole read.
+pub fn (entry: Entry).encode_one(room: usize) ?List<u8> {
+    var out = List<u8>.new()
+    put_word(mut out, 1)
+    put_word(mut out, 8)
+    put_entry(mut out, entry)
+    if out.len() > room {
+        return null
+    }
+    return out
+}
+
+fn put_entry(out: mut List<u8>, e: Entry) {
+    var flags: u8 = 0
+    if e.uses_c {
+        flags |= USES_C
+    }
+    if e.names_lanes {
+        flags |= NAMES_LANES
+    }
+    if e.digests != null {
+        flags |= DIGESTS
+    }
+    if e.unlisted {
+        flags |= UNLISTED
+    }
+    out->push(flags)
+    put_spans(mut out, e.skips)
+    put_word(mut out, u32(e.qualified.len()))
+    for q in e.qualified {
+        put_word(mut out, q.at)
+        put_text(mut out, q.module)
+    }
+    put_spans(mut out, e.identifiers)
+    put_word(mut out, u32(e.uses.len()))
+    for u in e.uses {
+        put_word(mut out, u.decl)
+        out->push(use_kind_byte(u.kind))
+        put_text(mut out, u.name)
+        put_text(mut out, u.prefix)
+    }
+    let digests: ?ast::Digests = e.digests
+    if digests != null {
+        out->append(digests.exterior)
+        put_word(mut out, u32(digests.bodies.len()))
+        for b in digests.bodies {
+            out->append(b)
+        }
+    }
+}
+
+fn use_kind_byte(k: ast::NameUseKind) u8 {
+    match k {
+        ast::NameUseKind.Member => return 0
+        ast::NameUseKind.Bare => return 1
+        ast::NameUseKind.Path => return 2
+    }
+}
+
+/// Whether one file's index (`encode_one`) was made without the identifier list.
+pub fn unlisted(data: []u8) bool {
+    if data.len() < 9 {
+        return false
+    }
+    let at = usize(u32.from_little_endian(data[4..<8]))
+    return at < data.len() && (data[at] & UNLISTED) != 0
+}
+
+/// A read position in an encoded index.
+struct Reading {
+    at: usize,
+}
+
+fn (r: mut Reading)->word(data: []u8) u32!IndexError {
+    if data.len() - r.at < 4 || r.at > data.len() {
+        return IndexError.Malformed
+    }
+    let v: u32 = u32.from_little_endian(data[r.at..<(r.at + 4)])
+    r.at += 4
+    return v
+}
+
+fn (r: mut Reading)->byte(data: []u8) u8!IndexError {
+    if r.at >= data.len() {
+        return IndexError.Malformed
+    }
+    r.at += 1
+    return data[r.at - 1]
+}
+
+fn (r: mut Reading)->text(data: []u8) String!IndexError {
+    let n = usize(try r->word(data))
+    if data.len() - r.at < n {
+        return IndexError.Malformed
+    }
+    r.at += n
+    var out = List<u8>.new()
+    out->append(data[(r.at - n)..<r.at])
+    return String.from(own out)
+}
+
+fn (r: mut Reading)->spans(data: []u8, keep: bool) List<[2]u32>!IndexError {
+    let n = usize(try r->word(data))
+    if n > (data.len() - r.at) / 8 {
+        return IndexError.Malformed
+    }
+    var out = List<[2]u32>.new()
+    if !keep {
+        r.at += 8 * n
+        return out
+    }
+    out->reserve(n)
+    for _ in 0..<n {
+        let start: u32 = try r->word(data)
+        out->push([start, try r->word(data)])
+    }
+    return out
+}
+
+/// The index of file `k` in `data` (`encode`). With `identifiers`, a build
+/// that collects identifiers, an index made without them is none, and the
+/// file is read whole; without, the identifier list is left unread.
+pub fn decode(data: []u8, k: usize, identifiers: bool) ?Entry!IndexError {
+    var r = Reading{ at: 0 }
+    if k >= usize(try r->word(data)) {
+        return IndexError.Malformed
+    }
+    r.at = 4 + 4 * k
+    let at: u32 = try r->word(data)
+    if at == NO_ENTRY {
+        return null
+    }
+    r.at = usize(at)
+    let flags: u8 = try r->byte(data)
+    if (flags & UNLISTED) != 0 && identifiers {
+        return null
+    }
+    let skips: List<[2]u32> = try r->spans(data, true)
+    var qualified = List<ast::Qualified>.new()
+    for _ in 0..<try r->word(data) {
+        let q_at: u32 = try r->word(data)
+        qualified->push(ast::Qualified{ at: q_at, module: try r->text(data), .. })
+    }
+    let ids: List<[2]u32> = try r->spans(data, identifiers)
+    var uses = List<ast::NameUse>.new()
+    for _ in 0..<try r->word(data) {
+        let decl: u32 = try r->word(data)
+        let kind: ast::NameUseKind
+        match try r->byte(data) {
+            0 => kind = ast::NameUseKind.Member
+            1 => kind = ast::NameUseKind.Bare
+            2 => kind = ast::NameUseKind.Path
+            _ => return IndexError.Malformed
+        }
+        let name: String = try r->text(data)
+        uses->push(
+            ast::NameUse{ decl: decl, kind: kind, name: own name, prefix: try r->text(data) },
+        )
+    }
+    let digests: ?ast::Digests
+    if (flags & DIGESTS) != 0 {
+        if data.len() - r.at < 16 {
+            return IndexError.Malformed
+        }
+        var exterior = [16]u8.filled(0)
+        for i in 0..<16 {
+            exterior[i] = data[r.at + i]
+        }
+        r.at += 16
+        let n = usize(try r->word(data))
+        if n > (data.len() - r.at) / 16 {
+            return IndexError.Malformed
+        }
+        var bodies = List<[16]u8>.new()
+        for _ in 0..<n {
+            var b = [16]u8.filled(0)
+            for i in 0..<16 {
+                b[i] = data[r.at + i]
+            }
+            r.at += 16
+            bodies->push(b)
+        }
+        digests = ast::Digests{ exterior: exterior, bodies: own bodies }
+    } else {
+        digests = null
+    }
+    return Entry{
+        skips: own skips,
+        qualified: own qualified,
+        identifiers: own ids,
+        uses_c: (flags & USES_C) != 0,
+        names_lanes: (flags & NAMES_LANES) != 0,
+        uses: own uses,
+        digests: own digests,
+        ..
+    }
 }

@@ -12,6 +12,8 @@ import kova_selfhost::checker
 import kova_selfhost::diag
 import kova_selfhost::parser
 import kova_selfhost::seam
+import kova_selfhost::std_assets
+import kova_selfhost::store
 
 fn main(args: []String, io: std::Io) !std::IoError {
     taskgroup (io) {
@@ -21,15 +23,17 @@ fn main(args: []String, io: std::Io) !std::IoError {
 
 const TYPE_INFO: String = "checker.types.TypeInfo"
 
-/// `symbols IMAGE DIR...`: `IMAGE` is the install's `std-prefix.image`;
-/// each `DIR` one recorded check (`front-0.ksf`, `front-0.ksd`).
+/// `symbols IMAGE STD_DIR DIR...`: `IMAGE` is the install's
+/// `std-prefix.image`, `STD_DIR` the `lib/std` it was written from; each
+/// `DIR` one recorded check (`front-0.ksf`, `front-0.ksd`).
 fn run(args: []String, io: std::Io) !std::IoError {
-    if args.len() < 3 {
-        panic("usage: symbols STD_PREFIX_IMAGE FIXTURE_DIR...")
+    if args.len() < 4 {
+        panic("usage: symbols STD_PREFIX_IMAGE STD_DIR FIXTURE_DIR...")
     }
-    var failed: bool = !try round_trip(args[1], io)
-    for dir in args[2..] {
-        let ok: bool = try one(args[1], dir, io)
+    let std_dir: String = args[2]
+    var failed: bool = !try round_trip(args[1], std_dir, io)
+    for dir in args[3..] {
+        let ok: bool = try one(args[1], std_dir, dir, io)
         failed = failed || !ok
     }
     if failed {
@@ -42,8 +46,34 @@ fn load(path: String, io: std::Io) String!std::IoError {
     return try input->read_all(usize(u32.MAX), io)
 }
 
-fn open_prefix(path: String, io: std::Io) checker::Prefix!std::IoError {
-    let opened: checker::Prefix!checker::RowError = checker::Prefix.open(try load(path, io))
+/// std's files under `std_dir`, each relative to it, as the image numbers them.
+fn std_paths(std_dir: String, io: std::Io) List<String>!std::IoError {
+    var walk = try fs::Walk.open(std_dir, io)
+    var out = List<String>.new()
+    for {
+        let next: ?fs::WalkEntry = try walk->next(io)
+        if next == null {
+            break
+        }
+        let e: fs::WalkEntry = own next
+        out->push(e.path.trim_prefix("${std_dir}/").clone())
+    }
+    return out
+}
+
+/// The installed prefix, under the stamp it carries: the stamps hash the Zig
+/// compiler's identity, which the port doesn't compute.
+fn open_prefix(path: String, std_dir: String, io: std::Io) checker::Prefix!std::IoError {
+    let bytes: String = try load(path, io)
+    let stamp: ?store::Key = std_assets::recorded_stamp(bytes)
+    if stamp == null {
+        panic("${path}: not a std prefix image")
+    }
+    let opened: checker::Prefix!checker::RowError = checker::Prefix.read(
+        own bytes,
+        stamp,
+        try std_paths(std_dir, io),
+    )
     if opened.error != null {
         panic("${path}: not a std prefix image")
     }
@@ -688,13 +718,13 @@ fn check_lookup(
 
 /// The installed prefix's rows decode and encode back to their bytes. The
 /// prefix is the same for every capture, so this runs once.
-fn round_trip(image: String, io: std::Io) bool!std::IoError {
-    let prefix: checker::Prefix = try open_prefix(image, io)
+fn round_trip(image: String, std_dir: String, io: std::Io) bool!std::IoError {
+    let prefix: checker::Prefix = try open_prefix(image, std_dir, io)
     var trip = Tally{ .. }
     var image_out = checker::Out{ form: checker::RefForm.Image, .. }
     let type_key: u64 = checker::row_kind(TYPE_INFO)
     for i in 0..<prefix.types().len() {
-        let row: []u8!checker::RowError = prefix.row(checker::PrefixSection.Types, i, type_key)
+        let row: []u8!checker::RowError = prefix.row(std_assets::PrefixSection.Types, i, type_key)
         if row.error != null {
             trip->miss("prefix row ${i}")
             continue
@@ -709,7 +739,7 @@ fn round_trip(image: String, io: std::Io) bool!std::IoError {
     return trip.unmatched == 0
 }
 
-fn one(image: String, dir: String, io: std::Io) bool!std::IoError {
+fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoError {
     let request: seam::Recorded!seam::WireError = seam::read_request(
         try load("${dir}/front-0.ksf", io),
     )
@@ -771,11 +801,11 @@ fn one(image: String, dir: String, io: std::Io) bool!std::IoError {
         files->push(row.scope.clone())
     }
 
-    let prefix: checker::Prefix = try open_prefix(image, io)
+    let prefix: checker::Prefix = try open_prefix(image, std_dir, io)
     let point: usize = rec.ready_point(prefix.type_count(), headers(d, srcs))
 
     // Declaration collection's rows, made with no job open.
-    var direct = checker::TypeStore.new(try open_prefix(image, io))
+    var direct = checker::TypeStore.new(try open_prefix(image, std_dir, io))
     var rows = Tally{ .. }
     let direct_left: ?String = replay_phases(mut direct, rec, 0, point)
     if direct_left == null {
@@ -788,7 +818,7 @@ fn one(image: String, dir: String, io: std::Io) bool!std::IoError {
 
     // The same after the rows up to the first made one: a speculative job
     // first, which must leave the store as it was, then one that publishes.
-    var store = checker::TypeStore.new(try open_prefix(image, io))
+    var store = checker::TypeStore.new(try open_prefix(image, std_dir, io))
     let split: usize = rec.first_made(store.frozen_len())
     var control = Tally{ .. }
     store.ready = false
@@ -864,7 +894,7 @@ fn one(image: String, dir: String, io: std::Io) bool!std::IoError {
     // Names: the first declaration of each type name wins; each written
     // parameter or result type that is a plain name resolves through its
     // file's scope to the recorded type.
-    var types = checker::Names.over(checker::PrefixSection.TypeByName)
+    var types = checker::Names.over(std_assets::PrefixSection.TypeByName)
     var names = Tally{ .. }
     let frozen: u32 = store.frozen_len()
     for k in 0..<rec.rows.len() {
