@@ -48,7 +48,7 @@ def checker_lanes(path):
 
 
 def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False, pack=False,
-        link_refused=False, no_prefix=False):
+        link_refused=False, no_prefix=False, plan_refused=False):
     work.mkdir()
     target = source.name
     # Apple's linker otherwise hashes its input objects' modification times
@@ -127,11 +127,11 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
             result = command(side, cmd, *flags, target, extra=extra)
         outcome = result.returncode, result.stdout, result.stderr
         if name == 'plain':
-            if result.returncode != (invalid or link_refused):
+            if result.returncode != (invalid or link_refused or plan_refused):
                 raise ValueError(f'{source}: {result.returncode}\n{result.stdout!r}\n{result.stderr!r}')
             plain = outcome
             products = []
-            if not invalid and not link_refused:
+            if not invalid and not link_refused and not plan_refused:
                 products = [Path(line) for line in result.stdout.decode().splitlines()]
                 for i, product in enumerate(products):
                     shutil.copy2(side.cwd / product, receipt / f'product-{i}')
@@ -162,7 +162,15 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
             raise ValueError(got.stderr.decode())
         equal(front.with_suffix('.tsv').read_bytes(), got.stdout)
         equal(lane, body.read_bytes())
-    if not invalid:
+    if plan_refused:
+        # Core's plan refused the build: its receipt ends at the first gap,
+        # and no later seam was reached. The core replay stops at that gap
+        # without recording it, so the capture itself is the receipt.
+        if b'\ngap\t' not in (expected / 'graphs.tsv').read_bytes():
+            raise ValueError('the plan recorded no gap')
+        if any(expected.glob('mir-*.ksm')) or any(expected.glob('link-*.ksl')):
+            raise ValueError('a refused plan reached a later seam')
+    elif not invalid:
         warm_args = [expected / name for name in ('warm-0.ksw', 'front-0.ksf', 'front-0.ksd')] if warm else []
         ok(command(side, '--internal-replay-core', expected / 'core-0.ksc', *warm_args,
                    extra=observe(receipt) | {'KOVA_INTERNAL_SEAM_FIXTURES': str(receipt)}), 'core replay')
@@ -341,6 +349,7 @@ def arguments():
     parser.add_argument('--budget', action='store_true', help='require release splices past the growth budget')
     parser.add_argument('--pack', action='store_true', help='use the installed std packs and require packed fragments')
     parser.add_argument('--link-refused', action='store_true', help='expect the system C link to refuse the build')
+    parser.add_argument('--plan-refused', action='store_true', help="expect core's plan to refuse the build at a gap")
     parser.add_argument('--no-prefix', action='store_true',
                         help="produce std's declarations from source, not from the installed image")
     parser.add_argument('--lease', type=int, action='append', default=[], help=argparse.SUPPRESS)
@@ -354,6 +363,8 @@ def main():
         parser.error('give KOVA SOURCE WORK, or SOURCE WORK with --main')
     if args.link_refused and (args.invalid or args.warm):
         parser.error('--link-refused requires a build that reaches the link')
+    if args.plan_refused and (args.invalid or args.warm or args.link_refused or args.pack):
+        parser.error('--plan-refused requires a build that reaches core planning, and no other expectation')
     if args.warm and (args.release or args.invalid):
         parser.error('--warm requires a successful development program')
     if args.pack and (args.release or args.invalid):
@@ -369,7 +380,7 @@ def main():
     # A store capture's worker holds the store's locks until it and its commands exit.
     oracle.CAPTURE_FDS = tuple(args.lease)
     run(compiler[0].resolve(), source.resolve(), work.resolve(), args.release, args.invalid, args.warm,
-        args.archive, args.out_of_line, args.budget, args.pack, args.link_refused, args.no_prefix)
+        args.archive, args.out_of_line, args.budget, args.pack, args.link_refused, args.no_prefix, args.plan_refused)
 
 
 if __name__ == '__main__':

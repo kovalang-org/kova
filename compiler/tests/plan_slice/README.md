@@ -1,0 +1,20 @@
+# Planning a recorded image
+
+`plan_slice receipt DIR...` reads, from each capture directory, the checked image (`core-0.ksc`) and the core graph receipt (`graphs.tsv` with its `graphs.rows`). It plans the image with `core::Plan` and compares every plan row of lane 0 with the recorded one, in order: the lane header, roots, entries, call edges and private bindings, or the first gap of a refused plan. A row's text is compared as written up to its digest; the digest is compared through the value in its `graphs.rows` frame, which the port writes in the same neutral form.
+
+Each recorded plan row is counted once: equal, different, unmatched (one side has a row the other doesn't), or skipped. A capture is skipped whole, with the reason `core::PlanForm` gives, when its image needs a form the port doesn't plan yet: every row of a plan depends on the order discovery requests entries in, so no row of such an image can be checked alone. The receipt fails unless no row differs or is unmatched. Set `KOVA_SLICE_VERBOSE=1` to name the function where planning stopped.
+
+The port plans program images whose `main` takes nothing and returns nothing or a `u8`, with values that are scalars, strings, and records and arrays held by value, and bodies of locals, assignments to locals, `if`, conditional loops, `return`, `panic`, scalar operators and conversions, filled arrays of scalars and their items, and direct calls. Every other form stops it with `PlanFault.Unported`, before any row is compared, as does a warm build (a capture with `warm-0.ksw`), whose plan reads the bodies' replayed summaries, which the port doesn't read. The lane header's text and its optimiser settings come from the recorded options as they are, so that row checks the reading of the options, not a planning decision.
+
+`receipt.toml` has `fast` run it on `input/calls.kova` and `tools/selfhost/seam_smoke.kova`, development and release, and on `input/too_large.kova`, whose plan stops at a value past the target's displacements (`seam_fixtures.py --plan-refused`). From the repository root, with `MAIN` a main commit with a stored install, `KOVA` that install's `bin/kova` and `PREFIX` its directory:
+
+```sh
+work=$(mktemp -d)
+python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/plan_slice/input/calls.kova "$work/calls"
+python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" --plan-refused compiler/tests/plan_slice/input/too_large.kova "$work/gap"
+python3 -B tools/selfhost/seam_corpus.py --main "$MAIN" "$work/corpus"
+stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
+CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$KOVA" build --release compiler/tests/plan_slice
+compiler/tests/plan_slice/kova-out/release/plan_slice receipt "$work"/{calls,gap}/one "$work"/corpus/*/one
+rm -r -- "$work"
+```

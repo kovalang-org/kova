@@ -1,0 +1,420 @@
+//! Plans recorded images and compares each plan row with the row the
+//! existing compiler wrote: its text, and the value of a digest through its
+//! neutral frame.
+
+import std
+import std::env
+import std::fs
+import std::stdout
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::seam
+import kova_selfhost::target
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn replay(args, io)
+    }
+}
+
+/// `plan_slice receipt DIR...`: each `DIR` holds one capture's `core-0.ksc`,
+/// `graphs.tsv` and `graphs.rows`. Every plan row of the capture's lane is
+/// counted once: equal, different, unmatched (one side has a row the other
+/// doesn't), or skipped with the reason this port doesn't plan its image.
+/// The receipt fails when a row differs or is unmatched.
+fn replay(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || args[1] != "receipt" {
+        panic("usage: plan_slice receipt CAPTURE_DIR...")
+    }
+    var plan = core::Plan.new()
+    var total = Tally{ .. }
+    for dir in args[2..] {
+        var tally = Tally{ .. }
+        try one(mut plan, dir, mut tally, io)
+        try stdout::print("${dir}: ${tally.line()}\n", io)
+        total->add(tally)
+    }
+    try stdout::print("total: ${total.line()}\n", io)
+    if total.differ + total.unmatched != 0 {
+        panic("receipt differs: ${total.differ + total.unmatched} differing or unmatched")
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// What became of the recorded plan rows.
+struct Tally {
+    rows: usize = 0,
+    equal: usize = 0,
+    differ: usize = 0,
+    unmatched: usize = 0,
+    skipped: List<Reason> = List<Reason>.new(),
+}
+
+struct Reason {
+    why: String,
+    count: usize,
+}
+
+fn (t: mut Tally)->skip(why: String, count: usize) {
+    for k in 0..<t.skipped.len() {
+        if t.skipped[k].why == why {
+            t.skipped[k].count += count
+            return
+        }
+    }
+    t.skipped->push(Reason{ why: why.clone(), count: count })
+}
+
+fn (t: Tally).line() String {
+    var skips: usize = 0
+    for r in t.skipped {
+        skips += r.count
+    }
+    var out = "${t.rows} plan rows: ${t.equal} equal, ${t.differ} differ, ${t.unmatched} unmatched, ${skips} skipped"
+    if t.skipped.len() != 0 {
+        out->append(" (")
+        for k, r in t.skipped {
+            if k != 0 {
+                out->append("; ")
+            }
+            out->append("${r.count} ${r.why}")
+        }
+        out->append(")")
+    }
+    return out
+}
+
+fn (t: mut Tally)->add(other: Tally) {
+    t.rows += other.rows
+    t.equal += other.equal
+    t.differ += other.differ
+    t.unmatched += other.unmatched
+    for r in other.skipped {
+        t->skip(r.why, r.count)
+    }
+}
+
+/// The receipt's plan row kinds; every other row is a graph or a later
+/// stage's.
+fn plan_kind(kind: String) bool {
+    match kind {
+        "lane",
+        "plan-constant",
+        "root",
+        "entry",
+        "edge",
+        "closure",
+        "import",
+        "export",
+        "callback",
+        "outline",
+        "recipe",
+        "key-recipe",
+        "clone-recipe",
+        "display-recipe",
+        "visit-recipe",
+        "cleanup-recipe",
+        "task-recipe",
+        "witness-recipe",
+        "witness-method",
+        "binding",
+        "witness-slots",
+        "gap" => return true
+        _ => return false
+    }
+}
+
+/// A recorded plan row: its line, and its frame's bytes when its last field
+/// is a digest.
+struct Recorded {
+    line: String,
+    ordinal: u32,
+}
+
+/// The frame ordinal of a lane header.
+const LANE_ORDINAL: u32 = u32.MAX
+
+/// The kind-2 frames of `graphs.rows` (`CGI3`), by receipt ordinal in lane 0.
+struct Frames {
+    bytes: String,
+    at: Map<u32, [2]usize> = Map<u32, [2]usize>.new(),
+}
+
+fn word(bytes: []u8, at: usize) u32 {
+    if at + 4 > bytes.len() {
+        panic("truncated graph rows")
+    }
+    return (
+        u32(bytes[at])
+        | (u32(bytes[at + 1]) << 8)
+        | (u32(bytes[at + 2]) << 16)
+        | (u32(bytes[at + 3]) << 24)
+    )
+}
+
+fn read_frames(bytes: own String) Frames {
+    var f = Frames{ bytes: own bytes, .. }
+    let all: []u8 = f.bytes
+    if all.len() < 4 || all[0..<4] != "CGI3".bytes() {
+        panic("graph rows are not CGI3")
+    }
+    var at: usize = 4
+    for {
+        let size = usize(word(all, at))
+        if size == 0 {
+            break
+        }
+        let lane: u32 = word(all, at + 4)
+        let ordinal: u32 = word(all, at + 8)
+        let kind: u32 = word(all, at + 12)
+        let part = usize(word(all, at + 16))
+        if lane == 0 && kind == 2 {
+            f.at->put(ordinal, [at + 20, at + 20 + part])
+        }
+        at += 4 + size
+    }
+    return f
+}
+
+fn (f: Frames).frame(ordinal: u32) ?[]u8 in f {
+    let span: ?[2]usize = f.at.get(ordinal)
+    if span == null {
+        return null
+    }
+    return f.bytes[span[0]..<span[1]]
+}
+
+/// A recorded line without its digest: the last field's 32 hex digits, and
+/// the tuple's closing parenthesis after them.
+fn without_digest(line: String) String {
+    var end: usize = line.len()
+    if end > 0 && line[end - 1] == ')' {
+        end -= 1
+    }
+    if end < 32 {
+        return line.clone()
+    }
+    return line[0..<(end - 32)].clone()
+}
+
+fn one(plan: mut core::Plan, dir: String, tally: mut Tally, io: std::Io) !std::IoError {
+    let core_path: String = "${dir}/core-0.ksc"
+    let read_options: Options = try options_of(core_path, io)
+    let options: seam::OptionsRow = read_options.row
+    let read: seam::CheckedImage!seam::WireError = seam::read_checked_image(try load(core_path, io))
+    if read.error != null {
+        panic("invalid checked image ${core_path}")
+    }
+    let image: seam::CheckedImage = own read
+    let m: checked::Module = image.module
+    var recorded = List<Recorded>.new()
+    let receipt: String = try load("${dir}/graphs.tsv", io)
+    for line in receipt.lines() {
+        let cols: List<String> = fields(line)
+        if cols.len() < 3 || !plan_kind(cols[0]) || cols[1] != "0" {
+            continue
+        }
+        let ordinal: u32
+        if cols[0] != "lane" {
+            let parsed: ?u32 = u32.parse(cols[2])
+            if parsed == null {
+                panic("invalid row in ${dir}/graphs.tsv")
+            }
+            ordinal = parsed
+        } else {
+            ordinal = LANE_ORDINAL
+        }
+        recorded->push(Recorded{ line: line.clone(), ordinal: ordinal })
+    }
+    tally.rows += recorded.len()
+    let frames: Frames = read_frames(try load("${dir}/graphs.rows", io))
+    // A warm build's plan also reads the replayed body summaries.
+    let warm: bool = try fs::stat("${dir}/warm-0.ksw", io) != null
+    let planned: !core::PlanFault = plan_image(mut plan, m, options, warm)
+    if planned.error != null {
+        match planned.error {
+            core::PlanFault.Unported => {
+                if env::get("KOVA_SLICE_VERBOSE", io) != null {
+                    let at: ?u32 = planned.error.function
+                    let name: String
+                    if at != null {
+                        name = "function ${at}"
+                    } else {
+                        name = "the image"
+                    }
+                    try stdout::print("${dir}: ${name} needs ${planned.error.form.text()}\n", io)
+                }
+                tally->skip("in images that need ${planned.error.form.text()}", recorded.len())
+                return
+            }
+            core::PlanFault.BadImage => panic("${dir}: the checked image contradicts itself")
+        }
+    }
+    var rows = List<core::PlanRow>.new()
+    let named: ?String = read_options.out_of_line
+    if named == null {
+        rows->push(lane_row(m, options, null))
+    } else {
+        rows->push(lane_row(m, options, named))
+    }
+    plan.tape(m, 0, 0, mut rows)
+    for k, row in rows {
+        if k >= recorded.len() {
+            tally.unmatched += 1
+            try stdout::print("${dir}: planned row UNMATCHED: ${row.text}\n", io)
+            continue
+        }
+        let r: Recorded = recorded[k]
+        let frame: ?List<u8> = row.frame
+        let same: bool
+        if frame == null {
+            same = r.line == row.text
+        } else {
+            let want: ?[]u8 = frames.frame(r.ordinal)
+            same = without_digest(r.line) == row.text && want != null && want == frame[0..]
+        }
+        if same {
+            tally.equal += 1
+        } else {
+            tally.differ += 1
+            try stdout::print(
+                "${dir}: row ${k} DIFFERS\n  recorded: ${r.line}\n  planned:  ${row.text}\n",
+                io,
+            )
+        }
+    }
+    for k in rows.len()..<recorded.len() {
+        tally.unmatched += 1
+        try stdout::print("${dir}: recorded row UNMATCHED: ${recorded[k].line}\n", io)
+    }
+}
+
+fn fields(line: String) List<String> {
+    var out = List<String>.new()
+    for part in line.split("\t") {
+        out->push(part.clone())
+    }
+    return out
+}
+
+/// Plan the image the way its build did: a program, with the recorded
+/// tier and optimiser settings.
+fn plan_image(
+    plan: mut core::Plan,
+    m: checked::Module,
+    o: seam::OptionsRow,
+    warm: bool,
+) !core::PlanFault {
+    if o.action == 2 || !o.program {
+        return core::PlanFault.Unported{ form: core::PlanForm.ImageKind, function: null }
+    }
+    let settings = core::PlanSettings{
+        release: o.release,
+        trace: o.trace,
+        checks: o.checks,
+        sanitizer: o.sanitizer,
+        dev_operators: (o.settings & (u32(1) << seam::DEV_OPERATORS)) != 0,
+        transport: (o.settings & (u32(1) << seam::TRANSPORT)) != 0,
+        loop_text: (o.settings & (u32(1) << seam::LOOP_TEXT)) != 0,
+        system_link: o.system_link,
+        summaries: warm,
+    }
+    try plan->program(m, settings)
+}
+
+/// The lane header: what the image was built for, and the optimiser's
+/// settings as its frame.
+fn lane_row(m: checked::Module, o: seam::OptionsRow, named: ?[]u8) core::PlanRow {
+    let arches: [2]target::Arch = [target::Arch.X8664, target::Arch.Arm64]
+    let oses: [3]target::Os = [target::Os.Linux, target::Os.Macos, target::Os.Windows]
+    let t = target::Target{ arch: arches[usize(o.arch)], os: oses[usize(o.os)] }
+    let actions: [3]String = ["build", "run", "tests"]
+    let routes: [3]String = ["hosted", "system", "written"]
+    let sanitizers: [3]String = ["none", "address", "thread"]
+    let tier: String
+    if o.release {
+        tier = "release"
+    } else {
+        tier = "dev"
+    }
+    let image: ?checked::Image = m.image
+    if image == null {
+        panic("a checked image has no image row")
+    }
+    let text = "lane\t0\t${t.name()}\t${actions[usize(o.action)]}\t${routes[usize(o.route)]}\t${tier}\t${hex(image.snapshot[0..])}\t${convention(t)}\t${o.trace}\t${o.checks}\t${sanitizers[usize(o.sanitizer)]}\t"
+    var w = List<u8>.new()
+    put(mut w, o.passes)
+    for k in 0..<seam::OPTIMISER_SETTINGS {
+        put(mut w, (o.settings >> k) & 1)
+    }
+    if named == null {
+        put(mut w, 0)
+    } else {
+        put(mut w, 1)
+        put(mut w, u32(named.len()))
+        for b in named {
+            w->push(b)
+        }
+    }
+    return core::PlanRow{ text: own text, frame: own w }
+}
+
+/// The C convention the receipt names for `t`.
+fn convention(t: target::Target) String {
+    if t.arch == target::Arch.X8664 {
+        if t.os == target::Os.Windows {
+            return "win64"
+        }
+        return "sysv"
+    }
+    if t.os == target::Os.Macos {
+        return "apple_arm64"
+    }
+    return "aapcs64"
+}
+
+fn put(out: mut List<u8>, value: u32) {
+    out->push(u8(value & 0xff))
+    out->push(u8((value >> 8) & 0xff))
+    out->push(u8((value >> 16) & 0xff))
+    out->push(u8(value >> 24))
+}
+
+fn hex(bytes: []u8) String {
+    let digits = "0123456789abcdef"
+    var out: String = ""
+    for b in bytes {
+        out->push(digits[usize(b >> 4)])
+        out->push(digits[usize(b & 15)])
+    }
+    return out
+}
+
+/// The image's planning options, read apart so the file's bytes are held
+/// once at a time, and the link names no call splices.
+struct Options {
+    row: seam::OptionsRow,
+    out_of_line: ?String,
+}
+
+fn options_of(path: String, io: std::Io) Options!std::IoError {
+    let opened: seam::Fixture!seam::WireError = seam::Fixture.open(try load(path, io), "KSC\x03")
+    if opened.error != null {
+        panic("invalid seam fixture ${path}")
+    }
+    let fixture: seam::Fixture = own opened
+    let options: seam::OptionsRow!seam::WireError = fixture.options_row()
+    let named: ?[]u8!seam::WireError = fixture.out_of_line()
+    if options.error != null || named.error != null {
+        panic("invalid options in ${path}")
+    }
+    let text: ?[]u8 = named
+    if text == null {
+        return Options{ row: options, out_of_line: null }
+    }
+    return Options{ row: options, out_of_line: String.over(text).clone() }
+}

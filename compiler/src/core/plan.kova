@@ -1,0 +1,692 @@
+//! An image's plan: the private entries its code needs, in the order
+//! discovery requests them, each entry's prototype, the direct calls between
+//! them and the first gaps that keep core from building it. Planning reads
+//! the checked image only; it emits no body.
+//!
+//! Discovery is a worklist: requesting a function appends its entry, and the
+//! loop scans each entry's body in turn, which requests the functions it
+//! calls. Every entry's body is scanned once, on one shared frame stack.
+//!
+//! This port plans the forms whose values are scalars, strings, plain
+//! records and arrays, with direct calls between them. A form outside them
+//! stops planning with `PlanFault.Unported`, which names it: the plan of
+//! such an image is not this port's to give, rather than a guess.
+
+import std
+import kova_selfhost::checked
+import kova_selfhost::work
+
+/// What planning reads of the build: its tier and optimiser policy.
+pub struct PlanSettings {
+    pub release: bool = false,
+    /// Development builds keep named trace frames.
+    pub trace: bool = false,
+    pub checks: bool = true,
+    /// `none` (0), `address` or `thread`, by their recorded tags.
+    pub sanitizer: u8 = 0,
+    /// Declared operators are entries the development pipeline inlines.
+    pub dev_operators: bool = false,
+    /// Small homes of private entries travel as lanes.
+    pub transport: bool = false,
+    /// Counted loops reuse a text scratch (`loop_text`).
+    pub loop_text: bool = false,
+    /// The program links its C with the system linker: exports get C entries.
+    pub system_link: bool = false,
+    /// A warm build passes the bodies' replayed summaries, whose calls and
+    /// recipes stand for a scan of the body.
+    pub summaries: bool = false,
+}
+
+/// One private entry: a checked function the image calls or names.
+pub struct PlanEntry {
+    /// The function's slot in the image.
+    pub function: u32,
+    /// Its prototype in `Plan.shapes`; null where it has none.
+    pub shape: ?u32 = null,
+    /// The result comes back through a home the caller passes.
+    pub result_home: bool = false,
+    /// A declared operator the development pipeline inlines.
+    pub dev_operator: bool = false,
+    /// Direct calls to it in the scanned bodies, one per call site.
+    pub calls: u32 = 0,
+    /// Reached some other way too: a root, an address, a hook, a recipe.
+    pub referenced: bool = false,
+    /// Scanning it found no gap.
+    pub covered: bool = true,
+}
+
+/// Why core can't build an image, in the words the build reports.
+pub enum GapReason implements std::Equality {
+    EntryRecipe,
+    EntrySignature,
+    BodyFactsAbsent,
+    CompilerSuppliedBody,
+    ValueFactAbsent,
+    BoundaryFactAbsent,
+    BoundaryAdjustment {
+        adjustment: checked::Adjustment,
+        role: checked::BoundaryRole,
+    },
+    /// A value past the target's 32-bit displacements.
+    ValueLimit,
+    ValueLayoutArray,
+    ValueLayoutEnum,
+    ValueLayoutRecord,
+    /// A place whose stored value has no layout.
+    ValueLayoutAddress,
+    BinaryOpcode,
+    BinaryOperandLayout,
+    CompoundAssignmentOpcode,
+    CheckedNumericConversion,
+    ArgumentLayout,
+    UnresolvedCallEntry,
+    BlockResult,
+    AggregateArrayFill,
+}
+
+/// A gap: what core can't build and where. `function` is the body it is in,
+/// null for the image as a whole; `occurrence` the site in that body's
+/// facts, null for the whole entry.
+pub struct PlanGap {
+    pub function: ?u32,
+    pub occurrence: ?checked::OccId,
+    pub reason: GapReason,
+}
+
+/// What this port does not plan yet, so it can say which image it left
+/// alone and why.
+pub enum PlanForm implements std::Equality {
+    /// A test image, a library or a build with other roots.
+    ImageKind,
+    /// `main` takes its arguments or the outside world.
+    StartupInputs,
+    /// `main` returns an error union, which startup displays.
+    StartupError,
+    /// C exports, callbacks or imports.
+    Foreign,
+    /// A function the image has no row for: an installed std body.
+    PrefixFunction,
+    /// A named type the image has no row for.
+    PrefixType,
+    /// A runtime-bound std function, a dispatch or a heap check, whose body
+    /// is a recipe.
+    RecipeEntry,
+    /// An iterator, or a signature not called by the Kova convention.
+    Signature,
+    /// A value whose layout this port does not derive.
+    Layout,
+    /// Cleanup actions, partial replacements or run effects.
+    Cleanup,
+    /// Anonymous functions, or an `in` formal.
+    Anonymous,
+    /// A statement kind this port does not scan.
+    Statement,
+    /// An expression kind this port does not scan.
+    Expression,
+    /// A call through a value, or a function-backed assignment.
+    Call,
+    /// An operand read through a projection, or a boundary with an item run.
+    Operand,
+    /// Bodies planned from their replayed summaries.
+    Summaries,
+}
+
+pub fn (f: PlanForm).text() String {
+    match f {
+        PlanForm.ImageKind => return "an image kind other than one program"
+        PlanForm.StartupInputs => return "startup inputs"
+        PlanForm.StartupError => return "a startup error"
+        PlanForm.Foreign => return "C exports, callbacks or imports"
+        PlanForm.PrefixFunction => return "a std function without a row in the image"
+        PlanForm.PrefixType => return "a std type without a row in the image"
+        PlanForm.RecipeEntry => return "an entry whose body is a recipe"
+        PlanForm.Signature => return "an iterator or foreign-convention signature"
+        PlanForm.Layout => return "a value layout not derived here"
+        PlanForm.Cleanup => return "cleanup actions or replacements"
+        PlanForm.Anonymous => return "anonymous functions or an `in` formal"
+        PlanForm.Statement => return "a statement form not scanned here"
+        PlanForm.Expression => return "an expression form not scanned here"
+        PlanForm.Call => return "a call through a value or a function-backed assignment"
+        PlanForm.Operand => return "a projected operand or an item-run boundary"
+        PlanForm.Summaries => return "replayed body summaries"
+    }
+}
+
+pub enum PlanFault implements std::Error {
+    /// The image needs a form this port does not plan; `function` is the
+    /// entry being planned, null before the first.
+    Unported {
+        form: PlanForm,
+        function: ?u32,
+    },
+    /// The checked rows contradict themselves.
+    BadImage {
+        function: ?u32,
+    },
+}
+
+/// The image's plan, reusable from one image to the next.
+pub struct Plan {
+    pub settings: PlanSettings = PlanSettings{ .. },
+    /// The roots, by function slot.
+    roots: List<u32> = List<u32>.new(),
+    entries: List<PlanEntry> = List<PlanEntry>.new(),
+    /// Entry ordinal by function slot.
+    index: Map<u32, u32> = Map<u32, u32>.new(),
+    /// Each scanned body's direct calls, as (caller, callee) entry ordinals.
+    edges: List<[2]u32> = List<[2]u32>.new(),
+    gaps: List<PlanGap> = List<PlanGap>.new(),
+    /// The entries' prototypes.
+    pub shapes: Prototypes = Prototypes{ .. },
+    /// The entry whose body is being scanned.
+    scanning: ?u32 = null,
+    /// Row positions of the image's sparse std rows, by slot.
+    prefix_functions: Map<u32, u32> = Map<u32, u32>.new(),
+    prefix_types: Map<u32, u32> = Map<u32, u32>.new(),
+    work: work::Work<ScanFrame>,
+}
+
+pub fn Plan.new() Plan {
+    return Plan{ work: work::Work<ScanFrame>.new(), .. }
+}
+
+pub fn (p: Plan).root_functions() []u32 in p {
+    return p.roots[0..]
+}
+
+pub fn (p: Plan).entry_rows() []PlanEntry in p {
+    return p.entries[0..]
+}
+
+pub fn (p: Plan).edge_rows() [][2]u32 in p {
+    return p.edges[0..]
+}
+
+pub fn (p: Plan).gap_rows() []PlanGap in p {
+    return p.gaps[0..]
+}
+
+/// The entry ordinal of a function the plan requested.
+pub fn (p: Plan).entry_of(function: u32) ?u32 {
+    return p.index.get(function)
+}
+
+/// Plan a program image: `main` is its one root.
+pub fn (p: mut Plan)->program(m: checked::Module, settings: PlanSettings) !PlanFault {
+    p->reset(m, settings)
+    if settings.summaries {
+        return PlanFault.Unported{ form: PlanForm.Summaries, function: null }
+    }
+    let image: ?checked::Image = m.image
+    if image == null {
+        return PlanFault.BadImage{ function: null }
+    }
+    let main: ?u32 = image.main
+    if main == null {
+        return PlanFault.Unported{ form: PlanForm.ImageKind, function: null }
+    }
+    p.roots->push(main)
+    let f: checked::Function = try p.function_row(m, main)
+    if f.params != 0 {
+        return PlanFault.Unported{ form: PlanForm.StartupInputs, function: main }
+    }
+    p->request(main)
+    if settings.system_link {
+        for row in m.function_rows() {
+            let exported: ?checked::Export = row.exported
+            if !row.in_std && row.reached && exported != null && exported.header {
+                return PlanFault.Unported{ form: PlanForm.Foreign, function: null }
+            }
+        }
+    }
+    let ret: ?checked::Type = f.ret
+    if ret != null && ret != checked::TYPE_U8 {
+        return PlanFault.Unported{ form: PlanForm.StartupError, function: main }
+    }
+    try p->discover(m)
+}
+
+fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
+    p.settings = settings
+    p.roots->clear()
+    p.entries->clear()
+    p.index->clear()
+    p.edges->clear()
+    p.gaps->clear()
+    p.shapes->clear()
+    p.scanning = null
+    p.prefix_functions->clear()
+    for i, row in m.prefix_function_rows() {
+        p.prefix_functions->put(row.slot, u32(i))
+    }
+    p.prefix_types->clear()
+    for i, row in m.prefix_type_rows() {
+        p.prefix_types->put(row.slot, u32(i))
+    }
+    p.work->reset(SCAN_FRAME_BYTES, SCAN_KEEP_BYTES)
+}
+
+/// The function in `slot`: a local row, or a std row the image carries.
+fn (p: Plan).function_row(m: checked::Module, slot: u32) checked::Function!PlanFault {
+    let image: ?checked::Image = m.image
+    if image == null {
+        return PlanFault.BadImage{ function: slot }
+    }
+    if slot >= image.prefix_functions {
+        let at = usize(slot - image.prefix_functions)
+        if at >= m.function_rows().len() {
+            return PlanFault.BadImage{ function: slot }
+        }
+        return m.function_rows()[at]
+    }
+    let row: ?u32 = p.prefix_functions.get(slot)
+    if row == null {
+        return PlanFault.Unported{ form: PlanForm.PrefixFunction, function: slot }
+    }
+    return m.prefix_function_rows()[usize(row)].function
+}
+
+/// The declaration of named type `index`: a local row, or a std row the
+/// image carries.
+fn (p: Plan).type_row(m: checked::Module, index: u32) checked::TypeDecl!PlanFault {
+    let image: ?checked::Image = m.image
+    if image == null {
+        return PlanFault.BadImage{ function: p.scanning_function() }
+    }
+    if index >= image.prefix_types {
+        let at = usize(index - image.prefix_types)
+        if at >= m.type_rows().len() {
+            return PlanFault.BadImage{ function: p.scanning_function() }
+        }
+        return m.type_rows()[at]
+    }
+    let row: ?u32 = p.prefix_types.get(index)
+    if row == null {
+        return p.unported(PlanForm.PrefixType)
+    }
+    return m.prefix_type_rows()[usize(row)].row
+}
+
+fn function_count(m: checked::Module) u32 {
+    let image: ?checked::Image = m.image
+    if image == null {
+        return 0
+    }
+    return image.prefix_functions + u32(m.function_rows().len())
+}
+
+fn (p: Plan).scanning_function() ?u32 {
+    let at: ?u32 = p.scanning
+    if at == null {
+        return null
+    }
+    return p.entries[usize(at)].function
+}
+
+fn (p: Plan).unported(form: PlanForm) PlanFault {
+    return PlanFault.Unported{ form: form, function: p.scanning_function() }
+}
+
+fn (p: Plan).bad() PlanFault {
+    return PlanFault.BadImage{ function: p.scanning_function() }
+}
+
+/// Request `function`'s entry for a root, an address or a recipe.
+fn (p: mut Plan)->request(function: u32) {
+    let e: u32 = p->request_entry(function)
+    p.entries[usize(e)].referenced = true
+}
+
+/// A direct call in the body being scanned.
+fn (p: mut Plan)->request_call(function: u32) {
+    let caller: ?u32 = p.scanning
+    if caller == null {
+        p->request(function)
+        return
+    }
+    let e: u32 = p->request_entry(function)
+    if p.entries[usize(e)].calls != u32.MAX {
+        p.entries[usize(e)].calls += 1
+    }
+    p.edges->push([caller, e])
+}
+
+fn (p: mut Plan)->request_entry(function: u32) u32 {
+    let known: ?u32 = p.index.get(function)
+    if known != null {
+        return known
+    }
+    let e = u32(p.entries.len())
+    p.index->put(function, e)
+    // Whether it is a declared operator is read when its body is planned:
+    // a function without a row can't say yet.
+    p.entries->push(PlanEntry{ function: function, .. })
+    return e
+}
+
+/// Plan each requested entry in request order, scanning its body; a scan
+/// requests more.
+fn (p: mut Plan)->discover(m: checked::Module) !PlanFault {
+    var i: usize = 0
+    for i < p.entries.len() {
+        p.scanning = u32(i)
+        let before: usize = p.gaps.len()
+        try p->plan_entry(m, u32(i))
+        p.entries[i].covered = before == p.gaps.len()
+        i += 1
+    }
+    p.scanning = null
+}
+
+fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
+    let slot: u32 = p.entries[usize(e)].function
+    let f: checked::Function = try p.function_row(m, slot)
+    p.entries[usize(e)].dev_operator = p.settings.dev_operators && f.declared_operator
+    if f.pack_flags != null || f.dispatch || (f.runtime != null && !f.generic) || heap_check(m, f) {
+        return p.unported(PlanForm.RecipeEntry)
+    }
+    if f.generic {
+        p->gap_entry(slot, GapReason.EntryRecipe)
+        return
+    }
+    let row: checked::Body = m.bodies.body(f.body)
+    if f.in_std && placeholder(m, row) {
+        // Its body is the compiler's; never run the placeholder.
+        p->gap_entry(slot, GapReason.CompilerSuppliedBody)
+        return
+    }
+    let at: ?checked::FactsId = row.facts
+    if at == null {
+        p->gap_entry(slot, GapReason.BodyFactsAbsent)
+        return
+    }
+    if f.iterator_ || f.reader_read != null {
+        return p.unported(PlanForm.Signature)
+    }
+    let facts: checked::Facts = m.bodies.fact_rows().facts(at)
+    let template: checked::Template = m.bodies.fact_rows().template(facts.template)
+    if template.signature.in_formal != null || row.anons.count != 0 {
+        return p.unported(PlanForm.Anonymous)
+    }
+    let ret: checked::Type = f.ret ?? checked::VOID
+    let result: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: ret, mode: template.signature.result.mode },
+    )
+    p.entries[usize(e)].result_home = result != null && result.is_home()
+    let shape: ?u32 = try p->entry_shape(m, facts, template, ret)
+    p.entries[usize(e)].shape = shape
+    if shape == null {
+        p->gap_entry(slot, GapReason.EntrySignature)
+    }
+    try p->scan(m, slot, row, facts, template, ret)
+}
+
+/// A std heap NaN check, whose body is a recipe.
+fn heap_check(m: checked::Module, f: checked::Function) bool {
+    if !f.in_std || m.text(f.file) != "std/heap.kova".bytes() {
+        return false
+    }
+    let name: []u8 = m.text(f.name)
+    return name == "check_nan_item".bytes() || name == "check_nan_items".bytes()
+}
+
+/// A std body the compiler writes: one `panic` saying so.
+fn placeholder(m: checked::Module, row: checked::Body) bool {
+    if row.stmts.count != 1 {
+        return false
+    }
+    let st: checked::Stmt = m.bodies.stmt_run(row.stmts)[0]
+    match st {
+        checked::Stmt.Panic => return m.text(st.reason) == "the compiler writes this body".bytes()
+        _ => return false
+    }
+}
+
+fn (p: mut Plan)->gap_entry(function: u32, reason: GapReason) {
+    p.gaps->push(PlanGap{ function: function, occurrence: null, reason: reason })
+}
+
+/// The private entry's lanes: a home result's address first, then each
+/// formal's lane; a lane result comes back as itself. Null where a formal
+/// or the result has no layout.
+fn (p: mut Plan)->entry_shape(
+    m: checked::Module,
+    facts: checked::Facts,
+    template: checked::Template,
+    ret: checked::Type,
+) ?u32!PlanFault {
+    let sig: checked::Signature = template.signature
+    if sig.result_role != checked::ResultRole.Returned {
+        return p.unported(PlanForm.Signature)
+    }
+    let result: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: ret, mode: sig.result.mode },
+    )
+    if result == null {
+        return null
+    }
+    match sig.convention {
+        checked::Convention.Kova => {}
+        _ => return null
+    }
+    let start = u32(p.shapes.lanes.len())
+    let home: bool = result.is_home()
+    if home {
+        p.shapes.lanes->push(Lane.Ptr)
+    }
+    for k in 0..<sig.formals.len {
+        let ty: ?checked::ValueRow = (
+            m.bodies
+            .fact_rows()
+            .value(facts, binding_occurrence(sig.formals.start + k))
+        )
+        if ty == null {
+            return p.bad()
+        }
+        let formal: ?ValueLayout = try p.value_layout(
+            m,
+            checked::ValueType{ source: ty.source, mode: ty.mode },
+        )
+        if formal == null {
+            p.shapes.lanes->keep_first(usize(start))
+            return null
+        }
+        let lane: ?Lane = formal.lane_for()
+        if lane == null {
+            p.shapes.lanes->keep_first(usize(start))
+            return null
+        }
+        p.shapes.lanes->push(lane)
+        // A transported image carries a small home formal as lanes.
+        if p.settings.transport && formal.is_home() {
+            return p.unported(PlanForm.Layout)
+        }
+    }
+    if p.settings.transport && home {
+        return p.unported(PlanForm.Layout)
+    }
+    let result_lane: ?Lane
+    if home {
+        result_lane = null
+    } else {
+        result_lane = result.lane_for()
+    }
+    let id = u32(p.shapes.rows.len())
+    p.shapes.rows->push(
+        Shape{
+            params: Run<Lane>{ start: start, count: u32(p.shapes.lanes.len()) - start },
+            result: result_lane,
+            ..
+        },
+    )
+    return id
+}
+
+/// The occurrence of binding `n`: bindings are the first occurrences after
+/// the root.
+fn binding_occurrence(n: u32) checked::OccId {
+    return checked::OccId{ index: n + 1 }
+}
+
+/// How a value is held, as far as planning asks: nothing, one lane, an
+/// address, or a home of its own of `size` bytes.
+pub enum ValueLayout implements std::Equality {
+    Unit,
+    Lane {
+        lane: Lane,
+    },
+    Address,
+    Home {
+        size: u64,
+        alignment: u64,
+    },
+}
+
+pub fn (l: ValueLayout).is_home() bool {
+    match l {
+        ValueLayout.Home => return true
+        _ => return false
+    }
+}
+
+/// The lane a value of this layout travels in: none for `Unit`.
+pub fn (l: ValueLayout).lane_for() ?Lane {
+    match l {
+        ValueLayout.Unit => return null
+        ValueLayout.Lane => return l.lane
+        _ => return Lane.Ptr
+    }
+}
+
+/// The largest value the target's 32-bit displacements address.
+const MAX_EXTENT: u64 = 0x7fffffff
+
+/// `kova_string`: pointer, byte count and capacity.
+const STRING_BYTES: u64 = 24
+
+/// The lane of a scalar type; null for any other.
+fn scalar_of(ty: checked::Type) ?Lane {
+    if ty == checked::TYPE_F32 {
+        return Lane.F32
+    }
+    if ty == checked::TYPE_F64 {
+        return Lane.F64
+    }
+    if ty == checked::BOOL {
+        return Lane.Bool
+    }
+    if ty.is_int() {
+        return Lane.Int{ bits: ty.bits(), signed: ty.is_signed() }
+    }
+    return null
+}
+
+/// The layout of a value of `ty`, null where it has none (too large for the
+/// target). A layout this port does not derive is `PlanForm.Layout`.
+fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayout!PlanFault {
+    var mode: checked::Mode = ty.mode
+    if mode == checked::Mode.WritePlaceSuccess && !ty.source.is_union() {
+        mode = checked::Mode.WritePlace
+    }
+    let source: checked::Type = ty.source
+    if source.is_optional() || source.is_union() || source.is_lanes() {
+        return p.unported(PlanForm.Layout)
+    }
+    match mode {
+        checked::Mode.ReadPlace,
+        checked::Mode.WritePlace,
+        checked::Mode.ReadPlaceLeaf,
+        checked::Mode.WritePlaceLeaf => {
+            let stored: ?ValueLayout = try p.value_layout(
+                m,
+                checked::ValueType{ source: source, .. },
+            )
+            if stored == null {
+                return null
+            }
+            return ValueLayout.Address
+        }
+        checked::Mode.Value,
+        checked::Mode.Copy,
+        checked::Mode.ReadView,
+        checked::Mode.WriteView => {}
+        _ => return p.unported(PlanForm.Layout)
+    }
+    if source == checked::VOID {
+        return ValueLayout.Unit
+    }
+    let lane: ?Lane = scalar_of(source)
+    if lane != null {
+        return ValueLayout.Lane{ lane: lane }
+    }
+    if source == checked::STRING {
+        return ValueLayout.Home{ size: STRING_BYTES, alignment: 8 }
+    }
+    let named: ?u32 = source.named_index()
+    if named == null {
+        return p.unported(PlanForm.Layout)
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if !plain_home(decl) || mode == checked::Mode.ReadView || mode == checked::Mode.WriteView {
+        return p.unported(PlanForm.Layout)
+    }
+    let extent: ?checked::Layout = decl.layout
+    if extent == null {
+        return p.bad()
+    }
+    let size: u64 = (extent.size + extent.align - 1) / extent.align * extent.align
+    if size > MAX_EXTENT {
+        return null
+    }
+    return ValueLayout.Home{ size: size, alignment: extent.align }
+}
+
+/// A record, enum or array held by value in a home of its own: no slice,
+/// interface, function, pointer, C record or owned storage.
+fn plain_home(d: checked::TypeDecl) bool {
+    return (
+        d.slice == null
+        && d.interface_ == null
+        && d.func == null
+        && d.pointee == null
+        && d.c_signature == null
+        && d.export_fn == null
+        && d.c_record == null
+        && d.list == null
+        && !d.copies_view
+        && !d.needs_drop
+        && !d.generic
+    )
+}
+
+/// The reason a value without a layout gives: a place, else its size,
+/// else its kind.
+fn (p: Plan).layout_gap(m: checked::Module, value: checked::ValueType) GapReason!PlanFault {
+    match value.mode {
+        checked::Mode.ReadPlace,
+        checked::Mode.WritePlace,
+        checked::Mode.ReadPlaceLeaf,
+        checked::Mode.WritePlaceLeaf,
+        checked::Mode.WritePlaceSuccess => return GapReason.ValueLayoutAddress
+        _ => {}
+    }
+    let ty: checked::Type = value.source
+    let named: ?u32 = ty.named_index()
+    if named == null {
+        return p.unported(PlanForm.Layout)
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let extent: ?checked::Layout = decl.layout
+    if extent != null && extent.size > MAX_EXTENT {
+        return GapReason.ValueLimit
+    }
+    if decl.array != null {
+        return GapReason.ValueLayoutArray
+    }
+    if decl.variants != null {
+        return GapReason.ValueLayoutEnum
+    }
+    return GapReason.ValueLayoutRecord
+}

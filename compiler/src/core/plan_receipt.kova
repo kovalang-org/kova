@@ -1,0 +1,296 @@
+//! A plan as the core graph receipt records it: one tape row per root,
+//! entry, call edge and private binding, or the first gap of a refused
+//! plan, in the order the existing compiler writes them. A row whose last
+//! field is a digest also has the digested value in its neutral form, the
+//! words a `graphs.rows` frame of kind 2 holds; the digest itself is left
+//! out, since only the existing compiler's encoder makes it.
+
+import kova_selfhost::checked
+
+/// One tape row: its text without the digest, and the digested value's
+/// neutral words when the row has one.
+pub struct PlanRow {
+    /// The row's kind and fields, tab-separated, as the receipt writes
+    /// them, up to the digest.
+    pub text: String,
+    pub frame: ?List<u8> = null,
+}
+
+/// The rows of `p`'s plan in lane `lane`, numbered from receipt ordinal
+/// `first`. A refused plan's tape ends at its first gap; an admitted one
+/// continues with the private bindings the image's code addresses.
+pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<PlanRow>) {
+    var n: u32 = first
+    for k, root in p.roots {
+        let e: ?u32 = p.index.get(root)
+        let entry: String
+        if e != null {
+            entry = "${e}"
+        } else {
+            entry = "null"
+        }
+        out->push(PlanRow{ text: "root\t${lane}\t${n}\t(${k},${entry})", .. })
+        n += 1
+    }
+    for k, e in p.entries {
+        var w = Words{ .. }
+        w->maybe_shape(p.shapes, e.shape)
+        w->word(0)  // no blocking handoff
+        w->flag(e.covered)
+        w->flag(false)  // no replayed summary
+        w->flag(e.result_home)
+        w->flag(e.dev_operator)
+        w->word(e.calls)
+        w->flag(e.referenced)
+        out->push(
+            PlanRow{
+                text: "entry\t${lane}\t${n}\t${k}\t${p.body_key(m, e.function)}\tbase\t",
+                frame: own w.bytes,
+            },
+        )
+        n += 1
+    }
+    for edge in p.edges {
+        out->push(PlanRow{ text: "edge\t${lane}\t${n}\t(${edge[0]},${edge[1]})", .. })
+        n += 1
+    }
+    if p.gaps.len() != 0 {
+        let g: PlanGap = p.gaps[0]
+        var w = Words{ .. }
+        w->word(0)  // no C record
+        w->word(0)  // no C location
+        let at: ?checked::OccId = g.occurrence
+        let occurrence: String
+        if at != null {
+            occurrence = "${at.index}"
+        } else {
+            occurrence = "null"
+        }
+        let text = "gap\t${lane}\t${n}\t(${quoted(p.gap_entry_name(m, g))},${quoted(g.reason.text())},${occurrence},"
+        out->push(PlanRow{ text: own text, frame: own w.bytes })
+        return
+    }
+    for k, e in p.entries {
+        let shape: ?u32 = e.shape
+        if shape == null {
+            panic("an admitted plan's entry has no prototype")
+        }
+        var w = Words{ .. }
+        w->shape(p.shapes, p.shapes.shape(shape))
+        let identity: String = String.over(p.identity(m, e.function))
+        out->push(
+            PlanRow{
+                text: "binding\t${lane}\t${n}\t(${k},(\"kova\",${quoted(identity)}),",
+                frame: own w.bytes,
+            },
+        )
+        n += 1
+    }
+}
+
+/// The checked-body key of `function`'s entry, as the receipt names a body;
+/// a function without a source key keeps its link name.
+fn (p: Plan).body_key(m: checked::Module, function: u32) String {
+    let f: checked::Function!PlanFault = p.function_row(m, function)
+    if f.error != null {
+        panic("a planned entry has no function row")
+    }
+    let key: ?checked::BodyKey = f.key
+    if key != null {
+        return String.over(m.text(key.text)).clone()
+    }
+    return "-\t-\t0\t0\tgenerated\tordinary\t${hex("kova")}:${hex(p.identity(m, function))}"
+}
+
+fn (p: Plan).identity(m: checked::Module, function: u32) []u8 in m {
+    let f: checked::Function!PlanFault = p.function_row(m, function)
+    if f.error != null {
+        panic("a planned entry has no function row")
+    }
+    let identity: ?checked::Text = f.identity
+    if identity == null {
+        panic("a planned function has no identity")
+    }
+    return m.text(identity)
+}
+
+/// The name a gap reports: its function's, or the image's.
+fn (p: Plan).gap_entry_name(m: checked::Module, g: PlanGap) []u8 in m {
+    let function: ?u32 = g.function
+    if function == null {
+        return "image"
+    }
+    let f: checked::Function!PlanFault = p.function_row(m, function)
+    if f.error != null {
+        panic("a gap names a function without a row")
+    }
+    return m.text(f.name)
+}
+
+pub fn (r: GapReason).text() String {
+    match r {
+        GapReason.EntryRecipe => return "entry recipe"
+        GapReason.EntrySignature => return "entry signature"
+        GapReason.BodyFactsAbsent => return "body facts absent"
+        GapReason.CompilerSuppliedBody => return "compiler-supplied std body"
+        GapReason.ValueFactAbsent => return "value fact absent"
+        GapReason.BoundaryFactAbsent => return "boundary fact absent"
+        GapReason.BoundaryAdjustment => {
+            return "boundary adjustment ${adjustment_name(r.adjustment)} at ${role_name(r.role)}"
+        }
+        GapReason.ValueLimit => return "value past the x86-64 32-bit displacement limit"
+        GapReason.ValueLayoutArray => return "value layout: array"
+        GapReason.ValueLayoutEnum => return "value layout: enum"
+        GapReason.ValueLayoutRecord => return "value layout: record"
+        GapReason.ValueLayoutAddress => return "value layout: address"
+        GapReason.BinaryOpcode => return "binary opcode"
+        GapReason.BinaryOperandLayout => return "binary operand layout"
+        GapReason.CompoundAssignmentOpcode => return "compound assignment opcode"
+        GapReason.CheckedNumericConversion => return "checked numeric conversion"
+        GapReason.ArgumentLayout => return "argument layout"
+        GapReason.UnresolvedCallEntry => return "unresolved call entry"
+        GapReason.BlockResult => return "block result"
+        GapReason.AggregateArrayFill => return "aggregate array fill"
+    }
+}
+
+fn adjustment_name(a: checked::Adjustment) String {
+    match a {
+        checked::Adjustment.Pass => return "pass"
+        checked::Adjustment.Copy => return "copy"
+        checked::Adjustment.Take => return "take"
+        checked::Adjustment.Borrow => return "borrow"
+        checked::Adjustment.AdaptCallback => return "adapt_callback"
+        checked::Adjustment.Unwrap => return "unwrap"
+        checked::Adjustment.InjectOptional => return "inject_optional"
+        checked::Adjustment.InjectSuccess => return "inject_success"
+        checked::Adjustment.InjectError => return "inject_error"
+        checked::Adjustment.EraseInterface => return "erase_interface"
+    }
+}
+
+fn role_name(r: checked::BoundaryRole) String {
+    match r {
+        checked::BoundaryRole.Binding => return "binding"
+        checked::BoundaryRole.Argument => return "argument"
+        checked::BoundaryRole.ForeignArgument => return "foreign_argument"
+        checked::BoundaryRole.Store => return "store"
+        checked::BoundaryRole.Returned => return "returned"
+        checked::BoundaryRole.Yielded => return "yielded"
+        checked::BoundaryRole.JoinInput => return "join_input"
+        checked::BoundaryRole.Projection => return "projection"
+        checked::BoundaryRole.NullTest => return "null_test"
+    }
+}
+
+/// Bytes as the receipt quotes a string: printable ASCII as itself, the
+/// rest escaped.
+fn quoted(bytes: []u8) String {
+    var out = "\""
+    for b in bytes {
+        if b == '"' {
+            out->append("\\\"")
+        } else if b == '\\' {
+            out->append("\\\\")
+        } else if b == '\n' {
+            out->append("\\n")
+        } else if b == '\r' {
+            out->append("\\r")
+        } else if b == '\t' {
+            out->append("\\t")
+        } else if b >= 0x20 && b < 0x7f {
+            out->push(b)
+        } else {
+            out->append("\\x${hex([b])}")
+        }
+    }
+    out->append("\"")
+    return out
+}
+
+fn hex(bytes: []u8) String {
+    let digits: String = "0123456789abcdef"
+    var out = ""
+    for b in bytes {
+        out->push(digits[usize(b >> 4)])
+        out->push(digits[usize(b & 15)])
+    }
+    return out
+}
+
+/// A neutral value: little-endian words in field order.
+struct Words {
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn (w: mut Words)->word(value: u32) {
+    w.bytes->push(u8(value & 0xff))
+    w.bytes->push(u8((value >> 8) & 0xff))
+    w.bytes->push(u8((value >> 16) & 0xff))
+    w.bytes->push(u8(value >> 24))
+}
+
+fn (w: mut Words)->flag(value: bool) {
+    if value {
+        w->word(1)
+    } else {
+        w->word(0)
+    }
+}
+
+/// A lane's word: an integer's tag with its width and signedness above it.
+fn (w: mut Words)->lane(lane: Lane) {
+    match lane {
+        Lane.Bool => w->word(0)
+        Lane.Int => {
+            let signed: u32
+            if lane.signed {
+                signed = 1
+            } else {
+                signed = 0
+            }
+            w->word(1 | (u32(lane.bits) << 8) | (signed << 16))
+        }
+        Lane.Ptr => w->word(2)
+        Lane.F32 => w->word(3)
+        Lane.F64 => w->word(4)
+    }
+}
+
+fn (w: mut Words)->maybe_shape(shapes: Prototypes, id: ?u32) {
+    if id == null {
+        w->word(0)
+        return
+    }
+    w->word(1)
+    w->shape(shapes, shapes.shape(id))
+}
+
+/// A prototype: the size of its fields, then its lanes, its result, and
+/// neither transported homes, a C side nor records.
+fn (w: mut Words)->shape(shapes: Prototypes, s: Shape) {
+    let at: usize = w.bytes.len()
+    w->word(0)
+    let params: []Lane = shapes.param_lanes(s)
+    w->word(u32(params.len()))
+    for lane in params {
+        w->lane(lane)
+    }
+    let result: ?Lane = s.result
+    if result == null {
+        w->word(0)
+    } else {
+        w->word(1)
+        w->lane(result)
+    }
+    w->word(0)  // no later result lanes
+    w->word(0)  // no transport
+    w->flag(s.foreign)
+    w->flag(s.variadic)
+    w->word(0)  // no records
+    let size = u32(w.bytes.len() - at - 4)
+    w.bytes[at] = u8(size & 0xff)
+    w.bytes[at + 1] = u8((size >> 8) & 0xff)
+    w.bytes[at + 2] = u8((size >> 16) & 0xff)
+    w.bytes[at + 3] = u8(size >> 24)
+}

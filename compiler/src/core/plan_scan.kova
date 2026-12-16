@@ -1,0 +1,727 @@
+//! Scanning one entry's body: the walk that requests the functions it calls
+//! and records what core can't build in it. It visits statements and
+//! expressions in the checked tree's field order, taking each occurrence
+//! of the body's facts as it reaches it, as the checker numbered them.
+//!
+//! The walk is one loop over `ScanFrame`s on the plan's shared stack: a
+//! frame pushes its children instead of calling itself, so a deep body
+//! needs no native stack, and the loop stops at the base it started from.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+/// One pending turn of the walk.
+enum ScanFrame {
+    /// Statements of `run` from `next`.
+    Stmts {
+        run: checked::Run<checked::Stmt>,
+        next: u32,
+    },
+    Expr {
+        expr: checked::ExprId,
+    },
+    /// A block of statements: its own occurrence, then the statements.
+    Block {
+        stmts: checked::Run<checked::Stmt>,
+    },
+    /// Conditions of an `if`, from `next`.
+    Exprs {
+        run: checked::ExprRun,
+        next: u32,
+    },
+    /// Branch blocks of an `if`, from `next`.
+    Blocks {
+        run: checked::Run<checked::Block>,
+        next: u32,
+    },
+    /// A direct call's operands, from `next`.
+    Args {
+        site: checked::OccId,
+        call: checked::Call,
+        next: u32,
+    },
+    /// An operand just scanned, and the formal it binds.
+    Bound {
+        site: checked::OccId,
+        callee: u32,
+        ordinal: u32,
+        operand: checked::OccId,
+    },
+    /// An assignment's place: its occurrence holds no computation here.
+    Destination,
+    /// Leave a subtree: the cursor moves past what it didn't take.
+    Finish {
+        occurrence: checked::OccId,
+    },
+}
+
+/// A frame is at most six words and a tag.
+const SCAN_FRAME_BYTES: usize = 56
+
+/// Bytes of frames kept between images.
+const SCAN_KEEP_BYTES: usize = 16384
+
+/// What one body's scan reads.
+struct Scanned {
+    function: u32,
+    facts: checked::Facts,
+    template: checked::Template,
+    /// The body's result as its signature gives it.
+    result: checked::ValueType,
+}
+
+/// Scan the body of `function`, its checked `row` with `facts`.
+fn (p: mut Plan)->scan(
+    m: checked::Module,
+    function: u32,
+    row: checked::Body,
+    facts: checked::Facts,
+    template: checked::Template,
+    ret: checked::Type,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let s = Scanned{
+        function: function,
+        facts: facts,
+        template: template,
+        result: checked::ValueType{ source: ret, mode: template.signature.result.mode },
+    }
+    for effect in rows.run_effect_rows(template) {
+        match effect.effect {
+            checked::RunEffectKind.TakePrefix => {
+                if rows.occurrence(facts, effect.point.site) != null {
+                    return p.unported(PlanForm.Cleanup)
+                }
+            }
+            _ => {}
+        }
+    }
+    for action in rows.action_rows(template) {
+        try p.cleanup_action(rows, facts, action)
+    }
+    for r in rows.replacement_rows(template) {
+        if rows.occurrence(facts, r.site) != null {
+            return p.unported(PlanForm.Cleanup)
+        }
+    }
+    for n in 0..<template.binding_count {
+        let id = checked::OccId{ index: n + 1 }
+        try p->check_value(m, s, id)
+    }
+    var cursor = ScanCursor{ next: template.binding_count + 1 }
+    let base: usize = p.work.len()
+    p.work->push(ScanFrame.Stmts{ run: row.stmts, next: 0 })
+    let walked: !PlanFault = p->walk(m, s, mut cursor, base)
+    if walked.error != null {
+        p.work->cut(base)
+        return walked.error
+    }
+}
+
+/// A cleanup action this port plans without a recipe; any other stops it.
+fn (p: Plan).cleanup_action(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    a: checked::Action,
+) !PlanFault {
+    match a.kind {
+        checked::ActionKind.EndStorage, checked::ActionKind.EndBorrow => return
+        checked::ActionKind.SetLive, checked::ActionKind.ClearLive => {
+            match a.target {
+                checked::Target.Binding, checked::Target.Part => return
+                checked::Target.Temporary => {
+                    if rows.value(facts, a.target.site) != null {
+                        return
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return p.unported(PlanForm.Cleanup)
+}
+
+struct ScanCursor {
+    next: u32,
+}
+
+/// Take the next occurrence, passing over the overlay's holes; it must be
+/// a `role` row.
+fn (p: Plan).take(
+    rows: checked::FactRows,
+    s: Scanned,
+    c: mut ScanCursor,
+    role: checked::Role,
+) checked::OccId!PlanFault {
+    for c.next < s.template.occurrences.count {
+        let id = checked::OccId{ index: c.next }
+        let row: ?checked::Occurrence = rows.occurrence(s.facts, id)
+        c.next += 1
+        if row == null {
+            continue
+        }
+        if row.role != role {
+            return p.bad()
+        }
+        return id
+    }
+    return p.bad()
+}
+
+fn (p: Plan).finish(
+    rows: checked::FactRows,
+    s: Scanned,
+    c: mut ScanCursor,
+    id: checked::OccId,
+) !PlanFault {
+    let row: ?checked::Occurrence = rows.occurrence(s.facts, id)
+    if (
+        row == null
+        || c.next < id.index
+        || c.next > row.end
+        || row.end > s.template.occurrences.count
+    ) {
+        return p.bad()
+    }
+    c.next = row.end
+}
+
+fn (p: mut Plan)->walk(m: checked::Module, s: Scanned, c: mut ScanCursor, base: usize) !PlanFault {
+    let b: checked::Bodies = m.bodies
+    let rows: checked::FactRows = b.fact_rows()
+    for p.work.len() > base {
+        let frame: ScanFrame = p.work->pop(base)
+        match frame {
+            ScanFrame.Stmts => {
+                if frame.next < frame.run.count {
+                    p.work->push(ScanFrame.Stmts{ run: frame.run, next: frame.next + 1 })
+                    try p->statement(
+                        m,
+                        s,
+                        mut c,
+                        checked::StmtId{ index: frame.run.start + frame.next },
+                    )
+                }
+            }
+            ScanFrame.Expr => try p->expression(m, s, mut c, frame.expr)
+            ScanFrame.Block => {
+                let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Block)
+                p.work->push(ScanFrame.Finish{ occurrence: id })
+                p.work->push(ScanFrame.Stmts{ run: frame.stmts, next: 0 })
+            }
+            ScanFrame.Exprs => {
+                if frame.next < frame.run.count {
+                    p.work->push(ScanFrame.Exprs{ run: frame.run, next: frame.next + 1 })
+                    p.work->push(ScanFrame.Expr{ expr: b.item_run(frame.run)[usize(frame.next)] })
+                }
+            }
+            ScanFrame.Blocks => {
+                if frame.next < frame.run.count {
+                    p.work->push(ScanFrame.Blocks{ run: frame.run, next: frame.next + 1 })
+                    let block: checked::Block = b.block_run(frame.run)[usize(frame.next)]
+                    if block.value != null {
+                        p->gap(s, checked::OccId{ index: c.next }, GapReason.BlockResult)
+                    }
+                    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Block)
+                    p.work->push(ScanFrame.Finish{ occurrence: id })
+                    let value: ?checked::ExprId = block.value
+                    if value != null {
+                        p.work->push(ScanFrame.Expr{ expr: value })
+                    }
+                    p.work->push(ScanFrame.Stmts{ run: block.stmts, next: 0 })
+                }
+            }
+            ScanFrame.Args => {
+                let args: []checked::ExprId = b.item_run(frame.call.args)
+                if frame.next < frame.call.args.count {
+                    let ordinal: u32 = frame.next
+                    p.work->push(
+                        ScanFrame.Args{ site: frame.site, call: frame.call, next: ordinal + 1 },
+                    )
+                    try p->check_boundary(m, s, frame.site, ordinal, checked::BoundaryRole.Argument)
+                    p.work->push(
+                        ScanFrame.Bound{
+                            site: frame.site,
+                            callee: frame.call.func,
+                            ordinal: ordinal,
+                            operand: checked::OccId{ index: c.next },
+                        },
+                    )
+                    p.work->push(ScanFrame.Expr{ expr: args[usize(ordinal)] })
+                }
+            }
+            ScanFrame.Bound => {
+                try p->argument(m, s, frame.site, frame.callee, frame.ordinal, frame.operand)
+            }
+            ScanFrame.Destination => {
+                let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Destination)
+                try p.finish(rows, s, mut c, id)
+            }
+            ScanFrame.Finish => try p.finish(rows, s, mut c, frame.occurrence)
+        }
+    }
+}
+
+fn (p: mut Plan)->gap(s: Scanned, id: checked::OccId, reason: GapReason) {
+    p.gaps->push(PlanGap{ function: s.function, occurrence: id, reason: reason })
+}
+
+fn (p: mut Plan)->statement(
+    m: checked::Module,
+    s: Scanned,
+    c: mut ScanCursor,
+    at: checked::StmtId,
+) !PlanFault {
+    let b: checked::Bodies = m.bodies
+    let rows: checked::FactRows = b.fact_rows()
+    let st: checked::Stmt = b.stmt(at)
+    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Statement)
+    p.work->push(ScanFrame.Finish{ occurrence: id })
+    match st {
+        checked::Stmt.Local => {
+            let value: ?checked::ExprId = st.value
+            if value != null {
+                try p->check_boundary(m, s, id, 0, checked::BoundaryRole.Binding)
+                p.work->push(ScanFrame.Expr{ expr: value })
+            }
+        }
+        checked::Stmt.Assign => {
+            let a: checked::Assign = st.assign
+            if a.func != null || a.bind != null || a.path.count != 0 || a.type.is_lanes() {
+                return p.unported(PlanForm.Call)
+            }
+            let op: ?ast::BinOp = a.op
+            if op != null && !binary(op, scalar_of(a.type)) {
+                p->gap(s, id, GapReason.CompoundAssignmentOpcode)
+            }
+            try p->check_boundary(m, s, id, 0, checked::BoundaryRole.Store)
+            // `=` works out the value before the place; `op=` reads the
+            // place first.
+            if op == null {
+                p.work->push(ScanFrame.Destination)
+                p.work->push(ScanFrame.Expr{ expr: a.value })
+            } else {
+                p.work->push(ScanFrame.Expr{ expr: a.value })
+                p.work->push(ScanFrame.Destination)
+            }
+        }
+        checked::Stmt.Call => try p->call(m, s, mut c, st.call)
+        checked::Stmt.Eval => p.work->push(ScanFrame.Expr{ expr: st.value })
+        checked::Stmt.Ret => {
+            let value: ?checked::ExprId = st.value
+            if value != null {
+                try p->output(m, s, id)
+                p.work->push(ScanFrame.Expr{ expr: value })
+            }
+        }
+        checked::Stmt.If => {
+            p.work->push(ScanFrame.Blocks{ run: st.blocks, next: 0 })
+            p.work->push(ScanFrame.Exprs{ run: st.conds, next: 0 })
+        }
+        checked::Stmt.Loop => {
+            // Reusing text scratch across passes (`loop_text`) concerns only
+            // text-building expressions, which this walk doesn't take.
+            p.work->push(ScanFrame.Block{ stmts: st.body })
+            let cond: ?checked::ExprId = st.cond
+            if cond != null {
+                p.work->push(ScanFrame.Expr{ expr: cond })
+            }
+        }
+        checked::Stmt.Break, checked::Stmt.Continue => {}
+        checked::Stmt.Panic => {
+            let message: ?checked::ExprId = st.message
+            if message != null {
+                p.work->push(ScanFrame.Expr{ expr: message })
+            }
+        }
+        checked::Stmt.Block => p.work->push(ScanFrame.Block{ stmts: st.stmts })
+        _ => return p.unported(PlanForm.Statement)
+    }
+}
+
+/// `return` with a value: the boundary to the body's result.
+fn (p: mut Plan)->output(m: checked::Module, s: Scanned, id: checked::OccId) !PlanFault {
+    try p->check_boundary(m, s, id, 0, checked::BoundaryRole.Returned)
+    let row: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), s.facts, id, 0)
+    if row == null {
+        return
+    }
+    // Only a result returned through a place needs its backing proved.
+    let result: ?ValueLayout = try p.value_layout(m, s.result)
+    if result != null && result == ValueLayout.Address {
+        return p.unported(PlanForm.Operand)
+    }
+}
+
+/// The boundary row `ordinal` at `site`.
+fn boundary_at(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    site: checked::OccId,
+    ordinal: u32,
+) ?checked::Boundary {
+    for row in rows.boundaries_at(facts, site) {
+        if row.ordinal == ordinal {
+            return row
+        }
+    }
+    return null
+}
+
+/// A boundary's adjustment must be one the role's consumer performs.
+fn (p: mut Plan)->check_boundary(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    ordinal: u32,
+    role: checked::BoundaryRole,
+) !PlanFault {
+    let row: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), s.facts, id, ordinal)
+    if row == null {
+        p->gap(s, id, GapReason.BoundaryFactAbsent)
+        return
+    }
+    if row.items != null {
+        return p.unported(PlanForm.Operand)
+    }
+    let adj: checked::Adjustment = row.adjustment
+    let write_back: bool = (
+        row.write_back
+        && (
+            role != checked::BoundaryRole.Argument
+            || adj != checked::Adjustment.Borrow
+            || row.borrow_group != null
+        )
+    )
+    let allowed: bool
+    if role == checked::BoundaryRole.Argument {
+        allowed = (
+            adj == checked::Adjustment.Copy
+            || adj == checked::Adjustment.Take
+            || adj == checked::Adjustment.Borrow
+            || adj == checked::Adjustment.AdaptCallback
+        )
+    } else {
+        let output: bool = (
+            role == checked::BoundaryRole.Returned || role == checked::BoundaryRole.Yielded
+        )
+        let install: bool = (
+            role == checked::BoundaryRole.Store || role == checked::BoundaryRole.Binding
+        )
+        allowed = (
+            adj == checked::Adjustment.Pass
+            || (output && (adj == checked::Adjustment.Borrow || adj == checked::Adjustment.Take))
+            || (install && adj == checked::Adjustment.Take)
+        )
+    }
+    if row.role != role || write_back || row.borrow_group != null || !allowed {
+        p->gap(s, id, GapReason.BoundaryAdjustment{ adjustment: adj, role: row.role })
+    }
+}
+
+/// Every value needs a layout.
+fn (p: mut Plan)->check_value(m: checked::Module, s: Scanned, id: checked::OccId) !PlanFault {
+    let fact: ?checked::ValueRow = m.bodies.fact_rows().value(s.facts, id)
+    if fact == null {
+        p->gap(s, id, GapReason.ValueFactAbsent)
+        return
+    }
+    let l: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: fact.source, mode: fact.mode },
+    )
+    if l == null {
+        p->gap(
+            s,
+            id,
+            try p.layout_gap(m, checked::ValueType{ source: fact.source, mode: fact.mode }),
+        )
+    }
+}
+
+fn (p: mut Plan)->call(
+    m: checked::Module,
+    s: Scanned,
+    c: mut ScanCursor,
+    call: checked::Call,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Call)
+    // A call through a value resolves its prototype; one with reversed
+    // operands binds them to the other formal.
+    if call.through != null || call.reversed {
+        return p.unported(PlanForm.Call)
+    }
+    p.work->push(ScanFrame.Finish{ occurrence: id })
+    if call.func >= function_count(m) {
+        p->gap(s, id, GapReason.UnresolvedCallEntry)
+    } else {
+        p->request_call(call.func)
+    }
+    p.work->push(ScanFrame.Args{ site: id, call: call, next: 0 })
+}
+
+/// An operand bound to a direct call's formal must install in it.
+fn (p: mut Plan)->argument(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    callee: u32,
+    ordinal: u32,
+    operand: checked::OccId,
+) !PlanFault {
+    if callee >= function_count(m) {
+        return
+    }
+    let f: checked::Function = try p.function_row(m, callee)
+    if f.dispatch_signature != null {
+        return p.unported(PlanForm.RecipeEntry)
+    }
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if at == null {
+        return
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let callee_facts: checked::Facts = rows.facts(at)
+    let callee_template: checked::Template = rows.template(callee_facts.template)
+    let formals: checked::Range = callee_template.signature.formals
+    if ordinal >= formals.len {
+        return
+    }
+    let fact: ?checked::ValueRow = rows.value(s.facts, operand)
+    if fact == null {
+        return
+    }
+    let formal: ?checked::ValueRow = rows.value(
+        callee_facts,
+        binding_occurrence(formals.start + ordinal),
+    )
+    if formal == null {
+        return p.bad()
+    }
+    let dest = checked::ValueType{ source: formal.source, mode: formal.mode }
+    let layout: ?ValueLayout = try p.value_layout(m, dest)
+    if layout == null {
+        return
+    }
+    let row: ?checked::Boundary = boundary_at(rows, s.facts, site, ordinal)
+    if row == null {
+        return
+    }
+    // A primitive record or array copied at its turn is installed apart.
+    if row.copied_at_turn && dest.mode == checked::Mode.ReadView && layout.is_home() {
+        return p.unported(PlanForm.Operand)
+    }
+    if dest.mode == checked::Mode.ReadPlaceLeaf {
+        return p.unported(PlanForm.Operand)
+    }
+    match layout {
+        ValueLayout.Address => {
+            let given: ?ValueLayout = try p.value_layout(
+                m,
+                checked::ValueType{ source: fact.source, mode: fact.mode },
+            )
+            if given == null {
+                return
+            }
+            if given != ValueLayout.Address {
+                return p.unported(PlanForm.Operand)
+            }
+        }
+        ValueLayout.Home => return p.unported(PlanForm.Operand)
+        _ => {
+            if dest.source != fact.source {
+                p->gap(s, site, GapReason.ArgumentLayout)
+            }
+        }
+    }
+}
+
+fn (p: mut Plan)->expression(
+    m: checked::Module,
+    s: Scanned,
+    c: mut ScanCursor,
+    at: checked::ExprId,
+) !PlanFault {
+    let b: checked::Bodies = m.bodies
+    let rows: checked::FactRows = b.fact_rows()
+    let x: checked::Expr = b.expr(at)
+    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Expression)
+    p.work->push(ScanFrame.Finish{ occurrence: id })
+    try p->check_value(m, s, id)
+    let k: checked::ExprKind = x.kind
+    match k {
+        checked::ExprKind.Int,
+        checked::ExprKind.Float,
+        checked::ExprKind.Bool,
+        checked::ExprKind.String,
+        checked::ExprKind.Local => {}
+        checked::ExprKind.Neg => p.work->push(ScanFrame.Expr{ expr: k.operand })
+        checked::ExprKind.Not => p.work->push(ScanFrame.Expr{ expr: k.operand })
+        checked::ExprKind.BitNot => p.work->push(ScanFrame.Expr{ expr: k.operand })
+        checked::ExprKind.WrapConvert => p.work->push(ScanFrame.Expr{ expr: k.operand })
+        checked::ExprKind.BitsConvert => p.work->push(ScanFrame.Expr{ expr: k.operand })
+        checked::ExprKind.Convert => {
+            let from: ?checked::ValueRow = rows.value(s.facts, checked::OccId{ index: c.next })
+            let to: ?checked::ValueRow = rows.value(s.facts, id)
+            if from == null || to == null {
+                return p.bad()
+            }
+            if !numeric_conversion(from.source, to.source) {
+                p->gap(s, id, GapReason.CheckedNumericConversion)
+            }
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.Binary => {
+            try p->binary_operator(m, s, c, id, k.op)
+            p.work->push(ScanFrame.Expr{ expr: k.rhs })
+            p.work->push(ScanFrame.Expr{ expr: k.lhs })
+        }
+        checked::ExprKind.Call => try p->call(m, s, mut c, k.call)
+        checked::ExprKind.ArrayFilled => {
+            let item: checked::Type = try p.array_item(m, rows, s, id)
+            let seed: ?checked::ValueRow = rows.value(s.facts, checked::OccId{ index: c.next })
+            if seed == null {
+                return p.bad()
+            }
+            // An owning seed needs its disposition planned.
+            if scalar_of(seed.source) == null {
+                return p.unported(PlanForm.Operand)
+            }
+            // Items that own nothing are copies of the seed.
+            if seed.source != item {
+                p->gap(s, id, GapReason.AggregateArrayFill)
+            }
+            p.work->push(ScanFrame.Expr{ expr: k.value })
+        }
+        checked::ExprKind.ListIndex => {
+            // Indexing reads the run in place; it makes no owner.
+            try p.array_item(m, rows, s, checked::OccId{ index: c.next })
+            p.work->push(ScanFrame.Expr{ expr: k.at.index })
+            p.work->push(ScanFrame.Expr{ expr: k.object })
+        }
+        _ => return p.unported(PlanForm.Expression)
+    }
+}
+
+/// The item of the inline array of scalars `id` holds, whose items are
+/// contiguous at their size.
+fn (p: Plan).array_item(
+    m: checked::Module,
+    rows: checked::FactRows,
+    s: Scanned,
+    id: checked::OccId,
+) checked::Type!PlanFault {
+    let fact: ?checked::ValueRow = rows.value(s.facts, id)
+    if fact == null {
+        return p.bad()
+    }
+    let named: ?u32 = fact.source.named_index()
+    if named == null {
+        return p.unported(PlanForm.Operand)
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if decl.array == null || decl.fields.count == 0 {
+        return p.unported(PlanForm.Operand)
+    }
+    let item: checked::Type = m.field_run(decl.fields)[0].type
+    if scalar_of(item) == null {
+        return p.unported(PlanForm.Operand)
+    }
+    return item
+}
+
+/// A checked conversion between numbers, or from `bool` to an integer.
+fn numeric_conversion(from: checked::Type, to: checked::Type) bool {
+    if to.is_int() && (from.is_float() || from == checked::BOOL || from.is_int()) {
+        return true
+    }
+    return to.is_float() && (from.is_int() || from.is_float())
+}
+
+/// Whether a lane has the binary operator: floats have arithmetic and
+/// comparisons only.
+fn binary(op: ast::BinOp, lane: ?Lane) bool {
+    let float: bool = lane == Lane.F32 || lane == Lane.F64
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div, ast::BinOp.Rem => {
+            return true
+        }
+        ast::BinOp.Eq,
+        ast::BinOp.Ne,
+        ast::BinOp.Lt,
+        ast::BinOp.Le,
+        ast::BinOp.Gt,
+        ast::BinOp.Ge => return true
+        ast::BinOp.AddWrap,
+        ast::BinOp.SubWrap,
+        ast::BinOp.MulWrap,
+        ast::BinOp.BitAnd,
+        ast::BinOp.BitOr,
+        ast::BinOp.BitXor,
+        ast::BinOp.Shl,
+        ast::BinOp.Shr,
+        ast::BinOp.And,
+        ast::BinOp.Or => return !float
+        _ => return false
+    }
+}
+
+/// A binary operator on scalars: its opcode and operand lanes.
+fn (p: mut Plan)->binary_operator(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+    op: ast::BinOp,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let lhs_id = checked::OccId{ index: c.next }
+    let lhs: ?checked::ValueRow = rows.value(s.facts, lhs_id)
+    let lhs_row: ?checked::Occurrence = rows.occurrence(s.facts, lhs_id)
+    if lhs == null || lhs_row == null {
+        return p.bad()
+    }
+    // A primitive read through a place is copied at its turn: its lane is
+    // the stored one.
+    let lane: ?Lane = scalar_of(lhs.source)
+    if lane == null {
+        return p.unported(PlanForm.Operand)
+    }
+    if !binary(op, lane) {
+        p->gap(s, id, GapReason.BinaryOpcode)
+    }
+    let comparison: bool = op == ast::BinOp.Eq || op == ast::BinOp.Ne
+    let bool_op: bool = op == ast::BinOp.And || op == ast::BinOp.Or
+    let null_test: ?checked::Boundary = boundary_at(rows, s.facts, id, 0)
+    if null_test != null && null_test.role == checked::BoundaryRole.NullTest {
+        return p.unported(PlanForm.Operand)
+    }
+    let rhs_id = checked::OccId{ index: lhs_row.end }
+    if comparison {
+        // A scalar's equality is its lane's: no recipe, and an operand
+        // needs only a layout.
+        try p->operand_disposition(m, s, lhs_id)
+        try p->operand_disposition(m, s, rhs_id)
+    } else if lane == Lane.Bool && !bool_op {
+        p->gap(s, id, GapReason.BinaryOperandLayout)
+    }
+}
+
+/// A compared operand that owns something needs its drop planned; a
+/// scalar owns nothing, whatever place it is read from.
+fn (p: mut Plan)->operand_disposition(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+) !PlanFault {
+    let fact: ?checked::ValueRow = m.bodies.fact_rows().value(s.facts, id)
+    if fact == null {
+        p->gap(s, id, GapReason.ValueFactAbsent)
+        return
+    }
+    if scalar_of(fact.source) == null {
+        return p.unported(PlanForm.Operand)
+    }
+}
