@@ -111,21 +111,22 @@ KOVA_FN int kova_fd_above_stdio(int fd) {
     return kova_fd_move_above_stdio(fd, false);
 }
 
-// `os::open(stop, path, how, mode, mut regular)`: the file at `path` opened to read (`how` 0), or to
+// `os::open(stop, path, how, mode, mut read_kind)`: the file at `path` opened to read (`how` 0), or to
 // write, created if missing with the permission bits `mode` less the umask, and emptied (1),
 // appended to (2), or refused when it exists (3); or for random access (4, 5).
 // Its file descriptor, or the failure,
 // negative. A directory opened to read fails here, not at the first read. A path that holds
 // a NUL names no file C can open: another failure. A file never gets a standard stream's
 // number, 0, 1 or 2, though one was closed as the program started: a drop leaves those open.
-// `*regular` says whether a file opened to read is a regular file that holds bytes, from the one
-// `fstat` that finds a directory, so its reads need no wait (`os::read`); false for any other
-// open. A kernel's regular file that makes its bytes as it is read shows none, and a read of
-// one may wait (Linux's `/proc/kmsg`, a tracing `trace_pipe`): it waits through the stop.
+// `*read_kind` classifies nonempty regular files from the same `fstat` that rejects directories.
+// Zero leaves later reads to classify the fd when needed: a kernel file that makes its bytes
+// as it is read may show none (Linux's `/proc/kmsg`, a tracing `trace_pipe`).
 #define KOVA_OPEN_LOCK 6
+#define KOVA_READ_ALL_INITIAL_CAP 4096
+enum { KOVA_READ_UNCLASSIFIED, KOVA_READ_REGULAR, KOVA_READ_SMALL_REGULAR };
 struct kova_open_result {
     int32_t fd;
-    bool regular;
+    uint8_t read_kind;
     uint64_t dev, ino; // For a lock: identify aliases by the opened inode.
 };
 
@@ -169,7 +170,11 @@ static struct kova_open_result kova_open_path(const char *path, uint8_t how, mod
             kova_disk_close(fd);
             return (struct kova_open_result){.fd = -8};
         }
-        result.regular = S_ISREG(st.st_mode) && st.st_size > 0;
+        if (S_ISREG(st.st_mode) && st.st_size > 0) {
+            // Room for the bytes, the NUL, and the read that checks for EOF.
+            result.read_kind = st.st_size <= KOVA_READ_ALL_INITIAL_CAP - 2
+                ? KOVA_READ_SMALL_REGULAR : KOVA_READ_REGULAR;
+        }
     }
     return result;
 }
@@ -185,8 +190,8 @@ static void kova_open_discard(void *data) {
     free(job);
 }
 
-KOVA_RT int32_t kova_native_os_open(void *stop, const kova_string *path, uint8_t how, uint32_t mode, bool *regular, const char *at) {
-    *regular = false;
+KOVA_RT int32_t kova_native_os_open(void *stop, const kova_string *path, uint8_t how, uint32_t mode, uint8_t *read_kind, const char *at) {
+    *read_kind = KOVA_READ_UNCLASSIFIED;
     struct kova_open_job *job = kova_disk_path(sizeof *job, *path, at);
     if (job == NULL) return -4;
     *job = (struct kova_open_job){.work = {.run = kova_open_run, .discard = kova_open_discard},
@@ -195,7 +200,7 @@ KOVA_RT int32_t kova_native_os_open(void *stop, const kova_string *path, uint8_t
     if (stopped != 0) return -(int32_t)stopped;
     const struct kova_open_result result = job->result;
     free(job);
-    *regular = result.regular;
+    *read_kind = result.read_kind;
     return result.fd;
 }
 

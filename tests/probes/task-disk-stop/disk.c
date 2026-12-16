@@ -90,10 +90,10 @@ static void locks(bool timeout) {
 static void fifo(void) {
     const kova_string path = KOVA_STRING("fifo", 4);
     assert(mkfifo("fifo", 0600) == 0);
-    bool regular;
+    uint8_t read_kind;
     struct kova_stop stop = deadline(50);
-    assert(kova_native_os_open(&stop, &path, 0, 0, &regular, site) == -KOVA_TIMED_OUT);
-    assert(!regular && kova_mono() < stop.until + 950 * MS);
+    assert(kova_native_os_open(&stop, &path, 0, 0, &read_kind, site) == -KOVA_TIMED_OUT);
+    assert(read_kind == KOVA_READ_UNCLASSIFIED && kova_mono() < stop.until + 950 * MS);
     // Supply the missing peer. POLLERR means the late reader closed.
     const int peer = open("fifo", O_WRONLY);
     assert(peer >= 0);

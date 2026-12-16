@@ -65,9 +65,10 @@ static void attempt(bool lock, struct kova_stop *stop, bool block) {
         assert(result == (block ? KOVA_CANCELLED : 0));
         if (!block) kova_os_file_unlock(NULL, fd, site);
     } else {
-        bool regular;
-        fd = kova_native_os_open(stop, &path, 0, 0, &regular, site);
-        assert(block ? fd == -KOVA_CANCELLED && !regular : fd >= 3 && regular);
+        uint8_t read_kind;
+        fd = kova_native_os_open(stop, &path, 0, 0, &read_kind, site);
+        assert(block ? fd == -KOVA_CANCELLED && read_kind == KOVA_READ_UNCLASSIFIED
+                     : fd >= 3 && read_kind == KOVA_READ_SMALL_REGULAR);
         if (!block) kova_os_close(NULL, fd, site);
     }
     if (block) {

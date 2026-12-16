@@ -84,7 +84,7 @@ static void check(bool all, bool replace_byte, const char *fifo) {
     struct kova_stop inherited = {.until = UINT64_MAX, .parent = &deadline};
     if (all) {
         kova_string text = {0};
-        const uint8_t result = kova_os_read_all(&inherited, &input, 16, &text, site);
+        const uint8_t result = kova_os_read_all(&inherited, &input, KOVA_READ_UNCLASSIFIED, 16, &text, site);
         assert(result == (refill ? 0 : KOVA_TIMED_OUT));
         if (refill) assert(text.len == 1 && text.ptr[0] == 'y');
         else assert(text.ptr == NULL);

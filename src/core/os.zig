@@ -102,7 +102,7 @@ pub fn binding(tag: G.Runtime) ?Binding {
         .process_pipe => entry("kova_os_process_pipe", &.{ .ptr, .ptr, .ptr }, G.status),
         .process_start => entry("kova_native_os_process_start_ref", &.{ .ptr, .ptr, .ptr, .ptr, .ptr, .bool_, .ptr, .bool_, G.status, V.signed32, .ptr, V.signed32, V.signed32, .ptr }, .ptr),
         .read => entry("kova_native_os_read", &.{ .ptr, .ptr, .ptr, .bool_, .ptr }, i64_lane),
-        .read_all => entry("kova_os_read_all", &.{ .ptr, .ptr, G.word, .ptr }, G.status),
+        .read_all => entry("kova_os_read_all", &.{ .ptr, .ptr, G.status, G.word, .ptr }, G.status),
         .read_exact_at => entry("kova_native_os_read_exact_at", &.{ .ptr, .ptr, V.signed32, G.word, .ptr }, G.status),
         .readdir => entry("kova_native_os_readdir", &.{ .ptr, .ptr }, G.status),
         .readlink => entry("kova_native_os_readlink", &.{ .ptr, .ptr }, G.status),

@@ -48,7 +48,7 @@ static void check(bool all, int error) {
     const uint8_t expected = kova_os_failure(error);
     if (all) {
         kova_string text = {0};
-        assert(kova_os_read_all(&deadline, &input, 16, &text, site) == expected);
+        assert(kova_os_read_all(&deadline, &input, KOVA_READ_UNCLASSIFIED, 16, &text, site) == expected);
         assert(text.ptr == NULL);
     } else {
         uint8_t byte = 0;

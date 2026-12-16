@@ -304,6 +304,7 @@ struct kova_read_all {
     size_t limit;
     enum kova_stream_wait mode;
     bool waits; // Epoll: the fd may wait, so the caller reads it through its stop.
+    bool small_regular; // Its own open classified it and the initial buffer fit at that point.
     const char *at;
     uint8_t result;
     kova_string text;
@@ -316,13 +317,13 @@ static void kova_read_all_loop(struct kova_read_all *r, bool classify_threaded) 
     const char *at = r->at;
     uint8_t stopped = 0;
     size_t len = 0;
-    size_t cap = 4096;
+    size_t cap = KOVA_READ_ALL_INITIAL_CAP;
     // A file's size is only a hint: it may change while it's read. Start at the room the
     // doubling below would end with for all of it, the NUL and the read that finds the end, so
     // a file that holds still never grows the buffer, and blocks keep the doubling's sizes. A
     // size no doubling reaches (a sparse 2^63 - 1) stops at 2^63, which the heap refuses.
     struct stat st;
-    if (fstat(fd, &st) == 0) {
+    if (!r->small_regular && fstat(fd, &st) == 0) {
         if (S_ISREG(st.st_mode)) {
             if ((uint64_t)st.st_size < limit)
                 while (cap - 2 < (uint64_t)st.st_size && cap <= SIZE_MAX / 2) cap *= 2;
@@ -374,7 +375,7 @@ static void kova_read_all_loop(struct kova_read_all *r, bool classify_threaded) 
 // returns to the caller, which reads it through its stop.
 static void kova_read_all_job(void *data) {
     struct kova_read_all *r = data;
-    if (r->stop != NULL) {
+    if (r->stop != NULL && !r->small_regular) {
         struct kova_stream_probe p = {.fd = r->fd, .timed_read = kova_sys_pipe_stoppable(r->stop)};
         kova_stream_probe_job(&p);
         if (p.mode != KOVA_STREAM_HELPER_FILE) {
@@ -387,14 +388,15 @@ static void kova_read_all_job(void *data) {
 }
 #endif
 
-// `os::read_all(stop, mut fd, limit, mut text)`: snapshot the descriptor before handing work
+// `os::read_all(stop, mut fd, read_kind, limit, mut text)`: snapshot the descriptor before handing work
 // to the backend. Read it to its end into `*out`, an owned string, and give
 // 0, or the failure, with `*out` left as it was. It reads until a read gives nothing, and
 // trusts no size the OS reports. A pipe, a socket or a terminal is waited for through
 // `stop` (NULL for none), which ends the read with its reason, what was read dropped.
 // A pipe whose stop `kova_sys_pipe_stoppable` takes is read as `os::read` reads it.
-KOVA_RT uint8_t kova_os_read_all(void *stop, int32_t *fd, size_t limit, kova_string *out, const char *at) {
-    struct kova_read_all r = {.stop = stop, .fd = *fd, .limit = limit, .mode = KOVA_STREAM_DIRECT, .at = at};
+KOVA_RT uint8_t kova_os_read_all(void *stop, int32_t *fd, uint8_t read_kind, size_t limit, kova_string *out, const char *at) {
+    struct kova_read_all r = {.stop = stop, .fd = *fd, .limit = limit, .mode = KOVA_STREAM_DIRECT,
+        .small_regular = read_kind == KOVA_READ_SMALL_REGULAR, .at = at};
 #ifdef KOVA_INTERNAL_IO_EPOLL
     if (kova_io_native_active()) {
         const uint8_t stopped = kova_disk_job(kova_read_all_job, &r, stop, at);
