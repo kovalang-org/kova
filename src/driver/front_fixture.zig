@@ -10,11 +10,12 @@ const Target = @import("../target.zig").Target;
 const library_units = @import("std_units.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
+const std_pack = @import("../std_pack.zig");
 const tables = @import("../checker/tables.zig");
 const TypeInfo = @import("../checker/types.zig").TypeInfo;
 
 /// The checker's inputs: request, C headers, sources and parser rows, incoming diagnostics.
-pub const ksf = wire.Format("KSF\x03", struct { options: Options, headers: Header, units: Unit, diagnostics: diag.Diagnostic });
+pub const ksf = wire.Format("KSF\x03", struct { options: Options, headers: Header, units: Unit, diagnostics: diag.Diagnostic, packs: std_pack.Opened });
 /// Declaration collection's outputs, in the same files' ordinal spaces.
 pub const ksd = wire.Format("KSD\x03", struct { scopes: Scope, signatures: tables.Signature, types: TypeInfo });
 
@@ -136,9 +137,9 @@ const Unit = struct {
 };
 
 pub fn record(sink: *wire.Sink, units: []const checker.Unit, std_modules: []const []const u8, options: checker.CheckOptions, library: []const u8, diags: []const diag.Diagnostic) !void {
-    // The shipped prefix is a separate input shared by the captures. This
-    // lane does not pretend that an installed pack is a source body.
-    if (options.pack != null or options.facts_census != null or options.std_roots != null) return error.UnsupportedFixture;
+    // The shipped prefix and packs are separate inputs shared by the
+    // captures: the fixture names the pack forms, not their bytes.
+    if (options.facts_census != null or options.std_roots != null) return error.UnsupportedFixture;
     var arena: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -189,6 +190,8 @@ pub fn record(sink: *wire.Sink, units: []const checker.Unit, std_modules: []cons
     try e.add(Header, headers.items);
     try e.add(Unit, rows);
     try e.add(diag.Diagnostic, diags);
+    // Last, so readers of the sections above need no change.
+    try e.add(std_pack.Opened, &.{if (options.pack) |p| p.opened() else .none});
     const i = sink.front;
     sink.front += 1;
     sink.std_link = try sink.a.dupe([]const u8, std_bound.items);
@@ -223,6 +226,7 @@ pub fn load(a: A, io: Io, env: *const std.process.Environ.Map, path: []const u8)
     const heads = try d.read(Header);
     const rows = try d.read(Unit);
     const before = try d.read(diag.Diagnostic);
+    const packs = try d.one(std_pack.Opened);
     try d.end();
     const headers = try a.alloc(C.Header, heads.len);
     for (heads, headers) |h, *dst| dst.* = try h.restore(a, opts.target);
@@ -248,6 +252,7 @@ pub fn load(a: A, io: Io, env: *const std.process.Environ.Map, path: []const u8)
             .packages = packages,
             .std_prefix = prefix,
             .std_link = opts.std_link,
+            .pack = try std_pack.Installed.reopen(a, io, packs),
             .target = opts.target,
             .purpose = opts.purpose,
             .main_roots = opts.main_roots,

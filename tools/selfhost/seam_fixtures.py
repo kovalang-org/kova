@@ -43,10 +43,14 @@ def checker_lanes(path):
     return [bytes(lane) for lane in lanes]
 
 
-def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False):
+def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False, pack=False):
     work.mkdir()
     target = source.name
-    controls = {'KOVA_INTERNAL_NO_STD_PACK': '1'}
+    # Apple's linker otherwise hashes its input objects' modification times
+    # into the executable's UUID, so two system-linked builds never match.
+    controls = {'ZERO_AR_DATE': '1'}
+    if not pack:
+        controls['KOVA_INTERNAL_NO_STD_PACK'] = '1'
     if out_of_line:
         controls['KOVA_INTERNAL_OUT_OF_LINE'] = out_of_line
     if archive:
@@ -163,6 +167,9 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
             events = (expected / 'graphs.tsv').read_bytes()
             if any(marker not in events for marker in (b',"admitted",', b',"budget",')):
                 raise ValueError('release splices did not both admit and exhaust the growth budget')
+        # Missing or mismatched packs fall back to source without a word.
+        if pack and b'\npacked\t' not in (expected / 'graphs.tsv').read_bytes():
+            raise ValueError('no packed std fragment linked: the installed packs were not used')
         mir = sorted(expected.glob('mir-*.ksm'))
         if not mir:
             raise ValueError('no MIR witness')
@@ -304,6 +311,7 @@ def arguments():
     parser.add_argument('--archive', action='store_true', help='use an install without the runtime indexes')
     parser.add_argument('--out-of-line', help='require one retained and one out-of-line release variant')
     parser.add_argument('--budget', action='store_true', help='require release splices past the growth budget')
+    parser.add_argument('--pack', action='store_true', help='use the installed std packs and require packed fragments')
     parser.add_argument('--lease', type=int, action='append', default=[], help=argparse.SUPPRESS)
     return parser
 
@@ -315,6 +323,8 @@ def main():
         parser.error('give KOVA SOURCE WORK, or SOURCE WORK with --main')
     if args.warm and (args.release or args.invalid):
         parser.error('--warm requires a successful development program')
+    if args.pack and (args.release or args.invalid):
+        parser.error('--pack requires a development build: release and check use no packs')
     if (args.out_of_line or args.budget) and not args.release:
         parser.error('--out-of-line and --budget require --release')
     *compiler, source, work = args.paths
@@ -326,7 +336,7 @@ def main():
     # A store capture's worker holds the store's locks until it and its commands exit.
     oracle.CAPTURE_FDS = tuple(args.lease)
     run(compiler[0].resolve(), source.resolve(), work.resolve(), args.release, args.invalid, args.warm,
-        args.archive, args.out_of_line, args.budget)
+        args.archive, args.out_of_line, args.budget, args.pack)
 
 
 if __name__ == '__main__':

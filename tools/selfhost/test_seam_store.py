@@ -143,13 +143,13 @@ class Key(unittest.TestCase):
     def test_capture_gets_exactly_the_keyed_flags(self):
         parser = seam_fixtures.arguments()
         for argv in ([], ['--release', '--out-of-line', 'app::separate'], ['--release', '--budget'], ['--warm'],
-                     ['--invalid'], ['--archive']):
+                     ['--invalid'], ['--archive'], ['--pack']):
             with self.subTest(argv=argv):
                 args = vars(parser.parse_args(['--main', 'HEAD', 'in', 'out', *argv]))
                 flags = {k: v for k, v in args.items() if k not in seam_fixtures.NOT_FLAGS}
                 again = vars(parser.parse_args(['k', 'in', 'out', *seam_fixtures.flag_argv(flags)]))
                 self.assertEqual({k: v for k, v in again.items() if k not in seam_fixtures.NOT_FLAGS}, flags)
-                self.assertEqual(set(flags), {'release', 'invalid', 'warm', 'archive', 'out_of_line', 'budget'})
+                self.assertEqual(set(flags), {'release', 'invalid', 'warm', 'archive', 'out_of_line', 'budget', 'pack'})
 
 
 if __name__ == '__main__':

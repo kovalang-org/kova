@@ -1,14 +1,14 @@
 # Compiler seam fixtures
 
-`seam_fixtures.py KOVA SOURCE WORK` captures a build twice in fresh cache namespaces, at identical input spellings. It compares the command's status, streams and written files with the recorder off, then compares both captures. It removes each copied source tree before replay. Use a Zig-built host install with its `kova-runtime/std-prefix.image`. `--invalid` records a refused `check`; `--release` records release planning and its resolver. `WORK` must be new. The recorder is `KOVA_INTERNAL_SEAM_FIXTURES=DIR`; the harness sets it together with the receipts it compares. To record by hand, also set `KOVA_INTERNAL_CORE_GRAPHS`: the core and warm recorders take their body keys from that receipt, and without it they write `core.failed` or `warm.failed` (`MissingKeys`) instead of `core-N.ksc` and `warm-0.ksw`. Captures are inputs of one compiler build: read them with the replay of the same build. The four-byte magic carries the format version, and each record and object carries a check keyed by its row type's name, which catches a renamed type but not a changed field.
+`seam_fixtures.py KOVA SOURCE WORK` captures a build twice in fresh cache namespaces, at identical input spellings. It compares the command's status, streams and written files with the recorder off, then compares both captures. It removes each copied source tree before replay. Use a Zig-built host install with its `kova-runtime/std-prefix.image`. `--invalid` records a refused `check`; `--release` records release planning and its resolver; `--pack` records a build that links installed std fragments. `WORK` must be new. The harness sets `ZERO_AR_DATE=1`: without it Apple's linker hashes its input objects' modification times into a system-linked executable's UUID, so no two builds match. The recorder is `KOVA_INTERNAL_SEAM_FIXTURES=DIR`; the harness sets it together with the receipts it compares. To record by hand, also set `KOVA_INTERNAL_CORE_GRAPHS`: the core and warm recorders take their body keys from that receipt, and without it they write `core.failed` or `warm.failed` (`MissingKeys`) instead of `core-N.ksc` and `warm-0.ksw`. Captures are inputs of one compiler build: read them with the replay of the same build. The four-byte magic carries the format version, and each record and object carries a check keyed by its row type's name, which catches a renamed type but not a changed field.
 
 ## Checker and core
 
 | Input | Rows in storage order | Zig consumer and comparison |
 |---|---|---|
-| `front-N.ksf` | Request (target, purpose, root selection, package visibility, selected std modules); C headers (logical path and existing `KCR` table); ordered source snapshots and parser rows, including pending bodies; incoming diagnostics | `kova --internal-replay-checker front-N.ksf front-N.ksd`: runs the checker, compares `front-N.tsv` (ordered diagnostics/edits) and its lane of `bodies.tsv` (coverage and body, type, occurrence, edge, fact, edit and demand streams). |
+| `front-N.ksf` | Request (target, purpose, root selection, package visibility, selected std modules); C headers (logical path and existing `KCR` table); ordered source snapshots and parser rows, including pending bodies; incoming diagnostics; installed std pack forms | `kova --internal-replay-checker front-N.ksf front-N.ksd`: runs the checker, compares `front-N.tsv` (ordered diagnostics/edits) and its lane of `bodies.tsv` (coverage and body, type, occurrence, edge, fact, edit and demand streams). |
 | `front-N.ksd` | File scope rows; ordered local signatures and type declarations, using the installed std prefix's slots for inherited references | Reader binds sources and table positions and supplies the decoded local signatures to body checking. Declaration collection still rebuilds its private indexes and AST-dependent default bindings. |
-| `core-N.ksc` | Route/target/ABI inputs, snapshot and image roots; C tables; neutral checked image metadata; local layouts and sparse prefix layout changes; functions, sparse prefix functions, tests and source keys | `kova --internal-replay-core core-N.ksc`: binds the installed prefix and runs planning, checked-fact lowering, verification, optimisation and native emission without running the package checker. Compare the ordered `graphs.tsv` and verified pre-Opt `graphs.rows`. |
+| `core-N.ksc` | Route/target/ABI inputs, snapshot and image roots; C tables; neutral checked image metadata; local layouts and sparse prefix layout changes; functions, sparse prefix functions, tests and source keys; installed std pack forms | `kova --internal-replay-core core-N.ksc`: binds the installed prefix (and packs, when the capture used them) and runs planning, checked-fact lowering, verification, optimisation and native emission without running the package checker. Compare the ordered `graphs.tsv` and verified pre-Opt `graphs.rows`. |
 
 The body lookup key is the existing checked-body key: logical package and file, half-open source byte span, role (including nested origin), and ordinary, template, or concrete type arguments. Do not match body rows by mangled symbol or the function slot alone. Slice order is significant. Function/type slots are joins into the recorded prefix-plus-local row spaces; occurrence, binding and node references are local to their recorded owners. These are not runtime addresses or names that survive a declaration reordering.
 
@@ -49,26 +49,54 @@ For release, use `--release --out-of-line PACKAGE::FUNCTION` on a program with o
 
 `--release --budget` instead requires a caller whose hot splices run out of the per-caller growth budget: `graphs.tsv` must show both an admitted splice and a `budget` refusal. A loop that calls one mid-sized (large, not small) callee from about sixty sites is enough.
 
+## Packed std fragments
+
+A development `build` for the host links each std function it can from the install's packs (`kova-runtime/std-written.pack`, and `std-hosted.pack` for a hosted image) instead of checking and emitting it. Packs are not used for release builds, `check`, other targets, or packages with C sources, libraries, `import c` or their own marks. `--pack` captures that route: the harness drops `KOVA_INTERNAL_NO_STD_PACK` and requires a `packed` event in `graphs.tsv`, because a missing or mismatched pack falls back to source without a word.
+
+A pack is an install input like the std prefix image, so the fixtures name it and do not copy it. The last section of `KSF` and of `KSC` is one `std_pack.Opened` row: the forms the build opened (`none`, `written`, or `both`). A section added at the end needs no new magic: readers find sections by position and skip those after the ones they read. This matters because a function is linked only when every open form has it. The replays open the same forms from the replaying install and fail with `MissingStdPack` if they are absent. A linked function's checked row carries `pack_flags` and a boundary-only body, and core emits nothing for it. Its fragment is the pack's: `fragments-I.kfr` ends with the packed run, after the bodies and constants. That run holds each packed name the image requested, in request order, then each name their imports reach that neither the constants nor an earlier packed fragment define, each copied from the pack (`Link` in `src/std_pack.zig`). An emission port reads that run from the same pack file and compares the whole ordered `KFR`. The written link fixture holds the packed fragments like any other.
+
 ## Coverage
 
-`python3 tools/test.py fast` captures and replays `seam_smoke.kova` (a scalar branch program like the first row; checker, core, MIR, fragments and written link) after a change to the fixture writers and readers, their codec or `src/checked*.zig`; `--only seam-fixtures` runs it by hand. Each row passed the harness: two captures identical, recorder off and on identical, and the replay byte-equal at every seam the input reaches.
+`seam_corpus.py KOVA OUT` captures every row below with one install (`--list` names the rows, `--only NAME...` picks some). Each row passed the harness on each host: two captures identical, recorder off and on identical, and the replay byte-equal at every seam the input reaches. The hosts are x86-64 Linux (glibc), arm64 Linux (Fedora, 4 KiB pages) and macOS on Apple silicon, each with a Debug install of the same compiler sources. `python3 tools/test.py fast` runs the `scalar` and `pack-hello` rows after a change to the fixture writers and readers, their codec, the std pack reader or `src/checked*.zig`; `--only seam-fixtures` runs them by hand.
 
-| Input | Checker | Core | MIR | Fragments | Written link |
+| Row | Input | Seams reached | x86-64 Linux | arm64 Linux | macOS arm64 |
 |---|---|---|---|---|---|
-| Scalar branch program (single file) | yes | yes | yes | yes | yes |
-| Same, install without runtime indexes (`--archive`) | yes | yes | yes | yes | yes, archive walk too |
-| `tests/cases/c-abi/c_narrow_args_program` (`import c`, system C link) | yes | yes | yes | yes | not replayed (system C link) |
-| Calls to prototypes 1, 32,768 and 39,999 of a 40,000-prototype C header (`import c`) | yes | yes, bound at their table positions | yes | yes | not replayed (system C link) |
-| `tests/cases/modules/package` (three modules) | yes | yes | yes | yes | yes |
-| 32,768-operator wrapping expression with branch and `List` cleanup | yes | yes | yes | yes | yes |
-| Same with a late unknown name (`--invalid`) | yes (refusal and edits) | none | none | none | none |
-| Generated 100k-line package (seed 964) | yes | yes | yes | yes | yes |
-| All 29 scoreboard packages, development build | yes | yes | yes | yes | yes (`math_fns` with an archive walk) |
-| Warm hosted hit, then written fragment miss (`--warm`) | hit, no replay | yes, from `KSW` | yes | yes | yes, equal to cold |
-| Release retained and out-of-line variant (`--out-of-line`) | yes | yes | yes | yes | yes |
-| Release growth budget exhausted (`--budget`) | yes | yes | yes | yes | yes |
+| `scalar` | `seam_smoke.kova`, a branch and a call | checker, core, MIR, fragments, written link | pass | pass | pass |
+| `scalar-archive` | Same, install without runtime indexes (`--archive`) | same, and the archive walk | pass | pass | pass |
+| `c-narrow-args` | `tests/cases/c-abi/c_narrow_args_program` (`import c`, system C link) | checker, core, MIR, fragments; link not replayed | pass | pass | pass |
+| `wide-header` | Calls to prototypes 1, 32,768 and 39,999 of a 40,000-prototype C header (`import c`) | checker, core (bound at their table positions), MIR, fragments; link not replayed | pass | pass | pass |
+| `modules` | `tests/cases/modules/package` (three modules) | all five | pass | pass | pass |
+| `wide` | 32,768-operator wrapping expression with branch and `List` cleanup | all five | pass | pass | pass |
+| `wide-invalid` | Same with a late unknown name (`--invalid`) | checker (refusal and edits) | pass | pass | pass |
+| `scale-100k` | Generated 100k-line package (seed 964) | all five | pass | pass | pass |
+| `warm` | Warm hosted hit, then written fragment miss (`--warm`) | checker hit without replay; core from `KSW`, MIR, fragments, link equal to cold | pass | pass | pass |
+| `release-out-of-line` | Release retained and out-of-line variant (`--out-of-line`) | all five | pass | pass | pass |
+| `release-budget` | Release growth budget exhausted (`--budget`) | all five | pass | pass | pass |
+| `pack-hello` | `tests/cases/programs/hello` with the installed packs (`--pack`) | all five, packed run in `KFR` | pass | pass | pass |
+| `pack-wordfreq` | `tests/cases/programs/wordfreq` (`--pack`) | all five, packed run in `KFR` | pass | pass | pass |
+| `pack-100k` | The 100k-line package (`--pack`) | all five, packed run in `KFR` | pass | pass | pass |
+| `score-*` | All 29 scoreboard packages, development build | all five (`math_fns` with an archive walk) | pass | pass | pass |
 
-Not covered: the system C link (the program object and the C driver's link), packed std fragment replay, test and library images, hosts other than x86-64 Linux, and every graph of a large image at the MIR seam (two witnesses per image; the fragment seam compares all of them). The recorder's cost with it off was not measured. With it off, each stage checks one null pointer, while the MIR allocation hook (`mir_tape.observe`) and native emission (`Native.fragment`) check one per body.
+The written link is ELF on Linux and Mach-O on macOS, where the product's signature and UUID are compared too. The `--warm` row launches hosted images on each host, but the harness only uses them as controls and records no hosted image.
+
+Not covered: the system C link (the program object and the C driver's link), hosted images (`run`, and so the hosted pack form), test and library images, 16 KiB-page arm64 Linux (`--host linux-arm64-16k` runs it), and every graph of a large image at the MIR seam (two witnesses per image; the fragment seam compares all of them). The recorder's cost with it off was not measured. With it off, each stage checks one null pointer, while the MIR allocation hook (`mir_tape.observe`) and native emission (`Native.fragment`) check one per body.
+
+## Where the fixtures come from
+
+Regenerate them; keep none in git. A capture is an input of one compiler build: the row checks name types, not fields, and the readers bind the installed std prefix and packs by position. A committed copy would go stale with the next change to a checked type, and the full set is about 500 MB per host, two thirds of it the two 100k-line rows. A port takes them for its base commit, the first way that applies:
+
+```sh
+python3 tools/selfhost/seam_corpus.py --main MAIN_SHA OUT            # x86-64 Linux, compiler unchanged
+python3 tools/selfhost/seam_corpus.py zig-out/bin/kova OUT           # a branch that changes the Zig compiler
+python3 tools/selfhost/seam_corpus.py --host linux-arm64 OUT         # arm64 Linux
+python3 tools/selfhost/seam_corpus.py --host macos OUT               # macOS arm64
+```
+
+- **The shared store** (`--main`, the default for a port that does not change the Zig compiler): each row is copied from the store described under "Shared captures of main", by main's stored ReleaseFast install, and captured there only on a miss, so all agents on this host share one capture per main commit, input and flags. `MAIN_SHA` is a main commit with a stored install (a commit directory in `oracle.STORE`); nothing is built. Add `--only NAME...` for the rows a port needs; for an input outside the corpus, use `seam_fixtures.py --main MAIN_SHA SOURCE WORK [flags]`.
+- **Its own install** when the branch changes the fixture writers, a checked type or anything else the capture reads: a branch's output must never enter the shared store.
+- **Another host** (`--host`) for arm64 and Mach-O fixtures, which have no shared store: it runs the second form there through `tools/remote_run.py` (it needs `KOVA_REMOTE_HOST`), with a Debug install of HEAD's commit built on that host (`--at REF` picks another), and streams the tree back into `OUT`.
+
+`OUT/NAME/one/` holds a row's fixtures, `OUT/NAME/plain/product-*` its cold build's products, and `OUT/coverage.tsv` lists each row's result and the seams it reached. Capturing the whole set takes about 12 minutes on an x86-64 desktop and about 8 on an M4 Pro or in its arm64 Linux VM, plus the build; a store hit takes seconds. The files are host-independent data: a port can read another host's capture anywhere. Only the Zig replay commands need the capturing host's install, because they bind its prefix and packs.
 
 ## Using the fixtures from another implementation
 
@@ -77,6 +105,7 @@ A port of one stage reads the fixture of the seam before it and writes what the 
 - **Checker port:** read `front-N.ksf` (sources, pending bodies, C tables, incoming diagnostics) and `front-N.ksd` (scopes, signatures, type declarations). Compare its diagnostics and edits with `front-N.tsv`. Encode the checked bodies it produces as the checked-body rows of `core-N.ksc` (functions, sparse prefix functions, tests and source keys) and compare those bytes.
 - **Core port:** read `core-N.ksc` (and for warm, `warm-0.ksw` with `front-0.ksf`/`front-0.ksd`); encode its verified pre-Opt graphs as `graphs.rows` frames and compare those bytes.
 - **Selection and allocation port:** read the graph run of `mir-I-N.ksm`; compare its `MIR2` input, allocation result and emitted fragment.
+- **Emission port:** compare its ordered fragments with all of `fragments-I.kfr`. For a `--pack` capture, append the packed run from the install's pack, as `Link` does.
 - **Linker port:** read `link-I.ksl` or `archive-I.ksl` and compare the executable with `product-0` of the capture.
 
 The Zig replay commands above are the reference reader for each file.

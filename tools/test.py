@@ -160,9 +160,10 @@ ROUTES = (
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
           fast=frozenset({'selfhost'})),
     Route('self-host tools', r'tools/selfhost/', python=('tools/selfhost',)),
-    # The seam fixtures' writers and readers follow the checked row types: capture and replay one small program.
-    Route('seam fixtures', r'(?:src/(?:checked\w*|seam_wire|checker/std_prefix_wire|driver/(?:\w+_fixture|fixture_rows)'
-          r'|core/(?:backend_fixture|opt/kernel_wire))\.zig|tools/selfhost/(?:seam_fixtures\.py|seam_smoke\.kova))$',
+    # The seam fixtures' writers and readers follow the checked row types: capture and replay one small program,
+    # from source and with the installed std packs.
+    Route('seam fixtures', r'(?:src/(?:checked\w*|seam_wire|std_pack|checker/std_prefix_wire|driver/(?:\w+_fixture|fixture_rows)'
+          r'|core/(?:backend_fixture|opt/kernel_wire))\.zig|tools/selfhost/(?:seam_(?:fixtures|corpus)\.py|seam_smoke\.kova))$',
           fast=frozenset({'seam-fixtures'})),
     Route('seam fixture schema', fixture_schema_sources(), fast=frozenset({'fixture-schema'})),
     Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
@@ -799,8 +800,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table')])
     if seam:
         add('seam-fixtures', extra.get('seam-fixtures', '--only=seam-fixtures'),
-            [sys.executable, '-B', 'tools/selfhost/seam_fixtures.py', 'zig-out/bin/kova', 'tools/selfhost/seam_smoke.kova',
-             str(scratch / 'seam-fixtures')])
+            [sys.executable, '-B', 'tools/selfhost/seam_corpus.py', 'zig-out/bin/kova', str(scratch / 'seam-fixtures'),
+             '--only', 'scalar', 'pack-hello'])
     if 'fixture-schema' in extra or only == 'fixture-schema':
         add('fixture-schema', extra.get('fixture-schema', '--only=fixture-schema'),
             [*heavy, 'zig', 'build', 'fixture-schema-check', '--summary', 'line'])
@@ -1084,9 +1085,10 @@ def short(step):
     if step.argv[:3] == [sys.executable, '-B', SHARED_BUILD]:  # the build the store runs on a miss
         return short(replace(step, argv=step.argv[5 if step.argv[3] == '--into' else 3:]))
     if step.argv[0] == sys.executable:
+        script = str((ROOT / step.argv[2]).relative_to(ROOT))  # absolute or relative to the checkout
         if '--' in step.argv:  # a check of the changed files: the reason names them
-            return shlex.join([str(Path(step.argv[2]).relative_to(ROOT)), *step.argv[3:step.argv.index('--')]])
-        return shlex.join([str(Path(step.argv[2]).relative_to(ROOT)), *step.argv[3:]])
+            return shlex.join([script, *step.argv[3:step.argv.index('--')]])
+        return shlex.join([script, *step.argv[3:]])
     if step.argv[:3] == zig_fmt_command([]):
         return f'zig fmt --check ({len(step.argv) - 3} files)'
     argv = [str(a) for a in step.argv if a != VERIFY]

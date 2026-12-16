@@ -119,7 +119,27 @@ pub const Installed = struct {
     pub fn close(s: *Installed, io: Io) void {
         for (&s.maps.values) |*m| if (m.*) |*mm| mm.destroy(io);
     }
+
+    pub fn opened(s: *const Installed) Opened {
+        if (s.packs.get(.written) == null) return .none;
+        return if (s.packs.get(.hosted) == null) .written else .both;
+    }
+
+    /// The packs a recorded build used, from this compiler's install, for a
+    /// replay: a pack is an install input like the std prefix image. The
+    /// mappings last as long as the process.
+    pub fn reopen(a: A, io: Io, used: Opened) !?*const Installed {
+        if (used == .none) return null;
+        const s = try a.create(Installed);
+        s.* = .open(a, io, used == .written);
+        if (s.opened() != used) return error.MissingStdPack;
+        return s;
+    }
 };
+
+/// Which forms a build opened. Lookups depend on it: a function is linked
+/// only when every open form has it.
+pub const Opened = enum { none, written, both };
 
 /// Defer the pack tail until the compiler has emitted its constants, so
 /// objects named by both sources are defined just once. No other compiler

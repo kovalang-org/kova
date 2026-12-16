@@ -14,6 +14,7 @@ const graphs = @import("../core/graph_receipt.zig");
 const keys = @import("../checker/body_receipt.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
+const std_pack = @import("../std_pack.zig");
 const Warm = @import("warm_fixture.zig").Replay;
 
 pub const Action = enum { build, run, tests };
@@ -59,6 +60,7 @@ pub const ksc = wire.Format("KSC\x03", struct {
     prefix_functions: PrefixFunction,
     tests: Test,
     files: File,
+    packs: std_pack.Opened,
 });
 const CType = struct { slot: u32, row: c.TypeDecl };
 const Function = struct { row: c.Function, key: ?keys.CoreKeys.Key };
@@ -67,7 +69,6 @@ const Test = struct { row: c.Test, key: ?keys.CoreKeys.Key };
 const File = struct { name: []const u8, file: keys.File };
 
 pub fn record(sink: *wire.Sink, module: c.Module, opts: Options) !void {
-    if (module.pack != null) return error.UnsupportedFixture;
     const observed = keys.core_keys orelse return error.MissingKeys;
     if (observed.failed) return error.MissingKeys;
     var arena: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
@@ -135,6 +136,8 @@ pub fn record(sink: *wire.Sink, module: c.Module, opts: Options) !void {
         }
     }.less);
     try e.add(File, files);
+    // Last, so readers of the sections above need no change.
+    try e.add(std_pack.Opened, &.{if (module.pack) |p| p.opened() else .none});
     const i = sink.core;
     sink.core += 1;
     try e.save(sink.*, try std.fmt.allocPrint(a, "core-{d}.ksc", .{i}));
@@ -170,6 +173,7 @@ pub fn replay(a: A, io: Io, env: *const std.process.Environ.Map, path: []const u
     const fn_edits = try d.read(PrefixFunction);
     const tests = try d.read(Test);
     const files = try d.read(File);
+    const packs = try d.one(std_pack.Opened);
     try d.end();
     var module: c.Module = .{
         .main = input.main,
@@ -182,6 +186,7 @@ pub fn replay(a: A, io: Io, env: *const std.process.Environ.Map, path: []const u
         .hashing = input.hashing,
         .c_headers = headers,
         .constants = input.constants,
+        .pack = try std_pack.Installed.reopen(a, io, packs),
     };
     if (input.prefix_types != 0 or input.prefix_functions != 0) {
         const prefix = try @import("std_units.zig").fixturePrefix(a, io, env, opts.machine.target, input.std_link);
