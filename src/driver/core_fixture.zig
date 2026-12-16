@@ -14,7 +14,6 @@ const graphs = @import("../core/graph_receipt.zig");
 const keys = @import("../checker/body_receipt.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
-const magic = "KSC\x03";
 const Warm = @import("warm_fixture.zig").Replay;
 
 pub const Action = enum { build, run, tests };
@@ -47,6 +46,20 @@ const Image = struct {
     hashing: ?c.Hashing,
     constants: []const c.ExportConst,
 };
+/// Checked-to-core inputs: ABI and route options, image roots, C tables, local and changed prefix layouts and functions.
+pub const ksc = wire.Format("KSC\x03", struct {
+    options: Options,
+    image: Image,
+    c_tables: []const u8,
+    c_roots: []const u8,
+    c_headers: c.CHeader,
+    local_types: c.TypeDecl,
+    prefix_types: CType,
+    functions: Function,
+    prefix_functions: PrefixFunction,
+    tests: Test,
+    files: File,
+});
 const CType = struct { slot: u32, row: c.TypeDecl };
 const Function = struct { row: c.Function, key: ?keys.CoreKeys.Key };
 const PrefixFunction = struct { slot: u32, function: Function };
@@ -68,7 +81,7 @@ pub fn record(sink: *wire.Sink, module: c.Module, opts: Options) !void {
         blob.* = try c_wire.writeTable(a, c_wire.rootOf(h.path), h.table);
         h.path = h.shown;
     }
-    var e: wire.Encoder = .init(a, .{ .files = &.{}, .c_tables = tables });
+    var e: wire.Encoder = .init(a, .{ .files = &.{}, .c_tables = tables }, ksc.layout);
     try e.add(Options, &.{opts});
     try e.add(Image, &.{.{
         .std_link = sink.std_link,
@@ -124,7 +137,7 @@ pub fn record(sink: *wire.Sink, module: c.Module, opts: Options) !void {
     try e.add(File, files);
     const i = sink.core;
     sink.core += 1;
-    try e.save(sink.*, try std.fmt.allocPrint(a, "core-{d}.ksc", .{i}), magic);
+    try e.save(sink.*, try std.fmt.allocPrint(a, "core-{d}.ksc", .{i}));
 }
 
 fn bodyKey(k: *const keys.CoreKeys, id: ?[]const u8) ?keys.CoreKeys.Key {
@@ -137,7 +150,7 @@ fn functionRow(k: *const keys.CoreKeys, f: c.Function) Function {
 
 pub fn replay(a: A, io: Io, env: *const std.process.Environ.Map, path: []const u8, warm_paths: []const [:0]const u8, out: *Io.Writer) !void {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(512 * 1024 * 1024));
-    var d = try wire.Decoder.open(a, bytes, magic);
+    var d = try wire.Decoder.open(a, bytes, ksc.layout);
     const opts = try d.one(Options);
     const input = try d.one(Image);
     const blobs = try d.read([]const u8);

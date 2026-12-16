@@ -44,6 +44,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`entry.zig`](entry.zig) — The requested build entry: tests, program or library.
 - [`facts_census.zig`](facts_census.zig) — Opt-in integrity checks and retained-storage accounting for exported facts.
 - [`facts_obligations.zig`](facts_obligations.zig) — Qualification-only ownership inventory.
+- [`fixture_schema.zig`](fixture_schema.zig) — Prints the wire schema of the seam fixtures framed by `driver/fixture_rows.zig` (codec: `checker/std_prefix_wire.zig`), by reflection over their declared row types, for implementations that read or write those files.
 - [`format.zig`](format.zig) — The formatter.
 - [`graph_kernel.zig`](graph_kernel.zig) — Standalone driver for the recorded core graph kernels.
 - [`instances.zig`](instances.zig) — Visit a checked body for specialization: resolve its types, calls and tables.

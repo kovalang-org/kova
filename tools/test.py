@@ -113,6 +113,28 @@ class Route:
 
 # The Python unit-test folders the batch python-tests lane runs; `fast` runs them for a tools change.
 GATE_PYTHON = ('tools/gate', 'tools')
+FIXTURE_SCHEMA = 'tools/selfhost/fixture-schema.txt'
+
+
+def fixture_schema_sources():
+    """The paths whose edit can change the seam fixtures' committed wire schema: its printer, the build step and
+    codec, and the file of each type it describes, which the entry's Zig type name gives (`checker.tables.Signature`:
+    src/checker/tables.zig). A type that enters the schema does so through a field of a type already in it."""
+    root = Path(__file__).resolve().parents[1]
+    files = {'build.zig', FIXTURE_SCHEMA, 'src/fixture_schema.zig', 'src/checker/std_prefix_wire.zig',
+             'src/driver/fixture_rows.zig'}
+    schema = root / FIXTURE_SCHEMA
+    for line in schema.read_text().splitlines() if schema.is_file() else ():
+        if line[:1] in ('', ' ', '#'):
+            continue
+        # A generic's name holds its arguments' names too: `enums.EnumSet(core.opt_policy.Pass)`.
+        for name in re.findall(r'[A-Za-z_][\w.]*', line.split(' ', 1)[0]):
+            parts = name.split('.')
+            files.update(next(([path] for k in range(len(parts) - 1, 0, -1)
+                               if (root / (path := 'src/' + '/'.join(parts[:k]) + '.zig')).is_file()), []))
+    return '(?:' + '|'.join(re.escape(path) for path in sorted(files)) + ')$'
+
+
 ROUTES = (
     Route('compiler source', r'(?:src/|lib/|vendor/|build(?:_runtime)?\.zig)(?!.*\.md$)', fast=frozenset({'units', 'build'}),
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
@@ -138,6 +160,7 @@ ROUTES = (
     Route('seam fixtures', r'(?:src/(?:checked\w*|seam_wire|checker/std_prefix_wire|driver/(?:\w+_fixture|fixture_rows)'
           r'|core/(?:backend_fixture|opt/kernel_wire))\.zig|tools/selfhost/(?:seam_fixtures\.py|seam_smoke\.kova))$',
           fast=frozenset({'seam-fixtures'})),
+    Route('seam fixture schema', fixture_schema_sources(), fast=frozenset({'fixture-schema'})),
     Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
           fast=frozenset({'docs'})),
     # Each std module's C, built for programs and libraries; a library's object keeps its exports alone.
@@ -274,7 +297,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             'seam-fixtures', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+             'seam-fixtures', 'fixture-schema', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
@@ -761,6 +784,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         add('seam-fixtures', extra.get('seam-fixtures', '--only=seam-fixtures'),
             [sys.executable, '-B', 'tools/selfhost/seam_fixtures.py', 'zig-out/bin/kova', 'tools/selfhost/seam_smoke.kova',
              str(scratch / 'seam-fixtures')])
+    if 'fixture-schema' in extra or only == 'fixture-schema':
+        add('fixture-schema', extra.get('fixture-schema', '--only=fixture-schema'),
+            [*heavy, 'zig', 'build', 'fixture-schema-check', '--summary', 'line'])
     if 'cread-archive' in extra or only == 'cread-archive':
         add('cread-archive', extra.get('cread-archive', '--only=cread-archive'),
             [*queued('build'), sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)], after=('build',))

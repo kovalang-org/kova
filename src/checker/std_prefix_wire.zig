@@ -26,17 +26,17 @@ pub const Bindings = struct {
     /// A fixture's reference to an object that is either bound (to a file or
     /// C table) or written into the file as a standalone object. Bound
     /// prototypes carry the table ordinal, then the position in the table.
-    fn Ref(comptime T: type) type {
+    pub fn Ref(comptime T: type) type {
         return union(enum) { bound: if (T == c.Function) [2]u32 else u32, object: u32 };
     }
 
-    fn external(comptime T: type) bool {
+    pub fn external(comptime T: type) bool {
         return T == diag.Source or T == tables.FileScope or T == C.Header or T == c.Table or T == c.Function;
     }
 
     /// Sources and prototypes need not be bound; a fixture writes the
     /// unbound ones as objects.
-    fn optional(comptime T: type) bool {
+    pub fn optional(comptime T: type) bool {
         return T == diag.Source or T == c.Function;
     }
 
@@ -117,11 +117,11 @@ fn word(a: Allocator, bytes: *Buffer, n: usize) Error!void {
     try bytes.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(n))));
 }
 
-fn wireInt(comptime T: type) type {
+pub fn wireInt(comptime T: type) type {
     return @Int(.unsigned, std.mem.alignForward(usize, @bitSizeOf(T), 8));
 }
 
-fn typeKey(comptime T: type) u64 {
+pub fn typeKey(comptime T: type) u64 {
     @setEvalBranchQuota(100_000);
     // Stored record checks retain the type names used before the checked modules merged.
     const facts_name = comptime wireTypeName(@typeName(T), "checked.facts.", "facts.");
@@ -141,7 +141,15 @@ fn check(key: u64, index: usize, data: []const u8) u64 {
     return std.hash.Wyhash.hash(key ^ index, data);
 }
 
-const Items = []*C.Expr;
+pub const Items = []*C.Expr;
+
+/// A function pointer has an ABI shape, not a declaration site. Only exported
+/// definitions initialize the parameter location, so this field's parameters
+/// are written with an empty `at` (file "", line 0, column 0).
+pub fn unplaced(comptime T: type, comptime field: []const u8) bool {
+    return T == C.ExportFn and std.mem.eql(u8, field, "kinds");
+}
+
 const Object = struct { address: usize, kind: u64, extent: usize = 0 };
 
 pub const Encoder = struct {
@@ -278,9 +286,7 @@ pub const Encoder = struct {
                 }
             },
             .@"struct" => |info| inline for (info.field_names, info.field_types) |name, F| {
-                // A function pointer has an ABI shape, not a declaration site.
-                // Only exported definitions initialize the parameter location.
-                if (comptime T == C.ExportFn and std.mem.eql(u8, name, "kinds")) {
+                if (comptime unplaced(T, name)) {
                     try word(e.a, &e.scratch, value.kinds.len);
                     for (value.kinds) |kind| {
                         var param = kind;

@@ -10,10 +10,13 @@ const Target = @import("../target.zig").Target;
 const library_units = @import("std_units.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
-const magic = "KSF\x03";
-const declaration_magic = "KSD\x03";
 const tables = @import("../checker/tables.zig");
 const TypeInfo = @import("../checker/types.zig").TypeInfo;
+
+/// The checker's inputs: request, C headers, sources and parser rows, incoming diagnostics.
+pub const ksf = wire.Format("KSF\x03", struct { options: Options, headers: Header, units: Unit, diagnostics: diag.Diagnostic });
+/// Declaration collection's outputs, in the same files' ordinal spaces.
+pub const ksd = wire.Format("KSD\x03", struct { scopes: Scope, signatures: tables.Signature, types: TypeInfo });
 
 const Scope = struct {
     name: []const u8,
@@ -41,13 +44,13 @@ pub const Declarations = struct {
         var arena: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var e: wire.Encoder = .init(a, .{ .files = table.list.files });
+        var e: wire.Encoder = .init(a, .{ .files = table.list.files }, ksd.layout);
         const scopes = try a.alloc(Scope, table.list.files.len);
         for (table.list.files, scopes) |f, *row| row.* = scope(f);
         try e.add(Scope, scopes);
         try e.add(tables.Signature, table.localSigs());
         try e.add(TypeInfo, table.types().local);
-        try e.save(self.sink, try std.fmt.allocPrint(a, "front-{d}.ksd", .{self.index}), declaration_magic);
+        try e.save(self.sink, try std.fmt.allocPrint(a, "front-{d}.ksd", .{self.index}));
     }
 };
 
@@ -68,7 +71,7 @@ pub const Restore = struct {
     }
 
     pub fn apply(self: Restore, table: *tables.Table) !void {
-        var d = try wire.Decoder.open(table.list.arena, self.bytes, declaration_magic);
+        var d = try wire.Decoder.open(table.list.arena, self.bytes, ksd.layout);
         d.rows.bindings.files = table.list.files;
         const scopes = try d.read(Scope);
         const sigs = try d.read(tables.Signature);
@@ -139,7 +142,7 @@ pub fn record(sink: *wire.Sink, units: []const checker.Unit, std_modules: []cons
     var arena: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var e: wire.Encoder = .init(a, .{ .files = &.{} });
+    var e: wire.Encoder = .init(a, .{ .files = &.{} }, ksf.layout);
     var packages: std.ArrayList(package.Package) = .empty;
     if (options.packages.root) |root| try packages.append(a, portablePackage(root));
     for (options.packages.dependencies.items) |dep| try packages.append(a, portablePackage(dep));
@@ -189,7 +192,7 @@ pub fn record(sink: *wire.Sink, units: []const checker.Unit, std_modules: []cons
     const i = sink.front;
     sink.front += 1;
     sink.std_link = try sink.a.dupe([]const u8, std_bound.items);
-    try e.save(sink.*, try std.fmt.allocPrint(a, "front-{d}.ksf", .{i}), magic);
+    try e.save(sink.*, try std.fmt.allocPrint(a, "front-{d}.ksf", .{i}));
 }
 
 fn hasModule(mods: []const []const u8, name: []const u8) bool {
@@ -215,7 +218,7 @@ pub const Input = struct {
 
 pub fn load(a: A, io: Io, env: *const std.process.Environ.Map, path: []const u8) !Input {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(512 * 1024 * 1024));
-    var d = try wire.Decoder.open(a, bytes, magic);
+    var d = try wire.Decoder.open(a, bytes, ksf.layout);
     const opts = try d.one(Options);
     const heads = try d.read(Header);
     const rows = try d.read(Unit);

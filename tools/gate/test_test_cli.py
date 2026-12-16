@@ -75,6 +75,21 @@ class Routing(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn('seam-fixtures', steps(Diff((path,)))[0])
 
+    def test_fixture_schema_check_tracks_the_files_of_the_types_it_describes(self):
+        # The printer, its build step and the codec; then files of types the committed schema names, directly
+        # (`checker.tables.Signature`), nested (`checker.types.Types.FnEntry`) or as a generic's argument
+        # (`enums.EnumSet(core.opt_policy.Pass)`).
+        for path in ('src/fixture_schema.zig', 'build.zig', 'src/checker/std_prefix_wire.zig', 'src/driver/fixture_rows.zig',
+                     'tools/selfhost/fixture-schema.txt', 'src/driver/front_fixture.zig', 'src/checker/tables.zig',
+                     'src/checker/types.zig', 'src/ast.zig', 'src/checked.zig', 'src/core/opt_policy.zig'):
+            with self.subTest(path=path):
+                planned = steps(Diff((path,)))[0]
+                self.assertIn('fixture-schema', planned)
+                self.assertNotIn('build', planned['fixture-schema'].after)
+        for path in ('src/core/verify.zig', 'src/mir/emit.zig', 'tools/selfhost/fixtures.md'):
+            with self.subTest(path=path):
+                self.assertNotIn('fixture-schema', steps(Diff((path,)))[0])
+
     def test_each_route_matches_its_paths_only(self):
         cases = {
             'tests/cases/programs/hello/expected.txt': {'case'},
@@ -96,12 +111,12 @@ class Routing(unittest.TestCase):
             'src/host/temp.zig': {'lowering, optimiser or native'},
             'tools/host_lint.py': {'tools'},
             'src/checker/moves.zig': {'checker', 'move, view or spawn rules'},
-            'src/checker/numeric.zig': {'checker'},
-            'src/checker.zig': {'checker'},
+            'src/checker/numeric.zig': {'checker', 'seam fixture schema'},
+            'src/checker.zig': {'checker', 'seam fixture schema'},
             'bench/lox/kova/src/main.kova': {'bench'},
             'tools/gate/README.md': set(),
             'tools/gate/batch.py': {'tools'},
-            'build.zig': {'compiler source', 'C reader archive'},
+            'build.zig': {'compiler source', 'C reader archive', 'seam fixture schema'},
             'tools/collect_musl.zig': set(),
             'lib/std/API.txt': {'std'},
             'src/README.md': set(),

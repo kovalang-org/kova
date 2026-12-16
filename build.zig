@@ -55,6 +55,30 @@ fn cReader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
     return lib;
 }
 
+/// The seam fixtures' wire schema, printed by reflection over their row types for other
+/// implementations: `fixture-schema` writes the committed copy, `fixture-schema-check` fails when
+/// it differs.
+fn fixtureSchema(b: *std.Build, compiler: *std.Build.Module) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/fixture_schema.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    });
+    _ = compiler;
+    const exe = b.addExecutable(.{ .name = "kova-fixture-schema", .root_module = module });
+    const committed = "tools/selfhost/fixture-schema.txt";
+    for ([_]struct { []const u8, []const u8, []const []const u8 }{
+        .{ "fixture-schema", "Write tools/selfhost/fixture-schema.txt from the seam fixtures' row types", &.{committed} },
+        .{ "fixture-schema-check", "Fail when tools/selfhost/fixture-schema.txt differs from the seam fixtures' row types", &.{ "--check", committed } },
+    }) |s| {
+        const run = b.addRunArtifact(exe);
+        run.addArgs(s[2]);
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        b.step(s[0], s[1]).dependOn(&run.step);
+    }
+}
+
 fn linkCReader(module: *std.Build.Module, reader: *std.Build.Step.Compile) void {
     module.addImport("cread_c", reader.root_module.import_table.get("cread_c").?);
     module.linkLibrary(reader);
@@ -254,6 +278,7 @@ pub fn build(b: *std.Build) !void {
         run_unit_tests.has_side_effects = true;
         t[0].dependOn(&run_unit_tests.step);
     }
+    fixtureSchema(b, kova.root_module);
 
     const seeds = b.option([]const u8, "seeds", "Inclusive seed range A..B for difftest");
     const failures = b.option([]const u8, "difftest-output", "Directory for saved difftest failures (default: difftest-failures)");

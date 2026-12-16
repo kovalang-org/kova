@@ -11,7 +11,8 @@ const bodies = @import("../checker/body_replay.zig");
 const types = @import("../checker/types.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
-const magic = "KSW\x03";
+/// A warm hit's body sources and calls, then the completed local types, interning rows and C function slots.
+pub const ksw = wire.Format("KSW\x03", struct { sources: Source, types: types.TypeInfo, made: Made, c_functions: u32, fn_entries: types.Types.FnEntry });
 
 const Source = struct {
     key: []const u8,
@@ -28,7 +29,7 @@ pub fn record(sink: wire.Sink, module: C.Module, cache: *const checker_cache.Cac
     defer arena.deinit();
     const a = arena.allocator();
     const ty = cache.table.list;
-    var e: wire.Encoder = .init(a, .{ .files = ty.files });
+    var e: wire.Encoder = .init(a, .{ .files = ty.files }, ksw.layout);
     const rows = try a.alloc(Source, cache.summaries.count());
     var slots = cache.summaries.iterator();
     for (rows) |*row| {
@@ -60,7 +61,7 @@ pub fn record(sink: wire.Sink, module: C.Module, cache: *const checker_cache.Cac
     try e.add(Made, made);
     try e.add(u32, ty.c_fns.items);
     try e.add(types.Types.FnEntry, ty.fn_entries.items);
-    try e.save(sink, try std.fmt.allocPrint(a, "warm-{d}.ksw", .{sink.core}), magic);
+    try e.save(sink, try std.fmt.allocPrint(a, "warm-{d}.ksw", .{sink.core}));
 }
 
 const checker_cache = @import("../checker/check_cache.zig");
@@ -73,7 +74,7 @@ pub const Replay = struct {
 
     pub fn open(a: A, io: Io, env: *const std.process.Environ.Map, path: []const u8, front_path: []const u8, declarations_path: []const u8) !Replay {
         const bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(512 * 1024 * 1024));
-        var d = try wire.Decoder.open(a, bytes, magic);
+        var d = try wire.Decoder.open(a, bytes, ksw.layout);
         const input = try a.create(front.Input);
         input.* = try front.load(a, io, env, front_path);
         // Build the private indexes from declaration inputs only. The cache

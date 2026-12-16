@@ -9,7 +9,8 @@ const input = @import("../native/static_input.zig");
 const Machine = @import("../native/machine.zig").Machine;
 const A = std.mem.Allocator;
 const Io = std.Io;
-const magic = "KSL\x01";
+/// The writer's options, the fragments and runtime objects (two image-wire runs), then the archives in input order.
+pub const ksl = wire.Format("KSL\x01", struct { request: Request, runs: []const u8, archives: []const u8 });
 
 const Request = struct {
     machine: Machine,
@@ -32,7 +33,7 @@ fn record(sink: wire.Sink, kind: []const u8, index: usize, req: Request, fragmen
     var arena: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var e: wire.Encoder = .init(a, .{ .files = &.{} });
+    var e: wire.Encoder = .init(a, .{ .files = &.{} }, ksl.layout);
     var written: Io.Writer.Allocating = .init(a);
     try image_wire.putCount(&written.writer, fragments.len);
     for (fragments) |f| try image_wire.writeFragment(&written.writer, f);
@@ -42,13 +43,13 @@ fn record(sink: wire.Sink, kind: []const u8, index: usize, req: Request, fragmen
     try e.add(Request, &.{req});
     try e.add([]const u8, &.{ written.written(), objects });
     try e.add([]const u8, lib_bytes);
-    try e.save(sink, try std.fmt.allocPrint(a, "{s}-{d}.ksl", .{ kind, index }), magic);
+    try e.save(sink, try std.fmt.allocPrint(a, "{s}-{d}.ksl", .{ kind, index }));
 }
 
 pub fn replay(a: A, io: Io, path: []const u8, product: []const u8) !void {
     const cwd = Io.Dir.cwd();
     const bytes = try cwd.readFileAlloc(io, path, a, .limited(512 * 1024 * 1024));
-    var d = try wire.Decoder.open(a, bytes, magic);
+    var d = try wire.Decoder.open(a, bytes, ksl.layout);
     const req = try d.one(Request);
     const runs = try d.read([]const u8);
     const libs = try d.read([]const u8);

@@ -17,7 +17,7 @@ import shared_build
 NOT_INSTALL = {
     'bench/install_pilot.py', 'tests/cases', 'tests/probes/run.py', 'tools/check_docs.py',
     'tools/check_docs_integration.py', 'tools/difftest.py', 'tools/doc_links.py', 'tools/src_map.py',
-    'tools/tls_suites/{s}',
+    'tools/tls_suites/{s}', 'tools/selfhost/fixture-schema.txt',
     'compiler',  # a cache option's name
 }
 FAKE_ZIG = r'''#!/usr/bin/env python3
