@@ -171,6 +171,7 @@ There are no changes to Zig's parser subjects or its document printer in that ra
 
 - **Own at the seam.** The native `libkova_cread.a` borrows the request only for the call. A `std::Cleanup` owner frees the foreign result on every return. Copy its bytes once, then decode after that owner is gone.
 - **Publish only on success.** Check the table (`KCR`) and optional receipt (`KCP`) within their own versioned bounds. Check counts before reserving rows and use a depth-limited worklist for nested types. Keep one table owner: callers borrow ordered rows and raw byte ranges, and expand relative paths only when needed. Checker usage, caching and C builds stay separate.
+- **Use the reader's profile for cache keys.** For the lookup, call the [reader's `PROFILE` mode](../vendor/aro/README.md#c-header-reader) with the same target and environment as the `TRACE` read. A host target without an environment is not a native read. Key the profile fields in the order used by `src/c_header_cache.zig` alongside the other preprocessing inputs. Before publishing, require the actual `TRACE` profile to match the lookup profile and validate the include observations separately. On a mismatch, use the fresh table uncached; never publish it under the lookup key. No compiler-side CPU probe is needed.
 - **Compare interpreted rows.** `python3 tools/test.py fast --only=c-table-parity` compares Zig and Kova re-encodings for a declaration header and a missing include. CI runs this with each host's native archive, not a cross-built fixture.
 
 ## Not ported
