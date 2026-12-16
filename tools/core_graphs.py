@@ -8,6 +8,7 @@ equal; malformed input raises ValueError. CLI exits 0/1/2 (equal/different/bad i
 import argparse
 from itertools import zip_longest
 from pathlib import Path
+from struct import unpack_from
 import sys
 
 from checked_bodies import DIGEST, HEX, KEY, check_key, describe as describe_body
@@ -119,13 +120,65 @@ def differences(before: bytes, after: bytes) -> list[str]:
     return result
 
 
+
+def raw_frames(data):
+    """Yield each frame's join key, graph bytes, and ordered index bytes."""
+    data = memoryview(data)
+    if data[:4] != b'CGI1':
+        raise ValueError('missing CGI1 header')
+    offset = 4
+    while offset + 4 <= len(data):
+        size, = unpack_from('<I', data, offset)
+        offset += 4
+        if size == 0 and offset == len(data):
+            return
+        end = offset + size
+        if size < 12 or end > len(data):
+            break
+        lane, ordinal, graph_size = unpack_from('<3I', data, offset)
+        start = offset + 12
+        split = start + graph_size
+        if graph_size == 0 or split >= end:
+            break
+        yield (lane, ordinal), (data[start:split], data[split:end])
+        offset = end
+    raise ValueError(f'incomplete CGI1 frame at offset {offset}')
+
+
+def row_differences(receipt, before, after):
+    """Compare raw bytes and also require complete coverage of pre-opt TSV rows."""
+    expected = [((lane, ordinal), describe(lane, key[:-1]))
+                for lane, (_, _, _, order) in enumerate(read(receipt))
+                for ordinal, (kind, key) in enumerate(order)
+                if kind == 'graph' and key[-1] == 'pre-opt']
+    if not expected:
+        raise ValueError('no pre-opt graphs in receipt')
+    for want, left, right in zip_longest(expected, raw_frames(before), raw_frames(after)):
+        if want is None or left is None or right is None:
+            raise ValueError('raw frame count does not match pre-opt receipt')
+        row, name = want
+        if left[0] != row or right[0] != row:
+            raise ValueError(f'{name}: expected frame {row}, found {left[0]} and {right[0]}')
+        for section, a, b in zip(('graph', 'index'), left[1], right[1]):
+            if a != b:
+                first, (x, y) = next((i, pair) for i, pair in enumerate(zip_longest(a, b))
+                                      if pair[0] != pair[1])
+                return [f'{name}: {section} byte {first}: {x} != {y}']
+    return []
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--rows-for', type=Path, metavar='TSV',
+                        help='compare CGI1 row files, keyed by this core graph receipt')
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path)
     args = parser.parse_args()
     try:
-        diff = differences(args.before.read_bytes(), args.after.read_bytes())
+        before, after = args.before.read_bytes(), args.after.read_bytes()
+        if args.rows_for:
+            diff = row_differences(args.rows_for.read_bytes(), before, after)
+        else:
+            diff = differences(before, after)
     except (OSError, ValueError) as err:
         print(err, file=sys.stderr)
         return 2

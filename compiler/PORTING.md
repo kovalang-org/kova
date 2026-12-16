@@ -159,6 +159,14 @@ There are no changes to Zig's parser subjects or its document printer in that ra
 
   The recorder prints the supplemental instruction bytes, patch results and logical-immediate digest on stderr. No Kova MIR or image placement code calls these encoders yet.
 
+## Core graph: Zig shape → Kova shape
+
+- `ArrayList` rows and arena slices → `core::Graph` owns writable rows; the body workspace owns one separate `core::Payloads`. Short operands stay inline; calls, checks, panics, static data, sites and variable-length runs live in the append-only store. Rows keep typed IDs and runs, never views.
+- **Rewrite rows, share payloads.** Give the pass separate input and output row owners and pass the same `Payloads` to both. For a rewrite that keeps IDs, start with the source lanes and block parameters, rebuild the block ranges, and bulk-append untouched instruction spans; append only the new call row and argument run for a changed call. End any payload views before appending; reacquire them from the same store for verification or emission. Consume or discard both graphs before resetting the store at the body boundary. Neither row owner borrows the other beyond the row copy.
+- Reset clears or drops columns by size, including the initialized instruction prefix. Excluding headers and allocator overhead, each graph and index keeps at most 1 MiB of column reservations; the shared payload store keeps at most 1.25 MiB. There is no per-pass copy or private payload suffix to recycle.
+- `Index.g` and pointers to definitions → index-owned dense arrays, `defining_inst(graph, value)` and borrowed predecessor runs. Input-depth DFS uses heap frames. Successor order is yes/no, success/failure, or stored switch targets including the default; predecessors are filled in block-ID and then successor order without deduplication. Reverse postorder and the dominator fixed point use that same edge order.
+- `verify_local` builds the index and checks graph-local shape, SSA and lane rules with the caller's entry and return lanes. It reports the first local block and one-based instruction or terminator position. The combined verifier must interleave semantic checks at their Zig positions: descriptor receipts after index construction; binding, ABI, trace, effect and guard checks during the row walk, not in a second scan.
+
 ## C declaration tables
 
 - **Own at the seam.** The native `libkova_cread.a` borrows the request only for the call. A `std::Cleanup` owner frees the foreign result on every return. Copy its bytes once, then decode after that owner is gone.

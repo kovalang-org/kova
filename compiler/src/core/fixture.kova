@@ -1,0 +1,1255 @@
+//! Adapter for the pre-opt graph/index fixture. The graph itself does not know
+//! the wire format or own ABI/checked tables. Only ABI rows are opaque here.
+
+import std
+import std::fs
+
+struct Reader {
+    at: usize = 0,
+}
+
+fn (r: mut Reader)->take(bytes: []u8, count: usize) []u8 in bytes {
+    let start: usize = r.at
+    if count > bytes.len() - start {
+        panic("truncated core graph fixture")
+    }
+    r.at += count
+    return bytes[start..<r.at]
+}
+
+fn (r: mut Reader)->word(bytes: []u8) u32 {
+    return u32.from_little_endian(r->take(bytes, 4))
+}
+
+fn (r: mut Reader)->wide(bytes: []u8) u64 {
+    return u64.from_little_endian(r->take(bytes, 8))
+}
+
+fn (r: mut Reader)->flag(bytes: []u8) bool {
+    let bit: u32 = r->word(bytes)
+    if bit > 1 {
+        panic("invalid boolean in core graph fixture")
+    }
+    return bit != 0
+}
+
+fn (r: mut Reader)->chunk(bytes: []u8) []u8 in bytes {
+    let count: u32 = r->word(bytes)
+    return r->take(bytes, usize(count))
+}
+
+fn (r: mut Reader)->run<T>(bytes: []u8) Run<T> {
+    return Run<T>{ start: r->word(bytes), count: r->word(bytes) }
+}
+
+fn (r: mut Reader)->id<T>(bytes: []u8) Id<T> {
+    return Id<T>{ index: r->word(bytes) }
+}
+
+fn (r: mut Reader)->maybe_id<T>(bytes: []u8) ?Id<T> {
+    if r->flag(bytes) {
+        return r->id<T>(bytes)
+    }
+    return null
+}
+
+fn (r: mut Reader)->pair(bytes: []u8) [2]ValueId {
+    return [r->id<ValueKey>(bytes), r->id<ValueKey>(bytes)]
+}
+
+struct Writer {
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn (w: mut Writer)->word(value: u32) {
+    w.bytes->append(u32.to_little_endian(value))
+}
+
+fn (w: mut Writer)->wide(value: u64) {
+    w.bytes->append(u64.to_little_endian(value))
+}
+
+fn (w: mut Writer)->flag(value: bool) {
+    if value {
+        w->word(1)
+    } else {
+        w->word(0)
+    }
+}
+
+fn (w: mut Writer)->chunk(bytes: []u8) {
+    w->word(u32(bytes.len()))
+    w.bytes->append(bytes)
+}
+
+fn (w: mut Writer)->run<T>(span: Run<T>) {
+    w->word(span.start)
+    w->word(span.count)
+}
+
+fn (w: mut Writer)->id<T>(id: Id<T>) {
+    w->word(id.index)
+}
+
+fn (w: mut Writer)->maybe_id<T>(id: ?Id<T>) {
+    w->flag(id != null)
+    if id != null {
+        w->id(id)
+    }
+}
+
+fn (w: mut Writer)->pair(pair: [2]ValueId) {
+    w->id(pair[0])
+    w->id(pair[1])
+}
+
+fn (w: mut Writer)->patch(at: usize, value: usize) {
+    w.bytes[at..<(at + 4)] = u32.to_little_endian(u32(value))
+}
+
+struct Fixture {
+    g: Graph = Graph{ .. },
+    payloads: Payloads = Payloads{ .. },
+    ix: Index = Index{ .. },
+    sig: Signature = Signature{ inputs: 0, .. },
+    results: List<Lane> = List<Lane>.new(),
+    abi_bytes: Runs<u8> = Runs<u8>{ .. },
+    prototypes: List<Run<u8>> = List<Run<u8>>.new(),
+}
+
+fn (r: mut Reader)->lane(bytes: []u8) Lane {
+    let word: u32 = r->word(bytes)
+    match word {
+        0 => return Lane.Bool
+        2 => return Lane.Ptr
+        3 => return Lane.F32
+        4 => return Lane.F64
+        _ => {
+            if (word & 0xfffe00ff) != 1 {
+                panic("invalid core lane fixture")
+            }
+            return Lane.Int{ bits: u8((word >> 8) & 255), signed: (word & 0x10000) != 0 }
+        }
+    }
+}
+
+fn (w: mut Writer)->lane(ty: Lane) {
+    match ty {
+        Lane.Bool => w->word(0)
+        Lane.Ptr => w->word(2)
+        Lane.F32 => w->word(3)
+        Lane.F64 => w->word(4)
+        Lane.Int => {
+            var bits: u32 = 1 | (u32(ty.bits) << 8)
+            if ty.signed {
+                bits |= 0x10000
+            }
+            w->word(bits)
+        }
+    }
+}
+
+fn (r: mut Reader)->maybe_lane(bytes: []u8) ?Lane {
+    if r->flag(bytes) {
+        return r->lane(bytes)
+    }
+    return null
+}
+
+fn (w: mut Writer)->maybe_lane(ty: ?Lane) {
+    w->flag(ty != null)
+    if ty != null {
+        w->lane(ty)
+    }
+}
+
+fn (r: mut Reader)->values(bytes: []u8, p: mut Payloads) Run<ValueId> {
+    let count: u32 = r->word(bytes)
+    let start = u32(p.operands.rows.len())
+    for _ in 0..<count {
+        p.operands.rows->push(r->id<ValueKey>(bytes))
+    }
+    return Run<ValueId>{ start: start, count: count }
+}
+
+fn (w: mut Writer)->values(p: Payloads, span: Run<ValueId>) {
+    w->word(span.count)
+    for value in p.values(span) {
+        w->id(value)
+    }
+}
+
+fn (r: mut Reader)->keys(bytes: []u8, p: mut Payloads) Run<u64> {
+    let count: u32 = r->word(bytes)
+    let start = u32(p.keys.rows.len())
+    for _ in 0..<count {
+        p.keys.rows->push(r->wide(bytes))
+    }
+    return Run<u64>{ start: start, count: count }
+}
+
+fn (w: mut Writer)->keys(p: Payloads, span: Run<u64>) {
+    w->word(span.count)
+    for key in p.switch_keys(span) {
+        w->wide(key)
+    }
+}
+
+fn (r: mut Reader)->targets(bytes: []u8, p: mut Payloads) Run<BlockId> {
+    let count: u32 = r->word(bytes)
+    let start = u32(p.targets.rows.len())
+    for _ in 0..<count {
+        p.targets.rows->push(r->id<BlockKey>(bytes))
+    }
+    return Run<BlockId>{ start: start, count: count }
+}
+
+fn (w: mut Writer)->targets(p: Payloads, span: Run<BlockId>) {
+    w->word(span.count)
+    for target in p.edges(span) {
+        w->id(target)
+    }
+}
+
+fn (r: mut Reader)->data(bytes: []u8, p: mut Payloads) Run<u8> {
+    return p->add_data(r->chunk(bytes))
+}
+
+fn (w: mut Writer)->data(p: Payloads, span: Run<u8>) {
+    w->chunk(p.data(span))
+}
+
+fn (r: mut Reader)->site(bytes: []u8, p: mut Payloads) SiteId {
+    let row = Site{
+        file: r->data(bytes, mut p),
+        line: r->word(bytes),
+        col: r->word(bytes),
+        inherited: r->flag(bytes),
+        untraced: r->flag(bytes),
+        relayed: r->flag(bytes),
+    }
+    return p->add_site(row)
+}
+
+fn (w: mut Writer)->site(p: Payloads, id: SiteId) {
+    let row: Site = p.site(id)
+    w->data(p, row.file)
+    w->word(row.line)
+    w->word(row.col)
+    w->flag(row.inherited)
+    w->flag(row.untraced)
+    w->flag(row.relayed)
+}
+
+fn (r: mut Reader)->maybe_site(bytes: []u8, p: mut Payloads) ?SiteId {
+    if r->flag(bytes) {
+        return r->site(bytes, mut p)
+    }
+    return null
+}
+
+fn (w: mut Writer)->maybe_site(p: Payloads, id: ?SiteId) {
+    w->flag(id != null)
+    if id != null {
+        w->site(p, id)
+    }
+}
+
+fn (r: mut Reader)->slice_check(bytes: []u8) SliceCheck {
+    return SliceCheck{
+        count: r->id<ValueKey>(bytes),
+        start: r->maybe_id<ValueKey>(bytes),
+        end: r->maybe_id<ValueKey>(bytes),
+        stop: r->id<ValueKey>(bytes),
+        inclusive: r->flag(bytes),
+    }
+}
+
+fn (w: mut Writer)->slice_check(row: SliceCheck) {
+    w->id(row.count)
+    w->maybe_id(row.start)
+    w->maybe_id(row.end)
+    w->id(row.stop)
+    w->flag(row.inclusive)
+}
+
+fn (r: mut Reader)->static_row(bytes: []u8, p: mut Payloads) StaticId {
+    let data: Run<u8> = r->data(bytes, mut p)
+    let alignment: u32 = r->word(bytes)
+    let count: u32 = r->word(bytes)
+    let start = u32(p.texts.rows.len())
+    for _ in 0..<count {
+        let text = StaticText{ offset: r->word(bytes), bytes: r->data(bytes, mut p) }
+        p.texts.rows->push(text)
+    }
+    return p->add_static(
+        StaticRow{
+            bytes: data,
+            alignment: alignment,
+            texts: Run<StaticText>{ start: start, count: count },
+        },
+    )
+}
+
+fn (w: mut Writer)->static_row(p: Payloads, id: StaticId) {
+    let data: StaticRow = p.static_data(id)
+    w->data(p, data.bytes)
+    w->word(data.alignment)
+    w->word(data.texts.count)
+    for text in p.static_texts(data.texts) {
+        w->word(text.offset)
+        w->data(p, text.bytes)
+    }
+}
+
+fn (r: mut Reader)->prototype(bytes: []u8, f: mut Fixture) u32 {
+    let id = u32(f.prototypes.len())
+    let span: Run<u8> = f.abi_bytes->add(r->chunk(bytes))
+    f.prototypes->push(span)
+    return id
+}
+
+fn (w: mut Writer)->prototype(f: Fixture, id: ?u32) {
+    if id == null {
+        panic("missing fixture call prototype")
+    }
+    w->chunk(f.abi_bytes.get(f.prototypes[usize(id)]))
+}
+
+fn (r: mut Reader)->call_row(
+    bytes: []u8,
+    f: mut Fixture,
+    callee: u32,
+    prototype: ?u32,
+    has_site: bool,
+) CallId {
+    let args: Run<ValueId> = r->values(bytes, mut f.payloads)
+    let site: ?SiteId
+    if has_site {
+        site = r->maybe_site(bytes, mut f.payloads)
+    } else {
+        site = null
+    }
+    return f.payloads->add_call(
+        CallRow{ callee: callee, args: args, prototype: prototype, site: site },
+    )
+}
+
+fn (r: mut Reader)->op(bytes: []u8, f: mut Fixture) Op {
+    match r->word(bytes) {
+        0 => return Op.Iconst{ bits: r->wide(bytes) }
+        1 => return Op.Fconst{ bits: r->wide(bytes) }
+        2 => return Op.SlotAddr{ slot: r->id<SlotKey>(bytes) }
+        3 => return Op.PtrAdd{ pair: r->pair(bytes) }
+        4 => return Op.Load{ pointer: r->id<ValueKey>(bytes) }
+        5 => return Op.Store{ pointer: r->id<ValueKey>(bytes), value: r->id<ValueKey>(bytes) }
+        6 => {
+            return Op.MemCopy{
+                dest: r->id<ValueKey>(bytes),
+                source: r->id<ValueKey>(bytes),
+                bytes: r->word(bytes),
+                snapshot: r->flag(bytes),
+            }
+        }
+        7 => {
+            return Op.MemFill{
+                dest: r->id<ValueKey>(bytes),
+                byte: r->id<ValueKey>(bytes),
+                bytes: r->word(bytes),
+            }
+        }
+        8 => return Op.SymAddr{ ordinal: r->word(bytes) }
+        9 => return Op.ImportAddr{ ordinal: r->word(bytes) }
+        10 => return Op.WitnessAddr{ ordinal: r->word(bytes) }
+        11 => return Op.OutlineAddr{ ordinal: r->word(bytes) }
+        12 => return Op.ClosureAddr{ ordinal: r->word(bytes) }
+        13 => return Op.EntryAddr{ ordinal: r->word(bytes) }
+        14 => {
+            let code: Id<ValueKey> = r->id<ValueKey>(bytes)
+            let prototype: u32 = r->prototype(bytes, mut f)
+            let call: CallId = r->call_row(bytes, mut f, 0, prototype, true)
+            return Op.CallIndirect{ code: code, call: call }
+        }
+        15 => return Op.Pnull
+        16 => {
+            return Op.Select{
+                cond: r->id<ValueKey>(bytes),
+                yes: r->id<ValueKey>(bytes),
+                no: r->id<ValueKey>(bytes),
+            }
+        }
+        17 => return Op.DataAddr{ bytes: r->data(bytes, mut f.payloads) }
+        18 => return Op.StaticAddr{ data: r->static_row(bytes, mut f.payloads) }
+        19 => return Op.Lifetime{ slot: r->id<SlotKey>(bytes), live: r->flag(bytes) }
+        20 => {
+            let callee: u32 = r->word(bytes)
+            let call: CallId = r->call_row(bytes, mut f, callee, null, false)
+            return Op.RuntimeCall{ call: call }
+        }
+        21 => {
+            let callee: u32 = r->word(bytes)
+            let prototype: u32 = r->prototype(bytes, mut f)
+            let call: CallId = r->call_row(bytes, mut f, callee, prototype, true)
+            return Op.ForeignCall{ call: call }
+        }
+        22 => {
+            let callee: u32 = r->word(bytes)
+            let call: CallId = r->call_row(bytes, mut f, callee, null, true)
+            return Op.Call{ call: call }
+        }
+        23 => return Op.CallLane{ call: r->id<ValueKey>(bytes), lane: u8(r->word(bytes)) }
+        24 => return Op.Convert{ value: r->id<ValueKey>(bytes) }
+        25 => {
+            return Op.NumericConvert{
+                value: r->id<ValueKey>(bytes),
+                checked_at: r->maybe_id<BlockKey>(bytes),
+            }
+        }
+        26 => return Op.Bitcast{ value: r->id<ValueKey>(bytes) }
+        27 => return Op.FloatSqrt{ value: r->id<ValueKey>(bytes) }
+        28 => return Op.ByteSwap{ value: r->id<ValueKey>(bytes) }
+        29 => {
+            return Op.Arithmetic{
+                kind: r->arithmetic(bytes),
+                pair: r->pair(bytes),
+                checked_at: r->maybe_id<BlockKey>(bytes),
+                overflow_at: r->maybe_id<BlockKey>(bytes),
+            }
+        }
+        30 => return Op.Compare{ kind: r->comparison(bytes), pair: r->pair(bytes) }
+        _ => panic("unknown op tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->op(row: Op, f: Fixture) {
+    match row {
+        Op.Iconst => {
+            w->word(0)
+            w->wide(row.bits)
+        }
+        Op.Fconst => {
+            w->word(1)
+            w->wide(row.bits)
+        }
+        Op.SlotAddr => {
+            w->word(2)
+            w->id(row.slot)
+        }
+        Op.PtrAdd => {
+            w->word(3)
+            w->pair(row.pair)
+        }
+        Op.Load => {
+            w->word(4)
+            w->id(row.pointer)
+        }
+        Op.Store => {
+            w->word(5)
+            w->id(row.pointer)
+            w->id(row.value)
+        }
+        Op.MemCopy => {
+            w->word(6)
+            w->id(row.dest)
+            w->id(row.source)
+            w->word(row.bytes)
+            w->flag(row.snapshot)
+        }
+        Op.MemFill => {
+            w->word(7)
+            w->id(row.dest)
+            w->id(row.byte)
+            w->word(row.bytes)
+        }
+        Op.SymAddr => {
+            w->word(8)
+            w->word(row.ordinal)
+        }
+        Op.ImportAddr => {
+            w->word(9)
+            w->word(row.ordinal)
+        }
+        Op.WitnessAddr => {
+            w->word(10)
+            w->word(row.ordinal)
+        }
+        Op.OutlineAddr => {
+            w->word(11)
+            w->word(row.ordinal)
+        }
+        Op.ClosureAddr => {
+            w->word(12)
+            w->word(row.ordinal)
+        }
+        Op.EntryAddr => {
+            w->word(13)
+            w->word(row.ordinal)
+        }
+        Op.CallIndirect => {
+            w->word(14)
+            let call: CallRow = f.payloads.call(row.call)
+            w->id(row.code)
+            w->prototype(f, call.prototype)
+            w->values(f.payloads, call.args)
+            w->maybe_site(f.payloads, call.site)
+        }
+        Op.Pnull => w->word(15)
+        Op.Select => {
+            w->word(16)
+            w->id(row.cond)
+            w->id(row.yes)
+            w->id(row.no)
+        }
+        Op.DataAddr => {
+            w->word(17)
+            w->data(f.payloads, row.bytes)
+        }
+        Op.StaticAddr => {
+            w->word(18)
+            w->static_row(f.payloads, row.data)
+        }
+        Op.Lifetime => {
+            w->word(19)
+            w->id(row.slot)
+            w->flag(row.live)
+        }
+        Op.RuntimeCall => {
+            w->word(20)
+            let call: CallRow = f.payloads.call(row.call)
+            w->word(call.callee)
+            w->values(f.payloads, call.args)
+        }
+        Op.ForeignCall => {
+            w->word(21)
+            let call: CallRow = f.payloads.call(row.call)
+            w->word(call.callee)
+            w->prototype(f, call.prototype)
+            w->values(f.payloads, call.args)
+            w->maybe_site(f.payloads, call.site)
+        }
+        Op.Call => {
+            w->word(22)
+            let call: CallRow = f.payloads.call(row.call)
+            w->word(call.callee)
+            w->values(f.payloads, call.args)
+            w->maybe_site(f.payloads, call.site)
+        }
+        Op.CallLane => {
+            w->word(23)
+            w->id(row.call)
+            w->word(u32(row.lane))
+        }
+        Op.Convert => {
+            w->word(24)
+            w->id(row.value)
+        }
+        Op.NumericConvert => {
+            w->word(25)
+            w->id(row.value)
+            w->maybe_id(row.checked_at)
+        }
+        Op.Bitcast => {
+            w->word(26)
+            w->id(row.value)
+        }
+        Op.FloatSqrt => {
+            w->word(27)
+            w->id(row.value)
+        }
+        Op.ByteSwap => {
+            w->word(28)
+            w->id(row.value)
+        }
+        Op.Arithmetic => {
+            w->word(29)
+            w->arithmetic(row.kind)
+            w->pair(row.pair)
+            w->maybe_id(row.checked_at)
+            w->maybe_id(row.overflow_at)
+        }
+        Op.Compare => {
+            w->word(30)
+            w->comparison(row.kind)
+            w->pair(row.pair)
+        }
+    }
+}
+
+fn (r: mut Reader)->term(bytes: []u8, p: mut Payloads) Term {
+    match r->word(bytes) {
+        0 => return Term.Jump{ to: r->id<BlockKey>(bytes), args: r->values(bytes, mut p) }
+        1 => {
+            return Term.Branch{
+                cond: r->id<ValueKey>(bytes),
+                yes: r->id<BlockKey>(bytes),
+                no: r->id<BlockKey>(bytes),
+            }
+        }
+        2 => {
+            return Term.Switch{
+                value: r->id<ValueKey>(bytes),
+                keys: r->keys(bytes, mut p),
+                targets: r->targets(bytes, mut p),
+            }
+        }
+        3 => {
+            return Term.Check{
+                pred: p->add_check(r->predicate(bytes)),
+                success: r->id<BlockKey>(bytes),
+                failure: r->id<BlockKey>(bytes),
+                fatal: r->flag(bytes),
+            }
+        }
+        4 => return Term.Ret{ value: r->maybe_id<ValueKey>(bytes) }
+        5 => return Term.RetLanes{ values: r->values(bytes, mut p) }
+        6 => return Term.Panic{ payload: r->panic_row(bytes, mut p) }
+        _ => panic("unknown term tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->term(row: Term, p: Payloads) {
+    match row {
+        Term.Jump => {
+            w->word(0)
+            w->id(row.to)
+            w->values(p, row.args)
+        }
+        Term.Branch => {
+            w->word(1)
+            w->id(row.cond)
+            w->id(row.yes)
+            w->id(row.no)
+        }
+        Term.Switch => {
+            w->word(2)
+            w->id(row.value)
+            w->keys(p, row.keys)
+            w->targets(p, row.targets)
+        }
+        Term.Check => {
+            w->word(3)
+            w->predicate(p.check(row.pred))
+            w->id(row.success)
+            w->id(row.failure)
+            w->flag(row.fatal)
+        }
+        Term.Ret => {
+            w->word(4)
+            w->maybe_id(row.value)
+        }
+        Term.RetLanes => {
+            w->word(5)
+            w->values(p, row.values)
+        }
+        Term.Panic => {
+            w->word(6)
+            w->panic_row(p, row.payload)
+        }
+    }
+}
+
+fn (r: mut Reader)->predicate(bytes: []u8) Predicate {
+    match r->word(bytes) {
+        0 => return Predicate.Fits{ kind: r->arithmetic(bytes), pair: r->pair(bytes) }
+        1 => return Predicate.Nonzero{ value: r->id<ValueKey>(bytes) }
+        2 => return Predicate.Conversion{ value: r->id<ValueKey>(bytes), to: r->lane(bytes) }
+        3 => return Predicate.UnsignedLimit{ value: r->id<ValueKey>(bytes), bound: r->wide(bytes) }
+        4 => return Predicate.Index{ pair: r->pair(bytes) }
+        5 => return Predicate.Slice{ bounds: r->slice_check(bytes) }
+        6 => return Predicate.ByteOrder{ count: r->id<ValueKey>(bytes), width: u8(r->word(bytes)) }
+        _ => panic("unknown predicate tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->predicate(row: Predicate) {
+    match row {
+        Predicate.Fits => {
+            w->word(0)
+            w->arithmetic(row.kind)
+            w->pair(row.pair)
+        }
+        Predicate.Nonzero => {
+            w->word(1)
+            w->id(row.value)
+        }
+        Predicate.Conversion => {
+            w->word(2)
+            w->id(row.value)
+            w->lane(row.to)
+        }
+        Predicate.UnsignedLimit => {
+            w->word(3)
+            w->id(row.value)
+            w->wide(row.bound)
+        }
+        Predicate.Index => {
+            w->word(4)
+            w->pair(row.pair)
+        }
+        Predicate.Slice => {
+            w->word(5)
+            w->slice_check(row.bounds)
+        }
+        Predicate.ByteOrder => {
+            w->word(6)
+            w->id(row.count)
+            w->word(u32(row.width))
+        }
+    }
+}
+
+fn (r: mut Reader)->reason(bytes: []u8, p: mut Payloads) PanicReason {
+    match r->word(bytes) {
+        0 => return PanicReason.Message{ text: r->data(bytes, mut p) }
+        1 => {
+            return PanicReason.InlineMessage{
+                text: r->data(bytes, mut p),
+                name: r->data(bytes, mut p),
+                caller: r->site(bytes, mut p),
+            }
+        }
+        2 => return PanicReason.Dynamic{ address: r->id<ValueKey>(bytes) }
+        3 => return PanicReason.Index{ pair: r->pair(bytes) }
+        4 => return PanicReason.Slice{ bounds: r->slice_check(bytes) }
+        5 => {
+            return PanicReason.ByteOrder{ count: r->id<ValueKey>(bytes), width: u8(r->word(bytes)) }
+        }
+        _ => panic("unknown reason tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->reason(row: PanicReason, p: Payloads) {
+    match row {
+        PanicReason.Message => {
+            w->word(0)
+            w->data(p, row.text)
+        }
+        PanicReason.InlineMessage => {
+            w->word(1)
+            w->data(p, row.text)
+            w->data(p, row.name)
+            w->site(p, row.caller)
+        }
+        PanicReason.Dynamic => {
+            w->word(2)
+            w->id(row.address)
+        }
+        PanicReason.Index => {
+            w->word(3)
+            w->pair(row.pair)
+        }
+        PanicReason.Slice => {
+            w->word(4)
+            w->slice_check(row.bounds)
+        }
+        PanicReason.ByteOrder => {
+            w->word(5)
+            w->id(row.count)
+            w->word(u32(row.width))
+        }
+    }
+}
+
+fn (r: mut Reader)->backing(bytes: []u8) Backing {
+    match r->word(bytes) {
+        0 => return Backing.Array{ count: r->word(bytes) }
+        1 => {
+            return Backing.Descriptor{
+                base: r->id<ValueKey>(bytes),
+                count: r->word(bytes),
+                items: r->word(bytes),
+            }
+        }
+        2 => return Backing.Lanes{ items: r->id<ValueKey>(bytes), count: r->id<ValueKey>(bytes) }
+        _ => panic("unknown backing tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->backing(row: Backing) {
+    match row {
+        Backing.Array => {
+            w->word(0)
+            w->word(row.count)
+        }
+        Backing.Descriptor => {
+            w->word(1)
+            w->id(row.base)
+            w->word(row.count)
+            w->word(row.items)
+        }
+        Backing.Lanes => {
+            w->word(2)
+            w->id(row.items)
+            w->id(row.count)
+        }
+    }
+}
+
+fn (r: mut Reader)->projection(bytes: []u8) Projection {
+    match r->word(bytes) {
+        0 => return Projection.Field{ index: r->word(bytes), arm: r->maybe_word(bytes) }
+        1 => {
+            let tag: u32 = r->word(bytes)
+            if tag > 1 {
+                panic("invalid result arm in graph fixture")
+            }
+            return Projection.ResultArm{ ok: tag == 0 }
+        }
+        _ => panic("unknown projection tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->projection(row: Projection) {
+    match row {
+        Projection.Field => {
+            w->word(0)
+            w->word(row.index)
+            w->maybe_word(row.arm)
+        }
+        Projection.ResultArm => {
+            w->word(1)
+            w->flag(!row.ok)
+        }
+    }
+}
+
+fn (r: mut Reader)->arithmetic(bytes: []u8) Arithmetic {
+    match r->word(bytes) {
+        0 => return Arithmetic.Add
+        1 => return Arithmetic.Sub
+        2 => return Arithmetic.Mul
+        3 => return Arithmetic.BitAnd
+        4 => return Arithmetic.BitOr
+        5 => return Arithmetic.BitXor
+        6 => return Arithmetic.Div
+        7 => return Arithmetic.Rem
+        8 => return Arithmetic.Shl
+        9 => return Arithmetic.Shr
+        10 => return Arithmetic.Rotl
+        11 => return Arithmetic.Rotr
+        _ => panic("unknown arithmetic tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->arithmetic(row: Arithmetic) {
+    match row {
+        Arithmetic.Add => w->word(0)
+        Arithmetic.Sub => w->word(1)
+        Arithmetic.Mul => w->word(2)
+        Arithmetic.BitAnd => w->word(3)
+        Arithmetic.BitOr => w->word(4)
+        Arithmetic.BitXor => w->word(5)
+        Arithmetic.Div => w->word(6)
+        Arithmetic.Rem => w->word(7)
+        Arithmetic.Shl => w->word(8)
+        Arithmetic.Shr => w->word(9)
+        Arithmetic.Rotl => w->word(10)
+        Arithmetic.Rotr => w->word(11)
+    }
+}
+
+fn (r: mut Reader)->comparison(bytes: []u8) Comparison {
+    match r->word(bytes) {
+        0 => return Comparison.Eq
+        1 => return Comparison.Ne
+        2 => return Comparison.Lt
+        3 => return Comparison.Le
+        4 => return Comparison.Gt
+        5 => return Comparison.Ge
+        _ => panic("unknown comparison tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->comparison(row: Comparison) {
+    match row {
+        Comparison.Eq => w->word(0)
+        Comparison.Ne => w->word(1)
+        Comparison.Lt => w->word(2)
+        Comparison.Le => w->word(3)
+        Comparison.Gt => w->word(4)
+        Comparison.Ge => w->word(5)
+    }
+}
+
+fn (r: mut Reader)->sanitizer(bytes: []u8) Sanitizer {
+    match r->word(bytes) {
+        0 => return Sanitizer.None
+        1 => return Sanitizer.Address
+        2 => return Sanitizer.Thread
+        _ => panic("unknown sanitizer tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->sanitizer(row: Sanitizer) {
+    match row {
+        Sanitizer.None => w->word(0)
+        Sanitizer.Address => w->word(1)
+        Sanitizer.Thread => w->word(2)
+    }
+}
+
+fn (r: mut Reader)->trace(bytes: []u8, p: mut Payloads) Trace {
+    match r->word(bytes) {
+        0 => return Trace.None
+        1 => {
+            let name: ?Run<u8>
+            if r->flag(bytes) {
+                name = r->data(bytes, mut p)
+            } else {
+                name = null
+            }
+            return Trace.Linked{ name: name }
+        }
+        2 => return Trace.Stop
+        _ => panic("unknown trace tag in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->trace(row: Trace, p: Payloads) {
+    match row {
+        Trace.None => w->word(0)
+        Trace.Linked => {
+            w->word(1)
+            w->flag(row.name != null)
+            if row.name != null {
+                w->data(p, row.name)
+            }
+        }
+        Trace.Stop => w->word(2)
+    }
+}
+
+fn (r: mut Reader)->maybe_word(bytes: []u8) ?u32 {
+    if r->flag(bytes) {
+        return r->word(bytes)
+    }
+    return null
+}
+
+fn (w: mut Writer)->maybe_word(value: ?u32) {
+    w->flag(value != null)
+    if value != null {
+        w->word(value)
+    }
+}
+
+fn (r: mut Reader)->panic_row(bytes: []u8, p: mut Payloads) PanicId {
+    let site: SiteId = r->site(bytes, mut p)
+    let reason: PanicReason = r->reason(bytes, mut p)
+    return p->add_panic(PanicRow{ site: site, reason: reason })
+}
+
+fn (w: mut Writer)->panic_row(p: Payloads, id: PanicId) {
+    let payload: PanicRow = p.panic_payload(id)
+    w->site(p, payload.site)
+    w->reason(payload.reason, p)
+}
+
+fn (f: mut Fixture)->read(bytes: []u8) {
+    f.g->reset()
+    f.payloads->reset()
+    reset_column(mut f.results, 4)
+    reset_column(mut f.abi_bytes.rows, 1)
+    reset_column(mut f.prototypes, 8)
+    var r = Reader{ .. }
+    f.sig = Signature{ inputs: r->word(bytes), result: r->maybe_lane(bytes) }
+    let returns: u32 = r->word(bytes)
+    for _ in 0..<returns {
+        f.results->push(r->lane(bytes))
+    }
+    r->prototype(bytes, mut f)  // prototype zero is the entry ABI
+    f.g.sanitizer = r->sanitizer(bytes)
+    f.g.trace = r->trace(bytes, mut f.payloads)
+    f.g.checked = r->flag(bytes)
+    f.g.compact_copies = r->flag(bytes)
+    f.g.snapshot_copies = r->flag(bytes)
+    let lanes: u32 = r->word(bytes)
+    for _ in 0..<lanes {
+        f.g.lanes->push(r->lane(bytes))
+    }
+    let blocks: u32 = r->word(bytes)
+    for _ in 0..<blocks {
+        let insts: Run<Inst> = r->run<Inst>(bytes)
+        let term: ?Term
+        if r->flag(bytes) {
+            term = r->term(bytes, mut f.payloads)
+        } else {
+            term = null
+        }
+        let params: Run<Id<ValueKey>> = r->run<ValueId>(bytes)
+        f.g.blocks->push(Basic{ insts: insts, params: params, term: term })
+    }
+    let insts = usize(r->word(bytes))
+    if f.g.insts.len() < insts {
+        f.g.insts = List<Inst>.filled(insts, Inst{ .. })
+    }
+    for i in 0..<insts {
+        let result: ?Id<ValueKey> = r->maybe_id<ValueKey>(bytes)
+        let op: Op = r->op(bytes, mut f)
+        f.g.insts[i] = Inst{ result: result, op: op }
+    }
+    f.g.live_insts = insts
+    let slots: u32 = r->word(bytes)
+    for _ in 0..<slots {
+        f.g->add_slot(
+            SlotRow{
+                size: r->word(bytes),
+                alignment: r->word(bytes),
+                exposed: r->flag(bytes),
+                source: r->flag(bytes),
+                bounded: r->flag(bytes),
+                temporary_flag: r->flag(bytes),
+                stored: r->wide(bytes),
+                mode: u8(r->word(bytes)),
+            },
+        )
+    }
+    let items: u32 = r->word(bytes)
+    for _ in 0..<items {
+        f.g->add_item(
+            ItemBounds{
+                pointer: r->id<ValueKey>(bytes),
+                guard: r->id<BlockKey>(bytes),
+                stride: r->word(bytes),
+                backing: r->backing(bytes),
+            },
+        )
+    }
+    let homes: u32 = r->word(bytes)
+    for _ in 0..<homes {
+        f.g->add_home(
+            InputHome{
+                address: r->id<ValueKey>(bytes),
+                bytes: r->word(bytes),
+                slice: r->flag(bytes),
+                view: r->flag(bytes),
+                copied: r->flag(bytes),
+            },
+        )
+    }
+    let projections: u32 = r->word(bytes)
+    for _ in 0..<projections {
+        f.g->add_projection(
+            ProjectionRow{ value: r->id<ValueKey>(bytes), part: r->projection(bytes) },
+        )
+    }
+    let accesses: u32 = r->word(bytes)
+    for _ in 0..<accesses {
+        let inst: Id<InstKey> = r->id<InstKey>(bytes)
+        let site: SiteId = r->site(bytes, mut f.payloads)
+        f.g->add_access(AccessLine{ inst: inst, site: site })
+    }
+    if r.at != bytes.len() {
+        panic("extra bytes in core graph fixture")
+    }
+}
+
+fn (w: mut Writer)->graph(g: Graph, f: Fixture) {
+    w->word(f.sig.inputs)
+    w->maybe_lane(f.sig.result)
+    w->word(u32(f.results.len()))
+    for result in f.results {
+        w->lane(result)
+    }
+    w->prototype(f, 0)
+    w->sanitizer(g.sanitizer)
+    w->trace(g.trace, f.payloads)
+    w->flag(g.checked)
+    w->flag(g.compact_copies)
+    w->flag(g.snapshot_copies)
+    w->word(u32(g.lanes.len()))
+    for ty in g.lane_rows() {
+        w->lane(ty)
+    }
+    w->word(u32(g.blocks.len()))
+    for block in g.block_rows() {
+        w->run(block.insts)
+        w->flag(block.term != null)
+        if block.term != null {
+            w->term(block.term, f.payloads)
+        }
+        w->run(block.params)
+    }
+    w->word(u32(g.live_insts))
+    for inst in g.inst_rows() {
+        w->maybe_id(inst.result)
+        w->op(inst.op, f)
+    }
+    w->word(u32(g.slots.len()))
+    for slot in g.slot_rows() {
+        w->word(slot.size)
+        w->word(slot.alignment)
+        w->flag(slot.exposed)
+        w->flag(slot.source)
+        w->flag(slot.bounded)
+        w->flag(slot.temporary_flag)
+        w->wide(slot.stored)
+        w->word(u32(slot.mode))
+    }
+    w->word(u32(g.items.len()))
+    for item in g.item_rows() {
+        w->id(item.pointer)
+        w->id(item.guard)
+        w->word(item.stride)
+        w->backing(item.backing)
+    }
+    w->word(u32(g.homes.len()))
+    for home in g.home_rows() {
+        w->id(home.address)
+        w->word(home.bytes)
+        w->flag(home.slice)
+        w->flag(home.view)
+        w->flag(home.copied)
+    }
+    w->word(u32(g.projections.len()))
+    for row in g.projection_rows() {
+        w->id(row.value)
+        w->projection(row.part)
+    }
+    w->word(u32(g.access_lines.len()))
+    for access in g.access_rows() {
+        w->id(access.inst)
+        w->site(f.payloads, access.site)
+    }
+}
+
+fn (w: mut Writer)->index_rows(ix: Index) {
+    w->word(u32(ix.values))
+    for i in 0..<ix.values {
+        w->id(ix.defs[i].block)
+        w->word(ix.defs[i].order)
+    }
+    let blocks: usize = ix.blocks
+    w->word(u32(blocks + 1))
+    for i in 0..<(blocks + 1) {
+        w->word(ix.starts[i])
+    }
+    let edges: u32 = ix.starts[blocks]
+    w->word(edges)
+    for i in 0..<usize(edges) {
+        w->id(ix.incoming[i])
+    }
+    let rpo: []BlockId = ix.rpo()
+    w->word(u32(rpo.len()))
+    for id in rpo {
+        w->id(id)
+    }
+    w->word(u32(blocks))
+    for i in 0..<blocks {
+        w->word(ix.ranks[i])
+    }
+    w->word(u32(blocks))
+    for i in 0..<blocks {
+        w->id(ix.parents[i])
+    }
+    w->word(u32(blocks))
+    for i in 0..<blocks {
+        w->word(ix.dom[i].enter)
+        w->word(ix.dom[i].leave)
+    }
+}
+
+pub enum ReplayError implements std::Error {
+    Io {
+        cause: std::IoError,
+    },
+    InvalidFixture,
+    Graph {
+        lane: u32,
+        ordinal: u32,
+        cause: Fault,
+    },
+}
+
+pub fn replay_graph_rows(source: String, target: String, io: std::Io) !ReplayError {
+    let input: fs::FileReader!std::IoError = fs::FileReader.open(source, io)
+    if input.error != null {
+        return ReplayError.Io{ cause: input.error }
+    }
+    let opened: fs::FileWriter!std::IoError = fs::FileWriter.open(target, fs::IfExists.Fail, io)
+    if opened.error != null {
+        return ReplayError.Io{ cause: opened.error }
+    }
+    var output: fs::FileWriter = own opened
+    let length: fs::Stat!std::IoError = input.stat(io)
+    if length.error != null {
+        return ReplayError.Io{ cause: length.error }
+    }
+    let size: u64 = length.size
+    var word = [4]u8.filled(0)
+    let header: !std::IoError = input.read_exact_at(0, mut word, io)
+    if header.error != null {
+        return ReplayError.Io{ cause: header.error }
+    }
+    if word != [67, 71, 73, 49] {
+        return ReplayError.InvalidFixture
+    }
+    let magic: !std::IoError = output->write(word, io)
+    if magic.error != null {
+        return ReplayError.Io{ cause: magic.error }
+    }
+    var offset: u64 = 4
+    var frame = List<u8>.new()
+    var f = Fixture{ .. }
+    var out = Writer{ .. }
+    for {
+        let head: !std::IoError = input.read_exact_at(offset, mut word, io)
+        if head.error != null {
+            return ReplayError.Io{ cause: head.error }
+        }
+        offset += 4
+        let count = usize(u32.from_little_endian(word))
+        if count == 0 {
+            if offset != size {
+                return ReplayError.InvalidFixture
+            }
+            let end: !std::IoError = output->write(word, io)
+            if end.error != null {
+                return ReplayError.Io{ cause: end.error }
+            }
+            return
+        }
+        if count < 12 || u64(count) > size - offset {
+            return ReplayError.InvalidFixture
+        }
+        if frame.len() < count {
+            frame = List<u8>.filled(count, 0)
+        }
+        let read: !std::IoError = input.read_exact_at(offset, mut frame[0..<count], io)
+        if read.error != null {
+            return ReplayError.Io{ cause: read.error }
+        }
+        offset += u64(count)
+        var r = Reader{ .. }
+        let lane: u32 = r->word(frame[0..<count])
+        let ordinal: u32 = r->word(frame[0..<count])
+        let graph_size = usize(r->word(frame[0..<count]))
+        if graph_size > count - r.at {
+            return ReplayError.InvalidFixture
+        }
+        f->read(frame[r.at..<(r.at + graph_size)])
+        let verified: !Fault = f.g.verify_local(
+            f.payloads,
+            f.sig,
+            f.results[0..<f.results.len()],
+            mut f.ix,
+        )
+        if verified.error != null {
+            return ReplayError.Graph{ lane: lane, ordinal: ordinal, cause: verified.error }
+        }
+        out->word(0)
+        out->word(lane)
+        out->word(ordinal)
+        out->word(0)
+        out->graph(f.g, f)
+        out->patch(12, out.bytes.len() - 16)
+        out->index_rows(f.ix)
+        out->patch(0, out.bytes.len() - 4)
+        let wrote: !std::IoError = output->write(out.bytes[0..<out.bytes.len()], io)
+        if wrote.error != null {
+            return ReplayError.Io{ cause: wrote.error }
+        }
+        reset_column(mut out.bytes, 1)
+        evict(mut frame, 1)
+    }
+}

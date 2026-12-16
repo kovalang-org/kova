@@ -238,7 +238,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype, replay: anytype) !void {
         defer rows.recycle(&g);
         const checker: Compile.Checker = .{ .c = ctx, .name = job.name };
         const ix = try checker.verify(&g, null);
-        checker.observe("pre-opt", "verified", ix.g);
+        checker.preOpt(&ix);
         const kept = try operator_store.keepOperator(&ix);
         if (Receipt.lane) |l| l.keptVariant(job.name, "operator", kept, .{ operator_store.units, operator_store.bytes });
         if (kept) |variant| try operators.put(a, entry, variant);
@@ -629,7 +629,7 @@ const Compile = struct {
         // audit, allocation check and trace-line rule stay Debug/-Dverify-lowered.
         const checker: Checker = .{ .c = c, .name = name };
         const ix = try checker.transported(g);
-        checker.observe("pre-opt", "verified", ix.g);
+        checker.preOpt(&ix);
         const out = if (c.optimiser) |o| out: {
             if (!o.config.dev_operators) break :out (try o.run(c.work, ix, checker, {})).g;
             if (c.p.operators.items.len == 0) {
@@ -652,6 +652,10 @@ const Compile = struct {
 
         pub inline fn observe(k: Checker, stage: []const u8, status: []const u8, g: *const G.Graph) void {
             if (Receipt.lane) |l| l.observe(k.name, stage, status, g, k.c.p.module.typeDecls());
+        }
+
+        inline fn preOpt(k: Checker, ix: *const @import("index.zig").Index) void {
+            if (Receipt.lane) |l| l.preOpt(k.name, ix, k.c.p.module.typeDecls());
         }
 
         pub inline fn skips(k: Checker, config: OptPolicy.Config, g: *const G.Graph) void {
@@ -975,7 +979,7 @@ fn Demand(comptime Sink: type) type {
             }
             const checker: Compile.Checker = .{ .c = d.ctx, .name = name };
             const ix = try checker.transported(&g);
-            checker.observe("pre-opt", "verified", ix.g);
+            checker.preOpt(&ix);
             var resolve: Resolver = .{ .demand = d, .target = callee };
             var out = try d.ctx.optimiser.?.run(&level.passes, ix, checker, &resolve);
             const result_home = callee == .entry and resolve.resultHome(callee.entry);

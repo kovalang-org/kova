@@ -382,11 +382,30 @@ noinline fn recordCoreGraphs(arena: Allocator, io: Io, env: *std.process.Environ
     defer scratch.deinit();
     var buf: [16384]u8 = undefined;
     var stream = file.file.writerStreaming(io, &buf);
-    var receipt: @import("core/graph_receipt.zig").Dump = .{ .w = &stream.interface, .keys = .{ .a = scratch.allocator() } };
+    const graphs = @import("core/graph_receipt.zig");
+    var raw_file: ?Io.File.Atomic = if (env.get(graphs.rows_env_name)) |raw_path|
+        if (!std.mem.eql(u8, raw_path, path)) Io.Dir.cwd().createFileAtomic(io, raw_path, .{}) catch null else null
+    else
+        null;
+    defer if (raw_file) |*f| f.deinit(io);
+    var raw_buf: [16384]u8 = undefined;
+    var raw_stream = if (raw_file) |f| f.file.writerStreaming(io, &raw_buf) else undefined;
+    var raw: graphs.RawRows = .{ .w = &raw_stream.interface, .tape = .{ .a = @import("arena_backing.zig").allocator } };
+    defer raw.tape.deinit();
+    if (raw_file != null) raw.start();
+    var receipt: graphs.Dump = .{
+        .w = &stream.interface,
+        .keys = .{ .a = scratch.allocator() },
+        .raw = if (raw_file != null) &raw else null,
+    };
     receipt.start();
     const result = runReported(arena, io, env, out, err_out, args);
     receipt.stop() catch return result;
-    file.link(io) catch {};
+    file.link(io) catch return result;
+    if (raw_file) |*f| {
+        raw.stop() catch return result;
+        f.link(io) catch {};
+    }
     return result;
 }
 

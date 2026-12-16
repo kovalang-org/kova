@@ -7,6 +7,8 @@ const P = @import("plan.zig");
 const Image = @import("../native/image.zig");
 const Keys = @import("../checker/body_receipt.zig").CoreKeys;
 const A = std.mem.Allocator;
+const Ix = @import("index.zig");
+const RowTape = @import("opt/kernel_wire.zig").Tape;
 const Io = std.Io;
 const Name = Image.Name;
 const Hash = std.crypto.hash.Blake3;
@@ -14,12 +16,14 @@ const Digest = [16]u8;
 const Body = struct { key: []const u8, variant: []const u8 };
 
 pub const env_name = "KOVA_INTERNAL_CORE_GRAPHS";
+pub const rows_env_name = "KOVA_INTERNAL_CORE_GRAPH_ROWS";
 pub var active: ?*Dump = null;
 pub var lane: ?*Lane = null;
 
 pub const Dump = struct {
     w: *Io.Writer,
     keys: Keys,
+    raw: ?*RawRows = null,
     images: usize = 0,
     failed: bool = false,
     constants: std.ArrayList(Digest) = .empty,
@@ -213,6 +217,15 @@ pub const Lane = struct {
 
     pub fn gap(l: *Lane, g: P.Gap, types: C.Decls) void {
         l.event("gap", .{ g.entry, g.reason, g.occurrence, l.hash(.{ g.record, g.at }, types) });
+    }
+
+    pub fn preOpt(l: *Lane, name: Name, ix: *const Ix.Index, types: C.Decls) void {
+        const ordinal = l.rows;
+        l.observe(name, "pre-opt", "verified", ix.g, types);
+        if (l.d.failed) return;
+        if (l.d.raw) |raw| raw.body(l.number, ordinal, ix) catch {
+            raw.failed = true;
+        };
     }
 
     pub fn observe(l: *Lane, name: Name, stage: []const u8, status: []const u8, g: *const G.Graph, types: C.Decls) void {
@@ -426,5 +439,49 @@ const Encoder = struct {
 
     fn side(e: *Encoder, comptime dest: Field, comptime from: Field, value: anytype) void {
         e.add(dest, .{ from, e.position, value });
+    }
+};
+
+/// A replay fixture for the graph-local boundary, separate from the TSV
+/// digest receipt. Each frame is joined to its pre-opt row by lane/ordinal.
+pub const RawRows = struct {
+    w: *Io.Writer,
+    tape: RowTape,
+    failed: bool = false,
+
+    pub fn start(r: *RawRows) void {
+        r.w.writeAll("CGI1") catch {
+            r.failed = true;
+        };
+    }
+
+    pub fn stop(r: *RawRows) !void {
+        if (r.failed) return error.IncompleteReceipt;
+        try r.w.writeAll(&.{ 0, 0, 0, 0 });
+        try r.w.flush();
+    }
+
+    fn body(r: *RawRows, lane_number: usize, ordinal: usize, ix: *const Ix.Index) !void {
+        if (r.failed) return;
+        const t = &r.tape;
+        t.bytes.clearRetainingCapacity();
+        defer if (t.bytes.capacity > 256 * 1024) t.bytes.clearAndFree(t.a);
+        try t.word(0); // frame size
+        try t.len(lane_number);
+        try t.len(ordinal);
+        try t.word(0); // graph size
+        const g = ix.g;
+        try t.len(g.shape.inputs());
+        try t.flat(.{ g.shape.result, g.shape.results, g.shape, g.sanitize, g.trace, g.checks, g.compact_copies, g.snapshot_copies });
+        try t.flat(.{ g.types.items, g.blocks.items, g.insts.items, g.slots.items, g.item_bounds.items, g.input_homes.items });
+        try t.len(g.projections.count());
+        if (g.projections.count() != 0) for (0..g.types.items.len) |i| {
+            if (g.projections.get(@fromBackingInt(@intCast(i)))) |x| try t.flat(.{ @as(u32, @intCast(i)), x });
+        };
+        try t.flat(g.access_lines.items);
+        t.patch(12, t.bytes.items.len - 16);
+        try t.flat(.{ ix.defs, ix.pred_start, ix.pred_list, ix.rpo, ix.rank, ix.idom, ix.dom });
+        t.patch(0, t.bytes.items.len - 4);
+        try r.w.writeAll(t.bytes.items);
     }
 };

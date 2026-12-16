@@ -1,0 +1,384 @@
+//! Reusable graph rows and the separate body-local store they name.
+
+// List doubles on growth. No reservation on these columns may exceed the
+// subsequent live length (except an initialized instruction/work prefix).
+// An ordinary column thus keeps at most twice this many payload bytes.
+const KEEP: usize = 64 * 1024
+
+fn reset_column<T>(rows: mut List<T>, stride: usize) {
+    if rows.len() > KEEP / stride {
+        rows.* = List<T>.new()
+    } else {
+        rows->clear()
+    }
+}
+
+struct Runs<T> {
+    rows: List<T> = List<T>.new(),
+}
+
+fn (r: mut Runs<T>)->add(items: own []T) Run<T> {
+    let span = Run<T>{ start: u32(r.rows.len()), count: u32(items.len()) }
+    r.rows->append(own items)
+    return span
+}
+
+fn (r: Runs<T>).get(span: Run<T>) []T in r {
+    return r.rows[usize(span.start)..<span.end()]
+}
+
+pub struct Graph {
+    lanes: List<Lane> = List<Lane>.new(),
+    blocks: List<Basic> = List<Basic>.new(),
+    insts: List<Inst> = List<Inst>.new(),
+    live_insts: usize = 0,
+    slots: List<SlotRow> = List<SlotRow>.new(),
+    items: List<ItemBounds> = List<ItemBounds>.new(),
+    homes: List<InputHome> = List<InputHome>.new(),
+    projections: List<ProjectionRow> = List<ProjectionRow>.new(),
+    access_lines: List<AccessLine> = List<AccessLine>.new(),
+    current: ?BlockId = null,
+    pub sanitizer: Sanitizer = Sanitizer.None,
+    pub trace: Trace = Trace.None,
+    pub checked: bool = true,
+    pub compact_copies: bool = false,
+    pub snapshot_copies: bool = false,
+}
+
+pub fn Graph.new() Graph {
+    return Graph{ .. }
+}
+
+/// Discard this version of the rows and its index, not the shared payloads.
+/// Reset keeps at most 8 * 128 KiB of column reservations.
+pub fn (g: mut Graph)->reset() {
+    reset_column(mut g.lanes, 4)
+    reset_column(mut g.blocks, 64)
+    if g.insts.len() > KEEP / 64 {
+        g.insts = List<Inst>.new()
+    }
+    g.live_insts = 0
+    reset_column(mut g.slots, 32)
+    reset_column(mut g.items, 32)
+    reset_column(mut g.homes, 16)
+    reset_column(mut g.projections, 24)
+    reset_column(mut g.access_lines, 8)
+    g.current = null
+    g.sanitizer = Sanitizer.None
+    g.trace = Trace.None
+    g.checked = true
+    g.compact_copies = false
+    g.snapshot_copies = false
+}
+
+pub fn (g: mut Graph)->start(inputs: []Lane) {
+    g->reset()
+    g.lanes->append(inputs)
+    g.blocks->push(Basic{ .. })
+    g->begin(ENTRY)
+}
+
+pub fn (g: mut Graph)->block(params: []Lane) BlockId {
+    let id = BlockId{ index: u32(g.blocks.len()) }
+    let first = u32(g.lanes.len())
+    g.lanes->append(params)
+    g.blocks->push(Basic{ params: Run<ValueId>{ start: first, count: u32(params.len()) }, .. })
+    return id
+}
+
+pub fn (g: mut Graph)->begin(id: BlockId) {
+    if g.current != null || g.blocks[usize(id.index)].term != null {
+        panic("cannot begin a block while another is open or after it was terminated")
+    }
+    g.current = id
+    g.blocks[usize(id.index)].insts.start = u32(g.live_insts)
+}
+
+pub fn (g: mut Graph)->end(term: Term) {
+    let id: ?BlockId = g.current
+    if id == null {
+        panic("terminator without a current block")
+    }
+    let row: mut Basic = mut g.blocks[usize(id.index)]
+    row.insts.count = u32(g.live_insts) - row.insts.start
+    row.term = term
+    g.current = null
+}
+
+pub fn (g: mut Graph)->emit(lane: Lane, op: Op) ValueId {
+    if g.current == null {
+        panic("instruction without a current block")
+    }
+    let value = ValueId{ index: u32(g.lanes.len()) }
+    g.lanes->push(lane)
+    g->append_inst(Inst{ result: value, op: op })
+    return value
+}
+
+pub fn (g: mut Graph)->effect(op: Op) {
+    if g.current == null {
+        panic("instruction without a current block")
+    }
+    g->append_inst(Inst{ op: op, .. })
+}
+
+fn (g: mut Graph)->append_inst(row: Inst) {
+    if g.live_insts == g.insts.len() {
+        g.insts->append([32]Inst.filled(Inst{ .. }))
+    }
+    g.insts[g.live_insts] = row
+    g.live_insts += 1
+}
+
+/// Start a rewrite preserving block, value and slot IDs. Use the same body
+/// payload store. Begin and end each rewritten block to set its new instruction
+/// range; re-emit access sites with the new instruction IDs.
+pub fn (g: mut Graph)->start_rewrite(source: Graph) {
+    g->reset()
+    g.lanes->append(source.lane_rows())
+    for b in source.block_rows() {
+        g.blocks->push(Basic{ params: b.params, .. })
+    }
+    g.slots->append(source.slot_rows())
+    g.items->append(source.item_rows())
+    g.homes->append(source.home_rows())
+    g.projections->append(source.projection_rows())
+    g.sanitizer = source.sanitizer
+    g.trace = source.trace
+    g.checked = source.checked
+    g.compact_copies = source.compact_copies
+    g.snapshot_copies = source.snapshot_copies
+}
+
+/// Bulk append rows with already-issued value IDs, as in an ordered rewrite.
+pub fn (g: mut Graph)->append_insts(rows: []Inst) {
+    if g.current == null {
+        panic("instructions without a current block")
+    }
+    g.insts->keep_first(g.live_insts)
+    g.insts->append(rows)
+    g.live_insts = g.insts.len()
+}
+
+pub fn (g: Graph).block_rows() []Basic in g {
+    return g.blocks[0..<g.blocks.len()]
+}
+
+pub fn (g: Graph).inst_rows() []Inst in g {
+    return g.insts[0..<g.live_insts]
+}
+
+pub fn (g: Graph).lane_rows() []Lane in g {
+    return g.lanes[0..<g.lanes.len()]
+}
+
+pub fn (g: Graph).slot_rows() []SlotRow in g {
+    return g.slots[0..<g.slots.len()]
+}
+
+pub fn (g: Graph).item_rows() []ItemBounds in g {
+    return g.items[0..<g.items.len()]
+}
+
+pub fn (g: Graph).home_rows() []InputHome in g {
+    return g.homes[0..<g.homes.len()]
+}
+
+pub fn (g: Graph).projection_rows() []ProjectionRow in g {
+    return g.projections[0..<g.projections.len()]
+}
+
+pub fn (g: Graph).access_rows() []AccessLine in g {
+    return g.access_lines[0..<g.access_lines.len()]
+}
+
+pub fn (g: Graph).basic(id: BlockId) Basic in g {
+    return g.blocks[usize(id.index)]
+}
+
+pub fn (g: Graph).inst(id: InstId) Inst in g {
+    return g.inst_rows()[usize(id.index)]
+}
+
+pub fn (g: Graph).lane(id: ValueId) Lane {
+    return g.lanes[usize(id.index)]
+}
+
+pub fn (g: mut Graph)->add_slot(row: SlotRow) SlotId {
+    let id = SlotId{ index: u32(g.slots.len()) }
+    g.slots->push(row)
+    return id
+}
+
+pub fn (g: mut Graph)->add_item(row: ItemBounds) {
+    g.items->push(row)
+}
+
+pub fn (g: mut Graph)->add_home(row: InputHome) {
+    g.homes->push(row)
+}
+
+pub fn (g: mut Graph)->add_projection(row: ProjectionRow) {
+    g.projections->push(row)
+}
+
+pub fn (g: mut Graph)->add_access(row: AccessLine) {
+    g.access_lines->push(row)
+}
+
+/// Append-only payloads for one body, owned by the body workspace rather than
+/// either graph row buffer. IDs/runs in both versions name this same store.
+pub struct Payloads {
+    operands: Runs<ValueId> = Runs<ValueId>{ .. },
+    targets: Runs<BlockId> = Runs<BlockId>{ .. },
+    keys: Runs<u64> = Runs<u64>{ .. },
+    bytes: Runs<u8> = Runs<u8>{ .. },
+    sites: List<Site> = List<Site>.new(),
+    statics: List<StaticRow> = List<StaticRow>.new(),
+    texts: Runs<StaticText> = Runs<StaticText>{ .. },
+    calls: List<CallRow> = List<CallRow>.new(),
+    checks: List<Predicate> = List<Predicate>.new(),
+    panics: List<PanicRow> = List<PanicRow>.new(),
+}
+
+pub fn Payloads.new() Payloads {
+    return Payloads{ .. }
+}
+
+/// Reset after the last graph using this store, never between shared rewrites.
+/// Keeps at most 10 * 128 KiB of column reservations.
+pub fn (p: mut Payloads)->reset() {
+    reset_column(mut p.operands.rows, 4)
+    reset_column(mut p.targets.rows, 4)
+    reset_column(mut p.keys.rows, 8)
+    reset_column(mut p.bytes.rows, 1)
+    reset_column(mut p.sites, 32)
+    reset_column(mut p.statics, 24)
+    reset_column(mut p.texts.rows, 16)
+    reset_column(mut p.calls, 32)
+    reset_column(mut p.checks, 48)
+    reset_column(mut p.panics, 64)
+}
+
+pub fn (p: Payloads).call(id: CallId) CallRow in p {
+    return p.calls[usize(id.index)]
+}
+
+pub fn (p: Payloads).check(id: CheckId) Predicate in p {
+    return p.checks[usize(id.index)]
+}
+
+pub fn (p: Payloads).panic_payload(id: PanicId) PanicRow in p {
+    return p.panics[usize(id.index)]
+}
+
+pub fn (p: Payloads).site(id: SiteId) Site in p {
+    return p.sites[usize(id.index)]
+}
+
+pub fn (p: Payloads).static_data(id: StaticId) StaticRow in p {
+    return p.statics[usize(id.index)]
+}
+
+pub fn (p: Payloads).values(run: Run<ValueId>) []ValueId in p {
+    return p.operands.get(run)
+}
+
+pub fn (p: Payloads).edges(run: Run<BlockId>) []BlockId in p {
+    return p.targets.get(run)
+}
+
+pub fn (p: Payloads).switch_keys(run: Run<u64>) []u64 in p {
+    return p.keys.get(run)
+}
+
+pub fn (p: Payloads).data(run: Run<u8>) []u8 in p {
+    return p.bytes.get(run)
+}
+
+pub fn (p: Payloads).static_texts(run: Run<StaticText>) []StaticText in p {
+    return p.texts.get(run)
+}
+
+pub fn (p: mut Payloads)->add_values(items: []ValueId) Run<ValueId> {
+    return p.operands->add(items)
+}
+
+pub fn (p: mut Payloads)->add_targets(items: []BlockId) Run<BlockId> {
+    return p.targets->add(items)
+}
+
+pub fn (p: mut Payloads)->add_keys(items: []u64) Run<u64> {
+    return p.keys->add(items)
+}
+
+pub fn (p: mut Payloads)->add_data(items: []u8) Run<u8> {
+    return p.bytes->add(items)
+}
+
+pub fn (p: mut Payloads)->add_texts(items: []StaticText) Run<StaticText> {
+    return p.texts->add(items)
+}
+
+pub fn (p: mut Payloads)->add_call(row: CallRow) CallId {
+    let id = CallId{ index: u32(p.calls.len()) }
+    p.calls->push(row)
+    return id
+}
+
+pub fn (p: mut Payloads)->add_site(row: Site) SiteId {
+    let id = SiteId{ index: u32(p.sites.len()) }
+    p.sites->push(row)
+    return id
+}
+
+pub fn (p: mut Payloads)->add_check(row: Predicate) CheckId {
+    let id = CheckId{ index: u32(p.checks.len()) }
+    p.checks->push(row)
+    return id
+}
+
+pub fn (p: mut Payloads)->add_panic(row: PanicRow) PanicId {
+    let id = PanicId{ index: u32(p.panics.len()) }
+    p.panics->push(row)
+    return id
+}
+
+pub fn (p: mut Payloads)->add_static(row: StaticRow) StaticId {
+    let id = StaticId{ index: u32(p.statics.len()) }
+    p.statics->push(row)
+    return id
+}
+
+/// In verifier/DFS order, including duplicate edges. Valid runs are checked
+/// before a CFG walk. A switch borrows its own run; other edges stay inline.
+pub fn (p: Payloads).successor(term: Term, k: u32) ?BlockId {
+    match term {
+        Term.Jump => {
+            if k == 0 {
+                return term.to
+            }
+        }
+        Term.Branch => {
+            if k == 0 {
+                return term.yes
+            } else if k == 1 {
+                return term.no
+            }
+        }
+        Term.Check => {
+            if k == 0 {
+                return term.success
+            } else if k == 1 {
+                return term.failure
+            }
+        }
+        Term.Switch => {
+            if k < term.targets.count {
+                return p.targets.rows[usize(term.targets.start) + usize(k)]
+            }
+        }
+        Term.Ret, Term.RetLanes, Term.Panic => {}
+    }
+    return null
+}

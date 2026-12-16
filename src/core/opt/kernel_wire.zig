@@ -42,6 +42,16 @@ pub const Tape = struct {
         try t.node(i.op);
     }
 
+    /// Record a fixture row in field order, without the pilot's remap split.
+    pub fn flat(t: *Tape, v: anytype) A.Error!void {
+        var enc: Encode = .{ .a = t.a, .meta = &t.bytes, .flat = true };
+        try enc.walk(v);
+    }
+
+    pub fn patch(t: *Tape, at: usize, x: usize) void {
+        std.mem.writeInt(u32, t.bytes.items[at..][0..4], @intCast(x), .little);
+    }
+
     pub fn node(t: *Tape, v: anytype) A.Error!void {
         t.meta.clearRetainingCapacity();
         var enc: Encode = .{ .a = t.a, .meta = &t.meta };
@@ -77,6 +87,7 @@ fn tyWord(ty: G.Ty) u32 {
 const Encode = struct {
     a: A,
     meta: *std.ArrayList(u8),
+    flat: bool = false,
     vs: [4]u32 = undefined,
     bs: [2]u32 = undefined,
     nv: u8 = 0,
@@ -91,17 +102,27 @@ const Encode = struct {
 
     fn walk(e: *Encode, x: anytype) A.Error!void {
         const T = @TypeOf(x);
-        if (T == G.Value) {
+        if (T == G.Shape and e.flat) {
+            const at = e.meta.items.len;
+            try e.word(0);
+            inline for (@typeInfo(T).@"struct".field_names) |field| try e.walk(@field(x, field));
+            std.mem.writeInt(u32, e.meta.items[at..][0..4], @intCast(e.meta.items.len - at - 4), .little);
+        } else if (T == G.Leaves and e.flat) {
+            // Only the live lanes are initialized.
+            try e.walk(x.size);
+            try e.walk(x.alignment);
+            try e.walk(x.lanes());
+        } else if (!e.flat and T == G.Value) {
             e.vs[e.nv] = @backingInt(x);
             e.nv += 1;
-        } else if (T == G.Block) {
+        } else if (!e.flat and T == G.Block) {
             e.bs[e.nb] = @backingInt(x);
             e.nb += 1;
-        } else if (T == []const G.Value or T == []const G.Block) {
+        } else if (!e.flat and (T == []const G.Value or T == []const G.Block)) {
             std.debug.assert(e.run_kind == 0);
             e.run_kind = if (T == []const G.Value) 1 else 2;
             e.run = @ptrCast(x);
-        } else if (T == []const u64) {
+        } else if (!e.flat and T == []const u64) {
             e.keys = x;
         } else if (T == G.Ty) {
             try e.word(tyWord(x));
@@ -174,7 +195,7 @@ fn storage(t: *Tape, s: G.Storage) A.Error!void {
     try t.word(@intCast(key >> 32));
 }
 
-pub fn layout(t: *Tape, lay: @import("../rebuild.zig").Layout) A.Error!void {
+pub fn layout(t: *Tape, lay: anytype) A.Error!void {
     try t.len(lay.rpo.len);
     try t.word(lay.merges);
     for (lay.rpo) |b| {

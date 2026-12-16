@@ -39,6 +39,7 @@ pub const report_controls = std.StaticStringMap(void).initComptime(.{
     .{"KOVA_INTERNAL_BACKEND_REPORT"},
     .{"KOVA_INTERNAL_CACHE_STATS"},
     .{"KOVA_INTERNAL_CHECKED_BODIES"},
+    .{"KOVA_INTERNAL_CORE_GRAPH_ROWS"},
     .{"KOVA_INTERNAL_CORE_GRAPHS"},
     .{"KOVA_INTERNAL_FACTS_CENSUS"},
     .{placement_env},

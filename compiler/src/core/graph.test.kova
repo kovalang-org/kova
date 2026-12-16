@@ -1,0 +1,486 @@
+import std::hex
+import std::testing
+
+fn loop_sig() Signature {
+    return Signature{ inputs: 2, result: WORD }
+}
+
+fn Graph.loop_graph(p: mut Payloads) Graph {
+    p->reset()
+    var g = Graph.new()
+    g->start([WORD, Lane.Ptr])
+    let zero: ValueId = g->emit(WORD, Op.Iconst{ bits: 0 })
+    let head: BlockId = g->block([WORD, WORD])
+    let body: BlockId = g->block([])
+    let done: BlockId = g->block([WORD])
+    let exit: BlockId = g->block([])
+    let seed: Run<ValueId> = p->add_values([zero, zero])
+    g->end(Term.Jump{ to: head, args: seed })
+    g->begin(head)
+    let counter = ValueId{ index: g.basic(head).params.start }
+    let total = ValueId{ index: counter.index + 1 }
+    let more: ValueId = g->emit(
+        Lane.Bool,
+        Op.Compare{ kind: Comparison.Lt, pair: [counter, ValueId{ index: 0 }] },
+    )
+    g->end(Term.Branch{ cond: more, yes: body, no: exit })
+    g->begin(exit)
+    let result: Run<ValueId> = p->add_values([total])
+    g->end(Term.Jump{ to: done, args: result })
+    g->begin(body)
+    let back: Run<ValueId> = p->add_values([total, counter])
+    g->end(Term.Jump{ to: head, args: back })
+    g->begin(done)
+    g->end(Term.Ret{ value: ValueId{ index: g.basic(done).params.start } })
+    return g
+}
+
+test "loop definitions, predecessor order, RPO and dominator intervals" {
+    var ix = Index.new()
+    var p = Payloads.new()
+    let g: Graph = Graph.loop_graph(mut p)
+    try g.verify_local(p, loop_sig(), [], mut ix)
+    let head = BlockId{ index: 1 }
+    let body = BlockId{ index: 2 }
+    let done = BlockId{ index: 3 }
+    let exit = BlockId{ index: 4 }
+    testing::expect(ix.rpo() == [ENTRY, head, exit, done, body])
+    testing::expect(ix.preds(head) == [ENTRY, body])
+    testing::expect(ix.rank(body) == 4)
+    testing::expect(ix.idom(done) == exit)
+    testing::expect(ix.idom(body) == head)
+    testing::expect(ix.idom(head) == ENTRY)
+    testing::expect(ix.interval(head) == Interval{ enter: 2, leave: 5 })
+    testing::expect(ix.interval(body) == Interval{ enter: 3, leave: 3 })
+    testing::expect(ix.dominates(head, done))
+    testing::expect(!ix.dominates(body, done))
+    testing::expect(ix.definition(ValueId{ index: 3 }) == Def{ block: head, order: 0 })
+    testing::expect(ix.definition(ValueId{ index: 6 }) == Def{ block: head, order: 1 })
+    testing::expect(ix.defining_inst(g, ValueId{ index: 6 }) == InstId{ index: 1 })
+}
+
+test "malformed jumps refuse arity, lane mismatch, branch arguments and entry parameters" {
+    var ix = Index.new()
+    var p = Payloads.new()
+    let head = BlockId{ index: 1 }
+    let back = BlockId{ index: 2 }
+    let done = BlockId{ index: 3 }
+    var g: Graph = Graph.loop_graph(mut p)
+    let short: Run<ValueId> = p->add_values([ValueId{ index: 3 }])
+    g.blocks[2].term = Term.Jump{ to: head, args: short }
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error
+        == Fault{ kind: FaultKind.InvalidEdge, block: back, order: 1 },
+    )
+    let wrong: Run<ValueId> = p->add_values([ValueId{ index: 3 }, ValueId{ index: 6 }])
+    g.blocks[2].term = Term.Jump{ to: head, args: wrong }
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error
+        == Fault{ kind: FaultKind.InvalidEdge, block: back, order: 1 },
+    )
+    g = Graph.loop_graph(mut p)
+    g.blocks[1].term = Term.Branch{ cond: ValueId{ index: 6 }, yes: back, no: done }
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error
+        == Fault{ kind: FaultKind.InvalidEdge, block: head, order: 2 },
+    )
+    g = Graph.loop_graph(mut p)
+    g.blocks[0].params = g.basic(done).params
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error
+        == Fault{ kind: FaultKind.InvalidEdge, block: ENTRY, order: 2 },
+    )
+}
+
+fn Graph.switch_graph(
+    p: mut Payloads,
+    ty: Lane,
+    keys: []u64,
+    default_edge: bool,
+    params: []Lane,
+) Graph {
+    var g = Graph.new()
+    p->reset()
+    g->start([ty])
+    let arm: BlockId = g->block([])
+    let other: BlockId = g->block(params)
+    let cases: Run<u64> = p->add_keys(keys)
+    let edges: Run<BlockId>
+    if default_edge {
+        edges = p->add_targets([arm, arm, other])
+    } else {
+        edges = p->add_targets([arm, other])
+    }
+    g->end(Term.Switch{ value: ValueId{ index: 0 }, keys: cases, targets: edges })
+    g->begin(arm)
+    g->end(Term.Ret{ value: null })
+    g->begin(other)
+    g->end(Term.Ret{ value: null })
+    return g
+}
+
+test "signed switch keys and repeated case edges" {
+    let ty = Lane.Int{ bits: 8, signed: true }
+    let sig = Signature{ inputs: 1, .. }
+    let keys: [2]u64 = [255, 0]
+    var ix = Index.new()
+    var p = Payloads.new()
+    var g = Graph.switch_graph(mut p, ty, keys, true, [])
+    try g.verify_local(p, sig, [], mut ix)
+    testing::expect(ix.preds(BlockId{ index: 1 }) == [ENTRY, ENTRY])
+    testing::expect(ix.rpo() == [ENTRY, BlockId{ index: 2 }, BlockId{ index: 1 }])
+    let bad = Fault{ kind: FaultKind.InvalidEdge, block: ENTRY, order: 1 }
+    g = Graph.switch_graph(mut p, Lane.Bool, keys, true, [])
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == bad)
+    g = Graph.switch_graph(mut p, ty, [255, 255], true, [])
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == bad)
+    g = Graph.switch_graph(mut p, ty, [0, 255], true, [])
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == bad)
+    g = Graph.switch_graph(mut p, ty, [255, 256], true, [])
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == bad)
+    g = Graph.switch_graph(mut p, ty, keys, false, [])
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == bad)
+    g = Graph.switch_graph(mut p, ty, [], true, [])
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == bad)
+    g = Graph.switch_graph(mut p, ty, keys, true, [ty])
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == bad)
+}
+
+test "frozen range and definition errors are positioned before the SSA use walk" {
+    var ix = Index.new()
+    var p = Payloads.new()
+    var g: Graph = Graph.loop_graph(mut p)
+    g.blocks[0].insts.count = 100
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error == Fault{ block: ENTRY, order: 101, .. },
+    )
+    g = Graph.loop_graph(mut p)
+    g.insts[0].result = ValueId{ index: 1 }
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error == Fault{ block: ENTRY, order: 1, .. },
+    )
+    g = Graph.loop_graph(mut p)
+    g.insts[0].op = Op.Convert{ value: ValueId{ index: 100 } }
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error
+        == Fault{ kind: FaultKind.UndefinedValue, block: ENTRY, order: 1 },
+    )
+    g.insts[0].op = Op.Convert{ value: ValueId{ index: 2 } }
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error == Fault{ block: ENTRY, order: 1, .. },
+    )
+    g = Graph.loop_graph(mut p)
+    g.insts[0].op = Op.Convert{ value: ValueId{ index: 3 } }
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error == Fault{ block: ENTRY, order: 1, .. },
+    )
+    g = Graph.loop_graph(mut p)
+    g.blocks[2].term = Term.Jump{ to: ENTRY, args: Run<ValueId>{ .. } }
+    testing::expect(
+        g.verify_local(p, loop_sig(), [], mut ix).error
+        == Fault{ block: BlockId{ index: 2 }, order: 1, .. },
+    )
+}
+
+test "a missing result or wrong return form wins over an undefined operand" {
+    var g = Graph.new()
+    var ix = Index.new()
+    let p = Payloads.new()
+    let missing = ValueId{ index: 99 }
+    g->start([])
+    g->effect(Op.Convert{ value: missing })
+    g->end(Term.Ret{ value: null })
+    let first = Fault{ block: ENTRY, order: 1, .. }
+    testing::expect(g.verify_local(p, Signature{ inputs: 0, .. }, [], mut ix).error == first)
+    g->start([])
+    g->end(Term.Ret{ value: missing })
+    testing::expect(g.verify_local(p, Signature{ inputs: 0, .. }, [WORD], mut ix).error == first)
+}
+
+test "a call lane must come from a direct call before its lane number matters" {
+    var g = Graph.new()
+    var ix = Index.new()
+    let p = Payloads.new()
+    g->start([WORD])
+    g->emit(WORD, Op.CallLane{ call: ValueId{ index: 0 }, lane: 0 })
+    g->end(Term.Ret{ value: null })
+    testing::expect(
+        g.verify_local(p, Signature{ inputs: 1, .. }, [], mut ix).error
+        == Fault{ kind: FaultKind.CallLaneWithoutCall, block: ENTRY, order: 1 },
+    )
+}
+
+test "lifetime markers in an address-sanitized graph name source slots" {
+    var g = Graph.new()
+    var ix = Index.new()
+    let p = Payloads.new()
+    g->start([])
+    let slot: SlotId = g->add_slot(SlotRow{ size: 8, alignment: 8, stored: 0, .. })
+    g->effect(Op.Lifetime{ slot: slot, live: true })
+    g->end(Term.Ret{ value: null })
+    let sig = Signature{ inputs: 0, .. }
+    try g.verify_local(p, sig, [], mut ix)
+    g.sanitizer = Sanitizer.Address
+    let fault = Fault{ block: ENTRY, order: 1, .. }
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == fault)
+    g.slots[0].source = true
+    try g.verify_local(p, sig, [], mut ix)
+    g.sanitizer = Sanitizer.Thread
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == fault)
+}
+
+test "an inclusive slice stop is the written end plus a literal one" {
+    var g = Graph.new()
+    var ix = Index.new()
+    var p = Payloads.new()
+    g->start([WORD, WORD])
+    let count = ValueId{ index: 0 }
+    let end = ValueId{ index: 1 }
+    let one: ValueId = g->emit(WORD, Op.Iconst{ bits: 1 })
+    let stop: ValueId = g->emit(
+        WORD,
+        Op.Arithmetic{
+            kind: Arithmetic.Add,
+            pair: [end, one],
+            checked_at: null,
+            overflow_at: null,
+        },
+    )
+    let site: SiteId = p->add_site(
+        Site{
+            file: Run<u8>{ .. },
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let payload: PanicId = p->add_panic(
+        PanicRow{
+            site: site,
+            reason: PanicReason.Slice{
+                bounds: SliceCheck{
+                    count: count,
+                    start: null,
+                    end: end,
+                    stop: stop,
+                    inclusive: true,
+                },
+            },
+        },
+    )
+    g->end(Term.Panic{ payload: payload })
+    let sig = Signature{ inputs: 2, .. }
+    try g.verify_local(p, sig, [], mut ix)
+    g.insts[0].op = Op.Iconst{ bits: 2 }
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == Fault{ block: ENTRY, order: 3, .. })
+    g.insts[1].op = Op.Iconst{ bits: 2 }
+    testing::expect(
+        g.verify_local(p, sig, [], mut ix).error
+        == Fault{ kind: FaultKind.InclusiveSliceStop, block: ENTRY, order: 3 },
+    )
+}
+
+test "deep CFG uses bounded reusable owners across a wide body and a small body" {
+    var g = Graph.new()
+    var ix = Index.new()
+    let p = Payloads.new()
+    let sig = Signature{ inputs: 1, .. }
+    g->start([Lane.Ptr])
+    var current: BlockId = ENTRY
+    for _ in 0..<16384 {
+        g->emit(WORD, Op.Iconst{ bits: 1 })
+        let next: BlockId = g->block([])
+        g->end(Term.Jump{ to: next, args: Run<ValueId>{ .. } })
+        current = next
+        g->begin(current)
+    }
+    g->end(Term.Ret{ value: null })
+    try g.verify_local(p, sig, [], mut ix)
+    testing::expect(ix.rpo().len() == 16385)
+    testing::expect(ix.dominates(ENTRY, current))
+    testing::expect(g.insts.len() >= 16384 && ix.stack.len() >= 16384)
+    g->start([Lane.Ptr])
+    testing::expect(g.insts.len() == 0)
+    g->end(Term.Ret{ value: null })
+    try g.verify_local(p, sig, [], mut ix)
+    testing::expect(ix.rpo() == [ENTRY])
+    testing::expect(ix.stack.len() == 1)
+    testing::expect(ix.definition(ValueId{ index: 1 }) == null)
+}
+
+test "fixture writes rows from the graph and regenerates the index" {
+    var first = Fixture{ .. }
+    first.g = Graph.loop_graph(mut first.payloads)
+    first.sig = loop_sig()
+    let abi: Run<u8> = first.abi_bytes->add([1, 2, 3])
+    first.prototypes->push(abi)
+    try first.g.verify_local(first.payloads, first.sig, [], mut first.ix)
+    var bytes = Writer{ .. }
+    bytes->graph(first.g, first)
+    let graph_end: usize = bytes.bytes.len()
+    bytes->index_rows(first.ix)
+    var decoded = Fixture{ .. }
+    decoded->read(bytes.bytes[0..<graph_end])
+    try decoded.g.verify_local(decoded.payloads, decoded.sig, [], mut decoded.ix)
+    var replay = Writer{ .. }
+    replay->graph(decoded.g, decoded)
+    replay->index_rows(decoded.ix)
+    testing::expect(bytes.bytes == replay.bytes)
+}
+
+fn Graph.check_graph(p: mut Payloads, pred: Predicate, reason: PanicReason, fatal: bool) Graph {
+    var g = Graph.new()
+    g->start([WORD])
+    let success: BlockId = g->block([])
+    let failure: BlockId = g->block([])
+    let check: CheckId = p->add_check(pred)
+    g->end(Term.Check{ pred: check, success: success, failure: failure, fatal: fatal })
+    g->begin(success)
+    g->end(Term.Ret{ value: null })
+    g->begin(failure)
+    let site: SiteId = p->add_site(
+        Site{
+            file: Run<u8>{ .. },
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let payload: PanicId = p->add_panic(PanicRow{ site: site, reason: reason })
+    g->end(Term.Panic{ payload: payload })
+    return g
+}
+
+test "a conversion check must guard a conversion that can fail" {
+    var p = Payloads.new()
+    var ix = Index.new()
+    let text: Run<u8> = p->add_data("conversion out of range")
+    let reason = PanicReason.Message{ text: text }
+    let input = ValueId{ index: 0 }
+    let sig = Signature{ inputs: 1, .. }
+    var g = Graph.check_graph(
+        mut p,
+        Predicate.Conversion{ value: input, to: Lane.Ptr },
+        reason,
+        true,
+    )
+    let at = Fault{ block: ENTRY, order: 1, .. }
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == at)
+    g = Graph.check_graph(mut p, Predicate.Conversion{ value: input, to: WORD }, reason, true)
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == at)
+    g = Graph.check_graph(mut p, Predicate.Conversion{ value: input, to: STATUS }, reason, true)
+    try g.verify_local(p, sig, [], mut ix)
+}
+
+test "a fatal check matches the panic reason before checking predicate operands" {
+    var p = Payloads.new()
+    var ix = Index.new()
+    let wrong: Run<u8> = p->add_data("integer overflow")
+    let correct: Run<u8> = p->add_data("division by zero")
+    let input = ValueId{ index: 0 }
+    let sig = Signature{ inputs: 1, .. }
+    let pred = Predicate.Nonzero{ value: input }
+    var g = Graph.check_graph(mut p, pred, PanicReason.Message{ text: wrong }, true)
+    let at = Fault{ block: ENTRY, order: 1, .. }
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == at)
+    g = Graph.check_graph(mut p, pred, PanicReason.Message{ text: wrong }, false)
+    try g.verify_local(p, sig, [], mut ix)
+    let bad = Predicate.Nonzero{ value: ValueId{ index: 99 } }
+    g = Graph.check_graph(mut p, bad, PanicReason.Message{ text: wrong }, true)
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == at)
+    g = Graph.check_graph(mut p, bad, PanicReason.Message{ text: correct }, true)
+    testing::expect(
+        g.verify_local(p, sig, [], mut ix).error
+        == Fault{ kind: FaultKind.UndefinedValue, block: ENTRY, order: 1 },
+    )
+}
+
+test "call rewrite shares untouched runs and matches Zig graph and index bytes" {
+    var f = Fixture{ .. }
+    f.sig = Signature{ inputs: 3, result: WORD }
+    // Zig Shape: two word parameters, one word result, private scalar ABI.
+    let shape: List<u8> = try hex::decode(
+        "02000000014000000140000001000000014000000000000000000000000000000000000000000000",
+    )
+    let abi: Run<u8> = f.abi_bytes->add(shape[0..<shape.len()])
+    f.prototypes->push(abi)
+    f.g->start([WORD, WORD, Lane.Ptr])
+    let x = ValueId{ index: 0 }
+    let y = ValueId{ index: 1 }
+    let first_args: Run<ValueId> = f.payloads->add_values([x])
+    let first_call: CallId = f.payloads->add_call(CallRow{ args: first_args, .. })
+    let first: ValueId = f.g->emit(WORD, Op.Call{ call: first_call })
+    let old_args: Run<ValueId> = f.payloads->add_values([first])
+    let old_call: CallId = f.payloads->add_call(CallRow{ callee: 1, args: old_args, .. })
+    let changed: ValueId = f.g->emit(WORD, Op.Call{ call: old_call })
+    let last_args: Run<ValueId> = f.payloads->add_values([changed])
+    let last_call: CallId = f.payloads->add_call(CallRow{ args: last_args, .. })
+    let last: ValueId = f.g->emit(WORD, Op.Call{ call: last_call })
+    let done: BlockId = f.g->block([WORD])
+    let edge: Run<ValueId> = f.payloads->add_values([last])
+    f.g->end(Term.Jump{ to: done, args: edge })
+    f.g->begin(done)
+    f.g->end(Term.Ret{ value: ValueId{ index: f.g.basic(done).params.start } })
+    try f.g.verify_local(f.payloads, f.sig, [], mut f.ix)
+    var before = Writer{ .. }
+    before->graph(f.g, f)
+
+    var output = Graph.new()
+    output->start_rewrite(f.g)
+    output->begin(ENTRY)
+    let rows: []Inst = f.g.inst_rows()
+    output->append_insts(rows[..<1])
+    // Only the changed call's metadata and one new argument run are appended.
+    let args: Run<ValueId> = f.payloads->add_values([first, y])
+    let call: CallId = f.payloads->add_call(CallRow{ callee: 1, args: args, .. })
+    output->append_insts([Inst{ result: changed, op: Op.Call{ call: call } }])
+    output->append_insts(rows[2..])
+    let jump: ?Term = f.g.basic(ENTRY).term
+    let ret: ?Term = f.g.basic(done).term
+    if jump == null || ret == null {
+        panic("missing rewrite test terminator")
+    }
+    output->end(jump)
+    output->begin(done)
+    output->end(ret)
+    testing::expect(args.start == 4 && f.payloads.operands.rows.len() == 6)
+    testing::expect(call.index == 3 && f.payloads.calls.len() == 4)
+    var after = Writer{ .. }
+    after->graph(f.g, f)
+    testing::expect(before.bytes == after.bytes)
+    f.g->reset()  // Output rows depend on the body store, not the source row owner.
+
+    try output.verify_local(f.payloads, f.sig, [], mut f.ix)
+    var actual = Writer{ .. }
+    actual->graph(output, f)
+    actual->index_rows(f.ix)
+    let encoded: String = hex::encode(actual.bytes[0..<actual.bytes.len()])
+    // CGI1 frame contents from Zig Graph, Verify.body, Index.build and Tape.flat.
+    let zig: [_]String = [
+        "0300000001000000014000000000000028000000020000000140000001400000",
+        "0100000001400000000000000000000000000000000000000000000000000000",
+        "0000000001000000000000000000000007000000014000000140000002000000",
+        "0140000001400000014000000140000002000000000000000300000001000000",
+        "0000000001000000010000000500000000000000000000000300000000000000",
+        "0100000004000000010000000600000006000000010000000300000001000000",
+        "0300000016000000000000000100000000000000000000000100000004000000",
+        "1600000001000000020000000300000001000000000000000100000005000000",
+        "1600000000000000010000000400000000000000000000000000000000000000",
+        "0000000000000000070000000000000000000000000000000000000000000000",
+        "0000000000000000010000000000000002000000000000000300000001000000",
+        "0000000003000000000000000000000001000000010000000000000002000000",
+        "0000000001000000020000000000000001000000020000000000000000000000",
+        "0200000001000000020000000200000002000000",
+    ]
+    var at: usize = 0
+    for part in zig {
+        let end: usize = at + part.len()
+        testing::expect(encoded[at..<end] == part)
+        at = end
+    }
+    testing::expect(at == encoded.len())
+}

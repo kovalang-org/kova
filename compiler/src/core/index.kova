@@ -1,0 +1,346 @@
+//! Dense columns for a frozen graph, with no retained reference to its owner.
+
+import std
+
+const UNSET: u32 = u32.MAX
+const NO_BLOCK: BlockId = BlockId{ index: UNSET }
+
+pub struct Def implements std::Equality {
+    pub block: BlockId = NO_BLOCK,
+    // Zero for inputs and parameters, otherwise one-based in its block.
+    pub order: u32 = 0,
+}
+
+pub struct Interval implements std::Equality {
+    pub enter: u32 = 0,
+    pub leave: u32 = 1,
+}
+
+pub enum FaultKind implements std::Equality {
+    InvalidGraph,
+    InvalidEdge,
+    UndefinedValue,
+    CallLaneWithoutCall,
+    InclusiveSliceStop,
+}
+
+pub struct Fault implements std::Equality, std::Error {
+    pub kind: FaultKind = FaultKind.InvalidGraph,
+    pub block: ?BlockId = null,
+    pub order: u32 = 0,
+}
+
+struct Frame {
+    block: BlockId,
+    next: u32 = 0,
+}
+
+pub struct Index {
+    defs: List<Def> = List<Def>.new(),
+    starts: List<u32> = List<u32>.new(),
+    incoming: List<BlockId> = List<BlockId>.new(),
+    post: List<BlockId> = List<BlockId>.new(),
+    first: usize = 0,
+    blocks: usize = 0,
+    values: usize = 0,
+    ranks: List<u32> = List<u32>.new(),
+    parents: List<BlockId> = List<BlockId>.new(),
+    dom: List<Interval> = List<Interval>.new(),
+    stack: List<Frame> = List<Frame>.new(),
+}
+
+pub fn Index.new() Index {
+    return Index{ .. }
+}
+
+// Work rows are plain. Refill only the active prefix; grow in one allocation
+// when it doesn't fit. Retain high-water lengths so reset sees reservations.
+fn prepare<T: std::Clone>(rows: mut List<T>, count: usize, fill: T) {
+    if rows.len() < count {
+        rows.* = List<T>.filled(count, fill)
+    } else {
+        for i in 0..<count {
+            rows[i] = fill.clone()
+        }
+    }
+}
+
+fn evict<T>(rows: mut List<T>, stride: usize) {
+    if rows.len() > KEEP / stride {
+        rows.* = List<T>.new()
+    }
+}
+
+/// Drop large work columns when a body ends. At most 8 * 128 KiB survives.
+pub fn (ix: mut Index)->reset() {
+    evict(mut ix.defs, 8)
+    evict(mut ix.starts, 4)
+    evict(mut ix.incoming, 4)
+    evict(mut ix.post, 4)
+    evict(mut ix.ranks, 4)
+    evict(mut ix.parents, 4)
+    evict(mut ix.dom, 8)
+    evict(mut ix.stack, 8)
+    ix.first = 0
+    ix.blocks = 0
+    ix.values = 0
+}
+
+pub fn (ix: Index).definition(value: ValueId) ?Def {
+    let at = usize(value.index)
+    if at >= ix.values || ix.defs[at].block == NO_BLOCK {
+        return null
+    }
+    return ix.defs[at]
+}
+
+pub fn (ix: Index).defining_inst(g: Graph, value: ValueId) ?InstId {
+    let def: ?Def = ix.definition(value)
+    if def == null || def.order == 0 {
+        return null
+    }
+    return InstId{ index: g.basic(def.block).insts.start + def.order - 1 }
+}
+
+pub fn (ix: Index).preds(block: BlockId) []BlockId in ix {
+    let at = usize(block.index)
+    return ix.incoming[usize(ix.starts[at])..<usize(ix.starts[at + 1])]
+}
+
+pub fn (ix: Index).rpo() []BlockId in ix {
+    return ix.post[ix.first..<ix.blocks]
+}
+
+pub fn (ix: Index).rank(block: BlockId) ?u32 {
+    let pos: u32 = ix.ranks[usize(block.index)]
+    if pos == UNSET {
+        return null
+    }
+    return pos
+}
+
+pub fn (ix: Index).idom(block: BlockId) ?BlockId {
+    let parent: Id<BlockKey> = ix.parents[usize(block.index)]
+    if parent == NO_BLOCK {
+        return null
+    }
+    return parent
+}
+
+pub fn (ix: Index).interval(block: BlockId) Interval {
+    return ix.dom[usize(block.index)]
+}
+
+pub fn (ix: Index).dominates(parent: BlockId, child: BlockId) bool {
+    let p: Interval = ix.interval(parent)
+    let c: Interval = ix.interval(child)
+    return p.enter <= c.enter && c.leave <= p.leave
+}
+
+// Match the Zig index's first failure: visit each terminated block in ID
+// order, edges before parameter ranges before instruction definitions.
+fn (ix: mut Index)->build(g: Graph, p: Payloads, inputs: u32) ?Fault {
+    ix->reset()
+    let count: usize = g.blocks.len()
+    let lanes: usize = g.lanes.len()
+    if count == 0 || g.blocks[0].term == null || g.current != null || usize(inputs) > lanes {
+        return Fault{ .. }
+    }
+    ix.values = lanes
+    ix.blocks = count
+    prepare(mut ix.defs, lanes, Def{ .. })
+    for n in 0..<usize(inputs) {
+        ix.defs[n] = Def{ block: ENTRY, .. }
+    }
+    prepare(mut ix.starts, count + 1, 0)
+    let insts: []Inst = g.inst_rows()
+    for i, b in g.block_rows() {
+        let term: ?Term = b.term
+        if term == null {
+            continue
+        }
+        let from = BlockId{ index: u32(i) }
+        if b.insts.count == u32.MAX {
+            return Fault{ block: from, order: u32.MAX, .. }
+        }
+        var fault = Fault{ block: from, order: b.insts.count + 1, .. }
+        var passed: u32 = 0
+        match term {
+            Term.Jump => {
+                if !term.args.within(p.operands.rows.len()) {
+                    return fault
+                }
+                passed = term.args.count
+            }
+            Term.Switch => {
+                if !term.targets.within(p.targets.rows.len()) {
+                    return fault
+                }
+            }
+            _ => {}
+        }
+        var k: u32 = 0
+        for let to = p.successor(term, k) {
+            let j = usize(to.index)
+            if to == ENTRY || j >= count || g.blocks[j].term == null {
+                return fault
+            }
+            if g.blocks[j].params.count != passed {
+                fault.kind = FaultKind.InvalidEdge
+                return fault
+            }
+            if ix.starts[j + 1] == UNSET {
+                return fault
+            }
+            ix.starts[j + 1] += 1
+            k += 1
+        }
+        if b.params.count > MAX_PARAMS || (from == ENTRY && b.params.count != 0) {
+            fault.kind = FaultKind.InvalidEdge
+            return fault
+        }
+        if !b.params.within(lanes) {
+            return fault
+        }
+        for n in usize(b.params.start)..<b.params.end() {
+            if ix.defs[n].block != NO_BLOCK {
+                return fault
+            }
+            ix.defs[n] = Def{ block: from, .. }
+        }
+        if !b.insts.within(insts.len()) {
+            return fault
+        }
+        for n in usize(b.insts.start)..<b.insts.end() {
+            let result: ?ValueId = insts[n].result
+            if result == null {
+                continue
+            }
+            fault.order = u32(n - usize(b.insts.start)) + 1
+            let at = usize(result.index)
+            if at >= lanes || ix.defs[at].block != NO_BLOCK {
+                return fault
+            }
+            ix.defs[at] = Def{ block: from, order: fault.order }
+        }
+    }
+    for i in 1..<(count + 1) {
+        let prior: u32 = ix.starts[i - 1]
+        if ix.starts[i] > u32.MAX - prior {
+            return Fault{ .. }
+        }
+        ix.starts[i] += prior
+    }
+    prepare(mut ix.incoming, usize(ix.starts[count]), ENTRY)
+    // Reuse rank storage as per-target write cursors until the DFS.
+    prepare(mut ix.ranks, count, UNSET)
+    ix.ranks[0..<count] = ix.starts[0..<count]
+    for i, b in g.block_rows() {
+        let term: ?Term = b.term
+        if term == null {
+            continue
+        }
+        var k: u32 = 0
+        for let to = p.successor(term, k) {
+            let j = usize(to.index)
+            ix.incoming[usize(ix.ranks[j])] = BlockId{ index: u32(i) }
+            ix.ranks[j] += 1
+            k += 1
+        }
+    }
+    ix->walk(g, p, count)
+    ix->dominators(count)
+    return null
+}
+
+fn (ix: mut Index)->walk(g: Graph, p: Payloads, count: usize) {
+    prepare(mut ix.ranks, count, UNSET)
+    prepare(mut ix.post, count, ENTRY)
+    ix.first = count
+    ix.ranks[0] = 0
+    prepare(mut ix.stack, count, Frame{ block: ENTRY, .. })
+    var depth: usize = 1
+    for depth != 0 {
+        let at: usize = depth - 1
+        let block: BlockId = ix.stack[at].block
+        let term: ?Term = g.basic(block).term
+        if term == null {
+            panic("CFG walk reached an open block")
+        }
+        let next: ?BlockId = p.successor(term, ix.stack[at].next)
+        if next == null {
+            depth -= 1
+            ix.first -= 1
+            ix.post[ix.first] = block
+            continue
+        }
+        ix.stack[at].next += 1
+        if ix.ranks[usize(next.index)] == UNSET {
+            ix.ranks[usize(next.index)] = 0
+            ix.stack[depth] = Frame{ block: next, .. }
+            depth += 1
+        }
+    }
+    for i in ix.first..<count {
+        ix.ranks[usize(ix.post[i].index)] = u32(i - ix.first)
+    }
+}
+
+fn (ix: mut Index)->dominators(count: usize) {
+    prepare(mut ix.parents, count, NO_BLOCK)
+    ix.parents[0] = ENTRY
+    for {
+        var changed = false
+        for pos in (ix.first + 1)..<count {
+            let block: Id<BlockKey> = ix.post[pos]
+            var above: BlockId = NO_BLOCK
+            for pred in ix.preds(block) {
+                if ix.parents[usize(pred.index)] == NO_BLOCK {
+                    continue
+                }
+                if above == NO_BLOCK {
+                    above = pred
+                } else {
+                    above = ix.common(above, pred)
+                }
+            }
+            let at = usize(block.index)
+            if above != ix.parents[at] {
+                ix.parents[at] = above
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    prepare(mut ix.dom, count, Interval{ .. })
+    var pos: usize = count
+    for pos > ix.first + 1 {
+        pos -= 1
+        let i = usize(ix.post[pos].index)
+        ix.dom[usize(ix.parents[i].index)].leave += ix.dom[i].leave
+    }
+    ix.dom[0].enter = ix.dom[0].leave
+    for j in (ix.first + 1)..<count {
+        let i = usize(ix.post[j].index)
+        let p = usize(ix.parents[i].index)
+        let width: u32 = ix.dom[i].leave
+        let top: u32 = ix.dom[p].enter
+        ix.dom[i] = Interval{ enter: top, leave: top }
+        ix.dom[p].enter -= width
+    }
+}
+
+pub fn (ix: Index).common(a: BlockId, b: BlockId) BlockId {
+    var left: BlockId = a
+    var right: BlockId = b
+    for left != right {
+        if ix.ranks[usize(left.index)] > ix.ranks[usize(right.index)] {
+            left = ix.parents[usize(left.index)]
+        } else {
+            right = ix.parents[usize(right.index)]
+        }
+    }
+    return left
+}

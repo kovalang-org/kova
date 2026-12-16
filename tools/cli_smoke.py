@@ -438,6 +438,7 @@ fn main() {
         path = work / f'{label}.tsv'
         if label:
             settings['KOVA_INTERNAL_CORE_GRAPHS'] = str(path)
+            settings['KOVA_INTERNAL_CORE_GRAPH_ROWS'] = str(path.with_suffix('.cgi'))
         result = subprocess.run(command, cwd=work, env=settings, capture_output=True, timeout=30)
         assert result.returncode == 0, result.stderr
         return (path.read_bytes() if label else None,
@@ -447,6 +448,14 @@ fn main() {
     same, again = build('same')
     assert output == again == build()[1], 'recording changed the command result'
     assert core_graphs.differences(base, same) == []
+    raw = (work / 'base.cgi').read_bytes()
+    assert core_graphs.row_differences(base, raw, (work / 'same.cgi').read_bytes()) == []
+    try:
+        core_graphs.row_differences(base, raw, raw[:-1])
+    except ValueError as err:
+        assert 'incomplete CGI1' in str(err), err
+    else:
+        raise AssertionError('truncated CGI1 receipt accepted')
 
     for label, changed in (('opcode', original.replace('a ^ b', 'a & b')),
                            ('operand order', original.replace('a ^ b', 'b ^ a'))):
