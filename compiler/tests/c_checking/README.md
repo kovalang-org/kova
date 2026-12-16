@@ -1,0 +1,34 @@
+# C names in checked bodies
+
+`c_checking receipt IMAGE STD_DIR DIR...` checks a recorded package that imports `c` the way the command does, and compares the result with the recording as rows. `IMAGE` is the install's `kova-runtime/std-prefix.image` and `STD_DIR` the `lib/std` it was written from: with the package's recorded type rows they make the check's type table, as `body_slice` makes it. Each `DIR` is one capture's `one` directory: `front-N.ksf`, `front-N.ksd` and `front-N.tsv` for each check the command ran, and `core-0.ksc` when the first check was accepted. A refused build runs two checks: the first stops at the first body with an error, the second checks every body; the driver replays each.
+
+Per check it:
+
+- reads the units as the command does (`checker::read_units`), numbers their headers (`checker::attach_headers`) and compares the count with the recorded header rows, and each unit's header slot (the `?u32` before the row's typed flag) with its recorded unit row. The tree before the slot is not compared: the unit writer writes no statements of a body read with its declaration, and a capture's unindexed read reads every body so.
+- reads the package's `c.h` from the recorded `KCR` table (`c_table::decode`) into `checker::ForeignHeader`, makes each number of `c.h` the file reads a literal (`file_literals`), checks the file's constants, then each function body with the header (`BodyInput.c`). The names a body's read made literals go to the header directly; those its check used go in a job of the type table, published with the body (`TypeStore.publish_c_uses`).
+- compares, byte for byte:
+  - the diagnostics and edits with `front-N.tsv`;
+  - for an accepted check, each checked body's function row with the row of `core-0.ksc` that has its body key (`seam::encode_function`; a body with a call, of C or of the file, has its fact packet left to the recording, whose kind alone is compared);
+  - the header rows the check publishes (`checker::header_rows`: names in first-use order, and an extern for each function called, by its symbol or, for one `c.h` defines, the side file's wrapper) with the image's (`seam::encode_c_header` of both).
+
+Every recorded function row of the package is compared, skipped for the reason printed beside it (a body outside the checker's slice), or unmatched. A body outside the slice that used a `c::` name would leave it out of the header row, which then differs.
+
+`programs/accept` calls `c.h`'s functions of numbers, defined in the header and in `sums.c`, as values and on lines of their own, with literal, local and nested arguments and a variadic one; converts through a typedef; and reads an enum constant and `#define`s of numbers, a float and a string as literals, in a constant and in bodies. `programs/reject` has one error per body: a misspelled name (with the names near it, and with none), a constant called, a type as a value, too many arguments, a `i64` and a `bool` where an `i32` is taken, a call of a function that returns nothing as a value, a declaration with no prototype, a variadic `static inline` function, a `long double`, a typedef of a pointer, a C variable (from a body with and without a `#c(…)` mark), a function-like macro, a call with no `#c(…)` mark, an `__int128` constant, a number of `c.h` that doesn't fit, and arguments with errors of their own checked before the call's.
+
+Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), a `c::` name an `export fn` that takes `io` gives C (`BodyInput.io_exports`, which the receipt leaves empty), C pointers, structs and their layouts, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
+
+Captures come from the shared store of a main commit's install (`tools/selfhost/fixtures.md`). Build the driver with that install. From the repository root, with `main` that commit and `install` its stored install directory:
+
+```sh
+work=$(mktemp -d)
+python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/accept "$work/accept"
+python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/reject "$work/reject"
+stash=$PWD/vendor/kstash/linux-x86_64
+CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
+    "$install/bin/kova" build --release compiler/tests/c_checking
+compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova-runtime/std-prefix.image" lib/std \
+    "$work/accept/one" "$work/reject/one"
+rm -r -- "$work"
+```
+
+`python3 tools/test.py fast` runs it (`receipt.toml`) on the install it builds `compiler/` with.

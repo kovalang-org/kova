@@ -34,6 +34,12 @@ pub struct FunctionRow {
     /// For an operator, the names of its operands' types that the package
     /// declares, in order.
     pub operands: List<String> = List<String>.new(),
+    /// The package that declares it, by name, and its module's path, as its
+    /// identity names them; null for the anonymous package.
+    pub owner_package: ?String = null,
+    pub module: String = "",
+    /// The `#c(…)` mark on its declaration.
+    pub c_call_mark: ?checked::CallMark = null,
 }
 
 /// The name the existing compiler gives `op` in a declaration's identity.
@@ -234,11 +240,19 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
     let facts: ?checked::FactsId = body.facts
     // checked.Function, declaration fields first.
     e->flag(false)  // pack_flags
-    // identity: an ordinary function of the anonymous package's root module;
+    // identity: an ordinary function of a package's module, or the
+    // anonymous package's;
     // an operator's names the operator and its declared operand types.
     e->flag(true)
     let op: ?ast::Operator = decl.operator
-    var identity: String = "FA0:N"
+    var identity: String = "F"
+    let owner: ?String = decl.owner_package
+    if owner != null {
+        identity->append("P${owner.len()}:${owner}")
+    } else {
+        identity->append("A")
+    }
+    identity->append("${decl.module.len()}:${decl.module}N")
     if op != null {
         let tag: String = operator_word(op)
         identity->append("O${tag.len()}:${tag}")
@@ -277,7 +291,13 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
     e->flag(false)  // exported
     e->flag(false)  // iterator
     e->flag(false)  // reader_read
-    e->flag(false)  // c_call_mark
+    let mark: ?checked::CallMark = decl.c_call_mark
+    if mark != null {
+        e->flag(true)
+        e->byte(checked::tag_of(checked::CALL_MARKS, mark))
+    } else {
+        e->flag(false)
+    }
     e->flag(false)  // c_mark_site
     // checked.Body
     e->flag(true)
@@ -300,8 +320,21 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
     e->maybe_loc(b, body.end)
     e->word(0)  // formats
     e->word(0)  // anons
-    e->flag(false)  // calls_c
-    e->flag(false)  // foreign_call
+    e->flag(body.calls_c)
+    let foreign_call: ?checked::ForeignCall = body.foreign_call
+    if foreign_call != null {
+        e->flag(true)
+        e->word(foreign_call.at)
+        let name: ?checked::Text = foreign_call.name
+        if name != null {
+            e->flag(true)
+            e->text(b.text(name))
+        } else {
+            e->flag(false)
+        }
+    } else {
+        e->flag(false)
+    }
     // The recorder's body key follows the function.
     e->flag(true)
     e->text(decl.package)
@@ -472,6 +505,10 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
             e->word(0)  // type_args
             e->flag(false)  // bind
         }
+        checked::Stmt.Eval => {
+            e->byte(3)
+            e->ref(Pending.Expr{ id: stmt.value })
+        }
         checked::Stmt.Call => {
             e->byte(2)
             e->call(b, stmt.call)
@@ -620,6 +657,20 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
             e->byte(35)
             e->ref(Pending.Expr{ id: node.kind.operand })
             e->loc(b, node.kind.loc)
+        }
+        checked::ExprKind.ForeignCall => {
+            e->byte(37)
+            e->text(b.text(node.kind.name))
+            e->word(node.kind.args.count)
+            for arg in b.foreign_arg_run(node.kind.args) {
+                match arg {
+                    checked::ForeignArg.Value => {
+                        e->byte(0)
+                        e->ref(Pending.Expr{ id: arg.value })
+                    }
+                    _ => panic("a C argument outside this row writer")
+                }
+            }
         }
         checked::ExprKind.Call => {
             e->byte(36)

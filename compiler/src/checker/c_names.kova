@@ -1,0 +1,1635 @@
+//! `c::` names: what a file with `import c` reaches of its package's `c.h`,
+//! through the header's table alone. A number of `c.h`, a `#define` or an
+//! enum constant, reads as the literal of its value (`c_literals`), rewritten
+//! before the file is checked, so every rule a literal meets, it meets. A C
+//! function whose parameters and result are numbers is called, its arguments
+//! checked as its parameters take them; a typedef of a number converts as the
+//! number type does. Any other name has the error that says what it is and how
+//! to reach it. Each name used is recorded for the header's published row
+//! (`header_rows`), which the side file checks against `c.h`.
+//!
+//! What this port doesn't check yet leaves the body outside the slice: C
+//! pointers, structs and function pointers, a function's address, a variadic
+//! argument a literal or a pointer gives, and `mut` arguments.
+
+import std::ascii
+import std::math
+import kova_selfhost::ast
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+/// A package's `c.h` as one check reads it: the table the header reader
+/// made, indexed by name, and what its published row names. `number` is its
+/// position among the check's headers (`attach_headers`).
+pub struct ForeignHeader {
+    pub number: u32,
+    /// What its functions' private names start with: the package's name.
+    pub prefix: String,
+    pub path: String,
+    /// As messages name it: `c.h`, or a dependency's `json@1.2.0/c.h`.
+    pub shown: String,
+    pub dep: ?u32,
+    pub table: c_table::Table,
+    functions: Map<String, u32> = Map<String, u32>.new(),
+    typedefs: Map<String, u32> = Map<String, u32>.new(),
+    constants: Map<String, u32> = Map<String, u32>.new(),
+    macros: Map<String, u32> = Map<String, u32>.new(),
+    globals: Map<String, u32> = Map<String, u32>.new(),
+    enums: Map<String, u32> = Map<String, u32>.new(),
+}
+
+pub fn ForeignHeader.of(
+    number: u32,
+    prefix: own String,
+    path: own String,
+    shown: own String,
+    dep: ?u32,
+    table: own c_table::Table,
+) ForeignHeader {
+    var h = ForeignHeader{
+        number: number,
+        prefix: own prefix,
+        path: own path,
+        shown: own shown,
+        dep: dep,
+        table: own table,
+        ..
+    }
+    for k, row in h.table.functions() {
+        h.functions->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.typedefs() {
+        h.typedefs->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.constants() {
+        h.constants->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.macros() {
+        h.macros->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.globals() {
+        h.globals->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.enums() {
+        h.enums->put(h.text(row.name), u32(k))
+    }
+    return h
+}
+
+/// The table's bytes at `span`, as text.
+fn (h: ForeignHeader).text(span: c_table::Span) String {
+    return String.over(h.table.bytes(span)).clone()
+}
+
+/// The type of C type `id` here: an integer of its width and sign, `usize`
+/// for a `size_t`, `u8` for C's `char`, `f32`, `f64`, `bool`, and `void` for a
+/// result of none. Null for one with no number type here: a pointer, a
+/// struct, a function, or an unsupported C type.
+pub fn (h: ForeignHeader).type_of(id: c_table::TypeId) ?checked::Type {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Void => return checked::VOID
+        c_table::Ctype.Bool => return checked::BOOL
+        c_table::Ctype.Int => {
+            if ct.value.size {
+                return checked::USIZE
+            }
+            if ct.value.char {
+                return checked::TYPE_U8
+            }
+            return checked::Type.int_of(ct.value.bits, ct.value.signed)
+        }
+        c_table::Ctype.Float => {
+            if ct.bits == 32 {
+                return checked::TYPE_F32
+            }
+            if ct.bits == 64 {
+                return checked::TYPE_F64
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+/// The name a type of `type_of` has, as a literal's C type records it.
+fn type_tag(t: checked::Type) String {
+    if t == checked::VOID {
+        return "void"
+    }
+    if t == checked::BOOL {
+        return "bool"
+    }
+    return number_name(t)
+}
+
+/// The record a typedef or a `struct_x`/`union_x` name of `h` names, by its
+/// spelling, `struct stat`; null for any other name.
+fn (h: ForeignHeader).record_spelling(name: String) ?String {
+    let td: ?u32 = h.typedefs.get(name)
+    if td != null {
+        let ct: c_table::Ctype = h.table.type_at(h.table.typedefs()[usize(td)].value.type_)
+        match ct {
+            c_table::Ctype.Record => return h.text(ct.name)
+            _ => return null
+        }
+    }
+    for keyword in ["struct", "union"] {
+        if (
+            name.len() > keyword.len() + 1
+            && name.starts_with(keyword)
+            && name[keyword.len()] == '_'
+        ) {
+            let rest: String = name[(keyword.len() + 1)..]
+            for row in h.table.records() {
+                let k: String = h.text(row.name)
+                if spells(k, keyword, rest) {
+                    return k
+                }
+            }
+            for row in h.table.typedefs() {
+                let ct: c_table::Ctype = h.table.type_at(row.value.type_)
+                match ct {
+                    c_table::Ctype.Record => {
+                        let k: String = h.text(ct.name)
+                        if spells(k, keyword, rest) {
+                            return k
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    return null
+}
+
+/// Whether `k` is `keyword rest`, as `struct stat`.
+fn spells(k: String, keyword: String, rest: String) bool {
+    return (
+        k.len() == keyword.len() + 1 + rest.len()
+        && k.starts_with(keyword)
+        && k[keyword.len()] == ' '
+        && k.ends_with(rest)
+    )
+}
+
+// ---- Literals ----
+
+/// The `c::NAME` value paths a walk meets, a match pattern's included, in
+/// walk order.
+struct LiteralSites implements ast::Visitor {
+    found: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+}
+
+fn (v: mut LiteralSites)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.PathCall => {
+            if kind.value {
+                v.found->push(e)
+            }
+        }
+        // The walk doesn't enter a pattern, which holds no statement: its
+        // values come before the match's own parts.
+        ast::ExprKind.Match => {
+            for arm in arena.arms.get(kind.value.arms) {
+                for p in arena.patterns.get(arm.patterns) {
+                    match p.kind {
+                        ast::PatternKind.Value => ast::walk(p.kind.value, arena, mut v)
+                        ast::PatternKind.Range => {
+                            let start: ?ast::ExprRef = p.kind.value.start
+                            if start != null {
+                                ast::walk(start, arena, mut v)
+                            }
+                            let end: ?ast::ExprRef = p.kind.value.end
+                            if end != null {
+                                ast::walk(end, arena, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut LiteralSites)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut LiteralSites)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut LiteralSites)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+/// Makes each number of `c.h` the file's declarations read, `c::NAME`, the
+/// literal of its value before the file is checked; returns the names made
+/// literals, in walk order, which the header's published row uses.
+pub fn (h: ForeignHeader).file_literals(src: mut diag::Source, file: mut ast::File) List<String> {
+    var sites = LiteralSites{ .. }
+    ast::walk_list(file.decls, file.arena, mut sites)
+    return h.rewrite(mut src, mut file.arena, sites.found)
+}
+
+/// `file_literals` of a body read late.
+pub fn (h: ForeignHeader).body_literals(
+    src: mut diag::Source,
+    arena: mut ast::Arena,
+    stmts: ast::Stmts,
+) List<String> {
+    var sites = LiteralSites{ .. }
+    ast::walk(stmts, arena, mut sites)
+    return h.rewrite(mut src, mut arena, sites.found)
+}
+
+/// A number keeps its name and C's type (`ast::FromC`) for the errors that
+/// name them. One no literal holds, as past 64 bits or an infinity, is left
+/// for the check's error.
+fn (h: ForeignHeader).rewrite(
+    src: mut diag::Source,
+    arena: mut ast::Arena,
+    sites: []ast::ExprRef,
+) List<String> {
+    var used = List<String>.new()
+    for e in sites {
+        let kind: ast::ExprKind = arena.expr(e).kind
+        let name: String
+        match kind {
+            ast::ExprKind.PathCall => {
+                if kind.module.text(src) != "c" {
+                    continue
+                }
+                name = kind.name.text(src).clone()
+            }
+            _ => panic("a literal site that is no path")
+        }
+        let at: ?u32 = h.constants.get(name)
+        if at == null {
+            continue
+        }
+        let k: c_table::Constant = h.table.constants()[usize(at)].value
+        let t: ?checked::Type = h.type_of(k.type_)
+        let shown: ?String
+        if t != null {
+            shown = type_tag(t)
+        } else {
+            shown = null
+        }
+        let made: ?ast::ExprKind = literal_of(
+            mut src,
+            mut arena,
+            k.value,
+            h.table,
+            name,
+            h.text(k.c_type),
+            shown,
+        )
+        if made == null {
+            continue
+        }
+        arena->expr(e).kind = made
+        used->push(own name)
+    }
+    return used
+}
+
+fn literal_of(
+    src: mut diag::Source,
+    arena: mut ast::Arena,
+    value: c_table::Value,
+    table: c_table::Table,
+    name: String,
+    c_type: String,
+    type_name: ?String,
+) ?ast::ExprKind {
+    match value {
+        c_table::Value.Int => {
+            // Its magnitude as a `u64`, else none: past 64 bits, as an
+            // `__int128` shift, no literal holds it.
+            let magnitude: u64
+            var negative = false
+            if value.high == 0 {
+                magnitude = value.low
+            } else if value.high == -1 && value.low != 0 {
+                magnitude = 0 -% value.low
+                negative = true
+            } else {
+                return null
+            }
+            let from: ast::Ref<ast::FromC> = arena.from_c->add(
+                ast::FromC{ name: name.clone(), c_type: c_type.clone(), type: type_name.clone() },
+            )
+            return ast::ExprKind.Int{ magnitude: magnitude, negative: negative, c: from }
+        }
+        c_table::Value.Float => {
+            let x: f64 = f64.from_bits(value.bits)
+            if math::is_nan(x) || x - x != 0.0 {
+                return null
+            }
+            let magnitude: f64
+            if x < 0.0 {
+                magnitude = -x
+            } else {
+                magnitude = x
+            }
+            let digits: diag::Spelling = src->synthesize_spelling("${magnitude}")
+            let from: ast::Ref<ast::FromC> = arena.from_c->add(
+                ast::FromC{ name: name.clone(), c_type: c_type.clone(), type: type_name.clone() },
+            )
+            return ast::ExprKind.Float{ digits: digits, negative: x < 0.0, c: from }
+        }
+        c_table::Value.String => {
+            let bytes: diag::Spelling = src->synthesize_spelling(
+                String.over(table.bytes(value.bytes)).clone(),
+            )
+            return ast::ExprKind.String{ bytes: bytes }
+        }
+    }
+}
+
+// ---- Names in a body ----
+
+/// A C name a body used, and whether its use declares it: the order and
+/// values the type job is given when the body is published.
+pub struct ForeignUse {
+    pub name: String,
+    pub declares: bool,
+}
+
+/// Records, in the job's store, the names a body's read made literals,
+/// directly in the published header as reading the body does, then those
+/// its check used, in a job published with the body.
+pub fn (store: mut TypeStore)->publish_c_uses(header: u32, literals: []String, uses: []ForeignUse) {
+    for name in literals {
+        store->use_c_name(header, name, true)
+    }
+    let job: JobMark = store->begin()
+    for u in uses {
+        store->use_c_name(header, u.name, u.declares)
+    }
+    store->publish(job)
+}
+
+/// A call of a C function waiting for its argument `next`'s value. The
+/// checked arguments before it are on the argument stack from `base`.
+struct PendingForeign {
+    node: ast::ExprRef,
+    /// The function's position in its table.
+    function: u32,
+    next: u32,
+    base: u32,
+    /// The type of the call's value.
+    ret: checked::Type,
+    /// No argument has failed or mismatched so far.
+    ok: bool,
+    /// On a line of its own: the finished call is a statement, its result
+    /// dropped.
+    line: bool,
+}
+
+/// The parts of a `c::` path as written.
+struct ForeignPath {
+    name: String,
+    at: u32,
+    module_at: u32,
+    run: ast::Run<ast::ExprRef>,
+    value: bool,
+    type_args: bool,
+}
+
+fn (p: ForeignPath).args(arena: ast::Arena) []ast::ExprRef in arena {
+    return arena.operands.get(p.run)
+}
+
+fn c_path(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) ForeignPath {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.PathCall => {
+            return ForeignPath{
+                name: kind.name.text(src).clone(),
+                at: kind.name.start,
+                module_at: kind.module.start,
+                run: kind.args,
+                value: kind.value,
+                type_args: kind.type_args != null,
+            }
+        }
+        _ => panic("a `c::` turn on something not a path")
+    }
+}
+
+/// Whether `node` is a `c::` path, a call or not.
+fn is_c_path(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) bool {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.PathCall => return kind.module.text(src) == "c"
+        _ => return false
+    }
+}
+
+/// `c::name` or `c::name(args)`, `node`, as a value. The type its place
+/// takes is compared where the value is done.
+fn (w: mut BodyWorkspace)->c_value(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null || w.in_constant {
+        w.refused = "a `c::` name outside a body of a file that imports `c`"
+        return BodyError.OutsideSlice
+    }
+    let p: ForeignPath = c_path(src, arena, node)
+    if p.type_args {
+        w.refused = "a `c::` name with type arguments"
+        return BodyError.OutsideSlice
+    }
+    try w->no_c_in_operator(p)
+    let e: ast::Expr = arena.expr(node)
+    let f: ?u32 = h.functions.get(p.name)
+    if f != null {
+        if p.value {
+            w.refused = "a C function's address"
+            return BodyError.OutsideSlice
+        }
+        return try w->foreign_call_of(mut out, src, arena, input, node, f, false, mut diags)
+    }
+    let k: ?u32 = h.constants.get(p.name)
+    if k != null {
+        let constant: c_table::Constant = h.table.constants()[usize(k)].value
+        if !p.value {
+            let error: diag::Diagnostic = held_error(
+                src,
+                e.start,
+                "c-call",
+                "`c::${p.name}` is a constant of `c.h`, not a function",
+                "write `c::${p.name}`",
+            )
+            return w->alone(mut out, src, arena, node, own error, true, mut diags)
+        }
+        // `c_literals` leaves numbers without a literal, such as infinities
+        // and `__int128` values, for this path to diagnose.
+        if !h.allowed(src, p.at, p.name, constant.type_, mut diags) {
+            return w->err(mut out)
+        }
+        let what: String
+        match constant.kind {
+            c_table::ConstantKind.Define => what = "macro"
+            c_table::ConstantKind.Enumerator => what = "constant"
+        }
+        diags->add(
+            src,
+            e.start,
+            "c-macro",
+            "`c::${p.name}` is a ${what} of `c.h` whose value is no number a literal can hold",
+            access_fix(p.name, h.text(constant.c_type), false, null, w.c_fix_note()),
+        )
+        return w->err(mut out)
+    }
+    if h.record_spelling(p.name) != null {
+        w.refused = "a C struct's name as a value"
+        return BodyError.OutsideSlice
+    }
+    let td: ?u32 = h.typedefs.get(p.name)
+    if td != null {
+        if p.value {
+            diags->add(
+                src,
+                e.start,
+                "not-a-value",
+                "`c::${p.name}` is a type of `c.h`, not a value",
+                "convert a value to it, as in `c::${p.name}(x)`",
+            )
+            return w->err(mut out)
+        }
+        let row: c_table::Typedef = h.table.typedefs()[usize(td)].value
+        match h.table.type_at(row.type_) {
+            c_table::Ctype.Function => {
+                w.refused = "a C function pointer's typedef"
+                return BodyError.OutsideSlice
+            }
+            c_table::Ctype.Pointer => {
+                // A pointer to a function is a C function pointer.
+                let ct: c_table::Ctype = h.table.type_at(row.type_)
+                match ct {
+                    c_table::Ctype.Pointer => {
+                        match h.table.type_at(ct.to) {
+                            c_table::Ctype.Function => {
+                                w.refused = "a C function pointer's typedef"
+                                return BodyError.OutsideSlice
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if !h.allowed(src, p.at, p.name, row.type_, mut diags) {
+            return w->alone(mut out, src, arena, node, null, true, mut diags)
+        }
+        let target: ?checked::Type = h.type_of(row.type_)
+        w->use_c(p.name, true)
+        // An alias: `c::uLong(n)` is `u64(n)` on this target.
+        try w->conversion_to(arena, target, p.module_at, p.run)
+        return null
+    }
+    let error: ?diag::Diagnostic = try h.not_found(
+        src,
+        p.at,
+        p.name,
+        true,
+        p.value,
+        u32(p.args(arena).len()),
+        w.c_fix_note(),
+        mut w.refused,
+    )
+    return w->alone(mut out, src, arena, node, own error, true, mut diags)
+}
+
+/// `c::name(args)`, `node`, on a line of its own, in the block `scope`.
+fn (w: mut BodyWorkspace)->c_statement(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    scope: ScopeState,
+    node: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        w.refused = "a `c::` name in a file that doesn't import `c`"
+        return BodyError.OutsideSlice
+    }
+    let p: ForeignPath = c_path(src, arena, node)
+    try w->no_c_in_operator(p)
+    let f: ?u32 = h.functions.get(p.name)
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    if f != null {
+        if p.value {
+            w.refused = "a C function named on a line of its own"
+            return BodyError.OutsideSlice
+        }
+        let made: ?checked::ExprId = try w->foreign_call_of(
+            mut out,
+            src,
+            arena,
+            input,
+            node,
+            f,
+            true,
+            mut diags,
+        )
+        if made != null {
+            w->drop_c_result(mut out, src, arena, node, made)
+        }
+        return
+    }
+    // Anything else is a value, which nothing reads.
+    w.frames->push(CheckFrame.Dropped{ node: node })
+    let v: ?checked::ExprId = try w->c_value(mut out, src, arena, input, node, mut diags)
+    if v != null {
+        let top: CheckFrame = w.frames->pop(0)
+        match top {
+            CheckFrame.Dropped => try w->dropped(out, v)
+            _ => panic("a dropped value's frame under another")
+        }
+    }
+}
+
+/// A `c::` call in an operator's body has the existing compiler's
+/// `operator-foreign-call` after the body's other errors, and no
+/// `c-call-mark`: not in this port yet.
+fn (w: mut BodyWorkspace)->no_c_in_operator(p: ForeignPath) !BodyError {
+    if w.in_operator && !p.value {
+        w.refused = "a `c::` call in an operator's body"
+        return BodyError.OutsideSlice
+    }
+}
+
+/// The value of a `c::` path on a line of its own: an error has had its
+/// report; a value nothing reads has a warning this port doesn't write.
+fn (w: mut BodyWorkspace)->dropped(out: checked::Bodies, v: checked::ExprId) !BodyError {
+    if out.expr(v).type != checked::ERR {
+        w.refused = "a value on a line of its own"
+        return BodyError.OutsideSlice
+    }
+}
+
+/// The call `v` of a C function on a line of its own: a statement whose
+/// value is dropped, placed where it is written.
+fn (w: mut BodyWorkspace)->drop_c_result(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    v: checked::ExprId,
+) {
+    var row: checked::Expr = out.expr(v)
+    row.origin = out->add_loc(w.loc(src, arena.expr(node).start))
+    out->set_expr(v, row)
+    w.pending->push(checked::Stmt.Eval{ value: v })
+}
+
+/// The call `node` of C function `f`: each argument checked as its parameter
+/// takes it. Null when its first argument's turn is pushed; else its value,
+/// the error expression after an error.
+fn (w: mut BodyWorkspace)->foreign_call_of(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    f: u32,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C call in a file without a header")
+    }
+    let p: ForeignPath = c_path(src, arena, node)
+    let e: ast::Expr = arena.expr(node)
+    w.calls_c = true
+    if input.exports(p.name) || p.name == "memcpy" {
+        w.refused = "a C call that names an `export fn` of the package, or `memcpy`"
+        return BodyError.OutsideSlice
+    }
+    let fun: c_table::Function = h.table.functions()[usize(f)].value
+    for a in p.args(arena) {
+        match arena.expr(a).kind {
+            ast::ExprKind.BorrowMut, ast::ExprKind.Give, ast::ExprKind.NamedArg => {
+                w.refused = "a C argument with `mut`, `own` or a name"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
+        }
+    }
+    let ret: ?checked::Type = try h.callable(
+        src,
+        p.at,
+        p.name,
+        fun,
+        mut diags,
+        w.c_fix_note(),
+        mut w.refused,
+    )
+    if ret == null {
+        return w->alone(mut out, src, arena, node, null, !line, mut diags)
+    }
+    let params: []c_table::TypeId = h.table.parameters(fun.params)
+    let n: usize = params.len()
+    if p.args(arena).len() < n || (p.args(arena).len() > n && !fun.variadic) {
+        let values: String
+        if n == 1 {
+            values = "value"
+        } else {
+            values = "values"
+        }
+        let takes: String
+        let rest: String
+        if fun.variadic {
+            takes = "${n} ${values} or more"
+            rest = ", then the rest `...` takes"
+        } else {
+            takes = "${n} ${values}"
+            rest = ""
+        }
+        let error: diag::Diagnostic = held_error(
+            src,
+            e.start,
+            "argument-count",
+            "`c::${p.name}` takes ${takes}, but is given ${p.args(arena).len()}",
+            "pass ${n} ${values}${rest}, as C declares it: `${declared_as(p.name, h.text(fun.c_type))}`",
+        )
+        return w->alone(mut out, src, arena, node, own error, !line, mut diags)
+    }
+    let call = PendingForeign{
+        node: node,
+        function: f,
+        next: 0,
+        base: u32(w.args.len()),
+        ret: ret,
+        ok: true,
+        line: line,
+    }
+    if p.args(arena).len() == 0 {
+        return try w->c_called(mut out, src, arena, input, call, mut diags)
+    }
+    w.frames->push(CheckFrame.Foreign{ call: call })
+    try w->c_argument_turn(src, arena, input, call)
+    return null
+}
+
+/// Push the turn of argument `call.next`, after checking what a variadic
+/// argument may be before its value.
+fn (w: mut BodyWorkspace)->c_argument_turn(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingForeign,
+) !BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C call in a file without a header")
+    }
+    let p: ForeignPath = c_path(src, arena, call.node)
+    let a: ast::ExprRef = p.args(arena)[usize(call.next)]
+    let t: ?checked::Type = h.param_type(call.function, call.next)
+    if t == null {
+        // An argument C's `...` takes: its type is its own.
+        let inner: ast::ExprRef = a.strip_parens(arena)
+        let kind: ast::ExprKind = arena.expr(inner).kind
+        match kind {
+            ast::ExprKind.Null => {
+                w.refused = "a variadic C argument that is `null`"
+                return BodyError.OutsideSlice
+            }
+            ast::ExprKind.Name => {
+                // A name no local has may be a function, passed as C's
+                // function pointer, which this port doesn't check yet.
+                if w.find_local(src, src.spelling(kind.text)) == null {
+                    w.refused = "a variadic C argument that names no local"
+                    return BodyError.OutsideSlice
+                }
+            }
+            _ => {}
+        }
+        if parser::needs_context(inner, arena) {
+            w.refused = "a variadic C argument no parameter gives a type"
+            return BodyError.OutsideSlice
+        }
+        w.frames->push(CheckFrame.Expr{ node: a, hint: null, cond: false })
+        return
+    }
+    w.frames->push(CheckFrame.Expr{ node: a, hint: arg_hint(arena, a, t), cond: false })
+}
+
+/// Take the value `v` of the C call's argument `call.next`: compare it with
+/// its parameter, then push the next argument's turn or finish the call.
+fn (w: mut BodyWorkspace)->c_argument(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingForeign,
+    v: checked::ExprId,
+    value: mut ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C call in a file without a header")
+    }
+    let p: ForeignPath = c_path(src, arena, call.node)
+    var rest: PendingForeign = call
+    let t: checked::Type = out.expr(v).type
+    let param: ?checked::Type = h.param_type(call.function, call.next)
+    if t == checked::ERR {
+        rest.ok = false
+    } else if param == null {
+        // C promotes a small integer to an `int`, and an `f32` to a `double`.
+        if !t.is_number() {
+            w.refused = "a variadic C argument that is no number"
+            return BodyError.OutsideSlice
+        }
+    } else if t != param {
+        rest.ok = false
+        let a: ast::ExprRef = p.args(arena)[usize(call.next)]
+        let wanted: String = try c_type_name(param)
+        let actual: String = try c_type_name(t)
+        let fix: String
+        if converts(t, param) {
+            fix = "convert it, as in `${converted(src, arena, wanted, a)}`"
+        } else {
+            fix = "pass ${diag::an(wanted)}"
+        }
+        diags->add(
+            src,
+            arena.expr(a).start,
+            "type-mismatch",
+            "`c::${p.name}` takes ${diag::an(wanted)} for its ${nth_word(usize(call.next))} value, but this is ${diag::an(actual)}",
+            own fix,
+        )
+    }
+    w.args->push(v)
+    rest.next += 1
+    if usize(rest.next) < p.args(arena).len() {
+        w.frames->push(CheckFrame.Foreign{ call: rest })
+        try w->c_argument_turn(src, arena, input, rest)
+        return
+    }
+    if !rest.ok {
+        w.args->cut(usize(rest.base))
+        if !rest.line {
+            value.* = w->err(mut out)
+        }
+        return
+    }
+    let made: ?checked::ExprId = try w->c_called(mut out, src, arena, input, rest, mut diags)
+    if rest.line {
+        if made != null {
+            w->drop_c_result(mut out, src, arena, rest.node, made)
+        }
+        return
+    }
+    value.* = made
+}
+
+/// The finished call: its arguments, as C receives them, from the stack;
+/// the name used and declared. Null on a line of its own, where the caller
+/// places the value; else the value, which must not be `void`.
+fn (w: mut BodyWorkspace)->c_called(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingForeign,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C call in a file without a header")
+    }
+    let p: ForeignPath = c_path(src, arena, call.node)
+    var args = List<checked::ForeignArg>.new()
+    for v in w.args.items()[usize(call.base)..] {
+        args->push(checked::ForeignArg.Value{ value: v })
+    }
+    w.args->cut(usize(call.base))
+    w->use_c(p.name, true)
+    let at: u32 = arena.expr(call.node).start
+    w->foreign_call(at, p.name)
+    // Facts of a call are sealed by a later step of the port.
+    w.unsealed = true
+    let symbol: String = c_table::SymbolRole.Call.internal_symbol([
+        h.prefix.clone(),
+        p.name.clone(),
+    ])
+    let made: checked::ExprId = out->add_expr(
+        checked::Expr{
+            type: call.ret,
+            kind: checked::ExprKind.ForeignCall{
+                name: out->intern(symbol),
+                args: out->add_foreign_args(args[0..]),
+            },
+            ..
+        },
+    )
+    if call.line {
+        return made
+    }
+    if call.ret == checked::VOID {
+        diags->add(
+            src,
+            at,
+            "no-value",
+            "`c::${p.name}` returns nothing, so its call has no value",
+            "call it on a line of its own",
+        )
+        return w->err(mut out)
+    }
+    return made
+}
+
+/// Records a use of `c.h`'s `name`.
+fn (w: mut BodyWorkspace)->use_c(name: String, declares: bool) {
+    w.c_used->push(ForeignUse{ name: name.clone(), declares: declares })
+}
+
+/// Notes the body's call of C at `at`; the first by source order is kept,
+/// as arguments are checked before the call itself.
+fn (w: mut BodyWorkspace)->foreign_call(at: u32, name: String) {
+    let first: ?ForeignAt = w.foreign
+    if first != null && first.at <= at {
+        return
+    }
+    w.foreign = ForeignAt{ at: at, name: name.clone() }
+}
+
+/// The body's first call of C, by source order.
+struct ForeignAt {
+    at: u32,
+    name: String,
+}
+
+/// Advice for a fix that adds a call of C.
+fn (w: BodyWorkspace).c_fix_note() String {
+    if w.c_mark == null {
+        return "; add a `#c(…)` mark on the line above the declaration, `#c(thread_bound)` if unsure"
+    }
+    return ""
+}
+
+/// A body that calls C carries a `#c(…)` mark on its declaration: the
+/// first call's error where it has none.
+fn (w: BodyWorkspace).require_c_mark(
+    src: diag::Source,
+    name: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let call: ?ForeignAt = w.foreign
+    if call == null || w.c_mark != null {
+        return
+    }
+    let line: u32 = src.line_col(call.at).line
+    diags->add(
+        src,
+        w.name_at,
+        "c-call-mark",
+        "`${name}` calls C (`c::${call.name}`, line ${line}) with no `#c(…)` mark",
+        "add on the line above: ${ast::CHOOSE}",
+    )
+}
+
+/// Check the arguments of `node`, a `c::` path, alone, then add `error`, an
+/// error that stands after theirs. Where `value`, the result is the error
+/// expression.
+fn (w: mut BodyWorkspace)->alone(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    error: own ?diag::Diagnostic,
+    value: bool,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId {
+    let held_at: ?u32
+    if error != null {
+        held_at = u32(w.held.len())
+        w.held->push(own error)
+    } else {
+        held_at = null
+    }
+    let args: []ast::ExprRef = c_path(src, arena, node).args(arena)
+    if args.len() == 0 {
+        w.release(held_at, mut diags)
+        if value {
+            return w->err(mut out)
+        }
+        return null
+    }
+    let alone = AloneArgs{
+        node: node,
+        next: 0,
+        line: !value,
+        then: AloneThen.Held{ report: held_at },
+    }
+    w->push_alone(arena, alone, args[0])
+    return null
+}
+
+/// The held error `at`, now in its place among the body's errors.
+fn (w: BodyWorkspace).release(at: ?u32, diags: mut diag::DiagnosticList) {
+    if at != null {
+        diags.items->push(w.held[usize(at)].clone())
+    }
+}
+
+/// An error held until the arguments before it are checked.
+fn held_error(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    message: String,
+    fix: own ?String,
+) diag::Diagnostic {
+    var one = diag::DiagnosticList{ .. }
+    one->add(src, at, name.clone(), message.clone(), own fix)
+    return one.items[0].clone()
+}
+
+// ---- What a C name can't be ----
+
+/// "first", "second", …, for argument `k`.
+fn nth_word(k: usize) String {
+    let words: [8]String = [
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+        "seventh",
+        "eighth",
+    ]
+    if k < 8 {
+        return words[k].clone()
+    }
+    return "next"
+}
+
+/// A number type's name in a C call's message.
+fn c_type_name(t: checked::Type) String!BodyError {
+    if t.is_number() || t == checked::BOOL {
+        return type_tag(t)
+    }
+    return BodyError.OutsideSlice
+}
+
+/// `x` converted to `to`, for a fix: `T(x)`, or the number a `bool` literal
+/// gives.
+fn converted(src: diag::Source, arena: ast::Arena, to: String, x: ast::ExprRef) String {
+    let kind: ast::ExprKind = arena.expr(x).kind
+    match kind {
+        ast::ExprKind.Bool => {
+            if kind.value {
+                return "1"
+            }
+            return "0"
+        }
+        _ => return "${to}(${expr_text(src, arena, x)})"
+    }
+}
+
+/// The type of parameter `k` of function `f`: null for one past its last,
+/// which a variadic function's `...` takes.
+fn (h: ForeignHeader).param_type(f: u32, k: u32) ?checked::Type {
+    let params: []c_table::TypeId = h.table.parameters(h.table.functions()[usize(f)].value.params)
+    if usize(k) >= params.len() {
+        return null
+    }
+    return h.type_of(params[usize(k)])
+}
+
+/// The result type of C function `name`, `fun`, written at `at`, whose
+/// parameters are each a number here; else null after the error that says
+/// why. A pointer, a struct or a function pointer, which this port doesn't
+/// check yet, leaves the body outside the slice.
+fn (h: ForeignHeader).callable(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    fun: c_table::Function,
+    diags: mut diag::DiagnosticList,
+    note: String,
+    refused: mut String,
+) ?checked::Type!BodyError {
+    let result: String = h.text(fun.c_result)
+    if fun.old_style {
+        diags->add(
+            src,
+            at,
+            "c-prototype",
+            "`c::${name}` is declared in C with no parameter list, as `${result} ${name}()`, so C doesn't say what it takes",
+            "declare it in `c.h` with its parameters, as `int ${name}(void)` for none",
+        )
+        return null
+    }
+    let ret_type: c_table::Ctype = h.table.type_at(fun.result)
+    if fun.defined && fun.variadic {
+        var give = "return "
+        match ret_type {
+            c_table::Ctype.Void => give = ""
+            _ => {}
+        }
+        diags->add(
+            src,
+            at,
+            "c-inline",
+            "`c::${name}` is defined in a header, as a `static inline` function is, and takes `...`: it is called through a function of C's, which can't pass on the arguments `...` takes",
+            "add to `c.h` a function with the parameters this call passes that calls it, as `static inline ${c_named(result, "${name}_int(…, int x)")} { ${give}${name}(…, x); }` with its parameters for `…`, and write `c::${name}_int(…)`${note}",
+        )
+        return null
+    }
+    let params: []c_table::TypeId = h.table.parameters(fun.params)
+    for p in params {
+        let ct: c_table::Ctype = h.table.type_at(p)
+        match ct {
+            c_table::Ctype.Unsupported => {
+                if h.text(ct.spelling) == "a `transparent_union`" {
+                    refused.* = "a C parameter that is a `transparent_union`"
+                    return BodyError.OutsideSlice
+                }
+            }
+            _ => {}
+        }
+    }
+    for p in params {
+        let ct: c_table::Ctype = h.table.type_at(p)
+        match ct {
+            c_table::Ctype.Pointer, c_table::Ctype.Record => {
+                refused.* = "a C parameter that is a pointer or a struct"
+                return BodyError.OutsideSlice
+            }
+            _ => {
+                if !h.allowed(src, at, name, p, mut diags) {
+                    return null
+                }
+            }
+        }
+    }
+    match ret_type {
+        c_table::Ctype.Pointer, c_table::Ctype.Record => {
+            refused.* = "a C result that is a pointer or a struct"
+            return BodyError.OutsideSlice
+        }
+        _ => {}
+    }
+    if !h.allowed(src, at, name, fun.result, mut diags) {
+        return null
+    }
+    return h.type_of(fun.result)
+}
+
+/// Whether C type `id`, which `name`, written at `at`, takes, gives or stands
+/// for, has a type here; else false after the error that says what isn't
+/// built yet, or isn't in the first version.
+fn (h: ForeignHeader).allowed(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    id: c_table::TypeId,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if h.type_of(id) != null {
+        return true
+    }
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Pointer => {
+            diags->add(
+                src,
+                at,
+                "not-built",
+                "`c::${name}` has a C pointer in its type, and a C pointer is not built yet",
+                "until it is, use the C functions whose parameters and result are numbers",
+            )
+        }
+        c_table::Ctype.Record => {
+            diags->add(
+                src,
+                at,
+                "c-type",
+                "`c::${name}` has `${h.text(ct.name)}` in its type, a C struct, where only a number goes",
+                "give it a `static inline` function in `c.h` that returns the number wanted, and call that",
+            )
+        }
+        c_table::Ctype.Array => {
+            diags->add(
+                src,
+                at,
+                "c-type",
+                "`c::${name}` has a C array in its type, which C passes as a pointer to its first item",
+                "declare it in `c.h` with a pointer",
+            )
+        }
+        c_table::Ctype.Function => {
+            diags->add(
+                src,
+                at,
+                "not-built",
+                "`c::${name}` has a C function in its type, and a C function pointer is not built yet",
+                "until it is, use the C functions whose parameters and result are numbers",
+            )
+        }
+        c_table::Ctype.Unsupported => {
+            diags->add(
+                src,
+                at,
+                "c-type",
+                "`c::${name}` has ${h.text(ct.spelling)} in its type, which is not in the first version",
+                "give it a `static inline` function in `c.h` that takes and returns the numbers the language has, as `double` for a `long double`, and call that",
+            )
+        }
+        _ => {
+            diags->add(
+                src,
+                at,
+                "c-type",
+                "`c::${name}` stands for `void`, which holds no value",
+                "name a C type that holds one",
+            )
+        }
+    }
+    return false
+}
+
+/// `f` as C declares it, named `name`: `int abs(int)`.
+fn declared_as(name: String, c_type: String) String {
+    let k: ?usize = c_type.index_of("(*)")
+    if k == null {
+        return c_type.clone()
+    }
+    return "${c_type[..<k]}${name}${c_type[(k + 3)..]}"
+}
+
+/// C type `c_type` declaring `decl`: `int x`, `char *x`, `int (*x)(int)`.
+fn c_named(c_type: String, decl: String) String {
+    let k: ?usize = c_type.index_of("(*)")
+    if k != null {
+        return "${c_type[..<(k + 2)]}${decl}${c_type[(k + 2)..]}"
+    }
+    if c_type.ends_with("*") {
+        return "${c_type}${decl}"
+    }
+    return "${c_type} ${decl}"
+}
+
+/// The name of the function that reads C variable or macro `name`: its name
+/// lowercase, or `get_` before a lowercase name.
+fn getter_of(name: String) String {
+    let lower: String = ascii::lower(name)
+    if lower == name {
+        return "get_${name}"
+    }
+    return lower
+}
+
+/// `name` lowercase, without its leading `_`s.
+fn trimmed_lower(name: String) String {
+    let lower: String = ascii::lower(name)
+    var k: usize = 0
+    for k < lower.len() && lower[k] == '_' {
+        k += 1
+    }
+    return lower[k..].clone()
+}
+
+/// The fix of C variable or macro `name`, of C type `c_type` (null: unknown):
+/// the typed `static inline` functions to add to `c.h` that read it and,
+/// where `set`, write it. Where it is assigned the value `given`, writing it
+/// comes first.
+fn access_fix(name: String, c_type: ?String, set: bool, given: ?String, note: String) String {
+    let getter: String = getter_of(name)
+    let setter: String = "set_${trimmed_lower(name)}"
+    let ty: String
+    let unknown: String
+    if c_type != null {
+        ty = c_type.clone()
+        unknown = ""
+    } else {
+        ty = "T"
+        unknown = ", with its C type for `T`,"
+    }
+    let reader: String = "`static inline ${c_named(ty, "${getter}(void)")} { return ${name}; }`"
+    let writer: String = "`static inline void ${setter}(${c_named(ty, "v")}) { ${name} = v; }`"
+    if given != null {
+        return "add to `c.h` ${writer}${unknown} and write `c::${setter}(${given})`; to read it, ${reader} and `c::${getter}()`${note}"
+    }
+    if !set {
+        return "add to `c.h` ${reader}${unknown} and write `c::${getter}()`${note}"
+    }
+    return "add to `c.h` ${reader}${unknown} and write `c::${getter}()`; to assign it, ${writer} and `c::${setter}(…)`${note}"
+}
+
+/// The fix for a call of macro `name`: a function of `c.h` that calls it,
+/// passing on `params`, the call's.
+fn wrapper_fix(name: String, params: []String, note: String) String {
+    var each = ""
+    var args = ""
+    for k, p in params {
+        if k != 0 {
+            each->append(", ")
+            args->append(", ")
+        }
+        each->append("T ${p}")
+        args->append(p)
+    }
+    if params.len() == 0 {
+        each = "void"
+    }
+    let call: String = "call_${name}"
+    return "add to `c.h` `static inline T ${call}(${each}) { return ${name}(${args}); }`, with its C types for `T`, and write `c::${call}(…)`${note}"
+}
+
+const LETTERS: String = "abcdefghijklmnopqrstuvwxyz"
+
+/// The message of `c-global` for C variable `name`.
+fn global_message(name: String) String {
+    return "`c::${name}` is a C variable, and after `c::` stands a function, a type or a constant: a variable in one C library is a macro in another, so it is read and written through functions of `c.h`"
+}
+
+/// The error of `name`, written at `at`, which the table holds as nothing it
+/// can be used as here, or doesn't hold: the nearest names when it holds
+/// none. Null where the header has errors, which have been reported and may
+/// be why. `body`: written in a body, not as a type; `called`, of a name
+/// written as a call, the number of its arguments.
+fn (h: ForeignHeader).not_found(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    body: bool,
+    value: bool,
+    args: u32,
+    note: String,
+    refused: mut String,
+) ?diag::Diagnostic!BodyError {
+    let mark: String
+    if body {
+        mark = note.clone()
+    } else {
+        mark = ""
+    }
+    // A variable first: glibc's `stderr` is a macro of itself too.
+    let g: ?u32 = h.globals.get(name)
+    if g != null {
+        let global: c_table::Global = h.table.globals()[usize(g)].value
+        return held_error(
+            src,
+            at,
+            "c-global",
+            global_message(name),
+            access_fix(name, h.text(global.c_type), global.fixed == null, null, mark),
+        )
+    }
+    let m: ?u32 = h.macros.get(name)
+    if m != null {
+        let macro: c_table::Macro = h.table.macros()[usize(m)].value
+        if macro.function_like {
+            var params = List<String>.new()
+            for p in macro.params {
+                params->push(h.text(p))
+            }
+            return held_error(
+                src,
+                at,
+                "c-macro",
+                "`c::${name}` is a function-like macro of `c.h`, which only C can expand",
+                wrapper_fix(name, params[0..], mark),
+            )
+        }
+        // A field's name, `#define st_mtime st_mtim.tv_sec`: written after a
+        // value's `.`, which this port doesn't show yet.
+        if macro.path.len() > 0 {
+            refused.* = "a macro of `c.h` that names a field"
+            return BodyError.OutsideSlice
+        }
+        let why: String
+        let given: ?c_table::Span = macro.why
+        if given != null {
+            why = h.text(given)
+        } else {
+            why = "not an expression"
+        }
+        // A flag, as `#define _GNU_SOURCE`: only whether it is defined.
+        if why == "empty" {
+            let has: String = "has_${trimmed_lower(name)}"
+            return held_error(
+                src,
+                at,
+                "c-macro",
+                "`c::${name}` is a macro of `c.h` defined as nothing, which holds no value, only whether it is defined",
+                "add to `c.h`, under `#ifdef ${name}`, `static inline int ${has}(void) { return 1; }`, and under `#else` one that returns 0; then write `c::${has}()`${mark}",
+            )
+        }
+        let said: String
+        if why == "a pointer" {
+            said = "its value is a pointer"
+        } else if why == "a function pointer" {
+            said = "its value is a function pointer"
+        } else if why == "not a constant" {
+            said = "its value is worked out as the program runs"
+        } else if why == "not an expression" {
+            said = "it is not an expression"
+        } else {
+            said = "its value is neither"
+        }
+        let c_type: ?String
+        let spelled: ?c_table::Span = macro.c_type
+        if spelled != null {
+            c_type = h.text(spelled)
+        } else {
+            c_type = null
+        }
+        // Called with arguments, or with none and a function or a function
+        // pointer: C calls it, passing them on.
+        if !value && (args > 0 || c_type == null || why == "a function pointer") {
+            var params = List<String>.new()
+            for k in 0..<usize(args) {
+                if k < 26 {
+                    params->push(LETTERS[k..<(k + 1)].clone())
+                } else {
+                    params->push("x${k}")
+                }
+            }
+            return held_error(
+                src,
+                at,
+                "c-macro",
+                "`c::${name}` is a macro of `c.h` that names no function `c.h` declares: only C can expand it, and call what it stands for",
+                wrapper_fix(name, params[0..], mark),
+            )
+        }
+        return held_error(
+            src,
+            at,
+            "c-macro",
+            "`c::${name}` is a macro of `c.h` that isn't a number or a string: ${said}",
+            access_fix(name, c_type, why == "not a constant", null, mark),
+        )
+    }
+    if h.table.errors().len() > 0 {
+        return null
+    }
+    var near = Nearest.of(name)
+    for row in h.table.functions() {
+        h.near(mut near, row.name)
+    }
+    for row in h.table.typedefs() {
+        h.near(mut near, row.name)
+    }
+    for row in h.table.constants() {
+        h.near(mut near, row.name)
+    }
+    for row in h.table.macros() {
+        h.near(mut near, row.name)
+    }
+    for row in h.table.globals() {
+        h.near(mut near, row.name)
+    }
+    // A struct or a union by its tag: `c::struct_stat` for `struct stat`.
+    for row in h.table.records() {
+        let k: String = h.text(row.name)
+        let sp: ?usize = k.index_of(" ")
+        if sp != null && !k.contains(".") {
+            let tagged: String = "${k[..<sp]}_${k[(sp + 1)..]}"
+            if k[sp + 1] != '_' {
+                near->add(tagged, "c::${tagged}")
+            }
+        }
+    }
+    for prefix in ["struct_", "union_"] {
+        if name.starts_with(prefix) {
+            var fix: ?String = near.fix()
+            if fix == null {
+                fix = "`#include` in `c.h` the header that defines it"
+            }
+            return held_error(
+                src,
+                at,
+                "unknown-type",
+                "`c.h` declares no `${prefix[..<(prefix.len() - 1)]} ${name[prefix.len()..]}`, and nothing it includes does",
+                own fix,
+            )
+        }
+    }
+    var fix: ?String = near.fix()
+    if fix == null {
+        fix = "declare it in `c.h`, or `#include` there the header that declares it"
+    }
+    if body {
+        return held_error(
+            src,
+            at,
+            "unknown-name",
+            "`c.h` declares no `${name}`, and nothing it includes does",
+            own fix,
+        )
+    }
+    return held_error(
+        src,
+        at,
+        "unknown-type",
+        "`c.h` declares no type `${name}`, and nothing it includes does",
+        own fix,
+    )
+}
+
+/// Offers `c::k` for a misspelled name, unless `k` starts with `_`.
+fn (h: ForeignHeader).near(near: mut Nearest, span: c_table::Span) {
+    let k: String = h.text(span)
+    if k.len() > 0 && k[0] != '_' {
+        near->add(k, "c::${k}")
+    }
+}
+
+// ---- The published rows ----
+
+/// The rows of the headers a check used, in header order: those with a name
+/// used. `asked[k]` is where header `k` is first imported. A function the
+/// rows declare is called through its symbol, or, where `c.h` defines it,
+/// through the side file's wrapper. A function with a type of no number,
+/// which this port doesn't check yet, is outside the slice.
+pub fn header_rows(
+    m: mut checked::Module,
+    headers: []ForeignHeader,
+    store: TypeStore,
+    asked: []checked::Where,
+) List<checked::HeaderUse>!BodyError {
+    var rows = List<checked::HeaderUse>.new()
+    for h in headers {
+        let used: []UsedName = store.c_names(h.number)
+        if used.len() == 0 {
+            continue
+        }
+        let table = u32(rows.len())
+        var names = List<checked::Text>.new()
+        var externs = List<checked::Extern>.new()
+        for u in used {
+            names->push(m->intern(u.name))
+            if !u.declares {
+                continue
+            }
+            let f: ?u32 = h.functions.get(u.name)
+            if f == null {
+                continue
+            }
+            let fun: c_table::Function = h.table.functions()[usize(f)].value
+            var params = List<checked::ExternType>.new()
+            for p in h.table.parameters(fun.params) {
+                params->push(try h.extern_type(p))
+            }
+            let x: String = c_table::SymbolRole.Call.internal_symbol([
+                h.prefix.clone(),
+                u.name.clone(),
+            ])
+            var symbol: String = x.clone()
+            var wraps: ?checked::Text = null
+            if fun.defined {
+                wraps = m->intern(u.name)
+            } else {
+                symbol = h.text(fun.symbol)
+            }
+            let header: String
+            if h.prefix == "std" {
+                header = h.shown.clone()
+            } else {
+                header = "c.h"
+            }
+            externs->push(
+                checked::Extern{
+                    name: m->intern(x),
+                    symbol: m->intern(symbol),
+                    params: m->add_extern_types(params[0..]),
+                    ret: try h.extern_type(fun.result),
+                    variadic: fun.variadic,
+                    wraps: wraps,
+                    declaration: checked::ForeignDeclaration{
+                        package: m->intern(h.prefix),
+                        header: m->intern(header),
+                        name: m->intern(u.name),
+                        prototype: checked::PrototypeRef.Table{ table: table, item: f },
+                    },
+                },
+            )
+        }
+        let at: checked::Where = asked[usize(h.number)]
+        rows->push(
+            checked::HeaderUse{
+                path: m->intern(h.path),
+                shown: m->intern(h.shown),
+                dep: h.dep,
+                in_std: h.prefix == "std",
+                asked: at,
+                table: table,
+                names: m.bodies->add_text_run(names[0..]),
+                externs: m->add_externs(externs[0..]),
+                macro_fields: m->add_macro_fields([]),
+                callbacks: m->add_callbacks([]),
+                pointer_calls: m->add_pointer_calls([]),
+            },
+        )
+    }
+    return rows
+}
+
+/// C type `id`, of a function the program calls, as lowering sees it.
+fn (h: ForeignHeader).extern_type(id: c_table::TypeId) checked::ExternType!BodyError {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Pointer => return checked::ExternType.Pointer{ read_only: ct.const_ }
+        c_table::Ctype.Record => return BodyError.OutsideSlice
+        c_table::Ctype.Int => {
+            return checked::ExternType.Int{
+                int: checked::ForeignInt{
+                    bits: ct.value.bits,
+                    signed: ct.value.signed,
+                    rank: rank_of(ct.value.rank),
+                    char: ct.value.char,
+                    size: ct.value.size,
+                },
+            }
+        }
+        _ => {
+            let here: ?checked::Type = h.type_of(id)
+            if here != null {
+                return checked::ExternType.Value{ type: here }
+            }
+            return checked::ExternType.Value{ type: checked::ERR }
+        }
+    }
+}
+
+fn rank_of(r: c_table::Rank) checked::ForeignRank {
+    match r {
+        c_table::Rank.Byte => return checked::ForeignRank.Byte
+        c_table::Rank.Short => return checked::ForeignRank.Short
+        c_table::Rank.Int => return checked::ForeignRank.Int
+        c_table::Rank.Long => return checked::ForeignRank.Long
+        c_table::Rank.LongLong => return checked::ForeignRank.LongLong
+    }
+}

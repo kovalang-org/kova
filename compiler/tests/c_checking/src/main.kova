@@ -1,0 +1,878 @@
+//! Checks a recorded package that imports `c` the way the command does: its
+//! units read and given their header, its `c.h` read from the recorded
+//! table, its numbers of `c.h` made literals, its constants and each function
+//! body checked, the C names they use recorded in the header's journal; then
+//! compares the result with the recording as rows.
+
+import std
+import std::fs
+import std::hex
+import std::path
+import std::stdout
+import kova_selfhost::ast
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::package
+import kova_selfhost::parser
+import kova_selfhost::seam
+import kova_selfhost::std_assets
+import kova_selfhost::store
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn replay(args, io)
+    }
+}
+
+/// `c_checking receipt DIR...`: each `DIR` holds one recorded build of a
+/// package that imports `c`: `front-N.ksf`, `front-N.ksd` and `front-N.tsv`
+/// for each check the command ran, and `core-0.ksc` when the first was
+/// accepted. A refused build's first check stops at the first body with an
+/// error; its second checks every body. Exits nonzero when a comparison
+/// differs or a row is unmatched.
+fn replay(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 5 || args[1] != "receipt" {
+        panic("usage: c_checking receipt STD_PREFIX_IMAGE STD_DIR FIXTURE_DIR...")
+    }
+    let image = Installed{ bytes: try load(args[2], io), std_paths: try std_paths(args[3], io) }
+    var bodies = checked::Bodies.new()
+    var workspace = checker::BodyWorkspace.new()
+    var total = Tally{ .. }
+    for dir in args[4..] {
+        var check: u32 = 0
+        for try exists("${dir}/front-${check}.ksf", io) {
+            total->add(try one(mut bodies, mut workspace, image, dir, check, io))
+            check += 1
+        }
+        if check == 0 {
+            panic("no recorded check in ${dir}")
+        }
+    }
+    try stdout::print("total: ${total.line("rows")}\n", io)
+    if total.unmatched != 0 {
+        panic("receipt differs: ${total.unmatched} differing or unmatched")
+    }
+}
+
+/// The installed std prefix the recording was made with.
+struct Installed {
+    bytes: String,
+    /// `std`'s files, each relative to `std`'s directory.
+    std_paths: List<String>,
+}
+
+fn std_paths(std_dir: String, io: std::Io) List<String>!std::IoError {
+    var walk = try fs::Walk.open(std_dir, io)
+    var out = List<String>.new()
+    for {
+        let next: ?fs::WalkEntry = try walk->next(io)
+        if next == null {
+            break
+        }
+        let e: fs::WalkEntry = own next
+        out->push(e.path.trim_prefix("${std_dir}/").clone())
+    }
+    return out
+}
+
+/// The prefix, under the stamp it carries: the stamps hash the existing
+/// compiler's identity, which the port doesn't compute.
+fn (image: Installed).open_prefix() checker::Prefix {
+    let stamp: ?store::Key = std_assets::recorded_stamp(image.bytes)
+    if stamp == null {
+        panic("invalid std prefix image: no stamp")
+    }
+    let opened: checker::Prefix!checker::RowError = checker::Prefix.read(
+        image.bytes.clone(),
+        stamp,
+        image.std_paths,
+    )
+    if opened.error != null {
+        panic("invalid std prefix image")
+    }
+    return opened
+}
+
+/// The type table as declaration collection left it: the installed
+/// prefix's rows, then the package's rows recorded in the declarations
+/// fixture `ksd`, made by the store's own interning where declaration
+/// collection interned them, then given their recorded columns.
+fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
+    var store = checker::TypeStore.new(image.open_prefix())
+    let opened: seam::Fixture!seam::WireError = seam::Fixture.open(own ksd, "KSD\x03")
+    if opened.error != null {
+        panic("invalid declarations fixture")
+    }
+    let f: seam::Fixture = own opened
+    let key: u64 = checker::row_kind("checker.types.TypeInfo")
+    let count: usize!seam::WireError = f.rows(2)
+    if count.error != null {
+        panic("invalid declarations fixture")
+    }
+    let first: u32 = store.frozen_len()
+    var recorded = List<checker::TypeRow>.new()
+    for k in 0..<count {
+        let row: []u8!seam::WireError = f.row(2, key, k)
+        if row.error != null {
+            panic("invalid declarations fixture row ${k}")
+        }
+        let decoded: checker::TypeRow!checker::RowError = checker::decode_type_row(
+            row,
+            checker::RefForm.Fixture,
+        )
+        if decoded.error != null {
+            panic("invalid declarations fixture row ${k}")
+        }
+        let r: checker::TypeRow = own decoded
+        let i: u32 = first + u32(k)
+        if store.len() <= i && store->replay(r, i) != i {
+            panic("the store makes row ${i}, `${r.name}`, elsewhere")
+        }
+        recorded->push(own r)
+    }
+    for k, r in recorded {
+        store->edit(first + u32(k), r.clone())
+    }
+    store.ready = true
+    return store
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+fn exists(path: String, io: std::Io) bool!std::IoError {
+    return try fs::stat(path, io) != null
+}
+
+/// Row tallies for one comparison.
+struct Tally {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+}
+
+fn (t: Tally).line(what: String) String {
+    return "${what}: ${t.expected} expected, ${t.matched} matched, ${t.skipped} skipped, ${t.unmatched} unmatched"
+}
+
+fn (t: mut Tally)->add(o: Tally) {
+    t.expected += o.expected
+    t.matched += o.matched
+    t.skipped += o.skipped
+    t.unmatched += o.unmatched
+}
+
+fn where(object: ?u32) String {
+    if object == null {
+        return "the row"
+    }
+    return "object ${object}"
+}
+
+/// What became of one function of the file.
+struct Checked {
+    name: String,
+    name_at: u32,
+    span: checked::Span,
+    formals: u32,
+    result: ?checked::Type,
+    mark: ?checked::CallMark,
+    /// Its published body; null when it was not checked.
+    body: ?checked::BodyId,
+    /// Why it was not checked.
+    why: String = "",
+}
+
+/// Check `check` recorded in `dir`, and return its tallies.
+fn one(
+    bodies: mut checked::Bodies,
+    workspace: mut checker::BodyWorkspace,
+    image: Installed,
+    dir: String,
+    check: u32,
+    io: std::Io,
+) Tally!std::IoError {
+    var tally = Tally{ .. }
+    let front_path: String = "${dir}/front-${check}.ksf"
+    let read: seam::Recorded!seam::WireError = seam::read_request(try load(front_path, io))
+    if read.error != null {
+        panic("invalid seam fixture ${front_path}")
+    }
+    let recorded: seam::Recorded = own read
+    let decls_path: String = "${dir}/front-${check}.ksd"
+    let decls_bytes: String = try load(decls_path, io)
+    let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(
+        decls_bytes.clone(),
+    )
+    if read_decls.error != null {
+        panic("invalid seam fixture ${decls_path}")
+    }
+    let decls: seam::Declarations = own read_decls
+    // The units, read as the command reads them, numbered to their headers.
+    var sources = List<diag::Source>.new()
+    for u in recorded.units {
+        sources->push(u.src.clone())
+    }
+    var diagnostics = diag::DiagnosticList{ .. }
+    let parsed: List<checker::Unit>!parser::Error = checker::read_units(
+        mut sources,
+        checker::Reading{ .. },
+        mut diagnostics,
+        io,
+    )
+    if parsed.error != null || diagnostics.items.len() != 0 {
+        panic("${dir}: a recorded source does not parse")
+    }
+    var units: List<checker::Unit> = own parsed
+    let headers: usize = checker::attach_headers(mut units)
+    tally.expected += 1
+    if headers != recorded.headers.len() {
+        tally.unmatched += 1
+        try stdout::print(
+            "${dir} check ${check}: C headers DIFFER: ${headers} numbered, ${recorded.headers.len()} recorded\n",
+            io,
+        )
+    } else {
+        tally.matched += 1
+    }
+    for k, u in recorded.units {
+        units[k].typed = u.typed
+    }
+    tally->add(try unit_rows(dir, check, units, recorded, io))
+    if units.len() != 1 {
+        panic("${dir}: this receipt reads a package of one file")
+    }
+    let last: ?checker::Unit = units->pop()
+    if last == null {
+        panic("no unit")
+    }
+    var unit: checker::Unit = own last
+    // The file's `c.h`, as the header reader recorded it.
+    let number: ?u32 = unit.header
+    if number == null || usize(number) >= recorded.headers.len() {
+        panic("${dir}: the file imports no `c.h`")
+    }
+    let row: seam::HeaderRow = recorded.headers[usize(number)]
+    let kcr: ?String = row.kcr
+    if kcr == null {
+        panic("${dir}: the recorded header has no table")
+    }
+    let bytes: List<u8> = List<u8>.from(kcr)
+    let size: usize = bytes.len()
+    let table: c_table::Table!c_table::ReadError = c_table::decode(
+        path::dirname(row.path).clone(),
+        recorded.target,
+        own bytes,
+        size,
+    )
+    if table.error != null {
+        panic("${dir}: the recorded C table does not read")
+    }
+    let header: checker::ForeignHeader = checker::ForeignHeader.of(
+        number,
+        row.prefix.clone(),
+        row.path.clone(),
+        row.shown.clone(),
+        row.dep,
+        own table,
+    )
+    // Its numbers are literals before anything is checked; their names are
+    // the header's first.
+    let file_names: List<String> = header.file_literals(mut unit.src, mut unit.file)
+    // What every body of the file reads; each function's own inputs are set
+    // before its check. The type table holds the header's journal, as the
+    // check's table does.
+    var input = checker::BodyInput{
+        span: checked::Span{ start: 0, end: 0 },
+        fact_key: checked::FactKey{ ordinal: 0, .. },
+        name: "",
+        params: List<checked::Type>.new(),
+        result: null,
+        types: image.type_store(own decls_bytes),
+        c: own header,
+        ..
+    }
+    for name in file_names {
+        input.types->use_c_name(number, name, true)
+    }
+    var src: diag::Source = own unit.src
+    var file: ast::File = own unit.file
+    let core_path: String = "${dir}/core-${check}.ksc"
+    let core: ?seam::Fixture
+    if try exists(core_path, io) {
+        let opened: seam::Fixture!seam::WireError = seam::Fixture.open(
+            try load(core_path, io),
+            "KSC\x03",
+        )
+        if opened.error != null {
+            panic("invalid seam fixture ${core_path}")
+        }
+        core = own opened
+    } else {
+        core = null
+    }
+    let fns: List<Checked> = try check_file(
+        mut bodies,
+        mut workspace,
+        mut input,
+        mut src,
+        mut file,
+        decls,
+        core,
+        number,
+        check,
+        mut diagnostics,
+        dir,
+        io,
+    )
+    // The check is accepted when it reports no error.
+    var erred: bool = false
+    for d in diagnostics.items {
+        if !d.warning {
+            erred = true
+        }
+    }
+    // The diagnostics and edits of the check.
+    tally.expected += 1
+    let expected: String = try load("${dir}/front-${check}.tsv", io)
+    let mine: String = seam::diagnostic_rows(!erred, diagnostics.items)
+    if mine == expected {
+        tally.matched += 1
+        try stdout::print(
+            "${dir} check ${check}: diagnostics equal (${diagnostics.items.len()} rows)\n",
+            io,
+        )
+    } else {
+        tally.unmatched += 1
+        try stdout::print("${dir} check ${check}: diagnostics DIFFER\n", io)
+        var theirs = List<String>.new()
+        for line in expected.lines() {
+            theirs->push(line.clone())
+        }
+        var k: usize = 0
+        for line in mine.lines() {
+            if k >= theirs.len() || theirs[k] != line {
+                try stdout::print("  row ${k} mine     ${line}\n", io)
+                if k < theirs.len() {
+                    try stdout::print("  row ${k} recorded ${theirs[k]}\n", io)
+                }
+            }
+            k += 1
+        }
+        for k < theirs.len() {
+            try stdout::print("  row ${k} recorded ${theirs[k]}\n", io)
+            k += 1
+        }
+    }
+    if core == null {
+        try stdout::print(
+            "${dir} check ${check}: no checked image: a refused check writes none\n",
+            io,
+        )
+        return tally
+    }
+    let checked_image: seam::CheckedImage!seam::WireError = seam::read_checked_image(
+        try load(core_path, io),
+    )
+    if checked_image.error != null {
+        panic("invalid seam fixture ${core_path}")
+    }
+    let owner: ?package::Package = recorded.request.packages.get(src.package)
+    let package_name: ?String
+    if owner != null {
+        package_name = owner.name.clone()
+    } else {
+        package_name = null
+    }
+    tally->add(try function_rows(bodies, fns, core, src, package_name, dir, io))
+    let h: ?checker::ForeignHeader = input.c
+    if h == null {
+        panic("the header left its check")
+    }
+    tally->add(try header_rows(h, input.types, checked_image.module, src, file, dir, io))
+    return tally
+}
+
+/// Compare each unit's header slot with its recorded row's: the row ends
+/// with the header (`?u32`) and the typed flag. The tree before them is not
+/// compared: the unit writer writes no statements of a body read with its
+/// declaration, as an unindexed read reads every body.
+fn unit_rows(
+    dir: String,
+    check: u32,
+    units: []checker::Unit,
+    recorded: seam::Recorded,
+    io: std::Io,
+) Tally!std::IoError {
+    var tally = Tally{ .. }
+    let unit_key: u64 = checker::row_kind("driver.front_fixture.Unit")
+    for k, unit in units {
+        tally.expected += 1
+        let row: []u8!seam::WireError = recorded.fixture.row(seam::KSF_UNITS, unit_key, k)
+        if row.error != null {
+            panic("${dir}: invalid unit row ${k}")
+        }
+        let n: usize = row.len()
+        let header: ?u32 = unit.header
+        let same: bool
+        if header == null {
+            same = n >= 2 && row[n - 2] == 0
+        } else {
+            same = (
+                n >= 6 && row[n - 6] == 1 && row[(n - 5)..<(n - 1)] == u32.to_little_endian(header)
+            )
+        }
+        if same {
+            tally.matched += 1
+        } else {
+            tally.unmatched += 1
+            try stdout::print(
+                "${dir} check ${check}: unit ${unit.src.name}'s header DIFFERS from its recorded row: mine ${header}\n",
+                io,
+            )
+        }
+    }
+    try stdout::print("${dir} check ${check}: ${tally.line("unit header slots")}\n", io)
+    return tally
+}
+
+/// Check the file's constants, then each function, in declaration order;
+/// the first check of a refused build stops at the first body with an error.
+/// Each published body's C names go to the header's journal in a job.
+fn check_file(
+    bodies: mut checked::Bodies,
+    workspace: mut checker::BodyWorkspace,
+    input: mut checker::BodyInput,
+    src: mut diag::Source,
+    file: mut ast::File,
+    decls: seam::Declarations,
+    core: ?seam::Fixture,
+    number: u32,
+    check: u32,
+    diagnostics: mut diag::DiagnosticList,
+    dir: String,
+    io: std::Io,
+) List<Checked>!std::IoError {
+    var functions = Map<String, u32>.new()
+    var callees = Map<String, checker::Callee>.new()
+    for d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                if d.value.owner == null && !d.value.on_value && d.value.operator == null {
+                    let fn_name: String = src.spelling(d.value.name.spelling)
+                    functions->put(fn_name.clone(), src.line_col(d.value.name.start).line)
+                    let at: ?usize = signature_at(decls, d.value.name.start)
+                    if at != null {
+                        let sig: seam::SignatureRow = decls.signatures[at]
+                        var types = checker::SignatureTypes{ ret: sig.result, .. }
+                        for k, param in sig.params {
+                            types.params->push(
+                                checker::ParamType{
+                                    name: param.name.clone(),
+                                    type: param.type,
+                                    writable: param.writable,
+                                    owned: param.owned,
+                                    start: d.value.params[k].name.start,
+                                },
+                            )
+                        }
+                        // Slots of calls are not compared: these bodies call
+                        // only C.
+                        callees->put(fn_name.clone(), checker::Callee{ slot: 0, types: own types })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    input.functions = own functions
+    input.callees = own callees
+    let refused_constants: List<String> = workspace->check_constants(
+        mut bodies,
+        src,
+        file,
+        input,
+        mut diagnostics,
+    )
+    if refused_constants.len() != 0 {
+        panic("${dir}: a constant outside the slice")
+    }
+    var erred: bool = diagnostics.items.len() != 0
+    var fns = List<Checked>.new()
+    for i in 0..<file.decls.len() {
+        let d: ast::Decl = file.decls[i]
+        let name_at: u32
+        let span: checked::Span
+        let mark: ?checked::CallMark
+        let name: String
+        match d {
+            ast::Decl.Func => {
+                name = src.spelling(d.value.name.spelling).clone()
+                name_at = d.value.name.start
+                span = checked::Span{ start: d.value.start, end: d.value.end + 1 }
+                mark = call_mark(ast::CcallMark.of(d.value.marks, src))
+            }
+            _ => continue
+        }
+        if erred && check == 0 {
+            break
+        }
+        let sig: ?seam::SignatureRow = signature(decls, name_at)
+        if sig == null {
+            fns->push(
+                Checked{
+                    name: own name,
+                    name_at: name_at,
+                    span: span,
+                    formals: 0,
+                    result: null,
+                    mark: mark,
+                    body: null,
+                    why: "no recorded signature",
+                },
+            )
+            continue
+        }
+        var params = List<checked::Type>.new()
+        for param in sig.params {
+            params->push(param.type)
+        }
+        input.span = span
+        input.fact_key = checked::FactKey{ ordinal: slot(core, src.name, span), .. }
+        input.name = name.clone()
+        input.params = own params
+        input.result = sig.result
+        input.view = sig.view
+        let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
+            mut bodies,
+            mut src,
+            mut file,
+            i,
+            input,
+            mut diagnostics,
+            io,
+        )
+        // A body's read made its numbers literals whatever its check.
+        let literals: []String = workspace.c_literal_names()
+        var body: ?checked::BodyId = null
+        var why = ""
+        if outcome.error != null {
+            why = "outside the slice: ${workspace.refused}"
+            // A `c::` name its check would use is missing from the
+            // header's row, which then differs.
+            input.types->publish_c_uses(number, literals, [])
+        } else {
+            match outcome {
+                checker::BodyOutcome.Published => {
+                    body = outcome.body
+                    input.types->publish_c_uses(number, literals, workspace.c_uses())
+                    if bodies.body(outcome.body).erred {
+                        erred = true
+                    }
+                }
+                checker::BodyOutcome.Unparsed => {
+                    panic("the recorded body of ${name} does not parse")
+                }
+            }
+        }
+        fns->push(
+            Checked{
+                name: own name,
+                name_at: name_at,
+                span: span,
+                formals: u32(sig.params.len()),
+                result: sig.result,
+                mark: mark,
+                body: body,
+                why: own why,
+            },
+        )
+    }
+    for f in fns {
+        if f.body == null {
+            try stdout::print("${dir} check ${check}: ${f.name} not checked: ${f.why}\n", io)
+        }
+    }
+    return fns
+}
+
+fn call_mark(m: ?ast::CcallMark) ?checked::CallMark {
+    if m == null {
+        return null
+    }
+    match m {
+        ast::CcallMark.NeverBlocks => return checked::CallMark.NeverBlocks
+        ast::CcallMark.Blocks => return checked::CallMark.Blocks
+        ast::CcallMark.ThreadBound => return checked::CallMark.ThreadBound
+    }
+}
+
+/// Compare each accepted body's checked-image function row with the row of
+/// the image that has its body key, and account for every recorded row.
+fn function_rows(
+    bodies: checked::Bodies,
+    fns: []Checked,
+    f: seam::Fixture,
+    src: diag::Source,
+    package_name: ?String,
+    dir: String,
+    io: std::Io,
+) Tally!std::IoError {
+    var tally = Tally{ .. }
+    let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
+    let count: usize!seam::WireError = f.rows(seam::SECTION_FUNCTIONS)
+    if count.error != null {
+        panic("invalid checked image")
+    }
+    var claimed = List<bool>.new()
+    for _ in 0..<count {
+        claimed->push(false)
+    }
+    for fn_ in fns {
+        let found: ?usize = function_row(f, src.name, fn_.span)
+        if found != null {
+            claimed[found] = true
+        }
+        let id: ?checked::BodyId = fn_.body
+        if id == null {
+            if found != null {
+                tally.expected += 1
+                tally.skipped += 1
+            }
+            continue
+        }
+        tally.expected += 1
+        if found == null {
+            tally.unmatched += 1
+            try stdout::print("${dir}: ${fn_.name} checked row UNMATCHED: no recorded row\n", io)
+            continue
+        }
+        let end: ?checked::Loc = bodies.body(id).end
+        if end == null {
+            panic("a checked body has no end")
+        }
+        let name_at: diag::LineCol = src.line_col(fn_.name_at)
+        let decl = seam::FunctionRow{
+            name: fn_.name.clone(),
+            package: "root",
+            path: src.name.clone(),
+            loc: checked::Loc{ file: end.file, line: name_at.line, col: name_at.col, .. },
+            span: fn_.span,
+            formals: fn_.formals,
+            result: fn_.result,
+            owner_package: package_name.clone(),
+            module: src.module.clone(),
+            c_call_mark: fn_.mark,
+            ..
+        }
+        let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+        let compared: seam::Comparison!seam::WireError = mine.compare_row(
+            f,
+            seam::SECTION_FUNCTIONS,
+            row_key,
+            found,
+        )
+        if compared.error != null {
+            panic("invalid checked image object")
+        }
+        let first: ?seam::Departure = compared.first
+        if first != null {
+            tally.unmatched += 1
+            try stdout::print(
+                "${dir}: ${fn_.name} checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
+                io,
+            )
+        } else {
+            tally.matched += 1
+        }
+    }
+    var elsewhere: usize = 0
+    for i, c in claimed {
+        if c {
+            continue
+        }
+        let row: []u8!seam::WireError = f.row(seam::SECTION_FUNCTIONS, row_key, i)
+        if row.error != null {
+            panic("invalid checked image row ${i}")
+        }
+        if !row_names_root(row) {
+            elsewhere += 1
+            continue
+        }
+        tally.expected += 1
+        tally.unmatched += 1
+        try stdout::print("${dir}: recorded function row ${i} UNMATCHED\n", io)
+    }
+    try stdout::print(
+        "${dir}: ${tally.line("function rows")}; ${elsewhere} rows of another package's bodies not counted\n",
+        io,
+    )
+    return tally
+}
+
+/// Compare the header rows the check publishes with the image's.
+fn header_rows(
+    h: checker::ForeignHeader,
+    store: checker::TypeStore,
+    recorded: checked::Module,
+    src: diag::Source,
+    file: ast::File,
+    dir: String,
+    io: std::Io,
+) Tally!std::IoError {
+    var tally = Tally{ .. }
+    var m = checked::Module.new()
+    // Where the header is first imported.
+    var at: ?u32 = null
+    for imp in file.imports {
+        if imp.path == "c" && at == null {
+            at = imp.start
+        }
+    }
+    if at == null {
+        panic("a header no import asks for")
+    }
+    let lc: diag::LineCol = src.line_col(at)
+    var asked = List<checked::Where>.new()
+    for _ in 0..<(usize(h.number) + 1) {
+        asked->push(
+            checked::Where{
+                file: m->intern(src.name),
+                line: lc.line,
+                col: lc.col,
+                text: m->intern(src.line_text(lc.line)),
+            },
+        )
+    }
+    let made: List<checked::HeaderUse>!checker::BodyError = checker::header_rows(
+        mut m,
+        [h],
+        store,
+        asked[0..],
+    )
+    if made.error != null {
+        panic("${dir}: a header row outside the slice")
+    }
+    let rows: List<checked::HeaderUse> = own made
+    let theirs: []checked::HeaderUse = recorded.header_rows()
+    tally.expected = theirs.len()
+    if rows.len() > theirs.len() {
+        tally.expected = rows.len()
+    }
+    for k in 0..<tally.expected {
+        if k >= rows.len() || k >= theirs.len() {
+            tally.unmatched += 1
+            try stdout::print("${dir}: header row ${k} UNMATCHED\n", io)
+            continue
+        }
+        let mine: List<u8> = seam::encode_c_header(m, rows[k])
+        let other: List<u8> = seam::encode_c_header(recorded, theirs[k])
+        if mine == other {
+            tally.matched += 1
+            var names = ""
+            for t in m.bodies.text_run(rows[k].names) {
+                if names.len() != 0 {
+                    names->append(" ")
+                }
+                names->append(String.over(m.text(t)))
+            }
+            try stdout::print(
+                "${dir}: header row ${k} equal (${mine.len()} bytes; names ${names})\n",
+                io,
+            )
+        } else {
+            tally.unmatched += 1
+            var at_byte: usize = 0
+            for at_byte < mine.len() && at_byte < other.len() && mine[at_byte] == other[at_byte] {
+                at_byte += 1
+            }
+            try stdout::print(
+                "${dir}: header row ${k} DIFFERS at byte ${at_byte}: mine ${hex::encode(mine[0..])} recorded ${hex::encode(other[0..])}\n",
+                io,
+            )
+        }
+    }
+    try stdout::print("${dir}: ${tally.line("header rows")}\n", io)
+    return tally
+}
+
+/// Whether a recorded function row's body key names the package built.
+fn row_names_root(row: []u8) bool {
+    let key: String = "${hex::encode("root")}\t"
+    var at: usize = row.len()
+    for at >= 4 {
+        at -= 1
+        if at + 4 <= row.len() {
+            let n = usize(u32.from_little_endian(row[at..<(at + 4)]))
+            if at + 4 + n == row.len() && n > 0 {
+                return String.over(row[(at + 4)..<row.len()]).starts_with(key)
+            }
+        }
+    }
+    return false
+}
+
+/// The recorded function row whose body key is this file and span.
+fn function_row(f: seam::Fixture, file_name: String, span: checked::Span) ?usize {
+    let key: String = "${hex::encode("root")}\t${hex::encode(file_name)}\t${span.start}\t${span.end}\tfunction\tordinary"
+    let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
+    let count: usize!seam::WireError = f.rows(seam::SECTION_FUNCTIONS)
+    if count.error != null {
+        panic("invalid checked image")
+    }
+    let text: []u8 = key
+    for i in 0..<count {
+        let row: []u8!seam::WireError = f.row(seam::SECTION_FUNCTIONS, row_key, i)
+        if row.error != null {
+            panic("invalid checked image row ${i}")
+        }
+        if row.len() >= text.len() + 4 {
+            let at: usize = row.len() - text.len()
+            if (
+                row[at..<row.len()] == text
+                && row[(at - 4)..<at] == u32.to_little_endian(u32(text.len()))
+            ) {
+                return i
+            }
+        }
+    }
+    return null
+}
+
+fn signature(decls: seam::Declarations, name_at: u32) ?seam::SignatureRow {
+    let at: ?usize = signature_at(decls, name_at)
+    if at == null {
+        return null
+    }
+    return decls.signatures[at].clone()
+}
+
+/// The position of the recorded signature declared at `name_at`.
+fn signature_at(decls: seam::Declarations, name_at: u32) ?usize {
+    for i, sig in decls.signatures {
+        if sig.in_file && sig.file == 0 && sig.name_start == name_at {
+            return i
+        }
+    }
+    return null
+}
+
+/// A function's slot in the image: its recorded row's position after the
+/// installed prefix's functions. Zero for a check with no image, whose bodies
+/// publish no facts.
+fn slot(core: ?seam::Fixture, file_name: String, span: checked::Span) u32 {
+    if core == null {
+        return 0
+    }
+    let found: ?usize = function_row(core, file_name, span)
+    let image: seam::ImageRow!seam::WireError = core.image_row()
+    if found == null || image.error != null {
+        return 0
+    }
+    return image.prefix_functions + u32(found)
+}

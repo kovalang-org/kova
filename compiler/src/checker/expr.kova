@@ -133,7 +133,7 @@ fn (w: mut BodyWorkspace)->expr_of(
             return null
         }
         ast::ExprKind.Int => {
-            if want == null || !want.is_int() || kind.c != null {
+            if want == null || !want.is_int() {
                 w.refused = "an integer literal of a type other than an integer"
                 return BodyError.OutsideSlice
             }
@@ -142,18 +142,23 @@ fn (w: mut BodyWorkspace)->expr_of(
                 let name: String = number_name(want)
                 let wider: ?checked::Type = wider_type(want, v, v)
                 let fix: ?String
-                if wider != null {
-                    fix = "use a type that holds it, such as `${number_name(wider)}`"
+                let message: String
+                let from: ?ast::Ref<ast::FromC> = kind.c
+                if from != null {
+                    // A number of `c.h` is a name: its value and C's type are
+                    // news to the reader.
+                    let k: ast::FromC = arena.from_c.get(from)
+                    fix = c_fit(k, expr_text(src, arena, e), want, v)
+                    message = "`c::${k.name}` is ${v.text()} (C: `${k.c_type}`), which doesn't fit in `${name}`"
                 } else {
-                    fix = null
+                    if wider != null {
+                        fix = "use a type that holds it, such as `${number_name(wider)}`"
+                    } else {
+                        fix = null
+                    }
+                    message = "`${expr_text(src, arena, e)}` doesn't fit in `${name}`, which holds ${Exact.of_bound(want.min()).text()} to ${Exact.of_bound(want.max()).text()}"
                 }
-                diags->add(
-                    src,
-                    node.start,
-                    "literal-range",
-                    "`${expr_text(src, arena, e)}` doesn't fit in `${name}`, which holds ${Exact.of_bound(want.min()).text()} to ${Exact.of_bound(want.max()).text()}",
-                    own fix,
-                )
+                diags->add(src, node.start, "literal-range", own message, own fix)
                 return w->err(mut out)
             }
             return out->add_expr(
@@ -233,6 +238,9 @@ fn (w: mut BodyWorkspace)->expr_of(
             return null
         }
         ast::ExprKind.PathCall => {
+            if is_c_path(src, arena, e) {
+                return try w->c_value(mut out, src, arena, input, e, mut diags)
+            }
             if w.in_constant {
                 w.refused = "a call written with its module in a constant"
                 return BodyError.OutsideSlice
@@ -300,7 +308,17 @@ fn (w: mut BodyWorkspace)->conversion(
     callee: ast::Name,
     args: ast::Run<ast::ExprRef>,
 ) !BodyError {
-    let target: ?checked::Type = checked::Type.from_name(callee.text(src))
+    try w->conversion_to(arena, checked::Type.from_name(callee.text(src)), callee.start, args)
+}
+
+/// `target(x)`, written with the type's name at `at`: `conversion` of a type
+/// a name gives, or a C typedef's.
+fn (w: mut BodyWorkspace)->conversion_to(
+    arena: ast::Arena,
+    target: ?checked::Type,
+    at: u32,
+    args: ast::Run<ast::ExprRef>,
+) !BodyError {
     if target == null {
         w.refused = "a call"
         return BodyError.OutsideSlice
@@ -314,7 +332,7 @@ fn (w: mut BodyWorkspace)->conversion(
         w.frames->push(CheckFrame.Expr{ node: arg, hint: target, cond: false })
         return
     }
-    w.frames->push(CheckFrame.Convert{ at: callee.start, target: target, arg: arg })
+    w.frames->push(CheckFrame.Convert{ at: at, target: target, arg: arg })
     w.frames->push(CheckFrame.Expr{ node: arg, hint: null, cond: false })
 }
 
@@ -1395,4 +1413,44 @@ fn (w: BodyWorkspace).unknown_name(
         own message,
         "declare it on an earlier line, as in `${keyword_of(writes)} ${name}: u32 = 0`",
     )
+}
+
+/// The fix of a number of `c.h`, written `x`, of C's type and name `k`, whose
+/// value `v` doesn't fit in `t`: the type that holds it, and where `v` is a
+/// bit pattern of `t`'s width, the conversion that keeps its bits.
+fn c_fit(k: ast::FromC, x: String, t: checked::Type, v: Exact) ?String {
+    let holds_type: ?String = k.type
+    let holds: ?String
+    if holds_type != null {
+        holds = "a type that holds it, `${holds_type}`"
+    } else {
+        holds = null
+    }
+    let wrap: ?String = same_bits(x, t, v)
+    if wrap == null {
+        if holds != null {
+            return "use ${holds}"
+        }
+        return null
+    }
+    if holds != null {
+        return "${wrap}; or ${holds}"
+    }
+    return wrap
+}
+
+/// For `x`, a number of `c.h` whose value `v` doesn't fit in `t`: `t.wrap(x)`
+/// and the value it gives, where `v` is a bit pattern of `t`'s width; else
+/// null.
+fn same_bits(x: String, t: checked::Type, v: Exact) ?String {
+    let w = u64(t.bits())
+    // Within `-2^(w-1)` to `2^w - 1`; a literal's magnitude is a `u64`.
+    if v.hi != 0 || (w < 64 && v.lo > (u64(1) << w) - 1) {
+        return null
+    }
+    if v.negative && v.lo > (u64(1) << (w - 1)) {
+        return null
+    }
+    let low: Exact = v.wrapped_to(t)
+    return "for the same ${t.bits()} bits, `${number_name(t)}.wrap(${x})`, which is ${low.text()}"
 }

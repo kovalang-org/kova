@@ -4,6 +4,7 @@
 //! the port reads each source again with its own parser and numbers the headers
 //! itself (`checker::attach_headers`).
 
+import kova_selfhost::c_table
 import kova_selfhost::checker
 import kova_selfhost::diag
 import kova_selfhost::package
@@ -25,6 +26,8 @@ pub struct HeaderRow {
     pub dep: ?u32,
     /// Whether a declaration table was read for it.
     pub table: bool,
+    /// The table's `KCR` bytes, as the header reader wrote them.
+    pub kcr: ?String = null,
 }
 
 /// A unit's recorded inputs other than its tree.
@@ -36,6 +39,11 @@ pub struct UnitRow {
 
 pub struct Recorded {
     pub request: checker::Request,
+    /// The target the C tables were read for.
+    pub target: c_table::Target = c_table::Target{
+        arch: c_table::Arch.X8664,
+        os: c_table::Os.Linux,
+    },
     pub headers: List<HeaderRow> = List<HeaderRow>.new(),
     pub units: List<UnitRow> = List<UnitRow>.new(),
     /// The fixture itself, for comparing the port's rows with the recorded ones.
@@ -116,7 +124,9 @@ pub fn read_request(bytes: own String) Recorded!WireError {
     }
     let row: []u8 = try f.row(KSF_OPTIONS, checker::row_kind(FRONT_OPTIONS), 0)
     var c = Cursor{ .. }
-    try c->int(row, 2)  // target: architecture and system
+    let arch: u64 = try c->int(row, 1)
+    let os: u64 = try c->int(row, 1)
+    let target = c_table::Target{ arch: try arch_of(arch), os: try os_of(os) }
     request.purpose = try purpose(try c->int(row, 1))
     request.main_roots = try main_roots(try c->int(row, 1))
     request.require_std = try c->flag(row)
@@ -142,7 +152,8 @@ pub fn read_request(bytes: own String) Recorded!WireError {
         let path: String = copy(try hc->text(h))
         let shown: String = copy(try hc->text(h))
         let dep: ?u32 = try hc->maybe_u32(h)
-        let table: bool = try hc->maybe_text(h) != null
+        let kcr: ?[]u8 = try hc->maybe_text(h)
+        let table: bool = kcr != null
         request.c_tables->push(table)
         headers->push(
             HeaderRow{
@@ -151,6 +162,7 @@ pub fn read_request(bytes: own String) Recorded!WireError {
                 shown: own shown,
                 dep: dep,
                 table: table,
+                kcr: copy_bytes(kcr),
             },
         )
     }
@@ -192,5 +204,35 @@ pub fn read_request(bytes: own String) Recorded!WireError {
         }
         units->push(UnitRow{ src: own src, typed: typed == 1 })
     }
-    return Recorded{ request: own request, headers: own headers, units: own units, fixture: own f }
+    return Recorded{
+        request: own request,
+        target: target,
+        headers: own headers,
+        units: own units,
+        fixture: own f,
+    }
+}
+
+fn copy_bytes(bytes: ?[]u8) ?String {
+    if bytes == null {
+        return null
+    }
+    return copy(bytes)
+}
+
+fn arch_of(tag: u64) c_table::Arch!WireError {
+    match tag {
+        0 => return c_table::Arch.X8664
+        1 => return c_table::Arch.Arm64
+        _ => return WireError.BadFixture
+    }
+}
+
+fn os_of(tag: u64) c_table::Os!WireError {
+    match tag {
+        0 => return c_table::Os.Linux
+        1 => return c_table::Os.Macos
+        2 => return c_table::Os.Windows
+        _ => return WireError.BadFixture
+    }
 }

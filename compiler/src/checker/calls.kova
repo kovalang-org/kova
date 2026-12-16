@@ -65,11 +65,22 @@ enum CallStart {
 /// before the call is reported: waiting for argument `next`'s value.
 struct AloneArgs {
     node: ast::ExprRef,
-    /// The local called.
-    decl: u32,
     next: u32,
     /// On a line of its own: the call has no value to give.
     line: bool,
+    then: AloneThen,
+}
+
+/// What follows the arguments of a call checked alone.
+enum AloneThen {
+    /// The error of the call of local `decl`, which holds no function.
+    NotCallable {
+        decl: u32,
+    },
+    /// The error held at `report`, if any, of a `c::` path.
+    Held {
+        report: ?u32,
+    },
 }
 
 /// Bytes of an argument row, a checked expression ID.
@@ -276,9 +287,14 @@ fn (w: mut BodyWorkspace)->local_call(
     // The local is read, before the arguments.
     w.decls[decl].reads += 1
     w->use_local(src, input, decl, at, mut diags)
-    let alone = AloneArgs{ node: node, decl: u32(decl), next: 0, line: line }
+    let alone = AloneArgs{
+        node: node,
+        next: 0,
+        line: line,
+        then: AloneThen.NotCallable{ decl: u32(decl) },
+    }
     if args.len() == 0 {
-        w.not_callable(src, arena, alone, mut diags)
+        w.not_callable(src, arena, alone.node, u32(decl), mut diags)
         return CallStart.Failed
     }
     return CallStart.Alone{ alone: alone, first: args[0] }
@@ -306,21 +322,23 @@ fn (w: mut BodyWorkspace)->alone_argument(
     var rest: AloneArgs = alone
     rest.next += 1
     let kind: ast::ExprKind = arena.expr(alone.node).kind
+    let args: []ast::ExprRef
     match kind {
-        ast::ExprKind.Call => {
-            let args: []ast::ExprRef = arena.operands.get(kind.args)
-            if usize(rest.next) < args.len() {
-                let next: ast::ExprRef = args[usize(rest.next)]
-                w.frames->push(CheckFrame.Alone{ alone: rest })
-                w.frames->push(
-                    CheckFrame.Expr{ node: next, hint: alone_hint(arena, next), cond: false },
-                )
-                return
-            }
-        }
+        ast::ExprKind.Call => args = arena.operands.get(kind.args)
+        ast::ExprKind.PathCall => args = arena.operands.get(kind.args)
         _ => panic("a call turn on something not a call")
     }
-    w.not_callable(src, arena, rest, mut diags)
+    if usize(rest.next) < args.len() {
+        let next: ast::ExprRef = args[usize(rest.next)]
+        w.frames->push(CheckFrame.Alone{ alone: rest })
+        w.frames->push(CheckFrame.Expr{ node: next, hint: alone_hint(arena, next), cond: false })
+        return
+    }
+    let ending: AloneThen = rest.then
+    match ending {
+        AloneThen.NotCallable => w.not_callable(src, arena, rest.node, ending.decl, mut diags)
+        AloneThen.Held => w.release(ending.report, mut diags)
+    }
     if !rest.line {
         value.* = w->err(mut out)
     }
@@ -331,14 +349,15 @@ fn (w: mut BodyWorkspace)->alone_argument(
 fn (w: BodyWorkspace).not_callable(
     src: diag::Source,
     arena: ast::Arena,
-    alone: AloneArgs,
+    node: ast::ExprRef,
+    decl: u32,
     diags: mut diag::DiagnosticList,
 ) {
-    let d: LocalDecl = w.decls[usize(alone.decl)]
+    let d: LocalDecl = w.decls[usize(decl)]
     if d.type == checked::ERR {
         return
     }
-    let kind: ast::ExprKind = arena.expr(alone.node).kind
+    let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
         ast::ExprKind.Call => {
             diags->add(

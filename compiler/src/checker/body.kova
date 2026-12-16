@@ -58,6 +58,21 @@ pub struct BodyInput {
     pub ptr_bound: ?String = null,
     /// The operators the file declares, in declaration order.
     pub operators: List<DeclaredOperator> = List<DeclaredOperator>.new(),
+    /// The file's `c.h`, where it imports `c`.
+    pub c: ?ForeignHeader = null,
+    /// The package's `export fn`s that take `io`, by name: C's entry of one
+    /// is no `c::` name Kova code calls.
+    pub io_exports: List<String> = List<String>.new(),
+}
+
+/// Whether `name` is an `export fn` of the package that takes `io`.
+fn (i: BodyInput).exports(name: String) bool {
+    for x in i.io_exports {
+        if x == name {
+            return true
+        }
+    }
+    return false
 }
 
 pub enum BodyOutcome {
@@ -351,6 +366,14 @@ enum CheckFrame {
     Call {
         call: PendingCall,
     },
+    /// A call of a C function waiting for its next argument's value.
+    Foreign {
+        call: PendingForeign,
+    },
+    /// The value of the `c::` path `node`, on a line of its own.
+    Dropped {
+        node: ast::ExprRef,
+    },
     /// The arguments of a call of a local that holds no function, checked
     /// alone, waiting for the next one's value.
     Alone {
@@ -432,6 +455,21 @@ pub struct BodyWorkspace {
     /// A constant's value is being checked: there are no locals, and its
     /// steps are worked out where it is declared.
     in_constant: bool = false,
+    /// Errors held until the arguments written before them are checked.
+    held: List<diag::Diagnostic> = List<diag::Diagnostic>.new(),
+    /// The names of `c.h` the body's check used, in order, and those its
+    /// read made literals.
+    c_used: List<ForeignUse> = List<ForeignUse>.new(),
+    c_literals: List<String> = List<String>.new(),
+    /// The body calls C: its first call by source order, and any call
+    /// attempted.
+    foreign: ?ForeignAt = null,
+    calls_c: bool = false,
+    /// The function's `#c(…)` mark, and where its name is.
+    c_mark: ?ast::CcallMark = null,
+    name_at: u32 = 0,
+    /// The body is an operator's, which calls no C directly.
+    in_operator: bool = false,
     /// The arms of a `match` that can never match, by the offset of their
     /// first pattern: they don't count towards whether a path leaves.
     dead_arms: List<u32> = List<u32>.new(),
@@ -439,6 +477,17 @@ pub struct BodyWorkspace {
     body_stmts: ast::Stmts = ast::Stmts{ .. },
     /// What the last check met outside the slice.
     pub refused: String = "",
+}
+
+/// The names of `c.h` the last body's check used, in order, which its type
+/// job publishes.
+pub fn (w: BodyWorkspace).c_uses() []ForeignUse in w {
+    return w.c_used
+}
+
+/// The names of `c.h` the last body's read made literals, in order.
+pub fn (w: BodyWorkspace).c_literal_names() []String in w {
+    return w.c_literals
 }
 
 pub fn BodyWorkspace.new() BodyWorkspace {
@@ -480,6 +529,13 @@ fn (w: mut BodyWorkspace)->reset() {
     w.fold->reset()
     w.dead_arms->clear()
     w.refused = ""
+    w.held->clear()
+    w.c_used->clear()
+    w.c_literals->clear()
+    w.foreign = null
+    w.calls_c = false
+    w.c_mark = null
+    w.in_operator = false
     w.unsealed = false
     w.failed = null
     w.unreached = false
@@ -541,6 +597,12 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     } else {
         block = eager
     }
+    // A body read late has its numbers of `c.h` made literals as it is read,
+    // one that doesn't parse whole too: the header's row names them.
+    let header: ?ForeignHeader = input.c
+    if pending != null && header != null {
+        w.c_literals = header.body_literals(mut source, mut file.arena, block.stmts)
+    }
     if block.incomplete || diagnostics.items.len() != first_diag {
         return BodyOutcome.Unparsed
     }
@@ -593,12 +655,21 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
             input.fact_key,
         )
     }
+    let foreign_call: ?checked::ForeignCall
+    let first_c: ?ForeignAt = w.foreign
+    if first_c != null {
+        foreign_call = checked::ForeignCall{ at: first_c.at, name: out->intern(first_c.name) }
+    } else {
+        foreign_call = null
+    }
     let body: checked::BodyId = out->publish(
         checked::Body{
             facts: facts,
             locals: locals,
             stmts: root.stmts,
             end: root.end,
+            calls_c: w.calls_c,
+            foreign_call: foreign_call,
             erred: erred,
             ..
         },
@@ -634,6 +705,9 @@ fn (w: mut BodyWorkspace)->walk(
 ) checked::Block!BodyError {
     match decl {
         ast::Decl.Func => {
+            w.c_mark = ast::CcallMark.of(decl.value.marks, source)
+            w.in_operator = decl.value.operator != null
+            w.name_at = decl.value.name.start
             // The slice's views are of records that move: a number, a `bool`
             // or plain data returned from a function marked `in` has the
             // existing compiler's other rules.
@@ -811,6 +885,18 @@ fn (w: mut BodyWorkspace)->statement(
                     try w->match_statement(source, arena, scope, stmt.value, node.kind.value)
                 }
                 ast::ExprKind.PathCall => {
+                    if is_c_path(source, arena, stmt.value) {
+                        try w->c_statement(
+                            mut out,
+                            source,
+                            arena,
+                            input,
+                            scope,
+                            stmt.value,
+                            mut diagnostics,
+                        )
+                        return
+                    }
                     w.frames->push(CheckFrame.Scope{ scope: scope })
                     if node.kind.name.text(source) == "copy" {
                         try w->pointer_copy(
@@ -1098,6 +1184,19 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
             value.* = try w->give(mut out, source, arena, input, frame, v, mut diagnostics)
         }
+        CheckFrame.Foreign => {
+            try w->c_argument(
+                mut out,
+                source,
+                arena,
+                input,
+                frame.call,
+                v,
+                mut value,
+                mut diagnostics,
+            )
+        }
+        CheckFrame.Dropped => try w->dropped(out, v)
         CheckFrame.Pointer => {
             try w->pointer_value(
                 mut out,
@@ -1426,6 +1525,7 @@ fn (w: mut BodyWorkspace)->finish(
             if w.frames.len() != base {
                 panic("a body's block ended inside a statement")
             }
+            w.require_c_mark(source, input.name, mut diagnostics)
             let result: ?checked::Type = input.result
             let fall: ?FallOff = scope.fall()
             if result != null && fall != null {
