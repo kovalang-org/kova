@@ -596,8 +596,7 @@ const Translate = struct {
                 if (layout.isHome() and (!ty.withMode(.value).needsDrop(types) or wideView(types, ty, layout))) {
                     t.cells[@backingInt(binding)] = incoming;
                     const slice = F.layout(types, ty) == .slice and words;
-                    if (incoming == lane and (slice or view != null or t.p.optimise.passes.contains(.@"hoist-invariants") or
-                        (t.p.optimise.argument_leaves and layout.bytes().size > 64)))
+                    if (incoming == lane and (slice or view != null or t.p.optimise.passes.contains(.@"hoist-invariants")))
                         try t.g.input_homes.append(t.g.a, .{ .address = incoming, .bytes = layout.bytes().size, .slice = slice, .view = view != null and !slice });
                 } else {
                     try t.installInput(binding, ty, incoming);

@@ -36,7 +36,6 @@ pub const Config = struct {
     simplify: Simplify.Parts = .{},
     select_reductions: bool = false,
     select_branch_bools: bool = false,
-    argument_leaves: bool = false,
     /// Path leaves load only the lanes read below a moved copy.
     lane_loads: bool = false,
     /// A directly self-recursive body splices large callees at any call.
@@ -116,7 +115,6 @@ pub const Config = struct {
             c.optional_result_home = false;
             c.narrow_result_place = false;
             c.record_result_home = false;
-            c.argument_leaves = false;
             c.transport = false;
             c.loop_text = false;
         }
@@ -124,7 +122,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .narrow_result_place = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true, .loop_text = true, .unroll = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .narrow_result_place = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true, .loop_text = true, .unroll = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -135,7 +133,6 @@ pub const Config = struct {
         c.literal_switches = false;
         c.select_reductions = false;
         c.select_branch_bools = false;
-        c.argument_leaves = false;
         c.lane_loads = false;
         c.recursive_large = false;
         c.called_once = false;
@@ -160,9 +157,6 @@ pub const Config = struct {
             } else if (std.mem.eql(u8, word, "select.branch-bools")) {
                 c.passes.insert(.select);
                 c.select_branch_bools = true;
-            } else if (std.mem.eql(u8, word, "promote.argument-leaves")) {
-                c.passes.insert(.promote);
-                c.argument_leaves = true;
             } else if (std.mem.eql(u8, word, "forward-snapshots.path-leaves")) {
                 c.passes.insert(.@"path-leaves");
             } else if (std.mem.eql(u8, word, "forward-snapshots.lane-loads")) {
@@ -397,13 +391,13 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try c.parse("off");
     try std.testing.expect(!c.on());
     try c.parse("simplify");
-    try std.testing.expect(c.on() and c.simplify.thread);
+    try std.testing.expect(c.on() and c.simplify.forward);
     try c.parse("simplify.fold,simplify.dead");
-    try std.testing.expect(c.simplify.fold and c.simplify.dead and !c.simplify.thread);
+    try std.testing.expect(c.simplify.fold and c.simplify.dead and !c.simplify.forward);
     try std.testing.expectError(error.UnknownPass, c.parse("simplify.nothing"));
     try c.parse("simplify,promote,specialise,inline,switches,select,combine-loads,forward-snapshots,path-leaves,move-homes,hoist-invariants,memory,dead-writes,lookup-table");
     try std.testing.expectEqual(std.EnumSet(Pass).full, c.passes);
-    try std.testing.expect(!c.argument_leaves and !c.lane_loads and !c.owner_result_home and !c.memory_all);
+    try std.testing.expect(!c.lane_loads and !c.owner_result_home and !c.memory_all);
     try c.parse("select.reductions");
     try std.testing.expect(c.select_reductions and c.passes.contains(.select));
     try std.testing.expectError(error.UnknownPass, c.parse("baseline"));

@@ -37,7 +37,6 @@ pub const Parts = struct {
     branches: bool = true,
     bounds: bool = true,
     places: bool = true,
-    thread: bool = true,
     @"branch-bools": bool = false,
     @"known-joins": bool = false,
     forward: bool = true,
@@ -1600,15 +1599,9 @@ const Simplify = struct {
         return lane;
     }
 
-    /// A block whose parameter `k` is only its own branch's condition: no
-    /// instructions, not a loop header, every other parameter unused.
     const BoolJoin = struct { k: usize, yes: G.Block, no: G.Block };
 
-    fn boolJoin(s: *const Simplify, j: G.Block) ?BoolJoin {
-        const join = s.branchJoin(j, s.g.basic(j).term.?) orelse return null;
-        return if (s.branchOnly(j, join.k, s.ix.uses)) join else null;
-    }
-
+    /// An empty block that branches on one of its own parameters, not a loop header.
     fn branchJoin(s: *const Simplify, j: G.Block, term: G.Term) ?BoolJoin {
         const basic = s.g.basic(j);
         if (basic.count != 0 or basic.params.len == 0 or s.ix.header[n(j)]) return null;
@@ -1627,20 +1620,11 @@ const Simplify = struct {
         return true;
     }
 
-    /// The jump that ends `b`, through `bool` joins its arguments decide
-    /// and empty blocks.
+    /// The jump that ends `b`, through empty blocks and any join their arguments decide.
     fn jumpFrom(s: *Simplify, b: G.Block, to: G.Block, args: []const G.Value) G.Term {
         var target = to;
         var passed = args;
         for (0..max_steps) |_| {
-            if (s.parts.thread) if (s.boolJoin(target)) |join| {
-                if (s.edgeLiteral(b, passed[join.k])) |yes| {
-                    s.counts.threaded += 1;
-                    target = if (yes) join.yes else join.no;
-                    passed = &.{};
-                    continue;
-                }
-            };
             const next = s.forwardOnce(target) orelse break;
             if (next.args.len != 0 and passed.len != 0) break;
             s.counts.forwarded += 1;
@@ -2076,45 +2060,6 @@ test "the hash seed is read once, out of a loop that runs" {
     try testing.expect(at_entry);
 }
 
-/// `a && b` as lowering writes it, then a branch on the join.
-fn shortCircuit(g: *G.Graph) !void {
-    const a: G.Value = @fromBackingInt(0);
-    const b: G.Value = @fromBackingInt(1);
-    const head = try g.block();
-    const more = try g.block();
-    const short = try g.block();
-    const done = try g.blockWith(&.{.bool_});
-    const yes = try g.block();
-    const no = try g.block();
-    g.end(.{ .jump = .{ .to = head } });
-    g.begin(head);
-    g.end(.{ .branch = .{ .cond = a, .yes = more, .no = short } });
-    g.begin(short);
-    try g.jumpWith(done, &.{a});
-    g.begin(more);
-    try g.jumpWith(done, &.{b});
-    g.begin(done);
-    g.end(.{ .branch = .{ .cond = g.param(done, 0), .yes = yes, .no = no } });
-    g.begin(yes);
-    g.end(.{ .ret = try word(g, 1) });
-    g.begin(no);
-    g.end(.{ .ret = try word(g, 0) });
-}
-
-test "a branch's own condition on its edge threads the join" {
-    var f: Fixture = .init();
-    defer f.deinit();
-    var g = try f.graph(&.{ .bool_, .bool_ }, G.word);
-    try shortCircuit(&g);
-    const out = (try f.simplified(&g)).?;
-    try testing.expectEqual(@as(u32, 1), f.counts.threaded);
-    // The short edge goes straight to `no`; the join merges into `more`.
-    var branches: usize = 0;
-    for (out.blocks.items) |b| branches += @intFromBool(b.term.? == .branch);
-    try testing.expectEqual(@as(usize, 2), branches);
-    try testing.expectEqual(@as(usize, 4), out.blocks.items.len);
-}
-
 test "threading the last bool join frees earlier short-circuit joins" {
     var f: Fixture = .init();
     defer f.deinit();
@@ -2157,6 +2102,8 @@ test "threading the last bool join frees earlier short-circuit joins" {
 test "never threads into a loop header" {
     var f: Fixture = .init();
     defer f.deinit();
+    f.parts.@"known-joins" = true;
+    f.parts.@"branch-bools" = true;
     var g = try f.graph(&.{G.word}, null);
     const head = try g.blockWith(&.{.bool_});
     const body = try g.block();
@@ -2170,7 +2117,6 @@ test "never threads into a loop header" {
     g.begin(exit);
     g.end(.{ .ret = null });
     try testing.expect(try f.simplified(&g) == null);
-    try testing.expectEqual(@as(u32, 0), f.counts.threaded);
 }
 
 const Write = enum { none, same_type, narrower, copy_in, nonzero_fill, disjoint, deep, read_out, used_after };
