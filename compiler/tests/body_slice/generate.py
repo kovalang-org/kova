@@ -3,8 +3,8 @@
 source line, an accepted/rejected pair of bodies with locals, assignments and scopes, an
 accepted/rejected pair of constants and bodies whose values are worked out, an
 accepted/rejected pair of calls of the file's functions, an accepted/rejected pair of
-bodies that move owned records, and an accepted/rejected pair of operators declared on a
-record of the file."""
+bodies that move owned records, an accepted/rejected pair of operators declared on a
+record of the file, and a rejected package of dereferences and calls of `std::ptr`."""
 
 import argparse
 from pathlib import Path
@@ -818,6 +818,333 @@ fn main(io: std::Io) !std::IoError {
     )
 }
 """
+POINTERS_REJECTED = """import std
+import std::ptr
+import std::stdout
+
+const STEP: u64 = 7
+
+fn twice(x: u64) u64 {
+    return x +% x
+}
+
+fn star(a: u64) u64 {
+    return *a
+}
+
+fn after(a: u64) u64 {
+    return a.*
+}
+
+fn star_unknown() u64 {
+    return *missing
+}
+
+fn star_paren(a: u64) u64 {
+    let b: u64 = (*a) +% STEP
+    return b
+}
+
+fn star_call(a: u64) u64 {
+    return *twice(a)
+}
+
+fn after_sum(a: u64) u64 {
+    return (a +% 1).*
+}
+
+fn star_cond(b: bool) bool {
+    return !*b
+}
+
+fn write_star() u64 {
+    var x: u64 = 1
+    *x = 2
+    return x
+}
+
+fn write_after() u64 {
+    var x: u64 = 1
+    x.* +%= STEP
+    return x
+}
+
+fn write_let() u64 {
+    let x: u64 = 1
+    x.* = 2
+    return x
+}
+
+fn write_param(a: u64) u64 {
+    *a = 2
+    return a
+}
+
+fn write_unknown() u64 {
+    *nowhere = 2
+    return STEP
+}
+
+fn read_value(a: u64) u64 {
+    return ptr::read(a)
+}
+
+fn read_two(a: u64) u64 {
+    return ptr::read(a, twice(a))
+}
+
+fn read_none() u64 {
+    return ptr::read()
+}
+
+fn add_value(a: u64, b: bool) u64 {
+    let p: u64 = ptr::add(a, b)
+    return p
+}
+
+fn add_unknown(a: u64) u64 {
+    return ptr::add(missing, a +% 1)
+}
+
+fn item(a: u64) u64 {
+    return ptr::item(a, a)
+}
+
+fn free(a: u64) {
+    ptr::free(a)
+}
+
+fn write_value(a: u64) {
+    ptr::write(a, twice(a))
+}
+
+fn write_count(a: u64) {
+    ptr::write(a)
+}
+
+fn write_as_value(a: u64) u64 {
+    return ptr::write(a, a)
+}
+
+fn of_param(a: u64) u64 {
+    let p: u64 = ptr::of(a)
+    return p
+}
+
+fn of_value(a: u64) u64 {
+    let p: u64 = ptr::of(a +% 1)
+    return p
+}
+
+fn of_call(a: u64) u64 {
+    let p: u64 = ptr::of(twice(a))
+    return p
+}
+
+fn read_string(a: u64) u64 {
+    let s: u64 = ptr::read_string(a)
+    return s
+}
+
+fn read_bytes(a: u64) u64 {
+    let s: u64 = ptr::read_bytes(a, a)
+    return s
+}
+
+fn cast(a: u64) u64 {
+    let s: u64 = ptr::cast(a)
+    return s
+}
+
+fn copy_value(a: u64) {
+    ptr::copy(a, twice(a))
+}
+
+fn copy_three(a: u64) {
+    ptr::copy(a, a, a)
+}
+
+fn copy_one(a: u64) {
+    ptr::copy(a)
+}
+
+fn copy_null(a: u64) {
+    ptr::copy(a, null)
+}
+
+fn read_line(a: u64) {
+    ptr::read(a)
+}
+
+fn star_const() u64 {
+    return *STEP
+}
+
+fn write_paren() u64 {
+    var x: u64 = 1
+    (*x) = 2
+    return x
+}
+
+fn write_split() u64 {
+    var x: u64 = 1
+    x.* = twice(
+        x
+        +% STEP
+        +% STEP
+        +% STEP
+        +% STEP
+        +% STEP
+        +% STEP
+        +% STEP
+        +% STEP
+        +% STEP
+        +% STEP
+        +% STEP
+        +% STEP,
+    )
+    return x
+}
+
+fn write_const() u64 {
+    *STEP = 2
+    return STEP
+}
+
+fn add_literal(a: u64) u64 {
+    return ptr::add(a, 1)
+}
+
+fn add_count(a: u64) u64 {
+    return ptr::add(a)
+}
+
+fn bytes_literal(a: u64) u64 {
+    let s: u64 = ptr::read_bytes(a, 2)
+    return s
+}
+
+fn bytes_unknown(a: u64) u64 {
+    let s: u64 = ptr::read_bytes(a, missing)
+    return s
+}
+
+fn nowhere_call() u64 {
+    return ptr::nowhere()
+}
+
+fn resize(a: u64) {
+    ptr::resize(a, a)
+}
+
+fn sub(a: u64) u64 {
+    return ptr::sub(a, a)
+}
+
+fn move_items(a: u64) {
+    ptr::move_items(a, a, a)
+}
+
+fn drops(a: u64) {
+    ptr::drops(a)
+}
+
+fn try_fill(a: u64) {
+    ptr::try_fill_bytes(a, a, a)
+}
+
+fn move_out(a: u64) u64 {
+    return ptr::move_out(a)
+}
+
+fn move_in(a: u64) {
+    ptr::move_in(a, a)
+}
+
+fn of_bool() bool {
+    let p: bool = ptr::of(true)
+    return p
+}
+
+fn of_const() u64 {
+    let p: u64 = ptr::of(STEP)
+    return p
+}
+
+fn of_compare(a: u64) bool {
+    let p: bool = ptr::of(a == 1)
+    return p
+}
+
+fn of_convert(a: u64) u32 {
+    let p: u32 = ptr::of(u32(a))
+    return p
+}
+
+fn of_taken(a: u64) u64 {
+    let held: u64 = a
+    let p: u64 = ptr::of(held +% 1)
+    return p
+}
+
+fn of_line(a: u64) {
+    ptr::of(a)
+}
+
+fn cast_count() u64 {
+    let s: u64 = ptr::cast()
+    return s
+}
+
+fn copy_null_first(a: u64) {
+    ptr::copy(null, a)
+}
+
+fn copy_as_value(a: u64) u64 {
+    return ptr::copy(a, a)
+}
+
+fn copy_four(a: u64) {
+    ptr::copy(a, a, a, a)
+}
+
+fn write_three(a: u64) u64 {
+    return ptr::write(a, a, a)
+}
+
+fn string_unknown() u64 {
+    let s: u64 = ptr::read_string(missing)
+    return s
+}
+
+fn read_star(a: u64) u64 {
+    return ptr::read(*a)
+}
+
+fn main(io: std::Io) !std::IoError {
+    write_value(1)
+    write_count(1)
+    free(1)
+    copy_value(1)
+    copy_three(1)
+    copy_one(1)
+    copy_null(1)
+    read_line(1)
+    resize(1)
+    move_items(1)
+    drops(1)
+    try_fill(1)
+    move_in(1)
+    of_line(1)
+    copy_null_first(1)
+    copy_four(1)
+    try stdout::print(
+        "${star(1)} ${after(1)} ${star_unknown()} ${star_paren(1)} ${star_call(1)} ${after_sum(1)} ${star_cond(true)} ${write_star()} ${write_after()} ${write_let()} ${write_param(1)} ${write_unknown()} ${read_value(1)} ${read_two(1)} ${read_none()} ${add_value(1, true)} ${add_unknown(1)} ${item(1)} ${write_as_value(1)} ${of_param(1)} ${of_value(1)} ${of_call(1)} ${read_string(1)} ${read_bytes(1)} ${cast(1)} ${star_const()} ${write_paren()} ${write_split()} ${write_const()} ${add_literal(1)} ${add_count(1)} ${bytes_literal(1)} ${bytes_unknown(1)} ${nowhere_call()} ${sub(1)} ${move_out(1)} ${of_bool()} ${of_const()} ${of_compare(1)} ${of_convert(1)} ${of_taken(1)} ${cast_count()} ${copy_as_value(1)} ${write_three(1)} ${string_unknown()} ${read_star(1)}\\n",
+        io,
+    )
+}
+"""
+
 EXPR_OPS = ('+ STEP', '- STEP', '+ (b * 2)', '- (b * 2)', '+ (STEP << 2)', '- (STEP << 2)')
 
 
@@ -869,6 +1196,12 @@ def main():
         parent = args.scratch / dirname
         parent.mkdir(parents=True, exist_ok=True)
         (parent / 'operators.kova').write_text(text, encoding='utf-8')
+    # Each body has one error of a dereference or of a function of `std::ptr`
+    # given values that are no raw pointers; a function that returns a value
+    # is called by `main`, so each is reached.
+    parent = args.scratch / 'pointers-reject'
+    parent.mkdir(parents=True, exist_ok=True)
+    (parent / 'pointers.kova').write_text(POINTERS_REJECTED, encoding='utf-8')
 
 
 def expressions(depth):

@@ -48,6 +48,8 @@ pub struct BodyInput {
     pub functions: Map<String, u32> = Map<String, u32>.new(),
     /// The file's functions a body can call by name, by name.
     pub callees: Map<String, Callee> = Map<String, Callee>.new(),
+    /// The name the file imports `std::ptr` as, where it does.
+    pub ptr_bound: ?String = null,
     /// The operators the file declares, in declaration order.
     pub operators: List<DeclaredOperator> = List<DeclaredOperator>.new(),
 }
@@ -310,6 +312,11 @@ enum CheckFrame {
     /// A call waiting for its next argument's value.
     Call {
         call: PendingCall,
+    },
+    /// A dereference or a call of a function of `std::ptr` waiting for its
+    /// next value.
+    Pointer {
+        pointer: PendingPointer,
     },
 }
 
@@ -630,6 +637,7 @@ fn (w: mut BodyWorkspace)->statement(
         ast::Stmt.Ret => {
             let r: ast::Return = stmt.value
             if r.go_more.len() != 0 {
+                w.refused = "a `return` that runs a `go` statement"
                 return BodyError.OutsideSlice
             }
             if scope.left == null {
@@ -656,6 +664,7 @@ fn (w: mut BodyWorkspace)->statement(
                 return
             }
             if result == null {
+                w.refused = "a `return` with a value from a function that returns nothing"
                 return BodyError.OutsideSlice
             }
             w.frames->push(CheckFrame.Scope{ scope: scope })
@@ -672,6 +681,7 @@ fn (w: mut BodyWorkspace)->statement(
             match node.kind {
                 ast::ExprKind.Call => {
                     if names_no_function(node.kind.callee.text(source)) {
+                        w.refused = "a call statement of a conversion or a type's name"
                         return BodyError.OutsideSlice
                     }
                     try w->call_statement(
@@ -683,6 +693,29 @@ fn (w: mut BodyWorkspace)->statement(
                         stmt.value,
                         mut diagnostics,
                     )
+                }
+                ast::ExprKind.PathCall => {
+                    w.frames->push(CheckFrame.Scope{ scope: scope })
+                    if node.kind.name.text(source) == "copy" {
+                        try w->pointer_copy(
+                            mut out,
+                            source,
+                            arena,
+                            input,
+                            stmt.value,
+                            mut diagnostics,
+                        )
+                    } else {
+                        try w->pointer_call(
+                            mut out,
+                            source,
+                            arena,
+                            input,
+                            stmt.value,
+                            true,
+                            mut diagnostics,
+                        )
+                    }
                 }
                 ast::ExprKind.If => {
                     let written: ast::If = node.kind.value
@@ -696,12 +729,16 @@ fn (w: mut BodyWorkspace)->statement(
                     w.moves->branch_start(w.decls.len())
                     try w->next_arm(arena, state)
                 }
-                _ => return BodyError.OutsideSlice
+                _ => {
+                    w.refused = "a statement of an expression other than a call or an `if`"
+                    return BodyError.OutsideSlice
+                }
             }
         }
         ast::Stmt.Hold => {
             let held: ast::Hold = stmt.value
             if held.body.stmts.count == 0 {
+                w.refused = "a `hold` with an empty block"
                 return BodyError.OutsideSlice
             }
             w.frames->push(CheckFrame.Scope{ scope: scope })
@@ -718,6 +755,7 @@ fn (w: mut BodyWorkspace)->statement(
             let l: ast::Local = stmt.value
             let value: ?ast::ExprRef = l.value
             if value == null || l.place != null || l.pull {
+                w.refused = "a local without a value, of a place, or pulled"
                 return BodyError.OutsideSlice
             }
             let short: ?u32
@@ -727,11 +765,13 @@ fn (w: mut BodyWorkspace)->statement(
             } else {
                 let form: ast::Go = arena.go.get(go)
                 if form.more.len() != 0 || form.check != null || form.header != null {
+                    w.refused = "a `:=` of more than one name, a check or a header"
                     return BodyError.OutsideSlice
                 }
                 // A name declared already is changed, not declared, by `:=`.
                 let name: String = l.name.text(source)
                 if name == "_" || w.find_local(source, name) != null {
+                    w.refused = "a `:=` of `_` or of a name declared already"
                     return BodyError.OutsideSlice
                 }
                 short = form.at
@@ -742,6 +782,7 @@ fn (w: mut BodyWorkspace)->statement(
                 // A call doesn't show the type it gives, which the check then
                 // writes after the name: a rewrite this port doesn't make.
                 if l.name.text(source) != "_" && first_call(source, arena, value) != null {
+                    w.refused = "an untyped local whose value runs a call"
                     return BodyError.OutsideSlice
                 }
                 declared = null
@@ -752,6 +793,7 @@ fn (w: mut BodyWorkspace)->statement(
                     ty = input.record_named(source, spelled)
                 }
                 if ty == null || !input.local_type(ty) {
+                    w.refused = "a local of a type other than an integer, a `bool` or a record of plain data"
                     return BodyError.OutsideSlice
                 }
                 declared = ty
@@ -797,18 +839,33 @@ fn (w: mut BodyWorkspace)->statement(
         ast::Stmt.Assign => {
             let a: ast::Assign = stmt.value
             if a.go_more != null {
+                w.refused = "an assignment that runs a `go` statement"
                 return BodyError.OutsideSlice
             }
             let op: ?ast::BinOp = a.op
-            let target: ast::Expr = arena.expr(a.target.strip_parens(arena))
+            // `x.* = v`, and C's `*x = v`, write the whole value through `x`.
+            let star: ?ast::ExprRef = c_star(arena, a.target)
+            var through: ?ast::ExprRef = a.target.whole_write(arena)
+            if through == null {
+                through = star
+            }
+            var written: ast::ExprRef = a.target.strip_parens(arena)
+            if through != null {
+                written = through
+            }
+            let target: ast::Expr = arena.expr(written)
             let name: String
             match target.kind {
                 ast::ExprKind.Name => name = source.spelling(target.kind.text)
-                _ => return BodyError.OutsideSlice
+                _ => {
+                    w.refused = "an assignment to other than a name"
+                    return BodyError.OutsideSlice
+                }
             }
             let found: ?usize = w.find_local(source, name)
             if found == null {
                 if op != null && op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
+                    w.refused = "a compound assignment to a name no local has"
                     return BodyError.OutsideSlice
                 }
                 let k: ?u32 = w.constants.find(name)
@@ -823,6 +880,7 @@ fn (w: mut BodyWorkspace)->statement(
                         "to change a copy of it, declare a `var` that starts from it, as in `var ${copy} = ${name}`, and change that",
                     )
                 } else if input.functions.get(name) != null {
+                    w.refused = "an assignment to a function's name"
                     return BodyError.OutsideSlice
                 } else {
                     try w.unknown_name(source, name, target.start, true, mut diagnostics)
@@ -836,15 +894,23 @@ fn (w: mut BodyWorkspace)->statement(
             var hint: ?checked::Type = local.type
             if input.plain_type(local.type) {
                 if op == null {
+                    w.refused = "`=` to a local of a record of plain data"
                     return BodyError.OutsideSlice
                 }
                 hint = compound_hint(arena, input, op, local.type, a.value)
             } else if op != null && op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
+                w.refused = "a compound assignment other than `+%=` and `-%=`"
                 return BodyError.OutsideSlice
             } else if local.type == checked::ERR {
                 hint = null
             } else if !input.local_type(local.type) {
+                w.refused = "an assignment to a local of a type outside the slice"
                 return BodyError.OutsideSlice
+            }
+            // A `var` the function holds is assigned by its name; the
+            // assignment is then checked as written bare.
+            if through != null && local.type != checked::ERR && local.mutable {
+                whole_write_of_var(source, arena, a, name, star != null, mut diagnostics)
             }
             if local.assigned_call == null {
                 w.decls[found].assigned_call = first_call(source, arena, a.value)
@@ -872,7 +938,10 @@ fn (w: mut BodyWorkspace)->statement(
             }
             w.frames->push(CheckFrame.Expr{ node: node, hint: hint, cond: false })
         }
-        _ => return BodyError.OutsideSlice
+        _ => {
+            w.refused = "a statement other than a `return`, a local, an assignment, a `hold` or an expression"
+            return BodyError.OutsideSlice
+        }
     }
 }
 
@@ -891,6 +960,18 @@ fn (w: mut BodyWorkspace)->resume(
     match frame {
         CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
             value.* = try w->give(mut out, source, arena, input, frame, v, mut diagnostics)
+        }
+        CheckFrame.Pointer => {
+            try w->pointer_value(
+                mut out,
+                source,
+                arena,
+                input,
+                frame.pointer,
+                v,
+                mut value,
+                mut diagnostics,
+            )
         }
         CheckFrame.Call => {
             try w->call_argument(
@@ -929,7 +1010,10 @@ fn (w: mut BodyWorkspace)->resume(
             let init: checked::Expr = out.expr(v)
             match init.kind {
                 checked::ExprKind.StructLit => {}
-                _ => return BodyError.OutsideSlice
+                _ => {
+                    w.refused = "a `hold` of a value other than a struct literal"
+                    return BodyError.OutsideSlice
+                }
             }
             // The held value is the first local of the hold's own block.
             w->open_scope(frame.body, Completion.Hold{ span: frame.span })
@@ -960,6 +1044,7 @@ fn (w: mut BodyWorkspace)->resume(
                 ty = declared
             }
             if ty != checked::ERR && !input.local_type(ty) {
+                w.refused = "a local of a type outside the slice"
                 return BodyError.OutsideSlice
             }
             let written: ?ast::ExprRef = l.value
@@ -1097,6 +1182,7 @@ fn (w: mut BodyWorkspace)->next_arm(arena: ast::Arena, state: IfState) !BodyErro
     if usize(state.next) < branches.len() {
         let branch: ast::Branch = branches[usize(state.next)]
         if branch.go != null {
+            w.refused = "an `if` branch that runs a `go` statement"
             return BodyError.OutsideSlice
         }
         var more: IfState = state
@@ -1345,6 +1431,7 @@ fn (w: mut BodyWorkspace)->declare(
             "rename it `${ast::to_snake_case(name)}`",
         )
     } else if ast::capability_word(name) != null {
+        w.refused = "a name that is a capability word"
         return BodyError.OutsideSlice
     }
     if checked::Type.from_name(name) == null {

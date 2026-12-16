@@ -1,0 +1,795 @@
+//! Raw pointers: the functions of `std::ptr` a package calls, each the mark
+//! of its own line, and the forms other languages write to follow a pointer,
+//! C's `*p` and Zig's `p.*`, read or written whole.
+//!
+//! A call or a dereference is one frame on the body's stack: the values it
+//! checks first are turns pushed above it, and once they are checked the
+//! frame reports what is wrong, in the existing compiler's order. A value
+//! this slice checks is never a raw pointer: no body here has a type table
+//! that holds one. So every call of a function of `std::ptr` and every
+//! dereference here is an error, and a form whose check would go on with a
+//! pointer, or name one, leaves the slice: `ptr::of` of a local, whose value
+//! is a `Ptr<T>`, and an argument given with `mut` or `own`, which a borrow
+//! or a move judges. Another language's name for a pointer function, which
+//! the existing compiler's habits read, leaves it too, as does `ptr::call`.
+
+import std
+import std::ascii
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+/// What a dereference or a call of a function of `std::ptr` reports once the
+/// values it checks first are checked.
+enum PtrRule implements std::Equality {
+    /// `*x` or `x.*` read: there is no dereference.
+    Deref,
+    /// A function of `std::ptr` given another number of values than it takes.
+    Count,
+    /// `ptr::copy` on a line of its own given neither 2 values nor 3.
+    CopyCount,
+    /// `ptr::read(p, buf)`: one value too many, unless the second is a slice.
+    ReadInto,
+    /// A function of `std::ptr` only `std`'s own source calls.
+    StdOnly,
+    /// The raw pointer `ptr::read`, `ptr::add` or `ptr::write` follows: the
+    /// first value, reported as soon as it is checked.
+    Pointer,
+    /// Reported already; the values left are checked alone.
+    Reported,
+    ReadString,
+    ReadBytes,
+    Cast,
+    /// `ptr::write` or `ptr::copy` where a value is wanted.
+    NoValue,
+    /// `ptr::of(place)`.
+    Address,
+    /// `ptr::copy(dst, src)` on a line of its own: the raw pointer it
+    /// copies to, checked before the source.
+    CopyPointer,
+    /// `ptr::copy(dst, src, n)`: it takes no count.
+    CopyCounted,
+    /// `ptr::copy` given `null`: the other value alone is checked.
+    CopyNull,
+}
+
+/// A dereference or a call of a function of `std::ptr` between its turns.
+struct PendingPointer {
+    /// The call, or the dereference.
+    node: ast::ExprRef,
+    rule: PtrRule,
+    /// How many of its values are checked.
+    step: u32 = 0,
+    /// The types of its first two values, the ones its report reads.
+    first: checked::Type = checked::ERR,
+    second: checked::Type = checked::ERR,
+    /// Its second value is a count, checked as a `usize`.
+    count_second: bool = false,
+    /// On a line of its own: it has no value.
+    line: bool,
+}
+
+/// A function of `std::ptr` a package calls: the number of values it takes
+/// and the call a fix writes.
+struct PtrForm {
+    count: usize,
+    form: String,
+}
+
+fn ptr_form(name: String) ?PtrForm {
+    match name {
+        "read" => return PtrForm{ count: 1, form: "ptr::read(p)" }
+        "write" => return PtrForm{ count: 2, form: "ptr::write(p, x)" }
+        "copy" => return PtrForm{ count: 2, form: "ptr::copy(mut buf, p)" }
+        "add" => return PtrForm{ count: 2, form: "ptr::add(p, i)" }
+        "of" => return PtrForm{ count: 1, form: "ptr::of(place)" }
+        "cast" => return PtrForm{ count: 1, form: "let typed: ?Ptr<u8> = ptr::cast(p)" }
+        "read_bytes" => return PtrForm{ count: 2, form: "ptr::read_bytes(p, n)" }
+        "read_string" => return PtrForm{ count: 1, form: "ptr::read_string(p)" }
+        _ => return null
+    }
+}
+
+/// The functions of `std::ptr` a package calls, for a fix.
+const PACKAGE_FORMS: String = "a package's are `ptr::read(p)`, `ptr::write(p, x)`, `ptr::copy(mut buf, p)` and `ptr::copy(p, items)`, `ptr::add(p, i)`, `ptr::of(place)` or `ptr::of(mut place)`, `ptr::read_string(p)`, `ptr::read_bytes(p, n)`, `ptr::cast(p)`, and `ptr::call(f, …)` of a C function pointer"
+
+/// The fix a package that calls `ptr::name`, a function of `std::ptr` only
+/// `std`'s own source calls, gets in words; null for any other name. Where
+/// the first value is a raw pointer, the existing compiler writes some as an
+/// edit instead, which no value here is.
+fn std_only_fix(name: String) ?String {
+    match name {
+        "nowhere" => return "a pointer that may be null is a `?Ptr<T>`, and its null is `null`"
+        "item" => return "read item `i` with `ptr::read(ptr::add(p, i))`"
+        "free" => return "memory C allocated is freed by C, as `c::free(p)`"
+        "move_items" => {
+            return "a package copies plain data between a slice and the memory a raw pointer points to with `ptr::copy(mut buf, p)` or `ptr::copy(p, items)`, the slice giving the count; between two of C's buffers, with C's `memmove`"
+        }
+        "try_fill_bytes" => {
+            return "make a filled list with `List<T>.filled(n, value)`, or write to existing memory one item at a time with `ptr::write`"
+        }
+        "resize", "sub", "drops", "move_out", "move_in" => return PACKAGE_FORMS
+        _ => return null
+    }
+}
+
+const COPY_FIX: String = "write `ptr::copy(mut buf, p)` to fill `buf` from `p`, or `ptr::copy(p, items)` to copy `items` to `p`"
+
+/// Whether the call `node`, written `module::name(…)`, is of a function of
+/// `std::ptr`, by the name the file imports it as. Another module's call, one
+/// written with a longer path, or a function named as a value leaves the slice.
+fn (w: mut BodyWorkspace)->ptr_call(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+) !BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.PathCall => {
+            let bound: ?String = input.ptr_bound
+            if (
+                bound == null
+                || kind.module.text(src) != bound
+                || kind.value
+                || kind.type_args != null
+            ) {
+                w.refused = "a call written with its module, other than of `std::ptr`"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => panic("a pointer call's turn on something not a call")
+    }
+}
+
+/// The arguments of the call `node` of a function of `std::ptr`.
+fn ptr_args(arena: ast::Arena, node: ast::ExprRef) []ast::ExprRef in arena {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.PathCall => return arena.operands.get(kind.args)
+        _ => panic("a pointer call's turn on something not a call")
+    }
+}
+
+/// The function's name of the call `node` of `std::ptr`, and where it is.
+fn ptr_name(arena: ast::Arena, node: ast::ExprRef) ast::Name {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.PathCall => return kind.name
+        _ => panic("a pointer call's turn on something not a call")
+    }
+}
+
+/// Whether `arg` is a value the slice checks alone, as the existing compiler
+/// checks an argument whose call failed: not given with `mut` or `own`, by a
+/// name, nor `null`, which takes its type from where it goes.
+fn plain_arg(arena: ast::Arena, arg: ast::ExprRef) bool {
+    match arena.expr(arg).kind {
+        ast::ExprKind.BorrowMut, ast::ExprKind.Give, ast::ExprKind.NamedArg => return false
+        ast::ExprKind.Null => return false
+        _ => return true
+    }
+}
+
+/// Start `*x` or `x.*`, `node`, read where a value is wanted. A name is looked
+/// up, not read; another operand is checked first.
+fn (w: mut BodyWorkspace)->dereference(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    operand: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let inner: ast::ExprRef = operand.strip_parens(arena)
+    let kind: ast::ExprKind = arena.expr(inner).kind
+    var p = PendingPointer{ node: node, rule: PtrRule.Deref, line: false, .. }
+    match kind {
+        ast::ExprKind.Name => {
+            let found: ?usize = w.find_local(src, src.spelling(kind.text))
+            if found != null {
+                p.first = w.decls[found].type
+            }
+            p.step = 1
+            try w->ptr_report(src, arena, input, p, mut diags)
+            return w->err(mut out)
+        }
+        _ => {}
+    }
+    w.frames->push(CheckFrame.Pointer{ pointer: p })
+    w.frames->push(CheckFrame.Expr{ node: operand, hint: null, cond: false })
+    return null
+}
+
+/// Start the call `node` of a function of `std::ptr` where its value is
+/// wanted, or, with `line`, on a line of its own. Null when a value's turn is
+/// pushed; else the error expression.
+fn (w: mut BodyWorkspace)->pointer_call(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    try w->ptr_call(src, arena, input, node)
+    let name: String = ptr_name(arena, node).text(src)
+    let args: []ast::ExprRef = ptr_args(arena, node)
+    for a in args {
+        if !plain_arg(arena, a) {
+            w.refused = "a value given `std::ptr` with `mut`, with `own` or as `null`"
+            return BodyError.OutsideSlice
+        }
+    }
+    let form: ?PtrForm = ptr_form(name)
+    var p = PendingPointer{ node: node, rule: PtrRule.Count, line: line, .. }
+    if form == null {
+        if std_only_fix(name) == null {
+            // `ptr::call`, and another language's name the habits read.
+            w.refused = "a function `std::ptr` has none of, or `ptr::call`"
+            return BodyError.OutsideSlice
+        }
+        p.rule = PtrRule.StdOnly
+    } else if name == "read" && args.len() == 2 {
+        p.rule = PtrRule.ReadInto
+    } else if args.len() == form.count {
+        match name {
+            "read", "write" => p.rule = PtrRule.Pointer
+            "add" => {
+                p.rule = PtrRule.Pointer
+                p.count_second = true
+            }
+            "read_string" => p.rule = PtrRule.ReadString
+            "read_bytes" => {
+                p.rule = PtrRule.ReadBytes
+                p.count_second = true
+            }
+            "cast" => p.rule = PtrRule.Cast
+            "of" => p.rule = PtrRule.Address
+            _ => p.rule = PtrRule.NoValue
+        }
+        // `ptr::write` gives no value; on a line of its own it writes.
+        if name == "write" && !line {
+            p.rule = PtrRule.NoValue
+        }
+    }
+    return try w->pointer_next(mut out, src, arena, input, p, mut diags)
+}
+
+/// Start `ptr::copy(…)`, `node`, on a line of its own.
+fn (w: mut BodyWorkspace)->pointer_copy(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    try w->ptr_call(src, arena, input, node)
+    let args: []ast::ExprRef = ptr_args(arena, node)
+    var p = PendingPointer{ node: node, rule: PtrRule.CopyCount, line: true, .. }
+    if args.len() == 3 {
+        p.rule = PtrRule.CopyCounted
+    } else if args.len() == 2 {
+        p.rule = PtrRule.CopyPointer
+        if null_at(arena, args) != null {
+            p.rule = PtrRule.CopyNull
+        }
+    }
+    for k, a in args {
+        // The one `null` of `ptr::copy(dst, src)` is reported, not checked.
+        if !plain_arg(arena, a) && !(p.rule == PtrRule.CopyNull && k == null_at(arena, args)) {
+            w.refused = "a value given `std::ptr` with `mut`, with `own` or as `null`"
+            return BodyError.OutsideSlice
+        }
+    }
+    try w->pointer_next(mut out, src, arena, input, p, mut diags)
+}
+
+/// The first of `args` that is `null`.
+fn null_at(arena: ast::Arena, args: []ast::ExprRef) ?usize {
+    for k, a in args {
+        match arena.expr(a.strip_parens(arena)).kind {
+            ast::ExprKind.Null => return k
+            _ => {}
+        }
+    }
+    return null
+}
+
+/// The value `p`'s next turn checks, or null once they are all checked.
+fn (p: PendingPointer).value(arena: ast::Arena) ?ast::ExprRef {
+    let k = usize(p.step)
+    let kind: ast::ExprKind = arena.expr(p.node).kind
+    match kind {
+        ast::ExprKind.Unary => {
+            if k == 0 {
+                return kind.operand
+            }
+            return null
+        }
+        _ => {}
+    }
+    let args: []ast::ExprRef = ptr_args(arena, p.node)
+    match p.rule {
+        // The value read into first: a slice there would be a run read.
+        PtrRule.ReadInto => {
+            if k < 2 {
+                return args[1 - k]
+            }
+            return null
+        }
+        PtrRule.CopyNull => {
+            let at: ?usize = null_at(arena, args)
+            if k == 0 && at != null {
+                return args[1 - at]
+            }
+            return null
+        }
+        _ => {
+            if k < args.len() {
+                return args[k]
+            }
+            return null
+        }
+    }
+}
+
+/// Push the next value's turn of `p`, or, once they are all checked, report.
+/// Null when a turn is pushed or on a line of its own; else the error
+/// expression.
+fn (w: mut BodyWorkspace)->pointer_next(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    p: PendingPointer,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let next: ?ast::ExprRef = p.value(arena)
+    if next != null {
+        // A count is checked as a `usize`, which a literal takes; any other
+        // value has its own type whatever the hint.
+        let hint: ?checked::Type
+        if p.step == 1 && p.count_second && parser::needs_context(next, arena) {
+            hint = checked::USIZE
+        } else {
+            hint = null
+        }
+        w.frames->push(CheckFrame.Pointer{ pointer: p })
+        w.frames->push(CheckFrame.Expr{ node: next, hint: hint, cond: false })
+        return null
+    }
+    try w->ptr_report(src, arena, input, p, mut diags)
+    if p.line {
+        return null
+    }
+    return w->err(mut out)
+}
+
+/// Take the value `v` of `p`'s turn: report what is wrong once it is known,
+/// and go on to the next turn.
+fn (w: mut BodyWorkspace)->pointer_value(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    p: PendingPointer,
+    v: checked::ExprId,
+    value: mut ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    var rest: PendingPointer = p
+    let t: checked::Type = out.expr(v).type
+    if rest.step == 0 {
+        rest.first = t
+    } else if rest.step == 1 {
+        rest.second = t
+    }
+    rest.step += 1
+    // The pointer `ptr::add` and `ptr::write` follow is reported before the
+    // value after it is checked.
+    if rest.rule == PtrRule.Pointer && rest.step == 1 {
+        try w->ptr_report(src, arena, input, rest, mut diags)
+        rest.rule = PtrRule.Reported
+    }
+    value.* = try w->pointer_next(mut out, src, arena, input, rest, mut diags)
+}
+
+/// Report what is wrong with `p`, whose values are checked: nothing more where
+/// the value its report reads failed.
+fn (w: mut BodyWorkspace)->ptr_report(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    p: PendingPointer,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let e: ast::Expr = arena.expr(p.node)
+    match p.rule {
+        PtrRule.Deref => {
+            let kind: ast::ExprKind = e.kind
+            match kind {
+                ast::ExprKind.Unary => {
+                    // Of a record, the fix gives its value with `own` where the
+                    // dereference is taken; of a raw pointer it reads it.
+                    if p.first != checked::ERR && !scalar(p.first) {
+                        w.refused = "a dereference of a value other than an integer or a `bool`"
+                        return BodyError.OutsideSlice
+                    }
+                    let x: String = source_of(src, arena, kind.operand)
+                    let message: String
+                    if kind.op == ast::UnaryOp.DerefAfter {
+                        message = "`.*` stands only left of `=`, where the whole value is written through a writable view; read, borrowed, or with a field or an item after it, `${x}` is written alone"
+                    } else {
+                        message = "there is no dereference: a name is the value itself, a field marked `indirect` is read as any other field, and a raw pointer is read with `ptr::read(p)`"
+                    }
+                    let edit = diag::Piece{ start: e.start, end: e.end, text: x.clone(), .. }
+                    diags->add_edit(
+                        src,
+                        kind.op_start,
+                        "dereference",
+                        own message,
+                        "write `${x}`",
+                        List<diag::Piece>.from([own edit]),
+                    )
+                }
+                _ => panic("a dereference's turn on something else")
+            }
+            return
+        }
+        _ => {}
+    }
+    let args: []ast::ExprRef = ptr_args(arena, p.node)
+    let written: ast::Name = ptr_name(arena, p.node)
+    let name: String = written.text(src)
+    match p.rule {
+        PtrRule.Count => {
+            let form: ?PtrForm = ptr_form(name)
+            if form == null {
+                panic("a count of no function of `std::ptr`")
+            }
+            let plural: String
+            if form.count == 1 {
+                plural = ""
+            } else {
+                plural = "s"
+            }
+            diags->add(
+                src,
+                e.start,
+                "argument-count",
+                "`ptr::${name}` takes ${form.count} value${plural}, but is given ${args.len()}",
+                "write `${form.form}`",
+            )
+        }
+        PtrRule.CopyCount => {
+            diags->add(
+                src,
+                e.start,
+                "argument-count",
+                "`ptr::copy` takes 2 values, but is given ${args.len()}",
+                COPY_FIX,
+            )
+        }
+        PtrRule.ReadInto => {
+            diags->add(
+                src,
+                e.start,
+                "argument-count",
+                "`ptr::read` takes 1 value, but is given 2",
+                "write `ptr::read(p)`, and item `i` of a C array `ptr::read(ptr::add(p, i))`",
+            )
+        }
+        PtrRule.StdOnly => {
+            let fix: ?String = std_only_fix(name)
+            diags->add(
+                src,
+                written.start,
+                "unknown-function",
+                "`ptr::${name}` is `std`'s own, of its lowest layer: a package follows a pointer with the public functions of `std::ptr`",
+                own fix,
+            )
+        }
+        PtrRule.Pointer => {
+            if p.first == checked::ERR {
+                return
+            }
+            let t: String = try w->given_type_name(p.first)
+            diags->add(
+                src,
+                arena.expr(args[0]).start,
+                "type-mismatch",
+                "`ptr::${name}` takes a raw pointer, `Ptr<T>`, and `${source_of(src, arena, args[0])}` is ${diag::an(t)}",
+                "give it a `Ptr<T>`: a field or a local of one, `ptr::of(place)` or `ptr::add(p, i)`",
+            )
+        }
+        PtrRule.ReadString => {
+            if p.first == checked::ERR {
+                return
+            }
+            let t: String = try w->given_type_name(p.first)
+            diags->add(
+                src,
+                arena.expr(args[0]).start,
+                "type-mismatch",
+                "`ptr::read_string` takes the C string at a `?Ptr<u8>`, and `${source_of(src, arena, args[0])}` is ${diag::an(t)}",
+                "give it a `?Ptr<u8>`, the address of a NUL-ended run of bytes",
+            )
+        }
+        PtrRule.ReadBytes => {
+            if p.first == checked::ERR || p.second == checked::ERR {
+                return
+            }
+            let t: String = try w->given_type_name(p.first)
+            diags->add(
+                src,
+                arena.expr(args[0]).start,
+                "type-mismatch",
+                "`ptr::read_bytes` reads from a `Ptr<u8>` or an `AnyPtr`, and `${source_of(src, arena, args[0])}` is ${diag::an(t)}",
+                "pass a `Ptr<u8>` or an `AnyPtr`, optional or not",
+            )
+        }
+        PtrRule.Cast => {
+            if p.first == checked::ERR {
+                return
+            }
+            diags->add(
+                src,
+                arena.expr(args[0]).start,
+                "type-mismatch",
+                "`ptr::cast` takes a raw data pointer, not an integer or a function pointer",
+                "pass a `Ptr<T>` or a `?Ptr<T>`",
+            )
+        }
+        PtrRule.NoValue => {
+            diags->add(
+                src,
+                e.start,
+                "operand-type",
+                "`ptr::${name}` gives no value",
+                "call it on a line of its own",
+            )
+        }
+        PtrRule.Address => {
+            if p.first == checked::ERR {
+                return
+            }
+            try w->address(src, arena, input, args[0], p.first, mut diags)
+        }
+        PtrRule.CopyPointer => {
+            if p.first == checked::ERR {
+                return
+            }
+            let t: String = try w->given_type_name(p.first)
+            diags->add(
+                src,
+                arena.expr(args[0]).start,
+                "type-mismatch",
+                "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${expr_text(src, arena, args[0])}` is ${diag::an(t)}",
+                "give a `Ptr<T>` or a `?Ptr<T>`, as C hands over, or `ptr::add(p, i)` of one; then the slice",
+            )
+        }
+        PtrRule.CopyCounted => {
+            // A slice, a `String` or a raw pointer among them, which no value
+            // here is, would make the fix an edit.
+            diags->add(
+                src,
+                written.start,
+                "unknown-function",
+                "`ptr::copy` takes no count: the slice it copies to or from gives it, so the copy can't run past it",
+                COPY_FIX,
+            )
+        }
+        PtrRule.CopyNull => {
+            let at: ?usize = null_at(arena, args)
+            if at == null {
+                panic("a `null` of `ptr::copy` that isn't there")
+            }
+            diags->add(
+                src,
+                arena.expr(args[at]).start,
+                "null-pointer",
+                "`ptr::copy` is given `null`, which has nothing to copy to or from",
+                "pass the pointer C handed over: a `?Ptr<T>` that holds null copies nothing for an empty slice, and panics for another",
+            )
+        }
+        _ => {}
+    }
+}
+
+/// The name of `t`, the type of a value given `std::ptr`, for a message: an
+/// integer type or `bool`; another type leaves the slice.
+fn (w: mut BodyWorkspace)->given_type_name(t: checked::Type) String!BodyError {
+    if !scalar(t) {
+        w.refused = "a value given `std::ptr` of a type other than an integer or a `bool`"
+        return BodyError.OutsideSlice
+    }
+    return number_name(t)
+}
+
+/// Report `ptr::of(place)` of `place`, of type `t`: the address of a place
+/// that stays. A parameter taken read-only may be a copy that ends with the
+/// call; a value made where it is written ends with its line. The address of
+/// a local is a `Ptr<T>`, which leaves the slice.
+fn (w: mut BodyWorkspace)->address(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    place: ast::ExprRef,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let inner: ast::ExprRef = place.strip_parens(arena)
+    let x: String = source_of(src, arena, inner)
+    let ty: String = try w->given_type_name(t)
+    let kind: ast::ExprKind = arena.expr(inner).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let found: ?usize = w.find_local(src, src.spelling(kind.text))
+            if found != null {
+                let l: LocalDecl = w.decls[found]
+                if !l.param {
+                    w.refused = "the address of a local, a raw pointer"
+                    return BodyError.OutsideSlice
+                }
+                let name: String = local_name(src, l)
+                diags->add(
+                    src,
+                    arena.expr(place).start,
+                    "borrow-parameter",
+                    "`${name}` is a parameter taken read-only, which may be a copy of the caller's value, so its address ends with the call",
+                    "take it as `mut`, `${name}: mut ${ty}`, and write `ptr::of(mut ${x})`",
+                )
+                return
+            }
+        }
+        _ => {}
+    }
+    // A value made here: the fix holds it in a local first, typed where the
+    // value doesn't show its type.
+    let held: String = w.fresh_name(src, input, "held")
+    let shown: ?bool = shows_type(src, arena, inner, t)
+    if shown == null {
+        w.refused = "a fix's local whose value names a type this slice doesn't know"
+        return BodyError.OutsideSlice
+    }
+    let binding: String
+    if shown {
+        binding = held.clone()
+    } else {
+        binding = "${held}: ${ty}"
+    }
+    diags->add(
+        src,
+        arena.expr(place).start,
+        "borrow-value",
+        "`ptr::of` takes the address of a place that stays, and `${x}` is a value made here, which ends with its line",
+        "hold it in a local first, as in `let ${binding} = ${x}`, then write `ptr::of(${held})`",
+    )
+}
+
+/// Whether `e`, the value of a `let` a fix writes, of type `t`, shows its
+/// type, so the `let` is written without one: a `bool` literal, or a value
+/// that starts with the name of its type before `(`, `.` or `{`, as a
+/// conversion does. Null where it starts with another type's name, which
+/// this slice can't tell.
+fn shows_type(src: diag::Source, arena: ast::Arena, e: ast::ExprRef, t: checked::Type) ?bool {
+    match arena.expr(e).kind {
+        ast::ExprKind.Bool => return t == checked::BOOL
+        _ => {}
+    }
+    let text: String = source_of(src, arena, e)
+    var k: usize = 0
+    var last: usize = 0
+    for (
+        k < text.len()
+        && (
+            ascii::is_letter(text[k])
+            || ascii::is_digit(text[k])
+            || text[k] == '_'
+            || text[k] == ':'
+        )
+    ) {
+        if text[k] == ':' {
+            last = k + 1
+        }
+        k += 1
+    }
+    if k == 0 || last >= k {
+        return false
+    }
+    if k == text.len() || (text[k] != '.' && text[k] != '{' && text[k] != '(' && text[k] != '<') {
+        return false
+    }
+    let name: String = text[last..<k]
+    if is_upper(name[0]) || text.starts_with("c::") || text[k] == '<' {
+        return null
+    }
+    let named: ?checked::Type = checked::Type.from_name(name)
+    if named == null {
+        return false
+    }
+    return last == 0 && named == t
+}
+
+/// `base`, or `base` and a number, whichever no name of the function's text,
+/// local, function or constant of the file, or import of `std::ptr` has.
+fn (w: BodyWorkspace).fresh_name(src: diag::Source, input: BodyInput, base: String) String {
+    let text: String = src.text[usize(input.span.start)..<usize(input.span.end)]
+    var k: u32 = 1
+    for {
+        let name: String
+        if k > 1 {
+            name = "${base}${k}"
+        } else {
+            name = base.clone()
+        }
+        let bound: ?String = input.ptr_bound
+        let free: bool = (
+            !written_in(text, name)
+            && input.functions.get(name) == null
+            && w.constants.find(name) == null
+            && w.find_local(src, name) == null
+            && (bound == null || bound != name)
+        )
+        if free {
+            return name
+        }
+        k += 1
+    }
+}
+
+/// The operand of `target`, C's `*x`; null for another target.
+fn c_star(arena: ast::Arena, target: ast::ExprRef) ?ast::ExprRef {
+    let kind: ast::ExprKind = arena.expr(target.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Unary => {
+            if kind.op == ast::UnaryOp.Deref {
+                return kind.operand.strip_parens(arena)
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+/// Report `a`, `x.* = v` or C's `*x = v` (`star`) of `name`, a `var` the
+/// function holds: `=` assigns it by its name. The fix writes the line
+/// without `.*` where its value ends on it.
+fn whole_write_of_var(
+    src: diag::Source,
+    arena: ast::Arena,
+    a: ast::Assign,
+    name: String,
+    star: bool,
+    diags: mut diag::DiagnosticList,
+) {
+    let target: ast::Expr = arena.expr(a.target)
+    let value_end: u32 = arena.expr(a.value).end
+    let rest: String = src.text[usize(target.end)..<usize(value_end)]
+    let edit: diag::Piece
+    if rest.contains("\n") {
+        edit = diag::Piece{ start: target.start, end: target.end, text: name.clone(), .. }
+    } else {
+        edit = diag::Piece{ start: target.start, end: value_end, text: "${name}${rest}", .. }
+    }
+    let lead: String
+    if star {
+        lead = "there is no dereference"
+    } else {
+        lead = "`.*` writes the whole value through a writable view"
+    }
+    let fix: String = "write `${edit.text}`"
+    diags->add_edit(
+        src,
+        target.start,
+        "dereference",
+        "${lead}, and `${name}` is a `var`, the function's own: `=` assigns it by its name",
+        own fix,
+        List<diag::Piece>.from([own edit]),
+    )
+}
