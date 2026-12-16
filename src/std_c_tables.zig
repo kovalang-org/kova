@@ -24,7 +24,7 @@ const Module = struct { shown: []const u8, text: []const u8, tables: []const Per
 /// `c.h`'s table for `target`, as embedded, and as a check reads it where none is (`--std`,
 /// a target `kova` makes no code for): the names are those after `c::` in the module's files.
 pub fn read(arena: std.mem.Allocator, io: std.Io, target: Target, path: []const u8, text: []const u8, names: []const []const u8) !header.Table {
-    return header.readTraced(arena, io, null, target, path, text, names, null);
+    return header.read(arena, io, null, target, path, text, names);
 }
 
 /// `kova-std-c-tables OUT (--module SHOWN HEADER KOVA...)...`

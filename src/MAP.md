@@ -14,10 +14,14 @@ See [README](README.md) for the pipeline and entry points.
 - [`bug_report.zig`](bug_report.zig) — Where a bug in kova is reported, and the words every message about one ends with.
 - [`c_cache.zig`](c_cache.zig) — Eviction of C build cache entries.
 - [`c_exports.zig`](c_exports.zig) — The public C declaration of a Kova library.
-- [`c_header.zig`](c_header.zig) — Read a package's `c.h` with Aro into the declaration table used by the checker and C side file.
+- [`c_header.zig`](c_header.zig) — Compiler view of a package's `c.h`.
 - [`c_header_cache.zig`](c_header_cache.zig) — Two lookups: a small discovery record names the last observed closure; the table itself is content addressed.
+- [`c_header_profile.zig`](c_header_profile.zig) — Include discovery and target selection for C header reads.
+- [`c_header_reader.zig`](c_header_reader.zig) — Read a package's `c.h` with Aro into the declaration table used by the checker and C side file.
+- [`c_header_shim.zig`](c_header_shim.zig) — C entry for the Aro header reader.
+- [`c_header_table.zig`](c_header_table.zig) — The declarations and diagnostics of a C header, independent of the reader and checker.
 - [`c_header_test.h`](c_header_test.h)
-- [`c_header_wire.zig`](c_header_wire.zig) — Private binary encoding of the C cache schema.
+- [`c_header_wire.zig`](c_header_wire.zig) — Binary encoding shared by the C reader ABI, C cache and embedded std tables.
 - [`c_include_closure.zig`](c_include_closure.zig) — An include cache hit requires the files the preprocessor observed to be unchanged, and the earlier candidates it missed to still be absent.
 - [`c_namespace.zig`](c_namespace.zig) — Private linkage names of the native code a system link takes, apart from the C names a program's C reserves; the runtime keeps its own names (`runtimeClash`).
 - [`c_side.zig`](c_side.zig) — The side file of a package's `c.h` (src/design/build.md, Implementation): `#include` of it, then a `_Static_assert` for each `c::` name the program uses, that the C compiler reads it as the table did: function types, including the size, sign and rank of integers and of ones behind pointer parameters and results; constants; scalar typedefs and enums; and record layout (size, alignment and each field's offset, size and kind).

@@ -33,6 +33,31 @@ fn addAro(b: *std.Build, module: *std.Build.Module, optimize: std.lang.Optimize)
     module.addImport("aro_headers", b.createModule(.{ .root_source_file = b.path("vendor/aro/builtin_headers.zig") }));
 }
 
+const cread_header = "vendor/aro/kova_cread.h";
+
+fn cReader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step.Compile {
+    // A Debug build of Aro reads a header ten times slower.
+    const mode = if (optimize == .debug) .safe else optimize;
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/c_header_shim.zig"),
+        .target = target,
+        .optimize = mode,
+        .link_libc = true,
+        .pic = true,
+    });
+    const binding = b.addTranslateC(.{ .root_source_file = b.path(cread_header), .target = target, .optimize = mode });
+    module.addImport("cread_c", binding.createModule());
+    addAro(b, module, mode);
+    const lib = b.addLibrary(.{ .name = "kova_cread", .root_module = module, .linkage = .static });
+    lib.bundle_compiler_rt = true;
+    return lib;
+}
+
+fn linkCReader(module: *std.Build.Module, reader: *std.Build.Step.Compile) void {
+    module.addImport("cread_c", reader.root_module.import_table.get("cread_c").?);
+    module.linkLibrary(reader);
+}
+
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -44,8 +69,8 @@ pub fn build(b: *std.Build) !void {
         .name = "kova",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
-            // Both kstash and the hosted runtime libraries use the system C library.
-            .link_libc = kstash != null or @import("src/precompiled.zig").supported(target.result),
+            // The C reader, kstash and the hosted runtime libraries use libc.
+            .link_libc = true,
             .target = target,
             .optimize = optimize,
         }),
@@ -82,15 +107,20 @@ pub fn build(b: *std.Build) !void {
     for (lists[1]) |n| if (std.mem.eql(u8, std.fs.path.basename(n), "c.h")) try c_modules.append(b.allocator, std.fs.path.dirname(n).?);
     std_files.addOption([]const []const u8, "c_modules", c_modules.items);
     kova.root_module.addOptions("std_files", std_files);
-    // A Debug build of Aro reads a header ten times slower. Optimise it in kova,
-    // but not in the host tool that reads std's few small headers per target.
-    addAro(b, kova.root_module, if (optimize == .debug) .safe else optimize);
+    const reader = cReader(b, target, optimize);
+    linkCReader(kova.root_module, reader);
+    const reader_step = b.step("c-reader", "Install the C header reader library and its C header");
+    const reader_lib = b.addInstallArtifact(reader, .{});
+    const reader_header = b.addInstallHeaderFile(b.path(cread_header), "kova_cread.h");
+    reader_step.dependOn(&reader_lib.step);
+    reader_step.dependOn(&reader_header.step);
+    b.getInstallStep().dependOn(reader_step);
     const tables = b.addExecutable(.{ .name = "kova-std-c-tables", .root_module = b.createModule(.{
         .root_source_file = b.path("src/std_c_tables.zig"),
         .target = b.graph.host,
         .strip = true,
     }) });
-    addAro(b, tables.root_module, .debug);
+    linkCReader(tables.root_module, if (target.query.isNative()) reader else cReader(b, b.graph.host, optimize));
     // Each `c.h` of `std`, with the module's `.kova` files, whose `c::` names it evaluates.
     const read_tables = b.addRunArtifact(tables);
     const std_c_tables = read_tables.addOutputFileArg("std-c-tables.bin");
@@ -188,6 +218,7 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     for (kova.root_module.import_table.keys(), kova.root_module.import_table.values()) |name, m| slow_module.addImport(name, m);
+    slow_module.linkLibrary(reader);
     slow_module.addOptions("test_options", slow);
     kova.root_module.addOptions("test_options", no_slow);
     for ([_]struct { *std.Build.Step, *std.Build.Step.Compile }{
@@ -283,6 +314,7 @@ pub fn build(b: *std.Build) !void {
     for (kova.root_module.import_table.keys(), kova.root_module.import_table.values()) |name, m| {
         if (!std.mem.eql(u8, name, "build_options")) threads_module.addImport(name, m);
     }
+    threads_module.linkLibrary(reader);
     threads_module.addOptions("build_options", threads_options);
     const threads_kova = b.addExecutable(.{ .name = "kova-threads", .root_module = threads_module });
     if (target.result.os.tag == .linux or target.result.os.tag == .macos) threads_kova.stack_size = 0;

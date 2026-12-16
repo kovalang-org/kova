@@ -8,8 +8,15 @@ Source: the copy Zig 0.17.1 ships, `$(zig env).lib_dir/compiler/aro`, taken whol
 `assembly_backend*` (code generation). `LICENSE` is Zig's, under which the copy is distributed. Upgraded with
 Zig: copy the new version over these files, then apply each patch below again.
 
-Upstream Aro tracks Zig's master branch and has no tags, so the copy that matches the pinned Zig is the one
-to carry.
+Upstream Aro tracks Zig's master branch and has no tags, so the copy that matches the pinned Zig is the one to carry.
+
+## C header reader
+
+`zig build c-reader` installs `libkova_cread.a` and `kova_cread.h` in the Zig install prefix's library and header directories. The ordinary compiler install builds and links the same archive on its target, including the native Linux and macOS builds. Link it with the platform C driver; the archive includes Zig's compiler support.
+
+The request supplies the target, header path, optional in-memory source, requested macro names and preprocessing inputs. The caller resolves the system include directories so the cache key and reader see the same search path. The reader owns its temporary storage and gives back one buffer to free with `kova_cread_free`. Header diagnostics are rows in that buffer, not a failure status.
+
+The table starts with `KCR` and a one-byte schema version, then the target, ordered declaration maps, symbol names, source files and diagnostics. The encoding is shared with the cache and embedded standard-library tables (`src/c_header_wire.zig`): integers are little endian, slices have a `u32` count, and boolean, optional and union tags are one byte. Locations under the header directory are relative to it. The schema follows the serialized types in `src/c_header_table.zig`; change the version when changing their wire layout. A trace request appends a receipt at `table_len`, starting with `KCP` and its own one-byte schema version. It records the triple, native CPU inputs and system directory availability, plus any usable portability and ordered include observations (`src/c_include_closure.zig`). A profile-only request gathers the cache lookup inputs without preprocessing; the cache only publishes under a matching profile.
 
 ## Patches
 

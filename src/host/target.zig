@@ -249,12 +249,9 @@ fn xcrunSdk(io: std.Io, env: *const std.process.Environ.Map, buf: []u8) !?[]cons
     return buf[0..got.len];
 }
 
-/// The host's own CPU, which Aro reads `c.h` for when the target is the host, as its C
-/// compiler does: its triple and its features, as Zig writes them.
-pub fn nativeCpu(io: std.Io, arena: std.mem.Allocator) !struct { triple: []const u8, features: []const u8 } {
-    const native = try std.zig.system.resolveTargetQuery(io, .{ .dynamic_linker = .init(null) });
-    const query = std.Target.Query.fromTarget(&native);
-    return .{ .triple = try query.zigTriple(arena), .features = try query.serializeCpuAlloc(arena) };
+/// The machine's actual CPU and OS profile, as the C front end resolves `native`.
+pub fn nativeTarget(io: std.Io) !std.Target {
+    return std.zig.system.resolveTargetQuery(io, .{ .dynamic_linker = .init(null) });
 }
 
 /// Tests of the macOS SDK, which only a Mac has: built there alone (`main.zig`).

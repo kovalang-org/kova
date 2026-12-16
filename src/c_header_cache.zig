@@ -11,7 +11,7 @@ const cache = @import("store.zig");
 const closure = @import("c_include_closure.zig");
 const wire = @import("c_header_wire.zig");
 const build = @import("cache_options").compiler;
-const schema = "4";
+const schema = "5";
 const limit = cache.max_payload;
 
 pub fn read(arena: Allocator, io: Io, env: *const std.process.Environ.Map, target: Target, path: []const u8, text: ?[]const u8, names: []const []const u8) !header.Table {
@@ -28,12 +28,12 @@ fn readWithStatus(arena: Allocator, io: Io, env: *const std.process.Environ.Map,
     var scratch: std.heap.ArenaAllocator = .init(arena_backing.allocator);
     defer scratch.deinit();
     const temp = scratch.allocator();
-    const root = std.fs.path.dirname(path) orelse ".";
-    const ctx = if (std.fs.path.isAbsolute(path)) Context.init(temp, io, env, target, names) catch null else null;
-    const store = if (ctx != null) cache.Store.open(io, env) else null;
-    defer if (store) |s| s.close();
+    const root = wire.rootOf(path);
+    const store = if (std.fs.path.isAbsolute(path)) cache.Store.open(io, env) else null;
     const s = store orelse return .{ .table = try header.read(arena, io, env, target, path, text, names) };
-    const context = ctx.?;
+    defer s.close();
+    const context = Context.init(temp, io, env, target, path, names) catch
+        return .{ .table = try header.read(arena, io, env, target, path, text, names) };
     const rooted = context.rooted(path, text);
     if (load(arena, temp, s, rooted, root, null, target)) |table| return .{ .table = table, .hit = true };
 
@@ -43,25 +43,27 @@ fn readWithStatus(arena: Allocator, io: Io, env: *const std.process.Environ.Map,
         const digest = if (text) |t| hash(t) else fileDigest(io, path, null) catch null;
         if (digest) |d| if (load(arena, temp, s, context.portableKey(d, text != null), root, rooted, target)) |table| return .{ .table = table, .hit = true };
     }
-    var trace: Trace = .{ .temp = temp, .root = root, .portable = context.portable };
-    const table = try header.readTraced(arena, io, env, target, path, text, names, trace.callbacks());
-    if (trace.valid and table.errors.len == 0) save(s, context, rooted, path, text, &trace, &table) catch {};
+    var encoded = try header.readEncoded(temp, .{ .env = env, .includes = context.includes }, target, path, text, names, .traced);
+    defer encoded.deinit();
+    const table = try wire.readFreshTable(arena, root, encoded.tableBytes(), target);
+    if (table.errors.len == 0) save(s, context, rooted, path, text, root, temp, &encoded) catch {};
     return .{ .table = table };
 }
 
 const Context = struct {
     key: cache.Key,
     portable: bool,
+    includes: []const []const u8,
+    profile: wire.Profile,
 
-    fn init(temp: Allocator, io: Io, env: *const std.process.Environ.Map, target: Target, names: []const []const u8) !?Context {
-        const how: header.Read = try .of(temp, io, env, target);
+    fn init(temp: Allocator, io: Io, env: *const std.process.Environ.Map, target: Target, path: []const u8, names: []const []const u8) !Context {
+        const includes = try header.systemIncludes(temp, io, env, target);
+        const profile = try header.inspect(temp, .{ .env = env, .includes = includes }, target, path);
         var key = cache.KeyBuilder.init(build, "C preprocessing", schema);
-        key.add(how.triple);
-        if (how.native) {
-            // Aro reads for the host's own CPU (its driver's `native`).
-            const cpu = try host.nativeCpu(io, temp);
-            key.add(cpu.triple);
-            key.add(cpu.features);
+        key.add(profile.triple);
+        if (profile.cpu) |c| {
+            key.add(c.triple);
+            key.add(c.features);
         }
         key.add("gnu11 -nostdinc");
         var portable = true;
@@ -82,18 +84,19 @@ const Context = struct {
             }
         }
         if (relative) key.add(try std.process.currentPathAlloc(io, temp));
-        for (how.includes) |dir| {
-            key.add(dir);
-            Io.Dir.cwd().access(io, dir, .{}) catch {
-                key.add("absent");
-                continue;
-            };
-            key.add("present");
+        for (profile.includes) |include| {
+            key.add(include.path);
+            key.add(if (include.present) "present" else "absent");
         }
         // Reader.renamed inserts aliases in probe order. Linker diagnostics can
         // observe that order, so reuse only the same sequence as the cold reader.
         for (names) |name| key.add(name);
-        return .{ .key = key.finish(), .portable = portable };
+        return .{
+            .key = key.finish(),
+            .portable = portable,
+            .includes = includes,
+            .profile = profile,
+        };
     }
 
     fn rooted(c: Context, path: []const u8, text: ?[]const u8) cache.Key {
@@ -113,87 +116,10 @@ const Context = struct {
     }
 };
 
-const Stamp = closure.Stamp;
-const Source = closure.Source;
 const Observation = closure.Observation;
 const fileDigest = closure.fileDigest;
 const validate = closure.validate;
 const Manifest = struct { table_key: cache.Key, observations: []Observation };
-
-const Trace = struct {
-    temp: Allocator,
-    root: []const u8,
-    portable: bool,
-    valid: bool = true,
-    inputs: std.StringArrayHashMapUnmanaged(?Source) = .empty,
-
-    fn callbacks(t: *Trace) header.InputTrace {
-        return .{ .context = t, .file = file, .candidate = candidate, .include_next = includeNext, .missing = missing, .uncacheable = uncacheable };
-    }
-
-    fn self(ctx: *anyopaque) *Trace {
-        return @ptrCast(@alignCast(ctx));
-    }
-
-    fn file(ctx: *anyopaque, path: []const u8, data: []const u8, before: ?Io.File.Stat, after: ?Io.File.Stat) void {
-        const t = self(ctx);
-        if (!t.valid) return;
-        const a = Stamp.of(before orelse return uncacheable(ctx)) orelse return uncacheable(ctx);
-        const b = Stamp.of(after orelse return uncacheable(ctx)) orelse return uncacheable(ctx);
-        if (!std.meta.eql(a, b) or a.size != data.len) return uncacheable(ctx);
-        t.add(path, .{ .stamp = a, .digest = hash(data) });
-    }
-
-    fn candidate(ctx: *anyopaque, path: []const u8, base: []const u8, included: []const u8, absolute: bool) void {
-        const t = self(ctx);
-        const local = wire.Path.isWithin(t.root, path);
-        if ((absolute and local) or (!absolute and local != wire.Path.isWithin(t.root, base))) t.portable = false;
-        if (!absolute and wire.Path.isWithin(t.root, base)) {
-            var parts = std.mem.splitScalar(u8, included, '/');
-            while (parts.next()) |p| if (std.mem.eql(u8, p, "..")) {
-                t.portable = false;
-                break;
-            };
-        }
-    }
-
-    fn includeNext(ctx: *anyopaque, includer: []const u8) void {
-        const t = self(ctx);
-        // The lookup can skip the whole search path without observing a candidate.
-        // Its starting directory must not move relative to the fixed search path.
-        if (wire.Path.isWithin(t.root, includer)) t.portable = false;
-    }
-
-    fn missing(ctx: *anyopaque, path: []const u8, err: anyerror) void {
-        const t = self(ctx);
-        if (err != error.FileNotFound) return uncacheable(ctx);
-        t.add(path, null);
-    }
-
-    fn add(t: *Trace, path: []const u8, source: ?Source) void {
-        if (!t.valid) return;
-        if (t.inputs.get(path)) |old| {
-            if (!std.meta.eql(old, source)) t.valid = false;
-            return;
-        }
-        // Limit indexing memory even for unusually large search paths/closures.
-        if (t.inputs.count() >= closure.max_inputs) {
-            t.valid = false;
-            return;
-        }
-        const copied = t.temp.dupe(u8, path) catch {
-            t.valid = false;
-            return;
-        };
-        t.inputs.put(t.temp, copied, source) catch {
-            t.valid = false;
-        };
-    }
-
-    fn uncacheable(ctx: *anyopaque) void {
-        self(ctx).valid = false;
-    }
-};
 
 fn hash(bytes: []const u8) cache.Key {
     var digest: cache.Key = undefined;
@@ -213,32 +139,43 @@ fn load(arena: Allocator, temp: Allocator, s: cache.Store, key: cache.Key, root:
     return table;
 }
 
-fn save(s: cache.Store, c: Context, rooted_key: cache.Key, path: []const u8, text: ?[]const u8, trace: *Trace, table: *const header.Table) !void {
-    const primary = if (text) |t| hash(t) else if (trace.inputs.get(path) orelse return) |f| f.digest orelse return else return;
+fn save(s: cache.Store, c: Context, rooted_key: cache.Key, path: []const u8, text: ?[]const u8, root: []const u8, temp: Allocator, encoded: *const header.Encoded) !void {
+    const bytes = encoded.tableBytes();
+    if (bytes.len > limit) return;
+    const receipt = try wire.readReceipt(temp, encoded.receiptBytes());
+    const trace = receipt.trace orelse return;
+    const observations = trace.observations;
+    if (observations.len > closure.max_inputs or !c.profile.eql(receipt.profile)) return;
+    const portable = c.portable and trace.portable;
+    const primary = if (text) |t| hash(t) else digest: {
+        const wanted = wire.Path.from(root, path);
+        for (observations) |o| {
+            if (wanted.local == o.path.local and std.mem.eql(u8, wanted.name, o.path.name)) {
+                break :digest (o.source orelse return).digest orelse return;
+            }
+        }
+        return;
+    };
     var key = cache.KeyBuilder.init(build, "C declaration table", schema);
     key.add(&c.key);
     key.add(std.fs.path.basename(path));
     key.add(&primary);
-    if (!trace.portable) key.add(path);
-    const observations = try trace.temp.alloc(Observation, trace.inputs.count());
-    for (trace.inputs.keys(), trace.inputs.values(), observations) |name, source, *o| {
-        const tagged = wire.Path.from(trace.root, name);
-        o.* = .{ .path = tagged, .source = source };
-        key.add(if (tagged.local) "relative" else "absolute");
-        key.add(tagged.name);
-        if (source) |f| key.add(&(f.digest orelse return)) else key.add("");
+    if (!portable) key.add(path);
+    for (observations) |o| {
+        key.add(if (o.path.local) "relative" else "absolute");
+        key.add(o.path.name);
+        if (o.source) |f| key.add(&(f.digest orelse return)) else key.add("");
     }
-    if (!try validate(s.io, trace.temp, trace.root, observations, false)) return;
+    if (!try validate(s.io, temp, root, observations, false)) return;
     const table_key = key.finish();
-    const encoded = try wire.writeTable(trace.temp, trace.root, table);
     const m: Manifest = .{ .table_key = table_key, .observations = observations };
-    s.put(table_key, encoded);
-    try saveManifest(s, rooted_key, trace.temp, trace.root, m);
-    if (trace.portable and std.mem.eql(u8, std.fs.path.basename(path), "c.h")) try saveManifest(s, c.portableKey(primary, text != null), trace.temp, trace.root, m);
+    s.put(table_key, bytes);
+    try saveManifest(s, rooted_key, temp, root, m);
+    if (portable and std.mem.eql(u8, std.fs.path.basename(path), "c.h")) try saveManifest(s, c.portableKey(primary, text != null), temp, root, m);
 }
 
 fn saveManifest(s: cache.Store, key: cache.Key, temp: Allocator, root: []const u8, m: Manifest) !void {
-    var encoder: wire.Encoder = .{ .a = temp, .root = root };
+    var encoder: wire.Encoder = .{ .a = temp, .root = root, .limit = limit };
     try encoder.write(Manifest, m, 0);
     s.put(key, encoder.bytes.items);
 }
@@ -271,6 +208,19 @@ test "warm C table, worktree relocation, nested edits and negative include depen
     const first = try std.fs.path.join(a, &.{ root, "first/c.h" });
     const second = try std.fs.path.join(a, &.{ root, "second/c.h" });
     const names: []const []const u8 = &.{ "NUMBER", "OTHER" };
+    {
+        const s = cache.Store.open(io, &env).?;
+        defer s.close();
+        var context = try Context.init(a, io, &env, host_target, first, names);
+        const rooted = context.rooted(first, null);
+        var encoded = try header.readEncoded(a, .{ .env = &env, .includes = context.includes }, host_target, first, null, names, .traced);
+        defer encoded.deinit();
+        const receipt = try wire.readReceipt(a, encoded.receiptBytes());
+        try testing.expect(context.profile.eql(receipt.profile) and receipt.trace != null);
+        context.profile.triple = "different";
+        try save(s, context, rooted, first, null, wire.rootOf(first), a, &encoded);
+        try testing.expect(s.get(a, rooted, limit) == null);
+    }
     const cold = try readWithStatus(a, io, &env, host_target, first, null, names);
     try testing.expect(!cold.hit);
     try testing.expectEqual(@as(i128, 17), cold.table.constants.get("NUMBER").?.value.int);
