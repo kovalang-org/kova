@@ -1,6 +1,24 @@
 # Compiler comparison
 
-Build and install `kova` and the case runner with `zig build install cases-runner`. Compare two compiler paths on one machine and toolchain. They may name the same install: the harness runs copies from different paths. The `fast` smoke builds the formatter in `compiler/` in a disposable development copy, compares it with the Zig front end, and runs the package tests when `compiler/` changes.
+## Compare against a saved main capture
+
+Build the candidate install in the same Zig mode as the baseline. By default the baseline uses ReleaseFast, and the comparison covers case actions and scoreboard outputs with and without installed std sidecars. The oracle queues the builds and sweeps itself on a shared host; do not wrap the command in `heavy.sh`.
+
+```sh
+python3 -B tools/selfhost/oracle.py zig-out/bin/kova --main MAIN_SHA
+```
+
+`--baseline-mode Debug` selects a Debug main install, `--recorder-option internal-NAME` enables the named build option, and `--boundary emission` selects the separate fragment pass. Use `--sidecars installed` or `--sidecars absent` to request just one std configuration. `absent` uses embedded std; it does not disable std. The saved captures are native only. The two compilers use the named commit's fixtures, scoreboard sources and case runner at the same absolute input paths. Check changed fixtures and case runners separately; use the two-install form below to compare on other inputs.
+
+Omit the candidate path to fill the store without comparing. Add `--measure` with ReleaseFast on the shared Linux host to save cold `check` and `build` user instruction counts (dev and release) for serde_json, anonymous, frontend, lox and a generated 100k-line package. This takes the `heavy.sh measure` slot only on a measurement miss and prints the counts while holding the store lock. Parity does not require `perf`.
+
+The per-user store is local to the machine. Its key covers the commit and tree, build mode and recorder option, pinned environment, native host and toolchain, and the capture code and package selection. Std and boundary captures share the install but have separate receipts. Toolchain identity checks tool, SDK, Zig library, and system header and library file identities; custom tools must not read mutable inputs outside the keyed toolchain. Use a fresh `--store DIR` after changing such inputs, or use the two-install form for custom compiler commands with arguments. Do not change the toolchain during a comparison.
+
+One store lock protects the fixed input paths and prevents eviction while a comparison reads receipts. The first request builds and publishes via a directory rename; an interrupted request's staging area is discarded on the next access. The store keeps three recently used commits and up to four build variants per commit. Checkout files and build-local caches are discarded, not retained alongside the receipts. Printed store paths are diagnostics, not permanent installs: a later request can evict them.
+
+## Compare two installs directly
+
+Build and install `kova` and the case runner with `zig build install cases-runner`. The paths may name the same install: the harness runs copies from different paths. The `fast` smoke builds the formatter in `compiler/` in a disposable development copy, compares it with the Zig front end, and runs the package tests when `compiler/` changes.
 
 ```sh
 # Small front-end check through the working-tree tests

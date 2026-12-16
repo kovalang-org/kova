@@ -12,14 +12,17 @@ class Skip:
     reason: str
 
 
-def difference(a, b, archive_window=None):
+def difference(a, b, archive_windows=None):
     """First changed row (or byte window for a file), bounded even for a large artifact."""
     if isinstance(a, Path) and isinstance(b, Path):
         mode_a, mode_b = (stat.S_IMODE(p.stat().st_mode) for p in (a, b))
         if mode_a != mode_b:
             return f'mode\n- {mode_a:04o}\n+ {mode_b:04o}'
-        if archive_window and a.suffix == b.suffix == '.a':
-            x, y = (archive_bytes(p.read_bytes(), archive_window) for p in (a, b))
+        if archive_windows and a.suffix == b.suffix == '.a':
+            left, right = a.read_bytes(), b.read_bytes()
+            if left == right:
+                return None
+            x, y = (archive_bytes(data, window) for data, window in zip((left, right), archive_windows))
             if x is not None and y is not None:
                 return byte_difference(x, y, 0) if x != y else None
         with a.open('rb') as left, b.open('rb') as right:
@@ -78,9 +81,9 @@ def has_fragments(rows):
 
 
 class Report:
-    def __init__(self, boundary, archive_window=None):
+    def __init__(self, boundary, archive_windows=None):
         self.boundary = boundary
-        self.archive_window = archive_window
+        self.archive_windows = archive_windows
         self.compared = self.changed = self.unmatched = self.skipped = 0
 
     def compare(self, name, left, right):
@@ -103,7 +106,7 @@ class Report:
                 if a is MISSING or b is MISSING:
                     delta = 'row missing on left' if a is MISSING else 'row missing on right'
                 else:
-                    delta = difference(a, b, self.archive_window)
+                    delta = difference(a, b, self.archive_windows)
                 if delta:
                     print(f'DIFF {self.boundary}: {name}: {key}: {delta}')
                     self.changed += 1
