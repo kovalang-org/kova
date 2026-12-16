@@ -79,6 +79,9 @@ pub const RegEnv = struct {
     /// Whether a two-input ALU instruction writes its first input (x86-64); a three-address
     /// target (arm64) writes any register.
     two_address: bool,
+    /// Whether the plain ALU instructions used by deferred shifts and inversions
+    /// preserve flags (arm64).
+    deferred_alu_preserves_flags: bool = false,
     /// The number of the first vector register: a C convention's plan (`abi.Reg`) names
     /// registers by their encoding, vector ones from 0.
     vec_base: u6,

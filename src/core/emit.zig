@@ -108,7 +108,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             report_block = i.block;
         }
         address.* = e.e.code.items.len;
-        if (i.dst != null and point.def == null) {
+        if (!point.emits(i)) {
             try e.edits(layout.edits, point.after);
             continue;
         }

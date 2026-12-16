@@ -2100,13 +2100,15 @@ fn swapped(op: G.Comparison) G.Comparison {
     };
 }
 
-/// Whether the instruction just selected, in this block, compares the operands `s` does,
-/// so that its flags answer `s` too: in the same order, or, unless `ordered`, in either for
-/// equality, as a select's arm `a < b` and its condition `a == b` share one compare.
-/// `ordered`: an arm set from these flags (`Compare.again`) reads them as `s` orders them.
-fn sameFlags(m: *const Func, s: Selected, ordered: bool) bool {
+/// Whether the preceding compare survives allocation and its flags answer `s` too:
+/// in the same operand order, or in either order for equality unless `ordered`.
+/// An arm set from these flags (`Compare.again`) reads them as `s` orders them.
+fn sameFlags(m: *const Func, s: Selected, arms: G.Pair, ordered: bool) bool {
     const last = m.insts.getLastOrNull() orelse return false;
     if (last.block != m.block or last.op != .compare) return false;
+    // Allocation drops a compare whose bool nothing reads. A flags read alone
+    // does not keep it; a select arm is an actual use of the bool in MIR.
+    if (last.dst) |d| if (d.value != arms[0] and d.value != arms[1]) return false;
     const c = last.op.compare;
     if (c.mem != null or s.op.mem != null or !std.meta.eql(c.imm, s.op.imm)) return false;
     const uses = m.uses(last);
@@ -2120,10 +2122,10 @@ fn sameFlags(m: *const Func, s: Selected, ordered: bool) bool {
 /// The flags a reader of `cond` tests: those of its sunk compare, which it writes just
 /// before itself (with no result); null where `cond` is a bool in a register. `ordered`:
 /// as `sameFlags`.
-fn flagsFor(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, cond: G.Value, ordered: bool) !?Cond {
+fn flagsFor(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, cond: G.Value, arms: G.Pair, ordered: bool) !?Cond {
     const cmp = sunkComparison(m, defs, cond) orelse return null;
     const s = try intCompare(m, g, defs, g.ty(cmp.operands[0]), cmp);
-    if (sameFlags(m, s, ordered)) return s.op.cond;
+    if (sameFlags(m, s, arms, ordered)) return s.op.cond;
     try m.add(.{ .compare = s.op }, s.uses[0..s.n], null, 0);
     return s.op.cond;
 }
@@ -2367,16 +2369,17 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
                 };
                 try selectIntCompare(m, g, defs, operand, cmp, inReg(arm));
             };
-            const flags = try flagsFor(m, g, defs, v.cond, again[0] != null or again[1] != null);
+            const arms: G.Pair = .{ no, yes };
+            const flags = try flagsFor(m, g, defs, v.cond, arms, again[0] != null or again[1] != null);
             for ([_]G.Value{ v.no, v.yes }, again) |arm, set| if (set) |s| {
                 if (flags == null) {
                     try m.add(.{ .compare = s.op }, s.uses[0..s.n], inReg(arm), 0);
                 } else try m.add(.{ .compare = .{ .cond = s.op.cond, .again = true } }, &.{}, inReg(arm), 0);
             };
             if (flags) |cond|
-                try addSelect(m, defs, cond, .{ no, yes }, null, result)
+                try addSelect(m, defs, cond, arms, null, result)
             else
-                try addSelect(m, defs, null, .{ no, yes }, v.cond, result);
+                try addSelect(m, defs, null, arms, v.cond, result);
             if (ty.isFloat()) try m.add(.{ .canonical = ty }, &.{result}, dst, 0);
         },
         .data_addr => |data| try m.add(.{ .data_addr = data }, &.{}, dst, 0),
@@ -2529,6 +2532,71 @@ test "a negated test of a compare's bool is one compare in its branch" {
         const cmp = entry[0].op.branch.cmp.?.int;
         try std.testing.expectEqual(Cond.not_equal, cmp.cond);
         try std.testing.expectEqual(@as(?i32, 0), cmp.imm);
+    }
+}
+
+test "a select does not read the flags of a compare that allocation drops" {
+    const Alloc = @import("allocate.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ G.word, G.word }, .result = G.word });
+    const a: G.Value = @fromBackingInt(0);
+    const b: G.Value = @fromBackingInt(1);
+    const cond = try g.emit(.bool_, .{ .compare = .{ .op = .gt, .operands = .{ a, b } } });
+    _ = try g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ a, b } } });
+    const min = try g.emit(G.word, .{ .select = .{ .cond = cond, .yes = b, .no = a } });
+    g.end(.{ .ret = min });
+    try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+
+    for ([_]*const Rules{ &@import("../native/x86_64/env.zig").rules, &@import("../native/arm64/env.zig").rules }) |rules| {
+        var m = try select(&g, .{ .rules = rules, .matcher = true });
+        const modes = [_]Alloc.Mode{ .fast, .full };
+        for (modes) |mode| {
+            const plan = try Alloc.allocate(&m, 0, mode);
+            try Alloc.check(&m, plan);
+            var compares: usize = 0;
+            for (m.insts.items, plan.points) |i, point| {
+                if (i.op == .compare and point.emits(i)) compares += 1;
+            }
+            try std.testing.expectEqual(1, compares);
+        }
+        // Recreate a selector that reused the unused bool's compare instead
+        // of emitting its own. Pre-allocation MIR still has a flags producer.
+        const dedicated = for (m.insts.items, 0..) |i, row| {
+            if (i.op == .compare and i.dst == null) break row;
+        } else return error.TestUnexpectedResult;
+        _ = m.insts.orderedRemove(dedicated);
+        for (modes) |mode| {
+            const plan = try Alloc.allocate(&m, 0, mode);
+            try std.testing.expectError(error.MissingCompareFlags, Alloc.check(&m, plan));
+        }
+    }
+}
+
+test "a deferred literal between a live compare and its select keeps the flags" {
+    const Alloc = @import("allocate.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ G.word, G.word }, .result = .bool_ });
+    const a: G.Value = @fromBackingInt(0);
+    const b: G.Value = @fromBackingInt(1);
+    const cond = try g.emit(.bool_, .{ .compare = .{ .op = .ne, .operands = .{ a, b } } });
+    const arm = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ a, b } } });
+    const literal = try g.emit(.bool_, .{ .iconst = 1 });
+    const pick = try g.emit(.bool_, .{ .select = .{ .cond = cond, .yes = arm, .no = literal } });
+    // A second use keeps the arm at its original position, before the literal.
+    const result = try g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ pick, arm } } });
+    g.end(.{ .ret = result });
+    try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+
+    for ([_]*const Rules{ &@import("../native/x86_64/env.zig").rules, &@import("../native/arm64/env.zig").rules }) |rules| {
+        const m = try select(&g, .{ .rules = rules, .matcher = true });
+        const first = g.shape.inputs();
+        try std.testing.expect(m.insts.items[first].op == .compare);
+        try std.testing.expect(m.insts.items[first + 1].op == .imm);
+        const pick_op = m.insts.items[first + 2].op;
+        try std.testing.expect(pick_op == .scalar_select and pick_op.scalar_select.cond != null);
+        for ([_]Alloc.Mode{ .fast, .full }) |mode| try Alloc.check(&m, try Alloc.allocate(&m, 0, mode));
     }
 }
 

@@ -20,6 +20,7 @@ inline fn bit(r: Reg) Mask {
 pub const Mode = enum { fast, full };
 const none_slot = std.math.maxInt(u32);
 
+/// Edits can fall between a compare and its flags readers. Every encoding must preserve flags.
 pub const Edit = union(enum) {
     move: struct { to: Reg, from: Reg },
     reload: struct { to: Reg, spill: u32 },
@@ -38,7 +39,15 @@ pub const Edit = union(enum) {
 };
 /// Where a block parameter lives: each jump to its block writes it there.
 pub const Home = union(enum) { none, reg: Reg, slot: u32 };
-pub const Point = struct { before: G.Range, after: G.Range, def: ?Reg };
+pub const Point = struct {
+    before: G.Range,
+    after: G.Range,
+    def: ?Reg,
+
+    pub fn emits(p: Point, i: M.Inst) bool {
+        return i.dst == null or p.def != null;
+    }
+};
 pub const Plan = struct {
     points: []const Point,
     uses: []const Reg,
@@ -551,7 +560,7 @@ const State = [64]?G.Value;
 /// What a register holds between a call and the definition of a later lane of its result.
 const call_lane: G.Value = @fromBackingInt(std.math.maxInt(u32));
 
-pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, InvalidSpill, WrongArgument, WrongOperand, WrongResult }!void {
+pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, InvalidSpill, WrongArgument, WrongOperand, WrongResult, MissingCompareFlags }!void {
     const written = try m.a.alloc(?SpillWrite, p.slots.len);
     @memset(written, null);
     const param_block = try m.a.alloc(?G.Block, m.types.items.len);
@@ -564,7 +573,29 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
     };
     // MIR block layout is not execution order. Index writes at the owning SSA
     // definition, then check local edit order and replay the writes themselves.
+    var flags_block: ?G.Block = null;
     for (m.insts.items, p.points, 0..) |i, q, at| {
+        // Only this compare/arm/select chain carries flags between MIR instructions.
+        // Its producer must be emitted in this block. Only deferred materializations
+        // and allocation edits can come between it and the readers; both preserve flags.
+        const emitted = q.emits(i);
+        switch (i.op) {
+            .compare => |cmp| if (!cmp.again) {
+                flags_block = if (emitted) i.block else null;
+            } else if (emitted and flags_block != i.block) return error.MissingCompareFlags,
+            .scalar_select => |s| {
+                if (emitted and s.cond != null and flags_block != i.block) return error.MissingCompareFlags;
+                flags_block = null;
+            },
+            .imm, .float_const, .address, .lea, .lea_disp => {},
+            .shift_imm => if (!m.env.deferred_alu_preserves_flags) {
+                flags_block = null;
+            },
+            .alu_imm => |alu| if (alu.op != .bit_xor or !m.env.deferred_alu_preserves_flags) {
+                flags_block = null;
+            },
+            else => flags_block = null,
+        }
         for (p.edits[q.after.start..][0..q.after.len], q.after.start..) |edit, j| {
             if (edit != .spill) continue;
             const slot = edit.spill.spill;
@@ -621,7 +652,7 @@ pub fn check(m: *const M.Func, p: Plan) error{ OutOfMemory, UnwrittenSpill, Inva
             const i = m.insts.items[at];
             const q = p.points[at];
             var passed: u32 = 0;
-            if (i.dst != null and q.def == null) {
+            if (!q.emits(i)) {
                 try checkEdits(m, p, &regs, written, &saved, at, q.after, true, &passed);
                 continue;
             }

@@ -175,7 +175,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 try e.edits(point.after);
                 continue;
             }
-            if (i.dst != null and point.def == null) {
+            if (!point.emits(i)) {
                 try e.edits(point.after);
                 continue;
             }

@@ -64,6 +64,7 @@ pub const env: R.RegEnv = .{
     .c = aapcs64,
     .c_saved_low = span(40, 47),
     .two_address = false,
+    .deferred_alu_preserves_flags = true,
     .vec_base = 32,
     .wide_constant = wideConstant,
     .preserve_across_calls = true,
