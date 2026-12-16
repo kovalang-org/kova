@@ -1,0 +1,428 @@
+//! Parse unary operators and their operands.
+
+import std
+import std::math
+import kova_selfhost::ast
+import kova_selfhost::lexer
+
+pub fn (p: mut Parser)->parse_unary(io: std::Io) ast::ExprRef!Error {
+    if p.depth == MAX_DEPTH {
+        return p->too_deep_operand()
+    }
+    p.depth += 1
+    let operand: ast::ExprRef!Error
+    if p.stack_boundary() {
+        taskgroup (io) {
+            operand = spawn p->unary_operand(io)
+        }
+    } else {
+        operand = p->unary_operand(io)
+    }
+    p.depth -= 1
+    if operand.error != null {
+        return operand.error
+    }
+    return operand
+}
+
+fn (p: mut Parser)->unary_operand(io: std::Io) ast::ExprRef!Error {
+    let t: Token = p->peek()
+    let next: Token = p->peek_next()
+    if t.tag == Tag.Less && next.tag == Tag.Minus && next.start == t.end {
+        p->advance()
+        p->advance()
+        let from: ast::ExprRef = try p->parse_unary(io)
+        let fix: String = "write `${p.source(from)}.receive(io)`, where `${p.source(from)}` is a `std::Receiver`, as the `receiver` of a `std::Channel`"
+        p->report(
+            t.start,
+            "channel-arrow",
+            "there is no `<-`: a value is received with `receive(io)` on a channel's receiver, which gives null once every sender is gone",
+            fix,
+        )
+        return p->new_expr(t.start, p.arena.expr(from).end, ast::ExprKind.Bad)
+    }
+    if t.tag == Tag.PlusPlus || t.tag == Tag.MinusMinus {
+        p->advance()
+        let operand: ast::ExprRef = try p->parse_unary(io)
+        p->no_increment(t, operand)
+        return p->new_expr(t.start, p.arena.expr(operand).end, ast::ExprKind.Bad)
+    }
+    if t.tag == Tag.Minus {
+        p->advance()
+        let operand: ast::ExprRef = try p->parse_unary(io)
+        // Keep negation's temporaries off the recursive operand frame in development builds.
+        return p->finish_negation(t, operand)
+    }
+    if p.is_word(t, "await") && (next.tag == Tag.Ident || next.tag == Tag.KwTry) {
+        p->advance()
+        let operand: ast::ExprRef = try p->parse_unary(io)
+        p->no_await(t.start, operand, [t.start, p.arena.expr(operand).start])
+        return operand
+    }
+    if p.is_word(t, "async") && next.tag == Tag.KwFn {
+        p->async_prefix()
+        return try p->parse_unary(io)
+    }
+    if (
+        p.is_word(t, "async")
+        && !p.in_header
+        && (next.tag == Tag.Lbrace || (p.is_word(next, "move") && p.peek_at(2).tag == Tag.Lbrace))
+    ) {
+        return try p->async_block(io)
+    }
+    if p.is_keyword(t, "spawn") {
+        return try p->parse_spawn(io)
+    }
+    if p.is_keyword(t, "own") {
+        p->advance()
+        let operand: ast::ExprRef = try p->parse_unary(io)
+        return p->new_expr(t.start, p.arena.expr(operand).end, ast::ExprKind.Give{ value: operand })
+    }
+    if t.tag == Tag.KwTry {
+        p->advance()
+        let operand: ast::ExprRef = try p->parse_unary(io)
+        return p->new_expr(t.start, p.arena.expr(operand).end, ast::ExprKind.Try{ value: operand })
+    }
+    if t.tag == Tag.Ellipsis {
+        p->advance()
+        let operand: ast::ExprRef = try p->parse_unary(io)
+        return p->new_expr(
+            t.start,
+            p.arena.expr(operand).end,
+            ast::ExprKind.Spread{ value: operand },
+        )
+    }
+    if t.tag == Tag.Amp {
+        p->advance()
+        let m: Token = p->peek()
+        let with_mut: bool = p.is_keyword(m, "mut")
+        if with_mut {
+            p->advance()
+        }
+        let operand: ast::ExprRef = try p->parse_unary(io)
+        let x: String = p.source(operand)
+        let word: String
+        if with_mut {
+            word = "mut "
+        } else {
+            word = ""
+        }
+        let fix: String = "write `${x}`; for an address C keeps past a call, `ptr::of(${word}${x})`"
+        p->report(
+            t.start,
+            "address-of",
+            "there is no `&`: a name is the value itself, which a call borrows with no sigil, and an address C keeps is `ptr::of(x)`",
+            fix,
+        )
+        return p->new_expr(t.start, p.arena.expr(operand).end, ast::ExprKind.Bad)
+    }
+    if t.tag == Tag.Star || t.tag == Tag.StarStar {
+        p->advance()
+        let operand: ast::ExprRef = try p->parse_unary(io)
+        let end: u32 = p.arena.expr(operand).end
+        var once: ast::ExprRef = operand
+        if t.tag == Tag.StarStar {
+            once = p->new_expr(
+                t.start + 1,
+                end,
+                ast::ExprKind.Unary{
+                    op: ast::UnaryOp.Deref,
+                    op_start: t.start + 1,
+                    operand: operand,
+                },
+            )
+        }
+        return p->new_expr(
+            t.start,
+            end,
+            ast::ExprKind.Unary{ op: ast::UnaryOp.Deref, op_start: t.start, operand: once },
+        )
+    }
+    let word_not: bool = p.is_word(t, "not") && starts_operand(next)
+    if word_not {
+        p->report_piece(
+            t.start,
+            "word-operator",
+            "`not` is not an operator",
+            "write `!`",
+            [t.start, next.start],
+            "!",
+        )
+    }
+    if t.tag == Tag.Bang || word_not || t.tag == Tag.Tilde {
+        p->advance()
+        let operand: ast::ExprRef = try p->parse_unary(io)
+        let op: ast::UnaryOp
+        if t.tag == Tag.Tilde {
+            op = ast::UnaryOp.BitNot
+        } else {
+            op = ast::UnaryOp.Not
+        }
+        return p->new_expr(
+            t.start,
+            p.arena.expr(operand).end,
+            ast::ExprKind.Unary{ op: op, op_start: t.start, operand: operand },
+        )
+    }
+    let primary: ast::ExprRef = try p->parse_primary(io)
+    var e: ast::ExprRef = primary
+    if !is_choice(primary, p.arena) {
+        e = try p->parse_postfix(primary, io)
+    }
+    let suffix: Token = p->peek()
+    if suffix.tag == Tag.PlusPlus || suffix.tag == Tag.MinusMinus {
+        p->advance()
+        p->no_increment(suffix, e)
+        return p->new_expr(p.arena.expr(e).start, suffix.end, ast::ExprKind.Bad)
+    }
+    if suffix.tag == Tag.StarStar {
+        return try p->no_power(e, io)
+    }
+    return e
+}
+
+fn (p: mut Parser)->finish_negation(t: Token, operand: ast::ExprRef) ast::ExprRef {
+    let node: ast::Expr = p.arena.expr(operand)
+    let start: u32 = node.start
+    let end: u32 = node.end
+    let kind: ast::ExprKind = node.kind
+    var inner_op: ?ast::ExprRef = null
+    var negative: bool = false
+    match kind {
+        ast::ExprKind.Unary => {
+            if kind.op == ast::UnaryOp.Neg {
+                inner_op = kind.operand
+            }
+        }
+        ast::ExprKind.Int => negative = kind.negative
+        ast::ExprKind.Float => negative = kind.negative
+        ast::ExprKind.Span => negative = kind.negative
+        _ => {}
+    }
+    if inner_op != null || negative {
+        let fix: String
+        if inner_op != null {
+            fix = p.decrement_fix(p.source(inner_op), false)
+        } else {
+            var first = usize(start) + 1
+            for first < usize(end) {
+                if !is_expr_space(p.src.text[first]) {
+                    break
+                }
+                first += 1
+            }
+            fix = p.decrement_fix(p.src.text[first..<usize(end)], true)
+        }
+        p->report(t.start, "increment", "there is no `--`, and `- -` reads as one", fix)
+        return p->new_expr(t.start, end, ast::ExprKind.Bad)
+    }
+    match kind {
+        ast::ExprKind.Int => {
+            return p->new_expr(
+                t.start,
+                end,
+                ast::ExprKind.Int{ magnitude: kind.magnitude, negative: true, c: null },
+            )
+        }
+        ast::ExprKind.Float => {
+            return p->new_expr(
+                t.start,
+                end,
+                ast::ExprKind.Float{ digits: kind.digits, negative: true, c: null },
+            )
+        }
+        ast::ExprKind.Span => {
+            return p->new_expr(
+                t.start,
+                end,
+                ast::ExprKind.Span{ nanos: kind.nanos, negative: true },
+            )
+        }
+        _ => {}
+    }
+    return p->new_expr(
+        t.start,
+        end,
+        ast::ExprKind.Unary{ op: ast::UnaryOp.Neg, op_start: t.start, operand: operand },
+    )
+}
+
+fn (p: mut Parser)->no_power(base: ast::ExprRef, io: std::Io) ast::ExprRef!Error {
+    let op: Token = p->advance()
+    let next: Token = p->peek()
+    let start: u32 = p.arena.expr(base).start
+    if next.tag == Tag.Equal && next.start == op.end {
+        p->advance()
+        let exponent: ast::ExprRef = try p->parse_expr(io)
+        let end: u32 = p.arena.expr(exponent).end
+        let x: String = p.source(base)
+        let kind: ast::ExprKind = p.arena.expr(exponent).kind
+        let square: bool
+        match kind {
+            ast::ExprKind.Int => square = !kind.negative && kind.magnitude == 2
+            ast::ExprKind.Float => square = !kind.negative && p.src.spelling(kind.digits) == "2.0"
+            _ => square = false
+        }
+        if square {
+            let code: String = "${x} *= ${x}"
+            p->report_edit(op.start, "power", ast::POWER_MESSAGE, [start, end], code, "")
+        } else {
+            let fix: String = "write `${x} *= ${x}` for a square, and a loop of `*=` for a larger power"
+            p->report(op.start, "power", ast::POWER_MESSAGE, fix)
+        }
+        return p->new_expr(start, end, ast::ExprKind.Bad)
+    }
+    let exponent: ast::ExprRef = try p->parse_unary(io)
+    p->report(
+        op.start,
+        "power",
+        ast::POWER_MESSAGE,
+        "write it with `*`: `x * x` for a square, and a loop for a larger power; an integer power of 2 is a shift, `T(1) << k`",
+    )
+    p.found.powers->push(ast::Power{ at: op.start, base: base, exponent: exponent, .. })
+    return p->new_expr(start, p.arena.expr(exponent).end, ast::ExprKind.Bad)
+}
+
+fn (p: mut Parser)->no_await(at: u32, operand: ast::ExprRef, span: [2]u32) {
+    let x: String = p.source(operand)
+    let message: String = ast::no_await_message("await", x)
+    let once: String = ast::at_once_fix(operand, x, p.arena)
+    p->report_piece(at, "await", message, "remove `await`; ${once}", span, "")
+}
+
+/// Reads a reserved word after `.` as a field when it has no call arguments.
+pub fn (p: Parser).after_dot_is_field(t: Token) bool {
+    return t.tag == Tag.Dot && p.tokens[p.pos + 1].tag != Tag.Lparen
+}
+
+fn (p: mut Parser)->async_block(io: std::Io) ast::ExprRef!Error {
+    let kw: Token = p->advance()
+    let next: Token = p->peek()
+    if p.is_word(next, "move") {
+        p->advance()
+    }
+    let block: ast::Block = try p->parse_block(kw, "`async` block", "`{`", io)
+    let end: u32 = p.last_end()
+    let message: String = "there is no `async` block: code is written in plain blocking style, and runs where it is written"
+    let stmts: []ast::Stmt = p.arena.stmts(block.stmts)
+    if stmts.len() == 1 {
+        let stmt: ast::Stmt = stmts[0]
+        match stmt {
+            ast::Stmt.Expr => {
+                let e: ast::ExprRef = stmt.value
+                let x: String = p.source(e).clone()
+                let once: String = ast::at_once_fix(e, x, p.arena)
+                p->report_piece(
+                    kw.start,
+                    "async",
+                    message,
+                    "write `${x}` in its place; ${once}",
+                    [kw.start, end],
+                    x,
+                )
+                return e
+            }
+            _ => {}
+        }
+    }
+    p->report(
+        kw.start,
+        "async",
+        message,
+        "write its lines in its place, without the `async` block around them; to run them while other work goes on, declare a function that makes them, and spawn a call of it in a block whose `}` waits for it, as `taskgroup (io) { a = spawn f(x) }`, with `a` declared above it",
+    )
+    return p->new_expr(kw.start, end, ast::ExprKind.Bad)
+}
+
+/// Reports a foreign span spelling and its replacement.
+pub fn (p: mut Parser)->span_habit(t: Token, lit: String, fix: String) {
+    if lexer::span_in_days(lit) {
+        p->report_edit(
+            t.start,
+            "bad-literal",
+            "`${lit}` is not a span literal: a span has no unit of days, since a day on the calendar isn't always 24 hours, and a span is a whole number and its unit, `ns`, `us`, `ms`, `s`, `min` or `h`",
+            [t.start, t.end],
+            fix,
+            "",
+        )
+        return
+    }
+    p->report_edit(
+        t.start,
+        "bad-literal",
+        "`${lit}` is not a span literal: a span of time is a whole number and its unit, `ns`, `us`, `ms`, `s`, `min` or `h`",
+        [t.start, t.end],
+        fix,
+        "",
+    )
+}
+
+fn (p: mut Parser)->no_increment(op: Token, operand: ast::ExprRef) {
+    let x: String = p.source(operand)
+    let node: ast::Expr = p.arena.expr(operand)
+    let start: u32 = node.start
+    let span: [2]u32 = [math::min(op.start, start), math::max(op.end, node.end)]
+    let is_literal: bool
+    match node.kind {
+        ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Span => is_literal = true
+        _ => is_literal = false
+    }
+    let all: String = p.src.text
+    let last: ?usize = all[0..<usize(span[0])].last_index_of("\n")
+    let line_start: usize
+    if last != null {
+        line_start = last + 1
+    } else {
+        line_start = 0
+    }
+    var before: usize = line_start
+    for before < usize(span[0]) && (all[before] == ' ' || all[before] == '\t') {
+        before += 1
+    }
+    var after = usize(span[1])
+    for after < all.len() && (all[after] == ' ' || all[after] == '\t') {
+        after += 1
+    }
+    let alone: bool = (
+        before == usize(span[0]) && (after == all.len() || all[after] == '\n' || all[after] == '\r')
+    )
+    let plus: bool = op.tag == Tag.PlusPlus
+    let words: String
+    let sign: String
+    if plus {
+        words = "there is no `++`"
+        sign = "+"
+    } else {
+        words = "there is no `--`"
+        sign = "-"
+    }
+    if !plus && op.start < start && !alone {
+        let fix: String = p.decrement_fix(x, is_literal)
+        p->report(op.start, "increment", words, fix)
+        return
+    }
+    if !alone {
+        let fix: String
+        if op.start > start {
+            fix = "read `${x}` here, and write `${x} ${sign}= 1` on the line after"
+        } else {
+            fix = "write `${x} ${sign}= 1` on the line before, and read `${x}` here"
+        }
+        p->report(op.start, "increment", words, fix)
+        return
+    }
+    if plus || op.start > start {
+        let code: String = "${x} ${sign}= 1"
+        p->report_edit(op.start, "increment", words, span, code, "")
+    } else {
+        let fix: String = p.decrement_fix(x, is_literal)
+        p->report(op.start, "increment", "there is no `--`", fix)
+    }
+}
+
+fn (_: Parser).decrement_fix(x: String, is_literal: bool) String {
+    if is_literal {
+        return "a double negation is written `-(-${x})`"
+    }
+    return "write `${x} -= 1`; a double negation is written `-(-${x})`"
+}

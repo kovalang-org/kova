@@ -1,0 +1,97 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+test "written types preserve grouping and generic constraints" (io: std::Io) {
+    var p: Parser = parser_for_test(
+        "?(u8!Error), ?[]u8!E, [4]u16, std::HandleMap<Key: std::Hash & std::Equality, Value>",
+    )
+    let optional: TypeNode = try p->type_node("a type", io)
+    testing::expect(optional.text(p.src) == "?(u8!Error)")
+    testing::expect(optional.start_value(p.src) == "null" && !optional.holds_slice())
+    testing::expect(p->advance().tag == Tag.Comma)
+    let result: TypeNode = try p->type_node("a type", io)
+    testing::expect(result.text(p.src) == "?[]u8!E")
+    testing::expect(result.start_value(p.src) == "null" && result.holds_slice())
+    testing::expect(p->advance().tag == Tag.Comma)
+    let array: TypeNode = try p->type_node("a type", io)
+    testing::expect(array.start_value(p.src) == "[4]u16.filled(0)")
+    testing::expect(p->advance().tag == Tag.Comma)
+    let generic: TypeNode = try p->type_node("a type", io)
+    testing::expect(generic.text(p.src) == "std::HandleMap<Key: std::Hash & std::Equality, Value>")
+    testing::expect(p->peek().tag == Tag.Eof && p.paren_depth == 0 && p.depth == 0)
+    testing::expect(p.diags.items.len() == 0)
+}
+
+test "type names retain contiguous paths and spell paths across trivia" (io: std::Io) {
+    var p: Parser = parser_for_test(
+        "    pkg::text::Word, (pkg::\ntext :: Word), List<pkg::text::Word>",
+    )
+    let first: ast::Name = try p->parse_type("a type", io)
+    testing::expect(first.start == 4 && first.spelling.start == 4 && first.spelling.end == 19)
+    testing::expect(first.text(p.src) == "pkg::text::Word")
+    testing::expect(p->advance().tag == Tag.Comma)
+    let second: ast::Name = try p->parse_type("a type", io)
+    testing::expect(second.text(p.src) == first.text(p.src))
+    testing::expect(p->advance().tag == Tag.Comma)
+    let generic: ast::Name = try p->parse_type("a type", io)
+    testing::expect(generic.text(p.src) == "List<pkg::text::Word>")
+    testing::expect(p.diags.items.len() == 0)
+}
+
+test "foreign pointers keep optional nesting in diagnostic edits" (io: std::Io) {
+    var p: Parser = parser_for_test("char**, **u16, ?Option<Ptr<u8>>, Result<(), E>")
+    let c: ast::Name = try p->parse_type("a type", io)
+    testing::expect(c.text(p.src) == "?Ptr<?Ptr<u8>>")
+    testing::expect(p->advance().tag == Tag.Comma)
+    let star: ast::Name = try p->parse_type("a type", io)
+    testing::expect(star.text(p.src) == "Ptr<Ptr<u16>>")
+    testing::expect(p->advance().tag == Tag.Comma)
+    let option: ast::Name = try p->parse_type("a type", io)
+    testing::expect(option.text(p.src) == "??Ptr<u8>")
+    testing::expect(p->advance().tag == Tag.Comma)
+    let result: ast::Name = try p->parse_type("a type", io)
+    testing::expect(result.text(p.src) == "!E")
+    testing::expect(p.diags.items.len() == 4)
+    testing::expect(
+        p.diags.items[0].name == "c-habit" && p.diags.items[0].edit[0].text == c.text(p.src),
+    )
+    testing::expect(
+        p.diags.items[1].name == "star-type" && p.diags.items[1].edit[0].text == star.text(p.src),
+    )
+    testing::expect(
+        p.diags.items[2].name == "optional-type" && p.diags.items[2].edit[0].text == "?Ptr<u8>",
+    )
+    testing::expect(
+        p.diags.items[3].name == "result-type"
+        && p.diags.items[3].edit[0].text == result.text(p.src),
+    )
+}
+
+test "dotted type repair uses the imported alias and keeps comments" (io: std::Io) {
+    var p: Parser = parser_for_test("import pkg::text as words\n(pkg::text. // keep\n  Word)")
+    p.imports->push(try p->parse_import())
+    let name: ast::Name = try p->parse_type("a type", io)
+    testing::expect(name.text(p.src) == "words::Word")
+    testing::expect(
+        p.found.qualified.len() == 1 && p.found.qualified[0].repair == ast::Repair.Separator,
+    )
+    testing::expect(
+        p.diags.items.len() == 1 && p.diags.items[0].verify_edit == diag::VerifyEdit.Compile,
+    )
+    testing::expect(p.diags.items[0].edit[0].text == "words::  // keep\nWord")
+}
+
+test "written types enforce the parser nesting limit" (io: std::Io) {
+    let depth: usize = usize(MAX_DEPTH) - 1
+    var exact: Parser = parser_for_test("${"Ptr<".repeat(depth)}u8${">".repeat(depth)}")
+    let ok: TypeNode = try exact->type_node("a type", io)
+    testing::expect(
+        ok.text(exact.src) == exact.src.text && exact.depth == 0 && exact.paren_depth == 0,
+    )
+    var over: Parser = parser_for_test("${"Ptr<".repeat(depth + 1)}u8${">".repeat(depth + 1)}")
+    let err: TypeNode!Error = over->type_node("a type", io)
+    testing::expect(err.error != null && over.depth == 0 && over.paren_depth == 0)
+    testing::expect(over.diags.items.len() == 1 && over.diags.items[0].name == "nesting")
+}

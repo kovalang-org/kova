@@ -1,0 +1,2153 @@
+/// Source text to tokens. Unknown characters become invalid tokens for the parser to report.
+/// Comments are kept separately for the formatter.
+import std
+import std::ascii
+import std::math
+import std::utf8
+
+pub enum Tag implements std::Equality {
+    Ident,
+    Int,
+    /// A number with a fraction or exponent, such as `1.5` or `2e9`.
+    Float,
+    String,
+    /// A character literal, quotes included.
+    Char,
+    /// A reserved word with no dedicated tag.
+    Keyword,
+    KwFn,
+    KwStruct,
+    KwEnum,
+    KwMatch,
+    KwLet,
+    KwVar,
+    KwReturn,
+    KwIf,
+    KwElse,
+    KwFor,
+    KwIn,
+    KwBreak,
+    KwContinue,
+    KwTest,
+    KwImport,
+    KwTrue,
+    KwFalse,
+    KwNull,
+    KwPanic,
+    KwTry,
+    Lparen,
+    Rparen,
+    Lbrace,
+    Rbrace,
+    Lbracket,
+    Rbracket,
+    Colon,
+    ColonColon,
+    Comma,
+    Dot,
+    /// `->`, a call that may change its receiver.
+    Arrow,
+    /// `=>`, between a match pattern and its body.
+    FatArrow,
+    Equal,
+    EqualEqual,
+    BangEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Plus,
+    Minus,
+    /// `++`, read for the parser to name the fix.
+    PlusPlus,
+    /// `--`, read for the parser to name the fix.
+    MinusMinus,
+    /// `**`, kept together so the parser can diagnose it instead of reading `x * *y`.
+    StarStar,
+    Star,
+    Slash,
+    Percent,
+    PlusEqual,
+    MinusEqual,
+    StarEqual,
+    SlashEqual,
+    PercentEqual,
+    /// `+%`, addition that wraps instead of overflowing.
+    PlusPercent,
+    MinusPercent,
+    StarPercent,
+    PlusPercentEqual,
+    MinusPercentEqual,
+    StarPercentEqual,
+    Bang,
+    AmpAmp,
+    PipePipe,
+    /// `&`, bitwise and, or between the interfaces of a constraint.
+    Amp,
+    /// `|`, bitwise or after an operand, or the start of an anonymous function before one.
+    Pipe,
+    Caret,
+    Tilde,
+    /// `<<`. The parser joins two adjacent `>` only where `>>` is an operator.
+    LessLess,
+    AmpEqual,
+    PipeEqual,
+    CaretEqual,
+    LessLessEqual,
+    GreaterGreaterEqual,
+    /// `?` before an optional type. `??` is two tokens.
+    Question,
+    Semicolon,
+    /// `#`, the start of a declaration mark.
+    Hash,
+    DotDotLess,
+    DotDotEqual,
+    /// A bare `..`, not a range, read for the parser to name the fix.
+    DotDot,
+    /// `...`, read for the parser to diagnose a pack.
+    Ellipsis,
+    Newline,
+    Eof,
+    Invalid,
+    UnterminatedString,
+    UnterminatedFencedString,
+    /// A string read only for the parser to diagnose another language's literal.
+    ForeignString,
+    UnterminatedChar,
+}
+
+pub struct Token implements std::Equality {
+    pub tag: Tag,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// A `//` comment. `end` is where its line ends, including trailing spaces.
+pub struct Comment {
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct Lexed {
+    pub tokens: List<Token>,
+    pub comments: List<Comment>,
+}
+
+pub fn Lexed.empty() Lexed {
+    return Lexed{ tokens: List<Token>.new(), comments: List<Comment>.new() }
+}
+
+pub const RESERVED_WORDS: [42]String = [
+    "fn",
+    "let",
+    "var",
+    "const",
+    "struct",
+    "enum",
+    "interface",
+    "implements",
+    "extends",
+    "import",
+    "pub",
+    "export",
+    "packed",
+    "indirect",
+    "unsafe",
+    "test",
+    "if",
+    "else",
+    "match",
+    "for",
+    "in",
+    "break",
+    "continue",
+    "return",
+    "try",
+    "lock",
+    "as",
+    "become",
+    "unreachable",
+    "mut",
+    "own",
+    "null",
+    "true",
+    "false",
+    "Self",
+    "panic",
+    "debug_print",
+    "taskgroup",
+    "spawn",
+    "hold",
+    "iterator",
+    "yield",
+]
+
+pub fn word_tag(word: String) Tag {
+    match word {
+        "fn" => return Tag.KwFn
+        "struct" => return Tag.KwStruct
+        "enum" => return Tag.KwEnum
+        "match" => return Tag.KwMatch
+        "let" => return Tag.KwLet
+        "var" => return Tag.KwVar
+        "return" => return Tag.KwReturn
+        "if" => return Tag.KwIf
+        "else" => return Tag.KwElse
+        "for" => return Tag.KwFor
+        "in" => return Tag.KwIn
+        "break" => return Tag.KwBreak
+        "continue" => return Tag.KwContinue
+        "test" => return Tag.KwTest
+        "import" => return Tag.KwImport
+        "true" => return Tag.KwTrue
+        "false" => return Tag.KwFalse
+        "null" => return Tag.KwNull
+        "panic" => return Tag.KwPanic
+        "try" => return Tag.KwTry
+        "const",
+        "interface",
+        "implements",
+        "extends",
+        "pub",
+        "export",
+        "packed",
+        "indirect",
+        "unsafe",
+        "lock",
+        "as",
+        "become",
+        "unreachable",
+        "mut",
+        "own",
+        "Self",
+        "debug_print",
+        "taskgroup",
+        "spawn",
+        "hold",
+        "iterator",
+        "yield" => return Tag.Keyword
+        _ => return Tag.Ident
+    }
+}
+
+/// Whether a token is any reserved word, including those with dedicated tags.
+pub fn (tag: Tag).is_reserved() bool {
+    match tag {
+        Tag.Keyword,
+        Tag.KwFn,
+        Tag.KwStruct,
+        Tag.KwEnum,
+        Tag.KwMatch,
+        Tag.KwLet,
+        Tag.KwVar,
+        Tag.KwReturn,
+        Tag.KwIf,
+        Tag.KwElse,
+        Tag.KwFor,
+        Tag.KwIn,
+        Tag.KwBreak,
+        Tag.KwContinue,
+        Tag.KwTest,
+        Tag.KwImport,
+        Tag.KwTrue,
+        Tag.KwFalse,
+        Tag.KwNull,
+        Tag.KwPanic,
+        Tag.KwTry => return true
+        _ => return false
+    }
+}
+
+fn is_ident_start(c: u8) bool {
+    let lower: u8 = c | 32
+    return (lower >= 'a' && lower <= 'z') || c == '_'
+}
+
+fn is_ident_char(c: u8) bool {
+    return is_ident_start(c) || ascii::is_digit(c)
+}
+
+/// Tokenizes the whole file, with `Eof` last.
+pub fn tokenize(text: String) Lexed {
+    var out = Lexed.empty()
+    out->tokenize(text)
+    return out
+}
+
+/// Tokenizes the next file into the same buffers.
+pub fn (out: mut Lexed)->tokenize(text: String) {
+    out->lex(text, 0, [])
+}
+
+/// Emits only the two brace tokens for each skipped body, with no tokens or comments inside.
+/// `skips` contains sorted pairs of brace offsets, each opening brace at a token boundary.
+pub fn tokenize_skipping(text: String, skips: [][2]u32) Lexed {
+    var out = Lexed.empty()
+    out->lex(text, 0, skips)
+    return out
+}
+
+/// Tokenizes the inclusive brace span in `text`, keeping file offsets and adding `Eof` past it.
+pub fn tokenize_span(text: String, span: [2]u32) Lexed {
+    var out = Lexed.empty()
+    out->lex(text[..<(usize(span[1]) + 1)], usize(span[0]), [])
+    return out
+}
+
+fn (out: mut Lexed)->lex(text: String, from: usize, skips: [][2]u32) {
+    var read: usize = text.len() - from
+    for s in skips {
+        read -= usize(s[1] - s[0] - 1)
+    }
+    let tokens: mut List<Token> = mut out.tokens
+    let comments: mut List<Comment> = mut out.comments
+    tokens->clear()
+    comments->clear()
+    tokens->reserve(read / 3 + skips.len() + 1)
+    var i: usize = from
+    var skip: usize = 0
+    for {
+        for i < text.len() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r') {
+            i += 1
+        }
+        if i + 1 < text.len() && text[i] == '/' && text[i + 1] == '/' {
+            let comment_start: usize = i
+            for i < text.len() && text[i] != '\n' {
+                i += 1
+            }
+            comments->push(Comment{ start: u32(comment_start), end: u32(i) })
+        }
+        let start: usize = i
+        if skip < skips.len() && start == usize(skips[skip][0]) {
+            let close: u32 = skips[skip][1]
+            tokens->push(Token{ tag: Tag.Lbrace, start: u32(start), end: u32(start + 1) })
+            tokens->push(Token{ tag: Tag.Rbrace, start: close, end: close + 1 })
+            i = usize(close) + 1
+            skip += 1
+            continue
+        }
+        if i == text.len() {
+            tokens->push(Token{ tag: Tag.Eof, start: u32(i), end: u32(i) })
+            return
+        }
+        let c: u8 = text[i]
+        let raw: ?Raw
+        if c == 'r' {
+            raw = raw_string(text, i)
+        } else {
+            raw = null
+        }
+        let foreign: ?ForeignString
+        if c == 'f' || c == '`' {
+            foreign = foreign_string(text, i)
+        } else {
+            foreign = null
+        }
+        var tag = Tag.Invalid
+        if raw != null {
+            i = raw.end
+            if raw.close != null {
+                tag = Tag.String
+            } else if raw.quotes == 1 {
+                tag = Tag.UnterminatedString
+            } else {
+                tag = Tag.UnterminatedFencedString
+            }
+        } else if foreign != null {
+            i = foreign.end
+            tag = Tag.ForeignString
+        } else if is_ident_start(c) {
+            for i < text.len() && is_ident_char(text[i]) {
+                i += 1
+            }
+            tag = word_tag(text[start..<i])
+        } else if ascii::is_digit(c) {
+            for i < text.len() && is_ident_char(text[i]) {
+                i += 1
+            }
+            tag = Tag.Int
+            if i + 1 < text.len() && text[i] == '.' && ascii::is_digit(text[i + 1]) {
+                i += 1
+                for i < text.len() && is_ident_char(text[i]) {
+                    i += 1
+                }
+                tag = Tag.Float
+            }
+            if !has_prefix(text[start..<i]) {
+                if (
+                    i + 1 < text.len()
+                    && (text[i - 1] == 'e' || text[i - 1] == 'E')
+                    && (text[i] == '+' || text[i] == '-')
+                    && ascii::is_digit(text[i + 1])
+                ) {
+                    i += 1
+                    for i < text.len() && is_ident_char(text[i]) {
+                        i += 1
+                    }
+                }
+                let number: String = text[start..<i]
+                if number.contains("e") || number.contains("E") {
+                    tag = Tag.Float
+                }
+            }
+        } else if c == '"' {
+            let fence: usize = quote_width(text, i)
+            var scanned: StringScan = scan_string(text, i + fence, fence, true)
+            if !scanned.closed {
+                scanned = scan_string(text, i + fence, fence, false)
+            }
+            i = scanned.end
+            if scanned.closed {
+                tag = Tag.String
+            } else if fence == 1 {
+                tag = Tag.UnterminatedString
+            } else {
+                tag = Tag.UnterminatedFencedString
+            }
+        } else if c == '\'' {
+            i += 1
+            for i < text.len() && text[i] != '\'' && text[i] != '\n' {
+                if text[i] == '\\' {
+                    i += escape_width(text, i)
+                } else {
+                    i += 1
+                }
+            }
+            if i < text.len() && text[i] == '\'' {
+                i += 1
+                tag = Tag.Char
+            } else {
+                tag = Tag.UnterminatedChar
+            }
+        } else {
+            let next: u8 = text.get(i + 1) ?? 0
+            if c == '.' && next == '.' {
+                let third: u8 = text.get(i + 2) ?? 0
+                tag = Tag.DotDot
+                match third {
+                    '<' => tag = Tag.DotDotLess
+                    '=' => tag = Tag.DotDotEqual
+                    '.' => {
+                        tag = Tag.Ellipsis
+                        if tokens.len() > 0 {
+                            match tokens[tokens.len() - 1].tag {
+                                Tag.Ident,
+                                Tag.Int,
+                                Tag.Float,
+                                Tag.String,
+                                Tag.Char,
+                                Tag.Rbracket => tag = Tag.DotDot
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 2
+                if tag != Tag.DotDot || third == '.' {
+                    i += 1
+                }
+            } else {
+                let two: ?Tag = two_char_tag(c, next)
+                var three: ?Tag = null
+                match two {
+                    Tag.LessLess => three = Tag.LessLessEqual
+                    Tag.PlusPercent => three = Tag.PlusPercentEqual
+                    Tag.MinusPercent => three = Tag.MinusPercentEqual
+                    Tag.StarPercent => three = Tag.StarPercentEqual
+                    null => {
+                        if c == '>' && next == '>' {
+                            three = Tag.GreaterGreaterEqual
+                        }
+                    }
+                    _ => {}
+                }
+                if three != null && text.get(i + 2) == '=' {
+                    i += 3
+                    tag = three
+                } else if two != null {
+                    i += 2
+                    tag = two
+                } else {
+                    i += 1
+                    match c {
+                        '\n' => tag = Tag.Newline
+                        '(' => tag = Tag.Lparen
+                        ')' => tag = Tag.Rparen
+                        '{' => tag = Tag.Lbrace
+                        '}' => tag = Tag.Rbrace
+                        '[' => tag = Tag.Lbracket
+                        ']' => tag = Tag.Rbracket
+                        ':' => tag = Tag.Colon
+                        ',' => tag = Tag.Comma
+                        '.' => tag = Tag.Dot
+                        '=' => tag = Tag.Equal
+                        '<' => tag = Tag.Less
+                        '>' => tag = Tag.Greater
+                        '+' => tag = Tag.Plus
+                        '-' => tag = Tag.Minus
+                        '*' => tag = Tag.Star
+                        '/' => tag = Tag.Slash
+                        '%' => tag = Tag.Percent
+                        '!' => tag = Tag.Bang
+                        '&' => tag = Tag.Amp
+                        '|' => tag = Tag.Pipe
+                        '^' => tag = Tag.Caret
+                        '~' => tag = Tag.Tilde
+                        '?' => tag = Tag.Question
+                        ';' => tag = Tag.Semicolon
+                        '#' => tag = Tag.Hash
+                        _ => {
+                            for i < text.len() && (text[i] & 0xc0) == 0x80 {
+                                i += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tokens->push(Token{ tag: tag, start: u32(start), end: u32(i) })
+    }
+}
+
+fn two_char_tag(c: u8, next: u8) ?Tag {
+    match c {
+        ':' => {
+            if next == ':' {
+                return Tag.ColonColon
+            }
+        }
+        '=' => {
+            if next == '=' {
+                return Tag.EqualEqual
+            }
+            if next == '>' {
+                return Tag.FatArrow
+            }
+        }
+        '!' => {
+            if next == '=' {
+                return Tag.BangEqual
+            }
+        }
+        '<' => {
+            if next == '=' {
+                return Tag.LessEqual
+            }
+            if next == '<' {
+                return Tag.LessLess
+            }
+        }
+        '>' => {
+            if next == '=' {
+                return Tag.GreaterEqual
+            }
+        }
+        '&' => {
+            if next == '&' {
+                return Tag.AmpAmp
+            }
+            if next == '=' {
+                return Tag.AmpEqual
+            }
+        }
+        '|' => {
+            if next == '|' {
+                return Tag.PipePipe
+            }
+            if next == '=' {
+                return Tag.PipeEqual
+            }
+        }
+        '^' => {
+            if next == '=' {
+                return Tag.CaretEqual
+            }
+        }
+        '+' => {
+            if next == '+' {
+                return Tag.PlusPlus
+            }
+            if next == '=' {
+                return Tag.PlusEqual
+            }
+            if next == '%' {
+                return Tag.PlusPercent
+            }
+        }
+        '-' => {
+            if next == '-' {
+                return Tag.MinusMinus
+            }
+            if next == '=' {
+                return Tag.MinusEqual
+            }
+            if next == '>' {
+                return Tag.Arrow
+            }
+            if next == '%' {
+                return Tag.MinusPercent
+            }
+        }
+        '*' => {
+            if next == '*' {
+                return Tag.StarStar
+            }
+            if next == '=' {
+                return Tag.StarEqual
+            }
+            if next == '%' {
+                return Tag.StarPercent
+            }
+        }
+        '/' => {
+            if next == '=' {
+                return Tag.SlashEqual
+            }
+        }
+        '%' => {
+            if next == '=' {
+                return Tag.PercentEqual
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn has_prefix(text: String) bool {
+    return (
+        text.len() >= 2
+        && text[0] == '0'
+        && ascii::is_letter(text[1])
+        && text[1] != 'e'
+        && text[1] != 'E'
+    )
+}
+
+pub enum FloatLiteral implements std::Equality {
+    /// The literal with each `_` taken out.
+    Digits {
+        digits: String,
+    },
+    /// `0x1.8p3` or `0b1.1`: there are no hex, octal or binary floats.
+    Prefixed,
+    /// The integer part starts with `0`, as in `07.5`.
+    LeadingZero,
+    /// `1E5`: the exponent letter is a lowercase `e`.
+    UpperE,
+    /// A type suffix, as in `1.5f32`: the payload is the text before it.
+    Suffix {
+        suffix: String,
+    },
+    Malformed,
+}
+
+/// Reads a float token: digits, then a fraction, exponent or both. `_` sits between digits.
+pub fn parse_float(text: String) FloatLiteral {
+    if has_prefix(text) {
+        return FloatLiteral.Prefixed
+    }
+    let suffixes: [_]String = ["_f32", "_f64", "f32", "f64", "f", "F"]
+    for suffix in suffixes {
+        if !text.ends_with(suffix) {
+            continue
+        }
+        let rest: String = text[..<(text.len() - suffix.len())]
+        let parsed: FloatLiteral = parse_float(rest)
+        match parsed {
+            FloatLiteral.Digits => return FloatLiteral.Suffix{ suffix: rest.clone() }
+            _ => {}
+        }
+    }
+    var out = ""
+    var i: usize = 0
+    if !digits(text, mut i, mut out) {
+        return FloatLiteral.Malformed
+    }
+    let int_end: usize = i
+    if text.get(i) == '.' {
+        out->append(".")
+        i += 1
+        if !digits(text, mut i, mut out) {
+            return FloatLiteral.Malformed
+        }
+    }
+    let upper: bool
+    if i < text.len() && (text[i] == 'e' || text[i] == 'E') {
+        upper = text[i] == 'E'
+        out->append("e")
+        i += 1
+        if i < text.len() && (text[i] == '+' || text[i] == '-') {
+            out->push(text[i])
+            i += 1
+        }
+        if !digits(text, mut i, mut out) {
+            return FloatLiteral.Malformed
+        }
+    } else {
+        upper = false
+    }
+    if i != text.len() {
+        return FloatLiteral.Malformed
+    }
+    if int_end > 1 && text[0] == '0' {
+        return FloatLiteral.LeadingZero
+    }
+    if upper {
+        return FloatLiteral.UpperE
+    }
+    return FloatLiteral.Digits{ digits: own out }
+}
+
+fn digits(text: String, at: mut usize, out: mut String) bool {
+    let begin: usize = at
+    for at < text.len() && (ascii::is_digit(text[at]) || text[at] == '_') {
+        if text[at] == '_' {
+            if at == begin || at + 1 >= text.len() || !ascii::is_digit(text[at + 1]) {
+                return false
+            }
+        } else {
+            out->push(text[at])
+        }
+        at.* += 1
+    }
+    return at > begin
+}
+
+pub struct SpanUnit {
+    pub name: String,
+    pub ns: u64,
+}
+
+/// The units of a span literal, largest first, with their nanoseconds.
+pub fn span_units() [6]SpanUnit {
+    return [
+        SpanUnit{ name: "h", ns: 3_600_000_000_000 },
+        SpanUnit{ name: "min", ns: 60_000_000_000 },
+        SpanUnit{ name: "s", ns: 1_000_000_000 },
+        SpanUnit{ name: "ms", ns: 1_000_000 },
+        SpanUnit{ name: "us", ns: 1_000 },
+        SpanUnit{ name: "ns", ns: 1 },
+    ]
+}
+
+pub enum SpanLiteral implements std::Equality {
+    /// The span in nanoseconds.
+    Nanos {
+        nanos: u64,
+    },
+    /// More nanoseconds than a `u64` holds.
+    TooLong,
+    /// Not a whole decimal number followed by a span unit.
+    None,
+}
+
+/// Reads a whole decimal number (`_` between digits allowed) followed by its unit, as in `1_500ms`.
+pub fn span_literal(text: String) SpanLiteral {
+    let end: ?usize = index_of_none(text, "0123456789_")
+    if end == null || end == 0 {
+        return SpanLiteral.None
+    }
+    var unit: u64 = 0
+    for u in span_units() {
+        if text[end..] == u.name {
+            unit = u.ns
+            break
+        }
+    }
+    if unit == 0 {
+        return SpanLiteral.None
+    }
+    let parsed: IntLiteral = parse_int(text[..<end])
+    match parsed {
+        IntLiteral.Value => {
+            let ns: ?u64 = math::checked_mul(parsed.value, unit)
+            if ns == null {
+                return SpanLiteral.TooLong
+            }
+            return SpanLiteral.Nanos{ nanos: ns }
+        }
+        IntLiteral.TooLarge => return SpanLiteral.TooLong
+        IntLiteral.LeadingZero, IntLiteral.Malformed => return SpanLiteral.None
+    }
+}
+
+/// Writes the span in the largest unit that holds it whole, such as `1500ms`, `2min` or `-5s`.
+pub fn span_text(nanos: i64) String {
+    if nanos == 0 {
+        return "0s"
+    }
+    for u in span_units() {
+        let ns = i64(u.ns)
+        if nanos % ns == 0 {
+            return "${nanos / ns}${u.name}"
+        }
+    }
+    panic("span units must include nanoseconds")
+}
+
+/// Converts another language's span literal (`1.5s`, `2m`, `5sec`, `1d`) to Kova's spelling.
+/// Null if it isn't such a literal, doesn't fit, or is not a whole number of nanoseconds.
+pub fn span_fix(text: String) ?String {
+    let units: [11]SpanUnit = [
+        SpanUnit{ name: "ns", ns: 1 },
+        SpanUnit{ name: "us", ns: 1_000 },
+        SpanUnit{ name: "ms", ns: 1_000_000 },
+        SpanUnit{ name: "s", ns: 1_000_000_000 },
+        SpanUnit{ name: "sec", ns: 1_000_000_000 },
+        SpanUnit{ name: "m", ns: 60_000_000_000 },
+        SpanUnit{ name: "min", ns: 60_000_000_000 },
+        SpanUnit{ name: "h", ns: 3_600_000_000_000 },
+        SpanUnit{ name: "d", ns: 86_400_000_000_000 },
+        SpanUnit{ name: "day", ns: 86_400_000_000_000 },
+        SpanUnit{ name: "days", ns: 86_400_000_000_000 },
+    ]
+    let end: ?usize = index_of_none(text, "0123456789_.")
+    if end == null {
+        return null
+    }
+    var unit: u64 = 0
+    for u in units {
+        if text[end..] == u.name {
+            unit = u.ns
+            break
+        }
+    }
+    if unit == 0 {
+        return null
+    }
+    let number: String = text[..<end]
+    let dot: usize = number.index_of(".") ?? number.len()
+    let fraction_start: usize = math::min(dot + 1, number.len())
+    let fraction: String = number[fraction_start..]
+    if dot == 0 || fraction.len() > 18 || (dot < number.len() && fraction.len() == 0) {
+        return null
+    }
+    let whole: ?u64 = parse_unsigned(number[..<dot], 10)
+    if whole == null {
+        return null
+    }
+    let part: u64
+    if fraction.len() > 0 {
+        let parsed: ?u64 = parse_unsigned(fraction, 10)
+        if parsed == null {
+            return null
+        }
+        part = parsed
+    } else {
+        part = 0
+    }
+    var scale: u64 = 1
+    for _ in 0..<fraction.len() {
+        scale *= 10
+    }
+    // Reduce unit/scale first: the product of the unreduced fraction needs a wider integer.
+    let divisor: u64 = gcd(unit, scale)
+    scale /= divisor
+    if part % scale != 0 {
+        return null
+    }
+    let whole_ns: ?u64 = math::checked_mul(whole, unit)
+    if whole_ns == null {
+        return null
+    }
+    let ns: ?u64 = math::checked_add(whole_ns, (part / scale) * (unit / divisor))
+    if ns == null || ns > u64(i64.MAX) {
+        return null
+    }
+    return span_text(i64(ns))
+}
+
+fn gcd(a: u64, b: u64) u64 {
+    var x: u64 = a
+    var y: u64 = b
+    for y != 0 {
+        let rest: u64 = x % y
+        x = y
+        y = rest
+    }
+    return x
+}
+
+/// Whether the span literal counts days, which are not always 24 hours on a calendar.
+pub fn span_in_days(text: String) bool {
+    let end: ?usize = index_of_none(text, "0123456789_.")
+    if end == null {
+        return false
+    }
+    let unit: String = text[end..]
+    return unit == "d" || unit == "day" || unit == "days"
+}
+
+fn index_of_none(text: String, allowed: String) ?usize {
+    let bytes: []u8 = allowed
+    for i, c in text.bytes() {
+        if !bytes.contains(c) {
+            return i
+        }
+    }
+    return null
+}
+
+pub enum IntLiteral implements std::Equality {
+    Value {
+        value: u64,
+    },
+    /// Bigger than any integer type holds.
+    TooLarge,
+    /// A decimal literal that starts with `0`, as C's octal does.
+    LeadingZero,
+    Malformed,
+}
+
+/// The base named by `0x`, `0o` or `0b`; otherwise 10.
+pub fn int_base(text: String) u8 {
+    if text.len() < 2 || text[0] != '0' {
+        return 10
+    }
+    match text[1] {
+        'x' => return 16
+        'o' => return 8
+        'b' => return 2
+        _ => return 10
+    }
+}
+
+/// The whole opening quote run for a fence of three or more, otherwise one.
+pub fn quote_width(text: String, open: usize) usize {
+    if !text[open..].starts_with("\"\"\"") {
+        return 1
+    }
+    return 3 + quote_run(text, open + 3)
+}
+
+fn quote_run(text: String, start: usize) usize {
+    var end: usize = start
+    for end < text.len() && text[end] == '"' {
+        end += 1
+    }
+    return end - start
+}
+
+fn escape_width(text: String, at: usize) usize {
+    if at + 1 < text.len() && text[at + 1] != '\n' {
+        return 2
+    }
+    return 1
+}
+
+fn opens_value(text: String, at: usize) bool {
+    return at + 1 < text.len() && text[at] == '$' && text[at + 1] == '{'
+}
+
+/// The index after a closed string whose first quote is at `open`, including raw strings.
+/// Only fenced text can cross a newline.
+pub fn string_end(text: String, open: usize) ?usize {
+    let raw: ?Raw = raw_at_quote(text, open)
+    if raw != null {
+        if raw.close != null {
+            return raw.end
+        }
+        return null
+    }
+    let fence: usize = quote_width(text, open)
+    let scanned: StringScan = scan_string(text, open + fence, fence, true)
+    if scanned.closed {
+        return scanned.end
+    }
+    return null
+}
+
+fn raw_at_quote(text: String, open: usize) ?Raw {
+    var r: usize = open
+    for r > 0 && text[r - 1] == '#' {
+        r -= 1
+    }
+    if r > 0 {
+        return raw_string(text, r - 1)
+    }
+    return null
+}
+
+struct StringScan {
+    end: usize,
+    closed: bool,
+    value: bool = false,
+}
+
+fn scan_string(text: String, body: usize, fence: usize, interpolation: bool) StringScan {
+    var i: usize = body
+    var scan = ValueScan{ .. }
+    for {
+        let scanned: StringScan = scan_string_text(text, i, fence, interpolation)
+        if !scanned.value {
+            return scanned
+        }
+        let close: ?usize = scan_value(text, scanned.end + 2, mut scan, false)
+        if close == null {
+            return StringScan{ end: scanned.end, closed: false, .. }
+        }
+        i = close + 1
+    }
+}
+
+fn scan_string_text(text: String, body: usize, fence: usize, interpolation: bool) StringScan {
+    var i: usize = body
+    for i < text.len() {
+        match text[i] {
+            '\n' => {
+                if fence == 1 {
+                    break
+                }
+                i += 1
+            }
+            '"' => {
+                if fence == 1 {
+                    return StringScan{ end: i + 1, closed: true, .. }
+                }
+                let n: usize = quote_run(text, i)
+                if n >= fence {
+                    return StringScan{ end: i + n, closed: true, .. }
+                }
+                i += n
+            }
+            '\\' => i += escape_width(text, i)
+            '$' => {
+                if interpolation && opens_value(text, i) {
+                    return StringScan{ end: i, closed: false, value: true }
+                }
+                i += 1
+            }
+            _ => i += 1
+        }
+    }
+    return StringScan{ end: i, closed: false, .. }
+}
+
+/// A raw string with no escapes or interpolation. The `#`s after `r` and after the closing
+/// quotes protect any shorter closing fence in the text.
+pub struct Raw {
+    /// The number of `#`s after the `r`.
+    pub hashes: usize,
+    /// 1 for one line, 3 for a fenced string.
+    pub quotes: usize,
+    /// Where the text starts, after the opening fence.
+    pub body: usize,
+    /// Where the closing fence starts, null if no fence closes the string.
+    pub close: ?usize,
+    /// The index after the closing fence, or where reading stopped.
+    pub end: usize,
+}
+
+pub const RAW_PREFIX: String = "r"
+pub const RAW_HASH: String = "#"
+
+struct RawOpening {
+    hashes: usize,
+    quotes: usize,
+    body: usize,
+}
+
+fn raw_opening(text: String, open: usize) ?RawOpening {
+    if text[open] != RAW_PREFIX[0] || (open > 0 && is_ident_char(text[open - 1])) {
+        return null
+    }
+    var quote: usize = open + 1
+    for quote < text.len() && text[quote] == RAW_HASH[0] {
+        quote += 1
+    }
+    if quote == text.len() || text[quote] != '"' {
+        return null
+    }
+    let hashes: usize = quote - open - 1
+    let quotes: usize
+    if text[quote..].starts_with("\"\"\"") {
+        quotes = 3
+    } else {
+        quotes = 1
+    }
+    return RawOpening{ hashes: hashes, quotes: quotes, body: quote + quotes }
+}
+
+/// The raw string beginning at `text[open]`, if its `r` is not part of a preceding name.
+pub fn raw_string(text: String, open: usize) ?Raw {
+    let head: ?RawOpening = raw_opening(text, open)
+    if head == null {
+        return null
+    }
+    let hashes: usize = head.hashes
+    let quotes: usize = head.quotes
+    let body: usize = head.body
+    var i: usize = body
+    for i < text.len() {
+        let c: u8 = text[i]
+        if c == '\n' && quotes == 1 {
+            break
+        }
+        if c == '"' && closes_raw(text[i..], quotes, hashes) {
+            return Raw{
+                hashes: hashes,
+                quotes: quotes,
+                body: body,
+                close: i,
+                end: i + quotes + hashes,
+            }
+        }
+        i += 1
+    }
+    return Raw{ hashes: hashes, quotes: quotes, body: body, close: null, end: i }
+}
+
+fn raw_closing(token: String, head: RawOpening) usize {
+    let tail: usize = head.quotes + head.hashes
+    if tail > token.len() - head.body {
+        panic("expected a closed raw string")
+    }
+    let close: usize = token.len() - tail
+    if !closes_raw(token[close..], head.quotes, head.hashes) {
+        panic("expected a closed raw string")
+    }
+    return close
+}
+
+fn closes_raw(text: String, quotes: usize, hashes: usize) bool {
+    if text.len() < quotes + hashes {
+        return false
+    }
+    for i in 0..<quotes {
+        if text[i] != '"' {
+            return false
+        }
+    }
+    for i in quotes..<(quotes + hashes) {
+        if text[i] != RAW_HASH[0] {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether a string token uses raw spelling.
+pub fn is_raw(token: String) bool {
+    return token[0] == RAW_PREFIX[0]
+}
+
+/// The fewest `#`s needed to fence `text`: one more than any run after `quotes` quotes,
+/// or zero where there is no such quote run.
+pub fn raw_hashes(text: String, quotes: usize) usize {
+    var need: usize = 0
+    var i: usize = 0
+    for i + quotes <= text.len() {
+        if (quotes == 0 || text[i] == '"') && closes_raw(text[i..], quotes, 0) {
+            var run: usize = 0
+            for i + quotes + run < text.len() && text[i + quotes + run] == RAW_HASH[0] {
+                run += 1
+            }
+            need = math::max(need, run + 1)
+        }
+        i += 1
+    }
+    return need
+}
+
+/// The raw string token with the fewest `#`s needed to fence its text.
+pub fn fewest_hashes(token: String) String {
+    let reduced: ?String = fewer_hashes(token)
+    if reduced == null {
+        return token.clone()
+    }
+    return reduced
+}
+
+/// A shorter raw fence, or null when the token already uses the fewest hashes.
+pub fn fewer_hashes(token: String) ?String {
+    let raw: ?RawOpening = raw_opening(token, 0)
+    if raw == null {
+        panic("expected a raw string")
+    }
+    let close: usize = raw_closing(token, raw)
+    if raw.hashes == 0 {
+        return null
+    }
+    let text: String = token[raw.body..<close]
+    let need: usize = raw_hashes(text, raw.quotes)
+    if need >= raw.hashes {
+        return null
+    }
+    var out: String = RAW_PREFIX.clone()
+    out->append(RAW_HASH.repeat(need))
+    out->append(token[(1 + raw.hashes)..<(token.len() - raw.hashes)])
+    out->append(RAW_HASH.repeat(need))
+    return out
+}
+
+/// The closing fence of a possibly unclosed string token: `"`, `""""` or `"#`, for example.
+pub fn closing_fence(token: String) String {
+    let raw: ?RawOpening = raw_opening(token, 0)
+    if raw == null {
+        return token[..<quote_width(token, 0)].clone()
+    }
+    var out: String = "\"".repeat(raw.quotes)
+    out->append(RAW_HASH.repeat(raw.hashes))
+    return out
+}
+
+/// Bounds of another language's string, for parser recovery only.
+pub fn foreign_string(text: String, open: usize) ?ForeignString {
+    let c: u8 = text[open]
+    if c != 'f' && c != '`' {
+        return null
+    }
+    if c != '`' && open > 0 && is_ident_char(text[open - 1]) {
+        return null
+    }
+    let quote: usize = open + 1
+    if c == 'f' {
+        if quote == text.len() || text[quote] != '"' {
+            return null
+        }
+        let fence: usize = quote_width(text, quote)
+        let found: StringScan = scan_string(text, quote + fence, fence, false)
+        let close: ?usize
+        if found.closed {
+            close = found.end - fence
+        } else {
+            close = null
+        }
+        return ForeignString{
+            kind: ForeignStringKind.Python,
+            start: quote + fence,
+            close: close,
+            end: found.end,
+        }
+    }
+    let close: ?usize = index_byte(text, quote, '`')
+    let end: usize
+    if close != null {
+        end = close + 1
+    } else {
+        end = text.len()
+    }
+    return ForeignString{ kind: ForeignStringKind.Backquote, start: quote, close: close, end: end }
+}
+
+pub enum ForeignStringKind implements std::Equality {
+    Python,
+    Backquote,
+}
+
+pub struct ForeignString {
+    pub kind: ForeignStringKind,
+    pub start: usize,
+    pub close: ?usize,
+    pub end: usize,
+}
+
+pub const MAX_STRAYS: usize = 8
+
+/// Observations from `value_end` for the parser.
+pub struct ValueScan {
+    /// The first colon that starts options, outside nested delimiters and `::`.
+    pub colon: ?usize = null,
+    /// The first `MAX_STRAYS` backslashes outside nested literals.
+    pub strays: [MAX_STRAYS]u32 = [0, 0, 0, 0, 0, 0, 0, 0],
+    pub n_strays: usize = 0,
+    /// Offset of a nested Kova string spanning lines, bounded before it is diagnosed.
+    pub multiline_literal: ?u32 = null,
+}
+
+/// The recorded offsets, excluding the unused scratch slots.
+pub fn (s: ValueScan).found() []u32 in s {
+    return s.strays[..<s.n_strays]
+}
+
+/// Finds the `}` closing the interpolation value at `from`, or null at a newline outside a
+/// literal or at end of input. Skips nested literals and delimiters; after the options colon the
+/// next `}` closes the value. A quote in the options can be a fill, not a literal.
+pub fn value_end(text: String, from: usize, scan: mut ValueScan) ?usize {
+    return scan_value(text, from, mut scan, true)
+}
+
+struct ValueFrame {
+    depth: usize,
+    open: usize,
+    fence: usize,
+}
+
+fn scan_value(text: String, from: usize, scan: mut ValueScan, record: bool) ?usize {
+    // Save the suspended value and its string on the heap instead of switching thread stacks.
+    var frames = List<ValueFrame>.new()
+    var depth: usize = 0
+    var open: usize = 0
+    var fence: usize = 0
+    var i: usize = from
+    for i < text.len() {
+        if fence != 0 {
+            let scanned: StringScan = scan_string_text(text, i, fence, true)
+            if scanned.closed {
+                if (
+                    record
+                    && frames.len() == 0
+                    && scan.multiline_literal == null
+                    && index_byte(text[..<scanned.end], open, '\n') != null
+                ) {
+                    scan.multiline_literal = u32(open)
+                }
+                i = scanned.end
+                fence = 0
+            } else if scanned.value {
+                frames->push(ValueFrame{ depth: depth, open: open, fence: fence })
+                depth = 0
+                fence = 0
+                i = scanned.end + 2
+            } else {
+                return null
+            }
+            continue
+        }
+        match text[i] {
+            '\n' => return null
+            '\\' => {
+                if record && frames.len() == 0 && scan.n_strays < MAX_STRAYS {
+                    scan.strays[scan.n_strays] = u32(i)
+                    scan.n_strays += 1
+                }
+                i += escape_width(text, i)
+            }
+            '"' => {
+                let raw: ?Raw = raw_at_quote(text, i)
+                if raw != null {
+                    if raw.close == null {
+                        return null
+                    }
+                    if (
+                        record
+                        && frames.len() == 0
+                        && scan.multiline_literal == null
+                        && index_byte(text[..<raw.end], i, '\n') != null
+                    ) {
+                        scan.multiline_literal = u32(i)
+                    }
+                    i = raw.end
+                } else {
+                    open = i
+                    fence = quote_width(text, i)
+                    i += fence
+                }
+            }
+            'r', 'f', '`' => {
+                let raw: ?Raw = raw_string(text, i)
+                if raw != null {
+                    if raw.close == null {
+                        return null
+                    }
+                    if (
+                        record
+                        && frames.len() == 0
+                        && scan.multiline_literal == null
+                        && raw.quotes == 3
+                    ) {
+                        scan.multiline_literal = u32(i)
+                    }
+                    i = raw.end
+                } else {
+                    let foreign: ?ForeignString = foreign_string(text, i)
+                    if foreign != null {
+                        if foreign.close == null {
+                            return null
+                        }
+                        i = foreign.end
+                    } else {
+                        i += 1
+                    }
+                }
+            }
+            '\'' => i = char_end(text, i) ?? (i + 1)
+            '{', '(', '[' => {
+                depth += 1
+                i += 1
+            }
+            ')', ']' => {
+                if depth > 0 {
+                    depth -= 1
+                }
+                i += 1
+            }
+            '}' => {
+                if depth == 0 {
+                    let frame: ?ValueFrame = frames->pop()
+                    if frame == null {
+                        return i
+                    }
+                    open = frame.open
+                    fence = frame.fence
+                    depth = frame.depth
+                } else {
+                    depth -= 1
+                }
+                i += 1
+            }
+            ':' => {
+                if text.get(i + 1) == ':' {
+                    i += 2
+                } else if depth == 0 {
+                    if record && frames.len() == 0 {
+                        scan.colon = i
+                    }
+                    for i < text.len() && text[i] != '\n' && text[i] != '}' {
+                        i += 1
+                    }
+                    if i == text.len() || text[i] != '}' {
+                        return null
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            _ => i += 1
+        }
+    }
+    return null
+}
+
+fn char_end(text: String, open: usize) ?usize {
+    var j: usize = open + 1
+    if j >= text.len() || text[j] == '\n' || text[j] == '\'' {
+        return null
+    }
+    if text[j] == '\\' {
+        if j + 1 >= text.len() || text[j + 1] == '\n' {
+            return null
+        }
+        if text[j + 1] == 'x' {
+            j += 4
+        } else {
+            j += 2
+        }
+    } else {
+        j += utf8_width(text[j]) ?? 1
+    }
+    if j < text.len() && text[j] == '\'' {
+        return j + 1
+    }
+    return null
+}
+
+fn utf8_width(c: u8) ?usize {
+    match c {
+        0..=0x7f => return 1
+        0xc0..=0xdf => return 2
+        0xe0..=0xef => return 3
+        0xf0..=0xf7 => return 4
+        _ => return null
+    }
+}
+
+/// Reads an integer in decimal, hex, octal or binary, allowing `_` between digits.
+pub fn parse_int(text: String) IntLiteral {
+    let base: u8 = int_base(text)
+    let start: usize
+    if base != 10 {
+        start = 2
+    } else {
+        start = 0
+    }
+    let body: String = text[start..]
+    if body.len() == 0 || body[0] == '_' || body[body.len() - 1] == '_' {
+        return IntLiteral.Malformed
+    }
+    var value: u64 = 0
+    var too_large = false
+    var prev_underscore = false
+    for c in body.bytes() {
+        if c == '_' {
+            if prev_underscore {
+                return IntLiteral.Malformed
+            }
+            prev_underscore = true
+            continue
+        }
+        prev_underscore = false
+        let d: ?u8 = char_to_digit(c, base)
+        if d == null {
+            return IntLiteral.Malformed
+        }
+        if (
+            math::checked_mul(value, u64(base)) == null
+            || math::checked_add(value *% u64(base), u64(d)) == null
+        ) {
+            too_large = true
+        }
+        value = value *% u64(base) +% u64(d)
+    }
+    if base == 10 && body.len() > 1 && body[0] == '0' {
+        return IntLiteral.LeadingZero
+    }
+    if too_large {
+        return IntLiteral.TooLarge
+    }
+    return IntLiteral.Value{ value: value }
+}
+
+fn char_to_digit(c: u8, base: u8) ?u8 {
+    let digit: u8
+    match c {
+        '0'..='9' => digit = c - '0'
+        'a'..='f' => digit = c - 'a' + 10
+        'A'..='F' => digit = c - 'A' + 10
+        _ => return null
+    }
+    if digit >= base {
+        return null
+    }
+    return digit
+}
+
+fn parse_unsigned(text: String, base: u8) ?u64 {
+    let start: usize
+    if text.len() > 0 && (text[0] == '+' || text[0] == '-') {
+        start = 1
+    } else {
+        start = 0
+    }
+    if start == text.len() || text[start] == '_' || text[text.len() - 1] == '_' {
+        return null
+    }
+    var value: u64 = 0
+    for c in text[start..].bytes() {
+        if c != '_' {
+            let d: ?u8 = char_to_digit(c, base)
+            if d == null {
+                return null
+            }
+            let multiplied: ?u64 = math::checked_mul(value, u64(base))
+            if multiplied == null {
+                return null
+            }
+            let added: ?u64 = math::checked_add(multiplied, u64(d))
+            if added == null {
+                return null
+            }
+            value = added
+        }
+    }
+    if start == 1 && text[0] == '-' && value != 0 {
+        return null
+    }
+    return value
+}
+
+fn index_byte(text: String, from: usize, byte: u8) ?usize {
+    let offset: ?usize = text[from..].bytes().index_of(byte)
+    if offset != null {
+        return from + offset
+    }
+    return null
+}
+
+pub enum StringLiteral implements std::Equality {
+    /// The bytes the literal stands for.
+    Bytes {
+        bytes: String,
+    },
+    /// The offset and length read as an invalid escape.
+    BadEscape {
+        at: u32,
+        len: u32,
+    },
+    /// The offset of a `${` that starts an interpolation.
+    Interpolation {
+        at: u32,
+    },
+    BadLayout {
+        layout: LayoutError,
+    },
+}
+
+pub struct StringLayout {
+    pub start: usize,
+    pub end: usize,
+    /// The closing line's prefix, null for an inline literal.
+    pub indent: ?String = null,
+}
+
+pub enum LayoutErrorKind implements std::Equality {
+    Opening,
+    Closing,
+    Indent,
+    Quotes,
+    /// `r"""…"""` on one line, which a raw string writes `r"…"`.
+    RawInline,
+}
+
+pub struct LayoutError implements std::Equality {
+    pub kind: LayoutErrorKind,
+    /// Location of the error and, where available, the range of the edit.
+    pub at: usize,
+    pub end: usize = 0,
+    pub indent: String,
+}
+
+pub enum LayoutOrError {
+    Layout {
+        layout: StringLayout,
+    },
+    Invalid {
+        invalid: LayoutError,
+    },
+}
+
+/// Validates the fences and the exact byte prefix of each line before decoding text.
+pub fn string_layout(token: String) LayoutOrError {
+    let raw: ?RawOpening = raw_opening(token, 0)
+    if raw != null {
+        let close: usize = raw_closing(token, raw)
+        if raw.quotes == 1 {
+            return LayoutOrError.Layout{ layout: StringLayout{ start: raw.body, end: close, .. } }
+        }
+        if index_byte(token, raw.body, '\n') == null {
+            return LayoutOrError.Invalid{
+                invalid: LayoutError{
+                    kind: LayoutErrorKind.RawInline,
+                    at: 0,
+                    end: token.len(),
+                    indent: "",
+                },
+            }
+        }
+        return lines_layout(token, raw.body, close)
+    }
+    let fence: usize = quote_width(token, 0)
+    let close: usize = token.len() - fence
+    if fence == 1 {
+        return LayoutOrError.Layout{ layout: StringLayout{ start: fence, end: close, .. } }
+    }
+    var run: usize = close
+    for run > fence && token[run - 1] == '"' {
+        run -= 1
+    }
+    var slash: usize = run
+    for slash > fence && token[slash - 1] == '\\' {
+        slash -= 1
+    }
+    run += (run - slash) % 2
+    if close - run >= fence {
+        return LayoutOrError.Invalid{
+            invalid: LayoutError{ kind: LayoutErrorKind.Quotes, at: run, end: close, indent: "" },
+        }
+    }
+    if index_byte(token, fence, '\n') == null {
+        return LayoutOrError.Layout{ layout: StringLayout{ start: fence, end: close, .. } }
+    }
+    return lines_layout(token, fence, close)
+}
+
+fn lines_layout(token: String, fence: usize, close: usize) LayoutOrError {
+    let opening_lf: ?usize = index_byte(token, fence, '\n')
+    let last: ?usize = token.last_index_of("\n")
+    if opening_lf == null || last == null {
+        panic("expected a multiline string")
+    }
+    let closing_line: String = token[(last + 1)..<close]
+    let indent: String = closing_line[..<indent_width(closing_line)]
+    if before_line_end(token, opening_lf) != fence {
+        return LayoutOrError.Invalid{
+            invalid: LayoutError{
+                kind: LayoutErrorKind.Opening,
+                at: fence,
+                indent: indent.clone(),
+                ..
+            },
+        }
+    }
+    if indent.len() != closing_line.len() {
+        return LayoutOrError.Invalid{
+            invalid: LayoutError{
+                kind: LayoutErrorKind.Closing,
+                at: close,
+                indent: indent.clone(),
+                ..
+            },
+        }
+    }
+    let start: usize = opening_lf + 1
+    let end: usize
+    if opening_lf == last {
+        end = start
+    } else {
+        end = before_line_end(token, last)
+    }
+    if opening_lf != last && indent.len() > 0 {
+        var line: usize = start
+        for line < end {
+            let lf: ?usize = index_byte(token[..<end], line, '\n')
+            let line_end: usize
+            if lf != null {
+                line_end = before_line_end(token, lf)
+            } else {
+                line_end = end
+            }
+            let text: String = token[line..<line_end]
+            if string_line_prefix(text, indent) == null {
+                let spaces: usize = indent_width(text)
+                return LayoutOrError.Invalid{
+                    invalid: LayoutError{
+                        kind: LayoutErrorKind.Indent,
+                        at: line,
+                        end: line + math::min(spaces, indent.len()),
+                        indent: indent.clone(),
+                    },
+                }
+            }
+            if lf == null {
+                break
+            }
+            line = lf + 1
+        }
+    }
+    return LayoutOrError.Layout{
+        layout: StringLayout{ start: start, end: end, indent: indent.clone() },
+    }
+}
+
+fn indent_width(line: String) usize {
+    var end: usize = 0
+    for end < line.len() && (line[end] == ' ' || line[end] == '\t') {
+        end += 1
+    }
+    return end
+}
+
+/// Bytes to strip before a line's ending. A blank line without the exact prefix is empty;
+/// whitespace after a matching prefix is data.
+pub fn string_line_prefix(line: String, indent: String) ?usize {
+    if indent.len() == 0 || line.starts_with(indent) {
+        return indent.len()
+    }
+    if indent_width(line) == line.len() {
+        return line.len()
+    }
+    return null
+}
+
+fn before_line_end(token: String, lf: usize) usize {
+    if lf > 0 && token[lf - 1] == '\r' {
+        return lf - 1
+    }
+    return lf
+}
+
+/// Strips layout from a test label but preserves escapes and `${` as written.
+pub fn string_label(token: String, layout: StringLayout) String {
+    let indent: ?String = layout.indent
+    if indent == null {
+        return token[layout.start..<layout.end].clone()
+    }
+    var out = ""
+    var line: usize = layout.start
+    for line < layout.end {
+        let lf: ?usize = index_byte(token[..<layout.end], line, '\n')
+        let line_end: usize
+        if lf != null {
+            line_end = before_line_end(token, lf)
+        } else {
+            line_end = layout.end
+        }
+        let text: String = token[line..<line_end]
+        let width: ?usize = string_line_prefix(text, indent)
+        if width == null {
+            panic("expected valid string indentation")
+        }
+        out->append(text[width..])
+        if lf == null {
+            break
+        }
+        out->append("\n")
+        line = lf + 1
+    }
+    return out
+}
+
+/// Decodes a closed string token, fences included. The two quoted forms share escapes;
+/// raw strings preserve their bytes after stripping indentation.
+pub fn decode_string(token: String) StringLiteral {
+    let result: LayoutOrError = string_layout(token)
+    match result {
+        LayoutOrError.Invalid => return StringLiteral.BadLayout{ layout: own result.invalid }
+        LayoutOrError.Layout => {
+            let layout: StringLayout = result.layout
+            if is_raw(token) {
+                return StringLiteral.Bytes{ bytes: string_label(token, layout) }
+            }
+            return decode_text(token, layout.start, layout.end, layout.indent)
+        }
+    }
+}
+
+/// A part of a string literal, located by offsets into its token.
+pub enum Segment implements std::Equality {
+    /// Text whose escapes `decode_text` reads.
+    Text {
+        start: u32,
+        end: u32,
+    },
+    /// The bounds are inside `${…}`, with offsets of options and any stray backslashes.
+    Value {
+        start: u32,
+        end: u32,
+        colon: ?u32,
+        strays: List<u32>,
+        multiline_literal: ?u32,
+    },
+    /// The offset of `${` without a closing `}`.
+    Unclosed {
+        at: u32,
+    },
+}
+
+/// Splits a quoted token at its interpolations. `\${` is text. Empty text is omitted.
+pub fn split_string(token: String) List<Segment> {
+    var out = List<Segment>.new()
+    let result: LayoutOrError = string_layout(token)
+    let layout: StringLayout
+    match result {
+        LayoutOrError.Layout => layout = result.layout
+        LayoutOrError.Invalid => panic("expected valid string layout")
+    }
+    let end: u32 = u32(layout.end)
+    let body: String = token[..<usize(end)]
+    var start: u32 = u32(layout.start)
+    var i: u32 = start
+    for i < end {
+        if token[usize(i)] == '\\' {
+            i += u32(escape_width(body, usize(i)))
+            continue
+        }
+        if !opens_value(body, usize(i)) {
+            i += 1
+            continue
+        }
+        if i > start {
+            out->push(Segment.Text{ start: start, end: i })
+        }
+        var scan = ValueScan{ .. }
+        let close: ?usize = value_end(body, usize(i) + 2, mut scan)
+        if close == null {
+            out->push(Segment.Unclosed{ at: i })
+            return out
+        }
+        let colon: ?u32
+        if scan.colon != null {
+            colon = u32(scan.colon)
+        } else {
+            colon = null
+        }
+        let strays: List<u32> = scan.found().clone()
+        out->push(
+            Segment.Value{
+                start: i + 2,
+                end: u32(close),
+                colon: colon,
+                strays: own strays,
+                multiline_literal: scan.multiline_literal,
+            },
+        )
+        i = u32(close + 1)
+        start = i
+    }
+    if i > start {
+        out->push(Segment.Text{ start: start, end: math::min(i, end) })
+    }
+    return out
+}
+
+/// Tokens of `text`, plus each string's interpolation code just after the string token, including
+/// nested interpolations. Every run ends in `Eof` so neighbour scans don't cross a run boundary.
+pub fn code_tokens(text: String) List<Token> {
+    var out = List<Token>.new()
+    append_code(text, 0, mut out)
+    return out
+}
+
+/// Appends the byte spans after `c::`, including in interpolations, in code token order.
+pub fn c_names(text: String, names: mut List<[2]u32>) {
+    let tokens: List<Token> = code_tokens(text)
+    for i, t in tokens {
+        if i + 2 >= tokens.len() || t.tag != Tag.Ident || tokens[i + 1].tag != Tag.ColonColon {
+            continue
+        }
+        if text[usize(t.start)..<usize(t.end)] != "c" {
+            continue
+        }
+        let name: Token = tokens[i + 2]
+        names->push([name.start, name.end])
+    }
+}
+
+fn append_code(code: String, base: u32, out: mut List<Token>) {
+    let lexed: Lexed = tokenize(code)
+    for t in lexed.tokens {
+        out->push(Token{ tag: t.tag, start: base + t.start, end: base + t.end })
+        if t.tag != Tag.String {
+            continue
+        }
+        let token: String = code[usize(t.start)..<usize(t.end)]
+        if is_raw(token) || !token.contains(r"${") {
+            continue
+        }
+        let result: LayoutOrError = string_layout(token)
+        match result {
+            LayoutOrError.Invalid => continue
+            LayoutOrError.Layout => {}
+        }
+        for s in split_string(token) {
+            match s {
+                Segment.Value => {
+                    append_code(
+                        token[usize(s.start)..<usize(s.colon ?? s.end)],
+                        base + t.start + s.start,
+                        mut out,
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Escapes outside interpolations in a quoted string's text.
+pub struct Escapes {
+    /// The token-relative offset and length of each bad escape.
+    pub bad: List<[2]u32>,
+    /// Whether any backslash starts a valid escape.
+    pub valid: bool,
+    pub interpolation: bool,
+}
+
+/// The escapes of a quoted string token with valid layout.
+pub fn escapes_of(token: String) Escapes {
+    let result: LayoutOrError = string_layout(token)
+    let indent: ?String
+    match result {
+        LayoutOrError.Layout => indent = result.layout.indent
+        LayoutOrError.Invalid => panic("expected valid string layout")
+    }
+    var bad = List<[2]u32>.new()
+    var starts: usize = 0
+    var interpolation = false
+    let segments: List<Segment> = split_string(token)
+    for seg in segments {
+        match seg {
+            Segment.Text => {
+                let end = usize(seg.end)
+                let body: String = token[..<end]
+                var k = usize(seg.start)
+                for k < end {
+                    if token[k] == '\\' {
+                        starts += 1
+                        k += escape_width(body, k)
+                    } else {
+                        k += 1
+                    }
+                }
+                var i = usize(seg.start)
+                for i < end {
+                    let decoded: StringLiteral = decode_text(token, i, end, indent)
+                    match decoded {
+                        StringLiteral.BadEscape => {
+                            bad->push([decoded.at, decoded.len])
+                            i = usize(decoded.at + decoded.len)
+                        }
+                        _ => break
+                    }
+                }
+            }
+            Segment.Value, Segment.Unclosed => interpolation = true
+        }
+    }
+    let valid: bool = starts > bad.len()
+    return Escapes{ bad: own bad, valid: valid, interpolation: interpolation }
+}
+
+/// Decodes the escapes in a string's text, with offsets relative to the original token.
+pub fn decode_text(token: String, start: usize, end: usize, indent: ?String) StringLiteral {
+    let body: String = token[..<end]
+    var out = ""
+    var i: usize = start
+    for i < body.len() {
+        if indent != null {
+            if indent.len() > 0 && i > 0 && body[i - 1] == '\n' {
+                if body[i..].starts_with(indent) {
+                    i += indent.len()
+                } else {
+                    let lf: ?usize = index_byte(body, i, '\n')
+                    let line_end: usize
+                    if lf != null {
+                        line_end = before_line_end(body, lf)
+                    } else {
+                        line_end = body.len()
+                    }
+                    let width: ?usize = string_line_prefix(body[i..<line_end], indent)
+                    if width == null {
+                        panic("expected valid string indentation")
+                    }
+                    i += width
+                }
+                if i == body.len() {
+                    break
+                }
+            }
+            if body[i] == '\r' && body.get(i + 1) == '\n' {
+                i += 1
+            }
+        }
+        let c: u8 = body[i]
+        if opens_value(body, i) {
+            return StringLiteral.Interpolation{ at: u32(i) }
+        }
+        if c != '\\' {
+            out->push(c)
+            i += 1
+            continue
+        }
+        let at = u32(i)
+        let e: u8 = body.get(i + 1) ?? 0
+        i += 2
+        match e {
+            'n' => out->append("\n")
+            'r' => out->append("\r")
+            't' => out->append("\t")
+            '0' => out->append("\0")
+            '\\', '"', '\'' => out->push(e)
+            '$' => {
+                if body.get(i) != '{' {
+                    return StringLiteral.BadEscape{ at: at, len: 2 }
+                }
+                out->append(r"${")
+                i += 1
+            }
+            'x' => {
+                if i + 2 > body.len() {
+                    return StringLiteral.BadEscape{ at: at, len: u32(body.len()) - at }
+                }
+                let byte: ?u64 = parse_unsigned(body[i..<(i + 2)], 16)
+                if byte == null {
+                    return StringLiteral.BadEscape{ at: at, len: 4 }
+                }
+                out->push(u8(byte))
+                i += 2
+            }
+            'u' => {
+                if body.get(i) != '{' {
+                    return StringLiteral.BadEscape{ at: at, len: 2 }
+                }
+                let brace: ?usize = index_byte(body, i, '}')
+                if brace == null {
+                    return StringLiteral.BadEscape{ at: at, len: 2 }
+                }
+                let len = u32(brace + 1) - at
+                let hex: String = body[(i + 1)..<brace]
+                if hex.len() == 0 || hex.len() > 6 {
+                    return StringLiteral.BadEscape{ at: at, len: len }
+                }
+                let cp: ?u64 = parse_unsigned(hex, 16)
+                if cp == null || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+                    return StringLiteral.BadEscape{ at: at, len: len }
+                }
+                utf8::push(mut out, u32(cp))
+                i = brace + 1
+            }
+            _ => {
+                var n: usize = 1
+                for i - 1 + n < body.len() && (body[i - 1 + n] & 0xc0) == 0x80 {
+                    n += 1
+                }
+                return StringLiteral.BadEscape{
+                    at: at,
+                    len: u32(1 + math::min(n, body.len() + 1 - i)),
+                }
+            }
+        }
+    }
+    return StringLiteral.Bytes{ bytes: own out }
+}
+
+pub enum CharLiteral implements std::Equality {
+    /// The one ASCII byte the literal stands for.
+    Byte {
+        byte: u8,
+    },
+    Empty,
+    /// The bytes of more than one character.
+    Several {
+        several: String,
+    },
+    /// A non-ASCII character or a byte escape above `\x7F`.
+    NotAscii {
+        not_ascii: String,
+    },
+    /// The offset and length read as an invalid escape.
+    BadEscape {
+        at: u32,
+        len: u32,
+    },
+}
+
+/// Reads a character token, quotes included: one ASCII character or byte escape.
+/// The string escapes `\u{…}` and `\${` are not character escapes.
+pub fn decode_char(token: String) CharLiteral {
+    let body: String = token[1..<(token.len() - 1)]
+    if body.len() == 0 {
+        return CharLiteral.Empty
+    }
+    var out = ""
+    var i: usize = 0
+    for i < body.len() {
+        let c: u8 = body[i]
+        if c != '\\' {
+            out->push(c)
+            i += 1
+            continue
+        }
+        let at = u32(i + 1)
+        let e: u8 = body.get(i + 1) ?? 0
+        i += 2
+        match e {
+            'n' => out->append("\n")
+            'r' => out->append("\r")
+            't' => out->append("\t")
+            '0' => out->append("\0")
+            '\\', '"', '\'' => out->push(e)
+            'x' => {
+                if i + 2 > body.len() {
+                    return CharLiteral.BadEscape{ at: at, len: u32(body.len() + 1) - at }
+                }
+                let byte: ?u64 = parse_unsigned(body[i..<(i + 2)], 16)
+                if byte == null {
+                    return CharLiteral.BadEscape{ at: at, len: 4 }
+                }
+                out->push(u8(byte))
+                i += 2
+            }
+            _ => {
+                var n: usize = 1
+                for i - 1 + n < body.len() && (body[i - 1 + n] & 0xc0) == 0x80 {
+                    n += 1
+                }
+                return CharLiteral.BadEscape{
+                    at: at,
+                    len: u32(1 + math::min(n, body.len() + 1 - i)),
+                }
+            }
+        }
+    }
+    let one: bool = out.len() == 1 || (out[0] >= 0xc0 && utf8_width(out[0]) == out.len())
+    if !one {
+        return CharLiteral.Several{ several: own out }
+    }
+    if out.len() > 1 || out[0] > 0x7f {
+        return CharLiteral.NotAscii{ not_ascii: own out }
+    }
+    return CharLiteral.Byte{ byte: out[0] }
+}

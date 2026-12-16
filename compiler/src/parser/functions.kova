@@ -1,0 +1,530 @@
+//! Parse anonymous and nested functions.
+import std
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::lexer
+
+/// Reads an anonymous function; its parameters and return may need a checker-supplied fix.
+pub fn (p: mut Parser)->parse_anon(io: std::Io) ast::ExprRef!Error {
+    let kw: Token = p->advance()
+    let refused: usize = p.refused.len()
+    let parsed: ast::ExprRef!Error = p->parse_anon_inner(kw, io)
+    p.refused->keep_first(refused)
+    if parsed.error != null {
+        return parsed.error
+    }
+    return parsed
+}
+
+fn (p: mut Parser)->parse_anon_inner(kw: Token, io: std::Io) ast::ExprRef!Error {
+    let open: Token = p->peek()
+    if open.tag != Tag.Lparen {
+        let fix: ?String
+        if open.tag == Tag.Ident {
+            fix = "remove the name, `fn(`; or declare `${p.text(open)}` at the top level and pass `${p.text(open)}`"
+        } else {
+            fix = null
+        }
+        return p->fail(
+            open.start,
+            "expected `(` after `fn`, found ${p.describe(open)}: a function written as a value has no name, and is an argument, as `fn(a: u32, b: u32) bool { … }`",
+            fix,
+        )
+    }
+    let params: List<ast::Param> = try p->parse_params_of(true, io)
+    p->return_arrow()
+    let ret: ?ast::Name
+    if p.starts_result(p.tokens[p.pos]) {
+        p.type_place = TypePlace.Ret
+        let parsed: ast::Name!Error = p->parse_type("a type", io)
+        p.type_place = TypePlace.Other
+        if parsed.error != null {
+            return parsed.error
+        }
+        ret = parsed
+    } else {
+        ret = null
+    }
+    var untyped: ?usize = null
+    for i, q in params {
+        if q.type_name.text(p.src).len() == 0 {
+            untyped = i
+            break
+        }
+    }
+    if p->peek().tag == Tag.FatArrow {
+        p->advance()
+        let body: ast::Block = try p->anon_value_body(io)
+        var a = ast::Anon{ params: p.arena.anon_params->add(own params), ret: ret, body: body, .. }
+        let value: ast::ExprRef = p.anon_value(body)
+        let expr: ast::Expr = p.arena.expr(value)
+        let end: u32 = expr.end
+        let at: u32
+        if untyped != null {
+            at = p.arena.anon_params.get(a.params)[untyped].name.start
+        } else {
+            at = expr.start
+        }
+        let source: String = p.source(value).clone()
+        p->anon_report(
+            mut a,
+            at,
+            "anonymous-body",
+            "an anonymous function's body is a block, which gives its result with `return`",
+            source,
+        )
+        return p->new_expr(kw.start, end, ast::ExprKind.Anon{ value: a })
+    }
+    if p->peek().tag != Tag.Lbrace && params.len() > 0 && untyped != null {
+        let written: String = p.src.text[usize(kw.start)..<usize(p.last_end())]
+        let result: String
+        if ret != null {
+            result = " ${ret.text(p.src)}"
+        } else {
+            result = ""
+        }
+        return p->fail(
+            kw.start,
+            "`${written}` is a function type, and a value goes here",
+            "a function value is the name of a declared function, as `let f: ${written} = name`; an anonymous function, with each parameter's name and a body, is an argument, as `f(fn(x: ${params[0].name.text(p.src)})${result} { … })`",
+        )
+    }
+    let body: ast::Block = try p->anon_block(kw, io)
+    var a = ast::Anon{ params: p.arena.anon_params->add(own params), ret: ret, body: body, .. }
+    if untyped != null {
+        let q: ast::Param = p.arena.anon_params.get(a.params)[untyped]
+        let at: u32 = q.name.start
+        let message = "`${q.name.text(p.src)}` has no type: an anonymous function is written as a declaration without its name, each parameter with its mode and type, and its result"
+        p->anon_report(mut a, at, "anonymous-header", message, null)
+    }
+    return p->new_expr(kw.start, body.end + 1, ast::ExprKind.Anon{ value: a })
+}
+
+/// Reports a nested named function and records it as a hoisted declaration.
+pub fn (p: mut Parser)->local_fn(io: std::Io) ast::Stmt!Error {
+    let kw: Token = p->peek()
+    let refused: usize = p.refused.len()
+    let outer: ?bool = p.loop_has_break
+    p.loop_has_break = null
+    let parsed: ast::Stmt!Error = p->local_fn_inner(kw, io)
+    p.loop_has_break = outer
+    p.refused->keep_first(refused)
+    if parsed.error != null {
+        return parsed.error
+    }
+    return parsed
+}
+
+fn (p: mut Parser)->local_fn_inner(kw: Token, io: std::Io) ast::Stmt!Error {
+    var f: ast::Fn = try p->parse_fn_head(null, io)
+    var header = ast::FnHeader.of(f, p.src)
+    header.name = ""
+    let anon: String = header.render(p.src).replace_all("fn (", "fn(")
+    let word: String
+    if kw.tag == Tag.KwFn {
+        word = ""
+    } else {
+        word = "write `fn` for `${p.text(kw)}`, and "
+    }
+    p->report(
+        kw.start,
+        "local-function",
+        "`${f.name.text(p.src)}` is declared inside a body, and a function is declared at the top level of a file, or written without its name as an argument",
+        "${word}move it to the top level, where it reads only its parameters; or where `${f.name.text(p.src)}` is passed, write the function there without its name: `${anon} { … }`",
+    )
+    var inherited = List<ast::TypeParam>.new()
+    for t in p.type_params {
+        var declared = false
+        for x in f.type_params {
+            if x.name.text(p.src) == t.name.text(p.src) {
+                declared = true
+                break
+            }
+        }
+        if !declared {
+            inherited->push(t.clone())
+        }
+    }
+    let count = u32(inherited.len())
+    inherited->append(own f.type_params)
+    f.type_params = own inherited
+    f.local = ast::Hoisted{ around: p.fn_start, inherited: count }
+    var around: List<ast::TypeParam> = f.type_params.clone()
+    mem::swap(mut p.type_params, mut around)
+    let parsed: ast::Block!Error = p->parse_fn_block(
+        kw,
+        "function",
+        "`{` after the function's signature",
+        f.place != null,
+        io,
+    )
+    mem::swap(mut p.type_params, mut around)
+    if parsed.error != null {
+        return parsed.error
+    }
+    f.body = parsed.stmts
+    f.body_incomplete = parsed.incomplete
+    f.open = parsed.start
+    f.end = parsed.end
+    p.found.hoisted->push(ast::Decl.Func{ value: own f })
+    return ast::Stmt.Expr{ value: p->new_expr(kw.start, parsed.end + 1, ast::ExprKind.Bad) }
+}
+
+/// Reads a Rust-style `|a, b|` closure or `||` and reports its recovered form.
+pub fn (p: mut Parser)->parse_pipes(io: std::Io) ast::ExprRef!Error {
+    let open: Token = p->advance()
+    var params = List<ast::Param>.new()
+    if open.tag == Tag.Pipe {
+        for p->peek().tag != Tag.Pipe {
+            let mode: Token = p->peek()
+            if p.is_mode_word(mode) {
+                p->advance()
+            }
+            let n: lexer::Token = try p->expect(Tag.Ident, "a parameter's name")
+            let ty: ast::Name
+            if p->peek().tag == Tag.Colon {
+                p->advance()
+                ty = try p->parse_type("a type", io)
+            } else {
+                ty = ast::Name.span(n.start, n.start)
+            }
+            params->push(
+                ast::Param{ name: ast::Name.span(n.start, n.end), mode: null, type_name: ty },
+            )
+            if p->peek().tag != Tag.Comma {
+                break
+            }
+            p->advance()
+        }
+        try p->expect(Tag.Pipe, "`|` after the parameters")
+    }
+    let ret: ?ast::Name
+    if p->peek().tag == Tag.Arrow {
+        p->advance()
+        ret = try p->parse_type("a type", io)
+    } else {
+        ret = null
+    }
+    return try p->habit_anon(open.start, ast::AnonForm.Pipes, own params, ret, io)
+}
+
+fn (p: mut Parser)->habit_anon(
+    start: u32,
+    form: ast::AnonForm,
+    params: own List<ast::Param>,
+    ret: ?ast::Name,
+    io: std::Io,
+) ast::ExprRef!Error {
+    let message: String
+    match form {
+        ast::AnonForm.Pipes => message = "Rust's closure"
+        ast::AnonForm.Func => message = "Go's function literal"
+        ast::AnonForm.Function => message = "JavaScript's function expression"
+        ast::AnonForm.Arrow => message = "JavaScript's arrow function"
+        ast::AnonForm.Fn => panic("expected a foreign function form")
+    }
+    let written: String = p.src.text[usize(start)..<usize(p.last_end())]
+    let what = "`${written}` starts ${message}: an anonymous function is written as a declaration without its name, after `fn`, with each parameter's type and its result"
+    if p->peek().tag != Tag.Lbrace {
+        let body: ast::Block = try p->anon_value_body(io)
+        var a = ast::Anon{
+            form: form,
+            params: p.arena.anon_params->add(own params),
+            ret: ret,
+            body: body,
+            ..
+        }
+        let value: ast::ExprRef = p.anon_value(body)
+        let end: u32 = p.arena.expr(value).end
+        let source: String = p.source(value).clone()
+        p->anon_report(mut a, start, "anonymous-form", what, source)
+        return p->new_expr(start, end, ast::ExprKind.Anon{ value: a })
+    }
+    let kw: lexer::Token = p.tokens[p.pos]
+    let body: ast::Block = try p->anon_block(kw, io)
+    var a = ast::Anon{
+        form: form,
+        params: p.arena.anon_params->add(own params),
+        ret: ret,
+        body: body,
+        ..
+    }
+    p->anon_report(mut a, start, "anonymous-form", what, null)
+    return p->new_expr(start, body.end + 1, ast::ExprKind.Anon{ value: a })
+}
+
+fn (p: mut Parser)->anon_block(kw: Token, io: std::Io) ast::Block!Error {
+    let outer: ?bool = p.loop_has_break
+    p.loop_has_break = null
+    let parsed: ast::Block!Error = p->parse_fn_block(
+        kw,
+        "anonymous function",
+        "`{` after the anonymous function's header",
+        false,
+        io,
+    )
+    p.loop_has_break = outer
+    if parsed.error != null {
+        return parsed.error
+    }
+    return parsed
+}
+
+fn (p: mut Parser)->anon_value_body(io: std::Io) ast::Block!Error {
+    let outer: bool = p.returns_place
+    p.returns_place = false
+    let value: ast::ExprRef!Error = p->parse_value(io)
+    p.returns_place = outer
+    if value.error != null {
+        return value.error
+    }
+    let start: u32 = p.arena.expr(value).start
+    let end: u32 = p.arena.expr(value).end
+    let stmt = ast::Stmt.Ret{ value: ast::Return{ start: start, value: value, .. } }
+    return ast::Block{
+        stmts: p.arena->add_stmts(List<ast::Stmt>.from([own stmt])),
+        start: start,
+        end: end,
+        ..
+    }
+}
+
+fn (p: Parser).anon_value(body: ast::Block) ast::ExprRef {
+    let stmt: ast::Stmt = p.arena.stmts(body.stmts)[0]
+    match stmt {
+        ast::Stmt.Ret => {
+            let value: ?ast::ExprRef = stmt.value.value
+            if value == null {
+                panic("expected a value return")
+            }
+            return value
+        }
+        _ => panic("expected a return")
+    }
+}
+
+fn (p: mut Parser)->anon_report(
+    a: mut ast::Anon,
+    at: u32,
+    name: String,
+    message: String,
+    value: ?String,
+) {
+    var header = "fn("
+    for k, q in p.arena.anon_params.get(a.params) {
+        if k > 0 {
+            header->append(", ")
+        }
+        header->append("${q.name.text(p.src)}: ")
+        let mode: ?ast::Mode = q.mode
+        if mode != null {
+            if mode.kind == ast::ModeKind.Mut {
+                header->append("mut ")
+            } else {
+                header->append("own ")
+            }
+        }
+        if q.type_name.text(p.src).len() > 0 {
+            header->append(q.type_name.text(p.src))
+        } else {
+            header->append("T")
+        }
+    }
+    header->append(")")
+    let ret: ?ast::Name = a.ret
+    if ret != null {
+        header->append(" ${ret.text(p.src)}")
+    } else if a.form != ast::AnonForm.Fn && (value != null || p.returns_value(a.body)) {
+        header->append(" T")
+    }
+    let body: String
+    if value != null {
+        body = "{ return ${value} }"
+    } else {
+        body = "{ … }"
+    }
+    var filled: bool = ret == null || ret.text(p.src).len() > 0
+    for q in p.arena.anon_params.get(a.params) {
+        filled = filled && q.type_name.text(p.src).len() > 0
+    }
+    let fill: String
+    if filled && !header.ends_with(" T") {
+        fill = ""
+    } else {
+        fill = ", each `T` the type it takes or returns"
+    }
+    var binding: ?String = null
+    if p.into != null && p.into.keyword != null && p.into.value_start == at {
+        let local: String = p.into.name.clone()
+        if ends_statement(p->peek().tag) {
+            binding = own local
+        }
+    }
+    if binding != null {
+        let named = "fn ${binding}${header[2..]}"
+        p->report(
+            at,
+            name,
+            "${message}, and is only an argument: it can't be bound to a local",
+            "declare it at the top level, as `${named} ${body}`${fill}, and use `${binding}`, a value that can be stored",
+        )
+    } else {
+        p->report(at, name, message, "write `${header} ${body}`${fill}")
+    }
+    let r: ast::Ref<ast::Reported> = p.arena.reported->add(
+        ast::Reported{ name: name.clone(), at: at, .. },
+    )
+    p.found.anon_errors->push(r)
+    a.reported = r
+}
+
+fn (p: Parser).returns_value(body: ast::Block) bool {
+    for i in 0..<(p.tokens.len() - 1) {
+        let t: lexer::Token = p.tokens[i]
+        if t.start <= body.start || t.start >= body.end || t.tag != Tag.KwReturn {
+            continue
+        }
+        let next: lexer::Token = p.tokens[i + 1]
+        if next.tag != Tag.Newline && next.tag != Tag.Rbrace {
+            return true
+        }
+    }
+    return false
+}
+
+/// Checks for a Go or JavaScript anonymous function before reading its parameters.
+pub fn (p: mut Parser)->habit_anon_ahead() ?ast::AnonForm {
+    let t: Token = p->peek()
+    let word: ?ast::AnonForm
+    if p.is_word(t, "func") {
+        word = ast::AnonForm.Func
+    } else if p.is_word(t, "function") {
+        word = ast::AnonForm.Function
+    } else {
+        word = null
+    }
+    let open: usize
+    if word != null {
+        open = p.pos + 1
+    } else {
+        open = p.pos
+    }
+    if p.tokens[open].tag != Tag.Lparen {
+        return null
+    }
+    let close: ?usize = p.closing_paren(open)
+    if close == null {
+        return null
+    }
+    var i: usize = close + 1
+    if word == null {
+        if p.tokens[i].tag == Tag.FatArrow {
+            return ast::AnonForm.Arrow
+        }
+        return null
+    }
+    for {
+        match p.tokens[i].tag {
+            Tag.Lbrace => return word
+            Tag.Newline, Tag.Comma, Tag.Rparen, Tag.Eof, Tag.Rbrace, Tag.FatArrow => return null
+            _ => i += 1
+        }
+    }
+}
+
+/// Finds the matching `)` by token index without reading its contents.
+pub fn (p: Parser).closing_paren(open: usize) ?usize {
+    var depth: usize = 0
+    for i in open..<p.tokens.len() {
+        match p.tokens[i].tag {
+            Tag.Lparen => depth += 1
+            Tag.Rparen => {
+                depth -= 1
+                if depth == 0 {
+                    return i
+                }
+            }
+            Tag.Lbrace, Tag.Rbrace, Tag.Eof => return null
+            _ => {}
+        }
+    }
+    return null
+}
+
+/// Reads a foreign anonymous header, retaining Go's written parameter and result types for the fix.
+pub fn (p: mut Parser)->parse_habit_anon(form: ast::AnonForm, io: std::Io) ast::ExprRef!Error {
+    let start: u32 = p->peek().start
+    if form != ast::AnonForm.Arrow {
+        p->advance()
+    }
+    let open: usize = p.pos
+    let close: ?usize = p.closing_paren(open)
+    if close == null {
+        panic("expected a matched anonymous header")
+    }
+    var params = List<ast::Param>.new()
+    var first = true
+    var depth: usize = 0
+    var type_from: ?u32 = null
+    for i in (open + 1)..<(close + 1) {
+        let t: Token = p.tokens[i]
+        let ends: bool = depth == 0 && (t.tag == Tag.Rparen || t.tag == Tag.Comma)
+        if ends && form == ast::AnonForm.Func && params.len() > 0 && type_from != null {
+            let written: String = trim_decl_bytes(
+                p.src.text[usize(type_from)..<usize(t.start)],
+                " \t\r\n:",
+            )
+            let spelling: ast::Name = p->save_name(type_from, written.clone())
+            var k: usize = params.len()
+            for k > 0 && params[k - 1].type_name.text(p.src).len() == 0 {
+                params[k - 1].type_name = spelling
+                k -= 1
+            }
+            type_from = null
+        }
+        match t.tag {
+            Tag.Lparen, Tag.Lbracket, Tag.Less => depth += 1
+            Tag.Rparen, Tag.Rbracket, Tag.Greater => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+            Tag.Comma => {
+                if depth == 0 {
+                    first = true
+                }
+            }
+            Tag.Ident => {
+                if first && depth == 0 {
+                    first = false
+                    type_from = t.end
+                    params->push(
+                        ast::Param{
+                            name: ast::Name.span(t.start, t.end),
+                            mode: null,
+                            type_name: ast::Name.span(t.start, t.start),
+                        },
+                    )
+                }
+            }
+            Tag.Newline => {}
+            _ => first = false
+        }
+    }
+    p.pos = close + 1
+    var ret: ?ast::Name = null
+    if form == ast::AnonForm.Arrow {
+        p->advance()
+    } else {
+        let from: u32 = p->peek().start
+        for p->peek().tag != Tag.Lbrace {
+            p->advance()
+        }
+        let end: u32 = p->peek().start
+        let written: String = trim_decl_bytes(p.src.text[usize(from)..<usize(end)], " \t")
+        if form == ast::AnonForm.Func && written.len() > 0 {
+            ret = ast::Name.span(from, from + u32(written.len()))
+        }
+    }
+    return try p->habit_anon(start, form, own params, ret, io)
+}

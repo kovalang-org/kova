@@ -1,0 +1,149 @@
+# Porting Kova's front end
+
+The lexer, syntax tree, parser, document printer and formatter mirror the Zig front end at `666185402`, with the omissions below. This package builds the `kova_format` command, not the full compiler. It uses the repository's [licence](../LICENSE).
+
+From the repository root:
+
+```sh
+zig build
+zig-out/bin/kova build compiler/
+zig-out/bin/kova build --release compiler/
+zig-out/bin/kova test compiler/
+```
+
+Run `compiler/kova-out/dev/kova_format <source>` to write formatted bytes to stdout without changing the file. Use `--std` before the source path for standard-library syntax.
+
+The changes since `8847a3f42` are:
+
+- `cfabaf34b`: `can_index` ignores `debug_print` sites for std, but not for an ordinary package. The producer of the checked std image is outside this package.
+- `07a955a6c`: `c_names` appends source spans rather than storing borrowed strings. It uses the same code token walk, including interpolation and repeated names in encounter order. The target-specific C table reader is outside this package.
+- `ce906237c`: a deferred parse takes ownership of the index's digests. Like the tree's spelling spans, digests refer to the unchanged parsed source; the tree does not retain a copy of it. The formatter guard ignores digest metadata. The digest payload in the span-index encoding is not ported.
+- `d29076c0d`: the in-memory span entry can distinguish an omitted identifier list from an empty one. The package cache that sets the flag and the decoder that rejects such an entry when identifiers are required are not ported.
+
+There are no changes to Zig's parser subjects or its document printer in that range.
+
+## Zig shape → Kova shape
+
+- Lexer `[]const u8` text → byte-indexed `String`; borrowed result fields (`StringLayout.indent`, `LayoutError.indent`, float suffixes) and borrowed-or-new text returns own their bytes.
+- Lexer `Allocator` + fallible `ArrayList` and arena slices → owned `List`/`String`, no allocator arguments or allocation-only error unions. Token and segment offsets keep their Zig widths.
+- Lexer snake_case tags, enum payloads and anonymous enum kinds → capitalized named-field variants and named `ForeignStringKind`/`LayoutErrorKind`; enums and records compared with `==` implement `std::Equality`. `isReserved` attaches to `Tag` as `is_reserved`.
+- Lexer `StaticStringMap` built from `reserved_words` → string `match` plus the public `RESERVED_WORDS` array; Kova has no compile-time map builder.
+- Lexer value-returning `if`/`switch`/`for` → statement arms and branch-assigned bindings; `lex` lifts the two-byte operator switch into `two_char_tag`, `parse_float` lifts `Part.digits` into a file-level function, and checked matches unpack `LayoutOrError` before using its payload.
+- Lexer constant arrays of `{ name, ns }` → a `span_units()` array literal and a local table in `span_fix`; records containing `String` cannot be constants.
+- Lexer 128-bit span arithmetic → checked `u64` arithmetic with a reduced fraction in `span_fix` (overflow rejects the fix); `span_text` takes `i64`, the signed nanosecond range used by the front end.
+- Lexer overflow and saturation intrinsics → `math::checked_*`, wrapping operators, and explicit saturating depth decrement.
+- Lexer scans for raw and foreign strings only on a candidate prefix byte, avoiding the release cost of returning empty scanner records for ordinary tokens.
+- After lexing a raw string token, its opening width and token span give the closing fence without rescanning the body. The formatter keeps the original span if it does not shorten the fence.
+- The lexer looks ahead for operator bytes only in the punctuation path, and only checks a third byte for a possible three-byte operator. An ASCII letter test folds case before checking a single range.
+- Raw-string body and fence-width scans test the current byte before slicing the input and checking a closing fence; width zero keeps the original empty-fence path.
+- Lexer `std.mem` byte searches and whitespace sets → `String`/slice APIs plus local `index_byte`, `index_of_none` and `indent_width`; handle empty prefixes before `String.starts_with`.
+- Lexer Zig radix/UTF-8 helpers → local `char_to_digit`, `parse_unsigned` and `utf8_width`; validate scalars before `utf8::push`, which replaces invalid input instead of returning an error.
+- Lexer `ValueScan`'s optional mutable pointer and undefined scratch array → mandatory `mut ValueScan`, a zero-filled array, and scratch scan with recording disabled in the token scanner. `max_strays` becomes the top-level `MAX_STRAYS` because Kova constants are top-level only.
+- Lexer `valueEnd`/`scanString` mutual recursion with a fresh thread stack → the same scan/resume states on a `List<ValueFrame>`, with a shared string-text pass. Kova has no stack query or synchronous fresh-stack call; plain recursion overflows on 100,000 nested interpolations at an 8 MiB stack limit in both dev and release. The list keeps nesting bounded by memory.
+- `checked.Type`: open `enum(u64)` → a one-`u64` struct with module constants; tag numbers and packed fields are unchanged.
+- `Type.fromName`: comptime tag reflection and `StaticStringMap` → literal string match; integer and signed classification test contiguous tag ranges, and lane queries index tables by tag instead of parsing reflected tag names.
+- `Type.maskOf`: Zig's stack formatting buffer → a Kova interpolated name for `from_name`.
+- `Type` integer bounds: `i128` → sign and `u64` magnitude; Zig `target.zig`'s 64-bit pointer width is a local constant.
+- `diag` allocator-backed records and slices → owned `String` and `List<T>` fields, transferring owners into `Source`, `Diagnostic` and `Piece`; no allocator arguments or allocation error unions.
+- `diag.Source.LineCol` and `Diagnostic.verify_edit`'s inline enum → module-level `LineCol` and `VerifyEdit`.
+- `diag.List` → `DiagnosticList` (`List` is built in); `List.print` → interpolation at each call; `List.quote` and `quoteParts` → free functions without the allocator receiver.
+- `Diagnostic.line_text` stored view → source slot and line number; `render` borrows the line from the matching original `Source` in a caller-supplied slice, without cloning long lines per error. `render_one` receives the line as a separate view.
+- Zig I/O writers and `Article` formatting → a writable `String` sink and `std::Format`; callers can send the completed text to stderr.
+- Zig context-argument sort predicates → attached `before` predicates passed to Kova's stable `sort_by` (`Diagnostic.less_than` is rejected as an operator name).
+- `applyEdit` and `editedFrom` shallow-copy and sort pieces → sort `(start, index)` keys, so owned `Piece` text isn't cloned.
+- Zig assertions and `unreachable` in `Type` and edit helpers → explicit Kova panics on invalid inputs.
+- `dropHidden`'s slice compaction → in-place list swaps and truncation, tracking the hiding diagnostic by index instead of storing a borrowed file name.
+- `ends`'s pair of slices → byte indices into the original string; `quote` returns an owned string even when nothing is cut.
+- `pad` checks the UTF-8 decoder's replacement case for invalid bytes to keep Zig's one space per invalid byte; `article` uses local ASCII byte case helpers.
+
+- AST arena pointers → typed append-only indices (`ExprRef`, `Ref<T>`) into `File.arena`; `Arena.add_expr`/`expr` and each `Store.add`/`get` keep shared identity without a stored view or recursive cleanup. Recovery writers use `->expr` and `->get`; readers borrow the completed arena.
+- AST statement slices → `Stmts` runs in the arena. Operands, fields of literals, string pieces, branches, match arms and their patterns, and anonymous function parameters likewise use typed `Run<T>` spans into flat stores. Other slices use owned `List`s; `Pending.imports` owns its snapshot.
+- Lexer tokens and comments already carry byte offsets. AST names, canonical type arguments, literal digits and decoded string pieces carry spans into the original source or its shared synthesized-text buffer. Diagnostic header rendering and the formatter guard resolve each span against its original source; the std index copies the names it retains.
+- AST `Expr` uses an 80-byte stride on x86-64 with plain payloads (Zig uses 112 bytes). A recovered postfix `?` keeps diagnostic text in a separate arena store.
+- AST nested and anonymous declarations → module-level named types (`ExprKind`, `ForHeader`, `PatternKind`, `Pending`, etc.); nested constants → module constants (`CHOICES`, `CHOOSE`). `CCallMark` becomes `CcallMark` for the type-name rule.
+- AST tagged unions → capitalized, named-field variants (single record payloads use `value`); variants require explicit values for defaults. Reserved fields take a trailing `_`: `implements_`, `iterator_`, `extends_`, `indirect_`, `mut_`, `match_`. `Spec.fill` uses `u32` for Zig's `u21`.
+- AST borrowed `Choice` payloads → `Choice` variants pointing to the original arena expression; `len`/`block`/`complete` read the selected node, and `strip_parens`/`whole_write` follow links by index.
+- AST allocator-only errors and Zig format writers → ordinary returns and source-aware rendering into a `String` for `Param` and `FnHeader`.
+- AST `BinOp`'s constant `EnumArray` and generated reverse indexes → matches with the same groups and lexer tags, checked by lexer round trips. `Syntax` stores `first` and optional `second` because it cannot store the Zig token slice as a view and an owning list would allocate per lookup; `from_token` takes a runtime group. `Mark.c_call` matches the three spellings instead of reflecting enum names.
+- `BinOp.group` matches the operator directly, so token lookup and chain grouping don't build a `Syntax` record.
+- AST byte helpers → local ASCII case tests/conversions and a delimiter scan for `has_word`; `without_type_constraints` returns an owned string even if nothing is stripped.
+- AST `walk`/`children` reflection (`holds`, inline field and variant visits) → explicit `Walkable` implementations and exhaustive variant matches. Use `walk_list` for slice roots and unwrap optional roots at the call site. The public `Walkable` interface names `Walker` so other roots can schedule parts.
+- AST `Walked(V)` → a stop/skip/descend result on the `Visitor` interface. All three statement hooks are required; return `Descend` for the ordinary traversal of an assignment, return or loop. A fallible visitor keeps its error in its own state.
+- AST fresh-stack recursion → an explicit heap work list for expressions and statement blocks; descendant callbacks request `Walked.Descend` rather than recursing. Pattern expressions stay out of a containing walk.
+
+- Parser Zig allocation errors → ordinary values and an explicit `Error.Syntax` for fallible syntax; use result tests where state must be restored before propagating an error.
+- `Parser` borrowed source, tokens, diagnostics and skip spans → owned fields. The shared parse entry points lend and restore the source, token list and diagnostic list by swapping. Body-index entry points take the index owner. `pending_body` and `parse_local_alone` also lend the caller's AST arena; a deferred body is named by its `Ref<Pending>`.
+- Parser persistent slices of names, types, parameters and expressions → span records, owned lists and the AST's typed arena indices. Optional output aliases `loop_has_break` and `spreads` are optional values, saved/restored by the enclosing parse; `attach_marks` takes a writable declaration slice and optional index.
+- The parser's reserved-declaration preflight only looks ahead on top-level declaration candidates.
+- Parser `collect_identifiers` thread-local flag → explicit token-based parse option retained on the parser; `scan_names` reads the receiver's own tokens so it need not borrow them separately across a writable receiver call.
+- The name scan borrows identifier text only for qualified paths and possible lane names; lane spellings end in a digit.
+- `Habits`'s reflected `EnumSet` → a one-byte bitset with explicit bits and a name match.
+- Parser subject re-exports and local declarations → shared module namespace, attached methods and named result/parameter records (`ElseBody`, `TypeHead`, `AssignOp`, `MemberMark`, etc.). Local `lv.of` → `bitwise_level`; reserve distinct names for `python_raw_at` and `python_raw`, and for `is_spec_name` and `is_name`.
+- Zig's anonymous `typedLiteral` call payload → the stripped call's `ExprRef`; the formatter matches `ExprKind.Call` in the existing arena instead of copying the payload.
+- Borrow the variant name in `literal_after`: either caller still needs it when no literal follows. A range head only reads its second name, and `list_braces` only reads the diagnosed name.
+- Subject-local literal lookup tables are named module constants; Rust arithmetic trait lookup uses parallel name and operator arrays instead of Zig's heterogeneous comptime map. `COPY_ADVICE` spells out the parentheses from `binaryRangeBound`.
+- Expression parser `defer` and labelled blocks → outer save/restore methods and tested results for unary depth, postfix continuation edits, type arguments, indices, argument spreads, and aggregate and parenthesized literals. Recovery keeps Zig's distinction between state restored on every exit and depth decremented only after a closing token is read.
+- Unary `-` folds its operand and builds its diagnostic in `finish_negation` after recursion, so a long unary prefix run reaches the unchanged nesting limit in development builds.
+- The Zig compiler's 64 MiB command stack → the same recursive parser and 1,024-level syntax guard, with a joined I/O task (8 MiB stack) at every 32nd level of the five depth guards. Kova has no stack-size setting or query, a capability can't be a `Parser` field, and a joined CPU task can run inline on one CPU. So the parse entry points, `pending_body`, `replacement_stmt`, `format_checked` and every parser method on a path to a guard take `std::Io` last; the guard's reparse passes it on. The first 32 levels use the caller's stack: on Linux a development build needs a stack limit of about 1.5 MiB. That avoids starting a task on every invocation.
+- Postfix continuation edits use a `PostfixContinuation` record across the suffix loop's exits. Cast repairs and redundant parentheses update diagnostic pieces in place; no borrowed copies of owned edits are retained.
+- The bitwise chain moves its accumulated lists out of `Parser.chain` to extend them. Binary tag checks and mixed-operator fixes use explicit matches on arena nodes; `at_pair` takes the repeated token tag directly instead of looking up a comptime operator slice.
+- Primary expression arms that need cleanup or large branches are private methods (`primary_paren`, `primary_ident`, `primary_qualified`, and the literal and foreign-token arms). The shared brace-item reader retains the same skip-to-close recovery for both list spellings. Calls and aggregate literals stage their operands and field initializers on reusable parser stacks; a failed read truncates only its own scratch run.
+- Primary identifiers probe foreign calls, dotted paths and generic or braced forms only when following tokens can start them; a written `c` qualifier is already a source span.
+- Generic and qualified names, negative floats, and repair snippets copy bytes only when an owned spelling is needed; `go_make` computes the slice's zero spelling while the owned `TypeNode` is in scope instead of retaining a pointer to its item.
+- Expression fixes using Zig trim sets or byte substitutions use byte scans and `String` operations. Leading-zero diagnostics reuse `lexer::parse_int` with `0o` for the C reading and decimal `u64.parse` without grouping underscores. C words use `Tag.is_reserved` rather than reflecting the token variant names.
+- Expression helpers with no mutable work take read-only receivers; `bound_text`, `default_side` and `guard_words` are called with `.`, as is the loop repair `range_fix` that uses `bound_text`. `bad_int` retains the syntax result signature used by type reading, even when it only reports a diagnostic.
+
+- Formatter repair helpers share the parser module; `range_bound_text` takes the arena that owns the expression, and `replacement_stmt` returns null on bad input rather than propagating an allocation-only error.
+- `TypeNode` pointers → owned nodes behind `indirect` fields and in lists, with a `TypeReturn` variant instead of an `indirect` optional. The ternary repair's recursive branch likewise owns its child indirectly.
+- Temporary type names carry spelling spans. A contiguous path reuses the source bytes; trivia and repairs use the synthesized buffer. A bare type name needs no intermediate rendering.
+- `takeParens`'s borrowed result slice → a half-open token index pair so callers can report while reading the tokens. The loop fix's `i128` literal helper uses `checked::IntBound` (sign and `u64` magnitude).
+- Statements and loops: Zig `defer` restores parser modes, depth and scope → scoped parser calls save an error result, restore state, then forward the error or the value. `Into` owners are lent with `mem::replace`.
+- Statements: Zig's shallow `Parser`/`InlineArm` copies → a recoverable-arm cursor and metadata checkpoint, staged trial statements and in-place removal of rejected diagnostics/metadata. The last bitwise chain is lent, not cloned; the enclosing loop's break flag and call's spread list stay shared, as in Zig. Rejected arena nodes remain unreachable.
+- Statements: `unwrapBlock` assumes a closing-brace byte; `unwrap_block` emits advice without an edit when the missing `}` leaves the close at EOF.
+- Statements: optional list pointers in Go header recovery → a writable list argument and explicit Go-header flag; the enclosing statement owns its local and the branch points to a copy indexed in `Arena.locals`.
+- Statements and loops: Zig arena statement slices → a temporary owned list for the outer block, committed as an arena run. `for let` prepends its synthetic declaration and null test before that commit, without cloning the written statements.
+- Statements: pattern and bound pointers → arena lookups on `ExprRef`; `unwrapped_name` takes the arena and copies only a recognized binding's name. `let_match_pattern_text` lends the spelling directly from the parser source.
+- Loop repairs: byte-set trimming, position-based searches and Zig edit-piece slices → byte-set scans on views, searches on suffixes with rebased offsets, and owned piece lists. Integer literals compare by `IntBound`, normalizing negative zero for the signed comparisons.
+- Statements: ASCII uppercase byte classification → an `'A'`–`'Z'` test; Zig's labeled value blocks and catches → typed branch bindings, scoped helpers and explicit syntax-result tests.
+- `std_index.indexFile`: a fallible duck-typed walk → the existing `ast::Visitor` and its `Descend` result. The visitor collects handles so it does not need to store a source view; the indexer resolves and filters them afterward and keeps owned names.
+- `checker/habits/math.zig` name-pair table → a fixed array of two-string rows; the needed `habits.eqlLoose` is local to the math file, with byte lowercasing since `ascii.lower` takes a whole string.
+
+- Declaration visibility's Zig `inline else` → exhaustive variant arms; `habitName` matches the three diagnosed spellings instead of converting names through enum reflection.
+- Declaration, written-type and function `defer` scopes → scoped parsing helpers or saved results. Restore state before returning errors only where Zig defers restoration; parameter and Go result lists, parenthesized types and function types keep Zig's success-only cleanup.
+- `TypeNode`'s shallow copies → temporary depth changes for diagnostic spelling and an owner swap for C pointer recovery; the single argument of `Ptr<T>` moves out of its list into the pointer's indirect item. Type binding order uses explicit enum cases instead of ordinal comparisons. The prefix parser names its raw-pointer and parenthesized branches as helpers.
+- Declaration and type fixes' byte-set trims and ASCII case tests → byte scans and comparisons; dotted paths identify the first comment line by iteration rather than slice-pointer identity.
+- Anonymous expression bodies store a one-statement arena run, and recovery records use that run's return expression and `Ref<Reported>`. Hoisted functions own their inherited parameters; exported parameter and deferred-body import snapshots copy the owned lists they retain.
+- Read-only lookahead and fix helpers take `.` receivers even where the Zig signature takes a mutable parser pointer.
+- `marks.zig`: the owned pending marks move into the declaration or enum key; `mem::replace` takes a list slot without moving out of a borrowed item. Mark argument skipping reuses the balanced close scan after consuming its opening token; the three `#c` arguments are checked explicitly, not by enum reflection.
+- `strings.zig`: single-line quoted strings without escapes or interpolation keep a body span without decoding. The interpolated token is copied once so its text views survive a writable parser call. The nested parser lends and restores the source, diagnostics, arena, imports and accumulated facts; its independently lexed tokens are rebased by byte offset in place.
+- `strings.zig`: the labeled backquote repair is an early-return helper; explicit scans replace byte searches, ASCII space-only trimming and UTF-8 lead-byte width checks where needed. UTF-8 validation preserves Zig's fallback rather than counting replacement characters; `u32.parse` keeps the Zig decimal overflow fallbacks.
+- `marks.zig` and `concurrency.zig`: `defer` restoring a counter or header mode → a wrapper or a result check that restores state before returning an error. Concurrency repairs read statements and expression payloads through their arena spans and indices and retain binding spans across block reads.
+- `recovery.zig`: borrowed slices selected by a resizable local or held in optional array slots → byte indices or optional tokens; the constant-name fix tests the original spelling instead of comparing string pointers. `guard_at` names the shared selection between whole-value and inner-expression advice.
+- `recovery.zig`: a ternary repair consumes its owned branch tree as it writes, preserving nested `if` and the iterative `else if` chain. Token-only lookahead in concurrency and recovery takes a read-only receiver.
+
+- Document and command child slices → offset/count runs in an owned flat document store; source text/comments are byte spans, and fenced metadata stays in its own store.
+- The formatter emits ordinary tokens as source spans without entering string layout, and uses the already-read token offset to collect its leading comments.
+- Formatter documents store single-byte punctuation and spaces inline (including `IfBreak` punctuation), other synthesized text as spans in a per-part byte buffer, and fenced metadata by `u32` index; plain document nodes have no per-node cleanup.
+- `doc.Printer` writes into `List<u8>` for in-place trailing-space trimming. The checked formatter compares a byte view and only copies it on a rewrite. The ordinary collection allocator replaces `arena_backing.zig` and recoverable allocation errors.
+- The document arena clears between top-level parts. A format workspace keeps document buffers, reusable staging lists and printer stacks between files; member, match, argument, parenthesis, method-chain and operator lists come from and return to the staging pool.
+- The printer keeps the active fitting run in local indices and saves only runs with unvisited siblings on the scratch stack. Printing updates both coordinates of its current run through one writable view.
+- Formatter arena allocations → owned `String`/`List` state and `FormatError.Mismatch`; the checked result owns the changed source and tree. The parser and formatter lend the same lexer buffer in turn; the formatter walks past newline tokens instead of building a filtered copy.
+- Formatter duck-typed item writers → typed slices and callbacks; nested argument lists select children by expression kind. The API sink is `SurfaceSink`; declaration metadata uses explicit variant matches.
+- Type grouping tracks saved owning builders in a list instead of keeping writable pointers to them. Function-type parameters in the formatter use subspans of the canonical type spelling.
+- A type spelling that is exactly the next identifier token is emitted directly into the caller's document list, without a grouping builder.
+- Formatter expression pointers → AST handles; postfix, argument, operator/parenthesis and nested `if` block continuations use heap work lists in place of Zig’s fresh-stack recursion. A run of prefix unary operators appends its tokens in order before formatting its operand.
+- The formatter guard compares fields explicitly instead of reflecting them, and uses arena-relative expression and statement work items. It ignores the same offset fields and source indexes, and preserves the parser’s `nesting` exception.
+- A repeated run can clear and reuse lexing, source line and spelling buffers, and the parser's scratch and AST arena lists after each file. The tree's handles and spellings are valid only until their arena and source buffers are reused.
+- The single-file CLI scans the input for declared habit names before parsing, as the Zig driver does across its inputs; it shares the initial lexing with the formatter guard.
+
+## Not ported
+
+- `doc.zig` test “a failed write leaves no pending documents”: ordinary collections do not expose a recoverable write allocation failure or a test allocator.
+- `doc.zig` test “allocation failure during fitting discards both stacks”: ordinary collections do not expose a recoverable fitting allocation failure or a test allocator.
+- `host/fresh_stack.zig`: the lexer, AST walker and formatter use the heap continuations above; the bounded parser uses joined tasks. There is no portable stack query, thread-owner lending or whole-command fresh stack (`callOrHere`) in the port.
+- `checked.zig` beyond `Type`, including the checked tree and layouts: no front-end callers. The tests `GNU C layout of empty structs and arrays of them` and `a layout past the size limit stops at it, without overflow` exercise those omitted layouts.
+- `diag.zig` package/checker/driver-only metadata and helpers: `Source` root, partial-module/package, package, cast-probe, internals and own-lines fields, `prefix`, `isProgram`, `CastProbe`, `piecesIn`, `Diagnostic` typed-fix/kept/cause, and `List` trial and `warn`.
+- `checker/helpers.zig` beyond `isOneOf`, `literalType` and their dependencies; `checker/tables.zig` beyond `indexSecond`/`isPositionName`; `checker/habits/math.zig` beyond `mathName` and its name matching: no front-end callers.
+- `std_index.zig` build-time generation and embedding (`make`, `carried`) and span-index serialization (`encode`, `encodeOne`, `decode`, `unlisted` and helpers) have no caller here: the formatter parses whole files and does not read or install an index. Tests of the embedded or serialized index do not apply to the in-memory index.
+- The span cache (`src/driver/spans.zig`), including the shared source digest in `a452d34f3`, is outside this package. Callers must discard a tree's cached digests if they replace its source, just as they must stop using its spelling spans.
+- The `kova doc` driver and its guide lookup tests (`0925ea5dd`) are outside this package. `doc/` is the formatter's document printer.

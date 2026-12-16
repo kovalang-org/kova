@@ -1,0 +1,906 @@
+//! Diagnose foreign syntax and read through it to avoid cascading errors.
+import std
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::checker
+
+struct Ternary {
+    cond: ast::ExprRef,
+    then: Branch,
+    other: Branch,
+}
+
+enum Branch {
+    Value {
+        value: ast::ExprRef,
+    },
+    Ternary {
+        value: indirect Ternary,
+    },
+}
+
+/// Whether the checker recognizes the Rust macro as a call habit.
+pub fn is_call_macro(name: String) bool {
+    return CALL_MACROS.contains(name)
+}
+
+/// Reports and consumes an `unsafe` prefix without discarding the declaration.
+pub fn (p: mut Parser)->unsafe_prefix() {
+    let t: Token = p->peek()
+    if !p.is_keyword(t, "unsafe") {
+        return
+    }
+    p->advance()
+    let next: Token = p->peek()
+    p.diags->add_edit(
+        p.src,
+        t.start,
+        "unsafe",
+        "there is no `unsafe` declaration: a `c::` or `ptr::` call is the mark of its own line, and a word before the declaration says nothing more",
+        "remove `unsafe`",
+        List<diag::Piece>.from([diag::Piece{ start: t.start, end: next.start, text: "", .. }]),
+    )
+}
+
+/// Reports and consumes `async` before `fn`.
+pub fn (p: mut Parser)->async_prefix() {
+    let t: Token = p->peek()
+    if !p.is_word(t, "async") || p->peek_next().tag != Tag.KwFn {
+        return
+    }
+    p->advance()
+    let next: Token = p->peek()
+    p.diags->add_edit(
+        p.src,
+        t.start,
+        "async",
+        "there is no `async`: code is written in plain blocking style, and a call returns when its result is ready",
+        "remove `async`; ${ast::at_once_fix(null, "", p.arena)}",
+        List<diag::Piece>.from([diag::Piece{ start: t.start, end: next.start, text: "", .. }]),
+    )
+}
+
+/// Reports a foreign `->` before a result type, consuming `()` or `!` when empty.
+pub fn (p: mut Parser)->return_arrow() {
+    let t: Token = p.tokens[p.pos]
+    if t.tag != Tag.Arrow {
+        return
+    }
+    p.pos += 1
+    let unit: bool = p.tokens[p.pos].tag == Tag.Lparen && p.tokens[p.pos + 1].tag == Tag.Rparen
+    let never: bool
+    if p.tokens[p.pos].tag == Tag.Bang {
+        let next: Token = p.tokens[p.pos + 1]
+        never = !p.starts_result(next)
+    } else {
+        never = false
+    }
+    if unit {
+        p.pos += 2
+    }
+    if never {
+        p.pos += 1
+    }
+    let edit = List<diag::Piece>.from([
+        diag::Piece{ start: t.start, end: p.tokens[p.pos].start, text: "", .. },
+    ])
+    if unit || never {
+        let written: String
+        if unit {
+            written = "-> ()"
+        } else {
+            written = "-> !"
+        }
+        p.diags->add_edit(
+            p.src,
+            t.start,
+            "return-arrow",
+            "there is no `${written}`: a function with no result, or one that never returns, has nothing after the `)` of its parameters",
+            "remove `${written}`",
+            own edit,
+        )
+        return
+    }
+    p.diags->add_edit(
+        p.src,
+        t.start,
+        "return-arrow",
+        "there is no `->` before a function's result: its type follows the `)` of the parameters, as in `fn f(x: u32) bool`",
+        "remove `->`",
+        own edit,
+    )
+}
+
+/// Whether a foreign function word precedes its name or receiver.
+pub fn (p: mut Parser)->fn_word_at(t: Token) bool {
+    if !p.is_word(t, "func") && !p.is_word(t, "function") {
+        return false
+    }
+    let next: Tag = p->peek_next().tag
+    return next == Tag.Ident || next == Tag.Lparen
+}
+
+/// Reports a word recognized as a foreign spelling of `fn`.
+pub fn (p: mut Parser)->fn_word(t: Token) {
+    p->report_edit(
+        t.start,
+        "fn-form",
+        "there is no `${p.text(t)}`: a function is declared with `fn`",
+        [t.start, t.end],
+        "fn",
+        "",
+    )
+}
+
+/// Reports and skips Go's `package` line and any blank lines after it.
+pub fn (p: mut Parser)->package_line(t: Token) {
+    p->skip_statement()
+    p->skip_newlines()
+    let end: u32
+    if p.tokens[p.pos].tag == Tag.Eof {
+        end = u32(p.src.text.len())
+    } else {
+        end = p.src.line_span(p.tokens[p.pos].start)[0]
+    }
+    p->report_piece(
+        t.start,
+        "package-line",
+        "there is no `package` line: a file's module is named by its path in the package, and a program starts at its `fn main`",
+        "remove this line",
+        [t.start, end],
+        "",
+    )
+}
+
+/// Whether the next token can start Go's type after a name without a `:`.
+pub fn (p: Parser).go_type_ahead() bool {
+    match p.tokens[p.pos].tag {
+        Tag.Ident, Tag.Lbracket, Tag.Star, Tag.Question => return true
+        _ => return false
+    }
+}
+
+/// Reports and supplies the colon omitted from a Go name and type.
+pub fn (p: mut Parser)->go_type_colon(name: ast::Name, type_start: u32, what: String) {
+    let written: String = p.src.text[usize(type_start)..<usize(p.last_end())]
+    let name_end: u32 = name.start + u32(name.text(p.src).len())
+    p->report_piece(
+        type_start,
+        "type-colon",
+        "${diag::article(what)} ${what}'s type follows its name and `:`",
+        "write `${name.text(p.src)}: ${written}`",
+        [name_end, type_start],
+        ": ",
+    )
+}
+
+/// Consumes `pub` and reports a following declaration that cannot be public.
+pub fn (p: mut Parser)->pub_prefix() bool {
+    let kw: Token = p->advance()
+    let next: Token = p->peek()
+    if (
+        p.is_word(next, "extern")
+        || p.is_word(next, "type")
+        || p.is_word(next, "builtin")
+        || p.is_keyword(next, "export")
+    ) {
+        return true
+    }
+    if p.is_word(next, "async") && p->peek_next().tag == Tag.KwFn {
+        return true
+    }
+    if p->fn_word_at(next) {
+        return true
+    }
+    match next.tag {
+        Tag.KwFn, Tag.KwStruct, Tag.KwEnum, Tag.KwLet, Tag.KwVar => return true
+        Tag.KwTest => {
+            p->report(
+                kw.start,
+                "misplaced-pub",
+                "a test is never called, so it has no `pub`: the test runner finds every test",
+                "remove `pub`",
+            )
+        }
+        Tag.KwImport => {
+            p->report(
+                kw.start,
+                "misplaced-pub",
+                "an import binds a module's name in its own file only: there are no re-exports, so a name has one import path",
+                "remove `pub`",
+            )
+        }
+        _ => {
+            if (
+                p.is_keyword(next, "const")
+                || p.is_keyword(next, "interface")
+                || p.is_keyword(next, "iterator")
+                || p.is_keyword(next, "unsafe")
+            ) {
+                return true
+            }
+            p->report(
+                kw.start,
+                "syntax",
+                "expected `fn`, `iterator`, `struct`, `enum`, `interface` or `const` after `pub`, found ${p.describe(next)}",
+                "`pub` goes before a declaration at the top level of a file, or before a field of a struct",
+            )
+        }
+    }
+    return false
+}
+
+/// Reports Rust's `use` and reads its lowercase module path as an import.
+pub fn (p: mut Parser)->use_habit() ?ast::Import {
+    let kw: Token = p->advance()
+    var path = ""
+    var last: ?Token = null
+    var start: u32 = p->peek().start
+    for p->peek().tag == Tag.Ident {
+        let seg: Token = p->peek()
+        let first: u8 = p.text(seg)[0]
+        if first >= 'A' && first <= 'Z' {
+            break
+        }
+        p->advance()
+        if last == null {
+            start = seg.start
+        } else {
+            path->append("::")
+        }
+        path->append(p.text(seg))
+        last = seg
+        if p->peek().tag != Tag.ColonColon {
+            break
+        }
+        p->advance()
+    }
+    let fix: String
+    if last != null {
+        fix = "write `import ${path}`"
+    } else {
+        fix = "write `import` and the module's path, as in `import std::testing`"
+    }
+    p->report(
+        kw.start,
+        "use-import",
+        "there is no `use`: a module is imported with `import` and its path, and what it declares is reached through its last name, as `testing::expect(…)`",
+        fix,
+    )
+    p->skip_statement()
+    if last == null {
+        return null
+    }
+    return ast::Import{
+        start: start,
+        path: own path,
+        last: ast::Name.span(last.start, last.end),
+        ..
+    }
+}
+
+/// Reports and consumes a recognized foreign declaration.
+pub fn (p: mut Parser)->decl_habit(t: Token) bool {
+    if p.is_word(t, "func") {
+        let after: Token = p->peek_next()
+        if after.tag == Tag.Lparen && p.line_has_word("Seq") {
+            var ty: ?Token = null
+            for tok in p.tokens[(p.pos + 2)..] {
+                if tok.tag == Tag.Rparen || tok.tag == Tag.Newline || tok.tag == Tag.Eof {
+                    break
+                }
+                if tok.tag == Tag.Ident {
+                    ty = tok
+                }
+            }
+            let written: String
+            if ty != null {
+                written = p.text(ty).clone()
+            } else {
+                written = "T"
+            }
+            p->iterator_habit(t, written)
+            p->skip_statement()
+            return true
+        }
+        if after.tag == Tag.Ident && p.line_has_word("Seq") {
+            let name: String = p.text(after).clone()
+            p->free_iterator_habit(t, name)
+            p->skip_statement()
+            return true
+        }
+    }
+    if t.tag != Tag.Ident {
+        return false
+    }
+    let next: Token = p->peek_next()
+    if p.is_word(next, "operator") {
+        let bin: ?BinOp = BinOp.from_token(null, p.peek_at(2).tag)
+        if bin != null {
+            let op: ?ast::Operator = ast::Operator.from_binary(bin)
+            if op != null {
+                let ty: String = p.text(t).clone()
+                p->operator_habit(next.start, op, ty, "C++'s `operator` name")
+                p->skip_statement()
+                return true
+            }
+        }
+    }
+    if next.tag != Tag.Ident && next.tag != Tag.Less {
+        return false
+    }
+    let word: String = p.text(t)
+    let generator: bool = word == "def" && p.python_generator()
+    if word == "def" && (generator || p.text(next) == "__iter__" || p.text(next) == "__next__") {
+        let name: String = p.text(next)
+        let free: bool = generator && name != "__iter__" && !p.line_has_word("self")
+        if free {
+            p->free_iterator_habit(t, name.clone())
+        } else {
+            p->iterator_habit(t, "T")
+        }
+        p->skip_statement()
+        for {
+            let tok: Token = p.tokens[p.pos]
+            if tok.tag == Tag.Newline {
+                p.pos += 1
+            } else if (
+                tok.tag != Tag.Eof && tok.start > 0 && p.src.text[usize(tok.start - 1)] != '\n'
+            ) {
+                p->skip_statement()
+            } else {
+                break
+            }
+        }
+        return true
+    }
+    if word == "trait" {
+        p->report(
+            t.start,
+            "trait",
+            "there are no traits: a set of functions that types implement is an `interface`",
+            "write `interface ${p.text(next)} {`, with each function declared on a value of `Self`, as in `fn (w: mut Self)->write(text: String)`",
+        )
+    } else if word == "impl" {
+        var i: usize = p.pos + 1
+        if p.tokens[i].tag == Tag.Less {
+            for (
+                p.tokens[i].tag != Tag.Greater
+                && p.tokens[i].tag != Tag.Newline
+                && p.tokens[i].tag != Tag.Eof
+            ) {
+                i += 1
+            }
+        }
+        if p.tokens[i].tag == Tag.Greater {
+            i += 1
+        }
+        var parts: [2]?Token = [null, null]
+        var k: usize = 0
+        for (
+            p.tokens[i].tag != Tag.Lbrace
+            && p.tokens[i].tag != Tag.Newline
+            && p.tokens[i].tag != Tag.Eof
+        ) {
+            let tok: Token = p.tokens[i]
+            if tok.tag == Tag.KwFor {
+                k = 1
+            } else if (
+                tok.tag == Tag.Ident && (parts[k] == null || p.tokens[i - 1].tag == Tag.ColonColon)
+            ) {
+                parts[k] = tok
+            }
+            i += 1
+        }
+        let first: ?Token = parts[0]
+        let second: ?Token = parts[1]
+        let iter: bool = (
+            first != null && (p.text(first) == "Iterator" || p.text(first) == "IntoIterator")
+        )
+        if iter && second != null {
+            let ty: String = p.text(second).clone()
+            p->iterator_habit(t, ty)
+        } else if second != null {
+            let ty: String = p.text(second)
+            let iface: String
+            if first != null {
+                iface = p.text(first)
+            } else {
+                iface = "Writer"
+            }
+            for j, habit in ARITHMETIC_HABITS {
+                if iface == habit {
+                    p->operator_habit(
+                        t.start,
+                        ARITHMETIC_OPERATORS[j],
+                        ty.clone(),
+                        "Rust's arithmetic `impl` block",
+                    )
+                    p->skip_statement()
+                    return true
+                }
+            }
+            p->report(
+                t.start,
+                "impl-block",
+                "a type says what it implements on its own declaration, with `implements`, and nowhere else: there are no `impl` blocks, so `${ty}` implements `${iface}` only if its declaration says so",
+                "add `implements ${iface}` to the declaration, as in `struct ${ty} implements ${iface} {`, and declare each function of this block on its own, attached to `${ty}`, as in `fn (x: mut ${ty})->name(…)`",
+            )
+        } else {
+            let ty: String
+            if first != null {
+                ty = p.text(first)
+            } else {
+                ty = "Point"
+            }
+            p->report(
+                t.start,
+                "impl-block",
+                "there are no `impl` blocks: a function is attached to a type where it is declared",
+                "declare each function of this block on its own, as in `fn (x: ${ty}).name(…)` or `fn ${ty}.new(…)`",
+            )
+        }
+    } else {
+        return false
+    }
+    p->skip_statement()
+    return true
+}
+
+/// Reports an operator declaration written in another language's form.
+pub fn (p: mut Parser)->operator_habit(at: u32, op: ast::Operator, ty: String, from: String) {
+    let head: String
+    if op == ast::Operator.Neg {
+        head = "fn -(a: ${ty}) ${ty}"
+    } else {
+        let result: String
+        if op.is_comparison() {
+            result = "bool"
+        } else {
+            result = ty
+        }
+        head = "fn (a: ${ty}) ${op.symbol()} (b: ${ty}) ${result}"
+    }
+    p->report(
+        at,
+        "operator-declaration",
+        "${from} isn't an operator declaration in Kova; the symbol stands where it does in the expression",
+        "write `${head}` in the operand's module",
+    )
+}
+
+fn (p: mut Parser)->iterator_habit(t: Token, ty: String) {
+    p->report(
+        t.start,
+        "iterator",
+        "there is no iterator protocol: a type is walked by an `iterator` declared on it, whose body gives each item with `yield`, and a `for` names it",
+        "declare `iterator (t: ${ty}).items() V in t {`, with `yield x` for each item, and loop with `for x in t.items() {`; a walk that may fail or changes what it walks is a function that steps a position, in a `for let`",
+    )
+}
+
+fn (p: mut Parser)->free_iterator_habit(t: Token, written: String) {
+    let name: String = ast::to_snake_case(written)
+    p->report(
+        t.start,
+        "iterator",
+        "there is no iterator value: a walk is an `iterator`, declared as a function is, whose body gives each item with `yield`, and a `for` names it",
+        "declare `iterator ${name}(…) V {`, with `yield x` for each item, and loop with `for x in ${name}(…) {`",
+    )
+}
+
+fn (p: Parser).python_generator() bool {
+    var i: usize = p.pos
+    for p.tokens[i].tag != Tag.Newline && p.tokens[i].tag != Tag.Eof {
+        i += 1
+    }
+    for p.tokens[i].tag == Tag.Newline {
+        i += 1
+        let tok: Token = p.tokens[i]
+        if tok.tag == Tag.Eof || tok.start == 0 || p.src.text[usize(tok.start - 1)] == '\n' {
+            break
+        }
+        for p.tokens[i].tag != Tag.Newline && p.tokens[i].tag != Tag.Eof {
+            if p.is_keyword(p.tokens[i], "yield") {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+/// Reports a top-level `let` or `var` and suggests a typed constant.
+pub fn (p: mut Parser)->top_level_habit(
+    kw: Token,
+    name: ast::Name,
+    typed: bool,
+    value: ?ast::ExprRef,
+) !Error {
+    let constant: bool = ast::is_constant_name(name.text(p.src))
+    let renamed: String
+    if constant {
+        renamed = name.text(p.src).clone()
+    } else {
+        renamed = ast::to_constant_name(name.text(p.src))
+    }
+    let src: String = p.src.text
+    let begin: usize = usize(name.start)
+    let from: usize = begin + name.text(p.src).len()
+    let newline: ?usize = src[begin..].index_of("\n")
+    let end: usize
+    if newline == null {
+        end = src.len()
+    } else {
+        end = begin + newline
+    }
+    let after: String = ascii_trim_end(src[from..<end], " \t\r")
+    let after_len: usize = after.len()
+    let colon: String
+    if typed && !ascii_trim_start(after, " \t").starts_with(":") {
+        colon = ":"
+    } else {
+        colon = ""
+    }
+    let rest: String = "${renamed}${colon}${after}"
+    let uses: String
+    if constant {
+        uses = ""
+    } else {
+        uses = ", and `${renamed}` at each use of `${name.text(p.src)}`"
+    }
+    let ty: ?String
+    if value != null {
+        ty = checker::literal_type(value, p.arena, p.src)
+    } else {
+        ty = null
+    }
+    let as_const: String
+    if typed {
+        as_const = "`const ${rest}`${uses}"
+    } else if ty != null {
+        as_const = "`const ${rest}`, with its type after the name, as in `const ${renamed}: ${ty} = …`${uses}"
+    } else {
+        as_const = "`const ${rest}`, with its type after the name${uses}"
+    }
+    if kw.tag == Tag.KwLet {
+        let message: String = "a value at the top level of a file is a constant, declared with `const` and its type: a `let` is a local, and runs when its line is reached"
+        if typed && uses.len() == 0 {
+            p->report_edit(
+                kw.start,
+                "top-level-let",
+                message,
+                [kw.start, name.start + u32(name.text(p.src).len() + after_len)],
+                "const ${rest}",
+                "",
+            )
+        } else {
+            p->report(kw.start, "top-level-let", message, "write ${as_const}")
+        }
+    } else {
+        p->report(
+            kw.start,
+            "top-level-var",
+            "there are no mutable globals: importing a module runs nothing, so a value that changes lives in a function",
+            "declare it in the function that changes it, and pass it to those that need it; for a value that never changes, write ${as_const}",
+        )
+    }
+}
+
+/// The message for a reserved declaration prefix that is not built yet.
+pub fn not_built_prefix(word: String) ?String {
+    if word == "packed" {
+        return "`packed` is not built yet"
+    }
+    return null
+}
+
+/// Suggests a typed `ptr::cast` binding or a typed exported context parameter.
+pub fn (p: Parser).cast_fix(x: String, shown: String) String {
+    let bare: String = ascii_trim_start(shown, "?")
+    let to: String
+    if bare.starts_with("Ptr<") {
+        to = bare[4..<(bare.len() - 1)]
+    } else {
+        to = ""
+    }
+    for param in p.export_params {
+        if param.name.text(p.src) != x {
+            continue
+        }
+        if param.type_name.text(p.src) != "?AnyPtr" && param.type_name.text(p.src) != "AnyPtr" {
+            break
+        }
+        if to.len() == 0 || to[0] < 'A' || to[0] > 'Z' {
+            return "declare the parameter as what C passes, `${x}: mut ${to}`, for a context passed with `mut` to the call that registers the callback"
+        }
+        var name = ""
+        for k, ch in to.bytes() {
+            if ch >= 'A' && ch <= 'Z' {
+                if k > 0 {
+                    name->append("_")
+                }
+                name->push(ch + ('a' - 'A'))
+            } else {
+                name->push(ch)
+            }
+        }
+        return "declare the parameter as what C passes, `${name}: mut ${to}`, for a context passed with `mut`, as `mut ${name}`, to the call that registers the callback"
+    }
+    return "write `let typed: ?${bare} = ptr::cast(${x})`, or a nonoptional type if the input is known non-null"
+}
+
+/// Reports foreign optional unwrap syntax, suggesting a null test or default.
+pub fn (p: mut Parser)->unwrap_habit(offset: u32, head: String, e: ast::ExprRef) {
+    let message: String = "${head}: an optional is unwrapped by a test for null, in an `if` whose block leaves"
+    let side: String = p.default_side(e)
+    let lead: String = "for a value to use when it is null, write `${side} ?? …`; to unwrap it, "
+    let next: Token = p->peek()
+    p->report_guard(offset, "unwrap", message, e, "        return …\n", guard_at(next.tag), lead)
+}
+
+/// Records a foreign trailing `?` or `?.` with its optional-value recovery advice.
+pub fn (p: mut Parser)->after_question(e: ast::ExprRef) ast::ExprRef!Error {
+    let q: Token = p->advance()
+    let next: Token = p->peek()
+    let chained: bool = next.tag == Tag.Dot || next.tag == Tag.Arrow
+    let unwrap: ast::Unwrap
+    if chained {
+        let field: Token = p.peek_at(1)
+        let name: String
+        if field.tag == Tag.Ident {
+            name = p.text(field)
+        } else {
+            name = "field"
+        }
+        unwrap = ast::Unwrap{
+            message: "there is no `?${p.text(next)}`: an optional is tested for null before its fields are read",
+            fix: "bind it with `let`, and leave in an `if` when it is null; after the `if`, read `y.${name}` (for a value to use when it is null, assign a `let` in each block of an `if` instead):",
+            detail: "    let y = ${p.source(e)}\n    if y == null {\n        return …\n    }\n",
+        }
+    } else {
+        unwrap = p.guard_words(
+            "there is no `?` after a value: an `if` that tests for null returns `null`",
+            e,
+            "        return null\n",
+            guard_at(next.tag),
+            "",
+        )
+    }
+    return p->new_expr(
+        p.arena.expr(e).start,
+        q.end,
+        ast::ExprKind.Question{
+            operand: e,
+            at: q.start,
+            chained: chained,
+            unwrap: p.arena.unwraps->add(own unwrap),
+        },
+    )
+}
+
+/// Whether `?` has a matching `:` ahead before the expression ends.
+pub fn (p: Parser).ternary_ahead() bool {
+    var depth: u32 = 0
+    for t in p.tokens[(p.pos + 1)..] {
+        match t.tag {
+            Tag.Colon => {
+                if depth == 0 {
+                    return true
+                }
+            }
+            Tag.Lparen, Tag.Lbrace => depth += 1
+            Tag.Rparen, Tag.Rbrace => {
+                if depth == 0 {
+                    return false
+                }
+                depth -= 1
+            }
+            Tag.Comma => {
+                if depth == 0 {
+                    return false
+                }
+            }
+            Tag.Newline => {
+                if p.paren_depth == 0 {
+                    return false
+                }
+            }
+            Tag.Eof => return false
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Reads a C ternary for the diagnostic that rewrites it as `if` blocks.
+pub fn (p: mut Parser)->ternary(cond: ast::ExprRef, io: std::Io) ast::ExprRef!Error {
+    let q: Token = p->peek()
+    let t: Ternary = try p->parse_ternary(cond, io)
+    let end: u32 = p.last_end()
+    let whole: bool = ends_statement(p->peek().tag)
+    let start: u32 = p.arena.expr(cond).start
+    let into: ?Into = p.into
+    let message: String
+    let fix: String
+    var lines = ""
+    if whole && p.return_value == start {
+        message = "there is no `c ? a : b`: a value that depends on a condition is returned from each block of an `if`"
+        fix = "return in each block of an `if`:"
+        p.ternary_lines(mut lines, own t, "    ", "return ")
+    } else if whole && into != null && into.value_start == start {
+        message = "there is no `c ? a : b`: a value that depends on a condition is a `let` assigned once in each block of an `if`"
+        let keyword: ?String = into.keyword
+        if keyword != null {
+            let mutable: bool = keyword == "var"
+            let ty: ?String = into.type_text
+            let type_text: String
+            let note: String
+            if ty == null {
+                type_text = "…"
+                note = "; write the type in place of `…`"
+            } else {
+                type_text = ty
+                note = ""
+            }
+            let preface: String
+            let binding: String
+            let changes: String
+            if mutable {
+                preface = "a `var` can't be declared without a value, so "
+                binding = "`let`, "
+                changes = " (if it changes later, keep the `var` and give it a starting value, as in `var ${into.name}: ${type_text} = …`)"
+            } else {
+                preface = ""
+                binding = ""
+                changes = ""
+            }
+            fix = "${preface}declare `${into.name}` with ${binding}its type and no value, then assign it in each block of an `if`${changes}${note}:"
+            lines->append("    let ${into.name}: ${type_text}\n")
+        } else {
+            fix = "assign `${into.name}` in each block of an `if`:"
+        }
+        p.ternary_lines(mut lines, own t, "    ", "${into.name} ${into.symbol} ")
+    } else {
+        let src: String = p.src.text
+        let previous: ?usize = src[..<usize(start)].last_index_of("\n")
+        let following: ?usize = src[usize(end)..].index_of("\n")
+        let line_start: usize
+        let line_end: usize
+        if previous == null {
+            line_start = 0
+        } else {
+            line_start = previous + 1
+        }
+        if following == null {
+            line_end = src.len()
+        } else {
+            line_end = usize(end) + following
+        }
+        let before: String = ascii_trim_start(src[line_start..<usize(start)], " \t")
+        let after: String = ascii_trim_end(src[usize(end)..<line_end], " \t\r")
+        if before.len() == 0 && after.len() == 0 && p.paren_depth == 0 {
+            message = "there is no `c ? a : b`: an `if` chooses which of two statements runs"
+            fix = "write an `if` with one in each block:"
+            p.ternary_lines(mut lines, own t, "    ", "")
+        } else {
+            message = "there is no `c ? a : b`: a value that depends on a condition is a `let` assigned once in each block of an `if`"
+            fix = "declare `result` with its type and no value, assign it in each block of an `if`, then use it; write the type in place of `…`:"
+            lines->append("    let result: …\n")
+            p.ternary_lines(mut lines, own t, "    ", "result = ")
+            lines->append("    ${before}result${after}\n")
+        }
+    }
+    p.diags->add_detail(p.src, q.start, "ternary", own message, own fix, own lines)
+    return p->new_expr(start, end, ast::ExprKind.Bad)
+}
+
+fn (p: mut Parser)->parse_ternary(cond: ast::ExprRef, io: std::Io) Ternary!Error {
+    p->advance()
+    let then: Branch = try p->ternary_branch(io)
+    try p->expect(Tag.Colon, "`:` after the value to use when the condition holds")
+    let other: Branch = try p->ternary_branch(io)
+    return Ternary{ cond: cond, then: own then, other: own other }
+}
+
+fn (p: mut Parser)->ternary_branch(io: std::Io) Branch!Error {
+    let e: ast::ExprRef = try p->parse_default(io)
+    if p->peek().tag == Tag.Question && p.ternary_ahead() {
+        let branch: Ternary = try p->parse_ternary(e, io)
+        return Branch.Ternary{ value: own branch }
+    }
+    return Branch.Value{ value: e }
+}
+
+fn (p: Parser).ternary_lines(out: mut String, t: own Ternary, indent: String, lead: String) {
+    let inner: String = "${indent}    "
+    out->append("${indent}if ${p.unparenthesised(t.cond)} {\n")
+    var at: Ternary = own t
+    for {
+        p.branch_lines(mut out, own at.then, inner, lead)
+        let other: Branch = own at.other
+        match other {
+            Branch.Ternary => {
+                at = own other.value
+                out->append("${indent}} else if ${p.unparenthesised(at.cond)} {\n")
+            }
+            Branch.Value => {
+                out->append("${indent}} else {\n")
+                p.branch_lines(mut out, own other, inner, lead)
+                out->append("${indent}}\n")
+                return
+            }
+        }
+    }
+}
+
+fn (p: Parser).branch_lines(out: mut String, b: own Branch, indent: String, lead: String) {
+    match b {
+        Branch.Value => out->append("${indent}${lead}${p.unparenthesised(b.value)}\n")
+        Branch.Ternary => p.ternary_lines(mut out, own b.value, indent, lead)
+    }
+}
+
+fn (p: Parser).unparenthesised(e: ast::ExprRef) String in p {
+    let kind: ast::ExprKind = p.arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Paren => return p.source(kind.value)
+        _ => return p.source(e)
+    }
+}
+
+/// Reads Zig's `orelse` for the default or null-test diagnostic.
+pub fn (p: mut Parser)->or_else(e: ast::ExprRef, op: Token, io: std::Io) ast::ExprRef!Error {
+    let body: ElseBody = try p->parse_else_body(io)
+    let next: Token = p->peek()
+    p->no_unwrap_word(
+        e,
+        op,
+        "unwrap",
+        "there is no `orelse`",
+        body.block,
+        body.braced,
+        guard_at(next.tag),
+    )
+    return p->new_expr(p.arena.expr(e).start, p.last_end(), ast::ExprKind.Bad)
+}
+
+fn guard_at(tag: Tag) GuardAt {
+    if ends_statement(tag) {
+        return GuardAt.Value
+    }
+    return GuardAt.Inner
+}
+
+fn ascii_trim_start(text: String, skip: String) String in text {
+    var lo: usize = 0
+    for lo < text.len() && has_any_byte(text[lo..<(lo + 1)], skip) {
+        lo += 1
+    }
+    return text[lo..]
+}
+
+fn ascii_trim_end(text: String, skip: String) String in text {
+    var hi: usize = text.len()
+    for hi > 0 && has_any_byte(text[(hi - 1)..<hi], skip) {
+        hi -= 1
+    }
+    return text[..<hi]
+}
+
+const CALL_MACROS: [7]String = [
+    "println",
+    "print",
+    "eprintln",
+    "eprint",
+    "format",
+    "assert",
+    "assert_eq",
+]
+const ARITHMETIC_HABITS: [5]String = ["Add", "Sub", "Mul", "Div", "Neg"]
+const ARITHMETIC_OPERATORS: [5]ast::Operator = [
+    ast::Operator.Add,
+    ast::Operator.Sub,
+    ast::Operator.Mul,
+    ast::Operator.Div,
+    ast::Operator.Neg,
+]

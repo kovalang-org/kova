@@ -1,0 +1,686 @@
+//! Diagnostics are data: a stable short name, a place, a message and an optional fix.
+//! `render` shows them as text. An error stops the build; a warning marks code that
+//! compiles but is probably unfinished, and is an error in a release build.
+
+import std
+import std::ascii
+import std::utf8
+
+/// One source file of a module.
+pub struct Source {
+    /// The file name, relative to the module directory.
+    pub name: String,
+    pub text: String,
+    synthesized: String = "",
+    /// Byte offset of the start of each line.
+    pub line_starts: List<u32>,
+    /// A file of the standard library's own source.
+    pub in_std: bool = false,
+    /// The module's import path, empty in a directory with no manifest.
+    pub module: String = "",
+    /// The slot of this source in the slice passed to `render` (zero for one source).
+    pub source_index: usize = 0,
+}
+
+/// Text in the source, or in its shared buffer for spellings the parser synthesizes.
+pub struct Spelling {
+    pub start: u32,
+    pub end: u32,
+    synthesized: bool = false,
+}
+
+pub fn Spelling.span(start: u32, end: u32) Spelling {
+    return Spelling{ start: start, end: end, .. }
+}
+
+pub fn (s: Spelling).size() usize {
+    return usize(s.end - s.start)
+}
+
+/// Whether this spelling is exactly the given range of the original source.
+pub fn (s: Spelling).is_source_span(start: u32, end: u32) bool {
+    return !s.synthesized && s.start == start && s.end == end
+}
+
+/// A subrange of this spelling, regardless of backing buffer.
+pub fn (s: Spelling).sub(start: usize, end: usize) Spelling {
+    return Spelling{
+        start: s.start + u32(start),
+        end: s.start + u32(end),
+        synthesized: s.synthesized,
+    }
+}
+
+pub fn (s: Source).spelling(span: Spelling) String in s {
+    if span.synthesized {
+        return s.synthesized[usize(span.start)..<usize(span.end)]
+    }
+    return s.text[usize(span.start)..<usize(span.end)]
+}
+
+/// Retains text by span, copying only when it differs from the source at `at`.
+pub fn (s: mut Source)->save_spelling(at: u32, text: String) Spelling {
+    let start: usize = usize(at)
+    if start <= s.text.len() && text.len() <= s.text.len() - start {
+        let end: usize = start + text.len()
+        if s.text[start..<end] == text {
+            return Spelling{ start: at, end: u32(end), .. }
+        }
+    }
+    return s->synthesize_spelling(text)
+}
+
+/// Retains text assembled by the parser when there is no source span to reuse.
+pub fn (s: mut Source)->synthesize_spelling(text: String) Spelling {
+    let saved: u32 = u32(s.synthesized.len())
+    s.synthesized->append(text)
+    return Spelling{ start: saved, end: u32(s.synthesized.len()), synthesized: true }
+}
+
+pub fn Source.empty() Source {
+    return Source{ name: "", text: "", line_starts: List<u32>.new(), .. }
+}
+
+pub fn Source.init(name: own String, text: own String) Source {
+    var s = Source.empty()
+    s->load(own name, own text)
+    return s
+}
+
+/// Loads a new file, retaining room for line offsets and synthesized text.
+/// Spans and diagnostics from the old file must no longer be in use.
+pub fn (s: mut Source)->load(name: own String, text: own String) {
+    s.line_starts->clear()
+    s.line_starts->push(0)
+    for i, c in text.bytes() {
+        if c == '\n' {
+            s.line_starts->push(u32(i + 1))
+        }
+    }
+    s.name = own name
+    s.text = own text
+    s.synthesized->clear()
+    s.in_std = false
+    s.module = ""
+    s.source_index = 0
+}
+
+pub struct LineCol {
+    pub line: u32,
+    pub col: u32,
+}
+
+/// 1-based line and byte column of an offset.
+pub fn (s: Source).line_col(offset: u32) LineCol {
+    var lo: usize = 0
+    var hi: usize = s.line_starts.len()
+    for hi - lo > 1 {
+        let mid: usize = (lo + hi) / 2
+        if s.line_starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return LineCol{ line: u32(lo + 1), col: offset - s.line_starts[lo] + 1 }
+}
+
+/// The byte span of the line `at` is on, including its newline.
+pub fn (s: Source).line_span(at: u32) [2]u32 {
+    let line: u32 = s.line_starts[usize(s.line_col(at).line - 1)]
+    let next: ?usize = s.text[usize(at)..].index_of("\n")
+    if next != null {
+        return [line, at + u32(next) + 1]
+    }
+    return [line, u32(s.text.len())]
+}
+
+/// The text of a 1-based line, without its line ending.
+pub fn (s: Source).line_text(line: u32) String in s {
+    let index = usize(line)
+    let start = usize(s.line_starts[index - 1])
+    var end: usize = s.text.len()
+    if index < s.line_starts.len() {
+        end = usize(s.line_starts[index]) - 1
+    }
+    if end > start && s.text[end - 1] == '\r' {
+        end -= 1
+    }
+    return s.text[start..<end]
+}
+
+/// Inserts the imports `line` after the last import, or below the file's header.
+pub fn (s: Source).import_piece(last_import: ?u32, line: String) Piece {
+    let file: String = s.text
+    if last_import == null {
+        var at: u32 = 0
+        var k: usize = 0
+        for file[k..].starts_with("//") {
+            let next: ?usize = file[k..].index_of("\n")
+            if next == null {
+                break
+            }
+            k += next + 1
+            if file[k..].starts_with("\n") {
+                at = u32(k + 1)
+                break
+            }
+        }
+        return Piece{ start: at, end: at, text: "${line}\n\n", .. }
+    }
+    let next: ?usize = file[usize(last_import)..].index_of("\n")
+    if next == null {
+        let end = u32(file.len())
+        return Piece{ start: end, end: end, text: "\n${line}", .. }
+    }
+    let at: u32 = last_import + u32(next) + 1
+    return Piece{ start: at, end: at, text: "${line}\n", .. }
+}
+
+/// One change a fix makes to a file: `text` replaces the bytes `start..<end`.
+pub struct Piece {
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
+    /// The file it changes, if different from the diagnostic's own.
+    pub file: ?String = null,
+}
+
+/// `text` with the non-overlapping pieces of a single file's `edit` applied, in any order.
+pub fn apply_edit(text: String, edit: []Piece) String {
+    let sorted: List<PieceKey> = sorted_pieces(edit)
+    var out = ""
+    var at: usize = 0
+    for key in sorted {
+        let p: Piece = edit[key.index]
+        out->append(text[at..<usize(p.start)])
+        out->append(p.text)
+        at = usize(p.end)
+    }
+    out->append(text[at..])
+    return out
+}
+
+struct PieceKey {
+    start: u32,
+    index: usize,
+}
+
+fn sorted_pieces(edit: []Piece) List<PieceKey> {
+    var keys = List<PieceKey>.new()
+    for i, p in edit {
+        if p.file != null {
+            panic("expected edits of a single file")
+        }
+        keys->push(PieceKey{ start: p.start, index: i })
+    }
+    keys->sort_by(PieceKey.before)
+    return keys
+}
+
+fn (a: PieceKey).before(b: PieceKey) bool {
+    return a.start < b.start
+}
+
+/// Maps an offset in the edited text back to the original; inserted text maps to the
+/// start of the piece it replaced.
+pub fn edited_from(offset: u32, edit: []Piece) u32 {
+    let sorted: List<PieceKey> = sorted_pieces(edit)
+    var shift: i64 = 0
+    for key in sorted {
+        let p: Piece = edit[key.index]
+        let new_start = i64(p.start) + shift
+        if i64(offset) < new_start {
+            break
+        }
+        if i64(offset) < new_start + i64(p.text.len()) {
+            return p.start
+        }
+        shift += i64(p.text.len()) - i64(p.end - p.start)
+    }
+    return u32(i64(offset) - shift)
+}
+
+pub const MODULE_DOT_TYPE: String = "a type from an imported module uses `::` after the module's name in this file, not `.`"
+
+pub enum VerifyEdit implements std::Equality {
+    None,
+    Compile,
+    NumericCast,
+}
+
+pub struct Diagnostic {
+    /// Short stable name, such as `untyped-literal`.
+    pub name: String,
+    pub warning: bool = false,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    /// The source slot from which `render` borrows the line text.
+    pub source_index: usize = 0,
+    pub message: String,
+    pub fix: ?String,
+    /// Exact source changes, empty for a fix that is prose alone.
+    pub edit: List<Piece> = List<Piece>.new(),
+    /// Whether this edit needs an isolated recheck before it can be offered.
+    pub verify_edit: VerifyEdit = VerifyEdit.None,
+    /// Lines shown after the fix, already indented.
+    pub detail: ?String = null,
+    /// The function that no test reaches, making this error a development warning.
+    pub unreached: ?String = null,
+    /// Later diagnostics in this file are hidden because the rest could be read wrong.
+    pub hides_rest: bool = false,
+}
+
+pub struct DiagnosticList {
+    pub items: List<Diagnostic> = List<Diagnostic>.new(),
+}
+
+pub fn (l: mut DiagnosticList)->add(
+    src: Source,
+    offset: u32,
+    name: own String,
+    message: own String,
+    fix: own ?String,
+) {
+    l->add_detail(src, offset, own name, own message, own fix, null)
+}
+
+pub fn (l: mut DiagnosticList)->add_detail(
+    src: Source,
+    offset: u32,
+    name: own String,
+    message: own String,
+    fix: own ?String,
+    detail: own ?String,
+) {
+    let lc: LineCol = src.line_col(offset)
+    l.items->push(
+        Diagnostic{
+            name: own name,
+            file: src.name.clone(),
+            line: lc.line,
+            col: lc.col,
+            source_index: src.source_index,
+            message: own message,
+            fix: own fix,
+            detail: own detail,
+            ..
+        },
+    )
+}
+
+/// Adds an error whose fix is `edit`, which `fix` says in words.
+pub fn (l: mut DiagnosticList)->add_edit(
+    src: Source,
+    offset: u32,
+    name: own String,
+    message: own String,
+    fix: own String,
+    edit: own List<Piece>,
+) {
+    l->add_detail(src, offset, own name, own message, own fix, null)
+    l.items[l.items.len() - 1].edit = own edit
+}
+
+/// Cut `code` as `render_one` does when quoting a long run. Never for the text of an edit.
+pub fn quote(code: String) String {
+    if code.len() <= MAX_QUOTE {
+        return code.clone()
+    }
+    let cut: [2]usize = ends(code)
+    return "${code[..<cut[0]]}…${code[cut[1]..]}"
+}
+
+/// Quote `parts` in sequence, copying no more than a bounded prefix and suffix.
+pub fn quote_parts(parts: []String) String {
+    var len: usize = 0
+    for p in parts {
+        len += p.len()
+    }
+    if len <= MAX_QUOTE {
+        var out = ""
+        for p in parts {
+            out->append(p)
+        }
+        return out
+    }
+    var both = [BOTH_QUOTE]u8.filled(0)
+    var head: usize = 0
+    for p in parts {
+        let n: usize = min(p.len(), MAX_QUOTE - head)
+        both[head..<(head + n)] = p.bytes()[..<n]
+        head += n
+    }
+    var tail: usize = BOTH_QUOTE
+    var k: usize = parts.len()
+    for k > 0 && tail > MAX_QUOTE {
+        k -= 1
+        let p: String = parts[k]
+        let n: usize = min(p.len(), tail - MAX_QUOTE)
+        tail -= n
+        both[tail..<(tail + n)] = p.bytes()[(p.len() - n)..]
+    }
+    let code = String.over(both)
+    let cut: [2]usize = ends(code)
+    return "${code[..<cut[0]]}…${code[cut[1]..]}"
+}
+
+/// The largest source window a diagnostic shows, in bytes. A line is cut around its
+/// place; a detail line or a backtick-delimited run keeps its ends. Cuts are marked `…`.
+pub const MAX_QUOTE: usize = 400
+const BOTH_QUOTE: usize = 2 * MAX_QUOTE
+
+fn min(a: usize, b: usize) usize {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn write_words(w: mut String, text: String) {
+    var first = true
+    for run in text.split("`") {
+        if !first {
+            w->append("`")
+        }
+        write_code(mut w, run)
+        first = false
+    }
+}
+
+fn write_code(w: mut String, code: String) {
+    if code.len() <= MAX_QUOTE {
+        w->append(code)
+        return
+    }
+    let cut: [2]usize = ends(code)
+    w->append("${code[..<cut[0]]}…${code[cut[1]..]}")
+}
+
+fn ends(code: String) [2]usize {
+    let half: usize = (MAX_QUOTE - "…".len()) / 2
+    var end: usize = code.len() - half
+    for end < code.len() && (code[end] & 0xc0) == 0x80 {
+        end += 1
+    }
+    return [char_start(code, half), end]
+}
+
+fn pad(w: mut String, text: String) {
+    var i: usize = 0
+    for i < text.len() {
+        let decoded: ?utf8::Decoded = utf8::get(text, i)
+        if decoded == null {
+            break
+        }
+        let c: u32 = decoded.code_point
+        if c == u32('\t') {
+            w->append("\t")
+        } else if wide(c) {
+            w->append("  ")
+        } else {
+            w->append(" ")
+        }
+        // Zig gives a space to each invalid byte, not each maximal invalid subpart.
+        if (
+            c == utf8::REPLACEMENT_CHARACTER
+            && !utf8::is_valid(text[i..<(i + decoded.encoded_length)])
+        ) {
+            i += 1
+        } else {
+            i += decoded.encoded_length
+        }
+    }
+}
+
+fn wide(c: u32) bool {
+    return (
+        (c >= 0x1100 && c <= 0x115f)
+        || (c >= 0x2e80 && c <= 0xa4cf && c != 0x303f)
+        || (c >= 0xac00 && c <= 0xd7a3)
+        || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0xfe30 && c <= 0xfe4f)
+        || (c >= 0xff00 && c <= 0xff60)
+        || (c >= 0xffe0 && c <= 0xffe6)
+        || (c >= 0x1f300 && c <= 0x1f64f)
+        || (c >= 0x1f900 && c <= 0x1f9ff)
+        || (c >= 0x20000 && c <= 0x3fffd)
+    )
+}
+
+fn char_start(text: String, i: usize) usize {
+    var at: usize = i
+    for at > 0 && at < text.len() && (text[at] & 0xc0) == 0x80 {
+        at -= 1
+    }
+    return at
+}
+
+/// The indefinite article before `name` according to how its first letters are said.
+pub fn article(name: String) String {
+    if name.len() == 0 || !ascii::is_letter(name[0]) {
+        return "a"
+    }
+    let end: ?usize = name.index_of("::")
+    if end != null {
+        let module: String = name[..<end]
+        var has_vowel = false
+        for c in module.bytes() {
+            if is_in(c, "aeiouyAEIOUY") {
+                has_vowel = true
+                break
+            }
+        }
+        if module != "std" && !has_vowel {
+            if is_in(lower(name[0]), "aefhilmnorsx") {
+                return "an"
+            }
+            return "a"
+        }
+    }
+    var letters = [4]u8.filled(0)
+    for i, c in name[..<min(name.len(), letters.len())].bytes() {
+        letters[i] = lower(c)
+    }
+    let said_by_letters: bool = (
+        !ascii::is_letter(letters[1]) || (is_upper(name[0]) && is_upper(name[1]))
+    )
+    if said_by_letters {
+        if is_in(letters[0], "aefhilmnorsx") {
+            return "an"
+        }
+        return "a"
+    }
+    if letters[0] != 'u' {
+        if is_in(letters[0], "aeio") {
+            return "an"
+        }
+        return "a"
+    }
+    if letters[1] == 'n' {
+        if letters[2] == 'i' && !is_in(letters[3], "mn") {
+            return "a"
+        }
+        return "an"
+    }
+    if !is_in(letters[1], "aeiou") && is_in(letters[2], "aeiouy") {
+        return "a"
+    }
+    return "an"
+}
+
+fn is_in(c: u8, set: String) bool {
+    return set.bytes().contains(c)
+}
+
+fn is_upper(c: u8) bool {
+    return c >= 'A' && c <= 'Z'
+}
+
+fn lower(c: u8) u8 {
+    if is_upper(c) {
+        return c + ('a' - 'A')
+    }
+    return c
+}
+
+/// Formats the name in backticks after its article, as in "an `Op`".
+pub fn an(name: String) Article in name {
+    return Article{ name: name[0..] }
+}
+
+pub struct Article implements std::Format {
+    pub name: String,
+}
+
+pub fn (a: Article).format(w: mut String) {
+    w->append("${article(a.name)} `${a.name}`")
+}
+
+fn (a: Diagnostic).before(b: Diagnostic) bool {
+    if a.file != b.file {
+        return a.file < b.file
+    }
+    if a.line != b.line {
+        return a.line < b.line
+    }
+    return a.col < b.col
+}
+
+/// Sorts the diagnostics by file, then position.
+pub fn sort(diags: mut []Diagnostic) {
+    diags->sort_by(Diagnostic.before)
+}
+
+/// Drops diagnostics after one that hides the rest of its file. The list must be sorted.
+pub fn drop_hidden(diags: mut List<Diagnostic>) {
+    var kept: usize = 0
+    var hidden: ?usize = null
+    for i in 0..<diags.len() {
+        if hidden != null && diags[hidden].file == diags[i].file {
+            continue
+        }
+        if diags[i].hides_rest {
+            hidden = kept
+        }
+        if i != kept {
+            diags->swap(kept, i)
+        }
+        kept += 1
+    }
+    diags->keep_first(kept)
+}
+
+/// Sorts and writes diagnostics followed by a count. `sources` must place each source at
+/// its `source_index` and keep its original text.
+pub fn render(w: mut String, diags: mut []Diagnostic, sources: []Source) {
+    sort(mut diags)
+    for d in diags {
+        let source: Source = sources[d.source_index]
+        if source.source_index != d.source_index || source.name != d.file {
+            panic("wrong source for diagnostic")
+        }
+        render_one(mut w, d, source.line_text(d.line))
+        w->append("\n")
+    }
+    count(mut w, diags)
+}
+
+/// Writes the count of errors and warnings in `diags`.
+pub fn count(w: mut String, diags: []Diagnostic) {
+    var warnings: usize = 0
+    for d in diags {
+        if d.warning {
+            warnings += 1
+        }
+    }
+    let errors: usize = diags.len() - warnings
+    if errors > 0 {
+        w->append("${errors} error")
+        if errors != 1 {
+            w->append("s")
+        }
+        if warnings > 0 {
+            w->append(", ")
+        } else {
+            w->append("\n")
+        }
+    }
+    if warnings > 0 {
+        w->append("${warnings} warning")
+        if warnings != 1 {
+            w->append("s")
+        }
+        w->append("\n")
+    }
+}
+
+/// Writes a diagnostic with its source line, caret, fix and detail. Long source excerpts
+/// are cut on character boundaries (see `MAX_QUOTE`).
+pub fn render_one(w: mut String, d: Diagnostic, line: String) {
+    let kind: String
+    if d.warning {
+        kind = "warning"
+    } else {
+        kind = "error"
+    }
+    w->append("${d.file}:${d.line}:${d.col}: ${kind}[${d.name}]: ")
+    write_words(mut w, d.message)
+    w->append("\n")
+    let at: usize = min(usize(d.col - 1), line.len())
+    let start: usize
+    let end: usize
+    if line.len() > MAX_QUOTE {
+        let before: usize
+        if at >= MAX_QUOTE / 2 {
+            before = at - MAX_QUOTE / 2
+        } else {
+            before = 0
+        }
+        start = char_start(line, min(before, line.len() - MAX_QUOTE))
+        end = char_start(line, min(line.len(), start + MAX_QUOTE))
+    } else {
+        start = 0
+        end = line.len()
+    }
+    if line.len() > 0 {
+        w->append("    ")
+        if start > 0 {
+            w->append("…")
+        }
+        w->append(line[start..<end])
+        if end < line.len() {
+            w->append("…")
+        }
+    }
+    w->append("\n    ")
+    if start > 0 {
+        w->append(" ")
+    }
+    pad(mut w, line[start..<at])
+    w->append("^\n")
+    let fix: ?String = d.fix
+    if fix != null {
+        w->append("  fix: ")
+        write_words(mut w, fix)
+        w->append("\n")
+    }
+    let detail: ?String = d.detail
+    if detail != null {
+        var first = true
+        for code in detail.split("\n") {
+            if !first {
+                w->append("\n")
+            }
+            write_code(mut w, code)
+            first = false
+        }
+    }
+    let unreached: ?String = d.unreached
+    if d.warning && unreached != null {
+        w->append(
+            "  note: no test reaches `${unreached}`, so this error is a warning until `--release`\n",
+        )
+    }
+}

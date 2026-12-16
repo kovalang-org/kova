@@ -1,0 +1,2027 @@
+//! Parse expression atoms, including aggregate and numeric literals.
+
+import std
+import std::ascii
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::checker::habits
+
+const COPY_ADVICE: String = "write `dst[..] = src`, or name a run, as `buf[at..<(at + src.len())] = src`"
+const INT_FORMS: String = "write it in decimal (`255`), hex (`0xFF`), octal (`0o644`) or binary (`0b1010`); `_` may group digits, as in `1_000_000`"
+
+enum LiteralAhead implements std::Equality {
+    No,
+    Yes,
+    EmptyInHeader,
+    Positional,
+}
+
+/// The call node converting a numeric or array literal to a type, after stripping parentheses.
+pub fn typed_literal(e: ast::ExprRef, arena: ast::Arena, src: diag::Source) ?ast::ExprRef {
+    let x: ast::ExprRef = e.strip_parens(arena)
+    let k: ast::ExprKind = arena.expr(x).kind
+    match k {
+        ast::ExprKind.Call => {
+            if k.args.len() != 1 || k.type_args != null {
+                return null
+            }
+            let arg: ast::ExprRef = arena.operands.get(k.args)[0].strip_parens(arena)
+            match arena.expr(arg).kind {
+                ast::ExprKind.Int, ast::ExprKind.Float => {
+                    let t: ?checked::Type = checked::Type.from_name(k.callee.text(src))
+                    if t != null && t.is_number() {
+                        return x
+                    }
+                }
+                ast::ExprKind.ArrayLit => {
+                    if k.callee.text(src).starts_with("[") {
+                        return x
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+/// Whether `e` is a field or an item of a place, such as `m.slots[i]`.
+pub fn is_place_path(e: ast::ExprRef, arena: ast::Arena) bool {
+    var at: ast::ExprRef = e.strip_parens(arena)
+    let root: ast::ExprKind = arena.expr(at).kind
+    match root {
+        ast::ExprKind.Field, ast::ExprKind.Index, ast::ExprKind.Slice => {}
+        _ => return false
+    }
+    for {
+        let k: ast::ExprKind = arena.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = k.object.strip_parens(arena)
+            ast::ExprKind.Index => at = k.object.strip_parens(arena)
+            ast::ExprKind.Slice => at = k.object.strip_parens(arena)
+            ast::ExprKind.Name => return true
+            _ => return false
+        }
+    }
+}
+
+/// Whether `tag` starts a value such as a condition after `while`.
+pub fn starts_value(tag: Tag) bool {
+    match tag {
+        Tag.Ident,
+        Tag.Int,
+        Tag.Float,
+        Tag.String,
+        Tag.ForeignString,
+        Tag.Char,
+        Tag.KwTrue,
+        Tag.KwFalse,
+        Tag.KwNull,
+        Tag.Lparen,
+        Tag.Bang,
+        Tag.Minus => return true
+        _ => return false
+    }
+}
+
+fn (p: Parser).literal_ahead(brace: usize) LiteralAhead {
+    let ahead: LiteralAhead = p.named_literal_form(brace)
+    if ahead != LiteralAhead.No || p.in_header || p.in_pattern {
+        return ahead
+    }
+    return LiteralAhead.Positional
+}
+
+fn (p: Parser).named_literal_form(brace: usize) LiteralAhead {
+    let i: usize = p.token_after(brace)
+    let first: Token = p.tokens[i]
+    let in_value_header: bool = p.in_header && !p.in_pattern
+    if first.tag == Tag.DotDot {
+        return LiteralAhead.Yes
+    }
+    if first.tag == Tag.Ident {
+        let after: Tag = p.tokens[p.token_after(i)].tag
+        if after == Tag.Colon || (!in_value_header && (after == Tag.Comma || after == Tag.Rbrace)) {
+            return LiteralAhead.Yes
+        }
+        return LiteralAhead.No
+    }
+    if first.tag != Tag.Rbrace {
+        return LiteralAhead.No
+    }
+    if !in_value_header {
+        return LiteralAhead.Yes
+    }
+    if i != brace + 1 {
+        return LiteralAhead.No
+    }
+    match p.tokens[i + 1].tag {
+        Tag.Newline, Tag.Eof, Tag.KwElse, Tag.Rbrace, Tag.Rparen, Tag.Comma => {
+            return LiteralAhead.No
+        }
+        _ => return LiteralAhead.EmptyInHeader
+    }
+}
+
+fn is_type_name(name: String) bool {
+    let cut: ?std::Cut = name.cut_last("::")
+    if cut != null {
+        return ast::is_type_shaped(cut.after)
+    }
+    return ast::is_type_shaped(name)
+}
+
+fn (p: mut Parser)->dotted_literal_or_variant(io: std::Io) ?ast::ExprRef!Error {
+    let end: ?usize = p.dotted_path_end(p.pos)
+    if end == null {
+        return null
+    }
+    var after: usize = p.next_in_expr(end)
+    let generic: bool = p.tokens[after].tag == Tag.Less
+    if generic {
+        let close: ?usize = p.type_args_end(after)
+        if close == null {
+            return null
+        }
+        after = p.next_in_expr(close)
+    }
+    let literal: LiteralAhead
+    if p.tokens[after].tag == Tag.Lbrace {
+        literal = p.literal_ahead(after)
+    } else {
+        literal = LiteralAhead.No
+    }
+    if literal == LiteralAhead.No {
+        if p.tokens[after].tag != Tag.Dot {
+            return null
+        }
+        let variant: usize = p.next_in_expr(after)
+        if p.tokens[variant].tag != Tag.Ident || !ast::is_type_shaped(p.text(p.tokens[variant])) {
+            return null
+        }
+        if !p.in_pattern {
+            let brace: usize = p.next_in_expr(variant)
+            if p.tokens[brace].tag != Tag.Lbrace || p.literal_ahead(brace) == LiteralAhead.No {
+                return null
+            }
+        }
+    }
+    let module: String = p.text(p.tokens[p.pos])
+    if (
+        go_wait_group_type(module, p.text(p.tokens[end]))
+        && p.token_after(p.token_after(p.pos)) == end
+    ) {
+        var imported = false
+        for imp in p.imports {
+            if imp.binds(p.src) == module {
+                imported = true
+                break
+            }
+        }
+        if !imported {
+            return null
+        }
+    }
+    let path: WrittenPath = try p->type_path("a type name", TypePathPlace.TypeName)
+    let name: ast::Name = try p->literal_type_name(path.name, generic, io)
+    match literal {
+        LiteralAhead.No => {
+            return p->new_expr(name.start, p.last_end(), ast::ExprKind.Name{ text: name.spelling })
+        }
+        LiteralAhead.EmptyInHeader => p->empty_in_header(name.start, name.text(p.src).clone())
+        LiteralAhead.Positional => return try p->parse_positional(name, null, io)
+        LiteralAhead.Yes => {}
+    }
+    return try p->parse_struct_lit(name, null, io)
+}
+
+fn (p: mut Parser)->literal_type_name(name: ast::Name, generic: bool, io: std::Io) ast::Name!Error {
+    if generic {
+        let args: List<TypeNode> = try p->parse_type_args(io)
+        let node = TypeNode{
+            depth: 0,
+            kind: TypeNodeKind.Name{ name: name.spelling },
+            args: own args,
+            ..
+        }
+        return p->save_type(name.start, node)
+    }
+    return name
+}
+
+fn (p: Parser).next_in_expr(at: usize) usize {
+    if p.paren_depth > 0 {
+        return p.token_after(at)
+    }
+    return at + 1
+}
+
+fn (p: mut Parser)->named_literal_ahead() bool {
+    let brace: usize
+    if p->peek().tag == Tag.Less {
+        let close: ?usize = p.type_args_ahead()
+        if close == null {
+            return false
+        }
+        brace = p.next_in_expr(close)
+    } else {
+        brace = p.pos
+    }
+    return p.tokens[brace].tag == Tag.Lbrace && p.literal_ahead(brace) == LiteralAhead.Yes
+}
+
+/// Reads the literal after `Type.Variant`, or returns null without taking the variant name.
+pub fn (p: mut Parser)->literal_after(
+    object: ast::ExprRef,
+    variant: ast::Name,
+    io: std::Io,
+) ?ast::ExprRef!Error {
+    if p->peek().tag != Tag.Lbrace || variant.text(p.src)[0] < 'A' || variant.text(p.src)[0] > 'Z' {
+        return null
+    }
+    let node: ast::Expr = p.arena.expr(object)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Name => {
+            if !is_type_name(p.src.spelling(k.text)) {
+                return null
+            }
+            let ahead: LiteralAhead = p.literal_ahead(p.pos)
+            if ahead == LiteralAhead.No {
+                return null
+            }
+            let type_name = ast::Name{ start: node.start, spelling: k.text }
+            if ahead == LiteralAhead.Positional {
+                return try p->parse_positional(type_name, variant, io)
+            }
+            if ahead == LiteralAhead.EmptyInHeader {
+                p->empty_in_header(
+                    type_name.start,
+                    "${type_name.text(p.src)}.${variant.text(p.src)}",
+                )
+            }
+            return try p->parse_struct_lit(type_name, variant, io)
+        }
+        _ => return null
+    }
+}
+
+fn (p: mut Parser)->list_braces(name: ast::Name, io: std::Io) ast::ExprRef!Error {
+    p->advance()
+    p.paren_depth += 1
+    let items: String = try p->list_brace_items(io)
+    let close: Token = try p->expect(Tag.Rbrace, "`}` after the items")
+    p.paren_depth -= 1
+    let unqualified: String = name.text(p.src).trim_prefix("std::")
+    p->report(
+        name.start,
+        "list-literal",
+        "`${name.text(p.src)}{ … }` is no literal: a list of items is made by `from`, which moves the items of an array in",
+        "write `${unqualified}.from([${items}])`",
+    )
+    return p->new_expr(name.start, close.end, ast::ExprKind.Bad)
+}
+
+fn (p: mut Parser)->list_brace_items(io: std::Io) String!Error {
+    var items = ""
+    for p->peek().tag != Tag.Rbrace {
+        let v: ast::ExprRef!Error = p->parse_value(io)
+        if v.error != null {
+            p->skip_past_close()
+            return v.error
+        }
+        if items.len() > 0 {
+            items->append(", ")
+        }
+        items->append(p.source(v))
+        if p->peek().tag != Tag.Comma {
+            break
+        }
+        p->advance()
+    }
+    return items
+}
+
+fn (p: mut Parser)->empty_in_header(at: u32, name: String) {
+    p->report(
+        at,
+        "syntax",
+        "in the header of an `if`, a `for` or a `match`, `${name}{}` reads as `${name}` and an empty block",
+        "put the literal in parentheses: `(${name}{})`",
+    )
+}
+
+fn (p: mut Parser)->parse_struct_lit(
+    name: ast::Name,
+    variant: ?ast::Name,
+    io: std::Io,
+) ast::ExprRef!Error {
+    let in_header: bool = p.in_header
+    let base: usize = p.fields.len()
+    let result: ast::ExprRef!Error = p->parse_struct_lit_inner(name, variant, base, io)
+    p.fields->keep_first(base)
+    p.in_header = in_header
+    if result.error != null {
+        p->skip_past_close()
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->parse_struct_lit_inner(
+    name: ast::Name,
+    variant: ?ast::Name,
+    base: usize,
+    io: std::Io,
+) ast::ExprRef!Error {
+    let open: Token = p->advance()
+    p.paren_depth += 1
+    p.in_header = false
+    var shorthand = false
+    var rest: ?u32 = null
+    var rest_comma: u32 = 0
+    for p->peek().tag != Tag.Rbrace {
+        if p->peek().tag == Tag.DotDot {
+            let dots: Token = p->advance()
+            rest = dots.start
+            if !p.in_pattern {
+                if dots.end - dots.start != 2 {
+                    p->report_edit(
+                        dots.start,
+                        "struct-defaults",
+                        "a struct literal takes declared defaults with `..`, not `...`",
+                        [dots.start, dots.end],
+                        "..",
+                        "",
+                    )
+                }
+                let first: Token = p->peek()
+                if first.tag != Tag.Rbrace && first.tag != Tag.Comma {
+                    let rust: bool = (
+                        p.text(first) == "Default"
+                        && p.peek_at(1).tag == Tag.ColonColon
+                        && p.text(p.peek_at(2)) == "default"
+                        && p.peek_at(3).tag == Tag.Lparen
+                        && p.peek_at(4).tag == Tag.Rparen
+                    )
+                    let count: usize
+                    let after: Tag = p.peek_at(1).tag
+                    if rust {
+                        count = 5
+                    } else if (
+                        p.text(first) == "default" && (after == Tag.Rbrace || after == Tag.Comma)
+                    ) {
+                        count = 1
+                    } else {
+                        count = 0
+                    }
+                    if count > 0 {
+                        for _ in 0..<count {
+                            p->advance()
+                        }
+                        p->report_edit(
+                            dots.start,
+                            "struct-defaults",
+                            "`..` by itself takes the defaults declared on the struct's fields",
+                            [dots.start, p.last_end()],
+                            "..",
+                            "",
+                        )
+                    } else {
+                        try p->parse_value(io)
+                        p->report(
+                            dots.start,
+                            "struct-update",
+                            "a struct literal cannot take fields from another value with `..`",
+                            "name the fields and their values; use bare `..` only for declared defaults",
+                        )
+                    }
+                }
+                if p->peek().tag == Tag.Comma {
+                    rest_comma = p->advance().start
+                }
+            }
+            break
+        }
+        let f: Token = try p->expect(Tag.Ident, "a field name")
+        let field_name = ast::Name.span(f.start, f.end)
+        let sep: Token = p->peek()
+        let value: ast::ExprRef
+        if sep.tag == Tag.Colon {
+            p->advance()
+            value = try p->parse_value(io)
+        } else if sep.tag == Tag.Comma || sep.tag == Tag.Rbrace {
+            shorthand = true
+            value = p->new_expr(f.start, f.end, ast::ExprKind.Name{ text: field_name.spelling })
+        } else {
+            let message: String = "expected `:` after the field name `${field_name.text(p.src)}`, found ${p.describe(sep)}"
+            return p->fail(sep.start, message, "write `${field_name.text(p.src)}: ` and its value")
+        }
+        p.fields->push(ast::FieldInit{ name: field_name, value: value })
+        if p->peek().tag != Tag.Comma {
+            break
+        }
+        p->advance()
+    }
+    let close: Token = p->peek()
+    if close.tag != Tag.Rbrace {
+        if p.src.line_col(close.start).line != p.src.line_col(open.start).line {
+            return p->fail(
+                open.start,
+                "this `{` is not closed",
+                "add the `}` after the literal's last field",
+            )
+        }
+        let message: String = "expected `,` or `}` after a field's value, found ${p.describe(close)}"
+        return p->fail(close.start, message, "separate the fields with `,`")
+    }
+    p->advance()
+    p.paren_depth -= 1
+    if shorthand && !p.in_pattern {
+        let message: String
+        let lead: String
+        if variant != null {
+            lead = "write `${name.text(p.src)}.${variant.text(p.src)}{ "
+            message = "a variant's literal gives each field as `name: value`; there is no shorthand"
+        } else {
+            lead = "write `${name.text(p.src)}{ "
+            message = "a struct literal gives each field as `name: value`; there is no shorthand"
+        }
+        var fix: String = own lead
+        for k, f in p.fields[base..] {
+            if k > 0 {
+                fix->append(", ")
+            }
+            fix->append("${f.name.text(p.src)}: ${p.source(f.value)}")
+        }
+        if rest != null {
+            fix->append(", ..")
+        }
+        fix->append(" }`")
+        p->report(name.start, "syntax", message, fix)
+        return p->new_expr(name.start, close.end, ast::ExprKind.Bad)
+    }
+    let start: u32 = name.start
+    let lit = ast::StructLit{
+        type_name: name,
+        variant: variant,
+        fields: p.arena.field_inits->add(p.fields[base..]),
+        rest: rest,
+        rest_comma: rest_comma,
+        open: open.start,
+    }
+    return p->new_expr(start, close.end, ast::ExprKind.StructLit{ value: lit })
+}
+
+fn (p: mut Parser)->parse_positional(
+    name: ?ast::Name,
+    variant: ?ast::Name,
+    io: std::Io,
+) ast::ExprRef!Error {
+    let in_header: bool = p.in_header
+    let base: usize = p.expr_items.len()
+    let result: ast::ExprRef!Error = p->parse_positional_inner(name, variant, base, io)
+    p.expr_items->keep_first(base)
+    p.in_header = in_header
+    if result.error != null {
+        p->skip_past_close()
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->parse_positional_inner(
+    name: ?ast::Name,
+    variant: ?ast::Name,
+    base: usize,
+    io: std::Io,
+) ast::ExprRef!Error {
+    let open: Token = p->advance()
+    p.paren_depth += 1
+    p.in_header = false
+    for p->peek().tag != Tag.Rbrace {
+        let field: bool = p->peek().tag == Tag.Ident && p->peek_next().tag == Tag.Colon
+        if field || p->named_arg_ahead() {
+            p.expr_items->push(try p->named_arg(io))
+        } else {
+            p.expr_items->push(try p->parse_value(io))
+        }
+        if p->peek().tag != Tag.Comma {
+            break
+        }
+        p->advance()
+    }
+    let close: Token = p->peek()
+    if close.tag != Tag.Rbrace {
+        if p.src.line_col(close.start).line != p.src.line_col(open.start).line {
+            return p->fail(
+                open.start,
+                "this `{` is not closed",
+                "add the `}` after the literal's last value",
+            )
+        }
+        if close.tag == Tag.Colon && name == null {
+            return p->fail(
+                close.start,
+                "there is no map literal: a `{` where a value goes starts no literal of its own",
+                "make the map with `Map<K, V>.new()`, then add each entry with `m->put(key, value)`",
+            )
+        }
+        let message: String = "expected `,` or `}` after a value, found ${p.describe(close)}"
+        return p->fail(close.start, message, "separate the values with `,`")
+    }
+    p->advance()
+    p.paren_depth -= 1
+    let start: u32
+    if name != null {
+        start = name.start
+    } else {
+        start = open.start
+    }
+    return p->new_expr(
+        start,
+        close.end,
+        ast::ExprKind.Positional{
+            type_name: name,
+            variant: variant,
+            items: p->save_operands(base),
+        },
+    )
+}
+
+/// Whether a named argument or a C field with `=` is next.
+pub fn (p: mut Parser)->named_arg_ahead() bool {
+    let at: usize = usize(p->peek().tag == Tag.Dot)
+    return p.peek_at(at).tag == Tag.Ident && p.peek_at(at + 1).tag == Tag.Equal
+}
+
+/// Reads `name = value`, `.name = value`, or `name: value` in braces.
+pub fn (p: mut Parser)->named_arg(io: std::Io) ast::ExprRef!Error {
+    let first: Token = p->peek()
+    if first.tag == Tag.Dot {
+        p->advance()
+    }
+    let n: Token = p->advance()
+    p->advance()
+    let value: ast::ExprRef = try p->parse_value(io)
+    let name = ast::Name.span(n.start, n.end)
+    return p->new_expr(
+        first.start,
+        p.arena.expr(value).end,
+        ast::ExprKind.NamedArg{ name: name, value: value },
+    )
+}
+
+/// Reads Zig's `.{a, b}` or reports a struct literal missing its type name.
+pub fn (p: mut Parser)->tuple(io: std::Io) ast::ExprRef!Error {
+    let in_header: bool = p.in_header
+    let base: usize = p.expr_items.len()
+    let result: ast::ExprRef!Error = p->tuple_inner(base, io)
+    p.expr_items->keep_first(base)
+    p.in_header = in_header
+    if result.error != null {
+        p->skip_past_close()
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->tuple_inner(base: usize, io: std::Io) ast::ExprRef!Error {
+    let dot: Token = p->advance()
+    let open: Token = p->advance()
+    p.paren_depth += 1
+    p.in_header = false
+    var fields = ""
+    for p->peek().tag != Tag.Rbrace {
+        let first: Tag = p->peek().tag
+        let zig_field: bool = (
+            first == Tag.Dot && p.peek_at(1).tag == Tag.Ident && p.peek_at(2).tag == Tag.Equal
+        )
+        if zig_field || (first == Tag.Ident && p.peek_at(1).tag == Tag.Colon) {
+            if zig_field {
+                p->advance()
+            }
+            let n: Token = p->advance()
+            p->advance()
+            let value: ast::ExprRef = try p->parse_value(io)
+            if fields.len() > 0 {
+                fields->append(", ")
+            }
+            fields->append("${p.text(n)}: ${p.source(value)}")
+        } else {
+            p.expr_items->push(try p->parse_value(io))
+        }
+        if p->peek().tag != Tag.Comma {
+            break
+        }
+        p->advance()
+    }
+    let close: Token = p->peek()
+    if close.tag != Tag.Rbrace {
+        if p.src.line_col(close.start).line != p.src.line_col(open.start).line {
+            return p->fail(
+                open.start,
+                "this `{` is not closed",
+                "add the `}` after the list's last item",
+            )
+        }
+        let message: String = "expected `,` or `}` after an item, found ${p.describe(close)}"
+        return p->fail(close.start, message, "separate the items with `,`")
+    }
+    p->advance()
+    p.paren_depth -= 1
+    if fields.len() > 0 {
+        p->report(
+            dot.start,
+            "tuple",
+            "there is no `.{…}`: a struct literal names its type before the `{`, and gives each field as `name: value`",
+            "write `T{ ${fields} }`, with the struct's name for `T`",
+        )
+        return p->new_expr(dot.start, close.end, ast::ExprKind.Bad)
+    }
+    return p->new_expr(dot.start, close.end, ast::ExprKind.Tuple{ items: p->save_operands(base) })
+}
+
+/// Reads an array literal, array type as a receiver, or call converting to an array type.
+pub fn (p: mut Parser)->array_literal(io: std::Io) ast::ExprRef!Error {
+    let open: Token = p->peek()
+    let go: ?ast::ExprRef = try p->go_list_literal(io)
+    if go != null {
+        return go
+    }
+    if p.array_type_ahead() {
+        let node: TypeNode = try p->type_node("a type", io)
+        let name: ast::Name = p->save_type(open.start, node)
+        if p->peek().tag == Tag.Lparen {
+            let args: ast::Run<ast::ExprRef> = try p->parse_args(open.start, io)
+            return p->new_expr(
+                open.start,
+                p.last_end(),
+                ast::ExprKind.Call{ callee: name, args: args, type_args: null },
+            )
+        }
+        return p->new_expr(open.start, p.last_end(), ast::ExprKind.Name{ text: name.spelling })
+    }
+    p->advance()
+    p.paren_depth += 1
+    let in_header: bool = p.in_header
+    p.in_header = false
+    let base: usize = p.expr_items.len()
+    let result: ast::ExprRef!Error = p->array_items(open, base, io)
+    p.expr_items->keep_first(base)
+    p.in_header = in_header
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->array_items(open: Token, base: usize, io: std::Io) ast::ExprRef!Error {
+    for p->peek().tag != Tag.Rbracket {
+        p.expr_items->push(try p->parse_value(io))
+        if p->peek().tag != Tag.Comma {
+            break
+        }
+        p->advance()
+    }
+    if (p.expr_items.len() - base) == 1 && p->peek().tag == Tag.Semicolon {
+        p->advance()
+        let count: ast::ExprRef = try p->parse_value(io)
+        let end: Token = try p->expect(Tag.Rbracket, "`]` after the count")
+        p.paren_depth -= 1
+        return p->new_expr(
+            open.start,
+            end.end,
+            ast::ExprKind.Repeat{ item: p.expr_items[base], count: count },
+        )
+    }
+    let close: Token = p->peek()
+    if close.tag != Tag.Rbracket {
+        if p.src.line_col(close.start).line != p.src.line_col(open.start).line {
+            return p->fail(
+                open.start,
+                "this `[` is not closed",
+                "add the `]` after the literal's last item",
+            )
+        }
+        let message: String = "expected `,` or `]` after an item, found ${p.describe(close)}"
+        return p->fail(close.start, message, "separate the items with `,`")
+    }
+    p->advance()
+    p.paren_depth -= 1
+    return p->new_expr(
+        open.start,
+        close.end,
+        ast::ExprKind.ArrayLit{ items: p->save_operands(base) },
+    )
+}
+
+fn (p: mut Parser)->go_make(io: std::Io) ast::ExprRef!Error {
+    let kw: Token = p->advance()
+    let open: Token = p->advance()
+    let paren_depth: u32 = p.paren_depth
+    p.paren_depth += 1
+    let result: ast::ExprRef!Error = p->go_make_inner(kw, open, io)
+    p.paren_depth = paren_depth
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (p: mut Parser)->go_make_inner(kw: Token, open: Token, io: std::Io) ast::ExprRef!Error {
+    let made: String
+    let list: bool
+    let zero: ?String
+    let first: Token = p->peek()
+    if p.is_word(first, "map") {
+        p->advance()
+        try p->expect(Tag.Lbracket, "`[` and the type of the keys after `map`")
+        let key: TypeNode = try p->type_node("the type of the keys", io)
+        try p->expect(Tag.Rbracket, "`]` after the type of the keys")
+        let value: TypeNode = try p->type_node("the type of the values", io)
+        made = "Map<${key.text(p.src)}, ${value.text(p.src)}>"
+        list = false
+        zero = null
+    } else {
+        let node: TypeNode = try p->type_node("a type", io)
+        let kind: TypeNodeKind = node.kind
+        match kind {
+            TypeNodeKind.Slice => {
+                list = true
+                made = "List<${kind.item.text(p.src)}>"
+                zero = kind.item.start_value(p.src)
+            }
+            _ => {
+                return p->fail(
+                    kw.start,
+                    "there is no function `make`: a list is made by `List<T>.new()`, and an array is written `[a, b, c]`",
+                    null,
+                )
+            }
+        }
+    }
+    var args = List<ast::ExprRef>.new()
+    for p->peek().tag == Tag.Comma {
+        p->advance()
+        args->push(try p->parse_value(io))
+    }
+    let close: Token = try p->close_paren(open)
+    let message: String = "there is no function `make`: a list or a map is made by a function of its type, `new` for an empty one, and grows as items go in"
+    if list && args.len() > 0 && !is_zero(args[0], p.arena) {
+        let n: String = p.source(args[0])
+        if zero != null {
+            let code: String = "${made}.filled(${n}, ${zero})"
+            p->report_edit(
+                kw.start,
+                "unknown-function",
+                message,
+                [kw.start, close.end],
+                code,
+                ", which holds that many, each the same",
+            )
+        } else {
+            let fix: String = "write `${made}.new()`, and `->push(x)` each item; or `${made}.filled(${n}, x)` for that many of one `x`"
+            p->report(kw.start, "unknown-function", message, fix)
+        }
+    } else if list && args.len() > 1 {
+        let into: ?Into = p.into
+        let fix: String
+        if into != null {
+            fix = "write `${made}.new()`, and `${into.name}->reserve(${p.source(args[1])})` on the next line, which makes room for that many"
+        } else {
+            fix = "write `${made}.new()`, and `xs->reserve(${p.source(args[1])})` on the next line, which makes room for that many"
+        }
+        p->report(kw.start, "unknown-function", message, fix)
+    } else {
+        p->report_edit(
+            kw.start,
+            "unknown-function",
+            message,
+            [kw.start, close.end],
+            "${made}.new()",
+            "",
+        )
+    }
+    return p->new_expr(kw.start, close.end, ast::ExprKind.Bad)
+}
+
+fn (p: mut Parser)->go_make_ahead() bool {
+    let first: Token = p->peek()
+    if !p.is_word(first, "make") || p->peek_next().tag != Tag.Lparen {
+        return false
+    }
+    var i: usize = p.pos + 2
+    if p.is_word(p.tokens[i], "map") {
+        i += 1
+        if p.tokens[i].tag != Tag.Lbracket {
+            return false
+        }
+        var depth: u32 = 0
+        for {
+            let tag: Tag = p.tokens[i].tag
+            match tag {
+                Tag.Lbracket => depth += 1
+                Tag.Rbracket => depth -= 1
+                Tag.Newline, Tag.Eof, Tag.Rparen, Tag.Lbrace => return false
+                _ => {}
+            }
+            if depth == 0 {
+                break
+            }
+            i += 1
+        }
+    } else if p.tokens[i].tag == Tag.Lbracket && p.tokens[i + 1].tag == Tag.Rbracket {
+        i += 1
+    } else {
+        return false
+    }
+    match p.tokens[i + 1].tag {
+        Tag.Ident, Tag.Lbracket, Tag.Question => return true
+        _ => return false
+    }
+}
+
+fn is_zero(e: ast::ExprRef, arena: ast::Arena) bool {
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Int => return k.magnitude == 0
+        _ => return false
+    }
+}
+
+fn (p: mut Parser)->go_list_literal(io: std::Io) ?ast::ExprRef!Error {
+    let open: Token = p->peek()
+    if p.tokens[p.pos + 1].tag != Tag.Rbracket && p.array_length_at(p.pos) == null {
+        return null
+    }
+    let pos: usize = p.pos
+    let reported: usize = p.diags.items.len()
+    let node: TypeNode!Error = p->type_node("a type", io)
+    if node.error != null || p->peek().tag != Tag.Lbrace {
+        p.pos = pos
+        p.diags.items->keep_first(reported)
+        return null
+    }
+    let kind: TypeNodeKind = node.kind
+    let item: String
+    match kind {
+        TypeNodeKind.Slice => item = kind.item.text(p.src)
+        TypeNodeKind.Array => item = kind.item.text(p.src)
+        _ => {
+            p.pos = pos
+            p.diags.items->keep_first(reported)
+            return null
+        }
+    }
+    let brace: Token = p->advance()
+    let end: usize = p.horizontal_end(usize(open.start), usize(brace.start))
+    let paren_depth: u32 = p.paren_depth
+    p.paren_depth += 1
+    let items: String!Error = p->list_brace_items(io)
+    if items.error != null {
+        p.paren_depth = paren_depth
+        return items.error
+    }
+    let close: Token!Error = p->expect(Tag.Rbrace, "`}` after the items")
+    p.paren_depth = paren_depth
+    if close.error != null {
+        return close.error
+    }
+    let literal: String = "[${items}]"
+    let message: String = "`${p.src.text[usize(open.start)..<end]}{ … }` is no literal: an array's items are written in `[ ]`, and take their type from where they go"
+    let grows: String = "; for a list that grows, `List<${item}>.from(${literal})`"
+    let binding: bool
+    let into: ?Into = p.into
+    if (
+        into != null
+        && into.keyword != null
+        && into.type_text == null
+        && into.value_start == open.start
+    ) {
+        binding = ends_statement(p->peek().tag)
+    } else {
+        binding = false
+    }
+    if binding {
+        let i: ?Into = p.into
+        if i == null {
+            panic("missing binding around Go literal")
+        }
+        let keyword: ?String = i.keyword
+        let eq: ?usize = p.src.text[0..<usize(open.start)].last_index_of("=")
+        if keyword == null || eq == null {
+            panic("missing binding around Go literal")
+        }
+        let name_end: u32 = u32(p.horizontal_end(0, eq))
+        let typed: String = ": [_]${item}"
+        let fix: String = "write `${keyword} ${i.name}${typed} = ${literal}`${grows}"
+        let pieces: List<diag::Piece> = List<diag::Piece>.from([
+            diag::Piece{ start: name_end, end: name_end, text: own typed, .. },
+            diag::Piece{ start: open.start, end: close.end, text: own literal, .. },
+        ])
+        p.diags->add_edit(p.src, open.start, "list-literal", own message, own fix, own pieces)
+    } else {
+        p->report_edit(open.start, "list-literal", message, [open.start, close.end], literal, grows)
+    }
+    return p->new_expr(open.start, close.end, ast::ExprKind.Bad)
+}
+
+fn (p: Parser).horizontal_end(start: usize, stop: usize) usize {
+    var end: usize = stop
+    for end > start && (p.src.text[end - 1] == ' ' || p.src.text[end - 1] == '\t') {
+        end -= 1
+    }
+    return end
+}
+
+fn (p: Parser).array_type_ahead() bool {
+    var i: usize = p.pos
+    for {
+        let close: ?usize = p.array_length_at(i)
+        if close == null {
+            break
+        }
+        i = close + 1
+    }
+    if i == p.pos {
+        return false
+    }
+    let item: Token = p.tokens[i]
+    match item.tag {
+        Tag.Ident, Tag.Question, Tag.Lparen, Tag.KwFn => return true
+        Tag.Keyword => return p.is_keyword(item, "export")
+        _ => return false
+    }
+}
+
+fn (p: mut Parser)->no_panic_word(what: String) ast::ExprRef!Error {
+    let t: Token = p->advance()
+    let bang: bool = p.tokens[p.pos].tag == Tag.Bang
+    if bang {
+        p.pos += 1
+    }
+    if p.tokens[p.pos].tag == Tag.Lparen {
+        try p->take_parens("add the `)`")
+    }
+    let message: String
+    if bang && !what.ends_with("()`") {
+        message = "there is no `${p.text(t)}!()`: `panic` stops the program, with a reason that says why"
+    } else {
+        message = "there is no ${what}: `panic` stops the program, with a reason that says why"
+    }
+    p->report(
+        t.start,
+        "panic",
+        message,
+        "write `panic(\"…\")`, with what went wrong, as in `panic(\"a remainder of 3 is 0, 1 or 2\")`",
+    )
+    return p->new_expr(t.start, p.last_end(), ast::ExprKind.Bad)
+}
+
+/// What an exit statement does instead of yielding a value.
+pub fn exit_does(tag: Tag) String {
+    match tag {
+        Tag.KwReturn => return "it leaves the function"
+        Tag.KwBreak => return "it leaves the loop"
+        Tag.KwContinue => return "it starts the loop's next pass"
+        _ => return "it stops the program"
+    }
+}
+
+fn (p: mut Parser)->exit_value(t: Token, io: std::Io) ast::ExprRef!Error {
+    let read: !Error = p->read_exit(t, io)
+    let end: u32 = p.last_end()
+    let shown: String
+    if read.error == null && end != t.end {
+        shown = p.src.text[usize(t.start)..<usize(end)].clone()
+    } else if t.tag == Tag.KwPanic {
+        shown = "panic(\"…\")"
+    } else {
+        shown = p.text(t).clone()
+    }
+    let message: String = "`${p.text(t)}` is a statement, not a value: ${exit_does(t.tag)}, so it gives none"
+    let fix: String = "write `${shown}` on a line of its own, in a block or in the body of an arm of a `match`; when it depends on a condition, put it in the block of an `if`"
+    p->report(t.start, "exit-value", message, fix)
+    if read.error != null {
+        return read.error
+    }
+    return p->new_expr(t.start, end, ast::ExprKind.Bad)
+}
+
+fn (p: mut Parser)->read_exit(t: Token, io: std::Io) !Error {
+    match t.tag {
+        Tag.KwPanic => {
+            let after: Tag = p.tokens[p.pos + 1].tag
+            if after == Tag.Lparen || after == Tag.Bang {
+                try p->parse_panic(io)
+            } else {
+                p->advance()
+            }
+        }
+        Tag.KwReturn => {
+            p->advance()
+            match p->peek().tag {
+                Tag.Newline,
+                Tag.Rbrace,
+                Tag.Eof,
+                Tag.Comma,
+                Tag.Rparen,
+                Tag.Lbrace,
+                Tag.Semicolon => {}
+                _ => try p->parse_value(io)
+            }
+        }
+        _ => {
+            p->advance()
+            if t.tag == Tag.KwBreak && p.loop_has_break != null {
+                p.loop_has_break = true
+            }
+        }
+    }
+}
+
+fn (p: mut Parser)->c_path(module: ast::Name, io: std::Io) ast::ExprRef!Error {
+    p->advance()
+    p.found.uses_c = true
+    let n: Token = try p->c_word()
+    let start: u32 = module.start
+    if p->peek().tag == Tag.Lbrace && p.literal_ahead(p.pos) == LiteralAhead.Yes {
+        let name = ast::Name.span(start, n.end)
+        return try p->parse_struct_lit(name, null, io)
+    }
+    let name = ast::Name.span(n.start, n.end)
+    if p->peek().tag != Tag.Lparen {
+        return p->new_expr(
+            start,
+            n.end,
+            ast::ExprKind.PathCall{
+                module: module,
+                name: name,
+                args: ast::Run<ast::ExprRef>{ .. },
+                value: true,
+                type_args: null,
+            },
+        )
+    }
+    let args: ast::Run<ast::ExprRef> = try p->parse_args(start, io)
+    return p->new_expr(
+        start,
+        p.last_end(),
+        ast::ExprKind.PathCall{
+            module: module,
+            name: name,
+            args: args,
+            value: false,
+            type_args: null,
+        },
+    )
+}
+
+/// Reads a name after `c::`, including a reserved word.
+pub fn (p: mut Parser)->c_word() Token!Error {
+    let t: Token = p->peek()
+    if t.tag == Tag.Ident || t.tag.is_reserved() {
+        return p->advance()
+    }
+    let message: String = "expected a name of `c.h` after `c::`, found ${p.describe(t)}"
+    return p->fail(t.start, message, null)
+}
+
+/// Reports why `lit` is neither an integer nor a span, with a repair where possible.
+pub fn (p: mut Parser)->bad_int(t: Token, lit: String) !Error {
+    if lexer::parse_int(lit) == lexer::IntLiteral.LeadingZero {
+        let decimal: String = trim_leading_zero(lit)
+        let message: String = "`${lit}` starts with `0`: a decimal literal has no leading zero, and an octal one starts with `0o`"
+        let octal: lexer::IntLiteral = lexer::parse_int("0o${lit}")
+        let decimal_value: ?u64 = u64.parse(decimal.replace_all("_", ""))
+        match octal {
+            lexer::IntLiteral.Value => {
+                if octal.value != decimal_value {
+                    p->report(
+                        t.start,
+                        "bad-literal",
+                        message,
+                        "write `${decimal}` for the decimal number, or `0o${decimal}` for C's octal ${lit}",
+                    )
+                    return
+                }
+            }
+            _ => {}
+        }
+        p->report_edit(t.start, "bad-literal", message, [t.start, t.end], decimal, "")
+        return
+    }
+    let fix: ?String = lexer::span_fix(lit)
+    if fix != null {
+        p->span_habit(t, lit, fix)
+        return
+    }
+    let message: String = "`${lit}` is not an integer literal"
+    let upper: bool = (
+        lit.len() >= 2 && lit[0] == '0' && (lit[1] == 'X' || lit[1] == 'O' || lit[1] == 'B')
+    )
+    let lowered: String
+    if upper {
+        lowered = "0${ascii::lower(lit[1..<2])}${lit[2..]}"
+        if lexer::parse_int(lowered) != lexer::IntLiteral.Malformed {
+            p->report_edit(
+                t.start,
+                "bad-literal",
+                "${message}: its prefix is lowercase",
+                [t.start, t.end],
+                lowered,
+                "",
+            )
+            return
+        }
+    } else {
+        lowered = lit.clone()
+    }
+    let base: u8 = lexer::int_base(lowered)
+    let digits: String
+    if base == 10 {
+        digits = lowered.clone()
+    } else {
+        digits = lowered[2..].clone()
+    }
+    let why: String = int_reason(digits, base)
+    let full: String
+    if upper {
+        full = "${message}: its prefix is lowercase, and ${why}"
+    } else {
+        full = "${message}: ${why}"
+    }
+    p->report(t.start, "bad-literal", full, INT_FORMS)
+}
+
+fn trim_leading_zero(lit: String) String {
+    var i: usize = 0
+    for i < lit.len() && (lit[i] == '0' || lit[i] == '_') {
+        i += 1
+    }
+    if i == lit.len() {
+        return "0"
+    }
+    return lit[i..].clone()
+}
+
+fn int_reason(digits: String, base: u8) String {
+    if digits.len() == 0 {
+        return "no digit follows its prefix"
+    }
+    for i, c in digits.bytes() {
+        if c == '_' || (base == 16 && ascii::is_hex_digit(c)) || (c >= '0' && c - '0' < base) {
+            continue
+        }
+        let name: String
+        match base {
+            16 => name = "a hex digit, 0 to 9 and A to F"
+            10 => name = "a decimal digit"
+            8 => name = "an octal digit, 0 to 7"
+            _ => name = "a binary digit, 0 or 1"
+        }
+        return "`${digits[i..<i + 1]}` is not ${name}"
+    }
+    return "a `_` sits between two digits"
+}
+
+pub fn (p: mut Parser)->parse_primary(io: std::Io) ast::ExprRef!Error {
+    let t: Token = p->peek()
+    let binds: bool = (
+        p.in_pattern
+        && t.tag.is_reserved()
+        && t.tag != Tag.KwTrue
+        && t.tag != Tag.KwFalse
+        && t.tag != Tag.KwNull
+        && (p->peek_next().tag == Tag.Comma || p->peek_next().tag == Tag.Rbrace)
+    )
+    if binds {
+        p.refused->push(p.text(t).clone())
+    }
+    if binds || p->refused_next() {
+        if p.collect_identifiers {
+            p.found.identifiers->push([t.start, t.end])
+        }
+        p->advance()
+        if p->peek().tag == Tag.Lparen {
+            let args: ast::Run<ast::ExprRef> = try p->parse_args(t.start, io)
+            let name = ast::Name.span(t.start, t.end)
+            return p->new_expr(
+                t.start,
+                p.last_end(),
+                ast::ExprKind.Call{ callee: name, args: args, type_args: null },
+            )
+        }
+        let text: diag::Spelling = diag::Spelling.span(t.start, t.end)
+        return p->new_expr(t.start, t.end, ast::ExprKind.Name{ text: text })
+    }
+    match t.tag {
+        Tag.Question => {
+            let name: Token = p->peek_next()
+            if name.tag == Tag.Ident && p.peek_at(2).tag == Tag.Lparen {
+                let ty: ?checked::Type = checked::Type.from_name(p.text(name))
+                if ty != null && ty.is_number() {
+                    p->advance()
+                    p->advance()
+                    let args: ast::Run<ast::ExprRef> = try p->parse_args(name.start, io)
+                    let end: u32 = p.last_end()
+                    let message: String = "there is no optional constructor: a value is wrapped where an optional is expected"
+                    if args.len() == 1 {
+                        let code: String = p.src.text[usize(name.start)..<usize(end)]
+                        let fix: String = "write `${code}` to keep the numeric type; use `?${p.text(name)}` at the binding, parameter, or result if the value can be absent"
+                        p->report_piece(
+                            t.start,
+                            "optional-value",
+                            message,
+                            fix,
+                            [t.start, name.start],
+                            "",
+                        )
+                        let callee = ast::Name.span(name.start, name.end)
+                        return p->new_expr(
+                            t.start,
+                            end,
+                            ast::ExprKind.Call{ callee: callee, args: args, type_args: null },
+                        )
+                    }
+                    p->report(
+                        t.start,
+                        "optional-value",
+                        message,
+                        "pass one value, or write `null` for no value",
+                    )
+                    return p->new_expr(t.start, end, ast::ExprKind.Bad)
+                }
+            }
+            return p->fail(t.start, "expected an expression, found `?`", null)
+        }
+        Tag.KwStruct => {
+            if (
+                p->peek_next().tag == Tag.Dot
+                && p.peek_at(2).tag == Tag.Ident
+                && p.peek_at(3).tag == Tag.Lparen
+            ) {
+                p->advance()
+                return p->new_expr(
+                    t.start,
+                    t.end,
+                    ast::ExprKind.Name{ text: diag::Spelling.span(t.start, t.end) },
+                )
+            }
+            let message: String = "expected an expression, found ${p.describe(t)}"
+            return p->fail(t.start, message, null)
+        }
+        Tag.Int => return try p->primary_int(t)
+        Tag.Float => return try p->primary_float(t)
+        Tag.KwIf => return try p->parse_if(io)
+        Tag.KwMatch => return try p->parse_match(io)
+        Tag.Pipe, Tag.PipePipe => return try p->parse_pipes(io)
+        Tag.KwFn => return try p->parse_anon(io)
+        Tag.Dot => {
+            let next: Token = p->peek_next()
+            if (
+                next.tag == Tag.Ident
+                && ast::is_type_shaped(p.text(next))
+                && p.tokens[p.pos + 2].tag == Tag.Lparen
+            ) {
+                p->advance()
+                let made: ast::ExprRef = try p->parse_primary(io)
+                p.arena->expr(made).start = t.start
+                return made
+            }
+            if next.tag == Tag.Ident {
+                p->advance()
+                let n: Token = p->advance()
+                let name = ast::Name.span(n.start, n.end)
+                return p->new_expr(t.start, n.end, ast::ExprKind.DotVariant{ name: name })
+            }
+            if (next.tag == Tag.Int || next.tag == Tag.Float) && next.start == t.end {
+                p->advance()
+                let n: Token = p->advance()
+                let lit: String = p.src.text[usize(t.start)..<usize(n.end)]
+                let message: String = "`${lit}` is not a float literal: a float has a digit on each side of its `.`"
+                let code: String = "0${lit}"
+                p->report_edit(t.start, "bad-literal", message, [t.start, n.end], code, "")
+                return p->new_expr(t.start, n.end, ast::ExprKind.Bad)
+            }
+            if next.tag == Tag.Lbrace {
+                return try p->tuple(io)
+            }
+            return p->fail(t.start, "expected an expression, found `.`", null)
+        }
+        Tag.KwTrue, Tag.KwFalse => {
+            p->advance()
+            return p->new_expr(t.start, t.end, ast::ExprKind.Bool{ value: t.tag == Tag.KwTrue })
+        }
+        Tag.KwNull => {
+            p->advance()
+            return p->new_expr(t.start, t.end, ast::ExprKind.Null)
+        }
+        Tag.Ident => return try p->primary_ident(t, io)
+        Tag.Lparen => {
+            p->advance()
+            p.paren_depth += 1
+            let in_header: bool = p.in_header
+            p.in_header = false
+            let result: ast::ExprRef!Error = p->primary_paren(t, io)
+            p.in_header = in_header
+            if result.error != null {
+                return result.error
+            }
+            return result
+        }
+        Tag.KwReturn, Tag.KwBreak, Tag.KwContinue, Tag.KwPanic => return try p->exit_value(t, io)
+        Tag.Lbracket => return try p->array_literal(io)
+        Tag.Keyword => {
+            let word: String = p.text(t)
+            if word == "unreachable" {
+                return try p->no_panic_word("`unreachable`")
+            }
+            if word == "debug_print" {
+                return try p->debug_print_value(t, io)
+            }
+            if word == "lock" {
+                return try p->lock_value(t, io)
+            }
+            if word == "hold" {
+                return try p->hold_value(t, io)
+            }
+            if word == "taskgroup" {
+                return try p->task_group_value(t, io)
+            }
+            let message: String = "expected an expression, found ${p.describe(t)}"
+            return p->fail(t.start, message, null)
+        }
+        Tag.Invalid => return try p->primary_invalid(t, io)
+        Tag.UnterminatedString => return p->open_string(t)
+        Tag.String => return try p->string_literal(t, io)
+        Tag.ForeignString => {
+            p->advance()
+            p->foreign_string(t)
+            return p->new_expr(t.start, t.end, ast::ExprKind.Bad)
+        }
+        Tag.Char => return try p->char_literal(t)
+        Tag.UnterminatedChar => return p->unterminated_char(t)
+        Tag.Newline => {
+            p->report(
+                t.start,
+                "syntax",
+                "expected an expression, found the end of the line",
+                "a statement ends at the end of its line; to continue an expression on the next line, put it in parentheses",
+            )
+            p->skip_newlines()
+            let next: Tag = p->peek().tag
+            if next == Tag.Eof || next == Tag.Rbrace {
+                return Error.Syntax
+            }
+            return try p->parse_unary(io)
+        }
+        _ => return try p->primary_other(t, io)
+    }
+}
+
+fn (p: mut Parser)->primary_int(t: Token) ast::ExprRef!Error {
+    p->advance()
+    let parsed: lexer::IntLiteral = lexer::parse_int(p.text(t))
+    match parsed {
+        lexer::IntLiteral.Value => {
+            let unit: Token = p->peek()
+            if unit.tag == Tag.Ident {
+                let code: String = "${p.text(t)}${p.text(unit)}"
+                if lexer::span_literal(code) != lexer::SpanLiteral.None {
+                    p->advance()
+                    let message: String = "`${p.src.text[usize(t.start)..<usize(unit.end)]}` is a number, then a name: a span literal has no space between the number and its unit"
+                    p->report_edit(t.start, "bad-literal", message, [t.start, unit.end], code, "")
+                    return p->new_expr(t.start, unit.end, ast::ExprKind.Bad)
+                }
+            }
+            return p->new_expr(
+                t.start,
+                t.end,
+                ast::ExprKind.Int{ magnitude: parsed.value, negative: false, c: null },
+            )
+        }
+        lexer::IntLiteral.TooLarge => {
+            let message: String = "`${p.text(t)}` is too large for any integer type"
+            p->report(
+                t.start,
+                "literal-range",
+                message,
+                "the largest type is `u64`, which holds up to 18446744073709551615",
+            )
+        }
+        lexer::IntLiteral.LeadingZero => {
+            let lit: String = p.text(t).clone()
+            try p->bad_int(t, lit)
+        }
+        lexer::IntLiteral.Malformed => {
+            let span: lexer::SpanLiteral = lexer::span_literal(p.text(t))
+            match span {
+                lexer::SpanLiteral.Nanos => {
+                    return p->new_expr(
+                        t.start,
+                        t.end,
+                        ast::ExprKind.Span{ nanos: span.nanos, negative: false },
+                    )
+                }
+                lexer::SpanLiteral.TooLong => {
+                    let message: String = "`${p.text(t)}` is longer than any span of time: a `std::Duration` holds up to about 292 years"
+                    p->report(
+                        t.start,
+                        "literal-range",
+                        message,
+                        "a span that long is a mistake upstream, as a count in the wrong unit: write a shorter one",
+                    )
+                }
+                lexer::SpanLiteral.None => {
+                    let lit: String = p.text(t).clone()
+                    try p->bad_int(t, lit)
+                }
+            }
+        }
+    }
+    return p->new_expr(t.start, t.end, ast::ExprKind.Bad)
+}
+
+fn (p: mut Parser)->primary_float(t: Token) ast::ExprRef!Error {
+    p->advance()
+    let lit: String = p.text(t)
+    let parsed: lexer::FloatLiteral = lexer::parse_float(lit)
+    match parsed {
+        lexer::FloatLiteral.Digits => {
+            let digits: diag::Spelling = p.src->save_spelling(t.start, parsed.digits)
+            return p->new_expr(
+                t.start,
+                t.end,
+                ast::ExprKind.Float{ digits: digits, negative: false, c: null },
+            )
+        }
+        lexer::FloatLiteral.Prefixed => {
+            let message: String = "`${lit}` is not a number literal: there are no hex, octal or binary floats"
+            p->report(
+                t.start,
+                "bad-literal",
+                message,
+                "write the float in decimal, as in `1.5` or `2e9`",
+            )
+        }
+        lexer::FloatLiteral.LeadingZero => {
+            let trimmed: String = trim_leading_zero(lit)
+            let code: String
+            if !ascii::is_digit(trimmed[0]) {
+                code = "0${trimmed}"
+            } else {
+                code = own trimmed
+            }
+            let message: String = "`${lit}` starts with `0`, and a number literal has no leading zero"
+            p->report_edit(t.start, "bad-literal", message, [t.start, t.end], code, "")
+        }
+        lexer::FloatLiteral.UpperE => {
+            let lower: String = lit.replace_all("E", "e")
+            let message: String = "`${lit}` is not a float literal: the exponent is written with a lowercase `e`"
+            p->report_edit(t.start, "bad-literal", message, [t.start, t.end], lower, "")
+        }
+        lexer::FloatLiteral.Suffix => {
+            let ty: String
+            if lit.ends_with("64") {
+                ty = "f64"
+            } else {
+                ty = "f32"
+            }
+            let rest: String = parsed.suffix
+            let note: String = ", as in `let x: ${ty} = ${rest}`, or `${ty}(${rest})`"
+            let message: String = "`${lit}` is not a float literal: a number literal has no type suffix, and takes its type from its context"
+            p->report_edit(t.start, "bad-literal", message, [t.start, t.end], rest, note)
+        }
+        lexer::FloatLiteral.Malformed => {
+            let fix: ?String = lexer::span_fix(lit)
+            if fix != null {
+                let text: String = lit.clone()
+                p->span_habit(t, text, fix)
+            } else {
+                let message: String = "`${lit}` is not a float literal"
+                p->report(
+                    t.start,
+                    "bad-literal",
+                    message,
+                    "write digits on each side of the `.`, as in `1.5`, and an exponent with `e`, as in `2e9` or `1.5e-3`; `_` may group digits, as in `1_000.5`",
+                )
+            }
+        }
+    }
+    return p->new_expr(t.start, t.end, ast::ExprKind.Bad)
+}
+
+fn (p: mut Parser)->primary_ident(t: Token, io: std::Io) ast::ExprRef!Error {
+    let next: Tag = p.tokens[p.pos + 1].tag
+    if !p.in_header && p.is_word(t, "waitgroup") && p->starts_group_header() {
+        return try p->task_group_value(t, io)
+    }
+    if next == Tag.Lparen {
+        if !p.in_header {
+            let form: ?ast::AnonForm = p->habit_anon_ahead()
+            if form != null {
+                return try p->parse_habit_anon(form, io)
+            }
+        }
+        if p->go_make_ahead() {
+            return try p->go_make(io)
+        }
+    }
+    if next == Tag.Bang && (p.is_word(t, "todo") || p.is_word(t, "unimplemented")) {
+        let what: String = "`${p.text(t)}!()`"
+        return try p->no_panic_word(what)
+    }
+    if (
+        next == Tag.Ident
+        && p.is_word(t, "new")
+        && ast::is_type_shaped(p.text(p.tokens[p.pos + 1]))
+        && p.tokens[p.pos + 2].tag == Tag.Lparen
+    ) {
+        p->advance()
+        let made: ast::ExprRef = try p->parse_primary(io)
+        p.arena->expr(made).start = t.start
+        return made
+    }
+    if next == Tag.Dot || next == Tag.ColonColon || (next == Tag.Newline && p.paren_depth > 0) {
+        let dotted: ?ast::ExprRef = try p->dotted_literal_or_variant(io)
+        if dotted != null {
+            return dotted
+        }
+    }
+    p->advance()
+    var after: Tag = p->peek().tag
+    if after == Tag.ColonColon && p.is_word(t, "c") {
+        let module = ast::Name.span(t.start, t.end)
+        return try p->c_path(module, io)
+    }
+    var name = ast::Name.span(t.start, t.end)
+    var name_end: u32 = t.end
+    let shaped: bool
+    let constant: bool
+    if after == Tag.Less || after == Tag.Lbrace {
+        let text: String = p.text(t)
+        shaped = ast::is_type_shaped(text)
+        constant = !shaped && ast::is_constant_name(text)
+    } else {
+        shaped = false
+        constant = false
+    }
+    if after == Tag.Less && (shaped || constant) {
+        let close: ?usize = p.type_args_ahead()
+        if close != null {
+            let tail: usize = p.next_in_expr(close)
+            if (
+                shaped
+                || (p.tokens[tail].tag == Tag.Lbrace && p.literal_ahead(tail) == LiteralAhead.Yes)
+            ) {
+                name = try p->literal_type_name(name, true, io)
+                name_end = p.last_end()
+                after = p->peek().tag
+            }
+        }
+    }
+    if after == Tag.Less || after == Tag.ColonColon {
+        let args: ?ast::Ref<ast::TypeArgs> = try p->call_type_args(name, io)
+        if args != null {
+            return try p->type_args_use(t.start, name, name_end, args, null, null, io)
+        }
+    }
+    if after == Tag.ColonColon {
+        if ast::is_type_shaped(name.text(p.src)) {
+            return try p->primary_type_member(t, name, io)
+        }
+        return try p->primary_qualified(t, name, io)
+    }
+    if after == Tag.Lparen {
+        let call: ast::Run<ast::ExprRef> = try p->parse_args(t.start, io)
+        return p->new_expr(
+            t.start,
+            p.last_end(),
+            ast::ExprKind.Call{ callee: name, args: call, type_args: null },
+        )
+    }
+    if after == Tag.Lbrace && (shaped || constant) {
+        match p.literal_ahead(p.pos) {
+            LiteralAhead.No => {
+                if !p.in_header && name.text(p.src).starts_with("List<") {
+                    return try p->list_braces(name, io)
+                }
+            }
+            LiteralAhead.Positional => {
+                if name.text(p.src).starts_with("List<") {
+                    return try p->list_braces(name, io)
+                }
+                if shaped {
+                    return try p->parse_positional(name, null, io)
+                }
+            }
+            LiteralAhead.Yes => {
+                if constant {
+                    p.found.constant_shaped_types->push(t.start)
+                }
+                return try p->parse_struct_lit(name, null, io)
+            }
+            LiteralAhead.EmptyInHeader => {
+                if shaped {
+                    p->empty_in_header(t.start, name.text(p.src).clone())
+                    return try p->parse_struct_lit(name, null, io)
+                }
+            }
+        }
+    }
+    return p->new_expr(t.start, name_end, ast::ExprKind.Name{ text: name.spelling })
+}
+
+fn (p: mut Parser)->primary_type_member(t: Token, name: ast::Name, io: std::Io) ast::ExprRef!Error {
+    if (
+        !p.in_pattern
+        && p->peek_next().tag == Tag.Ident
+        && p.pos + 2 < p.tokens.len()
+        && p.tokens[p.pos + 2].tag == Tag.Lparen
+    ) {
+        p->advance()
+        let fn_tok: Token = p->advance()
+        let args: ast::Run<ast::ExprRef> = try p->parse_args(t.start, io)
+        let member = ast::Name.span(fn_tok.start, fn_tok.end)
+        return p->new_expr(
+            t.start,
+            p.last_end(),
+            ast::ExprKind.PathCall{
+                module: name,
+                name: member,
+                args: args,
+                value: false,
+                type_args: null,
+            },
+        )
+    }
+    let sep: Token = p->advance()
+    let n: Token = try p->expect(Tag.Ident, "a name after `::`")
+    var suffix = ""
+    if !p.in_pattern {
+        match p->peek().tag {
+            Tag.Lparen => suffix = "(…)"
+            Tag.Lbrace => suffix = "{ … }"
+            _ => {}
+        }
+    }
+    let message: String = "`::` follows a module, and `${name.text(p.src)}` is a type: `.` follows a type"
+    let fix: String = "write `${name.text(p.src)}.${p.text(n)}${suffix}`"
+    p->report(sep.start, "type-path", message, fix)
+    let object: ast::ExprRef = p->new_expr(
+        t.start,
+        t.end,
+        ast::ExprKind.Name{ text: name.spelling },
+    )
+    let member = ast::Name.span(n.start, n.end)
+    if p->peek().tag == Tag.Lparen {
+        let args: ast::Run<ast::ExprRef> = try p->parse_args(t.start, io)
+        return p->new_expr(
+            t.start,
+            p.last_end(),
+            ast::ExprKind.MethodCall{
+                object: object,
+                name: member,
+                args: args,
+                arrow: false,
+                type_args: null,
+            },
+        )
+    }
+    let lit: ?ast::ExprRef = try p->literal_after(object, member, io)
+    if lit != null {
+        return lit
+    }
+    return p->new_expr(
+        t.start,
+        n.end,
+        ast::ExprKind.Field{ object: object, name: member, colons: false, arrow: null },
+    )
+}
+
+fn (p: mut Parser)->primary_qualified(t: Token, name: ast::Name, io: std::Io) ast::ExprRef!Error {
+    p->advance()
+    let builtin: bool = checked::Type.from_name(name.text(p.src)) != null
+    let first: Token
+    if p->peek().tag.is_reserved() && p->peek_next().tag == Tag.Lparen && !builtin {
+        first = p->advance()
+    } else {
+        first = try p->expect(Tag.Ident, "a name after `::`")
+    }
+    var module: ast::Name = name
+    var fn_tok: Token = first
+    let next: Token = p->peek_next()
+    let third_called: bool = (
+        next.tag.is_reserved()
+        && p.pos + 2 < p.tokens.len()
+        && p.tokens[p.pos + 2].tag == Tag.Lparen
+    )
+    if (
+        p->peek().tag == Tag.ColonColon
+        && ((next.tag == Tag.Ident && lower_initial(p.text(next))) || third_called)
+    ) {
+        p->advance()
+        module = ast::Name.span(t.start, fn_tok.end)
+        fn_tok = p->advance()
+    }
+    if (
+        p.text(fn_tok) == "consts"
+        && p->peek().tag == Tag.ColonColon
+        && p->peek_next().tag == Tag.Ident
+    ) {
+        p->advance()
+        let last: Token = p->advance()
+        let text: diag::Spelling = diag::Spelling.span(t.start, last.end)
+        return p->new_expr(t.start, last.end, ast::ExprKind.Name{ text: text })
+    }
+    let member = ast::Name.span(fn_tok.start, fn_tok.end)
+    let type_args: ?ast::Ref<ast::TypeArgs> = try p->call_type_args(member, io)
+    if type_args != null {
+        if p->peek().tag == Tag.Lparen {
+            let args: ast::Run<ast::ExprRef> = try p->parse_args(t.start, io)
+            return p->new_expr(
+                t.start,
+                p.last_end(),
+                ast::ExprKind.PathCall{
+                    module: module,
+                    name: member,
+                    args: args,
+                    value: false,
+                    type_args: type_args,
+                },
+            )
+        }
+        let value: ast::ExprRef = p->new_expr(
+            t.start,
+            fn_tok.end,
+            ast::ExprKind.PathCall{
+                module: module,
+                name: member,
+                args: ast::Run<ast::ExprRef>{ .. },
+                value: true,
+                type_args: null,
+            },
+        )
+        return p->new_expr(
+            t.start,
+            p.arena.type_args.get(type_args).end,
+            ast::ExprKind.TypedValue{ value: value, type_args: type_args },
+        )
+    }
+    if p->peek().tag != Tag.Lparen && builtin {
+        let text: diag::Spelling = diag::Spelling.span(t.start, t.end)
+        let object: ast::ExprRef = p->new_expr(t.start, t.end, ast::ExprKind.Name{ text: text })
+        return p->new_expr(
+            t.start,
+            fn_tok.end,
+            ast::ExprKind.Field{ object: object, name: member, colons: true, arrow: null },
+        )
+    }
+    if (
+        p->peek().tag != Tag.Lparen
+        && (
+            ast::is_type_shaped(member.text(p.src))
+            || (ast::is_constant_name(member.text(p.src)) && p->named_literal_ahead())
+        )
+        && module.start == t.start
+    ) {
+        let written: ast::Name = ast::Name.span(t.start, fn_tok.end)
+        let generic: bool = p->peek().tag == Tag.Less && p.type_args_ahead() != null
+        let type_name: ast::Name = try p->literal_type_name(written, generic, io)
+        let type_end: u32
+        if generic {
+            type_end = p.last_end()
+            if p->peek().tag == Tag.Lparen {
+                let args: ast::Run<ast::ExprRef> = try p->parse_args(t.start, io)
+                return p->new_expr(
+                    t.start,
+                    p.last_end(),
+                    ast::ExprKind.Call{ callee: type_name, args: args, type_args: null },
+                )
+            }
+        } else {
+            type_end = fn_tok.end
+        }
+        if p->peek().tag == Tag.Lbrace {
+            let list_name: bool = type_name.text(p.src).starts_with("std::List<")
+            match p.literal_ahead(p.pos) {
+                LiteralAhead.No => {
+                    if !p.in_header && list_name {
+                        return try p->list_braces(type_name, io)
+                    }
+                }
+                LiteralAhead.Positional => {
+                    if list_name {
+                        return try p->list_braces(type_name, io)
+                    }
+                    return try p->parse_positional(type_name, null, io)
+                }
+                LiteralAhead.Yes => return try p->parse_struct_lit(type_name, null, io)
+                LiteralAhead.EmptyInHeader => {
+                    p->empty_in_header(t.start, type_name.text(p.src).clone())
+                    return try p->parse_struct_lit(type_name, null, io)
+                }
+            }
+        }
+        return p->new_expr(t.start, type_end, ast::ExprKind.Name{ text: type_name.spelling })
+    }
+    if p->peek().tag != Tag.Lparen {
+        return p->new_expr(
+            t.start,
+            fn_tok.end,
+            ast::ExprKind.PathCall{
+                module: module,
+                name: member,
+                args: ast::Run<ast::ExprRef>{ .. },
+                value: true,
+                type_args: null,
+            },
+        )
+    }
+    let args: ast::Run<ast::ExprRef> = try p->parse_args(t.start, io)
+    return p->new_expr(
+        t.start,
+        p.last_end(),
+        ast::ExprKind.PathCall{
+            module: module,
+            name: member,
+            args: args,
+            value: false,
+            type_args: null,
+        },
+    )
+}
+
+fn lower_initial(text: String) bool {
+    return text[0] >= 'a' && text[0] <= 'z'
+}
+
+fn (p: mut Parser)->primary_paren(t: Token, io: std::Io) ast::ExprRef!Error {
+    let before: usize = p.diags.items.len()
+    let inner: ast::ExprRef = try p->parse_value(io)
+    let close: Token = try p->close_paren(t)
+    p.paren_depth -= 1
+    let node: ast::Expr = p.arena.expr(inner)
+    if (
+        before != p.diags.items.len()
+        && p.only_expr_space(t.end, node.start)
+        && p.only_expr_space(node.end, close.start)
+    ) {
+        for i in before..<p.diags.items.len() {
+            let d: mut diag::Diagnostic = mut p.diags.items[i]
+            if d.verify_edit != diag::VerifyEdit.NumericCast || d.edit.len() == 0 {
+                continue
+            }
+            let last: usize = d.edit.len() - 1
+            if d.edit[last].start == node.start && d.edit[last].end == node.end {
+                d.edit[last].start = t.start
+                d.edit[last].end = close.end
+            }
+        }
+    }
+    return p->new_expr(t.start, close.end, ast::ExprKind.Paren{ value: inner })
+}
+
+fn (p: Parser).only_expr_space(start: u32, end: u32) bool {
+    for i in usize(start)..<usize(end) {
+        if !is_expr_space(p.src.text[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (p: mut Parser)->primary_invalid(t: Token, io: std::Io) ast::ExprRef!Error {
+    if p->zig_panic(t) {
+        p->no_at_panic(t)
+        return try p->parse_primary(io)
+    }
+    if p.text(t) == "@" {
+        let next: Token = p->peek_next()
+        if p.is_word(next, "cImport") {
+            p->report(
+                t.start,
+                "c-habit",
+                "there is no `@cImport`: a package's C headers are included in its `c.h`, beside `kova.toml`, and `import c` binds what they declare",
+                "write each `#include` line in `c.h`, then `import c` at the top of this file, and `c::name` for a name of the header",
+            )
+            return Error.Syntax
+        }
+        if p.is_word(next, "ptrCast") || p.is_word(next, "alignCast") {
+            p->report(
+                t.start,
+                "c-habit",
+                "changing a raw pointer type uses `ptr::cast` on a typed binding",
+                "write `let typed: ?Ptr<Buf> = ptr::cast(p)`",
+            )
+            return Error.Syntax
+        }
+        if p.is_word(next, "memcpy") || p.is_word(next, "memmove") {
+            p->advance()
+            let name: Token = p->advance()
+            let message: String = "there is no `@${p.text(name)}`: the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data"
+            if p->peek().tag != Tag.Lparen {
+                p->report(t.start, "unknown-function", message, COPY_ADVICE)
+                return Error.Syntax
+            }
+            let args: ast::Run<ast::ExprRef> = try p->parse_args(t.start, io)
+            let end: u32 = p.last_end()
+            if args.len() == 2 {
+                let dst: ast::ExprRef = p.arena.operands.get(args)[0].strip_parens(p.arena)
+                let code: String
+                match p.arena.expr(dst).kind {
+                    ast::ExprKind.Slice => {
+                        code = "${p.source(dst)} = ${p.source(p.arena.operands.get(args)[1])}"
+                    }
+                    _ => code = "${p.source(dst)}[..] = ${p.source(p.arena.operands.get(args)[1])}"
+                }
+                p->report_edit(t.start, "unknown-function", message, [t.start, end], code, "")
+            } else {
+                p->report(t.start, "unknown-function", message, COPY_ADVICE)
+            }
+            return p->new_expr(t.start, end, ast::ExprKind.Bad)
+        }
+        if next.tag == Tag.Ident {
+            let written: String = p.text(next)
+            let remainder: bool = written == "mod" || written == "rem"
+            let math: ?String = habits::math_name(written)
+            if remainder || math != null {
+                let message: String
+                let fix: String
+                if remainder {
+                    message = "there is no `@${written}`: a remainder is `x % y`, with the sign of `x`"
+                    fix = "write `x % y`"
+                } else if math != null {
+                    message = "there is no `@${written}`: a function on numbers is `std::math`'s, `math::${math}`"
+                    fix = "write `math::${math}(…)` with the same arguments, and `import std::math` at the top of the file"
+                } else {
+                    panic("missing math function name")
+                }
+                p->advance()
+                p->advance()
+                if p->peek().tag != Tag.Lparen {
+                    p->report(t.start, "unknown-function", message, fix)
+                    return Error.Syntax
+                }
+                try p->parse_args(t.start, io)
+                p->report(t.start, "unknown-function", message, fix)
+                return p->new_expr(t.start, p.last_end(), ast::ExprKind.Bad)
+            }
+        }
+        if p.is_keyword(next, "as") {
+            p->report(
+                t.start,
+                "c-habit",
+                "there is no `@as`: a number takes its type from where it stands, or converts by its type's name",
+                "write the value where its type is named, as `let x: i32 = c::FOO`, or convert it, `i32(x)`",
+            )
+            return Error.Syntax
+        }
+    }
+    let message: String = "unexpected character `${p.text(t)}`"
+    return p->fail(t.start, message, null)
+}
+
+fn (p: mut Parser)->primary_other(t: Token, io: std::Io) ast::ExprRef!Error {
+    if t.tag == Tag.Lbrace && p.pos > 0 {
+        match p.tokens[p.pos - 1].tag {
+            Tag.Equal, Tag.KwReturn, Tag.Lparen, Tag.Comma, Tag.Colon => {
+                let next: Tag = p.tokens[p.token_after(p.pos)].tag
+                if (
+                    starts_value(next)
+                    || next == Tag.Dot
+                    || next == Tag.Rbrace
+                    || next == Tag.Lbracket
+                ) {
+                    return try p->parse_positional(null, null, io)
+                }
+            }
+            _ => {}
+        }
+    }
+    let starts_line: bool = p.pos > 0 && p.tokens[p.pos - 1].tag == Tag.Newline
+    if !starts_line {
+        let op: ?BinOp = BinOp.from_token(null, t.tag)
+        if op != null && op.is_comparison() {
+            let symbol: String = op.symbol()
+            return p->fail(
+                t.start,
+                "`${symbol}` is an operator, not a function value",
+                "write it between its operands, `a ${symbol} b`; to pass a comparison, use a named or anonymous function that does so",
+            )
+        }
+    }
+    let fix: ?String
+    if starts_line && is_binary_operator(t.tag) {
+        fix = "a statement ends at the end of its line; to continue an expression from the line above, put it in parentheses"
+    } else {
+        fix = null
+    }
+    let message: String = "expected an expression, found ${p.describe(t)}"
+    return p->fail(t.start, message, fix)
+}

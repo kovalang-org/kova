@@ -1,0 +1,193 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+
+test "body index records call names but leaves C and exported bodies eager" {
+    let src = diag::Source.init("t.kova", "fn go() { f() }")
+    var arena = ast::Arena.new()
+    let call: ast::ExprRef = arena->add_expr(
+        ast::Expr{
+            start: 10,
+            end: 13,
+            kind: ast::ExprKind.Call{
+                callee: ast::Name.span(10, 11),
+                args: ast::Run<ast::ExprRef>{ .. },
+                type_args: null,
+            },
+        },
+    )
+    let body: ast::Stmts = arena->add_stmts(List<ast::Stmt>.from([ast::Stmt.Expr{ value: call }]))
+    var tree = ast::File{
+        arena: own arena,
+        imports: List<ast::Import>.new(),
+        identifiers: List<[2]u32>.from([[10, 11]]),
+        decls: List<ast::Decl>.from([
+            ast::Decl.Func{
+                value: ast::Fn{
+                    start: 0,
+                    exported: 0,
+                    name: ast::Name.span(3, 5),
+                    params: List<ast::Param>.new(),
+                    ret: null,
+                    body: body,
+                    open: 8,
+                    end: 14,
+                    ..
+                },
+            },
+        ]),
+        uses_c: true,
+        qualified: List<ast::Qualified>.from([ast::Qualified{ at: 12, module: "c", .. }]),
+        ..
+    }
+    tree.debug_prints->push(10)
+    testing::expect(!can_index(tree, false) && can_index(tree, true))
+    let package_entry: Entry = index_file(tree, null, src)
+    testing::expect(package_entry.skips.len() == 0)
+    testing::expect(package_entry.uses.len() == 1 && package_entry.uses[0].name == "f")
+    testing::expect(package_entry.uses[0].kind == ast::NameUseKind.Bare)
+    testing::expect(package_entry.uses[0].decl == 0)
+    testing::expect(package_entry.uses_c && package_entry.identifiers.len() == 1)
+    let embedded: Entry = index_file(tree, Set<String>.from(["g"]), src)
+    testing::expect(embedded.skips.len() == 0 && embedded.uses.len() == 0)
+    tree.uses_c = false
+    let eligible: Entry = index_file(tree, null, src)
+    testing::expect(eligible.skips.len() == 1 && eligible.skips[0] == [8, 14])
+}
+
+test "package spans preserve tests, identifiers inside interpolation and the whole file's reach" (
+    io: std::Io,
+) {
+    var src = diag::Source.init("example.test.kova", r"""
+        import std::testing
+        fn show(n: u32) String {
+            return "${value(n)} }"
+        }
+        test "braces" {
+            // }
+            testing::expect(show(1) == "1 }")
+        }
+        """)
+    var diags = diag::DiagnosticList{ .. }
+    var lexed: lexer::Lexed = lexer::tokenize(src.text)
+    let whole: ast::File = try parse_in(
+        mut src,
+        mut lexed.tokens,
+        mut diags,
+        Habits{ .. },
+        true,
+        io,
+    )
+    let entry: Entry = index_file(whole, null, src)
+    testing::expect(entry.skips.len() == 2)
+    let names: [_]String = [
+        "std",
+        "testing",
+        "show",
+        "n",
+        "u32",
+        "String",
+        "value",
+        "n",
+        "testing",
+        "expect",
+        "show",
+    ]
+    let heads: lexer::Lexed = lexer::tokenize_skipping(src.text, entry.skips)
+    var lazy: ast::File = try parse_skipping(
+        mut src,
+        own heads.tokens,
+        own entry,
+        mut diags,
+        false,
+        io,
+    )
+    testing::expect(lazy.identifiers.len() == names.len())
+    for i, span in lazy.identifiers {
+        testing::expect(src.text[usize(span[0])..<usize(span[1])] == names[i])
+    }
+    let uses: ?List<ast::NameUse> = lazy.name_uses
+    testing::expect(uses != null && uses.len() == 4)
+    if uses != null {
+        testing::expect(uses[0].name == "value" && uses[0].decl == 0)
+        testing::expect(uses[3].name == "show" && uses[3].decl == 1)
+    }
+    let decl: ast::Decl = lazy.decls[1]
+    match decl {
+        ast::Decl.Test => {
+            let f: ast::Test = decl.value
+            let pending: ?ast::Ref<ast::Pending> = f.pending
+            if pending == null {
+                panic("expected an unread test body")
+            }
+            testing::expect(f.body.count == 0)
+            let body: ast::Block = pending_body(
+                mut lazy.arena,
+                mut src,
+                pending,
+                f.start,
+                f.end,
+                mut diags,
+                io,
+            )
+            testing::expect(!body.incomplete && body.stmts.count == 1)
+        }
+        _ => panic("expected a test declaration")
+    }
+    testing::expect(diags.items.len() == 0)
+}
+
+test "reading a deferred body preserves the header and appends to its arena and source" (
+    io: std::Io,
+) {
+    let written = "fn f(x: pkg :: T) {\n    let y: pkg :: U = \"\\n\${pkg::g(x)}\"\n}\n"
+    var src = diag::Source.init("t.kova", written.clone())
+    src.in_std = true
+    var diags = diag::DiagnosticList{ .. }
+    let whole: ast::File = try parse_std(mut src, mut diags, io)
+    var entry: Entry = index_file(whole, null, src)
+    testing::expect(entry.skips.len() == 1)
+    let exterior: [16]u8 = [16]u8.filled(1)
+    let body_digest: [16]u8 = [16]u8.filled(2)
+    entry.digests = ast::Digests{ exterior: exterior, bodies: List<[16]u8>.from([body_digest]) }
+
+    var deferred = diag::Source.init("t.kova", written.clone())
+    deferred.in_std = true
+    var file: ast::File = try parse_std_skipping(mut deferred, own entry, mut diags, io)
+    let digests: ?ast::Digests = file.digests
+    testing::expect(
+        digests != null && digests.exterior == exterior && digests.bodies[0] == body_digest,
+    )
+    let decl: ast::Decl = file.decls[0]
+    match decl {
+        ast::Decl.Func => {
+            let pending: ?ast::Ref<ast::Pending> = decl.value.pending
+            if pending == null {
+                panic("expected an unread body")
+            }
+            let body: ast::Block = pending_body(
+                mut file.arena,
+                mut deferred,
+                pending,
+                decl.value.start,
+                decl.value.end,
+                mut diags,
+                io,
+            )
+            testing::expect(!body.incomplete && diags.items.len() == 0)
+            testing::expect(decl.value.params[0].type_name.text(deferred) == "pkg::T")
+            let stmt: ast::Stmt = file.arena.stmts(body.stmts)[0]
+            match stmt {
+                ast::Stmt.Local => {
+                    testing::expect(stmt.value.name.text(deferred) == "y")
+                    let ty: ?ast::Name = stmt.value.type_name
+                    testing::expect(ty != null && ty.text(deferred) == "pkg::U")
+                }
+                _ => panic("expected a local in the deferred body")
+            }
+        }
+        _ => panic("expected a function")
+    }
+}

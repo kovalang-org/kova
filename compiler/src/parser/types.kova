@@ -1,0 +1,1594 @@
+//! Parse written types, including generic arguments, raw pointers and function types.
+import std
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::ast
+
+/// A type as the parser reads it, before it is written as text.
+pub struct TypeNode {
+    /// The number of `?` before it.
+    pub depth: usize,
+    pub kind: TypeNodeKind,
+    /// Type arguments, as `u32` in `Box<u32>`.
+    pub args: List<TypeNode> = List<TypeNode>.new(),
+    /// A slice written `...T`, a variadic parameter's or a pack's habit.
+    pub dots: bool = false,
+}
+
+pub enum TypeNodeKind {
+    Name {
+        name: diag::Spelling,
+    },
+    Pointer {
+        item: indirect TypeNode,
+    },
+    Slice {
+        item: indirect TypeNode,
+    },
+    Array {
+        len: String,
+        item: indirect TypeNode,
+    },
+    Result {
+        value: indirect TypeNode,
+        err: indirect TypeNode,
+    },
+    Func {
+        params: List<FnParam>,
+        ret: TypeReturn,
+        exported: bool,
+    },
+}
+
+pub enum TypeReturn {
+    None,
+    Value {
+        node: indirect TypeNode,
+    },
+}
+
+pub struct FnParam {
+    pub mode: ?String,
+    pub type: TypeNode,
+}
+
+enum Binding implements std::Equality {
+    Full,
+    Prefix,
+    BeforeBang,
+}
+
+pub enum TypePathPlace implements std::Equality {
+    TypeName,
+    InterfaceName,
+}
+
+struct WrittenPath {
+    name: ast::Name,
+    segments: u32,
+}
+
+enum PointerHabit implements std::Equality {
+    Reference,
+    BoxAngle,
+    BoxParen,
+}
+
+const C_POINTER_TYPES: [5][2]String = [
+    ["char", "u8"],
+    ["short", "i16"],
+    ["int", "i32"],
+    ["float", "f32"],
+    ["double", "f64"],
+]
+const CAST_TYPES: [14]String = [
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "isize",
+    "usize",
+    "f32",
+    "f64",
+    "bool",
+    "c",
+]
+const VOID_HABITS: [8]String = [
+    "void",
+    "c_void",
+    "anyopaque",
+    "c::void",
+    "std::ffi::c_void",
+    "core::ffi::c_void",
+    "libc::c_void",
+    "std::os::raw::c_void",
+]
+const STRING_HABITS: [3]String = ["str", "String", "string"]
+const MODE_HABITS: [5]String = ["consume", "consuming", "owned", "sink", "move"]
+
+fn (value: own TypeNode).result(err: own TypeNode) TypeNode {
+    return TypeNode{ depth: 0, kind: TypeNodeKind.Result{ value: own value, err: own err }, .. }
+}
+
+fn TypeNode.none() TypeNode {
+    return TypeNode{ depth: 0, kind: TypeNodeKind.Name{ name: diag::Spelling.span(0, 0) }, .. }
+}
+
+fn (n: TypeNode).is_none() bool {
+    match n.kind {
+        TypeNodeKind.Name => return n.kind.name.size() == 0
+        _ => return false
+    }
+}
+
+fn (p: mut Parser)->any_ptr(at: u32, depth: usize) TypeNode {
+    return TypeNode{
+        depth: depth,
+        kind: TypeNodeKind.Name{ name: p.src->save_spelling(at, "AnyPtr") },
+        ..
+    }
+}
+
+/// Spells the type, retaining parentheses where dropping them changes its meaning.
+pub fn (n: TypeNode).text(src: diag::Source) String {
+    var out = ""
+    n.write(src, mut out, Binding.Full)
+    return out
+}
+
+fn (n: TypeNode).write(src: diag::Source, out: mut String, min: Binding) {
+    var binding = Binding.BeforeBang
+    match n.kind {
+        TypeNodeKind.Result => binding = Binding.Full
+        TypeNodeKind.Func => binding = Binding.Prefix
+        _ => {}
+    }
+    for _ in 0..<n.depth {
+        out->append("?")
+    }
+    var required: Binding = min
+    if min == Binding.Full && n.depth > 0 {
+        required = Binding.Prefix
+    }
+    let grouped: bool = (
+        (binding == Binding.Full && required != Binding.Full)
+        || (binding == Binding.Prefix && required == Binding.BeforeBang)
+    )
+    if grouped {
+        out->append("(")
+    }
+    let operand: Binding
+    if min == Binding.BeforeBang && !grouped {
+        operand = Binding.BeforeBang
+    } else {
+        operand = Binding.Prefix
+    }
+    match n.kind {
+        TypeNodeKind.Name => {
+            out->append(src.spelling(n.kind.name))
+            for i, a in n.args {
+                if i == 0 {
+                    out->append("<")
+                } else {
+                    out->append(", ")
+                }
+                a.write(src, mut out, Binding.Full)
+            }
+            if n.args.len() > 0 {
+                out->append(">")
+            }
+        }
+        TypeNodeKind.Pointer => {
+            out->append("Ptr<")
+            n.kind.item.write(src, mut out, Binding.Full)
+            out->append(">")
+        }
+        TypeNodeKind.Slice => {
+            if n.dots {
+                out->append("...")
+            } else {
+                out->append("[]")
+            }
+            n.kind.item.write(src, mut out, operand)
+        }
+        TypeNodeKind.Array => {
+            out->append("[${n.kind.len}]")
+            n.kind.item.write(src, mut out, operand)
+        }
+        TypeNodeKind.Func => {
+            if n.kind.exported {
+                out->append("export fn(")
+            } else {
+                out->append("fn(")
+            }
+            for i, param in n.kind.params {
+                if i > 0 {
+                    out->append(", ")
+                }
+                let m: ?String = param.mode
+                if m != null {
+                    out->append("${m} ")
+                }
+                param.type.write(src, mut out, Binding.Full)
+            }
+            out->append(")")
+            match n.kind.ret {
+                TypeReturn.Value => {
+                    out->append(" ")
+                    n.kind.ret.node.write(src, mut out, Binding.Full)
+                }
+                TypeReturn.None => {}
+            }
+        }
+        TypeNodeKind.Result => {
+            if !n.kind.value.is_none() {
+                n.kind.value.write(src, mut out, Binding.BeforeBang)
+            }
+            out->append("!")
+            n.kind.err.write(src, mut out, Binding.Prefix)
+        }
+    }
+    if grouped {
+        out->append(")")
+    }
+}
+
+/// A starting value for a fix, or null if the parser cannot name one.
+pub fn (n: TypeNode).start_value(src: diag::Source) ?String {
+    if n.depth > 0 {
+        return "null"
+    }
+    match n.kind {
+        TypeNodeKind.Name => {
+            let name: String = src.spelling(n.kind.name)
+            if n.args.len() == 0 && checked::Type.from_name(name) != null {
+                if name == "bool" {
+                    return "false"
+                }
+                return "0"
+            }
+            if n.args.len() == 0 && name == "String" {
+                return "\"\""
+            }
+            if (
+                n.args.len() > 0
+                && (name == "List" || name == "Map" || name == "Set" || name == "std::HandleMap")
+            ) {
+                return "${n.text(src)}.new()"
+            }
+        }
+        TypeNodeKind.Array => {
+            let value: ?String = n.kind.item.start_value(src)
+            if value != null {
+                return "${n.text(src)}.filled(${value})"
+            }
+        }
+        TypeNodeKind.Result => return n.kind.value.start_value(src)
+        _ => {}
+    }
+    return null
+}
+
+/// Whether a value of the type holds a slice, which a `var` cannot.
+pub fn (n: TypeNode).holds_slice() bool {
+    match n.kind {
+        TypeNodeKind.Slice => return true
+        TypeNodeKind.Array => return n.kind.item.holds_slice()
+        TypeNodeKind.Result => return n.kind.value.holds_slice()
+        TypeNodeKind.Name => {
+            for a in n.args {
+                if a.holds_slice() {
+                    return true
+                }
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+/// Reads `<A, B>` and any constraints declared on the parameters.
+pub fn (p: mut Parser)->parse_type_params() List<ast::TypeParam>!Error {
+    p->advance()
+    p.paren_depth += 1
+    let parsed: List<ast::TypeParam>!Error = p->type_params_inner()
+    p.paren_depth -= 1
+    if parsed.error != null {
+        return parsed.error
+    }
+    return parsed
+}
+
+fn (p: mut Parser)->type_params_inner() List<ast::TypeParam>!Error {
+    var params = List<ast::TypeParam>.new()
+    for {
+        let pack: bool = p->peek().tag == Tag.Ellipsis
+        if pack {
+            p->no_pack(p->advance())
+        }
+        let t: Token = p->peek()
+        if t.tag != Tag.Ident {
+            return p->fail(
+                t.start,
+                "expected the name of a type parameter, found ${p.describe(t)}",
+                "write a capitalised name, as in `<T>` or `<K, V>`",
+            )
+        }
+        p->advance()
+        let name = ast::Name.span(t.start, t.end)
+        let constraints: List<ast::Path> = try p->parse_constraints()
+        if !pack {
+            params->push(ast::TypeParam{ name: name, constraints: own constraints })
+        }
+        let next: Token = p->peek()
+        if next.tag == Tag.Greater {
+            break
+        }
+        if next.tag != Tag.Comma {
+            return p->fail(
+                next.start,
+                "expected `,` or `>` after a type parameter, found ${p.describe(next)}",
+                "separate the type parameters with `,`, and close them with `>`",
+            )
+        }
+        p->advance()
+    }
+    p->advance()
+    return params
+}
+
+/// Reads generic type arguments, starting at `<`.
+pub fn (p: mut Parser)->parse_type_args(io: std::Io) List<TypeNode>!Error {
+    p->advance()
+    p.paren_depth += 1
+    let parsed: List<TypeNode>!Error = p->type_args_inner(io)
+    p.paren_depth -= 1
+    if parsed.error != null {
+        return parsed.error
+    }
+    return parsed
+}
+
+fn (p: mut Parser)->type_args_inner(io: std::Io) List<TypeNode>!Error {
+    var args = List<TypeNode>.new()
+    for {
+        var arg: TypeNode = try p->type_node("a type argument", io)
+        if p->peek().tag == Tag.Colon && arg.depth == 0 && arg.args.len() == 0 {
+            match arg.kind {
+                TypeNodeKind.Name => {
+                    var spelled: String = p.src.spelling(arg.kind.name).clone()
+                    let constraints: List<ast::Path> = try p->parse_constraints()
+                    for i, c in constraints {
+                        if i == 0 {
+                            spelled->append(": ")
+                        } else {
+                            spelled->append(" & ")
+                        }
+                        spelled->append(c.text)
+                    }
+                    arg.kind = TypeNodeKind.Name{ name: p.src->synthesize_spelling(spelled) }
+                }
+                _ => {}
+            }
+        }
+        args->push(own arg)
+        let next: Token = p->peek()
+        if next.tag == Tag.Greater {
+            break
+        }
+        if next.tag != Tag.Comma {
+            return p->fail(
+                next.start,
+                "expected `,` or `>` after a type argument, found ${p.describe(next)}",
+                "separate the type arguments with `,`, and close them with `>`",
+            )
+        }
+        p->advance()
+    }
+    p->advance()
+    return args
+}
+
+/// Reports an optional `indirect` field; the checker supplies its fix.
+pub fn (p: mut Parser)->optional_indirect(at: u32, node: TypeNode) {
+    p.field_optional_indirect = at
+    p.diags->add(
+        p.src,
+        at,
+        "not-built",
+        "an optional `indirect` field, `indirect ${node.text(p.src)}`, is not built yet: an `indirect` field always holds a value",
+        null,
+    )
+}
+
+/// Reads a type and keeps its canonical spelling and source start.
+pub fn (p: mut Parser)->parse_type(what: String, io: std::Io) ast::Name!Error {
+    let first: Token = p->peek()
+    let node: TypeNode = try p->type_node(what, io)
+    return p->save_type(first.start, node)
+}
+
+fn (p: mut Parser)->save_type(at: u32, node: TypeNode) ast::Name {
+    if node.depth == 0 && node.args.len() == 0 {
+        match node.kind {
+            TypeNodeKind.Name => return ast::Name{ start: at, spelling: node.kind.name }
+            _ => {}
+        }
+    }
+    return p->save_name(at, node.text(p.src))
+}
+
+/// Reads a type before rendering it, including a trailing result type.
+pub fn (p: mut Parser)->type_node(what: String, io: std::Io) TypeNode!Error {
+    let lead: Token = p->peek()
+    if lead.tag == Tag.Bang {
+        p->advance()
+        let err: TypeNode = try p->type_prefix("the error type after `!`", io)
+        let value = TypeNode.none()
+        return (own value).result(own err)
+    }
+    let left: TypeNode = try p->type_prefix(what, io)
+    if p->peek().tag != Tag.Bang {
+        return left
+    }
+    p->advance()
+    let err: TypeNode = try p->type_prefix("the error type after `!`", io)
+    let node: TypeNode = (own left).result(own err)
+    let next: Token = p->peek()
+    if next.tag == Tag.Bang {
+        return p->fail(
+            next.start,
+            "a type has one `!`: the value type before it and one error type after it",
+            "give one error type after `!`, with a variant for each kind of error",
+        )
+    }
+    return node
+}
+
+/// Reads the leading `?`s and their operand, stopping before `!`.
+pub fn (p: mut Parser)->type_prefix(what: String, io: std::Io) TypeNode!Error {
+    if p.depth == MAX_DEPTH {
+        return p->too_deep_type()
+    }
+    p.depth += 1
+    let parsed: TypeNode!Error
+    if p.stack_boundary() {
+        taskgroup (io) {
+            parsed = spawn p->type_prefix_inner(what, io)
+        }
+    } else {
+        parsed = p->type_prefix_inner(what, io)
+    }
+    p.depth -= 1
+    if parsed.error != null {
+        return parsed.error
+    }
+    return parsed
+}
+
+fn (p: mut Parser)->type_prefix_inner(what: String, io: std::Io) TypeNode!Error {
+    var depth: usize = 0
+    for p->peek().tag == Tag.Question {
+        p->advance()
+        depth += 1
+    }
+    let t: Token = p->peek()
+    if p.is_keyword(t, "indirect") {
+        p->advance()
+        var rest: TypeNode = try p->type_prefix(what, io)
+        rest.depth += depth
+        if p.field != null {
+            p.field_indirect = true
+            p->optional_indirect(t.start, rest)
+        } else {
+            p->report(
+                t.start,
+                "indirect-place",
+                "`indirect` marks a field of a struct or of a variant, which holds its value elsewhere; a local, a parameter or a returned value holds its value itself",
+                "remove `indirect`: `${rest.text(p.src)}`",
+            )
+        }
+        return rest
+    }
+    if p.is_keyword(t, "own") {
+        p->advance()
+        var rest: TypeNode = try p->type_prefix(what, io)
+        rest.depth += depth
+        let shown: String = rest.text(p.src)
+        var holder = "only a parameter takes a mode"
+        var fix = "remove it: `${shown}`"
+        if p.field != null {
+            holder = "a field owns its value"
+            fix = "remove it: `${p.field}: ${shown}`"
+        } else {
+            match p.type_place {
+                TypePlace.Ret => {
+                    holder = "a returned value is given to the caller"
+                    fix = "remove it, and return `${shown}`"
+                }
+                TypePlace.Local => {
+                    holder = "a local owns its value"
+                    fix = "remove it: `${p.type_place.name}: ${shown} = …`"
+                }
+                TypePlace.Other => {}
+            }
+        }
+        p->report(
+            t.start,
+            "own-place",
+            "`own` is the mode of a parameter whose value the function takes, and ${holder} already",
+            fix,
+        )
+        return rest
+    }
+    if t.tag == Tag.Star || t.tag == Tag.StarStar {
+        p->advance()
+        let outer: bool = !p.in_star
+        p.in_star = true
+        let parsed: TypeNode!Error = p->star_type(t, what, depth, outer, io)
+        p.in_star = !outer
+        if parsed.error != null {
+            return parsed.error
+        }
+        return parsed
+    }
+    if p.is_keyword(t, "unsafe") && p->peek_next().tag == Tag.Dot {
+        p->advance()
+        p->advance()
+        try p->expect(Tag.Ident, "a type after `unsafe.`")
+        let end: u32 = p.last_end()
+        p->report_piece(
+            t.start,
+            "c-habit",
+            "C's `void*` is written `?AnyPtr`, and `${p.src.text[usize(t.start)..<usize(end)]}` is another language's spelling of it",
+            "write `?AnyPtr`",
+            [t.start, end],
+            "?AnyPtr",
+        )
+        return p->any_ptr(t.start, depth + 1)
+    }
+    if t.tag == Tag.Amp {
+        let next: Token = p->peek_next()
+        let borrowed: bool = (
+            p.is_mode_word(next)
+            && p.text(next) == "mut"
+            && p.pos + 2 < p.tokens.len()
+            && p.tokens[p.pos + 2].tag == Tag.Lbracket
+        )
+        if next.tag == Tag.Lbracket || borrowed {
+            p->advance()
+            if borrowed {
+                p->advance()
+            }
+            var node: TypeNode = try p->bracket_type(depth, what, true, io)
+            let shown: String = node.text(p.src)
+            var fix = "write `${shown}`"
+            var code: String = p.type_after(mut node, depth)
+            if borrowed {
+                fix = "write `mut ${shown}` on the parameter, which borrows the items to change"
+                code = "mut ${code}"
+            }
+            let end: u32 = p.last_end()
+            p->report_piece(
+                t.start,
+                "reference-type",
+                "there are no references, as `${p.src.text[usize(t.start)..<usize(end)]}`: a slice is written `${shown}`, and a parameter borrows it without one",
+                fix,
+                [t.start, end],
+                code,
+            )
+            return node
+        }
+    }
+    if t.tag == Tag.Amp {
+        p->advance()
+        var rest: TypeNode = try p->type_prefix(what, io)
+        rest.depth += depth
+        match rest.kind {
+            TypeNodeKind.Name => {
+                if is_string_habit(p.src.spelling(rest.kind.name)) {
+                    rest.kind = TypeNodeKind.Name{ name: p.src->save_spelling(t.start, "String") }
+                    let end: u32 = p.last_end()
+                    let shown: String = rest.text(p.src)
+                    if p.field != null {
+                        p->report(
+                            t.start,
+                            "reference-type",
+                            "a field can't hold a reference, `${p.src.text[usize(t.start)..<usize(end)]}`: a `String` field owns its bytes",
+                            "write `${p.field}: ${shown}`",
+                        )
+                    } else {
+                        let code: String = p.type_after(mut rest, depth)
+                        p->report_piece(
+                            t.start,
+                            "reference-type",
+                            "there are no references, as `${p.src.text[usize(t.start)..<usize(end)]}`: a `String` parameter borrows its bytes without one",
+                            "write `${shown}`",
+                            [t.start, end],
+                            code,
+                        )
+                    }
+                    return rest
+                }
+            }
+            _ => {}
+        }
+        p->pointer_habit(t.start, PointerHabit.Reference, mut rest, depth, "")
+        return rest
+    }
+    if t.tag == Tag.Lbracket {
+        return try p->bracket_type(depth, what, false, io)
+    }
+    if t.tag == Tag.KwFn {
+        return try p->fn_type(depth, false, io)
+    }
+    if p.is_keyword(t, "export") && p->peek_next().tag == Tag.KwFn {
+        p->advance()
+        return try p->fn_type(depth, true, io)
+    }
+    if (
+        p.is_word(t, "extern")
+        && p->peek_next().tag == Tag.String
+        && p.pos + 2 < p.tokens.len()
+        && p.tokens[p.pos + 2].tag == Tag.KwFn
+    ) {
+        p->advance()
+        p->advance()
+        var node: TypeNode = try p->fn_type(depth, true, io)
+        let code: String = p.type_after(mut node, depth)
+        p->report_piece(
+            t.start,
+            "c-habit",
+            "a function C calls through a pointer has the type of an `export fn`, `export fn(…)`, and `extern \"C\" fn` is another language's spelling of it",
+            "write `${code}`",
+            [t.start, p.last_end()],
+            code,
+        )
+        return node
+    }
+    if t.tag == Tag.Ellipsis {
+        p->advance()
+        let item: TypeNode = try p->type_prefix("a type after `...`, as in `...u32`", io)
+        return TypeNode{ depth: depth, kind: TypeNodeKind.Slice{ item: own item }, dots: true, .. }
+    }
+    if t.tag == Tag.Lparen {
+        p->advance()
+        p.paren_depth += 1
+        return try p->parenthesised_type(depth, io)
+    }
+    if p.is_keyword(t, "Self") {
+        p->advance()
+        var node = TypeNode{
+            depth: depth,
+            kind: TypeNodeKind.Name{ name: diag::Spelling.span(t.start, t.end) },
+            ..
+        }
+        p->c_pointer_after(t, mut node, depth)
+        return node
+    }
+    let name: ast::Name = (try p->type_path(what, TypePathPlace.TypeName)).name
+    let written: String = name.text(p.src)
+    let box: bool = written == "Box" || written == "std::Box"
+    let pin: bool = written == "Pin" || written == "std::Pin"
+    let declared: bool = (
+        (written == "Box" && p.declared.contains(Habit.Box))
+        || (written == "Pin" && p.declared.contains(Habit.Pin))
+    )
+    var node = TypeNode.none()
+    if (
+        (box || pin)
+        && ((p->peek().tag == Tag.Less && !declared) || (box && p->peek().tag == Tag.Lparen))
+    ) {
+        let angle: bool = p->advance().tag == Tag.Less
+        if !angle {
+            p.paren_depth += 1
+        }
+        let inner_what: String
+        if box {
+            inner_what = "a type after `Box`"
+        } else {
+            inner_what = "a type after `Pin`"
+        }
+        var inner: TypeNode = try p->type_node(inner_what, io)
+        let habit: String = name.text(p.src).clone()
+        if angle {
+            try p->expect(Tag.Greater, "`>` after the type")
+            inner.depth += depth
+            p->pointer_habit(t.start, PointerHabit.BoxAngle, mut inner, depth, habit)
+        } else {
+            try p->expect(Tag.Rparen, "`)` after the type")
+            p.paren_depth -= 1
+            inner.depth += depth
+            p->pointer_habit(t.start, PointerHabit.BoxParen, mut inner, depth, habit)
+        }
+        node = own inner
+    } else if (
+        p.text(t) == "Option" && p->peek().tag == Tag.Less && !p.declared.contains(Habit.Option)
+    ) {
+        p->advance()
+        var inner: TypeNode = try p->type_node("a type after `Option<`", io)
+        try p->expect(Tag.Greater, "`>` after the type")
+        inner.depth += 1
+        let code: String = inner.text(p.src)
+        p->report_piece(
+            t.start,
+            "optional-type",
+            "there is no `Option<T>`: an optional is written `?T`",
+            "write `${code}`",
+            [t.start, p.last_end()],
+            code,
+        )
+        inner.depth += depth
+        node = own inner
+    } else if (
+        p.text(t) == "Result" && p->peek().tag == Tag.Less && !p.declared.contains(Habit.Result)
+    ) {
+        p->advance()
+        let unit: bool = p->peek().tag == Tag.Lparen && p->peek_next().tag == Tag.Rparen
+        var value = TypeNode.none()
+        if unit {
+            p->advance()
+            p->advance()
+        } else {
+            value = try p->type_node("a type after `Result<`", io)
+        }
+        try p->expect(Tag.Comma, "`,` and the error type after the value type")
+        let err: TypeNode = try p->type_node("the error type after `,`", io)
+        try p->expect(Tag.Greater, "`>` after the error type")
+        node = (own value).result(own err)
+        let code: String = node.text(p.src)
+        p->report_piece(
+            t.start,
+            "result-type",
+            "there is no `Result<T, E>`: a value or an error is written `T!E`",
+            "write `${code}`",
+            [t.start, p.last_end()],
+            code,
+        )
+        node.depth = depth
+    } else {
+        let raw: bool = name.text(p.src) == "Ptr"
+        let upper: bool = ascii_upper_byte(last_segment(name.text(p.src))[0])
+        node = TypeNode{ depth: depth, kind: TypeNodeKind.Name{ name: name.spelling }, .. }
+        if p->peek().tag == Tag.Less && upper {
+            var args: List<TypeNode> = try p->parse_type_args(io)
+            if raw && args.len() == 1 {
+                let item: ?TypeNode = args->pop()
+                if item == null {
+                    panic("expected a pointer item")
+                }
+                node.kind = TypeNodeKind.Pointer{ item: own item }
+            } else {
+                node.args = own args
+            }
+        }
+    }
+    for p->peek().tag == Tag.Question {
+        let q: Token = p->advance()
+        node.depth += 1
+        let shown: String = node.text(p.src)
+        let code: String = p.type_after(mut node, depth)
+        p->report_piece(
+            q.start,
+            "optional-type",
+            "`?` comes before the type it makes optional",
+            "write `${shown}`",
+            [t.start, q.end],
+            code,
+        )
+    }
+    p->c_pointer_after(t, mut node, depth)
+    return node
+}
+
+fn (p: mut Parser)->star_type(
+    t: Token,
+    what: String,
+    depth: usize,
+    outer: bool,
+    io: std::Io,
+) TypeNode!Error {
+    let q: Token = p->peek()
+    let rust: bool = t.tag == Tag.Star && (p.is_keyword(q, "mut") || p.is_keyword(q, "const"))
+    if rust {
+        p->advance()
+    }
+    let unit: bool = rust && p->peek().tag == Tag.Lparen && p->peek_next().tag == Tag.Rparen
+    var to = TypeNode.none()
+    if unit {
+        p->advance()
+        p->advance()
+    } else {
+        to = try p->type_prefix(what, io)
+    }
+    var to_void: bool = unit
+    var other_void: bool = unit
+    match to.kind {
+        TypeNodeKind.Name => {
+            let name: String = p.src.spelling(to.kind.name)
+            to_void = unit || (to.depth == 0 && to.args.len() == 0 && is_void_habit(name))
+            other_void = to_void && (unit || name != "void")
+        }
+        _ => {}
+    }
+    let pointed: TypeNode
+    if to_void {
+        pointed = p->any_ptr(t.start, 0)
+    } else {
+        pointed = TypeNode{ depth: 0, kind: TypeNodeKind.Pointer{ item: own to }, .. }
+    }
+    var node: TypeNode = own pointed
+    if t.tag == Tag.StarStar {
+        let first: TypeNode = own node
+        node = TypeNode{ depth: depth, kind: TypeNodeKind.Pointer{ item: own first }, .. }
+    }
+    node.depth = depth
+    if !outer {
+        return node
+    }
+    let end: u32 = p.last_end()
+    if other_void && t.tag == Tag.Star {
+        let code: String
+        if depth == 0 {
+            code = "?AnyPtr"
+        } else {
+            code = "AnyPtr"
+        }
+        p->report_piece(
+            t.start,
+            "c-habit",
+            "C's `void*` is written `?AnyPtr`, and `${p.src.text[usize(t.start)..<usize(end)]}` is another language's spelling of it",
+            "write `${code}`",
+            [t.start, end],
+            code,
+        )
+    } else if rust {
+        let code: String = p.type_after(mut node, depth)
+        p->report_piece(
+            q.start,
+            "c-habit",
+            "a raw pointer has no `${p.text(q)}`: `${code}` is read with `ptr::read` and written with `ptr::write`, and a C parameter's `const` says what C does",
+            "write `${code}`",
+            [t.start, end],
+            code,
+        )
+    } else {
+        let code: String = p.type_after(mut node, depth)
+        var message = "a raw pointer is written `${code}`: `*` writes no type, only multiplication"
+        if to_void && t.tag == Tag.Star {
+            message = "a pointer to what the program can't name, C's `void*`, is written `AnyPtr`: `*` writes no type, only multiplication"
+        }
+        p->report_piece(t.start, "star-type", message, "write `${code}`", [t.start, end], code)
+    }
+    return node
+}
+
+fn (p: mut Parser)->parenthesised_type(depth: usize, io: std::Io) TypeNode!Error {
+    var inner: TypeNode = try p->type_node("a type after `(`", io)
+    if depth == 1 && p->peek().tag == Tag.Colon && inner.depth == 0 && inner.args.len() == 0 {
+        match inner.kind {
+            TypeNodeKind.Name => {
+                var spelled = "(${p.src.spelling(inner.kind.name)}"
+                let constraints: List<ast::Path> = try p->parse_constraints()
+                for i, c in constraints {
+                    if i == 0 {
+                        spelled->append(": ")
+                    } else {
+                        spelled->append(" & ")
+                    }
+                    spelled->append(c.text)
+                }
+                spelled->append(")")
+                inner.kind = TypeNodeKind.Name{ name: p.src->synthesize_spelling(spelled) }
+                try p->expect(Tag.Rparen, "`)` after the constraints")
+                p.paren_depth -= 1
+                inner.depth = depth
+                return inner
+            }
+            _ => {}
+        }
+    }
+    try p->expect(Tag.Rparen, "`)` after the type")
+    p.paren_depth -= 1
+    inner.depth += depth
+    return inner
+}
+
+/// Reads an interface name in `implements`, `extends` or a constraint.
+pub fn (p: mut Parser)->parse_path(what: String) ast::Path!Error {
+    let path: WrittenPath = try p->type_path(what, TypePathPlace.InterfaceName)
+    return ast::Path{
+        start: path.name.start,
+        text: path.name.text(p.src).clone(),
+        segments: path.segments,
+    }
+}
+
+fn (p: mut Parser)->type_path(what: String, place: TypePathPlace) WrittenPath!Error {
+    let first: lexer::Token = try p->expect(Tag.Ident, what)
+    var part: lexer::Token = first
+    var path = ""
+    var segments: u32 = 1
+    var dotted_end: ?usize = null
+    for {
+        let sep: Token = p->peek()
+        let module: Token = part
+        if sep.tag == Tag.Dot && dotted_end == null && ast::is_snake_case(p.text(module)) {
+            dotted_end = p.dotted_type_end(p.pos, p.paren_depth > 0)
+        }
+        if sep.tag != Tag.ColonColon && (sep.tag != Tag.Dot || dotted_end == null) {
+            break
+        }
+        p->advance()
+        let c_name: bool = (
+            place == TypePathPlace.TypeName
+            && sep.tag == Tag.ColonColon
+            && dotted_end == null
+            && segments == 1
+            && p.text(module) == "c"
+        )
+        if c_name {
+            p.found.uses_c = true
+            part = try p->c_word()
+        } else {
+            let next: Token = p->peek()
+            if place == TypePathPlace.TypeName && p.is_keyword(next, "taskgroup") {
+                part = p->advance()
+            } else {
+                part = try p->expect(Tag.Ident, "a name after `::`")
+            }
+        }
+        if dotted_end == p.pos - 1 {
+            let spelling: String = p.text(module).clone()
+            let full: ?String
+            if segments > 1 {
+                if path.len() == 0 {
+                    full = p.src.text[usize(first.start)..<usize(module.end)].clone()
+                } else {
+                    full = own path
+                }
+            } else {
+                full = null
+            }
+            let repaired: ast::Path = p->repair_dotted_type(first, part, spelling, full)
+            if segments == 1 && place == TypePathPlace.TypeName && spelling == "c" {
+                p.found.uses_c = true
+            }
+            return WrittenPath{
+                name: p->save_name(first.start, repaired.text),
+                segments: repaired.segments,
+            }
+        }
+        if (
+            path.len() > 0
+            || sep.tag != Tag.ColonColon
+            || module.end != sep.start
+            || sep.end != part.start
+        ) {
+            if path.len() == 0 {
+                path->append(p.src.text[usize(first.start)..<usize(module.end)])
+            }
+            path->append("::")
+            path->append(p.text(part))
+        }
+        segments += 1
+        if c_name {
+            break
+        }
+    }
+    if segments == 1 && place == TypePathPlace.TypeName && ast::is_constant_name(p.text(first)) {
+        p.found.constant_shaped_types->push(first.start)
+    }
+    let name: ast::Name
+    if path.len() == 0 {
+        name = ast::Name.span(first.start, part.end)
+    } else {
+        name = p->save_name(first.start, path)
+    }
+    return WrittenPath{ name: name, segments: segments }
+}
+
+fn (p: mut Parser)->repair_dotted_type(
+    first: Token,
+    last: Token,
+    module: String,
+    full: ?String,
+) ast::Path {
+    let message: String = diag::MODULE_DOT_TYPE
+    var bound: ?String = null
+    var taken = false
+    for imp in p.imports {
+        let binds: bool = imp.binds(p.src) == module
+        taken = taken || binds
+        if (full != null && imp.path == full) || (full == null && binds) {
+            bound = imp.binds(p.src).clone()
+            break
+        }
+    }
+    let short: String
+    if bound != null {
+        short = bound.clone()
+    } else {
+        short = module.clone()
+    }
+    let code = "${short}::${p.text(last)}"
+    var repair = ast::Repair.None
+    var qualified_module: String = short.clone()
+    if bound != null {
+        repair = ast::Repair.Separator
+    } else if full != null {
+        qualified_module = full.clone()
+        if !taken {
+            repair = ast::Repair.AddImport
+        }
+    }
+    p.found.qualified->push(
+        ast::Qualified{ at: first.start, module: own qualified_module, repair: repair },
+    )
+    if bound == null {
+        if full == null {
+            p->report(
+                first.start,
+                "module-dot",
+                message,
+                "if `${module}` is a module, import it and write `${code}`",
+            )
+            return ast::Path{ start: first.start, text: own code, segments: 2 }
+        }
+        if taken {
+            p->report(
+                first.start,
+                "module-dot",
+                message,
+                "if this path names an importable module, give it an alias and write that alias before `::${p.text(last)}`",
+            )
+            var segments: u32 = 1
+            for _ in full.split("::") {
+                segments += 1
+            }
+            return ast::Path{
+                start: first.start,
+                text: "${full}::${p.text(last)}",
+                segments: segments,
+            }
+        }
+    }
+    let name: String = p.text(last).clone()
+    let replace = diag::Piece{
+        start: first.start,
+        end: last.end,
+        text: p.dotted_type_replacement([first.start, last.end], short, name, code),
+        ..
+    }
+    if bound != null {
+        p.diags->add_edit(
+            p.src,
+            first.start,
+            "module-dot",
+            message.clone(),
+            "write `${code}`",
+            List<diag::Piece>.from([own replace]),
+        )
+    } else {
+        let line = "import ${full}"
+        let last_import: ?u32
+        if p.imports.len() > 0 {
+            last_import = p.imports[p.imports.len() - 1].start
+        } else {
+            last_import = null
+        }
+        let insert: diag::Piece = p.src.import_piece(last_import, line)
+        p.diags->add_edit(
+            p.src,
+            first.start,
+            "module-dot",
+            message.clone(),
+            "add `${line}` and write `${code}`",
+            List<diag::Piece>.from([own insert, own replace]),
+        )
+    }
+    p.diags.items[p.diags.items.len() - 1].verify_edit = diag::VerifyEdit.Compile
+    return ast::Path{ start: first.start, text: own code, segments: 2 }
+}
+
+fn (p: Parser).dotted_type_replacement(
+    span: [2]u32,
+    short: String,
+    name: String,
+    code: String,
+) String {
+    let path: String = p.src.text[usize(span[0])..<usize(span[1])]
+    if !path.contains("//") {
+        return code.clone()
+    }
+    let leading: String = p.src.text[usize(p.src.line_span(span[0])[0])..<usize(span[0])]
+    let width: usize = leading.len() - trim_decl_start(leading, " \t").len()
+    let indent: String = leading[..<width]
+    var out = "${short}::"
+    var first = true
+    for line in path.split("\n") {
+        let same_line: bool = first
+        first = false
+        let comment: ?usize = line.index_of("//")
+        if comment == null {
+            continue
+        }
+        if same_line {
+            out->append("  ")
+        } else {
+            out->append("\n${indent}")
+        }
+        out->append(trim_decl_end(line[comment..], " \t\r"))
+    }
+    out->append("\n${indent}${name}")
+    return out
+}
+
+/// Finds the final type of a dotted name, including a mixed path `a::b.Type`.
+pub fn (p: Parser).dotted_path_end(first: usize) ?usize {
+    let multiline: bool = p.paren_depth > 0
+    var part: usize = first
+    for p.tokens[part].tag == Tag.Ident {
+        var sep: usize = part + 1
+        if multiline {
+            sep = p.token_after(part)
+        }
+        match p.tokens[sep].tag {
+            Tag.Dot => {
+                if ast::is_snake_case(p.text(p.tokens[part])) {
+                    return p.dotted_type_end(sep, multiline)
+                }
+                return null
+            }
+            Tag.ColonColon => {
+                if (
+                    !ast::is_snake_case(p.text(p.tokens[part]))
+                    || (part == first && p.is_word(p.tokens[part], "c"))
+                ) {
+                    return null
+                }
+                part = sep + 1
+                if multiline {
+                    part = p.token_after(sep)
+                }
+            }
+            _ => return null
+        }
+    }
+    return null
+}
+
+/// From a dot after a module name, finds the final type but not a lowercase member.
+pub fn (p: Parser).dotted_type_end(dot: usize, multiline: bool) ?usize {
+    var sep: usize = dot
+    for {
+        var i: usize = sep + 1
+        if multiline {
+            i = p.token_after(sep)
+        }
+        let part: lexer::Token = p.tokens[i]
+        if part.tag != Tag.Ident {
+            return null
+        }
+        if ast::is_type_shaped(p.text(part)) {
+            return i
+        }
+        if !ast::is_snake_case(p.text(part)) {
+            return null
+        }
+        sep = i + 1
+        if multiline {
+            sep = p.token_after(i)
+        }
+        if p.tokens[sep].tag != Tag.Dot && p.tokens[sep].tag != Tag.ColonColon {
+            return null
+        }
+    }
+}
+
+fn (p: mut Parser)->c_pointer_after(t: Token, node: mut TypeNode, depth: usize) {
+    if (p->peek().tag != Tag.Star && p->peek().tag != Tag.StarStar) || node.depth != depth {
+        return
+    }
+    let void_: bool
+    var replacement: ?String = null
+    match node.kind {
+        TypeNodeKind.Name => {
+            let name: String = p.src.spelling(node.kind.name)
+            void_ = is_void_habit(name)
+            for row in C_POINTER_TYPES {
+                if name == row[0] {
+                    replacement = row[1].clone()
+                }
+            }
+        }
+        _ => return
+    }
+    match p->peek_next().tag {
+        Tag.Rparen,
+        Tag.Comma,
+        Tag.Equal,
+        Tag.Lbrace,
+        Tag.Greater,
+        Tag.Newline,
+        Tag.Eof,
+        Tag.Bang => {}
+        _ => return
+    }
+    let star: Token = p->advance()
+    let pointed: TypeNode
+    if void_ {
+        pointed = p->any_ptr(t.start, 0)
+    } else {
+        var n = TypeNode.none()
+        mem::swap(mut n, mut node)
+        n.depth = 0
+        if replacement != null {
+            n.kind = TypeNodeKind.Name{ name: p.src->save_spelling(t.start, replacement) }
+        }
+        pointed = TypeNode{ depth: 0, kind: TypeNodeKind.Pointer{ item: own n }, .. }
+    }
+    var inner: TypeNode = own pointed
+    if star.tag == Tag.StarStar {
+        inner.depth = 1
+        node.* = TypeNode{ depth: depth + 1, kind: TypeNodeKind.Pointer{ item: own inner }, .. }
+    } else {
+        node.* = own inner
+        node.depth = depth + 1
+    }
+    let code: String = node.text(p.src)
+    var message = "a pointer is written `Ptr<T>`, with `?` before it where it may be null, as C's may: `${code}`"
+    if star.tag == Tag.Star && void_ {
+        message = "C's `void*` is written `?AnyPtr`, and `${p.src.text[usize(t.start)..<usize(star.end)]}` is C's spelling of it"
+    }
+    p->report_piece(star.start, "c-habit", message, "write `${code}`", [t.start, star.end], code)
+}
+
+/// Whether the token after `as` starts a type that a cast can name.
+pub fn (p: Parser).cast_type() bool {
+    let multiline: bool = p.paren_depth > 0
+    var first: usize = p.pos + 1
+    if multiline {
+        first = p.token_after(p.pos)
+    }
+    let t: lexer::Token = p.tokens[first]
+    if t.tag == Tag.Star || t.tag == Tag.StarStar || t.tag == Tag.Question {
+        return true
+    }
+    if t.tag != Tag.Ident {
+        return false
+    }
+    let name: String = p.text(t)
+    if ascii_upper_byte(name[0]) {
+        return true
+    }
+    for n in CAST_TYPES {
+        if name == n {
+            return true
+        }
+    }
+    if !ast::is_snake_case(name) {
+        return false
+    }
+    var sep: usize = first + 1
+    if multiline {
+        sep = p.token_after(first)
+    }
+    return p.tokens[sep].tag == Tag.ColonColon || p.dotted_path_end(first) != null
+}
+
+fn is_void_habit(name: String) bool {
+    for n in VOID_HABITS {
+        if name == n {
+            return true
+        }
+    }
+    return false
+}
+
+fn (p: mut Parser)->bracket_type(
+    depth: usize,
+    what: String,
+    quiet: bool,
+    io: std::Io,
+) TypeNode!Error {
+    let open: Token = p->advance()
+    if p->peek().tag == Tag.Rbracket {
+        p->advance()
+        let c: Token = p->peek()
+        let is_const: bool = p.is_keyword(c, "const")
+        if is_const {
+            p->advance()
+        }
+        let item: TypeNode = try p->type_prefix(what, io)
+        var node = TypeNode{ depth: depth, kind: TypeNodeKind.Slice{ item: own item }, .. }
+        if is_const {
+            let shown: String = node.text(p.src)
+            let code: String = p.type_after(mut node, depth)
+            p->report_piece(
+                c.start,
+                "slice-const",
+                "a slice has no `const`: `${shown}` is read-only already, and a parameter taken `mut ${shown}` borrows its items to change them",
+                "write `${shown}`",
+                [open.start, p.last_end()],
+                code,
+            )
+        }
+        return node
+    }
+    var k: usize = p.pos
+    var nested: usize = 0
+    for k < p.tokens.len() {
+        let tag: lexer::Tag = p.tokens[k].tag
+        if tag == Tag.Lbracket {
+            nested += 1
+        } else if tag == Tag.Rbracket {
+            if nested == 0 {
+                break
+            }
+            nested -= 1
+        } else if tag == Tag.Newline || tag == Tag.Eof {
+            break
+        }
+        k += 1
+    }
+    let closed: bool = k < p.tokens.len() && p.tokens[k].tag == Tag.Rbracket
+    var after: lexer::Token = p.tokens[p.tokens.len() - 1]
+    if closed && k + 1 < p.tokens.len() {
+        after = p.tokens[k + 1]
+    }
+    var typed = false
+    match after.tag {
+        Tag.Ident, Tag.Question, Tag.Lbracket, Tag.Lparen, Tag.KwFn, Tag.Star, Tag.Amp => {
+            typed = true
+        }
+        Tag.Keyword => {
+            typed = (
+                p.is_keyword(after, "Self")
+                || (
+                    p.is_keyword(after, "export")
+                    && k + 2 < p.tokens.len()
+                    && p.tokens[k + 2].tag == Tag.KwFn
+                )
+            )
+        }
+        _ => {}
+    }
+    if closed && !typed {
+        let item: TypeNode = try p->type_prefix(what, io)
+        if p->peek().tag == Tag.Semicolon {
+            p->advance()
+            let len: String = try p->array_length()
+            var node = TypeNode{
+                depth: depth,
+                kind: TypeNodeKind.Array{ len: own len, item: own item },
+                ..
+            }
+            let shown: String = node.text(p.src)
+            let code: String = p.type_after(mut node, depth)
+            p->report_piece(
+                open.start,
+                "array-type",
+                "an array is written with its length in `[]` before the type of its items, as `${shown}`",
+                "write `${shown}`",
+                [open.start, p.last_end()],
+                code,
+            )
+            return node
+        }
+        try p->expect(Tag.Rbracket, "`]` after the type of the items")
+        var node = TypeNode{ depth: depth, kind: TypeNodeKind.Slice{ item: own item }, .. }
+        if !quiet {
+            let shown: String = node.text(p.src)
+            let code: String = p.type_after(mut node, depth)
+            p->report_piece(
+                open.start,
+                "slice-type",
+                "a slice is written with `[]` before the type of its items, as `${shown}`",
+                "write `${shown}`",
+                [open.start, p.last_end()],
+                code,
+            )
+        }
+        return node
+    }
+    let len: String = try p->array_length()
+    let item: TypeNode = try p->type_prefix(what, io)
+    return TypeNode{ depth: depth, kind: TypeNodeKind.Array{ len: own len, item: own item }, .. }
+}
+
+fn (p: mut Parser)->array_length() String!Error {
+    let t: Token = p->peek()
+    if (t.tag == Tag.Int || t.tag == Tag.Ident) && p->peek_next().tag == Tag.Rbracket {
+        p->advance()
+        p->advance()
+        let text: String = p.text(t).clone()
+        if t.tag == Tag.Int {
+            let literal: lexer::IntLiteral = lexer::parse_int(text)
+            if (
+                literal == lexer::IntLiteral.LeadingZero
+                || (
+                    literal == lexer::IntLiteral.Malformed
+                    && lexer::span_literal(text) == lexer::SpanLiteral.None
+                )
+            ) {
+                try p->bad_int(t, text)
+            }
+        }
+        return text
+    }
+    for p->peek().tag != Tag.Eof && p->peek().tag != Tag.Newline && p->peek().tag != Tag.Rbracket {
+        p->advance()
+    }
+    let written: String = p.src.text[usize(t.start)..<usize(p.last_end())].clone()
+    try p->expect(Tag.Rbracket, "`]` after the length of an array")
+    p->report(
+        t.start,
+        "array-length",
+        "the length of an array is an integer literal or a constant's name, as in `[4]u8` or `[MAX_LEN]u8`, and `${written}` is neither",
+        "declare a constant of it, as `const COUNT: usize = ${written}`, and write `[COUNT]T`; for a length known only as the program runs, hold the items in a `List`",
+    )
+    return "1"
+}
+
+/// Reads a function type, retaining parameter modes but not names.
+pub fn (p: mut Parser)->fn_type(depth: usize, exported: bool, io: std::Io) TypeNode!Error {
+    p->advance()
+    let open: lexer::Token = try p->expect(
+        Tag.Lparen,
+        "`(` after `fn`, and the types of the parameters, as in `fn(u32, u32) bool`",
+    )
+    p.paren_depth += 1
+    var place = TypePlace.Other
+    var field: ?String = null
+    mem::swap(mut place, mut p.type_place)
+    mem::swap(mut field, mut p.field)
+    var params = List<FnParam>.new()
+    var named: ?Token = null
+    for p->peek().tag != Tag.Rparen {
+        let first: Token = p->peek()
+        if first.tag == Tag.Ident && p->peek_next().tag == Tag.Colon {
+            p->advance()
+            p->advance()
+            if named == null {
+                named = first
+            }
+        }
+        let mode: ?String
+        let m: Token = p->peek()
+        if p.is_mode_word(m) {
+            p->advance()
+            mode = p.text(m).clone()
+        } else {
+            mode = null
+        }
+        let type_: TypeNode = try p->type_node("a parameter's type", io)
+        params->push(FnParam{ mode: own mode, type: own type_ })
+        if p->peek().tag != Tag.Comma {
+            break
+        }
+        p->advance()
+    }
+    try p->close_paren(open)
+    p.paren_depth -= 1
+    p->return_arrow()
+    let ret: TypeReturn
+    if p.starts_result(p.tokens[p.pos]) {
+        let node: TypeNode = try p->type_node("a type", io)
+        ret = TypeReturn.Value{ node: own node }
+    } else {
+        ret = TypeReturn.None
+    }
+    mem::swap(mut p.type_place, mut place)
+    mem::swap(mut p.field, mut field)
+    var node = TypeNode{
+        depth: depth,
+        kind: TypeNodeKind.Func{ params: own params, ret: own ret, exported: exported },
+        ..
+    }
+    if named != null {
+        let code: String = p.type_after(mut node, depth)
+        p->report(
+            named.start,
+            "function-type-name",
+            "a function type has no parameter names, and `${p.text(named)}` names one: it carries the mode and the type of each parameter",
+            "write `${code}`",
+        )
+    }
+    return node
+}
+
+/// Whether `r`, on the line of a function type's `)`, starts its result.
+pub fn (p: Parser).starts_result(r: Token) bool {
+    return (
+        r.tag == Tag.Ident
+        || r.tag == Tag.Question
+        || r.tag == Tag.Lparen
+        || r.tag == Tag.Lbracket
+        || r.tag == Tag.KwFn
+        || r.tag == Tag.Bang
+        || p.is_keyword(r, "Self")
+        || p.is_keyword(r, "export")
+    )
+}
+
+fn last_segment(name: String) String in name {
+    let k: ?usize = name.last_index_of("::")
+    if k == null {
+        return name
+    }
+    return name[(k + 2)..]
+}
+
+fn is_string_habit(name: String) bool {
+    for n in STRING_HABITS {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether `word` is a foreign spelling of the parameter mode `own`.
+pub fn is_mode_habit(word: String) bool {
+    for n in MODE_HABITS {
+        if n == word {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn starts_type(t: Token) bool {
+    return t.tag == Tag.Ident || t.tag == Tag.Question || t.tag == Tag.Lparen || t.tag == Tag.KwFn
+}
+
+fn (p: mut Parser)->pointer_habit(
+    at: u32,
+    kind: PointerHabit,
+    node: mut TypeNode,
+    outer: usize,
+    box: String,
+) {
+    let shown: String = node.text(p.src)
+    let inside: String = p.type_after(mut node, outer)
+    let q: String = shown[..<outer]
+    var written = "${q}&${inside}"
+    match kind {
+        PointerHabit.BoxAngle => written = "${q}${box}<${inside}>"
+        PointerHabit.BoxParen => written = "${q}${box}(${inside})"
+        PointerHabit.Reference => {}
+    }
+    let code: String
+    if kind != PointerHabit.Reference {
+        code = "box-type"
+    } else {
+        code = "reference-type"
+    }
+    if p.field != null {
+        p.field_indirect = true
+        if node.depth > 0 {
+            p->optional_indirect(at, node)
+            return
+        }
+        var message = "a field can't hold a reference, `${written}`: a field that holds its value elsewhere is marked `indirect`, and owns it"
+        if kind != PointerHabit.Reference {
+            message = "there is no `${written}`: a field that holds its value elsewhere is marked `indirect`, with no box to write or open"
+        }
+        p->report(at, code, message, "write `${p.field}: indirect ${shown}`")
+        return
+    }
+    var message = "there are no references, as `${written}`: a parameter borrows its value without one"
+    var fix = "write `${shown}`; a parameter the function changes is written `mut ${shown}`"
+    if kind != PointerHabit.Reference {
+        message = "there is no `${written}`: a value is held in place, and only a field of a struct or a variant is marked `indirect` to hold its value elsewhere"
+        fix = "write `${shown}`"
+    }
+    p->report(at, code, message, fix)
+}

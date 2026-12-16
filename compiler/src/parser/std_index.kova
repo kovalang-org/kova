@@ -1,0 +1,152 @@
+//! Per-file index of deferred bodies and the names that affect their reach.
+//! The same index can describe std source or a package file.
+
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+/// A file's deferred body spans and whole-file name metadata.
+pub struct Entry {
+    /// Offsets of the `{` and `}` of each skipped body, in order.
+    pub skips: List<[2]u32>,
+    pub qualified: List<ast::Qualified>,
+    pub identifiers: List<[2]u32>,
+    pub uses_c: bool,
+    pub names_lanes: bool,
+    /// Calls and function values, keyed by declaration index.
+    pub uses: List<ast::NameUse>,
+    /// A package file's result-cache digests, without the source text.
+    pub digests: ?ast::Digests = null,
+    /// The identifier list was not collected. A build that needs it must parse the whole file.
+    pub unlisted: bool = false,
+}
+
+/// Whether an index can preserve the metadata reported by bodies. Only a package's own
+/// `debug_print` calls are reported by a release build. The caller checks parse diagnostics.
+pub fn can_index(tree: ast::File, std_source: bool) bool {
+    if !std_source && tree.debug_prints.len() != 0 {
+        return false
+    }
+    if (
+        tree.constant_shaped_types.len()
+            + tree.cast_targets.len()
+            + tree.range_draws.len()
+            + tree.anon_errors.len()
+            + tree.drain_ranges.len()
+            + tree.powers.len()
+            + tree.counters.len()
+            + tree.if_lets.len()
+        != 0
+    ) {
+        return false
+    }
+    for q in tree.qualified {
+        if q.repair != ast::Repair.None {
+            return false
+        }
+    }
+    for d in tree.decls {
+        match d {
+            ast::Decl.Func => {
+                if d.value.local != null {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    return true
+}
+
+/// Indexes all eligible bodies. A package keeps every possible use; embedded std keeps
+/// only uses of the names in `waiting` and reads exported bodies eagerly.
+pub fn index_file(tree: ast::File, waiting: ?Set<String>, src: diag::Source) Entry {
+    var skips = List<[2]u32>.new()
+    var collect = Collect{ .. }
+    var uses = List<ast::NameUse>.new()
+    if waiting == null {
+        uses->reserve(tree.identifiers.len())
+    }
+    for k, d in tree.decls {
+        collect.refs->clear()
+        ast::walk(d, tree.arena, mut collect)
+        for ref in collect.refs {
+            let found: ?ast::NameUse = ast::NameUse.of(tree.arena.expr(ref), u32(k), src)
+            if found != null && (waiting == null || waiting.contains(found.name)) {
+                uses->push(own found)
+            }
+        }
+        let span: [2]u32
+        match d {
+            ast::Decl.Func => {
+                let f: ast::Fn = d.value
+                if (
+                    f.bodyless
+                    || f.local != null
+                    || f.body.count == 0
+                    || (waiting != null && f.exported != null)
+                ) {
+                    continue
+                }
+                span = [f.open, f.end]
+            }
+            ast::Decl.Test => {
+                let t: ast::Test = d.value
+                if waiting != null || t.body.count == 0 {
+                    continue
+                }
+                span = [t.open, t.end]
+            }
+            _ => continue
+        }
+        if waiting == null && tree.uses_c {
+            var blocked = false
+            for q in tree.qualified {
+                if q.at > span[0] && q.at < span[1] && q.module == "c" {
+                    blocked = true
+                    break
+                }
+            }
+            if blocked {
+                continue
+            }
+        }
+        skips->push(span)
+    }
+    return Entry{
+        skips: own skips,
+        qualified: tree.qualified.clone(),
+        identifiers: tree.identifiers.clone(),
+        uses_c: tree.uses_c,
+        names_lanes: tree.names_lanes,
+        uses: own uses,
+        ..
+    }
+}
+
+struct Collect implements ast::Visitor {
+    refs: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+}
+
+fn (c: mut Collect)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    match arena.expr(e).kind {
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.Field,
+        ast::ExprKind.Call,
+        ast::ExprKind.Name,
+        ast::ExprKind.PathCall => c.refs->push(e)
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut Collect)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut Collect)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut Collect)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}

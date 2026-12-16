@@ -1,0 +1,64 @@
+import std
+import std::fs
+import std::stderr
+import std::stdout
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::parser
+
+fn main(args: []String, io: std::Io) u8 {
+    let std_source: bool = args.len() == 3 && args[1] == "--std"
+    if args.len() != 2 && !std_source {
+        stderr::print("usage: kova_format [--std] <source>\n", io)
+        return 2
+    }
+    let path: String = args[args.len() - 1]
+    var input: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if input.error != null {
+        stderr::print("${path}: ${input.error}\n", io)
+        return 2
+    }
+    let text: String!std::IoError = input->read_all(usize(u32.MAX), io)
+    if text.error != null {
+        stderr::print("${path}: ${text.error}\n", io)
+        return 2
+    }
+    var src = diag::Source.init(path.clone(), own text)
+    src.in_std = std_source
+    var diags = diag::DiagnosticList{ .. }
+    var lexed: lexer::Lexed = lexer::tokenize(src.text)
+    let file: ast::File!parser::Error
+    if std_source {
+        file = parser::parse_std_tokens(mut src, mut lexed.tokens, mut diags, false, io)
+    } else {
+        let declared: parser::Habits = parser::declared_habits(src.text, lexed.tokens)
+        file = parser::parse_in(mut src, mut lexed.tokens, mut diags, declared, false, io)
+    }
+    if diags.items.len() != 0 {
+        var message = ""
+        let sources: [_]diag::Source = [own src]
+        diag::drop_hidden(mut diags.items)
+        diag::render(mut message, mut diags.items, sources)
+        stderr::print(message, io)
+        return 1
+    }
+    if file.error != null {
+        panic("parser returned a syntax error without a diagnostic")
+    }
+    let outcome: parser::Outcome = parser::format_checked_lexed(mut src, file, mut lexed, io)
+    let write: !std::IoError
+    match outcome {
+        parser::Outcome.Unchanged => write = stdout::print(src.text, io)
+        parser::Outcome.Changed => write = stdout::print(outcome.src.text, io)
+        parser::Outcome.Bug => {
+            stderr::print("${path}: formatter failed its guard\n", io)
+            return 2
+        }
+    }
+    if write.error != null {
+        stderr::print("${path}: ${write.error}\n", io)
+        return 2
+    }
+    return 0
+}

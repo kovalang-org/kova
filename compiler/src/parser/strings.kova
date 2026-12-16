@@ -1,0 +1,1247 @@
+//! Read string and character literals, interpolation and format specs.
+import std
+import std::ascii
+import std::math
+import std::mem
+import std::utf8
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+
+struct EscapeEdit {
+    fix: String,
+    pieces: List<diag::Piece>,
+}
+
+/// Reports the bytes at a backslash that starts no escape.
+pub fn (p: mut Parser)->bad_escape(at: u32, len: u32) {
+    let list: String = "the escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`, `\\'`, `\\xNN` for one byte and `\\u{1F600}` for a code point; a backslash itself is `\\\\`"
+    let fix: String
+    if len != 2 {
+        fix = list.clone()
+    } else {
+        match p.src.text[usize(at) + 1] {
+            '$' => {
+                fix = "a `$` is written as it is: only the characters `\${` are escaped, as `\\\${`; ${list}"
+            }
+            'b' => {
+                fix = "for a pattern's word boundary write the string raw, `r\"\\b\"`, where nothing in it is an escape, or the backslash doubled, `\"\\\\b\"`; for a backspace, `\\x08`"
+            }
+            _ => fix = list.clone()
+        }
+    }
+    p->report(
+        at,
+        "bad-escape",
+        "`${p.src.text[usize(at)..<usize(at + len)]}` is not an escape",
+        fix,
+    )
+}
+
+/// Reports foreign string syntax, with an edit only when the intended text is clear.
+pub fn (p: mut Parser)->foreign_string(t: Token) {
+    let written: String = p.text(t)
+    let foreign: ?lexer::ForeignString = lexer::foreign_string(written, 0)
+    if foreign == null {
+        panic("expected a foreign string")
+    }
+    let message: String
+    let fix: String
+    match foreign.kind {
+        lexer::ForeignStringKind.Python => {
+            message = "`f\"…\"` and `f\"\"\"…\"\"\"` are Python f-strings; Kova strings need no prefix to interpolate"
+            fix = "drop `f`, write `\${x}` for `{x}`, and single braces for `{{` and `}}` in the text"
+        }
+        lexer::ForeignStringKind.Backquote => {
+            message = "backquotes are Go or JavaScript syntax, not Kova strings"
+            fix = "write `\"Hi \${name}\"` for interpolation, or `r\"…\"` for text in which nothing is an escape, `r#\"…\"#` where it holds a `\"`; write `\\\${` for literal `\${`"
+        }
+    }
+    let close: ?usize = foreign.close
+    if close != null {
+        let body: String = written[foreign.start..<close]
+        let replacement: ?String
+        match foreign.kind {
+            lexer::ForeignStringKind.Python => {
+                replacement = p.python_string_edit(written[1..<foreign.start], body)
+            }
+            lexer::ForeignStringKind.Backquote => replacement = p.backquote_edit(body)
+        }
+        if replacement != null {
+            p->report_edit(t.start, "string-habit", message, [t.start, t.end], replacement, "")
+            return
+        }
+    }
+    p->report(t.start, "string-habit", message, fix)
+}
+
+fn (p: Parser).backquote_edit(body: String) ?String {
+    if !body.contains("\${") && !body.contains("\r") {
+        if body.contains("\n") {
+            return p.quote_raw_text(body)
+        }
+        if !has_any_byte(body, "\\\"") {
+            return "\"${body}\""
+        }
+        let raw: ?String = p.raw_line(body)
+        if raw != null {
+            return raw
+        }
+        return p.quote_raw_text(body)
+    }
+    if has_any_byte(body, "\"\\\r\n") {
+        return null
+    }
+    var from: usize = 0
+    for let at = body[from..].index_of("\${") {
+        let open: usize = from + at + 2
+        let end: ?usize = body[open..].index_of("}")
+        if end == null || !simple_name(body[open..<(open + end)]) {
+            return null
+        }
+        from = open + end + 1
+    }
+    return "\"${body}\""
+}
+
+fn (_: Parser).python_string_edit(fence: String, body: String) ?String {
+    if has_any_byte(body, "\\$\r") {
+        return null
+    }
+    var out: String = fence.clone()
+    var i: usize = 0
+    for i < body.len() {
+        let c: u8 = body[i]
+        if c == '{' || c == '}' {
+            if i + 1 < body.len() && body[i + 1] == c {
+                i += 1
+            } else {
+                if c == '}' {
+                    return null
+                }
+                let len: ?usize = body[(i + 1)..].index_of("}")
+                if len == null {
+                    return null
+                }
+                let end: usize = i + 1 + len
+                if !simple_name(body[(i + 1)..<end]) {
+                    return null
+                }
+                out->append("$")
+                out->append(body[i..<(end + 1)])
+                i = end + 1
+                continue
+            }
+        }
+        if c == '\n' {
+            out->append("\\n")
+        } else {
+            out->push(c)
+        }
+        i += 1
+    }
+    out->append(fence)
+    return out
+}
+
+/// Quotes bytes with an inline fence, independent of the surrounding indentation.
+pub fn (_: Parser).quote_raw_text(body: String) String {
+    if body.len() == 0 {
+        return "\"\""
+    }
+    var width: usize = 3
+    var run: usize = 0
+    for c in body.bytes() {
+        if c == '"' {
+            run += 1
+        } else {
+            run = 0
+        }
+        width = math::max(width, run + 1)
+    }
+    let fence: String = "\"".repeat(width)
+    var out: String = fence.clone()
+    for i, c in body.bytes() {
+        match c {
+            '\\' => out->append("\\\\")
+            '\n' => out->append("\\n")
+            '\r' => out->append("\\r")
+            '$' => {
+                if i + 1 < body.len() && body[i + 1] == '{' {
+                    out->append("\\")
+                }
+                out->append("$")
+            }
+            '"' => {
+                if i == 0 {
+                    out->append("\\")
+                }
+                out->append("\"")
+            }
+            _ => out->push(c)
+        }
+    }
+    out->append(fence)
+    return out
+}
+
+/// Reports a layout error whose offsets are relative to the start of the literal.
+pub fn (p: mut Parser)->bad_string_layout(t: Token, x: lexer::LayoutError) {
+    let at: u32 = t.start + u32(x.at)
+    let written: String = p.text(t)
+    if x.kind == lexer::LayoutErrorKind.RawInline {
+        let raw: ?lexer::Raw = lexer::raw_string(written, 0)
+        if raw == null {
+            panic("expected a raw string")
+        }
+        let close: ?usize = raw.close
+        if close == null {
+            panic("expected a closing fence")
+        }
+        let message: String = "`r\"\"\"` opens a raw string over lines, whose text starts on the next line"
+        let fix: String = "write `r\"…\"`, or `r#\"…\"#` for text with a `\"`"
+        let code: ?String = p.raw_line(written[raw.body..<close])
+        if code == null {
+            p->report(at, "string-layout", message, fix)
+        } else {
+            p->report_edit(at, "string-layout", message, [t.start, t.end], code, "")
+        }
+        return
+    }
+    if x.kind == lexer::LayoutErrorKind.Quotes {
+        let message: String = "too many consecutive quotes at the closing fence"
+        if written.contains("\n") {
+            p->report(
+                at,
+                "string-layout",
+                message,
+                "put the exact closing fence on its own line; use a longer fence if the text contains that many quotes",
+            )
+            return
+        }
+        var replacement = ""
+        let width: usize = lexer::quote_width(written, 0)
+        for i in 0..<(x.end - x.at) {
+            if i % width == 0 {
+                replacement->append("\\")
+            }
+            replacement->append("\"")
+        }
+        p->report_piece(
+            at,
+            "string-layout",
+            message,
+            "escape a quote in each run as `\\\"`, or use a longer fence",
+            [at, t.start + u32(x.end)],
+            replacement,
+        )
+        return
+    }
+    match x.kind {
+        lexer::LayoutErrorKind.Opening => {
+            p->report_piece(
+                at,
+                "string-layout",
+                "a multi-line string's opening fence must end its line",
+                "put a newline immediately after the opening fence, then indent the text like the closing fence",
+                [at, at],
+                "\n${x.indent}",
+            )
+        }
+        lexer::LayoutErrorKind.Closing => {
+            p->report_piece(
+                at,
+                "string-layout",
+                "only indentation can precede a multi-line string's closing fence on its line",
+                "move the closing fence to a new line with the same indentation as the text",
+                [at, at],
+                "\n${x.indent}",
+            )
+        }
+        lexer::LayoutErrorKind.Indent => {
+            p->report_piece(
+                at,
+                "string-layout",
+                "this line does not start with the closing fence's indentation",
+                "indent this line at least as far as the closing fence, using the same spaces and tabs in the same order",
+                [at, t.start + u32(x.end)],
+                x.indent,
+            )
+        }
+        lexer::LayoutErrorKind.Quotes, lexer::LayoutErrorKind.RawInline => {
+            panic("expected a multiline layout error")
+        }
+    }
+}
+
+/// Reports an invalid escape at an offset within the literal and tries to preserve its text.
+pub fn (p: mut Parser)->bad_string_escape(t: Token, offset: u32, len: u32) {
+    let written: String = p.text(t)
+    let at: u32 = t.start + offset
+    if lexer::quote_width(written, 0) >= 3 && written[usize(offset)..].starts_with("\\(") {
+        let message: String = "`\\(…)` is Swift interpolation; Kova reads a value in `\${…}`"
+        let from: usize = usize(offset) + 2
+        let after: ?usize = written[from..].index_of(")")
+        if after != null {
+            let close: usize = from + after
+            let value: String = written[from..<close]
+            if simple_name(value) {
+                p->report_edit(
+                    at,
+                    "string-habit",
+                    message,
+                    [at, t.start + u32(close + 1)],
+                    "\${${value}}",
+                    "",
+                )
+                return
+            }
+        }
+        p->report(
+            at,
+            "string-habit",
+            message,
+            "write `\${x}` instead of `\\(x)`; for a literal backslash write `\\\\`",
+        )
+        return
+    }
+    let edit: ?EscapeEdit = p.escape_edit(t)
+    if edit != null {
+        p.diags->add_edit(
+            p.src,
+            at,
+            "bad-escape",
+            "`${p.src.text[usize(at)..<usize(at + len)]}` is not an escape",
+            own edit.fix,
+            own edit.pieces,
+        )
+        return
+    }
+    p->bad_escape(at, len)
+}
+
+fn (p: Parser).escape_edit(t: Token) ?EscapeEdit {
+    let written: String = p.text(t)
+    let escapes: lexer::Escapes = lexer::escapes_of(written)
+    for b in escapes.bad {
+        if !backslash_meant(written, b) {
+            return null
+        }
+    }
+    let single_line: bool = !written.contains("\n")
+    if !escapes.valid && !escapes.interpolation {
+        let fence: usize = lexer::quote_width(written, 0)
+        let body: String = written[fence..<(written.len() - fence)]
+        if single_line {
+            let code: ?String = p.raw_line(body)
+            if code != null {
+                let fix: String = "write `${code}`: nothing is an escape in `r\"…\"`"
+                return EscapeEdit{
+                    fix: own fix,
+                    pieces: List<diag::Piece>.from([
+                        diag::Piece{ start: t.start, end: t.end, text: own code, .. },
+                    ]),
+                }
+            }
+        } else {
+            let hashes: String = "#".repeat(lexer::raw_hashes(body, 3))
+            let open: String = "r${hashes}\"\"\""
+            let close: String = "\"\"\"${hashes}"
+            let fix: String = "write the fences `${open}` and `${close}`: nothing is an escape in a raw string, and its lines are taken as in `\"\"\"`"
+            return EscapeEdit{
+                fix: own fix,
+                pieces: List<diag::Piece>.from([
+                    diag::Piece{ start: t.start, end: t.start + u32(fence), text: own open, .. },
+                    diag::Piece{ start: t.end - u32(fence), end: t.end, text: own close, .. },
+                ]),
+            }
+        }
+    }
+    let doubled: String = "a backslash itself is `\\\\`"
+    if single_line {
+        var out = ""
+        var from: usize = 0
+        for b in escapes.bad {
+            out->append(written[from..<usize(b[0])])
+            out->append("\\")
+            from = usize(b[0])
+        }
+        out->append(written[from..])
+        let fix: String = "write `${out}`: ${doubled}"
+        return EscapeEdit{
+            fix: own fix,
+            pieces: List<diag::Piece>.from([
+                diag::Piece{ start: t.start, end: t.end, text: own out, .. },
+            ]),
+        }
+    }
+    var pieces = List<diag::Piece>.new()
+    pieces->reserve(escapes.bad.len())
+    for b in escapes.bad {
+        pieces->push(diag::Piece{ start: t.start + b[0], end: t.start + b[0], text: "\\", .. })
+    }
+    return EscapeEdit{
+        fix: "double each backslash that starts no escape: ${doubled}",
+        pieces: own pieces,
+    }
+}
+
+fn backslash_meant(written: String, b: [2]u32) bool {
+    if b[1] != 2 {
+        return false
+    }
+    let c: u8 = written[usize(b[0]) + 1]
+    if (
+        c < '!'
+        || c > '~'
+        || has_any_byte(written[(usize(b[0]) + 1)..<(usize(b[0]) + 2)], "abefvuUNx0123456789$")
+    ) {
+        return false
+    }
+    if c == '(' {
+        let from: usize = usize(b[0]) + 2
+        let close: ?usize = written[from..].index_of(")")
+        if close != null {
+            return !simple_name(written[from..<(from + close)])
+        }
+    }
+    return true
+}
+
+/// Quotes single-line text with the fewest raw hashes, or null if it starts with `""`.
+pub fn (_: Parser).raw_line(text: String) ?String {
+    if text.starts_with("\"\"") {
+        return null
+    }
+    let hashes: String = "#".repeat(lexer::raw_hashes(text, 1))
+    return "r${hashes}\"${text}\"${hashes}"
+}
+
+/// Whether a reported Python raw string explains the syntax error at this offset.
+pub fn (p: mut Parser)->python_raw(offset: u32) bool {
+    let text: String = p.src.text
+    let newline: ?usize = text[..<usize(offset)].last_index_of("\n")
+    let line: usize
+    if newline != null {
+        line = newline + 1
+    } else {
+        line = 0
+    }
+    var lo: usize = 0
+    var hi: usize = p.tokens.len()
+    for lo < hi {
+        let mid: usize = (lo + hi) / 2
+        if usize(p.tokens[mid].start) < line {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    for i in lo..<p.tokens.len() {
+        let t: Token = p.tokens[i]
+        if t.start >= offset {
+            break
+        }
+        if t.tag != Tag.String {
+            continue
+        }
+        let raw: ?lexer::Raw = lexer::raw_string(text, usize(t.start))
+        if raw == null {
+            continue
+        }
+        let close: ?usize = raw.close
+        if close == null || raw.hashes != 0 || raw.quotes != 1 || close + 1 >= text.len() {
+            continue
+        }
+        if has_any_byte(text[(close + 1)..<(close + 2)], " \t\r\n,)]};:") {
+            continue
+        }
+        var slash: usize = close
+        for slash > raw.body && text[slash - 1] == '\\' {
+            slash -= 1
+        }
+        if (close - slash) % 2 == 0 {
+            continue
+        }
+        var end: usize = raw.body
+        for end < text.len() && text[end] != '\n' && text[end] != '"' {
+            if text[end] == '\\' && end + 1 < text.len() && text[end + 1] != '\n' {
+                end += 2
+            } else {
+                end += 1
+            }
+        }
+        if end == text.len() || text[end] != '"' {
+            continue
+        }
+        if p.python_raw_at == t.start {
+            return true
+        }
+        p.python_raw_at = t.start
+        let message: String = "in `r\"…\"` a `\\` is itself, so the `\"` after it ends the string, where Python's `r\"…\"` goes on"
+        let code: ?String = p.raw_line(text[raw.body..<end])
+        if code != null {
+            let fix: String = "write `${code}`: `#`s fence a text that holds a `\"`"
+            p.diags->add_edit(
+                p.src,
+                t.start,
+                "string-habit",
+                own message,
+                own fix,
+                List<diag::Piece>.from([
+                    diag::Piece{ start: t.start, end: u32(end + 1), text: own code, .. },
+                ]),
+            )
+        } else {
+            p.diags->add(
+                p.src,
+                t.start,
+                "string-habit",
+                own message,
+                "`#`s fence a text that holds a `\"`, as `r#\"say \"hi\"\"#`",
+            )
+        }
+        return true
+    }
+    return false
+}
+
+fn (p: mut Parser)->bad_char_escape(at: u32, len: u32) {
+    p->report(
+        at,
+        "bad-escape",
+        "`${p.src.text[usize(at)..<usize(at + len)]}` is not an escape of a character literal, which is one ASCII byte",
+        "the escapes of a character literal are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`, `\\'` and `\\xNN` up to `\\x7F`; a backslash itself is `\\\\`",
+    )
+}
+
+/// Reports a character literal with no closing `'`.
+pub fn (p: mut Parser)->unterminated_char(t: Token) Error {
+    return p->fail(
+        t.start,
+        "this character literal has no closing `'`",
+        "close it on the same line, as in `'a'`; a string is written in double quotes, as in `\"abc\"`",
+    )
+}
+
+/// Reads an ordinary string or an interpolation and reports invalid escapes.
+pub fn (p: mut Parser)->string_literal(t: Token, io: std::Io) ast::ExprRef!Error {
+    p->advance()
+    let raw: String = p.text(t)
+    if raw[0] == '"' && lexer::quote_width(raw, 0) == 1 && !has_any_byte(raw, "\\$") {
+        let bytes: diag::Spelling = diag::Spelling.span(t.start + 1, t.end - 1)
+        return p->new_expr(t.start, t.end, ast::ExprKind.String{ bytes: bytes })
+    }
+    let lit: lexer::StringLiteral = lexer::decode_string(raw)
+    match lit {
+        lexer::StringLiteral.Bytes => {
+            let bytes: diag::Spelling = p.src->save_spelling(t.start, lit.bytes)
+            return p->new_expr(t.start, t.end, ast::ExprKind.String{ bytes: bytes })
+        }
+        lexer::StringLiteral.BadLayout => p->bad_string_layout(t, lit.layout)
+        lexer::StringLiteral.BadEscape => p->bad_string_escape(t, lit.at, lit.len)
+        lexer::StringLiteral.Interpolation => {
+            let pieces: ?List<ast::Piece> = try p->interpolation(t, io)
+            if pieces != null {
+                return p->new_expr(
+                    t.start,
+                    t.end,
+                    ast::ExprKind.Interp{ pieces: p.arena.pieces->add(own pieces) },
+                )
+            }
+        }
+    }
+    return p->new_expr(t.start, t.end, ast::ExprKind.Bad)
+}
+
+/// Reads the text and expression pieces, returning null after reporting an error.
+pub fn (p: mut Parser)->interpolation(t: Token, io: std::Io) ?List<ast::Piece>!Error {
+    let token: String = p.text(t).clone()
+    let result: lexer::LayoutOrError = lexer::string_layout(token)
+    let indent: ?String
+    match result {
+        lexer::LayoutOrError.Layout => indent = own result.layout.indent
+        lexer::LayoutOrError.Invalid => panic("expected a string layout")
+    }
+    let segments: List<lexer::Segment> = lexer::split_string(token)
+    var pieces = List<ast::Piece>.new()
+    let plain: String = "for the characters `\${`, write `\\\${`"
+    for seg in segments {
+        match seg {
+            lexer::Segment.Text => {
+                let lit: lexer::StringLiteral = lexer::decode_text(
+                    token,
+                    usize(seg.start),
+                    usize(seg.end),
+                    indent,
+                )
+                match lit {
+                    lexer::StringLiteral.Bytes => {
+                        if lit.bytes.len() > 0 {
+                            pieces->push(
+                                ast::Piece.Bytes{
+                                    bytes: p.src->save_spelling(t.start + seg.start, lit.bytes),
+                                },
+                            )
+                        }
+                    }
+                    lexer::StringLiteral.BadEscape => {
+                        p->bad_string_escape(t, lit.at, lit.len)
+                        return null
+                    }
+                    _ => panic("expected text in interpolation")
+                }
+            }
+            lexer::Segment.Unclosed => {
+                p->report(
+                    t.start + seg.at,
+                    "interpolation",
+                    "this `\${` has no `}` that ends it",
+                    "close it on the same line, as in `\${count}`, with every `(`, `[` and `{` inside it closed; ${plain}",
+                )
+                if (
+                    lexer::quote_width(token, 0) == 1
+                    && usize(t.end) < p.src.text.len()
+                    && p.src.text[usize(t.end)] != '\n'
+                ) {
+                    for {
+                        let tag: Tag = p.tokens[p.pos].tag
+                        if tag == Tag.Newline || tag == Tag.Eof {
+                            break
+                        }
+                        p.pos += 1
+                        if tag == Tag.String || tag == Tag.UnterminatedString {
+                            break
+                        }
+                    }
+                }
+                return null
+            }
+            lexer::Segment.Value => {
+                let multiline: ?u32 = seg.multiline_literal
+                if multiline != null {
+                    p->report(
+                        t.start + multiline,
+                        "interpolation",
+                        "a nested string inside `\${…}` must close on the same line it opens",
+                        "bind the multi-line string with `let`, then interpolate the name, as in `\${text}`",
+                    )
+                    return null
+                }
+                let start: u32 = t.start + seg.start
+                let inside: String = token[usize(seg.start)..<usize(seg.end)]
+                if trim_spaces(inside).len() == 0 {
+                    p->report(
+                        start - 2,
+                        "interpolation",
+                        "`\${}` holds no value",
+                        "write the value inside, as in `\${count}`; ${plain}",
+                    )
+                    return null
+                }
+                if seg.strays.len() > 0 {
+                    var edit = List<diag::Piece>.new()
+                    edit->reserve(seg.strays.len())
+                    var unescaped = ""
+                    var from: usize = usize(seg.start)
+                    for k in seg.strays {
+                        edit->push(
+                            diag::Piece{ start: t.start + k, end: t.start + k + 1, text: "", .. },
+                        )
+                        unescaped->append(token[from..<usize(k)])
+                        from = usize(k) + 1
+                    }
+                    unescaped->append(token[from..<usize(seg.end)])
+                    p.diags->add_edit(
+                        p.src,
+                        t.start + seg.strays[0],
+                        "interpolation",
+                        "the value inside `\${…}` is code, not text: the quotes of a string in it are written as they are, not as `\\\"`",
+                        "remove the backslashes, as in `\${${unescaped}}`; ${plain}",
+                        own edit,
+                    )
+                    return null
+                }
+                let colon: ?u32 = seg.colon
+                let expr_end: usize
+                let spec: ast::Spec
+                let spec_start: u32
+                if colon != null {
+                    let k: usize = usize(colon - seg.start)
+                    expr_end = k
+                    spec_start = start + u32(k + 1)
+                    let value: String = trim_spaces(inside[..<k])
+                    if value.len() == 0 {
+                        p->report(
+                            start - 2,
+                            "interpolation",
+                            "`\${…}` holds no value before its options",
+                            "write the value before the `:`, as in `\${count:${inside[k + 1..]}}`; ${plain}",
+                        )
+                        return null
+                    }
+                    let parsed: ?ast::Spec = try p->parse_spec(
+                        value,
+                        inside[(k + 1)..],
+                        spec_start,
+                        io,
+                    )
+                    if parsed == null {
+                        return null
+                    }
+                    spec = parsed
+                } else {
+                    expr_end = inside.len()
+                    spec_start = 0
+                    spec = ast::Spec{ .. }
+                }
+                let e: ?ast::ExprRef = try p->sub_expr(start, inside[..<expr_end], io)
+                if e == null {
+                    return null
+                }
+                pieces->push(ast::Piece.Value{ expr: e, spec: spec, spec_start: spec_start })
+            }
+        }
+    }
+    return pieces
+}
+
+fn (p: mut Parser)->sub_expr(start: u32, src_text: String, io: std::Io) ?ast::ExprRef!Error {
+    let lexed: lexer::Lexed = lexer::tokenize(src_text)
+    var tokens: List<Token> = own lexed.tokens
+    for tok in mut tokens {
+        tok.start += start
+        tok.end += start
+    }
+    var sub = Parser.new(mut p.src, own tokens, mut p.diags)
+    mem::swap(mut sub.arena, mut p.arena)
+    mem::swap(mut sub.imports, mut p.imports)
+    mem::swap(mut sub.found, mut p.found)
+    sub.std_source = p.std_source
+    sub.declared = p.declared
+    sub.collect_identifiers = p.collect_identifiers
+    sub.paren_depth = 1
+    sub.depth = p.depth
+    sub.deep_reported = p.deep_reported
+    sub->scan_names()
+    let parsed: ast::ExprRef!Error = sub->parse_expr(io)
+    let next: ?Token
+    if parsed.error != null {
+        next = null
+    } else {
+        next = sub->peek()
+    }
+    sub->restore(mut p.src, mut p.diags)
+    mem::swap(mut sub.arena, mut p.arena)
+    mem::swap(mut sub.imports, mut p.imports)
+    mem::swap(mut sub.found, mut p.found)
+    p.skipped_statements += sub.skipped_statements
+    p.deep_reported = sub.deep_reported
+    if parsed.error != null || next == null {
+        return null
+    }
+    let e: ast::ExprRef = parsed
+    if next.tag != Tag.Eof {
+        p->report(
+            next.start,
+            "interpolation",
+            "expected the `}` that ends `\${…}` after `${p.source(e)}`, found ${p.describe(next)}",
+            "write one value inside `\${…}`; work out anything more first, and name it with `let`",
+        )
+        return null
+    }
+    return e
+}
+
+fn (p: mut Parser)->parse_spec(
+    x: String,
+    src_text: String,
+    start: u32,
+    io: std::Io,
+) ?ast::Spec!Error {
+    let no_dot_zero: String = "no_dot_zero"
+    let options: String = "write options in this order: fill and side (`<`, `^` or `>`), `+`, `#`, `0`, width, `.places`, then `x`, `X`, `o`, `b`, `e`, `E`, `p` or `no_dot_zero`. For example: `\${s:*^10}`, `\${n:#010x}`, `\${price:>8.2}` or `\${price:no_dot_zero}` to drop a whole float's `.0`. For the literal form, use `?`, with `#` before it for multiple lines or `x` for hex, as in `\${point:#?}`"
+    var spec = ast::Spec{ .. }
+    let n: usize = src_text.len()
+    if n == 0 {
+        p->report(
+            start - 1,
+            "format-spec",
+            "nothing follows the `:` of this `\${…}`",
+            "remove the `:`, or write the options after it; ${options}",
+        )
+        return null
+    }
+    let fill_q: usize
+    if n > 1 && src_text[0] == '?' && align_of(src_text[1]) != null {
+        fill_q = 1
+    } else {
+        fill_q = 0
+    }
+    let question: ?usize = src_text[fill_q..].index_of("?")
+    if question != null {
+        let q: usize = fill_q + question
+        var from: usize = q
+        if from > 0 && (src_text[from - 1] == 'x' || src_text[from - 1] == 'X') {
+            from -= 1
+        }
+        if from > 0 && src_text[from - 1] == '#' {
+            from -= 1
+        }
+        let debug: String = src_text[from..<(q + 1)]
+        if from == 0 && q + 1 == n {
+            spec.literal = true
+            spec.alt = debug[0] == '#'
+            if debug.contains("x") {
+                spec.form = ast::SpecForm.Hex
+            } else if debug.contains("X") {
+                spec.form = ast::SpecForm.UpperHex
+            }
+            return spec
+        }
+        let others: String = "${src_text[..<from]}${src_text[q + 1..]}"
+        let hashes: usize = src_text.count("#")
+        let hexes: usize = src_text.count("x") + src_text.count("X")
+        if hashes + hexes + 1 == n && hashes <= 1 && hexes <= 1 {
+            let hex: String
+            if src_text.contains("x") {
+                hex = "x"
+            } else if src_text.contains("X") {
+                hex = "X"
+            } else {
+                hex = ""
+            }
+            let ordered: String = "${"#".repeat(hashes)}${hex}?"
+            p->report(
+                start + u32(q),
+                "format-spec",
+                "`${src_text}` has the options of the literal form out of order: `#`, then `x` or `X`, go before the `?`",
+                "write `\${${x}:${ordered}}`",
+            )
+            return null
+        }
+        let message: String = "`${debug}` writes the literal form of `${x}`, and takes no other option but `#`, `x` and `X`: `${src_text}` has `${others}` too"
+        let fix: String
+        if align_of(others[0]) != null || (others.len() > 1 && align_of(others[1]) != null) {
+            fix = "write `\${${x}:${debug}}`; to pad it, make that string first, as in `let text = \"\${${x}:${debug}}\"`, and write `\${text:${others}}`"
+        } else {
+            fix = "write `\${${x}:${debug}}` for its literal form, or `\${${x}:${others}}` for the other options alone"
+        }
+        p->report(start + u32(q), "format-spec", message, fix)
+        return null
+    }
+    var i: usize = 0
+    let first: usize = utf8_lead_width(src_text[0])
+    if first < n && align_of(src_text[first]) != null {
+        let bytes: []u8 = src_text.bytes()[..<first]
+        if utf8::is_valid(bytes) {
+            let decoded: ?utf8::Decoded = utf8::get(bytes, 0)
+            if decoded == null {
+                panic("expected a fill character")
+            }
+            spec.fill = decoded.code_point
+        } else {
+            spec.fill = u32(src_text[0])
+        }
+        i = first
+    }
+    let side: ?ast::Align = align_of(src_text[i])
+    if side != null {
+        spec.align_ = side
+        i += 1
+    }
+    let align_end: usize = i
+    if i < n && src_text[i] == '+' {
+        spec.plus = true
+        i += 1
+    }
+    let hash_at: usize = i
+    if i < n && src_text[i] == '#' {
+        spec.alt = true
+        i += 1
+    }
+    let digits_start: usize = i
+    for i < n && ascii::is_digit(src_text[i]) {
+        i += 1
+    }
+    let name_end: usize = ident_end(src_text, i)
+    let width_end: usize
+    if i > digits_start && i < n && src_text[i] == '$' {
+        p->positional(x, src_text, digits_start, i + 1, "w$", start)
+        return null
+    }
+    if (
+        (i == digits_start || src_text[digits_start..<i] == "0")
+        && name_end > i
+        && name_end < n
+        && src_text[name_end] == '$'
+    ) {
+        spec.zero = i > digits_start
+        let name: ?ast::ExprRef = try p->sub_expr(start + u32(i), src_text[i..<name_end], io)
+        if name == null {
+            return null
+        }
+        spec.width_name = name
+        i = name_end + 1
+        width_end = i
+    } else {
+        width_end = i
+        if (
+            i == digits_start
+            && spec.align_ != ast::Align.None
+            && is_spec_name(src_text[i..<name_end])
+            && src_text[i..<name_end] != no_dot_zero
+        ) {
+            let name: String = src_text[i..<name_end]
+            p->report(
+                start + u32(i),
+                "format-spec",
+                "a width from a name takes a `$` after the name, as Rust's: `${name}` has none",
+                "write `\${${x}:${src_text[..<name_end]}$${src_text[name_end..]}}`, where `${name}` is a `usize`",
+            )
+            return null
+        }
+    }
+    let digits: String = src_text[digits_start..<width_end]
+    let zeros: bool = digits.len() > 1 && digits[0] == '0'
+    let zero_prefix: usize
+    if zeros {
+        zero_prefix = 1
+    } else {
+        zero_prefix = 0
+    }
+    let number: String = digits[zero_prefix..]
+    if digits.len() > 0 && spec.width_name == null {
+        let number_at: u32 = start + u32(digits_start + zero_prefix)
+        spec.width = u32.parse(number) ?? 1000
+        spec.zero = zeros
+        if spec.width == 0 {
+            p->report(
+                number_at,
+                "format-spec",
+                "a width of 0 pads nothing",
+                "remove it, or write the least width after its side, as in `\${${x}:>6}`",
+            )
+            return null
+        }
+        if spec.width >= 1000 {
+            p->report(
+                number_at,
+                "format-spec",
+                "the width `${number}` is too large",
+                "write a width below 1000",
+            )
+            return null
+        }
+    }
+    if i < n && src_text[i] == '.' {
+        let dot: usize = i
+        i += 1
+        let places_start: usize = i
+        if i < n && src_text[i] == '*' {
+            p->positional(x, src_text, dot, i + 1, ".p$", start)
+            return null
+        }
+        for i < n && ascii::is_digit(src_text[i]) {
+            i += 1
+        }
+        if i > places_start && i < n && src_text[i] == '$' {
+            p->positional(x, src_text, dot, i + 1, ".p$", start)
+            return null
+        }
+        let end: usize = ident_end(src_text, i)
+        if i == places_start && end > i && end < n && src_text[end] == '$' {
+            let name: ?ast::ExprRef = try p->sub_expr(start + u32(i), src_text[i..<end], io)
+            if name == null {
+                return null
+            }
+            spec.places_name = name
+            i = end + 1
+        } else if i == places_start && is_spec_name(src_text[i..<end]) {
+            let name: String = src_text[i..<end]
+            p->report(
+                start + u32(i),
+                "format-spec",
+                "places from a name take a `$` after the name, as Rust's: `${name}` has none",
+                "write `\${${x}:${src_text[..<end]}$${src_text[end..]}}`, where `${name}` is a `usize`",
+            )
+            return null
+        } else if i == places_start {
+            p->report(
+                start + u32(dot),
+                "format-spec",
+                "a `.` in the options is followed by the number of places after the point",
+                "write it, as in `\${${x}:.2}`",
+            )
+            return null
+        } else {
+            spec.places = u32.parse(src_text[places_start..<i]) ?? u32.MAX
+        }
+    }
+    if src_text[i..].starts_with(no_dot_zero) {
+        spec.form = ast::SpecForm.NoDotZero
+        i += no_dot_zero.len()
+    } else if i < n {
+        match src_text[i] {
+            'x' => spec.form = ast::SpecForm.Hex
+            'X' => spec.form = ast::SpecForm.UpperHex
+            'o' => spec.form = ast::SpecForm.Octal
+            'b' => spec.form = ast::SpecForm.Bin
+            'e' => spec.form = ast::SpecForm.Exp
+            'E' => spec.form = ast::SpecForm.UpperExp
+            'p' => spec.form = ast::SpecForm.Pointer
+            _ => {}
+        }
+        if spec.form != ast::SpecForm.Plain {
+            i += 1
+        }
+    }
+    if i < n {
+        let at: u32 = start + u32(i)
+        let rest: String = src_text[i..]
+        let message: String = "`${rest}` is not an option of `\${…}`"
+        let fix: String
+        match rest[0] {
+            '-' => {
+                fix = "Rust keeps `-` for later, and it does nothing: `<` before a width puts the value on the left of it, as in `\${name:<10}`; ${options}"
+            }
+            'f', 'd', 's' => {
+                fix = "a value is written as its type writes it, with no letter for it: remove `${rest[..<1]}`; ${options}"
+            }
+            _ => fix = own options
+        }
+        p->report(at, "format-spec", message, fix)
+        return null
+    }
+    if spec.align_ != ast::Align.None && !spec.padded() {
+        let c: String = src_text[(align_end - 1)..<align_end]
+        p->report(
+            start,
+            "format-spec",
+            "`${c}` says the side a width pads `${x}` on, and no width follows it",
+            "write the width after it, as in `\${${x}:${src_text[..<digits_start]}6${src_text[digits_start..]}}`, or remove the `${c}`",
+        )
+        return null
+    }
+    if spec.zero && spec.align_ != ast::Align.None {
+        let c: u8 = src_text[align_end - 1]
+        let message: String
+        match spec.align_ {
+            ast::Align.Right => {
+                message = "`0` pads a number with zeros on the left, after its sign, so `>` says nothing more in `${src_text}`"
+            }
+            ast::Align.Left => {
+                message = "`<` pads on the right and `0` pads a number with zeros on the left, so `${src_text}` names two sides"
+            }
+            _ => {
+                message = "`^` centres and `0` pads a number with zeros on the left, so `${src_text}` names two sides"
+            }
+        }
+        let fill: String
+        if align_end > 1 {
+            fill = "`${src_text[..<align_end - 1]}`"
+        } else {
+            fill = "spaces"
+        }
+        let where: String
+        if c == '<' {
+            where = "on the right"
+        } else {
+            where = "on both sides"
+        }
+        let other: String
+        if c == '>' {
+            other = ""
+        } else {
+            other = "; or `\${${x}:${src_text[..<digits_start]}${src_text[digits_start + 1..]}}` to pad it with ${fill} ${where}"
+        }
+        p->report(
+            start,
+            "format-spec",
+            message,
+            "write `\${${x}:${src_text[align_end..]}}`: a width with zeros has no side${other}",
+        )
+        return null
+    }
+    if spec.padded() && !spec.zero && spec.align_ == ast::Align.None {
+        let zeroed: String = "${src_text[..<digits_start]}0${src_text[digits_start..]}"
+        p->report(
+            start,
+            "format-spec",
+            "the width `${number}` doesn't say which side of `${x}` it pads",
+            "write `\${${x}:<${src_text}}` to pad on the right, or `\${${x}:>${src_text}}` to pad on the left; `\${${x}:${zeroed}}` pads a number with zeros",
+        )
+        return null
+    }
+    if spec.alt {
+        match spec.form {
+            ast::SpecForm.Hex, ast::SpecForm.UpperHex, ast::SpecForm.Octal, ast::SpecForm.Bin => {}
+            _ => {
+                let without: String = "${src_text[..<hash_at]}${src_text[hash_at + 1..]}"
+                let fixed: String
+                let begin: u32
+                if without.len() == 0 {
+                    fixed = "`\${${x}}`"
+                    begin = start - 1
+                } else {
+                    fixed = "`\${${x}:${without}}`"
+                    begin = start
+                }
+                let message: String
+                if spec.form == ast::SpecForm.Pointer {
+                    message = "`#p` pads an address with zeros to the size of a pointer, which is not built"
+                } else {
+                    message = "`#` writes `0x`, `0o` or `0b` before the digits of `x`, `X`, `o` or `b`, and changes nothing in `${src_text}`"
+                }
+                p->report_piece(
+                    start + u32(hash_at),
+                    "format-spec",
+                    message,
+                    "remove the `#`: ${fixed}",
+                    [begin, start + u32(n)],
+                    without,
+                )
+                return null
+            }
+        }
+    }
+    return spec
+}
+
+fn (p: mut Parser)->positional(
+    x: String,
+    src_text: String,
+    from: usize,
+    to: usize,
+    name: String,
+    start: u32,
+) {
+    let what: String
+    if name == "w$" {
+        what = "a width"
+    } else {
+        what = "places"
+    }
+    p->report(
+        start + u32(from),
+        "format-spec",
+        "`${src_text[from..<to]}` takes ${what} from Rust's argument by position, and `\${…}` has no list of arguments",
+        "name a `usize` before a `$`, as in `\${${x}:${src_text[..<from]}${name}${src_text[to..]}}`",
+    )
+}
+
+fn ident_end(s: String, i: usize) usize {
+    var end: usize = i
+    for end < s.len() && (ascii::is_letter(s[end]) || ascii::is_digit(s[end]) || s[end] == '_') {
+        end += 1
+    }
+    return end
+}
+
+fn is_spec_name(s: String) bool {
+    return s.len() > 1 || (s.len() == 1 && !has_any_byte(s, "xXobeEp"))
+}
+
+fn align_of(c: u8) ?ast::Align {
+    match c {
+        '<' => return ast::Align.Left
+        '^' => return ast::Align.Center
+        '>' => return ast::Align.Right
+        _ => return null
+    }
+}
+
+/// Reads a character literal as one ASCII byte.
+pub fn (p: mut Parser)->char_literal(t: Token) ast::ExprRef!Error {
+    p->advance()
+    let lit: String = p.text(t)
+    let part: lexer::CharLiteral = lexer::decode_char(lit)
+    match part {
+        lexer::CharLiteral.Byte => {
+            return p->new_expr(t.start, t.end, ast::ExprKind.Char{ value: part.byte })
+        }
+        lexer::CharLiteral.Empty => {
+            p->report(
+                t.start,
+                "char-literal",
+                "`''` is empty, and a character literal is one byte, a `u8`",
+                "write the byte, as in `'a'`, or `' '` for a space; an empty `String` is `\"\"`",
+            )
+        }
+        lexer::CharLiteral.Several => {
+            let bytes: []u8 = part.several
+            let count: usize
+            if utf8::is_valid(bytes) {
+                count = utf8::count(bytes)
+            } else {
+                count = bytes.len()
+            }
+            p->report(
+                t.start,
+                "char-literal",
+                "`${lit}` holds ${count} characters, and a character literal is one byte, a `u8`",
+                "for a `String`, write it in double quotes: `\"${lit[1..<lit.len() - 1]}\"`",
+            )
+        }
+        lexer::CharLiteral.NotAscii => {
+            let b: String = part.not_ascii
+            if b.len() == 1 {
+                p->report(
+                    t.start,
+                    "char-literal",
+                    "`${lit}` is not ASCII: a character literal is one ASCII byte, up to `\\x7F`",
+                    "write the number, `0x${b[0]:02X}`, which is a `u8` where one is wanted",
+                )
+            } else {
+                let cp: u32
+                if utf8::is_valid(b) && utf8::count(b) == 1 {
+                    let decoded: ?utf8::Decoded = utf8::get(b, 0)
+                    if decoded == null {
+                        panic("expected a code point")
+                    }
+                    cp = decoded.code_point
+                } else {
+                    cp = 0
+                }
+                p->report(
+                    t.start,
+                    "char-literal",
+                    "`${lit}` is not ASCII: a character literal is one ASCII byte, a `u8`, and `${b}` is ${b.len()} bytes in UTF-8",
+                    "for its bytes, write a `String`: `\"${b}\"`; for its code point, write the number, `0x${cp:X}`, as a `u32`",
+                )
+            }
+        }
+        lexer::CharLiteral.BadEscape => p->bad_char_escape(t.start + part.at, part.len)
+    }
+    return p->new_expr(t.start, t.end, ast::ExprKind.Bad)
+}
+
+fn has_any_byte(text: String, set: String) bool {
+    for c in text.bytes() {
+        if set.bytes().contains(c) {
+            return true
+        }
+    }
+    return false
+}
+
+fn trim_spaces(text: String) String in text {
+    var lo: usize = 0
+    var hi: usize = text.len()
+    for lo < hi && text[lo] == ' ' {
+        lo += 1
+    }
+    for lo < hi && text[hi - 1] == ' ' {
+        hi -= 1
+    }
+    return text[lo..<hi]
+}
+
+fn utf8_lead_width(c: u8) usize {
+    match c {
+        0xc0..=0xdf => return 2
+        0xe0..=0xef => return 3
+        0xf0..=0xf7 => return 4
+        _ => return 1
+    }
+}

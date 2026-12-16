@@ -1,0 +1,435 @@
+//! A document pretty printer in the style of Wadler and Prettier. A group fits if all
+//! of it and what follows up to the next line break fit in the width. Otherwise its
+//! breaks become newlines, and each nested group is decided the same way.
+
+import std
+import kova_selfhost::lexer
+
+pub const INDENT_WIDTH: u32 = 4
+
+/// An offset and count in a document part's child or byte store.
+pub struct Run {
+    start: u32 = 0,
+    count: u32 = 0,
+}
+
+pub enum Doc {
+    /// Synthesized text in the arena.
+    Text {
+        run: Run,
+    },
+    /// Inline ASCII punctuation or space.
+    Byte {
+        value: u8,
+    },
+    Source {
+        start: u32,
+        end: u32,
+    },
+    /// Rebase the common prefix of a fenced string, not its content.
+    Fenced {
+        index: u32,
+    },
+    List {
+        run: Run,
+    },
+    /// Printed flat if it fits, otherwise broken.
+    Group {
+        run: Run,
+    },
+    /// Fits up to the first block, so an anonymous function's header fits on a call's line.
+    Head {
+        run: Run,
+    },
+    /// Lines that break inside it start one indent deeper.
+    Indent {
+        run: Run,
+    },
+    /// Always broken; lines align to the line this run starts on, not the enclosing indent.
+    FromLine {
+        run: Run,
+    },
+    /// A space when flat, a newline when broken.
+    Line,
+    /// Nothing when flat, a newline when broken.
+    Softline,
+    /// Always a newline; a group that holds one cannot be flat.
+    Hardline,
+    /// An empty line between statements.
+    Blank,
+    /// A byte printed only when the enclosing group is broken.
+    IfBreak {
+        value: u8,
+    },
+    /// A line comment ends the line and does not count toward the width.
+    Comment {
+        start: u32,
+        end: u32,
+    },
+}
+
+pub struct Fenced {
+    pub text: String,
+    pub first_break: usize,
+    pub prefix: String,
+}
+
+pub enum Layout {
+    List,
+    Group,
+    Head,
+    Indent,
+    FromLine,
+}
+
+/// Holds child runs, synthesized text and fences until a document part has been printed.
+pub struct Arena {
+    docs: List<Doc> = List<Doc>.new(),
+    bytes: List<u8> = List<u8>.new(),
+    fences: List<Fenced> = List<Fenced>.new(),
+}
+
+pub fn (a: mut Arena)->save(layout: Layout, docs: []Doc) Doc {
+    let run = Run{ start: u32(a.docs.len()), count: u32(docs.len()) }
+    a.docs->append(docs)
+    match layout {
+        Layout.List => return Doc.List{ run: run }
+        Layout.Group => return Doc.Group{ run: run }
+        Layout.Head => return Doc.Head{ run: run }
+        Layout.Indent => return Doc.Indent{ run: run }
+        Layout.FromLine => return Doc.FromLine{ run: run }
+    }
+}
+
+/// Copies synthesized text into the current part's byte store.
+pub fn (a: mut Arena)->text(text: String) Doc {
+    let run = Run{ start: u32(a.bytes.len()), count: u32(text.len()) }
+    a.bytes->append(text)
+    return Doc.Text{ run: run }
+}
+
+pub fn (a: mut Arena)->fenced(value: own Fenced) Doc {
+    let index = u32(a.fences.len())
+    a.fences->push(own value)
+    return Doc.Fenced{ index: index }
+}
+
+/// Clears a printed part and keeps its backing storage.
+pub fn (a: mut Arena)->clear() {
+    a.docs->clear()
+    a.fences->clear()
+    a.bytes->clear()
+}
+
+pub fn Doc.empty() Doc {
+    return Doc.List{ run: Run{ .. } }
+}
+
+enum Mode implements std::Equality {
+    Flat,
+    Broken,
+}
+
+struct Cmd {
+    indent: u32,
+    mode: Mode,
+    docs: Run,
+}
+
+struct Next {
+    indent: u32,
+    mode: Mode,
+    index: u32,
+}
+
+/// Prints `root` in `width` columns, with no trailing spaces outside strings.
+pub fn (arena: Arena).print(source: String, root: Doc, width: u32) String {
+    var p = Printer{ width: width, .. }
+    p->write(arena, source, root)
+    return String.from(own p.out)
+}
+
+pub struct Printer {
+    pub width: u32,
+    pub out: List<u8> = List<u8>.new(),
+    cmds: List<Cmd> = List<Cmd>.new(),
+    scratch: List<Cmd> = List<Cmd>.new(),
+    at_line_start: bool = true,
+    pub line_indent: u32 = 0,
+    col: u32 = 0,
+}
+
+/// Appends a document without retaining it. Parts separated by an unconditional
+/// top-level break can be written separately: fitting cannot look past that break.
+pub fn (p: mut Printer)->write(arena: Arena, source: String, root: Doc) {
+    p->step(arena, source, 0, Mode.Broken, root)
+    for let n = next(mut p.cmds) {
+        p->step(arena, source, n.indent, n.mode, arena.docs[usize(n.index)])
+    }
+}
+
+/// Clears output and layout state, but keeps the work buffers.
+pub fn (p: mut Printer)->clear() {
+    p.out->clear()
+    p.cmds->clear()
+    p.scratch->clear()
+    p.at_line_start = true
+    p.line_indent = 0
+    p.col = 0
+}
+
+fn push(stack: mut List<Cmd>, c: Cmd) {
+    if c.docs.count != 0 {
+        stack->push(c)
+    }
+}
+
+fn next(stack: mut List<Cmd>) ?Next {
+    if stack.len() == 0 {
+        return null
+    }
+    let i: usize = stack.len() - 1
+    let top: Cmd = stack[i]
+    if top.docs.count == 1 {
+        stack->keep_first(i)
+    } else {
+        let run: mut Run = mut stack[i].docs
+        run.start += 1
+        run.count -= 1
+    }
+    return Next{ indent: top.indent, mode: top.mode, index: top.docs.start }
+}
+
+fn (p: mut Printer)->step(arena: Arena, source: String, indent: u32, mode: Mode, d: Doc) {
+    match d {
+        Doc.Text => {
+            let start = usize(d.run.start)
+            p->bytes(arena.bytes[start..<(start + usize(d.run.count))])
+        }
+        Doc.Byte => p->byte(d.value)
+        Doc.Source => p->bytes(source[usize(d.start)..<usize(d.end)])
+        Doc.Fenced => {
+            let s: Fenced = arena.fences[usize(d.index)]
+            let inset: u32 = p.line_indent + INDENT_WIDTH
+            p->bytes(s.text[0..<s.first_break])
+            var pos: usize = s.first_break + 1
+            for {
+                let rest: String = s.text[pos..]
+                let cut: ?usize = rest.index_of("\n")
+                let end: usize
+                if cut != null {
+                    end = pos + cut
+                } else {
+                    end = s.text.len()
+                }
+                let line: String = s.text[pos..<end]
+                var length: usize = line.len()
+                if cut != null && line.ends_with("\r") {
+                    length -= 1
+                }
+                let content: String = line[0..<length]
+                let skip: ?usize = lexer::string_line_prefix(content, s.prefix)
+                if skip == null {
+                    panic("invalid fenced document prefix")
+                }
+                p.out->push('\n')
+                if skip < length {
+                    p->spaces(inset)
+                }
+                p.out->append(line[skip..])
+                p.col = inset + u32(length - skip)
+                if cut == null {
+                    break
+                }
+                pos = end + 1
+            }
+            p.line_indent = inset
+        }
+        Doc.List => push(mut p.cmds, Cmd{ indent: indent, mode: mode, docs: d.run })
+        Doc.Indent => {
+            push(mut p.cmds, Cmd{ indent: indent + INDENT_WIDTH, mode: mode, docs: d.run })
+        }
+        Doc.FromLine => {
+            push(mut p.cmds, Cmd{ indent: p.line_indent, mode: Mode.Broken, docs: d.run })
+        }
+        Doc.Group => p->group(arena, indent, mode, d.run, false)
+        Doc.Head => p->group(arena, indent, mode, d.run, true)
+        Doc.Line => {
+            if mode == Mode.Flat {
+                p->byte(' ')
+            } else {
+                p->newline(indent)
+            }
+        }
+        Doc.Softline => {
+            if mode == Mode.Broken {
+                p->newline(indent)
+            }
+        }
+        Doc.Hardline => p->newline(indent)
+        Doc.Blank => {
+            p->newline(p.line_indent)
+            p.out->push('\n')
+        }
+        Doc.IfBreak => {
+            if mode == Mode.Broken {
+                p->byte(d.value)
+            }
+        }
+        Doc.Comment => {
+            if !p.at_line_start {
+                p.col -= u32(p->trim_spaces(usize(p.col - p.line_indent)))
+                p->bytes("  ")
+            }
+            p->bytes(source[usize(d.start)..<usize(d.end)])
+            p->newline(indent)
+        }
+    }
+}
+
+fn (p: mut Printer)->group(arena: Arena, indent: u32, mode: Mode, run: Run, head: bool) {
+    let inner: Mode
+    if mode == Mode.Flat || p->fits(arena, run, head) {
+        inner = Mode.Flat
+    } else {
+        inner = Mode.Broken
+    }
+    push(mut p.cmds, Cmd{ indent: indent, mode: inner, docs: run })
+}
+
+fn (p: mut Printer)->spaces(count: u32) {
+    for _ in 0..<count {
+        p.out->push(' ')
+    }
+}
+
+fn (p: mut Printer)->begin_text() {
+    if p.at_line_start {
+        p->spaces(p.line_indent)
+        p.col = p.line_indent
+        p.at_line_start = false
+    }
+}
+
+fn (p: mut Printer)->bytes(s: []u8) {
+    p->begin_text()
+    p.out->append(s)
+    p.col += u32(s.len())
+}
+
+fn (p: mut Printer)->byte(value: u8) {
+    p->begin_text()
+    p.out->push(value)
+    p.col += 1
+}
+
+fn (p: mut Printer)->trim_spaces(limit: usize) usize {
+    let end: usize = p.out.len()
+    var i: usize = end
+    for end - i < limit && i > 0 && p.out[i - 1] == ' ' {
+        i -= 1
+    }
+    p.out->keep_first(i)
+    return end - i
+}
+
+fn (p: mut Printer)->newline(indent: u32) {
+    if !p.at_line_start {
+        p->trim_spaces(p.out.len())
+        p.out->push('\n')
+    }
+    p.at_line_start = true
+    p.line_indent = indent
+}
+
+fn (p: mut Printer)->fits(arena: Arena, docs: Run, head: bool) bool {
+    let result: bool = p->fits_run(arena, docs, head)
+    p.scratch->clear()
+    return result
+}
+
+fn (p: mut Printer)->fits_run(arena: Arena, docs: Run, head: bool) bool {
+    var col: u32 = p.col
+    if p.at_line_start {
+        col = p.line_indent
+    }
+    var room = i64(p.width) - i64(col)
+    var rest: usize = p.cmds.len()
+    var at: usize = usize(docs.start)
+    var end: usize = at + usize(docs.count)
+    var mode = Mode.Flat
+    for {
+        if at == end {
+            let c: Cmd
+            let pending: ?Cmd = p.scratch->pop()
+            if pending != null {
+                c = pending
+            } else {
+                if rest == 0 {
+                    return true
+                }
+                rest -= 1
+                c = p.cmds[rest]
+            }
+            at = usize(c.docs.start)
+            end = at + usize(c.docs.count)
+            mode = c.mode
+        }
+        let d: Doc = arena.docs[at]
+        at += 1
+        var children = Run{ .. }
+        match d {
+            Doc.Text => room -= i64(d.run.count)
+            Doc.Byte => room -= 1
+            Doc.Source => room -= i64(d.end - d.start)
+            Doc.Fenced => return room >= i64(arena.fences[usize(d.index)].first_break)
+            Doc.FromLine => {
+                if head {
+                    return room >= 1
+                }
+                children = d.run
+            }
+            Doc.List => children = d.run
+            Doc.Group => children = d.run
+            Doc.Head => children = d.run
+            Doc.Indent => children = d.run
+            Doc.Line => {
+                if mode == Mode.Broken {
+                    return true
+                }
+                room -= 1
+            }
+            Doc.Softline, Doc.Blank => {
+                if mode == Mode.Broken {
+                    return true
+                }
+            }
+            Doc.Hardline, Doc.Comment => return mode == Mode.Broken
+            Doc.IfBreak => {
+                if mode == Mode.Broken {
+                    room -= 1
+                }
+            }
+        }
+        if room < 0 {
+            return false
+        }
+        if children.count != 0 {
+            if at != end {
+                p.scratch->push(
+                    Cmd{ indent: 0, mode: mode, docs: Run{ start: u32(at), count: u32(end - at) } },
+                )
+            }
+            at = usize(children.start)
+            end = at + usize(children.count)
+        }
+    }
+}
+
+pub fn Arena.new() Arena {
+    return Arena{ .. }
+}
+
+pub fn Printer.new(width: u32, indent: u32) Printer {
+    return Printer{ width: width, line_indent: indent, .. }
+}

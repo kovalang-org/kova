@@ -1,0 +1,104 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+test "alias declarations preserve the canonical target and leave the next line unread" (
+    io: std::Io,
+) {
+    var p: Parser = parser_for_test("type Scores = List< ? ( u32 ! E ) >\nnext")
+    let decl: ast::Decl = try p->parse_alias(io)
+    match decl {
+        ast::Decl.Alias => {
+            testing::expect(decl.value.start == 0 && decl.value.name.text(p.src) == "Scores")
+            testing::expect(
+                decl.value.target.text(p.src) == "List<?(u32!E)>" && decl.value.target.start == 14,
+            )
+        }
+        _ => panic("expected an alias")
+    }
+    let t: Token = p->peek()
+    testing::expect(p.is_word(t, "next") && p.diags.items.len() == 0)
+}
+
+test "indirect field read recovers as the field that its edit describes" (io: std::Io) {
+    var p: Parser = parser_for_test("&Node")
+    let name: ast::Name = p->save_name(0, "next")
+    let field: ast::Field = try p->field_type(name, io)
+    testing::expect(
+        field.name.text(p.src) == "next"
+        && field.type_name.text(p.src) == "Node"
+        && field.indirect_,
+    )
+    testing::expect(p.field == null && p.field_indirect && p.field_optional_indirect == null)
+    testing::expect(p.diags.items.len() == 1 && p.diags.items[0].name == "reference-type")
+    testing::expect(p.diags.items[0].fix == "write `next: indirect Node`")
+}
+
+test "a panic prefix is decoded while its written spelling remains available" {
+    var p: Parser = parser_for_test("panics \"bad\\ninput\" {")
+    let panics: ?ast::Panics = p->test_panics(0, "test \"example\"")
+    if panics == null {
+        panic("expected a panic prefix")
+    }
+    testing::expect(panics.text == "bad\ninput" && panics.written == "\"bad\\ninput\"")
+    testing::expect(p->peek().tag == Tag.Lbrace && p.diags.items.len() == 0)
+    var interpolated: Parser = parser_for_test("panics \"bad \${value}\" {")
+    testing::expect(interpolated->test_panics(0, "test \"example\"") == null)
+    testing::expect(interpolated.diags.items.len() == 1)
+    let d: diag::Diagnostic = interpolated.diags.items[0]
+    testing::expect(
+        d.fix
+        == "write `test \"example\" panics \"bad \" {`; for the characters `\${`, write `\\\${`",
+    )
+    testing::expect(d.edit[0].text == "test \"example\" panics \"bad \"")
+}
+
+test "a repeated mode before a parameter name gets one removal edit" (io: std::Io) {
+    var p: Parser = parser_for_test("(mut buffer: mut []u8)")
+    let params: List<ast::Param> = try p->parse_params_of(false, io)
+    testing::expect(
+        params.len() == 1 && params[0].is_mut() && params[0].type_name.text(p.src) == "[]u8",
+    )
+    testing::expect(p.diags.items.len() == 1 && p.diags.items[0].name == "parameter-mode")
+    let edit: diag::Piece = p.diags.items[0].edit[0]
+    testing::expect(edit.start == 1 && edit.end == 5 && edit.text == "")
+}
+
+test "a public writable header is replaced by a mark on its public read-only twin" (io: std::Io) {
+    var p: Parser = parser_for_test(
+        "fn (s: Store).get() Value in s { }\n\nfn (s: mut Store)->get() mut Value in s\n",
+    )
+    var read: ast::Decl = ast::Decl.Func{ value: try p->parse_fn_head(null, io) }
+    set_public(mut read)
+    let open: Token = p->advance()
+    testing::expect(open.tag == Tag.Lbrace)
+    p->skip_past_close()
+    p->end_statement()
+    p->skip_newlines()
+    let kw: Token = p->peek()
+    testing::expect(kw.tag == Tag.KwFn)
+    let header: ast::Fn = try p->parse_fn_head(null, io)
+    var write: ast::Decl = try p->finish_fn(kw, own header, io)
+    set_public(mut write)
+    let decls: [_]ast::Decl = [own read]
+    match write {
+        ast::Decl.Func => p->bodyless(write.value, decls)
+        _ => panic("expected a function")
+    }
+    testing::expect(p->peek().tag == Tag.Eof && p.diags.items.len() == 1)
+    let d: diag::Diagnostic = p.diags.items[0]
+    testing::expect(d.name == "also-mut" && d.line == 3 && d.col == 20)
+    testing::expect(
+        d.message
+        == "a function or iterator outside an interface needs a body; `#also_mut` declares a writable twin without a second header",
+    )
+    testing::expect(d.fix == "delete this header; `#also_mut` above `.get` declares both")
+    testing::expect(d.edit.len() == 2)
+    let remove: diag::Piece = d.edit[0]
+    let insert: diag::Piece = d.edit[1]
+    testing::expect(
+        remove.start == 35 && usize(remove.end) == p.src.text.len() && remove.text == "",
+    )
+    testing::expect(insert.start == 0 && insert.end == 0 && insert.text == "#also_mut\n")
+}

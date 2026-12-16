@@ -1,0 +1,524 @@
+import std::testing
+
+test "decodeChar" {
+    testing::expect(decode_char("'+'") == CharLiteral.Byte{ byte: '+' })
+    testing::expect(decode_char("'\\''") == CharLiteral.Byte{ byte: '\'' })
+    testing::expect(decode_char("'\\0'") == CharLiteral.Byte{ byte: 0 })
+    testing::expect(decode_char("'\\x7F'") == CharLiteral.Byte{ byte: 0x7f })
+    testing::expect(decode_char("''") == CharLiteral.Empty)
+    testing::expect(decode_char("'ab'") == CharLiteral.Several{ several: "ab" })
+    testing::expect(decode_char("'é'") == CharLiteral.NotAscii{ not_ascii: "é" })
+    testing::expect(decode_char("'\\xff'") == CharLiteral.NotAscii{ not_ascii: "\xff" })
+    testing::expect(decode_char("'\\u{41}'") == CharLiteral.BadEscape{ at: 1, len: 2 })
+}
+
+test "decodeString" {
+    testing::expect(
+        decode_string(r#""a \"q\" \\ é\n\0\xff\u{1F600}\${""#)
+        == StringLiteral.Bytes{ bytes: "a \"q\" \\ é\n\0\xff😀\${" },
+    )
+    testing::expect(decode_string("\"\"") == StringLiteral.Bytes{ bytes: "" })
+    testing::expect(decode_string(r#""a${b}""#) == StringLiteral.Interpolation{ at: 2 })
+    testing::expect(decode_string(r#""a\qb""#) == StringLiteral.BadEscape{ at: 2, len: 2 })
+    testing::expect(decode_string(r#""\xZZ""#) == StringLiteral.BadEscape{ at: 1, len: 4 })
+    testing::expect(decode_string(r#""\u{D800}""#) == StringLiteral.BadEscape{ at: 1, len: 8 })
+    testing::expect(decode_string(r#""\u1F600""#) == StringLiteral.BadEscape{ at: 1, len: 2 })
+    testing::expect(decode_string(r#""\é""#) == StringLiteral.BadEscape{ at: 1, len: 3 })
+}
+
+test "fenced and ordinary strings share escapes and keep source offsets" {
+    testing::expect(
+        decode_string("\"\"\"\"\r\n\t\"\"\" \\\\ \\\${x}\\na\r\n\tb\r\n\t\"\"\"\"")
+        == StringLiteral.Bytes{ bytes: "\"\"\" \\ \${x}\na\nb" },
+    )
+    testing::expect(
+        decode_string("\"\"\"\n  a\\q\n  \"\"\"") == StringLiteral.BadEscape{ at: 7, len: 2 },
+    )
+}
+
+test "splitString" {
+    let token = r#""a ${b:>4} \${c}${d}""#
+    let parts: List<Segment> = split_string(token)
+    testing::expect(parts.len() == 4)
+    testing::expect(parts[0] == Segment.Text{ start: 1, end: 3 })
+    let first: Segment = parts[1]
+    match first {
+        Segment.Value => {
+            testing::expect(first.start == 5)
+            testing::expect(first.end == 9)
+            testing::expect(first.colon == 6)
+        }
+        _ => panic("expected interpolation value")
+    }
+    testing::expect(parts[2] == Segment.Text{ start: 10, end: 16 })
+    let last: Segment = parts[3]
+    match last {
+        Segment.Value => {
+            testing::expect(last.start == 18)
+            testing::expect(last.colon == null)
+        }
+        _ => panic("expected interpolation value")
+    }
+    testing::expect(decode_text(token, 10, 16, null) == StringLiteral.Bytes{ bytes: r" ${c}" })
+    let unclosed: List<Segment> = split_string(r#""x${f(""#)
+    testing::expect(unclosed[1] == Segment.Unclosed{ at: 2 })
+}
+
+test "C name spans preserve order and repeats but skip strings and other qualifiers" {
+    let text = r#"c::FIRST(other::Z, "c::LITERAL ${c::SECOND:>4} ${g("${c::FIRST}")}")"#
+    var spans = List<[2]u32>.from([[0, 1]])
+    c_names(text, mut spans)
+    var names = List<String>.new()
+    for span in spans {
+        names->push(text[usize(span[0])..<usize(span[1])].clone())
+    }
+    testing::expect(names == List<String>.from(["c", "FIRST", "SECOND", "FIRST"]))
+}
+
+test "codeTokens reads the code of each interpolation, nested ones too" {
+    let text = r#"f("a ${c::X:>4} ${g("${c::Y}")}")"#
+    var names = List<String>.new()
+    let tokens: List<Token> = code_tokens(text)
+    for i in 0..<(tokens.len() - 1) {
+        if tokens[i].tag == Tag.ColonColon {
+            let name: Token = tokens[i + 1]
+            names->push(text[usize(name.start)..<usize(name.end)].clone())
+        }
+    }
+    testing::expect(names == List<String>.from(["X", "Y"]))
+    var ends: usize = 0
+    for tok in tokens {
+        ends += usize(tok.tag == Tag.Eof)
+    }
+    testing::expect(ends == 4)
+    testing::expect(tokens[tokens.len() - 1].tag == Tag.Eof)
+    testing::expect(usize(tokens[tokens.len() - 1].start) == text.len())
+}
+
+fn value_end_from_zero(text: String) ?usize {
+    var scan = ValueScan{ .. }
+    return value_end(text, 0, mut scan)
+}
+
+test "a value ends at its own }, past the literals and braces inside it" {
+    testing::expect(value_end_from_zero("x}") == 1)
+    testing::expect(value_end_from_zero("pad(\"a}\", w)}") == 12)
+    testing::expect(value_end_from_zero("c == '\"'}") == 8)
+    testing::expect(value_end_from_zero("c == '}'}") == 8)
+    testing::expect(value_end_from_zero("P{ x: 1 }.x}\"") == 11)
+    testing::expect(value_end_from_zero(r#"f("a ${g("}")} b")}"#) == 18)
+    testing::expect(value_end_from_zero("s:'^6}") == 5)
+    testing::expect(value_end_from_zero("s:\"^6}") == 5)
+    testing::expect(value_end_from_zero("a::b}") == 4)
+    testing::expect(value_end_from_zero("f(a}") == null)
+    testing::expect(value_end_from_zero("x\"}\n") == null)
+    var scan = ValueScan{ .. }
+    testing::expect(value_end("f(\"a:b\", P{ x: 1 }):>w$}", 0, mut scan) == 23)
+    testing::expect(scan.colon == 19)
+    scan = ValueScan{ .. }
+    testing::expect(value_end(r#"pad(\"a\", 3)}"#, 0, mut scan) == 13)
+    let strays: []u32 = scan.found()
+    testing::expect(strays.len() == 2)
+    testing::expect(strays[0] == 4)
+    testing::expect(strays[1] == 7)
+}
+
+test "a string holds strings and characters in its values, and is one token" {
+    let text = r#""${pad("rank", w)} ${c == '"'} ${"x${"y"}":>w$}" z"#
+    let lexed: Lexed = tokenize(text)
+    let toks: List<Token> = lexed.tokens
+    testing::expect(toks.len() == 3)
+    testing::expect(toks[0].tag == Tag.String)
+    testing::expect(usize(toks[0].end) == text.len() - 2)
+}
+
+test "a character literal is one token, and so is one that isn't closed" {
+    let lexed: Lexed = tokenize("'a' '\\'' s[i] 'b\n")
+    let want: [_]Tag = [
+        Tag.Char,
+        Tag.Char,
+        Tag.Ident,
+        Tag.Lbracket,
+        Tag.Ident,
+        Tag.Rbracket,
+        Tag.UnterminatedChar,
+        Tag.Newline,
+        Tag.Eof,
+    ]
+    expect_tags(lexed.tokens, want)
+}
+
+test "a string with an escaped quote is one token" {
+    let lexed: Lexed = tokenize("\"a\\\"b\\\\\" \"c\\\n")
+    let toks: List<Token> = lexed.tokens
+    testing::expect(toks.len() == 4)
+    testing::expect(toks[0].tag == Tag.String)
+    testing::expect(toks[0].end == 8)
+    testing::expect(toks[1].tag == Tag.UnterminatedString)
+}
+
+test "parseInt" {
+    testing::expect(parse_int("0") == IntLiteral.Value{ value: 0 })
+    testing::expect(parse_int("1_000_000") == IntLiteral.Value{ value: 1_000_000 })
+    testing::expect(parse_int("0xFF") == IntLiteral.Value{ value: 255 })
+    testing::expect(parse_int("0xf_f") == IntLiteral.Value{ value: 255 })
+    testing::expect(parse_int("0b1010") == IntLiteral.Value{ value: 10 })
+    testing::expect(parse_int("0o644") == IntLiteral.Value{ value: 420 })
+    testing::expect(parse_int("0o1_777") == IntLiteral.Value{ value: 0o1777 })
+    testing::expect(parse_int("0o0") == IntLiteral.Value{ value: 0 })
+    testing::expect(
+        parse_int("0o1_777_777_777_777_777_777_777") == IntLiteral.Value{ value: u64.MAX },
+    )
+    testing::expect(parse_int("0o2_000_000_000_000_000_000_000") == IntLiteral.TooLarge)
+    testing::expect(parse_int("18446744073709551615") == IntLiteral.Value{ value: u64.MAX })
+    testing::expect(parse_int("0xFFFF_FFFF_FFFF_FFFF") == IntLiteral.Value{ value: u64.MAX })
+    testing::expect(parse_int("18446744073709551616") == IntLiteral.TooLarge)
+    testing::expect(parse_int("007") == IntLiteral.LeadingZero)
+    testing::expect(parse_int("0_1") == IntLiteral.LeadingZero)
+    for b in [
+        "0x",
+        "0b",
+        "1_",
+        "1__0",
+        "0x_1",
+        "12ab",
+        "0b102",
+        "0o",
+        "0o8",
+        "0o_7",
+        "0O17",
+        "0XFF",
+        "1e9",
+    ] {
+        testing::expect(parse_int(b) == IntLiteral.Malformed)
+    }
+}
+
+test "spanLiteral" {
+    testing::expect(span_literal("250ms") == SpanLiteral.Nanos{ nanos: 250_000_000 })
+    testing::expect(span_literal("1_500ms") == SpanLiteral.Nanos{ nanos: 1_500_000_000 })
+    testing::expect(span_literal("2min") == SpanLiteral.Nanos{ nanos: 120_000_000_000 })
+    testing::expect(span_literal("0s") == SpanLiteral.Nanos{ nanos: 0 })
+    testing::expect(span_literal("18446744073709551615h") == SpanLiteral.TooLong)
+    for t in ["5", "2m", "5sec", "05s", "0x5s", "_5s", "5_s", "s", "5S"] {
+        testing::expect(span_literal(t) == SpanLiteral.None)
+    }
+}
+
+test "spanFix" {
+    let cases: [12][2]String = [
+        ["5sec", "5s"],
+        ["2m", "2min"],
+        ["1.5s", "1500ms"],
+        ["2.5ms", "2500us"],
+        ["0.05s", "50ms"],
+        ["1.5h", "90min"],
+        ["90m", "90min"],
+        ["120s", "2min"],
+        ["0.5min", "30s"],
+        ["1d", "24h"],
+        ["7days", "168h"],
+        ["1.5day", "36h"],
+    ]
+    for c in cases {
+        let fixed: ?String = span_fix(c[0])
+        testing::expect(fixed != null)
+        if fixed != null {
+            testing::expect(fixed == c[1])
+        }
+    }
+    for t in ["1.5ns", "5", "0x5s", "5w", ".5s", "5.s", "1.2.3s", "18446744073709551615h"] {
+        testing::expect(span_fix(t) == null)
+    }
+    testing::expect(span_text(-5_000_000_000) == "-5s")
+    testing::expect(span_text(1_500_000_000) == "1500ms")
+}
+
+test "parseFloat" {
+    testing::expect(parse_float("1.5") == FloatLiteral.Digits{ digits: "1.5" })
+    testing::expect(parse_float("1_000.2_5e-3") == FloatLiteral.Digits{ digits: "1000.25e-3" })
+    testing::expect(parse_float("2e9") == FloatLiteral.Digits{ digits: "2e9" })
+    testing::expect(parse_float("0.5e+10") == FloatLiteral.Digits{ digits: "0.5e+10" })
+    testing::expect(parse_float("0e-5") == FloatLiteral.Digits{ digits: "0e-5" })
+    testing::expect(parse_float("1E5") == FloatLiteral.UpperE)
+    testing::expect(parse_float("07.5") == FloatLiteral.LeadingZero)
+    testing::expect(parse_float("0x1.8") == FloatLiteral.Prefixed)
+    testing::expect(parse_float("2.5f") == FloatLiteral.Suffix{ suffix: "2.5" })
+    testing::expect(parse_float("1.0_f64") == FloatLiteral.Suffix{ suffix: "1.0" })
+    testing::expect(parse_float("2e9f32") == FloatLiteral.Suffix{ suffix: "2e9" })
+    for b in [
+        "1_.5",
+        "1._5",
+        "1.5_",
+        "1e",
+        "1e_5",
+        "1.5x",
+        "1e5e5",
+        "1__0.5",
+        "1.5.5",
+        "2e9ff",
+        "1.5_f",
+    ] {
+        testing::expect(parse_float(b) == FloatLiteral.Malformed)
+    }
+}
+
+test "a float is one token, and `.` after an integer that no digit follows is not part of it" {
+    let src = "1.5 2e9 1.5e-3 1E5 1.foo 0..<1 1. x 1e+ 0x1e-3 0.0..<1.0 0e-5"
+    let lexed: Lexed = tokenize(src)
+    let want: [_]Tag = [
+        Tag.Float,
+        Tag.Float,
+        Tag.Float,
+        Tag.Float,
+        Tag.Int,
+        Tag.Dot,
+        Tag.Ident,
+        Tag.Int,
+        Tag.DotDotLess,
+        Tag.Int,
+        Tag.Int,
+        Tag.Dot,
+        Tag.Ident,
+        Tag.Float,
+        Tag.Plus,
+        Tag.Int,
+        Tag.Minus,
+        Tag.Int,
+        Tag.Float,
+        Tag.DotDotLess,
+        Tag.Float,
+        Tag.Float,
+        Tag.Eof,
+    ]
+    expect_tags(lexed.tokens, want)
+}
+
+test "`**` is one token, so `x ** y` never reads as `x * *y`" {
+    let lexed: Lexed = tokenize("x ** 2.0 x**y a * *p *= *%")
+    let want: [_]Tag = [
+        Tag.Ident,
+        Tag.StarStar,
+        Tag.Float,
+        Tag.Ident,
+        Tag.StarStar,
+        Tag.Ident,
+        Tag.Ident,
+        Tag.Star,
+        Tag.Star,
+        Tag.Ident,
+        Tag.StarEqual,
+        Tag.StarPercent,
+        Tag.Eof,
+    ]
+    expect_tags(lexed.tokens, want)
+}
+
+test "tokenize" {
+    let src = "let x: u8 = (0xFF + -1) // note \ntesting::expect(a <= b && !c)\"s\"\"t\n@é x++ --y\nx += 1 -= *= /= %= fn var return\nfor i in 0..<n 1..=2 a..b; break continue\np.x->f struct enum match => | ?? null"
+    let lexed: Lexed = tokenize(src)
+    let toks: List<Token> = lexed.tokens
+    let want: [_]Tag = [
+        Tag.KwLet,
+        Tag.Ident,
+        Tag.Colon,
+        Tag.Ident,
+        Tag.Equal,
+        Tag.Lparen,
+        Tag.Int,
+        Tag.Plus,
+        Tag.Minus,
+        Tag.Int,
+        Tag.Rparen,
+        Tag.Newline,
+        Tag.Ident,
+        Tag.ColonColon,
+        Tag.Ident,
+        Tag.Lparen,
+        Tag.Ident,
+        Tag.LessEqual,
+        Tag.Ident,
+        Tag.AmpAmp,
+        Tag.Bang,
+        Tag.Ident,
+        Tag.Rparen,
+        Tag.String,
+        Tag.UnterminatedString,
+        Tag.Newline,
+        Tag.Invalid,
+        Tag.Invalid,
+        Tag.Ident,
+        Tag.PlusPlus,
+        Tag.MinusMinus,
+        Tag.Ident,
+        Tag.Newline,
+        Tag.Ident,
+        Tag.PlusEqual,
+        Tag.Int,
+        Tag.MinusEqual,
+        Tag.StarEqual,
+        Tag.SlashEqual,
+        Tag.PercentEqual,
+        Tag.KwFn,
+        Tag.KwVar,
+        Tag.KwReturn,
+        Tag.Newline,
+        Tag.KwFor,
+        Tag.Ident,
+        Tag.KwIn,
+        Tag.Int,
+        Tag.DotDotLess,
+        Tag.Ident,
+        Tag.Int,
+        Tag.DotDotEqual,
+        Tag.Int,
+        Tag.Ident,
+        Tag.DotDot,
+        Tag.Ident,
+        Tag.Semicolon,
+        Tag.KwBreak,
+        Tag.KwContinue,
+        Tag.Newline,
+        Tag.Ident,
+        Tag.Dot,
+        Tag.Ident,
+        Tag.Arrow,
+        Tag.Ident,
+        Tag.KwStruct,
+        Tag.KwEnum,
+        Tag.KwMatch,
+        Tag.FatArrow,
+        Tag.Pipe,
+        Tag.Question,
+        Tag.Question,
+        Tag.KwNull,
+        Tag.Eof,
+    ]
+    expect_tags(toks, want)
+    testing::expect(src[usize(toks[27].start)..<usize(toks[27].end)] == "é")
+    testing::expect(lexed.comments.len() == 1)
+    testing::expect(
+        src[usize(lexed.comments[0].start)..<usize(lexed.comments[0].end)] == "// note ",
+    )
+}
+
+test "the bitwise and wrapping operators, and `>>` as two `>`" {
+    let src = "a & b | c ^ ~d << e >> f &= |= ^= <<= >>= +% -% *% +%= -%= *%= List<List<u8>>"
+    let lexed: Lexed = tokenize(src)
+    let want: [_]Tag = [
+        Tag.Ident,
+        Tag.Amp,
+        Tag.Ident,
+        Tag.Pipe,
+        Tag.Ident,
+        Tag.Caret,
+        Tag.Tilde,
+        Tag.Ident,
+        Tag.LessLess,
+        Tag.Ident,
+        Tag.Greater,
+        Tag.Greater,
+        Tag.Ident,
+        Tag.AmpEqual,
+        Tag.PipeEqual,
+        Tag.CaretEqual,
+        Tag.LessLessEqual,
+        Tag.GreaterGreaterEqual,
+        Tag.PlusPercent,
+        Tag.MinusPercent,
+        Tag.StarPercent,
+        Tag.PlusPercentEqual,
+        Tag.MinusPercentEqual,
+        Tag.StarPercentEqual,
+        Tag.Ident,
+        Tag.Less,
+        Tag.Ident,
+        Tag.Less,
+        Tag.Ident,
+        Tag.Greater,
+        Tag.Greater,
+        Tag.Eof,
+    ]
+    expect_tags(lexed.tokens, want)
+}
+
+fn expect_tags(tokens: []Token, want: []Tag) {
+    testing::expect(tokens.len() == want.len())
+    for i, tag in want {
+        testing::expect(tokens[i].tag == tag)
+    }
+}
+
+test "nested interpolation scans are bounded by heap rather than call stack" {
+    let nesting: usize = 100_000
+    var text: String = r#""${"#.repeat(nesting)
+    text->append("x")
+    text->append(r#"}""#.repeat(nesting))
+    let lexed: Lexed = tokenize(text)
+    testing::expect(lexed.tokens.len() == 2)
+    testing::expect(lexed.tokens[0] == Token{ tag: Tag.String, start: 0, end: u32(text.len()) })
+    var scan = ValueScan{ .. }
+    testing::expect(value_end(text, 3, mut scan) == text.len() - 2)
+    testing::expect(scan.colon == null)
+    testing::expect(scan.n_strays == 0)
+    testing::expect(scan.multiline_literal == null)
+}
+
+test "nested values keep only the outer scan metadata" {
+    let text = r#"f("${pad(\"a\", 3):>4}", x) + y\q:>7}"#
+    var scan = ValueScan{ .. }
+    testing::expect(value_end(text, 0, mut scan) == 36)
+    testing::expect(scan.colon == 33)
+    testing::expect(scan.found() == [31])
+    testing::expect(scan.multiline_literal == null)
+
+    scan = ValueScan{ .. }
+    testing::expect(value_end("f(\"\${r\"\"\"\na\n\"\"\"}\")}", 0, mut scan) == 18)
+    testing::expect(scan.multiline_literal == 2)
+
+    scan = ValueScan{ .. }
+    testing::expect(value_end("r\"\"\"a\"\"\"}", 0, mut scan) == 8)
+    testing::expect(scan.multiline_literal == 0)
+}
+
+test "an unclosed interpolation recovers at the outer quote" {
+    let lexed: Lexed = tokenize(r#""a${x" z"#)
+    expect_tags(lexed.tokens, [Tag.String, Tag.Ident, Tag.Eof])
+    testing::expect(lexed.tokens[0] == Token{ tag: Tag.String, start: 0, end: 6 })
+}
+
+test "skipped bodies and standalone spans keep file offsets" {
+    let text = "x { // c\ny } z"
+    let skipped: Lexed = tokenize_skipping(text, [[2, 11]])
+    expect_tags(skipped.tokens, [Tag.Ident, Tag.Lbrace, Tag.Rbrace, Tag.Ident, Tag.Eof])
+    testing::expect(skipped.comments.len() == 0)
+    testing::expect(skipped.tokens[1] == Token{ tag: Tag.Lbrace, start: 2, end: 3 })
+    testing::expect(skipped.tokens[2] == Token{ tag: Tag.Rbrace, start: 11, end: 12 })
+    let span: Lexed = tokenize_span(text, [2, 11])
+    expect_tags(span.tokens, [Tag.Lbrace, Tag.Newline, Tag.Ident, Tag.Rbrace, Tag.Eof])
+    testing::expect(span.comments.len() == 1)
+    testing::expect(span.comments[0].start == 4)
+    testing::expect(span.comments[0].end == 8)
+    testing::expect(span.tokens[span.tokens.len() - 1].start == 12)
+}
+
+test "raw fences and escape diagnostics retain their bytes and offsets" {
+    let raw = r###"r##"a"b"##"###
+    testing::expect(fewest_hashes(raw) == r##"r#"a"b"#"##)
+    testing::expect(closing_fence(raw) == "\"##")
+    testing::expect(decode_string(raw) == StringLiteral.Bytes{ bytes: "a\"b" })
+    testing::expect(decode_string("\"\"\"\nabc\n\"\"\"") == StringLiteral.Bytes{ bytes: "abc" })
+    let escapes: Escapes = escapes_of(r#""\q\n${x}""#)
+    testing::expect(escapes.bad.len() == 1)
+    testing::expect(escapes.bad[0][0] == 1)
+    testing::expect(escapes.bad[0][1] == 2)
+    testing::expect(escapes.valid)
+    testing::expect(escapes.interpolation)
+}
+
+test "span recovery checks exact fractions at the signed nanosecond limit" {
+    testing::expect((span_fix("9223372036.854775807s") ?? "missing") == "9223372036854775807ns")
+    testing::expect(span_fix("9223372036.854775808s") == null)
+    testing::expect(span_fix("0.000000000000000001d") == null)
+    testing::expect((span_fix("0.000000000025000000d") ?? "missing") == "2160ns")
+}

@@ -1,0 +1,237 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+
+fn subject_parser(text: own String) Parser {
+    let src = diag::Source.init("example.kova", own text)
+    let lexed: lexer::Lexed = lexer::tokenize(src.text)
+    return Parser{ arena: ast::Arena.new(), src: own src, tokens: own lexed.tokens, .. }
+}
+
+test "member mark recovery preserves the first decoded wire key" {
+    var p: Parser = subject_parser("#value(\"alias\") #key(\"other\") next")
+    let read: MemberMark = try p->member_mark(MemberOf.Field)
+    let wire: ?ast::WireMark = read.mark
+    if wire == null {
+        panic("expected a recovered wire mark")
+    }
+    testing::expect(wire.text == "alias" && wire.literal == "\"alias\"")
+    testing::expect(read.marked && p.diags.items.len() == 2 && p.paren_depth == 0)
+    testing::expect(p.diags.items[0].edit[0].text == "#key(\"alias\")")
+    testing::expect(
+        p.diags.items[1].message
+        == "this field already has a `#key`, `\"alias\"`: it has one key on the wire",
+    )
+    let next: Token = p->peek()
+    testing::expect(p.is_word(next, "next"))
+}
+
+test "wire arguments restore parenthesis depth after an invalid option" {
+    var p: Parser = subject_parser("#key(\"alias\",)\nnext")
+    let read: MemberMark = try p->member_mark(MemberOf.Field)
+    testing::expect(read.mark == null && read.marked)
+    testing::expect(p.paren_depth == 0 && p->peek().tag == Tag.Newline)
+    testing::expect(p.diags.items[0].fix == "remove the `,`")
+}
+
+test "literal recovery quotes an unknown escape and preserves character advice" (io: std::Io) {
+    var p: Parser = subject_parser("\"\\d+\" '\\x80'")
+    let string: Token = p->peek()
+    try p->string_literal(string, io)
+    let char: Token = p->peek()
+    try p->char_literal(char)
+    testing::expect(p->peek().tag == Tag.Eof && p.diags.items.len() == 2)
+    testing::expect(p.diags.items[0].edit[0].text == "r\"\\d+\"")
+    testing::expect(
+        p.diags.items[1].fix == "write the number, `0x80`, which is a `u8` where one is wanted",
+    )
+}
+
+test "format specs keep Unicode fill and report the exact missing-side fix" (io: std::Io) {
+    var p: Parser = subject_parser("\"\${x:6}\"")
+    let spec: ?ast::Spec = try p->parse_spec("x", "山>6.2", 5, io)
+    if spec == null {
+        panic("expected a format spec")
+    }
+    testing::expect(
+        spec.fill == 0x5c71
+        && spec.align_ == ast::Align.Right
+        && spec.width == 6
+        && spec.places == 2,
+    )
+    let token: Token = p->peek()
+    try p->string_literal(token, io)
+    testing::expect(p.diags.items.len() == 1 && p.diags.items[0].col == 6)
+    testing::expect(
+        p.diags.items[0].fix
+        == "write `\${x:<6}` to pad on the right, or `\${x:>6}` to pad on the left; `\${x:06}` pads a number with zeros",
+    )
+}
+
+test "task group lookahead distinguishes a header from an inner brace" {
+    var p: Parser = subject_parser("waitgroup(fn(x: u64) u64 { x })\nwaitgroup (io) limit 8 {\n")
+    testing::expect(!p->starts_group_header())
+    p->skip_rest_of_line()
+    p->skip_newlines()
+    testing::expect(p->starts_group_header())
+    testing::expect(p.line_has_word("limit") && p.line_has_brace())
+    testing::expect(!p.line_has_keyword("limit"))
+}
+
+test "Go limit target is the immediately following uncapped task group" {
+    var p: Parser = subject_parser("    g.SetLimit(3)\n    taskgroup (io) {\n    }\n")
+    let start: u32 = p->peek().start
+    for p->peek().tag != Tag.Newline {
+        p->advance()
+    }
+    let end: u32 = p.last_end()
+    let target: ?SetLimitTarget = p.set_limit_target(start, end)
+    if target == null {
+        panic("expected the next task group")
+    }
+    testing::expect(target.line == 0 && p.text(target.cap) == "io")
+    testing::expect(p.src.text[usize(target.start)..<usize(target.end)] == "taskgroup (io)")
+    p.in_header = true
+    testing::expect(p.set_limit_target(start, end) == null)
+}
+
+test "foreign declaration recovery reads only the removed prefixes" {
+    var p: Parser = subject_parser("async fn f() -> () {\n")
+    p->async_prefix()
+    testing::expect(p->peek().tag == Tag.KwFn && p.diags.items[0].name == "async")
+    for p->peek().tag != Tag.Arrow {
+        p->advance()
+    }
+    p->return_arrow()
+    testing::expect(p->peek().tag == Tag.Lbrace)
+    testing::expect(p.diags.items[1].fix == "remove `-> ()`")
+}
+
+test "nested ternary repairs use nested if and flat else if" {
+    var p: Parser = subject_parser("a b c d e f g")
+    let a: ast::ExprRef = p->new_expr(0, 1, ast::ExprKind.Bad)
+    let b: ast::ExprRef = p->new_expr(2, 3, ast::ExprKind.Bad)
+    let c: ast::ExprRef = p->new_expr(4, 5, ast::ExprKind.Bad)
+    let d: ast::ExprRef = p->new_expr(6, 7, ast::ExprKind.Bad)
+    let e: ast::ExprRef = p->new_expr(8, 9, ast::ExprKind.Bad)
+    let f: ast::ExprRef = p->new_expr(10, 11, ast::ExprKind.Bad)
+    let g: ast::ExprRef = p->new_expr(12, 13, ast::ExprKind.Bad)
+    let tree = Ternary{
+        cond: a,
+        then: Branch.Ternary{
+            value: Ternary{
+                cond: b,
+                then: Branch.Value{ value: c },
+                other: Branch.Value{ value: d },
+            },
+        },
+        other: Branch.Ternary{
+            value: Ternary{
+                cond: e,
+                then: Branch.Value{ value: f },
+                other: Branch.Value{ value: g },
+            },
+        },
+    }
+    var out = ""
+    p.ternary_lines(mut out, own tree, "    ", "return ")
+    testing::expect(
+        out
+        == "    if a {\n        if b {\n            return c\n        } else {\n            return d\n        }\n    } else if e {\n        return f\n    } else {\n        return g\n    }\n",
+    )
+}
+
+test "an enum's foreign tag mark becomes its key" {
+    var p: Parser = subject_parser("#tag(\"kind\")\nenum Message {}\n")
+    let mark: ast::Mark = try p->parse_mark()
+    let target: Token = p->peek()
+    var decls: [1]ast::Decl = [
+        ast::Decl.Enum{
+            value: ast::Enum{
+                start: target.start,
+                name: ast::Name.span(target.end + 1, target.end + 8),
+                variants: List<ast::Variant>.new(),
+                end: u32(p.src.text.len() - 1),
+                ..
+            },
+        },
+    ]
+    p->attach_marks(mut decls, 0, List<ast::Mark>.from([own mark]))
+    let d: ast::Decl = decls[0]
+    match d {
+        ast::Decl.Enum => {
+            let key: ?ast::WireMark = d.value.key
+            if key == null {
+                panic("expected the recovered enum key")
+            }
+            testing::expect(key.text == "kind" && key.start == 0)
+        }
+        _ => panic("expected the enum declaration")
+    }
+    testing::expect(p.diags.items.len() == 1)
+    testing::expect(
+        diag::apply_edit(p.src.text, p.diags.items[0].edit) == "#key(\"kind\")\nenum Message {}\n",
+    )
+}
+
+test "a Python raw string explains subsequent syntax errors only once" {
+    var p: Parser = subject_parser("r\"say \\\"hi\\\"\"\n")
+    p->advance()
+    let unexpected: Token = p->peek()
+    testing::expect(p->python_raw(unexpected.start))
+    testing::expect(p->python_raw(unexpected.start))
+    testing::expect(p.diags.items.len() == 1 && p.diags.items[0].name == "string-habit")
+    testing::expect(p.diags.items[0].edit[0].text == "r#\"say \\\"hi\\\"\"#")
+}
+
+test "a Python f-string repair keeps doubled braces around a field" {
+    var p: Parser = subject_parser("f\"{{{count}}}\"\nnext")
+    let token: Token = p->peek()
+    testing::expect(token.tag == Tag.ForeignString)
+    p->foreign_string(token)
+    testing::expect(p.pos == 0 && p.diags.items.len() == 1)
+    let d: diag::Diagnostic = p.diags.items[0]
+    testing::expect(d.name == "string-habit" && d.line == 1 && d.col == 1)
+    testing::expect(d.fix == "write `\"{\${count}}\"`")
+    testing::expect(d.edit.len() == 1 && d.edit[0].start == 0 && d.edit[0].end == token.end)
+    testing::expect(diag::apply_edit(p.src.text, d.edit) == "\"{\${count}}\"\nnext")
+}
+
+test "interpolation removes exactly the stray backslashes in nested code" (io: std::Io) {
+    var p: Parser = subject_parser("\"pre \${pad(\\\"rank\\\", 3)} post\"\nnext")
+    let token: Token = p->peek()
+    try p->string_literal(token, io)
+    testing::expect(p->peek().tag == Tag.Newline && p.diags.items.len() == 1)
+    let d: diag::Diagnostic = p.diags.items[0]
+    testing::expect(d.name == "interpolation" && d.line == 1 && d.col == 12)
+    testing::expect(
+        d.message
+        == "the value inside `\${…}` is code, not text: the quotes of a string in it are written as they are, not as `\\\"`",
+    )
+    testing::expect(
+        d.fix
+        == "remove the backslashes, as in `\${pad(\"rank\", 3)}`; for the characters `\${`, write `\\\${`",
+    )
+    testing::expect(d.edit.len() == 2)
+    testing::expect(d.edit[0].start == 11 && d.edit[0].end == 12 && d.edit[0].text == "")
+    testing::expect(d.edit[1].start == 17 && d.edit[1].end == 18 && d.edit[1].text == "")
+    testing::expect(
+        diag::apply_edit(p.src.text, d.edit) == "\"pre \${pad(\"rank\", 3)} post\"\nnext",
+    )
+}
+
+test "a mismatched task group closer leaves the token unread and restores its modes" (io: std::Io) {
+    var p: Parser = subject_parser("taskgroup<io] {\n}\n")
+    p.paren_depth = 1
+    let result: ast::TaskGroup!Error = p->parse_task_group(GroupWord.Taskgroup, io)
+    testing::expect(result.error != null)
+    testing::expect(p.paren_depth == 1 && !p.in_header && p->peek().tag == Tag.Rbracket)
+    testing::expect(p.diags.items.len() == 1)
+    let d: diag::Diagnostic = p.diags.items[0]
+    testing::expect(d.name == "syntax" && d.line == 1 && d.col == 13)
+    testing::expect(d.message == "expected `>`, found `]`")
+    testing::expect(d.fix == "write `taskgroup (io) {` or `taskgroup (io, limit: n) {`")
+    testing::expect(d.edit.len() == 0)
+}

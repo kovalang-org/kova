@@ -1,0 +1,155 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+
+fn parser_for_test(text: own String) Parser {
+    let src = diag::Source.init("example.kova", own text)
+    let lexed: lexer::Lexed = lexer::tokenize(src.text)
+    return Parser{ arena: ast::Arena.new(), src: own src, tokens: own lexed.tokens, .. }
+}
+
+test "parser lookahead skips newline inside parentheses but not outside" {
+    var p: Parser = parser_for_test("(\nname\n)\n")
+    testing::expect(p->advance().tag == Tag.Lparen)
+    testing::expect(p->peek_next().tag == Tag.Ident)
+    testing::expect(p->peek().tag == Tag.Newline)
+    testing::expect(p.peek_at(1).tag == Tag.Rparen)
+    p.paren_depth = 1
+    let name: Token = p->advance()
+    testing::expect(p.is_word(name, "name"))
+    testing::expect(p.last_end() == name.end)
+    testing::expect(p->advance().tag == Tag.Rparen)
+    p.paren_depth = 0
+    testing::expect(p->advance().tag == Tag.Newline)
+    testing::expect(p->advance().tag == Tag.Eof)
+    testing::expect(p->advance().tag == Tag.Eof)
+    testing::expect(p.token_after(p.pos) == p.pos)
+}
+
+test "parser skips a deep operand without consuming the surrounding separator" (io: std::Io) {
+    let levels: usize = 100_000
+    var p: Parser = parser_for_test("${"(".repeat(levels)}value${")".repeat(levels)}, next")
+    p.depth = MAX_DEPTH
+    let stmt: ast::Stmt = try p->inner_stmt(io)
+    match stmt {
+        ast::Stmt.Expr => {
+            let expr: ast::Expr = p.arena.expr(stmt.value)
+            testing::expect(expr.start == 0 && expr.end == u32(2 * levels + 5))
+            match expr.kind {
+                ast::ExprKind.Bad => {}
+                _ => panic("expected a recovered expression")
+            }
+        }
+        _ => panic("expected an expression statement")
+    }
+    testing::expect(p->peek().tag == Tag.Comma)
+    testing::expect(p.depth == MAX_DEPTH)
+    testing::expect(p.diags.items.len() == 1)
+    testing::expect(p.diags.items[0].name == "nesting")
+    testing::expect(
+        p.diags.items[0].message
+        == "this expression is nested more than 1024 levels deep, counting the expressions, blocks and types around it",
+    )
+    p->too_deep(0, Nesting.Type)
+    testing::expect(p.diags.items.len() == 1)
+}
+
+test "parser skips a deep block and resumes on its next line" {
+    let levels: usize = 100_000
+    var p: Parser = parser_for_test("${"{".repeat(levels)}value${"}".repeat(levels)}\nnext")
+    let open: Token = p->advance()
+    let block: ast::Block = p->too_deep_block(open)
+    testing::expect(block.incomplete && block.stmts.count == 0)
+    testing::expect(block.start == 0 && block.end == u32(2 * levels + 4))
+    testing::expect(p.skipped_statements == 1)
+    testing::expect(p->advance().tag == Tag.Newline)
+    let next: Token = p->peek()
+    testing::expect(p.is_word(next, "next"))
+    testing::expect(p.diags.items.len() == 1 && p.diags.items[0].name == "nesting")
+}
+
+test "parser records module heads, lane names and optional identifier spans" {
+    var p: Parser = parser_for_test("std\n::vectors::sum(u32x4)\nother::nested::f\n")
+    p.collect_identifiers = true
+    p->scan_names()
+    testing::expect(p.found.names_lanes)
+    testing::expect(p.found.qualified.len() == 2)
+    testing::expect(p.found.qualified[0].module == "std::vectors")
+    testing::expect(p.found.qualified[1].module == "other")
+    testing::expect(p.found.identifiers.len() == 7)
+    testing::expect(p.found.identifiers[0] == [0, 3])
+}
+
+test "parser preflights reserved declaration names only at top level" {
+    var p: Parser = parser_for_test(
+        "fn if() {}\nconst return = 0\nlet Self = 0\nfn outer() { let for = 0 }\nname break = 0\nvar else: u32\n",
+    )
+    p->refuse_top_level()
+    testing::expect(p.refused.len() == 3)
+    testing::expect(p.refused[0] == "if")
+    testing::expect(p.refused[1] == "return")
+    testing::expect(p.refused[2] == "else")
+}
+
+test "parser restores the source after explicit import scanning" {
+    var src = diag::Source.init(
+        "example.kova",
+        "struct Box {}\ninterface Option {}\ntype Pin = u32\n",
+    )
+    src.in_std = true
+    let lexed: lexer::Lexed = lexer::tokenize(src.text)
+    let habits: Habits = declared_habits(src.text, lexed.tokens)
+    testing::expect(
+        habits.contains(Habit.Box) && habits.contains(Habit.Option) && habits.contains(Habit.Pin),
+    )
+    testing::expect(!habits.contains(Habit.Result))
+    let imports: List<ast::Import> = explicit_imports(mut src, own lexed.tokens)
+    testing::expect(imports.len() == 0)
+    testing::expect(src.in_std && src.name == "example.kova")
+    testing::expect(src.line_text(2) == "interface Option {}")
+}
+
+test "an unterminated last token still returns the parser's arena" (io: std::Io) {
+    for text in ["const TEXT: String = \"\"\"\ntext\n", "const TEXT: String = `text"] {
+        var p: Parser = parser_for_test(text.clone())
+        let node = ast::Expr{ start: 0, end: 0, kind: ast::ExprKind.Bad }
+        let first: ast::ExprRef = p.arena->add_expr(node)
+        var file: ast::File = try p->parse_file(io)
+        testing::expect(p.diags.items.len() == 1 && file.decls.len() == 0)
+        let next: ast::ExprRef = file.arena->add_expr(node)
+        testing::expect(next.index == first.index + 1)
+    }
+}
+
+test "parser type nodes keep an optional recursive function result" {
+    var result = TypeNode{
+        depth: 0,
+        kind: TypeNodeKind.Name{ name: diag::Spelling.span(0, 3) },
+        ..
+    }
+    for _ in 0..<MAX_DEPTH {
+        result = TypeNode{ depth: 0, kind: TypeNodeKind.Pointer{ item: own result }, .. }
+    }
+    let node = TypeNode{
+        depth: 1,
+        kind: TypeNodeKind.Func{
+            params: List<FnParam>.new(),
+            ret: TypeReturn.Value{ node: own result },
+            exported: false,
+        },
+        ..
+    }
+    let kind: TypeNodeKind = node.kind
+    match kind {
+        TypeNodeKind.Func => {
+            let ret: TypeReturn = kind.ret
+            match ret {
+                TypeReturn.Value => testing::expect(ret.node.depth == 0)
+                TypeReturn.None => panic("expected a function result")
+            }
+        }
+        _ => panic("expected a function type")
+    }
+}

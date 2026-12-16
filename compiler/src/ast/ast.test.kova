@@ -1,0 +1,377 @@
+import kova_selfhost::diag
+import std::testing
+import kova_selfhost::lexer
+
+test "typeWord" {
+    let instant: ?String = type_word("std::Instant")
+    testing::expect(instant != null && instant == "instant")
+    let http_client: ?String = type_word("?HTTPClient!IoError")
+    testing::expect(http_client != null && http_client == "http_client")
+    testing::expect(type_word("List<u32>") == null)
+    testing::expect(type_word("u64") == null)
+}
+
+test "names" {
+    testing::expect(is_snake_case("foo_bar2"))
+    testing::expect(!is_snake_case("fooBar"))
+    let cases: [19][2]String = [
+        ["fooBar", "foo_bar"],
+        ["FooBar", "foo_bar"],
+        ["foo_bar", "foo_bar"],
+        ["HTTPClient", "http_client"],
+        ["HTTPServer", "http_server"],
+        ["getID", "get_id"],
+        ["URLs", "urls"],
+        ["parseURLs", "parse_urls"],
+        ["IDsByName", "ids_by_name"],
+        ["URLs2", "urls2"],
+        ["getIDs_x", "get_ids_x"],
+        ["HTTPSet", "http_set"],
+        ["HTTPSConn", "https_conn"],
+        ["AsBytes", "as_bytes"],
+        ["IPAsText", "ip_as_text"],
+        ["UTF8String", "utf8_string"],
+        ["parseU32Value", "parse_u32_value"],
+        ["X", "x"],
+        ["ABC", "abc"],
+    ]
+    for pair in cases {
+        testing::expect(to_snake_case(pair[0]) == pair[1])
+    }
+    testing::expect(to_type_name("URLs") == "Urls")
+    for text in ["MAX", "MAX_CONNS", "U32_MAX", "A_1", "V2_X", "NAN"] {
+        testing::expect(is_constant_name(text))
+    }
+    for text in ["T", "V2", "X1Y", "Max", "max", "MAX_conns", "_MAX"] {
+        testing::expect(!is_constant_name(text))
+    }
+    testing::expect(
+        is_type_shaped("V2")
+        && is_type_shaped("HTTPClient")
+        && !is_type_shaped("MAX")
+        && !is_type_shaped("max"),
+    )
+    testing::expect(to_constant_name("maxConns") == "MAX_CONNS")
+    testing::expect(to_constant_name("max_conns") == "MAX_CONNS")
+    testing::expect(to_constant_name("v2") == "V2")
+    let cap_io: ?String = capability_word("io")
+    testing::expect(cap_io != null && cap_io == "io")
+    let backup: ?String = capability_word("io_backup")
+    testing::expect(backup != null && backup == "io")
+    let cap_cpu: ?String = capability_word("cpu_")
+    testing::expect(cap_cpu != null && cap_cpu == "cpu")
+    testing::expect(capability_word("sys") == null)
+    testing::expect(capability_word("iota") == null)
+    testing::expect(capability_word("my_io") == null)
+    testing::expect(is_type_name("HttpClient"))
+    testing::expect(is_type_name("P"))
+    testing::expect(!is_type_name("HTTPClient"))
+    testing::expect(!is_type_name("point"))
+    testing::expect(!is_type_name("Http_Client"))
+    testing::expect(to_type_name("HTTPClient") == "HttpClient")
+    testing::expect(to_type_name("Http_Client") == "HttpClient")
+    testing::expect(to_type_name("point_cloud") == "PointCloud")
+    testing::expect(to_type_name("point") == "Point")
+}
+
+fn n(src: mut diag::Source, text: String) Name {
+    return Name{ start: 0, spelling: src->save_spelling(0, text) }
+}
+
+test "a function's header" {
+    var src = diag::Source.empty()
+    var f = Fn{
+        start: 0,
+        owner: n(mut src, "Point"),
+        on_value: true,
+        name: n(mut src, "scaled"),
+        params: List<Param>.from([
+            Param{ name: n(mut src, "p"), mode: null, type_name: n(mut src, "Point") },
+            Param{
+                name: n(mut src, "k"),
+                mode: Mode{ kind: ModeKind.Mut, start: 0 },
+                type_name: n(mut src, "i32"),
+            },
+        ]),
+        ret: n(mut src, "Point"),
+        body: Stmts{ .. },
+        end: 0,
+        ..
+    }
+    testing::expect(FnHeader.of(f, src).render(src) == "fn (p: Point).scaled(k: mut i32) Point")
+    f.params[0].mode = Mode{ kind: ModeKind.Mut, start: 0 }
+    f.ret = null
+    testing::expect(FnHeader.of(f, src).render(src) == "fn (p: mut Point)->scaled(k: mut i32)")
+    f.params[0].mode = null
+    f.ret = n(mut src, "Point")
+    f.on_value = false
+    testing::expect(
+        FnHeader.of(f, src).render(src) == "fn Point.scaled(p: Point, k: mut i32) Point",
+    )
+    f.on_value = true
+    var elided = FnHeader.of(f, src)
+    elided.elide = true
+    elided.ret = null
+    testing::expect(elided.render(src) == "fn (p: Point).scaled(…)")
+    f.view = n(mut src, "p")
+    testing::expect(
+        FnHeader.of(f, src).render(src) == "fn (p: Point).scaled(k: mut i32) Point in p",
+    )
+    var no_ret = FnHeader.of(f, src)
+    no_ret.ret = null
+    testing::expect(no_ret.render(src) == "fn (p: Point).scaled(k: mut i32)")
+}
+
+test "operator syntax agrees with the lexer and round-trips assignments" {
+    let ops: [_]BinOp = [
+        BinOp.Mul,
+        BinOp.Div,
+        BinOp.Rem,
+        BinOp.Add,
+        BinOp.Sub,
+        BinOp.AddWrap,
+        BinOp.SubWrap,
+        BinOp.MulWrap,
+        BinOp.BitAnd,
+        BinOp.BitOr,
+        BinOp.BitXor,
+        BinOp.Shl,
+        BinOp.Shr,
+        BinOp.Eq,
+        BinOp.Ne,
+        BinOp.Lt,
+        BinOp.Le,
+        BinOp.Gt,
+        BinOp.Ge,
+        BinOp.And,
+        BinOp.Or,
+        BinOp.Default,
+    ]
+    for op in ops {
+        let s: Syntax = op.syntax()
+        let lexed: lexer::Lexed = lexer::tokenize(op.symbol())
+        let second: ?lexer::Tag = s.second
+        testing::expect(op.group() == s.group)
+        testing::expect(lexed.tokens[0].tag == s.first)
+        if second != null {
+            testing::expect(lexed.tokens.len() == 3 && lexed.tokens[1].tag == second)
+        } else {
+            testing::expect(lexed.tokens.len() == 2)
+            testing::expect(BinOp.from_token(null, lexed.tokens[0].tag) == op)
+        }
+        let tag: ?lexer::Tag = s.assignment
+        testing::expect(op.is_arithmetic() == (tag != null))
+        if tag != null {
+            let assignment: lexer::Lexed = lexer::tokenize("${op.symbol()}=")
+            testing::expect(assignment.tokens.len() == 2 && assignment.tokens[0].tag == tag)
+            testing::expect(BinOp.from_assignment_token(assignment.tokens[0].tag) == op)
+        }
+    }
+}
+
+struct Seen implements Visitor {
+    out: List<ExprRef> = List<ExprRef>.new(),
+    descent: Walked = Walked.Next,
+    stop: ?ExprRef = null,
+    assignments: usize = 0,
+    returns: usize = 0,
+    loops: usize = 0,
+}
+
+fn (s: mut Seen)->expr(e: ExprRef, _: Arena) Walked {
+    s.out->push(e)
+    if s.stop == e {
+        return Walked.Stop
+    }
+    return s.descent
+}
+
+fn (s: mut Seen)->assign(_: Assign, _: Arena) Walked {
+    s.assignments += 1
+    return Walked.Next
+}
+
+fn (s: mut Seen)->ret(_: Return, _: Arena) Walked {
+    s.returns += 1
+    return Walked.Descend
+}
+
+fn (s: mut Seen)->loop(_: For, _: Arena) Walked {
+    s.loops += 1
+    return Walked.Descend
+}
+
+test "walk: the children of an expression, in the order written, and none inside them" {
+    var arena = Arena.new()
+    let a: ExprRef = arena->add_expr(
+        Expr{ start: 0, end: 1, kind: ExprKind.Name{ text: diag::Spelling.span(0, 0) } },
+    )
+    let b: ExprRef = arena->add_expr(
+        Expr{ start: 2, end: 3, kind: ExprKind.Name{ text: diag::Spelling.span(0, 0) } },
+    )
+    let c: ExprRef = arena->add_expr(
+        Expr{ start: 4, end: 5, kind: ExprKind.Name{ text: diag::Spelling.span(0, 0) } },
+    )
+    let d: ExprRef = arena->add_expr(
+        Expr{ start: 6, end: 7, kind: ExprKind.Name{ text: diag::Spelling.span(0, 0) } },
+    )
+    let inner: ExprRef = arena->add_expr(
+        Expr{
+            start: 0,
+            end: 3,
+            kind: ExprKind.Binary{ op: BinOp.Add, op_start: 1, lhs: a, rhs: b, catch: false },
+        },
+    )
+    let stmts: Stmts = arena->add_stmts(List<Stmt>.from([Stmt.Expr{ value: c }]))
+    let choice: ExprRef = arena->add_expr(
+        Expr{
+            start: 0,
+            end: 0,
+            kind: ExprKind.If{
+                value: If{
+                    branches: arena.branches->add([
+                        Branch{
+                            cond: inner,
+                            block: Block{ stmts: stmts, start: 0, end: 0, .. },
+                            ..
+                        },
+                    ]),
+                    else_block: null,
+                },
+            },
+        },
+    )
+    let matching: ExprRef = arena->add_expr(
+        Expr{
+            start: 0,
+            end: 0,
+            kind: ExprKind.Match{
+                value: Match{
+                    subject: choice,
+                    arms: arena.arms->add([
+                        Arm{
+                            patterns: arena.patterns->add([
+                                Pattern{ start: 0, end: 0, kind: PatternKind.Value{ value: d } },
+                            ]),
+                            body: Block{ stmts: Stmts{ .. }, start: 0, end: 0, .. },
+                            ..
+                        },
+                    ]),
+                    ..
+                },
+            },
+        },
+    )
+    var seen = Seen{ .. }
+    testing::expect(arena.expr(choice).children(arena, mut seen) == Walked.Next)
+    testing::expect(seen.out == List<ExprRef>.from([inner, c]))
+    seen.out->clear()
+    testing::expect(arena.expr(matching).children(arena, mut seen) == Walked.Next)
+    testing::expect(seen.out == List<ExprRef>.from([choice]))
+    let if_root: ?Choice = Choice.of(choice, arena)
+    let match_root: ?Choice = Choice.of(matching, arena)
+    if if_root != null && match_root != null {
+        seen.out->clear()
+        testing::expect(walk(if_root, arena, mut seen) == Walked.Next)
+        testing::expect(seen.out == List<ExprRef>.from([inner, c]))
+        seen.out->clear()
+        testing::expect(walk(match_root, arena, mut seen) == Walked.Next)
+        testing::expect(seen.out == List<ExprRef>.from([choice]))
+    } else {
+        testing::expect(false)
+    }
+}
+
+test "walk visits and stops in order through nested statements" {
+    var arena = Arena.new()
+    let cond: ExprRef = arena->add_expr(
+        Expr{ start: 0, end: 1, kind: ExprKind.Bool{ value: true } },
+    )
+    let target: ExprRef = arena->add_expr(
+        Expr{ start: 2, end: 3, kind: ExprKind.Name{ text: diag::Spelling.span(0, 0) } },
+    )
+    let result: ExprRef = arena->add_expr(
+        Expr{ start: 4, end: 5, kind: ExprKind.Name{ text: diag::Spelling.span(0, 0) } },
+    )
+    let body: Stmts = arena->add_stmts(
+        List<Stmt>.from([
+            Stmt.Assign{
+                value: Assign{ target: target, op: null, op_start: 3, value: result, .. },
+            },
+            Stmt.Ret{ value: Return{ start: 6, value: result, .. } },
+            Stmt.Expr{ value: target },
+        ]),
+    )
+    let stmts: Stmts = arena->add_stmts(
+        List<Stmt>.from([
+            Stmt.For{
+                value: For{
+                    start: 0,
+                    header: ForHeader.Cond{ value: cond },
+                    body: Block{ stmts: body, start: 1, end: 8, .. },
+                    has_break: false,
+                },
+            },
+        ]),
+    )
+    var seen = Seen{ descent: Walked.Descend, stop: result, .. }
+    testing::expect(walk(stmts, arena, mut seen) == Walked.Stop)
+    testing::expect(seen.out == List<ExprRef>.from([cond, result]))
+    testing::expect(seen.assignments == 1 && seen.returns == 1 && seen.loops == 1)
+}
+
+test "deeply nested AST walks and drops without recursive calls" {
+    var arena = Arena.new()
+    let leaf: ExprRef = arena->add_expr(
+        Expr{ start: 0, end: 1, kind: ExprKind.Name{ text: diag::Spelling.span(0, 0) } },
+    )
+    var top: ExprRef = leaf
+    let depth: usize = 100000
+    for _ in 0..<depth {
+        top = arena->add_expr(Expr{ start: 0, end: 1, kind: ExprKind.Paren{ value: top } })
+    }
+    testing::expect(top.strip_parens(arena) == leaf)
+    var stmts: Stmts = arena->add_stmts(List<Stmt>.from([Stmt.Expr{ value: top }]))
+    for _ in 0..<depth {
+        stmts = arena->add_stmts(
+            List<Stmt>.from([
+                Stmt.Unsafe{
+                    value: Unsafe{ start: 0, body: Block{ stmts: stmts, start: 0, end: 1, .. } },
+                },
+            ]),
+        )
+    }
+    var seen = Seen{ descent: Walked.Descend, .. }
+    testing::expect(walk(stmts, arena, mut seen) == Walked.Next)
+    testing::expect(seen.out.len() == depth + 1 && seen.out[0] == top && seen.out[depth] == leaf)
+}
+
+test "arena shares pending bodies and preserves borrowed child order" {
+    var arena = Arena.new()
+    let expr: ExprRef = arena->add_expr(
+        Expr{ start: 0, end: 1, kind: ExprKind.Name{ text: diag::Spelling.span(0, 0) } },
+    )
+    let pending: Ref<Pending> = arena.pending->add(
+        Pending{ open: 1, kind: PendingKind.Function, imports: List<Import>.new(), .. },
+    )
+    let stmts: Stmts = arena->add_stmts(List<Stmt>.from([Stmt.Expr{ value: expr }]))
+    let body = Block{ stmts: stmts, start: 1, end: 3, .. }
+    arena.pending->get(pending).read = body
+    let branch = Branch{ cond: expr, block: body, .. }
+    var seen = Seen{ .. }
+    testing::expect(walk_list([branch, branch], arena, mut seen) == Walked.Next)
+    testing::expect(seen.out == List<ExprRef>.from([expr, expr, expr, expr]))
+    let f = Fn{
+        start: 0,
+        name: Name.span(0, 0),
+        params: List<Param>.new(),
+        ret: null,
+        body: Stmts{ .. },
+        pending: pending,
+        end: 3,
+        ..
+    }
+    seen.out->clear()
+    testing::expect(walk(f, arena, mut seen) == Walked.Next)
+    testing::expect(seen.out == List<ExprRef>.from([expr]))
+}

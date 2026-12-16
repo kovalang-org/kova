@@ -1,0 +1,1155 @@
+//! Parse expression precedence from defaults and logic through arithmetic.
+
+import std
+import std::math
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+pub struct ElseBody {
+    pub block: ast::Block,
+    pub braced: bool,
+}
+
+const LOCK_OPEN_NAMES: [2]String = ["fs::Lock.open", "fs::Lock.open_mode"]
+
+struct Groupings {
+    near: String,
+    whole: String,
+    beside: String,
+}
+
+/// Where an optional stands when a fix tests it for null.
+pub enum GuardAt implements std::Equality {
+    Statement,
+    Value,
+    Inner,
+}
+
+/// Reads a value and reports an assignment used as an expression.
+pub fn (p: mut Parser)->parse_value(io: std::Io) ast::ExprRef!Error {
+    let e: ast::ExprRef = try p->parse_expr(io)
+    let op: Token = p->peek()
+    if assign_op(op) == null {
+        return try p->no_else(e, GuardAt.Value, io)
+    }
+    p->advance()
+    let rhs: ast::ExprRef = try p->parse_expr(io)
+    var fix = "write `${p.source(e)} ${p.text(op)} ${p.source(rhs)}` on a line of its own"
+    if op.tag == Tag.Equal {
+        fix->append("; to compare, write `==`")
+    }
+    p->report(op.start, "assignment-value", "an assignment is a statement, never a value", fix)
+    return p->new_expr(p.arena.expr(e).start, p.arena.expr(rhs).end, ast::ExprKind.Bad)
+}
+
+/// Reports `else` after a value and reads what follows it for the fix.
+pub fn (p: mut Parser)->no_else(value: ast::ExprRef, at: GuardAt, io: std::Io) ast::ExprRef!Error {
+    var i: usize = p.pos
+    for p.tokens[i].tag == Tag.Newline {
+        i += 1
+    }
+    if p.tokens[i].tag != Tag.KwElse {
+        return value
+    }
+    p.pos = i
+    let kw: Token = p->advance()
+    if p->peek().tag == Tag.Pipe {
+        p->advance()
+        try p->expect(Tag.Ident, "a name after `|`")
+        try p->expect(Tag.Pipe, "`|` after the name")
+    }
+    let body: ElseBody = try p->parse_else_body(io)
+    for p->peek().tag == Tag.KwElse {
+        p->advance()
+        try p->parse_else_body(io)
+    }
+    p->no_unwrap_word(
+        value,
+        kw,
+        "value-else",
+        "there is no `else` after a value",
+        body.block,
+        body.braced,
+        at,
+    )
+    return p->new_expr(p.arena.expr(value).start, p.last_end(), ast::ExprKind.Bad)
+}
+
+/// Reads a block, a statement that leaves, or a value after a stray `else` or `orelse`.
+pub fn (p: mut Parser)->parse_else_body(io: std::Io) ElseBody!Error {
+    let first: Token = p->peek()
+    if first.tag == Tag.Lbrace {
+        return ElseBody{ block: try p->parse_block(first, "block", "`{`", io), braced: true }
+    }
+    let parsed: ast::Stmt!Error
+    match first.tag {
+        Tag.KwReturn, Tag.KwBreak, Tag.KwContinue, Tag.KwPanic => parsed = p->inner_stmt(io)
+        _ => {
+            if p->zig_panic(first) {
+                parsed = p->inner_stmt(io)
+            } else {
+                let expr: ast::ExprRef!Error = p->parse_expr(io)
+                if expr.error != null {
+                    parsed = expr.error
+                } else {
+                    parsed = ast::Stmt.Expr{ value: expr }
+                }
+            }
+        }
+    }
+    let stmt: ast::Stmt
+    if parsed.error != null {
+        p->skip_rest_of_line()
+        stmt = ast::Stmt.Expr{ value: p->new_expr(first.start, first.end, ast::ExprKind.Bad) }
+    } else {
+        stmt = own parsed
+    }
+    let stmts: ast::Stmts = p.arena->add_stmts(List<ast::Stmt>.from([own stmt]))
+    return ElseBody{
+        block: ast::Block{ stmts: stmts, start: first.start, end: p.last_end(), .. },
+        braced: false,
+    }
+}
+
+/// Makes `lhs op rhs`, reporting an ungrouped bitwise operator beside a different one.
+pub fn (p: mut Parser)->binary(
+    op: BinOp,
+    op_tok: Token,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+) ast::ExprRef {
+    let start: u32 = p.arena.expr(lhs).start
+    let end: u32 = p.arena.expr(rhs).end
+    let ch: ?Chain = p.chain
+    if ch != null && ch.node == lhs && op.is_bitwise() && !is_binary(rhs, p.arena) {
+        let saved: ?Chain = mem::replace(mut p.chain, null)
+        if saved == null {
+            panic("missing bitwise chain")
+        }
+        var chain: Chain = own saved
+        let node: ast::ExprRef = p->new_expr(start, end, ast::ExprKind.Bad)
+        chain.operands->push(rhs)
+        chain.ops->push(op)
+        chain.node = node
+        let fix: String = p.chain_fix(chain.operands, chain.ops)
+        p.diags.items[chain.diag].fix = own fix
+        p.chain = own chain
+        return node
+    }
+    if op != BinOp.Default && op.is_bitwise() {
+        let node: ?ast::ExprRef = p->mixed_chain(op, op_tok, lhs, rhs)
+        if node != null {
+            return node
+        }
+    }
+    if op != BinOp.Default && p->mixed_bitwise(op, op_tok, lhs, rhs) {
+        return p->new_expr(start, end, ast::ExprKind.Bad)
+    }
+    return p->new_expr(
+        start,
+        end,
+        ast::ExprKind.Binary{ op: op, op_start: op_tok.start, lhs: lhs, rhs: rhs, catch: false },
+    )
+}
+
+fn (p: mut Parser)->mixed_bitwise(op: BinOp, op_tok: Token, l: ast::ExprRef, r: ast::ExprRef) bool {
+    if !op.is_bitwise() {
+        let first: ast::ExprRef
+        if is_bitwise(l, p.arena) {
+            first = l
+        } else if is_bitwise(r, p.arena) {
+            first = r
+        } else {
+            return false
+        }
+        let k: ast::ExprKind = p.arena.expr(first).kind
+        match k {
+            ast::ExprKind.Binary => {
+                let code: String = "${p.grouped(l, is_bitwise(l, p.arena))} ${op.symbol()} ${p.grouped(r, is_bitwise(r, p.arena))}"
+                let message: String = "`${k.op.symbol()}` beside `${op.symbol()}` needs parentheses"
+                p->report_edit(
+                    k.op_start,
+                    "mixed-bitwise",
+                    message,
+                    [p.arena.expr(l).start, p.arena.expr(r).end],
+                    code,
+                    "",
+                )
+            }
+            _ => panic("bitwise expression is not binary")
+        }
+        return true
+    }
+    let l_op: ?BinOp = binary_op(l, p.arena)
+    let r_op: ?BinOp = binary_op(r, p.arena)
+    let l_mixed: bool = l_op != null && l_op != op
+    let r_mixed: bool = r_op != null && r_op != op
+    if !l_mixed && !r_mixed {
+        return false
+    }
+    let g: Groupings = p.groupings(op.symbol(), l, r, l_mixed, r_mixed)
+    p->report(
+        op_tok.start,
+        "mixed-bitwise",
+        "`${op.symbol()}` beside ${g.beside} needs parentheses",
+        "write `${g.whole}` or `${g.near}`",
+    )
+    return true
+}
+
+fn (p: mut Parser)->mixed_chain(
+    op: BinOp,
+    op_tok: Token,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+) ?ast::ExprRef {
+    let left: ?bool = mixes(l, op, p.arena)
+    if left == null {
+        return null
+    }
+    if !left {
+        let right: ?bool = mixes(r, op, p.arena)
+        if right == null || !right {
+            return null
+        }
+    }
+    var operands = List<ast::ExprRef>.new()
+    var ops = List<BinOp>.new()
+    if !p.flatten(l, mut operands, mut ops) {
+        return null
+    }
+    ops->push(op)
+    if !p.flatten(r, mut operands, mut ops) {
+        return null
+    }
+    var mixed = false
+    for o in ops {
+        if o != op {
+            mixed = true
+            break
+        }
+    }
+    if !mixed {
+        return null
+    }
+    let left_op: ?BinOp = binary_op(l, p.arena)
+    let first: BinOp
+    let second: BinOp
+    let at: u32
+    if left_op != null && left_op.is_bitwise() && left_op != op {
+        first = op
+        second = left_op
+        at = op_tok.start
+    } else {
+        let right: ast::ExprKind = p.arena.expr(r).kind
+        match right {
+            ast::ExprKind.Binary => {
+                first = right.op
+                second = op
+                at = right.op_start
+            }
+            _ => panic("missing mixed bitwise expression")
+        }
+    }
+    let k: usize = p.diags.items.len()
+    let fix: String = p.chain_fix(operands, ops)
+    p->report(
+        at,
+        "mixed-bitwise",
+        "`${first.symbol()}` beside `${second.symbol()}` needs parentheses",
+        fix,
+    )
+    let node: ast::ExprRef = p->new_expr(
+        p.arena.expr(l).start,
+        p.arena.expr(r).end,
+        ast::ExprKind.Bad,
+    )
+    p.chain = Chain{ diag: k, node: node, operands: own operands, ops: own ops }
+    return node
+}
+
+fn mixes(e: ast::ExprRef, op: BinOp, arena: ast::Arena) ?bool {
+    var mixed = false
+    var x: ast::ExprRef = e
+    for {
+        let b: ast::ExprKind = arena.expr(x).kind
+        match b {
+            ast::ExprKind.Binary => {
+                if !b.op.is_bitwise() {
+                    return null
+                }
+                let right: ?bool = mixes(b.rhs, op, arena)
+                if right == null {
+                    return null
+                }
+                mixed = right || mixed || b.op != op
+                x = b.lhs
+            }
+            _ => return mixed
+        }
+    }
+}
+
+/// Collects the operands and operators of a bitwise chain in source order.
+pub fn (p: Parser).flatten(
+    e: ast::ExprRef,
+    operands: mut List<ast::ExprRef>,
+    ops: mut List<BinOp>,
+) bool {
+    let b: ast::ExprKind = p.arena.expr(e).kind
+    match b {
+        ast::ExprKind.Binary => {
+            if !b.op.is_bitwise() || !p.flatten(b.lhs, mut operands, mut ops) {
+                return false
+            }
+            ops->push(b.op)
+            return p.flatten(b.rhs, mut operands, mut ops)
+        }
+        _ => {
+            operands->push(e)
+            return true
+        }
+    }
+}
+
+fn (p: Parser).chain_fix(operands: []ast::ExprRef, ops: []BinOp) String {
+    var left: String = p.source(operands[0]).clone()
+    for k, o in ops {
+        if k > 0 && ops[k - 1] != o {
+            left = "(${left})"
+        }
+        left->append(" ${o.symbol()} ${p.source(operands[k + 1])}")
+    }
+    var right: String = p.source(operands[operands.len() - 1]).clone()
+    var k: usize = ops.len()
+    for k > 0 {
+        k -= 1
+        if k + 1 < ops.len() && ops[k + 1] != ops[k] {
+            right = "(${right})"
+        }
+        right = "${p.source(operands[k])} ${ops[k].symbol()} ${right}"
+    }
+    let c_way: ?String = p.c_grouped(operands, ops, 3)
+    if c_way == null || c_way == left {
+        return "write `${left}` or `${right}`"
+    }
+    return "write `${left}` or `${c_way}`"
+}
+
+fn bitwise_level(o: BinOp) u8 {
+    match o {
+        BinOp.BitOr => return 3
+        BinOp.BitXor => return 2
+        BinOp.BitAnd => return 1
+        _ => return 0
+    }
+}
+
+fn (p: Parser).c_grouped(operands: []ast::ExprRef, ops: []BinOp, level: u8) ?String {
+    if ops.len() == 0 {
+        return p.source(operands[0]).clone()
+    }
+    var splits = false
+    for o in ops {
+        splits = splits || bitwise_level(o) == level
+    }
+    if !splits {
+        return p.c_grouped(operands, ops, level - 1)
+    }
+    var out = ""
+    var from: usize = 0
+    var joined: ?BinOp = null
+    for k in 0..=ops.len() {
+        if k < ops.len() && bitwise_level(ops[k]) != level {
+            continue
+        }
+        let part: ?String = p.c_grouped(
+            operands[from..<(k + 1)],
+            ops[from..<k],
+            level - math::min(level, u8(1)),
+        )
+        if part == null {
+            return null
+        }
+        if k > from {
+            out->append("(${part})")
+        } else {
+            out->append(part)
+        }
+        if k < ops.len() {
+            if joined != null && joined != ops[k] {
+                return null
+            }
+            joined = ops[k]
+            out->append(" ${ops[k].symbol()} ")
+        }
+        from = k + 1
+    }
+    return out
+}
+
+fn (p: Parser).grouped(e: ast::ExprRef, paren: bool) String {
+    if paren {
+        return "(${p.source(e)})"
+    }
+    return p.source(e).clone()
+}
+
+pub fn is_bitwise(e: ast::ExprRef, arena: ast::Arena) bool {
+    let op: ?BinOp = binary_op(e, arena)
+    return op != null && op.is_bitwise()
+}
+
+fn binary_op(e: ast::ExprRef, arena: ast::Arena) ?BinOp {
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Binary => return k.op
+        _ => return null
+    }
+}
+
+fn is_binary(e: ast::ExprRef, arena: ast::Arena) bool {
+    return binary_op(e, arena) != null
+}
+
+/// Reads an expression and reports a range used outside a range position.
+pub fn (p: mut Parser)->parse_expr(io: std::Io) ast::ExprRef!Error {
+    let e: ast::ExprRef = try p->parse_default(io)
+    if p->peek().tag == Tag.Question && p.ternary_ahead() {
+        return try p->ternary(e, io)
+    }
+    let op: Token = p->peek()
+    if !is_range(op.tag) {
+        return e
+    }
+    if op.tag == Tag.DotDot && p.text(op).len() == 3 && p.spreads != null {
+        let next: Tag = p.peek_at(1).tag
+        if next == Tag.Rparen || next == Tag.Comma {
+            let dots: Token = p->advance()
+            let spreads: mut ?List<Spread> = mut p.spreads
+            if spreads != null {
+                spreads->push(Spread{ arg: e, dots: dots })
+                return e
+            }
+        }
+    }
+    p->advance()
+    let end: ast::ExprRef = try p->parse_default(io)
+    let start: u32 = p.arena.expr(e).start
+    let stop: u32 = p.arena.expr(end).end
+    if p->range_draw(e, op, end) {
+        return p->new_expr(start, stop, ast::ExprKind.Bad)
+    }
+    let close: Token = p->peek()
+    let dot: usize = p.token_after(p.pos)
+    let reversed: bool = (
+        close.tag == Tag.Rparen
+        && p.tokens[dot].tag == Tag.Dot
+        && p.is_word(p.tokens[p.token_after(dot)], "reversed")
+    )
+    let symbol: String
+    if op.tag == Tag.DotDot {
+        symbol = "..<"
+    } else {
+        symbol = p.text(op).clone()
+    }
+    let bounds: String = "${p.bound_text(e)}${symbol}${p.bound_text(end)}"
+    let fix: String
+    if reversed {
+        fix = "to count, write `for i in (${bounds}).reversed() {`"
+    } else {
+        fix = "to count, write `for i in ${bounds} {`"
+    }
+    p->report(
+        start,
+        "range-value",
+        "a range is not a value: it is written only after `in`, in a `for`",
+        fix,
+    )
+    p->pattern_range(e, op, end)
+    return p->new_expr(start, stop, ast::ExprKind.Bad)
+}
+
+/// Whether the next two tokens are adjacent `?`s.
+pub fn (p: mut Parser)->at_default() bool {
+    let first: Token = p->peek()
+    return p->at_pair(first, Tag.Question)
+}
+
+fn (p: mut Parser)->at_pair(first: Token, tag: Tag) bool {
+    if first.tag != tag {
+        return false
+    }
+    let next: Token = p->peek_next()
+    return next.tag == tag && next.start == first.end
+}
+
+/// Reads `??` at the loosest precedence and reports any ungrouped neighboring operators.
+pub fn (p: mut Parser)->parse_default(io: std::Io) ast::ExprRef!Error {
+    let lhs: ast::ExprRef = try p->parse_or(io)
+    let next: Token = p->peek()
+    if p.is_word(next, "catch") {
+        return try p->catch_default(lhs, io)
+    }
+    if !p->at_default() {
+        return lhs
+    }
+    let op: Token = p->advance()
+    p->advance()
+    if p->peek().tag == Tag.Equal {
+        return try p->default_assign(lhs, op, io)
+    }
+    let bad: ?ast::ExprRef = try p->default_leaves(lhs, op, io)
+    if bad != null {
+        return bad
+    }
+    let start: u32 = p.arena.expr(lhs).start
+    var operands = List<ast::ExprRef>.from([lhs, try p->parse_or(io)])
+    var ops = List<Token>.from([op])
+    for p->at_default() {
+        let next_op: Token = p->advance()
+        ops->push(next_op)
+        p->advance()
+        let left: ast::ExprRef = p->new_expr(
+            start,
+            p.arena.expr(operands[operands.len() - 1]).end,
+            ast::ExprKind.Bad,
+        )
+        let leave: ?ast::ExprRef = try p->default_leaves(left, next_op, io)
+        if leave != null {
+            return leave
+        }
+        operands->push(try p->parse_or(io))
+    }
+    let n: usize = operands.len()
+    if n == 2 {
+        let e: ast::ExprRef = p->binary(BinOp.Default, op, lhs, operands[1])
+        if p->mixed_default(op, lhs, operands[1]) {
+            return p->new_expr(start, p.arena.expr(e).end, ast::ExprKind.Bad)
+        }
+        return e
+    }
+    var e: ast::ExprRef = operands[n - 1]
+    var fix: String = p.source(e).clone()
+    var k: usize = n - 1
+    for k > 0 {
+        k -= 1
+        let x: ast::ExprRef = operands[k]
+        if k + 2 < n {
+            fix = "${p.source(x)} ?? (${fix})"
+        } else {
+            fix = "${p.source(x)} ?? ${fix}"
+        }
+        e = p->binary(BinOp.Default, ops[k], x, e)
+    }
+    p->report_edit(
+        ops[1].start,
+        "mixed-default",
+        "`??` beside `??` needs parentheses",
+        [start, p.arena.expr(operands[n - 1]).end],
+        fix,
+        "",
+    )
+    return e
+}
+
+fn (p: mut Parser)->mixed_default(op: Token, l: ast::ExprRef, r: ast::ExprRef) bool {
+    let l_mixed: bool = is_binary(l, p.arena)
+    let r_mixed: bool = is_binary(r, p.arena)
+    if !l_mixed && !r_mixed {
+        return false
+    }
+    let g: Groupings = p.groupings("??", l, r, l_mixed, r_mixed)
+    p->report(
+        op.start,
+        "mixed-default",
+        "`??` beside ${g.beside} needs parentheses",
+        "write `${g.near}` or `${g.whole}`",
+    )
+    return true
+}
+
+fn (p: Parser).groupings(
+    symbol: String,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+    l_mixed: bool,
+    r_mixed: bool,
+) Groupings {
+    var near_l: ast::ExprRef = l
+    var l_op: ?BinOp = null
+    if l_mixed {
+        for {
+            let k: ast::ExprKind = p.arena.expr(near_l).kind
+            match k {
+                ast::ExprKind.Binary => {
+                    l_op = k.op
+                    near_l = k.rhs
+                }
+                _ => break
+            }
+        }
+    }
+    var near_r: ast::ExprRef = r
+    var r_op: ?BinOp = null
+    if r_mixed {
+        for {
+            let k: ast::ExprKind = p.arena.expr(near_r).kind
+            match k {
+                ast::ExprKind.Binary => {
+                    r_op = k.op
+                    near_r = k.lhs
+                }
+                _ => break
+            }
+        }
+    }
+    let text: String = p.src.text
+    let prefix: String = text[usize(p.arena.expr(l).start)..<usize(p.arena.expr(near_l).start)]
+    let suffix: String = text[usize(p.arena.expr(near_r).end)..<usize(p.arena.expr(r).end)]
+    let beside: String
+    if l_op != null && r_op != null && l_op != r_op {
+        beside = "`${l_op.symbol()}` and `${r_op.symbol()}`"
+    } else if l_op != null {
+        beside = "`${l_op.symbol()}`"
+    } else if r_op != null {
+        beside = "`${r_op.symbol()}`"
+    } else {
+        panic("missing neighboring operator")
+    }
+    return Groupings{
+        near: "${prefix}(${p.source(near_l)} ${symbol} ${p.source(near_r)})${suffix}",
+        whole: "${p.grouped(l, l_mixed)} ${symbol} ${p.grouped(r, r_mixed)}",
+        beside: own beside,
+    }
+}
+
+fn is_lock_open(x: String) bool {
+    let paren: ?usize = x.index_of("(")
+    if paren == null {
+        return false
+    }
+    let callee: String = x[0..<paren]
+    for name in LOCK_OPEN_NAMES {
+        if callee == name || callee.ends_with("::${name}") {
+            return true
+        }
+    }
+    return false
+}
+
+/// Reads Zig's `catch` as a default or reports its non-value form.
+pub fn (p: mut Parser)->catch_default(lhs: ast::ExprRef, io: std::Io) ast::ExprRef!Error {
+    let op: Token = p->advance()
+    if !starts_value(p->peek().tag) {
+        let into: ?Into = p.into
+        let kw: String
+        let name: String
+        if into != null && into.value_start == p.arena.expr(lhs).start && into.keyword != null {
+            kw = into.keyword.clone()
+            name = into.name.clone()
+        } else {
+            kw = "let"
+            name = "r"
+        }
+        let x: String = p.source(lhs)
+        let message: String = "there is no `catch`: a result's error is passed up with `try`, or tested where the result is bound"
+        let fix: String
+        if is_lock_open(x) {
+            fix = "hold the lock by a block around the lines that need it, `hold try ${x} { … }`, which passes its error up, as `std::IoError.TimedOut` while another holds it through `io.within(0s)`; or, to choose what runs then, bind it and test its error, `${kw} ${name} = ${x}`, `if ${name}.error != null { … }`, whose block leaves, then hold it on the line after the test, `hold own ${name} { … }`"
+        } else {
+            fix = "pass it up, as in `${kw} ${name} = try ${x}`; or bind the result and test its error, as in `${kw} ${name} = ${x}`, then `if ${name}.error != null { … }`"
+        }
+        p->report(op.start, "catch", message, fix)
+        return Error.Syntax
+    }
+    let rhs: ast::ExprRef = try p->parse_or(io)
+    let e: ast::ExprRef = p->binary(BinOp.Default, op, lhs, rhs)
+    let kind: mut ast::ExprKind = mut p.arena->expr(e).kind
+    match kind {
+        ast::ExprKind.Binary => kind.catch = true
+        _ => {}
+    }
+    return e
+}
+
+fn (p: mut Parser)->default_leaves(lhs: ast::ExprRef, op: Token, io: std::Io) ?ast::ExprRef!Error {
+    let kw: Token = p->peek()
+    match kw.tag {
+        Tag.KwReturn, Tag.KwBreak, Tag.KwContinue, Tag.KwPanic => {}
+        _ => return null
+    }
+    try p->inner_stmt(io)
+    let end: u32 = p.last_end()
+    let message: String = "`??` gives a value to use when the left side is null, and can't leave: `${p.text(kw)}` is a statement"
+    let lines: String = "        ${diag::quote(p.src.text[usize(kw.start)..<usize(end)])}\n"
+    p->report_guard(op.start, "default-leave", message, lhs, lines, GuardAt.Value, "")
+    return p->new_expr(p.arena.expr(lhs).start, end, ast::ExprKind.Bad)
+}
+
+/// Reports a foreign unwrap word and suggests a default or a test for null.
+pub fn (p: mut Parser)->no_unwrap_word(
+    value: ast::ExprRef,
+    kw: Token,
+    code: String,
+    head: String,
+    body: ast::Block,
+    braced: bool,
+    at: GuardAt,
+) {
+    let stmts: []ast::Stmt = p.arena.stmts(body.stmts)
+    let statement: bool = at == GuardAt.Statement
+    let call: bool = is_call(value, p.arena)
+    if stmts.len() == 1 {
+        let stmt: ast::Stmt = stmts[0]
+        match stmt {
+            ast::Stmt.Expr => {
+                if !(is_call(stmt.value, p.arena) && (braced || statement)) {
+                    let default: String = "${p.default_side(value)} ?? ${p.default_side(stmt.value)}"
+                    let message: String = "${head}: `??` gives what to use when an optional is null"
+                    let fix: String
+                    if statement {
+                        fix = "to keep the value, bind it: `let y = ${default}`"
+                    } else {
+                        fix = "write `${default}`"
+                    }
+                    p->report(kw.start, code, message, fix)
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    if statement && stmts.len() == 0 {
+        let message: String = "${head}, and the empty block after it does nothing"
+        let fix: String
+        if call {
+            fix = "write `${p.source(value)}` on a line of its own: a result may be dropped without a word"
+        } else {
+            fix = "remove the line"
+        }
+        p->report(kw.start, code, message, fix)
+        return
+    }
+    var leaves = false
+    if stmts.len() > 0 {
+        match stmts[stmts.len() - 1] {
+            ast::Stmt.Ret, ast::Stmt.Break, ast::Stmt.Continue, ast::Stmt.Panic => leaves = true
+            _ => {}
+        }
+    }
+    let lines: String = p.guard_lines(body, braced)
+    if leaves {
+        let message: String = "${head}: an optional is unwrapped by a test for null, in an `if` whose block leaves"
+        p->report_guard(kw.start, code, message, value, lines, at, "")
+        return
+    }
+    if statement {
+        let message: String = "${head}: an `if` tests an optional for null"
+        p->report_guard(kw.start, code, message, value, lines, at, "")
+        return
+    }
+    let message: String = "${head}: `??` gives a value to use when an optional is null, and a test for null in an `if` whose block leaves unwraps it"
+    let lead: String = "give a default, as in `${p.default_side(value)} ?? …`; or "
+    p->report_guard(kw.start, code, message, value, "${lines}        return …\n", at, lead)
+}
+
+/// Quotes a side of `??`, adding parentheses around a neighboring binary expression.
+pub fn (p: Parser).default_side(e: ast::ExprRef) String {
+    let x: String = diag::quote(p.source(e))
+    if is_binary(e, p.arena) {
+        return "(${x})"
+    }
+    return x
+}
+
+/// Reports an unwrapping habit, with the lines of an `if` that tests for null.
+pub fn (p: mut Parser)->report_guard(
+    offset: u32,
+    code: String,
+    message: String,
+    value: ast::ExprRef,
+    lines: String,
+    at: GuardAt,
+    lead: String,
+) {
+    let g: ast::Unwrap = p.guard_words(message, value, lines, at, lead)
+    p.diags->add_detail(p.src, offset, code.clone(), own g.message, own g.fix, own g.detail)
+}
+
+/// The same message, fix and detail as a guard report, for later checking.
+pub fn (p: Parser).guard_words(
+    message: String,
+    value: ast::ExprRef,
+    lines: String,
+    at: GuardAt,
+    lead: String,
+) ast::Unwrap {
+    let x: String = diag::quote(p.source(value))
+    let into: ?Into = p.into
+    let fix: String
+    let detail: String
+    if at == GuardAt.Statement {
+        fix = "test it in an `if` on lines of their own:"
+        detail = "    if ${x} == null {\n${lines}    }\n"
+    } else if at == GuardAt.Value && into != null && into.value_start == p.arena.expr(value).start {
+        let keyword: ?String = into.keyword
+        if keyword != null {
+            fix = "bind the optional, and leave in an `if` on lines of their own; after it, `${into.name}` is never null:"
+            let t: ?String = into.type_text
+            let typed: String
+            if t != null && !t.contains("!") {
+                typed = ": ?${t}"
+            } else {
+                typed = ""
+            }
+            detail = "    ${keyword} ${into.name}${typed} = ${x}\n    if ${into.name} == null {\n${lines}    }\n"
+        } else {
+            fix = "bind the optional, leave in an `if` on lines of their own, then assign what it holds:"
+            detail = "    let y = ${x}\n    if y == null {\n${lines}    }\n    ${into.name} ${into.symbol} y\n"
+        }
+    } else {
+        fix = "bind it with `let` first, and test the name in an `if` on lines of their own, as in:"
+        detail = "    let y = ${x}\n    if y == null {\n${lines}    }\n"
+    }
+    return ast::Unwrap{ message: message.clone(), fix: "${lead}${fix}", detail: own detail }
+}
+
+fn (p: Parser).guard_lines(body: ast::Block, braced: bool) String {
+    var from: u32 = body.start
+    if braced {
+        from += 1
+    }
+    let inside: String = diag::quote(p.src.text[usize(from)..<usize(body.end)])
+    var base: usize = inside.len()
+    var first = true
+    for line in inside.split("\n") {
+        if first {
+            first = false
+            continue
+        }
+        let indent: usize = guard_indent(line)
+        if guard_line_end(line) > indent {
+            base = math::min(base, indent)
+        }
+    }
+    var out = ""
+    first = true
+    for line in inside.split("\n") {
+        let was_first: bool = first
+        first = false
+        let indent: usize = guard_indent(line)
+        let end: usize = guard_line_end(line)
+        if end <= indent {
+            continue
+        }
+        let at: usize
+        if was_first {
+            at = indent
+        } else {
+            at = math::min(indent, base)
+        }
+        out->append("        ${line[at..<end]}\n")
+    }
+    return out
+}
+
+fn guard_indent(line: String) usize {
+    var i: usize = 0
+    for i < line.len() && line[i] == ' ' {
+        i += 1
+    }
+    return i
+}
+
+fn guard_line_end(line: String) usize {
+    var end: usize = line.len()
+    for end > 0 {
+        let b: u8 = line[end - 1]
+        if b != ' ' && b != '\t' && b != '\r' {
+            break
+        }
+        end -= 1
+    }
+    return end
+}
+
+/// Reports an unparenthesized `??` as a bound of a range.
+pub fn (p: mut Parser)->default_bound(start: ast::ExprRef, op: Token, end: ast::ExprRef) {
+    let at: ast::ExprRef
+    if is_default(start, p.arena) {
+        at = start
+    } else if is_default(end, p.arena) {
+        at = end
+    } else {
+        return
+    }
+    let symbol: String
+    if op.tag == Tag.DotDot {
+        symbol = "..<"
+    } else {
+        symbol = p.text(op).clone()
+    }
+    let k: ast::ExprKind = p.arena.expr(at).kind
+    match k {
+        ast::ExprKind.Binary => {
+            let code: String = "${p.bound_text(start)}${symbol}${p.bound_text(end)}"
+            p->report_edit(
+                k.op_start,
+                "mixed-default",
+                "`??` beside `${symbol}` needs parentheses",
+                [p.arena.expr(start).start, p.arena.expr(end).end],
+                code,
+                "",
+            )
+        }
+        _ => panic("default expression is not binary")
+    }
+}
+
+/// Copies a bound with the grouping it needs in a range.
+pub fn (p: Parser).bound_text(e: ast::ExprRef) String {
+    return range_bound_text(p.src.text, e, p.arena)
+}
+
+fn is_default(e: ast::ExprRef, arena: ast::Arena) bool {
+    return binary_op(e, arena) == BinOp.Default
+}
+
+fn (p: mut Parser)->default_assign(
+    target: ast::ExprRef,
+    op: Token,
+    io: std::Io,
+) ast::ExprRef!Error {
+    p->advance()
+    let value: ast::ExprRef = try p->parse_default(io)
+    let x: String = p.source(target)
+    let detail: String = "    if ${x} == null {\n        ${x} = ${p.source(value)}\n    }\n"
+    p.diags->add_detail(
+        p.src,
+        op.start,
+        "default-assign",
+        "there is no `??=`: an `if` assigns a value where it is null",
+        "write the test and the assignment on lines of their own:",
+        own detail,
+    )
+    return p->new_expr(p.arena.expr(target).start, p.arena.expr(value).end, ast::ExprKind.Bad)
+}
+
+fn is_and(e: ast::ExprRef, arena: ast::Arena) bool {
+    return binary_op(e, arena) == BinOp.And
+}
+
+fn (p: mut Parser)->parse_or(io: std::Io) ast::ExprRef!Error {
+    var lhs: ast::ExprRef = try p->parse_and(io)
+    for {
+        let t: Token = p->peek()
+        let token: ?BinOp = BinOp.from_token(ast::Group.Or, t.tag)
+        let op: BinOp
+        if token != null {
+            op = token
+        } else {
+            if !p.is_word(t, "or") {
+                break
+            }
+            p->report_edit(
+                t.start,
+                "word-operator",
+                "`or` is not an operator",
+                [t.start, t.end],
+                BinOp.Or.symbol(),
+                "",
+            )
+            op = BinOp.Or
+        }
+        p->advance()
+        let rhs: ast::ExprRef = try p->parse_and(io)
+        let l: bool = is_and(lhs, p.arena)
+        let r: bool = is_and(rhs, p.arena)
+        if l || r {
+            let code: String = "${p.grouped(lhs, l)} || ${p.grouped(rhs, r)}"
+            p->report_edit(
+                t.start,
+                "mixed-and-or",
+                "`&&` beside `||` needs parentheses",
+                [p.arena.expr(lhs).start, p.arena.expr(rhs).end],
+                code,
+                "",
+            )
+        }
+        lhs = p->binary(op, t, lhs, rhs)
+    }
+    return lhs
+}
+
+fn (p: mut Parser)->parse_and(io: std::Io) ast::ExprRef!Error {
+    var lhs: ast::ExprRef = try p->parse_comparison(io)
+    for {
+        let t: Token = p->peek()
+        let token: ?BinOp = BinOp.from_token(ast::Group.And, t.tag)
+        let op: BinOp
+        if token != null {
+            op = token
+        } else {
+            if !p.is_word(t, "and") {
+                break
+            }
+            p->report_edit(
+                t.start,
+                "word-operator",
+                "`and` is not an operator",
+                [t.start, t.end],
+                BinOp.And.symbol(),
+                "",
+            )
+            op = BinOp.And
+        }
+        p->advance()
+        let rhs: ast::ExprRef = try p->parse_comparison(io)
+        lhs = p->binary(op, t, lhs, rhs)
+    }
+    return lhs
+}
+
+fn (p: mut Parser)->parse_comparison(io: std::Io) ast::ExprRef!Error {
+    let lhs: ast::ExprRef = try p->parse_bitwise(io)
+    let op_tok: Token = p->peek()
+    let op: ?BinOp = BinOp.from_token(ast::Group.Comparison, op_tok.tag)
+    if op == null {
+        return lhs
+    }
+    p->advance()
+    let after: Token = p->peek()
+    if (op == BinOp.Eq || op == BinOp.Ne) && after.tag == Tag.Equal && after.start == op_tok.end {
+        let extra: Token = p->advance()
+        let symbol: String = op.symbol()
+        p->report_edit(
+            op_tok.start,
+            "strict-equal",
+            "there is no `${symbol}=`: `${symbol}` compares two values of one type, and never converts either",
+            [op_tok.start, extra.end],
+            symbol,
+            "",
+        )
+    }
+    if op_tok.tag == Tag.Less && after.tag == Tag.Minus && after.start == op_tok.end {
+        p->advance()
+        let value: ast::ExprRef = try p->parse_bitwise(io)
+        let fix: String = "write `if ${p.source(lhs)}.send(${p.source(value)}, io).error != null { … }`, where `${p.source(lhs)}` is a `std::Sender`, as the `sender` of a `std::Channel`, and the block handles a channel no task receives from"
+        p->report(
+            op_tok.start,
+            "channel-arrow",
+            "there is no `<-`: a value is sent with `send(x, io)` on a channel's sender, which waits while the channel is full",
+            fix,
+        )
+        return p->new_expr(p.arena.expr(lhs).start, p.arena.expr(value).end, ast::ExprKind.Bad)
+    }
+    let rhs: ast::ExprRef = try p->parse_bitwise(io)
+    let second: Token = p->peek()
+    if BinOp.from_token(ast::Group.Comparison, second.tag) == null {
+        return p->binary(op, op_tok, lhs, rhs)
+    }
+    var fix = "${p.source(lhs)} ${op.symbol()} ${p.source(rhs)}"
+    var prev: ast::ExprRef = rhs
+    for {
+        let next_op: ?BinOp = BinOp.from_token(ast::Group.Comparison, p->peek().tag)
+        if next_op == null {
+            break
+        }
+        p->advance()
+        let next: ast::ExprRef = try p->parse_bitwise(io)
+        fix->append(" && ${p.source(prev)} ${next_op.symbol()} ${p.source(next)}")
+        prev = next
+    }
+    let span: [2]u32 = [p.arena.expr(lhs).start, p.arena.expr(prev).end]
+    p->report_edit(second.start, "chained-comparison", "comparisons don't chain", span, fix, "")
+    return p->new_expr(span[0], span[1], ast::ExprKind.Bad)
+}
+
+fn (p: mut Parser)->parse_bitwise(io: std::Io) ast::ExprRef!Error {
+    var lhs: ast::ExprRef = try p->parse_additive(io)
+    for {
+        let t: Token = p->peek()
+        let token: ?BinOp = BinOp.from_token(ast::Group.Bitwise, t.tag)
+        let op: BinOp
+        if token != null {
+            op = token
+        } else if p->at_pair(t, Tag.Greater) {
+            op = BinOp.Shr
+        } else {
+            break
+        }
+        if op == BinOp.BitOr && p.in_pattern {
+            break
+        }
+        p->advance()
+        if op == BinOp.Shr {
+            p->advance()
+        }
+        let rhs: ast::ExprRef = try p->parse_additive(io)
+        lhs = p->binary(op, t, lhs, rhs)
+    }
+    return lhs
+}
+
+fn (p: mut Parser)->parse_additive(io: std::Io) ast::ExprRef!Error {
+    var lhs: ast::ExprRef = try p->parse_multiplicative(io)
+    for {
+        let t: Token = p->peek()
+        let op: ?BinOp = BinOp.from_token(ast::Group.Additive, t.tag)
+        if op == null {
+            return lhs
+        }
+        p->advance()
+        let rhs: ast::ExprRef = try p->parse_multiplicative(io)
+        lhs = p->binary(op, t, lhs, rhs)
+    }
+}
+
+fn (p: mut Parser)->parse_multiplicative(io: std::Io) ast::ExprRef!Error {
+    var lhs: ast::ExprRef = try p->parse_unary(io)
+    for {
+        let t: Token = p->peek()
+        let op: ?BinOp = BinOp.from_token(ast::Group.Multiplicative, t.tag)
+        if op == null {
+            return lhs
+        }
+        p->advance()
+        let rhs: ast::ExprRef = try p->parse_unary(io)
+        lhs = p->binary(op, t, lhs, rhs)
+    }
+}
+
+/// Tokens that can get the line-continuation hint in place of an operand.
+pub fn is_binary_operator(tag: Tag) bool {
+    match tag {
+        Tag.Minus, Tag.Pipe => return false
+        Tag.StarStar => return true
+        _ => return BinOp.from_token(null, tag) != null
+    }
+}
+
+pub fn starts_operand(t: Token) bool {
+    match t.tag {
+        Tag.Ident,
+        Tag.Int,
+        Tag.Float,
+        Tag.String,
+        Tag.ForeignString,
+        Tag.Char,
+        Tag.KwTrue,
+        Tag.KwFalse,
+        Tag.KwNull,
+        Tag.KwIf,
+        Tag.KwMatch,
+        Tag.KwTry,
+        Tag.Lparen,
+        Tag.Bang,
+        Tag.Tilde,
+        Tag.Minus,
+        Tag.Dot,
+        Tag.Ellipsis => return true
+        _ => return false
+    }
+}

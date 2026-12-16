@@ -1,0 +1,1130 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+
+test "an expression on one line" {
+    testing::expect(one_line("f(a, \"x  y\")") == "f(a, \"x  y\")")
+    testing::expect(
+        one_line(
+            "total(\n    Point{\n        x: 1,\n        y: 2,\n    },\n    [\n        1, // one\n        2,\n    ],\n    a\n        + b,\n)",
+        )
+        == "total(Point{ x: 1, y: 2 }, [1, 2], a + b)",
+    )
+    testing::expect(
+        one_line("xs->sort_by(fn(a: u32, b: u32) bool {\n        return a > b\n    })")
+        == "xs->sort_by(fn(a: u32, b: u32) bool { return a > b })",
+    )
+    testing::expect(
+        one_line(
+            "apply(1, fn(x: u32) u32 {\n    return f(\n        x,\n        Point{\n            x: 1,\n        },\n    )\n})",
+        )
+        == "apply(1, fn(x: u32) u32 { return f(x, Point{ x: 1 }) })",
+    )
+    testing::expect(
+        one_line(
+            "apply(1, fn(x: u32) u32 {\n    let y = x + 1 // one\n    return y\n})\n+ g(\"{ a\\n b }\")",
+        )
+        == "apply(1, fn(x: u32) u32 { … }) + g(\"{ a\\n b }\")",
+    )
+}
+
+test "format a hand-built function tree" {
+    var arena = ast::Arena.new()
+    let param = ast::Param{
+        name: ast::Name.span(7, 8),
+        mode: null,
+        type_name: ast::Name.span(9, 11),
+    }
+    let name: ast::ExprRef = arena->add_expr(
+        ast::Expr{
+            start: 23,
+            end: 24,
+            kind: ast::ExprKind.Name{ text: diag::Spelling.span(23, 24) },
+        },
+    )
+    let body: ast::Stmts = arena->add_stmts(
+        List<ast::Stmt>.from([ast::Stmt.Ret{ value: ast::Return{ start: 16, value: name, .. } }]),
+    )
+    let fun = ast::Fn{
+        start: 0,
+        name: ast::Name.span(3, 5),
+        params: List<ast::Param>.from([param]),
+        ret: ast::Name.span(13, 15),
+        body: body,
+        end: 25,
+        ..
+    }
+    let tree = ast::File{
+        arena: own arena,
+        imports: List<ast::Import>.new(),
+        decls: List<ast::Decl>.from([ast::Decl.Func{ value: own fun }]),
+        ..
+    }
+    var src = diag::Source.init("t.kova", "fn id( x:u8) u8{return x}")
+    let shown: String!FormatError = format(mut src, tree)
+    testing::expect(shown.error == null)
+    if shown.error == null {
+        testing::expect(shown == "fn id(x: u8) u8 {\n    return x\n}\n")
+    }
+}
+
+test "format and compare a field chain 100000 links deep" {
+    var arena = ast::Arena.new()
+    var e: ast::ExprRef = arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 1) } },
+    )
+    for i in 0..<100000 {
+        let end = u32((i + 1) * 2 + 1)
+        e = arena->add_expr(
+            ast::Expr{
+                start: 0,
+                end: end,
+                kind: ast::ExprKind.Field{
+                    object: e,
+                    name: ast::Name.span(end - 1, end),
+                    colons: false,
+                    arrow: null,
+                },
+            },
+        )
+    }
+    let same: ast::ExprRef = arena->add_expr(
+        ast::Expr{ start: 0, end: 0, kind: ast::ExprKind.Paren{ value: e } },
+    )
+    let source = "x${".y".repeat(100000)}"
+    let src = diag::Source.init("t.kova", source.clone())
+    var compare = Compare{ .. }
+    compare->expr(e, same)
+    testing::expect(compare->run(arena, arena, CompareText{ before: src, after: src }))
+    var f = Formatter.init(diag::Source.init("t.kova", source.clone()), lexer::tokenize(source))
+    let d: Doc!FormatError = f->expr(arena, e)
+    testing::expect(d.error == null)
+    if d.error == null {
+        testing::expect(f.docs.print(source, d, WIDTH) == source)
+    }
+}
+
+test "format a call nested to the parser depth limit" {
+    var arena = ast::Arena.new()
+    let depth = usize(MAX_DEPTH)
+    var e: ast::ExprRef = arena->add_expr(
+        ast::Expr{
+            start: u32(depth * 2),
+            end: u32(depth * 2 + 1),
+            kind: ast::ExprKind.Name{
+                text: diag::Spelling.span(u32(depth * 2), u32(depth * 2 + 1)),
+            },
+        },
+    )
+    for i in 0..<depth {
+        let start = u32((depth - i - 1) * 2)
+        e = arena->add_expr(
+            ast::Expr{
+                start: start,
+                end: u32(depth * 2 + 2 + i),
+                kind: ast::ExprKind.Call{
+                    callee: ast::Name.span(start, start + 1),
+                    args: arena.operands->add([e]),
+                    type_args: null,
+                },
+            },
+        )
+    }
+    let source = "${"f(".repeat(depth)}x${")".repeat(depth)}"
+    var f = Formatter.init(diag::Source.init("t.kova", source.clone()), lexer::tokenize(source))
+    let d: Doc!FormatError = f->expr(arena, e)
+    testing::expect(d.error == null)
+    if d.error == null {
+        let shown: String = f.docs.print(source, d, WIDTH)
+        testing::expect(
+            shown.count("f(") == depth && shown.count(")") == depth && shown.count("x") == 1,
+        )
+    }
+}
+
+test "format a long run of prefix operators" (io: std::Io) {
+    let ops: String = "!~".repeat(375)
+    expect_format_round_trip(
+        "fn f() {\nreturn ${ops}x.y\n}",
+        "fn f() {\n    return ${ops}x.y\n}\n",
+        io,
+    )
+}
+
+struct FormatTest {
+    file: ast::File,
+    src: diag::Source,
+}
+
+fn parse_format_test(text: String, std_source: bool, io: std::Io) FormatTest {
+    var src = diag::Source.init("t.test.kova", text.clone())
+    src.in_std = std_source
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File!Error
+    if std_source {
+        file = parse_std(mut src, mut diags, io)
+    } else {
+        file = parse(mut src, mut diags, io)
+    }
+    testing::expect(diags.items.len() == 0)
+    if file.error != null {
+        panic("test input did not parse")
+    }
+    return FormatTest{ file: own file, src: own src }
+}
+
+fn test_format(text: String, io: std::Io) String {
+    return test_format_mode(text, false, io)
+}
+
+fn test_format_mode(text: String, std_source: bool, io: std::Io) String {
+    var file: FormatTest = parse_format_test(text, std_source, io)
+    let result: String!FormatError = format(mut file.src, file.file)
+    if result.error != null {
+        panic("test input did not format")
+    }
+    return result
+}
+
+fn expect_format_round_trip(before: String, after: String, io: std::Io) {
+    var file: FormatTest = parse_format_test(before, false, io)
+    let outcome: Outcome = format_checked(mut file.src, file.file, io)
+    match outcome {
+        Outcome.Changed => testing::expect(outcome.src.text == after)
+        _ => panic("expected a changed, checked outcome")
+    }
+}
+
+test "format" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "\n\nimport std :: testing\ntest   \"t\"{\n\n let x:u32=((5))   // five  \n\n\n\ttesting::expect( (x==5) )\n\n}",
+            io,
+        )
+        == "import std::testing\n\ntest \"t\" {\n    let x: u32 = 5  // five\n\n    testing::expect(x == 5)\n}\n",
+    )
+    testing::expect(
+        test_format(
+            "// header\n\nimport a::b\n\n// about c\nimport c\n// about t\ntest \"t\" {\n\n}\n\n\n",
+            io,
+        )
+        == "// header\n\nimport a::b\n// about c\nimport c\n\n// about t\ntest \"t\" {}\n",
+    )
+    testing::expect(
+        test_format("test \"t\" {\n    let x = null == a || null != f(b) || null == null\n}\n", io)
+        == "test \"t\" {\n    let x = a == null || f(b) != null || null == null\n}\n",
+    )
+}
+
+test "comments and blank lines at top-level boundaries" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "import a::b   // import\nconst first:u32=sum(1,2) // first\nconst second:u32=sum(3,4)\n\n// next\nfn main( ){\nreturn\n} // main\n// eof",
+            io,
+        )
+        == "import a::b  // import\n\nconst first: u32 = sum(1, 2)  // first\nconst second: u32 = sum(3, 4)\n\n// next\nfn main() {\n    return\n}  // main\n// eof\n",
+    )
+}
+
+test "a group at the width limit does not see the next top-level item" (io: std::Io) {
+    let argument: String = "x".repeat(73)
+    let first = "const first: u32 = sum(${argument}, 2)"
+    testing::expect(first.len() == usize(WIDTH))
+    let second = "const second: u32 = sum(3, 4)"
+    testing::expect(test_format("${first}  \r\n${second} \t", io) == "${first}\n${second}\n")
+    testing::expect(
+        test_format("${first} \t// trailing \t\r\n \t\r\n// leading \t\r\n${second}", io)
+        == "${first}  // trailing\n\n// leading\n${second}\n",
+    )
+    testing::expect(test_format(first, io) == "${first}\n")
+}
+
+test "format files without top-level items" (io: std::Io) {
+    testing::expect(test_format("", io) == "")
+    testing::expect(test_format(" \t\r\n\r\n   ", io) == "")
+    testing::expect(
+        test_format("\r\n// first \t\r\n \t\r\n// last \t", io) == "// first\n\n// last\n",
+    )
+}
+
+test "formatting a fenced string rebases indentation, not content" (io: std::Io) {
+    let literal = "\"\"\"\r\n\t  kept  \r\n\t\"\"\""
+    let formatted = "const TEXT: String = \"\"\"\r\n      kept  \r\n    \"\"\"\n"
+    testing::expect(test_format("const TEXT:String=${literal}\n", io) == formatted)
+    testing::expect(test_format(formatted, io) == formatted)
+    testing::expect(one_line("f(\n    ${literal},\n)") == "f(${literal})")
+}
+
+test "a nested fenced string keeps each byte through reformatting" (io: std::Io) {
+    let before = "fn text() String {\n if true {\n return \"\"\"\r\n\t  hi\\0  \r\n\r\n \r\n\t \r\n\t\"\"\"\n }\n}\n"
+    let after: String = test_format(before, io)
+    testing::expect(before != after)
+    testing::expect(after.contains("\n            \"\"\"\n"))
+    testing::expect(test_format(after, io) == after)
+    for text in [before.clone(), after.clone()] {
+        let lexed: lexer::Lexed = lexer::tokenize(text)
+        var found = false
+        for t in lexed.tokens {
+            if t.tag != Tag.String {
+                continue
+            }
+            testing::expect(
+                lexer::decode_string(text[usize(t.start)..<usize(t.end)])
+                == lexer::StringLiteral.Bytes{ bytes: "  hi\0  \n\n\n " },
+            )
+            found = true
+            break
+        }
+        testing::expect(found)
+    }
+}
+
+fn (a: FormatTest).same_test_tree(b: FormatTest) bool {
+    return same_file(a.file, b.file, CompareText{ before: a.src, after: b.src })
+}
+
+fn same_test_file(a: String, b: String, io: std::Io) bool {
+    return parse_format_test(a, false, io).same_test_tree(parse_format_test(b, false, io))
+}
+
+test "the guard rejects a change of meaning" (io: std::Io) {
+    let one = "test \"t\" {\n    let x: u32 = (1 + 2) * 3\n}\n"
+    let same = "test \"t\" {\n    let x: u32 = ((1 + 2)) * (3)\n}\n"
+    let other = "test \"t\" {\n    let x: u32 = 1 + 2 * 3\n}\n"
+    testing::expect(same_test_file(one, same, io))
+    testing::expect(!same_test_file(one, other, io))
+    let null_first = "test \"t\" {\n    let x = null != a && b == c\n}\n"
+    testing::expect(
+        same_test_file(null_first, "test \"t\" {\n    let x = a != null && b == c\n}\n", io),
+    )
+    testing::expect(
+        !same_test_file(null_first, "test \"t\" {\n    let x = a != null && c == b\n}\n", io),
+    )
+    testing::expect(
+        !same_test_file(null_first, "test \"t\" {\n    let x = a == null && b == c\n}\n", io),
+    )
+    let x = "// a  \n// b\n"
+    let y = "// a\n  // b"
+    let z = "// b\n// a\n"
+    let cx: List<lexer::Comment> = lexer::tokenize(x).comments.clone()
+    testing::expect(same_comments(x, cx, y, lexer::tokenize(y).comments))
+    testing::expect(!same_comments(x, cx, z, lexer::tokenize(z).comments))
+}
+
+test "the guard treats a trailing comma as layout, and sees the new syntax" (io: std::Io) {
+    let base = "fn f(a: u32, b: u32) u32 {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n"
+    var original: FormatTest = parse_format_test(base, false, io)
+    let indexed: Entry = index_file(original.file, null, original.src)
+    original.file.name_uses = own indexed.uses
+    testing::expect(
+        original.same_test_tree(
+            parse_format_test(
+                "fn f(a: u32, b: u32,) u32 {\n    var x: u32 = g(a, b,)\n    x += 1\n    return (x)\n}\n",
+                false,
+                io,
+            ),
+        ),
+    )
+    let others: [_]String = [
+        "fn f(a: u32, b: u32) u32 {\n    let x: u32 = g(a, b)\n    x += 1\n    return x\n}\n",
+        "fn f(a: u32, b: u32) u32 {\n    var x: u32 = g(a, b)\n    x -= 1\n    return x\n}\n",
+        "fn f(a: u32, b: u32) u32 {\n    var x: u32 = g(a, b)\n    x = 1\n    return x\n}\n",
+        "fn f(a: u32, b: u32) u32 {\n    var x: u32 = g(a, b)\n    x += 1\n    return\n}\n",
+        "fn f(a: u32, b: u64) u32 {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n",
+        "fn f(a: u32, b: own u32) u32 {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n",
+        "fn f(a: u32, b: u32) u64 {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n",
+        "fn f(a: u32, b: u32) {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n",
+        "fn f(a: u32) u32 {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n",
+        "fn f(a: u32, b: u32) u32 {\n    var x: u32 = g(b, a)\n    x += 1\n    return x\n}\n",
+        "test \"f\" {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n",
+    ]
+    for other in others {
+        testing::expect(!original.same_test_tree(parse_format_test(other, false, io)))
+    }
+    let arrow = "fn f(p: P) u32 {\n    return p->x\n}\n"
+    testing::expect(same_test_file(arrow, "fn f(p: P) u32 {\n    return (p)->x\n}\n", io))
+    testing::expect(!same_test_file(arrow, "fn f(p: P) u32 {\n    return p.x\n}\n", io))
+    let colon = "fn f(b: []u8) []u8 in b {\n    return b[1:3]\n}\n"
+    testing::expect(
+        same_test_file(colon, "fn f(b: []u8) []u8 in b {\n    return b[1 : 3]\n}\n", io),
+    )
+    testing::expect(
+        !same_test_file(colon, "fn f(b: []u8) []u8 in b {\n    return b[1..<3]\n}\n", io),
+    )
+    let question = "fn f(c: u8) ?u8 {\n    let p = m(c)?\n    return p\n}\n"
+    testing::expect(
+        same_test_file(question, "fn f(c: u8) ?u8 {\n    let p = m( c )?\n    return p\n}\n", io),
+    )
+    testing::expect(
+        !same_test_file(question, "fn f(c: u8) ?u8 {\n    let p = m(c)\n    return p\n}\n", io),
+    )
+}
+
+test "format functions" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "fn f(\n  a:u32,\n  b:u32,\n)u32{\nvar x:u32=g(a,b,)\nx+=1\nreturn (x)\n}\nfn h(){\n}",
+            io,
+        )
+        == "fn f(a: u32, b: u32) u32 {\n    var x: u32 = g(a, b)\n    x += 1\n    return x\n}\n\nfn h() {}\n",
+    )
+}
+
+test "short function types format the same with or without trailing commas" (io: std::Io) {
+    let flat = """
+        type Callback = fn(mut []u8, own Item)
+
+        struct Callbacks {
+            f: ?export fn(i64) i64,
+            fs: [2]export fn(i64) i64,
+            nested: Wrap<fn(fn(i64) i64, Pair<u8, u16>) i64>,
+        }
+
+        fn get(f: fn(u32) u32) (fn() fn(u32) u32)!E {
+            let g: export fn(i64, i64) i64 = add
+            let fs = [2]export fn(i64, i64) i64.filled(g)
+            return h
+        }
+        """
+    expect_format_round_trip(flat, "${flat}\n", io)
+    expect_format_round_trip("""
+        type Callback = fn(mut []u8, own Item,)
+        struct Callbacks {
+            f: ?export fn(
+                i64,
+            ) i64,
+            fs: [2](export fn(i64,) i64),
+            nested: Wrap<fn(fn(i64,) i64, Pair<u8, u16>,) i64>,
+        }
+        fn get(f: fn(u32,) u32) (fn() fn(u32,) u32)!E {
+            let g: export fn(
+                i64,
+                i64,
+            ) i64 = add
+            let fs = [2](export fn(i64, i64,) i64).filled(g)
+            return h
+        }
+        """, "${flat}\n", io)
+}
+
+test "long and commented function type parameter lists round trip" (io: std::Io) {
+    expect_format_round_trip("""
+        fn get() fn(FirstLongArgumentType, SecondLongArgumentType, ThirdLongArgumentType, FourthLongArgumentType) {
+            use<fn(FirstLongArgumentType, SecondLongArgumentType, ThirdLongArgumentType, FourthLongArgumentType)>()
+        }
+        struct S {
+            f: fn(Wrap<fn( // argument
+                u8,
+            ) u8>, Pair<u16, u32>) u8,
+        }
+        """, """
+            fn get() fn(
+                FirstLongArgumentType,
+                SecondLongArgumentType,
+                ThirdLongArgumentType,
+                FourthLongArgumentType,
+            ) {
+                use<fn(
+                    FirstLongArgumentType,
+                    SecondLongArgumentType,
+                    ThirdLongArgumentType,
+                    FourthLongArgumentType,
+                )>()
+            }
+
+            struct S {
+                f: fn(
+                    Wrap<fn(
+                        // argument
+                        u8,
+                    ) u8>,
+                    Pair<u16, u32>,
+                ) u8,
+            }
+
+            """, io)
+}
+
+test "function type results keep only the grouping that binds the bang" (io: std::Io) {
+    expect_format_round_trip("""
+        fn array_or_error() (([2]fn()))!E {}
+        fn slice_or_error() (([]fn(u8,) u8))!E {}
+        fn callback_or_error() (fn()
+            !E) {}
+        fn optional_or_error() (?fn() u8)!E {}
+        fn callback_returning_result() fn() (u8!E) {}
+        fn result_returning_callback() ((fn() u8)!E) {}
+        fn prefix_returning_result() [2]?(fn() (u8!E)) {}
+        fn error_side() u8!([2](fn())) {}
+        fn nested_result() ((?(u8!E))!(!E)) {}
+        fn view_of_callbacks(a: [2](fn())) [](fn()) in a {}
+        fn place_of_callback(a: mut [2](fn())) ?mut (fn()) in a {}
+        """, """
+            fn array_or_error() [2](fn())!E {}
+
+            fn slice_or_error() [](fn(u8) u8)!E {}
+
+            fn callback_or_error() (fn())!E {}
+
+            fn optional_or_error() ?(fn() u8)!E {}
+
+            fn callback_returning_result() fn() u8!E {}
+
+            fn result_returning_callback() (fn() u8)!E {}
+
+            fn prefix_returning_result() [2]?fn() u8!E {}
+
+            fn error_side() u8![2]fn() {}
+
+            fn nested_result() ?(u8!E)!(!E) {}
+
+            fn view_of_callbacks(a: [2]fn()) []fn() in a {}
+
+            fn place_of_callback(a: mut [2]fn()) ?mut fn() in a {}
+
+            """, io)
+}
+
+test "moving function type grouping keeps a comment inside its source group" (io: std::Io) {
+    expect_format_round_trip("""
+        fn get() (fn() // callback on success
+            !E) {}
+        """, """
+            fn get() (
+                (fn())  // callback on success
+                !E
+            ) {}
+
+            """, io)
+}
+
+enum Wrapper implements std::Equality {
+    Function,
+    Array,
+    Optional,
+    Result,
+    View,
+    Mut,
+}
+
+fn (w: Wrapper).wrap(child: String, grouped: bool) String {
+    let type_text: String
+    if grouped {
+        type_text = "(${child})"
+    } else {
+        type_text = child.clone()
+    }
+    match w {
+        Wrapper.Function => return "fn() ${type_text}"
+        Wrapper.Array => return "[2]${type_text}"
+        Wrapper.Optional => return "?${type_text}"
+        Wrapper.Result => return "${type_text}!E"
+        Wrapper.View => return "[]${type_text}"
+        Wrapper.Mut => return "fn(mut ${type_text})"
+    }
+}
+
+test "type wrappers round trip in every two-level combination" (io: std::Io) {
+    let wrappers: [_]Wrapper = [
+        Wrapper.Function,
+        Wrapper.Array,
+        Wrapper.Optional,
+        Wrapper.Result,
+        Wrapper.View,
+        Wrapper.Mut,
+    ]
+    for outer in wrappers {
+        for inner in wrappers {
+            let before: String = outer.wrap(inner.wrap("u8", true), true)
+            let grouped: bool
+            match outer {
+                Wrapper.Function, Wrapper.Mut => grouped = false
+                Wrapper.Array, Wrapper.Optional, Wrapper.View => grouped = inner == Wrapper.Result
+                Wrapper.Result => {
+                    grouped = (
+                        inner == Wrapper.Result || inner == Wrapper.Function || inner == Wrapper.Mut
+                    )
+                }
+            }
+            let after: String = outer.wrap(inner.wrap("u8", false), grouped)
+            expect_format_round_trip("type T = ${before}", "type T = ${after}\n", io)
+        }
+    }
+}
+
+test "format a marked iterator and its following declaration" (io: std::Io) {
+    let formatted: String = test_format(
+        "#also_mut\npub iterator (m:Map<K,V>).values( ) V in m {yield m.value}\nfn f(){}\n",
+        io,
+    )
+    testing::expect(
+        formatted
+        == "#also_mut\npub iterator (m: Map<K, V>).values() V in m {\n    yield m.value\n}\n\nfn f() {}\n",
+    )
+    testing::expect(test_format(formatted, io) == formatted)
+}
+
+test "format own: its value's parentheses go, but those a value needs after it" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "fn f() {\n    let x = own (a ?? d)\n    let y = own (a) ?? own d\n    keep(own (s), own p.x, (own d).finish())\n}\n",
+            io,
+        )
+        == "fn f() {\n    let x = own (a ?? d)\n    let y = own a ?? own d\n    keep(own s, own p.x, (own d).finish())\n}\n",
+    )
+}
+
+test "format try in expressions and keep parentheses around its call" (io: std::Io) {
+    let source = """
+        fn f() {
+            xs->push(try parse(try input()))
+            var i = try start()
+            for try check(i) {
+                hold make_guard(try (input())) {
+                    total += -try n() + try m()
+                }
+                i += try step()
+            }
+            return x ?? try fallback()
+        }
+
+        """
+    testing::expect(test_format(source, io) == source)
+}
+
+test "format the bitwise and wrapping operators" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "fn f(cp:u32,h:u64)u32{\nvar x:u32=(cp>>6)&0x3F\nx|=~cp^(cp<<2)\nx>>=1\nx<<=2\nx+%=cp*%3-%1\nlet l:List<List<u8>> =g(h)\nreturn (x|cp|1)\n}",
+            io,
+        )
+        == "fn f(cp: u32, h: u64) u32 {\n    var x: u32 = (cp >> 6) & 0x3F\n    x |= ~cp ^ (cp << 2)\n    x >>= 1\n    x <<= 2\n    x +%= cp *% 3 -% 1\n    let l: List<List<u8>> = g(h)\n    return x | cp | 1\n}\n",
+    )
+}
+
+test "format if" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "fn f(n: u32) u32 {\n    if (n == 0) { return 1 }   else if n < 3 {}\n    let x: u32 = (if n > 1 { n } else { 2 })\n    return x\n}\n",
+            io,
+        )
+        == "fn f(n: u32) u32 {\n    if n == 0 {\n        return 1\n    } else if n < 3 {}\n    let x: u32 = if n > 1 {\n        n\n    } else {\n        2\n    }\n    return x\n}\n",
+    )
+}
+
+test "format anonymous functions" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "fn f() {\n    xs->sort_by(fn(a:u32,b:u32,)bool{return a>b})\n    g(fn(){},1)\n}\n",
+            io,
+        )
+        == "fn f() {\n    xs->sort_by(fn(a: u32, b: u32) bool {\n        return a > b\n    })\n    g(fn() {}, 1)\n}\n",
+    )
+    let long = "AVeryVeryLongTypeName2, b: AVeryVeryLongTypeName2, c: AVeryVeryLongTypeName2"
+    testing::expect(
+        test_format(
+            "fn f() {\n    g(xyz, fn(a: ${long}) bool {\n        return true\n    })\n}\n",
+            io,
+        )
+        == "fn f() {\n    g(\n        xyz,\n        fn(a: ${long}) bool {\n            return true\n        },\n    )\n}\n",
+    )
+    testing::expect(
+        test_format(
+            "fn f() {\n    g(xyz, fn(a: ${long}, d: AVeryVeryLongTypeName2) bool {\n        return true\n    })\n}\n",
+            io,
+        )
+        == "fn f() {\n    g(\n        xyz,\n        fn(\n            a: AVeryVeryLongTypeName2,\n            b: AVeryVeryLongTypeName2,\n            c: AVeryVeryLongTypeName2,\n            d: AVeryVeryLongTypeName2,\n        ) bool {\n            return true\n        },\n    )\n}\n",
+    )
+    testing::expect(
+        test_format(
+            "fn f() {\n    g(1, fn(\n        // why\n        a: u32,\n    ) {})\n    g(1, fn(a: u32) { // after\n        h(a)\n    })\n}\n",
+            io,
+        )
+        == "fn f() {\n    g(\n        1,\n        fn(\n            // why\n            a: u32,\n        ) {},\n    )\n    g(1, fn(a: u32) {  // after\n        h(a)\n    })\n}\n",
+    )
+}
+
+test "format C wrapper marks in a package" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "import c\n#c( blocks ) // May wait.\npub fn read() i32 { return c::read() }\n#c(never_blocks)\nfn size() i32 {return c::size()}\n",
+            io,
+        )
+        == "import c\n\n#c(blocks)  // May wait.\npub fn read() i32 {\n    return c::read()\n}\n\n#c(never_blocks)\nfn size() i32 {\n    return c::size()\n}\n",
+    )
+}
+
+test "the guard sees an if" (io: std::Io) {
+    let base = "test \"t\" {\n    if a { f() } else if b { g() } else { h() }\n}\n"
+    testing::expect(
+        same_test_file(
+            base,
+            "test \"t\" {\n    if (a) {\n        f()\n    } else if ((b)) {\n        g()\n    } else {\n        h()\n    }\n}\n",
+            io,
+        ),
+    )
+    let others: [_]String = [
+        "test \"t\" {\n    if b { f() } else if b { g() } else { h() }\n}\n",
+        "test \"t\" {\n    if a { g() } else if b { g() } else { h() }\n}\n",
+        "test \"t\" {\n    if a { f() } else if b { g() }\n}\n",
+        "test \"t\" {\n    if a { f() } else { if b { g() } else { h() } }\n}\n",
+        "test \"t\" {\n    if a { f()\n g() } else if b { g() } else { h() }\n}\n",
+        "test \"t\" {\n    if a { f() } else if b { g() } else {}\n}\n",
+    ]
+    for other in others {
+        testing::expect(!same_test_file(base, other, io))
+    }
+}
+
+test "format for" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "test \"t\" {\nfor{ break }\nfor ((n > 0)) { continue }\nfor i in 0 ..< n { f(i) }\nfor _ in (1)..= (n) {\n}\nfor i in (0 ..< n) . reversed ( ){}\nfor let  x=xs->pop(){ f(x) }\nfor let y = (try r->next()) {\n}\n}\n",
+            io,
+        )
+        == "test \"t\" {\n    for {\n        break\n    }\n    for n > 0 {\n        continue\n    }\n    for i in 0..<n {\n        f(i)\n    }\n    for _ in 1..=n {}\n    for i in (0..<n).reversed() {}\n    for let x = xs->pop() {\n        f(x)\n    }\n    for let y = try r->next() {}\n}\n",
+    )
+}
+
+fn wrap_format_loop(loop: String) String {
+    return "test \"t\" {\n    ${loop} {\n        f()\n        break\n    }\n}\n"
+}
+
+test "the guard sees a for" (io: std::Io) {
+    let range: FormatTest = parse_format_test(wrap_format_loop("for i in 0..<n"), false, io)
+    testing::expect(
+        range.same_test_tree(
+            parse_format_test(wrap_format_loop("for i in (0)..<((n))"), false, io),
+        ),
+    )
+    let reversed: FormatTest = parse_format_test(
+        wrap_format_loop("for i in (0..<n).reversed()"),
+        false,
+        io,
+    )
+    testing::expect(
+        reversed.same_test_tree(
+            parse_format_test(wrap_format_loop("for i in ((0)..<(n)).reversed()"), false, io),
+        ),
+    )
+    let others: [_]String = [
+        "for i in 0..=n",
+        "for j in 0..<n",
+        "for _ in 0..<n",
+        "for i in 1..<n",
+        "for i in 0..<m",
+        "for i < n",
+        "for",
+    ]
+    for o in others {
+        let other: FormatTest = parse_format_test(wrap_format_loop(o), false, io)
+        testing::expect(!range.same_test_tree(other) && !reversed.same_test_tree(other))
+    }
+    testing::expect(
+        !range.same_test_tree(
+            parse_format_test(
+                "test \"t\" {\n    for i in 0..<n {\n        f()\n        continue\n    }\n}\n",
+                false,
+                io,
+            ),
+        ),
+    )
+}
+
+test "format structs" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "struct P{x:i32\n,y:i32,}\nstruct M{\n}\nfn P . new(x:i32)P{\nif (m==M{}) { return P {x:x,y:p . x,} }\nreturn q.f(1,).g\n}\nfn  ( p :P ) . len ( k:i32, )i32{ return p.x+k }\n",
+            io,
+        )
+        == "struct P {\n    x: i32,\n    y: i32,\n}\n\nstruct M {}\n\nfn P.new(x: i32) P {\n    if m == (M{}) {\n        return P{ x: x, y: p.x }\n    }\n    return q.f(1).g\n}\n\nfn (p: P).len(k: i32) i32 {\n    return p.x + k\n}\n",
+    )
+    testing::expect(
+        test_format(
+            "struct P implements std :: Order{x:i32}\nstruct M implements std::Order ,Other{}\n",
+            io,
+        )
+        == "struct P implements std::Order {\n    x: i32,\n}\n\nstruct M implements std::Order, Other {}\n",
+    )
+}
+
+test "format the lines of built-in types" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "pub  builtin bool implements std::Equality ,std::Hash\npub builtin u8 implements std::Equality\n\npub builtin ?T implements std::Equality if T: std::Equality, serde::Serialize if T: serde::Serialize, serde::Deserialize if T :serde::Deserialize\npub builtin f64 implements\n    std::Order,\nfn ?( T : serde::Deserialize ) . f(d:u32) ?T {}\n",
+            io,
+        )
+        == "pub builtin bool implements std::Equality, std::Hash\npub builtin u8 implements std::Equality\n\npub builtin ?T implements\n    std::Equality if T: std::Equality,\n    serde::Serialize if T: serde::Serialize,\n    serde::Deserialize if T: serde::Deserialize,\npub builtin f64 implements std::Order\n\nfn ?(T: serde::Deserialize).f(d: u32) ?T {}\n",
+    )
+}
+
+test "format interfaces and constraints" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "interface Shape extends Named ,Sized{\n fn (s:Self).area()u32\n\n\n    fn(s : mut Self)->scale(by:u32)}\ninterface Named{\n}\nfn f<T:Shape&Named,U>(a:T,b:T){}\nfn (b: Crate<T :Named>).g(){}\n",
+            io,
+        )
+        == "interface Shape extends Named, Sized {\n    fn (s: Self).area() u32\n\n    fn (s: mut Self)->scale(by: u32)\n}\n\ninterface Named {}\n\nfn f<T: Shape & Named, U>(a: T, b: T) {}\n\nfn (b: Crate<T: Named>).g() {}\n",
+    )
+}
+
+test "format the type of a value or an error" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "fn f(x: (u8)) ( (?u8) ) ! (E) {\n    let y: ?((u8 ! E)) = g()\n}\nfn h() (!E) {}\n",
+            io,
+        )
+        == "fn f(x: u8) ?u8!E {\n    let y: ?(u8!E) = g()\n}\n\nfn h() !E {}\n",
+    )
+    testing::expect(test_format("fn f() ?u8!E {}\n", io) != test_format("fn f() ?(u8!E) {}\n", io))
+}
+
+test "the guard sees structs" (io: std::Io) {
+    let base = "struct P {\n    x: i32,\n}\n\nfn (p: P).f() P {\n    return P{ x: p.g(1).x }\n}\n"
+    testing::expect(
+        same_test_file(
+            base,
+            "struct P { x: i32 }\nfn (p: P).f() P {\n    return (P{ x: (p.g(1)).x, })\n}\n",
+            io,
+        ),
+    )
+    let others: [_]String = [
+        "struct P {\n    x: i32,\n}\n\nfn P.f(p: P) P {\n    return P{ x: p.g(1).x }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn (p: Q).f() P {\n    return P{ x: p.g(1).x }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn (q: P).f() P {\n    return P{ x: p.g(1).x }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn (p: P).f(q: P) P {\n    return P{ x: p.g(1).x }\n}\n",
+        "struct Q {\n    x: i32,\n}\n\nfn (p: P).f() P {\n    return P{ x: p.g(1).x }\n}\n",
+        "struct P {\n    y: i32,\n}\n\nfn (p: P).f() P {\n    return P{ x: p.g(1).x }\n}\n",
+        "struct P {\n    x: u32,\n}\n\nfn (p: P).f() P {\n    return P{ x: p.g(1).x }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn f(p: P) P {\n    return P{ x: p.g(1).x }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn (p: P).f() P {\n    return Q{ x: p.g(1).x }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn (p: P).f() P {\n    return P{ y: p.g(1).x }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn (p: P).f() P {\n    return P{ x: p.h(1).x }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn (p: P).f() P {\n    return P{ x: p.g(2).x }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn (p: P).f() P {\n    return P{ x: p.g(1).y }\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn (p: P).f() P {\n    return P{ x: q.g(1).x }\n}\n",
+        "struct P implements std::Order {\n    x: i32,\n}\n\nfn (p: P).f() P {\n    return P{ x: p.g(1).x }\n}\n",
+    ]
+    for o in others {
+        testing::expect(!same_test_file(base, o, io))
+    }
+}
+
+test "the guard sees enums and matches" (io: std::Io) {
+    let base = "enum E { A, B }\nfn f(e: E) u32 {\nmatch e {\nE.A => return 1\n_ => return 2\n}\n}\n"
+    let same = "enum E { A, B }\nfn f(e: E) u32 {\nmatch (e) {\n(E.A) => return (1)\n_ => return 2\n}\n}\n"
+    testing::expect(same_test_file(base, same, io))
+    let others: [_]String = [
+        "enum E { A, C }\nfn f(e: E) u32 {\nmatch e {\nE.A => return 1\n_ => return 2\n}\n}\n",
+        "enum E { A, B }\nfn f(e: E) u32 {\nmatch e {\nE.B => return 1\n_ => return 2\n}\n}\n",
+        "enum E { A, B }\nfn f(e: E) u32 {\nmatch e {\nE.A => return 3\n_ => return 2\n}\n}\n",
+        "enum E { A, B }\nfn f(e: E) u32 {\nmatch e {\nE.A, E.B => return 1\n}\n}\n",
+        "enum E { A, B }\nfn f(e: E) u32 {\nmatch e {\nE.A => return 1\n_ => {}\n}\n}\n",
+    ]
+    for other in others {
+        testing::expect(!same_test_file(base, other, io))
+    }
+    let fields = "enum E {\n    A,\n    B {\n        x: u8,\n    },\n}\n\nfn f(e: E) u8 {\n    match e {\n        E.B => return e.x\n        _ => return 0\n    }\n}\n"
+    testing::expect(
+        same_test_file(
+            fields,
+            "enum E { A, B { x: u8, } }\nfn f(e: E) u8 {\n    match e {\n        (E.B) => return (e.x)\n        _ => return 0\n    }\n}\n",
+            io,
+        ),
+    )
+    let other_fields: [_]String = [
+        "enum E {\n    A,\n    B {\n        y: u8,\n    },\n}\n\nfn f(e: E) u8 {\n    match e {\n        E.B => return e.x\n        _ => return 0\n    }\n}\n",
+        "enum E {\n    A,\n    B {\n        x: u16,\n    },\n}\n\nfn f(e: E) u8 {\n    match e {\n        E.B => return e.x\n        _ => return 0\n    }\n}\n",
+        "enum E {\n    A,\n    B,\n}\n\nfn f(e: E) u8 {\n    match e {\n        E.B => return e.x\n        _ => return 0\n    }\n}\n",
+        "enum E {\n    A,\n    B {\n        x: u8,\n    },\n}\n\nfn f(e: E) u8 {\n    match e {\n        E.B => return e.y\n        _ => return 0\n    }\n}\n",
+        "enum E {\n    A,\n    B {\n        x: u8,\n    },\n}\n\nfn f(e: E) u8 {\n    match e {\n        E.B => return 1\n        _ => return 0\n    }\n}\n",
+    ]
+    for other in other_fields {
+        testing::expect(!same_test_file(fields, other, io))
+    }
+}
+
+test "format enums and matches" (io: std::Io) {
+    testing::expect(
+        test_format(
+            "enum E{A,B}\nfn f(e: E) u32 {\nmatch (e) {\n(E.A), E.B => return (1)\n}\n}\n",
+            io,
+        )
+        == "enum E {\n    A,\n    B,\n}\n\nfn f(e: E) u32 {\n    match e {\n        E.A, E.B => return 1\n    }\n}\n",
+    )
+}
+
+test "the guard sees std's marks" (io: std::Io) {
+    let base = "#used_up(finish, what: \"a\")\nstruct S {}\n\n#must_use\nfn (s: S).finish() u32 {\n    return 1\n}\n"
+    let tree: FormatTest = parse_format_test(base, true, io)
+    testing::expect(
+        tree.same_test_tree(
+            parse_format_test(
+                "#used_up(\n    finish,\n    what: \"a\",\n)\nstruct S {}\n#must_use\nfn (s: S).finish() u32 { return 1 }\n",
+                true,
+                io,
+            ),
+        ),
+    )
+    let others: [_]String = [
+        "#used_up(cut, what: \"a\")\nstruct S {}\n\n#must_use\nfn (s: S).finish() u32 {\n    return 1\n}\n",
+        "#used_up(finish, what: \"b\")\nstruct S {}\n\n#must_use\nfn (s: S).finish() u32 {\n    return 1\n}\n",
+        "#used_up(finish, what)\nstruct S {}\n\n#must_use\nfn (s: S).finish() u32 {\n    return 1\n}\n",
+        "#used_up(finish, what: \"a\")\nstruct S {}\n\nfn (s: S).finish() u32 {\n    return 1\n}\n",
+        "#used_up(finish, what: \"a\")\nstruct S {}\n\n#must_use()\nfn (s: S).finish() u32 {\n    return 1\n}\n",
+        "#used_up(finish, what: \"a\")\n#must_use\nstruct S {}\n\nfn (s: S).finish() u32 {\n    return 1\n}\n",
+    ]
+    for o in others {
+        testing::expect(!tree.same_test_tree(parse_format_test(o, true, io)))
+    }
+}
+
+test "formatChecked keeps a compiler stub bodyless and its doc comment attached" (io: std::Io) {
+    let text = "// Fill an array.\n#compiler\npub fn [N]T.filled( x:T ) [N]T\n"
+    var src = diag::Source.init("std/std.kova", text.clone())
+    src.in_std = true
+    var diags = diag::DiagnosticList{ .. }
+    let tree: ast::File!Error = parse_std(mut src, mut diags, io)
+    testing::expect(diags.items.len() == 0)
+    if tree.error != null {
+        panic("test input did not parse")
+    }
+    let outcome: Outcome = format_checked(mut src, tree, io)
+    match outcome {
+        Outcome.Changed => {
+            testing::expect(
+                outcome.src.text == "// Fill an array.\n#compiler\npub fn [N]T.filled(x: T) [N]T\n",
+            )
+        }
+        _ => panic("expected a changed, checked outcome")
+    }
+}
+
+test "format right-nested sums near the parser depth limit" {
+    let depth = usize(MAX_DEPTH) - 2
+    let source = "${"(x+".repeat(depth)}x${")".repeat(depth)}"
+    var arena = ast::Arena.new()
+    var e: ast::ExprRef = arena->add_expr(
+        ast::Expr{
+            start: u32(depth * 3),
+            end: u32(depth * 3 + 1),
+            kind: ast::ExprKind.Name{
+                text: diag::Spelling.span(u32(depth * 3), u32(depth * 3 + 1)),
+            },
+        },
+    )
+    for i in 0..<depth {
+        let start = u32((depth - i - 1) * 3)
+        let end = u32(depth * 3 + 1 + i)
+        let lhs: ast::ExprRef = arena->add_expr(
+            ast::Expr{
+                start: start + 1,
+                end: start + 2,
+                kind: ast::ExprKind.Name{ text: diag::Spelling.span(start + 1, start + 2) },
+            },
+        )
+        let sum: ast::ExprRef = arena->add_expr(
+            ast::Expr{
+                start: start + 1,
+                end: end,
+                kind: ast::ExprKind.Binary{
+                    op: ast::BinOp.Add,
+                    op_start: start + 2,
+                    lhs: lhs,
+                    rhs: e,
+                    catch: false,
+                },
+            },
+        )
+        e = arena->add_expr(
+            ast::Expr{ start: start, end: end + 1, kind: ast::ExprKind.Paren{ value: sum } },
+        )
+    }
+    var f = Formatter.init(diag::Source.init("t.kova", source.clone()), lexer::tokenize(source))
+    let d: Doc!FormatError = f->whole_value(arena, e, ValueLayout.Bare)
+    testing::expect(d.error == null)
+    if d.error == null {
+        let shown: String = f.docs.print(source, d, WIDTH)
+        testing::expect(shown.count("+") == depth && shown.count("x") == depth + 1)
+    }
+}
+
+test "format nested if blocks near the parser depth limit" {
+    let depth = usize(MAX_DEPTH / 2) - 2
+    let source = "{${"if x{".repeat(depth)}return${"}".repeat(depth)}}"
+    var arena = ast::Arena.new()
+    var run: ast::Stmts = arena->add_stmts(
+        List<ast::Stmt>.from([
+            ast::Stmt.Ret{ value: ast::Return{ start: u32(depth * 5 + 1), value: null, .. } },
+        ]),
+    )
+    for i in 0..<depth {
+        let start = u32((depth - i - 1) * 5 + 1)
+        let end = u32(depth * 5 + 8 + i)
+        let cond: ast::ExprRef = arena->add_expr(
+            ast::Expr{
+                start: start + 3,
+                end: start + 4,
+                kind: ast::ExprKind.Name{ text: diag::Spelling.span(start + 3, start + 4) },
+            },
+        )
+        let block = ast::Block{ stmts: run, start: start + 4, end: end - 1, .. }
+        let branches: ast::Run<ast::Branch> = arena.branches->add([
+            ast::Branch{ cond: cond, block: block, .. },
+        ])
+        let branch: ast::ExprRef = arena->add_expr(
+            ast::Expr{
+                start: start,
+                end: end,
+                kind: ast::ExprKind.If{ value: ast::If{ branches: branches, else_block: null } },
+            },
+        )
+        run = arena->add_stmts(List<ast::Stmt>.from([ast::Stmt.Expr{ value: branch }]))
+    }
+    var f = Formatter.init(diag::Source.init("t.kova", source.clone()), lexer::tokenize(source))
+    let d: Doc!FormatError = f->block(arena, run)
+    testing::expect(d.error == null)
+    if d.error == null {
+        let shown: String = f.docs.print(source, d, WIDTH)
+        testing::expect(shown.count("if x {") == depth && shown.count("}") == depth + 1)
+    }
+}
+
+test "print a fenced constant without parsing" (io: std::Io) {
+    let before = "const TEXT:String=\"\"\"\r\n\t  kept  \r\n\t\"\"\"\n"
+    let after = "const TEXT: String = \"\"\"\r\n      kept  \r\n    \"\"\"\n"
+    var src = diag::Source.init("t.kova", before.clone())
+    var arena = ast::Arena.new()
+    let e: ast::ExprRef = arena->add_expr(
+        ast::Expr{
+            start: 18,
+            end: u32(before.len() - 1),
+            kind: ast::ExprKind.String{ bytes: diag::Spelling.span(24, 32) },
+        },
+    )
+    let binding = ast::Const{
+        start: 0,
+        name: ast::Name.span(6, 6 + 4),
+        type_name: ast::Name.span(11, 11 + 6),
+        value: e,
+        ..
+    }
+    let file = ast::File{
+        arena: own arena,
+        imports: List<ast::Import>.new(),
+        decls: List<ast::Decl>.from([ast::Decl.Const{ value: binding }]),
+        ..
+    }
+    let shown: String!FormatError = format(mut src, file)
+    testing::expect(shown.error == null)
+    if shown.error == null {
+        testing::expect(shown == after)
+    }
+    var parsed: FormatTest = parse_format_test(after, false, io)
+    match format_checked(mut parsed.src, parsed.file, io) {
+        Outcome.Unchanged => {}
+        _ => panic("formatted fenced constant did not stay unchanged")
+    }
+}
+
+test "checked formatting returns the original tokens and source" (io: std::Io) {
+    let before = "\n\nfn f()u32{\n return (1)  // keep\n}\n"
+    var src = diag::Source.init("t.kova", before.clone())
+    var lexed: lexer::Lexed = lexer::tokenize(before)
+    let tokens: List<lexer::Token> = lexed.tokens.clone()
+    var diags = diag::DiagnosticList{ .. }
+    let tree: ast::File = try parse_in(
+        mut src,
+        mut lexed.tokens,
+        mut diags,
+        Habits{ .. },
+        false,
+        io,
+    )
+    testing::expect(diags.items.len() == 0 && lexed.tokens == tokens)
+    let outcome: Outcome = format_checked_lexed(mut src, tree, mut lexed, io)
+    match outcome {
+        Outcome.Changed => testing::expect(outcome.src.text.contains("// keep"))
+        _ => panic("expected a changed, checked outcome")
+    }
+    testing::expect(src.text == before && lexed.tokens == tokens && lexed.comments.len() == 1)
+}
+
+test "front-end workspaces do not carry data into the next file" (io: std::Io) {
+    let loose = "// first\nfn f(){\n let x:? u32=1\n let s=\"a\\nb\"\n}\n"
+    let tidy = "fn g() {}\n"
+    var lexed = lexer::Lexed.empty()
+    var src = diag::Source.empty()
+    var diags = diag::DiagnosticList{ .. }
+    var reader = ParseWorkspace.new()
+    var writer = FormatWorkspace.new()
+    for input in [loose.clone(), tidy.clone(), loose.clone()] {
+        src->load("t.kova", input.clone())
+        lexed->tokenize(src.text)
+        let file: ast::File = try reader->parse(
+            mut src,
+            mut lexed.tokens,
+            mut diags,
+            false,
+            Habits{ .. },
+            false,
+            io,
+        )
+        testing::expect(diags.items.len() == 0)
+        let outcome: Outcome = writer->checked(mut src, file, mut lexed, io)
+        match outcome {
+            Outcome.Changed => {
+                testing::expect(input == loose && outcome.src.text.contains("// first"))
+            }
+            Outcome.Unchanged => testing::expect(input == tidy && lexed.comments.len() == 0)
+            Outcome.Bug => panic("formatter rejected its output")
+        }
+        reader->recycle(own file.arena)
+    }
+}
+
+test "a changed tree keeps its spellings and operands after workspace reuse" (io: std::Io) {
+    var src = diag::Source.init(
+        "first.kova",
+        "const TEXT:String=\"a\\n\${f(g(word),[1,h(2)])}suffix\"\n",
+    )
+    src.in_std = true
+    var lexed: lexer::Lexed = lexer::tokenize(src.text)
+    var diags = diag::DiagnosticList{ .. }
+    var reader = ParseWorkspace.new()
+    var writer = FormatWorkspace.new()
+    let file: ast::File = try reader->parse_std(mut src, mut lexed.tokens, mut diags, false, io)
+    testing::expect(diags.items.len() == 0)
+    let changed: Outcome = writer->checked(mut src, file, mut lexed, io)
+    reader->recycle(own file.arena)
+
+    src->load("second.kova", "const X:String=\"\\t\"\n")
+    src.in_std = true
+    lexed->tokenize(src.text)
+    let next: ast::File = try reader->parse_std(mut src, mut lexed.tokens, mut diags, false, io)
+    testing::expect(diags.items.len() == 0)
+    let second: Outcome = writer->checked(mut src, next, mut lexed, io)
+    match second {
+        Outcome.Changed => {}
+        _ => panic("expected the second file to be formatted")
+    }
+    reader->recycle(own next.arena)
+
+    let expected = "const TEXT: String = \"a\\n\${f(g(word),[1,h(2)])}suffix\"\n"
+    let parsed: FormatTest = parse_format_test(expected, true, io)
+    match changed {
+        Outcome.Changed => {
+            testing::expect(changed.src.text == expected)
+            testing::expect(
+                same_file(
+                    changed.file,
+                    parsed.file,
+                    CompareText{ before: changed.src, after: parsed.src },
+                ),
+            )
+        }
+        _ => panic("expected the first file to be formatted")
+    }
+}

@@ -1,0 +1,1022 @@
+//! Repairs for semicolon headers and Rust's range `.step_by()`. Neither is an AST form.
+import std
+import std::ascii
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::lexer
+
+/// A range's `.step_by(step)` and the span of its suffix, including a following reverse.
+pub struct Stride {
+    pub at: u32,
+    pub range: ast::Range,
+    pub step: ast::ExprRef,
+    pub chain: [2]u32,
+}
+
+/// Scans only the header, not the body or an array-repeat expression in a bound.
+pub fn (p: mut Parser)->semicolon_ahead() bool {
+    let wrapped: bool = p->peek().tag == Tag.Lparen
+    var depth: usize = 0
+    for i in p.pos..<p.tokens.len() {
+        match p.tokens[i].tag {
+            Tag.Semicolon => {
+                if depth == usize(wrapped) {
+                    return true
+                }
+            }
+            Tag.Lparen, Tag.Lbracket => depth += 1
+            Tag.Rparen, Tag.Rbracket => {
+                if depth == 0 {
+                    return false
+                }
+                depth -= 1
+                if wrapped && depth == 0 && i > p.pos && p.tokens[i + 1].tag != Tag.Semicolon {
+                    return false
+                }
+            }
+            Tag.Lbrace, Tag.Eof, Tag.Rbrace => return false
+            Tag.Newline => {
+                if depth == 0 {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+const REMOVED: String = "there is no three-part `for` and no `;` in a loop header"
+const ADVICE: String = "use a range to count up by one, `.reversed()` to count down, or a `var` before `for cond` and step at the end of each pass"
+
+pub fn (p: mut Parser)->removed_loop(kw: Token, io: std::Io) ast::For!Error {
+    let saved: u32 = p.paren_depth
+    let read: ast::For!Error = p->read_removed(kw, io)
+    p.paren_depth = saved
+    if read.error != null {
+        p->report(kw.start, "loop-header", REMOVED, ADVICE)
+        return read.error
+    }
+    return read
+}
+
+fn (p: mut Parser)->read_removed(kw: Token, io: std::Io) ast::For!Error {
+    let wrapped: bool = p->peek().tag == Tag.Lparen
+    if wrapped {
+        p->advance()
+        p.paren_depth += 1
+    }
+    let type_text: ?String
+    let declared: bool
+    let name: String
+    let initial: ast::ExprRef
+    let tag: lexer::Tag = p->peek().tag
+    if tag == Tag.KwVar || tag == Tag.KwLet {
+        let local: ast::Local = try p->parse_local(io)
+        let ty: ?ast::Name = local.type_name
+        if ty != null {
+            type_text = ty.text(p.src).clone()
+        } else {
+            type_text = null
+        }
+        name = local.name.text(p.src).clone()
+        declared = true
+        let value: ?ast::ExprRef = local.value
+        if value == null {
+            return Error.Syntax
+        }
+        initial = value
+    } else {
+        let first: lexer::Token = try p->expect(Tag.Ident, "a counter's name or type")
+        let c_type: ?String
+        if p->peek().tag == Tag.Ident {
+            c_type = foreign_type(p.text(first))
+        } else {
+            c_type = null
+        }
+        let n: Token
+        if c_type != null {
+            n = p->advance()
+        } else {
+            n = first
+        }
+        let annotation: bool = p->peek().tag == Tag.Colon
+        if annotation {
+            p->advance()
+        }
+        declared = annotation || c_type != null
+        type_text = own c_type
+        try p->expect(Tag.Equal, "`=` before the initial value")
+        name = p.text(n).clone()
+        initial = try p->parse_value(io)
+    }
+    try p->expect(Tag.Semicolon, "`;` from the removed for header")
+    let condition: ast::ExprRef = try p->parse_value(io)
+    try p->expect(Tag.Semicolon, "`;` from the removed for header")
+    let step: ?Step = try p->read_step(name, io)
+    if wrapped {
+        try p->expect(Tag.Rparen, "`)` after the step")
+        p.paren_depth -= 1
+    }
+    let head_end: u32 = p.last_end()
+    let body: ast::Block = try p->body_of(kw, io)
+    if step == null {
+        p->report(kw.start, "loop-header", REMOVED, ADVICE)
+        return try p->ignored(kw, body)
+    }
+    if declared && !p.src.text[usize(kw.start)..<usize(head_end)].contains("//") {
+        let head: ?String = p.range_fix(name, initial, type_text, condition, step.unit, body)
+        if head != null {
+            p->report_edit(kw.start, "loop-header", REMOVED, [kw.start, head_end], head, "")
+            return try p->ignored(kw, body)
+        }
+    }
+    let tail: bool = reaches_tail(body, p.arena)
+    let counter: String
+    if declared {
+        counter = p->counter_name(name, body.end)
+    } else {
+        counter = name.clone()
+    }
+    let init: String
+    if declared {
+        init = p.declaration(counter, type_text, initial, tail || p.body_writes(body, name))
+    } else {
+        init = "${name} = ${p.source(initial)}"
+    }
+    let rename: ?Rename
+    if counter == name {
+        rename = null
+    } else {
+        rename = Rename{ from: name.clone(), to: own counter }
+    }
+    let cond: String = p.rename_words(p.operand(condition), rename)
+    if declared && type_text == null {
+        let bound: ?ast::ExprRef = compared(condition, name, p.arena, p.src)
+        p->guessed_counter(kw.start, kw.start, initial, bound, init)
+    }
+    let tail_step: ?String
+    if tail {
+        tail_step = p.rename_words(step.text, rename)
+    } else {
+        tail_step = null
+    }
+    let note: String = p.rename_note(rename)
+    p->condition_fix(
+        kw.start,
+        kw.start,
+        head_end,
+        body,
+        init,
+        cond,
+        tail_step,
+        rename,
+        "loop-header",
+        REMOVED,
+        note,
+    )
+    return try p->ignored(kw, body)
+}
+
+fn foreign_type(word: String) ?String {
+    for pair in FOREIGN_TYPES {
+        if word == pair[0] {
+            return pair[1].clone()
+        }
+    }
+    return null
+}
+
+const FOREIGN_TYPES: [6][2]String = [
+    ["int", "i32"],
+    ["size_t", "usize"],
+    ["uint32_t", "u32"],
+    ["int32_t", "i32"],
+    ["uint64_t", "u64"],
+    ["int64_t", "i64"],
+]
+
+enum StepUnit implements std::Equality {
+    Up,
+    Down,
+    Other,
+}
+
+struct Step {
+    text: String,
+    unit: StepUnit = StepUnit.Other,
+}
+
+fn (p: mut Parser)->read_step(name: String, io: std::Io) ?Step!Error {
+    let a: Token = p->peek()
+    let b: Token = p->peek_next()
+    let prefix: bool = a.tag == Tag.PlusPlus || a.tag == Tag.MinusMinus
+    let symbol: Token
+    let target: Token
+    if prefix {
+        symbol = a
+        target = b
+    } else {
+        symbol = b
+        target = a
+    }
+    if target.tag == Tag.Ident && (symbol.tag == Tag.PlusPlus || symbol.tag == Tag.MinusMinus) {
+        p->advance()
+        p->advance()
+        let sign: String
+        var unit = StepUnit.Other
+        if symbol.tag == Tag.PlusPlus {
+            sign = "+"
+            if p.is_word(target, name) {
+                unit = StepUnit.Up
+            }
+        } else {
+            sign = "-"
+            if p.is_word(target, name) {
+                unit = StepUnit.Down
+            }
+        }
+        return Step{ text: "${p.text(target)} ${sign}= 1", unit: unit }
+    }
+    let left: ast::ExprRef = try p->parse_default(io)
+    let op: Token = p->peek()
+    let assignment: ?AssignOp = assign_op(op)
+    if assignment == null {
+        return null
+    }
+    p->advance()
+    let right: ast::ExprRef = try p->parse_value(io)
+    let text = "${p.source(left)} ${p.text(op)} ${p.source(right)}"
+    if !is_name(left, name, p.arena, p.src) {
+        return Step{ text: own text, .. }
+    }
+    let r: ast::ExprRef = right.strip_parens(p.arena)
+    let one = checked::IntBound{ negative: false, magnitude: 1 }
+    var unit = StepUnit.Other
+    let arithmetic: ?BinOp = assignment.op
+    if arithmetic != null {
+        if int(r, p.arena) == one {
+            unit = step_unit(arithmetic)
+        }
+    } else {
+        let kind: ast::ExprKind = p.arena.expr(r).kind
+        match kind {
+            ast::ExprKind.Binary => {
+                if is_name(kind.lhs, name, p.arena, p.src) && int(kind.rhs, p.arena) == one {
+                    unit = step_unit(kind.op)
+                }
+            }
+            _ => {}
+        }
+    }
+    return Step{ text: own text, unit: unit }
+}
+
+fn step_unit(op: BinOp) StepUnit {
+    match op {
+        BinOp.Add => return StepUnit.Up
+        BinOp.Sub => return StepUnit.Down
+        _ => return StepUnit.Other
+    }
+}
+
+fn is_name(e: ast::ExprRef, name: String, arena: ast::Arena, src: diag::Source) bool {
+    let kind: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Name => return src.spelling(kind.text) == name
+        _ => return false
+    }
+}
+
+fn int(e: ast::ExprRef, arena: ast::Arena) ?checked::IntBound {
+    let kind: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Int => {
+            return checked::IntBound{
+                negative: kind.negative && kind.magnitude != 0,
+                magnitude: kind.magnitude,
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (p: Parser).operand(expr: ast::ExprRef) String {
+    let e: ast::ExprRef = expr.strip_parens(p.arena)
+    let kind: ast::ExprKind = p.arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Binary => {
+            if kind.op == BinOp.Default {
+                return "(${p.source(e)})"
+            }
+        }
+        _ => {}
+    }
+    return p.source(e).clone()
+}
+
+fn compared(
+    condition: ast::ExprRef,
+    name: String,
+    arena: ast::Arena,
+    src: diag::Source,
+) ?ast::ExprRef {
+    let kind: ast::ExprKind = arena.expr(condition.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Binary => {
+            if !kind.op.is_comparison() {
+                return null
+            }
+            if is_name(kind.lhs, name, arena, src) {
+                return kind.rhs
+            }
+            if is_name(kind.rhs, name, arena, src) {
+                return kind.lhs
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (p: mut Parser)->guessed_counter(
+    at: u32,
+    loop: u32,
+    initial: ast::ExprRef,
+    bound: ?ast::ExprRef,
+    init: String,
+) {
+    if bound == null {
+        return
+    }
+    if int(initial, p.arena) == null {
+        return
+    }
+    p.found.counters->push(
+        ast::Counter{ at: at, loop: loop, bound: bound, start: initial, init: init.clone(), .. },
+    )
+}
+
+fn (p: Parser).declaration(
+    name: String,
+    written: ?String,
+    initial: ast::ExprRef,
+    changes: bool,
+) String {
+    let value: ast::ExprRef = initial.strip_parens(p.arena)
+    let ty: String
+    if written != null {
+        ty = written
+    } else {
+        let kind: ast::ExprKind = p.arena.expr(value).kind
+        match kind {
+            ast::ExprKind.Int => {
+                if kind.negative {
+                    ty = "isize"
+                } else {
+                    ty = "usize"
+                }
+            }
+            ast::ExprKind.Float => ty = "f64"
+            _ => ty = ""
+        }
+    }
+    let keyword: String
+    if changes {
+        keyword = "var"
+    } else {
+        keyword = "let"
+    }
+    if ty.len() == 0 {
+        return "${keyword} ${name} = ${p.source(value)}"
+    }
+    return "${keyword} ${name}: ${ty} = ${p.source(value)}"
+}
+
+fn (p: mut Parser)->body_of(kw: Token, io: std::Io) ast::Block!Error {
+    let outer: ?bool = p.loop_has_break
+    p.loop_has_break = false
+    let body: ast::Block!Error = p->parse_body(
+        kw,
+        "`for`",
+        "`{` after the step",
+        kw.start,
+        "a `for`",
+        io,
+    )
+    p.loop_has_break = outer
+    if body.error != null {
+        return body.error
+    }
+    return body
+}
+
+pub fn (p: mut Parser)->ignored(kw: Token, body: ast::Block) ast::For!Error {
+    let cond: ast::ExprRef = p->new_expr(kw.start, kw.end, ast::ExprKind.Bad)
+    return ast::For{
+        start: kw.start,
+        header: ast::ForHeader.Cond{ value: cond },
+        body: ast::Block{ stmts: ast::Stmts{ .. }, start: body.start, end: body.end, .. },
+        has_break: false,
+    }
+}
+
+fn (p: Parser).range_fix(
+    name: String,
+    initial: ast::ExprRef,
+    ty: ?String,
+    condition: ast::ExprRef,
+    unit: StepUnit,
+    body: ast::Block,
+) ?String {
+    if unit == StepUnit.Other {
+        return null
+    }
+    let test_kind: ast::ExprKind = p.arena.expr(condition.strip_parens(p.arena)).kind
+    let op: BinOp
+    let limit: ast::ExprRef
+    match test_kind {
+        ast::ExprKind.Binary => {
+            if !is_name(test_kind.lhs, name, p.arena, p.src) {
+                return null
+            }
+            op = test_kind.op
+            limit = test_kind.rhs.strip_parens(p.arena)
+        }
+        _ => return null
+    }
+    if !p.stable_limit(body, limit, name) || p.body_writes(body, name) {
+        return null
+    }
+    let start: ast::ExprRef = initial.strip_parens(p.arena)
+    let start_int: ?checked::IntBound = int(start, p.arena)
+    let limit_int: ?checked::IntBound = int(limit, p.arena)
+    match p.arena.expr(start).kind {
+        ast::ExprKind.Float => return null
+        _ => {}
+    }
+    if ty == "f32" || ty == "f64" {
+        return null
+    }
+    var a: String = p.bound_text(initial)
+    if ty != null && start_int != null && limit_int != null && ty != "usize" {
+        a = "${ty}(${p.source(start)})"
+    }
+    if unit == StepUnit.Up && (op == BinOp.Lt || op == BinOp.Le) {
+        if (
+            start_int != null
+            && limit_int != null
+            && (start_int > limit_int || (start_int == limit_int && op == BinOp.Lt))
+        ) {
+            return null
+        }
+        let sym: String
+        if op == BinOp.Lt {
+            sym = "..<"
+        } else {
+            sym = "..="
+        }
+        let b: String = p.bound_text(limit)
+        return "for ${name} in ${a}${sym}${b}"
+    }
+    if unit == StepUnit.Down && (op == BinOp.Gt || op == BinOp.Ge) {
+        if op == BinOp.Ge {
+            let kind: ast::ExprKind = p.arena.expr(start).kind
+            match kind {
+                ast::ExprKind.Binary => {
+                    if (
+                        kind.op == BinOp.Sub
+                        && int(kind.rhs, p.arena)
+                            == checked::IntBound{ negative: false, magnitude: 1 }
+                    ) {
+                        let left: ast::ExprRef = kind.lhs
+                        let lo: String = p.bound_text(limit)
+                        let hi: String = p.bound_text(left)
+                        return "for ${name} in (${lo}..<${hi}).reversed()"
+                    }
+                }
+                _ => {}
+            }
+        }
+        let lo: String
+        if op == BinOp.Ge {
+            lo = p.bound_text(limit)
+        } else {
+            if limit_int == null || limit_int.negative || limit_int.magnitude >= 127 {
+                return null
+            }
+            lo = "${limit_int.magnitude + 1}"
+        }
+        if (
+            start_int != null
+            && limit_int != null
+            && (start_int < limit_int || (start_int == limit_int && op == BinOp.Gt))
+        ) {
+            return null
+        }
+        return "for ${name} in (${lo}..=${a}).reversed()"
+    }
+    return null
+}
+
+fn (p: Parser).stable_limit(body: ast::Block, bound: ast::ExprRef, counter: String) bool {
+    let kind: ast::ExprKind = p.arena.expr(bound.strip_parens(p.arena)).kind
+    match kind {
+        ast::ExprKind.Int => return true
+        ast::ExprKind.Name => {
+            return (
+                p.src.spelling(kind.text) != counter
+                && !p.body_writes(body, p.src.spelling(kind.text))
+            )
+        }
+        ast::ExprKind.Binary => {
+            match kind.op {
+                BinOp.Add, BinOp.Sub, BinOp.Mul, BinOp.Div, BinOp.Rem => {
+                    return (
+                        p.stable_limit(body, kind.lhs, counter)
+                        && p.stable_limit(body, kind.rhs, counter)
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fn (p: Parser).body_writes(body: ast::Block, name: String) bool {
+    for i, t in p.tokens {
+        if t.start <= body.start {
+            continue
+        }
+        if t.start >= body.end {
+            break
+        }
+        if !p.is_word(t, name) {
+            continue
+        }
+        var left: usize = i
+        var right: usize = i
+        for (
+            left > 0
+            && p.tokens[left - 1].tag == Tag.Lparen
+            && p.tokens[right + 1].tag == Tag.Rparen
+        ) {
+            left -= 1
+            right += 1
+        }
+        let before: lexer::Token = p.tokens[left - 1]
+        let after: lexer::Token = p.tokens[right + 1]
+        if (
+            p.is_keyword(before, "mut")
+            || p.is_keyword(before, "own")
+            || assign_op(after) != null
+            || after.tag == Tag.Arrow
+            || after.tag == Tag.PlusPlus
+            || after.tag == Tag.MinusMinus
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+fn reaches_tail(body: ast::Block, arena: ast::Arena) bool {
+    if body.stmts.count == 0 {
+        return true
+    }
+    match arena.stmts(body.stmts)[usize(body.stmts.count - 1)] {
+        ast::Stmt.Break, ast::Stmt.Ret, ast::Stmt.Panic => return false
+        _ => return true
+    }
+}
+
+struct Rename {
+    from: String,
+    to: String,
+}
+
+const COUNTER_CANDIDATES: [3]String = ["i", "j", "k"]
+
+fn (p: mut Parser)->counter_name(written: String, body_end: u32) String {
+    let discard: bool = written == "_"
+    if !discard && !p.mentioned_after(written, body_end) {
+        return written.clone()
+    }
+    if discard {
+        for name in COUNTER_CANDIDATES {
+            if p->claim(name) {
+                return name.clone()
+            }
+        }
+    }
+    let stem: String
+    if discard {
+        stem = "i"
+    } else {
+        stem = written
+    }
+    var n: usize = 2
+    for {
+        let name = "${stem}${n}"
+        if p->claim(name) {
+            return name
+        }
+        n += 1
+    }
+}
+
+fn (p: Parser).mentioned_after(word: String, body_end: u32) bool {
+    var depth: usize = 0
+    for i, t in p.tokens {
+        if t.start <= body_end {
+            continue
+        }
+        match t.tag {
+            Tag.Lbrace => depth += 1
+            Tag.Rbrace => {
+                if depth == 0 {
+                    return false
+                }
+                depth -= 1
+            }
+            Tag.Eof => return false
+            _ => {
+                if p.mentions(i, word) && !p.is_field(i) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn (p: mut Parser)->claim(name: String) bool {
+    if p.counter_names.in_ != p.fn_start {
+        p.counter_names = CounterNames{ in_: p.fn_start, .. }
+    }
+    if p.counter_names.names.contains(name) {
+        return false
+    }
+    for i in 0..<p.tokens.len() {
+        if p.mentions(i, name) {
+            return false
+        }
+    }
+    p.counter_names.names->push(name.clone())
+    return true
+}
+
+fn (p: Parser).mentions(i: usize, word: String) bool {
+    let t: lexer::Token = p.tokens[i]
+    let text: String = p.text(t)
+    match t.tag {
+        Tag.Ident => return text == word
+        Tag.String => {
+            return !lexer::is_raw(text) && text.contains(r"${") && word_at(text, word, 0) != null
+        }
+        _ => return false
+    }
+}
+
+fn (p: Parser).is_field(i: usize) bool {
+    if i == 0 {
+        return false
+    }
+    let before: lexer::Tag = p.tokens[i - 1].tag
+    return (
+        before == Tag.Dot
+        || (
+            i + 1 < p.tokens.len()
+            && p.tokens[i + 1].tag == Tag.Colon
+            && before != Tag.KwLet
+            && before != Tag.KwVar
+            && before != Tag.Lparen
+        )
+    )
+}
+
+fn word_at(text: String, word: String, from: usize) ?usize {
+    var at: usize = from
+    for {
+        let next: ?usize = text[at..].index_of(word)
+        if next == null {
+            return null
+        }
+        let i: usize = at + next
+        let end: usize = i + word.len()
+        if (
+            (i == 0 || !is_word_byte(text[i - 1]))
+            && (end == text.len() || !is_word_byte(text[end]))
+        ) {
+            return i
+        }
+        at = i + 1
+    }
+}
+
+fn is_word_byte(c: u8) bool {
+    return ascii::is_letter(c) || ascii::is_digit(c) || c == '_'
+}
+
+fn (_: Parser).rename_words(text: String, rename: ?Rename) String {
+    if rename == null {
+        return text.clone()
+    }
+    var out = ""
+    var last: usize = 0
+    var at: usize = 0
+    for let i = word_at(text, rename.from, at) {
+        let end: usize = i + rename.from.len()
+        at = end
+        if (
+            (i > 0 && text[i - 1] == '.')
+            || (
+                end < text.len()
+                && text[end] == ':'
+                && (end + 1 == text.len() || text[end + 1] != ':')
+            )
+        ) {
+            continue
+        }
+        out->append(text[last..<i])
+        out->append(rename.to)
+        last = end
+    }
+    out->append(text[last..])
+    return out
+}
+
+fn (p: Parser).renamed_uses(start: usize, end: usize, r: Rename) ?List<diag::Piece> {
+    var out = List<diag::Piece>.new()
+    for i, t in p.tokens {
+        if usize(t.start) < start {
+            continue
+        }
+        if usize(t.start) >= end {
+            break
+        }
+        if !p.mentions(i, r.from) || p.is_field(i) {
+            continue
+        }
+        if t.tag != Tag.Ident {
+            return null
+        }
+        out->push(diag::Piece{ start: t.start, end: t.end, text: r.to.clone(), .. })
+    }
+    return out
+}
+
+fn (p: Parser).with_pieces(start: usize, end: usize, pieces: []diag::Piece) String {
+    var out = ""
+    var last: usize = start
+    for x in pieces {
+        out->append(p.src.text[last..<usize(x.start)])
+        out->append(x.text)
+        last = usize(x.end)
+    }
+    out->append(p.src.text[last..<end])
+    return out
+}
+
+fn (_: Parser).rename_note(rename: ?Rename) String {
+    if rename == null {
+        return ""
+    }
+    return "; the counter is `${rename.to}` in the body too: declared before the loop, it is in scope after it, where `${rename.from}` is used"
+}
+
+fn (p: mut Parser)->condition_fix(
+    offset: u32,
+    from: u32,
+    head_end: u32,
+    body: ast::Block,
+    init: String,
+    cond: String,
+    tail_step: ?String,
+    rename: ?Rename,
+    code: String,
+    message: String,
+    note: String,
+) {
+    let fix: String
+    if tail_step != null {
+        fix = "write `${init}`, then `for ${cond} {`; put `${tail_step}` at the end of each pass and before any `continue`${note}"
+    } else {
+        fix = "write `${init}`, then `for ${cond} {`; the final exit needs no step, but any `continue` does${note}"
+    }
+    let src: String = p.src.text
+    let indent_start: usize = (src[..<usize(from)].last_index_of("\n") ?? usize.MAX) +% 1
+    let indent: String = src[indent_start..<usize(from)]
+    if (
+        trim_bytes(indent, " \t").len() != 0
+        || src[usize(from)..<usize(head_end)].contains("//")
+        || body.start >= body.end
+        || src.get(usize(body.start)) != u8('{')
+        || src.get(usize(body.end)) != u8('}')
+    ) {
+        p->report(offset, code, message, fix)
+        return
+    }
+    for i in 0..<p.tokens.len() {
+        let t: lexer::Token = p.tokens[i]
+        if t.start <= body.start {
+            continue
+        }
+        if t.start >= body.end {
+            break
+        }
+        if t.tag == Tag.KwContinue {
+            p->report(offset, code, message, fix)
+            return
+        }
+    }
+    let tail_line: usize = (src[..<usize(body.end)].last_index_of("\n") ?? usize.MAX) +% 1
+    let standalone_close: bool = (
+        tail_line > usize(body.start)
+        && trim_bytes(src[tail_line..<usize(body.end)], " \t").len() == 0
+    )
+    let head = "${init}\n${indent}for ${cond}"
+    if head.contains("…") {
+        p->report(offset, code, message, fix)
+        return
+    }
+    var pieces = List<diag::Piece>.new()
+    let uses: List<diag::Piece>
+    if rename == null {
+        uses = List<diag::Piece>.new()
+    } else {
+        let renamed: ?List<diag::Piece> = p.renamed_uses(
+            usize(body.start) + 1,
+            usize(body.end),
+            rename,
+        )
+        if renamed == null {
+            p->report(offset, code, message, fix)
+            return
+        }
+        uses = own renamed
+    }
+    if tail_step == null || standalone_close {
+        pieces->push(diag::Piece{ start: from, end: head_end, text: own head, .. })
+        pieces->append(own uses)
+        if tail_step != null {
+            pieces->push(
+                diag::Piece{
+                    start: u32(tail_line),
+                    end: u32(tail_line),
+                    text: "${indent}    ${tail_step}\n",
+                    ..
+                },
+            )
+        }
+    } else {
+        let kept: String = p.with_pieces(usize(body.start) + 1, usize(body.end), uses)
+        let inside: String = trim_bytes(kept, " \t")
+        if inside.contains("\n") || inside.contains("//") {
+            p->report(offset, code, message, fix)
+            return
+        }
+        let replacement: String
+        if inside.len() == 0 {
+            replacement = "${indent}    ${tail_step}\n${indent}"
+        } else {
+            replacement = "${indent}    ${inside}\n${indent}    ${tail_step}\n${indent}"
+        }
+        pieces->push(diag::Piece{ start: from, end: body.start + 1, text: "${head} {\n", .. })
+        pieces->push(diag::Piece{ start: body.start + 1, end: body.end, text: own replacement, .. })
+    }
+    p.diags->add_edit(p.src, offset, code.clone(), message.clone(), own fix, own pieces)
+}
+
+/// Reports a written stride, with an edit when the range and body allow one.
+pub fn (p: mut Parser)->stride_fix(
+    kw: Token,
+    stride: Stride,
+    head_end: u32,
+    body: ast::Block,
+) !Error {
+    let r: ast::Range = stride.range
+    if r.reversed && r.counter.text(p.src) != "_" {
+        return try p->reversed_stride(kw, stride, body)
+    }
+    let tail: bool = reaches_tail(body, p.arena)
+    let written: String = r.counter.text(p.src).clone()
+    let name: String = p->counter_name(written, body.end)
+    let rename: ?Rename
+    if written == "_" || name == written {
+        rename = null
+    } else {
+        rename = Rename{ from: written.clone(), to: name.clone() }
+    }
+    let init: String = p.declaration(name, null, r.start, tail || p.body_writes(body, written))
+    let sym: String
+    if r.inclusive {
+        sym = "<="
+    } else {
+        sym = "<"
+    }
+    let cond = "${name} ${sym} ${p.operand(r.end)}"
+    p->guessed_counter(stride.at, kw.start, r.start, r.end, init)
+    let step: ?String
+    if tail {
+        step = "${name} += ${p.source(stride.step)}"
+    } else {
+        step = null
+    }
+    let note = "${p.rename_note(rename)}${STRIDE_NOTE}"
+    p->condition_fix(
+        stride.at,
+        kw.start,
+        head_end,
+        body,
+        init,
+        cond,
+        step,
+        rename,
+        "range-value",
+        STRIDE_MESSAGE,
+        note,
+    )
+}
+
+const STRIDE_MESSAGE: String = "a range is not a value and has no `.step_by()`"
+const STRIDE_NOTE: String = "; for fixed-width parts of a run, use `.chunks(n)`"
+
+fn (p: mut Parser)->reversed_stride(kw: Token, stride: Stride, body: ast::Block) !Error {
+    let r: ast::Range = stride.range
+    let name: String = r.counter.text(p.src)
+    let start: ?checked::IntBound = int(r.start, p.arena)
+    let off: String
+    if start == checked::IntBound{ negative: false, magnitude: 0 } {
+        off = name
+    } else {
+        off = "(${name} - ${p.term(r.start)})"
+    }
+    let skip = "if ${off} % ${p.term(stride.step)} != 0"
+    let src: String = p.src.text
+    let chain: String = src[usize(stride.chain[0])..<usize(stride.chain[1])]
+    let fix = "write `.reversed()` in place of `${chain}`, and start the body with an `${skip}` that does `continue`${STRIDE_NOTE}"
+    let indent_start: usize = (src[..<usize(kw.start)].last_index_of("\n") ?? usize.MAX) +% 1
+    let indent: String = src[indent_start..<usize(kw.start)]
+    let k: ?checked::IntBound = int(stride.step, p.arena)
+    if (
+        start == null
+        || start.negative
+        || k == null
+        || k.negative
+        || k.magnitude < 1
+        || trim_bytes(indent, " \t").len() != 0
+        || src.get(usize(body.start)) != u8('{')
+        || src.get(usize(body.start) + 1) != u8('\n')
+    ) {
+        p->report(stride.at, "range-value", STRIDE_MESSAGE, fix)
+        return
+    }
+    let pieces = List<diag::Piece>.from([
+        diag::Piece{ start: stride.chain[0], end: stride.chain[1], text: ".reversed()", .. },
+        diag::Piece{
+            start: body.start + 1,
+            end: body.start + 1,
+            text: "\n${indent}    ${skip} {\n${indent}        continue\n${indent}    }",
+            ..
+        },
+    ])
+    p.diags->add_edit(p.src, stride.at, "range-value", STRIDE_MESSAGE, own fix, own pieces)
+}
+
+fn (p: Parser).term(e: ast::ExprRef) String {
+    let x: ast::ExprRef = e.strip_parens(p.arena)
+    let kind: ast::ExprKind = p.arena.expr(x).kind
+    match kind {
+        ast::ExprKind.Name => return p.source(x).clone()
+        ast::ExprKind.Int => {
+            if !kind.negative {
+                return p.source(x).clone()
+            }
+        }
+        _ => {}
+    }
+    return "(${p.source(x)})"
+}
+
+fn trim_start_bytes(text: String, bytes: String) String in text {
+    var first: usize = 0
+    for first < text.len() && bytes.bytes().contains(text[first]) {
+        first += 1
+    }
+    return text[first..]
+}
+
+fn trim_end_bytes(text: String, bytes: String) String in text {
+    var end: usize = text.len()
+    for end > 0 && bytes.bytes().contains(text[end - 1]) {
+        end -= 1
+    }
+    return text[..<end]
+}
+
+fn trim_bytes(text: String, bytes: String) String in text {
+    return trim_end_bytes(trim_start_bytes(text, bytes), bytes)
+}
