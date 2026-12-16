@@ -1,0 +1,140 @@
+import c
+import std
+import std::process
+import std::ptr
+import std::stdout
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() == 2 && args[1] == "child" {
+        try stdout::print("child\n", io)
+        return 0
+    }
+    if args.len() == 2 && args[1] == "fault" {
+        fault()
+        return 3
+    }
+    if args.len() != 3 {
+        return 2
+    }
+
+    let wire_len: usize = read_header(args[1], args[2])
+    let cpu = io.cpu()
+    let first: i32
+    let second: i32
+    taskgroup (cpu) {
+        first = spawn load(-7)
+        second = spawn load(-11)
+    }
+    if first != 98 || second != 106 {
+        panic("unexpected callback results")
+    }
+
+    let exe: String = try process::executable(io)
+    var child = process::Command.new(exe, ["child"])
+    child.env->put("LLVM_PROFILE_FILE", "child.profraw")
+    let output: process::Output = try child.run(process::Stdin.Empty, io)
+    if (
+        output.exit != process::Exit.Exited{ code: 0 }
+        || output.stdout != "child\n"
+        || output.stderr != ""
+    ) {
+        panic("unexpected child result")
+    }
+    try stdout::print(
+        "header pilot_decl: ${wire_len} bytes; slots ${first}, ${second}; child ok\n",
+        io,
+    )
+    return 0
+}
+
+#c(blocks)
+fn read_header(header: String, store: String) usize {
+    let target: ?String = ptr::read_string(c::pilot_target())
+    if target == null {
+        panic("missing target")
+    }
+    let target_bytes: []u8 = target
+    let header_bytes: []u8 = header
+    var request = c::kova_cread_request.zero()
+    request.abi_version = c::KOVA_CREAD_ABI_VERSION
+    request.mode = c::KOVA_CREAD_TABLE
+    request.target.data = ptr::of(target_bytes[0])
+    request.target.len = target_bytes.len()
+    request.path.data = ptr::of(header_bytes[0])
+    request.path.len = header_bytes.len()
+    var buffer = c::kova_cread_buffer.zero()
+    let status: i32 = c::kova_cread(request, mut buffer)
+    let size: usize = buffer.len
+    if (
+        status != c::KOVA_CREAD_OK
+        || size != buffer.table_len
+        || size < 24
+        || size > 4096
+        || buffer.data == null
+    ) {
+        c::kova_cread_free(mut buffer)
+        panic("C reader did not return a table")
+    }
+    let wire: List<u8> = ptr::read_bytes(buffer.data, size)
+    c::kova_cread_free(mut buffer)
+    // KCR v1, two one-byte target tags, then the function-map key array. Decode
+    // just the first row's name; this does not need a second full table decoder.
+    if (
+        wire[0..<4] != [75, 67, 82, 1]
+        || wire[6..<10] != [1, 0, 0, 0]
+        || wire[10..<14] != [10, 0, 0, 0]
+        || wire[14..<24] != "pilot_decl".bytes()
+    ) {
+        panic("C reader did not return the fixture declaration")
+    }
+    save_table(store, wire)
+    return size
+}
+
+#c(blocks)
+fn save_table(path: String, wire: []u8) {
+    var status: i32 = 0
+    var options = c::KstashOptions.zero()
+    options.budget = 1048576
+    options.lock_timeout_ms = 1000
+    let stash: ?Ptr<c::Kstash> = c::kstash_open(path.bytes(), path.len(), options, mut status)
+    if stash == null || status != c::KSTASH_OK {
+        panic("could not open the body store")
+    }
+    let key = List<u8>.filled(32, 42)
+    let size = u32(wire.len())
+    let wrote: i32 = c::kstash_put_many(stash, key, key.len(), wire, wire.len(), size, 1)
+    var bytes = List<u8>.filled(wire.len(), 0)
+    var sizes: [1]u32 = [0]
+    let read: i64 = c::kstash_get_many(
+        stash,
+        key,
+        key.len(),
+        mut bytes,
+        bytes.len(),
+        mut sizes[0],
+        1,
+    )
+    c::kstash_close(stash)
+    if wrote != c::KSTASH_OK || read != 1 || sizes[0] != size || bytes != wire {
+        panic("body store did not round-trip the table")
+    }
+}
+
+#c(thread_bound)
+fn load(value: i32) i32 {
+    return c::pilot_load(double_slot, value)
+}
+
+export fn double_slot(value: i32) i32 {
+    return value * 2
+}
+
+#c(never_blocks)
+fn fault() {
+    // The checking heap keeps the old allocation protected after reserve moves it.
+    var bytes = List<u8>.filled(65536, 42)
+    let stale: Ptr<u8> = ptr::of(bytes[0])
+    bytes->reserve(131072)
+    c::pilot_fault(stale)
+}

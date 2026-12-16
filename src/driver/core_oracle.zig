@@ -64,7 +64,14 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
         try stderr.print("error[llvm-oracle]: Clang could not compile {s}\n{s}{s}", .{ ir, made.stdout, made.stderr });
         return null;
     }
-    const bytes = try Io.Dir.cwd().readFileAlloc(io, obj, a, .limited(64 * 1024 * 1024));
+    const object_limit_mib = 64;
+    const bytes = Io.Dir.cwd().readFileAlloc(io, obj, a, .limited(object_limit_mib * 1024 * 1024)) catch |err| switch (err) {
+        error.StreamTooLong => {
+            try stderr.print("error[llvm-oracle]: the Clang object reaches the {d} MiB read limit\n", .{object_limit_mib});
+            return null;
+        },
+        else => return err,
+    };
     const parsed = (if (os == .macos) macho.read(a, bytes) else elf.read(a, bytes)) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
@@ -92,7 +99,10 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
     var found_tests: usize = 0;
     for (symbols, parsed.symbols, 0..) |*sym, prop, i| switch (sym.linkage) {
         .global => |def| {
-            const link = sink.m.links.get(def.name.spelling) orelse return error.UnexpectedLLVMDefinition;
+            const link = sink.m.links.get(def.name.spelling) orelse {
+                try stderr.print("error[llvm-oracle]: unexpected definition {s}\n", .{def.name.spelling});
+                return null;
+            };
             sym.linkage = if (link.visibility == .exported)
                 .{ .exported = .{ .name = link.name, .range = def.range } }
             else

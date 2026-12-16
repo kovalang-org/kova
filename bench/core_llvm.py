@@ -27,16 +27,20 @@ RELEASE_LANES = ('native', 'llvm-o2-release')
 MAC_LANES = (*RELEASE_LANES, 'zig')
 
 
+def build_command(kova, source, *, oracle, release):
+    make = [str(kova), '--internal-llvm' if oracle else 'build', *build_output_flags(kova)]
+    if release:
+        make.append('--release')
+    return [*make, str(source)]
+
+
 def core_binary(out, source, name, kova, *, oracle, release=False):
     out.mkdir()
     env = dict(bench.ENV, XDG_CACHE_HOME=str(out / 'cache'), TMPDIR=str(out))
     ir = out / 'core.ll'
     if oracle:
         env['KOVA_INTERNAL_LLVM_IR'] = str(ir)
-    make = [str(kova), '--internal-llvm' if oracle else 'build', *build_output_flags(kova)]
-    if release:
-        make.append('--release')
-    make.append(str(source))
+    make = build_command(kova, source, oracle=oracle, release=release)
     inputs.logged(make, out / 'build.log', cwd=out, env=env)
     info = dict(build=make, build_env=env, build_cwd=str(out))
     if oracle:
