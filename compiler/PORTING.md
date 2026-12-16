@@ -366,6 +366,17 @@ rm -rf -- "$scratch"
 
 `tools/selfhost/launch_receipt.py KOVA OUT` builds the launch slice and a probe with a Zig-built install and runs each row through both: `kova run` of the probe against the slice's `run`, and the relay, qemu-user relay, guard and helper command lines given to both binaries. It compares status, output, error output and what is left in `$TMPDIR` or the helper's report, byte for byte. `--host linux-arm64` or `--host macos` runs it there through `tools/remote_run.py` with a ReleaseFast install built at the commit.
 
+## Making a package in place
+
+- `init.init_package` is `kova init` after its command line: it returns what the command prints on each stream and its status (`Said`), a failed read or write on the error stream as `FileFailure.message` words it, so the caller owns the streams. Its helpers note each failure's `Doing` where the call is made: `InitSource` for a move, `InitPackage` for the rest.
+- Zig writes the manifest and the starter files as unnamed files (`O_TMPFILE`) that `linkat` gives a name only where it is free. Kova's std has no such file that can't replace one, so `install` writes them whole in a hidden directory of its own beside them, `.kova-init-<token>`, and hard-links each to a free name (`Dir.hard_link`); it removes that directory as it ends, success or not, so only a process killed or crashed before then leaves it, holding whole copies of what it wrote; Zig on Linux leaves nothing there. A package's build reads none of it, so it is inert, and deleting it is safe. When this `init` ships, `docs/cli.md`'s Init section says so, unless std has gained a no-replace finish for `fs::Draft` by then, which removes the directory. A source moves by `Dir.publish`, the no-replace rename Zig's `renamePreserve` is. Each step's undo is written out where the step can fail, in Zig's `errdefer` order: the starters linked or the sources moved, then `src/`.
+- `fs::realpath` gives null where a name before the last is a file; Zig's `realpath` fails with `NotDir`. `present` gives that error back from the nearest existing directory above the folder, so the failure reads the same. Zig's `dirname` and `basename`, which differ from `std::path`'s for a path of one name and for `/`, are mirrored as prefix lengths (`parent`, `last_name`).
+- The listing is `Dir.readdir`'s, in name order. Zig iterates in the order the file system lists, so of two non-regular `*.kova` entries it names the first it meets; here, the first by name. The receipt compares that case's status, output and files, and counts its error output as skipped.
+
+### Init receipt
+
+[written_outputs](tests/written_outputs/src/main.kova) runs each `kova init` case its `generate.py` writes twice, in two copies of one directory: by the installed compiler, and by the driver itself, which runs `init_package` with the same command line and working directory. It compares the exit status, output, error output and the files left (names, kinds, permission bits, bytes and link targets), the copy's root written `<root>`. The rollback controls, a manifest made after the checks and a source gone after the listing, are `init.test.kova`'s: what was moved goes back, nothing is replaced, and no staging directory is left.
+
 ## Not ported
 
 - `doc.zig` test “a failed write leaves no pending documents”: ordinary collections do not expose a recoverable write allocation failure or a test allocator.

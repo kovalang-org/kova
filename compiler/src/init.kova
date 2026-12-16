@@ -1,0 +1,432 @@
+//! `kova init`: makes a package in a directory, in place. The loose sources there move into
+//! `src/`, or `src/` gets a starter program and its test, and the manifest comes last, so a
+//! directory with a `kova.toml` holds a whole package. Nothing `init` publishes replaces a
+//! file: a name taken after its checks fails it, and it puts back what it had moved.
+
+import std
+import std::fs
+import std::path
+import std::random
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::target
+
+/// What `src/` gets where the directory has no sources: a program and its test.
+const STARTER_MAIN: String = "import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print(\"Hello, Kova!\\n\", io)\n}\n"
+const STARTER_TEST: String = "import std::testing\n\ntest \"addition\" {\n    let sum: u8 = 1 + 1\n    testing::expect(sum == 2)\n}\n"
+
+/// What a command printed, each stream whole, and its exit status.
+pub struct Said {
+    pub out: String = "",
+    pub err: String = "",
+    pub status: u8 = 0,
+}
+
+/// A refusal: `error: <message>` on the error stream, status 1.
+fn (s: mut Said)->refuse(message: String) {
+    s.err->append("error: ${message}\n")
+    s.status = 1
+}
+
+/// `kova init`: a package in `folder`, as given (`.` where none was), named `given_name`, else
+/// after the directory. A failed read or write is said on the error stream, as for every
+/// command whose output stream a program or a pipe may read.
+pub fn init_package(folder: String, given_name: ?String, io: std::Io) Said {
+    var said = Said{ .. }
+    let made: !host::FileFailure = init_in(folder, given_name, mut said, io)
+    if made.error != null {
+        said.err->append(made.error.message("init"))
+        said.status = 1
+    }
+    return said
+}
+
+fn init_in(folder: String, given_name: ?String, said: mut Said, io: std::Io) !host::FileFailure {
+    if folder.len() == 0 {
+        said->refuse("an empty path names no directory; omit it to use the working directory")
+        return
+    }
+    let doing = host::Doing.InitPackage{ path: folder.clone() }
+    let found: ?String!std::IoError = present(folder, io)
+    if found.error != null {
+        return host::FileFailure.at(doing, found.error)
+    }
+    let existing: bool = found != null
+    let location: String
+    if found != null {
+        location = own found
+    } else {
+        let made: ?String!std::IoError = new_location(folder, io)
+        if made.error != null {
+            return host::FileFailure.at(doing, made.error)
+        }
+        if made == null {
+            said->refuse(
+                "`${folder}` uses `..` after a directory that doesn't exist; name the directory without that `..`",
+            )
+            return
+        }
+        location = own made
+    }
+    if inside_testdata(location) {
+        said->refuse("`${folder}` is inside `testdata/`; choose a directory outside `testdata/`")
+        return
+    }
+    let name: String
+    if given_name != null {
+        name = given_name.clone()
+    } else {
+        name = target::to_snake_case(last_name(location).replace_all("-", "_"))
+    }
+    let problem: ?String = package::bad_name(name, package::Named.Package)
+    if problem != null {
+        said->refuse("${problem}; choose a package name with `--name=NAME`")
+        return
+    }
+
+    if !existing {
+        let mkdir: !std::IoError = fs::mkdir(location, io)
+        if mkdir.error != null {
+            return host::FileFailure.at(doing, mkdir.error)
+        }
+    }
+    let opened: fs::Dir!std::IoError = fs::Dir.open(location, io)
+    if opened.error != null {
+        return host::FileFailure.at(doing, opened.error)
+    }
+    let dir: fs::Dir = opened
+    for reserved in ["kova.toml", "src"] {
+        let at: ?fs::Stat!std::IoError = fs::lstat("${location}/${reserved}", io)
+        if at.error != null {
+            return host::FileFailure.at(doing, at.error)
+        }
+        if at != null {
+            said->refuse(
+                "`${folder}` already contains `${reserved}`; choose a directory with no `kova.toml` or `src/`",
+            )
+            return
+        }
+    }
+
+    let listed: List<fs::DirEntry>!std::IoError = dir.readdir(io)
+    if listed.error != null {
+        return host::FileFailure.at(doing, listed.error)
+    }
+    let entries: List<fs::DirEntry> = listed
+    var sources = List<String>.new()
+    for entry in entries {
+        if !entry.name.ends_with(".kova") || entry.kind == fs::Kind.Dir {
+            continue
+        }
+        if entry.kind != fs::Kind.File {
+            said->refuse(
+                "`${entry.name}` is not a regular source file; move it aside or replace it with a regular file before running `kova init`",
+            )
+            return
+        }
+        sources->push(entry.name.clone())
+    }
+    for source in sources {
+        let bad: ?target::NameProblem = package::source_name_problem(source)
+        if bad != null {
+            said->refuse("${bad.message}; ${bad.fix} before running `kova init`")
+            return
+        }
+    }
+
+    let manifest = "name = \"${name}\"\nversion = \"0.1.0\"\n"
+    try install(dir, location, sources, manifest, doing, mut said, io)
+    said.out->append("initialized package ${name}\n")
+    for source in sources {
+        said.out->append("moved  ${source} -> src/${source}\n")
+    }
+}
+
+/// `folder` with every link resolved, null where nothing is there. A name past a file is
+/// `NotDir`, as the system's `realpath` gives it: `fs::realpath` gives null.
+fn present(folder: String, io: std::Io) ?String!std::IoError {
+    let resolved: ?String = try fs::realpath(folder, io)
+    if resolved != null {
+        return resolved
+    }
+    var up: ?usize = parent(folder, folder.len())
+    for {
+        let base: ?fs::Stat = try fs::stat(prefix(folder, up), io)
+        if base != null {
+            if base.kind != fs::Kind.Dir {
+                return std::IoError.NotDir
+            }
+            return null
+        }
+        if up == null {
+            return null
+        }
+        up = parent(folder, up)
+    }
+}
+
+/// Where a `folder` that isn't there yet goes: its nearest existing directory resolved
+/// first, as a link there can lead into `testdata/`, then the names after it. Null where one
+/// of those is `..`, which has no directory to go up from.
+fn new_location(folder: String, io: std::Io) ?String!std::IoError {
+    var up: ?usize = parent(folder, folder.len())
+    for {
+        let base: ?String = try fs::realpath(prefix(folder, up), io)
+        if base != null {
+            var from: usize = up ?? 0
+            for from < folder.len() && folder[from] == '/' {
+                from += 1
+            }
+            let tail: String = folder[from..]
+            for part in tail.split("/") {
+                if part == ".." {
+                    return null
+                }
+            }
+            return path::resolve(tail, base)
+        }
+        if up == null {
+            return std::IoError.NotFound
+        }
+        up = parent(folder, up)
+    }
+}
+
+/// The first `n` bytes of `p`, a directory it names; `.` where `n` is null.
+fn prefix(p: String, n: ?usize) String in p {
+    if n == null {
+        return "."
+    }
+    return p[..<n]
+}
+
+/// How long the part of `p[..<end]` is that names the directory its last name is in, as it
+/// is written: `a//b/` → `a`, `/a` → `/`; null for a path of one name, or of none.
+fn parent(p: String, end: usize) ?usize {
+    var last: usize = end
+    for last > 0 && p[last - 1] == '/' {
+        last -= 1
+    }
+    for last > 0 && p[last - 1] != '/' {
+        last -= 1
+    }
+    if last == 0 {
+        return null
+    }
+    var stop: usize = last
+    for stop > 0 && p[stop - 1] == '/' {
+        stop -= 1
+    }
+    if stop == 0 {
+        return 1
+    }
+    return stop
+}
+
+/// The last name of the path `p`; empty for `/`.
+fn last_name(p: String) String in p {
+    let name: String = path::basename(p)
+    if name == "/" {
+        return p[..<0]
+    }
+    return name
+}
+
+/// Whether a name of the path `dir` is `testdata`.
+fn inside_testdata(dir: String) bool {
+    for part in dir.split("/") {
+        if part == "testdata" {
+            return true
+        }
+    }
+    return false
+}
+
+/// Puts the package's files in `dir`, at `location`: `sources` moved into a new `src/`, or the
+/// starter files written there, then the manifest. Each file it writes is written whole in a
+/// hidden directory of its own beside them, then linked into place under a name that must be
+/// free, so no file appears part written. A failure puts back what it moved and removes what
+/// it made; one that can't be undone is said on the error stream, with what to do by hand. The
+/// process ending before this returns, killed or crashed, leaves the hidden directory.
+fn install(
+    dir: fs::Dir,
+    location: String,
+    sources: []String,
+    manifest: String,
+    doing: host::Doing,
+    said: mut Said,
+    io: std::Io,
+) !host::FileFailure {
+    let stage_name = ".kova-init-${random::token(io)}"
+    let made: !std::IoError = dir.create_dir(stage_name, io)
+    if made.error != null {
+        return host::FileFailure.at(doing, made.error)
+    }
+    let opened: fs::Dir!std::IoError = dir.open_dir(stage_name, io)
+    if opened.error != null {
+        if dir.remove_dir(stage_name, io).error != null {}
+        return host::FileFailure.at(doing, opened.error)
+    }
+    let stage: fs::Dir = opened
+    // The manifest first, then the starter files where there are no sources.
+    var staged = List<String>.new()
+    var texts = List<String>.new()
+    staged->push("kova.toml")
+    texts->push(manifest.clone())
+    if sources.len() == 0 {
+        staged->push("main.kova")
+        texts->push(STARTER_MAIN)
+        staged->push("main.test.kova")
+        texts->push(STARTER_TEST)
+    }
+    let installed: !host::FileFailure = install_staged(
+        dir,
+        stage,
+        location,
+        sources,
+        staged,
+        texts,
+        doing,
+        mut said,
+        io,
+    )
+    for name in staged {
+        if stage.remove_file(name, io).error != null {}
+    }
+    if dir.remove_dir(stage_name, io).error != null {}
+    if installed.error != null {
+        return installed.error
+    }
+}
+
+fn install_staged(
+    dir: fs::Dir,
+    stage: fs::Dir,
+    location: String,
+    sources: []String,
+    staged: []String,
+    texts: []String,
+    doing: host::Doing,
+    said: mut Said,
+    io: std::Io,
+) !host::FileFailure {
+    for i, name in staged {
+        let written: !std::IoError = write_new(stage, name, texts[i], io)
+        if written.error != null {
+            return host::FileFailure.at(doing, written.error)
+        }
+    }
+    let src_made: !std::IoError = dir.create_dir("src", io)
+    if src_made.error != null {
+        return host::FileFailure.at(doing, src_made.error)
+    }
+    let filled: !host::FileFailure = fill_src(
+        dir,
+        stage,
+        location,
+        sources,
+        staged,
+        doing,
+        mut said,
+        io,
+    )
+    if filled.error != null {
+        let removed: !std::IoError = dir.remove_dir("src", io)
+        if removed.error != null && removed.error != std::IoError.NotFound {
+            let why: String = host::Cause.of(removed.error).name()
+            said.err->append(
+                "error: couldn't remove `${location}/src` (${why}); check its contents and remove it once empty before retrying\n",
+            )
+        }
+        return filled.error
+    }
+}
+
+/// `src/`'s files, then the manifest: on a failure, `src/` is as it was made, empty unless a
+/// move couldn't be undone.
+fn fill_src(
+    dir: fs::Dir,
+    stage: fs::Dir,
+    location: String,
+    sources: []String,
+    staged: []String,
+    doing: host::Doing,
+    said: mut Said,
+    io: std::Io,
+) !host::FileFailure {
+    let opened: fs::Dir!std::IoError = dir.open_dir("src", io)
+    if opened.error != null {
+        return host::FileFailure.at(doing, opened.error)
+    }
+    let src: fs::Dir = opened
+    if sources.len() == 0 {
+        // The starter files, then the manifest; on a failure, the starters linked are removed.
+        var linked: usize = 0
+        for name in staged[1..] {
+            let link: !std::IoError = stage.hard_link(name, src, name, io)
+            if link.error != null {
+                remove_linked(src, staged[1..<(1 + linked)], io)
+                return host::FileFailure.at(doing, link.error)
+            }
+            linked += 1
+        }
+        let published: !std::IoError = stage.hard_link("kova.toml", dir, "kova.toml", io)
+        if published.error != null {
+            remove_linked(src, staged[1..], io)
+            return host::FileFailure.at(doing, published.error)
+        }
+        return
+    }
+    // A source moves to a free name only: one made after the checks stays, and fails the move.
+    var moved: usize = 0
+    for source in sources {
+        let move: !std::IoError = dir.publish(source, src, source, io)
+        if move.error != null {
+            move_back(dir, src, location, sources[..<moved], mut said, io)
+            return host::FileFailure.at(
+                host::Doing.InitSource{ file: source.clone(), dir: location.clone() },
+                move.error,
+            )
+        }
+        moved += 1
+    }
+    let published: !std::IoError = stage.hard_link("kova.toml", dir, "kova.toml", io)
+    if published.error != null {
+        move_back(dir, src, location, sources, mut said, io)
+        return host::FileFailure.at(doing, published.error)
+    }
+}
+
+/// Writes `text` to a new file `name` in `dir`.
+fn write_new(dir: fs::Dir, name: String, text: String, io: std::Io) !std::IoError {
+    var file: fs::FileWriter = try dir.create_file(name, io)
+    try file->write(text, io)
+}
+
+/// Removes the starter files `names` linked into `src`; one already gone is left so.
+fn remove_linked(src: fs::Dir, names: []String, io: std::Io) {
+    for name in names {
+        if src.remove_file(name, io).error != null {}
+    }
+}
+
+/// Moves each of `sources` back from `src` to `dir`, to a free name only; one that can't be is
+/// said, with where it is.
+fn move_back(
+    dir: fs::Dir,
+    src: fs::Dir,
+    location: String,
+    sources: []String,
+    said: mut Said,
+    io: std::Io,
+) {
+    for source in sources {
+        let back: !std::IoError = src.publish(source, dir, source, io)
+        if back.error != null {
+            let why: String = host::Cause.of(back.error).name()
+            said.err->append(
+                "error: couldn't move `${location}/src/${source}` back to `${location}/${source}` (${why}); move it back without replacing any file\n",
+            )
+        }
+    }
+}

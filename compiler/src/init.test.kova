@@ -1,0 +1,117 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::host
+
+fn write(p: String, text: String, io: std::Io) !std::IoError {
+    var out = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try out->write(text, io)
+}
+
+fn read(p: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(p, io)
+    return try input->read_all(1024, io)
+}
+
+/// The names in `dir`, in order.
+fn names(dir: String, io: std::Io) String!std::IoError {
+    var out = ""
+    for e in (try fs::readdir(dir, io)) ?? List<fs::DirEntry>.new() {
+        out->append("${e.name} ")
+    }
+    return out
+}
+
+test "a manifest made after the checks stays, and the sources moved go back" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    try write("${root}/a.kova", "fn main() {}\n", io)
+    try write("${root}/b.kova", "pub fn b() {}\n", io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    // Made between the checks and the manifest's publication.
+    try write("${root}/kova.toml", "mine\n", io)
+    var said = Said{ .. }
+    let sources: [2]String = ["a.kova", "b.kova"]
+    let doing = host::Doing.InitPackage{ path: "pkg" }
+    let installed: !host::FileFailure = install(
+        dir,
+        root,
+        sources,
+        "name = \"p\"\n",
+        doing,
+        mut said,
+        io,
+    )
+    testing::expect(installed.error == host::FileFailure.at(doing, std::IoError.AlreadyExists))
+    testing::expect((try read("${root}/kova.toml", io)) == "mine\n")
+    testing::expect((try read("${root}/a.kova", io)) == "fn main() {}\n")
+    testing::expect((try names(root, io)) == "a.kova b.kova kova.toml ")
+    testing::expect(said.err == "")
+    try fs::remove_tree(root, io)
+}
+
+test "a source gone after the listing fails its move, and those moved before it go back" (
+    io: std::Io,
+) {
+    let root: String = try fs::mkdtemp(io)
+    try write("${root}/a.kova", "fn main() {}\n", io)
+    try write("${root}/z.kova", "pub fn z() {}\n", io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    var said = Said{ .. }
+    let sources: [3]String = ["a.kova", "gone.kova", "z.kova"]
+    let doing = host::Doing.InitPackage{ path: "pkg" }
+    let installed: !host::FileFailure = install(
+        dir,
+        root,
+        sources,
+        "name = \"p\"\n",
+        doing,
+        mut said,
+        io,
+    )
+    let moving = host::Doing.InitSource{ file: "gone.kova", dir: root.clone() }
+    testing::expect(installed.error == host::FileFailure.at(moving, std::IoError.NotFound))
+    testing::expect((try names(root, io)) == "a.kova z.kova ")
+    testing::expect((try read("${root}/a.kova", io)) == "fn main() {}\n")
+    testing::expect(said.err == "")
+    try fs::remove_tree(root, io)
+}
+
+test "the starter files linked go where the manifest can't be published" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try write("${root}/kova.toml", "mine\n", io)
+    var said = Said{ .. }
+    let doing = host::Doing.InitPackage{ path: "pkg" }
+    let none: [0]String = []
+    let installed: !host::FileFailure = install(
+        dir,
+        root,
+        none,
+        "name = \"p\"\n",
+        doing,
+        mut said,
+        io,
+    )
+    testing::expect(installed.error == host::FileFailure.at(doing, std::IoError.AlreadyExists))
+    testing::expect((try names(root, io)) == "kova.toml ")
+    testing::expect((try read("${root}/kova.toml", io)) == "mine\n")
+    // Done again with the manifest's name free, the same call publishes all three.
+    try fs::remove("${root}/kova.toml", io)
+    let again: !host::FileFailure = install(dir, root, none, "name = \"p\"\n", doing, mut said, io)
+    testing::expect(again.error == null)
+    testing::expect((try names(root, io)) == "kova.toml src ")
+    testing::expect((try names("${root}/src", io)) == "main.kova main.test.kova ")
+    testing::expect((try read("${root}/kova.toml", io)) == "name = \"p\"\n")
+    try fs::remove_tree(root, io)
+}
+
+test "a folder's parent is read as written" {
+    testing::expect(parent("a//b/", 5) == 1)
+    testing::expect(parent("/a", 2) == 1)
+    testing::expect(parent("a", 1) == null)
+    testing::expect(parent("a/", 2) == null)
+    testing::expect(parent("./x//y", 6) == 3)
+    testing::expect(parent("/", 1) == null)
+    testing::expect(last_name("/") == "")
+    testing::expect(last_name("/a/b-c") == "b-c")
+}

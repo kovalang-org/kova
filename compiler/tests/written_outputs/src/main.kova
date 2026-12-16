@@ -1,0 +1,204 @@
+//! Runs `kova init` as the command does, and compares it with the existing
+//! compiler's run of the same command line on the same directory: its exit
+//! status, each output stream and the files it leaves, byte for byte.
+
+import std
+import std::fs
+import std::process
+import std::stderr
+import std::stdout
+import kova_selfhost
+
+/// `written_outputs init [FOLDER] [--name=NAME]`: `kova init`'s command line,
+/// run here.
+/// `written_outputs receipt KOVA CASES`: for each directory of `CASES` (in
+/// name order), its `args`, a command line a line each, run by `KOVA` in its
+/// `zig/work` and by this program in its `kova/work`, two copies of one tree;
+/// a row with a `skip_<row>` file, which says why, is counted, not compared.
+/// Fails if a row is unmatched.
+fn main(args: []String, io: std::Io) u8 {
+    if args.len() > 1 && args[1] == "init" && args.len() <= 4 {
+        return init(args[2..], io)
+    }
+    if args.len() == 4 && args[1] == "receipt" {
+        let tally: Tally!std::IoError = receipt(args[2], args[3], io)
+        if tally.error != null {
+            stderr::print("receipt: ${tally.error}\n", io)
+            return 1
+        }
+        let t: Tally = tally
+        if stdout::print("${t.line("init")}\n", io).error != null {
+            return 1
+        }
+        if t.unmatched != 0 {
+            return 1
+        }
+        return 0
+    }
+    stderr::print(
+        "usage: written_outputs init [FOLDER] [--name=NAME] | written_outputs receipt KOVA CASES\n",
+        io,
+    )
+    return 2
+}
+
+/// `kova init`'s words: the folder and `--name=NAME`, in either order.
+fn init(words: []String, io: std::Io) u8 {
+    var folder: String = "."
+    var name: ?String = null
+    for word in words {
+        if word.starts_with("--name=") {
+            name = word["--name=".len()..].clone()
+        } else {
+            folder = word.clone()
+        }
+    }
+    let said: kova_selfhost::Said = kova_selfhost::init_package(folder, name, io)
+    if stdout::print(said.out, io).error != null {
+        return 1
+    }
+    stderr::print(said.err, io)
+    return said.status
+}
+
+/// Row tallies for the receipt.
+struct Tally {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+}
+
+fn (t: Tally).line(what: String) String {
+    return "${what}: ${t.expected} expected, ${t.matched} matched, ${t.skipped} skipped, ${t.unmatched} unmatched"
+}
+
+fn receipt(kova: String, cases: String, io: std::Io) Tally!std::IoError {
+    let me: String = try process::executable(io)
+    var tally = Tally{ .. }
+    let listed: ?List<fs::DirEntry> = try fs::readdir(cases, io)
+    if listed == null {
+        return std::IoError.NotFound
+    }
+    for entry in listed {
+        let case = "${cases}/${entry.name}"
+        let words: List<String> = command_line(try load("${case}/args", io))
+        let zig: process::Output = try run(kova, words, "${case}/zig", io)
+        let ours: process::Output = try run(me, words, "${case}/kova", io)
+        let zig_root: String = (try fs::realpath("${case}/zig", io)) ?? ""
+        let our_root: String = (try fs::realpath("${case}/kova", io)) ?? ""
+        // Each case's rows: exit status, output, error output and the files left.
+        let rows: [4]String = ["exit", "stdout", "stderr", "files"]
+        let theirs: [4]String = [
+            "${zig.exit}\n",
+            rooted(zig.stdout, zig_root),
+            rooted(zig.stderr, zig_root),
+            try tree("${case}/zig", io),
+        ]
+        let mine: [4]String = [
+            "${ours.exit}\n",
+            rooted(ours.stdout, our_root),
+            rooted(ours.stderr, our_root),
+            try tree("${case}/kova", io),
+        ]
+        for i, row in rows {
+            tally.expected += 1
+            let skip = "${case}/skip_${row}"
+            if (try fs::stat(skip, io)) != null {
+                tally.skipped += 1
+                try stdout::print("skip ${entry.name} ${row}: ${try load(skip, io)}", io)
+            } else if theirs[i] == mine[i] {
+                tally.matched += 1
+            } else {
+                tally.unmatched += 1
+                try stdout::print(
+                    "${entry.name}: ${row}:\n--- zig\n${theirs[i]}--- kova\n${mine[i]}",
+                    io,
+                )
+            }
+        }
+    }
+    return tally
+}
+
+/// `args`'s lines: a line each, an empty one an empty word.
+fn command_line(text: String) List<String> {
+    var words = List<String>.new()
+    var end: usize = text.len()
+    if text.ends_with("\n") {
+        end -= 1
+    }
+    for line in text[..<end].split("\n") {
+        words->push(line.clone())
+    }
+    return words
+}
+
+/// Runs `program` with `words` in `dir`'s `work`.
+fn run(program: String, words: []String, dir: String, io: std::Io) process::Output!std::IoError {
+    var command = process::Command.new(program, words)
+    command.cwd = "${dir}/work"
+    return try command.run(process::Stdin.Empty, io)
+}
+
+/// `text` with the copy's root `root` written `<root>`, as the two copies differ only there.
+fn rooted(text: String, root: String) String {
+    if root.len() == 0 {
+        return text.clone()
+    }
+    return text.replace_all(root, "<root>")
+}
+
+fn load(p: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(p, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// What is under `root`, a line per entry in name order, depth first: its path, kind and
+/// permission bits, then a file's length and bytes or a link's target.
+fn tree(root: String, io: std::Io) String!std::IoError {
+    var out = ""
+    var pending = List<String>.new()
+    pending->push("")
+    for pending.len() > 0 {
+        let rel: String = pending->pop() ?? ""
+        let dir: String = joined(root, rel)
+        let listed: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+        if listed == null {
+            continue
+        }
+        var below = List<String>.new()
+        for entry in listed {
+            let name: String = joined(rel, entry.name)
+            let full: String = joined(root, name)
+            let st: ?fs::Stat = try fs::lstat(full, io)
+            if st == null {
+                continue
+            }
+            out->append("${name} ${entry.kind} ${st.mode:o}")
+            if entry.kind == fs::Kind.File {
+                let bytes: String = try load(full, io)
+                out->append(" ${bytes.len()}:${bytes}")
+            } else if entry.kind == fs::Kind.Symlink {
+                out->append(" -> ${(try fs::readlink(full, io)) ?? ""}")
+            } else if entry.kind == fs::Kind.Dir {
+                below->push(name.clone())
+            }
+            out->append("\n")
+        }
+        // Depth first, in name order: the last pushed is taken first.
+        var i: usize = below.len()
+        for i > 0 {
+            i -= 1
+            pending->push(below[i].clone())
+        }
+    }
+    return out
+}
+
+fn joined(dir: String, name: String) String {
+    if dir.len() == 0 {
+        return name.clone()
+    }
+    return "${dir}/${name}"
+}
