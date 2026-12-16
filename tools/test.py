@@ -125,6 +125,8 @@ ROUTES = (
           fast=frozenset({'linux-arm64'}), hand=frozenset({'linux-arm64 corpus'})),
     # The case runner's own checks: its check mode over a sample of every subject too.
     Route('case runner', r'src/cases(?:/|\.zig$)', fast=frozenset({'check sample'})),
+    Route('compiler comparison', r'(?:tools/selfhost/|compiler/)', fast=frozenset({'selfhost'}),
+          python=('tools/selfhost',)),
     Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
           fast=frozenset({'docs'})),
     # Each std module's C, built for programs and libraries; a library's object keeps its exports alone.
@@ -258,7 +260,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
-             'probe-c', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke',
+             'probe-c', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
              *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
@@ -538,7 +540,8 @@ class Step:
 # The steps that run the compiler or the case runner `build` installs: they start once `build` passed.
 # Every other step starts at once, beside `build`, a `zig build` step too (docs, difftest, probes, cases):
 # Zig's cache builds an artifact two of them need once, and the install replaces a file whole.
-AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'value-fuzz', 'check', *SUPPLEMENTAL, *TARGETS})
+AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'compiler-build', 'value-fuzz', 'check',
+                         *SUPPLEMENTAL, *TARGETS})
 
 
 def routable_probe(name):
@@ -591,13 +594,14 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         for check, (what, where, step, here) in HAND.items()
         if check in hand and only is None and not (check in RUN_WHOLE and check in extra)))
 
-    def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None):
-        if only in (None, name) or (name == 'build' and only in (
-                'check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke', *SUPPLEMENTAL, *TARGETS)):
+    def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=()):
+        if (only in (None, name) or (only == 'selfhost' and name in ('selfhost-units', 'compiler-build', 'compiler-tests'))
+                or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
+                                                  'selfhost', *SUPPLEMENTAL, *TARGETS))):
             # A host pass runs the installed runner.
-            after = name in AFTER_BUILD or name in HOST_PASSES
-            steps.append(Step(name, why, argv, run, cwd, passing, prepare, validate,
-                              after=('build',) if after else (), env=env))
+            if name in AFTER_BUILD or name in HOST_PASSES:
+                after = ('build', *after)
+            steps.append(Step(name, why, argv, run, cwd, passing, prepare, validate, after=after, env=env))
 
     def host_pass(name, why, case_pass, where, names, report, *flags, prepare=None):
         """The step `name`: `case_pass` of this machine's lane over `names` in `where`, judged by its ratchet."""
@@ -658,6 +662,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     core_change = any(re.match(CORE_SOURCE, path) for path in changed.paths)
     core_sections = routed_sections(changed.paths, shared_change=core_change) if only in (None, 'core') else ()
     suites = python_suites(changed)
+    selfhost_units = suites.pop('tools/selfhost', [])
+    if selfhost_units or only == 'selfhost':
+        add('selfhost-units', (selfhost_units or ['--only=selfhost'])[0],
+            batch.UNITTESTS, cwd=ROOT / 'tools/selfhost')
     if not X86_LINUX:
         wanted = (('core', 'core', core_sections), ('cli-smoke', 'cli-smoke', wants_cli),
                   ('heavy-queue', 'heavy-queue', 'heavy-queue' in extra or only == 'heavy-queue'),
@@ -707,11 +715,25 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         runner = [] if only == 'std-check' else ['cases-runner']
         add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
             [*heavy, 'zig', 'build', 'install', *runner, VERIFY, '--summary', 'line'])
-    elif wants_cli:
-        add('build', 'kova for the CLI output smoke', [*heavy, 'zig', 'build', 'install', VERIFY, '--summary', 'line'])
+    elif wants_cli or 'selfhost' in extra or only == 'selfhost':
+        add('build', 'kova for the checks below', [*heavy, 'zig', 'build', 'install', VERIFY, '--summary', 'line'])
     elif 'build' in extra and only is None:
         # Units build only the code their tests reach: whether the compiler and the case runner still build.
         add('build', extra['build'], [*heavy, 'zig', 'build', 'install', 'cases-runner', VERIFY, '--summary', 'line'])
+    if 'selfhost' in extra or only == 'selfhost':
+        binary = str(ROOT / 'zig-out/bin/kova')
+        package, output = scratch / 'compiler', scratch / 'compiler-out'
+        # A development build may rewrite its inputs. Neither it nor the tests
+        # should change the working tree being checked.
+        add('compiler-build', 'development build of compiler/',
+            [*heavy, binary, 'build', f'--out-dir={output}', str(package)],
+            prepare=lambda: shutil.copytree(ROOT / 'compiler', package, ignore=shutil.ignore_patterns('kova-out')))
+        if any(path.startswith('compiler/') for path in changed.paths):
+            add('compiler-tests', 'package tests of compiler/',
+                [*heavy, binary, 'test', '--no-cache', str(package)], after=('compiler-build',))
+        add('selfhost', extra.get('selfhost', '--only=selfhost'),
+            [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
+             '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))
     if 'std-check' in extra:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],

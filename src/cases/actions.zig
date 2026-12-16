@@ -13,6 +13,7 @@ const Pty = @import("../host/pty.zig").Pty;
 const cflags = @import("../cflags.zig");
 const io_backend = @import("../io_backend.zig");
 const timing = @import("../cases_time.zig");
+const trace = @import("trace.zig");
 const test_replay = @import("../driver/test_replay.zig");
 const TtyMode = @import("case_files.zig").TtyMode;
 const TtyStep = @import("case_files.zig").TtyStep;
@@ -92,6 +93,7 @@ pub const Runner = struct {
     internals: []const []const u8 = &.{},
     actions: ?*std.ArrayList(ActionTiming) = null,
     time_path: ?[]const u8 = null,
+    trace: ?trace.Trace = null,
     /// Whether a run's write to `/dev/full`, where there is none (macOS), was left to the
     /// snapshot.
     unbuilt: bool = false,
@@ -189,7 +191,60 @@ pub const Runner = struct {
     pub fn run(r: *Runner, options: temp.RunOptions) !std.process.RunResult {
         var given = options;
         given.program = true;
-        return temp.run(r.arena, r.io, given);
+        if (r.trace == null) return temp.run(r.arena, r.io, given);
+        const path = try r.trace.?.begin(r.arena, r.io, given.argv, r.kova);
+        var env: std.process.Environ.Map = undefined;
+        given.environ_map = try r.traceEnv(path, given.argv, given.environ_map, &env);
+        if (given.signals.len != 0 and given.environ_map != options.environ_map) {
+            // A stop signal can end the launcher before it writes the result
+            // dump. Observe the same compilation before launch, then exercise
+            // the fixture's signal sequence without dump instrumentation.
+            try env.put("KOVA_INTERNAL_RESULT_HASHES_ONLY", "1");
+            const compiled = try temp.run(r.arena, r.io, .{
+                .argv = given.argv,
+                .cwd = given.cwd,
+                .environ_map = &env,
+                .program = true,
+            });
+            if (!compiled.term.success()) {
+                try r.out.print("FAIL: emission before a signalled run ({f}):\n{s}{s}", .{ compiled.term, compiled.stdout, compiled.stderr });
+                return error.EmissionProbeFailed;
+            }
+            given.environ_map = options.environ_map;
+        }
+        const result = try temp.run(r.arena, r.io, given);
+        // A replay must name the actual installed binary. Compare the rest of
+        // the command unchanged, including release, target and runtime flags.
+        const command = if (given.argv.len >= 2 and std.mem.eql(u8, given.argv[0], r.kova)) given.argv[1] else "";
+        const testing = std.mem.eql(u8, command, "test");
+        const stdout = if (testing) try portableTestReplay(r.arena, result.stdout, r.kova, false, &.{}) else result.stdout;
+        try trace.result(r.arena, r.io, path, result.term, stdout, result.stderr);
+        // Save the actual bytes of on-disk rewrites, not just the paths a command reports.
+        if (!r.trace.?.emission and given.cwd == .dir and
+            ((std.mem.eql(u8, command, "check") and !hasFlag(given.argv[2..], "--internal-format-probe")) or
+                (testing and !hasFlag(given.argv[2..], "--release"))))
+        {
+            try trace.artifacts(r.arena, r.io, path, given.cwd.dir, .sources);
+        }
+        return result;
+    }
+
+    fn traceEnv(r: *Runner, path: []const u8, args: []const []const u8, parent: ?*const std.process.Environ.Map, env: *std.process.Environ.Map) !?*const std.process.Environ.Map {
+        // Result dumps can change diagnostics. The ordinary command pass never
+        // enables them, even though it uses the same fixture actions.
+        if (!r.trace.?.emission or args.len < 2 or !std.mem.eql(u8, args[0], r.kova)) return parent;
+        const command = args[1];
+        if (!std.mem.eql(u8, command, "build") and !std.mem.eql(u8, command, "test") and !std.mem.eql(u8, command, "run")) return parent;
+        env.* = try (parent orelse r.env).clone(r.arena);
+        try env.put("KOVA_INTERNAL_RESULT_HASHES", try std.fs.path.join(r.arena, &.{ path, "hashes" }));
+        try env.put("KOVA_INTERNAL_RESULT_HASHES_ALL", "1");
+        // Qualify symbols by image, without applying the prefix differential's cache rules.
+        try env.put("KOVA_INTERNAL_STD_PACK_DIFF", "1");
+        return env;
+    }
+
+    fn traceArtifacts(r: *Runner, src: Io.Dir) !void {
+        if (r.trace) |t| if (!t.emission) try trace.artifacts(r.arena, r.io, t.last.?, src, .products);
     }
 
     fn runTests(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, dev: bool, flags: []const []const u8, measured: ?Action) !std.process.RunResult {
@@ -692,6 +747,7 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
         return .failed;
     }
     actual = try std.mem.concat(arena, u8, &.{ actual, changes.written() });
+    if (r.trace) |t| try t.finish(io);
     if (r.update) {
         try case_dir.writeFile(io, .{ .sub_path = expected_file, .data = try std.mem.concat(arena, u8, &.{ reason, actual }) });
         return .written;
@@ -1576,6 +1632,7 @@ fn buildLine(r: *Runner, run_dir: Io.Dir, env: *const std.process.Environ.Map, d
         .cwd = .{ .dir = dest },
         .environ_map = env,
     });
+    try r.traceArtifacts(dest);
     result.stderr = withoutPackageBanner(result.stderr, package);
     return result;
 }
@@ -1902,7 +1959,11 @@ fn programRuns(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, run
         const argv = try std.mem.concat(arena, []const u8, &.{ prefix, separator, args.items });
         if (steps) |typed| {
             if (signals.items.len > 0 or stdout != .pipe or stdin != null) return error.BadRedirect;
-            const ran = try ttyRun(r, argv, dir, &run_env, typed);
+            var traced_env: std.process.Environ.Map = undefined;
+            const path = if (r.trace) |*t| try t.begin(arena, io, argv, r.kova) else null;
+            const use_env = if (path) |p| (try r.traceEnv(p, argv, &run_env, &traced_env)).? else &run_env;
+            const ran = try ttyRun(r, argv, dir, use_env, typed);
+            if (path) |p| try trace.result(arena, io, p, ran.term, ran.shown, "");
             try out.appendSlice(arena, header);
             const normalized = r.withoutRunnerNote(try std.mem.replaceOwned(u8, arena, ran.shown, "\r\n", "\n"), ran.term);
             try checkNativeRun(r, ran.term, normalized);
@@ -2111,6 +2172,7 @@ fn hostRunShown(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, na
     defer lib.close(io);
     const sanitize: []const u8 = if (thread) "--sanitize=thread" else "--sanitize";
     var built = try r.run(.{ .argv = try std.mem.concat(arena, []const u8, &.{&.{ r.kova, "build", "--out-dir=.", "--release", sanitize, case_path }}), .cwd = .{ .dir = lib }, .environ_map = env });
+    try r.traceArtifacts(lib);
     built.stderr = withoutPackageBanner(built.stderr, case_path);
     if (native_protocol.blocker(built.term, built.stderr, native_protocol.build_blocked)) |line|
         return .{ .text = "", .declined = line };

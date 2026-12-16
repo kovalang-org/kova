@@ -152,8 +152,9 @@ class Routing(unittest.TestCase):
         self.assertEqual(t.python_suites(Diff(('tools/soundness/fuzz.py',))),
                          {'tools/soundness': ['soundness tools (tools/soundness/fuzz.py)'],
                           **{f: ['tools (tools/soundness/fuzz.py)'] for f in t.GATE_PYTHON}})
+        self.assertIn('tools/selfhost', t.python_suites(Diff(('tools/selfhost/oracle.py',))))
         self.assertEqual(set(t.python_suites(None, full=True)),
-                         {*t.GATE_PYTHON, 'tools/soundness', 'tests/probes', 'bench'})
+                         {*t.GATE_PYTHON, 'tools/soundness', 'tools/selfhost', 'tests/probes', 'bench'})
         for route in t.ROUTES:
             for folder in route.python:
                 self.assertTrue(list((t.ROOT / folder).glob('test_*.py')), folder)
@@ -164,15 +165,29 @@ class Fast(unittest.TestCase):
         # A shared host's plan, wherever the tests run: commands queue in heavy.sh.
         self.enterContext(patch.object(t, 'SHARED_HOST', True))
 
+    def test_compiler_package_routes_build_tests_and_formatter_comparison(self):
+        planned, _ = steps(Diff(('compiler/src/parser/parser.kova',)), only='selfhost')
+        self.assertEqual(planned['compiler-build'].after, ('build',))
+        self.assertEqual(planned['compiler-tests'].after, ('compiler-build',))
+        self.assertEqual(planned['selfhost'].after, ('compiler-build',))
+        self.assertIn('--formatter', planned['selfhost'].argv)
+        harness, _ = steps(Diff(('tools/selfhost/oracle.py',)), only='selfhost')
+        self.assertIn('selfhost-units', harness)
+        self.assertNotIn('compiler-tests', harness)
+        unrelated, _ = steps(Diff(('design/memory.md',)))
+        self.assertTrue({'compiler-build', 'selfhost-units', 'selfhost'}.isdisjoint(unrelated))
+
     def test_units_run_the_changed_areas_tests(self):
         self.assertEqual(t.unit_filters(['src/core/frame.zig', 'src/core/abi/tables/sysv.txt']), ['core.'])
         self.assertEqual(t.unit_filters(['src/checker.zig', 'src/checker/moves.zig', 'src/format.zig', 'README.md']),
                          ['checker.', 'format.'])
         self.assertEqual(t.unit_filters(['lib/std/list.kova']), sorted(t.STD_UNIT_TESTS))
-        # Every test: the build script, an area with no tests of its own.
-        for path in ('build.zig', 'src/core/frame.zig\0src/parser/postfix.zig', 'lib/runtime/object.c\0vendor/x.c'):
-            with self.subTest(path=path):
-                self.assertEqual(t.unit_filters(path.split('\0')), [])
+        # Every test: the build script, vendor code, or an area without its own tests.
+        for paths in (['build.zig'], ['lib/runtime/object.c', 'vendor/x.c']):
+            with self.subTest(paths=paths):
+                self.assertEqual(t.unit_filters(paths), [])
+        with patch.object(t, 'has_unit_tests', side_effect=lambda area: area == 'core'):
+            self.assertEqual(t.unit_filters(['src/core/frame.zig', 'src/parser/postfix.zig']), [])
         # None: the runtime's own suite is the runtime-conformance step.
         self.assertIsNone(t.unit_filters(['lib/runtime/object.c', 'README.md']))
         runtime, notes = steps(Diff(('lib/runtime/object.c',)))

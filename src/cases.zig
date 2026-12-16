@@ -267,7 +267,13 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }.lessThan);
 
-    const scratch = if (list) null else try temp.Temp.init(arena, io, init.environ_map, "kova-cases");
+    const tracing = init.environ_map.contains(@import("cases/trace.zig").env_name);
+    const scratch = if (list) null else if (tracing) traced: {
+        // The comparison recreates its private TMPDIR at the same path for each install.
+        const path = try std.fs.path.join(arena, &.{ temp.root(init.environ_map), "cases" });
+        try Io.Dir.cwd().createDir(io, path, .fromMode(0o700));
+        break :traced temp.Temp{ .path = path, .signals = .init() };
+    } else try temp.Temp.init(arena, io, init.environ_map, "kova-cases");
     defer if (scratch) |d| d.deinit(io, out);
     const scratch_root = if (scratch) |d| try Io.Dir.cwd().realPathFileAlloc(io, d.path, arena) else "";
     const cgroup_root = if (list) "" else (try checkCgroupsOrReport(init, std.fs.path.basename(scratch_root), out)) orelse return 2;
@@ -305,7 +311,8 @@ pub fn main(init: std.process.Init) !u8 {
     if (mode.lane != .ordinary) try flags.append(arena, mode.lane.flag());
     if (mode.target) |t| try flags.append(arena, try std.mem.concat(arena, u8, &.{ "--target=", t.name() }));
     const now_s = @divFloor(Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s);
-    const shared = try sharedCCache(arena, io, c_cache_base, try std.fs.path.join(arena, &.{ scratch_root, "c-cache" }), @intCast(now_s));
+    const private_cache = try std.fs.path.join(arena, &.{ scratch_root, "c-cache" });
+    const shared = try sharedCCache(arena, io, if (tracing) private_cache else c_cache_base, private_cache, if (tracing) 0 else @intCast(now_s));
     try flags.append(arena, try std.mem.concat(arena, u8, &.{ c_cache_flag, shared }));
     try warmSharedC(arena, io, init.environ_map, &stderr_writer.interface, kova, dir, cases.items, mode.lane, scratch_root, shared);
     var written: WrittenTotal = .{};

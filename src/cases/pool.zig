@@ -31,6 +31,7 @@ const WrittenLane = @import("report.zig").WrittenLane;
 const WrittenTotal = @import("report.zig").WrittenTotal;
 const status = @import("report.zig").status;
 const writeLane = @import("report.zig").writeLane;
+const trace = @import("trace.zig");
 
 pub const case_work_flag = "--internal-case-work=";
 
@@ -722,6 +723,11 @@ pub fn runOne(init: std.process.Init, out: *Io.Writer, kova: []const u8, dir_pat
     // Every run of kova and git sees the machine through this, and through the case's own,
     // which adds where its repositories are (see `caseEnv`).
     var env = try init.environ_map.clone(arena);
+    // The receipt controls belong to the runner, not the compiler or fixture.
+    if (env.contains(trace.env_name)) {
+        _ = env.swapRemove(trace.env_name);
+        _ = env.swapRemove(trace.emission_env);
+    }
     const cache = try std.fmt.allocPrint(arena, "{s}/cache", .{tmp});
     try env.put("XDG_CACHE_HOME", cache);
     const io_note = io_note: {
@@ -786,6 +792,10 @@ pub fn runOne(init: std.process.Init, out: *Io.Writer, kova: []const u8, dir_pat
             .exec_runner = if (mode.target) |t| if (t.eql(host.target)) "" else init.environ_map.get(target_runner) orelse return error.MissingTargetRunner else "",
             .actions = &actions,
             .time_path = time_path,
+            .trace = if (init.environ_map.get(trace.env_name)) |root| .{
+                .root = try std.fs.path.join(arena, &.{ root, name }),
+                .emission = init.environ_map.contains(trace.emission_env),
+            } else null,
         };
         const outcome = (if (r.written_lane) runWrittenCase(&r, dir, name) else switch (mode.lane) {
             .@"release-compile" => runCompileCase(&r, dir, name),

@@ -82,6 +82,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`checks.zig`](cases/checks.zig) — Compare snapshots and check formatting, fixes and case name rules.
 - [`pool.zig`](cases/pool.zig) — Run supervised case workers and collect their results in case order.
 - [`report.zig`](cases/report.zig) — Format runner output and define the tally, lane and timing receipts.
+- [`trace.zig`](cases/trace.zig) — Raw action receipts for comparing two compiler installs.
 
 ## checker
 

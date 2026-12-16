@@ -441,7 +441,7 @@ pub fn devCopy(r: *Runner, case_dir: Io.Dir, name: []const u8, copy: *?Io.Dir) !
     const copies = try std.fs.path.join(r.arena, &.{ r.tmp, "dev-copy" });
     try Io.Dir.cwd().createDirPath(r.io, copies);
     const path = try std.fs.path.join(r.arena, &.{ copies, name });
-    _ = try copyCase(r.arena, r.io, case_dir, path);
+    _ = try copyCase(r.arena, r.io, case_dir, path, r.trace != null);
     copy.* = try Io.Dir.cwd().openDir(r.io, path, .{});
     return copy.*.?;
 }
@@ -476,20 +476,20 @@ const Copy = struct { names: []const []const u8, texts: []const []const u8 };
 /// of its `.kova` files, each named by its path, as `src/text/words.kova`. The data files a case's
 /// tests and runs read, as `sample.txt` or `pages/`, are copied too, so a `dev_` case sees
 /// what a release build in the case's own directory does.
-fn copyCase(arena: Allocator, io: Io, case_dir: Io.Dir, tmp: []const u8) !Copy {
+fn copyCase(arena: Allocator, io: Io, case_dir: Io.Dir, tmp: []const u8, keep_mtime: bool) !Copy {
     const cwd = Io.Dir.cwd();
     try cwd.createDir(io, tmp, .default_dir);
     var dir = try cwd.openDir(io, tmp, .{});
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;
     var texts: std.ArrayList([]const u8) = .empty;
-    try copyDir(arena, io, case_dir, dir, "", false, &names, &texts);
+    try copyDir(arena, io, case_dir, dir, "", false, keep_mtime, &names, &texts);
     return .{ .names = names.items, .texts = texts.items };
 }
 
 /// Copies the files in `rel` below `from` to the same path below `to`, then those of each
 /// directory in it, adding each `.kova` file's path and text outside of testdata/.
-fn copyDir(arena: Allocator, io: Io, from: Io.Dir, to: Io.Dir, rel: []const u8, fixture_dir: bool, names: *std.ArrayList([]const u8), texts: *std.ArrayList([]const u8)) !void {
+fn copyDir(arena: Allocator, io: Io, from: Io.Dir, to: Io.Dir, rel: []const u8, fixture_dir: bool, keep_mtime: bool, names: *std.ArrayList([]const u8), texts: *std.ArrayList([]const u8)) !void {
     var dir = try from.openDir(io, if (rel.len == 0) "." else rel, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
@@ -498,7 +498,7 @@ fn copyDir(arena: Allocator, io: Io, from: Io.Dir, to: Io.Dir, rel: []const u8, 
         const fixture = fixture_dir or std.mem.eql(u8, entry.name, "testdata");
         if (entry.kind == .directory) {
             try to.createDir(io, path, .default_dir);
-            try copyDir(arena, io, from, to, path, fixture, names, texts);
+            try copyDir(arena, io, from, to, path, fixture, keep_mtime, names, texts);
             continue;
         }
         if (fixture and entry.kind == .sym_link) {
@@ -512,6 +512,8 @@ fn copyDir(arena: Allocator, io: Io, from: Io.Dir, to: Io.Dir, rel: []const u8, 
         const x = !fixture and std.mem.endsWith(u8, entry.name, ".kova");
         const text = try from.readFileAlloc(io, path, arena, .unlimited);
         try to.writeFile(io, .{ .sub_path = path, .data = text });
+        // A C source or header in the copy can expose its mtime via __TIMESTAMP__.
+        if (keep_mtime) try to.setTimestamps(io, path, .{ .modify_timestamp = .init((try from.statFile(io, path, .{})).mtime) });
         if (!x) continue;
         try names.append(arena, path);
         try texts.append(arena, text);
@@ -528,7 +530,7 @@ pub fn checkRewrite(r: *Runner, case_dir: Io.Dir, tmp: []const u8, env: *const s
     defer Runner.Action.finish(measured);
     const arena = r.arena;
     const io = r.io;
-    const copy = try copyCase(arena, io, case_dir, tmp);
+    const copy = try copyCase(arena, io, case_dir, tmp, r.trace != null);
     var dir = try Io.Dir.cwd().openDir(io, tmp, .{});
     defer dir.close(io);
 
