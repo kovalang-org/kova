@@ -273,7 +273,19 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
     }
     defer hashes.active = null;
     defer @import("parser.zig").collect_identifiers = false;
-    var code = runReported(arena, io, env, out, err_out, args);
+    const checked_bodies = @import("checker/body_receipt.zig");
+    const receipt_path = if (isCheckBatch(args)) null else env.get(checked_bodies.env_name);
+    var code = if (receipt_path) |dest| observe: {
+        var receipt: checked_bodies.Dump = .{ .a = arena };
+        checked_bodies.active = &receipt;
+        defer checked_bodies.active = null;
+        const result = runReported(arena, io, env, out, err_out, args);
+        receipt.write(io, dest) catch {
+            err_out.print("error: could not write {s}\n", .{dest}) catch {};
+            break :observe 1;
+        };
+        break :observe result;
+    } else runReported(arena, io, env, out, err_out, args);
     if (path) |dest| dump.write(io, dest) catch {
         err_out.print("error: could not write {s}\n", .{dest}) catch {};
         code = 1;

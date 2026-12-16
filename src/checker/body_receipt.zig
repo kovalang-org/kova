@@ -1,0 +1,565 @@
+//! Checked-body observations. No table IDs or pointers cross the receipt boundary.
+const std = @import("std");
+const C = @import("../checked.zig");
+const F = @import("../facts.zig");
+const ast = @import("../ast.zig");
+const diag = @import("../diag.zig");
+const checker = @import("../checker.zig");
+const tables = @import("tables.zig");
+const identity = @import("body_identity.zig");
+const A = std.mem.Allocator;
+const Error = A.Error;
+const Writer = std.Io.Writer;
+const Blake3 = std.crypto.hash.Blake3;
+const Digest = [16]u8;
+const Root = F.BodyKey.Root;
+
+pub const env_name = "KOVA_INTERNAL_CHECKED_BODIES";
+pub var active: ?*Dump = null;
+
+pub const Status = enum { deferred, bodyless, incomplete, checked, validated, specialized, summary, replayed, linked, refused };
+const Role = enum { function, iterator, hoisted, writable, test_body, closure, generated };
+const Span = [2]u32;
+
+const File = struct {
+    package: []const u8,
+    path: []const u8,
+
+    fn of(src: *const diag.Source) File {
+        if (src.in_std) return .{ .package = "std", .path = if (std.mem.startsWith(u8, src.name, "std/")) src.name[4..] else src.name };
+        return .{ .package = "root", .path = src.package_path orelse src.name };
+    }
+
+    fn logical(src: *const diag.Source, a: A) Error!File {
+        var file = of(src);
+        if (!src.in_std) if (src.package) |p| {
+            if (p.dep) file.package = try std.fmt.allocPrint(a, "dep:{s}@{s}", .{ p.name, p.version });
+        };
+        return file;
+    }
+};
+
+const Origin = struct {
+    file: File,
+    span: Span,
+    role: Role,
+    lexical: []const u8 = "",
+    template: bool = false,
+
+    fn key(o: Origin, a: A, arguments: ?[]const u8) Error![]const u8 {
+        const tag: []const u8 = if (arguments != null) "concrete" else if (o.template) "template" else "ordinary";
+        return std.fmt.allocPrint(a, "{x}\t{x}\t{d}\t{d}\t{t}{s}\t{s}{x}", .{ o.file.package, o.file.path, o.span[0], o.span[1], o.role, o.lexical, tag, arguments orelse "" });
+    }
+
+    fn function(src: *const diag.Source, a: A, f: ast.Fn, sig: tables.Signature) Error!Origin {
+        return .{
+            .file = try File.logical(src, a),
+            .span = bounded(src, f.start, f.end),
+            .role = if (sig.twin) .writable else if (f.local != null) .hoisted else if (f.iterator) .iterator else .function,
+            .lexical = if (f.local) |l| if (l.around) |at| try std.fmt.allocPrint(a, "/{d}", .{at}) else "/test" else "",
+            .template = sig.type_params.len != 0,
+        };
+    }
+};
+
+fn bounded(src: *const diag.Source, start: u32, end: u32) Span {
+    const close: u32 = @intCast(@min(src.text.len, @as(u64, end) + 1));
+    return .{ @min(start, close), close };
+}
+
+const Payload = struct { types: Digest, nodes: Digest, occurrences: ?Digest, edges: Digest, facts: ?Digest };
+const Row = struct {
+    status: Status = .deferred,
+    data: ?Payload = null,
+    edits: ?Digest = null,
+    specialization_edits: ?Digest = null,
+
+    fn editHash(row: Row) ?Digest {
+        if (row.specialization_edits) |extra| {
+            const first = row.edits orelse return extra;
+            var h: Blake3 = .init(.{});
+            h.update(&first);
+            h.update(&extra);
+            return digest(&h);
+        }
+        return row.edits;
+    }
+};
+
+pub const Dump = struct {
+    a: A,
+    lanes: std.ArrayList(*Lane) = .empty,
+
+    pub fn begin(d: *Dump, table: *const tables.Table, units: []const checker.Unit, options: checker.CheckOptions) Error!*Lane {
+        const lane = try d.a.create(Lane);
+        lane.* = .{
+            .a = d.a,
+            .mode = try std.fmt.allocPrint(d.a, "{f}\t{t}\t{}\t{t}\t{}", .{ options.target, options.purpose, options.emit, options.main_roots, options.every }),
+        };
+        try d.lanes.append(d.a, lane);
+        var snapshot: Blake3 = .init(.{});
+        var i = table.written.start;
+        var j: u31 = 0;
+        for (units) |unit| {
+            const src = unit.src;
+            const file = try File.logical(src, d.a);
+            bytes(&snapshot, file.package);
+            bytes(&snapshot, file.path);
+            bytes(&snapshot, src.text);
+            for (unit.file.decls) |decl| switch (decl) {
+                .func => |f| {
+                    const root: Root = .{ .ordinal = @intCast(i) };
+                    i += 1;
+                    const origin = try Origin.function(src, d.a, f, table.sigAt(root.ordinal).*);
+                    try lane.expect(root, origin, if (f.bodyless) .bodyless else if (f.body_incomplete) .incomplete else .deferred);
+                },
+                .@"test" => |t| {
+                    try lane.expect(.{ .ordinal = j, .test_ = true }, .{ .file = file, .span = bounded(src, t.start, t.end), .role = .test_body }, if (t.body_incomplete) .incomplete else .deferred);
+                    j += 1;
+                },
+                else => {},
+            };
+        }
+        lane.snapshot = digest(&snapshot);
+        return lane;
+    }
+
+    pub fn write(d: *Dump, io: std.Io, path: []const u8) !void {
+        var out: Writer.Allocating = .init(d.a);
+        const w = &out.writer;
+        try w.writeAll("checked-bodies\t1\n");
+        for (d.lanes.items, 0..) |lane, i| {
+            const keys = try d.a.dupe([]const u8, lane.rows.keys());
+            std.mem.sort([]const u8, keys, {}, less);
+            var trees: usize = 0;
+            for (lane.rows.values()) |row| trees += @intFromBool(row.data != null);
+            try w.print("lane\t{d}\t{s}\t{x}\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{ i, lane.mode, &lane.snapshot, keys.len, trees, keys.len - trees, lane.duplicates, lane.unkeyed });
+            for (keys) |key| {
+                const row = lane.rows.get(key).?;
+                try w.print("body\t{d}\t{s}\t{t}", .{ i, key, row.status });
+                if (row.data) |p| {
+                    try w.print("\t{x}\t{x}", .{ &p.types, &p.nodes });
+                    try writeDigest(w, p.occurrences);
+                    try w.print("\t{x}", .{&p.edges});
+                    try writeDigest(w, p.facts);
+                } else try w.writeAll("\t-\t-\t-\t-\t-");
+                try writeDigest(w, row.editHash());
+                try w.writeByte('\n');
+            }
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
+    }
+};
+
+fn writeDigest(w: *Writer, hash: ?Digest) Writer.Error!void {
+    if (hash) |value| try w.print("\t{x}", .{&value}) else try w.writeAll("\t-");
+}
+
+fn less(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+pub const Lane = struct {
+    a: A,
+    mode: []const u8,
+    snapshot: Digest = undefined,
+    duplicates: usize = 0,
+    unkeyed: usize = 0,
+    closure_edits: std.HashMapUnmanaged(F.BodyKey, Digest, EditKey, 80) = .empty,
+    origins: std.AutoHashMapUnmanaged(u32, Origin) = .empty,
+    rows: std.StringArrayHashMapUnmanaged(Row) = .empty,
+    // Positions are joins inside this check only. The receipt uses their symbolic targets.
+    instances: std.AutoHashMapUnmanaged(u32, Instance) = .empty,
+    std_asts: std.AutoHashMapUnmanaged(*const diag.Source, ast.File) = .empty,
+
+    const Instance = struct { root: u32, args: []const C.Type };
+    const EditKey = struct {
+        pub fn hash(_: @This(), key: F.BodyKey) u64 {
+            return key.hash();
+        }
+
+        pub fn eql(_: @This(), a: F.BodyKey, b: F.BodyKey) bool {
+            return a.eql(b);
+        }
+    };
+
+    pub fn closureEdits(l: *Lane, table: *const tables.Table, key: F.BodyKey, edits: []const diag.Diagnostic, typed: ?TypedEdits) Error!void {
+        if (try editDigest(table, l.a, edits, typed)) |hash| {
+            try l.closure_edits.put(l.a, key, hash);
+        } else {
+            // A rejected closure can leave this ordinal for a later sibling.
+            _ = l.closure_edits.remove(key);
+        }
+    }
+
+    fn expect(l: *Lane, root: Root, o: Origin, initial: Status) Error!void {
+        try l.origins.put(l.a, @bitCast(root), o);
+        const key = try o.key(l.a, null);
+        const slot = try l.rows.getOrPut(l.a, key);
+        if (slot.found_existing) {
+            l.duplicates += 1;
+        } else slot.value_ptr.* = .{ .status = initial };
+    }
+
+    fn origin(l: *Lane, table: *const tables.Table, root: Root) Error!?Origin {
+        if (l.origins.get(@bitCast(root))) |o| return o;
+        if (root.test_) return null;
+        const sig = table.sigAt(root.ordinal).*;
+        if (sig.written) {
+            const info = table.typeAt(sig.owner.?);
+            const wire = info.wire orelse return null;
+            const end = switch (wire.decl.*) {
+                .@"struct" => |s| s.end,
+                .@"enum" => |e| e.end,
+                else => unreachable,
+            };
+            const o: Origin = .{ .file = try File.logical(sig.src, l.a), .span = bounded(sig.src, info.decl_start, end), .role = .generated, .lexical = try std.fmt.allocPrint(l.a, "/{s}", .{sig.short}), .template = sig.type_params.len != 0 };
+            try l.expect(root, o, .deferred);
+            return o;
+        }
+        // A carried library preserves its source and signatures, not its AST.
+        if (!sig.src.in_std or sig.kind != .declared) return null;
+        const slot = try l.std_asts.getOrPut(l.a, sig.src);
+        if (!slot.found_existing) {
+            var ignored: diag.List = .{ .arena = l.a };
+            slot.value_ptr.* = @import("../parser.zig").parseStd(l.a, sig.src, &ignored) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => .{ .imports = &.{}, .decls = &.{} },
+            };
+        }
+        for (slot.value_ptr.decls) |decl| if (decl == .func and decl.func.name.start == sig.name_start) {
+            const o = try Origin.function(sig.src, l.a, decl.func, sig);
+            try l.expect(root, o, .deferred);
+            return o;
+        };
+        return null;
+    }
+
+    pub fn instance(l: *Lane, index: u32, root: u32, args: []const C.Type) Error!void {
+        try l.instances.put(l.a, index, .{ .root = root, .args = args });
+    }
+
+    pub fn status(l: *Lane, table: *const tables.Table, root: Root, args: ?[]const C.Type, kind: Status) Error!void {
+        try l.record(table, root, args, kind, null, &.{}, null);
+    }
+
+    pub fn record(l: *Lane, table: *const tables.Table, root: Root, args: ?[]const C.Type, kind: Status, body: ?C.Body, edits: []const diag.Diagnostic, typed: ?TypedEdits) Error!void {
+        // Observing the result is not a declaration read by the checked program.
+        const previous = C.Reads.current;
+        C.Reads.current = null;
+        defer C.Reads.current = previous;
+        defer if (kind == .checked or kind == .replayed) l.closure_edits.clearRetainingCapacity();
+        const o = try l.origin(table, root) orelse {
+            l.unkeyed += 1;
+            return;
+        };
+        const arguments = if (args) |as| try typeArguments(l.a, table.types(), as) else null;
+        const hash = try editDigest(table, l.a, edits, typed);
+        try l.tree(table, o, arguments, kind, body, hash, .{ .root = root });
+    }
+
+    fn tree(l: *Lane, table: *const tables.Table, o: Origin, arguments: ?[]const u8, kind: Status, body: ?C.Body, edit_hash: ?Digest, local: F.BodyKey) Error!void {
+        const key = try o.key(l.a, arguments);
+        const row = try l.rows.getOrPut(l.a, key);
+        if (!row.found_existing) row.value_ptr.* = .{};
+        const bodyless = row.value_ptr.status == .bodyless;
+        if (!bodyless) row.value_ptr.status = kind;
+        const tree_body = if (bodyless) null else body;
+        if (tree_body) |b| row.value_ptr.data = try payload(table, l, b);
+        if (edit_hash) |hash| {
+            if ((kind == .specialized or kind == .refused) and arguments == null and row.value_ptr.edits != null) {
+                row.value_ptr.specialization_edits = hash;
+            } else row.value_ptr.edits = hash;
+        } else if (body != null and row.value_ptr.edits == null) {
+            var empty: Blake3 = .init(.{});
+            row.value_ptr.edits = digest(&empty);
+        }
+        if (tree_body) |b| for (b.anons, 0..) |anon, i| {
+            var nested = o;
+            nested.span = anon.span;
+            nested.role = .closure;
+            // The containing source span and role distinguish copies (including writable twins).
+            nested.lexical = try std.fmt.allocPrint(l.a, "/{t}{s}/{d}:{d}", .{ o.role, o.lexical, o.span[0], o.span[1] });
+            // Recovered/generated siblings may have exactly the same origin.
+            var sibling: usize = 0;
+            for (b.anons[0..i]) |prev| sibling += @intFromBool(std.meta.eql(prev.span, anon.span));
+            if (sibling != 0) nested.lexical = try std.fmt.allocPrint(l.a, "{s}/{d}", .{ nested.lexical, sibling });
+            const frame: F.BodyKey.Frame = .{ .parent = local.lexical, .ordinal = @intCast(i) };
+            const child: F.BodyKey = .{ .root = local.root, .lexical = &frame };
+            try l.tree(table, nested, arguments, kind, anon.body, l.closure_edits.get(child), child);
+        };
+    }
+};
+
+fn typeArguments(a: A, types: tables.Infos, args: []const C.Type) Error![]const u8 {
+    var out: Writer.Allocating = .init(a);
+    defer out.deinit();
+    out.writer.print("{d}:", .{args.len}) catch return error.OutOfMemory;
+    for (args) |t| try typeText(&out.writer, types, t);
+    return out.toOwnedSlice();
+}
+
+fn typeText(w: *Writer, types: tables.Infos, t: C.Type) Error!void {
+    if (!try identity.writeType(w, types, t, true)) w.writeByte('X') catch return error.OutOfMemory;
+}
+
+fn digest(h: *const Blake3) Digest {
+    var full: [32]u8 = undefined;
+    h.final(&full);
+    return full[0..16].*;
+}
+
+fn integer(h: *Blake3, n: anytype) void {
+    const U = @Int(.unsigned, std.mem.alignForward(usize, @bitSizeOf(@TypeOf(n)), 8));
+    h.update(&std.mem.toBytes(std.mem.nativeToLittle(U, @bitCast(@as(@Int(@typeInfo(@TypeOf(n)).int.signedness, @bitSizeOf(U)), n)))));
+}
+
+fn count(h: *Blake3, len: usize) void {
+    integer(h, @as(u64, len));
+}
+
+fn bytes(h: *Blake3, text: []const u8) void {
+    count(h, text.len);
+    h.update(text);
+}
+
+fn fileRef(h: *Blake3, table: *const tables.Table, a: A, name: []const u8) Error!void {
+    if (table.source(name)) |src| {
+        const f = try File.logical(src, a);
+        bytes(h, f.package);
+        bytes(h, f.path);
+    } else {
+        bytes(h, "external");
+        bytes(h, if (std.fs.path.isAbsolute(name)) std.fs.path.basename(name) else name);
+    }
+}
+
+pub const TypedEdits = struct { list: *const checker.Typed, from: usize };
+
+fn editDigest(table: *const tables.Table, a: A, edits: []const diag.Diagnostic, typed: ?TypedEdits) Error!?Digest {
+    var h: Blake3 = .init(.{});
+    var any = false;
+    for (edits) |d| {
+        if (d.edit.len == 0) continue;
+        any = true;
+        bytes(&h, d.name);
+        count(&h, d.edit.len);
+        for (d.edit) |piece| {
+            try fileRef(&h, table, a, piece.file orelse d.file);
+            integer(&h, piece.start);
+            integer(&h, piece.end);
+            bytes(&h, piece.text);
+        }
+    }
+    if (typed) |t| for (t.list.entries.items[t.from..]) |entry| {
+        any = true;
+        bytes(&h, "typed-local");
+        try fileRef(&h, table, a, entry.src.name);
+        integer(&h, entry.name.start);
+        bytes(&h, entry.text);
+        count(&h, entry.imports.len);
+        for (entry.imports) |name| bytes(&h, name);
+        integer(&h, @as(u8, @intFromBool(entry.bytes != null)));
+        if (entry.bytes) |piece| {
+            integer(&h, piece.start);
+            integer(&h, piece.end);
+            bytes(&h, piece.text);
+        }
+    };
+    return if (any) digest(&h) else null;
+}
+
+fn payload(table: *const tables.Table, lane: *const Lane, b: C.Body) Error!Payload {
+    var scratch: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
+    defer scratch.deinit();
+    var e: Encode = .{ .table = table, .lane = lane, .a = scratch.allocator(), .text = .init(scratch.allocator()) };
+    try e.value(&e.nodes, b.locals);
+    try e.value(&e.nodes, b.formats);
+    try e.value(&e.nodes, b.end);
+    try e.value(&e.nodes, b.calls_c);
+    try e.value(&e.nodes, b.foreign_call);
+    count(&e.nodes, b.anons.len);
+    for (b.anons) |anon| {
+        try e.value(&e.nodes, anon.span);
+        try e.value(&e.nodes, anon.first_param);
+        try e.value(&e.nodes, anon.params);
+        try e.value(&e.nodes, anon.ret);
+        try e.value(&e.nodes, anon.captures);
+    }
+    try e.value(&e.nodes, b.stmts);
+    var occ: Blake3 = .init(.{});
+    var facts: Blake3 = .init(.{});
+    if (b.facts) |f| {
+        try e.value(&occ, f.template.occurrences);
+        try e.value(&occ, f.overlay.holes);
+        inline for (@typeInfo(F.Template).@"struct".field_names) |field| {
+            if (comptime !std.mem.eql(u8, field, "occurrences")) try e.value(&facts, @field(f.template, field));
+        }
+        try e.value(&facts, f.overlay.types);
+    }
+    try e.finishGraph();
+    return .{
+        .types = digest(&e.types),
+        .nodes = digest(&e.nodes),
+        .occurrences = if (b.facts != null) digest(&occ) else null,
+        .edges = digest(&e.edges),
+        .facts = if (b.facts != null) digest(&facts) else null,
+    };
+}
+
+test "checked-body receipt changes with a literal at the same span" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dump: Dump = .{ .a = a };
+    active = &dump;
+    defer active = null;
+    for ([_][]const u8{ "pub fn value() u32 { return 1 }\n", "pub fn value() u32 { return 2 }\n" }) |source| {
+        const src = try diag.Source.init(a, "value.kova", source);
+        var diags: diag.List = .{ .arena = a };
+        const file = try @import("../parser.zig").parse(a, &src, &diags);
+        _ = try checker.check(a, &.{.{ .src = &src, .file = file }}, &.{}, &diags, .{ .purpose = .complete }, "");
+        try std.testing.expect(!checker.hasError(diags.items.items));
+    }
+    const left, const right = .{ dump.lanes.items[0].rows, dump.lanes.items[1].rows };
+    try std.testing.expectEqual(@as(usize, 1), left.count());
+    try std.testing.expectEqual(@as(usize, 1), right.count());
+    try std.testing.expectEqualStrings(left.keys()[0], right.keys()[0]);
+    var expected = left.values()[0].data.?;
+    const actual = right.values()[0].data.?;
+    try std.testing.expect(!std.mem.eql(u8, &expected.nodes, &actual.nodes));
+    expected.nodes = actual.nodes;
+    try std.testing.expectEqualDeep(expected, actual);
+}
+
+const Encode = struct {
+    table: *const tables.Table,
+    lane: *const Lane,
+    a: A,
+    text: Writer.Allocating,
+    types: Blake3 = .init(.{}),
+    nodes: Blake3 = .init(.{}),
+    edges: Blake3 = .init(.{}),
+    seen: std.AutoArrayHashMapUnmanaged(*const C.Expr, Digest) = .empty,
+    refs: std.ArrayList(usize) = .empty,
+    parent: usize = 0,
+
+    fn finishGraph(e: *Encode) Error!void {
+        const nodes: []const Digest = e.seen.values();
+        const order = try e.a.alloc(usize, nodes.len);
+        for (order, 0..) |*id, i| id.* = i;
+        std.mem.sort(usize, order, nodes, struct {
+            fn before(hashes: []const Digest, a: usize, b: usize) bool {
+                return less({}, &hashes[a], &hashes[b]);
+            }
+        }.before);
+        // Target ranks don't depend on which edge visited a node first. Keep
+        // encounter IDs as well: two equal payloads may be distinct nodes.
+        const ranks = try e.a.alloc(usize, nodes.len);
+        count(&e.nodes, nodes.len);
+        var rank: usize = 0;
+        for (order, 0..) |id, i| {
+            if (i != 0 and !std.mem.eql(u8, &nodes[id], &nodes[order[i - 1]])) rank += 1;
+            ranks[id] = rank;
+            e.nodes.update(&nodes[id]);
+        }
+        for (e.refs.items) |id| count(&e.edges, ranks[id]);
+    }
+
+    fn ty(e: *Encode, h: *Blake3, t: C.Type) Error!void {
+        // The type stream is in structural traversal order. Type positions are
+        // fixed by the schema; their interned indices are never serialized.
+        bytes(h, "type");
+        e.text.clearRetainingCapacity();
+        try typeText(&e.text.writer, e.table.types(), t);
+        bytes(&e.types, e.text.written());
+    }
+
+    fn target(e: *Encode, h: *Blake3, i: u32) Error!void {
+        const ins = e.lane.instances.get(i);
+        const root = if (ins) |x| x.root else i;
+        if (root >= e.table.sigCount()) {
+            bytes(h, "unresolved");
+            return;
+        }
+        const s = e.table.sigAt(root).*;
+        const file = try File.logical(s.src, e.a);
+        bytes(h, file.package);
+        bytes(h, file.path);
+        integer(h, s.name_start);
+        bytes(h, @tagName(s.kind));
+        bytes(h, s.short);
+        integer(h, @as(u8, @intFromBool(s.twin)));
+        try e.value(h, s.owner_type);
+        try e.value(h, if (ins) |x| @as(?[]const C.Type, x.args) else null);
+    }
+
+    fn value(e: *Encode, h: *Blake3, v: anytype) Error!void {
+        const T = @TypeOf(v);
+        if (T == C.Type) return e.ty(h, v);
+        if (T == C.Loc) {
+            try fileRef(h, e.table, e.a, v.file);
+            integer(h, v.line);
+            integer(h, v.col);
+            integer(h, @as(u8, @intFromBool(v.in_std)));
+            return;
+        }
+        switch (@typeInfo(T)) {
+            .bool => integer(h, @as(u8, @intFromBool(v))),
+            .int => integer(h, v),
+            .float => integer(h, @as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(v))),
+            .void => {},
+            .@"enum" => |info| if (info.mode == .exhaustive) bytes(h, @tagName(v)) else integer(h, @backingInt(v)),
+            .optional => {
+                integer(h, @as(u8, @intFromBool(v != null)));
+                if (v) |x| try e.value(h, x);
+            },
+            .array => for (v) |x| try e.value(h, x),
+            .pointer => |p| switch (p.size) {
+                .slice => if (p.child == u8) bytes(h, v) else {
+                    count(h, v.len);
+                    for (v) |x| try e.value(h, x);
+                },
+                .one => if (p.child == C.Expr) {
+                    const slot = try e.seen.getOrPut(e.a, v);
+                    const id = slot.index;
+                    bytes(h, "expr");
+                    count(&e.edges, e.parent);
+                    count(&e.edges, id);
+                    try e.refs.append(e.a, id);
+                    if (!slot.found_existing) {
+                        const parent = e.parent;
+                        e.parent = id + 1;
+                        defer e.parent = parent;
+                        var node: Blake3 = .init(.{});
+                        try e.value(&node, v.*);
+                        e.seen.values()[id] = digest(&node);
+                    }
+                } else try e.value(h, v.*),
+                else => @compileError("Unsupported receipt pointer: " ++ @typeName(T)),
+            },
+            .@"struct" => |info| inline for (info.field_names) |field| {
+                if (comptime std.mem.eql(u8, field, "func") and (T == C.Call or T == C.Assign or T == @FieldType(C.Expr.Kind, "func"))) {
+                    if (T == C.Call) {
+                        if (v.through == null) try e.target(h, v.func);
+                    } else if (T == C.Assign) {
+                        if (v.func) |i| try e.target(h, i);
+                    } else try e.target(h, v.func);
+                } else if (comptime T == @FieldType(C.Expr.Kind, "dyn") and std.mem.eql(u8, field, "table")) {
+                    // The witness is named by the checked interface and operand types.
+                } else if (comptime T == C.Export.Param and std.mem.eql(u8, field, "at")) {
+                    // In a callback ABI shape there is no declared parameter site.
+                } else try e.value(h, @field(v, field));
+            },
+            .@"union" => switch (v) {
+                inline else => |x, tag| {
+                    bytes(h, @tagName(tag));
+                    if (comptime T == @FieldType(F.Signature, "convention") and tag == .interface) {
+                        try e.ty(h, .ofNamed(x));
+                    } else try e.value(h, x);
+                },
+            },
+            else => @compileError("Unsupported receipt value: " ++ @typeName(T)),
+        }
+    }
+};

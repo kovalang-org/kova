@@ -2765,9 +2765,15 @@ pub fn checkAndPublishBody(
         break :eligible db;
     } else null;
     var source: @import("body_replay.zig").Source = .{ .pending = pending, .root = root, .file = file, .start = start, .end = end, .close = close, .params = params, .stmts = stmts, .test_io = test_io, .header = header };
-    if (cache) |db| if (try db.lookup(source)) |hit| return hit;
+    if (cache) |db| if (try db.lookup(source)) |hit| {
+        if (table.receipt) |l| try l.status(table, root, null, .summary);
+        return hit;
+    };
     const errors_before = diags.items.items.len;
-    if (!try source.read(arena, diags)) return null;
+    if (!try source.read(arena, diags)) {
+        if (table.receipt) |l| try l.record(table, root, null, .incomplete, null, diags.items.items[errors_before..], null);
+        return null;
+    }
     const typed = if (file.typed) |t| t.entries.items.len else 0;
     var job: @import("type_job.zig").Job = .{ .scratch = scratch };
     var type_diags: diag.List = .{ .arena = arena };
@@ -2789,6 +2795,10 @@ pub fn checkAndPublishBody(
         }
         break :checked fresh;
     };
+    if (table.receipt) |l| {
+        const edits = try std.mem.concat(scratch, diag.Diagnostic, &.{ diags.items.items[errors_before..], warnings.items.items[warnings_before..], if (diags != live) type_diags.items.items else &.{} });
+        try l.record(table, root, null, .checked, result.body, edits, if (file.typed) |t| .{ .list = t, .from = typed } else null);
+    }
     if (cache) |db| {
         // Deferred bodies share a diagnostic stream with earlier bodies.
         const clean = diags.items.items.len == errors_before and warnings.items.items.len == warnings_before and type_diags.items.items.len == 0 and

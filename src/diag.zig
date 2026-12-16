@@ -11,6 +11,8 @@ const Package = @import("package.zig").Package;
 pub const Source = struct {
     /// The file name, relative to the module directory.
     name: []const u8,
+    /// For dependencies, the path without the diagnostic display prefix.
+    package_path: ?[]const u8 = null,
     text: []const u8,
     /// Byte offset of the start of each line.
     line_starts: []const u32,

@@ -2254,6 +2254,8 @@ pub const Expr = struct {
 /// line, when it is in `std`'s source.
 pub const Anon = struct {
     body: Body,
+    /// The original expression's half-open byte span, retained through specialization.
+    span: [2]u32 = .{ 0, 0 },
     first_param: u32,
     params: u32,
     ret: ?Type,

@@ -120,6 +120,7 @@ const typeArity = @import("checker/written_types.zig").typeArity;
 const otherModuleType = @import("checker/written_types.zig").otherModuleType;
 
 test {
+    _ = @import("checker/body_receipt.zig");
     _ = @import("checker/tables.zig");
     _ = @import("checker/iterators.zig");
     _ = @import("checker/twins.zig");
@@ -489,6 +490,7 @@ pub const Unchecked = struct {
         if (hit) |record| {
             if (i >= first) u.bodies[i - first] = null;
             try u.link(f_out, record, i, &.{});
+            if (u.table.receipt) |l| try l.status(u.table, .{ .ordinal = @intCast(i) }, null, .linked);
             return &.{};
         }
         // Materializing a deferred template (including generating a wire
@@ -762,6 +764,9 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
     const table = &collected.table;
     const units = table.units;
     const files = table.list.files;
+    if (@import("checker/body_receipt.zig").active) |d| if (producing == null) {
+        collected.table.receipt = try d.begin(table, units, options);
+    };
     const type_used = table.type_used;
     const export_consts = try exportConstants(arena, diags, table.list, table.consts, library);
     const const_used = try arena.alloc(bool, table.consts.count());

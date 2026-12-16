@@ -87,6 +87,7 @@ pub const Workspace = struct {
         const copier: @import("../instances.zig").Copier(*Targets) = .{ .arena = a, .ctx = &targets };
         const body = try copier.body(result.body);
         std.debug.assert(targets.calls.len == 0);
+        if (table.receipt) |l| try l.record(&view, s.root, null, .replayed, body, &.{}, null);
         return body;
     }
 };

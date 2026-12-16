@@ -51,7 +51,7 @@ pub fn function(a: Allocator, types: Infos, sig: Signature, runtime: bool) Error
     } else if (sig.builtin()) |t| {
         w.writeByte('B') catch return error.OutOfMemory;
         // The generic optional receiver is the built-in ?T family.
-        if (t.isOptional()) w.writeByte('?') catch return error.OutOfMemory else if (!try writeType(w, types, t)) return null;
+        if (t.isOptional()) w.writeByte('?') catch return error.OutOfMemory else if (!try writeType(w, types, t, false)) return null;
     } else w.writeByte('N') catch return error.OutOfMemory;
     // Operators can have the same display name when their operand types come from
     // different packages with equally named modules.
@@ -82,61 +82,78 @@ pub fn instance(a: Allocator, types: Infos, template: ?[]const u8, args: []const
     defer out.deinit();
     out.writer.writeByte('I') catch return error.OutOfMemory;
     part(&out.writer, parent) catch return error.OutOfMemory;
-    if (!try arguments(&out.writer, types, args)) return null;
+    if (!try arguments(&out.writer, types, args, false)) return null;
     return try out.toOwnedSlice();
 }
 
 pub fn concreteType(a: Allocator, types: Infos, t: Type) Error!?[]const u8 {
     var out: Writer.Allocating = .init(a);
     defer out.deinit();
-    if (!try writeType(&out.writer, types, t)) return null;
+    if (!try writeType(&out.writer, types, t, false)) return null;
     return try out.toOwnedSlice();
 }
 
-fn arguments(w: *Writer, types: Infos, args: []const Type) Error!bool {
+fn arguments(w: *Writer, types: Infos, args: []const Type, comptime receipt: bool) Error!bool {
     w.print("{d}:", .{args.len}) catch return error.OutOfMemory;
-    for (args) |arg| if (!try writeType(w, types, arg)) return false;
+    for (args) |arg| if (!try writeType(w, types, arg, receipt)) return false;
     return true;
 }
 
-fn writeType(w: *Writer, types: Infos, t: Type) Error!bool {
+pub fn writeType(w: *Writer, types: Infos, t: Type, comptime receipt: bool) Error!bool {
     if (t.isOptional()) {
         w.writeByte('?') catch return error.OutOfMemory;
-        return writeType(w, types, t.item());
+        return writeType(w, types, t.item(), receipt);
     }
     if (t.isUnion()) {
         w.writeByte('!') catch return error.OutOfMemory;
-        return (try writeType(w, types, t.unionValue())) and (try writeType(w, types, t.unionError()));
+        return (try writeType(w, types, t.unionValue(), receipt)) and (try writeType(w, types, t.unionError(), receipt));
     }
-    if (t == .err) return false;
+    if (t == .err) {
+        if (!receipt) return false;
+        w.writeByte('X') catch return error.OutOfMemory;
+        return true;
+    }
     const i = t.namedIndex() orelse {
         w.writeByte('B') catch return error.OutOfMemory;
         part(w, @tagName(t)) catch return error.OutOfMemory;
         return true;
     };
     const s = infoAt(types, i).*;
-    if (s.open or s.param) return false;
+    if (!receipt and (s.open or s.param)) return false;
+    if (s.param) {
+        w.writeByte('T') catch return error.OutOfMemory;
+        receiptNamespace(w, s.src) catch return error.OutOfMemory;
+        part(w, s.src.package_path orelse s.src.name) catch return error.OutOfMemory;
+        w.print("{d}:", .{s.name_start}) catch return error.OutOfMemory;
+        part(w, s.name) catch return error.OutOfMemory;
+        return true;
+    }
     if (s.pointer) {
         w.writeByte('*') catch return error.OutOfMemory;
-        return writeType(w, types, s.args[0]);
+        return writeType(w, types, s.args[0], receipt);
     }
     if (s.array) |n| {
         w.print("A{d}:", .{n}) catch return error.OutOfMemory;
-        return writeType(w, types, s.args[0]);
+        return writeType(w, types, s.args[0], receipt);
     }
     if (s.func) |f| {
         w.print("F{d}:{c}", .{ f.modes.len, @as(u8, if (f.ret) 'R' else 'V') }) catch return error.OutOfMemory;
         for (f.modes) |m| part(w, @tagName(m)) catch return error.OutOfMemory;
-        return arguments(w, types, s.args);
+        return arguments(w, types, s.args, receipt);
     }
     if (s.c_record) |r| {
         if (r.export_fn) |x| {
             w.writeByte('E') catch return error.OutOfMemory;
-            return writeType(w, types, x.func);
+            return writeType(w, types, x.func, receipt);
         }
         // The foreign namespace is the header's logical name, not the
         // referring module nor the absolute/cache path of the header.
-        const header = s.identity_header orelse return false;
+        const header = s.identity_header orelse {
+            if (!receipt) return false;
+            w.writeByte('U') catch return error.OutOfMemory;
+            part(w, r.spelling) catch return error.OutOfMemory;
+            return true;
+        };
         w.writeByte(if (r.function != null) 'Q' else 'C') catch return error.OutOfMemory;
         part(w, header.package) catch return error.OutOfMemory;
         part(w, header.name) catch return error.OutOfMemory;
@@ -149,8 +166,19 @@ fn writeType(w: *Writer, types: Infos, t: Type) Error!bool {
         return true;
     }
     w.writeByte('N') catch return error.OutOfMemory;
-    nominal(w, infoAt(types, s.decl(i)).*) catch return error.OutOfMemory;
-    return arguments(w, types, s.args);
+    const origin = infoAt(types, s.decl(i)).*;
+    if (receipt) {
+        receiptNamespace(w, origin.src) catch return error.OutOfMemory;
+        part(w, origin.declared_name orelse origin.name) catch return error.OutOfMemory;
+    } else nominal(w, origin) catch return error.OutOfMemory;
+    return arguments(w, types, s.args, receipt);
+}
+
+fn receiptNamespace(w: *Writer, src: *const diag.Source) Writer.Error!void {
+    try namespace(w, src);
+    const dependency = if (src.package) |p| p.dep else false;
+    try w.writeByte(if (dependency) 'D' else 'L');
+    if (dependency) try part(w, src.package.?.version);
 }
 
 // Match foreign function interning (`fn_pointers.one`), not typedef/display

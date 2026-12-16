@@ -82,6 +82,7 @@ See [README](README.md) for the pipeline and entry points.
 ## checker
 
 - [`body_identity.zig`](checker/body_identity.zig) — Symbolic names from declaration and interning facts.
+- [`body_receipt.zig`](checker/body_receipt.zig) — Checked-body observations.
 - [`body_replay.zig`](checker/body_replay.zig) — A declaration can reach the image planner with only its formals, recipe requests and resolved calls.
 - [`branch_let.zig`](checker/branch_let.zig) — A value selected once belongs in a definite-assignment `let`.
 - [`c_borrow.zig`](checker/c_borrow.zig) — The arguments of a call of a C function (design/c-abi.md, Calling C): a number or a C struct by value, and for a pointer parameter, what C borrows for the call.

@@ -462,7 +462,9 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             defer if (observation) |watcher| watcher.end();
             m.visited[i] = true;
             m.reached = reached;
-            m.recording = !f.dispatch;
+            // The walk can grow the function table, invalidating `f`.
+            const dispatch = f.dispatch;
+            m.recording = !dispatch;
             m.caller = ownName(m.table.sigAt(i).*);
             m.caller_index = i;
             m.marks.active = m.validate_marks;
@@ -478,6 +480,9 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             try m.needs(C.functionRow(m.rows, i).*, body.formats());
             try m.recordErrors(errors, false);
             try m.marks.finish(i);
+            if (m.table.receipt) |l| if (body == .copied and !m.unchecked.erred[i] and !dispatch) {
+                try l.record(m.table, .{ .ordinal = @intCast(i) }, null, .specialized, body.copied, m.table.list.diags.items.items[errors..], null);
+            };
             try m.drain();
         }
 
@@ -638,6 +643,10 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             }
             const index: u32 = @intCast(m.rows.count());
             if (record) |r| try m.unchecked.link(&f, r, c.func, args);
+            if (m.table.receipt) |l| {
+                try l.instance(index, c.func, args);
+                if (record != null) try l.status(m.table, .{ .ordinal = @intCast(c.func) }, args, .linked);
+            }
             if (@import("../result_hashes.zig").active) |dump| {
                 if (record != null) try dump.keys.?.linkedInstance(c.func) else try dump.keys.?.instance(c.func, args);
             }
@@ -983,6 +992,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                 m.table.list.blame = .{ .src = sig.src, .at = sig.name_start, .name = ownName(sig), .kind = .function, .made_by = made, .reached = f.reached, .via = x.via orelse .constraint };
                 if (x.via != null and m.growing(x)) {
                     try m.table.list.reportGrowth(m.table.list.blame.?);
+                    if (m.table.receipt) |l| try l.status(m.table, .{ .ordinal = @intCast(x.func) }, x.args, .refused);
                     continue;
                 }
                 m.instance = x;
@@ -991,8 +1001,14 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                 const uses = defaults.usesOf(m.table, x.func);
                 const errors = m.table.list.diags.items.items.len;
                 try defaults.resolveUses(m.table, uses, m.from, m.to, &bindings);
-                const body = try m.walkBody(C.functionRow(m.rows, x.func).body, m.emit and f.reached, &bindings, null);
+                const source = C.functionRow(m.rows, x.func).body;
+                const body = try m.walkBody(source, m.emit and f.reached, &bindings, null);
                 if (body == .copied) (try m.rows.edit(m.arena, index)).body = body.copied;
+                if (m.table.receipt) |l| {
+                    const checked = !m.unchecked.erred[x.func] or source.stmts.len != 0;
+                    const kind: @import("body_receipt.zig").Status = if (!checked) .refused else if (body == .copied) .specialized else .validated;
+                    try l.record(m.table, .{ .ordinal = @intCast(x.func) }, x.args, kind, if (kind == .specialized) body.copied else null, m.table.list.diags.items.items[errors..], null);
+                }
                 try m.needs(C.functionRow(m.rows, index).*, body.formats());
                 try m.recordErrors(errors, m.unchecked.erred[x.func]);
                 try m.marks.finish(index);
@@ -1161,6 +1177,9 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         const errors = table.list.diags.items.items.len;
         const body = try m.declaredBody(.{ .ordinal = @intCast(i), .test_ = true }, t.body);
         if (body == .copied) t.body = body.copied;
+        if (table.receipt) |l| if (body == .copied and !unchecked.test_erred[i]) {
+            try l.record(table, .{ .ordinal = @intCast(i), .test_ = true }, null, .specialized, body.copied, table.list.diags.items.items[errors..], null);
+        };
         try m.recordErrors(errors, unchecked.test_erred[i]);
         try m.marks.formats(body.formats());
         if (validate_marks) test_edges[i] = try m.marks.take();

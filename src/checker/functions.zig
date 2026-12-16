@@ -695,10 +695,11 @@ fn reportForward(c: *Checker, call: *const ast.Expr, callee: []const u8, param: 
 /// this body's, borrowed and read-only, and whose parameters take the types and modes of
 /// `f`. What it reads of this body is read here, where it is evaluated.
 fn anonFunction(c: *Checker, call: *const ast.Expr, arg: *const ast.Expr, t: Type, f: Types.FuncType, callee: []const u8) !?*C.Expr {
-    const a = stripParens(arg).kind.anon;
+    const expr = stripParens(arg);
+    const a = expr.kind.anon;
     const params = try c.arena.alloc(Signature.Param, f.params.len);
     for (params, a.params, f.params, f.modes) |*p, n, pt, m| p.* = .{ .name = n.name.text, .type = pt, .mut = m == .mut, .own = m == .own };
-    const names = std.mem.trimEnd(u8, c.src.text[stripParens(arg).start..a.body.start], " \t\r\n");
+    const names = std.mem.trimEnd(u8, c.src.text[expr.start..a.body.start], " \t\r\n");
     const sig: Signature = .{
         .name = try c.print("{s} {{ … }}", .{names}),
         .short = names,
@@ -715,8 +716,11 @@ fn anonFunction(c: *Checker, call: *const ast.Expr, arg: *const ast.Expr, t: Typ
         .scope = c.typeScope(),
     };
     const outer: u32 = @intCast(c.locals.items.len);
+    const receipt = c.table.receipt;
+    const warnings_before = if (receipt != null) c.warnings.items.items.len else 0;
+    const typed_before = if (receipt != null and c.file.typed != null) c.file.typed.?.entries.items.len else 0;
     var inner: Checker = .{ .arena = c.arena, .body_scratch = c.body_scratch, .facts_rows = c.facts_rows, .diags = c.diags, .warnings = c.warnings, .src = c.src, .file = c.file, .table = c.table, .sig = &sig, .err_expr = c.err_expr, .anon = true, .iter = .{ .in_anon = c.iter.sig != null or c.iter.in_anon }, .statement = .{ .body = a.body.stmts, .text = c.statement.text, .first_param = outer, .enclosing = c } };
-    if (c.table.export_facts)
+    if (c.table.export_facts or receipt != null)
         inner.facts_key = try c.facts_key.nested(c.arena, @intCast(c.anons.items.len));
     for (c.locals.items) |l| {
         var x = l;
@@ -761,6 +765,10 @@ fn anonFunction(c: *Checker, call: *const ast.Expr, arg: *const ast.Expr, t: Typ
     try @import("operators.zig").completeNeverNullFixes(&inner, body_errors);
     try inner.warnUnused();
     try @import("habits/digests.zig").check(&inner, a.body.stmts, body_errors);
+    if (receipt) |l| {
+        const edits = try std.mem.concat(c.scratchAlloc(), diag.Diagnostic, &.{ inner.diags.items.items[body_errors..], inner.warnings.items.items[warnings_before..] });
+        try l.closureEdits(c.table, inner.facts_key, edits, if (c.file.typed) |typed| .{ .list = typed, .from = typed_before } else null);
+    }
     try c.calls.appendSlice(c.arena, inner.calls.items);
     try c.types.appendSlice(c.arena, inner.types.items);
     try c.consts.appendSlice(c.arena, inner.consts.items);
@@ -830,6 +838,7 @@ fn anonFunction(c: *Checker, call: *const ast.Expr, arg: *const ast.Expr, t: Typ
     }
     try c.anons.append(c.arena, .{
         .body = body,
+        .span = .{ expr.start, @intCast(@min(expr.end, c.src.text.len)) },
         .first_param = outer,
         .params = @intCast(f.params.len),
         .ret = f.ret,

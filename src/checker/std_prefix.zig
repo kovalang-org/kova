@@ -54,6 +54,7 @@ pub const Template = struct {
         // Specialization shares unchanged slices. ABI lowering writes locals
         // even when no substitution was necessary, including inside anons.
         f.body = try privateLocals(later.arena, t.body);
+        if (later.table.receipt) |l| try l.record(later.table, .{ .ordinal = @intCast(i) }, null, .checked, f.body, &.{}, null);
         return t.calls;
     }
 };

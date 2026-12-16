@@ -32,6 +32,8 @@ pub const File = struct {
     /// `src/text/words.kova`, or `words.kova` with no manifest; a local dependency's by its
     /// path, or a Git dependency's by its name and version, as `json@1.2.0/src/json.kova`.
     path: []const u8,
+    /// Bytes of the diagnostic display prefix, not part of the package-relative path.
+    label_len: usize = 0,
     /// The path to read it from: from the directory given, a local package, or the cache.
     read: []const u8,
     /// Its module's path, as an import writes it: `wordfreq::text`, `wordfreq` for the root
@@ -603,6 +605,7 @@ fn module(arena: Allocator, io: Io, t: Tree, rel: []const u8, path: []const u8, 
         }
         try out.append(arena, .{
             .path = shown,
+            .label_len = t.label.len,
             .read = if (t.base.len == 0) own else try std.fmt.allocPrint(arena, "{s}/{s}", .{ t.base, own }),
             .module = path,
             .root = root and !(t.package != null and t.package.?.dep),

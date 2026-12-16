@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 import check_docs
+from checked_bodies import differences, read
 import core_check
 from kova_output import build_output_flags, built_targets, replay_commands, test_report
 from no_core_dumps import no_core_dumps
@@ -97,6 +98,57 @@ def acceptance(kova, work):
         native_accept.test_labels(tested.returncode, tested.stdout, tested.stderr, tests)
 
 
+def checked_bodies(kova, work, env):
+    source = work / 'receipt.kova'
+    source.write_text('''fn answer() u32 {
+    return 1
+}
+
+fn main() {
+    if answer() == 2 {
+        panic("wrong answer")
+    }
+}
+''')
+    dump = work / 'bodies.tsv'
+    env = dict(env, KOVA_INTERNAL_CHECKED_BODIES=str(dump), KOVA_CACHE='1',
+               KOVA_CACHE_VERIFY='0', XDG_CACHE_HOME=str(work / 'body-cache'))
+
+    def invoke(command):
+        subprocess.run([kova, command, source.name], cwd=work, env=env, check=True, timeout=30)
+        return dump.read_bytes()
+
+    # A written build primes the summaries; the hosted image needs different fragments.
+    cold = invoke('build')
+    warm = invoke('run')
+    _, cold_rows = read(cold)
+    _, warm_rows = read(warm)
+    assert cold_rows.keys() == warm_rows.keys() and len(warm_rows) == 2
+    for key, row in warm_rows.items():
+        assert row[0] == 'replayed' and row[1:] == cold_rows[key][1:], (key, row, cold_rows[key])
+    assert differences(cold, cold) == []
+    assert all(': status:' in row for row in differences(cold, warm))
+
+    # The diagnostic retry must not adopt the fact-exporting build path.
+    broken = shutil.copytree(ROOT / 'tests/cases/c-abi/err_type_too_big_c', work / 'broken')
+    command = [kova, 'check', str(broken)]
+    plain = dict(env)
+    del plain['KOVA_INTERNAL_CHECKED_BODIES']
+    a, b = (subprocess.run(command, cwd=work, env=e, capture_output=True, timeout=30) for e in (plain, env))
+    assert a.returncode == b.returncode != 0 and (a.stdout, a.stderr) == (b.stdout, b.stderr)
+
+    # A foreign function pointer's formal has an ABI shape but no declaration site.
+    callback = shutil.copytree(ROOT / 'tests/cases/c-abi/c_function_pointer_calls', work / 'callback')
+    subprocess.run([kova, 'check', callback], cwd=work, env=env, check=True, timeout=30)
+    _, callback_rows = read(dump.read_bytes())
+    assert any(row[0] == 'checked' for row in callback_rows.values())
+
+    # Deriving wire bodies can grow the function table during specialization.
+    wire = shutil.copytree(ROOT / 'tests/cases/encoding/serde_json', work / 'wire')
+    subprocess.run([kova, 'build', wire], cwd=work, env=env, check=True, timeout=30)
+    read(dump.read_bytes())
+
+
 def main(kova, work):
     no_core_dumps()
     work.mkdir()
@@ -115,7 +167,8 @@ def main(kova, work):
     assert check_docs.runs_here(kova), f'this machine\'s target missing from `kova build --help`: {built_targets(kova)}'
     soundness(kova, work, env, tested)
     acceptance(kova, work)
-    print('CLI smoke: difftest, core, bench, checked heap, docs, soundness and acceptance passed', flush=True)
+    checked_bodies(kova, work, env)
+    print('CLI smoke: difftest, core, bench, checked heap, docs, soundness, acceptance and checked bodies passed', flush=True)
 
 
 if __name__ == '__main__':

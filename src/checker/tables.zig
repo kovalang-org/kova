@@ -1186,6 +1186,7 @@ pub const Signatures = struct {
 /// are declared. A call names a function by its index in `sigs`, which is also its index
 /// in `C.Module.functions`, and the struct or enum `i` is `Type.ofNamed(i)`.
 pub const Table = struct {
+    receipt: ?*@import("body_receipt.zig").Lane = null,
     export_facts: bool = false,
     facts_census: ?*@import("../facts_census.zig").Census = null,
     /// Only during pass 1, when an array length evaluates a constant before all aliases resolve.

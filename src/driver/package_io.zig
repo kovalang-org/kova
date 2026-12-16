@@ -94,6 +94,7 @@ fn readUnit(arena: Allocator, io: Io, dir: Io.Dir, f: package.File, replaced: []
     src.module = f.module;
     src.root = f.root;
     src.package = f.package;
+    if (f.label_len != 0) src.package_path = f.path[f.label_len..];
     src.in_std = of_std;
     src.cast_probe = if (overlay) |r| r.cast_probe else null;
     if (!isDep(src) and targets.isTest(f.path)) src.internals = internals;
