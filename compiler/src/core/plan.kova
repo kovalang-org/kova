@@ -7,8 +7,8 @@
 //! loop scans each entry's body in turn, which requests the functions it
 //! calls. Every entry's body is scanned once, on one shared frame stack.
 //!
-//! This port plans the forms whose values are scalars, strings, plain
-//! records and arrays, with direct calls between them. A form outside them
+//! This port plans the forms whose values are scalars, strings, slices,
+//! plain records and arrays, with direct calls between them. A form outside them
 //! stops planning with `PlanFault.Unported`, which names it: the plan of
 //! such an image is not this port's to give, rather than a guess.
 
@@ -82,6 +82,8 @@ pub enum GapReason implements std::Equality {
     UnresolvedCallEntry,
     BlockResult,
     AggregateArrayFill,
+    /// A formal of `main` startup has no value for.
+    StartupParameter,
 }
 
 /// A gap: what core can't build and where. `function` is the body it is in,
@@ -98,8 +100,6 @@ pub struct PlanGap {
 pub enum PlanForm implements std::Equality {
     /// A test image, a library or a build with other roots.
     ImageKind,
-    /// `main` takes its arguments or the outside world.
-    StartupInputs,
     /// `main` returns an error union, which startup displays.
     StartupError,
     /// C exports, callbacks or imports.
@@ -134,7 +134,6 @@ pub enum PlanForm implements std::Equality {
 pub fn (f: PlanForm).text() String {
     match f {
         PlanForm.ImageKind => return "an image kind other than one program"
-        PlanForm.StartupInputs => return "startup inputs"
         PlanForm.StartupError => return "a startup error"
         PlanForm.Foreign => return "C exports, callbacks or imports"
         PlanForm.PrefixFunction => return "a std function without a row in the image"
@@ -170,6 +169,9 @@ pub struct Plan {
     pub settings: PlanSettings = PlanSettings{ .. },
     /// The roots, by function slot.
     roots: List<u32> = List<u32>.new(),
+    /// What startup passes `main`: its arguments, and the outside world.
+    pub root_args: ?checked::ValueType = null,
+    pub root_io: ?checked::ValueType = null,
     entries: List<PlanEntry> = List<PlanEntry>.new(),
     /// Entry ordinal by function slot.
     index: Map<u32, u32> = Map<u32, u32>.new(),
@@ -227,9 +229,7 @@ pub fn (p: mut Plan)->program(m: checked::Module, settings: PlanSettings) !PlanF
     }
     p.roots->push(main)
     let f: checked::Function = try p.function_row(m, main)
-    if f.params != 0 {
-        return PlanFault.Unported{ form: PlanForm.StartupInputs, function: main }
-    }
+    try p->main_inputs(m, main, f)
     p->request(main)
     if settings.system_link {
         for row in m.function_rows() {
@@ -246,8 +246,87 @@ pub fn (p: mut Plan)->program(m: checked::Module, settings: PlanSettings) !PlanF
     try p->discover(m)
 }
 
+/// What startup passes `main`: the program's arguments as `[]String` first,
+/// then the outside world as `std::Io`, each optional. Any other formal is a
+/// gap.
+fn (p: mut Plan)->main_inputs(m: checked::Module, main: u32, f: checked::Function) !PlanFault {
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if at == null {
+        return
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    let formals: checked::Range = rows.template(facts.template).signature.formals
+    for k in 0..<formals.len {
+        let row: ?checked::ValueRow = rows.value(facts, binding_occurrence(formals.start + k))
+        if row == null {
+            return p.bad()
+        }
+        let ty = checked::ValueType{ source: row.source, mode: row.mode }
+        if k == 0 && try p.argument_list(m, ty) {
+            p.root_args = ty
+        } else if k == world_formal(p.root_args != null) && try p.is_root_io(m, ty) {
+            p.root_io = ty
+        } else {
+            p->gap_entry(main, GapReason.StartupParameter)
+        }
+    }
+}
+
+/// The formal `std::Io` is: the first, or the one after the arguments.
+fn world_formal(args: bool) u32 {
+    if args {
+        return 1
+    }
+    return 0
+}
+
+/// Whether `ty` is held as a slice of `String`s.
+fn (p: Plan).argument_list(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+    if !held_by_value(ty) {
+        return false
+    }
+    let named: ?u32 = ty.source.named_index()
+    if named == null {
+        return false
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let item: ?checked::Type = decl.slice
+    return item != null && item == checked::STRING
+}
+
+/// Whether `ty` is std's `Io`, its state and stop words, with a layout.
+fn (p: Plan).is_root_io(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+    let named: ?u32 = ty.source.named_index()
+    if named == null {
+        return false
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if m.text(decl.name) != "std::Io".bytes() || decl.fields.count != 2 {
+        return false
+    }
+    return try p.value_layout(m, ty) != null
+}
+
+/// A value or view mode of a type that is neither optional nor a result:
+/// the modes a slice is held by itself in.
+fn held_by_value(ty: checked::ValueType) bool {
+    if ty.source.is_optional() || ty.source.is_union() {
+        return false
+    }
+    match ty.mode {
+        checked::Mode.Value,
+        checked::Mode.Copy,
+        checked::Mode.ReadView,
+        checked::Mode.WriteView => return true
+        _ => return false
+    }
+}
+
 fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
     p.settings = settings
+    p.root_args = null
+    p.root_io = null
     p.roots->clear()
     p.entries->clear()
     p.index->clear()
@@ -566,6 +645,9 @@ const MAX_EXTENT: u64 = 0x7fffffff
 /// `kova_string`: pointer, byte count and capacity.
 const STRING_BYTES: u64 = 24
 
+/// A slice: its items' address and their count.
+const SLICE_BYTES: u64 = 16
+
 /// The layout of a value of `ty`, null where it has none (too large for the
 /// target). A layout this port does not derive is `PlanForm.Layout`.
 fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayout!PlanFault {
@@ -577,6 +659,7 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
     if source.is_optional() || source.is_union() || source.is_lanes() {
         return p.unported(PlanForm.Layout)
     }
+    var view = false
     match mode {
         checked::Mode.ReadPlace,
         checked::Mode.WritePlace,
@@ -591,10 +674,8 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
             }
             return ValueLayout.Address
         }
-        checked::Mode.Value,
-        checked::Mode.Copy,
-        checked::Mode.ReadView,
-        checked::Mode.WriteView => {}
+        checked::Mode.Value, checked::Mode.Copy => {}
+        checked::Mode.ReadView, checked::Mode.WriteView => view = true
         _ => return p.unported(PlanForm.Layout)
     }
     if source == checked::VOID {
@@ -612,8 +693,20 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
         return p.unported(PlanForm.Layout)
     }
     let decl: checked::TypeDecl = try p.type_row(m, named)
-    if !plain_home(decl) || mode == checked::Mode.ReadView || mode == checked::Mode.WriteView {
+    if decl.slice != null {
+        // A slice is its items' address and count, whatever its mode.
+        return ValueLayout.Home{ size: SLICE_BYTES, alignment: 8 }
+    }
+    if !plain_home(decl) {
         return p.unported(PlanForm.Layout)
+    }
+    if view && !decl.copies_view {
+        // A view of a record or array is the address of its storage.
+        let stored: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: source, .. })
+        if stored == null {
+            return null
+        }
+        return ValueLayout.Address
     }
     let extent: ?checked::Layout = decl.layout
     if extent == null {
@@ -626,8 +719,9 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
     return ValueLayout.Home{ size: size, alignment: extent.align }
 }
 
-/// A record, enum or array held by value in a home of its own: no slice,
-/// interface, function, pointer, C record or owned storage.
+/// A record, enum or array in a home of its own: no slice, interface,
+/// function, pointer, C record or `List`. What it owns is its cleanup's
+/// business, not its layout's.
 fn plain_home(d: checked::TypeDecl) bool {
     return (
         d.slice == null
@@ -638,8 +732,6 @@ fn plain_home(d: checked::TypeDecl) bool {
         && d.export_fn == null
         && d.c_record == null
         && d.list == null
-        && !d.copies_view
-        && !d.needs_drop
         && !d.generic
     )
 }
