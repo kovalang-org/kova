@@ -1,0 +1,419 @@
+//! Operators a file declares on its own types, found by their operands'
+//! types once both are checked. A declaration has a declared operand on the
+//! left, or as the only one; a number on the right of `*` or `/` scales the
+//! left value, and stands for any number type: one number type scales a
+//! given left type with each operator, and a number of another type is
+//! reported. `k * v` uses the declared `v * k`, the operands evaluated as
+//! written. A declared operator is a call of its function.
+//!
+//! The declarations are taken as declared: the checks a declaration has of
+//! its own are made where it is declared.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// An operator the file declares, and the function it calls.
+pub struct DeclaredOperator {
+    pub op: ast::Operator,
+    /// As messages name it: `Meters + Meters`, `-Meters`.
+    pub name: String,
+    /// Where its declaration starts.
+    pub start: u32,
+    pub callee: Callee,
+}
+
+/// What `d` returns: an operator returns a value.
+fn (d: DeclaredOperator).result() checked::Type {
+    let ret: ?checked::Type = d.callee.types.ret
+    if ret == null {
+        panic("a declared operator returns nothing")
+    }
+    return ret
+}
+
+/// The declaration operands select: `index` in the file's operators, used
+/// for `k * v` when `reversed`.
+struct Candidate {
+    index: usize,
+    reversed: bool,
+}
+
+/// The declaration of `op` with `left` on the left and `right` on the right
+/// (null for `-`). A number on the right finds the declaration that scales
+/// `left`, whatever its number type.
+fn find(
+    operators: []DeclaredOperator,
+    op: ast::Operator,
+    left: checked::Type,
+    right: ?checked::Type,
+) ?usize {
+    if right != null && right.is_number() {
+        return scaling(operators, op, left)
+    }
+    for k, d in operators {
+        let params: []ParamType = d.callee.types.params
+        if d.op != op || params[0].type != left {
+            continue
+        }
+        if (right == null && params.len() == 1) || (params.len() == 2 && params[1].type == right) {
+            return k
+        }
+    }
+    return null
+}
+
+/// The declaration of `op` that scales `left` by a number.
+fn scaling(operators: []DeclaredOperator, op: ast::Operator, left: checked::Type) ?usize {
+    for k, d in operators {
+        let params: []ParamType = d.callee.types.params
+        if d.op == op && params[0].type == left && params.len() == 2 && params[1].type.is_number() {
+            return k
+        }
+    }
+    return null
+}
+
+/// The declaration `op` uses on `lhs` and `rhs`. Only `*` is commuted, and
+/// only in an expression: `k * v` uses `v * k`.
+fn lookup(
+    operators: []DeclaredOperator,
+    op: ast::Operator,
+    lhs: checked::Type,
+    rhs: ?checked::Type,
+    commute: bool,
+) ?Candidate {
+    if operators.len() == 0 || lhs == checked::ERR || rhs == checked::ERR {
+        return null
+    }
+    // A declared operand is on one side, even when a number is written first.
+    if lhs.named_index() == null && (rhs == null || rhs.named_index() == null) {
+        return null
+    }
+    let found: ?usize = find(operators, op, lhs, rhs)
+    if found != null {
+        return Candidate{ index: found, reversed: false }
+    }
+    if commute && op == ast::Operator.Mul && lhs.is_number() && rhs != null {
+        let scaled: ?usize = find(operators, op, rhs, lhs)
+        if scaled != null {
+            return Candidate{ index: scaled, reversed: true }
+        }
+    }
+    return null
+}
+
+/// The number type a literal beside an operand of `on` takes from the
+/// declared `*` or `/` that scales `on`: either side of `*`, the right of `/`.
+fn scalar_context(
+    operators: []DeclaredOperator,
+    op: ast::BinOp,
+    on: checked::Type,
+    literal_left: bool,
+) ?checked::Type {
+    let kind: ?ast::Operator = ast::Operator.from_binary(op)
+    if kind == null || (kind != ast::Operator.Mul && (kind != ast::Operator.Div || literal_left)) {
+        return null
+    }
+    let found: ?usize = scaling(operators, kind, on)
+    if found == null {
+        return null
+    }
+    return operators[found].callee.types.params[1].type
+}
+
+/// The written name of `t`: a number type's, `bool`, or one of the file's
+/// records.
+fn operand_type_name(src: diag::Source, input: BodyInput, t: checked::Type) String!BodyError {
+    if scalar(t) {
+        return number_name(t)
+    }
+    for held in input.empty_held_types {
+        if held.type == t {
+            return src.spelling(held.name).clone()
+        }
+    }
+    return BodyError.OutsideSlice
+}
+
+/// Whether `d` takes the operands `left` and `right`, as written (a
+/// reversed `k * v` gives them in the other order). An operand that differs
+/// from its parameter, a number of another type, is reported. A constant's
+/// value never gets here: its operands are numbers.
+fn resolve(
+    src: diag::Source,
+    input: BodyInput,
+    d: DeclaredOperator,
+    reversed: bool,
+    at: u32,
+    left: checked::Type,
+    right: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    var given: List<checked::Type> = List<checked::Type>.new()
+    if right == null {
+        given->push(left)
+    } else if reversed {
+        given->push(right)
+        given->push(left)
+    } else {
+        given->push(left)
+        given->push(right)
+    }
+    for k, p in d.callee.types.params {
+        if given[k] == p.type {
+            continue
+        }
+        let wanted: String = try operand_type_name(src, input, p.type)
+        let actual: String = try operand_type_name(src, input, given[k])
+        let advice: String
+        if given[k].is_number() && p.type.is_number() {
+            advice = "convert the scalar to `${wanted}` explicitly, as in `${wanted}(value)`"
+        } else {
+            advice = "supply ${diag::an(wanted)} instead"
+        }
+        diags->add(
+            src,
+            at,
+            "operator-types",
+            "`${d.name}` takes ${diag::an(wanted)}, not ${diag::an(actual)}, for `${p.name}`",
+            own advice,
+        )
+        return false
+    }
+    return true
+}
+
+/// The parameter `e` names, through parentheses: its position among the
+/// body's locals.
+fn (w: BodyWorkspace).parameter_number(
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+) ?usize {
+    let kind: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Name => return w.find_local(src, src.spelling(kind.text))
+        _ => return null
+    }
+}
+
+/// An operator's body that applies the operator to its own parameters, as
+/// they are, never finishes. Reports it, and returns whether it did.
+fn (w: BodyWorkspace).applies_itself(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    d: DeclaredOperator,
+    at: u32,
+    l: ast::ExprRef,
+    r: ?ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if d.start != input.span.start {
+        return false
+    }
+    let a: ?usize = w.parameter_number(src, arena, l)
+    if a == null {
+        return false
+    }
+    if r != null {
+        let b: ?usize = w.parameter_number(src, arena, r)
+        if b == null || !((a == 0 && b == 1) || (a == 1 && b == 0)) {
+            return false
+        }
+    } else if a != 0 {
+        return false
+    }
+    diags->add(
+        src,
+        at,
+        "operator-recursion",
+        "this operator applies itself to its own parameters, with no progress",
+        "compute with the operands' fields, or give the operation a named function",
+    )
+    return true
+}
+
+/// The call of `d` written at `at`, with `operands` as written.
+fn (w: mut BodyWorkspace)->operator_call(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    d: DeclaredOperator,
+    at: u32,
+    operands: []checked::ExprId,
+    reversed: bool,
+) checked::ExprId {
+    // Facts of a call are sealed by a later step of the port.
+    w.unsealed = true
+    let call = checked::Call{
+        func: d.callee.slot,
+        args: out->add_items(operands),
+        loc: out->add_loc(w.loc(src, at)),
+        reversed: reversed,
+        ..
+    }
+    return out->add_expr(
+        checked::Expr{ type: d.result(), kind: checked::ExprKind.Call{ call: call }, .. },
+    )
+}
+
+/// The binary operator `b` on `left` and `right` through the operator the
+/// file declares for them; null when it declares none.
+fn (w: mut BodyWorkspace)->declared_binary(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    b: PendingBinary,
+    left: checked::ExprId,
+    right: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let op: ?ast::Operator = ast::Operator.from_binary(b.op)
+    if op == null || op.is_comparison() {
+        return null
+    }
+    let lt: checked::Type = out.expr(left).type
+    let rt: checked::Type = out.expr(right).type
+    let found: ?Candidate = lookup(input.operators, op, lt, rt, true)
+    if found == null {
+        return null
+    }
+    let d: DeclaredOperator = input.operators[found.index]
+    if !try resolve(src, input, d, found.reversed, b.at, lt, rt, mut diags) {
+        return w->err(mut out)
+    }
+    if w.applies_itself(src, arena, input, d, b.at, b.lhs, b.rhs, mut diags) {
+        return w->err(mut out)
+    }
+    return w->operator_call(mut out, src, d, b.at, [left, right], found.reversed)
+}
+
+/// `-v` through the `-` the file declares for `v`'s type; null when it
+/// declares none.
+fn (w: mut BodyWorkspace)->declared_negation(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    operand: ast::ExprRef,
+    at: u32,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(v).type
+    let found: ?Candidate = lookup(input.operators, ast::Operator.Neg, t, null, true)
+    if found == null {
+        return null
+    }
+    let d: DeclaredOperator = input.operators[found.index]
+    if !try resolve(src, input, d, false, at, t, null, mut diags) {
+        return w->err(mut out)
+    }
+    if w.applies_itself(src, arena, input, d, at, operand, null, mut diags) {
+        return w->err(mut out)
+    }
+    return w->operator_call(mut out, src, d, at, [v], false)
+}
+
+/// `k / v` for a `v` whose `/` scales it by a number: scaling divides with
+/// the number on the right. `lhs` is null for a literal nothing gave a
+/// type. Reports it, and returns whether it did.
+fn reversed_division(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    b: PendingBinary,
+    lhs: ?checked::Type,
+    rhs: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if b.op != ast::BinOp.Div || (lhs != null && !lhs.is_number()) {
+        return false
+    }
+    if scaling(input.operators, ast::Operator.Div, rhs) == null {
+        return false
+    }
+    diags->add(
+        src,
+        b.at,
+        "operator-scalar",
+        "scalar division scales only with the number on the right",
+        "to scale by division, write `${source_of(src, arena, b.rhs)} / ${source_of(src, arena, b.lhs)}`; for the inverse use a named function",
+    )
+    return true
+}
+
+/// The type a compound assignment's value `value` is checked against, on a
+/// place of the file's type `place`: a literal takes the number type that
+/// scales it, or the place's type; anything else has its own.
+fn compound_hint(
+    arena: ast::Arena,
+    input: BodyInput,
+    op: ast::BinOp,
+    place: checked::Type,
+    value: ast::ExprRef,
+) ?checked::Type {
+    if !literal_only(arena, value) {
+        return null
+    }
+    let scaled: ?checked::Type = scalar_context(input.operators, op, place, false)
+    if scaled != null {
+        return scaled
+    }
+    return place
+}
+
+/// `place op= value` on a local of the file's type `left`, through the
+/// operator the file declares: the place is read once, then the operator's
+/// result is stored in it, so it must be of the place's type. Returns the
+/// operator's function, or null after an error.
+fn (w: mut BodyWorkspace)->declared_assignment(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    op: ast::BinOp,
+    at: u32,
+    place: ast::ExprRef,
+    value: ast::ExprRef,
+    left: checked::Type,
+    right: checked::Type,
+    diags: mut diag::DiagnosticList,
+) ?u32!BodyError {
+    let kind: ?ast::Operator = ast::Operator.from_binary(op)
+    let found: ?Candidate
+    if kind == null || kind.is_comparison() {
+        found = null
+    } else {
+        found = lookup(input.operators, kind, left, right, false)
+    }
+    if found == null {
+        w.refused = "a compound assignment no declared operator takes"
+        return BodyError.OutsideSlice
+    }
+    let d: DeclaredOperator = input.operators[found.index]
+    if !try resolve(src, input, d, false, at, left, right, mut diags) {
+        return null
+    }
+    let result: checked::Type = d.result()
+    if result != left {
+        let stored: String = try operand_type_name(src, input, result)
+        let held: String = try operand_type_name(src, input, left)
+        diags->add(
+            src,
+            at,
+            "operator-assignment",
+            "`${op.symbol()}=` can't store ${diag::an(stored)} in ${diag::an(held)}",
+            // The `let` shows its type after its name, as every `let` a fix writes.
+            "bind the result instead: `let ${typed("result", result, stored)} = ${source_of(src, arena, place)} ${op.symbol()} ${source_of(src, arena, value)}`",
+        )
+        return null
+    }
+    if w.applies_itself(src, arena, input, d, at, place, value, mut diags) {
+        return null
+    }
+    // Facts of a call are sealed by a later step of the port.
+    w.unsealed = true
+    return d.callee.slot
+}

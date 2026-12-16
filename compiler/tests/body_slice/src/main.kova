@@ -86,6 +86,8 @@ struct Checked {
     params: List<checked::Type>,
     result: ?checked::Type,
     span: checked::Span,
+    /// The operator it declares.
+    operator: ?ast::Operator = null,
     fate: Fate,
     /// The check's deepest frame stack, local count, sealing stack and
     /// fold stack.
@@ -159,6 +161,7 @@ fn one(
     var held = List<checker::HeldType>.new()
     var functions = Map<String, u32>.new()
     var callees = Map<String, checker::Callee>.new()
+    var operators = List<checker::DeclaredOperator>.new()
     // A function's slot follows the installed prefix's functions, in the
     // order declaration collection recorded the package's signatures.
     let prefix_functions: u32
@@ -172,7 +175,10 @@ fn one(
             ast::Decl.Func => {
                 if d.value.owner == null && !d.value.on_value {
                     let fn_name: String = src.spelling(d.value.name.spelling)
-                    functions->put(fn_name.clone(), src.line_col(d.value.name.start).line)
+                    // An operator is no function a call names.
+                    if d.value.operator == null {
+                        functions->put(fn_name.clone(), src.line_col(d.value.name.start).line)
+                    }
                     let at: ?usize = signature_at(decls, d.value.name.start)
                     if at != null {
                         let sig: seam::SignatureRow = decls.signatures[at]
@@ -188,10 +194,23 @@ fn one(
                                 },
                             )
                         }
-                        callees->put(
-                            fn_name.clone(),
-                            checker::Callee{ slot: prefix_functions + u32(at), types: own types },
-                        )
+                        let callee = checker::Callee{
+                            slot: prefix_functions + u32(at),
+                            types: own types,
+                        }
+                        let op: ?ast::Operator = sig.operator
+                        if op != null {
+                            operators->push(
+                                checker::DeclaredOperator{
+                                    op: op,
+                                    name: sig.name.clone(),
+                                    start: d.value.start,
+                                    callee: own callee,
+                                },
+                            )
+                        } else {
+                            callees->put(fn_name.clone(), own callee)
+                        }
                     }
                 }
             }
@@ -245,7 +264,7 @@ fn one(
         let d: ast::Decl = file.decls[i]
         let name_at: u32
         let span: checked::Span
-        let name: String
+        var name: String = ""
         match d {
             ast::Decl.Func => {
                 name_at = d.value.name.start
@@ -279,6 +298,10 @@ fn one(
             skipped += 1
             continue
         }
+        // An operator is named by its operand types, as `Meters + Meters`.
+        if sig.operator != null {
+            name = sig.name.clone()
+        }
         var params = List<checked::Type>.new()
         for param in sig.params {
             params->push(param.type)
@@ -301,6 +324,7 @@ fn one(
             empty_held_types: held.clone(),
             functions: functions.clone(),
             callees: callees.clone(),
+            operators: operators.clone(),
         }
         let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
             mut bodies,
@@ -340,6 +364,7 @@ fn one(
                 params: own params,
                 result: sig.result,
                 span: span,
+                operator: sig.operator,
                 fate: own fate,
                 peaks: peaks,
             },
@@ -413,7 +438,7 @@ fn one(
         panic("an accepted check has a checked image")
     }
     if receipt {
-        failures += try checked_receipt(bodies, checked_fns, core_rows, src, dir, io)
+        failures += try checked_receipt(bodies, checked_fns, held, core_rows, src, dir, io)
     }
     failures += try graphs(
         bodies,
@@ -441,29 +466,41 @@ fn join(parts: []String) String {
 }
 
 /// A refused check has no image to give the installed prefix's type count:
-/// the recorded signature of a function declared on a record's value gives
-/// the record's type, and so the count before the file's types. Zero when no
-/// such function names one, where the type words reach no output.
+/// the recorded signature of a function that takes a record, on its value or
+/// as a parameter written with the record's name, gives the record's type,
+/// and so the count before the file's types. Zero when none does, where the
+/// type words reach no output.
 fn refused_prefix(file: ast::File, src: diag::Source, decls: seam::Declarations) u32 {
     for d in file.decls {
         match d {
             ast::Decl.Func => {
-                let owner: ?ast::Name = d.value.owner
-                if owner == null || !d.value.on_value {
-                    continue
-                }
                 let sig: ?seam::SignatureRow = signature(decls, d.value.name.start)
                 if sig == null || sig.params.len() == 0 {
                     continue
                 }
-                let index: ?u32 = sig.params[0].type.base().named_index()
-                for k, type_name in decls.types {
-                    if (
-                        index != null
-                        && type_name == src.spelling(owner.spelling)
-                        && index >= u32(k)
-                    ) {
-                        return index - u32(k)
+                let owner: ?ast::Name = d.value.owner
+                if owner != null && d.value.on_value {
+                    let found: ?u32 = prefix_of(
+                        decls,
+                        src.spelling(owner.spelling),
+                        sig.params[0].type,
+                    )
+                    if found != null {
+                        return found
+                    }
+                    continue
+                }
+                if sig.params.len() != d.value.params.len() {
+                    continue
+                }
+                for k, param in d.value.params {
+                    let found: ?u32 = prefix_of(
+                        decls,
+                        param.type_name.text(src),
+                        sig.params[k].type,
+                    )
+                    if found != null {
+                        return found
                     }
                 }
             }
@@ -473,12 +510,39 @@ fn refused_prefix(file: ast::File, src: diag::Source, decls: seam::Declarations)
     return 0
 }
 
+/// The prefix type count `t`, the type of the local type written `name`,
+/// gives; null when `name` is no local type's.
+fn prefix_of(decls: seam::Declarations, name: String, t: checked::Type) ?u32 {
+    let index: ?u32 = t.base().named_index()
+    for k, type_name in decls.types {
+        if index != null && type_name == name && index >= u32(k) {
+            return index - u32(k)
+        }
+    }
+    return null
+}
+
 /// What a value of the record `s` is, as declaration collection would say:
-/// a record with no fields that implements `std::Cleanup` alone is held only
+/// a record of integer and `bool` fields, none `indirect` or with a default,
+/// that implements nothing is plain data (an `indirect` field holds its value
+/// on the heap, so the record moves); a record with no fields that implements `std::Cleanup` alone is held only
 /// for its drop, unless a function the file declares on its value, other
 /// than its `cleanup`, reads it; then it moves and has no copy. Any other record is left as held only,
 /// which the checker takes no further than a `hold`.
 fn ownership(file: ast::File, src: diag::Source, s: ast::Struct) checker::Ownership {
+    if s.implements_.len() == 0 && s.params.len() == 0 {
+        var plain: bool = true
+        for f in s.fields {
+            let t: ?checked::Type = checked::Type.from_name(f.type_name.text(src))
+            let scalar: bool = t != null && (t.is_int() || t == checked::BOOL)
+            if !scalar || f.indirect_ || f.default != null {
+                plain = false
+            }
+        }
+        if plain {
+            return checker::Ownership.Plain
+        }
+    }
     if s.fields.len() != 0 || s.implements_.len() != 1 || s.implements_[0].text != "std::Cleanup" {
         return checker::Ownership.HeldOnly
     }
@@ -802,6 +866,7 @@ fn declared(fns: []Checked, start: u32, end: u32) bool {
 fn checked_receipt(
     bodies: checked::Bodies,
     fns: []Checked,
+    held: []checker::HeldType,
     f: seam::Fixture,
     src: diag::Source,
     dir: String,
@@ -850,6 +915,17 @@ fn checked_receipt(
             panic("a checked body has no end")
         }
         let name_at: diag::LineCol = src.line_col(fn_.name_at)
+        // An operator's identity names its operand types the file declares.
+        var operands = List<String>.new()
+        if fn_.operator != null {
+            for t in fn_.params {
+                for h in held {
+                    if h.type == t {
+                        operands->push(src.spelling(h.name).clone())
+                    }
+                }
+            }
+        }
         let decl = seam::FunctionRow{
             name: fn_.name.clone(),
             package: "root",
@@ -858,6 +934,8 @@ fn checked_receipt(
             span: fn_.span,
             formals: u32(fn_.params.len()),
             result: fn_.result,
+            operator: fn_.operator,
+            operands: own operands,
         }
         let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
         let compared: seam::Comparison!seam::WireError = mine.compare_row(

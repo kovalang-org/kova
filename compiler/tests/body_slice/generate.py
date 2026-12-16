@@ -2,8 +2,9 @@
 """Write the slice's packages: an accepted/rejected pair with one wrapping operator per
 source line, an accepted/rejected pair of bodies with locals, assignments and scopes, an
 accepted/rejected pair of constants and bodies whose values are worked out, an
-accepted/rejected pair of calls of the file's functions, and an accepted/rejected pair of
-bodies that move owned records."""
+accepted/rejected pair of calls of the file's functions, an accepted/rejected pair of
+bodies that move owned records, and an accepted/rejected pair of operators declared on a
+record of the file."""
 
 import argparse
 from pathlib import Path
@@ -528,6 +529,140 @@ fn main(io: std::Io) !std::IoError {
 """
 
 
+# Operators declared on a record of the file, used by bodies: `+` and `-`
+# between records, `*` and `/` scaling by a number on the right, `k * v`
+# and a literal on either side of `*`, unary `-`, an operator whose result
+# is a number, and compound assignments through them.
+OPERATORS = """import std
+import std::stdout
+
+struct Meters {
+    value: u64,
+}
+
+fn (_: Meters) + (b: Meters) Meters {
+    return b
+}
+
+fn (a: Meters) - (b: Meters) Meters {
+    return a + b
+}
+
+fn (v: Meters) * (_: u64) Meters {
+    return v
+}
+
+fn (v: Meters) / (_: u64) Meters {
+    return v
+}
+
+fn (_: Meters) / (_: Meters) u64 {
+    return 1
+}
+
+fn -(v: Meters) Meters {
+    return v
+}
+
+fn sum(k: u64, a: Meters, b: Meters) Meters {
+    return a + b - a * k
+}
+
+fn scaled(k: u64, a: Meters) Meters {
+    return 2 * a * k / 3
+}
+
+fn turned(k: u64, a: Meters) Meters {
+    return k * (-a)
+}
+
+fn ratio(k: u64, a: Meters, b: Meters) u64 {
+    let n: u64 = a / b
+    return n + k
+}
+
+fn compound(k: u64, a: Meters, b: Meters) Meters {
+    var t: Meters = a
+    t += b
+    t -= a
+    t *= k
+    t /= 2
+    return t
+}
+
+fn main(io: std::Io) !std::IoError {
+    let a = Meters{ value: 3 }
+    let b = Meters{ value: 4 }
+    try stdout::print(
+        "${sum(1, a, b).value} ${scaled(2, a).value} ${turned(1, a).value} ${ratio(1, a, b)} ${compound(2, a, b).value}\\n",
+        io,
+    )
+}
+"""
+
+# Each body has one error of using a declared operator: an operator applied
+# to its own parameters (swapped, unary and as `k * v`), a compound
+# assignment whose result is another type, division with the number on the
+# left (a literal and a name), and a number of another type than the one
+# that scales (in an expression and in a compound assignment).
+OPERATORS_REJECTED = """import std
+import std::stdout
+
+struct Span {
+    ticks: u64,
+}
+
+fn (a: Span) - (b: Span) Span {
+    return (b) - a
+}
+
+fn -(a: Span) Span {
+    return -a
+}
+
+fn (a: Span) * (n: u64) Span {
+    return n * a
+}
+
+fn (_: Span) / (_: Span) u64 {
+    return 1
+}
+
+fn (a: Span) / (_: u64) Span {
+    return a
+}
+
+fn stored(k: u64, a: Span, b: Span) Span {
+    var total: Span = a
+    total /= b
+    return total * k
+}
+
+fn literal_left(k: u64, a: Span) Span {
+    return 2 / a * k
+}
+
+fn named_left(k: u64, a: Span) Span {
+    return k / a
+}
+
+fn unconverted(k: u32, a: Span) Span {
+    return a * k
+}
+
+fn compound(k: u32, a: Span) Span {
+    var t: Span = a
+    t *= k
+    return t
+}
+
+fn main(io: std::Io) !std::IoError {
+    let a = Span{ ticks: 8 }
+    try stdout::print("${stored(1, a, a).ticks} ${literal_left(1, a).ticks} ${named_left(1, a).ticks}\\n", io)
+    try stdout::print("${unconverted(1, a).ticks} ${compound(1, a).ticks}\\n", io)
+}
+"""
+
 OPS = ('+% b', '-% b', '+% c', '-% c')
 
 # Constants worked out from operators, conversions and other constants, and
@@ -730,6 +865,10 @@ def main():
         parent = args.scratch / dirname
         parent.mkdir(parents=True, exist_ok=True)
         (parent / 'moves.kova').write_text(text, encoding='utf-8')
+    for dirname, text in (('operators', OPERATORS), ('operators-reject', OPERATORS_REJECTED)):
+        parent = args.scratch / dirname
+        parent.mkdir(parents=True, exist_ok=True)
+        (parent / 'operators.kova').write_text(text, encoding='utf-8')
 
 
 def expressions(depth):

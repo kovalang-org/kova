@@ -414,6 +414,7 @@ fn (w: mut BodyWorkspace)->give(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     frame: CheckFrame,
     v: checked::ExprId,
     diags: mut diag::DiagnosticList,
@@ -423,13 +424,32 @@ fn (w: mut BodyWorkspace)->give(
             return try w->done(mut out, src, arena, frame.node, frame.hint, v, mut diags)
         }
         CheckFrame.Unary => {
-            return try w->unary(mut out, src, arena, frame.node, frame.op, frame.at, v, mut diags)
+            return try w->unary(
+                mut out,
+                src,
+                arena,
+                input,
+                frame.node,
+                frame.op,
+                frame.at,
+                v,
+                mut diags,
+            )
         }
         CheckFrame.Convert => {
             return try w->converted(mut out, src, frame.at, frame.target, v, mut diags)
         }
         CheckFrame.Binary => {
-            return try w->binary_turn(mut out, src, arena, frame.binary, frame.turn, v, mut diags)
+            return try w->binary_turn(
+                mut out,
+                src,
+                arena,
+                input,
+                frame.binary,
+                frame.turn,
+                v,
+                mut diags,
+            )
         }
         CheckFrame.ConstEnd => {
             try w->end_constant(out, src, arena, frame.k, frame.errors, v, mut diags)
@@ -530,6 +550,7 @@ fn (w: mut BodyWorkspace)->unary(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     e: ast::ExprRef,
     op: ast::UnaryOp,
     at: u32,
@@ -542,18 +563,31 @@ fn (w: mut BodyWorkspace)->unary(
     }
     match op {
         ast::UnaryOp.Neg => {
+            let written: ast::ExprKind = arena.expr(e).kind
+            let operand: ast::ExprRef
+            match written {
+                ast::ExprKind.Unary => operand = written.operand
+                _ => panic("a negation of another expression")
+            }
             if !t.is_int() {
+                let declared: ?checked::ExprId = try w->declared_negation(
+                    mut out,
+                    src,
+                    arena,
+                    input,
+                    operand,
+                    at,
+                    v,
+                    mut diags,
+                )
+                if declared != null {
+                    return declared
+                }
                 w.refused = "`-` of a value that isn't an integer"
                 return BodyError.OutsideSlice
             }
             if !t.is_signed() {
                 let name: String = number_name(t)
-                let written: ast::ExprKind = arena.expr(e).kind
-                let operand: ast::ExprRef
-                match written {
-                    ast::ExprKind.Unary => operand = written.operand
-                    _ => panic("a negation of another expression")
-                }
                 diags->add(
                     src,
                     at,
@@ -657,6 +691,7 @@ fn (w: mut BodyWorkspace)->binary_turn(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     b: PendingBinary,
     turn: BinaryTurn,
     v: checked::ExprId,
@@ -671,15 +706,21 @@ fn (w: mut BodyWorkspace)->binary_turn(
                 if w->wide_shift(out, src, arena, b, t, null, mut diags) {
                     return w->err(mut out)
                 }
+                var context: ?checked::Type = t
                 if !gives_context(b.op, t) {
                     if t == checked::ERR {
                         return w->err(mut out)
                     }
-                    w.refused = "a literal beside an operand of a type that gives it none"
-                    return BodyError.OutsideSlice
+                    // A number scaling a value of the file's type takes the
+                    // type its declared `*` or `/` scales by.
+                    context = scalar_context(input.operators, b.op, t, false)
+                    if context == null {
+                        w.refused = "a literal beside an operand of a type that gives it none"
+                        return BodyError.OutsideSlice
+                    }
                 }
                 w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.Right{ left: v } })
-                w.frames->push(CheckFrame.Expr{ node: b.rhs, hint: t, cond: false })
+                w.frames->push(CheckFrame.Expr{ node: b.rhs, hint: context, cond: false })
                 return null
             }
             let hint: ?checked::Type
@@ -693,20 +734,30 @@ fn (w: mut BodyWorkspace)->binary_turn(
             return null
         }
         BinaryTurn.RightFirst => {
+            var context: ?checked::Type = t
             if !gives_context(b.op, t) {
                 if t == checked::ERR {
                     return w->err(mut out)
                 }
-                w.refused = "a literal beside an operand of a type that gives it none"
-                return BodyError.OutsideSlice
+                context = scalar_context(input.operators, b.op, t, true)
+                if context == null {
+                    // The literal has no type: `2 / v` scales nothing.
+                    if reversed_division(src, arena, input, b, null, t, mut diags) {
+                        return w->err(mut out)
+                    }
+                    w.refused = "a literal beside an operand of a type that gives it none"
+                    return BodyError.OutsideSlice
+                }
             }
             w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.LeftAfter{ right: v } })
-            w.frames->push(CheckFrame.Expr{ node: b.lhs, hint: t, cond: false })
+            w.frames->push(CheckFrame.Expr{ node: b.lhs, hint: context, cond: false })
             return null
         }
-        BinaryTurn.Right => return try w->operator(mut out, src, arena, b, turn.left, v, mut diags)
+        BinaryTurn.Right => {
+            return try w->operator(mut out, src, arena, input, b, turn.left, v, mut diags)
+        }
         BinaryTurn.LeftAfter => {
-            return try w->operator(mut out, src, arena, b, v, turn.right, mut diags)
+            return try w->operator(mut out, src, arena, input, b, v, turn.right, mut diags)
         }
         BinaryTurn.LogicLeft => {
             w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.LogicRight{ left: v } })
@@ -741,12 +792,14 @@ fn (w: mut BodyWorkspace)->binary_turn(
     }
 }
 
-/// An operator whose operands are both checked: the checks of its operands'
-/// types, then of what is known of their values.
+/// An operator whose operands are both checked: an operator the file
+/// declares for their types, else the checks of its operands' types, then
+/// of what is known of their values.
 fn (w: mut BodyWorkspace)->operator(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     b: PendingBinary,
     left: checked::ExprId,
     right: checked::ExprId,
@@ -755,6 +808,22 @@ fn (w: mut BodyWorkspace)->operator(
     let lt: checked::Type = out.expr(left).type
     let rt: checked::Type = out.expr(right).type
     let op: ast::BinOp = b.op
+    let declared: ?checked::ExprId = try w->declared_binary(
+        mut out,
+        src,
+        arena,
+        input,
+        b,
+        left,
+        right,
+        mut diags,
+    )
+    if declared != null {
+        return declared
+    }
+    if reversed_division(src, arena, input, b, lt, rt, mut diags) {
+        return w->err(mut out)
+    }
     let equality: bool = op == ast::BinOp.Eq || op == ast::BinOp.Ne
     // One error per operator, the left side's first.
     for t in [lt, rt] {

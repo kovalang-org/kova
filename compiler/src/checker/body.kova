@@ -41,12 +41,15 @@ pub struct BodyInput {
     pub params: List<checked::Type>,
     /// Null for a function that returns nothing.
     pub result: ?checked::Type,
+    /// The file's records, by name.
     pub empty_held_types: List<HeldType> = List<HeldType>.new(),
     /// The file's functions by name, with the line each is declared on: a
     /// local can't take one's name.
     pub functions: Map<String, u32> = Map<String, u32>.new(),
     /// The file's functions a body can call by name, by name.
     pub callees: Map<String, Callee> = Map<String, Callee>.new(),
+    /// The operators the file declares, in declaration order.
+    pub operators: List<DeclaredOperator> = List<DeclaredOperator>.new(),
 }
 
 pub enum BodyOutcome {
@@ -175,13 +178,15 @@ struct PendingLocal {
     errors: usize,
 }
 
-/// An assignment to local `decl` waiting for its value, written `value`.
-/// `errors` is the diagnostic count when its value's check began.
+/// An assignment to local `decl`, written `place`, waiting for its value,
+/// written `value`. `errors` is the diagnostic count when its value's check
+/// began.
 struct PendingAssign {
     decl: u32,
     op: ?ast::BinOp,
     at: u32,
     target: u32,
+    place: ast::ExprRef,
     value: ast::ExprRef,
     errors: usize,
 }
@@ -534,8 +539,8 @@ fn (w: mut BodyWorkspace)->walk(
                     w.refused = "a parameter taken `mut` or `own`"
                     return BodyError.OutsideSlice
                 }
-                if !scalar(input.params[i]) {
-                    w.refused = "a parameter of a type other than an integer or a `bool`"
+                if !scalar(input.params[i]) && !input.plain_type(input.params[i]) {
+                    w.refused = "a parameter of a type other than an integer, a `bool` or a record of plain data"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(
@@ -741,11 +746,12 @@ fn (w: mut BodyWorkspace)->statement(
                 }
                 declared = null
             } else {
-                var ty: ?checked::Type = checked::Type.from_name(written.text(source))
+                let spelled: String = written.text(source)
+                var ty: ?checked::Type = checked::Type.from_name(spelled)
                 if ty == null {
-                    ty = input.record_named(source, written.text(source))
+                    ty = input.record_named(source, spelled)
                 }
-                if ty == null || (!scalar(ty) && !input.owner_type(ty)) {
+                if ty == null || !input.local_type(ty) {
                     return BodyError.OutsideSlice
                 }
                 declared = ty
@@ -794,9 +800,6 @@ fn (w: mut BodyWorkspace)->statement(
                 return BodyError.OutsideSlice
             }
             let op: ?ast::BinOp = a.op
-            if op != null && op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
-                return BodyError.OutsideSlice
-            }
             let target: ast::Expr = arena.expr(a.target.strip_parens(arena))
             let name: String
             match target.kind {
@@ -805,6 +808,9 @@ fn (w: mut BodyWorkspace)->statement(
             }
             let found: ?usize = w.find_local(source, name)
             if found == null {
+                if op != null && op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
+                    return BodyError.OutsideSlice
+                }
                 let k: ?u32 = w.constants.find(name)
                 if k != null {
                     let c: Constant = w.constants.rows[usize(k)]
@@ -825,7 +831,19 @@ fn (w: mut BodyWorkspace)->statement(
                 return
             }
             let local: LocalDecl = w.decls[found]
-            if local.type != checked::ERR && !scalar(local.type) && !input.owner_type(local.type) {
+            // A record of plain data changes only through an operator the
+            // file declares; a number only by `+%=` and `-%=`.
+            var hint: ?checked::Type = local.type
+            if input.plain_type(local.type) {
+                if op == null {
+                    return BodyError.OutsideSlice
+                }
+                hint = compound_hint(arena, input, op, local.type, a.value)
+            } else if op != null && op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
+                return BodyError.OutsideSlice
+            } else if local.type == checked::ERR {
+                hint = null
+            } else if !input.local_type(local.type) {
                 return BodyError.OutsideSlice
             }
             if local.assigned_call == null {
@@ -839,15 +857,12 @@ fn (w: mut BodyWorkspace)->statement(
                         op: op,
                         at: a.op_start,
                         target: target.start,
+                        place: a.target,
                         value: a.value,
                         errors: diagnostics.items.len(),
                     },
                 },
             )
-            var hint: ?checked::Type = local.type
-            if local.type == checked::ERR {
-                hint = null
-            }
             // `own` is judged where a value is taken whole; `op=` takes none.
             let node: ast::ExprRef
             if op == null {
@@ -875,7 +890,7 @@ fn (w: mut BodyWorkspace)->resume(
 ) !BodyError {
     match frame {
         CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
-            value.* = try w->give(mut out, source, arena, frame, v, mut diagnostics)
+            value.* = try w->give(mut out, source, arena, input, frame, v, mut diagnostics)
         }
         CheckFrame.Call => {
             try w->call_argument(
@@ -944,7 +959,7 @@ fn (w: mut BodyWorkspace)->resume(
             if declared != null {
                 ty = declared
             }
-            if ty != checked::ERR && !scalar(ty) && !input.owner_type(ty) {
+            if ty != checked::ERR && !input.local_type(ty) {
                 return BodyError.OutsideSlice
             }
             let written: ?ast::ExprRef = l.value
@@ -1018,12 +1033,34 @@ fn (w: mut BodyWorkspace)->resume(
             if l.type == checked::ERR || out.expr(v).type == checked::ERR {
                 return
             }
+            let func: ?u32
+            let op: ?ast::BinOp = a.op
+            if op != null && input.plain_type(l.type) {
+                func = try w->declared_assignment(
+                    source,
+                    arena,
+                    input,
+                    op,
+                    a.at,
+                    a.place,
+                    a.value,
+                    l.type,
+                    out.expr(v).type,
+                    mut diagnostics,
+                )
+                if func == null {
+                    return
+                }
+            } else {
+                func = null
+            }
             let assign = checked::Assign{
                 local: l.local.index - w.locals_base,
                 type: l.type,
-                op: a.op,
+                op: op,
                 value: v,
                 loc: w.loc(source, a.at),
+                func: func,
                 ..
             }
             w->append(base, checked::Stmt.Assign{ assign: assign })
@@ -1278,7 +1315,12 @@ fn (w: mut BodyWorkspace)->declare(
 ) !BodyError {
     let name: String = written.text(source)
     if name == "_" {
+        w.refused = "a parameter named `_`"
         return BodyError.OutsideSlice
+    }
+    // The facts of a plain record's value are sealed by a later step of the port.
+    if input.plain_type(ty) {
+        w.unsealed = true
     }
     let what: String
     if param {
