@@ -2,14 +2,14 @@
 //! Linux, the bundle's musl; on macOS, Apple's linker beside `libSystem`. Only its object consumes the neutral image. The runtime TU
 //! contains C support, never Kova bodies.
 const std = @import("std");
-const C = @import("../checked.zig");
-const image = @import("image.zig");
-const Namespace = @import("../c_namespace.zig").Namespace;
-const elf = @import("elf_relocatable.zig");
-const cName = @import("static_input.zig").cName;
+const C = @import("checked.zig");
+const image = @import("image/image.zig");
+const Namespace = @import("c_namespace.zig").Namespace;
+const elf = @import("native/elf_relocatable.zig");
+const cName = @import("native/static_input.zig").cName;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
-const c_tools = @import("../c_tools.zig");
+const c_tools = @import("c_tools.zig");
 
 /// Native sanitizers and a build for another Linux need Clang. Keep flags explicitly given
 /// to Clang (e.g. a package or std's compile-time configuration), without
@@ -75,12 +75,12 @@ pub fn sideModule(a: Allocator, module: C.Module) Allocator.Error!C.Module {
 }
 
 /// The object of the image's code in `target`'s format: ELF, or Mach-O on macOS.
-pub fn writeObject(a: Allocator, prepared: Prepared, target: @import("../target.zig").Target, ns: *const Namespace, _: @import("../cflags.zig").Sanitizer, w: *std.Io.Writer) elf.Error!void {
+pub fn writeObject(a: Allocator, prepared: Prepared, target: @import("target.zig").Target, ns: *const Namespace, _: @import("cflags.zig").Sanitizer, w: *std.Io.Writer) elf.Error!void {
     switch (target.objectFormat()) {
         .elf => try elf.write(a, prepared.fragments, .{ .arch = target.arch, .context = ns, .external = external }, w),
         .macho => {
             if (target.arch != .arm64) return error.Unsupported;
-            try @import("macho_relocatable.zig").write(a, prepared.fragments, .{ .context = ns, .external = external, .prefix = target.symbolPrefix() }, w);
+            try @import("native/macho_relocatable.zig").write(a, prepared.fragments, .{ .context = ns, .external = external, .prefix = target.symbolPrefix() }, w);
         },
         .coff => return error.Unsupported,
     }
@@ -102,7 +102,7 @@ pub fn appendExportRoots(a: Allocator, argv: *std.ArrayList([]const u8), prepare
 
 pub fn external(ctx: *const anyopaque, a: Allocator, name: image.Name) image.Error!?[:0]const u8 {
     const ns: *const Namespace = @ptrCast(@alignCast(ctx));
-    if (eq(u8, name.scope, "C") or std.mem.startsWith(u8, name.scope, @import("symbols.zig").std_c_prefix)) return name.spelling;
+    if (eq(u8, name.scope, "C") or std.mem.startsWith(u8, name.scope, @import("image/symbols.zig").std_c_prefix)) return name.spelling;
     if (eq(u8, name.scope, "C bridge") or eq(u8, name.scope, "runtime")) return try a.dupeSentinel(u8, ns.private(name.spelling), 0);
     if (eq(u8, name.scope, "foreign")) {
         const prefix = "bridge:";
@@ -114,7 +114,7 @@ pub fn external(ctx: *const anyopaque, a: Allocator, name: image.Name) image.Err
 /// Use the same marked runtime headers as the installed support objects.
 /// Flatten only the quoted includes owned by the runtime translation unit: paths from the
 /// runtime's directory, which only `object.c` and `prelude.h` write.
-pub fn runtimeSource(w: *std.Io.Writer, sanitizer: @import("../cflags.zig").Sanitizer) std.Io.Writer.Error!void {
+pub fn runtimeSource(w: *std.Io.Writer, sanitizer: @import("cflags.zig").Sanitizer) std.Io.Writer.Error!void {
     try runtimeInclude(w, "object.c");
     switch (sanitizer) {
         .none => {},
@@ -149,12 +149,12 @@ test "write a PIC object without resolving its C imports" {
     try std.testing.expect(std.mem.indexOf(u8, runtime.written(), "#include \"prelude.h\"") == null);
     var object: std.Io.Writer.Allocating = .init(a);
     // call kova_native_status; call kova_test_body; ret
-    const Kind = @import("x86_64/relocate.zig").Kind;
+    const Kind = @import("native/x86_64/relocate.zig").Kind;
     const fragment: image.Fragment = .{
         .sections = &.{.{ .permissions = .code, .alignment = .@"16", .bytes = "\xe8\x00\x00\x00\x00\xe8\x00\x00\x00\x00\xc3" }},
         .symbols = &.{
             .{ .linkage = .{ .global = .{ .name = cName("main"), .range = .{ .section = 0, .size = 11 } } } },
-            .{ .linkage = .{ .imported = @import("symbols.zig").runtime("kova_native_status") } },
+            .{ .linkage = .{ .imported = @import("image/symbols.zig").runtime("kova_native_status") } },
             .{ .linkage = .{ .imported = cName("kova_test_body") } },
         },
         .fixups = &.{
@@ -163,7 +163,7 @@ test "write a PIC object without resolving its C imports" {
         },
     };
     try writeObject(a, .{ .fragments = &.{fragment} }, .x86_64_linux, &.{}, .none, &object.writer);
-    const decoded = try @import("elf_object.zig").read(a, object.written());
+    const decoded = try @import("native/elf_object.zig").read(a, object.written());
     try std.testing.expectEqual(@as(usize, 2), decoded.fragment.fixups.len);
 }
 
@@ -180,7 +180,7 @@ test "the runtime's byte, substring and literal-set searches, its byte compariso
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     // The host's own searches, which `cc` compiles: SSE2 (SSSE3 and AVX2 where the processor
     // has them) on x86-64, NEON on arm64.
-    const arch = @tagName(@import("../host/target.zig").target.arch);
+    const arch = @tagName(@import("host/target.zig").target.arch);
     try tmp.dir.writeFile(io, .{ .sub_path = "find_byte.h", .data = @embedFile("runtime/arch/" ++ arch ++ "/find_byte.h") });
     try tmp.dir.writeFile(io, .{ .sub_path = "find.h", .data = @embedFile("runtime/core/find.h") });
     try tmp.dir.writeFile(io, .{ .sub_path = "teddy_arch.h", .data = @embedFile("runtime/arch/" ++ arch ++ "/teddy.h") });
@@ -198,7 +198,7 @@ test "the runtime's byte, substring and literal-set searches, its byte compariso
         &.{ "cc", "-std=gnu11", opt, "-Wall", "-Wextra", "-Werror", "-o", exe, try std.fs.path.join(arena, &.{ root, file }) },
         &.{exe},
     }) |argv| {
-        const r = try @import("../host/temp.zig").run(arena, io, .{ .argv = argv });
+        const r = try @import("host/temp.zig").run(arena, io, .{ .argv = argv });
         if (!r.term.success()) std.debug.print("{s}{s}", .{ r.stdout, r.stderr });
         try std.testing.expect(r.term.success());
     };

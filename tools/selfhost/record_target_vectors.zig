@@ -5,7 +5,7 @@ const x86 = @import("src/native/x86_64/relocate.zig");
 const arm = @import("src/native/arm64/relocate.zig");
 const a64 = @import("src/native/arm64/encode.zig");
 const amd64 = @import("src/native/x86_64/encode.zig");
-const image = @import("src/native/image.zig");
+const image = @import("src/image/image.zig");
 
 const max = std.math.maxInt(u64);
 const min_signed = std.math.minInt(i64);

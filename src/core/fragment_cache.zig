@@ -2,8 +2,8 @@
 //! read-only objects its imports name, just as instruction selection would.
 const std = @import("std");
 const A = std.mem.Allocator;
-const image = @import("../native/image.zig");
-const wire = @import("../native/wire.zig");
+const image = @import("../image/image.zig");
+const wire = @import("../image/wire.zig");
 const hashes = @import("../driver/fragment_hashes.zig");
 const World = @import("../result_hashes.zig").World;
 const store = @import("../body_store.zig");

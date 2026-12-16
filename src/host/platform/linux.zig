@@ -3,7 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const posix = std.posix;
-const image = @import("../../native/image.zig");
+const image = @import("../../image/image.zig");
 const Error = image.Error;
 const memory = @import("../../native/load.zig");
 
@@ -52,7 +52,7 @@ pub const Mapping = struct {
 pub const Publication = memory.Published(Mapping);
 
 const temp = @import("../temp.zig");
-const ExitStatus = @import("../../native/machine.zig").ExitStatus;
+const ExitStatus = image.ExitStatus;
 const launch = @import("../launch.zig");
 
 const Capture = struct {
@@ -66,7 +66,7 @@ const Capture = struct {
     }
 };
 
-const wire = @import("../../native/wire.zig");
+const wire = @import("../../image/wire.zig");
 const helper = @import("helper.zig");
 const lifeline = @import("../lifeline.zig");
 

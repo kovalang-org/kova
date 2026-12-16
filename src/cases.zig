@@ -98,7 +98,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_writer: Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
     const out = &stdout_writer.interface;
     const args = try init.minimal.args.toSlice(arena);
-    // Before anything else, while it has one thread: `noCoreDumps` below starts one on macOS.
+    // Before anything else, while it has one thread: the crash relay below starts one on macOS.
     if (isWorker(args)) case_group.limitWorker() catch |err| {
         // The case fails with this line; it never runs without its limits.
         var buf: [128]u8 = undefined;
@@ -113,6 +113,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (launch.qemu_relays and args.len > 1 and std.mem.eql(u8, args[1], launch.qemu_flag)) try launch.execQemu(arena, args, init.minimal.environ);
     // Many case programs panic on purpose: no core dump waits for each.
     @import("host/process.zig").noCoreDumps();
+    @import("host/crash_note.zig").quietCrashes();
 
     if (args.len == 2 and std.mem.eql(u8, args[1], "--check-cgroups")) {
         var random: [8]u8 = undefined;

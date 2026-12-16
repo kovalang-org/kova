@@ -1,5 +1,5 @@
 //! Image-wide names and prototypes shared by the core code consumers.
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const G = @import("graph.zig");
 
 pub const Visibility = enum { private, link_visible, exported, test_entry };

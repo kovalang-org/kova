@@ -12,7 +12,7 @@
 //! thread-local template, then the zero-filled sections, which stay out of the file.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 const input = @import("static_input.zig");
 const target = @import("machine.zig");
 const binding = @import("static_bind.zig");
@@ -243,7 +243,7 @@ pub const Layout = struct {
                             // Generated code imports functions only, and the hash seed's word:
                             // never other data or thread-local storage of the runtime or libc.
                             if (m.object.sections.len == 0 and into.sections.len != 0 and f.symbols[rel.symbol].linkage == .imported and
-                                !(image.NameContext{}).eql(f.symbols[rel.symbol].linkage.imported, @import("symbols.zig").hash_seed) and
+                                !(image.NameContext{}).eql(f.symbols[rel.symbol].linkage.imported, @import("../image/symbols.zig").hash_seed) and
                                 into.fragment.sections[into.fragment.symbols[dest.symbol].range().?.section].permissions != .code) return error.InvalidImage;
                             try l.markTarget(a, &queue, into, dest, rel, s.permissions);
                         },

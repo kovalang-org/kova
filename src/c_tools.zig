@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const host = @import("host/target.zig");
+pub const findProgram = @import("host/files.zig").findProgram;
 
 /// The command before the archive path and its ordered object paths, or null if
 /// neither Linux archiver is on PATH. The absolute path selects Apple's tool,
@@ -91,21 +92,4 @@ pub fn isClangDriver(program: []const u8) bool {
     if (version.len == 0) return false;
     for (version) |c| if (!std.ascii.isDigit(c)) return false;
     return true;
-}
-
-/// The path of the program `name` runs as a spawn finds it: `name` itself with a `/` in it,
-/// else the first executable file of that name in a directory of the `PATH`, its default
-/// included. Null when there is none.
-pub fn findProgram(io: Io, env: *const std.process.Environ.Map, name: []const u8, buf: []u8) ?[]const u8 {
-    if (std.mem.indexOfScalar(u8, name, '/') != null) return name;
-    var dirs = std.mem.tokenizeScalar(u8, env.get("PATH") orelse Io.Threaded.default_PATH, ':');
-    while (dirs.next()) |dir| {
-        const path = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch continue;
-        // A directory passes `access`, and a spawn skips it.
-        const stat = Io.Dir.cwd().statFile(io, path, .{}) catch continue;
-        if (stat.kind != .file) continue;
-        Io.Dir.cwd().access(io, path, .{ .execute = true }) catch continue;
-        return path;
-    }
-    return null;
 }

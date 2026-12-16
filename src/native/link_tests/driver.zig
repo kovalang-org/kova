@@ -12,7 +12,7 @@ pub fn main(init: std.process.Init) !u8 {
     const cwd = std.Io.Dir.cwd();
     var objects: std.ArrayList(input.Object) = .empty;
     var archives: std.ArrayList(input.Archive) = .empty;
-    var entry: ?@import("src/native/image.zig").Ref = null;
+    var entry: ?@import("src/image/image.zig").Ref = null;
     for (args[2..]) |path| {
         const bytes = try cwd.readFileAlloc(init.io, path, a, .limited(64 * 1024 * 1024));
         if (std.mem.endsWith(u8, path, ".a")) {

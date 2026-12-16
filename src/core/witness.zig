@@ -3,7 +3,7 @@ const std = @import("std");
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const F = @import("../checked.zig").facts;
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 
 const word = 8;
 pub const table_scope = "core witness";

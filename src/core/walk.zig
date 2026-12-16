@@ -9,7 +9,7 @@ const G = @import("graph.zig");
 const V = @import("values.zig");
 const A = std.mem.Allocator;
 const Error = A.Error;
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const TraceRun = @import("runtime.zig").TraceRun;
 
 pub const Kind = enum { display, equal, clone, hash };

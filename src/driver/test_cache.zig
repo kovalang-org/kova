@@ -5,7 +5,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const wire = @import("../native/wire.zig");
+const wire = @import("../image/wire.zig");
 const build = @import("../precompiled.zig");
 const store = @import("../store.zig");
 const Test = @import("../checked.zig").Test;
@@ -347,7 +347,7 @@ comptime {
         }
     };
     std.debug.assert(fields.are(wire.Request, &.{ "image", "mode", "checked_heap", "entry" }));
-    std.debug.assert(fields.are(@import("../native/image.zig").Image, &.{ "fragments", "entry" }));
+    std.debug.assert(fields.are(@import("../image/image.zig").Image, &.{ "fragments", "entry" }));
     std.debug.assert(fields.are(@FieldType(@FieldType(wire.Request, "entry"), "test_case"), &.{ "parent", "guard", "launch" }));
     std.debug.assert(fields.are(wire.Test, &.{ "note", "seed", "capability", "backend" }));
     std.debug.assert(fields.are(wire.TestIo, &.{ "none", "real", "simulated" }));

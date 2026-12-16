@@ -5,7 +5,7 @@
 //! position before linking or selecting a hosted test's image. Emission lists
 //! are numbered from one. Neither number is part of a cache key.
 const std = @import("std");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const plan = @import("../core/plan.zig");
 const store = @import("../body_store.zig");
 const C = @import("../checked.zig");

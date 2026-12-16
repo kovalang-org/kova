@@ -5,7 +5,7 @@
 //! written beside the code as the fragment's third section.
 const std = @import("std");
 const G = @import("../core/graph.zig");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 
 /// No line: before a body's first, or a field of a relative offset that
 /// would name itself.

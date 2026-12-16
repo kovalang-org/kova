@@ -2,7 +2,7 @@
 //! `R_AARCH64_*` fields generated code, its entry, musl, compiler-rt and the runtime's
 //! archives use. Kinds are numbered apart from x86-64's.
 const std = @import("std");
-const image = @import("../image.zig");
+const image = @import("../../image/image.zig");
 const FileBinding = @import("../x86_64/relocate.zig").FileBinding;
 
 pub const Kind = enum(u16) {

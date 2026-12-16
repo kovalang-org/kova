@@ -24,7 +24,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const diag = @import("diag.zig");
 const native_hosted = @import("host/hosted.zig");
-const core_route = @import("core/route.zig");
+const core_route = @import("driver/route.zig");
 const api = @import("api.zig");
 const io_failure = @import("io_failure.zig");
 const Scratch = @import("scratch_arena.zig");
@@ -65,7 +65,7 @@ test {
     _ = @import("core/opt/simplify.zig");
     _ = @import("core/opt/pipeline.zig");
     _ = @import("core/opt_policy.zig");
-    _ = @import("core/route.zig");
+    _ = @import("driver/route.zig");
     _ = @import("mir/allocate.zig");
     _ = @import("mir/emit.zig");
     _ = @import("mir/emit_arm64.zig");
@@ -167,7 +167,7 @@ fn earlyMain(init: std.process.Init.Minimal) !u8 {
     const args = try init.args.toSlice(a);
     const user_launch = eq(u8, command, "run") or eq(u8, command, "test") or eq(u8, command, "--internal-llvm-tests");
     try launch.capture(a, user_launch);
-    if (eq(u8, command, "test")) @import("host/process.zig").quietCrashes();
+    if (eq(u8, command, "test")) native_hosted.quietCrashes();
     // The compiler's process alone, not the helpers above: the runtime of the program a
     // helper loads owns its signals.
     std.debug.attachSegfaultHandler();

@@ -1,7 +1,7 @@
 //! File-link metadata alongside a neutral fragment. The hosted loader does
 //! not consume these inputs. Object readers translate into these records.
 const std = @import("std");
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 
 pub const Object = struct {
     fragment: image.Fragment,

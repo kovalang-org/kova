@@ -4,7 +4,7 @@ const G = @import("graph.zig");
 const V = @import("values.zig");
 const F = @import("../checked.zig").facts;
 const std = @import("std");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const Ix = @import("index.zig");
 const Index = Ix.Index;
 

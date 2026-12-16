@@ -2,8 +2,8 @@
 //! own the typed queue storage and its payload transfers, not these calls.
 const std = @import("std");
 const G = @import("graph.zig");
-const image = @import("../native/image.zig");
-const runtime = @import("../native/symbols.zig").runtime;
+const image = @import("../image/image.zig");
+const runtime = @import("../image/symbols.zig").runtime;
 
 pub const Primitive = enum {
     chan_new,

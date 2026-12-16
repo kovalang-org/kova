@@ -13,7 +13,7 @@ const host = @import("../host/target.zig");
 const object_symbols = @import("../object_symbols.zig");
 const Symbol = object_symbols.Symbol;
 const ar = @import("../native/ar.zig");
-const Fragment = @import("../native/image.zig").Fragment;
+const Fragment = @import("../image/image.zig").Fragment;
 
 /// The message and the fix of `c-left-out`: `who`, the file that includes it as the message
 /// names it, includes `left`; `source`, the C source of the package being built that reads
@@ -257,7 +257,7 @@ fn importsC(code: []const Fragment, name: []const u8) bool {
     for (code) |fragment| for (fragment.symbols) |sym| {
         if (sym.linkage != .imported) continue;
         const n = sym.linkage.imported;
-        if (std.mem.eql(u8, n.scope, @import("../native/symbols.zig").foreign_scope) and std.mem.eql(u8, n.spelling, name)) return true;
+        if (std.mem.eql(u8, n.scope, @import("../image/symbols.zig").foreign_scope) and std.mem.eql(u8, n.spelling, name)) return true;
     };
     return false;
 }

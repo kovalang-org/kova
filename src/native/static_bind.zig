@@ -2,7 +2,7 @@
 //! Discover lazy definitions in archive order, reading only selected members. Keep local
 //! symbols fragment-relative; resolve all public C symbols in one namespace.
 const std = @import("std");
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 const input = @import("static_input.zig");
 const Allocator = std.mem.Allocator;
 pub const Error = input.ReadError || error{InvalidImage};

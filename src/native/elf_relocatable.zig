@@ -11,7 +11,7 @@
 //! doesn't define: Apple's linker binds a dynamic library's own references to its definitions.)
 const std = @import("std");
 const elf = std.elf;
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 const Kind = @import("x86_64/relocate.zig").Kind;
 const Arm64 = @import("arm64/relocate.zig").Kind;
 const Arch = @import("../target.zig").Arch;
@@ -129,7 +129,7 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
                 if (!code) break :local null;
                 const n = qualified orelse break :local null;
                 display.clearRetainingCapacity();
-                @import("elf_names.zig").write(&display.writer, n) catch return error.OutOfMemory;
+                @import("../image/elf_names.zig").write(&display.writer, n) catch return error.OutOfMemory;
                 break :local display.written();
             };
             try syms.append(a, .{

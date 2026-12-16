@@ -2262,7 +2262,7 @@ fn hostRunShown(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, na
         } else if (!std.mem.eql(u8, symbols, try headerFunctions(arena, header))) failed = "the library's global symbols aren't the functions its header declares";
     }
     var argv: std.ArrayList([]const u8) = .empty;
-    const compiler = @import("../native/system_cc.zig").clangCompiler(env.get("CC"), thread);
+    const compiler = @import("../system_cc.zig").clangCompiler(env.get("CC"), thread);
     var words = std.mem.tokenizeScalar(u8, compiler, ' ');
     while (words.next()) |w| try argv.append(arena, w);
     const host = try std.fmt.allocPrint(arena, "{s}/host", .{lib_path});

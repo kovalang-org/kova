@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
-const crash_note = @import("crash_note.zig");
 const target = @import("target.zig");
 
 pub const Pid = posix.pid_t;
@@ -56,11 +55,8 @@ pub fn awaitExit(kq: posix.fd_t, pid: Pid) !void {
 /// still runs a piped core handler (systemd-coredump), which the dying program waits for,
 /// seconds on a busy host; Linux skips it at exactly 1 byte, and a file core needs a page.
 /// Every child inherits the limit and can't raise it. A hard limit already at 0 is kept.
-/// On macOS, where no core is written by default, a crash goes to ReportCrash instead:
-/// `noCrashReports`.
 pub fn noCoreDumps() void {
     posix.setrlimit(.CORE, .{ .cur = 1, .max = 1 }) catch {};
-    quietCrashes();
 }
 
 /// Fixes glibc's malloc thresholds for the whole process; called once at start-up.
@@ -86,64 +82,6 @@ pub fn pinMallocThresholds() void {
 const M_TRIM_THRESHOLD = -1;
 const M_MMAP_THRESHOLD = -3;
 extern "c" fn mallopt(param: c_int, value: c_int) c_int;
-
-/// On macOS, has a crash of this process or of one it starts write no crash report
-/// (`noCrashReports`): `kova test`'s tests, whose panics end by a signal. Nothing elsewhere.
-pub fn quietCrashes() void {
-    if (builtin.os.tag == .macos) noCrashReports() catch {};
-}
-
-/// Takes the crash messages of this process and of every process it starts on macOS, and
-/// drops them, so none reaches ReportCrash, which writes an `.ips` report to
-/// `~/Library/Logs/DiagnosticReports/` for each and takes its time doing so. The kernel
-/// sends a dying process's `EXC_CRASH` and `EXC_CORPSE_NOTIFY` to its task's exception
-/// port before the system's, and a task's exception ports pass to the processes it starts,
-/// through `exec` too: a port this process holds, read by a thread of its own that only
-/// drops what comes, answers for the whole tree; where a crash other than `abort()`
-/// happened is noted first (`crash_note`). A port of the dying process's own would
-/// not do: it couldn't read it; nor would none (`MACH_PORT_NULL`), which falls through to
-/// the system's. The thread lives as long as the process; a child that outlives it falls
-/// back to ReportCrash. It must: a crashing process waits until its message is read, for
-/// good while the port's receiver lives and doesn't read, so the thread starts before the
-/// port is set and never blocks on anything else.
-fn noCrashReports() !void {
-    const mach = struct {
-        extern "c" var mach_task_self_: u32;
-        extern "c" fn mach_port_allocate(task: u32, right: u32, name: *u32) i32;
-        extern "c" fn mach_port_insert_right(task: u32, name: u32, port: u32, kind: u32) i32;
-        extern "c" fn task_set_exception_ports(task: u32, mask: u32, port: u32, behavior: u32, flavor: i32) i32;
-        extern "c" fn mach_msg(msg: *anyopaque, option: i32, send_size: u32, receive_size: u32, receive: u32, timeout: u32, notify: u32) i32;
-        extern "c" fn mach_msg_destroy(msg: *anyopaque) void;
-        const right_receive = 1;
-        const make_send = 20;
-        const exc_mask_crash = 1 << 10;
-        const exc_mask_corpse_notify = 1 << 13;
-        const exception_default = 1;
-        const mach_exception_codes = 0x80000000;
-        const thread_state_none = if (builtin.cpu.arch == .aarch64) 5 else 13;
-        const receive_msg = 2;
-
-        fn drop(port: u32) void {
-            var buf: [4096]u8 align(8) = undefined;
-            while (true) {
-                // A message too large for `buf` is dropped by the kernel itself. Where the
-                // process crashed is noted while it still waits for this thread.
-                if (mach_msg(&buf, receive_msg, 0, buf.len, port, 0, 0) == 0) {
-                    crash_note.take(&buf);
-                    mach_msg_destroy(&buf);
-                }
-            }
-        }
-    };
-    const task = mach.mach_task_self_;
-    var port: u32 = 0;
-    if (mach.mach_port_allocate(task, mach.right_receive, &port) != 0) return error.MachPort;
-    if (mach.mach_port_insert_right(task, port, port, mach.make_send) != 0) return error.MachPort;
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 << 10 }, mach.drop, .{port});
-    thread.detach();
-    if (mach.task_set_exception_ports(task, mach.exc_mask_crash | mach.exc_mask_corpse_notify, port, mach.exception_default | mach.mach_exception_codes, mach.thread_state_none) != 0)
-        return error.MachPort;
-}
 
 /// Sets the soft stack limit to `bytes` where the hard limit allows it.
 pub fn stackLimit(bytes: u64) void {

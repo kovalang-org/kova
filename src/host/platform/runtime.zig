@@ -2,11 +2,11 @@
 //! consumer knows the shared library's install path or dlopen/dlsym. Nothing called in the
 //! compiler starts runtime state.
 const std = @import("std");
-const wire = @import("../../native/wire.zig");
+const wire = @import("../../image/wire.zig");
 const std_modules = @import("../../std_c_slots.zig").modules;
 const precompiled = @import("../../precompiled.zig");
-const names = @import("../../native/symbols.zig");
-const image = @import("../../native/image.zig");
+const names = @import("../../image/symbols.zig");
+const image = @import("../../image/image.zig");
 const Allocator = std.mem.Allocator;
 
 const Runtime = @This();
@@ -173,7 +173,7 @@ pub fn programArgs(a: Allocator, args: []const []const u8) ![]const Arg {
     return argv;
 }
 
-const WireTest = @import("../../native/wire.zig").Test;
+const WireTest = @import("../../image/wire.zig").Test;
 // The runner owns the fixture and passes its two pointer words by value.
 const TestingWorld = extern struct {
     root: extern struct { world: *anyopaque, stop: ?*anyopaque = null },

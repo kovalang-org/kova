@@ -12,13 +12,13 @@
 //! the same sections in the same order as one with the archives. A cache hit and a miss link
 //! the same decoded bytes.
 const std = @import("std");
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 const input = @import("static_input.zig");
 const binding = @import("static_bind.zig");
 const layout = @import("static_layout.zig");
 const link = @import("static_link.zig");
 const target = @import("machine.zig");
-const wire = @import("wire.zig");
+const wire = @import("../image/wire.zig");
 const macho_object = @import("macho_object.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -345,7 +345,7 @@ fn optional(r: *wire.Reader) wire.Invalid!?usize {
 test "the runtime interface counts qualified names once and excludes program bindings" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const runtime = @import("symbols.zig").runtime;
+    const runtime = @import("../image/symbols.zig").runtime;
     const boundary: image.Name = .init(macho_object.scope, "boundary");
     const interface = try Interface.of(arena.allocator(), .arm64_macos_system, &.{.{
         .sections = &.{.{ .permissions = .code, .bytes = "x" }},

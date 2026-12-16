@@ -9,7 +9,6 @@ const std = @import("std");
 const image = @import("image.zig");
 const support = @import("../precompiled.zig");
 const RuntimeMode = support.Runtime;
-const ExitStatus = @import("machine.zig").ExitStatus;
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 const magic = "KOVALA\x0a\x00";
@@ -66,7 +65,7 @@ pub const ForkedTest = struct {
 };
 
 pub const Program = struct {
-    status: ExitStatus,
+    status: image.ExitStatus,
     argv: []const []const u8, // empty when main does not declare args
     backend: support.IoBackend = .auto,
 };
@@ -386,7 +385,7 @@ pub fn read(a: Allocator, data: []const u8) (Allocator.Error || Invalid)!Request
             break :blk .{ .tests = .{ .parent = parent, .guard = guard, .backend = backend, .roots = roots, .sockets = sockets } };
         },
         .program => blk: {
-            const status = try r.tag(ExitStatus);
+            const status = try r.tag(image.ExitStatus);
             const backend = try r.tag(support.IoBackend);
             const argv = try r.records(a, []const u8, try r.int(u32), 4);
             for (argv) |*arg| {

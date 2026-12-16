@@ -6,7 +6,7 @@ const build = @import("../core/build.zig");
 const plan = @import("../core/plan.zig");
 const G = @import("../core/graph.zig");
 const Bindings = @import("../core/bindings.zig");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const target = @import("../native/machine.zig");
 const elf = @import("../native/elf_object.zig");
 const macho = @import("../native/macho_object.zig");
@@ -49,7 +49,7 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
         defer map.deinit();
         var links = sink.m.links.iterator();
         while (links.next()) |link| {
-            const spelling = (try @import("../native/system_cc.zig").external(&ns, a, link.value_ptr.name)) orelse continue;
+            const spelling = (try @import("../system_cc.zig").external(&ns, a, link.value_ptr.name)) orelse continue;
             if (!std.mem.eql(u8, link.key_ptr.*, spelling)) try map.writer.print("{s}{s} {s}{s}\n", .{ prefix, link.key_ptr.*, prefix, spelling });
         }
         try pkg.writeTemp(io, path, map.written());

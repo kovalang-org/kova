@@ -1,7 +1,7 @@
 //! Reader for the ELF64 little-endian x86-64 and arm64 relocatable files in the pinned
 //! bundles. File-format numbers and tables stop here; the binder sees Objects.
 const std = @import("std");
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 const input = @import("static_input.zig");
 const Kind = @import("x86_64/relocate.zig").Kind;
 const arm64 = @import("arm64/relocate.zig");

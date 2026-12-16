@@ -32,6 +32,9 @@
 //! belong to the platform code, not the image.
 const std = @import("std");
 
+/// The return convention of a Kova main that cannot return an error.
+pub const ExitStatus = enum { zero, returned_u8 };
+
 pub const Error = std.mem.Allocator.Error || error{Unsupported};
 
 pub const Permissions = enum { code, read_only, writable };

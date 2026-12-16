@@ -1,7 +1,7 @@
 //! Where a process this one started crashed, on macOS: the signal and the hardware exception
 //! that raised it, if any (a `brk`, a bad access, an illegal instruction), its address and the
 //! return addresses of its frames, each named by its image and nearest symbol.
-//! `process.noCrashReports` takes every crash message of the processes this one starts, so no
+//! `noCrashReports` takes every crash message of the processes this one starts, so no
 //! crash report is written; it hands each here (`take`) before letting the process go on to
 //! exit, while its memory and threads can still be read. `abort()`, which ends every panic, is
 //! noted by no one: its message is on standard error. A caller that sees a child die by a
@@ -9,9 +9,67 @@
 //! image loaded in memory holds is named by the image this process sent (`watch`).
 const std = @import("std");
 const builtin = @import("builtin");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const Placement = @import("../native/load.zig").Placement;
-const elf_names = @import("../native/elf_names.zig");
+const elf_names = @import("../image/elf_names.zig");
+
+/// On macOS, has a crash of this process or of one it starts write no crash report
+/// (`noCrashReports`): `kova test`'s tests, whose panics end by a signal. Nothing elsewhere.
+pub fn quietCrashes() void {
+    if (builtin.os.tag == .macos) noCrashReports() catch {};
+}
+
+/// Takes the crash messages of this process and of every process it starts on macOS, and
+/// drops them, so none reaches ReportCrash, which writes an `.ips` report to
+/// `~/Library/Logs/DiagnosticReports/` for each and takes its time doing so. The kernel
+/// sends a dying process's `EXC_CRASH` and `EXC_CORPSE_NOTIFY` to its task's exception
+/// port before the system's, and a task's exception ports pass to the processes it starts,
+/// through `exec` too: a port this process holds, read by a thread of its own that only
+/// drops what comes, answers for the whole tree; where a crash other than `abort()`
+/// happened is noted first (`take`). A port of the dying process's own would
+/// not do: it couldn't read it; nor would none (`MACH_PORT_NULL`), which falls through to
+/// the system's. The thread lives as long as the process; a child that outlives it falls
+/// back to ReportCrash. It must: a crashing process waits until its message is read, for
+/// good while the port's receiver lives and doesn't read, so the thread starts before the
+/// port is set and never blocks on anything else.
+fn noCrashReports() !void {
+    const relay = struct {
+        extern "c" var mach_task_self_: u32;
+        extern "c" fn mach_port_allocate(task: u32, right: u32, name: *u32) i32;
+        extern "c" fn mach_port_insert_right(task: u32, name: u32, port: u32, kind: u32) i32;
+        extern "c" fn task_set_exception_ports(task: u32, mask: u32, port: u32, behavior: u32, flavor: i32) i32;
+        extern "c" fn mach_msg(msg: *anyopaque, option: i32, send_size: u32, receive_size: u32, receive: u32, timeout: u32, notify: u32) i32;
+        extern "c" fn mach_msg_destroy(msg: *anyopaque) void;
+        const right_receive = 1;
+        const make_send = 20;
+        const exc_mask_crash = 1 << 10;
+        const exc_mask_corpse_notify = 1 << 13;
+        const exception_default = 1;
+        const mach_exception_codes = 0x80000000;
+        const thread_state_none = if (builtin.cpu.arch == .aarch64) 5 else 13;
+        const receive_msg = 2;
+
+        fn drop(port: u32) void {
+            var buf: [4096]u8 align(8) = undefined;
+            while (true) {
+                // A message too large for `buf` is dropped by the kernel itself. Where the
+                // process crashed is noted while it still waits for this thread.
+                if (mach_msg(&buf, receive_msg, 0, buf.len, port, 0, 0) == 0) {
+                    take(&buf);
+                    mach_msg_destroy(&buf);
+                }
+            }
+        }
+    };
+    const task = relay.mach_task_self_;
+    var port: u32 = 0;
+    if (relay.mach_port_allocate(task, relay.right_receive, &port) != 0) return error.MachPort;
+    if (relay.mach_port_insert_right(task, port, port, relay.make_send) != 0) return error.MachPort;
+    const thread = try std.Thread.spawn(.{ .stack_size = 64 << 10 }, relay.drop, .{port});
+    thread.detach();
+    if (relay.task_set_exception_ports(task, relay.exc_mask_crash | relay.exc_mask_corpse_notify, port, relay.exception_default | relay.mach_exception_codes, relay.thread_state_none) != 0)
+        return error.MachPort;
+}
 
 /// The notes kept: the last few, each cut at its size; more than a test run's tests that
 /// crash at once on most machines, each read as its test ends (`run_tests.Runner`).
@@ -136,11 +194,11 @@ const mach = struct {
     const ArmState = extern struct { x: [29]u64, fp: u64, lr: u64, sp: u64, pc: u64, cpsr: u32, flags: u32 };
 };
 
-/// Notes the crash `message` (a message `process.noCrashReports` received) reports, unless it
+/// Notes the crash `message` (a message `noCrashReports` received) reports, unless it
 /// is a SIGABRT (`abort()`, also after a fault a panic reports, as a stack overflow, whose
 /// exception the message still carries); called before the message is destroyed, which lets the
 /// process end.
-pub fn take(message: *const anyopaque) void {
+fn take(message: *const anyopaque) void {
     if (builtin.os.tag != .macos) return;
     const r: *const Raise = @ptrCast(@alignCast(message));
     if (r.id != Raise.message_id or r.size < @sizeOf(Raise) or r.exception != Raise.exc_crash or r.code_count != 2) return;

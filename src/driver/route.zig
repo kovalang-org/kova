@@ -2,17 +2,17 @@
 //! found before emission or execution and reported as the user's error.
 const std = @import("std");
 const C = @import("../checked.zig");
-const native = @import("../driver/native_build.zig");
+const native = @import("native_build.zig");
 const spill_report = @import("../mir/spill_report.zig");
-const runtime = @import("../driver/c_build.zig").NativeRuntime;
+const runtime = @import("c_build.zig").NativeRuntime;
 const targets = @import("../native/machine.zig");
-const Task = @import("task_record.zig");
-const plan = @import("plan.zig");
+const Task = @import("../core/task_record.zig");
+const plan = @import("../core/plan.zig");
 const hosted = @import("../host/hosted.zig");
 const host = @import("../host/target.zig");
 const Target = @import("../target.zig").Target;
 const Action = enum { build, run, tests };
-const test_driver = @import("../driver/run_tests.zig");
+const test_driver = @import("run_tests.zig");
 const TestRequest = struct {
     out: *Io.Writer,
     /// The name of the package the tests are of, null for a standalone file.
@@ -22,7 +22,7 @@ const TestRequest = struct {
     fresh: bool,
     timeout: ?u32,
     fragments: bool,
-    replay: @import("../driver/test_replay.zig").Invocation,
+    replay: @import("test_replay.zig").Invocation,
     selection: ?test_driver.SelectionSummary,
 };
 const A = std.mem.Allocator;
@@ -41,7 +41,7 @@ pub const Request = struct {
     checks: bool = true,
     runtime: runtime,
     library: ?@import("../package.zig").CBuild = null,
-    output: ?@import("../driver/build_outputs.zig").Outputs = null,
+    output: ?@import("build_outputs.zig").Outputs = null,
     name: []const u8 = "",
     symbols: bool = false,
     spill_path: ?[]const u8 = null,
@@ -183,21 +183,14 @@ fn lexicalKey(a: A, p: plan.Plan, kind: []const u8, function: u32, site: u32) ![
     return std.fmt.allocPrint(a, "{s}:{s}:{d}", .{ kind, try bodyKey(a, p.module.functionAt(function).*), site });
 }
 
-/// Development images trace named frames; a C library's entries do not. The
-/// runtime built beside the image passes its callbacks a frame exactly when
-/// this holds.
-pub fn traces(release: bool, library: bool) bool {
-    return !release and !library;
-}
-
-const Optimise = @import("opt_policy.zig").Config;
+const Optimise = @import("../core/opt_policy.zig").Config;
 
 /// What an image's bodies are optimised with: `KOVA_INTERNAL_OPT`'s passes and
 /// switches (`opt`), else the tier's default; operators splice only where the
 /// image traces frames on the plain runtime.
 fn optimiser(release: bool, library: bool, rt: runtime, opt: ?[]const u8) error{UnknownPass}!Optimise {
     const sanitized = rt.sanitizer() != .none;
-    var c: Optimise = if (release) .release else .development(traces(release, library) and rt != .checked_heap and !sanitized);
+    var c: Optimise = if (release) .release else .development(native.traces(release, library) and rt != .checked_heap and !sanitized);
     if (opt) |text| try c.parse(text);
     return c.image(release, sanitized);
 }
@@ -220,7 +213,7 @@ fn hostedMachine(t: Target) ?targets.Machine {
 /// or its tests, beside `libSystem`, and on a Mac a library or a sanitized image too
 /// (`compileNativeCc`). A sanitized image is the host's alone (`main` refuses another target).
 fn systemMachine(r: Request) ?targets.Machine {
-    if (host.gnuMachine(r.target)) |m| return m;
+    if (targets.Machine.hostGnu(r.target)) |m| return m;
     if ((r.runtime == .sanitized or r.library != null) and !r.target.eql(host.target)) return null;
     return targets.Machine.system(r.target) orelse targets.Machine.written(r.target, host.writes(r.target));
 }
@@ -240,9 +233,9 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     }
     const roots: []const u32 = if (r.action != .tests and r.module.main != null) &.{r.module.main.?} else &.{};
     const heap = r.runtime == .checked_heap;
-    const V = @import("values.zig");
+    const V = @import("../core/values.zig");
     var layouts: V.Layouts = try .init(a, r.module.typeDecls());
-    layouts.error_traces = traces(r.release, r.library != null);
+    layouts.error_traces = native.traces(r.release, r.library != null);
     const outer = V.Layouts.active;
     V.Layouts.active = &layouts;
     defer V.Layouts.active = outer;
@@ -259,8 +252,8 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     optimise.report = env.get("KOVA_INTERNAL_OPT_REPORT") != null;
     optimise.out_of_line = env.get("KOVA_INTERNAL_OUT_OF_LINE");
     // `image` builds for a target `kova` makes code for, each with a convention.
-    const convention = @import("abi.zig").ofTarget(r.target).?;
-    const planning = @import("../driver/planning.zig");
+    const convention = @import("../core/abi.zig").ofTarget(r.target).?;
+    const planning = @import("planning.zig");
     const inputs = planning.inputs();
     var p: plan.Plan = if (r.library != null)
         try plan.scanLibrary(a, r.module, inputs, convention, machine != null, heap, sanitizer, optimise)
@@ -279,7 +272,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     p.trace = layouts.error_traces;
     p.release = r.release;
     p.checks = r.checks;
-    const graphs = @import("graph_receipt.zig");
+    const graphs = @import("../core/graph_receipt.zig");
     var graph_scratch: @import("../scratch_arena.zig") = undefined;
     var graph_lane: graphs.Lane = undefined;
     const recording = graphs.active != null;
@@ -295,13 +288,13 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     defer scratch.deinit();
     const tmp = scratch.allocator();
     var spills: Io.Writer.Allocating = .init(tmp);
-    var test_batch: ?@import("fragment_cache.zig").TestBatch = null;
+    var test_batch: ?@import("../core/fragment_cache.zig").TestBatch = null;
     // A frame past the target's displacements shows only once its slots are
     // laid out: it is a gap like the pre-scan's, found before any link or run.
     const emitted: ?native.CoreCode = if (p.gaps.items.len == 0 and r.llvm_ir == null) emitted: {
         if (r.spill_path != null) spill_report.active = &spills.writer;
         defer spill_report.active = null;
-        const built = try @import("build.zig").fragments(tmp, &p, machine.?, &test_batch, planning.replay());
+        const built = try @import("../core/build.zig").fragments(tmp, &p, machine.?, &test_batch, planning.replay());
         switch (built) {
             .fragments => |f| {
                 if (env.contains("KOVA_INTERNAL_STD_PACK_STATS")) {
@@ -313,7 +306,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
                 }
                 const hashes = @import("../result_hashes.zig");
                 if (hashes.active) |dump| {
-                    const hashes_image = @import("../driver/fragment_hashes.zig");
+                    const hashes_image = @import("fragment_hashes.zig");
                     try hashes_image.noteFragments(hashes_image.active.?, &p, f);
                     // Stop at the fragments: the dump's alone, as nothing is linked or run.
                     if (dump.only) return 0;
@@ -327,10 +320,10 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
             .frame_limit, .unsupported => {
                 const name = if (built == .frame_limit) built.frame_limit else built.unsupported.name;
                 var entry: Io.Writer.Allocating = .init(a);
-                try @import("../native/elf_names.zig").write(&entry.writer, name);
+                try @import("../image/elf_names.zig").write(&entry.writer, name);
                 // The body's function, or the one an anonymous function is in; else its symbol.
                 const same = struct {
-                    fn f(x: @import("../native/image.zig").Name, y: @import("../native/image.zig").Name) bool {
+                    fn f(x: @import("../image/image.zig").Name, y: @import("../image/image.zig").Name) bool {
                         return std.mem.eql(u8, x.scope, y.scope) and std.mem.eql(u8, x.spelling, y.spelling);
                     }
                 }.f;
@@ -363,12 +356,12 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         return 1;
     }
     const oracle = if (r.llvm_ir) |path|
-        (try @import("../driver/core_oracle.zig").compile(tmp, io, env, stderr, &p, machine.?, path)) orelse return 1
+        (try @import("core_oracle.zig").compile(tmp, io, env, stderr, &p, machine.?, path)) orelse return 1
     else
         null;
     const core_code: native.CoreCode = if (oracle) |o| o.fragments else emitted.?;
     if (r.library) |c| {
-        const status = try @import("../driver/library.zig").buildLibrary(a, io, env, stderr, r.module, r.packages, c, r.release, r.runtime, r.name, core_code, r.output.?);
+        const status = try @import("library.zig").buildLibrary(a, io, env, stderr, r.module, r.packages, c, r.release, r.runtime, r.name, core_code, r.output.?);
         receipt.built = status == 0;
         return status;
     }
@@ -396,7 +389,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     }
     if (r.system_link) {
         const runner: []const []const u8 = if (r.action == .run) try runnerOf(a, env, r.target) else &.{};
-        const pkg = @import("../driver/package_io.zig");
+        const pkg = @import("package_io.zig");
         const dir = try pkg.tempDir(a, io, env);
         defer dir.deinit(io, stderr);
         const product = try pkg.productDir(a, io, dir.path);
@@ -433,7 +426,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
             break :words words;
         } else &.{};
         // As with a written program, report diagnostics before starting main.
-        try @import("../driver/c_build.zig").writeIoNote(stderr, eligibility, r.packages);
+        try @import("c_build.zig").writeIoNote(stderr, eligibility, r.packages);
         try stderr.flush();
         receipt.built = true;
         const signals: @import("../host/temp.zig").SignalScope = .init();
@@ -443,7 +436,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         return try receipt.programFinished(a, io, env, term, if (r.report_fault) stderr else null);
     }
     const runner = try runnerOf(tmp, env, r.target);
-    const dir = try @import("../driver/package_io.zig").tempDir(a, io, env);
+    const dir = try @import("package_io.zig").tempDir(a, io, env);
     defer dir.deinit(io, stderr);
     const path = try std.fs.path.join(tmp, &.{ dir.path, r.name });
     const status = try link(tmp, io, env, stderr, machine.?, core_code, path, r, eligibility, .copy, receipt);
@@ -577,18 +570,18 @@ fn writeGap(out: *Io.Writer, p: *const plan.Plan, gap: plan.Gap, target: Target)
 /// Whether a parameter or the result of `f` is too large for the target: its
 /// signature has no layout.
 fn tooLarge(types: C.Decls, f: C.Function) bool {
-    if (f.ret) |ret| if (C.sizeOf(types, ret) > @import("values.zig").max_extent) return true;
-    for (f.body.locals[0..f.params]) |local| if (C.sizeOf(types, local.type) > @import("values.zig").max_extent) return true;
+    if (f.ret) |ret| if (C.sizeOf(types, ret) > @import("../core/values.zig").max_extent) return true;
+    for (f.body.locals[0..f.params]) |local| if (C.sizeOf(types, local.type) > @import("../core/values.zig").max_extent) return true;
     return false;
 }
 
 /// Links a written program: a missing install declines, and a built program
 /// notes its threaded I/O.
-fn link(a: A, io: Io, env: *const std.process.Environ.Map, stderr: *Io.Writer, machine: targets.Machine, fragments: []const @import("../native/image.zig").Fragment, path: []const u8, r: Request, eligibility: @import("../io_backend.zig").Eligibility, storage: @import("../native/static_link.zig").Storage, receipt: *Receipt) !u8 {
+fn link(a: A, io: Io, env: *const std.process.Environ.Map, stderr: *Io.Writer, machine: targets.Machine, fragments: []const @import("../image/image.zig").Fragment, path: []const u8, r: Request, eligibility: @import("../io_backend.zig").Eligibility, storage: @import("../native/static_link.zig").Storage, receipt: *Receipt) !u8 {
     switch (try native.linkNativeExecutable(a, io, env, stderr, machine, fragments, path, r.release, eligibility.runtimeBackend(), r.runtime == .checked_heap, r.symbols, storage)) {
         .built => {
             receipt.built = true;
-            try @import("../driver/c_build.zig").writeIoNote(stderr, eligibility, r.packages);
+            try @import("c_build.zig").writeIoNote(stderr, eligibility, r.packages);
             return 0;
         },
         .failed => {

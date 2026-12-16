@@ -47,7 +47,7 @@ const writeTemp = @import("package_io.zig").writeTemp;
 
 pub const linux_cli = host.linux;
 
-pub const native_cc = @import("../native/system_cc.zig");
+pub const native_cc = @import("../system_cc.zig");
 
 pub fn usesProgramC(module: C.Module, c: package.CBuild) bool {
     if (c.sources.len != 0 or c.libs.len != 0) return true;
@@ -72,7 +72,7 @@ const NativeCc = union(enum) {
 };
 
 /// Core's emitted fragments.
-pub const CoreCode = []const @import("../native/image.zig").Fragment;
+pub const CoreCode = []const @import("../image/image.zig").Fragment;
 
 /// Links `core` with C through the system C driver, for `target`. For the host, the host's C
 /// compiler links beside the host's C library, glibc, with the install's runtime object
@@ -94,6 +94,13 @@ pub fn compileNativeCc(a: Allocator, io: Io, env: *std.process.Environ.Map, out:
         },
         else => |e| return e,
     };
+}
+
+/// Development images trace named frames; a C library's entries do not. The
+/// runtime built beside the image passes its callbacks a frame exactly when
+/// this holds.
+pub fn traces(release: bool, library: bool) bool {
+    return !release and !library;
 }
 
 /// The C compiler a build for `target` runs, before `startable` roots a relative path.
@@ -158,7 +165,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         .checked_heap = checked_heap,
         .bundled_heap = other != null and !checked_heap,
         // The runtime passes Kova's callbacks a trace frame only where the code records frames.
-        .traced = @import("../core/route.zig").traces(release, library),
+        .traced = traces(release, library),
         .io_auto = eligibility == .eligible,
     };
     var cache: objects.Objects = .init(a, io, env, build);
@@ -605,7 +612,7 @@ pub fn writeSpillReport(io: Io, report: *Io.Writer, path: []const u8, spills: *I
 /// nonzero seed (bench/row_counts.py times a change over several); null after reporting a
 /// seed that isn't a number, or one for a Mach-O object (`macho_object`), whose writer starts
 /// each function's section at its C name, so a pad before the body can't be written.
-fn layoutSeeded(a: Allocator, env: *const std.process.Environ.Map, report: *Io.Writer, arch: @import("../target.zig").Arch, macho_object: bool, fragments: []const @import("../native/image.zig").Fragment) !?[]const @import("../native/image.zig").Fragment {
+fn layoutSeeded(a: Allocator, env: *const std.process.Environ.Map, report: *Io.Writer, arch: @import("../target.zig").Arch, macho_object: bool, fragments: []const @import("../image/image.zig").Fragment) !?[]const @import("../image/image.zig").Fragment {
     const text = env.get("KOVA_INTERNAL_LAYOUT_SEED") orelse return fragments;
     const seed = std.fmt.parseInt(u64, text, 10) catch {
         try report.print("error: KOVA_INTERNAL_LAYOUT_SEED: `{s}` is not a whole number\n", .{text});
@@ -616,11 +623,11 @@ fn layoutSeeded(a: Allocator, env: *const std.process.Environ.Map, report: *Io.W
         try report.writeAll("error: KOVA_INTERNAL_LAYOUT_SEED: a macOS program with C is not laid out: its object starts each function at its own symbol\n");
         return null;
     }
-    return try @import("../native/image.zig").padCode(a, fragments, seed, if (arch == .arm64) 4 else null);
+    return try @import("../image/image.zig").padCode(a, fragments, seed, if (arch == .arm64) 4 else null);
 }
 
 // Callers can release `a` before reporting a decline; return only static reasons here.
-pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Environ.Map, report: *Io.Writer, machine: native_target.Machine, fragments: []const @import("../native/image.zig").Fragment, name: []const u8, release: bool, backend: @import("../precompiled.zig").IoBackend, checked_heap: bool, symbols: bool, storage: static_link.Storage) !NativeBuild {
+pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Environ.Map, report: *Io.Writer, machine: native_target.Machine, fragments: []const @import("../image/image.zig").Fragment, name: []const u8, release: bool, backend: @import("../precompiled.zig").IoBackend, checked_heap: bool, symbols: bool, storage: static_link.Storage) !NativeBuild {
     const exe = try std.process.executablePathAlloc(io, a);
     const bin = std.fs.path.dirname(exe) orelse return .{ .declined = .{ .text = "cannot locate the installed runtime" } };
     const mode: @import("../precompiled.zig").Runtime = if (release) .release else .dev;
@@ -693,7 +700,7 @@ fn inputStamps(a: Allocator, io: Io, bin: []const u8, inputs: []const []const u8
     return digest;
 }
 
-fn linkWith(a: Allocator, io: Io, report: *Io.Writer, machine: native_target.Machine, fragments: []const @import("../native/image.zig").Fragment, runtime: []const @import("../native/static_input.zig").Object, archives: []const @import("../native/static_input.zig").Archive, name: []const u8, symbols: bool) !NativeBuild {
+fn linkWith(a: Allocator, io: Io, report: *Io.Writer, machine: native_target.Machine, fragments: []const @import("../image/image.zig").Fragment, runtime: []const @import("../native/static_input.zig").Object, archives: []const @import("../native/static_input.zig").Archive, name: []const u8, symbols: bool) !NativeBuild {
     var program = static_link.program(machine, fragments, runtime, archives) catch {
         try report.writeAll("error[native-link]: the native image has no C `main`; " ++ bug_report.report ++ "\n");
         return .failed;

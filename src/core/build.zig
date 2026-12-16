@@ -1,7 +1,7 @@
 //! Compile exactly the admitted image, using scratch that is reset per body.
 const std = @import("std");
 const target = @import("../native/machine.zig");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const plan = @import("plan.zig");
 const G = @import("graph.zig");
 const Receipt = @import("graph_receipt.zig");
@@ -194,7 +194,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype, replay: anytype) !void {
             };
             try g.effect(.{ .call = .{ .callee = entry, .args = args, .site = loc } });
             g.end(.{ .ret = null });
-            const name = if (p.hostedTests()) plan.testName(p, i) else try @import("../native/symbols.zig").writtenTest(a, i);
+            const name = if (p.hostedTests()) plan.testName(p, i) else try @import("../image/symbols.zig").writtenTest(a, i);
             if (Receipt.lane) |l| l.derived(name, jobs[@backingInt(entry)].name, "test-entry");
             try ctx.body(sink, &g, name, if (p.hostedTests()) .test_entry else .link_visible);
         }
@@ -202,7 +202,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype, replay: anytype) !void {
             // One image serves every root; its `main` selects one by index.
             const slots = try a.alloc(?image.Name, 2 * p.roots.len);
             for (p.test_input, 0..) |input, i| {
-                const name = try @import("../native/symbols.zig").writtenTest(a, i);
+                const name = try @import("../image/symbols.zig").writtenTest(a, i);
                 slots[2 * i ..][0..2].* = if (input == .simulated) .{ null, name } else .{ name, null };
             }
             try sink.witness(p, plan.tests_table_name, slots);

@@ -2,8 +2,8 @@
 //! named references the loader binds (`native/load.zig`), data relocations included, and
 //! nothing else. A fragment is the unit, so what it holds beyond what the test calls rides along.
 const std = @import("std");
-const image = @import("../native/image.zig");
-const symbols = @import("../native/symbols.zig");
+const image = @import("../image/image.zig");
+const symbols = @import("../image/symbols.zig");
 const Allocator = std.mem.Allocator;
 
 /// The references between a selection's fragments, computed once per run.

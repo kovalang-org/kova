@@ -1,7 +1,7 @@
 //! Closed optimiser settings shared by planning and the pass driver.
 const std = @import("std");
-const Image = @import("../native/image.zig");
-const ElfNames = @import("../native/elf_names.zig");
+const Image = @import("../image/image.zig");
+const ElfNames = @import("../image/elf_names.zig");
 
 pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", memory, @"promote-after-inline", @"simplify-after-promote", switches, select, @"combine-loads", @"hoist-invariants", @"lookup-table" };
 

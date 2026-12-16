@@ -4,8 +4,8 @@
 const std = @import("std");
 const G = @import("graph.zig");
 const V = @import("values.zig");
-const Name = @import("../native/image.zig").Name;
-const runtime = @import("../native/symbols.zig").runtime;
+const Name = @import("../image/image.zig").Name;
+const runtime = @import("../image/symbols.zig").runtime;
 
 const u8_lane = V.scalar(.u8).?;
 const u16_lane = V.scalar(.u16).?;

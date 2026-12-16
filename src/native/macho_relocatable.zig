@@ -15,7 +15,7 @@
 //! relaxes it back to `adrp` + `add` where the definition is the image's own.
 const std = @import("std");
 const macho = std.macho;
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 const Kind = @import("arm64/relocate.zig").Kind;
 const min_os = @import("macho.zig").min_os;
 const Allocator = std.mem.Allocator;
@@ -184,7 +184,7 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
         // `L` is the linker's own, which `ld` leaves out of the executable (`lexer::next`).
         display.clearRetainingCapacity();
         display.writer.writeAll(names.prefix) catch return error.OutOfMemory;
-        @import("elf_names.zig").write(&display.writer, n) catch return error.OutOfMemory;
+        @import("../image/elf_names.zig").write(&display.writer, n) catch return error.OutOfMemory;
         start[range.section] = try add(a, &groups, .local, .{ .name = try a.dupe(u8, display.written()), .out = place[range.section].out, .offset = place[range.section].offset });
     };
     var temporary: u32 = 0;

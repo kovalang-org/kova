@@ -3,7 +3,7 @@
 //! The image owns that storage (`Pool`); a body names it, never holds a copy.
 const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const C = @import("../checked.zig");
 const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");

@@ -1,9 +1,9 @@
 //! Print verified scalar core as LLVM IR. No target selection or optimization.
 const std = @import("std");
 const G = @import("graph.zig");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const Bindings = @import("bindings.zig");
-const runtime = @import("../native/symbols.zig").runtime;
+const runtime = @import("../image/symbols.zig").runtime;
 const calls = @import("runtime.zig");
 const abi = @import("abi.zig");
 const Foreign = @import("foreign.zig");

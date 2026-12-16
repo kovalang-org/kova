@@ -1,7 +1,7 @@
 //! Opt-in metadata for counting the selected instructions of each emitted body.
 //! The benchmark tool decodes the bytes offline; there is no program instrumentation.
 const std = @import("std");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const Allocator = std.mem.Allocator;
 
 pub const prefix = "--internal-spills=";

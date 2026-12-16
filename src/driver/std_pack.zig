@@ -14,8 +14,8 @@ const artifact = @import("../std_artifact.zig");
 const header = artifact.header;
 const word = artifact.word;
 const put = artifact.put;
-const image = @import("../native/image.zig");
-const wire = @import("../native/wire.zig");
+const image = @import("../image/image.zig");
+const wire = @import("../image/wire.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 
@@ -90,8 +90,8 @@ fn encode(a: A, p: *const plan.Plan, fragments: []const image.Fragment) ![]const
                 .imported => |n| {
                     if (index.get(n)) |i| {
                         e.flags.merge(entries[i].flags);
-                    } else if (std.mem.startsWith(u8, n.scope, @import("../native/symbols.zig").std_c_prefix)) {
-                        const module = n.scope[@import("../native/symbols.zig").std_c_prefix.len..];
+                    } else if (std.mem.startsWith(u8, n.scope, @import("../image/symbols.zig").std_c_prefix)) {
+                        const module = n.scope[@import("../image/symbols.zig").std_c_prefix.len..];
                         for (std_c_slots.modules, 0..) |m, i| if (std.mem.eql(u8, m, module)) {
                             e.flags.c |= @as(u28, 1) << @intCast(i);
                         };

@@ -73,6 +73,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`std_prefix_image.zig`](std_prefix_image.zig) — The read-only container for the host's closed std declarations.
 - [`std_reach.zig`](std_reach.zig) — What a build reaches of `std`, part by part (src/design/build.md, Implementation): a module of `std` is reached where a file of the build names it, and a file of `std`'s names count only from the parts of it the build can use.
 - [`store.zig`](store.zig) — Machine-local, disposable cache for compiler artifacts.
+- [`system_cc.zig`](system_cc.zig) — Native code for the system C driver's link: beside the host's C library, or, for another Linux, the bundle's musl; on macOS, Apple's linker beside `libSystem`.
 - [`target.zig`](target.zig) — The target a build is for, `Target { arch, os }`, what follows from it, the layout every target shares, and the target words of file and module names (design/modules.md, Platform differences).
 - [`thread_owner.zig`](thread_owner.zig) — Whose work a thread runs, for the single-user arenas (`scratch_arena.zig`).
 - [`world_cache.zig`](world_cache.zig) — Package results by world.
@@ -223,7 +224,6 @@ See [README](README.md) for the pipeline and entry points.
 - [`rebuild.zig`](core/rebuild.zig) — Write a pass's output: a new graph from the input and the edits the pass decided on it.
 - [`regs.zig`](core/regs.zig) — Registers as data.
 - [`roots.zig`](core/roots.zig) — Typed boundary recipes for startup and test launchers.
-- [`route.zig`](core/route.zig) — Builds, links and runs a whole image.
 - [`runtime.zig`](core/runtime.zig) — Core runtime calls and the scalar lanes they consume.
 - [`task_emit.zig`](core/task_emit.zig) — Emit the runtime callbacks for an admitted task record.
 - [`task_record.zig`](core/task_record.zig) — Typed layout and callback roles for a CPU spawn record.
@@ -293,6 +293,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`package_io.zig`](driver/package_io.zig) — Read package sources and replace source files and build products whole.
 - [`planning.zig`](driver/planning.zig) — Provide checked summaries and optional read observation to the image planner.
 - [`programs.zig`](driver/programs.zig) — Run one program or stage and publish the whole target's build outputs.
+- [`route.zig`](driver/route.zig) — Builds, links and runs a whole image.
 - [`run_tests.zig`](driver/run_tests.zig) — Run native tests and report verdicts, including expected panics.
 - [`spans.zig`](driver/spans.zig) — A package file's declaration-only parse.
 - [`specialise_test.zig`](driver/specialise_test.zig) — Structural checks for copy admission, recursive routing and late splices.
@@ -310,7 +311,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`case_group.zig`](host/case_group.zig) — Case containment.
 - [`clock.zig`](host/clock.zig) — The host's clocks where no `Io` reaches: a monotonic time and CPU times, in the units their readers keep.
 - [`crash_note.zig`](host/crash_note.zig) — Where a process this one started crashed, on macOS: the signal and the hardware exception that raised it, if any (a `brk`, a bad access, an illegal instruction), its address and the return addresses of its frames, each named by its image and nearest symbol.
-- [`files.zig`](host/files.zig) — Read-only mappings and Linux in-memory files.
+- [`files.zig`](host/files.zig) — Host file operations: mappings, in-memory files and executable lookup.
 - [`fresh_stack.zig`](host/fresh_stack.zig) — A fresh stack for a recursion as deep as the program writes it.
 - [`hosted.zig`](host/hosted.zig) — Hosted publication and launch: an image loaded in memory on the machine `kova` runs on.
 - [`launch.zig`](host/launch.zig) — CLI launch state, captured before the compiler starts its threaded I/O, on Linux and macOS.
@@ -328,6 +329,13 @@ See [README](README.md) for the pipeline and entry points.
 - [`linux.zig`](host/platform/linux.zig) — Linux executable mappings.
 - [`runtime.zig`](host/platform/runtime.zig) — Hosted resolver, beside GNU's C library on Linux or `libSystem` on macOS.
 - [`test_fork.zig`](host/platform/test_fork.zig) — A run's in-memory tests, each forked from one helper that loaded and bound their code once (src/design/build.md, "In memory"), so a test costs a `fork`, not an exec, a dynamic load and a bind of its own.
+
+## image
+
+- [`elf_names.zig`](image/elf_names.zig) — Readable ELF display names, independent of native binding keys.
+- [`image.zig`](image/image.zig) — Linker input: a set of relocatable fragments and an entry symbol.
+- [`symbols.zig`](image/symbols.zig) — Linker names of runtime entries, written tests and foreign functions, outside the image.
+- [`wire.zig`](image/wire.zig) — Private, single-launch protocol between two invocations of the same kova.
 
 ## mir
 
@@ -349,11 +357,9 @@ See [README](README.md) for the pipeline and entry points.
 
 - [`ar.zig`](native/ar.zig) — An archive's symbol index, for the static linker: GNU's (`/`, big-endian offsets, ELF members), as the pinned Linux bundles are written, or BSD's (`__.SYMDEF`, little-endian, Mach-O members), as `ranlib` and Zig's archiver write them for macOS.
 - [`elf.zig`](native/elf.zig) — Static Linux ELF writer, for x86-64 and arm64.
-- [`elf_names.zig`](native/elf_names.zig) — Readable ELF display names, independent of native binding keys.
 - [`elf_object.zig`](native/elf_object.zig) — Reader for the ELF64 little-endian x86-64 and arm64 relocatable files in the pinned bundles.
 - [`elf_relocatable.zig`](native/elf_relocatable.zig) — Linux ET_REL writer for selected code, x86-64 or arm64, not a linker.
 - [`elf_written.zig`](native/elf_written.zig) — Tells a `kova build` executable's link: written by `elf.zig` (static musl) or glibc-linked.
-- [`image.zig`](native/image.zig) — Linker input: a set of relocatable fragments and an entry symbol.
 - [`load.zig`](native/load.zig) — In-memory layout and binding.
 - [`machine.zig`](native/machine.zig) — What a native image is built for: a `Target` and the C library it links.
 - [`macho.zig`](native/macho.zig) — Mach-O executable writer for arm64 macOS: what Kova's linker writes for a pure program, as `elf.zig` writes a static Linux one, from the same layout (`static_layout.zig`).
@@ -367,9 +373,6 @@ See [README](README.md) for the pipeline and entry points.
 - [`static_input.zig`](native/static_input.zig) — File-link metadata alongside a neutral fragment.
 - [`static_layout.zig`](native/static_layout.zig) — The static linker every file writer shares: which sections a bound image keeps, where each lands, and the bytes of each segment with every fixup applied.
 - [`static_link.zig`](native/static_link.zig) — The installed inputs of an executable Kova's linker writes: on Linux the private static musl bundle, on macOS the runtime's and `std`'s archives, which `libSystem` completes.
-- [`symbols.zig`](native/symbols.zig) — Linker names of runtime entries, written tests and foreign functions, outside the image.
-- [`system_cc.zig`](native/system_cc.zig) — Native code for the system C driver's link: beside the host's C library, or, for another Linux, the bundle's musl; on macOS, Apple's linker beside `libSystem`.
-- [`wire.zig`](native/wire.zig) — Private, single-launch protocol between two invocations of the same kova.
 
 ## native/arm64
 

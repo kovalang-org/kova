@@ -3,8 +3,8 @@ const os = @import("os.zig");
 const channel = @import("channel.zig");
 const G = @import("graph.zig");
 const V = @import("values.zig");
-const image = @import("../native/image.zig");
-const runtime = @import("../native/symbols.zig").runtime;
+const image = @import("../image/image.zig");
+const runtime = @import("../image/symbols.zig").runtime;
 
 // Matches the caller-owned storage of kova_trace_enter_run (`runtime/core/trace.h`):
 // the runtime's record of a run of hidden std frames, then their count.
@@ -137,7 +137,7 @@ pub fn shape(rt: G.Runtime) G.Shape {
 
 /// The word of the runtime's that holds the hash seed, which a body reads where it lies
 /// (`mir.Options.read_seed`) instead of calling `hash_seed`'s function.
-pub const seed = @import("../native/symbols.zig").hash_seed;
+pub const seed = @import("../image/symbols.zig").hash_seed;
 
 pub fn name(rt: G.Runtime, hosted: bool) image.Name {
     if (os.binding(rt)) |entry| return entry.symbol;

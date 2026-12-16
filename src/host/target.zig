@@ -47,14 +47,6 @@ pub fn builds(t: T.Target) bool {
     return t.codegen() and (t.eql(target) or writes(t));
 }
 
-/// The machine of an image beside the host's own C library, loaded in `kova`'s process or
-/// linked by the system's C compiler, for `t`: null unless `t` is the host and the host's
-/// C library is GNU's.
-pub fn gnuMachine(t: T.Target) ?@import("../native/machine.zig").Machine {
-    if (libc != .gnu or !target.eql(t)) return null;
-    return .gnu(t);
-}
-
 /// Where the host's C compiler finds system headers for `t`, the host, after its own. On
 /// Linux, as GCC and Clang search: `/usr/local/include`, the multiarch directory of `t`'s
 /// architecture, `/usr/include`. On macOS, which has no `/usr/include`, as Apple's Clang
@@ -118,7 +110,7 @@ const Selected = union(enum) {
 fn selectedSdk(io: std.Io, env: *const std.process.Environ.Map, buf: []u8) !Selected {
     if (env.get("DEVELOPER_DIR") != null or env.get("SDKROOT") != null) return .ask;
     var program: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const xcrun = @import("../c_tools.zig").findProgram(io, env, "xcrun", &program) orelse return .none;
+    const xcrun = @import("files.zig").findProgram(io, env, "xcrun", &program) orelse return .none;
     if (!std.mem.eql(u8, xcrun, "/usr/bin/xcrun")) return .ask;
     return selectedIn(io, "", buf);
 }

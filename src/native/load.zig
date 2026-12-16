@@ -4,7 +4,7 @@
 //! trampolines, after the image's code, through which a short fixup reaches a
 //! provider's code wherever it was loaded.
 const std = @import("std");
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 const Error = image.Error;
 const Allocator = std.mem.Allocator;
 
@@ -219,7 +219,7 @@ pub fn load(comptime Mapping: type, a: Allocator, input: image.Image, resolver: 
 // Use the offsets that actually bound the mapping, not a second layout walk.
 // The fragment digest identifies the unrelocated shipment, including unnamed fragments.
 noinline fn writePlacement(out: *std.Io.Writer, a: Allocator, input: image.Image, offsets: []const []const usize, published: anytype, trampolines: image.NameMap(usize), trampoline_offset: usize, trampoline_size: usize) !void {
-    const wire = @import("wire.zig");
+    const wire = @import("../image/wire.zig");
     try out.writeAll("placement\t1\n");
     try out.print("entry\t{d}\n", .{published.entry_offset});
     for (published.root_offsets, 0..) |offset, i| try out.print("root\t{d}\t{d}\n", .{ i, offset });

@@ -12,7 +12,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-READS = r'src/(?:checker\.zig|checker/.*\.zig|core/.*\.zig|c_exports\.zig|facts\.zig|value_types\.zig)$'
+READS = r'src/(?:checker\.zig|checker/.*\.zig|core/.*\.zig|driver/route\.zig|c_exports\.zig|facts\.zig|value_types\.zig)$'
 
 # Field -> single-row accessor. A view can be passed unchanged to a helper.
 CHECKER = {'sigs': 'sigAt', 'consts.list': 'at', 'types()': 'typeAt', 'list.items': 'typeAt'}

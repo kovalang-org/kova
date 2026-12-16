@@ -25,7 +25,7 @@ const tempDir = @import("package_io.zig").tempDir;
 const test_replay = @import("test_replay.zig");
 const test_cache = @import("test_cache.zig");
 const test_reach = @import("test_reach.zig");
-const TestIo = @import("../native/wire.zig").TestIo;
+const TestIo = @import("../image/wire.zig").TestIo;
 const Pid = @import("../host/process.zig").Pid;
 const hosted = @import("../host/hosted.zig");
 
@@ -114,15 +114,15 @@ pub const CoreTests = struct {
     target: @import("../target.zig").Target,
     code: union(enum) {
         hosted: struct {
-            fragments: []const @import("../native/image.zig").Fragment,
+            fragments: []const @import("../image/image.zig").Fragment,
             machine: native_target.Machine,
-            entries: ?[]const @import("../native/image.zig").Ref,
+            entries: ?[]const @import("../image/image.zig").Ref,
             batch: ?*@import("../core/fragment_cache.zig").TestBatch,
         },
         system: @import("native_build.zig").CoreCode,
         /// One static executable for every root, selected by index.
         written: struct {
-            fragments: []const @import("../native/image.zig").Fragment,
+            fragments: []const @import("../image/image.zig").Fragment,
             machine: native_target.Machine,
         },
     },
@@ -139,7 +139,7 @@ const Outcome = union(enum) {
     /// `crash`: where it crashed, on macOS, if a signal ended it (`crash_note`).
     ran: struct { result: std.process.RunResult, fragments: usize, crash: []const u8 },
     /// A reach that missed a fragment: the helper refused this name, which it wasn't sent.
-    unsent: @import("../native/image.zig").Name,
+    unsent: @import("../image/image.zig").Name,
 };
 
 /// How a test of a run is launched, and whether it runs.
@@ -389,7 +389,7 @@ const Runner = struct {
     }
 };
 
-fn entryOf(entries: ?[]const @import("../native/image.zig").Ref, i: usize) @import("../native/image.zig").Ref {
+fn entryOf(entries: ?[]const @import("../image/image.zig").Ref, i: usize) @import("../image/image.zig").Ref {
     return if (entries) |refs| refs[i] else .{ .fragment = i, .symbol = 0 };
 }
 
@@ -398,7 +398,7 @@ fn entryOf(entries: ?[]const @import("../native/image.zig").Ref, i: usize) @impo
 /// part is closed (`test_reach.Shipper.imageOf`), so the helper, which binds the union of the
 /// parts, binds each test's code to its own part, the code its key covers.
 fn startServers(arena: Allocator, io: Io, image: @FieldType(@FieldType(CoreTests, "code"), "hosted"), graph: test_reach.Graph, order: []const usize, root_of: []u32, release: bool, backend: @import("../precompiled.zig").IoBackend, workers: usize, runtime_file: ?Io.File) !*hosted.TestServers {
-    const Ref = @import("../native/image.zig").Ref;
+    const Ref = @import("../image/image.zig").Ref;
     const n = image.fragments.len;
     // One walk from every root: the union of the tests' parts.
     const sent = try arena.alloc(bool, n);
@@ -416,7 +416,7 @@ fn startServers(arena: Allocator, io: Io, image: @FieldType(@FieldType(CoreTests
         try next.append(arena, callee);
     };
     const renumbered = try arena.alloc(u32, n);
-    var fragments: std.ArrayList(@import("../native/image.zig").Fragment) = .empty;
+    var fragments: std.ArrayList(@import("../image/image.zig").Fragment) = .empty;
     for (sent, image.fragments, renumbered) |yes, f, *at| if (yes) {
         at.* = @intCast(fragments.items.len);
         try fragments.append(arena, f);
@@ -790,7 +790,7 @@ const slow_tests = struct {
 
 test {
     _ = @import("../native/machine.zig");
-    _ = @import("../native/system_cc.zig");
+    _ = @import("../system_cc.zig");
     _ = @import("../host/hosted.zig");
     _ = test_reach;
     _ = test_cache;

@@ -187,6 +187,11 @@ class Fast(unittest.TestCase):
         self.assertEqual(t.unit_filters(['src/checker.zig', 'src/checker/moves.zig', 'src/format.zig', 'README.md']),
                          ['checker.', 'format.'])
         self.assertEqual(t.unit_filters(['lib/std/list.kova']), sorted(t.STD_UNIT_TESTS))
+        for path, areas in (('src/driver/route.zig', ['core.', 'driver.']),
+                            ('src/image/wire.zig', ['image.', 'native.']),
+                            ('src/system_cc.zig', ['native.', 'system_cc.'])):
+            with self.subTest(path=path):
+                self.assertEqual(t.unit_filters([path]), areas)
         # Every test: the build script, vendor code, or an area without its own tests.
         for paths in (['build.zig'], ['lib/runtime/object.c', 'vendor/x.c']):
             with self.subTest(paths=paths):
@@ -314,7 +319,8 @@ class Fast(unittest.TestCase):
 
     def test_cli_output_routes_one_smoke_not_the_heavy_lanes(self):
         for path in ('src/main.zig', 'src/diag.zig', 'src/native/report.zig',
-                     'src/driver/test_replay.zig', 'src/driver/build_outputs.zig', 'tools/kova_output.py'):
+                     'src/driver/test_replay.zig', 'src/driver/build_outputs.zig', 'src/driver/route.zig',
+                     'tools/kova_output.py'):
             with self.subTest(path=path):
                 planned, _ = steps(Diff((path,)))
                 self.assertEqual(planned['cli-smoke'].after, ('build',))
@@ -428,6 +434,14 @@ class Fast(unittest.TestCase):
                         planned, notes = steps(Diff((path,)), scratch=root)
                         self.assertNotIn('linux-arm64', planned)
                         self.assertIn(note, notes)
+                for path in ('src/driver/route.zig', 'src/image/wire.zig', 'src/system_cc.zig'):
+                    with self.subTest(path=path):
+                        diff = Diff((path,))
+                        planned, notes = steps(diff, filters=['oth'], scratch=root)
+                        self.assertTrue(planned['linux-arm64'].why.endswith(': other'), planned['linux-arm64'].why)
+                        self.assertIn(note, notes)
+                        sampled, _ = steps(diff, only='linux-arm64', scratch=root)
+                        self.assertTrue(sampled['linux-arm64'].why.endswith(': main_plain'), sampled['linux-arm64'].why)
                 # The lane's own tooling: the sample; by hand, every case.
                 for path in ('tools/target_cases.py', 'tests/targets/linux-arm64.txt', 'src/cases/actions.zig'):
                     with self.subTest(path=path):
@@ -508,7 +522,8 @@ class Fast(unittest.TestCase):
 
     def test_a_probe_runs_in_fast_only_for_its_own_files_main_runs_it_for_the_rest(self):
         for path in ('src/objects.zig', 'src/core/abi/sysv.zig', 'src/main.zig', 'src/driver/build_outputs.zig',
-                     'src/package.zig', 'src/deps.zig', 'src/native/emit.zig'):
+                     'src/package.zig', 'src/deps.zig', 'src/native/emit.zig', 'src/image/wire.zig',
+                     'src/system_cc.zig'):
             with self.subTest(path=path):
                 self.assertNotIn('probes', steps(Diff((path,)))[0])
                 self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
@@ -574,7 +589,7 @@ class Fast(unittest.TestCase):
         self.assertEqual((planned, notes), ({}, ['no native probes routed: no remaining probe has changed files']))
 
     def test_core_source_runs_the_smoke_sections(self):
-        diff = Diff(('src/core/route.zig',))
+        diff = Diff(('src/driver/route.zig',))
         self.assertEqual(steps(diff)[0]['core'].why, 'sections: scalar, discovery')
         self.assertEqual(list(steps(diff, only='core')[0]), ['build', 'core'])
 
@@ -781,6 +796,7 @@ class Lints(unittest.TestCase):
     def test_a_lint_runs_after_a_change_to_what_it_reads_or_to_itself_alone(self):
         for path, lints in (('src/checker/facts.zig', ['doc-links', 'src-map', 'core-lint', 'table-reads', 'host-lint']),
                             ('src/core/plan.zig', ['doc-links', 'src-map', 'core-lint', 'table-reads', 'host-lint']),
+                            ('src/driver/route.zig', ['doc-links', 'src-map', 'core-lint', 'table-reads', 'host-lint']),
                             ('lib/runtime/core/core.h', ['doc-links', 'runtime-layout']),
                             ('lib/std/kova.toml', ['doc-links', 'std-c-names']),
                             ('vendor/mimalloc/src/static.c', ['doc-links', 'heap-names']),
@@ -2033,7 +2049,7 @@ class IntegratedRun(unittest.TestCase):
         self.ancestor.return_value = False
         self.git.return_value = 'fork-point\n'
         args = ['main', '--at', 'old', '--only', 'core', '--dry-run']
-        self.changes.side_effect = lambda base, **_: Diff(('src/core/route.zig',), base=base)
+        self.changes.side_effect = lambda base, **_: Diff(('src/driver/route.zig',), base=base)
         with self.assertRaisesRegex(ValueError, 'does not change the tooling for core'):
             t.main(args)
         self.changes.side_effect = lambda base, **_: Diff(('tools/core_check.py',), base=base)

@@ -3,10 +3,10 @@
 //! compiler's host. It neither maps executable memory nor
 //! launches a process.
 const std = @import("std");
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 const input = @import("static_input.zig");
 const binding = @import("static_bind.zig");
-const symbols = @import("symbols.zig");
+const symbols = @import("../image/symbols.zig");
 const T = @import("../target.zig");
 const Allocator = std.mem.Allocator;
 
@@ -32,6 +32,15 @@ pub const Machine = struct {
     pub fn gnu(target: T.Target) ?Machine {
         if (target.eql(.arm64_linux)) return .arm64_linux_gnu;
         return if (target.eql(.x86_64_linux)) .x86_64_linux_gnu else null;
+    }
+
+    /// The machine of an image beside the host's own C library, loaded in `kova`'s process or
+    /// linked by the system's C compiler, for `t`: null unless `t` is the host and the host's
+    /// C library is GNU's.
+    pub fn hostGnu(t: T.Target) ?Machine {
+        const host = @import("../host/target.zig");
+        if (host.libc != .gnu or !host.target.eql(t)) return null;
+        return .gnu(t);
     }
 
     /// The machine of an image beside the OS's own C library, which only its linker links,
@@ -162,9 +171,6 @@ pub const FilePolicy = struct {
     static_tls: bool = false,
 };
 
-/// The return convention of a Kova main that cannot return an error.
-pub const ExitStatus = enum { zero, returned_u8 };
-
 /// A target key travels with the image's machine bytes and kind tags. The
 /// image schema itself has no target- or file-format-specific fields.
 pub const Program = struct {
@@ -209,7 +215,7 @@ test "a machine for each target kova builds" {
 
 test {
     _ = @import("elf.zig");
-    _ = @import("elf_names.zig");
+    _ = @import("../image/elf_names.zig");
     _ = @import("elf_object.zig");
     _ = @import("macho_relocatable.zig");
     _ = @import("macho_object.zig");
@@ -219,7 +225,7 @@ test {
     _ = @import("static_bind.zig");
     _ = @import("static_closure.zig");
     _ = @import("ar.zig");
-    _ = @import("wire.zig");
+    _ = @import("../image/wire.zig");
     _ = @import("report.zig");
     _ = @import("x86_64/encode.zig");
     _ = @import("x86_64/sysv.zig");

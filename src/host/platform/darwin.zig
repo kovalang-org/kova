@@ -16,7 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const posix = std.posix;
-const image = @import("../../native/image.zig");
+const image = @import("../../image/image.zig");
 const Error = image.Error;
 const memory = @import("../../native/load.zig");
 
@@ -185,7 +185,7 @@ fn attemptCode() callconv(.naked) void {
 
 const temp = @import("../temp.zig");
 const launch = @import("../launch.zig");
-const wire = @import("../../native/wire.zig");
+const wire = @import("../../image/wire.zig");
 const helper = @import("helper.zig");
 const lifeline = @import("../lifeline.zig");
 const crash_note = @import("../crash_note.zig");

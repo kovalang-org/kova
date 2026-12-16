@@ -12,7 +12,7 @@
 //! keeps its spelling under the scope `Mach-O`.
 const std = @import("std");
 const macho = std.macho;
-const image = @import("image.zig");
+const image = @import("../image/image.zig");
 const input = @import("static_input.zig");
 const Kind = @import("arm64/relocate.zig").Kind;
 const pageOffset = @import("arm64/relocate.zig").pageOffset;

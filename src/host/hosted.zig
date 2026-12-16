@@ -4,13 +4,13 @@
 const std = @import("std");
 const host = @import("target.zig");
 const target = @import("../native/machine.zig");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const memory = @import("../native/load.zig");
 const Allocator = std.mem.Allocator;
 
 /// The machine of an image loaded in `kova`'s process, null where the host has no loader:
 /// beside GNU's C library on Linux, beside `libSystem` on macOS.
-pub const native_target: ?target.Machine = host.gnuMachine(host.target) orelse if (host.target.os == .macos) target.Machine.system(host.target) else null;
+pub const native_target: ?target.Machine = target.Machine.hostGnu(host.target) orelse if (host.target.os == .macos) target.Machine.system(host.target) else null;
 const platform = if (native_target == null) struct {} else if (host.target.os == .macos) @import("platform/darwin.zig") else @import("platform/linux.zig");
 pub const Runtime = if (native_target != null) @import("platform/runtime.zig") else struct {};
 pub const Publication = if (native_target != null) platform.Publication else struct {};
@@ -22,7 +22,9 @@ pub fn publish(a: Allocator, program: target.Program, resolver: image.Resolver, 
     return memory.load(platform.Mapping, a, program.image, resolver, program.target.relocator(), roots, receipt);
 }
 
-pub const Test = @import("../native/wire.zig").Test;
+pub const quietCrashes = @import("crash_note.zig").quietCrashes;
+
+pub const Test = @import("../image/wire.zig").Test;
 
 /// Whether this host forks a run's in-memory tests from one helper that loaded their code
 /// (`platform/test_fork.zig`), and what does it.
@@ -40,13 +42,13 @@ pub fn launchTest(a: Allocator, io: std.Io, program: target.Program, mode: @impo
     return platform.launchTest(a, io, program.image, mode, checked_heap, test_case, timeout, runtime_file, started);
 }
 
-pub fn launchProgram(a: Allocator, io: std.Io, program: target.Program, entry: @import("../native/wire.zig").Program, mode: @import("../precompiled.zig").Runtime, checked_heap: bool) !std.process.Child.Term {
+pub fn launchProgram(a: Allocator, io: std.Io, program: target.Program, entry: @import("../image/wire.zig").Program, mode: @import("../precompiled.zig").Runtime, checked_heap: bool) !std.process.Child.Term {
     const machine = native_target orelse return error.Unsupported;
     if (!program.target.eql(machine)) return error.Unsupported;
     return platform.launchProgram(a, io, program.image, entry, mode, checked_heap);
 }
 
-const names = @import("../native/symbols.zig");
+const names = @import("../image/symbols.zig");
 const test_runtime: [:0]const u8 = @import("cache_options").native_test_runtime ++ "";
 
 fn load(a: Allocator, input: image.Image, resolver: image.Resolver) image.Error!Publication {

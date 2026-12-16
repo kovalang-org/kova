@@ -5,7 +5,7 @@ const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const D = @import("descriptor.zig");
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 
 pub const Argument = struct {
     capture: F.Capture,

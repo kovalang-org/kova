@@ -87,11 +87,12 @@ import time
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
-CORE_SOURCE = r'(?:src/(?:core|mir)/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|src/(?:main|facts|value_types|checked_walk)\.zig$)'
+CORE_SOURCE = (r'(?:src/(?:core|mir)/.*\.zig$|src/driver/(?:core_oracle|diagnose|route)\.zig$'
+               r'|src/(?:main|facts|value_types|checked_walk)\.zig$)')
 # Writers of the build/test/diagnostic contract, not the whole driver or checker.
-CLI_OUTPUT = (r'src/(?:(?:main|diag|io_failure|core/route|native/report)\.zig|driver/'
+CLI_OUTPUT = (r'src/(?:(?:main|diag|io_failure|native/report)\.zig|driver/'
               r'(?:cli|target|diagnose|test_selection|test_replay|run_tests|core_oracle|programs|'
-              r'build_outputs|library|link_report|native_build)\.zig)$')
+              r'build_outputs|library|link_report|native_build|route)\.zig)$')
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,8 @@ ROUTES = (
     Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target|table_fixture)\.zig$'
           r'|vendor/aro/(?!.*\.md$)|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
-    Route('code generation or std', r'(?:src/(?:core|lower|opt|mir|native)(?:/|\.zig$)|lib/std/)(?!.*\.md$)',
+    Route('code generation or std', r'(?:src/(?:core|lower|opt|mir|native|image)(?:/|\.zig$)'
+          r'|src/(?:driver/route|system_cc)\.zig$|lib/std/)(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
     # How a program for arm64 Linux is built: by hand, every case, to find new passes too.
     Route('arm64 code', r'src/(?:native/arm64/|mir/(?:emit_arm64|arm64_env)\.zig|native/elf\.zig|target\.zig)',
@@ -202,7 +204,8 @@ ROUTES = (
     Route('value walks', r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
           gate=frozenset({'runtime-probes'})),
     Route('link or std I/O', r'(?:src/native/(?:static_)?link|lib/std/(?:net|io|fs|task|process)\b)', gate=RUNTIME_LANES),
-    Route('lowering, optimiser or native', r'src/(?:lower|opt|mir|native|host)(?:/|\.zig$)', gate=frozenset({'native-probes'})),
+    Route('lowering, optimiser or native', r'src/(?:lower|opt|mir|native|host|image|system_cc)(?:/|\.zig$)',
+          gate=frozenset({'native-probes'})),
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:parser(?:/.*)?|lexer|ast|format|doc|diag|driver/(?:diagnose|fixes))\.zig$',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
@@ -887,6 +890,11 @@ def unit_filters(paths):
         if area is None or not has_unit_tests(area[1]):
             return []
         filters.add(area[1] + '.')
+        # These files span a seam: keep the tests of the code that uses them, as well as their own.
+        if path == 'src/driver/route.zig':
+            filters.add('core.')
+        elif area[1] in ('image', 'system_cc'):
+            filters.add('native.')
     return None if filters is None else sorted(filters)
 
 

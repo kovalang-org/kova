@@ -20,11 +20,11 @@ const ValueWalk = @import("walk.zig");
 const Foreign = @import("foreign.zig");
 const abi = @import("abi.zig");
 const Cursor = @import("occurrence.zig").Cursor;
-const image = @import("../native/image.zig");
+const image = @import("../image/image.zig");
 const W = @import("witness.zig");
 const Task = @import("task_record.zig");
 const channel = @import("channel.zig");
-const runtime = @import("../native/symbols.zig").runtime;
+const runtime = @import("../image/symbols.zig").runtime;
 const Error = std.mem.Allocator.Error;
 const Symbolic = @typeInfo(@TypeOf(F.layout)).@"fn".return_type.?;
 
@@ -384,7 +384,7 @@ pub const Plan = struct {
     }
 
     /// How the main adapter's result becomes the exit status.
-    pub fn mainStatus(p: *const Plan) @import("../native/machine.zig").ExitStatus {
+    pub fn mainStatus(p: *const Plan) image.ExitStatus {
         return if (p.entries.items[0].shape.?.result != null or p.root_error) .returned_u8 else .zero;
     }
 
@@ -2974,7 +2974,7 @@ const Scan = struct {
             if (decl.defined) {
                 const key = try std.mem.concat(p.a, u8, &.{ "bridge:", bridge });
                 const shape_ = try Foreign.prototype(p.a, p.module.typeDecls(), p.convention, decl.type, typed.result, typed.params) orelse return s.cGap(id, at, "C callback prototype", typed, null);
-                const symbols = @import("../native/symbols.zig");
+                const symbols = @import("../image/symbols.zig");
                 const name = try symbols.foreign(p.a, try symbols.foreignBindingKey(p.a, bridge, true), null);
                 const imp: G.Import = @fromBackingInt(@intCast(p.imports.items.len));
                 try p.import_keys.put(p.a, key, imp);
@@ -2984,7 +2984,7 @@ const Scan = struct {
             // The C function itself, called by its own symbol, perhaps named nowhere else.
             const target = p.import_keys.get(native) orelse blk: {
                 const shape_ = try Foreign.prototype(p.a, p.module.typeDecls(), p.convention, decl.type, typed.result, typed.params) orelse return s.cGap(id, at, "C callback prototype", typed, null);
-                const symbols = @import("../native/symbols.zig");
+                const symbols = @import("../image/symbols.zig");
                 const imp: G.Import = @fromBackingInt(@intCast(p.imports.items.len));
                 try p.import_keys.put(p.a, native, imp);
                 try p.imports.append(p.a, .{ .key = native, .shape = shape_, .name = try symbols.foreign(p.a, decl.symbol, null) });
@@ -3108,7 +3108,7 @@ const Scan = struct {
             }
             if (decl.declaration) |d| if (!d.prototype.old_style) {
                 if (try Foreign.prototype(p.a, p.module.typeDecls(), p.convention, d.prototype.type, typed.result, typed.params)) |shape_| {
-                    const symbols = @import("../native/symbols.zig");
+                    const symbols = @import("../image/symbols.zig");
                     const binding = try symbols.foreignBindingKey(p.a, decl.symbol, decl.wraps != null);
                     const name = try symbols.foreign(p.a, binding, found.std_module);
                     try p.import_keys.put(p.a, key, @fromBackingInt(@intCast(p.imports.items.len)));

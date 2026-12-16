@@ -37,7 +37,7 @@ pub fn matchesHeaders(bytes: []const u8, hashes: *const HeaderHashes) bool {
 
 pub fn writeHeader(w: *Io.Writer, key: store.Key, count: usize, hashes: *const HeaderHashes) !void {
     try w.writeAll(&key);
-    try @import("native/wire.zig").putCountPair(w, 0, count);
+    try @import("image/wire.zig").putCountPair(w, 0, count);
     for (hashes.*) |entry| try w.writeAll(&(entry orelse @as(Fp, @splat(0))));
 }
 

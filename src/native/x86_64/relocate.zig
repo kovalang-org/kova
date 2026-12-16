@@ -1,6 +1,6 @@
 //! x86-64 relocation vocabulary and in-memory encoding.
 const std = @import("std");
-const image = @import("../image.zig");
+const image = @import("../../image/image.zig");
 
 pub const Kind = enum(u16) {
     rel32,
