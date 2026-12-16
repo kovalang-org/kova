@@ -212,7 +212,8 @@ class Fast(unittest.TestCase):
 
     def test_a_kova_only_compiler_change_runs_only_kova_checks(self):
         planned, notes = steps(Diff(('compiler/src/core/graph.kova',)))
-        self.assertEqual(set(planned) - set(t.LINTS), {'release-build', 'compiler-build', 'compiler-tests'})
+        self.assertEqual(set(planned) - set(t.LINTS),
+                         {'release-build', 'compiler-build', 'compiler-tests', 'compiler-receipts'})
         self.assertEqual(notes, [])
         # Its Python suites are tools/selfhost's own; a compiler/ change runs none.
         self.assertEqual(t.python_suites(Diff(('compiler/src/core/graph.kova',))), {})
@@ -244,6 +245,39 @@ class Fast(unittest.TestCase):
         for path in ('compiler/src/core/graph.kova', 'compiler/src/checker/x.kova', 'compiler/kova.toml'):
             with self.subTest(path=path):
                 self.assertNotIn('selfhost', steps(Diff((path,)))[0])
+
+    def test_the_slice_receipts_run_for_what_they_read(self):
+        package = str(t.COMPILER_SCRATCH / 'compiler')
+        for path in ('compiler/src/checked/body.kova', 'compiler/src/checker/expr.kova', 'compiler/src/core/graph.kova',
+                     'compiler/src/seam/wire.kova', 'compiler/src/work/work.kova', 'compiler/src/mir/alloc.kova',
+                     'compiler/src/abi/x86_64.kova', 'compiler/tests/body_slice/src/main.kova',
+                     'compiler/tests/body_slice/generate.py', 'compiler/tests/types_slice/README.md',
+                     'compiler/tests/mir_slice/src/main.kova', 'compiler/tests/alloc_slice/src/main.kova',
+                     'tools/selfhost/receipts.py', 'tools/selfhost/seam_fixtures.py'):
+            with self.subTest(path=path):
+                receipts = steps(Diff((path,)))[0]['compiler-receipts']
+                self.assertEqual(receipts.after, ('compiler-build',))
+                # Recorded and built by the shared ReleaseFast compiler, on heavy.sh's test class, from the copy of
+                # compiler/ that compiler-build built.
+                self.assertEqual(receipts.argv[:6], [t.HEAVY, 'test', '--', sys.executable, '-B',
+                                                     str(t.ROOT / 'tools/selfhost/receipts.py')])
+                self.assertEqual(receipts.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
+                self.assertIn(f'-L{t.RELEASE_PREFIX / "lib"}', receipts.env['CC'])
+        for path in ('compiler/src/parser/parser.kova', 'compiler/src/lexer/lexer.kova', 'compiler/src/diag/diag.kova',
+                     'compiler/src/c_table/table.kova', 'compiler/cmd/kova_format/main.kova', 'compiler/kova.toml',
+                     'compiler/tests/checked_image/src/main.kova', 'compiler/PORTING.md', 'tools/selfhost/oracle.py',
+                     'src/checker/body.zig'):
+            with self.subTest(path=path):
+                self.assertNotIn('compiler-receipts', steps(Diff((path,)))[0])
+        # Never recorded by a Zig build of the change's own; by hand, with the Debug one.
+        planned, notes = steps(Diff(('compiler/src/checker/expr.kova', 'src/format.zig')))
+        self.assertNotIn('compiler-receipts', planned)
+        self.assertTrue(any(note.startswith('not run: compiler-receipts:') for note in notes), notes)
+        planned, _ = steps(Diff(('compiler/src/checker/expr.kova', 'src/format.zig')), only='compiler-receipts')
+        self.assertEqual(set(planned), {'build', 'compiler-build', 'compiler-receipts'})
+        self.assertEqual(planned['compiler-receipts'].argv[6], str(t.ROOT / 'zig-out/bin/kova'))
+        planned, _ = steps(Diff(()), only='compiler-receipts')
+        self.assertEqual(set(planned), {'release-build', 'compiler-build', 'compiler-receipts'})
 
     def test_a_change_to_the_zig_build_inputs_tests_compiler_with_the_debug_build(self):
         for other in ('src/format.zig', 'docs/guide.md', 'build.zig', 'tools/static_archive.zig'):

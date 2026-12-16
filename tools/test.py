@@ -156,6 +156,12 @@ ROUTES = (
     Route('case runner', r'src/cases(?:/|\.zig$)', fast=frozenset({'check sample'})),
     # The self-hosted compiler: built, and its package tests run (fast_plan's kova_steps).
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
+    # The slice receipts (tools/selfhost/receipts.py): the port's checked bodies, facts, graphs, written types and
+    # MIR against what the Zig sources record for small programs, for what the shared walkers, work stacks, facts
+    # and seam writers reach.
+    Route('compiler receipts', r'(?:compiler/(?:src/(?:abi|checked|checker|core|mir|seam|work)/'
+          r'|tests/(?:body|types|mir|alloc)_slice/)|tools/selfhost/(?:receipts|seam_fixtures)\.py$)',
+          fast=frozenset({'compiler-receipts'})),
     # The formatter against the Zig one: what it reads (lexer, parser, syntax tree, doc comments) and the command.
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
           fast=frozenset({'selfhost'})),
@@ -302,7 +308,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             'seam-fixtures', 'fixture-schema', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+             'compiler-receipts', 'seam-fixtures', 'fixture-schema', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
@@ -662,8 +668,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=()):
         if (only in (None, name) or (only == 'selfhost' and name in ('selfhost-units', 'release-build', 'compiler-build',
                                                                        'compiler-tests'))
+                or (only == 'compiler-receipts' and name in ('release-build', 'compiler-build'))
                 or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
-                                                  'selfhost', 'c-table-parity', 'seam-fixtures', *SUPPLEMENTAL,
+                                                  'selfhost', 'compiler-receipts', 'c-table-parity', 'seam-fixtures',
+                                                  *SUPPLEMENTAL,
                                                   *TARGETS))):
             # A host pass runs the installed runner.
             if name in AFTER_BUILD or name in HOST_PASSES:
@@ -779,7 +787,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     # compiler/ is compiled and tested by a ReleaseFast compiler of this tree's Zig sources where the change leaves
     # them alone: the store's (shared_build.py), one build for every checkout of those sources. A change to them
     # builds and tests it with the Debug compiler `build` installs, which verifies lowered code.
-    kova_steps = 'compiler-tests' in extra or 'selfhost' in extra or only == 'selfhost'
+    receipts = 'compiler-receipts' in extra or only == 'compiler-receipts'
+    kova_steps = 'compiler-tests' in extra or 'selfhost' in extra or only == 'selfhost' or receipts
     release = kova_steps and not any(shared_build.is_input(path) for path in changed.paths)
     c_table = 'c-table-parity' in extra or only == 'c-table-parity'
     seam = 'seam-fixtures' in extra or only == 'seam-fixtures'
@@ -840,6 +849,17 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
                 [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
                  '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))
+        # Recorded by the shared ReleaseFast compiler, never by a Zig build of this change's own; by hand, by the
+        # Debug one.
+        if receipts and (release or only == 'compiler-receipts'):
+            add('compiler-receipts', extra.get('compiler-receipts', '--only=compiler-receipts'),
+                [*heavy, sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'), binary, str(package),
+                 str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts')], after=('compiler-build',),
+                env=compiler_env)
+        elif receipts:
+            notes.append('not run: compiler-receipts: the change edits the Zig build\'s inputs and fast records '
+                         'fixtures only with the shared ReleaseFast compiler; --only compiler-receipts runs it with '
+                         'the Debug one')
     if 'std-check' in extra:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],

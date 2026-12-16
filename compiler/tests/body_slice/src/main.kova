@@ -28,7 +28,8 @@ fn main(args: []String, io: std::Io) !std::IoError {
 /// stops at the first body with an error; its second checks every body.
 /// `body_slice receipt DIR...` does the same, then compares each check's
 /// diagnostics with its `front-N.tsv`, each checked function row with
-/// `core-0.ksc` and each verified graph with `graphs.rows`.
+/// `core-0.ksc` and each verified graph with `graphs.rows`, and fails if any
+/// comparison differs or a row is unmatched.
 fn replay(args: []String, io: std::Io) !std::IoError {
     if args.len() < 3 || (args[1] != "walk" && args[1] != "receipt") {
         panic("usage: body_slice walk|receipt FIXTURE_DIR...")
@@ -37,15 +38,19 @@ fn replay(args: []String, io: std::Io) !std::IoError {
     var bodies = checked::Bodies.new()
     var workspace = checker::BodyWorkspace.new()
     var lower = core::BodyLowering.new()
+    var failures: u32 = 0
     for dir in args[2..] {
         var check: u32 = 0
         for try exists("${dir}/front-${check}.ksf", io) {
-            try one(mut bodies, mut workspace, mut lower, dir, check, receipt, io)
+            failures += try one(mut bodies, mut workspace, mut lower, dir, check, receipt, io)
             check += 1
         }
         if check == 0 {
             panic("no recorded check in ${dir}")
         }
+    }
+    if failures != 0 {
+        panic("receipt differs: ${failures} differing or unmatched")
     }
 }
 
@@ -99,7 +104,8 @@ struct Checked {
     peaks: [3]usize = [0, 0, 0],
 }
 
-/// Run check `check` recorded in `dir` over every function of its file.
+/// Run check `check` recorded in `dir` over every function of its file, and
+/// return how many of its comparisons differ or are unmatched.
 fn one(
     bodies: mut checked::Bodies,
     workspace: mut checker::BodyWorkspace,
@@ -108,7 +114,7 @@ fn one(
     check: u32,
     receipt: bool,
     io: std::Io,
-) !std::IoError {
+) u32!std::IoError {
     let front_path: String = "${dir}/front-${check}.ksf"
     let read_front: seam::Front!seam::WireError = seam::read_front(try load(front_path, io))
     if read_front.error != null {
@@ -319,6 +325,7 @@ fn one(
         "${dir} check ${check}: ${published} bodies published, ${skipped} skipped (${skip_reasons(checked_fns)}), deepest check stack ${deepest}\n",
         io,
     )
+    var failures: u32 = 0
     if receipt {
         let expected: String = try load("${dir}/front-${check}.tsv", io)
         let mine: String = seam::diagnostic_rows(!erred, diagnostics.items)
@@ -328,6 +335,7 @@ fn one(
                 io,
             )
         } else {
+            failures += 1
             try stdout::print(
                 "${dir} check ${check}: diagnostics DIFFER\n--- mine\n${mine}--- recorded\n${expected}",
                 io,
@@ -368,15 +376,26 @@ fn one(
             diag::render(mut rendered, mut diagnostics.items, sources)
             stderr::print(rendered, io)
         }
-        return
+        return failures
     }
     if plan_inputs == null || core_rows == null {
         panic("an accepted check has a checked image")
     }
     if receipt {
-        try checked_receipt(bodies, checked_fns, core_rows, src, dir, io)
+        failures += try checked_receipt(bodies, checked_fns, core_rows, src, dir, io)
     }
-    try graphs(bodies, mut lower, checked_fns, held, src, plan_inputs.options, dir, receipt, io)
+    failures += try graphs(
+        bodies,
+        mut lower,
+        checked_fns,
+        held,
+        src,
+        plan_inputs.options,
+        dir,
+        receipt,
+        io,
+    )
+    return failures
 }
 
 fn skip_reasons(fns: []Checked) String {
@@ -417,7 +436,8 @@ fn (f: Checked).empty_plan() core::BodyPlan {
 
 /// Lower each accepted body and compare its verified graph with its frame
 /// in `graphs.rows`. A body whose statements lowering does not take yet is
-/// skipped, and named.
+/// skipped, and named. Returns how many frames differ or are unmatched,
+/// on either side.
 fn graphs(
     bodies: checked::Bodies,
     lower: mut core::BodyLowering,
@@ -428,7 +448,7 @@ fn graphs(
     dir: String,
     receipt: bool,
     io: std::Io,
-) !std::IoError {
+) u32!std::IoError {
     let graph_index: String = try load("${dir}/graphs.tsv", io)
     let rows: String = try load("${dir}/graphs.rows", io)
     let runner: ?u32 = binding(graph_index, "(\"core cleanup\",\"run\")")
@@ -454,7 +474,11 @@ fn graphs(
     var equal: u32 = 0
     var differ: u32 = 0
     var unsupported = ""
-    var unmatched: u32 = 0
+    // Lowered bodies without a recorded frame; recorded frames a body claims
+    // whose rows are absent.
+    var mine_unmatched: u32 = 0
+    var absent: u32 = 0
+    var claimed = List<u32>.new()
     for f in fns {
         let fate: Fate = f.fate
         let id: checked::BodyId
@@ -525,13 +549,14 @@ fn graphs(
         let key: String = "${hex::encode("root")}\t${hex::encode(src.name)}\t${f.span.start}\t${f.span.end}\tfunction\tordinary\tbase\tpre-opt\t"
         let ordinal: ?u32 = graph_row(graph_index, key)
         if ordinal == null {
-            unmatched += 1
+            mine_unmatched += 1
             try stdout::print(
                 "${dir}: ${f.name} graph UNMATCHED: no recorded pre-optimisation frame\n",
                 io,
             )
             continue
         }
+        claimed->push(ordinal)
         let sig_row = core::Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
         let compared: core::FrameComparison = core::compare_frame(
             rows,
@@ -543,7 +568,7 @@ fn graphs(
             lower.verified_index(),
         )
         if !compared.found {
-            unmatched += 1
+            absent += 1
             try stdout::print("${dir}: ${f.name} graph frame ${ordinal} UNMATCHED (absent)\n", io)
         } else if compared.first != null {
             differ += 1
@@ -561,13 +586,90 @@ fn graphs(
             equal += 1
         }
     }
-    if receipt {
-        let frames: usize = graph_count(graph_index)
-        try stdout::print(
-            "${dir}: pre-opt graph frames: ${frames} recorded, ${equal} equal, ${differ} differ, ${unmatched} unmatched; skipped: lowering of [${unsupported}] not ported, ${frames - usize(equal + differ + unmatched)} recorded frames of bodies not lowered here\n",
-            io,
-        )
+    if !receipt {
+        return 0
     }
+    // Every recorded frame is compared, skipped for a named reason, or
+    // unmatched: a frame of this file that no function here accounts for.
+    let package: String = hex::encode("root")
+    let path: String = hex::encode(src.name)
+    var recorded: u32 = 0
+    var generated: u32 = 0
+    var elsewhere: u32 = 0
+    var not_lowered: u32 = 0
+    var unmatched: u32 = absent
+    for line in graph_index.lines() {
+        let frame: ?Frame = pre_opt_frame(line)
+        if frame == null {
+            continue
+        }
+        recorded += 1
+        if claimed.contains(frame.ordinal) {
+            continue
+        }
+        if frame.package == "-" {
+            generated += 1
+        } else if frame.package != package {
+            elsewhere += 1
+        } else if frame.path == path && declared(fns, frame.start, frame.end) {
+            not_lowered += 1
+        } else {
+            unmatched += 1
+            try stdout::print(
+                "${dir}: recorded graph frame ${frame.ordinal} UNMATCHED: ${line}\n",
+                io,
+            )
+        }
+    }
+    try stdout::print(
+        "${dir}: pre-opt graph frames: ${recorded} recorded, ${equal} equal, ${differ} differ, ${generated} skipped (generated), ${elsewhere} skipped (another package's), ${not_lowered} skipped (not lowered here; lowering of [${unsupported}] not ported), ${unmatched} unmatched; ${mine_unmatched} lowered bodies with no recorded frame\n",
+        io,
+    )
+    return differ + unmatched + mine_unmatched
+}
+
+/// A lane-0 pre-optimisation `graph` row of `graphs.tsv`: its ordinal, and
+/// its body key's package, path (both in hex, `-` for a generated body) and
+/// span.
+struct Frame {
+    ordinal: u32,
+    package: String,
+    path: String,
+    start: u32,
+    end: u32,
+}
+
+fn pre_opt_frame(line: String) ?Frame {
+    var fields = List<String>.new()
+    for part in line.split("\t") {
+        fields->push(part.clone())
+    }
+    if fields.len() < 11 || fields[0] != "graph" || fields[1] != "0" || fields[10] != "pre-opt" {
+        return null
+    }
+    let ordinal: ?u32 = u32.parse(fields[2])
+    let start: ?u32 = u32.parse(fields[5])
+    let end: ?u32 = u32.parse(fields[6])
+    if ordinal == null || start == null || end == null {
+        panic("invalid graph row: ${line}")
+    }
+    return Frame{
+        ordinal: ordinal,
+        package: fields[3].clone(),
+        path: fields[4].clone(),
+        start: start,
+        end: end,
+    }
+}
+
+/// Whether a function of the file has this span.
+fn declared(fns: []Checked, start: u32, end: u32) bool {
+    for f in fns {
+        if f.span.start == start && f.span.end == end {
+            return true
+        }
+    }
+    return false
 }
 
 fn checked_receipt(
@@ -577,7 +679,7 @@ fn checked_receipt(
     src: diag::Source,
     dir: String,
     io: std::Io,
-) !std::IoError {
+) u32!std::IoError {
     let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
     let count: usize!seam::WireError = f.rows(FUNCTIONS)
     if count.error != null {
@@ -602,7 +704,9 @@ fn checked_receipt(
         match fate {
             Fate.Published => id = fate.body
             _ => {
-                skipped += 1
+                if found != null {
+                    skipped += 1
+                }
                 continue
             }
         }
@@ -676,6 +780,7 @@ fn checked_receipt(
         "${dir}: function rows: ${count} recorded, ${equal} equal, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (another package's), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies with no recorded row\n",
         io,
     )
+    return differ + recorded_unmatched + mine_unmatched
 }
 
 /// The checked image's function section.
@@ -777,17 +882,6 @@ fn graph_row(index: String, key: String) ?u32 {
         }
     }
     return null
-}
-
-/// Lane 0's verified pre-optimisation graphs.
-fn graph_count(index: String) usize {
-    var n: usize = 0
-    for line in index.lines() {
-        if line.starts_with("graph\t0\t") && line.contains("\tpre-opt\tverified\t") {
-            n += 1
-        }
-    }
-    return n
 }
 
 fn scalar_lane(ty: checked::Type) core::Lane {
