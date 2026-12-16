@@ -24,14 +24,6 @@ pub enum BodyError implements std::Error {
     WrongDeclaration,
 }
 
-/// These are resolved declarations, not a transcript of the body's uses.
-/// The file snapshot owns their spellings; the checker borrows both owners.
-pub struct Constant {
-    pub name: diag::Spelling,
-    pub type: checked::Type,
-    pub bits: u64,
-}
-
 pub struct HeldType {
     pub name: diag::Spelling,
     pub type: checked::Type,
@@ -47,8 +39,6 @@ pub struct BodyInput {
     pub params: List<checked::Type>,
     /// Null for a function that returns nothing.
     pub result: ?checked::Type,
-    /// The file's constants by name: a name no local binds is looked up here.
-    pub constants: Map<String, Constant> = Map<String, Constant>.new(),
     pub empty_held_types: List<HeldType> = List<HeldType>.new(),
     /// The file's functions by name, with the line each is declared on: a
     /// local can't take one's name.
@@ -189,9 +179,42 @@ struct PendingAssign {
     target: u32,
 }
 
+/// Which sides of a binary operator are literal expressions, which take
+/// their type from the other side.
+enum Sides implements std::Equality {
+    Neither,
+    Left,
+    Right,
+    Both,
+}
+
+/// A binary operator between its turns. `errors`: the diagnostics before
+/// its operands, for the checks that only an operator without one makes.
+struct PendingBinary {
+    node: ast::ExprRef,
+    op: ast::BinOp,
+    at: u32,
+    want: ?checked::Type,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+    side: Sides,
+    errors: usize,
+}
+
 enum BinaryTurn {
+    /// Waiting for the left side.
     Left,
     Right {
+        left: checked::ExprId,
+    },
+    /// Waiting for the right side, which gives the literal left side its type.
+    RightFirst,
+    LeftAfter {
+        right: checked::ExprId,
+    },
+    /// The conditions of `&&` and `||`.
+    LogicLeft,
+    LogicRight {
         left: checked::ExprId,
     },
 }
@@ -200,19 +223,43 @@ enum CheckFrame {
     Scope {
         scope: ScopeState,
     },
-    /// Check `node` against `hint`; its value goes to the frame below.
+    /// Check `node` against `hint`; its value goes to the frame below. As
+    /// a condition (`cond`), `!`, `&&` and `||` skip the value's turn.
     Expr {
         node: ast::ExprRef,
         hint: ?checked::Type,
+        cond: bool,
     },
-    /// A wrapping operator: its left operand, then its right.
-    Binary {
-        span: checked::Span,
-        op: ast::BinOp,
+    /// What follows the check of a value of `node`.
+    Done {
+        node: ast::ExprRef,
+        hint: ?checked::Type,
+    },
+    /// `-`, `!` or `~` waiting for its operand.
+    Unary {
+        node: ast::ExprRef,
+        op: ast::UnaryOp,
         at: u32,
-        want: ?checked::Type,
-        right: ast::ExprRef,
+    },
+    /// A conversion to `target`, written at `at`, waiting for `arg`.
+    Convert {
+        at: u32,
+        target: checked::Type,
+        arg: ast::ExprRef,
+    },
+    Binary {
+        binary: PendingBinary,
         turn: BinaryTurn,
+    },
+    /// Read constant `k` at `node` once its value is worked out.
+    ConstRead {
+        node: ast::ExprRef,
+        k: u32,
+    },
+    /// Constant `k`'s value checked, to be worked out.
+    ConstEnd {
+        k: u32,
+        errors: usize,
     },
     /// A `return` waiting for its value.
     Ret {
@@ -287,6 +334,16 @@ pub struct BodyWorkspace {
     /// has none.
     warnings: diag::DiagnosticList = diag::DiagnosticList{ .. },
     seal: SealWork,
+    fold: FoldWork,
+    /// The file's constants, worked out before its bodies.
+    constants: Constants = Constants{ .. },
+    /// The file's functions by name, while its constants are checked.
+    functions: Map<String, u32> = Map<String, u32>.new(),
+    /// A constant's value is being checked: there are no locals, and its
+    /// steps are worked out where it is declared.
+    in_constant: bool = false,
+    /// What the last check met outside the slice.
+    pub refused: String = "",
 }
 
 pub fn BodyWorkspace.new() BodyWorkspace {
@@ -296,13 +353,15 @@ pub fn BodyWorkspace.new() BodyWorkspace {
         pending: work::Work<checked::Stmt>.new(),
         args: work::Work<checked::ExprId>.new(),
         seal: SealWork.new(),
+        fold: FoldWork.new(),
         ..
     }
 }
 
-/// The last job's deepest check stack, local count and fact-sealing stack.
-pub fn (w: BodyWorkspace).peak_resume_rows() [3]usize {
-    return [w.frames.peak(), w.decls.len(), w.seal.peak()]
+/// The last job's deepest check stack, local count, fact-sealing stack and
+/// fold stack.
+pub fn (w: BodyWorkspace).peak_resume_rows() [4]usize {
+    return [w.frames.peak(), w.decls.len(), w.seal.peak(), w.fold.peak()]
 }
 
 fn (w: mut BodyWorkspace)->reset() {
@@ -316,6 +375,8 @@ fn (w: mut BodyWorkspace)->reset() {
     w.pending->reset(STMT_BYTES, CHECK_KEEP_BYTES)
     w.args->reset(ARG_BYTES, CHECK_KEEP_BYTES)
     w.seal->reset()
+    w.fold->reset()
+    w.refused = ""
     w.unsealed = false
     w.failed = null
     w.unreached = false
@@ -456,7 +517,12 @@ fn (w: mut BodyWorkspace)->walk(
     match decl {
         ast::Decl.Func => {
             for i, param in decl.value.params {
-                if param.mode != null || !scalar(input.params[i]) {
+                if param.mode != null {
+                    w.refused = "a parameter taken `mut` or `own`"
+                    return BodyError.OutsideSlice
+                }
+                if !scalar(input.params[i]) {
+                    w.refused = "a parameter of a type other than an integer or a `bool`"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(
@@ -487,15 +553,7 @@ fn (w: mut BodyWorkspace)->walk(
         }
         match frame {
             CheckFrame.Expr => {
-                value = try w->expression(
-                    mut out,
-                    source,
-                    arena,
-                    input,
-                    frame.node,
-                    frame.hint,
-                    mut diagnostics,
-                )
+                value = try w->start(mut out, source, arena, input, frame, mut diagnostics)
             }
             CheckFrame.Scope => {
                 let scope: ScopeState = frame.scope
@@ -583,7 +641,7 @@ fn (w: mut BodyWorkspace)->statement(
             w.frames->push(CheckFrame.Scope{ scope: scope })
             let span = checked::Span{ start: r.start, end: arena.expr(returned).end }
             w.frames->push(CheckFrame.Ret{ span: span })
-            w.frames->push(CheckFrame.Expr{ node: returned, hint: result })
+            w.frames->push(CheckFrame.Expr{ node: returned, hint: result, cond: false })
         }
         ast::Stmt.Expr => {
             let node: ast::Expr = arena.expr(stmt.value)
@@ -629,7 +687,7 @@ fn (w: mut BodyWorkspace)->statement(
                     body: held.body,
                 },
             )
-            w.frames->push(CheckFrame.Expr{ node: held.value, hint: null })
+            w.frames->push(CheckFrame.Expr{ node: held.value, hint: null, cond: false })
         }
         ast::Stmt.Local => {
             let l: ast::Local = stmt.value
@@ -689,7 +747,7 @@ fn (w: mut BodyWorkspace)->statement(
                         diagnostic: diagnostics.items.len() - 1,
                     },
                 )
-                w.frames->push(CheckFrame.Expr{ node: value, hint: null })
+                w.frames->push(CheckFrame.Expr{ node: value, hint: null, cond: false })
                 return
             }
             w.frames->push(
@@ -697,7 +755,7 @@ fn (w: mut BodyWorkspace)->statement(
                     local: PendingLocal{ decl: l, end: end, declared: declared, short: short },
                 },
             )
-            w.frames->push(CheckFrame.Expr{ node: value, hint: declared })
+            w.frames->push(CheckFrame.Expr{ node: value, hint: declared, cond: false })
         }
         ast::Stmt.Assign => {
             let a: ast::Assign = stmt.value
@@ -716,8 +774,9 @@ fn (w: mut BodyWorkspace)->statement(
             }
             let found: ?usize = w.find_local(source, name)
             if found == null {
-                let c: ?Constant = input.constants.get(name)
-                if c != null {
+                let k: ?u32 = w.constants.find(name)
+                if k != null {
+                    let c: Constant = w.constants.rows[usize(k)]
                     let copy: String = typed("n", c.type, try scalar_type_name(c.type))
                     diagnostics->add(
                         source,
@@ -729,14 +788,7 @@ fn (w: mut BodyWorkspace)->statement(
                 } else if input.functions.get(name) != null {
                     return BodyError.OutsideSlice
                 } else {
-                    try w.unknown_name(
-                        source,
-                        input.constants,
-                        name,
-                        target.start,
-                        true,
-                        mut diagnostics,
-                    )
+                    try w.unknown_name(source, name, target.start, true, mut diagnostics)
                 }
                 w.frames->push(CheckFrame.Scope{ scope: scope })
                 return
@@ -763,7 +815,7 @@ fn (w: mut BodyWorkspace)->statement(
             if local.type == checked::ERR {
                 hint = null
             }
-            w.frames->push(CheckFrame.Expr{ node: a.value, hint: hint })
+            w.frames->push(CheckFrame.Expr{ node: a.value, hint: hint, cond: false })
         }
         _ => return BodyError.OutsideSlice
     }
@@ -782,34 +834,8 @@ fn (w: mut BodyWorkspace)->resume(
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
     match frame {
-        CheckFrame.Binary => {
-            match frame.turn {
-                BinaryTurn.Left => {
-                    w.frames->push(
-                        CheckFrame.Binary{
-                            span: frame.span,
-                            op: frame.op,
-                            at: frame.at,
-                            want: frame.want,
-                            right: frame.right,
-                            turn: BinaryTurn.Right{ left: v },
-                        },
-                    )
-                    // Neither operand of this wrapping path takes a hint.
-                    w.frames->push(CheckFrame.Expr{ node: frame.right, hint: null })
-                }
-                BinaryTurn.Right => {
-                    value.* = try w->binary(
-                        mut out,
-                        source,
-                        frame.op,
-                        frame.at,
-                        frame.want,
-                        frame.turn.left,
-                        v,
-                    )
-                }
-            }
+        CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
+            value.* = try w->give(mut out, source, arena, frame, v, mut diagnostics)
         }
         CheckFrame.Call => {
             try w->call_argument(
@@ -955,7 +981,7 @@ fn (w: mut BodyWorkspace)->next_arm(arena: ast::Arena, state: IfState) !BodyErro
         more.next += 1
         w.frames->push(CheckFrame.If{ state: more })
         w.frames->push(CheckFrame.Cond{ block: branch.block })
-        w.frames->push(CheckFrame.Expr{ node: branch.cond, hint: checked::BOOL })
+        w.frames->push(CheckFrame.Expr{ node: branch.cond, hint: checked::BOOL, cond: true })
         return
     }
     let other: ?ast::Block = state.node.else_block
@@ -1500,17 +1526,15 @@ fn typed(name: String, ty: checked::Type, written: String) String {
     return "${name}: ${written}"
 }
 
-/// The written name of a scalar type this slice checks, `u64` or `bool`.
+/// The written name of a scalar type this slice checks: an integer type or
+/// `bool`.
 fn scalar_type_name(ty: checked::Type) String!BodyError {
-    if ty == checked::TYPE_U64 {
-        return "u64"
+    if !scalar(ty) {
+        return BodyError.OutsideSlice
     }
-    if ty == checked::BOOL {
-        return "bool"
-    }
-    return BodyError.OutsideSlice
+    return number_name(ty)
 }
 
 fn scalar(ty: checked::Type) bool {
-    return ty == checked::TYPE_U64 || ty == checked::BOOL
+    return ty.is_int() || ty == checked::BOOL
 }

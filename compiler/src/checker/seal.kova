@@ -4,6 +4,7 @@
 //! the existing compiler's fact builder for the statement and expression
 //! kinds this checker publishes; the pending ones are frames on one stack.
 
+import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::work
 
@@ -41,6 +42,19 @@ enum SealFrame {
     },
     ExprEnd {
         id: checked::OccId,
+    },
+    /// Between the sides of `&&` or `||` at `id`, whose left side is the
+    /// occurrence `first`: the right side may not run.
+    Bypass {
+        id: checked::OccId,
+        first: checked::OccId,
+        rhs: checked::ExprId,
+    },
+    /// After both sides of `&&` or `||`: each joins the result.
+    LogicEnd {
+        id: checked::OccId,
+        first: checked::OccId,
+        rhs: checked::OccId,
     },
     /// The place an assignment writes: its local, after the value for `=`
     /// and before it for `op=`.
@@ -273,6 +287,28 @@ fn (w: mut SealWork)->body(
             }
             SealFrame.Expr => w->expression(mut out, mut s, frame.expr)
             SealFrame.ExprEnd => s->close(mut out, frame.id)
+            SealFrame.Bypass => {
+                // The bypass acquires nothing on the right side.
+                s.point(mut out, frame.id, checked::PointRole.Bypass, 0, [], s.tail)
+                let rhs: checked::OccId = out.fact_rows().next(s.mark)
+                w.frames->push(SealFrame.LogicEnd{ id: frame.id, first: frame.first, rhs: rhs })
+                w.frames->push(SealFrame.Expr{ expr: frame.rhs })
+            }
+            SealFrame.LogicEnd => {
+                for arm, input in [frame.first, frame.rhs] {
+                    out->fact_rows()->add_boundary(
+                        checked::Boundary{
+                            ordinal: u32(arm),
+                            site: frame.id,
+                            role: checked::BoundaryRole.JoinInput,
+                            input: input,
+                            destination: checked::Destination.Join{ site: frame.id },
+                            ..
+                        },
+                    )
+                }
+                s->close(mut out, frame.id)
+            }
             SealFrame.Destination => s->destination(mut out, frame.stmt, frame.input)
         }
     }
@@ -443,6 +479,12 @@ fn (s: mut Seal)->end_statement(
     s->close(mut out, id)
 }
 
+/// The one operand of the expression at `id`.
+fn (w: mut SealWork)->operand(id: checked::OccId, operand: checked::ExprId) {
+    w.frames->push(SealFrame.ExprEnd{ id: id })
+    w.frames->push(SealFrame.Expr{ expr: operand })
+}
+
 /// Every operand this checker publishes is a plain scalar or a fresh empty
 /// record: reading one borrows no owner and leaves the path unchanged.
 fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: checked::ExprId) {
@@ -458,10 +500,21 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
             s->close(mut out, id)
         }
         checked::ExprKind.Binary => {
+            let op: ast::BinOp = node.kind.op
+            if op == ast::BinOp.And || op == ast::BinOp.Or {
+                let first: checked::OccId = out.fact_rows().next(s.mark)
+                w.frames->push(SealFrame.Bypass{ id: id, first: first, rhs: node.kind.rhs })
+                w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
+                return
+            }
             w.frames->push(SealFrame.ExprEnd{ id: id })
             w.frames->push(SealFrame.Expr{ expr: node.kind.rhs })
             w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
         }
+        checked::ExprKind.Neg => w->operand(id, node.kind.operand)
+        checked::ExprKind.Not => w->operand(id, node.kind.operand)
+        checked::ExprKind.BitNot => w->operand(id, node.kind.operand)
+        checked::ExprKind.Convert => w->operand(id, node.kind.operand)
         _ => s->close(mut out, id)
     }
 }

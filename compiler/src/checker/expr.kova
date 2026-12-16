@@ -1,182 +1,1166 @@
-//! Expression turns. Eager wrapping arithmetic takes its left child first,
-//! then its right child, even after a child has a diagnostic: an operand that
-//! failed is the body's error expression, and so is an operator over one.
-//! Parenthesis nodes carry the same hint to their inner operand.
+//! Expression turns: a node's check starts on an `Expr` frame and its value
+//! goes to the frame below. An operator pushes a frame that waits for its
+//! operands, then works its own check out once they are checked; a `Done`
+//! frame under each node does what follows every check of a value: the
+//! overflow of an integer step whose operands are known, the node's place
+//! where it has none of its own, and the slice's type check against the hint.
+//!
+//! Operand order is the existing compiler's: the left side first, unless it
+//! is a literal expression and the right isn't, when the right is checked
+//! first and gives the literal its type. `&&`, `||` and `!` check their
+//! operands as conditions, without the value's turn. A literal expression
+//! is worked out in the type it is given, each step checked, before its
+//! nodes are made.
 
+import std
 import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
-/// Check one node. A leaf's value is returned; an operator pushes its turns
+/// Start the expression turn `frame`, an `Expr` or a `ConstRead`, of the
+/// body `input`. A leaf's value is returned; an operator pushes its turns
 /// and returns null.
+fn (w: mut BodyWorkspace)->start(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    frame: CheckFrame,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    match frame {
+        CheckFrame.Expr => {
+            return try w->expression(
+                mut out,
+                src,
+                arena,
+                input,
+                frame.node,
+                frame.hint,
+                frame.cond,
+                mut diags,
+            )
+        }
+        CheckFrame.ConstRead => return try w->constant_value(mut out, src, frame.k)
+        _ => panic("a frame waiting for a value ran without one")
+    }
+}
+
+/// Check `e` against `want`. As a condition (`cond`), `!` and `&&`/`||`
+/// are checked without the value's own turn.
 fn (w: mut BodyWorkspace)->expression(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    scope: BodyInput,
-    operand: ast::ExprRef,
-    hint: ?checked::Type,
+    input: BodyInput,
+    e: ast::ExprRef,
+    want: ?checked::Type,
+    cond: bool,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
-    var next: ast::ExprRef = operand
-    for {
-        let node: ast::Expr = arena.expr(next)
-        let span = checked::Span{ start: node.start, end: node.end }
-        let kind: ast::ExprKind = node.kind
-        let value: checked::ExprId
+    let node: ast::ExprRef
+    if cond {
+        node = e.strip_parens(arena)
+    } else {
+        node = e
+    }
+    if cond {
+        let kind: ast::ExprKind = arena.expr(node).kind
         match kind {
-            ast::ExprKind.Paren => {
-                next = kind.value
-                continue
+            ast::ExprKind.Unary => {
+                if kind.op == ast::UnaryOp.Not {
+                    w.frames->push(CheckFrame.Unary{ node: node, op: kind.op, at: kind.op_start })
+                    w.frames->push(
+                        CheckFrame.Expr{ node: kind.operand, hint: checked::BOOL, cond: true },
+                    )
+                    return null
+                }
             }
             ast::ExprKind.Binary => {
-                let op: ast::BinOp = kind.op
-                if op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
+                if kind.op == ast::BinOp.And || kind.op == ast::BinOp.Or {
+                    w->logic(arena, node)
+                    return null
+                }
+            }
+            _ => {}
+        }
+    }
+    w.frames->push(CheckFrame.Done{ node: node, hint: want })
+    return try w->expr_of(mut out, src, arena, input, node, want, mut diags)
+}
+
+/// The check of `e` itself, before `Done`.
+fn (w: mut BodyWorkspace)->expr_of(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    want: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let node: ast::Expr = arena.expr(e)
+    let kind: ast::ExprKind = node.kind
+    // A literal expression takes its type from where it goes, and each step
+    // of its integer arithmetic is worked out in that type.
+    if parser::needs_context(e, arena) {
+        match kind {
+            ast::ExprKind.MethodCall => {}
+            _ => {
+                if want == null {
+                    w.refused = "a number literal with no type to take"
                     return BodyError.OutsideSlice
                 }
-                w.frames->push(
-                    CheckFrame.Binary{
-                        span: span,
-                        op: op,
-                        at: kind.op_start,
-                        want: hint,
-                        right: kind.rhs,
-                        turn: BinaryTurn.Left,
-                    },
+                if want == checked::ERR {
+                    return w->err(mut out)
+                }
+                if !want.is_int() {
+                    w.refused = "a number literal of a type other than an integer"
+                    return BodyError.OutsideSlice
+                }
+                if w.fold->literal_steps(arena, e, want, src, mut diags) {
+                    return w->err(mut out)
+                }
+            }
+        }
+    }
+    let span = checked::Span{ start: node.start, end: node.end }
+    match kind {
+        ast::ExprKind.Paren => {
+            w.frames->push(CheckFrame.Expr{ node: kind.value, hint: want, cond: false })
+            return null
+        }
+        ast::ExprKind.Int => {
+            if want == null || !want.is_int() || kind.c != null {
+                w.refused = "an integer literal of a type other than an integer"
+                return BodyError.OutsideSlice
+            }
+            let v: Exact = Exact.literal(kind.magnitude, kind.negative)
+            if !v.fits(want) {
+                let name: String = number_name(want)
+                let wider: ?checked::Type = wider_type(want, v, v)
+                let fix: ?String
+                if wider != null {
+                    fix = "use a type that holds it, such as `${number_name(wider)}`"
+                } else {
+                    fix = null
+                }
+                diags->add(
+                    src,
+                    node.start,
+                    "literal-range",
+                    "`${expr_text(src, arena, e)}` doesn't fit in `${name}`, which holds ${Exact.of_bound(want.min()).text()} to ${Exact.of_bound(want.max()).text()}",
+                    own fix,
                 )
-                // This wrapping-operator path has neither a time-point hint
-                // nor a prepared literal/call operand. Both sides are values.
-                w.frames->push(CheckFrame.Expr{ node: kind.lhs, hint: null })
+                return w->err(mut out)
+            }
+            return out->add_expr(
+                checked::Expr{
+                    type: want,
+                    kind: checked::ExprKind.Int{ value: v.bits() },
+                    origin: out->add_loc(w.loc(src, span.start)),
+                    ..
+                },
+            )
+        }
+        ast::ExprKind.Bool => {
+            return out->add_expr(
+                checked::Expr{
+                    type: checked::BOOL,
+                    kind: checked::ExprKind.Bool{ value: kind.value },
+                    origin: out->add_loc(w.loc(src, span.start)),
+                    ..
+                },
+            )
+        }
+        ast::ExprKind.Name => {
+            return try w->check_name(mut out, src, arena, e, kind.text, span, mut diags)
+        }
+        ast::ExprKind.Unary => {
+            match kind.op {
+                ast::UnaryOp.Neg => {
+                    w.frames->push(CheckFrame.Unary{ node: e, op: kind.op, at: kind.op_start })
+                    w.frames->push(CheckFrame.Expr{ node: kind.operand, hint: want, cond: false })
+                }
+                ast::UnaryOp.Not => {
+                    w.frames->push(CheckFrame.Unary{ node: e, op: kind.op, at: kind.op_start })
+                    w.frames->push(
+                        CheckFrame.Expr{ node: kind.operand, hint: checked::BOOL, cond: true },
+                    )
+                }
+                ast::UnaryOp.BitNot => {
+                    w.frames->push(CheckFrame.Unary{ node: e, op: kind.op, at: kind.op_start })
+                    w.frames->push(CheckFrame.Expr{ node: kind.operand, hint: want, cond: false })
+                }
+                _ => {
+                    w.refused = "a dereference"
+                    return BodyError.OutsideSlice
+                }
+            }
+            return null
+        }
+        ast::ExprKind.Binary => {
+            try w->binary_start(arena, e, want, diags)
+            return null
+        }
+        ast::ExprKind.Call => {
+            // A constant's value has no call: its form refused one first.
+            if names_no_function(kind.callee.text(src)) || w.in_constant {
+                try w->conversion(arena, src, kind.callee, kind.args)
                 return null
             }
-            ast::ExprKind.Call => {
-                return try w->call_expression(mut out, src, arena, scope, next, hint, mut diags)
-            }
-            ast::ExprKind.Name => {
-                let found: ?checked::ExprId = try w->check_name(
-                    mut out,
-                    src,
-                    scope.constants,
-                    kind.text,
-                    span,
-                    mut diags,
-                )
-                if found != null {
-                    value = found
-                } else {
-                    value = w->err(mut out)
-                }
-            }
-            ast::ExprKind.Bool => {
-                value = out->add_expr(
-                    checked::Expr{
-                        type: checked::BOOL,
-                        kind: checked::ExprKind.Bool{ value: kind.value },
-                        origin: out->add_loc(w.loc(src, span.start)),
-                        ..
-                    },
-                )
-            }
-            ast::ExprKind.Int => {
-                if hint != checked::TYPE_U64 || kind.negative || kind.c != null {
-                    return BodyError.OutsideSlice
-                }
-                value = out->add_expr(
-                    checked::Expr{
-                        type: checked::TYPE_U64,
-                        kind: checked::ExprKind.Int{
-                            value: checked::Int128.of_u64(kind.magnitude),
-                        },
-                        origin: out->add_loc(w.loc(src, span.start)),
-                        ..
-                    },
-                )
-            }
-            ast::ExprKind.StructLit => {
-                if (
-                    kind.value.variant != null
-                    || kind.value.fields.count != 0
-                    || kind.value.rest != null
-                ) {
-                    return BodyError.OutsideSlice
-                }
-                let text: String = kind.value.type_name.text(src)
-                var made: ?checked::ExprId = null
-                for decl in scope.empty_held_types {
-                    if src.spelling(decl.name) == text {
-                        let fields: checked::ExprRun = out->add_items([])
-                        let at: checked::Loc = w.loc(src, span.start)
-                        made = out->add_expr(
-                            checked::Expr{
-                                type: decl.type,
-                                kind: checked::ExprKind.StructLit{
-                                    fields: fields,
-                                    loc: at,
-                                    view: false,
-                                    borrowed: false,
-                                },
-                                ..
-                            },
-                        )
-                        break
-                    }
-                }
-                if made == null {
-                    return BodyError.OutsideSlice
-                }
-                value = made
-            }
-            _ => return BodyError.OutsideSlice
+            return try w->call_expression(mut out, src, arena, input, e, want, mut diags)
         }
-        try fits(out, value, hint)
-        return value
+        ast::ExprKind.StructLit => {
+            if w.in_constant {
+                w.refused = "a struct literal in a constant"
+                return BodyError.OutsideSlice
+            }
+            return try w->empty_struct(mut out, src, input.empty_held_types, kind.value, span)
+        }
+        _ => {
+            w.refused = "an expression of a form outside the slice"
+            return BodyError.OutsideSlice
+        }
     }
 }
 
-/// An operator whose operands are both checked.
-fn (w: mut BodyWorkspace)->binary(
+/// An empty struct literal of a type the body holds.
+fn (w: mut BodyWorkspace)->empty_struct(
     out: mut checked::Bodies,
     src: diag::Source,
-    op: ast::BinOp,
-    at: u32,
-    want: ?checked::Type,
-    left: checked::ExprId,
-    right: checked::ExprId,
-) checked::ExprId!BodyError {
-    let lhs: checked::Type = out.expr(left).type
-    let rhs: checked::Type = out.expr(right).type
-    if lhs == checked::ERR || rhs == checked::ERR {
-        return w->err(mut out)
-    }
-    if lhs != checked::TYPE_U64 || rhs != checked::TYPE_U64 {
+    held_types: []HeldType,
+    lit: ast::StructLit,
+    span: checked::Span,
+) ?checked::ExprId!BodyError {
+    if lit.variant != null || lit.fields.count != 0 || lit.rest != null {
+        w.refused = "a struct literal with fields"
         return BodyError.OutsideSlice
     }
-    let value: checked::ExprId = out->add_expr(
+    let written: String = lit.type_name.text(src)
+    for decl in held_types {
+        if src.spelling(decl.name) == written {
+            let fields: checked::ExprRun = out->add_items([])
+            let at: checked::Loc = w.loc(src, span.start)
+            return out->add_expr(
+                checked::Expr{
+                    type: decl.type,
+                    kind: checked::ExprKind.StructLit{
+                        fields: fields,
+                        loc: at,
+                        view: false,
+                        borrowed: false,
+                    },
+                    ..
+                },
+            )
+        }
+    }
+    w.refused = "a struct literal of a type with fields"
+    return BodyError.OutsideSlice
+}
+
+/// `T(x)` of an integer type `T`. A literal expression takes `T` as a
+/// `let` with the type written gives it, and nothing is converted; anything
+/// else is checked with no type wanted, then converted.
+fn (w: mut BodyWorkspace)->conversion(
+    arena: ast::Arena,
+    src: diag::Source,
+    callee: ast::Name,
+    args: ast::Run<ast::ExprRef>,
+) !BodyError {
+    let target: ?checked::Type = checked::Type.from_name(callee.text(src))
+    if target == null {
+        w.refused = "a call"
+        return BodyError.OutsideSlice
+    }
+    if !target.is_int() || args.count != 1 {
+        w.refused = "a conversion to a type other than an integer, or of other than one value"
+        return BodyError.OutsideSlice
+    }
+    let arg: ast::ExprRef = arena.operands.get(args)[0]
+    if parser::needs_context(arg, arena) {
+        w.frames->push(CheckFrame.Expr{ node: arg, hint: target, cond: false })
+        return
+    }
+    w.frames->push(CheckFrame.Convert{ at: callee.start, target: target, arg: arg })
+    w.frames->push(CheckFrame.Expr{ node: arg, hint: null, cond: false })
+}
+
+/// Whether `e` is a literal expression an operator's other side gives its
+/// type: integer and float literals joined by arithmetic, through
+/// parentheses and every operator but `!`. A query, so in any order: each
+/// right side before going down the left.
+fn literal_only(arena: ast::Arena, e: ast::ExprRef) bool {
+    var pending = List<ast::ExprRef>.from([e])
+    for {
+        let next: ?ast::ExprRef = pending->pop()
+        if next == null {
+            return true
+        }
+        let kind: ast::ExprKind = arena.expr(next).kind
+        match kind {
+            ast::ExprKind.Int, ast::ExprKind.Float => {}
+            ast::ExprKind.Paren => pending->push(kind.value)
+            ast::ExprKind.Unary => {
+                if kind.op == ast::UnaryOp.Not {
+                    return false
+                }
+                pending->push(kind.operand)
+            }
+            ast::ExprKind.Binary => {
+                if !kind.op.is_arithmetic() {
+                    return false
+                }
+                pending->push(kind.lhs)
+                pending->push(kind.rhs)
+            }
+            _ => return false
+        }
+    }
+}
+
+/// Push the turns of the binary operator `e`.
+fn (w: mut BodyWorkspace)->binary_start(
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    want: ?checked::Type,
+    diags: diag::DiagnosticList,
+) !BodyError {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Binary => {
+            let op: ast::BinOp = kind.op
+            if op == ast::BinOp.And || op == ast::BinOp.Or {
+                w->logic(arena, e)
+                return
+            }
+            if op == ast::BinOp.Default {
+                w.refused = "`??`"
+                return BodyError.OutsideSlice
+            }
+            let l_ctx: bool = literal_only(arena, kind.lhs)
+            let r_ctx: bool = literal_only(arena, kind.rhs)
+            let side: Sides
+            if l_ctx && r_ctx {
+                if op.is_comparison() {
+                    w.refused = "a comparison of two literals"
+                    return BodyError.OutsideSlice
+                }
+                side = Sides.Both
+            } else if l_ctx {
+                side = Sides.Left
+            } else if r_ctx {
+                side = Sides.Right
+            } else {
+                side = Sides.Neither
+            }
+            let pending = PendingBinary{
+                node: e,
+                op: op,
+                at: kind.op_start,
+                want: want,
+                lhs: kind.lhs,
+                rhs: kind.rhs,
+                side: side,
+                errors: diags.items.len(),
+            }
+            if side == Sides.Left {
+                // The right side gives the literal on the left its type.
+                w.frames->push(CheckFrame.Binary{ binary: pending, turn: BinaryTurn.RightFirst })
+                w.frames->push(CheckFrame.Expr{ node: kind.rhs, hint: null, cond: false })
+                return
+            }
+            let hint: ?checked::Type
+            if side == Sides.Both {
+                hint = want
+            } else {
+                hint = null
+            }
+            w.frames->push(CheckFrame.Binary{ binary: pending, turn: BinaryTurn.Left })
+            w.frames->push(CheckFrame.Expr{ node: kind.lhs, hint: hint, cond: false })
+        }
+        _ => panic("a binary turn of another expression")
+    }
+}
+
+/// `&&` or `||`: each side a condition, the left first.
+fn (w: mut BodyWorkspace)->logic(arena: ast::Arena, e: ast::ExprRef) {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Binary => {
+            let pending = PendingBinary{
+                node: e,
+                op: kind.op,
+                at: kind.op_start,
+                want: checked::BOOL,
+                lhs: kind.lhs,
+                rhs: kind.rhs,
+                side: Sides.Neither,
+                errors: 0,
+            }
+            w.frames->push(CheckFrame.Binary{ binary: pending, turn: BinaryTurn.LogicLeft })
+            w.frames->push(CheckFrame.Expr{ node: kind.lhs, hint: checked::BOOL, cond: true })
+        }
+        _ => panic("a logic turn of another expression")
+    }
+}
+
+/// Give `v` to the expression frame waiting for it. Returns the frame's own
+/// value, or null when it pushed more turns (or, for a constant, made none).
+fn (w: mut BodyWorkspace)->give(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    frame: CheckFrame,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    match frame {
+        CheckFrame.Done => {
+            return try w->done(mut out, src, arena, frame.node, frame.hint, v, mut diags)
+        }
+        CheckFrame.Unary => {
+            return try w->unary(mut out, src, arena, frame.node, frame.op, frame.at, v, mut diags)
+        }
+        CheckFrame.Convert => {
+            return try w->converted(mut out, src, frame.at, frame.target, v, mut diags)
+        }
+        CheckFrame.Binary => {
+            return try w->binary_turn(mut out, src, arena, frame.binary, frame.turn, v, mut diags)
+        }
+        CheckFrame.ConstEnd => {
+            try w->end_constant(out, src, arena, frame.k, frame.errors, v, mut diags)
+            return null
+        }
+        _ => panic("an expression value with no expression frame waiting for it")
+    }
+}
+
+/// What follows every check of a value of `e`: a typed integer step whose
+/// operands are known and overflow is the body's error; a node with no
+/// place of its own gets `e`'s; and the value must be of the hinted type.
+fn (w: mut BodyWorkspace)->done(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    hint: ?checked::Type,
+    made: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    var v: checked::ExprId = made
+    if w->int_overflow(out, src, arena, e, v, mut diags) {
+        v = w->err(mut out)
+    }
+    let row: checked::Expr = out.expr(v)
+    if row.type != checked::ERR && row.origin == null && !has_loc(row.kind) {
+        var placed: checked::Expr = row
+        placed.origin = out->add_loc(w.loc(src, arena.expr(e).start))
+        out->set_expr(v, placed)
+    }
+    try w->fits(out, v, hint)
+    return v
+}
+
+/// Whether a node of `kind` carries its own place.
+fn has_loc(kind: checked::ExprKind) bool {
+    match kind {
+        checked::ExprKind.Binary,
+        checked::ExprKind.Neg,
+        checked::ExprKind.Convert,
+        checked::ExprKind.StructLit,
+        checked::ExprKind.ArrayFilled,
+        checked::ExprKind.Format => return true
+        checked::ExprKind.Call => return kind.call.loc != null
+        _ => return false
+    }
+}
+
+/// A typed integer step in a body (`-`, or `+`, `-`, `*` or `/`) whose
+/// operands are known and whose value doesn't fit is reported here, after
+/// its operands. Constants are worked out whole where they are declared.
+fn (w: mut BodyWorkspace)->int_overflow(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if w.in_constant {
+        return false
+    }
+    let row: checked::Expr = out.expr(v)
+    if !row.type.is_int() {
+        return false
+    }
+    let written: ast::ExprKind = arena.expr(e).kind
+    match written {
+        ast::ExprKind.Unary => {
+            if written.op != ast::UnaryOp.Neg {
+                return false
+            }
+            match row.kind {
+                checked::ExprKind.Neg => {}
+                _ => return false
+            }
+        }
+        ast::ExprKind.Binary => {
+            match written.op {
+                ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div => {}
+                _ => return false
+            }
+            match row.kind {
+                checked::ExprKind.Binary => {}
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    let errors: usize = diags.items.len()
+    let step: ?Folded = w.fold->value(out, v, FoldMode.Step, src, mut diags)
+    return step == null && diags.items.len() != errors
+}
+
+/// `-`, `!` or `~` of `v`, the operand of `e`.
+fn (w: mut BodyWorkspace)->unary(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    op: ast::UnaryOp,
+    at: u32,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(v).type
+    if t == checked::ERR {
+        return w->err(mut out)
+    }
+    match op {
+        ast::UnaryOp.Neg => {
+            if !t.is_int() {
+                w.refused = "`-` of a value that isn't an integer"
+                return BodyError.OutsideSlice
+            }
+            if !t.is_signed() {
+                let name: String = number_name(t)
+                let written: ast::ExprKind = arena.expr(e).kind
+                let operand: ast::ExprRef
+                match written {
+                    ast::ExprKind.Unary => operand = written.operand
+                    _ => panic("a negation of another expression")
+                }
+                diags->add(
+                    src,
+                    at,
+                    "unsigned-negation",
+                    "`-` on ${diag::an(name)} would be wrong for every value but zero, because ${diag::an(name)} can't be negative",
+                    "convert it to a signed type first, as in `-${number_name(signed_for(t))}(${expr_text(src, arena, operand)})`",
+                )
+                return w->err(mut out)
+            }
+            return out->add_expr(
+                checked::Expr{
+                    type: t,
+                    kind: checked::ExprKind.Neg{ operand: v, loc: w.loc(src, at) },
+                    ..
+                },
+            )
+        }
+        ast::UnaryOp.Not => {
+            if t != checked::BOOL {
+                w.refused = "`!` of a value that isn't a `bool`"
+                return BodyError.OutsideSlice
+            }
+            return out->add_expr(
+                checked::Expr{ type: t, kind: checked::ExprKind.Not{ operand: v }, .. },
+            )
+        }
+        _ => {
+            if !t.is_int() {
+                w.refused = "`~` of a value that isn't an integer"
+                return BodyError.OutsideSlice
+            }
+            return out->add_expr(
+                checked::Expr{ type: t, kind: checked::ExprKind.BitNot{ operand: v }, .. },
+            )
+        }
+    }
+}
+
+/// The signed type a negation's fix converts an unsigned one to.
+fn signed_for(t: checked::Type) checked::Type {
+    if t == checked::TYPE_U8 {
+        return checked::TYPE_I16
+    }
+    if t == checked::TYPE_U16 {
+        return checked::TYPE_I32
+    }
+    if t == checked::TYPE_U32 || t == checked::TYPE_U64 {
+        return checked::TYPE_I64
+    }
+    if t == checked::USIZE {
+        return checked::ISIZE
+    }
+    return t
+}
+
+/// `target(v)`, written with the type's name at `at`. In a body, a
+/// conversion of a known value that doesn't fit is its error.
+fn (w: mut BodyWorkspace)->converted(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    at: u32,
+    target: checked::Type,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let from: checked::Type = out.expr(v).type
+    if from == checked::ERR {
+        return w->err(mut out)
+    }
+    if !from.is_int() && from != checked::BOOL {
+        w.refused = "a conversion of a value that isn't an integer or a `bool`"
+        return BodyError.OutsideSlice
+    }
+    if !w.in_constant && from.is_int() && !target.holds_all(from) {
+        let x: ?Folded = w.fold->value(out, v, FoldMode.Probe, src, mut diags)
+        if x != null && x.to_int(target, at, false, src, mut diags) == null {
+            x.to_int(target, at, true, src, mut diags)
+            return w->err(mut out)
+        }
+    }
+    return out->add_expr(
         checked::Expr{
-            type: checked::TYPE_U64,
-            kind: checked::ExprKind.Binary{ op: op, lhs: left, rhs: right, loc: w.loc(src, at) },
+            type: target,
+            kind: checked::ExprKind.Convert{ operand: v, loc: w.loc(src, at) },
             ..
         },
     )
-    try fits(out, value, want)
-    return value
+}
+
+/// Whether an operand of type `t` gives a literal on the other side of `op`
+/// its type.
+fn gives_context(op: ast::BinOp, t: checked::Type) bool {
+    if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+        return t != checked::ERR
+    }
+    return t.is_number()
+}
+
+/// The next turn of a binary operator, given `v`.
+fn (w: mut BodyWorkspace)->binary_turn(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    b: PendingBinary,
+    turn: BinaryTurn,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(v).type
+    match turn {
+        BinaryTurn.Left => {
+            if b.side == Sides.Right {
+                // A literal amount too wide is reported before it is given
+                // the type, which may not hold it either.
+                if w->wide_shift(out, src, arena, b, t, null, mut diags) {
+                    return w->err(mut out)
+                }
+                if !gives_context(b.op, t) {
+                    if t == checked::ERR {
+                        return w->err(mut out)
+                    }
+                    w.refused = "a literal beside an operand of a type that gives it none"
+                    return BodyError.OutsideSlice
+                }
+                w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.Right{ left: v } })
+                w.frames->push(CheckFrame.Expr{ node: b.rhs, hint: t, cond: false })
+                return null
+            }
+            let hint: ?checked::Type
+            if b.side == Sides.Both {
+                hint = b.want
+            } else {
+                hint = null
+            }
+            w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.Right{ left: v } })
+            w.frames->push(CheckFrame.Expr{ node: b.rhs, hint: hint, cond: false })
+            return null
+        }
+        BinaryTurn.RightFirst => {
+            if !gives_context(b.op, t) {
+                if t == checked::ERR {
+                    return w->err(mut out)
+                }
+                w.refused = "a literal beside an operand of a type that gives it none"
+                return BodyError.OutsideSlice
+            }
+            w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.LeftAfter{ right: v } })
+            w.frames->push(CheckFrame.Expr{ node: b.lhs, hint: t, cond: false })
+            return null
+        }
+        BinaryTurn.Right => return try w->operator(mut out, src, arena, b, turn.left, v, mut diags)
+        BinaryTurn.LeftAfter => {
+            return try w->operator(mut out, src, arena, b, v, turn.right, mut diags)
+        }
+        BinaryTurn.LogicLeft => {
+            w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.LogicRight{ left: v } })
+            w.frames->push(CheckFrame.Expr{ node: b.rhs, hint: checked::BOOL, cond: true })
+            return null
+        }
+        BinaryTurn.LogicRight => {
+            let lt: checked::Type = out.expr(turn.left).type
+            if (
+                (lt != checked::ERR && lt != checked::BOOL)
+                || (t != checked::ERR && t != checked::BOOL)
+            ) {
+                w.refused = "an operand of `&&` or `||` that isn't a `bool`"
+                return BodyError.OutsideSlice
+            }
+            if lt == checked::ERR || t == checked::ERR {
+                return w->err(mut out)
+            }
+            return out->add_expr(
+                checked::Expr{
+                    type: checked::BOOL,
+                    kind: checked::ExprKind.Binary{
+                        op: b.op,
+                        lhs: turn.left,
+                        rhs: v,
+                        loc: w.loc(src, b.at),
+                    },
+                    ..
+                },
+            )
+        }
+    }
+}
+
+/// An operator whose operands are both checked: the checks of its operands'
+/// types, then of what is known of their values.
+fn (w: mut BodyWorkspace)->operator(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    b: PendingBinary,
+    left: checked::ExprId,
+    right: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let lt: checked::Type = out.expr(left).type
+    let rt: checked::Type = out.expr(right).type
+    let op: ast::BinOp = b.op
+    let equality: bool = op == ast::BinOp.Eq || op == ast::BinOp.Ne
+    // One error per operator, the left side's first.
+    for t in [lt, rt] {
+        if t != checked::ERR && !t.is_int() && !(equality && t == checked::BOOL) {
+            w.refused = "an operand of a type the operator doesn't take here"
+            return BodyError.OutsideSlice
+        }
+    }
+    if lt == checked::ERR || rt == checked::ERR {
+        return w->err(mut out)
+    }
+    if lt != rt {
+        w.refused = "operands of two types"
+        return BodyError.OutsideSlice
+    }
+    if w->wide_shift(out, src, arena, b, lt, right, mut diags) {
+        return w->err(mut out)
+    }
+    if w->zero_divisor(out, src, arena, b, right, mut diags) {
+        return w->err(mut out)
+    }
+    if op.is_comparison() && diags.items.len() == b.errors {
+        if try w->fixed_comparison(out, src, arena, b, left, right, mut diags) {
+            return w->err(mut out)
+        }
+    }
+    let result: checked::Type
+    if op.is_arithmetic() {
+        result = lt
+    } else {
+        result = checked::BOOL
+    }
+    return out->add_expr(
+        checked::Expr{
+            type: result,
+            kind: checked::ExprKind.Binary{ op: op, lhs: left, rhs: right, loc: w.loc(src, b.at) },
+            ..
+        },
+    )
+}
+
+/// The integer literal a shift amount writes, through parentheses and `-`.
+struct Amount {
+    magnitude: u64,
+    negative: bool,
+}
+
+fn shift_literal(arena: ast::Arena, e: ast::ExprRef) ?Amount {
+    var flip: bool = false
+    var x: ast::ExprRef = e.strip_parens(arena)
+    for {
+        let kind: ast::ExprKind = arena.expr(x).kind
+        match kind {
+            ast::ExprKind.Int => {
+                var negative: bool = kind.negative
+                if flip {
+                    negative = !negative && kind.magnitude != 0
+                }
+                return Amount{ magnitude: kind.magnitude, negative: negative }
+            }
+            ast::ExprKind.Unary => {
+                if kind.op != ast::UnaryOp.Neg {
+                    return null
+                }
+                // `-(-(1))` is left to the operand's own reading.
+                if flip {
+                    return null
+                }
+                flip = true
+                x = kind.operand.strip_parens(arena)
+            }
+            _ => return null
+        }
+    }
+}
+
+/// Reports a known shift amount outside the width of `t`. A literal can be
+/// checked before the right side is typed. In a body, a known amount proves
+/// the failure whatever the shifted value. Returns whether it reported.
+fn (w: mut BodyWorkspace)->wide_shift(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    b: PendingBinary,
+    t: checked::Type,
+    rhs: ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if b.op != ast::BinOp.Shl && b.op != ast::BinOp.Shr {
+        return false
+    }
+    if !t.is_int() {
+        return false
+    }
+    let literal: ?Amount = shift_literal(arena, b.rhs)
+    let amount: Amount
+    if literal != null {
+        amount = literal
+    } else {
+        if rhs == null || w.in_constant || out.expr(rhs).type != t {
+            return false
+        }
+        let n: ?Exact = w->known_int(out, rhs, src, mut diags)
+        if n == null {
+            return false
+        }
+        amount = Amount{ magnitude: n.lo, negative: n.negative }
+    }
+    let width = u64(t.bits())
+    if !amount.negative && amount.magnitude < width {
+        return false
+    }
+    let x: String = source_of(src, arena, b.lhs)
+    let r: ast::Expr = arena.expr(b.rhs)
+    let name: String = number_name(t)
+    let symbol: String = b.op.symbol()
+    if amount.negative {
+        let other: String
+        if b.op == ast::BinOp.Shl {
+            other = ">>"
+        } else {
+            other = "<<"
+        }
+        let by: String
+        if literal != null {
+            by = "`${source_of(src, arena, b.rhs)}`"
+        } else {
+            by = "`${source_of(src, arena, b.rhs)}`, which is -${amount.magnitude}"
+        }
+        let fix: String
+        if literal != null || amount.magnitude < width {
+            fix = "shift the other way, as in `${x} ${other} ${amount.magnitude}`"
+        } else {
+            fix = "use an amount from 0 to ${width - 1}"
+        }
+        diags->add(
+            src,
+            r.start,
+            "shift-amount",
+            "`${symbol}` shifts by ${by}, and an amount can't be negative",
+            own fix,
+        )
+        return true
+    }
+    // Only `<<` keeps bits in a wider copy: `>>` by the width shifts out every
+    // bit whatever the type.
+    let can_widen: bool
+    if literal != null {
+        can_widen = amount.magnitude < 64
+    } else {
+        can_widen = amount.magnitude <= 64 - width
+    }
+    let fix: String
+    if b.op == ast::BinOp.Shl && can_widen {
+        let first: String
+        if literal != null {
+            first = "${diag::an(name)} shifts by 0 to ${width - 1}; to keep the bits shifted out, shift a wider copy"
+        } else {
+            first = "use an amount from 0 to ${width - 1}, or shift a wider copy to keep the shifted bits"
+        }
+        let wide: String
+        if t.is_signed() {
+            wide = "i64"
+        } else {
+            wide = "u64"
+        }
+        fix = "${first}, as in `let wide = ${wide}(${expr_text(src, arena, b.lhs)}) << ${amount.magnitude}`"
+    } else if literal != null {
+        fix = "${diag::an(name)} shifts by 0 to ${width - 1}: shift by less"
+    } else {
+        fix = "use an amount from 0 to ${width - 1}"
+    }
+    diags->add(
+        src,
+        b.at,
+        "shift-amount",
+        "`${symbol}` shifts ${diag::an(name)} by ${amount.magnitude}, its width or more, which fails a check every time",
+        own fix,
+    )
+    return true
+}
+
+/// The value of an integer operand in a body, where its operands alone
+/// give it: not a local's or a call's.
+fn (w: mut BodyWorkspace)->known_int(
+    out: checked::Bodies,
+    v: checked::ExprId,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) ?Exact {
+    let x: ?Folded = w.fold->value(out, v, FoldMode.Known, src, mut diags)
+    if x == null {
+        return null
+    }
+    match x {
+        Folded.Int => return x.value
+        _ => return null
+    }
+}
+
+/// `/` and `%` by a divisor known to be zero, whatever the dividend.
+fn (w: mut BodyWorkspace)->zero_divisor(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    b: PendingBinary,
+    rhs: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if b.op != ast::BinOp.Div && b.op != ast::BinOp.Rem {
+        return false
+    }
+    if !out.expr(rhs).type.is_int() || w.in_constant {
+        return false
+    }
+    let n: ?Exact = w->known_int(out, rhs, src, mut diags)
+    if n == null || !n.is_zero() {
+        return false
+    }
+    let does: String
+    if b.op == ast::BinOp.Div {
+        does = "divides"
+    } else {
+        does = "takes the remainder"
+    }
+    diags->add(
+        src,
+        arena.expr(b.rhs).start,
+        "constant-range",
+        "`${source_of(src, arena, b.rhs)}` is zero, so `${b.op.symbol()}` always ${does} by zero",
+        "use a nonzero divisor",
+    )
+    return true
+}
+
+enum OperandUse implements std::Equality {
+    Constant,
+    Binding,
+    Evaluation,
+}
+
+/// What replacing an operand would drop: a literal nothing, a local's read
+/// its use, anything else an evaluation. A conversion of a literal is read
+/// through, however deeply nested.
+fn operand_use(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+) OperandUse {
+    let row: checked::Expr = out.expr(v)
+    var literal: bool = false
+    match row.kind {
+        checked::ExprKind.Int, checked::ExprKind.Float => literal = true
+        _ => {}
+    }
+    var x: ast::ExprRef = e
+    for {
+        let kind: ast::ExprKind = arena.expr(x.strip_parens(arena)).kind
+        match kind {
+            ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Char => return OperandUse.Constant
+            ast::ExprKind.Name => {
+                if literal {
+                    return OperandUse.Constant
+                }
+                match row.kind {
+                    checked::ExprKind.Local => return OperandUse.Binding
+                    _ => return OperandUse.Evaluation
+                }
+            }
+            ast::ExprKind.Call => {
+                let args: []ast::ExprRef = arena.operands.get(kind.args)
+                if (
+                    literal
+                    && args.len() == 1
+                    && checked::Type.from_name(kind.callee.text(src)) != null
+                ) {
+                    x = args[0]
+                    continue
+                }
+                return OperandUse.Evaluation
+            }
+            _ => return OperandUse.Evaluation
+        }
+    }
+}
+
+/// An ordered comparison that an integer type's bound fixes, as `a >= 0` of
+/// an unsigned `a`. Returns whether it reported one.
+fn (w: mut BodyWorkspace)->fixed_comparison(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    b: PendingBinary,
+    left: checked::ExprId,
+    right: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let op: ast::BinOp = b.op
+    if op != ast::BinOp.Lt && op != ast::BinOp.Le && op != ast::BinOp.Gt && op != ast::BinOp.Ge {
+        return false
+    }
+    let inclusive: bool = op == ast::BinOp.Le || op == ast::BinOp.Ge
+    let sides: [2]ast::ExprRef = [b.lhs, b.rhs]
+    let values: [2]checked::ExprId = [left, right]
+    for i in 0..<2 {
+        let row: checked::Expr = out.expr(values[i])
+        let lower: bool
+        match row.kind {
+            checked::ExprKind.Int => {
+                if !row.type.is_int() {
+                    continue
+                }
+                let n: Exact = Exact.of_bits(row.kind.value)
+                if n == Exact.of_bound(row.type.min()) {
+                    lower = true
+                } else if n == Exact.of_bound(row.type.max()) {
+                    lower = false
+                } else {
+                    continue
+                }
+            }
+            _ => continue
+        }
+        // With the bound on the left, `MAX < x` and `MIN > x` are false and
+        // `MIN <= x` and `MAX >= x` true; on the right, the other way.
+        let lesser: bool
+        if i == 0 {
+            lesser = op == ast::BinOp.Lt || op == ast::BinOp.Le
+        } else {
+            lesser = op == ast::BinOp.Gt || op == ast::BinOp.Ge
+        }
+        if lower != (lesser == inclusive) {
+            continue
+        }
+        let which: String
+        if lower {
+            which = "least"
+        } else {
+            which = "greatest"
+        }
+        let result: String = "${inclusive}"
+        let message: String = "`${expr_text(src, arena, b.node)}` is always ${result}, since `${expr_text(src, arena, sides[i])}` is the ${which} value of `${number_name(row.type)}`"
+        let l: OperandUse = operand_use(out, src, arena, b.lhs, left)
+        let r: OperandUse = operand_use(out, src, arena, b.rhs, right)
+        if l == OperandUse.Evaluation || r == OperandUse.Evaluation {
+            diags->add(
+                src,
+                b.at,
+                "fixed-comparison",
+                own message,
+                "change what the test checks, or keep evaluating both operands in order and use `${result}` as the answer",
+            )
+        } else if l == OperandUse.Binding || r == OperandUse.Binding {
+            diags->add(
+                src,
+                b.at,
+                "fixed-comparison",
+                own message,
+                "change what the test checks, or write `${result}` in its place; if a name goes unused, keep any calls or checks that gave it its value",
+            )
+        } else {
+            w.refused = "a comparison of constants a bound fixes, whose edit isn't ported"
+            return BodyError.OutsideSlice
+        }
+        return true
+    }
+    return false
+}
+
+/// The source of `e` as written.
+fn source_of(src: diag::Source, arena: ast::Arena, e: ast::ExprRef) String {
+    let node: ast::Expr = arena.expr(e)
+    return src.text[usize(node.start)..<usize(node.end)].clone()
+}
+
+/// The source of `e` for a message, without one pair of parentheses round it.
+fn expr_text(src: diag::Source, arena: ast::Arena, e: ast::ExprRef) String {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Paren => return source_of(src, arena, kind.value)
+        _ => return source_of(src, arena, e)
+    }
 }
 
 /// A value that already failed fits any hint.
-fn fits(out: checked::Bodies, value: checked::ExprId, hint: ?checked::Type) !BodyError {
+fn (w: mut BodyWorkspace)->fits(
+    out: checked::Bodies,
+    value: checked::ExprId,
+    hint: ?checked::Type,
+) !BodyError {
     let ty: checked::Type = out.expr(value).type
     if hint != null && ty != checked::ERR && ty != hint {
+        w.refused = "a value of a type other than the one its place takes"
         return BodyError.OutsideSlice
     }
 }
 
 /// A local, innermost first, then a constant of the file. An unknown name is
-/// reported, and null.
+/// reported, and the body's error.
 fn (w: mut BodyWorkspace)->check_name(
     out: mut checked::Bodies,
     src: diag::Source,
-    constants: Map<String, Constant>,
+    arena: ast::Arena,
+    e: ast::ExprRef,
     spelling: diag::Spelling,
     span: checked::Span,
     diags: mut diag::DiagnosticList,
@@ -195,29 +1179,58 @@ fn (w: mut BodyWorkspace)->check_name(
             },
         )
     }
-    let c: ?Constant = constants.get(name)
-    if c != null {
-        if c.type != checked::TYPE_U64 {
-            return BodyError.OutsideSlice
+    let k: ?u32 = w.constants.find(name)
+    if k != null {
+        match w.constants.rows[usize(k)].state {
+            ConstState.Unchecked => {
+                // A constant's value meets one not worked out yet: it is
+                // worked out first, then read.
+                w.frames->push(CheckFrame.ConstRead{ node: e, k: k })
+                try w->begin_constant(src, arena, k, mut diags)
+                return null
+            }
+            ConstState.Checking => {
+                w.constant_cycle(src, k, span.start, mut diags)
+                return w->err(mut out)
+            }
+            _ => return try w->constant_value(mut out, src, k)
         }
-        return out->add_expr(
-            checked::Expr{
-                type: c.type,
-                kind: checked::ExprKind.Int{ value: checked::Int128.of_u64(c.bits) },
-                origin: out->add_loc(w.loc(src, span.start)),
-                ..
-            },
-        )
     }
-    try w.unknown_name(src, constants, name, span.start, false, mut diags)
-    return null
+    if w.in_constant {
+        w.refused = "a constant's value naming no constant"
+        return BodyError.OutsideSlice
+    }
+    try w.unknown_name(src, name, span.start, false, mut diags)
+    return w->err(mut out)
+}
+
+/// The value of constant `k`, worked out already, as the literal it stands for.
+fn (w: mut BodyWorkspace)->constant_value(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    k: u32,
+) ?checked::ExprId!BodyError {
+    let c: Constant = w.constants.rows[usize(k)]
+    if c.state == ConstState.Refused {
+        w.refused = "a read of the constant `${src.spelling(c.name.spelling)}`, which is outside the slice (${c.why})"
+        return BodyError.OutsideSlice
+    }
+    if c.type == checked::ERR {
+        return w->err(mut out)
+    }
+    let kind: checked::ExprKind
+    if c.type == checked::BOOL {
+        kind = checked::ExprKind.Bool{ value: c.value.low != 0 }
+    } else {
+        kind = checked::ExprKind.Int{ value: c.value }
+    }
+    return out->add_expr(checked::Expr{ type: c.type, kind: kind, .. })
 }
 
 /// Report a name not declared here. If a block that has ended declared it,
 /// say so. `writes`: the name is assigned, so its fix declares a `var`.
 fn (w: BodyWorkspace).unknown_name(
     src: diag::Source,
-    constants: Map<String, Constant>,
     name: String,
     at: u32,
     writes: bool,
@@ -245,7 +1258,7 @@ fn (w: BodyWorkspace).unknown_name(
     }
     let message: String = "there is no `${name}` here"
     let spelled: String = ascii::upper(name)
-    if constants.contains(spelled) {
+    if w.constants.find(spelled) != null {
         let edit = diag::Piece{ start: at, end: at + u32(name.len()), text: spelled.clone(), .. }
         let pieces: List<diag::Piece> = List<diag::Piece>.from([own edit])
         diags->add_edit(

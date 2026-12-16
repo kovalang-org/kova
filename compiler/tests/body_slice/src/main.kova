@@ -63,19 +63,6 @@ fn exists(path: String, io: std::Io) bool!std::IoError {
     return try fs::stat(path, io) != null
 }
 
-fn int_constant(file: ast::File, value: ast::ExprRef) ?u64 {
-    let node: ast::Expr = file.arena.expr(value)
-    match node.kind {
-        ast::ExprKind.Int => {
-            if !node.kind.negative {
-                return node.kind.magnitude
-            }
-        }
-        _ => {}
-    }
-    return null
-}
-
 /// The recorded inputs a lowering needs beyond the checked body.
 struct Recorded {
     image: seam::ImageRow,
@@ -100,8 +87,9 @@ struct Checked {
     result: ?checked::Type,
     span: checked::Span,
     fate: Fate,
-    /// The check's deepest frame stack, local count and sealing stack.
-    peaks: [3]usize = [0, 0, 0],
+    /// The check's deepest frame stack, local count, sealing stack and
+    /// fold stack.
+    peaks: [4]usize = [0, 0, 0, 0],
 }
 
 /// Run check `check` recorded in `dir` over every function of its file, and
@@ -168,7 +156,6 @@ fn one(
     } else {
         plan_inputs = null
     }
-    var constants = Map<String, checker::Constant>.new()
     var held = List<checker::HeldType>.new()
     var functions = Map<String, u32>.new()
     var callees = Map<String, checker::Callee>.new()
@@ -208,21 +195,6 @@ fn one(
                     }
                 }
             }
-            ast::Decl.Const => {
-                let type_name: ?ast::Name = d.value.type_name
-                let bits: ?u64 = int_constant(file, d.value.value)
-                if type_name != null && bits != null {
-                    let ty: ?checked::Type = checked::Type.from_name(
-                        src.spelling(type_name.spelling),
-                    )
-                    if ty != null {
-                        constants->put(
-                            src.spelling(d.value.name.spelling).clone(),
-                            checker::Constant{ name: d.value.name.spelling, type: ty, bits: bits },
-                        )
-                    }
-                }
-            }
             ast::Decl.Struct => {
                 let spelled: String = src.spelling(d.value.name.spelling)
                 for k, type_name in decls.types {
@@ -242,11 +214,25 @@ fn one(
             _ => {}
         }
     }
+    // The file's constants are worked out first, in declaration order. The
+    // first check of a refused build stops at their errors, before any body.
+    let refused_constants: List<String> = workspace->check_constants(
+        mut bodies,
+        src,
+        file,
+        functions,
+        mut diagnostics,
+    )
+    let constants_erred: bool = diagnostics.items.len() != 0
+    try stdout::print(
+        "${dir} check ${check}: constants worked out, ${refused_constants.len()} outside the slice [${join(refused_constants)}], ${diagnostics.items.len()} diagnostics\n",
+        io,
+    )
     // Every function, joined to its recorded signature by the name's offset,
     // in declaration order. The first check of a refused build stops at the
     // first body with an error.
     var checked_fns = List<Checked>.new()
-    var erred: bool = false
+    var erred: bool = constants_erred
     var published: u32 = 0
     var skipped: u32 = 0
     var deepest: usize = 0
@@ -264,6 +250,12 @@ fn one(
             _ => continue
         }
         if erred && check == 0 {
+            if constants_erred {
+                try stdout::print(
+                    "${dir} check ${check}: no body checked: the check stops at its constants' errors\n",
+                    io,
+                )
+            }
             break
         }
         let sig: ?seam::SignatureRow = signature(decls, name_at)
@@ -301,7 +293,6 @@ fn one(
             name: name.clone(),
             params: params.clone(),
             result: sig.result,
-            constants: constants.clone(),
             empty_held_types: held.clone(),
             functions: functions.clone(),
             callees: callees.clone(),
@@ -317,7 +308,7 @@ fn one(
         )
         let fate: Fate
         if outcome.error != null {
-            fate = Fate.Skipped{ why: "outside the slice" }
+            fate = Fate.Skipped{ why: "outside the slice: ${workspace.refused}" }
             skipped += 1
         } else {
             match outcome {
@@ -333,7 +324,7 @@ fn one(
                 }
             }
         }
-        let peaks: [3]usize = workspace.peak_resume_rows()
+        let peaks: [4]usize = workspace.peak_resume_rows()
         if peaks[0] > deepest {
             deepest = peaks[0]
         }
@@ -424,6 +415,17 @@ fn one(
         io,
     )
     return failures
+}
+
+fn join(parts: []String) String {
+    var out = ""
+    for p in parts {
+        if out.len() != 0 {
+            out->append(", ")
+        }
+        out->append(p)
+    }
+    return out
 }
 
 fn skip_reasons(fns: []Checked) String {
@@ -525,8 +527,28 @@ fn graphs(
         }
         let result: ?checked::Type = f.result
         var lanes = List<core::Lane>.new()
+        var passed: bool = true
         for param in f.params {
-            lanes->push(scalar_lane(param))
+            let lane: ?core::Lane = scalar_lane(param)
+            if lane == null {
+                passed = false
+            } else {
+                lanes->push(lane)
+            }
+        }
+        let result_lane: ?core::Lane
+        if result != null {
+            result_lane = scalar_lane(result)
+        } else {
+            result_lane = core::WORD
+        }
+        if !passed || result_lane == null {
+            // Lowering passes only `u64` and `bool` values yet.
+            if unsupported.len() != 0 {
+                unsupported->append(", ")
+            }
+            unsupported->append(f.name)
+            continue
         }
         // The ordinary convention passes the caller's site after the formals.
         lanes->push(core::Lane.Ptr)
@@ -535,12 +557,6 @@ fn graphs(
             trace_name = f.name.clone()
         } else {
             trace_name = null
-        }
-        let result_lane: core::Lane
-        if result != null {
-            result_lane = scalar_lane(result)
-        } else {
-            result_lane = core::WORD
         }
         let plan = core::BodyPlan{
             inputs: own lanes,
@@ -577,7 +593,7 @@ fn graphs(
         )
         let graph: core::Graph = lower.verified_graph()
         try stdout::print(
-            "${dir}: ${f.name} lowered, occurrences=${facts.occurrences.count} blocks=${graph.block_rows().len()} insts=${graph.inst_rows().len()} check=${f.peaks[0]} seal=${f.peaks[2]} lower=${lower.peak_resume_rows()}\n",
+            "${dir}: ${f.name} lowered, occurrences=${facts.occurrences.count} blocks=${graph.block_rows().len()} insts=${graph.inst_rows().len()} check=${f.peaks[0]} fold=${f.peaks[3]} seal=${f.peaks[2]} lower=${lower.peak_resume_rows()}\n",
             io,
         )
         if !receipt {
@@ -921,14 +937,16 @@ fn graph_row(index: String, key: String) ?u32 {
     return null
 }
 
-fn scalar_lane(ty: checked::Type) core::Lane {
+/// The lane lowering passes a value of `ty` in; null for a type whose
+/// lowering is not ported.
+fn scalar_lane(ty: checked::Type) ?core::Lane {
     if ty == checked::TYPE_U64 {
         return core::WORD
     }
     if ty == checked::BOOL {
         return core::Lane.Bool
     }
-    panic("this slice passes only u64 and bool")
+    return null
 }
 
 fn signature(decls: seam::Declarations, name_at: u32) ?seam::SignatureRow {

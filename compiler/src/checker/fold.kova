@@ -1,0 +1,1305 @@
+//! Constant evaluation: the values a constant's operators and conversions
+//! work out to, each step checked as the program would check it at run time.
+//!
+//! Three walks share it. A declared constant is worked out whole, each step's
+//! error reported. A body's integer step is worked out when it is checked,
+//! its operands silently and remembered for the steps above them, so only the
+//! step itself reports. And arithmetic on integer literals alone, as
+//! `200 + 100`, is worked out over the syntax in the type it is given. Each
+//! walk keeps its pending steps on a frame stack, not the native stack, so a
+//! value nests as deep as it is written.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::work
+
+/// An integer as a step works it out: a sign and a magnitude below 2^128.
+/// Every step of a checked integer type meets operands of at most 64 bits,
+/// whose sum, difference and product fit; a product past 2^128 in literal
+/// arithmetic worked out exactly fits no type, which is all it is asked.
+/// Zero is never negative, so equal values are equal rows.
+pub struct Exact implements std::Equality, std::Order {
+    negative: bool = false,
+    hi: u64 = 0,
+    lo: u64 = 0,
+}
+
+const LOW32: u64 = 0xffffffff
+
+fn Exact.signed(hi: u64, lo: u64, negative: bool) Exact {
+    return Exact{ negative: negative && (hi != 0 || lo != 0), hi: hi, lo: lo }
+}
+
+fn Exact.magnitude(hi: u64, lo: u64) Exact {
+    return Exact{ hi: hi, lo: lo, .. }
+}
+
+pub fn Exact.of_u64(v: u64) Exact {
+    return Exact{ lo: v, .. }
+}
+
+pub fn Exact.of_bound(b: checked::IntBound) Exact {
+    return Exact.signed(0, b.magnitude, b.negative)
+}
+
+/// A literal as written: its magnitude and sign.
+pub fn Exact.literal(magnitude: u64, negative: bool) Exact {
+    return Exact.signed(0, magnitude, negative)
+}
+
+/// The value of two's complement bits, as a checked integer holds them.
+pub fn Exact.of_bits(v: checked::Int128) Exact {
+    if (v.high >> 63) == 0 {
+        return Exact.magnitude(v.high, v.low)
+    }
+    let lo: u64 = ~v.low +% 1
+    return Exact{ negative: true, hi: ~v.high +% u64(lo == 0), lo: lo }
+}
+
+/// Two's complement bits, as a checked integer holds them.
+pub fn (x: Exact).bits() checked::Int128 {
+    if !x.negative {
+        return checked::Int128{ low: x.lo, high: x.hi }
+    }
+    let low: u64 = ~x.lo +% 1
+    return checked::Int128{ low: low, high: ~x.hi +% u64(low == 0) }
+}
+
+pub fn (x: Exact).is_zero() bool {
+    return x.hi == 0 && x.lo == 0
+}
+
+fn (a: Exact).magnitude_below(b: Exact) bool {
+    if a.hi != b.hi {
+        return a.hi < b.hi
+    }
+    return a.lo < b.lo
+}
+
+pub fn (a: Exact) < (b: Exact) bool {
+    if a.negative != b.negative {
+        return a.negative
+    }
+    if a.negative {
+        return b.magnitude_below(a)
+    }
+    return a.magnitude_below(b)
+}
+
+pub fn -(x: Exact) Exact {
+    return Exact.signed(x.hi, x.lo, !x.negative)
+}
+
+/// The sum of the magnitudes of `a` and `b`, with sign `negative`; null past
+/// 2^128.
+fn (a: Exact).magnitude_plus(b: Exact, negative: bool) ?Exact {
+    let lo: u64 = a.lo +% b.lo
+    let carry: u64 = u64(lo < a.lo)
+    if a.hi > u64.MAX - b.hi || (a.hi + b.hi == u64.MAX && carry == 1) {
+        return null
+    }
+    return Exact.signed(a.hi + b.hi + carry, lo, negative)
+}
+
+/// The magnitude of `a` less that of `b`, not above it, with sign `negative`.
+fn (a: Exact).magnitude_minus(b: Exact, negative: bool) Exact {
+    let borrow: u64 = u64(a.lo < b.lo)
+    return Exact.signed(a.hi - b.hi - borrow, a.lo -% b.lo, negative)
+}
+
+/// `a + b`, null past 2^128.
+pub fn (a: Exact).plus(b: Exact) ?Exact {
+    if a.negative == b.negative {
+        return a.magnitude_plus(b, a.negative)
+    }
+    if a.magnitude_below(b) {
+        return b.magnitude_minus(a, b.negative)
+    }
+    return a.magnitude_minus(b, a.negative)
+}
+
+/// `a * b`, null past 2^128: schoolbook on 32-bit limbs, whose partial sums
+/// each fit a word.
+pub fn (a: Exact).times(b: Exact) ?Exact {
+    let x: [4]u64 = [a.lo & LOW32, a.lo >> 32, a.hi & LOW32, a.hi >> 32]
+    let y: [4]u64 = [b.lo & LOW32, b.lo >> 32, b.hi & LOW32, b.hi >> 32]
+    var r = [8]u64.filled(0)
+    for i in 0..<4 {
+        var carry: u64 = 0
+        for j in 0..<4 {
+            let t: u64 = r[i + j] + x[i] * y[j] + carry
+            r[i + j] = t & LOW32
+            carry = t >> 32
+        }
+        r[i + 4] = carry
+    }
+    if (r[4] | r[5] | r[6] | r[7]) != 0 {
+        return null
+    }
+    return Exact.signed(r[2] | (r[3] << 32), r[0] | (r[1] << 32), a.negative != b.negative)
+}
+
+/// `a + b` of operands no step lets past 2^128.
+pub fn (a: Exact) + (b: Exact) Exact {
+    let v: ?Exact = a.plus(b)
+    if v == null {
+        panic("a constant step past 2^128")
+    }
+    return v
+}
+
+pub fn (a: Exact) - (b: Exact) Exact {
+    return a + -b
+}
+
+pub fn (a: Exact) * (b: Exact) Exact {
+    let v: ?Exact = a.times(b)
+    if v == null {
+        panic("a constant step past 2^128")
+    }
+    return v
+}
+
+fn (x: Exact).bit(i: u64) u64 {
+    if i >= 64 {
+        return (x.hi >> (i - 64)) & 1
+    }
+    return (x.lo >> i) & 1
+}
+
+/// The quotient and remainder of the magnitudes of `n` and `d`, `d` not
+/// zero, one bit at a time.
+fn (n: Exact).divided(d: Exact) [2]Exact {
+    var qh: u64 = 0
+    var ql: u64 = 0
+    var rh: u64 = 0
+    var rl: u64 = 0
+    var i: u64 = 128
+    for i > 0 {
+        i -= 1
+        // A remainder that shifts past 2^128 is above any divisor.
+        let over: bool = (rh >> 63) != 0
+        rh = (rh << 1) | (rl >> 63)
+        rl = (rl << 1) | n.bit(i)
+        if over || !Exact.magnitude(rh, rl).magnitude_below(d) {
+            let borrow: u64 = u64(rl < d.lo)
+            rl = rl -% d.lo
+            rh = rh -% d.hi -% borrow
+            if i >= 64 {
+                qh = qh | (u64(1) << (i - 64))
+            } else {
+                ql = ql | (u64(1) << i)
+            }
+        }
+    }
+    return [Exact.magnitude(qh, ql), Exact.magnitude(rh, rl)]
+}
+
+/// `a / b` rounded toward zero, `b` not zero.
+pub fn (a: Exact).quotient(b: Exact) Exact {
+    let q: Exact = a.divided(b)[0]
+    return Exact.signed(q.hi, q.lo, a.negative != b.negative)
+}
+
+/// The remainder of `a / b`, of `a`'s sign, `b` not zero.
+pub fn (a: Exact).remainder(b: Exact) Exact {
+    let r: Exact = a.divided(b)[1]
+    return Exact.signed(r.hi, r.lo, a.negative)
+}
+
+/// `a << k` for `k` below 128, null past 2^128.
+pub fn (a: Exact).shifted_left(k: u64) ?Exact {
+    if k == 0 {
+        return a
+    }
+    if k >= 64 {
+        if a.hi != 0 || (k > 64 && (a.lo >> (128 - k)) != 0) {
+            return null
+        }
+        return Exact.signed(a.lo << (k - 64), 0, a.negative)
+    }
+    if (a.hi >> (64 - k)) != 0 {
+        return null
+    }
+    return Exact.signed((a.hi << k) | (a.lo >> (64 - k)), a.lo << k, a.negative)
+}
+
+/// `a >> k` for `k` below 128, rounded down as an arithmetic shift does.
+pub fn (a: Exact).shifted_right(k: u64) Exact {
+    if k == 0 {
+        return a
+    }
+    let hi: u64
+    let lo: u64
+    let lost: bool
+    if k >= 64 {
+        hi = 0
+        lo = a.hi >> (k - 64)
+        lost = a.lo != 0 || (k > 64 && (a.hi & ((u64(1) << (k - 64)) - 1)) != 0)
+    } else {
+        hi = a.hi >> k
+        lo = (a.lo >> k) | (a.hi << (64 - k))
+        lost = (a.lo & ((u64(1) << k) - 1)) != 0
+    }
+    if a.negative && lost {
+        let up: Exact = Exact.magnitude(hi, lo) + Exact.of_u64(1)
+        return Exact.signed(up.hi, up.lo, true)
+    }
+    return Exact.signed(hi, lo, a.negative)
+}
+
+/// `&`, `|` and `^` on two's complement bits.
+pub fn (a: Exact).bitwise(op: ast::BinOp, b: Exact) Exact {
+    let x: checked::Int128 = a.bits()
+    let y: checked::Int128 = b.bits()
+    match op {
+        ast::BinOp.BitAnd => {
+            return Exact.of_bits(checked::Int128{ low: x.low & y.low, high: x.high & y.high })
+        }
+        ast::BinOp.BitOr => {
+            return Exact.of_bits(checked::Int128{ low: x.low | y.low, high: x.high | y.high })
+        }
+        _ => return Exact.of_bits(checked::Int128{ low: x.low ^ y.low, high: x.high ^ y.high })
+    }
+}
+
+/// Whether integer type `t` holds `x`.
+pub fn (x: Exact).fits(t: checked::Type) bool {
+    return !(x < Exact.of_bound(t.min())) && !(Exact.of_bound(t.max()) < x)
+}
+
+/// `x` wrapped into integer type `t`: its low bits, read in `t`.
+pub fn (x: Exact).wrapped_to(t: checked::Type) Exact {
+    let w = u64(t.bits())
+    let mask: u64
+    if w < 64 {
+        mask = (u64(1) << w) - 1
+    } else {
+        mask = u64.MAX
+    }
+    let v: u64 = x.bits().low & mask
+    if t.is_signed() && ((v >> (w - 1)) & 1) == 1 {
+        return Exact.signed(0, (0 -% v) & mask, true)
+    }
+    return Exact.of_u64(v)
+}
+
+/// The decimal digits, after `-` for a negative value.
+pub fn (x: Exact).text() String {
+    if x.is_zero() {
+        return "0"
+    }
+    var digits = List<u8>.new()
+    var rest: Exact = Exact.magnitude(x.hi, x.lo)
+    let ten: Exact = Exact.of_u64(10)
+    for !rest.is_zero() {
+        let parts: [2]Exact = rest.divided(ten)
+        digits->push(u8('0') + u8(parts[1].lo))
+        rest = parts[0]
+    }
+    var out = ""
+    if x.negative {
+        out->append("-")
+    }
+    var i: usize = digits.len()
+    for i > 0 {
+        i -= 1
+        out->push(digits[i])
+    }
+    return out
+}
+
+/// The written name of a built-in type, as a message spells it.
+pub fn number_name(t: checked::Type) String {
+    let name: ?String = builtin_name(t)
+    if name == null {
+        panic("a number's message names a type with no built-in name")
+    }
+    return name
+}
+
+/// The narrowest integer type at least as wide as `t` that holds `lo` to
+/// `hi`, preferring `t`'s signedness unless `lo` is negative.
+pub fn wider_type(t: checked::Type, lo: Exact, hi: Exact) ?checked::Type {
+    let signed_types: [4]checked::Type = [
+        checked::TYPE_I8,
+        checked::TYPE_I16,
+        checked::TYPE_I32,
+        checked::TYPE_I64,
+    ]
+    let unsigned_types: [4]checked::Type = [
+        checked::TYPE_U8,
+        checked::TYPE_U16,
+        checked::TYPE_U32,
+        checked::TYPE_U64,
+    ]
+    let signed_first: bool = t.is_signed() || lo.negative
+    for pass in 0..<2 {
+        for k in 0..<4 {
+            let c: checked::Type
+            if signed_first == (pass == 0) {
+                c = signed_types[k]
+            } else {
+                c = unsigned_types[k]
+            }
+            if c.bits() >= t.bits() && lo.fits(c) && hi.fits(c) {
+                return c
+            }
+        }
+    }
+    return null
+}
+
+/// A value a constant works out to.
+pub enum Folded {
+    Int {
+        value: Exact,
+    },
+    Bool {
+        value: bool,
+    },
+    /// A step past its type that no one reported: an operand's.
+    Overflow,
+}
+
+/// What a fold reports and remembers.
+pub enum FoldMode implements std::Equality {
+    /// A body's typed step: it reports, its operands are silent and
+    /// remembered.
+    Step,
+    /// A declared constant: every step reports.
+    Declaration,
+    /// A body's operand whose value an operator's check asks: silent and
+    /// remembered.
+    Known,
+    /// A conversion's operand: silent, as if outside a body.
+    Probe,
+}
+
+/// A step waiting for its operands' values.
+enum FoldFrame {
+    Unary {
+        expr: checked::ExprId,
+        report: bool,
+        operand: bool,
+    },
+    Left {
+        expr: checked::ExprId,
+        report: bool,
+        operand: bool,
+    },
+    Right {
+        expr: checked::ExprId,
+        report: bool,
+        operand: bool,
+        left: Folded,
+    },
+}
+
+/// A remembered operand: its value, or that it gives none.
+enum Memo {
+    Value {
+        value: Folded,
+    },
+    Unknown,
+}
+
+/// A step of integer arithmetic on literals alone that fails its check.
+struct Over {
+    at: ast::ExprRef,
+    /// Null for a product past any integer type.
+    value: ?Exact,
+    by_zero: bool,
+}
+
+/// The values an integer of a type holds, `lo` to `hi`, and how a step that
+/// can't fail its check (`+%`, a shift, `&`, `~`) comes out past them:
+/// wrapped in `one`, the type itself, or unknown in `exact` arithmetic, which
+/// has no type to wrap in.
+struct Range {
+    lo: Exact,
+    hi: Exact,
+    one: ?checked::Type = null,
+    exact: bool = false,
+}
+
+fn Range.of(t: checked::Type) Range {
+    return Range{ lo: Exact.of_bound(t.min()), hi: Exact.of_bound(t.max()), one: t, exact: false }
+}
+
+/// What 128-bit signed arithmetic holds, which a step worked out exactly is
+/// compared in.
+fn Range.whole() Range {
+    let edge: Exact = Exact.magnitude(1 << 63, 0)
+    return Range{ lo: -edge, hi: edge - Exact.of_u64(1), one: null, exact: true }
+}
+
+fn (r: Range).holds(v: Exact) bool {
+    return !(v < r.lo) && !(r.hi < v)
+}
+
+/// `v`, the exact value of a step that can't fail its check, as the program
+/// has it.
+fn (r: Range).wrapped(v: Exact) ?Exact {
+    if r.exact {
+        return null
+    }
+    if r.holds(v) {
+        return v
+    }
+    let t: ?checked::Type = r.one
+    if t == null {
+        return null
+    }
+    return v.wrapped_to(t)
+}
+
+/// A literal step waiting for its operands.
+enum StepFrame {
+    Neg {
+        at: ast::ExprRef,
+    },
+    BitNot {
+        at: ast::ExprRef,
+    },
+    Left {
+        at: ast::ExprRef,
+        op: ast::BinOp,
+        rhs: ast::ExprRef,
+    },
+    Right {
+        at: ast::ExprRef,
+        op: ast::BinOp,
+        left: Exact,
+    },
+}
+
+const FOLD_FRAME_BYTES: usize = 64
+
+const STEP_FRAME_BYTES: usize = 48
+
+/// Bytes of fold frames each stack keeps between bodies.
+const FOLD_KEEP_BYTES: usize = 16384
+
+pub struct FoldWork {
+    frames: work::Work<FoldFrame>,
+    steps: work::Work<StepFrame>,
+    /// The operands of the body's steps worked out so far, by expression.
+    memo: Map<u32, Memo> = Map<u32, Memo>.new(),
+    /// The first literal step that failed, of the last `literal` walk.
+    over: ?Over = null,
+}
+
+pub fn FoldWork.new() FoldWork {
+    return FoldWork{ frames: work::Work<FoldFrame>.new(), steps: work::Work<StepFrame>.new(), .. }
+}
+
+/// Start a body or a constant: drop what the last one remembered.
+pub fn (f: mut FoldWork)->reset() {
+    f.frames->reset(FOLD_FRAME_BYTES, FOLD_KEEP_BYTES)
+    f.steps->reset(STEP_FRAME_BYTES, FOLD_KEEP_BYTES)
+    if f.memo.len() > FOLD_KEEP_BYTES / 32 {
+        f.memo = Map<u32, Memo>.new()
+    } else {
+        f.memo->clear()
+    }
+    f.over = null
+}
+
+/// The deepest fold stack of the last job.
+pub fn (f: FoldWork).peak() usize {
+    if f.frames.peak() > f.steps.peak() {
+        return f.frames.peak()
+    }
+    return f.steps.peak()
+}
+
+/// Where `at`, a place in the checked file `src`, is.
+fn offset_of(src: diag::Source, at: checked::Loc) u32 {
+    return src.line_starts[usize(at.line - 1)] + at.col - 1
+}
+
+fn memoizable(kind: checked::ExprKind) bool {
+    match kind {
+        checked::ExprKind.Binary,
+        checked::ExprKind.Neg,
+        checked::ExprKind.BitNot,
+        checked::ExprKind.Not,
+        checked::ExprKind.Convert,
+        checked::ExprKind.WrapConvert => return true
+        _ => return false
+    }
+}
+
+/// An expression to start, as an operand (`operand`) or the root.
+struct FoldVisit {
+    expr: checked::ExprId,
+    report: bool,
+    operand: bool,
+}
+
+/// The value `root` works out to under `mode`, or null where it has none
+/// (a local, a call) or a step failed. An unreported step past its type is
+/// `Overflow` only for a `Step`'s own step.
+pub fn (f: mut FoldWork)->value(
+    out: checked::Bodies,
+    root: checked::ExprId,
+    mode: FoldMode,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) ?Folded {
+    let base: usize = f.frames.len()
+    let report_root: bool = mode == FoldMode.Step || mode == FoldMode.Declaration
+    var result: ?Folded = null
+    var next: ?FoldVisit = FoldVisit{
+        expr: root,
+        report: report_root,
+        operand: mode != FoldMode.Step,
+    }
+    for {
+        if next != null {
+            let v: FoldVisit = next
+            next = f->visit(out, v, mode, mut result)
+            continue
+        }
+        if f.frames.len() == base {
+            return result
+        }
+        let frame: FoldFrame = f.frames->pop(base)
+        let got: ?Folded = result
+        result = null
+        next = f->resume(out, frame, got, mode, src, mut diags, mut result)
+    }
+}
+
+/// Start `v`: its value in `result`, or its frame pushed and its first
+/// operand returned.
+fn (f: mut FoldWork)->visit(
+    out: checked::Bodies,
+    v: FoldVisit,
+    mode: FoldMode,
+    result: mut ?Folded,
+) ?FoldVisit {
+    let e: checked::ExprId = v.expr
+    let node: checked::Expr = out.expr(e)
+    let remembers: bool = v.operand && (mode == FoldMode.Step || mode == FoldMode.Known)
+    if remembers && memoizable(node.kind) {
+        let seen: ?Memo = f.memo.get(e.index)
+        if seen != null {
+            match seen {
+                Memo.Value => result.* = seen.value
+                Memo.Unknown => result.* = null
+            }
+            return null
+        }
+    }
+    // A declaration reports each step; a body only the step it checks.
+    let inner: bool = v.report && mode == FoldMode.Declaration
+    match node.kind {
+        checked::ExprKind.Int => {
+            if !node.type.is_int() {
+                result.* = null
+            } else {
+                result.* = Folded.Int{ value: Exact.of_bits(node.kind.value) }
+            }
+        }
+        checked::ExprKind.Bool => {
+            if node.type == checked::ERR {
+                result.* = null
+            } else {
+                result.* = Folded.Bool{ value: node.kind.value }
+            }
+        }
+        checked::ExprKind.Neg => {
+            f.frames->push(FoldFrame.Unary{ expr: e, report: v.report, operand: v.operand })
+            return FoldVisit{ expr: node.kind.operand, report: inner, operand: true }
+        }
+        checked::ExprKind.Not => {
+            f.frames->push(FoldFrame.Unary{ expr: e, report: v.report, operand: v.operand })
+            return FoldVisit{ expr: node.kind.operand, report: inner, operand: true }
+        }
+        checked::ExprKind.BitNot => {
+            f.frames->push(FoldFrame.Unary{ expr: e, report: v.report, operand: v.operand })
+            return FoldVisit{ expr: node.kind.operand, report: inner, operand: true }
+        }
+        checked::ExprKind.Convert => {
+            f.frames->push(FoldFrame.Unary{ expr: e, report: v.report, operand: v.operand })
+            return FoldVisit{ expr: node.kind.operand, report: inner, operand: true }
+        }
+        checked::ExprKind.WrapConvert => {
+            // Only a body's fold works a wrapping conversion out.
+            if mode != FoldMode.Step && mode != FoldMode.Known {
+                result.* = null
+            } else {
+                f.frames->push(FoldFrame.Unary{ expr: e, report: v.report, operand: v.operand })
+                return FoldVisit{ expr: node.kind.operand, report: inner, operand: true }
+            }
+        }
+        checked::ExprKind.Binary => {
+            let lt: checked::Type = out.expr(node.kind.lhs).type
+            if !v.report && !lt.is_number() && lt != checked::BOOL && lt != checked::STRING {
+                result.* = null
+            } else {
+                f.frames->push(FoldFrame.Left{ expr: e, report: v.report, operand: v.operand })
+                return FoldVisit{ expr: node.kind.lhs, report: inner, operand: true }
+            }
+        }
+        _ => result.* = null
+    }
+    f->finish(e, node.kind, v.operand, mode, mut result)
+    return null
+}
+
+/// An operand's value: a step past its type gives none, and a body
+/// remembers it.
+fn (f: mut FoldWork)->finish(
+    e: checked::ExprId,
+    kind: checked::ExprKind,
+    operand: bool,
+    mode: FoldMode,
+    result: mut ?Folded,
+) {
+    if !operand {
+        return
+    }
+    let v: ?Folded = result
+    if v != null {
+        match v {
+            Folded.Overflow => result.* = null
+            _ => {}
+        }
+    }
+    if (mode == FoldMode.Step || mode == FoldMode.Known) && memoizable(kind) {
+        let kept: ?Folded = result
+        if kept == null {
+            f.memo->put(e.index, Memo.Unknown)
+        } else {
+            f.memo->put(e.index, Memo.Value{ value: kept })
+        }
+    }
+}
+
+/// Give `got`, an operand's value, to the step waiting for it: its value in
+/// `result`, or its frame pushed again and its next operand returned.
+fn (f: mut FoldWork)->resume(
+    out: checked::Bodies,
+    frame: FoldFrame,
+    got: ?Folded,
+    mode: FoldMode,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+    result: mut ?Folded,
+) ?FoldVisit {
+    let body: bool = mode == FoldMode.Step || mode == FoldMode.Known
+    match frame {
+        FoldFrame.Unary => {
+            let node: checked::Expr = out.expr(frame.expr)
+            if got != null {
+                result.* = fold_unary(out, node, got, frame.report, src, mut diags)
+            }
+            f->finish(frame.expr, node.kind, frame.operand, mode, mut result)
+        }
+        FoldFrame.Left => {
+            let node: checked::Expr = out.expr(frame.expr)
+            if got == null {
+                f->finish(frame.expr, node.kind, frame.operand, mode, mut result)
+                return null
+            }
+            match node.kind {
+                checked::ExprKind.Binary => {
+                    let op: ast::BinOp = node.kind.op
+                    // `&&` and `||` stop at a left side that decides.
+                    match got {
+                        Folded.Bool => {
+                            if (
+                                (op == ast::BinOp.And && !got.value)
+                                || (op == ast::BinOp.Or && got.value)
+                            ) {
+                                result.* = got
+                                f->finish(frame.expr, node.kind, frame.operand, mode, mut result)
+                                return null
+                            }
+                        }
+                        _ => {}
+                    }
+                    f.frames->push(
+                        FoldFrame.Right{
+                            expr: frame.expr,
+                            report: frame.report,
+                            operand: frame.operand,
+                            left: got,
+                        },
+                    )
+                    let inner: bool = frame.report && mode == FoldMode.Declaration
+                    return FoldVisit{ expr: node.kind.rhs, report: inner, operand: true }
+                }
+                _ => panic("a binary fold frame of another expression")
+            }
+        }
+        FoldFrame.Right => {
+            let node: checked::Expr = out.expr(frame.expr)
+            if got != null {
+                match node.kind {
+                    checked::ExprKind.Binary => {
+                        let lt: checked::Type = out.expr(node.kind.lhs).type
+                        result.* = fold_binary(
+                            node.kind.op,
+                            frame.left,
+                            got,
+                            lt,
+                            offset_of(src, node.kind.loc),
+                            frame.report,
+                            body,
+                            src,
+                            mut diags,
+                        )
+                    }
+                    _ => panic("a binary fold frame of another expression")
+                }
+            }
+            f->finish(frame.expr, node.kind, frame.operand, mode, mut result)
+        }
+    }
+    return null
+}
+
+/// A unary step or a conversion of `x`; `reports` its own error.
+fn fold_unary(
+    out: checked::Bodies,
+    node: checked::Expr,
+    x: Folded,
+    reports: bool,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) ?Folded {
+    let t: checked::Type = node.type
+    let kind: checked::ExprKind = node.kind
+    match kind {
+        checked::ExprKind.Not => {
+            match x {
+                Folded.Bool => return Folded.Bool{ value: !x.value }
+                _ => return null
+            }
+        }
+        checked::ExprKind.BitNot => {
+            match x {
+                Folded.Int => {
+                    if !t.is_int() {
+                        return null
+                    }
+                    // Every bit flipped, in the type's width.
+                    if t.is_signed() {
+                        return Folded.Int{ value: -x.value - Exact.of_u64(1) }
+                    }
+                    return Folded.Int{ value: Exact.of_bound(t.max()) - x.value }
+                }
+                _ => return null
+            }
+        }
+        checked::ExprKind.Neg => {
+            match x {
+                Folded.Int => {
+                    if !t.is_int() {
+                        return null
+                    }
+                    let y: Exact = -x.value
+                    if y.fits(t) {
+                        return Folded.Int{ value: y }
+                    }
+                    if !reports {
+                        return Folded.Overflow
+                    }
+                    let written: String
+                    if x.value.negative {
+                        written = "`-(${x.value.text()})`"
+                    } else {
+                        written = "`-${x.value.text()}`"
+                    }
+                    y.out_of_range(
+                        [x.value],
+                        t,
+                        offset_of(src, kind.loc),
+                        written,
+                        null,
+                        src,
+                        mut diags,
+                    )
+                    return null
+                }
+                _ => return null
+            }
+        }
+        checked::ExprKind.Convert => {
+            let from: checked::Type = out.expr(kind.operand).type
+            if !(t.is_number() && from.is_number()) && !(t.is_int() && from == checked::BOOL) {
+                return null
+            }
+            if !t.is_int() {
+                return null
+            }
+            return x.to_int(t, offset_of(src, kind.loc), reports, src, mut diags)
+        }
+        checked::ExprKind.WrapConvert => {
+            match x {
+                Folded.Int => {
+                    if t.is_int() {
+                        return Folded.Int{ value: x.value.wrapped_to(t) }
+                    }
+                    return null
+                }
+                _ => return null
+            }
+        }
+        _ => panic("a unary fold frame of another expression")
+    }
+}
+
+/// `x` converted to integer type `t` at `site`, or null after its error,
+/// which it `reports`.
+pub fn (x: Folded).to_int(
+    t: checked::Type,
+    site: u32,
+    reports: bool,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) ?Folded {
+    match x {
+        Folded.Bool => return Folded.Int{ value: Exact.of_u64(u64(x.value)) }
+        Folded.Int => {
+            if x.value.fits(t) {
+                return x
+            }
+            if reports {
+                let written: String = "`${number_name(t)}(${x.value.text()})`"
+                x.value.out_of_range([], t, site, written, null, src, mut diags)
+            }
+            return null
+        }
+        Folded.Overflow => return null
+    }
+}
+
+/// The operator that wraps where `op` is checked, for the fix.
+pub fn wrapping_op(op: ast::BinOp) ?ast::BinOp {
+    match op {
+        ast::BinOp.Add => return ast::BinOp.AddWrap
+        ast::BinOp.Sub => return ast::BinOp.SubWrap
+        ast::BinOp.Mul => return ast::BinOp.MulWrap
+        _ => return null
+    }
+}
+
+/// `l op r`, worked out on two values of type `t`, at offset `site`, which
+/// `reports` its own error. `body`: a body's step, whose fix offers the
+/// wrapping operator.
+fn fold_binary(
+    op: ast::BinOp,
+    l: Folded,
+    r: Folded,
+    t: checked::Type,
+    site: u32,
+    reports: bool,
+    body: bool,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) ?Folded {
+    match l {
+        Folded.Bool => {
+            match r {
+                Folded.Bool => {
+                    match op {
+                        ast::BinOp.And => return Folded.Bool{ value: l.value && r.value }
+                        ast::BinOp.Or => return Folded.Bool{ value: l.value || r.value }
+                        ast::BinOp.Eq => return Folded.Bool{ value: l.value == r.value }
+                        ast::BinOp.Ne => return Folded.Bool{ value: l.value != r.value }
+                        _ => return null
+                    }
+                }
+                _ => return null
+            }
+        }
+        Folded.Int => {
+            match r {
+                Folded.Int => {
+                    return l.value.step(op, r.value, t, site, reports, body, src, mut diags)
+                }
+                _ => return null
+            }
+        }
+        Folded.Overflow => return null
+    }
+}
+
+/// `x op y` on two integers of type `t`.
+fn (x: Exact).step(
+    op: ast::BinOp,
+    y: Exact,
+    t: checked::Type,
+    site: u32,
+    reports: bool,
+    body: bool,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) ?Folded {
+    let written: String = "`${x.text()} ${op.symbol()} ${y.text()}`"
+    let z: Exact
+    match op {
+        ast::BinOp.Eq => return Folded.Bool{ value: x == y }
+        ast::BinOp.Ne => return Folded.Bool{ value: x != y }
+        ast::BinOp.Lt => return Folded.Bool{ value: x < y }
+        ast::BinOp.Le => return Folded.Bool{ value: !(y < x) }
+        ast::BinOp.Gt => return Folded.Bool{ value: y < x }
+        ast::BinOp.Ge => return Folded.Bool{ value: !(x < y) }
+        ast::BinOp.AddWrap => return Folded.Int{ value: (x + y).wrapped_to(t) }
+        ast::BinOp.SubWrap => return Folded.Int{ value: (x - y).wrapped_to(t) }
+        ast::BinOp.MulWrap => return Folded.Int{ value: (x * y).wrapped_to(t) }
+        ast::BinOp.BitAnd, ast::BinOp.BitOr, ast::BinOp.BitXor => {
+            return Folded.Int{ value: x.bitwise(op, y) }
+        }
+        ast::BinOp.Shl, ast::BinOp.Shr => {
+            if y.negative || !(y < Exact.of_u64(u64(t.bits()))) {
+                if reports {
+                    diags->add(
+                        src,
+                        site,
+                        "constant-range",
+                        "${written} shifts by ${y.text()}, and ${diag::an(number_name(t))} is shifted by 0 to ${t.bits() - 1}",
+                        "correct the amount",
+                    )
+                }
+                return null
+            }
+            // Bits shifted out are dropped, and `>>` keeps the sign.
+            if op == ast::BinOp.Shr {
+                return Folded.Int{ value: x.shifted_right(y.lo) }
+            }
+            let moved: ?Exact = x.shifted_left(y.lo)
+            if moved == null {
+                panic("a shift of a word past 2^128")
+            }
+            return Folded.Int{ value: moved.wrapped_to(t) }
+        }
+        ast::BinOp.Add => z = x + y
+        ast::BinOp.Sub => z = x - y
+        ast::BinOp.Mul => z = x * y
+        ast::BinOp.Div, ast::BinOp.Rem => {
+            if y.is_zero() {
+                if reports {
+                    diags->add(
+                        src,
+                        site,
+                        "constant-range",
+                        "${written} divides by zero",
+                        "correct the value",
+                    )
+                }
+                return null
+            }
+            if op == ast::BinOp.Div {
+                z = x.quotient(y)
+            } else {
+                z = x.remainder(y)
+            }
+        }
+        _ => return null
+    }
+    if z.fits(t) {
+        return Folded.Int{ value: z }
+    }
+    if !reports {
+        return Folded.Overflow
+    }
+    let wrapping: ?ast::BinOp
+    if body {
+        wrapping = wrapping_op(op)
+    } else {
+        wrapping = null
+    }
+    z.out_of_range([x, y], t, site, written, wrapping, src, mut diags)
+    return null
+}
+
+/// The error of `x`, too large or small for `t`, at `site`, as `written`
+/// works it out. The fix names a type that holds the operands too, and the
+/// wrapping operator where a body's step has one.
+pub fn (x: Exact).out_of_range(
+    operands: []Exact,
+    t: checked::Type,
+    site: u32,
+    written: String,
+    wrapping: ?ast::BinOp,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) {
+    var lo: Exact = x
+    var hi: Exact = x
+    for o in operands {
+        if o < lo {
+            lo = o
+        }
+        if hi < o {
+            hi = o
+        }
+    }
+    let wider: ?checked::Type = wider_type(t, lo, hi)
+    let range_fix: String
+    if wider != null {
+        range_fix = "correct the value, or use a type that holds it, such as `${number_name(wider)}`"
+    } else {
+        range_fix = "correct the value: no integer type holds it and its operands"
+    }
+    let fix: String
+    if wrapping != null {
+        fix = "${range_fix}; if wrapping is intended, use `${wrapping.symbol()}`"
+    } else {
+        fix = range_fix.clone()
+    }
+    let name: String = number_name(t)
+    diags->add(
+        src,
+        site,
+        "constant-range",
+        "${written} is ${x.text()}, which doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}",
+        own fix,
+    )
+}
+
+/// The value of `e`, integer literals joined by arithmetic, each step worked
+/// out in `r` as the program would at run time; null for another form, a
+/// literal `r` doesn't hold (which has its own error), or a shift by what its
+/// own check refuses; and null with `over` set at the first step that would
+/// fail its check: one `r` doesn't hold, or a division by zero.
+fn (f: mut FoldWork)->literal(arena: ast::Arena, root: ast::ExprRef, r: Range) ?Exact {
+    f.over = null
+    let base: usize = f.steps.len()
+    var result: ?Exact = null
+    var next: ?ast::ExprRef = root
+    for {
+        if next != null {
+            let e: ast::ExprRef = next
+            next = null
+            let kind: ast::ExprKind = arena.expr(e).kind
+            match kind {
+                ast::ExprKind.Int => {
+                    let v: Exact = Exact.literal(kind.magnitude, kind.negative)
+                    if r.holds(v) {
+                        result = v
+                    } else {
+                        result = null
+                    }
+                }
+                ast::ExprKind.Paren => {
+                    next = kind.value
+                    continue
+                }
+                ast::ExprKind.Unary => {
+                    match kind.op {
+                        ast::UnaryOp.Neg => {
+                            f.steps->push(StepFrame.Neg{ at: e })
+                            next = kind.operand
+                            continue
+                        }
+                        ast::UnaryOp.BitNot => {
+                            f.steps->push(StepFrame.BitNot{ at: e })
+                            next = kind.operand
+                            continue
+                        }
+                        _ => result = null
+                    }
+                }
+                ast::ExprKind.Binary => {
+                    f.steps->push(StepFrame.Left{ at: e, op: kind.op, rhs: kind.rhs })
+                    next = kind.lhs
+                    continue
+                }
+                _ => result = null
+            }
+        }
+        // Give `result` to the step waiting for it; a null ends every step.
+        if f.steps.len() == base {
+            return result
+        }
+        let frame: StepFrame = f.steps->pop(base)
+        let got: ?Exact = result
+        result = null
+        if got == null {
+            continue
+        }
+        match frame {
+            StepFrame.Neg => result = f->checked_step(frame.at, -got, r)
+            StepFrame.BitNot => result = r.wrapped(-got - Exact.of_u64(1))
+            StepFrame.Left => {
+                f.steps->push(StepFrame.Right{ at: frame.at, op: frame.op, left: got })
+                next = frame.rhs
+            }
+            StepFrame.Right => result = f->literal_binary(frame.at, frame.op, frame.left, got, r)
+        }
+    }
+}
+
+/// A checked literal step's value `v`, or null with `over` set.
+fn (f: mut FoldWork)->checked_step(at: ast::ExprRef, v: ?Exact, r: Range) ?Exact {
+    if v != null && r.holds(v) {
+        return v
+    }
+    f.over = Over{ at: at, value: v, by_zero: false }
+    return null
+}
+
+fn (f: mut FoldWork)->literal_binary(
+    at: ast::ExprRef,
+    op: ast::BinOp,
+    x: Exact,
+    y: Exact,
+    r: Range,
+) ?Exact {
+    if (op == ast::BinOp.Div || op == ast::BinOp.Rem) && y.is_zero() {
+        f.over = Over{ at: at, value: null, by_zero: true }
+        return null
+    }
+    // A shift by a type's width or more has its own error.
+    let one: ?checked::Type = r.one
+    let width: u64
+    if one != null {
+        width = u64(one.bits())
+    } else {
+        width = 8
+    }
+    if (
+        (op == ast::BinOp.Shl || op == ast::BinOp.Shr) && (y.negative || !(y < Exact.of_u64(width)))
+    ) {
+        return null
+    }
+    match op {
+        ast::BinOp.Add => return f->checked_step(at, x.plus(y), r)
+        ast::BinOp.Sub => return f->checked_step(at, x.plus(-y), r)
+        ast::BinOp.Mul => return f->checked_step(at, x.times(y), r)
+        ast::BinOp.Div => return f->checked_step(at, x.quotient(y), r)
+        ast::BinOp.Rem => return f->checked_step(at, x.remainder(y), r)
+        ast::BinOp.AddWrap,
+        ast::BinOp.SubWrap,
+        ast::BinOp.MulWrap,
+        ast::BinOp.Shl,
+        ast::BinOp.Shr => {
+            // Exact arithmetic has no type to wrap in.
+            if r.exact {
+                return null
+            }
+            let v: ?Exact
+            match op {
+                ast::BinOp.AddWrap => v = x.plus(y)
+                ast::BinOp.SubWrap => v = x.plus(-y)
+                ast::BinOp.MulWrap => v = x.times(y)
+                ast::BinOp.Shl => v = x.shifted_left(y.lo)
+                _ => v = x.shifted_right(y.lo)
+            }
+            if v == null {
+                panic("a wrapped literal step past 2^128")
+            }
+            return r.wrapped(v)
+        }
+        ast::BinOp.BitAnd, ast::BinOp.BitOr, ast::BinOp.BitXor => return r.wrapped(x.bitwise(op, y))
+        _ => return null
+    }
+}
+
+/// Reports the first step of `e`, integer arithmetic on literals alone given
+/// the integer type `t`, that fails its check where the program works it out
+/// in `t`, as `200 + 100` in `let x: u8 = 200 + 100 - 100`, or divides by
+/// zero; returns whether it reported one. It is worked out only to check it:
+/// what runs is never replaced by its value.
+pub fn (f: mut FoldWork)->literal_steps(
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let x: ast::ExprRef = e.strip_parens(arena)
+    match arena.expr(x).kind {
+        ast::ExprKind.Binary, ast::ExprKind.Unary => {}
+        _ => return false
+    }
+    if !t.is_int() {
+        return false
+    }
+    let r: Range = Range.of(t)
+    f->literal(arena, x, r)
+    let step: ?Over = f.over
+    if step == null {
+        return false
+    }
+    let at: ast::Expr = arena.expr(step.at)
+    let written: String = src.text[usize(at.start)..<usize(at.end)]
+    if step.by_zero {
+        diags->add(
+            src,
+            at.start,
+            "literal-range",
+            "`${written}` divides by zero",
+            "correct the value",
+        )
+        return true
+    }
+    let value: ?Exact = step.value
+    if value == null {
+        panic("a typed literal step past 2^128")
+    }
+    let name: String = number_name(t)
+    let each: String
+    if step.at.strip_parens(arena) != x {
+        each = ": each step is worked out in `${name}`, as the program would run it"
+    } else {
+        each = ""
+    }
+    // The whole fits where a step doesn't, as `u32(1 - 2 + 5)`: the steps'
+    // order is the fault.
+    let exact: ?Exact = f->literal(arena, x, Range.whole())
+    let fix: String
+    if exact != null && r.holds(exact) {
+        fix = "order the steps so that each fits in `${name}`, or write the value it comes to, `${exact.text()}`"
+    } else {
+        let whole: ?checked::Type = f->whole_in(arena, x, t, value)
+        if whole != null {
+            fix = "use a type that holds it, such as `${number_name(whole)}`"
+        } else {
+            fix = "correct the value"
+        }
+    }
+    diags->add(
+        src,
+        at.start,
+        "literal-range",
+        "`${written}` is ${value.text()}, which doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}${each}",
+        own fix,
+    )
+    return true
+}
+
+/// The narrowest integer type at least as wide as `t` that holds `value`, the
+/// step that failed, and works out every step of `x`; null if none does.
+fn (f: mut FoldWork)->whole_in(
+    arena: ast::Arena,
+    x: ast::ExprRef,
+    t: checked::Type,
+    value: Exact,
+) ?checked::Type {
+    let floors: [4]checked::Type
+    if t.is_signed() {
+        floors = [checked::TYPE_I8, checked::TYPE_I16, checked::TYPE_I32, checked::TYPE_I64]
+    } else {
+        floors = [checked::TYPE_U8, checked::TYPE_U16, checked::TYPE_U32, checked::TYPE_U64]
+    }
+    for floor in floors {
+        if floor.bits() < t.bits() {
+            continue
+        }
+        let w: ?checked::Type = wider_type(floor, value, value)
+        if w != null && f->literal(arena, x, Range.of(w)) != null {
+            return w
+        }
+    }
+    return null
+}
