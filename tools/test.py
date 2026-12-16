@@ -36,7 +36,7 @@ import hashlib
 import io
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 import re
@@ -327,6 +327,7 @@ LANE_PATHS = {
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / 'tools/gate'
 HEAVY = str(ROOT / 'tools/heavy.sh')
+SHARED_BUILD = str(ROOT / 'tools/shared_build.py')
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
@@ -611,6 +612,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     probes = sorted(p for p in set(probes) if routable_probe(p))
     heavy = queued('test')
     steps = []
+
+    def install(*targets):
+        # Through the per-user store of installs: a checkout with the same Zig build inputs reuses one built before.
+        return [sys.executable, '-B', SHARED_BUILD, *heavy, 'zig', 'build', 'install', *targets, VERIFY, '--summary', 'line']
     # In HAND's order: a route's checks are a set. A case mode this machine's lane lacks can't run here at all.
     lacks = {mode: HOST_PASSES['cases'].target for mode in SUPPLEMENTAL if HOST_PASSES and mode not in HOST_PASSES}
     notes = list(dict.fromkeys(
@@ -739,16 +744,16 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     seam = 'seam-fixtures' in extra or only == 'seam-fixtures'
     fixture = ['c-table-fixture'] if c_table else []
     if core_sections and (only == 'core' or not needs_build) and only != 'cli-smoke':
-        add('build', 'kova for the core route', [*heavy, 'zig', 'build', 'install', *fixture, VERIFY, '--summary', 'line'])
+        add('build', 'kova for the core route', install(*fixture))
     elif needs_build and only != 'core':
         runner = [] if only == 'std-check' else ['cases-runner']
         add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
-            [*heavy, 'zig', 'build', 'install', *runner, *fixture, VERIFY, '--summary', 'line'])
+            install(*runner, *fixture))
     elif wants_cli or 'selfhost' in extra or only == 'selfhost' or c_table or seam:
-        add('build', 'kova for the checks below', [*heavy, 'zig', 'build', 'install', *fixture, VERIFY, '--summary', 'line'])
+        add('build', 'kova for the checks below', install(*fixture))
     elif 'build' in extra and only is None:
         # Units build only the code their tests reach: whether the compiler and the case runner still build.
-        add('build', extra['build'], [*heavy, 'zig', 'build', 'install', 'cases-runner', *fixture, VERIFY, '--summary', 'line'])
+        add('build', extra['build'], install('cases-runner', *fixture))
     if c_table:
         add('c-table-parity', 'Zig and Kova C table readers on the native archive',
             [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table')])
@@ -1014,6 +1019,8 @@ def short(step):
         return f'in-process {step.run.__name__}'
     if step.argv == batch.UNITTESTS:
         return f'unittest in {step.cwd.relative_to(ROOT)}'
+    if step.argv[:3] == [sys.executable, '-B', SHARED_BUILD]:  # the build the store runs on a miss
+        return short(replace(step, argv=step.argv[3:]))
     if step.argv[0] == sys.executable:
         if '--' in step.argv:  # a check of the changed files: the reason names them
             return shlex.join([str(Path(step.argv[2]).relative_to(ROOT)), *step.argv[3:step.argv.index('--')]])
@@ -1040,7 +1047,8 @@ def tally(lines):
              lambda m: f'{m[2]} passed, {m[3]} known declines of {m[1]}'),
             # The docs step also runs Python fixtures; keep its corpus block count.
             (r'check_docs: \d+ files, (\d+) blocks checked, 0 failed', lambda m: f'{m[1]} blocks'),
-            (r'Ran (\d+) tests? in', lambda m: f'{m[1]} tests')):
+            (r'Ran (\d+) tests? in', lambda m: f'{m[1]} tests'),
+            (r'shared build: (hit|miss)', lambda m: f'shared {m[1]}')):
         if m := re.search(pattern, text):
             return render(m)
     return None

@@ -88,17 +88,22 @@ def host_inputs(env):
                 paths.extend((str(llvm / name), depth) for name, depth in
                              (('bin', 1), ('lib', 1), ('lib/clang', sys.maxsize)))
     paths.extend((path, 0) for path in ('/etc/ld.so.cache', '/usr/bin/cc', '/usr/bin/clang'))
-    cpu = ''
-    if sys.platform == 'linux' and Path('/proc/cpuinfo').is_file():
-        cpu = '\n'.join(line for line in Path('/proc/cpuinfo').read_text().split('\n\n', 1)[0].splitlines()
-                        if line.split(':', 1)[0].strip() in ('model name', 'flags', 'Features', 'microcode'))
     if sys.platform == 'darwin':
-        cpu = command('/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string')
         paths.append((command('/usr/bin/xcrun', '--show-sdk-path').strip(), sys.maxsize))
         clang = Path(command('/usr/bin/xcrun', '--find', 'clang').strip())
         paths.extend([(str(clang.parent), 1), (str(clang.parent.parent / 'lib/clang'), sys.maxsize)])
-    return dict(system=list(os.uname()), cpu=cpu, identity=[os.geteuid(), os.getegid(), sorted(os.getgroups())],
+    return dict(system=list(os.uname()), cpu=cpu_identity(env), identity=[os.geteuid(), os.getegid(), sorted(os.getgroups())],
                 zig=zig, files=tool_files(paths))
+
+
+def cpu_identity(env=None):
+    """The host CPU as a native build sees it: model, features and microcode."""
+    if sys.platform == 'linux' and Path('/proc/cpuinfo').is_file():
+        return '\n'.join(line for line in Path('/proc/cpuinfo').read_text().split('\n\n', 1)[0].splitlines()
+                         if line.split(':', 1)[0].strip() in ('model name', 'flags', 'Features', 'microcode'))
+    if sys.platform == 'darwin':
+        return subprocess.check_output(['/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string'], env=env, text=True)
+    return ''
 
 
 def private_store(root):

@@ -13,7 +13,7 @@ SUMMARY = re.compile(
     r'facts census:|CLI smoke:|difftest:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
     r'verdict:|execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime conformance:|c-table-parity:|'
-    r'near limit:|FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
+    r'near limit:|shared build: |FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
 # The lines of a failed command's log that say why, for the excerpt test.py and batch.py print.
 FAILURE = re.compile(r'^\s*(?:FAIL\b|FAILED\b|ERROR\b|error(?:\[[^\]]*\])?:|\w+Error\b|(?:[^\n]+?:[0-9]+:[0-9]+: )?native (?:test|run|build) blocked\b|'
                      r'(?:thread \d+ )?panic|Traceback|fatal:|.*\bfailed\b)')

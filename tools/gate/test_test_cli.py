@@ -229,7 +229,7 @@ class Fast(unittest.TestCase):
         self.assertIn("not run: the Zig unit tests a runtime change could reach: main's debug-units lane runs every "
                       'one; --only units runs every one here', notes)
         self.assertEqual(list(steps(Diff(('lib/runtime/object.c',)), only='units')[0]), ['units'])
-        self.assertEqual(runtime['build'].argv[3:6], ['zig', 'build', 'install'])
+        self.assertEqual(runtime['build'].argv[:9], [sys.executable, '-B', t.SHARED_BUILD, t.HEAVY, 'test', '--', 'zig', 'build', 'install'])
         units = steps(Diff(('src/core/frame.zig',)))[0]['units']
         self.assertIn('-Dunit-filter=core.', units.argv)
         self.assertIn('-Dunit-filter=driver.fragment_cache_test.', units.argv)
@@ -496,7 +496,7 @@ class Fast(unittest.TestCase):
         self.assertEqual(list(planned), ['doc-links', 'src-map', 'core-lint', 'table-reads', 'host-lint', 'units', 'py-probes', 'build',
                                          'probes'])
         self.assertEqual(planned['build'].why, 'compiler source (src/native/emit.zig, +1 more)')
-        self.assertEqual(planned['build'].argv[3:7], ['zig', 'build', 'install', 'cases-runner'])
+        self.assertEqual(planned['build'].argv[6:10], ['zig', 'build', 'install', 'cases-runner'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
         self.assertLessEqual({'difftest', 'kova-check', 'linux-arm64'}, set(t.GATE_ALWAYS))
         self.assertIn('-Dfilter=static-io', planned['probes'].argv)
