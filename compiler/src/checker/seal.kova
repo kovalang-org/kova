@@ -63,6 +63,21 @@ enum SealFrame {
         stmt: checked::StmtId,
         input: checked::OccId,
     },
+    /// A pass of the loop at `site`, once its header is sealed: its body
+    /// is a block whose `counter` lives for the pass.
+    Pass {
+        site: checked::OccId,
+        body: checked::Run<checked::Stmt>,
+        counter: ?u32,
+    },
+    /// After a pass's statements: its edges back and out, from `caller`,
+    /// the path where the loop started; `outer` is the enclosing loop's.
+    PassEnd {
+        site: checked::OccId,
+        scope: checked::OccId,
+        caller: ?checked::TailId,
+        outer: ?checked::TailId,
+    },
 }
 
 /// A frame is at most four words and a tag.
@@ -101,6 +116,9 @@ struct Seal {
     result: checked::Mode,
     tail: ?checked::TailId = null,
     current: checked::OccId = checked::ROOT,
+    /// The path where the innermost loop started, which a `break` or a
+    /// `continue` unwinds to.
+    loop_base: ?checked::TailId = null,
 }
 
 fn (s: mut Seal)->open(
@@ -364,6 +382,39 @@ fn (w: mut SealWork)->body(
                 s->close(mut out, frame.id)
             }
             SealFrame.Destination => s->destination(mut out, frame.stmt, frame.input)
+            SealFrame.Pass => {
+                let caller: ?checked::TailId = s.tail
+                let outer: ?checked::TailId = s.loop_base
+                s.loop_base = caller
+                let scope: checked::OccId = s->open(mut out, checked::Role.Block, null)
+                let counter: ?u32 = frame.counter
+                if counter != null {
+                    s->begin_storage(
+                        mut out,
+                        scope,
+                        checked::PointRole.Install,
+                        counter,
+                        checked::Extent.IteratorPass,
+                    )
+                }
+                w.frames->push(
+                    SealFrame.PassEnd{
+                        site: frame.site,
+                        scope: scope,
+                        caller: caller,
+                        outer: outer,
+                    },
+                )
+                w.frames->push(SealFrame.Stmts{ run: frame.body, next: 0 })
+            }
+            SealFrame.PassEnd => {
+                s.point(mut out, frame.scope, checked::PointRole.ScopeEnd, 0, [], frame.caller)
+                s.point(mut out, frame.site, checked::PointRole.LoopBackedge, 0, [], frame.caller)
+                s.tail = frame.caller
+                s->close(mut out, frame.scope)
+                s.point(mut out, frame.site, checked::PointRole.LoopExhausted, 0, [], frame.caller)
+                s.loop_base = frame.outer
+            }
         }
     }
     s.point(mut out, root, checked::PointRole.ScopeEnd, 0, [], null)
@@ -419,6 +470,22 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
                 w.frames->push(SealFrame.Condition{ expr: conds[k] })
             }
         }
+        checked::Stmt.Loop => {
+            w.frames->push(SealFrame.Pass{ site: id, body: row.body, counter: null })
+            let cond: ?checked::ExprId = row.cond
+            if cond != null {
+                w.frames->push(SealFrame.Condition{ expr: cond })
+            }
+        }
+        checked::Stmt.Range => {
+            // The bounds are worked out once, start first, before any pass.
+            let r: checked::RangeLoop = row.range
+            w.frames->push(SealFrame.Pass{ site: id, body: r.body, counter: r.counter })
+            w.frames->push(SealFrame.Expr{ expr: r.end })
+            w.frames->push(SealFrame.Expr{ expr: r.start })
+        }
+        checked::Stmt.Break => {}
+        checked::Stmt.Continue => {}
         checked::Stmt.Assign => {
             // `=` works out the value first; `op=` reads the place first.
             if row.assign.op == null {
@@ -545,6 +612,11 @@ fn (s: mut Seal)->end_statement(
                 )
             }
             s.point(mut out, id, checked::PointRole.Returned, 0, [], null)
+        }
+        // Each unwinds what its pass holds, to where its loop started.
+        checked::Stmt.Break => s.point(mut out, id, checked::PointRole.Break, 0, [], s.loop_base)
+        checked::Stmt.Continue => {
+            s.point(mut out, id, checked::PointRole.Continue, 0, [], s.loop_base)
         }
         _ => {}
     }

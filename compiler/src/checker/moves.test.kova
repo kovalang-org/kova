@@ -1,7 +1,9 @@
 import std::testing
+import kova_selfhost::checked
+import kova_selfhost::diag
 
 fn moved_at(at: u32) Flow {
-    let m = Move{ at: at, end: at + 1, into: Sink.Returned }
+    let m = Move{ at: at, end: at + 1, into: Sink.Returned, .. }
     return Flow{ moved: m, .. }
 }
 
@@ -79,4 +81,49 @@ test "a view ended on one path is ended after the join, and its sibling path sta
     m->arm_end()
     m->branch_end(true)
     testing::expect(m.flows[0].ended)
+}
+
+test "a join keeps the first move and the outermost loop a value comes from" {
+    let a: Flow = moved_at(4)
+    var b: Flow = moved_at(9)
+    b.pending = 2
+    let joined: Flow = a.join(b)
+    testing::expect(joined.moved_offset() == 4 && joined.pending == 2)
+    var c = Flow{ pending: 1, .. }
+    testing::expect(b.join(c).pending == 1 && c.join(b).pending == 1)
+    c.pending = 3
+    testing::expect(b.join(c).pending == 2 && b.join(Flow{ .. }).pending == 2)
+}
+
+test "a view read in a loop whose pass ends it leaves the body to borrow checking" {
+    var w = BodyWorkspace.new()
+    let input = BodyInput{
+        span: checked::Span{ start: 0, end: 0 },
+        fact_key: checked::FactKey{ ordinal: 0, .. },
+        name: "f",
+        params: List<checked::Type>.new(),
+        result: null,
+        types: TypeStore.new(null),
+        ..
+    }
+    let source: diag::Source = diag::Source.init("f.kova", "")
+    var diagnostics = diag::DiagnosticList{ .. }
+    w.decls->push(
+        LocalDecl{
+            name: null,
+            local: checked::LocalId{ index: 0 },
+            type: checked::TYPE_U64,
+            start: 0,
+            line: 1,
+            lies: Lies{ count: 1, .. },
+            ..
+        },
+    )
+    w->loop_start(input)
+    testing::expect(w.moves.flows[0].pending == 1)
+    // The pass reads the view, then changes the place it lies in.
+    w->use_local(source, input, 0, 4, mut diagnostics)
+    w.moves.flows[0].ended = true
+    testing::expect(w->loop_end(source, input, mut diagnostics).error != null)
+    testing::expect(w.refused != "" && diagnostics.items.len() == 0)
 }

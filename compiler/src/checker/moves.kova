@@ -13,16 +13,26 @@
 //! in order, and the path where every condition fails when there is no
 //! `else`: a value moved on any of them is moved after, by the first of
 //! those moves. The joined and saved states are rows on one stack, one region
-//! per open `if`, so a nested `if` allocates nothing of its own. An assignment
-//! gives the local its value back.
+//! per open `if` or loop, so a nested one allocates nothing of its own. An
+//! assignment gives the local its value back.
+//!
+//! A loop is walked once. Where it starts, each local before it whose value
+//! moves comes from the loop's head: a read of it in the loop, until an
+//! assignment gives it a new value, is a use the next pass makes too. At the
+//! loop's end, the end of the pass joined with its `continue`s is the state
+//! the next pass starts from: a value moved there is an error at its first
+//! such use, made in an earlier pass. After the loop come its `break`s, each
+//! with what a later pass would have moved before it, then the path where
+//! its condition or range ends it, then the end of a pass, joined in that
+//! order.
 //!
 //! Every move this slice makes is of a record the file declares that
 //! implements `std::Cleanup` itself and has no copy (`Ownership.Owner`), so
 //! the errors' words about plain data and copies are that type's. Not in this
 //! slice, and left to the body's other steps: a part moved out of a local (a
-//! field or a variant's binding), loops and their passes, anonymous
-//! functions' captures, parameters taken `mut` or `own` and a move out of a
-//! read-only parameter of a record type, `own` where nothing is taken (each
+//! field or a variant's binding), anonymous functions' captures, parameters
+//! taken `mut` or `own` and a move out of a read-only parameter of a record
+//! type, `own` where nothing is taken (each
 //! such `own` leaves the slice), a `let` declared without a value, the
 //! narrowing of optionals and the guard a `bool` local's test gives a move,
 //! borrows (a move out of a place or an assignment to it while a view of it
@@ -67,6 +77,9 @@ struct Move {
     at: u32,
     end: u32,
     into: Sink,
+    /// Made in an earlier pass of a loop, which a `break` above it left with
+    /// the value moved: an error at a use after the loop says so.
+    earlier: bool = false,
 }
 
 /// A local's value at the point being checked, over every path to it.
@@ -76,6 +89,31 @@ struct Flow {
     moved: ?Move = null,
     /// For a view: a place it lies in changed on some path, which ended it.
     ended: bool = false,
+    /// The depth of the outermost loop whose head the value comes from,
+    /// unchanged since: a use of it is a use each later pass makes too.
+    pending: ?u32 = null,
+}
+
+/// A loop being checked, whose body is at depth `depth`: rows `base..base +
+/// 3n` of the saved stack hold the joined states at its `break`s, at its
+/// `continue`s, and where its condition or range ends it, for its first `n`
+/// locals; its uses start at `uses`.
+struct LoopRows {
+    base: u32,
+    n: u32,
+    uses: u32,
+    breaks: bool = false,
+    continues: bool = false,
+    /// Null for a loop only a `break` leaves; else whether that path is dead.
+    exit: ?bool = null,
+}
+
+/// A use, at `at`, of local `local`, whose value comes from the head of the
+/// loop at depth `depth`.
+struct PendingUse {
+    local: u32,
+    at: u32,
+    depth: u32,
 }
 
 /// The ends of the paths through an open `if` so far, and the state its
@@ -91,10 +129,14 @@ struct Branch {
     after: ?bool = null,
 }
 
-/// One saved flow is three words, a tag and a flag.
-const FLOW_BYTES: usize = 32
+/// One saved flow is about five words.
+const FLOW_BYTES: usize = 40
 
 const BRANCH_BYTES: usize = 16
+
+const LOOP_BYTES: usize = 20
+
+const USE_BYTES: usize = 12
 
 /// Bytes of saved flows and branches kept between bodies.
 const MOVE_KEEP_BYTES: usize = 16384
@@ -108,12 +150,22 @@ pub struct MoveState {
     dead: bool = false,
     saved: work::Work<Flow>,
     branches: work::Work<Branch>,
+    /// The open loops, innermost last.
+    loops: work::Work<LoopRows>,
+    /// The uses in the open loops of values from their heads, in order.
+    uses: work::Work<PendingUse>,
     /// The moves whose later use has had its error, by local and offset.
     reported: List<u64> = List<u64>.new(),
 }
 
 pub fn MoveState.new() MoveState {
-    return MoveState{ saved: work::Work<Flow>.new(), branches: work::Work<Branch>.new(), .. }
+    return MoveState{
+        saved: work::Work<Flow>.new(),
+        branches: work::Work<Branch>.new(),
+        loops: work::Work<LoopRows>.new(),
+        uses: work::Work<PendingUse>.new(),
+        ..
+    }
 }
 
 fn (m: mut MoveState)->reset() {
@@ -124,6 +176,8 @@ fn (m: mut MoveState)->reset() {
     }
     m.saved->reset(FLOW_BYTES, MOVE_KEEP_BYTES)
     m.branches->reset(BRANCH_BYTES, MOVE_KEEP_BYTES)
+    m.loops->reset(LOOP_BYTES, MOVE_KEEP_BYTES)
+    m.uses->reset(USE_BYTES, MOVE_KEEP_BYTES)
     m.reported->clear()
     m.dead = false
 }
@@ -136,13 +190,19 @@ fn (m: mut MoveState)->declared(locals: usize) {
     }
 }
 
-/// What `a` and `b`, the flows at the ends of two paths, are where they meet.
+/// What `a` and `b`, the flows at the ends of two paths, are where they meet:
+/// moved by `a`'s move, else by `b`'s, and from the outer loop's head.
 fn (a: Flow).join(b: Flow) Flow {
     var out: Flow = b
     if a.moved != null {
         out.moved = a.moved
     }
     out.ended = a.ended || b.ended
+    let x: ?u32 = a.pending
+    let y: ?u32 = b.pending
+    if x != null && (y == null || x < y) {
+        out.pending = x
+    }
     return out
 }
 
@@ -217,6 +277,202 @@ fn (m: mut MoveState)->branch_end(has_else: bool) {
     }
     m.dead = after
     m.saved->cut(usize(b.base))
+}
+
+/// Start a loop where `locals` are declared, before the part of its header
+/// that runs each pass: each one before it that is visible, not a parameter,
+/// and of a record whose value moves or a view, now comes from the loop's
+/// head.
+fn (w: mut BodyWorkspace)->loop_start(input: BodyInput) {
+    let n: usize = w.decls.len()
+    w.moves->declared(n)
+    let depth = u32(w.moves.loops.len() + 1)
+    let base = u32(w.moves.saved.len())
+    for _ in 0..<(3 * n) {
+        w.moves.saved->push(Flow{ .. })
+    }
+    w.moves.loops->push(LoopRows{ base: base, n: u32(n), uses: u32(w.moves.uses.len()), .. })
+    for i in 0..<n {
+        let d: LocalDecl = w.decls[i]
+        let held: bool = input.owner_type(d.type) || d.lies.count != 0
+        if !d.hidden && !d.param && w.moves.flows[i].pending == null && held {
+            w.moves.flows[i].pending = depth
+        }
+    }
+}
+
+/// The innermost loop's condition fails here, or its range ends: a path to
+/// the code after it.
+fn (m: mut MoveState)->loop_exit() {
+    let l: LoopRows = m.loops.top()
+    let rows: usize = usize(l.base + 2 * l.n)
+    for i in 0..<usize(l.n) {
+        m.saved->at(rows + i).* = m.flows[i]
+    }
+    m.loops->top().exit = m.dead
+}
+
+/// A `break` (`out`) or a `continue` of the innermost loop here: joined into
+/// the others of its kind, after which nothing is reached.
+fn (m: mut MoveState)->leave_loop(out: bool) {
+    if !m.dead {
+        let l: LoopRows = m.loops.top()
+        var rows: usize = usize(l.base)
+        let had: bool
+        if out {
+            had = l.breaks
+            m.loops->top().breaks = true
+        } else {
+            rows += usize(l.n)
+            had = l.continues
+            m.loops->top().continues = true
+        }
+        for i in 0..<usize(l.n) {
+            if had {
+                m.saved->at(rows + i).* = m.saved.at(rows + i).join(m.flows[i])
+            } else {
+                m.saved->at(rows + i).* = m.flows[i]
+            }
+        }
+    }
+    m.dead = true
+}
+
+/// Join the state in rows `from`, dead or not, into the one in rows `into`,
+/// null for none yet; returns whether the joined state is dead. A dead path
+/// adds nothing.
+fn (m: mut MoveState)->join_rows(
+    into: usize,
+    state: ?bool,
+    from: usize,
+    dead: bool,
+    n: usize,
+) ?bool {
+    if state == null || state {
+        for i in 0..<n {
+            m.saved->at(into + i).* = m.saved.at(from + i)
+        }
+        return dead
+    }
+    if dead {
+        return state
+    }
+    for i in 0..<n {
+        m.saved->at(into + i).* = m.saved.at(into + i).join(m.saved.at(from + i))
+    }
+    return false
+}
+
+/// End the innermost loop after its body. A value the end of a pass, or a
+/// `continue`, leaves moved is reported at its first use that came from the
+/// loop's head, which the next pass would make. A view read so whose place
+/// the pass changed is the borrow error at the change, which borrow checking
+/// reports: such a body leaves the slice. Then the code after the loop
+/// starts from its `break`s, its exit and the end of a pass.
+fn (w: mut BodyWorkspace)->loop_end(
+    source: diag::Source,
+    input: BodyInput,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let l: LoopRows = w.moves.loops->pop(0)
+    let n: usize = usize(l.n)
+    let depth = u32(w.moves.loops.len() + 1)
+    let breaks: usize = usize(l.base)
+    let back: usize = breaks + n
+    let exit: usize = back + n
+    // The next pass starts from the `continue`s joined with the pass's end.
+    let back_dead: bool
+    if l.continues {
+        if !w.moves.dead {
+            for i in 0..<n {
+                w.moves.saved->at(back + i).* = w.moves.saved.at(back + i).join(w.moves.flows[i])
+            }
+        }
+        back_dead = false
+    } else {
+        for i in 0..<n {
+            w.moves.saved->at(back + i).* = w.moves.flows[i]
+        }
+        back_dead = w.moves.dead
+    }
+    if !back_dead {
+        for i in 0..<n {
+            let flow: Flow = w.moves.saved.at(back + i)
+            let moved: ?Move = flow.moved
+            if moved == null && !flow.ended {
+                continue
+            }
+            var at: ?u32 = null
+            for u in w.moves.uses.items()[usize(l.uses)..] {
+                if usize(u.local) == i && u.depth <= depth {
+                    at = u.at
+                    break
+                }
+            }
+            if at == null {
+                continue
+            }
+            if flow.ended {
+                w.refused = "a view read in a loop whose pass changes the place it lies in, which borrow checking reports"
+                return BodyError.OutsideSlice
+            }
+            if moved != null {
+                w->report_moved(source, input, i, at, moved, true, mut diagnostics)
+            }
+        }
+    }
+    // A `break` met with a value from the loop's head is met in each later
+    // pass too, after what the pass before moved.
+    var after: ?bool = null
+    if l.breaks {
+        if !back_dead {
+            for i in 0..<n {
+                let d: ?u32 = w.moves.saved.at(breaks + i).pending
+                if d == null || d > depth {
+                    continue
+                }
+                var from: Flow = w.moves.saved.at(back + i)
+                let m: ?Move = from.moved
+                if m != null {
+                    var earlier: Move = m
+                    earlier.earlier = true
+                    from.moved = earlier
+                }
+                w.moves.saved->at(breaks + i).* = w.moves.saved.at(breaks + i).join(from)
+            }
+        }
+        after = false
+    }
+    let exited: ?bool = l.exit
+    if exited != null {
+        after = w.moves->join_rows(breaks, after, exit, exited, n)
+        after = w.moves->join_rows(breaks, after, back, back_dead, n)
+    }
+    if after == null {
+        w.moves.dead = true
+    } else {
+        for i in 0..<n {
+            w.moves.flows[i] = w.moves.saved.at(breaks + i)
+        }
+        w.moves.dead = after
+    }
+    // The loop's head is behind: only the loops around it still are.
+    for i in 0..<w.moves.flows.len() {
+        let d: ?u32 = w.moves.flows[i].pending
+        if d != null && d >= depth {
+            w.moves.flows[i].pending = null
+        }
+    }
+    var kept: usize = usize(l.uses)
+    for k in usize(l.uses)..<w.moves.uses.len() {
+        let u: PendingUse = w.moves.uses.at(k)
+        if u.depth < depth {
+            w.moves.uses->at(kept).* = u
+            kept += 1
+        }
+    }
+    w.moves.uses->cut(kept)
+    w.moves.saved->cut(breaks)
 }
 
 /// `own x` at a value written `value`: the `own` node, or null.
@@ -561,7 +817,7 @@ fn (w: mut BodyWorkspace)->take(
         return
     }
     let x: ast::Expr = arena.expr(name)
-    w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into }
+    w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into, .. }
 }
 
 /// A read, at `at`, of local `decl`: a value moved on a path here can't be
@@ -579,18 +835,26 @@ fn (w: mut BodyWorkspace)->use_local(
     w.moves->declared(w.decls.len())
     let moved: ?Move = w.moves.flows[decl].moved
     if moved != null {
-        w->report_moved(source, input, decl, at, moved, mut diagnostics)
+        w->report_moved(source, input, decl, at, moved, moved.earlier, mut diagnostics)
+        return
+    }
+    // A value from the head of an open loop: the next pass uses it too.
+    let d: ?u32 = w.moves.flows[decl].pending
+    if d != null && usize(d) <= w.moves.loops.len() {
+        w.moves.uses->push(PendingUse{ local: u32(decl), at: at, depth: d })
     }
 }
 
 /// Report a use, at `at`, of local `decl`, which move `m` left with no
-/// value. Each move is reported once.
+/// value, in this pass of a loop or in an `earlier` one. Each move is
+/// reported once.
 fn (w: mut BodyWorkspace)->report_moved(
     source: diag::Source,
     input: BodyInput,
     decl: usize,
     at: u32,
     m: Move,
+    earlier: bool,
     diagnostics: mut diag::DiagnosticList,
 ) {
     let key: u64 = (u64(decl) << 32) | u64(m.at)
@@ -612,14 +876,31 @@ fn (w: mut BodyWorkspace)->report_moved(
     } else {
         where = "on line ${line}"
     }
+    let into: String = into_text(source, m.into)
+    let said: String
+    if !earlier {
+        said = "`${x}` was moved ${into} ${where}, so it can't be used here"
+    } else if at == m.at {
+        said = "`${x}` was moved ${into} here in an earlier pass of the loop, so it can't be moved again"
+    } else {
+        said = "`${x}` was moved ${into} ${where} in an earlier pass of the loop, so it can't be used here"
+    }
     // A record of the file with a `cleanup` of its own, and no copy.
     let holds: String = "`${x}` is ${diag::an(record)}, which has no copy"
+    let fix: String
+    if !earlier {
+        fix = "use it before line ${line}, where it moves: ${holds}"
+    } else if l.mutable {
+        fix = "${holds}, so it moves in one pass only: leave the loop after the move, by `break` or `return`, or move it after the loop; or give `${x}` a new value after the move, before the next pass"
+    } else {
+        fix = "${holds}, so it moves in one pass only: leave the loop after the move, by `break` or `return`, or move it after the loop"
+    }
     diagnostics->add(
         source,
         at,
         "moved",
-        "`${x}` was moved ${into_text(source, m.into)} ${where}, so it can't be used here: ${diag::an(record)} isn't plain data, as `${record}` implements `std::Cleanup`, with a `cleanup` of its own",
-        "use it before line ${line}, where it moves: ${holds}",
+        "${said}: ${diag::an(record)} isn't plain data, as `${record}` implements `std::Cleanup`, with a `cleanup` of its own",
+        own fix,
     )
 }
 

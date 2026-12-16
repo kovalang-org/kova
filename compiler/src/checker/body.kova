@@ -2,7 +2,8 @@
 //! Statement and expression turns are frames on one stack, run by one driver
 //! loop that stops at the base it started from: a block's statements, an
 //! expression to check with its hint, an operator waiting for an operand, a
-//! statement waiting for its value, and an `if` waiting for its next block.
+//! statement waiting for its value, an `if` waiting for its next block, and
+//! a loop waiting for a bound, its condition or the end of its pass.
 //! No pending turn lives on the native stack, however deep the source nests.
 //!
 //! A body's locals are declared in order, parameters first, and never
@@ -100,6 +101,8 @@ struct LocalDecl {
     lies: Lies = Lies{ .. },
     /// A `let` of a place, which a fix gives away with `own` before it.
     named: bool = false,
+    /// Set for the counter of a range loop.
+    counter: ?Counter = null,
 }
 
 /// A block's statements so far: the pending rows from `base` up.
@@ -115,6 +118,10 @@ struct Arm {
 
 enum LeaveKind implements std::Equality {
     Return,
+    Break,
+    Continue,
+    /// A `for` with no header that no `break` of its own leaves.
+    Loop,
     If,
 }
 
@@ -129,6 +136,10 @@ enum FallKind implements std::Equality {
     BlockEnd,
     /// No condition of the `if` at `at` holds.
     NoElse,
+    /// The loop at `at` ends where its condition fails or its range ends.
+    LoopEnds,
+    /// A `break` leaves the loop with no header at `at`.
+    LoopBreaks,
 }
 
 /// Where a path through a block reaches its end without a `return`.
@@ -149,6 +160,8 @@ enum Completion {
     },
     /// The `else` of the `if` below.
     Else,
+    /// A pass of the loop below.
+    Pass,
 }
 
 /// A block's statements from `next`. `restore` is the local count to hide
@@ -333,6 +346,19 @@ enum CheckFrame {
     /// next value.
     Pointer {
         pointer: PendingPointer,
+    },
+    /// A loop waiting for the end of its pass, which is above it.
+    For {
+        state: ForState,
+    },
+    /// A `for cond` waiting for its condition's value.
+    LoopCond {
+        state: ForState,
+    },
+    /// A range loop waiting for a bound's value.
+    Bound {
+        state: ForState,
+        turn: BoundTurn,
     },
 }
 
@@ -1003,8 +1029,13 @@ fn (w: mut BodyWorkspace)->statement(
             }
             w.frames->push(CheckFrame.Expr{ node: node, hint: hint, cond: false })
         }
+        ast::Stmt.For => {
+            try w->for_statement(mut out, source, arena, input, scope, stmt.value, mut diagnostics)
+        }
+        ast::Stmt.Break => w->leave(source, scope, stmt.start, true, mut diagnostics)
+        ast::Stmt.Continue => w->leave(source, scope, stmt.start, false, mut diagnostics)
         _ => {
-            w.refused = "a statement other than a `return`, a local, an assignment, a `hold` or an expression"
+            w.refused = "a statement other than a `return`, a local, an assignment, a `hold`, an expression or a loop"
             return BodyError.OutsideSlice
         }
     }
@@ -1097,6 +1128,10 @@ fn (w: mut BodyWorkspace)->resume(
                 w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
             }
             w.moves.dead = true
+        }
+        CheckFrame.LoopCond => w->loop_condition(frame.state, v)
+        CheckFrame.Bound => {
+            try w->bound(mut out, source, arena, input, frame.state, frame.turn, v, mut diagnostics)
         }
         CheckFrame.Cond => {
             // The block starts from the state after its condition.
@@ -1202,6 +1237,10 @@ fn (w: mut BodyWorkspace)->resume(
                     "`${name}` is a parameter taken read-only, so it can't change",
                     "copy it into a `var` and change that, as in `var ${typed("${name}_copy", l.type, t)} = ${name}`; or, for the caller to see the change, take it as `mut`, `${name}: mut ${t}`",
                 )
+                return
+            }
+            if l.counter != null {
+                try w->assign_counter(mut out, source, arena, input, a, l, v, mut diagnostics)
                 return
             }
             if !l.mutable {
@@ -1388,6 +1427,7 @@ fn (w: mut BodyWorkspace)->finish(
             state->arm_ended(scope)
             w->end_if(mut out, base, state, done)
         }
+        Completion.Pass => try w->end_loop(source, base, input, done, mut diagnostics)
     }
     return null
 }
@@ -1619,6 +1659,18 @@ fn (w: mut BodyWorkspace)->warn_unreachable(source: diag::Source, at: u32, left:
             message = "this line can't be reached: the `return` on line ${line} leaves before it"
             what = "`return`"
         }
+        LeaveKind.Break => {
+            message = "this line can't be reached: the `break` on line ${line} leaves before it"
+            what = "`break`"
+        }
+        LeaveKind.Continue => {
+            message = "this line can't be reached: the `continue` on line ${line} leaves before it"
+            what = "`continue`"
+        }
+        LeaveKind.Loop => {
+            message = "this line can't be reached: no `break` leaves the loop on line ${line}"
+            what = "loop"
+        }
         LeaveKind.If => {
             message = "this line can't be reached: every block of the `if` on line ${line} leaves"
             what = "`if`"
@@ -1662,6 +1714,24 @@ fn missing_return(
                 "missing-return",
                 "`${name}` returns ${diag::an(result)}, but when no condition of this `if` holds, its body ends without a `return`",
                 "add `return` and ${diag::an(result)} value after the `if`",
+            )
+        }
+        FallKind.LoopEnds => {
+            diagnostics->add(
+                source,
+                fall.at,
+                "missing-return",
+                "`${name}` returns ${diag::an(result)}, but when this loop ends, its body ends without a `return`",
+                "add `return` and ${diag::an(result)} value after the loop",
+            )
+        }
+        FallKind.LoopBreaks => {
+            diagnostics->add(
+                source,
+                fall.at,
+                "missing-return",
+                "`${name}` returns ${diag::an(result)}, but when a `break` leaves this loop, its body ends without a `return`",
+                "add `return` and ${diag::an(result)} value after the loop",
             )
         }
         FallKind.BlockEnd => {
@@ -1764,6 +1834,17 @@ fn (w: mut BodyWorkspace)->warn_unused(
             )
             continue
         }
+        let counter: ?Counter = l.counter
+        if counter != null {
+            w->warn(
+                source,
+                l.start,
+                "unused-counter",
+                "the counter `${name}` is never read",
+                "name it `_`: `for _ in ${counter.range_text(source, arena)} {`",
+            )
+            continue
+        }
         let declared: ?LocalSpan = l.declared
         // Any call its value or an assignment runs is kept.
         let calls: String
@@ -1853,6 +1934,9 @@ fn statement_start(arena: ast::Arena, s: ast::Stmt) u32 {
         ast::Stmt.Ret => return s.value.start
         ast::Stmt.Expr => return arena.expr(s.value).start
         ast::Stmt.Hold => return s.value.start
+        ast::Stmt.For => return s.value.start
+        ast::Stmt.Break => return s.start
+        ast::Stmt.Continue => return s.start
         _ => return 0
     }
 }

@@ -1,0 +1,618 @@
+//! Loops: `for` with no header, `for cond`, `for i in a..<b` (or `..=`,
+//! reversed), `break` and `continue`, as frames of the body's check stack.
+//!
+//! A loop's pass is a block of its own, inside the loop's scope, where a
+//! range's counter is declared: neither is visible after the loop. The
+//! counter has the type of the bounds, which is one integer type: a literal
+//! bound takes it from the other, and two literals count in `usize`. A
+//! range's bounds are checked before the loop starts, a condition at the
+//! start of each pass. The moves a pass makes are joined at the loop's
+//! back edge and after it as the existing compiler does (`moves.kova`).
+//!
+//! Not in this slice, and left to the body's other steps: loops over the
+//! items of a list and over an iterator, with their captures; `for let`;
+//! a bound that is a float or of a type parameter.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+/// The range a counter counts over, as written, for a warning's fix.
+struct Counter {
+    start: ast::ExprRef,
+    end: ast::ExprRef,
+    inclusive: bool,
+    reversed: bool,
+}
+
+/// The range as a header writes it: `a..<b`, or `(a..<b).reversed()`.
+fn (c: Counter).range_text(source: diag::Source, arena: ast::Arena) String {
+    let text: String = "${parser::range_bound_text(source.text, c.start, arena)}${range_op(c.inclusive)}${parser::range_bound_text(source.text, c.end, arena)}"
+    if c.reversed {
+        return "(${text}).reversed()"
+    }
+    return text
+}
+
+fn range_op(inclusive: bool) String {
+    if inclusive {
+        return "..="
+    }
+    return "..<"
+}
+
+/// A range's checked header.
+struct RangeHead {
+    /// The counter's local, null for `_`.
+    counter: ?u32,
+    type: checked::Type,
+    start: checked::ExprId,
+    end: checked::ExprId,
+}
+
+/// A `for` being checked, as written.
+struct ForState {
+    node: ast::For,
+    /// The local count before it: what it declares is hidden at its end.
+    restore: u32,
+    cond: ?checked::ExprId = null,
+    head: ?RangeHead = null,
+}
+
+/// The range of a range loop's header.
+fn (s: ForState).range() ast::Range {
+    let header: ast::ForHeader = s.node.header
+    match header {
+        ast::ForHeader.Range => return header.value
+        _ => panic("a range turn of a loop with no range")
+    }
+}
+
+/// Which bound of a range is checked next.
+enum BoundTurn {
+    /// The start, then the end: in `usize` when both are literals.
+    Start {
+        literals: bool,
+    },
+    End {
+        start: checked::ExprId,
+    },
+    /// The end first, whose type the literal start then takes.
+    EndFirst,
+    StartAfter {
+        end: checked::ExprId,
+    },
+}
+
+/// Start the check of `f`, a statement of the block `scope` continues.
+fn (w: mut BodyWorkspace)->for_statement(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    scope: ScopeState,
+    f: ast::For,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    if f.pull(arena) != null {
+        w.refused = "`for let`"
+        return BodyError.OutsideSlice
+    }
+    let state = ForState{ node: f, restore: u32(w.decls.len()), .. }
+    let header: ast::ForHeader = f.header
+    match header {
+        ast::ForHeader.Endless => {
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            w->loop_start(input)
+            w->open_pass(state)
+        }
+        ast::ForHeader.Cond => {
+            let cond: ast::ExprRef = header.value
+            let inner: ast::ExprKind = arena.expr(cond.strip_parens(arena)).kind
+            match inner {
+                ast::ExprKind.Bool => {
+                    if inner.value {
+                        diagnostics->add(
+                            source,
+                            arena.expr(cond).start,
+                            "endless-loop",
+                            "a loop that runs until a `break` has no condition, so `for true` is written `for`",
+                            "write `for {`",
+                        )
+                    }
+                }
+                _ => {}
+            }
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            // The condition runs before each pass.
+            w->loop_start(input)
+            w.frames->push(CheckFrame.LoopCond{ state: state })
+            w.frames->push(CheckFrame.Expr{ node: cond, hint: checked::BOOL, cond: true })
+        }
+        ast::ForHeader.Range => {
+            let r: ast::Range = header.value
+            if literal_mark(arena, r.start, false) || literal_mark(arena, r.end, false) {
+                w.refused = "a float bound of a range"
+                return BodyError.OutsideSlice
+            }
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            let start_literal: bool = parser::needs_context(r.start, arena)
+            let end_literal: bool = parser::needs_context(r.end, arena)
+            if start_literal && end_literal {
+                if literal_mark(arena, r.start, true) || literal_mark(arena, r.end, true) {
+                    let start: String = expr_text(source, arena, r.start)
+                    diagnostics->add(
+                        source,
+                        arena.expr(r.start).start,
+                        "literal-range",
+                        "a range of two literals counts in `usize`, which has no negative values",
+                        "give one bound a signed type, as in `i32(${start})${range_op(r.inclusive)}${parser::range_bound_text(source.text, r.end, arena)}`",
+                    )
+                    let failed: checked::ExprId = w->err(mut out)
+                    try w->range_ready(
+                        mut out,
+                        source,
+                        arena,
+                        input,
+                        state,
+                        failed,
+                        failed,
+                        mut diagnostics,
+                    )
+                    return
+                }
+                w.frames->push(
+                    CheckFrame.Bound{ state: state, turn: BoundTurn.Start{ literals: true } },
+                )
+                w.frames->push(CheckFrame.Expr{ node: r.start, hint: checked::USIZE, cond: false })
+            } else if start_literal {
+                // The start runs first, but is checked once the end gives its type.
+                w.frames->push(CheckFrame.Bound{ state: state, turn: BoundTurn.EndFirst })
+                w.frames->push(CheckFrame.Expr{ node: r.end, hint: null, cond: false })
+            } else {
+                w.frames->push(
+                    CheckFrame.Bound{ state: state, turn: BoundTurn.Start{ literals: false } },
+                )
+                w.frames->push(CheckFrame.Expr{ node: r.start, hint: null, cond: false })
+            }
+        }
+        ast::ForHeader.Each => {
+            w.refused = "a loop over the items of a list or an iterator"
+            return BodyError.OutsideSlice
+        }
+    }
+}
+
+/// The type a literal bound takes from the other bound, of type `t`.
+fn bound_hint(t: checked::Type) checked::Type {
+    if t.is_int() {
+        return t
+    }
+    return checked::ERR
+}
+
+/// Take a bound's value `v` on turn `turn`.
+fn (w: mut BodyWorkspace)->bound(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    state: ForState,
+    turn: BoundTurn,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let r: ast::Range = state.range()
+    match turn {
+        BoundTurn.Start => {
+            let hint: ?checked::Type
+            if turn.literals {
+                hint = checked::USIZE
+            } else if parser::needs_context(r.end, arena) {
+                hint = bound_hint(out.expr(v).type)
+            } else {
+                hint = null
+            }
+            w.frames->push(CheckFrame.Bound{ state: state, turn: BoundTurn.End{ start: v } })
+            w.frames->push(CheckFrame.Expr{ node: r.end, hint: hint, cond: false })
+        }
+        BoundTurn.End => {
+            try w->range_ready(mut out, source, arena, input, state, turn.start, v, mut diagnostics)
+        }
+        BoundTurn.EndFirst => {
+            let hint: checked::Type = bound_hint(out.expr(v).type)
+            w.frames->push(CheckFrame.Bound{ state: state, turn: BoundTurn.StartAfter{ end: v } })
+            w.frames->push(CheckFrame.Expr{ node: r.start, hint: hint, cond: false })
+        }
+        BoundTurn.StartAfter => {
+            try w->range_ready(mut out, source, arena, input, state, v, turn.end, mut diagnostics)
+        }
+    }
+}
+
+/// Whether a bound written `e`, of type `t`, counts: an integer, or a value
+/// that already failed. Else it is reported.
+fn bound_ok(
+    source: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) bool!BodyError {
+    if t == checked::ERR || t.is_int() {
+        return true
+    }
+    diagnostics->add(
+        source,
+        arena.expr(e).start,
+        "range-type",
+        "a range counts integers, so a bound can't be ${diag::an(try scalar_type_name(t))}",
+        "give both bounds one integer type, as in `0..<n`",
+    )
+    return false
+}
+
+/// The range's bounds are checked, `start` and `end`: judge them, declare
+/// the counter and start the loop. One error per range: the end is judged
+/// only if the start is right.
+fn (w: mut BodyWorkspace)->range_ready(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    state: ForState,
+    start: checked::ExprId,
+    end: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let r: ast::Range = state.range()
+    let lt: checked::Type = out.expr(start).type
+    let rt: checked::Type = out.expr(end).type
+    var ty: checked::Type = checked::ERR
+    if (
+        try bound_ok(source, arena, r.start, lt, mut diagnostics)
+        && try bound_ok(source, arena, r.end, rt, mut diagnostics)
+        && lt != checked::ERR
+        && rt != checked::ERR
+    ) {
+        if lt != rt {
+            // Into the wider type.
+            let to: checked::Type
+            let side: ast::ExprRef
+            if rt.holds_all(lt) {
+                to = rt
+                side = r.start
+            } else {
+                to = lt
+                side = r.end
+            }
+            diagnostics->add(
+                source,
+                r.op_start,
+                "type-mismatch",
+                "the bounds of a range have one type, but they are `${try scalar_type_name(lt)}` and `${try scalar_type_name(rt)}`",
+                "convert one side, as in `${try scalar_type_name(to)}(${expr_text(source, arena, side)})`",
+            )
+        } else {
+            ty = lt
+        }
+    }
+    // A range of two literals that is empty is a mistake the compiler can see.
+    let op: String = range_op(r.inclusive)
+    let a: ?Literal = literal_value(source, arena, r.start)
+    let b: ?Literal = literal_value(source, arena, r.end)
+    if ty != checked::ERR && a != null && b != null {
+        let empty: bool
+        if r.inclusive {
+            empty = b.below(a)
+        } else {
+            empty = !a.below(b)
+        }
+        if empty {
+            var name: String = r.counter.text(source).clone()
+            if name == "_" {
+                name = "i"
+            }
+            let fix: String
+            if b.below(a) {
+                fix = "put the lower bound first; to count down, write `for ${name} in (${parser::range_bound_text(source.text, r.end, arena)}${op}${parser::range_bound_text(source.text, r.start, arena)}).reversed() {`"
+            } else {
+                fix = "write the bounds it counts between, or remove the loop"
+            }
+            diagnostics->add(
+                source,
+                arena.expr(r.start).start,
+                "empty-range",
+                "`${expr_text(source, arena, r.start)}${op}${expr_text(source, arena, r.end)}` is empty, so this loop never runs",
+                own fix,
+            )
+        }
+    }
+    let counter: ?u32
+    if r.counter.text(source) != "_" {
+        try w->declare(mut out, source, input, r.counter, ty, false, false, mut diagnostics)
+        let k: usize = w.decls.len() - 1
+        w.decls[k].counter = Counter{
+            start: r.start,
+            end: r.end,
+            inclusive: r.inclusive,
+            reversed: r.reversed,
+        }
+        counter = w.decls[k].local.index - w.locals_base
+    } else {
+        counter = null
+    }
+    var ready: ForState = state
+    ready.head = RangeHead{ counter: counter, type: ty, start: start, end: end }
+    w->loop_start(input)
+    // The range may be empty: the code after the loop starts from here too.
+    w.moves->loop_exit()
+    w->open_pass(ready)
+}
+
+/// A `for cond`'s condition is checked, `v`: where it fails, the loop ends.
+fn (w: mut BodyWorkspace)->loop_condition(state: ForState, v: checked::ExprId) {
+    var ready: ForState = state
+    ready.cond = v
+    w.moves->loop_exit()
+    w->open_pass(ready)
+}
+
+/// Check the loop's pass, a block of its own.
+fn (w: mut BodyWorkspace)->open_pass(state: ForState) {
+    w.frames->push(CheckFrame.For{ state: state })
+    w->open_scope(state.node.body, Completion.Pass)
+}
+
+/// The loop's pass ended, `done`: end its flow, hide its counter and add it
+/// to its block. An endless loop that no `break` of its own leaves always
+/// leaves its block; the end of any other is where its block may fall off.
+fn (w: mut BodyWorkspace)->end_loop(
+    source: diag::Source,
+    base: usize,
+    input: BodyInput,
+    done: checked::Block,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let frame: CheckFrame = w.frames->pop(base)
+    let state: ForState
+    match frame {
+        CheckFrame.For => state = frame.state
+        _ => panic("a loop's pass outside its loop")
+    }
+    try w->loop_end(source, input, mut diagnostics)
+    for i in usize(state.restore)..<w.decls.len() {
+        w.decls[i].hidden = true
+    }
+    let f: ast::For = state.node
+    let end: checked::Loc = w.loc(source, f.body.end)
+    let head: ?RangeHead = state.head
+    let r: ?ast::Range
+    let endless: bool
+    let header: ast::ForHeader = f.header
+    match header {
+        ast::ForHeader.Range => {
+            r = header.value
+            endless = false
+        }
+        ast::ForHeader.Endless => {
+            r = null
+            endless = true
+        }
+        _ => {
+            r = null
+            endless = false
+        }
+    }
+    let row: checked::Stmt
+    if head != null && r != null {
+        row = checked::Stmt.Range{
+            range: checked::RangeLoop{
+                counter: head.counter,
+                type: head.type,
+                start: head.start,
+                end: head.end,
+                inclusive: r.inclusive,
+                reversed: r.reversed,
+                body: done.stmts,
+                body_end: end,
+                ..
+            },
+        }
+    } else {
+        row = checked::Stmt.Loop{ cond: state.cond, body: done.stmts, body_end: end }
+    }
+    var parent: ScopeState = w->pop_scope(base)
+    w.pending->push(row)
+    if endless && !f.has_break && parent.left == null {
+        parent.left = Leave{ at: f.start, kind: LeaveKind.Loop }
+    }
+    if endless {
+        parent.tail = FallOff{ at: f.start, kind: FallKind.LoopBreaks }
+    } else {
+        parent.tail = FallOff{ at: f.start, kind: FallKind.LoopEnds }
+    }
+    w.frames->push(CheckFrame.Scope{ scope: parent })
+}
+
+/// `break` (`out`) or `continue` at `at`, a statement of the block `rest`
+/// continues. Nothing after it in its block runs. Outside a loop it is an
+/// error, and leaves nothing in the tree.
+fn (w: mut BodyWorkspace)->leave(
+    source: diag::Source,
+    rest: ScopeState,
+    at: u32,
+    out: bool,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    var scope: ScopeState = rest
+    if scope.left == null {
+        if out {
+            scope.left = Leave{ at: at, kind: LeaveKind.Break }
+        } else {
+            scope.left = Leave{ at: at, kind: LeaveKind.Continue }
+        }
+    }
+    if w.moves.loops.len() == 0 {
+        let message: String
+        if out {
+            message = "`break` leaves a loop, and this is not inside one"
+        } else {
+            message = "`continue` starts the next pass of a loop, and this is not inside one"
+        }
+        diagnostics->add(
+            source,
+            at,
+            "outside-loop",
+            own message,
+            "to leave the function here, write `return`",
+        )
+    } else {
+        w.moves->leave_loop(out)
+        let loc: checked::Loc = w.loc(source, at)
+        if out {
+            w.pending->push(checked::Stmt.Break{ loc: loc })
+        } else {
+            w.pending->push(checked::Stmt.Continue{ loc: loc })
+        }
+    }
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+}
+
+/// An assignment `a` of `v` to the counter `l` of a range loop: the loop
+/// gives it its values.
+fn (w: mut BodyWorkspace)->assign_counter(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    a: PendingAssign,
+    l: LocalDecl,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let named: ?diag::Spelling = l.name
+    if named == null {
+        panic("a counter no name reaches")
+    }
+    if a.op == null && l.type != checked::ERR {
+        let taken = Taken{
+            written: a.value,
+            into: Sink.Local{ name: named },
+            to: To.Assign,
+            errors: a.errors,
+            ..
+        }
+        try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
+    }
+    let name: String = local_name(source, l)
+    var copy: String = "${name}_copy"
+    if l.type != checked::ERR {
+        copy = typed(copy, l.type, try scalar_type_name(l.type))
+    }
+    diagnostics->add(
+        source,
+        a.target,
+        "assign-counter",
+        "`${name}` is the counter of a range loop, which gives it a new value each pass, so the body can't change it",
+        "for your own step, declare a `var` before a `for cond`; or change a copy: `var ${copy} = ${name}`",
+    )
+}
+
+/// An integer literal's value, as a sign and a magnitude.
+struct Literal {
+    negative: bool,
+    magnitude: u64,
+}
+
+fn (a: Literal).below(b: Literal) bool {
+    let an: bool = a.negative && a.magnitude != 0
+    let bn: bool = b.negative && b.magnitude != 0
+    if an != bn {
+        return an
+    }
+    if an {
+        return a.magnitude > b.magnitude
+    }
+    return a.magnitude < b.magnitude
+}
+
+/// The value of an integer literal, written alone or as a conversion such
+/// as `u8(5)`.
+fn literal_value(source: diag::Source, arena: ast::Arena, e: ast::ExprRef) ?Literal {
+    var inner: ast::ExprRef = e.strip_parens(arena)
+    let kind: ast::ExprKind = arena.expr(inner).kind
+    match kind {
+        ast::ExprKind.Call => {
+            let args: []ast::ExprRef = arena.operands.get(kind.args)
+            if checked::Type.from_name(kind.callee.text(source)) == null || args.len() != 1 {
+                return null
+            }
+            inner = args[0].strip_parens(arena)
+        }
+        _ => {}
+    }
+    let lit: ast::ExprKind = arena.expr(inner).kind
+    match lit {
+        ast::ExprKind.Int => return Literal{ negative: lit.negative, magnitude: lit.magnitude }
+        _ => return null
+    }
+}
+
+/// Whether `e` holds a float literal anywhere, or with `minus`, a minus: a
+/// negative literal or a negation.
+fn literal_mark(arena: ast::Arena, e: ast::ExprRef, minus: bool) bool {
+    var todo = List<ast::ExprRef>.from([e])
+    for {
+        let next: ?ast::ExprRef = todo->pop()
+        if next == null {
+            return false
+        }
+        let kind: ast::ExprKind = arena.expr(next).kind
+        match kind {
+            ast::ExprKind.Int => {
+                if minus && kind.negative {
+                    return true
+                }
+            }
+            ast::ExprKind.Float => {
+                if !minus || kind.negative {
+                    return true
+                }
+            }
+            ast::ExprKind.Paren => todo->push(kind.value)
+            ast::ExprKind.Unary => {
+                if minus && kind.op == ast::UnaryOp.Neg {
+                    return true
+                }
+                todo->push(kind.operand)
+            }
+            ast::ExprKind.Binary => {
+                todo->push(kind.rhs)
+                todo->push(kind.lhs)
+            }
+            ast::ExprKind.ArrayLit => {
+                for x in arena.operands.get(kind.items) {
+                    todo->push(x)
+                }
+            }
+            ast::ExprKind.Call => {
+                for x in arena.operands.get(kind.args) {
+                    todo->push(x)
+                }
+            }
+            ast::ExprKind.PathCall => {
+                for x in arena.operands.get(kind.args) {
+                    todo->push(x)
+                }
+            }
+            ast::ExprKind.MethodCall => {
+                for x in arena.operands.get(kind.args) {
+                    todo->push(x)
+                }
+            }
+            _ => {}
+        }
+    }
+}
