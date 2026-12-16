@@ -1,0 +1,359 @@
+//! The packages of a build: the one being built and the dependencies it
+//! selects, as rows the command's source consumers read, and what their `[c]`
+//! asks for, joined in the order a static link needs.
+
+import std
+import std::fs
+import kova_selfhost::diag
+
+/// The dependency the package being built lists that brings in one it
+/// doesn't: what a fix of the second names.
+pub struct Via {
+    pub name: String,
+    pub version: String,
+    /// Its directory, relative to the package being built, if it is local.
+    pub local: ?String = null,
+}
+
+/// A package of the build: the one being built, or a dependency.
+pub struct Package {
+    pub name: String,
+    /// As its manifest gives it; empty when it gives none.
+    pub version: String = "",
+    /// A dependency: its files are never formatted, its tests never built, and
+    /// its warnings are its own author's.
+    pub dep: bool,
+    /// The modules another package may import, by path: the root module, and
+    /// each that `public` lists.
+    pub public: List<String> = List<String>.new(),
+    /// The packages its `[deps]` lists, by name: the only ones it imports.
+    pub deps: List<String> = List<String>.new(),
+    /// How a package lists this one under `[deps]`, at the version the build
+    /// uses, for a fix. Empty for the package being built.
+    pub line: String = "",
+    /// Its directory, which holds its manifest and `c.h`; empty for the
+    /// package being built, which is in the directory given.
+    pub dir: String = "",
+    /// What its `[c]` lists.
+    pub c: Ctable = Ctable{ .. },
+    /// The manifest, which the errors of what `[c]` lists are reported in;
+    /// null when it lists nothing.
+    pub c_src: ?diag::Source = null,
+    /// `[release]`'s `checks`: a release build of this package, when it is the
+    /// one built, keeps the checks.
+    pub checks: bool = true,
+    /// For a dependency the package being built doesn't list, the one it
+    /// lists that brings this one in.
+    pub via: ?Via = null,
+    /// A local dependency's path, relative to the package being built.
+    pub local: ?String = null,
+}
+
+/// Whether another package may import its module `path`.
+pub fn (p: Package).exports(path: String) bool {
+    for x in p.public {
+        if x == path {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether it lists the package `name` under `[deps]`.
+pub fn (p: Package).needs(name: String) bool {
+    for x in p.deps {
+        if x == name {
+            return true
+        }
+    }
+    return false
+}
+
+/// The fix of what a dependency's author wrote, its files, its C or its
+/// imports: another version of it, or of the dependency listed that brings
+/// it in.
+pub fn (p: Package).another_version() String {
+    if p.local != null {
+        return "fix the local package at `${p.local}`"
+    }
+    let v: ?Via = p.via
+    if v == null {
+        return "depend on another version of `${p.name}` than ${p.version}"
+    }
+    if v.local != null {
+        return "change the Git dependency on `${p.name}` brought in by the local package at `${v.local}`"
+    }
+    return "depend on another version of `${v.name}` than ${v.version}, which brings in `${p.name}` ${p.version}"
+}
+
+/// How `from` can list `to` in its own manifest. A local path is relative to
+/// that manifest.
+pub fn (from: Package).dependency_fix(to: Package) String {
+    if to.local != null && from.dep {
+        if from.local == null {
+            return "the Git package must list `${to.name}` from Git, not by local path: ${from.another_version()}"
+        }
+        return "add `${to.name} = { path = \"${relative_dir(from.dir, to.dir)}\" }` under `[deps]` in `${from.local}/kova.toml`"
+    }
+    return "add `${to.line}` under `[deps]` in `kova.toml`"
+}
+
+/// The package that manifest `m` describes; a dependency's with `dep`.
+pub fn (m: Manifest).package(dep: bool) Package {
+    var public = List<String>.new()
+    public->push(m.name.clone())
+    for p in m.public {
+        public->push("${m.name}::${p.path}")
+    }
+    var deps = List<String>.new()
+    for r in m.requires {
+        deps->push(r.name.clone())
+    }
+    let c_src: ?diag::Source
+    if m.c.libs.len() + m.c.sources.len() > 0 {
+        c_src = m.src.clone()
+    } else {
+        c_src = null
+    }
+    return Package{
+        name: m.name.clone(),
+        version: m.version.clone(),
+        dep: dep,
+        public: own public,
+        deps: own deps,
+        c: m.c.clone(),
+        c_src: own c_src,
+        checks: m.checks,
+        ..
+    }
+}
+
+/// The command's package rows: the package being built is row zero, its
+/// dependencies follow in the order the command first reads one of their
+/// files.
+pub struct Packages {
+    pub root: ?Package = null,
+    pub dependencies: List<Package> = List<Package>.new(),
+}
+
+/// Adds `p` and returns its row: the root package, or the next dependency.
+pub fn (rows: mut Packages)->intern(p: own Package) u32 {
+    if !p.dep {
+        rows.root = own p
+        return 0
+    }
+    rows.dependencies->push(own p)
+    return u32(rows.dependencies.len())
+}
+
+/// The package of row `id`; null for a file of std or of a directory with no
+/// manifest.
+pub fn (rows: Packages).get(id: ?u32) ?Package in rows {
+    if id == null {
+        return null
+    }
+    if id == 0 {
+        return rows.root
+    }
+    let k = usize(id) - 1
+    if k >= rows.dependencies.len() {
+        return null
+    }
+    return rows.dependencies[k]
+}
+
+/// `dir` relative to `root`, both canonical, as `../json` or `.`.
+pub fn relative_dir(root: String, dir: String) String {
+    var i: usize = 0
+    var j: usize = 0
+    // The common leading parts.
+    for {
+        let a: ?Part = next_part(root, i)
+        let b: ?Part = next_part(dir, j)
+        if a == null || b == null || root[a.start..<a.end] != dir[b.start..<b.end] {
+            break
+        }
+        i = a.end
+        j = b.end
+    }
+    var rest: usize = j
+    for rest < dir.len() && dir[rest] == '/' {
+        rest += 1
+    }
+    var up: usize = 0
+    for {
+        let a: ?Part = next_part(root, i)
+        if a == null {
+            break
+        }
+        up += 1
+        i = a.end
+    }
+    if up == 0 {
+        if rest == dir.len() {
+            return "."
+        }
+        return dir[rest..].clone()
+    }
+    var out: String = "../".repeat(up - 1)
+    out->append("..")
+    if rest < dir.len() {
+        out->append("/")
+        out->append(dir[rest..])
+    }
+    return out
+}
+
+struct Part {
+    start: usize,
+    end: usize,
+}
+
+/// The next `/`-separated part of `s` from `at`, skipping empty ones.
+fn next_part(s: String, at: usize) ?Part {
+    var start: usize = at
+    for start < s.len() && s[start] == '/' {
+        start += 1
+    }
+    if start == s.len() {
+        return null
+    }
+    var end: usize = start
+    for end < s.len() && s[end] != '/' {
+        end += 1
+    }
+    return Part{ start: start, end: end }
+}
+
+/// A C source of the build: its package's directory, absolute where it can be
+/// had, its path from there, and where its manifest lists it. `owner` is the
+/// package's place in the slice `c_build` was given, whose `c_src` is the
+/// manifest.
+pub struct Csource {
+    pub dir: String,
+    pub path: String,
+    pub at: u32,
+    pub owner: usize,
+}
+
+/// A manifest's line that lists a library.
+pub struct Asked {
+    pub at: u32,
+    pub owner: usize,
+}
+
+/// A C library of the build, and each manifest's line that lists it.
+pub struct Clib {
+    pub name: String,
+    pub asked: List<Asked>,
+}
+
+/// What the `[c]` of every package of a build asks for.
+pub struct Cbuild {
+    pub sources: List<Csource> = List<Csource>.new(),
+    /// In the order a static link needs: a library after every package that
+    /// lists it, so after the libraries of the packages that depend on its
+    /// package.
+    pub libs: List<Clib> = List<Clib>.new(),
+    /// The directory of the package being built, absolute where it can be had.
+    pub dir: String = "",
+}
+
+/// `path` absolute, or as it is where it can't be resolved.
+fn real_or(path: String, io: std::Io) String {
+    let got: ?String!std::IoError = fs::realpath(path, io)
+    if got.error == null {
+        let found: ?String = own got
+        if found != null {
+            return found
+        }
+    }
+    return path.clone()
+}
+
+/// The `[c]` of `packages`, joined: the package being built first, each
+/// before the packages it depends on, and each library once, at its last
+/// place in that order. `own_dir` is the directory of the package being built.
+pub fn c_build(packages: []Package, own_dir: String, io: std::Io) Cbuild {
+    // Depth first, each package after its dependencies; then reversed.
+    var seen = List<bool>.filled(packages.len(), false)
+    var order = List<usize>.new()
+    for pass in 0..<2 {
+        for start, p in packages {
+            if (pass == 0 && p.dep) || seen[start] {
+                continue
+            }
+            post_order(packages, start, mut seen, mut order)
+        }
+    }
+    var out = Cbuild{ dir: real_or(own_dir, io), .. }
+    var k: usize = order.len()
+    for k > 0 {
+        k -= 1
+        let owner: usize = order[k]
+        let p: Package = packages[owner]
+        if p.c_src == null {
+            continue
+        }
+        if p.c.sources.len() > 0 {
+            let dir: String
+            if p.dir.len() > 0 {
+                dir = real_or(p.dir, io)
+            } else {
+                dir = real_or(own_dir, io)
+            }
+            for s in p.c.sources {
+                out.sources->push(
+                    Csource{ dir: dir.clone(), path: s.value.clone(), at: s.at, owner: owner },
+                )
+            }
+        }
+        for l in p.c.libs {
+            var listed: ?usize = null
+            for i, x in out.libs {
+                if x.name == l.value {
+                    listed = i
+                    break
+                }
+            }
+            var asked = List<Asked>.new()
+            if listed != null {
+                let earlier: Clib = out.libs->remove_at(listed)
+                asked = own earlier.asked
+            }
+            asked->push(Asked{ at: l.at, owner: owner })
+            out.libs->push(Clib{ name: l.value.clone(), asked: own asked })
+        }
+    }
+    return out
+}
+
+/// Appends `start` and each package it reaches through `deps`, each after
+/// those it depends on, to `order`; an explicit stack, as a chain of
+/// dependencies is the input's.
+fn post_order(packages: []Package, start: usize, seen: mut List<bool>, order: mut List<usize>) {
+    // Each open package and the next of its `deps` to visit.
+    var stack = List<[2]usize>.new()
+    seen[start] = true
+    stack->push([start, 0])
+    for stack.len() > 0 {
+        let top: usize = stack.len() - 1
+        let at: usize = stack[top][0]
+        let next: usize = stack[top][1]
+        let deps: List<String> = packages[at].deps
+        if next == deps.len() {
+            order->push(at)
+            stack->pop()
+            continue
+        }
+        stack[top][1] = next + 1
+        // Each package of that name, in the slice's order, as the reference visits them.
+        for d, q in packages {
+            if q.name == deps[next] && !seen[d] {
+                seen[d] = true
+                stack->push([d, 0])
+                break
+            }
+        }
+    }
+}

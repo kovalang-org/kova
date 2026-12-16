@@ -1,0 +1,2038 @@
+//! A package's dependencies. Each line of `[deps]` names a package, the Git
+//! repository it is fetched from at the tag `v` and its version, and the hash
+//! of its files, which the fetched files must have. A local path line instead
+//! reads a package in place and selects it ahead of any Git requests for that
+//! name. Only the root and packages reached through local paths may name
+//! another local path.
+//!
+//! The build takes, for each package, the highest version that any package in
+//! the graph asks for, and one copy of it (minimal version selection): every
+//! version asked for is read, for the versions its own manifest asks for, then
+//! the highest of each package is taken, and of those only the packages
+//! reached from the one being built. There is no lockfile: the manifests say
+//! it all. A dependency that asks for the package being built gets it.
+//!
+//! A fetched package is kept in one cache per machine,
+//! `$XDG_CACHE_HOME/kova/deps/` or `~/.cache/kova/deps/`, in a directory named
+//! after its hash and its URL, `b3-<hex>-<url hash>/`, which holds what a build
+//! reads and nothing else: its `kova.toml`, `src/`, `c.h`, and for each source
+//! its `[c]` lists, the directory it is in at the top, or the file alone. A
+//! hash already in the cache from the same URL is not fetched again; it is
+//! hashed again, and a changed entry is fetched again. A fetch locks its own
+//! `fetch-…` directory in the cache, fetches into it, and renames it into
+//! place once hashed, so builds that run at once share the cache. A line with
+//! no hash is refused without fetching. git fetches over https and ssh only,
+//! unless the environment's `GIT_ALLOW_PROTOCOL` says otherwise.
+//!
+//! The hash, `b3:` and 64 hex digits, is the BLAKE3 of those files in the
+//! order of their paths: for each, its path from the package's directory, a
+//! zero byte, its size in decimal, a zero byte, then its bytes. A link is no
+//! file. The version a line asks for is the one its files' `kova.toml` gives.
+//!
+//! An error in a dependency's manifest, or in a line of it, is its author's:
+//! its fix is another version of the package the one being built lists that
+//! brings it in.
+
+import std
+import std::fs
+import std::hex
+import std::mem
+import std::path
+import std::process
+import std::random
+import std::time
+import std::env
+import kova_selfhost::diag
+import kova_selfhost::store
+
+// Older compilers sweep `tmp-*` by age and take no locks, so a fetch uses
+// another prefix.
+const FETCH_PREFIX: String = "fetch-"
+const FILE_URL_FIX: String = "for a local package, use `kova add ../dir` or replace `git`, `version` and `hash` with `path = \"../dir\"`"
+const WEEK_SECONDS: i64 = 7 * 86400
+
+/// A selected dependency, its source directory and its manifest. Its label
+/// in errors is its path relative to the root manifest, or a Git package and
+/// version, as `json@1.2.0/`.
+pub struct Found {
+    pub package: Package,
+    pub dir: String,
+    pub label: String,
+    pub manifest: Manifest,
+    pub overrides_git: bool = false,
+}
+
+/// Where a copy of a package came from.
+pub enum NodeOrigin {
+    Path {
+        path: String,
+    },
+    Git {
+        url: String,
+        hash: String,
+    },
+}
+
+/// One copy of a package, whether local, cached or newly fetched. Its
+/// manifest is the resolver's, by place.
+pub struct Node {
+    pub name: String,
+    pub version: String,
+    pub dir: String,
+    pub label: String,
+    manifest: u32,
+    pub origin: NodeOrigin,
+}
+
+/// How a package lists the node under `[deps]`.
+pub fn (n: Node).table() String {
+    match n.origin {
+        NodeOrigin.Path => return "{ path = \"${n.origin.path}\" }"
+        NodeOrigin.Git => {
+            return "{ git = \"${n.origin.url}\", version = \"${n.version}\", hash = \"${n.origin.hash}\" }"
+        }
+    }
+}
+
+/// A node with its manifest, as `kova add` takes one.
+pub struct Fetched {
+    pub node: Node,
+    pub manifest: Manifest,
+}
+
+/// A selected version of a package wasn't in the cache.
+pub struct Missing {
+    pub name: String,
+    pub version: String,
+    pub direct: bool,
+}
+
+/// What a resolution gives: the root manifest back, the dependencies in the
+/// order they are reached, and, without fetching, the versions the cache
+/// lacks. `failed` where a line couldn't be had or a manifest has an error,
+/// each reported.
+pub struct Resolved {
+    pub root: Manifest,
+    pub found: List<Found> = List<Found>.new(),
+    pub missing: List<Missing> = List<Missing>.new(),
+    pub failed: bool = false,
+}
+
+/// Which dependencies a resolution reads.
+pub enum Scope implements std::Equality {
+    /// The lines of the root manifest.
+    Direct,
+    /// Everything they bring in.
+    Graph,
+}
+
+/// A line of `[deps]`: the manifest that holds it, by place, and its place in
+/// that manifest's lines.
+struct Line implements std::Equality {
+    manifest: u32,
+    index: u32,
+}
+
+/// A line met in the graph; `by`, the fetched package whose manifest holds it,
+/// as "`left` 1.0.0", or empty for a local manifest; and `top`, the root line
+/// that brings it in (itself, for a line of the package being built).
+struct Ask {
+    line: Line,
+    by: String = "",
+    top: Line,
+}
+
+/// The version of a package chosen so far.
+struct Choice {
+    version: String,
+    node: ?u32,
+    from_path: bool = false,
+    overrides_git: bool = false,
+}
+
+/// How a resolution may fetch: the build's, or `kova add`'s, which may read a
+/// root line with no hash by its tag.
+struct Fetching {
+    repairing: bool = false,
+}
+
+/// Pins dependency directories until the caller has finished with all their
+/// paths, including handing headers and sources to an external C compiler.
+/// A fetch asks for the cache to be trimmed when the pins are let go.
+pub struct Pins {
+    locks: List<fs::Lock> = List<fs::Lock>.new(),
+    trim: ?String = null,
+}
+
+/// Lets go of the pins, then trims the cache if a fetch asked for it.
+pub fn (pins: own Pins).finish(io: std::Io) {
+    let trim: ?String = pins.trim
+    let cache: String = trim ?? ""
+    drop_locks(own pins.locks)
+    if trim != null {
+        // Housekeeping: what it can't do, a later fetch tries again.
+        if (
+            sweep_packages(
+                cache,
+                store::cache_share(env::get("KOVA_CACHE_MIB", io) ?? ""),
+                io,
+            ).error
+            != null
+        ) {}
+    }
+}
+
+pub fn Pins.new() Pins {
+    return Pins{ .. }
+}
+
+fn drop_locks(locks: own List<fs::Lock>) {}
+
+fn release(held: own fs::Lock) {}
+
+/// Keeps the pin `lock` on the entry `entry`, marked as used now.
+fn (pins: mut Pins)->keep(held: own fs::Lock, dir: String, io: std::Io) {
+    pins.locks->push(own held)
+    if fs::set_mtime(dir, time::now(io), io).error != null {}
+}
+
+/// What the resolver reads: every manifest met, the root's first, and every
+/// copy of a package read.
+struct Resolver {
+    manifests: List<Manifest>,
+    nodes: List<Node> = List<Node>.new(),
+    choices: List<Choice> = List<Choice>.new(),
+    /// Each package's choice, by name.
+    chosen: Map<String, usize> = Map<String, usize>.new(),
+    /// The packages a local path dependency is being read for, against a cycle.
+    active: List<String> = List<String>.new(),
+}
+
+fn (rs: Resolver).require(l: Line) Require in rs {
+    return rs.manifests[usize(l.manifest)].requires[usize(l.index)]
+}
+
+fn (rs: Resolver).src(l: Line) diag::Source in rs {
+    return rs.manifests[usize(l.manifest)].src
+}
+
+fn (rs: Resolver).root() Manifest in rs {
+    return rs.manifests[0]
+}
+
+fn (rs: mut Resolver)->choose(name: String, c: own Choice) {
+    let at: ?usize = rs.chosen.get(name)
+    if at != null {
+        rs.choices[at] = own c
+        return
+    }
+    rs.chosen->put(name.clone(), rs.choices.len())
+    rs.choices->push(own c)
+}
+
+fn (rs: mut Resolver)->add_node(n: own Node) u32 {
+    rs.nodes->push(own n)
+    return u32(rs.nodes.len() - 1)
+}
+
+fn (rs: mut Resolver)->add_manifest(m: own Manifest) u32 {
+    rs.manifests->push(own m)
+    return u32(rs.manifests.len() - 1)
+}
+
+/// The fix of an error in `a`'s line: `fix`, when the line is the package's
+/// own. A dependency's manifest is its author's: the fix is a version that
+/// doesn't ask for it.
+fn (rs: Resolver).fix_at(a: Ask, fix: String) String {
+    if a.by.len() == 0 {
+        return fix.clone()
+    }
+    return rs.theirs(a.by, a.top)
+}
+
+/// The fix of an error in the manifest of `by`, as "`left` 1.0.0", which the
+/// package being built's line `top` brings in.
+fn (rs: Resolver).theirs(by: String, top: Line) String {
+    let r: Require = rs.require(top)
+    let src: diag::Source = rs.src(top)
+    let line: u32 = src.line_col(r.at).line
+    if r.name.len() == 0 {
+        return "add a version of this package whose manifest lists only Git dependencies"
+    }
+    if r.is_path() {
+        return "the `kova.toml` of ${by} is its author's to fix: change the Git dependency brought in by `${r.name}` at ${src.name}:${line}"
+    }
+    let own_line = "`${r.name}` ${r.version()}"
+    if by == own_line {
+        return "the `kova.toml` of ${by} is its author's to fix: depend on another version of `${r.name}`, at ${src.name}:${line}"
+    }
+    return "the `kova.toml` of ${by} is its author's to fix: depend on another version of `${r.name}`, at ${src.name}:${line}, which brings it in"
+}
+
+fn (rs: Resolver).hash_mismatch(
+    a: Ask,
+    expected: String,
+    actual: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let r: Require = rs.require(a.line)
+    let v: String = r.version()
+    diags->add(
+        rs.src(a.line),
+        r.at,
+        "deps-hash",
+        "`${r.name}` ${v}, fetched from `${r.url()}`, has the hash `${actual}`, and this line gives `${expected}`: its files at the tag `v${v}` are not the ones the hash was written for",
+        rs.fix_at(
+            a,
+            "see what changed at the tag; to build with these files, run `kova add ${r.name}@${v}`",
+        ),
+    )
+}
+
+/// The note for each local package used in place of a Git line.
+pub fn override_notes(found: []Found) String {
+    var out = ""
+    for d in found {
+        if d.overrides_git {
+            out->append(
+                "note: using `${d.manifest.name}` at `${d.package.local ?? ""}` instead of the Git dependency\n",
+            )
+        }
+    }
+    return out
+}
+
+/// The dependencies of `root`, in the order they are reached, fetching what
+/// the cache lacks. `failed` when one can't be had or a manifest has an
+/// error, each reported in `diags`.
+pub fn (root: own Manifest).resolve(
+    pins: mut Pins,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) Resolved!std::IoError {
+    return try (own root).resolve_fetched(Fetching{ .. }, mut pins, mut diags, io)
+}
+
+/// Validates a proposed edit against the whole graph. Pending hash repairs in
+/// the root are readable by tag so they can be made one at a time without
+/// missing URL conflicts.
+pub fn (root: own Manifest).resolve_for_add(
+    pins: mut Pins,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) Resolved!std::IoError {
+    return try (own root).resolve_fetched(Fetching{ repairing: true }, mut pins, mut diags, io)
+}
+
+fn (root: own Manifest).resolve_fetched(
+    fetching: Fetching,
+    pins: mut Pins,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) Resolved!std::IoError {
+    if root.requires.len() == 0 {
+        return Resolved{ root: own root, .. }
+    }
+    let before: usize = diags.items.len()
+    var out: Resolved = try (own root).resolve_graph(
+        null,
+        Scope.Graph,
+        fetching,
+        mut pins,
+        mut diags,
+        io,
+    )
+    out.failed = out.failed || diags.items.len() > before
+    return out
+}
+
+/// Reads the requested dependency scope with the build's version selection
+/// rules. Missing cache entries are not fetched, and a missing selected
+/// version does not select an older one.
+pub fn (root: own Manifest).resolve_cached(scope: Scope, io: std::Io) Resolved!std::IoError {
+    var pins = Pins{ .. }
+    var ignored = diag::DiagnosticList{ .. }
+    let cache: ?String = store::cache_path("deps", io)
+    let out: Resolved = try (own root).resolve_graph(
+        own cache,
+        scope,
+        null,
+        mut pins,
+        mut ignored,
+        io,
+    )
+    (own pins).finish(io)
+    return out
+}
+
+fn (root: own Manifest).resolve_graph(
+    cached: own ?String,
+    scope: Scope,
+    fetching: ?Fetching,
+    pins: mut Pins,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) Resolved!std::IoError {
+    let before: usize = diags.items.len()
+    var rs = Resolver{ manifests: List<Manifest>.from([own root]), .. }
+    var paths = false
+    for r in rs.root().requires {
+        paths = paths || r.is_path()
+    }
+    if paths {
+        let real: ?String = try fs::realpath(rs.manifests[0].dir, io)
+        if real == null {
+            return std::IoError.NotFound
+        }
+        rs.manifests[0].dir = own real
+    }
+    try rs->visit_locals(mut diags, io)
+    if fetching != null && diags.items.len() > before {
+        return (own rs).finish_failed()
+    }
+    var queue = List<Ask>.new()
+    for i in 0..<rs.root().requires.len() {
+        let line = Line{ manifest: 0, index: u32(i) }
+        queue->push(Ask{ line: line, top: line, .. })
+    }
+    // Each version asked for, by `name@version`: its node, or null when it
+    // couldn't be had.
+    var asked = Map<String, ?u32>.new()
+    // The first Git line that asks for each package, by name.
+    var first = Map<String, Line>.new()
+    var expanded = Map<String, bool>.new()
+    var cache: ?String = own cached
+    var cache_tried: bool = fetching == null
+    var sweep = true
+    var i: usize = 0
+    for i < queue.len() {
+        let a: Ask = queue[i].clone()
+        i += 1
+        let r: Require = rs.require(a.line).clone()
+        if r.name == rs.root().name {
+            continue
+        }
+        let at: ?usize = rs.chosen.get(r.name)
+        if at != null && rs.choices[at].from_path {
+            if !r.is_path() {
+                rs.choices[at].overrides_git = true
+                continue
+            }
+            let node: ?u32 = rs.choices[at].node
+            if scope == Scope.Graph && node != null && !expanded.contains(r.name) {
+                expanded->put(r.name.clone(), true)
+                let m: u32 = rs.nodes[usize(node)].manifest
+                for k in 0..<rs.manifests[usize(m)].requires.len() {
+                    queue->push(Ask{ line: Line{ manifest: m, index: u32(k) }, top: a.top, .. })
+                }
+            }
+            continue
+        }
+        if r.is_path() {
+            // An unavailable local package, in a query of the cache.
+            continue
+        }
+        let url: String = r.url()
+        let f: ?Line = first.get(r.name)
+        if f != null {
+            let first_url: String = rs.require(f).url().clone()
+            if first_url != url {
+                if fetching == null {
+                    continue
+                }
+                let f_src: diag::Source = rs.src(f)
+                let line: u32 = f_src.line_col(rs.require(f).at).line
+                // The line met first is the package's own when it lists the
+                // package: its URL is one the user can change.
+                let fix: String
+                if a.by.len() == 0 {
+                    fix = "fetch it from one place: write `git = \"${first_url}\"` here, or `git = \"${url}\"` at ${f_src.name}:${line}"
+                } else if f.manifest == 0 {
+                    fix = "${rs.theirs(a.by, a.top)}; or write `git = \"${url}\"` at ${f_src.name}:${line}"
+                } else {
+                    fix = rs.theirs(a.by, a.top)
+                }
+                diags->add(
+                    rs.src(a.line),
+                    r.at,
+                    "deps-source",
+                    "`${r.name}` is fetched from `${first_url}` at ${f_src.name}:${line}, and here from `${url}`: a build has one copy of each package",
+                    own fix,
+                )
+                continue
+            }
+        } else {
+            first->put(r.name.clone(), a.line)
+        }
+        let repairing: bool = fetching != null && fetching.repairing
+        let can_read: bool = r.pin() != null || (repairing && a.line.manifest == 0)
+        if !can_read && fetching != null {
+            diags->add(
+                rs.src(a.line),
+                r.at,
+                "deps-hash",
+                "the dependency `${r.name}` gives no `hash`, which the files fetched are checked against",
+                rs.fix_at(a, "run `kova add ${r.name}@${r.version()}` to write the hash"),
+            )
+        }
+        if can_read && !cache_tried {
+            cache_tried = true
+            cache = try cache_dir(io)
+            if cache == null {
+                diags->add(
+                    rs.src(a.line),
+                    r.at,
+                    "deps-cache",
+                    "the dependencies are fetched into a cache in `$XDG_CACHE_HOME`, or else in `$HOME/.cache`, and neither is set",
+                    "set `HOME`, or `XDG_CACHE_HOME`",
+                )
+            }
+        }
+        let key = "${r.name}@${r.version()}"
+        if !asked.contains(key) {
+            let loaded: ?u32
+            if can_read && cache != null {
+                loaded = try rs->load_node(cache, a, fetching, mut sweep, mut pins, mut diags, io)
+            } else {
+                loaded = null
+            }
+            asked->put(key.clone(), loaded)
+            let pick: ?usize = rs.chosen.get(r.name)
+            if pick == null || newer(r.version(), rs.choices[pick].version) {
+                rs->choose(r.name, Choice{ version: r.version().clone(), node: loaded, .. })
+            }
+            if scope == Scope.Graph && loaded != null {
+                let n: Node = rs.nodes[usize(loaded)]
+                let by: String
+                if fetching != null {
+                    by = "`${n.name}` ${n.version}"
+                } else {
+                    by = ""
+                }
+                let m: u32 = n.manifest
+                for k in 0..<rs.manifests[usize(m)].requires.len() {
+                    queue->push(
+                        Ask{ line: Line{ manifest: m, index: u32(k) }, by: by.clone(), top: a.top },
+                    )
+                }
+            }
+        }
+        if fetching == null {
+            continue
+        }
+        let node: ?u32 = asked.get(key) ?? null
+        if node == null {
+            continue
+        }
+        let expected: ?String = r.pin()
+        let n: Node = rs.nodes[usize(node)]
+        match n.origin {
+            NodeOrigin.Git => {
+                if expected != null && expected != n.origin.hash {
+                    rs.hash_mismatch(a, expected, n.origin.hash, mut diags)
+                }
+            }
+            NodeOrigin.Path => {}
+        }
+    }
+    if fetching != null && diags.items.len() > before {
+        return (own rs).finish_failed()
+    }
+    return (own rs).reached(scope)
+}
+
+fn (rs: own Resolver).finish_failed() Resolved {
+    let root: Manifest = mem::replace(mut rs.manifests[0], Manifest.empty())
+    return Resolved{ root: own root, failed: true, .. }
+}
+
+/// An empty manifest, which stands in the resolver for one given away.
+fn Manifest.empty() Manifest {
+    return Manifest{
+        dir: "",
+        src: diag::Source.empty(),
+        name: "",
+        version: "",
+        public: List<Public>.new(),
+        requires: List<Require>.new(),
+        deps_ok: true,
+        ..
+    }
+}
+
+/// A local package being read, and the next of its lines to read.
+struct Open {
+    manifest: u32,
+    dir: String,
+    /// The package's name, while its lines are read; empty for the root's.
+    name: String,
+    next: usize = 0,
+}
+
+/// Paths can only lead out of the root or another local package. Discover the
+/// whole local tree first so even a transitive path can replace a Git request
+/// without fetching it. Depth first, as the lines are written; a stack of
+/// open packages stands for the recursion.
+fn (rs: mut Resolver)->visit_locals(diags: mut diag::DiagnosticList, io: std::Io) !std::IoError {
+    var stack = List<Open>.new()
+    stack->push(Open{ manifest: 0, dir: rs.manifests[0].dir.clone(), name: "", .. })
+    for stack.len() > 0 {
+        let top: usize = stack.len() - 1
+        let m: u32 = stack[top].manifest
+        let count: usize = rs.manifests[usize(m)].requires.len()
+        var k: usize = stack[top].next
+        for k < count && !rs.manifests[usize(m)].requires[k].is_path() {
+            k += 1
+        }
+        if k == count {
+            let done: ?Open = stack->pop()
+            if done != null && done.name.len() > 0 {
+                let name: String = done.name.clone()
+                rs.active->keep_where(fn(n: String) bool {
+                    return n != name
+                })
+            }
+            continue
+        }
+        stack[top].next = k + 1
+        let from: String = stack[top].dir.clone()
+        let opened: ?u32 = try rs->visit(from, Line{ manifest: m, index: u32(k) }, mut diags, io)
+        if opened != null {
+            let n: Node = rs.nodes[usize(opened)]
+            rs.active->push(n.name.clone())
+            stack->push(Open{ manifest: n.manifest, dir: n.dir.clone(), name: n.name.clone(), .. })
+        }
+    }
+}
+
+fn (rs: Resolver).cycle(l: Line, diags: mut diag::DiagnosticList) {
+    let r: Require = rs.require(l)
+    diags->add(
+        rs.src(l),
+        r.at,
+        "deps-path-cycle",
+        "this path returns to `${r.name}`, forming a circle of path dependencies",
+        "remove a dependency line in the circle; put code both packages need in a separate library",
+    )
+}
+
+/// Reads the local line `l` of a package in `parent`; the node read, whose
+/// own local lines are read next.
+fn (rs: mut Resolver)->visit(
+    from: String,
+    l: Line,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?u32!std::IoError {
+    let r: Require = rs.require(l).clone()
+    let dir: ?String = try local_dir(from, r, rs.src(l), mut diags, io)
+    if dir == null {
+        return null
+    }
+    if r.name == rs.root().name && dir == rs.root().dir {
+        rs.cycle(l, mut diags)
+        return null
+    }
+    let at: ?usize = rs.chosen.get(r.name)
+    let previous: ?u32
+    if at != null {
+        previous = rs.choices[at].node
+    } else {
+        previous = null
+    }
+    if previous != null && dir == rs.nodes[usize(previous)].dir {
+        var active = false
+        for n in rs.active {
+            active = active || n == r.name
+        }
+        if active {
+            rs.cycle(l, mut diags)
+        }
+        return null
+    }
+    let root_dir: String = rs.root().dir.clone()
+    let read: ?u32 = try rs->read_local(root_dir, dir, l, mut diags, io)
+    if read == null {
+        return null
+    }
+    if previous != null {
+        let earlier: Node = rs.nodes[usize(previous)]
+        let earlier_path: String
+        match earlier.origin {
+            NodeOrigin.Path => earlier_path = earlier.origin.path.clone()
+            NodeOrigin.Git => earlier_path = ""
+        }
+        diags->add(
+            rs.src(l),
+            r.at,
+            "deps-path",
+            "`${r.name}` already uses the local package at `${earlier_path}`; a build has one copy of each package",
+            "point both dependency lines at the same directory, or rename one of the packages",
+        )
+        return null
+    }
+    let n: Node = rs.nodes[usize(read)]
+    if n.name == rs.root().name {
+        diags->add(
+            rs.src(l),
+            r.at,
+            "deps-path",
+            "`${n.name}` is also the name of the package being built; a build has one copy of each package",
+            "rename the local dependency or remove this line",
+        )
+        return null
+    }
+    let name: String = n.name.clone()
+    let version: String = n.version.clone()
+    rs->choose(name, Choice{ version: own version, node: read, from_path: true, .. })
+    return read
+}
+
+/// The directory the local line `r` of a package in `parent` leads to,
+/// resolved; null, reported, where it leads to none.
+fn local_dir(
+    from: String,
+    r: Require,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?String!std::IoError {
+    let p: String = r.path()
+    let full: String
+    if path::is_absolute(p) {
+        full = p.clone()
+    } else {
+        full = join(from, p)
+    }
+    let st: ?fs::Stat = try fs::stat(full, io)
+    if st == null || st.kind != fs::Kind.Dir {
+        diags->add(
+            src,
+            r.at,
+            "deps-path",
+            "`${p}` does not lead to a directory",
+            "give the path to a directory with `kova.toml` and `src/`",
+        )
+        return null
+    }
+    let real: ?String = try fs::realpath(full, io)
+    if real == null {
+        return full
+    }
+    return real
+}
+
+/// Reads the local package in `dir`, which line `l` asks for; null, reported,
+/// where it is no package or its manifest has an error.
+fn (rs: mut Resolver)->read_local(
+    root_dir: String,
+    dir: String,
+    l: Line,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?u32!std::IoError {
+    let r: Require = rs.require(l).clone()
+    let rel: String = relative_dir(root_dir, dir)
+    let label = "${rel}/"
+    for item in ["kova.toml", "src"] {
+        let st: ?fs::Stat = try fs::stat(join(dir, item), io)
+        let file: bool = item == "kova.toml"
+        let ok: bool = (
+            st != null && ((file && st.kind == fs::Kind.File) || (!file && st.kind == fs::Kind.Dir))
+        )
+        if ok {
+            continue
+        }
+        let kind: String
+        if file {
+            kind = "file"
+        } else {
+            kind = "directory"
+        }
+        diags->add(
+            rs.src(l),
+            r.at,
+            "deps-path",
+            "`${r.path()}` has no ${kind} `${item}`",
+            "give the path to a package with `kova.toml` and `src/`",
+        )
+        return null
+    }
+    let text: String = try read_file(join(dir, "kova.toml"), io)
+    let before: usize = diags.items.len()
+    let parsed: ?Manifest = parse(
+        dir,
+        diag::Source.init("${label}kova.toml", own text),
+        mut diags,
+        io,
+    )
+    if parsed == null {
+        return null
+    }
+    let m: Manifest = own parsed
+    if r.name.len() != 0 && m.name != r.name {
+        diags->add(
+            rs.src(l),
+            r.at,
+            "deps-name",
+            "the package at `${r.path()}` is named `${m.name}` by its `kova.toml`, and this line lists it as `${r.name}`",
+            "list it as `${m.name} = { path = \"${r.path()}\" }`, and import it as `${m.name}`",
+        )
+        return null
+    }
+    if diags.items.len() != before {
+        return null
+    }
+    let name: String = m.name.clone()
+    let version: String = m.version.clone()
+    let id: u32 = rs->add_manifest(own m)
+    return rs->add_node(
+        Node{
+            name: own name,
+            version: own version,
+            dir: dir.clone(),
+            label: own label,
+            manifest: id,
+            origin: NodeOrigin.Path{ path: own rel },
+        },
+    )
+}
+
+/// The node `kova add` reads for its local path request `r`, written in the
+/// manifest `src` (the command line), from the working directory `cwd`.
+pub fn for_path_add(
+    cwd: String,
+    root: Manifest,
+    r: own Require,
+    src: own diag::Source,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?Fetched!std::IoError {
+    var rs = Resolver{ manifests: List<Manifest>.from([(own r).request_manifest(own src)]), .. }
+    let l = Line{ manifest: 0, index: 0 }
+    let dir: ?String = try local_dir(cwd, rs.require(l), rs.src(l), mut diags, io)
+    if dir == null {
+        return null
+    }
+    let read: ?u32 = try rs->read_local(root.dir, dir, l, mut diags, io)
+    if read == null {
+        return null
+    }
+    return rs->take(read)
+}
+
+/// A manifest that holds `kova add`'s request alone, written in `src`.
+fn (r: own Require).request_manifest(src: own diag::Source) Manifest {
+    var m = Manifest.empty()
+    m.src = own src
+    m.requires->push(own r)
+    return m
+}
+
+/// Gives away node `id` and its manifest.
+fn (rs: mut Resolver)->take(id: u32) Fetched {
+    let n: Node = rs.nodes[usize(id)].clone()
+    let m: Manifest = mem::replace(mut rs.manifests[usize(n.manifest)], Manifest.empty())
+    return Fetched{ node: own n, manifest: own m }
+}
+
+/// The selected versions reached from the root, in order: root lines first,
+/// so `via` is null for a direct dependency even if another package also
+/// lists it.
+fn (rs: own Resolver).reached(scope: Scope) Resolved {
+    var found = List<Found>.new()
+    var missing = List<Missing>.new()
+    var seen = Map<String, bool>.new()
+    // Each name to read, and the place in `found` of the root line's package
+    // that brings it in.
+    var reach = List<Reach>.new()
+    let root_name: String = rs.root().name.clone()
+    for r in rs.root().requires {
+        reach->push(Reach{ name: r.name.clone(), via: null })
+    }
+    var k: usize = 0
+    for k < reach.len() {
+        let next: Reach = reach[k].clone()
+        k += 1
+        if next.name == root_name || seen.contains(next.name) {
+            continue
+        }
+        seen->put(next.name.clone(), true)
+        let at: ?usize = rs.chosen.get(next.name)
+        if at == null {
+            continue
+        }
+        let choice: Choice = rs.choices[at].clone()
+        if choice.node == null {
+            missing->push(
+                Missing{
+                    name: next.name.clone(),
+                    version: own choice.version,
+                    direct: next.via == null,
+                },
+            )
+            continue
+        }
+        let n: Node = rs.nodes[usize(choice.node)].clone()
+        let m: Manifest = mem::replace(mut rs.manifests[usize(n.manifest)], Manifest.empty())
+        var p: Package = m.package(true)
+        if next.via != null {
+            let v: Package = found[next.via].package
+            p.via = Via{ name: v.name.clone(), version: v.version.clone(), local: v.local.clone() }
+        }
+        p.line = "${n.name} = ${n.table()}"
+        match n.origin {
+            NodeOrigin.Path => p.local = n.origin.path.clone()
+            NodeOrigin.Git => {}
+        }
+        p.dir = n.dir.clone()
+        let own_place: usize = found.len()
+        if scope == Scope.Graph {
+            for r in m.requires {
+                reach->push(Reach{ name: r.name.clone(), via: next.via ?? own_place })
+            }
+        }
+        found->push(
+            Found{
+                package: own p,
+                dir: n.dir.clone(),
+                label: n.label.clone(),
+                manifest: own m,
+                overrides_git: choice.overrides_git,
+            },
+        )
+    }
+    let root: Manifest = mem::replace(mut rs.manifests[0], Manifest.empty())
+    return Resolved{ root: own root, found: own found, missing: own missing, .. }
+}
+
+struct Reach {
+    name: String,
+    via: ?usize,
+}
+
+/// The newest `vX.Y.Z` tag of the repository at `url`, as `kova add` asks.
+pub enum Latest {
+    Version {
+        version: String,
+    },
+    Untagged,
+    Offline,
+}
+
+pub fn latest(url: String, io: std::Io) Latest!std::IoError {
+    let listed: process::Output!std::IoError = run_git(
+        ["ls-remote", "--tags", "--refs", "--", url],
+        io,
+    )
+    if listed.error == std::IoError.UnknownProgram {
+        return Latest.Offline
+    }
+    if listed.error != null {
+        return listed.error
+    }
+    let out: process::Output = listed
+    if out.exit != process::Exit.Exited{ code: 0 } {
+        return Latest.Offline
+    }
+    var best: ?String = null
+    let prefix = "refs/tags/v"
+    for line in out.stdout.split("\n") {
+        let tab: ?usize = line.index_of("\t")
+        if line.len() == 0 || tab == null {
+            continue
+        }
+        let ref: String = line[(tab + 1)..]
+        if !ref.starts_with(prefix) {
+            continue
+        }
+        let version: String = ref[prefix.len()..]
+        if is_version(version) && (best == null || newer(version, best)) {
+            best = version.clone()
+        }
+    }
+    if best == null {
+        return Latest.Untagged
+    }
+    return Latest.Version{ version: own best }
+}
+
+/// The contents for `kova add`'s Git request `r`, written in `src`. An
+/// existing line at this version identifies a preferred hash. Otherwise look
+/// for the version among verified entries of this URL before fetching.
+pub fn (r: own Require).for_add(
+    src: own diag::Source,
+    pins: mut Pins,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?Fetched!std::IoError {
+    let at: u32 = r.at
+    var rs = Resolver{ manifests: List<Manifest>.from([(own r).request_manifest(own src)]), .. }
+    let cache: ?String = try cache_dir(io)
+    if cache == null {
+        diags->add(
+            rs.src(Line{ manifest: 0, index: 0 }),
+            at,
+            "deps-cache",
+            "the machine cache has no directory",
+            "set `HOME` or `XDG_CACHE_HOME`",
+        )
+        return null
+    }
+    let c: String = cache
+    let hit: ?u32 = try rs->cached_version(c, Line{ manifest: 0, index: 0 }, mut pins, io)
+    if hit != null {
+        return rs->take(hit)
+    }
+    // The old hash is not a constraint on an explicit `add`.
+    let old: Require = rs.manifests[0].requires[0]
+    let request = Require{
+        name: old.name.clone(),
+        origin: Origin.Git{ url: old.url().clone(), version: old.version().clone(), hash: null },
+        at: old.at,
+        table_start: old.table_start,
+        table_end: old.table_end,
+    }
+    let held: u32 = rs->add_manifest((own request).request_manifest(rs.manifests[0].src.clone()))
+    let line = Line{ manifest: held, index: 0 }
+    var sweep = true
+    let got: ?u32 = try rs->load_node(
+        c,
+        Ask{ line: line, top: line, .. },
+        Fetching{ .. },
+        mut sweep,
+        mut pins,
+        mut diags,
+        io,
+    )
+    if got == null {
+        return null
+    }
+    return rs->take(got)
+}
+
+fn (rs: mut Resolver)->cached_version(
+    cache: String,
+    l: Line,
+    pins: mut Pins,
+    io: std::Io,
+) ?u32!std::IoError {
+    let r: Require = rs.require(l).clone()
+    let pin: ?String = r.pin()
+    if pin != null {
+        let hit: ?u32 = try rs->cached_for_add(cache, l, pin, mut pins, io)
+        if hit != null {
+            return hit
+        }
+    }
+    let suffix = "-${hex::encode(url_key(r.url()))}"
+    var found: ?u32 = null
+    let listed: ?List<fs::DirEntry> = try fs::readdir(cache, io)
+    for e in own listed ?? List<fs::DirEntry>.new() {
+        if !package_entry(e) || !e.name.ends_with(suffix) {
+            continue
+        }
+        let hash = "b3:${e.name[3..<67]}"
+        if pin != null && hash == pin {
+            continue
+        }
+        let node: ?u32 = try rs->cached_for_add(cache, l, hash, mut pins, io)
+        if node == null {
+            continue
+        }
+        // Two different trees claiming the same version need the tag to decide.
+        if found != null {
+            return null
+        }
+        found = node
+    }
+    return found
+}
+
+fn (rs: mut Resolver)->cached_for_add(
+    cache: String,
+    l: Line,
+    hash: String,
+    pins: mut Pins,
+    io: std::Io,
+) ?u32!std::IoError {
+    let r: Require = rs.require(l).clone()
+    let dir: String = entry(cache, hash, r.url())
+    let pinned: ?fs::Lock = try pin_verified(cache, dir, hash, io)
+    if pinned == null {
+        return null
+    }
+    // Read as if the line gave this hash.
+    let request = Require{
+        name: r.name.clone(),
+        origin: Origin.Git{
+            url: r.url().clone(),
+            version: r.version().clone(),
+            hash: hash.clone(),
+        },
+        at: r.at,
+        table_start: r.table_start,
+        table_end: r.table_end,
+    }
+    let held: u32 = rs->add_manifest((own request).request_manifest(rs.src(l).clone()))
+    let line = Line{ manifest: held, index: 0 }
+    var ignored = diag::DiagnosticList{ .. }
+    let node: ?u32 = try rs->read_node(
+        dir,
+        Ask{ line: line, top: line, .. },
+        hash,
+        false,
+        false,
+        mut ignored,
+        io,
+    )
+    if node == null {
+        return null
+    }
+    let n: Node = rs.nodes[usize(node)]
+    if rs.manifests[usize(n.manifest)].version != r.version() {
+        return null
+    }
+    pins->keep(own pinned, dir, io)
+    return node
+}
+
+/// The cache of dependencies, made where it isn't there; null where neither
+/// `XDG_CACHE_HOME` nor `HOME` names one.
+fn cache_dir(io: std::Io) ?String!std::IoError {
+    let p: ?String = store::cache_path("deps", io)
+    if p == null {
+        return null
+    }
+    try fs::mkdir(p, io)
+    return p
+}
+
+/// Reads a package manifest from the cache. Only the build supplies a fetch
+/// policy.
+fn (rs: mut Resolver)->load_node(
+    cache: String,
+    a: Ask,
+    fetching: ?Fetching,
+    sweep: mut bool,
+    pins: mut Pins,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?u32!std::IoError {
+    let r: Require = rs.require(a.line).clone()
+    if fetching != null {
+        if r.pin() == null && fetching.repairing {
+            let hit: ?u32 = try rs->cached_version(cache, a.line, mut pins, io)
+            if hit != null {
+                return hit
+            }
+        }
+        return try rs->acquire(cache, a, mut sweep, mut pins, mut diags, io)
+    }
+    let pin: ?String = r.pin()
+    if pin == null {
+        return null
+    }
+    var ignored = diag::DiagnosticList{ .. }
+    return try rs->read_node(entry(cache, pin, r.url()), a, pin, false, false, mut ignored, io)
+}
+
+/// Reads the Git package in `dir` that `a` asks for, with the files of hash
+/// `hash`, `fetched` just now. With `report`, a problem is reported;
+/// without, it gives null alone.
+fn (rs: mut Resolver)->read_node(
+    dir: String,
+    a: Ask,
+    hash: String,
+    fetched: bool,
+    report: bool,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?u32!std::IoError {
+    let r: Require = rs.require(a.line).clone()
+    let version: String = r.version()
+    let shown: String
+    if r.name.len() == 0 {
+        shown = r.url().clone()
+    } else {
+        shown = r.name.clone()
+    }
+    var label = "${shown}@${version}/"
+    let tag = "v${version}"
+    let manifest_path: String = join(dir, "kova.toml")
+    let st: ?fs::Stat = try fs::stat(manifest_path, io)
+    if st == null {
+        if !report {
+            return null
+        }
+        diags->add(
+            rs.src(a.line),
+            r.at,
+            "deps-fetch",
+            "`${r.url()}` at the tag `${tag}` has no `kova.toml`, so it is not a package",
+            rs.fix_at(
+                a,
+                "depend on a package: a repository with `kova.toml` and `src/`, at a tag `v` and its version",
+            ),
+        )
+        return null
+    }
+    let read: String!std::IoError = read_file(manifest_path, io)
+    if read.error != null {
+        if !report {
+            return null
+        }
+        return read.error
+    }
+    let text: String = own read
+    // Its manifest's errors are its author's.
+    let before: usize = diags.items.len()
+    let parsed: ?Manifest = parse(
+        dir,
+        diag::Source.init("${label}kova.toml", own text),
+        mut diags,
+        io,
+    )
+    if r.name.len() == 0 && diags.items.len() > before {
+        return null
+    }
+    if report && diags.items.len() > before {
+        let fix: String = rs.theirs("`${r.name}` ${version}", a.top)
+        for k in before..<diags.items.len() {
+            diags.items[k].fix = fix.clone()
+        }
+    }
+    if parsed == null {
+        return null
+    }
+    var m: Manifest = own parsed
+    if r.name.len() != 0 && m.name != r.name {
+        if !report {
+            return null
+        }
+        diags->add(
+            rs.src(a.line),
+            r.at,
+            "deps-name",
+            "the package at `${r.url()}` is named `${m.name}` by its `kova.toml`, and this line lists it as `${r.name}`: a dependency is listed by its package's name, which imports its root module",
+            rs.fix_at(a, "list it as `${m.name} = { … }`, and import it as `${m.name}`"),
+        )
+        return null
+    }
+    // The version the build compares is the one the files say they are: else a
+    // line's version, with the hash of another version's files, would build
+    // where the cache holds them and fail to fetch where it doesn't.
+    if m.version.len() > 0 && m.version != version {
+        if !report {
+            return null
+        }
+        if fetched {
+            diags->add(
+                rs.src(a.line),
+                r.at,
+                "deps-version",
+                "`${r.url()}` at the tag `${tag}` is version ${m.version}, as its `kova.toml` says, and a tag `v` and a version name one version",
+                rs.fix_at(
+                    a,
+                    "depend on another version of `${m.name}`: its tag `${tag}` is its author's to fix",
+                ),
+            )
+        } else {
+            diags->add(
+                rs.src(a.line),
+                r.at,
+                "deps-version",
+                "the hash this line gives is of `${r.name}` ${m.version}, as its `kova.toml` says, and the line asks for ${version}",
+                rs.fix_at(
+                    a,
+                    "run `kova add ${r.name}@${version}` to write the version and hash together",
+                ),
+            )
+        }
+        return null
+    }
+    if r.name.len() == 0 {
+        label = "${m.name}@${version}/"
+        m.src.name = "${label}kova.toml"
+    }
+    var portable = true
+    let by = "`${m.name}` ${m.version}"
+    for req in m.requires {
+        if req.is_path() {
+            portable = false
+            if report {
+                diags->add(
+                    m.src,
+                    req.at,
+                    "deps-path",
+                    "a Git dependency cannot use `path`: the directory might not exist on another machine",
+                    rs.theirs(by, a.top),
+                )
+            }
+        }
+    }
+    if !portable {
+        return null
+    }
+    let name: String = m.name.clone()
+    let id: u32 = rs->add_manifest(own m)
+    return rs->add_node(
+        Node{
+            name: own name,
+            version: version.clone(),
+            dir: dir.clone(),
+            label: own label,
+            manifest: id,
+            origin: NodeOrigin.Git{ url: r.url().clone(), hash: hash.clone() },
+        },
+    )
+}
+
+/// Whether `a` is the package's own line with a `file://` URL.
+fn (rs: Resolver).own_file_url(a: Ask) bool {
+    return a.by.len() == 0 && rs.require(a.line).url().starts_with("file://")
+}
+
+/// Runs git with `args`, never waiting for a password, in English. A URL is a
+/// dependency's manifest's, so git may only fetch with it: the machine's
+/// configuration can't let it run a command, as `ext::` does. The variable
+/// overrides every `protocol.allow`; one the environment sets is the user's
+/// choice.
+fn run_git(args: []String, io: std::Io) process::Output!std::IoError {
+    var argv = List<String>.from(["-c", "core.hooksPath=/dev/null"])
+    for a in args {
+        argv->push(a.clone())
+    }
+    var c = process::Command.new("git", argv)
+    // Use the fetch's own repository, even if invoked from a Git hook or a
+    // worktree with a separate index. Keep the user's transport and other Git
+    // configuration.
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_PREFIX",
+        "GIT_NAMESPACE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_QUARANTINE_PATH",
+    ] {
+        c.env->remove(name)
+    }
+    c.env->put("GIT_TERMINAL_PROMPT", "0")
+    if env::get("GIT_ALLOW_PROTOCOL", io) == null {
+        c.env->put("GIT_ALLOW_PROTOCOL", "https:ssh")
+    }
+    // What git says is read in English: the refusal of a protocol.
+    c.env->put("LC_ALL", "C")
+    return try c.run(process::Stdin.Empty, io)
+}
+
+/// Runs git for `a`'s fetch; null where there is no git, which is reported at
+/// the request.
+fn (rs: Resolver).git_at(
+    args: []String,
+    a: Ask,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?process::Output!std::IoError {
+    let ran: process::Output!std::IoError = run_git(args, io)
+    if ran.error == std::IoError.UnknownProgram {
+        let fix: String
+        if rs.own_file_url(a) {
+            fix = "${FILE_URL_FIX}; otherwise install git"
+        } else {
+            fix = "install git"
+        }
+        diags->add(
+            rs.src(a.line),
+            rs.require(a.line).at,
+            "deps-fetch",
+            "a dependency is fetched with `git`, and there is no `git` to run",
+            own fix,
+        )
+        return null
+    }
+    if ran.error != null {
+        return ran.error
+    }
+    return ran
+}
+
+fn succeeded(out: process::Output) bool {
+    return out.exit == process::Exit.Exited{ code: 0 }
+}
+
+/// Pins and verifies a cached entry, or fetches it. The first fetch sweeps
+/// abandoned fetches.
+fn (rs: mut Resolver)->acquire(
+    cache: String,
+    a: Ask,
+    sweep: mut bool,
+    pins: mut Pins,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?u32!std::IoError {
+    let r: Require = rs.require(a.line).clone()
+    let pin: ?String = r.pin()
+    if pin != null {
+        let dir: String = entry(cache, pin, r.url())
+        let pinned: ?fs::Lock = try pin_verified(cache, dir, pin, io)
+        if pinned != null {
+            pins->keep(own pinned, dir, io)
+            return try rs->read_node(dir, a, pin, false, true, mut diags, io)
+        }
+    }
+    let c: fs::Dir = try fs::Dir.open(cache, io)
+    if sweep {
+        pins.trim = cache.clone()
+        sweep.* = false
+        // Clearing is housekeeping: what it can't do, a later fetch tries again.
+        if sweep_stale(c, cache, io).error != null {}
+    }
+    var random_bytes = [8]u8.filled(0)
+    random::fill(mut random_bytes, io)
+    let name = "${FETCH_PREFIX}${hex::encode(random_bytes)}"
+    let tmp: String = join(cache, name)
+    let fetch_lock: fs::Lock = try create_locked_fetch(c, cache, name, io)
+    // A rename releases the temporary name for reuse; it isn't deleted after that.
+    var published = false
+    let got: ?u32!std::IoError = rs->fetch(
+        cache,
+        c,
+        tmp,
+        own fetch_lock,
+        a,
+        mut published,
+        mut pins,
+        mut diags,
+        io,
+    )
+    if !published && fs::remove_tree(tmp, io).error != null {}
+    if got.error != null {
+        return got.error
+    }
+    return got
+}
+
+/// Fetches `a` into `tmp`, locked by `lock`, and publishes it under its hash.
+fn (rs: mut Resolver)->fetch(
+    cache: String,
+    c: fs::Dir,
+    tmp: String,
+    fetch_lock: own fs::Lock,
+    a: Ask,
+    published: mut bool,
+    pins: mut Pins,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?u32!std::IoError {
+    let r: Require = rs.require(a.line).clone()
+    let url: String = r.url()
+    let version: String = r.version()
+    let tag = "v${version}"
+    // Clone negotiates the remote's object format. With no checkout, there
+    // are no working-tree files or filters before the exact tag is selected.
+    let cloned: ?process::Output = try rs.git_at(
+        [
+            "clone",
+            "--quiet",
+            "--template=",
+            "--no-local",
+            "--no-checkout",
+            "--depth=1",
+            "--no-tags",
+            "--branch",
+            tag,
+            "--",
+            url,
+            tmp,
+        ],
+        a,
+        mut diags,
+        io,
+    )
+    if cloned == null {
+        return null
+    }
+    var outcome: process::Output = own cloned
+    if succeeded(outcome) {
+        let ref = "refs/tags/${tag}"
+        let tagged: ?process::Output = try rs.git_at(
+            ["-C", tmp, "show-ref", "--verify", "--quiet", ref],
+            a,
+            mut diags,
+            io,
+        )
+        if tagged == null {
+            return null
+        }
+        var revision: String = ref.clone()
+        var fetched_ok: bool = succeeded(tagged)
+        if !fetched_ok {
+            // Clone prefers a same-named branch. Accept only the exact tag, if any.
+            let got: ?process::Output = try rs.git_at(
+                [
+                    "-C",
+                    tmp,
+                    "fetch",
+                    "--quiet",
+                    "--depth=1",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--",
+                    url,
+                    ref,
+                ],
+                a,
+                mut diags,
+                io,
+            )
+            if got == null {
+                return null
+            }
+            fetched_ok = succeeded(got)
+            if !fetched_ok {
+                outcome = own got
+            }
+            revision = "FETCH_HEAD"
+        }
+        if fetched_ok {
+            let info: String = join(tmp, ".git/info")
+            try fs::mkdir(info, io)
+            var attributes = try fs::FileWriter.open(
+                join(info, "attributes"),
+                fs::IfExists.Truncate,
+                io,
+            )
+            try attributes->write("* -text -eol -filter -ident -working-tree-encoding\n", io)
+            let checked: ?process::Output = try rs.git_at(
+                [
+                    "-C",
+                    tmp,
+                    "-c",
+                    "submodule.recurse=false",
+                    "checkout",
+                    "--quiet",
+                    "--detach",
+                    "--force",
+                    revision,
+                    "--",
+                ],
+                a,
+                mut diags,
+                io,
+            )
+            if checked == null {
+                return null
+            }
+            outcome = own checked
+        }
+    }
+    if !succeeded(outcome) {
+        var detail = ""
+        for line in outcome.stderr.split("\n") {
+            if line.len() > 0 {
+                detail->append("    git: ${line}\n")
+            }
+        }
+        // git refuses a protocol `GIT_ALLOW_PROTOCOL` leaves out, as `http` or a path.
+        let refused: bool = (
+            outcome.stderr.contains("fatal: transport '")
+            && outcome.stderr.contains("' not allowed")
+        )
+        let local_fix = "${FILE_URL_FIX}; otherwise use an HTTPS or SSH Git URL; git says:"
+        let fix: String
+        if rs.own_file_url(a) {
+            if outcome.stderr.contains("fatal: transport 'file' not allowed") {
+                fix = "for a trusted local Git repository, rerun with `GIT_ALLOW_PROTOCOL=file`; ${local_fix}"
+            } else {
+                fix = local_fix.clone()
+            }
+        } else if a.by.len() == 0 && refused {
+            fix = "a dependency is fetched over https or ssh: write its URL as `https://…` or `git@host:path`; git says:"
+        } else if a.by.len() == 0 {
+            fix = "check the URL, and that the repository has the tag `${tag}`; git says:"
+        } else {
+            fix = "${rs.theirs(a.by, a.top)}; git says:"
+        }
+        let what: String
+        if r.name.len() == 0 {
+            what = url.clone()
+        } else {
+            what = r.name.clone()
+        }
+        diags->add_detail(
+            rs.src(a.line),
+            r.at,
+            "deps-fetch",
+            "`${what}` ${version} can't be fetched: git could not fetch `${url}` at the tag `${tag}`",
+            own fix,
+            own detail,
+        )
+        return null
+    }
+    let hash: String = try tree_hash(tmp, true, io) ?? ""
+    let before: usize = diags.items.len()
+    let node: ?u32 = try rs->read_node(tmp, a, hash, true, true, mut diags, io)
+    if node == null || diags.items.len() > before {
+        return null
+    }
+    let expected: ?String = r.pin()
+    if expected != null && expected != hash {
+        rs.hash_mismatch(a, expected, hash, mut diags)
+        return null
+    }
+    let dir: String = entry(cache, hash, url)
+    // A reader opens and pins its entry under this same gate. On a collision,
+    // keep the other fetch's tree if it is good, otherwise replace it under
+    // the gate.
+    let gate: fs::Lock = try c.open_lock(".", fs::LockMode.Exclusive, io)
+    let dest: String = path::basename(dir).clone()
+    if !try verified(dir, hash, io) {
+        if !try discard_bad_entry(c, cache, dest, io) {
+            let n: Node = rs.nodes[usize(node)]
+            diags->add(
+                rs.src(a.line),
+                r.at,
+                "deps-cache",
+                "the cached files of `${n.name}` ${version} changed, but the cache entry is still in use",
+                "retry after the other Kova command completes, so the cache can be repaired",
+            )
+            release(own gate)
+            return null
+        }
+        try fs::rename(tmp, dir, io)
+        published.* = true
+    }
+    release(own fetch_lock)
+    pins->keep(try c.open_lock(dest, fs::LockMode.Shared, io), dir, io)
+    release(own gate)
+    let m: u32 = rs.nodes[usize(node)].manifest
+    rs.nodes[usize(node)].dir = dir.clone()
+    rs.manifests[usize(m)].dir = own dir
+    return node
+}
+
+/// Called under the exclusive cache gate. Never waits for a reader holding a
+/// pin: it may need that gate to resolve its next dependency before it
+/// releases its pins.
+fn discard_bad_entry(c: fs::Dir, cache: String, name: String, io: std::Io) bool!std::IoError {
+    let p: String = join(cache, name)
+    let st: ?fs::Stat = try fs::lstat(p, io)
+    if st == null {
+        return true
+    }
+    if st.kind != fs::Kind.Dir {
+        try fs::remove(p, io)
+        return true
+    }
+    let held: fs::Lock!std::IoError = c.open_lock(name, fs::LockMode.Exclusive, io.within(0s))
+    if held.error == std::IoError.TimedOut {
+        return false
+    }
+    if held.error != null {
+        return held.error
+    }
+    try fs::remove_tree(p, io)
+    release(own held)
+    return true
+}
+
+/// Pins the cache entry `dir` once it is verified to hold the files of
+/// `hash`; null where it doesn't.
+fn pin_verified(cache: String, dir: String, hash: String, io: std::Io) ?fs::Lock!std::IoError {
+    let c: fs::Dir = try fs::Dir.open(cache, io)
+    let gate: fs::Lock = try c.open_lock(".", fs::LockMode.Shared, io)
+    // Only successful readers leave a pin. Concurrent repairers may both
+    // detect damage, but neither can mistake the other's verification for a
+    // build pin.
+    if !try verified(dir, hash, io) {
+        release(own gate)
+        return null
+    }
+    let pin: fs::Lock = try c.open_lock(path::basename(dir), fs::LockMode.Shared, io)
+    release(own gate)
+    return pin
+}
+
+/// Whether the cache entry `dir` holds the files of `hash`, and nothing else.
+fn verified(dir: String, hash: String, io: std::Io) bool!std::IoError {
+    let got: ?String!std::IoError = tree_hash(dir, false, io)
+    if (
+        got.error == std::IoError.NotFound
+        || got.error == std::IoError.NotDir
+        || got.error == std::IoError.IsDir
+    ) {
+        return false
+    }
+    if got.error != null {
+        return got.error
+    }
+    let h: ?String = got
+    return h != null && h == hash
+}
+
+/// The cache's directory of the files with `hash`, fetched from `url`:
+/// `b3-<hex>-<url>`, `<url>` 16 hex digits of the BLAKE3 of the URL. The URL
+/// is part of the name, so a line whose hash is in the cache but whose URL is
+/// wrong fails as it would where the cache doesn't hold it.
+pub fn entry(cache: String, hash: String, url: String) String {
+    return "${cache}/b3-${hash[3..]}-${hex::encode(url_key(url))}"
+}
+
+fn url_key(url: String) [8]u8 {
+    let digest: [32]u8 = store::blake3(url)
+    var key = [8]u8.filled(0)
+    for i in 0..<8 {
+        key[i] = digest[i]
+    }
+    return key
+}
+
+/// A fetch locks its directory before using it. The shared cache lock closes
+/// the gap between making it and locking it without serializing fetches or
+/// leaving a lockfile to unlink.
+fn create_locked_fetch(c: fs::Dir, cache: String, name: String, io: std::Io) fs::Lock!std::IoError {
+    let gate: fs::Lock = try c.open_lock(".", fs::LockMode.Shared, io)
+    try c.create_dir(name, io)
+    let made: fs::Lock!std::IoError = c.open_lock(name, fs::LockMode.Exclusive, io)
+    release(own gate)
+    if made.error != null {
+        if fs::remove_tree(join(cache, name), io).error != null {}
+        return made.error
+    }
+    return made
+}
+
+/// Deletes abandoned `fetch-*` directories, regardless of age. Skips the
+/// sweep if another process is creating a fetch directory, and skips any
+/// directory a fetch still locks.
+fn sweep_stale(c: fs::Dir, cache: String, io: std::Io) !std::IoError {
+    let held: fs::Lock!std::IoError = c.open_lock(".", fs::LockMode.Exclusive, io.within(0s))
+    if held.error == std::IoError.TimedOut {
+        return
+    }
+    if held.error != null {
+        return held.error
+    }
+    for e in try c.readdir(io) {
+        if e.kind != fs::Kind.Dir || !e.name.starts_with(FETCH_PREFIX) {
+            continue
+        }
+        let fetching: fs::Lock!std::IoError = c.open_lock(
+            e.name,
+            fs::LockMode.Exclusive,
+            io.within(0s),
+        )
+        if fetching.error != null {
+            continue
+        }
+        if fs::remove_tree(join(cache, e.name), io).error != null {}
+        release(own fetching)
+    }
+    release(own held)
+}
+
+/// An entry of the cache's directory, its size and when it was last used.
+struct Cached {
+    name: String,
+    size: u64,
+    last: i64,
+}
+
+/// Removes entries unused for a week, then just enough of the least recently
+/// used to fit `cap`, skipping any a build still pins.
+fn sweep_packages(cache: String, cap: u64, io: std::Io) !std::IoError {
+    let c: fs::Dir = try fs::Dir.open(cache, io)
+    let held: fs::Lock!std::IoError = c.open_lock(".", fs::LockMode.Exclusive, io.within(0s))
+    if held.error != null {
+        return
+    }
+    var entries = List<Cached>.new()
+    var size: u64 = 0
+    for e in try c.readdir(io) {
+        if !package_entry(e) {
+            continue
+        }
+        let st: ?fs::Stat!std::IoError = fs::lstat(join(cache, e.name), io)
+        if st.error != null {
+            continue
+        }
+        let found: ?fs::Stat = st
+        let bytes: ?u64 = tree_size(join(cache, e.name), io)
+        if found == null || bytes == null {
+            continue
+        }
+        size += bytes
+        entries->push(Cached{ name: e.name.clone(), size: bytes, last: found.mtime.unix_seconds() })
+    }
+    entries->sort_by(fn(a: Cached, b: Cached) bool {
+        return a.last < b.last
+    })
+    let now: i64 = time::now(io).unix_seconds()
+    for item in entries {
+        if now - item.last <= WEEK_SECONDS && size <= cap {
+            break
+        }
+        let unused: fs::Lock!std::IoError = c.open_lock(
+            item.name,
+            fs::LockMode.Exclusive,
+            io.within(0s),
+        )
+        if unused.error != null {
+            continue
+        }
+        if fs::remove_tree(join(cache, item.name), io).error == null {
+            size -= item.size
+        }
+        release(own unused)
+    }
+    release(own held)
+}
+
+fn package_entry(e: fs::DirEntry) bool {
+    let n: String = e.name
+    if e.kind != fs::Kind.Dir || n.len() != 84 || !n.starts_with("b3-") || n[67] != '-' {
+        return false
+    }
+    for i, b in n.bytes() {
+        if i >= 3 && i != 67 && !is_hex(b) {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_hex(b: u8) bool {
+    return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// The bytes of the files below `p`, never through a link; null where it
+/// can't be read.
+fn tree_size(p: String, io: std::Io) ?u64 {
+    var total: u64 = 0
+    var stack = List<String>.from([p.clone()])
+    for stack.len() > 0 {
+        let dir: ?String = stack->pop()
+        let at: String = own dir ?? ""
+        let listed: ?List<fs::DirEntry>!std::IoError = fs::readdir(at, io)
+        if listed.error != null {
+            return null
+        }
+        let entries: ?List<fs::DirEntry> = listed
+        if entries == null {
+            continue
+        }
+        for e in entries {
+            let child: String = join(at, e.name)
+            if e.kind == fs::Kind.Dir {
+                stack->push(own child)
+            } else if e.kind == fs::Kind.File {
+                let st: ?fs::Stat!std::IoError = fs::lstat(child, io)
+                if st.error == null {
+                    let found: ?fs::Stat = st
+                    if found != null {
+                        total += found.size
+                    }
+                }
+            }
+        }
+    }
+    return total
+}
+
+/// The hash of the package in `p`. With `prune`, a fetch's, everything else
+/// in `p`, the repository's history included, is deleted first; without, the
+/// cache's, null if there is anything else.
+fn tree_hash(p: String, prune: bool, io: std::Io) ?String!std::IoError {
+    let manifest: ?fs::Stat = try fs::lstat(join(p, "kova.toml"), io)
+    let text: String
+    if manifest != null && manifest.kind == fs::Kind.File {
+        text = try read_file(join(p, "kova.toml"), io)
+    } else {
+        text = ""
+    }
+    let sources: List<String> = c_sources(text)
+    var gone = List<String>.new()
+    var paths = List<String>.new()
+    var walked = List<String>.new()
+    let top: ?List<fs::DirEntry> = try fs::readdir(p, io)
+    if top == null {
+        return std::IoError.NotFound
+    }
+    for e in top {
+        if e.kind == fs::Kind.File && keeps(sources, e.name) {
+            paths->push(e.name.clone())
+        } else if e.kind == fs::Kind.Dir && keeps_dir(sources, e.name) {
+            walked->push(e.name.clone())
+        } else {
+            gone->push(e.name.clone())
+        }
+    }
+    for t in walked {
+        let modules: bool = t == "src"
+        var stack = List<String>.from([t.clone()])
+        for stack.len() > 0 {
+            let next: ?String = stack->pop()
+            let rel: String = own next ?? ""
+            let listed: ?List<fs::DirEntry> = try fs::readdir(join(p, rel), io)
+            for e in own listed ?? List<fs::DirEntry>.new() {
+                let entry_path = "${rel}/${e.name}"
+                if e.kind == fs::Kind.Dir && !(modules && e.name == "testdata") {
+                    stack->push(own entry_path)
+                } else if e.kind == fs::Kind.File {
+                    // A module's test data, a link, or anything else that is no
+                    // file is not part of the package.
+                    paths->push(own entry_path)
+                } else {
+                    gone->push(own entry_path)
+                }
+            }
+        }
+    }
+    if !prune && gone.len() > 0 {
+        return null
+    }
+    for name in gone {
+        try fs::remove_tree(join(p, name), io)
+    }
+    paths->sort()
+    var h = store::Blake3.new()
+    for f in paths {
+        let bytes: String = try read_file(join(p, f), io)
+        h->update(f)
+        h->update([0])
+        h->update("${bytes.len()}")
+        h->update([0])
+        h->update(bytes)
+    }
+    return "b3:${hex::encode(h.digest())}"
+}
+
+/// Whether a dependency's files hold the file `p`, from the package's
+/// directory, its parts joined by `/`, when its `[c]` lists `sources`: what a
+/// build reads beside `src/`, `kova.toml`, `c.h`, and the C of each source,
+/// with the directory it is in at the top, as `vendor/` for `vendor/crc.c`,
+/// whose headers it may include, or the file alone at the top.
+pub fn keeps(sources: []String, p: String) bool {
+    let slash: ?usize = p.index_of("/")
+    if slash == null {
+        if p == "kova.toml" || p == "c.h" {
+            return true
+        }
+        for s in sources {
+            if s == p {
+                return true
+            }
+        }
+        return false
+    }
+    return keeps_dir(sources, p[..<slash]) && !module_fixture_path(p)
+}
+
+/// Whether a dependency's files hold everything below the directory `name`
+/// at the top.
+fn keeps_dir(sources: []String, name: String) bool {
+    if name == "src" {
+        return true
+    }
+    if name == "cmd" {
+        return false
+    }
+    for s in sources {
+        let slash: ?usize = s.index_of("/")
+        if slash != null && s[..<slash] == name {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether version `a` is higher than `b`, each three numbers joined by dots.
+fn newer(a: String, b: String) bool {
+    let xs: List<String> = parts(a)
+    let ys: List<String> = parts(b)
+    for i, x in xs {
+        if i >= ys.len() {
+            return true
+        }
+        let y: String = ys[i]
+        // With no leading zeros, length then byte order is numeric order, even
+        // for large versions.
+        if x.len() != y.len() {
+            return x.len() > y.len()
+        }
+        if x != y {
+            return x > y
+        }
+    }
+    return false
+}
+
+fn parts(v: String) List<String> {
+    var out = List<String>.new()
+    for p in v.split(".") {
+        out->push(p.clone())
+    }
+    return out
+}
+
+/// Appends the modules of the dependencies of the package `local` read,
+/// each selected dependency's files after the package's own. Version
+/// resolution still sees the whole manifest, so a focused build chooses the
+/// same versions as the package build. False when a dependency can't be had,
+/// each problem reported.
+pub fn (local: mut Local)->add_dependencies(
+    pins: mut Pins,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) bool!std::IoError {
+    let held: ?Manifest = mem::replace(mut local.manifest, null)
+    if held == null {
+        return true
+    }
+    if held.requires.len() == 0 {
+        local.manifest = own held
+        return true
+    }
+    let resolved: Resolved = try (own held).resolve(mut pins, mut diags, io)
+    local.manifest = own resolved.root
+    if resolved.failed {
+        return false
+    }
+    local.found = own resolved.found
+    for k, d in local.found {
+        let st: ?fs::Stat = try fs::stat(d.dir, io)
+        if st == null || st.kind != fs::Kind.Dir {
+            return std::IoError.NotFound
+        }
+        try d.append(u32(k + 1), mut layout, mut diags, mut local.files, io)
+    }
+    return true
+}
+
+/// The `.kova` files of the package in `dir`: the root module's first, each
+/// module's sorted by name, then those of its dependencies. Errors of the
+/// manifests, of the layout and of fetching go to `diags`. No files when the
+/// manifest gives no name to build with, or when a dependency can't be had.
+pub fn selected_files(
+    dir: String,
+    programs: Programs,
+    pins: mut Pins,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) Local!std::IoError {
+    var layout = Layout{ .. }
+    var local: Local = try local_files(dir, programs, mut layout, mut diags, io)
+    if !try local->add_dependencies(mut pins, mut layout, mut diags, io) {
+        return Local{ .. }
+    }
+    return local
+}

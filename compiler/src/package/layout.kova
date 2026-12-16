@@ -1,0 +1,741 @@
+//! What a command reads from the directory it is given: a package,
+//! `kova.toml` beside a `src/` directory, whose files directly in `src/` are
+//! the package's root module, imported by the package's name, and each
+//! directory below a module named by its path, as `wordfreq::text` for
+//! `src/text/`. A directory with no `kova.toml` is one module, of the `.kova`
+//! files directly in it. Programs are the directories of `cmd/`. Names are
+//! read in byte order, so the files of a module, and the modules, are in the
+//! same order on every machine.
+
+import std
+import std::fs
+import kova_selfhost::diag
+import kova_selfhost::target
+
+/// One `.kova` file of the package, or of one of its dependencies.
+pub struct File {
+    /// Its path from the directory given, as errors and the test report name
+    /// it: `src/text/words.kova`, or `words.kova` with no manifest; a local
+    /// dependency's by its path, or a Git dependency's by its name and
+    /// version, as `json@1.2.0/src/json.kova`.
+    pub path: String,
+    /// Bytes of the display prefix, not part of the package-relative path.
+    pub label_len: usize = 0,
+    /// The path to read it from: from the directory given, or absolute.
+    pub read: String,
+    /// Its module's path, as an import writes it: `wordfreq::text`,
+    /// `wordfreq` for the root module, and empty with no manifest.
+    pub module: String,
+    /// Whether it is in the root module of the package being built, or in the
+    /// one module with no manifest.
+    pub root: bool,
+    /// The package it is in, by its place in the selection: zero for the one
+    /// being built, each dependency from one; null with no manifest.
+    pub package: ?u32,
+}
+
+/// Which programs of `cmd/` a command reads beside the package's sources.
+pub enum Programs implements std::Equality {
+    /// The package's sources alone.
+    None,
+    /// The package's sources and every program.
+    All,
+    /// Every program and what they import.
+    Group,
+    One {
+        name: String,
+    },
+}
+
+pub fn (programs: Programs).focused() bool {
+    match programs {
+        Programs.Group, Programs.One => return true
+        _ => return false
+    }
+}
+
+/// A source path selects its module directory, and for folders, the subtree
+/// below it.
+pub struct LayoutScope {
+    pub dir: String,
+    pub descendants: bool = true,
+}
+
+pub fn (scope: LayoutScope).includes(dir: String) bool {
+    return scope.dir == dir || (scope.descendants && is_below(dir, scope.dir, "/"))
+}
+
+fn is_below(p: String, above: String, sep: String) bool {
+    return p.starts_with(above) && p[above.len()..].starts_with(sep)
+}
+
+/// Why `name` can't name a module directory: a dotted part, or a name no
+/// module can take.
+fn dir_problem(name: String) ?String {
+    let dotted: ?String = target::directory_name(name)
+    if dotted != null {
+        return dotted
+    }
+    return bad_name(name, Named.Module)
+}
+
+/// A layout problem, held until it is known whether a focused target
+/// selects or reaches its directory.
+struct Issue {
+    dir: String,
+    module: String,
+    dep: bool,
+    blocks_subtree: bool,
+    reached: bool = false,
+    shown: String,
+    code: String,
+    message: String,
+    fix: String,
+}
+
+fn (issue: Issue).report(diags: mut diag::DiagnosticList) {
+    let src = diag::Source.init(issue.shown.clone(), issue.shown.clone())
+    diags->add(src, 0, issue.code.clone(), issue.message.clone(), issue.fix.clone())
+}
+
+/// A focused target reports layout errors in its selected directories and in
+/// modules it reaches. Even a directory rejected by the walk can be named by a
+/// path or import. With `deferred` false, each problem is reported at once.
+pub struct Layout {
+    issues: List<Issue> = List<Issue>.new(),
+    held: bool = false,
+}
+
+/// A layout whose problems wait for `report`.
+pub fn Layout.deferred() Layout {
+    return Layout{ held: true, .. }
+}
+
+pub fn (layout: mut Layout)->reach(name: String) {
+    for i in 0..<layout.issues.len() {
+        let issue: mut Issue = mut layout.issues[i]
+        issue.reached = (
+            issue.reached
+            || name == issue.module
+            || (issue.blocks_subtree && is_below(name, issue.module, "::"))
+        )
+    }
+}
+
+pub fn (layout: Layout).report(scope: LayoutScope, diags: mut diag::DiagnosticList) {
+    for issue in layout.issues {
+        let selected: bool = (
+            !issue.dep
+            && (
+                scope.includes(issue.dir)
+                || (issue.blocks_subtree && is_below(scope.dir, issue.dir, "/"))
+            )
+        )
+        if selected || issue.reached {
+            issue.report(mut diags)
+        }
+    }
+}
+
+/// A directory of `.kova` files being read: the one given, or a dependency's.
+struct Tree {
+    /// Where to read it: the directory given, or the dependency's.
+    dir: String,
+    /// What a file's `read` starts with: empty for the directory given, else
+    /// the dependency's directory.
+    base: String = "",
+    /// What errors write before a file's path: empty, or `json@1.2.0/`.
+    label: String = "",
+    package: ?u32 = null,
+    /// The package's name, which a program of `cmd/` can't take.
+    name: String = "",
+    /// The package is a dependency, whose files' names are its author's.
+    dep: bool = false,
+    /// For a dependency, the fix of what its author wrote.
+    another: String = "",
+    /// Whether its test files are read: not a dependency's.
+    tests: bool = true,
+    std_source: bool = false,
+}
+
+fn (t: Tree).issue(
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    rel: String,
+    name: String,
+    shown: String,
+    code: String,
+    message: String,
+    fix: String,
+    blocks_subtree: bool,
+) {
+    let found = Issue{
+        dir: rel.clone(),
+        module: name.clone(),
+        dep: t.dep,
+        blocks_subtree: blocks_subtree,
+        shown: shown.clone(),
+        code: code.clone(),
+        message: message.clone(),
+        fix: fix.clone(),
+        ..
+    }
+    if layout.held {
+        layout.issues->push(own found)
+    } else {
+        found.report(mut diags)
+    }
+}
+
+/// The fix `fix` of a file's or a directory's name in `t`, or, in a
+/// dependency, whose files are its author's, another version.
+fn (t: Tree).theirs(fix: String) String {
+    if !t.dep {
+        return fix.clone()
+    }
+    return "a dependency's files' and directories' names are its author's: ${t.another}"
+}
+
+fn (t: Tree).at(rel: String) String {
+    if rel == "." {
+        return t.dir.clone()
+    }
+    return join(t.dir, rel)
+}
+
+/// The names of `kind` directly in `path`, in byte order.
+fn names(p: String, kind: fs::Kind, io: std::Io) List<String>!std::IoError {
+    let listed: ?List<fs::DirEntry> = try fs::readdir(p, io)
+    if listed == null {
+        return std::IoError.NotFound
+    }
+    var out = List<String>.new()
+    for e in listed {
+        if e.kind == kind {
+            out->push(e.name.clone())
+        }
+    }
+    return out
+}
+
+/// Whether `p` is a directory, through links.
+fn is_dir(p: String, io: std::Io) bool!std::IoError {
+    let st: ?fs::Stat = try fs::stat(p, io)
+    return st != null && st.kind == fs::Kind.Dir
+}
+
+/// Adds the `.kova` files directly in `rel`, of module `path`, to `out`. A
+/// file whose name has a dotted part it can't have, or isn't lowercase
+/// `snake_case`, is reported, and still read, as the name it is told to take
+/// would be.
+fn (t: Tree).module(
+    rel: String,
+    p: String,
+    root: bool,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    out: mut List<File>,
+    io: std::Io,
+) !std::IoError {
+    for n in try names(t.at(rel), fs::Kind.File, io) {
+        if !n.ends_with(".kova") || (!t.tests && target::is_test(n)) {
+            continue
+        }
+        let own_path: String
+        if rel == "." {
+            own_path = n.clone()
+        } else {
+            own_path = "${rel}/${n}"
+        }
+        let shown = "${t.label}${own_path}"
+        let problem: ?target::NameProblem = source_name_problem(n)
+        if problem != null {
+            t.issue(
+                mut layout,
+                mut diags,
+                rel,
+                p,
+                shown,
+                "file-name",
+                problem.message,
+                t.theirs(problem.fix),
+                false,
+            )
+        }
+        let read: String
+        if t.base.len() == 0 {
+            read = own_path.clone()
+        } else {
+            read = "${t.base}/${own_path}"
+        }
+        out->push(
+            File{
+                path: own shown,
+                label_len: t.label.len(),
+                read: own read,
+                module: p.clone(),
+                root: root && !t.dep,
+                package: t.package,
+            },
+        )
+    }
+}
+
+/// A directory being walked: its module path, its subdirectories and the
+/// next of them to read.
+struct Frame {
+    rel: String,
+    path: String,
+    subs: List<String>,
+    next: usize = 0,
+}
+
+/// Reads module `p`, the files in `rel`, and opens its frame.
+fn (t: Tree).open(
+    rel: String,
+    p: String,
+    root: bool,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    out: mut List<File>,
+    io: std::Io,
+) Frame!std::IoError {
+    try t.module(rel, p, root, mut layout, mut diags, mut out, io)
+    var subs = List<String>.new()
+    for sub in try names(t.at(rel), fs::Kind.Dir, io) {
+        if sub[0] != '.' && sub != "testdata" {
+            subs->push(sub.clone())
+        }
+    }
+    return Frame{ rel: rel.clone(), path: p.clone(), subs: own subs, .. }
+}
+
+/// Adds module `p`, the files in `rel`, then each directory below it, a
+/// module of its own, depth first, to `out`. A stack of open directories
+/// stands for the recursion, as the depth is the input's.
+fn (t: Tree).walk(
+    rel: String,
+    p: String,
+    root: bool,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    out: mut List<File>,
+    io: std::Io,
+) !std::IoError {
+    var stack = List<Frame>.new()
+    stack->push(try t.open(rel, p, root, mut layout, mut diags, mut out, io))
+    for stack.len() > 0 {
+        let top: usize = stack.len() - 1
+        if stack[top].next == stack[top].subs.len() {
+            stack->pop()
+            continue
+        }
+        let sub: String = stack[top].subs[stack[top].next].clone()
+        stack[top].next += 1
+        let dir_rel: String = stack[top].rel.clone()
+        let sub_rel: String
+        if dir_rel == "." {
+            sub_rel = sub.clone()
+        } else {
+            sub_rel = "${dir_rel}/${sub}"
+        }
+        let sub_path = "${stack[top].path}::${sub}"
+        let bad: ?String
+        if !t.std_source {
+            bad = dir_problem(sub)
+        } else {
+            bad = null
+        }
+        if bad != null {
+            let shown = "${t.label}${sub_rel}/"
+            // A name that is only not `snake_case` gets its `snake_case` form,
+            // if that fits; a dotted part is joined with `_`.
+            let snake: String = target::to_snake_case(sub.replace_all(".", "_"))
+            let fix: String
+            if bad_name(snake, Named.Module) == null {
+                fix = "rename the directory `${dir_rel}/${snake}/`"
+            } else {
+                fix = "rename the directory"
+            }
+            t.issue(
+                mut layout,
+                mut diags,
+                sub_rel,
+                sub_path,
+                shown,
+                "module-name",
+                "a directory below `src/` is a module, named by it in an import, and ${bad}",
+                t.theirs(fix),
+                true,
+            )
+            continue
+        }
+        stack->push(try t.open(sub_rel, sub_path, false, mut layout, mut diags, mut out, io))
+    }
+}
+
+/// Adds the modules of the package in `t`, of manifest `m`, to `out`, and
+/// reports each module `public` lists that it doesn't have.
+fn (t: Tree).tree(
+    m: Manifest,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    out: mut List<File>,
+    io: std::Io,
+) !std::IoError {
+    let first: usize = out.len()
+    if !try is_dir(t.at("src"), io) {
+        return
+    }
+    try t.walk("src", m.name, true, mut layout, mut diags, mut out, io)
+    for p in m.public {
+        let full = "${m.name}::${p.path}"
+        var has = false
+        for f in out[first..] {
+            has = has || f.module == full
+        }
+        if has {
+            continue
+        }
+        var below = ""
+        var count: usize = 0
+        for k in first..<out.len() {
+            let f: File = out[k]
+            if !f.root && (k == first || f.module != out[k - 1].module) {
+                if count > 0 {
+                    below->append(", ")
+                }
+                below->append("`${f.module[(m.name.len() + 2)..]}`")
+                count += 1
+            }
+        }
+        let fix: String
+        if count == 0 {
+            fix = "remove `\"${p.path}\"`: the root module, `${m.name}`, is always public, and there is no other"
+        } else {
+            fix = "name a module below the root, by its path from `src/`, as `public = [\"…\"]` lists them: ${below}"
+        }
+        diags->add(
+            m.src,
+            p.at,
+            "manifest-value",
+            "`public` lists `${p.path}`, and `${m.name}` has no module `${full}`, the `.kova` files of a directory `src/${p.path.replace_all("::", "/")}/`",
+            own fix,
+        )
+    }
+}
+
+/// The directories directly in `cmd/`, ordered by output name rather than
+/// directory order.
+pub fn program_names(dir: String, io: std::Io) List<String>!std::IoError {
+    let cmd: String = join(dir, "cmd")
+    if !try is_dir(cmd, io) {
+        return List<String>.new()
+    }
+    return try names(cmd, fs::Kind.Dir, io)
+}
+
+pub fn missing_main(diags: mut diag::DiagnosticList, where: diag::Source, cmd: String) {
+    diags->add(
+        where,
+        0,
+        "program-main",
+        "`${cmd}/` is a program and has no `fn main`",
+        "add `fn main()` in `${cmd}/main.kova`, or move code meant for the package's API into `src/`",
+    )
+}
+
+/// A command module's path cannot be spelled in an import. Its files still
+/// carry the package itself, so dependencies and C are shared with `src/`.
+fn (t: Tree).program(
+    name: String,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    out: mut List<File>,
+    io: std::Io,
+) !std::IoError {
+    let rel = "cmd/${name}"
+    let problem: ?String = dir_problem(name)
+    if problem != null {
+        let snake: String = target::to_snake_case(name.replace_all(".", "_").replace_all("-", "_"))
+        let fix: String
+        if bad_name(snake, Named.Module) == null && snake != t.name {
+            fix = "rename the directory to `cmd/${snake}/`"
+        } else {
+            fix = "rename the directory to an unused lowercase `snake_case` name"
+        }
+        t.issue(mut layout, mut diags, rel, rel, rel, "program-name", problem, fix, true)
+        return
+    }
+    if name == "testdata" {
+        t.issue(
+            mut layout,
+            mut diags,
+            rel,
+            rel,
+            rel,
+            "program-name",
+            "`testdata` names a module's fixtures, not a program",
+            "rename it to a program name, or put the fixtures in `cmd/<name>/testdata/`",
+            true,
+        )
+        return
+    }
+    if name == t.name {
+        t.issue(
+            mut layout,
+            mut diags,
+            rel,
+            rel,
+            rel,
+            "program-name",
+            "`${name}` is also the package's name: the package and a program in `cmd/` cannot share an output name",
+            "rename the program's directory in `cmd/`",
+            true,
+        )
+        return
+    }
+    for sub in try names(t.at(rel), fs::Kind.Dir, io) {
+        if sub == "testdata" {
+            continue
+        }
+        let p = "${rel}/${sub}"
+        t.issue(
+            mut layout,
+            mut diags,
+            p,
+            rel,
+            p,
+            "program-layout",
+            "`${rel}/` is one module: only `testdata/` may be a subdirectory",
+            "put the program's files directly in `${rel}/`, or move shared code to a public module in `src/`",
+            true,
+        )
+    }
+    let start: usize = out.len()
+    try t.module(rel, rel, false, mut layout, mut diags, mut out, io)
+    for f in out[start..] {
+        if !target::is_test(f.path) {
+            return
+        }
+    }
+    missing_main(mut diags, diag::Source.init(rel.clone(), rel.clone()), rel)
+}
+
+/// The package given as `dir`, without its dependencies: its manifest, its own
+/// package and files, and those of the programs `programs` selects. No
+/// manifest, or one with no name or with a `[deps]` line it can't read,
+/// gives no files.
+pub struct Local {
+    pub files: List<File> = List<File>.new(),
+    pub manifest: ?Manifest = null,
+    pub package: ?Package = null,
+    /// The dependencies selected, in the order they are reached: a file's
+    /// package `k` is the `k-1`th.
+    pub found: List<Found> = List<Found>.new(),
+}
+
+/// The package of a file's `package`.
+pub fn (local: Local).package_of(id: ?u32) ?Package in local {
+    if id == null {
+        return null
+    }
+    if id == 0 {
+        return local.package
+    }
+    let k = usize(id) - 1
+    if k >= local.found.len() {
+        return null
+    }
+    return local.found[k].package
+}
+
+/// Reads the package in `dir`, whose manifest is there.
+pub fn local_files(
+    dir: String,
+    programs: Programs,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) Local!std::IoError {
+    let text: String = try read_file(join(dir, "kova.toml"), io)
+    let parsed: ?Manifest = parse(dir, diag::Source.init("kova.toml", own text), mut diags, io)
+    if parsed == null {
+        return Local{ .. }
+    }
+    let m: Manifest = own parsed
+    if !m.deps_ok {
+        return Local{ .. }
+    }
+    // A `.kova` file beside the manifest is in no module, so only a
+    // whole-package target sees it.
+    if !layout.held {
+        for n in try names(dir, fs::Kind.File, io) {
+            if !n.ends_with(".kova") {
+                continue
+            }
+            let stray = diag::Source.init(n.clone(), try read_file(join(dir, n), io))
+            diags->add(
+                stray,
+                0,
+                "package-layout",
+                "`${n}` is beside `kova.toml`, and a package's code is in `src/`: its files are the root module, and each directory below is a module",
+                "move it to `src/${n}`",
+            )
+        }
+    }
+    let own_package: Package = m.package(false)
+    let t = Tree{ dir: dir.clone(), package: 0, name: m.name.clone(), .. }
+    var out = List<File>.new()
+    try t.tree(m, mut layout, mut diags, mut out, io)
+    let selected: List<String>
+    match programs {
+        Programs.None => selected = List<String>.new()
+        Programs.All, Programs.Group => selected = try program_names(dir, io)
+        Programs.One => selected = List<String>.from([programs.name.clone()])
+    }
+    for name in selected {
+        try t.program(name, mut layout, mut diags, mut out, io)
+    }
+    return Local{ files: own out, manifest: own m, package: own own_package, .. }
+}
+
+/// The package's own files, without resolving dependencies.
+pub fn files(dir: String, diags: mut diag::DiagnosticList, io: std::Io) List<File>!std::IoError {
+    var layout = Layout{ .. }
+    let local: Local = try local_files(dir, Programs.None, mut layout, mut diags, io)
+    return local.files
+}
+
+/// A standalone target reads exactly the source and test file that share its
+/// basename.
+pub fn standalone_files(dir: String, stem: String, io: std::Io) List<File>!std::IoError {
+    var out = List<File>.new()
+    for suffix in [".kova", ".test.kova"] {
+        let name = "${stem}${suffix}"
+        let st: ?fs::Stat = try fs::stat(join(dir, name), io)
+        if st == null || st.kind != fs::Kind.File {
+            continue
+        }
+        out->push(
+            File{
+                path: name.clone(),
+                read: name.clone(),
+                module: "",
+                root: true,
+                package: null,
+                ..
+            },
+        )
+    }
+    return out
+}
+
+/// Reads `kova.toml` in `dir`, if present: null when there is none, or when
+/// it has no valid package name.
+pub fn read_manifest(
+    dir: String,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?Manifest!std::IoError {
+    let p: String = join(dir, "kova.toml")
+    let st: ?fs::Stat = try fs::stat(p, io)
+    if st == null {
+        return null
+    }
+    let text: String = try read_file(p, io)
+    return parse(dir, diag::Source.init("kova.toml", own text), mut diags, io)
+}
+
+/// `std` has the same directory modules as a package, but directly in `dir`,
+/// not `src/`. Its C-only manifest doesn't name the modules, and directories
+/// of vendored C needn't be named as Kova modules.
+pub fn std_files(
+    dir: String,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) List<File>!std::IoError {
+    var out = List<File>.new()
+    var layout = Layout{ .. }
+    let t = Tree{ dir: dir.clone(), std_source: true, .. }
+    try t.walk(".", "std", true, mut layout, mut diags, mut out, io)
+    return out
+}
+
+/// The tree of the selected dependency `d`, which is package `id`.
+fn (d: Found).tree(id: u32) Tree {
+    return Tree{
+        dir: d.dir.clone(),
+        base: d.dir.clone(),
+        label: d.label.clone(),
+        package: id,
+        name: d.package.name.clone(),
+        dep: true,
+        another: d.package.another_version(),
+        tests: false,
+        ..
+    }
+}
+
+/// Appends a selected dependency's source layout, package `id`.
+pub fn (d: Found).append(
+    id: u32,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    out: mut List<File>,
+    io: std::Io,
+) !std::IoError {
+    try d.tree(id).tree(d.manifest, mut layout, mut diags, mut out, io)
+}
+
+/// All non-test `.kova` files of the selected dependency `d`, package `id`.
+pub fn (d: Found).files(
+    id: u32,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) List<File>!std::IoError {
+    var all = List<File>.new()
+    if !try is_dir(d.dir, io) {
+        return all
+    }
+    var layout = Layout{ .. }
+    try d.append(id, mut layout, mut diags, mut all, io)
+    return all
+}
+
+/// The non-test files directly in a dependency's `src/`, for checking whether
+/// it is a library.
+pub fn dependency_root_files(
+    dir: String,
+    m: Manifest,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) List<File>!std::IoError {
+    var out = List<File>.new()
+    var layout = Layout{ .. }
+    let t = Tree{ dir: dir.clone(), tests: false, .. }
+    try t.module("src", m.name, true, mut layout, mut diags, mut out, io)
+    return out
+}
+
+/// The non-test `.kova` files of the selected dependency `d`, package `id`,
+/// restricted to its root module and the modules its `public` lists.
+pub fn (d: Found).public_files(
+    id: u32,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) List<File>!std::IoError {
+    var out = List<File>.new()
+    for f in try d.files(id, mut diags, io) {
+        if d.package.exports(f.module) {
+            out->push(f.clone())
+        }
+    }
+    return out
+}
+
+/// The whole file at `p`.
+pub fn read_file(p: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(p, io)
+    return try input->read_all(usize(u32.MAX), io)
+}

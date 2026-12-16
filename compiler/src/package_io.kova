@@ -1,0 +1,246 @@
+//! Reads the sources a command checks: each file of the package's selection
+//! becomes a source snapshot that names its module, whether it is in the root
+//! module, and its package's row. Rows are numbered in the order the files
+//! that name them are read, the package being built first, so a source's
+//! package is a small number into the command's table, not a lookup.
+
+import std
+import std::mem
+import std::path
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::package
+import kova_selfhost::parser
+import kova_selfhost::target
+
+/// The sources read, in the order of the files they were read from, and the
+/// rows of the packages they are in.
+pub struct Read {
+    pub sources: List<diag::Source> = List<diag::Source>.new(),
+    pub packages: package::Packages = package::Packages{ .. },
+    /// A file read imports a module that isn't the package's own, of a package
+    /// its manifest lists: the dependencies' files are needed.
+    pub needs_deps: bool = false,
+    /// Each selection package's row, once a file of it is read.
+    rows: List<?u32> = List<?u32>.new(),
+}
+
+/// The row of the selection's package `id`, given one at its first file.
+fn (r: mut Read)->intern(local: package::Local, id: ?u32) ?u32 {
+    if id == null {
+        return null
+    }
+    let k = usize(id)
+    for r.rows.len() <= k {
+        r.rows->push(null)
+    }
+    let known: ?u32 = r.rows[k]
+    if known != null {
+        return known
+    }
+    let p: ?package::Package = local.package_of(id)
+    if p == null {
+        return null
+    }
+    let row: u32 = r.packages->intern(p.clone())
+    r.rows[k] = row
+    return row
+}
+
+/// Reads the file `f` of the package in `dir`, whose packages `local` holds.
+/// A test file of the package being built sees the private names of the std
+/// modules `internals` names.
+fn (r: mut Read)->source(
+    dir: String,
+    f: package::File,
+    local: package::Local,
+    internals: []String,
+    of_std: bool,
+    io: std::Io,
+) diag::Source!std::IoError {
+    let at: String
+    if path::is_absolute(f.read) {
+        at = f.read.clone()
+    } else {
+        at = package::join(dir, f.read)
+    }
+    var src = diag::Source.init(f.path.clone(), try package::read_file(at, io))
+    src.module = f.module.clone()
+    src.root = f.root
+    src.package = r->intern(local, f.package)
+    if f.label_len != 0 {
+        src.package_path = f.path[f.label_len..].clone()
+    }
+    src.in_std = of_std
+    if !src.in_dependency() && target::is_test(f.path) {
+        for m in internals {
+            src.internals->push(m.clone())
+        }
+    }
+    return src
+}
+
+/// Reads every file of `files`, in order. The front end lexes them next:
+/// every file is lexed before any is parsed, as a type declared with the
+/// name of a habit is read as that type in each file.
+pub fn read_sources(
+    dir: String,
+    files: []package::File,
+    local: package::Local,
+    internals: []String,
+    of_std: bool,
+    io: std::Io,
+) Read!std::IoError {
+    var r = Read{ .. }
+    for f in files {
+        let src: diag::Source = try r->source(dir, f, local, internals, of_std, io)
+        r.sources->push(own src)
+    }
+    return r
+}
+
+/// Which modules of the package are entry points beside the selected ones.
+pub enum PackageEntry implements std::Equality {
+    None,
+    Root,
+    PublicModules,
+}
+
+/// What a focused command reads from: the modules of a source path, the
+/// package's entry modules, and whether their tests are read.
+pub struct SelectedRoots {
+    pub sources: ?package::LayoutScope = null,
+    pub package_entry: PackageEntry = PackageEntry.None,
+    pub with_tests: bool,
+}
+
+/// A run of `files` that is one module, and how the command reads it.
+struct Module {
+    first: usize,
+    end: usize,
+    with_tests: bool,
+    has_tests: bool,
+    of_package: bool,
+    seen: bool = false,
+}
+
+/// Reads only the selected modules and their transitive imports, keeping the
+/// files' order. Test helpers are in scope in the modules with selected tests,
+/// not in imported modules. A module of the package left unread, or read
+/// without its tests, marks every source read as of a partial package, as a
+/// module unread may call a `pub` function.
+pub fn read_selected(
+    dir: String,
+    files: []package::File,
+    local: package::Local,
+    roots: SelectedRoots,
+    layout: mut package::Layout,
+    internals: []String,
+    io: std::Io,
+) Read!std::IoError {
+    var modules = List<Module>.new()
+    var by_name = Map<String, usize>.new()
+    // The modules still to read, the last first.
+    var pending = List<String>.new()
+    var first: usize = 0
+    for first < files.len() {
+        let f: package::File = files[first]
+        let name: String = f.module
+        let command: bool = name.starts_with("cmd/")
+        let p: ?package::Package = local.package_of(f.package)
+        let scope: ?package::LayoutScope = roots.sources
+        let in_subtree: bool
+        if scope != null && p != null && !p.dep {
+            in_subtree = scope.includes(path::dirname(f.path))
+        } else {
+            in_subtree = false
+        }
+        let direct: bool = command || in_subtree
+        let entry: bool
+        match roots.package_entry {
+            PackageEntry.None => entry = false
+            PackageEntry.Root => entry = f.root
+            PackageEntry.PublicModules => entry = p != null && !p.dep && p.exports(name)
+        }
+        let with_tests: bool = direct && roots.with_tests
+        var has_tests = false
+        var end: usize = first
+        for end < files.len() && files[end].module == name {
+            has_tests = has_tests || target::is_test(files[end].path)
+            end += 1
+        }
+        let own_module: bool = p == null || !p.dep
+        by_name->put(name.clone(), modules.len())
+        modules->push(
+            Module{
+                first: first,
+                end: end,
+                with_tests: with_tests,
+                has_tests: has_tests,
+                of_package: own_module,
+                ..
+            },
+        )
+        if direct || entry || with_tests {
+            pending->push(name.clone())
+        }
+        first = end
+    }
+    var r = Read{ .. }
+    var kept = List<?diag::Source>.new()
+    for _ in 0..<files.len() {
+        kept->push(null)
+    }
+    for pending.len() > 0 {
+        let name: String = pending->pop() ?? ""
+        let at: ?usize = by_name.get(name)
+        if at == null || modules[at].seen {
+            continue
+        }
+        modules[at].seen = true
+        layout->reach(name)
+        let m: Module = modules[at]
+        for i in m.first..<m.end {
+            let f: package::File = files[i]
+            if !m.with_tests && target::is_test(f.path) {
+                continue
+            }
+            var src: diag::Source = try r->source(dir, f, local, internals, false, io)
+            src.partial_module = m.has_tests && !m.with_tests
+            let tokens: List<lexer::Token> = lexer::tokenize(src.text).tokens
+            let imports: List<ast::Import> = parser::explicit_imports(mut src, own tokens)
+            for imp in imports {
+                let to: ?usize = by_name.get(imp.path)
+                if to != null {
+                    if !modules[to].seen {
+                        pending->push(imp.path.clone())
+                    }
+                    continue
+                }
+                layout->reach(imp.path)
+                let p: ?package::Package = local.package_of(f.package)
+                if p != null {
+                    let cut: usize = imp.path.index_of("::") ?? imp.path.len()
+                    r.needs_deps = r.needs_deps || p.needs(imp.path[..<cut])
+                }
+            }
+            kept[i] = own src
+        }
+    }
+    // A module of the package left unread, or read without its tests, may
+    // call a `pub` function.
+    var partial = false
+    for m in modules {
+        partial = partial || (m.of_package && (!m.seen || (m.has_tests && !m.with_tests)))
+    }
+    for i in 0..<kept.len() {
+        let taken: ?diag::Source = mem::replace(mut kept[i], null)
+        if taken != null {
+            var src: diag::Source = own taken
+            src.partial_package = partial
+            r.sources->push(own src)
+        }
+    }
+    return r
+}

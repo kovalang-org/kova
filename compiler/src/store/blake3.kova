@@ -1,0 +1,201 @@
+//! BLAKE3, unkeyed, with a 32-byte digest: the hash on-disk names and pins
+//! use, as a manifest's `hash` of a dependency's files, the cache's entry for
+//! a dependency's URL and content-keyed objects. The reference algorithm, one
+//! chunk and one block at a time, with the chaining values of finished
+//! subtrees on a stack.
+
+import std::math
+
+const IV: [8]u32 = [
+    0x6a09e667,
+    0xbb67ae85,
+    0x3c6ef372,
+    0xa54ff53a,
+    0x510e527f,
+    0x9b05688c,
+    0x1f83d9ab,
+    0x5be0cd19,
+]
+const PERMUTATION: [16]usize = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+const CHUNK_START: u32 = 1
+const CHUNK_END: u32 = 2
+const PARENT: u32 = 4
+const ROOT: u32 = 8
+const BLOCK: usize = 64
+const CHUNK: usize = 1024
+
+fn g(s: mut [16]u32, a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    s[a] = s[a] +% s[b] +% x
+    s[d] = math::rotate_right(s[d] ^ s[a], 16)
+    s[c] = s[c] +% s[d]
+    s[b] = math::rotate_right(s[b] ^ s[c], 12)
+    s[a] = s[a] +% s[b] +% y
+    s[d] = math::rotate_right(s[d] ^ s[a], 8)
+    s[c] = s[c] +% s[d]
+    s[b] = math::rotate_right(s[b] ^ s[c], 7)
+}
+
+/// The first eight words of the compression of `block` under `cv`.
+fn compress(cv: [8]u32, block: [16]u32, counter: u64, len: u32, flags: u32) [8]u32 {
+    var s = [16]u32.filled(0)
+    for i in 0..<8 {
+        s[i] = cv[i]
+    }
+    for i in 0..<4 {
+        s[8 + i] = IV[i]
+    }
+    s[12] = u32.wrap(counter)
+    s[13] = u32.wrap(counter >> 32)
+    s[14] = len
+    s[15] = flags
+    var m: [16]u32 = block
+    for round in 0..<7 {
+        g(mut s, 0, 4, 8, 12, m[0], m[1])
+        g(mut s, 1, 5, 9, 13, m[2], m[3])
+        g(mut s, 2, 6, 10, 14, m[4], m[5])
+        g(mut s, 3, 7, 11, 15, m[6], m[7])
+        g(mut s, 0, 5, 10, 15, m[8], m[9])
+        g(mut s, 1, 6, 11, 12, m[10], m[11])
+        g(mut s, 2, 7, 8, 13, m[12], m[13])
+        g(mut s, 3, 4, 9, 14, m[14], m[15])
+        if round < 6 {
+            var next = [16]u32.filled(0)
+            for i in 0..<16 {
+                next[i] = m[PERMUTATION[i]]
+            }
+            m = next
+        }
+    }
+    var out = [8]u32.filled(0)
+    for i in 0..<8 {
+        out[i] = s[i] ^ s[i + 8]
+    }
+    return out
+}
+
+fn parent_cv(left: [8]u32, right: [8]u32, flags: u32) [8]u32 {
+    var block = [16]u32.filled(0)
+    for i in 0..<8 {
+        block[i] = left[i]
+        block[8 + i] = right[i]
+    }
+    return compress(IV, block, 0, u32(BLOCK), PARENT | flags)
+}
+
+/// A streaming BLAKE3 hasher of 32-byte digests.
+pub struct Blake3 {
+    cv: [8]u32,
+    chunk: u64,
+    buf: [64]u8,
+    buf_len: usize,
+    blocks: u32,
+    /// The chaining value of each finished subtree, largest first.
+    stack: List<[8]u32>,
+}
+
+pub fn Blake3.new() Blake3 {
+    return Blake3{
+        cv: IV,
+        chunk: 0,
+        buf: [64]u8.filled(0),
+        buf_len: 0,
+        blocks: 0,
+        stack: List<[8]u32>.new(),
+    }
+}
+
+fn (h: Blake3).words() [16]u32 {
+    var w = [16]u32.filled(0)
+    for i in 0..<16 {
+        w[i] = u32.from_little_endian(h.buf[(4 * i)..<(4 * i + 4)])
+    }
+    return w
+}
+
+fn (h: Blake3).start_flag() u32 {
+    if h.blocks == 0 {
+        return CHUNK_START
+    }
+    return 0
+}
+
+pub fn (h: mut Blake3)->update(bytes: []u8) {
+    var at: usize = 0
+    for at < bytes.len() {
+        if h.buf_len == BLOCK {
+            if usize(h.blocks + 1) * BLOCK == CHUNK {
+                // The chunk is full: its last block waits for more input to know
+                // whether it ends the input.
+                let done: [8]u32 = compress(
+                    h.cv,
+                    h.words(),
+                    h.chunk,
+                    u32(BLOCK),
+                    h.start_flag() | CHUNK_END,
+                )
+                h->push_chunk(done)
+            } else {
+                h.cv = compress(h.cv, h.words(), h.chunk, u32(BLOCK), h.start_flag())
+                h.blocks += 1
+            }
+            h.buf = [64]u8.filled(0)
+            h.buf_len = 0
+        }
+        var take: usize = BLOCK - h.buf_len
+        if take > bytes.len() - at {
+            take = bytes.len() - at
+        }
+        h.buf[h.buf_len..<(h.buf_len + take)] = bytes[at..<(at + take)]
+        h.buf_len += take
+        at += take
+    }
+}
+
+/// Adds a finished chunk's chaining value, merging each pair of subtrees the
+/// chunk count completes, and starts the next chunk.
+fn (h: mut Blake3)->push_chunk(done: [8]u32) {
+    var cv: [8]u32 = done
+    h.chunk += 1
+    var total: u64 = h.chunk
+    for (total & 1) == 0 {
+        let left: ?[8]u32 = h.stack->pop()
+        cv = parent_cv(left ?? IV, cv, 0)
+        total >>= 1
+    }
+    h.stack->push(cv)
+    h.cv = IV
+    h.blocks = 0
+}
+
+pub fn (h: Blake3).digest() [32]u8 {
+    var flags: u32 = h.start_flag() | CHUNK_END
+    var cv: [8]u32 = h.cv
+    var block: [16]u32 = h.words()
+    var counter: u64 = h.chunk
+    var len = u32(h.buf_len)
+    var k: usize = h.stack.len()
+    for k > 0 {
+        k -= 1
+        let right: [8]u32 = compress(cv, block, counter, len, flags)
+        for i in 0..<8 {
+            block[i] = h.stack[k][i]
+            block[8 + i] = right[i]
+        }
+        cv = IV
+        counter = 0
+        len = u32(BLOCK)
+        flags = PARENT
+    }
+    let words: [8]u32 = compress(cv, block, counter, len, flags | ROOT)
+    var out = [32]u8.filled(0)
+    for i in 0..<8 {
+        out[(4 * i)..<(4 * i + 4)] = u32.to_little_endian(words[i])
+    }
+    return out
+}
+
+pub fn blake3(bytes: []u8) [32]u8 {
+    var h = Blake3.new()
+    h->update(bytes)
+    return h.digest()
+}

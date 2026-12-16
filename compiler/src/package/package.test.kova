@@ -1,0 +1,186 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::diag
+
+fn of(name: String, dep: bool, needs: []String, libs: []String, at: u32) Package {
+    var items = List<Citem>.new()
+    for k, l in libs {
+        items->push(Citem{ value: l.clone(), at: at + u32(k) })
+    }
+    var deps = List<String>.new()
+    for n in needs {
+        deps->push(n.clone())
+    }
+    let dir: String
+    if dep {
+        dir = "/cache"
+    } else {
+        dir = ""
+    }
+    return Package{
+        name: name.clone(),
+        dep: dep,
+        deps: own deps,
+        dir: own dir,
+        c: Ctable{ libs: own items, .. },
+        c_src: diag::Source.init("kova.toml", ""),
+        ..
+    }
+}
+
+test "a library comes after every package that lists it" (io: std::Io) {
+    // `app` needs `left` and `right`, and `right` needs `left`: `left`'s
+    // libraries come last, though the fetch reached it first.
+    let packages: [3]Package = [
+        of("app", false, ["left", "right"], ["z", "m"], 1),
+        of("left", true, [], ["z"], 3),
+        of("right", true, ["left"], ["ssl", "m"], 4),
+    ]
+    let got: Cbuild = c_build(packages, ".", io)
+    testing::expect(got.libs.len() == 3)
+    testing::expect(got.libs[0].name == "ssl")
+    testing::expect(got.libs[1].name == "m")
+    testing::expect(got.libs[2].name == "z")
+    testing::expect(got.libs[2].asked.len() == 2)
+}
+
+test "a dependency's directory is relative to the package being built" {
+    testing::expect(relative_dir("/a/b", "/a/b") == ".")
+    testing::expect(relative_dir("/a/b", "/a/b/c/d") == "c/d")
+    testing::expect(relative_dir("/a/b", "/a") == "..")
+    testing::expect(relative_dir("/a/b/c", "/a/x/y") == "../../x/y")
+    testing::expect(relative_dir("/a//b/", "/a/b/c/") == "c/")
+}
+
+test "the C sources a fetch keeps are paths inside the package" {
+    let got: List<String> = c_sources(
+        "name = \"a\"\nsources = [\"no.c\"]\n[c]\nlibs = [\"z\"]\nsources = [\"vendor/crc.c\", \"../out.c\", \"/abs.c\", \".git/hooks/x.c\", \"top.c\"]\n[deps]\n",
+    )
+    testing::expect(got.len() == 2)
+    testing::expect(got[0] == "vendor/crc.c")
+    testing::expect(got[1] == "top.c")
+}
+
+test "a library is listed by the name `-l` takes" {
+    var diags = diag::DiagnosticList{ .. }
+    let src = diag::Source.init("kova.toml", "x")
+    for ok in ["z", "stdc++", "gtk-3", "python3.12", "sqlite3"] {
+        testing::expect(lib_ok(mut diags, src, 0, ok))
+    }
+    testing::expect(diags.items.len() == 0)
+    let bad: [6]String = ["-lz", "libz", "libz.so", "libz.so.1", "libz.a", "/usr/lib/libz.so"]
+    for k, name in bad {
+        testing::expect(!lib_ok(mut diags, src, 0, name))
+        let fix: ?String = diags.items[diags.items.len() - 1].fix
+        if k < 5 {
+            testing::expect(fix == "write `\"z\"`")
+        } else {
+            testing::expect(
+                fix
+                == "write `\"z\"`, and add its directory to `LIBRARY_PATH` where the linker doesn't look",
+            )
+        }
+    }
+    testing::expect(!lib_ok(mut diags, src, 0, "z lib"))
+}
+
+test "an inline table and a list are read on one line" {
+    let t: ?Inline = inline_table("{ git = \"https://x/json\", version = \"1.0.0\" }  # c")
+    if t == null {
+        panic("not an inline table")
+    }
+    testing::expect(t.fields.len() == 2)
+    testing::expect(t.fields[0].key == "git")
+    testing::expect(t.fields[0].value == "https://x/json")
+    testing::expect(t.fields[1].key == "version")
+    let empty: ?Inline = inline_table("{}")
+    testing::expect(empty != null && empty.fields.len() == 0)
+    testing::expect(inline_table("\"1.0\"") == null)
+    testing::expect(inline_table("{ git = x }") == null)
+    testing::expect(inline_table("{ git = \"x\" } y") == null)
+    let list: ?List<Field> = string_list("[\"api\", \"api::v2\"]")
+    testing::expect(list != null && list.len() == 2 && list[1].value == "api::v2")
+    testing::expect(string_list("api") == null)
+}
+
+test "versions and hashes" {
+    testing::expect(is_version("0.1.0"))
+    testing::expect(is_version("12.30.4"))
+    testing::expect(!is_version("1.0"))
+    testing::expect(!is_version("1.0.x"))
+    testing::expect(!is_version("v1.0.0"))
+    testing::expect(!is_version("01.0.0"))
+    testing::expect(is_version("10.0.0"))
+    testing::expect(newer("1.10.0", "1.9.0"))
+    testing::expect(newer("2.0.0", "1.99.99"))
+    testing::expect(!newer("1.0.0", "1.0.0"))
+    testing::expect(!newer("0.9.1", "0.10.0"))
+    testing::expect(is_hash("b3:${"0".repeat(64)}"))
+    testing::expect(!is_hash("b3:${"A".repeat(64)}"))
+    testing::expect(!is_hash("b3:${"0".repeat(63)}"))
+}
+
+test "a fetched package keeps what a build reads" {
+    let sources: [2]String = ["vendor/x/crc.c", "top.c"]
+    for p in ["kova.toml", "c.h", "src/a.kova", "vendor/crc.h", "vendor/x/crc.c", "top.c"] {
+        testing::expect(keeps(sources, p))
+    }
+    for p in ["top.h", "README.md", "other/y.h", "vendorx/a.h", "c.h/x", "src/testdata/x.kova"] {
+        testing::expect(!keeps(sources, p))
+    }
+}
+
+fn write(p: String, text: String, io: std::Io) !std::IoError {
+    try fs::mkdir(path_dir(p), io)
+    var out = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try out->write(text, io)
+}
+
+fn path_dir(p: String) String {
+    let slash: ?usize = p.last_index_of("/")
+    if slash == null {
+        return "."
+    }
+    return p[..<slash].clone()
+}
+
+test "a package's hash covers what a build reads, and a fetch prunes the rest" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let status: !std::IoError = hashes(root, io)
+    try fs::remove_tree(root, io)
+    if status.error != null {
+        panic("the hash test failed with ${status.error}")
+    }
+}
+
+fn hashes(root: String, io: std::Io) !std::IoError {
+    try write("${root}/kova.toml", "name = \"a\"\n", io)
+    try write("${root}/src/a.kova", "", io)
+    let bare: ?String = try tree_hash(root, false, io)
+    testing::expect(bare != null)
+    // A README is no part of it, and a fetch deletes it.
+    try write("${root}/README.md", "", io)
+    testing::expect(try tree_hash(root, false, io) == null)
+    testing::expect(try tree_hash(root, true, io) == bare)
+    testing::expect(try fs::stat("${root}/README.md", io) == null)
+    // `c.h` is, and the directory of each source `[c]` lists, with its headers.
+    try write("${root}/c.h", "", io)
+    try write(
+        "${root}/kova.toml",
+        "name = \"a\"\n[c]\nsources = [\"vendor/x/crc.c\", \"top.c\"]\n",
+        io,
+    )
+    for p in ["vendor/x/crc.c", "vendor/crc.h", "top.c", "other/y.c"] {
+        try write("${root}/${p}", p, io)
+    }
+    let with_c: ?String = try tree_hash(root, true, io)
+    testing::expect(with_c != null && with_c != bare)
+    testing::expect(try fs::stat("${root}/other", io) == null)
+    testing::expect(try tree_hash(root, false, io) == with_c)
+    // A module's fixture directory is left out; a file of that name is not.
+    try write("${root}/src/testdata/fixture.kova", "x", io)
+    testing::expect(try tree_hash(root, true, io) == with_c)
+    try write("${root}/src/nested/testdata", "x", io)
+    testing::expect(try tree_hash(root, false, io) != with_c)
+}

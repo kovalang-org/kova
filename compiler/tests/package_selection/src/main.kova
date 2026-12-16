@@ -1,0 +1,667 @@
+//! Selects a package's files and dependencies the way a command does, and
+//! compares the result with what the existing compiler did on the same input:
+//! the package rows and each source snapshot of a recorded check (`KSF`), byte
+//! for byte, or the diagnostics of a selection that fails.
+
+import std
+import std::fs
+import std::hex
+import std::stdout
+import kova_selfhost
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::package
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn run(args, io)
+    }
+}
+
+/// `package_selection select DIR KSF`: selects the package `DIR` and compares
+/// its rows with the front end's recording `KSF`, the first check of a `check` of
+/// `DIR` from the same working directory and environment.
+/// `package_selection fail DIR OUTPUT`: selects the package `DIR`, which must
+/// fail, and compares its diagnostics with those `OUTPUT` holds.
+fn run(args: []String, io: std::Io) !std::IoError {
+    if args.len() != 4 || (args[1] != "select" && args[1] != "fail") {
+        panic("usage: package_selection select DIR KSF | fail DIR OUTPUT")
+    }
+    if args[1] == "select" {
+        try select(args[2], args[3], io)
+    } else {
+        try fail(args[2], args[3], io)
+    }
+}
+
+fn load(p: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(p, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// Row tallies for one comparison.
+struct Tally {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+}
+
+fn (t: Tally).line(what: String) String {
+    return "${what}: ${t.expected} expected, ${t.matched} matched, ${t.skipped} skipped, ${t.unmatched} unmatched"
+}
+
+/// The recorder's field encoding.
+struct Writer {
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn (w: mut Writer)->word(v: u32) {
+    for b in u32.to_little_endian(v) {
+        w.bytes->push(b)
+    }
+}
+
+fn (w: mut Writer)->flag(v: bool) {
+    w.bytes->push(u8(v))
+}
+
+fn (w: mut Writer)->text(v: String) {
+    w->word(u32(v.len()))
+    for b in v.bytes() {
+        w.bytes->push(b)
+    }
+}
+
+fn (w: mut Writer)->maybe_text(v: ?String) {
+    w->flag(v != null)
+    if v != null {
+        w->text(v)
+    }
+}
+
+fn (w: mut Writer)->maybe_word(v: ?u32) {
+    w->flag(v != null)
+    if v != null {
+        w->word(v)
+    }
+}
+
+fn (w: mut Writer)->texts(vs: []String) {
+    w->word(u32(vs.len()))
+    for v in vs {
+        w->text(v)
+    }
+}
+
+/// A package row as the recorder writes it, its directory, C build and `via`
+/// cleared for a portable fixture.
+fn package_row(p: package::Package) List<u8> {
+    var w = Writer{ .. }
+    w->text(p.name)
+    w->text(p.version)
+    w->flag(p.dep)
+    w->texts(p.public)
+    w->texts(p.deps)
+    w->text(p.line)
+    w->text("")
+    w->word(0)
+    w->word(0)
+    w->flag(false)
+    w->flag(p.checks)
+    w->flag(false)
+    w->maybe_text(p.local)
+    return w.bytes
+}
+
+/// A unit row's source snapshot, which comes before its tree.
+fn source_row(src: diag::Source) List<u8> {
+    var w = Writer{ .. }
+    w->text(src.name)
+    w->maybe_text(src.package_path)
+    w->text(src.text)
+    w->word(u32(src.line_starts.len()))
+    for s in src.line_starts {
+        w->word(s)
+    }
+    w->flag(src.in_std)
+    w->text(src.module)
+    w->flag(src.root)
+    w->flag(src.partial_module)
+    w->flag(src.partial_package)
+    w->flag(false)
+    w->maybe_word(src.package)
+    w->texts(src.internals)
+    w->flag(src.own_lines)
+    return w.bytes
+}
+
+/// Where `mine` and `theirs` first differ, with up to 16 bytes of each; null
+/// where `theirs` starts with all of `mine`.
+fn departure(mine: []u8, theirs: []u8) ?String {
+    for i, b in mine {
+        if i >= theirs.len() || theirs[i] != b {
+            var end: usize = i + 16
+            if end > mine.len() {
+                end = mine.len()
+            }
+            var their_end: usize = i + 16
+            if their_end > theirs.len() {
+                their_end = theirs.len()
+            }
+            var their_start: usize = i
+            if their_start > theirs.len() {
+                their_start = theirs.len()
+            }
+            return "at byte ${i}: mine ${hex::encode(mine[i..<end])} recorded ${hex::encode(theirs[their_start..<their_end])}"
+        }
+    }
+    return null
+}
+
+/// Where the package rows start in the options row: after the target, the
+/// purpose, the program roots, four flags, the library name and three lists.
+fn packages_at(row: []u8) usize!seam::WireError {
+    var c = seam::Cursor{ .. }
+    try c->int(row, 2)
+    try c->int(row, 1)
+    try c->int(row, 1)
+    for _ in 0..<4 {
+        try c->flag(row)
+    }
+    try c->text(row)
+    for _ in 0..<3 {
+        for _ in 0..<try c->word(row) {
+            try c->text(row)
+        }
+    }
+    return c.at
+}
+
+fn select(dir: String, ksf: String, io: std::Io) !std::IoError {
+    let read: seam::Recorded!seam::WireError = seam::read_request(try load(ksf, io))
+    if read.error != null {
+        panic("invalid seam fixture ${ksf}")
+    }
+    let recorded: seam::Recorded = own read
+    var pins = package::Pins.new()
+    var diags = diag::DiagnosticList{ .. }
+    let local: package::Local = try package::selected_files(
+        dir,
+        package::Programs.All,
+        mut pins,
+        mut diags,
+        io,
+    )
+    let sources: kova_selfhost::Read = try kova_selfhost::read_sources(
+        dir,
+        local.files,
+        local,
+        [],
+        false,
+        io,
+    )
+    (own pins).finish(io)
+    // The package rows, root first, in the order their files are read.
+    let options_read: []u8!seam::WireError = recorded.fixture.row(
+        seam::KSF_OPTIONS,
+        checker::row_kind("driver.front_fixture.Options"),
+        0,
+    )
+    if options_read.error != null {
+        panic("no options row")
+    }
+    let options: []u8 = options_read
+    let at_read: usize!seam::WireError = packages_at(options)
+    if at_read.error != null {
+        panic("a malformed options row")
+    }
+    let at: usize = at_read
+    var rows = Tally{ .. }
+    var mine = List<List<u8>>.new()
+    let root: ?package::Package = sources.packages.root
+    if root != null {
+        mine->push(package_row(root))
+    }
+    for p in sources.packages.dependencies {
+        mine->push(package_row(p))
+    }
+    var c = seam::Cursor{ at: at }
+    let count_read: u32!seam::WireError = c->word(options)
+    if count_read.error != null {
+        panic("a malformed options row")
+    }
+    let count: u32 = count_read
+    var offset: usize = c.at
+    let recorded_rows: usize = (
+        recorded.request.packages.dependencies.len() + usize(recorded.request.packages.root != null)
+    )
+    if usize(count) != recorded_rows {
+        panic("the options row counts ${count} packages and holds ${recorded_rows}")
+    }
+    for k in 0..<recorded_rows {
+        rows.expected += 1
+        let end_read: usize!seam::WireError = row_end(options, offset)
+        if end_read.error != null {
+            panic("a malformed package row")
+        }
+        let end: usize = end_read
+        if k >= mine.len() {
+            rows.unmatched += 1
+            try stdout::print("${dir}: package row ${k} MISSING from the selection\n", io)
+        } else if mine[k] == options[offset..<end] {
+            rows.matched += 1
+        } else {
+            rows.unmatched += 1
+            let why: String = (
+                departure(mine[k], options[offset..<end])
+                ?? "at its end: the recorded row is longer"
+            )
+            try stdout::print("${dir}: package row ${k} DIFFERS ${why}\n", io)
+        }
+        offset = end
+    }
+    if mine.len() > recorded_rows {
+        rows.unmatched += mine.len() - recorded_rows
+        try stdout::print(
+            "${dir}: ${mine.len() - recorded_rows} package rows the recording lacks\n",
+            io,
+        )
+    }
+    try stdout::print("${dir}: ${rows.line("package rows")}\n", io)
+    // Each source snapshot, in the order of the files.
+    var units = Tally{ .. }
+    let unit_key: u64 = checker::row_kind("driver.front_fixture.Unit")
+    let recorded_units: usize = recorded.units.len()
+    for k in 0..<recorded_units {
+        units.expected += 1
+        let row_read: []u8!seam::WireError = recorded.fixture.row(seam::KSF_UNITS, unit_key, k)
+        if row_read.error != null {
+            panic("a malformed unit row")
+        }
+        let row: []u8 = row_read
+        if k >= sources.sources.len() {
+            units.unmatched += 1
+            try stdout::print(
+                "${dir}: unit ${recorded.units[k].src.name} MISSING from the selection\n",
+                io,
+            )
+            continue
+        }
+        let src: diag::Source = sources.sources[k]
+        let why: ?String = departure(source_row(src), row)
+        if why == null {
+            units.matched += 1
+            continue
+        }
+        // A development check may give the checker a source's text as its
+        // formatter, its typed locals or a fix left it, not as the file holds it:
+        // with the recorded text, every other field must still match.
+        let theirs: diag::Source = recorded.units[k].src
+        var retexted = diag::Source.init(src.name.clone(), theirs.text.clone())
+        retexted.package_path = src.package_path.clone()
+        retexted.in_std = src.in_std
+        retexted.module = src.module.clone()
+        retexted.root = src.root
+        retexted.partial_module = src.partial_module
+        retexted.partial_package = src.partial_package
+        retexted.package = src.package
+        retexted.internals = src.internals.clone()
+        retexted.own_lines = src.own_lines
+        let still: ?String = departure(source_row(retexted), row)
+        if still == null {
+            units.skipped += 1
+            try stdout::print(
+                "${dir}: unit ${src.name} skipped: its text is the reference's rewrite, every other field matches\n",
+                io,
+            )
+        } else {
+            units.unmatched += 1
+            try stdout::print("${dir}: unit ${src.name} DIFFERS ${why}\n", io)
+        }
+    }
+    if sources.sources.len() > recorded_units {
+        units.unmatched += sources.sources.len() - recorded_units
+        try stdout::print(
+            "${dir}: ${sources.sources.len() - recorded_units} sources the recording lacks\n",
+            io,
+        )
+    }
+    try stdout::print("${dir}: ${units.line("source rows")}\n", io)
+    var names = List<String>.new()
+    for src in sources.sources {
+        names->push(src.name.clone())
+    }
+    try incoming(dir, recorded.fixture, diags.items, names, io)
+}
+
+/// A recorded diagnostic's fields, its source line aside.
+struct Recorded {
+    name: String,
+    warning: bool,
+    file: String,
+    line: u32,
+    col: u32,
+    message: String,
+    fix: ?String,
+    detail: ?String,
+    /// Edits, kept spans, causes, an edit to verify, a function no test
+    /// reaches or a hidden rest, none of which a selection gives.
+    other: bool,
+}
+
+fn copy(bytes: []u8) String {
+    return String.over(bytes).clone()
+}
+
+fn recorded_diagnostic(row: []u8) Recorded!seam::WireError {
+    var c = seam::Cursor{ .. }
+    let name: String = copy(try c->text(row))
+    let warning: bool = try c->flag(row)
+    var other: bool = try c->flag(row)
+    let file: String = copy(try c->text(row))
+    let line: u32 = try c->word(row)
+    let col: u32 = try c->word(row)
+    try c->text(row)
+    let message: String = copy(try c->text(row))
+    let fix: ?[]u8 = try c->maybe_text(row)
+    let fix_text: ?String
+    if fix != null {
+        fix_text = copy(fix)
+    } else {
+        fix_text = null
+    }
+    if try c->word(row) != 0 {
+        // Edit pieces, which a selection never gives: the rest isn't read.
+        return Recorded{
+            name: own name,
+            warning: warning,
+            file: own file,
+            line: line,
+            col: col,
+            message: own message,
+            fix: own fix_text,
+            detail: null,
+            other: true,
+        }
+    }
+    if try c->flag(row) {
+        try c->int(row, 8)
+        other = true
+    }
+    if try c->flag(row) {
+        try c->int(row, 4)
+        other = true
+    }
+    other = other || try c->int(row, 1) != 0
+    let detail: ?[]u8 = try c->maybe_text(row)
+    other = other || try c->maybe_text(row) != null
+    other = other || try c->flag(row)
+    if c.at != row.len() {
+        return seam::WireError.BadFixture
+    }
+    let detail_text: ?String
+    if detail != null {
+        detail_text = copy(detail)
+    } else {
+        detail_text = null
+    }
+    return Recorded{
+        name: own name,
+        warning: warning,
+        file: own file,
+        line: line,
+        col: col,
+        message: own message,
+        fix: own fix_text,
+        detail: own detail_text,
+        other: other,
+    }
+}
+
+/// The diagnostics the recording's check was given, the selection's first,
+/// compared with the selection's in their order; the source line each row
+/// also holds is the renderer's, not compared. A row past the selection's is
+/// skipped where `after_selection` gives it a later origin, and unmatched
+/// otherwise.
+fn incoming(
+    dir: String,
+    f: seam::Fixture,
+    mine: []diag::Diagnostic,
+    read: []String,
+    io: std::Io,
+) !std::IoError {
+    let count_read: usize!seam::WireError = f.rows(seam::KSF_DIAGNOSTICS)
+    if count_read.error != null {
+        panic("a malformed diagnostics section")
+    }
+    let count: usize = count_read
+    var t = Tally{ .. }
+    let key: u64 = checker::row_kind("diag.Diagnostic")
+    for k in 0..<count {
+        let row_read: []u8!seam::WireError = f.row(seam::KSF_DIAGNOSTICS, key, k)
+        if row_read.error != null {
+            panic("a malformed diagnostic row")
+        }
+        let decoded: Recorded!seam::WireError = recorded_diagnostic(row_read)
+        if decoded.error != null {
+            panic("a malformed diagnostic row")
+        }
+        let r: Recorded = own decoded
+        t.expected += 1
+        if k >= mine.len() {
+            if after_selection(r.file, r.name, read) {
+                t.skipped += 1
+                try stdout::print(
+                    "${dir}: diagnostic ${k} skipped, the front end's: ${r.file}:${r.line}:${r.col} ${r.name}\n",
+                    io,
+                )
+            } else {
+                t.unmatched += 1
+                try stdout::print(
+                    "${dir}: diagnostic ${k} MISSING from the selection: ${r.file}:${r.line}:${r.col} ${r.name}: ${r.message}\n",
+                    io,
+                )
+            }
+            continue
+        }
+        let d: diag::Diagnostic = mine[k]
+        if (
+            !r.other
+            && d.name == r.name
+            && d.warning == r.warning
+            && d.file == r.file
+            && d.line == r.line
+            && d.col == r.col
+            && d.message == r.message
+            && d.fix == r.fix
+            && d.detail == r.detail
+        ) {
+            t.matched += 1
+        } else {
+            t.unmatched += 1
+            try stdout::print(
+                "${dir}: diagnostic ${k} DIFFERS: mine ${d.file}:${d.line}:${d.col} ${d.name}: ${d.message}; recorded ${r.file}:${r.line}:${r.col} ${r.name}: ${r.message}\n",
+                io,
+            )
+        }
+    }
+    if mine.len() > count {
+        t.unmatched += mine.len() - count
+        try stdout::print("${dir}: ${mine.len() - count} diagnostics the recording lacks\n", io)
+    }
+    try stdout::print(
+        "${dir}: ${t.line("incoming diagnostic rows")} (each row's source line is the renderer's, not compared)\n",
+        io,
+    )
+}
+
+/// Whether a diagnostic named `name` on `file` comes from a step after the
+/// selection, which read the files `read`: parsing one of them, reading the C
+/// header (a `.h` file), or finding no `fn main` among a program directory's
+/// files once parsed. The selection's own diagnostics are on a manifest, a
+/// directory with no file but tests, or a file it didn't read.
+fn after_selection(file: String, name: String, read: []String) bool {
+    if file.ends_with(".h") {
+        return true
+    }
+    for p in read {
+        if p == file {
+            return true
+        }
+        if name == "program-main" && p.starts_with("${file}/") && !p.ends_with(".test.kova") {
+            return true
+        }
+    }
+    return false
+}
+
+/// The end of the package row that starts at `at`.
+fn row_end(row: []u8, at: usize) usize!seam::WireError {
+    var c = seam::Cursor{ at: at }
+    try c->text(row)
+    try c->text(row)
+    try c->flag(row)
+    for _ in 0..<2 {
+        for _ in 0..<try c->word(row) {
+            try c->text(row)
+        }
+    }
+    try c->text(row)
+    try c->text(row)
+    try c->word(row)
+    try c->word(row)
+    try c->flag(row)
+    try c->flag(row)
+    try c->flag(row)
+    try c->maybe_text(row)
+    return c.at
+}
+
+/// A rendered diagnostic: its first line, then its fix and detail lines. Its
+/// source line and caret, the renderer's from the source, are left out.
+struct Block {
+    head: String,
+    rest: List<String> = List<String>.new(),
+}
+
+/// The diagnostics of a rendering, and its count line.
+fn blocks(text: String) List<Block> {
+    var out = List<Block>.new()
+    var lines = List<String>.new()
+    for line in text.split("\n") {
+        lines->push(line.clone())
+    }
+    var i: usize = 0
+    for i < lines.len() {
+        let line: String = lines[i]
+        if line.contains(": error[") || line.contains(": warning[") {
+            var b = Block{ head: line.clone(), .. }
+            i += 3
+            for i < lines.len() && lines[i].len() > 0 {
+                b.rest->push(lines[i].clone())
+                i += 1
+            }
+            out->push(own b)
+            continue
+        }
+        if line.ends_with(" error") || line.ends_with(" errors") || line.contains(" warning") {
+            out->push(Block{ head: line.clone(), .. })
+        }
+        i += 1
+    }
+    return out
+}
+
+fn fail(dir: String, output: String, io: std::Io) !std::IoError {
+    var pins = package::Pins.new()
+    var diags = diag::DiagnosticList{ .. }
+    let local: package::Local = try package::selected_files(
+        dir,
+        package::Programs.All,
+        mut pins,
+        mut diags,
+        io,
+    )
+    (own pins).finish(io)
+    let theirs: List<Block> = blocks(try load(output, io))
+    if local.files.len() != 0 && diags.items.len() == 0 {
+        // The selection succeeded, and the command failed later, before its
+        // check was recorded: each of its diagnostics must come from a later
+        // step, and the count line goes with them.
+        try stdout::print(
+            "${dir}: the selection gave ${local.files.len()} files and no diagnostics; the reference failed after it\n",
+            io,
+        )
+        var read = List<String>.new()
+        for f in local.files {
+            read->push(f.path.clone())
+        }
+        var t = Tally{ .. }
+        for b in theirs {
+            t.expected += 1
+            let colon: ?usize = b.head.index_of(":")
+            let open: ?usize = b.head.index_of("[")
+            let close: ?usize = b.head.index_of("]")
+            if colon == null || open == null || close == null {
+                // The count line.
+                t.skipped += 1
+            } else if after_selection(b.head[..<colon], b.head[(open + 1)..<close], read) {
+                t.skipped += 1
+            } else {
+                t.unmatched += 1
+                try stdout::print("${dir}: MISSING from the selection: ${b.head}\n", io)
+            }
+        }
+        try stdout::print("${dir}: ${t.line("diagnostic rows")} (skipped: a later step's)\n", io)
+        return
+    }
+    if local.files.len() != 0 {
+        try stdout::print(
+            "${dir}: the selection gave ${local.files.len()} files and should have failed\n",
+            io,
+        )
+    }
+    diag::sort(mut diags.items)
+    var mine = ""
+    for d in diags.items {
+        diag::render_one(mut mine, d, "")
+        mine->append("\n")
+    }
+    diag::count(mut mine, diags.items)
+    let ours: List<Block> = blocks(mine)
+    var t = Tally{ .. }
+    for k, b in theirs {
+        t.expected += 1
+        if k >= ours.len() {
+            t.unmatched += 1
+            try stdout::print("${dir}: MISSING ${b.head}\n", io)
+            continue
+        }
+        if ours[k].head == b.head && ours[k].rest == b.rest {
+            t.matched += 1
+        } else {
+            t.unmatched += 1
+            try stdout::print("${dir}: DIFFERS\n  mine: ${ours[k].head}\n", io)
+            for line in ours[k].rest {
+                try stdout::print("        ${line}\n", io)
+            }
+            try stdout::print("  theirs: ${b.head}\n", io)
+            for line in b.rest {
+                try stdout::print("        ${line}\n", io)
+            }
+        }
+    }
+    if ours.len() > theirs.len() {
+        t.unmatched += ours.len() - theirs.len()
+        try stdout::print(
+            "${dir}: ${ours.len() - theirs.len()} diagnostics the recording lacks\n",
+            io,
+        )
+    }
+    try stdout::print(
+        "${dir}: ${t.line("diagnostic rows")} (each row's source line and caret are the renderer's, not compared)\n",
+        io,
+    )
+}

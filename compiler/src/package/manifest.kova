@@ -1,0 +1,1414 @@
+//! A package's manifest, `kova.toml`: lines of `key = "value"`, `#` comments,
+//! and tables. `name`, `version`, `public = ["api", …]`, the modules below the
+//! root that other packages may import; `[deps]`, the Git or local path
+//! dependencies; `[c]`, the C libraries and the C (`.c`) and assembly (`.S`)
+//! files the package links; and `[release]`'s `checks`. Any other key is
+//! reported, each problem with its fix.
+
+import std
+import std::fs
+import std::path
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::target
+
+const DEP_LINE_SYNTAX: String = "a dependency is a table on one line: `json = { git = \"…\", version = \"…\", hash = \"…\" }` or `json = { path = \"../json\" }`"
+const DEP_ADD_FIX: String = "use `kova add` with a Git URL or a local package directory"
+
+/// The names no module can take: `std` and `c`, those kept for capability
+/// values, and `ptr`, the mark of a line that follows a raw pointer.
+const RESERVED: [5]String = ["std", "c", "io", "cpu", "ptr"]
+
+/// A module `public` lists, below the root, as `api`, and where it is written.
+pub struct Public {
+    pub path: String,
+    pub at: u32,
+}
+
+/// A library or a source `[c]` lists, and where its manifest writes it.
+pub struct Citem {
+    pub value: String,
+    pub at: u32,
+}
+
+/// What a manifest's `[c]` lists: the C libraries to link, by the name `-l`
+/// takes, and the C files to compile, by their paths from the manifest's
+/// directory.
+pub struct Ctable {
+    pub libs: List<Citem> = List<Citem>.new(),
+    pub sources: List<Citem> = List<Citem>.new(),
+}
+
+/// Where a dependency's source comes from.
+pub enum Origin {
+    Path {
+        path: String,
+    },
+    Git {
+        url: String,
+        version: String,
+        /// `b3:` and 64 hex digits, if the line gives it.
+        hash: ?String,
+    },
+}
+
+/// A line of `[deps]`: a package and where its source comes from. The
+/// manifest that holds it is the place its errors are reported.
+pub struct Require {
+    pub name: String,
+    pub origin: Origin,
+    pub at: u32,
+    pub table_start: u32,
+    pub table_end: u32,
+}
+
+pub fn (r: Require).is_path() bool {
+    match r.origin {
+        Origin.Path => return true
+        Origin.Git => return false
+    }
+}
+
+/// The path of a local line; empty for a Git line.
+pub fn (r: Require).path() String in r {
+    match r.origin {
+        Origin.Path => return r.origin.path
+        Origin.Git => return ""
+    }
+}
+
+/// The URL of a Git line; empty for a local line.
+pub fn (r: Require).url() String in r {
+    match r.origin {
+        Origin.Path => return ""
+        Origin.Git => return r.origin.url
+    }
+}
+
+/// The version a Git line asks for; empty for a local line.
+pub fn (r: Require).version() String in r {
+    match r.origin {
+        Origin.Path => return ""
+        Origin.Git => return r.origin.version
+    }
+}
+
+/// The hash a Git line gives, if any.
+pub fn (r: Require).pin() ?String in r {
+    match r.origin {
+        Origin.Path => return null
+        Origin.Git => return r.origin.hash
+    }
+}
+
+/// What a `kova.toml` says, once it gives a name to build with. It owns its
+/// text, which its lines' errors are reported in.
+pub struct Manifest {
+    pub dir: String,
+    pub src: diag::Source,
+    pub name: String,
+    /// Empty when it gives none that is a version.
+    pub version: String,
+    pub public: List<Public>,
+    pub requires: List<Require>,
+    /// Whether every line of `[deps]` is one to fetch: one that isn't leaves
+    /// a module its imports name unknown.
+    pub deps_ok: bool,
+    /// End of the `[deps]` header or its last entry, its newline included.
+    pub deps_end: ?usize = null,
+    pub c: Ctable = Ctable{ .. },
+    pub checks: bool = true,
+}
+
+/// The table the lines are in: the top, `[deps]`, `[c]`, `[release]`, or one
+/// with an error, whose lines have had theirs.
+enum Table implements std::Equality {
+    Top,
+    Deps,
+    C,
+    Release,
+    Skip,
+}
+
+fn is_space(b: u8) bool {
+    return b == ' ' || b == '\t'
+}
+
+/// `s` without the spaces and tabs at its ends, and with `line` also `\r`s.
+fn trimmed(s: String, line: bool) String in s {
+    var start: usize = 0
+    var end: usize = s.len()
+    for start < end && (is_space(s[start]) || (line && s[start] == '\r')) {
+        start += 1
+    }
+    for end > start && (is_space(s[end - 1]) || (line && s[end - 1] == '\r')) {
+        end -= 1
+    }
+    return s[start..<end]
+}
+
+/// How many spaces and tabs (and with `line`, `\r`s) `s` starts with.
+fn leading(s: String, line: bool) usize {
+    var n: usize = 0
+    for n < s.len() && (is_space(s[n]) || (line && s[n] == '\r')) {
+        n += 1
+    }
+    return n
+}
+
+fn rest_is_comment(rest: String) bool {
+    let r: String = trimmed(rest, false)
+    return r.len() == 0 || r[0] == '#'
+}
+
+/// A table header's name; a comment may follow its closing bracket.
+fn table_name(line: String) String in line {
+    let close: ?usize = line.index_of("]")
+    if close == null || !rest_is_comment(line[(close + 1)..]) {
+        return line
+    }
+    return trimmed(line[1..<close], false)
+}
+
+/// A `key = "value"` of an inline table or an item of a list, and where it
+/// starts in the text it was read from.
+struct Field {
+    key: String,
+    value: String,
+    at: u32,
+}
+
+/// Reads past `ch`, after spaces, if it comes next.
+fn expect(text: String, i: mut usize, ch: u8) bool {
+    for i < text.len() && is_space(text[i]) {
+        i.* += 1
+    }
+    if i >= text.len() || text[i] != ch {
+        return false
+    }
+    i.* += 1
+    return true
+}
+
+/// The text inside the double quotes that come next, after spaces.
+fn quoted_at(text: String, i: mut usize) ?String in text {
+    if !expect(text, mut i, '"') {
+        return null
+    }
+    let start: usize = i
+    let close: ?usize = text[start..].index_of("\"")
+    if close == null {
+        return null
+    }
+    i.* = start + close + 1
+    return text[start..<(start + close)]
+}
+
+struct Inline {
+    fields: List<Field>,
+    end: usize,
+}
+
+/// The fields of `text`, an inline table of quoted values on one line, as
+/// `{ git = "…", version = "1.0.0" }`, maybe followed by a comment.
+fn inline_table(text: String) ?Inline {
+    var out = List<Field>.new()
+    var i: usize = 0
+    if !expect(text, mut i, '{') {
+        return null
+    }
+    if !expect(text, mut i, '}') {
+        for {
+            for i < text.len() && is_space(text[i]) {
+                i += 1
+            }
+            let key_at: usize = i
+            for i < text.len() && (is_key_byte(text[i])) {
+                i += 1
+            }
+            let key: String = text[key_at..<i]
+            if key.len() == 0 || !expect(text, mut i, '=') {
+                return null
+            }
+            let value: ?String = quoted_at(text, mut i)
+            if value == null {
+                return null
+            }
+            out->push(Field{ key: key.clone(), value: value.clone(), at: u32(key_at) })
+            if expect(text, mut i, '}') {
+                break
+            }
+            if !expect(text, mut i, ',') {
+                return null
+            }
+        }
+    }
+    if !rest_is_comment(text[i..]) {
+        return null
+    }
+    return Inline{ fields: own out, end: i }
+}
+
+fn is_key_byte(b: u8) bool {
+    return (
+        (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+    )
+}
+
+/// The strings of `text`, a list on one line, as `["api", "units"]`, maybe
+/// followed by a comment, each with where it starts in `text`.
+fn string_list(text: String) ?List<Field> {
+    var out = List<Field>.new()
+    var i: usize = 0
+    if !expect(text, mut i, '[') {
+        return null
+    }
+    if !expect(text, mut i, ']') {
+        for {
+            for i < text.len() && is_space(text[i]) {
+                i += 1
+            }
+            let at: usize = i
+            let value: ?String = quoted_at(text, mut i)
+            if value == null {
+                return null
+            }
+            out->push(Field{ key: "", value: value.clone(), at: u32(at) })
+            if expect(text, mut i, ']') {
+                break
+            }
+            if !expect(text, mut i, ',') {
+                return null
+            }
+        }
+    }
+    if !rest_is_comment(text[i..]) {
+        return null
+    }
+    return out
+}
+
+/// Whether `text` is `b3:` and 64 lowercase hex digits.
+pub fn is_hash(text: String) bool {
+    if text.len() != 3 + 64 || !text.starts_with("b3:") {
+        return false
+    }
+    for b in text.bytes()[3..] {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `text` is three numbers joined by dots, as `0.1.0`.
+pub fn is_version(text: String) bool {
+    var count: usize = 0
+    for part in text.split(".") {
+        count += 1
+        if part.len() == 0 || (part.len() > 1 && part[0] == '0') {
+            return false
+        }
+        for b in part.bytes() {
+            if b < '0' || b > '9' {
+                return false
+            }
+        }
+    }
+    return count == 3
+}
+
+/// What a name can't name: a module or a package.
+pub enum Named implements std::Equality {
+    Module,
+    Package,
+}
+
+/// Why `name` can't name a module or a package, if it can't: it isn't
+/// lowercase `snake_case`, or it is reserved.
+pub fn bad_name(name: String, what: Named) ?String {
+    if !target::snake_case(name) {
+        let kind: String
+        if what == Named.Package {
+            kind = "package"
+        } else {
+            kind = "module"
+        }
+        return "a ${kind}'s name is lowercase `snake_case`, as `word_count`, and `${name}` is not"
+    }
+    if lexer::word_tag(name) != lexer::Tag.Ident {
+        return "`${name}` is a Kova keyword, not a name you can use in an import"
+    }
+    for r in RESERVED {
+        if name == r {
+            return "`${name}` is reserved: `std` and `c` name the standard library and C, `io` and `cpu` are kept for capability values, and `ptr` for `std::ptr`, whose `ptr::` marks a line that follows a raw pointer"
+        }
+    }
+    if what == Named.Package && name == "testdata" {
+        return "`testdata` is reserved for directories that hold test data"
+    }
+    return null
+}
+
+/// Why a `.kova` file's name isn't valid, with a rename to fix it.
+pub fn source_name_problem(n: String) ?target::NameProblem {
+    let problem: ?target::NameProblem = target::file_name(n)
+    if problem != null {
+        return problem
+    }
+    let dot: usize = n.index_of(".") ?? n.len()
+    if target::snake_case(n[..<dot]) {
+        return null
+    }
+    return target::NameProblem{
+        message: "a file's name is lowercase `snake_case`, as `word_count.kova`, and `${n}` is not",
+        fix: target::rename(n[..<dot], n[dot..<(n.len() - 5)]),
+    }
+}
+
+/// Whether a package-relative file is under a module's fixture directory.
+pub fn module_fixture_path(file: String) bool {
+    return (file.starts_with("src/") || file.starts_with("cmd/")) && file.contains("/testdata/")
+}
+
+/// The sources the `[c]` of the manifest `text` lists that are paths inside
+/// the package, whether or not they are C files that exist: what a fetch keeps
+/// of a dependency beside `src/`, before its manifest's errors are known.
+pub fn c_sources(text: String) List<String> {
+    var out = List<String>.new()
+    var in_c = false
+    for raw in text.split("\n") {
+        let line: String = trimmed(raw, true)
+        if line.len() > 0 && line[0] == '[' {
+            in_c = table_name(line) == "c"
+            continue
+        }
+        let eq: ?usize = line.index_of("=")
+        if eq == null || !in_c || trimmed(line[..<eq], false) != "sources" {
+            continue
+        }
+        let items: ?List<Field> = string_list(trimmed(line[(eq + 1)..], false))
+        if items == null {
+            continue
+        }
+        for x in items {
+            var inside: bool = x.value.len() > 0 && x.value[0] != '/'
+            if inside {
+                for p in x.value.split("/") {
+                    // `..`, `.`, and a hidden name, as `.git`: no part of a fetched package.
+                    if p.len() == 0 || p[0] == '.' {
+                        inside = false
+                        break
+                    }
+                }
+            }
+            if inside {
+                out->push(x.value.clone())
+            }
+        }
+    }
+    return out
+}
+
+/// Reads the manifest `src` of the package given as `dir`, and returns what it
+/// says, or null when it gives no name that can be built with. Each problem
+/// goes to `diags`.
+pub fn parse(
+    dir: String,
+    src: own diag::Source,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?Manifest {
+    var name: ?String = null
+    var name_ok = false
+    var version = false
+    var version_text: String = ""
+    var public: ?List<Public> = null
+    var requires = List<Require>.new()
+    var deps_ok = true
+    var deps_end: ?usize = null
+    var c = Clines{ .. }
+    var checks: ?bool = null
+    var table = Table.Top
+    var offset: u32 = 0
+    let text: String = src.text
+    for raw in text.split("\n") {
+        let line_offset: u32 = offset
+        offset += u32(raw.len() + 1)
+        let line: String = trimmed(raw, true)
+        if line.len() == 0 || line[0] == '#' {
+            continue
+        }
+        let at: u32 = line_offset + u32(leading(raw, true))
+        if line[0] == '[' {
+            let t: String = table_name(line)
+            table = Table.Skip
+            if t == "deps" {
+                table = Table.Deps
+                deps_end = min(text.len(), usize(line_offset) + raw.len() + 1)
+            } else if t == "c" {
+                table = Table.C
+            } else if t == "dependencies" {
+                // Cargo's name: its lines are read as `[deps]`'s.
+                table = Table.Deps
+                diags->add(
+                    src,
+                    at,
+                    "manifest-key",
+                    "`kova.toml` lists the dependencies under `[deps]`",
+                    "write `[deps]`",
+                )
+            } else if t == "release" {
+                table = Table.Release
+            } else if t == "package" {
+                // Cargo's and Python's table for the package's own keys.
+                table = Table.Top
+                diags->add(
+                    src,
+                    at,
+                    "manifest-key",
+                    "`kova.toml` has no table `[package]`: the package's keys are at the top of the file",
+                    "remove `[package]`, and keep `name` and `version` above every table",
+                )
+            } else {
+                diags->add(
+                    src,
+                    at,
+                    "manifest-key",
+                    "`kova.toml` has no table `[${t}]`",
+                    "remove it and its lines: the keys so far are `name`, `version` and `public`, at the top of the file, and the tables `[deps]`, `[c]` and `[release]`",
+                )
+            }
+            continue
+        }
+        if table == Table.Skip {
+            continue
+        }
+        let eq: ?usize = line.index_of("=")
+        if eq == null {
+            if table == Table.C {
+                diags->add(
+                    src,
+                    at,
+                    "manifest-syntax",
+                    "a line of `[c]` is a list: `libs = [\"z\"]` or `sources = [\"vendor/crc.c\"]`",
+                    "remove the line, or write it as `libs = [\"…\"]` or `sources = [\"…\"]`",
+                )
+            } else if table == Table.Release {
+                diags->add(
+                    src,
+                    at,
+                    "manifest-syntax",
+                    "a line of `[release]` is `key = value`, as `checks = false`",
+                    "remove the line, or write it as `checks = false`",
+                )
+            } else if table == Table.Deps {
+                deps_ok = false
+                diags->add(
+                    src,
+                    at,
+                    "manifest-syntax",
+                    DEP_LINE_SYNTAX,
+                    "remove this line and ${DEP_ADD_FIX}",
+                )
+            } else {
+                diags->add(
+                    src,
+                    at,
+                    "manifest-syntax",
+                    "a line of `kova.toml` is `key = \"value\"`, or a table, as `[deps]`",
+                    "remove the line, or write it as `name = \"…\"`, `version = \"…\"` or `public = [\"…\"]`, the keys so far",
+                )
+            }
+            continue
+        }
+        let key: String = trimmed(line[..<eq], false)
+        let after: String = line[(eq + 1)..]
+        let whole: String = trimmed(after, false)
+        let value_at: u32 = at + u32(leading(after, false) + eq + 1)
+        if table == Table.Deps {
+            let count: usize = requires.len()
+            if name_ok {
+                dependency(src, at, key, whole, value_at, name, mut requires, mut diags)
+            } else {
+                dependency(src, at, key, whole, value_at, null, mut requires, mut diags)
+            }
+            if requires.len() == count {
+                deps_ok = false
+            }
+            deps_end = min(text.len(), usize(line_offset) + raw.len() + 1)
+            continue
+        }
+        if table == Table.C {
+            c->line(dir, src, at, key, whole, value_at, mut diags, io)
+            continue
+        }
+        if table == Table.Release {
+            release_line(src, at, key, whole, value_at, mut checks, mut diags)
+            continue
+        }
+        if key == "targets" {
+            diags->add(
+                src,
+                at,
+                "not-built",
+                "`targets` is not built yet: a package is built for the machine it is on",
+                "remove the line `targets = …`",
+            )
+            continue
+        }
+        if key == "kind" {
+            diags->add(
+                src,
+                at,
+                "manifest-key",
+                "`kova.toml` has no `kind`: a package whose root module declares `main` builds a program, and one with no `main` and an `export fn` in a public module builds a C library too",
+                "remove the line `kind = …`",
+            )
+            continue
+        }
+        let is_name: bool = key == "name"
+        let is_public: bool = key == "public"
+        if !is_name && !is_public && key != "version" {
+            diags->add(
+                src,
+                at,
+                "manifest-key",
+                "`kova.toml` has no key `${key}`",
+                "remove the line: the keys so far are `name`, `version` and `public`",
+            )
+            continue
+        }
+        if (
+            (is_name && name != null)
+            || (is_public && public != null)
+            || (!is_name && !is_public && version)
+        ) {
+            diags->add(src, at, "manifest-key", "`${key}` is already given", "remove this line")
+            continue
+        }
+        if is_public {
+            var listed = List<Public>.new()
+            let items: ?List<Field> = string_list(whole)
+            if items == null {
+                public = own listed
+                diags->add(
+                    src,
+                    value_at,
+                    "manifest-value",
+                    "`public` lists the modules below the root that other packages may import, each by its path from `src/`, in double quotes: `public = [\"api\", \"api::v2\"]`",
+                    "write `public = [\"api\"]`, with the modules of your own; the root module is always public",
+                )
+                continue
+            }
+            for x in items {
+                listed->push(Public{ path: x.value.clone(), at: value_at + x.at })
+            }
+            public = own listed
+            continue
+        }
+        let value: String = value_end(whole)
+        let quoted: bool = value.len() >= 2 && value[0] == '"' && value[value.len() - 1] == '"'
+        let cut: usize
+        if quoted {
+            cut = 1
+        } else {
+            cut = 0
+        }
+        let inner: String = value[cut..<(value.len() - cut)]
+        if is_name {
+            name = inner.clone()
+            if !quoted {
+                // TOML's single quotes, or none: the fix keeps the text inside, if it can name one.
+                let single: usize
+                if value.len() >= 2 && value[0] == '\'' && value[value.len() - 1] == '\'' {
+                    single = 1
+                } else {
+                    single = 0
+                }
+                let bare: String = value[single..<(value.len() - single)]
+                let fix: String
+                if bad_name(bare, Named.Package) == null {
+                    fix = "write `name = \"${bare}\"`"
+                } else {
+                    fix = "write `name = \"word_count\"`, with a name of your own"
+                }
+                diags->add(
+                    src,
+                    value_at,
+                    "manifest-value",
+                    "a value in `kova.toml` is text, in double quotes",
+                    own fix,
+                )
+            } else {
+                let problem: ?String = bad_name(inner, Named.Package)
+                if problem != null {
+                    diags->add(
+                        src,
+                        value_at,
+                        "manifest-value",
+                        "the package's name is the name its root module is imported by, and ${problem}",
+                        "write `name = \"word_count\"`, with a name of your own",
+                    )
+                } else {
+                    name_ok = true
+                }
+            }
+        } else {
+            version = true
+            if !quoted || !is_version(inner) {
+                bad_version(mut diags, src, value_at, "version", value)
+            } else {
+                version_text = inner.clone()
+            }
+        }
+    }
+    if name == null {
+        // As the reference reads it: a failure to resolve keeps the path given.
+        let resolved: ?String!std::IoError = fs::realpath(dir, io)
+        var real: String = dir.clone()
+        if resolved.error == null {
+            let found: ?String = own resolved
+            if found != null {
+                real = own found
+            }
+        }
+        let base: String = path::basename(real)
+        let suggest: String
+        if bad_name(base, Named.Package) == null {
+            suggest = base.clone()
+        } else {
+            suggest = "word_count"
+        }
+        diags->add(
+            src,
+            0,
+            "manifest-key",
+            "`kova.toml` gives no `name`: a package's root module is imported by its name",
+            "add `name = \"${suggest}\"`",
+        )
+    }
+    if !version {
+        diags->add(
+            src,
+            0,
+            "manifest-key",
+            "`kova.toml` gives no `version`",
+            "add `version = \"0.1.0\"`",
+        )
+    }
+    if !name_ok {
+        return null
+    }
+    return Manifest{
+        dir: dir.clone(),
+        src: own src,
+        name: own name ?? "",
+        version: own version_text,
+        public: own public ?? List<Public>.new(),
+        requires: own requires,
+        deps_ok: deps_ok,
+        deps_end: deps_end,
+        c: Ctable{ libs: own c.libs, sources: own c.sources },
+        checks: checks ?? true,
+    }
+}
+
+/// `value` up to its closing quote, where only a comment follows that.
+fn value_end(value: String) String in value {
+    if value.len() > 0 && value[0] == '"' {
+        let close: ?usize = value[1..].index_of("\"")
+        if close != null && rest_is_comment(value[(close + 2)..]) {
+            return value[..<(close + 2)]
+        }
+    }
+    return value
+}
+
+fn min(a: usize, b: usize) usize {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+/// A line of `[release]`: `checks` is built; `optimize` and `min_cpu` are not yet.
+fn release_line(
+    src: diag::Source,
+    at: u32,
+    key: String,
+    value: String,
+    value_at: u32,
+    checks: mut ?bool,
+    diags: mut diag::DiagnosticList,
+) {
+    if key == "optimize" {
+        diags->add(
+            src,
+            at,
+            "not-built",
+            "`optimize` is not built yet: a release build optimises for speed",
+            "remove the line `optimize = …`",
+        )
+        return
+    }
+    if key == "min_cpu" {
+        diags->add(
+            src,
+            at,
+            "not-built",
+            "`min_cpu` is not built yet: a release build runs on every CPU of its architecture",
+            "remove the line `min_cpu = …`",
+        )
+        return
+    }
+    if key != "checks" {
+        diags->add(
+            src,
+            at,
+            "manifest-key",
+            "`[release]` has no key `${key}`",
+            "remove the line: `[release]` takes `checks = false`, which builds a release binary without its checks",
+        )
+        return
+    }
+    if checks != null {
+        diags->add(src, at, "manifest-key", "`checks` is already given", "remove this line")
+        return
+    }
+    let end: usize = value.index_of("#") ?? value.len()
+    let word: String = trimmed(value[..<end], false)
+    if word == "false" {
+        checks.* = false
+    } else if word == "true" {
+        checks.* = true
+    } else {
+        checks.* = true
+        diags->add(
+            src,
+            value_at,
+            "manifest-value",
+            "`checks` is `true` or `false`, and `${word}` is neither",
+            "write `checks = false`, which builds a release binary without its checks, or remove the line to keep them",
+        )
+    }
+}
+
+/// The lines of `[c]` read so far.
+struct Clines {
+    libs: List<Citem> = List<Citem>.new(),
+    sources: List<Citem> = List<Citem>.new(),
+    /// Whether `libs` and `sources` were given, each.
+    given_libs: bool = false,
+    given_sources: bool = false,
+}
+
+/// Reads the line `key = value` of `[c]`, at `at`, of the manifest `src` of
+/// the package in `dir`, or reports what is wrong with it.
+fn (c: mut Clines)->line(
+    dir: String,
+    src: diag::Source,
+    at: u32,
+    key: String,
+    value: String,
+    value_at: u32,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) {
+    let is_libs: bool = key == "libs"
+    if !is_libs && key != "sources" {
+        unknown_c(src, at, key, mut diags)
+        return
+    }
+    if (is_libs && c.given_libs) || (!is_libs && c.given_sources) {
+        diags->add(
+            src,
+            at,
+            "manifest-key",
+            "`${key}` is already given",
+            "remove this line, and list its items in the first",
+        )
+        return
+    }
+    if is_libs {
+        c.given_libs = true
+    } else {
+        c.given_sources = true
+    }
+    let items: ?List<Field> = string_list(value)
+    if items == null {
+        if is_libs {
+            diags->add(
+                src,
+                value_at,
+                "manifest-value",
+                "`libs` lists the C libraries the build links, each by the name the linker's `-l` takes, in double quotes: `libs = [\"z\"]` links `libz`",
+                "write `libs = [\"z\"]`, with the libraries of your own",
+            )
+        } else {
+            diags->add(
+                src,
+                value_at,
+                "manifest-value",
+                "`sources` lists the C files the build compiles, each by its path from `kova.toml`'s directory, in double quotes: `sources = [\"vendor/crc.c\"]`",
+                "write `sources = [\"vendor/crc.c\"]`, with the files of your own",
+            )
+        }
+        return
+    }
+    for x in items {
+        let x_at: u32 = value_at + x.at
+        var repeated = false
+        if is_libs {
+            for y in c.libs {
+                repeated = repeated || y.value == x.value
+            }
+        } else {
+            for y in c.sources {
+                repeated = repeated || y.value == x.value
+            }
+        }
+        if repeated {
+            diags->add(
+                src,
+                x_at,
+                "manifest-value",
+                "`${x.value}` is already listed",
+                "remove this one",
+            )
+            continue
+        }
+        if is_libs {
+            if lib_ok(mut diags, src, x_at, x.value) {
+                c.libs->push(Citem{ value: x.value.clone(), at: x_at })
+            }
+        } else if source_ok(dir, mut diags, src, x_at, x.value, io) {
+            c.sources->push(Citem{ value: x.value.clone(), at: x_at })
+        }
+    }
+}
+
+struct Known {
+    keys: List<String>,
+    message: String,
+    fix: String,
+}
+
+/// Reports `key`, which `[c]` doesn't have: a compiler's flags, defines and
+/// include paths are the package's C to say, in a wrapper file.
+fn unknown_c(src: diag::Source, at: u32, key: String, diags: mut diag::DiagnosticList) {
+    let wrapper = "a `#define` goes in a wrapper, as `vendor/crc_build.c`, of `#define NDEBUG` and the rest, then `#include \"crc.c\"`, listed in `sources` in place of `vendor/crc.c`; the optimisation and the sanitizer are the build's, `--release` and `--sanitize`"
+    let known: [4]Known = [
+        Known{
+            keys: List<String>.from(["flags", "cflags", "defines", "define", "ldflags"]),
+            message: "no flag reaches the C compiler or the linker from the manifest, so a package's C says what it needs in C",
+            fix: wrapper.clone(),
+        },
+        Known{
+            keys: List<String>.from(["include", "includes", "include_dirs", "include_paths"]),
+            message: "a source finds a header beside itself or by its path from `kova.toml`'s directory, and a system header where the C compiler looks, as `CPATH` adds to",
+            fix: "include the header by its path, as `#include \"vendor/zlib/zlib.h\"`, or from a wrapper `.c` file listed in `sources`",
+        },
+        Known{
+            keys: List<String>.from(["lib", "link", "libraries"]),
+            message: "the libraries to link are `libs`",
+            fix: "write `libs = [\"…\"]`",
+        },
+        Known{
+            keys: List<String>.from(["source", "srcs", "files"]),
+            message: "the C files to compile are `sources`",
+            fix: "write `sources = [\"…\"]`",
+        },
+    ]
+    for k in known {
+        for name in k.keys {
+            if name == key {
+                diags->add(
+                    src,
+                    at,
+                    "manifest-key",
+                    "`[c]` has no `${key}`: ${k.message}",
+                    k.fix.clone(),
+                )
+                return
+            }
+        }
+    }
+    diags->add(
+        src,
+        at,
+        "manifest-key",
+        "`[c]` has no key `${key}`: it lists `libs`, the C libraries to link, and `sources`, the C files to compile",
+        "remove the line",
+    )
+}
+
+fn is_digit(b: u8) bool {
+    return b >= '0' && b <= '9'
+}
+
+fn is_alphanumeric(b: u8) bool {
+    return is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Whether `name` names a library as `-l` takes it, as `z`; if not, it is
+/// reported at `at`, with the name to write.
+fn lib_ok(diags: mut diag::DiagnosticList, src: diag::Source, at: u32, name: String) bool {
+    // `-lz`, `libz`, `libz.so`, `libz.so.1`, `libz.a`: each is `z`.
+    let is_path: bool = name.contains("/")
+    let file: String = path::basename(name)
+    var start: usize = 0
+    if file.starts_with("-l") {
+        start = 2
+    }
+    if file[start..].starts_with("lib") && file.len() - start > 3 {
+        start += 3
+    }
+    var end: usize = file.len()
+    for ext in [".so", ".a", ".dylib"] {
+        let i: ?usize = file[start..].index_of(ext)
+        if i == null {
+            continue
+        }
+        var numbered = true
+        for b in file.bytes()[(start + i + ext.len())..] {
+            if b != '.' && !is_digit(b) {
+                numbered = false
+                break
+            }
+        }
+        if numbered && i > 0 {
+            end = start + i
+            break
+        }
+    }
+    let bare: String = file[start..<end]
+    var shaped: bool = bare.len() > 0
+    for b in bare.bytes() {
+        if !is_alphanumeric(b) && b != '_' && b != '-' && b != '+' && b != '.' {
+            shaped = false
+        }
+    }
+    if is_path {
+        let fix: String
+        if shaped {
+            fix = "write `\"${bare}\"`, and add its directory to `LIBRARY_PATH` where the linker doesn't look"
+        } else {
+            fix = "write the name `-l` takes, as `\"z\"` for `libz.so`, and add its directory to `LIBRARY_PATH` where the linker doesn't look"
+        }
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "a library is listed by its name, which the linker finds in its own directories and those of `LIBRARY_PATH`, and `${name}` is a path",
+            own fix,
+        )
+        return false
+    }
+    if !shaped {
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "a library is listed by the name the linker's `-l` takes, as `z` for `libz.so`, and `${name}` is not one",
+            "write the library's name, as `\"z\"`",
+        )
+        return false
+    }
+    if bare == name {
+        return true
+    }
+    diags->add(
+        src,
+        at,
+        "manifest-value",
+        "a library is listed by the name the linker's `-l` takes, as `z` for `libz.so`, and `${name}` is written as more than its name",
+        "write `\"${bare}\"`",
+    )
+    return false
+}
+
+/// Whether `file`, given by the manifest of the package in `dir`, is a C or
+/// assembly file of the package; if not, it is reported at `at`.
+fn source_ok(
+    dir: String,
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    file: String,
+    io: std::Io,
+) bool {
+    let base: String = path::basename(file)
+    var outside: bool = file.len() == 0 || file[0] == '/'
+    var plain = true
+    var hidden = false
+    for p in file.split("/") {
+        outside = outside || p == ".."
+        plain = plain && p.len() > 0 && p != "."
+    }
+    if outside {
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "a source is a file of the package, by its path from `kova.toml`'s directory, and `${file}` is outside it",
+            "copy it into the package, as `vendor/${base}`, and list that: a dependency's files are fetched with it, and nothing outside",
+        )
+        return false
+    }
+    if !plain {
+        var fixed = ""
+        for p in file.split("/") {
+            if p.len() > 0 && p != "." {
+                if fixed.len() > 0 {
+                    fixed->append("/")
+                }
+                fixed->append(p)
+            }
+        }
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "a source is named by its path from `kova.toml`'s directory, one way only, and `${file}` has a `.` or an empty part",
+            "write `\"${fixed}\"`",
+        )
+        return false
+    }
+    // A hidden directory, as `.git/`, is no part of a fetched package.
+    for p in file.split("/") {
+        hidden = hidden || p[0] == '.'
+    }
+    if hidden {
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "a source can't be hidden, and `${file}` is: a name in its path starts with `.`, and a dependency's fetch keeps no hidden file, as `.git/`'s",
+            "move it into a directory whose name doesn't start with `.`, as `vendor/${base}`, and list that",
+        )
+        return false
+    }
+    // Assembly is `.S`, which the C compiler preprocesses, as `std`'s `crypto/vale.S`:
+    // one way, so `.s`, which it doesn't, is renamed.
+    if file.ends_with(".s") {
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "assembly is a `.S` file, which the C compiler preprocesses (`#include`, `#if`), and `${file}` ends in `.s`",
+            "rename it `${file[..<(file.len() - 1)]}S` and list that",
+        )
+        return false
+    }
+    if !file.ends_with(".c") && !file.ends_with(".S") {
+        var message = "a source is a C file, its name ending in `.c`, or assembly, ending in `.S`, and `${file}` is neither"
+        if file.ends_with(".h") {
+            message = "`${file}` is a header: a header is included by the sources and the `c.h` that need it, and only a `.c` or `.S` file is compiled"
+        }
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            own message,
+            "list the `.c` and `.S` files that need compiling, each once",
+        )
+        return false
+    }
+    if module_fixture_path(file) {
+        diags->add(
+            src,
+            at,
+            "manifest-value",
+            "`${file}` is in a module's `testdata/` directory, which is not compiled",
+            "move it out of `testdata/`, as `vendor/${base}`, and list it there",
+        )
+        return false
+    }
+    if file.starts_with("cmd/") {
+        diags->add(
+            src,
+            at,
+            "c-source",
+            "`${file}` is in `cmd/`, which is left out when another package fetches this one",
+            "move the C source to `vendor/${base}` and list it there so every program can link it",
+        )
+        return false
+    }
+    // As the reference reads it: a failure to look is no file.
+    let found: ?fs::Stat!std::IoError = fs::stat(join(dir, file), io)
+    let there: bool
+    if found.error == null {
+        let st: ?fs::Stat = found
+        there = st != null && st.kind != fs::Kind.Dir
+    } else {
+        there = false
+    }
+    if !there {
+        diags->add(
+            src,
+            at,
+            "c-source",
+            "there is no file `${file}` in the package",
+            "correct the path: a source is named by its path from `kova.toml`'s directory, as `vendor/crc.c`",
+        )
+        return false
+    }
+    return true
+}
+
+/// `dir` and `rest` joined by one `/`; `rest` alone where `dir` is empty.
+pub fn join(dir: String, rest: String) String {
+    if dir.len() == 0 {
+        return rest.clone()
+    }
+    if dir.ends_with("/") {
+        return "${dir}${rest}"
+    }
+    return "${dir}/${rest}"
+}
+
+/// Reports `value`, given for `key`, which isn't a version.
+fn bad_version(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    key: String,
+    value: String,
+) {
+    let quoted: String = trim_quotes(value)
+    // A number's leading zeros go: `01` is `1`, as two versions that differ only
+    // in them would be one version.
+    var bare = ""
+    var first = true
+    for part in quoted.split(".") {
+        var zeros: usize = 0
+        for zeros < part.len() && part[zeros] == '0' {
+            zeros += 1
+        }
+        let digits: String = part[zeros..]
+        if !first {
+            bare->append(".")
+        }
+        first = false
+        if digits.len() == 0 && part.len() > 0 {
+            bare->append("0")
+        } else {
+            bare->append(digits)
+        }
+    }
+    // Two numbers, as `1.0`, take a third.
+    let three = "${bare}.0"
+    let fix: String
+    if is_version(bare) {
+        fix = bare.clone()
+    } else if is_version(three) {
+        fix = three.clone()
+    } else {
+        fix = "0.1.0"
+    }
+    let zeros: bool = is_version(bare) && bare != quoted
+    let message: String
+    if zeros {
+        message = "a version's numbers are written with no leading zeros, and `${value}` has one"
+    } else {
+        message = "a version is three numbers joined by dots, in double quotes, and `${value}` is not"
+    }
+    diags->add(src, at, "manifest-value", own message, "write `${key} = \"${fix}\"`")
+}
+
+fn trim_quotes(s: String) String in s {
+    var start: usize = 0
+    var end: usize = s.len()
+    for start < end && (s[start] == '\'' || s[start] == '"') {
+        start += 1
+    }
+    for end > start && (s[end - 1] == '\'' || s[end - 1] == '"') {
+        end -= 1
+    }
+    return s[start..<end]
+}
+
+/// Reads the line `key = value` of `[deps]`, at `at`, and adds the dependency
+/// to `requires`, or reports what is wrong with it. `own_name` is the
+/// package's own name, if it is known.
+fn dependency(
+    src: diag::Source,
+    at: u32,
+    key: String,
+    value: String,
+    value_at: u32,
+    own_name: ?String,
+    requires: mut List<Require>,
+    diags: mut diag::DiagnosticList,
+) {
+    let problem: ?String = bad_name(key, Named.Package)
+    if problem != null {
+        let snake: String = target::to_snake_case(key)
+        let fix: String
+        if bad_name(snake, Named.Package) == null {
+            fix = "write `${snake}`, if its `kova.toml` names it so"
+        } else {
+            fix = "write the name its `kova.toml` gives"
+        }
+        diags->add(
+            src,
+            at,
+            "manifest-key",
+            "a dependency is listed by its package's name, which imports its root module, and ${problem}",
+            own fix,
+        )
+        return
+    }
+    for r in requires {
+        if r.name == key {
+            diags->add(src, at, "manifest-key", "`${key}` is already listed", "remove this line")
+            return
+        }
+    }
+    let parsed: ?Inline = inline_table(value)
+    if parsed == null {
+        diags->add(src, value_at, "manifest-value", DEP_LINE_SYNTAX, DEP_ADD_FIX)
+        return
+    }
+    let table_end: u32 = value_at + u32(parsed.end)
+    for f in parsed.fields {
+        if f.key != "path" {
+            continue
+        }
+        if parsed.fields.len() != 1 {
+            diags->add(
+                src,
+                value_at,
+                "manifest-key",
+                "a path dependency gives only `path`: `git`, `version` and `hash` are for fetched dependencies",
+                "keep only `path` to use local files, or remove `path` to fetch from Git",
+            )
+            return
+        }
+        if f.value.len() == 0 || path::is_absolute(f.value) || f.value.contains("\x00") {
+            diags->add(
+                src,
+                value_at + f.at,
+                "manifest-value",
+                "`path` is a nonempty directory path relative to this manifest",
+                "write `path = \"../json\"`, with the path to the package",
+            )
+            return
+        }
+        requires->push(
+            Require{
+                name: key.clone(),
+                origin: Origin.Path{ path: f.value.clone() },
+                at: at,
+                table_start: value_at,
+                table_end: table_end,
+            },
+        )
+        return
+    }
+    if own_name != null && own_name == key {
+        diags->add(
+            src,
+            at,
+            "manifest-key",
+            "`${key}` is this package's own name, and a package doesn't depend on itself: its modules import each other by path",
+            "remove this line",
+        )
+        return
+    }
+    var url: ?String = null
+    var version: ?String = null
+    var hash: ?String = null
+    var ok = true
+    for f in parsed.fields {
+        let is_git: bool = f.key == "git"
+        let is_version_key: bool = f.key == "version"
+        if !is_git && !is_version_key && f.key != "hash" {
+            ok = false
+            diags->add(
+                src,
+                value_at + f.at,
+                "manifest-key",
+                "a dependency gives `git`, `version` and `hash`, and no `${f.key}`: it is fetched from its `git` repository at the tag `v` and its version",
+                "remove `${f.key} = …`",
+            )
+            continue
+        }
+        if (
+            (is_git && url != null)
+            || (is_version_key && version != null)
+            || (!is_git && !is_version_key && hash != null)
+        ) {
+            ok = false
+            diags->add(
+                src,
+                value_at + f.at,
+                "manifest-key",
+                "`${f.key}` is already given",
+                "remove this `${f.key} = …`",
+            )
+            continue
+        }
+        if is_git {
+            url = f.value.clone()
+        } else if is_version_key {
+            version = f.value.clone()
+            if !is_version(f.value) {
+                ok = false
+                bad_version(mut diags, src, value_at + f.at, "version", "\"${f.value}\"")
+            }
+        } else {
+            hash = f.value.clone()
+            if !is_hash(f.value) {
+                ok = false
+                diags->add(
+                    src,
+                    value_at + f.at,
+                    "manifest-value",
+                    "a hash is `b3:` and 64 hex digits, the BLAKE3 of the package's files, and `${f.value}` is not",
+                    "remove `hash = …` and run `kova add ${key}@<version>` with the version on this line",
+                )
+            }
+        }
+    }
+    if url == null {
+        ok = false
+        diags->add(
+            src,
+            value_at,
+            "manifest-key",
+            "the dependency `${key}` gives no `git`, the URL of the repository it is fetched from",
+            "add `git = \"https://…/${key}\"`, with its URL",
+        )
+    }
+    if version == null {
+        ok = false
+        diags->add(
+            src,
+            value_at,
+            "manifest-key",
+            "the dependency `${key}` gives no `version`: it is fetched at the tag `v` and the version, the least this package works with",
+            "add `version = \"1.0.0\"`, with the version of its tag",
+        )
+    }
+    if ok {
+        requires->push(
+            Require{
+                name: key.clone(),
+                origin: Origin.Git{
+                    url: own url ?? "",
+                    version: own version ?? "",
+                    hash: own hash,
+                },
+                at: at,
+                table_start: value_at,
+                table_end: table_end,
+            },
+        )
+    }
+}
