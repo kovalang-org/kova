@@ -1,0 +1,817 @@
+//! combine-loads: read a word assembled from its bytes, `u64(b[0]) |
+//! (u64(b[1]) << 8) | …`, as one load once nothing between the byte reads
+//! can write or fail, and a big-endian one as that load's byte swap. Byte
+//! runs of a short literal length compared for equality only are compared
+//! word by word instead of calling the runtime.
+//!
+//! A `CombineLoads` is a pass owner reused across bodies: its per-instruction
+//! columns stay empty until a body has a word or a compare. Decisions are in
+//! input IDs until the rebuild.
+
+import std
+import std::mem
+import kova_selfhost::core
+
+/// Instructions walked back from a word to its first byte read.
+const MAX_WALK: usize = 256
+/// The longest literal length compared word by word.
+const MAX_COMPARE: u64 = 32
+/// Values in one word's `|` tree: its ors, shifts, widenings and reads.
+const MAX_TREE: usize = 32
+
+pub struct CombineCounts implements std::Equality {
+    pub words: u32 = 0,
+    pub compares: u32 = 0,
+}
+
+/// Screen before building an index: a runtime byte-run compare, or two byte
+/// reads each widened by the next instruction to a 2, 4 or 8-byte word, as
+/// lowering writes `u64(b[k])`.
+pub fn combine_candidate(g: core::Graph, p: core::Payloads) bool {
+    let insts: []Inst = g.inst_rows()
+    if insts.len() < 2 {
+        return false
+    }
+    for inst in insts {
+        let op: Op = inst.op
+        match op {
+            Op.RuntimeCall => {
+                if p.call(op.call).callee == core::RUNTIME_BYTES_EQUAL {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    var widened: u32 = 0
+    for i in 1..<insts.len() {
+        let op: Op = insts[i].op
+        let operand: ValueId
+        match op {
+            Op.Convert => operand = op.value
+            Op.NumericConvert => operand = op.value
+            _ => continue
+        }
+        let before: Inst = insts[i - 1]
+        let read: Op = before.op
+        match read {
+            Op.Load => {}
+            _ => continue
+        }
+        let loaded: ?ValueId = before.result
+        let result: ?ValueId = insts[i].result
+        if (
+            loaded == null
+            || loaded != operand
+            || result == null
+            || word_bytes(g.lane(result)) == null
+        ) {
+            continue
+        }
+        if !unsigned_byte(g.lane(operand)) {
+            continue
+        }
+        widened += 1
+        if widened == 2 {
+            return true
+        }
+    }
+    return false
+}
+
+/// The bytes of an unsigned 16, 32 or 64-bit word.
+fn word_bytes(lane: Lane) ?u32 {
+    match lane {
+        Lane.Int => {
+            if !lane.signed && (lane.bits == 16 || lane.bits == 32 || lane.bits == 64) {
+                return u32(lane.bits) / 8
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn unsigned_byte(lane: Lane) bool {
+    match lane {
+        Lane.Int => return lane.bits == 8 && !lane.signed
+        _ => return false
+    }
+}
+
+/// `base + index + k`, with `index` absent for a constant offset.
+struct ByteAddress {
+    base: ValueId,
+    index: ?ValueId,
+    k: u64,
+}
+
+/// One byte of a word: its read, where it lies, where the word puts it.
+struct Byte {
+    load: ValueId,
+    pointer: ValueId,
+    at: ByteAddress,
+    shift: u64,
+}
+
+/// A word read at its lowest byte's address, byte-swapped when the first
+/// byte is the highest.
+struct Word {
+    pointer: ValueId,
+    swap: bool,
+}
+
+/// What an instruction is to the byte-run compares: a runtime compare of
+/// `len` bytes, or a test of one (`call`, its instruction) against zero.
+enum At {
+    No,
+    Compare {
+        len: u32,
+    },
+    ZeroTest {
+        call: u32,
+    },
+}
+
+/// One byte run: its address in the graph being written, and its bytes when
+/// it is a literal's.
+struct Side {
+    base: ValueId,
+    bytes: ?core::Run<u8>,
+}
+
+pub struct CombineLoads {
+    /// Per instruction: a word's inner value, which goes. Empty until a word
+    /// is found.
+    drop: List<bool> = List<bool>.new(),
+    /// Per instruction: the word an `|` reads instead.
+    word: List<?Word> = List<?Word>.new(),
+    /// Per instruction: its part in a byte-run compare. Empty until a
+    /// compare is found.
+    at: List<At> = List<At>.new(),
+    /// Per compare instruction: tests of its result against zero.
+    tests: List<u32> = List<u32>.new(),
+    /// Per compare instruction: the written value that is zero exactly when
+    /// the runs are equal.
+    differences: List<ValueId> = List<ValueId>.new(),
+    compares: u32 = 0,
+    /// The word being collected: its bytes and its tree's values.
+    bytes: List<Byte> = List<Byte>.new(),
+    tree: List<ValueId> = List<ValueId>.new(),
+}
+
+pub fn CombineLoads.new() CombineLoads {
+    return CombineLoads{ .. }
+}
+
+/// Combine `g`, whose index `ix` was built for it, into `out`, a graph
+/// owner this pass may reset, sharing `p`. `inputs` is the number of the
+/// body's input values. Returns whether a word or a compare was found:
+/// when one was, `out` holds the new graph; otherwise `out` is untouched.
+pub fn (c: mut CombineLoads)->run(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    out: mut core::Graph,
+    counts: mut CombineCounts,
+) bool {
+    ix->analyse(g, p)
+    c.drop->clear()
+    c.word->clear()
+    c->find_compares(g, p, ix)
+    counts.compares += c.compares
+    for b in ix.rpo() {
+        let block: Basic = g.basic(b)
+        for i in usize(block.insts.start)..<block.insts.end() {
+            let inst: Inst = g.inst_rows()[i]
+            let op: Op = inst.op
+            match op {
+                Op.Arithmetic => {
+                    if op.kind != Arithmetic.BitOr {
+                        continue
+                    }
+                }
+                _ => continue
+            }
+            let root: ValueId = result_of(inst)
+            let bytes: ?u32 = word_bytes(g.lane(root))
+            if bytes == null {
+                continue
+            }
+            c.bytes->clear()
+            c.tree->clear()
+            if (
+                !c->collect(g, ix, g.lane(root), usize(bytes), root, true)
+                || c.bytes.len() != usize(bytes)
+            ) {
+                continue
+            }
+            let first: ?Word = word_order(c.bytes[0..<c.bytes.len()])
+            if (
+                first == null
+                || item_named(g, c.bytes[0..<c.bytes.len()])
+                || !c.quiet_since(g, p, ix, b, i)
+            ) {
+                continue
+            }
+            if c.drop.len() == 0 {
+                c.drop = List<bool>.filled(g.inst_rows().len(), false)
+                c.word = List<?Word>.filled(g.inst_rows().len(), null)
+            }
+            for v in c.tree {
+                c.drop[inst_position(g, ix, v)] = true
+            }
+            c.drop[i] = false
+            c.word[i] = first
+            counts.words += 1
+        }
+    }
+    if c.drop.len() == 0 && c.compares == 0 {
+        return false
+    }
+    let target: Graph = mem::replace(mut out, Graph.new())
+    var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, [])
+    for b in ix.rpo() {
+        w->add_block(g, b, [])
+    }
+    for b in ix.rpo() {
+        if b != core::ENTRY {
+            w.g->begin(w.m.block(b))
+        }
+        let block: Basic = g.basic(b)
+        for i in usize(block.insts.start)..<block.insts.end() {
+            let inst: Inst = g.inst_rows()[i]
+            if c.compares != 0 {
+                let at: At = c.at[i]
+                match at {
+                    At.Compare => {
+                        let op: Op = inst.op
+                        match op {
+                            Op.RuntimeCall => {
+                                let args: []ValueId = p.values(p.call(op.call).args)
+                                let sides: [2]Side = [
+                                    Side{
+                                        base: w.m.value(args[0]),
+                                        bytes: literal_run(g, ix, args[0]),
+                                    },
+                                    Side{
+                                        base: w.m.value(args[1]),
+                                        bytes: literal_run(g, ix, args[1]),
+                                    },
+                                ]
+                                c.differences[i] = compare_words(mut w.g, p, sides, at.len)
+                            }
+                            _ => panic("a byte-run compare is not a runtime call")
+                        }
+                        continue
+                    }
+                    At.ZeroTest => {
+                        let op: Op = inst.op
+                        match op {
+                            Op.Compare => {
+                                let difference: ValueId = c.differences[usize(at.call)]
+                                let zero: ValueId = w.g->emit(
+                                    w.g.lane(difference),
+                                    Op.Iconst{ bits: 0 },
+                                )
+                                let tested: ValueId = w.g->emit(
+                                    Lane.Bool,
+                                    Op.Compare{ kind: op.kind, pair: [difference, zero] },
+                                )
+                                w->bind(result_of(inst), tested)
+                            }
+                            _ => panic("a zero test is not a compare")
+                        }
+                        continue
+                    }
+                    At.No => {}
+                }
+            }
+            if c.drop.len() != 0 && c.drop[i] {
+                continue
+            }
+            let read: ?Word
+            if c.word.len() != 0 {
+                read = c.word[i]
+            } else {
+                read = null
+            }
+            if read != null {
+                let result: ValueId = result_of(inst)
+                let lane: Lane = g.lane(result)
+                let loaded: ValueId = w.g->emit(lane, Op.Load{ pointer: w.m.value(read.pointer) })
+                if read.swap {
+                    w->bind(result, w.g->emit(lane, Op.ByteSwap{ value: loaded }))
+                } else {
+                    w->bind(result, loaded)
+                }
+            } else {
+                w->write(g, mut p, inst.result, inst.op)
+            }
+        }
+        w->end(mut p, g.term_at(b), [])
+    }
+    out.* = (own w).finish(g, [], [])
+    return true
+}
+
+/// Byte runs of a literal length compared for equality only: `bytes_equal`
+/// of at most four words whose result each use tests against zero (as
+/// String and slice `==` lower it once inlining makes a length literal).
+/// The words of both runs, at offsets that cover the run and overlap where
+/// its length isn't a whole number of words, are compared instead of
+/// calling the runtime; each test of the result tests their difference.
+fn (c: mut CombineLoads)->find_compares(g: Graph, p: Payloads, ix: Index) {
+    c.compares = 0
+    c.at->clear()
+    let insts: []Inst = g.inst_rows()
+    for i, inst in insts {
+        let op: Op = inst.op
+        match op {
+            Op.RuntimeCall => {
+                let call: core::CallRow = p.call(op.call)
+                if call.callee != core::RUNTIME_BYTES_EQUAL {
+                    continue
+                }
+                let count: ValueId = p.values(call.args)[2]
+                var len: ?u64 = ix.constant(g, count)
+                if len == null {
+                    let result: ValueId = result_of(inst)
+                    let def: Def = defined(ix, result)
+                    len = guarded_len(g, ix, def.block, count)
+                }
+                if len == null || len > MAX_COMPARE {
+                    continue
+                }
+                if c.at.len() == 0 {
+                    c.at = List<At>.filled(insts.len(), At.No)
+                    c.differences = List<ValueId>.filled(insts.len(), ValueId{ index: u32.MAX })
+                    c.tests = List<u32>.filled(insts.len(), 0)
+                }
+                c.at[i] = At.Compare{ len: u32(len) }
+                c.tests[i] = 0
+            }
+            _ => {}
+        }
+    }
+    if c.at.len() == 0 {
+        return
+    }
+    // Every use of a compare's result must be an equality test with zero.
+    for i, inst in insts {
+        let op: Op = inst.op
+        match op {
+            Op.Compare => {
+                for side in 0..<2 {
+                    let def: ?Def = ix.definition(op.pair[side])
+                    if def == null || def.order == 0 {
+                        continue
+                    }
+                    let at = usize(g.basic(def.block).insts.start + def.order - 1)
+                    let call: At = c.at[at]
+                    match call {
+                        At.Compare => {}
+                        _ => continue
+                    }
+                    let other: ?u64 = ix.constant(g, op.pair[1 - side])
+                    if (
+                        (op.kind != Comparison.Eq && op.kind != Comparison.Ne)
+                        || other == null
+                        || other != 0
+                    ) {
+                        break
+                    }
+                    c.at[i] = At.ZeroTest{ call: u32(at) }
+                    c.tests[at] += 1
+                    break
+                }
+            }
+            _ => {}
+        }
+    }
+    for i, inst in insts {
+        let at: At = c.at[i]
+        match at {
+            At.Compare => {}
+            _ => continue
+        }
+        let result: ValueId = result_of(inst)
+        if ix.uses(result) != c.tests[i] {
+            c.at[i] = At.No
+            continue
+        }
+        c.compares += 1
+    }
+    // A test of a compare that stays a call stays as it is.
+    for i in 0..<c.at.len() {
+        let at: At = c.at[i]
+        match at {
+            At.ZeroTest => {
+                let call: At = c.at[usize(at.call)]
+                match call {
+                    At.Compare => {}
+                    _ => c.at[i] = At.No
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A length an equality test on the way to `block` makes a literal: the
+/// counts' test before a compare of two runs (`t == word` with `word` a
+/// literal once its caller is spliced) passes its literal on its taken
+/// edge. Follows single-predecessor blocks.
+fn guarded_len(g: Graph, ix: Index, block: BlockId, len: ValueId) ?u64 {
+    var b: BlockId = block
+    for _ in 0..<4 {
+        let preds: []BlockId = ix.preds(b)
+        if preds.len() != 1 {
+            return null
+        }
+        let pred: BlockId = preds[0]
+        let term: Term = g.term_at(pred)
+        match term {
+            Term.Branch => {
+                let cond: ?Op = ix.op(g, term.cond)
+                match cond {
+                    Op.Compare => {
+                        let taken: bool
+                        if cond.kind == Comparison.Eq {
+                            taken = term.yes == b && term.no != b
+                        } else if cond.kind == Comparison.Ne {
+                            taken = term.no == b && term.yes != b
+                        } else {
+                            taken = false
+                        }
+                        if taken {
+                            if cond.pair[0] == len {
+                                let k: ?u64 = ix.constant(g, cond.pair[1])
+                                if k != null {
+                                    return k
+                                }
+                            }
+                            if cond.pair[1] == len {
+                                let k: ?u64 = ix.constant(g, cond.pair[0])
+                                if k != null {
+                                    return k
+                                }
+                            }
+                        }
+                    }
+                    null, _ => {}
+                }
+            }
+            _ => {}
+        }
+        b = pred
+    }
+    return null
+}
+
+/// The OR of the differences of the runs' words, `len` bytes long: zero
+/// exactly when the runs are equal. A literal's word is its constant.
+fn compare_words(g: mut Graph, p: Payloads, sides: [2]Side, len: u32) ValueId {
+    let size: u32
+    if len >= 8 {
+        size = 8
+    } else if len >= 4 {
+        size = 4
+    } else if len >= 2 {
+        size = 2
+    } else {
+        size = 1
+    }
+    let lane = Lane.Int{ bits: u8(size * 8), signed: false }
+    if len == 0 {
+        return g->emit(lane, Op.Iconst{ bits: 0 })
+    }
+    var difference: ?ValueId = null
+    var at: u32 = 0
+    for at < len {
+        var offset: u32 = at
+        if len - size < offset {
+            offset = len - size
+        }
+        let x: ValueId = side_word(mut g, p, sides[0], offset, size, lane)
+        let y: ValueId = side_word(mut g, p, sides[1], offset, size, lane)
+        let d: ValueId = g->emit(lane, bitwise(Arithmetic.BitXor, x, y))
+        if difference == null {
+            difference = d
+        } else {
+            difference = g->emit(lane, bitwise(Arithmetic.BitOr, difference, d))
+        }
+        at = offset + size
+    }
+    if difference == null {
+        panic("a compare of no words")
+    }
+    return difference
+}
+
+fn bitwise(kind: Arithmetic, x: ValueId, y: ValueId) Op {
+    return Op.Arithmetic{ kind: kind, pair: [x, y], checked_at: null, overflow_at: null }
+}
+
+fn side_word(g: mut Graph, p: Payloads, side: Side, offset: u32, size: u32, lane: Lane) ValueId {
+    let run: ?core::Run<u8> = side.bytes
+    if run != null && offset + size <= run.count {
+        let bytes: []u8 = p.data(run)
+        var value: u64 = 0
+        for k in 0..<usize(size) {
+            value |= u64(bytes[usize(offset) + k]) << u64(8 * k)
+        }
+        return g->emit(lane, Op.Iconst{ bits: value })
+    }
+    let pointer: ValueId
+    if offset != 0 {
+        let k: ValueId = g->emit(core::WORD, Op.Iconst{ bits: u64(offset) })
+        pointer = g->emit(Lane.Ptr, Op.PtrAdd{ pair: [side.base, k] })
+    } else {
+        pointer = side.base
+    }
+    return g->emit(lane, Op.Load{ pointer: pointer })
+}
+
+/// The bytes of a literal a run starts at.
+fn literal_run(g: Graph, ix: Index, v: ValueId) ?core::Run<u8> {
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.DataAddr => return op.bytes
+        null, _ => return null
+    }
+}
+
+/// Collect an `|` tree whose leaves are zero-extended byte reads, each
+/// shifted left by a constant, every inner value used only by its parent,
+/// into `bytes` (at most `cap`) and `tree`. Its depth is bounded by the
+/// tree's size.
+fn (c: mut CombineLoads)->collect(
+    g: Graph,
+    ix: Index,
+    lane: Lane,
+    cap: usize,
+    v: ValueId,
+    root: bool,
+) bool {
+    if !root && ix.uses(v) != 1 {
+        return false
+    }
+    let op: ?Op = ix.op(g, v)
+    if op == null {
+        return false
+    }
+    var shift: u64 = 0
+    var extended: ValueId = v
+    match op {
+        Op.Arithmetic => {
+            if op.kind == Arithmetic.BitOr && g.lane(v) == lane {
+                if !c->add(v) {
+                    return false
+                }
+                return (
+                    c->collect(g, ix, lane, cap, op.pair[0], false)
+                    && c->collect(g, ix, lane, cap, op.pair[1], false)
+                )
+            }
+            if op.kind == Arithmetic.Shl {
+                let amount: ?u64 = ix.constant(g, op.pair[1])
+                if amount == null {
+                    return false
+                }
+                shift = amount
+                extended = op.pair[0]
+                if ix.uses(extended) != 1 || !c->add(v) {
+                    return false
+                }
+            }
+        }
+        _ => {}
+    }
+    if g.lane(extended) != lane {
+        return false
+    }
+    // A widening of an unsigned byte is total: either conversion.
+    let widening: ?Op = ix.op(g, extended)
+    let load: ValueId
+    match widening {
+        Op.Convert => load = widening.value
+        Op.NumericConvert => {
+            if widening.checked_at != null {
+                return false
+            }
+            load = widening.value
+        }
+        null, _ => return false
+    }
+    let read: ?Op = ix.op(g, load)
+    let pointer: ValueId
+    match read {
+        Op.Load => pointer = read.pointer
+        null, _ => return false
+    }
+    if !unsigned_byte(g.lane(load)) || ix.uses(load) != 1 {
+        return false
+    }
+    if c.bytes.len() == cap || !c->add(extended) || !c->add(load) {
+        return false
+    }
+    c.bytes->push(
+        Byte{ load: load, pointer: pointer, at: byte_address(g, ix, pointer), shift: shift },
+    )
+    return true
+}
+
+fn (c: mut CombineLoads)->add(v: ValueId) bool {
+    if c.tree.len() == MAX_TREE {
+        return false
+    }
+    c.tree->push(v)
+    return true
+}
+
+/// Split an address into a base, at most one variable offset and a
+/// constant: `p + (i + 3)` is `p`, `i`, 3. Target-width additions all, so
+/// wrapping changes none of the byte distances.
+fn byte_address(g: Graph, ix: Index, pointer: ValueId) ByteAddress {
+    var out = ByteAddress{ base: pointer, index: null, k: 0 }
+    for _ in 0..<4 {
+        let op: ?Op = ix.op(g, out.base)
+        let pair: [2]ValueId
+        match op {
+            Op.PtrAdd => pair = op.pair
+            null, _ => break
+        }
+        let offset: ValueId = pair[1]
+        let k: ?u64 = ix.constant(g, offset)
+        if k != null {
+            out.k = out.k +% k
+        } else {
+            if out.index != null {
+                break
+            }
+            out.index = offset
+            let sum: ?Op = ix.op(g, offset)
+            match sum {
+                Op.Arithmetic => {
+                    if sum.kind == Arithmetic.Add {
+                        let more: ?u64 = ix.constant(g, sum.pair[1])
+                        if more != null {
+                            out.index = sum.pair[0]
+                            out.k = out.k +% more
+                        }
+                    }
+                }
+                null, _ => {}
+            }
+        }
+        out.base = pair[0]
+    }
+    return out
+}
+
+fn same_index(x: ?ValueId, y: ?ValueId) bool {
+    if x == null || y == null {
+        return x == null && y == null
+    }
+    return x == y
+}
+
+/// The word the bytes make when they are consecutive from one base and each
+/// is shifted to its place, in either byte order.
+fn word_order(bytes: []Byte) ?Word {
+    var low: Byte = bytes[0]
+    for b in bytes[1..<bytes.len()] {
+        if b.at.k < low.at.k {
+            low = b
+        }
+    }
+    let top = u64(bytes.len() - 1)
+    var little = true
+    var big = true
+    var seen: u8 = 0
+    for b in bytes {
+        if b.at.base != low.at.base || !same_index(b.at.index, low.at.index) {
+            return null
+        }
+        let j: u64 = b.at.k - low.at.k
+        if j > top || (seen & (u8(1) << u8(j))) != 0 {
+            return null
+        }
+        seen |= u8(1) << u8(j)
+        little = little && b.shift == 8 * j
+        big = big && b.shift == 8 * (top - j)
+    }
+    if !little && !big {
+        return null
+    }
+    return Word{ pointer: low.pointer, swap: !little }
+}
+
+/// An item receipt describes one byte's address: a word read there would
+/// pass its bounds.
+fn item_named(g: Graph, bytes: []Byte) bool {
+    for item in g.item_rows() {
+        for b in bytes {
+            if item.pointer == b.pointer {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// From the word's `|` at instruction `root` of `root_block` back to its
+/// first byte read nothing writes, calls, or ends a lifetime, and no check
+/// that can fail lies between: the word read where the `|` was reads the
+/// bytes each read read.
+fn (c: CombineLoads).quiet_since(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    root_block: BlockId,
+    root: usize,
+) bool {
+    var left: usize = c.bytes.len()
+    var b: BlockId = root_block
+    var i: usize = root
+    var fuel: usize = MAX_WALK
+    for {
+        let start = usize(g.basic(b).insts.start)
+        for i > start {
+            i -= 1
+            if fuel == 0 {
+                return false
+            }
+            fuel -= 1
+            let inst: Inst = g.inst_rows()[i]
+            let effect: Effect = p.effect_of(inst.op)
+            match effect {
+                Effect.Pure => {}
+                Effect.Read => {
+                    for byte in c.bytes {
+                        if inst.result != byte.load {
+                            continue
+                        }
+                        left -= 1
+                        if left == 0 {
+                            return true
+                        }
+                    }
+                }
+                Effect.Write, Effect.Marker, Effect.Call => return false
+            }
+        }
+        let preds: []BlockId = ix.preds(b)
+        if preds.len() != 1 {
+            return false
+        }
+        let pred: BlockId = preds[0]
+        if !cannot_fail(g, p, ix, g.term_at(pred)) {
+            return false
+        }
+        b = pred
+        i = g.basic(pred).insts.end()
+    }
+}
+
+/// A jump, or a check of a literal shift amount below the width.
+fn cannot_fail(g: Graph, p: Payloads, ix: Index, term: Term) bool {
+    match term {
+        Term.Jump => return true
+        Term.Check => {
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.UnsignedLimit => {
+                    let k: ?u64 = ix.constant(g, pred.value)
+                    return k != null && k <= pred.bound
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+/// The instruction defining `v`, by its position in the graph.
+fn inst_position(g: Graph, ix: Index, v: ValueId) usize {
+    let def: Def = defined(ix, v)
+    return usize(g.basic(def.block).insts.start + def.order - 1)
+}
+
+fn result_of(inst: Inst) ValueId {
+    let result: ?ValueId = inst.result
+    if result == null {
+        panic("an instruction without a result")
+    }
+    return result
+}
+
+fn defined(ix: Index, v: ValueId) Def {
+    let def: ?Def = ix.definition(v)
+    if def == null {
+        panic("a value outside the index")
+    }
+    return def
+}
