@@ -37,8 +37,8 @@ const needsContext = @import("helpers.zig").needsContext;
 const stripParens = @import("helpers.zig").stripParens;
 const numeric = @import("numeric.zig");
 const ItemRole = @import("tables.zig").ItemRole;
-const isPositionName = @import("tables.zig").isPositionName;
-const indexSecond = @import("tables.zig").indexSecond;
+const isPositionName = @import("../parser/names.zig").isPositionName;
+const indexSecond = @import("../parser/names.zig").indexSecond;
 const Fresh = @import("views.zig").Fresh;
 const Within = @import("views.zig").Within;
 

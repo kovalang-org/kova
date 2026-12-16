@@ -4,7 +4,7 @@
 const std = @import("std");
 const doc = @import("driver/doc.zig");
 const std_index = @import("std_index.zig");
-const carried_texts = @import("driver/std_units.zig").carried_texts;
+const std_units = @import("driver/std_units.zig");
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -16,6 +16,6 @@ pub fn main(init: std.process.Init) !void {
     var out = file.writerStreaming(init.io, &buf);
     try index.write(&out.interface);
     try out.interface.flush();
-    const entries = try std_index.make(arena, &carried_texts);
+    const entries = try std_units.makeIndex(arena, &std_units.carried_texts);
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[2], .data = try std_index.encode(arena, &entries) });
 }

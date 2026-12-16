@@ -94,6 +94,7 @@ test {
     _ = @import("io_failure.zig");
     _ = @import("std_reach.zig");
     _ = @import("std_index.zig");
+    _ = @import("parser/names.zig");
     _ = @import("driver/doc.zig");
     _ = @import("driver/doc_search.zig");
     _ = @import("driver/doc_topics.zig");

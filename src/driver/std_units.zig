@@ -17,7 +17,8 @@ const c_wire = @import("../c_header_wire.zig");
 const Target = @import("../target.zig").Target;
 const io_failure = @import("../io_failure.zig");
 const run = @import("../main.zig").run;
-const cNames = @import("../lexer.zig").cNames;
+const lexer = @import("../lexer.zig");
+const cNames = lexer.cNames;
 const importsC = @import("c_build.zig").importsC;
 const Found = @import("diagnose.zig").Found;
 const diagnose = @import("diagnose.zig").diagnose;
@@ -64,6 +65,28 @@ pub const std_modules = modules: {
     const fixed = paths[0..paths.len].*;
     break :modules &fixed;
 };
+
+/// Index the std files in source order, using the same reach parts as a build.
+pub fn makeIndex(arena: Allocator, texts: *const StdTexts) ![std_files.len]?std_index.Entry {
+    const previous = parser.collect_identifiers;
+    parser.collect_identifiers = true;
+    defer parser.collect_identifiers = previous;
+    var files: [std_files.len]?ast.File = undefined;
+    for (std_files, texts, &files) |f, text, *file| file.* = try std_index.parseStdFile(arena, f.name, text);
+    // Only a use of a function that can wait can wake a part.
+    var waiting: std.StringHashMapUnmanaged(void) = .empty;
+    for (files, std_files) |file, f| {
+        // Without all parts, no file can be indexed.
+        const tree = file orelse return @splat(null);
+        const own: u32 = @intCast(StdUnits.stdModule(f.module).?);
+        for ((try std_reach.partsOf(arena, tree, std_modules, own)).parts) |p| {
+            if (p.entry == null) try waiting.put(arena, p.name, {});
+        }
+    }
+    var out: [std_files.len]?std_index.Entry = undefined;
+    for (files, &out) |file, *entry| entry.* = try std_index.indexFile(arena, file.?, &waiting);
+    return out;
+}
 
 fn stdSource(arena: Allocator, k: usize, text: []const u8, internals: []const []const u8) !diag.Source {
     const f = std_files[k];
@@ -239,7 +262,7 @@ pub const StdUnits = struct {
         // of a `--std` as of the text carried.
         if (!std.meta.eql(c.texts.*, carried_texts)) {
             const index = try a.create([std_files.len]?std_index.Entry);
-            index.* = try std_index.make(a, c.texts);
+            index.* = try makeIndex(a, c.texts);
             producer.index = index;
         }
         const units = try a.alloc(checker.Unit, std_files.len);
@@ -1219,3 +1242,64 @@ const slow_tests = struct {
         }
     }
 };
+
+test "the index kova carries is the one the lexer and parser make of its std" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const made = try makeIndex(arena, &carried_texts);
+    // Decode the whole index, including the spans skipped by an ordinary build.
+    const previous = parser.collect_identifiers;
+    parser.collect_identifiers = true;
+    defer parser.collect_identifiers = previous;
+    var skipped: usize = 0;
+    for (made, 0..) |entry, k| {
+        errdefer std.debug.print("std index: {s}\n", .{std_files[k].name});
+        try std.testing.expectEqualDeep(entry, try std_index.carried(arena, k));
+        // `std` has no error, and nothing a body reports to its file.
+        const e = entry orelse return error.TestUnexpectedResult;
+        skipped += e.skips.len;
+    }
+    try std.testing.expect(skipped > 1000);
+}
+
+test "a file of std read without its bodies, each read later, is the file read whole" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (std_files, 0..) |f, k| {
+        errdefer std.debug.print("std index: {s}\n", .{f.name});
+        const entry = (try std_index.carried(arena, k)).?;
+        var diags: diag.List = .{ .arena = arena };
+        const src = try arena.create(diag.Source);
+        src.* = try .init(arena, f.name, f.text);
+        src.in_std = true;
+        const whole = try parser.parseStd(arena, src, &diags);
+        var lazy = try parser.parseStdSkipping(arena, src, entry, &diags);
+        try std.testing.expectEqual(0, diags.items.items.len);
+        var read: usize = 0;
+        for (lazy.decls) |*d| if (d.* == .func) if (d.func.pending) |p| {
+            const b = try parser.pendingBody(arena, src, p, d.func.start, d.func.end, &diags);
+            try std.testing.expectEqual(p.open, b.start);
+            d.func.body = b.stmts;
+            d.func.body_incomplete = b.incomplete;
+            d.func.pending = null;
+            read += 1;
+        };
+        try std.testing.expectEqual(entry.skips.len, read);
+        try std.testing.expectEqual(0, diags.items.items.len);
+        // The tokens of each body, as the whole file's lexing gives them.
+        const tokens = (try lexer.tokenize(arena, f.text)).tokens;
+        for (entry.skips) |s| {
+            const first = for (tokens, 0..) |t, i| {
+                if (t.start == s[0]) break i;
+            } else return error.TestUnexpectedResult;
+            const span = (try lexer.tokenizeSpan(arena, f.text, s)).tokens;
+            try std.testing.expectEqualSlices(lexer.Token, tokens[first..][0 .. span.len - 1], span[0 .. span.len - 1]);
+        }
+        try std.testing.expectEqualDeep(whole.imports, lazy.imports);
+        try std.testing.expectEqualDeep(whole.decls, lazy.decls);
+        lazy.name_uses = null;
+        try std.testing.expectEqualDeep(whole, lazy);
+    }
+}

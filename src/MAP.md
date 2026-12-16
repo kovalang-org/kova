@@ -373,9 +373,11 @@ See [README](README.md) for the pipeline and entry points.
 - [`concurrency.zig`](parser/concurrency.zig) — Parse task groups, spawn, lock and hold.
 - [`declarations.zig`](parser/declarations.zig) — Parse imports, named declarations, function signatures and tests.
 - [`functions.zig`](parser/functions.zig) — Parse anonymous and nested functions.
+- [`literals.zig`](parser/literals.zig) — Classify literal expressions and infer type spellings for diagnostic edits.
 - [`loop_habits.zig`](parser/loop_habits.zig) — Repairs for semicolon headers and Rust's range `.step_by()`.
 - [`loops.zig`](parser/loops.zig) — Parse loops, ranges and iteration headers.
 - [`marks.zig`](parser/marks.zig) — Read declaration and member marks, their arguments, and export prefixes.
+- [`names.zig`](parser/names.zig) — Classify written names for syntax and checker diagnostics.
 - [`postfix.zig`](parser/postfix.zig) — Parse calls, member access, indexing and type arguments on calls.
 - [`primary.zig`](parser/primary.zig) — Parse expression atoms, including aggregate and numeric literals.
 - [`recovery.zig`](parser/recovery.zig) — Diagnose foreign syntax and read through it to avoid cascading errors.

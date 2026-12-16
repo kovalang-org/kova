@@ -462,15 +462,7 @@ pub fn iteratorValue(c: *Checker, at: u32, sig: Signature, text: []const u8, arg
     return true;
 }
 
-/// `a` equals `b`, a word in lower case, ignoring case and `_`.
-pub fn eqlLoose(a: []const u8, b: []const u8) bool {
-    var n: usize = 0;
-    for (a) |ch| if (ch != '_') {
-        if (n == b.len or std.ascii.toLower(ch) != b[n]) return false;
-        n += 1;
-    };
-    return n == b.len;
-}
+pub const eqlLoose = @import("../parser/names.zig").eqlLoose;
 
 /// Whether `name` equals one of `words`, each in lower case, ignoring case and `_`.
 pub fn isOneOfLoose(name: []const u8, words: []const []const u8) bool {

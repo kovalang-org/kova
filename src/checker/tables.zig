@@ -1045,24 +1045,6 @@ pub const Iface = struct {
     }
 };
 
-/// Whether `name` is what a loop names its position, as in `for i, x in xs`: as the second
-/// name it reads as Zig's and Odin's order, `|x, i|`. The position is an index, never a key,
-/// so `key` names the item, as in `for i, key in keys`.
-pub fn isPositionName(name: []const u8) bool {
-    const names: []const []const u8 = &.{ "i", "j", "idx", "index" };
-    for (names) |n| {
-        if (std.mem.eql(u8, name, n)) return true;
-    }
-    return false;
-}
-
-/// Whether `for x, i in xs` names the item first and the index second: `i` reads as an
-/// index, `x` doesn't. `loop-order`'s fix swaps them; for `for mut x, i in xs`, `loop-mut`'s
-/// (`parser.zig`), which writes the loop's `mut` where it goes too.
-pub fn indexSecond(first: []const u8, second: []const u8) bool {
-    return isPositionName(second) and !isPositionName(first) and !std.mem.eql(u8, first, "_");
-}
-
 /// What a name a loop over a list or an iterator binds names (see `LocalDecl.loop.item`).
 pub const ItemRole = enum { item, index, yielded };
 

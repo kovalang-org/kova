@@ -40,6 +40,8 @@ const numeric = @import("../numeric.zig");
 const ImportRow = @import("types.zig").ImportRow;
 const typed_locals = @import("../typed_locals.zig");
 
+pub const mathName = @import("../../parser/names.zig").mathName;
+
 pub const import_rows = [_]ImportRow{
     .{ .names = &.{"std::cmp"}, .fix = .{ .advice = "import `std::math`, which holds `math::min`, `math::max` and `math::clamp`" } },
     .{ .names = &.{"std::f64"}, .fix = .{ .advice = "import `std::math` for `math::PI`; a float's other constants are on its type, as `f64.INF`, which needs no import" } },
@@ -526,59 +528,6 @@ fn hasCall(x: *const ast.Expr) bool {
     var f: Find = .{};
     ast.walk(x, &f);
     return f.found;
-}
-
-/// The functions of `std::math`, for the names other languages call them by.
-const functions = [_][]const u8{ "min", "max", "clamp", "abs", "sqrt", "floor", "ceil", "round", "round_even", "trunc", "copysign", "fma", "is_nan", "is_inf", "is_finite", "checked_add", "checked_sub", "checked_mul", "checked_div", "rotate_left", "rotate_right", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "cbrt", "hypot", "pow" };
-
-/// Other languages' names for a function of `std::math`, each compared ignoring case and
-/// `_`, and the function: Rust's `x.ln()` and `x.is_infinite()`, C's `fabs(x)` and `fmax`,
-/// C++'s and Zig's `rotl`, MSVC's `_rotl64`, Go's `bits.RotateLeft64`.
-const other_names = [_]struct { []const u8, []const u8 }{
-    .{ "ln", "log" },
-    .{ "rotl", "rotate_left" },
-    .{ "rotr", "rotate_right" },
-    .{ "rotl8", "rotate_left" },
-    .{ "rotl16", "rotate_left" },
-    .{ "rotl64", "rotate_left" },
-    .{ "rotr8", "rotate_right" },
-    .{ "rotr16", "rotate_right" },
-    .{ "rotr64", "rotate_right" },
-    .{ "rotateleft8", "rotate_left" },
-    .{ "rotateleft16", "rotate_left" },
-    .{ "rotateleft32", "rotate_left" },
-    .{ "rotateleft64", "rotate_left" },
-    .{ "fabs", "abs" },
-    .{ "isinfinite", "is_inf" },
-    .{ "powf", "pow" },
-    .{ "powi", "pow" },
-    .{ "muladd", "fma" },
-};
-
-/// The function of `std::math` that `name` is another spelling of: its own name, in another
-/// case or without its `_` (Go's `Sqrt`, `IsNaN`), another language's name for it
-/// (`other_names`), or C's for its `float` version, with an `f` after (`sqrtf`, `fabsf`).
-/// Null for any other name.
-pub fn mathName(name: []const u8) ?[]const u8 {
-    for (functions) |f| if (eqlLooseName(name, f)) return f;
-    for (other_names) |o| if (habits.eqlLoose(name, o[0])) return o[1];
-    if (name.len > 2 and name[name.len - 1] == 'f') {
-        const stem = name[0 .. name.len - 1];
-        for (functions) |f| if (std.mem.eql(u8, stem, f)) return f;
-        for (other_names) |o| if (std.mem.eql(u8, stem, o[0])) return o[1];
-    }
-    return null;
-}
-
-/// `a` equals the name `f` ignoring case and `_`.
-fn eqlLooseName(a: []const u8, f: []const u8) bool {
-    var buf: [16]u8 = undefined;
-    var n: usize = 0;
-    for (f) |ch| if (ch != '_') {
-        buf[n] = ch;
-        n += 1;
-    };
-    return habits.eqlLoose(a, buf[0..n]);
 }
 
 /// An argument of a call of `std::math` written another way: as written, and its type:
@@ -1427,19 +1376,4 @@ pub fn parseConstant(c: *Checker, e: *const ast.Expr, text: *const ast.Expr) !bo
     };
     try c.reportEdit(e.start, "parse-constant", try c.print("`{s}` is always null: `f64.parse` reads digits only, and {s}", .{ c.source(e), constantWay(k) }), .of(replaced, constantText(k, false)));
     return true;
-}
-
-test mathName {
-    const t = std.testing;
-    try t.expectEqualStrings("sqrt", mathName("sqrt").?);
-    try t.expectEqualStrings("sqrt", mathName("Sqrt").?);
-    try t.expectEqualStrings("is_nan", mathName("IsNaN").?);
-    try t.expectEqualStrings("is_nan", mathName("isnan").?);
-    try t.expectEqualStrings("is_inf", mathName("is_infinite").?);
-    try t.expectEqualStrings("sqrt", mathName("sqrtf").?);
-    try t.expectEqualStrings("abs", mathName("fabsf").?);
-    try t.expectEqualStrings("log", mathName("ln").?);
-    try t.expectEqualStrings("fma", mathName("mul_add").?);
-    try t.expect(mathName("len") == null);
-    try t.expect(mathName("inf") == null);
 }
