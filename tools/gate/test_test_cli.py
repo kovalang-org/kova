@@ -1045,6 +1045,50 @@ class FastScope(unittest.TestCase):
             self.assertEqual(exc.exception.code, 2)
             self.assertIn(f'no case under tests/cases/ matches {unmatched}: ', err.getvalue())
 
+    def test_default_base_checks_the_last_commit_only_when_clean_at_main(self):
+        def plan(*flags):
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(t.main(['fast', '--dry-run', '-v', *flags]), 0)
+            return out.getvalue()
+
+        with TemporaryDirectory(dir='/var/tmp') as tmp:
+            root = Path(tmp)
+            git = init_repo(root)
+            with patch.object(t, 'ROOT', root), patch.object(t, 'git', git):
+                with self.assertRaisesRegex(SystemExit, r'root commit; there is no HEAD~1'):
+                    plan()
+
+                git('switch', '-qc', 'topic')
+                (root / 'tools').mkdir()
+                (root / 'tools/example.py').write_text('# A changed tool\n')
+                git('add', '-A')
+                git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'tool')
+                ahead = plan()
+                self.assertIn('route: tools (tools/example.py)', ahead)
+                self.assertNotIn('HEAD~1', ahead)
+
+                git('switch', '-q', 'main')
+                git('merge', '-q', '--ff-only', 'topic')
+                self.assertEqual(plan(), 'fast: clean tree at main; comparing against HEAD~1\n' + ahead)
+                explicit = plan('--base=main')
+                self.assertIn('0 changed path(s)', explicit)
+                self.assertNotIn('HEAD~1', explicit)
+
+                git('switch', '-q', '--detach', 'HEAD~1')
+                self.assertIn('0 changed path(s)', plan())
+                git('switch', '-q', 'main')
+                (root / 'untracked.md').write_text('uncommitted\n')
+                dirty = plan()
+                self.assertIn('1 changed path(s)', dirty)
+                self.assertIn('untracked.md', dirty)
+                self.assertNotIn('HEAD~1', dirty)
+
+                git('add', 'untracked.md')
+                (root / 'untracked.md').unlink()
+                staged_only = plan()
+                self.assertIn('0 changed path(s)', staged_only)
+                self.assertNotIn('HEAD~1', staged_only)
+
     def test_unindexed_markdown_diff_keeps_cheap_checks(self):
         text = self.dry_run(('design/memory.md', 'tools/gate/README.md'))
         self.assertEqual([line.split()[1] for line in text.splitlines()[1:]], ['private-refs:', 'markdown:', 'doc-links:'])

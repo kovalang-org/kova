@@ -1156,13 +1156,28 @@ def worktree_tree(scratch):
     return git('write-tree', env=env).strip(), env
 
 
+def fast_base(ref, tree):
+    if ref is None:
+        head, ref, head_tree = git('rev-parse', 'HEAD', 'main', 'HEAD^{tree}').splitlines()
+        if head == ref:
+            if tree != head_tree or git('diff-index', '--cached', '--name-only', head, '--'):
+                return head
+            try:
+                base = commit('HEAD~1')
+            except subprocess.CalledProcessError:
+                raise SystemExit('test.py: fast: HEAD is a root commit; there is no HEAD~1 to compare against') from None
+            print('fast: clean tree at main; comparing against HEAD~1')
+            return base
+    return git('merge-base', '--', ref, 'HEAD').strip()
+
+
 def fast(args):
     plan = dict(filters=args.filter or (), only=args.only, snapshot_checks=True, update=args.update)
-    base = git('merge-base', '--', args.base, 'HEAD').strip()
     scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
     keep_logs = False
     try:
         tree, env = worktree_tree(scratch)
+        base = fast_base(args.base, tree)
         if not args.dry_run and not args.update:
             key = hashlib.sha256(json.dumps([tree, base, plan['filters'], args.only]).encode()).hexdigest()
             receipt = receipt_root() / 'fast' / key
@@ -1372,7 +1387,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='command', required=True)
     fast_parser = sub.add_parser('fast', help='Debug checks for what changed in the working tree')
-    fast_parser.add_argument('--base', default='main', help='compare with the merge base of this ref (default: main)')
+    fast_parser.add_argument('--base',
+                             help='compare with the merge base of this ref (default: main; HEAD~1 if clean at main)')
     fast_parser.add_argument('--filter', type=options, metavar='CASE[,CASE...]',
                              help='add cases to those routed by the diff: ' + FILTER_FORMS)
     fast_parser.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
