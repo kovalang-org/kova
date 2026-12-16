@@ -117,9 +117,10 @@ class SharedBuildTest(unittest.TestCase):
     def test_the_key_covers_dirty_files_options_toolchain_and_environment(self):
         base = self.key(self.a)
         self.assertEqual(self.key(self.b), base)  # the same sources in another place
-        for path in ('compiler/src/main.kova', 'tools/test.py', 'README.md'):
+        for path in ('compiler/src/main.kova', 'tools/test.py', 'README.md', 'tools/__pycache__/test.pyc'):
+            (self.a / path).parent.mkdir(exist_ok=True)
             (self.a / path).write_text('not a Zig build input\n')
-        self.assertEqual(self.key(self.a), base)
+        self.assertEqual(self.key(self.a), base)  # a Python run's __pycache__ under tools/ too
 
         def differs(change, undo, **key):
             change()
@@ -189,6 +190,14 @@ class SharedBuildTest(unittest.TestCase):
         self.assertEqual(kept, sorted([used, *(f'{i:064x}' for i in range(2, shared_build.KEEP + 1))]))
         self.assertFalse(stopped.exists())
 
+    def test_an_install_goes_where_asked(self):
+        into = self.tmp / 'release'
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(shared_build.run(['zig', 'build', 'install'], self.a, self.store, self.env, into), 0)
+        self.assertEqual((into / 'bin/kova').read_text(), 'kova from main\n')
+        self.assertEqual((into / 'bin/kova-runtime/commit').read_text(), self.head(self.a))
+        self.assertFalse((self.a / 'zig-out').exists())
+
     def test_the_command_names_no_prefix(self):
         for args in (['--prefix', 'x'], ['-p', 'x'], ['--prefix=x']):
             with self.assertRaisesRegex(ValueError, 'prefix'):
@@ -207,6 +216,13 @@ class BuildInputsTest(unittest.TestCase):
                     with self.subTest(file=name, path=path):
                         self.assertIn(top, inputs)
                         self.assertTrue(Path(path).match(inputs[top]) or inputs[top] == '*')
+
+    def test_is_input_names_the_paths_the_key_reads(self):
+        for path in ('build.zig', 'src/main.zig', 'lib/std/list.kova', 'docs/guide.md', 'vendor/aro/aro.zig',
+                     'tools/static_archive.zig'):
+            self.assertTrue(shared_build.is_input(path), path)
+        for path in ('compiler/src/main.kova', 'tools/test.py', 'build.zig.zon.orig', 'srcx/a.zig', 'README.md'):
+            self.assertFalse(shared_build.is_input(path), path)
 
     def test_the_commit_script_is_build_zigs(self):
         script = (shared_build.ROOT / 'build.zig').read_text().split('fn installCommit', 1)[1]

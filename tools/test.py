@@ -154,8 +154,12 @@ ROUTES = (
           fast=frozenset({'linux-arm64'}), hand=frozenset({'linux-arm64 corpus'})),
     # The case runner's own checks: its check mode over a sample of every subject too.
     Route('case runner', r'src/cases(?:/|\.zig$)', fast=frozenset({'check sample'})),
-    Route('compiler comparison', r'(?:tools/selfhost/|compiler/)', fast=frozenset({'selfhost'}),
-          python=('tools/selfhost',)),
+    # The self-hosted compiler: built, and its package tests run (fast_plan's kova_steps).
+    Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
+    # The formatter against the Zig one: what it reads (lexer, parser, syntax tree, doc comments) and the command.
+    Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
+          fast=frozenset({'selfhost'})),
+    Route('self-host tools', r'tools/selfhost/', python=('tools/selfhost',)),
     # The seam fixtures' writers and readers follow the checked row types: capture and replay one small program.
     Route('seam fixtures', r'(?:src/(?:checked\w*|seam_wire|checker/std_prefix_wire|driver/(?:\w+_fixture|fixture_rows)'
           r'|core/(?:backend_fixture|opt/kernel_wire))\.zig|tools/selfhost/(?:seam_fixtures\.py|seam_smoke\.kova))$',
@@ -351,12 +355,17 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / 'tools/gate'
 HEAVY = str(ROOT / 'tools/heavy.sh')
 SHARED_BUILD = str(ROOT / 'tools/shared_build.py')
+# Where fast installs the ReleaseFast compiler that builds and tests compiler/, and the copy of compiler/ it does so
+# in: one each per checkout, kept between runs.
+RELEASE_PREFIX = ROOT / 'zig-out/release-fast'
+COMPILER_SCRATCH = ROOT / 'zig-out/fast-compiler'
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
 import batch  # noqa: E402
+import shared_build  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
                           RUNNER as target_runner, check as target_check, host_target, missing_cross_c_tools,
                           main_checkout, read_ratchet, recordable, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
@@ -589,7 +598,7 @@ class Step:
 # The steps that run the compiler or the case runner `build` installs: they start once `build` passed.
 # Every other step starts at once, beside `build`, a `zig build` step too (docs, difftest, probes, cases):
 # Zig's cache builds an artifact two of them need once, and the install replaces a file whole.
-AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'compiler-build', 'c-table-parity', 'value-fuzz', 'check',
+AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'c-table-parity', 'value-fuzz', 'check',
                          'seam-fixtures', *SUPPLEMENTAL, *TARGETS})
 
 
@@ -612,8 +621,10 @@ def routable_probe(name):
     return True
 
 
-def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False):
-    """The steps `fast` runs for `changed`, and the routes behind them."""
+def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False,
+              cold=False):
+    """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs compiler/'s tests without the
+    pass cache."""
     routes = matches(changed)
     cases, touched, probes, extra, hand = list(filters), set(), [], {}, {}
     for route, hits in routes:
@@ -648,7 +659,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         if check in hand and only is None and not (check in RUN_WHOLE and check in extra)))
 
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=()):
-        if (only in (None, name) or (only == 'selfhost' and name in ('selfhost-units', 'compiler-build', 'compiler-tests'))
+        if (only in (None, name) or (only == 'selfhost' and name in ('selfhost-units', 'release-build', 'compiler-build',
+                                                                       'compiler-tests'))
                 or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
                                                   'selfhost', 'c-table-parity', 'seam-fixtures', *SUPPLEMENTAL,
                                                   *TARGETS))):
@@ -763,6 +775,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         needs_build = 'std-check' in extra
     elif only == 'cli-smoke':
         needs_build = False
+    # compiler/ is compiled and tested by a ReleaseFast compiler of this tree's Zig sources where the change leaves
+    # them alone: the store's (shared_build.py), one build for every checkout of those sources. A change to them
+    # builds and tests it with the Debug compiler `build` installs, which verifies lowered code.
+    kova_steps = 'compiler-tests' in extra or 'selfhost' in extra or only == 'selfhost'
+    release = kova_steps and not any(shared_build.is_input(path) for path in changed.paths)
     c_table = 'c-table-parity' in extra or only == 'c-table-parity'
     seam = 'seam-fixtures' in extra or only == 'seam-fixtures'
     fixture = ['c-table-fixture'] if c_table else []
@@ -772,7 +789,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         runner = [] if only == 'std-check' else ['cases-runner']
         add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
             install(*runner, *fixture))
-    elif wants_cli or 'selfhost' in extra or only == 'selfhost' or c_table or seam:
+    elif wants_cli or (kova_steps and not release) or c_table or seam:
         add('build', 'kova for the checks below', install(*fixture))
     elif 'build' in extra and only is None:
         # Units build only the code their tests reach: whether the compiler and the case runner still build.
@@ -790,28 +807,38 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if 'cread-archive' in extra or only == 'cread-archive':
         add('cread-archive', extra.get('cread-archive', '--only=cread-archive'),
             [*queued('build'), sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)], after=('build',))
-    if 'selfhost' in extra or only == 'selfhost':
-        binary = str(ROOT / 'zig-out/bin/kova')
-        package, output = scratch / 'compiler', scratch / 'compiler-out'
+    if kova_steps:
+        if release:
+            prefix, compiler = RELEASE_PREFIX, 'release-build'
+            # An optimised build on a miss: heavy.sh's build token. A hit copies the stored install, about a second.
+            add(compiler, 'ReleaseFast kova for compiler/: no Zig build input changed',
+                [sys.executable, '-B', SHARED_BUILD, '--into', str(prefix), *queued('build'), 'zig', 'build', 'install',
+                 '-Doptimize=ReleaseFast', '--summary', 'line'])
+        else:
+            prefix, compiler = ROOT / 'zig-out', 'build'
+        binary = str(prefix / 'bin/kova')
+        package, output = COMPILER_SCRATCH / 'compiler', COMPILER_SCRATCH / 'compiler-out'
         stash = ROOT / 'vendor/kstash' / str(host_target())
-        includes = (str(ROOT / 'zig-out/include'), str(stash), os.environ.get('CPATH'))
+        includes = (str(prefix / 'include'), str(stash), os.environ.get('CPATH'))
         compiler_env = {
-            'CC': ' '.join((os.environ.get('CC', 'cc'), shlex.quote(f'-L{ROOT / "zig-out/lib"}'),
+            'CC': ' '.join((os.environ.get('CC', 'cc'), shlex.quote(f'-L{prefix / "lib"}'),
                             shlex.quote(f'-L{stash}'))),
             'CPATH': os.pathsep.join(filter(None, includes)),
         }
-        # A development build may rewrite its inputs. Neither it nor the tests
-        # should change the working tree being checked.
+        # A development build may rewrite its inputs, so it and the tests check a copy, in the same place each run:
+        # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests.
+        # Seconds-long Kova steps take no token (heavy.sh's test class).
         add('compiler-build', 'development build of compiler/',
             [*heavy, binary, 'build', f'--out-dir={output}', str(package)],
-            prepare=lambda: shutil.copytree(ROOT / 'compiler', package, ignore=shutil.ignore_patterns('kova-out')),
-            env=compiler_env)
-        if any(path.startswith('compiler/') for path in changed.paths):
-            add('compiler-tests', 'package tests of compiler/',
-                [*heavy, binary, 'test', '--no-cache', str(package)], after=('compiler-build',), env=compiler_env)
-        add('selfhost', extra.get('selfhost', '--only=selfhost'),
-            [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
-             '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))
+            prepare=partial(mirror, ROOT / 'compiler', package), env=compiler_env, after=(compiler,))
+        if 'compiler-tests' in extra:
+            add('compiler-tests', extra['compiler-tests'],
+                [*heavy, binary, 'test', *(['--no-cache'] if cold else []), str(package)], after=('compiler-build',),
+                env=compiler_env)
+        if 'selfhost' in extra or only == 'selfhost':
+            add('selfhost', extra.get('selfhost', '--only=selfhost'),
+                [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
+                 '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))
     if 'std-check' in extra:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
@@ -920,6 +947,15 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if only == 'std-check' and 'std-check' not in extra:
         notes.append('no changed standard library sources to check')
     return routes, steps, notes
+
+
+def mirror(source, target):
+    """Make `target` a copy of `source`, keeping the kova-out folder `target` has and the files' times."""
+    if target.exists():
+        for entry in target.iterdir():
+            if entry.name != 'kova-out':
+                shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+    shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns('kova-out'), dirs_exist_ok=True)
 
 
 def queued(token):
@@ -1046,7 +1082,7 @@ def short(step):
     if step.argv == batch.UNITTESTS:
         return f'unittest in {step.cwd.relative_to(ROOT)}'
     if step.argv[:3] == [sys.executable, '-B', SHARED_BUILD]:  # the build the store runs on a miss
-        return short(replace(step, argv=step.argv[3:]))
+        return short(replace(step, argv=step.argv[5 if step.argv[3] == '--into' else 3:]))
     if step.argv[0] == sys.executable:
         if '--' in step.argv:  # a check of the changed files: the reason names them
             return shlex.join([str(Path(step.argv[2]).relative_to(ROOT)), *step.argv[3:step.argv.index('--')]])
@@ -1282,7 +1318,7 @@ def fast_base(ref, tree):
 
 
 def fast(args):
-    plan = dict(filters=args.filter or (), only=args.only, snapshot_checks=True, update=args.update)
+    plan = dict(filters=args.filter or (), only=args.only, snapshot_checks=True, update=args.update, cold=args.no_cache)
     scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
     keep_logs = False
     try:
@@ -1291,7 +1327,7 @@ def fast(args):
         if not args.dry_run and not args.update:
             key = hashlib.sha256(json.dumps([tree, base, plan['filters'], args.only]).encode()).hexdigest()
             receipt = receipt_root() / 'fast' / key
-            if receipt.is_file():
+            if receipt.is_file() and not args.no_cache:
                 # The pass line, then its notes (what didn't run and why).
                 line, *notes = receipt.read_text().rstrip().split('\n')
                 print('\n'.join([line + ' · saved', *notes]))
@@ -1502,6 +1538,9 @@ def main(argv=None):
     fast_parser.add_argument('--filter', type=options, metavar='CASE[,CASE...]',
                              help='add cases to those routed by the diff: ' + FILTER_FORMS)
     fast_parser.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
+    fast_parser.add_argument('--no-cache', action='store_true',
+                             help="run compiler/'s package tests without their pass cache, even where a receipt "
+                                  'says this tree passed')
     fast_parser.add_argument('-Dupdate=true', dest='update', action='store_true',
                              help='regenerate snapshots for the explicit --filter with --only cases; with --only '
                                   'TARGET, record the cases that pass there')

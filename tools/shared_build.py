@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Install the compiler from a per-user store of installs, built once per set of Zig build inputs.
 
-  shared_build.py [--root DIR] [--store DIR] COMMAND...
+  shared_build.py [--root DIR] [--store DIR] [--into DIR] COMMAND...
 
 COMMAND runs `zig build STEP... [-DNAME=VALUE...]`, maybe behind a queue prefix (heavy.sh); it must not
 name a prefix. Checkouts of the same compiler sources install the same compiler, so the first one to
 miss runs COMMAND with `--prefix` into the store and publishes the install by renaming its directory;
-each one, that one too, then copies the stored install into its own zig-out, file by file, as Zig's
-install does (a new inode renamed over the old one; a reflink where the filesystem has them).
+each one, that one too, then copies the stored install into its own zig-out (or --into's directory), file by
+file, as Zig's install does (a new inode renamed over the old one; a reflink where the filesystem has them).
 
 The key is everything that changes what the build writes: the bytes of every file under the build's
 inputs (INPUTS: tracked, untracked or ignored, since Zig reads them all), COMMAND's arguments after
@@ -65,7 +65,8 @@ def sources(root):
         for path, dirs, files in os.walk(start, followlinks=True):
             st = os.stat(path)
             rel = os.path.relpath(path, root)
-            h.update(os.fsencode(rel) + b'/\n')
+            if pattern == '*':  # under a filtered top, only the matching files: a tool's __pycache__ is no input
+                h.update(os.fsencode(rel) + b'/\n')
             if (st.st_dev, st.st_ino) in seen:  # a link back up the tree: walk each directory once
                 dirs.clear()
                 continue
@@ -192,7 +193,13 @@ def bucket(store, key):
     return locks / key[:2]
 
 
-def run(command, root, store, env):
+def is_input(path):
+    """Whether the build reads `path`, relative to the checkout: a change to it is another key."""
+    return any((path == top or path.startswith(top + '/')) and fnmatch.fnmatchcase(path.rsplit('/', 1)[-1], pattern)
+               for top, pattern in INPUTS)
+
+
+def run(command, root, store, env, prefix=None):
     starts = [i for i in range(len(command) - 1) if command[i:i + 2] == ['zig', 'build']]
     if not starts:
         raise ValueError('the command runs no `zig build`')
@@ -202,14 +209,14 @@ def run(command, root, store, env):
     baseline.private_store(store)
     metadata = inputs(root, args, env)
     key = baseline.digest(metadata)
-    status = install(command, root, store, env, args, metadata, key)
+    status = install(command, root, store, env, args, metadata, key, prefix or root / 'zig-out')
     prune(store, key)
     return status
 
 
-def install(command, root, store, env, args, metadata, key):
-    """Install `key` into `root`'s zig-out from the store, after building and storing it on a miss."""
-    entry, stage, prefix = store / key, store / f'stage-{key}', root / 'zig-out'
+def install(command, root, store, env, args, metadata, key, prefix):
+    """Install `key` into `prefix` from the store, after building and storing it on a miss."""
+    entry, stage = store / key, store / f'stage-{key}'
     with flock(bucket(store, key), fcntl.LOCK_EX, wait=f'shared build: waiting for another build of {key[:12]}'):
         with flock(store / '.lock', fcntl.LOCK_SH, wait='shared build: waiting for the store'):
             if entry.is_dir():
@@ -245,9 +252,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--root', type=Path, default=ROOT, help='the checkout to build and install into')
     parser.add_argument('--store', type=Path, default=STORE, help='private per-user store of installs')
+    parser.add_argument('--into', type=Path, help="the install's directory (default: the checkout's zig-out)")
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
-    return run(args.command, args.root.resolve(), args.store.absolute(), dict(os.environ))
+    return run(args.command, args.root.resolve(), args.store.absolute(), dict(os.environ),
+               args.into and args.into.absolute())
 
 
 if __name__ == '__main__':
