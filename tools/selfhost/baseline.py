@@ -1,6 +1,6 @@
 """Local oracle storage. Only a locked, completed directory rename publishes a receipt."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
@@ -14,6 +14,8 @@ import sys
 
 KEEP_COMMITS = 3
 KEEP_VARIANTS = 4
+# Entries of one commit in a shared store (share): one per input and capture flags.
+KEEP_ENTRIES = 64
 
 
 def digest(data):
@@ -99,24 +101,39 @@ def host_inputs(env):
                 zig=zig, files=tool_files(paths))
 
 
-@contextmanager
-def locked_store(root):
+def private_store(root):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink() or root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077:
         raise ValueError(f'baseline store must be a private directory owned by this user: {root}')
-    # Keep this inode: waiters may already have it open. Keep one lease through
-    # comparison as well: it protects eviction and the shared input spelling.
-    with (root / '.lock').open('ab') as lock:
+
+
+@contextmanager
+def flocked(path, waiting, mode=fcntl.LOCK_EX):
+    # Keep this inode: waiters may already have it open.
+    with path.open('ab') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
         except BlockingIOError:
-            print('main baseline: waiting for the store', flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            print(waiting, flush=True)
+            fcntl.flock(lock, mode)
+        yield lock
+
+
+def inherited(lock):
+    """A close-on-exec copy of a lock that a worker can be given, so the lock outlives a killed caller."""
+    # The queue wrapper uses descriptors 7–9 for its own locks.
+    return os.fdopen(fcntl.fcntl(lock, fcntl.F_DUPFD_CLOEXEC, 10), 'ab')
+
+
+@contextmanager
+def locked_store(root):
+    private_store(root)
+    # Keep one lease through comparison as well: it protects eviction and the shared input spelling.
+    with flocked(root / '.lock', 'main baseline: waiting for the store') as lock:
         work = root / 'work'
         if work.exists():
             shutil.rmtree(work)  # An interrupted request could not publish this directory.
-        # The queue wrapper uses descriptors 7–9 for its own locks.
-        with os.fdopen(fcntl.fcntl(lock, fcntl.F_DUPFD_CLOEXEC, 10), 'ab') as lease:
+        with inherited(lock) as lease:
             work.mkdir()
             try:
                 yield work, lease.fileno()
@@ -124,24 +141,92 @@ def locked_store(root):
                 shutil.rmtree(work)
 
 
-def prune(parent, keep, limit):
+def prune(parent, keep, limit, idle=lambda path: True):
     entries = [p for p in parent.iterdir() if re.fullmatch(r'[0-9a-f]{40,64}', p.name) and p.is_dir() and p != keep]
     for path in sorted(entries, key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)[limit - 1:]:
-        shutil.rmtree(path)
+        if idle(path):
+            shutil.rmtree(path)
+
+
+def stored(path, metadata):
+    """Whether a published entry exists. Its recorded inputs must be the ones its name was derived from."""
+    if not path.exists():
+        return False
+    if json.loads((path / 'inputs.json').read_text()) != metadata:
+        raise ValueError(f'invalid baseline metadata: {path}')
+    return True
+
+
+def publish(staging, path, metadata):
+    (staging / 'inputs.json').write_text(json.dumps(metadata, sort_keys=True, indent=2) + '\n')
+    staging.rename(path)
 
 
 def get(parent, name, staging, metadata, build):
     """Populate under the store lease. Failed builders never leave a hit."""
     path = parent / name
-    if path.exists():
-        if json.loads((path / 'inputs.json').read_text()) != metadata:
-            raise ValueError(f'invalid baseline metadata: {path}')
+    if stored(path, metadata):
         print(f'main baseline: reuse {path}', flush=True)
     else:
         print(f'main baseline: capture {path}', flush=True)
         staging.mkdir()
         build(staging)
-        (staging / 'inputs.json').write_text(json.dumps(metadata, sort_keys=True, indent=2) + '\n')
-        staging.rename(path)
+        publish(staging, path, metadata)
     os.utime(path)
     return path
+
+
+def share(root, commit, name, metadata, build, dest, label):
+    """Copy entry NAME of COMMIT to the new directory DEST, building it first on a miss.
+
+    Unlike locked_store, the store lock is held only to look up, publish, evict and copy, so a hit never waits for a
+    build. A per-entry lock makes concurrent misses build once; a shared commit lease keeps eviction from removing the
+    commit directory under a build. build(staging, fds) returns the directory to publish, a child of staging; a worker
+    it starts must inherit fds, so a killed caller cannot release them while the worker still writes.
+    """
+    private_store(root)
+    parent, waiting = root / commit, f'{label}: waiting for the store'
+    path = parent / name
+
+    def copy():  # under the store lock, which eviction also takes
+        if not stored(path, metadata):
+            return False
+        os.utime(path)
+        os.utime(parent)
+        shutil.copytree(path, dest, symlinks=True)
+        return True
+
+    def idle(old):  # under the store lock, which a lease is only taken under
+        with (root / f'{old.name}.lease').open('ab') as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            os.unlink(lease.name)
+            return True
+
+    with ExitStack() as held:
+        with flocked(root / '.lock', waiting):
+            lease = held.enter_context(flocked(root / f'{commit}.lease', waiting, fcntl.LOCK_SH))
+            parent.mkdir(exist_ok=True)
+            if copy():
+                return print(f'{label}: reuse {path}', flush=True)
+        entry = held.enter_context(flocked(parent / f'{name}.lock', f'{label}: waiting for another capture of {path}'))
+        with flocked(root / '.lock', waiting):
+            if copy():
+                return print(f'{label}: reuse {path}', flush=True)
+        staging = parent / f'{name}.work'
+        if staging.exists():
+            shutil.rmtree(staging)  # An interrupted build could not publish this directory.
+        staging.mkdir()
+        print(f'{label}: capture {path}', flush=True)
+        try:
+            with inherited(lease) as a, inherited(entry) as b:
+                result = build(staging, (a.fileno(), b.fileno()))
+            with flocked(root / '.lock', waiting):
+                publish(result, path, metadata)
+                prune(parent, path, KEEP_ENTRIES)
+                prune(root, parent, KEEP_COMMITS, idle)
+                copy()
+        finally:
+            shutil.rmtree(staging)

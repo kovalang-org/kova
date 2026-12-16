@@ -2,12 +2,24 @@
 """Capture and replay native compiler seams with the original sources absent."""
 
 import argparse
+import hashlib
+import json
+import os
+import pwd
 import re
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
+import baseline
 from compare import difference
-from oracle import Side, pin_times, require_local_links
+import oracle
+from oracle import ROOT, STORE, Side, controls, pin_times, queued, require_local_links
+
+SEAM_STORE = Path('/var/tmp') / f'kova-seams-{os.geteuid()}'
+# Every other option is a capture flag: it is part of the store key and passed to the capture.
+NOT_FLAGS = {'paths', 'main', 'lease'}
 
 
 def equal(left, right):
@@ -183,26 +195,142 @@ def verify_warm(stderr, bodies, *, hit_only):
         raise ValueError(f'failed warm control: {stats[0]!r}, reconstructed {replays}')
 
 
-def main():
+def tree_digest(root):
+    """Content identity of a file or directory: names, types, executable bits, bytes and link targets."""
+    h = hashlib.sha256()
+    for path in [root, *sorted(root.rglob('*'), key=lambda p: p.relative_to(root).parts)] if root.is_dir() else [root]:
+        st = path.lstat()
+        name = path.relative_to(root).as_posix().encode()
+        if path.is_symlink():
+            data = b'link\0' + os.fsencode(os.readlink(path))
+        elif path.is_dir():
+            data = b'dir'
+        elif path.is_file():
+            data = b'file\0' + str(st.st_mode & 0o111).encode() + b'\0' + baseline.file_digest(path).encode()
+        else:
+            raise ValueError(f'unexpected input type: {path}')
+        h.update(name + b'\0' + data + b'\n')
+    return h.hexdigest()
+
+
+def install_digest(bin_dir):
+    # What a capture runs: the compiler and its runtime support (the archive lane copies exactly these).
+    return baseline.digest([tree_digest(bin_dir / 'kova'), tree_digest(bin_dir / 'kova-runtime')])
+
+
+def main_install(sha):
+    """The newest stored ReleaseFast main install of SHA without recorder options. Never build main here."""
+    variants = []
+    for inputs in (STORE / sha).glob('*/inputs.json'):
+        metadata = json.loads(inputs.read_text())
+        if (metadata.get('mode') == 'ReleaseFast' and not metadata.get('recorder')
+                and (inputs.parent / 'install/bin/kova').is_file()):
+            variants.append(inputs.parent)
+    if not variants:
+        raise ValueError(f'no stored ReleaseFast install of main {sha} in {STORE}; use a main commit '
+                         f'that has one (ls -t {STORE}/*/*/install/bin/kova)')
+    return max(variants, key=lambda p: p.stat().st_mtime_ns)
+
+
+def flag_argv(flags):
+    for name, value in sorted(flags.items()):
+        if value is True:
+            yield '--' + name.replace('_', '-')
+        elif value not in (False, None):
+            yield f'--{name.replace("_", "-")}={value}'
+
+
+def stored(args, source, work):
+    """Copy the store's capture of SOURCE by main's install into WORK, capturing and publishing it on a miss.
+
+    The key is everything a capture reads: main's commit and tree, the install's bytes and store entry, the input's
+    name and bytes, every capture flag, the host toolchain and controls, and this harness. Branch builds never
+    capture here: the only compiler is main's stored install.
+    """
+    sys.path[:0] = [str(ROOT / 'tools')]
+    from shared_host import SHARED_HOST
+
+    if os.environ.get('KOVA_HEAVY_TOKEN') or os.environ.get('KOVA_HEAVY_QUIET'):
+        raise ValueError('do not wrap --main in heavy.sh; it queues its own capture')
+    os.umask(0o022)
+    pins = controls()
+
+    def git(ref):
+        return subprocess.check_output(['git', '-C', ROOT, 'rev-parse', '--verify', '--end-of-options', ref],
+                                       env=pins, text=True).strip()
+
+    sha = git(f'{args.main}^{{commit}}')
+    variant = main_install(sha)
+    bin_dir = variant / 'install/bin'
+    flags = {k: v for k, v in vars(args).items() if k not in NOT_FLAGS}
+    zig_cache = str(Path(pwd.getpwuid(os.geteuid()).pw_dir) / '.cache/zig')
+    metadata = dict(
+        commit=sha, tree=git(f'{sha}^{{tree}}'), install=dict(entry=str(variant), files=install_digest(bin_dir)),
+        input=dict(name=source.name, files=tree_digest(source)), flags=flags, controls=pins,
+        host=baseline.host_inputs(pins | {'ZIG_GLOBAL_CACHE_DIR': zig_cache}), python=sys.version,
+        shared_host=SHARED_HOST, recipe=[baseline.file_digest(ROOT / 'tools/selfhost' / name) for name in
+                                         ('seam_fixtures.py', 'oracle.py', 'compare.py', 'baseline.py')])
+
+    def capture(staging, fds):
+        # Capture private copies, checked against the key: a concurrent edit or eviction cannot change the receipt.
+        shutil.copytree(bin_dir, staging / 'bin', symlinks=True, ignore=lambda d, names:
+                        [n for n in names if n not in ('kova', 'kova-runtime')] if Path(d) == bin_dir else [])
+        copy = staging / 'source' / source.name
+        copy.parent.mkdir()
+        (shutil.copytree(source, copy, symlinks=True) if source.is_dir() else shutil.copy2(source, copy))
+        if install_digest(staging / 'bin') != metadata['install']['files']:
+            raise ValueError(f'main install changed while copying: {bin_dir}')
+        if tree_digest(copy) != metadata['input']['files']:
+            raise ValueError(f'input changed while copying: {source}')
+        result = subprocess.run(queued('test', SHARED_HOST, pins, sys.executable, '-B', __file__, staging / 'bin/kova',
+                                       copy, staging / 'capture', *flag_argv(flags), *(f'--lease={fd}' for fd in fds)),
+                                pass_fds=fds)
+        if result.returncode:
+            raise ValueError(f'capture failed (exit {result.returncode}); nothing was stored')
+        return staging / 'capture'
+
+    baseline.share(SEAM_STORE, sha, baseline.digest(metadata), metadata, capture, work, 'seam store')
+    print(f'{source.name}: stored capture of main {sha[:12]} in {work}')
+
+
+def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('compiler', type=Path)
-    parser.add_argument('source', type=Path)
-    parser.add_argument('work', type=Path)
+    parser.add_argument('paths', type=Path, nargs='+', metavar='[KOVA] SOURCE WORK',
+                        help='without --main, the compiler too')
+    parser.add_argument('--main', metavar='COMMIT', help="reuse or make the shared capture by main's stored install")
     parser.add_argument('--release', action='store_true')
     parser.add_argument('--invalid', action='store_true')
     parser.add_argument('--warm', action='store_true', help='use the hosted hit / written miss control')
     parser.add_argument('--archive', action='store_true', help='use an install without the runtime indexes')
     parser.add_argument('--out-of-line', help='require one retained and one out-of-line release variant')
     parser.add_argument('--budget', action='store_true', help='require release splices past the growth budget')
+    parser.add_argument('--lease', type=int, action='append', default=[], help=argparse.SUPPRESS)
+    return parser
+
+
+def main():
+    parser = arguments()
     args = parser.parse_args()
+    if len(args.paths) != (2 if args.main else 3):
+        parser.error('give KOVA SOURCE WORK, or SOURCE WORK with --main')
     if args.warm and (args.release or args.invalid):
         parser.error('--warm requires a successful development program')
     if (args.out_of_line or args.budget) and not args.release:
         parser.error('--out-of-line and --budget require --release')
-    require_local_links(args.source)
-    run(args.compiler.resolve(), args.source.resolve(), args.work.resolve(), args.release, args.invalid, args.warm,
+    *compiler, source, work = args.paths
+    if work.exists() or work.is_symlink():
+        parser.error(f'{work} must be new')
+    require_local_links(source)
+    if args.main:
+        return stored(args, source.resolve(strict=True), work.absolute())
+    # A store capture's worker holds the store's locks until it and its commands exit.
+    oracle.CAPTURE_FDS = tuple(args.lease)
+    run(compiler[0].resolve(), source.resolve(), work.resolve(), args.release, args.invalid, args.warm,
         args.archive, args.out_of_line, args.budget)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f'seam_fixtures: {error}')
