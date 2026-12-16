@@ -37,20 +37,26 @@ pub fn compile(arena: Allocator, io: Io, env: *const std.process.Environ.Map, ou
     const dump = hashes.active;
     if (dump) |s| s.startPackage();
     const d = (try diagnose(arena, io, env, out, path, formatting, release, found, &.{}, c, internals, std_texts)) orelse return null;
-    try hashes.noteChecked(d.diags, d.files);
-    if (d.diags.len == 0) return d;
-    if (release) for (d.diags) |*x| {
-        x.warning = false;
-    };
+    if (d.diags.len == 0) {
+        try hashes.noteChecked(d.diags, d.files);
+        return d;
+    }
     // Check tentative repairs before rendering them. `--fixes` uses the same trials
     // and prints the replay lines after the diagnostics.
     var replay: Io.Writer.Allocating = .init(arena);
     const start = if (fixes) |r| (if (r.time_path != null) cases_time.Sample.start(io, .process_tree) else null) else null;
-    // Trial checks have short-lived tables and are not the module we lower.
-    hashes.active = null;
-    defer hashes.active = dump;
-    const checked = checkFixes(arena, io, env, if (fixes != null) &replay.writer else null, path, release, d, internals, std_texts, found.*);
+    const checked = trial: {
+        // Trial checks have short-lived tables and are not the module we lower.
+        hashes.active = null;
+        defer hashes.active = dump;
+        break :trial checkFixes(arena, io, env, if (fixes != null) &replay.writer else null, path, release, d, internals, std_texts, found.*);
+    };
     if (start) |sample| cases_time.emit(io, fixes.?.time_path.?, sample.elapsed(io));
+    // Record the edits that survived their trials, not the rejected proposals.
+    try hashes.noteChecked(d.diags, d.files);
+    if (release) for (d.diags) |*x| {
+        x.warning = false;
+    };
     try diag.render(out, d.diags);
     checked catch |err| {
         if (err == error.WriteFailed or fixes == null) return err;

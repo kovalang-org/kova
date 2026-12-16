@@ -587,13 +587,34 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         checking.emit = false;
         checking.export_facts = false;
         checking.std_link = &.{};
-        // The fast check can stop before a body with a pending insertion.
-        // Keep collecting for the dump; Typed deduplicates by source and offset.
-        const own = try reparsed(arena, units, declared, rechecked or dumping, found.selection);
+        // Collecting local types affects diagnostics and fix admission. The
+        // dump observes this retry; only a fix trial needs its insertions.
+        const own = try reparsed(arena, units, declared, rechecked, found.selection);
         _ = try checker.check(arena, own, std_modules, &diags, checking, library);
         // The check for errors would hide the error the first check found, so a debug build stops.
         if (std.debug.runtime_safety and !std_erred and !checker.hasError(diags.items.items[before.len..]))
             @panic("a build has an error its check for errors doesn't find, and none in `std`'s own source");
+
+        // An error can stop the fast check before a body with a pending
+        // insertion. Recover those candidates without changing the retry's
+        // diagnostics or the keys and audit results of either ordinary check.
+        if (dumping and !rechecked and for (units) |unit| {
+            if (unit.typed != null) break true;
+        } else false) {
+            const saved = hashes.active;
+            hashes.active = null;
+            defer hashes.active = saved;
+            const instances = @import("../instances.zig");
+            const census = instances.census;
+            instances.census = null;
+            defer instances.census = census;
+            var probe = checking;
+            probe.facts_census = null;
+            var ignored: diag.List = .{ .arena = arena };
+            try ignored.items.appendSlice(arena, before);
+            const typed_units = try reparsed(arena, units, declared, true, found.selection);
+            _ = try checker.check(arena, typed_units, std_modules, &ignored, probe, library);
+        }
     }
     if (dumping) for (try typed.edits(arena)) |e| try hashes.noteTyped(e.src, e.pieces);
     // A mark or instance can expose some library errors without finding all
