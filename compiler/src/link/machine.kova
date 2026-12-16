@@ -1,0 +1,191 @@
+//! What a written executable is built for: a target and the C library it
+//! links, and the binding policy that follows from them. Nothing here depends
+//! on the compiler's host.
+
+import std
+import kova_selfhost::abi
+import kova_selfhost::target
+
+pub struct Machine implements std::Equality {
+    pub target: target::Target,
+    pub libc: target::Libc,
+}
+
+/// A written static executable with musl.
+pub const X86_64_LINUX_MUSL: Machine = Machine{
+    target: target::LINUX_X86_64,
+    libc: target::Libc.Musl,
+}
+pub const ARM64_LINUX_MUSL: Machine = Machine{
+    target: target::LINUX_ARM64,
+    libc: target::Libc.Musl,
+}
+
+/// What a synthetic symbol a file policy defines stands for: where the init
+/// and fini arrays and the PC table's rows start and end, and the file's
+/// headers, at the start of its first segment. In the existing order.
+pub enum Boundary implements std::Equality {
+    InitStart,
+    InitEnd,
+    FiniStart,
+    FiniEnd,
+    PcStart,
+    PcEnd,
+    Header,
+}
+
+pub const BOUNDARIES: [7]Boundary = [
+    Boundary.InitStart,
+    Boundary.InitEnd,
+    Boundary.FiniStart,
+    Boundary.FiniEnd,
+    Boundary.PcStart,
+    Boundary.PcEnd,
+    Boundary.Header,
+]
+
+pub fn (b: Boundary).index() usize {
+    match b {
+        Boundary.InitStart => return 0
+        Boundary.InitEnd => return 1
+        Boundary.FiniStart => return 2
+        Boundary.FiniEnd => return 3
+        Boundary.PcStart => return 4
+        Boundary.PcEnd => return 5
+        Boundary.Header => return 6
+    }
+}
+
+pub fn (b: Boundary).text() String {
+    match b {
+        Boundary.InitStart => return "init_start"
+        Boundary.InitEnd => return "init_end"
+        Boundary.FiniStart => return "fini_start"
+        Boundary.FiniEnd => return "fini_end"
+        Boundary.PcStart => return "pc_start"
+        Boundary.PcEnd => return "pc_end"
+        Boundary.Header => return "header"
+    }
+}
+
+/// A name a file policy defines before any input: its scope, spelling and
+/// value.
+pub struct Synthetic {
+    pub scope: String,
+    pub spelling: String,
+    pub value: Value,
+}
+
+/// The scope of a symbol name that isn't a C name, in a Mach-O input.
+pub const MACHO_SCOPE: String = "Mach-O"
+
+/// Whether a link keeps only what its entry reaches.
+pub fn (m: Machine).gc() bool {
+    return m.libc != target::Libc.Gnu
+}
+
+/// Whether thread-local storage is laid out in the image itself.
+pub fn (m: Machine).static_tls() bool {
+    return m.libc != target::Libc.Gnu
+}
+
+/// Whether binding moves the hosted spellings of a name (the runtime's, a
+/// std module's C) into the C scope, where static definitions bind them.
+pub fn (m: Machine).renames(scope: []u8) bool {
+    if m.libc == target::Libc.Gnu {
+        return false
+    }
+    let s = String.over(scope)
+    return s == "runtime" || s.starts_with("std-c:")
+}
+
+/// Whether the system's shared library may define a name no input does,
+/// where a writer imports one: a C name, but not the runtime's or std's.
+pub fn (m: Machine).importable(scope: []u8, spelling: []u8) bool {
+    if m.libc != target::Libc.System {
+        return false
+    }
+    return String.over(scope) == "C" && !String.over(spelling).starts_with("kova_")
+}
+
+/// The names this machine's file policy defines before any input.
+pub fn (m: Machine).synthetic() List<Synthetic> {
+    var out = List<Synthetic>.new()
+    match m.libc {
+        target::Libc.Gnu => {}
+        target::Libc.Musl => {
+            // musl crt1's weak _DYNAMIC tests for zero in a static image.
+            out->push(
+                Synthetic{ scope: "C", spelling: "_DYNAMIC", value: Value.Absolute{ value: 0 } },
+            )
+            out->push(boundary("__init_array_start", Boundary.InitStart))
+            out->push(boundary("__init_array_end", Boundary.InitEnd))
+            out->push(boundary("__fini_array_start", Boundary.FiniStart))
+            out->push(boundary("__fini_array_end", Boundary.FiniEnd))
+            // The development PC table's rows, as the system linker bounds an
+            // output section named as a C identifier.
+            out->push(boundary("__start_kova_pc", Boundary.PcStart))
+            out->push(boundary("__stop_kova_pc", Boundary.PcEnd))
+        }
+        target::Libc.System => {
+            out->push(
+                Synthetic{
+                    scope: MACHO_SCOPE,
+                    spelling: "section$start$__TEXT$__kova_pc",
+                    value: Value.Synthetic{ boundary: Boundary.PcStart },
+                },
+            )
+            out->push(
+                Synthetic{
+                    scope: MACHO_SCOPE,
+                    spelling: "section$end$__TEXT$__kova_pc",
+                    value: Value.Synthetic{ boundary: Boundary.PcEnd },
+                },
+            )
+            // The image's own header, as Apple's linker defines it.
+            out->push(boundary("__dso_handle", Boundary.Header))
+        }
+    }
+    return out
+}
+
+fn boundary(spelling: String, b: Boundary) Synthetic {
+    return Synthetic{
+        scope: "C",
+        spelling: spelling.clone(),
+        value: Value.Synthetic{ boundary: b },
+    }
+}
+
+/// The fixup that stores a symbol's absolute address in a pointer-sized slot.
+pub fn (m: Machine).pointer_fixup() u16 {
+    if m.target.arch == target::Arch.Arm64 {
+        return abi::ArmFixup.Abs64.tag()
+    }
+    return abi::X86Fixup.Abs64.tag()
+}
+
+/// The width of a fixup's field in a written file, or null for a kind a
+/// file doesn't encode.
+pub fn (m: Machine).field_width(kind: u16) ?u64 {
+    return kind_width(m.target.arch == target::Arch.Arm64, kind)
+}
+
+fn kind_width(arm64: bool, kind: u16) ?u64 {
+    if arm64 {
+        let k: ?abi::ArmFixup = abi::ArmFixup.from_tag(kind)
+        if k == null {
+            return null
+        }
+        return u64(k.file_width())
+    }
+    let k: ?abi::X86Fixup = abi::X86Fixup.from_tag(kind)
+    if k == null {
+        return null
+    }
+    let width: ?usize = k.file_width()
+    if width == null {
+        return null
+    }
+    return u64(width)
+}

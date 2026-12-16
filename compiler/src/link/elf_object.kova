@@ -1,0 +1,707 @@
+//! Reader for the ELF64 little-endian x86-64 and arm64 relocatable files in
+//! the pinned bundles. File-format numbers and tables stop here; binding
+//! sees image rows and their metadata. Section bytes and names stay where
+//! they are in the source; only an instruction rewritten to drop a GOT load
+//! is copied.
+
+import std::math
+import kova_selfhost::abi
+import kova_selfhost::image
+
+struct Shdr {
+    name: u32,
+    kind: u32,
+    flags: u64,
+    offset: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    alignment: u64,
+    entsize: u64,
+}
+
+/// A symbol table entry.
+struct Sym {
+    name: u32,
+    bind: u8,
+    kind: u8,
+    shndx: u16,
+    value: u64,
+    size: u64,
+}
+
+const MACHINE_X86_64: u16 = 62
+const MACHINE_AARCH64: u16 = 183
+
+fn le16(b: []u8, at: usize) u16 {
+    return u16.from_little_endian(b[at..<(at + 2)])
+}
+
+fn le32(b: []u8, at: usize) u32 {
+    return u32.from_little_endian(b[at..<(at + 4)])
+}
+
+fn le64(b: []u8, at: usize) u64 {
+    return u64.from_little_endian(b[at..<(at + 8)])
+}
+
+/// The offset of `size` bytes at `off` of `file`, both checked against it.
+fn block(file: []u8, off: u64, size: u64) usize!LinkError {
+    if off > u64(file.len()) || size > u64(file.len()) - off {
+        return LinkError.InvalidObject
+    }
+    return usize(off)
+}
+
+/// The end of the name at `off` of the string table at `table`.
+fn string_end(file: []u8, table: usize, table_len: usize, off: u32) usize!LinkError {
+    if usize(off) >= table_len {
+        return LinkError.InvalidObject
+    }
+    for i in (table + usize(off))..<(table + table_len) {
+        if file[i] == 0 {
+            return i
+        }
+    }
+    return LinkError.InvalidObject
+}
+
+/// What `read` reads of a relocatable object before any row: its section
+/// headers and its symbol table, each offset and count checked.
+struct Parsed {
+    machine: u16,
+    headers: List<Shdr>,
+    /// The section names' section, `e_shstrndx`.
+    shstrndx: usize,
+    /// The symbol table's section, null for an object without one.
+    symtab: ?usize,
+    symbols: List<Sym>,
+    strings: usize,
+    strings_len: usize,
+}
+
+fn parse(file: []u8) Parsed!LinkError {
+    if file.len() < 64 {
+        return LinkError.InvalidObject
+    }
+    let h: []u8 = file[0..<64]
+    let magic: [7]u8 = [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]
+    if (
+        h[0..<7] != magic
+        || le16(h, 16) != 1
+        || le32(h, 20) != 1
+        || le16(h, 52) != 64
+        || le16(h, 58) != 64
+    ) {
+        return LinkError.InvalidObject
+    }
+    let shoff: u64 = le64(h, 40)
+    // An object of more sections than `e_shnum` holds has 0 there and its
+    // count in the first section's `sh_size`; of a section names' index past
+    // `e_shstrndx`, `SHN_XINDEX` there and the index in its `sh_link`.
+    var count = u64(le16(h, 60))
+    if count == 0 && shoff != 0 {
+        let first: usize = try block(file, shoff, 64)
+        count = le64(file, first + 32)
+    }
+    if count > u64(file.len() / 64) {
+        return LinkError.InvalidObject
+    }
+    let raw: usize = try block(file, shoff, count * 64)
+    var headers = List<Shdr>.new()
+    headers->reserve(usize(count))
+    for i in 0..<usize(count) {
+        let at: usize = raw + i * 64
+        headers->push(
+            Shdr{
+                name: le32(file, at),
+                kind: le32(file, at + 4),
+                flags: le64(file, at + 8),
+                offset: le64(file, at + 24),
+                size: le64(file, at + 32),
+                link: le32(file, at + 40),
+                info: le32(file, at + 44),
+                alignment: le64(file, at + 48),
+                entsize: le64(file, at + 56),
+            },
+        )
+    }
+    var shstrndx = usize(le16(h, 62))
+    if le16(h, 62) == 0xffff && headers.len() != 0 {
+        shstrndx = usize(headers[0].link)
+    }
+    var symtab: ?usize = null
+    for i in 1..<headers.len() {
+        if headers[i].kind == 2 {
+            // One per object, as the ELF specification allows.
+            if symtab != null {
+                return LinkError.UnsupportedObject
+            }
+            symtab = i
+        }
+    }
+    var parsed = Parsed{
+        machine: le16(h, 18),
+        headers: own headers,
+        shstrndx: shstrndx,
+        symtab: symtab,
+        symbols: List<Sym>.new(),
+        strings: 0,
+        strings_len: 0,
+    }
+    if symtab == null {
+        return parsed
+    }
+    let st: Shdr = parsed.headers[symtab]
+    if (
+        usize(st.link) >= parsed.headers.len()
+        || parsed.headers[usize(st.link)].kind != 3
+        || st.entsize != 24
+        || st.size % 24 != 0
+    ) {
+        return LinkError.InvalidObject
+    }
+    let strtab: Shdr = parsed.headers[usize(st.link)]
+    parsed.strings = try block(file, strtab.offset, strtab.size)
+    parsed.strings_len = usize(strtab.size)
+    let raw_symbols: usize = try block(file, st.offset, st.size)
+    let n = usize(st.size / 24)
+    parsed.symbols->reserve(n)
+    for i in 0..<n {
+        let at: usize = raw_symbols + i * 24
+        parsed.symbols->push(
+            Sym{
+                name: le32(file, at),
+                bind: file[at + 4] >> 4,
+                kind: file[at + 4] & 15,
+                shndx: le16(file, at + 6),
+                value: le64(file, at + 8),
+                size: le64(file, at + 16),
+            },
+        )
+    }
+    return parsed
+}
+
+/// An array section's kind and priority, from its type and name.
+fn array_of(kind: u32) ?ArrayKind {
+    match kind {
+        14 => return ArrayKind.Init
+        15 => return ArrayKind.Fini
+        _ => return null
+    }
+}
+
+/// The priority a name such as `.init_array.101` gives, or null for one
+/// with no dot after its first byte.
+fn priority_of(name: []u8) ?u16!LinkError {
+    var dot: ?usize = null
+    for i in 0..<name.len() {
+        if name[i] == 46 {
+            dot = i
+        }
+    }
+    if dot == null || dot == 0 {
+        return null
+    }
+    let p: ?u16 = u16.parse(String.over(name[(dot + 1)..]))
+    if p == null {
+        return LinkError.UnsupportedObject
+    }
+    return p
+}
+
+/// The image fixup kind of a relocation, null for `NONE`; an error for one
+/// the writer doesn't encode.
+fn relocation(machine: u16, kind: u32) ?u16!abi::RelocationError {
+    if machine == MACHINE_AARCH64 {
+        let k: ?abi::ArmFixup = try abi::ArmFixup.from_elf(kind)
+        if k == null {
+            return null
+        }
+        return k.tag()
+    }
+    match kind {
+        0 => return null  // NONE
+        1 => return abi::X86Fixup.Abs64.tag()
+        // PC32, PLT32: resolved to a direct address in a static link
+        2, 4 => return abi::X86Fixup.Rel32.tag()
+        10 => return abi::X86Fixup.Abs32.tag()
+        11 => return abi::X86Fixup.Abs32Signed.tag()
+        // TPOFF32; GOTTPOFF, only the checked MOV relaxation below
+        22, 23 => return abi::X86Fixup.ThreadPointer32.tag()
+        _ => return abi::RelocationError.Unsupported
+    }
+}
+
+/// `R_X86_64_GOTPCREL`, or `x86_64 relocation <n>` for a number neither
+/// machine names.
+fn relocation_name(machine: u16, kind: u32) String {
+    if machine == MACHINE_X86_64 {
+        let name: ?String = x86_64_relocation_name(kind)
+        if name != null {
+            return name
+        }
+        return "x86_64 relocation ${kind}"
+    }
+    let name: ?String = aarch64_relocation_name(kind)
+    if name != null {
+        return name
+    }
+    return "aarch64 relocation ${kind}"
+}
+
+/// Resolve an initial-exec TLS offset without a GOT: rewrite RIP-relative
+/// REX.W+8B /r to register REX.W+C7 /0 with a sign-extended immediate. Both
+/// encodings occupy seven bytes.
+fn relax_tls_mov(inst: mut []u8) !LinkError {
+    if (inst[0] != 0x48 && inst[0] != 0x4c) || inst[1] != 0x8b || (inst[2] & 0xc7) != 0x05 {
+        return LinkError.UnsupportedObject
+    }
+    let reg: u8 = (inst[2] >> 3) & 7
+    inst[0] = 0x48 | ((inst[0] >> 2) & 1)
+    inst[1] = 0xc7
+    inst[2] = 0xc0 | reg
+}
+
+/// A section's bytes rewritten where an instruction stops loading a GOT slot.
+struct Rewrite {
+    section: u32,
+    bytes: List<u8>,
+}
+
+/// One object's rows before they join its source: spans name the source's
+/// bytes, except the rewritten sections', which join it with them.
+struct ElfRows {
+    sections: List<image::Section> = List<image::Section>.new(),
+    section_metas: List<SectionMeta> = List<SectionMeta>.new(),
+    symbols: List<image::Symbol> = List<image::Symbol>.new(),
+    symbol_metas: List<SymbolMeta> = List<SymbolMeta>.new(),
+    fixups: List<image::Fixup> = List<image::Fixup>.new(),
+    groups: List<image::Span> = List<image::Span>.new(),
+    rewrites: List<Rewrite> = List<Rewrite>.new(),
+    refused: ?String = null,
+}
+
+/// Reads the object of `size` bytes at `base` of `source`, whose `c_scope`
+/// spells `C`, and appends it as the source's next fragment.
+pub fn (l: mut Link)->read_elf(
+    source: u32,
+    c_scope: image::Span,
+    base: usize,
+    size: usize,
+) u32!LinkError {
+    let pool: []u8 = l.sources[usize(source)].packet.pool()
+    var rows: ElfRows = try elf_rows(pool[base..<(base + size)], base, c_scope)
+    let src: mut Source = mut l.sources[usize(source)]
+    for rw in rows.rewrites {
+        let made: image::Span!image::WireError = src.packet->append_bytes(rw.bytes)
+        if made.error != null {
+            return LinkError.InvalidObject
+        }
+        rows.sections[usize(rw.section)].bytes = made
+    }
+    let refused: ?image::Span
+    if rows.refused != null {
+        let made: image::Span!image::WireError = src.packet->append_bytes(rows.refused)
+        if made.error != null {
+            return LinkError.InvalidObject
+        }
+        refused = made
+    } else {
+        refused = null
+    }
+    let inlined = List<[32]u8>.new()
+    let added: u32!image::WireError = src.packet.rows->append_fragment(
+        rows.sections,
+        rows.symbols,
+        rows.fixups,
+        inlined,
+        false,
+    )
+    if added.error != null {
+        return LinkError.InvalidObject
+    }
+    src->push_meta(rows.section_metas, rows.symbol_metas, rows.groups, refused)
+    return added
+}
+
+fn elf_rows(file: []u8, base: usize, c_scope: image::Span) ElfRows!LinkError {
+    let parsed: Parsed = try parse(file)
+    let machine: u16 = parsed.machine
+    if machine != MACHINE_X86_64 && machine != MACHINE_AARCH64 {
+        return LinkError.InvalidObject
+    }
+    let headers: []Shdr = parsed.headers
+    let count: usize = headers.len()
+    let shstr: usize = parsed.shstrndx
+    // Past `SHN_LORESERVE` a symbol's section is in `SHT_SYMTAB_SHNDX`, which
+    // isn't read.
+    if count == 0 || count >= 0xff00 || shstr == 0 || shstr >= count {
+        return LinkError.UnsupportedObject
+    }
+    if headers[shstr].kind != 3 {
+        return LinkError.InvalidObject
+    }
+    let shnames: usize = try block(file, headers[shstr].offset, headers[shstr].size)
+    let shnames_len = usize(headers[shstr].size)
+    var by_index = List<u32>.filled(count, u32.MAX)
+    var out = ElfRows{ .. }
+    for i in 1..<count {
+        let h: Shdr = headers[i]
+        if (h.flags & 2) == 0 {
+            continue  // SHF_ALLOC
+        }
+        match h.kind {
+            1, 8, 14, 15 => {}  // PROGBITS, NOBITS, arrays
+            0x70000001 => {
+                // X86_64_UNWIND
+                if machine != MACHINE_X86_64 {
+                    return LinkError.UnsupportedObject
+                }
+            }
+            _ => return LinkError.UnsupportedObject
+        }
+        let w: bool = (h.flags & 1) != 0
+        let x: bool = (h.flags & 4) != 0
+        let tls: bool = (h.flags & 0x400) != 0
+        if (w && x) || (tls && !w) || (h.flags & 0x800) != 0 {
+            return LinkError.UnsupportedObject
+        }
+        var alignment: u64 = h.alignment
+        if alignment == 0 {
+            alignment = 1
+        }
+        if (alignment & (alignment - 1)) != 0 {
+            return LinkError.InvalidObject
+        }
+        var log: u8 = 0
+        for (u64(1) << u64(log)) < alignment {
+            log += 1
+        }
+        by_index[i] = u32(out.sections.len())
+        let permissions: image::Permissions
+        if x {
+            permissions = image::Permissions.Code
+        } else if w {
+            permissions = image::Permissions.Writable
+        } else {
+            permissions = image::Permissions.ReadOnly
+        }
+        var bytes = image::Span{ .. }
+        var zero_fill: u64 = 0
+        if h.kind == 8 {
+            zero_fill = h.size
+        } else {
+            let at: usize = try block(file, h.offset, h.size)
+            bytes = span(base + at, usize(h.size))
+        }
+        let storage: image::Storage
+        if tls {
+            storage = image::Storage.ThreadLocal
+        } else {
+            storage = image::Storage.Ordinary
+        }
+        out.sections->push(
+            image::Section{
+                permissions: permissions,
+                alignment_log: log,
+                bytes: bytes,
+                zero_fill: zero_fill,
+                storage: storage,
+                ..
+            },
+        )
+        let name_end: usize = try string_end(file, shnames, shnames_len, h.name)
+        let name: []u8 = file[(shnames + usize(h.name))..<name_end]
+        let array: ?ArrayKind = array_of(h.kind)
+        let priority: ?u16
+        if array != null {
+            priority = try priority_of(name)
+            if !w || tls || h.size % 8 != 0 {
+                return LinkError.InvalidObject
+            }
+        } else {
+            priority = null
+        }
+        let string_unit: ?u32
+        // SHF_MERGE | SHF_STRINGS
+        if h.kind == 1 && (h.flags & 0x30) == 0x30 {
+            string_unit = u32.checked(h.entsize)
+        } else {
+            string_unit = null
+        }
+        out.section_metas->push(
+            SectionMeta{ array: array, priority: priority, string_unit: string_unit, .. },
+        )
+    }
+    if parsed.symtab == null {
+        return LinkError.InvalidObject
+    }
+    let sym_index: usize = parsed.symtab
+    try out->symbols_of(file, base, c_scope, parsed, by_index)
+    try out->relocations(file, base, machine, parsed, by_index, sym_index)
+    return out
+}
+
+fn (out: mut ElfRows)->symbols_of(
+    file: []u8,
+    base: usize,
+    c_scope: image::Span,
+    parsed: Parsed,
+    by_index: []u32,
+) !LinkError {
+    let count: usize = parsed.headers.len()
+    out.symbols->reserve(parsed.symbols.len())
+    out.symbol_metas->reserve(parsed.symbols.len())
+    for i, s in parsed.symbols {
+        let end: usize = try string_end(file, parsed.strings, parsed.strings_len, s.name)
+        let start: usize = parsed.strings + usize(s.name)
+        let spelling: []u8 = file[start..<end]
+        let name = image::Name{
+            scope: c_scope,
+            spelling: span(base + start, end - start),
+            hash: image::spelling_hash(spelling),
+        }
+        // IFUNC, COMMON
+        if s.bind > 2 || s.kind == 10 || s.shndx == 0xfff2 {
+            return LinkError.UnsupportedObject
+        }
+        let value: ?usize = usize.checked(s.value)
+        let size: ?usize = usize.checked(s.size)
+        if value == null || size == null {
+            return LinkError.InvalidObject
+        }
+        var storage = image::Storage.Ordinary
+        if s.kind == 6 {
+            storage = image::Storage.ThreadLocal
+        }
+        var linkage: image::Linkage = image::Linkage.Imported{ name: name }
+        var debug: ?DebugKind = null
+        match s.kind {
+            0 => debug = DebugKind.Unspecified
+            1 => debug = DebugKind.Object
+            2 => debug = DebugKind.Function
+            6 => debug = DebugKind.Tls
+            _ => {}
+        }
+        if spelling.len() == 0 {
+            debug = null
+        }
+        var meta = SymbolMeta{ weak: s.bind == 2, debug: debug, debug_name: name.spelling, .. }
+        match s.shndx {
+            0 => {
+                // UNDEF
+                if s.bind == 0 && i != 0 {
+                    return LinkError.InvalidObject
+                }
+                if i == 0 {
+                    meta.value = SymbolValue.Absolute{ value: 0 }
+                }
+            }
+            0xfff1 => meta.value = SymbolValue.Absolute{ value: s.value }  // ABS
+            _ => {
+                if usize(s.shndx) >= count {
+                    return LinkError.InvalidObject
+                }
+                let index: u32 = by_index[usize(s.shndx)]
+                if index != u32.MAX {
+                    let r = image::Range{ section: index, offset: s.value, size: s.size }
+                    // Includes local section symbols for TLS.
+                    storage = out.sections[usize(index)].storage
+                    if s.bind == 0 {
+                        linkage = image::Linkage.Local{ range: r }
+                    } else {
+                        linkage = image::Linkage.Global{
+                            definition: image::Definition{ name: name, range: r },
+                        }
+                    }
+                } else {
+                    meta.value = SymbolValue.Omitted
+                }
+            }
+        }
+        // Local non-section symbols have no linker-namespace name.
+        if s.bind == 0 {
+            match linkage {
+                image::Linkage.Imported => {
+                    linkage = image::Linkage.Imported{
+                        name: image::Name{
+                            scope: c_scope,
+                            spelling: image::Span{ .. },
+                            hash: image::spelling_hash(file[0..<0]),
+                        },
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.symbols->push(image::Symbol{ linkage: linkage, storage: storage, .. })
+        out.symbol_metas->push(meta)
+    }
+}
+
+fn (out: mut ElfRows)->relocations(
+    file: []u8,
+    base: usize,
+    machine: u16,
+    parsed: Parsed,
+    by_index: []u32,
+    sym_index: usize,
+) !LinkError {
+    let headers: []Shdr = parsed.headers
+    let count: usize = headers.len()
+    var rewritten = List<u32>.filled(out.sections.len(), u32.MAX)
+    for h in headers {
+        match h.kind {
+            4, 9 => {
+                // RELA or REL; ignore non-allocated targets, including debug
+                // relocations.
+                if usize(h.info) >= count {
+                    return LinkError.InvalidObject
+                }
+                let dest: u32 = by_index[usize(h.info)]
+                if dest == u32.MAX {
+                    continue
+                }
+                if h.kind == 9 {
+                    return LinkError.UnsupportedObject
+                }
+                if usize(h.link) != sym_index || h.entsize != 24 || h.size % 24 != 0 {
+                    return LinkError.InvalidObject
+                }
+                let entries: usize = try block(file, h.offset, h.size)
+                var off: usize = 0
+                for off < usize(h.size) {
+                    let r: usize = entries + off
+                    off += 24
+                    let typ: u32 = le32(file, r + 8)
+                    let tagged: ?u16!abi::RelocationError = relocation(machine, typ)
+                    if tagged.error != null {
+                        // Refused when the object is linked, by name.
+                        if out.refused == null {
+                            out.refused = relocation_name(machine, typ)
+                        }
+                        continue
+                    }
+                    if tagged == null {
+                        continue
+                    }
+                    let kind: u16 = tagged
+                    let sym: u32 = le32(file, r + 12)
+                    if usize(sym) >= out.symbols.len() {
+                        return LinkError.InvalidObject
+                    }
+                    let offset: u64 = le64(file, r)
+                    let dst: image::Section = out.sections[usize(dest)]
+                    let width: u64 = kind_width(machine == MACHINE_AARCH64, kind) ?? 0
+                    let extent: ?u64 = math::checked_add(u64(dst.bytes.len), dst.zero_fill)
+                    if extent == null || offset > extent || width > extent - offset {
+                        return LinkError.InvalidObject
+                    }
+                    var addend = i64.wrap(le64(file, r + 16))
+                    // An instruction that reads a GOT slot computes its
+                    // address instead: no GOT.
+                    var rewrite_start: u64 = 0
+                    let rewrite_len: u64
+                    if machine == MACHINE_X86_64 && typ == 22 {
+                        rewrite_start = 3  // GOTTPOFF
+                        rewrite_len = 3
+                    } else if machine == MACHINE_AARCH64 && typ == 312 {
+                        rewrite_len = 4  // LD64_GOT_LO12_NC
+                    } else {
+                        rewrite_len = 0
+                    }
+                    if rewrite_len != 0 {
+                        if (
+                            dst.permissions != image::Permissions.Code
+                            || offset < rewrite_start
+                            || offset - rewrite_start + rewrite_len > u64(dst.bytes.len)
+                        ) {
+                            return LinkError.UnsupportedObject
+                        }
+                        if rewritten[usize(dest)] == u32.MAX {
+                            rewritten[usize(dest)] = u32(out.rewrites.len())
+                            let from: usize = usize(dst.bytes.start) - base
+                            out.rewrites->push(
+                                Rewrite{
+                                    section: dest,
+                                    bytes: List<u8>.from(
+                                        file[from..<(from + usize(dst.bytes.len))],
+                                    ),
+                                },
+                            )
+                        }
+                        let rw: mut List<u8> = mut out.rewrites[usize(rewritten[usize(dest)])].bytes
+                        let at = usize(offset - rewrite_start)
+                        if machine == MACHINE_X86_64 {
+                            if addend != -4 {
+                                return LinkError.UnsupportedObject
+                            }
+                            try relax_tls_mov(mut rw[at..<(at + 3)])
+                            addend = 0
+                        } else {
+                            let relaxed: ?u32 = abi::arm_relax_got_load(
+                                u32.from_little_endian(rw[at..<(at + 4)]),
+                            )
+                            if relaxed == null {
+                                return LinkError.UnsupportedObject
+                            }
+                            rw[at..<(at + 4)] = u32.to_little_endian(relaxed)
+                        }
+                    }
+                    out.fixups->push(
+                        image::Fixup{
+                            section: dest,
+                            offset: offset,
+                            symbol: sym,
+                            kind: kind,
+                            addend: addend,
+                        },
+                    )
+                }
+            }
+            17 => {
+                // GROUP
+                if (
+                    usize(h.link) != sym_index
+                    || usize(h.info) >= out.symbols.len()
+                    || h.entsize != 4
+                    || h.size < 8
+                    || h.size % 4 != 0
+                ) {
+                    return LinkError.InvalidObject
+                }
+                let entries: usize = try block(file, h.offset, h.size)
+                if le32(file, entries) != 1 {
+                    return LinkError.UnsupportedObject  // GRP_COMDAT
+                }
+                let name: u32 = parsed.symbols[usize(h.info)].name
+                let end: usize = try string_end(file, parsed.strings, parsed.strings_len, name)
+                let start: usize = parsed.strings + usize(name)
+                if end == start {
+                    return LinkError.InvalidObject
+                }
+                let group = u32(out.groups.len())
+                out.groups->push(span(base + start, end - start))
+                var off: usize = 4
+                for off < usize(h.size) {
+                    let index = usize(le32(file, entries + off))
+                    off += 4
+                    if index == 0 || index >= count || (headers[index].flags & 0x200) == 0 {
+                        return LinkError.InvalidObject
+                    }
+                    let section: u32 = by_index[index]
+                    if section == u32.MAX {
+                        continue
+                    }
+                    if out.section_metas[usize(section)].group != null {
+                        return LinkError.InvalidObject
+                    }
+                    out.section_metas[usize(section)].group = group
+                }
+            }
+            _ => {}
+        }
+    }
+}

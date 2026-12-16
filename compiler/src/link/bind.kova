@@ -1,0 +1,375 @@
+//! Static file binding, with no object-format records or process addresses.
+//! Discovers lazy definitions in archive order, reading only the members it
+//! selects. Local symbols stay object-relative; every public name binds in
+//! one namespace, the machine's policy qualifying it first.
+
+import std
+import std::math
+import kova_selfhost::image
+
+enum Slot {
+    Empty,
+    Defined {
+        value: Value,
+        weak: bool,
+    },
+    Lazy {
+        archive: u32,
+        member: u64,
+    },
+    Needed,
+}
+
+/// An archive member: the archive's place in the link's list and the
+/// member's index key.
+pub struct Candidate implements std::Equality {
+    pub archive: u32,
+    pub member: u64,
+}
+
+/// A bound object: its rows, and where its columns start in the binding's.
+pub struct Member {
+    pub object: ObjectRef,
+    /// Whether each section lost its COMDAT group to an earlier object.
+    discarded: u32,
+    /// Each symbol's qualified name, `NO_NAME` for a local.
+    names: u32,
+}
+
+/// A link's names bound: its objects in order (the archive members it pulled
+/// after the ones it was given) and what each name binds to.
+pub struct Bound {
+    pub objects: List<Member> = List<Member>.new(),
+    discard_flags: List<bool> = List<bool>.new(),
+    symbol_names: List<u32> = List<u32>.new(),
+    pub names: Names = Names{ .. },
+    slots: List<Slot> = List<Slot>.new(),
+    /// The archive members loaded, in order: the objects after the direct ones.
+    pub pulled: List<Candidate> = List<Candidate>.new(),
+    pub generated: u32 = 0,
+    pub direct: u32 = 0,
+    pub archives: u32 = 0,
+}
+
+pub fn (b: Bound).discarded(object: u32, section: u32) bool {
+    return b.discard_flags[usize(b.objects[usize(object)].discarded) + usize(section)]
+}
+
+/// The qualified name of `object`'s symbol, `NO_NAME` for a local.
+pub fn (b: Bound).symbol_name(object: u32, symbol: u32) u32 {
+    return b.symbol_names[usize(b.objects[usize(object)].names) + usize(symbol)]
+}
+
+/// The definition `name` binds to, if any.
+pub fn (b: Bound).definition(name: u32) ?Value {
+    if usize(name) >= b.slots.len() {
+        return null
+    }
+    let slot: Slot = b.slots[usize(name)]
+    match slot {
+        Slot.Defined => return slot.value
+        _ => return null
+    }
+}
+
+/// What a symbol of a bound object binds to.
+pub fn (b: Bound).resolve(l: Link, at: SymbolRef) Value {
+    let m: Member = b.objects[usize(at.object)]
+    let sym: image::Symbol = l.symbols(m.object)[usize(at.symbol)]
+    match sym.linkage {
+        image::Linkage.Local => {
+            if b.discarded(at.object, sym.linkage.range.section) {
+                return Value.Absent
+            }
+            return Value.Section{ at: at }
+        }
+        _ => {}
+    }
+    let prop: SymbolMeta = l.symbol_meta(m.object, at.symbol)
+    let name: u32 = b.symbol_name(at.object, at.symbol)
+    match prop.value {
+        SymbolValue.Omitted => return Value.Absent
+        SymbolValue.Absolute => {
+            if b.names.spelling(name).len() == 0 {
+                return Value.Absolute{ value: prop.value.value }
+            }
+        }
+        SymbolValue.Regular => {}
+    }
+    let found: ?Value = b.definition(name)
+    if found != null {
+        return found
+    }
+    if prop.weak {
+        return Value.WeakZero
+    }
+    return Value.Undefined{ name: name }
+}
+
+/// The name a symbol binds by, before qualifying: none for a local.
+pub fn symbol_name_of(sym: image::Symbol) ?image::Name {
+    match sym.linkage {
+        image::Linkage.Local => return null
+        image::Linkage.Global => return sym.linkage.definition.name
+        image::Linkage.Exported => return sym.linkage.definition.name
+        image::Linkage.Imported => return sym.linkage.name
+    }
+}
+
+struct Cursor {
+    object: u32,
+    symbol: u32 = 0,
+}
+
+struct Binder {
+    machine: Machine,
+    b: Bound = Bound{ .. },
+    /// COMDAT signatures seen, by text.
+    groups: Names = Names{ .. },
+    /// Members pulled, by archive and offset.
+    selected: Map<u64, u32> = Map<u64, u32>.new(),
+    imports: List<Cursor> = List<Cursor>.new(),
+    /// Whether each group of the object being added lost to an earlier one.
+    discard_groups: List<bool> = List<bool>.new(),
+    /// Whether any archive is linked: only then do imports need visiting
+    /// before a live use.
+    archives: bool = false,
+}
+
+/// The ID of `name` (in `l`'s bytes for `o`) as the policy qualifies it.
+fn (s: mut Binder)->qualified(l: Link, o: ObjectRef, name: image::Name) u32 {
+    let scope: []u8 = l.bytes(o, name.scope)
+    let spelling: []u8 = l.bytes(o, name.spelling)
+    if s.machine.renames(scope) {
+        return s->intern("C", spelling)
+    }
+    return s->intern(scope, spelling)
+}
+
+/// The name's ID, with a binding slot.
+fn (s: mut Binder)->intern(scope: []u8, spelling: []u8) u32 {
+    let id: u32 = s.b.names->intern(scope, spelling)
+    for s.b.slots.len() <= usize(id) {
+        s.b.slots->push(Slot.Empty)
+    }
+    return id
+}
+
+fn (s: mut Binder)->define(name: u32, value: Value, weak: bool) !LinkError {
+    let slot: Slot = s.b.slots[usize(name)]
+    match slot {
+        Slot.Defined => {
+            if !slot.weak && !weak {
+                return LinkError.DuplicateSymbol{
+                    scope: String.over(s.b.names.scope(name)).clone(),
+                    spelling: String.over(s.b.names.spelling(name)).clone(),
+                }
+            }
+            if weak {
+                return
+            }
+        }
+        _ => {}
+    }
+    s.b.slots[usize(name)] = Slot.Defined{ value: value, weak: weak }
+}
+
+fn (s: mut Binder)->append(l: Link, o: ObjectRef) !LinkError {
+    let refused: ?image::Span = l.refused(o)
+    if refused != null {
+        return LinkError.UnsupportedRelocation{ name: String.over(l.bytes(o, refused)).clone() }
+    }
+    let sections: []image::Section = l.sections(o)
+    let symbols: []image::Symbol = l.symbols(o)
+    s.discard_groups->clear()
+    for signature in l.groups(o) {
+        let before: usize = s.groups.len()
+        let id: u32 = s.groups->intern("", l.bytes(o, signature))
+        s.discard_groups->push(usize(id) < before)
+    }
+    let fi = u32(s.b.objects.len())
+    let discarded = u32(s.b.discard_flags.len())
+    for si in 0..<sections.len() {
+        let group: ?u32 = l.section_meta(o, u32(si)).group
+        let discard: bool
+        if group == null {
+            discard = false
+        } else if usize(group) >= s.discard_groups.len() {
+            return LinkError.InvalidImage
+        } else {
+            discard = s.discard_groups[usize(group)]
+        }
+        s.b.discard_flags->push(discard)
+    }
+    let names = u32(s.b.symbol_names.len())
+    for sym in symbols {
+        let name: ?image::Name = symbol_name_of(sym)
+        if name == null {
+            s.b.symbol_names->push(NO_NAME)
+        } else {
+            s.b.symbol_names->push(s->qualified(l, o, name))
+        }
+    }
+    s.b.objects->push(Member{ object: o, discarded: discarded, names: names })
+    for si, sym in symbols {
+        let range: ?image::Range = sym.range()
+        if range != null {
+            if usize(range.section) >= sections.len() {
+                return LinkError.InvalidImage
+            }
+            if s.b.discard_flags[usize(discarded) + usize(range.section)] {
+                continue
+            }
+            let section: image::Section = sections[usize(range.section)]
+            let size: ?u64 = math::checked_add(u64(section.bytes.len), section.zero_fill)
+            if (
+                size == null
+                || range.offset > size
+                || range.size > size - range.offset
+                || sym.storage != section.storage
+            ) {
+                return LinkError.InvalidImage
+            }
+        }
+        let name: u32 = s.b.symbol_names[usize(names) + si]
+        if name == NO_NAME || s.b.names.spelling(name).len() == 0 {
+            continue
+        }
+        let value: Value
+        let prop: SymbolMeta = l.symbol_meta(o, u32(si))
+        match prop.value {
+            SymbolValue.Absolute => value = Value.Absolute{ value: prop.value.value }
+            SymbolValue.Omitted => continue
+            SymbolValue.Regular => {
+                if range == null {
+                    continue
+                }
+                value = Value.Section{ at: SymbolRef{ object: fi, symbol: u32(si) } }
+            }
+        }
+        try s->define(name, value, prop.weak)
+    }
+    for r in l.fixups(o) {
+        if usize(r.section) >= sections.len() || usize(r.symbol) >= symbols.len() {
+            return LinkError.InvalidImage
+        }
+    }
+    if s.archives {
+        s.imports->push(Cursor{ object: fi, .. })
+    }
+}
+
+fn (s: mut Binder)->extract(l: mut Link, c: Candidate) !LinkError {
+    // Past any archive a source holds, and past the key's member bits.
+    if c.member > u64(u32.MAX) {
+        return LinkError.InvalidObject
+    }
+    let key: u64 = (u64(c.archive) << 48) | c.member
+    if s.selected.contains(key) {
+        return
+    }
+    s.selected->put(key, u32(s.b.pulled.len()))
+    s.b.pulled->push(c)
+    let fragment: u32 = try l->read_member(c.archive, c.member)
+    let source: u32 = l.archives[usize(c.archive)].source
+    try s->append(l, ObjectRef{ source: source, fragment: fragment })
+}
+
+/// Installs an object's definitions first, then visits its undefined
+/// symbols in symbol-table order, resolving backward pulls depth-first before
+/// the next import (and before discovering later archive members).
+fn (s: mut Binder)->resolve_imports(l: mut Link) !LinkError {
+    for s.imports.len() != 0 {
+        let top: usize = s.imports.len() - 1
+        let cursor: Cursor = s.imports[top]
+        let o: ObjectRef = s.b.objects[usize(cursor.object)].object
+        let symbols: []image::Symbol = l.symbols(o)
+        if usize(cursor.symbol) == symbols.len() {
+            s.imports->pop()
+            continue
+        }
+        let sym: image::Symbol = symbols[usize(cursor.symbol)]
+        s.imports[top].symbol += 1
+        let prop: SymbolMeta = l.symbol_meta(o, cursor.symbol)
+        var imported = false
+        match sym.linkage {
+            image::Linkage.Imported => imported = true
+            _ => {}
+        }
+        if !imported || prop.value != SymbolValue.Regular || prop.weak {
+            continue
+        }
+        let name: u32 = s.b.symbol_name(cursor.object, cursor.symbol)
+        let slot: Slot = s.b.slots[usize(name)]
+        match slot {
+            Slot.Empty => s.b.slots[usize(name)] = Slot.Needed
+            Slot.Lazy => {
+                let c = Candidate{ archive: slot.archive, member: slot.member }
+                s.b.slots[usize(name)] = Slot.Needed
+                try s->extract(mut l, c)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Binds `l`'s objects and pulls the archive members they need. A missing
+/// strong name is an issue only if a fixup that survives layout names it.
+pub fn (l: mut Link)->bind(rows: mut Placement) Bound!LinkError {
+    var s = Binder{ machine: l.machine, archives: l.archives.len() != 0, .. }
+    s.b.generated = l.generated
+    s.b.direct = u32(l.inputs.len()) - l.generated
+    s.b.archives = u32(l.archives.len())
+    for synthetic in l.machine.synthetic() {
+        let name: u32 = s->intern(synthetic.scope, synthetic.spelling)
+        try s->define(name, synthetic.value, false)
+    }
+    for i in 0..<l.inputs.len() {
+        let o: ObjectRef = l.inputs[i]
+        try s->append(l, o)
+        try s->resolve_imports(mut l)
+    }
+    for ai in 0..<l.archives.len() {
+        let count: usize = l.archives[ai].index.len()
+        var i: usize = 0
+        for i < count {
+            let member: u64 = l.archives[ai].index[i].member
+            let c = Candidate{ archive: u32(ai), member: member }
+            for i < count && l.archives[ai].index[i].member == member {
+                let entry: IndexEntry = l.archives[ai].index[i]
+                i += 1
+                let source: u32 = l.archives[ai].source
+                let scope: String
+                if entry.c_name {
+                    scope = "C"
+                } else {
+                    scope = MACHO_SCOPE
+                }
+                let name: u32 = s->intern(
+                    scope,
+                    l.sources[usize(source)].packet.bytes(entry.spelling),
+                )
+                let slot: Slot = s.b.slots[usize(name)]
+                var pull = false
+                match slot {
+                    Slot.Empty => {
+                        s.b.slots[usize(name)] = Slot.Lazy{ archive: u32(ai), member: member }
+                    }
+                    Slot.Needed => pull = true
+                    _ => {}
+                }
+                if pull {
+                    try s->extract(mut l, c)
+                    try s->resolve_imports(mut l)
+                    // The loaded object has published all its definitions.
+                    for i < count && l.archives[ai].index[i].member == member {
+                        i += 1
+                    }
+                    break
+                }
+            }
+        }
+    }
+    rows->bound(s.b)
+    return s.b
+}

@@ -1,0 +1,361 @@
+//! An archive's symbol index, for the static linker: GNU's (`/`, big-endian
+//! offsets, ELF members), as the pinned Linux bundles are written, or BSD's
+//! (`__.SYMDEF`, little-endian, Mach-O members), as `ranlib` and Zig's
+//! archiver write them for macOS. Members are read lazily, by offset;
+//! filenames (including long ones) are immaterial.
+
+import std
+import std::math
+import kova_selfhost::image
+
+/// A name in an archive's index, in the archive's bytes, and the offset of
+/// the member that defines it.
+pub struct IndexEntry {
+    /// A C name; else Mach-O's own scope.
+    pub c_name: bool,
+    pub spelling: image::Span,
+    pub member: u64,
+}
+
+pub struct Archive {
+    pub source: u32,
+    /// Whether members are ELF objects (a GNU index); else Mach-O.
+    pub elf: bool,
+    /// Grouped in physical member order.
+    pub index: List<IndexEntry>,
+    /// The archive's own bytes, the start of its source's pool: what the
+    /// reader appends past them (a scope, rewritten code) is no member.
+    len: usize,
+    /// The bytes `C` in the source, a scope for every C name a member
+    /// defines or imports; made on the first member read.
+    c_scope: ?image::Span = null,
+}
+
+/// A member: its name and its body, as offsets in the archive.
+pub struct ArMember implements std::Equality {
+    pub name_start: usize,
+    pub name_len: usize,
+    pub body: usize,
+    pub size: usize,
+}
+
+const ARCH_MAGIC: String = "!<arch>\n"
+
+fn trim_spaces(field: []u8) []u8 in field {
+    var end: usize = field.len()
+    for end > 0 && field[end - 1] == 32 {
+        end -= 1
+    }
+    return field[0..<end]
+}
+
+fn decimal(text: []u8) ?usize {
+    if text.len() == 0 {
+        return null
+    }
+    var n: usize = 0
+    for b in text {
+        if b < 48 || b > 57 {
+            return null
+        }
+        let tens: ?usize = math::checked_mul(n, 10)
+        if tens == null {
+            return null
+        }
+        let next: ?usize = math::checked_add(tens, usize(b - 48))
+        if next == null {
+            return null
+        }
+        n = next
+    }
+    return n
+}
+
+fn index_of(bytes: []u8, from: usize, b: u8) ?usize {
+    for i in from..<bytes.len() {
+        if bytes[i] == b {
+            return i
+        }
+    }
+    return null
+}
+
+/// The member whose 60-byte header is at `off`. A BSD name `#1/<length>` is
+/// the body's first bytes, which aren't the member's.
+pub fn member_at(file: []u8, off: usize) ArMember!LinkError {
+    if off < 8 || off > file.len() || file.len() - off < 60 {
+        return LinkError.InvalidObject
+    }
+    let h: []u8 = file[off..<(off + 60)]
+    if h[58] != 96 || h[59] != 10 {
+        return LinkError.InvalidObject
+    }
+    let n: ?usize = decimal(trim_spaces(h[48..<58]))
+    if n == null || n > file.len() - off - 60 {
+        return LinkError.InvalidObject
+    }
+    let body: usize = off + 60
+    let field: []u8 = trim_spaces(h[0..<16])
+    if field.len() < 3 || field[0] != 35 || field[1] != 49 || field[2] != 47 {
+        return ArMember{ name_start: off, name_len: field.len(), body: body, size: n }
+    }
+    let long: ?usize = decimal(field[3..])
+    if long == null {
+        return LinkError.InvalidObject
+    }
+    if long > n {
+        return LinkError.InvalidObject
+    }
+    var name_len: usize = 0
+    for name_len < long && file[body + name_len] != 0 {
+        name_len += 1
+    }
+    return ArMember{ name_start: body, name_len: name_len, body: body + long, size: n - long }
+}
+
+/// Adds each archive's bytes as a source, in link order, and opens it.
+pub fn (l: mut Link)->add_archives(archives: own List<List<u8>>) !LinkError {
+    var rest: List<List<u8>> = own archives
+    for rest.len() != 0 {
+        let bytes: ?List<u8> = rest->pop_first()
+        if bytes == null {
+            break
+        }
+        let packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
+            image::Image.new(),
+            own bytes,
+        )
+        if packet.error != null {
+            return LinkError.InvalidObject
+        }
+        let s: u32 = l->add_source(Source.of(own packet))
+        try l->open_archive(s)
+    }
+}
+
+/// Opens the archive held by `source`: its index, in member order.
+pub fn (l: mut Link)->open_archive(source: u32) u32!LinkError {
+    let file: []u8 = l.sources[usize(source)].packet.pool()
+    if file.len() < 8 || String.over(file[0..<8]) != ARCH_MAGIC {
+        return LinkError.UnsupportedObject
+    }
+    let table: ArMember = try member_at(file, 8)
+    let name = String.over(file[table.name_start..<(table.name_start + table.name_len)])
+    var index = List<IndexEntry>.new()
+    let elf: bool = name == "/"
+    if elf {
+        try gnu_index(file, table, mut index)
+    } else {
+        try bsd_index(file, name, table, mut index)
+    }
+    // The symbol index need not be in physical member order.
+    index->sort_by(fn(a: IndexEntry, b: IndexEntry) bool {
+        return a.member < b.member
+    })
+    l.archives->push(Archive{ source: source, elf: elf, index: own index, len: file.len(), .. })
+    return u32(l.archives.len() - 1)
+}
+
+fn span(start: usize, len: usize) image::Span {
+    return image::Span{ start: u32(start), len: u32(len) }
+}
+
+fn gnu_index(file: []u8, table: ArMember, out: mut List<IndexEntry>) !LinkError {
+    let t: []u8 = file[table.body..<(table.body + table.size)]
+    if t.len() < 4 {
+        return LinkError.InvalidObject
+    }
+    let n = usize(u32.from_big_endian(t[0..<4]))
+    if n > (t.len() - 4) / 4 {
+        return LinkError.InvalidObject
+    }
+    out->reserve(n)
+    var cursor: usize = 4 + n * 4
+    for i in 0..<n {
+        let end: ?usize = index_of(t, cursor, 0)
+        if end == null {
+            return LinkError.InvalidObject
+        }
+        let off = u64(u32.from_big_endian(t[(4 + i * 4)..<(8 + i * 4)]))
+        out->push(
+            IndexEntry{
+                c_name: true,
+                spelling: span(table.body + cursor, end - cursor),
+                member: off,
+            },
+        )
+        cursor = end + 1
+    }
+}
+
+/// The entries' byte count, the entries (name offset, member offset), the
+/// names' byte count and the names, each a word: 32 bits, or 64 in
+/// `__.SYMDEF_64`. Names are Mach-O's, as `_kova_alloc`.
+fn bsd_index(file: []u8, name: String, table: ArMember, out: mut List<IndexEntry>) !LinkError {
+    let wide: bool = name == "__.SYMDEF_64" || name == "__.SYMDEF_64 SORTED"
+    if !wide && name != "__.SYMDEF" && name != "__.SYMDEF SORTED" {
+        return LinkError.UnsupportedObject
+    }
+    let width: usize
+    if wide {
+        width = 8
+    } else {
+        width = 4
+    }
+    var at: usize = table.body
+    let end: usize = table.body + table.size
+    let entries_len: usize = try word(file, mut at, end, width)
+    if entries_len > end - at {
+        return LinkError.InvalidObject
+    }
+    var entry: usize = at
+    let entries_end: usize = at + entries_len
+    at = entries_end
+    let strings_len: usize = try word(file, mut at, end, width)
+    if strings_len > end - at {
+        return LinkError.InvalidObject
+    }
+    let strings: usize = at
+    let count: usize = entries_len / (2 * width)
+    out->reserve(count)
+    for _ in 0..<count {
+        let name_at: usize = try word(file, mut entry, entries_end, width)
+        let off: usize = try word(file, mut entry, entries_end, width)
+        if name_at >= strings_len {
+            return LinkError.InvalidObject
+        }
+        let stop: ?usize = index_of(file[strings..<(strings + strings_len)], name_at, 0)
+        if stop == null {
+            return LinkError.InvalidObject
+        }
+        // A name `_x` is the C name `x`; any other is Mach-O's own.
+        if stop > name_at && file[strings + name_at] == 95 {
+            out->push(
+                IndexEntry{
+                    c_name: true,
+                    spelling: span(strings + name_at + 1, stop - name_at - 1),
+                    member: u64(off),
+                },
+            )
+        } else {
+            out->push(
+                IndexEntry{
+                    c_name: false,
+                    spelling: span(strings + name_at, stop - name_at),
+                    member: u64(off),
+                },
+            )
+        }
+    }
+    if entry != entries_end {
+        return LinkError.InvalidObject
+    }
+}
+
+/// The next word before `end`, which must not be passed.
+fn word(file: []u8, at: mut usize, end: usize, width: usize) usize!LinkError {
+    if end - at < width {
+        return LinkError.InvalidObject
+    }
+    let v: u64
+    if width == 8 {
+        v = u64.from_little_endian(file[at..<(at + 8)])
+    } else {
+        v = u64(u32.from_little_endian(file[at..<(at + 4)]))
+    }
+    at.* += width
+    let n: ?usize = usize.checked(v)
+    if n == null {
+        return LinkError.InvalidObject
+    }
+    return n
+}
+
+/// Reads the member at `offset` of archive `archive` and appends it to the
+/// archive's source as one more fragment; returns its fragment number.
+pub fn (l: mut Link)->read_member(archive: u32, offset: u64) u32!LinkError {
+    let source: u32 = l.archives[usize(archive)].source
+    if !l.archives[usize(archive)].elf {
+        // Mach-O members are read by the Mach-O object reader, which this
+        // linker doesn't have yet.
+        return LinkError.UnsupportedObject
+    }
+    if l.archives[usize(archive)].c_scope == null {
+        let made: image::Span!image::WireError = l.sources[usize(source)].packet->append_bytes("C")
+        if made.error != null {
+            return LinkError.InvalidObject
+        }
+        l.archives[usize(archive)].c_scope = made
+    }
+    let off: ?usize = usize.checked(offset)
+    if off == null {
+        return LinkError.InvalidObject
+    }
+    let file: []u8 = l.sources[usize(source)].packet.pool()[0..<l.archives[usize(archive)].len]
+    let m: ArMember = try member_at(file, off)
+    return try l->read_elf(
+        source,
+        l.archives[usize(archive)].c_scope ?? image::Span{ .. },
+        m.body,
+        m.size,
+    )
+}
+
+/// Each member of an archive that is no symbol index or names table, by
+/// name: what the check of a program's C names reads of a static library
+/// member the link took.
+pub struct Members {
+    at: usize = 8,
+    /// GNU's long names (`//`), which a name `/<offset>` is in.
+    names_start: usize = 0,
+    names_len: usize = 0,
+    /// The place of the member `next` returned last, counted from 1 with the
+    /// symbol index and the names table, as Apple's linker names a member.
+    pub position: usize = 0,
+}
+
+pub fn Members.of(file: []u8) Members!LinkError {
+    if file.len() < 8 || String.over(file[0..<8]) != ARCH_MAGIC {
+        return LinkError.UnsupportedObject
+    }
+    return Members{ .. }
+}
+
+/// The next member, its name offsets naming the bare name (GNU's `/` cut).
+pub fn (m: mut Members)->next(file: []u8) ?ArMember!LinkError {
+    for m.at < file.len() {
+        let found: ArMember = try member_at(file, m.at)
+        m.position += 1
+        // A member starts at an even offset.
+        let end: usize = found.body + found.size
+        m.at = end + end % 2
+        let name: []u8 = file[found.name_start..<(found.name_start + found.name_len)]
+        let text = String.over(name)
+        if text == "//" {
+            m.names_start = found.body
+            m.names_len = found.size
+            continue
+        }
+        if text == "/" || text == "/SYM64/" || text.starts_with("__.SYMDEF") {
+            continue
+        }
+        var start: usize = found.name_start
+        var len: usize = found.name_len
+        if name.len() > 0 && name[0] == 47 {
+            let at: ?usize = decimal(name[1..])
+            if at == null || at >= m.names_len {
+                return LinkError.InvalidObject
+            }
+            let names: []u8 = file[m.names_start..<(m.names_start + m.names_len)]
+            let stop: usize = index_of(names, at, 10) ?? names.len()
+            start = m.names_start + at
+            len = stop - at
+        }
+        // GNU's names end in `/`.
+        if len > 0 && file[start + len - 1] == 47 {
+            len -= 1
+        }
+        return ArMember{ name_start: start, name_len: len, body: found.body, size: found.size }
+    }
+    return null
+}

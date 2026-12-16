@@ -1,0 +1,138 @@
+//! Observe-only rows of a written link before its writer: each binding's
+//! archive pulls, then where every section lands and what every fixup binds.
+//! Text rows, the existing linker's, so another linker can be compared with
+//! it; nothing here changes what the link decides.
+
+import std::hex
+import kova_selfhost::abi
+import kova_selfhost::image
+
+pub struct Placement {
+    on: bool,
+    out: String = "",
+    binds: u32 = 0,
+}
+
+/// Rows that record nothing: a link that isn't observed.
+pub fn Placement.off() Placement {
+    return Placement{ on: false, .. }
+}
+
+pub fn Placement.recording() Placement {
+    return Placement{ on: true, out: "placement\t1\n", .. }
+}
+
+pub fn (r: Placement).text() String in r {
+    return r.out
+}
+
+/// One binding: its inputs' counts, then each archive member it pulled, in
+/// order.
+fn (r: mut Placement)->bound(b: Bound) {
+    if !r.on {
+        return
+    }
+    let first: u32 = b.generated + b.direct
+    r.out->append(
+        "bind\t${r.binds}\t${b.generated}\t${b.direct}\t${b.archives}\t${b.objects.len()}\n",
+    )
+    for i, c in b.pulled {
+        r.out->append("pull\t${r.binds}\t${usize(first) + i}\t${c.archive}\t${c.member}\n")
+    }
+    r.binds += 1
+}
+
+fn yes(b: bool) String {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+/// The final layout of the last binding, once every section is placed and
+/// filled.
+fn (r: mut Placement)->placed(l: Link, b: Bound, lay: Layout) {
+    if !r.on {
+        return
+    }
+    let last: u32
+    if r.binds > 0 {
+        last = r.binds - 1
+    } else {
+        last = 0
+    }
+    r.out->append("layout\t${last}\t${lay.format.base:x}\t${lay.page}\n")
+    for k, seg in lay.segments {
+        r.out->append(
+            "segment\t${k}\t${yes(seg.present)}\t${seg.file:x}\t${seg.addr:x}\t${seg.size:x}\t${seg.backed:x}\t${seg.alignment:x}\n",
+        )
+    }
+    for c in CLASSES {
+        let range: ClassRange = lay.ranges[c.index()]
+        let reserve: Reserve = lay.reserved[c.index()]
+        r.out->append(
+            "class\t${c.text()}\t${range.start:x}\t${range.end:x}\t${reserve.offset:x}\t${reserve.size:x}\t${reserve.alignment:x}\n",
+        )
+    }
+    for which in BOUNDARIES {
+        let offset: ?u64 = lay.boundary(which)
+        if offset != null {
+            r.out->append("boundary\t${which.text()}\t${offset:x}\n")
+        }
+    }
+    let tls: ?Tls = lay.tls
+    if tls != null {
+        r.out->append(
+            "tls\t${tls.offset:x}\t${tls.alignment:x}\t${tls.backed:x}\t${tls.size:x}\t${tls.bias}\n",
+        )
+    }
+    for i, imp in lay.imports {
+        r.out->append(
+            "import\t${i}\t${hex::encode(b.names.scope(imp.name))}\t${hex::encode(b.names.spelling(imp.name))}\t${yes(imp.weak)}\n",
+        )
+    }
+    for ref in lay.init_arrays {
+        r.out->append("array\tinit\t${ref.object}\t${ref.section}\n")
+    }
+    for ref in lay.fini_arrays {
+        r.out->append("array\tfini\t${ref.object}\t${ref.section}\n")
+    }
+    for fi in 0..<b.objects.len() {
+        let o: ObjectRef = b.objects[fi].object
+        let fixups: []image::Fixup = l.fixups(o)
+        for si in 0..<l.sections(o).len() {
+            let p: Placed = lay.placed(u32(fi), u32(si))
+            if !p.live {
+                r.out->append("section\t${fi}\t${si}\tdead\n")
+                continue
+            }
+            r.out->append(
+                "section\t${fi}\t${si}\t${p.class.text()}\t${p.offset:x}\t${p.size:x}\t${p.backed:x}\t${yes(p.strings != null)}\n",
+            )
+            var ri: u32 = p.first_fixup
+            for ri != NO_FIXUP {
+                let rel: image::Fixup = fixups[usize(ri)]
+                let value: Value = b.resolve(l, SymbolRef{ object: u32(fi), symbol: rel.symbol })
+                let at: u64 = p.offset + rel.offset
+                r.out->append("fixup\t${fi}\t${ri}\t${at:x}\t${rel.kind}\t${value.text()}")
+                match value {
+                    Value.Absent, Value.Undefined => r.out->append("\t-\t-\n")
+                    _ => {
+                        let t: RelocationTarget = lay.relocation_target(l, b, value, rel)
+                        match t.binding {
+                            abi::FileBinding.Address => {
+                                r.out->append("\taddress:${t.binding.address:x}")
+                            }
+                            abi::FileBinding.ThreadOffset => {
+                                r.out->append("\tthread:${t.binding.offset}")
+                            }
+                            abi::FileBinding.WeakZero => r.out->append("\tweak-zero")
+                        }
+                        r.out->append("\t${t.addend}\n")
+                    }
+                }
+                ri = lay.next_fixup(u32(fi), ri)
+            }
+        }
+    }
+}

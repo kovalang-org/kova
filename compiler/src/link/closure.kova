@@ -1,0 +1,705 @@
+//! The runtime's part of a written executable, bound once per set of names:
+//! the start file and the archive members a program pulls in, each cut to the
+//! sections a link of it can keep.
+//!
+//! Generated code meets the runtime only through names, as the file policy
+//! qualifies them: the ones it imports and the C ones it defines (`main`, an
+//! `export fn`). They decide which members bind and which of their sections
+//! any such link keeps. So `derive` binds a stand-in object that imports and
+//! defines exactly those names, never the program: what it writes is a
+//! function of the `Interface` and the inputs' bytes, and a link with the
+//! result binds, keeps and lays out the same sections in the same order as
+//! one with the archives. A cache hit and a miss link the same decoded bytes.
+
+import kova_selfhost::image
+import kova_selfhost::target
+
+const MAGIC: String = "KOVARTL\x02"
+const NONE: u32 = u32.MAX
+
+/// The names generated code binds the runtime by, qualified, sorted and each
+/// once.
+pub struct Interface {
+    pub names: Names,
+    pub imports: List<u32>,
+    pub defines: List<u32>,
+}
+
+/// Only these scopes occur in the runtime's inputs. A Kova name cannot pull a
+/// member or satisfy its imports; both sides of such a binding are left to
+/// the final link.
+fn runtime_name(scope: []u8) bool {
+    let s = String.over(scope)
+    return s == "C" || s == MACHO_SCOPE
+}
+
+pub fn Interface.of(machine: Machine, generated: image::Packet<image::Image>) Interface {
+    var names = Names{ .. }
+    var imports = List<u32>.new()
+    var defines = List<u32>.new()
+    let im: image::Image = generated.rows
+    // Definitions first, so the remaining names are distinct imports.
+    for pass in 0..<2 {
+        for f in im.fragments() {
+            for sym in im.symbols(f) {
+                var name: ?image::Name = null
+                match sym.linkage {
+                    image::Linkage.Global => {
+                        if pass == 0 {
+                            name = sym.linkage.definition.name
+                        }
+                    }
+                    image::Linkage.Exported => {
+                        if pass == 0 {
+                            name = sym.linkage.definition.name
+                        }
+                    }
+                    image::Linkage.Imported => {
+                        if pass == 1 {
+                            name = sym.linkage.name
+                        }
+                    }
+                    image::Linkage.Local => {}
+                }
+                if name == null {
+                    continue
+                }
+                let raw: []u8 = generated.bytes(name.scope)
+                let renamed: bool = machine.renames(raw)
+                if !renamed && !runtime_name(raw) {
+                    continue
+                }
+                let before: usize = names.len()
+                let id: u32
+                if renamed {
+                    id = names->intern("C", generated.bytes(name.spelling))
+                } else {
+                    id = names->intern(raw, generated.bytes(name.spelling))
+                }
+                if usize(id) == before {
+                    if pass == 0 {
+                        defines->push(id)
+                    } else {
+                        imports->push(id)
+                    }
+                }
+            }
+        }
+    }
+    imports->sort_by(fn(a: u32, b: u32) bool {
+        return names.before(a, b)
+    })
+    defines->sort_by(fn(a: u32, b: u32) bool {
+        return names.before(a, b)
+    })
+    return Interface{ names: own names, imports: own imports, defines: own defines }
+}
+
+/// musl's `_start`, in a start file.
+pub fn (l: Link).start_symbol(o: ObjectRef) ?u32 {
+    for si, sym in l.symbols(o) {
+        match sym.linkage {
+            image::Linkage.Global => {
+                if String.over(l.bytes(o, sym.linkage.definition.name.spelling)) == "_start" {
+                    return u32(si)
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+/// The generated C `main`, as the entry of a macOS executable.
+fn (l: Link).generated_main(source: u32) ?SymbolRef {
+    let im: image::Image = l.source(source).packet.rows
+    for fi, f in im.fragments() {
+        let o = ObjectRef{ source: source, fragment: u32(fi) }
+        for si, sym in im.symbols(f) {
+            var name: ?image::Name = null
+            match sym.linkage {
+                image::Linkage.Global => name = sym.linkage.definition.name
+                image::Linkage.Exported => name = sym.linkage.definition.name
+                _ => {}
+            }
+            if (
+                name != null
+                && String.over(l.bytes(o, name.scope)) == "C"
+                && String.over(l.bytes(o, name.spelling)) == "main"
+            ) {
+                return SymbolRef{ object: u32(fi), symbol: u32(si) }
+            }
+        }
+    }
+    return null
+}
+
+/// The written link of `generated` with `runtime`'s objects and `archives`:
+/// on Linux musl's start file is the first object and its `_start` the
+/// entry; on macOS the entry is the generated C `main`.
+pub fn Link.program(
+    machine: Machine,
+    generated: own image::Packet<image::Image>,
+    runtime: own Source,
+    archives: own List<List<u8>>,
+) Link!LinkError {
+    var l = Link.new(machine)
+    let g: u32 = l->add_source(Source.of(own generated))
+    l->add_generated(g)
+    let r: u32 = l->add_source(own runtime)
+    l->add_objects(r)
+    try l->add_archives(own archives)
+    if machine.target.os == target::Os.Macos {
+        let main: ?SymbolRef = l.generated_main(g)
+        if main == null {
+            return LinkError.InvalidImage
+        }
+        l->set_entry(main)
+        return l
+    }
+    if l.source(r).packet.rows.fragments().len() == 0 {
+        return LinkError.InvalidImage
+    }
+    let start: ?u32 = l.start_symbol(ObjectRef{ source: r, fragment: 0 })
+    if start == null {
+        return LinkError.InvalidImage
+    }
+    l->set_entry(SymbolRef{ object: l.generated, symbol: start })
+    return l
+}
+
+/// The runtime's objects for a program of `interface`, bound from the start
+/// files `crt` (encoded as `decode` reads them) and `archives`, encoded:
+/// what a link of the generated code with them keeps. Null where a link of
+/// the names alone fails (an undefined or duplicate name, a refused object,
+/// a malformed input), which the caller links from the archives instead, to
+/// report as it would.
+pub fn (machine: Machine).derive(
+    crt: own List<u8>,
+    archives: own List<List<u8>>,
+    face: Interface,
+    rows: mut Placement,
+) ?List<u8> {
+    let made: ?List<u8>!LinkError = machine.reduced(own crt, own archives, face, mut rows)
+    if made.error != null {
+        return null
+    }
+    return made
+}
+
+fn (machine: Machine).reduced(
+    crt: own List<u8>,
+    archives: own List<List<u8>>,
+    face: Interface,
+    rows: mut Placement,
+) ?List<u8>!LinkError {
+    if machine.target.object_format() != target::ObjectFormat.Elf {
+        return null
+    }
+    var l = Link.new(machine)
+    let stub: u32 = l->add_source(try machine.stub_source(face))
+    l->add_objects(stub)
+    let runtime: u32 = l->add_source(try decode(own crt))
+    l->add_objects(runtime)
+    try l->add_archives(own archives)
+    if l.source(runtime).packet.rows.fragments().len() != 0 {
+        let start: ?u32 = l.start_symbol(ObjectRef{ source: runtime, fragment: 0 })
+        if start == null {
+            return null
+        }
+        l->set_entry(SymbolRef{ object: 1, symbol: start })
+    } else {
+        var found = false
+        for i, id in face.defines {
+            if (
+                String.over(face.names.scope(id)) == "C"
+                && String.over(face.names.spelling(id)) == "main"
+            ) {
+                l->set_entry(SymbolRef{ object: 0, symbol: u32(i) })
+                found = true
+                break
+            }
+        }
+        if !found {
+            return null
+        }
+    }
+    let linked: Linked = try l->keep(elf_format(), mut rows)
+    let b: Bound = linked.bound
+    // How many of the runtime's objects define each name, as binding counts
+    // a definition.
+    var definitions = List<u32>.filled(b.names.len(), 0)
+    for fi in 1..<b.objects.len() {
+        let o: ObjectRef = b.objects[fi].object
+        for si in 0..<l.symbols(o).len() {
+            let name: ?u32 = l.defined_name(b, u32(fi), u32(si))
+            if name != null {
+                definitions[usize(name)] += 1
+            }
+        }
+    }
+    var out = List<u8>.new()
+    out->append(MAGIC)
+    out->append(u32.to_little_endian(u32(b.objects.len() - 1)))
+    for fi in 1..<b.objects.len() {
+        try l.cut(b, linked.layout, u32(fi), definitions, mut out)
+    }
+    return out
+}
+
+/// A name `symbol` defines in the link, as binding installs it.
+fn (l: Link).defined_name(b: Bound, object: u32, symbol: u32) ?u32 {
+    let name: u32 = b.symbol_name(object, symbol)
+    if name == NO_NAME || b.names.spelling(name).len() == 0 {
+        return null
+    }
+    let o: ObjectRef = b.objects[usize(object)].object
+    match l.symbol_meta(o, symbol).value {
+        SymbolValue.Absolute => return name
+        SymbolValue.Omitted => return null
+        SymbolValue.Regular => {
+            let r: ?image::Range = l.symbols(o)[usize(symbol)].range()
+            if r == null || b.discarded(object, r.section) {
+                return null
+            }
+            return name
+        }
+    }
+}
+
+/// The stand-in: a code section that defines the interface's definitions
+/// and holds a pointer to each import, kept whatever the entry reaches, so
+/// every imported name is a root.
+fn (machine: Machine).stub_source(face: Interface) Source!LinkError {
+    var packet = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span!image::WireError = packet->append_bytes([u8(0), 0, 0, 0, 0, 0, 0, 0])
+    if code.error != null {
+        return LinkError.InvalidImage
+    }
+    var symbols = List<image::Symbol>.new()
+    var fixups = List<image::Fixup>.new()
+    for id in face.defines {
+        let name: image::Name!image::WireError = packet->name(
+            face.names.scope(id),
+            face.names.spelling(id),
+        )
+        if name.error != null {
+            return LinkError.InvalidImage
+        }
+        symbols->push(
+            image::Symbol{
+                linkage: image::Linkage.Global{
+                    definition: image::Definition{
+                        name: name,
+                        range: image::Range{ section: 0, offset: 0, size: 0 },
+                    },
+                },
+                ..
+            },
+        )
+    }
+    for id in face.imports {
+        let name: image::Name!image::WireError = packet->name(
+            face.names.scope(id),
+            face.names.spelling(id),
+        )
+        if name.error != null {
+            return LinkError.InvalidImage
+        }
+        fixups->push(
+            image::Fixup{
+                section: 0,
+                offset: 0,
+                symbol: u32(symbols.len()),
+                kind: machine.pointer_fixup(),
+                addend: 0,
+            },
+        )
+        symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: name }, .. })
+    }
+    let sections = List<image::Section>.from([
+        image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+    ])
+    let inlined = List<[32]u8>.new()
+    if packet.rows->append_fragment(sections, symbols, fixups, inlined, false).error != null {
+        return LinkError.InvalidImage
+    }
+    var source = Source.of(own packet)
+    let metas = List<SectionMeta>.from([SectionMeta{ retain: true, .. }])
+    let none_symbols = List<SymbolMeta>.new()
+    let none_groups = List<image::Span>.new()
+    source->push_meta(metas, none_symbols, none_groups, null)
+    return source
+}
+
+/// Object `object` with the sections no link of its interface keeps left
+/// out, and what only they name: their bytes, their fixups, and the symbols
+/// nothing kept names. A symbol another object may name stays, so binding
+/// resolves every name as with the whole member: an absolute, one a kept
+/// fixup names, and a definition in a dead section of a name another object
+/// defines too. The dead section such a symbol lies in stays as its shape:
+/// its place in a group, its storage and size, no bytes. Appended to `out`
+/// as `decode` reads it.
+fn (l: Link).cut(
+    b: Bound,
+    lay: Layout,
+    object: u32,
+    definitions: []u32,
+    out: mut List<u8>,
+) !LinkError {
+    let o: ObjectRef = b.objects[usize(object)].object
+    let sections: []image::Section = l.sections(o)
+    let symbols: []image::Symbol = l.symbols(o)
+    let fixups: []image::Fixup = l.fixups(o)
+    var named = List<bool>.filled(symbols.len(), false)
+    for rel in fixups {
+        if lay.placed(object, rel.section).live {
+            named[usize(rel.symbol)] = true
+        }
+    }
+    var shape = List<bool>.filled(sections.len(), false)
+    var symbol_index = List<u32>.filled(symbols.len(), NONE)
+    var kept_symbols: u32 = 0
+    for si, sym in symbols {
+        let range: ?image::Range = sym.range()
+        var kept = false
+        if range != null {
+            kept = lay.placed(object, range.section).live || named[si]
+            if !kept {
+                let name: ?u32 = l.defined_name(b, object, u32(si))
+                kept = name != null && definitions[usize(name)] > 1
+            }
+        } else {
+            kept = named[si]
+            match l.symbol_meta(o, u32(si)).value {
+                SymbolValue.Absolute => kept = true
+                _ => {}
+            }
+        }
+        if !kept {
+            continue
+        }
+        symbol_index[si] = kept_symbols
+        kept_symbols += 1
+        if range != null && !lay.placed(object, range.section).live {
+            shape[usize(range.section)] = true
+        }
+    }
+    var section_index = List<u32>.filled(sections.len(), NONE)
+    var kept_sections: u32 = 0
+    for si in 0..<sections.len() {
+        if lay.placed(object, u32(si)).live || shape[si] {
+            section_index[si] = kept_sections
+            kept_sections += 1
+        }
+    }
+    let has_meta: bool = l.has_section_meta(o)
+    var out_sections = List<image::Section>.new()
+    var out_metas = List<SectionMeta>.new()
+    for si, s in sections {
+        if section_index[si] == NONE {
+            continue
+        }
+        var kept: image::Section = s
+        if !lay.placed(object, u32(si)).live {
+            kept.bytes = image::Span{ .. }
+            kept.zero_fill = u64(s.bytes.len) + s.zero_fill
+        }
+        out_sections->push(kept)
+        if has_meta {
+            out_metas->push(l.section_meta(o, u32(si)))
+        }
+    }
+    var out_symbols = List<image::Symbol>.new()
+    var out_props = List<SymbolMeta>.new()
+    for si, sym in symbols {
+        if symbol_index[si] == NONE {
+            continue
+        }
+        var kept: image::Symbol = sym
+        match sym.linkage {
+            image::Linkage.Local => {
+                var r: image::Range = sym.linkage.range
+                r.section = section_index[usize(r.section)]
+                kept.linkage = image::Linkage.Local{ range: r }
+            }
+            image::Linkage.Global => {
+                var d: image::Definition = sym.linkage.definition
+                d.range.section = section_index[usize(d.range.section)]
+                kept.linkage = image::Linkage.Global{ definition: d }
+            }
+            image::Linkage.Exported => {
+                var d: image::Definition = sym.linkage.definition
+                d.range.section = section_index[usize(d.range.section)]
+                kept.linkage = image::Linkage.Exported{ definition: d }
+            }
+            image::Linkage.Imported => {}
+        }
+        out_symbols->push(kept)
+        if l.has_symbol_meta(o) {
+            out_props->push(l.symbol_meta(o, u32(si)))
+        }
+    }
+    var out_fixups = List<image::Fixup>.new()
+    for rel in fixups {
+        if !lay.placed(object, rel.section).live {
+            continue
+        }
+        var kept: image::Fixup = rel
+        kept.section = section_index[usize(rel.section)]
+        kept.symbol = symbol_index[usize(rel.symbol)]
+        out_fixups->push(kept)
+    }
+    let pool: []u8 = l.source(o.source).packet.pool()
+    let fragment: List<u8>!image::WireError = image::encode_fragment_rows(
+        pool,
+        out_sections,
+        out_symbols,
+        out_fixups,
+    )
+    if fragment.error != null {
+        return LinkError.InvalidImage
+    }
+    out->append(own fragment)
+    put_count(mut out, out_metas.len())
+    for m in out_metas {
+        write_section(mut out, m)
+    }
+    put_count(mut out, out_props.len())
+    for p in out_props {
+        write_symbol(mut out, pool, p)
+    }
+    let groups: []image::Span = l.groups(o)
+    put_count(mut out, groups.len())
+    for g in groups {
+        put_count(mut out, usize(g.len))
+        out->append(l.bytes(o, g))
+    }
+}
+
+fn put_count(out: mut List<u8>, n: usize) {
+    out->append(u32.to_little_endian(u32(n)))
+}
+
+fn put_optional(out: mut List<u8>, n: ?u32) {
+    out->append(u32.to_little_endian(n ?? NONE))
+}
+
+fn write_section(out: mut List<u8>, s: SectionMeta) {
+    put_optional(mut out, s.group)
+    let array: u8
+    if s.array == ArrayKind.Init {
+        array = 1
+    } else if s.array == ArrayKind.Fini {
+        array = 2
+    } else {
+        array = 0
+    }
+    out->push(array)
+    let priority: ?u32
+    if s.array != null && s.priority != null {
+        priority = u32(s.priority)
+    } else {
+        priority = null
+    }
+    put_optional(mut out, priority)
+    put_optional(mut out, s.string_unit)
+    out->push(u8(s.thread_descriptors) | (u8(s.retain) << 1))
+}
+
+fn write_symbol(out: mut List<u8>, pool: []u8, s: SymbolMeta) {
+    out->push(u8(s.weak))
+    if s.debug == null {
+        out->push(0)
+    } else {
+        match s.debug {
+            DebugKind.Unspecified => out->push(1)
+            DebugKind.Object => out->push(2)
+            DebugKind.Function => out->push(3)
+            DebugKind.Tls => out->push(4)
+        }
+        put_count(mut out, usize(s.debug_name.len) + 1)
+        out->append(s.debug_name.view(pool))
+        out->push(0)
+    }
+    match s.value {
+        SymbolValue.Regular => out->push(0)
+        SymbolValue.Absolute => {
+            out->push(1)
+            out->append(u64.to_little_endian(s.value.value))
+        }
+        SymbolValue.Omitted => out->push(2)
+    }
+}
+
+/// Reads fields of the runtime's objects from one encoded run.
+struct Reader {
+    at: usize,
+}
+
+fn (r: mut Reader)->take(data: []u8, n: usize) usize!LinkError {
+    if n > data.len() - r.at {
+        return LinkError.InvalidObject
+    }
+    let at: usize = r.at
+    r.at += n
+    return at
+}
+
+fn (r: mut Reader)->byte(data: []u8) u8!LinkError {
+    return data[try r->take(data, 1)]
+}
+
+fn (r: mut Reader)->word(data: []u8) u32!LinkError {
+    let at: usize = try r->take(data, 4)
+    return u32.from_little_endian(data[at..<(at + 4)])
+}
+
+fn (r: mut Reader)->optional(data: []u8) ?u32!LinkError {
+    let n: u32 = try r->word(data)
+    if n == NONE {
+        return null
+    }
+    return n
+}
+
+/// A count of records at least `min` bytes each.
+fn (r: mut Reader)->count(data: []u8, width: usize) usize!LinkError {
+    let n = usize(try r->word(data))
+    if n > (data.len() - r.at) / width {
+        return LinkError.InvalidObject
+    }
+    return n
+}
+
+/// The objects `derive` encoded, in binding order (on Linux musl's start
+/// file first), as one source whose rows name the encoded bytes in place.
+pub fn decode(bytes: own List<u8>) Source!LinkError {
+    let packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
+        image::Image.new(),
+        own bytes,
+    )
+    if packet.error != null {
+        return LinkError.InvalidObject
+    }
+    var source = Source.of(own packet)
+    var r = Reader{ at: 0 }
+    let header: usize = try r->take(source.packet.pool(), MAGIC.len())
+    if String.over(source.packet.pool()[header..<(header + MAGIC.len())]) != MAGIC {
+        return LinkError.InvalidObject
+    }
+    let objects: usize = try r->count(source.packet.pool(), 24)
+    var section_metas = List<SectionMeta>.new()
+    var symbol_metas = List<SymbolMeta>.new()
+    var groups = List<image::Span>.new()
+    for fi in 0..<objects {
+        let end: usize!image::WireError = image::read_pool_fragment(mut source.packet, r.at)
+        if end.error != null {
+            return LinkError.InvalidObject
+        }
+        r.at = end
+        section_metas->clear()
+        symbol_metas->clear()
+        groups->clear()
+        let data: []u8 = source.packet.pool()
+        let im: image::Image = source.packet.rows
+        let f: image::Fragment = im.fragments()[fi]
+        let sections: usize = try r->count(data, 14)
+        if sections != 0 && sections != im.sections(f).len() {
+            return LinkError.InvalidObject
+        }
+        for _ in 0..<sections {
+            section_metas->push(try r->section(data))
+        }
+        let symbols: usize = try r->count(data, 3)
+        if symbols != 0 && symbols != im.symbols(f).len() {
+            return LinkError.InvalidObject
+        }
+        for _ in 0..<symbols {
+            symbol_metas->push(try r->symbol(data))
+        }
+        let group_count: usize = try r->count(data, 4)
+        for _ in 0..<group_count {
+            let n = usize(try r->word(data))
+            let at: usize = try r->take(data, n)
+            groups->push(image::Span{ start: u32(at), len: u32(n) })
+        }
+        source->push_meta(section_metas, symbol_metas, groups, null)
+    }
+    if r.at != source.packet.pool().len() {
+        return LinkError.InvalidObject
+    }
+    return source
+}
+
+fn (r: mut Reader)->section(data: []u8) SectionMeta!LinkError {
+    let group: ?u32 = try r->optional(data)
+    let array: u8 = try r->byte(data)
+    let priority: ?u32 = try r->optional(data)
+    let string_unit: ?u32 = try r->optional(data)
+    let flags: u8 = try r->byte(data)
+    if flags > 3 || array > 2 || (array == 0 && priority != null) {
+        return LinkError.InvalidObject
+    }
+    var meta = SectionMeta{
+        group: group,
+        string_unit: string_unit,
+        thread_descriptors: (flags & 1) != 0,
+        retain: (flags & 2) != 0,
+        ..
+    }
+    if array != 0 {
+        if array == 1 {
+            meta.array = ArrayKind.Init
+        } else {
+            meta.array = ArrayKind.Fini
+        }
+        if priority != null {
+            let p: ?u16 = u16.checked(priority)
+            if p == null {
+                return LinkError.InvalidObject
+            }
+            meta.priority = p
+        }
+    }
+    return meta
+}
+
+fn (r: mut Reader)->symbol(data: []u8) SymbolMeta!LinkError {
+    let weak: u8 = try r->byte(data)
+    let debug: u8 = try r->byte(data)
+    if weak > 1 || debug > 4 {
+        return LinkError.InvalidObject
+    }
+    var meta = SymbolMeta{ weak: weak == 1, .. }
+    if debug != 0 {
+        match debug {
+            1 => meta.debug = DebugKind.Unspecified
+            2 => meta.debug = DebugKind.Object
+            3 => meta.debug = DebugKind.Function
+            _ => meta.debug = DebugKind.Tls
+        }
+        let n = usize(try r->word(data))
+        let at: usize = try r->take(data, n)
+        // One NUL, at the end.
+        if n == 0 {
+            return LinkError.InvalidObject
+        }
+        for i in 0..<n {
+            if (data[at + i] == 0) != (i == n - 1) {
+                return LinkError.InvalidObject
+            }
+        }
+        meta.debug_name = image::Span{ start: u32(at), len: u32(n - 1) }
+    }
+    match try r->byte(data) {
+        0 => meta.value = SymbolValue.Regular
+        1 => {
+            let at: usize = try r->take(data, 8)
+            meta.value = SymbolValue.Absolute{ value: u64.from_little_endian(data[at..<(at + 8)]) }
+        }
+        2 => meta.value = SymbolValue.Omitted
+        _ => return LinkError.InvalidObject
+    }
+    return meta
+}

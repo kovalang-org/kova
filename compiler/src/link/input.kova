@@ -1,0 +1,327 @@
+//! A written link's inputs: sources of bytes with the neutral image rows that
+//! name them, and the file-link metadata object readers add beside each
+//! fragment. The hosted loader reads none of this.
+
+import std
+import kova_selfhost::image
+
+/// Why a link refuses its inputs. The first group are faults in what it was
+/// given; the rest are the issues a build reports by name, as the linker
+/// would: an undefined or duplicate name, a relocation the writer doesn't
+/// encode, code past a direct branch's reach.
+pub enum LinkError implements std::Error, std::Equality {
+    InvalidObject,
+    UnsupportedObject,
+    InvalidImage,
+    UnsupportedFixup,
+    UnsupportedStorage,
+    UndefinedSymbol {
+        scope: String,
+        spelling: String,
+    },
+    DuplicateSymbol {
+        scope: String,
+        spelling: String,
+    },
+    /// An input object needs a relocation the writer doesn't encode, by its
+    /// ELF name.
+    UnsupportedRelocation {
+        name: String,
+    },
+    /// The code, this many bytes, is past what a direct branch spans (arm64's
+    /// 128 MiB): no veneers.
+    BranchRange {
+        size: u64,
+    },
+}
+
+/// Whether the error is a link issue a build reports by name, not a fault in
+/// its inputs.
+pub fn (e: LinkError).is_issue() bool {
+    match e {
+        LinkError.UndefinedSymbol,
+        LinkError.DuplicateSymbol,
+        LinkError.UnsupportedRelocation,
+        LinkError.BranchRange => return true
+        _ => return false
+    }
+}
+
+struct Run {
+    start: u32 = 0,
+    len: u32 = 0,
+}
+
+fn (r: Run).end() usize {
+    return usize(r.start) + usize(r.len)
+}
+
+pub enum ArrayKind implements std::Equality {
+    Init,
+    Fini,
+}
+
+pub fn (k: ArrayKind).text() String {
+    if k == ArrayKind.Init {
+        return "init"
+    }
+    return "fini"
+}
+
+/// A section's file-link metadata; every field's default is generated code's.
+pub struct SectionMeta implements std::Equality {
+    /// The COMDAT group it belongs to, by the object's group number.
+    pub group: ?u32 = null,
+    pub array: ?ArrayKind = null,
+    /// An array's priority, from its section name (`.init_array.101`).
+    pub priority: ?u16 = null,
+    /// Byte width of a character in separable terminated strings.
+    pub string_unit: ?u32 = null,
+    /// Mach-O's descriptors of thread-local variables, kept together.
+    pub thread_descriptors: bool = false,
+    /// Kept by a link that leaves out what nothing reaches.
+    pub retain: bool = false,
+}
+
+pub enum DebugKind implements std::Equality {
+    Unspecified,
+    Object,
+    Function,
+    Tls,
+}
+
+pub enum SymbolValue implements std::Equality {
+    /// The image symbol's ordinary linkage and range.
+    Regular,
+    Absolute {
+        value: u64,
+    },
+    /// File or debug metadata: never an address in a loadable section.
+    Omitted,
+}
+
+pub struct SymbolMeta {
+    pub weak: bool = false,
+    /// The input's own spelling (in its source's bytes) and type, for a
+    /// table of symbols; null where it has neither.
+    pub debug: ?DebugKind = null,
+    pub debug_name: image::Span = image::Span{ .. },
+    pub value: SymbolValue = SymbolValue.Regular,
+}
+
+/// One fragment's metadata, as runs of its source's columns. An empty run
+/// means every row has the defaults.
+struct ObjectMeta {
+    sections: Run = Run{ .. },
+    symbols: Run = Run{ .. },
+    groups: Run = Run{ .. },
+    /// The ELF name of a relocation the writer doesn't encode, in the
+    /// source's bytes: the object is refused if it is linked.
+    refused: ?image::Span = null,
+}
+
+/// One owner of bytes and the rows that name them: generated code, the
+/// runtime's objects, or an archive whose members are read as they are
+/// pulled. Metadata rows exist only for fragments that have any.
+pub struct Source {
+    pub packet: image::Packet<image::Image>,
+    metas: List<ObjectMeta> = List<ObjectMeta>.new(),
+    section_metas: List<SectionMeta> = List<SectionMeta>.new(),
+    symbol_metas: List<SymbolMeta> = List<SymbolMeta>.new(),
+    groups: List<image::Span> = List<image::Span>.new(),
+}
+
+pub fn Source.of(packet: own image::Packet<image::Image>) Source {
+    return Source{ packet: own packet, .. }
+}
+
+/// A fragment of one of the link's sources.
+pub struct ObjectRef implements std::Equality {
+    pub source: u32,
+    pub fragment: u32,
+}
+
+/// An object and one of its symbols, as binding and layout name them: the
+/// object is its place in the link's order.
+pub struct SymbolRef implements std::Equality {
+    pub object: u32,
+    pub symbol: u32,
+}
+
+/// What a symbol binds to.
+pub enum Value implements std::Equality {
+    Section {
+        at: SymbolRef,
+    },
+    Absolute {
+        value: u64,
+    },
+    Synthetic {
+        boundary: Boundary,
+    },
+    WeakZero,
+    Undefined {
+        name: u32,
+    },
+    Absent,
+}
+
+pub fn (v: Value).text() String {
+    match v {
+        Value.Section => return "section"
+        Value.Absolute => return "absolute"
+        Value.Synthetic => return "synthetic"
+        Value.WeakZero => return "weak_zero"
+        Value.Undefined => return "undefined_symbol"
+        Value.Absent => return "absent"
+    }
+}
+
+/// One link's inputs: its sources, its archives, and its objects in binding
+/// order (generated code first, then the direct objects); archive members
+/// join the objects as binding pulls them.
+pub struct Link {
+    pub machine: Machine,
+    sources: List<Source> = List<Source>.new(),
+    archives: List<Archive> = List<Archive>.new(),
+    /// The objects given up front, in order.
+    inputs: List<ObjectRef> = List<ObjectRef>.new(),
+    /// How many of `inputs` are generated code.
+    generated: u32 = 0,
+    /// The entry: an input object and its symbol.
+    entry: SymbolRef = SymbolRef{ object: 0, symbol: 0 },
+}
+
+pub fn Link.new(machine: Machine) Link {
+    return Link{ machine: machine, .. }
+}
+
+/// Adds a source; returns its ID.
+pub fn (l: mut Link)->add_source(source: own Source) u32 {
+    l.sources->push(own source)
+    return u32(l.sources.len() - 1)
+}
+
+/// Every fragment of `source`, as generated code (before any direct object).
+pub fn (l: mut Link)->add_generated(source: u32) {
+    let count: usize = l.sources[usize(source)].packet.rows.fragments().len()
+    for f in 0..<count {
+        l.inputs->push(ObjectRef{ source: source, fragment: u32(f) })
+    }
+    l.generated += u32(count)
+}
+
+/// Every fragment of `source`, as direct objects.
+pub fn (l: mut Link)->add_objects(source: u32) {
+    let count: usize = l.sources[usize(source)].packet.rows.fragments().len()
+    for f in 0..<count {
+        l.inputs->push(ObjectRef{ source: source, fragment: u32(f) })
+    }
+}
+
+pub fn (l: mut Link)->set_entry(entry: SymbolRef) {
+    l.entry = entry
+}
+
+pub fn (l: Link).source(id: u32) Source in l {
+    return l.sources[usize(id)]
+}
+
+pub fn (l: Link).fragment(o: ObjectRef) image::Fragment {
+    return l.sources[usize(o.source)].packet.rows.fragments()[usize(o.fragment)]
+}
+
+pub fn (l: Link).sections(o: ObjectRef) []image::Section in l {
+    let im: image::Image = l.sources[usize(o.source)].packet.rows
+    return im.sections(im.fragments()[usize(o.fragment)])
+}
+
+pub fn (l: Link).symbols(o: ObjectRef) []image::Symbol in l {
+    let im: image::Image = l.sources[usize(o.source)].packet.rows
+    return im.symbols(im.fragments()[usize(o.fragment)])
+}
+
+pub fn (l: Link).fixups(o: ObjectRef) []image::Fixup in l {
+    let im: image::Image = l.sources[usize(o.source)].packet.rows
+    return im.fixups(im.fragments()[usize(o.fragment)])
+}
+
+/// Bytes or text a row of `o` names.
+pub fn (l: Link).bytes(o: ObjectRef, at: image::Span) []u8 in l {
+    return l.sources[usize(o.source)].packet.bytes(at)
+}
+
+fn (s: Source).meta(fragment: u32) ObjectMeta {
+    if usize(fragment) >= s.metas.len() {
+        return ObjectMeta{ .. }
+    }
+    return s.metas[usize(fragment)]
+}
+
+/// Whether `o` carries a metadata row per section (an object a reader made),
+/// rather than generated code's defaults.
+pub fn (l: Link).has_section_meta(o: ObjectRef) bool {
+    return l.sources[usize(o.source)].meta(o.fragment).sections.len != 0
+}
+
+pub fn (l: Link).has_symbol_meta(o: ObjectRef) bool {
+    return l.sources[usize(o.source)].meta(o.fragment).symbols.len != 0
+}
+
+pub fn (l: Link).section_meta(o: ObjectRef, section: u32) SectionMeta {
+    let s: Source = l.sources[usize(o.source)]
+    let run: Run = s.meta(o.fragment).sections
+    if run.len == 0 {
+        return SectionMeta{ .. }
+    }
+    return s.section_metas[usize(run.start) + usize(section)]
+}
+
+pub fn (l: Link).symbol_meta(o: ObjectRef, symbol: u32) SymbolMeta {
+    let s: Source = l.sources[usize(o.source)]
+    let run: Run = s.meta(o.fragment).symbols
+    if run.len == 0 {
+        return SymbolMeta{ .. }
+    }
+    return s.symbol_metas[usize(run.start) + usize(symbol)]
+}
+
+/// The object's COMDAT group signatures, by group number.
+pub fn (l: Link).groups(o: ObjectRef) []image::Span in l {
+    let s: Source = l.sources[usize(o.source)]
+    let run: Run = s.meta(o.fragment).groups
+    return s.groups[usize(run.start)..<run.end()]
+}
+
+pub fn (l: Link).refused(o: ObjectRef) ?image::Span {
+    return l.sources[usize(o.source)].meta(o.fragment).refused
+}
+
+/// The range of a symbol a section value names: one with a range.
+pub fn (l: Link).range_of(o: ObjectRef, symbol: u32) image::Range {
+    let r: ?image::Range = l.symbols(o)[usize(symbol)].range()
+    if r == null {
+        panic("a symbol bound to a section has no range")
+    }
+    return r
+}
+
+/// Appends one fragment's metadata to `s`, for its next fragment. Rows are
+/// either empty (all defaults) or one per section and symbol.
+fn (s: mut Source)->push_meta(
+    sections: []SectionMeta,
+    symbols: []SymbolMeta,
+    groups: []image::Span,
+    refused: ?image::Span,
+) {
+    let meta = ObjectMeta{
+        sections: Run{ start: u32(s.section_metas.len()), len: u32(sections.len()) },
+        symbols: Run{ start: u32(s.symbol_metas.len()), len: u32(symbols.len()) },
+        groups: Run{ start: u32(s.groups.len()), len: u32(groups.len()) },
+        refused: refused,
+    }
+    s.section_metas->append(sections)
+    s.symbol_metas->append(symbols)
+    s.groups->append(groups)
+    s.metas->push(meta)
+}

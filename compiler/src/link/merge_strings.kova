@@ -1,0 +1,116 @@
+//! Liveness and offset translation for a read-only sequence of terminated
+//! strings. Offsets stay input-relative until every incoming edge is known.
+//! A section's pieces are a run of the layout's one piece column.
+
+import std
+
+const NO_OUTPUT: u64 = u64.MAX
+
+struct Piece {
+    end: u64,
+    /// Where the piece lands once packed; `NO_OUTPUT` while nothing keeps it.
+    output: u64 = NO_OUTPUT,
+}
+
+/// A section's pieces in the piece column.
+pub struct Pieces implements std::Equality {
+    start: u32,
+    len: u32,
+}
+
+/// Splits `bytes` into strings of `unit`-byte characters, each ending at an
+/// aligned zero character, appended to `out`; null where the bytes aren't
+/// such a sequence.
+fn split_strings(bytes: []u8, unit: u64, out: mut List<Piece>) ?Pieces {
+    let n = u64(bytes.len())
+    if n == 0 || unit == 0 || n % unit != 0 {
+        return null
+    }
+    let start: usize = out.len()
+    var cursor: u64 = 0
+    for cursor < n {
+        cursor += unit
+        var zero = true
+        for b in bytes[usize(cursor - unit)..<usize(cursor)] {
+            if b != 0 {
+                zero = false
+            }
+        }
+        if zero {
+            out->push(Piece{ end: cursor, .. })
+        }
+    }
+    if out.len() == start || out[out.len() - 1].end != n {
+        out->keep_first(start)
+        return null
+    }
+    return Pieces{ start: u32(start), len: u32(out.len() - start) }
+}
+
+fn (p: Pieces).of(all: []Piece) []Piece in all {
+    return all[usize(p.start)..<(usize(p.start) + usize(p.len))]
+}
+
+/// The piece holding byte `offset`.
+fn containing(items: []Piece, offset: u64) usize {
+    var lo: usize = 0
+    var hi: usize = items.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if offset < items[mid].end {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    return lo
+}
+
+fn piece_start(items: []Piece, i: usize) u64 {
+    if i == 0 {
+        return 0
+    }
+    return items[i - 1].end
+}
+
+fn retain(items: mut []Piece, first: u64, last: u64) {
+    let from: usize = containing(items, first)
+    let to: usize = containing(items, last)
+    for i in from..<(to + 1) {
+        items[i].output = 0
+    }
+}
+
+/// Lays the live pieces out in order; returns the packed size.
+fn pack(items: mut []Piece, alignment: u64) u64 {
+    var size: u64 = 0
+    for i in 0..<items.len() {
+        if items[i].output == NO_OUTPUT {
+            continue
+        }
+        let begin: u64 = piece_start(items, i)
+        // Keep each byte's alignment residue: this never grows the section
+        // and leaves adjacent live pieces contiguous.
+        size += (begin -% size) & (alignment - 1)
+        items[i].output = size
+        size += items[i].end - begin
+    }
+    return size
+}
+
+fn translate(items: []Piece, offset: u64) u64 {
+    let i: usize = containing(items, offset)
+    return items[i].output + offset - piece_start(items, i)
+}
+
+fn copy_pieces(items: []Piece, out: mut []u8, bytes: []u8) {
+    for i, piece in items {
+        if piece.output == NO_OUTPUT {
+            continue
+        }
+        let from = usize(piece_start(items, i))
+        let at = usize(piece.output)
+        let n: usize = usize(piece.end) - from
+        out[at..<(at + n)] = bytes[from..<usize(piece.end)]
+    }
+}

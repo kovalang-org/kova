@@ -1,0 +1,1125 @@
+//! The static linker every file writer shares: which sections a bound link
+//! keeps, where each lands, and the bytes of each segment with every fixup
+//! applied. A writer names its segments and the classes of section each
+//! holds, and writes its headers around them; nothing here knows a file
+//! format.
+//!
+//! Sections are kept from the entry, the init and fini arrays, those marked
+//! to keep and, without garbage collection, every section, through each live
+//! fixup; a body's PC-table row is kept with its code. Then, segment by
+//! segment: each class's initialized sections, the rows of the PC table
+//! after the read-only data, a writer's own bytes after a class; then, in the
+//! segment holding writable data, the arrays and the thread-local template,
+//! then the zero-filled sections, which stay out of the file.
+
+import std
+import std::math
+import kova_selfhost::abi
+import kova_selfhost::image
+import kova_selfhost::target
+
+/// What a kept section holds, which decides its segment.
+pub enum Class implements std::Equality {
+    ReadOnly,
+    Code,
+    /// Read-only data holding pointers, which a loader that slides the image
+    /// writes once.
+    Relro,
+    Writable,
+    /// Mach-O's thread-local variables' descriptors, kept together.
+    ThreadDescriptors,
+}
+
+pub const CLASSES: [5]Class = [
+    Class.ReadOnly,
+    Class.Code,
+    Class.Relro,
+    Class.Writable,
+    Class.ThreadDescriptors,
+]
+
+pub fn (c: Class).index() usize {
+    match c {
+        Class.ReadOnly => return 0
+        Class.Code => return 1
+        Class.Relro => return 2
+        Class.Writable => return 3
+        Class.ThreadDescriptors => return 4
+    }
+}
+
+pub fn (c: Class).text() String {
+    match c {
+        Class.ReadOnly => return "read_only"
+        Class.Code => return "code"
+        Class.Relro => return "relro"
+        Class.Writable => return "writable"
+        Class.ThreadDescriptors => return "thread_descriptors"
+    }
+}
+
+pub struct SegmentSpec {
+    pub classes: List<Class>,
+    pub optional: bool = false,
+}
+
+/// How a thread-local's offset is counted.
+pub enum TlsModel implements std::Equality {
+    /// From the thread pointer, as ELF's local exec model: below it on
+    /// x86-64 (variant II), after its 16-byte control block on arm64.
+    ThreadPointer,
+    /// From the start of the template, as a Mach-O descriptor holds it.
+    Template,
+}
+
+pub struct Format {
+    /// Each segment's classes, in address order; the first starts with the
+    /// headers.
+    pub segments: List<SegmentSpec>,
+    /// The first segment's address.
+    pub base: u64,
+    /// Whether each segment starts a page of the file, as of memory (Mach-O),
+    /// rather than wherever the one before ends (ELF).
+    pub whole_pages: bool = false,
+    /// Whether read-only data holding pointers is `Relro`, else `ReadOnly`.
+    pub relro: bool = false,
+    pub tls: TlsModel = TlsModel.ThreadPointer,
+    /// Whether a name no input defines is imported from the system's shared
+    /// library, the writer's to bind; else it is a link issue.
+    pub imports: bool = false,
+}
+
+/// A static Linux ELF executable: a load per permission, the headers and
+/// read-only data, the code, then writable data.
+pub fn elf_format() Format {
+    var segments = List<SegmentSpec>.new()
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.ReadOnly]), .. })
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Code]), .. })
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Writable]), optional: true })
+    return Format{ segments: own segments, base: 0x400000, .. }
+}
+
+pub const NO_FIXUP: u32 = u32.MAX
+const NO_SEGMENT: u32 = u32.MAX
+
+pub struct Placed {
+    pub size: u64,
+    pub backed: u64,
+    /// Within its segment, not a file or process offset.
+    pub offset: u64 = 0,
+    pub class: Class = Class.ReadOnly,
+    pub first_fixup: u32 = NO_FIXUP,
+    pub live: bool = false,
+    /// Its merged strings, when a reference split it into them.
+    pub strings: ?Pieces = null,
+}
+
+pub struct Segment {
+    pub file: u64 = 0,
+    pub addr: u64 = 0,
+    pub alignment: u64 = 1,
+    pub backed: u64 = 0,
+    pub size: u64 = 0,
+    pub bytes: List<u8> = List<u8>.new(),
+    /// Whether it is written: a segment that isn't optional, or one with a
+    /// live section.
+    pub present: bool = false,
+}
+
+/// Bytes a writer adds after a class's sections in its segment.
+pub struct Reserve {
+    pub size: u64 = 0,
+    pub alignment: u64 = 1,
+    pub offset: u64 = 0,
+}
+
+/// Each class's initialized sections and reserve, as offsets in its segment.
+pub struct ClassRange {
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+}
+
+/// A name no input defines that the writer imports, in the order fixups
+/// first need it.
+pub struct Import {
+    pub name: u32,
+    pub weak: bool,
+}
+
+pub struct SectionRef implements std::Equality {
+    pub object: u32,
+    pub section: u32,
+}
+
+pub struct Tls {
+    pub offset: u64 = 0,
+    pub alignment: u64 = 1,
+    pub backed: u64 = 0,
+    pub size: u64 = 0,
+    /// A thread-local's offset, less its offset in the template.
+    pub bias: i64 = 0,
+}
+
+pub struct Layout {
+    pub arch: target::Arch,
+    pub format: Format,
+    /// The largest page a kernel of the target runs with.
+    pub page: u64,
+    /// The writer's headers, at the start of the first segment.
+    pub headers: u64 = 0,
+    sections_placed: List<Placed> = List<Placed>.new(),
+    /// Where each object's sections start in `placed`.
+    placed_at: List<u32> = List<u32>.new(),
+    fixup_links: List<u32> = List<u32>.new(),
+    /// Where each object's fixups start in `next_fixup`.
+    fixups_at: List<u32> = List<u32>.new(),
+    pieces: List<Piece> = List<Piece>.new(),
+    pub init_arrays: List<SectionRef> = List<SectionRef>.new(),
+    pub fini_arrays: List<SectionRef> = List<SectionRef>.new(),
+    pub segments: List<Segment> = List<Segment>.new(),
+    /// Each class's segment in `format`, `NO_SEGMENT` where it has none.
+    class_segments: [5]u32 = [NO_SEGMENT, NO_SEGMENT, NO_SEGMENT, NO_SEGMENT, NO_SEGMENT],
+    pub reserved: [5]Reserve = [
+        Reserve{ .. },
+        Reserve{ .. },
+        Reserve{ .. },
+        Reserve{ .. },
+        Reserve{ .. },
+    ],
+    pub ranges: [5]ClassRange = [
+        ClassRange{ .. },
+        ClassRange{ .. },
+        ClassRange{ .. },
+        ClassRange{ .. },
+        ClassRange{ .. },
+    ],
+    pub tls: ?Tls = null,
+    boundaries: [7]u64 = [0, 0, 0, 0, 0, 0, 0],
+    has_boundary: [7]bool = [false, false, false, false, false, false, false],
+    /// Whether a live body has a PC-table row.
+    pc_rows: bool = false,
+    pub imports: List<Import> = List<Import>.new(),
+    import_index: Map<u32, u32> = Map<u32, u32>.new(),
+}
+
+/// A link bound and its live sections found, before anything is placed.
+pub struct Linked {
+    pub bound: Bound,
+    pub layout: Layout,
+    pub entry: Value,
+}
+
+pub fn add(a: u64, b: u64) u64!LinkError {
+    let sum: ?u64 = math::checked_add(a, b)
+    if sum == null {
+        return LinkError.InvalidImage
+    }
+    return sum
+}
+
+pub fn align_up(n: u64, alignment: u64) u64!LinkError {
+    return (try add(n, alignment - 1)) & ~(alignment - 1)
+}
+
+fn max(a: u64, b: u64) u64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn min(a: u64, b: u64) u64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn alignment_of(s: image::Section) u64 {
+    return u64(1) << u64(s.alignment_log)
+}
+
+pub fn (lay: Layout).placed(object: u32, section: u32) Placed {
+    return lay.sections_placed[usize(lay.placed_at[usize(object)]) + usize(section)]
+}
+
+fn (lay: Layout).placed_index(object: u32, section: u32) usize {
+    return usize(lay.placed_at[usize(object)]) + usize(section)
+}
+
+/// The fixup after `fixup` in the same section of `object`, or `NO_FIXUP`.
+pub fn (lay: Layout).next_fixup(object: u32, fixup: u32) u32 {
+    return lay.fixup_links[usize(lay.fixups_at[usize(object)]) + usize(fixup)]
+}
+
+pub fn (lay: Layout).segment_index(c: Class) ?usize {
+    let k: u32 = lay.class_segments[c.index()]
+    if k == NO_SEGMENT {
+        return null
+    }
+    return usize(k)
+}
+
+pub fn (lay: Layout).boundary(b: Boundary) ?u64 {
+    if !lay.has_boundary[b.index()] {
+        return null
+    }
+    return lay.boundaries[b.index()]
+}
+
+fn (lay: mut Layout)->set_boundary(b: Boundary, at: u64) {
+    lay.boundaries[b.index()] = at
+    lay.has_boundary[b.index()] = true
+}
+
+/// Binds the link's names, its archives' members included, and keeps what
+/// its entry, a code address, reaches: the first steps of every writer.
+pub fn (l: mut Link)->keep(format: own Format, rows: mut Placement) Linked!LinkError {
+    let bound: Bound = try l->bind(mut rows)
+    let requested: SymbolRef = l.entry
+    if (
+        usize(requested.object) >= bound.objects.len()
+        || usize(requested.symbol) >= l.symbols(bound.objects[usize(requested.object)].object).len()
+    ) {
+        return LinkError.InvalidImage
+    }
+    let value: Value = bound.resolve(l, requested)
+    let entry: SymbolRef
+    match value {
+        Value.Undefined => return bound.undefined(value.name)
+        Value.Section => entry = value.at
+        _ => return LinkError.InvalidImage
+    }
+    let o: ObjectRef = bound.objects[usize(entry.object)].object
+    let r: ?image::Range = l.symbols(o)[usize(entry.symbol)].range()
+    if r == null {
+        return LinkError.InvalidImage
+    }
+    let s: image::Section = l.sections(o)[usize(r.section)]
+    if s.permissions != image::Permissions.Code || r.offset >= u64(s.bytes.len) {
+        return LinkError.InvalidImage
+    }
+    let layout: Layout = try Layout.build(l, bound, entry, own format)
+    return Linked{ bound: own bound, layout: own layout, entry: value }
+}
+
+fn (b: Bound).undefined(name: u32) LinkError {
+    return LinkError.UndefinedSymbol{
+        scope: String.over(b.names.scope(name)).clone(),
+        spelling: String.over(b.names.spelling(name)).clone(),
+    }
+}
+
+fn Layout.build(l: Link, b: Bound, entry: SymbolRef, format: own Format) Layout!LinkError {
+    let machine: Machine = l.machine
+    var lay = Layout{
+        arch: machine.target.arch,
+        format: own format,
+        page: u64(machine.target.max_segment_alignment()),
+        ..
+    }
+    for k, spec in lay.format.segments {
+        lay.segments->push(Segment{ present: !spec.optional, .. })
+        for c in spec.classes {
+            if lay.class_segments[c.index()] == NO_SEGMENT {
+                lay.class_segments[c.index()] = u32(k)
+            }
+        }
+    }
+    let pointer: u16 = machine.pointer_fixup()
+    var queue = List<SectionRef>.new()
+    for fi in 0..<b.objects.len() {
+        let o: ObjectRef = b.objects[fi].object
+        let sections: []image::Section = l.sections(o)
+        let fixups: []image::Fixup = l.fixups(o)
+        let base: usize = lay.sections_placed.len()
+        lay.placed_at->push(u32(base))
+        for s in sections {
+            let size: u64 = try add(u64(s.bytes.len), s.zero_fill)
+            if (
+                s.storage == image::Storage.ThreadLocal
+                && (!machine.static_tls() || s.permissions != image::Permissions.Writable)
+            ) {
+                return LinkError.UnsupportedStorage
+            }
+            let backed: u64
+            if s.permissions == image::Permissions.Writable {
+                backed = u64(s.bytes.len)
+            } else {
+                backed = size
+            }
+            lay.sections_placed->push(Placed{ size: size, backed: backed, .. })
+        }
+        let fixup_base: usize = lay.fixup_links.len()
+        lay.fixups_at->push(u32(fixup_base))
+        lay.fixup_links->append(List<u32>.filled(fixups.len(), NO_FIXUP))
+        // Insert in reverse, so each section's fixups keep input order.
+        var i: usize = fixups.len()
+        for i != 0 {
+            i -= 1
+            let p: mut Placed = mut lay.sections_placed[base + usize(fixups[i].section)]
+            lay.fixup_links[fixup_base + i] = p.first_fixup
+            p.first_fixup = u32(i)
+        }
+        for si, s in sections {
+            let meta: SectionMeta = l.section_meta(o, u32(si))
+            var class = Class.ReadOnly
+            match s.permissions {
+                image::Permissions.Code => class = Class.Code
+                image::Permissions.Writable => {
+                    class = Class.Writable
+                    if meta.thread_descriptors {
+                        class = Class.ThreadDescriptors
+                    }
+                }
+                image::Permissions.ReadOnly => {
+                    if (
+                        lay.format.relro
+                        && lay.holds_pointer(
+                            fixups,
+                            u32(fi),
+                            lay.sections_placed[base + si],
+                            pointer,
+                        )
+                    ) {
+                        class = Class.Relro
+                    }
+                }
+            }
+            lay.sections_placed[base + si].class = class
+            if b.discarded(u32(fi), u32(si)) {
+                continue
+            }
+            let ref = SectionRef{ object: u32(fi), section: u32(si) }
+            if meta.array != null {
+                if meta.array == ArrayKind.Init {
+                    lay.init_arrays->push(ref)
+                } else {
+                    lay.fini_arrays->push(ref)
+                }
+                lay->mark(mut queue, ref)
+            }
+            if !machine.gc() || meta.retain {
+                lay->mark(mut queue, ref)
+            }
+        }
+    }
+    let entry_o: ObjectRef = b.objects[usize(entry.object)].object
+    let entry_range: image::Range = l.range_of(entry_o, entry.symbol)
+    lay->mark(mut queue, SectionRef{ object: entry.object, section: entry_range.section })
+    var q: usize = 0
+    for q < queue.len() {
+        for q < queue.len() {
+            let ref: SectionRef = queue[q]
+            q += 1
+            try lay->visit(l, b, mut queue, ref)
+        }
+        // A body's PC-table row is kept with its live code and keeps nothing
+        // alive itself.
+        for fi in 0..<b.objects.len() {
+            let sections: []image::Section = l.sections(b.objects[fi].object)
+            for si, s in sections {
+                if s.pc_table && !lay.placed(u32(fi), u32(si)).live && lay.placed(u32(fi), 0).live {
+                    lay->mark(mut queue, SectionRef{ object: u32(fi), section: u32(si) })
+                }
+            }
+        }
+    }
+    return lay
+}
+
+/// Keeps what one live section's fixups reach.
+fn (lay: mut Layout)->visit(
+    l: Link,
+    b: Bound,
+    queue: mut List<SectionRef>,
+    ref: SectionRef,
+) !LinkError {
+    let machine: Machine = l.machine
+    let o: ObjectRef = b.objects[usize(ref.object)].object
+    let sections: []image::Section = l.sections(o)
+    let symbols: []image::Symbol = l.symbols(o)
+    let fixups: []image::Fixup = l.fixups(o)
+    let s: image::Section = sections[usize(ref.section)]
+    let pi: usize = lay.placed_index(ref.object, ref.section)
+    let group: ?u32 = l.section_meta(o, ref.section).group
+    if group != null {
+        for si in 0..<sections.len() {
+            if l.section_meta(o, u32(si)).group == group {
+                lay->mark(mut queue, SectionRef{ object: ref.object, section: u32(si) })
+            }
+        }
+    }
+    var ri: u32 = lay.sections_placed[pi].first_fixup
+    for ri != NO_FIXUP {
+        let rel: image::Fixup = fixups[usize(ri)]
+        ri = lay.next_fixup(ref.object, ri)
+        let width: ?u64 = machine.field_width(rel.kind)
+        if width == null {
+            return LinkError.UnsupportedFixup
+        }
+        let end: u64 = try add(rel.offset, width)
+        if end > lay.sections_placed[pi].size {
+            return LinkError.InvalidImage
+        }
+        // Fixups into zero-filled bytes need file backing.
+        lay.sections_placed[pi].backed = max(lay.sections_placed[pi].backed, end)
+        let value: Value = b.resolve(l, SymbolRef{ object: ref.object, symbol: rel.symbol })
+        match value {
+            Value.Section => {
+                let dest: SymbolRef = value.at
+                let into: ObjectRef = b.objects[usize(dest.object)].object
+                // Generated code imports functions only, and the hash seed's
+                // word: never other data or thread-local storage of the
+                // runtime or libc.
+                if !l.has_section_meta(o) && l.has_section_meta(into) {
+                    let imported: ?image::Name = imported_name(symbols[usize(rel.symbol)])
+                    if imported != null && !l.is_hash_seed(o, imported) {
+                        let r: image::Range = l.range_of(into, dest.symbol)
+                        if (
+                            l.sections(into)[usize(r.section)].permissions
+                            != image::Permissions.Code
+                        ) {
+                            return LinkError.InvalidImage
+                        }
+                    }
+                }
+                try lay->mark_target(l, b, mut queue, dest, rel, s.permissions)
+            }
+            Value.Absolute, Value.Synthetic => {}
+            Value.WeakZero => {
+                if lay.format.imports {
+                    let name: u32 = b.symbol_name(ref.object, rel.symbol)
+                    if machine.importable(b.names.scope(name), b.names.spelling(name)) {
+                        lay->add_import(name, true)
+                    }
+                }
+            }
+            Value.Undefined => {
+                let name: u32 = value.name
+                if (
+                    lay.format.imports
+                    && machine.importable(b.names.scope(name), b.names.spelling(name))
+                ) {
+                    lay->add_import(name, false)
+                } else {
+                    return b.undefined(name)
+                }
+            }
+            Value.Absent => return LinkError.InvalidImage
+        }
+    }
+    let alignment: u64 = alignment_of(s)
+    let k: ?usize = lay.segment_index(lay.sections_placed[pi].class)
+    if k == null {
+        return LinkError.InvalidImage
+    }
+    let seg: mut Segment = mut lay.segments[k]
+    seg.present = true
+    seg.alignment = max(seg.alignment, alignment)
+    if s.storage == image::Storage.ThreadLocal {
+        var tls: Tls = lay.tls ?? Tls{ .. }
+        tls.alignment = max(tls.alignment, alignment)
+        lay.tls = tls
+    }
+}
+
+fn imported_name(sym: image::Symbol) ?image::Name {
+    match sym.linkage {
+        image::Linkage.Imported => return sym.linkage.name
+        _ => return null
+    }
+}
+
+/// Whether `name` is the runtime's hash seed word, by its own spelling.
+fn (l: Link).is_hash_seed(o: ObjectRef, name: image::Name) bool {
+    return (
+        String.over(l.bytes(o, name.scope)) == "runtime"
+        && String.over(l.bytes(o, name.spelling)) == image::HASH_SEED_SPELLING
+    )
+}
+
+fn (lay: Layout).holds_pointer(fixups: []image::Fixup, object: u32, p: Placed, pointer: u16) bool {
+    var ri: u32 = p.first_fixup
+    for ri != NO_FIXUP {
+        if fixups[usize(ri)].kind == pointer {
+            return true
+        }
+        ri = lay.next_fixup(object, ri)
+    }
+    return false
+}
+
+fn (lay: mut Layout)->add_import(name: u32, weak: bool) {
+    let found: ?u32 = lay.import_index.get(name)
+    if found != null {
+        // A strong reference anywhere makes the import strong.
+        if !weak {
+            lay.imports[usize(found)].weak = false
+        }
+        return
+    }
+    lay.import_index->put(name, u32(lay.imports.len()))
+    lay.imports->push(Import{ name: name, weak: weak })
+}
+
+fn (lay: mut Layout)->mark(queue: mut List<SectionRef>, ref: SectionRef) {
+    let i: usize = lay.placed_index(ref.object, ref.section)
+    if lay.sections_placed[i].live {
+        return
+    }
+    lay.sections_placed[i].live = true
+    queue->push(ref)
+}
+
+/// The bytes a reference into strings must keep: an x86-64 PC32 field in code
+/// can name a field-relative address or a RIP-relative operand, which adds
+/// the field and any trailing immediate (at most 4 more bytes); the whole
+/// interval is kept so neither reading changes when pieces on either side
+/// go. Null where the reference isn't to a string (a one-past-end label).
+fn target_window(
+    r: image::Range,
+    rel: image::Fixup,
+    source: image::Permissions,
+    size: u64,
+) ?[2]u64 {
+    let offset: ?i64 = i64.checked(r.offset)
+    if offset == null {
+        return null
+    }
+    let raw: ?i64 = math::checked_add(offset, rel.addend)
+    if raw == null {
+        return null
+    }
+    let bias: i64
+    if source == image::Permissions.Code && rel.kind == abi::X86Fixup.Rel32.tag() {
+        bias = 8
+    } else {
+        bias = 0
+    }
+    if raw + bias < 0 || (raw >= 0 && u64(raw) >= size) {
+        return null
+    }
+    let first: u64
+    if raw > 0 {
+        first = u64(raw)
+    } else {
+        first = 0
+    }
+    let last: u64 = min(size - 1, u64(raw + bias))
+    if r.size == 0 {
+        return [first, last]
+    }
+    // A sized symbol may describe several consecutive strings.
+    return [min(first, r.offset), max(last, r.offset + r.size - 1)]
+}
+
+fn (lay: mut Layout)->mark_target(
+    l: Link,
+    b: Bound,
+    queue: mut List<SectionRef>,
+    dest: SymbolRef,
+    rel: image::Fixup,
+    source: image::Permissions,
+) !LinkError {
+    let o: ObjectRef = b.objects[usize(dest.object)].object
+    let r: image::Range = l.range_of(o, dest.symbol)
+    let s: image::Section = l.sections(o)[usize(r.section)]
+    let meta: SectionMeta = l.section_meta(o, r.section)
+    let pi: usize = lay.placed_index(dest.object, r.section)
+    let p: Placed = lay.sections_placed[pi]
+    if (
+        !p.live
+        && s.permissions == image::Permissions.ReadOnly
+        && s.zero_fill == 0
+        && p.first_fixup == NO_FIXUP
+        && meta.group == null
+    ) {
+        if meta.string_unit != null {
+            lay.sections_placed[pi].strings = split_strings(
+                l.bytes(o, s.bytes),
+                u64(meta.string_unit),
+                mut lay.pieces,
+            )
+        }
+    }
+    let pieces: ?Pieces = lay.sections_placed[pi].strings
+    if pieces != null {
+        let window: ?[2]u64 = target_window(r, rel, source, u64(s.bytes.len))
+        if window != null {
+            retain(
+                mut lay.pieces[usize(pieces.start)..<(usize(pieces.start) + usize(pieces.len))],
+                window[0],
+                window[1],
+            )
+        } else {
+            // Not a reference to a string: keep the original section and its
+            // unchanged coordinates.
+            lay.sections_placed[pi].strings = null
+        }
+    }
+    lay->mark(mut queue, SectionRef{ object: dest.object, section: r.section })
+}
+
+/// Places `p` (at `pi`) at the end of `seg`.
+fn (lay: mut Layout)->place(k: usize, pi: usize, alignment: u64) !LinkError {
+    let offset: u64 = try align_up(lay.segments[k].size, alignment)
+    lay.sections_placed[pi].offset = offset
+    let pieces: ?Pieces = lay.sections_placed[pi].strings
+    if pieces != null {
+        let size: u64 = pack(
+            mut lay.pieces[usize(pieces.start)..<(usize(pieces.start) + usize(pieces.len))],
+            alignment,
+        )
+        lay.sections_placed[pi].size = size
+        lay.sections_placed[pi].backed = size
+    }
+    let p: Placed = lay.sections_placed[pi]
+    lay.segments[k].size = try add(offset, p.size)
+    if p.backed != 0 {
+        lay.segments[k].backed = try add(offset, p.backed)
+    }
+}
+
+fn (l: Link).array_priority(b: Bound, ref: SectionRef) u32 {
+    let p: ?u16 = l.section_meta(b.objects[usize(ref.object)].object, ref.section).priority
+    // LLD places named priorities (even 65535) before unsuffixed arrays.
+    if p == null {
+        return 65536
+    }
+    return u32(p)
+}
+
+fn (lay: mut Layout)->place_arrays(l: Link, b: Bound, k: usize) !LinkError {
+    for kind in 0..<2 {
+        var list = List<SectionRef>.new()
+        if kind == 0 {
+            list->append(lay.init_arrays[0..])
+        } else {
+            list->append(lay.fini_arrays[0..])
+        }
+        if list.len() == 0 {
+            continue
+        }
+        // Stable within a priority.
+        list->sort_by(fn(x: SectionRef, y: SectionRef) bool {
+            return l.array_priority(b, x) < l.array_priority(b, y)
+        })
+        lay.segments[k].size = try align_up(lay.segments[k].size, 8)
+        if kind == 0 {
+            lay->set_boundary(Boundary.InitStart, lay.segments[k].size)
+        } else {
+            lay->set_boundary(Boundary.FiniStart, lay.segments[k].size)
+        }
+        for ref in list {
+            let s: image::Section = (
+                l.sections(b.objects[usize(ref.object)].object)[usize(ref.section)]
+            )
+            let pi: usize = lay.placed_index(ref.object, ref.section)
+            let p: Placed = lay.sections_placed[pi]
+            if (
+                s.permissions != image::Permissions.Writable
+                || s.storage != image::Storage.Ordinary
+                || alignment_of(s) > 8
+                || p.size % 8 != 0
+                || p.backed != p.size
+            ) {
+                return LinkError.InvalidImage
+            }
+            try lay->place(k, pi, 8)
+        }
+        if kind == 0 {
+            lay.init_arrays = own list
+            lay->set_boundary(Boundary.InitEnd, lay.segments[k].size)
+        } else {
+            lay.fini_arrays = own list
+            lay->set_boundary(Boundary.FiniEnd, lay.segments[k].size)
+        }
+    }
+}
+
+fn (lay: mut Layout)->place_tls(l: Link, b: Bound, k: usize) !LinkError {
+    if lay.tls == null {
+        return
+    }
+    var tls: Tls = lay.tls
+    tls.offset = try align_up(lay.segments[k].size, tls.alignment)
+    lay.segments[k].size = tls.offset
+    // One initialized prefix followed by zero-fill. Reserving all of it in
+    // the writable load avoids overlap with ordinary data or BSS.
+    for pass in 0..<2 {
+        let backed: bool = pass == 0
+        for fi in 0..<b.objects.len() {
+            let sections: []image::Section = l.sections(b.objects[fi].object)
+            for si, s in sections {
+                let pi: usize = lay.placed_index(u32(fi), u32(si))
+                let p: Placed = lay.sections_placed[pi]
+                if p.live && s.storage == image::Storage.ThreadLocal && (p.backed != 0) == backed {
+                    try lay->place(k, pi, alignment_of(s))
+                    if backed {
+                        tls.backed = lay.segments[k].backed - tls.offset
+                    }
+                }
+            }
+        }
+    }
+    tls.size = lay.segments[k].size - tls.offset
+    match lay.format.tls {
+        TlsModel.Template => tls.bias = 0
+        TlsModel.ThreadPointer => {
+            if lay.arch == target::Arch.X8664 {
+                // Variant II: the block ends at the thread pointer, aligned.
+                tls.bias = -i64(try align_up(tls.size, tls.alignment))
+            } else {
+                // Variant I: the block follows the thread pointer's 16-byte
+                // control block, aligned.
+                tls.bias = i64(try align_up(16, tls.alignment))
+            }
+        }
+    }
+    lay.tls = tls
+}
+
+/// Places every live section, segment by segment from the format's base,
+/// after `headers` bytes at the start of the first, and each class's reserve
+/// after it.
+pub fn (lay: mut Layout)->arrange(l: Link, b: Bound, headers: u64) !LinkError {
+    for fi in 0..<b.objects.len() {
+        let sections: []image::Section = l.sections(b.objects[fi].object)
+        for si, s in sections {
+            if s.pc_table && lay.placed(u32(fi), u32(si)).live {
+                lay.pc_rows = true
+            }
+        }
+    }
+    for k, spec in lay.format.segments {
+        for c in spec.classes {
+            if lay.reserved[c.index()].size != 0 {
+                lay.segments[k].present = true
+            }
+        }
+    }
+    var file: u64 = 0
+    var addr: u64 = lay.format.base
+    var first = true
+    for k in 0..<lay.segments.len() {
+        if !lay.segments[k].present {
+            continue
+        }
+        let classes: List<Class> = lay.format.segments[k].classes.clone()
+        if first {
+            lay.headers = headers
+            // The headers start the segment of read-only data.
+            if !has_class(classes, Class.ReadOnly) {
+                return LinkError.InvalidImage
+            }
+            lay->set_boundary(Boundary.Header, 0)
+            lay.segments[k].size = headers
+            lay.segments[k].backed = headers
+            first = false
+        }
+        let writable: bool = has_class(classes, Class.Writable)
+        // Ordinary initialized data, arrays, the TLS template, then ordinary
+        // BSS. A zero-fill tail stays out of the file.
+        for pass in 0..<2 {
+            let backed: bool = pass == 0
+            if !backed && writable {
+                try lay->place_arrays(l, b, k)
+                try lay->place_tls(l, b, k)
+            }
+            for c in classes {
+                let start: u64 = lay.segments[k].size
+                for fi in 0..<b.objects.len() {
+                    let o: ObjectRef = b.objects[fi].object
+                    let sections: []image::Section = l.sections(o)
+                    for si, s in sections {
+                        let pi: usize = lay.placed_index(u32(fi), u32(si))
+                        let p: Placed = lay.sections_placed[pi]
+                        if (
+                            !p.live
+                            || p.class != c
+                            || s.storage != image::Storage.Ordinary
+                            || s.pc_table
+                            || l.section_meta(o, u32(si)).array != null
+                            || (p.backed != 0) != backed
+                        ) {
+                            continue
+                        }
+                        try lay->place(k, pi, alignment_of(s))
+                    }
+                }
+                if !backed {
+                    continue
+                }
+                // The PC table's rows, one after another in their code's order.
+                if c == Class.ReadOnly && lay.pc_rows {
+                    lay.segments[k].size = try align_up(lay.segments[k].size, 4)
+                    lay->set_boundary(Boundary.PcStart, lay.segments[k].size)
+                    for fi in 0..<b.objects.len() {
+                        let sections: []image::Section = l.sections(b.objects[fi].object)
+                        for si, s in sections {
+                            let pi: usize = lay.placed_index(u32(fi), u32(si))
+                            let p: Placed = lay.sections_placed[pi]
+                            if !p.live || !s.pc_table {
+                                continue
+                            }
+                            if (
+                                s.permissions != image::Permissions.ReadOnly
+                                || alignment_of(s) != 4
+                                || p.size != 16
+                            ) {
+                                return LinkError.InvalidImage
+                            }
+                            try lay->place(k, pi, 4)
+                        }
+                    }
+                    lay->set_boundary(Boundary.PcEnd, lay.segments[k].size)
+                }
+                let r: Reserve = lay.reserved[c.index()]
+                if r.size != 0 {
+                    lay.segments[k].alignment = max(lay.segments[k].alignment, r.alignment)
+                    let offset: u64 = try align_up(lay.segments[k].size, r.alignment)
+                    lay.reserved[c.index()].offset = offset
+                    lay.segments[k].size = try add(offset, r.size)
+                    lay.segments[k].backed = lay.segments[k].size
+                }
+                lay.ranges[c.index()] = ClassRange{ start: start, end: lay.segments[k].size }
+            }
+        }
+        let seg: mut Segment = mut lay.segments[k]
+        let load_alignment: u64 = max(lay.page, seg.alignment)
+        if lay.format.whole_pages {
+            seg.file = try align_up(file, load_alignment)
+            seg.addr = try align_up(addr, load_alignment)
+            file = try add(seg.file, try align_up(seg.backed, load_alignment))
+            addr = try add(seg.addr, try align_up(seg.size, load_alignment))
+        } else {
+            // A pure BSS load has no mapped file page; start its anonymous
+            // mapping on an aligned page rather than at a file-page residue.
+            if seg.backed == 0 {
+                seg.file = try align_up(file, load_alignment)
+            } else {
+                seg.file = try align_up(file, seg.alignment)
+            }
+            seg.addr = try add(try align_up(addr, load_alignment), seg.file % load_alignment)
+            file = try add(seg.file, seg.backed)
+            addr = try add(seg.addr, seg.size)
+        }
+        if addr > 0x8000_0000_0000 {
+            return LinkError.InvalidImage
+        }
+    }
+}
+
+fn has_class(classes: []Class, c: Class) bool {
+    for x in classes {
+        if x == c {
+            return true
+        }
+    }
+    return false
+}
+
+/// Zeroes every present segment's file bytes.
+pub fn (lay: mut Layout)->allocate() {
+    for k in 0..<lay.segments.len() {
+        if !lay.segments[k].present {
+            continue
+        }
+        lay.segments[k].bytes = List<u8>.filled(usize(lay.segments[k].backed), 0)
+    }
+}
+
+/// The address of a live section's byte `offset`.
+pub fn (lay: Layout).section_address(p: Placed, offset: u64) u64 {
+    return lay.segments[lay.segment_index(p.class) ?? 0].addr + p.offset + offset
+}
+
+/// Where a bound value lands.
+pub fn (lay: Layout).address(l: Link, b: Bound, value: Value) abi::FileBinding {
+    match value {
+        Value.WeakZero => return abi::FileBinding.WeakZero
+        Value.Absolute => return abi::FileBinding.Address{ address: value.value }
+        Value.Synthetic => {
+            let c: Class
+            if (
+                value.boundary == Boundary.PcStart
+                || value.boundary == Boundary.PcEnd
+                || value.boundary == Boundary.Header
+            ) {
+                c = Class.ReadOnly
+            } else {
+                c = Class.Writable
+            }
+            let offset: ?u64 = lay.boundary(value.boundary)
+            if offset == null {
+                return abi::FileBinding.Address{ address: 0 }
+            }
+            return abi::FileBinding.Address{
+                address: lay.segments[lay.segment_index(c) ?? 0].addr + offset,
+            }
+        }
+        Value.Section => {
+            let o: ObjectRef = b.objects[usize(value.at.object)].object
+            let r: image::Range = l.range_of(o, value.at.symbol)
+            let s: image::Section = l.sections(o)[usize(r.section)]
+            let p: Placed = lay.placed(value.at.object, r.section)
+            let offset: u64 = p.offset + r.offset
+            if s.storage == image::Storage.ThreadLocal {
+                let tls: ?Tls = lay.tls
+                if tls == null {
+                    panic("a thread-local is placed without a template")
+                }
+                return abi::FileBinding.ThreadOffset{ offset: i64(offset - tls.offset) + tls.bias }
+            }
+            return abi::FileBinding.Address{ address: lay.section_address(p, r.offset) }
+        }
+        _ => panic("an absent or undefined value has no address")
+    }
+}
+
+/// The address a fixup binds and the addend to apply: a reference into
+/// merged strings lands on its string's new place.
+pub fn (lay: Layout).relocation_target(
+    l: Link,
+    b: Bound,
+    value: Value,
+    rel: image::Fixup,
+) RelocationTarget {
+    match value {
+        Value.Section => {
+            let o: ObjectRef = b.objects[usize(value.at.object)].object
+            let r: image::Range = l.range_of(o, value.at.symbol)
+            let p: Placed = lay.placed(value.at.object, r.section)
+            let pieces: ?Pieces = p.strings
+            if pieces != null {
+                let raw: i64 = i64(r.offset) + rel.addend
+                let anchor: u64
+                if raw > 0 {
+                    anchor = u64(raw)
+                } else {
+                    anchor = 0
+                }
+                let at: u64 = translate(pieces.of(lay.pieces), anchor)
+                return RelocationTarget{
+                    binding: abi::FileBinding.Address{ address: lay.section_address(p, at) },
+                    addend: raw - i64(anchor),
+                }
+            }
+        }
+        _ => {}
+    }
+    return RelocationTarget{ binding: lay.address(l, b, value), addend: rel.addend }
+}
+
+pub struct RelocationTarget {
+    pub binding: abi::FileBinding,
+    pub addend: i64,
+}
+
+/// Copies each live section into its segment and applies its fixups by the
+/// architecture's encoding of the bound address.
+pub fn (lay: mut Layout)->fill(l: Link, b: Bound) !LinkError {
+    for fi in 0..<b.objects.len() {
+        let o: ObjectRef = b.objects[fi].object
+        let sections: []image::Section = l.sections(o)
+        let fixups: []image::Fixup = l.fixups(o)
+        for si, s in sections {
+            let p: Placed = lay.placed(u32(fi), u32(si))
+            if !p.live {
+                continue
+            }
+            let k: usize = lay.segment_index(p.class) ?? 0
+            let bytes: []u8 = l.bytes(o, s.bytes)
+            let at = usize(p.offset)
+            let pieces: ?Pieces = p.strings
+            if pieces != null {
+                copy_pieces(
+                    pieces.of(lay.pieces),
+                    mut lay.segments[k].bytes[at..<(at + usize(p.backed))],
+                    bytes,
+                )
+            } else if bytes.len() != 0 {
+                lay.segments[k].bytes[at..<(at + bytes.len())] = bytes
+            }
+            var ri: u32 = p.first_fixup
+            for ri != NO_FIXUP {
+                let rel: image::Fixup = fixups[usize(ri)]
+                ri = lay.next_fixup(u32(fi), ri)
+                let field: u64 = p.offset + rel.offset
+                let width: ?u64 = l.machine.field_width(rel.kind)
+                if width == null {
+                    return LinkError.UnsupportedFixup
+                }
+                let value: Value = b.resolve(l, SymbolRef{ object: u32(fi), symbol: rel.symbol })
+                let t: RelocationTarget = lay.relocation_target(l, b, value, rel)
+                let place: u64 = lay.segments[k].addr + field
+                let f = usize(field)
+                if (
+                    apply(
+                        lay.arch,
+                        mut lay.segments[k].bytes[f..<(f + usize(width))],
+                        place,
+                        t.binding,
+                        t.addend,
+                        rel.kind,
+                    ).error
+                    != null
+                ) {
+                    return LinkError.UnsupportedFixup
+                }
+            }
+        }
+    }
+}
+
+fn apply(
+    arch: target::Arch,
+    field: mut []u8,
+    place: u64,
+    binding: abi::FileBinding,
+    addend: i64,
+    kind: u16,
+) !abi::RelocationError {
+    if arch == target::Arch.Arm64 {
+        let k: ?abi::ArmFixup = abi::ArmFixup.from_tag(kind)
+        if k == null {
+            return abi::RelocationError.Unsupported
+        }
+        return try k.apply_file(mut field, place, binding, addend)
+    }
+    let k: ?abi::X86Fixup = abi::X86Fixup.from_tag(kind)
+    if k == null {
+        return abi::RelocationError.Unsupported
+    }
+    return try k.apply_file(mut field, place, binding, addend)
+}
+
+/// The largest code a direct arm64 branch spans: no veneers bridge a longer
+/// one.
+const BRANCH_SPAN: u64 = 128 << 20
+
+/// A static ELF executable's link up to its file: bound, kept, placed after
+/// its headers (the file header, a load per present segment, a TLS header
+/// where there is a template, and the stack's) and filled.
+pub fn (l: mut Link)->place_elf(rows: mut Placement) Linked!LinkError {
+    var linked: Linked = try l->keep(elf_format(), mut rows)
+    let has_rw: bool = linked.layout.segments[2].present
+    var phnum: u64 = 3
+    if has_rw {
+        phnum = 4
+    }
+    if linked.layout.tls != null {
+        phnum += 1
+    }
+    let headers: u64 = 64 + 56 * phnum
+    try linked.layout->arrange(l, linked.bound, headers)
+    let code: u64 = linked.layout.segments[1].size
+    if linked.layout.arch == target::Arch.Arm64 && code > BRANCH_SPAN {
+        return LinkError.BranchRange{ size: code }
+    }
+    linked.layout->allocate()
+    try linked.layout->fill(l, linked.bound)
+    rows->placed(l, linked.bound, linked.layout)
+    return linked
+}

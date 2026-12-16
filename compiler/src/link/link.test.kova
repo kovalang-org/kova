@@ -1,0 +1,784 @@
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::image
+import kova_selfhost::target
+
+fn put16(b: mut List<u8>, at: usize, v: u16) {
+    b[at..<(at + 2)] = u16.to_little_endian(v)
+}
+
+fn put32(b: mut List<u8>, at: usize, v: u32) {
+    b[at..<(at + 4)] = u32.to_little_endian(v)
+}
+
+fn put64(b: mut List<u8>, at: usize, v: u64) {
+    b[at..<(at + 8)] = u64.to_little_endian(v)
+}
+
+/// A relocatable x86-64 object: a COMDAT code section, a TLS `.tbss`, an
+/// init array of priority 500, a local TLS symbol, a global function `foo`,
+/// an undefined weak `weak`, and the six relocation types the bundles use.
+fn elf_fixture() List<u8> {
+    var b = List<u8>.filled(1024, 0)
+    b[0..<7] = [u8(0x7f), 0x45, 0x4c, 0x46, 2, 1, 1]
+    put16(mut b, 16, 1)
+    put16(mut b, 18, 62)
+    put32(mut b, 20, 1)
+    put64(mut b, 40, 64)
+    put16(mut b, 52, 64)
+    put16(mut b, 58, 64)
+    put16(mut b, 60, 9)
+    put16(mut b, 62, 1)
+    let shnames: String = "\x00.init_array.00500\x00"
+    b[640..<(640 + shnames.len())] = shnames
+    b[672..<682] = "\x00foo\x00weak\x00"
+    // name, type, flags, offset, size, link, info, alignment
+    let entries: [8][8]u64 = [
+        [0, 3, 0, 640, u64(shnames.len()), 0, 0, 1],
+        [0, 3, 0, 672, 10, 0, 0, 1],
+        [0, 1, 0x206, 688, 32, 0, 0, 16],
+        [0, 8, 0x403, 0, 32, 0, 0, 8],
+        [1, 14, 3, 728, 8, 0, 0, 8],
+        [0, 2, 0, 736, 96, 2, 2, 8],
+        [0, 4, 0x200, 832, 144, 6, 3, 8],
+        [0, 17, 0, 976, 12, 6, 2, 4],
+    ]
+    for i, v in entries {
+        let sh: usize = (i + 2) * 64
+        put32(mut b, sh, u32(v[0]))
+        put32(mut b, sh + 4, u32(v[1]))
+        put64(mut b, sh + 8, v[2])
+        put64(mut b, sh + 24, v[3])
+        put64(mut b, sh + 32, v[4])
+        put32(mut b, sh + 40, u32(v[5]))
+        put32(mut b, sh + 44, u32(v[6]))
+        put64(mut b, sh + 48, v[7])
+        let entsize: u64
+        if v[1] == 2 || v[1] == 4 {
+            entsize = 24
+        } else if v[1] == 17 {
+            entsize = 4
+        } else {
+            entsize = 0
+        }
+        put64(mut b, sh + 56, entsize)
+    }
+    b[688] = 0xcc
+    // A local TLS symbol in .tbss.
+    b[760 + 4] = 6
+    put16(mut b, 760 + 6, 4)
+    put64(mut b, 760 + 8, 8)
+    // A global function in the code.
+    put32(mut b, 784, 1)
+    b[784 + 4] = 0x12
+    put16(mut b, 784 + 6, 3)
+    put64(mut b, 784 + 16, 32)
+    // An undefined weak symbol.
+    put32(mut b, 808, 5)
+    b[808 + 4] = 0x20
+    let kinds: [6]u32 = [1, 2, 4, 10, 11, 23]
+    let syms: [6]u32 = [2, 2, 2, 2, 3, 1]
+    for i in 0..<6 {
+        let r: usize = 832 + i * 24
+        var offset = u64(i * 4)
+        if i != 0 {
+            offset += 4
+        }
+        put64(mut b, r, offset)
+        put32(mut b, r + 8, kinds[i])
+        put32(mut b, r + 12, syms[i])
+        put64(mut b, r + 16, u64.wrap(i64(-4)))
+    }
+    put32(mut b, 976, 1)
+    put32(mut b, 980, 3)
+    put32(mut b, 984, 7)
+    return b
+}
+
+/// `bytes` read as one ELF object of its own source; the source's last
+/// fragment.
+fn read_object(bytes: []u8) ObjectRef!LinkError {
+    var l = Link.new(X86_64_LINUX_MUSL)
+    return try l->read_into(bytes)
+}
+
+fn (l: mut Link)->read_into(bytes: []u8) ObjectRef!LinkError {
+    let packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
+        image::Image.new(),
+        List<u8>.from(bytes),
+    )
+    if packet.error != null {
+        return LinkError.InvalidObject
+    }
+    let s: u32 = l->add_source(Source.of(own packet))
+    let c: image::Span!image::WireError = l.sources[usize(s)].packet->append_bytes("C")
+    if c.error != null {
+        return LinkError.InvalidObject
+    }
+    let f: u32 = try l->read_elf(s, c, 0, bytes.len())
+    return ObjectRef{ source: s, fragment: f }
+}
+
+fn (l: Link).refused_name(o: ObjectRef) String {
+    let r: ?image::Span = l.refused(o)
+    if r == null {
+        return ""
+    }
+    return String.over(l.bytes(o, r)).clone()
+}
+
+test "ET_REL bytes map to neutral sections, symbols and all six bundle relocations" {
+    let bytes: List<u8> = elf_fixture()
+    var l = Link.new(X86_64_LINUX_MUSL)
+    let o: ObjectRef = try l->read_into(bytes)
+    let sections: []image::Section = l.sections(o)
+    testing::expect(sections.len() == 3)
+    testing::expect(sections[0].permissions == image::Permissions.Code)
+    testing::expect(l.bytes(o, sections[0].bytes)[0] == 0xcc)
+    testing::expect(sections[0].alignment_log == 4)
+    testing::expect(sections[1].storage == image::Storage.ThreadLocal)
+    testing::expect(sections[1].bytes.len == 0)
+    testing::expect(sections[1].zero_fill == 32)
+    testing::expect(l.section_meta(o, 2).priority == u16(500))
+    testing::expect(l.section_meta(o, 0).group == u32(0))
+    testing::expect(String.over(l.bytes(o, l.groups(o)[0])) == "foo")
+    let symbols: []image::Symbol = l.symbols(o)
+    testing::expect(l.range_of(o, 1).offset == 8)
+    testing::expect(symbols[1].storage == image::Storage.ThreadLocal)
+    let foo: ?image::Name = symbol_name_of(symbols[2])
+    testing::expect(foo != null && String.over(l.bytes(o, foo.spelling)) == "foo")
+    let weak: ?image::Name = imported_name(symbols[3])
+    testing::expect(weak != null && String.over(l.bytes(o, weak.spelling)) == "weak")
+    testing::expect(l.symbol_meta(o, 3).weak)
+    let fixups: []image::Fixup = l.fixups(o)
+    testing::expect(fixups.len() == 6)
+    let kinds: [6]u16 = [
+        abi::X86Fixup.Abs64.tag(),
+        abi::X86Fixup.Rel32.tag(),
+        abi::X86Fixup.Rel32.tag(),
+        abi::X86Fixup.Abs32.tag(),
+        abi::X86Fixup.Abs32Signed.tag(),
+        abi::X86Fixup.ThreadPointer32.tag(),
+    ]
+    for i, r in fixups {
+        testing::expect(r.kind == kinds[i])
+        testing::expect(r.addend == -4)
+        var want = u64(i * 4)
+        if i != 0 {
+            want += 4
+        }
+        testing::expect(r.offset == want)
+    }
+}
+
+test "ET_REL rejects truncated sections, unsupported relocations and out-of-range fields" {
+    var bytes: List<u8> = elf_fixture()
+    testing::expect(read_object(bytes[0..<975]).error == LinkError.InvalidObject)
+    // GOTPCREL
+    put32(mut bytes, 840, 9)
+    var l = Link.new(X86_64_LINUX_MUSL)
+    let o: ObjectRef = try l->read_into(bytes)
+    testing::expect(l.refused_name(o) == "R_X86_64_GOTPCREL")
+    put32(mut bytes, 840, 1)
+    put64(mut bytes, 832, 25)
+    testing::expect(read_object(bytes).error == LinkError.InvalidObject)
+}
+
+test "arm64 ET_REL relocations map to arm64 kinds, a GOT load to an address, an unknown one by name" {
+    var bytes: List<u8> = elf_fixture()
+    put16(mut bytes, 18, 183)
+    // ldr x3, [x2, :got_lo12:foo]
+    put32(mut bytes, 688 + 12, 0xf9400043)
+    // ABS64, CALL26, LD64_GOT_LO12_NC, ADR_GOT_PAGE, TLSLE_ADD_TPREL_LO12_NC,
+    // TLSLE_ADD_TPREL_HI12
+    let types: [6]u32 = [257, 283, 312, 311, 551, 549]
+    for i in 0..<6 {
+        put32(mut bytes, 832 + i * 24 + 8, types[i])
+    }
+    var l = Link.new(ARM64_LINUX_MUSL)
+    let o: ObjectRef = try l->read_into(bytes)
+    let kinds: [6]u16 = [
+        abi::ArmFixup.Abs64.tag(),
+        abi::ArmFixup.Call26.tag(),
+        abi::ArmFixup.AddAbsLo12Nc.tag(),
+        abi::ArmFixup.AdrPrelPgHi21.tag(),
+        abi::ArmFixup.TlsleAddTprelLo12Nc.tag(),
+        abi::ArmFixup.TlsleAddTprelHi12.tag(),
+    ]
+    for i, r in l.fixups(o) {
+        testing::expect(r.kind == kinds[i])
+    }
+    let code: []u8 = l.bytes(o, l.sections(o)[0].bytes)
+    testing::expect(u32.from_little_endian(code[12..<16]) == 0x91000043)
+    testing::expect(l.refused_name(o) == "")
+    // TLSDESC_CALL
+    put32(mut bytes, 832 + 8, 569)
+    let tlsdesc: ObjectRef = try l->read_into(bytes)
+    testing::expect(l.refused_name(tlsdesc) == "R_AARCH64_TLSDESC_CALL")
+    put32(mut bytes, 832 + 8, 0xfffe)
+    let unknown: ObjectRef = try l->read_into(bytes)
+    testing::expect(l.refused_name(unknown) == "aarch64 relocation 65534")
+    put32(mut bytes, 832 + 8, 257)
+    // A 32-bit load can't hold an address.
+    put32(mut bytes, 688 + 12, 0xb9400043)
+    testing::expect(l->read_into(bytes).error == LinkError.UnsupportedObject)
+}
+
+test "stand-in GOTTPOFF MOV relaxes to the same signed TPOFF32 field" {
+    // mov r11, [rip+disp32]
+    var insn: [3]u8 = [u8(0x4c), 0x8b, 0x1d]
+    try relax_tls_mov(mut insn[0..])
+    testing::expect(insn == [u8(0x49), 0xc7, 0xc3])
+    testing::expect(relax_tls_mov(mut insn[0..]).error == LinkError.UnsupportedObject)
+    // add r11, [rip+disp32] must not become a mov; a 32-bit MOV; SIB, not
+    // RIP-relative.
+    let bad: [3][3]u8 = [[u8(0x4c), 0x03, 0x1d], [u8(0x44), 0x8b, 0x1d], [u8(0x48), 0x8b, 0x1c]]
+    for b in bad {
+        insn = b
+        testing::expect(relax_tls_mov(mut insn[0..]).error == LinkError.UnsupportedObject)
+        testing::expect(insn == b)
+    }
+    testing::expect(try priority_of(".init_array") == null)
+    testing::expect(try priority_of(".fini_array.65535") == u16(65535))
+}
+
+test "wide strings split only on aligned zero code units and retain original alignment" {
+    let bytes: String = "d\x00e\x00a\x00d\x00\x00\x00\x00\x00a\x00b\x00\x00\x00c\x00\x00\x00"
+    var all = List<Piece>.new()
+    let pieces: ?Pieces = split_strings(bytes, 2, mut all)
+    testing::expect(pieces != null && pieces.len == 4)
+    retain(mut all[0..], 14, 15)
+    testing::expect(pack(mut all[0..], 4) == 6)
+    testing::expect(translate(all, 14) == 2)
+    var out: [6]u8 = [6]u8.filled(0)
+    copy_pieces(all, mut out[0..], bytes)
+    testing::expect(out == [u8(0x61), 0, 0x62, 0, 0, 0])
+    var none = List<Piece>.new()
+    testing::expect(split_strings("x\x00y\x00", 2, mut none) == null)
+}
+
+/// An archive: a GNU index of `names` (each naming the member at the same
+/// place of `members`, or past the end where that is null), then the members.
+fn gnu_archive(names: []String, members: []?usize, bodies: []List<u8>) List<u8> {
+    var index = List<u8>.new()
+    index->append(u32.to_big_endian(u32(names.len())))
+    let offsets_at: usize = index.len()
+    for _ in names {
+        index->append(u32.to_big_endian(0))
+    }
+    for n in names {
+        index->append(n)
+        index->push(0)
+    }
+    var out = List<u8>.new()
+    out->append("!<arch>\n")
+    append_member(mut out, "/", index)
+    var starts = List<u32>.new()
+    for body in bodies {
+        starts->push(u32(out.len()))
+        append_member(mut out, "x.o/", body)
+    }
+    for i, m in members {
+        let at: u32
+        if m != null {
+            at = starts[m]
+        } else {
+            at = 0xffff_fff0
+        }
+        out[(8 + 60 + offsets_at + 4 * i)..<(8 + 60 + offsets_at + 4 * i + 4)] = u32.to_big_endian(
+            at,
+        )
+    }
+    return out
+}
+
+fn append_member(out: mut List<u8>, name: String, body: []u8) {
+    append_unpadded(mut out, name, body)
+    if body.len() % 2 != 0 {
+        out->push(10)
+    }
+}
+
+fn append_unpadded(out: mut List<u8>, name: String, body: []u8) {
+    var header = List<u8>.filled(60, 32)
+    header[0..<name.len()] = name
+    let size = "${body.len()}"
+    header[48..<(48 + size.len())] = size
+    header[58] = 96
+    header[59] = 10
+    out->append(own header)
+    out->append(body)
+}
+
+/// A relocatable x86-64 object of one code section that defines `defines`
+/// and holds a PC-relative field naming each of `imports` (weak where
+/// `weak`).
+fn elf_object(defines: []String, imports: []String, weak: bool) List<u8> {
+    var strings = List<u8>.from([u8(0)])
+    var symbols = List<u8>.filled(24, 0)
+    var relas = List<u8>.new()
+    for name in defines {
+        let at = u32(strings.len())
+        strings->append(name)
+        strings->push(0)
+        var sym = List<u8>.filled(24, 0)
+        sym[0..<4] = u32.to_little_endian(at)
+        sym[4] = 0x12
+        sym[6..<8] = u16.to_little_endian(3)
+        symbols->append(own sym)
+    }
+    for name in imports {
+        let at = u32(strings.len())
+        strings->append(name)
+        strings->push(0)
+        var sym = List<u8>.filled(24, 0)
+        sym[0..<4] = u32.to_little_endian(at)
+        sym[4] = 0x10
+        if weak {
+            sym[4] = 0x20
+        }
+        let index = u32(symbols.len() / 24)
+        symbols->append(own sym)
+        var rela = List<u8>.filled(24, 0)
+        rela[8..<12] = u32.to_little_endian(2)
+        rela[12..<16] = u32.to_little_endian(index)
+        rela[16..<24] = u64.to_little_endian(u64.wrap(i64(-4)))
+        relas->append(own rela)
+    }
+    // The null section, section names, strings, code, symbols, relocations.
+    let data: usize = 64 + 6 * 64
+    let code_at: usize = data + 1
+    let strings_at: usize = code_at + 4
+    let symbols_at: usize = (strings_at + strings.len() + 7) / 8 * 8
+    let relas_at: usize = symbols_at + symbols.len()
+    var b = List<u8>.filled(relas_at + relas.len(), 0)
+    b[0..<7] = [u8(0x7f), 0x45, 0x4c, 0x46, 2, 1, 1]
+    put16(mut b, 16, 1)
+    put16(mut b, 18, 62)
+    put32(mut b, 20, 1)
+    put64(mut b, 40, 64)
+    put16(mut b, 52, 64)
+    put16(mut b, 58, 64)
+    put16(mut b, 60, 6)
+    put16(mut b, 62, 1)
+    // type, flags, offset, size, link, info, alignment, entry size
+    let headers: [5][8]u64 = [
+        [3, 0, u64(data), 1, 0, 0, 1, 0],
+        [3, 0, u64(strings_at), u64(strings.len()), 0, 0, 1, 0],
+        [1, 6, u64(code_at), 4, 0, 0, 4, 0],
+        [2, 0, u64(symbols_at), u64(symbols.len()), 2, 1, 8, 24],
+        [4, 0, u64(relas_at), u64(relas.len()), 4, 3, 8, 24],
+    ]
+    for i, h in headers {
+        let sh: usize = 64 + (i + 1) * 64
+        put32(mut b, sh + 4, u32(h[0]))
+        put64(mut b, sh + 8, h[1])
+        put64(mut b, sh + 24, h[2])
+        put64(mut b, sh + 32, h[3])
+        put32(mut b, sh + 40, u32(h[4]))
+        put32(mut b, sh + 44, u32(h[5]))
+        put64(mut b, sh + 48, h[6])
+        put64(mut b, sh + 56, h[7])
+    }
+    b[strings_at..<(strings_at + strings.len())] = strings
+    b[symbols_at..<relas_at] = symbols
+    b[relas_at..] = relas
+    return b
+}
+
+/// A source of one fragment: a code section, symbols that define `defines`
+/// and import `imports` (each weak where `weak`), a fixup naming each import,
+/// and metadata where an object reader would give it (one COMDAT group).
+fn object_source(
+    defines: []String,
+    imports: []String,
+    weak: bool,
+    group: ?String,
+) Source!image::WireError {
+    var packet = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = try packet->append_bytes([u8(0), 0, 0, 0])
+    var symbols = List<image::Symbol>.new()
+    var fixups = List<image::Fixup>.new()
+    var metas = List<SymbolMeta>.new()
+    for name in defines {
+        let n: image::Name = try packet->name("C", name)
+        symbols->push(
+            image::Symbol{
+                linkage: image::Linkage.Global{
+                    definition: image::Definition{
+                        name: n,
+                        range: image::Range{ section: 0, size: 0, .. },
+                    },
+                },
+                ..
+            },
+        )
+        metas->push(SymbolMeta{ weak: weak, .. })
+    }
+    for name in imports {
+        let n: image::Name = try packet->name("C", name)
+        fixups->push(
+            image::Fixup{
+                section: 0,
+                offset: 0,
+                symbol: u32(symbols.len()),
+                kind: abi::X86Fixup.Abs64.tag(),
+                addend: 0,
+            },
+        )
+        symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: n }, .. })
+        metas->push(SymbolMeta{ weak: weak, .. })
+    }
+    let sections = List<image::Section>.from([
+        image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+    ])
+    let inlined = List<[32]u8>.new()
+    if packet.rows->append_fragment(sections, symbols, fixups, inlined, false).error != null {
+        panic("a test object doesn't fit")
+    }
+    var groups = List<image::Span>.new()
+    var section_metas = List<SectionMeta>.new()
+    if group != null {
+        groups->push(try packet->append_bytes(group))
+        section_metas->push(SectionMeta{ group: 0, .. })
+    } else {
+        section_metas->push(SectionMeta{ .. })
+    }
+    var source = Source.of(own packet)
+    source->push_meta(section_metas, metas, groups, null)
+    return source
+}
+
+fn (b: Bound).undefined_spelling(v: Value) String {
+    match v {
+        Value.Undefined => return String.over(b.names.spelling(v.name)).clone()
+        _ => return ""
+    }
+}
+
+test "strong overrides weak regardless of order, including a reference in the weak definition's object" {
+    for order in 0..<2 {
+        var l = Link.new(X86_64_LINUX_MUSL)
+        for k in 0..<2 {
+            let s: u32 = l->add_source(
+                try object_source(["both"], [], (k == 0) == (order == 0), null),
+            )
+            l->add_objects(s)
+        }
+        var rows = Placement.off()
+        let b: Bound = try l->bind(mut rows)
+        // The strong definition, whichever object it is.
+        let want = Value.Section{ at: SymbolRef{ object: u32(1 - order), symbol: 0 } }
+        testing::expect(b.resolve(l, SymbolRef{ object: 0, symbol: 0 }) == want)
+        testing::expect(b.resolve(l, SymbolRef{ object: 1, symbol: 0 }) == want)
+    }
+    var l = Link.new(X86_64_LINUX_MUSL)
+    for _ in 0..<2 {
+        let s: u32 = l->add_source(try object_source(["both"], [], false, null))
+        l->add_objects(s)
+    }
+    var rows = Placement.off()
+    let duplicate: Bound!LinkError = l->bind(mut rows)
+    testing::expect(duplicate.error == LinkError.DuplicateSymbol{ scope: "C", spelling: "both" })
+}
+
+test "first COMDAT wins as a unit; losing members neither define nor cause undefined references" {
+    var l = Link.new(X86_64_LINUX_MUSL)
+    let winner: u32 = l->add_source(try object_source(["grouped"], [], false, "same"))
+    l->add_objects(winner)
+    let loser: u32 = l->add_source(try object_source(["grouped"], ["absent"], false, "same"))
+    l->add_objects(loser)
+    var rows = Placement.off()
+    let b: Bound = try l->bind(mut rows)
+    testing::expect(b.discarded(1, 0))
+    testing::expect(
+        b.resolve(l, SymbolRef{ object: 1, symbol: 0 })
+        == Value.Section{ at: SymbolRef{ object: 0, symbol: 0 } },
+    )
+    var only = Link.new(X86_64_LINUX_MUSL)
+    let alone: u32 = only->add_source(try object_source(["grouped"], ["absent"], false, "same"))
+    only->add_objects(alone)
+    let b2: Bound = try only->bind(mut rows)
+    testing::expect(
+        b2.undefined_spelling(b2.resolve(only, SymbolRef{ object: 0, symbol: 1 })) == "absent",
+    )
+}
+
+test "lazy archive closure follows backward references within and across archives, but never weak pulls" {
+    let two: List<u8> = elf_object(["two"], [], false)
+    let one: List<u8> = elf_object(["one"], ["two"], false)
+    for separate in 0..<2 {
+        var l = Link.new(X86_64_LINUX_MUSL)
+        let start: u32 = l->add_source(try object_source([], ["one"], false, null))
+        l->add_objects(start)
+        let optional: u32 = l->add_source(try object_source([], ["optional"], true, null))
+        l->add_objects(optional)
+        var archives = List<List<u8>>.new()
+        if separate == 0 {
+            // A weak reference never reads its member, here past the end.
+            archives->push(
+                gnu_archive(["two", "one", "optional"], [0, 1, null], [two.clone(), one.clone()]),
+            )
+        } else {
+            archives->push(gnu_archive(["two"], [0], [two.clone()]))
+            archives->push(gnu_archive(["one", "optional"], [0, null], [one.clone()]))
+        }
+        try l->add_archives(own archives)
+        var rows = Placement.off()
+        let b: Bound = try l->bind(mut rows)
+        testing::expect(b.objects.len() == 4)
+        testing::expect(
+            b.resolve(l, SymbolRef{ object: 0, symbol: 0 })
+            == Value.Section{ at: SymbolRef{ object: 2, symbol: 1 } },
+        )
+        testing::expect(
+            b.resolve(l, SymbolRef{ object: 2, symbol: 2 })
+            == Value.Section{ at: SymbolRef{ object: 3, symbol: 1 } },
+        )
+        testing::expect(b.resolve(l, SymbolRef{ object: 1, symbol: 0 }) == Value.WeakZero)
+    }
+}
+
+test "a late archive pull can replace a weak definition before its first use" {
+    let plain: List<u8> = elf_object(["two"], [], false)
+    let overriding: List<u8> = elf_object(["two", "choice"], [], false)
+    let last: List<u8> = elf_object(["one"], ["two"], false)
+    for override in 0..<2 {
+        var l = Link.new(X86_64_LINUX_MUSL)
+        let root: u32 = l->add_source(try object_source([], ["choice", "one"], false, null))
+        l->add_generated(root)
+        let weak: u32 = l->add_source(try object_source(["choice"], [], true, null))
+        l->add_objects(weak)
+        var archives = List<List<u8>>.new()
+        let a_plain: List<u8> = gnu_archive(["two"], [0], [plain.clone()])
+        let a_over: List<u8> = gnu_archive(["two", "choice"], [0, 0], [overriding.clone()])
+        if override == 1 {
+            archives->push(own a_over)
+            archives->push(own a_plain)
+        } else {
+            archives->push(own a_plain)
+            archives->push(own a_over)
+        }
+        archives->push(gnu_archive(["one"], [0], [last.clone()]))
+        try l->add_archives(own archives)
+        var rows = Placement.off()
+        let b: Bound = try l->bind(mut rows)
+        testing::expect(b.objects.len() == 4)
+        // The ELF symbol table starts with its null symbol.
+        let want: Value
+        if override == 1 {
+            want = Value.Section{ at: SymbolRef{ object: 3, symbol: 2 } }
+        } else {
+            want = Value.Section{ at: SymbolRef{ object: 1, symbol: 0 } }
+        }
+        testing::expect(
+            b.resolve(l, SymbolRef{ object: 2, symbol: 2 })
+            == Value.Section{ at: SymbolRef{ object: 3, symbol: 1 } },
+        )
+        testing::expect(b.resolve(l, SymbolRef{ object: 0, symbol: 0 }) == want)
+        testing::expect(b.resolve(l, SymbolRef{ object: 1, symbol: 0 }) == want)
+    }
+}
+
+test "GNU archive index uses big-endian offsets and restores physical member order" {
+    let header: String = "/               0           0     0     0       16        `\n"
+    var bytes = List<u8>.new()
+    bytes->append("!<arch>\n")
+    bytes->append(header)
+    bytes->append([u8(0), 0, 0, 2, 0, 0, 0x56, 0x78, 0, 0, 0x12, 0x34, 0x78, 0, 0x79, 0])
+    var l = Link.new(X86_64_LINUX_MUSL)
+    var archives = List<List<u8>>.new()
+    archives->push(bytes.clone())
+    try l->add_archives(own archives)
+    let index: []IndexEntry = l.archives[0].index
+    testing::expect(index.len() == 2)
+    testing::expect(String.over(l.source(0).packet.bytes(index[1].spelling)) == "x")
+    testing::expect(index[0].member == 0x1234)
+    testing::expect(index[1].member == 0x5678)
+    var short = List<List<u8>>.new()
+    short->push(List<u8>.from(bytes[0..<(bytes.len() - 1)]))
+    testing::expect(l->add_archives(own short).error == LinkError.InvalidObject)
+}
+
+test "a member offset past the archive refuses even where the reader appended bytes" {
+    let bytes: List<u8> = gnu_archive(["foo"], [0], [elf_fixture()])
+    var l = Link.new(X86_64_LINUX_MUSL)
+    var archives = List<List<u8>>.new()
+    archives->push(bytes.clone())
+    try l->add_archives(own archives)
+    testing::expect(l->read_member(0, l.archives[0].index[0].member).error == null)
+    // Bytes past the archive that read as a member, as a rewritten section's
+    // could.
+    var tail = List<u8>.new()
+    append_member(mut tail, "y.o/", elf_fixture())
+    let source: u32 = l.archives[0].source
+    let past: usize = l.source(source).packet.pool().len()
+    testing::expect(l.sources[usize(source)].packet->append_bytes(tail).error == null)
+    testing::expect(l->read_member(0, u64(past)).error == LinkError.InvalidObject)
+}
+
+test "BSD archive index: Zig's, `ar`'s and 64-bit words, C names without Mach-O's prefix" {
+    let strings: String = "_kova_alloc\x00_kova_free\x00"
+    var table = List<u8>.new()
+    for w in [u32(16), 12, 0x68, 0, 0x58, u32(strings.len())] {
+        table->append(u32.to_little_endian(w))
+    }
+    table->append(strings)
+    var zig = List<u8>.new()
+    zig->append("__.SYMDEF\x00\x00\x00")
+    zig->append(table.clone())
+    var forms = List<List<u8>>.new()
+    forms->push(bsd_archive("#1/12", zig))
+    forms->push(bsd_archive("__.SYMDEF", table))
+    for form in forms {
+        var l = Link.new(X86_64_LINUX_MUSL)
+        var archives = List<List<u8>>.new()
+        archives->push(form.clone())
+        try l->add_archives(own archives)
+        let index: []IndexEntry = l.archives[0].index
+        testing::expect(index.len() == 2)
+        testing::expect(
+            index[0].c_name
+            && String.over(l.source(0).packet.bytes(index[0].spelling)) == "kova_alloc",
+        )
+        testing::expect(index[0].member == 0x58)
+        testing::expect(String.over(l.source(0).packet.bytes(index[1].spelling)) == "kova_free")
+    }
+    var wide = List<u8>.new()
+    wide->append("__.SYMDEF_64 SORTED\x00")
+    for w in [u64(32), 0, 0x58, 0x0c, 0x68, u64(strings.len())] {
+        wide->append(u64.to_little_endian(w))
+    }
+    wide->append(strings)
+    var l = Link.new(X86_64_LINUX_MUSL)
+    var archives = List<List<u8>>.new()
+    archives->push(bsd_archive("#1/20", wide))
+    try l->add_archives(own archives)
+    testing::expect(
+        String.over(l.source(0).packet.bytes(l.archives[0].index[1].spelling)) == "kova_free",
+    )
+    // Each cut short fails without reading past it.
+    let whole: List<u8> = bsd_archive("#1/12", zig)
+    for end in 0..<whole.len() {
+        var cut = Link.new(X86_64_LINUX_MUSL)
+        var one = List<List<u8>>.new()
+        one->push(List<u8>.from(whole[0..<end]))
+        testing::expect(cut->add_archives(own one).error != null)
+    }
+}
+
+fn bsd_archive(name: String, body: []u8) List<u8> {
+    var out = List<u8>.new()
+    out->append("!<arch>\n")
+    append_unpadded(mut out, name, body)
+    return out
+}
+
+test "members by name: GNU's short and long names, BSD's, past the index and an odd member's padding" {
+    var file = List<u8>.new()
+    file->append("!<arch>\n")
+    append_member(mut file, "/", [u8(0), 0, 0, 0])
+    append_member(mut file, "//", "a_long_member_name.o/\n")
+    append_member(mut file, "/0", "odd")
+    append_member(mut file, "short.o/", "body")
+    append_member(mut file, "#1/8", "bsd.o\x00\x00\x00bsd")
+    var members: Members = try Members.of(file)
+    let names: [3]String = ["a_long_member_name.o", "short.o", "bsd.o"]
+    let bodies: [3]String = ["odd", "body", "bsd"]
+    for i in 0..<3 {
+        let m: ?ArMember = try members->next(file)
+        if m == null {
+            panic("a member is missing")
+        }
+        testing::expect(members.position == i + 3)
+        testing::expect(String.over(file[m.name_start..<(m.name_start + m.name_len)]) == names[i])
+        testing::expect(String.over(file[m.body..<(m.body + m.size)]) == bodies[i])
+    }
+    testing::expect(try members->next(file) == null)
+    testing::expect(Members.of("!<thin>\n").error == LinkError.UnsupportedObject)
+}
+
+test "the runtime interface counts qualified names once and excludes program bindings" {
+    var packet = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = try packet->append_bytes("x")
+    var symbols = List<image::Symbol>.new()
+    let imports: [5][2]String = [
+        ["Mach-O", "boundary"],
+        ["runtime", "kova_f"],
+        ["C", "kova_f"],
+        ["app", "helper"],
+        ["runtime", "callback"],
+    ]
+    for pair in imports {
+        let n: image::Name = try packet->name(pair[0], pair[1])
+        symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: n }, .. })
+    }
+    let callback: image::Name = try packet->name("C", "callback")
+    symbols->push(
+        image::Symbol{
+            linkage: image::Linkage.Exported{
+                definition: image::Definition{
+                    name: callback,
+                    range: image::Range{ section: 0, size: 1, .. },
+                },
+            },
+            ..
+        },
+    )
+    let sections = List<image::Section>.from([
+        image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+    ])
+    let none = List<image::Fixup>.new()
+    let inlined = List<[32]u8>.new()
+    if packet.rows->append_fragment(sections, symbols, none, inlined, false).error != null {
+        panic("a test fragment doesn't fit")
+    }
+    let system = Machine{ target: target::MACOS_ARM64, libc: target::Libc.System }
+    let face = Interface.of(system, packet)
+    testing::expect(face.imports.len() == 2)
+    testing::expect(
+        String.over(face.names.scope(face.imports[0])) == "C"
+        && String.over(face.names.spelling(face.imports[0])) == "kova_f",
+    )
+    testing::expect(String.over(face.names.scope(face.imports[1])) == "Mach-O")
+    testing::expect(face.defines.len() == 1)
+    testing::expect(String.over(face.names.spelling(face.defines[0])) == "callback")
+}
+
+test "the runtime's objects refuse a run cut short anywhere" {
+    var run = List<u8>.new()
+    run->append(MAGIC)
+    run->append(u32.to_little_endian(1))
+    let bytes: List<u8> = elf_fixture()
+    var l = Link.new(X86_64_LINUX_MUSL)
+    let o: ObjectRef = try l->read_into(bytes)
+    // The object as it is, its metadata included, in the runtime's run.
+    let fragment: List<u8> = try image::encode_fragment_rows(
+        l.source(o.source).packet.pool(),
+        l.sections(o),
+        l.symbols(o),
+        l.fixups(o),
+    )
+    run->append(own fragment)
+    run->append(u32.to_little_endian(3))
+    for si in 0..<3 {
+        write_section(mut run, l.section_meta(o, u32(si)))
+    }
+    run->append(u32.to_little_endian(u32(l.symbols(o).len())))
+    for si in 0..<l.symbols(o).len() {
+        write_symbol(mut run, l.source(o.source).packet.pool(), l.symbol_meta(o, u32(si)))
+    }
+    run->append(u32.to_little_endian(1))
+    run->append(u32.to_little_endian(3))
+    run->append("foo")
+    let source: Source = try decode(run.clone())
+    let read = ObjectRef{ source: 0, fragment: 0 }
+    var back = Link.new(X86_64_LINUX_MUSL)
+    back->add_source(own source)
+    testing::expect(back.section_meta(read, 2).priority == u16(500))
+    testing::expect(back.symbol_meta(read, 3).weak)
+    testing::expect(String.over(back.bytes(read, back.groups(read)[0])) == "foo")
+    for end in 0..<run.len() {
+        testing::expect(decode(List<u8>.from(run[0..<end])).error == LinkError.InvalidObject)
+    }
+}
