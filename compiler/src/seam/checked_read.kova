@@ -1,0 +1,2967 @@
+//! Reads a recorded checked image (`core-N.ksc`) into a `checked::Module`.
+//! Every row and object is decoded into the module's columns: an object the
+//! rows reach twice is one row of the module, so node sharing survives, and
+//! a fact template is validated before it is published. Objects are read
+//! from a queue in the order they are first named, never by recursion along
+//! an expression spine; statement lists and anonymous bodies written inline
+//! nest at most as deep as the format allows (`MAX_DEPTH`), or the file is
+//! refused.
+//!
+//! The image's core options and its C table blobs are not checked rows; they
+//! are kept as recorded bytes for a writer to pass through.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+/// The sections of `core-N.ksc`, in their stored order.
+pub const SECTION_OPTIONS: usize = 0
+pub const SECTION_IMAGE: usize = 1
+pub const SECTION_C_TABLES: usize = 2
+pub const SECTION_C_ROOTS: usize = 3
+pub const SECTION_C_HEADERS: usize = 4
+pub const SECTION_LOCAL_TYPES: usize = 5
+pub const SECTION_PREFIX_TYPES: usize = 6
+pub const SECTION_FUNCTIONS: usize = 7
+pub const SECTION_PREFIX_FUNCTIONS: usize = 8
+pub const SECTION_TESTS: usize = 9
+pub const SECTION_FILES: usize = 10
+pub const SECTIONS: usize = 11
+
+pub const KSC_MAGIC: String = "KSC\x03"
+
+/// The row type of each section, as the recorder names it.
+pub fn section_row_kind(s: usize) u64 {
+    match s {
+        0 => return kind("driver.core_fixture.Options")
+        1 => return kind("driver.core_fixture.Image")
+        2 => return kind("[]const u8")
+        3 => return kind("[]const u8")
+        4 => return kind("checked.CHeader")
+        5 => return kind("checked.TypeDecl")
+        6 => return kind("driver.core_fixture.CType")
+        7 => return kind("driver.core_fixture.Function")
+        8 => return kind("driver.core_fixture.PrefixFunction")
+        9 => return kind("driver.core_fixture.Test")
+        _ => return kind("driver.core_fixture.File")
+    }
+}
+
+/// The objects a checked image holds, by their recorded type.
+pub enum ObjectKind implements std::Equality {
+    Expr,
+    Items,
+    Loc,
+    Stmt,
+    Arm,
+    Facts,
+    Template,
+    Frame,
+    ExportFn,
+    Record,
+    FnType,
+    ForeignType,
+    Prototype,
+    Source,
+    SpecName,
+}
+
+pub fn (k: ObjectKind).key() u64 {
+    match k {
+        ObjectKind.Expr => return kind("checked.Expr")
+        ObjectKind.Items => return kind("[]*checked.Expr")
+        ObjectKind.Loc => return kind("diag.Loc")
+        ObjectKind.Stmt => return kind("checked.Stmt")
+        ObjectKind.Arm => return kind("checked.VariantArm")
+        ObjectKind.Facts => return kind("facts.Body")
+        ObjectKind.Template => return kind("facts.Template")
+        ObjectKind.Frame => return kind("facts.BodyKey.Frame")
+        ObjectKind.ExportFn => return kind("checked.ExportFn")
+        ObjectKind.Record => return kind("checked.CRecord")
+        ObjectKind.FnType => return kind("c_header_table.FnType")
+        ObjectKind.ForeignType => return kind("c_header_table.CType")
+        ObjectKind.Prototype => return kind("c_header_table.Function")
+        ObjectKind.Source => return kind("diag.Source")
+        ObjectKind.SpecName => return kind("ast.Expr")
+    }
+}
+
+const NO_ID: u32 = 0xffffffff
+
+/// More nested inline statement lists and anonymous bodies than a recorded
+/// image can hold. The recorder refuses a value nested 256 levels deep; each
+/// statement list inside another takes three (the statement, its payload,
+/// the list), as does each anonymous body inside another (the list of
+/// anonymous functions, the function, its body), so a row or object holds
+/// at most 85.
+const MAX_DEPTH: u32 = 96
+
+/// A recorded image read into a module, with the bytes of the sections that
+/// are not checked rows.
+pub struct CheckedImage {
+    pub module: checked::Module,
+    /// Sections 0, 2 and 3 as recorded, with their counts and row ends.
+    pub passed: List<String> = List<String>.new(),
+}
+
+struct Named {
+    ordinal: u32,
+    kind: ObjectKind,
+    id: u32,
+}
+
+struct Reader {
+    m: checked::Module,
+    /// The store row of each object ordinal, and the kind it was read as.
+    ids: List<u32> = List<u32>.new(),
+    kinds: List<?ObjectKind> = List<?ObjectKind>.new(),
+    runs: Map<u32, checked::ExprRun> = Map<u32, checked::ExprRun>.new(),
+    queue: List<Named> = List<Named>.new(),
+    /// The statement lists and anonymous bodies open around the one being
+    /// read.
+    depth: u32 = 0,
+    /// Facts whose overlay is checked once every template is read.
+    facts: List<checked::FactsId> = List<checked::FactsId>.new(),
+}
+
+/// Read `core-N.ksc`. A malformed file, including a fact template or
+/// overlay that names rows outside itself, is refused whole.
+pub fn read_checked_image(bytes: own String) CheckedImage!WireError {
+    let f = try Fixture.open(own bytes, KSC_MAGIC)
+    if f.section_count() != SECTIONS {
+        return WireError.BadFixture
+    }
+    var r = Reader{ m: checked::Module.new(), .. }
+    for _ in 0..<f.object_count() {
+        r.ids->push(NO_ID)
+        r.kinds->push(null)
+    }
+    var passed = List<String>.new()
+    for s in [SECTION_OPTIONS, SECTION_C_TABLES, SECTION_C_ROOTS] {
+        passed->push(try f.section_bytes(s))
+    }
+    let image_rows: usize = try f.rows(SECTION_IMAGE)
+    if image_rows != 1 {
+        return WireError.BadFixture
+    }
+    let image: []u8 = try f.row(SECTION_IMAGE, section_row_kind(SECTION_IMAGE), 0)
+    var c = Cursor{ .. }
+    r.m.image = try r->image(mut c, image)
+    try c.done(image)
+    try r->drain(f)
+    for s in SECTION_C_HEADERS..<SECTIONS {
+        let n: usize = try f.rows(s)
+        for i in 0..<n {
+            let row: []u8 = try f.row(s, section_row_kind(s), i)
+            var at = Cursor{ .. }
+            try r->section_row(f, s, mut at, row)
+            try at.done(row)
+            try r->drain(f)
+        }
+    }
+    for id in r.facts {
+        let checked_: !checked::FactError = (
+            r.m.bodies
+            .fact_rows()
+            .check_overlay(r.m.bodies.fact_rows().facts(id))
+        )
+        if checked_.error != null {
+            return WireError.BadFixture
+        }
+    }
+    return CheckedImage{ module: own r.m, passed: own passed }
+}
+
+fn (c: Cursor).done(row: []u8) !WireError {
+    if c.at != row.len() {
+        return WireError.BadFixture
+    }
+}
+
+fn (r: mut Reader)->section_row(f: Fixture, s: usize, c: mut Cursor, b: []u8) !WireError {
+    match s {
+        4 => {
+            let row: checked::HeaderUse = try r->c_header(mut c, b)
+            r.m->add_header(row)
+        }
+        5 => {
+            let row: checked::TypeDecl = try r->type_decl(mut c, b)
+            r.m->add_type(row)
+        }
+        6 => {
+            let slot: u32 = try c->word(b)
+            let row: checked::TypeDecl = try r->type_decl(mut c, b)
+            r.m->add_prefix_type(checked::PrefixType{ slot: slot, row: row })
+        }
+        7 => {
+            let row: checked::Function = try r->function(f, mut c, b)
+            r.m->add_function(row)
+        }
+        8 => {
+            let slot: u32 = try c->word(b)
+            let row: checked::Function = try r->function(f, mut c, b)
+            r.m->add_prefix_function(checked::PrefixFunction{ slot: slot, function: row })
+        }
+        9 => {
+            let row: checked::Test = try r->test_row(f, mut c, b)
+            r.m->add_test(row)
+        }
+        _ => {
+            let name: checked::Text = try r->text(mut c, b)
+            let package: checked::Text = try r->text(mut c, b)
+            let path: checked::Text = try r->text(mut c, b)
+            r.m->add_file(checked::FileKey{ name: name, package: package, path: path })
+        }
+    }
+}
+
+// Objects: reserve a row when first named, read it from the queue.
+
+fn (r: mut Reader)->object(c: mut Cursor, b: []u8, k: ObjectKind) u32!WireError {
+    let ordinal: u32 = try c->word(b)
+    return try r->named(ordinal, k)
+}
+
+fn (r: mut Reader)->named(ordinal: u32, k: ObjectKind) u32!WireError {
+    if usize(ordinal) >= r.ids.len() {
+        return WireError.BadFixture
+    }
+    let seen: ?ObjectKind = r.kinds[usize(ordinal)]
+    if seen != null {
+        if seen != k {
+            return WireError.BadFixture
+        }
+        return r.ids[usize(ordinal)]
+    }
+    let id: u32 = r->reserve(k)
+    r.ids[usize(ordinal)] = id
+    r.kinds[usize(ordinal)] = k
+    r.queue->push(Named{ ordinal: ordinal, kind: k, id: id })
+    return id
+}
+
+fn blank_loc() checked::Loc {
+    return checked::Loc{ file: checked::Text.empty(), line: 0, col: 0, .. }
+}
+
+fn blank_fn_type() checked::FnType {
+    return checked::FnType{
+        params: checked::Run<checked::ForeignType>{ .. },
+        result: checked::ForeignType.Void,
+        c_params: checked::Run<checked::Text>{ .. },
+        c_result: checked::Text.empty(),
+        names: checked::Run<checked::Text>{ .. },
+        variadic: false,
+        spelling: checked::Text.empty(),
+        declarator: checked::Text.empty(),
+        convention: false,
+        primitive_abi: false,
+    }
+}
+
+fn blank_export_fn() checked::ExportFn {
+    return checked::ExportFn{
+        func: checked::VOID,
+        params: checked::Run<checked::FuncParam>{ .. },
+        ret: null,
+        kinds: checked::Run<checked::ExportParam>{ .. },
+        ret_kind: checked::ExportRet.Value,
+        header: checked::Text.empty(),
+    }
+}
+
+fn blank_where() checked::Where {
+    return checked::Where{
+        file: checked::Text.empty(),
+        line: 0,
+        col: 0,
+        text: checked::Text.empty(),
+    }
+}
+
+fn (r: mut Reader)->reserve(k: ObjectKind) u32 {
+    match k {
+        ObjectKind.Expr => {
+            return (
+                r.m.bodies->add_expr(
+                    checked::Expr{ type: checked::VOID, kind: checked::ExprKind.Null, .. },
+                ).index
+            )
+        }
+        ObjectKind.Items => return 0
+        ObjectKind.Loc => return r.m.bodies->add_loc(blank_loc()).index
+        ObjectKind.Stmt => {
+            return r.m.bodies->add_stmt(checked::Stmt.Break{ loc: blank_loc() }).index
+        }
+        ObjectKind.Arm => return r.m.bodies->add_arm(checked::VariantArm{ index: 0 }).index
+        ObjectKind.Facts => {
+            let template = checked::TemplateId{ index: 0 }
+            let key = checked::FactKey{ ordinal: 0, .. }
+            return (
+                (
+                    r.m.bodies
+                    ->fact_rows()
+                    ->add_facts(checked::Facts{ template: template, key: key, .. })
+                ).index
+            )
+        }
+        ObjectKind.Template => return r.m.bodies->fact_rows()->reserve_template().index
+        ObjectKind.Frame => {
+            return (
+                r.m.bodies->fact_rows()->add_frame(checked::Frame{ parent: null, ordinal: 0 }).index
+            )
+        }
+        ObjectKind.ExportFn => return r.m->add_export_fn(blank_export_fn()).index
+        ObjectKind.Record => {
+            let blank = checked::ForeignRecord{
+                spelling: checked::Text.empty(),
+                header: checked::Text.empty(),
+                size: 0,
+                alignment: 0,
+                natural_alignment: 0,
+                members: checked::Run<checked::Member>{ .. },
+                ..
+            }
+            return r.m->add_record(blank).index
+        }
+        ObjectKind.FnType => return r.m->add_fn_type(blank_fn_type()).index
+        ObjectKind.ForeignType => return r.m->add_foreign_type(checked::ForeignType.Void).index
+        ObjectKind.Prototype => {
+            let blank = checked::Prototype{
+                params: checked::Run<checked::ForeignType>{ .. },
+                result: checked::ForeignType.Void,
+                c_params: checked::Run<checked::Text>{ .. },
+                c_result: checked::Text.empty(),
+                variadic: false,
+                old_style: false,
+                defined: false,
+                symbol: checked::Text.empty(),
+                c_type: checked::Text.empty(),
+                type: checked::FnTypeId{ index: 0 },
+                at: blank_where(),
+            }
+            return r.m->add_prototype(blank).index
+        }
+        ObjectKind.Source => {
+            let blank = checked::SourceRow{
+                name: checked::Text.empty(),
+                text: checked::Text.empty(),
+                line_starts: checked::Run<u32>{ .. },
+                module: checked::Text.empty(),
+                internals: checked::Run<checked::Text>{ .. },
+                ..
+            }
+            return r.m->add_source(blank).index
+        }
+        ObjectKind.SpecName => {
+            let blank = checked::SpecName{ start: 0, end: 0, name: checked::Text.empty() }
+            return r.m.bodies->add_spec_name(blank).index
+        }
+    }
+}
+
+fn (r: mut Reader)->drain(f: Fixture) !WireError {
+    var i: usize = 0
+    for i < r.queue.len() {
+        let next: Named = r.queue[i]
+        i += 1
+        let found: ?[]u8 = try f.object(usize(next.ordinal), next.kind.key())
+        if found == null {
+            return WireError.BadFixture
+        }
+        let b: []u8 = found
+        var c = Cursor{ .. }
+        match next.kind {
+            ObjectKind.Expr => {
+                let row: checked::Expr = try r->expr(f, mut c, b)
+                r.m.bodies->set_expr(checked::ExprId{ index: next.id }, row)
+            }
+            ObjectKind.Items => return WireError.BadFixture
+            ObjectKind.Loc => {
+                let row: checked::Loc = try r->loc(mut c, b)
+                r.m.bodies->set_loc(checked::LocId{ index: next.id }, row)
+            }
+            ObjectKind.Stmt => {
+                let row: checked::Stmt = try r->stmt(f, mut c, b)
+                r.m.bodies->set_stmt(checked::StmtId{ index: next.id }, row)
+            }
+            ObjectKind.Arm => {
+                let idx: u32 = try c->word(b)
+                r.m.bodies->set_arm(
+                    checked::ArmId{ index: next.id },
+                    checked::VariantArm{ index: idx },
+                )
+            }
+            ObjectKind.Facts => try r->facts_body(mut c, b, checked::FactsId{ index: next.id })
+            ObjectKind.Template => try r->template(mut c, b, checked::TemplateId{ index: next.id })
+            ObjectKind.Frame => {
+                let parent: ?checked::FrameId = try r->maybe_frame(mut c, b)
+                let ordinal: u32 = try c->word(b)
+                r.m.bodies->fact_rows()->set_frame(
+                    checked::FrameId{ index: next.id },
+                    checked::Frame{ parent: parent, ordinal: ordinal },
+                )
+            }
+            ObjectKind.ExportFn => {
+                let row: checked::ExportFn = try r->export_fn(mut c, b)
+                r.m->set_export_fn(checked::ExportFnId{ index: next.id }, row)
+            }
+            ObjectKind.Record => {
+                let row: checked::ForeignRecord = try r->record(mut c, b)
+                r.m->set_record(checked::ForeignRecordId{ index: next.id }, row)
+            }
+            ObjectKind.FnType => {
+                let row: checked::FnType = try r->fn_type(mut c, b)
+                r.m->set_fn_type(checked::FnTypeId{ index: next.id }, row)
+            }
+            ObjectKind.ForeignType => {
+                let row: checked::ForeignType = try r->c_type(mut c, b)
+                r.m->set_foreign_type(checked::ForeignTypeId{ index: next.id }, row)
+            }
+            ObjectKind.Prototype => {
+                let row: checked::Prototype = try r->c_function(mut c, b)
+                r.m->set_prototype(checked::PrototypeId{ index: next.id }, row)
+            }
+            ObjectKind.Source => {
+                let row: checked::SourceRow = try r->source(mut c, b)
+                r.m->set_source(checked::SourceId{ index: next.id }, row)
+            }
+            ObjectKind.SpecName => {
+                let row: checked::SpecName = try r->spec_name(mut c, b)
+                r.m.bodies->set_spec_name(checked::SpecNameId{ index: next.id }, row)
+            }
+        }
+        try c.done(b)
+    }
+    r.queue->clear()
+}
+
+// Scalars.
+
+fn (r: mut Reader)->text(c: mut Cursor, b: []u8) checked::Text!WireError {
+    let bytes: []u8 = try c->text(b)
+    return r.m->intern(bytes)
+}
+
+fn (r: mut Reader)->maybe_text(c: mut Cursor, b: []u8) ?checked::Text!WireError {
+    if try c->flag(b) {
+        return try r->text(mut c, b)
+    }
+    return null
+}
+
+fn (r: mut Reader)->texts(c: mut Cursor, b: []u8) checked::Run<checked::Text>!WireError {
+    let n: u32 = try c->count(b, 4)
+    var rows = List<checked::Text>.new()
+    for _ in 0..<n {
+        rows->push(try r->text(mut c, b))
+    }
+    return r.m.bodies->add_text_run(rows[0..])
+}
+
+/// A count, refused when fewer than `least` bytes per item remain.
+fn (c: mut Cursor)->count(b: []u8, least: usize) u32!WireError {
+    let n: u32 = try c->word(b)
+    if usize(n) * least > b.len() - c.at {
+        return WireError.BadFixture
+    }
+    return n
+}
+
+fn (c: mut Cursor)->ty(b: []u8) checked::Type!WireError {
+    return checked::Type.of_word(try c->wide(b))
+}
+
+fn (c: mut Cursor)->maybe_type(b: []u8) ?checked::Type!WireError {
+    if try c->flag(b) {
+        return try c->ty(b)
+    }
+    return null
+}
+
+fn (c: mut Cursor)->wide128(b: []u8) checked::Int128!WireError {
+    let low: u64 = try c->wide(b)
+    let high: u64 = try c->wide(b)
+    return checked::Int128{ low: low, high: high }
+}
+
+fn (c: mut Cursor)->tag<T: std::Clone>(b: []u8, all: []T) T!WireError {
+    let v: ?T = checked::of_tag(all, try c->int(b, 1))
+    if v == null {
+        return WireError.BadFixture
+    }
+    return v
+}
+
+fn (c: mut Cursor)->maybe_tag<T: std::Clone>(b: []u8, all: []T) ?T!WireError {
+    if try c->flag(b) {
+        return try c->tag(b, all)
+    }
+    return null
+}
+
+fn (r: mut Reader)->words(c: mut Cursor, b: []u8) checked::Run<u32>!WireError {
+    let n: u32 = try c->count(b, 4)
+    var rows = List<u32>.new()
+    for _ in 0..<n {
+        rows->push(try c->word(b))
+    }
+    return r.m.bodies->add_words(rows[0..])
+}
+
+fn (r: mut Reader)->types(c: mut Cursor, b: []u8) checked::Run<checked::Type>!WireError {
+    let n: u32 = try c->count(b, 8)
+    var rows = List<checked::Type>.new()
+    for _ in 0..<n {
+        rows->push(try c->ty(b))
+    }
+    return r.m.bodies->add_types(rows[0..])
+}
+
+fn (r: mut Reader)->loc(c: mut Cursor, b: []u8) checked::Loc!WireError {
+    let file: checked::Text = try r->text(mut c, b)
+    let line: u32 = try c->word(b)
+    let col: u32 = try c->word(b)
+    let in_std: bool = try c->flag(b)
+    return checked::Loc{ file: file, line: line, col: col, in_std: in_std }
+}
+
+fn (r: mut Reader)->maybe_loc(c: mut Cursor, b: []u8) ?checked::Loc!WireError {
+    if try c->flag(b) {
+        return try r->loc(mut c, b)
+    }
+    return null
+}
+
+fn (r: mut Reader)->where_(c: mut Cursor, b: []u8) checked::Where!WireError {
+    let file: checked::Text = try r->text(mut c, b)
+    let line: u32 = try c->word(b)
+    let col: u32 = try c->word(b)
+    let text: checked::Text = try r->text(mut c, b)
+    return checked::Where{ file: file, line: line, col: col, text: text }
+}
+
+fn (r: mut Reader)->expr_ref(c: mut Cursor, b: []u8) checked::ExprId!WireError {
+    return checked::ExprId{ index: try r->object(mut c, b, ObjectKind.Expr) }
+}
+
+fn (r: mut Reader)->maybe_expr(c: mut Cursor, b: []u8) ?checked::ExprId!WireError {
+    if try c->flag(b) {
+        return try r->expr_ref(mut c, b)
+    }
+    return null
+}
+
+fn (r: mut Reader)->maybe_loc_ref(c: mut Cursor, b: []u8) ?checked::LocId!WireError {
+    if try c->flag(b) {
+        return checked::LocId{ index: try r->object(mut c, b, ObjectKind.Loc) }
+    }
+    return null
+}
+
+fn (r: mut Reader)->maybe_frame(c: mut Cursor, b: []u8) ?checked::FrameId!WireError {
+    if try c->flag(b) {
+        return checked::FrameId{ index: try r->object(mut c, b, ObjectKind.Frame) }
+    }
+    return null
+}
+
+fn (r: mut Reader)->export_fn_ref(c: mut Cursor, b: []u8) checked::ExportFnId!WireError {
+    return checked::ExportFnId{ index: try r->object(mut c, b, ObjectKind.ExportFn) }
+}
+
+fn (r: mut Reader)->fn_type_ref(c: mut Cursor, b: []u8) checked::FnTypeId!WireError {
+    return checked::FnTypeId{ index: try r->object(mut c, b, ObjectKind.FnType) }
+}
+
+/// An expression item run: one object per run, read when first named.
+fn (r: mut Reader)->items(f: Fixture, c: mut Cursor, b: []u8) checked::ExprRun!WireError {
+    let ordinal: u32 = try c->word(b)
+    let seen: ?checked::ExprRun = r.runs.get(ordinal)
+    if seen != null {
+        return seen
+    }
+    if usize(ordinal) >= r.ids.len() || r.kinds[usize(ordinal)] != null {
+        return WireError.BadFixture
+    }
+    r.kinds[usize(ordinal)] = ObjectKind.Items
+    let found: ?[]u8 = try f.object(usize(ordinal), ObjectKind.Items.key())
+    if found == null {
+        return WireError.BadFixture
+    }
+    let ib: []u8 = found
+    var ic = Cursor{ .. }
+    let n: u32 = try ic->count(ib, 4)
+    var rows = List<checked::ExprId>.new()
+    for _ in 0..<n {
+        rows->push(try r->expr_ref(mut ic, ib))
+    }
+    try ic.done(ib)
+    let run: checked::ExprRun = r.m.bodies->add_items(rows[0..])
+    r.runs->put(ordinal, run)
+    return run
+}
+
+/// A plain slice of expression references (not a shared run).
+fn (r: mut Reader)->expr_list(c: mut Cursor, b: []u8) checked::ExprRun!WireError {
+    let n: u32 = try c->count(b, 4)
+    var rows = List<checked::ExprId>.new()
+    for _ in 0..<n {
+        rows->push(try r->expr_ref(mut c, b))
+    }
+    return r.m.bodies->add_items(rows[0..])
+}
+
+// The image row.
+
+fn (r: mut Reader)->image(c: mut Cursor, b: []u8) checked::Image!WireError {
+    let std_link: checked::Run<checked::Text> = try r->texts(mut c, b)
+    var snapshot: [16]u8 = [16]u8.filled(0)
+    for i in 0..<16 {
+        snapshot[i] = u8(try c->int(b, 1))
+    }
+    let prefix_functions: u32 = try c->word(b)
+    let prefix_types: u32 = try c->word(b)
+    let main: ?u32 = try c->maybe_u32(b)
+    let n_tables: u32 = try c->count(b, 20)
+    var tables = List<checked::Table>.new()
+    for _ in 0..<n_tables {
+        let iface: u32 = try c->word(b)
+        let impl: checked::Type = try c->ty(b)
+        let n_fns: u32 = try c->count(b, 1)
+        var fns = List<?u32>.new()
+        for _ in 0..<n_fns {
+            fns->push(try c->maybe_u32(b))
+        }
+        let bases: checked::Run<u32> = try r->words(mut c, b)
+        tables->push(
+            checked::Table{
+                iface: iface,
+                impl: impl,
+                fns: r.m->add_optional_slots(fns[0..]),
+                bases: bases,
+            },
+        )
+    }
+    let n_thunks: u32 = try c->count(b, 12)
+    var thunks = List<checked::Thunk>.new()
+    for _ in 0..<n_thunks {
+        let func: u32 = try c->word(b)
+        thunks->push(checked::Thunk{ func: func, type: try c->ty(b) })
+    }
+    let n_entries: u32 = try c->count(b, 9)
+    var entries = List<checked::FnEntry>.new()
+    for _ in 0..<n_entries {
+        let target: checked::FnEntryTarget
+        match try c->int(b, 1) {
+            0 => target = checked::FnEntryTarget.Kova{ func: try c->word(b) }
+            1 => {
+                let name: checked::Text = try r->text(mut c, b)
+                target = checked::FnEntryTarget.Imported{
+                    name: name,
+                    bridge: try r->text(mut c, b),
+                }
+            }
+            2 => {
+                let name: checked::Text = try r->text(mut c, b)
+                target = checked::FnEntryTarget.ExternAlias{
+                    name: name,
+                    symbol: try r->text(mut c, b),
+                }
+            }
+            _ => return WireError.BadFixture
+        }
+        let symbol: checked::Text = try r->text(mut c, b)
+        entries->push(
+            checked::FnEntry{
+                target: target,
+                symbol: symbol,
+                type: try r->export_fn_ref(mut c, b),
+            },
+        )
+    }
+    let hashing: ?checked::Hashing
+    if try c->flag(b) {
+        let int: u32 = try c->word(b)
+        let string: u32 = try c->word(b)
+        let mixing: u32 = try c->word(b)
+        let seed: u32 = try c->word(b)
+        hashing = checked::Hashing{
+            int: int,
+            string: string,
+            mix: mixing,
+            seed: seed,
+            bytes: try c->word(b),
+        }
+    } else {
+        hashing = null
+    }
+    let n_constants: u32 = try c->count(b, 33)
+    var constants = List<checked::ExportConst>.new()
+    for _ in 0..<n_constants {
+        let name: checked::Text = try r->text(mut c, b)
+        let type: checked::Type = try c->ty(b)
+        let value: checked::Int128 = try c->wide128(b)
+        let hex: bool = try c->flag(b)
+        constants->push(
+            checked::ExportConst{
+                name: name,
+                type: type,
+                value: value,
+                hex: hex,
+                doc: try r->texts(mut c, b),
+            },
+        )
+    }
+    return checked::Image{
+        std_link: std_link,
+        snapshot: snapshot,
+        prefix_functions: prefix_functions,
+        prefix_types: prefix_types,
+        main: main,
+        tables: r.m->add_tables(tables[0..]),
+        thunks: r.m->add_thunks(thunks[0..]),
+        fn_entries: r.m->add_fn_entries(entries[0..]),
+        hashing: hashing,
+        constants: r.m->add_constants(constants[0..]),
+    }
+}
+
+// C headers.
+
+fn (c: mut Cursor)->c_int(b: []u8) checked::ForeignInt!WireError {
+    let bits = u16(try c->int(b, 2))
+    let signed: bool = try c->flag(b)
+    let rank: checked::ForeignRank = try c->tag(b, checked::FOREIGN_RANKS)
+    let char: bool = try c->flag(b)
+    return checked::ForeignInt{
+        bits: bits,
+        signed: signed,
+        rank: rank,
+        char: char,
+        size: try c->flag(b),
+    }
+}
+
+fn (_: Reader).extern_type(c: mut Cursor, b: []u8) checked::ExternType!WireError {
+    match try c->int(b, 1) {
+        0 => return checked::ExternType.Value{ type: try c->ty(b) }
+        1 => return checked::ExternType.Int{ int: try c->c_int(b) }
+        2 => return checked::ExternType.Pointer{ read_only: try c->flag(b) }
+        _ => return WireError.BadFixture
+    }
+}
+
+fn (r: mut Reader)->extern_types(
+    c: mut Cursor,
+    b: []u8,
+) checked::Run<checked::ExternType>!WireError {
+    let n: u32 = try c->count(b, 2)
+    var rows = List<checked::ExternType>.new()
+    for _ in 0..<n {
+        rows->push(try r.extern_type(mut c, b))
+    }
+    return r.m->add_extern_types(rows[0..])
+}
+
+/// A C prototype: tag 0 is bound to a C table, 1 is a standalone object.
+fn (r: mut Reader)->prototype(c: mut Cursor, b: []u8) checked::PrototypeRef!WireError {
+    match try c->int(b, 1) {
+        0 => {
+            let table: u32 = try c->word(b)
+            return checked::PrototypeRef.Table{ table: table, item: try c->word(b) }
+        }
+        1 => {
+            return checked::PrototypeRef.Row{
+                id: checked::PrototypeId{ index: try r->object(mut c, b, ObjectKind.Prototype) },
+            }
+        }
+        _ => return WireError.BadFixture
+    }
+}
+
+fn (r: mut Reader)->c_header(c: mut Cursor, b: []u8) checked::HeaderUse!WireError {
+    let path: checked::Text = try r->text(mut c, b)
+    let shown: checked::Text = try r->text(mut c, b)
+    let dep: ?u32 = try c->maybe_u32(b)
+    let in_std: bool = try c->flag(b)
+    let asked: checked::Where = try r->where_(mut c, b)
+    let table: u32 = try c->word(b)
+    let names: checked::Run<checked::Text> = try r->texts(mut c, b)
+    let n_externs: u32 = try c->count(b, 14)
+    var externs = List<checked::Extern>.new()
+    for _ in 0..<n_externs {
+        let name: checked::Text = try r->text(mut c, b)
+        let symbol: checked::Text = try r->text(mut c, b)
+        let params: checked::Run<checked::ExternType> = try r->extern_types(mut c, b)
+        let ret_type: checked::ExternType = try r.extern_type(mut c, b)
+        let variadic: bool = try c->flag(b)
+        let wraps: ?checked::Text = try r->maybe_text(mut c, b)
+        let declaration: ?checked::ForeignDeclaration
+        if try c->flag(b) {
+            let package: checked::Text = try r->text(mut c, b)
+            let header: checked::Text = try r->text(mut c, b)
+            let dname: checked::Text = try r->text(mut c, b)
+            declaration = checked::ForeignDeclaration{
+                package: package,
+                header: header,
+                name: dname,
+                prototype: try r->prototype(mut c, b),
+            }
+        } else {
+            declaration = null
+        }
+        externs->push(
+            checked::Extern{
+                name: name,
+                symbol: symbol,
+                params: params,
+                ret: ret_type,
+                variadic: variadic,
+                wraps: wraps,
+                declaration: declaration,
+            },
+        )
+    }
+    let n_macros: u32 = try c->count(b, 32)
+    var macros = List<checked::MacroField>.new()
+    for _ in 0..<n_macros {
+        let holder: checked::Text = try r->text(mut c, b)
+        let name: checked::Text = try r->text(mut c, b)
+        let offset: u64 = try c->wide(b)
+        let size: u64 = try c->wide(b)
+        macros->push(
+            checked::MacroField{
+                holder: holder,
+                name: name,
+                offset: offset,
+                size: size,
+                at: try r->where_(mut c, b),
+            },
+        )
+    }
+    let n_callbacks: u32 = try c->count(b, 12)
+    var callbacks = List<checked::Callback>.new()
+    for _ in 0..<n_callbacks {
+        let func: u32 = try c->word(b)
+        let type: checked::Id<checked::FnType> = try r->fn_type_ref(mut c, b)
+        callbacks->push(checked::Callback{ func: func, type: type, symbol: try r->text(mut c, b) })
+    }
+    let n_calls: u32 = try c->count(b, 14)
+    var calls = List<checked::PointerCall>.new()
+    for _ in 0..<n_calls {
+        let symbol: checked::Text = try r->text(mut c, b)
+        let type: checked::Id<checked::FnType> = try r->fn_type_ref(mut c, b)
+        let native: ?checked::Text = try r->maybe_text(mut c, b)
+        let params: checked::Run<checked::ExternType> = try r->extern_types(mut c, b)
+        calls->push(
+            checked::PointerCall{
+                symbol: symbol,
+                type: type,
+                native: native,
+                params: params,
+                ret: try r.extern_type(mut c, b),
+            },
+        )
+    }
+    return checked::HeaderUse{
+        path: path,
+        shown: shown,
+        dep: dep,
+        in_std: in_std,
+        asked: asked,
+        table: table,
+        names: names,
+        externs: r.m->add_externs(externs[0..]),
+        macro_fields: r.m->add_macro_fields(macros[0..]),
+        callbacks: r.m->add_callbacks(callbacks[0..]),
+        pointer_calls: r.m->add_pointer_calls(calls[0..]),
+    }
+}
+
+fn (r: mut Reader)->c_type(c: mut Cursor, b: []u8) checked::ForeignType!WireError {
+    match try c->int(b, 1) {
+        0 => return checked::ForeignType.Void
+        1 => return checked::ForeignType.Bool
+        2 => return checked::ForeignType.Int{ int: try c->c_int(b) }
+        3 => return checked::ForeignType.Float{ bits: u16(try c->int(b, 2)) }
+        4 => {
+            let to = checked::ForeignTypeId{
+                index: try r->object(mut c, b, ObjectKind.ForeignType),
+            }
+            let const_: bool = try c->flag(b)
+            return checked::ForeignType.Pointer{
+                to: to,
+                const_: const_,
+                to_c: try r->text(mut c, b),
+            }
+        }
+        5 => return checked::ForeignType.Record{ name: try r->text(mut c, b) }
+        6 => return checked::ForeignType.Function{ type: try r->fn_type_ref(mut c, b) }
+        7 => {
+            let len: u64 = try c->wide(b)
+            return checked::ForeignType.Array{
+                len: len,
+                item: checked::ForeignTypeId{
+                    index: try r->object(mut c, b, ObjectKind.ForeignType),
+                },
+            }
+        }
+        8 => return checked::ForeignType.Unsupported{ why: try r->text(mut c, b) }
+        _ => return WireError.BadFixture
+    }
+}
+
+fn (r: mut Reader)->c_types(c: mut Cursor, b: []u8) checked::Run<checked::ForeignType>!WireError {
+    let n: u32 = try c->count(b, 1)
+    var rows = List<checked::ForeignType>.new()
+    for _ in 0..<n {
+        rows->push(try r->c_type(mut c, b))
+    }
+    return r.m->add_foreign_types(rows[0..])
+}
+
+fn (r: mut Reader)->fn_type(c: mut Cursor, b: []u8) checked::FnType!WireError {
+    let params: checked::Run<checked::ForeignType> = try r->c_types(mut c, b)
+    let result: checked::ForeignType = try r->c_type(mut c, b)
+    let c_params: checked::Run<checked::Text> = try r->texts(mut c, b)
+    let c_result: checked::Text = try r->text(mut c, b)
+    let names: checked::Run<checked::Text> = try r->texts(mut c, b)
+    let variadic: bool = try c->flag(b)
+    let spelling: checked::Text = try r->text(mut c, b)
+    let declarator: checked::Text = try r->text(mut c, b)
+    let convention: bool = try c->flag(b)
+    return checked::FnType{
+        params: params,
+        result: result,
+        c_params: c_params,
+        c_result: c_result,
+        names: names,
+        variadic: variadic,
+        spelling: spelling,
+        declarator: declarator,
+        convention: convention,
+        primitive_abi: try c->flag(b),
+    }
+}
+
+fn (r: mut Reader)->c_function(c: mut Cursor, b: []u8) checked::Prototype!WireError {
+    let params: checked::Run<checked::ForeignType> = try r->c_types(mut c, b)
+    let result: checked::ForeignType = try r->c_type(mut c, b)
+    let c_params: checked::Run<checked::Text> = try r->texts(mut c, b)
+    let c_result: checked::Text = try r->text(mut c, b)
+    let variadic: bool = try c->flag(b)
+    let old_style: bool = try c->flag(b)
+    let defined: bool = try c->flag(b)
+    let symbol: checked::Text = try r->text(mut c, b)
+    let c_type: checked::Text = try r->text(mut c, b)
+    let type: checked::Id<checked::FnType> = try r->fn_type_ref(mut c, b)
+    return checked::Prototype{
+        params: params,
+        result: result,
+        c_params: c_params,
+        c_result: c_result,
+        variadic: variadic,
+        old_style: old_style,
+        defined: defined,
+        symbol: symbol,
+        c_type: c_type,
+        type: type,
+        at: try r->where_(mut c, b),
+    }
+}
+
+fn (r: mut Reader)->source(c: mut Cursor, b: []u8) checked::SourceRow!WireError {
+    let name: checked::Text = try r->text(mut c, b)
+    let package_path: ?checked::Text = try r->maybe_text(mut c, b)
+    let text: checked::Text = try r->text(mut c, b)
+    let line_starts: checked::Run<u32> = try r->words(mut c, b)
+    let in_std: bool = try c->flag(b)
+    let module: checked::Text = try r->text(mut c, b)
+    let root: bool = try c->flag(b)
+    let partial_module: bool = try c->flag(b)
+    let partial_package: bool = try c->flag(b)
+    let cast_probe: ?checked::CastProbe = null
+    if try c->flag(b) {
+        // A cast probe is an object of its own; each source owns one.
+        return WireError.BadFixture
+    }
+    let package: ?u32 = try c->maybe_u32(b)
+    let internals: checked::Run<checked::Text> = try r->texts(mut c, b)
+    return checked::SourceRow{
+        name: name,
+        package_path: package_path,
+        text: text,
+        line_starts: line_starts,
+        in_std: in_std,
+        module: module,
+        root: root,
+        partial_module: partial_module,
+        partial_package: partial_package,
+        cast_probe: cast_probe,
+        package: package,
+        internals: internals,
+        own_lines: try c->flag(b),
+    }
+}
+
+// Types.
+
+fn (r: mut Reader)->fields(c: mut Cursor, b: []u8) checked::Run<checked::Field>!WireError {
+    let n: u32 = try c->count(b, 14)
+    var rows = List<checked::Field>.new()
+    for _ in 0..<n {
+        let name: checked::Text = try r->text(mut c, b)
+        let type: checked::Type = try c->ty(b)
+        let on_heap: bool = try c->flag(b)
+        let c_at: ?checked::FieldOffset
+        if try c->flag(b) {
+            let offset: u64 = try c->wide(b)
+            c_at = checked::FieldOffset{ offset: offset, alignment: try c->wide(b) }
+        } else {
+            c_at = null
+        }
+        rows->push(checked::Field{ name: name, type: type, indirect_: on_heap, c_at: c_at })
+    }
+    return r.m->add_fields(rows[0..])
+}
+
+fn (r: mut Reader)->func_params(c: mut Cursor, b: []u8) checked::Run<checked::FuncParam>!WireError {
+    let n: u32 = try c->count(b, 9)
+    var rows = List<checked::FuncParam>.new()
+    for _ in 0..<n {
+        let type: checked::Type = try c->ty(b)
+        rows->push(checked::FuncParam{ type: type, mode: try c->tag(b, checked::PARAM_MODES) })
+    }
+    return r.m->add_func_params(rows[0..])
+}
+
+fn (r: mut Reader)->type_decl(c: mut Cursor, b: []u8) checked::TypeDecl!WireError {
+    let identity: ?checked::Text = try r->maybe_text(mut c, b)
+    let name: checked::Text = try r->text(mut c, b)
+    let generic: bool = try c->flag(b)
+    let exported: bool = try c->flag(b)
+    let header: bool = try c->flag(b)
+    let fields: checked::Run<checked::Field> = try r->fields(mut c, b)
+    let variants: ?checked::Run<checked::Variant>
+    if try c->flag(b) {
+        let n: u32 = try c->count(b, 8)
+        var rows = List<checked::Variant>.new()
+        for _ in 0..<n {
+            let vname: checked::Text = try r->text(mut c, b)
+            rows->push(checked::Variant{ name: vname, fields: try r->fields(mut c, b) })
+        }
+        variants = r.m->add_variants(rows[0..])
+    } else {
+        variants = null
+    }
+    let iface: ?checked::Interface
+    if try c->flag(b) {
+        let slots: checked::Run<u32> = try r->words(mut c, b)
+        iface = checked::Interface{ slots: slots, ancestors: try r->words(mut c, b) }
+    } else {
+        iface = null
+    }
+    let equality: bool = try c->flag(b)
+    let eq: ?u32 = try c->maybe_u32(b)
+    let lt: ?u32 = try c->maybe_u32(b)
+    let hash: ?u32 = try c->maybe_u32(b)
+    let format: ?u32 = try c->maybe_u32(b)
+    let format_literal: bool = try c->flag(b)
+    let derived_hash: bool = try c->flag(b)
+    let pointee: ?checked::Type = try c->maybe_type(b)
+    let export_fn: ?checked::ExportFnId
+    if try c->flag(b) {
+        export_fn = try r->export_fn_ref(mut c, b)
+    } else {
+        export_fn = null
+    }
+    let func: ?checked::Func
+    if try c->flag(b) {
+        let params: checked::Run<checked::FuncParam> = try r->func_params(mut c, b)
+        func = checked::Func{ params: params, ret: try c->maybe_type(b) }
+    } else {
+        func = null
+    }
+    let mutex: bool = try c->flag(b)
+    let used: bool = try c->flag(b)
+    let drops: bool = try c->flag(b)
+    let drop: ?u32 = try c->maybe_u32(b)
+    let clone: ?u32 = try c->maybe_u32(b)
+    let drop_storage: checked::DropStorage = try c->tag(b, checked::DROP_STORAGES)
+    let handle: bool = try c->flag(b)
+    let needs_drop: bool = try c->flag(b)
+    let primitive: bool = try c->flag(b)
+    let list: ?checked::ListFields
+    if try c->flag(b) {
+        let items: u32 = try c->word(b)
+        list = checked::ListFields{ items: items, count: try c->word(b) }
+    } else {
+        list = null
+    }
+    let array: ?u64
+    if try c->flag(b) {
+        array = try c->wide(b)
+    } else {
+        array = null
+    }
+    let copies_view: bool = try c->flag(b)
+    let slice: ?checked::Type = try c->maybe_type(b)
+    let null_field: ?u32 = try c->maybe_u32(b)
+    let c_record: ?checked::ForeignRecordId
+    if try c->flag(b) {
+        c_record = checked::ForeignRecordId{ index: try r->object(mut c, b, ObjectKind.Record) }
+    } else {
+        c_record = null
+    }
+    let c_signature: ?checked::FnTypeId
+    if try c->flag(b) {
+        c_signature = try r->fn_type_ref(mut c, b)
+    } else {
+        c_signature = null
+    }
+    let laid_out: ?checked::Layout
+    if try c->flag(b) {
+        let size: u64 = try c->wide(b)
+        laid_out = checked::Layout{ size: size, align: try c->wide(b) }
+    } else {
+        laid_out = null
+    }
+    return checked::TypeDecl{
+        identity: identity,
+        name: name,
+        generic: generic,
+        exported: exported,
+        header: header,
+        fields: fields,
+        variants: variants,
+        interface_: iface,
+        equality: equality,
+        eq: eq,
+        lt: lt,
+        hash: hash,
+        format: format,
+        format_literal: format_literal,
+        derived_hash: derived_hash,
+        pointee: pointee,
+        export_fn: export_fn,
+        func: func,
+        mutex: mutex,
+        used: used,
+        drops: drops,
+        drop: drop,
+        clone: clone,
+        drop_storage: drop_storage,
+        handle: handle,
+        needs_drop: needs_drop,
+        primitive: primitive,
+        list: list,
+        array: array,
+        copies_view: copies_view,
+        slice: slice,
+        null_field: null_field,
+        c_record: c_record,
+        c_signature: c_signature,
+        layout: laid_out,
+    }
+}
+
+fn (r: mut Reader)->export_param(c: mut Cursor, b: []u8) checked::ExportParam!WireError {
+    let at: checked::Loc = try r->loc(mut c, b)
+    let kind_: checked::ExportKind = try c->tag(b, checked::EXPORT_KINDS)
+    let item: checked::Type = try c->ty(b)
+    let mode: checked::ParamMode = try c->tag(b, checked::PARAM_MODES)
+    return checked::ExportParam{
+        at: at,
+        kind: kind_,
+        item: item,
+        mode: mode,
+        optional: try c->flag(b),
+    }
+}
+
+fn (r: mut Reader)->export_params(
+    c: mut Cursor,
+    b: []u8,
+) checked::Run<checked::ExportParam>!WireError {
+    let n: u32 = try c->count(b, 24)
+    var rows = List<checked::ExportParam>.new()
+    for _ in 0..<n {
+        rows->push(try r->export_param(mut c, b))
+    }
+    return r.m->add_export_params(rows[0..])
+}
+
+fn (r: mut Reader)->export_fn(c: mut Cursor, b: []u8) checked::ExportFn!WireError {
+    let func: checked::Type = try c->ty(b)
+    let params: checked::Run<checked::FuncParam> = try r->func_params(mut c, b)
+    let ret_type: ?checked::Type = try c->maybe_type(b)
+    let kinds: checked::Run<checked::ExportParam> = try r->export_params(mut c, b)
+    let ret_kind: checked::ExportRet = try c->tag(b, checked::EXPORT_RETS)
+    return checked::ExportFn{
+        func: func,
+        params: params,
+        ret: ret_type,
+        kinds: kinds,
+        ret_kind: ret_kind,
+        header: try r->text(mut c, b),
+    }
+}
+
+fn (r: mut Reader)->record(c: mut Cursor, b: []u8) checked::ForeignRecord!WireError {
+    let spelling: checked::Text = try r->text(mut c, b)
+    let header: checked::Text = try r->text(mut c, b)
+    let size: u64 = try c->wide(b)
+    let alignment: u64 = try c->wide(b)
+    let natural_alignment: u64 = try c->wide(b)
+    let n: u32 = try c->count(b, 24)
+    var members = List<checked::Member>.new()
+    for _ in 0..<n {
+        let name: checked::Text = try r->text(mut c, b)
+        let offset: u64 = try c->wide(b)
+        let field: ?u32 = try c->maybe_u32(b)
+        let why: checked::Text = try r->text(mut c, b)
+        let bits: ?u32 = try c->maybe_u32(b)
+        let bit_shift = u8(try c->int(b, 1))
+        if bit_shift > 7 {
+            return WireError.BadFixture
+        }
+        let long_double: ?checked::LongDouble
+        if try c->flag(b) {
+            let ld_size: u64 = try c->wide(b)
+            long_double = checked::LongDouble{ size: ld_size, item: u8(try c->int(b, 1)) }
+        } else {
+            long_double = null
+        }
+        let c_type: checked::Text = try r->text(mut c, b)
+        members->push(
+            checked::Member{
+                name: name,
+                offset: offset,
+                field: field,
+                why: why,
+                bits: bits,
+                bit_shift: bit_shift,
+                long_double: long_double,
+                c_type: c_type,
+                no_form: try c->flag(b),
+            },
+        )
+    }
+    let unbuilt: ?checked::Text = try r->maybe_text(mut c, b)
+    let pointer_shown: ?checked::Text = try r->maybe_text(mut c, b)
+    let union_: bool = try c->flag(b)
+    let function: ?checked::FnTypeId
+    if try c->flag(b) {
+        function = try r->fn_type_ref(mut c, b)
+    } else {
+        function = null
+    }
+    let export_fn: ?checked::ExportFnId
+    if try c->flag(b) {
+        export_fn = try r->export_fn_ref(mut c, b)
+    } else {
+        export_fn = null
+    }
+    return checked::ForeignRecord{
+        spelling: spelling,
+        header: header,
+        size: size,
+        alignment: alignment,
+        natural_alignment: natural_alignment,
+        members: r.m->add_members(members[0..]),
+        unbuilt: unbuilt,
+        pointer_shown: pointer_shown,
+        union_: union_,
+        function: function,
+        export_fn: export_fn,
+    }
+}
+
+// Functions and tests.
+
+fn (r: mut Reader)->key(c: mut Cursor, b: []u8) ?checked::BodyKey!WireError {
+    if !try c->flag(b) {
+        return null
+    }
+    let package: checked::Text = try r->text(mut c, b)
+    let path: checked::Text = try r->text(mut c, b)
+    let start: u32 = try c->word(b)
+    let end: u32 = try c->word(b)
+    let role: checked::BodyRole = try c->tag(b, checked::BODY_ROLES)
+    let lexical: checked::Text = try r->text(mut c, b)
+    let template: bool = try c->flag(b)
+    let arguments: ?checked::Text = try r->maybe_text(mut c, b)
+    return checked::BodyKey{
+        package: package,
+        path: path,
+        span: checked::Span{ start: start, end: end },
+        role: role,
+        lexical: lexical,
+        template: template,
+        arguments: arguments,
+        text: try r->text(mut c, b),
+    }
+}
+
+fn (r: mut Reader)->mark_site(c: mut Cursor, b: []u8) ?checked::MarkSite!WireError {
+    if !try c->flag(b) {
+        return null
+    }
+    let src: checked::SourceRef
+    match try c->int(b, 1) {
+        0 => src = checked::SourceRef.File{ file: try c->word(b) }
+        1 => {
+            src = checked::SourceRef.Row{
+                id: checked::SourceId{ index: try r->object(mut c, b, ObjectKind.Source) },
+            }
+        }
+        _ => return WireError.BadFixture
+    }
+    let at: u32 = try c->word(b)
+    return checked::MarkSite{ src: src, at: at, name: try r->text(mut c, b) }
+}
+
+fn (r: mut Reader)->function(f: Fixture, c: mut Cursor, b: []u8) checked::Function!WireError {
+    let pack_flags: ?checked::PackFlags
+    if try c->flag(b) {
+        let own_file: bool = try c->flag(b)
+        let seed: bool = try c->flag(b)
+        let simulated: bool = try c->flag(b)
+        let threaded: bool = try c->flag(b)
+        let cbits: u32 = try c->word(b)
+        if cbits >= (1 << 28) {
+            return WireError.BadFixture
+        }
+        pack_flags = checked::PackFlags{
+            own_file: own_file,
+            seed: seed,
+            simulated: simulated,
+            threaded: threaded,
+            c: cbits,
+        }
+    } else {
+        pack_flags = null
+    }
+    let identity: ?checked::Text = try r->maybe_text(mut c, b)
+    let owner: ?checked::Text = try r->maybe_text(mut c, b)
+    let name: checked::Text = try r->text(mut c, b)
+    let on_value: bool = try c->flag(b)
+    let declared_operator: bool = try c->flag(b)
+    let twin: bool = try c->flag(b)
+    let file: checked::Text = try r->text(mut c, b)
+    let params: u32 = try c->word(b)
+    let loc: ?checked::Loc = try r->maybe_loc(mut c, b)
+    let ret_type: ?checked::Type = try c->maybe_type(b)
+    let view: bool = try c->flag(b)
+    let place: checked::ResultPlace = try c->tag(b, checked::RESULT_PLACES)
+    let reached: bool = try c->flag(b)
+    let generic: bool = try c->flag(b)
+    let dispatch: bool = try c->flag(b)
+    let dispatch_signature: ?checked::DispatchSignature
+    if try c->flag(b) {
+        let n: u32 = try c->count(b, 9)
+        var formals = List<checked::ValueType>.new()
+        for _ in 0..<n {
+            formals->push(try c->value_type(b))
+        }
+        let run: checked::Run<checked::ValueType> = r.m->add_value_types(formals[0..])
+        dispatch_signature = checked::DispatchSignature{
+            formals: run,
+            result: try c->value_type(b),
+        }
+    } else {
+        dispatch_signature = null
+    }
+    let in_std: bool = try c->flag(b)
+    let own_lines: bool = try c->flag(b)
+    let runtime: ?checked::Runtime = try c->maybe_tag(b, checked::RUNTIMES)
+    let module: ?checked::Text = try r->maybe_text(mut c, b)
+    let exported: ?checked::Export
+    if try c->flag(b) {
+        let doc: checked::Run<checked::Text> = try r->texts(mut c, b)
+        let header: bool = try c->flag(b)
+        let eparams: checked::Run<checked::ExportParam> = try r->export_params(mut c, b)
+        let with_io: bool = try c->flag(b)
+        let at: checked::Loc = try r->loc(mut c, b)
+        let line_text: checked::Text = try r->text(mut c, b)
+        exported = checked::Export{
+            doc: doc,
+            header: header,
+            params: eparams,
+            io: with_io,
+            at: at,
+            line_text: line_text,
+            ret: try c->tag(b, checked::EXPORT_RETS),
+        }
+    } else {
+        exported = null
+    }
+    let is_iter: bool = try c->flag(b)
+    let reader_read: ?checked::ReaderRead
+    if try c->flag(b) {
+        let rname: checked::Text = try r->text(mut c, b)
+        reader_read = checked::ReaderRead{ name: rname, loc: try r->loc(mut c, b) }
+    } else {
+        reader_read = null
+    }
+    let c_call_mark: ?checked::CallMark = try c->maybe_tag(b, checked::CALL_MARKS)
+    let c_mark_site: ?checked::MarkSite = try r->mark_site(mut c, b)
+    let body: checked::BodyId = try r->body(f, mut c, b)
+    return checked::Function{
+        pack_flags: pack_flags,
+        identity: identity,
+        owner: owner,
+        name: name,
+        on_value: on_value,
+        declared_operator: declared_operator,
+        twin: twin,
+        file: file,
+        params: params,
+        loc: loc,
+        ret: ret_type,
+        view: view,
+        place: place,
+        reached: reached,
+        generic: generic,
+        dispatch: dispatch,
+        dispatch_signature: dispatch_signature,
+        in_std: in_std,
+        own_lines: own_lines,
+        runtime: runtime,
+        module: module,
+        exported: exported,
+        iterator_: is_iter,
+        reader_read: reader_read,
+        c_call_mark: c_call_mark,
+        c_mark_site: c_mark_site,
+        body: body,
+        key: try r->key(mut c, b),
+    }
+}
+
+fn (r: mut Reader)->test_row(f: Fixture, c: mut Cursor, b: []u8) checked::Test!WireError {
+    let loc: ?checked::Loc = try r->maybe_loc(mut c, b)
+    let identity: ?checked::Text = try r->maybe_text(mut c, b)
+    let name: checked::Text = try r->text(mut c, b)
+    let file: checked::Text = try r->text(mut c, b)
+    let body: checked::BodyId = try r->body(f, mut c, b)
+    let c_call_mark: ?checked::CallMark = try c->maybe_tag(b, checked::CALL_MARKS)
+    let c_mark_site: ?checked::MarkSite = try r->mark_site(mut c, b)
+    let test_io: checked::TestIo = try c->tag(b, checked::TEST_IOS)
+    let panics: ?checked::TestPanics
+    if try c->flag(b) {
+        let text: checked::Text = try r->text(mut c, b)
+        panics = checked::TestPanics{ text: text, written: try r->text(mut c, b) }
+    } else {
+        panics = null
+    }
+    return checked::Test{
+        loc: loc,
+        identity: identity,
+        name: name,
+        file: file,
+        body: body,
+        c_call_mark: c_call_mark,
+        c_mark_site: c_mark_site,
+        io: test_io,
+        panics: panics,
+        key: try r->key(mut c, b),
+    }
+}
+
+fn (c: mut Cursor)->value_type(b: []u8) checked::ValueType!WireError {
+    let source: checked::Type = try c->ty(b)
+    return checked::ValueType{ source: source, mode: try c->tag(b, checked::MODES) }
+}
+
+// Bodies.
+
+fn (r: mut Reader)->body(f: Fixture, c: mut Cursor, b: []u8) checked::BodyId!WireError {
+    let facts: ?checked::FactsId
+    if try c->flag(b) {
+        let id = checked::FactsId{ index: try r->object(mut c, b, ObjectKind.Facts) }
+        facts = id
+    } else {
+        facts = null
+    }
+    let n_locals: u32 = try c->count(b, 22)
+    var locals = List<checked::Local>.new()
+    for _ in 0..<n_locals {
+        locals->push(try r->local(mut c, b))
+    }
+    let locals_run: checked::Run<checked::Local> = r.m.bodies->add_locals(locals[0..])
+    let stmts: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+    let end: ?checked::Loc = try r->maybe_loc(mut c, b)
+    let formats: checked::Run<checked::Type> = try r->types(mut c, b)
+    let n_anons: u32 = try c->count(b, 40)
+    let anons: checked::Run<checked::Anon> = r.m.bodies->reserve_anons(n_anons)
+    for k in 0..<n_anons {
+        // An anonymous function's body nests inline, as a statement list does.
+        try r->enter()
+        let anon_body: checked::BodyId = try r->body(f, mut c, b)
+        r.depth -= 1
+        let start: u32 = try c->word(b)
+        let stop: u32 = try c->word(b)
+        let first_param: u32 = try c->word(b)
+        let params: u32 = try c->word(b)
+        let ret_type: ?checked::Type = try c->maybe_type(b)
+        let n_captures: u32 = try c->count(b, 8)
+        var captures = List<checked::AnonCapture>.new()
+        for _ in 0..<n_captures {
+            let local: u32 = try c->word(b)
+            captures->push(checked::AnonCapture{ local: local, value: try r->expr_ref(mut c, b) })
+        }
+        let capture_run: checked::Run<checked::AnonCapture> = r.m.bodies->add_anon_captures(
+            captures[0..],
+        )
+        let file: checked::Text = try r->text(mut c, b)
+        let in_std: bool = try c->flag(b)
+        r.m.bodies->set_anon(
+            anons.start + k,
+            checked::Anon{
+                body: anon_body,
+                span: checked::Span{ start: start, end: stop },
+                first_param: first_param,
+                params: params,
+                ret: ret_type,
+                captures: capture_run,
+                file: file,
+                in_std: in_std,
+                own_lines: try c->flag(b),
+            },
+        )
+    }
+    let calls_c: bool = try c->flag(b)
+    let foreign_call: ?checked::ForeignCall
+    if try c->flag(b) {
+        let at: u32 = try c->word(b)
+        foreign_call = checked::ForeignCall{ at: at, name: try r->maybe_text(mut c, b) }
+    } else {
+        foreign_call = null
+    }
+    return r.m.bodies->add_body(
+        checked::Body{
+            facts: facts,
+            locals: locals_run,
+            stmts: stmts,
+            end: end,
+            formats: formats,
+            anons: anons,
+            calls_c: calls_c,
+            foreign_call: foreign_call,
+            ..
+        },
+    )
+}
+
+fn (r: mut Reader)->local(c: mut Cursor, b: []u8) checked::Local!WireError {
+    let name: checked::Text = try r->text(mut c, b)
+    let type: checked::Type = try c->ty(b)
+    let mutable: bool = try c->flag(b)
+    let once: bool = try c->flag(b)
+    let by_ref: bool = try c->flag(b)
+    let read_only: bool = try c->flag(b)
+    let owned: bool = try c->flag(b)
+    let n_paths: u32 = try c->count(b, 4)
+    var paths = List<checked::Run<checked::Part>>.new()
+    for _ in 0..<n_paths {
+        paths->push(try r->parts(mut c, b))
+    }
+    let parts: checked::Run<checked::Run<checked::Part>> = r.m.bodies->add_part_paths(paths[0..])
+    let callback: bool = try c->flag(b)
+    let group: bool = try c->flag(b)
+    return checked::Local{
+        name: name,
+        type: type,
+        mutable: mutable,
+        once: once,
+        by_ref: by_ref,
+        read_only: read_only,
+        own_: owned,
+        parts: parts,
+        callback: callback,
+        group: group,
+        lock_: try c->maybe_tag(b, checked::LOCK_KINDS),
+    }
+}
+
+fn (c: mut Cursor)->part(b: []u8) checked::Part!WireError {
+    let variant: ?u32 = try c->maybe_u32(b)
+    return checked::Part{ variant: variant, field: try c->word(b) }
+}
+
+fn (r: mut Reader)->parts(c: mut Cursor, b: []u8) checked::Run<checked::Part>!WireError {
+    let n: u32 = try c->count(b, 5)
+    var rows = List<checked::Part>.new()
+    for _ in 0..<n {
+        rows->push(try c->part(b))
+    }
+    return r.m.bodies->add_parts(rows[0..])
+}
+
+/// One level deeper into the inline statement lists and anonymous bodies,
+/// which are read by recursion, bounded by what the format holds.
+fn (r: mut Reader)->enter() !WireError {
+    if r.depth == MAX_DEPTH {
+        return WireError.BadFixture
+    }
+    r.depth += 1
+}
+
+/// A statement list: its rows are reserved first, so a nested list follows
+/// them and the list stays one run.
+fn (r: mut Reader)->stmts(
+    f: Fixture,
+    c: mut Cursor,
+    b: []u8,
+) checked::Run<checked::Stmt>!WireError {
+    let n: u32 = try c->count(b, 1)
+    try r->enter()
+    let run: checked::Run<checked::Stmt> = r.m.bodies->reserve_stmts(n)
+    for k in 0..<n {
+        let row: checked::Stmt = try r->stmt(f, mut c, b)
+        r.m.bodies->set_stmt(checked::StmtId{ index: run.start + k }, row)
+    }
+    r.depth -= 1
+    return run
+}
+
+fn (r: mut Reader)->blocks(
+    f: Fixture,
+    c: mut Cursor,
+    b: []u8,
+) checked::Run<checked::Block>!WireError {
+    let n: u32 = try c->count(b, 6)
+    let run: checked::Run<checked::Block> = r.m.bodies->reserve_blocks(n)
+    for k in 0..<n {
+        let row: checked::Block = try r->block(f, mut c, b)
+        r.m.bodies->set_block(checked::BlockId{ index: run.start + k }, row)
+    }
+    return run
+}
+
+fn (r: mut Reader)->block(f: Fixture, c: mut Cursor, b: []u8) checked::Block!WireError {
+    let stmts: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+    let value: ?checked::ExprId = try r->maybe_expr(mut c, b)
+    return checked::Block{ stmts: stmts, value: value, end: try r->maybe_loc(mut c, b) }
+}
+
+fn (r: mut Reader)->call(f: Fixture, c: mut Cursor, b: []u8) checked::Call!WireError {
+    let func: u32 = try c->word(b)
+    let args: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
+    let type_args: checked::Run<checked::Type> = try r->types(mut c, b)
+    let loc: ?checked::LocId = try r->maybe_loc_ref(mut c, b)
+    let through: ?checked::ExprId = try r->maybe_expr(mut c, b)
+    let facts_result: ?checked::Type = try c->maybe_type(b)
+    return checked::Call{
+        func: func,
+        args: args,
+        type_args: type_args,
+        loc: loc,
+        through: through,
+        facts_result: facts_result,
+        reversed: try c->flag(b),
+    }
+}
+
+fn (r: mut Reader)->index(c: mut Cursor, b: []u8) checked::Index!WireError {
+    let idx: checked::ExprId = try r->expr_ref(mut c, b)
+    let of: checked::IndexOf
+    match try c->int(b, 1) {
+        0 => {
+            let items: u32 = try c->word(b)
+            of = checked::IndexOf.List{ items: items, count: try c->word(b) }
+        }
+        1 => of = checked::IndexOf.Array
+        _ => return WireError.BadFixture
+    }
+    return checked::Index{ index: idx, of: of, loc: try r->loc(mut c, b) }
+}
+
+fn (r: mut Reader)->steps(c: mut Cursor, b: []u8) checked::Run<checked::PathStep>!WireError {
+    let n: u32 = try c->count(b, 1)
+    var rows = List<checked::PathStep>.new()
+    for _ in 0..<n {
+        match try c->int(b, 1) {
+            0 => rows->push(checked::PathStep.Field{ field: try c->word(b) })
+            1 => {
+                let arm = checked::ArmId{ index: try r->object(mut c, b, ObjectKind.Arm) }
+                rows->push(checked::PathStep.VariantField{ arm: arm, index: try c->word(b) })
+            }
+            2 => rows->push(checked::PathStep.Payload)
+            3 => rows->push(checked::PathStep.ErrorOf)
+            4 => rows->push(checked::PathStep.Item{ at: try r->index(mut c, b) })
+            _ => return WireError.BadFixture
+        }
+    }
+    return r.m.bodies->add_steps(rows[0..])
+}
+
+fn (r: mut Reader)->flags(c: mut Cursor, b: []u8) checked::Run<bool>!WireError {
+    let n: u32 = try c->count(b, 1)
+    var rows = List<bool>.new()
+    for _ in 0..<n {
+        rows->push(try c->flag(b))
+    }
+    return r.m.bodies->add_flags(rows[0..])
+}
+
+fn (r: mut Reader)->stmt(f: Fixture, c: mut Cursor, b: []u8) checked::Stmt!WireError {
+    match try c->int(b, 1) {
+        0 => {
+            let local: u32 = try c->word(b)
+            return checked::Stmt.Local{ local: local, value: try r->maybe_expr(mut c, b) }
+        }
+        1 => {
+            let local: u32 = try c->word(b)
+            let path: checked::Run<checked::PathStep> = try r->steps(mut c, b)
+            let type: checked::Type = try c->ty(b)
+            let op: ?ast::BinOp = try c->maybe_tag(b, checked::BIN_OPS)
+            let value: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            let loc: checked::Loc = try r->loc(mut c, b)
+            let func: ?u32 = try c->maybe_u32(b)
+            let type_args: checked::Run<checked::Type> = try r->types(mut c, b)
+            let bind: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            return checked::Stmt.Assign{
+                assign: checked::Assign{
+                    local: local,
+                    path: path,
+                    type: type,
+                    op: op,
+                    value: value,
+                    loc: loc,
+                    func: func,
+                    type_args: type_args,
+                    bind: bind,
+                },
+            }
+        }
+        2 => return checked::Stmt.Call{ call: try r->call(f, mut c, b) }
+        3 => return checked::Stmt.Eval{ value: try r->expr_ref(mut c, b) }
+        4 => {
+            let value: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            return checked::Stmt.Ret{ value: value, loc: try r->loc(mut c, b) }
+        }
+        5 => {
+            let value: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            return checked::Stmt.Yield{ value: value, loc: try r->loc(mut c, b) }
+        }
+        6 => {
+            let conds: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
+            return checked::Stmt.If{ conds: conds, blocks: try r->blocks(f, mut c, b) }
+        }
+        7 => {
+            let subject: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            let n: u32 = try c->count(b, 32)
+            var values = List<checked::Values>.new()
+            for _ in 0..<n {
+                let min: checked::Int128 = try c->wide128(b)
+                values->push(checked::Values{ min: min, max: try c->wide128(b) })
+            }
+            let values_run: checked::Run<checked::Values> = r.m.bodies->add_values(values[0..])
+            let arms: checked::Run<u32> = try r->words(mut c, b)
+            let blocks: checked::Run<checked::Block> = try r->blocks(f, mut c, b)
+            let null_block: ?checked::BlockId
+            if try c->flag(b) {
+                let id: checked::BlockId = r.m.bodies->add_block(
+                    checked::Block{ stmts: checked::Run<checked::Stmt>{ .. }, .. },
+                )
+                let row: checked::Block = try r->block(f, mut c, b)
+                r.m.bodies->set_block(id, row)
+                null_block = id
+            } else {
+                null_block = null
+            }
+            let strings: checked::Run<checked::Text> = try r->texts(mut c, b)
+            return checked::Stmt.Match{
+                match_: checked::Match{
+                    subject: subject,
+                    values: values_run,
+                    arms: arms,
+                    blocks: blocks,
+                    null_block: null_block,
+                    strings: strings,
+                },
+            }
+        }
+        8 => {
+            let cond: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            return checked::Stmt.Loop{
+                cond: cond,
+                body: body,
+                body_end: try r->maybe_loc(mut c, b),
+            }
+        }
+        9 => {
+            let counter: ?u32 = try c->maybe_u32(b)
+            let type: checked::Type = try c->ty(b)
+            let start: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            let end: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            let inclusive: bool = try c->flag(b)
+            let reversed: bool = try c->flag(b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let body_end: ?checked::Loc = try r->maybe_loc(mut c, b)
+            return checked::Stmt.Range{
+                range: checked::RangeLoop{
+                    counter: counter,
+                    type: type,
+                    start: start,
+                    end: end,
+                    inclusive: inclusive,
+                    reversed: reversed,
+                    body: body,
+                    body_end: body_end,
+                    prefix_run: try c->maybe_u32(b),
+                },
+            }
+        }
+        10 => {
+            let item: ?u32 = try c->maybe_u32(b)
+            let list: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            let items: u32 = try c->word(b)
+            let count_: u32 = try c->word(b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let body_end: ?checked::Loc = try r->maybe_loc(mut c, b)
+            let chunk: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            let reversed: bool = try c->flag(b)
+            let loc: ?checked::Loc = try r->maybe_loc(mut c, b)
+            return checked::Stmt.Each{
+                each: checked::Each{
+                    item: item,
+                    list: list,
+                    items: items,
+                    count: count_,
+                    body: body,
+                    body_end: body_end,
+                    chunk: chunk,
+                    reversed: reversed,
+                    loc: loc,
+                    index: try c->maybe_u32(b),
+                },
+            }
+        }
+        11 => {
+            let occurrence: u32 = try c->word(b)
+            let call: checked::Call = try r->call(f, mut c, b)
+            let item: ?u32 = try c->maybe_u32(b)
+            let idx: ?u32 = try c->maybe_u32(b)
+            let first: u32 = try c->word(b)
+            let n: u32 = try c->count(b, 9)
+            var captures = List<checked::IterCapture>.new()
+            for _ in 0..<n {
+                let local: u32 = try c->word(b)
+                captures->push(checked::IterCapture{ local: local, uses: try c->uses(b) })
+            }
+            let capture_run: checked::Run<checked::IterCapture> = r.m.bodies->add_iter_captures(
+                captures[0..],
+            )
+            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let item_loc: checked::Loc = try r->loc(mut c, b)
+            return checked::Stmt.Iterate{
+                iterate: checked::Iterate{
+                    occurrence: occurrence,
+                    call: call,
+                    item: item,
+                    index: idx,
+                    first: first,
+                    captures: capture_run,
+                    body: body,
+                    item_loc: item_loc,
+                    body_end: try r->maybe_loc_ref(mut c, b),
+                },
+            }
+        }
+        12 => return checked::Stmt.Break{ loc: try r->loc(mut c, b) }
+        13 => return checked::Stmt.Continue{ loc: try r->loc(mut c, b) }
+        14 => {
+            let reason: checked::Text = try r->text(mut c, b)
+            let message: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            return checked::Stmt.Panic{
+                reason: reason,
+                message: message,
+                loc: try r->loc(mut c, b),
+            }
+        }
+        15 => return checked::Stmt.DebugPrint{ line: try r->expr_ref(mut c, b) }
+        16 => {
+            let stmts: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            return checked::Stmt.Block{ stmts: stmts, end: try r->maybe_loc(mut c, b) }
+        }
+        17 => {
+            let ptr: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            return checked::Stmt.PtrWrite{ ptr: ptr, value: try r->expr_ref(mut c, b) }
+        }
+        18 => return checked::Stmt.PtrFree{ ptr: try r->expr_ref(mut c, b) }
+        19 => {
+            let to: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            let from: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            return checked::Stmt.PtrCopy{ to: to, from: from, count: try r->expr_ref(mut c, b) }
+        }
+        20 => {
+            let local: u32 = try c->word(b)
+            let path: checked::Run<checked::PathStep> = try r->steps(mut c, b)
+            let type: checked::Type = try c->ty(b)
+            let start: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            let end: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            let inclusive: bool = try c->flag(b)
+            let src: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            let fix: checked::Text = try r->text(mut c, b)
+            let loc: checked::Loc = try r->loc(mut c, b)
+            return checked::Stmt.CopyRun{
+                copy: checked::CopyRun{
+                    local: local,
+                    path: path,
+                    type: type,
+                    start: start,
+                    end: end,
+                    inclusive: inclusive,
+                    src: src,
+                    fix: fix,
+                    loc: loc,
+                    at: try r->loc(mut c, b),
+                },
+            }
+        }
+        21 => {
+            let destination: u32 = try c->word(b)
+            let run: u32 = try c->word(b)
+            return checked::Stmt.AdoptRun{
+                destination: destination,
+                run: run,
+                loc: try r->loc(mut c, b),
+            }
+        }
+        22 => {
+            let local: u32 = try c->word(b)
+            let on_cpu: bool = try c->flag(b)
+            let cap: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            let limit: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            let loc: checked::Loc = try r->loc(mut c, b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let end: ?checked::Loc = try r->maybe_loc(mut c, b)
+            let fail: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            return checked::Stmt.Group{
+                group: checked::Group{
+                    local: local,
+                    cpu: on_cpu,
+                    cap: cap,
+                    limit: limit,
+                    loc: loc,
+                    body: body,
+                    end: end,
+                    fail: fail,
+                    errors: try r->types(mut c, b),
+                },
+            }
+        }
+        23 => {
+            let group: u32 = try c->word(b)
+            let call: checked::Call = try r->call(f, mut c, b)
+            let given: checked::Run<bool> = try r->flags(mut c, b)
+            let caps: checked::Run<bool> = try r->flags(mut c, b)
+            let loc: checked::Loc = try r->loc(mut c, b)
+            let fails: bool = try c->flag(b)
+            let write: ?checked::StmtId
+            if try c->flag(b) {
+                write = checked::StmtId{ index: try r->object(mut c, b, ObjectKind.Stmt) }
+            } else {
+                write = null
+            }
+            return checked::Stmt.Spawn{
+                spawn_: checked::Spawn{
+                    group: group,
+                    call: call,
+                    given: given,
+                    caps: caps,
+                    loc: loc,
+                    fails: fails,
+                    write: write,
+                    slots: try r->expr_list(mut c, b),
+                },
+            }
+        }
+        24 => {
+            let holder_id: u32 = try c->word(b)
+            let item: u32 = try c->word(b)
+            let mutex: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+            let state: u32 = try c->word(b)
+            let value: u32 = try c->word(b)
+            let read_only: bool = try c->flag(b)
+            let body: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
+            let loc: checked::Loc = try r->loc(mut c, b)
+            return checked::Stmt.Lock{
+                lock_: checked::Lock{
+                    hold_: holder_id,
+                    item: item,
+                    mutex: mutex,
+                    state: state,
+                    value: value,
+                    read_only: read_only,
+                    body: body,
+                    loc: loc,
+                    end: try r->maybe_loc(mut c, b),
+                },
+            }
+        }
+        _ => return WireError.BadFixture
+    }
+}
+
+fn (c: mut Cursor)->uses(b: []u8) checked::Uses!WireError {
+    let reads: bool = try c->flag(b)
+    let write: bool = try c->flag(b)
+    let borrow: bool = try c->flag(b)
+    let move: bool = try c->flag(b)
+    if try c->int(b, 1) != 0 {
+        return WireError.BadFixture
+    }
+    return checked::Uses{ read: reads, write: write, borrow: borrow, move: move }
+}
+
+// Expressions.
+
+fn (r: mut Reader)->slicing(c: mut Cursor, b: []u8) checked::Slicing!WireError {
+    let object: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+    let start: ?checked::ExprId = try r->maybe_expr(mut c, b)
+    let end: ?checked::ExprId = try r->maybe_expr(mut c, b)
+    let inclusive: bool = try c->flag(b)
+    return checked::Slicing{
+        object: object,
+        start: start,
+        end: end,
+        inclusive: inclusive,
+        loc: try r->loc(mut c, b),
+    }
+}
+
+fn (r: mut Reader)->c_args(c: mut Cursor, b: []u8) checked::Run<checked::ForeignArg>!WireError {
+    let n: u32 = try c->count(b, 1)
+    var rows = List<checked::ForeignArg>.new()
+    for _ in 0..<n {
+        let t: u64 = try c->int(b, 1)
+        if t == 1 {
+            rows->push(checked::ForeignArg.Null)
+            continue
+        }
+        if t > 8 {
+            return WireError.BadFixture
+        }
+        let value: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+        match t {
+            0 => rows->push(checked::ForeignArg.Value{ value: value })
+            2 => rows->push(checked::ForeignArg.Pointer{ value: value })
+            3 => rows->push(checked::ForeignArg.Read{ value: value })
+            4 => rows->push(checked::ForeignArg.Borrowed{ value: value })
+            5 => rows->push(checked::ForeignArg.Context{ value: value })
+            6 => rows->push(checked::ForeignArg.Items{ value: value })
+            7 => rows->push(checked::ForeignArg.String{ value: value })
+            _ => rows->push(checked::ForeignArg.Counted{ value: value, by_ref: try c->flag(b) })
+        }
+    }
+    return r.m.bodies->add_foreign_args(rows[0..])
+}
+
+/// An interpolation spec. A width or places taken from a name also points
+/// at the parser's node for that name, an object of its own.
+fn (r: mut Reader)->spec(c: mut Cursor, b: []u8) checked::Spec!WireError {
+    // A `u21` is written at its width rounded up to a byte: three bytes.
+    let fill = u32(try c->int(b, 3))
+    if fill >= (1 << 21) {
+        return WireError.BadFixture
+    }
+    let align: ast::Align = try c->tag(b, ALIGNS)
+    let plus: bool = try c->flag(b)
+    let alt: bool = try c->flag(b)
+    let zero: bool = try c->flag(b)
+    let width: u32 = try c->word(b)
+    let width_name: ?checked::SpecNameId = try r->maybe_spec_name(mut c, b)
+    let places: ?u32 = try c->maybe_u32(b)
+    let places_name: ?checked::SpecNameId = try r->maybe_spec_name(mut c, b)
+    let form: ast::SpecForm = try c->tag(b, SPEC_FORMS)
+    let literal: bool = try c->flag(b)
+    return checked::Spec{
+        fill: fill,
+        align: align,
+        plus: plus,
+        alt: alt,
+        zero: zero,
+        width: width,
+        places: places,
+        form: form,
+        literal: literal,
+        width_name: width_name,
+        places_name: places_name,
+    }
+}
+
+fn (r: mut Reader)->maybe_spec_name(c: mut Cursor, b: []u8) ?checked::SpecNameId!WireError {
+    if try c->flag(b) {
+        return checked::SpecNameId{ index: try r->object(mut c, b, ObjectKind.SpecName) }
+    }
+    return null
+}
+
+/// The parser's node for a spec's name: its span, then the `name` variant
+/// (tag 7) of the parser's expression kinds, the only form a spec names.
+fn (r: mut Reader)->spec_name(c: mut Cursor, b: []u8) checked::SpecName!WireError {
+    let start: u32 = try c->word(b)
+    let end: u32 = try c->word(b)
+    if try c->int(b, 1) != 7 {
+        return WireError.Unsupported
+    }
+    return checked::SpecName{ start: start, end: end, name: try r->text(mut c, b) }
+}
+
+pub const ALIGNS: [4]ast::Align = [
+    ast::Align.None,
+    ast::Align.Left,
+    ast::Align.Center,
+    ast::Align.Right,
+]
+
+pub const SPEC_FORMS: [9]ast::SpecForm = [
+    ast::SpecForm.Plain,
+    ast::SpecForm.Hex,
+    ast::SpecForm.UpperHex,
+    ast::SpecForm.Octal,
+    ast::SpecForm.Bin,
+    ast::SpecForm.Exp,
+    ast::SpecForm.UpperExp,
+    ast::SpecForm.Pointer,
+    ast::SpecForm.NoDotZero,
+]
+
+fn (r: mut Reader)->pieces(c: mut Cursor, b: []u8) checked::Run<checked::Piece>!WireError {
+    let n: u32 = try c->count(b, 1)
+    var rows = List<checked::Piece>.new()
+    for _ in 0..<n {
+        match try c->int(b, 1) {
+            0 => rows->push(checked::Piece.Bytes{ text: try r->text(mut c, b) })
+            1 => {
+                let expr: checked::Id<checked::Expr> = try r->expr_ref(mut c, b)
+                let s: checked::Spec = try r->spec(mut c, b)
+                let width: ?checked::ExprId = try r->maybe_expr(mut c, b)
+                let places: ?checked::ExprId = try r->maybe_expr(mut c, b)
+                rows->push(
+                    checked::Piece.Value{
+                        expr: expr,
+                        spec: s,
+                        width: width,
+                        places: places,
+                        loc: try r->maybe_loc(mut c, b),
+                    },
+                )
+            }
+            _ => return WireError.BadFixture
+        }
+    }
+    return r.m.bodies->add_pieces(rows[0..])
+}
+
+fn (r: mut Reader)->operand(c: mut Cursor, b: []u8) checked::ExprId!WireError {
+    return try r->expr_ref(mut c, b)
+}
+
+fn (r: mut Reader)->expr(f: Fixture, c: mut Cursor, b: []u8) checked::Expr!WireError {
+    let type: checked::Type = try c->ty(b)
+    let kind_: checked::ExprKind = try r->expr_kind(f, mut c, b)
+    let constant_array: bool = try c->flag(b)
+    let run_item: ?checked::RunItem
+    if try c->flag(b) {
+        let run: u32 = try c->word(b)
+        run_item = checked::RunItem{ run: run, index: try c->word(b) }
+    } else {
+        run_item = null
+    }
+    let items: checked::ItemsIntent = try c->tag(b, checked::ITEMS_INTENTS)
+    let output: checked::OutputIntent = try c->tag(b, checked::OUTPUT_INTENTS)
+    let static_string: bool = try c->flag(b)
+    let write_back: bool = try c->flag(b)
+    let take: bool = try c->flag(b)
+    let run_base: bool = try c->flag(b)
+    let copied_at_turn: bool = try c->flag(b)
+    if try c->int(b, 1) != 0 {
+        return WireError.BadFixture
+    }
+    let intent = checked::Intent{
+        items: items,
+        output: output,
+        static_string: static_string,
+        write_back: write_back,
+        take: take,
+        run_base: run_base,
+        copied_at_turn: copied_at_turn,
+    }
+    return checked::Expr{
+        type: type,
+        kind: kind_,
+        constant_array: constant_array,
+        run_item: run_item,
+        intent: intent,
+        origin: try r->maybe_loc_ref(mut c, b),
+    }
+}
+
+fn (r: mut Reader)->expr_kind(f: Fixture, c: mut Cursor, b: []u8) checked::ExprKind!WireError {
+    let t: u64 = try c->int(b, 1)
+    match t {
+        0 => return checked::ExprKind.Int{ value: try c->wide128(b) }
+        1 => return checked::ExprKind.String{ text: try r->text(mut c, b) }
+        2 => {
+            let out: ?checked::ExprId = try r->maybe_expr(mut c, b)
+            return checked::ExprKind.Interp{ out: out, pieces: try r->pieces(mut c, b) }
+        }
+        3 => {
+            let value: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let out: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.Format{ value: value, out: out, loc: try r->loc(mut c, b) }
+        }
+        4 => return checked::ExprKind.ListStr{ operand: try r->operand(mut c, b) }
+        5 => return checked::ExprKind.StrLen{ operand: try r->operand(mut c, b) }
+        6 => {
+            let object: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.ListIndex{ object: object, at: try r->index(mut c, b) }
+        }
+        7 => return checked::ExprKind.StrSlice{ slice: try r->slicing(mut c, b) }
+        8 => return checked::ExprKind.ListSlice{ slice: try r->slicing(mut c, b) }
+        9 => return checked::ExprKind.AsSlice{ operand: try r->operand(mut c, b) }
+        10 => return checked::ExprKind.ArraySlice{ operand: try r->operand(mut c, b) }
+        11 => return checked::ExprKind.OwnItems{ operand: try r->operand(mut c, b) }
+        12 => return checked::ExprKind.ArrayLit{ items: try r->items(f, mut c, b) }
+        13 => return checked::ExprKind.BorrowedItems{ items: try r->items(f, mut c, b) }
+        14 => {
+            let value: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.ArrayFilled{ value: value, loc: try r->loc(mut c, b) }
+        }
+        15 => return checked::ExprKind.StrBytes{ operand: try r->operand(mut c, b) }
+        16 => return checked::ExprKind.BytesStr{ operand: try r->operand(mut c, b) }
+        17 => return checked::ExprKind.BorrowedSlice{ operand: try r->operand(mut c, b) }
+        18 => return checked::ExprKind.Parse{ operand: try r->operand(mut c, b) }
+        19 => return checked::ExprKind.CheckedConvert{ operand: try r->operand(mut c, b) }
+        20 => return checked::ExprKind.WrapConvert{ operand: try r->operand(mut c, b) }
+        21 => return checked::ExprKind.BitsConvert{ operand: try r->operand(mut c, b) }
+        22 => return checked::ExprKind.Float{ bits: try c->wide(b) }
+        23 => {
+            let f64_bits: u64 = try c->wide(b)
+            return checked::ExprKind.ParamFloat{ f64_bits: f64_bits, f32_bits: try c->wide(b) }
+        }
+        24 => return checked::ExprKind.TypeConstant{ which: try c->tag(b, checked::TYPE_CONSTS) }
+        25 => return checked::ExprKind.Bool{ value: try c->flag(b) }
+        26 => return checked::ExprKind.Local{ local: try c->word(b) }
+        27 => return checked::ExprKind.Moved{ local: try c->word(b) }
+        28 => {
+            let local: u32 = try c->word(b)
+            let path: checked::Run<checked::Part> = try r->parts(mut c, b)
+            return checked::ExprKind.Taken{
+                local: local,
+                path: path,
+                projection: try r->maybe_expr(mut c, b),
+            }
+        }
+        29 => {
+            let object: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.TakenFrom{ object: object, path: try r->parts(mut c, b) }
+        }
+        30 => {
+            let operand: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.Neg{ operand: operand, loc: try r->loc(mut c, b) }
+        }
+        31 => return checked::ExprKind.Not{ operand: try r->operand(mut c, b) }
+        32 => return checked::ExprKind.BitNot{ operand: try r->operand(mut c, b) }
+        33 => {
+            let op: ast::BinOp = try c->tag(b, checked::BIN_OPS)
+            let lhs: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let rhs: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.Binary{ op: op, lhs: lhs, rhs: rhs, loc: try r->loc(mut c, b) }
+        }
+        34 => {
+            let mask: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let a: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.Select{ mask: mask, a: a, b: try r->operand(mut c, b) }
+        }
+        35 => {
+            let operand: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.Convert{ operand: operand, loc: try r->loc(mut c, b) }
+        }
+        36 => return checked::ExprKind.Call{ call: try r->call(f, mut c, b) }
+        37 => {
+            let name: checked::Text = try r->text(mut c, b)
+            return checked::ExprKind.ForeignCall{ name: name, args: try r->c_args(mut c, b) }
+        }
+        38 => {
+            let through: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let target: checked::PointerTarget
+            match try c->int(b, 1) {
+                0 => {
+                    target = checked::PointerTarget.ExportFn{ type: try r->export_fn_ref(mut c, b) }
+                }
+                1 => target = checked::PointerTarget.Side{ symbol: try r->text(mut c, b) }
+                _ => return WireError.BadFixture
+            }
+            return checked::ExprKind.PointerCall{
+                through: through,
+                target: target,
+                args: try r->c_args(mut c, b),
+            }
+        }
+        39 => return checked::ExprKind.Prototype{ name: try r->text(mut c, b) }
+        40 => return checked::ExprKind.ZeroRecord
+        41 => {
+            let object: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let idx: u32 = try c->word(b)
+            let arm: ?checked::ArmId
+            if try c->flag(b) {
+                arm = checked::ArmId{ index: try r->object(mut c, b, ObjectKind.Arm) }
+            } else {
+                arm = null
+            }
+            return checked::ExprKind.Field{ object: object, index: idx, arm: arm }
+        }
+        42 => {
+            let fields: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
+            let loc: checked::Loc = try r->loc(mut c, b)
+            let view: bool = try c->flag(b)
+            return checked::ExprKind.StructLit{
+                fields: fields,
+                loc: loc,
+                view: view,
+                borrowed: try c->flag(b),
+            }
+        }
+        43 => {
+            let conds: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
+            return checked::ExprKind.If{ conds: conds, blocks: try r->blocks(f, mut c, b) }
+        }
+        44 => {
+            let idx: u32 = try c->word(b)
+            let fields: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
+            let loc: ?checked::Loc = try r->maybe_loc(mut c, b)
+            return checked::ExprKind.Variant{
+                index: idx,
+                fields: fields,
+                loc: loc,
+                borrowed: try c->flag(b),
+            }
+        }
+        45 => {
+            let operand: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.Clone{ operand: operand, loc: try r->loc(mut c, b) }
+        }
+        46 => return checked::ExprKind.Null
+        47 => return checked::ExprKind.Wrap{ operand: try r->operand(mut c, b) }
+        48 => return checked::ExprKind.Payload{ operand: try r->operand(mut c, b) }
+        49 => return checked::ExprKind.ErrorOf{ operand: try r->operand(mut c, b) }
+        50 => return checked::ExprKind.Ok{ operand: try r->maybe_expr(mut c, b) }
+        51 => return checked::ExprKind.Fail{ operand: try r->operand(mut c, b) }
+        52 => {
+            let operand: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let ret_type: ?checked::Type = try c->maybe_type(b)
+            return checked::ExprKind.Try{ operand: operand, ret: ret_type, loc: try r->loc(mut c, b) }
+        }
+        53 => {
+            let optional: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.Default{ optional: optional, alt: try r->operand(mut c, b) }
+        }
+        54 => {
+            let local: u32 = try c->word(b)
+            let path: checked::Run<checked::PathStep> = try r->steps(mut c, b)
+            return checked::ExprKind.Ref{ local: local, path: path, copied: try c->flag(b) }
+        }
+        55 => {
+            let local: u32 = try c->word(b)
+            let call: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.PlaceBound{
+                local: local,
+                call: call,
+                then: try r->operand(mut c, b),
+            }
+        }
+        56 => {
+            let operand: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let table: u32 = try c->word(b)
+            return checked::ExprKind.Dyn{ operand: operand, table: table, borrowed: try c->flag(b) }
+        }
+        57 => {
+            let operand: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.Upcast{ operand: operand, borrowed: try c->flag(b) }
+        }
+        58 => return checked::ExprKind.TaskResult{ value: try c->flag(b) }
+        59 => return checked::ExprKind.TaskSlot{ slot: try c->word(b) }
+        60 => return checked::ExprKind.GroupError
+        61 => {
+            let operand: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.Hash{ operand: operand, loc: try r->loc(mut c, b) }
+        }
+        62 => return checked::ExprKind.PtrNull
+        63 => {
+            let ptr: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let idx: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.PtrAdd{ ptr: ptr, index: idx, wraps: try c->flag(b) }
+        }
+        64 => {
+            let ptr: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.PtrAt{ ptr: ptr, index: try r->operand(mut c, b) }
+        }
+        65 => return checked::ExprKind.PtrOf{ operand: try r->operand(mut c, b) }
+        66 => return checked::ExprKind.AsVoid{ operand: try r->operand(mut c, b) }
+        67 => return checked::ExprKind.PtrRead{ operand: try r->operand(mut c, b) }
+        68 => return checked::ExprKind.PtrReadString{ operand: try r->operand(mut c, b) }
+        69 => {
+            let ptr: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let count_: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.PtrReadBytes{
+                ptr: ptr,
+                count: count_,
+                loc: try r->loc(mut c, b),
+            }
+        }
+        70 => {
+            let args: checked::Run<checked::ForeignArg> = try r->c_args(mut c, b)
+            return checked::ExprKind.PtrCopyItems{ args: args, loc: try r->loc(mut c, b) }
+        }
+        71 => {
+            let ptr: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let count_: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.PtrResize{ ptr: ptr, count: count_, loc: try r->loc(mut c, b) }
+        }
+        72 => {
+            let ptr: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let count_: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            let seed: checked::Id<checked::Expr> = try r->operand(mut c, b)
+            return checked::ExprKind.PtrTryFillBytes{
+                ptr: ptr,
+                count: count_,
+                seed: seed,
+                loc: try r->loc(mut c, b),
+            }
+        }
+        73 => return checked::ExprKind.PtrDrops{ type: try c->ty(b) }
+        74 => {
+            let func: u32 = try c->word(b)
+            return checked::ExprKind.Func{ func: func, type_args: try r->types(mut c, b) }
+        }
+        75 => return checked::ExprKind.Anon{ anon: try c->word(b) }
+        _ => return WireError.BadFixture
+    }
+}
+
+// Facts.
+
+fn (r: mut Reader)->facts_body(c: mut Cursor, b: []u8, id: checked::FactsId) !WireError {
+    let template = checked::TemplateId{ index: try r->object(mut c, b, ObjectKind.Template) }
+    let n_edits: u32 = try c->count(b, 12)
+    var edits = List<checked::TypeEdit>.new()
+    for _ in 0..<n_edits {
+        let value: u32 = try c->word(b)
+        edits->push(checked::TypeEdit{ value: value, type: try c->ty(b) })
+    }
+    let n_holes: u32 = try c->count(b, 8)
+    var holes = List<checked::Range>.new()
+    for _ in 0..<n_holes {
+        holes->push(try c->range(b))
+    }
+    let ordinal: u32 = try c->word(b)
+    if ordinal >= (1 << 31) {
+        return WireError.BadFixture
+    }
+    let test_: bool = try c->flag(b)
+    let instance: u32 = try c->word(b)
+    let lexical: ?checked::FrameId = try r->maybe_frame(mut c, b)
+    let rows: mut checked::FactRows = mut r.m.bodies->fact_rows()
+    let type_edits: checked::Run<checked::TypeEdit> = rows->push_type_edits(edits[0..])
+    let hole_run: checked::Run<checked::Range> = rows->push_holes(holes[0..])
+    rows->set_facts(
+        id,
+        checked::Facts{
+            template: template,
+            type_edits: type_edits,
+            holes: hole_run,
+            key: checked::FactKey{
+                ordinal: ordinal,
+                test_: test_,
+                instance: instance,
+                lexical: lexical,
+            },
+        },
+    )
+    r.facts->push(id)
+}
+
+fn (c: mut Cursor)->range(b: []u8) checked::Range!WireError {
+    let start: u32 = try c->word(b)
+    return checked::Range{ start: start, len: try c->word(b) }
+}
+
+fn (c: mut Cursor)->occ(b: []u8) checked::OccId!WireError {
+    return checked::OccId{ index: try c->word(b) }
+}
+
+fn (c: mut Cursor)->maybe_occ(b: []u8) ?checked::OccId!WireError {
+    if try c->flag(b) {
+        return try c->occ(b)
+    }
+    return null
+}
+
+fn (c: mut Cursor)->place_id(b: []u8) checked::PlaceId!WireError {
+    return checked::PlaceId{ index: try c->word(b) }
+}
+
+fn (c: mut Cursor)->maybe_place(b: []u8) ?checked::PlaceId!WireError {
+    if try c->flag(b) {
+        return try c->place_id(b)
+    }
+    return null
+}
+
+fn (c: mut Cursor)->binding(b: []u8) checked::BindingId!WireError {
+    return checked::BindingId{ index: try c->word(b) }
+}
+
+fn (c: mut Cursor)->maybe_binding(b: []u8) ?checked::BindingId!WireError {
+    if try c->flag(b) {
+        return try c->binding(b)
+    }
+    return null
+}
+
+fn (c: mut Cursor)->tail_id(b: []u8) ?checked::TailId!WireError {
+    let raw: u32 = try c->word(b)
+    if raw == 0 {
+        return null
+    }
+    return checked::TailId{ index: raw - 1 }
+}
+
+fn (c: mut Cursor)->point(b: []u8) checked::Point!WireError {
+    let site: checked::Id<checked::Occurrence> = try c->occ(b)
+    let role: checked::PointRole = try c->tag(b, checked::POINT_ROLES)
+    return checked::Point{ site: site, role: role, ordinal: try c->word(b) }
+}
+
+fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) !WireError {
+    let from: checked::FactMark = r.m.bodies.fact_rows().mark()
+    let n_occ: u32 = try c->count(b, 13)
+    for _ in 0..<n_occ {
+        let parent: checked::Id<checked::Occurrence> = try c->occ(b)
+        let end: u32 = try c->word(b)
+        let role: checked::Role = try c->tag(b, checked::ROLES)
+        let raw: u32 = try c->word(b)
+        if raw > NO_VALUE {
+            return WireError.BadFixture
+        }
+        let value: ?checked::ValueId
+        if raw == NO_VALUE {
+            value = null
+        } else {
+            value = checked::ValueId{ index: raw }
+        }
+        r.m.bodies->fact_rows()->push_occurrence(
+            checked::Occurrence{ parent: parent, end: end, role: role, value: value },
+        )
+    }
+    let n_values: u32 = try c->count(b, 14)
+    for _ in 0..<n_values {
+        let source: checked::Type = try c->ty(b)
+        let mode: checked::Mode = try c->tag(b, checked::MODES)
+        let place: checked::Id<checked::Place> = try c->place_id(b)
+        let backing: checked::Backing = try c->tag(b, checked::BACKINGS)
+        r.m.bodies->fact_rows()->push_value(
+            checked::ValueRow{ source: source, mode: mode, place: place, backing: backing },
+        )
+    }
+    let binding_count: u32 = try c->word(b)
+    let formals: checked::Range = try c->range(b)
+    let result: checked::ValueType = try c->value_type(b)
+    let result_role: checked::ResultRole = try c->tag(b, checked::RESULT_ROLES)
+    let in_formal: ?u32 = try c->maybe_u32(b)
+    let convention: checked::Convention
+    match try c->int(b, 1) {
+        0 => convention = checked::Convention.Kova
+        1 => convention = checked::Convention.Indirect{ type: try c->ty(b) }
+        2 => convention = checked::Convention.Interface{ index: try c->word(b) }
+        3 => convention = checked::Convention.Foreign{ type: try r->export_fn_ref(mut c, b) }
+        _ => return WireError.BadFixture
+    }
+    let signature = checked::Signature{
+        formals: formals,
+        result: result,
+        result_role: result_role,
+        in_formal: in_formal,
+        convention: convention,
+    }
+    var paths: u32 = 0
+    var parts: u32 = 0
+    let n_tracked: u32 = try c->count(b, 8)
+    for _ in 0..<n_tracked {
+        let root: checked::Id<checked::Place> = try c->place_id(b)
+        let n_paths: u32 = try c->count(b, 4)
+        r.m.bodies->fact_rows()->push_tracked_parts(
+            checked::Parts{ root: root, paths: checked::Range{ start: paths, len: n_paths } },
+        )
+        for _ in 0..<n_paths {
+            let n_parts: u32 = try c->count(b, 5)
+            r.m.bodies->fact_rows()->push_part_path(checked::Range{ start: parts, len: n_parts })
+            for _ in 0..<n_parts {
+                r.m.bodies->fact_rows()->push_part(try c->part(b))
+            }
+            parts += n_parts
+        }
+        paths += n_paths
+    }
+    let n_replacements: u32 = try c->count(b, 22)
+    for _ in 0..<n_replacements {
+        let site: checked::Id<checked::Occurrence> = try c->occ(b)
+        let target: checked::Id<checked::Place> = try c->place_id(b)
+        let root: checked::Id<checked::Place> = try c->place_id(b)
+        let exact: ?u32 = try c->maybe_u32(b)
+        let descendants: checked::Range = try c->range(b)
+        let row = checked::PartialReplacement{
+            site: site,
+            target: target,
+            root: root,
+            exact: exact,
+            descendants: descendants,
+            rebuild_indirect: try c->flag(b),
+        }
+        r.m.bodies->fact_rows()->push_replacement(row)
+    }
+    let n_rparts: u32 = try c->count(b, 4)
+    for _ in 0..<n_rparts {
+        r.m.bodies->fact_rows()->push_replacement_part(try c->word(b))
+    }
+    let n_owners: u32 = try c->count(b, 5)
+    for _ in 0..<n_owners {
+        let binding_: u32 = try c->word(b)
+        r.m.bodies->fact_rows()->push_owner(
+            checked::BindingOwner{ binding: binding_, mode: try c->tag(b, checked::MODES) },
+        )
+    }
+    let n_places: u32 = try c->count(b, 5)
+    for _ in 0..<n_places {
+        r.m.bodies->fact_rows()->push_place(try c->fact_place(b))
+    }
+    let n_homes: u32 = try c->count(b, 8)
+    for _ in 0..<n_homes {
+        let site: u32 = try c->word(b)
+        r.m.bodies->fact_rows()->push_temporary_home(
+            checked::TemporaryHome{ site: site, place: try c->place_id(b) },
+        )
+    }
+    let n_boundaries: u32 = try c->count(b, 20)
+    for _ in 0..<n_boundaries {
+        r.m.bodies->fact_rows()->push_boundary(try c->boundary(b))
+    }
+    let n_storage: u32 = try c->count(b, 15)
+    for _ in 0..<n_storage {
+        let place: checked::Id<checked::Place> = try c->place_id(b)
+        let begin: checked::Point = try c->point(b)
+        let extent: checked::Extent = try c->tag(b, checked::EXTENTS)
+        let acquisition: checked::Acquisition = try c->acquisition(b)
+        r.m.bodies->fact_rows()->push_storage(
+            checked::Storage{
+                place: place,
+                begin: begin,
+                extent: extent,
+                acquisition: acquisition,
+            },
+        )
+    }
+    let n_effects: u32 = try c->count(b, 18)
+    for _ in 0..<n_effects {
+        let p: checked::Point = try c->point(b)
+        let run: checked::Id<checked::Local> = try c->binding(b)
+        let effect: checked::RunEffectKind
+        match try c->int(b, 1) {
+            0 => effect = checked::RunEffectKind.Adopt{ binding: try c->binding(b) }
+            1 => {
+                let traversal: checked::Id<checked::Occurrence> = try c->occ(b)
+                effect = checked::RunEffectKind.TakePrefix{
+                    take: checked::TakePrefix{ traversal: traversal, index: try c->binding(b) },
+                }
+            }
+            _ => return WireError.BadFixture
+        }
+        r.m.bodies->fact_rows()->push_run_effect(
+            checked::RunEffect{ point: p, run: run, effect: effect },
+        )
+    }
+    let n_components: u32 = try c->count(b, 13)
+    for _ in 0..<n_components {
+        let object: checked::Id<checked::Occurrence> = try c->occ(b)
+        let input: checked::Id<checked::Occurrence> = try c->occ(b)
+        let step: checked::ComponentStep
+        match try c->int(b, 1) {
+            0 => step = checked::ComponentStep.Field{ field: try c->word(b) }
+            1 => {
+                let variant: u32 = try c->word(b)
+                step = checked::ComponentStep.VariantField{
+                    at: checked::VariantField{ variant: variant, field: try c->word(b) },
+                }
+            }
+            _ => return WireError.BadFixture
+        }
+        r.m.bodies->fact_rows()->push_component(
+            checked::Component{ object: object, input: input, step: step },
+        )
+    }
+    let n_sites: u32 = try c->count(b, 12)
+    for _ in 0..<n_sites {
+        let site: checked::Id<checked::Occurrence> = try c->occ(b)
+        r.m.bodies->fact_rows()->push_capture_site(
+            checked::CaptureSite{ site: site, entries: try c->range(b) },
+        )
+    }
+    let n_tasks: u32 = try c->count(b, 15)
+    for _ in 0..<n_tasks {
+        let site: checked::Id<checked::Occurrence> = try c->occ(b)
+        let call: checked::Id<checked::Occurrence> = try c->occ(b)
+        let publication: ?checked::OccId = try c->maybe_occ(b)
+        let result_home: ?checked::PlaceId = try c->maybe_place(b)
+        let group: checked::Id<checked::Local> = try c->binding(b)
+        let row = checked::TaskRecord{
+            site: site,
+            call: call,
+            publication: publication,
+            result_home: result_home,
+            group: group,
+            propagates_error: try c->flag(b),
+        }
+        r.m.bodies->fact_rows()->push_task_record(row)
+    }
+    let n_passes: u32 = try c->count(b, 19)
+    for _ in 0..<n_passes {
+        let site: checked::Id<checked::Occurrence> = try c->occ(b)
+        let call: checked::Id<checked::Occurrence> = try c->occ(b)
+        let scope: checked::Id<checked::Occurrence> = try c->occ(b)
+        let item: ?checked::BindingId = try c->maybe_binding(b)
+        let idx: ?checked::BindingId = try c->maybe_binding(b)
+        let item_mode: checked::Mode = try c->tag(b, checked::MODES)
+        let row = checked::IteratorPass{
+            site: site,
+            call: call,
+            scope: scope,
+            item: item,
+            index: idx,
+            item_mode: item_mode,
+            caller: try c->tail_id(b),
+        }
+        r.m.bodies->fact_rows()->push_iterator_pass(row)
+    }
+    let n_captures: u32 = try c->count(b, 22)
+    for _ in 0..<n_captures {
+        r.m.bodies->fact_rows()->push_capture(try c->capture(b))
+    }
+    let n_points: u32 = try c->count(b, 33)
+    for _ in 0..<n_points {
+        let p: checked::Point = try c->point(b)
+        let actions: checked::Range = try c->range(b)
+        let head: ?checked::TailId = try c->tail_id(b)
+        let stop: ?checked::TailId = try c->tail_id(b)
+        r.m.bodies->fact_rows()->push_point(
+            checked::Cleanup{
+                point: p,
+                actions: actions,
+                head: head,
+                stop: stop,
+                after: try c->range(b),
+            },
+        )
+    }
+    let n_starts: u32 = try c->count(b, 4)
+    for _ in 0..<n_starts {
+        r.m.bodies->fact_rows()->push_point_start(try c->word(b))
+    }
+    let n_tails: u32 = try c->count(b, 12)
+    for _ in 0..<n_tails {
+        let parent: ?checked::TailId = try c->tail_id(b)
+        r.m.bodies->fact_rows()->push_tail(
+            checked::Tail{ parent: parent, actions: try c->range(b) },
+        )
+    }
+    let n_actions: u32 = try c->count(b, 7)
+    for _ in 0..<n_actions {
+        let target: checked::Target
+        match try c->int(b, 1) {
+            0 => target = checked::Target.Binding{ binding: try c->binding(b) }
+            1 => {
+                let root: checked::Id<checked::Place> = try c->place_id(b)
+                target = checked::Target.Part{
+                    part: checked::PartId{ root: root, ordinal: try c->word(b) },
+                }
+            }
+            2 => target = checked::Target.Temporary{ site: try c->occ(b) }
+            3 => target = checked::Target.Projection{ place: try c->place_id(b) }
+            4 => target = checked::Target.Storage{ place: try c->place_id(b) }
+            _ => return WireError.BadFixture
+        }
+        let kind_: checked::ActionKind = try c->tag(b, checked::ACTION_KINDS)
+        r.m.bodies->fact_rows()->push_action(
+            checked::Action{ target: target, kind: kind_, guard: try c->tag(b, checked::GUARDS) },
+        )
+    }
+    let published: !checked::FactError = (
+        r.m.bodies
+        ->fact_rows()
+        ->publish_template(slot, from, binding_count, signature)
+    )
+    if published.error != null {
+        return WireError.BadFixture
+    }
+}
+
+fn (c: mut Cursor)->fact_place(b: []u8) checked::Place!WireError {
+    match try c->int(b, 1) {
+        0 => return checked::Place.Binding{ binding: try c->binding(b) }
+        1 => return checked::Place.Selection{ binding: try c->binding(b) }
+        2 => {
+            let value: checked::Id<checked::Occurrence> = try c->occ(b)
+            let role: checked::SyntheticRole = try c->tag(b, checked::SYNTHETIC_ROLES)
+            return checked::Place.Synthetic{
+                synthetic: checked::Synthetic{ value: value, role: role },
+            }
+        }
+        3 => {
+            let base: checked::ProjectionBase
+            match try c->int(b, 1) {
+                0 => base = checked::ProjectionBase.Place{ place: try c->place_id(b) }
+                1 => base = checked::ProjectionBase.Operand{ operand: try c->occ(b) }
+                _ => return WireError.BadFixture
+            }
+            let step: checked::Step
+            match try c->int(b, 1) {
+                0 => step = checked::Step.Field{ field: try c->word(b) }
+                1 => {
+                    let variant: u32 = try c->word(b)
+                    step = checked::Step.VariantField{
+                        at: checked::VariantField{ variant: variant, field: try c->word(b) },
+                    }
+                }
+                2 => step = checked::Step.Payload
+                3 => step = checked::Step.ErrorArm
+                4 => step = checked::Step.Item{ index: try c->occ(b) }
+                5 => step = checked::Step.ItemAny
+                6 => step = checked::Step.Indirection
+                7 => step = checked::Step.RawItem{ index: try c->occ(b) }
+                _ => return WireError.BadFixture
+            }
+            let result: ?checked::OccId = try c->maybe_occ(b)
+            return checked::Place.Projected{
+                projection: checked::Projection{ base: base, step: step, result: result },
+            }
+        }
+        _ => return WireError.BadFixture
+    }
+}
+
+fn (c: mut Cursor)->boundary(b: []u8) checked::Boundary!WireError {
+    let ordinal: u32 = try c->word(b)
+    let site: checked::Id<checked::Occurrence> = try c->occ(b)
+    let role: checked::BoundaryRole = try c->tag(b, checked::BOUNDARY_ROLES)
+    let input: checked::Id<checked::Occurrence> = try c->occ(b)
+    let destination: checked::Destination
+    match try c->int(b, 1) {
+        0 => destination = checked::Destination.Binding{ binding: try c->binding(b) }
+        1 => destination = checked::Destination.Place{ site: try c->occ(b) }
+        2 => destination = checked::Destination.Mode{ mode: try c->tag(b, checked::MODES) }
+        3 => destination = checked::Destination.Join{ site: try c->occ(b) }
+        _ => return WireError.BadFixture
+    }
+    let adjustment: checked::Adjustment = try c->tag(b, checked::ADJUSTMENTS)
+    let select: ?checked::Select = try c->maybe_tag(b, checked::SELECTS)
+    let write_back: bool = try c->flag(b)
+    let copied_at_turn: bool = try c->flag(b)
+    let materialize_argument: bool = try c->flag(b)
+    let borrow_group: ?checked::BindingId = try c->maybe_binding(b)
+    let borrow_result: ?checked::OccId = try c->maybe_occ(b)
+    let foreign: ?checked::ForeignOperand = try c->maybe_tag(b, checked::FOREIGN_OPERANDS)
+    let items: ?checked::ItemAdaptation
+    if try c->flag(b) {
+        match try c->int(b, 1) {
+            0 => items = checked::ItemAdaptation.Snapshot{ place: try c->place_id(b) }
+            1 => {
+                let owner: checked::Id<checked::Place> = try c->place_id(b)
+                let backing: checked::Id<checked::Place> = try c->place_id(b)
+                items = checked::ItemAdaptation.List{
+                    items: checked::ListItems{
+                        owner: owner,
+                        backing: backing,
+                        record: try c->maybe_place(b),
+                    },
+                }
+            }
+            2 => {
+                let source: checked::Id<checked::Occurrence> = try c->occ(b)
+                items = checked::ItemAdaptation.Array{
+                    items: checked::ArrayItems{ source: source, owner: try c->maybe_place(b) },
+                }
+            }
+            3 => items = checked::ItemAdaptation.Forward{ place: try c->place_id(b) }
+            _ => return WireError.BadFixture
+        }
+    } else {
+        items = null
+    }
+    return checked::Boundary{
+        ordinal: ordinal,
+        site: site,
+        role: role,
+        input: input,
+        destination: destination,
+        adjustment: adjustment,
+        select: select,
+        write_back: write_back,
+        copied_at_turn: copied_at_turn,
+        materialize_argument: materialize_argument,
+        borrow_group: borrow_group,
+        borrow_result: borrow_result,
+        foreign: foreign,
+        items: items,
+    }
+}
+
+fn (c: mut Cursor)->acquisition(b: []u8) checked::Acquisition!WireError {
+    match try c->int(b, 1) {
+        0 => return checked::Acquisition.Cell
+        1 => return checked::Acquisition.OwnedValue{ site: try c->occ(b) }
+        2 => return checked::Acquisition.ItemRun{ site: try c->occ(b) }
+        3 => return checked::Acquisition.SnapshotBacking{ site: try c->occ(b) }
+        4 => return checked::Acquisition.TextBuilder{ site: try c->occ(b) }
+        5 => return checked::Acquisition.ErrorPayload{ site: try c->occ(b) }
+        6 => return checked::Acquisition.TaskResult{ site: try c->occ(b) }
+        7 => return checked::Acquisition.TaskArgument{ place: try c->place_id(b) }
+        8 => return checked::Acquisition.ListBacking{ place: try c->place_id(b) }
+        _ => return WireError.BadFixture
+    }
+}
+
+fn (c: mut Cursor)->capture(b: []u8) checked::Capture!WireError {
+    let source: checked::CaptureSource
+    match try c->int(b, 1) {
+        0 => source = checked::CaptureSource.Binding{ binding: try c->binding(b) }
+        1 => source = checked::CaptureSource.Operand{ operand: try c->occ(b) }
+        _ => return WireError.BadFixture
+    }
+    let role: checked::CaptureRole
+    match try c->int(b, 1) {
+        0 => role = checked::CaptureRole.Iterator
+        1 => role = checked::CaptureRole.Lexical{ binding: try c->binding(b) }
+        2 => role = checked::CaptureRole.Worker{ index: try c->word(b) }
+        3 => role = checked::CaptureRole.Callee
+        4 => role = checked::CaptureRole.SavedOperand{ index: try c->word(b) }
+        _ => return WireError.BadFixture
+    }
+    let type: checked::ValueType = try c->value_type(b)
+    let action: checked::CaptureAction = try c->tag(b, checked::CAPTURE_ACTIONS)
+    let u: checked::Uses = try c->uses(b)
+    return checked::Capture{
+        source: source,
+        role: role,
+        type: type,
+        action: action,
+        uses: u,
+        delivery: try c->tag(b, checked::DELIVERIES),
+    }
+}

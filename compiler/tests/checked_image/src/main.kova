@@ -1,0 +1,175 @@
+//! Reads recorded checked images into the Kova checked store, writes them
+//! back, and compares the written rows and objects with the recording.
+
+import std
+import std::fs
+import std::stdout
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn replay(args, io)
+    }
+}
+
+/// `checked_image receipt FILE...`: each `FILE` is a recorded `core-N.ksc`,
+/// read, written back and compared. `checked_image read FILE...` only reads
+/// each into the store, to measure the store alone.
+fn replay(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || (args[1] != "receipt" && args[1] != "read") {
+        panic("usage: checked_image receipt|read CORE_KSC...")
+    }
+    if args[1] == "read" {
+        for path in args[2..] {
+            let read: seam::CheckedImage!seam::WireError = seam::read_checked_image(
+                try load(path, io),
+            )
+            if read.error != null {
+                try stdout::print("${path}: refused\n", io)
+            } else {
+                let image: seam::CheckedImage = own read
+                try stdout::print("${path}: ${image.module.function_rows().len()} functions\n", io)
+            }
+        }
+        return
+    }
+    var total = Tally{ .. }
+    var objects = Tally{ .. }
+    var equal: usize = 0
+    for path in args[2..] {
+        if try one(path, mut total, mut objects, io) {
+            equal += 1
+        }
+    }
+    try stdout::print("total: ${total.line("rows")}; ${objects.line("objects")}\n", io)
+    try stdout::print("total: ${equal} of ${args.len() - 2} files written back byte for byte\n", io)
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// Row tallies for one comparison.
+struct Tally {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+}
+
+fn (t: Tally).line(what: String) String {
+    return "${what}: ${t.expected} expected, ${t.matched} matched, ${t.skipped} skipped, ${t.unmatched} unmatched"
+}
+
+fn (t: mut Tally)->add(other: Tally) {
+    t.expected += other.expected
+    t.matched += other.matched
+    t.skipped += other.skipped
+    t.unmatched += other.unmatched
+}
+
+/// Whether the file was written back whole and equal.
+fn one(path: String, total: mut Tally, objects: mut Tally, io: std::Io) bool!std::IoError {
+    let recorded_bytes: String = try load(path, io)
+    let read: seam::CheckedImage!seam::WireError = seam::read_checked_image(recorded_bytes.clone())
+    if read.error != null {
+        try stdout::print("${path}: refused\n", io)
+        total.unmatched += 1
+        return false
+    }
+    let image: seam::CheckedImage = own read
+    let written: String = image.write()
+    let same: bool = written == recorded_bytes
+    let opened_recorded: seam::Fixture!seam::WireError = seam::Fixture.open(
+        own recorded_bytes,
+        seam::KSC_MAGIC,
+    )
+    let opened_written: seam::Fixture!seam::WireError = seam::Fixture.open(
+        own written,
+        seam::KSC_MAGIC,
+    )
+    if opened_recorded.error != null || opened_written.error != null {
+        panic("${path}: a fixture that was read does not open")
+    }
+    let recorded: seam::Fixture = own opened_recorded
+    let mine: seam::Fixture = own opened_written
+    var rows = Tally{ .. }
+    var first: ?String = null
+    for s in 0..<seam::SECTIONS {
+        let n: usize = try_rows(recorded, s)
+        rows.expected += n
+        if s == seam::SECTION_OPTIONS || s == seam::SECTION_C_TABLES || s == seam::SECTION_C_ROOTS {
+            // Not checked rows: the core options and the C table blobs, kept
+            // as recorded bytes.
+            rows.skipped += n
+            continue
+        }
+        let have: usize = try_rows(mine, s)
+        for i in 0..<n {
+            if i < have && stored_row(mine, s, i) == stored_row(recorded, s, i) {
+                rows.matched += 1
+            } else {
+                rows.unmatched += 1
+                if first == null {
+                    first = "section ${s} row ${i}"
+                }
+            }
+        }
+        if have > n {
+            rows.unmatched += have - n
+        }
+    }
+    var objs = Tally{ .. }
+    let n: usize = recorded.object_count()
+    let have: usize = mine.object_count()
+    objs.expected = n
+    for i in 0..<n {
+        if i < have && stored_object(mine, i) == stored_object(recorded, i) {
+            objs.matched += 1
+        } else {
+            objs.unmatched += 1
+            if first == null {
+                first = "object ${i}"
+            }
+        }
+    }
+    if have > n {
+        objs.unmatched += have - n
+    }
+    var verdict: String = "written back byte for byte"
+    if !same {
+        verdict = "differs"
+        if first != null {
+            verdict = "differs, first at ${first}"
+        }
+    }
+    try stdout::print("${path}: ${rows.line("rows")}; ${objs.line("objects")}; ${verdict}\n", io)
+    total->add(rows)
+    objects->add(objs)
+    return same
+}
+
+fn try_rows(f: seam::Fixture, s: usize) usize {
+    let n: usize!seam::WireError = f.rows(s)
+    if n.error != null {
+        return 0
+    }
+    return n
+}
+
+fn stored_row(f: seam::Fixture, s: usize, i: usize) []u8 in f {
+    let row: []u8!seam::WireError = f.stored_row(s, i)
+    if row.error != null {
+        panic("an unreadable row")
+    }
+    return row
+}
+
+fn stored_object(f: seam::Fixture, i: usize) []u8 in f {
+    let object: []u8!seam::WireError = f.stored_object(i)
+    if object.error != null {
+        panic("an unreadable object")
+    }
+    return object
+}

@@ -1,0 +1,2390 @@
+//! Writes a checked image (`core-N.ksc`) from a `checked::Module`, in the
+//! recorder's layout: every section's rows in their stored order, then every
+//! object, numbered in the order it is first named. A row names objects
+//! before any object is written, and an object's own references queue behind
+//! it, so the numbering is the recorder's when the module holds one row per
+//! recorded object. Every empty expression item run is one object.
+//!
+//! The image's core options and its C table blobs are not checked rows: they
+//! are written back as `read_checked_image` kept them.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+struct Owed {
+    kind: ObjectKind,
+    id: u32,
+    run: checked::ExprRun = checked::ExprRun{ .. },
+}
+
+/// A section's rows, each after its check, and each row's end.
+struct Section {
+    bytes: List<u8> = List<u8>.new(),
+    ends: List<u32> = List<u32>.new(),
+}
+
+struct Writer {
+    /// The row or object being written.
+    out: List<u8> = List<u8>.new(),
+    objects: List<u8> = List<u8>.new(),
+    offsets: List<u32> = List<u32>.new(),
+    /// The ordinal of each object named so far, by kind and store row.
+    ids: Map<u64, u32> = Map<u64, u32>.new(),
+    /// The ordinal of each item run named so far, by its rows.
+    runs: Map<u64, u32> = Map<u64, u32>.new(),
+    queue: List<Owed> = List<Owed>.new(),
+}
+
+/// The file `read_checked_image` read `image` from, byte for byte, when
+/// `image` is as it was read.
+pub fn (image: CheckedImage).write() String {
+    let m: checked::Module = image.module
+    var w = Writer{ .. }
+    var sections = List<Section>.new()
+    var image_row = Section{ .. }
+    let recorded: ?checked::Image = m.image
+    if recorded == null {
+        panic("a checked image without its image row")
+    }
+    w->image(m, recorded)
+    w->finish(mut image_row, section_row_kind(SECTION_IMAGE))
+    sections->push(own image_row)
+    var headers = Section{ .. }
+    for row in m.header_rows() {
+        w->c_header(m, row)
+        w->finish(mut headers, section_row_kind(SECTION_C_HEADERS))
+    }
+    sections->push(own headers)
+    var types = Section{ .. }
+    for row in m.type_rows() {
+        w->type_decl(m, row)
+        w->finish(mut types, section_row_kind(SECTION_LOCAL_TYPES))
+    }
+    sections->push(own types)
+    var prefix_types = Section{ .. }
+    for row in m.prefix_type_rows() {
+        w->word(row.slot)
+        w->type_decl(m, row.row)
+        w->finish(mut prefix_types, section_row_kind(SECTION_PREFIX_TYPES))
+    }
+    sections->push(own prefix_types)
+    var functions = Section{ .. }
+    for row in m.function_rows() {
+        w->function(m, row)
+        w->finish(mut functions, section_row_kind(SECTION_FUNCTIONS))
+    }
+    sections->push(own functions)
+    var prefix_functions = Section{ .. }
+    for row in m.prefix_function_rows() {
+        w->word(row.slot)
+        w->function(m, row.function)
+        w->finish(mut prefix_functions, section_row_kind(SECTION_PREFIX_FUNCTIONS))
+    }
+    sections->push(own prefix_functions)
+    var tests = Section{ .. }
+    for row in m.test_rows() {
+        w->test_row(m, row)
+        w->finish(mut tests, section_row_kind(SECTION_TESTS))
+    }
+    sections->push(own tests)
+    var files = Section{ .. }
+    for row in m.file_rows() {
+        w->text(m, row.name)
+        w->text(m, row.package)
+        w->text(m, row.path)
+        w->finish(mut files, section_row_kind(SECTION_FILES))
+    }
+    sections->push(own files)
+    w->drain(m)
+
+    var file = List<u8>.new()
+    let magic: []u8 = KSC_MAGIC
+    file->append(magic)
+    put_word(mut file, u32(4 * w.offsets.len()))
+    for offset in w.offsets {
+        put_word(mut file, offset)
+    }
+    put_word(mut file, u32(w.objects.len()))
+    file->append(w.objects[0..])
+    let passed: []String = image.passed[0..]
+    put_passed(mut file, passed[0])
+    put_section(mut file, sections[0])
+    put_passed(mut file, passed[1])
+    put_passed(mut file, passed[2])
+    for s in sections[1..] {
+        put_section(mut file, s)
+    }
+    return String.from(own file)
+}
+
+fn put_word(file: mut List<u8>, v: u32) {
+    file->append(u32.to_little_endian(v))
+}
+
+fn put_passed(file: mut List<u8>, bytes: String) {
+    let b: []u8 = bytes
+    put_word(mut file, u32(b.len()))
+    file->append(b)
+}
+
+/// A section: its row count, each row's end, then the rows.
+fn put_section(file: mut List<u8>, s: Section) {
+    let base = u32(4 + 4 * s.ends.len())
+    put_word(mut file, base + u32(s.bytes.len()))
+    put_word(mut file, u32(s.ends.len()))
+    for end in s.ends {
+        put_word(mut file, base + end)
+    }
+    file->append(s.bytes[0..])
+}
+
+/// Close the row in `out` as the next row of `s`.
+fn (w: mut Writer)->finish(s: mut Section, key: u64) {
+    let i = u64(s.ends.len())
+    s.bytes->append(u64.to_little_endian(wyhash(key ^ i, w.out[0..])))
+    s.bytes->append(w.out[0..])
+    s.ends->push(u32(s.bytes.len()))
+    w.out->clear()
+}
+
+fn (w: mut Writer)->drain(m: checked::Module) {
+    var i: usize = 0
+    for i < w.queue.len() {
+        let next: Owed = w.queue[i]
+        i += 1
+        w.out->clear()
+        match next.kind {
+            ObjectKind.Expr => w->expr(m, m.bodies.expr(checked::ExprId{ index: next.id }))
+            ObjectKind.Items => {
+                w->word(next.run.count)
+                for item in m.bodies.item_run(next.run) {
+                    w->expr_ref(item)
+                }
+            }
+            ObjectKind.Loc => w->loc(m, m.bodies.loc(checked::LocId{ index: next.id }))
+            ObjectKind.Stmt => w->stmt(m, m.bodies.stmt(checked::StmtId{ index: next.id }))
+            ObjectKind.Arm => w->word(m.bodies.arm(checked::ArmId{ index: next.id }).index)
+            ObjectKind.Facts => {
+                let facts: checked::Facts = (
+                    m.bodies
+                    .fact_rows()
+                    .facts(checked::FactsId{ index: next.id })
+                )
+                w->facts_body(m, facts)
+            }
+            ObjectKind.Template => {
+                let t: checked::Template = (
+                    m.bodies
+                    .fact_rows()
+                    .template(checked::TemplateId{ index: next.id })
+                )
+                w->template(m, t)
+            }
+            ObjectKind.Frame => {
+                let frame: checked::Frame = (
+                    m.bodies
+                    .fact_rows()
+                    .frame(checked::FrameId{ index: next.id })
+                )
+                w->maybe_frame(frame.parent)
+                w->word(frame.ordinal)
+            }
+            ObjectKind.ExportFn => {
+                w->export_fn(m, m.export_fn(checked::ExportFnId{ index: next.id }))
+            }
+            ObjectKind.Record => w->record(m, m.record(checked::ForeignRecordId{ index: next.id }))
+            ObjectKind.FnType => w->fn_type(m, m.fn_type(checked::FnTypeId{ index: next.id }))
+            ObjectKind.ForeignType => {
+                w->c_type(m, m.foreign_type(checked::ForeignTypeId{ index: next.id }))
+            }
+            ObjectKind.Prototype => {
+                w->c_function(m, m.prototype(checked::PrototypeId{ index: next.id }))
+            }
+            ObjectKind.Source => w->source(m, m.source(checked::SourceId{ index: next.id }))
+            ObjectKind.SpecName => {
+                let row: checked::SpecName = m.bodies.spec_name(
+                    checked::SpecNameId{ index: next.id },
+                )
+                w->word(row.start)
+                w->word(row.end)
+                w->byte(7)
+                w->text(m, row.name)
+            }
+        }
+        let offset = u32(w.objects.len())
+        w.offsets->push(offset)
+        w.objects->append(u32.to_little_endian(u32(w.out.len())))
+        w.objects->append(u64.to_little_endian(wyhash(next.kind.key() ^ u64(offset), w.out[0..])))
+        w.objects->append(w.out[0..])
+    }
+    w.out->clear()
+}
+
+// Objects: an ordinal when first named, written from the queue.
+
+fn (k: ObjectKind).rank() u64 {
+    match k {
+        ObjectKind.Expr => return 0
+        ObjectKind.Items => return 1
+        ObjectKind.Loc => return 2
+        ObjectKind.Stmt => return 3
+        ObjectKind.Arm => return 4
+        ObjectKind.Facts => return 5
+        ObjectKind.Template => return 6
+        ObjectKind.Frame => return 7
+        ObjectKind.ExportFn => return 8
+        ObjectKind.Record => return 9
+        ObjectKind.FnType => return 10
+        ObjectKind.ForeignType => return 11
+        ObjectKind.Prototype => return 12
+        ObjectKind.Source => return 13
+        ObjectKind.SpecName => return 14
+    }
+}
+
+fn (w: mut Writer)->ref(k: ObjectKind, id: u32) {
+    let key: u64 = (k.rank() << 32) | u64(id)
+    let seen: ?u32 = w.ids.get(key)
+    if seen != null {
+        w->word(seen)
+        return
+    }
+    let ordinal = u32(w.queue.len())
+    w.ids->put(key, ordinal)
+    w.queue->push(Owed{ kind: k, id: id, .. })
+    w->word(ordinal)
+}
+
+/// An expression item run: one object per run, and one for every empty run.
+fn (w: mut Writer)->items(run: checked::ExprRun) {
+    let key: u64
+    if run.count == 0 {
+        key = 0
+    } else {
+        key = ((u64(run.start) << 32) | u64(run.count)) + 1
+    }
+    let seen: ?u32 = w.runs.get(key)
+    if seen != null {
+        w->word(seen)
+        return
+    }
+    let ordinal = u32(w.queue.len())
+    w.runs->put(key, ordinal)
+    w.queue->push(Owed{ kind: ObjectKind.Items, id: 0, run: run })
+    w->word(ordinal)
+}
+
+fn (w: mut Writer)->expr_ref(id: checked::ExprId) {
+    w->ref(ObjectKind.Expr, id.index)
+}
+
+fn (w: mut Writer)->maybe_expr(id: ?checked::ExprId) {
+    if id == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->expr_ref(id)
+    }
+}
+
+fn (w: mut Writer)->maybe_loc_ref(id: ?checked::LocId) {
+    if id == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->ref(ObjectKind.Loc, id.index)
+    }
+}
+
+fn (w: mut Writer)->maybe_frame(id: ?checked::FrameId) {
+    if id == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->ref(ObjectKind.Frame, id.index)
+    }
+}
+
+fn (w: mut Writer)->export_fn_ref(id: checked::ExportFnId) {
+    w->ref(ObjectKind.ExportFn, id.index)
+}
+
+fn (w: mut Writer)->fn_type_ref(id: checked::FnTypeId) {
+    w->ref(ObjectKind.FnType, id.index)
+}
+
+/// A plain slice of expression references (not a shared run).
+fn (w: mut Writer)->expr_list(m: checked::Module, run: checked::ExprRun) {
+    w->word(run.count)
+    for item in m.bodies.item_run(run) {
+        w->expr_ref(item)
+    }
+}
+
+// Scalars.
+
+fn (w: mut Writer)->byte(v: u8) {
+    w.out->push(v)
+}
+
+fn (w: mut Writer)->flag(v: bool) {
+    if v {
+        w.out->push(1)
+    } else {
+        w.out->push(0)
+    }
+}
+
+fn (w: mut Writer)->word(v: u32) {
+    w.out->append(u32.to_little_endian(v))
+}
+
+fn (w: mut Writer)->wide(v: u64) {
+    w.out->append(u64.to_little_endian(v))
+}
+
+/// The low `n` bytes of `v`, little-endian.
+fn (w: mut Writer)->int(v: u64, n: usize) {
+    for i in 0..<n {
+        w.out->push(u8((v >> u64(8 * i)) & 0xff))
+    }
+}
+
+fn (w: mut Writer)->bytes(v: []u8) {
+    w->word(u32(v.len()))
+    w.out->append(v)
+}
+
+fn (w: mut Writer)->text(m: checked::Module, t: checked::Text) {
+    w->bytes(m.text(t))
+}
+
+fn (w: mut Writer)->maybe_text(m: checked::Module, t: ?checked::Text) {
+    if t == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->text(m, t)
+    }
+}
+
+fn (w: mut Writer)->texts(m: checked::Module, run: checked::Run<checked::Text>) {
+    w->word(run.count)
+    for t in m.bodies.text_run(run) {
+        w->text(m, t)
+    }
+}
+
+fn (w: mut Writer)->maybe_word(v: ?u32) {
+    if v == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(v)
+    }
+}
+
+fn (w: mut Writer)->ty(t: checked::Type) {
+    w->wide(t.word())
+}
+
+fn (w: mut Writer)->maybe_type(t: ?checked::Type) {
+    if t == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->ty(t)
+    }
+}
+
+fn (w: mut Writer)->wide128(v: checked::Int128) {
+    w->wide(v.low)
+    w->wide(v.high)
+}
+
+fn (w: mut Writer)->words(m: checked::Module, run: checked::Run<u32>) {
+    w->word(run.count)
+    for v in m.bodies.word_run(run) {
+        w->word(v)
+    }
+}
+
+fn (w: mut Writer)->types(m: checked::Module, run: checked::Run<checked::Type>) {
+    w->word(run.count)
+    for t in m.bodies.type_run(run) {
+        w->ty(t)
+    }
+}
+
+fn (w: mut Writer)->loc(m: checked::Module, at: checked::Loc) {
+    w->text(m, at.file)
+    w->word(at.line)
+    w->word(at.col)
+    w->flag(at.in_std)
+}
+
+fn (w: mut Writer)->maybe_loc(m: checked::Module, at: ?checked::Loc) {
+    if at == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->loc(m, at)
+    }
+}
+
+fn (w: mut Writer)->where_(m: checked::Module, at: checked::Where) {
+    w->text(m, at.file)
+    w->word(at.line)
+    w->word(at.col)
+    w->text(m, at.text)
+}
+
+// The image row.
+
+fn (w: mut Writer)->image(m: checked::Module, image: checked::Image) {
+    w->texts(m, image.std_link)
+    for v in image.snapshot {
+        w->byte(v)
+    }
+    w->word(image.prefix_functions)
+    w->word(image.prefix_types)
+    w->maybe_word(image.main)
+    w->word(image.tables.count)
+    for table in m.table_run(image.tables) {
+        w->word(table.iface)
+        w->ty(table.impl)
+        w->word(table.fns.count)
+        for slot in m.optional_slot_run(table.fns) {
+            w->maybe_word(slot)
+        }
+        w->words(m, table.bases)
+    }
+    w->word(image.thunks.count)
+    for thunk in m.thunk_run(image.thunks) {
+        w->word(thunk.func)
+        w->ty(thunk.type)
+    }
+    w->word(image.fn_entries.count)
+    for entry in m.fn_entry_run(image.fn_entries) {
+        let target: checked::FnEntryTarget = entry.target
+        match target {
+            checked::FnEntryTarget.Kova => {
+                w->byte(0)
+                w->word(target.func)
+            }
+            checked::FnEntryTarget.Imported => {
+                w->byte(1)
+                w->text(m, target.name)
+                w->text(m, target.bridge)
+            }
+            checked::FnEntryTarget.ExternAlias => {
+                w->byte(2)
+                w->text(m, target.name)
+                w->text(m, target.symbol)
+            }
+        }
+        w->text(m, entry.symbol)
+        w->export_fn_ref(entry.type)
+    }
+    let hashing: ?checked::Hashing = image.hashing
+    if hashing == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(hashing.int)
+        w->word(hashing.string)
+        w->word(hashing.mix)
+        w->word(hashing.seed)
+        w->word(hashing.bytes)
+    }
+    w->word(image.constants.count)
+    for constant in m.constant_run(image.constants) {
+        w->text(m, constant.name)
+        w->ty(constant.type)
+        w->wide128(constant.value)
+        w->flag(constant.hex)
+        w->texts(m, constant.doc)
+    }
+}
+
+// C headers.
+
+fn (w: mut Writer)->c_int(v: checked::ForeignInt) {
+    w->int(u64(v.bits), 2)
+    w->flag(v.signed)
+    w->byte(checked::tag_of(checked::FOREIGN_RANKS, v.rank))
+    w->flag(v.char)
+    w->flag(v.size)
+}
+
+fn (w: mut Writer)->extern_type(t: checked::ExternType) {
+    match t {
+        checked::ExternType.Value => {
+            w->byte(0)
+            w->ty(t.type)
+        }
+        checked::ExternType.Int => {
+            w->byte(1)
+            w->c_int(t.int)
+        }
+        checked::ExternType.Pointer => {
+            w->byte(2)
+            w->flag(t.read_only)
+        }
+    }
+}
+
+fn (w: mut Writer)->extern_types(m: checked::Module, run: checked::Run<checked::ExternType>) {
+    w->word(run.count)
+    for t in m.extern_type_run(run) {
+        w->extern_type(t)
+    }
+}
+
+fn (w: mut Writer)->prototype(p: checked::PrototypeRef) {
+    match p {
+        checked::PrototypeRef.Table => {
+            w->byte(0)
+            w->word(p.table)
+            w->word(p.item)
+        }
+        checked::PrototypeRef.Row => {
+            w->byte(1)
+            w->ref(ObjectKind.Prototype, p.id.index)
+        }
+    }
+}
+
+fn (w: mut Writer)->c_header(m: checked::Module, row: checked::HeaderUse) {
+    w->text(m, row.path)
+    w->text(m, row.shown)
+    w->maybe_word(row.dep)
+    w->flag(row.in_std)
+    w->where_(m, row.asked)
+    w->word(row.table)
+    w->texts(m, row.names)
+    w->word(row.externs.count)
+    for e in m.extern_run(row.externs) {
+        w->text(m, e.name)
+        w->text(m, e.symbol)
+        w->extern_types(m, e.params)
+        w->extern_type(e.ret)
+        w->flag(e.variadic)
+        w->maybe_text(m, e.wraps)
+        let declaration: ?checked::ForeignDeclaration = e.declaration
+        if declaration == null {
+            w->flag(false)
+        } else {
+            w->flag(true)
+            w->text(m, declaration.package)
+            w->text(m, declaration.header)
+            w->text(m, declaration.name)
+            w->prototype(declaration.prototype)
+        }
+    }
+    w->word(row.macro_fields.count)
+    for field in m.macro_field_run(row.macro_fields) {
+        w->text(m, field.holder)
+        w->text(m, field.name)
+        w->wide(field.offset)
+        w->wide(field.size)
+        w->where_(m, field.at)
+    }
+    w->word(row.callbacks.count)
+    for callback in m.callback_run(row.callbacks) {
+        w->word(callback.func)
+        w->fn_type_ref(callback.type)
+        w->text(m, callback.symbol)
+    }
+    w->word(row.pointer_calls.count)
+    for call in m.pointer_call_run(row.pointer_calls) {
+        w->text(m, call.symbol)
+        w->fn_type_ref(call.type)
+        w->maybe_text(m, call.native)
+        w->extern_types(m, call.params)
+        w->extern_type(call.ret)
+    }
+}
+
+fn (w: mut Writer)->c_type(m: checked::Module, t: checked::ForeignType) {
+    match t {
+        checked::ForeignType.Void => w->byte(0)
+        checked::ForeignType.Bool => w->byte(1)
+        checked::ForeignType.Int => {
+            w->byte(2)
+            w->c_int(t.int)
+        }
+        checked::ForeignType.Float => {
+            w->byte(3)
+            w->int(u64(t.bits), 2)
+        }
+        checked::ForeignType.Pointer => {
+            w->byte(4)
+            w->ref(ObjectKind.ForeignType, t.to.index)
+            w->flag(t.const_)
+            w->text(m, t.to_c)
+        }
+        checked::ForeignType.Record => {
+            w->byte(5)
+            w->text(m, t.name)
+        }
+        checked::ForeignType.Function => {
+            w->byte(6)
+            w->fn_type_ref(t.type)
+        }
+        checked::ForeignType.Array => {
+            w->byte(7)
+            w->wide(t.len)
+            w->ref(ObjectKind.ForeignType, t.item.index)
+        }
+        checked::ForeignType.Unsupported => {
+            w->byte(8)
+            w->text(m, t.why)
+        }
+    }
+}
+
+fn (w: mut Writer)->c_types(m: checked::Module, run: checked::Run<checked::ForeignType>) {
+    w->word(run.count)
+    for t in m.foreign_type_run(run) {
+        w->c_type(m, t)
+    }
+}
+
+fn (w: mut Writer)->fn_type(m: checked::Module, row: checked::FnType) {
+    w->c_types(m, row.params)
+    w->c_type(m, row.result)
+    w->texts(m, row.c_params)
+    w->text(m, row.c_result)
+    w->texts(m, row.names)
+    w->flag(row.variadic)
+    w->text(m, row.spelling)
+    w->text(m, row.declarator)
+    w->flag(row.convention)
+    w->flag(row.primitive_abi)
+}
+
+fn (w: mut Writer)->c_function(m: checked::Module, row: checked::Prototype) {
+    w->c_types(m, row.params)
+    w->c_type(m, row.result)
+    w->texts(m, row.c_params)
+    w->text(m, row.c_result)
+    w->flag(row.variadic)
+    w->flag(row.old_style)
+    w->flag(row.defined)
+    w->text(m, row.symbol)
+    w->text(m, row.c_type)
+    w->fn_type_ref(row.type)
+    w->where_(m, row.at)
+}
+
+fn (w: mut Writer)->source(m: checked::Module, row: checked::SourceRow) {
+    w->text(m, row.name)
+    w->maybe_text(m, row.package_path)
+    w->text(m, row.text)
+    w->words(m, row.line_starts)
+    w->flag(row.in_std)
+    w->text(m, row.module)
+    w->flag(row.root)
+    w->flag(row.partial_module)
+    w->flag(row.partial_package)
+    if row.cast_probe != null {
+        panic("a source's cast probe outside the checked image")
+    }
+    w->flag(false)
+    w->maybe_word(row.package)
+    w->texts(m, row.internals)
+    w->flag(row.own_lines)
+}
+
+// Types.
+
+fn (w: mut Writer)->fields(m: checked::Module, run: checked::Run<checked::Field>) {
+    w->word(run.count)
+    for field in m.field_run(run) {
+        w->text(m, field.name)
+        w->ty(field.type)
+        w->flag(field.indirect_)
+        let c_at: ?checked::FieldOffset = field.c_at
+        if c_at == null {
+            w->flag(false)
+        } else {
+            w->flag(true)
+            w->wide(c_at.offset)
+            w->wide(c_at.alignment)
+        }
+    }
+}
+
+fn (w: mut Writer)->func_params(m: checked::Module, run: checked::Run<checked::FuncParam>) {
+    w->word(run.count)
+    for param in m.func_param_run(run) {
+        w->ty(param.type)
+        w->byte(checked::tag_of(checked::PARAM_MODES, param.mode))
+    }
+}
+
+fn (w: mut Writer)->type_decl(m: checked::Module, row: checked::TypeDecl) {
+    w->maybe_text(m, row.identity)
+    w->text(m, row.name)
+    w->flag(row.generic)
+    w->flag(row.exported)
+    w->flag(row.header)
+    w->fields(m, row.fields)
+    let variants: ?checked::Run<checked::Variant> = row.variants
+    if variants == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(variants.count)
+        for variant in m.variant_run(variants) {
+            w->text(m, variant.name)
+            w->fields(m, variant.fields)
+        }
+    }
+    let iface: ?checked::Interface = row.interface_
+    if iface == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->words(m, iface.slots)
+        w->words(m, iface.ancestors)
+    }
+    w->flag(row.equality)
+    w->maybe_word(row.eq)
+    w->maybe_word(row.lt)
+    w->maybe_word(row.hash)
+    w->maybe_word(row.format)
+    w->flag(row.format_literal)
+    w->flag(row.derived_hash)
+    w->maybe_type(row.pointee)
+    let export_fn: ?checked::ExportFnId = row.export_fn
+    if export_fn == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->export_fn_ref(export_fn)
+    }
+    let func: ?checked::Func = row.func
+    if func == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->func_params(m, func.params)
+        w->maybe_type(func.ret)
+    }
+    w->flag(row.mutex)
+    w->flag(row.used)
+    w->flag(row.drops)
+    w->maybe_word(row.drop)
+    w->maybe_word(row.clone)
+    w->byte(checked::tag_of(checked::DROP_STORAGES, row.drop_storage))
+    w->flag(row.handle)
+    w->flag(row.needs_drop)
+    w->flag(row.primitive)
+    let list: ?checked::ListFields = row.list
+    if list == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(list.items)
+        w->word(list.count)
+    }
+    let array: ?u64 = row.array
+    if array == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->wide(array)
+    }
+    w->flag(row.copies_view)
+    w->maybe_type(row.slice)
+    w->maybe_word(row.null_field)
+    let c_record: ?checked::ForeignRecordId = row.c_record
+    if c_record == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->ref(ObjectKind.Record, c_record.index)
+    }
+    let c_signature: ?checked::FnTypeId = row.c_signature
+    if c_signature == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->fn_type_ref(c_signature)
+    }
+    let laid_out: ?checked::Layout = row.layout
+    if laid_out == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->wide(laid_out.size)
+        w->wide(laid_out.align)
+    }
+}
+
+fn (w: mut Writer)->export_params(m: checked::Module, run: checked::Run<checked::ExportParam>) {
+    w->word(run.count)
+    for param in m.export_param_run(run) {
+        w->loc(m, param.at)
+        w->byte(checked::tag_of(checked::EXPORT_KINDS, param.kind))
+        w->ty(param.item)
+        w->byte(checked::tag_of(checked::PARAM_MODES, param.mode))
+        w->flag(param.optional)
+    }
+}
+
+fn (w: mut Writer)->export_fn(m: checked::Module, row: checked::ExportFn) {
+    w->ty(row.func)
+    w->func_params(m, row.params)
+    w->maybe_type(row.ret)
+    w->export_params(m, row.kinds)
+    w->byte(checked::tag_of(checked::EXPORT_RETS, row.ret_kind))
+    w->text(m, row.header)
+}
+
+fn (w: mut Writer)->record(m: checked::Module, row: checked::ForeignRecord) {
+    w->text(m, row.spelling)
+    w->text(m, row.header)
+    w->wide(row.size)
+    w->wide(row.alignment)
+    w->wide(row.natural_alignment)
+    w->word(row.members.count)
+    for member in m.member_run(row.members) {
+        w->text(m, member.name)
+        w->wide(member.offset)
+        w->maybe_word(member.field)
+        w->text(m, member.why)
+        w->maybe_word(member.bits)
+        w->byte(member.bit_shift)
+        let long_double: ?checked::LongDouble = member.long_double
+        if long_double == null {
+            w->flag(false)
+        } else {
+            w->flag(true)
+            w->wide(long_double.size)
+            w->byte(long_double.item)
+        }
+        w->text(m, member.c_type)
+        w->flag(member.no_form)
+    }
+    w->maybe_text(m, row.unbuilt)
+    w->maybe_text(m, row.pointer_shown)
+    w->flag(row.union_)
+    let function: ?checked::FnTypeId = row.function
+    if function == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->fn_type_ref(function)
+    }
+    let export_fn: ?checked::ExportFnId = row.export_fn
+    if export_fn == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->export_fn_ref(export_fn)
+    }
+}
+
+// Functions and tests.
+
+fn (w: mut Writer)->key(m: checked::Module, key: ?checked::BodyKey) {
+    if key == null {
+        w->flag(false)
+        return
+    }
+    w->flag(true)
+    w->text(m, key.package)
+    w->text(m, key.path)
+    w->word(key.span.start)
+    w->word(key.span.end)
+    w->byte(checked::tag_of(checked::BODY_ROLES, key.role))
+    w->text(m, key.lexical)
+    w->flag(key.template)
+    w->maybe_text(m, key.arguments)
+    w->text(m, key.text)
+}
+
+fn (w: mut Writer)->mark_site(m: checked::Module, site: ?checked::MarkSite) {
+    if site == null {
+        w->flag(false)
+        return
+    }
+    w->flag(true)
+    let src: checked::SourceRef = site.src
+    match src {
+        checked::SourceRef.File => {
+            w->byte(0)
+            w->word(src.file)
+        }
+        checked::SourceRef.Row => {
+            w->byte(1)
+            w->ref(ObjectKind.Source, src.id.index)
+        }
+    }
+    w->word(site.at)
+    w->text(m, site.name)
+}
+
+fn (w: mut Writer)->maybe_call_mark(mark: ?checked::CallMark) {
+    if mark == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->byte(checked::tag_of(checked::CALL_MARKS, mark))
+    }
+}
+
+fn (w: mut Writer)->value_type(v: checked::ValueType) {
+    w->ty(v.source)
+    w->byte(checked::tag_of(checked::MODES, v.mode))
+}
+
+fn (w: mut Writer)->function(m: checked::Module, row: checked::Function) {
+    let pack: ?checked::PackFlags = row.pack_flags
+    if pack == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->flag(pack.own_file)
+        w->flag(pack.seed)
+        w->flag(pack.simulated)
+        w->flag(pack.threaded)
+        w->word(pack.c)
+    }
+    w->maybe_text(m, row.identity)
+    w->maybe_text(m, row.owner)
+    w->text(m, row.name)
+    w->flag(row.on_value)
+    w->flag(row.declared_operator)
+    w->flag(row.twin)
+    w->text(m, row.file)
+    w->word(row.params)
+    w->maybe_loc(m, row.loc)
+    w->maybe_type(row.ret)
+    w->flag(row.view)
+    w->byte(checked::tag_of(checked::RESULT_PLACES, row.place))
+    w->flag(row.reached)
+    w->flag(row.generic)
+    w->flag(row.dispatch)
+    let dispatch: ?checked::DispatchSignature = row.dispatch_signature
+    if dispatch == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(dispatch.formals.count)
+        for formal in m.value_type_run(dispatch.formals) {
+            w->value_type(formal)
+        }
+        w->value_type(dispatch.result)
+    }
+    w->flag(row.in_std)
+    w->flag(row.own_lines)
+    let runtime: ?checked::Runtime = row.runtime
+    if runtime == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->byte(checked::tag_of(checked::RUNTIMES, runtime))
+    }
+    w->maybe_text(m, row.module)
+    let exported: ?checked::Export = row.exported
+    if exported == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->texts(m, exported.doc)
+        w->flag(exported.header)
+        w->export_params(m, exported.params)
+        w->flag(exported.io)
+        w->loc(m, exported.at)
+        w->text(m, exported.line_text)
+        w->byte(checked::tag_of(checked::EXPORT_RETS, exported.ret))
+    }
+    w->flag(row.iterator_)
+    let reader_read: ?checked::ReaderRead = row.reader_read
+    if reader_read == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->text(m, reader_read.name)
+        w->loc(m, reader_read.loc)
+    }
+    w->maybe_call_mark(row.c_call_mark)
+    w->mark_site(m, row.c_mark_site)
+    w->body(m, row.body)
+    w->key(m, row.key)
+}
+
+fn (w: mut Writer)->test_row(m: checked::Module, row: checked::Test) {
+    w->maybe_loc(m, row.loc)
+    w->maybe_text(m, row.identity)
+    w->text(m, row.name)
+    w->text(m, row.file)
+    w->body(m, row.body)
+    w->maybe_call_mark(row.c_call_mark)
+    w->mark_site(m, row.c_mark_site)
+    w->byte(checked::tag_of(checked::TEST_IOS, row.io))
+    let panics: ?checked::TestPanics = row.panics
+    if panics == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->text(m, panics.text)
+        w->text(m, panics.written)
+    }
+    w->key(m, row.key)
+}
+
+// Bodies.
+
+fn (w: mut Writer)->body(m: checked::Module, id: checked::BodyId) {
+    let body: checked::Body = m.bodies.body(id)
+    let facts: ?checked::FactsId = body.facts
+    if facts == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->ref(ObjectKind.Facts, facts.index)
+    }
+    w->word(body.locals.count)
+    for local in m.bodies.local_run(body.locals) {
+        w->local(m, local)
+    }
+    w->stmts(m, body.stmts)
+    w->maybe_loc(m, body.end)
+    w->types(m, body.formats)
+    w->word(body.anons.count)
+    for anon in m.bodies.anon_run(body.anons) {
+        w->body(m, anon.body)
+        w->word(anon.span.start)
+        w->word(anon.span.end)
+        w->word(anon.first_param)
+        w->word(anon.params)
+        w->maybe_type(anon.ret)
+        w->word(anon.captures.count)
+        for capture in m.bodies.anon_capture_run(anon.captures) {
+            w->word(capture.local)
+            w->expr_ref(capture.value)
+        }
+        w->text(m, anon.file)
+        w->flag(anon.in_std)
+        w->flag(anon.own_lines)
+    }
+    w->flag(body.calls_c)
+    let foreign_call: ?checked::ForeignCall = body.foreign_call
+    if foreign_call == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(foreign_call.at)
+        w->maybe_text(m, foreign_call.name)
+    }
+}
+
+fn (w: mut Writer)->local(m: checked::Module, local: checked::Local) {
+    w->text(m, local.name)
+    w->ty(local.type)
+    w->flag(local.mutable)
+    w->flag(local.once)
+    w->flag(local.by_ref)
+    w->flag(local.read_only)
+    w->flag(local.own_)
+    w->word(local.parts.count)
+    for path in m.bodies.path_run(local.parts) {
+        w->parts(m, path)
+    }
+    w->flag(local.callback)
+    w->flag(local.group)
+    let lock_kind: ?checked::LockKind = local.lock_
+    if lock_kind == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->byte(checked::tag_of(checked::LOCK_KINDS, lock_kind))
+    }
+}
+
+fn (w: mut Writer)->part(p: checked::Part) {
+    w->maybe_word(p.variant)
+    w->word(p.field)
+}
+
+fn (w: mut Writer)->parts(m: checked::Module, run: checked::Run<checked::Part>) {
+    w->word(run.count)
+    for p in m.bodies.part_run(run) {
+        w->part(p)
+    }
+}
+
+fn (w: mut Writer)->stmts(m: checked::Module, run: checked::Run<checked::Stmt>) {
+    w->word(run.count)
+    for stmt in m.bodies.stmt_run(run) {
+        w->stmt(m, stmt)
+    }
+}
+
+fn (w: mut Writer)->blocks(m: checked::Module, run: checked::Run<checked::Block>) {
+    w->word(run.count)
+    for block in m.bodies.block_run(run) {
+        w->block(m, block)
+    }
+}
+
+fn (w: mut Writer)->block(m: checked::Module, block: checked::Block) {
+    w->stmts(m, block.stmts)
+    w->maybe_expr(block.value)
+    w->maybe_loc(m, block.end)
+}
+
+fn (w: mut Writer)->call(m: checked::Module, call: checked::Call) {
+    w->word(call.func)
+    w->items(call.args)
+    w->types(m, call.type_args)
+    w->maybe_loc_ref(call.loc)
+    w->maybe_expr(call.through)
+    w->maybe_type(call.facts_result)
+    w->flag(call.reversed)
+}
+
+fn (w: mut Writer)->index(m: checked::Module, at: checked::Index) {
+    w->expr_ref(at.index)
+    let of: checked::IndexOf = at.of
+    match of {
+        checked::IndexOf.List => {
+            w->byte(0)
+            w->word(of.items)
+            w->word(of.count)
+        }
+        checked::IndexOf.Array => w->byte(1)
+    }
+    w->loc(m, at.loc)
+}
+
+fn (w: mut Writer)->steps(m: checked::Module, run: checked::Run<checked::PathStep>) {
+    w->word(run.count)
+    for step in m.bodies.step_run(run) {
+        match step {
+            checked::PathStep.Field => {
+                w->byte(0)
+                w->word(step.field)
+            }
+            checked::PathStep.VariantField => {
+                w->byte(1)
+                w->ref(ObjectKind.Arm, step.arm.index)
+                w->word(step.index)
+            }
+            checked::PathStep.Payload => w->byte(2)
+            checked::PathStep.ErrorOf => w->byte(3)
+            checked::PathStep.Item => {
+                w->byte(4)
+                w->index(m, step.at)
+            }
+        }
+    }
+}
+
+fn (w: mut Writer)->flags(m: checked::Module, run: checked::Run<bool>) {
+    w->word(run.count)
+    for v in m.bodies.flag_run(run) {
+        w->flag(v)
+    }
+}
+
+fn (w: mut Writer)->maybe_bin_op(op: ?ast::BinOp) {
+    if op == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->byte(checked::tag_of(checked::BIN_OPS, op))
+    }
+}
+
+fn (w: mut Writer)->stmt(m: checked::Module, stmt: checked::Stmt) {
+    match stmt {
+        checked::Stmt.Local => {
+            w->byte(0)
+            w->word(stmt.local)
+            w->maybe_expr(stmt.value)
+        }
+        checked::Stmt.Assign => {
+            w->byte(1)
+            let a: checked::Assign = stmt.assign
+            w->word(a.local)
+            w->steps(m, a.path)
+            w->ty(a.type)
+            w->maybe_bin_op(a.op)
+            w->expr_ref(a.value)
+            w->loc(m, a.loc)
+            w->maybe_word(a.func)
+            w->types(m, a.type_args)
+            w->maybe_expr(a.bind)
+        }
+        checked::Stmt.Call => {
+            w->byte(2)
+            w->call(m, stmt.call)
+        }
+        checked::Stmt.Eval => {
+            w->byte(3)
+            w->expr_ref(stmt.value)
+        }
+        checked::Stmt.Ret => {
+            w->byte(4)
+            w->maybe_expr(stmt.value)
+            w->loc(m, stmt.loc)
+        }
+        checked::Stmt.Yield => {
+            w->byte(5)
+            w->expr_ref(stmt.value)
+            w->loc(m, stmt.loc)
+        }
+        checked::Stmt.If => {
+            w->byte(6)
+            w->items(stmt.conds)
+            w->blocks(m, stmt.blocks)
+        }
+        checked::Stmt.Match => {
+            w->byte(7)
+            let a: checked::Match = stmt.match_
+            w->expr_ref(a.subject)
+            w->word(a.values.count)
+            for v in m.bodies.values_run(a.values) {
+                w->wide128(v.min)
+                w->wide128(v.max)
+            }
+            w->words(m, a.arms)
+            w->blocks(m, a.blocks)
+            let null_block: ?checked::BlockId = a.null_block
+            if null_block == null {
+                w->flag(false)
+            } else {
+                w->flag(true)
+                w->block(m, m.bodies.block(null_block))
+            }
+            w->texts(m, a.strings)
+        }
+        checked::Stmt.Loop => {
+            w->byte(8)
+            w->maybe_expr(stmt.cond)
+            w->stmts(m, stmt.body)
+            w->maybe_loc(m, stmt.body_end)
+        }
+        checked::Stmt.Range => {
+            w->byte(9)
+            let a: checked::RangeLoop = stmt.range
+            w->maybe_word(a.counter)
+            w->ty(a.type)
+            w->expr_ref(a.start)
+            w->expr_ref(a.end)
+            w->flag(a.inclusive)
+            w->flag(a.reversed)
+            w->stmts(m, a.body)
+            w->maybe_loc(m, a.body_end)
+            w->maybe_word(a.prefix_run)
+        }
+        checked::Stmt.Each => {
+            w->byte(10)
+            let a: checked::Each = stmt.each
+            w->maybe_word(a.item)
+            w->expr_ref(a.list)
+            w->word(a.items)
+            w->word(a.count)
+            w->stmts(m, a.body)
+            w->maybe_loc(m, a.body_end)
+            w->maybe_expr(a.chunk)
+            w->flag(a.reversed)
+            w->maybe_loc(m, a.loc)
+            w->maybe_word(a.index)
+        }
+        checked::Stmt.Iterate => {
+            w->byte(11)
+            let a: checked::Iterate = stmt.iterate
+            w->word(a.occurrence)
+            w->call(m, a.call)
+            w->maybe_word(a.item)
+            w->maybe_word(a.index)
+            w->word(a.first)
+            w->word(a.captures.count)
+            for capture in m.bodies.iter_capture_run(a.captures) {
+                w->word(capture.local)
+                w->uses(capture.uses)
+            }
+            w->stmts(m, a.body)
+            w->loc(m, a.item_loc)
+            w->maybe_loc_ref(a.body_end)
+        }
+        checked::Stmt.Break => {
+            w->byte(12)
+            w->loc(m, stmt.loc)
+        }
+        checked::Stmt.Continue => {
+            w->byte(13)
+            w->loc(m, stmt.loc)
+        }
+        checked::Stmt.Panic => {
+            w->byte(14)
+            w->text(m, stmt.reason)
+            w->maybe_expr(stmt.message)
+            w->loc(m, stmt.loc)
+        }
+        checked::Stmt.DebugPrint => {
+            w->byte(15)
+            w->expr_ref(stmt.line)
+        }
+        checked::Stmt.Block => {
+            w->byte(16)
+            w->stmts(m, stmt.stmts)
+            w->maybe_loc(m, stmt.end)
+        }
+        checked::Stmt.PtrWrite => {
+            w->byte(17)
+            w->expr_ref(stmt.ptr)
+            w->expr_ref(stmt.value)
+        }
+        checked::Stmt.PtrFree => {
+            w->byte(18)
+            w->expr_ref(stmt.ptr)
+        }
+        checked::Stmt.PtrCopy => {
+            w->byte(19)
+            w->expr_ref(stmt.to)
+            w->expr_ref(stmt.from)
+            w->expr_ref(stmt.count)
+        }
+        checked::Stmt.CopyRun => {
+            w->byte(20)
+            let a: checked::CopyRun = stmt.copy
+            w->word(a.local)
+            w->steps(m, a.path)
+            w->ty(a.type)
+            w->maybe_expr(a.start)
+            w->maybe_expr(a.end)
+            w->flag(a.inclusive)
+            w->expr_ref(a.src)
+            w->text(m, a.fix)
+            w->loc(m, a.loc)
+            w->loc(m, a.at)
+        }
+        checked::Stmt.AdoptRun => {
+            w->byte(21)
+            w->word(stmt.destination)
+            w->word(stmt.run)
+            w->loc(m, stmt.loc)
+        }
+        checked::Stmt.Group => {
+            w->byte(22)
+            let a: checked::Group = stmt.group
+            w->word(a.local)
+            w->flag(a.cpu)
+            w->expr_ref(a.cap)
+            w->maybe_expr(a.limit)
+            w->loc(m, a.loc)
+            w->stmts(m, a.body)
+            w->maybe_loc(m, a.end)
+            w->maybe_expr(a.fail)
+            w->types(m, a.errors)
+        }
+        checked::Stmt.Spawn => {
+            w->byte(23)
+            let a: checked::Spawn = stmt.spawn_
+            w->word(a.group)
+            w->call(m, a.call)
+            w->flags(m, a.given)
+            w->flags(m, a.caps)
+            w->loc(m, a.loc)
+            w->flag(a.fails)
+            let write: ?checked::StmtId = a.write
+            if write == null {
+                w->flag(false)
+            } else {
+                w->flag(true)
+                w->ref(ObjectKind.Stmt, write.index)
+            }
+            w->expr_list(m, a.slots)
+        }
+        checked::Stmt.Lock => {
+            w->byte(24)
+            let a: checked::Lock = stmt.lock_
+            w->word(a.hold_)
+            w->word(a.item)
+            w->expr_ref(a.mutex)
+            w->word(a.state)
+            w->word(a.value)
+            w->flag(a.read_only)
+            w->stmts(m, a.body)
+            w->loc(m, a.loc)
+            w->maybe_loc(m, a.end)
+        }
+    }
+}
+
+fn (w: mut Writer)->uses(u: checked::Uses) {
+    w->flag(u.read)
+    w->flag(u.write)
+    w->flag(u.borrow)
+    w->flag(u.move)
+    w->byte(0)
+}
+
+// Expressions.
+
+fn (w: mut Writer)->slicing(m: checked::Module, s: checked::Slicing) {
+    w->expr_ref(s.object)
+    w->maybe_expr(s.start)
+    w->maybe_expr(s.end)
+    w->flag(s.inclusive)
+    w->loc(m, s.loc)
+}
+
+fn (w: mut Writer)->c_args(m: checked::Module, run: checked::Run<checked::ForeignArg>) {
+    w->word(run.count)
+    for arg in m.bodies.foreign_arg_run(run) {
+        match arg {
+            checked::ForeignArg.Value => {
+                w->byte(0)
+                w->expr_ref(arg.value)
+            }
+            checked::ForeignArg.Null => w->byte(1)
+            checked::ForeignArg.Pointer => {
+                w->byte(2)
+                w->expr_ref(arg.value)
+            }
+            checked::ForeignArg.Read => {
+                w->byte(3)
+                w->expr_ref(arg.value)
+            }
+            checked::ForeignArg.Borrowed => {
+                w->byte(4)
+                w->expr_ref(arg.value)
+            }
+            checked::ForeignArg.Context => {
+                w->byte(5)
+                w->expr_ref(arg.value)
+            }
+            checked::ForeignArg.Items => {
+                w->byte(6)
+                w->expr_ref(arg.value)
+            }
+            checked::ForeignArg.String => {
+                w->byte(7)
+                w->expr_ref(arg.value)
+            }
+            checked::ForeignArg.Counted => {
+                w->byte(8)
+                w->expr_ref(arg.value)
+                w->flag(arg.by_ref)
+            }
+        }
+    }
+}
+
+fn (w: mut Writer)->maybe_spec_name(id: ?checked::SpecNameId) {
+    if id == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->ref(ObjectKind.SpecName, id.index)
+    }
+}
+
+fn (w: mut Writer)->spec(s: checked::Spec) {
+    w->int(u64(s.fill), 3)
+    w->byte(checked::tag_of(ALIGNS, s.align))
+    w->flag(s.plus)
+    w->flag(s.alt)
+    w->flag(s.zero)
+    w->word(s.width)
+    w->maybe_spec_name(s.width_name)
+    w->maybe_word(s.places)
+    w->maybe_spec_name(s.places_name)
+    w->byte(checked::tag_of(SPEC_FORMS, s.form))
+    w->flag(s.literal)
+}
+
+fn (w: mut Writer)->pieces(m: checked::Module, run: checked::Run<checked::Piece>) {
+    w->word(run.count)
+    for piece in m.bodies.piece_run(run) {
+        match piece {
+            checked::Piece.Bytes => {
+                w->byte(0)
+                w->text(m, piece.text)
+            }
+            checked::Piece.Value => {
+                w->byte(1)
+                w->expr_ref(piece.expr)
+                w->spec(piece.spec)
+                w->maybe_expr(piece.width)
+                w->maybe_expr(piece.places)
+                w->maybe_loc(m, piece.loc)
+            }
+        }
+    }
+}
+
+fn (w: mut Writer)->expr(m: checked::Module, node: checked::Expr) {
+    w->ty(node.type)
+    w->expr_kind(m, node.kind)
+    w->flag(node.constant_array)
+    let run_item: ?checked::RunItem = node.run_item
+    if run_item == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(run_item.run)
+        w->word(run_item.index)
+    }
+    let intent: checked::Intent = node.intent
+    w->byte(checked::tag_of(checked::ITEMS_INTENTS, intent.items))
+    w->byte(checked::tag_of(checked::OUTPUT_INTENTS, intent.output))
+    w->flag(intent.static_string)
+    w->flag(intent.write_back)
+    w->flag(intent.take)
+    w->flag(intent.run_base)
+    w->flag(intent.copied_at_turn)
+    w->byte(0)
+    w->maybe_loc_ref(node.origin)
+}
+
+fn (w: mut Writer)->expr_kind(m: checked::Module, k: checked::ExprKind) {
+    match k {
+        checked::ExprKind.Int => {
+            w->byte(0)
+            w->wide128(k.value)
+        }
+        checked::ExprKind.String => {
+            w->byte(1)
+            w->text(m, k.text)
+        }
+        checked::ExprKind.Interp => {
+            w->byte(2)
+            w->maybe_expr(k.out)
+            w->pieces(m, k.pieces)
+        }
+        checked::ExprKind.Format => {
+            w->byte(3)
+            w->expr_ref(k.value)
+            w->expr_ref(k.out)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.ListStr => {
+            w->byte(4)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.StrLen => {
+            w->byte(5)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.ListIndex => {
+            w->byte(6)
+            w->expr_ref(k.object)
+            w->index(m, k.at)
+        }
+        checked::ExprKind.StrSlice => {
+            w->byte(7)
+            w->slicing(m, k.slice)
+        }
+        checked::ExprKind.ListSlice => {
+            w->byte(8)
+            w->slicing(m, k.slice)
+        }
+        checked::ExprKind.AsSlice => {
+            w->byte(9)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.ArraySlice => {
+            w->byte(10)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.OwnItems => {
+            w->byte(11)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.ArrayLit => {
+            w->byte(12)
+            w->items(k.items)
+        }
+        checked::ExprKind.BorrowedItems => {
+            w->byte(13)
+            w->items(k.items)
+        }
+        checked::ExprKind.ArrayFilled => {
+            w->byte(14)
+            w->expr_ref(k.value)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.StrBytes => {
+            w->byte(15)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.BytesStr => {
+            w->byte(16)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.BorrowedSlice => {
+            w->byte(17)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.Parse => {
+            w->byte(18)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.CheckedConvert => {
+            w->byte(19)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.WrapConvert => {
+            w->byte(20)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.BitsConvert => {
+            w->byte(21)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.Float => {
+            w->byte(22)
+            w->wide(k.bits)
+        }
+        checked::ExprKind.ParamFloat => {
+            w->byte(23)
+            w->wide(k.f64_bits)
+            w->wide(k.f32_bits)
+        }
+        checked::ExprKind.TypeConstant => {
+            w->byte(24)
+            w->byte(checked::tag_of(checked::TYPE_CONSTS, k.which))
+        }
+        checked::ExprKind.Bool => {
+            w->byte(25)
+            w->flag(k.value)
+        }
+        checked::ExprKind.Local => {
+            w->byte(26)
+            w->word(k.local)
+        }
+        checked::ExprKind.Moved => {
+            w->byte(27)
+            w->word(k.local)
+        }
+        checked::ExprKind.Taken => {
+            w->byte(28)
+            w->word(k.local)
+            w->parts(m, k.path)
+            w->maybe_expr(k.projection)
+        }
+        checked::ExprKind.TakenFrom => {
+            w->byte(29)
+            w->expr_ref(k.object)
+            w->parts(m, k.path)
+        }
+        checked::ExprKind.Neg => {
+            w->byte(30)
+            w->expr_ref(k.operand)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.Not => {
+            w->byte(31)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.BitNot => {
+            w->byte(32)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.Binary => {
+            w->byte(33)
+            w->byte(checked::tag_of(checked::BIN_OPS, k.op))
+            w->expr_ref(k.lhs)
+            w->expr_ref(k.rhs)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.Select => {
+            w->byte(34)
+            w->expr_ref(k.mask)
+            w->expr_ref(k.a)
+            w->expr_ref(k.b)
+        }
+        checked::ExprKind.Convert => {
+            w->byte(35)
+            w->expr_ref(k.operand)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.Call => {
+            w->byte(36)
+            w->call(m, k.call)
+        }
+        checked::ExprKind.ForeignCall => {
+            w->byte(37)
+            w->text(m, k.name)
+            w->c_args(m, k.args)
+        }
+        checked::ExprKind.PointerCall => {
+            w->byte(38)
+            w->expr_ref(k.through)
+            let target: checked::PointerTarget = k.target
+            match target {
+                checked::PointerTarget.ExportFn => {
+                    w->byte(0)
+                    w->export_fn_ref(target.type)
+                }
+                checked::PointerTarget.Side => {
+                    w->byte(1)
+                    w->text(m, target.symbol)
+                }
+            }
+            w->c_args(m, k.args)
+        }
+        checked::ExprKind.Prototype => {
+            w->byte(39)
+            w->text(m, k.name)
+        }
+        checked::ExprKind.ZeroRecord => w->byte(40)
+        checked::ExprKind.Field => {
+            w->byte(41)
+            w->expr_ref(k.object)
+            w->word(k.index)
+            let arm: ?checked::ArmId = k.arm
+            if arm == null {
+                w->flag(false)
+            } else {
+                w->flag(true)
+                w->ref(ObjectKind.Arm, arm.index)
+            }
+        }
+        checked::ExprKind.StructLit => {
+            w->byte(42)
+            w->items(k.fields)
+            w->loc(m, k.loc)
+            w->flag(k.view)
+            w->flag(k.borrowed)
+        }
+        checked::ExprKind.If => {
+            w->byte(43)
+            w->items(k.conds)
+            w->blocks(m, k.blocks)
+        }
+        checked::ExprKind.Variant => {
+            w->byte(44)
+            w->word(k.index)
+            w->items(k.fields)
+            w->maybe_loc(m, k.loc)
+            w->flag(k.borrowed)
+        }
+        checked::ExprKind.Clone => {
+            w->byte(45)
+            w->expr_ref(k.operand)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.Null => w->byte(46)
+        checked::ExprKind.Wrap => {
+            w->byte(47)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.Payload => {
+            w->byte(48)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.ErrorOf => {
+            w->byte(49)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.Ok => {
+            w->byte(50)
+            w->maybe_expr(k.operand)
+        }
+        checked::ExprKind.Fail => {
+            w->byte(51)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.Try => {
+            w->byte(52)
+            w->expr_ref(k.operand)
+            w->maybe_type(k.ret)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.Default => {
+            w->byte(53)
+            w->expr_ref(k.optional)
+            w->expr_ref(k.alt)
+        }
+        checked::ExprKind.Ref => {
+            w->byte(54)
+            w->word(k.local)
+            w->steps(m, k.path)
+            w->flag(k.copied)
+        }
+        checked::ExprKind.PlaceBound => {
+            w->byte(55)
+            w->word(k.local)
+            w->expr_ref(k.call)
+            w->expr_ref(k.then)
+        }
+        checked::ExprKind.Dyn => {
+            w->byte(56)
+            w->expr_ref(k.operand)
+            w->word(k.table)
+            w->flag(k.borrowed)
+        }
+        checked::ExprKind.Upcast => {
+            w->byte(57)
+            w->expr_ref(k.operand)
+            w->flag(k.borrowed)
+        }
+        checked::ExprKind.TaskResult => {
+            w->byte(58)
+            w->flag(k.value)
+        }
+        checked::ExprKind.TaskSlot => {
+            w->byte(59)
+            w->word(k.slot)
+        }
+        checked::ExprKind.GroupError => w->byte(60)
+        checked::ExprKind.Hash => {
+            w->byte(61)
+            w->expr_ref(k.operand)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.PtrNull => w->byte(62)
+        checked::ExprKind.PtrAdd => {
+            w->byte(63)
+            w->expr_ref(k.ptr)
+            w->expr_ref(k.index)
+            w->flag(k.wraps)
+        }
+        checked::ExprKind.PtrAt => {
+            w->byte(64)
+            w->expr_ref(k.ptr)
+            w->expr_ref(k.index)
+        }
+        checked::ExprKind.PtrOf => {
+            w->byte(65)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.AsVoid => {
+            w->byte(66)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.PtrRead => {
+            w->byte(67)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.PtrReadString => {
+            w->byte(68)
+            w->expr_ref(k.operand)
+        }
+        checked::ExprKind.PtrReadBytes => {
+            w->byte(69)
+            w->expr_ref(k.ptr)
+            w->expr_ref(k.count)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.PtrCopyItems => {
+            w->byte(70)
+            w->c_args(m, k.args)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.PtrResize => {
+            w->byte(71)
+            w->expr_ref(k.ptr)
+            w->expr_ref(k.count)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.PtrTryFillBytes => {
+            w->byte(72)
+            w->expr_ref(k.ptr)
+            w->expr_ref(k.count)
+            w->expr_ref(k.seed)
+            w->loc(m, k.loc)
+        }
+        checked::ExprKind.PtrDrops => {
+            w->byte(73)
+            w->ty(k.type)
+        }
+        checked::ExprKind.Func => {
+            w->byte(74)
+            w->word(k.func)
+            w->types(m, k.type_args)
+        }
+        checked::ExprKind.Anon => {
+            w->byte(75)
+            w->word(k.anon)
+        }
+    }
+}
+
+// Facts, through the template's and the overlay's whole columns.
+
+fn (w: mut Writer)->facts_body(m: checked::Module, facts: checked::Facts) {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    w->ref(ObjectKind.Template, facts.template.index)
+    w->word(facts.type_edits.count)
+    for edit in rows.type_edit_rows(facts) {
+        w->word(edit.value)
+        w->ty(edit.type)
+    }
+    w->word(facts.holes.count)
+    for hole in rows.hole_rows(facts) {
+        w->range(hole)
+    }
+    w->word(facts.key.ordinal)
+    w->flag(facts.key.test_)
+    w->word(facts.key.instance)
+    w->maybe_frame(facts.key.lexical)
+}
+
+fn (w: mut Writer)->range(r: checked::Range) {
+    w->word(r.start)
+    w->word(r.len)
+}
+
+fn (w: mut Writer)->maybe_occ(id: ?checked::OccId) {
+    if id == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(id.index)
+    }
+}
+
+fn (w: mut Writer)->maybe_place(id: ?checked::PlaceId) {
+    if id == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(id.index)
+    }
+}
+
+fn (w: mut Writer)->maybe_binding(id: ?checked::BindingId) {
+    if id == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->word(id.index)
+    }
+}
+
+fn (w: mut Writer)->tail_id(id: ?checked::TailId) {
+    if id == null {
+        w->word(0)
+    } else {
+        w->word(id.index + 1)
+    }
+}
+
+fn (w: mut Writer)->point(p: checked::Point) {
+    w->word(p.site.index)
+    w->byte(checked::tag_of(checked::POINT_ROLES, p.role))
+    w->word(p.ordinal)
+}
+
+fn (w: mut Writer)->template(m: checked::Module, t: checked::Template) {
+    let f: checked::FactRows = m.bodies.fact_rows()
+    w->word(t.occurrences.count)
+    for row in f.occurrence_rows(t) {
+        w->word(row.parent.index)
+        w->word(row.end)
+        w->byte(checked::tag_of(checked::ROLES, row.role))
+        let value: ?checked::ValueId = row.value
+        if value == null {
+            w->word(NO_VALUE)
+        } else {
+            w->word(value.index)
+        }
+    }
+    w->word(t.values.count)
+    for row in f.value_rows(t) {
+        w->ty(row.source)
+        w->byte(checked::tag_of(checked::MODES, row.mode))
+        w->word(row.place.index)
+        w->byte(checked::tag_of(checked::BACKINGS, row.backing))
+    }
+    w->word(t.binding_count)
+    let s: checked::Signature = t.signature
+    w->range(s.formals)
+    w->value_type(s.result)
+    w->byte(checked::tag_of(checked::RESULT_ROLES, s.result_role))
+    w->maybe_word(s.in_formal)
+    let convention: checked::Convention = s.convention
+    match convention {
+        checked::Convention.Kova => w->byte(0)
+        checked::Convention.Indirect => {
+            w->byte(1)
+            w->ty(convention.type)
+        }
+        checked::Convention.Interface => {
+            w->byte(2)
+            w->word(convention.index)
+        }
+        checked::Convention.Foreign => {
+            w->byte(3)
+            w->export_fn_ref(convention.type)
+        }
+    }
+    let paths: []checked::Range = f.part_path_rows(t)
+    let parts: []checked::Part = f.part_rows(t)
+    w->word(t.tracked_parts.count)
+    for tracked in f.tracked_parts_rows(t) {
+        w->word(tracked.root.index)
+        w->word(tracked.paths.len)
+        for path in (
+            paths[usize(tracked.paths.start)..<usize(tracked.paths.start + tracked.paths.len)]
+        ) {
+            w->word(path.len)
+            for p in parts[usize(path.start)..<usize(path.start + path.len)] {
+                w->part(p)
+            }
+        }
+    }
+    w->word(t.replacements.count)
+    for row in f.replacement_rows(t) {
+        w->word(row.site.index)
+        w->word(row.target.index)
+        w->word(row.root.index)
+        w->maybe_word(row.exact)
+        w->range(row.descendants)
+        w->flag(row.rebuild_indirect)
+    }
+    w->word(t.replacement_parts.count)
+    for v in f.replacement_part_rows(t) {
+        w->word(v)
+    }
+    w->word(t.owners.count)
+    for row in f.owner_rows(t) {
+        w->word(row.binding)
+        w->byte(checked::tag_of(checked::MODES, row.mode))
+    }
+    w->word(t.places.count)
+    for row in f.place_rows(t) {
+        w->fact_place(row)
+    }
+    w->word(t.temporary_homes.count)
+    for row in f.temporary_home_rows(t) {
+        w->word(row.site)
+        w->word(row.place.index)
+    }
+    w->word(t.boundaries.count)
+    for row in f.boundary_rows(t) {
+        w->boundary(row)
+    }
+    w->word(t.storage.count)
+    for row in f.storage_rows(t) {
+        w->word(row.place.index)
+        w->point(row.begin)
+        w->byte(checked::tag_of(checked::EXTENTS, row.extent))
+        w->acquisition(row.acquisition)
+    }
+    w->word(t.run_effects.count)
+    for row in f.run_effect_rows(t) {
+        w->point(row.point)
+        w->word(row.run.index)
+        let effect: checked::RunEffectKind = row.effect
+        match effect {
+            checked::RunEffectKind.Adopt => {
+                w->byte(0)
+                w->word(effect.binding.index)
+            }
+            checked::RunEffectKind.TakePrefix => {
+                w->byte(1)
+                w->word(effect.take.traversal.index)
+                w->word(effect.take.index.index)
+            }
+        }
+    }
+    w->word(t.components.count)
+    for row in f.component_rows(t) {
+        w->word(row.object.index)
+        w->word(row.input.index)
+        let step: checked::ComponentStep = row.step
+        match step {
+            checked::ComponentStep.Field => {
+                w->byte(0)
+                w->word(step.field)
+            }
+            checked::ComponentStep.VariantField => {
+                w->byte(1)
+                w->word(step.at.variant)
+                w->word(step.at.field)
+            }
+        }
+    }
+    w->word(t.capture_sites.count)
+    for row in f.capture_site_rows(t) {
+        w->word(row.site.index)
+        w->range(row.entries)
+    }
+    w->word(t.task_records.count)
+    for row in f.task_record_rows(t) {
+        w->word(row.site.index)
+        w->word(row.call.index)
+        w->maybe_occ(row.publication)
+        w->maybe_place(row.result_home)
+        w->word(row.group.index)
+        w->flag(row.propagates_error)
+    }
+    w->word(t.iterator_passes.count)
+    for row in f.iterator_pass_rows(t) {
+        w->word(row.site.index)
+        w->word(row.call.index)
+        w->word(row.scope.index)
+        w->maybe_binding(row.item)
+        w->maybe_binding(row.index)
+        w->byte(checked::tag_of(checked::MODES, row.item_mode))
+        w->tail_id(row.caller)
+    }
+    w->word(t.captures.count)
+    for row in f.capture_rows(t) {
+        w->capture(row)
+    }
+    w->word(t.points.count)
+    for row in f.point_rows(t) {
+        w->point(row.point)
+        w->range(row.actions)
+        w->tail_id(row.head)
+        w->tail_id(row.stop)
+        w->range(row.after)
+    }
+    w->word(t.point_starts.count)
+    for v in f.point_start_rows(t) {
+        w->word(v)
+    }
+    w->word(t.tails.count)
+    for row in f.tail_rows(t) {
+        w->tail_id(row.parent)
+        w->range(row.actions)
+    }
+    w->word(t.actions.count)
+    for row in f.action_rows(t) {
+        let target: checked::Target = row.target
+        match target {
+            checked::Target.Binding => {
+                w->byte(0)
+                w->word(target.binding.index)
+            }
+            checked::Target.Part => {
+                w->byte(1)
+                w->word(target.part.root.index)
+                w->word(target.part.ordinal)
+            }
+            checked::Target.Temporary => {
+                w->byte(2)
+                w->word(target.site.index)
+            }
+            checked::Target.Projection => {
+                w->byte(3)
+                w->word(target.place.index)
+            }
+            checked::Target.Storage => {
+                w->byte(4)
+                w->word(target.place.index)
+            }
+        }
+        w->byte(checked::tag_of(checked::ACTION_KINDS, row.kind))
+        w->byte(checked::tag_of(checked::GUARDS, row.guard))
+    }
+}
+
+fn (w: mut Writer)->fact_place(p: checked::Place) {
+    match p {
+        checked::Place.Binding => {
+            w->byte(0)
+            w->word(p.binding.index)
+        }
+        checked::Place.Selection => {
+            w->byte(1)
+            w->word(p.binding.index)
+        }
+        checked::Place.Synthetic => {
+            w->byte(2)
+            w->word(p.synthetic.value.index)
+            w->byte(checked::tag_of(checked::SYNTHETIC_ROLES, p.synthetic.role))
+        }
+        checked::Place.Projected => {
+            w->byte(3)
+            let projection: checked::Projection = p.projection
+            let base: checked::ProjectionBase = projection.base
+            match base {
+                checked::ProjectionBase.Place => {
+                    w->byte(0)
+                    w->word(base.place.index)
+                }
+                checked::ProjectionBase.Operand => {
+                    w->byte(1)
+                    w->word(base.operand.index)
+                }
+            }
+            let step: checked::Step = projection.step
+            match step {
+                checked::Step.Field => {
+                    w->byte(0)
+                    w->word(step.field)
+                }
+                checked::Step.VariantField => {
+                    w->byte(1)
+                    w->word(step.at.variant)
+                    w->word(step.at.field)
+                }
+                checked::Step.Payload => w->byte(2)
+                checked::Step.ErrorArm => w->byte(3)
+                checked::Step.Item => {
+                    w->byte(4)
+                    w->word(step.index.index)
+                }
+                checked::Step.ItemAny => w->byte(5)
+                checked::Step.Indirection => w->byte(6)
+                checked::Step.RawItem => {
+                    w->byte(7)
+                    w->word(step.index.index)
+                }
+            }
+            w->maybe_occ(projection.result)
+        }
+    }
+}
+
+fn (w: mut Writer)->boundary(row: checked::Boundary) {
+    w->word(row.ordinal)
+    w->word(row.site.index)
+    w->byte(checked::tag_of(checked::BOUNDARY_ROLES, row.role))
+    w->word(row.input.index)
+    let destination: checked::Destination = row.destination
+    match destination {
+        checked::Destination.Binding => {
+            w->byte(0)
+            w->word(destination.binding.index)
+        }
+        checked::Destination.Place => {
+            w->byte(1)
+            w->word(destination.site.index)
+        }
+        checked::Destination.Mode => {
+            w->byte(2)
+            w->byte(checked::tag_of(checked::MODES, destination.mode))
+        }
+        checked::Destination.Join => {
+            w->byte(3)
+            w->word(destination.site.index)
+        }
+    }
+    w->byte(checked::tag_of(checked::ADJUSTMENTS, row.adjustment))
+    let select: ?checked::Select = row.select
+    if select == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->byte(checked::tag_of(checked::SELECTS, select))
+    }
+    w->flag(row.write_back)
+    w->flag(row.copied_at_turn)
+    w->flag(row.materialize_argument)
+    w->maybe_binding(row.borrow_group)
+    w->maybe_occ(row.borrow_result)
+    let foreign: ?checked::ForeignOperand = row.foreign
+    if foreign == null {
+        w->flag(false)
+    } else {
+        w->flag(true)
+        w->byte(checked::tag_of(checked::FOREIGN_OPERANDS, foreign))
+    }
+    let items: ?checked::ItemAdaptation = row.items
+    if items == null {
+        w->flag(false)
+        return
+    }
+    w->flag(true)
+    let adaptation: checked::ItemAdaptation = items
+    match adaptation {
+        checked::ItemAdaptation.Snapshot => {
+            w->byte(0)
+            w->word(adaptation.place.index)
+        }
+        checked::ItemAdaptation.List => {
+            w->byte(1)
+            w->word(adaptation.items.owner.index)
+            w->word(adaptation.items.backing.index)
+            w->maybe_place(adaptation.items.record)
+        }
+        checked::ItemAdaptation.Array => {
+            w->byte(2)
+            w->word(adaptation.items.source.index)
+            w->maybe_place(adaptation.items.owner)
+        }
+        checked::ItemAdaptation.Forward => {
+            w->byte(3)
+            w->word(adaptation.place.index)
+        }
+    }
+}
+
+fn (w: mut Writer)->acquisition(a: checked::Acquisition) {
+    match a {
+        checked::Acquisition.Cell => w->byte(0)
+        checked::Acquisition.OwnedValue => {
+            w->byte(1)
+            w->word(a.site.index)
+        }
+        checked::Acquisition.ItemRun => {
+            w->byte(2)
+            w->word(a.site.index)
+        }
+        checked::Acquisition.SnapshotBacking => {
+            w->byte(3)
+            w->word(a.site.index)
+        }
+        checked::Acquisition.TextBuilder => {
+            w->byte(4)
+            w->word(a.site.index)
+        }
+        checked::Acquisition.ErrorPayload => {
+            w->byte(5)
+            w->word(a.site.index)
+        }
+        checked::Acquisition.TaskResult => {
+            w->byte(6)
+            w->word(a.site.index)
+        }
+        checked::Acquisition.TaskArgument => {
+            w->byte(7)
+            w->word(a.place.index)
+        }
+        checked::Acquisition.ListBacking => {
+            w->byte(8)
+            w->word(a.place.index)
+        }
+    }
+}
+
+fn (w: mut Writer)->capture(row: checked::Capture) {
+    let source: checked::CaptureSource = row.source
+    match source {
+        checked::CaptureSource.Binding => {
+            w->byte(0)
+            w->word(source.binding.index)
+        }
+        checked::CaptureSource.Operand => {
+            w->byte(1)
+            w->word(source.operand.index)
+        }
+    }
+    let role: checked::CaptureRole = row.role
+    match role {
+        checked::CaptureRole.Iterator => w->byte(0)
+        checked::CaptureRole.Lexical => {
+            w->byte(1)
+            w->word(role.binding.index)
+        }
+        checked::CaptureRole.Worker => {
+            w->byte(2)
+            w->word(role.index)
+        }
+        checked::CaptureRole.Callee => w->byte(3)
+        checked::CaptureRole.SavedOperand => {
+            w->byte(4)
+            w->word(role.index)
+        }
+    }
+    w->value_type(row.type)
+    w->byte(checked::tag_of(checked::CAPTURE_ACTIONS, row.action))
+    w->uses(row.uses)
+    w->byte(checked::tag_of(checked::DELIVERIES, row.delivery))
+}

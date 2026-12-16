@@ -7,7 +7,7 @@
 
 import std
 
-pub enum WireError implements std::Error {
+pub enum WireError implements std::Error, std::Equality {
     BadFixture,
     /// A well-formed row holds something the reader has no form for.
     Unsupported,
@@ -162,23 +162,12 @@ pub fn (f: Fixture).row(s: usize, key: u64, i: usize) []u8!WireError in f {
 
 /// Row `i` of a counted row section after its check, which must match `key`.
 pub fn section_row(data: []u8, key: u64, i: usize) []u8!WireError in data {
-    let n = usize(try word(data, 0))
-    if i >= n || n > (data.len() - 4) / 12 {
+    let stored: []u8 = try stored_section_row(data, i)
+    if stored.len() < 8 {
         return WireError.BadFixture
     }
-    let base: usize = 4 + 4 * n
-    let start: usize
-    if i != 0 {
-        start = usize(try word(data, 4 * i))
-    } else {
-        start = base
-    }
-    let end = usize(try word(data, 4 * i + 4))
-    if start < base || end < start + 8 || end > data.len() {
-        return WireError.BadFixture
-    }
-    let body: []u8 = data[(start + 8)..<end]
-    if read(data, start, 8) != wyhash(key ^ u64(i), body) {
+    let body: []u8 = stored[8..]
+    if read(stored, 0, 8) != wyhash(key ^ u64(i), body) {
         return WireError.BadFixture
     }
     return body
@@ -219,17 +208,52 @@ pub fn (f: Fixture).object_count() usize {
 
 /// Object `i`'s fields, or null when its check does not name `key`.
 pub fn (f: Fixture).object(i: usize, key: u64) ?[]u8!WireError in f {
+    let stored: []u8 = try f.stored_object(i)
+    let body: []u8 = stored[12..]
+    if read(stored, 4, 8) != wyhash(key ^ u64(f.offsets[i]), body) {
+        return null
+    }
+    return body
+}
+
+/// Object `i` as stored: its size, its check and its fields.
+pub fn (f: Fixture).stored_object(i: usize) []u8!WireError in f {
     let region: []u8 = f.bytes.bytes()[f.objects[0]..<f.objects[1]]
     let offset = usize(f.offsets[i])
     let size = usize(try word(region, offset))
     if region.len() - offset < 12 || size > region.len() - offset - 12 {
         return WireError.BadFixture
     }
-    let body: []u8 = region[(offset + 12)..<(offset + 12 + size)]
-    if read(region, offset + 4, 8) != wyhash(key ^ u64(offset), body) {
-        return null
+    return region[offset..<(offset + 12 + size)]
+}
+
+/// Row `i` of section `s` as stored: its check and its fields.
+pub fn (f: Fixture).stored_row(s: usize, i: usize) []u8!WireError in f {
+    if s >= f.sections.len() {
+        return WireError.BadFixture
     }
-    return body
+    let span: [2]usize = f.sections[s]
+    return try stored_section_row(f.bytes.bytes()[span[0]..<span[1]], i)
+}
+
+/// Row `i` of a counted row section as stored: its check and its fields.
+fn stored_section_row(data: []u8, i: usize) []u8!WireError in data {
+    let n = usize(try word(data, 0))
+    if i >= n || n > (data.len() - 4) / 12 {
+        return WireError.BadFixture
+    }
+    let base: usize = 4 + 4 * n
+    let start: usize
+    if i != 0 {
+        start = usize(try word(data, 4 * i))
+    } else {
+        start = base
+    }
+    let end = usize(try word(data, 4 * i + 4))
+    if start < base || end < start || end > data.len() {
+        return WireError.BadFixture
+    }
+    return data[start..<end]
 }
 
 /// Reads fields in their stored order from one row or object.

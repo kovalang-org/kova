@@ -1,0 +1,220 @@
+import std::testing
+import kova_selfhost::checked
+
+/// A one-function image whose body nests `nesting` blocks and `anons`
+/// anonymous functions, each inside the one before. Its facts have a
+/// root and one binding occurrence with a value, a cleanup point at the root
+/// and one type edit. The function row names the facts (object 0), which
+/// name their template (object 1).
+fn sample(nesting: u32, anons: u32) CheckedImage!checked::FactError {
+    var m = checked::Module.new()
+    m.image = checked::Image{
+        std_link: checked::Run<checked::Text>{ .. },
+        snapshot: [16]u8.filled(0),
+        prefix_functions: 0,
+        prefix_types: 0,
+        main: null,
+        tables: checked::Run<checked::Table>{ .. },
+        thunks: checked::Run<checked::Thunk>{ .. },
+        fn_entries: checked::Run<checked::FnEntry>{ .. },
+        hashing: null,
+        constants: checked::Run<checked::ExportConst>{ .. },
+    }
+    let slot: checked::TemplateId = m.bodies->fact_rows()->reserve_template()
+    let from: checked::FactMark = m.bodies.fact_rows().mark()
+    m.bodies->fact_rows()->push_occurrence(
+        checked::Occurrence{ parent: checked::ROOT, end: 2, role: checked::Role.Root, value: null },
+    )
+    m.bodies->fact_rows()->push_occurrence(
+        checked::Occurrence{
+            parent: checked::ROOT,
+            end: 2,
+            role: checked::Role.Binding,
+            value: checked::ValueId{ index: 0 },
+        },
+    )
+    m.bodies->fact_rows()->push_value(
+        checked::ValueRow{
+            source: checked::TYPE_U64,
+            place: checked::PlaceId{ index: 0 },
+            backing: checked::Backing.Place,
+            ..
+        },
+    )
+    m.bodies->fact_rows()->push_point(
+        checked::Cleanup{
+            point: checked::Point{ site: checked::ROOT, role: checked::PointRole.ScopeEnd, .. },
+            ..
+        },
+    )
+    let starts: [3]u32 = [0, 1, 1]
+    for start in starts {
+        m.bodies->fact_rows()->push_point_start(start)
+    }
+    let signature = checked::Signature{
+        formals: checked::Range{ start: 0, len: 0 },
+        result: checked::ValueType{ source: checked::VOID, .. },
+        ..
+    }
+    try m.bodies->fact_rows()->publish_template(slot, from, 1, signature)
+    let edits: checked::Run<checked::TypeEdit> = (
+        m.bodies
+        ->fact_rows()
+        ->push_type_edits([checked::TypeEdit{ value: 0, type: checked::BOOL }])
+    )
+    let facts: checked::FactsId = try (
+        m.bodies
+        ->fact_rows()
+        ->publish_facts(
+            checked::Facts{
+                template: slot,
+                type_edits: edits,
+                key: checked::FactKey{ ordinal: 0, .. },
+                ..
+            },
+        )
+    )
+    var stmts = checked::Run<checked::Stmt>{ .. }
+    for _ in 0..<nesting {
+        stmts = m.bodies->add_stmts([checked::Stmt.Block{ stmts: stmts, end: null }])
+    }
+    let name: checked::Text = m->intern("f")
+    let file: checked::Text = m->intern("f.kova")
+    var inner = checked::Run<checked::Anon>{ .. }
+    for _ in 0..<anons {
+        let anon_body: checked::BodyId = m.bodies->add_body(
+            checked::Body{
+                locals: checked::Run<checked::Local>{ .. },
+                stmts: checked::Run<checked::Stmt>{ .. },
+                anons: inner,
+                ..
+            },
+        )
+        inner = m.bodies->reserve_anons(1)
+        m.bodies->set_anon(
+            inner.start,
+            checked::Anon{
+                body: anon_body,
+                span: checked::Span{ start: 0, end: 0 },
+                first_param: 0,
+                params: 0,
+                ret: null,
+                captures: checked::Run<checked::AnonCapture>{ .. },
+                file: file,
+                in_std: false,
+                ..
+            },
+        )
+    }
+    let body: checked::BodyId = m.bodies->add_body(
+        checked::Body{
+            facts: facts,
+            locals: checked::Run<checked::Local>{ .. },
+            stmts: stmts,
+            anons: inner,
+            ..
+        },
+    )
+    m->add_function(
+        checked::Function{ name: name, file: file, params: 0, ret: null, body: body, .. },
+    )
+    var passed = List<String>.new()
+    for _ in 0..<3 {
+        // An empty section: no rows.
+        passed->push(String.over([0, 0, 0, 0]).clone())
+    }
+    return CheckedImage{ module: own m, passed: own passed }
+}
+
+// The object region starts after the magic, the directory and its length.
+fn region(bytes: []u8) usize {
+    return 4 + 4 + usize(read(bytes, 4, 4)) + 4
+}
+
+fn object_at(bytes: []u8, ordinal: usize) usize {
+    return region(bytes) + usize(read(bytes, 8 + 4 * ordinal, 4))
+}
+
+fn object_size(bytes: String, ordinal: usize) usize {
+    let b: []u8 = bytes
+    return usize(read(b, object_at(b, ordinal), 4))
+}
+
+/// `bytes` with the word at `at` in object `ordinal`'s fields set to `value`,
+/// the object's check redone as the recorder does, so only the reader's
+/// validation of the fields can refuse it.
+fn patched(bytes: String, ordinal: usize, k: ObjectKind, at: usize, value: u32) String {
+    let b: []u8 = bytes
+    let start: usize = object_at(b, ordinal)
+    let offset: usize = start - region(b)
+    let size = usize(read(b, start, 4))
+    var out = List<u8>.new()
+    out->append(b)
+    let fields: usize = start + 12
+    let raw: [4]u8 = u32.to_little_endian(value)
+    for i in 0..<4 {
+        out[fields + at + i] = raw[i]
+    }
+    let sum: [8]u8 = u64.to_little_endian(
+        wyhash(k.key() ^ u64(offset), out[fields..<(fields + size)]),
+    )
+    for i in 0..<8 {
+        out[start + 4 + i] = sum[i]
+    }
+    return String.from(own out)
+}
+
+fn expect_refused(bytes: own String) {
+    let outcome: CheckedImage!WireError = read_checked_image(own bytes)
+    testing::expect(outcome.error == WireError.BadFixture)
+}
+
+test "a written checked image reads back and writes the same bytes" {
+    let image: CheckedImage = try sample(3, 2)
+    let bytes: String = image.write()
+    let again: CheckedImage = try read_checked_image(bytes.clone())
+    testing::expect(again.write() == bytes)
+    testing::expect(again.module.function_rows().len() == 1)
+}
+
+test "a template row outside its template refuses the file" {
+    let bytes: String = (try sample(0, 0)).write()
+    // The second occurrence's parent: after the count and one 13-byte row.
+    expect_refused(patched(bytes, 1, ObjectKind.Template, 4 + 13, 5))
+    // An occurrence count past the bytes that remain.
+    expect_refused(patched(bytes, 1, ObjectKind.Template, 0, 0xffffffff))
+}
+
+test "a cleanup index that disagrees with its points refuses the file" {
+    let bytes: String = (try sample(0, 0)).write()
+    // The template ends with three point starts and empty tails and actions.
+    let size: usize = object_size(bytes, 1)
+    expect_refused(patched(bytes, 1, ObjectKind.Template, size - 16, 0))
+}
+
+test "an overlay past its template's values refuses the file" {
+    let bytes: String = (try sample(0, 0)).write()
+    // The type edit's value: after the template reference and the count.
+    expect_refused(patched(bytes, 0, ObjectKind.Facts, 8, 1))
+}
+
+test "a reference outside the directory or to another kind refuses the file" {
+    let bytes: String = (try sample(0, 0)).write()
+    expect_refused(patched(bytes, 0, ObjectKind.Facts, 0, 99))
+    // The facts object itself, named as their template.
+    expect_refused(patched(bytes, 0, ObjectKind.Facts, 0, 0))
+}
+
+test "statement lists nested past the format's depth refuse the file" {
+    // The body's own list and one inside each block.
+    let deepest: CheckedImage = try sample(MAX_DEPTH - 1, 0)
+    testing::expect(read_checked_image(deepest.write()).error == null)
+    expect_refused((try sample(MAX_DEPTH, 0)).write())
+}
+
+test "anonymous bodies nested past the format's depth refuse the file" {
+    // Each anonymous body, and the innermost one's statement list.
+    let deepest: CheckedImage = try sample(0, MAX_DEPTH - 1)
+    testing::expect(read_checked_image(deepest.write()).error == null)
+    expect_refused((try sample(0, MAX_DEPTH)).write())
+}
