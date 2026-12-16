@@ -1,0 +1,189 @@
+//! What a file a C read observed was: its kind, inode, size and times, as the C reader's
+//! receipt records them, and the digest of its bytes.
+
+import c
+import std
+import std::math
+import kova_selfhost::c_table
+import kova_selfhost::store
+
+/// The most inputs a recorded closure may hold; the reader drops traces past it.
+pub const MAX_INPUTS: usize = 8192
+/// A file of more bytes is not digested: its read is not cached.
+const MAX_DIGESTED: u64 = 64 << 20
+const CHUNK: usize = 32768
+
+/// The kinds the reader's receipt numbers.
+pub const KIND_DIRECTORY: u8 = 2
+pub const KIND_FILE: u8 = 5
+
+const ENOENT: i32 = 2
+
+/// A stat of one path: equal stamps mean the file was not replaced or changed. Times are
+/// nanoseconds since the epoch in the receipt's 96-bit form.
+pub struct Stamp implements std::Equality {
+    pub kind: u8,
+    pub inode: u64,
+    pub size: u64,
+    pub mtime: Nanos,
+    pub ctime: Nanos,
+}
+
+pub struct Nanos implements std::Equality {
+    pub low: u64,
+    pub high: i32,
+}
+
+fn Nanos.of(seconds: i64, nanos: i64) Nanos {
+    let n: i64 = seconds *% 1_000_000_000 +% nanos
+    let high: i32
+    if n < 0 {
+        high = -1
+    } else {
+        high = 0
+    }
+    return Nanos{ low: u64.wrap(n), high: high }
+}
+
+fn Nanos.recorded(t: c_table::Timestamp) Nanos {
+    return Nanos{ low: t.low, high: t.high }
+}
+
+fn (n: Nanos).timestamp() c_table::Timestamp {
+    return c_table::Timestamp{ low: n.low, high: n.high }
+}
+
+/// The stamp a receipt recorded.
+pub fn Stamp.recorded(s: c_table::SourceStamp) Stamp {
+    return Stamp{
+        kind: s.kind,
+        inode: s.inode,
+        size: s.size,
+        mtime: Nanos.recorded(s.mtime),
+        ctime: Nanos.recorded(s.ctime),
+    }
+}
+
+/// Writes the stamp into a recorded source, keeping its digest.
+pub fn (s: Stamp).record(into: mut c_table::SourceStamp) {
+    into.kind = s.kind
+    into.inode = s.inode
+    into.size = s.size
+    into.mtime = s.mtime.timestamp()
+    into.ctime = s.ctime.timestamp()
+}
+
+/// A search directory is checked for its identity alone (the C compiler deduplicates them),
+/// not its times: the failed lookups in it are observations of their own.
+pub fn (s: Stamp).observed() Stamp {
+    if s.kind != KIND_DIRECTORY {
+        return s
+    }
+    return Stamp{
+        kind: s.kind,
+        inode: s.inode,
+        size: 0,
+        mtime: Nanos.of(0, 0),
+        ctime: Nanos.of(0, 0),
+    }
+}
+
+/// Why a path has no stamp.
+pub enum StatError implements std::Error, std::Equality {
+    /// Nothing is there (ENOENT).
+    Missing,
+    /// Another failure: a part of it is no directory, a permission, a name with a NUL.
+    Failed,
+}
+
+#c(blocks)
+fn stat_of(path: []u8, fd: i32) Stamp!StatError {
+    var out = [7]i64.filled(0)
+    let err: i32 = c::kova_host_stat(path, path.len(), fd, mut out, 7)
+    if err == ENOENT {
+        return StatError.Missing
+    }
+    if err != 0 {
+        return StatError.Failed
+    }
+    return Stamp{
+        kind: u8(out[0]),
+        inode: u64.wrap(out[1]),
+        size: u64.wrap(out[2]),
+        mtime: Nanos.of(out[3], out[4]),
+        ctime: Nanos.of(out[5], out[6]),
+    }
+}
+
+/// The full stamp of what `path` names, through links.
+pub fn stat_path(path: []u8) Stamp!StatError {
+    return try stat_of(path, -1)
+}
+
+/// The bytes of a file changed or could not be read while they were digested.
+pub enum DigestError implements std::Error, std::Equality {
+    Changed,
+}
+
+struct OpenFile implements std::Cleanup {
+    fd: i32,
+}
+
+#c(never_blocks)
+fn (f: mut OpenFile)->cleanup() {
+    c::kova_host_close(f.fd)
+}
+
+#c(blocks)
+fn open_read(path: []u8) ?OpenFile {
+    let fd: i32 = c::kova_host_open_read(path, path.len())
+    if fd < 0 {
+        return null
+    }
+    return OpenFile{ fd: fd }
+}
+
+#c(blocks)
+fn (f: OpenFile).read_at(out: mut []u8, offset: u64) i64 {
+    return c::kova_host_read_at(f.fd, mut out, out.len(), offset)
+}
+
+/// The BLAKE3 digest of the regular file at `path`, which the C reader's receipt records for
+/// a file it read. Its stamp before and after must agree, and with `expected` where given:
+/// bytes changed while they were read are no digest of either version.
+pub fn file_digest(path: []u8, expected: ?Stamp) store::Key!DigestError {
+    let opened: ?OpenFile = open_read(path)
+    if opened == null {
+        return DigestError.Changed
+    }
+    let file: OpenFile = own opened
+    let before_read: Stamp!StatError = stat_of(path, file.fd)
+    if before_read.error != null {
+        return DigestError.Changed
+    }
+    let before: Stamp = before_read
+    if (
+        before.kind != KIND_FILE
+        || before.size > MAX_DIGESTED
+        || (expected != null && before != expected)
+    ) {
+        return DigestError.Changed
+    }
+    var h = store::Blake3.new()
+    var buf = List<u8>.filled(CHUNK, 0)
+    var offset: u64 = 0
+    for offset < before.size {
+        let n = usize(math::min(u64(CHUNK), before.size - offset))
+        let got: i64 = file.read_at(mut buf[..<n], offset)
+        if got != i64(n) {
+            return DigestError.Changed
+        }
+        h->update(buf[..<n])
+        offset += u64(n)
+    }
+    let after: Stamp!StatError = stat_of(path, file.fd)
+    if after.error != null || after != before {
+        return DigestError.Changed
+    }
+    return h.digest()
+}

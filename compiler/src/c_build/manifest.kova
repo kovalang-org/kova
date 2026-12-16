@@ -1,0 +1,184 @@
+//! A discovery record of the C header cache: the key of the table blob and the closure that
+//! must hold for it, in the layout of the reader's receipt observations (little endian,
+//! counted names, one-byte flags).
+
+import kova_selfhost::c_table
+import kova_selfhost::store
+
+/// A decoded record: its observations' names are spans into its own bytes.
+pub struct Manifest {
+    bytes: List<u8>,
+    pub table_key: store::Key,
+    pub observations: List<c_table::Observation>,
+}
+
+/// The bytes the observations' names are spans into.
+pub fn (m: Manifest).names() []u8 in m {
+    return m.bytes
+}
+
+/// The record of `table_key` and `observations`, whose names are spans into `names`.
+pub fn encode_manifest(
+    table_key: store::Key,
+    names: []u8,
+    observations: []c_table::Observation,
+) List<u8> {
+    var out = List<u8>.new()
+    out->append(table_key)
+    out->append(u32.to_little_endian(u32(observations.len())))
+    for o in observations {
+        out->push(u8(o.path.local))
+        let start = usize(o.path.name.start)
+        out->append(u32.to_little_endian(o.path.name.len))
+        out->append(names[start..<(start + usize(o.path.name.len))])
+        let source: ?c_table::SourceStamp = o.source
+        if source == null {
+            out->push(0)
+        } else {
+            out->push(1)
+            out->push(source.kind)
+            out->append(u64.to_little_endian(source.inode))
+            out->append(u64.to_little_endian(source.size))
+            out->append(u64.to_little_endian(source.mtime.low))
+            out->append(u32.to_little_endian(u32.wrap(source.mtime.high)))
+            out->append(u64.to_little_endian(source.ctime.low))
+            out->append(u32.to_little_endian(u32.wrap(source.ctime.high)))
+            let digest: ?[32]u8 = source.digest
+            if digest == null {
+                out->push(0)
+            } else {
+                out->push(1)
+                out->append(digest)
+            }
+        }
+        out->push(u8(o.directory_listing))
+        out->push(u8(o.fixed_path))
+    }
+    return out
+}
+
+struct Cursor {
+    at: usize = 0,
+    bad: bool = false,
+}
+
+fn (c: mut Cursor)->take(bytes: []u8, n: usize) []u8 in bytes {
+    if c.bad || n > bytes.len() - c.at {
+        c.bad = true
+        return bytes[..<0]
+    }
+    let out: []u8 = bytes[c.at..<(c.at + n)]
+    c.at += n
+    return out
+}
+
+fn (c: mut Cursor)->flag(bytes: []u8) bool {
+    let b: []u8 = c->take(bytes, 1)
+    if b.len() == 0 {
+        return false
+    }
+    if b[0] > 1 {
+        c.bad = true
+    }
+    return b[0] == 1
+}
+
+fn (c: mut Cursor)->dword(bytes: []u8) u32 {
+    let b: []u8 = c->take(bytes, 4)
+    if b.len() == 0 {
+        return 0
+    }
+    return u32.from_little_endian(b)
+}
+
+fn (c: mut Cursor)->qword(bytes: []u8) u64 {
+    let b: []u8 = c->take(bytes, 8)
+    if b.len() == 0 {
+        return 0
+    }
+    return u64.from_little_endian(b)
+}
+
+fn (c: mut Cursor)->time(bytes: []u8) c_table::Timestamp {
+    let low: u64 = c->qword(bytes)
+    return c_table::Timestamp{ low: low, high: i32.wrap(c->dword(bytes)) }
+}
+
+/// The record in `bytes`; null for one that is malformed, has bytes after it, or holds
+/// more observations than a read records.
+pub fn decode_manifest(bytes: own List<u8>) ?Manifest {
+    var c = Cursor{ .. }
+    var key = [32]u8.filled(0)
+    let k: []u8 = c->take(bytes, 32)
+    if c.bad {
+        return null
+    }
+    for i in 0..<32 {
+        key[i] = k[i]
+    }
+    let n = usize(c->dword(bytes))
+    // Each observation takes at least eight bytes.
+    if c.bad || n > MAX_INPUTS || n > (bytes.len() - c.at) / 8 {
+        return null
+    }
+    var observations = List<c_table::Observation>.new()
+    observations->reserve(n)
+    for _ in 0..<n {
+        let local: bool = c->flag(bytes)
+        let len = usize(c->dword(bytes))
+        let start: usize = c.at
+        c->take(bytes, len)
+        let source: ?c_table::SourceStamp
+        if c->flag(bytes) {
+            let kind: []u8 = c->take(bytes, 1)
+            let inode: u64 = c->qword(bytes)
+            let size: u64 = c->qword(bytes)
+            let mtime: c_table::Timestamp = c->time(bytes)
+            let ctime: c_table::Timestamp = c->time(bytes)
+            var digest: ?[32]u8 = null
+            if c->flag(bytes) {
+                let d: []u8 = c->take(bytes, 32)
+                if !c.bad {
+                    var hash = [32]u8.filled(0)
+                    for i in 0..<32 {
+                        hash[i] = d[i]
+                    }
+                    digest = hash
+                }
+            }
+            if c.bad || kind[0] > 10 {
+                return null
+            }
+            source = c_table::SourceStamp{
+                kind: kind[0],
+                inode: inode,
+                size: size,
+                mtime: mtime,
+                ctime: ctime,
+                digest: digest,
+            }
+        } else {
+            source = null
+        }
+        let listing: bool = c->flag(bytes)
+        let fixed: bool = c->flag(bytes)
+        if c.bad {
+            return null
+        }
+        observations->push(
+            c_table::Observation{
+                path: c_table::FilePath{
+                    local: local,
+                    name: c_table::Span{ start: u32(start), len: u32(len) },
+                },
+                source: source,
+                directory_listing: listing,
+                fixed_path: fixed,
+            },
+        )
+    }
+    if c.at != bytes.len() {
+        return null
+    }
+    return Manifest{ bytes: own bytes, table_key: key, observations: own observations }
+}

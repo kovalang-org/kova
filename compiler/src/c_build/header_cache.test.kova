@@ -1,0 +1,166 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::c_table
+import kova_selfhost::store
+
+fn linux_x86_64() c_table::Target {
+    return c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+}
+
+// An empty table: seven named runs, symbols, file paths and diagnostics.
+fn empty_table() List<u8> {
+    var bytes = List<u8>.from([75, 67, 82, 1, 0, 0])
+    bytes->append([40]u8.filled(0))
+    return bytes
+}
+
+fn fixture_key(byte: u8) store::Key {
+    return [32]u8.filled(byte)
+}
+
+test "a discovery record keeps its observations and refuses a malformed one" {
+    var names = List<u8>.from("include/a.h")
+    names->append("/usr/include/stdio.h")
+    var observations = List<c_table::Observation>.new()
+    observations->push(
+        c_table::Observation{
+            path: c_table::FilePath{ local: true, name: c_table::Span{ start: 0, len: 11 } },
+            source: c_table::SourceStamp{
+                kind: KIND_FILE,
+                inode: 7,
+                size: 12,
+                mtime: c_table::Timestamp{ low: 0xffff_ffff_ffff_fff0, high: -1 },
+                ctime: c_table::Timestamp{ low: 5, high: 0 },
+                digest: [32]u8.filled(9),
+            },
+            directory_listing: false,
+            fixed_path: true,
+        },
+    )
+    observations->push(
+        c_table::Observation{
+            path: c_table::FilePath{ local: false, name: c_table::Span{ start: 11, len: 20 } },
+            source: null,
+            directory_listing: false,
+            fixed_path: false,
+        },
+    )
+    let bytes: List<u8> = encode_manifest(fixture_key(3), names, observations)
+    let decoded: ?Manifest = decode_manifest(bytes.clone())
+    if decoded == null {
+        panic("a record that was written is refused")
+    }
+    testing::expect(decoded.table_key == fixture_key(3))
+    testing::expect(decoded.observations.len() == 2)
+    testing::expect(
+        encode_manifest(decoded.table_key, decoded.names(), decoded.observations) == bytes,
+    )
+    for i in 0..<bytes.len() {
+        testing::expect(decode_manifest(List<u8>.from(bytes[..<i])) == null)
+    }
+    var trailing: List<u8> = bytes.clone()
+    trailing->push(0)
+    testing::expect(decode_manifest(own trailing) == null)
+    var flag: List<u8> = bytes.clone()
+    flag[36] = 2
+    testing::expect(decode_manifest(own flag) == null)
+}
+
+fn (r: Reader).expect_load(table: []u8, hit: bool, io: std::Io) {
+    let record: store::Key = fixture_key(1)
+    let table_key: store::Key = fixture_key(2)
+    if r.store == null {
+        panic("no cache")
+    }
+    let s: store::Blobs = r.store
+    testing::expect(s.put(record, encode_manifest(table_key, [], []), null, io))
+    testing::expect(s.put(table_key, table, null, io))
+    let loaded: ?c_table::Table = r.load(record, "/nowhere", null, linux_x86_64(), io)
+    testing::expect((loaded != null) == hit)
+}
+
+test "a cached table of another version, cut short or of another target is refused" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let blobs: ?store::Blobs = store::Blobs.open(root, 1 << 30, io)
+    if blobs == null {
+        panic("no cache")
+    }
+    let r = Reader{ build: fixture_key(0), store: own blobs, inputs: Inputs{ .. }, .. }
+    let table: List<u8> = empty_table()
+    r.expect_load(table, true, io)
+    var version: List<u8> = table.clone()
+    version[3] = 2
+    r.expect_load(version, false, io)
+    r.expect_load(table[..<(table.len() - 1)], false, io)
+    var target: List<u8> = table.clone()
+    target[4] = 1
+    r.expect_load(target, false, io)
+    try fs::remove_tree(root, io)
+}
+
+test "a closure holds while its files and its missed candidates stay as observed" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let header = "${root}/c.h"
+    var out = try fs::FileWriter.open(header, fs::IfExists.Truncate, io)
+    try out->write("#define A 1\n", io)
+    let stamp: Stamp!StatError = stat_path(header)
+    if stamp.error != null {
+        panic("no stamp of a file just written")
+    }
+    let digest: store::Key!DigestError = file_digest(header, stamp)
+    if digest.error != null {
+        panic("no digest of a file just written")
+    }
+    testing::expect(digest == store::blake3("#define A 1\n"))
+    var names = List<u8>.from("c.h")
+    names->append("missing.h")
+    var source = c_table::SourceStamp{
+        kind: 0,
+        inode: 0,
+        size: 0,
+        mtime: c_table::Timestamp{ low: 0, high: 0 },
+        ctime: c_table::Timestamp{ low: 0, high: 0 },
+        digest: digest,
+    }
+    stamp.record(mut source)
+    var observations = List<c_table::Observation>.from([
+        c_table::Observation{
+            path: c_table::FilePath{ local: true, name: c_table::Span{ start: 0, len: 3 } },
+            source: source,
+            directory_listing: false,
+            fixed_path: false,
+        },
+        c_table::Observation{
+            path: c_table::FilePath{ local: true, name: c_table::Span{ start: 3, len: 9 } },
+            source: null,
+            directory_listing: false,
+            fixed_path: false,
+        },
+    ])
+    testing::expect(validate(root, names, mut observations, false))
+    // A file where the read missed one: the closure no longer holds.
+    var made = try fs::FileWriter.open("${root}/missing.h", fs::IfExists.Truncate, io)
+    try made->write("", io)
+    testing::expect(!validate(root, names, mut observations, false))
+    try fs::remove("${root}/missing.h", io)
+    // The same bytes under a new stamp hold only by content, which takes the new stamp.
+    var again = try fs::FileWriter.open(header, fs::IfExists.Truncate, io)
+    try again->write("#define A 1\n", io)
+    let before: c_table::SourceStamp = observations[0].source ?? source
+    if !validate(root, names, mut observations, false) {
+        testing::expect(validate(root, names, mut observations, true))
+        let after: c_table::SourceStamp = observations[0].source ?? source
+        testing::expect(
+            after.ctime.low != before.ctime.low
+            || after.inode != before.inode
+            || after.mtime.low != before.mtime.low,
+        )
+        testing::expect(validate(root, names, mut observations, false))
+    }
+    // Changed bytes hold neither way.
+    var changed = try fs::FileWriter.open(header, fs::IfExists.Truncate, io)
+    try changed->write("#define A 2\n", io)
+    testing::expect(!validate(root, names, mut observations, true))
+    try fs::remove_tree(root, io)
+}

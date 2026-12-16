@@ -152,3 +152,13 @@ int32_t kova_host_memory_file(const char *name);
 int32_t kova_host_write_at(int32_t fd, const uint8_t *data, size_t data_len, uint64_t offset);
 // Whether this process may execute `path` (access X_OK).
 bool kova_host_executable(const uint8_t *path, size_t path_len);
+
+// The host's target: bit 0 for arm64 (else x86-64), bit 1 for macOS (else Linux).
+int32_t kova_host_machine(void);
+// open(2) of `path` to read, close-on-exec: its descriptor, -errno.
+int32_t kova_host_open_read(const uint8_t *path, size_t path_len);
+// stat(2) of `path` through links, or fstat(2) of `fd` where it is 0 or more, into `out`'s seven
+// fields: the kind (0 block device, 1 character device, 2 directory, 3 pipe, 4 link, 5 file,
+// 6 socket, 7 whiteout, 10 other), the inode, the size, the modification time's seconds and
+// nanoseconds, then the status change time's. errno.
+int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len);

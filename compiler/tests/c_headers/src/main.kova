@@ -1,0 +1,721 @@
+//! Reads C headers the way a command does (`kova_selfhost::read_headers` through the header
+//! cache, `c_build::Reader`) and compares what it decides with the existing compiler: the
+//! declaration tables of a recorded check, byte for byte; the cache's hits and misses as
+//! the existing compiler traces them (`KOVA_TRACE_C_HEADER=1`) over the same edits; and the
+//! errors of C the header gives.
+
+import std
+import std::fs
+import std::path
+import std::stdout
+import kova_selfhost
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::seam
+import kova_selfhost::store
+import kova_selfhost::parser
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn run(args, io)
+    }
+}
+
+/// `c_headers wire DIR KSF`: reads the headers of the package `DIR` cold and warm and compares
+/// their tables with those of `KSF`, a recording of a command on `DIR`.
+/// `c_headers fail DIR OUTPUT`: reads the headers of `DIR` and compares their errors with
+/// those `OUTPUT`, the existing compiler's output on `DIR`, holds.
+/// `c_headers cache KOVA SCRATCH`: runs edits of small packages under `SCRATCH` with `KOVA`'s
+/// `check` and with the port, and compares each read's hit or miss and the errors.
+/// `c_headers receipt KOVA SCRATCH ...`: `cache`, then each comparison after it; fails if any
+/// row is unmatched.
+fn run(args: []String, io: std::Io) !std::IoError {
+    var unmatched: usize = 0
+    var at: usize = 0
+    let receipt: bool = args.len() >= 4 && args[1] == "receipt"
+    if receipt {
+        unmatched += try cache(args[2], args[3], io)
+        at = 4
+    } else if args.len() == 4 && args[1] == "cache" {
+        unmatched += try cache(args[2], args[3], io)
+        return
+    } else {
+        at = 1
+    }
+    let first: usize = at
+    for at + 2 < args.len() {
+        if args[at] == "wire" {
+            unmatched += try wire(args[at + 1], args[at + 2], io)
+        } else if args[at] == "fail" {
+            unmatched += try fail(args[at + 1], args[at + 2], io)
+        } else {
+            panic("usage: c_headers [receipt KOVA SCRATCH] (wire DIR KSF | fail DIR OUTPUT)..., or c_headers cache KOVA SCRATCH")
+        }
+        at += 3
+    }
+    if at != args.len() || (!receipt && at == first) {
+        panic("usage: c_headers [receipt KOVA SCRATCH] (wire DIR KSF | fail DIR OUTPUT)..., or c_headers cache KOVA SCRATCH")
+    }
+    if receipt && unmatched != 0 {
+        panic("${unmatched} rows unmatched")
+    }
+}
+
+fn load(p: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(p, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// Makes the directory `p` and those above it that are missing.
+fn mkdir_all(p: String, io: std::Io) !std::IoError {
+    if try fs::stat(p, io) != null {
+        return
+    }
+    let parent: String = path::dirname(p)
+    if parent != p {
+        try mkdir_all(parent, io)
+    }
+    let made: !std::IoError = fs::mkdir(p, io)
+    if made.error != null && made.error != std::IoError.AlreadyExists {
+        return made.error
+    }
+}
+
+fn put(p: String, text: String, io: std::Io) !std::IoError {
+    try mkdir_all(path::dirname(p), io)
+    var out = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try out->write(text, io)
+}
+
+/// Row tallies for one comparison.
+struct Tally {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+    first: ?String = null,
+}
+
+fn (t: mut Tally)->miss(what: String) {
+    t.unmatched += 1
+    if t.first == null {
+        t.first = what.clone()
+    }
+}
+
+fn (t: Tally).print(what: String, io: std::Io) !std::IoError {
+    var line = "${what}: ${t.expected} expected, ${t.matched} matched, ${t.skipped} skipped, ${t.unmatched} unmatched"
+    let first: ?String = t.first
+    if first != null {
+        line->append("; first unmatched: ${first}")
+    }
+    try stdout::print("${line}\n", io)
+}
+
+/// A package's units and package rows, selected and parsed as a command does.
+struct Selected {
+    units: List<checker::Unit>,
+    packages: package::Packages,
+}
+
+fn select(dir: String, io: std::Io) Selected!std::IoError {
+    var pins = package::Pins.new()
+    var diags = diag::DiagnosticList{ .. }
+    let local: package::Local = try package::selected_files(
+        dir,
+        package::Programs.All,
+        mut pins,
+        mut diags,
+        io,
+    )
+    var sources: kova_selfhost::Read = try kova_selfhost::read_sources(
+        dir,
+        local.files,
+        local,
+        [],
+        false,
+        io,
+    )
+    (own pins).finish(io)
+    let units: List<checker::Unit>!parser::Error = checker::read_units(
+        mut sources.sources,
+        checker::Reading{ .. },
+        mut diags,
+        io,
+    )
+    if units.error != null {
+        panic("a package of the receipt doesn't parse")
+    }
+    return Selected{ units: own units, packages: own sources.packages }
+}
+
+/// The port's reader with its cache in `dir`, for the environment `inputs`.
+fn reader(dir: String, inputs: own c_build::Inputs, io: std::Io) c_build::Reader!std::IoError {
+    try mkdir_all(dir, io)
+    let blobs: ?store::Blobs = store::Blobs.open(dir, 1 << 34, io)
+    if blobs == null {
+        panic("can't open the cache ${dir}")
+    }
+    return c_build::Reader{
+        build: store::blake3("c_headers receipt"),
+        store: own blobs,
+        inputs: own inputs,
+        ..
+    }
+}
+
+fn read(r: c_build::Reader, dir: String, io: std::Io) kova_selfhost::Headers!std::IoError {
+    var selected: Selected = try select(dir, io)
+    let headers: kova_selfhost::Headers!c_table::ReadError = kova_selfhost::read_headers(
+        r,
+        c_build::host_target(),
+        dir,
+        mut selected.units,
+        selected.packages,
+        false,
+        io,
+    )
+    if headers.error != null {
+        panic("the C reader failed on ${dir}")
+    }
+    return headers
+}
+
+/// A header row of a recording, as `driver.front_fixture.Header` writes it.
+struct HeaderRow {
+    prefix: List<u8>,
+    path: List<u8>,
+    shown: List<u8>,
+    dep: ?u32,
+    table: ?List<u8>,
+}
+
+fn header_row(f: seam::Fixture, i: usize) HeaderRow!seam::WireError {
+    let row: []u8 = try f.row(
+        seam::KSF_HEADERS,
+        checker::row_kind("driver.front_fixture.Header"),
+        i,
+    )
+    var c = seam::Cursor{ .. }
+    let prefix = List<u8>.from(try c->text(row))
+    let p = List<u8>.from(try c->text(row))
+    let shown = List<u8>.from(try c->text(row))
+    let dep: ?u32 = try c->maybe_u32(row)
+    let table: ?[]u8 = try c->maybe_text(row)
+    let kept: ?List<u8>
+    if table != null {
+        kept = List<u8>.from(table)
+    } else {
+        kept = null
+    }
+    if c.at != row.len() {
+        return seam::WireError.BadFixture
+    }
+    return HeaderRow{ prefix: own prefix, path: own p, shown: own shown, dep: dep, table: own kept }
+}
+
+/// Each header's table of a recorded command on `dir`, compared with the port's, read cold,
+/// then warm from its cache.
+fn wire(dir: String, ksf: String, io: std::Io) usize!std::IoError {
+    let opened: seam::Fixture!seam::WireError = seam::Fixture.open(try load(ksf, io), "KSF\x03")
+    if opened.error != null {
+        panic("invalid seam fixture ${ksf}")
+    }
+    let f: seam::Fixture = own opened
+    let scratch: String = try fs::mkdtemp(io)
+    let r: c_build::Reader = try reader("${scratch}/store", c_build::Inputs.from_process(io), io)
+    let cold: kova_selfhost::Headers = try read(r, dir, io)
+    let warm: kova_selfhost::Headers = try read(r, dir, io)
+    var rows = Tally{ .. }
+    let counted: usize!seam::WireError = f.rows(seam::KSF_HEADERS)
+    if counted.error != null {
+        panic("a fixture without header rows")
+    }
+    let count: usize = counted
+    for i in 0..<count {
+        rows.expected += 1
+        let read_row: HeaderRow!seam::WireError = header_row(f, i)
+        if read_row.error != null {
+            panic("a malformed header row")
+        }
+        let recorded: HeaderRow = own read_row
+        let prefix: []u8 = recorded.prefix
+        let recorded_path: []u8 = recorded.path
+        let shown: []u8 = recorded.shown
+        let dep: ?u32 = recorded.dep
+        let table: ?List<u8> = recorded.table
+        if i >= cold.headers.len() {
+            rows->miss("header ${i}: the port reads no such header")
+            continue
+        }
+        let h: kova_selfhost::Header = cold.headers[i]
+        if h.in_std {
+            // A module of std: its table is std's own, read from the installed std assets.
+            rows.skipped += 1
+            continue
+        }
+        let label = "header ${i} (${String.over(shown)})"
+        if h.prefix.bytes() != prefix || h.shown.bytes() != shown || h.dep != dep {
+            rows->miss("${label}: another package, name or dependency")
+            continue
+        }
+        if path::basename(String.over(recorded_path)) != path::basename(h.path) {
+            rows->miss("${label}: another file name")
+            continue
+        }
+        let mine: ?c_table::Table = h.table
+        let theirs: ?List<u8> = table
+        if (mine == null) != (theirs == null) {
+            rows->miss("${label}: read by one only")
+            continue
+        }
+        if mine == null {
+            rows.matched += 1
+            continue
+        }
+        if theirs == null {
+            continue
+        }
+        if mine.table_bytes() != theirs {
+            rows->miss("${label}: another table")
+            continue
+        }
+        let again: ?c_table::Table = warm.headers[i].table
+        if h.hit || !warm.headers[i].hit || again == null || again.table_bytes() != theirs {
+            rows->miss("${label}: not a cold miss then a warm hit of the same table")
+            continue
+        }
+        rows.matched += 1
+    }
+    if cold.headers.len() > count {
+        rows.expected += cold.headers.len() - count
+        rows->miss("the port reads ${cold.headers.len() - count} headers more")
+        rows.unmatched += cold.headers.len() - count - 1
+    }
+    try rows.print("wire ${dir}", io)
+    if fs::remove_tree(scratch, io).error != null {}
+    return rows.unmatched
+}
+
+fn first_line(text: String) String in text {
+    let end: ?usize = text.index_of("\n")
+    if end == null {
+        return text
+    }
+    return text[..<end]
+}
+
+/// One diagnostic's block as the renderer writes it, before the blank line after it.
+fn block(d: kova_selfhost::Cdiagnostic) String {
+    var w = ""
+    diag::render_one(mut w, d.diagnostic, d.line)
+    return w.trim_end().clone()
+}
+
+/// The blocks of `output` whose diagnostic is one of the C input's (`c-header`, `c-left-out`).
+fn c_blocks(output: String) List<String> {
+    var out = List<String>.new()
+    var current = ""
+    var taking = false
+    for line in output.split("\n") {
+        if line.len() == 0 {
+            if taking {
+                out->push(current.trim_end().clone())
+            }
+            current = ""
+            taking = false
+            continue
+        }
+        if current.len() == 0 {
+            taking = line.contains(": error[c-header]: ") || line.contains(": error[c-left-out]: ")
+        }
+        current->append(line)
+        current->append("\n")
+    }
+    if taking {
+        out->push(current.trim_end().clone())
+    }
+    return out
+}
+
+/// Compares the port's C diagnostics, rendered, with the C input's blocks of `output`.
+fn compare_blocks(
+    mine: []kova_selfhost::Cdiagnostic,
+    output: String,
+    rows: mut Tally,
+    label: String,
+) {
+    let theirs: List<String> = c_blocks(output)
+    var used = List<bool>.filled(theirs.len(), false)
+    rows.expected += theirs.len()
+    for d in mine {
+        let b: String = block(d)
+        var found = false
+        for i, t in theirs {
+            if !used[i] && t == b {
+                used[i] = true
+                found = true
+                break
+            }
+        }
+        if found {
+            rows.matched += 1
+        } else {
+            rows->miss("${label}: the port's ${first_line(b)}")
+        }
+    }
+    for i, t in theirs {
+        if !used[i] {
+            rows->miss("${label}: the reference's ${first_line(t)}")
+        }
+    }
+}
+
+fn fail(dir: String, output: String, io: std::Io) usize!std::IoError {
+    let scratch: String = try fs::mkdtemp(io)
+    let r: c_build::Reader = try reader("${scratch}/store", c_build::Inputs.from_process(io), io)
+    let headers: kova_selfhost::Headers = try read(r, dir, io)
+    var rows = Tally{ .. }
+    compare_blocks(headers.diagnostics, try load(output, io), mut rows, dir)
+    try rows.print("fail ${dir}", io)
+    if fs::remove_tree(scratch, io).error != null {}
+    return rows.unmatched
+}
+
+// Edits of small packages. Each step's reads run with the existing compiler's `check`, then
+// with the port, each with a cache of its own per scenario.
+
+/// A step: files written (`path`, then its text; an empty text removes it), then the
+/// environment's `CPATH` and `SOURCE_DATE_EPOCH`, then the packages read.
+struct Step {
+    writes: List<String> = List<String>.new(),
+    cpath: ?String = null,
+    epoch: ?String = null,
+    corrupt: Corrupt = Corrupt.Keep,
+    reads: List<String> = List<String>.new(),
+}
+
+fn package_files(name: String, uses: []String) List<String> {
+    var body = "import c\n\nfn main() {\n"
+    for u in uses {
+        body->append("    if c::${u} == 0 {\n        return\n    }\n")
+    }
+    body->append("}\n")
+    return List<String>.from([
+        "kova.toml",
+        "name = \"${name}\"\nversion = \"0.1.0\"\n",
+        "src/main.kova",
+        own body,
+    ])
+}
+
+fn under(dir: String, files: []String) List<String> {
+    var out = List<String>.new()
+    var i: usize = 0
+    for i + 1 < files.len() {
+        out->push("${dir}/${files[i]}")
+        out->push(files[i + 1].clone())
+        i += 2
+    }
+    return out
+}
+
+fn step(writes: own List<String>, reads: []String) Step {
+    return Step{ writes: own writes, reads: reads.clone(), .. }
+}
+
+/// The scenarios, each a name and its steps, in `root`.
+fn scenarios(root: String) List<Scenario> {
+    var out = List<Scenario>.new()
+
+    // A warm read, a checkout moved elsewhere, an optional header added then changed, and
+    // other names asked for.
+    let nested: String = "#if __has_include(\"optional.h\")\n#include \"optional.h\"\n#else\n#define NUMBER 17\n#endif\nstruct node { int value; };\n"
+    var moved = Scenario{ name: "relocation", .. }
+    var both = List<String>.new()
+    for checkout in ["first", "second"] {
+        let d = "${root}/relocation/${checkout}"
+        both->append(under(d, package_files("moved", ["NUMBER", "OTHER"])))
+        both->append(
+            under(
+                d,
+                [
+                    "c.h",
+                    "#include \"include/nested.h\"\n#define OTHER 23\n",
+                    "include/nested.h",
+                    nested,
+                ],
+            ),
+        )
+    }
+    let first = "${root}/relocation/first"
+    let second = "${root}/relocation/second"
+    moved.steps->push(step(own both, [first]))
+    moved.steps->push(step(List<String>.new(), [first, second]))
+    moved.steps->push(step(under(second, ["include/optional.h", "#define NUMBER 31\n"]), [second]))
+    moved.steps->push(step(under(second, ["include/optional.h", "#define NUMBER 41\n"]), [second]))
+    moved.steps->push(step(under(second, package_files("moved", ["OTHER"])), [second, second]))
+    out->push(own moved)
+
+    // Search paths ahead of the system's, and the time of preprocessing.
+    let sp = "${root}/search"
+    var search = Scenario{ name: "search paths", .. }
+    var files: List<String> = under("${sp}/app", package_files("search", ["NUMBER", "DATE"]))
+    files->append(
+        under(
+            sp,
+            [
+                "app/c.h",
+                "#include <item.h>\n#define DATE __DATE__\n",
+                "later/item.h",
+                "#define NUMBER 11\n",
+                "earlier/.keep",
+                "",
+            ],
+        ),
+    )
+    var s1: Step = step(own files, ["${sp}/app", "${sp}/app"])
+    s1.cpath = "${sp}/earlier:${sp}/later"
+    search.steps->push(own s1)
+    var s2: Step = step(List<String>.new(), ["${sp}/app", "${sp}/app"])
+    s2.cpath = "${sp}/earlier:${sp}/later"
+    s2.epoch = "0"
+    search.steps->push(own s2)
+    var s3: Step = step(under(sp, ["earlier/item.h", "#define NUMBER 25\n"]), ["${sp}/app"])
+    s3.cpath = "${sp}/earlier:${sp}/later"
+    s3.epoch = "0"
+    search.steps->push(own s3)
+    var s4: Step = step(List<String>.new(), ["${sp}/app", "${sp}/app"])
+    s4.cpath = "${sp}/later"
+    s4.epoch = "0"
+    search.steps->push(own s4)
+    out->push(own search)
+
+    // A search from the header's own directory onward is cached at its own path only.
+    var next = Scenario{ name: "include next", .. }
+    for checkout in ["first", "second"] {
+        let d = "${root}/next/${checkout}"
+        var f: List<String> = under(d, package_files("next", ["NUMBER"]))
+        f->append(
+            under(
+                d,
+                [
+                    "c.h",
+                    "#include \"nested.h\"\n",
+                    "nested.h",
+                    "#if __has_include_next(<kova_nonexistent_header.h>)\n#define NUMBER 1\n#else\n#define NUMBER 2\n#endif\n",
+                ],
+            ),
+        )
+        next.steps->push(step(own f, [d, d]))
+    }
+    out->push(own next)
+
+    // The names' order, which the reader's aliases keep.
+    let ad = "${root}/alias"
+    var alias = Scenario{ name: "alias order", .. }
+    var a1: List<String> = under(ad, package_files("alias", ["A", "B"]))
+    a1->append(under(ad, ["c.h", "int original(void);\n#define A original\n#define B original\n"]))
+    alias.steps->push(step(own a1, [ad]))
+    alias.steps->push(step(under(ad, package_files("alias", ["B", "A"])), [ad, ad]))
+    // The same bytes under a new stamp.
+    alias.steps->push(
+        step(
+            under(ad, ["c.h", "int original(void);\n#define A original\n#define B original\n"]),
+            [ad, ad],
+        ),
+    )
+    out->push(own alias)
+
+    // A cached table cut short, or of another version, is refused: the header is read again.
+    let rd = "${root}/refused"
+    var refused = Scenario{ name: "refused tables", .. }
+    var r1: List<String> = under(rd, package_files("refused", ["NUMBER"]))
+    r1->append(under(rd, ["c.h", "#define NUMBER 5\n"]))
+    refused.steps->push(step(own r1, [rd, rd]))
+    var r2: Step = step(List<String>.new(), [rd, rd])
+    r2.corrupt = Corrupt.Truncate
+    refused.steps->push(own r2)
+    var r3: Step = step(List<String>.new(), [rd, rd])
+    r3.corrupt = Corrupt.Version
+    refused.steps->push(own r3)
+    out->push(own refused)
+
+    // A system header that isn't there: an error, and nothing cached.
+    let md = "${root}/missing"
+    var missing = Scenario{ name: "missing include", .. }
+    var m1: List<String> = under(md, package_files("missing", ["fine"]))
+    m1->append(under(md, ["c.h", "#include <kova_no_such_header.h>\nint fine(void);\n"]))
+    missing.steps->push(step(own m1, [md, md]))
+    out->push(own missing)
+    return out
+}
+
+/// How a step changes the cached tables of both caches before it reads.
+enum Corrupt implements std::Equality {
+    Keep,
+    /// Each table blob loses its last byte.
+    Truncate,
+    /// Each table blob says another version of the table's encoding.
+    Version,
+}
+
+struct Scenario {
+    name: String,
+    steps: List<Step> = List<Step>.new(),
+}
+
+/// A table blob of either cache: past the 41 bytes of the store's framing, the table's `KCR`
+/// and its version.
+fn corrupt(dir: String, how: Corrupt, io: std::Io) usize!std::IoError {
+    var changed: usize = 0
+    var walk = try fs::Walk.open(dir, io)
+    for {
+        let next: ?fs::WalkEntry = try walk->next(io)
+        if next == null {
+            break
+        }
+        if next.kind != fs::Kind.File {
+            continue
+        }
+        let text: String = try load(next.path, io)
+        var bytes = List<u8>.from(text)
+        if bytes.len() < 45 || bytes[41..<45] != "KCR\x01".bytes() {
+            continue
+        }
+        if how == Corrupt.Truncate {
+            bytes->keep_first(bytes.len() - 1)
+        } else {
+            bytes[44] = 2
+        }
+        var out = try fs::FileWriter.open(next.path, fs::IfExists.Truncate, io)
+        try out->write(String.over(bytes), io)
+        changed += 1
+    }
+    return changed
+}
+
+/// This process's environment without what a C read or the cache takes from it, then `set`.
+fn environment(set: []String) List<String> {
+    var out = List<String>.new()
+    let all: List<String> = host::environment()
+    for entry in all {
+        let cut: ?std::Cut = entry.cut("=")
+        if cut != null {
+            let name: String = cut.before
+            if (
+                name == "CPATH"
+                || name == "C_INCLUDE_PATH"
+                || name == "SOURCE_DATE_EPOCH"
+                || name == "XDG_CACHE_HOME"
+                || name == "KOVA_TRACE_C_HEADER"
+                || name == "KOVA_CACHE"
+            ) {
+                continue
+            }
+        }
+        out->push(entry.clone())
+    }
+    for s in set {
+        out->push(s.clone())
+    }
+    return out
+}
+
+fn cache(kova: String, scratch: String, io: std::Io) usize!std::IoError {
+    let root = "${scratch}/cache"
+    if fs::remove_tree(root, io).error != null {}
+    var total: usize = 0
+    let all: List<Scenario> = scenarios(root)
+    for k, sc in all {
+        let zig_cache = "${root}/zig-cache/${k}"
+        let port_store = "${root}/port-store/${k}"
+        try mkdir_all(zig_cache, io)
+        var reads = Tally{ .. }
+        var seen = ""
+        var errors = Tally{ .. }
+        for st in sc.steps {
+            var i: usize = 0
+            for i + 1 < st.writes.len() {
+                try put(st.writes[i], st.writes[i + 1], io)
+                i += 2
+            }
+            if st.corrupt != Corrupt.Keep {
+                let theirs: usize = try corrupt(zig_cache, st.corrupt, io)
+                let mine: usize = try corrupt(port_store, st.corrupt, io)
+                if theirs == 0 || mine == 0 {
+                    reads->miss("${sc.name}: no cached table to change (${theirs} and ${mine})")
+                }
+            }
+            var set = List<String>.from(["XDG_CACHE_HOME=${zig_cache}", "KOVA_TRACE_C_HEADER=1"])
+            var inputs = c_build::Inputs{ .. }
+            let cpath: ?String = st.cpath
+            if cpath != null {
+                set->push("CPATH=${cpath}")
+                inputs.cpath = cpath.clone()
+            }
+            let epoch: ?String = st.epoch
+            if epoch != null {
+                set->push("SOURCE_DATE_EPOCH=${epoch}")
+                inputs.source_date_epoch = epoch.clone()
+            }
+            let env: List<String> = environment(set)
+            for d in st.reads {
+                let ran: host::RunResult!host::RunError = host::run(
+                    [kova, "check", d],
+                    host::RunOptions{ env: env.clone(), .. },
+                )
+                if ran.error != null {
+                    panic("can't run ${kova}")
+                }
+                let stderr_text = String.over(ran.stderr)
+                var theirs = List<String>.new()
+                for line in stderr_text.split("\n") {
+                    if line.starts_with("c.h table ") {
+                        theirs->push(line.clone())
+                    }
+                }
+                let r: c_build::Reader = try reader(port_store, inputs.clone(), io)
+                let headers: kova_selfhost::Headers = try read(r, d, io)
+                var mine = List<String>.new()
+                for h in headers.headers {
+                    if h.table == null {
+                        continue
+                    }
+                    if h.hit {
+                        mine->push("c.h table hit: ${h.path}")
+                    } else {
+                        mine->push("c.h table miss (Aro): ${h.path}")
+                    }
+                }
+                reads.expected += theirs.len()
+                for j, line in theirs {
+                    if line.starts_with("c.h table hit: ") {
+                        seen->append(" hit")
+                    } else {
+                        seen->append(" miss")
+                    }
+                    if j < mine.len() && mine[j] == line {
+                        reads.matched += 1
+                    } else {
+                        reads->miss("${sc.name}: ${line}")
+                    }
+                }
+                if mine.len() > theirs.len() {
+                    reads->miss("${sc.name}: the port read ${mine.len() - theirs.len()} more")
+                }
+                let output = "${String.over(ran.stdout)}\n${stderr_text}"
+                compare_blocks(headers.diagnostics, output, mut errors, sc.name)
+            }
+        }
+        try reads.print("cache ${sc.name}: reads (${seen.trim_start()})", io)
+        try errors.print("cache ${sc.name}: C errors", io)
+        total += reads.unmatched + errors.unmatched
+    }
+    if fs::remove_tree(root, io).error != null {}
+    return total
+}

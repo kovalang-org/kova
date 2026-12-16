@@ -1191,3 +1191,71 @@ bool kova_host_executable(const uint8_t *path, size_t path_len) {
     free(z);
     return ok;
 }
+
+int32_t kova_host_machine(void) {
+#if defined(__aarch64__)
+    const int32_t arch = 1;
+#else
+    const int32_t arch = 0;
+#endif
+#ifdef __APPLE__
+    return arch | 2;
+#else
+    return arch;
+#endif
+}
+
+int32_t kova_host_open_read(const uint8_t *path, size_t path_len) {
+    char *z = strndup((const char *)path, path_len);
+    if (z == NULL) return -ENOMEM;
+    int fd;
+    do fd = open(z, O_RDONLY | O_CLOEXEC);
+    while (fd < 0 && errno == EINTR);
+    const int err = errno;
+    free(z);
+    return fd < 0 ? -err : fd;
+}
+
+int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len) {
+    if (out_len < 7) return EINVAL;
+    struct stat st;
+    if (fd >= 0) {
+        if (fstat(fd, &st) != 0) return errno;
+    } else {
+        if (memchr(path, 0, path_len) != NULL) return EINVAL;
+        char *z = strndup((const char *)path, path_len);
+        if (z == NULL) return ENOMEM;
+        const int r = stat(z, &st);
+        const int err = errno;
+        free(z);
+        if (r != 0) return err;
+    }
+    int64_t kind = 10;
+    switch (st.st_mode & S_IFMT) {
+    case S_IFBLK: kind = 0; break;
+    case S_IFCHR: kind = 1; break;
+    case S_IFDIR: kind = 2; break;
+    case S_IFIFO: kind = 3; break;
+    case S_IFLNK: kind = 4; break;
+    case S_IFREG: kind = 5; break;
+    case S_IFSOCK: kind = 6; break;
+#ifdef S_IFWHT
+    case S_IFWHT: kind = 7; break;
+#endif
+    }
+    out[0] = kind;
+    out[1] = (int64_t)st.st_ino;
+    out[2] = (int64_t)st.st_size;
+#ifdef __APPLE__
+    out[3] = (int64_t)st.st_mtimespec.tv_sec;
+    out[4] = (int64_t)st.st_mtimespec.tv_nsec;
+    out[5] = (int64_t)st.st_ctimespec.tv_sec;
+    out[6] = (int64_t)st.st_ctimespec.tv_nsec;
+#else
+    out[3] = (int64_t)st.st_mtim.tv_sec;
+    out[4] = (int64_t)st.st_mtim.tv_nsec;
+    out[5] = (int64_t)st.st_ctim.tv_sec;
+    out[6] = (int64_t)st.st_ctim.tv_nsec;
+#endif
+    return 0;
+}

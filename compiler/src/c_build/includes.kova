@@ -1,0 +1,100 @@
+//! The preprocessing inputs of a C header read: the environment it reads and the system
+//! include directories for its target.
+
+import c
+import std
+import std::env
+import std::fs
+import std::path
+import kova_selfhost::c_table
+import kova_selfhost::host
+import kova_selfhost::target
+
+/// What a C read takes from the environment.
+pub struct Inputs {
+    pub cpath: ?String = null,
+    pub c_include_path: ?String = null,
+    pub source_date_epoch: ?String = null,
+    /// macOS: the SDK whose headers are the C library's.
+    pub sdkroot: ?String = null,
+}
+
+/// The inputs as this process's environment gives them.
+pub fn Inputs.from_process(io: std::Io) Inputs {
+    return Inputs{
+        cpath: env::get("CPATH", io),
+        c_include_path: env::get("C_INCLUDE_PATH", io),
+        source_date_epoch: env::get("SOURCE_DATE_EPOCH", io),
+        sdkroot: env::get("SDKROOT", io),
+    }
+}
+
+/// The machine this process runs on.
+#c(never_blocks)
+pub fn host_target() c_table::Target {
+    let bits: i32 = c::kova_host_machine()
+    let arch: c_table::Arch
+    if (bits & 1) != 0 {
+        arch = c_table::Arch.Arm64
+    } else {
+        arch = c_table::Arch.X8664
+    }
+    let os: c_table::Os
+    if (bits & 2) != 0 {
+        os = c_table::Os.Macos
+    } else {
+        os = c_table::Os.Linux
+    }
+    return c_table::Target{ arch: arch, os: os }
+}
+
+/// How a header is read for `t`: on the host, as its C compiler reads it, with the host's
+/// include directories; for another Linux, with the C library headers of the bundle its
+/// executables link, installed beside `kova`; for another system, with the reader's builtin
+/// headers alone, as the machine has none of its own (a `c.h` that includes one is then
+/// left out of a check, `c_input`'s `headerless`).
+pub fn system_includes(t: c_table::Target, inputs: Inputs, io: std::Io) List<String> {
+    var out = List<String>.new()
+    if t == host_target() {
+        if t.os == c_table::Os.Macos {
+            // The SDK `SDKROOT` names. Finding the selected SDK without it (`xcrun`) is the
+            // host's and isn't ported: a header then finds no C library headers.
+            let sdk: ?String = inputs.sdkroot
+            if sdk != null && path::is_absolute(sdk) {
+                out->push(joined(sdk, "usr/include"))
+            }
+            return out
+        }
+        out->push("/usr/local/include")
+        out->push("/usr/include/${arch_of(t).triple()}-linux-gnu")
+        out->push("/usr/include")
+        return out
+    }
+    if t.os != c_table::Os.Linux {
+        return out
+    }
+    let exe: ?String!std::IoError = fs::realpath(host::self_path(), io)
+    if exe.error != null || exe == null {
+        return out
+    }
+    let bin: String = path::dirname(exe)
+    for rel in host::linux_includes(arch_of(t)) {
+        out->push(joined(bin, rel))
+    }
+    return out
+}
+
+fn arch_of(t: c_table::Target) target::Arch {
+    if t.arch == c_table::Arch.Arm64 {
+        return target::Arch.Arm64
+    }
+    return target::Arch.X8664
+}
+
+/// `dir` then `name`, one `/` between them.
+fn joined(dir: String, name: String) String {
+    if dir.ends_with("/") {
+        return "${dir}${name}"
+    }
+    return "${dir}/${name}"
+}

@@ -1,0 +1,105 @@
+//! A cached C read holds while the files the reader observed are unchanged and the earlier
+//! include candidates it missed are still absent. An observation's path is relative to the
+//! header's directory where it is under it, so a closure recorded in one checkout can be
+//! checked in another.
+
+import kova_selfhost::c_table
+import kova_selfhost::store
+
+/// Whether `path` is `root` or below it.
+pub fn is_within(root: []u8, path: []u8) bool {
+    return root == path || suffix(root, path) != null
+}
+
+fn suffix(root: []u8, path: []u8) ?[]u8 in path {
+    if path.len() < root.len() || path[..<root.len()] != root {
+        return null
+    }
+    let tail: []u8 = path[root.len()..]
+    if root.len() > 0 && root[root.len() - 1] == '/' {
+        return tail
+    }
+    if tail.len() == 0 || tail[0] != '/' {
+        return null
+    }
+    return tail[1..]
+}
+
+/// `path` as a closure records it: its name under `root`, or itself.
+pub fn local_name(root: []u8, path: []u8) ?[]u8 in path {
+    return suffix(root, path)
+}
+
+/// The path an observation names: under `root` where it is local. Null for a name with a
+/// NUL, which no file has.
+pub fn expand(root: []u8, local: bool, name: []u8) ?List<u8> {
+    for b in name {
+        if b == 0 {
+            return null
+        }
+    }
+    var out = List<u8>.new()
+    if local {
+        out->append(root)
+        if root.len() == 0 || root[root.len() - 1] != '/' {
+            out->push('/')
+        }
+    }
+    out->append(name)
+    return out
+}
+
+/// Whether the observations, their names in `names`, still hold for a header in `root`. A
+/// missing file holds where the read missed it too. With `check_content` (another checkout,
+/// or a stamp that changed), a local file proves its bytes against the recorded digest, and
+/// takes its new stamp; an absolute path into `root` doesn't hold, as another checkout's
+/// file would stand in for it. Without, any changed stamp fails.
+pub fn validate(
+    root: []u8,
+    names: []u8,
+    observations: mut []c_table::Observation,
+    check_content: bool,
+) bool {
+    for o in mut observations {
+        let start = usize(o.path.name.start)
+        let name: []u8 = names[start..<(start + usize(o.path.name.len))]
+        let expanded: ?List<u8> = expand(root, o.path.local, name)
+        if expanded == null {
+            return false
+        }
+        let path: List<u8> = own expanded
+        if check_content && !o.path.local && is_within(root, path) {
+            return false
+        }
+        let st: Stamp!StatError = stat_path(path)
+        if st.error != null {
+            if st.error == StatError.Missing && o.source == null {
+                continue
+            }
+            return false
+        }
+        let recorded: ?c_table::SourceStamp = o.source
+        if recorded == null {
+            return false
+        }
+        let full: Stamp = st
+        var stamp: Stamp = full.observed()
+        if o.directory_listing {
+            stamp = full
+        }
+        if (check_content && o.path.local) || stamp != Stamp.recorded(recorded) {
+            if !check_content {
+                return false
+            }
+            let digest: store::Key!DigestError = file_digest(path, stamp)
+            let want: ?[32]u8 = recorded.digest
+            if digest.error != null || want == null || digest != want {
+                return false
+            }
+            var refreshed: c_table::SourceStamp = recorded
+            stamp.record(mut refreshed)
+            o.source = refreshed
+        }
+    }
+    return true
+}

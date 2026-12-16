@@ -1,0 +1,550 @@
+//! The C input of a command: the `c.h` of each package a file of which imports `c`, read for
+//! the macros its files name after `c::`, with the C front end's errors and the files the
+//! header includes that the package as a dependency doesn't hold. A package no file imports
+//! `c` in reads nothing, so a program with no C pays nothing.
+
+import std
+import std::fs
+import std::path
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::package
+
+/// A `c.h` the command reads, in the order the units first import it (`checker::attach_headers`).
+pub struct Header {
+    /// Its package's name, or for a module of std, the module's path.
+    pub prefix: String,
+    /// Where it is, every link resolved where it exists; empty for a module of std, whose
+    /// declarations are std's own tables.
+    pub path: String = "",
+    /// As messages name it: `c.h`, or a dependency's `json@1.2.0/c.h`.
+    pub shown: String = "",
+    /// The dependency's package row; null for the package being built.
+    pub dep: ?u32 = null,
+    pub in_std: bool = false,
+    /// Its declarations; null where there is no `c.h`, or for a module of std.
+    pub table: ?c_table::Table = null,
+    /// The cache had its table.
+    pub hit: bool = false,
+}
+
+/// An error of C, which a C file and line show: its line's text is the C file's, not a
+/// source's of the command.
+pub struct Cdiagnostic {
+    pub diagnostic: diag::Diagnostic,
+    pub line: String,
+}
+
+/// A `c.h` read for a target other than the host that includes a system header the machine
+/// has none of for that target: `include`, as the error named it.
+pub struct Headerless {
+    pub header: u32,
+    pub include: String,
+}
+
+pub struct Headers {
+    pub headers: List<Header> = List<Header>.new(),
+    pub diagnostics: List<Cdiagnostic> = List<Cdiagnostic>.new(),
+    pub skipped: List<Headerless> = List<Headerless>.new(),
+}
+
+/// Reads the `c.h` of each package a unit imports `c` in, and numbers each unit's header
+/// (`Unit.header`). `dir` is the directory of the package being built. A C error is reported
+/// as the C front end gives it, at its file and line. With `skip`, for a check, a `c.h` read for
+/// another target than the host that includes a system header not found is no error, as the
+/// machine has none of that target's: it is in `skipped`, for `headerless` to leave its
+/// modules out. On the host such a header is an error.
+pub fn read_headers(
+    reader: c_build::Reader,
+    t: c_table::Target,
+    dir: String,
+    units: mut List<checker::Unit>,
+    packages: package::Packages,
+    skip: bool,
+    io: std::Io,
+) Headers!c_table::ReadError {
+    var out = Headers{ .. }
+    let count: usize = checker::attach_headers(mut units)
+    for k in 0..<count {
+        for u in units {
+            if u.header != u32(k) {
+                continue
+            }
+            if u.src.in_std {
+                out.headers->push(Header{ prefix: u.src.module.clone(), in_std: true, .. })
+                break
+            }
+            let p: ?package::Package = packages.get(u.src.package)
+            if p == null {
+                panic("a unit outside std without a package row")
+            }
+            let rel: String
+            if p.dir.len() > 0 {
+                rel = joined(p.dir, "c.h")
+            } else {
+                rel = joined(dir, "c.h")
+            }
+            let real: ?String!std::IoError = fs::realpath(rel, io)
+            var header = Header{ prefix: p.name.clone(), path: rel.clone(), shown: "c.h", .. }
+            if real.error == null && real != null {
+                header.path = own real
+            }
+            if p.dep {
+                header.shown = "${p.name}@${p.version}/c.h"
+                header.dep = u.src.package
+            }
+            out.headers->push(own header)
+            break
+        }
+    }
+    let host: c_table::Target = c_build::host_target()
+    for k in 0..<out.headers.len() {
+        if out.headers[k].in_std {
+            continue
+        }
+        let found: ?fs::Stat!std::IoError = fs::stat(out.headers[k].path, io)
+        if found.error != null || found == null || found.kind == fs::Kind.Dir {
+            continue
+        }
+        // The names after `c::`, in every file that imports this `c`.
+        var names = List<String>.new()
+        for u in units {
+            if u.header != u32(k) {
+                continue
+            }
+            var spans = List<[2]u32>.new()
+            lexer::c_names(u.src.text, mut spans)
+            for s in spans {
+                names->push(u.src.text[usize(s[0])..<usize(s[1])].clone())
+            }
+        }
+        let read: c_build::HeaderRead = try reader.read(t, out.headers[k].path, null, names, io)
+        out.headers[k].hit = read.hit
+        let table: c_table::Table = own read.table
+        if skip && t != host {
+            let include: ?String = missing_system_header(table)
+            if include != null {
+                out.skipped->push(Headerless{ header: u32(k), include: own include })
+                out.headers[k].table = own table
+                continue
+            }
+        }
+        out.headers[k].report_errors(table, host, mut out.diagnostics)
+        let p: ?package::Package = packages.get(unit_package(units, k))
+        if p != null && !p.dep {
+            out.headers[k].report_left_out(table, p, mut out.diagnostics, io)
+        }
+        out.headers[k].table = own table
+    }
+    return out
+}
+
+fn unit_package(units: []checker::Unit, k: usize) ?u32 {
+    for u in units {
+        if u.header == u32(k) {
+            return u.src.package
+        }
+    }
+    return null
+}
+
+/// `dir` then `name`, one `/` between them.
+fn joined(dir: String, name: String) String {
+    if dir.ends_with("/") {
+        return "${dir}${name}"
+    }
+    return "${dir}/${name}"
+}
+
+/// The system header the table's errors say was not found, as `#include <name>` names it.
+pub fn missing_system_header(t: c_table::Table) ?String {
+    let suffix: String = "' not found"
+    for e in t.errors() {
+        let message = String.over(t.bytes(e.message))
+        let text = String.over(t.bytes(e.at.text))
+        if message.len() <= suffix.len() + 1 || message[0] != '\'' || !message.ends_with(suffix) {
+            continue
+        }
+        if e.at.col == 0 || usize(e.at.col) > text.len() || text[usize(e.at.col) - 1] != '<' {
+            continue
+        }
+        return message[1..<(message.len() - suffix.len())].clone()
+    }
+    return null
+}
+
+/// `file`, a path the C front end or the C compiler names, as messages name it: a file of the
+/// package whose `c.h` is at `header` by its path from the package's directory, after a
+/// dependency's `json@1.2.0/`; any other as it is.
+pub fn shown_file(header: String, shown: String, file: String) String {
+    let dir: String = path::dirname(header)
+    let as_: String = shown[..<(shown.len() - "c.h".len())]
+    if file.len() <= dir.len() || !file.starts_with(dir) || file[dir.len()] != '/' {
+        return file.clone()
+    }
+    return "${as_}${file[(dir.len() + 1)..]}"
+}
+
+fn (h: Header).report_errors(t: c_table::Table, host: c_table::Target, out: mut List<Cdiagnostic>) {
+    // On macOS the C library's headers are the SDK's, which Apple's Command Line Tools hold.
+    let sdk: String
+    if host.os == c_table::Os.Macos {
+        sdk = " (the C library's are the macOS SDK's: `xcode-select --install`, or `SDKROOT` set to one)"
+    } else {
+        sdk = ""
+    }
+    for e in t.errors() {
+        let message = String.over(t.bytes(e.message)).clone()
+        let fix: String
+        if message.ends_with("not found") {
+            fix = "install the headers of the library it names${sdk}, or correct the name in `${h.shown}`"
+        } else {
+            fix = "correct the C at this line: `${h.shown}` is read as the C compiler reads it"
+        }
+        let file = String.from(t.path_bytes(e.at.file))
+        out->push(
+            Cdiagnostic{
+                diagnostic: diag::Diagnostic{
+                    name: "c-header",
+                    file: shown_file(h.path, h.shown, file),
+                    line: e.at.line,
+                    col: e.at.col,
+                    message: own message,
+                    fix: own fix,
+                    ..
+                },
+                line: String.over(t.bytes(e.at.text)).clone(),
+            },
+        )
+    }
+}
+
+/// Reports each file of the package being built that `c.h` includes and its dependents won't
+/// have: at the `#include` of it by a name in quotes, else at `c.h`'s first line.
+fn (h: Header).report_left_out(
+    t: c_table::Table,
+    p: package::Package,
+    out: mut List<Cdiagnostic>,
+    io: std::Io,
+) {
+    let dir: String = path::dirname(h.path)
+    var files = List<String>.new()
+    for f in t.files() {
+        files->push(String.from(t.path_bytes(f)))
+    }
+    var sources = List<String>.new()
+    for s in p.c.sources {
+        sources->push(s.value.clone())
+    }
+    for i in 1..<files.len() {
+        let left: ?LeftOut = left_out(sources, dir, files[i], io)
+        if left == null {
+            continue
+        }
+        let at: ?Where = include_of(files, dir, files[i], io)
+        let by: String
+        if at != null && at.file != h.path {
+            by = at.file[(dir.len() + 1)..].clone()
+        } else {
+            by = "c.h"
+        }
+        let who: String
+        if by == "c.h" {
+            who = "`c.h`"
+        } else {
+            who = "`${by}`, which `c.h` includes,"
+        }
+        let e: LeftOutError = left_out_error(who, null, left)
+        let line: u32
+        let col: u32
+        let text: String
+        if at != null {
+            line = at.line
+            col = at.col
+            text = at.text.clone()
+        } else {
+            line = 1
+            col = 1
+            text = ""
+        }
+        out->push(
+            Cdiagnostic{
+                diagnostic: diag::Diagnostic{
+                    name: "c-left-out",
+                    file: own by,
+                    line: line,
+                    col: col,
+                    message: own e.message,
+                    fix: own e.fix,
+                    ..
+                },
+                line: own text,
+            },
+        )
+    }
+}
+
+/// A file of the package being built that its files as a dependency leave out, by its path
+/// from the package's directory: one `package::keeps` doesn't hold, or one it holds but
+/// reached through `link`, the first part of its path that is a link, which a fetch drops.
+pub struct LeftOut {
+    pub rel: String,
+    pub link: ?String = null,
+}
+
+/// Whether `read`, a file the package in `dir` reads, is left out of the package as a
+/// dependency, whose `[c]` lists `sources`.
+pub fn left_out(sources: []String, dir: String, read: String, io: std::Io) ?LeftOut {
+    let file: String = path::clean(read)
+    if !file.starts_with(dir) || file.len() <= dir.len() || file[dir.len()] != '/' {
+        return null
+    }
+    let rel: String = file[(dir.len() + 1)..]
+    if !package::keeps(sources, rel) {
+        return LeftOut{ rel: rel.clone(), .. }
+    }
+    var end: usize = 0
+    for end < rel.len() {
+        let slash: ?usize = rel[end..].index_of("/")
+        if slash == null {
+            end = rel.len()
+        } else {
+            end += slash
+        }
+        let part: String = rel[..<end]
+        let st: ?fs::Stat!std::IoError = fs::lstat(file[..<(dir.len() + 1 + part.len())], io)
+        if st.error != null || st == null {
+            return null
+        }
+        if st.kind == fs::Kind.Symlink {
+            return LeftOut{ rel: rel.clone(), link: part.clone() }
+        }
+        end += 1
+    }
+    return null
+}
+
+/// A left-out file's message and fix: `who` includes it, or is it, for the C source `source`.
+pub struct LeftOutError {
+    pub message: String,
+    pub fix: String,
+}
+
+pub fn left_out_error(who: String, source: ?String, left: LeftOut) LeftOutError {
+    let tail: String = "which the package doesn't hold as a dependency: it builds here, and fails in a package that depends on it"
+    let link: ?String = left.link
+    if link != null {
+        let message: String
+        if source != null && source == left.rel {
+            if link == left.rel {
+                message = "${who} is a link, ${tail}"
+            } else {
+                message = "${who} is below the link `${link}`, ${tail}"
+            }
+        } else if link == left.rel {
+            message = "${who} includes `${left.rel}`, a link, ${tail}"
+        } else {
+            message = "${who} includes `${left.rel}`, through the link `${link}`, ${tail}"
+        }
+        return LeftOutError{
+            message: own message,
+            fix: "replace the link `${link}` with what it points to: as a dependency, a package holds no links",
+        }
+    }
+    let message = "${who} includes `${left.rel}`, ${tail}"
+    if package::module_fixture_path(left.rel) {
+        return LeftOutError{
+            message: own message,
+            fix: "move `${left.rel}` out of `testdata/` and include it by its new path: a dependency holds no test fixtures",
+        }
+    }
+    let holds: String = "as a dependency, a package holds `kova.toml`, `c.h`, `src/`, and each source of `[c]` with the directory it is in at the top, or alone at the top"
+    if source == null {
+        return LeftOutError{
+            message: own message,
+            fix: "write its declarations in `c.h`, or move it below the directory of a source `[c]` lists, and include it by its new path: ${holds}",
+        }
+    }
+    let b: String = source
+    let slash: ?usize = b.index_of("/")
+    if slash != null {
+        return LeftOutError{
+            message: own message,
+            fix: "move `${left.rel}` below `${b[..<slash]}/`, where the source is, and include it by its new path: ${holds}",
+        }
+    }
+    return LeftOutError{
+        message: own message,
+        fix: "move `${b}` and the headers it includes into a directory, as `vendor/`, and list it there, as `vendor/${b}`: ${holds}",
+    }
+}
+
+/// Where an `#include` names a file: the file, its line and the column of the name.
+pub struct Where {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub text: String,
+}
+
+fn trim_blanks(s: String) String in s {
+    var at: usize = 0
+    for at < s.len() && (s[at] == ' ' || s[at] == '\t') {
+        at += 1
+    }
+    return s[at..]
+}
+
+/// Where a file of `files`, those of the package in `dir`, includes `target` by a name in
+/// quotes, as `#include "crc.h"`; null when none does so (a macro's include).
+pub fn include_of(files: []String, dir: String, target: String, io: std::Io) ?Where {
+    let wanted: String = path::clean(target)
+    for f in files {
+        if !f.starts_with(dir) {
+            continue
+        }
+        let opened: fs::FileReader!std::IoError = fs::FileReader.open(f, io)
+        if opened.error != null {
+            continue
+        }
+        var reader: fs::FileReader = own opened
+        let read: String!std::IoError = reader->read_all(usize(u32.MAX), io)
+        if read.error != null {
+            continue
+        }
+        let text: String = own read
+        var n: u32 = 0
+        for line in text.split("\n") {
+            n += 1
+            let rest: String = trim_blanks(line)
+            if rest.len() == 0 || rest[0] != '#' {
+                continue
+            }
+            let directive: String = trim_blanks(rest[1..])
+            if !directive.starts_with("include") {
+                continue
+            }
+            let open: ?usize = directive.index_of("\"")
+            if open == null {
+                continue
+            }
+            let close: ?usize = directive[(open + 1)..].index_of("\"")
+            if close == null {
+                continue
+            }
+            let name: String = directive[(open + 1)..<(open + 1 + close)]
+            if path::resolve(name, path::dirname(f)) != wanted {
+                continue
+            }
+            // The name's column: the line's length less what follows its start.
+            let col = u32(line.len() - (directive.len() - open - 1) + 1)
+            return Where{ file: f.clone(), line: n, col: col, text: line.clone() }
+        }
+    }
+    return null
+}
+
+/// What a check for a target without the system headers `skipped` need leaves out: each
+/// module a file of which imports `c` of one of them, and each module that imports one left
+/// out, in the order of `units`, with why.
+pub struct LeftOutModule {
+    pub name: String,
+    /// The system header its `c.h` includes, or null where it imports `imports`.
+    pub include: ?String = null,
+    pub imports: ?String = null,
+}
+
+/// Leaves out of `units` the modules `skipped` can't check, and gives each one left out.
+pub fn headerless(units: mut List<checker::Unit>, skipped: []Headerless) List<LeftOutModule> {
+    var out = List<LeftOutModule>.new()
+    if skipped.len() == 0 {
+        return out
+    }
+    let modules: checker::Modules = checker::Modules.of([], units)
+    var left = List<bool>.filled(modules.paths.len(), false)
+    for u in units {
+        for s in skipped {
+            if u.header != s.header {
+                continue
+            }
+            let m: ?u32 = modules.find(u.src.module)
+            if m == null {
+                panic("a unit's module is not among the modules of its units")
+            }
+            if left[usize(m)] {
+                continue
+            }
+            left[usize(m)] = true
+            out->push(LeftOutModule{ name: u.src.module.clone(), include: s.include.clone(), .. })
+        }
+    }
+    // Until no more: a module that imports one left out.
+    var grew: bool = out.len() > 0
+    for grew {
+        grew = false
+        for u in units {
+            let m: ?u32 = modules.find(u.src.module)
+            if m == null || left[usize(m)] {
+                continue
+            }
+            for imp in u.file.imports {
+                if imp.path == "c" {
+                    continue
+                }
+                let i: ?u32 = modules.find(imp.path)
+                if i == null || !left[usize(i)] {
+                    continue
+                }
+                left[usize(m)] = true
+                grew = true
+                out->push(
+                    LeftOutModule{
+                        name: u.src.module.clone(),
+                        imports: modules.path(i).clone(),
+                        ..
+                    },
+                )
+                break
+            }
+        }
+    }
+    var kept: usize = 0
+    for i in 0..<units.len() {
+        let m: ?u32 = modules.find(units[i].src.module)
+        if m != null && left[usize(m)] {
+            continue
+        }
+        if i != kept {
+            units->swap(kept, i)
+        }
+        kept += 1
+    }
+    units->keep_first(kept)
+    return out
+}
+
+/// The note that names the modules `left` leaves out of a check for `t`.
+pub fn write_left_out(w: mut String, t: c_table::Target, left: []LeftOutModule) {
+    if left.len() == 0 {
+        return
+    }
+    let name: String = target_text(t)
+    w->append(
+        "note: these modules aren't checked for ${name}, whose C headers this machine doesn't have; a check on a ${name} machine checks them:\n",
+    )
+    for m in left {
+        let include: ?String = m.include
+        if include != null {
+            w->append("  ${m.name}: its `c.h` includes <${include}>\n")
+        } else {
+            w->append("  ${m.name}: it imports `${m.imports ?? ""}`\n")
+        }
+    }
+}
+
+fn target_text(t: c_table::Target) String {
+    return t.name()
+}

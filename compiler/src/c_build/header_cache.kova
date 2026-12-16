@@ -1,0 +1,404 @@
+//! The C header cache: two lookups find a declaration table without reading the header. A
+//! small record keyed by the header's path names the last closure the reader observed and the
+//! table's own key; the rooted lookup holds while every stamp of that closure is unchanged. A
+//! second lookup, by the digest of `c.h`'s bytes, finds a read made in another checkout, or
+//! of the same bytes under new stamps, once each local file proves its bytes.
+//!
+//! Every lookup is keyed by what the read would use (the reader's profile: its triple, the
+//! native CPU and which include directories exist), the preprocessing environment and the
+//! names asked for, whose order the reader's aliases keep. A read is published only when the
+//! reader's own receipt says it used that same profile and traced a closure it can replay.
+
+import std
+import std::fs
+import std::path
+import std::stderr
+import kova_selfhost::c_table
+import kova_selfhost::store
+
+const SCHEMA: String = "5"
+
+/// Reads C headers through the cache of `store`, with `build` the compiler's identity.
+pub struct Reader {
+    pub build: store::Key,
+    /// No cache where null: every read is the reader's.
+    pub store: ?store::Blobs = null,
+    pub inputs: Inputs,
+    /// Each read says on stderr whether the cache had its table (`KOVA_TRACE_C_HEADER=1`).
+    pub trace: bool = false,
+}
+
+/// A table, and whether the cache had it.
+pub struct HeaderRead {
+    pub table: c_table::Table,
+    pub hit: bool,
+}
+
+/// The table of the header at `path` for `t`, with the macros `names` asks for. `text` is the
+/// header's own bytes where they are given, not read from `path` (a header the compiler
+/// carries). A C error is a row of the table, not a failure.
+pub fn (r: Reader).read(
+    t: c_table::Target,
+    p: String,
+    text: ?List<u8>,
+    names: []String,
+    io: std::Io,
+) HeaderRead!c_table::ReadError {
+    let result: HeaderRead = try r.read_with_status(t, p, text, names, io)
+    if r.trace {
+        let said: String
+        if result.hit {
+            said = "hit"
+        } else {
+            said = "miss (Aro)"
+        }
+        stderr::print("c.h table ${said}: ${p}\n", io)
+    }
+    return result
+}
+
+fn (r: Reader).request(
+    t: c_table::Target,
+    p: String,
+    text: ?List<u8>,
+    names: []String,
+    includes: own List<String>,
+    trace: bool,
+) c_table::Request {
+    var asked = List<String>.new()
+    for n in names {
+        asked->push(n.clone())
+    }
+    return c_table::Request{
+        target: t,
+        path: p.clone(),
+        text: text.clone(),
+        names: own asked,
+        environment: c_table::Environment{
+            includes: own includes,
+            cpath: r.inputs.cpath.clone(),
+            c_include_path: r.inputs.c_include_path.clone(),
+            source_date_epoch: r.inputs.source_date_epoch.clone(),
+        },
+        trace: trace,
+    }
+}
+
+fn (r: Reader).read_with_status(
+    t: c_table::Target,
+    p: String,
+    text: ?List<u8>,
+    names: []String,
+    io: std::Io,
+) HeaderRead!c_table::ReadError {
+    let root: String = path::dirname(p)
+    if !path::is_absolute(p) || r.store == null {
+        return try r.uncached(t, p, text, names, io)
+    }
+    let found: ?Context = r.context(t, p, names, io)
+    if found == null {
+        return try r.uncached(t, p, text, names, io)
+    }
+    let ctx: Context = own found
+    let rooted: store::Key = ctx.rooted(r.build, p, text)
+    let warm: ?c_table::Table = r.load(rooted, root, null, t, io)
+    if warm != null {
+        return HeaderRead{ table: own warm, hit: true }
+    }
+    // Only a cold or relocated read digests the header. The digest is never used to
+    // publish: the reader's trace gives the digest of the bytes it actually read.
+    if ctx.portable && path::basename(p) == "c.h" {
+        var digest: ?store::Key = null
+        if text != null {
+            digest = store::blake3(text)
+        } else {
+            let d: store::Key!DigestError = file_digest(p, null)
+            if d.error == null {
+                digest = d
+            }
+        }
+        if digest != null {
+            let moved: ?c_table::Table = r.load(
+                ctx.portable_key(r.build, digest, text != null),
+                root,
+                rooted,
+                t,
+                io,
+            )
+            if moved != null {
+                return HeaderRead{ table: own moved, hit: true }
+            }
+        }
+    }
+    let read: c_table::Table = try r.request(t, p, text, names, ctx.includes.clone(), true).read()
+    if read.errors().len() == 0 {
+        r.save(ctx, rooted, p, text, root, read, io)
+    }
+    return HeaderRead{ table: own read, hit: false }
+}
+
+fn (r: Reader).uncached(
+    t: c_table::Target,
+    p: String,
+    text: ?List<u8>,
+    names: []String,
+    io: std::Io,
+) HeaderRead!c_table::ReadError {
+    let includes: List<String> = system_includes(t, r.inputs, io)
+    let table: c_table::Table = try r.request(t, p, text, names, own includes, false).read()
+    return HeaderRead{ table: own table, hit: false }
+}
+
+/// What every lookup of one read is keyed by.
+struct Context {
+    key: store::Key,
+    /// No custom search path: a read in one checkout can stand for another's.
+    portable: bool,
+    includes: List<String>,
+    /// The reader's profile, a receipt alone (`Table.profile_bytes`).
+    profile: c_table::Table,
+}
+
+fn (r: Reader).context(t: c_table::Target, p: String, names: []String, io: std::Io) ?Context {
+    let includes: List<String> = system_includes(t, r.inputs, io)
+    let asked: c_table::Table!c_table::ReadError = (
+        r
+        .request(t, p, null, [], includes.clone(), false)
+        .profile()
+    )
+    if asked.error != null {
+        return null
+    }
+    let profile: c_table::Table = own asked
+    let receipt: ?c_table::Receipt = profile.receipt()
+    if receipt == null {
+        return null
+    }
+    var key = store::KeyBuilder.new(r.build, "C preprocessing", SCHEMA)
+    key->add(profile.bytes(receipt.triple))
+    let native: ?c_table::CpuProfile = receipt.cpu
+    if native != null {
+        key->add(profile.bytes(native.triple))
+        key->add(profile.bytes(native.features))
+    }
+    key->add("gnu11 -nostdinc")
+    var portable = true
+    var relative = false
+    let values: [3]?String = [
+        r.inputs.cpath.clone(),
+        r.inputs.c_include_path.clone(),
+        r.inputs.source_date_epoch.clone(),
+    ]
+    for i, value in values {
+        if value == null {
+            key->add("unset")
+            continue
+        }
+        key->add("set")
+        key->add(value)
+        if i < 2 {
+            // A custom path can name this checkout from outside it.
+            portable = false
+            for part in value.split(":") {
+                if !path::is_absolute(part) {
+                    relative = true
+                }
+            }
+        }
+    }
+    if relative {
+        let cwd: String!std::IoError = fs::cwd(io)
+        if cwd.error != null {
+            return null
+        }
+        key->add(cwd)
+    }
+    for include in receipt.includes {
+        key->add(profile.bytes(include.path))
+        if include.present {
+            key->add("present")
+        } else {
+            key->add("absent")
+        }
+    }
+    // The reader inserts aliases in the order the names are asked for, and a later error
+    // can show that order: only the same sequence reuses a read.
+    for n in names {
+        key->add(n)
+    }
+    return Context{
+        key: key.finish(),
+        portable: portable,
+        includes: own includes,
+        profile: own profile,
+    }
+}
+
+fn (c: Context).rooted(build: store::Key, p: String, text: ?List<u8>) store::Key {
+    var key = store::KeyBuilder.new(build, "C rooted lookup", SCHEMA)
+    key->add(c.key)
+    key->add(p)
+    if text != null {
+        key->add(text)
+    }
+    return key.finish()
+}
+
+fn (c: Context).portable_key(build: store::Key, digest: store::Key, embedded: bool) store::Key {
+    var key = store::KeyBuilder.new(build, "C portable lookup", SCHEMA)
+    key->add(c.key)
+    if embedded {
+        key->add("embedded")
+    } else {
+        key->add("file")
+    }
+    key->add(digest)
+    return key.finish()
+}
+
+/// The table a record at `key` names, where its closure still holds for a header in
+/// `root`. With `refresh`, the lookup by content: each local file proves its bytes, and the
+/// record is written again under `refresh` with the stamps found.
+fn (r: Reader).load(
+    key: store::Key,
+    root: String,
+    refresh: ?store::Key,
+    t: c_table::Target,
+    io: std::Io,
+) ?c_table::Table {
+    if r.store == null {
+        return null
+    }
+    let s: store::Blobs = r.store
+    let bytes: ?List<u8> = s.get(key, store::MAX_PAYLOAD, null, io)
+    if bytes == null {
+        return null
+    }
+    let decoded: ?Manifest = decode_manifest(own bytes)
+    if decoded == null {
+        return null
+    }
+    var m: Manifest = own decoded
+    if !validate(root, m.bytes, mut m.observations, refresh != null) {
+        return null
+    }
+    let blob: ?List<u8> = s.get(m.table_key, store::MAX_PAYLOAD, null, io)
+    if blob == null {
+        return null
+    }
+    let len: usize = blob.len()
+    // A blob of another schema, or cut short, is refused: the header is read again.
+    let table: c_table::Table!c_table::ReadError = c_table::decode(root.clone(), t, own blob, len)
+    if table.error != null {
+        return null
+    }
+    if refresh != null {
+        if !s.put(refresh, encode_manifest(m.table_key, m.bytes, m.observations), null, io) {}
+    }
+    return table
+}
+
+/// Publishes a fresh read: its table under the key of every input its trace observed, and
+/// a record of that closure under each lookup key. Nothing is published unless the reader
+/// read with the profile the lookups were keyed by and traced a closure that holds now.
+fn (r: Reader).save(
+    ctx: Context,
+    rooted: store::Key,
+    p: String,
+    text: ?List<u8>,
+    root: String,
+    table: c_table::Table,
+    io: std::Io,
+) {
+    if r.store == null {
+        return
+    }
+    let s: store::Blobs = r.store
+    let bytes: []u8 = table.table_bytes()
+    if bytes.len() > store::MAX_PAYLOAD {
+        return
+    }
+    let receipt: ?c_table::Receipt = table.receipt()
+    if receipt == null {
+        return
+    }
+    let trace: ?c_table::Trace = receipt.trace
+    if trace == null {
+        return
+    }
+    if (
+        trace.observations.len() > MAX_INPUTS
+        || table.profile_bytes() != ctx.profile.profile_bytes()
+    ) {
+        return
+    }
+    let portable: bool = ctx.portable && trace.portable
+    let names: []u8 = table.wire_bytes()
+    var primary: store::Key = [32]u8.filled(0)
+    if text != null {
+        primary = store::blake3(text)
+    } else {
+        let wanted: ?[]u8 = local_name(root, p)
+        var found = false
+        for o in trace.observations {
+            let name: []u8 = table.bytes(o.path.name)
+            let same: bool = (
+                (wanted != null && o.path.local && name == wanted)
+                || (wanted == null && !o.path.local && name == p.bytes())
+            )
+            if !same {
+                continue
+            }
+            let source: ?c_table::SourceStamp = o.source
+            if source == null {
+                return
+            }
+            let digest: ?[32]u8 = source.digest
+            if digest == null {
+                return
+            }
+            primary = digest
+            found = true
+            break
+        }
+        if !found {
+            return
+        }
+    }
+    var key = store::KeyBuilder.new(r.build, "C declaration table", SCHEMA)
+    key->add(ctx.key)
+    key->add(path::basename(p))
+    key->add(primary)
+    if !portable {
+        key->add(p)
+    }
+    for o in trace.observations {
+        if o.path.local {
+            key->add("relative")
+        } else {
+            key->add("absolute")
+        }
+        key->add(table.bytes(o.path.name))
+        let source: ?c_table::SourceStamp = o.source
+        if source == null {
+            key->add("")
+        } else {
+            let digest: ?[32]u8 = source.digest
+            if digest == null {
+                return
+            }
+            key->add(digest)
+        }
+    }
+    var observations: List<c_table::Observation> = trace.observations.clone()
+    if !validate(root, names, mut observations, false) {
+        return
+    }
+    let table_key: store::Key = key.finish()
+    if !s.put(table_key, bytes, null, io) {}
+    let m: List<u8> = encode_manifest(table_key, names, observations)
+    if !s.put(rooted, m, null, io) {}
+    if portable && path::basename(p) == "c.h" {
+        if !s.put(ctx.portable_key(r.build, primary, text != null), m, null, io) {}
+    }
+}
