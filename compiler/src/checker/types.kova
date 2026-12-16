@@ -7,6 +7,15 @@
 //! A job writes nothing below itself. `publish` moves its suffix, journal,
 //! keys and C uses onto the layer below; `abort` drops them. Declaration
 //! collection runs with no job open and writes the published rows directly.
+//!
+//! The prefix's rows are decoded when first demanded, with every row of the
+//! prefix they name, so every row the store holds names only rows it holds:
+//! a read of any type a row names needs no `mut`. A row given to the store
+//! (`append`, `edit`, `replay`), a row a `mut` function is given by index or
+//! type, and a row its interning finds in the prefix are demanded there. A
+//! row found by an index outside the store (`find`, a name index of the
+//! prefix, another section's rows) is demanded by its reader, before `row`.
+//! Decoding only reads the image, so no job journals it and `abort` keeps it.
 
 import std
 import kova_selfhost::checked
@@ -65,8 +74,16 @@ pub struct JobMark implements std::Equality {
     start: u32,
 }
 
+/// `TypeStore.read`'s mark of a prefix row not decoded yet.
+const UNREAD: u32 = u32.MAX
+
 pub struct TypeStore {
     prefix: ?Prefix = null,
+    /// Each row of the prefix by index: its place in `prefix_rows` once
+    /// decoded, else `UNREAD`.
+    read: List<u32> = List<u32>.new(),
+    /// The prefix's decoded rows, in the order they were demanded.
+    prefix_rows: List<TypeRow> = List<TypeRow>.new(),
     rows: List<TypeRow> = List<TypeRow>.new(),
     made: MadeIndex = MadeIndex{ .. },
     jobs: List<Job> = List<Job>.new(),
@@ -95,15 +112,173 @@ fn (src: SourceRef).in_std() bool {
 
 pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
     var s = TypeStore{ prefix: own prefix, .. }
+    let n: u32 = s.frozen_len()
+    if n == 0 {
+        return s
+    }
+    s.read = List<u32>.filled(usize(n), UNREAD)
     // The package's own first row places the compiler's declarations; the
     // prefix's first row, those of `std`.
-    if s.prefix != null && s.prefix.type_count() > 0 {
-        let first: SourceRef = s.prefix.types()[0].src
-        if first.in_std() {
-            s.std_origin = first
-        }
+    s->demand(0)
+    let first: SourceRef = s.row(0).src
+    if first.in_std() {
+        s.std_origin = first
     }
     return s
+}
+
+/// Decodes row `i` of the prefix, unless it is decoded or no row of the
+/// prefix, and every row of the prefix it names, theirs, and so on.
+pub fn (s: mut TypeStore)->demand(i: u32) {
+    if i >= s.frozen_len() || s.read[usize(i)] != UNREAD {
+        return
+    }
+    var todo = List<u32>.new()
+    todo->push(i)
+    s->decode(mut todo)
+}
+
+/// `demand` of each row `t` names.
+pub fn (s: mut TypeStore)->demand_type(t: checked::Type) {
+    var todo = List<u32>.new()
+    s.unread_of(t, mut todo)
+    s->decode(mut todo)
+}
+
+/// `demand` of each row of the prefix, for a walk of every row.
+pub fn (s: mut TypeStore)->demand_all() {
+    for i in 0..<s.frozen_len() {
+        s->demand(i)
+    }
+}
+
+/// Whether row `i` can be read: a row of the prefix once demanded, any other row.
+pub fn (s: TypeStore).holds(i: u32) bool {
+    return i >= s.frozen_len() || s.read[usize(i)] != UNREAD
+}
+
+/// `demand` of each row `r` names.
+fn (s: mut TypeStore)->demand_named(r: TypeRow) {
+    if s.frozen_len() == 0 {
+        return
+    }
+    var todo = List<u32>.new()
+    s.unread_in(r, mut todo)
+    s->decode(mut todo)
+}
+
+/// Decodes the rows of the prefix in `todo`, and those they name, until none is left.
+fn (s: mut TypeStore)->decode(todo: mut List<u32>) {
+    var next: ?u32 = todo->pop()
+    for next != null {
+        let i: u32 = next
+        if s.prefix != null && s.read[usize(i)] == UNREAD {
+            let decoded: TypeRow!RowError = s.prefix.type_row(i)
+            if decoded.error != null {
+                panic("row ${i} of the installed prefix's types is malformed")
+            }
+            let r: TypeRow = own decoded
+            s.read[usize(i)] = u32(s.prefix_rows.len())
+            s.unread_in(r, mut todo)
+            s.prefix_rows->push(own r)
+        }
+        next = todo->pop()
+    }
+}
+
+/// Pushes each row of the prefix not decoded yet that `t` names.
+fn (s: TypeStore).unread_of(t: checked::Type, out: mut List<u32>) {
+    if t == checked::ERR {
+        return
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        s.unread_of(b.union_value(), mut out)
+        s.unread_of(b.union_error(), mut out)
+        return
+    }
+    let i: ?u32 = b.named_index()
+    if i != null {
+        s.unread_at(i, mut out)
+    }
+}
+
+fn (s: TypeStore).unread_at(i: u32, out: mut List<u32>) {
+    if !s.holds(i) {
+        out->push(i)
+    }
+}
+
+fn (s: TypeStore).unread_target(t: Target, out: mut List<u32>) {
+    match t {
+        Target.Iface => s.unread_at(t.index, mut out)
+        Target.Std => {}
+    }
+}
+
+/// Pushes each row of the prefix not decoded yet that `r` names: its
+/// declaration, type arguments, fields' types, interfaces, and the types
+/// its worked-out answers name.
+fn (s: TypeStore).unread_in(r: TypeRow, out: mut List<u32>) {
+    if r.generic != null {
+        s.unread_at(r.generic, mut out)
+    }
+    for a in r.args {
+        s.unread_of(a, mut out)
+    }
+    for f in r.fields {
+        s.unread_of(f.type, mut out)
+    }
+    if r.variants != null {
+        for v in r.variants {
+            for f in v.fields {
+                s.unread_of(f.type, mut out)
+            }
+        }
+    }
+    for k in r.constraints {
+        s.unread_at(k, mut out)
+    }
+    for k in r.implemented {
+        s.unread_at(k, mut out)
+    }
+    for c in r.conditions {
+        s.unread_target(c.on, mut out)
+        s.unread_target(c.bound, mut out)
+    }
+    for t in r.condition_errors {
+        s.unread_target(t, mut out)
+    }
+    let held: HeldState = r.held
+    match held {
+        HeldState.Known => {
+            let p: Plain = held.held.plain
+            match p {
+                Plain.Result => s.unread_of(p.type, mut out)
+                Plain.Items => s.unread_of(p.type, mut out)
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let thread: ThreadState = r.thread
+    match thread {
+        ThreadState.Known => {
+            let bound: ?ThreadBound = thread.bound
+            if bound != null {
+                match bound {
+                    ThreadBound.Param => s.unread_of(bound.type, mut out)
+                    ThreadBound.Pointer => s.unread_of(bound.type, mut out)
+                    ThreadBound.Iface => s.unread_of(bound.type, mut out)
+                    ThreadBound.Handle => {
+                        s.unread_of(bound.holder, mut out)
+                        s.unread_of(bound.field_type, mut out)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Rows of the installed prefix, which nothing edits.
@@ -132,11 +307,16 @@ pub fn (s: TypeStore).installed() ?Prefix in s {
     return s.prefix
 }
 
-/// Row `i` as the innermost open job sees it.
+/// Row `i` as the innermost open job sees it. A row of the prefix must be
+/// demanded first: any row a held row names is.
 pub fn (s: TypeStore).row(i: u32) TypeRow in s {
     let frozen: u32 = s.frozen_len()
-    if i < frozen && s.prefix != null {
-        return s.prefix.types()[usize(i)]
+    if i < frozen {
+        let at: u32 = s.read[usize(i)]
+        if at == UNREAD {
+            panic("row ${i} of the installed prefix is read before it is demanded")
+        }
+        return s.prefix_rows[usize(at)]
     }
     var k: usize = s.jobs.len()
     for k > 0 {
@@ -163,6 +343,7 @@ pub fn (s: TypeStore).at(t: checked::Type) ?TypeRow in s {
 
 /// Adds a row in the innermost layer.
 pub fn (s: mut TypeStore)->append(row: own TypeRow) checked::Type {
+    s->demand_named(row)
     let i: u32 = s.len()
     if s.origin == null {
         s.origin = row.src
@@ -186,6 +367,7 @@ pub fn (s: mut TypeStore)->append(row: own TypeRow) checked::Type {
 /// of the recording gives each row its recorded columns afterwards, with
 /// `edit`.
 pub fn (s: mut TypeStore)->replay(r: TypeRow, i: u32) ?u32 {
+    s->demand_named(r)
     if r.c_record != null || r.param {
         return s->append(r.clone()).named_index()
     }
@@ -217,6 +399,7 @@ pub fn (s: mut TypeStore)->edit(i: u32, row: own TypeRow) {
     if i < frozen || i >= s.len() {
         panic("an edit of a row the installed prefix owns, or of no row")
     }
+    s->demand_named(row)
     if s.jobs.len() == 0 {
         s.rows[usize(i - frozen)] = own row
         return
@@ -242,7 +425,8 @@ pub fn (s: TypeStore).journal() List<u32> {
     return out
 }
 
-/// The row that interned `key`, in any layer.
+/// The row that interned `key`, in any layer: one of the prefix may not be
+/// demanded yet (`holds`).
 pub fn (s: TypeStore).find(key: Made) ?u32 {
     let hash: u64 = key.bucket_hash()
     var k: usize = s.jobs.len()
@@ -262,6 +446,15 @@ pub fn (s: TypeStore).find(key: Made) ?u32 {
         panic("the installed prefix's interning index is malformed")
     }
     return closed
+}
+
+/// `find`, its row demanded.
+fn (s: mut TypeStore)->found(key: Made) ?u32 {
+    let hit: ?u32 = s.find(key)
+    if hit != null {
+        s->demand(hit)
+    }
+    return hit
 }
 
 fn (s: mut TypeStore)->intern(key: own Made, row: u32) {
@@ -998,6 +1191,10 @@ pub fn (s: mut TypeStore)->instance(g: u32, args: []checked::Type) checked::Type
             return checked::ERR
         }
     }
+    s->demand(g)
+    for a in args {
+        s->demand_type(a)
+    }
     if same_types(args, s.row(g).args) {
         return checked::Type.of_named(g)
     }
@@ -1005,7 +1202,7 @@ pub fn (s: mut TypeStore)->instance(g: u32, args: []checked::Type) checked::Type
         return checked::ERR
     }
     let key = Made.Instance{ generic: g, args: List<checked::Type>.from(args) }
-    let hit: ?u32 = s.find(key)
+    let hit: ?u32 = s->found(key)
     if hit != null {
         return checked::Type.of_named(hit)
     }
@@ -1067,7 +1264,7 @@ fn TypeRow.type_param(src: SourceRef) TypeRow {
 
 /// The generic declaration of the raw pointers, made the first time.
 pub fn (s: mut TypeStore)->pointer_decl() u32 {
-    let hit: ?u32 = s.find(Made.Pointer)
+    let hit: ?u32 = s->found(Made.Pointer)
     if hit != null {
         return hit
     }
@@ -1104,7 +1301,7 @@ pub fn (s: mut TypeStore)->pointer(t: checked::Type) checked::Type {
 /// time: one type parameter and one field of it, `items`.
 pub fn (s: mut TypeStore)->array_decl(n: u64) u32 {
     let key = Made.Array{ len: n }
-    let hit: ?u32 = s.find(key)
+    let hit: ?u32 = s->found(key)
     if hit != null {
         return hit
     }
@@ -1141,6 +1338,7 @@ pub fn (s: mut TypeStore)->slice(t: checked::Type) checked::Type {
     if g == null {
         panic("a slice type before `std::Slice` is declared")
     }
+    s->demand(g)
     return s->instance(g, [t])
 }
 
@@ -1173,7 +1371,7 @@ pub fn (s: mut TypeStore)->array(n: u64, t: checked::Type) checked::Type {
 /// first time, with a type parameter per parameter and result.
 pub fn (s: mut TypeStore)->function_decl(shape: FuncShape) u32 {
     let key = Made.Func{ shape: shape.clone() }
-    let hit: ?u32 = s.find(key)
+    let hit: ?u32 = s->found(key)
     if hit != null {
         return hit
     }
@@ -1211,6 +1409,9 @@ pub fn (s: mut TypeStore)->function_decl(shape: FuncShape) u32 {
 /// The function type of `given` with `args`, the parameters' types then the
 /// result's. `own` on a parameter whose type it means nothing for is dropped.
 pub fn (s: mut TypeStore)->function(given: FuncShape, args: []checked::Type) checked::Type {
+    for a in args {
+        s->demand_type(a)
+    }
     var modes = List<ParamMode>.new()
     for k in 0..<given.modes.len() {
         let m: ParamMode = given.modes[k]
@@ -1225,7 +1426,7 @@ pub fn (s: mut TypeStore)->function(given: FuncShape, args: []checked::Type) che
         let g: u32 = s->function_decl(shape)
         return s->instance(g, args)
     }
-    let hit: ?u32 = s.find(Made.BareFunc)
+    let hit: ?u32 = s->found(Made.BareFunc)
     if hit != null {
         return checked::Type.of_named(hit)
     }
@@ -1346,6 +1547,7 @@ pub fn (s: mut TypeStore)->subst(
     if t == checked::ERR {
         return checked::ERR
     }
+    s->demand_type(t)
     if from.len() == 0 || !s.is_open(t) {
         return t
     }

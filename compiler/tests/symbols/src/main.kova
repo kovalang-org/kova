@@ -665,7 +665,7 @@ fn param_type_at(text: String, at: usize, name: String) ?usize {
 
 fn check_lookup(
     table: checker::Names,
-    s: checker::TypeStore,
+    s: mut checker::TypeStore,
     modules: checker::Modules,
     src: diag::Source,
     file: checker::FileScope,
@@ -697,12 +697,18 @@ fn check_lookup(
         tally->miss("`${name}` in ${src.name} at ${at}: recorded row ${recorded_at} not replayed")
         return
     }
+    // The recorded type and the name index's row may be rows of the
+    // installed prefix no row names, which a reader demands.
+    s->demand_type(recorded)
     let named: ?checker::TypeRow = s.at(recorded)
     if name == "Self" || (named != null && named.param) {
         tally->skip("name the signature scopes")
         return
     }
     let found: ?u32 = table.type_index(s.installed(), modules, src, file, name)
+    if found != null {
+        s->demand(found)
+    }
     if found != null && s.row(found).alias != null {
         tally->skip("type alias, which the written-type resolver follows")
         return
@@ -723,13 +729,18 @@ fn round_trip(image: String, std_dir: String, io: std::Io) bool!std::IoError {
     var trip = Tally{ .. }
     var image_out = checker::Out{ form: checker::RefForm.Image, .. }
     let type_key: u64 = checker::row_kind(TYPE_INFO)
-    for i in 0..<prefix.types().len() {
-        let row: []u8!checker::RowError = prefix.row(std_assets::PrefixSection.Types, i, type_key)
-        if row.error != null {
+    for i in 0..<prefix.type_count() {
+        let row: []u8!checker::RowError = prefix.row(
+            std_assets::PrefixSection.Types,
+            usize(i),
+            type_key,
+        )
+        let decoded: checker::TypeRow!checker::RowError = prefix.type_row(i)
+        if row.error != null || decoded.error != null {
             trip->miss("prefix row ${i}")
             continue
         }
-        if image_out->type_row(prefix.types()[i]) == List<u8>.from(row) {
+        if image_out->type_row(decoded) == List<u8>.from(row) {
             trip->hit()
         } else {
             trip->miss("prefix row ${i}")
@@ -937,7 +948,7 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
             } else {
                 at = null
             }
-            check_lookup(types, store, modules, srcs[file], files[file], at, p.type, mut names)
+            check_lookup(types, mut store, modules, srcs[file], files[file], at, p.type, mut names)
         }
         if sig.result != null {
             let at: ?usize
@@ -946,7 +957,16 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
             } else {
                 at = null
             }
-            check_lookup(types, store, modules, srcs[file], files[file], at, sig.result, mut names)
+            check_lookup(
+                types,
+                mut store,
+                modules,
+                srcs[file],
+                files[file],
+                at,
+                sig.result,
+                mut names,
+            )
         }
     }
     try stdout::print(names.line("${dir}: written type names through file scopes"), io)
