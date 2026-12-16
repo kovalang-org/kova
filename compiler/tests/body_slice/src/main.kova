@@ -112,7 +112,6 @@ fn one(
     if recorded == null {
         panic("no recorded source")
     }
-    let lines: List<u32> = recorded.line_starts.clone()
     let sig: ?seam::SignatureRow = signature(decls, name)
     if sig == null || sig.result == null {
         panic("no recorded signature for ${name}")
@@ -200,14 +199,26 @@ fn one(
     lanes->push(core::Lane.Ptr)
     let guard_type: checked::Type = held[0].type
     let guard_name: String = src.spelling(held[0].name).clone()
+    let span = checked::Span{ start: start, end: close + 1 }
+    // The body's fact key names its function slot: the recorded image's row
+    // with this body key, after the installed prefix's functions.
+    var slot: u32 = 0
+    if core_rows != null && plan_inputs != null {
+        let found: ?usize = function_row(core_rows, src.name, span)
+        if found != null {
+            slot = plan_inputs.image.prefix_functions + u32(found)
+        }
+    }
+    let formals = u32(params.len())
     let input = checker::BodyInput{
-        key: checked::BodyKey{ file: 0, span: checked::Span{ start: start, end: close + 1 }, .. },
+        span: span,
+        fact_key: checked::FactKey{ ordinal: slot, .. },
         params: own params,
         result: sig.result,
         constants: own constants,
         empty_held_types: own held,
     }
-    let before: checked::BodyMark = bodies.extent()
+    let exprs_before: u32 = bodies.expr_count()
     let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
         mut bodies,
         mut src,
@@ -251,8 +262,8 @@ fn one(
             split_record_init: false,
             ..
         }
-        let skipped: !core::LowerFault = lower->lower(bodies, id, none, src.name, src.line_starts)
-        let exprs: u32 = bodies.expr_run(before).count
+        let skipped: !core::LowerFault = lower->lower(bodies, id, formals, sig.result, none)
+        let exprs: u32 = bodies.expr_count() - exprs_before
         let locals: u32 = body.locals.count
         if skipped.error != null || lower.has_graph() || body.facts != null || check_peak[2] != 0 {
             panic("a rejected body has facts or left a graph")
@@ -313,14 +324,19 @@ fn one(
         split_record_init: false,
         trace_name: own trace_name,
     }
-    let lowered: !core::LowerFault = lower->lower(bodies, id, plan, src.name, src.line_starts)
+    let lowered: !core::LowerFault = lower->lower(bodies, id, formals, sig.result, plan)
     if lowered.error != null {
         panic("invalid lowering for deferred body: ${lowered.error}")
     }
-    let facts: ?checked::Facts = body.facts
-    if facts == null {
+    let facts_id: ?checked::FactsId = body.facts
+    if facts_id == null {
         panic("an accepted body has no facts")
     }
+    let facts: checked::Template = (
+        bodies
+        .fact_rows()
+        .template(bodies.fact_rows().facts(facts_id).template)
+    )
     let graph: core::Graph = lower.verified_graph()
     let payloads: core::Payloads = lower.payload_rows()
     var drops: usize = 0
@@ -349,20 +365,22 @@ fn one(
     if core_rows == null {
         panic("an accepted check has a checked image")
     }
-    try checked_receipt(
-        bodies,
-        id,
-        core_rows,
-        plan_inputs.image,
-        name,
-        sig.name_start,
-        src.name,
-        src.text,
-        lines,
-        dir,
-        io,
-    )
-    let key: String = "${hex::encode("root")}\t${hex::encode(src.name)}\t${body.key.span.start}\t${body.key.span.end}\tfunction\tordinary\tbase\tpre-opt\t"
+    let name_at: diag::LineCol = src.line_col(sig.name_start)
+    let end: ?checked::Loc = body.end
+    if end == null {
+        panic("a checked body has no end")
+    }
+    let row = seam::FunctionRow{
+        name: name.clone(),
+        package: "root",
+        path: src.name.clone(),
+        loc: checked::Loc{ file: end.file, line: name_at.line, col: name_at.col, .. },
+        span: span,
+        formals: formals,
+        result: sig.result,
+    }
+    try checked_receipt(bodies, id, core_rows, row, dir, io)
+    let key: String = "${hex::encode("root")}\t${hex::encode(src.name)}\t${span.start}\t${span.end}\tfunction\tordinary\tbase\tpre-opt\t"
     let ordinal: ?u32 = graph_row(graph_index, key)
     if ordinal == null {
         panic("no recorded pre-optimisation graph for ${name}")
@@ -400,21 +418,9 @@ fn one(
     }
 }
 
-fn checked_receipt(
-    bodies: checked::Bodies,
-    id: checked::BodyId,
-    f: seam::Fixture,
-    image: seam::ImageRow,
-    name: String,
-    name_at: u32,
-    path: String,
-    text: String,
-    lines: List<u32>,
-    dir: String,
-    io: std::Io,
-) !std::IoError {
-    let body: checked::Body = bodies.body(id)
-    let key: String = "${hex::encode("root")}\t${hex::encode(path)}\t${body.key.span.start}\t${body.key.span.end}\tfunction\tordinary"
+/// The recorded function row whose body key is this file and span.
+fn function_row(f: seam::Fixture, path: String, span: checked::Span) ?usize {
+    let key: String = "${hex::encode("root")}\t${hex::encode(path)}\t${span.start}\t${span.end}\tfunction\tordinary"
     let row_key: u64 = seam::kind("driver.core_fixture.Function")
     let count: usize!seam::WireError = f.rows(FUNCTIONS)
     if count.error != null {
@@ -430,6 +436,19 @@ fn checked_receipt(
             found = i
         }
     }
+    return found
+}
+
+fn checked_receipt(
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+    f: seam::Fixture,
+    decl: seam::FunctionRow,
+    dir: String,
+    io: std::Io,
+) !std::IoError {
+    let row_key: u64 = seam::kind("driver.core_fixture.Function")
+    let found: ?usize = function_row(f, decl.path, decl.span)
     if found == null {
         try stdout::print(
             "${dir}: checked row UNMATCHED: no recorded function row for this body key\n",
@@ -437,15 +456,11 @@ fn checked_receipt(
         )
         return
     }
-    let decl = seam::FunctionRow{
-        name: name.clone(),
-        package: "root",
-        path: path.clone(),
-        name_at: name_at,
-        slot: image.prefix_functions + u32(found),
+    let count: usize!seam::WireError = f.rows(FUNCTIONS)
+    if count.error != null {
+        panic("invalid checked image")
     }
-    let src = seam::Text{ file: path.clone(), bytes: text.clone(), line_starts: lines.clone() }
-    let mine: seam::Encoded = seam::encode_function(bodies, id, decl, src)
+    let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
     let compared: seam::Comparison!seam::WireError = mine.compare_row(f, FUNCTIONS, row_key, found)
     if compared.error != null {
         panic("invalid checked image object")

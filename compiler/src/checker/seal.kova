@@ -8,9 +8,10 @@ import kova_selfhost::checked
 import kova_selfhost::work
 
 enum SealFrame {
-    /// The statement `next` and those after it, under `parent`.
+    /// The statements of `run` from `next`.
     Stmts {
-        next: ?checked::StmtId,
+        run: checked::Run<checked::Stmt>,
+        next: u32,
     },
     Stmt {
         stmt: checked::StmtId,
@@ -22,7 +23,7 @@ enum SealFrame {
         before: ?checked::TailId,
     },
     Block {
-        block: checked::BlockId,
+        stmts: checked::Run<checked::Stmt>,
     },
     BlockEnd {
         id: checked::OccId,
@@ -90,8 +91,9 @@ fn (s: mut Seal)->close(out: mut checked::Bodies, id: checked::OccId) {
     s.current = out.fact_rows().open_parent(s.mark, id)
 }
 
-fn (s: Seal).binding(local: checked::LocalId) u32 {
-    return local.index - s.locals.start
+/// Only a hold's record owns a value in the bodies this checker publishes.
+fn drops(local: checked::Local) bool {
+    return local.type.named_index() != null
 }
 
 /// A point with no actions whose path adds nothing is not recorded at the
@@ -188,22 +190,24 @@ fn (s: mut Seal)->owns(out: mut checked::Bodies, binding: u32) {
     )
 }
 
-/// Seal the body rooted at `block`. Its locals are its bindings, formals first.
+/// Seal the body whose statements are `stmts`. Its locals are its bindings,
+/// formals first.
 fn (w: mut SealWork)->body(
     out: mut checked::Bodies,
-    block: checked::BlockId,
+    stmts: checked::Run<checked::Stmt>,
     locals: checked::Run<checked::Local>,
     formals: u32,
     result: checked::Type,
-) checked::Facts {
+    key: checked::FactKey,
+) checked::FactsId {
     let base: usize = w.frames.len()
     var s = Seal{ mark: out.fact_rows().mark(), locals: locals, .. }
     let root: checked::OccId = s->open(mut out, checked::Role.Root, null)
     for i in 0..<locals.count {
-        let local: checked::Local = out.local(checked::LocalId{ index: locals.start + i })
+        let local: checked::Local = out.local_run(locals)[usize(i)]
         let value = checked::ValueType{ source: local.type, .. }
         let id: checked::OccId = s->open(mut out, checked::Role.Binding, value)
-        if local.drops {
+        if drops(local) {
             out->fact_rows()->add_owner(
                 checked::BindingOwner{ binding: i, mode: checked::Mode.Value },
             )
@@ -214,15 +218,18 @@ fn (w: mut SealWork)->body(
     for i in 0..<formals {
         s->begin_storage(mut out, root, checked::PointRole.Entry, i, checked::Extent.Caller)
     }
-    w.frames->push(SealFrame.Stmts{ next: out.block(block).first })
+    w.frames->push(SealFrame.Stmts{ run: stmts, next: 0 })
     for w.frames.len() > base {
         let frame: SealFrame = w.frames->pop(base)
         match frame {
             SealFrame.Stmts => {
-                let next: ?checked::StmtId = frame.next
-                if next != null {
-                    w.frames->push(SealFrame.Stmts{ next: out.stmt(next).next })
-                    w.frames->push(SealFrame.Stmt{ stmt: next })
+                if frame.next < frame.run.count {
+                    w.frames->push(SealFrame.Stmts{ run: frame.run, next: frame.next + 1 })
+                    w.frames->push(
+                        SealFrame.Stmt{
+                            stmt: checked::StmtId{ index: frame.run.start + frame.next },
+                        },
+                    )
                 }
             }
             SealFrame.Stmt => w->statement(mut out, mut s, frame.stmt)
@@ -233,7 +240,7 @@ fn (w: mut SealWork)->body(
                 let before: ?checked::TailId = s.tail
                 let id: checked::OccId = s->open(mut out, checked::Role.Block, null)
                 w.frames->push(SealFrame.BlockEnd{ id: id, before: before })
-                w.frames->push(SealFrame.Stmts{ next: out.block(frame.block).first })
+                w.frames->push(SealFrame.Stmts{ run: frame.stmts, next: 0 })
             }
             SealFrame.BlockEnd => {
                 s.point(mut out, frame.id, checked::PointRole.ScopeEnd, 0, [], frame.before)
@@ -269,7 +276,7 @@ fn (w: mut SealWork)->body(
         result: checked::ValueType{ source: result, .. },
         ..
     }
-    return out->fact_rows()->seal(s.mark, locals.count, signature)
+    return out->fact_rows()->seal(s.mark, locals.count, signature, key)
 }
 
 fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: checked::StmtId) {
@@ -277,19 +284,35 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
     let id: checked::OccId = s->open(mut out, checked::Role.Statement, null)
     let input: checked::OccId = out.fact_rows().next(s.mark)
     w.frames->push(SealFrame.StmtEnd{ stmt: stmt, id: id, input: input, before: s.tail })
-    match row.kind {
-        checked::StmtKind.Ret => w.frames->push(SealFrame.Expr{ expr: row.kind.value })
-        checked::StmtKind.Local => w.frames->push(SealFrame.Expr{ expr: row.kind.value })
-        checked::StmtKind.Block => w.frames->push(SealFrame.Block{ block: row.kind.block })
-        checked::StmtKind.If => {
-            // The condition is a full expression; the arms follow in order.
-            let other: ?checked::BlockId = row.kind.no
-            if other != null {
-                w.frames->push(SealFrame.Block{ block: other })
+    match row {
+        checked::Stmt.Ret => {
+            let value: ?checked::ExprId = row.value
+            if value != null {
+                w.frames->push(SealFrame.Expr{ expr: value })
             }
-            w.frames->push(SealFrame.Block{ block: row.kind.yes })
-            w.frames->push(SealFrame.Condition{ expr: row.kind.cond })
         }
+        checked::Stmt.Local => {
+            let value: ?checked::ExprId = row.value
+            if value != null {
+                w.frames->push(SealFrame.Expr{ expr: value })
+            }
+        }
+        checked::Stmt.Block => w.frames->push(SealFrame.Block{ stmts: row.stmts })
+        checked::Stmt.If => {
+            // Each condition is a full expression; the arms follow in order.
+            let arms: []checked::Block = out.block_run(row.blocks)
+            var k: usize = arms.len()
+            for k > 0 {
+                k -= 1
+                w.frames->push(SealFrame.Block{ stmts: arms[k].stmts })
+            }
+            let conds: []checked::ExprId = out.item_run(row.conds)
+            if conds.len() != 1 || arms.len() > 2 {
+                panic("an if outside the sealed slice")
+            }
+            w.frames->push(SealFrame.Condition{ expr: conds[0] })
+        }
+        _ => panic("a statement outside the sealed slice")
     }
 }
 
@@ -301,9 +324,9 @@ fn (s: mut Seal)->end_statement(
     before: ?checked::TailId,
 ) {
     let row: checked::Stmt = out.stmt(stmt)
-    match row.kind {
-        checked::StmtKind.Local => {
-            let binding: u32 = s.binding(row.kind.local)
+    match row {
+        checked::Stmt.Local => {
+            let binding: u32 = row.local
             out->fact_rows()->add_boundary(
                 checked::Boundary{
                     site: id,
@@ -324,13 +347,13 @@ fn (s: mut Seal)->end_statement(
                 binding,
                 checked::Extent.Scope,
             )
-            if out.local(row.kind.local).drops {
+            if drops(out.local_run(s.locals)[usize(binding)]) {
                 // Only a value-owning initializer (here, a fresh record) sets the flag.
                 s.install(mut out, id, binding, true)
                 s->owns(mut out, binding)
             }
         }
-        checked::StmtKind.Ret => {
+        checked::Stmt.Ret => {
             out->fact_rows()->add_boundary(
                 checked::Boundary{
                     site: id,
@@ -344,8 +367,8 @@ fn (s: mut Seal)->end_statement(
         }
         _ => {}
     }
-    match row.kind {
-        checked::StmtKind.Local => {}
+    match row {
+        checked::Stmt.Local => {}
         _ => {
             s.point(mut out, id, checked::PointRole.ExpressionEnd, 0, [], before)
             s.tail = before
@@ -365,17 +388,13 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
     )
     match node.kind {
         checked::ExprKind.Local => {
-            out->fact_rows()->set_place(
-                s.mark,
-                id,
-                checked::PlaceId{ index: s.binding(node.kind.local) },
-            )
+            out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: node.kind.local })
             s->close(mut out, id)
         }
         checked::ExprKind.Binary => {
             w.frames->push(SealFrame.ExprEnd{ id: id })
-            w.frames->push(SealFrame.Expr{ expr: node.kind.right })
-            w.frames->push(SealFrame.Expr{ expr: node.kind.left })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.rhs })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
         }
         _ => s->close(mut out, id)
     }

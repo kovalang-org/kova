@@ -18,10 +18,12 @@ pub struct FunctionRow {
     /// The logical package and path, as the body key names them.
     pub package: String,
     pub path: String,
-    /// The offset of the declared name.
-    pub name_at: u32,
-    /// The function's slot after the installed prefix's functions.
-    pub slot: u32,
+    /// Where the name is declared.
+    pub loc: checked::Loc,
+    /// The declaration's half-open source span, as its body key names it.
+    pub span: checked::Span,
+    pub formals: u32,
+    pub result: checked::Type,
 }
 
 /// A reference written at `at` to the object numbered `object`.
@@ -52,34 +54,33 @@ enum Pending {
         id: checked::ExprId,
     },
     Loc {
-        at: u32,
+        id: checked::LocId,
     },
     Packet,
     Template,
-    /// An expression item run of one item, as an `if`'s condition.
-    One {
-        id: checked::ExprId,
+    /// An expression item run; every empty run is one object.
+    Items {
+        run: checked::ExprRun,
     },
-    /// The empty item run, one object for every empty run.
-    NoItems,
 }
 
 /// The rest of a statement list or block whose statements are inline.
 enum Inline {
     Stmts {
-        next: ?checked::StmtId,
+        run: checked::Run<checked::Stmt>,
+        next: u32,
     },
-    /// After an `if` arm: the arm's value (none) and its `}`.
+    /// After a block's statements: its value (none here) and its `}`.
     ArmEnd {
-        close: u32,
+        end: ?checked::Loc,
     },
-    /// After the then-arm: the else-arm, if any.
-    Else {
-        no: ?checked::BlockId,
-    },
-    /// After a held block: its `}`.
+    /// After a scope's statements: its `}`.
     ScopeEnd {
-        close: u32,
+        end: ?checked::Loc,
+    },
+    /// The next arm of an `if`.
+    Arm {
+        block: checked::BlockId,
     },
 }
 
@@ -92,14 +93,12 @@ const ITEMS: String = "[]*checked.Expr"
 /// The value word of an occurrence with no value row.
 const NO_VALUE: u32 = 0x1fffffff
 
-/// An ordinary (not concrete) body's instance in its fact key.
-const NO_INSTANCE: u32 = 0xffffffff
-
 struct Enc {
     out: Encoded = Encoded{ .. },
     queue: List<Pending> = List<Pending>.new(),
     exprs: Map<u32, u32> = Map<u32, u32>.new(),
-    no_items: ?u32 = null,
+    locs: Map<u32, u32> = Map<u32, u32>.new(),
+    runs: Map<u64, u32> = Map<u64, u32>.new(),
     inline: work::Work<Inline>,
 }
 
@@ -141,13 +140,29 @@ fn (e: mut Enc)->ref(target: Pending) {
                 e.exprs->put(target.id.index, ordinal)
             }
         }
-        Pending.NoItems => {
-            let seen: ?u32 = e.no_items
+        Pending.Loc => {
+            let seen: ?u32 = e.locs.get(target.id.index)
             if seen != null {
                 ordinal = seen
                 fresh = false
             } else {
-                e.no_items = ordinal
+                e.locs->put(target.id.index, ordinal)
+            }
+        }
+        Pending.Items => {
+            // Every empty run is one object.
+            let key: u64
+            if target.run.count != 0 {
+                key = ((u64(target.run.start) << 32) | u64(target.run.count)) + 1
+            } else {
+                key = 0
+            }
+            let seen: ?u32 = e.runs.get(key)
+            if seen != null {
+                ordinal = seen
+                fresh = false
+            } else {
+                e.runs->put(key, ordinal)
             }
         }
         _ => {}
@@ -159,43 +174,31 @@ fn (e: mut Enc)->ref(target: Pending) {
     e->word(ordinal)
 }
 
-/// Where the body's source text is: its logical file name, bytes and lines.
-pub struct Text {
-    pub file: String,
-    pub bytes: String,
-    pub line_starts: List<u32>,
+fn (e: mut Enc)->loc(b: checked::Bodies, at: checked::Loc) {
+    e->text(b.text(at.file))
+    e->word(at.line)
+    e->word(at.col)
+    e->flag(at.in_std)
 }
 
-fn (e: mut Enc)->loc(src: Text, at: u32) {
-    var lo: usize = 0
-    var hi: usize = src.line_starts.len()
-    for hi - lo > 1 {
-        let mid: usize = lo + (hi - lo) / 2
-        if src.line_starts[mid] <= at {
-            lo = mid
-        } else {
-            hi = mid
-        }
+fn (e: mut Enc)->maybe_loc(b: checked::Bodies, at: ?checked::Loc) {
+    if at == null {
+        e->flag(false)
+    } else {
+        e->flag(true)
+        e->loc(b, at)
     }
-    e->text(src.file)
-    e->word(u32(lo + 1))
-    e->word(at - src.line_starts[lo] + 1)
-    e->flag(false)  // in_std
 }
 
 /// Encode the function row for `id`, which must have facts.
-pub fn encode_function(
-    b: checked::Bodies,
-    id: checked::BodyId,
-    decl: FunctionRow,
-    src: Text,
-) Encoded {
+pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRow) Encoded {
     var e = Enc{ inline: work::Work<Inline>.new(), .. }
     let body: checked::Body = b.body(id)
-    let facts: ?checked::Facts = body.facts
-    if facts == null {
+    let at: ?checked::FactsId = body.facts
+    if at == null {
         panic("only a body with facts has a checked-image row")
     }
+    let facts: checked::Facts = b.fact_rows().facts(at)
     // checked.Function, declaration fields first.
     e->flag(false)  // pack_flags
     e->flag(true)  // identity: an ordinary function of the anonymous package's root module
@@ -206,11 +209,11 @@ pub fn encode_function(
     e->flag(false)  // declared_operator
     e->flag(false)  // twin
     e->text(decl.path)
-    e->word(body.formals)
+    e->word(decl.formals)
     e->flag(true)
-    e->loc(src, decl.name_at)
+    e->loc(b, decl.loc)
     e->flag(true)
-    e->wide(body.result.word())
+    e->wide(decl.result.word())
     e->flag(false)  // view
     e->byte(0)  // place: none
     e->flag(true)  // reached
@@ -230,13 +233,8 @@ pub fn encode_function(
     e->flag(true)
     e->ref(Pending.Packet)
     e->word(body.locals.count)
-    for k in 0..<body.locals.count {
-        let local: checked::Local = b.local(checked::LocalId{ index: body.locals.start + k })
-        if local.hidden {
-            e->text("${k}hold")
-        } else {
-            e->text(identifier(src.bytes, local.at))
-        }
+    for local in b.local_run(body.locals) {
+        e->text(b.text(local.name))
         e->wide(local.type.word())
         e->flag(false)  // mutable
         e->flag(false)  // once
@@ -248,10 +246,8 @@ pub fn encode_function(
         e->flag(false)  // group
         e->flag(false)  // lock
     }
-    let root: checked::Block = b.block(body.block)
-    e->statements(b, body, src, root.first)
-    e->flag(true)
-    e->loc(src, root.close)
+    e->statements(b, body.stmts)
+    e->maybe_loc(b, body.end)
     e->word(0)  // formats
     e->word(0)  // anons
     e->flag(false)  // calls_c
@@ -260,16 +256,13 @@ pub fn encode_function(
     e->flag(true)
     e->text(decl.package)
     e->text(decl.path)
-    e->word(body.key.span.start)
-    e->word(body.key.span.end)
-    e->byte(role_tag(body.key.role))
+    e->word(decl.span.start)
+    e->word(decl.span.end)
+    e->byte(0)  // role: function
     e->text("")  // lexical: a top-level body
-    match body.key.instantiation {
-        checked::Instantiation.Ordinary => e->flag(false)
-        _ => panic("only an ordinary body is in this row writer")
-    }
+    e->flag(false)  // template
     e->flag(false)  // arguments
-    let key: String = "${hex::encode(decl.package)}\t${hex::encode(decl.path)}\t${body.key.span.start}\t${body.key.span.end}\t${role_name(body.key.role)}\tordinary"
+    let key: String = "${hex::encode(decl.package)}\t${hex::encode(decl.path)}\t${decl.span.start}\t${decl.span.end}\tfunction\tordinary"
     e->text(key)
     e.out.row_end = u32(e.out.bytes.len())
     var i: usize = 0
@@ -280,11 +273,11 @@ pub fn encode_function(
         match next {
             Pending.Expr => {
                 name = EXPR
-                e->expression(b, body, src, next.id)
+                e->expression(b, next.id)
             }
             Pending.Loc => {
                 name = LOC
-                e->loc(src, next.at)
+                e->loc(b, b.loc(next.id))
             }
             Pending.Packet => {
                 name = PACKET
@@ -300,23 +293,24 @@ pub fn encode_function(
                     e->word(hole.start)
                     e->word(hole.len)
                 }
-                e->word(decl.slot)
-                e->flag(false)  // test_
-                e->word(NO_INSTANCE)
+                e->word(packet.key.ordinal)
+                e->flag(packet.key.test_)
+                e->word(packet.key.instance)
+                if packet.key.lexical != null {
+                    panic("a nested body's key outside this row writer")
+                }
                 e->flag(false)  // lexical
             }
             Pending.Template => {
                 name = TEMPLATE
                 e->template(b, facts)
             }
-            Pending.One => {
+            Pending.Items => {
                 name = ITEMS
-                e->word(1)
-                e->ref(Pending.Expr{ id: next.id })
-            }
-            Pending.NoItems => {
-                name = ITEMS
-                e->word(0)
+                e->word(next.run.count)
+                for item in b.item_run(next.run) {
+                    e->ref(Pending.Expr{ id: item })
+                }
             }
         }
         e.out.objects->push(
@@ -327,201 +321,134 @@ pub fn encode_function(
     return e.out
 }
 
-fn identifier(text: String, at: u32) []u8 in text {
-    let bytes: []u8 = text
-    var end = usize(at)
-    for end < bytes.len() {
-        let c: u8 = bytes[end]
-        if (
-            !(
-                (c >= 'a' && c <= 'z')
-                || (c >= 'A' && c <= 'Z')
-                || (c >= '0' && c <= '9')
-                || c == '_'
-            )
-        ) {
-            break
-        }
-        end += 1
-    }
-    return bytes[usize(at)..<end]
-}
-
-fn role_tag(role: checked::BodyRole) u8 {
-    match role {
-        checked::BodyRole.Function => return 0
-        checked::BodyRole.Iterator => return 1
-        checked::BodyRole.Hoisted => return 2
-        checked::BodyRole.Writable => return 3
-        checked::BodyRole.TestBody => return 4
-        checked::BodyRole.Closure => return 5
-        checked::BodyRole.Generated => return 6
-    }
-}
-
-fn role_name(role: checked::BodyRole) String {
-    match role {
-        checked::BodyRole.Function => return "function"
-        checked::BodyRole.Iterator => return "iterator"
-        checked::BodyRole.Hoisted => return "hoisted"
-        checked::BodyRole.Writable => return "writable"
-        checked::BodyRole.TestBody => return "test_body"
-        checked::BodyRole.Closure => return "closure"
-        checked::BodyRole.Generated => return "generated"
-    }
-}
-
-fn count(b: checked::Bodies, first: ?checked::StmtId) u32 {
-    var n: u32 = 0
-    var next: ?checked::StmtId = first
-    for next != null {
-        n += 1
-        next = b.stmt(next).next
-    }
-    return n
-}
-
-/// A counted, inline statement list from `first`, with every nested block.
-fn (e: mut Enc)->statements(
-    b: checked::Bodies,
-    body: checked::Body,
-    src: Text,
-    first: ?checked::StmtId,
-) {
+/// A counted, inline statement list, with every nested block.
+fn (e: mut Enc)->statements(b: checked::Bodies, run: checked::Run<checked::Stmt>) {
     let base: usize = e.inline.len()
-    e->word(count(b, first))
-    e.inline->push(Inline.Stmts{ next: first })
+    e->word(run.count)
+    e.inline->push(Inline.Stmts{ run: run, next: 0 })
     for e.inline.len() > base {
         let frame: Inline = e.inline->pop(base)
         match frame {
             Inline.Stmts => {
-                let at: ?checked::StmtId = frame.next
-                if at != null {
-                    let stmt: checked::Stmt = b.stmt(at)
-                    e.inline->push(Inline.Stmts{ next: stmt.next })
-                    e->statement(b, body, src, stmt)
+                if frame.next < frame.run.count {
+                    e.inline->push(Inline.Stmts{ run: frame.run, next: frame.next + 1 })
+                    e->statement(b, b.stmt_run(frame.run)[usize(frame.next)])
                 }
             }
             Inline.ArmEnd => {
                 e->flag(false)  // value
-                e->flag(true)
-                e->loc(src, frame.close)
+                e->maybe_loc(b, frame.end)
             }
-            Inline.Else => {
-                let no: ?checked::BlockId = frame.no
-                if no != null {
-                    e->arm(b, no)
-                }
-            }
-            Inline.ScopeEnd => {
-                e->flag(true)
-                e->loc(src, frame.close)
+            Inline.ScopeEnd => e->maybe_loc(b, frame.end)
+            Inline.Arm => {
+                let row: checked::Block = b.block(frame.block)
+                e.inline->push(Inline.ArmEnd{ end: row.end })
+                e->word(row.stmts.count)
+                e.inline->push(Inline.Stmts{ run: row.stmts, next: 0 })
             }
         }
     }
 }
 
-fn (e: mut Enc)->arm(b: checked::Bodies, block: checked::BlockId) {
-    let row: checked::Block = b.block(block)
-    e.inline->push(Inline.ArmEnd{ close: row.close })
-    e->word(count(b, row.first))
-    e.inline->push(Inline.Stmts{ next: row.first })
-}
-
-fn (e: mut Enc)->statement(
-    b: checked::Bodies,
-    body: checked::Body,
-    src: Text,
-    stmt: checked::Stmt,
-) {
-    match stmt.kind {
-        checked::StmtKind.Local => {
+fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
+    match stmt {
+        checked::Stmt.Local => {
             e->byte(0)
-            e->word(stmt.kind.local.index - body.locals.start)
-            e->flag(true)
-            e->ref(Pending.Expr{ id: stmt.kind.value })
-        }
-        checked::StmtKind.Ret => {
-            e->byte(4)
-            e->flag(true)
-            e->ref(Pending.Expr{ id: stmt.kind.value })
-            e->loc(src, stmt.span.start)
-        }
-        checked::StmtKind.If => {
-            e->byte(6)
-            e->ref(Pending.One{ id: stmt.kind.cond })
-            let no: ?checked::BlockId = stmt.kind.no
-            if no != null {
-                e->word(2)
+            e->word(stmt.local)
+            let value: ?checked::ExprId = stmt.value
+            if value == null {
+                e->flag(false)
             } else {
-                e->word(1)
+                e->flag(true)
+                e->ref(Pending.Expr{ id: value })
             }
-            e.inline->push(Inline.Else{ no: no })
-            e->arm(b, stmt.kind.yes)
         }
-        checked::StmtKind.Block => {
+        checked::Stmt.Ret => {
+            e->byte(4)
+            let value: ?checked::ExprId = stmt.value
+            if value == null {
+                e->flag(false)
+            } else {
+                e->flag(true)
+                e->ref(Pending.Expr{ id: value })
+            }
+            e->loc(b, stmt.loc)
+        }
+        checked::Stmt.If => {
+            e->byte(6)
+            e->ref(Pending.Items{ run: stmt.conds })
+            e->word(stmt.blocks.count)
+            var k: u32 = stmt.blocks.count
+            for k > 0 {
+                k -= 1
+                e.inline->push(
+                    Inline.Arm{ block: checked::BlockId{ index: stmt.blocks.start + k } },
+                )
+            }
+        }
+        checked::Stmt.Block => {
             e->byte(16)
-            let row: checked::Block = b.block(stmt.kind.block)
-            e.inline->push(Inline.ScopeEnd{ close: row.close })
-            e->word(count(b, row.first))
-            e.inline->push(Inline.Stmts{ next: row.first })
+            e.inline->push(Inline.ScopeEnd{ end: stmt.end })
+            e->word(stmt.stmts.count)
+            e.inline->push(Inline.Stmts{ run: stmt.stmts, next: 0 })
         }
+        _ => panic("a statement outside this row writer")
     }
 }
 
-fn (e: mut Enc)->expression(
-    b: checked::Bodies,
-    body: checked::Body,
-    src: Text,
-    id: checked::ExprId,
-) {
+fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
     let node: checked::Expr = b.expr(id)
     e->wide(node.type.word())
-    var origin: bool = false
     match node.kind {
         checked::ExprKind.Int => {
             e->byte(0)
-            e->wide(node.kind.value)
-            e->wide(0)
-            origin = true
+            e->wide(node.kind.value.low)
+            e->wide(node.kind.value.high)
         }
         checked::ExprKind.Bool => {
             e->byte(25)
             e->flag(node.kind.value)
-            origin = true
         }
         checked::ExprKind.Local => {
             e->byte(26)
-            e->word(node.kind.local.index - body.locals.start)
-            origin = true
+            e->word(node.kind.local)
         }
         checked::ExprKind.Binary => {
             e->byte(33)
-            match node.kind.op {
-                checked::BinaryOp.AddWrap => e->byte(5)
-                checked::BinaryOp.SubWrap => e->byte(6)
-            }
-            e->ref(Pending.Expr{ id: node.kind.left })
-            e->ref(Pending.Expr{ id: node.kind.right })
-            e->loc(src, node.kind.at)
+            e->byte(checked::tag_of(checked::BIN_OPS, node.kind.op))
+            e->ref(Pending.Expr{ id: node.kind.lhs })
+            e->ref(Pending.Expr{ id: node.kind.rhs })
+            e->loc(b, node.kind.loc)
         }
-        checked::ExprKind.Struct => {
+        checked::ExprKind.StructLit => {
             e->byte(42)
-            e->ref(Pending.NoItems)  // fields
-            e->loc(src, node.span.start)
-            e->flag(false)  // view
-            e->flag(false)  // borrowed
+            e->ref(Pending.Items{ run: node.kind.fields })
+            e->loc(b, node.kind.loc)
+            e->flag(node.kind.view)
+            e->flag(node.kind.borrowed)
         }
-        checked::ExprKind.Err => panic("an erred body has no checked-image row")
+        _ => panic("an expression outside this row writer")
     }
-    e->flag(false)  // constant_array
+    e->flag(node.constant_array)
+    if node.run_item != null {
+        panic("a run item outside this row writer")
+    }
     e->flag(false)  // run_item
-    for _ in 0..<8 {
-        e->byte(0)  // intent: snapshot, by_value, no flags
-    }
-    e->flag(origin)
-    if origin {
-        e->ref(Pending.Loc{ at: node.span.start })
+    let intent: checked::Intent = node.intent
+    e->byte(checked::tag_of(checked::ITEMS_INTENTS, intent.items))
+    e->byte(checked::tag_of(checked::OUTPUT_INTENTS, intent.output))
+    e->flag(intent.static_string)
+    e->flag(intent.write_back)
+    e->flag(intent.take)
+    e->flag(intent.run_base)
+    e->flag(intent.copied_at_turn)
+    e->byte(0)
+    let origin: ?checked::LocId = node.origin
+    if origin == null {
+        e->flag(false)
+    } else {
+        e->flag(true)
+        e->ref(Pending.Loc{ id: origin })
     }
 }
 
@@ -662,8 +589,9 @@ fn empty(n: u32) {
 /// `checked.facts.Template`, column by column.
 fn (e: mut Enc)->template(b: checked::Bodies, packet: checked::Facts) {
     let rows: checked::FactRows = b.fact_rows()
-    e->word(packet.occurrences.count)
-    for row in rows.occurrence_rows(packet) {
+    let t: checked::Template = rows.template(packet.template)
+    e->word(t.occurrences.count)
+    for row in rows.occurrence_rows(t) {
         e->word(row.parent.index)
         e->word(row.end)
         e->byte(occurrence_role_tag(row.role))
@@ -674,15 +602,15 @@ fn (e: mut Enc)->template(b: checked::Bodies, packet: checked::Facts) {
             e->word(value.index)
         }
     }
-    e->word(packet.values.count)
-    for row in rows.value_rows(packet) {
+    e->word(t.values.count)
+    for row in rows.value_rows(t) {
         e->wide(row.source.word())
         e->byte(mode_tag(row.mode))
         e->word(row.place.index)
         e->byte(backing_tag(row.backing))
     }
-    e->word(packet.binding_count)
-    let sig: checked::Signature = packet.signature
+    e->word(t.binding_count)
+    let sig: checked::Signature = t.signature
     e->range(sig.formals)
     e->wide(sig.result.source.word())
     e->byte(mode_tag(sig.result.mode))
@@ -693,24 +621,25 @@ fn (e: mut Enc)->template(b: checked::Bodies, packet: checked::Facts) {
     e->maybe_word(sig.in_formal)
     match sig.convention {
         checked::Convention.Kova => e->byte(0)
+        _ => panic("a calling convention outside this row writer")
     }
-    empty(packet.tracked_parts.count)
+    empty(t.tracked_parts.count)
     e->word(0)
-    empty(packet.replacements.count)
+    empty(t.replacements.count)
     e->word(0)
-    empty(packet.replacement_parts.count)
+    empty(t.replacement_parts.count)
     e->word(0)
-    e->word(packet.owners.count)
-    for row in rows.owner_rows(packet) {
+    e->word(t.owners.count)
+    for row in rows.owner_rows(t) {
         e->word(row.binding)
         e->byte(mode_tag(row.mode))
     }
-    empty(packet.places.count)
+    empty(t.places.count)
     e->word(0)
-    empty(packet.temporary_homes.count)
+    empty(t.temporary_homes.count)
     e->word(0)
-    e->word(packet.boundaries.count)
-    for row in rows.boundary_rows(packet) {
+    e->word(t.boundaries.count)
+    for row in rows.boundary_rows(t) {
         e->word(row.ordinal)
         e->word(row.site.index)
         e->byte(boundary_role_tag(row.role))
@@ -759,8 +688,8 @@ fn (e: mut Enc)->template(b: checked::Bodies, packet: checked::Facts) {
         e->flag(false)  // foreign
         e->flag(false)  // items
     }
-    e->word(packet.storage.count)
-    for row in rows.storage_rows(packet) {
+    e->word(t.storage.count)
+    for row in rows.storage_rows(t) {
         e->word(row.place.index)
         e->point(row.begin)
         e->byte(extent_tag(row.extent))
@@ -769,37 +698,37 @@ fn (e: mut Enc)->template(b: checked::Bodies, packet: checked::Facts) {
             _ => panic("a storage acquisition outside this row writer")
         }
     }
-    empty(packet.run_effects.count)
+    empty(t.run_effects.count)
     e->word(0)
-    empty(packet.components.count)
+    empty(t.components.count)
     e->word(0)
-    empty(packet.capture_sites.count)
+    empty(t.capture_sites.count)
     e->word(0)
-    empty(packet.task_records.count)
+    empty(t.task_records.count)
     e->word(0)
-    empty(packet.iterator_passes.count)
+    empty(t.iterator_passes.count)
     e->word(0)
-    empty(packet.captures.count)
+    empty(t.captures.count)
     e->word(0)
-    e->word(packet.points.count)
-    for row in rows.point_rows(packet) {
+    e->word(t.points.count)
+    for row in rows.point_rows(t) {
         e->point(row.point)
         e->range(row.actions)
         e->tail_id(row.head)
         e->tail_id(row.stop)
         e->range(row.after)
     }
-    e->word(packet.point_starts.count)
-    for start in rows.point_start_rows(packet) {
+    e->word(t.point_starts.count)
+    for start in rows.point_start_rows(t) {
         e->word(start)
     }
-    e->word(packet.tails.count)
-    for row in rows.tail_rows(packet) {
+    e->word(t.tails.count)
+    for row in rows.tail_rows(t) {
         e->tail_id(row.parent)
         e->range(row.actions)
     }
-    e->word(packet.actions.count)
-    for action in rows.action_run(packet, checked::Range{ start: 0, len: packet.actions.count }) {
+    e->word(t.actions.count)
+    for action in rows.action_rows(t) {
         let target: checked::Target = action.target
         match target {
             checked::Target.Binding => {

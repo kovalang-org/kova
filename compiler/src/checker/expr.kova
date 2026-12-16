@@ -31,11 +31,9 @@ fn (w: mut BodyWorkspace)->expression(
                 continue
             }
             ast::ExprKind.Binary => {
-                let op: checked::BinaryOp
-                match kind.op {
-                    ast::BinOp.AddWrap => op = checked::BinaryOp.AddWrap
-                    ast::BinOp.SubWrap => op = checked::BinaryOp.SubWrap
-                    _ => return BodyError.OutsideSlice
+                let op: ast::BinOp = kind.op
+                if op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
+                    return BodyError.OutsideSlice
                 }
                 w.frames->push(
                     CheckFrame.Binary{
@@ -53,7 +51,7 @@ fn (w: mut BodyWorkspace)->expression(
                 return null
             }
             ast::ExprKind.Name => {
-                let found: ?checked::ExprId = try check_name(
+                let found: ?checked::ExprId = try w.check_name(
                     mut out,
                     src,
                     w.names.items(),
@@ -71,9 +69,10 @@ fn (w: mut BodyWorkspace)->expression(
             ast::ExprKind.Bool => {
                 value = out->add_expr(
                     checked::Expr{
-                        span: span,
                         type: checked::BOOL,
                         kind: checked::ExprKind.Bool{ value: kind.value },
+                        origin: out->add_loc(w.loc(src, span.start)),
+                        ..
                     },
                 )
             }
@@ -83,9 +82,12 @@ fn (w: mut BodyWorkspace)->expression(
                 }
                 value = out->add_expr(
                     checked::Expr{
-                        span: span,
                         type: checked::TYPE_U64,
-                        kind: checked::ExprKind.Int{ value: kind.magnitude },
+                        kind: checked::ExprKind.Int{
+                            value: checked::Int128.of_u64(kind.magnitude),
+                        },
+                        origin: out->add_loc(w.loc(src, span.start)),
+                        ..
                     },
                 )
             }
@@ -101,11 +103,18 @@ fn (w: mut BodyWorkspace)->expression(
                 var made: ?checked::ExprId = null
                 for decl in scope.empty_held_types {
                     if src.spelling(decl.name) == text {
+                        let fields: checked::ExprRun = out->add_items([])
+                        let at: checked::Loc = w.loc(src, span.start)
                         made = out->add_expr(
                             checked::Expr{
-                                span: span,
                                 type: decl.type,
-                                kind: checked::ExprKind.Struct,
+                                kind: checked::ExprKind.StructLit{
+                                    fields: fields,
+                                    loc: at,
+                                    view: false,
+                                    borrowed: false,
+                                },
+                                ..
                             },
                         )
                         break
@@ -126,8 +135,8 @@ fn (w: mut BodyWorkspace)->expression(
 /// An operator whose operands are both checked.
 fn (w: mut BodyWorkspace)->binary(
     out: mut checked::Bodies,
-    span: checked::Span,
-    op: checked::BinaryOp,
+    src: diag::Source,
+    op: ast::BinOp,
     at: u32,
     want: ?checked::Type,
     left: checked::ExprId,
@@ -143,9 +152,9 @@ fn (w: mut BodyWorkspace)->binary(
     }
     let value: checked::ExprId = out->add_expr(
         checked::Expr{
-            span: span,
             type: checked::TYPE_U64,
-            kind: checked::ExprKind.Binary{ op: op, left: left, right: right, at: at },
+            kind: checked::ExprKind.Binary{ op: op, lhs: left, rhs: right, loc: w.loc(src, at) },
+            ..
         },
     )
     try fits(out, value, want)
@@ -162,7 +171,7 @@ fn fits(out: checked::Bodies, value: checked::ExprId, hint: ?checked::Type) !Bod
 
 /// A local, innermost first, then a constant of the file. An unknown name is
 /// reported, and null.
-fn check_name(
+fn (w: BodyWorkspace).check_name(
     out: mut checked::Bodies,
     src: diag::Source,
     locals: []Binding,
@@ -177,12 +186,13 @@ fn check_name(
         remaining -= 1
         let binding: Binding = locals[remaining]
         if src.spelling(binding.name) == name {
-            let ty: checked::Type = out.local(binding.local).type
+            let ty: checked::Type = out.local_row(binding.local).type
             return out->add_expr(
                 checked::Expr{
-                    span: span,
                     type: ty,
-                    kind: checked::ExprKind.Local{ local: binding.local },
+                    kind: checked::ExprKind.Local{ local: binding.local.index - w.locals_base },
+                    origin: out->add_loc(w.loc(src, span.start)),
+                    ..
                 },
             )
         }
@@ -193,7 +203,12 @@ fn check_name(
             return BodyError.OutsideSlice
         }
         return out->add_expr(
-            checked::Expr{ span: span, type: c.type, kind: checked::ExprKind.Int{ value: c.bits } },
+            checked::Expr{
+                type: c.type,
+                kind: checked::ExprKind.Int{ value: checked::Int128.of_u64(c.bits) },
+                origin: out->add_loc(w.loc(src, span.start)),
+                ..
+            },
         )
     }
     if name.len() == 0 || name[0] < 'a' || name[0] > 'z' {

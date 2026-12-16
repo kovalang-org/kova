@@ -1,0 +1,953 @@
+//! The checked module: declarations of functions, tests and types, the
+//! image's tables and entries, and the C headers a build uses, in the
+//! existing compiler's shape. Function and type slots are positions in the
+//! installed prefix's rows followed by the module's own; a slot below the
+//! prefix that the module changes has a private copy (`prefix_functions`,
+//! `prefix_types`). Pointer-shared rows of the existing compiler (an `export
+//! fn` type, a C record, a C function type) are rows with IDs here.
+
+import std
+
+pub type ExportFnId = Id<ExportFn>
+
+pub type ForeignRecordId = Id<ForeignRecord>
+
+pub type FnTypeId = Id<FnType>
+
+pub type ForeignTypeId = Id<ForeignType>
+
+pub type PrototypeId = Id<Prototype>
+
+pub type SourceId = Id<SourceRow>
+
+pub type FunctionId = Id<Function>
+
+/// What a checked body is of, as its key names it.
+pub enum BodyRole implements std::Equality {
+    Function,
+    Iterator,
+    Hoisted,
+    Writable,
+    TestBody,
+    Closure,
+    Generated,
+}
+
+pub const BODY_ROLES: [7]BodyRole = [
+    BodyRole.Function,
+    BodyRole.Iterator,
+    BodyRole.Hoisted,
+    BodyRole.Writable,
+    BodyRole.TestBody,
+    BodyRole.Closure,
+    BodyRole.Generated,
+]
+
+/// The logical body key: package and path, the half-open byte span of the
+/// declaration, its role and lexical chain (the encoded nested origin), and
+/// for an instance its canonical type arguments. `text` is the key as one
+/// spelling, which joins a body across compilations.
+pub struct BodyKey {
+    pub package: Text,
+    pub path: Text,
+    pub span: Span,
+    pub role: BodyRole = BodyRole.Function,
+    pub lexical: Text = Text{ .. },
+    pub template: bool = false,
+    pub arguments: ?Text = null,
+    pub text: Text,
+}
+
+/// A body's flags in an installed std pack.
+pub struct PackFlags {
+    pub own_file: bool = false,
+    pub seed: bool = false,
+    pub simulated: bool = false,
+    pub threaded: bool = false,
+    /// 28 bits.
+    pub c: u32 = 0,
+}
+
+pub enum Runtime implements std::Equality {
+    Os,
+    Math,
+    Simd,
+    Sum,
+    Lanes,
+}
+
+pub const RUNTIMES: [5]Runtime = [
+    Runtime.Os,
+    Runtime.Math,
+    Runtime.Simd,
+    Runtime.Sum,
+    Runtime.Lanes,
+]
+
+pub enum ExportKind implements std::Equality {
+    Value,
+    Pointer,
+    String,
+    Slice,
+    MutSlice,
+    Handle,
+    Raw,
+}
+
+pub const EXPORT_KINDS: [7]ExportKind = [
+    ExportKind.Value,
+    ExportKind.Pointer,
+    ExportKind.String,
+    ExportKind.Slice,
+    ExportKind.MutSlice,
+    ExportKind.Handle,
+    ExportKind.Raw,
+]
+
+pub enum ExportRet implements std::Equality {
+    Value,
+    Handle,
+    Optional,
+}
+
+pub const EXPORT_RETS: [3]ExportRet = [ExportRet.Value, ExportRet.Handle, ExportRet.Optional]
+
+/// How C passes one parameter of an `export fn`.
+pub struct ExportParam {
+    pub at: Loc,
+    pub kind: ExportKind,
+    pub item: Type = TYPE_U8,
+    pub mode: ParamMode = ParamMode.Borrow,
+    pub optional: bool = false,
+}
+
+/// The C ABI entry of an `export fn`.
+pub struct Export {
+    pub doc: Run<Text>,
+    pub header: bool,
+    pub params: Run<ExportParam>,
+    pub io: bool = false,
+    pub at: Loc,
+    pub line_text: Text,
+    pub ret: ExportRet = ExportRet.Value,
+}
+
+pub struct DispatchSignature {
+    pub formals: Run<ValueType>,
+    pub result: ValueType,
+}
+
+pub struct ReaderRead {
+    pub name: Text,
+    pub loc: Loc,
+}
+
+/// A source file a row names by reference (a C wrapper's mark site).
+pub struct SourceRow {
+    pub name: Text,
+    pub package_path: ?Text = null,
+    pub text: Text,
+    pub line_starts: Run<u32>,
+    pub in_std: bool = false,
+    pub module: Text,
+    pub root: bool = false,
+    pub partial_module: bool = false,
+    pub partial_package: bool = false,
+    pub cast_probe: ?CastProbe = null,
+    pub package: ?u32 = null,
+    pub internals: Run<Text>,
+    pub own_lines: bool = false,
+}
+
+pub struct CastProbe {
+    pub at: u32,
+    pub checked: bool,
+}
+
+/// A source file: a file row of the build, by position, or a row of its own.
+pub enum SourceRef {
+    File {
+        file: u32,
+    },
+    Row {
+        id: SourceId,
+    },
+}
+
+pub struct MarkSite {
+    pub src: SourceRef,
+    pub at: u32,
+    pub name: Text,
+}
+
+pub struct Function {
+    pub pack_flags: ?PackFlags = null,
+    /// The checker's declaration or instance identity.
+    pub identity: ?Text = null,
+    /// The type it is attached to, as written; text to show only.
+    pub owner: ?Text = null,
+    pub name: Text,
+    pub on_value: bool = false,
+    pub declared_operator: bool = false,
+    pub twin: bool = false,
+    pub file: Text,
+    /// The parameters are the body's first `params` locals.
+    pub params: u32,
+    pub loc: ?Loc = null,
+    pub ret: ?Type,
+    pub view: bool = false,
+    pub place: ResultPlace = ResultPlace.None,
+    pub reached: bool = true,
+    pub generic: bool = false,
+    pub dispatch: bool = false,
+    pub dispatch_signature: ?DispatchSignature = null,
+    pub in_std: bool = false,
+    pub own_lines: bool = false,
+    pub runtime: ?Runtime = null,
+    pub module: ?Text = null,
+    pub exported: ?Export = null,
+    pub iterator_: bool = false,
+    pub reader_read: ?ReaderRead = null,
+    pub c_call_mark: ?CallMark = null,
+    pub c_mark_site: ?MarkSite = null,
+    pub body: BodyId,
+    /// The logical key the image's receipt gave the body, if any.
+    pub key: ?BodyKey = null,
+}
+
+pub enum TestIo implements std::Equality {
+    None,
+    Real,
+    Simulated,
+}
+
+pub const TEST_IOS: [3]TestIo = [TestIo.None, TestIo.Real, TestIo.Simulated]
+
+pub struct TestPanics {
+    pub text: Text,
+    pub written: Text,
+}
+
+pub struct Test {
+    pub loc: ?Loc = null,
+    pub identity: ?Text = null,
+    pub name: Text,
+    pub file: Text,
+    pub body: BodyId,
+    pub c_call_mark: ?CallMark = null,
+    pub c_mark_site: ?MarkSite = null,
+    pub io: TestIo = TestIo.None,
+    pub panics: ?TestPanics = null,
+    pub key: ?BodyKey = null,
+}
+
+/// A function slot below the prefix that this module changed.
+pub struct PrefixFunction {
+    pub slot: u32,
+    pub function: Function,
+}
+
+pub struct FieldOffset {
+    pub offset: u64,
+    pub alignment: u64,
+}
+
+pub struct Field {
+    pub name: Text,
+    pub type: Type,
+    pub indirect_: bool = false,
+    pub c_at: ?FieldOffset = null,
+}
+
+pub struct Variant {
+    pub name: Text,
+    pub fields: Run<Field>,
+}
+
+pub struct Interface {
+    pub slots: Run<u32>,
+    pub ancestors: Run<u32>,
+}
+
+pub struct FuncParam {
+    pub type: Type,
+    pub mode: ParamMode,
+}
+
+/// A function type's parameters and its result, null when it returns nothing.
+pub struct Func {
+    pub params: Run<FuncParam>,
+    pub ret: ?Type,
+}
+
+pub enum DropStorage implements std::Equality {
+    None,
+    TableEntries,
+    HandleSlots,
+    Mutex,
+    RwMutex,
+    Sender,
+    Receiver,
+}
+
+pub const DROP_STORAGES: [7]DropStorage = [
+    DropStorage.None,
+    DropStorage.TableEntries,
+    DropStorage.HandleSlots,
+    DropStorage.Mutex,
+    DropStorage.RwMutex,
+    DropStorage.Sender,
+    DropStorage.Receiver,
+]
+
+pub struct ListFields {
+    pub items: u32,
+    pub count: u32,
+}
+
+pub struct Layout {
+    pub size: u64,
+    pub align: u64,
+}
+
+/// A struct with its fields, or an enum with its variants.
+pub struct TypeDecl {
+    pub identity: ?Text = null,
+    pub name: Text,
+    pub generic: bool = false,
+    pub exported: bool = false,
+    pub header: bool = false,
+    pub fields: Run<Field>,
+    pub variants: ?Run<Variant>,
+    pub interface_: ?Interface = null,
+    pub equality: bool = false,
+    pub eq: ?u32 = null,
+    pub lt: ?u32 = null,
+    pub hash: ?u32 = null,
+    pub format: ?u32 = null,
+    pub format_literal: bool = false,
+    pub derived_hash: bool = false,
+    pub pointee: ?Type = null,
+    pub export_fn: ?ExportFnId = null,
+    pub func: ?Func = null,
+    pub mutex: bool = false,
+    pub used: bool = false,
+    pub drops: bool = false,
+    pub drop: ?u32 = null,
+    pub clone: ?u32 = null,
+    pub drop_storage: DropStorage = DropStorage.None,
+    pub handle: bool = false,
+    pub needs_drop: bool = false,
+    pub primitive: bool = false,
+    pub list: ?ListFields = null,
+    pub array: ?u64 = null,
+    pub copies_view: bool = false,
+    pub slice: ?Type = null,
+    pub null_field: ?u32 = null,
+    pub c_record: ?ForeignRecordId = null,
+    pub c_signature: ?FnTypeId = null,
+    pub layout: ?Layout = null,
+}
+
+/// A type slot below the prefix that this module changed.
+pub struct PrefixType {
+    pub slot: u32,
+    pub row: TypeDecl,
+}
+
+/// An `export fn` type.
+pub struct ExportFn {
+    pub func: Type,
+    pub params: Run<FuncParam>,
+    pub ret: ?Type,
+    /// Their positions are not recorded: each `at` is empty.
+    pub kinds: Run<ExportParam>,
+    pub ret_kind: ExportRet,
+    pub header: Text,
+}
+
+pub struct LongDouble {
+    pub size: u64,
+    pub item: u8,
+}
+
+pub struct Member {
+    pub name: Text,
+    pub offset: u64,
+    pub field: ?u32,
+    pub why: Text,
+    pub bits: ?u32,
+    /// Three bits.
+    pub bit_shift: u8 = 0,
+    pub long_double: ?LongDouble = null,
+    pub c_type: Text,
+    pub no_form: bool = false,
+}
+
+/// A C struct or union's layout from a package's `c.h`.
+pub struct ForeignRecord {
+    pub spelling: Text,
+    pub header: Text,
+    pub size: u64,
+    pub alignment: u64,
+    pub natural_alignment: u64,
+    pub members: Run<Member>,
+    pub unbuilt: ?Text = null,
+    pub pointer_shown: ?Text = null,
+    pub union_: bool = false,
+    pub function: ?FnTypeId = null,
+    pub export_fn: ?ExportFnId = null,
+}
+
+pub enum ForeignRank implements std::Equality {
+    Byte,
+    Short,
+    Int,
+    Long,
+    LongLong,
+}
+
+pub const FOREIGN_RANKS: [5]ForeignRank = [
+    ForeignRank.Byte,
+    ForeignRank.Short,
+    ForeignRank.Int,
+    ForeignRank.Long,
+    ForeignRank.LongLong,
+]
+
+pub struct ForeignInt {
+    pub bits: u16,
+    pub signed: bool,
+    pub rank: ForeignRank,
+    pub char: bool,
+    pub size: bool,
+}
+
+/// A C type as the header table describes it.
+pub enum ForeignType {
+    Void,
+    Bool,
+    Int {
+        int: ForeignInt,
+    },
+    Float {
+        bits: u16,
+    },
+    Pointer {
+        to: ForeignTypeId,
+        const_: bool,
+        to_c: Text,
+    },
+    Record {
+        name: Text,
+    },
+    Function {
+        type: FnTypeId,
+    },
+    Array {
+        len: u64,
+        item: ForeignTypeId,
+    },
+    Unsupported {
+        why: Text,
+    },
+}
+
+pub struct FnType {
+    pub params: Run<ForeignType>,
+    pub result: ForeignType,
+    pub c_params: Run<Text>,
+    pub c_result: Text,
+    pub names: Run<Text>,
+    pub variadic: bool,
+    pub spelling: Text,
+    pub declarator: Text,
+    pub convention: bool,
+    pub primitive_abi: bool,
+}
+
+/// Where in a C header: file, line, column and the line's text.
+pub struct Where {
+    pub file: Text,
+    pub line: u32,
+    pub col: u32,
+    pub text: Text,
+}
+
+/// A C prototype outside the module's C tables.
+pub struct Prototype {
+    pub params: Run<ForeignType>,
+    pub result: ForeignType,
+    pub c_params: Run<Text>,
+    pub c_result: Text,
+    pub variadic: bool,
+    pub old_style: bool,
+    pub defined: bool,
+    pub symbol: Text,
+    pub c_type: Text,
+    pub type: FnTypeId,
+    pub at: Where,
+}
+
+/// A C prototype: by its table's position among the build's C tables and
+/// its position in that table's functions, or a row of its own.
+pub enum PrototypeRef {
+    Table {
+        table: u32,
+        item: u32,
+    },
+    Row {
+        id: PrototypeId,
+    },
+}
+
+pub struct ForeignDeclaration {
+    pub package: Text,
+    pub header: Text,
+    pub name: Text,
+    pub prototype: PrototypeRef,
+}
+
+pub enum ExternType {
+    Value {
+        type: Type,
+    },
+    Int {
+        int: ForeignInt,
+    },
+    Pointer {
+        read_only: bool,
+    },
+}
+
+pub struct Extern {
+    pub name: Text,
+    pub symbol: Text,
+    pub params: Run<ExternType>,
+    pub ret: ExternType,
+    pub variadic: bool,
+    pub wraps: ?Text = null,
+    pub declaration: ?ForeignDeclaration = null,
+}
+
+pub struct MacroField {
+    pub holder: Text,
+    pub name: Text,
+    pub offset: u64,
+    pub size: u64,
+    pub at: Where,
+}
+
+pub struct Callback {
+    pub func: u32,
+    pub type: FnTypeId,
+    pub symbol: Text,
+}
+
+pub struct PointerCall {
+    pub symbol: Text,
+    pub type: FnTypeId,
+    pub native: ?Text = null,
+    pub params: Run<ExternType>,
+    pub ret: ExternType,
+}
+
+/// A package's `c.h` as the program uses it. `table` is the C table's
+/// position among the build's C tables.
+pub struct HeaderUse {
+    pub path: Text,
+    pub shown: Text,
+    pub dep: ?u32,
+    pub in_std: bool = false,
+    pub asked: Where,
+    pub table: u32,
+    pub names: Run<Text>,
+    pub externs: Run<Extern>,
+    pub macro_fields: Run<MacroField>,
+    pub callbacks: Run<Callback>,
+    pub pointer_calls: Run<PointerCall>,
+}
+
+/// The functions a type's table for an interface calls, and its ancestors'
+/// tables.
+pub struct Table {
+    pub iface: u32,
+    pub impl: Type,
+    pub fns: Run<?u32>,
+    pub bases: Run<u32>,
+}
+
+pub struct Thunk {
+    pub func: u32,
+    pub type: Type,
+}
+
+pub enum FnEntryTarget {
+    Kova {
+        func: u32,
+    },
+    Imported {
+        name: Text,
+        bridge: Text,
+    },
+    ExternAlias {
+        name: Text,
+        symbol: Text,
+    },
+}
+
+pub struct FnEntry {
+    pub target: FnEntryTarget,
+    pub symbol: Text,
+    pub type: ExportFnId,
+}
+
+pub struct Hashing {
+    pub int: u32,
+    pub string: u32,
+    pub mix: u32,
+    pub seed: u32,
+    pub bytes: u32,
+}
+
+pub struct ExportConst {
+    pub name: Text,
+    pub type: Type,
+    pub value: Int128,
+    pub hex: bool = false,
+    pub doc: Run<Text>,
+}
+
+/// A logical file of the image's body keys.
+pub struct FileKey {
+    pub name: Text,
+    pub package: Text,
+    pub path: Text,
+}
+
+/// The image metadata that the module's rows join to.
+pub struct Image {
+    pub std_link: Run<Text>,
+    pub snapshot: [16]u8,
+    pub prefix_functions: u32,
+    pub prefix_types: u32,
+    pub main: ?u32,
+    pub tables: Run<Table>,
+    pub thunks: Run<Thunk>,
+    pub fn_entries: Run<FnEntry>,
+    pub hashing: ?Hashing,
+    pub constants: Run<ExportConst>,
+}
+
+/// A checked compilation: its tree and facts, and its declarations.
+pub struct Module {
+    pub bodies: Bodies = Bodies{ .. },
+    pub image: ?Image = null,
+    functions: List<Function> = List<Function>.new(),
+    prefix_functions: List<PrefixFunction> = List<PrefixFunction>.new(),
+    tests: List<Test> = List<Test>.new(),
+    types: List<TypeDecl> = List<TypeDecl>.new(),
+    prefix_types: List<PrefixType> = List<PrefixType>.new(),
+    headers: List<HeaderUse> = List<HeaderUse>.new(),
+    files: List<FileKey> = List<FileKey>.new(),
+    fields: List<Field> = List<Field>.new(),
+    variants: List<Variant> = List<Variant>.new(),
+    func_params: List<FuncParam> = List<FuncParam>.new(),
+    export_fns: List<ExportFn> = List<ExportFn>.new(),
+    export_params: List<ExportParam> = List<ExportParam>.new(),
+    records: List<ForeignRecord> = List<ForeignRecord>.new(),
+    members: List<Member> = List<Member>.new(),
+    fn_types: List<FnType> = List<FnType>.new(),
+    foreign_types: List<ForeignType> = List<ForeignType>.new(),
+    prototypes: List<Prototype> = List<Prototype>.new(),
+    externs: List<Extern> = List<Extern>.new(),
+    extern_types: List<ExternType> = List<ExternType>.new(),
+    macro_fields: List<MacroField> = List<MacroField>.new(),
+    callbacks: List<Callback> = List<Callback>.new(),
+    pointer_calls: List<PointerCall> = List<PointerCall>.new(),
+    tables: List<Table> = List<Table>.new(),
+    optional_slots: List<?u32> = List<?u32>.new(),
+    thunks: List<Thunk> = List<Thunk>.new(),
+    fn_entries: List<FnEntry> = List<FnEntry>.new(),
+    constants: List<ExportConst> = List<ExportConst>.new(),
+    value_types: List<ValueType> = List<ValueType>.new(),
+    sources: List<SourceRow> = List<SourceRow>.new(),
+}
+
+pub fn Module.new() Module {
+    return Module{ .. }
+}
+
+pub fn (m: Module).text(t: Text) []u8 in m {
+    return m.bodies.text(t)
+}
+
+pub fn (m: mut Module)->intern(spelling: []u8) Text {
+    return m.bodies->intern(spelling)
+}
+
+pub fn (m: mut Module)->add_function(row: Function) FunctionId {
+    return add(mut m.functions, row)
+}
+
+pub fn (m: mut Module)->add_prefix_function(row: PrefixFunction) {
+    m.prefix_functions->push(row)
+}
+
+pub fn (m: mut Module)->add_test(row: Test) {
+    m.tests->push(row)
+}
+
+pub fn (m: mut Module)->add_type(row: TypeDecl) {
+    m.types->push(row)
+}
+
+pub fn (m: mut Module)->add_prefix_type(row: PrefixType) {
+    m.prefix_types->push(row)
+}
+
+pub fn (m: mut Module)->add_header(row: HeaderUse) {
+    m.headers->push(row)
+}
+
+pub fn (m: mut Module)->add_file(row: FileKey) {
+    m.files->push(row)
+}
+
+pub fn (m: Module).function_rows() []Function in m {
+    return m.functions[0..]
+}
+
+pub fn (m: Module).prefix_function_rows() []PrefixFunction in m {
+    return m.prefix_functions[0..]
+}
+
+pub fn (m: Module).test_rows() []Test in m {
+    return m.tests[0..]
+}
+
+pub fn (m: Module).type_rows() []TypeDecl in m {
+    return m.types[0..]
+}
+
+pub fn (m: Module).prefix_type_rows() []PrefixType in m {
+    return m.prefix_types[0..]
+}
+
+pub fn (m: Module).header_rows() []HeaderUse in m {
+    return m.headers[0..]
+}
+
+pub fn (m: Module).file_rows() []FileKey in m {
+    return m.files[0..]
+}
+
+pub fn (m: mut Module)->add_fields(rows: []Field) Run<Field> {
+    return add_run(mut m.fields, rows)
+}
+
+pub fn (m: Module).field_run(r: Run<Field>) []Field in m {
+    return rows_of(m.fields, r)
+}
+
+pub fn (m: mut Module)->add_variants(rows: []Variant) Run<Variant> {
+    return add_run(mut m.variants, rows)
+}
+
+pub fn (m: Module).variant_run(r: Run<Variant>) []Variant in m {
+    return rows_of(m.variants, r)
+}
+
+pub fn (m: mut Module)->add_func_params(rows: []FuncParam) Run<FuncParam> {
+    return add_run(mut m.func_params, rows)
+}
+
+pub fn (m: Module).func_param_run(r: Run<FuncParam>) []FuncParam in m {
+    return rows_of(m.func_params, r)
+}
+
+pub fn (m: mut Module)->add_export_params(rows: []ExportParam) Run<ExportParam> {
+    return add_run(mut m.export_params, rows)
+}
+
+pub fn (m: Module).export_param_run(r: Run<ExportParam>) []ExportParam in m {
+    return rows_of(m.export_params, r)
+}
+
+pub fn (m: mut Module)->add_members(rows: []Member) Run<Member> {
+    return add_run(mut m.members, rows)
+}
+
+pub fn (m: Module).member_run(r: Run<Member>) []Member in m {
+    return rows_of(m.members, r)
+}
+
+pub fn (m: mut Module)->add_foreign_types(rows: []ForeignType) Run<ForeignType> {
+    return add_run(mut m.foreign_types, rows)
+}
+
+pub fn (m: Module).foreign_type_run(r: Run<ForeignType>) []ForeignType in m {
+    return rows_of(m.foreign_types, r)
+}
+
+pub fn (m: mut Module)->add_externs(rows: []Extern) Run<Extern> {
+    return add_run(mut m.externs, rows)
+}
+
+pub fn (m: Module).extern_run(r: Run<Extern>) []Extern in m {
+    return rows_of(m.externs, r)
+}
+
+pub fn (m: mut Module)->add_extern_types(rows: []ExternType) Run<ExternType> {
+    return add_run(mut m.extern_types, rows)
+}
+
+pub fn (m: Module).extern_type_run(r: Run<ExternType>) []ExternType in m {
+    return rows_of(m.extern_types, r)
+}
+
+pub fn (m: mut Module)->add_macro_fields(rows: []MacroField) Run<MacroField> {
+    return add_run(mut m.macro_fields, rows)
+}
+
+pub fn (m: Module).macro_field_run(r: Run<MacroField>) []MacroField in m {
+    return rows_of(m.macro_fields, r)
+}
+
+pub fn (m: mut Module)->add_callbacks(rows: []Callback) Run<Callback> {
+    return add_run(mut m.callbacks, rows)
+}
+
+pub fn (m: Module).callback_run(r: Run<Callback>) []Callback in m {
+    return rows_of(m.callbacks, r)
+}
+
+pub fn (m: mut Module)->add_pointer_calls(rows: []PointerCall) Run<PointerCall> {
+    return add_run(mut m.pointer_calls, rows)
+}
+
+pub fn (m: Module).pointer_call_run(r: Run<PointerCall>) []PointerCall in m {
+    return rows_of(m.pointer_calls, r)
+}
+
+pub fn (m: mut Module)->add_tables(rows: []Table) Run<Table> {
+    return add_run(mut m.tables, rows)
+}
+
+pub fn (m: Module).table_run(r: Run<Table>) []Table in m {
+    return rows_of(m.tables, r)
+}
+
+pub fn (m: mut Module)->add_optional_slots(rows: []?u32) Run<?u32> {
+    return add_run(mut m.optional_slots, rows)
+}
+
+pub fn (m: Module).optional_slot_run(r: Run<?u32>) []?u32 in m {
+    return rows_of(m.optional_slots, r)
+}
+
+pub fn (m: mut Module)->add_thunks(rows: []Thunk) Run<Thunk> {
+    return add_run(mut m.thunks, rows)
+}
+
+pub fn (m: Module).thunk_run(r: Run<Thunk>) []Thunk in m {
+    return rows_of(m.thunks, r)
+}
+
+pub fn (m: mut Module)->add_fn_entries(rows: []FnEntry) Run<FnEntry> {
+    return add_run(mut m.fn_entries, rows)
+}
+
+pub fn (m: Module).fn_entry_run(r: Run<FnEntry>) []FnEntry in m {
+    return rows_of(m.fn_entries, r)
+}
+
+pub fn (m: mut Module)->add_constants(rows: []ExportConst) Run<ExportConst> {
+    return add_run(mut m.constants, rows)
+}
+
+pub fn (m: Module).constant_run(r: Run<ExportConst>) []ExportConst in m {
+    return rows_of(m.constants, r)
+}
+
+pub fn (m: mut Module)->add_value_types(rows: []ValueType) Run<ValueType> {
+    return add_run(mut m.value_types, rows)
+}
+
+pub fn (m: Module).value_type_run(r: Run<ValueType>) []ValueType in m {
+    return rows_of(m.value_types, r)
+}
+
+// Rows shared by reference: reserved when first named, filled when read.
+
+pub fn (m: mut Module)->add_export_fn(row: ExportFn) ExportFnId {
+    return add(mut m.export_fns, row)
+}
+
+pub fn (m: mut Module)->set_export_fn(id: ExportFnId, row: ExportFn) {
+    m.export_fns[usize(id.index)] = row
+}
+
+pub fn (m: Module).export_fn(id: ExportFnId) ExportFn in m {
+    return m.export_fns[usize(id.index)]
+}
+
+pub fn (m: mut Module)->add_record(row: ForeignRecord) ForeignRecordId {
+    return add(mut m.records, row)
+}
+
+pub fn (m: mut Module)->set_record(id: ForeignRecordId, row: ForeignRecord) {
+    m.records[usize(id.index)] = row
+}
+
+pub fn (m: Module).record(id: ForeignRecordId) ForeignRecord in m {
+    return m.records[usize(id.index)]
+}
+
+pub fn (m: mut Module)->add_fn_type(row: FnType) FnTypeId {
+    return add(mut m.fn_types, row)
+}
+
+pub fn (m: mut Module)->set_fn_type(id: FnTypeId, row: FnType) {
+    m.fn_types[usize(id.index)] = row
+}
+
+pub fn (m: Module).fn_type(id: FnTypeId) FnType in m {
+    return m.fn_types[usize(id.index)]
+}
+
+pub fn (m: mut Module)->add_foreign_type(row: ForeignType) ForeignTypeId {
+    return add(mut m.foreign_types, row)
+}
+
+pub fn (m: mut Module)->set_foreign_type(id: ForeignTypeId, row: ForeignType) {
+    m.foreign_types[usize(id.index)] = row
+}
+
+pub fn (m: Module).foreign_type(id: ForeignTypeId) ForeignType in m {
+    return m.foreign_types[usize(id.index)]
+}
+
+pub fn (m: mut Module)->add_prototype(row: Prototype) PrototypeId {
+    return add(mut m.prototypes, row)
+}
+
+pub fn (m: mut Module)->set_prototype(id: PrototypeId, row: Prototype) {
+    m.prototypes[usize(id.index)] = row
+}
+
+pub fn (m: Module).prototype(id: PrototypeId) Prototype in m {
+    return m.prototypes[usize(id.index)]
+}
+
+pub fn (m: mut Module)->add_source(row: SourceRow) SourceId {
+    return add(mut m.sources, row)
+}
+
+pub fn (m: mut Module)->set_source(id: SourceId, row: SourceRow) {
+    m.sources[usize(id.index)] = row
+}
+
+pub fn (m: Module).source(id: SourceId) SourceRow in m {
+    return m.sources[usize(id.index)]
+}

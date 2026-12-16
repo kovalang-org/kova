@@ -31,7 +31,10 @@ pub struct HeldType {
 }
 
 pub struct BodyInput {
-    pub key: checked::BodyKey,
+    /// The declaration's half-open source span.
+    pub span: checked::Span,
+    /// The body's run-local fact key.
+    pub fact_key: checked::FactKey,
     pub params: List<checked::Type>,
     pub result: checked::Type,
     /// The file's constants by name: a name no local binds is looked up here.
@@ -53,9 +56,9 @@ struct Binding {
     local: checked::LocalId,
 }
 
+/// A block's statements so far: the pending rows from `base` up.
 struct ScopeRows {
-    first: ?checked::StmtId = null,
-    last: ?checked::StmtId = null,
+    base: u32,
 }
 
 struct EnterIf {
@@ -66,7 +69,7 @@ struct EnterIf {
 
 struct EndIf {
     cond: checked::ExprId,
-    yes: checked::BlockId,
+    yes: checked::Block,
     yes_leaves: bool,
     span: checked::Span,
 }
@@ -91,7 +94,7 @@ struct ScopeState {
     block: ast::Block,
     next: u32 = 0,
     restore: u32,
-    rows: ScopeRows = ScopeRows{ .. },
+    rows: ScopeRows,
     leaves: bool = false,
     resume: Completion,
 }
@@ -115,7 +118,7 @@ enum CheckFrame {
     /// A wrapping operator: its left operand, then its right.
     Binary {
         span: checked::Span,
-        op: checked::BinaryOp,
+        op: ast::BinOp,
         at: u32,
         want: ?checked::Type,
         right: ast::ExprRef,
@@ -144,12 +147,20 @@ const CHECK_FRAME_BYTES: usize = 96
 
 const BINDING_BYTES: usize = 16
 
+const STMT_BYTES: usize = 128
+
 /// Bytes of frames and bindings each stack keeps between bodies.
 const CHECK_KEEP_BYTES: usize = 16384
 
 pub struct BodyWorkspace {
     names: work::Work<Binding>,
     frames: work::Work<CheckFrame>,
+    /// Statements of the open blocks, innermost last; a block's are published
+    /// as one run when it closes.
+    pending: work::Work<checked::Stmt>,
+    /// The first local row of the body being checked.
+    locals_base: u32 = 0,
+    file: checked::Text = checked::EMPTY_TEXT,
     /// The body's one error expression, made at its first error.
     failed: ?checked::ExprId = null,
     seal: SealWork,
@@ -159,6 +170,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
     return BodyWorkspace{
         names: work::Work<Binding>.new(),
         frames: work::Work<CheckFrame>.new(),
+        pending: work::Work<checked::Stmt>.new(),
         seal: SealWork.new(),
         ..
     }
@@ -172,6 +184,7 @@ pub fn (w: BodyWorkspace).peak_resume_rows() [3]usize {
 fn (w: mut BodyWorkspace)->reset() {
     w.names->reset(BINDING_BYTES, CHECK_KEEP_BYTES)
     w.frames->reset(CHECK_FRAME_BYTES, CHECK_KEEP_BYTES)
+    w.pending->reset(STMT_BYTES, CHECK_KEEP_BYTES)
     w.seal->reset()
     w.failed = null
 }
@@ -213,7 +226,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         }
         _ => return BodyError.WrongDeclaration
     }
-    if start != input.key.span.start || end + 1 != input.key.span.end {
+    if start != input.span.start || end + 1 != input.span.end {
         return BodyError.WrongDeclaration
     }
     // A body the parser deferred is read now; one it read eagerly is used as read.
@@ -235,6 +248,8 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         return BodyOutcome.Unparsed
     }
     let mark: checked::BodyMark = out->mark()
+    w.locals_base = out.locals_since(mark).start
+    w.file = out->intern(source.name)
     let materialized: ast::Decl = file.decls[decl]
     match materialized {
         ast::Decl.Func => {
@@ -243,8 +258,9 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
                     out->rollback(mark)
                     return BodyError.OutsideSlice
                 }
+                let name: String = source.spelling(param.name.spelling)
                 let local: checked::LocalId = out->add_local(
-                    checked::Local{ type: input.params[i], at: param.name.start, drops: false, .. },
+                    checked::Local{ name: out->intern(name), type: input.params[i], .. },
                 )
                 w.names->push(Binding{ name: param.name.spelling, local: local })
             }
@@ -252,7 +268,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         _ => panic("deferred function changed declaration kind")
     }
     let base: usize = w.frames.len()
-    let walked: checked::BlockId!BodyError = w->walk(
+    let walked: checked::Block!BodyError = w->walk(
         mut out,
         source,
         file.arena,
@@ -265,24 +281,24 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         out->rollback(mark)
         return walked.error
     }
-    let locals: checked::Run<checked::Local> = out.local_run(mark)
+    let locals: checked::Run<checked::Local> = out.locals_since(mark)
     let formals = u32(input.params.len())
     let erred: bool = diagnostics.items.len() != first_diag
-    let facts: ?checked::Facts
+    let root: checked::Block = walked
+    let facts: ?checked::FactsId
     if erred {
         facts = null
     } else {
-        facts = w.seal->body(mut out, walked, locals, formals, input.result)
+        facts = w.seal->body(mut out, root.stmts, locals, formals, input.result, input.fact_key)
     }
     let body: checked::BodyId = out->publish(
         checked::Body{
-            key: input.key,
-            block: walked,
-            locals: locals,
-            formals: formals,
-            result: input.result,
-            erred: erred,
             facts: facts,
+            locals: locals,
+            stmts: root.stmts,
+            end: root.end,
+            erred: erred,
+            ..
         },
     )
     return BodyOutcome.Published{ body: body }
@@ -295,7 +311,7 @@ fn (w: mut BodyWorkspace)->walk(
     input: BodyInput,
     block: ast::Block,
     diagnostics: mut diag::DiagnosticList,
-) checked::BlockId!BodyError {
+) checked::Block!BodyError {
     let base: usize = w.frames.len()
     w->open_scope(block, Completion.Body)
     // The value of the expression that just finished, for the frame below it.
@@ -325,7 +341,7 @@ fn (w: mut BodyWorkspace)->walk(
                         BinaryTurn.Right => {
                             value = try w->binary(
                                 mut out,
-                                frame.span,
+                                source,
                                 frame.op,
                                 frame.at,
                                 frame.want,
@@ -338,7 +354,8 @@ fn (w: mut BodyWorkspace)->walk(
                 CheckFrame.Ret => {
                     // A `return` of a value that failed is left out of the tree.
                     if out.expr(v).type != checked::ERR {
-                        w->append(mut out, base, frame.span, checked::StmtKind.Ret{ value: v })
+                        let loc: checked::Loc = w.loc(source, frame.span.start)
+                        w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
                     }
                 }
                 CheckFrame.Cond => {
@@ -348,18 +365,18 @@ fn (w: mut BodyWorkspace)->walk(
                 CheckFrame.Held => {
                     let init: checked::Expr = out.expr(v)
                     match init.kind {
-                        checked::ExprKind.Struct => {}
+                        checked::ExprKind.StructLit => {}
                         _ => return BodyError.OutsideSlice
                     }
+                    let ordinal: u32 = out.next_local().index - w.locals_base
+                    // No name reaches it; the existing compiler spells it by ordinal.
                     let local: checked::LocalId = out->add_local(
-                        checked::Local{ type: init.type, at: frame.at, drops: true, hidden: true },
+                        checked::Local{ name: out->intern("${ordinal}hold"), type: init.type, .. },
                     )
                     w->open_scope(frame.body, Completion.Hold{ span: frame.span })
                     w->append(
-                        mut out,
                         base,
-                        frame.span,
-                        checked::StmtKind.Local{ local: local, value: v },
+                        checked::Stmt.Local{ local: local.index - w.locals_base, value: v },
                     )
                 }
                 _ => panic("a checked value with no frame waiting for it")
@@ -381,17 +398,13 @@ fn (w: mut BodyWorkspace)->walk(
             CheckFrame.Scope => {
                 let scope: ScopeState = frame.scope
                 if scope.next == scope.block.stmts.count {
-                    let done: checked::BlockId = out->add_block(
-                        checked::Block{ first: scope.rows.first, close: scope.block.end },
-                    )
+                    let done = checked::Block{
+                        stmts: w->flush(mut out, scope.rows),
+                        end: w.loc(source, scope.block.end),
+                        ..
+                    }
                     w.names->cut(usize(scope.restore))
-                    let finished: ?checked::BlockId = try w->finish(
-                        mut out,
-                        base,
-                        input,
-                        scope,
-                        done,
-                    )
+                    let finished: ?checked::Block = try w->finish(mut out, base, input, scope, done)
                     if finished != null {
                         return finished
                     }
@@ -472,8 +485,8 @@ fn (w: mut BodyWorkspace)->finish(
     base: usize,
     input: BodyInput,
     scope: ScopeState,
-    done: checked::BlockId,
-) ?checked::BlockId!BodyError {
+    done: checked::Block,
+) ?checked::Block!BodyError {
     match scope.resume {
         Completion.Body => {
             if !scope.leaves || !scalar(input.result) || w.frames.len() != base {
@@ -483,11 +496,7 @@ fn (w: mut BodyWorkspace)->finish(
         }
         Completion.Hold => {
             var parent: ScopeState = w->pop_scope(base)
-            parent.rows->add_stmt(
-                mut out,
-                scope.resume.span,
-                checked::StmtKind.Block{ block: done },
-            )
+            w.pending->push(checked::Stmt.Block{ stmts: done.stmts, end: done.end })
             parent.leaves = scope.leaves
             w.frames->push(CheckFrame.Scope{ scope: parent })
         }
@@ -503,22 +512,16 @@ fn (w: mut BodyWorkspace)->finish(
                 }
                 w->open_scope(other, Completion.IfNo{ state: state })
             } else {
-                w->append(
-                    mut out,
-                    base,
-                    saved.span,
-                    checked::StmtKind.If{ cond: saved.cond, yes: done, no: null },
-                )
+                let conds: checked::ExprRun = out->add_items([saved.cond])
+                w->append(base, checked::Stmt.If{ conds: conds, blocks: out->add_blocks([done]) })
             }
         }
         Completion.IfNo => {
             let saved: EndIf = scope.resume.state
             var parent: ScopeState = w->pop_scope(base)
-            parent.rows->add_stmt(
-                mut out,
-                saved.span,
-                checked::StmtKind.If{ cond: saved.cond, yes: saved.yes, no: done },
-            )
+            let conds: checked::ExprRun = out->add_items([saved.cond])
+            let blocks: checked::Run<checked::Block> = out->add_blocks([saved.yes, done])
+            w.pending->push(checked::Stmt.If{ conds: conds, blocks: blocks })
             parent.leaves = scope.leaves && saved.yes_leaves
             w.frames->push(CheckFrame.Scope{ scope: parent })
         }
@@ -527,7 +530,14 @@ fn (w: mut BodyWorkspace)->finish(
 }
 
 fn (w: mut BodyWorkspace)->open_scope(block: ast::Block, resume: Completion) {
-    let scope = ScopeState{ block: block, restore: u32(w.names.len()), resume: resume, .. }
+    let rows = ScopeRows{ base: u32(w.pending.len()) }
+    let scope = ScopeState{
+        block: block,
+        restore: u32(w.names.len()),
+        rows: rows,
+        resume: resume,
+        ..
+    }
     w.frames->push(CheckFrame.Scope{ scope: scope })
 }
 
@@ -539,31 +549,27 @@ fn (w: mut BodyWorkspace)->pop_scope(base: usize) ScopeState {
     }
 }
 
-/// Add a statement to the innermost open block.
-fn (w: mut BodyWorkspace)->append(
-    out: mut checked::Bodies,
-    base: usize,
-    span: checked::Span,
-    kind: checked::StmtKind,
-) {
-    var scope: ScopeState = w->pop_scope(base)
-    scope.rows->add_stmt(mut out, span, kind)
+/// Add a statement to the innermost open block, which is on top.
+fn (w: mut BodyWorkspace)->append(base: usize, row: checked::Stmt) {
+    let scope: ScopeState = w->pop_scope(base)
+    w.pending->push(row)
     w.frames->push(CheckFrame.Scope{ scope: scope })
 }
 
-fn (rows: mut ScopeRows)->add_stmt(
+/// Publish a closed block's statements as one run.
+fn (w: mut BodyWorkspace)->flush(
     out: mut checked::Bodies,
-    span: checked::Span,
-    kind: checked::StmtKind,
-) {
-    let id: checked::StmtId = out->add_stmt(checked::Stmt{ span: span, kind: kind, .. })
-    let last: ?checked::StmtId = rows.last
-    if last != null {
-        out->link_stmt(last, id)
-    } else {
-        rows.first = id
-    }
-    rows.last = id
+    rows: ScopeRows,
+) checked::Run<checked::Stmt> {
+    let run: checked::Run<checked::Stmt> = out->add_stmts(w.pending.items()[usize(rows.base)..])
+    w.pending->cut(usize(rows.base))
+    return run
+}
+
+/// Where `at` is in the body's file.
+fn (w: BodyWorkspace).loc(source: diag::Source, at: u32) checked::Loc {
+    let lc: diag::LineCol = source.line_col(at)
+    return checked::Loc{ file: w.file, line: lc.line, col: lc.col, .. }
 }
 
 /// The body's error expression, made once.
@@ -572,12 +578,9 @@ fn (w: mut BodyWorkspace)->err(out: mut checked::Bodies) checked::ExprId {
     if made != null {
         return made
     }
+    // As the existing compiler's: a `false` of the error type.
     let id: checked::ExprId = out->add_expr(
-        checked::Expr{
-            span: checked::Span{ start: 0, end: 0 },
-            type: checked::ERR,
-            kind: checked::ExprKind.Err,
-        },
+        checked::Expr{ type: checked::ERR, kind: checked::ExprKind.Bool{ value: false }, .. },
     )
     w.failed = id
     return id

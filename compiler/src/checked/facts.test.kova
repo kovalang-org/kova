@@ -1,0 +1,96 @@
+import std::testing
+
+fn signature() Signature {
+    return Signature{
+        formals: Range{ start: 0, len: 0 },
+        result: ValueType{ source: VOID, .. },
+        ..
+    }
+}
+
+/// A root with one binding occurrence whose value has place `place`.
+fn (f: mut FactRows)->push_template(parent: u32, place: u32) {
+    f->push_occurrence(Occurrence{ parent: ROOT, end: 2, role: Role.Root, value: null })
+    f->push_occurrence(
+        Occurrence{
+            parent: OccId{ index: parent },
+            end: 2,
+            role: Role.Binding,
+            value: ValueId{ index: 0 },
+        },
+    )
+    f->push_value(
+        ValueRow{ source: TYPE_U64, place: PlaceId{ index: place }, backing: Backing.Place, .. },
+    )
+}
+
+test "a recorded template is published only when every row is inside it" {
+    var f = FactRows{ .. }
+    let good: TemplateId = f->reserve_template()
+    let from: FactMark = f.mark()
+    f->push_template(0, 0)
+    testing::expect(f->publish_template(good, from, 1, signature()).error == null)
+    let t: Template = f.template(good)
+    testing::expect(t.occurrences.count == 2 && t.values.count == 1)
+
+    // An occurrence whose parent follows it.
+    let bad: TemplateId = f->reserve_template()
+    let before: FactMark = f.mark()
+    f->push_template(5, 0)
+    testing::expect(f->publish_template(bad, before, 1, signature()).error == FactError.OutOfRange)
+    // Its rows are gone; the published template is untouched.
+    testing::expect(f.mark() == before)
+    testing::expect(f.template(good).occurrences.count == 2)
+
+    // A place past the bindings and the template's places.
+    let from_place: FactMark = f.mark()
+    f->push_template(0, 3)
+    testing::expect(
+        f->publish_template(bad, from_place, 1, signature()).error == FactError.OutOfRange,
+    )
+
+    // A cleanup point without its per-site starts.
+    let from_points: FactMark = f.mark()
+    f->push_template(0, 0)
+    f->push_point(Cleanup{ point: Point{ site: ROOT, role: PointRole.ScopeEnd, .. }, .. })
+    testing::expect(
+        f->publish_template(bad, from_points, 1, signature()).error == FactError.BadCount,
+    )
+
+    // A tail action range past the action column.
+    let from_tail: FactMark = f.mark()
+    f->push_template(0, 0)
+    f->push_tail(Tail{ parent: null, actions: Range{ start: 0, len: 1 } })
+    testing::expect(
+        f->publish_template(bad, from_tail, 1, signature()).error == FactError.OutOfRange,
+    )
+}
+
+test "an overlay names only its template's values and occurrences, in order" {
+    var f = FactRows{ .. }
+    let slot: TemplateId = f->reserve_template()
+    let from: FactMark = f.mark()
+    f->push_template(0, 0)
+    testing::expect(f->publish_template(slot, from, 1, signature()).error == null)
+    let key = FactKey{ ordinal: 0, .. }
+    let edits: Run<TypeEdit> = f->push_type_edits([TypeEdit{ value: 0, type: BOOL }])
+    let ok: FactsId!FactError = f->publish_facts(
+        Facts{ template: slot, type_edits: edits, key: key, .. },
+    )
+    testing::expect(ok.error == null)
+    let past: Run<TypeEdit> = f->push_type_edits([TypeEdit{ value: 1, type: BOOL }])
+    let refused: FactsId!FactError = f->publish_facts(
+        Facts{ template: slot, type_edits: past, key: key, .. },
+    )
+    testing::expect(refused.error == FactError.OutOfRange)
+    let holes: Run<Range> = f->push_holes([Range{ start: 1, len: 1 }, Range{ start: 1, len: 1 }])
+    let overlapping: FactsId!FactError = f->publish_facts(
+        Facts{ template: slot, holes: holes, key: key, .. },
+    )
+    testing::expect(overlapping.error == FactError.Unsorted)
+    let wide: Run<Range> = f->push_holes([Range{ start: 1, len: 2 }])
+    let outside: FactsId!FactError = f->publish_facts(
+        Facts{ template: slot, holes: wide, key: key, .. },
+    )
+    testing::expect(outside.error == FactError.OutOfRange)
+}

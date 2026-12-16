@@ -1,13 +1,30 @@
-//! Checked computations. Links name rows in one compilation, never parser nodes.
+//! The checked tree: expressions, statements, locals and bodies of one
+//! compilation, in the existing compiler's shape. Links name rows of the
+//! compilation's columns by ID, never parser nodes. A slice of the existing
+//! tree is a `Run` of one column; a node reached from two places is one row,
+//! so sharing survives. Locals are numbered per body, as the facts number
+//! their bindings: local `n` of a body is row `locals.start + n`.
+//!
+//! New kinds are appended at the end of their enum, never between: the
+//! position is the existing compiler's tag.
 
 import std
 import std::mem
+import kova_selfhost::ast
 
 pub struct Id<T> implements std::Equality {
     pub index: u32,
 }
 
-pub struct Run<T> {
+pub fn Id<T>.of(index: u32) Id<T> {
+    return Id<T>{ index: index }
+}
+
+pub fn (id: Id<T>).ordinal() u32 {
+    return id.index
+}
+
+pub struct Run<T> implements std::Equality {
     pub start: u32 = 0,
     pub count: u32 = 0,
 }
@@ -26,124 +43,838 @@ pub type BodyId = Id<Body>
 
 pub type LocalId = Id<Local>
 
-pub struct Span implements std::Equality {
-    pub start: u32,
-    pub end: u32,
+/// A `*const Loc` of the existing tree: a position shared by reference.
+pub type LocId = Id<Loc>
+
+/// The address of a match arm's narrowing: two arms of one variant differ.
+pub type ArmId = Id<VariantArm>
+
+/// An expression item run (`[]*Expr`): call arguments, literal items,
+/// conditions. Runs are compared by position, so every empty run is one.
+pub type ExprRun = Run<ExprId>
+
+/// How a parameter is taken: read-only, with `mut`, or with `own`.
+pub enum ParamMode implements std::Equality {
+    Borrow,
+    Mut,
+    Own,
 }
 
-/// What a checked body is of, as its key names it.
-pub enum BodyRole implements std::Equality {
-    Function,
-    Iterator,
-    Hoisted,
-    Writable,
-    TestBody,
-    Closure,
-    Generated,
+pub const PARAM_MODES: [3]ParamMode = [ParamMode.Borrow, ParamMode.Mut, ParamMode.Own]
+
+/// What a function marked `in` hands out: no place, the whole result's place
+/// or the place an optional result holds.
+pub enum ResultPlace implements std::Equality {
+    None,
+    Whole,
+    Maybe,
 }
 
-/// A body checked once for its declaration, once as a generic template, or
-/// once per concrete instance (`instance` names a recorded instantiation).
-pub enum Instantiation implements std::Equality {
-    Ordinary,
-    Template,
-    Concrete {
-        instance: u32,
+pub const RESULT_PLACES: [3]ResultPlace = [ResultPlace.None, ResultPlace.Whole, ResultPlace.Maybe]
+
+pub enum LockKind implements std::Equality {
+    Mutex,
+    Read,
+    Write,
+}
+
+pub const LOCK_KINDS: [3]LockKind = [LockKind.Mutex, LockKind.Read, LockKind.Write]
+
+/// A C wrapper's declared blocking mark.
+pub enum CallMark implements std::Equality {
+    NeverBlocks,
+    Blocks,
+    ThreadBound,
+}
+
+pub const CALL_MARKS: [3]CallMark = [CallMark.NeverBlocks, CallMark.Blocks, CallMark.ThreadBound]
+
+pub const BIN_OPS: [22]ast::BinOp = [
+    ast::BinOp.Mul,
+    ast::BinOp.Div,
+    ast::BinOp.Rem,
+    ast::BinOp.Add,
+    ast::BinOp.Sub,
+    ast::BinOp.AddWrap,
+    ast::BinOp.SubWrap,
+    ast::BinOp.MulWrap,
+    ast::BinOp.BitAnd,
+    ast::BinOp.BitOr,
+    ast::BinOp.BitXor,
+    ast::BinOp.Shl,
+    ast::BinOp.Shr,
+    ast::BinOp.Eq,
+    ast::BinOp.Ne,
+    ast::BinOp.Lt,
+    ast::BinOp.Le,
+    ast::BinOp.Gt,
+    ast::BinOp.Ge,
+    ast::BinOp.And,
+    ast::BinOp.Or,
+    ast::BinOp.Default,
+]
+
+/// The position of `v` in `all`, its tag in the existing compiler's rows.
+pub fn tag_of<T: std::Equality>(all: []T, v: T) u8 {
+    for i in 0..<all.len() {
+        if all[i] == v {
+            return u8(i)
+        }
+    }
+    panic("an enum value outside its tag table")
+}
+
+/// The value with tag `tag`, or null past the table.
+pub fn of_tag<T: std::Clone>(all: []T, tag: u64) ?T {
+    if tag >= u64(all.len()) {
+        return null
+    }
+    return all[usize(tag)].clone()
+}
+
+/// One narrowing in a match arm. Its row, not its index, names the narrowing.
+pub struct VariantArm {
+    pub index: u32,
+}
+
+pub enum IndexOf {
+    List {
+        items: u32,
+        count: u32,
+    },
+    Array,
+}
+
+/// Item `index` of a `List` or an array; past the last item panics at `loc`.
+pub struct Index {
+    pub index: ExprId,
+    pub of: IndexOf,
+    pub loc: Loc,
+}
+
+/// One step of an assignment's or a borrow's place path.
+pub enum PathStep {
+    Field {
+        field: u32,
+    },
+    VariantField {
+        arm: ArmId,
+        index: u32,
+    },
+    Payload,
+    ErrorOf,
+    Item {
+        at: Index,
     },
 }
 
-/// The logical body key: source file, half-open byte span of the declaration,
-/// role and instantiation. The command maps `file` to its package and path.
-/// A nested body's lexical origin is not carried yet.
-pub struct BodyKey implements std::Equality {
-    pub file: u32,
-    pub span: Span,
-    pub role: BodyRole = BodyRole.Function,
-    pub instantiation: Instantiation = Instantiation.Ordinary,
+pub struct Call {
+    pub func: u32,
+    pub args: ExprRun,
+    pub type_args: Run<Type> = Run<Type>{ .. },
+    pub loc: ?LocId = null,
+    /// A call of a function value, evaluated before the arguments.
+    pub through: ?ExprId = null,
+    pub facts_result: ?Type = null,
+    pub reversed: bool = false,
 }
 
-pub struct Expr {
-    pub span: Span,
-    pub type: Type,
-    pub kind: ExprKind,
-}
-
-pub enum BinaryOp implements std::Equality {
-    AddWrap,
-    SubWrap,
-}
-
-pub enum ExprKind {
-    Bool {
-        value: bool,
-    },
-    Int {
-        value: u64,
-    },
-    Local {
-        local: LocalId,
-    },
-    Binary {
-        op: BinaryOp,
-        left: ExprId,
-        right: ExprId,
-        at: u32,
-    },
-    Struct,
-    /// The body's one expression that already has an error. Uses of it pass
-    /// other checks silently; it has type `ERR`.
-    Err,
-}
-
-pub struct Stmt {
-    pub span: Span,
-    pub kind: StmtKind,
-    pub next: ?StmtId = null,
-}
-
-pub enum StmtKind {
-    Ret {
-        value: ExprId,
-    },
-    Local {
-        local: LocalId,
-        value: ExprId,
-    },
-    Block {
-        block: BlockId,
-    },
-    If {
-        cond: ExprId,
-        yes: BlockId,
-        no: ?BlockId,
-    },
+/// The values from `min` to `max`, both included, or one string by index.
+pub struct Values {
+    pub min: Int128,
+    pub max: Int128,
 }
 
 pub struct Block {
-    pub first: ?StmtId,
-    pub close: u32,
+    pub stmts: Run<Stmt>,
+    pub value: ?ExprId = null,
+    pub end: ?Loc = null,
+}
+
+pub struct IterCapture {
+    pub local: u32,
+    pub uses: Uses,
+}
+
+pub struct AnonCapture {
+    pub local: u32,
+    pub value: ExprId,
+}
+
+/// An interpolation spec. A spec whose width or places come from a name
+/// carries that name's checked value beside it (`Piece.Value`).
+pub struct Spec {
+    pub fill: u32 = 32,
+    pub align: ast::Align = ast::Align.None,
+    pub plus: bool = false,
+    pub alt: bool = false,
+    pub zero: bool = false,
+    pub width: u32 = 0,
+    pub places: ?u32 = null,
+    pub form: ast::SpecForm = ast::SpecForm.Plain,
+    pub literal: bool = false,
+}
+
+pub enum Piece {
+    Bytes {
+        text: Text,
+    },
+    Value {
+        expr: ExprId,
+        spec: Spec,
+        width: ?ExprId,
+        places: ?ExprId,
+        loc: ?Loc,
+    },
+}
+
+/// An argument of a C call, by what C receives.
+pub enum ForeignArg {
+    Value {
+        value: ExprId,
+    },
+    Null,
+    Pointer {
+        value: ExprId,
+    },
+    Read {
+        value: ExprId,
+    },
+    Borrowed {
+        value: ExprId,
+    },
+    Context {
+        value: ExprId,
+    },
+    Items {
+        value: ExprId,
+    },
+    String {
+        value: ExprId,
+    },
+    Counted {
+        value: ExprId,
+        by_ref: bool,
+    },
+}
+
+pub enum TypeConst implements std::Equality {
+    Min,
+    Max,
+    Inf,
+    Nan,
+    Epsilon,
+}
+
+pub const TYPE_CONSTS: [5]TypeConst = [
+    TypeConst.Min,
+    TypeConst.Max,
+    TypeConst.Inf,
+    TypeConst.Nan,
+    TypeConst.Epsilon,
+]
+
+pub enum ItemsIntent implements std::Equality {
+    Snapshot,
+    Array,
+    List,
+    Forward,
+}
+
+pub const ITEMS_INTENTS: [4]ItemsIntent = [
+    ItemsIntent.Snapshot,
+    ItemsIntent.Array,
+    ItemsIntent.List,
+    ItemsIntent.Forward,
+]
+
+pub enum OutputIntent implements std::Equality {
+    ByValue,
+    Borrow,
+    BorrowSuccess,
+    Forward,
+}
+
+pub const OUTPUT_INTENTS: [4]OutputIntent = [
+    OutputIntent.ByValue,
+    OutputIntent.Borrow,
+    OutputIntent.BorrowSuccess,
+    OutputIntent.Forward,
+]
+
+pub struct Intent implements std::Equality {
+    pub items: ItemsIntent = ItemsIntent.Snapshot,
+    pub output: OutputIntent = OutputIntent.ByValue,
+    pub static_string: bool = false,
+    pub write_back: bool = false,
+    pub take: bool = false,
+    pub run_base: bool = false,
+    pub copied_at_turn: bool = false,
+}
+
+pub struct RunItem {
+    pub run: u32,
+    pub index: u32,
+}
+
+/// What a C function pointer call goes through.
+pub enum PointerTarget {
+    ExportFn {
+        type: ExportFnId,
+    },
+    Side {
+        symbol: Text,
+    },
+}
+
+/// A bound of a slice; null is the start or the end.
+pub struct Slicing {
+    pub object: ExprId,
+    pub start: ?ExprId,
+    pub end: ?ExprId,
+    pub inclusive: bool,
+    pub loc: Loc,
+}
+
+pub struct Expr {
+    pub type: Type,
+    pub kind: ExprKind,
+    /// A read of a declared constant folded to an array literal.
+    pub constant_array: bool = false,
+    pub run_item: ?RunItem = null,
+    pub intent: Intent = Intent{ .. },
+    /// Where a kind without its own position is written.
+    pub origin: ?LocId = null,
+}
+
+/// Each kind in the existing compiler's order (its tag is the position).
+pub enum ExprKind {
+    Int {
+        value: Int128,
+    },
+    String {
+        text: Text,
+    },
+    Interp {
+        out: ?ExprId,
+        pieces: Run<Piece>,
+    },
+    Format {
+        value: ExprId,
+        out: ExprId,
+        loc: Loc,
+    },
+    ListStr {
+        operand: ExprId,
+    },
+    StrLen {
+        operand: ExprId,
+    },
+    ListIndex {
+        object: ExprId,
+        at: Index,
+    },
+    StrSlice {
+        slice: Slicing,
+    },
+    ListSlice {
+        slice: Slicing,
+    },
+    AsSlice {
+        operand: ExprId,
+    },
+    ArraySlice {
+        operand: ExprId,
+    },
+    OwnItems {
+        operand: ExprId,
+    },
+    ArrayLit {
+        items: ExprRun,
+    },
+    BorrowedItems {
+        items: ExprRun,
+    },
+    ArrayFilled {
+        value: ExprId,
+        loc: Loc,
+    },
+    StrBytes {
+        operand: ExprId,
+    },
+    BytesStr {
+        operand: ExprId,
+    },
+    BorrowedSlice {
+        operand: ExprId,
+    },
+    Parse {
+        operand: ExprId,
+    },
+    CheckedConvert {
+        operand: ExprId,
+    },
+    WrapConvert {
+        operand: ExprId,
+    },
+    BitsConvert {
+        operand: ExprId,
+    },
+    /// The IEEE bits of the `f64`.
+    Float {
+        bits: u64,
+    },
+    ParamFloat {
+        f64_bits: u64,
+        f32_bits: u64,
+    },
+    TypeConstant {
+        which: TypeConst,
+    },
+    Bool {
+        value: bool,
+    },
+    Local {
+        local: u32,
+    },
+    Moved {
+        local: u32,
+    },
+    Taken {
+        local: u32,
+        path: Run<Part>,
+        projection: ?ExprId,
+    },
+    TakenFrom {
+        object: ExprId,
+        path: Run<Part>,
+    },
+    Neg {
+        operand: ExprId,
+        loc: Loc,
+    },
+    Not {
+        operand: ExprId,
+    },
+    BitNot {
+        operand: ExprId,
+    },
+    Binary {
+        op: ast::BinOp,
+        lhs: ExprId,
+        rhs: ExprId,
+        loc: Loc,
+    },
+    Select {
+        mask: ExprId,
+        a: ExprId,
+        b: ExprId,
+    },
+    Convert {
+        operand: ExprId,
+        loc: Loc,
+    },
+    Call {
+        call: Call,
+    },
+    ForeignCall {
+        name: Text,
+        args: Run<ForeignArg>,
+    },
+    PointerCall {
+        through: ExprId,
+        target: PointerTarget,
+        args: Run<ForeignArg>,
+    },
+    Prototype {
+        name: Text,
+    },
+    ZeroRecord,
+    Field {
+        object: ExprId,
+        index: u32,
+        arm: ?ArmId,
+    },
+    StructLit {
+        fields: ExprRun,
+        loc: Loc,
+        view: bool,
+        borrowed: bool,
+    },
+    If {
+        conds: ExprRun,
+        blocks: Run<Block>,
+    },
+    Variant {
+        index: u32,
+        fields: ExprRun,
+        loc: ?Loc,
+        borrowed: bool,
+    },
+    Clone {
+        operand: ExprId,
+        loc: Loc,
+    },
+    Null,
+    Wrap {
+        operand: ExprId,
+    },
+    Payload {
+        operand: ExprId,
+    },
+    ErrorOf {
+        operand: ExprId,
+    },
+    Ok {
+        operand: ?ExprId,
+    },
+    Fail {
+        operand: ExprId,
+    },
+    Try {
+        operand: ExprId,
+        ret: ?Type,
+        loc: Loc,
+    },
+    Default {
+        optional: ExprId,
+        alt: ExprId,
+    },
+    Ref {
+        local: u32,
+        path: Run<PathStep>,
+        copied: bool,
+    },
+    PlaceBound {
+        local: u32,
+        call: ExprId,
+        then: ExprId,
+    },
+    Dyn {
+        operand: ExprId,
+        table: u32,
+        borrowed: bool,
+    },
+    Upcast {
+        operand: ExprId,
+        borrowed: bool,
+    },
+    TaskResult {
+        value: bool,
+    },
+    TaskSlot {
+        slot: u32,
+    },
+    GroupError,
+    Hash {
+        operand: ExprId,
+        loc: Loc,
+    },
+    PtrNull,
+    PtrAdd {
+        ptr: ExprId,
+        index: ExprId,
+        wraps: bool,
+    },
+    PtrAt {
+        ptr: ExprId,
+        index: ExprId,
+    },
+    PtrOf {
+        operand: ExprId,
+    },
+    AsVoid {
+        operand: ExprId,
+    },
+    PtrRead {
+        operand: ExprId,
+    },
+    PtrReadString {
+        operand: ExprId,
+    },
+    PtrReadBytes {
+        ptr: ExprId,
+        count: ExprId,
+        loc: Loc,
+    },
+    PtrCopyItems {
+        args: Run<ForeignArg>,
+        loc: Loc,
+    },
+    PtrResize {
+        ptr: ExprId,
+        count: ExprId,
+        loc: Loc,
+    },
+    PtrTryFillBytes {
+        ptr: ExprId,
+        count: ExprId,
+        seed: ExprId,
+        loc: Loc,
+    },
+    PtrDrops {
+        type: Type,
+    },
+    Func {
+        func: u32,
+        type_args: Run<Type>,
+    },
+    Anon {
+        anon: u32,
+    },
+}
+
+pub struct Assign {
+    pub local: u32,
+    pub path: Run<PathStep> = Run<PathStep>{ .. },
+    pub type: Type,
+    pub op: ?ast::BinOp,
+    pub value: ExprId,
+    pub loc: Loc,
+    pub func: ?u32 = null,
+    pub type_args: Run<Type> = Run<Type>{ .. },
+    pub bind: ?ExprId = null,
+}
+
+pub struct CopyRun {
+    pub local: u32,
+    pub path: Run<PathStep>,
+    pub type: Type,
+    pub start: ?ExprId,
+    pub end: ?ExprId,
+    pub inclusive: bool,
+    pub src: ExprId,
+    pub fix: Text,
+    pub loc: Loc,
+    pub at: Loc,
+}
+
+pub struct Match {
+    pub subject: ExprId,
+    pub values: Run<Values>,
+    pub arms: Run<u32>,
+    pub blocks: Run<Block>,
+    pub null_block: ?BlockId = null,
+    pub strings: Run<Text>,
+}
+
+pub struct RangeLoop {
+    pub counter: ?u32,
+    pub type: Type,
+    pub start: ExprId,
+    pub end: ExprId,
+    pub inclusive: bool,
+    pub reversed: bool = false,
+    pub body: Run<Stmt>,
+    pub body_end: ?Loc = null,
+    pub prefix_run: ?u32 = null,
+}
+
+pub struct Each {
+    pub item: ?u32,
+    pub list: ExprId,
+    pub items: u32,
+    pub count: u32,
+    pub body: Run<Stmt>,
+    pub body_end: ?Loc = null,
+    pub chunk: ?ExprId = null,
+    pub reversed: bool = false,
+    pub loc: ?Loc = null,
+    pub index: ?u32 = null,
+}
+
+pub struct Iterate {
+    pub occurrence: u32,
+    pub call: Call,
+    pub item: ?u32,
+    pub index: ?u32,
+    pub first: u32,
+    pub captures: Run<IterCapture>,
+    pub body: Run<Stmt>,
+    pub item_loc: Loc,
+    pub body_end: ?LocId = null,
+}
+
+pub struct Group {
+    pub local: u32,
+    pub cpu: bool,
+    pub cap: ExprId,
+    pub limit: ?ExprId,
+    pub loc: Loc,
+    pub body: Run<Stmt>,
+    pub end: ?Loc = null,
+    pub fail: ?ExprId = null,
+    pub errors: Run<Type> = Run<Type>{ .. },
+}
+
+pub struct Spawn {
+    pub group: u32,
+    pub call: Call,
+    pub given: Run<bool>,
+    pub caps: Run<bool>,
+    pub loc: Loc,
+    pub fails: bool = false,
+    /// The write at the block's `}`, a statement row of its own.
+    pub write: ?StmtId = null,
+    pub slots: ExprRun,
+}
+
+pub struct Lock {
+    pub hold_: u32,
+    pub item: u32,
+    pub mutex: ExprId,
+    pub state: u32,
+    pub value: u32,
+    pub read_only: bool,
+    pub body: Run<Stmt>,
+    pub loc: Loc,
+    pub end: ?Loc = null,
+}
+
+/// A statement. Statement lists are runs of the statement column; a nested
+/// list is a run of its own.
+pub enum Stmt {
+    Local {
+        local: u32,
+        value: ?ExprId,
+    },
+    Assign {
+        assign: Assign,
+    },
+    Call {
+        call: Call,
+    },
+    Eval {
+        value: ExprId,
+    },
+    Ret {
+        value: ?ExprId,
+        loc: Loc,
+    },
+    Yield {
+        value: ExprId,
+        loc: Loc,
+    },
+    If {
+        conds: ExprRun,
+        blocks: Run<Block>,
+    },
+    Match {
+        match_: Match,
+    },
+    Loop {
+        cond: ?ExprId,
+        body: Run<Stmt>,
+        body_end: ?Loc,
+    },
+    Range {
+        range: RangeLoop,
+    },
+    Each {
+        each: Each,
+    },
+    Iterate {
+        iterate: Iterate,
+    },
+    Break {
+        loc: Loc,
+    },
+    Continue {
+        loc: Loc,
+    },
+    Panic {
+        reason: Text,
+        message: ?ExprId,
+        loc: Loc,
+    },
+    DebugPrint {
+        line: ExprId,
+    },
+    Block {
+        stmts: Run<Stmt>,
+        end: ?Loc,
+    },
+    PtrWrite {
+        ptr: ExprId,
+        value: ExprId,
+    },
+    PtrFree {
+        ptr: ExprId,
+    },
+    PtrCopy {
+        to: ExprId,
+        from: ExprId,
+        count: ExprId,
+    },
+    CopyRun {
+        copy: CopyRun,
+    },
+    AdoptRun {
+        destination: u32,
+        run: u32,
+        loc: Loc,
+    },
+    Group {
+        group: Group,
+    },
+    Spawn {
+        spawn_: Spawn,
+    },
+    Lock {
+        lock_: Lock,
+    },
 }
 
 pub struct Local {
+    pub name: Text,
     pub type: Type,
+    pub mutable: bool = false,
+    /// A `let` without a value, assigned once on each path.
+    pub once: bool = false,
+    pub by_ref: bool = false,
+    pub read_only: bool = false,
+    pub own_: bool = false,
+    /// The parts the body moves out, each a path from the local.
+    pub parts: Run<Run<Part>> = Run<Run<Part>>{ .. },
+    pub callback: bool = false,
+    pub group: bool = false,
+    pub lock_: ?LockKind = null,
+}
+
+pub struct ForeignCall {
     pub at: u32,
-    /// Its type has a drop: the body owns what it holds.
-    pub drops: bool,
-    /// No name reaches it: the value a `hold` keeps for its drop.
-    pub hidden: bool = false,
+    /// Null for `ptr::call`; else the name after `c::`.
+    pub name: ?Text,
+}
+
+/// An anonymous function. Its body's first `first_param` locals are the
+/// enclosing body's, by the same index.
+pub struct Anon {
+    pub body: BodyId,
+    pub span: Span,
+    pub first_param: u32,
+    pub params: u32,
+    pub ret: ?Type,
+    pub captures: Run<AnonCapture>,
+    pub file: Text,
+    pub in_std: bool,
+    pub own_lines: bool = false,
 }
 
 pub struct Body {
-    pub key: BodyKey,
-    pub block: BlockId,
+    pub facts: ?FactsId = null,
     pub locals: Run<Local>,
-    pub formals: u32,
-    pub result: Type,
+    pub stmts: Run<Stmt>,
+    /// The body's `}`, which its cleanups name.
+    pub end: ?Loc = null,
+    pub formats: Run<Type> = Run<Type>{ .. },
+    pub anons: Run<Anon> = Run<Anon>{ .. },
+    pub calls_c: bool = false,
+    pub foreign_call: ?ForeignCall = null,
     /// The check reported an error in it. Its tree is complete, with the
     /// error expression where a value failed, but it has no facts and is
     /// never lowered.
     pub erred: bool = false,
-    pub facts: ?Facts = null,
 }
 
 /// The start of the unpublished suffix of the compilation. Only the current
@@ -155,16 +886,50 @@ pub struct BodyMark implements std::Equality {
     blocks: u32,
     locals: u32,
     bodies: u32,
+    locs: u32,
+    items: u32,
+    arms: u32,
+    types: u32,
+    words: u32,
+    flags: u32,
+    texts_run: u32,
+    parts: u32,
+    part_paths: u32,
+    steps: u32,
+    values: u32,
+    pieces: u32,
+    foreign_args: u32,
+    iter_captures: u32,
+    anon_captures: u32,
+    anons: u32,
     facts: FactMark,
 }
 
+/// The checked tree's columns and the facts of a compilation.
 pub struct Bodies {
     exprs: List<Expr> = List<Expr>.new(),
     stmts: List<Stmt> = List<Stmt>.new(),
     blocks: List<Block> = List<Block>.new(),
     locals: List<Local> = List<Local>.new(),
     bodies: List<Body> = List<Body>.new(),
+    locs: List<Loc> = List<Loc>.new(),
+    arms: List<VariantArm> = List<VariantArm>.new(),
+    items: List<ExprId> = List<ExprId>.new(),
+    types: List<Type> = List<Type>.new(),
+    words: List<u32> = List<u32>.new(),
+    flags: List<bool> = List<bool>.new(),
+    texts_run: List<Text> = List<Text>.new(),
+    parts: List<Part> = List<Part>.new(),
+    part_paths: List<Run<Part>> = List<Run<Part>>.new(),
+    steps: List<PathStep> = List<PathStep>.new(),
+    values: List<Values> = List<Values>.new(),
+    pieces: List<Piece> = List<Piece>.new(),
+    foreign_args: List<ForeignArg> = List<ForeignArg>.new(),
+    iter_captures: List<IterCapture> = List<IterCapture>.new(),
+    anon_captures: List<AnonCapture> = List<AnonCapture>.new(),
+    anons: List<Anon> = List<Anon>.new(),
     facts: FactRows = FactRows{ .. },
+    texts: Texts = Texts{ .. },
     /// The open job's mark: one job at a time appends rows.
     open: ?BodyMark = null,
 }
@@ -173,7 +938,7 @@ pub fn Bodies.new() Bodies {
     return Bodies{ .. }
 }
 
-/// The current ends of every column, without starting a job.
+/// The current ends of the columns a job appends to, without starting one.
 pub fn (b: Bodies).extent() BodyMark {
     return BodyMark{
         exprs: u32(b.exprs.len()),
@@ -181,6 +946,22 @@ pub fn (b: Bodies).extent() BodyMark {
         blocks: u32(b.blocks.len()),
         locals: u32(b.locals.len()),
         bodies: u32(b.bodies.len()),
+        locs: u32(b.locs.len()),
+        items: u32(b.items.len()),
+        arms: u32(b.arms.len()),
+        types: u32(b.types.len()),
+        words: u32(b.words.len()),
+        flags: u32(b.flags.len()),
+        texts_run: u32(b.texts_run.len()),
+        parts: u32(b.parts.len()),
+        part_paths: u32(b.part_paths.len()),
+        steps: u32(b.steps.len()),
+        values: u32(b.values.len()),
+        pieces: u32(b.pieces.len()),
+        foreign_args: u32(b.foreign_args.len()),
+        iter_captures: u32(b.iter_captures.len()),
+        anon_captures: u32(b.anon_captures.len()),
+        anons: u32(b.anons.len()),
         facts: b.facts.mark(),
     }
 }
@@ -195,6 +976,8 @@ pub fn (b: mut Bodies)->mark() BodyMark {
     return from
 }
 
+/// Drop the open job's rows from every column. Pooled text stays: a spelling
+/// nothing names costs only its bytes.
 pub fn (b: mut Bodies)->rollback(from: BodyMark) {
     if b.open != from {
         panic("rollback of a checked-body job that is not open")
@@ -205,6 +988,22 @@ pub fn (b: mut Bodies)->rollback(from: BodyMark) {
     rewind(mut b.stmts, from.stmts)
     rewind(mut b.blocks, from.blocks)
     rewind(mut b.locals, from.locals)
+    rewind(mut b.locs, from.locs)
+    rewind(mut b.items, from.items)
+    rewind(mut b.arms, from.arms)
+    rewind(mut b.types, from.types)
+    rewind(mut b.words, from.words)
+    rewind(mut b.flags, from.flags)
+    rewind(mut b.texts_run, from.texts_run)
+    rewind(mut b.parts, from.parts)
+    rewind(mut b.part_paths, from.part_paths)
+    rewind(mut b.steps, from.steps)
+    rewind(mut b.values, from.values)
+    rewind(mut b.pieces, from.pieces)
+    rewind(mut b.foreign_args, from.foreign_args)
+    rewind(mut b.iter_captures, from.iter_captures)
+    rewind(mut b.anon_captures, from.anon_captures)
+    rewind(mut b.anons, from.anons)
     b.facts->rollback(from.facts)
 }
 
@@ -221,9 +1020,40 @@ fn rewind<T>(rows: mut List<T>, at: u32) {
 }
 
 fn add<T>(rows: mut List<T>, row: own T) Id<T> {
+    if rows.len() >= usize(u32.MAX) {
+        panic("checked column past 2^32 rows")
+    }
     let id = Id<T>{ index: u32(rows.len()) }
     rows->push(own row)
     return id
+}
+
+fn add_run<T: std::Clone>(rows: mut List<T>, items: []T) Run<T> {
+    if rows.len() + items.len() >= usize(u32.MAX) {
+        panic("checked column past 2^32 rows")
+    }
+    let start = u32(rows.len())
+    for item in items {
+        rows->push(item.clone())
+    }
+    return Run<T>{ start: start, count: u32(items.len()) }
+}
+
+/// Reserve `n` rows for a run whose rows are filled after their own nested
+/// runs are appended.
+fn reserve_run<T: std::Clone>(rows: mut List<T>, n: u32, blank: T) Run<T> {
+    if rows.len() + usize(n) >= usize(u32.MAX) {
+        panic("checked column past 2^32 rows")
+    }
+    let start = u32(rows.len())
+    for _ in 0..<n {
+        rows->push(blank.clone())
+    }
+    return Run<T>{ start: start, count: n }
+}
+
+fn rows_of<T>(rows: List<T>, r: Run<T>) []T in rows {
+    return rows[usize(r.start)..<usize(r.end())]
 }
 
 pub fn (b: Bodies).expr(id: ExprId) Expr in b {
@@ -238,12 +1068,96 @@ pub fn (b: Bodies).block(id: BlockId) Block in b {
     return b.blocks[usize(id.index)]
 }
 
-pub fn (b: Bodies).local(id: LocalId) Local in b {
+pub fn (b: Bodies).body(id: BodyId) Body in b {
+    return b.bodies[usize(id.index)]
+}
+
+pub fn (b: Bodies).loc(id: LocId) Loc in b {
+    return b.locs[usize(id.index)]
+}
+
+pub fn (b: Bodies).arm(id: ArmId) VariantArm in b {
+    return b.arms[usize(id.index)]
+}
+
+pub fn (b: Bodies).local_row(id: LocalId) Local in b {
     return b.locals[usize(id.index)]
 }
 
-pub fn (b: Bodies).body(id: BodyId) Body in b {
-    return b.bodies[usize(id.index)]
+/// Local `n` of `body`.
+pub fn (b: Bodies).local(body: Body, n: u32) Local in b {
+    if n >= body.locals.count {
+        panic("local outside its body")
+    }
+    return b.locals[usize(body.locals.start + n)]
+}
+
+pub fn (b: Bodies).stmt_run(r: Run<Stmt>) []Stmt in b {
+    return rows_of(b.stmts, r)
+}
+
+pub fn (b: Bodies).block_run(r: Run<Block>) []Block in b {
+    return rows_of(b.blocks, r)
+}
+
+pub fn (b: Bodies).local_run(r: Run<Local>) []Local in b {
+    return rows_of(b.locals, r)
+}
+
+pub fn (b: Bodies).item_run(r: ExprRun) []ExprId in b {
+    return rows_of(b.items, r)
+}
+
+pub fn (b: Bodies).type_run(r: Run<Type>) []Type in b {
+    return rows_of(b.types, r)
+}
+
+pub fn (b: Bodies).word_run(r: Run<u32>) []u32 in b {
+    return rows_of(b.words, r)
+}
+
+pub fn (b: Bodies).flag_run(r: Run<bool>) []bool in b {
+    return rows_of(b.flags, r)
+}
+
+pub fn (b: Bodies).text_run(r: Run<Text>) []Text in b {
+    return rows_of(b.texts_run, r)
+}
+
+pub fn (b: Bodies).part_run(r: Run<Part>) []Part in b {
+    return rows_of(b.parts, r)
+}
+
+pub fn (b: Bodies).path_run(r: Run<Run<Part>>) []Run<Part> in b {
+    return rows_of(b.part_paths, r)
+}
+
+pub fn (b: Bodies).step_run(r: Run<PathStep>) []PathStep in b {
+    return rows_of(b.steps, r)
+}
+
+pub fn (b: Bodies).values_run(r: Run<Values>) []Values in b {
+    return rows_of(b.values, r)
+}
+
+pub fn (b: Bodies).piece_run(r: Run<Piece>) []Piece in b {
+    return rows_of(b.pieces, r)
+}
+
+pub fn (b: Bodies).foreign_arg_run(r: Run<ForeignArg>) []ForeignArg in b {
+    return rows_of(b.foreign_args, r)
+}
+
+pub fn (b: Bodies).iter_capture_run(r: Run<IterCapture>) []IterCapture in b {
+    return rows_of(b.iter_captures, r)
+}
+
+pub fn (b: Bodies).anon_capture_run(r: Run<AnonCapture>) []AnonCapture in b {
+    return rows_of(b.anon_captures, r)
+}
+
+pub fn (b: Bodies).anon_run(r: Run<Anon>) []Anon in b {
+    return rows_of(b.anons, r)
 }
 
 #also_mut
@@ -251,32 +1165,177 @@ pub fn (b: Bodies).fact_rows() FactRows in b {
     return b.facts
 }
 
+#also_mut
+pub fn (b: Bodies).text_pool() Texts in b {
+    return b.texts
+}
+
+pub fn (b: Bodies).text(t: Text) []u8 in b {
+    return b.texts.bytes_of(t)
+}
+
+pub fn (b: mut Bodies)->intern(spelling: []u8) Text {
+    return b.texts->add(spelling)
+}
+
 pub fn (b: mut Bodies)->add_expr(row: Expr) ExprId {
     return add(mut b.exprs, row)
+}
+
+/// Fill an expression row reserved with `add_expr` before its operands.
+pub fn (b: mut Bodies)->set_expr(id: ExprId, row: Expr) {
+    b.exprs[usize(id.index)] = row
 }
 
 pub fn (b: mut Bodies)->add_stmt(row: Stmt) StmtId {
     return add(mut b.stmts, row)
 }
 
-pub fn (b: mut Bodies)->link_stmt(before: StmtId, after: StmtId) {
-    b.stmts[usize(before.index)].next = after
+pub fn (b: mut Bodies)->add_stmts(rows: []Stmt) Run<Stmt> {
+    return add_run(mut b.stmts, rows)
+}
+
+/// Reserve a statement list's rows; nested lists are appended after them.
+pub fn (b: mut Bodies)->reserve_stmts(n: u32) Run<Stmt> {
+    return reserve_run(
+        mut b.stmts,
+        n,
+        Stmt.Break{ loc: Loc{ file: Text{ .. }, line: 0, col: 0, .. } },
+    )
+}
+
+pub fn (b: mut Bodies)->set_stmt(id: StmtId, row: Stmt) {
+    b.stmts[usize(id.index)] = row
 }
 
 pub fn (b: mut Bodies)->add_block(row: Block) BlockId {
     return add(mut b.blocks, row)
 }
 
+pub fn (b: mut Bodies)->add_blocks(rows: []Block) Run<Block> {
+    return add_run(mut b.blocks, rows)
+}
+
+pub fn (b: mut Bodies)->reserve_blocks(n: u32) Run<Block> {
+    return reserve_run(mut b.blocks, n, Block{ stmts: Run<Stmt>{ .. }, .. })
+}
+
+pub fn (b: mut Bodies)->set_block(id: BlockId, row: Block) {
+    b.blocks[usize(id.index)] = row
+}
+
 pub fn (b: mut Bodies)->add_local(row: Local) LocalId {
     return add(mut b.locals, row)
 }
 
-pub fn (b: Bodies).expr_run(from: BodyMark) Run<Expr> {
-    return Run<Expr>{ start: from.exprs, count: u32(b.exprs.len()) - from.exprs }
+pub fn (b: Bodies).expr_count() u32 {
+    return u32(b.exprs.len())
 }
 
-pub fn (b: Bodies).local_run(from: BodyMark) Run<Local> {
+/// The ID the next local row gets.
+pub fn (b: Bodies).next_local() LocalId {
+    return LocalId{ index: u32(b.locals.len()) }
+}
+
+pub fn (b: mut Bodies)->add_locals(rows: []Local) Run<Local> {
+    return add_run(mut b.locals, rows)
+}
+
+/// The locals a job appended since `from`, in order: the body's locals.
+pub fn (b: Bodies).locals_since(from: BodyMark) Run<Local> {
     return Run<Local>{ start: from.locals, count: u32(b.locals.len()) - from.locals }
+}
+
+pub fn (b: mut Bodies)->add_loc(row: Loc) LocId {
+    return add(mut b.locs, row)
+}
+
+pub fn (b: mut Bodies)->add_arm(row: VariantArm) ArmId {
+    return add(mut b.arms, row)
+}
+
+pub fn (b: mut Bodies)->set_arm(id: ArmId, row: VariantArm) {
+    b.arms[usize(id.index)] = row
+}
+
+pub fn (b: mut Bodies)->set_loc(id: LocId, row: Loc) {
+    b.locs[usize(id.index)] = row
+}
+
+pub fn (b: mut Bodies)->add_items(rows: []ExprId) ExprRun {
+    return add_run(mut b.items, rows)
+}
+
+pub fn (b: mut Bodies)->add_types(rows: []Type) Run<Type> {
+    return add_run(mut b.types, rows)
+}
+
+pub fn (b: mut Bodies)->add_words(rows: []u32) Run<u32> {
+    return add_run(mut b.words, rows)
+}
+
+pub fn (b: mut Bodies)->add_flags(rows: []bool) Run<bool> {
+    return add_run(mut b.flags, rows)
+}
+
+pub fn (b: mut Bodies)->add_text_run(rows: []Text) Run<Text> {
+    return add_run(mut b.texts_run, rows)
+}
+
+pub fn (b: mut Bodies)->add_parts(rows: []Part) Run<Part> {
+    return add_run(mut b.parts, rows)
+}
+
+pub fn (b: mut Bodies)->add_part_paths(rows: []Run<Part>) Run<Run<Part>> {
+    return add_run(mut b.part_paths, rows)
+}
+
+pub fn (b: mut Bodies)->add_steps(rows: []PathStep) Run<PathStep> {
+    return add_run(mut b.steps, rows)
+}
+
+pub fn (b: mut Bodies)->add_values(rows: []Values) Run<Values> {
+    return add_run(mut b.values, rows)
+}
+
+pub fn (b: mut Bodies)->add_pieces(rows: []Piece) Run<Piece> {
+    return add_run(mut b.pieces, rows)
+}
+
+pub fn (b: mut Bodies)->add_foreign_args(rows: []ForeignArg) Run<ForeignArg> {
+    return add_run(mut b.foreign_args, rows)
+}
+
+pub fn (b: mut Bodies)->add_iter_captures(rows: []IterCapture) Run<IterCapture> {
+    return add_run(mut b.iter_captures, rows)
+}
+
+pub fn (b: mut Bodies)->add_anon_captures(rows: []AnonCapture) Run<AnonCapture> {
+    return add_run(mut b.anon_captures, rows)
+}
+
+pub fn (b: mut Bodies)->reserve_anons(n: u32) Run<Anon> {
+    let blank = Anon{
+        body: BodyId{ index: 0 },
+        span: Span{ start: 0, end: 0 },
+        first_param: 0,
+        params: 0,
+        ret: null,
+        captures: Run<AnonCapture>{ .. },
+        file: Text{ .. },
+        in_std: false,
+        ..
+    }
+    return reserve_run(mut b.anons, n, blank)
+}
+
+pub fn (b: mut Bodies)->set_anon(at: u32, row: Anon) {
+    b.anons[usize(at)] = row
+}
+
+/// Add a body outside a checker job (a recorded or replayed body).
+pub fn (b: mut Bodies)->add_body(row: Body) BodyId {
+    return add(mut b.bodies, row)
 }
 
 /// End the open job by publishing its body.
@@ -286,4 +1345,16 @@ pub fn (b: mut Bodies)->publish(row: Body) BodyId {
     }
     b.open = null
     return add(mut b.bodies, row)
+}
+
+/// Rows per column, for memory reports.
+pub fn (b: Bodies).row_counts() [6]usize {
+    return [
+        b.exprs.len(),
+        b.stmts.len(),
+        b.blocks.len(),
+        b.locals.len(),
+        b.bodies.len(),
+        b.locs.len(),
+    ]
 }
