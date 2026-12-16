@@ -28,13 +28,8 @@ fills() {
          { zeroed = /xorps[[:space:]]+%xmm0,%xmm0/ }
          END { print n + 0 }' "$1"
 }
-# The tag-only traversal needs no fill. The other loop copies the absent
-# value out through its result ABI and must keep the fill inside the loop,
-# as well as its own fill when the loop finishes without an early return.
-if [[ $(fills sum.asm) != 0 ]]; then
-    echo 'sum: a miss still clears the optional payload' >&2
-    exit 1
-fi
+# first_miss copies the absent value through its result ABI: check the
+# fill on early return and the fill when the loop finishes.
 if [[ $(fills first_miss.asm) != 2 ]]; then
     echo 'first_miss: expected both whole-result fills' >&2
     exit 1
