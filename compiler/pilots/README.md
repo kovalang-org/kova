@@ -29,3 +29,28 @@ Both replays take an optional repetition count. They load the trace once, replay
 `KCKERN01` is an internal recording, not an interchange format. Words are little-endian; a byte run is its length followed by its bytes and zero padding to eight bytes. `kernel_trace.zig` writes the stream and the expected results from completed operations; replay stdout is those results in encounter order. The recorder can silently decline a run or leave an incomplete pair on I/O failure. Use fresh paths and require both files and a complete replay. It never decodes a lazy installed row, changes what is checked, or overwrites an existing file.
 
 Coverage is deliberately narrow: the frozen prefix is source-built, the traced scopes are written package files, and interning covers package state and ordinary serial body jobs. The row comparison covers ordinals, edits, spelling and arguments, not the meaning of other type payloads. Local-flow lookup, attached lookup, cache replay, speculative jobs and publication of non-type journals are outside this loop.
+
+# Simplify graph replay
+
+The graph replay starts at Simplify's decided terminators and edits. It recomputes layout (DFS order, predecessor counts, and join decisions), then runs the graph emitter. It does not repeat the analysis that decides the edits, build a graph index, or verify or lower the resulting graph. The Zig lane calls `Rebuild.layout` and `Rebuild.emit`. The Kova lane uses two owned sets of rows, dense value/block maps, and operand runs. Frozen node metadata is borrowed from the tape. `layout` measures just the read-only traversal over shared payloads; it does not stand in for a row-writing transformation.
+
+From the repository root, choose a fresh `out`, compiler install and tape:
+
+```sh
+zig build -j3 -Doptimize=ReleaseFast -Dinternal-graph-kernel=true --prefix "$out/recorder"
+KOVA_CACHE=0 KOVA_GRAPH_KERNEL_TAPE="$out/graph" \
+  "$out/recorder/bin/kova" build --release --out-dir="$out/program" PACKAGE
+zig build-exe -lc -O ReleaseFast -femit-bin="$out/zig-graph" \
+  --dep graph_kernel -Mroot=compiler/pilots/graph_kernel.zig \
+  -O ReleaseFast -Mgraph_kernel=src/graph_kernel.zig
+"$out/recorder/bin/kova" build --release --out-dir="$out/native" compiler/pilots/graph_kernel.kova
+
+"$out/zig-graph" "$out/graph" 32 > "$out/zig.out"
+"$out/native/graph_kernel" "$out/graph" 32 > "$out/kova.out"
+cmp "$out/graph.out" "$out/zig.out"
+cmp "$out/graph.out" "$out/kova.out"
+```
+
+The recorder only observes successful rebuilds; an unchanged Simplify call leaves no row. Use a release build and disable caches so recompilation does not skip bodies. Recording is compiled out of normal builds, including Debug. It writes to exclusive paths and can decline to write after an I/O failure; require both fresh files. Neither tape is an interchange format or intended for untrusted input. The receipt compares emitted rows, types, slots, terminators, operands, bounds receipts, and layout. It omits the graph header and side data the emitter does not rewrite (for example input homes and ABI).
+
+Both replays read the same tape, decode one body, repeat the chosen kernel on that body, and encode only the final result before advancing. Counters on the processes include startup, reading, decoding, reset, encoding, and writing. Only layout/rebuild/reset repeat, so use enough repetitions to amortize the rest. This is a replay of warm per-body work, not a whole compile. To price only layout append `layout` after the repetition count; compare these two stdout streams to one another separately from the full receipt.

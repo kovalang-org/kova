@@ -245,8 +245,25 @@ fn cliHere(io: Io, arena: Allocator, env: *std.process.Environ.Map, args: []cons
     var err_buffer: [4096]u8 = undefined;
     var stderr_writer: Io.File.Writer = .initStreaming(.stderr(), io, &err_buffer);
 
+    if (comptime @import("build_options").graph_kernel) return runGraphRecordingCli(arena, io, env, &stdout_writer, &stderr_writer, args);
     if (enable_checker_kernel) return runRecordingCli(arena, io, env, &stdout_writer, &stderr_writer, args);
     return runCli(arena, io, env, &stdout_writer, &stderr_writer, args);
+}
+
+fn runGraphRecordingCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.File.Writer, stderr: *Io.File.Writer, args: []const [:0]const u8) u8 {
+    const recorder = @import("core/opt/kernel_trace.zig");
+    const path = if (isCheckBatch(args)) null else env.get(recorder.env_name);
+    const dest = path orelse {
+        if (enable_checker_kernel) return runRecordingCli(arena, io, env, stdout, stderr, args);
+        return runCli(arena, io, env, stdout, stderr, args);
+    };
+    var graph_trace: recorder.Trace = .init(std.heap.page_allocator);
+    defer graph_trace.deinit();
+    recorder.active = &graph_trace;
+    defer recorder.active = null;
+    const result = if (enable_checker_kernel) runRecordingCli(arena, io, env, stdout, stderr, args) else runCli(arena, io, env, stdout, stderr, args);
+    if (result == 0) graph_trace.write(io, dest) catch {};
+    return result;
 }
 
 pub const enable_checker_kernel = @import("build_options").checker_kernel;

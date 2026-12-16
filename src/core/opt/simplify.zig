@@ -65,7 +65,11 @@ pub fn runNamed(a: A, g: *const G.Graph, ix: *Ix.Index, parts: Parts, counts: *C
     s.counts.joined = lay.merges;
     if (!changed) return null;
     inline for (@typeInfo(Counts).@"struct".field_names) |f| @field(counts, f) += @field(s.counts, f);
-    return try Rebuild.emit(a, g, s.terms, lay, s.acts, s.ops.items, s.places.dropped, s.seed_moves);
+    const out = try Rebuild.emit(a, g, s.terms, lay, s.acts, s.ops.items, s.places.dropped, s.seed_moves);
+    if (comptime @import("build_options").graph_kernel) {
+        if (@import("kernel_trace.zig").active) |t| t.note(g, s.terms, parts.join, lay, s.acts, s.ops.items, s.places.dropped, s.seed_moves, &out);
+    }
+    return out;
 }
 
 /// A value known to be in memory at `pointer`, whose access is rooted at `root`.

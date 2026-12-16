@@ -1,0 +1,748 @@
+import std
+import std::fs
+import std::stderr
+
+const NONE: u32 = u32.MAX
+const KEEP: usize = 64 * 1024
+
+struct Span {
+    start: u32 = 0,
+    count: u32 = 0,
+}
+
+fn (s: Span).end() usize {
+    return usize(s.start) + usize(s.count)
+}
+
+// Value and block numbers are separate columns within a compact node. Operands
+// with variable arity use one run (values, or a switch's blocks). Metadata is
+// borrowed from the immutable input, even when an operand run is rewritten.
+struct Node {
+    flags: u32 = 0,
+    tag: u32 = 0,
+    v: [4]u32 = [0, 0, 0, 0],
+    b: [2]u32 = [0, 0],
+    run: Span = Span{ .. },
+    keys: Span = Span{ .. },
+    meta: Span = Span{ .. },
+}
+
+fn (n: Node).values() usize {
+    return usize(n.flags & 255)
+}
+
+fn (n: Node).blocks() usize {
+    return usize((n.flags >> 8) & 255)
+}
+
+fn (n: Node).switch_run() bool {
+    return (n.flags >> 16) == 2
+}
+
+struct Block {
+    insts: Span = Span{ .. },
+    params: Span = Span{ .. },
+    term: Node = Node{ tag: NONE, .. },
+}
+
+struct Inst {
+    result: u32,
+    node: Node,
+}
+
+// The writer reserves against input row counts, which can exceed the
+// emitted lengths when a block, value or instruction disappears.
+struct Room {
+    types: usize = 0,
+    blocks: usize = 0,
+}
+
+struct Graph {
+    types: List<u32> = List<u32>.new(),
+    blocks: List<Block> = List<Block>.new(),
+    insts: List<Inst> = List<Inst>.new(),
+    live_insts: usize = 0,
+    slots: List<[5]u32> = List<[5]u32>.new(),
+    items: List<Node> = List<Node>.new(),
+    runs: List<u32> = List<u32>.new(),
+    keys: List<u32> = List<u32>.new(),
+}
+
+// Doubling can hold up to twice the largest retained live run. Drop any
+// exceptional column before clearing, not after its length is lost.
+fn reset<T>(xs: mut List<T>, limit: usize) {
+    if xs.len() > limit {
+        xs.* = List<T>.new()
+    } else {
+        xs->clear()
+    }
+}
+
+fn (g: mut Graph)->reset(room: Room, keep_inst_rows: bool) {
+    if room.types > KEEP / 4 {
+        g.types = List<u32>.new()
+    } else {
+        reset(mut g.types, KEEP / 4)
+    }
+    if room.blocks > KEEP / 80 {
+        g.blocks = List<Block>.new()
+    } else {
+        reset(mut g.blocks, KEEP / 80)
+    }
+    if g.insts.len() > KEEP / 64 {
+        g.insts = List<Inst>.new()
+    } else if !keep_inst_rows {
+        g.insts->clear()
+    }
+    g.live_insts = 0
+    reset(mut g.slots, KEEP / 20)
+    reset(mut g.items, KEEP / 56)
+    reset(mut g.runs, KEEP / 4)
+    reset(mut g.keys, KEEP / 4)
+}
+
+struct Pair {
+    a: u32,
+    b: u32,
+}
+
+struct Body {
+    graph: Graph = Graph{ .. },
+    edits: List<Pair> = List<Pair>.new(),
+    ops: List<Node> = List<Node>.new(),
+    discharged: List<bool> = List<bool>.new(),
+    moved: List<Pair> = List<Pair>.new(),
+    inputs: usize = 0,
+    extra_insts: usize = 0,
+    join: bool = false,
+}
+
+fn (b: mut Body)->reset() {
+    b.graph->reset(Room{ .. }, false)
+    reset(mut b.edits, KEEP / 8)
+    reset(mut b.ops, KEEP / 56)
+    reset(mut b.discharged, KEEP)
+    reset(mut b.moved, KEEP / 8)
+}
+
+struct Cursor {
+    at: usize = 0,
+}
+
+fn (r: mut Cursor)->word(bytes: []u8) u32 {
+    let at: usize = r.at
+    r.at += 4
+    return u32.from_little_endian(bytes[at..<r.at])
+}
+
+fn (r: mut Cursor)->range(bytes: []u8) Span {
+    return Span{ start: r->word(bytes), count: r->word(bytes) }
+}
+
+fn (r: mut Cursor)->run(bytes: []u8, n: usize, out: mut List<u32>) Span {
+    let start: u32 = u32(out.len())
+    out->reserve(n)
+    for _ in 0..<n {
+        out->push(r->word(bytes))
+    }
+    return Span{ start: start, count: u32(n) }
+}
+
+fn (r: mut Cursor)->node(bytes: []u8, runs: mut List<u32>, keys: mut List<u32>) Node {
+    let flags: u32 = r->word(bytes)
+    let meta_size: u32 = r->word(bytes)
+    let run_size: usize = usize(r->word(bytes))
+    let key_size: usize = usize(r->word(bytes)) * 2
+    var n = Node{ flags: flags, .. }
+    for i in 0..<n.values() {
+        n.v[i] = r->word(bytes)
+    }
+    for i in 0..<n.blocks() {
+        n.b[i] = r->word(bytes)
+    }
+    n.run = r->run(bytes, run_size, mut runs)
+    n.keys = r->run(bytes, key_size, mut keys)
+    n.meta = Span{ start: u32(r.at), count: meta_size }
+    if meta_size >= 4 {
+        n.tag = r->word(bytes)
+    }
+    r.at = n.meta.end()
+    return n
+}
+
+fn (r: mut Cursor)->body(bytes: []u8, b: mut Body) {
+    b.inputs = usize(r->word(bytes))
+    b.join = r->word(bytes) != 0
+    let ntypes: usize = usize(r->word(bytes))
+    let nblocks: usize = usize(r->word(bytes))
+    let ninsts: usize = usize(r->word(bytes))
+    let nslots: usize = usize(r->word(bytes))
+    let nitems: usize = usize(r->word(bytes))
+    r->run(bytes, ntypes, mut b.graph.types)
+    b.graph.blocks->reserve(nblocks)
+    for _ in 0..<nblocks {
+        let rows: Span = r->range(bytes)
+        let params: Span = r->range(bytes)
+        let term: Node
+        if r->word(bytes) != 0 {
+            term = r->node(bytes, mut b.graph.runs, mut b.graph.keys)
+        } else {
+            term = Node{ tag: NONE, .. }
+        }
+        b.graph.blocks->push(Block{ insts: rows, params: params, term: term })
+    }
+    b.graph.insts->reserve(ninsts)
+    for _ in 0..<ninsts {
+        let result: u32 = r->word(bytes)
+        let op: Node = r->node(bytes, mut b.graph.runs, mut b.graph.keys)
+        b.graph.insts->push(Inst{ result: result, node: op })
+    }
+    b.graph.slots->reserve(nslots)
+    for _ in 0..<nslots {
+        var row: [5]u32 = [0, 0, 0, 0, 0]
+        for i in 0..<5 {
+            row[i] = r->word(bytes)
+        }
+        b.graph.slots->push(row)
+    }
+    b.graph.items->reserve(nitems)
+    for _ in 0..<nitems {
+        let item: Node = r->node(bytes, mut b.graph.runs, mut b.graph.keys)
+        b.graph.items->push(item)
+    }
+    b.edits->reserve(ninsts)
+    b.extra_insts = 0
+    for _ in 0..<ninsts {
+        let action: u32 = r->word(bytes)
+        b.edits->push(Pair{ a: action, b: r->word(bytes) })
+        if action == 4 {
+            b.extra_insts += 1
+        }
+    }
+    let nops: usize = usize(r->word(bytes))
+    b.ops->reserve(nops)
+    for _ in 0..<nops {
+        let op: Node = r->node(bytes, mut b.graph.runs, mut b.graph.keys)
+        b.ops->push(op)
+    }
+    let ndropped: usize = usize(r->word(bytes))
+    b.discharged->reserve(ndropped)
+    for _ in 0..<ndropped {
+        b.discharged->push(r->word(bytes) != 0)
+    }
+    let nmoves: usize = usize(r->word(bytes))
+    b.moved->reserve(nmoves)
+    for _ in 0..<nmoves {
+        b.moved->push(Pair{ a: r->word(bytes), b: r->word(bytes) })
+    }
+}
+
+// Reuse the high-water buffer, but initialize only the prefix the pass uses.
+fn grow<T: std::Clone>(xs: mut List<T>, n: usize, fill: T) {
+    if xs.len() < n {
+        xs->reserve(n - xs.len())
+        for xs.len() < n {
+            xs->push(fill.clone())
+        }
+    }
+}
+
+// These columns are completely overwritten at pass entry. Copy an immutable
+// tile into retained storage instead of checking and storing each item.
+struct Tiles {
+    marks: [256]bool,
+    zeros: [256]u32,
+    unset: [256]u32,
+}
+
+fn marks(xs: mut List<bool>, n: usize, tile: []bool) {
+    xs->clear()
+    xs->reserve(n)
+    var left: usize = n
+    for left >= tile.len() {
+        xs->append(tile[0..<tile.len()])
+        left -= tile.len()
+    }
+    xs->append(tile[0..<left])
+}
+
+fn words(xs: mut List<u32>, n: usize, tile: []u32) {
+    xs->clear()
+    xs->reserve(n)
+    var left: usize = n
+    for left >= tile.len() {
+        xs->append(tile[0..<tile.len()])
+        left -= tile.len()
+    }
+    xs->append(tile[0..<left])
+}
+
+struct Frame {
+    block: u32,
+    next: u32,
+}
+
+struct Layout {
+    reached: List<bool> = List<bool>.new(),
+    merged: List<bool> = List<bool>.new(),
+    preds: List<u32> = List<u32>.new(),
+    rpo: List<u32> = List<u32>.new(),
+    stack: List<Frame> = List<Frame>.new(),
+    first: usize = 0,
+    merges: u32 = 0,
+}
+
+fn (l: mut Layout)->trim() {
+    if l.reached.len() > KEEP {
+        l.reached = List<bool>.new()
+        l.merged = List<bool>.new()
+    }
+    if l.rpo.len() > KEEP / 4 {
+        l.rpo = List<u32>.new()
+        l.preds = List<u32>.new()
+    }
+    if l.stack.len() > KEEP / 8 {
+        l.stack = List<Frame>.new()
+    }
+}
+
+fn (n: Node).successor(k: u32, runs: []u32) u32 {
+    if n.switch_run() {
+        if k < n.run.count {
+            return runs[usize(n.run.start + k)]
+        }
+    } else if usize(k) < n.blocks() {
+        return n.b[usize(k)]
+    }
+    return NONE
+}
+
+// Rebuild.layout: successor order, postorder written backwards, then the
+// predecessor count and the same sole-predecessor merge rule.
+fn (l: mut Layout)->build(g: Graph, join: bool, tiles: Tiles) {
+    let size: usize = g.blocks.len()
+    marks(mut l.reached, size, tiles.marks)
+    let reached: mut []bool = mut l.reached[0..<l.reached.len()]
+    grow(mut l.rpo, size, 0)
+    let rpo: mut []u32 = mut l.rpo[0..<size]
+    grow(mut l.stack, size, Frame{ block: 0, next: 0 })
+    let stack: mut []Frame = mut l.stack[0..<size]
+    stack[0] = Frame{ block: 0, next: 0 }
+    reached[0] = true
+    var first: usize = size
+    var depth: usize = 1
+    for depth != 0 {
+        let at: usize = depth - 1
+        let frame: Frame = stack[at]
+        if g.blocks[usize(frame.block)].term.tag == NONE {
+            panic("reached a block without a decided term")
+        }
+        let to: u32 = g.blocks[usize(frame.block)].term.successor(frame.next, g.runs)
+        if to == NONE {
+            depth -= 1
+            first -= 1
+            rpo[first] = frame.block
+        } else {
+            stack[at].next += 1
+            if !reached[usize(to)] {
+                reached[usize(to)] = true
+                stack[depth] = Frame{ block: to, next: 0 }
+                depth += 1
+            }
+        }
+    }
+    l.first = first
+    l.merges = 0
+    marks(mut l.merged, size, tiles.marks)
+    let merged: mut []bool = mut l.merged[0..<l.merged.len()]
+    if !join {
+        return
+    }
+    words(mut l.preds, size, tiles.zeros)
+    let preds: mut []u32 = mut l.preds[0..<l.preds.len()]
+    for b in rpo[first..] {
+        let at: usize = usize(b)
+        if g.blocks[at].term.switch_run() {
+            let run: Span = g.blocks[at].term.run
+            for to in g.runs[usize(run.start)..<run.end()] {
+                preds[usize(to)] += 1
+            }
+        } else {
+            let n: usize = g.blocks[at].term.blocks()
+            if n != 0 {
+                preds[usize(g.blocks[at].term.b[0])] += 1
+                if n == 2 {
+                    preds[usize(g.blocks[at].term.b[1])] += 1
+                }
+            }
+        }
+    }
+    for b in rpo[first..] {
+        let at: usize = usize(b)
+        if g.blocks[at].term.tag == 0 {
+            let to: u32 = g.blocks[at].term.b[0]
+            if to != b && to != 0 && preds[usize(to)] == 1 {
+                merged[usize(to)] = true
+                l.merges += 1
+            }
+        }
+    }
+}
+
+struct Maps {
+    values: List<u32> = List<u32>.new(),
+    blocks: List<u32> = List<u32>.new(),
+}
+
+fn (m: mut Maps)->trim() {
+    if m.values.len() > KEEP / 4 {
+        m.values = List<u32>.new()
+    }
+    if m.blocks.len() > KEEP / 4 {
+        m.blocks = List<u32>.new()
+    }
+}
+
+fn (row: mut Node)->remap(m: Maps, old: Graph, runs: mut List<u32>, keys: mut List<u32>) {
+    let values: []u32 = m.values
+    let blocks: []u32 = m.blocks
+    let nv: usize = row.values()
+    let nb: usize = row.blocks()
+    if nv != 0 {
+        row.v[0] = values[usize(row.v[0])]
+        if nv >= 2 {
+            row.v[1] = values[usize(row.v[1])]
+            if nv >= 3 {
+                row.v[2] = values[usize(row.v[2])]
+                if nv == 4 {
+                    row.v[3] = values[usize(row.v[3])]
+                }
+            }
+        }
+    }
+    if nb != 0 {
+        row.b[0] = blocks[usize(row.b[0])]
+        if nb == 2 {
+            row.b[1] = blocks[usize(row.b[1])]
+        }
+    }
+    if row.run.count != 0 {
+        let before: Span = row.run
+        row.run.start = u32(runs.len())
+        let refs: []u32
+        if row.switch_run() {
+            refs = m.blocks
+        } else {
+            refs = m.values
+        }
+        for id in old.runs[usize(before.start)..<before.end()] {
+            runs->push(refs[usize(id)])
+        }
+    }
+    if row.keys.count != 0 {
+        let before: Span = row.keys
+        row.keys.start = u32(keys.len())
+        keys->append(old.keys[usize(before.start)..<before.end()])
+    }
+}
+
+fn (g: mut Graph)->emit(result: u32, ty: u32, op: Node) u32 {
+    let id: u32
+    if result != NONE {
+        id = u32(g.types.len())
+        g.types->push(ty)
+    } else {
+        id = NONE
+    }
+    g.insts[g.live_insts] = Inst{ result: id, node: op }
+    g.live_insts += 1
+    return id
+}
+
+fn (g: mut Graph)->write(old: Graph, m: mut Maps, result: u32, op: Node) {
+    let ty: u32
+    if result == NONE {
+        ty = 0
+    } else {
+        ty = old.types[usize(result)]
+    }
+    let at: usize = g.live_insts
+    let id: u32 = g->emit(result, ty, op)
+    g.insts[at].node->remap(m, old, mut g.runs, mut g.keys)
+    if result != NONE {
+        m.values[usize(result)] = id
+    }
+}
+
+fn is_moved(moves: []Pair, i: usize) bool {
+    for mv in moves {
+        if usize(mv.a) == i {
+            return true
+        }
+    }
+    return false
+}
+
+struct Synth {
+    cast: Node,
+    numeric: Node,
+    signed: u32,
+}
+
+// Rebuild.emit: assign block/parameter IDs before writing any instruction,
+// walk each merged chain once, then carry the surviving bounds receipts.
+fn (b: Body).rebuild(l: Layout, synth: Synth, tiles: Tiles, m: mut Maps, out: mut Graph) {
+    let old: Graph = b.graph
+    words(mut m.values, old.types.len(), tiles.unset)
+    let values: mut []u32 = mut m.values[0..<m.values.len()]
+    words(mut m.blocks, old.blocks.len(), tiles.unset)
+    let blocks: mut []u32 = mut m.blocks[0..<m.blocks.len()]
+    for i in 0..<b.inputs {
+        values[i] = u32(i)
+    }
+    out.types->reserve(old.types.len())
+    // Each input emits at most one row except a signed-float conversion.
+    // Retain initialized slots, but expose only the rows written this pass.
+    let limit: usize = old.insts.len() + b.extra_insts
+    if out.insts.len() < limit {
+        out.insts = List<Inst>.filled(limit, Inst{ result: 0, node: Node{ .. } })
+    }
+    out.blocks->reserve(old.blocks.len() - l.first)
+    out.slots->append(old.slots[0..<old.slots.len()])
+    out.types->append(old.types[0..<b.inputs])
+    let order: []u32 = l.rpo[l.first..<old.blocks.len()]
+    for id in order {
+        if l.merged[usize(id)] {
+            continue
+        }
+        blocks[usize(id)] = u32(out.blocks.len())
+        let params: Span = old.blocks[usize(id)].params
+        let range: Span
+        if id != 0 {
+            range = Span{ start: u32(out.types.len()), count: params.count }
+            out.types->append(old.types[usize(params.start)..<params.end()])
+        } else {
+            range = Span{ .. }
+        }
+        for k in 0..<usize(params.count) {
+            values[usize(params.start) + k] = range.start + u32(k)
+        }
+        out.blocks->push(Block{ params: range, .. })
+    }
+    for head in order {
+        if l.merged[usize(head)] {
+            continue
+        }
+        let into: u32 = m.blocks[usize(head)]
+        let start: usize = out.live_insts
+        var id: u32 = head
+        for {
+            m.blocks[usize(id)] = into
+            let basic: Block = old.blocks[usize(id)]
+            for i in usize(basic.insts.start)..<basic.insts.end() {
+                let act: Pair = b.edits[i]
+                let result: u32 = old.insts[i].result
+                match act.a {
+                    0 => {
+                        if !is_moved(b.moved, i) {
+                            out->write(old, mut m, result, old.insts[i].node)
+                        }
+                    }
+                    1 => {}
+                    2 => m.values[usize(result)] = m.values[usize(act.b)]
+                    3 => out->write(old, mut m, result, b.ops[usize(act.b)])
+                    4 => {
+                        var cast: Node = synth.cast
+                        cast.v[0] = m.values[usize(act.b)]
+                        let intermediate: u32 = out->emit(0, synth.signed, cast)
+                        var numeric: Node = synth.numeric
+                        numeric.v[0] = intermediate
+                        let new_id: u32 = out->emit(result, old.types[usize(result)], numeric)
+                        m.values[usize(result)] = new_id
+                    }
+                    _ => panic("unknown graph edit")
+                }
+            }
+            for mv in b.moved {
+                if mv.b == id && b.edits[usize(mv.a)].a != 1 {
+                    let row: Inst = old.insts[usize(mv.a)]
+                    out->write(old, mut m, row.result, row.node)
+                }
+            }
+            let term: Node = basic.term
+            if term.tag == NONE {
+                panic("missing decided term")
+            }
+            if term.tag == 0 && l.merged[usize(term.b[0])] {
+                let dest: Span = old.blocks[usize(term.b[0])].params
+                for i in 0..<usize(term.run.count) {
+                    let arg: u32 = old.runs[usize(term.run.start) + i]
+                    m.values[usize(dest.start) + i] = m.values[usize(arg)]
+                }
+                id = term.b[0]
+                continue
+            }
+            let count: u32 = u32(out.live_insts - start)
+            out.blocks[usize(into)].term = term
+            out.blocks[usize(into)].term->remap(m, old, mut out.runs, mut out.keys)
+            out.blocks[usize(into)].insts = Span{ start: u32(start), count: count }
+            break
+        }
+    }
+    for item in old.items {
+        if b.discharged.len() != 0 && b.discharged[usize(item.b[0])] {
+            continue
+        }
+        if m.values[usize(item.v[0])] == NONE {
+            continue
+        }
+        let at: usize = out.items.len()
+        out.items->push(item)
+        out.items[at]->remap(m, old, mut out.runs, mut out.keys)
+    }
+}
+
+fn word(out: mut List<u8>, x: u32) {
+    out->append(u32.to_little_endian(x))
+}
+
+fn write_range(out: mut List<u8>, s: Span) {
+    word(mut out, s.start)
+    word(mut out, s.count)
+}
+
+fn write_node(out: mut List<u8>, n: Node, bytes: []u8, g: Graph) {
+    word(mut out, n.flags)
+    word(mut out, n.meta.count)
+    word(mut out, n.run.count)
+    word(mut out, n.keys.count / 2)
+    for i in 0..<n.values() {
+        word(mut out, n.v[i])
+    }
+    for i in 0..<n.blocks() {
+        word(mut out, n.b[i])
+    }
+    if n.run.count != 0 {
+        for ref in g.runs[usize(n.run.start)..<n.run.end()] {
+            word(mut out, ref)
+        }
+    }
+    if n.keys.count != 0 {
+        for key in g.keys[usize(n.keys.start)..<n.keys.end()] {
+            word(mut out, key)
+        }
+    }
+    out->append(bytes[usize(n.meta.start)..<n.meta.end()])
+}
+
+fn write_graph(out: mut List<u8>, g: Graph, bytes: []u8) {
+    word(mut out, u32(g.types.len()))
+    word(mut out, u32(g.blocks.len()))
+    word(mut out, u32(g.live_insts))
+    word(mut out, u32(g.slots.len()))
+    word(mut out, u32(g.items.len()))
+    for ty in g.types {
+        word(mut out, ty)
+    }
+    for row in g.blocks {
+        write_range(mut out, row.insts)
+        write_range(mut out, row.params)
+        word(mut out, 1)
+        write_node(mut out, row.term, bytes, g)
+    }
+    for row in g.insts[0..<g.live_insts] {
+        word(mut out, row.result)
+        write_node(mut out, row.node, bytes, g)
+    }
+    for row in g.slots {
+        for x in row {
+            word(mut out, x)
+        }
+    }
+    for row in g.items {
+        write_node(mut out, row, bytes, g)
+    }
+}
+
+fn main(args: []String, io: std::Io) u8 {
+    if args.len() < 2 || args.len() > 4 {
+        stderr::print("usage: graph_kernel TRACE [REPETITIONS [layout]]\n", io)
+        return 2
+    }
+    let reps: usize
+    if args.len() >= 3 {
+        let n: ?usize = usize.parse(args[2])
+        if n == null || n == 0 {
+            return 2
+        }
+        reps = n
+    } else {
+        reps = 1
+    }
+    let only_layout: bool = args.len() == 4
+    if only_layout && args[3] != "layout" {
+        return 2
+    }
+    var file: fs::FileReader!std::IoError = fs::FileReader.open(args[1], io)
+    if file.error != null {
+        return 2
+    }
+    let data: String!std::IoError = file->read_all(usize(NONE), io)
+    if data.error != null {
+        return 2
+    }
+    var cursor = Cursor{ .. }
+    if cursor->word(data) != 0x31474b53 {
+        return 2
+    }
+    var b = Body{ .. }
+    let cast: Node = cursor->node(data, mut b.graph.runs, mut b.graph.keys)
+    let numeric: Node = cursor->node(data, mut b.graph.runs, mut b.graph.keys)
+    let synth = Synth{ cast: cast, numeric: numeric, signed: cursor->word(data) }
+    let tiles = Tiles{
+        marks: [256]bool.filled(false),
+        zeros: [256]u32.filled(0),
+        unset: [256]u32.filled(NONE),
+    }
+    var lay = Layout{ .. }
+    var maps = Maps{ .. }
+    var result = Graph{ .. }
+    var out = List<u8>.new()
+    var dest = fs::FileWriter.stdout(io)
+    for cursor->word(data) == 1 {
+        cursor->body(data, mut b)
+        let nblocks: usize = b.graph.blocks.len()
+        for rep in 0..<reps {
+            lay->build(b.graph, b.join, tiles)
+            if !only_layout {
+                b.rebuild(lay, synth, tiles, mut maps, mut result)
+            }
+            if rep + 1 == reps {
+                word(mut out, u32(nblocks - lay.first))
+                word(mut out, lay.merges)
+                for id in lay.rpo[lay.first..<nblocks] {
+                    word(mut out, id)
+                    word(mut out, u32(lay.merged[usize(id)]))
+                }
+                if !only_layout {
+                    write_graph(mut out, result, data)
+                }
+            }
+            lay->trim()
+            maps->trim()
+            if !only_layout {
+                result->reset(Room{ types: b.graph.types.len(), blocks: nblocks - lay.first }, true)
+            }
+        }
+        let wrote: !std::IoError = dest->write(out, io)
+        if wrote.error != null {
+            return 2
+        }
+        reset(mut out, KEEP * 2)
+        b->reset()
+    }
+    if cursor.at != data.len() {
+        return 2
+    }
+    return 0
+}
