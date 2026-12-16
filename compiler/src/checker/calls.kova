@@ -9,10 +9,15 @@
 //! A call is a value, or a statement on a line of its own, which drops a
 //! result that is plain data. A call of a function that returns nothing has
 //! no value.
+//!
+//! A call of a local is a call of the function value it holds. One of an
+//! integer or a `bool` holds none: its arguments are checked alone, for
+//! their own errors, then it is reported.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 /// A function of the file a body can call by name: its slot in the image's
 /// function space, and its signature as declaration collection published it.
@@ -48,6 +53,23 @@ enum CallStart {
         first: ast::ExprRef,
         hint: ?checked::Type,
     },
+    /// It calls no function: its arguments, from `first`, are checked
+    /// alone, then it is reported.
+    Alone {
+        alone: AloneArgs,
+        first: ast::ExprRef,
+    },
+}
+
+/// The arguments of a call of a local that holds no function, checked alone
+/// before the call is reported: waiting for argument `next`'s value.
+struct AloneArgs {
+    node: ast::ExprRef,
+    /// The local called.
+    decl: u32,
+    next: u32,
+    /// On a line of its own: the call has no value to give.
+    line: bool,
 }
 
 /// Bytes of an argument row, a checked expression ID.
@@ -119,9 +141,9 @@ fn (w: mut BodyWorkspace)->call_head(
         return BodyError.OutsideSlice
     }
     // A local's name is no function's: the call is of the value it holds.
-    if w.find_local(src, name) != null {
-        w.refused = "a call of a local, a function value"
-        return BodyError.OutsideSlice
+    let local: ?usize = w.find_local(src, name)
+    if local != null {
+        return try w->local_call(src, arena, input, node, local, line, mut diags)
     }
     let found: ?Callee = input.callees.get(name)
     if found == null {
@@ -210,6 +232,124 @@ fn (w: mut BodyWorkspace)->call_head(
         pending: pending,
         first: args[0],
         hint: arg_hint(arena, args[0], params[0].type),
+    }
+}
+
+/// `f(args)`, where `f` is the local `decl`: the value it holds is read
+/// before the arguments. An integer or a `bool` holds no function: the
+/// arguments are checked alone, then the call is reported. A call of a
+/// function value is outside the slice.
+fn (w: mut BodyWorkspace)->local_call(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    decl: usize,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let e: ast::Expr = arena.expr(node)
+    let kind: ast::ExprKind = e.kind
+    let at: u32
+    let args: []ast::ExprRef
+    match kind {
+        ast::ExprKind.Call => {
+            at = kind.callee.start
+            args = arena.operands.get(kind.args)
+        }
+        _ => panic("a call turn on something not a call")
+    }
+    let t: checked::Type = w.decls[decl].type
+    if t != checked::ERR && !scalar(t) {
+        w.refused = "a call of a local that is no integer or `bool`, which may hold a function value"
+        return BodyError.OutsideSlice
+    }
+    for arg in args {
+        match arena.expr(arg).kind {
+            ast::ExprKind.Give, ast::ExprKind.BorrowMut => {
+                w.refused = "an `own` or `mut` argument to a local"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
+        }
+    }
+    // The local is read, before the arguments.
+    w.decls[decl].reads += 1
+    w->use_local(src, input, decl, at, mut diags)
+    let alone = AloneArgs{ node: node, decl: u32(decl), next: 0, line: line }
+    if args.len() == 0 {
+        w.not_callable(src, arena, alone, mut diags)
+        return CallStart.Failed
+    }
+    return CallStart.Alone{ alone: alone, first: args[0] }
+}
+
+/// The hint an argument checked alone takes: none, but for a literal, which
+/// takes its type from where it goes and has no error for having none.
+fn alone_hint(arena: ast::Arena, arg: ast::ExprRef) ?checked::Type {
+    if parser::needs_context(arg, arena) {
+        return checked::ERR
+    }
+    return null
+}
+
+/// Take the value of the argument `alone.next`, checked alone, then push
+/// the next one's turn, or report the call once the last is checked.
+fn (w: mut BodyWorkspace)->alone_argument(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    alone: AloneArgs,
+    value: mut ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) {
+    var rest: AloneArgs = alone
+    rest.next += 1
+    let kind: ast::ExprKind = arena.expr(alone.node).kind
+    match kind {
+        ast::ExprKind.Call => {
+            let args: []ast::ExprRef = arena.operands.get(kind.args)
+            if usize(rest.next) < args.len() {
+                let next: ast::ExprRef = args[usize(rest.next)]
+                w.frames->push(CheckFrame.Alone{ alone: rest })
+                w.frames->push(
+                    CheckFrame.Expr{ node: next, hint: alone_hint(arena, next), cond: false },
+                )
+                return
+            }
+        }
+        _ => panic("a call turn on something not a call")
+    }
+    w.not_callable(src, arena, rest, mut diags)
+    if !rest.line {
+        value.* = w->err(mut out)
+    }
+}
+
+/// Report the call of a local that holds no function; a local whose type
+/// had an error has had its error.
+fn (w: BodyWorkspace).not_callable(
+    src: diag::Source,
+    arena: ast::Arena,
+    alone: AloneArgs,
+    diags: mut diag::DiagnosticList,
+) {
+    let d: LocalDecl = w.decls[usize(alone.decl)]
+    if d.type == checked::ERR {
+        return
+    }
+    let kind: ast::ExprKind = arena.expr(alone.node).kind
+    match kind {
+        ast::ExprKind.Call => {
+            diags->add(
+                src,
+                kind.callee.start,
+                "not-a-function",
+                "`${kind.callee.text(src)}` is ${diag::an(number_name(d.type))}, not a function, so it can't be called",
+                "call a function by its name, or a local whose type is a function type, as `f` in `let f: fn(u32) u32 = double`",
+            )
+        }
+        _ => panic("a call turn on something not a call")
     }
 }
 
@@ -306,7 +446,17 @@ fn (w: mut BodyWorkspace)->call_expression(
             w.frames->push(CheckFrame.Expr{ node: start.first, hint: start.hint, cond: false })
             return null
         }
+        CallStart.Alone => {
+            w->push_alone(arena, start.alone, start.first)
+            return null
+        }
     }
+}
+
+/// Push the turn of the first argument of a call checked alone.
+fn (w: mut BodyWorkspace)->push_alone(arena: ast::Arena, alone: AloneArgs, first: ast::ExprRef) {
+    w.frames->push(CheckFrame.Alone{ alone: alone })
+    w.frames->push(CheckFrame.Expr{ node: first, hint: alone_hint(arena, first), cond: false })
 }
 
 /// Start the call `node` on a line of its own, in the block `scope`. Its
@@ -331,6 +481,10 @@ fn (w: mut BodyWorkspace)->call_statement(
             w.frames->push(CheckFrame.Scope{ scope: scope })
             w.frames->push(CheckFrame.Call{ call: start.pending })
             w.frames->push(CheckFrame.Expr{ node: start.first, hint: start.hint, cond: false })
+        }
+        CallStart.Alone => {
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            w->push_alone(arena, start.alone, start.first)
         }
     }
 }

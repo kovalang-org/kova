@@ -1,0 +1,98 @@
+//! Members: a field read, `x.name`. The value it reads from is checked
+//! first, on the body's stack, with no hint; then the member is looked up
+//! on its type. A value of an integer or a `bool` has no fields, and is
+//! reported. The members of records are not ported yet: a field of any
+//! other value is outside the slice.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// `x.name`: start with the value it reads from.
+fn (w: mut BodyWorkspace)->field_start(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+) !BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.Field => {
+            if kind.colons || kind.arrow != null {
+                w.refused = "a field read written with `::` or `->`"
+                return BodyError.OutsideSlice
+            }
+            // `x.error` reads the error of a result.
+            if kind.name.text(src) == "error" {
+                w.refused = "a read of `.error`"
+                return BodyError.OutsideSlice
+            }
+            try w->member_object(src, arena, kind.object)
+            w.frames->push(CheckFrame.Member{ node: node })
+            w.frames->push(CheckFrame.Expr{ node: kind.object, hint: null, cond: false })
+        }
+        _ => panic("a field turn on something not a field")
+    }
+}
+
+/// The value a member is read from, as this slice reads it: a local, or a
+/// member of one. A name that is no local may name a type or a module, or
+/// be another language's, as `Math.PI`.
+fn (w: mut BodyWorkspace)->member_object(
+    src: diag::Source,
+    arena: ast::Arena,
+    object: ast::ExprRef,
+) !BodyError {
+    let kind: ast::ExprKind = arena.expr(object.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Name => {
+            if w.find_local(src, src.spelling(kind.text)) == null {
+                w.refused = "a member of a name that is no local"
+                return BodyError.OutsideSlice
+            }
+        }
+        ast::ExprKind.Field => {}
+        _ => {
+            w.refused = "a member of a value other than a local or a field"
+            return BodyError.OutsideSlice
+        }
+    }
+}
+
+/// The field `node` names, of the value `v`, checked: an integer or a
+/// `bool` has none, which is reported.
+fn (w: mut BodyWorkspace)->field_read(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    let object: ast::ExprRef
+    let written: ast::Name
+    match kind {
+        ast::ExprKind.Field => {
+            object = kind.object
+            written = kind.name
+        }
+        _ => panic("a field turn on something not a field")
+    }
+    let t: checked::Type = out.expr(v).type
+    if t == checked::ERR {
+        return w->err(mut out)
+    }
+    if !scalar(t) {
+        w.refused = "a field of a value other than an integer or a `bool`, whose members are not ported yet"
+        return BodyError.OutsideSlice
+    }
+    let name: String = written.text(src)
+    diags->add(
+        src,
+        written.start,
+        "no-field",
+        "`${expr_text(src, arena, object)}` is ${diag::an(number_name(t))}, and only a struct has fields",
+        "remove `.${name}`",
+    )
+    return w->err(mut out)
+}
