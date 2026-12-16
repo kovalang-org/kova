@@ -1,0 +1,300 @@
+import std
+import std::fs
+import std::hex
+import std::testing
+
+// Output of the Zig fragment consumer fixture: one read-only section, its
+// imported pooled object and fixup, and the optional test digest. No fragment
+// decoder, planner, or object pool belongs in the store dependency graph.
+const ZIG_WIRE: String = "010000000100000001000000010000030000000000000000070000007061796c6f616400030d000000636f726520636f6e7374616e7441000000643935636361326535636238366139666163393333343734383034306661643132343766303837373362376562313437383435646434643433373161356135370011e5e79672e2ee7a000000000000000000000000000000000700fdffffffffffffff1400000030303030303030303030303030303030646174610800000001000000000000000400000074657874"
+const ZIG_DIGEST: String = "422762e690b966d900e8fbd06a1777e3f9b0710aa1e0618db65d10edb6dc904e"
+
+fn unhex(text: String) List<u8> {
+    let bytes: List<u8>!std::DecodeError = hex::decode(text)
+    if bytes.error != null {
+        panic("damaged frozen input")
+    }
+    return bytes
+}
+
+fn frozen_record(dst: mut []u8, input: List<u8>) ?usize {
+    if dst.len() < input.len() {
+        return null
+    }
+    for i, b in input {
+        dst[i] = b
+    }
+    return input.len()
+}
+
+fn (p: Package).publish_fragment(
+    heads: Blobs,
+    path: String,
+    root: Key,
+    full: []u8,
+    wire: []u8,
+    io: std::Io,
+) {
+    var db = Bodies.open(path, BIG_BUDGET)
+    testing::expect(p.open(heads, mut db, root, io) == null)
+    var w: Writer = require(p.begin(mut db, root, "m", io))
+    let input = List<u8>.from(full)
+    testing::expect(w->encode(mut db, RecordKind.Fragment, fixture_key(3), 0, input, frozen_record))
+    w->add(mut db, RecordKind.Fragment, fixture_key(4), wire)
+    testing::expect((own w).finish(heads, mut db, io))
+}
+
+fn test_snapshot(root: String, io: std::Io) !std::IoError {
+    let heads: Blobs = require(Blobs.open(root, BIG_BUDGET, io))
+    let path = "${root}/bodies"
+    try fs::mkdir(path, io)
+    let build: Key = fixture_key(0)
+    let hint: Key = fixture_key(7)
+    let p = Package.new(build, hint, Form.Image)
+    let a: Key = fixture_key(1)
+    let b: Key = fixture_key(2)
+    let first: Key = fixture_key(3)
+    let second: Key = fixture_key(4)
+    let edit: Key = fixture_key(5)
+    let wire: List<u8> = unhex(ZIG_WIRE)
+    let digest: List<u8> = unhex(ZIG_DIGEST)
+    var full: List<u8> = wire.clone()
+    full->append(own digest)
+    p.publish_fragment(heads, path, a, full, wire, io)
+
+    var db = Bodies.open(path, BIG_BUDGET)
+    testing::expect(Package.new(build, hint, Form.Check).open(heads, mut db, a, io) == null)
+    testing::expect(Package.new(build, first, Form.Image).open(heads, mut db, a, io) == null)
+    testing::expect(p.open(heads, mut db, b, io) == null)
+    let snapshot: Snapshot = require(p.open(heads, mut db, a, io))
+    testing::expect(snapshot.manifest() == "m".bytes())
+    let warm: Records = snapshot.load(mut db, RecordKind.Fragment)
+    let with_digest: ?[]u8 = warm.get(first)
+    let without_digest: ?[]u8 = warm.get(second)
+    testing::expect(with_digest != null && with_digest == full)
+    testing::expect(without_digest != null && without_digest == wire)
+    testing::expect(warm.get(edit) == null)
+    testing::expect(snapshot.load(mut db, RecordKind.Summary).len() == 0)
+
+    var veto: Writer = snapshot.patch(db, io)
+    veto->add(mut db, RecordKind.Fragment, edit, "not published")
+    veto->seal(mut db)
+    let before: BodyStats = db->stats()
+    var patch: Writer = snapshot.patch(db, io)
+    patch->add(mut db, RecordKind.Summary, edit, "edited")
+    testing::expect((own patch).finish(heads, mut db, io))
+    testing::expect(db->stats().written - before.written == 1)
+    let updated: Snapshot = require(p.open(heads, mut db, a, io))
+    let summaries: Records = updated.load(mut db, RecordKind.Summary)
+    let summary: ?[]u8 = summaries.get(edit)
+    testing::expect(summary != null && summary == "edited".bytes())
+    testing::expect(updated.load(mut db, RecordKind.Fragment).len() == 2)
+
+    // An edited root inherits exactly the unchanged fragment blocks without
+    // re-publishing them. The edited record uses its independent exact key.
+    var fresh: Writer = require(p.begin(mut db, b, "new dictionary", io))
+    fresh->inherit(require(updated.blocks([RecordKind.Fragment])))
+    fresh->add(mut db, RecordKind.Fragment, edit, "next image")
+    let written: u64 = db->stats().written
+    testing::expect((own fresh).finish(heads, mut db, io))
+    testing::expect(db->stats().written - written == 1)
+    let latest: Snapshot = require(p.open(heads, mut db, null, io))
+    testing::expect(latest.root() == b && latest.manifest() == "new dictionary".bytes())
+    let carried: Records = latest.load(mut db, RecordKind.Fragment)
+    let unchanged: ?[]u8 = carried.get(first)
+    let edited: ?[]u8 = carried.get(edit)
+    testing::expect(unchanged != null && unchanged == full)
+    testing::expect(edited != null && edited == "next image".bytes())
+    testing::expect(p.open(heads, mut db, a, io) != null)
+    let third: Key = fixture_key(6)
+    var next: Writer = require(p.begin(mut db, third, "", io))
+    next->add(mut db, RecordKind.Fragment, edit, "third")
+    testing::expect((own next).finish(heads, mut db, io))
+    testing::expect(p.open(heads, mut db, a, io) == null)
+    testing::expect(p.open(heads, mut db, b, io) != null)
+}
+
+fn test_parts(root: String, io: std::Io) !std::IoError {
+    let heads: Blobs = require(Blobs.open(root, BIG_BUDGET, io))
+    let path = "${root}/bodies"
+    try fs::mkdir(path, io)
+    var db = Bodies.open(path, BIG_BUDGET)
+    let p = Package.new(fixture_key(0), fixture_key(7), Form.Check)
+    let root_a: Key = fixture_key(1)
+    let first: Key = fixture_key(3)
+    let second: Key = fixture_key(4)
+    let third: Key = fixture_key(5)
+    var bytes = List<u8>.filled(MAX_VALUE + 1, 42)
+    bytes[MAX_VALUE] = 11
+    var w: Writer = require(p.begin(mut db, root_a, bytes, io))
+    w->add(mut db, RecordKind.Summary, first, bytes[0..<MAX_RECORD])
+    w->add(mut db, RecordKind.Summary, second, bytes[0..<(MAX_RECORD + 1)])
+    w->add(mut db, RecordKind.Summary, third, "next")
+    testing::expect((own w).finish(heads, mut db, io))
+    testing::expect(db->stats().written == 4)
+    let s: Snapshot = require(p.open(heads, mut db, root_a, io))
+    testing::expect(s.manifest() == bytes)
+    let records: Records = s.load(mut db, RecordKind.Summary)
+    let full: ?[]u8 = records.get(first)
+    testing::expect(full != null && full == bytes[0..<MAX_RECORD])
+    testing::expect(records.get(second) == null)
+
+    var head: List<u8> = require(heads.get(p.head, MAX_HEAD, null, io))
+    for i in 0..<head.len() {
+        var reader = HeadReader{ .. }
+        testing::expect(reader->world(head[0..<i]) == null)
+    }
+    let small: [4]u8 = u32.to_little_endian(u32(MAX_VALUE))
+    for i, b in small {
+        head[64 + i] = b
+    }
+    testing::expect(heads.put(p.head, head, null, io))
+    testing::expect(p.open(heads, mut db, root_a, io) == null)
+    let correct: [4]u8 = u32.to_little_endian(u32(MAX_VALUE + 1))
+    for i, b in correct {
+        head[64 + i] = b
+    }
+    head[HEADER_BYTES] ^= 1
+    testing::expect(heads.put(p.head, head, null, io))
+    let partial: Records = require(p.open(heads, mut db, root_a, io)).load(
+        mut db,
+        RecordKind.Summary,
+    )
+    testing::expect(partial.get(first) == null)
+    let remaining: ?[]u8 = partial.get(third)
+    testing::expect(remaining != null && remaining == "next".bytes())
+    head[48] ^= 1
+    testing::expect(heads.put(p.head, head, null, io))
+    testing::expect(p.open(heads, mut db, root_a, io) == null)
+
+    let address: String = key_text(p.head)
+    let shard: fs::Dir = try heads.root.open_dir(address[0..<2], io)
+    try write_fixture(shard, "broken", BLOB_TAG, io)
+    try shard.publish_replace("broken", shard, address[2..], io)
+    testing::expect(p.open(heads, mut db, root_a, io) == null)
+    var repaired: Writer = require(p.begin(mut db, root_a, "m", io))
+    repaired->add(mut db, RecordKind.Summary, third, "next")
+    testing::expect((own repaired).finish(heads, mut db, io))
+    let restored: Snapshot = require(p.open(heads, mut db, root_a, io))
+    testing::expect(restored.manifest() == "m".bytes())
+}
+
+fn test_refusals(root: String, io: std::Io) !std::IoError {
+    let heads: Blobs = require(Blobs.open(root, BIG_BUDGET, io))
+    let tiny_heads: Blobs = require(Blobs.open(root, 64 * 256, io))
+    let path = "${root}/bodies"
+    try fs::mkdir(path, io)
+    let p = Package.new(fixture_key(0), fixture_key(7), Form.Image)
+    let a: Key = fixture_key(1)
+    let b: Key = fixture_key(2)
+    let first: Key = fixture_key(3)
+    let second: Key = fixture_key(4)
+    var db = Bodies.open(path, BIG_BUDGET)
+    var tiny = Bodies.open(path, SMALL_BUDGET - 1)
+    testing::expect(p.begin(mut tiny, a, "m", io) == null)
+    var refused: Writer = require(p.begin(mut db, b, "m", io))
+    refused->add(mut db, RecordKind.Metadata, first, "not enough directory space")
+    testing::expect(!(own refused).finish(tiny_heads, mut db, io))
+    testing::expect(p.open(heads, mut db, b, io) == null)
+
+    var cold: Writer = require(p.begin(mut db, a, "dictionary", io))
+    cold->add(mut db, RecordKind.Summary, first, "summary")
+    db->stage(b, "span entry")
+    testing::expect(db->stats().written == 4)
+    cold->add(mut db, RecordKind.Summary, second, "two")
+    cold->add(mut db, RecordKind.Fragment, first, "fragment")
+    testing::expect((own cold).finish(heads, mut db, io))
+    db->expect_hit(b, "span entry")
+    let snap: Snapshot = require(p.open(heads, mut db, a, io))
+    let index: Records = snap.load(mut db, RecordKind.Summary)
+    testing::expect(index.len() == 2)
+
+    var failed: Writer = require(p.begin(mut db, b, "dictionary", io))
+    failed->add(mut db, RecordKind.Summary, first, "nobody can see this")
+    db->stage(fixture_key(9), "one")
+    db->stage(fixture_key(9), "two")
+    testing::expect(!(own failed).finish(heads, mut db, io))
+    testing::expect(p.open(heads, mut db, b, io) == null)
+    testing::expect(p.open(heads, mut db, a, io) != null)
+
+    // Hold the very shard that owns the head; a refused patch must leave
+    // the last good head byte-identical, even if its blocks reached disk.
+    let address: String = key_text(p.head)
+    let dir: fs::Dir = try heads.root.open_dir(address[0..<2], io)
+    let before: List<u8> = require(heads.get(p.head, MAX_HEAD, null, io))
+    hold try dir.open_lock(LOCK, fs::LockMode.Shared, io) {
+        var stalled: Writer = snap.patch(db, io)
+        stalled->add(mut db, RecordKind.Summary, first, "stalled")
+        testing::expect(!(own stalled).finish(heads, mut db, io))
+    }
+    testing::expect(require(heads.get(p.head, MAX_HEAD, null, io)) == before)
+    // Publish two patches from the same snapshot: the second must merge the
+    // read/modify/write against the live head, not against that old snapshot.
+    var first_patch: Writer = snap.patch(db, io)
+    var second_patch: Writer = snap.patch(db, io)
+    first_patch->add(mut db, RecordKind.Summary, first, "new one")
+    second_patch->add(mut db, RecordKind.Summary, second, "new two")
+    testing::expect((own first_patch).finish(heads, mut db, io))
+    testing::expect((own second_patch).finish(heads, mut db, io))
+    let merged: Records = require(p.open(heads, mut db, a, io)).load(mut db, RecordKind.Summary)
+    let one: ?[]u8 = merged.get(first)
+    let two: ?[]u8 = merged.get(second)
+    testing::expect(one != null && one == "new one".bytes())
+    testing::expect(two != null && two == "new two".bytes())
+}
+
+fn test_patch_window(root: String, io: std::Io) !std::IoError {
+    let heads: Blobs = require(Blobs.open(root, BIG_BUDGET, io))
+    let path: String = "${root}/bodies"
+    try fs::mkdir(path, io)
+    var db = Bodies.open(path, BIG_BUDGET)
+    let p = Package.new(fixture_key(0), fixture_key(7), Form.Image)
+    let first: Key = fixture_key(3)
+    let root_a: Key = fixture_key(1)
+    var initial: Writer = require(p.begin(mut db, root_a, "", io))
+    initial->add(mut db, RecordKind.Fragment, first, "base")
+    testing::expect((own initial).finish(heads, mut db, io))
+    let base: Snapshot = require(p.open(heads, mut db, root_a, io))
+    for i in 0..<(MAX_BLOCKS + 1) {
+        var patch: Writer = base.patch(db, io)
+        patch->add(mut db, RecordKind.Fragment, fixture_key(u8(i + 10)), "edit")
+        testing::expect((own patch).finish(heads, mut db, io))
+    }
+    let s: Snapshot = require(p.open(heads, mut db, null, io))
+    let index: Records = s.load(mut db, RecordKind.Fragment)
+    let original: ?[]u8 = index.get(first)
+    testing::expect(original != null && original == "base".bytes())
+    testing::expect(index.len() == MAX_BLOCKS + 1)
+    testing::expect(index.get(fixture_key(10)) == null)
+    testing::expect(index.get(fixture_key(11)) != null)
+    testing::expect(db->stats().written == u64(MAX_BLOCKS + 2))
+}
+
+fn isolated(replay: fn(String, std::Io) !std::IoError, io: std::Io) !std::IoError {
+    let root: String = try fs::mkdtemp(io)
+    let status: !std::IoError = replay(root, io)
+    try fs::remove_tree(root, io)
+    if status.error != null {
+        return status.error
+    }
+}
+
+test "package blocks: frozen Zig fragment, cold, warm, edited and inherited" (io: std::Io) {
+    try isolated(test_snapshot, io)
+}
+
+test "package blocks: split manifest, maximum record and independently missing parts" (
+    io: std::Io,
+) {
+    try isolated(test_parts, io)
+}
+
+test "package blocks: lock, quota and batch refusal; merge stale patches" (io: std::Io) {
+    try isolated(test_refusals, io)
+}
+
+test "package blocks: keep the base and trim the oldest patch without rewriting payloads" (
+    io: std::Io,
+) {
+    try isolated(test_patch_window, io)
+}

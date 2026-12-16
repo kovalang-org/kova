@@ -6,7 +6,10 @@ From the repository root:
 
 ```sh
 zig build
-export CC="cc -L$PWD/zig-out/lib"
+# Use the native archive: linux-x86_64, linux-arm64 or macos-arm64.
+stash=$PWD/vendor/kstash/linux-x86_64
+export CPATH="$PWD/zig-out/include:$stash${CPATH:+:$CPATH}"
+export CC="cc -L$PWD/zig-out/lib -L$stash"
 zig-out/bin/kova build compiler/
 zig-out/bin/kova build --release compiler/
 zig-out/bin/kova test compiler/
@@ -173,6 +176,33 @@ There are no changes to Zig's parser subjects or its document printer in that ra
 - **Publish only on success.** Check the table (`KCR`) and optional receipt (`KCP`) within their own versioned bounds. Check counts before reserving rows and use a depth-limited worklist for nested types. Keep one table owner: callers borrow ordered rows and raw byte ranges, and expand relative paths only when needed. Checker usage, caching and C builds stay separate.
 - **Use the reader's profile for cache keys.** For the lookup, call the [reader's `PROFILE` mode](../vendor/aro/README.md#c-header-reader) with the same target and environment as the `TRACE` read. A host target without an environment is not a native read. Key the profile fields in the order used by `src/c_header_cache.zig` alongside the other preprocessing inputs. Before publishing, require the actual `TRACE` profile to match the lookup profile and validate the include observations separately. On a mismatch, use the fresh table uncached; never publish it under the lookup key. No compiler-side CPU probe is needed.
 - **Compare interpreted rows.** `python3 tools/test.py fast --only=c-table-parity` compares Zig and Kova re-encodings for a declaration header and a missing include. CI runs this with each host's native archive, not a cross-built fixture.
+
+## Opaque cache blocks
+
+- `store.Bodies` owns a kstash handle and one bounded batch. It copies bytes on admission, not on lookup. A read hands the live keys and writable output buffers to the synchronous C call. Only the answered prefix of the length buffer may be inspected. Misses consume no bytes; an empty value is a hit. `lost` counts writes from flushed batches that kstash refused. Abandoning the owner drops pending bytes instead of flushing them.
+- `store.Blobs` pins a shard for reads and does read/merge/replace under its writer lock. It stages beside the destination, cleans up failed writes, and trims oldest-first using access and modification times from open files. The daily marker is read and written on the locked inode. Keys and blob envelopes are versioned: the Kova store uses std's SHA-256 instead of Zig's hashes. Compiler builds do not share hits; they share quotas.
+- `store.Package` flushes immutable manifest and result blocks before publishing the small head. It keeps two worlds, with a base, a bounded patch window and inherited blocks that retain their original keys. A lookup exposes the manifest as opaque bytes for the caller to validate. A kind's record index borrows ranges of one packed read buffer; it does not reassemble or copy payloads. A writer owns its open block, so another use of the batch cannot overwrite it.
+- Two parts of `src/body_store.zig` and `src/store.zig` stay with the body consumer: `KOVA_CACHE_VERIFY=1`, which recomputes every hit and fails the build on a mismatch (`Store.getMany`, used by the case runner's cache-verify mode), and the fast per-body key hash (`BodyKeyBuilder`, `bytesDigest`). `store.KeyBuilder` is SHA-256, sized for package and blob keys, not one key per body.
+
+### Replay cache fixtures
+
+`python3 tools/test.py fast --only selfhost` runs the Kova replay with isolated stores. It checks hits, misses, unchanged bytes, edit invalidation, corruption, quota, lock refusal and failure cleanup. The fragment and digest are frozen from the Zig fragment fixture; no producer or consumer implementation is imported into the Kova store.
+
+To record the Zig side independently, from the repository root with the native kstash archive selected as above:
+
+```sh
+scratch=$(mktemp -d)
+cp -R src "$scratch/src"
+cp compiler/src/store/fixtures/store_fixture.zig "$scratch/src/"
+mkdir "$scratch/store"
+zig translate-c -lc "$stash/kstash.h" >"$scratch/kstash_c.zig"
+printf 'pub const compiler: [32]u8 = @splat(0);\npub const body_store = true;\n' >"$scratch/cache_options.zig"
+zig build-exe -lc -lm "$stash/libkstash.a" --dep cache_options --dep kstash_c \
+  -Mroot="$scratch/src/store_fixture.zig" -Mcache_options="$scratch/cache_options.zig" \
+  -Mkstash_c="$scratch/kstash_c.zig" -femit-bin="$scratch/replay"
+"$scratch/replay" "$scratch/store"
+rm -rf -- "$scratch"
+```
 
 ## Neutral image and launch records
 

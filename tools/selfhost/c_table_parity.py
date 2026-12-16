@@ -22,12 +22,9 @@ def main(scratch: Path, compiler: Path):
     shutil.copytree(ROOT / 'compiler/src/c_table', package / 'src/c_table',
                     ignore=shutil.ignore_patterns('*.test.kova'))
     shutil.copyfile(install / 'include/kova_cread.h', package / 'c.h')
-    shutil.copyfile(ROOT / 'compiler/kova.toml', package / 'kova.toml')
-    # Only the table module is needed, not the formatter and its front end.
-    manifest = package / 'kova.toml'
-    lines = manifest.read_text().splitlines()
-    manifest.write_text('\n'.join('public = ["c_table"]' if line.startswith('public = ') else line
-                                  for line in lines) + '\n')
+    # The fixture links only the reader, independently of other compiler modules.
+    (package / 'kova.toml').write_text('name = "kova_selfhost"\nversion = "0.1.0"\n'
+                                      'public = ["c_table"]\n\n[c]\nlibs = ["kova_cread"]\n')
     command = package / 'cmd/table_parity'
     command.mkdir(parents=True)
     shutil.copyfile(fixture / 'main.kova', command / 'main.kova')

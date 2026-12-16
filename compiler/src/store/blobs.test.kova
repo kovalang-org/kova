@@ -1,0 +1,132 @@
+import std
+import std::fs
+import std::testing
+import std::time
+
+fn require<T>(value: own ?T) T {
+    if value == null {
+        panic("expected a cache fixture value")
+    }
+    return value
+}
+
+fn shard_key(byte: u8) Key {
+    var key: Key = fixture_key(byte)
+    key[0] = 7
+    return key
+}
+
+fn (s: Blobs).expect_blob(key: Key, bytes: []u8, io: std::Io) {
+    let got: List<u8> = require(s.get(key, MAX_PAYLOAD, 50ms, io))
+    testing::expect(got == bytes)
+}
+
+fn write_fixture(dir: fs::Dir, name: String, bytes: []u8, io: std::Io) !std::IoError {
+    var file: fs::FileWriter = try dir.create_file(name, io)
+    try file->write(bytes, io)
+}
+
+fn expect_marker(dir: fs::Dir, cap: u64, io: std::Io) !std::IoError {
+    let gate: fs::LockedFile = try dir.create_locked_file(SWEEP, io)
+    var mark = [8]u8.filled(0)
+    try gate.read_exact_at(0, mut mark, io)
+    testing::expect(u64.from_little_endian(mark) == cap)
+}
+
+fn test_blobs(root: String, io: std::Io) !std::IoError {
+    let s: Blobs = require(Blobs.open(root, BIG_BUDGET, io))
+    let a: Key = shard_key(1)
+    let b: Key = shard_key(2)
+    let a_text: String = key_text(a)
+    let b_text: String = key_text(b)
+    let a_name: String = a_text[2..]
+    let b_name: String = b_text[2..]
+    testing::expect(s.get(a, MAX_PAYLOAD, 50ms, io) == null)
+    testing::expect(s.put(a, INPUT, 50ms, io))
+    s.expect_blob(a, INPUT, io)
+    testing::expect(s.get(a, 3, 50ms, io) == null)
+    let dir: fs::Dir = try s.root.open_dir("07", io)
+    // A complete but wrong-key envelope is a miss. So is a truncated inode.
+    try dir.hard_link(a_name, dir, b_name, io)
+    testing::expect(s.get(b, MAX_PAYLOAD, 50ms, io) == null)
+    try dir.remove_file(b_name, io)
+    try write_fixture(dir, "broken", BLOB_TAG, io)
+    try dir.publish_replace("broken", dir, a_name, io)
+    testing::expect(s.get(a, MAX_PAYLOAD, 50ms, io) == null)
+    testing::expect(s.put(a, INPUT, 50ms, io))
+    s.expect_blob(a, INPUT, io)
+
+    try dir.hard_link(LOCK, dir, "gate-alias", io)
+    hold try dir.open_lock("gate-alias", fs::LockMode.Exclusive, io) {
+        testing::expect(!s.put(a, "lost", 50ms, io))
+        testing::expect(s.get(a, MAX_PAYLOAD, 50ms, io) == null)
+    }
+    s.expect_blob(a, INPUT, io)
+
+    // Force rename, not file creation, to fail. The sibling must disappear
+    // before the next attempt, and the failed writer must give up its lock.
+    try dir.create_dir(b_name, io)
+    testing::expect(!s.put(b, "refused", 50ms, io))
+    testing::expect(dir.open_reader(TEMP, io).error == std::IoError.NotFound)
+    try dir.remove_dir(b_name, io)
+    testing::expect(s.put(b, "retry", 50ms, io))
+    s.expect_blob(b, "retry", io)
+}
+
+test "blobs: checksum, repair, same-inode refusal and failed rename cleanup" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let status: !std::IoError = test_blobs(root, io)
+    try fs::remove_tree(root, io)
+    if status.error != null {
+        panic("${status.error}")
+    }
+}
+
+fn test_sweep(root: String, io: std::Io) !std::IoError {
+    let cap = u64(2 * (BLOB_OVERHEAD + 4))
+    let s: Blobs = require(Blobs.open(root, cap * 256, io))
+    let a: Key = shard_key(1)
+    let b: Key = shard_key(2)
+    let c: Key = shard_key(3)
+    testing::expect(s.put(a, "aaaa", null, io))
+    testing::expect(s.put(b, "bbbb", null, io))
+    let dir: fs::Dir = try s.root.open_dir("07", io)
+    let a_file: fs::FileReader = try dir.open_reader(key_text(a)[2..], io)
+    let b_file: fs::FileReader = try dir.open_reader(key_text(b)[2..], io)
+    let before: fs::FileSnapshot = try a_file.snapshot(io)
+    let unused: fs::FileSnapshot = try b_file.snapshot(io)
+    // Age only the access order: the read keeps a despite its older mtime.
+    try time::sleep(20ms, io)
+    s.expect_blob(a, "aaaa", io)
+    let touched: fs::FileSnapshot = try a_file.snapshot(io)
+    testing::expect(touched.atime > unused.atime && touched.mtime == before.mtime)
+    testing::expect(s.put(c, "cccc", null, io))
+    testing::expect(s.get(b, MAX_PAYLOAD, null, io) == null)
+    s.expect_blob(a, "aaaa", io)
+    s.expect_blob(c, "cccc", io)
+    testing::expect(!s.put(b, List<u8>.filled(usize(cap), 9), null, io))
+
+    try write_fixture(dir, TEMP, "abandoned", io)
+    hold try dir.open_lock(LOCK, fs::LockMode.Exclusive, io) {
+        s.sweep(io)
+        let gate: fs::FileReader = try s.root.open_reader(SWEEP, io)
+        testing::expect((try gate.snapshot(io)).size == 0)
+    }
+    s.sweep(io)
+    try expect_marker(s.root, cap, io)
+    testing::expect(dir.open_reader(TEMP, io).error == std::IoError.NotFound)
+    // A new quota forces a sweep even when the marker is under a day old.
+    let empty: Blobs = require(Blobs.open(root, 0, io))
+    empty.sweep(io)
+    testing::expect(s.get(a, MAX_PAYLOAD, null, io) == null)
+    testing::expect(s.get(c, MAX_PAYLOAD, null, io) == null)
+}
+
+test "blobs: atime quota, abandoned sibling and sweep marker retry" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let status: !std::IoError = test_sweep(root, io)
+    try fs::remove_tree(root, io)
+    if status.error != null {
+        panic("${status.error}")
+    }
+}

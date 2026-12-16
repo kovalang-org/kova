@@ -20,7 +20,7 @@ The ordered tape records roots and call edges, image entries, constants and reci
 
 Set `KOVA_INTERNAL_CORE_GRAPH_ROWS` alongside `KOVA_INTERNAL_CORE_GRAPHS` to a second new file. The optional `CGI1` fixture contains one frame for each `pre-opt` graph, before any optimiser edits. The lane and receipt ordinal join the frame to the TSV body key. It includes typed graph rows and payloads, source/effect sites, the prototype fields, and the actual Zig definition/predecessor/RPO/rank/immediate-dominator/interval rows. It does not request a second verifier run. Use a cold build; the recorder never fills a cache or pack omission.
 
-Before running the recipe, apply the repository-root `CC` export in [Porting Kova's compiler](../compiler/PORTING.md) so the pilot can link `libkova_cread`.
+Before running the recipe, apply the repository-root `stash`, `CPATH` and `CC` settings in [Porting Kova's compiler](../compiler/PORTING.md) so the pilot finds and links `libkova_cread` and `libkstash`.
 
 ```sh
 # From the repository root, with zig-out/bin/kova built and a fresh $out.

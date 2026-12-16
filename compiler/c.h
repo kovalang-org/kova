@@ -1,1 +1,2 @@
-../vendor/aro/kova_cread.h
+#include <kova_cread.h>
+#include <kstash.h>

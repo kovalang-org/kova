@@ -752,7 +752,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if 'selfhost' in extra or only == 'selfhost':
         binary = str(ROOT / 'zig-out/bin/kova')
         package, output = scratch / 'compiler', scratch / 'compiler-out'
-        compiler_env = {'CC': os.environ.get('CC', 'cc') + ' ' + shlex.quote(f'-L{ROOT / "zig-out/lib"}')}
+        stash = ROOT / 'vendor/kstash' / str(host_target())
+        includes = (str(ROOT / 'zig-out/include'), str(stash), os.environ.get('CPATH'))
+        compiler_env = {
+            'CC': ' '.join((os.environ.get('CC', 'cc'), shlex.quote(f'-L{ROOT / "zig-out/lib"}'),
+                            shlex.quote(f'-L{stash}'))),
+            'CPATH': os.pathsep.join(filter(None, includes)),
+        }
         # A development build may rewrite its inputs. Neither it nor the tests
         # should change the working tree being checked.
         add('compiler-build', 'development build of compiler/',
