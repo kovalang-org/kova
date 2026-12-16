@@ -9,6 +9,9 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         try stdout::print("child\n", io)
         return 0
     }
+    if args.len() == 2 && args[1] == "host-seam" {
+        return try host_seam(io)
+    }
     if args.len() == 2 && args[1] == "fault" {
         fault()
         return 3
@@ -29,17 +32,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         panic("unexpected callback results")
     }
 
-    let exe: String = try process::executable(io)
-    var child = process::Command.new(exe, ["child"])
-    child.env->put("LLVM_PROFILE_FILE", "child.profraw")
-    let output: process::Output = try child.run(process::Stdin.Empty, io)
-    if (
-        output.exit != process::Exit.Exited{ code: 0 }
-        || output.stdout != "child\n"
-        || output.stderr != ""
-    ) {
-        panic("unexpected child result")
-    }
+    try check_child(io)
     try stdout::print(
         "header pilot_decl: ${wire_len} bytes; slots ${first}, ${second}; child ok\n",
         io,
@@ -121,9 +114,108 @@ fn save_table(path: String, wire: []u8) {
     }
 }
 
-#c(thread_bound)
+fn run_child(mode: String, io: std::Io) process::Output!std::IoError {
+    let exe: String = try process::executable(io)
+    var child = process::Command.new(exe, [mode])
+    child.env->put("LLVM_PROFILE_FILE", "child.profraw")
+    return try child.run(process::Stdin.Empty, io)
+}
+
+fn check_child(io: std::Io) !std::IoError {
+    let output: process::Output = try run_child("child", io)
+    if (
+        output.exit != process::Exit.Exited{ code: 0 }
+        || output.stdout != "child\n"
+        || output.stderr != ""
+    ) {
+        panic("unexpected child result: ${output.exit}")
+    }
+}
+
+fn host_seam(io: std::Io) u8!std::IoError {
+    if hosted(-7, true) != null || load(-7) != 98 {
+        panic("unexpected hosted launch result")
+    }
+    check_fork()
+    let faulted: process::Output = try run_child("fault", io)
+    if (
+        faulted.exit != process::Exit.Killed{ signal: std::Signal.Abort }
+        || faulted.stdout != ""
+        || !faulted.stderr.contains("read or write of freed memory")
+    ) {
+        panic("unexpected written launch result: ${faulted.exit}, ${faulted.stderr}")
+    }
+    try check_child(io)
+    try stdout::print(
+        "hosted: lookup miss then 98; fork: exited then signalled; written: abort then exit 0\n",
+        io,
+    )
+    return 0
+}
+
+#c(blocks)
+fn check_fork() {
+    if c::pilot_fork_signal(0) != 0 || c::pilot_fork_signal(1) != 1 {
+        panic("unexpected fork or signal result")
+    }
+}
+
 fn load(value: i32) i32 {
-    return c::pilot_load(double_slot, value)
+    let result: ?i32 = hosted(value, false)
+    if result == null {
+        panic("could not resolve abs")
+    }
+    return result
+}
+
+#c(thread_bound)
+fn hosted(value: i32, missing: bool) ?i32 {
+    let target: ?String = ptr::read_string(c::pilot_target())
+    // mov eax/w0, 42; ret. Kova supplies the code; the shim only publishes it.
+    let x86: [6]u8 = [0xb8, 42, 0, 0, 0, 0xc3]
+    let arm: [8]u8 = [0x40, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6]
+    let bytes: []u8
+    if target == "linux-x86_64" {
+        bytes = x86
+    } else {
+        bytes = arm
+    }
+    let code: ?Ptr<c::pilot_code> = c::pilot_code_open(bytes, bytes.len())
+    if code == null {
+        panic("could not publish code")
+    }
+    let library: ?Ptr<c::pilot_library> = c::pilot_library_open()
+    if library == null {
+        let closed: i32 = c::pilot_code_close(code)
+        panic("could not open symbol library (unmap status ${closed})")
+    }
+    var result: i32 = -1
+    let status: i32
+    if missing {
+        status = c::pilot_call(
+            code,
+            library,
+            "kova_pilot_missing_symbol",
+            double_slot,
+            value,
+            mut result,
+        )
+    } else {
+        status = c::pilot_call(code, library, "abs", double_slot, value, mut result)
+    }
+    // Attempt both closes before propagating either failure or the lookup result.
+    let library_closed: i32 = c::pilot_library_close(library)
+    let code_closed: i32 = c::pilot_code_close(code)
+    if library_closed != 0 || code_closed != 0 {
+        panic("could not close hosted handles")
+    }
+    if status == 1 && result == -1 {
+        return null
+    }
+    if status != 0 {
+        panic("unexpected hosted call result")
+    }
+    return result
 }
 
 export fn double_slot(value: i32) i32 {
