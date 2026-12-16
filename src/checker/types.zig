@@ -403,6 +403,7 @@ pub const Types = struct {
     diags: *diag.List,
     /// What the check is for: the C types our types are.
     target: @import("../target.zig").Target,
+    packages: @import("tables.zig").PackageRows = .{},
     job: ?*type_job.Job = null,
     input: ?*const Types = null,
     files: []const @import("tables.zig").FileScope = &.{},

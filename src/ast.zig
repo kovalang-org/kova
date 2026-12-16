@@ -804,28 +804,7 @@ pub fn isSnakeCase(name: []const u8) bool {
     return true;
 }
 
-/// The lowercase `snake_case` form of a name: `fooBar` and `FooBar` are `foo_bar`. A run of
-/// capitals is one word, its last capital starting the next word when lowercase follows
-/// (`HTTPServer` is `http_server`), except a plural's lone `s` (`parseURLs` is `parse_urls`);
-/// an `As` before a word is the word (`IPAsText` is `ip_as_text`), plurals in `A` being rare.
-pub fn toSnakeCase(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (name, 0..) |c, i| {
-        if (std.ascii.isUpper(c)) {
-            const prev: u8 = if (i > 0) name[i - 1] else '_';
-            const next: u8 = if (i + 1 < name.len) name[i + 1] else '_';
-            const after: u8 = if (i + 2 < name.len) name[i + 2] else '_';
-            const plural = next == 's' and !std.ascii.isLower(after) and !(c == 'A' and std.ascii.isUpper(after));
-            const word_start = std.ascii.isLower(prev) or std.ascii.isDigit(prev) or
-                (std.ascii.isUpper(prev) and std.ascii.isLower(next) and !plural);
-            if (word_start) try out.append(arena, '_');
-            try out.append(arena, std.ascii.toLower(c));
-        } else {
-            try out.append(arena, c);
-        }
-    }
-    return out.items;
-}
+pub const toSnakeCase = @import("target.zig").toSnakeCase;
 
 /// Whether `word` is a name of its own in `text`.
 pub fn hasWord(text: []const u8, word: []const u8) bool {

@@ -649,7 +649,7 @@ noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *co
             const sig = m.table.sigAt(c.func).*;
             const types = m.table.list;
             const template = C.functionRow(m.rows, c.func);
-            const identity = if (m.emit) try @import("body_identity.zig").instance(m.arena, types.typeSlice(), template.identity, args) else null;
+            const identity = if (m.emit) try @import("body_identity.zig").instance(m.arena, types.typeSlice(), &types.packages, template.identity, args) else null;
             const record = if (m.unchecked.pack) |lib| if (sig.src.in_std and sig.operator == null) lib.function(identity) else null else null;
             if (record == null) {
                 // Its body is checked as any is, blamed on no instance.

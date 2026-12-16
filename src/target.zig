@@ -7,7 +7,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ast = @import("ast.zig");
 
 pub const Arch = enum {
     x86_64,
@@ -303,7 +302,7 @@ pub fn fileName(arena: Allocator, name: []const u8) !?Problem {
             .fix = fix,
         };
         std.mem.replaceScalar(u8, rest.items, '-', '_');
-        const spelled = try std.fmt.allocPrint(arena, "{s}.{s}{s}.kova", .{ try ast.toSnakeCase(arena, rest.items), t.text, test_part });
+        const spelled = try std.fmt.allocPrint(arena, "{s}.{s}{s}.kova", .{ try toSnakeCase(arena, rest.items), t.text, test_part });
         const message = if (std.mem.eql(u8, spelled, name))
             try std.fmt.allocPrint(arena, "`{s}` names a target, `{s}`, {s}: the word is kept for them", .{ name, t.text, kept })
         else
@@ -328,7 +327,7 @@ pub fn snakeCase(name: []const u8) bool {
 /// The fix that renames a file to `name` (`-` as `_`) in `snake_case`, then `parts`, as
 /// `.test`; in words where that isn't a name (`2d`).
 pub fn rename(arena: Allocator, name: []const u8, parts: []const u8) ![]const u8 {
-    const snake = try ast.toSnakeCase(arena, try std.mem.replaceOwned(u8, arena, name, "-", "_"));
+    const snake = try toSnakeCase(arena, try std.mem.replaceOwned(u8, arena, name, "-", "_"));
     if (!snakeCase(snake)) return try std.fmt.allocPrint(arena, "rename it with a name of lowercase letters, digits and `_` that starts with a letter, as `word_count{s}.kova`", .{parts});
     return try std.fmt.allocPrint(arena, "rename it `{s}{s}.kova`", .{ snake, parts });
 }
@@ -451,4 +450,27 @@ test "two files whose names end in a target word" {
         "`_x86_64` and `_arm64` are part of the files' names, so each is for every target; files for one target will be `simd.x86_64.kova` and `simd.arm64.test.kova`, which aren't built yet: until then, keep one declaration",
         (try duplicateFix(arena, "simd_x86_64.kova", "simd_arm64.test.kova")).?,
     );
+}
+
+/// The lowercase `snake_case` form of a name: `fooBar` and `FooBar` are `foo_bar`. A run of
+/// capitals is one word, its last capital starting the next word when lowercase follows
+/// (`HTTPServer` is `http_server`), except a plural's lone `s` (`parseURLs` is `parse_urls`);
+/// an `As` before a word is the word (`IPAsText` is `ip_as_text`), plurals in `A` being rare.
+pub fn toSnakeCase(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (name, 0..) |c, i| {
+        if (std.ascii.isUpper(c)) {
+            const prev: u8 = if (i > 0) name[i - 1] else '_';
+            const next: u8 = if (i + 1 < name.len) name[i + 1] else '_';
+            const after: u8 = if (i + 2 < name.len) name[i + 2] else '_';
+            const plural = next == 's' and !std.ascii.isLower(after) and !(c == 'A' and std.ascii.isUpper(after));
+            const word_start = std.ascii.isLower(prev) or std.ascii.isDigit(prev) or
+                (std.ascii.isUpper(prev) and std.ascii.isLower(next) and !plural);
+            if (word_start) try out.append(arena, '_');
+            try out.append(arena, std.ascii.toLower(c));
+        } else {
+            try out.append(arena, c);
+        }
+    }
+    return out.items;
 }

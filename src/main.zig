@@ -628,6 +628,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
             .input = dir,
             .llvm_ir = llvm_ir,
             .module = module,
+            .packages = compiled.packages,
             .release = release,
             .runtime = runtime,
             .system_link = usesProgramC(module, found.c) or runtime == .sanitized,

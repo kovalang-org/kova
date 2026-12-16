@@ -23,12 +23,12 @@ pub const every_std_c = "KOVA_INTERNAL_EVERY_STD_C";
 pub const runtime_source = "KOVA_INTERNAL_RUNTIME_SOURCE";
 
 const std = @import("std");
-const C = @import("../checked.zig");
+const diag = @import("../diag.zig");
 
 /// Why a build or run was declined.
 pub const Reason = struct {
     text: []const u8,
-    loc: ?C.Loc = null,
+    loc: ?diag.Loc = null,
     function: ?[]const u8 = null,
 };
 

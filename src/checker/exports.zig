@@ -65,9 +65,10 @@ pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: 
         // One of a test file is its tests' own, and one of `std` `std`'s, which C reaches only
         // through a pointer: no header names it, and it is no symbol (design/c-abi.md, Being called from C), so it takes no name of the package's or the C library's.
         const testing = isTestFile(src) or src.in_std;
-        const header = !testing and ownHeader(src);
-        var ok = testing or try namesOk(diags, src, f, header);
-        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ if (src.isProgram()) src.module else if (src.package) |p| p.name else "", f.name.text });
+        const pkg = types.packages.get(src.package);
+        const header = !testing and ownHeader(src, pkg);
+        var ok = testing or try namesOk(diags, src, pkg, f, header);
+        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ if (src.isProgram()) src.module else if (pkg) |p| p.name else "", f.name.text });
         if (testing) {} else if (names.get(key)) |first| {
             const other = sigs[first - first_fn];
             try report(diags, src, f.name.start, "export-name", try diags.print("C calls an `export fn` by its name, and `{s}` is already one, at {s}:{d}", .{ f.name.text, other.src.name, other.line }), "rename one of them: the package's `export fn`s share C's one name space");
@@ -75,7 +76,7 @@ pub fn exports(arena: Allocator, diags: *diag.List, types: *const Types, units: 
         } else try names.put(arena, key, i);
         // The `io` its last parameter declares is C's call's to give, not C's to pass.
         const io = sig.params.len > 0 and types.isIo(sig.params[sig.params.len - 1].type);
-        if (io and !try ioOk(diags, src, f, header)) ok = false;
+        if (io and !try ioOk(diags, src, pkg, f, header)) ok = false;
         const passed = sig.params.len - @intFromBool(io);
         const params = try arena.alloc(C.Export.Param, passed);
         for (f.params[0..passed], sig.params[0..passed], params) |p, sp, *out| {
@@ -133,9 +134,10 @@ pub fn constants(arena: Allocator, diags: *diag.List, types: *const Types, const
             try report(diags, src, at, "export-place", "a test file's constants are its tests' own, and no header is built from them", "move the constant to a file that isn't a test file, or remove `export`");
             continue;
         }
-        const package = if (src.package) |p| p.name else library;
+        const pkg = types.packages.get(src.package);
+        const package = if (pkg) |p| p.name else library;
         const header = try diags.print("{s}.h", .{package});
-        if (!ownHeader(src)) {
+        if (!ownHeader(src, pkg)) {
             try report(diags, src, at, "export-place", try diags.print("an `export const` is a line of the library's header, {s}, which holds only what the public modules declare, and `{s}` isn't one of them", .{ header, src.module }), "list its module in `public` in `kova.toml`, or remove `export`");
             continue;
         }
@@ -214,7 +216,7 @@ test cMacro {
 /// parameter named as the length C passes beside another; and, for `f` of a public module,
 /// whose entry is a global symbol of its name, no name of the C library's (`CLibrary`). Each
 /// that isn't is reported.
-fn namesOk(diags: *diag.List, src: *const diag.Source, f: ast.Fn, global: bool) !bool {
+fn namesOk(diags: *diag.List, src: *const diag.Source, pkg: ?*const @import("tables.zig").Package, f: ast.Fn, global: bool) !bool {
     var ok = true;
     if (std.mem.eql(u8, f.name.text, "main")) {
         try report(diags, src, f.name.start, "export-name", "`main` is where a C program starts, so no library gives C a `main`", "rename it");
@@ -223,7 +225,7 @@ fn namesOk(diags: *diag.List, src: *const diag.Source, f: ast.Fn, global: bool) 
         try report(diags, src, f.name.start, "export-name", try diags.print("C calls an `export fn` by its name, and `{s}` is {s}, so the header can't declare it", .{ f.name.text, why }), "rename it");
         ok = false;
     } else if (if (global) CLibrary.of(f.name.text) else null) |why| {
-        const prefix = if (src.package) |p| p.name else if (std.mem.lastIndexOfScalar(u8, src.module, ':')) |k| src.module[k + 1 ..] else src.module;
+        const prefix = if (pkg) |p| p.name else if (std.mem.lastIndexOfScalar(u8, src.module, ':')) |k| src.module[k + 1 ..] else src.module;
         const renamed = try diags.print("{s}_{s}", .{ prefix, f.name.text });
         const fix = if (prefix.len > 0 and CLibrary.of(renamed) == null)
             try diags.print("rename it with the library's own prefix, as `{s}`", .{renamed})
@@ -458,7 +460,7 @@ fn structs(arena: Allocator, diags: *diag.List, types: *const Types, names: *std
                 holder else holder;
             try report(diags, src, field.start, "export-type", try diags.print("an `export struct` crosses to C by value, with C's layout, so its fields are numbers, `bool` and other `export struct`s, and `{s}` is {s}", .{ field.name, what }), fix);
         }
-        if (!ownHeader(src)) continue;
+        if (!ownHeader(src, types.packages.get(src.package))) continue;
         // A dependency's header is its own, which defines it all the same.
         if (ofDep(src)) {
             try cFields(diags, types, @intCast(i));
@@ -492,7 +494,7 @@ fn headerName(diags: *diag.List, src: *const diag.Source, at: u32, types: *const
     if (!entry.found_existing) {
         entry.value_ptr.* = i;
         // One of a public module's is checked as such, a dependency's too.
-        if (info.exported and !(ofDep(info.src) and ownHeader(info.src))) try cFields(diags, types, i);
+        if (info.exported and !(ofDep(info.src) and ownHeader(info.src, types.packages.get(info.src.package)))) try cFields(diags, types, i);
         return true;
     }
     const first = types.typeAt(entry.value_ptr.*).*;
@@ -506,7 +508,7 @@ fn headerName(diags: *diag.List, src: *const diag.Source, at: u32, types: *const
 /// so `f` is one C calls by name, of the package's header (`header`). One no header shows is
 /// only a callback, which gets no `io`: were it one, any function could get a real `io` by
 /// handing it to C. Else reported.
-fn ioOk(diags: *diag.List, src: *const diag.Source, f: ast.Fn, header: bool) !bool {
+fn ioOk(diags: *diag.List, src: *const diag.Source, pkg: ?*const @import("tables.zig").Package, f: ast.Fn, header: bool) !bool {
     if (header) return true;
     const p = f.params[f.params.len - 1];
     const callback = "a callback that needs I/O records what it needs into its context, and its caller does the I/O after C returns";
@@ -514,21 +516,21 @@ fn ioOk(diags: *diag.List, src: *const diag.Source, f: ast.Fn, header: bool) !bo
         try report(diags, src, p.name.start, "export-io", try diags.print("`{s}` is an `export fn` of a test file, which C calls only through a function pointer, and only C's call of an `export fn` by name gives it the `io` it declares", .{f.name.text}), try diags.print("remove `{s}: {s}`: {s}", .{ p.name.text, p.type_name.text, callback }));
     } else {
         // `public` names a module by its path below the package's.
-        const listed = if (src.package) |k| if (std.mem.startsWith(u8, src.module, k.name) and std.mem.startsWith(u8, src.module[k.name.len..], "::")) src.module[k.name.len + 2 ..] else src.module else src.module;
+        const listed = if (pkg) |k| if (std.mem.startsWith(u8, src.module, k.name) and std.mem.startsWith(u8, src.module[k.name.len..], "::")) src.module[k.name.len + 2 ..] else src.module else src.module;
         try report(diags, src, p.name.start, "export-io", try diags.print("`{s}` is an `export fn` of `{s}`, a module the header doesn't show, so C calls it only through a function pointer, and only C's call of an `export fn` by name gives it the `io` it declares", .{ f.name.text, src.module }), try diags.print("list `\"{s}\"` in `public` in `kova.toml`, so C calls `{s}` by name; or remove `{s}: {s}`: {s}", .{ listed, f.name.text, p.name.text, p.type_name.text, callback }));
     }
     return false;
 }
 
-fn ownHeader(src: *const diag.Source) bool {
-    return if (src.package) |p| p.exports(src.module) else true;
+fn ownHeader(src: *const diag.Source, pkg: ?*const @import("tables.zig").Package) bool {
+    return if (pkg) |p| p.exports(src.module) else true;
 }
 
 /// Reports each field of `export struct` `i`, which a library's header defines, whose type
 /// is written as a `c::` name (`c-in-export`).
 fn cFields(diags: *diag.List, types: *const Types, i: u32) !void {
     const info = types.typeAt(i).*;
-    const header = if (info.src.package) |p| try diags.print("{s}.h", .{p.name}) else "the library's header";
+    const header = if (types.packages.get(info.src.package)) |p| try diags.print("{s}.h", .{p.name}) else "the library's header";
     for (info.fields) |field| if (field.c_name) |c| {
         try inExport(diags, info.src, types, c, field.type, try diags.print("`{s}` is an `export struct` {s} defines, and its field `{s}` is a `{s}`", .{ lastName(info.name), header, field.name, c.text }), header, true);
     };

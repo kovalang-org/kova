@@ -15,7 +15,7 @@ pub fn chooses(target: @import("target.zig").Target) bool {
 }
 
 // Generic instances (and writable twins) share their declaration location.
-const Location = struct { src: *const @import("diag.zig").Source, at: u32 };
+pub const Location = struct { src: *const @import("diag.zig").Source, at: u32 };
 const Site = struct { name: []const u8, test_name: bool = false };
 const Sites = std.AutoArrayHashMapUnmanaged(Location, Site);
 pub const site_limit = 8;
@@ -86,18 +86,24 @@ pub const Eligibility = union(enum) {
         return if (e == .eligible) .auto else .threads;
     }
 
-    /// Explain a threaded backend selection without adding a warning: threads are
-    /// valid even in release builds.
-    pub fn note(e: Eligibility, w: *std.Io.Writer) !void {
-        if (e != .threaded) return;
+    pub fn noteSites(e: Eligibility) []const Location {
+        if (e != .threaded) return &.{};
         const sites = e.threaded;
-        const shown = @min(sites.count(), site_limit);
+        return sites.keys()[0..@min(sites.count(), site_limit)];
+    }
+
+    pub fn note(e: Eligibility, w: *std.Io.Writer, package_names: []const ?[]const u8) !void {
+        const locations = e.noteSites();
+        std.debug.assert(locations.len == package_names.len);
+        if (locations.len == 0) return;
+        const sites = e.threaded;
+        const shown = locations.len;
         try w.writeAll(note_prefix ++ "This program uses one thread per I/O task because it can call these `#c(thread_bound)` functions. No change needed.\n");
-        for (sites.keys()[0..shown], sites.values()[0..shown]) |loc, site| {
+        for (locations, sites.values()[0..shown], package_names) |loc, site, package_name| {
             const lc = loc.src.lineCol(loc.at);
             try w.print("  {s}:{d}:{d}: ", .{ loc.src.name, lc.line, lc.col });
             if (site.test_name) try w.print("test \"{s}\"", .{site.name}) else try w.print("`{s}`", .{site.name});
-            if (loc.src.package) |pkg| try w.print(" in {s} `{s}`", .{ if (pkg.dep) "dependency" else "package", pkg.name });
+            if (package_name) |name| try w.print(" in {s} `{s}`", .{ if (loc.src.inDependency()) "dependency" else "package", name });
             try w.writeByte('\n');
         }
         if (sites.count() > shown) try w.print("  and {d} more\n", .{sites.count() - shown});

@@ -433,7 +433,7 @@ fn startServers(arena: Allocator, io: Io, image: @FieldType(@FieldType(CoreTests
 pub const SelectionSummary = struct { total: usize, path: []const u8 };
 
 /// `package_name`: the name of the package the tests are of, null for a standalone file.
-pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, module: C.Module, dir: []const u8, package_name: ?[]const u8, c: package.CBuild, release: bool, runtime: NativeRuntime, seed: ?u64, fresh: bool, report: *Io.Writer, test_fragments: bool, timeout: ?u32, invocation: test_replay.Invocation, selection: ?SelectionSummary, core: CoreTests, receipt: ?[]RootResult) !u8 {
+pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, module: C.Module, packages: package.PackageRows, dir: []const u8, package_name: ?[]const u8, c: package.CBuild, release: bool, runtime: NativeRuntime, seed: ?u64, fresh: bool, report: *Io.Writer, test_fragments: bool, timeout: ?u32, invocation: test_replay.Invocation, selection: ?SelectionSummary, core: CoreTests, receipt: ?[]RootResult) !u8 {
     const long_tests = LongTests.of(env);
     const tmp = try tempDir(arena, io, env);
     defer tmp.deinit(io, out);
@@ -450,7 +450,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
             defer link.deinit();
             var build: objects.BuildDir = .{ .path = tmp.path };
             // C's link errors are the build's: on stdout, with the checker's.
-            switch (try compileNativeCc(link.allocator(), io, env, out, module, c, release, &build, native_exe, core.target, .tests, runtime, code)) {
+            switch (try compileNativeCc(link.allocator(), io, env, out, module, packages, c, release, &build, native_exe, core.target, .tests, runtime, code)) {
                 .declined => @panic("core: an admitted test image was declined during linking"),
                 .failed => return 1,
                 .built => |b| {
@@ -473,7 +473,7 @@ pub fn runWithCore(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
             },
         },
     };
-    try eligibility.note(out);
+    try @import("c_build.zig").writeIoNote(out, eligibility, packages);
     const backend = eligibility.runtimeBackend();
     // What each in-memory test reaches, from one walk of the selection's references.
     const graph = if (core.code == .hosted and module.tests.len != 0) try test_reach.Graph.init(arena, core.code.hosted.fragments) else null;

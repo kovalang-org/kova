@@ -35,6 +35,7 @@ pub const Request = struct {
     input: []const u8,
     llvm_ir: ?[]const u8 = null,
     module: C.Module,
+    packages: @import("../package.zig").PackageRows = .{},
     release: bool,
     /// The manifest's `checks`: false only for a release program or library.
     checks: bool = true,
@@ -373,7 +374,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
             .runner = if (r.system_link or p.written_tests) try runnerOf(a, env, r.target) else &.{},
         };
         const fresh = test_request.fresh or p.test_raw_pointers;
-        const status = try test_driver.runWithCore(tmp, io, env, test_request.out, r.module, r.input, test_request.package, test_request.link, r.release, r.runtime, test_request.seed, fresh, stderr, test_request.fragments, test_request.timeout, test_request.replay, test_request.selection, core, receipt.test_results);
+        const status = try test_driver.runWithCore(tmp, io, env, test_request.out, r.module, r.packages, r.input, test_request.package, test_request.link, r.release, r.runtime, test_request.seed, fresh, stderr, test_request.fragments, test_request.timeout, test_request.replay, test_request.selection, core, receipt.test_results);
         receipt.exit_status = status;
         return status;
     }
@@ -385,7 +386,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         const product = try pkg.productDir(a, io, dir.path);
         const path = try std.fs.path.join(a, &.{ product, r.name });
         var build: @import("../objects.zig").BuildDir = .{ .path = dir.path };
-        switch (try native.compileNativeCc(a, io, env, stderr, r.module, r.c.?, r.release, &build, path, r.target, .program, r.runtime, core_code)) {
+        switch (try native.compileNativeCc(a, io, env, stderr, r.module, r.packages, r.c.?, r.release, &build, path, r.target, .program, r.runtime, core_code)) {
             .built => receipt.built = true,
             .failed => {
                 receipt.built = false;
@@ -416,7 +417,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
             break :words words;
         } else &.{};
         // As with a written program, report diagnostics before starting main.
-        try eligibility.note(stderr);
+        try @import("../driver/c_build.zig").writeIoNote(stderr, eligibility, r.packages);
         try stderr.flush();
         receipt.built = true;
         const signals: @import("../host/temp.zig").SignalScope = .init();
@@ -571,7 +572,7 @@ fn link(a: A, io: Io, env: *const std.process.Environ.Map, stderr: *Io.Writer, m
     switch (try native.linkNativeExecutable(a, io, env, stderr, machine, fragments, path, r.release, eligibility.runtimeBackend(), r.runtime == .checked_heap, r.symbols, storage)) {
         .built => {
             receipt.built = true;
-            try eligibility.note(stderr);
+            try @import("../driver/c_build.zig").writeIoNote(stderr, eligibility, r.packages);
             return 0;
         },
         .failed => {

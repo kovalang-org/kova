@@ -43,7 +43,7 @@ pub fn buildLibrary(arena: Allocator, io: Io, env: *std.process.Environ.Map, out
     var build: objects.BuildDir = .{ .path = tmp.path };
     const product = try productDir(arena, io, tmp.path);
     const own = try std.fmt.allocPrint(arena, "{s}/{s}.o", .{ product, name });
-    const built = switch (try compileNativeCc(arena, io, env, out, module, c, release, &build, own, target, .library, runtime, core)) {
+    const built = switch (try compileNativeCc(arena, io, env, out, module, .{}, c, release, &build, own, target, .library, runtime, core)) {
         .built => |b| b,
         .failed => return 1,
         .declined => @panic("core: an admitted library could not be linked"),

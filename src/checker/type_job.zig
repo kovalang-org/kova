@@ -117,6 +117,7 @@ pub const Job = struct {
             .arena = from.arena,
             .diags = diags,
             .target = from.target,
+            .packages = from.packages,
             .job = j,
             .input = from,
             .list_allocator = workspace.allocator,

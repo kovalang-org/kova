@@ -1518,7 +1518,7 @@ pub fn fixedBy(c: *Checker) ?[]const u8 {
 /// writes it (see `Signature.fixed_by`).
 fn theirs(c: *Checker, by: []const u8) bool {
     for (@import("../tables.zig").allInfos(c.table.types())) |run| for (run) |info| if (info.iface != null and std.mem.eql(u8, spelledIn(c.sig.?.src, info.src, info.name), by)) {
-        return info.src.in_std or if (info.src.package) |p| p.dep else false;
+        return info.src.in_std or info.src.inDependency();
     };
     // One the table doesn't hold, as `std::Cleanup`, the compiler gives.
     return true;

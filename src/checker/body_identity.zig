@@ -1,7 +1,8 @@
 //! Symbolic names from declaration and interning facts. These
 //! are identities, not fingerprints: changes to a signature, layout, or body
 //! must be validated separately. No offsets, absolute source paths, or intern IDs.
-const Infos = @import("tables.zig").Infos;
+const tables = @import("tables.zig");
+const Infos = tables.Infos;
 const infoAt = @import("tables.zig").infoAt;
 const std = @import("std");
 const diag = @import("../diag.zig");
@@ -17,26 +18,26 @@ pub fn part(w: *Writer, s: []const u8) Writer.Error!void {
     try w.print("{d}:{s}", .{ s.len, s });
 }
 
-fn namespace(w: *Writer, src: *const diag.Source) Writer.Error!void {
+fn namespace(w: *Writer, packages: *const tables.PackageRows, src: *const diag.Source) Writer.Error!void {
     // The resolver allows one package of a given name in a graph. Its version
     // and the build root's identity are validation inputs, not declaration names.
     if (src.in_std) {
         try w.writeByte('S');
-    } else if (src.package) |p| {
+    } else if (packages.get(src.package)) |p| {
         try w.writeByte('P');
         try part(w, p.name);
     } else try w.writeByte('A'); // the anonymous package, scoped to the build
     try part(w, src.module);
 }
 
-fn nominal(w: *Writer, s: TypeInfo) Writer.Error!void {
-    try namespace(w, s.src);
+fn nominal(w: *Writer, packages: *const tables.PackageRows, s: TypeInfo) Writer.Error!void {
+    try namespace(w, packages, s.src);
     // Synthesized nominal origins (for example the built-in slice) carry
     // their own compiler-defined short name rather than an AST token.
     try part(w, s.declared_name orelse s.name);
 }
 
-pub fn function(a: Allocator, types: Infos, sig: Signature, runtime: bool) Error!?[]const u8 {
+pub fn function(a: Allocator, types: Infos, packages: *const tables.PackageRows, sig: Signature, runtime: bool) Error!?[]const u8 {
     // Constraint copies are placeholders, not callable bodies. No lowering
     // may resolve them until instantiation selects an actual declaration.
     if (sig.kind == .constraint or sig.kind == .required) return null;
@@ -44,14 +45,14 @@ pub fn function(a: Allocator, types: Infos, sig: Signature, runtime: bool) Error
     defer out.deinit();
     const w = &out.writer;
     w.writeByte(if (sig.twin) 'W' else if (sig.written) 'G' else if (sig.kind == .dispatch) 'V' else if (sig.iterator) 'Y' else if (runtime) 'R' else 'F') catch return error.OutOfMemory;
-    namespace(w, sig.src) catch return error.OutOfMemory;
+    namespace(w, packages, sig.src) catch return error.OutOfMemory;
     if (sig.owner) |i| {
         w.writeByte('M') catch return error.OutOfMemory;
-        nominal(w, infoAt(types, infoAt(types, i).decl(i)).*) catch return error.OutOfMemory;
+        nominal(w, packages, infoAt(types, infoAt(types, i).decl(i)).*) catch return error.OutOfMemory;
     } else if (sig.builtin()) |t| {
         w.writeByte('B') catch return error.OutOfMemory;
         // The generic optional receiver is the built-in ?T family.
-        if (t.isOptional()) w.writeByte('?') catch return error.OutOfMemory else if (!try writeType(w, types, t, false)) return null;
+        if (t.isOptional()) w.writeByte('?') catch return error.OutOfMemory else if (!try writeType(w, types, packages, t, false)) return null;
     } else w.writeByte('N') catch return error.OutOfMemory;
     // Operators can have the same display name when their operand types come from
     // different packages with equally named modules.
@@ -59,54 +60,54 @@ pub fn function(a: Allocator, types: Infos, sig: Signature, runtime: bool) Error
         w.writeByte('O') catch return error.OutOfMemory;
         part(w, @tagName(op)) catch return error.OutOfMemory;
         for (sig.params) |param| if (param.type.namedIndex()) |i| {
-            if (!infoAt(types, i).param) nominal(w, infoAt(types, infoAt(types, i).decl(i)).*) catch return error.OutOfMemory;
+            if (!infoAt(types, i).param) nominal(w, packages, infoAt(types, infoAt(types, i).decl(i)).*) catch return error.OutOfMemory;
         };
     }
     part(w, sig.short) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
-pub fn testBody(a: Allocator, src: *const diag.Source, name: []const u8) Error![]const u8 {
+pub fn testBody(a: Allocator, packages: *const tables.PackageRows, src: *const diag.Source, name: []const u8) Error![]const u8 {
     var out: Writer.Allocating = .init(a);
     defer out.deinit();
     out.writer.writeByte('X') catch return error.OutOfMemory;
-    namespace(&out.writer, src) catch return error.OutOfMemory;
+    namespace(&out.writer, packages, src) catch return error.OutOfMemory;
     // The checker requires unique test names within a module.
     part(&out.writer, name) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
-pub fn instance(a: Allocator, types: Infos, template: ?[]const u8, args: []const Type) Error!?[]const u8 {
+pub fn instance(a: Allocator, types: Infos, packages: *const tables.PackageRows, template: ?[]const u8, args: []const Type) Error!?[]const u8 {
     const parent = template orelse return null;
     var out: Writer.Allocating = .init(a);
     defer out.deinit();
     out.writer.writeByte('I') catch return error.OutOfMemory;
     part(&out.writer, parent) catch return error.OutOfMemory;
-    if (!try arguments(&out.writer, types, args, false)) return null;
+    if (!try arguments(&out.writer, types, packages, args, false)) return null;
     return try out.toOwnedSlice();
 }
 
-pub fn concreteType(a: Allocator, types: Infos, t: Type) Error!?[]const u8 {
+pub fn concreteType(a: Allocator, types: Infos, packages: *const tables.PackageRows, t: Type) Error!?[]const u8 {
     var out: Writer.Allocating = .init(a);
     defer out.deinit();
-    if (!try writeType(&out.writer, types, t, false)) return null;
+    if (!try writeType(&out.writer, types, packages, t, false)) return null;
     return try out.toOwnedSlice();
 }
 
-fn arguments(w: *Writer, types: Infos, args: []const Type, comptime receipt: bool) Error!bool {
+fn arguments(w: *Writer, types: Infos, packages: *const tables.PackageRows, args: []const Type, comptime receipt: bool) Error!bool {
     w.print("{d}:", .{args.len}) catch return error.OutOfMemory;
-    for (args) |arg| if (!try writeType(w, types, arg, receipt)) return false;
+    for (args) |arg| if (!try writeType(w, types, packages, arg, receipt)) return false;
     return true;
 }
 
-pub fn writeType(w: *Writer, types: Infos, t: Type, comptime receipt: bool) Error!bool {
+pub fn writeType(w: *Writer, types: Infos, packages: *const tables.PackageRows, t: Type, comptime receipt: bool) Error!bool {
     if (t.isOptional()) {
         w.writeByte('?') catch return error.OutOfMemory;
-        return writeType(w, types, t.item(), receipt);
+        return writeType(w, types, packages, t.item(), receipt);
     }
     if (t.isUnion()) {
         w.writeByte('!') catch return error.OutOfMemory;
-        return (try writeType(w, types, t.unionValue(), receipt)) and (try writeType(w, types, t.unionError(), receipt));
+        return (try writeType(w, types, packages, t.unionValue(), receipt)) and (try writeType(w, types, packages, t.unionError(), receipt));
     }
     if (t == .err) {
         if (!receipt) return false;
@@ -122,7 +123,7 @@ pub fn writeType(w: *Writer, types: Infos, t: Type, comptime receipt: bool) Erro
     if (!receipt and (s.open or s.param)) return false;
     if (s.param) {
         w.writeByte('T') catch return error.OutOfMemory;
-        receiptNamespace(w, s.src) catch return error.OutOfMemory;
+        receiptNamespace(w, packages, s.src) catch return error.OutOfMemory;
         part(w, s.src.package_path orelse s.src.name) catch return error.OutOfMemory;
         w.print("{d}:", .{s.name_start}) catch return error.OutOfMemory;
         part(w, s.name) catch return error.OutOfMemory;
@@ -130,21 +131,21 @@ pub fn writeType(w: *Writer, types: Infos, t: Type, comptime receipt: bool) Erro
     }
     if (s.pointer) {
         w.writeByte('*') catch return error.OutOfMemory;
-        return writeType(w, types, s.args[0], receipt);
+        return writeType(w, types, packages, s.args[0], receipt);
     }
     if (s.array) |n| {
         w.print("A{d}:", .{n}) catch return error.OutOfMemory;
-        return writeType(w, types, s.args[0], receipt);
+        return writeType(w, types, packages, s.args[0], receipt);
     }
     if (s.func) |f| {
         w.print("F{d}:{c}", .{ f.modes.len, @as(u8, if (f.ret) 'R' else 'V') }) catch return error.OutOfMemory;
         for (f.modes) |m| part(w, @tagName(m)) catch return error.OutOfMemory;
-        return arguments(w, types, s.args, receipt);
+        return arguments(w, types, packages, s.args, receipt);
     }
     if (s.c_record) |r| {
         if (r.export_fn) |x| {
             w.writeByte('E') catch return error.OutOfMemory;
-            return writeType(w, types, x.func, receipt);
+            return writeType(w, types, packages, x.func, receipt);
         }
         // The foreign namespace is the header's logical name, not the
         // referring module nor the absolute/cache path of the header.
@@ -168,17 +169,17 @@ pub fn writeType(w: *Writer, types: Infos, t: Type, comptime receipt: bool) Erro
     w.writeByte('N') catch return error.OutOfMemory;
     const origin = infoAt(types, s.decl(i)).*;
     if (receipt) {
-        receiptNamespace(w, origin.src) catch return error.OutOfMemory;
+        receiptNamespace(w, packages, origin.src) catch return error.OutOfMemory;
         part(w, origin.declared_name orelse origin.name) catch return error.OutOfMemory;
-    } else nominal(w, origin) catch return error.OutOfMemory;
-    return arguments(w, types, s.args, receipt);
+    } else nominal(w, packages, origin) catch return error.OutOfMemory;
+    return arguments(w, types, packages, s.args, receipt);
 }
 
-fn receiptNamespace(w: *Writer, src: *const diag.Source) Writer.Error!void {
-    try namespace(w, src);
-    const dependency = if (src.package) |p| p.dep else false;
+fn receiptNamespace(w: *Writer, packages: *const tables.PackageRows, src: *const diag.Source) Writer.Error!void {
+    try namespace(w, packages, src);
+    const dependency = src.inDependency();
     try w.writeByte(if (dependency) 'D' else 'L');
-    if (dependency) try part(w, src.package.?.version);
+    if (dependency) try part(w, packages.get(src.package).?.version);
 }
 
 // Match foreign function interning (`fn_pointers.one`), not typedef/display
@@ -281,7 +282,8 @@ test "concrete shapes use declaration namespaces, not interner numbering or disp
     const pkg: @import("../package.zig").Package = .{ .name = "pkg", .public = &.{}, .deps = &.{}, .dep = false };
     var left = try diag.Source.init(a, "a.kova", "");
     left.module = "pkg::left::models";
-    left.package = &pkg;
+    left.package = .root;
+    const packages: tables.PackageRows = .{ .root = &pkg };
     var right = left;
     right.module = "pkg::right::models";
     const item: TypeInfo = .{ .name = "models::Item", .declared_name = "Item", .src = &left, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{} };
@@ -301,16 +303,16 @@ test "concrete shapes use declaration namespaces, not interner numbering or disp
     pointer.args = &.{Type.ofNamed(4).optional()};
     callback.args = &.{ .ofNamed(2), .u64 };
     var reordered = [_]TypeInfo{ callback, item, pointer, other, array };
-    const before = (try instance(a, .init(&original), "template", &.{.ofNamed(4)})).?;
-    try std.testing.expectEqualStrings(before, (try instance(a, .init(&reordered), "template", &.{.ofNamed(0)})).?);
+    const before = (try instance(a, .init(&original), &packages, "template", &.{.ofNamed(4)})).?;
+    try std.testing.expectEqualStrings(before, (try instance(a, .init(&reordered), &packages, "template", &.{.ofNamed(0)})).?);
     array.args = &.{.ofNamed(3)};
     var changed = reordered;
     changed[4] = array;
-    const after = (try instance(a, .init(&changed), "template", &.{.ofNamed(0)})).?;
+    const after = (try instance(a, .init(&changed), &packages, "template", &.{.ofNamed(0)})).?;
     try std.testing.expect(!std.mem.eql(u8, before, after));
     changed = reordered;
     changed[0].func.?.modes = &.{.borrow};
-    try std.testing.expect(!std.mem.eql(u8, before, (try instance(a, .init(&changed), "template", &.{.ofNamed(0)})).?));
+    try std.testing.expect(!std.mem.eql(u8, before, (try instance(a, .init(&changed), &packages, "template", &.{.ofNamed(0)})).?));
 }
 
 test "instance arguments distinguish nested shapes and nominal origins" {
@@ -325,12 +327,13 @@ test "instance arguments distinguish nested shapes and nominal origins" {
     blue.name = "blue";
     var sr = try diag.Source.init(a, "types.kova", "");
     sr.module = "red::types";
-    sr.package = &red;
+    var packages: tables.PackageRows = .{};
+    sr.package = try packages.intern(a, &red);
     var sb = sr;
     sb.module = "blue::types";
-    sb.package = &blue;
+    sb.package = try packages.intern(a, &blue);
     var sr_next = sr;
-    sr_next.package = &next;
+    sr_next.package = try packages.intern(a, &next);
 
     const item: TypeInfo = .{ .name = "Item", .src = &sr, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{} };
     var same_fields = item;
@@ -369,15 +372,15 @@ test "instance arguments distinguish nested shapes and nominal origins" {
     var types = [_]TypeInfo{ item, same_fields, another_package, another_version, failure, three, four, callback_a, callback_b, box, box_a, box_b, box_c };
     var keys: [9][]const u8 = undefined;
     for ([_]Type{ .ofNamed(0), .ofNamed(1), .ofNamed(2), .ofNamed(5), .ofNamed(6), .ofNamed(10), .ofNamed(11), .ofNamed(12), inner.optional() }, &keys, 0..) |arg, *key, i| {
-        key.* = (try instance(a, .init(&types), "template", &.{arg})).?;
+        key.* = (try instance(a, .init(&types), &packages, "template", &.{arg})).?;
         for (keys[0..i]) |other| try std.testing.expect(!std.mem.eql(u8, key.*, other));
     }
     // Logical names deliberately survive a selected-version change; a cache
     // still has to validate the selected origin and the facts it reads.
-    try std.testing.expectEqualStrings(keys[0], (try instance(a, .init(&types), "template", &.{.ofNamed(3)})).?);
-    const test_red = try testBody(a, &sr, "same:test name");
-    try std.testing.expect(!std.mem.eql(u8, test_red, try testBody(a, &sb, "same:test name")));
-    try std.testing.expectEqualStrings(test_red, try testBody(a, &sr_next, "same:test name"));
+    try std.testing.expectEqualStrings(keys[0], (try instance(a, .init(&types), &packages, "template", &.{.ofNamed(3)})).?);
+    const test_red = try testBody(a, &packages, &sr, "same:test name");
+    try std.testing.expect(!std.mem.eql(u8, test_red, try testBody(a, &packages, &sb, "same:test name")));
+    try std.testing.expectEqualStrings(test_red, try testBody(a, &packages, &sr_next, "same:test name"));
 }
 
 test "C type keys ignore the first typedef choice for an anonymous record" {
@@ -393,16 +396,16 @@ test "C type keys ignore the first typedef choice for an anonymous record" {
         try table.typedefs.put(a, "B", td);
         var record: C.CRecord = .{ .spelling = first, .header = "c.h", .size = 4, .alignment = 4, .natural_alignment = 4, .members = &.{} };
         var info: TypeInfo = .{ .name = first, .src = &src, .c_record = &record, .name_start = 0, .line = 0, .in_test_file = false, .fields = &.{}, .identity_header = .{ .package = "p", .name = "c.h", .table = &table } };
-        keys[0] = (try instance(a, .init((&info)[0..1]), "first", &.{.ofNamed(0)})).?;
+        keys[0] = (try instance(a, .init((&info)[0..1]), &.{}, "first", &.{.ofNamed(0)})).?;
         var other = record;
         other.spelling = "Other";
         info.c_record = &other;
-        keys[1] = (try instance(a, .init((&info)[0..1]), "first", &.{.ofNamed(0)})).?;
+        keys[1] = (try instance(a, .init((&info)[0..1]), &.{}, "first", &.{.ofNamed(0)})).?;
         try std.testing.expect(!std.mem.eql(u8, keys[0], keys[1]));
         var callback = record;
         callback.function = &.{ .params = &.{.{ .record = first }}, .result = .void, .c_params = &.{first}, .c_result = "void", .names = &.{""}, .variadic = false, .spelling = "callback", .declarator = "" };
         info.c_record = &callback;
-        keys[2] = (try instance(a, .init((&info)[0..1]), "first", &.{.ofNamed(0)})).?;
+        keys[2] = (try instance(a, .init((&info)[0..1]), &.{}, "first", &.{.ofNamed(0)})).?;
     }
     for (out[0], out[1]) |before, after| try std.testing.expectEqualStrings(before, after);
 }
@@ -530,12 +533,12 @@ test "checked identities survive independent edits" {
         var units: [sources.len]checker.Unit = undefined;
         for (&sources, &units, [_][]const u8{ "pkg::lib", "pkg::first", "pkg::second", "pkg" }, 0..) |*src, *unit, module, i| {
             src.module = module;
-            src.package = &pkg;
+            src.package = .root;
             src.root = i == 3;
             unit.* = .{ .src = src, .file = try parser.parseStd(a, src, &diags) };
         }
         if (variant == 7) std.mem.reverse(checker.Unit, &units);
-        const result = try checker.check(a, &units, &.{}, &diags, .{ .purpose = .fast, .every = true, .emit = true }, "");
+        const result = try checker.check(a, &units, &.{}, &diags, .{ .purpose = .fast, .every = true, .emit = true, .packages = .{ .root = &pkg } }, "");
         if (result == null) {
             var out: std.Io.Writer.Allocating = .init(a);
             try diag.render(&out.writer, diags.items.items);

@@ -130,7 +130,7 @@ pub fn scan(a: A, table: *const Table, options: checker.CheckOptions, std_key: ?
         out.origin = origin.hash.digest();
         var scope = origin;
         scope.add(&.{ @intFromBool(src.partial_module), @intFromBool(src.partial_package), @intFromBool(unit.typed != null), @intFromBool(src.package != null) });
-        if (src.package) |p| package(&scope, p);
+        if (table.list.packages.get(src.package)) |p| package(&scope, p);
         strings(&scope, src.internals);
         // Use the same resolved modules as the fine key, including recovery
         // through a qualifier with no binder. Repetition is not new reach.

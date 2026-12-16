@@ -203,7 +203,7 @@ fn named(c: *Checker, e: *const ast.Expr, i: u32, want: Type, ft: *const FnType)
     // which typedef first interned this C type. Nullability is not ABI.
     const module = try @import("tables.zig").cModule(c.arena, sig.src.module);
     const pointer = if (want.isOptional()) want.item() else want;
-    const identity = try @import("body_identity.zig").concreteType(c.arena, c.table.types(), pointer);
+    const identity = try @import("body_identity.zig").concreteType(c.arena, c.table.types(), &c.table.list.packages, pointer);
     const ty = try std.fmt.allocPrint(c.arena, "{x}", .{identity orelse ft.spelling});
     const symbol = try std.fmt.allocPrint(c.arena, "{f}", .{symbols.name(.cb_side_, .{ h.prefix, module, sig.short, ty })});
     _ = try ts.addC(h, .callbacks, .{ .func = i, .type = ft, .symbol = symbol });

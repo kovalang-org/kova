@@ -569,6 +569,7 @@ pub fn prepareStd(arena: Allocator, input: []const Unit, std_modules: []const []
 }
 
 pub const CheckOptions = struct {
+    packages: @import("checker/tables.zig").PackageRows = .{},
     /// Whole embedded library, separate from the package. Only link inputs
     /// are selected by module demand; it never filters the declaration rows.
     std_prefix: ?StdPrefix = null,
@@ -631,12 +632,13 @@ pub fn writtenMethods(
     arena: Allocator,
     input: []const Unit,
     std_modules: []const []const u8,
+    packages: @import("checker/tables.zig").PackageRows,
     diags: *diag.List,
     type_name: []const u8,
     method: []const u8,
 ) ![]const WrittenMethod {
     if (input.len == 0) return &.{};
-    const pass = try passOne(arena, input, std_modules, diags, .{ .purpose = .complete, .require_std = true }, null) orelse return &.{};
+    const pass = try passOne(arena, input, std_modules, diags, .{ .purpose = .complete, .require_std = true, .packages = packages }, null) orelse return &.{};
     const table = &pass.table;
     defer pass.deinit();
     const files = table.list.files;
@@ -721,7 +723,7 @@ pub fn writtenMethods(
 pub fn passOne(arena: Allocator, input: []const Unit, std_modules: []const []const u8, diags: *diag.List, options: CheckOptions, prefix: ?*const Table) !?*declarations.Collected {
     const start = diags.items.items.len;
     const modules = try arena.create(Modules);
-    modules.* = try .of(arena, std_modules, input);
+    modules.* = try .of(arena, std_modules, input, options.packages);
     const files = try arena.alloc(FileScope, input.len);
     // Import repairs may name a declaration in either set of files.
     const library = if (prefix) |base| base.import_members else null;
@@ -791,7 +793,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
         for (table.localSigs(), rows) |sig, *row| {
             // Operators still need their graphs for development inlining.
             row.* = if (sig.src.in_std and sig.type_params.len == 0 and sig.kind == .declared and sig.operator == null)
-                lib.function(try body_identity.function(arena, table.types(), sig, runtimeBody(sig.src, sig) != null))
+                lib.function(try body_identity.function(arena, table.types(), &table.list.packages, sig, runtimeBody(sig.src, sig) != null))
             else
                 null;
         }
@@ -918,7 +920,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
                         result.body.formats = try std.mem.concat(arena, Type, &.{ result.body.formats, &.{r.unionError()} });
                     };
                     (try functions.edit(arena, self.?)).* = .{
-                        .identity = if (linked != null and linked.?[self.?] != null) linked.?[self.?].?.name else if (options.emit) try body_identity.function(arena, table.types(), sig.*, runtimeBody(unit.src, sig.*) != null) else null,
+                        .identity = if (linked != null and linked.?[self.?] != null) linked.?[self.?].?.name else if (options.emit) try body_identity.function(arena, table.types(), &table.list.packages, sig.*, runtimeBody(unit.src, sig.*) != null) else null,
                         .owner = if (sig.owner) |o| table.typeAt(o).name else if (sig.builtin()) |t| (if (t.isOptional()) "optional" else @tagName(t)) else null,
                         .name = sig.short,
                         .twin = sig.twin,
@@ -955,7 +957,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
                     const checked = if (t.body_incomplete) null else try checkBody(arena, &body_scratch, &later.type_workspace, &later.facts_rows, &body_diags, &warnings, file, table, .{ .ordinal = @intCast(tests.items.len), .test_ = true }, null, t.params, io, t.body, t.start, t.start, t.end, t.pending, headerOfTest(t));
                     result = checked orelse .{ .body = .{ .locals = &.{}, .stmts = &.{} }, .calls = &.{}, .types = &.{}, .names = &.{}, .consts = &.{} };
                     try tests.append(arena, .{
-                        .identity = if (options.emit) try body_identity.testBody(arena, unit.src, t.name) else null,
+                        .identity = if (options.emit) try body_identity.testBody(arena, &options.packages, unit.src, t.name) else null,
                         .name = t.name,
                         .file = unit.src.name,
                         .loc = sourceLoc(unit.src, t.start),
@@ -1060,7 +1062,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
             if (file.src == sig.src) break file;
         } else unreachable, .decl = null };
         (try functions.edit(arena, i)).* = .{
-            .identity = if (options.emit) try body_identity.function(arena, table.types(), sig, false) else null,
+            .identity = if (options.emit) try body_identity.function(arena, table.types(), &table.list.packages, sig, false) else null,
             .owner = table.typeAt(sig.owner.?).name,
             .name = sig.short,
             .generic = sig.kind == .constraint or sig.kind == .required or (sig.written and sig.type_params.len > 0),
@@ -1433,9 +1435,9 @@ pub fn layoutDecls(arena: Allocator, table: *const Table) !C.Decls {
 
 pub fn layoutProperties(arena: Allocator, table: *const Table, types: C.Decls, hashes: bool) !void {
     for (table.allTypes().local, @constCast(types.local), types.frozen.len..) |s, *out, i| {
-        if (!s.open) out.identity = try body_identity.concreteType(arena, table.types(), .ofNamed(@intCast(i)));
+        if (!s.open) out.identity = try body_identity.concreteType(arena, table.types(), &table.list.packages, .ofNamed(@intCast(i)));
         out.exported = s.exported;
-        out.header = s.exported and if (s.src.package) |p| !p.dep and p.exports(s.src.module) else true;
+        out.header = s.exported and if (table.list.packages.get(s.src.package)) |p| !p.dep and p.exports(s.src.module) else true;
         out.export_fn = if (s.c_record) |r| r.export_fn else null;
         out.mutex = table.list.mutexOf(Type.ofNamed(@intCast(i))) != null;
         if (!s.open and s.src.in_std and s.drops) {

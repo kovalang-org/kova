@@ -237,7 +237,7 @@ fn siblingImport(diags: *diag.List, units: []const Unit, unit: Unit, modules: *c
         // The command's internal module path contains a slash and can't be written in
         // an import. A writer can mistake the command or package name for its prefix.
         if (!src.isProgram() or (!std.mem.eql(u8, parent, src.module["cmd/".len..]) and
-            !std.mem.eql(u8, parent, if (src.package) |p| p.name else ""))) return null;
+            !std.mem.eql(u8, parent, if (modules.package_rows.get(src.package)) |p| p.name else ""))) return null;
     }
     const sibling = for (units) |u| {
         if (u.src == src or !sameModule(u.src, src)) continue;
@@ -493,7 +493,7 @@ fn unknownMember(arena: Allocator, units: []const Unit, library: ?C.Frozen(Impor
 /// one of a package it lists under `[deps]` (see `foreignModule`).
 pub fn canImport(src: *const diag.Source, modules: *const Modules, m: u32) bool {
     const to = modules.packages[m] orelse return true;
-    const from = src.package orelse return true;
+    const from = modules.package_rows.get(src.package) orelse return true;
     const path = modules.path(m);
     if (std.mem.startsWith(u8, path, "cmd/")) return false;
     return if (to == from) !src.isProgram() or to.exports(path) else from.needs(to.name) and to.exports(path);
@@ -504,7 +504,7 @@ pub fn canImport(src: *const diag.Source, modules: *const Modules, m: u32) bool 
 /// whether it did.
 pub fn foreignModule(arena: Allocator, src: *const diag.Source, modules: *const Modules, m: u32, at: u32, diags: *diag.List) !bool {
     const to = modules.packages[m] orelse return false;
-    const from = src.package orelse return false;
+    const from = modules.package_rows.get(src.package) orelse return false;
     const path = modules.path(m);
     if (to == from and !src.isProgram()) return false;
     if (to != from and !from.needs(to.name)) {
@@ -606,10 +606,10 @@ pub fn checkImportCycles(arena: Allocator, units: []const Unit, files: []const F
                         // A circle that leaves the package comes back: both are set, or neither.
                         const fix = if (own) |o| fix: {
                             const t = theirs.?;
-                            const pkg = t.src.package.?;
+                            const pkg = ms.package_rows.get(t.src.package).?;
                             break :fix try d.print("`{s}` {s} imports `{s}`, and a dependency's imports are its author's: move the code here that uses `{s}` into a module of this package that no module of the circle imports, or {s}", .{ pkg.name, pkg.version, ms.path(t.to), ms.path(o.to), try pkg.anotherVersion(d.arena) });
                         } else if (ofDep(e.src))
-                            try d.print("a dependency's imports are its author's: {s}", .{try e.src.package.?.anotherVersion(d.arena)})
+                            try d.print("a dependency's imports are its author's: {s}", .{try ms.package_rows.get(e.src.package).?.anotherVersion(d.arena)})
                         else
                             "move what they share into one of them, or into a module of its own that each imports";
                         const at = own orelse e;
@@ -1132,7 +1132,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
     const types = try arena.create(Types);
     // Only the checker reads this growable table. Back it separately so growing it
     // can move or free the old buffer; the pointers stored in it still use `arena`.
-    types.* = .{ .arena = arena, .diags = diags, .target = options.target, .list_allocator = @import("../arena_backing.zig").allocator, .files = files };
+    types.* = .{ .arena = arena, .diags = diags, .target = options.target, .packages = options.packages, .list_allocator = @import("../arena_backing.zig").allocator, .files = files };
     errdefer types.list.deinit(types.listAllocator());
     var nominal: Runs = .{};
     var written: Runs = .{};
@@ -1181,7 +1181,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
             else
                 try structRename(diags, units, unit, name);
             try reportTypeName(diags, src, name, if (decl == .interface) "interface" else "type", rename);
-            if (!src.in_std and (isBuiltinName(name.text) or isPointerName(name.text))) try builtinName(diags, src, name, if (decl == .interface) "interface" else "type");
+            if (!src.in_std and (isBuiltinName(name.text) or isPointerName(name.text))) try builtinName(diags, src, types.packages.get(src.package), name, if (decl == .interface) "interface" else "type");
             const full = try declaredName(arena, src, name.text);
             const key = try keyOf(arena, src.prefix(), name.text);
             if (type_by_name.get(key)) |i| {
@@ -1467,7 +1467,7 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                 // `pub` and `export` are independent (design/c-abi.md, Being called from C).
                 const header: ?[]const u8 = if (f.exported == null or f.owner != null)
                     null
-                else if (src.package) |pk|
+                else if (types.packages.get(src.package)) |pk|
                     if (pk.exports(src.module)) try diags.print("{s}.h", .{pk.name}) else null
                 else
                     "the library's header";
@@ -1495,8 +1495,8 @@ pub fn collect(arena: Allocator, units: []const Unit, files: []const FileScope, 
                 const named_main = f.owner == null and !src.in_std and std.mem.eql(u8, name, "main");
                 // A program starts in its package's root module (design/modules.md, Packages),
                 // and a dependency is a library.
-                if (named_main and ofDep(src) and std.mem.eql(u8, src.module, src.package.?.name)) {
-                    const dep = src.package.?;
+                if (named_main and ofDep(src) and std.mem.eql(u8, src.module, types.packages.get(src.package).?.name)) {
+                    const dep = types.packages.get(src.package).?;
                     const fix = if (dep.local != null)
                         try diags.print("move the program into `cmd/` in the local package, or remove `{s}` from `[deps]`", .{dep.name})
                     else
@@ -2191,13 +2191,13 @@ fn reportTypeName(diags: *diag.List, src: *const diag.Source, name: ast.Name, wh
 
 /// Reports a type of a module, or a type parameter (`what`), named as a built-in container,
 /// `name`: a bare `Map` is the built-in map in every module.
-pub fn builtinName(diags: *diag.List, src: *const diag.Source, name: ast.Name, what: []const u8) !void {
+pub fn builtinName(diags: *diag.List, src: *const diag.Source, pkg: ?*const @import("tables.zig").Package, name: ast.Name, what: []const u8) !void {
     const param = std.mem.eql(u8, what, "type parameter");
     const example = if (param) name.text[0..1] else if (std.mem.eql(u8, name.text, "String")) "FastString" else if (std.mem.eql(u8, name.text, "List")) "TaskList" else if (std.mem.eql(u8, name.text, "Map")) "TileMap" else if (std.mem.eql(u8, name.text, "Set")) "TagSet" else if (std.mem.eql(u8, name.text, "Ptr")) "NodeRef" else "Opaque";
     const kind = if (isPointerName(name.text)) "raw pointer type" else "container";
     const rename = if (param) try diags.print("another name, as `{s}`", .{example}) else try diags.print("a name that says how it differs from the built-in `{s}`, as `{s}`", .{ name.text, example });
     // A dependency's code is its author's.
-    const fix = if (ofDep(src)) try diags.print("`{s}` is a dependency, whose code is its author's: depend on a version of `{s}` that gives it {s}", .{ src.package.?.name, src.package.?.name, rename }) else try diags.print("{s} {s}", .{ if (param) "give it" else "rename it:", rename });
+    const fix = if (ofDep(src)) try diags.print("`{s}` is a dependency, whose code is its author's: depend on a version of `{s}` that gives it {s}", .{ pkg.?.name, pkg.?.name, rename }) else try diags.print("{s} {s}", .{ if (param) "give it" else "rename it:", rename });
     try report(diags, src, name.start, "builtin-name", try diags.print("`{s}` is the name of a built-in {s}, so no {s}{s} takes it: a bare `{s}` is the built-in one in every file", .{ name.text, kind, what, if (param) "" else " of a module", name.text }), fix);
 }
 

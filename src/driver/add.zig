@@ -196,7 +196,8 @@ fn library(arena: Allocator, io: Io, err_out: *Writer, path: []const u8, m: pack
         },
         else => |e| return e,
     };
-    const units = try package_io.readUnits(arena, io, dir, files, &.{}, null, &.{}, false);
+    var packages: package.PackageRows = .{};
+    const units = try package_io.readUnits(arena, io, dir, files, &packages, &.{}, null, &.{}, false);
     for (units.units, units.lexed) |u, lexed| {
         const parsed = try @import("../parser.zig").parseIn(arena, u.src, lexed.tokens, &diags, units.declared);
         for (parsed.decls) |decl| switch (decl) {

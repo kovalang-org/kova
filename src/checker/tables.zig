@@ -10,7 +10,8 @@ const diag = @import("../diag.zig");
 const lexer = @import("../lexer.zig");
 const C = @import("../checked.zig");
 const Type = C.Type;
-const Package = @import("../package.zig").Package;
+pub const Package = @import("../package.zig").Package;
+pub const PackageRows = @import("../package.zig").PackageRows;
 const Unit = @import("../checker.zig").Unit;
 const Exported = @import("exports.zig").Exported;
 const report = @import("../checker.zig").report;
@@ -35,6 +36,7 @@ pub const Modules = struct {
     prefixes: []const []const u8,
     /// The package of each module: null in `std`, and with no `kova.toml`.
     packages: []const ?*const Package,
+    package_rows: PackageRows,
     /// The first module of the package being built; its dependencies' follow.
     user: u32,
     /// Each module by its path, and by each run of its path's last names, the first
@@ -50,7 +52,7 @@ pub const Modules = struct {
 
     /// The modules of `std_modules`, each module of `std`'s source whether `units` holds its
     /// files or not, then those of `units`.
-    pub fn of(arena: Allocator, std_modules: []const []const u8, units: []const Unit) !Modules {
+    pub fn of(arena: Allocator, std_modules: []const []const u8, units: []const Unit, rows: PackageRows) !Modules {
         var paths: std.ArrayList([]const u8) = .empty;
         var prefixes: std.ArrayList([]const u8) = .empty;
         var packages: std.ArrayList(?*const Package) = .empty;
@@ -72,7 +74,7 @@ pub const Modules = struct {
                 if (known) continue;
                 try paths.append(arena, u.src.module);
                 try prefixes.append(arena, u.src.prefix());
-                try packages.append(arena, u.src.package);
+                try packages.append(arena, rows.get(u.src.package));
             };
         }
         var by_path: std.StringHashMapUnmanaged(u32) = .empty;
@@ -88,7 +90,7 @@ pub const Modules = struct {
         }
         var erred: std.StringHashMapUnmanaged(void) = .empty;
         for (units) |u| for (u.file.erred) |name| try erred.put(arena, try keyOf(arena, u.src.prefix(), name.text), {});
-        return .{ .paths = paths.items, .prefixes = prefixes.items, .packages = packages.items, .user = user, .by_path = by_path, .by_names = by_names, .erred = erred };
+        return .{ .paths = paths.items, .prefixes = prefixes.items, .packages = packages.items, .package_rows = rows, .user = user, .by_path = by_path, .by_names = by_names, .erred = erred };
     }
 
     /// Whether module `m`'s declaration `name` failed to parse (`erred`).
@@ -342,7 +344,7 @@ pub fn editableSource(src: *const diag.Source) bool {
 
 /// Whether `src` is a file of a dependency, which its users don't change.
 pub fn ofDep(src: *const diag.Source) bool {
-    return if (src.package) |p| p.dep else false;
+    return src.inDependency();
 }
 
 /// Whether the files `a` and `b` are in one module, which sees all that either declares.
@@ -1599,11 +1601,11 @@ test "imports past the first 256 modules count in declarations and bodies of jus
     var diags: diag.List = .{ .arena = a };
     for (&sources, &units, [_][]const u8{ "pkg::data", "pkg::calc", "pkg", "pkg" }) |*src, *unit, module| {
         src.module = module;
-        src.package = &pkg;
+        src.package = .root;
         src.root = std.mem.eql(u8, module, pkg.name);
         unit.* = .{ .src = src, .file = try @import("../parser.zig").parseStd(a, src, &diags) };
     }
-    _ = try @import("../checker.zig").check(a, &units, &library, &diags, .{ .purpose = .fast }, "");
+    _ = try @import("../checker.zig").check(a, &units, &library, &diags, .{ .purpose = .fast, .packages = .{ .root = &pkg } }, "");
     try std.testing.expectEqual(1, diags.items.items.len);
     try std.testing.expectEqualStrings("unused-import", diags.items.items[0].name);
     try std.testing.expectEqualStrings("unused.kova", diags.items.items[0].file);

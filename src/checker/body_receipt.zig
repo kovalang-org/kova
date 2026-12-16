@@ -33,9 +33,9 @@ const File = struct {
         return .{ .package = "root", .path = src.package_path orelse src.name };
     }
 
-    fn logical(src: *const diag.Source, a: A) Error!File {
+    fn logical(src: *const diag.Source, a: A, packages: tables.PackageRows) Error!File {
         var file = of(src);
-        if (!src.in_std) if (src.package) |p| {
+        if (!src.in_std) if (packages.get(src.package)) |p| {
             if (p.dep) file.package = try std.fmt.allocPrint(a, "dep:{s}@{s}", .{ p.name, p.version });
         };
         return file;
@@ -66,9 +66,9 @@ pub const Origin = struct {
         return child;
     }
 
-    fn function(src: *const diag.Source, a: A, f: ast.Fn, sig: tables.Signature) Error!Origin {
+    fn function(src: *const diag.Source, a: A, f: ast.Fn, sig: tables.Signature, file: File) Error!Origin {
         return .{
-            .file = try File.logical(src, a),
+            .file = file,
             .span = bounded(src, f.start, f.end),
             .role = if (sig.twin) .writable else if (f.local != null) .hoisted else if (f.iterator) .iterator else .function,
             .lexical = if (f.local) |l| if (l.around) |at| try std.fmt.allocPrint(a, "/{d}", .{at}) else "/test" else "",
@@ -119,7 +119,7 @@ pub const Dump = struct {
         var j: u31 = 0;
         for (units) |unit| {
             const src = unit.src;
-            const file = try File.logical(src, d.a);
+            const file = try File.logical(src, d.a, table.list.packages);
             bytes(&snapshot, file.package);
             bytes(&snapshot, file.path);
             bytes(&snapshot, src.text);
@@ -127,7 +127,7 @@ pub const Dump = struct {
                 .func => |f| {
                     const root: Root = .{ .ordinal = @intCast(i) };
                     i += 1;
-                    const origin = try Origin.function(src, d.a, f, table.sigAt(root.ordinal).*);
+                    const origin = try Origin.function(src, d.a, f, table.sigAt(root.ordinal).*, file);
                     try lane.expect(root, origin, if (f.bodyless) .bodyless else if (f.body_incomplete) .incomplete else .deferred);
                 },
                 .@"test" => |t| {
@@ -242,7 +242,7 @@ pub const Lane = struct {
                 .@"enum" => |e| e.end,
                 else => unreachable,
             };
-            const o: Origin = .{ .file = try File.logical(sig.src, l.a), .span = bounded(sig.src, info.decl_start, end), .role = .generated, .lexical = try std.fmt.allocPrint(l.a, "/{s}", .{sig.short}), .template = sig.type_params.len != 0 };
+            const o: Origin = .{ .file = try File.logical(sig.src, l.a, table.list.packages), .span = bounded(sig.src, info.decl_start, end), .role = .generated, .lexical = try std.fmt.allocPrint(l.a, "/{s}", .{sig.short}), .template = sig.type_params.len != 0 };
             try l.expect(root, o, .deferred);
             return o;
         }
@@ -257,7 +257,7 @@ pub const Lane = struct {
             };
         }
         for (slot.value_ptr.decls) |decl| if (decl == .func and decl.func.name.start == sig.name_start) {
-            const o = try Origin.function(sig.src, l.a, decl.func, sig);
+            const o = try Origin.function(sig.src, l.a, decl.func, sig, try File.logical(sig.src, l.a, table.list.packages));
             try l.expect(root, o, .deferred);
             return o;
         };
@@ -309,7 +309,7 @@ pub const Lane = struct {
             l.unkeyed += 1;
             return null;
         };
-        return try o.key(l.a, if (args) |as| try typeArguments(l.a, table.types(), as) else null);
+        return try o.key(l.a, if (args) |as| try typeArguments(l.a, table, as) else null);
     }
 
     pub fn expectBody(l: *Lane, table: *const tables.Table, root: Root, args: ?[]const C.Type, body: ?C.Body) Error!void {
@@ -317,7 +317,7 @@ pub const Lane = struct {
         C.Reads.current = null;
         defer C.Reads.current = previous;
         const o = try l.origin(table, root) orelse return;
-        const arguments = if (args) |as| try typeArguments(l.a, table.types(), as) else null;
+        const arguments = if (args) |as| try typeArguments(l.a, table, as) else null;
         try l.expectTree(o, arguments, body);
     }
 
@@ -356,7 +356,7 @@ pub const Lane = struct {
             l.unkeyed += 1;
             return;
         };
-        const arguments = if (args) |as| try typeArguments(l.a, table.types(), as) else null;
+        const arguments = if (args) |as| try typeArguments(l.a, table, as) else null;
         const hash = try editDigest(table, l.a, edits, typed);
         try l.tree(table, o, arguments, kind, body, hash, .{ .root = root });
     }
@@ -387,16 +387,16 @@ pub const Lane = struct {
     }
 };
 
-fn typeArguments(a: A, types: tables.Infos, args: []const C.Type) Error![]const u8 {
+fn typeArguments(a: A, table: *const tables.Table, args: []const C.Type) Error![]const u8 {
     var out: Writer.Allocating = .init(a);
     defer out.deinit();
     out.writer.print("{d}:", .{args.len}) catch return error.OutOfMemory;
-    for (args) |t| try typeText(&out.writer, types, t);
+    for (args) |t| try typeText(&out.writer, table, t);
     return out.toOwnedSlice();
 }
 
-fn typeText(w: *Writer, types: tables.Infos, t: C.Type) Error!void {
-    if (!try identity.writeType(w, types, t, true)) w.writeByte('X') catch return error.OutOfMemory;
+fn typeText(w: *Writer, table: *const tables.Table, t: C.Type) Error!void {
+    if (!try identity.writeType(w, table.types(), &table.list.packages, t, true)) w.writeByte('X') catch return error.OutOfMemory;
 }
 
 fn digest(h: *const Blake3) Digest {
@@ -421,7 +421,7 @@ fn bytes(h: *Blake3, text: []const u8) void {
 
 fn fileRef(h: *Blake3, table: *const tables.Table, a: A, name: []const u8) Error!void {
     if (table.source(name)) |src| {
-        const f = try File.logical(src, a);
+        const f = try File.logical(src, a, table.list.packages);
         bytes(h, f.package);
         bytes(h, f.path);
     } else {
@@ -732,7 +732,7 @@ const Encode = struct {
     fn typeRef(e: *Encode, h: *Blake3, type_stream: *Blake3, t: C.Type) Error!void {
         bytes(h, "type");
         e.text.clearRetainingCapacity();
-        try typeText(&e.text.writer, e.table.types(), t);
+        try typeText(&e.text.writer, e.table, t);
         bytes(type_stream, e.text.written());
     }
 
@@ -744,7 +744,7 @@ const Encode = struct {
             return;
         }
         const s = e.table.sigAt(root).*;
-        const file = try File.logical(s.src, e.a);
+        const file = try File.logical(s.src, e.a, e.table.list.packages);
         bytes(h, file.package);
         bytes(h, file.path);
         integer(h, s.name_start);

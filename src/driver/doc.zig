@@ -369,13 +369,14 @@ fn loadDocDir(arena: Allocator, io: Io, path: []const u8, err_out: *Io.Writer) !
         try noFiles(err_out, path, &diags);
         return null;
     }
-    const parsed = try parseDocFiles(arena, io, dir, files, of_std, &diags);
+    var packages: package.PackageRows = .{};
+    const parsed = try parseDocFiles(arena, io, dir, files, &packages, of_std, &diags);
     if (try reportDiagnostics(err_out, diags.items.items)) return null;
     return .{ .basename = basename, .of_std = of_std, .parsed = parsed };
 }
 
-fn parseDocFiles(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, of_std: bool, diags: *diag.List) ![]const api.File {
-    const read = try readUnits(arena, io, dir, files, &.{}, null, &.{}, of_std);
+fn parseDocFiles(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, packages: *package.PackageRows, of_std: bool, diags: *diag.List) ![]const api.File {
+    const read = try readUnits(arena, io, dir, files, packages, &.{}, null, &.{}, of_std);
     const parsed = try arena.alloc(api.File, files.len);
     for (read.units, read.lexed, parsed) |u, lexed, *p| {
         const tree = if (of_std)
@@ -431,6 +432,7 @@ fn loadLocalWorkspace(arena: Allocator, io: Io, env: *const std.process.Environ.
     // package's own files out, whichever it would have listed, and its note says so.
     const manifest_broken = mode != .lint and (try errorPlaces(arena, manifest_diags.items.items)).len > 0;
     if (manifest_broken) try err_out.writeAll("note: `kova.toml` has errors, so the package is left out of the docs; `kova check` shows them\n");
+    var packages: package.PackageRows = .{};
     var current_pkg: ?[]const u8 = null;
     var cached: deps.Cached = .{};
 
@@ -439,9 +441,9 @@ fn loadLocalWorkspace(arena: Allocator, io: Io, env: *const std.process.Environ.
         var diags: diag.List = .{ .arena = arena };
         const own_files: []const package.File = if (manifest_broken) &.{} else try io_failure.at(.{ .read_package = target_dir }, package.files(arena, io, opened, target_dir, null, &diags));
         if (own_files.len > 0) {
-            const parsed = try parseDocFiles(arena, io, opened, own_files, false, &diags);
+            const parsed = try parseDocFiles(arena, io, opened, own_files, &packages, false, &diags);
             if (mode == .lint and try reportDiagnostics(err_out, diags.items.items)) return null;
-            try all_mods.appendSlice(arena, try docsWithoutErrors(arena, err_out, parsed, diags.items.items, m.name, null));
+            try all_mods.appendSlice(arena, try docsWithoutErrors(arena, err_out, parsed, packages, diags.items.items, m.name, null));
         } else if (mode == .lint) {
             try noFiles(err_out, target_dir, &diags);
             return null;
@@ -453,8 +455,8 @@ fn loadLocalWorkspace(arena: Allocator, io: Io, env: *const std.process.Environ.
             var dep_diags: diag.List = .{ .arena = arena };
             const dep_files = try package.depPublicFiles(arena, io, d, &dep_diags);
             if (dep_files.len == 0) continue;
-            const dep_parsed = try parseDocFiles(arena, io, Io.Dir.cwd(), dep_files, false, &dep_diags);
-            try all_mods.appendSlice(arena, try docsWithoutErrors(arena, err_out, dep_parsed, dep_diags.items.items, d.package.name, d.package.version));
+            const dep_parsed = try parseDocFiles(arena, io, Io.Dir.cwd(), dep_files, &packages, false, &dep_diags);
+            try all_mods.appendSlice(arena, try docsWithoutErrors(arena, err_out, dep_parsed, packages, dep_diags.items.items, d.package.name, d.package.version));
         }
     } else if (mode == .lint) {
         if (try reportDiagnostics(err_out, manifest_diags.items.items)) return null;
@@ -474,10 +476,10 @@ fn loadLocalWorkspace(arena: Allocator, io: Io, env: *const std.process.Environ.
 /// error of `diags`, which one note names. A lookup in a package with errors still answers
 /// from topics, `std`, dependencies and the rest of the package: the docs are needed most
 /// while the package doesn't compile.
-fn docsWithoutErrors(arena: Allocator, err_out: *Io.Writer, parsed: []const api.File, diags: []const diag.Diagnostic, name: []const u8, dep_version: ?[]const u8) ![]const ModuleDoc {
+fn docsWithoutErrors(arena: Allocator, err_out: *Io.Writer, parsed: []const api.File, packages: package.PackageRows, diags: []const diag.Diagnostic, name: []const u8, dep_version: ?[]const u8) ![]const ModuleDoc {
     const left_out = try errorPlaces(arena, diags);
     try noteLeftOut(err_out, name, left_out);
-    return buildPackageModuleDocs(arena, try withoutPlaces(arena, parsed, left_out), name, dep_version);
+    return buildPackageModuleDocs(arena, try withoutPlaces(arena, parsed, left_out), packages, name, dep_version);
 }
 
 /// The files and directories that hold an error of `diags`, sorted.
@@ -514,7 +516,7 @@ fn noteLeftOut(err_out: *Io.Writer, pkg_name: []const u8, places: []const []cons
     try err_out.writeAll("; `kova check` shows them\n");
 }
 
-fn buildPackageModuleDocs(arena: Allocator, parsed: []const api.File, fallback_name: []const u8, dep_version: ?[]const u8) ![]const ModuleDoc {
+fn buildPackageModuleDocs(arena: Allocator, parsed: []const api.File, packages: package.PackageRows, fallback_name: []const u8, dep_version: ?[]const u8) ![]const ModuleDoc {
     const entries = if (dep_version != null)
         try api.extractDependency(arena, parsed, fallback_name)
     else
@@ -523,7 +525,7 @@ fn buildPackageModuleDocs(arena: Allocator, parsed: []const api.File, fallback_n
     var pkg_ref: ?*const package.Package = null;
     for (parsed) |f| {
         if (targets.isTest(f.src.name)) continue;
-        if (pkg_ref == null) pkg_ref = f.src.package;
+        if (pkg_ref == null) pkg_ref = packages.get(f.src.package);
         const m = if (f.src.module.len > 0) f.src.module else fallback_name;
         const seen = for (mod_names.items) |x| {
             if (std.mem.eql(u8, x, m)) break true;
@@ -1037,7 +1039,8 @@ fn findWrittenMethods(
 
     var load_diags: diag.List = .{ .arena = arena };
     const own_files = try io_failure.at(.{ .read_package = target_dir }, package.files(arena, io, opened, target_dir, null, &load_diags));
-    const own_read = try readUnits(arena, io, opened, own_files, &.{}, null, &.{}, false);
+    var packages: package.PackageRows = .{};
+    const own_read = try readUnits(arena, io, opened, own_files, &packages, &.{}, null, &.{}, false);
     var declared = own_read.declared;
 
     var all_units: std.ArrayList(checker.Unit) = .empty;
@@ -1049,7 +1052,7 @@ fn findWrittenMethods(
         var dep_diags: diag.List = .{ .arena = arena };
         const dep_files = try package.depFiles(arena, io, d, &dep_diags);
         if (dep_files.len == 0) continue;
-        const dep_read = try readUnits(arena, io, Io.Dir.cwd(), dep_files, &.{}, null, &.{}, false);
+        const dep_read = try readUnits(arena, io, Io.Dir.cwd(), dep_files, &packages, &.{}, null, &.{}, false);
         declared.setUnion(dep_read.declared);
         try all_units.appendSlice(arena, dep_read.units);
         try all_lexed.appendSlice(arena, dep_read.lexed);
@@ -1060,19 +1063,19 @@ fn findWrittenMethods(
         u.file = try parser.parseIn(arena, u.src, lexed.tokens, &check_diags, declared);
     }
     // A transitive dependency supplies declarations but cannot make a type a lookup target.
-    if (!hasTypeDecl(all_units.items, q.symbol.name)) return .{};
+    if (!hasTypeDecl(all_units.items, packages, q.symbol.name)) return .{};
 
-    _ = try readHeaders(arena, io, env, host.target, target_dir, all_units.items, &check_diags, false);
+    _ = try readHeaders(arena, io, env, host.target, target_dir, all_units.items, packages, &check_diags, false);
     var std_c_read: StdC = .{ .io = io, .env = env, .target = host.target, .texts = &carried_texts };
     var reached: StdUnits = .{ .c = &std_c_read };
     const std_units = try reached.reached(arena, &check_diags, all_units.items);
     const combined = try std.mem.concat(arena, checker.Unit, &.{ all_units.items, std_units });
-    const raw_methods = try checker.writtenMethods(arena, combined, std_modules, &check_diags, q.symbol.name, q.symbol.member.?);
+    const raw_methods = try checker.writtenMethods(arena, combined, std_modules, packages, &check_diags, q.symbol.name, q.symbol.member.?);
 
     var filtered: std.ArrayList(checker.WrittenMethod) = .empty;
     for (raw_methods) |wm| {
         if (isDep(wm.src)) {
-            const dep = wm.src.package.?;
+            const dep = packages.get(wm.src.package).?;
             if (dep.via != null or !wm.public or !dep.exports(wm.module)) continue;
         }
         const eff_mod = effectiveWrittenModule(ws, wm);
@@ -1084,9 +1087,9 @@ fn findWrittenMethods(
     return .{ .methods = filtered.items, .diags = check_diags.items.items };
 }
 
-fn hasTypeDecl(units: []const checker.Unit, name: []const u8) bool {
+fn hasTypeDecl(units: []const checker.Unit, packages: package.PackageRows, name: []const u8) bool {
     for (units) |u| {
-        if (u.src.package) |pkg| if (pkg.via != null) continue;
+        if (packages.get(u.src.package)) |pkg| if (pkg.via != null) continue;
         for (u.file.decls) |d| switch (d) {
             .@"struct" => |st| if (std.mem.eql(u8, st.name.text, name)) return true,
             .@"enum" => |en| if (std.mem.eql(u8, en.name.text, name)) return true,

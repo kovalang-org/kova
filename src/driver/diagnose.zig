@@ -167,6 +167,7 @@ pub const Diagnosed = struct {
     module: ?C.Module,
     diags: []diag.Diagnostic,
     files: []const *const diag.Source,
+    packages: package.PackageRows = .{},
     /// The files the parser found an error in: it drops the declaration the error is in.
     unparsed: []const []const u8 = &.{},
 };
@@ -349,6 +350,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     const initial_stats = if (count_bodies and spans != null) spans.?.db.stats() else undefined;
     var layout: package.Layout = .{};
     const deferred_layout = if (found.layout_scope != null) &layout else null;
+    var package_rows: package.PackageRows = .{};
     const read = if (deferred_layout != null or found.programs.focused() or found.selection != null) selected: {
         const roots: SelectedRoots = .{
             .tests = found.selection,
@@ -359,10 +361,10 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         };
         if (found.standalone) |stem| {
             const files = try io_failure.at(.{ .read_package = path }, package.standaloneFiles(arena, io, dir, stem));
-            break :selected try readSelectedUnits(arena, io, dir, files, roots, &layout, replaced, rewrite, internals);
+            break :selected try readSelectedUnits(arena, io, dir, files, &package_rows, roots, &layout, replaced, rewrite, internals);
         }
         var local = try io_failure.at(.{ .read_package = path }, package.localFiles(arena, io, dir, path, &diags, found.programs, deferred_layout));
-        const own = try readSelectedUnits(arena, io, dir, local.files.items, roots, &layout, replaced, rewrite, internals);
+        const own = try readSelectedUnits(arena, io, dir, local.files.items, &package_rows, roots, &layout, replaced, rewrite, internals);
         const manifest = local.manifest orelse break :selected own;
         // Source targets for check/build/run still validate the package's dependency graph.
         // Only their layout diagnostics and the source files they check are narrowed.
@@ -374,13 +376,13 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
             return null;
         }
         if (!own.needs_deps) break :selected own;
-        break :selected try readSelectedUnits(arena, io, dir, local.files.items, roots, &layout, replaced, rewrite, internals);
+        break :selected try readSelectedUnits(arena, io, dir, local.files.items, &package_rows, roots, &layout, replaced, rewrite, internals);
     } else all: {
         const files = try io_failure.at(.{ .read_package = path }, if (found.standalone) |stem|
             package.standaloneFiles(arena, io, dir, stem)
         else
             package.selectedFiles(arena, io, dir, path, build, &diags, found.programs));
-        break :all try readIndexedUnits(arena, io, dir, files, replaced, rewrite, internals, false, spans);
+        break :all try readIndexedUnits(arena, io, dir, files, &package_rows, replaced, rewrite, internals, false, spans);
     };
     if (found.layout_scope) |scope| try layout.report(scope, &diags);
     var units = read.units;
@@ -398,7 +400,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     const format_only = if (rewrite) |r| r.second and r.writes.count() == 0 else false;
     // Only reached packages contribute C inputs.
     var packages: std.ArrayList(*const package.Package) = .empty;
-    for (units) |unit| if (unit.src.package) |p| {
+    for (units) |unit| if (package_rows.get(unit.src.package)) |p| {
         if (!p.dep and found.name == null) found.name = p.name;
         if (!p.dep) found.checks = p.checks;
         if (std.mem.indexOfScalar(*const package.Package, packages.items, p) == null) try packages.append(arena, p);
@@ -468,7 +470,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         }
         if (release) for (unit.file.debug_prints) |at| {
             // A dependency's code is its author's: the fix is another version.
-            const fix = if (isDep(src)) try diags.print("`{s}` is a dependency, whose code is its author's: depend on a version of `{s}` without `debug_print`", .{ src.package.?.name, src.package.?.name }) else "remove the `debug_print` line";
+            const fix = if (isDep(src)) try diags.print("`{s}` is a dependency, whose code is its author's: depend on a version of `{s}` without `debug_print`", .{ package_rows.get(src.package).?.name, package_rows.get(src.package).?.name }) else "remove the `debug_print` line";
             try diags.add(src, at, "debug-print-release", "`debug_print` is for development builds: a release build rejects it, rather than erase it and behave differently from the build that was tested", fix);
         };
     }
@@ -498,7 +500,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         }
     } else {
         // A check for another target leaves out the modules whose C needs its system headers.
-        const left = try c_build.headerless(arena, units, try readHeaders(arena, io, env, found.target, path, units, &diags, !c));
+        const left = try c_build.headerless(arena, units, package_rows, try readHeaders(arena, io, env, found.target, path, units, package_rows, &diags, !c));
         try c_build.writeLeftOut(out, found.target, left);
         units = left.units;
     }
@@ -515,6 +517,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     // build would demand. No code is generated by `check`.
     var checking: checker.CheckOptions = .{
         .purpose = .fast,
+        .packages = package_rows,
         .require_std = true,
         .target = found.target,
         .main_roots = if (found.testing) (if (found.programs.focused()) .none else .root) else if (found.programs.focused()) .commands else .all,
@@ -684,7 +687,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     diag.sort(all);
     const sources = try arena.alloc(*const diag.Source, units.len);
     for (units, sources) |u, *s| s.* = u.src;
-    const checked: Diagnosed = .{ .module = module, .diags = diag.dropHidden(all), .files = sources, .unparsed = unparsed.items };
+    const checked: Diagnosed = .{ .module = module, .packages = package_rows, .diags = diag.dropHidden(all), .files = sources, .unparsed = unparsed.items };
     // A fix checked again: each `let` its edit wrote without its type is an error, as a
     // release build's, whatever else the file has wrong.
     if (rechecked and typed.entries.items.len > 0) {

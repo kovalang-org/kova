@@ -17,7 +17,6 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const diag = @import("diag.zig");
-const ast = @import("ast.zig");
 const deps = @import("deps.zig");
 const io_failure = @import("io_failure.zig");
 const lexer = @import("lexer.zig");
@@ -106,6 +105,30 @@ pub const Package = struct {
     pub fn needs(p: Package, name: []const u8) bool {
         for (p.deps) |x| if (std.mem.eql(u8, x, name)) return true;
         return false;
+    }
+};
+
+/// The rows named by a command's source files. Layout and dependency discovery
+/// keep their package pointers; only this table crosses into source consumers.
+pub const PackageRows = struct {
+    root: ?*const Package = null,
+    dependencies: std.ArrayList(*const Package) = .empty,
+
+    pub fn get(rows: *const PackageRows, id: ?diag.PackageId) ?*const Package {
+        const key = id orelse return null;
+        return if (key == .root) rows.root.? else rows.dependencies.items[@backingInt(key) - 1];
+    }
+
+    pub fn intern(rows: *PackageRows, arena: Allocator, pkg: *const Package) !diag.PackageId {
+        if (!pkg.dep) {
+            std.debug.assert(rows.root == null or rows.root == pkg);
+            rows.root = pkg;
+            return .root;
+        }
+        if (std.mem.indexOfScalar(*const Package, rows.dependencies.items, pkg)) |i|
+            return @fromBackingInt(@as(u32, @intCast(i + 1)));
+        try rows.dependencies.append(arena, pkg);
+        return @fromBackingInt(@as(u32, @intCast(rows.dependencies.items.len)));
     }
 };
 
@@ -548,7 +571,7 @@ fn programFiles(arena: Allocator, io: Io, t: Tree, name: []const u8, diags: *dia
         const separated = try arena.dupe(u8, name);
         std.mem.replaceScalar(u8, separated, '.', '_');
         std.mem.replaceScalar(u8, separated, '-', '_');
-        const snake = try ast.toSnakeCase(arena, separated);
+        const snake = try targets.toSnakeCase(arena, separated);
         const fix = if (try badName(arena, snake, .module) == null and !std.mem.eql(u8, snake, t.package.?.name))
             try diags.print("rename the directory to `cmd/{s}/`", .{snake})
         else
@@ -641,7 +664,7 @@ fn walk(arena: Allocator, io: Io, t: Tree, rel: []const u8, path: []const u8, di
             const shown = try std.fmt.allocPrint(arena, "{s}{s}/", .{ t.label, sub_rel });
             // A name that is only not `snake_case` gets its `snake_case` form, if that fits;
             // a dotted part is joined with `_`.
-            const snake = try ast.toSnakeCase(arena, try std.mem.replaceOwned(u8, arena, sub, ".", "_"));
+            const snake = try targets.toSnakeCase(arena, try std.mem.replaceOwned(u8, arena, sub, ".", "_"));
             const fix = if (try badName(arena, snake, .module) == null) try diags.print("rename the directory `{s}/{s}/`", .{ rel, snake }) else "rename the directory";
             try t.issue(diags, sub_rel, sub_path, shown, "module-name", try diags.print("a directory below `src/` is a module, named by it in an import, and {s}", .{problem}), try theirs(diags, t, fix), true);
             continue;
@@ -1086,7 +1109,7 @@ fn badVersion(diags: *diag.List, src: *const diag.Source, at: u32, key: []const 
 /// or reports what is wrong with it. `own` is the package's own name, if it is known.
 fn dependency(arena: Allocator, src: *const diag.Source, at: u32, key: []const u8, value: []const u8, value_at: u32, own: ?[]const u8, requires: *std.ArrayList(Require), diags: *diag.List) !void {
     if (try badName(arena, key, .package)) |problem| {
-        const snake = try ast.toSnakeCase(arena, key);
+        const snake = try targets.toSnakeCase(arena, key);
         const fix = if (try badName(arena, snake, .package) == null) try diags.print("write `{s}`, if its `kova.toml` names it so", .{snake}) else "write the name its `kova.toml` gives";
         return diags.add(src, at, "manifest-key", try diags.print("a dependency is listed by its package's name, which imports its root module, and {s}", .{problem}), fix);
     }

@@ -5,7 +5,25 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const Package = @import("package.zig").Package;
+/// Index into this command's package rows. Zero is the package being built;
+/// dependency rows are numbered from one.
+pub const PackageId = enum(u32) { root, _ };
+
+pub const Loc = struct {
+    file: []const u8,
+    line: u32,
+    col: u32,
+    /// In `std`'s source: a panic there names the line of the call from outside `std`
+    /// instead, which is where the mistake is. False in a module
+    /// of `std` that `--internals=` names (`Source.own_lines`).
+    in_std: bool = false,
+
+    pub fn save(loc: Loc, a: std.mem.Allocator) std.mem.Allocator.Error!*const Loc {
+        const stored = try a.create(Loc);
+        stored.* = loc;
+        return stored;
+    }
+};
 
 /// One source file of a module.
 pub const Source = struct {
@@ -35,7 +53,7 @@ pub const Source = struct {
     cast_probe: ?*CastProbe = null,
     /// The package it is in, the one being built or a dependency; null in `std` and in a
     /// directory with no `kova.toml`.
-    package: ?*const Package = null,
+    package: ?PackageId = null,
     /// The modules of `std` whose names without `pub` this file sees, as the modules' own
     /// files do: a test file of the build's own under `kova test --internals=std::tls`, as
     /// a case of `std`'s own code is. Empty for every other file.
@@ -44,6 +62,10 @@ pub const Source = struct {
     /// a development build's trace its functions, as the program's do, for `std`'s developers
     /// (src/design/build.md, Implementation).
     own_lines: bool = false,
+
+    pub fn inDependency(s: *const Source) bool {
+        return s.package != null and s.package != .root;
+    }
 
     /// What the names this file declares are known by, before `::` and the name: empty for
     /// the root module, else the module's path (see `root`).

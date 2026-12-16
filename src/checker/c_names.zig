@@ -701,7 +701,7 @@ pub fn written(diags: *diag.List, src: *const diag.Source, file: *const FileScop
             try report(diags, src, name.start, "c-in-export", try diags.print("`{s}` is an `export fn` of a public module, which {s} declares, and {s} names `{s}`, a C struct of this package's `c.h`, which {s} can't include: the header is one file for every target", .{ x.name, shown, x.part, name.text, shown }), try diags.print("declare an `export struct` of the fields C's callers need, and copy them from the `{s}`", .{name.text}));
             return ty;
         }
-        if (x.public) if (src.package) |p| if (p.exports(src.module)) {
+        if (x.public) if (types.packages.get(src.package)) |p| if (p.exports(src.module)) {
             try report(diags, src, name.start, "c-in-pub", try diags.print("`{s}` has `pub` in a module other packages import, and {s} names `{s}`, a C struct of this package's `c.h`: `c::` names stay inside the package, so its API is the same on every target", .{ x.name, x.part, name.text }), "remove `pub`, or hold the fields other packages need in a struct of this package's own");
         };
         return ty;
@@ -726,7 +726,7 @@ pub fn written(diags: *diag.List, src: *const diag.Source, file: *const FileScop
         try inExport(diags, src, types, name, ty, try diags.print("`{s}` is an `export fn` of a public module, which {s} declares, and {s} names `{s}`", .{ x.name, shown, x.part, name.text }), shown, false);
         return ty;
     }
-    if (x.public) if (src.package) |p| if (p.exports(src.module)) {
+    if (x.public) if (types.packages.get(src.package)) |p| if (p.exports(src.module)) {
         const fix = if (ty.isNumber())
             try diags.print("write `{s}`, the type it is on this target, or remove `pub`", .{@tagName(ty)})
         else

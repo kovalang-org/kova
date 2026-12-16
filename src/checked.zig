@@ -332,21 +332,7 @@ test "optional types" {
     try t.expectEqual(Type.err, Type.errorUnion(.err, p));
 }
 
-pub const Loc = struct {
-    file: []const u8,
-    line: u32,
-    col: u32,
-    /// In `std`'s source: a panic there names the line of the call from outside `std`
-    /// instead, which is where the mistake is. False in a module
-    /// of `std` that `--internals=` names (`diag.Source.own_lines`).
-    in_std: bool = false,
-
-    pub fn save(loc: Loc, a: std.mem.Allocator) std.mem.Allocator.Error!*const Loc {
-        const stored = try a.create(Loc);
-        stored.* = loc;
-        return stored;
-    }
-};
+pub const Loc = @import("diag.zig").Loc;
 
 pub const Module = struct {
     pack: ?*const @import("std_pack.zig").Installed = null,

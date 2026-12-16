@@ -199,7 +199,7 @@ pub const StdUnits = struct {
         s.reading = null;
         const files = try a.alloc(tables.FileScope, std_files.len);
         const modules = try a.create(tables.Modules);
-        modules.* = try .of(a, std_modules, &.{});
+        modules.* = try .of(a, std_modules, &.{}, .{});
         var hashes: @import("../std_artifact.zig").HeaderHashes = @splat(null);
         for (files, std_files, 0..) |*file, f, i| {
             const scope = try reader.scope(i);

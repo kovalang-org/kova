@@ -84,8 +84,8 @@ pub const CoreCode = []const @import("../native/image.zig").Fragment;
 /// is compiled per build, with it, on either OS. A library is
 /// compiled alone here, its objects given back for `library.zig` to join. The sanitizer
 /// mode keys the C objects, instruments Kova and reaches the link.
-pub fn compileNativeCc(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, all: C.Module, c: package.CBuild, release: bool, build: *objects.BuildDir, exe: []const u8, target: Target, entry: native_cc.Entry, runtime: NativeRuntime, core: CoreCode) !NativeCc {
-    return compileWith(a, io, env, out, all, c, release, build, exe, target, entry, runtime, core) catch |err| switch (err) {
+pub fn compileNativeCc(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, all: C.Module, packages: package.PackageRows, c: package.CBuild, release: bool, build: *objects.BuildDir, exe: []const u8, target: Target, entry: native_cc.Entry, runtime: NativeRuntime, core: CoreCode) !NativeCc {
+    return compileWith(a, io, env, out, all, packages, c, release, build, exe, target, entry, runtime, core) catch |err| switch (err) {
         // Its file looked startable (`startable`), and the system can't run it: the C
         // compiler is the one program a build starts.
         error.InvalidExe => {
@@ -101,7 +101,7 @@ pub fn systemCompiler(io: Io, env: *const std.process.Environ.Map, release: bool
     return if (runtime == .sanitized or !target.eql(host.target)) native_cc.clangCompiler(env.get("CC"), runtime.sanitizer() == .thread) else cCompiler(io, env, release, .none);
 }
 
-fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, all: C.Module, c: package.CBuild, release: bool, build: *objects.BuildDir, exe: []const u8, target: Target, entry: native_cc.Entry, runtime: NativeRuntime, core: CoreCode) !NativeCc {
+fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, all: C.Module, packages: package.PackageRows, c: package.CBuild, release: bool, build: *objects.BuildDir, exe: []const u8, target: Target, entry: native_cc.Entry, runtime: NativeRuntime, core: CoreCode) !NativeCc {
     const library = entry == .library;
     const cross = !target.eql(host.target);
     std.debug.assert(!cross or (entry != .library and runtime != .sanitized));
@@ -281,7 +281,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
             return .failed;
         }
     }
-    if (entry == .program) try eligibility.note(out);
+    if (entry == .program) try @import("c_build.zig").writeIoNote(out, eligibility, packages);
     if (refused) |r| try r.note(out, chosen);
     return built;
 }

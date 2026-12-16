@@ -55,13 +55,13 @@ pub const NativeRuntime = union(enum) {
 /// header not found is no error, as the machine has none of that target's (design/modules.md,
 /// Platform differences): it is returned, for `headerless` to leave its modules out. On the
 /// host such a header is an error.
-pub fn readHeaders(arena: Allocator, io: Io, env: *const std.process.Environ.Map, target: targets.Target, path: []const u8, units: []checker.Unit, diags: *diag.List, skip: bool) ![]const Headerless {
+pub fn readHeaders(arena: Allocator, io: Io, env: *const std.process.Environ.Map, target: targets.Target, path: []const u8, units: []checker.Unit, packages: package.PackageRows, diags: *diag.List, skip: bool) ![]const Headerless {
     var skipped: std.ArrayList(Headerless) = .empty;
     var headers: std.ArrayList(*c_header.Header) = .empty;
     var owners: std.ArrayList(*const package.Package) = .empty;
     for (units) |*unit| {
         if (!importsC(unit.file)) continue;
-        const pkg = unit.src.package.?;
+        const pkg = packages.get(unit.src.package).?;
         const k = std.mem.indexOfScalar(*const package.Package, owners.items, pkg) orelse k: {
             const dir = if (pkg.dir.len > 0) pkg.dir else path;
             const rel = try std.fs.path.join(arena, &.{ dir, "c.h" });
@@ -130,6 +130,16 @@ pub fn readHeaders(arena: Allocator, io: Io, env: *const std.process.Environ.Map
     return skipped.items;
 }
 
+/// Supply display names for the sites shown in the threaded I/O note.
+pub fn writeIoNote(out: *Io.Writer, eligibility: @import("../io_backend.zig").Eligibility, packages: package.PackageRows) !void {
+    var names: [@import("../io_backend.zig").site_limit]?[]const u8 = undefined;
+    const sites = eligibility.noteSites();
+    for (sites, names[0..sites.len]) |loc, *name| {
+        name.* = if (packages.get(loc.src.package)) |p| p.name else null;
+    }
+    try eligibility.note(out, names[0..sites.len]);
+}
+
 /// A package's `c.h` that includes a system header, `include`, the machine has none of for
 /// the target.
 pub const Headerless = struct { header: *const c_header.Header, include: []const u8 };
@@ -146,10 +156,10 @@ pub const LeftOut = struct {
     pub const Module = struct { name: []const u8, why: union(enum) { include: []const u8, imports: []const u8 } };
 };
 
-pub fn headerless(arena: Allocator, units: []checker.Unit, skipped: []const Headerless) !LeftOut {
+pub fn headerless(arena: Allocator, units: []checker.Unit, packages: package.PackageRows, skipped: []const Headerless) !LeftOut {
     if (skipped.len == 0) return .{ .units = units, .modules = &.{} };
     var out: std.ArrayList(LeftOut.Module) = .empty;
-    const modules = try @import("../checker/tables.zig").Modules.of(arena, &.{}, units);
+    const modules = try @import("../checker/tables.zig").Modules.of(arena, &.{}, units, packages);
     const left = try arena.alloc(bool, modules.paths.len);
     @memset(left, false);
     for (units) |unit| for (skipped) |s| if (unit.c == s.header) {
@@ -897,10 +907,10 @@ const slow_tests = struct {
             };
             const m = d.module.?;
             const entry: Entry = if (case.library) .library else .program;
-            try (try Eligibility.of(arena, m, entry, false)).note(&out.writer);
+            try writeIoNote(&out.writer, try Eligibility.of(arena, m, entry, false), d.packages);
             try std.testing.expectEqualStrings("", out.written());
             const eligible = try Eligibility.of(arena, m, entry, true);
-            try eligible.note(&out.writer);
+            try writeIoNote(&out.writer, eligible, d.packages);
             if (case.witness) |witness| {
                 try std.testing.expectEqual(.threaded, std.meta.activeTag(eligible));
                 const expect = try std.fmt.allocPrint(arena, "`{s}`", .{witness});

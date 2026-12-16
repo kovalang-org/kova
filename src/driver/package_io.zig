@@ -69,23 +69,23 @@ pub const ReadUnits = struct {
 
 /// Every file is lexed first: a type declared with the name of a habit, as `Option`, is
 /// read as that type in each file, so its declaration's error is the only one.
-pub fn readUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8, of_std: bool) !ReadUnits {
-    return readIndexedUnits(arena, io, dir, files, replaced, rewrite, internals, of_std, null);
+pub fn readUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, packages: *package.PackageRows, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8, of_std: bool) !ReadUnits {
+    return readIndexedUnits(arena, io, dir, files, packages, replaced, rewrite, internals, of_std, null);
 }
 
-pub fn readIndexedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8, of_std: bool, spans: ?*Spans) !ReadUnits {
+pub fn readIndexedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, packages: *package.PackageRows, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8, of_std: bool, spans: ?*Spans) !ReadUnits {
     const units = try arena.alloc(checker.Unit, files.len);
     const lexed = try arena.alloc(lexer.Lexed, files.len);
     var declared: parser.Habits = .empty;
     for (files, units, lexed) |f, *unit, *l| {
-        unit.* = try readUnit(arena, io, dir, f, replaced, rewrite, internals, of_std);
+        unit.* = try readUnit(arena, io, dir, f, packages, replaced, rewrite, internals, of_std);
         l.* = if (spans) |s| try s.lex(arena, io, dir, f.read, unit.src) else try lexer.tokenize(arena, unit.src.text);
         if (!of_std) declared.setUnion(parser.declaredHabits(unit.src.text, l.tokens));
     }
     return .{ .units = units, .lexed = lexed, .declared = declared };
 }
 
-fn readUnit(arena: Allocator, io: Io, dir: Io.Dir, f: package.File, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8, of_std: bool) !checker.Unit {
+fn readUnit(arena: Allocator, io: Io, dir: Io.Dir, f: package.File, packages: *package.PackageRows, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8, of_std: bool) !checker.Unit {
     const src = try arena.create(diag.Source);
     const overlay = replacement(replaced, f.path);
     const text = (if (overlay) |r| r.text else null) orelse (if (rewrite) |r| r.writes.get(f.path) else null) orelse
@@ -93,7 +93,7 @@ fn readUnit(arena: Allocator, io: Io, dir: Io.Dir, f: package.File, replaced: []
     src.* = try .init(arena, f.path, text);
     src.module = f.module;
     src.root = f.root;
-    src.package = f.package;
+    src.package = if (f.package) |p| try packages.intern(arena, p) else null;
     if (f.label_len != 0) src.package_path = f.path[f.label_len..];
     src.in_std = of_std;
     src.cast_probe = if (overlay) |r| r.cast_probe else null;
@@ -113,7 +113,7 @@ pub const SelectedRoots = struct {
 
 /// Read only selected modules and their transitive imports, keeping the original file order.
 /// Test helpers are in scope in the modules with selected tests, not in imported modules.
-pub fn readSelectedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, roots: SelectedRoots, layout: *package.Layout, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8) !ReadUnits {
+pub fn readSelectedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const package.File, packages: *package.PackageRows, roots: SelectedRoots, layout: *package.Layout, replaced: []const Replaced, rewrite: ?*const RewriteProbe, internals: []const []const u8) !ReadUnits {
     const selection = roots.tests;
     const Module = struct { first: usize, end: usize, with_tests: bool, has_tests: bool, own: bool, seen: bool = false };
     var modules: std.StringHashMapUnmanaged(Module) = .empty;
@@ -160,7 +160,7 @@ pub fn readSelectedUnits(arena: Allocator, io: Io, dir: Io.Dir, files: []const p
         for (module.first..module.end) |i| {
             const f = files[i];
             if (!module.with_tests and targets.isTest(f.path)) continue;
-            const u = try readUnit(arena, io, dir, f, replaced, rewrite, internals, false);
+            const u = try readUnit(arena, io, dir, f, packages, replaced, rewrite, internals, false);
             @constCast(u.src).partial_module = selection != null or (module.has_tests and !module.with_tests);
             // A projected test file has a different set of names and import uses.
             const whole = selection == null or !targets.isTest(f.path) or (selection.?.name == null and selection.?.scope.includes(f.path));
@@ -758,7 +758,7 @@ pub fn writeRewrite(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, sub
 
 /// Whether `src` is a file of a dependency.
 pub fn isDep(src: *const diag.Source) bool {
-    return if (src.package) |p| p.dep else false;
+    return src.inDependency();
 }
 
 /// A build's temporary directory (`Temp`), in `$TMPDIR`.

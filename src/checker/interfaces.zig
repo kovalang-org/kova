@@ -1511,7 +1511,7 @@ pub fn typeParams(arena: Allocator, diags: *diag.List, types: *Types, type_by_na
         if (twice) {
             try report(diags, src, name.start, "duplicate-type-parameter", try diags.print("`{s}` is already a type parameter here", .{name.text}), "give each type parameter its own name");
         } else if (!src.in_std and (isBuiltinName(name.text) or @import("written_types.zig").isPointerName(name.text))) {
-            try builtinName(diags, src, name, "type parameter");
+            try builtinName(diags, src, types.packages.get(src.package), name, "type parameter");
         } else if (typeIndex(type_by_name, file, name.text)) |i| {
             const t = types.typeAt(i).*;
             try report(diags, src, name.start, "shadowing", try diags.print("`{s}` is the name of {s}, at {s}:{d}", .{ name.text, t.kind(), t.src.name, t.line }), "choose another name for the type parameter: a name means one thing throughout a module");
@@ -2544,7 +2544,7 @@ pub fn threadFix(diags: *diag.List, ts: *const Types, b: Types.ThreadBound, read
             const i = h.holder.base().namedIndex().?;
             const d = infoAt(types, i).decl(i);
             const holder = infoAt(types, d).*;
-            const theirs = if (holder.src.package) |pkg| (if (pkg.dep) try diags.print(" (the word goes in package `{s}`)", .{pkg.name}) else "") else "";
+            const theirs = if (ts.packages.get(holder.src.package)) |pkg| (if (pkg.dep) try diags.print(" (the word goes in package `{s}`)", .{pkg.name}) else "") else "";
             // The line as written, an enum's too, with what it implements already.
             break :blk diags.print("if the C library allows one `{s}` on different threads, one at a time, say so on its line: `{s}`{s}; if it doesn't, keep the value in this task, and send it work on a `std::Channel`", .{ spelledIn(reader, holder.src, holder.name), try implementsLine(diags, types, d, "std::AnyThread"), theirs });
         },

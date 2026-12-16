@@ -300,7 +300,7 @@ pub const Graph = struct {
         } else {
             h.update("D");
             h.update(if (info.src.in_std) "std:" else "pkg:");
-            if (info.src.package) |p| {
+            if (g.table.list.packages.get(info.src.package)) |p| {
                 h.update(p.name);
                 h.update("@");
                 h.update(p.version);
@@ -420,7 +420,8 @@ const Walker = struct {
             try w.walk([]const u8, v.module);
             try w.walk([]const u8, v.name);
             w.h.update(&.{@intFromBool(v.package != null)});
-            if (v.package) |p| {
+            if (v.package) |id| {
+                const p = w.g.?.table.list.packages.get(id).?;
                 try w.walk([]const u8, p.name);
                 try w.walk([]const u8, p.version);
                 // A typed local may need to import a return type's module
@@ -1602,7 +1603,7 @@ pub fn build(arena: Allocator, table: *const Table, units: []const Unit, files: 
         }
         var prefix = common;
         prefix.add(if (src.in_std) "std" else "package");
-        if (src.package) |p| {
+        if (table.list.packages.get(src.package)) |p| {
             prefix.add(p.name);
             prefix.add(p.version);
             // Only direct dependencies can supply a typed local's import.
