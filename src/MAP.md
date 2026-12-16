@@ -377,6 +377,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`macho_object.zig`](native/macho_object.zig) — Reader for the arm64 Mach-O relocatable files (`MH_OBJECT`) in a macOS install's archives, as Zig's Clang writes them: file-format numbers stop here, and the binder sees Objects.
 - [`macho_relocatable.zig`](native/macho_relocatable.zig) — Mach-O relocatable object (`MH_OBJECT`) writer for selected arm64 code, not a linker: Apple's `ld` links it with the runtime's and `std`'s archives and `libSystem`.
 - [`merge_strings.zig`](native/merge_strings.zig) — Liveness and offset translation for a read-only sequence of terminated strings.
+- [`placement_receipt.zig`](native/placement_receipt.zig) — Observe-only rows of a written link before its writer: each binding's archive pulls, then where every section lands and what every fixup binds.
 - [`report.zig`](native/report.zig) — Native build declines and program fault reporting for cases.
 - [`runtime_index.zig`](native/runtime_index.zig) — The static link specialized to the installed runtime's first archive member.
 - [`static_bind.zig`](native/static_bind.zig) — Static file binding, with no object-format records or process addresses.

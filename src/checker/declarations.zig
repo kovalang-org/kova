@@ -2744,25 +2744,43 @@ pub fn checkAndPublishBody(
     defer body_scratch.reset(1024 * 1024);
     const scratch = body_scratch.allocator();
     const hashes = @import("../result_hashes.zig");
+    // Why a body with a summary store isn't looked up, for the receipt.
+    var refused: []const u8 = "";
     const cache = if (hashes.active) |state| eligible: {
         const db = state.cache orelse break :eligible null;
         // Only images key deferred library bodies. Generated source has a
         // temporary file scope; templates need the tree for substitution.
         if (file.src.in_std) {
-            if (!db.emit or sig == null) break :eligible null;
+            if (!db.emit or sig == null) {
+                refused = "std-check";
+                break :eligible null;
+            }
             // A deferred c:: path can register a constant for the C compiler's
             // assertions. It must run before linking, not on a fragment miss
             // in a private workspace. Package spans already exclude these.
             if (pending != null and file.c != null) for (file.qualified) |q| {
-                if (q.at > pending.?.open and q.at < close and std.mem.eql(u8, q.module, "c")) break :eligible null;
+                if (q.at > pending.?.open and q.at < close and std.mem.eql(u8, q.module, "c")) {
+                    refused = "c-path";
+                    break :eligible null;
+                }
             };
-        } else if (diags == table.list.diags) break :eligible null;
+        } else if (diags == table.list.diags) {
+            refused = "shared-diagnostics";
+            break :eligible null;
+        }
         if (sig) |s| {
-            if (s.written or s.type_params.len != 0 or s.pair != null) break :eligible null;
-            if (table.export_facts and (s.operator != null or s.c_call_mark != null)) break :eligible null;
+            if (s.written or s.type_params.len != 0 or s.pair != null) {
+                refused = if (s.written) "written" else if (s.pair != null) "pair" else "template";
+                break :eligible null;
+            }
+            if (table.export_facts and (s.operator != null or s.c_call_mark != null)) {
+                refused = "exported-facts";
+                break :eligible null;
+            }
         }
         break :eligible db;
     } else null;
+    if (refused.len != 0) if (table.receipt) |l| try l.cache(table, root, "lookup", "", refused);
     var source: @import("body_replay.zig").Source = .{ .pending = pending, .root = root, .file = file, .start = start, .end = end, .close = close, .params = params, .stmts = stmts, .test_io = test_io, .header = header };
     if (cache) |db| if (try db.lookup(source)) |hit| {
         if (table.receipt) |l| try l.status(table, root, null, .summary);

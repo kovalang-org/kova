@@ -281,6 +281,7 @@ pub fn watchReads(s: *State, id: Subject, phase: []const u8) !?*Scope {
     // nested visit must still suspend the caller's observation while it uses
     // another body's inputs.
     if ((s.summaries_only and (body.replayed or !body.publishable)) or !s.sampled(id, body)) {
+        if (g.table.receipt != null) try noteContainment(k, id, phase, if (s.sampled(id, body)) "unneeded" else "not-sampled");
         const previous = C.Reads.current orelse return null;
         const paused = try g.arena.create(Scope);
         paused.* = .{ .s = s, .id = id, .phase = phase, .previous = previous, .hook = undefined };
@@ -309,6 +310,17 @@ pub fn watchReads(s: *State, id: Subject, phase: []const u8) !?*Scope {
     if (C.Reads.cross_check) scope.hook.eager = try eagerSet(k, if (s.no_roots) &.{} else body.roots);
     C.Reads.current = &scope.hook;
     return scope;
+}
+
+/// A containment decision for the checked-body receipt.
+fn noteContainment(k: *const fp.Keys, id: Subject, phase: []const u8, outcome: []const u8) !void {
+    const l = k.graph.table.receipt orelse return;
+    const root: C.facts.BodyKey.Root = switch (id) {
+        .function => |i| .{ .ordinal = @intCast(i) },
+        .test_body => |i| .{ .ordinal = @intCast(i), .test_ = true },
+        .recipe => return,
+    };
+    try l.cache(k.graph.table, root, "contain", phase, outcome);
 }
 
 /// Debug containment uses a separate walk, marking on pop, for every scope.
@@ -360,6 +372,7 @@ pub const Scope = struct {
         const s = w.s;
         const k = &s.keys.?;
         w.reject();
+        if (!w.diagnosed_body) try noteContainment(k, w.id, w.phase, "diagnosed");
         w.diagnosed_body = true;
         if (s.audit and s.dumping and !s.prefix_diff) {
             const probe = w.id.get(k).key;
@@ -379,6 +392,10 @@ pub const Scope = struct {
         w.s.reads += w.hook.count;
         // Only the diagnostic result includes the whole pass-1 table.
         if (!w.diagnosed_body) w.missed += w.diagnostic_only;
+        // An observation that can't be recorded leaves the receipt incomplete.
+        noteContainment(&w.s.keys.?, w.id, w.phase, if (w.missed == 0) "inside" else "outside") catch if (w.s.keys.?.graph.table.receipt) |l| {
+            l.cache_failed = true;
+        };
         if (w.missed == 0) return;
         const s = w.s;
         const body = w.id.get(&s.keys.?);

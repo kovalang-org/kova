@@ -1,4 +1,4 @@
-//! Adapter for the pre-opt graph/index fixture. The graph itself does not know
+//! Adapter for the core graph row fixture. The graph itself does not know
 //! the wire format or own ABI/checked tables. Only ABI rows are opaque here.
 
 import std
@@ -1181,7 +1181,7 @@ pub fn replay_graph_rows(source: String, target: String, io: std::Io) !ReplayErr
     if header.error != null {
         return ReplayError.Io{ cause: header.error }
     }
-    if word != [67, 71, 73, 49] {
+    if word != [67, 71, 73, 50] {
         return ReplayError.InvalidFixture
     }
     let magic: !std::IoError = output->write(word, io)
@@ -1209,7 +1209,7 @@ pub fn replay_graph_rows(source: String, target: String, io: std::Io) !ReplayErr
             }
             return
         }
-        if count < 12 || u64(count) > size - offset {
+        if count < 16 || u64(count) > size - offset {
             return ReplayError.InvalidFixture
         }
         if frame.len() < count {
@@ -1223,9 +1223,22 @@ pub fn replay_graph_rows(source: String, target: String, io: std::Io) !ReplayErr
         var r = Reader{ .. }
         let lane: u32 = r->word(frame[0..<count])
         let ordinal: u32 = r->word(frame[0..<count])
+        let kind: u32 = r->word(frame[0..<count])
         let graph_size = usize(r->word(frame[0..<count]))
-        if graph_size > count - r.at {
+        if graph_size > count - r.at || kind > 2 {
             return ReplayError.InvalidFixture
+        }
+        if kind != 0 {
+            // Later stages and row values pass through: this replay
+            // verifies and indexes pre-opt graphs only.
+            out->word(u32(count))
+            out.bytes->append(frame[0..<count])
+            let copied: !std::IoError = output->write(out.bytes[0..<out.bytes.len()], io)
+            if copied.error != null {
+                return ReplayError.Io{ cause: copied.error }
+            }
+            reset_column(mut out.bytes, 1)
+            continue
         }
         f->read(frame[r.at..<(r.at + graph_size)])
         let verified: !Fault = f.g.verify_local(
@@ -1241,8 +1254,9 @@ pub fn replay_graph_rows(source: String, target: String, io: std::Io) !ReplayErr
         out->word(lane)
         out->word(ordinal)
         out->word(0)
+        out->word(0)
         out->graph(f.g, f.payloads, f)
-        out->patch(12, out.bytes.len() - 16)
+        out->patch(16, out.bytes.len() - 20)
         out->index_rows(f.ix)
         out->patch(0, out.bytes.len() - 4)
         let wrote: !std::IoError = output->write(out.bytes[0..<out.bytes.len()], io)
@@ -1279,7 +1293,7 @@ pub fn compare_frame(
     ix: Index,
 ) FrameComparison {
     var out = FrameComparison{ .. }
-    if rows.len() < 4 || rows[0..<4] != [67, 71, 73, 49] {
+    if rows.len() < 4 || rows[0..<4] != [67, 71, 73, 50] {
         panic("not a core graph fixture")
     }
     var r = Reader{ at: 4 }
@@ -1291,7 +1305,8 @@ pub fn compare_frame(
         let start: usize = r.at
         let frame: []u8 = r->take(rows, count)
         var head = Reader{ .. }
-        if head->word(frame) != lane || head->word(frame) != ordinal {
+        // Only a pre-opt frame (kind 0) carries a graph with its index.
+        if head->word(frame) != lane || head->word(frame) != ordinal || head->word(frame) != 0 {
             continue
         }
         out.found = true
@@ -1305,8 +1320,9 @@ pub fn compare_frame(
         w->word(lane)
         w->word(ordinal)
         w->word(0)
+        w->word(0)
         w->graph(g, payloads, f)
-        w->patch(12, w.bytes.len() - 16)
+        w->patch(16, w.bytes.len() - 20)
         w->index_rows(ix)
         w->patch(0, w.bytes.len() - 4)
         let recorded: []u8 = rows[(start - 4)..<(start + count)]

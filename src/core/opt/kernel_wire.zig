@@ -2,6 +2,7 @@
 //! Node rows separate references the kernel rewrites from immutable metadata.
 const std = @import("std");
 const G = @import("../graph.zig");
+const Name = @import("../../image/image.zig").Name;
 const A = std.mem.Allocator;
 
 pub const magic: u32 = 0x31474b53; // SKG1
@@ -48,6 +49,13 @@ pub const Tape = struct {
         try enc.walk(v);
     }
 
+    /// `flat`, with link names as their scope and spelling alone: a row
+    /// another implementation writes byte for byte (`graph_receipt.zig`).
+    pub fn neutral(t: *Tape, v: anytype) A.Error!void {
+        var enc: Encode = .{ .a = t.a, .meta = &t.bytes, .flat = true, .names = true };
+        try enc.walk(v);
+    }
+
     pub fn patch(t: *Tape, at: usize, x: usize) void {
         std.mem.writeInt(u32, t.bytes.items[at..][0..4], @intCast(x), .little);
     }
@@ -88,6 +96,8 @@ const Encode = struct {
     a: A,
     meta: *std.ArrayList(u8),
     flat: bool = false,
+    /// A link name as its scope and spelling, without the hash.
+    names: bool = false,
     vs: [4]u32 = undefined,
     bs: [2]u32 = undefined,
     nv: u8 = 0,
@@ -107,6 +117,10 @@ const Encode = struct {
             try e.word(0);
             inline for (@typeInfo(T).@"struct".field_names) |field| try e.walk(@field(x, field));
             std.mem.writeInt(u32, e.meta.items[at..][0..4], @intCast(e.meta.items.len - at - 4), .little);
+        } else if (T == Name and e.names) {
+            // Its hash is this compiler's, worked out from the spelling.
+            try e.walk(x.scope);
+            try e.walk(@as([]const u8, x.spelling));
         } else if (T == G.Leaves and e.flat) {
             // Only the live lanes are initialized.
             try e.walk(x.size);

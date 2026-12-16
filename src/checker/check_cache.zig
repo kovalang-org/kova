@@ -161,20 +161,35 @@ pub const Cache = struct {
         return if (old.publishable) w.record(.summary, c.domain(old.key)) else null;
     }
 
+    /// A decision for the checked-body receipt, keyed by the body's root.
+    fn note(c: *Cache, root: Root, step: []const u8, outcome: []const u8) !void {
+        const table = c.keys.graph.table;
+        if (table.receipt) |l| try l.cache(table, root, step, "", outcome);
+    }
+
     pub fn lookup(c: *Cache, source: bodies.Source) !?BodyResult {
         if (c.store.verify) {
             if (c.world) |w| try c.expect(w, source);
+            try c.note(source.root, "lookup", "verify");
             return null;
         }
-        const at: World.Record = if (c.world) |w| c.found(w, source.root) orelse return null else .{ .bytes = c.read(source.root, &.{}) orelse return null, .key = undefined };
+        const found_at: ?World.Record = if (c.world) |w| c.found(w, source.root) else if (c.read(source.root, &.{})) |bytes| .{ .bytes = bytes, .key = undefined } else null;
+        const at = found_at orelse {
+            try c.note(source.root, "lookup", "miss");
+            return null;
+        };
         const bytes = at.bytes;
         // A result carried from another world is written again in this one's positions.
         const carried = if (c.world) |w| !w.exact else false;
         var d: Decoder = .{ .c = c, .bytes = bytes, .file = source.file, .start = bytes.ptr, .out = if (carried) try c.temporary.allocator().dupe(u8, bytes) else null };
         const hit = d.decode(source) catch |err| switch (err) {
-            error.Uncacheable => return null,
+            error.Uncacheable => {
+                try c.note(source.root, "lookup", "uncacheable");
+                return null;
+            },
             error.OutOfMemory => return error.OutOfMemory,
         };
+        try c.note(source.root, "lookup", if (carried) (if (d.moved) "carried-moved" else "carried") else "hit");
         if (d.out) |out| {
             const entry: Entry = .{ .root = source.root, .src = source.file.src, .start = source.start, .end = source.close, .len = 0 };
             // No position moved and the new world reads the old block: an alias.
@@ -210,8 +225,12 @@ pub const Cache = struct {
         // An image summary's events come from the specialization walk, later.
         const later = c.emit;
         var encoder: Encoder = .{ .c = c, .scratch = scratch, .from = from, .out = &c.values };
-        if (clean and c.body(root).publishable) encoder.encode(file, start, result, values) catch |err| switch (err) {
-            error.Uncacheable => c.values.shrinkRetainingCapacity(from),
+        var refused: []const u8 = if (!clean) "diagnosed" else if (!c.body(root).publishable) "unpublishable" else "";
+        if (refused.len == 0) encoder.encode(file, start, result, values) catch |err| switch (err) {
+            error.Uncacheable => {
+                c.values.shrinkRetainingCapacity(from);
+                refused = "uncacheable";
+            },
             error.OutOfMemory => return error.OutOfMemory,
         };
         const bytes = c.values.items[from..];
@@ -223,8 +242,10 @@ pub const Cache = struct {
         const stored = hit and (if (c.world) |w| w.exact else true);
         if (stored or bytes.len == 0 or bytes.len > store.max_value) {
             c.values.shrinkRetainingCapacity(from);
+            try c.note(root, "record", if (stored) "verified" else if (refused.len != 0) refused else if (bytes.len == 0) "empty" else "oversized");
             return;
         }
+        try c.note(root, "record", if (later) "awaiting-events" else "pending");
         const tmp = c.temporary.allocator();
         if (later) try c.waiting.put(tmp, root, @intCast(c.pending.items.len));
         try c.pending.append(tmp, .{ .root = root, .src = file.src, .start = start, .end = end, .len = @intCast(bytes.len), .events = if (later) null else .{ 0, 0 }, .later = later });
@@ -272,6 +293,13 @@ pub const Cache = struct {
         return c.joined.items;
     }
 
+    /// `publish` can't fail; a receipt that can't take a row says so.
+    fn published(c: *Cache, root: Root, outcome: []const u8) void {
+        c.note(root, "publish", outcome) catch if (c.keys.graph.table.receipt) |l| {
+            l.cache_failed = true;
+        };
+    }
+
     /// Wait for specialization's containment scopes and late diagnostics.
     pub fn publish(c: *Cache, diags: []const diag.Diagnostic) void {
         var read_at: usize = 0;
@@ -281,15 +309,27 @@ pub const Cache = struct {
             if (e.later and c.store.verify) {
                 // As `record` checks a summary whose events it has.
                 const hit = c.read(e.root, joined orelse &.{}) != null;
-                if (hit and (if (c.world) |w| w.exact else true)) continue;
+                if (hit and (if (c.world) |w| w.exact else true)) {
+                    c.published(e.root, "verified");
+                    continue;
+                }
             }
-            const bytes = joined orelse continue;
+            const bytes = joined orelse {
+                c.published(e.root, "no-events");
+                continue;
+            };
             const b = c.body(e.root);
-            if (!b.publishable) continue;
+            if (!b.publishable) {
+                c.published(e.root, "unpublishable");
+                continue;
+            }
             if (diags.len != 0) {
                 const first = e.src.lineCol(e.start).line;
                 const last = e.src.lineCol(e.end).line;
-                for (diags) |d| if (d.line >= first and d.line <= last and std.mem.eql(u8, d.file, e.src.name)) continue :outer;
+                for (diags) |d| if (d.line >= first and d.line <= last and std.mem.eql(u8, d.file, e.src.name)) {
+                    c.published(e.root, "diagnosed");
+                    continue :outer;
+                };
             }
             if (c.world) |w| {
                 const local = of(c.local, e.root);
@@ -297,6 +337,7 @@ pub const Cache = struct {
                 // An audit records each fine key's local body for the next change.
                 if (c.audit and local != b) w.alias(b.key, local.key) catch return;
             } else c.store.stage(c.keyOf(e.root), bytes);
+            c.published(e.root, if (e.stored != null) "aliased" else "written");
         }
         if (!c.emit and c.world == null) c.store.flush();
     }

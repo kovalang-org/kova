@@ -3,6 +3,7 @@ const std = @import("std");
 const C = @import("../checked.zig");
 const P = @import("../core/plan.zig");
 const Lane = @import("../core/graph_receipt.zig").Lane;
+const Raw = @import("../core/graph_receipt.zig").RawRows;
 const Keys = @import("../checker/body_receipt.zig").CoreKeys;
 const A = std.mem.Allocator;
 
@@ -14,24 +15,34 @@ pub fn header(l: *Lane, p: *const P.Plan, target: anytype, action: anytype, rout
         &l.d.keys.snapshot,         p.convention, p.trace, p.checks, p.sanitizer,
         &l.hash(p.optimise, types),
     });
-    for (l.d.constants.items) |h| l.event("plan-constant", h);
+    l.neutral(Raw.lane_ordinal, p.optimise);
+    for (l.d.constants.items) |c| {
+        const ordinal = l.rows;
+        l.event("plan-constant", c[0]);
+        if (l.d.raw) |raw| raw.bytes(l.number, ordinal, c[1]) catch {
+            raw.failed = true;
+        };
+    }
     l.d.constants.clearRetainingCapacity();
     for (p.roots, 0..) |i, n| l.event("root", .{ n, p.index.get(i) });
     for (p.entries.items, 0..) |e, i| {
         const variant: []const u8 = if (e.handoff) |h| @tagName(h) else "base";
         const key = function(l, p, e.function);
         try l.register(e.name, key, variant);
+        const ordinal = l.rows;
+        const row = .{ e.shape, e.handoff, e.covered, e.summary != null, e.result_home, e.dev_operator, e.calls, e.referenced };
         try l.row("entry");
         try w.print("{d}\t", .{i});
         try l.writeBody(e.name, w);
-        try w.print("\t{x}\n", .{&l.hash(.{ e.shape, e.handoff, e.covered, e.summary != null, e.result_home, e.dev_operator, e.calls, e.referenced }, types)});
+        try w.print("\t{x}\n", .{&l.hash(row, types)});
+        l.neutral(ordinal, row);
     }
     for (p.call_edges.items) |e| l.event("edge", .{ e[0], e[1] });
     for (p.closures.items, 0..) |c, i| {
         try l.register(c.name, try closure(l, p, i), "base");
         l.event("closure", .{ i, c.name });
     }
-    for (p.imports.items, 0..) |r, i| l.event("import", .{ i, r.name, l.hash(r.shape, types) });
+    for (p.imports.items, 0..) |r, i| l.digestEvent("import", .{ i, r.name }, r.shape, types);
     for (p.exports.items, 0..) |r, i| {
         try l.register(r.name, function(l, p, r.function), "c-export");
         l.event("export", .{ i, r.name });
@@ -41,7 +52,7 @@ pub fn header(l: *Lane, p: *const P.Plan, target: anytype, action: anytype, rout
             const variant = try std.fmt.allocPrint(l.a, "c-callback:{d}", .{i});
             try l.register(r.name, function(l, p, r.target.kova.function), variant);
         }
-        l.event("callback", .{ i, r.name, l.hash(r.proto, types) });
+        l.digestEvent("callback", .{ i, r.name }, r.proto, types);
     }
     for (p.passes.items, 0..) |r, i| {
         const variant = try std.fmt.allocPrint(l.a, "outline:{d}", .{@backingInt(r.facts.site)});
@@ -49,7 +60,7 @@ pub fn header(l: *Lane, p: *const P.Plan, target: anytype, action: anytype, rout
         l.event("outline", .{ i, r.name });
     }
     for (p.discovery_recipes.keys()) |r| l.event("recipe", r);
-    for (p.key_recipes.items) |r| l.event("key-recipe", .{ r.name, l.hash(r.ty, types) });
+    for (p.key_recipes.items) |r| l.digestEvent("key-recipe", .{r.name}, r.ty, types);
     for (p.clone_recipes.items) |r| l.event("clone-recipe", r.name);
     for (p.display_entries.items) |r| l.event("display-recipe", r.name);
     for (p.visits.items) |r| l.event("visit-recipe", r);
@@ -59,16 +70,16 @@ pub fn header(l: *Lane, p: *const P.Plan, target: anytype, action: anytype, rout
         const Saved = @import("../core/task_record.zig").Saved;
         const OccId = @import("../checked.zig").facts.OccId;
         const publication: ?struct { OccId, []const Saved, []const u32 } = if (r.publication) |v| .{ v.statement, v.bindings, v.slots } else null;
-        l.event("task-recipe", .{ r.names, r.occurrence.site, l.hash(.{ r.args, r.result, r.error_tag, publication, r.bytes }, types) });
+        l.digestEvent("task-recipe", .{ r.names, r.occurrence.site }, .{ r.args, r.result, r.error_tag, publication, r.bytes }, types);
         for (std.enums.values(@import("../core/task_record.zig").Callback), r.names) |role, name| {
             const variant = try std.fmt.allocPrint(l.a, "task:{d}:{t}", .{ @backingInt(r.occurrence.site), role });
             try l.register(name, key, variant);
         }
     }
     for (p.witness_tables.items) |r| {
-        l.event("witness-recipe", .{ r.name, r.display, l.hash(r.bases, types) });
+        l.digestEvent("witness-recipe", .{ r.name, r.display }, r.bases, types);
         for (r.methods, 0..) |m, i| if (m) |method| {
-            l.event("witness-method", .{ i, method.target, l.hash(.{ method.receiver, method.shape, method.receiver_index }, types) });
+            l.digestEvent("witness-method", .{ i, method.target }, .{ method.receiver, method.shape, method.receiver_index }, types);
         } else l.event("witness-method", .{i});
     }
 }
@@ -90,5 +101,5 @@ fn closure(l: *Lane, p: *const P.Plan, i: usize) A.Error!?Keys.Key {
 }
 
 pub fn gap(l: *Lane, g: P.Gap, types: C.Decls) void {
-    l.event("gap", .{ g.entry, g.reason, g.occurrence, l.hash(.{ g.record, g.at }, types) });
+    l.digestEvent("gap", .{ g.entry, g.reason, g.occurrence }, .{ g.record, g.at }, types);
 }

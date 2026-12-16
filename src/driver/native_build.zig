@@ -628,6 +628,25 @@ fn layoutSeeded(a: Allocator, env: *const std.process.Environ.Map, report: *Io.W
 
 // Callers can release `a` before reporting a decline; return only static reasons here.
 pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Environ.Map, report: *Io.Writer, machine: native_target.Machine, fragments: []const @import("../image/image.zig").Fragment, name: []const u8, release: bool, backend: @import("../precompiled.zig").IoBackend, checked_heap: bool, symbols: bool, storage: static_link.Storage) !NativeBuild {
+    if (@import("../seam_wire.zig").active) |sink| return linkRecorded(a, io, env, report, machine, fragments, name, release, backend, checked_heap, symbols, storage, sink);
+    return linkNative(a, io, env, report, machine, fragments, name, release, backend, checked_heap, symbols, storage);
+}
+
+/// The link, with its archive pulls and placement written beside its link fixture.
+noinline fn linkRecorded(a: Allocator, io: Io, env: *const std.process.Environ.Map, report: *Io.Writer, machine: native_target.Machine, fragments: []const @import("../image/image.zig").Fragment, name: []const u8, release: bool, backend: @import("../precompiled.zig").IoBackend, checked_heap: bool, symbols: bool, storage: static_link.Storage, sink: *@import("../seam_wire.zig").Sink) !NativeBuild {
+    const placement = @import("../native/placement_receipt.zig");
+    const index = sink.link;
+    var rows: placement.Rows = .init(@import("../arena_backing.zig").allocator);
+    defer rows.out.deinit();
+    placement.active = &rows;
+    defer placement.active = null;
+    const result = try linkNative(a, io, env, report, machine, fragments, name, release, backend, checked_heap, symbols, storage);
+    // Only a link that reached its writer has a fixture to sit beside.
+    if (sink.link != index) rows.save(sink.*, index);
+    return result;
+}
+
+fn linkNative(a: Allocator, io: Io, env: *const std.process.Environ.Map, report: *Io.Writer, machine: native_target.Machine, fragments: []const @import("../image/image.zig").Fragment, name: []const u8, release: bool, backend: @import("../precompiled.zig").IoBackend, checked_heap: bool, symbols: bool, storage: static_link.Storage) !NativeBuild {
     const exe = try std.process.executablePathAlloc(io, a);
     const bin = std.fs.path.dirname(exe) orelse return .{ .declined = .{ .text = "cannot locate the installed runtime" } };
     const mode: @import("../precompiled.zig").Runtime = if (release) .release else .dev;

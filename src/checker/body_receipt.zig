@@ -123,7 +123,7 @@ pub const Dump = struct {
     pub fn write(d: *Dump, io: std.Io, path: []const u8) !void {
         var out: Writer.Allocating = .init(d.a);
         const w = &out.writer;
-        try w.writeAll("checked-bodies\t2\n");
+        try w.writeAll("checked-bodies\t3\n");
         for (d.lanes.items, 0..) |lane, i| {
             const keys = try d.a.dupe([]const u8, lane.rows.keys());
             std.mem.sort([]const u8, keys, {}, less);
@@ -151,6 +151,13 @@ pub const Dump = struct {
                 try writeDigest(w, event.hash);
                 try w.writeByte('\n');
             }
+            if (lane.cache_failed) return error.OutOfMemory;
+            if (lane.cache_world) |world| try w.print("world\t{d}\t{s}\n", .{ i, world });
+            for (lane.cache_events.items, 0..) |event, seq| {
+                try w.print("cache\t{d}\t{d}\t", .{ i, seq });
+                if (event.key) |key| try w.writeAll(key) else if (lane.origins.get(@bitCast(event.root))) |o| try w.writeAll(try o.key(d.a, null)) else try w.writeAll("-\t-\t0\t0\t-\t-");
+                try w.print("\t{s}{s}{s}\t{s}\n", .{ event.step, if (event.phase.len != 0) ":" else "", event.phase, event.outcome });
+            }
         }
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
     }
@@ -173,6 +180,14 @@ pub const Lane = struct {
     unkeyed: usize = 0,
     admissions: std.ArrayList(Expected) = .empty,
     events: std.ArrayList(Event) = .empty,
+    /// The summary store's package world (`exact`, `carried`, `new`), or
+    /// `store` without one; null if this check has no summary store.
+    cache_world: ?[]const u8 = null,
+    /// Summary-store and containment decisions in the order they're made.
+    /// Keys are resolved when written: a decision never adds a body row.
+    cache_events: std.ArrayList(CacheEvent) = .empty,
+    /// A decision made where no error can return was lost: no receipt.
+    cache_failed: bool = false,
     closure_parent: ?Origin = null,
     closure_edits: std.HashMapUnmanaged(F.BodyKey, Digest, EditKey, 80) = .empty,
     origins: std.AutoHashMapUnmanaged(u32, Origin) = .empty,
@@ -270,6 +285,24 @@ pub const Lane = struct {
             return o;
         };
         return null;
+    }
+
+    pub const CacheEvent = struct { root: Root, key: ?[]const u8, step: []const u8, phase: []const u8, outcome: []const u8 };
+
+    /// A summary-store or containment decision. The key is the body's own,
+    /// an instance's with its type arguments; without a source origin yet,
+    /// the one the body has when the receipt is written.
+    pub fn cache(l: *Lane, table: *const tables.Table, root: Root, step: []const u8, phase: []const u8, outcome: []const u8) Error!void {
+        const previous = C.Reads.current;
+        C.Reads.current = null;
+        defer C.Reads.current = previous;
+        const key: ?[]const u8 = if (l.origins.get(@bitCast(root))) |o|
+            try o.key(l.a, null)
+        else if (root.test_) null else if (l.instances.get(root.ordinal)) |inst|
+            if (l.origins.get(@bitCast(Root{ .ordinal = @intCast(inst.root) }))) |o| try o.key(l.a, try typeArguments(l.a, table, inst.args)) else null
+        else
+            null;
+        try l.cache_events.append(l.a, .{ .root = root, .key = key, .step = step, .phase = phase, .outcome = outcome });
     }
 
     pub const Admission = enum(usize) { _ };

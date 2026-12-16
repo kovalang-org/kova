@@ -40,6 +40,8 @@ pub const Bound = struct {
     objects: []const Member,
     names: image.NameMap(Slot),
     qualify: *const fn (image.Name) image.Name,
+    /// The archive members loaded, in order: the objects after the direct ones.
+    pulled: []const Candidate = &.{},
 
     pub fn resolve(b: *const Bound, ref: image.Ref) Value {
         const member = &b.objects[ref.fragment];
@@ -72,7 +74,8 @@ fn symbolName(sym: image.Symbol) ?image.Name {
     };
 }
 
-const Candidate = struct { archive: usize, member: usize };
+/// An archive member: the archive's position in the link's list and the member's index key.
+pub const Candidate = struct { archive: usize, member: usize };
 const Cursor = struct { fragment: usize, symbol: usize = 0 };
 const State = struct {
     a: Allocator,
@@ -81,7 +84,8 @@ const State = struct {
     objects: std.ArrayList(Member) = .empty,
     names: image.NameMap(Slot) = .empty,
     groups: std.StringHashMapUnmanaged(void) = .empty,
-    selected: std.AutoHashMapUnmanaged(Candidate, void) = .empty,
+    /// In the order they were pulled.
+    selected: std.AutoArrayHashMapUnmanaged(Candidate, void) = .empty,
     imports: std.ArrayList(Cursor) = .empty,
     /// Room for the per-object tables of the inputs known up front, taken in turn.
     flags: []bool = &.{},
@@ -244,7 +248,9 @@ pub fn bind(a: Allocator, generated: []const image.Fragment, direct: []const inp
         }
     }
     // A missing strong symbol is only an error if its relocation survives GC.
-    return .{ .bound = .{ .objects = state.objects.items, .names = state.names, .qualify = policy.qualify } };
+    const bound: Bound = .{ .objects = state.objects.items, .names = state.names, .qualify = policy.qualify, .pulled = state.selected.keys() };
+    if (@import("placement_receipt.zig").active) |rows| rows.bound(bound, generated.len, direct.len, archives.len);
+    return .{ .bound = bound };
 }
 
 const code: image.Section = .{ .permissions = .code, .bytes = &.{ 0, 0, 0, 0 } };

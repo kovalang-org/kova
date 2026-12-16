@@ -121,11 +121,15 @@ def differences(before: bytes, after: bytes) -> list[str]:
 
 
 
+LANE_ORDINAL = 0xFFFFFFFF
+VERIFIED, GRAPH, VALUE = range(3)
+
+
 def raw_frames(data):
-    """Yield each frame's join key, graph bytes, and ordered index bytes."""
+    """Yield each frame's join key, kind, part bytes (graph or value) and index bytes."""
     data = memoryview(data)
-    if data[:4] != b'CGI1':
-        raise ValueError('missing CGI1 header')
+    if data[:4] != b'CGI2':
+        raise ValueError('missing CGI2 header')
     offset = 4
     while offset + 4 <= len(data):
         size, = unpack_from('<I', data, offset)
@@ -133,43 +137,57 @@ def raw_frames(data):
         if size == 0 and offset == len(data):
             return
         end = offset + size
-        if size < 12 or end > len(data):
+        if size < 16 or end > len(data):
             break
-        lane, ordinal, graph_size = unpack_from('<3I', data, offset)
-        start = offset + 12
-        split = start + graph_size
-        if graph_size == 0 or split >= end:
+        lane, ordinal, kind, part_size = unpack_from('<4I', data, offset)
+        start = offset + 16
+        split = start + part_size
+        if kind > VALUE or split > end or (split < end) != (kind == VERIFIED) or (kind == VERIFIED and not part_size):
             break
-        yield (lane, ordinal), (data[start:split], data[split:end])
+        yield (lane, ordinal), kind, (data[start:split], data[split:end])
         offset = end
-    raise ValueError(f'incomplete CGI1 frame at offset {offset}')
+    raise ValueError(f'incomplete CGI2 frame at offset {offset}')
 
 
 def row_differences(receipt, before, after):
-    """Compare raw bytes and also require complete coverage of pre-opt TSV rows."""
-    expected = [((lane, ordinal), describe(lane, key[:-1]))
-                for lane, (_, _, _, order) in enumerate(read(receipt))
-                for ordinal, (kind, key) in enumerate(order)
-                if kind == 'graph' and key[-1] == 'pre-opt']
-    if not expected:
+    """Compare raw bytes; require a frame for every graph row and the lane headers."""
+    names, need = {}, set()
+    for lane, (_, _, tape, order) in enumerate(read(receipt)):
+        names[lane, LANE_ORDINAL] = (VALUE, f'lane {lane} header')
+        need.add((lane, LANE_ORDINAL))
+        for ordinal, (kind, key) in enumerate(order):
+            if kind == 'graph':
+                names[lane, ordinal] = (VERIFIED if key[-1] == 'pre-opt' else GRAPH,
+                                        f'{describe(lane, key[:-1])} stage {key[-1]}')
+                need.add((lane, ordinal))
+            else:
+                names[lane, ordinal] = (VALUE, f'lane {lane} row {ordinal} {kind}')
+    if not any(kind == VERIFIED for kind, _ in names.values()):
         raise ValueError('no pre-opt graphs in receipt')
-    for want, left, right in zip_longest(expected, raw_frames(before), raw_frames(after)):
-        if want is None or left is None or right is None:
-            raise ValueError('raw frame count does not match pre-opt receipt')
-        row, name = want
-        if left[0] != row or right[0] != row:
-            raise ValueError(f'{name}: expected frame {row}, found {left[0]} and {right[0]}')
-        for section, a, b in zip(('graph', 'index'), left[1], right[1]):
+    seen = set()
+    for left, right in zip_longest(raw_frames(before), raw_frames(after)):
+        if left is None or right is None:
+            raise ValueError(f'raw frame count differs: {"left" if left is None else "right"} ends first')
+        if left[:2] != right[:2]:
+            return [f'frame {left[0]} kind {left[1]} != frame {right[0]} kind {right[1]}']
+        row, kind, sections = left
+        if names.get(row, (None,))[0] != kind or row in seen:
+            raise ValueError(f'frame {row} kind {kind} does not match the receipt')
+        seen.add(row)
+        name = names[row][1]
+        for section, a, b in zip(('graph' if kind != VALUE else 'value', 'index'), sections, right[2]):
             if a != b:
                 first, (x, y) = next((i, pair) for i, pair in enumerate(zip_longest(a, b))
                                       if pair[0] != pair[1])
                 return [f'{name}: {section} byte {first}: {x} != {y}']
+    if missing := sorted(need - seen):
+        raise ValueError(f'no raw frame for {names[missing[0]][1]}')
     return []
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--rows-for', type=Path, metavar='TSV',
-                        help='compare CGI1 row files, keyed by this core graph receipt')
+                        help='compare CGI2 row files, keyed by this core graph receipt')
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path)
     args = parser.parse_args()

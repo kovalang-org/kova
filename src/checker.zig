@@ -813,6 +813,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
             const cache = try arena.create(CheckCache);
             try cache.init(arena, db, &dump.keys.?, options.emit, dump.world, dump.local, dump.carried, dump.audit);
             dump.cache = cache;
+            if (collected.table.receipt) |l| l.cache_world = if (dump.world) |w| w.describe() else "store";
         };
     }
 

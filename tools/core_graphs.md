@@ -18,7 +18,32 @@ The ordered tape records roots and call edges, image entries, constants and reci
 
 ## Replaying graph and index rows
 
-Set `KOVA_INTERNAL_CORE_GRAPH_ROWS` alongside `KOVA_INTERNAL_CORE_GRAPHS` to a second new file. The optional `CGI1` fixture contains one frame for each `pre-opt` graph, before any optimiser edits. The lane and receipt ordinal join the frame to the TSV body key. It includes typed graph rows and payloads, source/effect sites, the prototype fields, and the actual Zig definition/predecessor/RPO/rank/immediate-dominator/interval rows. It does not request a second verifier run. Use a cold build; the recorder never fills a cache or pack omission.
+Set `KOVA_INTERNAL_CORE_GRAPH_ROWS` alongside `KOVA_INTERNAL_CORE_GRAPHS` to a second new file. The optional `CGI2` fixture holds the receipt's neutral rows: what each digest in the TSV stands for, in a form another implementation can write byte for byte. It does not request a second verifier run. Use a cold build; the recorder never fills a cache or pack omission.
+
+After the four bytes `CGI2` come frames, then a zero word. Each frame is little-endian `u32` words: the size of the rest of the frame, the lane, the receipt ordinal, the kind, the size of the part, then the part and, for kind 0 only, the index rows. The lane and ordinal join the frame to its TSV row; the lane header's frame has ordinal `0xffffffff`. Frames follow the TSV's row order.
+
+| Kind | TSV row | Part |
+|---|---|---|
+| 0 | `graph` at stage `pre-opt` | the graph rows, then the index rows: the actual Zig definition/predecessor/RPO/rank/immediate-dominator/interval rows |
+| 1 | `graph` at any later stage | the graph rows; empty for an `unchanged` or `skipped` stage, whose graph is the same body's previous frame's |
+| 2 | the lane header, and every tape row whose last field is a digest | that digest's value |
+
+Graph rows are the typed graph rows and payloads, source/effect sites and the prototype fields. Values use the same flat form: fields in declaration order, integers as one word (two for wider ones, low first), enums and union tags by ordinal, optionals and booleans as a word, slices counted, a link name as its scope and spelling. Type and file references are the slots and file rows of the checked image the build read, as in the graph rows. The kind-2 rows are, with their values:
+
+| Row | Value |
+|---|---|
+| lane header | the optimiser configuration |
+| `plan-constant` | the constant's type and static data |
+| `entry` | shape, handoff, coverage, whether it has a summary, result home, operator flag, calls and references |
+| `binding` | the binding's ABI shape |
+| `import`, `callback` | the C import shape; the callback prototype |
+| `key-recipe` | the key type |
+| `task-recipe` | arguments, result, error tag, publication (statement, saved bindings, slots) and frame bytes |
+| `witness-recipe`, `witness-method` | the base tables; receiver, shape and receiver index (a method-less slot has no frame) |
+| `witness-slots` | the slot names |
+| `gap` | the gap's record and position |
+
+Every other tape row (roots, edges, closures, exports, outlines, recipes, resolver queries and results, kept variants and their costs, splice admissions and budgets, copies, held fragments) is already all fields in the TSV and has no frame.
 
 Before running the recipe, apply the repository-root `stash`, `CPATH` and `CC` settings in [Porting Kova's compiler](../compiler/PORTING.md) so the pilot finds and links `libkova_cread` and `libkstash`.
 
@@ -32,4 +57,4 @@ zig-out/bin/kova build --release --out-dir="$out/replay" compiler/pilots/core_gr
 python3 -B tools/core_graphs.py --rows-for "$out/zig.tsv" "$out/zig.cgi" "$out/kova.cgi"
 ```
 
-The replay reads one body at a time, decodes into the reusable Kova owner, verifies local shape and SSA uses, and writes fresh graph and index rows. The prototype encodings are length-delimited opaque inputs in this replay: ABI interpretation, semantic verification and executable emission are outside it. The comparator requires nonempty, complete pre-opt coverage and names the body, column family (graph or index), and byte of the first difference. This developer fixture is not a supported or untrusted-input format.
+The replay reads one body at a time, decodes into the reusable Kova owner, verifies local shape and SSA uses, and writes fresh graph and index rows. The prototype encodings are length-delimited opaque inputs in this replay: ABI interpretation, semantic verification and executable emission are outside it. The replay passes frames of kinds 1 and 2 through unchanged. The comparator requires a frame for every graph row and lane header and names the body and stage, column family (graph, index or value), and byte of the first difference. This developer fixture is not a supported or untrusted-input format.

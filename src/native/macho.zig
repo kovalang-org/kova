@@ -217,6 +217,7 @@ pub fn write(a: Allocator, program: target.FileProgram, out: *std.Io.Writer) Err
     if (code > branch_span) return .{ .branch_range = code };
     try l.allocate(work);
     try l.fill(bound, &w);
+    if (@import("placement_receipt.zig").active) |rows| rows.placed(l, bound);
     for (w.stubs, 0..) |s, i| if (s) |n| {
         const text = l.segmentOf(.code).?;
         const at = l.reserved.get(.code).offset + stub_size * @as(usize, n);

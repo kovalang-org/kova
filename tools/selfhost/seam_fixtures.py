@@ -30,13 +30,17 @@ def equal(left, right):
 
 def checker_lanes(path):
     header, *rows = path.read_bytes().splitlines(keepends=True)
-    if header != b'checked-bodies\t2\n':
+    if header != b'checked-bodies\t3\n':
         raise ValueError(f'{path}: unknown checker receipt')
     lanes = []
     for row in rows:
         tag, lane, rest = row.split(b'\t', 2)
         if tag == b'lane':
             lanes.append(bytearray(header))
+        if tag in (b'world', b'cache'):
+            # Summary-store decisions belong to the command, not to the
+            # checker replay, which has no store.
+            continue
         if int(lane) != len(lanes) - 1:
             raise ValueError(f'{path}: bad checker lane order')
         lanes[-1] += tag + b'\t0\t' + rest
@@ -179,6 +183,12 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
         archives = sorted(expected.glob('archive-*.ksl'))
         if archive and not archives:
             raise ValueError('no archive reduction witness')
+        for fixture in links:
+            rows = expected / f'placement-{fixture.stem.split("-")[1]}.tsv'
+            if not rows.exists() or b'\nlayout\t' not in rows.read_bytes():
+                raise ValueError(f'no placement rows for {fixture.name}')
+            if archive and b'\npull\t' not in rows.read_bytes():
+                raise ValueError(f'{rows.name}: the archive walk pulled no member')
         if len(links) == 1 and len(products) == 1:
             for fixture in links + archives:
                 exe = receipt / fixture.stem

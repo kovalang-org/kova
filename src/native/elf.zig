@@ -271,6 +271,7 @@ pub fn write(a: Allocator, program: target.FileProgram, out: *std.Io.Writer) Err
     if (layout.arch == .arm64 and code > branch_span) return .{ .branch_range = code };
     try layout.allocate(work);
     try layout.fill(bound, Plain{});
+    if (@import("placement_receipt.zig").active) |rows| rows.placed(layout, bound);
     var end = headers;
     for (layout.segments) |seg| {
         if (seg.present and seg.backed != 0) end = seg.file + seg.backed;

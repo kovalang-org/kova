@@ -25,20 +25,23 @@ pub const Dump = struct {
     raw: ?*RawRows = null,
     images: usize = 0,
     failed: bool = false,
-    constants: std.ArrayList(Digest) = .empty,
+    constants: std.ArrayList(struct { Digest, []const u8 }) = .empty,
 
     pub fn constant(d: *Dump, ty: anytype, data: ?G.Static, types: C.Decls) void {
         if (d.failed) return;
+        if (lane) |l| return l.digestEvent("plan-constant", .{}, .{ ty, data }, types);
         var e: Encoder = .{ .keys = &d.keys, .types = types };
         const reads = C.Reads.current;
         C.Reads.current = null;
         defer C.Reads.current = reads;
         e.add(.row, .{ ty, data });
-        if (lane) |l| {
-            l.event("plan-constant", finish(&e.hashes[@backingInt(Field.row)]));
-            return;
-        }
-        d.constants.append(d.keys.a, finish(&e.hashes[@backingInt(Field.row)])) catch {
+        // Planning folds constants before its lane starts; the lane header
+        // writes them first, so keep their neutral rows until then.
+        var row: RowTape = .{ .a = d.keys.a };
+        if (d.raw != null) row.neutral(.{ ty, data }) catch {
+            d.failed = true;
+        };
+        d.constants.append(d.keys.a, .{ finish(&e.hashes[@backingInt(Field.row)]), row.bytes.items }) catch {
             d.failed = true;
         };
     }
@@ -120,30 +123,56 @@ pub const Lane = struct {
     pub fn bindings(l: *Lane, b: @import("bindings.zig").Set, types: C.Decls) void {
         if (l.d.failed) return;
         for (b.private, b.shapes, 0..) |name, shape, i| {
-            l.event("binding", .{ i, name, l.hash(shape, types) });
+            l.digestEvent("binding", .{ i, name }, shape, types);
         }
     }
 
     pub fn witness(l: *Lane, name: Name, slots: []const ?Name) void {
-        l.event("witness-slots", .{ name, l.hash(slots, .{}) });
+        l.digestEvent("witness-slots", .{name}, slots, .{});
     }
 
     pub fn preOpt(l: *Lane, name: Name, ix: *const Ix.Index, types: C.Decls) void {
-        const ordinal = l.rows;
-        l.observe(name, "pre-opt", "verified", ix.g, types);
-        if (l.d.failed) return;
-        if (l.d.raw) |raw| raw.body(l.number, ordinal, ix) catch {
-            raw.failed = true;
-        };
+        l.observeWith(name, "pre-opt", "verified", ix.g, ix, types);
     }
 
     pub fn observe(l: *Lane, name: Name, stage: []const u8, status: []const u8, g: *const G.Graph, types: C.Decls) void {
+        l.observeWith(name, stage, status, g, null, types);
+    }
+
+    fn observeWith(l: *Lane, name: Name, stage: []const u8, status: []const u8, g: *const G.Graph, ix: ?*const Ix.Index, types: C.Decls) void {
         if (l.d.failed) return;
+        const ordinal = l.rows;
         const reads = C.Reads.current;
         C.Reads.current = null;
         defer C.Reads.current = reads;
         l.graph(name, stage, status, g, types) catch {
             l.d.failed = true;
+            return;
+        };
+        // A pass that left the graph as it was (or never ran) gives an empty
+        // part: the graph is the body's previous frame's, and only the
+        // receipt row says which pass kept it.
+        const kept = std.mem.eql(u8, status, "unchanged") or std.mem.eql(u8, status, "skipped");
+        if (l.d.raw) |raw| raw.graph(l.number, ordinal, if (kept) null else g, ix) catch {
+            raw.failed = true;
+        };
+    }
+
+    /// A tape row whose last field is a digest of `value`. The neutral rows
+    /// hold `value` itself under the row's ordinal (`RawRows`).
+    pub fn digestEvent(l: *Lane, kind: []const u8, fields: anytype, value: anytype, types: C.Decls) void {
+        if (l.d.failed) return;
+        const ordinal = l.rows;
+        const h = l.hash(value, types);
+        if (@typeInfo(@TypeOf(fields)).@"struct".field_names.len == 0) l.event(kind, h) else l.event(kind, fields ++ .{h});
+        l.neutral(ordinal, value);
+    }
+
+    /// The neutral row of a digest the receipt wrote at `ordinal`.
+    pub fn neutral(l: *Lane, ordinal: usize, value: anytype) void {
+        if (l.d.failed) return;
+        if (l.d.raw) |raw| raw.value(l.number, ordinal, value) catch {
+            raw.failed = true;
         };
     }
 
@@ -351,15 +380,30 @@ const Encoder = struct {
     }
 };
 
-/// A replay fixture for the graph-local boundary, separate from the TSV
-/// digest receipt. Each frame is joined to its pre-opt row by lane/ordinal.
+/// The neutral rows of the receipt, for another implementation to compare
+/// byte for byte. Each frame joins to its TSV row by lane and ordinal: every
+/// graph row at its stage, and the value behind every other digest. Values
+/// use the graph kernel wire's flat form (`kernel_wire.zig`).
 pub const RawRows = struct {
     w: *Io.Writer,
     tape: RowTape,
     failed: bool = false,
 
+    pub const magic = "CGI2";
+    /// The lane header's frame, which has no tape ordinal.
+    pub const lane_ordinal = std.math.maxInt(u32);
+    pub const Kind = enum(u32) {
+        /// A `pre-opt` graph and its verified index.
+        verified,
+        /// A graph at a later stage, without an index; an empty part if
+        /// the stage is `unchanged` or `skipped`.
+        graph,
+        /// The value a tape row or lane header digests.
+        value,
+    };
+
     pub fn start(r: *RawRows) void {
-        r.w.writeAll("CGI1") catch {
+        r.w.writeAll(magic) catch {
             r.failed = true;
         };
     }
@@ -370,16 +414,10 @@ pub const RawRows = struct {
         try r.w.flush();
     }
 
-    fn body(r: *RawRows, lane_number: usize, ordinal: usize, ix: *const Ix.Index) !void {
+    fn graph(r: *RawRows, lane_number: usize, ordinal: usize, graph_rows: ?*const G.Graph, ix: ?*const Ix.Index) !void {
         if (r.failed) return;
-        const t = &r.tape;
-        t.bytes.clearRetainingCapacity();
-        defer if (t.bytes.capacity > 256 * 1024) t.bytes.clearAndFree(t.a);
-        try t.word(0); // frame size
-        try t.len(lane_number);
-        try t.len(ordinal);
-        try t.word(0); // graph size
-        const g = ix.g;
+        const t = try r.begin(lane_number, ordinal, if (ix != null) .verified else .graph);
+        const g = graph_rows orelse return r.end();
         try t.len(g.shape.inputs());
         try t.flat(.{ g.shape.result, g.shape.results, g.shape, g.sanitize, g.trace, g.checks, g.compact_copies, g.snapshot_copies });
         try t.flat(.{ g.types.items, g.blocks.items, g.insts.items, g.slots.items, g.item_bounds.items, g.input_homes.items });
@@ -388,8 +426,43 @@ pub const RawRows = struct {
             if (g.projections.get(@fromBackingInt(@intCast(i)))) |x| try t.flat(.{ @as(u32, @intCast(i)), x });
         };
         try t.flat(g.access_lines.items);
-        t.patch(12, t.bytes.items.len - 16);
-        try t.flat(.{ ix.defs, ix.pred_start, ix.pred_list, ix.rpo, ix.rank, ix.idom, ix.dom });
+        t.patch(16, t.bytes.items.len - 20);
+        if (ix) |x| try t.flat(.{ x.defs, x.pred_start, x.pred_list, x.rpo, x.rank, x.idom, x.dom });
+        try r.end();
+    }
+
+    fn value(r: *RawRows, lane_number: usize, ordinal: usize, v: anytype) !void {
+        if (r.failed) return;
+        const t = try r.begin(lane_number, ordinal, .value);
+        try t.neutral(v);
+        t.patch(16, t.bytes.items.len - 20);
+        try r.end();
+    }
+
+    pub fn bytes(r: *RawRows, lane_number: usize, ordinal: usize, row: []const u8) !void {
+        if (r.failed) return;
+        const t = try r.begin(lane_number, ordinal, .value);
+        try t.bytes.appendSlice(t.a, row);
+        t.patch(16, row.len);
+        try r.end();
+    }
+
+    /// Frame: size of the rest, lane, ordinal, kind, part size, the part
+    /// (graph rows or value), then a `verified` frame's index rows.
+    fn begin(r: *RawRows, lane_number: usize, ordinal: usize, kind: Kind) !*RowTape {
+        const t = &r.tape;
+        t.bytes.clearRetainingCapacity();
+        try t.word(0);
+        try t.len(lane_number);
+        try t.len(ordinal);
+        try t.word(@backingInt(kind));
+        try t.word(0);
+        return t;
+    }
+
+    fn end(r: *RawRows) !void {
+        const t = &r.tape;
+        defer if (t.bytes.capacity > 256 * 1024) t.bytes.clearAndFree(t.a);
         t.patch(0, t.bytes.items.len - 4);
         try r.w.writeAll(t.bytes.items);
     }
