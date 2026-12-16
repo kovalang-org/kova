@@ -53,8 +53,16 @@ pub const Template = struct {
         }
         // Specialization shares unchanged slices. ABI lowering writes locals
         // even when no substitution was necessary, including inside anons.
+        const root: @import("../facts.zig").BodyKey.Root = .{ .ordinal = @intCast(i) };
+        const admission = if (later.table.receipt) |l| admit: {
+            try l.expectBody(later.table, root, null, t.body);
+            break :admit try l.admit(later.table, root, null, .publish);
+        } else null;
         f.body = try privateLocals(later.arena, t.body);
-        if (later.table.receipt) |l| try l.record(later.table, .{ .ordinal = @intCast(i) }, null, .checked, f.body, &.{}, null);
+        if (later.table.receipt) |l| {
+            try l.observe(admission, .published, null);
+            try l.record(later.table, root, null, .checked, f.body, &.{}, null);
+        }
         return t.calls;
     }
 };

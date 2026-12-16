@@ -44,6 +44,7 @@ pub fn Walk(comptime Hooks: type, comptime emit: bool) type {
             // and captures, and all anonymous functions before the statements.
             const anons = try w.of(b.anons);
             const stmts = try w.slice(b.stmts, emit);
+            if (@hasDecl(HookDecl, "finishBody") and @TypeOf(HookDecl.finishBody) != @TypeOf(null)) try w.hooks.finishBody();
             if (emit) return .{ .locals = locals, .formats = formats, .anons = anons, .stmts = stmts, .end = b.end, .facts = if (w.replay) |r| try r.seal(w.hooks.arena, w.hooks.instance) else null, .calls_c = b.calls_c, .foreign_call = b.foreign_call };
             if (root) return formats;
         }

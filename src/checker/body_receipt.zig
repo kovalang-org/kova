@@ -18,6 +18,9 @@ pub const env_name = "KOVA_INTERNAL_CHECKED_BODIES";
 pub var active: ?*Dump = null;
 
 pub const Status = enum { deferred, bodyless, incomplete, checked, validated, specialized, summary, replayed, linked, refused };
+pub const EventKind = enum { discover, resolve, publish, replay, types_published };
+pub const Outcome = enum { discovered, linked, walked, cached, refused, published, reconstructed };
+const Event = struct { key: []const u8, kind: EventKind, outcome: Outcome, hash: ?Digest };
 const Role = enum { function, iterator, hoisted, writable, test_body, closure, generated };
 const Span = [2]u32;
 
@@ -39,7 +42,7 @@ const File = struct {
     }
 };
 
-const Origin = struct {
+pub const Origin = struct {
     file: File,
     span: Span,
     role: Role,
@@ -49,6 +52,18 @@ const Origin = struct {
     fn key(o: Origin, a: A, arguments: ?[]const u8) Error![]const u8 {
         const tag: []const u8 = if (arguments != null) "concrete" else if (o.template) "template" else "ordinary";
         return std.fmt.allocPrint(a, "{x}\t{x}\t{d}\t{d}\t{t}{s}\t{s}{x}", .{ o.file.package, o.file.path, o.span[0], o.span[1], o.role, o.lexical, tag, arguments orelse "" });
+    }
+
+    fn nested(o: Origin, a: A, prev_anons: []const C.Anon, span: Span) Error!Origin {
+        var child = o;
+        child.span = span;
+        child.role = .closure;
+        child.lexical = try std.fmt.allocPrint(a, "/{t}{s}/{d}:{d}", .{ o.role, o.lexical, o.span[0], o.span[1] });
+        // Recovered/generated siblings may have exactly the same origin.
+        var sibling: usize = 0;
+        for (prev_anons) |prev| sibling += @intFromBool(std.meta.eql(prev.span, child.span));
+        if (sibling != 0) child.lexical = try std.fmt.allocPrint(a, "{s}/{d}", .{ child.lexical, sibling });
+        return child;
     }
 
     fn function(src: *const diag.Source, a: A, f: ast.Fn, sig: tables.Signature) Error!Origin {
@@ -70,6 +85,8 @@ fn bounded(src: *const diag.Source, start: u32, end: u32) Span {
 const Payload = struct { types: Digest, nodes: Digest, occurrences: ?Digest, edges: Digest, facts: ?Digest };
 const Row = struct {
     status: Status = .deferred,
+    needs_observation: bool = false,
+    observed: bool = false,
     data: ?Payload = null,
     edits: ?Digest = null,
     specialization_edits: ?Digest = null,
@@ -127,13 +144,17 @@ pub const Dump = struct {
     pub fn write(d: *Dump, io: std.Io, path: []const u8) !void {
         var out: Writer.Allocating = .init(d.a);
         const w = &out.writer;
-        try w.writeAll("checked-bodies\t1\n");
+        try w.writeAll("checked-bodies\t2\n");
         for (d.lanes.items, 0..) |lane, i| {
             const keys = try d.a.dupe([]const u8, lane.rows.keys());
             std.mem.sort([]const u8, keys, {}, less);
             var trees: usize = 0;
-            for (lane.rows.values()) |row| trees += @intFromBool(row.data != null);
-            try w.print("lane\t{d}\t{s}\t{x}\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{ i, lane.mode, &lane.snapshot, keys.len, trees, keys.len - trees, lane.duplicates, lane.unkeyed });
+            var missing_bodies: usize = 0;
+            for (lane.rows.values()) |row| {
+                trees += @intFromBool(row.data != null);
+                missing_bodies += @intFromBool(row.needs_observation and !row.observed);
+            }
+            try w.print("lane\t{d}\t{s}\t{x}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{ i, lane.mode, &lane.snapshot, keys.len, trees, keys.len - trees, lane.duplicates, lane.unkeyed, missing_bodies, lane.admissions.items.len, lane.admissions.items.len - lane.events.items.len });
             for (keys) |key| {
                 const row = lane.rows.get(key).?;
                 try w.print("body\t{d}\t{s}\t{t}", .{ i, key, row.status });
@@ -144,6 +165,11 @@ pub const Dump = struct {
                     try writeDigest(w, p.facts);
                 } else try w.writeAll("\t-\t-\t-\t-\t-");
                 try writeDigest(w, row.editHash());
+                try w.writeByte('\n');
+            }
+            for (lane.events.items, 0..) |event, seq| {
+                try w.print("event\t{d}\t{d}\t{s}\t{t}\t{t}", .{ i, seq, event.key, event.kind, event.outcome });
+                try writeDigest(w, event.hash);
                 try w.writeByte('\n');
             }
         }
@@ -165,6 +191,9 @@ pub const Lane = struct {
     snapshot: Digest = undefined,
     duplicates: usize = 0,
     unkeyed: usize = 0,
+    admissions: std.ArrayList(Expected) = .empty,
+    events: std.ArrayList(Event) = .empty,
+    closure_parent: ?Origin = null,
     closure_edits: std.HashMapUnmanaged(F.BodyKey, Digest, EditKey, 80) = .empty,
     origins: std.AutoHashMapUnmanaged(u32, Origin) = .empty,
     rows: std.StringArrayHashMapUnmanaged(Row) = .empty,
@@ -235,6 +264,72 @@ pub const Lane = struct {
         return null;
     }
 
+    pub const Admission = enum(usize) { _ };
+    const Expected = struct { key: []const u8, kind: EventKind, seen: bool = false };
+
+    pub fn admit(l: *Lane, table: *const tables.Table, root: Root, args: ?[]const C.Type, kind: EventKind) Error!?Admission {
+        const key = try l.bodyKey(table, root, args) orelse return null;
+        return try l.expectEvent(key, kind);
+    }
+
+    fn expectEvent(l: *Lane, key: []const u8, kind: EventKind) Error!Admission {
+        const id: Admission = @fromBackingInt(l.admissions.items.len);
+        try l.admissions.append(l.a, .{ .key = key, .kind = kind });
+        return id;
+    }
+
+    pub fn closureOrigin(l: *Lane, table: *const tables.Table, root: Root, enclosing: ?Origin, prior: []const C.Anon, span: Span) Error!?Origin {
+        const previous = C.Reads.current;
+        C.Reads.current = null;
+        defer C.Reads.current = previous;
+        const parent = enclosing orelse (try l.origin(table, root) orelse return null);
+        return try parent.nested(l.a, prior, span);
+    }
+
+    pub fn admitClosure(l: *Lane) Error!?Admission {
+        const o = l.closure_parent orelse return null;
+        return try l.expectEvent(try o.key(l.a, null), .publish);
+    }
+
+    pub fn observe(l: *Lane, admission: ?Admission, outcome: Outcome, hash: ?Digest) Error!void {
+        const entry = &l.admissions.items[@backingInt(admission orelse return)];
+        if (entry.seen) {
+            l.duplicates += 1;
+            return;
+        }
+        try l.events.append(l.a, .{ .key = entry.key, .kind = entry.kind, .outcome = outcome, .hash = hash });
+        entry.seen = true;
+    }
+
+    fn bodyKey(l: *Lane, table: *const tables.Table, root: Root, args: ?[]const C.Type) Error!?[]const u8 {
+        const previous = C.Reads.current;
+        C.Reads.current = null;
+        defer C.Reads.current = previous;
+        const o = try l.origin(table, root) orelse {
+            l.unkeyed += 1;
+            return null;
+        };
+        return try o.key(l.a, if (args) |as| try typeArguments(l.a, table.types(), as) else null);
+    }
+
+    pub fn expectBody(l: *Lane, table: *const tables.Table, root: Root, args: ?[]const C.Type, body: ?C.Body) Error!void {
+        const previous = C.Reads.current;
+        C.Reads.current = null;
+        defer C.Reads.current = previous;
+        const o = try l.origin(table, root) orelse return;
+        const arguments = if (args) |as| try typeArguments(l.a, table.types(), as) else null;
+        try l.expectTree(o, arguments, body);
+    }
+
+    fn expectTree(l: *Lane, o: Origin, arguments: ?[]const u8, body: ?C.Body) Error!void {
+        const row = try l.rows.getOrPut(l.a, try o.key(l.a, arguments));
+        if (!row.found_existing) row.value_ptr.* = .{};
+        row.value_ptr.needs_observation = true;
+        if (body) |b| for (b.anons, 0..) |anon, i| {
+            try l.expectTree(try o.nested(l.a, b.anons[0..i], anon.span), arguments, anon.body);
+        };
+    }
+
     pub fn instance(l: *Lane, index: u32, root: u32, args: []const C.Type) Error!void {
         try l.instances.put(l.a, index, .{ .root = root, .args = args });
     }
@@ -272,6 +367,7 @@ pub const Lane = struct {
         if (!row.found_existing) row.value_ptr.* = .{};
         const bodyless = row.value_ptr.status == .bodyless;
         if (!bodyless) row.value_ptr.status = kind;
+        row.value_ptr.observed = true;
         const tree_body = if (bodyless) null else body;
         if (tree_body) |b| row.value_ptr.data = try payload(table, l, b);
         if (edit_hash) |hash| {
@@ -283,15 +379,7 @@ pub const Lane = struct {
             row.value_ptr.edits = digest(&empty);
         }
         if (tree_body) |b| for (b.body.anons, 0..) |anon, i| {
-            var nested = o;
-            nested.span = anon.span;
-            nested.role = .closure;
-            // The containing source span and role distinguish copies (including writable twins).
-            nested.lexical = try std.fmt.allocPrint(l.a, "/{t}{s}/{d}:{d}", .{ o.role, o.lexical, o.span[0], o.span[1] });
-            // Recovered/generated siblings may have exactly the same origin.
-            var sibling: usize = 0;
-            for (b.body.anons[0..i]) |prev| sibling += @intFromBool(std.meta.eql(prev.span, anon.span));
-            if (sibling != 0) nested.lexical = try std.fmt.allocPrint(l.a, "{s}/{d}", .{ nested.lexical, sibling });
+            const nested = try o.nested(l.a, b.body.anons[0..i], anon.span);
             const frame: F.BodyKey.Frame = .{ .parent = local.lexical, .ordinal = @intCast(i) };
             const child: F.BodyKey = .{ .root = local.root, .lexical = &frame };
             try l.tree(table, nested, arguments, kind, .{ .body = anon.body, .witnesses = b.witnesses }, l.closure_edits.get(child), child);
@@ -489,6 +577,20 @@ test "checked-body receipt observes the selected witness, not its index" {
     };
     const tree: Tree = .{ .body = body, .witnesses = .{ .admitted = &ws } };
     const selected = try payload(table, &lane, tree);
+    var validation: Resolution = .init(&lane, table, a, null);
+    try validation.note(.{ .witness = .{ .impl = .u32, .iface = child, .result = .{ .selected = 0 }, .tables = &ws } });
+    const selected_resolution = digest(&validation.hash);
+    validation.hash = .init(.{});
+    try validation.note(.{ .witness = .{ .impl = .u32, .iface = child, .result = .{ .unadmitted = &.{ u32_slot, null } }, .tables = &ws } });
+    try std.testing.expect(!std.mem.eql(u8, &selected_resolution, &digest(&validation.hash)));
+
+    validation.hash = .init(.{});
+    try validation.note(.{ .direct = u32_slot });
+    const direct = digest(&validation.hash);
+    validation.hash = .init(.{});
+    try validation.note(.{ .direct = other_slot });
+    try std.testing.expect(!std.mem.eql(u8, &direct, &digest(&validation.hash)));
+
     const pending = try payload(table, &lane, .{ .body = body });
     const unadmitted = try payload(table, &lane, .{ .body = body, .witnesses = .unadmitted });
     try std.testing.expect(!std.mem.eql(u8, &selected.nodes, &pending.nodes));
@@ -520,7 +622,70 @@ test "checked-body receipt observes the selected witness, not its index" {
     ws[1].bases = &.{0};
     erasure.kind.dyn.table = 1;
     try std.testing.expectEqualDeep(selected, try payload(table, &lane, tree));
+    validation = .init(&lane, table, a, null);
+    try validation.note(.{ .witness = .{ .impl = .u32, .iface = child, .result = .{ .selected = 1 }, .tables = &ws } });
+    try std.testing.expectEqual(selected_resolution, digest(&validation.hash));
 }
+
+/// The resolution stream belongs to one visit, not to the tree eventually kept.
+/// Both a read-only walk and a cache replay can resolve targets without a copy.
+pub const Resolution = struct {
+    admission: ?Lane.Admission,
+    symbols: Encode,
+    hash: Blake3 = .init(.{}),
+
+    pub fn init(l: *const Lane, table: *const tables.Table, a: A, admission: ?Lane.Admission) Resolution {
+        return .{ .admission = admission, .symbols = .{ .table = table, .lane = l, .a = a, .text = .init(a), .witnesses = .pending } };
+    }
+
+    pub const Witness = union(enum) { selected: u32, unadmitted: []const ?u32 };
+
+    pub const Decision = union(enum) {
+        substitute: C.Type,
+        direct: u32,
+        value: u32,
+        indirect,
+        elided: u32,
+        body,
+        witness: struct {
+            impl: C.Type,
+            iface: u32,
+            result: Witness,
+            tables: []const C.Table,
+        },
+    };
+
+    pub fn note(r: *Resolution, decision: Decision) Error!void {
+        const previous = C.Reads.current;
+        C.Reads.current = null;
+        defer C.Reads.current = previous;
+        const h = &r.hash;
+        const e = &r.symbols;
+        bytes(h, @tagName(decision));
+        switch (decision) {
+            .substitute => |t| try e.typeRef(h, h, t),
+            .direct, .value, .elided => |f| try e.target(h, h, f),
+            .witness => |w| {
+                try e.typeRef(h, h, w.impl);
+                try e.typeRef(h, h, .ofNamed(w.iface));
+                bytes(h, @tagName(w.result));
+                switch (w.result) {
+                    .selected => |i| try e.witness(h, w.tables, i),
+                    .unadmitted => |slots| try e.slots(h, slots),
+                }
+            },
+            .indirect, .body => {},
+        }
+    }
+
+    pub fn hashed(r: *Resolution) void {
+        bytes(&r.hash, "hash");
+    }
+
+    pub fn finish(r: *const Resolution, l: *Lane, outcome: Outcome) Error!void {
+        try l.observe(r.admission, outcome, digest(&r.hash));
+    }
+};
 
 const Encode = struct {
     table: *const tables.Table,
@@ -606,14 +771,18 @@ const Encode = struct {
             try e.typeRef(&hash, &hash, w.impl);
             count(&hash, w.bases.len);
             for (w.bases) |base| try e.witness(&hash, ws, base);
-            count(&hash, w.fns.len);
-            for (w.fns) |slot| {
-                bytes(&hash, if (slot != null) "function" else "format");
-                if (slot) |f| try e.target(&hash, &hash, f);
-            }
+            try e.slots(&hash, w.fns);
             e.witness_hashes.getPtr(i).?.* = digest(&hash);
         }
         if (e.witness_hashes.get(i).?) |symbolic| bytes(h, &symbolic) else bytes(h, "cyclic-witness");
+    }
+
+    fn slots(e: *Encode, h: *Blake3, fns: []const ?u32) Error!void {
+        count(h, fns.len);
+        for (fns) |slot| {
+            bytes(h, if (slot != null) "function" else "format");
+            if (slot) |f| try e.target(h, h, f);
+        }
     }
 
     fn erasure(e: *Encode, h: *Blake3, x: C.Expr) Error!void {

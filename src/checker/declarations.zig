@@ -2793,18 +2793,24 @@ pub fn checkAndPublishBody(
     const result = checked: {
         defer if (observation) |watcher| watcher.end();
         const fresh = try checkBody(arena, scratch, facts_rows, if (diags == live) &type_diags else diags, warnings, file, &view, root, sig, params, test_io, source.stmts, end, start, close, source.header.test_decl, source.header);
-        try job.publish(&local, table, .all);
-        try live.items.appendSlice(live.arena, type_diags.items.items);
+        if (table.receipt) |l| {
+            try l.expectBody(&view, root, null, fresh.body);
+            const admission = try l.admit(table, root, null, .types_published);
+            try job.publish(&local, table, .all);
+            try live.items.appendSlice(live.arena, type_diags.items.items);
+            try l.observe(admission, .published, null);
+            const edits = try std.mem.concat(scratch, diag.Diagnostic, &.{ diags.items.items[errors_before..], warnings.items.items[warnings_before..], if (diags != live) type_diags.items.items else &.{} });
+            try l.record(table, root, null, .checked, fresh.body, edits, if (file.typed) |t| .{ .list = t, .from = typed } else null);
+        } else {
+            try job.publish(&local, table, .all);
+            try live.items.appendSlice(live.arena, type_diags.items.items);
+        }
         if (observation) |watcher| {
             if (diags.items.items.len > errors_before or warnings.items.items.len > warnings_before or type_diags.items.items.len != 0) try watcher.diagnosed();
             if (file.typed) |t| if (t.entries.items.len != typed) watcher.reject();
         }
         break :checked fresh;
     };
-    if (table.receipt) |l| {
-        const edits = try std.mem.concat(scratch, diag.Diagnostic, &.{ diags.items.items[errors_before..], warnings.items.items[warnings_before..], if (diags != live) type_diags.items.items else &.{} });
-        try l.record(table, root, null, .checked, result.body, edits, if (file.typed) |t| .{ .list = t, .from = typed } else null);
-    }
     if (cache) |db| {
         // Deferred bodies share a diagnostic stream with earlier bodies.
         const clean = diags.items.items.len == errors_before and warnings.items.items.len == warnings_before and type_diags.items.items.len == 0 and

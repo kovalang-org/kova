@@ -301,6 +301,7 @@ pub const Cache = struct {
             .table => |x| _ = try m.tableOf(x.impl, x.iface),
             .hash => m.hashed(),
         };
+        try m.replayed();
         return true;
     }
 };

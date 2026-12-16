@@ -717,6 +717,12 @@ fn anonFunction(c: *Checker, call: *const ast.Expr, arg: *const ast.Expr, t: Typ
     };
     const outer: u32 = @intCast(c.locals.items.len);
     const receipt = c.table.receipt;
+    const span = .{ expr.start, @as(u32, @intCast(@min(expr.end, c.src.text.len))) };
+    const enclosing = if (receipt) |l| l.closure_parent else null;
+    if (receipt) |l| l.closure_parent = try l.closureOrigin(c.table, c.facts_key.root, if (c.anon) enclosing else null, c.anons.items, span);
+    defer if (receipt) |l| {
+        l.closure_parent = enclosing;
+    };
     const warnings_before = if (receipt != null) c.warnings.items.items.len else 0;
     const typed_before = if (receipt != null and c.file.typed != null) c.file.typed.?.entries.items.len else 0;
     var inner: Checker = .{ .arena = c.arena, .body_scratch = c.body_scratch, .facts_rows = c.facts_rows, .diags = c.diags, .warnings = c.warnings, .src = c.src, .file = c.file, .table = c.table, .sig = &sig, .err_expr = c.err_expr, .anon = true, .iter = .{ .in_anon = c.iter.sig != null or c.iter.in_anon }, .statement = .{ .body = a.body.stmts, .text = c.statement.text, .first_param = outer, .enclosing = c } };
@@ -836,9 +842,10 @@ fn anonFunction(c: *Checker, call: *const ast.Expr, arg: *const ast.Expr, t: Typ
         try @import("facts.zig").seal(&inner, &body, @intCast(f.params.len));
         if (inner.table.facts_census) |count| count.body(body, false) catch @panic("invalid checked body facts");
     }
+    const admission = if (receipt) |l| try l.admitClosure() else null;
     try c.anons.append(c.arena, .{
         .body = body,
-        .span = .{ expr.start, @intCast(@min(expr.end, c.src.text.len)) },
+        .span = span,
         .first_param = outer,
         .params = @intCast(f.params.len),
         .ret = f.ret,
@@ -847,6 +854,7 @@ fn anonFunction(c: *Checker, call: *const ast.Expr, arg: *const ast.Expr, t: Typ
         .in_std = c.src.in_std,
         .own_lines = c.src.own_lines,
     });
+    if (receipt) |l| try l.observe(admission, .published, null);
     try c.generic_uses.appendSlice(c.arena, inner.generic_uses.items);
     return c.new(t, .{ .anon = @intCast(c.anons.items.len - 1) });
 }

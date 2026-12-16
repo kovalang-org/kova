@@ -203,13 +203,16 @@ fn main() {
     # A written build primes the summaries; the hosted image needs different fragments.
     cold = invoke('build')
     warm = invoke('run')
-    _, cold_rows = read(cold)
-    _, warm_rows = read(warm)
+    _, cold_rows, cold_events = read(cold)
+    _, warm_rows, warm_events = read(warm)
     assert cold_rows.keys() == warm_rows.keys() and len(warm_rows) == 2
     for key, row in warm_rows.items():
         assert row[0] == 'replayed' and row[1:] == cold_rows[key][1:], (key, row, cold_rows[key])
     assert differences(cold, cold) == []
-    assert all(': status:' in row for row in differences(cold, warm))
+    assert any(': status:' in row for row in differences(cold, warm))
+    assert any(row[1:3] == ['publish', 'published'] for row in cold_events.values())
+    assert {row[1] for row in warm_events.values()} == {'resolve', 'replay'}
+    assert {row[2] for row in warm_events.values()} == {'cached', 'reconstructed'}
 
     # The diagnostic retry must not adopt the fact-exporting build path.
     broken = shutil.copytree(ROOT / 'tests/cases/c-abi/err_type_too_big_c', work / 'broken')
@@ -243,8 +246,16 @@ struct Meter<T> implements Child {
     value: u32,
 }
 
+fn first(value: u32) u32 {
+    return value + 1
+}
+
+fn other(value: u32) u32 {
+    return value + 2
+}
+
 fn (m: Meter<T>).read() u32 {
-    return m.value
+    return first(m.value)
 }
 
 fn read_child(m: Child) u32 {
@@ -252,7 +263,7 @@ fn read_child(m: Child) u32 {
 }
 
 fn main() {
-    if read_child(Meter<u8>{ tag: 0, value: 42 }) != 42 {
+    if read_child(Meter<u8>{ tag: 0, value: 42 }) != 43 {
         panic("wrong witness")
     }
 }
@@ -269,7 +280,7 @@ fn main() {
             hits = re.search(rb'fragment cache: .* hits=(\d+)', result.stderr)
             assert hits and (int(hits[1]) > 0) == warm, result
             if 'KOVA_INTERNAL_CHECKED_BODIES' in e:
-                _, rows = read(dump.read_bytes())
+                _, rows, _ = read(dump.read_bytes())
                 if not warm:
                     assert any(key[-1].startswith('concrete') and row[0] == 'specialized'
                                for key, row in rows.items())
@@ -281,10 +292,56 @@ fn main() {
     cold_warm = list(builds(plain, 'witness-off'))
     assert cold_warm == list(builds(env, 'witness-on'))
 
+    # Validation of a concrete method resolves targets without publishing its tree.
+    command = [kova, 'check', witness.name]
+    checked = [subprocess.run(command, cwd=work, env=dict(e, KOVA_CACHE='0'), capture_output=True, timeout=30)
+               for e in (plain, env)]
+    assert checked[0].returncode == checked[1].returncode == 0, checked
+    assert (checked[0].stdout, checked[0].stderr) == (checked[1].stdout, checked[1].stderr)
+    validation = dump.read_bytes()
+    lanes, rows, events = read(validation)
+    assert any(key[-1].startswith('concrete') and row[:2] == ['validated', '-'] for key, row in rows.items())
+    assert all(lane[-3] == lane[-1] == '0' for lane in lanes.values())
+    assert any(row[1] == 'discover' for row in events.values())
+    assert not any(row[1] == 'publish' and ' concrete ' in row[0] for row in events.values())
+
+    # Strip an observation but retain its admission: the remaining receipt is valid.
+    def omit_event(receipt, kind, role):
+        lines = [line.split(b'\t') for line in receipt.splitlines()]
+        i = next(i for i, row in enumerate(lines)
+                 if row[0] == b'event' and row[-3] == kind and row[7].startswith(role))
+        lane, seq = lines.pop(i)[1:3]
+        for row in lines:
+            if row[0] == b'lane' and row[1] == lane:
+                row[-1] = str(int(row[-1]) + 1).encode()
+            elif row[0] == b'event' and row[1] == lane and int(row[2]) > int(seq):
+                row[2] = str(int(row[2]) - 1).encode()
+        return b'\n'.join(b'\t'.join(row) for row in lines) + b'\n'
+
+    assert any('missing events' in row for row in differences(validation, omit_event(validation, b'discover', b'function')))
+    # The two targets have the same signature and replacing the name leaves
+    # every body span fixed. The concrete instance still has no tree to hash.
+    witness.write_text(witness.read_text().replace('first(m.value)', 'other(m.value)'))
+    subprocess.run(command, cwd=work, env=dict(env, KOVA_CACHE='0'), capture_output=True, check=True, timeout=30)
+    changed = dump.read_bytes()
+    _, changed_rows, _ = read(changed)
+    concrete = {key: row for key, row in rows.items() if row[0] == 'validated'}
+    assert concrete and all(changed_rows[key] == row for key, row in concrete.items())
+    diff = differences(validation, changed)
+    assert any(' concrete ' in row and '(resolve): resolution:' in row for row in diff), diff
+
+    closures = shutil.copytree(ROOT / 'tests/cases/generics/anonymous', work / 'closures')
+    subprocess.run([kova, 'check', closures], cwd=work, env=env, check=True, timeout=30)
+    nested = dump.read_bytes()
+    lanes, rows, _ = read(nested)
+    assert any(key[-2].startswith('closure/closure') and row[1] != '-' for key, row in rows.items())
+    assert all(lane[-3] == lane[-1] == '0' for lane in lanes.values())
+    assert any('missing events' in row for row in differences(nested, omit_event(nested, b'publish', b'closure/closure')))
+
     # A foreign function pointer's formal has an ABI shape but no declaration site.
     callback = shutil.copytree(ROOT / 'tests/cases/c-abi/c_function_pointer_calls', work / 'callback')
     subprocess.run([kova, 'check', callback], cwd=work, env=env, check=True, timeout=30)
-    _, callback_rows = read(dump.read_bytes())
+    _, callback_rows, _ = read(dump.read_bytes())
     assert any(row[0] == 'checked' for row in callback_rows.values())
 
     # Deriving wire bodies can grow the function table during specialization.

@@ -80,14 +80,19 @@ pub const Workspace = struct {
             s.pending = &pending;
             if (!try s.read(a, &errors)) @panic("cached body did not parse");
         }
+        const admission = if (table.receipt) |l| try l.admit(table, s.root, null, .replay) else null;
         const sig = if (s.root.test_) null else table.sigAt(s.root.ordinal);
         const result = try @import("declarations.zig").checkBody(a, a, &w.rows, &errors, &warnings, s.file, &view, s.root, sig, s.params, s.test_io, s.stmts, s.end, s.start, s.close, s.header.test_decl, s.header);
         if (errors.items.items.len != 0 or warnings.items.items.len != 0) @panic("cached check did not reproduce");
+        if (table.receipt) |l| try l.expectBody(&view, s.root, null, result.body);
         var targets: Targets = .{ .calls = summary.calls };
         const copier: @import("../instances.zig").Copier(*Targets) = .{ .arena = a, .ctx = &targets };
         const body = try copier.body(result.body);
         std.debug.assert(targets.calls.len == 0);
-        if (table.receipt) |l| try l.record(&view, s.root, null, .replayed, body, &.{}, null);
+        if (table.receipt) |l| {
+            try l.observe(admission, .reconstructed, null);
+            try l.record(&view, s.root, null, .replayed, body, &.{}, null);
+        }
         return body;
     }
 };

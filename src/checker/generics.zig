@@ -314,7 +314,16 @@ fn holds(types: Infos, t: Type, h: Type) bool {
 /// `std` it reaches. The bodies of the rest go last, for the errors of the instances they
 /// call. With `every`, also make the operations only those bodies need, such as derived
 /// `==`. Check them for errors without adding them to the set passed to lowering.
-pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Functions, tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const @import("std_demand.zig").Roots) !struct { tables: []const C.Table, fns: []const TypeFns, used: std.AutoHashMapUnmanaged(u32, void), thunks: []const C.Thunk, hashes: bool } {
+pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Functions, tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const @import("std_demand.zig").Roots) !Instantiated {
+    if (table.receipt != null) return instantiateMode(true, arena, table, functions, tests, every, emit, unchecked, std_roots);
+    return instantiateMode(false, arena, table, functions, tests, every, emit, unchecked, std_roots);
+}
+
+const Instantiated = struct { tables: []const C.Table, fns: []const TypeFns, used: std.AutoHashMapUnmanaged(u32, void), thunks: []const C.Thunk, hashes: bool };
+
+// Select the recording walk once. The normal walk has neither a recorder field
+// nor a branch on it at each type substitution, call or nested body.
+noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *const Table, functions: *C.Functions, tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const @import("std_demand.zig").Roots) !Instantiated {
     const Mono = struct {
         arena: Allocator,
         table: *const Table,
@@ -328,6 +337,8 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         by_index: std.AutoHashMapUnmanaged(u32, u32) = .empty,
         /// The instances whose bodies are still to visit, by index.
         queue: std.ArrayList(u32) = .empty,
+        // A later visit as reached expects a separate resolution outcome.
+        queued_receipts: if (observe) std.ArrayList(Admission) else void = if (observe) .empty else {},
         /// The type parameters of the body being visited, and the type argument of each.
         from: []const Type = &.{},
         to: []const Type = &.{},
@@ -381,6 +392,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         /// The call whose arguments are being visited (see `Specialize.call`): a table made for a
         /// value passed there is made for that call (`Root`).
         args_of: ?C.Loc = null,
+        resolution: if (observe) ?*Receipt.Resolution else void = if (observe) null else {},
 
         /// `parent`: index in `made` of the enclosing specialization, including
         /// implicit calls through a type that specialization introduced.
@@ -413,6 +425,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         pub fn ty(m: *@This(), t: Type) !Type {
             const out = try m.table.list.subst(t, m.from, m.to);
             if (m.recording) try m.use(out);
+            if (if (observe) m.resolution else null) |r| try r.note(.{ .substitute = out });
             return out;
         }
 
@@ -431,7 +444,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             if (f.reached or f.generic) return;
             f.reached = true;
             if (f.pack_flags != null) return;
-            if (i >= m.visited.len) return m.queue.append(m.arena, i);
+            if (i >= m.visited.len) return m.enqueue(i);
             m.visited[i] = false;
             try m.later.append(m.arena, i);
         }
@@ -471,18 +484,22 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             const errors = m.table.list.diags.items.items.len;
             const source = m.sources.get(i) orelse C.functionRow(m.rows, i).body;
             // The checker can still mark the non-generic hash helpers reached after this pass.
-            const body = try m.declaredBody(.{ .ordinal = @intCast(i) }, source);
+            const root: RootKey = .{ .ordinal = @intCast(i) };
+            const payload = observe and !dispatch and !m.unchecked.erred[i];
+            const body = if (observe) try m.resolveBody(root, source, null, payload) else try m.declaredBody(root, source, {});
             m.recording = true;
             if (body == .copied) {
                 if (!reached) try m.sources.put(m.arena, i, source);
-                (try m.rows.edit(m.arena, i)).body = body.copied;
+                const dst = try m.rows.edit(m.arena, i);
+                dst.body = if (observe) body.copied.body else body.copied;
+                if (observe) try m.published(body.copied);
             }
             try m.needs(C.functionRow(m.rows, i).*, body.formats());
             try m.recordErrors(errors, false);
             try m.marks.finish(i);
-            if (m.table.receipt) |l| if (body == .copied and !m.unchecked.erred[i] and !dispatch) {
-                try l.recordSpecialization(m.table, .{ .ordinal = @intCast(i) }, null, body.copied, if (reached) m.tables.items else null, m.table.list.diags.items.items[errors..]);
-            };
+            if (observe and body == .copied and payload) {
+                try m.table.receipt.?.recordSpecialization(m.table, root, null, body.copied.body, if (reached) m.tables.items else null, m.table.list.diags.items.items[errors..]);
+            }
             try m.drain();
         }
 
@@ -540,23 +557,40 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             switch (privateCheck(m.table.sigAt(c.func)) orelse return false) {
                 .heap => {
                     if (c.args.len != 1 or c.args[0].kind != .local) return false;
-                    return !(try m.ty(c.type_args[0])).isFloat();
+                    return m.omitted(c.func, !(try m.ty(c.type_args[0])).isFloat());
                 },
                 .reader => {
                     for (c.args) |arg| if (arg.kind != .local) return false;
-                    return !m.buffersHttpBody(try m.ty(c.type_args[0]));
+                    return m.omitted(c.func, !m.buffersHttpBody(try m.ty(c.type_args[0])));
                 },
             }
+        }
+
+        inline fn omitted(m: *@This(), target: u32, omit: bool) error{OutOfMemory}!bool {
+            if (omit) if (if (observe) m.resolution else null) |r| try r.note(.{ .elided = target });
+            return omit;
         }
 
         pub fn call(m: *@This(), c: C.Call) error{OutOfMemory}!u32 {
             const target = try m.callVia(c, null);
             try m.marks.add(.{ .function = target });
+            if (if (observe) m.resolution else null) |r| try r.note(.{ .direct = target });
             return target;
         }
 
         pub fn observeIndirect(m: *@This()) error{OutOfMemory}!void {
             try m.marks.add(.unknown);
+            if (if (observe) m.resolution else null) |r| try r.note(.indirect);
+        }
+
+        pub const finishBody = if (observe) endBody else null;
+
+        inline fn endBody(m: *@This()) error{OutOfMemory}!void {
+            if (m.resolution) |r| try r.note(.body);
+        }
+
+        pub inline fn replayed(m: *@This()) error{OutOfMemory}!void {
+            if (if (observe) m.resolution else null) |r| try r.finish(m.table.receipt.?, .cached);
         }
 
         /// The private check in std's buffered reader, not a requirement of `Reader`.
@@ -643,10 +677,13 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             }
             const index: u32 = @intCast(m.rows.count());
             if (record) |r| try m.unchecked.link(&f, r, c.func, args);
-            if (m.table.receipt) |l| {
+            const receipt_root: RootKey = .{ .ordinal = @intCast(c.func) };
+            const admission = if (observe) seen: {
+                const l = m.table.receipt.?;
                 try l.instance(index, c.func, args);
-                if (record != null) try l.status(m.table, .{ .ordinal = @intCast(c.func) }, args, .linked);
-            }
+                try l.expectBody(m.table, receipt_root, args, null);
+                break :seen try l.admit(m.table, receipt_root, args, .discover);
+            } else null;
             if (@import("../result_hashes.zig").active) |dump| {
                 if (record != null) try dump.keys.?.linkedInstance(c.func) else try dump.keys.?.instance(c.func, args);
             }
@@ -655,7 +692,12 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             try m.by_args.put(m.arena, .{ .generic = c.func, .args = args }, at);
             try m.by_index.put(m.arena, index, at);
             try m.made.append(m.arena, .{ .func = c.func, .args = args, .index = index, .parent = parent, .via = via, .root = root });
-            if (record == null) try m.queue.append(m.arena, index);
+            if (record == null) try m.enqueue(index);
+            if (observe) {
+                const l = m.table.receipt.?;
+                try l.observe(admission, if (record == null) .discovered else .linked, null);
+                if (record != null) try l.status(m.table, receipt_root, args, .linked);
+            }
             return index;
         }
 
@@ -814,6 +856,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         /// (see `Types.function`): C may pass the borrow by address, and the thunk a copy.
         pub fn funcValue(m: *@This(), x: @FieldType(C.Expr.Kind, "func"), t: Type) error{OutOfMemory}!u32 {
             const f = try m.call(.{ .func = x.func, .args = &.{}, .type_args = x.type_args });
+            if (if (observe) m.resolution else null) |r| try r.note(.{ .value = f });
             const ft = m.table.list.funcOf(t).?;
             const sig = m.table.sigAt(x.func).*;
             if (m.instance) |instance| try m.checkCallbackValue(instance, sig, ft);
@@ -928,14 +971,14 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         /// written passes a value through no table either, but the instances it would call are made,
         /// for their errors.
         pub fn tableOf(m: *@This(), impl: Type, iface: u32) error{OutOfMemory}!u32 {
-            if (impl == .err) return 0;
+            if (impl == .err) return m.resolvedWitness(impl, iface, .{ .unadmitted = &.{} });
             // A generic body can pass a `?T` as `Serialize` before it knows `T` is
             // optional. Don't cache that invalid table: each use must reach the
             // optional writer's check at the call that instantiated the body.
             const invalid_optional = m.table.invalidOptionalWitness(impl, iface);
             for (m.tables.items, 0..) |t, k| if (t.impl == impl and t.iface == iface) {
                 if (m.reached or m.marks.active) try m.reachTable(@intCast(k));
-                return @intCast(k);
+                return m.resolvedWitness(impl, iface, .{ .selected = @intCast(k) });
             };
             const it = m.table.typeAt(iface).iface.?;
             const bases = try m.arena.alloc(u32, it.ancestors.len);
@@ -954,9 +997,17 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                     try m.builtinImplementation(impl, x.decl.name.text, x.sig, .table);
                 try m.marks.add(.{ .function = f.*.? });
             }
-            if (invalid_optional or !m.compiles()) return 0;
+            if (invalid_optional or !m.compiles()) return m.resolvedWitness(impl, iface, .{ .unadmitted = fns });
             try m.tables.append(m.arena, .{ .iface = iface, .impl = impl, .fns = fns, .bases = bases });
-            return @intCast(m.tables.items.len - 1);
+            return m.resolvedWitness(impl, iface, .{ .selected = @intCast(m.tables.items.len - 1) });
+        }
+
+        inline fn resolvedWitness(m: *@This(), impl: Type, iface: u32, result: @import("body_receipt.zig").Resolution.Witness) error{OutOfMemory}!u32 {
+            if (if (observe) m.resolution else null) |r| try r.note(.{ .witness = .{ .impl = impl, .iface = iface, .result = result, .tables = m.tables.items } });
+            return switch (result) {
+                .selected => |id| id,
+                .unadmitted => 0,
+            };
         }
 
         /// Reaches the functions table `k` names, and those of its bases.
@@ -969,8 +1020,19 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             };
         }
 
-        pub fn hashed(m: *@This()) void {
+        pub inline fn hashed(m: *@This()) void {
             if (m.reached) m.hashes = true;
+            if (if (observe) m.resolution else null) |r| r.hashed();
+        }
+
+        inline fn enqueue(m: *@This(), index: u32) error{OutOfMemory}!void {
+            if (observe) {
+                const l = m.table.receipt.?;
+                const x = m.made.items[m.by_index.get(index).?];
+                const admission = try l.admit(m.table, .{ .ordinal = @intCast(x.func) }, x.args, .resolve);
+                try m.queued_receipts.append(l.a, admission);
+            }
+            try m.queue.append(m.arena, index);
         }
 
         /// Visits each instance made, and each it makes in turn.
@@ -980,10 +1042,12 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             const was = m.reached;
             defer m.reached = was;
             while (m.queue.pop()) |index| {
+                const admission = if (observe) m.queued_receipts.pop().? else {};
                 const observation = try @import("../result_hashes.zig").watch(.{ .function = index }, "instance");
                 defer if (observation) |watcher| watcher.end();
                 const made = m.by_index.get(index).?;
                 const x = m.made.items[made];
+                const root: RootKey = .{ .ordinal = @intCast(x.func) };
                 const f = C.functionRow(m.rows, index).*;
                 const sig = m.table.sigAt(x.func).*;
                 m.from = sig.type_params;
@@ -992,7 +1056,11 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                 m.table.list.blame = .{ .src = sig.src, .at = sig.name_start, .name = ownName(sig), .kind = .function, .made_by = made, .reached = f.reached, .via = x.via orelse .constraint };
                 if (x.via != null and m.growing(x)) {
                     try m.table.list.reportGrowth(m.table.list.blame.?);
-                    if (m.table.receipt) |l| try l.status(m.table, .{ .ordinal = @intCast(x.func) }, x.args, .refused);
+                    if (observe) {
+                        const l = m.table.receipt.?;
+                        try l.observe(admission, .refused, null);
+                        try l.status(m.table, root, x.args, .refused);
+                    }
                     continue;
                 }
                 m.instance = x;
@@ -1002,15 +1070,20 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                 const errors = m.table.list.diags.items.items.len;
                 try defaults.resolveUses(m.table, uses, m.from, m.to, &bindings);
                 const source = C.functionRow(m.rows, x.func).body;
-                const body = try m.walkBody(source, m.emit and f.reached, &bindings, null);
-                if (body == .copied) (try m.rows.edit(m.arena, index)).body = body.copied;
-                if (m.table.receipt) |l| {
-                    const checked = !m.unchecked.erred[x.func] or source.stmts.len != 0;
-                    const root: RootKey = .{ .ordinal = @intCast(x.func) };
+                const payload = observe and (!m.unchecked.erred[x.func] or source.stmts.len != 0);
+                const materialize = m.emit and f.reached;
+                const body = if (observe) try m.resolveBody(root, source, .{ .defaults = &bindings, .materialize = materialize, .admission = admission }, payload) else try m.walkBody({}, source, materialize, &bindings, null, {});
+                if (body == .copied) {
+                    const dst = try m.rows.edit(m.arena, index);
+                    dst.body = if (observe) body.copied.body else body.copied;
+                    if (observe) try m.published(body.copied);
+                }
+                if (observe) {
+                    const l = m.table.receipt.?;
                     const edits = m.table.list.diags.items.items[errors..];
-                    if (checked and body == .copied) {
-                        try l.recordSpecialization(m.table, root, x.args, body.copied, m.tables.items, edits);
-                    } else try l.record(m.table, root, x.args, if (checked) .validated else .refused, null, edits, null);
+                    if (payload and body == .copied) {
+                        try l.recordSpecialization(m.table, root, x.args, body.copied.body, m.tables.items, edits);
+                    } else try l.record(m.table, root, x.args, if (payload) .validated else .refused, null, edits, null);
                 }
                 try m.needs(C.functionRow(m.rows, index).*, body.formats());
                 try m.recordErrors(errors, m.unchecked.erred[x.func]);
@@ -1028,19 +1101,52 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             if (erred or @import("tables.zig").hasError(m.table.list.diags.items.items[errors..])) try m.marks.add(.unknown);
         }
 
+        const Receipt = @import("body_receipt.zig");
+        const Admission = if (observe) ?Receipt.Lane.Admission else void;
+        const Copied = if (observe) struct { body: C.Body, admission: Admission } else C.Body;
         const Walked = union(enum) {
-            copied: C.Body,
+            copied: Copied,
             validated: []const Type,
 
             fn formats(w: Walked) []const Type {
                 return switch (w) {
-                    .copied => |b| b.formats,
+                    .copied => |b| (if (observe) b.body else b).formats,
                     .validated => |ts| ts,
                 };
             }
         };
 
-        fn declaredBody(m: *@This(), root: RootKey, b: C.Body) !Walked {
+        fn published(m: *@This(), b: Copied) error{OutOfMemory}!void {
+            try m.table.receipt.?.observe(b.admission, .published, null);
+        }
+
+        const InstanceWalk = struct { defaults: *const instances.DefaultBindings, materialize: bool, admission: Admission };
+
+        inline fn resolveBody(m: *@This(), root: RootKey, b: C.Body, inst: ?InstanceWalk, payload: bool) !Walked {
+            if (observe) {
+                const l = m.table.receipt.?;
+                const admission = if (inst) |x| x.admission else try l.admit(m.table, root, null, .resolve);
+                if (admission) |id| return m.resolveObserved(l, id, root, b, inst, payload);
+            }
+            return m.resolve(root, b, inst, payload);
+        }
+
+        // Keep the recorder and its hash scratch off the default stack path.
+        noinline fn resolveObserved(m: *@This(), l: *Receipt.Lane, admission: Receipt.Lane.Admission, root: RootKey, b: C.Body, inst: ?InstanceWalk, payload: bool) !Walked {
+            var scratch: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
+            defer scratch.deinit();
+            var resolution: Receipt.Resolution = .init(l, m.table, scratch.allocator(), admission);
+            m.resolution = &resolution;
+            defer m.resolution = null;
+            return m.resolve(root, b, inst, payload);
+        }
+
+        inline fn resolve(m: *@This(), root: RootKey, b: C.Body, inst: ?InstanceWalk, payload: bool) !Walked {
+            if (inst) |x| return m.walkBody(if (observe) root else {}, b, x.materialize, x.defaults, null, if (observe) payload else {});
+            return m.declaredBody(root, b, if (observe) payload else {});
+        }
+
+        fn declaredBody(m: *@This(), root: RootKey, b: C.Body, payload: if (observe) bool else void) !Walked {
             if (@import("../result_hashes.zig").active) |state| if (state.cache) |cache| {
                 if (try cache.replay(root, m)) return .{ .validated = b.formats };
                 // A summary waiting for its specialization events takes them from this walk.
@@ -1048,12 +1154,12 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                     const outer = m.args_of;
                     defer m.args_of = outer;
                     var tee: Tee = .{ .m = m, .events = events, .args_of = m.args_of };
-                    const walked = try m.walkBody(b, true, &.empty, &tee);
+                    const walked = try m.walkBody(if (observe) root else {}, b, true, &.empty, &tee, payload);
                     try cache.teed(events, &tee.recipes);
                     return walked;
                 };
             };
-            return m.walkBody(b, m.emit, &.empty, null);
+            return m.walkBody(if (observe) root else {}, b, m.emit, &.empty, null, payload);
         }
 
         const Self = @This();
@@ -1066,6 +1172,12 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             events: *@import("check_cache.zig").Encoder,
             args_of: ?C.Loc,
             recipes: @import("body_replay.zig").Recipes = .{},
+
+            pub const finishBody = if (observe) endTeeBody else null;
+
+            inline fn endTeeBody(t: *Tee) error{OutOfMemory}!void {
+                try t.m.endBody();
+            }
 
             pub fn enterStmt(t: *Tee, st: C.Stmt) error{OutOfMemory}!void {
                 t.recipes.stmt(st);
@@ -1109,7 +1221,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                 t.recipes.ok = false;
                 return t.m.observeIndirect();
             }
-            pub fn hashed(t: *Tee) void {
+            pub inline fn hashed(t: *Tee) void {
                 if (t.live()) t.events.hashed();
                 t.m.hashed();
             }
@@ -1122,8 +1234,14 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
             }
         };
 
-        fn walkBody(m: *@This(), b: C.Body, materialize: bool, defaults: *const instances.DefaultBindings, tee: ?*Tee) !Walked {
+        fn walkBody(m: *@This(), root: if (observe) RootKey else void, b: C.Body, materialize: bool, defaults: *const instances.DefaultBindings, tee: ?*Tee, payload: if (observe) bool else void) !Walked {
             if (materialize) {
+                const publication = if (observe) admit: {
+                    const l = m.table.receipt.?;
+                    const args = if (m.instance) |x| x.args else null;
+                    if (payload) try l.expectBody(m.table, root, args, b);
+                    break :admit try l.admit(m.table, root, args, .publish);
+                } else {};
                 const instance = if (m.instance) |x| x.index else @import("../facts.zig").BodyKey.template;
                 const copier: instances.Copier(*@This()) = .{ .arena = m.arena, .ctx = m, .defaults = defaults, .instance = instance };
                 const timer = @import("../facts_census.zig").cpuNow;
@@ -1136,10 +1254,13 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
                     if (!m.unchecked.erred[x.func]) try census.instance(b, resolved, key);
                 };
                 if (instances.census) |counts| counts.record(if (m.instance != null) .instance else if (m.caller_index != null) .declaration else .test_, b, resolved);
-                return .{ .copied = resolved };
+                if (if (observe) m.resolution else null) |r| try r.finish(m.table.receipt.?, .walked);
+                return .{ .copied = if (observe) .{ .body = resolved, .admission = publication } else resolved };
             }
             const validator: instances.Validator(*@This()) = .{ .arena = m.arena, .ctx = m, .defaults = defaults };
-            return .{ .validated = try validator.body(b) };
+            const formats = try validator.body(b);
+            if (if (observe) m.resolution else null) |r| try r.finish(m.table.receipt.?, .walked);
+            return .{ .validated = formats };
         }
     };
     const count = functions.count();
@@ -1178,11 +1299,16 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
         defer if (observation) |watcher| watcher.end();
         m.marks.active = t.c_call_mark != null;
         const errors = table.list.diags.items.items.len;
-        const body = try m.declaredBody(.{ .ordinal = @intCast(i), .test_ = true }, t.body);
-        if (body == .copied) t.body = body.copied;
-        if (table.receipt) |l| if (body == .copied and !unchecked.test_erred[i]) {
-            try l.recordSpecialization(table, .{ .ordinal = @intCast(i), .test_ = true }, null, body.copied, m.tables.items, table.list.diags.items.items[errors..]);
-        };
+        const root: RootKey = .{ .ordinal = @intCast(i), .test_ = true };
+        const payload = observe and !unchecked.test_erred[i];
+        const body = if (observe) try m.resolveBody(root, t.body, null, payload) else try m.declaredBody(root, t.body, {});
+        if (body == .copied) {
+            t.body = if (observe) body.copied.body else body.copied;
+            if (observe) try m.published(body.copied);
+        }
+        if (observe and body == .copied and payload) {
+            try table.receipt.?.recordSpecialization(table, root, null, body.copied.body, m.tables.items, table.list.diags.items.items[errors..]);
+        }
         try m.recordErrors(errors, unchecked.test_erred[i]);
         try m.marks.formats(body.formats());
         if (validate_marks) test_edges[i] = try m.marks.take();

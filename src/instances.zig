@@ -110,6 +110,13 @@ fn Specialize(comptime Ctx: type, comptime emit: bool) type {
             if (@hasDecl(@typeInfo(Ctx).pointer.child, "enterExpr")) try s.ctx.enterExpr(x);
         }
 
+        const Context = @typeInfo(Ctx).pointer.child;
+        pub const finishBody = if (@hasDecl(Context, "finishBody") and @TypeOf(Context.finishBody) != @TypeOf(null)) endBody else null;
+
+        inline fn endBody(s: Self) Error!void {
+            try s.ctx.finishBody();
+        }
+
         pub fn omitStmt(s: Self, stmt: C.Stmt) Error!bool {
             if (!@hasDecl(@typeInfo(Ctx).pointer.child, "omitCall")) return false;
             return stmt == .call and try s.ctx.omitCall(stmt.call);
