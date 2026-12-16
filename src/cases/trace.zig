@@ -5,10 +5,11 @@ const Allocator = std.mem.Allocator;
 
 pub const env_name = "KOVA_CASE_TRACE";
 pub const emission_env = "KOVA_CASE_TRACE_EMISSION";
+pub const placement_env = "KOVA_CASE_TRACE_PLACEMENT";
 
 pub const Trace = struct {
     root: []const u8,
-    emission: bool,
+    mode: enum { command, emission, placement },
     next: usize = 0,
     last: ?[]const u8 = null,
 

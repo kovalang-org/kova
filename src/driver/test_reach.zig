@@ -247,8 +247,8 @@ test "a test is sent what its entry reaches through code and data, in order, and
             return if (std.mem.eql(u8, name.scope, "runtime")) .{ .ordinary = 0x1000 } else error.Unsupported;
         }
     };
-    (try load.load(Mapping, a, second.image, .{ .lookup = Runtime.lookup }, host.relocator(), &.{})).close();
-    try std.testing.expectError(error.Unsupported, load.load(Mapping, a, part, .{ .lookup = Runtime.lookup }, host.relocator(), &.{}));
+    (try load.load(Mapping, a, second.image, .{ .lookup = Runtime.lookup }, host.relocator(), &.{}, null)).close();
+    try std.testing.expectError(error.Unsupported, load.load(Mapping, a, part, .{ .lookup = Runtime.lookup }, host.relocator(), &.{}, null));
 }
 
 const load = @import("../native/load.zig");

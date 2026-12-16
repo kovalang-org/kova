@@ -20,6 +20,8 @@ import frontend
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ROOT / 'tests/cases'
 STORE = Path('/var/tmp') / f'kova-oracle-{os.geteuid()}'
+PLACEMENT_ENV = 'KOVA_INTERNAL_IMAGE_PLACEMENT'
+PLACEMENT_FILE = re.compile(r'(?:program|test-server|test-[0-9a-f]{32})\.tsv')
 STD_PROBE = Path('bench/startup/hello/kova/src/main.kova')
 COLD = {'serde_json': 'tests/cases/encoding/serde_json', 'anonymous': 'tests/cases/generics/anonymous',
         'frontend': 'bench/frontend/kova', 'lox': 'bench/lox/kova'}
@@ -187,6 +189,43 @@ def emission_rows(path, action):
     return {f'{action} {key}': value for key, value in ROW_READERS['emission'](path.read_bytes()).items()}
 
 
+def placement_rows(path, action):
+    rows = {}
+    for image in sorted(path.iterdir()):
+        data = image.read_bytes()
+        if (not PLACEMENT_FILE.fullmatch(image.name) or not data.startswith(b'placement\t1\nentry\t')
+                or not data.endswith(b'\ncomplete\n')):
+            raise ValueError(f'invalid placement receipt: {image}')
+        rows[f'{action} placement {image.stem}'] = data
+    return rows
+
+
+def placement_probe(side, root):
+    # An empty placement directory is valid for a written route, refusal, or
+    # warm pass hit. Demand both hosted test routes on a known cold input so
+    # missing recorder support cannot look like parity.
+    root.mkdir(exist_ok=True)
+    source = side.cwd / 'placement.test.kova'
+    source.write_text('test "first" {}\n\ntest "second" {}\n')
+    os.utime(source, (int(EPOCH), int(EPOCH)))
+    for route, flags in (('test-server', []), ('test-helper', ['--internal-test-timeout=30'])):
+        path = root / route
+        path.mkdir()
+        ran = side('test', *flags, '--no-cache', source.name, extra={PLACEMENT_ENV: str(path)})
+        names = {p.name for p in path.iterdir()}
+        expected = names == {'test-server.tsv'} if route == 'test-server' else (
+            len(names) == 2 and all(n.startswith('test-') and n != 'test-server.tsv' for n in names))
+        if ran.returncode or not expected:
+            raise ValueError(f'{side.exe}: {route} placement not recorded: {sorted(names)} '
+                             f'(exit {ran.returncode}: {ran.stdout!r} {ran.stderr!r})')
+    source.unlink()
+
+
+def placement_probes(report, artifacts):
+    for route in ('test-server', 'test-helper'):
+        report.compare(route, *(placement_rows(p / route, route) for p in artifacts))
+
+
 def read_trace(path, status, boundary):
     if not (path / 'complete').is_file():
         return None
@@ -221,6 +260,12 @@ def read_trace(path, status, boundary):
         if sys.platform == 'linux' and (faults := ASAN_CASES.get((path.name, command))):
             stderr = asan_report(stderr, faults)
         rows[name + ' stderr'] = stderr
+        if boundary == 'placement':
+            if compiler and command in ('run', 'test'):
+                if not (action / 'placement').is_dir():
+                    return None
+                rows.update(placement_rows(action / 'placement', name))
+            continue
         for key, value in inventory(action / 'files'):
             rows[f'{name} output {key}'] = value
     return rows
@@ -237,6 +282,9 @@ def case_observer(runner, case_paths, jobs, boundary):
         extra = {'KOVA_CASE_TRACE': str(receipts)}
         if boundary == 'emission':
             extra['KOVA_CASE_TRACE_EMISSION'] = '1'
+        if boundary == 'placement':
+            placement_probe(side, receipts)
+            extra['KOVA_CASE_TRACE_PLACEMENT'] = '1'
         start = int(time.time())
         result = side(side.exe, side.cwd, f'--jobs={jobs}', f'--report={report}', program=runner,
                       extra=extra, timeout=3600)
@@ -269,7 +317,7 @@ def load_cases(artifact, expected, boundary):
     hash_diagnostic_cases = {'err_map_brackets', 'err_type_alias_diagnostics', 'err_type_too_big_c'}
     rows = {}
     ok = statuses.keys() == expected
-    actions = dumps = with_fragments = 0
+    actions = dumps = with_fragments = images = 0
     for name in sorted(expected | statuses.keys()):
         path = artifact / name
         status = statuses.get(name)
@@ -283,6 +331,7 @@ def load_cases(artifact, expected, boundary):
                 receipt = read_trace(path, status, boundary)
                 if receipt is not None:
                     actions += sum(k.endswith(' argv') for k in receipt)
+                    images += sum(' placement ' in k for k in receipt)
                     dumps += sum(k.endswith(' frag') for k in receipt)
                     with_fragments += sum(bool(v or receipt[k + '-order'])
                                           for k, v in receipt.items() if k.endswith(' frag'))
@@ -290,7 +339,7 @@ def load_cases(artifact, expected, boundary):
                     boundary == 'emission' and status == 'fail' and name in hash_diagnostic_cases
                     and not has_fragments(receipt)))
         rows[name] = receipt
-    return rows, window, (actions, dumps, with_fragments), ok and actions > 0
+    return rows, window, (actions, dumps, with_fragments, images), ok and actions > 0
 
 
 def compare_cases(artifacts, case_paths, boundary):
@@ -298,11 +347,15 @@ def compare_cases(artifacts, case_paths, boundary):
     (left, lw, lc, lok), (right, rw, rc, rok) = [load_cases(p, expected, boundary) for p in artifacts]
     report = Report(f'case {boundary}', (lw, rw))
     compare = report.emission if boundary == 'emission' else report.compare
+    if boundary == 'placement':
+        placement_probes(report, artifacts)
     for name in sorted(left.keys() | right.keys()):
         compare(name, left.get(name), right.get(name))
     print(f'case {boundary} actions (left/right): {lc[0]}/{rc[0]}')
     if boundary == 'emission':
         print(f'case emission dumps (left/right): {lc[1]}/{rc[1]}, with fragments: {lc[2]}/{rc[2]}')
+    if boundary == 'placement':
+        print(f'case hosted images (left/right, excluding probes): {lc[3]}/{rc[3]}')
     return report.finish() and lok and rok
 
 
@@ -318,7 +371,8 @@ def package_actions(paths, boundary, source_root):
     for path in paths:
         name = str(path.relative_to(source_root)) if path.is_relative_to(source_root) else str(path)
         for tier in ('dev', 'release'):
-            for sub in (('build', 'test') if boundary == 'emission' else ('check', 'build', 'test')):
+            for sub in {'emission': ('build', 'test'), 'placement': ('test',)}.get(
+                    boundary, ('check', 'build', 'test')):
                 yield f'{name} ({tier} {sub})', path, tier, sub
 
 
@@ -334,6 +388,9 @@ def package_observer(path, tier, sub, boundary):
             flags.append('--out-dir=out')
         extra = (hash_env(receipt / 'hashes') | {'KOVA_INTERNAL_RESULT_HASHES_ONLY': '1'}
                  if boundary == 'emission' else {})
+        if boundary == 'placement':
+            (receipt / 'placement').mkdir()
+            extra = {PLACEMENT_ENV: str(receipt / 'placement')}
         start = int(time.time())
         ran = side(sub, *flags, '--no-cache', '.', cwd=target, extra=extra)
         (receipt / 'summary.json').write_text(json.dumps([ran.returncode, [start, int(time.time())]]))
@@ -361,6 +418,8 @@ def load_package(receipt, boundary, sub, name):
             return None, window, False
         rows.update(emission_rows(receipt / 'hashes', 'package'))
         ok &= sub != 'build' or has_fragments(rows)
+    elif boundary == 'placement':
+        rows.update(placement_rows(receipt / 'placement', 'package'))
     else:
         sources = receipt / 'source'
         rows.update({f'source {p.relative_to(sources)}': p.read_bytes() for p in sorted(sources.rglob('*.kova'))})
@@ -628,7 +687,7 @@ def main():
                         help='also capture main cold instruction counts (requires KOVA_BENCH_MODE=0, 1 or tight)')
     parser.add_argument('--smoke', action='store_true', help='compare only the fixed front-end sample')
     parser.add_argument('--formatter', type=Path, help='standalone formatter instead of the right check adapter')
-    parser.add_argument('--boundary', choices=('front-end', 'command', 'emission', 'all'))
+    parser.add_argument('--boundary', choices=('front-end', 'command', 'emission', 'placement', 'all'))
     parser.add_argument('--sidecars', choices=('absent', 'installed', 'both'), default='both')
     parser.add_argument('--runner', type=Path, default=ROOT / 'zig-out/bin/cases')
     parser.add_argument('--filter', default='', help='substring of a case path')
@@ -642,7 +701,7 @@ def main():
         args.boundary = args.boundary or 'command'
         if (args.right or args.smoke or args.formatter or args.filter or args.packages_only or args.package
                 or args.scratch or args.runner != ROOT / 'zig-out/bin/cases' or args.jobs != 1
-                or args.boundary not in ('command', 'emission')):
+                or args.boundary not in ('command', 'emission', 'placement')):
             parser.error('--main uses the named commit’s complete cases, scoreboard and runner; '
                          'use two installs for custom inputs or front-end comparisons')
         if args.recorder_option and not re.fullmatch(r'internal-[a-z0-9-]+', args.recorder_option):
@@ -696,7 +755,15 @@ def main():
                 ok &= front(copies, lane, sources, formatter)
             if args.boundary != 'front-end':
                 check_installed(sidecars, copies, lane)
-                for boundary in ('command', 'emission') if args.boundary == 'all' else (args.boundary,):
+                for boundary in ('command', 'emission', 'placement') if args.boundary == 'all' else (args.boundary,):
+                    if boundary == 'placement' and not case_paths:
+                        def observe(side, _):
+                            placement_probe(side, side.runtime / 'receipts')
+
+                        list(pairs(copies, lane, observe))
+                        report = Report('placement probes')
+                        placement_probes(report, [lane / f'receipts-{i}' for i in range(2)])
+                        ok &= report.finish()
                     if case_paths:
                         ok &= cases(copies, lane / f'case-{boundary}', runner, case_paths, args.jobs, boundary)
                     if paths:

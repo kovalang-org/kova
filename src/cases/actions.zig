@@ -205,7 +205,7 @@ pub const Runner = struct {
         const path = try r.trace.?.begin(r.arena, r.io, given.argv, r.kova);
         var env: std.process.Environ.Map = undefined;
         given.environ_map = try r.traceEnv(path, given.argv, given.environ_map, &env);
-        if (given.signals.len != 0 and given.environ_map != options.environ_map) {
+        if (r.trace.?.mode == .emission and given.signals.len != 0 and given.environ_map != options.environ_map) {
             // A stop signal can end the launcher before it writes the result
             // dump. Observe the same compilation before launch, then exercise
             // the fixture's signal sequence without dump instrumentation.
@@ -230,7 +230,7 @@ pub const Runner = struct {
         const stdout = if (testing) try portableTestReplay(r.arena, result.stdout, r.kova, false, &.{}) else result.stdout;
         try trace.result(r.arena, r.io, path, result.term, stdout, result.stderr);
         // Save the actual bytes of on-disk rewrites, not just the paths a command reports.
-        if (!r.trace.?.emission and given.cwd == .dir and
+        if (r.trace.?.mode == .command and given.cwd == .dir and
             ((std.mem.eql(u8, command, "check") and !hasFlag(given.argv[2..], "--internal-format-probe")) or
                 (testing and !hasFlag(given.argv[2..], "--release"))))
         {
@@ -242,10 +242,18 @@ pub const Runner = struct {
     fn traceEnv(r: *Runner, path: []const u8, args: []const []const u8, parent: ?*const std.process.Environ.Map, env: *std.process.Environ.Map) !?*const std.process.Environ.Map {
         // Result dumps can change diagnostics. The ordinary command pass never
         // enables them, even though it uses the same fixture actions.
-        if (!r.trace.?.emission or args.len < 2 or !std.mem.eql(u8, args[0], r.kova)) return parent;
+        const mode = r.trace.?.mode;
+        if (mode == .command or args.len < 2 or !std.mem.eql(u8, args[0], r.kova)) return parent;
         const command = args[1];
-        if (!std.mem.eql(u8, command, "build") and !std.mem.eql(u8, command, "test") and !std.mem.eql(u8, command, "run")) return parent;
+        const executes = std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "run");
+        if (!executes and !(mode == .emission and std.mem.eql(u8, command, "build"))) return parent;
         env.* = try (parent orelse r.env).clone(r.arena);
+        if (mode == .placement) {
+            const dir = try std.fs.path.join(r.arena, &.{ path, "placement" });
+            try Io.Dir.cwd().createDir(r.io, dir, .default_dir);
+            try env.put("KOVA_INTERNAL_IMAGE_PLACEMENT", dir);
+            return env;
+        }
         try env.put("KOVA_INTERNAL_RESULT_HASHES", try std.fs.path.join(r.arena, &.{ path, "hashes" }));
         try env.put("KOVA_INTERNAL_RESULT_HASHES_ALL", "1");
         // Qualify symbols by image, without applying the prefix differential's cache rules.
@@ -254,7 +262,7 @@ pub const Runner = struct {
     }
 
     fn traceArtifacts(r: *Runner, src: Io.Dir) !void {
-        if (r.trace) |t| if (!t.emission) try trace.artifacts(r.arena, r.io, t.last.?, src, .products);
+        if (r.trace) |t| if (t.mode == .command) try trace.artifacts(r.arena, r.io, t.last.?, src, .products);
     }
 
     fn runTests(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, dev: bool, flags: []const []const u8, measured: ?Action) !std.process.RunResult {

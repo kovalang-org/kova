@@ -365,6 +365,7 @@ fn reportOnly(name: []const u8) bool {
         hashes.only_env, // When selected with a dump, it stops before running tests.
         hashes.prefix_diff_env,
         hashes.pack_diff_env,
+        @import("../host/hosted.zig").placement_env,
         @import("../checker/body_receipt.zig").env_name,
         @import("../core/graph_receipt.zig").env_name,
         "KOVA_INTERNAL_CACHE_STATS",

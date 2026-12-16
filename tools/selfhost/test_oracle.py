@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from compare import Report, Skip, archive_bytes, asan_report, difference, fragments
 from frontend import COMPANION_REFUSAL, diagnostics, untidy
-from oracle import against_main, pairs, read_trace, require_local_links
+from oracle import against_main, pairs, placement_rows, read_trace, require_local_links
 
 
 class MainTiming(unittest.TestCase):
@@ -150,6 +150,29 @@ class Compare(unittest.TestCase):
         self.assertIn('2 compared, 1 different, 2 unmatched, 1 skipped', log.getvalue())
         self.assertNotIn('wrong', log.getvalue())
         self.assertIn('row 2', difference(b'a\r\nb\r\n', b'a\r\nb\n'))
+
+    def test_placement_rows_ignore_creation_order_but_keep_offsets_and_image_identity(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            later = path / ('test-' + 'b' * 32 + '.tsv')
+            earlier = path / ('test-' + 'a' * 32 + '.tsv')
+            data = b'placement\t1\nentry\t0\nsection\t3\t0\tcode\t64\t8\t0\ncomplete\n'
+            later.write_bytes(data)
+            earlier.write_bytes(data)
+            left = placement_rows(path, '0: test')
+            self.assertEqual(list(left), [f'0: test placement {p.stem}' for p in (earlier, later)])
+            later.write_bytes(data.replace(b'64', b'80'))
+            log = io.StringIO()
+            report = Report('placement')
+            with contextlib.redirect_stdout(log):
+                report.compare('input', left, placement_rows(path, '0: test'))
+            self.assertEqual(report.changed, 1)
+            self.assertIn(f'placement {later.stem}: row 3', log.getvalue())
+            later.write_bytes(data.removesuffix(b'complete\n'))
+            with self.assertRaisesRegex(ValueError, 'invalid placement receipt'):
+                placement_rows(path, '0: test')
+            later.unlink()
+            self.assertNotEqual(left.keys(), placement_rows(path, '0: test').keys())
 
     def test_emission_receipt_requires_a_complete_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:

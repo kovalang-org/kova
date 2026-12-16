@@ -12,14 +12,15 @@ const Allocator = std.mem.Allocator;
 /// beside GNU's C library on Linux, beside `libSystem` on macOS.
 pub const native_target: ?target.Machine = host.gnuMachine(host.target) orelse if (host.target.os == .macos) target.Machine.system(host.target) else null;
 const platform = if (native_target == null) struct {} else if (host.target.os == .macos) @import("platform/darwin.zig") else @import("platform/linux.zig");
+pub const placement_env = "KOVA_INTERNAL_IMAGE_PLACEMENT";
 pub const Runtime = if (native_target != null) @import("platform/runtime.zig") else struct {};
 pub const Publication = if (native_target != null) platform.Publication else struct {};
 
 /// `roots`: functions besides the entry whose addresses are wanted (`load.load`).
-pub fn publish(a: Allocator, program: target.Program, resolver: image.Resolver, roots: []const image.Ref) image.Error!Publication {
+pub fn publish(a: Allocator, program: target.Program, resolver: image.Resolver, roots: []const image.Ref, receipt: ?*std.Io.Writer) image.Error!Publication {
     const machine = native_target orelse return error.Unsupported;
     if (!program.target.eql(machine)) return error.Unsupported;
-    return memory.load(platform.Mapping, a, program.image, resolver, program.target.relocator(), roots);
+    return memory.load(platform.Mapping, a, program.image, resolver, program.target.relocator(), roots, receipt);
 }
 
 pub const Test = @import("../native/wire.zig").Test;
@@ -50,7 +51,7 @@ const names = @import("../native/symbols.zig");
 const test_runtime: [:0]const u8 = @import("cache_options").native_test_runtime ++ "";
 
 fn load(a: Allocator, input: image.Image, resolver: image.Resolver) image.Error!Publication {
-    return publish(a, .{ .target = native_target.?, .image = input }, resolver, &.{});
+    return publish(a, .{ .target = native_target.?, .image = input }, resolver, &.{}, null);
 }
 
 fn entryAddress(published: Publication) usize {

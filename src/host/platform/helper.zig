@@ -167,6 +167,41 @@ fn fail(report: *volatile u8, err: anyerror) noreturn {
     os.exit(125);
 }
 
+// One directory per command. Each test helper owns a file named by the qualified
+// test entry, not by its arrival order, PID, or position in the shipped fragments.
+noinline fn writeReceipt(a: std.mem.Allocator, dir: []const u8, req: wire.Request, data: []const u8) !void {
+    // Hide the control from the loaded program and forked tests. This helper is
+    // still single-threaded; compact the inherited pointers without retaining a
+    // new dynamic import (and its loader startup cost) in the ordinary CLI.
+    const env = std.mem.span(std.c.environ);
+    var kept: usize = 0;
+    for (env) |entry| {
+        if (std.mem.startsWith(u8, std.mem.span(entry.?), hosted.placement_env ++ "=")) continue;
+        env[kept] = entry;
+        kept += 1;
+    }
+    env[kept] = null;
+    if (!std.fs.path.isAbsolute(dir)) return;
+    const file = switch (req.entry) {
+        .program => "program.tsv",
+        .tests => "test-server.tsv",
+        .test_case => test_file: {
+            const entry = req.image.entry;
+            const name = switch (req.image.fragments[entry.fragment].symbols[entry.symbol].linkage) {
+                .global, .exported => |d| d.name,
+                else => return error.UnnamedTestEntry,
+            };
+            var hasher: std.Io.Writer.Hashing(std.crypto.hash.Blake3) = .init(&.{});
+            try wire.putName(&hasher.writer, name);
+            var digest: [16]u8 = undefined;
+            hasher.hasher.final(&digest);
+            break :test_file try std.fmt.allocPrint(a, "test-{x}.tsv", .{&digest});
+        },
+    };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, file }), .data = data });
+}
+
 fn parseFd(arg: []const u8) ?posix.fd_t {
     const fd = std.fmt.parseInt(posix.fd_t, arg, 10) catch return null;
     return if (fd > posix.STDERR_FILENO) fd else null;
@@ -211,7 +246,11 @@ fn execute(fd: posix.fd_t, report: *volatile u8, loaded_at: ?*volatile u64, spec
     try launch.restore(restored, null);
     const heap = if (req.checked_heap) try rt.startHeapCheck() else null;
     const roots = if (req.entry == .tests) req.entry.tests.roots else &.{};
-    const published = try hosted.publish(a, .{ .target = hosted.native_target.?, .image = req.image }, rt.resolver(), roots);
+    const destination = std.c.getenv(hosted.placement_env);
+    var receipt: std.Io.Writer.Allocating = undefined;
+    if (destination != null) receipt = .init(a);
+    const published = try hosted.publish(a, .{ .target = hosted.native_target.?, .image = req.image }, rt.resolver(), roots, if (destination != null) &receipt.writer else null);
+    if (destination) |dir| writeReceipt(a, std.mem.span(dir), req, receipt.written()) catch {};
     const addr = @intFromPtr(published.mapping.bytes.ptr) + published.entry_offset;
     if (loaded_at) |at| at.* = @intFromPtr(published.mapping.bytes.ptr);
     rt.registerTable(published.mapping.bytes[published.pc_table.offset..][0..published.pc_table.size]);

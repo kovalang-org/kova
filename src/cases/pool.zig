@@ -734,6 +734,7 @@ pub fn runOne(init: std.process.Init, out: *Io.Writer, kova: []const u8, dir_pat
     if (env.contains(trace.env_name)) {
         _ = env.swapRemove(trace.env_name);
         _ = env.swapRemove(trace.emission_env);
+        _ = env.swapRemove(trace.placement_env);
     }
     const cache = try std.fmt.allocPrint(arena, "{s}/cache", .{tmp});
     try env.put("XDG_CACHE_HOME", cache);
@@ -802,7 +803,7 @@ pub fn runOne(init: std.process.Init, out: *Io.Writer, kova: []const u8, dir_pat
             .active_path = try std.fs.path.join(arena, &.{ work, active_action }),
             .trace = if (init.environ_map.get(trace.env_name)) |root| .{
                 .root = try std.fs.path.join(arena, &.{ root, name }),
-                .emission = init.environ_map.contains(trace.emission_env),
+                .mode = if (init.environ_map.contains(trace.emission_env)) .emission else if (init.environ_map.contains(trace.placement_env)) .placement else .command,
             } else null,
         };
         const outcome = (if (r.written_lane) runWrittenCase(&r, dir, name) else switch (mode.lane) {

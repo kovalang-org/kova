@@ -97,7 +97,7 @@ fn codeOffset(fragments: []const image.Fragment, offsets: []const []const usize,
 
 /// `roots`: functions of `input` besides its entry whose offsets are wanted, each checked
 /// as the entry is (`Published.root_offsets`): the tests a helper forks (`wire.Tests`).
-pub fn load(comptime Mapping: type, a: Allocator, input: image.Image, resolver: image.Resolver, relocator: image.Relocator, roots: []const image.Ref) Error!Published(Mapping) {
+pub fn load(comptime Mapping: type, a: Allocator, input: image.Image, resolver: image.Resolver, relocator: image.Relocator, roots: []const image.Ref, receipt: ?*std.Io.Writer) Error!Published(Mapping) {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const work = scratch.allocator();
@@ -211,7 +211,42 @@ pub fn load(comptime Mapping: type, a: Allocator, input: image.Image, resolver: 
     errdefer a.free(root_offsets);
     for (roots, root_offsets) |root, *at| at.* = try codeOffset(input.fragments, offsets, root);
     try map.publish(regions);
-    return .{ .mapping = map, .regions = regions, .pc_table = pc_table, .root_offsets = root_offsets, .entry_offset = entry_offset };
+    const published: Published(Mapping) = .{ .mapping = map, .regions = regions, .pc_table = pc_table, .root_offsets = root_offsets, .entry_offset = entry_offset };
+    if (receipt) |out| writePlacement(out, work, input, offsets, published, trampolines, trampoline_offset, if (relocator.trampoline) |t| t.size else 0) catch {};
+    return published;
+}
+
+// Use the offsets that actually bound the mapping, not a second layout walk.
+// The fragment digest identifies the unrelocated shipment, including unnamed fragments.
+noinline fn writePlacement(out: *std.Io.Writer, a: Allocator, input: image.Image, offsets: []const []const usize, published: anytype, trampolines: image.NameMap(usize), trampoline_offset: usize, trampoline_size: usize) !void {
+    const wire = @import("wire.zig");
+    try out.writeAll("placement\t1\n");
+    try out.print("entry\t{d}\n", .{published.entry_offset});
+    for (published.root_offsets, 0..) |offset, i| try out.print("root\t{d}\t{d}\n", .{ i, offset });
+    for (std.enums.values(image.Permissions)) |perm| {
+        const span = published.regions.get(perm);
+        try out.print("region\t{t}\t{d}\t{d}\n", .{ perm, span.offset, span.size });
+    }
+    try out.print("pc-table\t{d}\t{d}\n", .{ published.pc_table.offset, published.pc_table.size });
+    for (input.fragments, offsets, 0..) |frag, os, fi| {
+        var hasher: std.Io.Writer.Hashing(std.crypto.hash.Blake3) = .init(&.{});
+        try wire.writeFragment(&hasher.writer, frag);
+        var digest: [16]u8 = undefined;
+        hasher.hasher.final(&digest);
+        try out.print("fragment\t{d}\t{x}\n", .{ fi, &digest });
+        for (frag.sections, os, 0..) |section, offset, si| {
+            try out.print("section\t{d}\t{d}\t{t}\t{d}\t{d}\t{d}\n", .{ fi, si, section.permissions, offset, section.bytes.len, section.zero_fill });
+        }
+    }
+    const ordered = try a.alloc(image.Name, trampolines.count());
+    var each = trampolines.iterator();
+    while (each.next()) |e| ordered[e.value_ptr.*] = e.key_ptr.*;
+    for (ordered, 0..) |name, i| {
+        try out.print("trampoline\t{d}\t{d}\t", .{ trampoline_offset + i * trampoline_size, trampoline_size });
+        try std.json.Stringify.value(.{ name.scope, name.spelling }, .{}, out);
+        try out.writeByte('\n');
+    }
+    try out.writeAll("complete\n");
 }
 
 test "arm64 fixups reach an external function through one trampoline after the code" {
@@ -280,7 +315,7 @@ test "arm64 fixups reach an external function through one trampoline after the c
         .fixups = &.{.{ .section = 0, .offset = 0, .symbol = 1, .kind = K.call26.tag() }},
     };
     const machine: image.Relocator = .{ .apply = arm64.apply, .trampoline = arm64.trampoline };
-    const loaded = try load(Mapping, std.testing.allocator, .{ .entry = .{ .fragment = 0, .symbol = 0 }, .fragments = &.{ entry, other } }, .{ .lookup = Far.lookup }, machine, &.{});
+    const loaded = try load(Mapping, std.testing.allocator, .{ .entry = .{ .fragment = 0, .symbol = 0 }, .fragments = &.{ entry, other } }, .{ .lookup = Far.lookup }, machine, &.{}, null);
     defer loaded.close();
     const bytes = loaded.mapping.bytes;
     const base = @intFromPtr(bytes.ptr);
