@@ -199,7 +199,7 @@ const flags = [_]FlagSpec{
     .{ .name = "--internal-test-fragments", .flag = .fragments, .on = &.{.@"test"} },
     .{ .name = @import("../native/report.zig").report_run_fault, .flag = .report_run_fault, .on = &.{.run} },
     .{ .name = "--internal-symbols", .flag = .symbols, .on = &.{.build} },
-    .{ .name = withoutEquals(@import("../native/x86_64/spill_report.zig").prefix), .flag = .spills, .on = &.{.build}, .value = .yes },
+    .{ .name = withoutEquals(@import("../mir/spill_report.zig").prefix), .flag = .spills, .on = &.{.build}, .value = .yes },
     .{ .name = "--internal-test", .flag = .name, .on = &.{.@"test"}, .value = .yes },
     .{ .name = "--internal-test-timeout", .flag = .timeout, .on = &.{.@"test"}, .value = .yes },
     .{ .name = withoutEquals(@import("../cases_time.zig").fix_flag), .flag = .fix_times, .on = &.{.@"test"}, .value = .yes },

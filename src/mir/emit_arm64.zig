@@ -2,7 +2,7 @@
 //! arm64 back end, for bodies of integer, pointer and scalar float values that may call C
 //! and the runtime, which the image links; a development body gets its PC-table row
 //! (`pc_table.zig`). Selection and allocation run with arm64's
-//! register environment and rules (`native/arm64/env.zig`); an instruction or operand
+//! register environment and rules (`mir/arm64_env.zig`); an instruction or operand
 //! outside this subset is a gap, reported with what it is (`Gap`).
 //!
 //! A frame keeps its record (`x29`, `x30`) at its low end, above the outgoing area, with
@@ -16,7 +16,7 @@
 //! entry and exit hooks run after the saves and before the restores, with the inputs or
 //! results kept below `sp` around them.
 const std = @import("std");
-const G = @import("graph.zig");
+const G = @import("../core/graph.zig");
 const M = @import("mir.zig");
 const A = @import("allocate.zig");
 const Frame = @import("frame.zig");
@@ -24,11 +24,11 @@ const JumpTables = @import("jump_table.zig");
 const PcTable = @import("pc_table.zig");
 const image = @import("../native/image.zig");
 const a64 = @import("../native/arm64/encode.zig");
-const E = @import("../native/arm64/env.zig");
+const E = @import("arm64_env.zig");
 const Kind = @import("../native/arm64/relocate.zig").Kind;
 const runtime = @import("../native/symbols.zig").runtime;
-const Bindings = @import("bindings.zig").Set;
-const Constant = @import("constant.zig");
+const Bindings = @import("../core/bindings.zig").Set;
+const Constant = @import("../core/constant.zig");
 const Reg = a64.Reg;
 
 /// What a body uses that this back end doesn't build, in the writer's words.
@@ -59,7 +59,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     } else false;
     const reg_reserved = if (protected) E.x(@backingInt(slab)).bit() else 0;
     const p = try A.allocate(m, reg_reserved, mode);
-    const tape = @import("mir_tape.zig");
+    const tape = @import("../core/mir_tape.zig");
     if (comptime tape.enabled) if (tape.active) |trace| trace.body(m, reg_reserved, mode, p);
     if (@import("builtin").mode == .debug or @import("build_options").verify_lowered) {
         A.check(m, p) catch |err| switch (err) {
@@ -507,7 +507,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
                 },
                 .import_addr => |id| try e.codeAddress(dst, bindings.imports[@backingInt(id)]),
                 .runtime_call => |rt| {
-                    const callee = @import("runtime.zig").name(rt, bindings.hosted);
+                    const callee = @import("../core/runtime.zig").name(rt, bindings.hosted);
                     try e.call(callee);
                 },
                 .hash_seed => try e.hashSeed(dst),
@@ -1545,7 +1545,7 @@ const Emit = struct {
             w.data_alignment = @max(w.data_alignment, 8);
             const offset = std.mem.alignForward(usize, w.data.items.len, 8);
             try w.data.appendNTimes(w.e.a, 0, offset + 8 - w.data.items.len);
-            try w.symbols.append(w.e.a, .{ .linkage = .{ .imported = @import("runtime.zig").seed } });
+            try w.symbols.append(w.e.a, .{ .linkage = .{ .imported = @import("../core/runtime.zig").seed } });
             try w.fixups.append(w.e.a, .{ .section = 1, .offset = offset, .symbol = w.symbols.items.len - 1, .kind = Kind.abs64.tag() });
             w.seed_slot = try w.dataSymbol(offset, 8);
             break :slot w.seed_slot.?;
@@ -1570,61 +1570,6 @@ const Emit = struct {
         try w.e.arithImm(.add, .x, reg, reg, 0, false);
     }
 };
-
-test "a loop body linked with a bare entry exits with its result" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // main() u8 { var i = 0; while i < 100 { i += 1 }; return i % 58 }, a body C calls.
-    var g = try G.Graph.init(a, .{ .params = &.{}, .result = .{ .int = .{ .bits = 8, .signed = false } }, .foreign = true });
-    const head = try g.blockWith(&.{G.word});
-    const body = try g.block();
-    const done = try g.block();
-    try g.jumpWith(head, &.{try g.emit(G.word, .{ .iconst = 0 })});
-    g.begin(head);
-    const index = g.param(head, 0);
-    const more = try g.emit(.bool_, .{ .compare = .{ .op = .lt, .operands = .{ index, try g.emit(G.word, .{ .iconst = 100 }) } } });
-    g.end(.{ .branch = .{ .cond = more, .yes = body, .no = done } });
-    g.begin(body);
-    const next = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ index, try g.emit(G.word, .{ .iconst = 1 }) } } });
-    try g.jumpWith(head, &.{next});
-    g.begin(done);
-    const rest = try g.emit(G.word, .{ .arithmetic = .{ .op = .rem, .operands = .{ index, try g.emit(G.word, .{ .iconst = 58 }) } } });
-    g.end(.{ .ret = try g.emit(.{ .int = .{ .bits = 8, .signed = false } }, .{ .convert = rest }) });
-
-    const m = try M.select(&g, .{ .rules = &E.rules });
-    const name: image.Name = .init("test", "main");
-    const bindings: Bindings = .{ .private = &.{}, .imports = &.{}, .callbacks = &.{}, .outlines = &.{}, .closures = &.{}, .shapes = &.{}, .import_shapes = &.{}, .pic = false, .hosted = false };
-    var gap: Gap = .{ .what = "" };
-    var constants: Constant.Pool = .{ .a = a, .pointer = Kind.abs64.tag() };
-    const leaf = try fragment(a, &m, name, bindings, &constants, .fast, &gap);
-    // `_start`: `bl main`, then `exit_group` with its result; no C library or runtime.
-    const start: image.Fragment = .{
-        .sections = &.{.{ .permissions = .code, .alignment = .@"4", .bytes = std.mem.sliceAsBytes(&[_]u32{ 0x94000000, 0xd2800bc8, 0xd4000001 }) }},
-        .symbols = &.{ .{ .linkage = .{ .local = .{ .section = 0, .size = 12 } } }, .{ .linkage = .{ .imported = name } } },
-        .fixups = &.{.{ .section = 0, .offset = 0, .symbol = 1, .kind = Kind.call26.tag() }},
-    };
-    const machine: @import("../native/machine.zig").Machine = .arm64_linux_musl;
-    var out: std.Io.Writer.Allocating = .init(a);
-    try std.testing.expectEqual(null, try machine.fileWriter()(a, .{
-        .target = machine,
-        .image = .{ .entry = .{ .fragment = 0, .symbol = 0 }, .fragments = &.{ start, leaf } },
-    }, &out.writer));
-    const file = out.written();
-    const header = std.mem.bytesToValue(std.elf.Elf64.Ehdr, file[0..@sizeOf(std.elf.Elf64.Ehdr)]);
-    try std.testing.expectEqual(std.elf.EM.AARCH64, header.machine);
-    const load = std.mem.bytesToValue(std.elf.Elf64.Phdr, file[header.phoff..][0..@sizeOf(std.elf.Elf64.Phdr)]);
-    try std.testing.expectEqual(64 << 10, load.@"align");
-    // Run it where it runs: on an arm64 Linux host.
-    if (!@import("../host/target.zig").target.eql(.arm64_linux)) return;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "loop", .data = file, .flags = .{ .permissions = .executable_file } });
-    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "loop", a);
-    var child = try std.process.spawn(std.testing.io, .{ .argv = &.{path} });
-    defer child.kill(std.testing.io);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 100 % 58 }, try child.wait(std.testing.io));
-}
 
 test "a conditional branch past 1 MiB goes over a `b`" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -3,10 +3,10 @@
 //! may leave changed. The numbering matches `encode.zig`'s `Mask`, so a clobber set is the
 //! encoder's write mask as it is.
 const std = @import("std");
-const R = @import("../../core/regs.zig");
-const M = @import("../../core/mir.zig");
-const enc = @import("encode.zig");
-const sysv = @import("sysv.zig");
+const R = @import("../core/regs.zig");
+const M = @import("mir.zig");
+const enc = @import("../native/x86_64/encode.zig");
+const sysv = @import("../native/x86_64/sysv.zig");
 const PReg = R.PReg;
 
 pub fn gp(r: enc.Reg) PReg {

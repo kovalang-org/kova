@@ -2,10 +2,10 @@
 //! register for its whole life, or none and its slot. The local pass of
 //! `allocate.zig` then allocates everything else around them.
 const std = @import("std");
-const G = @import("graph.zig");
+const G = @import("../core/graph.zig");
 const M = @import("mir.zig");
 const L = @import("liveness.zig");
-const R = @import("regs.zig");
+const R = @import("../core/regs.zig");
 const Reg = R.PReg;
 const Mask = R.RegSet;
 

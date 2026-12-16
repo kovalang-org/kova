@@ -66,45 +66,6 @@ pub fn place(a: std.mem.Allocator, sig: abi.Signature) abi.Error!abi.Plan {
     };
 }
 
-test "lanes go where selection's argument cursor puts them" {
-    const mir = @import("../mir.zig");
-    const G = @import("../graph.zig");
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // i: a 64-bit integer, b: a byte, f: an f64, s: an f32.
-    for ([_][]const u8{ "iiiiiiiiii", "ffffffffffff", "ifsbifsbifsbifsbifsbifsb", "ffffffffiiiiiiiiffi", "" }) |lanes| {
-        const values = try a.alloc(abi.Value, lanes.len);
-        const tys = try a.alloc(G.Ty, lanes.len);
-        for (lanes, values, tys) |c, *v, *ty| {
-            const leaf: abi.Leaf = switch (c) {
-                'i' => .{ .offset = 0, .size = 8, .kind = .signed },
-                'b' => .{ .offset = 0, .size = 1, .kind = .unsigned },
-                'f' => .{ .offset = 0, .size = 8, .kind = .float },
-                else => .{ .offset = 0, .size = 4, .kind = .float },
-            };
-            v.* = .{ .leaves = try a.dupe(abi.Leaf, &.{leaf}), .size = leaf.size, .alignment = leaf.size };
-            ty.* = switch (c) {
-                'i' => G.word,
-                'b' => .{ .int = .{ .bits = 8, .signed = false } },
-                'f' => .f64,
-                else => .f32,
-            };
-        }
-        const plan = try place(a, .{ .params = values });
-        const X = @import("../../native/x86_64/env.zig");
-        var cursor: mir.ArgCursor = .{ .conv = &X.env.private };
-        for (plan.args, tys) |arg, ty| {
-            const want: abi.Loc = switch (cursor.next(ty)) {
-                .reg => |r| .{ .reg = if (X.isXmm(r)) .{ .fpr = @intCast(@backingInt(X.xmm(r))) } else .{ .gpr = @backingInt(X.gpr(r)) } },
-                .stack => |s| .{ .stack = s },
-            };
-            try std.testing.expectEqual(want, arg.direct[0].loc);
-        }
-        try std.testing.expectEqual(std.mem.alignForward(u32, cursor.stack, 8), plan.stack_bytes);
-    }
-}
-
 test "private calls clobber what C calls do" {
     const sysv = @import("sysv.zig");
     try std.testing.expectEqual(sysv.clobbers, clobbers);

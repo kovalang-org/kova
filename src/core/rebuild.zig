@@ -4,8 +4,8 @@
 //! whose operands go through an old → new value map. Slots and item-bounds
 //! receipts are carried over with remapped IDs.
 const std = @import("std");
-const G = @import("../graph.zig");
-const Ix = @import("../index.zig");
+const G = @import("graph.zig");
+const Ix = @import("index.zig");
 const A = std.mem.Allocator;
 
 /// What becomes of one instruction of the input.

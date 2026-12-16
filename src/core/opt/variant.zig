@@ -2,7 +2,7 @@
 const std = @import("std");
 const G = @import("../graph.zig");
 const Ix = @import("../index.zig");
-const Mir = @import("../mir.zig");
+const Policy = @import("../code_policy.zig");
 const Runtime = @import("../runtime.zig");
 const A = std.mem.Allocator;
 
@@ -135,7 +135,7 @@ pub const Store = struct {
         // Only a call-free body can defer linking its frame to the panic edge.
         for (g.insts.items) |inst| {
             const calls = switch (inst.op) {
-                .mem_copy => |c| Mir.copyNeedsCall(c.bytes),
+                .mem_copy => |c| Policy.copyNeedsCall(c.bytes),
                 .mem_fill => |f| f.bytes != 0,
                 .lifetime => |l| !g.slots.items[n(l.slot)].bounded and g.slots.items[n(l.slot)].exposed,
                 else => G.effects(inst.op) == .call,

@@ -8,11 +8,11 @@
 //! the frame record). A frame's shape beyond its homes, the registers it saves
 //! and where, is a `Desc`, from which unwind information is a pure function.
 const std = @import("std");
-const G = @import("graph.zig");
+const G = @import("../core/graph.zig");
 const M = @import("mir.zig");
 const A = @import("allocate.zig");
 const L = @import("liveness.zig");
-const X = @import("../native/x86_64/env.zig");
+const X = @import("x86_64_env.zig");
 
 pub const Layout = struct {
     /// By slot: in the frame's area, its position; in an AddressSanitizer slab
@@ -660,61 +660,16 @@ test "bounded homes share bytes only where their extents are disjoint" {
 }
 
 /// Selected and allocated for each target: layout reads no target's registers.
-fn packTestGraph(g: *const G.Graph, offsets: []u64) !void {
-    for ([_]*const M.Rules{ &X.rules, &@import("../native/arm64/env.zig").rules }) |rules| {
+pub fn packTestGraph(g: *const G.Graph, offsets: []u64) !void {
+    for ([_]*const M.Rules{ &X.rules, &@import("arm64_env.zig").rules }) |rules| {
         const m = try M.select(g, .{ .rules = rules });
         const p = try A.allocate(&m, 0, .full);
         _ = try pack(&m, p, 0, offsets);
     }
 }
 
-test "building a record at its copy removes the private home and keeps other extents" {
-    const Ix = @import("index.zig");
-    const V = @import("values.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var g = try G.Graph.init(a, .{ .params = &.{}, .result = G.word });
-    const bytes = 72;
-    const temporary = try g.emit(.ptr, .{ .slot_addr = try g.slot(bytes, 8) });
-    g.bounding = true;
-    const dest_slot = try g.slot(bytes, 8);
-    const dest = try g.emit(.ptr, .{ .slot_addr = dest_slot });
-    // What the destination holds is seen outside the body.
-    g.slots.items[@backingInt(dest_slot)].exposed = true;
-    const peer_slot = try g.slot(bytes, 8);
-    const peer = try g.emit(.ptr, .{ .slot_addr = peer_slot });
-    g.bounding = false;
-    const word = try g.emit(G.word, .{ .iconst = 42 });
-    // The second home's last word is unknown: it is read outside its copy
-    // and keeps its extent.
-    for ([_]G.Value{ temporary, peer }, [_]usize{ bytes / 8, bytes / 8 - 1 }) |record, words| {
-        for (0..words) |i| {
-            const field = if (i == 0) record else try V.itemAddress(&g, record, i * 8);
-            try g.effect(.{ .store = .{ .pointer = field, .value = word } });
-        }
-    }
-    try V.copyBytes(&g, dest, temporary, .{ .size = bytes, .alignment = 8 });
-    const last = try V.read(&g, G.word, try V.itemAddress(&g, peer, bytes - 8));
-    try V.copyBytes(&g, dest, peer, .{ .size = bytes, .alignment = 8 });
-    try g.effect(.{ .lifetime = .{ .slot = peer_slot, .live = false } });
-    try g.effect(.{ .lifetime = .{ .slot = dest_slot, .live = false } });
-    g.end(.{ .ret = last });
-
-    var fault: Ix.Fault = .{};
-    var ix = try Ix.build(a, &g, &fault);
-    var counts: @import("opt/memory.zig").Counts = .{};
-    const output = (try @import("opt/memory.zig").run(a, &ix, {}, false, &counts)).?;
-    try std.testing.expectEqual(1, counts.built);
-    try std.testing.expectEqual(2, output.slots.items.len);
-    try @import("verify.zig").body(&output, &.{}, &.{}, 0, 0, 0);
-    var offsets: [2]u64 = undefined;
-    try packTestGraph(&output, &offsets);
-    try std.testing.expect(offsets[0] != offsets[1]);
-}
-
 test "extent checks see direct and projected addresses in compact copies" {
-    const V = @import("values.zig");
+    const V = @import("../core/values.zig");
     // Real bodies enable compact copies and bounded homes in different
     // tiers. Combine them here to exercise the selection/layout contract.
     const Case = struct { offset: u32, ended: ?G.Slot = null };

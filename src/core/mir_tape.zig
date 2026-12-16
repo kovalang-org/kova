@@ -1,8 +1,8 @@
 //! Portable projection of the selected MIR read by register allocation.
 const std = @import("std");
 const G = @import("graph.zig");
-const M = @import("mir.zig");
-const A = @import("allocate.zig");
+const M = @import("../mir/mir.zig");
+const A = @import("../mir/allocate.zig");
 const R = @import("regs.zig");
 const root = @import("root");
 

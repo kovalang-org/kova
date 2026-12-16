@@ -11,9 +11,9 @@
 //! `v8`–`v15` that C expects preserved (`c_saved_low`). Every instruction is three-address,
 //! and no instruction form pins a register but a C record's destination, which must survive
 //! its call.
-const R = @import("../../core/regs.zig");
-const M = @import("../../core/mir.zig");
-const a64 = @import("encode.zig");
+const R = @import("../core/regs.zig");
+const M = @import("mir.zig");
+const a64 = @import("../native/arm64/encode.zig");
 const PReg = R.PReg;
 
 pub fn x(n: u5) PReg {

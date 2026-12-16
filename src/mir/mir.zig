@@ -1,9 +1,10 @@
 //! Immutable selected instructions. Fixed operands and clobbers are explicit.
+const Policy = @import("../core/code_policy.zig");
 const std = @import("std");
-const G = @import("graph.zig");
-const R = @import("regs.zig");
-const abi = @import("abi.zig");
-const Foreign = @import("foreign.zig");
+const G = @import("../core/graph.zig");
+const R = @import("../core/regs.zig");
+const abi = @import("../core/abi.zig");
+const Foreign = @import("../core/foreign.zig");
 pub const Reg = R.PReg;
 pub const RegSet = R.RegSet;
 
@@ -2387,7 +2388,7 @@ fn selectInst(m: *Func, g: *const G.Graph, defs: []const ?*const G.Op, i: *const
         .runtime_call => |c| {
             // A count the optimiser folded to a constant, as a literal's length once
             // `String.append` is inlined: the copy needs no call.
-            if (c.callee == .memmove and g.sanitize == .none) if (integerLiteral(g, defs, c.args[2])) |bytes| if (bytes <= inline_copy_bytes) {
+            if (c.callee == .memmove and g.sanitize == .none) if (integerLiteral(g, defs, c.args[2])) |bytes| if (bytes <= Policy.inline_copy_bytes) {
                 if (bytes != 0) try copyInline(m, c.args[0], c.args[1], @intCast(bytes));
                 return;
             };
@@ -2469,9 +2470,9 @@ test "literal unsigned division and remainder select without an exit" {
     const q = try g.emit(G.word, .{ .arithmetic = .{ .op = .div, .operands = .{ n, d }, .checked_at = guard_at } });
     const r = try g.emit(G.word, .{ .arithmetic = .{ .op = .rem, .operands = .{ q, d }, .checked_at = guard_at } });
     g.end(.{ .ret = r });
-    try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+    try @import("../core/verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
 
-    const m = try select(&g, .{ .rules = &@import("../native/x86_64/env.zig").rules });
+    const m = try select(&g, .{ .rules = &@import("x86_64_env.zig").rules });
     const body = m.insts.items[g.shape.inputs()..];
     try std.testing.expectEqual(@as(usize, 3), body.len);
     try std.testing.expectEqual(Op{ .shift_imm = .{ .op = .right, .count = 3 } }, body[0].op);
@@ -2498,9 +2499,9 @@ test "a byte-order count of a literal or a range `[a..<a + k]` selects without a
         const width: u8 = if (form == .wrong_width) 4 else 8;
         _ = try g.guard(.{ .byte_order = .{ .count = count, .width = width } }, .{ .file = "t.kova", .line = 1, .col = 1 });
         g.end(.{ .ret = try g.emit(G.word, .{ .byte_swap = try g.emit(G.word, .{ .load = .{ .pointer = p } }) }) });
-        try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+        try @import("../core/verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
 
-        const m = try select(&g, .{ .rules = &@import("../native/x86_64/env.zig").rules });
+        const m = try select(&g, .{ .rules = &@import("x86_64_env.zig").rules });
         var exits: usize = 0;
         for (m.insts.items) |i| exits += @intFromBool(i.op == .exit_byte_order);
         try std.testing.expectEqual(@as(usize, @intFromBool(form == .other_start or form == .wrong_width)), exits);
@@ -2523,8 +2524,8 @@ test "a negated test of a compare's bool is one compare in its branch" {
     g.end(.{ .ret = x });
     g.begin(no);
     g.end(.{ .ret = x });
-    try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
-    for ([_]*const Rules{ &@import("../native/x86_64/env.zig").rules, &@import("../native/arm64/env.zig").rules }) |rules| {
+    try @import("../core/verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+    for ([_]*const Rules{ &@import("x86_64_env.zig").rules, &@import("arm64_env.zig").rules }) |rules| {
         const m = try select(&g, .{ .rules = rules, .matcher = true });
         // Both compares are the branch's one, negated.
         const entry = m.insts.items[g.shape.inputs()..m.blocks[@backingInt(yes)].?];
@@ -2546,9 +2547,9 @@ test "a select does not read the flags of a compare that allocation drops" {
     _ = try g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ a, b } } });
     const min = try g.emit(G.word, .{ .select = .{ .cond = cond, .yes = b, .no = a } });
     g.end(.{ .ret = min });
-    try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+    try @import("../core/verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
 
-    for ([_]*const Rules{ &@import("../native/x86_64/env.zig").rules, &@import("../native/arm64/env.zig").rules }) |rules| {
+    for ([_]*const Rules{ &@import("x86_64_env.zig").rules, &@import("arm64_env.zig").rules }) |rules| {
         var m = try select(&g, .{ .rules = rules, .matcher = true });
         const modes = [_]Alloc.Mode{ .fast, .full };
         for (modes) |mode| {
@@ -2587,9 +2588,9 @@ test "a deferred literal between a live compare and its select keeps the flags" 
     // A second use keeps the arm at its original position, before the literal.
     const result = try g.emit(.bool_, .{ .compare = .{ .op = .eq, .operands = .{ pick, arm } } });
     g.end(.{ .ret = result });
-    try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+    try @import("../core/verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
 
-    for ([_]*const Rules{ &@import("../native/x86_64/env.zig").rules, &@import("../native/arm64/env.zig").rules }) |rules| {
+    for ([_]*const Rules{ &@import("x86_64_env.zig").rules, &@import("arm64_env.zig").rules }) |rules| {
         const m = try select(&g, .{ .rules = rules, .matcher = true });
         const first = g.shape.inputs();
         try std.testing.expect(m.insts.items[first].op == .compare);
@@ -2602,7 +2603,7 @@ test "a deferred literal between a live compare and its select keeps the flags" 
 
 test "folded addresses are absent but a join edge can demand an address chain" {
     const A = @import("allocate.zig");
-    const V = @import("values.zig");
+    const V = @import("../core/values.zig");
     const expectEqual = std.testing.expectEqual;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2627,8 +2628,8 @@ test "folded addresses are absent but a join edge can demand an address chain" {
     try g.jumpWith(join, &.{null_ptr});
     g.begin(join);
     g.end(.{ .ret = g.param(join, 0) });
-    try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
-    const m = try select(&g, .{ .rules = &@import("../native/x86_64/env.zig").rules });
+    try @import("../core/verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+    const m = try select(&g, .{ .rules = &@import("x86_64_env.zig").rules });
     const start = m.blocks[@backingInt(def)].?;
     const rows = m.insts.items[start..m.blocks[@backingInt(other)].?];
     // The constant is stored from the instruction (`Rules.store_immediate`).
@@ -2643,7 +2644,7 @@ test "folded addresses are absent but a join edge can demand an address chain" {
 }
 
 test "an overlapping development copy captures every source word before storing" {
-    const V = @import("values.zig");
+    const V = @import("../core/values.zig");
     const expectEqual = std.testing.expectEqual;
     const width = G.word.bytes();
     for (2..G.max_compact_copy_words + 1) |lanes| {
@@ -2660,9 +2661,9 @@ test "an overlapping development copy captures every source word before storing"
         try V.copyBytes(&g, dest, src, .{ .size = bytes, .alignment = width });
         g.end(.{ .ret = null });
         try expectEqual(.mem_copy, std.meta.activeTag(g.insts.items[g.insts.items.len - 1].op));
-        try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+        try @import("../core/verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
 
-        const m = try select(&g, .{ .rules = &@import("../native/x86_64/env.zig").rules });
+        const m = try select(&g, .{ .rules = &@import("x86_64_env.zig").rules });
         // Before the return, the forwarded first word and all the loads
         // precede even the first overlapping write.
         const copy = m.insts.items[m.insts.items.len - 1 - 2 * lanes ..][0 .. 2 * lanes];
@@ -2679,22 +2680,9 @@ test "an overlapping development copy captures every source word before storing"
     }
 }
 
-/// The longest copy `copy` makes inline: one 16-byte chunk per XMM register.
-const inline_copy_bytes = 16 * 16;
-
-fn inlineBulkCopy(bytes: u32) bool {
-    return bytes >= 16 and bytes <= inline_copy_bytes;
-}
-
-/// In an uninstrumented graph, these fixed copies need no native call.
-/// Word-copy selection also fits within the inline bulk range.
-pub fn copyNeedsCall(bytes: u32) bool {
-    return bytes != 0 and !inlineBulkCopy(bytes);
-}
-
 fn bulk(m: *Func, g: *const G.Graph, callee: G.Runtime, dest: G.Value, src_or_byte: G.Value, bytes: u32) !void {
     if (bytes == 0) return;
-    const inline_copy = callee == .memmove and inlineBulkCopy(bytes);
+    const inline_copy = callee == .memmove and Policy.inlineBulkCopy(bytes);
     const count = if (!inline_copy or g.sanitize != .none) blk: {
         const value = try m.temp(G.word);
         try m.add(.{ .imm = bytes }, &.{}, inReg(value), 0);
@@ -3292,7 +3280,7 @@ test "the scalar calls selection places itself go where the C convention's plan 
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const targets = [_]*const Rules{ &@import("../native/x86_64/env.zig").rules, &@import("../native/arm64/env.zig").rules };
+    const targets = [_]*const Rules{ &@import("x86_64_env.zig").rules, &@import("arm64_env.zig").rules };
     // i: a word, b: a byte, f: an f64, s: an f32.
     for (targets) |rules| for ([_][]const u8{ "iiiiiiiiii", "ffffffffffff", "ifsbifsbifsbifsbifsbifsb", "ffffffffiiiiiiiiffi", "" }) |lanes| {
         const values = try a.alloc(abi.Value, lanes.len);
@@ -3319,4 +3307,41 @@ test "the scalar calls selection places itself go where the C convention's plan 
         try std.testing.expectEqual(rules.env.c.resultOf(.gpr), rules.env.abiReg(plan.ret.direct[0].loc.reg));
         try std.testing.expectEqual(rules.env.call_clobbers, rules.env.abiClobbers(plan.clobbers));
     };
+}
+
+test "lanes go where selection's argument cursor puts them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // i: a 64-bit integer, b: a byte, f: an f64, s: an f32.
+    for ([_][]const u8{ "iiiiiiiiii", "ffffffffffff", "ifsbifsbifsbifsbifsbifsb", "ffffffffiiiiiiiiffi", "" }) |lanes| {
+        const values = try a.alloc(abi.Value, lanes.len);
+        const tys = try a.alloc(G.Ty, lanes.len);
+        for (lanes, values, tys) |c, *v, *ty| {
+            const leaf: abi.Leaf = switch (c) {
+                'i' => .{ .offset = 0, .size = 8, .kind = .signed },
+                'b' => .{ .offset = 0, .size = 1, .kind = .unsigned },
+                'f' => .{ .offset = 0, .size = 8, .kind = .float },
+                else => .{ .offset = 0, .size = 4, .kind = .float },
+            };
+            v.* = .{ .leaves = try a.dupe(abi.Leaf, &.{leaf}), .size = leaf.size, .alignment = leaf.size };
+            ty.* = switch (c) {
+                'i' => G.word,
+                'b' => .{ .int = .{ .bits = 8, .signed = false } },
+                'f' => .f64,
+                else => .f32,
+            };
+        }
+        const plan = try abi.private.place(a, .{ .params = values });
+        const X = @import("x86_64_env.zig");
+        var cursor: ArgCursor = .{ .conv = &X.env.private };
+        for (plan.args, tys) |arg, ty| {
+            const want: abi.Loc = switch (cursor.next(ty)) {
+                .reg => |r| .{ .reg = if (X.isXmm(r)) .{ .fpr = @intCast(@backingInt(X.xmm(r))) } else .{ .gpr = @backingInt(X.gpr(r)) } },
+                .stack => |s| .{ .stack = s },
+            };
+            try std.testing.expectEqual(want, arg.direct[0].loc);
+        }
+        try std.testing.expectEqual(std.mem.alignForward(u32, cursor.stack, 8), plan.stack_bytes);
+    }
 }

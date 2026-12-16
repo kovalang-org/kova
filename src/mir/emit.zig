@@ -1,21 +1,22 @@
 //! Lay out x86-64 frames and encode machine instructions and allocation edits.
 const std = @import("std");
-const G = @import("graph.zig");
+const G = @import("../core/graph.zig");
 const M = @import("mir.zig");
-const abi = @import("abi.zig");
+const abi = @import("../core/abi.zig");
 const A = @import("allocate.zig");
 const L = @import("liveness.zig");
+const Policy = @import("../core/code_policy.zig");
 const Frame = @import("frame.zig");
 const JumpTables = @import("jump_table.zig");
 const PcTable = @import("pc_table.zig");
 const image = @import("../native/image.zig");
 const enc = @import("../native/x86_64/encode.zig");
-const X = @import("../native/x86_64/env.zig");
+const X = @import("x86_64_env.zig");
 const sysv = @import("../native/x86_64/sysv.zig");
 const Kind = @import("../native/x86_64/relocate.zig").Kind;
 const runtime = @import("../native/symbols.zig").runtime;
 const Reg = enc.Reg;
-const report = @import("../native/x86_64/spill_report.zig");
+const report = @import("spill_report.zig");
 const code_alignment: std.mem.Alignment = .@"16";
 const loop_alignment = code_alignment;
 const max_larger_loop_padding = 7;
@@ -23,8 +24,8 @@ const max_larger_loop_padding = 7;
 /// inside one, and its body starts on one.
 const fetch_line: std.mem.Alignment = .@"64";
 
-const Bindings = @import("bindings.zig").Set;
-const Constant = @import("constant.zig");
+const Bindings = @import("../core/bindings.zig").Set;
+const Constant = @import("../core/constant.zig");
 
 pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bindings: Bindings, constants: *Constant.Pool, mode: A.Mode) !image.Fragment {
     const a = m.a;
@@ -34,7 +35,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     } else false;
     const reserved = if (protected) X.r15.bit() else 0;
     const p = try A.allocate(m, reserved, mode);
-    const tape = @import("mir_tape.zig");
+    const tape = @import("../core/mir_tape.zig");
     if (comptime tape.enabled) if (tape.active) |trace| trace.body(m, reserved, mode, p);
     if (@import("builtin").mode == .debug or @import("build_options").verify_lowered) {
         // A retreat is full mode failing on its own assignment: a bug, which a
@@ -106,7 +107,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
     for (m.insts.items, p.points, addresses, 0..) |i, point, *address, instruction_index| {
         const next_index: u32 = @intCast(instruction_index + 1);
         if (e.report_body != null and report_block != i.block) {
-            try e.report_body.?.block(a, @backingInt(report_block), report_start, e.e.code.items.len, L.weight(depth[@backingInt(report_block)]));
+            try e.report_body.?.block(a, @backingInt(report_block), report_start, e.e.code.items.len, Policy.weight(depth[@backingInt(report_block)]));
             report_start = e.e.code.items.len;
             report_block = i.block;
         }
@@ -311,7 +312,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
             }, false),
             .data_addr => |data| try e.text(X.gpr(dst), data),
             .static_addr => |data| try e.static(X.gpr(dst), data.*),
-            .runtime_call => |rt| try e.call(@import("runtime.zig").name(rt, bindings.hosted), e.pic),
+            .runtime_call => |rt| try e.call(@import("../core/runtime.zig").name(rt, bindings.hosted), e.pic),
             .hash_seed => try e.hashSeed(X.gpr(dst)),
             .foreign_call => |c| {
                 const callee = bindings.imports[@backingInt(c.callee)];
@@ -462,7 +463,7 @@ pub fn fragment(out: std.mem.Allocator, m: *const M.Func, name: image.Name, bind
         e.e.write_mask = enc.unrestricted;
         if (i.op != .jump) try e.edits(layout.edits, point.after);
     }
-    if (e.report_body) |*body| try body.block(a, @backingInt(report_block), report_start, e.e.code.items.len, L.weight(depth[@backingInt(report_block)]));
+    if (e.report_body) |*body| try body.block(a, @backingInt(report_block), report_start, e.e.code.items.len, Policy.weight(depth[@backingInt(report_block)]));
     try e.shorten(p.inner_loops, addresses);
     const body_alignment = try e.padLoops(p.inner_loops, addresses);
     try e.tables.patch(e.data.items, m.blocks, addresses);
@@ -1154,7 +1155,7 @@ const Emit = struct {
     /// The runtime's hash seed, a load of its word: the runtime is linked into a written
     /// program, and an image in memory reaches its shared object by rel32, as its calls do.
     fn hashSeed(w: *Emit, reg: Reg) !void {
-        try w.symbols.append(w.e.a, .{ .linkage = .{ .imported = @import("runtime.zig").seed } });
+        try w.symbols.append(w.e.a, .{ .linkage = .{ .imported = @import("../core/runtime.zig").seed } });
         try w.fixups.append(w.e.a, .{
             .section = 0,
             .offset = try w.e.ripAddress(reg, true),

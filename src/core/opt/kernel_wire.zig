@@ -174,7 +174,7 @@ fn storage(t: *Tape, s: G.Storage) A.Error!void {
     try t.word(@intCast(key >> 32));
 }
 
-pub fn layout(t: *Tape, lay: @import("rebuild.zig").Layout) A.Error!void {
+pub fn layout(t: *Tape, lay: @import("../rebuild.zig").Layout) A.Error!void {
     try t.len(lay.rpo.len);
     try t.word(lay.merges);
     for (lay.rpo) |b| {

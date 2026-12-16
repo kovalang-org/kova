@@ -1,7 +1,7 @@
 //! Read-only image closure and the scalar coverage matrix. No body emission here.
 const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
-const Opt = @import("opt/pipeline.zig");
+const Opt = @import("opt_policy.zig");
 const C = @import("../checked.zig");
 const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
@@ -1235,7 +1235,7 @@ pub const Plan = struct {
     }
 
     pub fn binding(p: *const Plan, n: image.Name, copies: []const image.Name) bool {
-        if (std.mem.eql(u8, n.scope, @import("opt/specialise.zig").scope)) {
+        if (std.mem.eql(u8, n.scope, Opt.specialise_scope)) {
             for (copies) |name| if (std.mem.eql(u8, name.spelling, n.spelling)) return true;
             return false;
         }

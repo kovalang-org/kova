@@ -11,12 +11,12 @@ const Clone = @import("clone.zig");
 const Display = @import("display.zig");
 const Walk = @import("walk.zig");
 const F = @import("../checked.zig").facts;
-const Mir = @import("mir.zig");
+const Mir = @import("../mir/mir.zig");
 const FragmentCache = @import("fragment_cache.zig").Cache;
 const Constant = @import("constant.zig");
 const Scratch = @import("../scratch_arena.zig");
-const emit = @import("emit.zig");
-const emit_arm64 = @import("emit_arm64.zig");
+const emit = @import("../mir/emit.zig");
+const emit_arm64 = @import("../mir/emit_arm64.zig");
 const translate = @import("translate.zig");
 const Task = @import("task_record.zig");
 const task_emit = @import("task_emit.zig");
@@ -26,6 +26,7 @@ const A = std.mem.Allocator;
 
 const Bindings = @import("bindings.zig");
 const Opt = @import("opt/pipeline.zig");
+const OptPolicy = @import("opt_policy.zig");
 const Transport = @import("transport.zig");
 const Inline = @import("opt/inline.zig");
 const LeadingGuard = @import("opt/leading_guard.zig");
@@ -654,7 +655,7 @@ const Compile = struct {
             if (Receipt.lane) |l| l.observe(k.name, stage, status, g, k.c.p.module.typeDecls());
         }
 
-        pub inline fn skips(k: Checker, config: Opt.Config, g: *const G.Graph) void {
+        pub inline fn skips(k: Checker, config: OptPolicy.Config, g: *const G.Graph) void {
             if (Receipt.lane) |l| {
                 var passes = config.passes.iterator();
                 while (passes.next()) |pass| l.observe(k.name, @tagName(pass), "skipped", g, k.c.p.module.typeDecls());
@@ -897,7 +898,7 @@ fn Demand(comptime Sink: type) type {
                 const bindings = d.ctx.bindings;
                 if (at == bindings.private.len) {
                     const original = d.names[e];
-                    d.names[at] = .init(Specialise.scope, try std.fmt.allocPrintSentinel(d.a, "{d}:{s}", .{ ordinal, original.spelling }, 0));
+                    d.names[at] = .init(OptPolicy.specialise_scope, try std.fmt.allocPrintSentinel(d.a, "{d}:{s}", .{ ordinal, original.spelling }, 0));
                     d.shapes[at] = d.shapes[e];
                     bindings.private = d.names[0 .. at + 1];
                     bindings.shapes = d.shapes[0 .. at + 1];
@@ -1243,9 +1244,9 @@ const Native = struct {
         if (p.optimise.unroll) if (Receipt.lane) |l| l.observe(name, "unroll", if (g == built) "unchanged" else "edited", g, p.module.typeDecls());
         const selected = try Mir.selectWithRows(g, .{
             .rules = switch (n.target.arch) {
-                .x86_64 => &@import("../native/x86_64/env.zig").rules,
+                .x86_64 => &@import("../mir/x86_64_env.zig").rules,
                 // Apple's arm64 C convention differs from AAPCS64 in its placement alone.
-                .arm64 => if (n.target.os == .macos) &@import("../native/arm64/env.zig").apple_rules else &@import("../native/arm64/env.zig").rules,
+                .arm64 => if (n.target.os == .macos) &@import("../mir/arm64_env.zig").apple_rules else &@import("../mir/arm64_env.zig").rules,
             },
             .direct_code = p.release and p.optimise.passes.contains(.specialise),
             .mul_immediate = p.release,
@@ -1258,7 +1259,7 @@ const Native = struct {
             .shapes = bindings.shapes,
         }, &n.rows);
         defer n.rows.recycle(&selected);
-        const mode: @import("allocate.zig").Mode = if (p.release) .full else .fast;
+        const mode: @import("../mir/allocate.zig").Mode = if (p.release) .full else .fast;
         const emitted = (switch (n.target.arch) {
             .x86_64 => emit.fragment(n.a, &selected, name, bindings, &n.constants, mode),
             .arm64 => emit_arm64.fragment(n.a, &selected, name, bindings, &n.constants, mode, &n.gap),

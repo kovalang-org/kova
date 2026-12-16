@@ -87,7 +87,7 @@ import time
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
-CORE_SOURCE = r'(?:src/core/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|src/(?:main|facts|value_types|checked_walk)\.zig$)'
+CORE_SOURCE = r'(?:src/(?:core|mir)/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|src/(?:main|facts|value_types|checked_walk)\.zig$)'
 # Writers of the build/test/diagnostic contract, not the whole driver or checker.
 CLI_OUTPUT = (r'src/(?:(?:main|diag|io_failure|core/route|native/report)\.zig|driver/'
               r'(?:cli|target|diagnose|test_selection|test_replay|run_tests|core_oracle|programs|'
@@ -115,10 +115,10 @@ ROUTES = (
     Route('compiler source', r'(?:src/|lib/|vendor/|build(?:_runtime)?\.zig)(?!.*\.md$)', fast=frozenset({'units', 'build'}),
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
-    Route('code generation or std', r'(?:src/(?:core|lower|opt|native)(?:/|\.zig$)|lib/std/)(?!.*\.md$)',
+    Route('code generation or std', r'(?:src/(?:core|lower|opt|mir|native)(?:/|\.zig$)|lib/std/)(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
     # How a program for arm64 Linux is built: by hand, every case, to find new passes too.
-    Route('arm64 code', r'src/(?:native/arm64/|core/emit_arm64\.zig|native/elf\.zig|target\.zig)',
+    Route('arm64 code', r'src/(?:native/arm64/|mir/(?:emit_arm64|arm64_env)\.zig|native/elf\.zig|target\.zig)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64 corpus'})),
     # The lane's own tooling, which runs and judges the cases: the sample; by hand, every case.
     Route('arm64 case lane', r'(?:src/cases(?:/|\.zig)|tests/targets/|tools/target_cases\.py$)',
@@ -198,7 +198,7 @@ ROUTES = (
     Route('value walks', r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
           gate=frozenset({'runtime-probes'})),
     Route('link or std I/O', r'(?:src/native/(?:static_)?link|lib/std/(?:net|io|fs|task|process)\b)', gate=RUNTIME_LANES),
-    Route('lowering, optimiser or native', r'src/(?:lower|opt|native|host)(?:/|\.zig$)', gate=frozenset({'native-probes'})),
+    Route('lowering, optimiser or native', r'src/(?:lower|opt|mir|native|host)(?:/|\.zig$)', gate=frozenset({'native-probes'})),
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:parser(?:/.*)?|lexer|ast|format|doc|diag|driver/(?:diagnose|fixes))\.zig$',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),

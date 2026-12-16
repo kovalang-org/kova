@@ -4,7 +4,7 @@
 //! writes, which the emitter keeps as scratch, and where the private and C conventions put
 //! arguments and results. Selection, allocation, liveness, frame layout and the allocation
 //! checker read registers only through these; each target numbers its own registers
-//! (`native/x86_64/env.zig`, `native/arm64/env.zig`) and its emitter maps a number to an
+//! (`mir/x86_64_env.zig`, `mir/arm64_env.zig`) and its emitter maps a number to an
 //! encoding.
 const std = @import("std");
 const abi = @import("abi.zig");

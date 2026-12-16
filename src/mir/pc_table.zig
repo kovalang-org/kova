@@ -4,7 +4,7 @@
 //! accesses, each start offset with its line, gathered while encoding, then
 //! written beside the code as the fragment's third section.
 const std = @import("std");
-const G = @import("graph.zig");
+const G = @import("../core/graph.zig");
 const image = @import("../native/image.zig");
 
 /// No line: before a body's first, or a field of a relative offset that

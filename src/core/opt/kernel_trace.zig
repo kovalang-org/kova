@@ -1,7 +1,7 @@
 //! Observe the inputs and outputs of selected core graph rewrites.
 const std = @import("std");
 const G = @import("../graph.zig");
-const Rebuild = @import("rebuild.zig");
+const Rebuild = @import("../rebuild.zig");
 const wire = @import("kernel_wire.zig");
 const A = std.mem.Allocator;
 

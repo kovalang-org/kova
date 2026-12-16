@@ -9,7 +9,8 @@
 const std = @import("std");
 const G = @import("../graph.zig");
 const Ix = @import("../index.zig");
-const Rebuild = @import("rebuild.zig");
+const Policy = @import("../code_policy.zig");
+const Rebuild = @import("../rebuild.zig");
 const V = @import("../values.zig");
 const CallAccess = @import("access.zig");
 const Lanes = @import("lanes.zig");
@@ -178,7 +179,6 @@ const Piece = struct {
 /// most 512 bytes; a piece copied from other storage is one copy however
 /// wide, so the home may be larger.
 const max_pieces = 64;
-const max_zeros = 512;
 const max_built = 4096;
 
 /// A whole copy into a slot it alone writes, whose source the walk
@@ -891,7 +891,7 @@ const Memory = struct {
                 built = true;
             },
             .value => built = true,
-        } else if (built and zeros <= max_zeros) {
+        } else if (built and zeros <= Policy.max_zeros) {
             m.acts[i] = .{ .recipe = .{ .start = @intCast(start), .len = @intCast(pieces.len) } };
             counts.built += 1;
             try m.writeCovered(dest, c.bytes, true);

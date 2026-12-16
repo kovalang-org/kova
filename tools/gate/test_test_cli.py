@@ -99,7 +99,7 @@ class Routing(unittest.TestCase):
             'tools/check_docs_integration.py': {'docs', 'tools'},
             'tools/test_check_docs.py': {'docs', 'tools'},
             'src/native/arm64/encode.zig': {'lowering, optimiser or native', 'arm64 code'},
-            'src/core/emit_arm64.zig': {'arm64 code'},
+            'src/mir/emit_arm64.zig': {'code generation or std', 'lowering, optimiser or native', 'arm64 code'},
             'src/cases/actions.zig': {'arm64 case lane', 'case runner'},
             'tests/targets/linux-arm64.txt': {'arm64 case lane'},
             'tools/target_cases.py': {'arm64 case lane', 'tools'},

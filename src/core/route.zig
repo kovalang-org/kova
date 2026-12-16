@@ -3,7 +3,7 @@
 const std = @import("std");
 const C = @import("../checked.zig");
 const native = @import("../driver/native_build.zig");
-const spill_report = @import("../native/x86_64/spill_report.zig");
+const spill_report = @import("../mir/spill_report.zig");
 const runtime = @import("../driver/c_build.zig").NativeRuntime;
 const targets = @import("../native/machine.zig");
 const Task = @import("task_record.zig");
@@ -190,7 +190,7 @@ pub fn traces(release: bool, library: bool) bool {
     return !release and !library;
 }
 
-const Optimise = @import("opt/pipeline.zig").Config;
+const Optimise = @import("opt_policy.zig").Config;
 
 /// What an image's bodies are optimised with: `KOVA_INTERNAL_OPT`'s passes and
 /// switches (`opt`), else the tier's default; operators splice only where the

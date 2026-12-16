@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pin checked expression tag access in core and the checked facts exporter, and the
-lines of the files that import the MIR (`core/mir.zig`) that pick out a store.
+lines of the files that import the MIR (`mir/mir.zig`) that pick out a store.
 
 A store of a constant has no value operand (`Rules.zero_register`, `Rules.store_immediate`), so a store's operand 0 may be
 its address: each listed line reads a store's operands only through `mir.memoryOperands`,
@@ -30,12 +30,24 @@ ALLOWED = {
         'try writeValue(w, @field(value, field));': 1,
         '.@"struct" => |info| inline for (info.field_names) |name| e.add(field, @field(value, name)),': 1,
     }),
-    'core/mir.zig': collections.Counter({
+    'mir/mir.zig': collections.Counter({
         # Only the fields of MIR Rows, not checked expressions.
         'const list = &@field(r, field);': 1,
         'list.* = @field(m, field);': 1,
         'inline for (@typeInfo(Rows).@"struct".field_names) |field| @field(r, field).deinit(a);': 1,
         'inline for (@typeInfo(Rows).@"struct".field_names) |field| @field(m, field) = @field(r, field);': 1,
+    }),
+    'mir/x86_64_env.zig': collections.Counter({
+        # Map MIR and encoder tags, not checked expressions.
+        'if (@backingInt(@field(M.Cond, name)) != @backingInt(@field(enc.Cond, x86_name))) @compileError("condition numbering: " ++ name);': 1,
+        'inline else => |o| @field(enc.Alu, @tagName(o)),': 1,
+        'inline else => |o| @field(enc.Shift, @tagName(o)),': 1,
+        'inline else => |o| @field(enc.FloatWidth, @tagName(o)),': 1,
+        'inline else => |o| @field(enc.FloatAlu, @tagName(o)),': 1,
+    }),
+    'core/opt_policy.zig': collections.Counter({
+        # Set a named simplification flag, not a checked expression tag.
+        '@field(parts.?, f) = true;': 1,
     }),
     'core/plan.zig': collections.Counter({
         'const payload: *const C.Expr.Kind = &x.kind;': 1,
@@ -132,16 +144,16 @@ STORE = re.compile(r'^[ \t]*(?:inline[ \t]+)?(?:\.\w+[ \t]*,[ \t]*)*\.store\b[ \
                    r'|\.store\b[ \t]*(?:,[ \t]*\.\w+[ \t]*)*=>|\bop[ \t]*[!=]=[ \t]*\.store\b|\.store[ \t]*[!=]=|\b[oO]p\.store\b'
                    r'|\.store\b.*\bactiveTag\b|\bactiveTag\b.*\.store\b|\bOp,[ \t]*"store"', re.M)
 STORE_READERS = {
-    'core/emit.zig': collections.Counter({
+    'mir/emit.zig': collections.Counter({
         '.load, .store => |mem| access: {': 1,
     }),
-    'core/emit_arm64.zig': collections.Counter({
+    'mir/emit_arm64.zig': collections.Counter({
         '.load, .store => |mem| if (mem.ty.isFloat())': 1,
         # A pair's two stores: their types and places; operands through `memoryOperands`.
         'if (second.block != first.block or first.op != .store or second.op != .store) return false;': 1,
         'const mems = [2]M.Memory{ first.op.store, second.op.store };': 1,
     }),
-    'core/frame.zig': collections.Counter({
+    'mir/frame.zig': collections.Counter({
         # Slot lifetimes and flag slots: the address and type alone.
         '.store, .load => |mem| if (mem.slot) |s| if (!m.slots[@backingInt(s)].bounded) {': 1,
         'const initializes = i.op == .store and mem.offset == 0 and mem.ty.bytes() == m.slots[k].size;': 1,
@@ -149,7 +161,7 @@ STORE_READERS = {
         '.store => |mem| if (flagSlot(m, mem)) if (M.memoryOperands(i.op, m.uses(i)).value) |stored| {': 1,
         '.load, .store => |mem| {': 1,
     }),
-    'core/mir.zig': collections.Counter({
+    'mir/mir.zig': collections.Counter({
         # The accessor itself.
         '.load, .store => |mem| mem,': 1,
         # `Func.leaf`: the tag alone, no operand.
@@ -208,7 +220,7 @@ if __name__ == '__main__':
                       'const name = "kind";\nreturn @field(node, name);'):
         assert accesses(local + '\n' + forbidden) - accesses(local), forbidden
     src = Path(__file__).resolve().parents[1] / 'src'
-    sources = sorted((src / 'core').glob('*.zig')) + [src / 'checker/facts.zig']
+    sources = sorted((src / 'core').glob('*.zig')) + sorted((src / 'mir').glob('*.zig')) + [src / 'checker/facts.zig']
     for source in sources:
         check(source, ALLOWED.get(source.relative_to(src).as_posix(), collections.Counter()))
     # Each way to pick out a store counts; an encoder's `.store` access does not.

@@ -5,8 +5,8 @@ const std = @import("std");
 const G = @import("../graph.zig");
 const F = @import("../../checked.zig").facts;
 const Ix = @import("../index.zig");
-const L = @import("../liveness.zig");
-const Rebuild = @import("rebuild.zig");
+const Policy = @import("../code_policy.zig");
+const Rebuild = @import("../rebuild.zig");
 const V = @import("../values.zig");
 const Memory = @import("../descriptor_words.zig").Memory;
 const Lanes = @import("lanes.zig");
@@ -717,7 +717,7 @@ fn priorities(p: *const Planner) Error![]Rank {
         while (k != none) : (k = p.accesses.items[k].next) {
             try spend(p.left, 1);
             const x = p.accesses.items[k];
-            if (x.span.overlaps(cell.span)) r.weight +|= L.weight(depth[n(x.block)]);
+            if (x.span.overlaps(cell.span)) r.weight +|= Policy.weight(depth[n(x.block)]);
         }
     }
     std.mem.sortUnstable(Rank, order, {}, Rank.heavier);

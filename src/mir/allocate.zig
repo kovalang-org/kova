@@ -4,12 +4,12 @@
 //! life (`assign.zig`). An eviction cuts a local's register segment, leaving
 //! a reload after the cut and a store at its definition.
 const std = @import("std");
-const G = @import("graph.zig");
+const G = @import("../core/graph.zig");
 const M = @import("mir.zig");
 const L = @import("liveness.zig");
 const assign = @import("assign.zig");
-const R = @import("regs.zig");
-const X = @import("../native/x86_64/env.zig");
+const R = @import("../core/regs.zig");
+const X = @import("x86_64_env.zig");
 const Reg = R.PReg;
 const Mask = R.RegSet;
 
@@ -865,7 +865,7 @@ fn checkEdits(m: *const M.Func, p: Plan, regs: *State, written: []const ?SpillWr
 /// Every allocator fixture runs against each target's environment: x86-64's,
 /// two-address with 14 allocatable general registers, and arm64's, three-address
 /// with 26.
-const test_envs = [_]*const R.RegEnv{ &X.env, &@import("../native/arm64/env.zig").env };
+const test_envs = [_]*const R.RegEnv{ &X.env, &@import("arm64_env.zig").env };
 
 /// Two caller-saved general registers, the first argument register, the first
 /// preserved general register and a caller-saved one apart from the first two.
@@ -1178,9 +1178,9 @@ test "a loop shares a wide multiplier, rematerializing a single instruction only
         product = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ product, k } } });
     }
     try g.jumpWith(head, &.{product});
-    try @import("verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
+    try @import("../core/verify.zig").body(&g, &.{}, &.{}, 0, 0, 0);
 
-    for ([_]*const M.Rules{ &X.rules, &@import("../native/arm64/env.zig").rules }) |rules| {
+    for ([_]*const M.Rules{ &X.rules, &@import("arm64_env.zig").rules }) |rules| {
         const m = try M.select(&g, .{ .rules = rules, .block_layout = true });
         const p = try allocate(&m, 0, .full);
         try check(&m, p);

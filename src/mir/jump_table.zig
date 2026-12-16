@@ -1,6 +1,6 @@
 //! Reserve fragment-local read-only words and fill their code deltas after layout.
 const std = @import("std");
-const G = @import("graph.zig");
+const G = @import("../core/graph.zig");
 
 const Table = struct { offset: usize, anchor: usize, targets: []const G.Block };
 list: std.ArrayList(Table) = .empty,

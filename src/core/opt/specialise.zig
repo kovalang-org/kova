@@ -2,10 +2,9 @@
 const std = @import("std");
 const G = @import("../graph.zig");
 const Ix = @import("../index.zig");
-const R = @import("rebuild.zig");
+const R = @import("../rebuild.zig");
 const A = std.mem.Allocator;
 
-pub const scope = "core specialisation";
 pub const Key = struct { callee: G.Entry, lane: G.Value, code: G.Code };
 pub const Counts = struct { redirected: usize = 0 };
 

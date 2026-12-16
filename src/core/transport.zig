@@ -9,7 +9,7 @@ const G = @import("graph.zig");
 const V = @import("values.zig");
 const F = @import("../checked.zig").facts;
 const declAt = @import("../checked.zig").declAt;
-const Rebuild = @import("opt/rebuild.zig");
+const Rebuild = @import("rebuild.zig");
 const A = std.mem.Allocator;
 
 const max_payload = 16;

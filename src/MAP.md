@@ -187,10 +187,7 @@ See [README](README.md) for the pipeline and entry points.
 
 - [`abi.zig`](core/abi.zig) — C calling conventions as data (src/design/core-lowering.md, foreign bindings): one pure placement function per convention maps a signature, each by-value record flattened to its scalar leaves, to a `Plan` that says where every byte of every argument and of the result travels.
 - [`action_audit.zig`](core/action_audit.zig) — Checks that lowering consumes the checked cleanup points of one emitted body.
-- [`allocate.zig`](core/allocate.zig) — Register allocation of selected instructions.
-- [`assign.zig`](core/assign.zig) — Full allocation's global registers: a value that crosses blocks keeps one register for its whole life, or none and its slot.
 - [`bindings.zig`](core/bindings.zig) — Image-wide names and prototypes shared by the core code consumers.
-- [`block_order.zig`](core/block_order.zig) — The order release selection lays a body's blocks out in, which is the emission order, for every target.
 - [`bounds.zig`](core/bounds.zig) — Small, use-site bounds for integers.
 - [`build.zig`](core/build.zig) — Compile exactly the admitted image, using scratch that is reset per body.
 - [`c_entry.zig`](core/c_entry.zig) — Inbound C entries of Kova functions: an `export fn`, a header callback or a function given an `export fn` type.
@@ -198,33 +195,29 @@ See [README](README.md) for the pipeline and entry points.
 - [`capability.zig`](core/capability.zig) — Concrete task capabilities recognized at the scheduler boundary.
 - [`channel.zig`](core/channel.zig) — Scalar control-plane bindings for std channels.
 - [`clone.zig`](core/clone.zig) — Clone recipes borrow an evaluated value and initialize a distinct owner.
+- [`code_policy.zig`](core/code_policy.zig) — Cost and copy rules shared by optimisation and native lowering.
 - [`constant.zig`](core/constant.zig) — A constant folded to literals, laid out once as read-only storage with the program's extent.
 - [`descriptor.zig`](core/descriptor.zig) — Typed contiguous runs.
 - [`descriptor_words.zig`](core/descriptor_words.zig) — Descriptor word identity: exact reaching stores, private input copies, a short no-clobber interval at a local snapshot, and repeated reads of a word through one pointer with nothing between that can write it.
 - [`display.zig`](core/display.zig) — Type-planned display bodies.
 - [`drop.zig`](core/drop.zig) — Typed cleanup recipes.
-- [`emit.zig`](core/emit.zig) — Lay out x86-64 frames and encode machine instructions and allocation edits.
-- [`emit_arm64.zig`](core/emit_arm64.zig) — Lay out arm64 frames and encode the selected instructions and allocation edits: the arm64 back end, for bodies of integer, pointer and scalar float values that may call C and the runtime, which the image links; a development body gets its PC-table row (`pc_table.zig`).
 - [`foreign.zig`](core/foreign.zig) — C prototypes as core lanes, from declarations: scalars as their lanes, records by value as the address of a home with their leaves (`abi.Value`), which the target's convention places at selection (`abi.zig`).
 - [`fragment_cache.zig`](core/fragment_cache.zig) — Development fragments use the loader's wire format.
-- [`frame.zig`](core/frame.zig) — Physical stack homes.
 - [`graph.zig`](core/graph.zig) — Typed core graph.
 - [`graph_receipt.zig`](core/graph_receipt.zig) — Read-only graph and demand observations.
 - [`handoff.zig`](core/handoff.zig) — Entries around a `#c(blocks)` body in an image that may run on epoll workers.
 - [`heap_check.zig`](core/heap_check.zig) — The checked std heap recipes reject NaN before acquiring an item or run.
 - [`index.zig`](core/index.zig) — One index of a frozen core graph, shared by the verifier and the optimiser's passes: definitions, predecessors, reverse postorder and dominator intervals; `analyse` adds use counts, loop headers and closed slots.
 - [`intrinsic.zig`](core/intrinsic.zig) — Compiler-supplied leaf entries.
-- [`jump_table.zig`](core/jump_table.zig) — Reserve fragment-local read-only words and fill their code deltas after layout.
-- [`liveness.zig`](core/liveness.zig) — Control flow and liveness of selected instructions.
 - [`llvm.zig`](core/llvm.zig) — Print verified scalar core as LLVM IR.
-- [`mir.zig`](core/mir.zig) — Immutable selected instructions.
 - [`mir_replay.zig`](core/mir_replay.zig) — Standalone ReleaseFast baseline: replay the compiler's actual allocator.
 - [`mir_tape.zig`](core/mir_tape.zig) — Portable projection of the selected MIR read by register allocation.
 - [`occurrence.zig`](core/occurrence.zig) — Subtree cursor over owning-edge identities, including holes in instances.
+- [`opt_policy.zig`](core/opt_policy.zig) — Closed optimiser settings shared by planning and the pass driver.
 - [`os.zig`](core/os.zig) — Checked std::os declarations bind to C shims with scalar and address operands.
 - [`parts.zig`](core/parts.zig) — A partial drop walks only the tracked paths.
-- [`pc_table.zig`](core/pc_table.zig) — A body's row of the development PC table (`struct kova_pc_func` in `runtime/core/trace.h`), the same on every target: the calls it makes, each return offset with its line, and under the checking heap its raw-pointer accesses, each start offset with its line, gathered while encoding, then written beside the code as the fragment's third section.
 - [`plan.zig`](core/plan.zig) — Read-only image closure and the scalar coverage matrix.
+- [`rebuild.zig`](core/rebuild.zig) — Write a pass's output: a new graph from the input and the edits the pass decided on it.
 - [`regs.zig`](core/regs.zig) — Registers as data.
 - [`roots.zig`](core/roots.zig) — Typed boundary recipes for startup and test launchers.
 - [`route.zig`](core/route.zig) — Builds, links and runs a whole image.
@@ -266,13 +259,11 @@ See [README](README.md) for the pipeline and entry points.
 - [`pipeline.zig`](core/opt/pipeline.zig) — The optimiser's driver: runs the passes over each body between verification and selection, alternating two arenas, and verifies the output.
 - [`places.zig`](core/opt/places.zig) — Find checked items that can use a taken-edge proof on their input graph.
 - [`promote.zig`](core/opt/promote.zig) — Turn closed frame cells into SSA: discover disjoint cells, place live parameters at iterated dominance frontiers, and rename along the dominator tree.
-- [`rebuild.zig`](core/opt/rebuild.zig) — Write a pass's output: a new graph from the input and the edits the pass decided on it.
 - [`select.zig`](core/opt/select.zig) — Form scalar selects from small private arms.
 - [`select_test.zig`](core/opt/select_test.zig) — Select formation fixtures inspect the graph; a correct result alone cannot distinguish branchless code from a diamond left unchanged.
 - [`simplify.zig`](core/opt/simplify.zig) — simplify: fold constants and identities, reuse loads along single-predecessor chains, place reads of the hash seed, resolve constant branches, thread known join tests, forward empty jumps, merge single-predecessor blocks and delete dead operations, in one walk over the input and one rebuild.
 - [`snapshot_paths.zig`](core/opt/snapshot_paths.zig) — Path leaves: read a snapshot's lanes from its unchanged source, and copy only on the paths that need the copy.
 - [`specialise.zig`](core/opt/specialise.zig) — Release copies for known callback or continuation code, never for context.
-- [`specialise_test.zig`](core/opt/specialise_test.zig) — Structural checks for copy admission, recursive routing and late splices.
 - [`switches.zig`](core/opt/switches.zig) — Tests of one key: a chain of equality tests of one integer against literals, however the source wrote it (an or-chain of `==`, an and-chain of `!=`, `if`/`else if`, a small `match`), becomes a `switch` where `G.Switch.plan` dispatches its keys better than the chain does (src/design/optimiser.md, "Tests of one key").
 - [`unroll.zig`](core/opt/unroll.zig) — Unroll a small counted loop that checks (src/design/optimiser.md, "Unrolled checked loops"): `factor` iterations a pass behind one test of the trip count, then the loop as written for the rest.
 - [`variant.zig`](core/opt/variant.zig) — Compact image-owned copies of final graphs, never their build arenas or indexes.
@@ -280,6 +271,7 @@ See [README](README.md) for the pipeline and entry points.
 ## driver
 
 - [`add.zig`](driver/add.zig) — Add or inspect a dependency of the nearest package.
+- [`backend_test.zig`](driver/backend_test.zig) — Tests that span optimisation, native lowering and file linking.
 - [`build_outputs.zig`](driver/build_outputs.zig) — Private build products and their publication in the destination directory.
 - [`c_build.zig`](driver/c_build.zig) — Read C headers and build C objects and support code for system linking.
 - [`cli.zig`](driver/cli.zig) — The public command-line grammar.
@@ -298,6 +290,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`programs.zig`](driver/programs.zig) — Run one program or stage and publish the whole target's build outputs.
 - [`run_tests.zig`](driver/run_tests.zig) — Run native tests and report verdicts, including expected panics.
 - [`spans.zig`](driver/spans.zig) — A package file's declaration-only parse.
+- [`specialise_test.zig`](driver/specialise_test.zig) — Structural checks for copy admission, recursive routing and late splices.
 - [`std_pack.zig`](driver/std_pack.zig) — Compile embedded std for one native development image form.
 - [`std_units.zig`](driver/std_units.zig) — Embed std sources and load the modules reached by a build.
 - [`target.zig`](driver/target.zig) — Resolve a command's path before reading any sources.
@@ -331,6 +324,22 @@ See [README](README.md) for the pipeline and entry points.
 - [`runtime.zig`](host/platform/runtime.zig) — Hosted resolver, beside GNU's C library on Linux or `libSystem` on macOS.
 - [`test_fork.zig`](host/platform/test_fork.zig) — A run's in-memory tests, each forked from one helper that loaded and bound their code once (src/design/build.md, "In memory"), so a test costs a `fork`, not an exec, a dynamic load and a bind of its own.
 
+## mir
+
+- [`allocate.zig`](mir/allocate.zig) — Register allocation of selected instructions.
+- [`arm64_env.zig`](mir/arm64_env.zig) — The arm64 register environment and selection rules.
+- [`assign.zig`](mir/assign.zig) — Full allocation's global registers: a value that crosses blocks keeps one register for its whole life, or none and its slot.
+- [`block_order.zig`](mir/block_order.zig) — The order release selection lays a body's blocks out in, which is the emission order, for every target.
+- [`emit.zig`](mir/emit.zig) — Lay out x86-64 frames and encode machine instructions and allocation edits.
+- [`emit_arm64.zig`](mir/emit_arm64.zig) — Lay out arm64 frames and encode the selected instructions and allocation edits: the arm64 back end, for bodies of integer, pointer and scalar float values that may call C and the runtime, which the image links; a development body gets its PC-table row (`pc_table.zig`).
+- [`frame.zig`](mir/frame.zig) — Physical stack homes.
+- [`jump_table.zig`](mir/jump_table.zig) — Reserve fragment-local read-only words and fill their code deltas after layout.
+- [`liveness.zig`](mir/liveness.zig) — Control flow and liveness of selected instructions.
+- [`mir.zig`](mir/mir.zig) — Immutable selected instructions.
+- [`pc_table.zig`](mir/pc_table.zig) — A body's row of the development PC table (`struct kova_pc_func` in `runtime/core/trace.h`), the same on every target: the calls it makes, each return offset with its line, and under the checking heap its raw-pointer accesses, each start offset with its line, gathered while encoding, then written beside the code as the fragment's third section.
+- [`spill_report.zig`](mir/spill_report.zig) — Opt-in metadata for counting the selected instructions of each emitted body.
+- [`x86_64_env.zig`](mir/x86_64_env.zig) — The x86-64 register environment: numbers 0–15 are the general registers in encoding order, 16–31 `xmm0`–`xmm15`, and 32 the x87 stack, which no value lives in but a call may leave changed.
+
 ## native
 
 - [`ar.zig`](native/ar.zig) — An archive's symbol index, for the static linker: GNU's (`/`, big-endian offsets, ELF members), as the pinned Linux bundles are written, or BSD's (`__.SYMDEF`, little-endian, Mach-O members), as `ranlib` and Zig's archiver write them for macOS.
@@ -360,7 +369,6 @@ See [README](README.md) for the pipeline and entry points.
 ## native/arm64
 
 - [`encode.zig`](native/arm64/encode.zig) — arm64 (A64) instruction words: each instruction is one little-endian 4-byte word.
-- [`env.zig`](native/arm64/env.zig) — The arm64 register environment and selection rules.
 - [`relocate.zig`](native/arm64/relocate.zig) — arm64 relocation vocabulary and its encoding in a written executable: the ELF `R_AARCH64_*` fields generated code, its entry, musl, compiler-rt and the runtime's archives use.
 
 ## native/link_tests
@@ -371,9 +379,7 @@ See [README](README.md) for the pipeline and entry points.
 ## native/x86_64
 
 - [`encode.zig`](native/x86_64/encode.zig) — x86-64 instruction bytes for native selection.
-- [`env.zig`](native/x86_64/env.zig) — The x86-64 register environment: numbers 0–15 are the general registers in encoding order, 16–31 `xmm0`–`xmm15`, and 32 the x87 stack, which no value lives in but a call may leave changed.
 - [`relocate.zig`](native/x86_64/relocate.zig) — x86-64 relocation vocabulary and in-memory encoding.
-- [`spill_report.zig`](native/x86_64/spill_report.zig) — Opt-in metadata for counting the selected instructions of each emitted body.
 - [`sysv.zig`](native/x86_64/sysv.zig) — SysV x86-64 frame entry and exit: argument registers, stack alignment, and the probes that keep a large frame from skipping a guard page.
 
 ## parser

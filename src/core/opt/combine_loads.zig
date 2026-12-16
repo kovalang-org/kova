@@ -4,7 +4,7 @@
 const std = @import("std");
 const G = @import("../graph.zig");
 const Ix = @import("../index.zig");
-const Rebuild = @import("rebuild.zig");
+const Rebuild = @import("../rebuild.zig");
 const A = std.mem.Allocator;
 
 /// Instructions walked back from a word to its first byte read.

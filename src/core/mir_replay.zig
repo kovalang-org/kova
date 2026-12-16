@@ -1,8 +1,8 @@
 //! Standalone ReleaseFast baseline: replay the compiler's actual allocator.
 const std = @import("std");
 const T = @import("mir_tape.zig");
-const A = @import("allocate.zig");
-const M = @import("mir.zig");
+const A = @import("../mir/allocate.zig");
+const M = @import("../mir/mir.zig");
 const G = @import("graph.zig");
 const R = @import("regs.zig");
 const Scratch = @import("../scratch_arena.zig");

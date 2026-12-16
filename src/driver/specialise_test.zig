@@ -1,10 +1,10 @@
 //! Structural checks for copy admission, recursive routing and late splices.
 const std = @import("std");
-const G = @import("../graph.zig");
-const Ix = @import("../index.zig");
-const Inline = @import("inline.zig");
-const S = @import("specialise.zig");
-const V = @import("variant.zig");
+const G = @import("../core/graph.zig");
+const Ix = @import("../core/index.zig");
+const Inline = @import("../core/opt/inline.zig");
+const S = @import("../core/opt/specialise.zig");
+const V = @import("../core/opt/variant.zig");
 const A = std.mem.Allocator;
 
 const entry: G.Entry = @fromBackingInt(0);
@@ -15,7 +15,7 @@ const callback: G.Shape = .{ .params = &.{.ptr}, .result = G.word };
 const wrapper: G.Shape = .{ .params = &.{ .ptr, .ptr }, .result = G.word };
 
 fn index(g: *const G.Graph, entries: []const G.Shape) !Ix.Index {
-    return @import("../verify.zig").indexed(.init("opt", "specialise fixture"), g, entries, &.{}, 0, 0, 2, 0);
+    return @import("../core/verify.zig").indexed(.init("opt", "specialise fixture"), g, entries, &.{}, 0, 0, 2, 0);
 }
 
 const Resolver = struct {
@@ -94,7 +94,7 @@ test "recursive forwarding targets one copy; the callback uses the actual contex
         else => {},
     };
 
-    const selected = try @import("../mir.zig").select(&out, .{ .rules = &@import("../../native/x86_64/env.zig").rules, .direct_code = true });
+    const selected = try @import("../mir/mir.zig").select(&out, .{ .rules = &@import("../mir/x86_64_env.zig").rules, .direct_code = true });
     var callback_calls: usize = 0;
     for (selected.insts.items) |inst| switch (inst.op) {
         .call_indirect => return error.IndirectKnownCallback,

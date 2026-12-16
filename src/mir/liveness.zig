@@ -3,9 +3,9 @@
 //! reads the live ranges of the values that cross blocks, one segment per block,
 //! and their weights, from how often each block runs as its shape suggests.
 const std = @import("std");
-const G = @import("graph.zig");
+const G = @import("../core/graph.zig");
 const M = @import("mir.zig");
-const R = @import("regs.zig");
+const R = @import("../core/regs.zig");
 
 pub const none = std.math.maxInt(u32);
 
@@ -406,13 +406,6 @@ test "layout aligns a larger loop's branch-only body, not its fallthrough guard"
     cfg.end[2] = 25;
     cfg.end[3] = 26;
     try std.testing.expectEqualSlices(LoopAlign, &.{.{ .first = 1, .skip = .none, .run_end = 25 }}, (try cfg.order(a, true)).inner_loops);
-}
-
-/// A block's weight: 8 per loop level, up to 20 levels (`opt/promote.zig` too).
-pub fn weight(depth: u16) u64 {
-    // `@min` with 20 is a `u5`, too narrow for the shift.
-    const levels: u6 = @min(depth, 20);
-    return @as(u64, 1) << 3 * levels;
 }
 
 /// What a block in a loop weighs: 32 per level, as a loop that repeats until

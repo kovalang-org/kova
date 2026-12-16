@@ -9,8 +9,9 @@ const Ix = @import("../index.zig");
 const Bounds = @import("../bounds.zig");
 const Verify = @import("../verify.zig");
 const Name = @import("../../native/image.zig").Name;
+const Parts = @import("../opt_policy.zig").SimplifyParts;
 const Places = @import("places.zig").Plan;
-const Rebuild = @import("rebuild.zig");
+const Rebuild = @import("../rebuild.zig");
 const V = @import("../values.zig");
 const Action = Rebuild.Action;
 const A = std.mem.Allocator;
@@ -24,21 +25,6 @@ pub const Counts = struct {
     threaded: u32 = 0,
     forwarded: u32 = 0,
     joined: u32 = 0,
-};
-
-/// Which rules run, for measuring them apart (`KOVA_INTERNAL_OPT`).
-pub const Parts = struct {
-    fold: bool = true,
-    @"hash-seed": bool = true,
-    reuse: bool = true,
-    branches: bool = true,
-    bounds: bool = true,
-    places: bool = true,
-    @"branch-bools": bool = false,
-    @"known-joins": bool = false,
-    forward: bool = true,
-    join: bool = true,
-    dead: bool = true,
 };
 
 /// Chains followed upwards for a branch's condition or forwards through
@@ -2391,5 +2377,59 @@ test "a missed place proof leaves the fatal check and item receipt together" {
             for (after_fold.blocks.items) |b| try testing.expect(b.term.? != .check);
             try testing.expectEqual(@as(usize, 0), after_fold.item_bounds.items.len);
         }
+    }
+}
+
+test "a slice alone can use a loop test of a separately read count, not a different or weaker bound" {
+    const proof_site: G.Site = .{ .file = "proof.kova", .line = 9, .col = 4 };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = enum { same, other_input, short };
+    for (std.enums.values(Case)) |case| {
+        var g = try G.Graph.init(arena.allocator(), .{ .params = &.{ .ptr, .ptr }, .result = G.word });
+        const xs: G.Value = @fromBackingInt(0);
+        const ys: G.Value = @fromBackingInt(1);
+        for ([_]G.Value{ xs, ys }) |v| try g.input_homes.append(g.a, .{ .address = v, .bytes = 16, .slice = true });
+        const eight = try g.emit(G.word, .{ .iconst = 8 });
+        const ptr = try g.emit(.ptr, .{ .ptr_add = .{ if (case == .other_input) ys else xs, eight } });
+        const limit = try g.emit(G.word, .{ .load = .{ .pointer = ptr } });
+        const head = try g.blockWith(&.{G.word});
+        const yes = try g.block();
+        const no = try g.block();
+        try g.jumpWith(head, &.{try g.emit(G.word, .{ .iconst = 0 })});
+        g.begin(head);
+        const i = g.param(head, 0);
+        const test_pair = G.Pair{ i, try g.emit(G.word, .{ .iconst = if (case == .short) 31 else 32 }) };
+        const check = try g.guard(.{ .fits = .{ .op = .add, .operands = test_pair } }, proof_site);
+        const sum = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = test_pair, .checked_at = check } });
+        const cond = try g.emit(.bool_, .{ .compare = .{ .op = .le, .operands = .{ sum, limit } } });
+        g.end(.{ .branch = .{ .cond = cond, .yes = yes, .no = no } });
+        g.begin(no);
+        g.end(.{ .ret = i });
+        g.begin(yes);
+        const pair = G.Pair{ i, try g.emit(G.word, .{ .iconst = 32 }) };
+        const fits = try g.guard(.{ .fits = .{ .op = .add, .operands = pair } }, proof_site);
+        const end = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = pair, .checked_at = fits } });
+        const count_ptr = try g.emit(.ptr, .{ .ptr_add = .{ xs, eight } });
+        const count = try g.emit(G.word, .{ .load = .{ .pointer = count_ptr } });
+        const at = try g.guard(.{ .slice = .{ .count = count, .start = i, .end = end, .stop = end, .inclusive = false } }, proof_site);
+        try g.jumpWith(head, &.{end});
+
+        var ix = try Verify.indexed(.init("test", "slice"), &g, &.{}, &.{}, 0, 0, 0, 0);
+        try ix.analyse(g.a);
+        const memory = try Verify.Memory.inspect(g.a, &ix);
+        const next: G.Term = .{ .jump = .{ .to = g.basic(at).term.?.check.success } };
+        const result = Verify.validateCheckEdit(&ix, at, next, .{ .taken_bounds = yes }, &memory);
+        if (case == .same) try result else try std.testing.expectError(error.InvalidCheckWitness, result);
+        try std.testing.expectError(error.InvalidCheckWitness, Verify.validateCheckEdit(&ix, at, next, .{ .taken_bounds = no }, &memory));
+
+        var counts: Counts = .{};
+        const out = try run(g.a, &g, &ix, .{}, &counts) orelse g;
+        try Verify.body(&out, &.{}, &.{}, 0, 0, 0);
+        var slices: usize = 0;
+        for (out.blocks.items) |b| if (b.term.? == .check and b.term.?.check.pred == .slice) {
+            slices += 1;
+        };
+        try std.testing.expectEqual(@as(usize, @intFromBool(case != .same)), slices);
     }
 }

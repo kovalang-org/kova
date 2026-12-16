@@ -41,7 +41,7 @@ pub const Cache = struct {
     pub fn open(a: A, p: *const Plan) !?Cache {
         const state = hashes.active orelse return null;
         const db = state.store_handle orelse return null;
-        if (p.release or p.sanitizer != .none or @import("../native/x86_64/spill_report.zig").active != null) return null;
+        if (p.release or p.sanitizer != .none or @import("../mir/spill_report.zig").active != null) return null;
         // Verification encodes a world's fresh fragments here to compare them.
         return .{ .a = a, .state = state, .db = db, .plan = p, .buffer = if (state.world != null and !db.verify) &.{} else try a.alloc(u8, store.max_value) };
     }

@@ -11,7 +11,7 @@
 //! and source line, and every check and effect stays as the graph has it, so
 //! only the emitted jumps change (src/design/machine.md, "Code layout").
 const std = @import("std");
-const G = @import("graph.zig");
+const G = @import("../core/graph.zig");
 
 const none = std.math.maxInt(u32);
 
