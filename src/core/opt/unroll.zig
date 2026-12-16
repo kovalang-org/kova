@@ -471,7 +471,9 @@ const Verify = @import("../verify.zig");
 fn countedSum(a: A, step: u64, signed: bool) !G.Graph {
     const ty: G.Ty = .{ .int = .{ .bits = 64, .signed = signed } };
     const bound: G.Value = @fromBackingInt(0);
-    var g = try G.Graph.init(a, .{ .params = &.{ty}, .result = ty });
+    // The graph keeps its shape's slice, and a pass reads it again: `&.{ty}`, of a runtime `ty`,
+    // would point into this frame once it returns.
+    var g = try G.Graph.init(a, .{ .params = try a.dupe(G.Ty, &.{ty}), .result = ty });
     const zero = try g.emit(ty, .{ .iconst = 0 });
     const header = try g.blockWith(&.{ ty, ty });
     const body = try g.block();
