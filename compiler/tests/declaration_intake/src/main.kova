@@ -1,0 +1,530 @@
+//! Reads a recorded package check's sources the way the command does, collects
+//! its declarations, and compares the result with the recording as rows.
+
+import std
+import std::fs
+import std::hex
+import std::stdout
+import kova_selfhost::ast
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::parser
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn replay(args, io)
+    }
+}
+
+/// `declaration_intake cold|warm DIR...`: each `DIR` holds one recorded check,
+/// `front-0.ksf` and `front-0.ksd`, captured with the span index on; `warm`
+/// when the index already held every file's entry, so the command read the
+/// declarations around the skipped bodies.
+fn replay(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || (args[1] != "cold" && args[1] != "warm") {
+        panic("usage: declaration_intake cold|warm FIXTURE_DIR...")
+    }
+    let how = checker::Reading{ indexed: true, warm: args[1] == "warm" }
+    for dir in args[2..] {
+        try one(dir, how, io)
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// Row tallies for one comparison.
+struct Tally {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+}
+
+fn (t: Tally).line(what: String) String {
+    return "${what}: ${t.expected} expected, ${t.matched} matched, ${t.skipped} skipped, ${t.unmatched} unmatched"
+}
+
+fn where(object: ?u32) String {
+    if object == null {
+        return "the row"
+    }
+    return "object ${object}"
+}
+
+fn one(dir: String, how: checker::Reading, io: std::Io) !std::IoError {
+    let front_path: String = "${dir}/front-0.ksf"
+    let read: seam::Recorded!seam::WireError = seam::read_request(try load(front_path, io))
+    if read.error != null {
+        panic("invalid seam fixture ${front_path}")
+    }
+    let recorded: seam::Recorded = own read
+    var sources = List<diag::Source>.new()
+    for u in recorded.units {
+        sources->push(u.src.clone())
+    }
+    var diagnostics = diag::DiagnosticList{ .. }
+    let parsed: List<checker::Unit>!parser::Error = checker::read_units(
+        mut sources,
+        how,
+        mut diagnostics,
+        io,
+    )
+    if parsed.error != null {
+        panic("${dir}: a recorded source does not parse")
+    }
+    var units: List<checker::Unit> = own parsed
+    if checker::attach_headers(mut units) != recorded.headers.len() {
+        try stdout::print("${dir}: C headers DIFFER from the recorded header rows\n", io)
+    }
+    // The typed-local slot is the formatter's choice.
+    for k, u in recorded.units {
+        units[k].typed = u.typed
+    }
+    var tally = Tally{ .. }
+    let unit_key: u64 = seam::kind("driver.front_fixture.Unit")
+    for k, unit in units {
+        tally.expected += 1
+        let name: String = unit.src.name
+        let encoded: seam::EncodedUnit = seam::encode_unit(unit)
+        match encoded {
+            seam::EncodedUnit.Unsupported => {
+                tally.skipped += 1
+                try stdout::print("${dir}: unit ${name} skipped: ${encoded.reason}\n", io)
+            }
+            seam::EncodedUnit.Written => {
+                let compared: seam::Comparison!seam::WireError = encoded.row.compare_row(
+                    recorded.fixture,
+                    seam::KSF_UNITS,
+                    unit_key,
+                    k,
+                )
+                if compared.error != null {
+                    panic("${dir}: invalid unit row ${k}")
+                }
+                let first: ?seam::Departure = compared.first
+                if first != null {
+                    tally.unmatched += 1
+                    try stdout::print(
+                        "${dir}: unit ${name} DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
+                        io,
+                    )
+                } else {
+                    tally.matched += 1
+                    try stdout::print(
+                        "${dir}: unit ${name} equal (${compared.bytes} bytes, ${compared.objects} objects, ${compared.opaque} opaque)\n",
+                        io,
+                    )
+                }
+            }
+        }
+    }
+    try stdout::print("${dir}: ${tally.line("unit rows")}\n", io)
+    let declared: checker::Declared = checker::collect_scopes(
+        units,
+        recorded.request,
+        mut diagnostics,
+    )
+    try scopes(dir, units, declared, io)
+    try declaration_rows(dir, units, io)
+    try diagnostic_receipt(dir, diagnostics.items, io)
+    try deferred_bodies(dir, mut units, io)
+}
+
+/// Reads each deferred body as a check does and compares its span transcript with
+/// the same body in a whole read of its file.
+fn deferred_bodies(dir: String, units: mut List<checker::Unit>, io: std::Io) !std::IoError {
+    var tally = Tally{ .. }
+    var quiet = diag::DiagnosticList{ .. }
+    for unit in mut units {
+        var whole_src = diag::Source.init(unit.src.name.clone(), unit.src.text.clone())
+        var whole_diags = diag::DiagnosticList{ .. }
+        let read: ast::File!parser::Error = parser::parse(mut whole_src, mut whole_diags, io)
+        if read.error != null {
+            panic("${dir}: ${unit.src.name} does not parse whole")
+        }
+        let whole: ast::File = own read
+        for k in 0..<unit.file.decls.len() {
+            if unit.pending_at(k) == null {
+                continue
+            }
+            tally.expected += 1
+            let body: ?ast::Block = unit->read_body(k, mut quiet, io)
+            if body == null {
+                panic("a pending body reads")
+            }
+            let mine: List<u32> = seam::span_transcript(body, unit.file.arena)
+            let theirs: List<u32> = seam::span_transcript(written_body(whole.decls[k]), whole.arena)
+            if mine == theirs {
+                tally.matched += 1
+            } else {
+                tally.unmatched += 1
+                try stdout::print(
+                    "${dir}: deferred body ${k} of ${unit.src.name} DIFFERS from its whole read\n",
+                    io,
+                )
+            }
+        }
+    }
+    if quiet.items.len() != 0 {
+        try stdout::print(
+            "${dir}: reading the deferred bodies reported ${quiet.items.len()} diagnostics\n",
+            io,
+        )
+    }
+    try stdout::print("${dir}: ${tally.line("deferred bodies")}\n", io)
+}
+
+/// A declaration's body as a whole read of its file holds it.
+fn written_body(d: ast::Decl) ast::Block {
+    match d {
+        ast::Decl.Func => {
+            return ast::Block{
+                stmts: d.value.body,
+                incomplete: d.value.body_incomplete,
+                start: d.value.open,
+                end: d.value.end,
+            }
+        }
+        ast::Decl.Test => {
+            return ast::Block{
+                stmts: d.value.body,
+                incomplete: d.value.body_incomplete,
+                start: d.value.open,
+                end: d.value.end,
+            }
+        }
+        _ => panic("only a function or a test has a body")
+    }
+}
+
+/// The signature and type rows of the declarations, field by field: those of the
+/// declarations come first in their sections; what later passes add follows.
+fn declaration_rows(dir: String, units: []checker::Unit, io: std::Io) !std::IoError {
+    let path: String = "${dir}/front-0.ksd"
+    let opened: seam::Fixture!seam::WireError = seam::Fixture.open(try load(path, io), "KSD\x03")
+    if opened.error != null {
+        panic("invalid seam fixture ${path}")
+    }
+    let f: seam::Fixture = own opened
+    let sig_rows: usize!seam::WireError = f.rows(seam::KSD_SIGNATURES)
+    let type_rows: usize!seam::WireError = f.rows(seam::KSD_TYPES)
+    if sig_rows.error != null || type_rows.error != null {
+        panic("invalid seam fixture ${path}")
+    }
+    var fields = seam::FieldComparison{ .. }
+    var tally = Tally{ expected: sig_rows, .. }
+    let sig_key: u64 = seam::kind(seam::SIGNATURE_KIND)
+    let sig_heads: List<checker::SignatureHead> = checker::signature_heads(units)
+    var heads: usize = sig_heads.len()
+    for k, head in sig_heads {
+        if k >= sig_rows {
+            tally.unmatched += 1
+            continue
+        }
+        let row: []u8!seam::WireError = f.row(seam::KSD_SIGNATURES, sig_key, k)
+        if row.error != null {
+            panic("invalid signature row ${k}")
+        }
+        let compared: seam::FieldComparison!seam::WireError = seam::compare_signature(row, head)
+        if compared.error != null {
+            panic("invalid signature row ${k}")
+        }
+        try tally->count(dir, "signature ${k}", compared, mut fields, io)
+    }
+    var r: usize = heads
+    for r < sig_rows {
+        let row: []u8!seam::WireError = f.row(seam::KSD_SIGNATURES, sig_key, r)
+        if row.error != null {
+            panic("invalid signature row ${r}")
+        }
+        let place: ?seam::RowPlace!seam::WireError = seam::signature_place(row)
+        if place.error != null {
+            panic("invalid signature row ${r}")
+        }
+        try tally->beyond(dir, "signature ${r}", row, place, units, false, io)
+        r += 1
+    }
+    try stdout::print(
+        "${dir}: ${tally.line("signature rows")} (skipped: added by later passes, not a declaration a unit writes); fields: ${fields.compared} compared, ${fields.skipped} skipped (resolved types)\n",
+        io,
+    )
+    fields = seam::FieldComparison{ .. }
+    tally = Tally{ expected: type_rows, .. }
+    let type_key: u64 = seam::kind(seam::TYPE_INFO_KIND)
+    let type_heads: List<checker::TypeHead> = checker::type_heads(units)
+    heads = type_heads.len()
+    for k, head in type_heads {
+        if k >= type_rows {
+            tally.unmatched += 1
+            continue
+        }
+        let row: []u8!seam::WireError = f.row(seam::KSD_TYPES, type_key, k)
+        if row.error != null {
+            panic("invalid type row ${k}")
+        }
+        let compared: seam::FieldComparison!seam::WireError = seam::compare_type(row, head)
+        if compared.error != null {
+            panic("invalid type row ${k}")
+        }
+        try tally->count(dir, "type ${k} ${head.name}", compared, mut fields, io)
+    }
+    r = heads
+    for r < type_rows {
+        let row: []u8!seam::WireError = f.row(seam::KSD_TYPES, type_key, r)
+        if row.error != null {
+            panic("invalid type row ${r}")
+        }
+        let place: ?seam::RowPlace!seam::WireError = seam::type_place(row)
+        if place.error != null {
+            panic("invalid type row ${r}")
+        }
+        try tally->beyond(dir, "type ${r}", row, place, units, true, io)
+        r += 1
+    }
+    try stdout::print(
+        "${dir}: ${tally.line("type rows")} (skipped: interned by resolution, not a declaration a unit writes); fields: ${fields.compared} compared, ${fields.skipped} skipped (members and layout)\n",
+        io,
+    )
+}
+
+/// A recorded row past the port's heads: skipped when a later pass added it (a type
+/// parameter, an interface's function, an instance, a type of std's or of C), unmatched
+/// when it is a declaration a unit's file writes, which the heads missed.
+fn (t: mut Tally)->beyond(
+    dir: String,
+    what: String,
+    row: []u8,
+    place: ?seam::RowPlace,
+    units: []checker::Unit,
+    types: bool,
+    io: std::Io,
+) !std::IoError {
+    if place == null || usize(place.file) >= units.len() {
+        t.skipped += 1
+        return
+    }
+    let unit: checker::Unit = units[usize(place.file)]
+    if !declares(unit.file, place.name_start, types) {
+        t.skipped += 1
+        return
+    }
+    t.unmatched += 1
+    var c = seam::Cursor{ .. }
+    let name: []u8!seam::WireError = c->text(row)
+    let shown: String
+    if name.error == null {
+        shown = String.over(name).clone()
+    } else {
+        shown = "?"
+    }
+    try stdout::print(
+        "${dir}: ${what} ${shown} UNMATCHED: declared in ${unit.src.name}, with no head\n",
+        io,
+    )
+}
+
+/// Whether `file` declares a function (or, with `types`, a type) whose name starts at `at`.
+fn declares(file: ast::File, at: u32, types: bool) bool {
+    for d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                if !types && d.value.name.start == at {
+                    return true
+                }
+            }
+            ast::Decl.Struct => {
+                if types && d.value.name.start == at {
+                    return true
+                }
+            }
+            ast::Decl.Enum => {
+                if types && d.value.name.start == at {
+                    return true
+                }
+            }
+            ast::Decl.Interface => {
+                if types && d.value.name.start == at {
+                    return true
+                }
+            }
+            ast::Decl.Alias => {
+                if types && d.value.name.start == at {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn (t: mut Tally)->count(
+    dir: String,
+    what: String,
+    c: seam::FieldComparison,
+    fields: mut seam::FieldComparison,
+    io: std::Io,
+) !std::IoError {
+    fields.compared += c.compared
+    fields.skipped += c.skipped
+    let differs: ?String = c.differs
+    if differs != null {
+        t.unmatched += 1
+        try stdout::print("${dir}: ${what} DIFFERS in ${differs}\n", io)
+    } else {
+        t.matched += 1
+    }
+}
+
+/// The scope rows: one per unit, then the installed std prefix's files with C
+/// imports, which the prefix reader binds.
+fn scopes(
+    dir: String,
+    units: []checker::Unit,
+    declared: checker::Declared,
+    io: std::Io,
+) !std::IoError {
+    let path: String = "${dir}/front-0.ksd"
+    let opened: seam::Fixture!seam::WireError = seam::Fixture.open(try load(path, io), "KSD\x03")
+    if opened.error != null {
+        panic("invalid seam fixture ${path}")
+    }
+    let f: seam::Fixture = own opened
+    let rows: usize!seam::WireError = f.rows(seam::KSD_SCOPES)
+    if rows.error != null {
+        panic("invalid seam fixture ${path}")
+    }
+    var tally = Tally{ expected: rows, .. }
+    let key: u64 = seam::kind(seam::SCOPE_KIND)
+    for k, unit in units {
+        if k >= rows {
+            tally.unmatched += 1
+            try stdout::print("${dir}: scope ${unit.src.name} UNMATCHED (no recorded row)\n", io)
+            continue
+        }
+        let mine: seam::Encoded = seam::encode_scope(unit, declared.files[k])
+        let compared: seam::Comparison!seam::WireError = mine.compare_row(
+            f,
+            seam::KSD_SCOPES,
+            key,
+            k,
+        )
+        if compared.error != null {
+            panic("${dir}: invalid scope row ${k}")
+        }
+        let first: ?seam::Departure = compared.first
+        if first != null {
+            tally.unmatched += 1
+            try stdout::print(
+                "${dir}: scope ${unit.src.name} DIFFERS at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded}\n",
+                io,
+            )
+        } else {
+            tally.matched += 1
+        }
+    }
+    if rows > units.len() {
+        tally.skipped = rows - units.len()
+        try stdout::print(
+            "${dir}: ${tally.skipped} scope rows skipped: the installed std prefix's files with C imports, which the prefix reader binds\n",
+            io,
+        )
+    }
+    try stdout::print("${dir}: ${tally.line("scope rows")}\n", io)
+}
+
+/// The diagnostics of the parse and of the import checks, in append order, as the
+/// first rows of `front-0.tsv`; the later passes' rows follow them there.
+fn diagnostic_receipt(dir: String, items: []diag::Diagnostic, io: std::Io) !std::IoError {
+    let recorded: String = try load("${dir}/front-0.tsv", io)
+    let mine: String = seam::diagnostic_rows(false, items)
+    let theirs_lines: List<String> = lines(recorded)
+    let mine_lines: List<String> = lines(mine)
+    var expected: usize = 0
+    for l in theirs_lines {
+        if l.starts_with("diagnostic\t") {
+            expected += 1
+        }
+    }
+    var tally = Tally{ expected: expected, .. }
+    // The first line is the check's outcome, which needs every pass.
+    var at: usize = 1
+    for at < mine_lines.len() {
+        if at >= theirs_lines.len() || mine_lines[at] != theirs_lines[at] {
+            break
+        }
+        at += 1
+    }
+    if at < mine_lines.len() {
+        let recorded_line: String
+        if at < theirs_lines.len() {
+            recorded_line = theirs_lines[at].clone()
+        } else {
+            recorded_line = "(none)"
+        }
+        try stdout::print(
+            "${dir}: diagnostics DIFFER at line ${at}: mine ${mine_lines[at]} recorded ${recorded_line}\n",
+            io,
+        )
+        // The diagnostics wholly before the differing line matched.
+        for l in mine_lines[1..<at] {
+            if l.starts_with("diagnostic\t") {
+                tally.matched += 1
+            }
+        }
+        if mine_lines[at].starts_with("edit\t") {
+            tally.matched -= 1
+        }
+        // Past a difference no row is known to be a later pass's.
+        if items.len() > expected {
+            tally.unmatched = items.len() - tally.matched
+        } else {
+            tally.unmatched = expected - tally.matched
+        }
+    } else {
+        tally.matched = items.len()
+        tally.skipped = expected - items.len()
+        // A diagnostic this pass misses at the end of its own would be the first
+        // skipped one: name it, for a reader to tell whose it is.
+        for l in theirs_lines[at..] {
+            if l.starts_with("diagnostic\t") {
+                try stdout::print("${dir}: first skipped diagnostic: ${skipped_row(l)}\n", io)
+                break
+            }
+        }
+    }
+    try stdout::print("${dir}: ${tally.line("diagnostics")} (skipped: later passes)\n", io)
+}
+
+/// A recorded diagnostic row as `file:line: name`.
+fn skipped_row(row: String) String {
+    var fields = List<String>.new()
+    for f in row.split("\t") {
+        fields->push(f.clone())
+    }
+    if fields.len() < 6 {
+        return row.clone()
+    }
+    let file: List<u8>!std::DecodeError = hex::decode(fields[2])
+    let name: List<u8>!std::DecodeError = hex::decode(fields[5])
+    if file.error != null || name.error != null {
+        return row.clone()
+    }
+    return "${String.from(own file)}:${fields[3]}: ${String.from(own name)}"
+}
+
+fn lines(text: String) List<String> {
+    var out = List<String>.new()
+    var start: usize = 0
+    for i, b in text.bytes() {
+        if b == '\n' {
+            out->push(text[start..<i].clone())
+            start = i + 1
+        }
+    }
+    return out
+}

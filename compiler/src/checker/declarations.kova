@@ -1,0 +1,236 @@
+//! Declaration collection, the check's first pass over the units: the modules
+//! and each file's imports, then the declarations every body reads, in the
+//! order the existing compiler numbers them.
+
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+/// What the first pass knows of the package: its modules and, per unit in the
+/// same order, the file's scope.
+pub struct Declared {
+    pub modules: Modules,
+    pub files: List<FileScope> = List<FileScope>.new(),
+}
+
+/// The modules and the file scopes of `units`, with their import errors and the
+/// circles of imports between the package's modules.
+pub fn collect_scopes(units: []Unit, request: Request, diags: mut diag::DiagnosticList) Declared {
+    var out = Declared{ modules: Modules.of(request.std_modules, units), .. }
+    for k in 0..<units.len() {
+        out.files->push(check_imports(units, k, out.modules, request, mut diags))
+    }
+    check_import_cycles(units, out.files, out.modules, request.packages, mut diags)
+    return out
+}
+
+/// What collection knows of a declared type from its declaration alone, before its
+/// fields, parameters and layout are resolved.
+pub struct TypeHead {
+    /// The name another module's file writes, as `scan::Span`.
+    pub name: String,
+    /// As its declaration writes it, as `Span`.
+    pub declared_name: String,
+    pub unit: usize,
+    pub public: bool,
+    pub exported: bool,
+    pub alias: bool,
+    pub name_start: u32,
+    /// Where the declaration starts; `pub` goes before `export`.
+    pub decl_start: u32,
+    pub line: u32,
+    pub in_test_file: bool,
+}
+
+/// One parameter as its declaration writes it.
+pub struct ParamHead {
+    pub name: String,
+    pub start: u32,
+}
+
+/// What collection knows of a declared function from its header alone, before its
+/// types are resolved and its attachment is checked.
+pub struct SignatureHead {
+    /// The name another module's file writes: `total`, `text::split`, or `Point.new`;
+    /// null for an operator, whose name its operand types give.
+    pub name: ?String,
+    pub public: bool,
+    pub exported: bool,
+    /// The name after the type's, as `new` in `Point.new`; null for an operator.
+    pub short: ?String,
+    pub is_main: bool,
+    pub operator: ?ast::Operator,
+    pub owner_text: ?String,
+    pub on_value: bool,
+    pub unit: usize,
+    pub name_start: u32,
+    pub line: u32,
+    pub in_test_file: bool,
+    pub params: List<ParamHead> = List<ParamHead>.new(),
+    pub ret_at: ?u32,
+    pub iterator_: bool,
+}
+
+/// The name a type declared in `src` is known by in other modules' files.
+fn declared_name(src: diag::Source, name: String) String {
+    if src.root {
+        return name.clone()
+    }
+    return "${last_name(src.module)}::${name}"
+}
+
+/// The declared types of `units`, in the order collection numbers them: each file's
+/// structs, enums, interfaces and aliases in the order they are written.
+pub fn type_heads(units: []Unit) List<TypeHead> {
+    var out = List<TypeHead>.new()
+    for k, u in units {
+        let src: diag::Source = u.src
+        for d in u.file.decls {
+            var head: ?TypeHead = null
+            match d {
+                ast::Decl.Struct => {
+                    let s: ast::Struct = d.value
+                    let start: u32
+                    if s.exported != null {
+                        start = s.exported
+                    } else {
+                        start = s.start
+                    }
+                    head = type_head(src, k, s.name, s.public, s.exported != null, false, start)
+                }
+                ast::Decl.Enum => {
+                    head = type_head(
+                        src,
+                        k,
+                        d.value.name,
+                        d.value.public,
+                        false,
+                        false,
+                        d.value.start,
+                    )
+                }
+                ast::Decl.Interface => {
+                    head = type_head(
+                        src,
+                        k,
+                        d.value.name,
+                        d.value.public,
+                        false,
+                        false,
+                        d.value.start,
+                    )
+                }
+                ast::Decl.Alias => {
+                    head = type_head(
+                        src,
+                        k,
+                        d.value.name,
+                        d.value.public,
+                        false,
+                        true,
+                        d.value.start,
+                    )
+                }
+                _ => {}
+            }
+            if head != null {
+                out->push(own head)
+            }
+        }
+    }
+    return out
+}
+
+fn type_head(
+    src: diag::Source,
+    unit: usize,
+    name: ast::Name,
+    public: bool,
+    exported: bool,
+    alias: bool,
+    decl_start: u32,
+) TypeHead {
+    let text: String = name.text(src)
+    return TypeHead{
+        name: declared_name(src, text),
+        declared_name: text.clone(),
+        unit: unit,
+        public: public,
+        exported: exported,
+        alias: alias,
+        name_start: name.start,
+        decl_start: decl_start,
+        line: src.line_col(name.start).line,
+        in_test_file: is_test_file(src.name),
+    }
+}
+
+/// The declared functions of `units`, in the order collection numbers their
+/// signatures: each file's top-level functions in the order they are written.
+pub fn signature_heads(units: []Unit) List<SignatureHead> {
+    var out = List<SignatureHead>.new()
+    for k, u in units {
+        let src: diag::Source = u.src
+        let in_test: bool = is_test_file(src.name)
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Func => out->push(signature_head(src, k, in_test, d.value))
+                _ => {}
+            }
+        }
+    }
+    return out
+}
+
+fn signature_head(src: diag::Source, k: usize, in_test: bool, f: ast::Fn) SignatureHead {
+    let fname: String = f.name.text(src)
+    let owner: ?ast::Name = f.owner
+    let name: ?String
+    let short: ?String
+    let owner_text: ?String
+    if owner != null {
+        owner_text = owner.text(src).clone()
+    } else {
+        owner_text = null
+    }
+    if f.operator != null {
+        name = null
+        short = null
+    } else if owner != null {
+        short = fname.clone()
+        name = "${ast::without_type_constraints(declared_name(src, owner.text(src)))}.${fname}"
+    } else if !src.root {
+        short = fname.clone()
+        name = "${last_name(src.module)}::${fname}"
+    } else {
+        short = fname.clone()
+        name = fname.clone()
+    }
+    // A program starts in its package's root module, or in a program's folder.
+    let named_main: bool = owner == null && !src.in_std && fname == "main"
+    let is_main: bool = named_main && (src.root || src.is_program()) && !in_test
+    var head = SignatureHead{
+        name: own name,
+        public: f.public,
+        exported: f.exported != null,
+        short: own short,
+        is_main: is_main,
+        operator: f.operator,
+        owner_text: own owner_text,
+        on_value: f.on_value,
+        unit: k,
+        name_start: f.name.start,
+        line: src.line_col(f.name.start).line,
+        in_test_file: in_test,
+        ret_at: null,
+        iterator_: f.iterator_,
+        ..
+    }
+    for p in f.params {
+        head.params->push(ParamHead{ name: p.name.text(src).clone(), start: p.name.start })
+    }
+    let ret: ?ast::Name = f.ret
+    if ret != null {
+        head.ret_at = ret.start
+    }
+    return head
+}

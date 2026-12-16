@@ -1,0 +1,1174 @@
+//! A file's imports: which module each names, the name it binds, and the
+//! errors of an import that names no module, its own module, a sibling file,
+//! a declaration, or a module the file's package can't import. Then the
+//! circles of imports between a package's modules.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+fn report(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    message: own String,
+    fix: own ?String,
+) {
+    diags->add(src, at, name.clone(), own message, own fix)
+}
+
+fn is_builtin_name(name: String) bool {
+    return name == "String" || name == "List" || name == "Map" || name == "Set"
+}
+
+/// The interfaces the compiler gives through `std`, which std's source doesn't declare.
+fn is_std_iface(path: String) bool {
+    match path {
+        "std::Equality",
+        "std::Order",
+        "std::Hash",
+        "std::Format",
+        "std::AnyThread",
+        "std::Clone" => return true
+        _ => return false
+    }
+}
+
+/// Whether file `src` may import module `m`: one of std, of its own package, or a
+/// public one of a package it lists under `[deps]`.
+pub fn can_import(src: diag::Source, modules: Modules, m: u32, rows: Packages) bool {
+    let to_id: ?u32 = modules.packages[usize(m)]
+    let to: ?PackageRow = rows.get(to_id)
+    let from: ?PackageRow = rows.get(src.package)
+    if to == null || from == null {
+        return true
+    }
+    let path: String = modules.path(m)
+    if path.starts_with("cmd/") {
+        return false
+    }
+    if to_id == src.package {
+        return !src.is_program() || to.exports(path)
+    }
+    return from.needs(to.name) && to.exports(path)
+}
+
+fn (from: PackageRow).dependency_fix(to: PackageRow) String {
+    if to.local != null && from.dep {
+        let from_path: ?String = from.local
+        if from_path == null {
+            return "the Git package must list `${to.name}` from Git, not by local path: depend on another version of `${from.name}` than ${from.version}"
+        }
+    }
+    return "add `${to.line}` under `[deps]` in `kova.toml`"
+}
+
+/// Reports the import at `at`, in file `src`, of module `m` of another package, when that
+/// package isn't one `src`'s lists under `[deps]`, or doesn't make `m` public. Returns
+/// whether it did.
+pub fn foreign_module(
+    src: diag::Source,
+    modules: Modules,
+    m: u32,
+    at: u32,
+    rows: Packages,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let to_id: ?u32 = modules.packages[usize(m)]
+    let to: ?PackageRow = rows.get(to_id)
+    let from: ?PackageRow = rows.get(src.package)
+    if to == null || from == null {
+        return false
+    }
+    let path: String = modules.path(m)
+    let same: bool = to_id == src.package
+    if same && !src.is_program() {
+        return false
+    }
+    if !same && !from.needs(to.name) {
+        let missing: String = "`${from.name}` doesn't list it under `[deps]`: a package imports `std`, its own modules, and those of the packages it lists"
+        let message: String
+        if to.local != null {
+            message = "this build uses local package `${to.name}`, but ${missing}"
+        } else {
+            message = "`${to.name}` is a dependency of a dependency, and ${missing}"
+        }
+        report(mut diags, src, at, "not-a-dependency", own message, from.dependency_fix(to))
+        return true
+    }
+    if to.exports(path) {
+        return false
+    }
+    var list: String = ""
+    for k, p in to.public {
+        if k == 0 {} else if k + 1 == to.public.len() {
+            list->append(" and ")
+        } else {
+            list->append(", ")
+        }
+        list->append("`${p}`")
+    }
+    let fix: String
+    if to.public.len() == 1 {
+        fix = "import `${to.name}`, its only public module, and use what it marks `pub`"
+    } else {
+        fix = "import one of its public modules, ${list}, and use what they mark `pub`"
+    }
+    if same {
+        report(
+            mut diags,
+            src,
+            at,
+            "private-module",
+            "`${path}` is not public: a program in `cmd/` sees only the package's public modules",
+            own fix,
+        )
+        return true
+    }
+    let inner: String = path[(to.name.len() + 2)..]
+    report(
+        mut diags,
+        src,
+        at,
+        "private-module",
+        "`${path}` is not public: the `kova.toml` of `${to.name}` doesn't list `${inner}` in `public`, so only `${to.name}`'s own modules import it",
+        own fix,
+    )
+    return true
+}
+
+fn after_import(text: String, at: u32) u32 {
+    let nl: ?usize = text[usize(at)..].index_of("\n")
+    if nl != null {
+        return at + u32(nl) + 1
+    }
+    return u32(text.len())
+}
+
+fn line_start(text: String, at: u32) u32 {
+    let nl: ?usize = text[..<usize(at)].last_index_of("\n")
+    if nl != null {
+        return u32(nl) + 1
+    }
+    return 0
+}
+
+fn base_name(name: String) String in name {
+    let k: ?usize = name.last_index_of("/")
+    if k != null {
+        return name[(k + 1)..]
+    }
+    return name
+}
+
+fn (unit: Unit).sibling_declares(name: String) bool {
+    for d in unit.file.decls {
+        let decl_name: ?ast::Name
+        match d {
+            ast::Decl.Struct => decl_name = d.value.name
+            ast::Decl.Enum => decl_name = d.value.name
+            ast::Decl.Interface => decl_name = d.value.name
+            ast::Decl.Alias => decl_name = d.value.name
+            ast::Decl.Const => decl_name = d.value.name
+            ast::Decl.Func => {
+                if d.value.owner == null {
+                    decl_name = d.value.name
+                } else {
+                    decl_name = null
+                }
+            }
+            _ => decl_name = null
+        }
+        if decl_name != null && decl_name.text(unit.src) == name {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether another import of the file binds the same name to a module or to `c`.
+fn (unit: Unit).other_binding(modules: Modules, imp: ast::Import) bool {
+    for other in unit.file.imports {
+        if other.start == imp.start || other.binds(unit.src) != imp.binds(unit.src) {
+            continue
+        }
+        if other.path == "c" {
+            return true
+        }
+        let m: ?u32 = modules.find(other.path)
+        if m != null && modules.path(m) == other.path {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_word_byte(c: u8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn is_space(c: u8) bool {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+/// An import of another file in this module. Null if not a sibling, otherwise whether
+/// the qualifier belongs to another import and its uses should still be checked.
+fn sibling_import(
+    units: []Unit,
+    k: usize,
+    modules: Modules,
+    rows: Packages,
+    imp: ast::Import,
+    diags: mut diag::DiagnosticList,
+) ?bool {
+    let unit: Unit = units[k]
+    let src: diag::Source = unit.src
+    let last: String = imp.last.text(src)
+    if imp.path.len() == last.len() {
+        return null
+    }
+    let parent: String = imp.path[..<(imp.path.len() - last.len() - 2)]
+    if parent != src.module {
+        // The command's internal module path contains a slash and can't be written in
+        // an import. A writer can mistake the command or package name for its prefix.
+        if !src.is_program() {
+            return null
+        }
+        let package_name: String
+        let p: ?PackageRow = rows.get(src.package)
+        if p != null {
+            package_name = p.name.clone()
+        } else {
+            package_name = ""
+        }
+        if parent != src.module["cmd/".len()..] && parent != package_name {
+            return null
+        }
+    }
+    var sibling: ?usize = null
+    for j, u in units {
+        if j == k || !same_module(u.src, src) {
+            continue
+        }
+        let name: String = base_name(u.src.name)
+        if name.ends_with(".kova") && name[..<(name.len() - ".kova".len())] == last {
+            sibling = j
+            break
+        }
+    }
+    if sibling == null {
+        return null
+    }
+    let other: Unit = units[usize(sibling)]
+    let base: String = base_name(other.src.name)
+    let bind: String = imp.binds(src)
+    if unit.other_binding(modules, imp) {
+        report(
+            mut diags,
+            src,
+            imp.start,
+            "sibling-import",
+            "`${base}` is in this file's module, which needs no import",
+            "remove this import; keep `${bind}::` for the other import and write names from `${base}` without a qualifier",
+        )
+        return true
+    }
+    let text: String = src.text
+    let start: u32 = line_start(text, imp.start)
+    var end: u32 = after_import(text, imp.start)
+    let imports: []ast::Import = unit.file.imports
+    if imports.len() == 1 {
+        // With no imports left, their separator is no longer needed.
+        for usize(end) < text.len() && text[usize(end)] == '\n' {
+            end += 1
+        }
+    }
+    let body: u32 = after_import(text, imports[imports.len() - 1].start)
+    var bare: List<u8> = List<u8>.new()
+    bare->append(text[usize(body)..])
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: start, end: end, text: "", .. })
+    var members = List<String>.new()
+    var first: ?String = null
+    var sure: bool = true
+    for q in unit.file.qualified {
+        if q.at < body || q.module != bind {
+            continue
+        }
+        var t: usize = usize(q.at) + bind.len()
+        for t < text.len() && is_space(text[t]) {
+            t += 1
+        }
+        if !text[t..].starts_with("::") {
+            sure = false
+            break
+        }
+        var m: usize = t + 2
+        for m < text.len() && is_space(text[m]) {
+            m += 1
+        }
+        var n: usize = 0
+        for m + n < text.len() && is_word_byte(text[m + n]) {
+            n += 1
+        }
+        var after: usize = m + n
+        for after < text.len() && is_space(text[after]) {
+            after += 1
+        }
+        if n == 0 || text[after..].starts_with("::") {
+            sure = false
+            break
+        }
+        let name: String = text[m..<(m + n)]
+        var known = false
+        for x in members {
+            if x == name {
+                known = true
+            }
+        }
+        if !known {
+            if !other.sibling_declares(name) {
+                sure = false
+                break
+            }
+            members->push(name.clone())
+        }
+        pieces->push(diag::Piece{ start: q.at, end: u32(m), text: "", .. })
+        for b in (usize(q.at) - usize(body))..<(m - usize(body) + n) {
+            bare[b] = ' '
+        }
+        if first == null {
+            first = name.clone()
+        }
+    }
+    if sure {
+        // A bare name may be a local binding, including a type parameter. Never put a
+        // new bare use in a file that may give that name a different meaning.
+        let code = String.from(own bare)
+        if written_in(code, bind) {
+            sure = false
+        }
+        for name in members {
+            if written_in(code, name) {
+                sure = false
+            }
+        }
+    }
+    let message: String = "`${base}` is in this file's module, which needs no import"
+    if !sure {
+        report(
+            mut diags,
+            src,
+            imp.start,
+            "sibling-import",
+            own message,
+            "remove this import and drop `${bind}::` only from names that refer to declarations in this module",
+        )
+        return false
+    }
+    let fix: String
+    if first != null {
+        fix = "remove this import and write `${first}` instead of `${bind}::${first}`, and likewise for its other names"
+    } else {
+        fix = "remove this import"
+    }
+    diags->add_edit(src, imp.start, "sibling-import", own message, own fix, own pieces)
+    return false
+}
+
+/// A declaration an import may name in place of its module, in source order.
+struct Member {
+    file: usize,
+    name: ast::Name,
+    public: bool,
+    kind: String,
+}
+
+fn members_of(units: []Unit) List<Member> {
+    var out = List<Member>.new()
+    for k, u in units {
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Func => {
+                    if d.value.owner == null {
+                        out->push(
+                            Member{
+                                file: k,
+                                name: d.value.name,
+                                public: d.value.public,
+                                kind: "function",
+                            },
+                        )
+                    }
+                }
+                ast::Decl.Struct => {
+                    out->push(
+                        Member{ file: k, name: d.value.name, public: d.value.public, kind: "type" },
+                    )
+                }
+                ast::Decl.Enum => {
+                    out->push(
+                        Member{ file: k, name: d.value.name, public: d.value.public, kind: "type" },
+                    )
+                }
+                ast::Decl.Interface => {
+                    out->push(
+                        Member{
+                            file: k,
+                            name: d.value.name,
+                            public: d.value.public,
+                            kind: "interface",
+                        },
+                    )
+                }
+                ast::Decl.Alias => {
+                    out->push(
+                        Member{ file: k, name: d.value.name, public: d.value.public, kind: "type" },
+                    )
+                }
+                ast::Decl.Const => {
+                    out->push(
+                        Member{
+                            file: k,
+                            name: d.value.name,
+                            public: d.value.public,
+                            kind: "constant",
+                        },
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+    return out
+}
+
+/// Reports `imp` when it names what a module declares rather than the module, as
+/// `import std::testing::expect`, or a built-in container, as `import std::List`.
+/// Returns whether it did. The units' own declarations are the candidates; std's
+/// files of an installed prefix are not units here.
+fn import_member(
+    units: []Unit,
+    k: usize,
+    modules: Modules,
+    rows: Packages,
+    imp: ast::Import,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let unit: Unit = units[k]
+    let src: diag::Source = unit.src
+    let name: String = imp.last.text(src)
+    let whole: bool = imp.path.len() == name.len()
+    let m: u32
+    if !whole {
+        let found: ?u32 = modules.find(imp.path[..<(imp.path.len() - name.len() - 2)])
+        if found == null {
+            return false
+        }
+        m = found
+    } else {
+        m = ROOT_MODULE
+    }
+    if m == ROOT_MODULE && is_builtin_name(name) {
+        report(
+            mut diags,
+            src,
+            imp.start,
+            "import-member",
+            "`${name}` is a built-in container and needs no import",
+            "remove this line: `${name}` is written bare in every file",
+        )
+        return true
+    }
+    if whole || (m == ROOT_MODULE && name == "Slice") {
+        return false
+    }
+    let own_module: bool = modules.of_file(src) == m
+    var kind: String = ""
+    var public: bool = true
+    var at_file: usize = 0
+    var at: u32 = 0
+    if m == ROOT_MODULE && is_std_iface(imp.path) {
+        kind = "interface"
+    } else {
+        var found = false
+        for item in members_of(units) {
+            let item_src: diag::Source = units[item.file].src
+            if modules.of_file(item_src) != m {
+                continue
+            }
+            if item.name.text(item_src) == name && (item.public || own_module || !item_src.in_std) {
+                kind = item.kind.clone()
+                public = item.public || own_module
+                at_file = item.file
+                at = item.name.start
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    let path: String = modules.path(m)
+    let private_note: String
+    if !public {
+        private_note = ", with no `pub`"
+    } else {
+        private_note = ""
+    }
+    let message: String = "`${name}` is ${diag::article(kind)} ${kind} of `${path}`${private_note}; an import names a module"
+    if own_module {
+        report(
+            mut diags,
+            src,
+            imp.start,
+            "import-member",
+            own message,
+            "remove this line: this file is in `${path}`, which names `${name}` bare",
+        )
+        return true
+    }
+    if foreign_module(src, modules, m, imp.start, rows, mut diags) {
+        return true
+    }
+    var bound: ?String = null
+    for other in unit.file.imports {
+        if other.path == path {
+            bound = other.binds(src).clone()
+            break
+        }
+    }
+    var q: String = modules.last(m).clone()
+    if bound != null {
+        q = bound.clone()
+    }
+    let use: String
+    if kind == "function" {
+        use = "call `${q}::${name}(…)`"
+    } else if kind == "constant" {
+        use = "read `${q}::${name}`"
+    } else {
+        use = "name it `${q}::${name}`"
+    }
+    let head: String
+    if bound != null {
+        head = "remove this line"
+    } else {
+        head = "write `import ${path}`"
+    }
+    let fix: String
+    if public {
+        fix = "${head}, and ${use}"
+    } else if units[at_file].src.in_dependency() {
+        // A dependency's code is its author's: the fix is what it gives.
+        fix = "${head}, and use what it marks `pub`"
+    } else {
+        let declared: diag::Source = units[at_file].src
+        fix = "${head}, ${use}, and write `pub` before its declaration, at ${declared.name}:${declared.line_col(at).line}"
+    }
+    report(mut diags, src, imp.start, "import-member", own message, own fix)
+    return true
+}
+
+/// Reports `imp` when it names, after a module other than a package's root, a name the
+/// module doesn't declare, as `import std::testing::nothing`. Returns whether it did.
+fn unknown_member(
+    units: []Unit,
+    k: usize,
+    modules: Modules,
+    rows: Packages,
+    imp: ast::Import,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let src: diag::Source = units[k].src
+    let last: String = imp.last.text(src)
+    if imp.path.len() == last.len() {
+        return false
+    }
+    let before: String = imp.path[..<(imp.path.len() - last.len() - 2)]
+    if !before.contains("::") {
+        return false
+    }
+    let found: ?u32 = modules.find(before)
+    if found == null {
+        return false
+    }
+    let m: u32 = found
+    let path: String = modules.path(m)
+    if path != before || modules.std_only(m) || !can_import(src, modules, m, rows) {
+        return false
+    }
+    let own_module: bool = modules.of_file(src) == m
+    var names = List<String>.new()
+    for item in members_of(units) {
+        let item_src: diag::Source = units[item.file].src
+        if (
+            modules.of_file(item_src) != m
+            || (is_test_file(item_src.name) && !is_test_file(src.name))
+        ) {
+            continue
+        }
+        if !item.public && !own_module {
+            continue
+        }
+        names->push(item.name.text(item_src).clone())
+    }
+    let message: String = "`${path}` has no `${last}`"
+    let fix: String
+    if own_module {
+        fix = "remove this line: this file is in `${path}`, which names what it declares bare"
+    } else if names.len() == 0 {
+        fix = "write `import ${path}`, which marks nothing `pub`"
+    } else {
+        fix = "write `import ${path}`, and name what it has through `${modules.last(m)}::`: ${write_names(names)}"
+    }
+    report(mut diags, src, imp.start, "unknown-module", own message, own fix)
+    return true
+}
+
+/// The names as a fix lists them: `a`, `b` and `c`.
+fn write_names(names: []String) String {
+    var out: String = ""
+    let shown: usize = names.len()
+    for i, n in names {
+        if i == 0 {} else if i + 1 == shown {
+            out->append(" and ")
+        } else {
+            out->append(", ")
+        }
+        out->append("`${n}`")
+    }
+    return out
+}
+
+/// Reports imports of `std::console` or `std::stdin`. Returns whether it did.
+fn stream_import(src: diag::Source, imp: ast::Import, diags: mut diag::DiagnosticList) bool {
+    let console: bool = imp.path == "std::console"
+    if !console && imp.path != "std::stdin" {
+        return false
+    }
+    var remove = List<diag::Piece>.new()
+    remove->push(
+        diag::Piece{
+            start: line_start(src.text, imp.start),
+            end: after_import(src.text, imp.start),
+            text: "",
+            ..
+        },
+    )
+    if console {
+        diags->add_edit(
+            src,
+            imp.start,
+            "unknown-module",
+            "there is no module `std::console`: printing is named after its stream, `stdout::print(text, io)` of `std::stdout` and `stderr::print(text, io)` of `std::stderr`",
+            "remove this line: the fix of each `console::` call writes the new call and imports its module",
+            own remove,
+        )
+        return true
+    }
+    diags->add_edit(
+        src,
+        imp.start,
+        "unknown-module",
+        "there is no module `std::stdin`: standard input is a file, made with `fs::FileReader.stdin(io)` of `std::fs`, and read as any file is",
+        "remove this line",
+        own remove,
+    )
+    return true
+}
+
+/// `import c`: whether it binds the package's header.
+fn (unit: Unit).import_c(
+    request: Request,
+    imp: ast::Import,
+    again: bool,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let src: diag::Source = unit.src
+    let alias: ?ast::Name = imp.alias
+    if alias != null {
+        report(
+            mut diags,
+            src,
+            alias.start,
+            "import-alias",
+            "`c` is the package's C declarations, always named `c::`, and takes no other name",
+            "write `import c`",
+        )
+        return false
+    }
+    if again {
+        report(
+            mut diags,
+            src,
+            imp.start,
+            "duplicate-import",
+            "`c` is already imported in this file",
+            "remove this line",
+        )
+        return true
+    }
+    if unit.header == null {
+        return false
+    }
+    if !request.c_tables[usize(unit.header)] {
+        let beside: String
+        if src.package != null {
+            beside = "beside `kova.toml`"
+        } else {
+            beside = "beside the module's files"
+        }
+        report(
+            mut diags,
+            src,
+            imp.start,
+            "c-header-missing",
+            "`import c` binds the C declarations of the package's `c.h`, and there is no `c.h` ${beside}",
+            "create `c.h` ${beside}, with an `#include` line for each C header the package uses, as `#include <stdlib.h>`",
+        )
+        return false
+    }
+    return true
+}
+
+/// The scope of unit `k`'s imports, reporting each import that binds no module.
+pub fn check_imports(
+    units: []Unit,
+    k: usize,
+    modules: Modules,
+    request: Request,
+    diags: mut diag::DiagnosticList,
+) FileScope {
+    let unit: Unit = units[k]
+    let src: diag::Source = unit.src
+    let rows: Packages = request.packages
+    var scope = FileScope{ is_test_file: is_test_file(src.name), .. }
+    for _ in modules.paths {
+        scope.imports->push(null)
+        scope.binds->push(null)
+    }
+    let own_module: ?u32 = modules.of_file(src)
+    let imports: []ast::Import = unit.file.imports
+    // An import with an error of its own, whose line the fix rewrites or removes: the
+    // alias rules leave it out.
+    var rejected = List<bool>.new()
+    for imp in imports {
+        let before: usize = scope.bad_imports.len()
+        var removed = false
+        let bind: String = imp.binds(src)
+        if imp.path == "c" {
+            if !unit.import_c(request, imp, scope.c != null, mut diags) {
+                scope.bad_imports->push(RejectedImport{ name: "c", .. })
+            } else if scope.c == null {
+                scope.c = unit.header
+                scope.c_import = imp.start
+            }
+            rejected->push(scope.bad_imports.len() > before)
+            continue
+        }
+        let known: ?u32 = modules.find(imp.path)
+        let alias: ?ast::Name = imp.alias
+        let only: ?StdOnly = std_only_of(imp.path)
+        if known == PTR_MODULE && alias != null && imp.path == "std::ptr" {
+            // Keeping `ptr::` unaliased makes raw pointer operations searchable.
+            report(
+                mut diags,
+                src,
+                alias.start,
+                "import-alias",
+                "`std::ptr` takes no alias: `ptr::` marks each line that follows a raw pointer, and a reviewer searches for it",
+                "write `import std::ptr`, and `ptr::` before each of its calls",
+            )
+            scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+        } else if known != null && !src.in_std && only != null {
+            report(
+                mut diags,
+                src,
+                imp.start,
+                "not-built",
+                "`${only.path}` holds ${only.holds}, which only `std` imports so far",
+                "remove this line: ${only.instead}",
+            )
+            scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+        } else if known != null && imp.path == modules.path(known) {
+            let m: u32 = known
+            // std's own files import `std`, to name its types as other modules do.
+            if own_module == m && !src.in_std {
+                report(
+                    mut diags,
+                    src,
+                    imp.start,
+                    "self-import",
+                    "this file is in `${imp.path}`, whose names it sees bare, as `name`",
+                    "remove this line",
+                )
+                scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+            } else if scope.imports[usize(m)] != null {
+                report(
+                    mut diags,
+                    src,
+                    imp.start,
+                    "duplicate-import",
+                    "`${imp.path}` is already imported in this file",
+                    "remove this line",
+                )
+            } else if foreign_module(src, modules, m, imp.start, rows, mut diags) {
+                scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+            } else {
+                scope.imports[usize(m)] = imp.start
+                scope.binds[usize(m)] = bind.clone()
+            }
+        } else {
+            let shared: ?bool = sibling_import(units, k, modules, rows, imp, mut diags)
+            if shared != null {
+                removed = true
+                if !shared {
+                    scope.bad_imports->push(
+                        RejectedImport{ name: bind.clone(), handles_uses: true },
+                    )
+                }
+            } else if import_member(units, k, modules, rows, imp, mut diags) {
+                scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+            } else if !src.in_std && stream_import(src, imp, mut diags) {
+                removed = true
+            } else {
+                // The habit rows for imports written in another language's form are
+                // the habit checks'; an import they name gets the ordinary advice here.
+                let alias_text: ?String
+                if alias != null {
+                    alias_text = alias.text(src).clone()
+                } else {
+                    alias_text = null
+                }
+                var fix: ?String = modules.import_fix(imp.path, alias_text, rows)
+                if fix == null {
+                    let by_last: ?StdOnly = std_only_by_last(imp.last.text(src))
+                    if by_last != null {
+                        fix = "remove this line: `${by_last.path}` holds ${by_last.holds}, which only `std` imports so far, and ${by_last.instead}"
+                    }
+                }
+                if fix != null || !unknown_member(units, k, modules, rows, imp, mut diags) {
+                    if fix == null {
+                        fix = modules.near(imp.path, rows)
+                    }
+                    report(
+                        mut diags,
+                        src,
+                        imp.start,
+                        "unknown-module",
+                        "there is no module `${imp.path}`",
+                        own fix,
+                    )
+                }
+                scope.bad_imports->push(RejectedImport{ name: bind.clone(), .. })
+            }
+        }
+        rejected->push(removed || scope.bad_imports.len() > before)
+    }
+    for i, imp in imports {
+        if rejected[i] {
+            continue
+        }
+        let last: String = imp.last.text(src)
+        // An alias, only where two imports share a last name.
+        var shared: ?usize = null
+        for j, other in imports {
+            if j != i && !rejected[j] && other.last.text(src) == last {
+                shared = j
+                break
+            }
+        }
+        let alias: ?ast::Name = imp.alias
+        if alias != null {
+            if shared == null {
+                scope.lone_aliases->push(u32(i))
+            } else {
+                for j in 0..<i {
+                    if !rejected[j] && imports[j].binds(src) == alias.text(src) {
+                        report(
+                            mut diags,
+                            src,
+                            alias.start,
+                            "import-alias",
+                            "`${alias.text(src)}` already names `${imports[j].path}` in this file",
+                            "choose another alias",
+                        )
+                        break
+                    }
+                }
+            }
+        } else if shared != null {
+            let other: ast::Import = imports[usize(shared)]
+            if other.alias == null && other.path != imp.path {
+                // Reported at the second of the two, with an alias for it.
+                var first = false
+                for j in 0..<i {
+                    if (
+                        !rejected[j]
+                        && imports[j].alias == null
+                        && imports[j].last.text(src) == last
+                    ) {
+                        first = true
+                        break
+                    }
+                }
+                if first {
+                    let alias_name: String = import_alias(imp.path)
+                    report(
+                        mut diags,
+                        src,
+                        imp.start,
+                        "import-alias",
+                        "`${other.path}` and `${imp.path}` share the last name `${last}`, which a call writes before `::`",
+                        "give this one an alias: `import ${imp.path} as ${alias_name}`, and write `${alias_name}::` for it",
+                    )
+                }
+            }
+        }
+    }
+    if imports.len() > 0 {
+        scope.last_import = imports[imports.len() - 1].start
+    }
+    return scope
+}
+
+/// The alias suggested when two imports share a last name, as `std_fs` for `std::fs`.
+pub fn import_alias(path: String) String {
+    let last: String = last_name(path)
+    // A package's root module, as `testing` beside `std::testing`, has no parent.
+    let parent: String
+    if path.len() != last.len() {
+        parent = last_name(path[..<(path.len() - last.len() - 2)]).clone()
+    } else {
+        parent = "root"
+    }
+    return "${parent}_${last}"
+}
+
+/// An import of a package module by a module, with where the first is written.
+struct Edge {
+    to: u32,
+    file: usize,
+    at: u32,
+}
+
+enum Visit implements std::Equality {
+    Fresh,
+    Open,
+    Done,
+}
+
+/// A turn of the walk: the module and the next of its edges to follow.
+struct Turn {
+    module: u32,
+    next: usize,
+}
+
+/// Reports each circle of imports between the modules of the package, once, at an
+/// import in it: the build is a graph of modules with no cycle. The walk keeps its
+/// path on a list, not the native stack.
+pub fn check_import_cycles(
+    units: []Unit,
+    files: []FileScope,
+    modules: Modules,
+    rows: Packages,
+    diags: mut diag::DiagnosticList,
+) {
+    let n: usize = modules.paths.len()
+    // Each module's imports of the package's modules, with where the first is written: in
+    // a file other than a test file if there is one, so an edge in a test file is one only
+    // test files make.
+    var edges = List<List<Edge>>.new()
+    for _ in 0..<n {
+        edges->push(List<Edge>.new())
+    }
+    for k, unit in units {
+        let from: ?u32 = modules.of_file(unit.src)
+        if from == null || unit.src.in_std {
+            continue
+        }
+        for m, at in files[k].imports {
+            if at == null || u32(m) < modules.user {
+                continue
+            }
+            let edge = Edge{ to: u32(m), file: k, at: at }
+            let list: mut List<Edge> = mut edges[usize(from)]
+            var seen = false
+            for e in mut list {
+                if e.to != u32(m) {
+                    continue
+                }
+                seen = true
+                if is_test_file(units[e.file].src.name) && !is_test_file(unit.src.name) {
+                    e.* = edge
+                }
+                break
+            }
+            if !seen {
+                list->push(edge)
+            }
+        }
+    }
+    var state = List<Visit>.new()
+    for _ in 0..<n {
+        state->push(Visit.Fresh)
+    }
+    var path = List<Edge>.new()
+    var turns = List<Turn>.new()
+    for root in usize(modules.user)..<n {
+        if state[root] != Visit.Fresh {
+            continue
+        }
+        state[root] = Visit.Open
+        turns->push(Turn{ module: u32(root), next: 0 })
+        for turns.len() > 0 {
+            let top: usize = turns.len() - 1
+            let m = usize(turns[top].module)
+            let i: usize = turns[top].next
+            if i == edges[m].len() {
+                state[m] = Visit.Done
+                turns->pop()
+                if path.len() > 0 && turns.len() > 0 {
+                    path->pop()
+                }
+                continue
+            }
+            turns[top].next = i + 1
+            let e: Edge = edges[m][i]
+            match state[usize(e.to)] {
+                Visit.Done => {}
+                Visit.Fresh => {
+                    path->push(e)
+                    state[usize(e.to)] = Visit.Open
+                    turns->push(Turn{ module: e.to, next: 0 })
+                }
+                Visit.Open => report_circle(units, modules, rows, path, e, mut diags)
+            }
+        }
+    }
+}
+
+fn report_circle(
+    units: []Unit,
+    modules: Modules,
+    rows: Packages,
+    path: []Edge,
+    e: Edge,
+    diags: mut diag::DiagnosticList,
+) {
+    // The circle is the path from `e.to`, then `e` back to it.
+    var start: usize = path.len()
+    for start > 0 && path[start - 1].to != e.to {
+        start -= 1
+    }
+    var names: String = "`${modules.path(e.to)}`"
+    for x in path[start..] {
+        names->append(" imports `${modules.path(x.to)}`, which")
+    }
+    names->append(" imports `${modules.path(e.to)}`")
+    var circle = List<Edge>.new()
+    for x in path[start..] {
+        circle->push(x)
+    }
+    circle->push(e)
+    // A dependency's imports are its author's: the circle is reported at the import of
+    // the package being built that leads into a dependency, if it has one, and names
+    // the dependency's import that leads back.
+    var own_edge: ?Edge = null
+    var theirs: ?Edge = null
+    for i, x in circle {
+        let next: Edge = circle[(i + 1) % circle.len()]
+        let a: bool = units[x.file].src.in_dependency()
+        if a == units[next.file].src.in_dependency() {
+            continue
+        }
+        if a {
+            theirs = x
+        } else {
+            own_edge = x
+        }
+    }
+    // An import only test files make is reported there: a test file's imports are its
+    // module's, and the test moves into the module it imports, in the directory of the
+    // next edge's file.
+    var in_test: ?usize = null
+    if own_edge == null && !units[e.file].src.in_dependency() {
+        for i, x in circle {
+            if is_test_file(units[x.file].src.name) {
+                in_test = i
+                break
+            }
+        }
+    }
+    if in_test != null {
+        let i = usize(in_test)
+        let x: Edge = circle[i]
+        let from: String = modules.path(circle[(i + circle.len() - 1) % circle.len()].to)
+        let into: String = modules.path(x.to)
+        let dir: String = directory_of(units[circle[(i + 1) % circle.len()].file].src.name)
+        report(
+            mut diags,
+            units[x.file].src,
+            x.at,
+            "import-cycle",
+            "modules can't import each other in a circle, and ${names}: `${from}` imports `${into}` only in test files, and a test file's imports are its module's",
+            "move the tests here that use `${into}` into a test file of `${into}`, in `${dir}/`, and drop this import",
+        )
+        return
+    }
+    // A circle that leaves the package comes back: both are set, or neither.
+    let fix: String
+    var at: Edge = e
+    if own_edge != null {
+        let o: Edge = own_edge
+        if theirs == null {
+            panic("a circle that leaves the package comes back")
+        }
+        let t: Edge = theirs
+        let found: ?PackageRow = rows.get(units[t.file].src.package)
+        if found == null {
+            panic("a dependency's file has its package")
+        }
+        let pkg: PackageRow = found
+        fix = "`${pkg.name}` ${pkg.version} imports `${modules.path(t.to)}`, and a dependency's imports are its author's: move the code here that uses `${modules.path(o.to)}` into a module of this package that no module of the circle imports, or ${pkg.another_version()}"
+        at = o
+    } else if units[e.file].src.in_dependency() {
+        let found: ?PackageRow = rows.get(units[e.file].src.package)
+        if found == null {
+            panic("a dependency's file has its package")
+        }
+        let pkg: PackageRow = found
+        fix = "a dependency's imports are its author's: ${pkg.another_version()}"
+    } else {
+        fix = "move what they share into one of them, or into a module of its own that each imports"
+    }
+    report(
+        mut diags,
+        units[at.file].src,
+        at.at,
+        "import-cycle",
+        "modules can't import each other in a circle, and ${names}",
+        own fix,
+    )
+}
+
+/// What a fix offers for a dependency's own mistake. The package rows carry no
+/// record of which dependency brought a package in, so a Git dependency's fix
+/// names the package itself.
+fn (p: PackageRow).another_version() String {
+    if p.local != null {
+        return "fix the local package at `${p.local}`"
+    }
+    return "depend on another version of `${p.name}` than ${p.version}"
+}
+
+fn directory_of(name: String) String in name {
+    let k: ?usize = name.last_index_of("/")
+    if k != null {
+        return name[..<k]
+    }
+    return "."
+}

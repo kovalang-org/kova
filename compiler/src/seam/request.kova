@@ -1,0 +1,194 @@
+//! The package check's request and source snapshots, read from a recorded
+//! `KSF`: the options row, the C header rows and each unit's source and
+//! typed-local slot. The recorded trees are left in the fixture for comparison;
+//! the port reads each source again with its own parser and numbers the headers
+//! itself (`checker::attach_headers`).
+
+import kova_selfhost::checker
+import kova_selfhost::diag
+
+const FRONT_OPTIONS: String = "driver.front_fixture.Options"
+const HEADER: String = "driver.front_fixture.Header"
+
+/// KSF sections: options, C headers, units, incoming diagnostics.
+pub const KSF_OPTIONS: usize = 0
+pub const KSF_HEADERS: usize = 1
+pub const KSF_UNITS: usize = 2
+pub const KSF_DIAGNOSTICS: usize = 3
+
+/// A package's C header, as the recorder writes it.
+pub struct HeaderRow {
+    pub prefix: String,
+    pub path: String,
+    pub shown: String,
+    pub dep: ?u32,
+    /// Whether a declaration table was read for it.
+    pub table: bool,
+}
+
+/// A unit's recorded inputs other than its tree.
+pub struct UnitRow {
+    pub src: diag::Source,
+    /// The formatter's choice, which this slice does not make.
+    pub typed: bool,
+}
+
+pub struct Recorded {
+    pub request: checker::Request,
+    pub headers: List<HeaderRow> = List<HeaderRow>.new(),
+    pub units: List<UnitRow> = List<UnitRow>.new(),
+    /// The fixture itself, for comparing the port's rows with the recorded ones.
+    pub fixture: Fixture,
+}
+
+fn (c: mut Cursor)->texts(row: []u8) List<String>!WireError {
+    var out = List<String>.new()
+    for _ in 0..<try c->word(row) {
+        out->push(copy(try c->text(row)))
+    }
+    return out
+}
+
+fn (c: mut Cursor)->maybe_copy(row: []u8) ?String!WireError {
+    let t: ?[]u8 = try c->maybe_text(row)
+    if t == null {
+        return null
+    }
+    return copy(t)
+}
+
+fn (c: mut Cursor)->package(row: []u8) checker::PackageRow!WireError {
+    let name: String = copy(try c->text(row))
+    let version: String = copy(try c->text(row))
+    let dep: bool = try c->flag(row)
+    let public: List<String> = try c->texts(row)
+    let deps: List<String> = try c->texts(row)
+    let line: String = copy(try c->text(row))
+    try c->text(row)  // dir, cleared for a portable fixture
+    // The C build, cleared for a portable fixture: libraries, sources, manifest.
+    if try c->word(row) != 0 || try c->word(row) != 0 || try c->flag(row) {
+        return WireError.BadFixture
+    }
+    let checks: bool = try c->flag(row)
+    if try c->flag(row) {
+        return WireError.BadFixture  // via, cleared for a portable fixture
+    }
+    let local: ?String = try c->maybe_copy(row)
+    return checker::PackageRow{
+        name: own name,
+        version: own version,
+        dep: dep,
+        public: own public,
+        deps: own deps,
+        line: own line,
+        checks: checks,
+        local: own local,
+    }
+}
+
+fn purpose(tag: u64) checker::Purpose!WireError {
+    match tag {
+        0 => return checker::Purpose.Fast
+        1 => return checker::Purpose.Complete
+        2 => return checker::Purpose.Errors
+        _ => return WireError.BadFixture
+    }
+}
+
+fn main_roots(tag: u64) checker::MainRoots!WireError {
+    match tag {
+        0 => return checker::MainRoots.All
+        1 => return checker::MainRoots.Root
+        2 => return checker::MainRoots.Commands
+        3 => return checker::MainRoots.None
+        _ => return WireError.BadFixture
+    }
+}
+
+/// Reads the request, the header rows and each unit's source from `bytes`.
+pub fn read_request(bytes: own String) Recorded!WireError {
+    let f: Fixture = try Fixture.open(own bytes, "KSF\x03")
+    var request = checker::Request{ .. }
+    if try f.rows(KSF_OPTIONS) != 1 {
+        return WireError.BadFixture
+    }
+    let row: []u8 = try f.row(KSF_OPTIONS, kind(FRONT_OPTIONS), 0)
+    var c = Cursor{ .. }
+    try c->int(row, 2)  // target: architecture and system
+    request.purpose = try purpose(try c->int(row, 1))
+    request.main_roots = try main_roots(try c->int(row, 1))
+    request.require_std = try c->flag(row)
+    request.export_facts = try c->flag(row)
+    request.every = try c->flag(row)
+    request.emit = try c->flag(row)
+    request.library = copy(try c->text(row))
+    request.std_modules = try c->texts(row)
+    try c->texts(row)  // std_link: the C reach lane of the installed library
+    try c->texts(row)  // std_bound
+    for _ in 0..<try c->word(row) {
+        request.packages->intern(try c->package(row))
+    }
+    if c.at != row.len() {
+        return WireError.BadFixture
+    }
+    var headers = List<HeaderRow>.new()
+    let header_key: u64 = kind(HEADER)
+    for i in 0..<try f.rows(KSF_HEADERS) {
+        let h: []u8 = try f.row(KSF_HEADERS, header_key, i)
+        var hc = Cursor{ .. }
+        let prefix: String = copy(try hc->text(h))
+        let path: String = copy(try hc->text(h))
+        let shown: String = copy(try hc->text(h))
+        let dep: ?u32 = try hc->maybe_u32(h)
+        let table: bool = try hc->maybe_text(h) != null
+        request.c_tables->push(table)
+        headers->push(
+            HeaderRow{
+                prefix: own prefix,
+                path: own path,
+                shown: own shown,
+                dep: dep,
+                table: table,
+            },
+        )
+    }
+    var units = List<UnitRow>.new()
+    let unit_key: u64 = kind(UNIT)
+    for i in 0..<try f.rows(KSF_UNITS) {
+        let u: []u8 = try f.row(KSF_UNITS, unit_key, i)
+        var uc = Cursor{ .. }
+        let name: String = copy(try uc->text(u))
+        let package_path: ?String = try uc->maybe_copy(u)
+        let text: String = copy(try uc->text(u))
+        var src = diag::Source.init(own name, own text)
+        src.package_path = own package_path
+        let n = usize(try uc->word(u))
+        if n != src.line_starts.len() {
+            return WireError.BadFixture
+        }
+        for k in 0..<n {
+            if try uc->word(u) != src.line_starts[k] {
+                return WireError.BadFixture
+            }
+        }
+        src.in_std = try uc->flag(u)
+        src.module = copy(try uc->text(u))
+        src.root = try uc->flag(u)
+        src.partial_module = try uc->flag(u)
+        src.partial_package = try uc->flag(u)
+        if try uc->flag(u) {
+            return WireError.BadFixture  // a cast probe is never recorded
+        }
+        src.package = try uc->maybe_u32(u)
+        src.internals = try uc->texts(u)
+        src.own_lines = try uc->flag(u)
+        // The tree follows, then the header (`?u32`) and the typed flag, which
+        // is the row's last byte.
+        let typed: u8 = u[u.len() - 1]
+        if u.len() <= uc.at || typed > 1 {
+            return WireError.BadFixture
+        }
+        units->push(UnitRow{ src: own src, typed: typed == 1 })
+    }
+    return Recorded{ request: own request, headers: own headers, units: own units, fixture: own f }
+}
