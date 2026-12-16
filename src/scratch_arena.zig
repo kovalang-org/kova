@@ -490,3 +490,28 @@ test "page row reset keeps a bounded warm prefix" {
     try std.testing.expectEqual(@as(usize, 0), rows.items.len);
     try std.testing.expectEqual(@as(usize, 256 * 1024), rows.capacity);
 }
+
+test "tasks at once allocate from a single-user arena through Shared" {
+    const io = std.testing.io;
+    var arena: @This() = .{ .backing = std.testing.allocator };
+    defer arena.deinit();
+    _ = try arena.allocator().alloc(u8, 1);
+    var shared: owner.Shared = .init(arena.allocator(), io);
+    const Task = struct {
+        fn run(a: A, out: *[]u32) void {
+            for (0..256) |i| {
+                const xs = a.alloc(u32, i + 1) catch return;
+                @memset(xs, @intCast(i));
+                out.* = xs;
+            }
+        }
+    };
+    var outs: [4][]u32 = @splat(&.{});
+    var group: std.Io.Group = .init;
+    for (&outs) |*out| try group.concurrent(io, Task.run, .{ shared.allocator(), out });
+    try group.await(io);
+    for (outs) |xs| {
+        try std.testing.expectEqual(256, xs.len);
+        for (xs) |x| try std.testing.expectEqual(255, x);
+    }
+}

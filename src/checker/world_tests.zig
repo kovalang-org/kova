@@ -32,7 +32,7 @@ const Snapshot = struct {
     carried: ?[]const fp.Body = null,
 };
 
-fn snapshot(a: A, prefix: checker.StdPrefix, in: Input) !Snapshot {
+fn snapshot(a: A, prefix: checker.StdPrefix, std_modules: []const []const u8, in: Input) !Snapshot {
     const pkg = try a.create(@import("../package.zig").Package);
     pkg.* = .{ .name = "app", .version = in.version, .dep = false, .dir = in.dir, .deps = try a.dupe([]const u8, &.{in.dep}), .public = in.public };
     var src = try diag.Source.init(a, in.path, in.text);
@@ -47,7 +47,7 @@ fn snapshot(a: A, prefix: checker.StdPrefix, in: Input) !Snapshot {
         h.* = .{ .prefix = "app", .path = in.dir, .shown = "c.h", .table = .{ .target = options.target, .symbols = try a.dupe([]const u8, &.{name}) } };
         unit.c = h;
     }
-    const pass = try checker.passOne(a, &.{unit}, @import("../driver/std_units.zig").std_modules, &diags, options, prefix.table);
+    const pass = try checker.passOne(a, &.{unit}, std_modules, &diags, options, prefix.table);
     for (diags.items.items) |d| std.debug.print("{s}: {s}\n", .{ d.name, d.message });
     try t.expectEqual(0, diags.items.items.len);
     const p = pass.?;
@@ -99,10 +99,10 @@ fn snapshot(a: A, prefix: checker.StdPrefix, in: Input) !Snapshot {
 /// The oracle: a body a change carries must keep its fine key, and it is
 /// looked up under the key the previous world gave the same body. Returns
 /// which written bodies carried.
-fn carries(a: A, prefix: checker.StdPrefix, before: *const Snapshot, in: Input) ![]bool {
+fn carries(a: A, prefix: checker.StdPrefix, std_modules: []const []const u8, before: *const Snapshot, in: Input) ![]bool {
     var next = in;
     next.previous = before;
-    const after = try snapshot(a, prefix, next);
+    const after = try snapshot(a, prefix, std_modules, next);
     const carried = after.carried orelse return &.{};
     const out = try a.alloc(bool, after.scan.written.len);
     for (out, carried[0..out.len], after.fine[0..out.len]) |*kept, old, fine| {
@@ -137,23 +137,23 @@ fn changed(a: A, old: world.Manifest, new: world.Manifest, expected: []const []c
     for (expected) |name| try t.expect(names.contains(name));
 }
 
-pub fn edits(a: A, prefix: checker.StdPrefix) !void {
+pub fn edits(a: A, prefix: checker.StdPrefix, std_modules: []const []const u8) !void {
     const before = parser.collect_identifiers;
     parser.collect_identifiers = true; // the independent fine-key oracle only
     defer parser.collect_identifiers = before;
     const header = "pub fn read() u32 { return ";
     const rest = " }\npub fn use() u32 { return read() }\n";
     const source = header ++ "1" ++ rest;
-    const base = try snapshot(a, prefix, .{ .text = source, .options = true });
-    const fresh = try snapshot(a, prefix, .{ .text = source, .dir = "other" });
+    const base = try snapshot(a, prefix, std_modules, .{ .text = source, .options = true });
+    const fresh = try snapshot(a, prefix, std_modules, .{ .text = source, .dir = "other" });
     try t.expectEqual(base.scan.root, fresh.scan.root);
     try t.expectEqual(base.keys[0].key, fresh.keys[0].key);
-    const edit = try snapshot(a, prefix, .{ .text = header ++ "1 + 1" ++ rest });
+    const edit = try snapshot(a, prefix, std_modules, .{ .text = header ++ "1 + 1" ++ rest });
     try t.expectEqual(base.scan.root, edit.scan.root);
     try different(base.keys[0].key, edit.keys[0].key);
     try t.expectEqual(base.keys[1].key, edit.keys[1].key);
     try changed(a, base.manifest, edit.manifest, &.{});
-    const moved = try snapshot(a, prefix, .{ .text = header ++ "1\n" ++ rest });
+    const moved = try snapshot(a, prefix, std_modules, .{ .text = header ++ "1\n" ++ rest });
     try t.expectEqual(base.scan.root, moved.scan.root);
     try t.expectEqualSlices(u8, try base.manifest.encode(a), try moved.manifest.encode(a));
     try different(base.keys[1].key, moved.keys[1].key);
@@ -166,22 +166,22 @@ pub fn edits(a: A, prefix: checker.StdPrefix) !void {
         .{ .text = source, .version = "1.0.1" },
         .{ .text = source, .public = &.{"app"} },
         .{ .text = source, .internals = &.{"std::tls"} },
-    }) |in| try different(base.scan.root, (try snapshot(a, prefix, in)).scan.root);
-    const decl = try snapshot(a, prefix, .{ .text = "pub fn read() u64 { return 1" ++ rest });
+    }) |in| try different(base.scan.root, (try snapshot(a, prefix, std_modules, in)).scan.root);
+    const decl = try snapshot(a, prefix, std_modules, .{ .text = "pub fn read() u64 { return 1" ++ rest });
     try t.expectEqual(base.scan.hint, decl.scan.hint);
     try t.expectEqual(base.manifest.fence, decl.manifest.fence);
     try different(base.scan.root, decl.scan.root);
     try changed(a, base.manifest, decl.manifest, &.{"read"});
     try different(base.fine[1].key, decl.fine[1].key);
-    const more = try snapshot(a, prefix, .{ .text = source ++ "pub fn other() {}\n" });
+    const more = try snapshot(a, prefix, std_modules, .{ .text = source ++ "pub fn other() {}\n" });
     try changed(a, base.manifest, more.manifest, &.{"other"});
     try t.expectEqual(base.fine[1].key, more.fine[1].key);
-    const c1 = try snapshot(a, prefix, .{ .text = "import c\n" ++ source, .header = "first" });
-    const c2 = try snapshot(a, prefix, .{ .text = "import c\n" ++ source, .header = "second" });
+    const c1 = try snapshot(a, prefix, std_modules, .{ .text = "import c\n" ++ source, .header = "first" });
+    const c2 = try snapshot(a, prefix, std_modules, .{ .text = "import c\n" ++ source, .header = "second" });
     try different(c1.scan.root, c2.scan.root);
     try t.expect(try c1.manifest.translation(a, c2.manifest) == null);
 
-    const earlier = try snapshot(a, prefix, .{ .text = "pub fn other() {}\n" ++ source });
+    const earlier = try snapshot(a, prefix, std_modules, .{ .text = "pub fn other() {}\n" ++ source });
     const first = base.manifest.prefix[1];
     const ref = base.manifest.reference(.sig, first).?;
     const translated = (try base.manifest.translation(a, earlier.manifest)).?;
@@ -199,8 +199,8 @@ pub fn edits(a: A, prefix: checker.StdPrefix) !void {
     // Adding a second candidate for a spelling that used to resolve only
     // through the prefix (or had no result) is a change even without a read.
     const calls = "pub fn probe() u32 { return missing() }\n";
-    const absent = try snapshot(a, prefix, .{ .text = calls });
-    const added = try snapshot(a, prefix, .{ .text = calls ++ "fn missing() u32 { return 5 }\n" });
+    const absent = try snapshot(a, prefix, std_modules, .{ .text = calls });
+    const added = try snapshot(a, prefix, std_modules, .{ .text = calls ++ "fn missing() u32 { return 5 }\n" });
     try changed(a, absent.manifest, added.manifest, &.{"missing"});
     try different(absent.fine[0].key, added.fine[0].key);
     const receivers =
@@ -211,21 +211,21 @@ pub fn edits(a: A, prefix: checker.StdPrefix) !void {
         \\fn (a: A).value() u32 in a { return a.n }
         \\
     ;
-    const pair = try snapshot(a, prefix, .{ .text = receivers });
-    const overloaded = try snapshot(a, prefix, .{ .text = receivers ++ "fn (b: B).value() u32 { return b.n }\n" });
+    const pair = try snapshot(a, prefix, std_modules, .{ .text = receivers });
+    const overloaded = try snapshot(a, prefix, std_modules, .{ .text = receivers ++ "fn (b: B).value() u32 { return b.n }\n" });
     try different(pair.keys[1].key, pair.keys[2].key);
     try changed(a, pair.manifest, overloaded.manifest, &.{"value"});
     try different(pair.fine[0].key, overloaded.fine[0].key);
-    const one = try snapshot(a, prefix, .{ .path = "src/app.test.kova", .text = "test \"case\" { }\n" });
-    const two = try snapshot(a, prefix, .{ .path = "src/app.test.kova", .text = "test \"case\" { panic(\"bad\") }\n" });
+    const one = try snapshot(a, prefix, std_modules, .{ .path = "src/app.test.kova", .text = "test \"case\" { }\n" });
+    const two = try snapshot(a, prefix, std_modules, .{ .path = "src/app.test.kova", .text = "test \"case\" { panic(\"bad\") }\n" });
     try t.expectEqual(one.scan.root, two.scan.root);
     try different(one.scan.key(one.scan.tests[0]), two.scan.key(two.scan.tests[0]));
-    const with_io = try snapshot(a, prefix, .{ .path = "src/app.test.kova", .text = "import std\ntest \"case\"(io: std::Io) {}\n" });
+    const with_io = try snapshot(a, prefix, std_modules, .{ .path = "src/app.test.kova", .text = "import std\ntest \"case\"(io: std::Io) {}\n" });
     try different(one.manifest.fence, with_io.manifest.fence);
 
     const generic = "pub fn id<T>(v: T) T { return v }\n";
-    const original = try snapshot(a, prefix, .{ .text = generic });
-    const variant = try snapshot(a, prefix, .{ .text = "pub fn id<T>(v: T) T {  return v }\n" });
+    const original = try snapshot(a, prefix, std_modules, .{ .text = generic });
+    const variant = try snapshot(a, prefix, std_modules, .{ .text = "pub fn id<T>(v: T) T {  return v }\n" });
     try t.expectEqual(original.scan.root, variant.scan.root);
     try different(original.keys[1].key, variant.keys[1].key);
     try different(original.keys[1].key, original.keys[2].key);
@@ -234,12 +234,12 @@ pub fn edits(a: A, prefix: checker.StdPrefix) !void {
         \\pub fn probe(id: u32, n: Number) Number { return n + n }
         \\
     ;
-    const plain = try snapshot(a, prefix, .{ .text = hooks });
-    const op = try snapshot(a, prefix, .{ .text = hooks ++ "fn (a: Number) + (b: Number) Number { return a }\n" });
+    const plain = try snapshot(a, prefix, std_modules, .{ .text = hooks });
+    const op = try snapshot(a, prefix, std_modules, .{ .text = hooks ++ "fn (a: Number) + (b: Number) Number { return a }\n" });
     try different(plain.fine[0].key, op.fine[0].key);
     try different(plain.manifest.rows[0].closure, op.manifest.rows[0].closure);
     try different(plain.recipe.?, op.recipe.?);
-    const generated = try snapshot(a, prefix, .{ .text = "import std::serde\nstruct User implements serde::Serialize { id: u32 = 7 #key(\"id\") }\n" });
+    const generated = try snapshot(a, prefix, std_modules, .{ .text = "import std::serde\nstruct User implements serde::Serialize { id: u32 = 7 #key(\"id\") }\n" });
     try t.expect(generated.keys.len > 0);
     var written = generated.keys[0];
     written.includeWrittenSource("first");
@@ -249,31 +249,31 @@ pub fn edits(a: A, prefix: checker.StdPrefix) !void {
     const types = "pub struct A { n: u32 }\npub struct B { n: u32 }\npub fn probe(id: u32, a: A) u32 { return a.value() }\n";
     const left = "fn (a: A).value() u32 { return a.n }\n";
     const right = "fn (b: B).value() u32 { return b.n }\n";
-    const ab = try snapshot(a, prefix, .{ .text = types ++ left ++ right });
-    const ba = try snapshot(a, prefix, .{ .text = types ++ right ++ left });
+    const ab = try snapshot(a, prefix, std_modules, .{ .text = types ++ left ++ right });
+    const ba = try snapshot(a, prefix, std_modules, .{ .text = types ++ right ++ left });
     try changed(a, ab.manifest, ba.manifest, &.{"value"});
     try t.expectEqual(ab.fine[0].key, ba.fine[0].key);
 
     // What a declaration change carries, against the fine keys.
-    try t.expectEqualSlices(bool, &.{ false, false }, try carries(a, prefix, &base, .{ .text = "pub fn read() u64 { return 1" ++ rest }));
-    try t.expectEqualSlices(bool, &.{ true, true, false }, try carries(a, prefix, &base, .{ .text = source ++ "pub fn other() {}\n" }));
-    try t.expectEqualSlices(bool, &.{ false, true, true }, try carries(a, prefix, &base, .{ .text = "pub fn other() {}\n" ++ source }));
+    try t.expectEqualSlices(bool, &.{ false, false }, try carries(a, prefix, std_modules, &base, .{ .text = "pub fn read() u64 { return 1" ++ rest }));
+    try t.expectEqualSlices(bool, &.{ true, true, false }, try carries(a, prefix, std_modules, &base, .{ .text = source ++ "pub fn other() {}\n" }));
+    try t.expectEqualSlices(bool, &.{ false, true, true }, try carries(a, prefix, std_modules, &base, .{ .text = "pub fn other() {}\n" ++ source }));
     // A declaration after the last body.
-    try t.expectEqualSlices(bool, &.{ true, true }, try carries(a, prefix, &base, .{ .text = source ++ "pub struct Tail { n: u32 }\n" }));
-    try t.expectEqualSlices(bool, &.{ false, false }, try carries(a, prefix, &absent, .{ .text = calls ++ "fn missing() u32 { return 5 }\n" }));
-    _ = try carries(a, prefix, &pair, .{ .text = receivers ++ "fn (b: B).value() u32 { return b.n }\n" });
-    _ = try carries(a, prefix, &plain, .{ .text = hooks ++ "fn (a: Number) + (b: Number) Number { return a }\n" });
-    _ = try carries(a, prefix, &ab, .{ .text = types ++ right ++ left });
+    try t.expectEqualSlices(bool, &.{ true, true }, try carries(a, prefix, std_modules, &base, .{ .text = source ++ "pub struct Tail { n: u32 }\n" }));
+    try t.expectEqualSlices(bool, &.{ false, false }, try carries(a, prefix, std_modules, &absent, .{ .text = calls ++ "fn missing() u32 { return 5 }\n" }));
+    _ = try carries(a, prefix, std_modules, &pair, .{ .text = receivers ++ "fn (b: B).value() u32 { return b.n }\n" });
+    _ = try carries(a, prefix, std_modules, &plain, .{ .text = hooks ++ "fn (a: Number) + (b: Number) Number { return a }\n" });
+    _ = try carries(a, prefix, std_modules, &ab, .{ .text = types ++ right ++ left });
     const interpolated = "pub const WIDTH: u32 = 1\npub fn show() String { return \"${WIDTH}\" }\npub fn other() u32 { return 2 }\n";
-    const shown = try snapshot(a, prefix, .{ .text = interpolated });
-    try t.expectEqualSlices(bool, &.{ false, true }, try carries(a, prefix, &shown, .{ .text = "pub const WIDTH: u32 = 2\npub fn show() String { return \"${WIDTH}\" }\npub fn other() u32 { return 2 }\n" }));
+    const shown = try snapshot(a, prefix, std_modules, .{ .text = interpolated });
+    try t.expectEqualSlices(bool, &.{ false, true }, try carries(a, prefix, std_modules, &shown, .{ .text = "pub const WIDTH: u32 = 2\npub fn show() String { return \"${WIDTH}\" }\npub fn other() u32 { return 2 }\n" }));
     // Past a few changed spellings each body's words are read instead.
     const many = "pub fn p0() {}\npub fn p1() {}\npub fn p2() {}\npub fn p3() {}\npub fn p4() {}\npub fn p5() {}\npub fn p6() {}\npub fn p7() {}\npub fn p8() {}\n";
-    const broad = try carries(a, prefix, &shown, .{ .text = "pub const WIDTH: u32 = 2\npub fn show() String { return \"${WIDTH}\" }\npub fn other() u32 { return 2 }\n" ++ many });
+    const broad = try carries(a, prefix, std_modules, &shown, .{ .text = "pub const WIDTH: u32 = 2\npub fn show() String { return \"${WIDTH}\" }\npub fn other() u32 { return 2 }\n" ++ many });
     try t.expectEqualSlices(bool, &.{ false, true }, broad[0..2]);
 
     parser.collect_identifiers = false;
-    const no_tape = try snapshot(a, prefix, .{ .text = source });
+    const no_tape = try snapshot(a, prefix, std_modules, .{ .text = source });
     try t.expectEqualSlices(u8, try base.manifest.encode(a), try no_tape.manifest.encode(a));
     try t.expectEqual(base.keys[1].key, no_tape.keys[1].key);
 }

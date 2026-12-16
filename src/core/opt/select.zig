@@ -338,7 +338,3 @@ fn maskedPair(w: *Rebuild.Writer, operands: G.Pair, gate: Gate) G.Pair {
 fn n(b: G.Block) u32 {
     return @backingInt(b);
 }
-
-test {
-    _ = @import("select_test.zig");
-}

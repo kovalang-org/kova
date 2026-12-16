@@ -3,7 +3,6 @@
 const std = @import("std");
 const G = @import("graph.zig");
 const C = @import("../checked.zig");
-const P = @import("plan.zig");
 const Image = @import("../image/image.zig");
 const Keys = @import("../checker/body_receipt.zig").CoreKeys;
 const A = std.mem.Allocator;
@@ -70,13 +69,10 @@ pub const Lane = struct {
     caller: ?Name = null,
     rows: usize = 0,
 
-    pub fn start(l: *Lane, d: *Dump, a: A, p: *const P.Plan, target: anytype, action: anytype, route: []const u8) void {
+    pub fn start(l: *Lane, d: *Dump, a: A) void {
         l.* = .{ .d = d, .a = a, .number = d.images };
         d.images += 1;
         lane = l;
-        l.header(p, target, action, route) catch {
-            d.failed = true;
-        };
     }
 
     pub fn stop(l: *Lane) void {
@@ -86,23 +82,7 @@ pub const Lane = struct {
         };
     }
 
-    fn function(l: *const Lane, p: *const P.Plan, i: u32) ?Keys.Key {
-        const id = p.module.functionAt(i).identity orelse return null;
-        return l.d.keys.bodies.get(id.ptr);
-    }
-
-    fn closure(l: *Lane, p: *const P.Plan, i: usize) A.Error!?Keys.Key {
-        const binding = p.closures.items[i].binding;
-        if (binding != .lexical) return null;
-        const src = binding.lexical;
-        const parent = if (src.parent) |id| (try l.closure(p, @backingInt(id))) else l.function(p, src.function);
-        const siblings = if (src.parent) |id| p.closures.items[@backingInt(id)].binding.lexical.anon.body.anons else p.module.functionAt(src.function).body.anons;
-        // A summary-only parent hasn't replayed yet. Its closure still carries
-        // its source span; the ordinal here only separates generated siblings.
-        return if (parent) |k| try k.closure(l.a, if (src.index < siblings.len) siblings else &.{src.anon}, if (src.index < siblings.len) src.index else 0) else null;
-    }
-
-    fn register(l: *Lane, name: Name, key: ?Keys.Key, variant: []const u8) !void {
+    pub fn register(l: *Lane, name: Name, key: ?Keys.Key, variant: []const u8) !void {
         if (key) |k| try l.names.put(l.a, name, .{ .key = k.text, .variant = variant });
     }
 
@@ -126,7 +106,7 @@ pub const Lane = struct {
         return l.names.get(name) orelse .{ .key = "", .variant = "generated" };
     }
 
-    fn writeBody(l: *const Lane, name: Name) Io.Writer.Error!void {
+    pub fn writeBody(l: *const Lane, name: Name) Io.Writer.Error!void {
         const body = l.bodyKey(name);
         if (body.key.len != 0) {
             try l.d.w.print("{s}\t{s}", .{ body.key, body.variant });
@@ -134,73 +114,6 @@ pub const Lane = struct {
             // Recipes have no checked body or source span. Keep that separate
             // from a source key, and preserve the recipe's logical names.
             try l.d.w.print("-\t-\t0\t0\t{s}\tordinary\t{x}:{x}", .{ body.variant, name.scope, name.spelling });
-        }
-    }
-
-    fn header(l: *Lane, p: *const P.Plan, target: anytype, action: anytype, route: []const u8) !void {
-        const w = l.d.w;
-        const types = p.module.typeDecls();
-        try w.print("lane\t{d}\t{f}\t{t}\t{s}\t{s}\t{x}\t{t}\t{}\t{}\t{t}\t{x}\n", .{
-            l.number,                   target,       action,  route,    if (p.release) "release" else "dev",
-            &l.d.keys.snapshot,         p.convention, p.trace, p.checks, p.sanitizer,
-            &l.hash(p.optimise, types),
-        });
-        for (l.d.constants.items) |h| l.event("plan-constant", h);
-        l.d.constants.clearRetainingCapacity();
-        for (p.roots, 0..) |i, n| l.event("root", .{ n, p.index.get(i) });
-        for (p.entries.items, 0..) |e, i| {
-            const variant: []const u8 = if (e.handoff) |h| @tagName(h) else "base";
-            const key = l.function(p, e.function);
-            try l.register(e.name, key, variant);
-            try l.row("entry");
-            try w.print("{d}\t", .{i});
-            try l.writeBody(e.name);
-            try w.print("\t{x}\n", .{&l.hash(.{ e.shape, e.handoff, e.covered, e.summary != null, e.result_home, e.dev_operator, e.calls, e.referenced }, types)});
-        }
-        for (p.call_edges.items) |e| l.event("edge", .{ e[0], e[1] });
-        for (p.closures.items, 0..) |c, i| {
-            try l.register(c.name, try l.closure(p, i), "base");
-            l.event("closure", .{ i, c.name });
-        }
-        for (p.imports.items, 0..) |r, i| l.event("import", .{ i, r.name, l.hash(r.shape, types) });
-        for (p.exports.items, 0..) |r, i| {
-            try l.register(r.name, l.function(p, r.function), "c-export");
-            l.event("export", .{ i, r.name });
-        }
-        for (p.callbacks.items, 0..) |r, i| {
-            if (r.target == .kova) {
-                const variant = try std.fmt.allocPrint(l.a, "c-callback:{d}", .{i});
-                try l.register(r.name, l.function(p, r.target.kova.function), variant);
-            }
-            l.event("callback", .{ i, r.name, l.hash(r.proto, types) });
-        }
-        for (p.passes.items, 0..) |r, i| {
-            const variant = try std.fmt.allocPrint(l.a, "outline:{d}", .{@backingInt(r.facts.site)});
-            try l.register(r.name, if (r.lexical) |id| try l.closure(p, @backingInt(id)) else l.function(p, r.function), variant);
-            l.event("outline", .{ i, r.name });
-        }
-        for (p.discovery_recipes.keys()) |r| l.event("recipe", r);
-        for (p.key_recipes.items) |r| l.event("key-recipe", .{ r.name, l.hash(r.ty, types) });
-        for (p.clone_recipes.items) |r| l.event("clone-recipe", r.name);
-        for (p.display_entries.items) |r| l.event("display-recipe", r.name);
-        for (p.visits.items) |r| l.event("visit-recipe", r);
-        for (p.cleanup.steps.items) |r| l.event("cleanup-recipe", r.name);
-        for (p.tasks.items) |r| {
-            const key = if (r.lexical) |id| try l.closure(p, @backingInt(id)) else l.function(p, r.parent);
-            const Saved = @import("task_record.zig").Saved;
-            const OccId = @import("../checked.zig").facts.OccId;
-            const publication: ?struct { OccId, []const Saved, []const u32 } = if (r.publication) |v| .{ v.statement, v.bindings, v.slots } else null;
-            l.event("task-recipe", .{ r.names, r.occurrence.site, l.hash(.{ r.args, r.result, r.error_tag, publication, r.bytes }, types) });
-            for (std.enums.values(@import("task_record.zig").Callback), r.names) |role, name| {
-                const variant = try std.fmt.allocPrint(l.a, "task:{d}:{t}", .{ @backingInt(r.occurrence.site), role });
-                try l.register(name, key, variant);
-            }
-        }
-        for (p.witness_tables.items) |r| {
-            l.event("witness-recipe", .{ r.name, r.display, l.hash(r.bases, types) });
-            for (r.methods, 0..) |m, i| if (m) |method| {
-                l.event("witness-method", .{ i, method.target, l.hash(.{ method.receiver, method.shape, method.receiver_index }, types) });
-            } else l.event("witness-method", .{i});
         }
     }
 
@@ -213,10 +126,6 @@ pub const Lane = struct {
 
     pub fn witness(l: *Lane, name: Name, slots: []const ?Name) void {
         l.event("witness-slots", .{ name, l.hash(slots, .{}) });
-    }
-
-    pub fn gap(l: *Lane, g: P.Gap, types: C.Decls) void {
-        l.event("gap", .{ g.entry, g.reason, g.occurrence, l.hash(.{ g.record, g.at }, types) });
     }
 
     pub fn preOpt(l: *Lane, name: Name, ix: *const Ix.Index, types: C.Decls) void {
@@ -298,12 +207,12 @@ pub const Lane = struct {
         try l.d.w.writeByte('\n');
     }
 
-    fn row(l: *Lane, kind: []const u8) !void {
+    pub fn row(l: *Lane, kind: []const u8) !void {
         try l.d.w.print("{s}\t{d}\t{d}\t", .{ kind, l.number, l.rows });
         l.rows += 1;
     }
 
-    fn hash(l: *const Lane, value: anytype, types: C.Decls) Digest {
+    pub fn hash(l: *const Lane, value: anytype, types: C.Decls) Digest {
         const reads = C.Reads.current;
         C.Reads.current = null;
         defer C.Reads.current = reads;

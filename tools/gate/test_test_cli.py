@@ -183,13 +183,25 @@ class Fast(unittest.TestCase):
         self.assertTrue({'compiler-build', 'selfhost-units', 'selfhost'}.isdisjoint(unrelated))
 
     def test_units_run_the_changed_areas_tests(self):
-        self.assertEqual(t.unit_filters(['src/core/frame.zig', 'src/core/abi/tables/sysv.txt']), ['core.'])
+        self.assertEqual(t.unit_filters(['src/core/frame.zig', 'src/core/abi/tables/sysv.txt']),
+                         ['core.', 'driver.fragment_cache_test.'])
         self.assertEqual(t.unit_filters(['src/checker.zig', 'src/checker/moves.zig', 'src/format.zig', 'README.md']),
-                         ['checker.', 'format.'])
+                         ['checker.', 'driver.iterator_captures_test.', 'format.'])
         self.assertEqual(t.unit_filters(['lib/std/list.kova']), sorted(t.STD_UNIT_TESTS))
         for path, areas in (('src/driver/route.zig', ['core.', 'driver.']),
                             ('src/image/wire.zig', ['image.', 'native.']),
-                            ('src/system_cc.zig', ['native.', 'system_cc.'])):
+                            ('src/system_cc.zig', ['native.', 'system_cc.']),
+                            ('src/driver/fragment_cache_test.zig', ['core.', 'driver.']),
+                            ('src/driver/plan_receipt.zig', ['core.', 'driver.']),
+                            ('src/package_store.zig', ['driver.fragment_cache_test.', 'package_store.']),
+                            ('src/driver/iterator_captures_test.zig', ['checker.', 'driver.']),
+                            ('src/checker/iterator_captures.zig', ['checker.', 'driver.iterator_captures_test.']),
+                            ('src/checker/world_tests.zig',
+                             ['checker.', 'driver.iterator_captures_test.', 'driver.std_units.']),
+                            ('src/native/writer.zig', ['driver.backend_test.', 'native.']),
+                            ('src/thread_owner.zig', ['scratch_arena.']),
+                            ('src/host/case_group.zig', ['host.']),
+                            ('src/cases/actions.zig', ['cases.'])):
             with self.subTest(path=path):
                 self.assertEqual(t.unit_filters([path]), areas)
         # Every test: the build script, vendor code, or an area without its own tests.
@@ -208,7 +220,8 @@ class Fast(unittest.TestCase):
         self.assertEqual(runtime['build'].argv[3:6], ['zig', 'build', 'install'])
         units = steps(Diff(('src/core/frame.zig',)))[0]['units']
         self.assertIn('-Dunit-filter=core.', units.argv)
-        self.assertTrue(units.why.endswith(': tests named core.'))
+        self.assertIn('-Dunit-filter=driver.fragment_cache_test.', units.argv)
+        self.assertTrue(units.why.endswith(': tests named core., driver.fragment_cache_test.'))
         self.assertNotIn('-Dunit-filter=core.', steps(Diff(('src/core/frame.zig', 'build.zig')))[0]['units'].argv)
 
     def test_front_end_changes_check_the_changed_and_routed_cases_and_a_sample_by_hand(self):
@@ -523,7 +536,7 @@ class Fast(unittest.TestCase):
     def test_a_probe_runs_in_fast_only_for_its_own_files_main_runs_it_for_the_rest(self):
         for path in ('src/objects.zig', 'src/core/abi/sysv.zig', 'src/main.zig', 'src/driver/build_outputs.zig',
                      'src/package.zig', 'src/deps.zig', 'src/native/emit.zig', 'src/image/wire.zig',
-                     'src/system_cc.zig'):
+                     'src/system_cc.zig', 'src/core/abi/placement.zig', 'src/host/case_group.zig', 'src/native/writer.zig'):
             with self.subTest(path=path):
                 self.assertNotIn('probes', steps(Diff((path,)))[0])
                 self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
@@ -592,6 +605,18 @@ class Fast(unittest.TestCase):
         diff = Diff(('src/driver/route.zig',))
         self.assertEqual(steps(diff)[0]['core'].why, 'sections: scalar, discovery')
         self.assertEqual(list(steps(diff, only='core')[0]), ['build', 'core'])
+
+    def test_moved_integrations_keep_their_source_routes(self):
+        for path in ('src/driver/fragment_cache_test.zig', 'src/driver/plan_receipt.zig'):
+            with self.subTest(path=path):
+                diff = Diff((path,))
+                self.assertEqual(steps(diff)[0]['core'].why, 'sections: scalar, discovery')
+                self.assertEqual([route.why for route, _ in t.matches(diff) if 'linux-arm64 cases' in route.fast],
+                                 ['code generation or std'])
+        captures = Diff(('src/driver/iterator_captures_test.zig',))
+        route, = [route for route, _ in t.matches(captures) if 'check' in route.fast]
+        self.assertIn('check sample', route.hand)
+        self.assertIsNotNone(re.match(t.LANE_PATHS['case-containment'], 'src/host/case_group.zig'))
 
     def test_core_case_runs_its_section_and_smoke(self):
         diff = Diff(('tests/cases/native/dev_core_projected_take/src/main.kova',))

@@ -1,7 +1,5 @@
-//! What a native image is built for: a `Target` and the C library it links. The file
-//! writer and its binding policy, and relocation encoding, all independent of the
-//! compiler's host. It neither maps executable memory nor
-//! launches a process.
+//! What a native image is built for: a `Target` and the C library it links.
+//! Binding policy and relocation encoding are independent of the compiler's host.
 const std = @import("std");
 const image = @import("../image/image.zig");
 const input = @import("static_input.zig");
@@ -62,24 +60,6 @@ pub const Machine = struct {
     /// `x86_64_linux_gnu`: as the backend report writes it.
     pub fn jsonStringify(m: Machine, w: anytype) !void {
         try w.print("\"{t}_{t}_{t}\"", .{ m.target.arch, m.target.os, m.libc });
-    }
-
-    pub fn fileWriter(t: Machine) FileWriter {
-        return switch (t.target.objectFormat()) {
-            .elf => @import("elf.zig").write,
-            .macho => @import("macho.zig").write,
-            .coff => unreachable,
-        };
-    }
-
-    /// How the file writer lays out the image: its segments, and whether a name no input
-    /// defines is imported.
-    pub fn fileFormat(t: Machine) @import("static_layout.zig").Format {
-        return switch (t.target.objectFormat()) {
-            .elf => @import("elf.zig").format,
-            .macho => @import("macho.zig").format,
-            .coff => unreachable,
-        };
     }
 
     pub fn filePolicy(t: Machine) FilePolicy {
@@ -211,25 +191,4 @@ test "a machine for each target kova builds" {
         try std.testing.expectEqual(null, Machine.written(t, true));
         try std.testing.expectEqual(null, Machine.system(t));
     };
-}
-
-test {
-    _ = @import("elf.zig");
-    _ = @import("../image/elf_names.zig");
-    _ = @import("elf_object.zig");
-    _ = @import("macho_relocatable.zig");
-    _ = @import("macho_object.zig");
-    _ = @import("macho.zig");
-    _ = @import("static_layout.zig");
-    _ = @import("merge_strings.zig");
-    _ = @import("static_bind.zig");
-    _ = @import("static_closure.zig");
-    _ = @import("ar.zig");
-    _ = @import("../image/wire.zig");
-    _ = @import("report.zig");
-    _ = @import("x86_64/encode.zig");
-    _ = @import("x86_64/sysv.zig");
-    _ = @import("x86_64/relocate.zig");
-    _ = @import("arm64/encode.zig");
-    _ = @import("arm64/relocate.zig");
 }

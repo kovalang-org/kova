@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !u8 {
         .archives = archives.items,
     };
     var out: std.Io.Writer.Allocating = .init(a);
-    if (try program.target.fileWriter()(a, program, &out.writer)) |issue| {
+    if (try @import("src/native/writer.zig").fileWriter(program.target)(a, program, &out.writer)) |issue| {
         switch (issue) {
             .duplicate_symbol => |name| std.debug.print("duplicate symbol: {s}\n", .{name.spelling}),
             .undefined_symbol => |name| std.debug.print("undefined symbol: {s}\n", .{name.spelling}),

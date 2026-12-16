@@ -9,7 +9,7 @@
 //! quad precision) is a member of an HFA as the narrower ones are, in one `q`
 //! register; Apple's `long double` is `double`.
 const std = @import("std");
-const abi = @import("../abi.zig");
+const abi = @import("placement.zig");
 const Allocator = std.mem.Allocator;
 
 pub const registers = 8; // x0–x7, v0–v7

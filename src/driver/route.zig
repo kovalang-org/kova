@@ -273,12 +273,18 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     p.release = r.release;
     p.checks = r.checks;
     const graphs = @import("../core/graph_receipt.zig");
+    const plan_receipt = @import("plan_receipt.zig");
     var graph_scratch: @import("../scratch_arena.zig") = undefined;
     var graph_lane: graphs.Lane = undefined;
     const recording = graphs.active != null;
     if (graphs.active) |d| {
         graph_scratch = .{};
-        graph_lane.start(d, graph_scratch.allocator(), &p, r.target, r.action, if (r.llvm_ir != null) "llvm" else if (p.hosted()) "hosted" else if (p.system_link) "system" else "written");
+        const graph_allocator = graph_scratch.allocator();
+        const route_name = if (r.llvm_ir != null) "llvm" else if (p.hosted()) "hosted" else if (p.system_link) "system" else "written";
+        graph_lane.start(d, graph_allocator);
+        plan_receipt.header(&graph_lane, &p, r.target, r.action, route_name) catch {
+            d.failed = true;
+        };
     }
     defer if (recording) {
         graph_lane.stop();
@@ -351,7 +357,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         }
     }
     if (p.gaps.items.len != 0) {
-        if (graphs.lane) |l| l.gap(p.gaps.items[0], p.module.typeDecls());
+        if (graphs.lane) |l| plan_receipt.gap(l, p.gaps.items[0], p.module.typeDecls());
         try writeGap(stderr, &p, p.gaps.items[0], r.target);
         return 1;
     }

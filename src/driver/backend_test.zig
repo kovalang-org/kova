@@ -91,7 +91,7 @@ test "a loop body linked with a bare entry exits with its result" {
     };
     const machine: @import("../native/machine.zig").Machine = .arm64_linux_musl;
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.testing.expectEqual(null, try machine.fileWriter()(a, .{
+    try std.testing.expectEqual(null, try @import("../native/writer.zig").fileWriter(machine)(a, .{
         .target = machine,
         .image = .{ .entry = .{ .fragment = 0, .symbol = 0 }, .fragments = &.{ start, leaf } },
     }, &out.writer));

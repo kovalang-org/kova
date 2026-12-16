@@ -19,7 +19,6 @@ const std_c_slots = @import("../std_c_slots.zig");
 const io_failure = @import("../io_failure.zig");
 const store = @import("../store.zig");
 const compiler = @import("cache_options").compiler;
-const run = @import("../main.zig").run;
 const target = @import("target.zig");
 const c_build = @import("c_build.zig");
 const readHeaders = c_build.readHeaders;
@@ -343,7 +342,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     defer dir.close(io);
 
     var diags: diag.List = .{ .arena = arena };
-    const build: package.BuildDeps = .{ .env = env, .pins = &found.dep_pins, .found = &found.dependencies };
+    const build: deps.BuildDeps = .{ .env = env, .pins = &found.dep_pins, .found = &found.dependencies };
     var span_cache = if (!release and replaced.len == 0 and rewrite == null) try Spans.init(arena) else null;
     const spans = if (span_cache) |*s| s else null;
     const count_bodies = env.contains("KOVA_INTERNAL_CACHE_STATS") or env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF");
@@ -370,7 +369,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         // Only their layout diagnostics and the source files they check are narrowed.
         const package_deps = roots.sources != null and !found.testing;
         if (manifest.requires.len == 0 or (!own.needs_deps and !package_deps)) break :selected own;
-        if (!try package.addDependencies(arena, io, build, manifest, &diags, &local.files, deferred_layout)) {
+        if (!try deps.addDependencies(arena, io, build, manifest, &diags, &local.files, deferred_layout)) {
             if (found.layout_scope) |scope| try layout.report(scope, &diags);
             try noFiles(out, path, &diags);
             return null;
@@ -381,7 +380,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         const files = try io_failure.at(.{ .read_package = path }, if (found.standalone) |stem|
             package.standaloneFiles(arena, io, dir, stem)
         else
-            package.selectedFiles(arena, io, dir, path, build, &diags, found.programs));
+            deps.selectedFiles(arena, io, dir, path, build, &diags, found.programs));
         break :all try readIndexedUnits(arena, io, dir, files, &package_rows, replaced, rewrite, internals, false, spans);
     };
     if (found.layout_scope) |scope| try layout.report(scope, &diags);
@@ -861,7 +860,7 @@ test "format probe checks both passes without writing the case" {
     try std.testing.expectError(error.SecondRewrite, diagnoseWith(arena, io, &env, &out.writer, path, .write, false, &found, &.{}, false, &.{}, &carried_texts, .{ .rewrite = &rewrite }));
 }
 
-test "a build keeps the digests of its formatted texts, and formats the rest again" {
+pub fn testFormattedDigests(comptime run: anytype) !void {
     const io = std.testing.io;
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -896,7 +895,7 @@ test "a build keeps the digests of its formatted texts, and formats the rest aga
     try std.testing.expect(off.store == null);
 }
 
-test "checkouts of a package share its formatted texts, and settle when their texts differ" {
+pub fn testFormattedCheckouts(comptime run: anytype) !void {
     const io = std.testing.io;
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -916,7 +915,7 @@ test "checkouts of a package share its formatted texts, and settle when their te
     }
     const p = try std.fs.path.join(arena, &.{ root, "p" });
     const q = try std.fs.path.join(arena, &.{ root, "q" });
-    try checkedQuietly(arena, &env, p);
+    try checkedQuietly(run, arena, &env, p);
     // The set's entry in the store, backdated before each build: a build that writes it dates it now.
     var set: Formatted = .open(arena, io, &env, .write, .{ .package = "probe" });
     set.close();
@@ -925,7 +924,7 @@ test "checkouts of a package share its formatted texts, and settle when their te
     const writes = struct {
         fn writes(a: Allocator, d: Io.Dir, e: *std.process.Environ.Map, file: []const u8, at: []const u8) !bool {
             try d.setTimestamps(std.testing.io, file, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } });
-            try checkedQuietly(a, e, at);
+            try checkedQuietly(run, a, e, at);
             return (try d.statFile(std.testing.io, file, .{})).mtime.nanoseconds != 0;
         }
     }.writes;
@@ -941,7 +940,7 @@ test "checkouts of a package share its formatted texts, and settle when their te
 }
 
 /// `kova check` of the package at `path`, which passes and formats no file.
-fn checkedQuietly(arena: Allocator, env: *std.process.Environ.Map, path: []const u8) !void {
+fn checkedQuietly(comptime run: anytype, arena: Allocator, env: *std.process.Environ.Map, path: []const u8) !void {
     var out: Io.Writer.Allocating = .init(arena);
     var report: Io.Writer.Allocating = .init(arena);
     const args = &.{ "kova", "check", try arena.dupeSentinel(u8, path, 0) };

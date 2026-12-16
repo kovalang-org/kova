@@ -72,7 +72,7 @@ ALLOWED = {
         'for (sig.params, sig.kinds) |param, kind| switch (kind.kind) {': 1,
         'for (kinds, formals) |kind, ty| switch (kind.kind) {': 1,
     }),
-    'core/abi.zig': collections.Counter({
+    'core/abi/placement.zig': collections.Counter({
         # What a C ABI leaf holds, not checked expression syntax.
         'return switch (v.leaves[0].kind) {': 1,
     }),
@@ -220,7 +220,9 @@ if __name__ == '__main__':
                       'const name = "kind";\nreturn @field(node, name);'):
         assert accesses(local + '\n' + forbidden) - accesses(local), forbidden
     src = Path(__file__).resolve().parents[1] / 'src'
-    sources = sorted((src / 'core').glob('*.zig')) + sorted((src / 'mir').glob('*.zig')) + [src / 'checker/facts.zig']
+    sources = sorted((src / 'core').glob('*.zig')) + sorted((src / 'mir').glob('*.zig')) + [
+        src / 'checker/facts.zig', src / 'core/abi/placement.zig', src / 'driver/plan_receipt.zig',
+    ]
     for source in sources:
         check(source, ALLOWED.get(source.relative_to(src).as_posix(), collections.Counter()))
     # Each way to pick out a store counts; an encoder's `.store` access does not.

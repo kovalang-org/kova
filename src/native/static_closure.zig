@@ -127,7 +127,7 @@ pub fn reduced(a: Allocator, bundle: *const link.Bundle, interface: Interface) !
         if (std.mem.eql(u8, name.scope, "C") and std.mem.eql(u8, name.spelling, "main")) break .{ .fragment = 0, .symbol = i };
     } else return null;
     const program: target.FileProgram = .{ .target = machine, .image = .{ .fragments = &.{}, .entry = entry }, .objects = objects, .archives = bundle.archives };
-    const linked = switch (try layout.keep(a, program, machine.fileFormat())) {
+    const linked = switch (try layout.keep(a, program, @import("writer.zig").fileFormat(machine))) {
         .issue => return null,
         .linked => |l| l,
     };

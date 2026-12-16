@@ -17,8 +17,6 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const diag = @import("diag.zig");
-const deps = @import("deps.zig");
-const io_failure = @import("io_failure.zig");
 const lexer = @import("lexer.zig");
 const targets = @import("target.zig");
 
@@ -89,7 +87,7 @@ pub const Package = struct {
     pub fn dependencyFix(from: *const Package, to: *const Package, arena: Allocator) ![]const u8 {
         if (to.local != null and from.dep) {
             const from_path = from.local orelse return std.fmt.allocPrint(arena, "the Git package must list `{s}` from Git, not by local path: {s}", .{ to.name, try from.anotherVersion(arena) });
-            const path = try deps.relativeDir(arena, from.dir, to.dir);
+            const path = try relativeDir(arena, from.dir, to.dir);
             return std.fmt.allocPrint(arena, "add `{s} = {{ path = \"{s}\" }}` under `[deps]` in `{s}/kova.toml`", .{ to.name, path, from_path });
         }
         return std.fmt.allocPrint(arena, "add `{s}` under `[deps]` in `kova.toml`", .{to.line});
@@ -188,11 +186,40 @@ pub const Manifest = struct {
 /// `ptr`, the mark of a line that follows a raw pointer (design/modules.md).
 const reserved_modules = [_][]const u8{ "std", "c", "io", "cpu", "ptr" };
 
-pub const BuildDeps = struct {
-    env: *const std.process.Environ.Map,
-    pins: *deps.Pins,
-    found: *[]const deps.Found,
+/// A selected dependency and its source directory. Its label in errors is either its
+/// path relative to the root manifest or a Git package and version, as `json@1.2.0/`.
+pub const Found = struct {
+    package: *const Package,
+    dir: []const u8,
+    label: []const u8,
+    manifest: Manifest,
+    overrides_git: bool = false,
 };
+
+/// Both directories are canonical. The standard path.relative cannot grow its
+/// scratch buffer when the result needs more bytes than the two inputs.
+pub fn relativeDir(arena: Allocator, root: []const u8, dir: []const u8) ![]const u8 {
+    var from = std.mem.tokenizeScalar(u8, root, '/');
+    var to = std.mem.tokenizeScalar(u8, dir, '/');
+    while (from.peek()) |part| {
+        if (!std.mem.eql(u8, part, to.peek() orelse break)) break;
+        _ = from.next();
+        _ = to.next();
+    }
+    const rest = to.rest();
+    var up: usize = 0;
+    while (from.next()) |_| up += 1;
+    if (up == 0) return if (rest.len == 0) "." else rest;
+    const out = try arena.alloc(u8, 3 * up + rest.len - @intFromBool(rest.len == 0));
+    for (0..up - 1) |i| out[3 * i ..][0..3].* = "../".*;
+    const last = out[3 * (up - 1) ..];
+    last[0..2].* = "..".*;
+    if (rest.len != 0) {
+        last[2] = '/';
+        @memcpy(last[3..], rest);
+    }
+    return out;
+}
 
 pub const Programs = union(enum) {
     none, // package sources alone
@@ -257,21 +284,9 @@ pub const Layout = struct {
     }
 };
 
-pub fn files(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, build_deps: ?BuildDeps, diags: *diag.List) ![]const File {
-    return selectedFiles(arena, io, dir, path, build_deps, diags, .none);
-}
-
-/// The `.kova` files of the package in `dir`, given as `path`, the root module's first, each
-/// module's sorted by name, then those of its dependencies. Errors of the manifests, of the
-/// layout and of fetching go to `diags`. Empty when there are none, when the manifest gives
-/// no name to build with, or when a dependency can't be had. With no `build_deps`, only
-/// the package's own files are wanted; its dependencies aren't fetched.
-pub fn selectedFiles(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, build_deps: ?BuildDeps, diags: *diag.List, programs: Programs) ![]const File {
-    var local = try localFiles(arena, io, dir, path, diags, programs, null);
-    if (build_deps) |build| if (local.manifest) |m| {
-        if (!try addDependencies(arena, io, build, m, diags, &local.files, null)) return &.{};
-    };
-    return local.files.items;
+/// The package's own files, without resolving dependencies.
+pub fn files(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, diags: *diag.List) ![]const File {
+    return (try localFiles(arena, io, dir, path, diags, .none, null)).files.items;
 }
 
 const LocalFiles = struct { files: std.ArrayList(File) = .empty, manifest: ?Manifest = null };
@@ -307,23 +322,6 @@ pub fn localFiles(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, diags
     return .{ .files = out, .manifest = m };
 }
 
-/// Append dependency modules. Version resolution still sees the whole manifest so a
-/// focused build chooses the same versions as the package build.
-pub fn addDependencies(arena: Allocator, io: Io, build: BuildDeps, m: Manifest, diags: *diag.List, out: *std.ArrayList(File), layout: ?*Layout) !bool {
-    if (m.requires.len == 0) return true;
-
-    const in_cache: io_failure.Doing = .{ .cache = .{ .name = "deps", .dir = try @import("store.zig").cachePath(arena, build.env, "deps") orelse "" } };
-    const found = try io_failure.at(in_cache, deps.resolve(arena, io, build.env, m, build.pins, diags)) orelse return false;
-    build.found.* = found;
-    for (found) |d| {
-        const reading: io_failure.Doing = if (d.package.local != null) .{ .read_package = d.dir } else in_cache;
-        const dep_dir = try io_failure.at(reading, Io.Dir.cwd().openDir(io, d.dir, .{ .iterate = true }));
-        defer dep_dir.close(io);
-        try io_failure.at(reading, tree(arena, io, .{ .dir = dep_dir, .base = d.dir, .label = d.label, .package = d.package, .tests = false, .layout = layout }, d.manifest, diags, out));
-    }
-    return true;
-}
-
 /// A standalone target reads exactly the source and test file that share its basename.
 pub fn standaloneFiles(arena: Allocator, io: Io, dir: Io.Dir, stem: []const u8) ![]const File {
     const out = try arena.alloc(File, 2);
@@ -353,15 +351,20 @@ pub fn readManifest(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, dia
     return manifest(arena, io, path, src, diags);
 }
 
+/// Append a selected dependency's source layout from its already opened directory.
+pub fn appendDependency(arena: Allocator, io: Io, dep_dir: Io.Dir, d: Found, diags: *diag.List, out: *std.ArrayList(File), layout: ?*Layout) !void {
+    return tree(arena, io, .{ .dir = dep_dir, .base = d.dir, .label = d.label, .package = d.package, .tests = false, .layout = layout }, d.manifest, diags, out);
+}
+
 /// All non-test `.kova` files of the selected dependency `d`.
-pub fn depFiles(arena: Allocator, io: Io, d: deps.Found, diags: *diag.List) ![]const File {
+pub fn depFiles(arena: Allocator, io: Io, d: Found, diags: *diag.List) ![]const File {
     var dep_dir = Io.Dir.cwd().openDir(io, d.dir, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return &.{},
         else => return err,
     };
     defer dep_dir.close(io);
     var all: std.ArrayList(File) = .empty;
-    try tree(arena, io, .{ .dir = dep_dir, .base = d.dir, .label = d.label, .package = d.package, .tests = false }, d.manifest, diags, &all);
+    try appendDependency(arena, io, dep_dir, d, diags, &all, null);
     return all.items;
 }
 
@@ -374,7 +377,7 @@ pub fn dependencyRootFiles(arena: Allocator, io: Io, dir: Io.Dir, m: Manifest, d
 
 /// The non-test `.kova` files of the selected dependency `d`, restricted to its root module
 /// and the modules listed in its `public` array (`design/doc.md`).
-pub fn depPublicFiles(arena: Allocator, io: Io, d: deps.Found, diags: *diag.List) ![]const File {
+pub fn depPublicFiles(arena: Allocator, io: Io, d: Found, diags: *diag.List) ![]const File {
     const all = try depFiles(arena, io, d, diags);
     var public_files: std.ArrayList(File) = .empty;
     for (all) |f| {

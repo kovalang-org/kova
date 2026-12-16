@@ -5,7 +5,7 @@
 //! spent in the next eight-byte stack slot. A result is in `rax` or `xmm0`;
 //! an aggregate travels by the address of its home, a lane of its own.
 const std = @import("std");
-const abi = @import("../abi.zig");
+const abi = @import("placement.zig");
 const enc = @import("../../native/x86_64/encode.zig");
 const x86 = @import("../../native/x86_64/sysv.zig");
 

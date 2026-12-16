@@ -42,10 +42,6 @@ const indexSecond = @import("../parser/names.zig").indexSecond;
 const Fresh = @import("views.zig").Fresh;
 const Within = @import("views.zig").Within;
 
-test {
-    _ = @import("iterator_captures.zig");
-}
-
 /// A call after `in` of a loop, which may be an iterator or `chunks` (see `CheckerState.form`).
 pub const Form = struct {
     call: *const ast.Expr,

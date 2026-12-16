@@ -8,7 +8,7 @@
 //! and GCC rely on it); a sub-word result's upper bits are unspecified. No
 //! AVX: a vector is at most sixteen bytes, in one XMM register.
 const std = @import("std");
-const abi = @import("../abi.zig");
+const abi = @import("placement.zig");
 const Allocator = std.mem.Allocator;
 
 pub const gprs = [_]u5{ 7, 6, 2, 1, 8, 9 }; // rdi rsi rdx rcx r8 r9

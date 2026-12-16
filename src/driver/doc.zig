@@ -364,7 +364,7 @@ fn loadDocDir(arena: Allocator, io: Io, path: []const u8, err_out: *Io.Writer) !
     const basename = std.fs.path.basename(try Io.Dir.cwd().realPathFileAlloc(io, path, arena));
     const of_std = try isStdSource(io, dir, basename);
     var diags: diag.List = .{ .arena = arena };
-    const files = try io_failure.at(.{ .read_package = path }, if (of_std) package.stdFiles(arena, io, dir, &diags) else package.files(arena, io, dir, path, null, &diags));
+    const files = try io_failure.at(.{ .read_package = path }, if (of_std) package.stdFiles(arena, io, dir, &diags) else package.files(arena, io, dir, path, &diags));
     if (files.len == 0) {
         try noFiles(err_out, path, &diags);
         return null;
@@ -439,7 +439,7 @@ fn loadLocalWorkspace(arena: Allocator, io: Io, env: *const std.process.Environ.
     if (maybe_manifest) |m| {
         current_pkg = m.name;
         var diags: diag.List = .{ .arena = arena };
-        const own_files: []const package.File = if (manifest_broken) &.{} else try io_failure.at(.{ .read_package = target_dir }, package.files(arena, io, opened, target_dir, null, &diags));
+        const own_files: []const package.File = if (manifest_broken) &.{} else try io_failure.at(.{ .read_package = target_dir }, package.files(arena, io, opened, target_dir, &diags));
         if (own_files.len > 0) {
             const parsed = try parseDocFiles(arena, io, opened, own_files, &packages, false, &diags);
             if (mode == .lint and try reportDiagnostics(err_out, diags.items.items)) return null;
@@ -1038,7 +1038,7 @@ fn findWrittenMethods(
     defer opened.close(io);
 
     var load_diags: diag.List = .{ .arena = arena };
-    const own_files = try io_failure.at(.{ .read_package = target_dir }, package.files(arena, io, opened, target_dir, null, &load_diags));
+    const own_files = try io_failure.at(.{ .read_package = target_dir }, package.files(arena, io, opened, target_dir, &load_diags));
     var packages: package.PackageRows = .{};
     const own_read = try readUnits(arena, io, opened, own_files, &packages, &.{}, null, &.{}, false);
     var declared = own_read.declared;

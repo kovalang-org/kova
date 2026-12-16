@@ -20,7 +20,6 @@ const c_reader = @import("../c_header.zig");
 const c_wire = @import("../c_header_wire.zig");
 const Target = @import("../target.zig").Target;
 const io_failure = @import("../io_failure.zig");
-const run = @import("../main.zig").run;
 const lexer = @import("../lexer.zig");
 const cNames = lexer.cNames;
 const importsC = @import("c_build.zig").importsC;
@@ -565,7 +564,7 @@ test "two packages in either order share read-only library templates and synthet
     const protect = std.c.mprotect;
     try std.testing.expectEqual(0, protect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, .{ .READ = true }));
     defer std.debug.assert(protect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, .{ .READ = true, .WRITE = true }) == 0);
-    try @import("../checker/world_tests.zig").edits(a, prefix);
+    try @import("../checker/world_tests.zig").edits(a, prefix, std_modules);
     var baseline: ?[]const @import("../checked.zig").Function = null;
     var keys: []const @import("../checker/fingerprints.zig").Body = &.{};
     // main is the first package function in both. Reader and get also name
@@ -1004,43 +1003,6 @@ const slow_tests = struct {
             };
             try std.testing.expectEqual(0, errors);
         }
-    }
-
-    // Only the external-compiler route needs to materialize std C. A pure native check
-    // or a build that is already rejected needs no cache.
-    test "with no HOME and no XDG_CACHE_HOME, only a system-cc build using std C needs a cache" {
-        const io = std.testing.io;
-        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        try tmp.dir.createDirPath(io, "hash");
-        try tmp.dir.writeFile(io, .{ .sub_path = "hash/hash.test.kova", .data = "import std::crypto\nimport std::testing\n\ntest \"t\" {\n    testing::expect(crypto::sha256(\"\")[0] == 0xe3)\n}\n" });
-        try tmp.dir.createDirPath(io, "wrong");
-        try tmp.dir.writeFile(io, .{ .sub_path = "wrong/wrong.test.kova", .data = "test \"t\" {\n    let x: i32 = \"no\"\n}\n" });
-        const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
-        var env: std.process.Environ.Map = .init(arena);
-        try env.put("TMPDIR", dir);
-        for ([_]struct { [:0]const u8, []const u8, u8, []const u8, bool }{
-            .{ "check", "hash/hash.test.kova", 0, "", false },
-            .{ "test", "hash/hash.test.kova", 1, "hash.test.kova:1:8: error[std-c-cache]: `std::crypto` has C of its own, which a build writes into a cache in `$XDG_CACHE_HOME`, or else in `$HOME/.cache`, and neither is set\n", true },
-            .{ "test", "wrong/wrong.test.kova", 1, "wrong.test.kova:2:18: error[type-mismatch]: `x` is declared `i32`, but its value is a `String`\n", true },
-        }) |case| {
-            var out: Io.Writer.Allocating = .init(arena);
-            const path = try std.fs.path.joinZ(arena, &.{ dir, case[1] });
-            const argv: []const [:0]const u8 = if (case[4]) &.{ "kova", case[0], "--release", "--sanitize", path } else &.{ "kova", case[0], "--release", path };
-            const code = try run(arena, io, &env, &out.writer, &out.writer, argv);
-            try std.testing.expectEqual(case[2], code);
-            try std.testing.expect(std.mem.indexOf(u8, out.written(), case[3]) != null);
-        }
-        // Nothing written in `$TMPDIR` either: no directory there in the cache's place.
-        var top = try tmp.dir.openDir(io, ".", .{ .iterate = true });
-        defer top.close(io);
-        var it = top.iterate();
-        var count: usize = 0;
-        while (try it.next(io)) |_| count += 1;
-        try std.testing.expectEqual(2, count);
     }
 
     // The check of all of `std` checks every body of it, as a build's check of the modules it

@@ -5,7 +5,7 @@
 //! callee a sub-word integer result; a 16-byte aligned record takes the next
 //! GPRs, even or odd; and `x18` is the platform's, never written.
 const std = @import("std");
-const abi = @import("../abi.zig");
+const abi = @import("placement.zig");
 const aapcs64 = @import("aapcs64.zig");
 
 pub const variant: aapcs64.Variant = .{

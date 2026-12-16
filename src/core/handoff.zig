@@ -6,9 +6,6 @@ const G = @import("graph.zig");
 const V = @import("values.zig");
 const plan = @import("plan.zig");
 
-/// `run(record, site)`: the record holds the wrapper's input lanes, then its result.
-pub const run_shape: G.Shape = .{ .params = &.{.ptr}, .result = null };
-
 // Every core lane fits in one word.
 const lane = 8;
 
@@ -56,7 +53,7 @@ fn wrapper(a: std.mem.Allocator, p: *const plan.Plan, shape: G.Shape, target: G.
 }
 
 fn run(a: std.mem.Allocator, p: *const plan.Plan, shape: G.Shape, target: G.Entry) !G.Graph {
-    var g = try G.Graph.init(a, run_shape);
+    var g = try G.Graph.init(a, plan.handoff_run_shape);
     g.sanitize = p.sanitizer;
     g.checks = p.checks;
     const saved: G.Value = @fromBackingInt(0);

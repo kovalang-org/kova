@@ -6,7 +6,7 @@
 //! float in its slot's GPR as well. A result that isn't a scalar, a vector or
 //! such a record is written through a hidden first argument, returned in `rax`.
 const std = @import("std");
-const abi = @import("../abi.zig");
+const abi = @import("placement.zig");
 const Allocator = std.mem.Allocator;
 
 pub const gprs = [_]u5{ 1, 2, 8, 9 }; // rcx rdx r8 r9

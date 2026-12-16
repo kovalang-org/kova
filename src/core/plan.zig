@@ -28,6 +28,9 @@ const runtime = @import("../image/symbols.zig").runtime;
 const Error = std.mem.Allocator.Error;
 const Symbolic = @typeInfo(@TypeOf(F.layout)).@"fn".return_type.?;
 
+/// `run(record, site)`: the record holds the wrapper's input lanes, then its result.
+pub const handoff_run_shape: G.Shape = .{ .params = &.{.ptr}, .result = null };
+
 pub const entry_name: image.Name = .init("core entry", "main");
 pub const startup_name: image.Name = .init("C", "main");
 /// A test image's (plain, simulated) entry pair per root.
@@ -336,7 +339,7 @@ pub const Plan = struct {
             try p.entries.append(p.a, .{
                 .function = e.function,
                 .name = try p.internalName(Handoff.scope, "r{s}", .{e.name.spelling}),
-                .shape = @import("handoff.zig").run_shape,
+                .shape = handoff_run_shape,
                 .handoff = .{ .run = body },
             });
             p.entries.items[i].summary = null;

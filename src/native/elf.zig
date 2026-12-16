@@ -351,7 +351,7 @@ test "static ELF bytes match readelf and objdump; the Linux kernel runs it" {
     const t = std.testing;
     var file: std.Io.Writer.Allocating = .init(t.allocator);
     defer file.deinit();
-    try t.expectEqual(null, try fixture.target.fileWriter()(t.allocator, fixture, &file.writer));
+    try t.expectEqual(null, try write(t.allocator, fixture, &file.writer));
     const bytes = file.written();
     try t.expectEqual(0x2009, bytes.len);
     // readelf -Whl: ELF64 little endian EXEC x86-64; entry 0x401130,
@@ -408,12 +408,12 @@ test "ELF link issues name the unresolved or duplicate binding without writing" 
     defer file.deinit();
     var program = fixture;
     program.image.fragments = fixture.image.fragments[0..1];
-    const unresolved = (try program.target.fileWriter()(t.allocator, program, &file.writer)).?;
+    const unresolved = (try write(t.allocator, program, &file.writer)).?;
     try t.expectEqualStrings(answer.scope, unresolved.undefined_symbol.scope);
     try t.expectEqualStrings(answer.spelling, unresolved.undefined_symbol.spelling);
     const first, const second = fixture.image.fragments[0..2].*;
     program.image.fragments = &.{ first, second, second };
-    const duplicate = (try program.target.fileWriter()(t.allocator, program, &file.writer)).?;
+    const duplicate = (try write(t.allocator, program, &file.writer)).?;
     try t.expectEqualStrings(answer.spelling, duplicate.duplicate_symbol.spelling);
     try t.expectEqual(0, file.written().len);
 }
@@ -432,13 +432,13 @@ test "ELF rejects a symbol or fixup that crosses its section boundary before wri
     var symbols = fragments[0].symbols[0..3].*;
     symbols[0].linkage.local.size += 1;
     fragments[0].symbols = &symbols;
-    try t.expectError(error.InvalidImage, program.target.fileWriter()(t.allocator, program, &file.writer));
+    try t.expectError(error.InvalidImage, write(t.allocator, program, &file.writer));
     fragments[0] = fixture.image.fragments[0];
 
     var fixups = fragments[0].fixups[0..2].*;
     fixups[1].offset = fixture_code.len - 3; // The rel32 field needs four bytes.
     fragments[0].fixups = &fixups;
-    try t.expectError(error.InvalidImage, program.target.fileWriter()(t.allocator, program, &file.writer));
+    try t.expectError(error.InvalidImage, write(t.allocator, program, &file.writer));
     try t.expectEqual(0, file.written().len);
 }
 

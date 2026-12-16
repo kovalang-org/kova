@@ -54,7 +54,6 @@ See [README](README.md) for the pipeline and entry points.
 - [`mir_replay.zig`](mir_replay.zig) — Command-line entry point for the MIR allocation replay.
 - [`object_symbols.zig`](object_symbols.zig) — The external symbols of a compiled object, ELF or Mach-O, by C name and what the object does with each: what checks of the program's C names read, before the link.
 - [`objects.zig`](objects.zig) — Compile and cache objects for manifest-listed C sources and `c.h` side files.
-- [`objects_text.zig`](objects_text.zig) — The object cache where nothing traces what a compile reads: macOS, where no tracer follows the system C compiler (src/design/build.md, Machine caches).
 - [`package.zig`](package.zig) — What a command reads from the directory it is given: a package, `kova.toml` beside a `src/` directory, whose files directly in `src/` are the package's root module, imported by the package's name, and each directory below a module named by its path, as `wordfreq::text` for `src/text/` (design/modules.md, Packages).
 - [`package_store.zig`](package_store.zig) — A package directory in store-v1 names immutable kstash blocks.
 - [`parser.zig`](parser.zig) — Tokens to a syntax tree.
@@ -239,6 +238,7 @@ See [README](README.md) for the pipeline and entry points.
 
 - [`aapcs64.zig`](core/abi/aapcs64.zig) — The Arm 64-bit procedure call standard (AAPCS64), as Linux uses it, and the shared algorithm Apple's variant (`apple_arm64.zig`) sets knobs of.
 - [`apple_arm64.zig`](core/abi/apple_arm64.zig) — Apple's arm64 C convention: AAPCS64 (`aapcs64.zig`) with Apple's changes.
+- [`placement.zig`](core/abi/placement.zig) — Shared call placement rows, independent of the choice of convention.
 - [`private.zig`](core/abi/private.zig) — The private convention of Kova-to-Kova calls on x86-64 (src/design/core-lowering.md, private role order): scalar lanes only, an integer or pointer in the next of SysV's six argument GPRs, a float in the next of `xmm0`–`xmm7`, each bank on its own, and a lane whose bank is spent in the next eight-byte stack slot.
 - [`sysv.zig`](core/abi/sysv.zig) — The x86-64 System V C convention (Linux): each eightbyte of a value takes a class from the leaves in it (INTEGER, SSE, X87, MEMORY, a union's members merged), and a value goes whole into registers of its classes or whole onto the stack.
 - [`table_test.zig`](core/abi/table_test.zig) — The placement functions against Clang: each table in `tables/` (written by `tools/c_abi_tables.py`, which documents the format) lists cases, a signature and where Clang passes each leaf; a case passes when its plan, spelled the same way, gives the same lines.
@@ -285,12 +285,15 @@ See [README](README.md) for the pipeline and entry points.
 - [`doc_topics.zig`](driver/doc_topics.zig) — Embedded Markdown topics (`docs/*.md`): frontmatter, section parsing, slugs, and lookup.
 - [`elf_keep.zig`](driver/elf_keep.zig) — Makes each symbol an ELF relocatable object defines local, but those a library exports, in kova itself, with no binutils tool: the one member of a library's `.a` (`library.zig`), where `ld -r` keeps every global, hidden or not, and a program that links two libraries, or defines a name a library's C does, would see each twice.
 - [`fixes.zig`](driver/fixes.zig) — Apply diagnostic edits and recheck them in isolation.
+- [`fragment_cache_test.zig`](driver/fragment_cache_test.zig) — Check that the fragment loader borrows its bytes from the package store.
 - [`fragment_hashes.zig`](driver/fragment_hashes.zig) — Fragment cache keys and result hashes, in the image builder's scope.
 - [`init.zig`](driver/init.zig) — Make a package in place, keeping any loose sources and publishing the manifest last.
+- [`iterator_captures_test.zig`](driver/iterator_captures_test.zig) — Check the capture list after checking a package that can reach the standard library.
 - [`library.zig`](driver/library.zig) — Write native C libraries and their public headers.
 - [`link_report.zig`](driver/link_report.zig) — Explain missing C inputs and linker failures.
 - [`native_build.zig`](driver/native_build.zig) — Build, link and launch native executables.
 - [`package_io.zig`](driver/package_io.zig) — Read package sources and replace source files and build products whole.
+- [`plan_receipt.zig`](driver/plan_receipt.zig) — Record a plan in an active graph receipt, in discovery order.
 - [`planning.zig`](driver/planning.zig) — Provide checked summaries and optional read observation to the image planner.
 - [`programs.zig`](driver/programs.zig) — Run one program or stage and publish the whole target's build outputs.
 - [`route.zig`](driver/route.zig) — Builds, links and runs a whole image.
@@ -317,7 +320,6 @@ See [README](README.md) for the pipeline and entry points.
 - [`launch.zig`](host/launch.zig) — CLI launch state, captured before the compiler starts its threaded I/O, on Linux and macOS.
 - [`lifeline.zig`](host/lifeline.zig) — A child that dies with the process that started it, even one killed by SIGKILL: a test `kova test` starts, in memory or from a written file (`launch.fileArgs`), and a written program the case runner's supervisor starts.
 - [`process.zig`](host/process.zig) — The process `kova` and its case runner are: its id, limits, session and signals, on Linux.
-- [`process_group.zig`](host/process_group.zig) — macOS case containment, which has no cgroups: the case is its worker's process group.
 - [`pty.zig`](host/pty.zig) — A pseudo-terminal on Linux and macOS: the side the case runner holds (the master), typing into it, reading what it shows and its mode.
 - [`target.zig`](host/target.zig) — The machine `kova` runs on: its `Target`, its C library, and the facts host code branches on.
 - [`temp.zig`](host/temp.zig) — A temporary directory that is deleted however the process ends, short of SIGKILL, and the child processes that run while it exists: `kova` (`main.zig`) and the case runner (`cases.zig`) use both.
@@ -373,6 +375,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`static_input.zig`](native/static_input.zig) — File-link metadata alongside a neutral fragment.
 - [`static_layout.zig`](native/static_layout.zig) — The static linker every file writer shares: which sections a bound image keeps, where each lands, and the bytes of each segment with every fixup applied.
 - [`static_link.zig`](native/static_link.zig) — The installed inputs of an executable Kova's linker writes: on Linux the private static musl bundle, on macOS the runtime's and `std`'s archives, which `libSystem` completes.
+- [`writer.zig`](native/writer.zig) — Select the written image builder for a machine.
 
 ## native/arm64
 

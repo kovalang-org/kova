@@ -61,7 +61,7 @@ test {
     _ = @import("core/verify.zig");
     _ = @import("core/index.zig");
     _ = @import("mir/block_order.zig");
-    _ = @import("core/fragment_cache.zig");
+    _ = @import("driver/fragment_cache_test.zig");
     _ = @import("core/opt/simplify.zig");
     _ = @import("core/opt/pipeline.zig");
     _ = @import("core/opt_policy.zig");
@@ -747,7 +747,6 @@ test {
     _ = @import("scratch_arena.zig");
     _ = @import("result_hashes.zig");
     _ = @import("driver/fragment_hashes.zig");
-    _ = @import("thread_owner.zig");
     _ = @import("driver/std_units.zig");
     _ = @import("std_prefix_image.zig");
     _ = @import("driver/package_io.zig");
@@ -760,4 +759,457 @@ test {
     _ = @import("driver/native_build.zig");
     _ = @import("driver/run_tests.zig");
     _ = target;
+}
+
+// These integrations depend on the implementations they exercise, not the reverse.
+test {
+    _ = @import("driver/iterator_captures_test.zig");
+}
+
+test {
+    _ = @import("core/opt/select_test.zig");
+}
+
+test {
+    _ = @import("core/abi/table_test.zig");
+}
+
+// CLI integrations call the command from here, above the driver components.
+test {
+    _ = driver.diagnose;
+    _ = driver.package_io;
+    if (@import("test_options").slow) _ = driver.package_io.slow_tests;
+}
+
+test {
+    if (@import("test_options").slow) {
+        _ = driver.run_tests.slow_tests;
+        _ = driver.std_units.slow_tests;
+    }
+}
+
+const driver = struct {
+    const diagnose = struct {
+        test "a build keeps the digests of its formatted texts, and formats the rest again" {
+            try @import("driver/diagnose.zig").testFormattedDigests(run);
+        }
+
+        test "checkouts of a package share its formatted texts, and settle when their texts differ" {
+            try @import("driver/diagnose.zig").testFormattedCheckouts(run);
+        }
+    };
+
+    const package_io = struct {
+        const host = @import("host/target.zig");
+        const host_process = @import("host/process.zig");
+        const std_files = @import("driver/std_units.zig").std_files;
+
+        fn failedCli(arena: Allocator, env: *std.process.Environ.Map, root: []const u8, args: []const [:0]const u8) ![]const u8 {
+            var out: Io.Writer.Allocating = .init(arena);
+            try std.testing.expectEqual(@as(u8, 1), runReported(arena, std.testing.io, env, &out.writer, &out.writer, args));
+            return std.mem.replaceOwned(u8, arena, out.written(), root, "<tmp>");
+        }
+
+        /// Whether the process passes permission checks, as root does: a test of a directory it can't
+        /// write is then skipped.
+        fn ignoresPermissions(io: Io, dir: Io.Dir) bool {
+            dir.writeFile(io, .{ .sub_path = "probe", .data = "" }) catch return false;
+            dir.deleteFile(io, "probe") catch {};
+            return true;
+        }
+
+        test "a file kova can't write or read is named, with the fix: AccessDenied" {
+            if (!host.linux) return error.SkipZigTest;
+            const io = std.testing.io;
+            var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+            try tmp.dir.createDirPath(io, "pkg/src");
+            try tmp.dir.createDirPath(io, "ro");
+            try tmp.dir.writeFile(io, .{ .sub_path = "pkg/kova.toml", .data = "name = \"pkg\"\nversion = \"0.1.0\"\n" });
+            try tmp.dir.writeFile(io, .{ .sub_path = "pkg/src/main.kova", .data = "import std::math\n\npub fn f() f64 {\n    return math::sin(1.0)\n}\n" });
+            try tmp.dir.writeFile(io, .{ .sub_path = "pkg/src/main.test.kova", .data = "import std::testing\n\ntest  \"f\" {\n    testing::expect(f() < 2.0)\n}\n" });
+            var env: std.process.Environ.Map = .init(arena);
+            const pkg = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ root, "pkg" }), 0);
+            // A source the formatter rewrites, in a directory that can't be written.
+            try tmp.dir.setFilePermissions(io, "pkg/src", .fromMode(0o555), .{});
+            defer tmp.dir.setFilePermissions(io, "pkg/src", .fromMode(0o755), .{}) catch {};
+            try tmp.dir.setFilePermissions(io, "ro", .fromMode(0o555), .{});
+            defer tmp.dir.setFilePermissions(io, "ro", .fromMode(0o755), .{}) catch {};
+            var ro = try tmp.dir.openDir(io, "ro", .{});
+            defer ro.close(io);
+            if (ignoresPermissions(io, ro)) return error.SkipZigTest;
+            try std.testing.expectEqualStrings("package pkg at <tmp>/pkg\nerror: can't write `src/main.test.kova`, which is left as it was: the directory `<tmp>/pkg/src` isn't writable: make it writable, or run `kova check --release`, which skips automatic source rewrites\n", try failedCli(arena, &env, root, &.{ "kova", "check", pkg }));
+            try std.testing.expectEqualStrings("package pkg at <tmp>/pkg\nerror: can't write `src/main.test.kova`, which is left as it was: the directory `<tmp>/pkg/src` isn't writable: make it writable\n", try failedCli(arena, &env, root, &.{ "kova", "check", "--apply=print", pkg }));
+            try tmp.dir.setFilePermissions(io, "pkg/src", .fromMode(0o755), .{});
+            // The cache of `std`'s C, used by the instrumented runtime, which only x86-64 Linux has
+            // (`main.zig`).
+            try env.put("XDG_CACHE_HOME", try std.fs.path.join(arena, &.{ root, "ro" }));
+            if (comptime host.target.eql(.x86_64_linux)) try std.testing.expectEqualStrings("package pkg at <tmp>/pkg\nformatted  src/main.test.kova\nerror: can't use `<tmp>/ro/kova/std-c`, kova's cache of `std`'s C: permission denied: make it writable, or set `XDG_CACHE_HOME` to a directory that is, which moves all of kova's caches\n", try failedCli(arena, &env, root, &.{ "kova", "test", "--sanitize", pkg }));
+            // The temporary directory, of a package whose test every host's `kova test` builds.
+            try tmp.dir.createDirPath(io, "plain/src");
+            try tmp.dir.writeFile(io, .{ .sub_path = "plain/kova.toml", .data = "name = \"plain\"\nversion = \"0.1.0\"\n" });
+            try tmp.dir.writeFile(io, .{ .sub_path = "plain/src/main.kova", .data = "pub fn one() i64 {\n    return 1\n}\n" });
+            try tmp.dir.writeFile(io, .{ .sub_path = "plain/src/main.test.kova", .data = "import std::testing\n\ntest \"one\" {\n    testing::expect(one() == 1)\n}\n" });
+            try env.put("TMPDIR", try std.fs.path.join(arena, &.{ root, "ro" }));
+            const plain = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ root, "plain" }), 0);
+            try std.testing.expectEqualStrings("package plain at <tmp>/plain\nerror: can't write `<tmp>/ro`, for a build's temporary files (`$TMPDIR`): permission denied: set `TMPDIR` to a directory you can write\n", try failedCli(arena, &env, root, &.{ "kova", "test", plain }));
+        }
+
+        test "a file kova can't write or read is named, with the fix: FileTooBig, NoSpaceLeft" {
+            if (!host.linux) return error.SkipZigTest;
+            const io = std.testing.io;
+            var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+            // A file the formatter rewrites, past the limit on a file's size below (`writeWhole`'s
+            // test): a full disk can't be had without one, so its words are `io_failure.zig`'s test's.
+            var text: std.ArrayList(u8) = .empty;
+            for (0..300) |k| try text.print(arena, "fn  f{d}() {{}}\n", .{k});
+            try text.appendSlice(arena, "fn main() {\n");
+            for (0..300) |k| try text.print(arena, "    f{d}()\n", .{k});
+            try text.appendSlice(arena, "}\n");
+            try tmp.dir.writeFile(io, .{ .sub_path = "main.kova", .data = text.items });
+            var env: std.process.Environ.Map = .init(arena);
+            const limit: host_process.FileSizeLimit = try .set(4096);
+            const got = failedCli(arena, &env, root, &.{ "kova", "check", try std.fs.path.joinZ(arena, &.{ root, "main.kova" }) });
+            try limit.restore();
+            try std.testing.expectEqualStrings("error: can't write `main.kova`, which is left as it was: it would pass the limit on a file's size, `ulimit -f`: raise the limit, as `ulimit -f unlimited`, then run again\n", try got);
+            var buf: [8192]u8 = undefined;
+            try std.testing.expectEqualStrings(text.items, try tmp.dir.readFile(io, "main.kova", &buf));
+        }
+
+        test "an edit that changes two files writes both or neither" {
+            if (!host.linux) return error.SkipZigTest;
+            const io = std.testing.io;
+            var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+            // `attach`'s edit changes `add`'s header in main.kova and its calls in main.test.kova,
+            // which stays past the limit on a file's size below (`writeWhole`'s test): main.kova,
+            // written first, would be left with a header its calls no longer match.
+            const source = "struct Acc {\n    total: i64,\n}\n\nfn add(a: mut Acc, n: i64) i64 {\n    a.total += n\n    return a.total\n}\n";
+            var calls: std.ArrayList(u8) = .empty;
+            try calls.appendSlice(arena, "import std::testing\n\ntest \"adds\" {\n    var a = Acc{ total: 0 }\n");
+            for (1..121) |k| try calls.print(arena, "    testing::expect(add(mut a, 1) == {d})\n", .{k});
+            try calls.appendSlice(arena, "}\n");
+            try tmp.dir.createDirPath(io, "pkg/src");
+            try tmp.dir.writeFile(io, .{ .sub_path = "pkg/kova.toml", .data = "name = \"pkg\"\nversion = \"0.1.0\"\n" });
+            try tmp.dir.writeFile(io, .{ .sub_path = "pkg/src/main.kova", .data = source });
+            try tmp.dir.writeFile(io, .{ .sub_path = "pkg/src/main.test.kova", .data = calls.items });
+            var env: std.process.Environ.Map = .init(arena);
+            const pkg = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ root, "pkg" }), 0);
+            const limit: host_process.FileSizeLimit = try .set(4096);
+            const got = failedCli(arena, &env, root, &.{ "kova", "check", "--release", "--apply=attach", pkg });
+            try limit.restore();
+            try std.testing.expectEqualStrings("package pkg at <tmp>/pkg\nerror: can't write `src/main.test.kova`, which is left as it was: it would pass the limit on a file's size, `ulimit -f`: raise the limit, as `ulimit -f unlimited`, then run again\n", try got);
+            try std.testing.expectEqualStrings(source, try tmp.dir.readFileAlloc(io, "pkg/src/main.kova", arena, .unlimited));
+            try std.testing.expectEqualStrings(calls.items, try tmp.dir.readFileAlloc(io, "pkg/src/main.test.kova", arena, .unlimited));
+        }
+
+        test "a file kova can't write or read is named, with the fix: FileNotFound, IsDir" {
+            const io = std.testing.io;
+            var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+            try tmp.dir.writeFile(io, .{ .sub_path = "main.kova", .data = "fn main() {}\n" });
+            var env: std.process.Environ.Map = .init(arena);
+            const here = try arena.dupeSentinel(u8, root, 0);
+            const none = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ root, "none" }), 0);
+            try std.testing.expectEqualStrings("error: can't read `<tmp>/none`: there is no such file or directory: name an existing path in a package, or a standalone `.kova` file\n", try failedCli(arena, &env, root, &.{ "kova", "check", none }));
+            try std.testing.expectEqualStrings("error: can't read `<tmp>/none`: there is no such file or directory: pass the standard library source directory as `--std=<dir>`\n", try failedCli(arena, &env, root, &.{ "kova", "check", try std.fmt.allocPrintSentinel(arena, "--std={s}", .{none}, 0), here }));
+            // `--std=` naming a directory whose first file of `std` is a directory, then is missing.
+            const first = std_files[0].name["std/".len..];
+            try tmp.dir.createDirPath(io, try std.fs.path.join(arena, &.{ "std", first }));
+            const std_flag = try std.fmt.allocPrintSentinel(arena, "--std={s}/std", .{root}, 0);
+            try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "error: can't read `<tmp>/std/{s}`: it is a directory: `{s}` is a file of the `std` this `kova` was built with: name `std`'s source, or rebuild `kova`\n", .{ first, first }), try failedCli(arena, &env, root, &.{ "kova", "check", std_flag, here }));
+            try tmp.dir.deleteDir(io, try std.fs.path.join(arena, &.{ "std", first }));
+            try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "error: can't read `<tmp>/std/{s}`: there is no such file or directory: `{s}` is a file of the `std` this `kova` was built with: name `std`'s source, or rebuild `kova`\n", .{ first, first }), try failedCli(arena, &env, root, &.{ "kova", "check", std_flag, here }));
+        }
+
+        test "a package is checked against a `--std` library, which reports its own errors" {
+            const io = std.testing.io;
+            var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+            for (std_files) |f| {
+                const text = if (std.mem.eql(u8, f.name, "std/ascii/ascii.kova"))
+                    try std.mem.replaceOwned(u8, arena, f.text, "pub fn is_digit(b: u8) bool {\n", "pub fn is_digit(b: u8) bool {\n    debug_print(\"digit\")\n")
+                else
+                    f.text;
+                try tmp.dir.createDirPath(io, std.fs.path.dirname(f.name).?);
+                try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = text });
+            }
+            try tmp.dir.writeFile(io, .{ .sub_path = "main.kova", .data = "import std::ascii\n\nfn main() {\n    if ascii::is_digit(0x31) {\n        return\n    }\n}\n" });
+            var env: std.process.Environ.Map = .init(arena);
+            try env.put("KOVA_CACHE", "0");
+            const std_flag = try std.fmt.allocPrintSentinel(arena, "--std={s}/std", .{root}, 0);
+            const main_path = try std.fmt.allocPrintSentinel(arena, "{s}/main.kova", .{root}, 0);
+            // A `debug_print` in the library is its author's while editing it.
+            var out: Io.Writer.Allocating = .init(arena);
+            try std.testing.expectEqual(@as(u8, 0), runReported(arena, io, &env, &out.writer, &out.writer, &.{ "kova", "check", std_flag, main_path }));
+            try std.testing.expectEqualStrings("", out.written());
+            // An error in its declarations is the check's: nothing else is checked.
+            const ascii = try tmp.dir.readFileAlloc(io, "std/ascii/ascii.kova", arena, .unlimited);
+            try tmp.dir.writeFile(io, .{ .sub_path = "std/ascii/ascii.kova", .data = try std.mem.concat(arena, u8, &.{ ascii, "\npub fn broken() Missing {}\n" }) });
+            const failed = try failedCli(arena, &env, root, &.{ "kova", "check", std_flag, main_path });
+            try std.testing.expect(std.mem.startsWith(u8, failed, "std/ascii/ascii.kova:") and std.mem.indexOf(u8, failed, "error[unknown-type]: there is no type `Missing`") != null and std.mem.endsWith(u8, failed, "1 error\n"));
+        }
+
+        const slow_tests = struct {
+            test "check --apply rewrites a file through writeSource: its mode kept, no temporary file left" {
+                const io = std.testing.io;
+                var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var tmp = std.testing.tmpDir(.{ .iterate = true });
+                defer tmp.cleanup();
+                try tmp.dir.writeFile(io, .{ .sub_path = "main.test.kova", .data = "fn note() {\n    println(\"note\")\n}\n\ntest \"t\" (io: std::Io) {\n    note()\n}\n" });
+                try tmp.dir.setFilePermissions(io, "main.test.kova", .fromMode(0o640), .{});
+                var env: std.process.Environ.Map = .init(arena);
+                var out: Io.Writer.Allocating = .init(arena);
+                const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+                const path = try std.fs.path.joinZ(arena, &.{ root, "main.test.kova" });
+                try std.testing.expectEqual(0, try run(arena, io, &env, &out.writer, &out.writer, &.{ "kova", "check", "--apply=print", path }));
+                try std.testing.expectEqualStrings("applied 1 main.test.kova\npasses 2, applied 1, left 0\n", out.written());
+                var buf: [256]u8 = undefined;
+                try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFile(io, "main.test.kova", &buf), "try stdout::print(\"note\\n\", io)") != null);
+                try std.testing.expectEqual(@as(u32, 0o640), (try tmp.dir.statFile(io, "main.test.kova", .{})).permissions.toMode() & 0o7777);
+                var it = tmp.dir.iterate();
+                var names: usize = 0;
+                while (try it.next(io)) |_| names += 1;
+                try std.testing.expectEqual(@as(usize, 1), names);
+            }
+        };
+    };
+
+    const run_tests = struct {
+        const native_protocol = @import("native/report.zig");
+
+        const slow_tests = struct {
+            // A `crypto::Secret`'s bytes are zeros when they are freed: its `cleanup` wipes them before
+            // the `List` that holds them frees them (design/security.md, Cryptography), and so are an `AeadKey`'s,
+            // a `Secret`. No Kova test can read freed memory, so a package's C wraps the program's `free`
+            // (`$CC` with `-Wl,--wrap=free`) and reads the secret's bytes as they go, and counts the
+            // blocks freed that still hold a key's bytes, 32 of 0xa5: one, the plain `List` of them the
+            // test frees, and none of the key's. So too a forged AES-GCM record's plaintext, which Vale
+            // decrypts before it compares the tag: 32 zeros under a bad tag open to the keystream at that
+            // nonce, which the blocks freed hold once, the sealed 32 zeros the test frees, and not the
+            // plaintext `open` drops; and an AES-256 key, 32 of 0x3c, whose expanded bytes, kept for
+            // every seal and open, begin with it: no block freed holds it. With no `cc` the test is
+            // skipped.
+            test "a crypto::Secret's cleanup wipes its bytes before they are freed" {
+                if (!@import("host/target.zig").linux) return error.SkipZigTest;
+                const io = std.testing.io;
+                var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                for ([_][2][]const u8{
+                    .{ "kova.toml", "name = \"wipe\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"probe.c\"]\n" },
+                    .{ "c.h", "#include <stddef.h>\n#include <stdint.h>\nvoid probe_watch(const uint8_t *p, size_t n);\nint32_t probe_wiped(void);\nint32_t probe_keys_freed(void);\nint32_t probe_aes_keys_freed(void);\nvoid probe_keystream(const uint8_t *p);\nint32_t probe_keystreams_freed(void);\n" },
+                    .{
+                        "probe.c",
+                        \\#define _GNU_SOURCE
+                        \\#include "c.h"
+                        \\
+                        \\#include <malloc.h>
+                        \\#include <string.h>
+                        \\
+                        \\void __real_free(void *p);
+                        \\
+                        \\static const uint8_t *watched;
+                        \\static size_t watched_n;
+                        \\static int32_t wiped = -1;
+                        \\static int32_t keys_freed = 0;
+                        \\static int32_t aes_keys_freed = 0;
+                        \\static uint8_t keystream[32];
+                        \\static int32_t keystream_set = 0;
+                        \\static int32_t keystreams_freed = 0;
+                        \\
+                        \\void probe_watch(const uint8_t *p, size_t n) {
+                        \\    watched = p;
+                        \\    watched_n = n;
+                        \\}
+                        \\
+                        \\int32_t probe_wiped(void) {
+                        \\    return wiped;
+                        \\}
+                        \\
+                        \\int32_t probe_keys_freed(void) {
+                        \\    return keys_freed;
+                        \\}
+                        \\
+                        \\int32_t probe_aes_keys_freed(void) {
+                        \\    return aes_keys_freed;
+                        \\}
+                        \\
+                        \\void probe_keystream(const uint8_t *p) {
+                        \\    memcpy(keystream, p, sizeof keystream);
+                        \\    keystream_set = 1;
+                        \\}
+                        \\
+                        \\int32_t probe_keystreams_freed(void) {
+                        \\    return keystreams_freed;
+                        \\}
+                        \\
+                        \\void __wrap_free(void *p) {
+                        \\    uint8_t key[32];
+                        \\    memset(key, 0xa5, sizeof key);
+                        \\    if (p != NULL && memmem(p, malloc_usable_size(p), key, sizeof key) != NULL) keys_freed++;
+                        \\    memset(key, 0x3c, sizeof key);
+                        \\    if (p != NULL && memmem(p, malloc_usable_size(p), key, sizeof key) != NULL) aes_keys_freed++;
+                        \\    if (p != NULL && keystream_set && memmem(p, malloc_usable_size(p), keystream, sizeof keystream) != NULL) keystreams_freed++;
+                        \\    if (p != NULL && p == watched) {
+                        \\        wiped = 1;
+                        \\        for (size_t i = 0; i < watched_n; i++) if (watched[i] != 0) wiped = 0;
+                        \\        watched = NULL;
+                        \\    }
+                        \\    __real_free(p);
+                        \\}
+                        \\
+                    },
+                    .{
+                        "src/wipe.test.kova",
+                        \\import c
+                        \\import std::crypto
+                        \\import std::testing
+                        \\
+                        \\#c(never_blocks)
+                        \\fn keep() {
+                        \\    let secret = crypto::Secret.from("not all zeros")
+                        \\    c::probe_watch(secret.bytes(), secret.bytes().len())
+                        \\}
+                        \\
+                        \\fn plain() {
+                        \\    let bytes = List<u8>.filled(32, 0xa5)
+                        \\    testing::expect(bytes.len() == 32)
+                        \\}
+                        \\
+                        \\fn seal() {
+                        \\    let key = crypto::AeadKey.new(crypto::AeadAlgorithm.ChaCha20Poly1305, [32]u8.filled(0xa5))
+                        \\    testing::expect(key.seal([12]u8.filled(0), "", "x").len() == 17)
+                        \\}
+                        \\
+                        \\#c(never_blocks)
+                        \\fn forge() {
+                        \\    let key = crypto::AeadKey.new(crypto::AeadAlgorithm.Aes256Gcm, [32]u8.filled(0x3c))
+                        \\    let keystream: List<u8> = key.seal([12]u8.filled(0), "", [32]u8.filled(0))
+                        \\    c::probe_keystream(keystream)
+                        \\    testing::expect(key.open([12]u8.filled(0), "", [48]u8.filled(0)).error == crypto::CryptoError.BadTag)
+                        \\}
+                        \\
+                        \\#c(never_blocks)
+                        \\test "wiped" {
+                        \\    keep()
+                        \\    testing::expect(c::probe_wiped() == 1)
+                        \\    plain()
+                        \\    testing::expect(c::probe_keys_freed() == 1)
+                        \\    seal()
+                        \\    testing::expect(c::probe_keys_freed() == 1)
+                        \\    forge()
+                        \\    testing::expect(c::probe_keystreams_freed() == 1)
+                        \\    testing::expect(c::probe_aes_keys_freed() == 0)
+                        \\}
+                        \\
+                    },
+                }) |f| {
+                    if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+                    try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+                }
+                const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+                var env: std.process.Environ.Map = .init(arena);
+                try env.put("XDG_CACHE_HOME", try std.fmt.allocPrint(arena, "{s}/cache", .{dir}));
+                try env.put("CC", "cc -Wl,--wrap=free");
+                // `kova` here is the test binary, with no install beside it to take the runtime's
+                // object from: the build compiles the runtime from its source with `$CC`.
+                try env.put(native_protocol.runtime_source, "1");
+                var out: Io.Writer.Allocating = .init(arena);
+                const code = run(arena, io, &env, &out.writer, &out.writer, &.{ "kova", "test", dir }) catch |err| switch (err) {
+                    error.FileNotFound => return error.SkipZigTest,
+                    else => |e| return e,
+                };
+                try std.testing.expectStringEndsWith(out.written(), "pass  src/wipe.test.kova \"wiped\"\n1 test: 1 passed, 0 failed\n");
+                try std.testing.expectEqual(0, code);
+            }
+        };
+    };
+
+    const std_units = struct {
+        const slow_tests = struct {
+            // Only the external-compiler route needs to materialize std C. A pure native check
+            // or a build that is already rejected needs no cache.
+            test "with no HOME and no XDG_CACHE_HOME, only a system-cc build using std C needs a cache" {
+                const io = std.testing.io;
+                var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                try tmp.dir.createDirPath(io, "hash");
+                try tmp.dir.writeFile(io, .{ .sub_path = "hash/hash.test.kova", .data = "import std::crypto\nimport std::testing\n\ntest \"t\" {\n    testing::expect(crypto::sha256(\"\")[0] == 0xe3)\n}\n" });
+                try tmp.dir.createDirPath(io, "wrong");
+                try tmp.dir.writeFile(io, .{ .sub_path = "wrong/wrong.test.kova", .data = "test \"t\" {\n    let x: i32 = \"no\"\n}\n" });
+                const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+                var env: std.process.Environ.Map = .init(arena);
+                try env.put("TMPDIR", dir);
+                for ([_]struct { [:0]const u8, []const u8, u8, []const u8, bool }{
+                    .{ "check", "hash/hash.test.kova", 0, "", false },
+                    .{ "test", "hash/hash.test.kova", 1, "hash.test.kova:1:8: error[std-c-cache]: `std::crypto` has C of its own, which a build writes into a cache in `$XDG_CACHE_HOME`, or else in `$HOME/.cache`, and neither is set\n", true },
+                    .{ "test", "wrong/wrong.test.kova", 1, "wrong.test.kova:2:18: error[type-mismatch]: `x` is declared `i32`, but its value is a `String`\n", true },
+                }) |case| {
+                    var out: Io.Writer.Allocating = .init(arena);
+                    const path = try std.fs.path.joinZ(arena, &.{ dir, case[1] });
+                    const argv: []const [:0]const u8 = if (case[4]) &.{ "kova", case[0], "--release", "--sanitize", path } else &.{ "kova", case[0], "--release", path };
+                    const code = try run(arena, io, &env, &out.writer, &out.writer, argv);
+                    try std.testing.expectEqual(case[2], code);
+                    try std.testing.expect(std.mem.indexOf(u8, out.written(), case[3]) != null);
+                }
+                // Nothing written in `$TMPDIR` either: no directory there in the cache's place.
+                var top = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+                defer top.close(io);
+                var it = top.iterate();
+                var count: usize = 0;
+                while (try it.next(io)) |_| count += 1;
+                try std.testing.expectEqual(2, count);
+            }
+        };
+    };
+};
+
+test {
+    _ = @import("native/elf.zig");
+    _ = @import("image/elf_names.zig");
+    _ = @import("native/elf_object.zig");
+    _ = @import("native/macho_relocatable.zig");
+    _ = @import("native/macho_object.zig");
+    _ = @import("native/macho.zig");
+    _ = @import("native/static_layout.zig");
+    _ = @import("native/merge_strings.zig");
+    _ = @import("native/static_bind.zig");
+    _ = @import("native/static_closure.zig");
+    _ = @import("native/ar.zig");
+    _ = @import("image/wire.zig");
+    _ = @import("native/report.zig");
+    _ = @import("native/x86_64/encode.zig");
+    _ = @import("native/x86_64/sysv.zig");
+    _ = @import("native/x86_64/relocate.zig");
+    _ = @import("native/arm64/encode.zig");
+    _ = @import("native/arm64/relocate.zig");
 }

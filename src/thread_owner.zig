@@ -82,28 +82,3 @@ pub const Shared = struct {
         s.child.rawFree(mem, alignment, ret);
     }
 };
-
-test "tasks at once allocate from a single-user arena through Shared" {
-    const io = std.testing.io;
-    var arena: @import("scratch_arena.zig") = .{ .backing = std.testing.allocator };
-    defer arena.deinit();
-    _ = try arena.allocator().alloc(u8, 1);
-    var shared: Shared = .init(arena.allocator(), io);
-    const Task = struct {
-        fn run(a: A, out: *[]u32) void {
-            for (0..256) |i| {
-                const xs = a.alloc(u32, i + 1) catch return;
-                @memset(xs, @intCast(i));
-                out.* = xs;
-            }
-        }
-    };
-    var outs: [4][]u32 = @splat(&.{});
-    var group: Io.Group = .init;
-    for (&outs) |*out| try group.concurrent(io, Task.run, .{ shared.allocator(), out });
-    try group.await(io);
-    for (outs) |xs| {
-        try std.testing.expectEqual(256, xs.len);
-        for (xs) |x| try std.testing.expectEqual(255, x);
-    }
-}

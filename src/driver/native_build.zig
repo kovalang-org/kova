@@ -707,7 +707,7 @@ fn linkWith(a: Allocator, io: Io, report: *Io.Writer, machine: native_target.Mac
     };
     program.symbols = symbols;
     program.identifier = std.fs.path.basename(name);
-    var image: Image = .{ .a = a, .write_file = machine.fileWriter(), .program = program };
+    var image: Image = .{ .a = a, .write_file = @import("../native/writer.zig").fileWriter(machine), .program = program };
     return image.output(a, io, report, name);
 }
 

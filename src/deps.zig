@@ -56,15 +56,42 @@ const Require = package.Require;
 // whether the other's fetch is live, so they must use different temporary names.
 const fetch_prefix = "fetch-";
 
-/// A selected dependency and its source directory. Its label in errors is either its
-/// path relative to the root manifest or a Git package and version, as `json@1.2.0/`.
-pub const Found = struct {
-    package: *const package.Package,
-    dir: []const u8,
-    label: []const u8,
-    manifest: Manifest,
-    overrides_git: bool = false,
+pub const Found = package.Found;
+
+pub const BuildDeps = struct {
+    env: *const std.process.Environ.Map,
+    pins: *Pins,
+    found: *[]const Found,
 };
+
+/// The `.kova` files of the package in `dir`, given as `path`, the root module's first, each
+/// module's sorted by name, then those of its dependencies. Errors of the manifests, of the
+/// layout and of fetching go to `diags`. Empty when there are none, when the manifest gives
+/// no name to build with, or when a dependency can't be had.
+pub fn selectedFiles(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, build_deps: BuildDeps, diags: *diag.List, programs: package.Programs) ![]const package.File {
+    var local = try package.localFiles(arena, io, dir, path, diags, programs, null);
+    if (local.manifest) |m| {
+        if (!try addDependencies(arena, io, build_deps, m, diags, &local.files, null)) return &.{};
+    }
+    return local.files.items;
+}
+
+/// Append dependency modules. Version resolution still sees the whole manifest so a
+/// focused build chooses the same versions as the package build.
+pub fn addDependencies(arena: Allocator, io: Io, build: BuildDeps, m: Manifest, diags: *diag.List, out: *std.ArrayList(package.File), layout: ?*package.Layout) !bool {
+    if (m.requires.len == 0) return true;
+
+    const in_cache: io_failure.Doing = .{ .cache = .{ .name = "deps", .dir = try store.cachePath(arena, build.env, "deps") orelse "" } };
+    const found = try io_failure.at(in_cache, resolve(arena, io, build.env, m, build.pins, diags)) orelse return false;
+    build.found.* = found;
+    for (found) |d| {
+        const reading: io_failure.Doing = if (d.package.local != null) .{ .read_package = d.dir } else in_cache;
+        const dep_dir = try io_failure.at(reading, Io.Dir.cwd().openDir(io, d.dir, .{ .iterate = true }));
+        defer dep_dir.close(io);
+        try io_failure.at(reading, package.appendDependency(arena, io, dep_dir, d, diags, out, layout));
+    }
+    return true;
+}
 
 /// One copy of a package, whether local, cached or newly fetched.
 pub const Node = struct {
@@ -322,33 +349,8 @@ fn localDir(arena: Allocator, io: Io, parent: []const u8, r: Require, diags: *di
     return try io_failure.at(reading, dir.realPathFileAlloc(io, ".", arena));
 }
 
-/// Both directories are canonical. The standard path.relative cannot grow its
-/// scratch buffer when the result needs more bytes than the two inputs.
-pub fn relativeDir(arena: Allocator, root: []const u8, dir: []const u8) ![]const u8 {
-    var from = std.mem.tokenizeScalar(u8, root, '/');
-    var to = std.mem.tokenizeScalar(u8, dir, '/');
-    while (from.peek()) |part| {
-        if (!eq(u8, part, to.peek() orelse break)) break;
-        _ = from.next();
-        _ = to.next();
-    }
-    const rest = to.rest();
-    var up: usize = 0;
-    while (from.next()) |_| up += 1;
-    if (up == 0) return if (rest.len == 0) "." else rest;
-    const out = try arena.alloc(u8, 3 * up + rest.len - @intFromBool(rest.len == 0));
-    for (0..up - 1) |i| out[3 * i ..][0..3].* = "../".*;
-    const last = out[3 * (up - 1) ..];
-    last[0..2].* = "..".*;
-    if (rest.len != 0) {
-        last[2] = '/';
-        @memcpy(last[3..], rest);
-    }
-    return out;
-}
-
 fn readLocal(arena: Allocator, io: Io, root: []const u8, dir: []const u8, r: Require, diags: *diag.List) !?Node {
-    const path = try relativeDir(arena, root, dir);
+    const path = try package.relativeDir(arena, root, dir);
     const label = try std.mem.concat(arena, u8, &.{ path, "/" });
     const reading: io_failure.Doing = .{ .read_package = dir };
     const opened = try io_failure.at(reading, Io.Dir.cwd().openDir(io, dir, .{}));

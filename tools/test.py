@@ -87,7 +87,8 @@ import time
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
-CORE_SOURCE = (r'(?:src/(?:core|mir)/.*\.zig$|src/driver/(?:core_oracle|diagnose|route)\.zig$'
+DRIVER_CORE = r'src/driver/(?:route|fragment_cache_test|plan_receipt)\.zig$'
+CORE_SOURCE = (rf'(?:src/(?:core|mir)/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|{DRIVER_CORE}'
                r'|src/(?:main|facts|value_types|checked_walk)\.zig$)')
 # Writers of the build/test/diagnostic contract, not the whole driver or checker.
 CLI_OUTPUT = (r'src/(?:(?:main|diag|io_failure|native/report)\.zig|driver/'
@@ -120,8 +121,8 @@ ROUTES = (
     Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target|table_fixture)\.zig$'
           r'|vendor/aro/(?!.*\.md$)|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
-    Route('code generation or std', r'(?:src/(?:core|lower|opt|mir|native|image)(?:/|\.zig$)'
-          r'|src/(?:driver/route|system_cc)\.zig$|lib/std/)(?!.*\.md$)',
+    Route('code generation or std', rf'(?:src/(?:core|lower|opt|mir|native|image)(?:/|\.zig$)'
+          rf'|{DRIVER_CORE}|src/system_cc\.zig$|lib/std/)(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
     # How a program for arm64 Linux is built: by hand, every case, to find new passes too.
     Route('arm64 code', r'src/(?:native/arm64/|mir/(?:emit_arm64|arm64_env)\.zig|native/elf\.zig|target\.zig)',
@@ -140,7 +141,7 @@ ROUTES = (
           cases=('crypto', 'math', 'password')),
     Route('library symbols', r'src/driver/(?:library|elf_keep)\.zig$', cases=C_ABI),
     # Whether a warm build reuses every C object: a flag the cache refuses recompiles all C each build.
-    Route('C object cache', r'src/(?:objects(?:_text)?|cflags|c_cache|c_tools|c_include_closure|host/c_include_trace'
+    Route('C object cache', r'src/(?:objects|cflags|c_cache|c_tools|c_include_closure|host/c_include_trace'
           r'|driver/native_build)\.zig$', gate=frozenset({'native-probes'})),
     # Where C calls and entries are placed: the probe that pairs Kova and C across every shape.
     Route('C calling convention', r'src/core/(?:abi(?:/|\.zig$)|foreign\.zig$|c_entry\.zig$)', cases=C_ABI,
@@ -209,7 +210,8 @@ ROUTES = (
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'src/(?:parser(?:/.*)?|lexer|ast|format|doc|diag|driver/(?:diagnose|fixes))\.zig$',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
-    Route('checker', r'src/checker(?:/|\.zig$)', fast=frozenset({'check'}), hand=frozenset({'check sample'})),
+    Route('checker', r'src/(?:checker(?:/|\.zig$)|driver/iterator_captures_test\.zig$)',
+          fast=frozenset({'check'}), hand=frozenset({'check sample'})),
     Route('move, view or spawn rules', r'src/checker/(?:moves|views|concurrency|held)\.zig$',
           gate=frozenset({'ownership-fuzz'})),
     Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/', gate=frozenset({'tls-suites'})),
@@ -397,6 +399,17 @@ HEAVY_QUEUE_TEST = 'KOVA_HEAVY_QUEUE_TEST'
 VERIFY = '-Dverify-lowered=true'
 # The unit tests that read std's sources as data: `std_units`, `std_c`, `std_reach`; `api`; `doc`, `doc_search`, ...
 STD_UNIT_TESTS = ('std_', 'api.', 'doc')
+# Unit tests outside a file's own area that exercise it, as (paths, test name filter): an integration test lives
+# above the code it reaches, so a change on either side of the seam runs it.
+SEAM_TESTS = (
+    (DRIVER_CORE, 'core.'),
+    (r'src/(?:image|system_cc)(?:/|\.zig$)', 'native.'),
+    (r'src/(?:core|package_store)(?:/|\.zig$)', 'driver.fragment_cache_test.'),
+    (r'src/checker(?:/|\.zig$)', 'driver.iterator_captures_test.'),
+    (r'src/driver/iterator_captures_test\.zig$', 'checker.'),
+    (r'src/checker/world_tests\.zig$', 'driver.std_units.'),
+    (r'src/native/writer\.zig$', 'driver.backend_test.'),
+)
 # Over this many changed paths, `fast`'s private-reference check scans the whole snapshot: an argument list's bound.
 PRIVATE_REFS_PATHS = 2000
 
@@ -887,14 +900,16 @@ def unit_filters(paths):
             filters.update(STD_UNIT_TESTS)
             continue
         area = re.match(r'src/(\w+)(?:/|\.zig$)', path)
-        if area is None or not has_unit_tests(area[1]):
+        if area is None:
             return []
-        filters.add(area[1] + '.')
-        # These files span a seam: keep the tests of the code that uses them, as well as their own.
-        if path == 'src/driver/route.zig':
-            filters.add('core.')
-        elif area[1] in ('image', 'system_cc'):
-            filters.add('native.')
+        name = area[1]
+        if name == 'thread_owner':
+            # The ownership/allocator integration is now an arena test.
+            name = 'scratch_arena'
+        if not has_unit_tests(name):
+            return []
+        filters.add(name + '.')
+        filters.update(tests for seam, tests in SEAM_TESTS if re.match(seam, path))
     return None if filters is None else sorted(filters)
 
 
