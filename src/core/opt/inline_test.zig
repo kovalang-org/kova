@@ -224,6 +224,79 @@ test "large callees splice in loops or a small wrapper's entry, but not its grow
     }
 }
 
+test "a large callee's image budget spans callers and reserves room for hot sites" {
+    const R = struct {
+        delegate: Resolver,
+        ledger: Inline.Repeats,
+
+        pub fn resolve(r: *@This(), target: Inline.Target) A.Error!?*const V.Variant {
+            return r.delegate.resolve(target);
+        }
+
+        pub fn repeats(r: *@This()) *Inline.Repeats {
+            return &r.ledger;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unit: G.Shape = .{ .params = &.{}, .result = null };
+    var leaf = try G.Graph.init(a, unit);
+    const ops = 128;
+    for (0..ops) |_| _ = try leaf.emit(G.word, .{ .iconst = 0 });
+    leaf.end(.{ .ret = null });
+    var store: V.Store = .{};
+    defer store.deinit();
+    const v = (try store.keep(&(try index(&leaf, &.{unit})))).?;
+    var r: R = .{ .delegate = .{ .variant = v }, .ledger = .{ .a = a } };
+
+    var cold = try G.Graph.init(a, unit);
+    try callAt(&cold, 1);
+    cold.end(.{ .ret = null });
+    const cold_ix = try index(&cold, &.{unit});
+    for (0..V.splice_insts / ops) |_| {
+        var counts: Inline.Counts = .{};
+        try std.testing.expect((try Inline.run(a, a, &cold, &cold_ix, &r, .{}, &counts)) != null);
+    }
+    var refused: Inline.Counts = .{};
+    try std.testing.expect((try Inline.run(a, a, &cold, &cold_ix, &r, .{}, &refused)) == null);
+    try std.testing.expectEqual(1, refused.growth);
+    try std.testing.expectEqual(V.splice_insts, r.ledger.used.get(v).?);
+
+    const Case = enum { hot, hot_full, nested };
+    const cond: G.Value = @fromBackingInt(0);
+    for (std.enums.values(Case)) |where| {
+        const spent: u16 = if (where == .hot) V.splice_insts else 2 * V.splice_insts;
+        r.ledger.used.getPtr(v).?.* = spent;
+        var hot = try G.Graph.init(a, .{ .params = &.{.bool_}, .result = null });
+        try jump(&hot);
+        const outer = hot.current.?;
+        if (where == .nested) try jump(&hot);
+        try callAt(&hot, 2);
+        const again = hot.current.?;
+        const exit = try hot.block();
+        hot.end(.{ .branch = .{ .cond = cond, .yes = again, .no = exit } });
+        hot.begin(exit);
+        if (where == .nested) {
+            const done = try hot.block();
+            hot.end(.{ .branch = .{ .cond = cond, .yes = outer, .no = done } });
+            hot.begin(done);
+        }
+        hot.end(.{ .ret = null });
+        var counts: Inline.Counts = .{};
+        const out = try Inline.run(a, a, &hot, &(try index(&hot, &.{unit})), &r, .{}, &counts);
+        if (where == .hot_full) {
+            try std.testing.expect(out == null);
+            try std.testing.expectEqual(1, counts.growth);
+            try std.testing.expectEqual(spent, r.ledger.used.get(v).?);
+        } else {
+            _ = try index(&out.?, &.{unit});
+            try std.testing.expectEqual(1, counts.spliced);
+            try std.testing.expectEqual(spent + ops, r.ledger.used.get(v).?);
+        }
+    }
+}
+
 test "a large callee splices on a loop's rare side only into a caller it keeps within the large size, or one past it or small" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -362,6 +435,12 @@ test "a body past the large size called from one site splices in a loop of a cal
     defer store.deinit();
     const Once = struct {
         variant: *const V.Variant,
+        ledger: Inline.Repeats,
+
+        pub fn repeats(o: *@This()) *Inline.Repeats {
+            return &o.ledger;
+        }
+
         pub fn resolve(o: *@This(), target: Inline.Target) A.Error!?*const V.Variant {
             return if (target == .entry and @backingInt(target.entry) == 0) o.variant else null;
         }
@@ -369,7 +448,7 @@ test "a body past the large size called from one site splices in a loop of a cal
             return @backingInt(e) == 0;
         }
     };
-    var r: Once = .{ .variant = (try store.keepForCall(&(try index(&leaf, &.{unit})), true)).? };
+    var r: Once = .{ .variant = (try store.keepForCall(&(try index(&leaf, &.{unit})), true)).?, .ledger = .{ .a = a } };
     // Only a variant a call splices because it alone calls the body.
     try std.testing.expect((try store.keepForCall(&(try index(&leaf, &.{unit})), false)) == null);
     for ([_]bool{ true, false }) |large_caller| {
@@ -390,6 +469,7 @@ test "a body past the large size called from one site splices in a loop of a cal
         try std.testing.expectEqual(large_caller, out != null);
         if (out) |edited| _ = try index(&edited, &.{unit});
     }
+    try std.testing.expectEqual(0, r.ledger.used.count());
 }
 
 test "callee admission caps padded slot bytes at 4 KiB" {

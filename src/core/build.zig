@@ -700,6 +700,7 @@ fn Demand(comptime Sink: type) type {
         /// One level past the cap builds only a body that calls no Kova body.
         levels: [depth_limit + 1]Level = @splat(.{}),
         store: Variant.Store,
+        repeated: Inline.Repeats,
         /// The next build is for a call that may splice a body called only
         /// there whatever its size (`Resolver.spliceOnce`).
         once: bool = false,
@@ -721,6 +722,7 @@ fn Demand(comptime Sink: type) type {
                 .eligible = if (extra == 0) &.{} else try a.alloc([]const G.Value, p.entries.items.len),
                 .accesses = if (p.optimise.passes.contains(.@"forward-snapshots") or p.optimise.passes.contains(.@"path-leaves") or p.optimise.passes.contains(.memory) or p.optimise.passes.contains(.@"move-homes")) try a.alloc(CallAccess.Access, p.entries.items.len) else &.{},
                 .store = .init(states.len),
+                .repeated = .{ .a = a },
             };
             @memset(states, .unbuilt);
             @memset(d.eligible, &.{});
@@ -790,6 +792,10 @@ fn Demand(comptime Sink: type) type {
                 if (e >= d.base) return d.copies.items[e - d.base];
                 d.eligible[e] = try Specialise.eligible(a, d.a, ix, r.codeParams(r.target.entry), r);
                 return null;
+            }
+
+            pub fn repeats(r: *const Resolver) *Inline.Repeats {
+                return &r.demand.repeated;
             }
 
             pub fn specialising(r: *const Resolver) bool {

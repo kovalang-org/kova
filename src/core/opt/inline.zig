@@ -83,6 +83,40 @@ const Budget = struct {
     }
 };
 
+/// Operations copied from each large, whole-body variant in an image.
+pub const Repeats = struct {
+    a: A,
+    used: std.AutoHashMapUnmanaged(*const V.Variant, u16) = .empty,
+
+    fn account(r: *Repeats, v: *const V.Variant) !*u16 {
+        const row = try r.used.getOrPut(r.a, v);
+        if (!row.found_existing) row.value_ptr.* = 0;
+        return row.value_ptr;
+    }
+};
+
+const Heat = struct { rank: *LoopRank, block: G.Block, hot: bool };
+
+fn claimRelease(b: *Budget, resolver: anytype, v: *const V.Variant, site: ?G.Site, growth: i64, heat: Heat, counts: *Counts) !bool {
+    var used: ?*u16 = null;
+    const ops = v.g.insts.items.len;
+    const copied = @max(ops, v.g.blocks.items.len);
+    if (comptime @hasDecl(@TypeOf(resolver.*), "repeats")) {
+        if (!V.small(&v.g) and V.fits(&v.g)) {
+            used = try resolver.repeats().account(v);
+            // Only the sites that return more can spend past the first
+            // band: deeper loops or sites that remove most of the copy.
+            const credit: u3 = @as(u3, @intFromBool(heat.hot)) + @intFromBool(growth <= @as(i64, @intCast(ops / 2)));
+            const limit = @as(usize, V.splice_insts) << credit;
+            const next = @as(usize, used.?.*) + copied;
+            if (next > limit and (!heat.hot or next > 2 * limit or !try heat.rank.nested(heat.block))) return false;
+        }
+    }
+    if (!b.claim(v, site, counts)) return false;
+    if (used) |u| u.* += @intCast(copied);
+    return true;
+}
+
 /// Development uses only direct calls to prebuilt small operator leaves.
 pub fn hasOperatorCandidate(g: *const G.Graph, variants: *const Operators) bool {
     if (variants.count() == 0 or g.trace == .none or g.shape.foreign or g.sanitize != .none) return false;
@@ -151,6 +185,7 @@ pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: a
     } else return null;
     const original: Inputs = .{ .ix = ix };
     const loops = try loopBlocks(a, ix);
+    var rank: LoopRank = .{ .a = a, .ix = ix };
     const wrapper = V.small(g);
     var self: Recursion = .{ .on = rules.recursive };
     // A body spliced at its only call grows its caller without bound: only
@@ -213,7 +248,8 @@ pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: a
             counts.placement += 1;
             continue;
         }
-        if (!budget.claim(v, site.cut.call.site, counts)) {
+        const heat: Heat = .{ .rank = &rank, .block = site.cut.block, .hot = site.cut.hot and site.class != .keep };
+        if (!try claimRelease(&budget, resolver, v, site.cut.call.site, site.growth, heat, counts)) {
             counts.growth += 1;
             continue;
         }
@@ -453,7 +489,7 @@ fn candidate(call: Call, inputs: *const Inputs, resolver: anytype) !?*const V.Va
     return callee;
 }
 
-fn admit(call: Call, large: bool, inputs: *const Inputs, resolver: anytype, budget: *Budget, counts: *Counts) !?*const V.Variant {
+fn admit(call: Call, large: bool, heat: Heat, inputs: *const Inputs, resolver: anytype, budget: *Budget, counts: *Counts) !?*const V.Variant {
     counts.calls += 1;
     const callee = (try candidate(call, inputs, resolver)) orelse return null;
     const price = Price.of(callee, call, null);
@@ -461,7 +497,7 @@ fn admit(call: Call, large: bool, inputs: *const Inputs, resolver: anytype, budg
         counts.placement += 1;
         return null;
     }
-    if (!budget.claim(callee, call.site, counts)) {
+    if (!try claimRelease(budget, resolver, callee, call.site, price.insts, heat, counts)) {
         counts.growth += 1;
         return null;
     }
@@ -523,6 +559,7 @@ fn reconsider(a: A, cut: *Cut, outer: *const Inputs, resolver: anytype, budget: 
     const ix = try Ix.build(a, g, &fault);
     const inputs: Inputs = .{ .ix = &ix, .variant = v, .outer = outer, .args = cut.call.args };
     const loops = if (cut.hot) &.{} else try loopBlocks(a, &ix);
+    var rank: LoopRank = .{ .a = a, .ix = &ix, .outer_hot = cut.hot };
     const wrapper = V.small(g);
     var children: std.ArrayList(Cut) = .empty;
     var redirects: std.ArrayList(Redirect) = .empty;
@@ -549,7 +586,8 @@ fn reconsider(a: A, cut: *Cut, outer: *const Inputs, resolver: anytype, budget: 
                 },
                 else => continue,
             };
-            const callee = (try admit(call, hot or (wrapper and b == .entry), &inputs, resolver, budget, counts)) orelse continue;
+            const heat: Heat = .{ .rank = &rank, .block = b, .hot = hot };
+            const callee = (try admit(call, hot or (wrapper and b == .entry), heat, &inputs, resolver, budget, counts)) orelse continue;
             try children.append(a, .{ .block = b, .inst = @intCast(pos), .variant = callee, .call = call, .hot = hot });
             counts.spliced += 1;
         }
@@ -560,6 +598,42 @@ fn reconsider(a: A, cut: *Cut, outer: *const Inputs, resolver: anytype, budget: 
     cut.late = late;
     for (late.children) |*child| try reconsider(a, child, &inputs, resolver, budget, counts, depth + 1);
 }
+
+/// Measure nesting only if it can admit a splice after its hot band fills.
+const LoopRank = struct {
+    a: A,
+    ix: *const Ix.Index,
+    outer_hot: bool = false,
+    depths: ?[]const u16 = null,
+
+    fn nested(r: *LoopRank, b: G.Block) A.Error!bool {
+        const wanted: u16 = if (r.outer_hot) 1 else 2;
+        if (r.depths == null) r.depths = try r.findDepths(wanted);
+        const depths = r.depths.?;
+        return depths.len != 0 and depths[n(b)] >= wanted;
+    }
+
+    fn findDepths(r: *const LoopRank, wanted: u16) A.Error![]const u16 {
+        var ix = r.ix.*;
+        if (ix.header.len == 0) {
+            // Inline needs only headers, not the full use and escape index.
+            ix.header = try r.a.alloc(bool, ix.g.blocks.items.len);
+            @memset(ix.header, false);
+            for (ix.rpo) |h| for (ix.preds(h)) |p| {
+                if (ix.reachable(p) and ix.dominates(h, p)) {
+                    ix.header[n(h)] = true;
+                    break;
+                }
+            };
+        }
+        if (std.mem.countScalar(bool, ix.header, true) < wanted) return &.{};
+        var left = 8 * (ix.rpo.len + ix.pred_list.len);
+        return Ix.loopDepth(&ix, r.a, &left) catch |err| switch (err) {
+            error.WorkLimit => &.{},
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+};
 
 fn loopBlocks(a: A, ix: *const Ix.Index) A.Error![]const bool {
     const g = ix.g;

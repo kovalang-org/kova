@@ -115,7 +115,12 @@ test "recursive forwarding targets one copy; the callback uses the actual contex
 const Late = struct {
     body: *const V.Variant,
     leaf: *const V.Variant,
+    ledger: Inline.Repeats,
     requests: usize = 0,
+
+    pub fn repeats(l: *Late) *Inline.Repeats {
+        return &l.ledger;
+    }
 
     pub fn specialising(_: *const Late) bool {
         return true;
@@ -147,6 +152,8 @@ test "a splice visits only newly known code and maps the split check to its tail
     defer variants.deinit();
     const here: G.Site = .{ .file = "caller.kova", .line = 1, .col = 1 };
     var leaf = try G.Graph.init(a, callback);
+    const ops = 128;
+    for (0..ops - 1) |_| _ = try leaf.emit(G.word, .{ .iconst = 0 });
     leaf.end(.{ .ret = try leaf.emit(G.word, .{ .iconst = 17 }) });
     var body = try G.Graph.init(a, wrapper);
     const known = try body.emit(.ptr, .{ .closure_addr = @fromBackingInt(1) });
@@ -155,7 +162,11 @@ test "a splice visits only newly known code and maps the split check to its tail
     const guard = body.current.?;
     _ = try body.guard(.{ .fits = .{ .op = .add, .operands = .{ x, y } } }, here);
     body.end(.{ .ret = try body.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ x, y }, .checked_at = guard } }) });
-    var r: Late = .{ .body = (try variants.keep(&(try index(&body, &.{})))).?, .leaf = (try variants.keep(&(try index(&leaf, &.{})))).? };
+    var r: Late = .{
+        .body = (try variants.keep(&(try index(&body, &.{})))).?,
+        .leaf = (try variants.keep(&(try index(&leaf, &.{})))).?,
+        .ledger = .{ .a = a },
+    };
     var caller = try G.Graph.init(a, callback);
     const addr = try caller.emit(.ptr, identity.address());
     caller.end(.{ .ret = try caller.emit(G.word, .{ .call = .{ .callee = entry, .args = &.{ addr, code }, .site = here } }) });
@@ -164,4 +175,24 @@ test "a splice visits only newly known code and maps the split check to its tail
     _ = try index(&out, &.{wrapper});
     try std.testing.expectEqual(2, r.requests);
     try std.testing.expectEqual(2, counts.spliced);
+    try std.testing.expectEqual(ops, r.ledger.used.get(r.leaf).?);
+    try std.testing.expect(!r.ledger.used.contains(r.body)); // small wrapper
+
+    // The exhausted account leaves the callback in place but still lets
+    // the small wrapper splice, with the check and its operands intact.
+    r.ledger.used.getPtr(r.leaf).?.* = V.splice_insts;
+    counts = .{};
+    const refused = (try Inline.run(a, a, &caller, &(try index(&caller, &.{wrapper})), &r, .{}, &counts)).?;
+    const ix = try index(&refused, &.{wrapper});
+    try std.testing.expectEqual(1, counts.spliced);
+    try std.testing.expectEqual(1, counts.growth);
+    try std.testing.expectEqual(V.splice_insts, r.ledger.used.get(r.leaf).?);
+    var known_calls: usize = 0;
+    for (refused.insts.items) |inst| {
+        if (inst.op != .call_indirect) continue;
+        const c = inst.op.call_indirect;
+        const target = S.at(&ix, c.code) orelse continue;
+        if (std.meta.eql(target, identity)) known_calls += 1;
+    }
+    try std.testing.expectEqual(1, known_calls);
 }
