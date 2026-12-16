@@ -100,7 +100,7 @@ pub fn appendExportRoots(a: Allocator, argv: *std.ArrayList([]const u8), prepare
     };
 }
 
-fn external(ctx: *const anyopaque, a: Allocator, name: image.Name) image.Error!?[:0]const u8 {
+pub fn external(ctx: *const anyopaque, a: Allocator, name: image.Name) image.Error!?[:0]const u8 {
     const ns: *const Namespace = @ptrCast(@alignCast(ctx));
     if (eq(u8, name.scope, "C") or std.mem.startsWith(u8, name.scope, @import("symbols.zig").std_c_prefix)) return name.spelling;
     if (eq(u8, name.scope, "C bridge") or eq(u8, name.scope, "runtime")) return try a.dupeSentinel(u8, ns.private(name.spelling), 0);

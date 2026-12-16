@@ -40,7 +40,7 @@ def wrapper(path, script):
     return str(path)
 
 
-def clang_wrapper(out, clang, *flags, probe=None):
+def clang_wrapper(out, clang, *flags, probe=None, objcopy=None):
     obj = shlex.quote(str(out / 'core.o'))
     extra = ''
     if probe == 'cap':
@@ -76,6 +76,11 @@ done
         compile_ir = extra + compile_ir
     elif probe == 'cap':
         compile_ir += extra.replace('$last', '$object')
+    if objcopy:
+        # Instrument the very same IR, but return only the uninstrumented object
+        # to Kova. Rename after codegen so the training and use profile keys match.
+        compile_ir += f'{shlex.quote(str(clang))} -fprofile-generate "$@" -o instrumented.o\n'
+        compile_ir += f'{shlex.quote(str(objcopy))} --redefine-syms=link-names instrumented.o\n'
     return wrapper(out / 'clang', locate + compile_ir + f'cp "$object" {obj}\n')
 
 
@@ -86,7 +91,9 @@ def runtime_run(directory, fixture, binary, runner, *, fault=False, train=False)
     # The supplied runner hides host tools at execution time. Do not pass
     # build settings or tool paths into the fixture's environment.
     env = {k: os.environ[k] for k in ('PATH', 'HOME', 'XDG_RUNTIME_DIR') if k in os.environ}
-    env.update(LC_ALL='C', LLVM_PROFILE_FILE='parent.profraw')
+    env['LC_ALL'] = 'C'
+    if train:
+        env['LLVM_PROFILE_FILE'] = 'parent.profraw'
     argv = [*runner, './ship_route', *(['fault'] if fault else ['input/c.h', 'store'])]
     result = logged('run', argv, directory, env)
     if fault:
@@ -116,6 +123,7 @@ def main():
     kova = install / 'bin/kova'
     clang = args.clang.absolute()
     profdata = args.profdata.absolute()
+    objcopy = profdata.with_name('llvm-objcopy')
     runtime = args.profile_runtime.resolve(strict=True)
     cc = Path(args.cc).absolute()
     runner = shlex.split(args.runner)
@@ -130,7 +138,7 @@ def main():
     shutil.copytree(FIXTURE, fixture)
     shutil.copy2(install / 'include/kova_cread.h', fixture / 'src')
     shutil.copy2(stash / 'kstash.h', fixture / 'src')
-    for tool in (clang, profdata, cc):
+    for tool in (clang, profdata, objcopy, cc):
         print(str(tool), sp.check_output([tool, '--version'], text=True).strip(), flush=True)
     for path in (runtime, install / 'lib/libkova_cread.a', stash / 'libkstash.a'):
         print(f'{digest(path)}  {path}', flush=True)
@@ -144,11 +152,19 @@ def main():
     # Kova splits CC on spaces; put flags in scripts so paths are quoted once.
     driver = wrapper(out / 'cc', f'exec {shlex.join([str(cc), *libraries])} "$@"\n')
     force = '___llvm_profile_runtime' if sys.platform == 'darwin' else '__llvm_profile_runtime'
-    train_cc = wrapper(out / 'train-cc', f'''for arg; do
+    # Reuse the regular system-link command (startup, runtime, C and archives),
+    # substituting Clang's original instrumented object for Kova's code object.
+    train_cc = wrapper(out / 'train-cc', f'''training=no
+for arg; do
+    shift
     case "$arg" in
-        */kova-code.o) set -- "$@" -Wl,-u,{force} {shlex.quote(str(runtime))}; break;;
+        */kova-code.o) arg="$PWD/instrumented.o"; training=yes;;
     esac
+    set -- "$@" "$arg"
 done
+if [ "$training" = yes ]; then
+    set -- "$@" -Wl,-u,{force} {shlex.quote(str(runtime))}
+fi
 exec {shlex.quote(driver)} "$@"
 ''')
 
@@ -157,8 +173,10 @@ exec {shlex.quote(driver)} "$@"
         build_env = dict(env, CC=train_cc if training else driver, TMPDIR=str(directory))
         if llvm:
             # LLVM uses the IR filename as part of some private profile keys.
-            build_env.update(KOVA_INTERNAL_LLVM_IR='core.ll',
-                             KOVA_INTERNAL_LLVM_CLANG=clang_wrapper(directory, clang, *flags, probe=probe))
+            build_env.update(KOVA_INTERNAL_LLVM_IR='core.ll', KOVA_INTERNAL_LLVM_CLANG=clang_wrapper(
+                directory, clang, *flags, probe=probe, objcopy=objcopy if training else None))
+        if training:
+            build_env['KOVA_INTERNAL_LLVM_LINK_MAP'] = 'link-names'
         argv = build_command(kova, fixture, oracle=llvm, release=release)
         if not release:
             argv.insert(-1, '--internal-checked-heap')
@@ -204,7 +222,7 @@ exec {shlex.quote(driver)} "$@"
 
     trained, profiled = [], []
     for i in (1, 2):
-        instrumented = build(out / f'instrument-{i}', llvm=True, flags=('-fprofile-generate',), training=True)
+        instrumented = build(out / f'instrument-{i}', llvm=True, training=True)
         if not instrumented:
             trained.append(None)
             profiled.append(None)

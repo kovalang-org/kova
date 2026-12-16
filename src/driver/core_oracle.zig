@@ -40,6 +40,20 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
     try build.bodies(a, p, &sink);
     try sink.m.finish();
     try pkg.writeTemp(io, ir, text.written());
+    if (p.system_link) if (env.get("KOVA_INTERNAL_LLVM_LINK_MAP")) |path| {
+        // The training link keeps Clang's object intact except for its external names.
+        // This map is for inputs that need no private C namespace escapes.
+        const ns: @import("../c_namespace.zig").Namespace = .{};
+        const prefix = machine.target.symbolPrefix();
+        var map: Io.Writer.Allocating = .init(a);
+        defer map.deinit();
+        var links = sink.m.links.iterator();
+        while (links.next()) |link| {
+            const spelling = (try @import("../native/system_cc.zig").external(&ns, a, link.value_ptr.name)) orelse continue;
+            if (!std.mem.eql(u8, link.key_ptr.*, spelling)) try map.writer.print("{s}{s} {s}{s}\n", .{ prefix, link.key_ptr.*, prefix, spelling });
+        }
+        try pkg.writeTemp(io, path, map.written());
+    };
 
     const dir = try pkg.tempDir(a, io, env);
     defer dir.deinit(io, stderr);
