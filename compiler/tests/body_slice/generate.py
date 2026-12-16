@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Write the slice's packages: an accepted/rejected pair with one wrapping operator per
 source line, an accepted/rejected pair of bodies with locals, assignments and scopes, an
-accepted/rejected pair of constants and bodies whose values are worked out, and an
-accepted/rejected pair of calls of the file's functions."""
+accepted/rejected pair of constants and bodies whose values are worked out, an
+accepted/rejected pair of calls of the file's functions, and an accepted/rejected pair of
+bodies that move owned records."""
 
 import argparse
 from pathlib import Path
@@ -181,6 +182,219 @@ fn main(io: std::Io) !std::IoError {
 """
 
 
+
+MOVES = LOCALS_HEAD + """struct Res implements std::Cleanup {}
+
+fn (_: mut Res)->cleanup() {}
+
+fn (_: Res).peek() u64 {
+    return 1
+}
+
+fn pass() Res {
+    let g = Res{}
+    let h: Res = own g
+    return h
+}
+
+fn early(first: bool) Res {
+    let g = Res{}
+    if first {
+        return g
+    }
+    var h = Res{}
+    h = own g
+    return h
+}
+
+fn maybe(first: bool) {
+    let g = Res{}
+    if first {
+        let h: Res = own g
+    }
+}
+
+fn swap(first: bool, second: bool) Res {
+    var a = Res{}
+    var b = Res{}
+    if first {
+        let t: Res = own a
+        a = own b
+        b = own t
+    } else if second {
+        a = Res{}
+    } else {
+        return b
+    }
+    return a
+}
+
+fn renew(first: bool) Res {
+    var g = Res{}
+    let kept: Res = own g
+    if first {
+        g = own kept
+    } else {
+        g = Res{}
+    }
+    return g
+}
+
+fn counted(n: u64, first: bool) u64 {
+    var total: u64 = n
+    let g = Res{}
+    if first {
+        let h: Res = own g
+        total = total +% STEP
+    }
+    return total
+}
+
+fn aborted(first: bool) u64 {
+    let g = Res{}
+    if first {
+        let h: Res = own g
+        return h.peek()
+    }
+    return STEP
+}
+
+fn after_abort(first: bool) Res {
+    let g = Res{}
+    if first {
+        return g
+    }
+    return g
+}
+
+fn main(io: std::Io) !std::IoError {
+    maybe(true)
+    try stdout::print(
+        "${pass().peek()} ${early(true).peek()} ${swap(true, false).peek()} ${renew(false).peek()} ${counted(1, true)} ${aborted(false)} ${after_abort(true).peek()}\\n",
+        io,
+    )
+}
+"""
+
+MOVES_REJECTED = LOCALS_HEAD + """struct Res implements std::Cleanup {}
+
+fn (_: mut Res)->cleanup() {}
+
+fn (_: Res).peek() u64 {
+    return 1
+}
+
+fn twice() Res {
+    let g = Res{}
+    let h: Res = own g
+    let k: Res = own g
+    let again: Res = own g
+    return k
+}
+
+fn branch(first: bool, second: bool) Res {
+    let g = Res{}
+    if first {
+        let h: Res = own g
+        return h
+    } else if second {
+        var h = Res{}
+        h = own g
+        return h
+    }
+    var k = Res{}
+    k = own g
+    return k
+}
+
+fn joined(first: bool) Res {
+    let g = Res{}
+    if first {
+        var h = Res{}
+        h = own g
+        return h
+    }
+    return g
+}
+
+fn either(first: bool) Res {
+    let g = Res{}
+    var k = Res{}
+    if first {
+        k = own g
+    } else {
+        let h: Res = own g
+    }
+    return g
+}
+
+fn unmarked() Res {
+    let g = Res{}
+    var h = Res{}
+    h = g
+    return h
+}
+
+fn unmarked_used() Res {
+    let g = Res{}
+    var h = g
+    return g
+}
+
+fn returned() Res {
+    let g = Res{}
+    return own g
+}
+
+fn plain(n: u64) u64 {
+    let m: u64 = own n
+    return m
+}
+
+fn fresh() Res {
+    let g: Res = own Res{}
+    return g
+}
+
+fn renewed() Res {
+    var g = Res{}
+    let h: Res = own g
+    g = Res{}
+    let k: Res = own g
+    return g
+}
+
+fn after_error(first: bool) Res {
+    let g = Res{}
+    if first {
+        let h: Res = own g
+        let x: u64 = missing
+    }
+    return g
+}
+
+fn aborted(first: bool) u64 {
+    let g = Res{}
+    if first {
+        let h: Res = own g
+        return h.peek()
+    }
+    return STEP
+}
+
+fn after_abort() Res {
+    let g = Res{}
+    let h: Res = own g
+    return g
+}
+
+fn main(io: std::Io) !std::IoError {
+    try stdout::print(
+        "${twice().peek()} ${branch(true, false).peek()} ${joined(true).peek()} ${either(true).peek()} ${unmarked().peek()} ${unmarked_used().peek()} ${returned().peek()} ${plain(1)} ${fresh().peek()} ${renewed().peek()} ${after_error(true).peek()} ${aborted(true)} ${after_abort().peek()}\\n",
+        io,
+    )
+}
+"""
 
 CALLS_HEAD = """import std
 import std::stdout
@@ -509,6 +723,13 @@ def main():
         parent = args.scratch / dirname
         parent.mkdir(parents=True, exist_ok=True)
         (parent / 'calls.kova').write_text(text, encoding='utf-8')
+    # Owned records moved between locals, branches and returns; the rejected
+    # package has one move or `own` error per body, and the accepted one a
+    # body that leaves the slice after a move, then one that must not see it.
+    for dirname, text in (('moves', MOVES), ('moves-reject', MOVES_REJECTED)):
+        parent = args.scratch / dirname
+        parent.mkdir(parents=True, exist_ok=True)
+        (parent / 'moves.kova').write_text(text, encoding='utf-8')
 
 
 def expressions(depth):

@@ -1,0 +1,543 @@
+//! Moves: whether each local's value has been moved at the point being
+//! checked, on some path to it, and the errors of a use after a move and of
+//! `own` written where nothing is taken or left out where something is.
+//!
+//! The check follows the order the code runs in. Each local has a `Flow`. A
+//! local's value taken into a `let`, a `var`, an assignment or a `return`
+//! moves it: its read in the checked tree becomes the move, which tells
+//! lowering the local no longer owns the value, and a later read of it is an
+//! error, once per move. `own` stands before such a take, but the one a
+//! `return` makes. A `return` ends the path: what follows it moves nothing
+//! and is not checked for moves. An `if` checks each block from the state
+//! after its condition, then joins the ends of the blocks that don't leave,
+//! in order, and the path where every condition fails when there is no
+//! `else`: a value moved on any of them is moved after, by the first of
+//! those moves. The joined and saved states are rows on one stack, one region
+//! per open `if`, so a nested `if` allocates nothing of its own. An assignment
+//! gives the local its value back.
+//!
+//! Every move this slice makes is of a record the file declares that
+//! implements `std::Cleanup` itself and has no copy (`Ownership.Owner`), so
+//! the errors' words about plain data and copies are that type's. Not in this
+//! slice, and left to the body's other steps: a part moved out of a local (a
+//! field or a variant's binding), views (a `let` given a place, which names
+//! it), loops and their passes, anonymous functions' captures, parameters
+//! taken `mut` or `own` and parameters of a record type, `own` where nothing
+//! is taken (each such `own` leaves the slice), a `let` declared without a
+//! value, the narrowing of optionals and the guard a `bool` local's test
+//! gives a move, and the move a diagnostic names as its cause, which no
+//! recorded row shows.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::work
+
+/// What the deferred-body checker knows of a record type the file declares.
+pub enum Ownership implements std::Equality {
+    /// Held only for its drop, as a lock is: it gives a holder nothing but its
+    /// `cleanup`, so a `hold` keeps it.
+    HeldOnly,
+    /// It implements `std::Cleanup` itself, has no copy and gives a holder
+    /// more than its drop: a value of it moves, and a moved one has no copy.
+    Owner,
+}
+
+/// Where a value in a moving position goes, for the words of an error.
+enum Sink {
+    /// The local a `let`, a `var` or an assignment gives it to, by name.
+    Local {
+        name: diag::Spelling,
+    },
+    /// The value a `return` hands back.
+    Returned,
+}
+
+/// Where a moved value went, for the error at a later use.
+struct Move {
+    /// The moved name, without `own` or parentheses.
+    at: u32,
+    end: u32,
+    into: Sink,
+    /// The name of the record the value is of.
+    record: diag::Spelling,
+}
+
+/// A local's value at the point being checked, over every path to it.
+struct Flow {
+    /// Set when the value is moved on some path: the first move on the first
+    /// path that moved it.
+    moved: ?Move = null,
+}
+
+/// The ends of the paths through an open `if` so far, and the state its
+/// current block started from: rows `base..base + n` of the saved stack hold
+/// that start, rows `base + n..base + 2n` the joined ends, for its first `n`
+/// locals, which are all its blocks can see from before it.
+struct Branch {
+    base: u32,
+    n: u32,
+    before_dead: bool = false,
+    /// Null until a path reaches the end of a block; then whether every path
+    /// so far is dead.
+    after: ?bool = null,
+}
+
+/// One saved flow is three words and a tag.
+const FLOW_BYTES: usize = 24
+
+const BRANCH_BYTES: usize = 16
+
+/// Bytes of saved flows and branches kept between bodies.
+const MOVE_KEEP_BYTES: usize = 16384
+
+/// The move state of the body being checked.
+pub struct MoveState {
+    /// Each local's flow, by its declaration index.
+    flows: List<Flow> = List<Flow>.new(),
+    /// The point being checked can't be reached: after a `return`, or after
+    /// an `if` every block of which leaves.
+    dead: bool = false,
+    saved: work::Work<Flow>,
+    branches: work::Work<Branch>,
+    /// The moves whose later use has had its error, by local and offset.
+    reported: List<u64> = List<u64>.new(),
+}
+
+pub fn MoveState.new() MoveState {
+    return MoveState{ saved: work::Work<Flow>.new(), branches: work::Work<Branch>.new(), .. }
+}
+
+fn (m: mut MoveState)->reset() {
+    if m.flows.len() > MOVE_KEEP_BYTES / FLOW_BYTES {
+        m.flows = List<Flow>.new()
+    } else {
+        m.flows->clear()
+    }
+    m.saved->reset(FLOW_BYTES, MOVE_KEEP_BYTES)
+    m.branches->reset(BRANCH_BYTES, MOVE_KEEP_BYTES)
+    m.reported->clear()
+    m.dead = false
+}
+
+/// Give each local declared since the last call its flow: a local starts
+/// with its value.
+fn (m: mut MoveState)->declared(locals: usize) {
+    for m.flows.len() < locals {
+        m.flows->push(Flow{ .. })
+    }
+}
+
+/// What `a` and `b`, the flows at the ends of two paths, are where they meet.
+fn (a: Flow).join(b: Flow) Flow {
+    if a.moved != null {
+        return a
+    }
+    return b
+}
+
+/// Start an `if` where `locals` are declared.
+fn (m: mut MoveState)->branch_start(locals: usize) {
+    m->declared(locals)
+    let n = u32(m.flows.len())
+    let base = u32(m.saved.len())
+    for _ in 0..<(2 * usize(n)) {
+        m.saved->push(Flow{ .. })
+    }
+    m.branches->push(Branch{ base: base, n: n, .. })
+}
+
+/// A block of the innermost `if` starts here, after its condition: the
+/// state to restore at its end.
+fn (m: mut MoveState)->arm_start() {
+    let b: Branch = m.branches.top()
+    for i in 0..<usize(b.n) {
+        m.saved->at(usize(b.base) + i).* = m.flows[i]
+    }
+    m.branches->top().before_dead = m.dead
+}
+
+/// Join `flows` and `dead`, the state at the end of a path out of the
+/// innermost `if`, into its paths so far.
+fn (m: mut MoveState)->arrive() {
+    let b: Branch = m.branches.top()
+    let after: ?bool = b.after
+    let ends: usize = usize(b.base + b.n)
+    if after == null || after {
+        // The first path, or every path so far is dead: this one stands.
+        for i in 0..<usize(b.n) {
+            m.saved->at(ends + i).* = m.flows[i]
+        }
+        m.branches->top().after = m.dead
+        return
+    }
+    if m.dead {
+        return
+    }
+    for i in 0..<usize(b.n) {
+        m.saved->at(ends + i).* = m.saved.at(ends + i).join(m.flows[i])
+    }
+}
+
+/// A block of the innermost `if` ended: its end is a path to the code after
+/// the `if`, and the next block starts from where this one did.
+fn (m: mut MoveState)->arm_end() {
+    m->arrive()
+    let b: Branch = m.branches.top()
+    for i in 0..<usize(b.n) {
+        m.flows[i] = m.saved.at(usize(b.base) + i)
+    }
+    m.dead = b.before_dead
+}
+
+/// The innermost `if` ended. Without an `else`, the path where every
+/// condition fails reaches the code after it too.
+fn (m: mut MoveState)->branch_end(has_else: bool) {
+    if !has_else {
+        m->arrive()
+    }
+    let b: Branch = m.branches->pop(0)
+    let after: ?bool = b.after
+    if after == null {
+        panic("an `if` with no path through it")
+    }
+    let ends: usize = usize(b.base + b.n)
+    for i in 0..<usize(b.n) {
+        m.flows[i] = m.saved.at(ends + i)
+    }
+    m.dead = after
+    m.saved->cut(usize(b.base))
+}
+
+/// `own x` at a value written `value`: the `own` node, or null.
+fn own_mark(arena: ast::Arena, value: ast::ExprRef) ?ast::ExprRef {
+    let x: ast::ExprRef = value.strip_parens(arena)
+    match arena.expr(x).kind {
+        ast::ExprKind.Give => return x
+        _ => return null
+    }
+}
+
+/// The value `own` stands before, or the value as written.
+fn past_own(arena: ast::Arena, value: ast::ExprRef) ast::ExprRef {
+    let mark: ?ast::ExprRef = own_mark(arena, value)
+    if mark == null {
+        return value
+    }
+    let kind: ast::ExprKind = arena.expr(mark).kind
+    match kind {
+        ast::ExprKind.Give => return kind.value
+        _ => panic("an `own` mark that is not `own`")
+    }
+}
+
+/// A value in a moving position, checked: `written` as the source has it,
+/// `own` included, and where it goes. `errors` is the diagnostic count when
+/// its check began.
+struct Taken {
+    written: ast::ExprRef,
+    into: Sink,
+    /// A `let`'s value: a place given it without `own` would be named, a
+    /// read-only view of it, and nothing would move.
+    names: bool,
+    errors: usize,
+}
+
+/// The record row of a type, if the file declares it.
+fn (input: BodyInput).record_of(t: checked::Type) ?HeldType {
+    for r in input.empty_held_types {
+        if r.type == t {
+            return r
+        }
+    }
+    return null
+}
+
+/// Whether `t` is a record of the file whose value moves.
+fn (input: BodyInput).owner_type(t: checked::Type) bool {
+    let r: ?HeldType = input.record_of(t)
+    return r != null && r.ownership == Ownership.Owner
+}
+
+/// The record of the file written `text`, as a local's type.
+fn (input: BodyInput).record_named(source: diag::Source, text: String) ?checked::Type {
+    for r in input.empty_held_types {
+        if source.spelling(r.name) == text {
+            return r.type
+        }
+    }
+    return null
+}
+
+/// Whether a value of `t` moves: it is no scalar and no error.
+fn (input: BodyInput).moves_type(t: checked::Type) bool!BodyError {
+    if t == checked::ERR || scalar(t) {
+        return false
+    }
+    let r: ?HeldType = input.record_of(t)
+    if r == null || r.ownership != Ownership.Owner {
+        return BodyError.OutsideSlice
+    }
+    return true
+}
+
+/// The words for where a moved value went.
+fn into_text(source: diag::Source, into: Sink) String {
+    match into {
+        Sink.Local => return "into `${source.spelling(into.name)}`"
+        Sink.Returned => return "into the returned value"
+    }
+}
+
+/// Check the value `v`, written `t.written`, going to `t.into`: a local's
+/// value moves there, and `own` must stand before it, but where a `return`
+/// hands it back; `own` before anything else is an error.
+fn (w: mut BodyWorkspace)->move_out(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    t: Taken,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let value: checked::Expr = out.expr(v)
+    let mark: ?ast::ExprRef = own_mark(arena, t.written)
+    if value.type == checked::ERR {
+        return
+    }
+    if !try input.moves_type(value.type) {
+        if mark != null {
+            let x: String = owned_text(source, arena, mark)
+            diagnostics->add_edit(
+                source,
+                arena.expr(mark).start,
+                "own-plain",
+                "`${x}` is plain data, ${diag::an(try scalar_type_name(value.type))}, which is copied, so nothing is given up: `own` stands before a place whose value is taken",
+                "remove `own`: `${x}`",
+                drop_own(source, arena, mark),
+            )
+        }
+        return
+    }
+    let place: bool
+    match value.kind {
+        checked::ExprKind.Local => place = true
+        _ => place = false
+    }
+    if t.names && mark == null && place {
+        // A `let` given a place names it, a read-only view of it, and
+        // nothing moves: no view is in this slice.
+        return BodyError.OutsideSlice
+    }
+    let inner: ast::ExprRef = past_own(arena, t.written).strip_parens(arena)
+    var taken: bool = false
+    match arena.expr(inner).kind {
+        ast::ExprKind.Name => {
+            match value.kind {
+                checked::ExprKind.Local => {
+                    let r: ?HeldType = input.record_of(value.type)
+                    if r == null {
+                        panic("a moving value of no record")
+                    }
+                    try w->take(mut out, arena, inner, t.into, r.name, v)
+                    taken = true
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    // A take whose value had an error of its own gets no other.
+    if diagnostics.items.len() > t.errors {
+        return
+    }
+    match t.into {
+        Sink.Returned => {
+            if mark != null {
+                let x: String = owned_text(source, arena, mark)
+                diagnostics->add_edit(
+                    source,
+                    arena.expr(mark).start,
+                    "own-return",
+                    "a `return` hands `${x}` back with no word: every name of the function ends there, so `own` would mark nothing",
+                    "remove `own`: `${x}`",
+                    drop_own(source, arena, mark),
+                )
+            }
+            return
+        }
+        _ => {}
+    }
+    if taken {
+        if mark == null {
+            unmarked_take(source, arena, inner, t.into, mut diagnostics)
+        }
+        return
+    }
+    if mark != null {
+        let x: String = owned_text(source, arena, mark)
+        diagnostics->add_edit(
+            source,
+            arena.expr(mark).start,
+            "own-new",
+            "`${x}` is a new value that no name holds, so nothing is given up: `own` stands before a name, a field or a binding whose value is taken",
+            "remove `own`: `${x}`",
+            drop_own(source, arena, mark),
+        )
+    }
+}
+
+/// The value `own` stands before, as written.
+fn owned_text(source: diag::Source, arena: ast::Arena, mark: ast::ExprRef) String {
+    let x: ast::Expr = arena.expr(past_own(arena, mark))
+    return source.text[usize(x.start)..<usize(x.end)].clone()
+}
+
+/// The edit that removes `own` from `mark`.
+fn drop_own(source: diag::Source, arena: ast::Arena, mark: ast::ExprRef) List<diag::Piece> {
+    let g: ast::Expr = arena.expr(mark)
+    let piece = diag::Piece{ start: g.start, end: g.end, text: owned_text(source, arena, mark), .. }
+    return List<diag::Piece>.from([own piece])
+}
+
+/// `x`, a place whose value goes `into` a sink with no `own` before it. The
+/// fix writes the word; it names no copy, as no value this slice moves has
+/// one. A use after the take gives the fix other words (`used_after_take`).
+fn unmarked_take(
+    source: diag::Source,
+    arena: ast::Arena,
+    inner: ast::ExprRef,
+    into: Sink,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let x: ast::Expr = arena.expr(inner)
+    let text: String = source.text[usize(x.start)..<usize(x.end)]
+    let written: String = "own ${text}"
+    let piece = diag::Piece{ start: x.start, end: x.end, text: written.clone(), .. }
+    diagnostics->add_edit(
+        source,
+        x.start,
+        "own-missing",
+        "`${text}` is given away ${into_text(source, into)} here, and can't be used after: a value is taken only where `own` stands before it",
+        "write `${written}`, which gives up `${text}`; this does not copy it",
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+/// Move the local `v` reads, written as the name `name`, `into` a sink: its
+/// read becomes the move, which tells lowering the local no longer owns the
+/// value, and the local holds none on this path. Code that can't be reached
+/// moves nothing.
+fn (w: mut BodyWorkspace)->take(
+    out: mut checked::Bodies,
+    arena: ast::Arena,
+    name: ast::ExprRef,
+    into: Sink,
+    record: diag::Spelling,
+    v: checked::ExprId,
+) !BodyError {
+    var row: checked::Expr = out.expr(v)
+    let local: u32
+    match row.kind {
+        checked::ExprKind.Local => local = row.kind.local
+        _ => panic("a take of no local")
+    }
+    // Each local is declared once, in order: its index is its declaration's.
+    let decl = usize(local)
+    w.moves->declared(w.decls.len())
+    if w.decls[decl].param {
+        // A parameter borrows what the caller owns: not in this slice.
+        return BodyError.OutsideSlice
+    }
+    row.kind = checked::ExprKind.Moved{ local: local }
+    row.intent.take = true
+    out->set_expr(v, row)
+    if w.moves.dead || w.moves.flows[decl].moved != null {
+        return
+    }
+    let x: ast::Expr = arena.expr(name)
+    w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into, record: record }
+}
+
+/// A read, at `at`, of local `decl`: a value moved on a path here can't be
+/// used.
+fn (w: mut BodyWorkspace)->use_local(
+    source: diag::Source,
+    decl: usize,
+    at: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    if w.moves.dead {
+        return
+    }
+    w.moves->declared(w.decls.len())
+    let moved: ?Move = w.moves.flows[decl].moved
+    if moved != null {
+        w->report_moved(source, decl, at, moved, mut diagnostics)
+    }
+}
+
+/// Report a use, at `at`, of local `decl`, which move `m` left with no
+/// value. Each move is reported once.
+fn (w: mut BodyWorkspace)->report_moved(
+    source: diag::Source,
+    decl: usize,
+    at: u32,
+    m: Move,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let key: u64 = (u64(decl) << 32) | u64(m.at)
+    for k in w.moves.reported {
+        if k == key {
+            return
+        }
+    }
+    w.moves.reported->push(key)
+    let l: LocalDecl = w.decls[decl]
+    let record: String = source.spelling(m.record)
+    let x: String = local_name(source, l)
+    used_after_take(source, m, record, mut diagnostics)
+    let line: u32 = source.line_col(m.at).line
+    let where: String
+    if source.line_col(at).line == line {
+        where = "on this line"
+    } else {
+        where = "on line ${line}"
+    }
+    // A record of the file with a `cleanup` of its own, and no copy.
+    let holds: String = "`${x}` is ${diag::an(record)}, which has no copy"
+    diagnostics->add(
+        source,
+        at,
+        "moved",
+        "`${x}` was moved ${into_text(source, m.into)} ${where}, so it can't be used here: ${diag::an(record)} isn't plain data, as `${record}` implements `std::Cleanup`, with a `cleanup` of its own",
+        "use it before line ${line}, where it moves: ${holds}",
+    )
+}
+
+/// Give the `own-missing` error at move `m`, of a value of the record
+/// `record`, which has no copy, the fix for a place read after it is
+/// taken: its edit, `own x`, would leave the error at that read.
+fn used_after_take(
+    source: diag::Source,
+    m: Move,
+    record: String,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    for i in 0..<diagnostics.items.len() {
+        let d: diag::Diagnostic = diagnostics.items[i]
+        if d.name != "own-missing" || d.file != source.name || d.edit.len() == 0 {
+            continue
+        }
+        if d.edit[0].start != m.at || d.edit[0].end != m.end {
+            continue
+        }
+        let x: String = source.text[usize(m.at)..<usize(m.end)]
+        let written: String = d.edit[0].text.clone()
+        diagnostics.items[i].fix = "${diag::an(record)} has no copy, and `${x}` is used after this: give it away at its last use or after it, with `${written}` there"
+        diagnostics.items[i].edit = List<diag::Piece>.new()
+        return
+    }
+}

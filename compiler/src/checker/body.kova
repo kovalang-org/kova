@@ -27,6 +27,8 @@ pub enum BodyError implements std::Error {
 pub struct HeldType {
     pub name: diag::Spelling,
     pub type: checked::Type,
+    /// Whether a value of it moves, or is only held.
+    pub ownership: Ownership = Ownership.HeldOnly,
 }
 
 pub struct BodyInput {
@@ -169,14 +171,19 @@ struct PendingLocal {
     declared: ?checked::Type,
     /// Written `x := v`: the offset of the `:=`.
     short: ?u32,
+    /// The diagnostic count when the value's check began.
+    errors: usize,
 }
 
-/// An assignment to local `decl` waiting for its value.
+/// An assignment to local `decl` waiting for its value, written `value`.
+/// `errors` is the diagnostic count when its value's check began.
 struct PendingAssign {
     decl: u32,
     op: ?ast::BinOp,
     at: u32,
     target: u32,
+    value: ast::ExprRef,
+    errors: usize,
 }
 
 /// Which sides of a binary operator are literal expressions, which take
@@ -261,9 +268,12 @@ enum CheckFrame {
         k: u32,
         errors: usize,
     },
-    /// A `return` waiting for its value.
+    /// A `return` waiting for its value, written `value`; `errors` is the
+    /// diagnostic count when its check began.
     Ret {
         span: checked::Span,
+        value: ast::ExprRef,
+        errors: usize,
     },
     /// An `if` waiting for its next block.
     If {
@@ -334,6 +344,7 @@ pub struct BodyWorkspace {
     /// has none.
     warnings: diag::DiagnosticList = diag::DiagnosticList{ .. },
     seal: SealWork,
+    moves: MoveState,
     fold: FoldWork,
     /// The file's constants, worked out before its bodies.
     constants: Constants = Constants{ .. },
@@ -353,6 +364,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
         pending: work::Work<checked::Stmt>.new(),
         args: work::Work<checked::ExprId>.new(),
         seal: SealWork.new(),
+        moves: MoveState.new(),
         fold: FoldWork.new(),
         ..
     }
@@ -375,6 +387,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.pending->reset(STMT_BYTES, CHECK_KEEP_BYTES)
     w.args->reset(ARG_BYTES, CHECK_KEEP_BYTES)
     w.seal->reset()
+    w.moves->reset()
     w.fold->reset()
     w.refused = ""
     w.unsealed = false
@@ -632,6 +645,8 @@ fn (w: mut BodyWorkspace)->statement(
                         "write `return` and ${diag::an(t)} value",
                     )
                 }
+                // A `return` ends the path, error or not.
+                w.moves.dead = true
                 w.frames->push(CheckFrame.Scope{ scope: scope })
                 return
             }
@@ -640,8 +655,12 @@ fn (w: mut BodyWorkspace)->statement(
             }
             w.frames->push(CheckFrame.Scope{ scope: scope })
             let span = checked::Span{ start: r.start, end: arena.expr(returned).end }
-            w.frames->push(CheckFrame.Ret{ span: span })
-            w.frames->push(CheckFrame.Expr{ node: returned, hint: result, cond: false })
+            w.frames->push(
+                CheckFrame.Ret{ span: span, value: returned, errors: diagnostics.items.len() },
+            )
+            w.frames->push(
+                CheckFrame.Expr{ node: past_own(arena, returned), hint: result, cond: false },
+            )
         }
         ast::Stmt.Expr => {
             let node: ast::Expr = arena.expr(stmt.value)
@@ -669,6 +688,7 @@ fn (w: mut BodyWorkspace)->statement(
                         ..
                     }
                     w.frames->push(CheckFrame.Scope{ scope: scope })
+                    w.moves->branch_start(w.decls.len())
                     try w->next_arm(arena, state)
                 }
                 _ => return BodyError.OutsideSlice
@@ -721,8 +741,11 @@ fn (w: mut BodyWorkspace)->statement(
                 }
                 declared = null
             } else {
-                let ty: ?checked::Type = checked::Type.from_name(written.text(source))
-                if ty == null || !scalar(ty) {
+                var ty: ?checked::Type = checked::Type.from_name(written.text(source))
+                if ty == null {
+                    ty = input.record_named(source, written.text(source))
+                }
+                if ty == null || (!scalar(ty) && !input.owner_type(ty)) {
                     return BodyError.OutsideSlice
                 }
                 declared = ty
@@ -752,10 +775,18 @@ fn (w: mut BodyWorkspace)->statement(
             }
             w.frames->push(
                 CheckFrame.Local{
-                    local: PendingLocal{ decl: l, end: end, declared: declared, short: short },
+                    local: PendingLocal{
+                        decl: l,
+                        end: end,
+                        declared: declared,
+                        short: short,
+                        errors: diagnostics.items.len(),
+                    },
                 },
             )
-            w.frames->push(CheckFrame.Expr{ node: value, hint: declared, cond: false })
+            w.frames->push(
+                CheckFrame.Expr{ node: past_own(arena, value), hint: declared, cond: false },
+            )
         }
         ast::Stmt.Assign => {
             let a: ast::Assign = stmt.value
@@ -794,7 +825,7 @@ fn (w: mut BodyWorkspace)->statement(
                 return
             }
             let local: LocalDecl = w.decls[found]
-            if local.type != checked::ERR && !scalar(local.type) {
+            if local.type != checked::ERR && !scalar(local.type) && !input.owner_type(local.type) {
                 return BodyError.OutsideSlice
             }
             if local.assigned_call == null {
@@ -808,6 +839,8 @@ fn (w: mut BodyWorkspace)->statement(
                         op: op,
                         at: a.op_start,
                         target: target.start,
+                        value: a.value,
+                        errors: diagnostics.items.len(),
                     },
                 },
             )
@@ -815,7 +848,14 @@ fn (w: mut BodyWorkspace)->statement(
             if local.type == checked::ERR {
                 hint = null
             }
-            w.frames->push(CheckFrame.Expr{ node: a.value, hint: hint, cond: false })
+            // `own` is judged where a value is taken whole; `op=` takes none.
+            let node: ast::ExprRef
+            if op == null {
+                node = past_own(arena, a.value)
+            } else {
+                node = a.value
+            }
+            w.frames->push(CheckFrame.Expr{ node: node, hint: hint, cond: false })
         }
         _ => return BodyError.OutsideSlice
     }
@@ -851,13 +891,25 @@ fn (w: mut BodyWorkspace)->resume(
             )
         }
         CheckFrame.Ret => {
+            let taken = Taken{
+                written: frame.value,
+                into: Sink.Returned,
+                names: false,
+                errors: frame.errors,
+            }
+            try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
             // A `return` of a value that failed is left out of the tree.
             if out.expr(v).type != checked::ERR {
                 let loc: checked::Loc = w.loc(source, frame.span.start)
                 w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
             }
+            w.moves.dead = true
         }
-        CheckFrame.Cond => w->open_scope(frame.block, Completion.Arm{ cond: v })
+        CheckFrame.Cond => {
+            // The block starts from the state after its condition.
+            w.moves->arm_start()
+            w->open_scope(frame.block, Completion.Arm{ cond: v })
+        }
         CheckFrame.Held => {
             let init: checked::Expr = out.expr(v)
             match init.kind {
@@ -892,9 +944,20 @@ fn (w: mut BodyWorkspace)->resume(
             if declared != null {
                 ty = declared
             }
-            if ty != checked::ERR && !scalar(ty) {
+            if ty != checked::ERR && !scalar(ty) && !input.owner_type(ty) {
                 return BodyError.OutsideSlice
             }
+            let written: ?ast::ExprRef = l.value
+            if written == null {
+                panic("a local waiting for no value")
+            }
+            let taken = Taken{
+                written: written,
+                into: Sink.Local{ name: l.name.spelling },
+                names: !l.mutable,
+                errors: pending.errors,
+            }
+            try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
             try w->declare(mut out, source, input, l.name, ty, l.mutable, false, mut diagnostics)
             let k: usize = w.decls.len() - 1
             w.decls[k].declared = LocalSpan{ start: l.start, end: pending.end }
@@ -929,6 +992,28 @@ fn (w: mut BodyWorkspace)->resume(
                     "declare it with `var` on line ${l.line}: `var ${typed(name, l.type, t)} = …`",
                 )
                 return
+            }
+            // A place whose type had an error is the mistake: nothing moves
+            // into it.
+            if a.op == null && l.type != checked::ERR {
+                let named: ?diag::Spelling = l.name
+                if named == null {
+                    panic("an assignment to a value no name reaches")
+                }
+                let taken = Taken{
+                    written: a.value,
+                    into: Sink.Local{ name: named },
+                    names: false,
+                    errors: a.errors,
+                }
+                try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
+            }
+            if a.op == null {
+                // The local holds the new value on this path.
+                if !w.moves.dead {
+                    w.moves->declared(w.decls.len())
+                    w.moves.flows[usize(a.decl)] = Flow{ .. }
+                }
             }
             if l.type == checked::ERR || out.expr(v).type == checked::ERR {
                 return
@@ -989,6 +1074,8 @@ fn (w: mut BodyWorkspace)->next_arm(arena: ast::Arena, state: IfState) !BodyErro
         panic("an `if` past its last block")
     }
     w.frames->push(CheckFrame.If{ state: state })
+    // The `else` starts from where every condition failed.
+    w.moves->arm_start()
     w->open_scope(other, Completion.Else)
 }
 
@@ -1034,6 +1121,7 @@ fn (w: mut BodyWorkspace)->finish(
             w.frames->push(CheckFrame.Scope{ scope: parent })
         }
         Completion.Arm => {
+            w.moves->arm_end()
             var state: IfState = w->pop_if(base)
             w.arms->push(Arm{ cond: scope.resume.cond, block: done })
             state->arm_ended(scope)
@@ -1048,6 +1136,7 @@ fn (w: mut BodyWorkspace)->finish(
             }
         }
         Completion.Else => {
+            w.moves->arm_end()
             var state: IfState = w->pop_if(base)
             state->arm_ended(scope)
             w->end_if(mut out, base, state, done)
@@ -1083,6 +1172,7 @@ fn (w: mut BodyWorkspace)->end_if(
         blocks->push(no)
     }
     w.arms->cut(usize(state.base))
+    w.moves->branch_end(no != null)
     let row = checked::Stmt.If{ conds: out->add_items(conds), blocks: out->add_blocks(blocks) }
     var parent: ScopeState = w->pop_scope(base)
     w.pending->push(row)

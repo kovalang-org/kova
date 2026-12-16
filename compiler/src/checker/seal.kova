@@ -111,9 +111,32 @@ fn (s: mut Seal)->close(out: mut checked::Bodies, id: checked::OccId) {
     s.current = out.fact_rows().open_parent(s.mark, id)
 }
 
-/// Only a hold's record owns a value in the bodies this checker publishes.
+/// Only a record owns a value in the bodies this checker publishes.
 fn drops(local: checked::Local) bool {
     return local.type.named_index() != null
+}
+
+/// Whether `value` makes a value its destination owns: a new record, or one
+/// moved out of a local. A local read in place borrows, and a scalar is plain
+/// data, which nobody drops.
+fn owns_value(out: checked::Bodies, value: checked::ExprId) bool {
+    let node: checked::Expr = out.expr(value)
+    if node.type.named_index() == null {
+        return false
+    }
+    match node.kind {
+        checked::ExprKind.Local => return false
+        checked::ExprKind.StructLit => return !node.kind.view && !node.kind.borrowed
+        _ => return true
+    }
+}
+
+/// The adjustment of a value handed to an owning destination.
+fn handed(out: checked::Bodies, value: checked::ExprId) checked::Adjustment {
+    if owns_value(out, value) {
+        return checked::Adjustment.Take
+    }
+    return checked::Adjustment.Pass
 }
 
 /// A point with no actions whose path adds nothing is not recorded at the
@@ -408,9 +431,22 @@ fn (s: mut Seal)->destination(
                     role: checked::BoundaryRole.Store,
                     input: from,
                     destination: checked::Destination.Place{ site: id },
+                    adjustment: handed(out, row.assign.value),
                     ..
                 },
             )
+            // The local's old value is dropped, where it still holds one,
+            // before the new one is installed.
+            if drops(out.local_run(s.locals)[usize(local)]) {
+                let target = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
+                let drop = checked::Action{
+                    target: target,
+                    kind: checked::ActionKind.Drop,
+                    guard: checked::Guard.Live,
+                }
+                s.point(mut out, site, checked::PointRole.BeforeReplace, 0, [drop], s.tail)
+                s.install(mut out, site, local, owns_value(out, row.assign.value))
+            }
         }
         _ => panic("a destination outside an assignment")
     }
@@ -448,8 +484,9 @@ fn (s: mut Seal)->end_statement(
                 checked::Extent.Scope,
             )
             if drops(out.local_run(s.locals)[usize(binding)]) {
-                // Only a value-owning initializer (here, a fresh record) sets the flag.
-                s.install(mut out, id, binding, true)
+                // Only a value-owning initializer sets the flag.
+                let value: ?checked::ExprId = row.value
+                s.install(mut out, id, binding, value != null && owns_value(out, value))
                 s->owns(mut out, binding)
             }
         }
@@ -461,6 +498,7 @@ fn (s: mut Seal)->end_statement(
                         role: checked::BoundaryRole.Returned,
                         input: input,
                         destination: checked::Destination.Mode{ mode: checked::Mode.Value },
+                        adjustment: handed(out, row.value),
                         ..
                     },
                 )
@@ -485,18 +523,44 @@ fn (w: mut SealWork)->operand(id: checked::OccId, operand: checked::ExprId) {
     w.frames->push(SealFrame.Expr{ expr: operand })
 }
 
-/// Every operand this checker publishes is a plain scalar or a fresh empty
-/// record: reading one borrows no owner and leaves the path unchanged.
+/// Every operand this checker publishes is a plain scalar, a fresh empty
+/// record or a local's value: reading one in place borrows it, and a record
+/// read as a view leaves the path unchanged. A move out of a local clears
+/// its flag where it is taken.
 fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: checked::ExprId) {
     let node: checked::Expr = out.expr(expr)
+    // A local's value that isn't plain data is read as a view of it.
+    var mode = checked::Mode.Value
+    match node.kind {
+        checked::ExprKind.Local => {
+            if node.type.named_index() != null {
+                mode = checked::Mode.ReadView
+            }
+        }
+        _ => {}
+    }
     let id: checked::OccId = s->open(
         mut out,
         checked::Role.Expression,
-        checked::ValueType{ source: node.type, .. },
+        checked::ValueType{ source: node.type, mode: mode },
     )
     match node.kind {
         checked::ExprKind.Local => {
             out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: node.kind.local })
+            s->close(mut out, id)
+        }
+        checked::ExprKind.Moved => {
+            let binding: u32 = node.kind.local
+            if drops(out.local_run(s.locals)[usize(binding)]) {
+                let clear = checked::Action{
+                    target: checked::Target.Binding{
+                        binding: checked::BindingId{ index: binding },
+                    },
+                    kind: checked::ActionKind.ClearLive,
+                    ..
+                }
+                s.point(mut out, id, checked::PointRole.Take, 0, [clear], s.tail)
+            }
             s->close(mut out, id)
         }
         checked::ExprKind.Binary => {

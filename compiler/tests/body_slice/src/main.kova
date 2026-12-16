@@ -199,15 +199,20 @@ fn one(
                 let spelled: String = src.spelling(d.value.name.spelling)
                 for k, type_name in decls.types {
                     if type_name == spelled {
-                        // A refused check has no image; its type word reaches no output.
                         let prefix: u32
                         if plan_inputs != null {
                             prefix = plan_inputs.image.prefix_types
                         } else {
-                            prefix = 0
+                            prefix = refused_prefix(file, src, decls)
                         }
                         let ty = checked::Type.of_named(prefix + u32(k))
-                        held->push(checker::HeldType{ name: d.value.name.spelling, type: ty })
+                        held->push(
+                            checker::HeldType{
+                                name: d.value.name.spelling,
+                                type: ty,
+                                ownership: ownership(file, src, d.value),
+                            },
+                        )
                     }
                 }
             }
@@ -383,12 +388,19 @@ fn one(
                         "${dir} check ${check}: ${f.name} published erred, ${body.locals.count} locals, no facts, not lowered\n",
                         io,
                     )
+                } else if core_rows == null {
+                    try stdout::print(
+                        "${dir} check ${check}: ${f.name} published with facts; its row is skipped: a refused build writes no checked image\n",
+                        io,
+                    )
                 }
             }
             _ => {}
         }
     }
-    if erred || check != 0 {
+    // A refused build whose errors are all outside the slice publishes no
+    // erred body; its first check still has no image.
+    if erred || check != 0 || core_rows == null {
         if diagnostics.items.len() != 0 {
             var rendered = ""
             let sources: [_]diag::Source = [own src]
@@ -397,7 +409,7 @@ fn one(
         }
         return failures
     }
-    if plan_inputs == null || core_rows == null {
+    if plan_inputs == null {
         panic("an accepted check has a checked image")
     }
     if receipt {
@@ -426,6 +438,68 @@ fn join(parts: []String) String {
         out->append(p)
     }
     return out
+}
+
+/// A refused check has no image to give the installed prefix's type count:
+/// the recorded signature of a function declared on a record's value gives
+/// the record's type, and so the count before the file's types. Zero when no
+/// such function names one, where the type words reach no output.
+fn refused_prefix(file: ast::File, src: diag::Source, decls: seam::Declarations) u32 {
+    for d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                let owner: ?ast::Name = d.value.owner
+                if owner == null || !d.value.on_value {
+                    continue
+                }
+                let sig: ?seam::SignatureRow = signature(decls, d.value.name.start)
+                if sig == null || sig.params.len() == 0 {
+                    continue
+                }
+                let index: ?u32 = sig.params[0].type.base().named_index()
+                for k, type_name in decls.types {
+                    if (
+                        index != null
+                        && type_name == src.spelling(owner.spelling)
+                        && index >= u32(k)
+                    ) {
+                        return index - u32(k)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return 0
+}
+
+/// What a value of the record `s` is, as declaration collection would say:
+/// a record with no fields that implements `std::Cleanup` alone is held only
+/// for its drop, unless a function the file declares on its value, other
+/// than its `cleanup`, reads it; then it moves and has no copy. Any other record is left as held only,
+/// which the checker takes no further than a `hold`.
+fn ownership(file: ast::File, src: diag::Source, s: ast::Struct) checker::Ownership {
+    if s.fields.len() != 0 || s.implements_.len() != 1 || s.implements_[0].text != "std::Cleanup" {
+        return checker::Ownership.HeldOnly
+    }
+    let name: String = src.spelling(s.name.spelling)
+    for d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                let owner: ?ast::Name = d.value.owner
+                if (
+                    owner != null
+                    && d.value.on_value
+                    && src.spelling(d.value.name.spelling) != "cleanup"
+                    && src.spelling(owner.spelling) == name
+                ) {
+                    return checker::Ownership.Owner
+                }
+            }
+            _ => {}
+        }
+    }
+    return checker::Ownership.HeldOnly
 }
 
 fn skip_reasons(fns: []Checked) String {
