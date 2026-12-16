@@ -1,0 +1,91 @@
+import std
+import std::os
+
+// Provisional: a native directory kept open so an operation on a child is
+// relative to this inode even if its path has been renamed or replaced.
+pub struct Dir implements std::Cleanup {
+    fd: i32,
+    world: Ptr<u8>,
+}
+
+// Opens a root directory, following links. A simulated world returns `Other`.
+pub fn Dir.open(path: String, io: std::Io) Dir!std::IoError {
+    return Dir{ fd: try open_entry(-1, path, true, io), world: io.world() }
+}
+
+// Opens one child directory, without following a link at `name`. Child names
+// cannot be empty, contain a slash or be `..`.
+pub fn (dir: Dir).open_dir(name: String, io: std::Io) Dir!std::IoError {
+    os::same_world(dir.world, io.world())
+    return Dir{ fd: try open_entry(dir.fd, name, true, io), world: io.world() }
+}
+
+// Opens one regular file without following a link at `name`.
+pub fn (dir: Dir).open_reader(name: String, io: std::Io) FileReader!std::IoError {
+    os::same_world(dir.world, io.world())
+    return FileReader{
+        fd: try open_entry(dir.fd, name, false, io),
+        read_kind: 0,
+        world: io.world(),
+    }
+}
+
+fn open_entry(parent: i32, name: String, directory: bool, io: std::Io) i32!std::IoError {
+    try stopped(io)
+    let fd: i32 = os::open_entry(io.world(), io.stop(), parent, name, directory)
+    if fd < 0 {
+        try std::IoError.of(u8(-fd))
+    }
+    return fd
+}
+
+fn (dir: mut Dir)->cleanup() {
+    os::close(dir.world, dir.fd)
+}
+
+// Provisional: shared readers overlap; an exclusive lock conflicts with both modes.
+pub enum LockMode implements std::Equality {
+    Shared,
+    Exclusive,
+}
+
+// Opens and locks the existing file or directory at `name` without following a
+// link. Use `.` to lock this directory. Like `Lock.open`, a zero deadline tries once.
+pub fn (dir: Dir).open_lock(name: String, mode: LockMode, io: std::Io) Lock!std::IoError {
+    return try dir.lock_entry(name, mode == LockMode.Shared, false, io)
+}
+
+// Opens or creates a lock file without truncating it or following a link, then
+// locks it exclusively. Releasing the lock does not remove the name.
+pub fn (dir: Dir).create_lock(name: String, io: std::Io) Lock!std::IoError {
+    return try dir.lock_entry(name, false, true, io)
+}
+
+fn (dir: Dir).lock_entry(name: String, shared: bool, create: bool, io: std::Io) Lock!std::IoError {
+    os::same_world(dir.world, io.world())
+    var fd: i32 = 0
+    try std::IoError.of(os::lock_entry(dir.world, io.stop(), dir.fd, name, shared, create, mut fd))
+    return Lock{ fd: fd, world: io.world() }
+}
+
+// Provisional: adds a second name for the source inode, including for a
+// symbolic link itself. Neither directory is looked up again. The destination
+// must be unoccupied and on the same filesystem; it is not replaced, even if it
+// already aliases the source.
+pub fn (dir: Dir).hard_link(name: String, dest: Dir, new_name: String, io: std::Io) !std::IoError {
+    os::same_world(dir.world, io.world())
+    os::same_world(dest.world, io.world())
+    try stopped(io)
+    try std::IoError.of(os::link_entry(dir.fd, name, dest.fd, new_name))
+}
+
+// Provisional: atomically moves one staged entry to an unoccupied name, without
+// following links at either name. On collision both entries are left alone.
+// Stage in a separate directory on the destination's filesystem. Aliases of the
+// destination directory are refused, as are filesystems without atomic no-replace moves.
+pub fn (dir: Dir).publish(name: String, dest: Dir, new_name: String, io: std::Io) !std::IoError {
+    os::same_world(dir.world, io.world())
+    os::same_world(dest.world, io.world())
+    try stopped(io)
+    try std::IoError.of(os::move_entry(dir.fd, name, dest.fd, new_name))
+}

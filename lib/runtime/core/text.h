@@ -279,6 +279,9 @@ KOVA_FN const char *kova_failure_text(uint8_t code) {
         [17] = "no program of that name is on the PATH",
         [18] = "longer than the limit of the read",
         [19] = "unexpected end of file or stream",
+        [20] = "the entries are on different filesystems: use the same filesystem",
+        [21] = "the staging and destination directories are the same: stage in a separate directory",
+        [22] = "stage on a filesystem that supports atomic no-replace moves; don't publish into the source",
     };
     const char *w = code < sizeof words / sizeof *words ? words[code] : NULL;
     return w != NULL ? w : "the system call failed";

@@ -39,6 +39,7 @@ int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
 // No flag marks a mapping as a stack.
 #define KOVA_SYS_MAP_STACK 0
 #define KOVA_SYS_STAT_MTIME st_mtimespec
+#define KOVA_SYS_STAT_CTIME st_ctimespec
 #define KOVA_SYS_STAT(path, st) kova_sys_stat(path, st)
 #define KOVA_SYS_REALPATH(path) kova_sys_realpath(path)
 #define KOVA_SYS_CHMOD(path, mode) kova_sys_chmod(path, mode)
@@ -48,6 +49,8 @@ int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
 #define KOVA_SYS_SYMLINK(target, path) kova_sys_symlink(target, path)
 #define KOVA_SYS_UNLINK(path) kova_sys_unlink(path)
 #define KOVA_SYS_RENAME(from, to) kova_sys_rename(from, to)
+#define KOVA_SYS_RENAME_NOREPLACE(from_dir, from, to_dir, to) \
+    renameatx_np(from_dir, from, to_dir, to, RENAME_EXCL)
 // macOS's `SIGSTKSZ`: a handler's frames there are larger than Linux's.
 #define KOVA_SYS_ALT_STACK ((size_t)1 << 17)
 #define KOVA_SYS_SIGNALS_IGNORED SIGCHLD, SIGCONT, SIGURG, SIGWINCH, SIGIO, SIGINFO

@@ -1,0 +1,109 @@
+import std
+import std::fs
+import std::testing
+
+fn create(path: String, text: String, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    try file->write(text, io)
+}
+
+fn contents(path: String, io: std::Io) String!std::IoError {
+    var file = try fs::FileReader.open(path, io)
+    return try file->read_all(16, io)
+}
+
+fn contender(
+    source: String,
+    target: String,
+    ready: own std::Sender<u8>,
+    start: own std::Receiver<u8>,
+    io: std::Io,
+) !std::IoError {
+    let from = try fs::Dir.open(source, io)
+    let dest = try fs::Dir.open(target, io)
+    if ready.send(1, io).error != null {
+        return std::IoError.Cancelled
+    }
+    // Closing the sender releases both contenders once their directories are open.
+    testing::expect(start.receive(io) == null)
+    let failure: ?std::IoError = from.publish("payload", dest, "published", io).error
+    if failure != null && failure != std::IoError.AlreadyExists {
+        return failure
+    }
+}
+
+test "one publisher wins and the losing staged file remains" (io: std::Io) {
+    let tmp: String = try fs::mkdtemp(io)
+    let a = "${tmp}/a"
+    let b = "${tmp}/b"
+    try fs::mkdir(a, io)
+    try fs::mkdir(b, io)
+    try create("${a}/payload", "first", io)
+    try create("${b}/payload", "second", io)
+    let ready = std::Channel<u8>.new(0)
+    let start = std::Channel<u8>.new(0)
+    let ready2: std::Sender<u8> = ready.sender.clone()
+    let start2: std::Receiver<u8> = start.receiver.clone()
+    taskgroup (io) {
+        try spawn contender(a, tmp, own ready.sender, own start.receiver, io)
+        try spawn contender(b, tmp, own ready2, own start2, io)
+        testing::expect(ready.receiver.receive(io) != null)
+        testing::expect(ready.receiver.receive(io) != null)
+        (own start.sender).close()
+    }
+    let a_gone: bool = try fs::stat("${a}/payload", io) == null
+    let b_gone: bool = try fs::stat("${b}/payload", io) == null
+    testing::expect(a_gone != b_gone)
+    let published: String = try contents("${tmp}/published", io)
+    if a_gone {
+        testing::expect(published == "first")
+        testing::expect(try contents("${b}/payload", io) == "second")
+    } else {
+        testing::expect(published == "second")
+        testing::expect(try contents("${a}/payload", io) == "first")
+    }
+    try fs::remove_tree(tmp, io)
+}
+
+test "a collision leaves a symlink and file untouched and allows rollback" (io: std::Io) {
+    let tmp: String = try fs::mkdtemp(io)
+    try fs::mkdir("${tmp}/staged", io)
+    try fs::mkdir("${tmp}/out", io)
+    let stage = try fs::Dir.open("${tmp}/staged", io)
+    let dest = try fs::Dir.open("${tmp}/out", io)
+    try fs::rename("${tmp}/out", "${tmp}/moved", io)
+    try fs::mkdir("${tmp}/out", io)
+    try create("${tmp}/staged/first", "first", io)
+    try create("${tmp}/staged/second", "second", io)
+    try create("${tmp}/moved/kept", "mine", io)
+    try fs::symlink("missing", "${tmp}/moved/occupied", io)
+    try stage.publish("first", dest, "first", io)
+    testing::expect(try fs::stat("${tmp}/out/first", io) == null)
+    testing::expect(stage.publish("second", dest, "kept", io).error == std::IoError.AlreadyExists)
+    testing::expect(
+        stage.publish("second", dest, "occupied", io).error == std::IoError.AlreadyExists,
+    )
+    testing::expect(try fs::readlink("${tmp}/moved/occupied", io) == "missing")
+    testing::expect(try contents("${tmp}/moved/kept", io) == "mine")
+    testing::expect(try contents("${tmp}/staged/second", io) == "second")
+    try dest.publish("first", stage, "first", io)
+    testing::expect(try contents("${tmp}/staged/first", io) == "first")
+    testing::expect(try fs::stat("${tmp}/moved/first", io) == null)
+    try fs::remove_tree(tmp, io)
+}
+
+test "publishing refuses two handles to the same directory" (io: std::Io) {
+    let tmp: String = try fs::mkdtemp(io)
+    try create("${tmp}/payload", "staged", io)
+    let stage = try fs::Dir.open(tmp, io)
+    let dest: fs::Dir = try stage.open_dir(".", io)
+    testing::expect(
+        stage.publish("payload", dest, "Payload", io).error == std::IoError.SameDirectory,
+    )
+    // A path lookup can't tell which spelling survived on a case-insensitive disk.
+    let entries: List<fs::DirEntry> = try fs::readdir(tmp, io) ?? List<fs::DirEntry>.new()
+    testing::expect(entries.len() == 1)
+    testing::expect(entries[0].name == "payload")
+    testing::expect(try contents("${tmp}/payload", io) == "staged")
+    try fs::remove_tree(tmp, io)
+}

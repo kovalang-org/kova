@@ -1,6 +1,9 @@
 // A whole read saw a byte past its limit (`std::IoError.of`).
 #define KOVA_READ_TOO_LARGE 18
 #define KOVA_UNEXPECTED_EOF 19
+#define KOVA_CROSS_DEVICE 20
+#define KOVA_SAME_DIRECTORY 21
+#define KOVA_ATOMIC_MOVE_UNAVAILABLE 22
 
 // The reasons `std::IoError.Cancelled` and `TimedOut` give, as `std::os`'s `stopped` gives
 // them (`IoError.of`).
@@ -123,6 +126,7 @@ KOVA_FN int kova_fd_above_stdio(int fd) {
 // as it is read may show none (Linux's `/proc/kmsg`, a tracing `trace_pipe`).
 #define KOVA_OPEN_LOCK 6
 #define KOVA_READ_ALL_INITIAL_CAP 4096
+enum { KOVA_OPEN_DIR = 7, KOVA_OPEN_ENTRY_READER, KOVA_OPEN_ENTRY_LOCK, KOVA_OPEN_CREATE_LOCK };
 enum { KOVA_READ_UNCLASSIFIED, KOVA_READ_REGULAR, KOVA_READ_SMALL_REGULAR };
 struct kova_open_result {
     int32_t fd;
@@ -135,6 +139,8 @@ struct kova_open_job {
     uint8_t how;
     mode_t mode;
     struct kova_open_result result;
+    int parent;
+    bool close_parent;
 };
 
 static struct kova_open_result kova_open_path(const char *path, uint8_t how, mode_t permissions) {
@@ -179,29 +185,102 @@ static struct kova_open_result kova_open_path(const char *path, uint8_t how, mod
     return result;
 }
 
+// The anchored operations take one entry name only. In particular, an absolute
+// path or a trailing slash must not bypass the anchor or the final no-follow.
+static bool kova_entry_name(kova_string name) {
+    return name.len != 0 && memchr(name.ptr, '/', name.len) == NULL &&
+           memchr(name.ptr, 0, name.len) == NULL &&
+           !(name.len == 2 && memcmp(name.ptr, "..", 2) == 0);
+}
+
+// Both names share one allocation for the duration of a non-detaching disk call.
+static char *kova_entry_pair(kova_string from, kova_string to, const char **target, const char *at) {
+    if (!kova_entry_name(from) || !kova_entry_name(to)) return NULL;
+    char *names = kova_alloc(from.len + to.len + 2, at);
+    memcpy(names, from.ptr, from.len);
+    names[from.len] = 0;
+    char *end = names + from.len + 1;
+    memcpy(end, to.ptr, to.len);
+    end[to.len] = 0;
+    *target = end;
+    return names;
+}
+
+static struct kova_open_result kova_open_entry(int parent, const char *name, uint8_t how) {
+    const bool dir = how == KOVA_OPEN_DIR;
+    const bool create = how == KOVA_OPEN_CREATE_LOCK;
+    const int flags = O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (parent == AT_FDCWD ? 0 : O_NOFOLLOW) |
+                      (dir ? O_DIRECTORY : 0) | (create ? O_RDWR | O_CREAT : O_RDONLY);
+    int fd;
+    do fd = kova_disk_openat(parent, name, flags, 0666);
+    while (fd < 0 && errno == EINTR);
+    fd = kova_fd_move_above_stdio(fd, true);
+    if (fd < 0) return (struct kova_open_result){.fd = -(int32_t)kova_os_failure(errno)};
+    if (dir) return (struct kova_open_result){.fd = fd};
+
+    struct stat st;
+    int r;
+    do r = kova_disk_fstat(fd, &st);
+    while (r < 0 && errno == EINTR);
+    const bool reader = how == KOVA_OPEN_ENTRY_READER;
+    if (r < 0 || !(S_ISREG(st.st_mode) || (S_ISDIR(st.st_mode) && !reader && !create))) {
+        const uint8_t failure = r < 0 ? kova_os_failure(errno) : S_ISDIR(st.st_mode) ? 8 : 4;
+        kova_disk_close(fd);
+        return (struct kova_open_result){.fd = -(int32_t)failure};
+    }
+    return (struct kova_open_result){.fd = fd, .dev = (uint64_t)st.st_dev, .ino = (uint64_t)st.st_ino};
+}
+
+// A stopped caller can drop its Dir before the open returns. Only detach when
+// the job has its own reference to the directory, not the caller's fd number.
+static int kova_open_parent(int parent, const struct kova_stop *stop, bool *close_parent) {
+    *close_parent = parent != AT_FDCWD && stop != NULL;
+    return *close_parent ? fcntl(parent, F_DUPFD_CLOEXEC, 3) : parent;
+}
+
 static void kova_open_run(void *data) {
     struct kova_open_job *job = data;
-    job->result = kova_open_path((const char *)(job + 1), job->how, job->mode);
+    const char *name = (const char *)(job + 1);
+    job->result = job->how >= KOVA_OPEN_DIR ? kova_open_entry(job->parent, name, job->how)
+                                           : kova_open_path(name, job->how, job->mode);
 }
 
 static void kova_open_discard(void *data) {
     struct kova_open_job *job = data;
     if (job->result.fd >= 0) kova_disk_close(job->result.fd);
+    if (job->close_parent) kova_disk_close(job->parent);
     free(job);
 }
 
-KOVA_RT int32_t kova_native_os_open(void *stop, const kova_string *path, uint8_t how, uint32_t mode, uint8_t *read_kind, const char *at) {
-    *read_kind = KOVA_READ_UNCLASSIFIED;
-    struct kova_open_job *job = kova_disk_path(sizeof *job, *path, at);
-    if (job == NULL) return -4;
+static struct kova_open_result kova_open_until(const struct kova_stop *stop, kova_string path, int parent, uint8_t how, mode_t mode, const char *at) {
+    struct kova_open_job *job = kova_disk_path(sizeof *job, path, at);
+    if (job == NULL) return (struct kova_open_result){.fd = -4};
     *job = (struct kova_open_job){.work = {.run = kova_open_run, .discard = kova_open_discard},
-                                 .how = how, .mode = (mode_t)mode, .result.fd = -1};
+                                 .how = how, .mode = mode, .result.fd = -1};
+    job->parent = kova_open_parent(parent, stop, &job->close_parent);
+    if (job->close_parent && job->parent < 0) {
+        const uint8_t failure = kova_os_failure(errno);
+        free(job);
+        return (struct kova_open_result){.fd = -(int32_t)failure};
+    }
     const uint8_t stopped = kova_disk_until(&job->work, stop, at);
-    if (stopped != 0) return -(int32_t)stopped;
+    if (stopped != 0) return (struct kova_open_result){.fd = -(int32_t)stopped};
     const struct kova_open_result result = job->result;
-    free(job);
+    job->result.fd = -1;
+    kova_open_discard(job);
+    return result;
+}
+
+KOVA_RT int32_t kova_native_os_open(void *stop, const kova_string *path, uint8_t how, uint32_t mode, uint8_t *read_kind, const char *at) {
+    const struct kova_open_result result = kova_open_until(stop, *path, AT_FDCWD, how, (mode_t)mode, at);
     *read_kind = result.read_kind;
     return result.fd;
+}
+
+KOVA_RT int32_t kova_native_os_open_entry(void *world, void *stop, int32_t parent, const kova_string *name, bool dir, const char *at) {
+    if (world != NULL || (parent >= 0 && !kova_entry_name(*name))) return -4;
+    return kova_open_until(stop, *name, parent < 0 ? AT_FDCWD : parent,
+                           dir ? KOVA_OPEN_DIR : KOVA_OPEN_ENTRY_READER, 0, at).fd;
 }
 
 // `os::cwd(mut text)`: the working directory into `*out`, an owned string, and 0, or the
@@ -291,6 +370,36 @@ KOVA_FN uint8_t kova_file_stat(int32_t fd, uint8_t *kind, uint64_t *size, uint32
     if (r < 0) return kova_os_failure(errno);
     kova_stat_fields(&st, kind, size, mode, seconds, nanos);
     return 0;
+}
+
+// A single descriptor observation, including the identity and both change times.
+KOVA_RT uint8_t kova_os_file_snapshot(void *world, int32_t fd, uint64_t *dev, uint64_t *ino, uint64_t *size,
+                                      int64_t *mtime, uint32_t *mnanos, int64_t *ctime, uint32_t *cnanos, const char *at) {
+    (void)at;
+    if (world != NULL) return 4;
+    struct stat st;
+    int r;
+    do r = kova_disk_fstat(fd, &st);
+    while (r < 0 && errno == EINTR);
+    if (r < 0) return kova_os_failure(errno);
+    *dev = (uint64_t)st.st_dev;
+    *ino = (uint64_t)st.st_ino;
+    *size = (uint64_t)st.st_size;
+    *mtime = (int64_t)st.KOVA_SYS_STAT_MTIME.tv_sec;
+    *mnanos = (uint32_t)st.KOVA_SYS_STAT_MTIME.tv_nsec;
+    *ctime = (int64_t)st.KOVA_SYS_STAT_CTIME.tv_sec;
+    *cnanos = (uint32_t)st.KOVA_SYS_STAT_CTIME.tv_nsec;
+    return 0;
+}
+
+KOVA_RT uint8_t kova_os_file_touch_atime(void *world, int32_t fd, const char *at) {
+    (void)at;
+    if (world != NULL) return 4;
+    const struct timespec times[2] = {{.tv_nsec = UTIME_NOW}, {.tv_nsec = UTIME_OMIT}};
+    int r;
+    do r = kova_disk_futimens(fd, times);
+    while (r < 0 && errno == EINTR);
+    return r == 0 ? 0 : kova_os_failure(errno);
 }
 
 // A name in a directory being listed, and its kind.
@@ -629,6 +738,47 @@ KOVA_RT uint8_t kova_native_os_remove_tree(const kova_string *path, const char *
     free(p);
     if (e == 0 || e == ENOTDIR) return 0;
     return e == EEXIST ? 16 : kova_os_failure(e);
+}
+
+// Both operations borrow the two anchors through the system call. Never
+// abandon a mutation in flight: the caller must know whether it took effect.
+static uint8_t kova_publish_entry(int32_t from_dir, kova_string from, int32_t to_dir,
+                                   kova_string to, bool move, const char *at) {
+    const char *target;
+    char *source = kova_entry_pair(from, to, &target, at);
+    if (source == NULL) return 4;
+    const int r = move ? kova_disk_rename_noreplace(from_dir, source, to_dir, target)
+                       : kova_disk_linkat(from_dir, source, to_dir, target, 0);
+    const int e = errno;
+    free(source);
+    if (r == 0) return 0;
+    if (e == EXDEV) return KOVA_CROSS_DEVICE;
+    // Linux can use EINVAL for an unsupported flag or a move into the source tree.
+    if (move && (e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP || e == EINVAL))
+        return KOVA_ATOMIC_MOVE_UNAVAILABLE;
+    return kova_os_failure(e);
+}
+
+// `linkat` with no follow flag aliases even a dangling symbolic link itself.
+KOVA_RT uint8_t kova_native_os_link_entry(int32_t from_dir, const kova_string *from,
+                                         int32_t to_dir, const kova_string *to, const char *at) {
+    return kova_publish_entry(from_dir, *from, to_dir, *to, false, at);
+}
+
+KOVA_RT uint8_t kova_native_os_move_entry(int32_t from_dir, const kova_string *from,
+                                         int32_t to_dir, const kova_string *to, const char *at) {
+    // macOS can allow a case-only rename with RENAME_EXCL in the same directory.
+    // Compare the held inodes: different descriptors or paths can alias one directory.
+    struct stat src, dst;
+    int r;
+    do r = kova_disk_fstat(from_dir, &src);
+    while (r < 0 && errno == EINTR);
+    if (r < 0) return kova_os_failure(errno);
+    do r = kova_disk_fstat(to_dir, &dst);
+    while (r < 0 && errno == EINTR);
+    if (r < 0) return kova_os_failure(errno);
+    if (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino) return KOVA_SAME_DIRECTORY;
+    return kova_publish_entry(from_dir, *from, to_dir, *to, true, at);
 }
 
 // `os::rename(from, to)`: POSIX's `rename`, which replaces a file or an empty directory at

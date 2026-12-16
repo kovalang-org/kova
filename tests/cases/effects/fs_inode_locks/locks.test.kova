@@ -1,0 +1,96 @@
+import std
+import std::fs
+import std::testing
+import std::time
+
+fn shared_probe(path: String, io: std::Io) !std::IoError {
+    let dir = try fs::Dir.open(path, io)
+    hold try dir.open_lock(".", fs::LockMode.Shared, io.within(0s)) {
+        testing::expect(
+            dir.open_lock(".", fs::LockMode.Exclusive, io.within(0s)).error
+            == std::IoError.TimedOut,
+        )
+    }
+}
+
+fn leave_on_error(dir: fs::Dir, io: std::Io) !std::IoError {
+    hold try dir.open_lock(".", fs::LockMode.Exclusive, io) {
+        return std::IoError.Device
+    }
+}
+
+fn wait_for_stop(path: String, io: std::Io) !std::IoError {
+    let dir = try fs::Dir.open(path, io)
+    let stop = std::Stop.new()
+    taskgroup (io) {
+        try spawn request_stop(stop, io)
+        testing::expect(
+            dir.open_lock(".", fs::LockMode.Shared, io.until(stop)).error == std::IoError.Cancelled,
+        )
+    }
+}
+
+fn request_stop(stop: std::Stop, io: std::Io) !std::IoError {
+    try time::sleep(20ms, io)
+    stop.request()
+}
+
+test "shared pins overlap and conflict by directory inode after a rename" (io: std::Io) {
+    let tmp: String = try fs::mkdtemp(io)
+    let path = "${tmp}/live"
+    let moved = "${tmp}/moved"
+    try fs::mkdir(path, io)
+    let dir = try fs::Dir.open(path, io)
+    hold try dir.open_lock(".", fs::LockMode.Shared, io) {
+        try fs::rename(path, moved, io)
+        try fs::mkdir(path, io)
+        let replacement = try fs::Dir.open(path, io)
+        testing::expect(
+            replacement.open_lock(".", fs::LockMode.Exclusive, io.within(0s)).error == null,
+        )
+        taskgroup (io) {
+            try spawn shared_probe(moved, io)
+        }
+        testing::expect(
+            dir.open_lock(".", fs::LockMode.Exclusive, io.within(0s)).error
+            == std::IoError.TimedOut,
+        )
+    }
+    hold try dir.open_lock(".", fs::LockMode.Exclusive, io) {
+        taskgroup (io) {
+            try spawn wait_for_stop(moved, io)
+        }
+        testing::expect(
+            dir.open_lock(".", fs::LockMode.Shared, io.within(0s)).error == std::IoError.TimedOut,
+        )
+    }
+    testing::expect(leave_on_error(dir, io).error == std::IoError.Device)
+    testing::expect(dir.open_lock(".", fs::LockMode.Exclusive, io.within(0s)).error == null)
+    try fs::remove_tree(tmp, io)
+}
+
+test "relative opens stay anchored and refuse symbolic links" (io: std::Io) {
+    let tmp: String = try fs::mkdtemp(io)
+    try fs::mkdir("${tmp}/live", io)
+    let root = try fs::Dir.open(tmp, io)
+    let dir: fs::Dir = try root.open_dir("live", io)
+    try fs::rename("${tmp}/live", "${tmp}/moved", io)
+    try fs::symlink("moved", "${tmp}/live", io)
+    testing::expect(root.open_lock("live", fs::LockMode.Shared, io).error != null)
+    let refused: fs::Dir!std::IoError = root.open_dir("live", io)
+    testing::expect(refused.error != null)
+    testing::expect(dir.open_lock("gate", fs::LockMode.Shared, io).error == std::IoError.NotFound)
+    hold try dir.create_lock("gate", io) {
+        let alias = try fs::Dir.open("${tmp}/moved", io)
+        testing::expect(
+            alias.open_lock("gate", fs::LockMode.Shared, io.within(0s)).error
+            == std::IoError.TimedOut,
+        )
+    }
+    let gate: fs::FileReader = try dir.open_reader("gate", io)
+    testing::expect((try gate.stat(io)).size == 0)
+    try fs::symlink("gate", "${tmp}/moved/link", io)
+    let linked: fs::FileReader!std::IoError = dir.open_reader("link", io)
+    testing::expect(linked.error != null)
+    try fs::remove_tree(tmp, io)
+}

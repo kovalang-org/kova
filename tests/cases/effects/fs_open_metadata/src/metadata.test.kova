@@ -1,0 +1,86 @@
+import c
+import std
+import std::fs
+import std::ptr
+import std::testing
+
+fn c_path(p: String) ptr::CString {
+    let path: ?ptr::CString = ptr::CString.from(p.clone())
+    if path == null {
+        panic("unexpected NUL in fixture path")
+    }
+    return path
+}
+
+fn create(p: String, text: String, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try file->write(text, io)
+}
+
+fn stamp_ns(t: std::Timestamp) i64 {
+    return t.unix_seconds() * 1000000000 + t.subsecond() / 1ns
+}
+
+#c(thread_bound)
+test "metadata and access time stay with the opened inode" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let name = "${root}/data"
+    let moved = "${root}/held"
+    let dir = try fs::Dir.open(root, io)
+    try create(name, "held", io)
+    let file: fs::FileReader = try dir.open_reader("data", io)
+    let started: fs::FileSnapshot = try file.snapshot(io)
+    try fs::rename(name, moved, io)
+    try create(name, "replacement", io)
+    let old_path: ptr::CString = c_path(moved)
+    let new_path: ptr::CString = c_path(name)
+    testing::expect(c::set_old_atime(old_path) == 0 && c::set_old_atime(new_path) == 0)
+    let old_atime: i64 = c::atime_ns(old_path)
+    let new_atime: i64 = c::atime_ns(new_path)
+    testing::expect(old_atime > 0 && new_atime == old_atime)
+    let replacement = try fs::FileReader.open(name, io)
+    let before: fs::FileSnapshot = try file.snapshot(io)
+    let untouched: fs::FileSnapshot = try replacement.snapshot(io)
+    testing::expect(before.identity == started.identity && before.identity != untouched.identity)
+    testing::expect(before.size == 4 && untouched.size == 11)
+    try file.touch_atime(io)
+    let after: fs::FileSnapshot = try file.snapshot(io)
+    testing::expect(after.identity == before.identity && after.mtime == before.mtime)
+    testing::expect(c::atime_ns(old_path) > old_atime && c::atime_ns(new_path) == new_atime)
+    testing::expect((try replacement.snapshot(io)) == untouched)
+    testing::expect(
+        c::matches(
+            old_path,
+            after.identity.device,
+            after.identity.inode,
+            after.size,
+            stamp_ns(after.mtime),
+            stamp_ns(after.ctime),
+        )
+        == 1,
+    )
+    try fs::remove_tree(root, io)
+}
+
+fn stopped_touch(p: String, io: std::Io) !std::IoError {
+    let file = try fs::FileReader.open(p, io)
+    let stop = std::Stop.new()
+    stop.request()
+    try file.touch_atime(io.until(stop))
+}
+
+#c(thread_bound)
+test "a stopped touch leaves the access time and releases the scoped reader" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let p = "${root}/file"
+    try create(p, "data", io)
+    let path: ptr::CString = c_path(p)
+    testing::expect(c::set_old_atime(path) == 0)
+    let atime: i64 = c::atime_ns(path)
+    let fd: i32 = c::first_free_fd()
+    testing::expect(fd >= 0)
+    testing::expect(stopped_touch(p, io).error == std::IoError.Cancelled)
+    testing::expect(c::first_free_fd() == fd)
+    testing::expect(c::atime_ns(path) == atime)
+    try fs::remove_tree(root, io)
+}

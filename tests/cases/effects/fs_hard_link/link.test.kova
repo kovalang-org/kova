@@ -1,0 +1,69 @@
+import std
+import std::fs
+import std::testing
+
+fn create(path: String, text: String, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    try file->write(text, io)
+}
+
+fn contents(path: String, io: std::Io) String!std::IoError {
+    var file = try fs::FileReader.open(path, io)
+    return try file->read_all(16, io)
+}
+
+test "a hard link aliases the inode through both open directory anchors" (io: std::Io) {
+    let tmp: String = try fs::mkdtemp(io)
+    let left = "${tmp}/left"
+    let right = "${tmp}/right"
+    try fs::mkdir(left, io)
+    try fs::mkdir(right, io)
+    try create("${left}/object", "original", io)
+    let from = try fs::Dir.open(left, io)
+    let dest = try fs::Dir.open(right, io)
+    try fs::rename(left, "${tmp}/old-left", io)
+    try fs::rename(right, "${tmp}/old-right", io)
+    try fs::mkdir(left, io)
+    try fs::mkdir(right, io)
+    try from.hard_link("object", dest, "alias", io)
+    let original = "${tmp}/old-left/object"
+    let alias = "${tmp}/old-right/alias"
+    testing::expect(try fs::same_file(original, alias, io))
+    testing::expect(try fs::stat("${right}/alias", io) == null)
+    testing::expect(from.hard_link("missing", dest, "unused", io).error == std::IoError.NotFound)
+    try create("${tmp}/old-right/occupied", "kept", io)
+    testing::expect(
+        from.hard_link("object", dest, "occupied", io).error == std::IoError.AlreadyExists,
+    )
+    testing::expect(try contents("${tmp}/old-right/occupied", io) == "kept")
+    let moved = "${tmp}/old-left/moved"
+    try fs::rename(original, moved, io)
+    testing::expect(try contents(alias, io) == "original")
+    try fs::remove(alias, io)
+    testing::expect(try contents(moved, io) == "original")
+    try fs::remove_tree(tmp, io)
+}
+
+test "hard links preserve a dangling symlink and do not replace a destination" (io: std::Io) {
+    let tmp: String = try fs::mkdtemp(io)
+    let dir = try fs::Dir.open(tmp, io)
+    try fs::symlink("missing", "${tmp}/source", io)
+    try fs::symlink("leave-me", "${tmp}/occupied", io)
+    testing::expect(
+        dir.hard_link("source", dir, "occupied", io).error == std::IoError.AlreadyExists,
+    )
+    testing::expect(try fs::readlink("${tmp}/occupied", io) == "leave-me")
+    try dir.hard_link("source", dir, "alias", io)
+    try fs::remove("${tmp}/source", io)
+    testing::expect(try fs::readlink("${tmp}/alias", io) == "missing")
+    // When procfs is mounted, it supplies a file on a different filesystem.
+    // A device node in devfs can be refused before the cross-device check.
+    if try fs::stat("/proc/version", io) != null {
+        let proc = try fs::Dir.open("/proc", io)
+        testing::expect(
+            proc.hard_link("version", dir, "cross-device", io).error == std::IoError.CrossDevice,
+        )
+        testing::expect(try fs::lstat("${tmp}/cross-device", io) == null)
+    }
+    try fs::remove_tree(tmp, io)
+}

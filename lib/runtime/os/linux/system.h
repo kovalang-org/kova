@@ -47,6 +47,7 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, co
 #define KOVA_SYS_MONOTONIC CLOCK_MONOTONIC
 #define KOVA_SYS_MAP_STACK MAP_STACK
 #define KOVA_SYS_STAT_MTIME st_mtim
+#define KOVA_SYS_STAT_CTIME st_ctim
 #define KOVA_SYS_STAT(path, st) kova_disk_stat(path, st)
 #define KOVA_SYS_REALPATH(path) kova_disk_realpath(path, NULL)
 #define KOVA_SYS_CHMOD(path, mode) kova_disk_chmod(path, mode)
@@ -57,6 +58,11 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, co
 #define KOVA_SYS_SYMLINK(target, path) kova_disk_symlink(target, path)
 #define KOVA_SYS_UNLINK(path) kova_disk_unlink(path)
 #define KOVA_SYS_RENAME(from, to) kova_disk_rename(from, to)
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1
+#endif
+#define KOVA_SYS_RENAME_NOREPLACE(from_dir, from, to_dir, to) \
+    ((int)syscall(SYS_renameat2, from_dir, from, to_dir, to, RENAME_NOREPLACE))
 #define KOVA_SYS_ALT_STACK ((size_t)1 << 16)
 #define KOVA_SYS_SIGNALS_IGNORED SIGCHLD, SIGCONT, SIGURG, SIGWINCH
 #define KOVA_SYS_START() ((void)0)

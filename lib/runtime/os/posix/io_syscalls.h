@@ -78,11 +78,18 @@ KOVA_LIBC_3(disk, int, unlinkat, int, const char *, int)
 KOVA_LIBC_2(disk, int, rename, const char *, const char *)
 KOVA_LIBC_4(disk, int, renameat, int, const char *, int, const char *)
 KOVA_LIBC_5(disk, int, linkat, int, const char *, int, const char *, int)
+
+static int rename_noreplace(int from_dir, const char *from, int to_dir, const char *to) {
+    return KOVA_SYS_RENAME_NOREPLACE(from_dir, from, to_dir, to);
+}
+KOVA_LIBC_4(disk, int, rename_noreplace, int, const char *, int, const char *)
+
 KOVA_LIBC_2(disk, int, symlink, const char *, const char *)
 KOVA_LIBC_3(disk, ssize_t, readlink, const char *, char *, size_t)
 KOVA_LIBC_4(disk, ssize_t, readlinkat, int, const char *, char *, size_t)
 KOVA_LIBC_2(disk, int, chmod, const char *, mode_t)
 KOVA_LIBC_2(disk, int, fchmod, int, mode_t)
+KOVA_LIBC_2(disk, int, futimens, int, const struct timespec *)
 KOVA_LIBC_4(disk, int, utimensat, int, const char *, const struct timespec *, int)
 KOVA_LIBC_1(disk, char *, mkdtemp, char *)
 KOVA_LIBC_4(disk, int, faccessat, int, const char *, int, int)

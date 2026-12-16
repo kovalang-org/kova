@@ -119,6 +119,8 @@ KOVA_SYS void *kova_sys_map_zeroed(size_t n);
 // from the working directory, following links. A slash requires a directory even through a
 // link. Linux: the calls. macOS: ask the kernel for the full path, check stat's result,
 // and check a slashed path before changing metadata or resolving its full path.
+// `KOVA_SYS_RENAME_NOREPLACE(from_dir, from, to_dir, to)`: the native atomic exclusive
+// rename between open directories, with no fallback on filesystems that refuse it.
 // `KOVA_SYS_OPEN(path, flags, mode)`: `open`, with Linux's answer on every OS. With `O_CREAT`, a
 // path whose last name, after any links at its end the open follows (none with `O_EXCL`), is
 // followed by a slash is `EISDIR` once the directory above that name can be searched, and no
