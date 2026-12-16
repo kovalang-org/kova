@@ -36,7 +36,8 @@ def main(scratch: Path, compiler: Path):
         subprocess.run(argv, cwd=scratch, env=env, check=True)
 
     run(compiler, 'build', '--release', f'--out-dir={scratch}', package)
-    for name in ('c', 'missing'):
+    names = ('c', 'missing')
+    for name in names:
         run(install / 'bin/c-table-fixture', target, f'input/{name}.h', f'zig-{name}.wire')
         run(scratch / 'table_parity', target, f'input/{name}.h', f'kova-{name}.wire')
         zig = (scratch / f'zig-{name}.wire').read_bytes()
@@ -47,6 +48,7 @@ def main(scratch: Path, compiler: Path):
         print(f'{target} {name}: {len(zig)} bytes, SHA256 {hashlib.sha256(zig).hexdigest()}', flush=True)
     if (scratch / 'zig-target-check').read_bytes() != (scratch / 'kova-target-check').read_bytes():
         raise SystemExit(f'{target}: target check text differs')
+    print(f'c-table-parity: {target}: {len(names)} tables, 0 different; target check matched', flush=True)
 
 
 if __name__ == '__main__':

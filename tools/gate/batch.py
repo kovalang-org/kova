@@ -1288,7 +1288,8 @@ def batch(g):
     if 'c-table-parity' in runs:
         checks['c-table-parity'] = partial(
             g.check, 'c-table-parity', [sys.executable, '-B', ROOT / 'tools/selfhost/c_table_parity.py',
-                                       g.artifacts / 'c-table-parity/fixture', kova], cwd=ROOT)
+                                       g.artifacts / 'c-table-parity/fixture', kova], cwd=ROOT,
+            validate=lambda lines: [verdicts.require(lines, verdicts.C_TABLE_PARITY)])
     soundness_checks(g, kova, checks, runs)
     route_checks(g, kova, checks, runs)
     for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):

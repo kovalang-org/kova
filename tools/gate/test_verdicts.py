@@ -1,5 +1,6 @@
 """Tests for gate lane selection and result validation."""
 
+import ast
 from contextlib import redirect_stdout
 import io
 from pathlib import Path
@@ -174,6 +175,18 @@ class Verdicts(unittest.TestCase):
         self.assertIsNotNone(verdicts.acceptance(['{"summary": {"pass": 18, "pending": 1, "fail": 0}}']))
 
 
+class Registrations(unittest.TestCase):
+    def test_every_check_names_its_verdict(self):
+        """`validate` is required, but Python only says so when a tier calls the lane: the main tier crashed."""
+        tree = ast.parse((Path(__file__).parent / 'batch.py').read_text())
+        is_check = lambda node: isinstance(node, ast.Attribute) and node.attr == 'check' and ast.unparse(node.value) == 'g'
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and (is_check(node.func) or ast.unparse(node.func) == 'partial' and node.args and is_check(node.args[0]))]
+        self.assertGreater(len(calls), 10)
+        for call in calls:
+            self.assertIn('validate', [k.arg for k in call.keywords], f'batch.py:{call.lineno}')
+
+
 class Receipts(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory(prefix='kova-gate-test.', dir='/var/tmp')
@@ -316,6 +329,11 @@ class Receipts(unittest.TestCase):
         for red in ('8 passed, 0 built only, 0 failed, 8 not run', '8 passed, 8 built only, 0 failed, 0 not run',
                     '0 passed, 0 built only, 0 failed, 0 not run'):
             self.assertTrue(judge([f'runtime conformance: {red}'])[0], red)
+
+        (parity,) = [call for call in checks.call_args_list if call.args[0] == 'c-table-parity']
+        judge = parity.kwargs['validate']
+        self.assertEqual(judge(['c-table-parity: linux-x86_64: 2 tables, 0 different; target check matched']), [None])
+        self.assertTrue(judge(['linux-x86_64 c: 10 bytes, SHA256 00'])[0])
 
         (probe,) = [call for call in checks.call_args_list if call.args[0] == 'native-probes']
         timings = g.artifacts / 'native-probes/probes.tsv'
