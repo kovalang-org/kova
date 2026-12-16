@@ -82,6 +82,13 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
     // LLVM labels carry no native namespace. Recover binding keys, including
     // for the same C spelling in distinct scopes. Only the roots stay global.
     const symbols = @constCast(parsed.fragment.symbols);
+    // Clang can introduce libc calls when lowering memory operations, including
+    // libSystem pattern fills from Darwin's loop-idiom optimization.
+    const memory_imports = [_][:0]const u8{ "memcpy", "memmove", "memset", "bcmp", "bzero" };
+    const libc_imports: []const [:0]const u8 = if (os == .macos)
+        &(memory_imports ++ [_][:0]const u8{ "memset_pattern4", "memset_pattern8", "memset_pattern16" })
+    else
+        &memory_imports;
     var found_tests: usize = 0;
     for (symbols, parsed.symbols, 0..) |*sym, prop, i| switch (sym.linkage) {
         .global => |def| {
@@ -99,8 +106,7 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
             }
         },
         .imported => |raw| if (prop.value == .regular) {
-            // Clang may introduce libc imports when lowering LLVM memory operations (`bzero`: Darwin's).
-            sym.linkage.imported = if (sink.m.links.get(raw.spelling)) |link| link.name else for ([_][:0]const u8{ "memcpy", "memmove", "memset", "bcmp", "bzero" }) |libc| {
+            sym.linkage.imported = if (sink.m.links.get(raw.spelling)) |link| link.name else for (libc_imports) |libc| {
                 if (std.mem.eql(u8, raw.spelling, libc)) break image.Name.init(if (p.hostedTests()) "runtime" else "C", libc);
             } else {
                 try stderr.print("error[llvm-oracle]: unexpected import {s}\n", .{raw.spelling});
