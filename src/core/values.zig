@@ -1106,16 +1106,16 @@ pub const InlineProjection = enum { field, item };
 /// Immediate scalar projections can use the checked inline storage instead
 /// of copying it. Keep descriptor reads and pending owners on their usual
 /// path, with the same evaluation and cleanup points.
-pub fn scalarBaseType(types: Types, body: *const F.Body, id: F.OccId, projection: InlineProjection) ?F.ValueTypeId {
+pub fn scalarBaseType(types: Types, body: *const F.Body, id: F.OccId, projection: InlineProjection, result_places: bool) ?F.ValueTypeId {
     const input = body.value(id).?.type;
     const expected: std.meta.Tag(Layout) = if (projection == .field) .object else .array;
-    if (layout(types, input).? != expected or !placeRead(types, body, id, .scalar)) return null;
+    if (layout(types, input).? != expected or !placeRead(types, body, id, .{ .scalar = result_places })) return null;
     return input.withMode(.read_place);
 }
 
 /// `.argument` and `.run` also accept a projection from a place-less
 /// operand: it addresses the home that operand is evaluated into.
-const Route = enum { projected, argument, scalar, run };
+const Route = union(enum) { projected, argument, scalar: bool, run };
 
 /// Can this evaluation read the checked place without reading a transport
 /// address or replaying a dynamic projection? Follow the projection's typed
@@ -1133,11 +1133,13 @@ fn placeRead(types: Types, body: *const F.Body, id: F.OccId, route: Route) bool 
             // may hand back a record shorter than its struct.
             .indirection, .raw_item => true,
             .field, .variant_field, .item, .payload => blk: {
-                // A narrowed payload lives in its optional's (or result's)
-                // storage; read the base at its place and keep the address.
-                // A wide optional's payload is read at its place for a scalar too.
-                if (route != .run and p.step == .payload) break :blk (route != .scalar or
-                    wideRecordOptional(types, body.value(@fromBackingInt(@backingInt(id) + 1)).?.type)) and payloadBase(types, body, id, route);
+                // A narrowed payload lives in its wrapper's storage.
+                if (route != .run and p.step == .payload) {
+                    break :blk if (route == .scalar)
+                        route.scalar and narrowedResultBase(types, body, id, p)
+                    else
+                        payloadBase(types, body, id, route);
+                }
                 const child: F.OccId = @fromBackingInt(@backingInt(id) + 1);
                 const base = body.value(child) orelse break :blk false;
                 if ((layout(types, base.type) orelse break :blk false) == .address) break :blk true;
@@ -1208,24 +1210,50 @@ pub fn wideRecordOptional(types: Types, ty: F.ValueTypeId) bool {
     return layout(types, ty).?.bytes().size > inline_bytes and !ty.needsDrop(types);
 }
 
-/// A checked inline place whose tag or payload can be read without first
-/// copying its enclosing optional. A pending owner keeps its own storage.
-pub fn wideOptionalPlace(types: Types, body: *const F.Body, id: F.OccId) ?F.ValueTypeId {
-    return if (wideRecordOptional(types, body.value(id).?.type)) optionalPlace(types, body, id, true) else null;
-}
-
+/// Composing a detached plain-data payload read with a return-arm install
+/// can avoid an intermediate optional even when the optional is small.
 pub fn plainOptionalPlace(types: Types, body: *const F.Body, id: F.OccId) ?F.ValueTypeId {
-    return optionalPlace(types, body, id, false);
+    const ty = body.value(id).?.type;
+    const stored = ty.withMode(.value);
+    if (F.layout(types, ty) != .optional or stored.needsDrop(types) or !sameRepr(types, ty, stored) or
+        !placeRead(types, body, id, .{ .scalar = false })) return null;
+    return ty.withMode(.read_place);
 }
 
-/// `views`: a view optional qualifies by what it owns, not by what its
-/// value would.
-fn optionalPlace(types: Types, body: *const F.Body, id: F.OccId, views: bool) ?F.ValueTypeId {
+pub fn wideTaggedResult(types: Types, ty: F.ValueTypeId) bool {
+    if (!ty.source.isUnion() and !ty.source.isOptional()) return false;
+    switch (F.layout(types, ty)) {
+        .result => {},
+        .optional => |o| if (o.niche != .none) return false,
+        else => return false,
+    }
+    return layout(types, ty).?.bytes().size > inline_bytes;
+}
+
+/// Test only the tag at a checked inline place, without a snapshot.
+pub fn wideTagPlace(types: Types, body: *const F.Body, id: F.OccId) ?F.ValueTypeId {
     const ty = body.value(id).?.type;
-    const owner = if (views) ty else ty.withMode(.value);
-    if (F.layout(types, ty) != .optional or !sameRepr(types, ty, ty.withMode(.value)) or
-        owner.needsDrop(types) or !placeRead(types, body, id, .scalar)) return null;
+    if (!wideTaggedResult(types, ty.withMode(.value)) or !placeRead(types, body, id, .{ .scalar = true })) return null;
     return ty.withMode(.read_place);
+}
+
+/// The checked unwrap already selects the active payload. Read from the
+/// wrapper's place rather than converting and copying the whole wrapper.
+pub fn narrowedResultPlace(types: Types, body: *const F.Body, id: F.OccId) ?F.ValueTypeId {
+    const place = body.value(id).?.place orelse return null;
+    switch (body.place(place)) {
+        .projected => |p| if (p.result != id or p.step != .payload or !narrowedResultBase(types, body, id, p)) return null,
+        else => return null,
+    }
+    return body.value(@fromBackingInt(@backingInt(id) + 1)).?.type.withMode(.read_place);
+}
+
+fn narrowedResultBase(types: Types, body: *const F.Body, id: F.OccId, p: @FieldType(F.Place, "projected")) bool {
+    const child: F.OccId = @fromBackingInt(@backingInt(id) + 1);
+    const base = body.value(child).?;
+    // A nullable view alone proves only a leaf address, not storage for its tag.
+    return p.base == .place and p.base.place == base.place and wideTaggedResult(types, base.type.withMode(.value)) and
+        placeRead(types, body, child, .{ .scalar = true });
 }
 
 /// The copy view of a record that owns nothing: its bytes are the record's.

@@ -1,0 +1,132 @@
+import std
+import std::ptr
+import std::testing
+
+struct Record implements std::Cleanup {
+    words: [16]u64,
+    trace: Ptr<u64>,
+}
+
+fn (r: mut Record)->cleanup() {
+    ptr::write(r.trace, ptr::read(r.trace) * 10 + r.words[15])
+}
+
+fn (r: mut Record)->mark(value: u64) {
+    r.words[15] = value
+}
+
+struct Fault implements std::Error {
+    words: [32]u64,
+}
+
+fn fetch(trace: Ptr<u64>, value: u64) ?Record!Fault {
+    if value == 0 {
+        return Fault{ words: [32]u64.filled(9) }
+    }
+    if value == 1 {
+        return null
+    }
+    return Record{ words: [16]u64.filled(value), trace: trace }
+}
+
+fn clear(record: mut ?Record) {
+    record.* = null
+}
+
+fn (record: own Record).consume() u64 {
+    return record.words[0] + record.words[15]
+}
+
+fn evaluate(f: fn() u64) u64 {
+    return f()
+}
+
+fn exercise(trace: Ptr<u64>) !Fault {
+    var current: ?Record = try fetch(trace, 2)
+    for i in 2..<5 {
+        if current == null {
+            panic("expected a record")
+        }
+        current->mark(u64(i) + 1)
+        let observed: u64 = evaluate(fn() u64 {
+            return current.words[15]
+        })
+        testing::expect(observed == u64(i) + 1)
+        if i == 3 {
+            testing::expect((own current).consume() == 7)
+        } else {
+            clear(mut current)
+            testing::expect(current == null)
+        }
+        current = try fetch(trace, u64(i) + 1)
+    }
+    testing::expect(ptr::read(trace) == 345)
+}
+
+test "a call home survives writes and cleanup of a moved or replaced payload" {
+    var trace: u64 = 0
+    try exercise(ptr::of(mut trace))
+    testing::expect(trace == 3455)
+}
+
+fn present<T>(value: own T, keep: bool) ?T {
+    if keep {
+        return value
+    }
+    return null
+}
+
+fn nested<T>(inner: own ?T, keep: bool) ??T {
+    if keep {
+        return inner
+    }
+    return null
+}
+
+fn joined(input: [16]u64, first: bool) u64 {
+    var entry: ??[16]u64 = nested(present(input, first), true)
+    if first {
+        if entry == null || entry == null {
+            panic("expected both levels")
+        }
+    } else {
+        entry = nested(present([16]u64.filled(8), true), true)
+        if entry == null || entry == null {
+            panic("expected both levels")
+        }
+    }
+    return entry[15]
+}
+
+test "both paths at a join establish both generic optional tags" {
+    testing::expect(joined([16]u64.filled(7), true) == 7)
+    testing::expect(joined([16]u64.filled(7), false) == 8)
+    let inner_missing: ??[16]u64 = nested(present([16]u64.filled(7), false), true)
+    testing::expect(inner_missing != null && inner_missing == null)
+}
+
+struct Empty {}
+
+fn zero(fail: bool) Empty!Fault {
+    if fail {
+        return Fault{ words: [32]u64.filled(4) }
+    }
+    return Empty{}
+}
+
+fn (_: Empty).accept() u64 {
+    return 1
+}
+
+fn zero_or_error(fail: bool) u64 {
+    let result: Empty!Fault = zero(fail)
+    if result.error != null {
+        return result.error.words[31]
+    }
+    return result.accept()
+}
+
+test "a wide error arm does not give the zero-byte success arm storage" {
+    testing::expect(zero_or_error(false) == 1)
+    testing::expect(zero_or_error(true) == 4)
+}

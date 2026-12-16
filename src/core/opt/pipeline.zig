@@ -45,6 +45,7 @@ pub const Config = struct {
     called_once: bool = false,
     owner_result_home: bool = false,
     optional_result_home: bool = false,
+    narrow_result_place: bool = false,
     tagged_return_home: bool = false,
     /// A wide record that owns nothing is built where it is kept: a
     /// return's result home, a field of an enclosing literal, a yield's item.
@@ -113,6 +114,7 @@ pub const Config = struct {
         if (!in_release or sanitized) {
             c.owner_result_home = false;
             c.optional_result_home = false;
+            c.narrow_result_place = false;
             c.record_result_home = false;
             c.argument_leaves = false;
             c.transport = false;
@@ -122,7 +124,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true, .loop_text = true, .unroll = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .argument_leaves = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .narrow_result_place = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true, .loop_text = true, .unroll = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -139,6 +141,7 @@ pub const Config = struct {
         c.called_once = false;
         c.owner_result_home = false;
         c.optional_result_home = false;
+        c.narrow_result_place = false;
         c.tagged_return_home = false;
         c.record_result_home = false;
         c.drop_spliced = false;
@@ -178,6 +181,8 @@ pub const Config = struct {
                 c.owner_result_home = true;
             } else if (std.mem.eql(u8, word, "optional-result-home")) {
                 c.optional_result_home = true;
+            } else if (std.mem.eql(u8, word, "narrow-result-place")) {
+                c.narrow_result_place = true;
             } else if (std.mem.eql(u8, word, "tagged-return-home")) {
                 c.tagged_return_home = true;
             } else if (std.mem.eql(u8, word, "record-result-home")) {

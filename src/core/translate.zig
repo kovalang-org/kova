@@ -1108,7 +1108,7 @@ const Translate = struct {
     fn canAdoptCallResult(t: *const Translate, ty: F.ValueTypeId) bool {
         const types = t.p.module.typeDecls();
         return (t.p.optimise.owner_result_home and V.wideOwnedRecord(types, ty)) or
-            (t.p.optimise.optional_result_home and V.wideRecordOptional(types, ty)) or t.recordHome(ty);
+            (t.p.optimise.narrow_result_place and V.wideTaggedResult(types, ty)) or t.recordHome(ty);
     }
 
     fn canChooseCell(t: *const Translate, place: F.PlaceId, ty: F.ValueTypeId) bool {
@@ -3606,11 +3606,14 @@ const Translate = struct {
                 // place-less base is projected in the home it is evaluated into.
                 const base_id: F.OccId = @fromBackingInt(t.cursor.next);
                 const base = t.cursor.value(base_id);
-                const inline_place = if (ExprOutput.armHome(output) != null)
-                    V.plainOptionalPlace(types, t.cursor.body, base_id) orelse if (t.recordHome(fact.type)) V.wideOptionalPlace(types, t.cursor.body, base_id) else null
-                else if (t.p.optimise.optional_result_home) V.wideOptionalPlace(types, t.cursor.body, base_id) else null;
-                const place = if (dest != null and base.place != null) base.type.withMode(F.ValueTypeId.readOriginMode(base.type.source)) else null;
-                break :blk (try V.projectInto(&t.g, types, try t.exprWithCause(operand, place, cause, inline_place), fact, false, ExprOutput.armHome(output))).repr;
+                const arm = ExprOutput.armHome(output);
+                const in_place = if (t.p.optimise.narrow_result_place) V.narrowedResultPlace(types, t.cursor.body, id) else null;
+                const place = in_place orelse if (dest != null and base.place != null)
+                    base.type.withMode(F.ValueTypeId.readOriginMode(base.type.source))
+                else
+                    null;
+                const arm_place = if (arm != null and place == null) V.plainOptionalPlace(types, t.cursor.body, base_id) else null;
+                break :blk (try V.projectInto(&t.g, types, try t.exprWithCause(operand, place, cause, arm_place), fact, false, arm)).repr;
             },
             .error_of => |operand| if (layout.? == .nullable_address)
                 try t.errorView(id, operand, cause)
@@ -3644,7 +3647,7 @@ const Translate = struct {
             .str_len => |operand| blk: {
                 // The count is consumed now, before another operand or cleanup.
                 const input: F.OccId = @fromBackingInt(t.cursor.next);
-                const place = V.scalarBaseType(types, t.cursor.body, input, .field);
+                const place = V.scalarBaseType(types, t.cursor.body, input, .field, t.p.optimise.narrow_result_place);
                 const text = try t.exprTo(operand, place);
                 const descriptor = D.layout(types, text.type).?;
                 break :blk .{ .lane = try descriptor.count(&t.g, V.address(text)) };
@@ -3735,7 +3738,7 @@ const Translate = struct {
         // A lane or a copied home of a member reads its own bytes in place:
         // copying the whole base first would copy every other member too.
         return t.projectionInput(dest) orelse if (result == .lane or result.isHome())
-            V.scalarBaseType(t.p.module.typeDecls(), t.cursor.body, @fromBackingInt(t.cursor.next), kind)
+            V.scalarBaseType(t.p.module.typeDecls(), t.cursor.body, id, kind, t.p.optimise.narrow_result_place)
         else
             null;
     }
@@ -4018,8 +4021,8 @@ const Translate = struct {
     fn operandAtTurn(t: *Translate, operand: *const C.Expr, copy: bool, tag_input: ?F.OccId, capture: ?*const ExprOutput) Error!V.KeyInput {
         const id: F.OccId = @fromBackingInt(t.cursor.next);
         const types = t.p.module.typeDecls();
-        const place = if (tag_input == id) V.wideOptionalPlace(types, t.cursor.body, id) else null;
-        const value = try t.exprWithOutput(operand, null, null, place, capture);
+        const place = if (tag_input == id) V.wideTagPlace(types, t.cursor.body, id) else null;
+        const value = try t.exprWithOutput(operand, place, null, place, capture);
         const taken = try V.atTurn(&t.g, types, value, copy and (place == null or !std.meta.eql(place.?, value.type)));
         return .{ .value = taken, .semantic_home = t.cursor.body.temporaryHome(id) != null or (value.repr == .backing and taken.repr == .object) };
     }
@@ -4383,6 +4386,17 @@ const Translate = struct {
             try t.endReturn(null);
         }
         t.g.begin(good);
+        // An exact tagged success arm can carry the fresh call home's
+        // independence through `try` to a new binding. It is unavailable
+        // on the error edge and needs no conversion on the success edge.
+        if (v.repr == .object and v.repr.object.reuse == .call_result and
+            std.meta.eql(F.layout(types, v.type).result.ok, result.type) and V.wideTaggedResult(types, result.type))
+        {
+            return .{ .payload = .{ .object = .{
+                .address = try V.resultAddress(&t.g, types, v.type, home, false),
+                .reuse = v.repr.object.reuse,
+            } } };
+        }
         return .{ .payload = (try V.project(&t.g, types, v, result, false)).repr };
     }
 
@@ -4402,7 +4416,7 @@ const Translate = struct {
             t.g.begin(done);
             return t.g.param(done, 0);
         }
-        const tag_input = if (t.p.optimise.optional_result_home and (op == .eq or op == .ne)) input: {
+        const tag_input = if (t.p.optimise.narrow_result_place and (op == .eq or op == .ne)) input: {
             const row = t.cursor.body.boundaryAt(id, 0) orelse break :input null;
             break :input if (row.role == .null_test) row.input else null;
         } else null;
