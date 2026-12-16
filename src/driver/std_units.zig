@@ -422,25 +422,6 @@ pub fn fixturePrefix(a: Allocator, io: Io, env: *const std.process.Environ.Map, 
 
 /// The installed image: the host's closed library, by the writer the
 /// machine cache uses.
-/// Bind the installed declaration sidecar without rebuilding it or consulting
-/// the package that supplied a fixture. The fixture records the C reach lane.
-pub fn fixturePrefix(a: Allocator, io: Io, env: *const std.process.Environ.Map, target: Target, link: []const []const u8) !checker.StdPrefix {
-    if (!target.eql(@import("../host/target.zig").target)) return error.UnsupportedFixture;
-    const image = image_file.Installed.open(a, io) orelse return error.MissingStdPrefix;
-    var c: StdC = .{ .io = io, .env = env, .target = target };
-    var s: StdUnits = .{ .c = &c };
-    for (link) |name| s.reach[StdUnits.stdModule(name) orelse return error.BadFixture] = true;
-    const reader = try a.create(prefix_rows.Reader);
-    reader.* = try prefix_rows.Reader.open(a, image.sections, std_files.len);
-    return reader.bindImage(&image, .{
-        .files = &std_files,
-        .texts = c.texts,
-        .modules = std_modules,
-        .internals = &.{},
-        .target = target,
-    }, &s, StdUnits.imageHeader);
-}
-
 pub fn writePrefixImage(a: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
     if (args.len != 1) return 2;
     var c: StdC = .{ .io = io, .env = env, .target = @import("../host/target.zig").target };

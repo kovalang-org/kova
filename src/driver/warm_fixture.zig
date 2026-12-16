@@ -11,7 +11,7 @@ const bodies = @import("../checker/body_replay.zig");
 const types = @import("../checker/types.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
-const magic = "KSW\x02";
+const magic = "KSW\x03";
 
 const Source = struct {
     key: []const u8,

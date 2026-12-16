@@ -10,8 +10,8 @@ const Target = @import("../target.zig").Target;
 const library_units = @import("std_units.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
-const magic = "KSF\x02";
-const declaration_magic = "KSD\x02";
+const magic = "KSF\x03";
+const declaration_magic = "KSD\x03";
 const tables = @import("../checker/tables.zig");
 const TypeInfo = @import("../checker/types.zig").TypeInfo;
 

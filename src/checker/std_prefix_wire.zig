@@ -11,7 +11,6 @@ const C = @import("../checked.zig");
 const Buffer = std.ArrayList(u8);
 pub const Error = Allocator.Error || error{BadImage};
 const max_depth = 256;
-const inline_external: u32 = 0x80000000;
 
 /// External objects never enter the graph. Files are in canonical source
 /// order; each C table is identified by its importing file and ordered slot.
@@ -20,61 +19,87 @@ pub const Bindings = struct {
     /// A checked image carries C inputs directly, without checker scopes.
     c_tables: ?[]const *const c.Table = null,
 
-    fn cRef(tables_: []const *const c.Table, comptime T: type, obj: *const T) Error!u32 {
-        for (tables_, 0..) |table, i| {
-            if (T == c.Table) {
-                if (table == obj) return @intCast(i);
-            } else {
-                for (table.functions.values(), 0..) |*entry, k| {
-                    if (entry == obj and i <= 0xffff and k <= 0xffff) return @intCast((k << 16) | i);
-                }
-            }
-        }
-        return error.BadImage;
-    }
+    /// Where an external object is bound: a file or C table ordinal, and
+    /// for a C prototype its position in that table's function map.
+    const Place = struct { table: u32, item: u32 = 0 };
 
-    fn cObject(tables_: []const *const c.Table, comptime T: type, ref: u32) Error!*const T {
-        const i = if (T == c.Function) ref & 0xffff else ref;
-        if (i >= tables_.len) return error.BadImage;
-        const table = tables_[i];
-        if (T == c.Table) return table;
-        if (ref >> 16 >= table.functions.count()) return error.BadImage;
-        return &table.functions.values()[ref >> 16];
+    /// A fixture's reference to an object that is either bound (to a file or
+    /// C table) or written into the file as a standalone object. Bound
+    /// prototypes carry the table ordinal, then the position in the table.
+    fn Ref(comptime T: type) type {
+        return union(enum) { bound: if (T == c.Function) [2]u32 else u32, object: u32 };
     }
 
     fn external(comptime T: type) bool {
         return T == diag.Source or T == tables.FileScope or T == C.Header or T == c.Table or T == c.Function;
     }
 
-    fn identify(b: Bindings, comptime T: type, obj: *const T) Error!u32 {
-        if (comptime T == c.Table or T == c.Function) if (b.c_tables) |rows_| return cRef(rows_, T, obj);
+    /// Sources and prototypes need not be bound; a fixture writes the
+    /// unbound ones as objects.
+    fn optional(comptime T: type) bool {
+        return T == diag.Source or T == c.Function;
+    }
+
+    fn cPlace(tables_: []const *const c.Table, comptime T: type, obj: *const T) ?Place {
+        for (tables_, 0..) |table, i| {
+            if (T == c.Table) {
+                if (table == obj) return .{ .table = @intCast(i) };
+            } else {
+                for (table.functions.values(), 0..) |*entry, k| {
+                    if (entry == obj) return .{ .table = @intCast(i), .item = @intCast(k) };
+                }
+            }
+        }
+        return null;
+    }
+
+    fn place(b: Bindings, comptime T: type, obj: *const T) ?Place {
+        if (comptime T == c.Table or T == c.Function) if (b.c_tables) |rows_| return cPlace(rows_, T, obj);
         for (b.files, 0..) |*f, i| {
+            const at: Place = .{ .table = @intCast(i) };
             if (T == diag.Source) {
-                if (f.src == obj) return @intCast(i);
+                if (f.src == obj) return at;
             } else if (T == tables.FileScope) {
-                if (f == obj) return @intCast(i);
+                if (f == obj) return at;
             } else {
                 const h = f.c orelse continue;
                 if (T == C.Header) {
-                    if (h == obj) return @intCast(i);
+                    if (h == obj) return at;
                 } else if (T == c.Table) {
-                    if (&h.table.? == obj) return @intCast(i);
+                    if (&h.table.? == obj) return at;
                 } else {
-                    const functions = &h.table.?.functions;
-                    for (functions.values(), 0..) |*entry, k| {
-                        if (entry == obj and i <= 0xffff and k <= 0xffff) return @intCast((k << 16) | i);
+                    for (h.table.?.functions.values(), 0..) |*entry, k| {
+                        if (entry == obj) return .{ .table = at.table, .item = @intCast(k) };
                     }
                 }
             }
         }
-        return error.BadImage;
+        return null;
     }
 
-    fn resolve(b: Bindings, comptime T: type, ref: u32) Error!*const T {
-        if (comptime T == c.Table or T == c.Function) if (b.c_tables) |rows_| return cObject(rows_, T, ref);
-        const i = if (T == c.Function) ref & 0xffff else ref;
-        if (i >= b.files.len) return error.BadImage;
-        const f = &b.files[i];
+    /// The single-word form: a prototype is `(fn << 16) | table`. Used by
+    /// the installed prefix and for bindings that are never standalone.
+    fn identify(b: Bindings, comptime T: type, obj: *const T) Error!u32 {
+        const at = b.place(T, obj) orelse return error.BadImage;
+        if (T != c.Function) return at.table;
+        if (at.table > 0xffff or at.item > 0xffff) return error.BadImage;
+        return at.item << 16 | at.table;
+    }
+
+    fn unpack(comptime T: type, ref: u32) Place {
+        return if (T == c.Function) .{ .table = ref & 0xffff, .item = ref >> 16 } else .{ .table = ref };
+    }
+
+    fn resolve(b: Bindings, comptime T: type, at: Place) Error!*const T {
+        if (comptime T == c.Table or T == c.Function) if (b.c_tables) |rows_| {
+            if (at.table >= rows_.len) return error.BadImage;
+            const table = rows_[at.table];
+            if (T == c.Table) return table;
+            if (at.item >= table.functions.count()) return error.BadImage;
+            return &table.functions.values()[at.item];
+        };
+        if (at.table >= b.files.len) return error.BadImage;
+        const f = &b.files[at.table];
         if (T == diag.Source) return f.src;
         if (T == tables.FileScope) return f;
         const h = f.c orelse return error.BadImage;
@@ -82,8 +107,8 @@ pub const Bindings = struct {
         const t = if (h.table) |*t| t else return error.BadImage;
         if (T == c.Table) return t;
         const prototypes = t.functions.values();
-        if (ref >> 16 >= prototypes.len) return error.BadImage;
-        return &prototypes[ref >> 16];
+        if (at.item >= prototypes.len) return error.BadImage;
+        return &prototypes[at.item];
     }
 };
 
@@ -179,13 +204,11 @@ pub const Encoder = struct {
     }
 
     fn reference(e: *Encoder, comptime T: type, obj: *const T, depth: usize) Error!u32 {
-        if (comptime Bindings.external(T)) {
-            if (e.pending == null or (T != diag.Source and T != c.Function)) return e.bindings.identify(T, obj);
-            if (e.bindings.identify(T, obj)) |id| return id else |_| {}
-        }
+        if (comptime Bindings.external(T) and !Bindings.optional(T)) return e.bindings.identify(T, obj);
+        if (comptime Bindings.optional(T)) if (e.pending == null) return e.bindings.identify(T, obj);
         const key: Object = .{ .address = @intFromPtr(obj), .kind = typeKey(T) };
         if (e.ids.get(key)) |id| return id;
-        if (e.pending != null) return e.enqueue(key, .of(T, obj), comptime Bindings.external(T));
+        if (e.pending != null) return e.enqueue(key, .of(T, obj));
         // Children precede their parent. A reference can only point back,
         // never form a cycle or name an unfinished object.
         const start = e.scratch.items.len;
@@ -198,10 +221,17 @@ pub const Encoder = struct {
         return offset;
     }
 
-    fn enqueue(e: *Encoder, key: Object, task: WriteObject, external: bool) Error!u32 {
+    /// In a fixture, a source or prototype outside the bindings is written
+    /// as an object. A tag tells the two apart, so neither form limits the
+    /// other's range.
+    fn optionalRef(e: *Encoder, comptime T: type, obj: *const T, depth: usize) Error!Bindings.Ref(T) {
+        const at = e.bindings.place(T, obj) orelse return .{ .object = try e.reference(T, obj, depth) };
+        return .{ .bound = if (T == c.Function) .{ at.table, at.item } else at.table };
+    }
+
+    fn enqueue(e: *Encoder, key: Object, task: WriteObject) Error!u32 {
         const queue = &e.pending.?;
-        if (queue.items.len >= inline_external) return error.BadImage;
-        const id: u32 = @as(u32, @intCast(queue.items.len)) | (if (external) inline_external else 0);
+        const id = std.math.cast(u32, queue.items.len) orelse return error.BadImage;
         try queue.append(e.a, task);
         try e.ids.put(e.a, key, id);
         return id;
@@ -214,7 +244,7 @@ pub const Encoder = struct {
     fn itemRun(e: *Encoder, value: Items) Error!void {
         const address = if (value.len == 0) 0 else @intFromPtr(value.ptr);
         const key: Object = .{ .address = address, .kind = typeKey(Items), .extent = value.len };
-        const id = e.ids.get(key) orelse try e.enqueue(key, .items(value), false);
+        const id = e.ids.get(key) orelse try e.enqueue(key, .items(value));
         try word(e.a, &e.scratch, id);
     }
 
@@ -266,8 +296,8 @@ pub const Encoder = struct {
             .array => |info| for (value) |v| try e.write(info.child, v, d),
             .pointer => |info| switch (info.size) {
                 .one => {
-                    const id = try e.reference(info.child, value, d);
-                    try word(e.a, &e.scratch, id);
+                    if (comptime Bindings.optional(info.child)) if (e.pending != null) return e.write(Bindings.Ref(info.child), try e.optionalRef(info.child, value, d), d);
+                    try word(e.a, &e.scratch, try e.reference(info.child, value, d));
                 },
                 .slice => {
                     if (T == Items and e.pending != null) return e.itemRun(value);
@@ -371,12 +401,9 @@ pub const Decoder = struct {
     }
 
     fn reference(d: *Decoder, comptime T: type, ref: usize, limit: usize, depth: usize) Error!*T {
-        if (comptime Bindings.external(T)) {
-            if (T != diag.Source and T != c.Function) return @constCast(try d.bindings.resolve(T, @intCast(ref)));
-            if (d.offsets == null or ref & inline_external == 0) return @constCast(try d.bindings.resolve(T, @intCast(ref)));
-        }
-        const ordinal = if (comptime Bindings.external(T)) ref & (inline_external - 1) else ref;
-        const offset = if (d.offsets) |offsets| if (ordinal < offsets.len) offsets[ordinal] else return error.BadImage else ref;
+        if (comptime Bindings.external(T) and !Bindings.optional(T)) return @constCast(try d.bindings.resolve(T, Bindings.unpack(T, @intCast(ref))));
+        if (comptime Bindings.optional(T)) if (d.offsets == null) return @constCast(try d.bindings.resolve(T, Bindings.unpack(T, @intCast(ref))));
+        const offset = if (d.offsets) |offsets| if (ref < offsets.len) offsets[ref] else return error.BadImage else ref;
         if (offset > limit or limit - offset < 12) return error.BadImage;
         const key: Object = .{ .address = offset, .kind = typeKey(T) };
         if (d.loaded.get(key)) |p| return @ptrCast(@alignCast(p));
@@ -392,6 +419,14 @@ pub const Decoder = struct {
         if (cursor.rest.len != 0) return error.BadImage;
         try d.loaded.put(d.a, key, obj);
         return obj;
+    }
+
+    fn optionalRef(d: *Decoder, comptime T: type, cur: *Cursor, depth: usize) Error!*T {
+        if (d.offsets == null) return d.reference(T, try cur.read(d, u32, depth), cur.limit, depth);
+        return switch (try cur.read(d, Bindings.Ref(T), depth)) {
+            .bound => |at| @constCast(try d.bindings.resolve(T, if (T == c.Function) .{ .table = at[0], .item = at[1] } else .{ .table = at })),
+            .object => |ordinal| d.reference(T, ordinal, cur.limit, depth),
+        };
     }
 
     fn payload(d: *Decoder, key: Object, limit: usize) Error![]const u8 {
@@ -483,7 +518,7 @@ const Cursor = struct {
                 break :blk value;
             },
             .pointer => |info| switch (info.size) {
-                .one => d.reference(info.child, try cur.read(d, u32, next), cur.limit, next),
+                .one => if (comptime Bindings.optional(info.child)) d.optionalRef(info.child, cur, next) else d.reference(info.child, try cur.read(d, u32, next), cur.limit, next),
                 .slice => blk: {
                     const n = try cur.read(d, u32, next);
                     if (T == Items and d.offsets != null) break :blk try d.itemRun(n, cur.limit);

@@ -384,3 +384,38 @@ test "std declarations: row order, shared objects, damaged references and unread
     try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 0));
     try std.testing.expectError(error.BadImage, rows.row(&d, *const Node, 1));
 }
+
+test "fixture prototype references: positions past 16 bits stay bound, unbound ones are objects" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = @import("../c_header_table.zig");
+    const fn_type: c.FnType = .{ .params = &.{}, .result = .void, .c_params = &.{}, .c_result = "void", .names = &.{}, .variadic = false, .spelling = "void (*)(void)", .declarator = "" };
+    const proto: c.Function = .{ .params = &.{}, .result = .void, .c_params = &.{}, .c_result = "void", .variadic = false, .old_style = false, .defined = false, .symbol = "", .c_type = "void (*)(void)", .type = &fn_type, .at = .{ .file = "big.h", .line = 1, .col = 1, .text = "" } };
+    var table: c.Table = .{ .target = .x86_64_linux };
+    for (0..70000) |i| {
+        var f = proto;
+        f.symbol = try std.fmt.allocPrint(a, "f{d}", .{i});
+        try table.functions.put(a, f.symbol, f);
+    }
+    var unbound = proto;
+    unbound.symbol = "loose";
+    const values = table.functions.values();
+    const refs: []const *const c.Function = &.{ &values[1], &values[32767], &values[32768], &values[65535], &values[69999], &unbound, &values[40000], &unbound };
+    const tables_: []const *const c.Table = &.{&table};
+    var e: wire.Encoder = .{ .a = a, .bindings = .{ .files = &.{}, .c_tables = tables_ }, .pending = .empty };
+    const bytes = try e.rows(*const c.Function, refs);
+    const offsets = try e.drain();
+    // Only the loose prototype and its function type are objects.
+    try std.testing.expectEqual(2, offsets.len);
+    var d: wire.Decoder = .{ .a = a, .bindings = e.bindings, .objects = e.objects.items, .offsets = offsets };
+    const rows = try wire.Rows.open(bytes);
+    for (refs, 0..) |ref, i| {
+        const got = try rows.row(&d, *const c.Function, i);
+        if (ref == &unbound) {
+            try std.testing.expect(got != &unbound);
+            try std.testing.expectEqualStrings("loose", got.symbol);
+        } else try std.testing.expect(got == ref);
+    }
+    try std.testing.expect(try rows.row(&d, *const c.Function, 5) == try rows.row(&d, *const c.Function, 7));
+}

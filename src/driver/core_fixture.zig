@@ -14,7 +14,7 @@ const graphs = @import("../core/graph_receipt.zig");
 const keys = @import("../checker/body_receipt.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
-const magic = "KSC\x02";
+const magic = "KSC\x03";
 const Warm = @import("warm_fixture.zig").Replay;
 
 pub const Action = enum { build, run, tests };
