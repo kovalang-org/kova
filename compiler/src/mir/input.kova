@@ -1,0 +1,449 @@
+//! What allocation reads of a selected body, classified once. Liveness,
+//! assignment and the local pass walk the instructions several times; each
+//! walk reads a narrow row with the instruction's allocation kind, not the
+//! whole `Op`, and operands with plain register numbers. Only `classify`
+//! reads ops. Rows are numbered as `Func`'s: instruction, operand, value and
+//! core block.
+
+import kova_selfhost::abi
+import kova_selfhost::core
+
+/// No allocation role beyond its operands and result.
+const OTHER: u8 = 0
+/// Computes a result and nothing else: without a home for its result, the
+/// local pass emits nothing for it.
+const DEAD: u8 = 1
+/// Two-address: the result is written over the first input.
+const REUSE: u8 = 2
+const DEAD_REUSE: u8 = 3
+/// A constant, rematerializable at uses in other blocks.
+const IMM: u8 = 4
+/// A constant of more than one instruction: not rematerialized.
+const WIDE_IMM: u8 = 5
+/// A slot's address, rematerializable.
+const ADDRESS: u8 = 6
+/// An edge from the middle of its block, to `x` when its check fails.
+const EXIT: u8 = 7
+const EXIT_REUSE: u8 = 8
+/// A jump to block `x`, whose parameters its operands are.
+const JUMP: u8 = 9
+/// A branch: `x` indexes its targets in `Input.targets`.
+const BRANCH: u8 = 10
+/// A switch: `x` indexes its cases' targets then its default.
+const MULTIWAY: u8 = 11
+
+struct Span {
+    start: u32,
+    size: u32,
+}
+
+fn (r: Span).end() u32 {
+    return r.start + r.size
+}
+
+const NO_SPAN: Span = Span{ start: 0, size: 0 }
+
+/// An operand: a value, and its fixed register or `NO_PREG`.
+struct Use {
+    value: u32,
+    fixed: u8,
+}
+
+const NO_USE: Use = Use{ value: NONE, fixed: NO_PREG }
+
+/// One instruction as allocation reads it, in 32 bytes.
+struct Row {
+    clobbers: u64,
+    block: u32,
+    src: Span,
+    /// The result's value, or `NONE`.
+    dst: u32,
+    x: u32,
+    /// The result's fixed register, or `NO_PREG`.
+    fixed: u8,
+    kind: u8,
+}
+
+const NO_ROW: Row = Row{
+    clobbers: 0,
+    block: 0,
+    src: NO_SPAN,
+    dst: NONE,
+    x: 0,
+    fixed: NO_PREG,
+    kind: OTHER,
+}
+
+fn (i: Row).reuses_first() bool {
+    return i.kind == REUSE || i.kind == DEAD_REUSE || i.kind == EXIT_REUSE
+}
+
+fn (i: Row).fixed_def() u64 {
+    if i.fixed == NO_PREG {
+        return 0
+    }
+    return reg_bit(i.fixed)
+}
+
+fn (i: Row).is_call(volatile_gprs: u64) bool {
+    return (i.clobbers & volatile_gprs) == volatile_gprs
+}
+
+/// Emitted only for a result with a home (`allocate.zig`'s elided
+/// materializations).
+fn (i: Row).can_skip() bool {
+    return (
+        i.kind == DEAD
+        || i.kind == DEAD_REUSE
+        || i.kind == IMM
+        || i.kind == WIDE_IMM
+        || i.kind == ADDRESS
+    )
+}
+
+/// `op`'s allocation kind, its `MIR2` tag (`write_mir2`), where `wide`
+/// tells which constants take more than one instruction.
+fn (op: Op).alloc_kind(wide: abi::WideConstant) u8 {
+    let reuses: bool = op.reuses_first_op()
+    if op.exit_target() != null {
+        if reuses {
+            return EXIT_REUSE
+        }
+        return EXIT
+    }
+    match op {
+        Op.Imm => {
+            if wide.wide(op.bits) {
+                return WIDE_IMM
+            }
+            return IMM
+        }
+        Op.Address => return ADDRESS
+        Op.Jump => return JUMP
+        Op.Branch => return BRANCH
+        Op.Switch => return MULTIWAY
+        Op.Lea, Op.LeaDisp, Op.Compare, Op.Load, Op.AluShifted => return DEAD
+        Op.Mul, Op.MulImm, Op.Alu, Op.AluImm, Op.ShiftImm, Op.Canonical => {
+            if reuses {
+                return DEAD_REUSE
+            }
+            return DEAD
+        }
+        _ => {
+            if reuses {
+                return REUSE
+            }
+            return OTHER
+        }
+    }
+}
+
+fn preg_of(r: ?Preg) u8 {
+    if r == null {
+        return NO_PREG
+    }
+    return r.n
+}
+
+fn unsanitized(s: core::Sanitizer) bool {
+    match s {
+        core::Sanitizer.None => return true
+        _ => return false
+    }
+}
+
+/// The shape of one body and its environment's register sets.
+struct Body {
+    ni: usize,
+    no: usize,
+    nv: usize,
+    nb: usize,
+    ns: usize,
+    /// The mode asked for, whatever the body got.
+    mode: Mode,
+    /// Collect loop alignment: no sanitizer.
+    layout: bool,
+    two_address: bool,
+    preserve: bool,
+    banks: [2]u64,
+    clobbers: u64,
+    pool: u64,
+}
+
+const NO_BODY: Body = Body{
+    ni: 0,
+    no: 0,
+    nv: 0,
+    nb: 0,
+    ns: 0,
+    mode: Mode.Fast,
+    layout: false,
+    two_address: false,
+    preserve: false,
+    banks: [0, 0],
+    clobbers: 0,
+    pool: 0,
+}
+
+fn (b: Body).volatile_gprs() u64 {
+    return b.banks[0] & b.clobbers
+}
+
+struct Input {
+    rows: List<Row> = List<Row>.new(),
+    operands: List<Use> = List<Use>.new(),
+    params: List<Span> = List<Span>.new(),
+    /// By value: 1 for the vector class.
+    bank: List<u8> = List<u8>.new(),
+    spare: List<u32> = List<u32>.new(),
+    /// Branch and switch targets: a count, then the core blocks.
+    targets: List<u32> = List<u32>.new(),
+}
+
+/// Read `m` for allocation with `reserved` kept out of the pool.
+fn (n: mut Input)->classify(m: Func, env: abi::RegEnv, reserved: u64, mode: Mode) Body {
+    let ni: usize = m.insts.len()
+    let no: usize = m.operands.len()
+    let nv: usize = m.types.len()
+    let nb: usize = m.params.len()
+    let ns: usize = m.spare_constants.len()
+    fit(mut n.rows, ni, NO_ROW)
+    fit(mut n.operands, no, NO_USE)
+    fit(mut n.params, nb, NO_SPAN)
+    fit(mut n.bank, nv, 0)
+    fit(mut n.spare, ns, 0)
+    n.targets->clear()
+    for k in 0..<nb {
+        let p: core::Run<ValueId> = m.params[k]
+        n.params[k] = Span{ start: p.start, size: p.count }
+    }
+    for v in 0..<nv {
+        n.bank[v] = u8(lane_float(m.types[v]))
+    }
+    for j in 0..<ns {
+        n.spare[j] = m.spare_constants[j].index
+    }
+    for j in 0..<no {
+        let u: Operand = m.operands[j]
+        n.operands[j] = Use{ value: u.value.index, fixed: preg_of(u.fixed) }
+    }
+    for at in 0..<ni {
+        let i: Inst = m.insts[at]
+        n.rows[at] = n->row(m, env, i)
+    }
+    return Body{
+        ni: ni,
+        no: no,
+        nv: nv,
+        nb: nb,
+        ns: ns,
+        mode: mode,
+        layout: unsanitized(m.sanitize),
+        two_address: env.two_address,
+        preserve: env.preserve_across_calls,
+        banks: env.classes,
+        clobbers: env.call_clobbers,
+        pool: env.allocatable() & ~reserved,
+    }
+}
+
+fn (n: mut Input)->row(m: Func, env: abi::RegEnv, i: Inst) Row {
+    let dst: u32
+    let fixed: u8
+    let d: ?Operand = i.dst
+    if d != null {
+        dst = d.value.index
+        fixed = preg_of(d.fixed)
+    } else {
+        dst = NONE
+        fixed = NO_PREG
+    }
+    let op: Op = i.op
+    var x: u32 = 0
+    let failure: ?BlockId = op.exit_target()
+    if failure != null {
+        x = failure.index
+    } else {
+        match op {
+            Op.Jump => x = op.to.index
+            Op.Branch => {
+                x = u32(n.targets.len())
+                n.targets->push(2)
+                n.targets->push(op.yes.index)
+                n.targets->push(op.no.index)
+            }
+            Op.Switch => {
+                let s: Switch = m.switches[usize(op.id)]
+                x = u32(n.targets.len())
+                n.targets->push(s.cases.count + 1)
+                for c in m.switch_cases[usize(s.cases.start)..<s.cases.end()] {
+                    n.targets->push(c.to.index)
+                }
+                n.targets->push(s.default.index)
+            }
+            _ => {}
+        }
+    }
+    let kind: u8 = op.alloc_kind(env.wide_constant)
+    return Row{
+        clobbers: i.clobbers,
+        block: i.block.index,
+        src: Span{ start: i.src.start, size: i.src.count },
+        dst: dst,
+        x: x,
+        fixed: fixed,
+        kind: kind,
+    }
+}
+
+/// A cursor over the little-endian words of a `MIR2` run.
+pub struct Words {
+    at: usize = 0,
+}
+
+pub fn Words.new() Words {
+    return Words{ .. }
+}
+
+fn (c: mut Words)->word(bytes: []u8) u32 {
+    let at: usize = c.at
+    if at + 4 > bytes.len() {
+        panic("MIR2 words end inside a body")
+    }
+    c.at += 4
+    return u32.from_little_endian(bytes[at..<c.at])
+}
+
+fn (c: mut Words)->wide(bytes: []u8) u64 {
+    let low = u64(c->word(bytes))
+    return low | (u64(c->word(bytes)) << 32)
+}
+
+fn read_preg(n: u32) u8 {
+    if n == NONE {
+        return NO_PREG
+    }
+    return u8(n)
+}
+
+/// Read one body of the `MIR2` projection the existing compiler records at
+/// the allocator (its fixture's allocation input), whose `ni` instruction
+/// count the caller read: the same rows `classify` makes of a `Func`.
+fn (n: mut Input)->read_mir2(c: mut Words, bytes: []u8, ni: u32) Body {
+    let no = usize(c->word(bytes))
+    let nv = usize(c->word(bytes))
+    let nb = usize(c->word(bytes))
+    let ns = usize(c->word(bytes))
+    let mode: Mode
+    if c->word(bytes) != 0 {
+        mode = Mode.Full
+    } else {
+        mode = Mode.Fast
+    }
+    let layout: bool = c->word(bytes) == 0
+    let two_address: bool = c->word(bytes) != 0
+    let preserve: bool = c->word(bytes) != 0
+    let gpr: u64 = c->wide(bytes)
+    let vec: u64 = c->wide(bytes)
+    let clobbers: u64 = c->wide(bytes)
+    let reserved: u64 = c->wide(bytes)
+    fit(mut n.params, nb, NO_SPAN)
+    fit(mut n.bank, nv, 0)
+    fit(mut n.spare, ns, 0)
+    fit(mut n.operands, no, NO_USE)
+    fit(mut n.rows, usize(ni), NO_ROW)
+    n.targets->clear()
+    for j in 0..<nb {
+        let start: u32 = c->word(bytes)
+        n.params[j] = Span{ start: start, size: c->word(bytes) }
+    }
+    for j in 0..<nv {
+        n.bank[j] = u8(c->word(bytes))
+    }
+    for j in 0..<ns {
+        n.spare[j] = c->word(bytes)
+    }
+    for j in 0..<no {
+        let value: u32 = c->word(bytes)
+        n.operands[j] = Use{ value: value, fixed: read_preg(c->word(bytes)) }
+    }
+    for j in 0..<usize(ni) {
+        let block: u32 = c->word(bytes)
+        let kind = u8(c->word(bytes))
+        let start: u32 = c->word(bytes)
+        let size: u32 = c->word(bytes)
+        let dst: u32 = c->word(bytes)
+        let fixed: u8 = read_preg(c->word(bytes))
+        var x: u32 = c->word(bytes)
+        let y: u32 = c->word(bytes)
+        let clobbers_here: u64 = c->wide(bytes)
+        if kind > MULTIWAY {
+            panic("MIR2 instruction kind ${kind} is unknown")
+        }
+        if kind == MULTIWAY {
+            let count: u32 = x
+            x = u32(n.targets.len())
+            n.targets->push(count + 1)
+            for _ in 0..<count {
+                n.targets->push(c->word(bytes))
+            }
+            n.targets->push(y)
+        } else if kind == BRANCH {
+            let yes: u32 = x
+            x = u32(n.targets.len())
+            n.targets->push(2)
+            n.targets->push(yes)
+            n.targets->push(y)
+        }
+        n.rows[j] = Row{
+            clobbers: clobbers_here,
+            block: block,
+            src: Span{ start: start, size: size },
+            dst: dst,
+            x: x,
+            fixed: fixed,
+            kind: kind,
+        }
+    }
+    return Body{
+        ni: usize(ni),
+        no: no,
+        nv: nv,
+        nb: nb,
+        ns: ns,
+        mode: mode,
+        layout: layout,
+        two_address: two_address,
+        preserve: preserve,
+        banks: [gpr, vec],
+        clobbers: clobbers,
+        pool: (gpr | vec) & ~reserved,
+    }
+}
+
+fn (n: Input).uses(src: Span) []Use in n {
+    return n.operands[usize(src.start)..<usize(src.end())]
+}
+
+fn (n: Input).jump_params(i: Row) Span {
+    if i.kind == JUMP {
+        return n.params[usize(i.x)]
+    }
+    return NO_SPAN
+}
+
+/// A branch's or a switch's targets.
+fn (n: Input).targets_of(i: Row) []u32 in n {
+    let at = usize(i.x)
+    let count = usize(n.targets[at])
+    return n.targets[(at + 1)..<(at + 1 + count)]
+}
+
+fn (n: mut Input)->retain(r: mut Retain) {
+    keep(mut n.rows, 32, mut r)
+    keep(mut n.operands, 8, mut r)
+    keep(mut n.params, 8, mut r)
+    keep(mut n.bank, 1, mut r)
+    keep(mut n.spare, 4, mut r)
+    keep_pushed(mut n.targets, 4, 0, mut r)
+}

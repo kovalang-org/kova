@@ -268,6 +268,13 @@ rm -rf -- "$scratch"
   )
   ```
 
+## Register allocation
+
+- `mir::Allocator` owns every allocation column (input rows, control flow and live sets, full mode's assignment, the local pass's plan) and reuses them from body to body. A body grows a column to what it needs and initializes only the prefix it reads; pushed columns are cleared, not dropped. After the body (`end_body`), the workspaces measure what they hold together, a pushed column by the room its largest body left (doubling from four rows), and drop every column at once past `WORKSPACE_BYTES` (1 MiB), so one large body does not pin its peak for the rest of the compilation.
+- Allocation reads a narrow row per instruction (`classify`), not the whole `Op`: its allocation kind, operand span, result and its pin, clobbers, and an edge word. Those are the rows of the `MIR2` projection the existing compiler records at the allocator, so `read_mir2` fills the same rows from a fixture. Walk orders, ties, bit planes, the live-word budget, weights and edit order are the existing allocator's; equal-key order after its sorts is kept, Zig's sort algorithm is not.
+- Edits and parameter homes are tagged rows (`EditKind`, `HomeKind`) rather than unions, so the plan is flat columns. `write_receipt` writes the plan as the recorded allocation receipt: outcome and counts, each point with its operand registers where emitted, the edits, spill slots, homes, and from full mode loop depths, loop alignment and the control flow columns frame layout reads. [The slice driver](tests/alloc_slice/README.md) compares it with recorded fixtures.
+- `Func.loop_depths` is the existing `liveness.depths`: loop depth by core block from the allocator's own control flow and depth-first order, for selection, which reads it before allocation (arm64's multi-instruction constants stay out of loops). It builds throwaway rows and columns per call; selection asks at most once per body.
+
 ## Not ported
 
 - `doc.zig` test “a failed write leaves no pending documents”: ordinary collections do not expose a recoverable write allocation failure or a test allocator.
@@ -279,3 +286,4 @@ rm -rf -- "$scratch"
 - Std index generation (`makeIndex` in `driver/std_units.zig`), embedding (`carried` in `std_index.zig`) and span-index serialization (`encode`, `encodeOne`, `decode`, `unlisted` and helpers) have no caller here: the formatter parses whole files and does not read or install an index. Tests of the embedded or serialized index do not apply to the in-memory index.
 - The span cache (`src/driver/spans.zig`), including the shared source digest in `a452d34f3`, is outside this package. Callers must discard a tree's cached digests if they replace its source, just as they must stop using its spelling spans.
 - The `kova doc` driver and its guide lookup tests (`0925ea5dd`) are outside this package. `doc/` is the formatter's document printer.
+- `mir/frame.zig` (frame layout), `mir/spill_report.zig` and the allocation checker (`allocate.check`): they read the whole selected body (operations, slots, lifetimes, compare flags) or emitted code offsets, which the `MIR2` rows do not carry. Their output is first observable in an emitted fragment, so they move with emission.

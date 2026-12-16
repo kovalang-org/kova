@@ -1,0 +1,1019 @@
+//! Register allocation of selected instructions. Both modes end in one
+//! backward sweep over each block, the local pass: a value used in another
+//! block has a stable slot unless full mode gave it a register for its whole
+//! life (`assign.kova`). An eviction cuts a local's register segment, leaving
+//! a reload after the cut and a store at its definition. A release build
+//! asks for full mode; past its liveness budget, or when the local pass
+//! cannot keep full mode's assignment, the body gets fast mode instead.
+
+import std
+
+/// What allocation a body got, in the existing compiler's order.
+pub enum Outcome implements std::Equality {
+    /// Fast mode, as asked (a development build).
+    Fast,
+    Full,
+    /// Fast mode: full mode's live sets were past their budget.
+    Budget,
+    /// Fast mode: the local pass could not place full mode's assignment.
+    Retreat,
+}
+
+fn (o: Outcome).word() u32 {
+    match o {
+        Outcome.Fast => return 0
+        Outcome.Full => return 1
+        Outcome.Budget => return 2
+        Outcome.Retreat => return 3
+    }
+}
+
+/// The allocation workspaces, reused from body to body, and the plan of
+/// the last body allocated, which stays readable until the next one.
+pub struct Allocator {
+    input: Input,
+    body: Body,
+    live: Live,
+    assigned: Assigned,
+    scan: Scan,
+    outcome: Outcome,
+    retain: Retain,
+    /// The most the workspaces held after a body, before any release.
+    pub peak_retained: usize,
+    /// How often holding more than `WORKSPACE_BYTES` released them.
+    pub releases: usize,
+}
+
+pub fn Allocator.new() Allocator {
+    return Allocator{
+        input: Input{ .. },
+        body: NO_BODY,
+        live: Live.new(),
+        assigned: Assigned.new(),
+        scan: Scan.new(),
+        outcome: Outcome.Fast,
+        retain: Retain{ .. },
+        peak_retained: 0,
+        releases: 0,
+    }
+}
+
+/// Allocate `m`'s registers in `mode`, keeping `reserved` out of them.
+pub fn (x: mut Allocator)->allocate(m: Func, reserved: u64, mode: Mode) Outcome {
+    x.body = x.input->classify(m, m.env(), reserved, mode)
+    return x->run()
+}
+
+/// Allocate the next body of a `MIR2` run (`read_mir2`), or return null at
+/// the run's end word.
+pub fn (x: mut Allocator)->replay_mir2(bytes: []u8, c: mut Words) ?Outcome {
+    if c.at == 0 && c->word(bytes) != MIR2_MAGIC {
+        panic("not a MIR2 run")
+    }
+    let ni: u32 = c->word(bytes)
+    if ni == MIR2_NONE {
+        return null
+    }
+    x.body = x.input->read_mir2(mut c, bytes, ni)
+    return x->run()
+}
+
+fn (x: mut Allocator)->run() Outcome {
+    let b: Body = x.body
+    var outcome = Outcome.Fast
+    if b.mode == Mode.Full {
+        outcome = Outcome.Budget
+        if x.live->analyze(x.input, b) {
+            x.assigned->assign(x.input, b, x.live)
+            if x.scan->local(x.input, b, true, x.live, x.assigned) {
+                x.outcome = Outcome.Full
+                return Outcome.Full
+            }
+            outcome = Outcome.Retreat
+        }
+    }
+    if !x.scan->local(x.input, b, false, x.live, x.assigned) {
+        panic("fast register allocation cannot place a value")
+    }
+    x.outcome = outcome
+    return outcome
+}
+
+/// Done with the last body's plan: measure what the workspaces hold, and
+/// drop all of it past `WORKSPACE_BYTES`.
+pub fn (x: mut Allocator)->end_body() {
+    x->measure(false)
+    let held: usize = x.retain.bytes
+    if held > x.peak_retained {
+        x.peak_retained = held
+    }
+    if held > WORKSPACE_BYTES {
+        x->measure(true)
+        x.releases += 1
+    }
+}
+
+/// What the workspaces hold now, as `end_body` measured it.
+pub fn (x: Allocator).retained() usize {
+    if x.retain.release {
+        return 0
+    }
+    return x.retain.bytes
+}
+
+fn (x: mut Allocator)->measure(release: bool) {
+    x.retain->start(release)
+    x.input->retain(mut x.retain)
+    x.live->retain(mut x.retain)
+    x.assigned->retain(mut x.retain)
+    x.scan->retain(mut x.retain)
+}
+
+fn receipt_words(out: mut List<u8>, xs: []u32) {
+    for x in xs {
+        put(mut out, x)
+    }
+}
+
+fn preg_word(r: u8) u32 {
+    if r == NO_PREG {
+        return NONE
+    }
+    return u32(r)
+}
+
+/// Append the last body's plan in the existing compiler's allocation receipt
+/// words: the outcome and counts, the written registers, each instruction's
+/// edit spans, result register and (where it is emitted) operand registers,
+/// the edits, spill slots' values, parameter homes, then, from full mode,
+/// block loop depths, loop alignment and the control flow frame layout reads.
+pub fn (x: Allocator).write_receipt(out: mut List<u8>) {
+    let b: Body = x.body
+    let s: Scan = x.scan
+    let full: bool = x.outcome == Outcome.Full
+    let depth: usize
+    let loops: usize
+    if full {
+        depth = b.nb
+        loops = x.live.cfg.loops.len()
+    } else {
+        depth = 0
+        loops = 0
+    }
+    put(mut out, x.outcome.word())
+    put(mut out, u32(b.ni))
+    put(mut out, u32(s.edits.len()))
+    put(mut out, u32(s.slots.len()))
+    put(mut out, u32(b.nv))
+    put(mut out, u32(depth))
+    put(mut out, u32(loops))
+    put(mut out, u32(s.written & 0xffffffff))
+    put(mut out, u32(s.written >> 32))
+    for n in 0..<b.ni {
+        let p: Point = s.points[n]
+        let i: Row = x.input.rows[n]
+        put(mut out, p.before.start)
+        put(mut out, p.before.size)
+        put(mut out, p.after.start)
+        put(mut out, p.after.size)
+        put(mut out, preg_word(p.def))
+        if i.dst == NONE || p.def != NO_PREG {
+            for r in s.uses[usize(i.src.start)..<usize(i.src.end())] {
+                put(mut out, preg_word(r))
+            }
+        }
+    }
+    for e in s.edits {
+        put(mut out, e.kind.word())
+        put(mut out, u32(e.a))
+        put(mut out, e.data)
+    }
+    receipt_words(mut out, s.slots)
+    for h in s.homes[0..<b.nv] {
+        put(mut out, h.kind.word())
+        put(mut out, h.data)
+    }
+    for d in s.depth[0..<depth] {
+        put(mut out, u32(d))
+    }
+    for row in x.live.cfg.loops[0..<loops] {
+        put(mut out, row.first)
+        put(mut out, row.skip.word())
+        put(mut out, row.run_end)
+    }
+    if full {
+        x.live.cfg.receipt(b.nb, mut out)
+    }
+}
+
+/// What an edit does. Edits can fall between a compare and its flags'
+/// readers: every encoding must preserve flags. `Edit.a` is the register it
+/// writes (`Spill`, `Save`, `Argument`: reads), `Edit.data` the register it
+/// reads (`Move`), the slot (`Reload`, `Spill`, `Save`, `Argument`), the
+/// other register (`Swap`) or the instruction it recomputes (`Remat`).
+enum EditKind implements std::Equality {
+    Move,
+    Reload,
+    Spill,
+    /// Before a call: a register global's value into its own slot, which a
+    /// reload after the call reads.
+    Save,
+    /// After a jump's arguments are in registers: one into its parameter's
+    /// slot.
+    Argument,
+    /// Exchange two registers: a cycle in a jump's parallel move.
+    Swap,
+    /// Recompute a constant or a slot address.
+    Remat,
+}
+
+fn (k: EditKind).word() u32 {
+    match k {
+        EditKind.Move => return 0
+        EditKind.Reload => return 1
+        EditKind.Spill => return 2
+        EditKind.Save => return 3
+        EditKind.Argument => return 4
+        EditKind.Swap => return 5
+        EditKind.Remat => return 6
+    }
+}
+
+/// Where a block parameter lives: each jump to its block writes it there.
+enum HomeKind implements std::Equality {
+    None,
+    Reg,
+    Slot,
+}
+
+fn (k: HomeKind).word() u32 {
+    match k {
+        HomeKind.None => return 0
+        HomeKind.Reg => return 1
+        HomeKind.Slot => return 2
+    }
+}
+
+/// One edit of the plan: see `EditKind` for `a` and `data`.
+struct Edit {
+    kind: EditKind,
+    a: u8,
+    data: u32,
+}
+
+const EMPTY_EDIT: Edit = Edit{ kind: EditKind.Move, a: 0, data: 0 }
+
+/// `data`: the register or the slot.
+struct ParamHome {
+    kind: HomeKind,
+    data: u32,
+}
+
+const NO_PARAM_HOME: ParamHome = ParamHome{ kind: HomeKind.None, data: 0 }
+
+/// An instruction in the plan: the edits before and after it, as spans of
+/// `Scan.edits`, and its result's register, `NO_PREG` when it is not
+/// emitted (a result without a home) or has none.
+struct Point {
+    before: Span,
+    after: Span,
+    def: u8,
+}
+
+const EMPTY_POINT: Point = Point{ before: NO_SPAN, after: NO_SPAN, def: NO_PREG }
+
+/// A value during the sweep: its defining block and instruction, its slot
+/// once it has one, its register while it is in one, and whether full mode
+/// recomputes it in other blocks.
+struct Info {
+    block: u32,
+    at: u32,
+    spill: u32,
+    reg: u8,
+    remat: bool,
+}
+
+const EMPTY_INFO: Info = Info{ block: NONE, at: 0, spill: NONE, reg: NO_PREG, remat: false }
+
+/// The local pass's columns and the plan it writes: points by instruction,
+/// operand registers by operand, spill slots' values by slot, parameter
+/// homes by value, loop depths by core block (full mode).
+struct Scan {
+    info: List<Info>,
+    homes: List<ParamHome>,
+    points: List<Point>,
+    uses: List<u8>,
+    slots: List<u32>,
+    edits: List<Edit>,
+    crossings: List<u32>,
+    save_slot: List<u32>,
+    depth: List<u8>,
+    written: u64,
+}
+
+/// The register state of the backward sweep through one block: which
+/// registers are active and whose (`owners`), which hold globals (never
+/// evicted) or should be avoided, and the reloads to emit after the current
+/// instruction (`restores`).
+struct BlockScan {
+    full: bool,
+    pool: u64,
+    clobbers: u64,
+    active: u64,
+    globals: u64,
+    avoid: u64,
+    rare: bool,
+    kept: u64,
+    owners: [64]u32,
+    restores: [64]Edit,
+    nr: usize,
+}
+
+fn (s: mut Scan)->spill(value: u32) u32 {
+    let v = usize(value)
+    let present: u32 = s.info[v].spill
+    if present != NONE {
+        return present
+    }
+    let slot = u32(s.slots.len())
+    s.slots->push(value)
+    s.info[v].spill = slot
+    return slot
+}
+
+fn (s: mut Scan)->add(kind: EditKind, a: u8, data: u32) {
+    match kind {
+        EditKind.Move => {
+            if u32(a) == data {
+                return
+            }
+            s.written |= reg_bit(a)
+        }
+        EditKind.Reload, EditKind.Remat => s.written |= reg_bit(a)
+        EditKind.Swap => s.written |= reg_bit(a) | reg_bit(u8(data))
+        _ => {}
+    }
+    s.edits->push(Edit{ kind: kind, a: a, data: data })
+}
+
+fn (z: mut BlockScan)->cut(s: mut Scan, r: u8) bool {
+    if z.full && (z.globals & reg_bit(r)) != 0 {
+        return false
+    }
+    let v: u32 = z.owners[usize(r)]
+    z.restores[z.nr] = Edit{ kind: EditKind.Reload, a: r, data: s->spill(v) }
+    z.nr += 1
+    s.info[usize(v)].reg = NO_PREG
+    z.active &= ~reg_bit(r)
+    return true
+}
+
+fn (z: BlockScan).without_globals(mask: u64) u64 {
+    // The fast sweep never sets globals.
+    return mask & ~z.globals
+}
+
+fn (z: BlockScan).preserved(s: Scan, bank: u64, exclude: u64) u8 {
+    var kept: u64 = z.pool & bank & ~exclude & ~z.active & ~z.clobbers & ~z.avoid
+    if z.rare {
+        kept &= z.kept | s.written
+    }
+    if kept != 0 {
+        return low_bit(kept)
+    }
+    return NO_PREG
+}
+
+fn (z: mut BlockScan)->choose(s: mut Scan, bank: u64, exclude: u64) u8 {
+    let allowed: u64 = z.pool & bank & ~exclude
+    let free: u64 = allowed & ~z.active
+    if free != 0 {
+        if (free & ~z.avoid) != 0 {
+            return prefer(free & ~z.avoid, z.clobbers)
+        }
+        return prefer(free, z.clobbers)
+    }
+    let victims: u64 = z.without_globals(allowed)
+    if victims == 0 {
+        return NO_PREG
+    }
+    let victim: u8 = prefer(victims, z.clobbers)
+    if !z->cut(mut s, victim) {
+        return NO_PREG
+    }
+    return victim
+}
+
+fn (z: mut BlockScan)->bind(s: mut Scan, v: u32, r: u8) {
+    s.info[usize(v)].reg = r
+    z.active |= reg_bit(r)
+    z.owners[usize(r)] = v
+}
+
+fn (z: mut BlockScan)->activate(s: mut Scan, a: Act) bool {
+    if (z.active & reg_bit(a.reg)) != 0 {
+        if z.owners[usize(a.reg)] == a.value {
+            return true
+        }
+        if !z->cut(mut s, a.reg) {
+            return false
+        }
+    }
+    z->bind(mut s, a.value, a.reg)
+    z.globals |= reg_bit(a.reg)
+    return true
+}
+
+fn (z: mut BlockScan)->restore_saved(s: mut Scan, saves: []Save, operands: []Use) ?u64 {
+    var saved: u64 = 0
+    for x in saves {
+        if (z.active & reg_bit(x.reg)) == 0 || z.owners[usize(x.reg)] != x.value {
+            return null
+        }
+        for u in operands {
+            if u.fixed == x.reg && u.value != x.value {
+                return null
+            }
+        }
+        saved |= reg_bit(x.reg)
+        let v = usize(x.value)
+        if s.save_slot[v] == NONE {
+            s.save_slot[v] = u32(s.slots.len())
+            s.slots->push(x.value)
+        }
+        z.restores[z.nr] = Edit{ kind: EditKind.Reload, a: x.reg, data: s.save_slot[v] }
+        z.nr += 1
+    }
+    return saved
+}
+
+fn (z: BlockScan).restore(s: mut Scan) {
+    for e in z.restores[0..<z.nr] {
+        s->add(e.kind, e.a, e.data)
+    }
+}
+
+fn (x: Info).home(block: u32, full: bool) u8 {
+    if full && x.remat && x.block != block {
+        return NO_PREG
+    }
+    return x.reg
+}
+
+fn passes_itself(homes: []ParamHome, params: Span, value: u32, j: usize) bool {
+    let p = usize(params.start) + j
+    return j < usize(params.size) && usize(value) == p && homes[p].kind == HomeKind.Slot
+}
+
+fn (s: mut Scan)->transfer(params: Span, operands: []Use, start: usize) {
+    var src = [8]u8.filled(0)
+    var dst = [8]u8.filled(0)
+    var count: usize = 0
+    for j in 0..<usize(params.size) {
+        let home: ParamHome = s.homes[usize(params.start) + j]
+        let r: u8 = s.uses[start + j]
+        if home.kind == HomeKind.Slot {
+            if operands[j].value != params.start + u32(j) {
+                s->add(EditKind.Argument, r, home.data)
+            }
+        } else if home.kind == HomeKind.Reg && home.data != u32(r) {
+            src[count] = r
+            dst[count] = u8(home.data)
+            count += 1
+        }
+    }
+    for count != 0 {
+        var ready: usize = count
+        for x in 0..<count {
+            var read = false
+            for y in 0..<count {
+                if y != x && src[y] == dst[x] {
+                    read = true
+                    break
+                }
+            }
+            if !read {
+                ready = x
+                break
+            }
+        }
+        if ready != count {
+            s->add(EditKind.Move, dst[ready], u32(src[ready]))
+        } else {
+            ready = 0
+            let from: u8 = src[0]
+            let to: u8 = dst[0]
+            s->add(EditKind.Swap, from, u32(to))
+            for j in 1..<count {
+                if src[j] == from {
+                    src[j] = to
+                } else if src[j] == to {
+                    src[j] = from
+                }
+            }
+        }
+        count -= 1
+        src[ready] = src[count]
+        dst[ready] = dst[count]
+    }
+}
+
+struct SpillCopies {
+    live: u64,
+    slots: [64]u32,
+}
+
+fn (c: mut SpillCopies)->set(r: u8, slot: u32) {
+    c.slots[usize(r)] = slot
+    c.live |= reg_bit(r)
+}
+
+fn (c: mut SpillCopies)->move(to: u8, from: u8) {
+    if (c.live & reg_bit(from)) != 0 {
+        c->set(to, c.slots[usize(from)])
+    } else {
+        c.live &= ~reg_bit(to)
+    }
+}
+
+fn (c: mut SpillCopies)->edit(e: mut Edit) {
+    let a: u8 = e.a
+    let data: u32 = e.data
+    match e.kind {
+        EditKind.Reload => {
+            var from: u8 = NO_PREG
+            let mask: u64 = reg_bit(a)
+            if (c.live & mask) != 0 && c.slots[usize(a)] == data {
+                from = a
+            } else {
+                var others: u64 = c.live & ~mask
+                for others != 0 {
+                    let k: u8 = low_bit(others)
+                    if c.slots[usize(k)] == data {
+                        from = k
+                        break
+                    }
+                    others &= others - 1
+                }
+            }
+            c->set(a, data)
+            if from != NO_PREG {
+                e.* = Edit{ kind: EditKind.Move, a: a, data: u32(from) }
+            }
+        }
+        EditKind.Spill, EditKind.Save => c->set(a, data)
+        EditKind.Argument => c.live = 0
+        EditKind.Move => c->move(a, u8(data))
+        EditKind.Remat => c.live &= ~reg_bit(a)
+        EditKind.Swap => {
+            let b = u8(data)
+            let both: u64 = reg_bit(a) | reg_bit(b)
+            if (c.live & both) == both {
+                c.slots->swap(usize(a), usize(b))
+            } else if (c.live & reg_bit(a)) != 0 {
+                c->move(b, a)
+                c.live &= ~reg_bit(a)
+            } else if (c.live & reg_bit(b)) != 0 {
+                c->move(a, b)
+                c.live &= ~reg_bit(b)
+            }
+        }
+    }
+}
+
+fn (s: mut Scan)->forward_spills(insts: []Row, start: usize, stop: usize, first: usize) {
+    var reloads: usize = 0
+    var stores: usize = 0
+    for e in s.edits[first..] {
+        match e.kind {
+            EditKind.Reload => reloads += 1
+            EditKind.Spill, EditKind.Save => stores += 1
+            _ => {}
+        }
+        if reloads != 0 && reloads + stores >= 2 {
+            break
+        }
+    }
+    if reloads == 0 || reloads + stores < 2 {
+        return
+    }
+    var copies = SpillCopies{ live: 0, slots: [64]u32.filled(0) }
+    for at in start..<stop {
+        let i: Row = insts[at]
+        let p: Point = s.points[at]
+        if i.dst == NONE || p.def != NO_PREG {
+            for j in usize(p.before.start)..<usize(p.before.end()) {
+                copies->edit(mut s.edits[j])
+            }
+            copies.live &= ~i.clobbers
+            if p.def != NO_PREG {
+                copies.live &= ~reg_bit(p.def)
+            }
+        }
+        for j in usize(p.after.start)..<usize(p.after.end()) {
+            copies->edit(mut s.edits[j])
+        }
+    }
+}
+
+fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) bool {
+    s.written = 0
+    s.edits->clear()
+    s.slots->clear()
+    fit(mut s.info, b.nv, EMPTY_INFO)
+    fit(mut s.homes, b.nv, NO_PARAM_HOME)
+    fit(mut s.points, b.ni, EMPTY_POINT)
+    fit(mut s.uses, b.no, NO_PREG)
+    paint(mut s.homes[0..<b.nv], NO_PARAM_HOME)
+    for at in 0..<b.ni {
+        let i: Row = m.rows[at]
+        if i.dst != NONE {
+            s.info[usize(i.dst)] = Info{
+                block: i.block,
+                at: u32(at),
+                spill: NONE,
+                reg: NO_PREG,
+                remat: false,
+            }
+        }
+    }
+    let cross_calls: bool = full && b.preserve
+    if cross_calls {
+        fit(mut s.crossings, b.ni + 1, 0)
+        let gprs: u64 = b.volatile_gprs()
+        s.crossings[0] = 0
+        for at in 0..<b.ni {
+            s.crossings[at + 1] = s.crossings[at] + u32((m.rows[at].clobbers & gprs) != 0)
+        }
+    }
+    var z = BlockScan{
+        full: full,
+        pool: b.pool,
+        clobbers: b.clobbers,
+        active: 0,
+        globals: 0,
+        avoid: 0,
+        rare: false,
+        kept: 0,
+        owners: [64]u32.filled(0),
+        restores: [64]Edit.filled(EMPTY_EDIT),
+        nr: 0,
+    }
+    if full {
+        z.kept = a.kept
+    }
+    for k in 0..<b.nb {
+        let ps: Span = m.params[k]
+        for v in usize(ps.start)..<usize(ps.end()) {
+            s.info[v] = Info{ block: u32(k), at: 0, spill: NONE, reg: NO_PREG, remat: false }
+        }
+    }
+    if full {
+        for v in 0..<b.nv {
+            s.info[v].remat = l.remat[v]
+        }
+        let count = usize(l.def_start[l.cfg.ids.len()])
+        for v in l.globals[0..<count] {
+            let x = usize(v)
+            if a.home[x] != NO_PREG {
+                s.info[x].reg = a.home[x]
+                s.info[x].remat = false
+            } else if !s.info[x].remat {
+                s->spill(v)
+            }
+        }
+        for ps in m.params[0..<b.nb] {
+            for v in usize(ps.start)..<usize(ps.end()) {
+                let i: Info = s.info[v]
+                if i.reg != NO_PREG {
+                    s.homes[v] = ParamHome{ kind: HomeKind.Reg, data: u32(i.reg) }
+                } else if i.spill != NONE {
+                    s.homes[v] = ParamHome{ kind: HomeKind.Slot, data: i.spill }
+                }
+            }
+        }
+    } else {
+        for ps in m.params[0..<b.nb] {
+            for v in usize(ps.start)..<usize(ps.end()) {
+                let slot: u32 = s->spill(u32(v))
+                s.homes[v] = ParamHome{ kind: HomeKind.Slot, data: slot }
+            }
+        }
+        for i in m.rows[0..<b.ni] {
+            for u in m.uses(i.src) {
+                if s.info[usize(u.value)].block != i.block {
+                    s->spill(u.value)
+                }
+            }
+        }
+    }
+    if full && a.saves.len() != 0 {
+        fit(mut s.save_slot, b.nv, NONE)
+        paint(mut s.save_slot[0..<b.nv], NONE)
+    }
+    var act: usize = 0
+    var act_end: usize = 0
+    var save: usize = 0
+    var stop: usize = b.ni
+    var first_edit: usize = 0
+    var n: usize = b.ni
+    for n != 0 {
+        n -= 1
+        let i: Row = m.rows[n]
+        if n + 1 == b.ni || m.rows[n + 1].block != i.block {
+            if z.without_globals(z.active) != 0 {
+                return false
+            }
+            z.active = 0
+            z.globals = 0
+            if b.mode == Mode.Full {
+                if s.edits.len() - first_edit >= 2 {
+                    s->forward_spills(m.rows, n + 1, stop, first_edit)
+                }
+                stop = n + 1
+                first_edit = s.edits.len()
+            }
+            if full {
+                let k = usize(l.cfg.index[usize(i.block)])
+                act = usize(a.act_start[k])
+                act_end = usize(a.act_start[k + 1])
+                z.avoid = a.block_regs[k]
+                z.rare = l.call_weight[k] < 64
+            }
+        }
+        let operands: []Use = m.uses(i.src)
+        z.nr = 0
+        for full && act < act_end && usize(a.acts[act].at) == n && !a.acts[act].late {
+            if !z->activate(mut s, a.acts[act]) {
+                return false
+            }
+            act += 1
+        }
+        var fixed: u64 = 0
+        for u in operands {
+            if u.fixed != NO_PREG {
+                fixed |= reg_bit(u.fixed)
+            }
+        }
+        let dst = usize(i.dst)
+        let dst_home: u8
+        if i.dst != NONE {
+            dst_home = s.info[dst].reg
+            if dst_home == NO_PREG && s.info[dst].spill == NONE && i.can_skip() {
+                for full && act < act_end && usize(a.acts[act].at) == n {
+                    if !z->activate(mut s, a.acts[act]) {
+                        return false
+                    }
+                    act += 1
+                }
+                let start: usize = s.edits.len()
+                z.restore(mut s)
+                s.points[n] = Point{
+                    before: NO_SPAN,
+                    after: Span{ start: u32(start), size: u32(s.edits.len() - start) },
+                    def: NO_PREG,
+                }
+                continue
+            }
+        } else {
+            dst_home = NO_PREG
+        }
+        if dst_home != NO_PREG {
+            z.active &= ~reg_bit(dst_home)
+            z.globals &= ~reg_bit(dst_home)
+        }
+        let saves_here: usize = save
+        let saved: u64
+        if full && save < a.saves.len() && usize(a.saves[save].at) == n {
+            for save < a.saves.len() && usize(a.saves[save].at) == n {
+                save += 1
+            }
+            let restored: ?u64 = z->restore_saved(mut s, a.saves[saves_here..<save], operands)
+            if restored == null {
+                return false
+            }
+            saved = restored
+        } else {
+            saved = 0
+        }
+        var conflicts: u64 = z.active & ~saved & (fixed | i.clobbers | i.fixed_def())
+        for conflicts != 0 {
+            let r: u8 = prefer(conflicts, z.clobbers)
+            if !z->cut(mut s, r) {
+                return false
+            }
+            conflicts &= ~reg_bit(r)
+        }
+        for full && act < act_end && usize(a.acts[act].at) == n {
+            if !z->activate(mut s, a.acts[act]) {
+                return false
+            }
+            act += 1
+        }
+        var homed: u64 = fixed
+        for u in operands {
+            let h: u8 = s.info[usize(u.value)].home(i.block, full)
+            if h != NO_PREG {
+                homed |= reg_bit(h)
+            }
+        }
+        var def: u8 = NO_PREG
+        let dst_mask: u64
+        let reuses: bool = b.two_address && i.reuses_first()
+        if i.dst != NONE {
+            def = i.fixed
+            if def == NO_PREG {
+                def = dst_home
+                if def != NO_PREG && (homed & reg_bit(def)) != 0 && reuses {
+                    for u in operands[1..] {
+                        let h: u8
+                        if u.fixed != NO_PREG {
+                            h = u.fixed
+                        } else {
+                            h = s.info[usize(u.value)].home(i.block, full)
+                        }
+                        if h == def {
+                            def = NO_PREG
+                            break
+                        }
+                    }
+                }
+                if def == NO_PREG {
+                    def = z->choose(mut s, b.banks[usize(m.bank[dst])], homed)
+                    if def == NO_PREG {
+                        return false
+                    }
+                }
+            }
+            dst_mask = reg_bit(def)
+            s.written |= dst_mask
+        } else {
+            dst_mask = 0
+        }
+        let before: usize = s.edits.len()
+        if saved != 0 {
+            for x in a.saves[saves_here..<save] {
+                if x.store {
+                    s->add(EditKind.Save, x.reg, s.save_slot[usize(x.value)])
+                }
+            }
+        }
+        var taken: u64 = homed | dst_mask
+        let params: Span = m.jump_params(i)
+        let start = usize(i.src.start)
+        for j in 0..<operands.len() {
+            let u: Use = operands[j]
+            let v: Info = s.info[usize(u.value)]
+            if passes_itself(s.homes, params, u.value, j) {
+                s.uses[start + j] = 0
+                continue
+            }
+            let v_home: u8 = v.home(i.block, full)
+            var dup: u8 = NO_PREG
+            for x in 0..<j {
+                let prev: Use = operands[x]
+                if (
+                    prev.value == u.value
+                    && prev.fixed == NO_PREG
+                    && !passes_itself(s.homes, params, prev.value, x)
+                ) {
+                    dup = s.uses[start + x]
+                    break
+                }
+            }
+            let bank: u64 = b.banks[usize(m.bank[usize(u.value)])]
+            let crossed: bool = (
+                cross_calls
+                && v_home == NO_PREG
+                && v.spill == NONE
+                && v.block == i.block
+                && s.crossings[n] > s.crossings[usize(v.at) + 1]
+            )
+            var r: u8 = u.fixed
+            if r == NO_PREG {
+                r = dup
+            }
+            if r == NO_PREG {
+                r = v_home
+            }
+            if (
+                r == NO_PREG
+                && j == 0
+                && reuses
+                && (dst_mask & homed) == 0
+                && (dst_mask & bank) != 0
+            ) {
+                r = def
+            }
+            if r == NO_PREG && full && j < usize(params.size) {
+                let h: ParamHome = s.homes[usize(params.start) + j]
+                if h.kind == HomeKind.Reg && ((taken | z.active) & reg_bit(u8(h.data))) == 0 {
+                    r = u8(h.data)
+                }
+            }
+            if r == NO_PREG && crossed {
+                r = z.preserved(s, bank, taken)
+            }
+            if r == NO_PREG {
+                r = z->choose(mut s, bank, taken)
+                if r == NO_PREG {
+                    return false
+                }
+            }
+            s.uses[start + j] = r
+            taken |= reg_bit(r)
+            if dup == r {
+                continue
+            }
+            if v_home != NO_PREG {
+                s->add(EditKind.Move, r, u32(v_home))
+            } else if full && v.remat && v.block != i.block {
+                s->add(EditKind.Remat, r, l.def_at[usize(u.value)])
+            } else if v.spill != NONE {
+                s->add(EditKind.Reload, r, v.spill)
+            } else {
+                if u.fixed != NO_PREG && z.without_globals(b.pool & bank & ~taken) == 0 {
+                    let slot: u32 = s->spill(u.value)
+                    s->add(EditKind.Reload, r, slot)
+                    continue
+                }
+                var h: u8 = r
+                if u.fixed != NO_PREG {
+                    if full && (b.pool & bank & reg_bit(r)) != 0 {
+                        if crossed {
+                            let candidate: u8 = z.preserved(s, bank, taken)
+                            if candidate != NO_PREG {
+                                h = candidate
+                            }
+                        }
+                    } else {
+                        h = z->choose(mut s, bank, taken)
+                        if h == NO_PREG {
+                            return false
+                        }
+                    }
+                }
+                z->bind(mut s, u.value, h)
+                taken |= reg_bit(h)
+                s->add(EditKind.Move, r, u32(h))
+            }
+        }
+        let after: usize = s.edits.len()
+        if i.kind == JUMP {
+            s->transfer(params, operands, start)
+        }
+        if def != NO_PREG {
+            if dst_home != NO_PREG {
+                s->add(EditKind.Move, dst_home, u32(def))
+            }
+            let slot: u32 = s.info[dst].spill
+            if slot != NONE {
+                s->add(EditKind.Spill, def, slot)
+            }
+        }
+        z.restore(mut s)
+        s.points[n] = Point{
+            before: Span{ start: u32(before), size: u32(after - before) },
+            after: Span{ start: u32(after), size: u32(s.edits.len() - after) },
+            def: def,
+        }
+    }
+    if z.without_globals(z.active) != 0 {
+        return false
+    }
+    if b.mode == Mode.Full && s.edits.len() - first_edit >= 2 {
+        s->forward_spills(m.rows, 0, stop, first_edit)
+    }
+    if full {
+        fit(mut s.depth, b.nb, 0)
+        l.cfg.depth_by_block(mut s.depth[0..<b.nb])
+    }
+    return true
+}
+
+fn Scan.new() Scan {
+    return Scan{
+        info: List<Info>.new(),
+        homes: List<ParamHome>.new(),
+        points: List<Point>.new(),
+        uses: List<u8>.new(),
+        slots: List<u32>.new(),
+        edits: List<Edit>.new(),
+        crossings: List<u32>.new(),
+        save_slot: List<u32>.new(),
+        depth: List<u8>.new(),
+        written: 0,
+    }
+}
+
+fn (x: mut Scan)->retain(r: mut Retain) {
+    keep(mut x.info, 16, mut r)
+    keep(mut x.homes, 8, mut r)
+    keep(mut x.points, 20, mut r)
+    keep(mut x.uses, 1, mut r)
+    keep_pushed(mut x.slots, 4, 0, mut r)
+    keep_pushed(mut x.edits, 12, 0, mut r)
+    keep(mut x.crossings, 4, mut r)
+    keep(mut x.save_slot, 4, mut r)
+    keep(mut x.depth, 1, mut r)
+}

@@ -1,0 +1,194 @@
+//! Shared helpers of the allocation workspaces: bit sets of registers,
+//! saturating weights, and dense columns reused from body to body.
+//!
+//! Every column is a `List` the workspace owns, indexed by a body-local
+//! number (instruction, operand, value, block index, global). A body grows a
+//! column to what it needs and initializes only the prefix it reads. After
+//! the body, the workspaces measure what they hold together (`Retain`) and
+//! drop every column at once when that passes `WORKSPACE_BYTES`, so one large
+//! body does not pin its peak for the rest of the compilation.
+
+import std
+import std::math
+
+/// No register, in the workspaces' one-byte register columns.
+const NO_PREG: u8 = u8.MAX
+
+/// What the allocation workspaces keep between bodies, all columns together.
+pub const WORKSPACE_BYTES: usize = 1024 * 1024
+
+fn reg_bit(r: u8) u64 {
+    return 1 << u64(r)
+}
+
+// Nonzero input. The de Bruijn multiply indexes the isolated low bit.
+const LOW_BITS: [64]u8 = [
+    0,
+    1,
+    48,
+    2,
+    57,
+    49,
+    28,
+    3,
+    61,
+    58,
+    50,
+    42,
+    38,
+    29,
+    17,
+    4,
+    62,
+    55,
+    59,
+    36,
+    53,
+    51,
+    43,
+    22,
+    45,
+    39,
+    33,
+    30,
+    24,
+    18,
+    12,
+    5,
+    63,
+    47,
+    56,
+    27,
+    60,
+    41,
+    37,
+    16,
+    54,
+    35,
+    52,
+    21,
+    44,
+    32,
+    23,
+    11,
+    46,
+    26,
+    40,
+    15,
+    34,
+    20,
+    31,
+    10,
+    25,
+    14,
+    19,
+    9,
+    13,
+    8,
+    7,
+    6,
+]
+
+/// The lowest set bit of a nonzero word.
+fn low_bit(bits: u64) u8 {
+    return LOW_BITS[usize(((bits & (0 -% bits)) *% 0x03f79d71b4cb0a89) >> 58)]
+}
+
+fn population(bits: u64) i32 {
+    let a: u64 = bits -% ((bits >> 1) & 0x5555555555555555)
+    let b: u64 = (a & 0x3333333333333333) +% ((a >> 2) & 0x3333333333333333)
+    let c: u64 = (b +% (b >> 4)) & 0x0f0f0f0f0f0f0f0f
+    return i32((c *% 0x0101010101010101) >> 56)
+}
+
+fn plus_sat(a: u64, b: u64) u64 {
+    let sum: u64 = a +% b
+    if sum < a {
+        return u64.MAX
+    }
+    return sum
+}
+
+fn times_sat(a: u64, b: u64) u64 {
+    return math::checked_mul(a, b) ?? u64.MAX
+}
+
+/// `RegEnv.first`: of a nonzero set, a register a call writes, else the
+/// lowest.
+fn prefer(candidates: u64, clobbers: u64) u8 {
+    let volatile: u64 = candidates & clobbers
+    if volatile != 0 {
+        return low_bit(volatile)
+    }
+    if candidates == 0 {
+        panic("no register to allocate from an empty set")
+    }
+    return low_bit(candidates)
+}
+
+/// Grow a column to at least `n` rows without copying the previous body's
+/// rows. The caller initializes the prefix it reads.
+fn fit<T: std::Clone>(xs: mut List<T>, n: usize, x: T) {
+    if xs.len() < n {
+        xs.* = List<T>.filled(math::max(n, xs.len() * 2), x)
+    }
+}
+
+fn paint<T: std::Clone>(xs: mut []T, x: T) {
+    for i in 0..<xs.len() {
+        xs[i] = x.clone()
+    }
+}
+
+/// The bytes the workspaces hold after a body, all columns together, or
+/// the release of all of them. Widths are each row's bytes as laid out (the
+/// language has no size query). A column `fit` sized holds what it was
+/// filled with. A column built by pushes keeps the room of the most it ever
+/// held, which doubles from 4 rows: `highs` remembers that per column, in
+/// the fixed order the workspaces measure them, until a release.
+pub struct Retain {
+    pub bytes: usize = 0,
+    release: bool = false,
+    highs: List<usize> = List<usize>.new(),
+    at: usize = 0,
+}
+
+fn (r: mut Retain)->start(release: bool) {
+    r.bytes = 0
+    r.release = release
+    r.at = 0
+}
+
+fn keep<T>(xs: mut List<T>, width: usize, r: mut Retain) {
+    if r.release {
+        xs.* = List<T>.new()
+        return
+    }
+    if xs.len() != 0 {
+        r.bytes += math::max(xs.len(), 4) * width
+    }
+}
+
+/// A pushed column: `bound` is the most rows a body could have pushed when
+/// the column was emptied again before the body ended (a stack), else 0.
+fn keep_pushed<T>(xs: mut List<T>, width: usize, bound: usize, r: mut Retain) {
+    let k: usize = r.at
+    r.at += 1
+    if r.highs.len() <= k {
+        r.highs->push(0)
+    }
+    if r.release {
+        xs.* = List<T>.new()
+        r.highs[k] = 0
+        return
+    }
+    let high: usize = math::max(r.highs[k], math::max(xs.len(), bound))
+    r.highs[k] = high
+    if high != 0 {
+        var room: usize = 4
+        for room < high {
+            room *= 2
+        }
+        r.bytes += room * width
+    }
+}
