@@ -142,15 +142,27 @@ class Key(unittest.TestCase):
 
     def test_capture_gets_exactly_the_keyed_flags(self):
         parser = seam_fixtures.arguments()
+        named = set()
         for argv in ([], ['--release', '--out-of-line', 'app::separate'], ['--release', '--budget'], ['--warm'],
                      ['--invalid'], ['--archive'], ['--pack'], ['--link-refused'], ['--no-prefix'], ['--plan-refused']):
             with self.subTest(argv=argv):
-                args = vars(parser.parse_args(['--main', 'HEAD', 'in', 'out', *argv]))
-                flags = {k: v for k, v in args.items() if k not in seam_fixtures.NOT_FLAGS}
-                again = vars(parser.parse_args(['k', 'in', 'out', *seam_fixtures.flag_argv(flags)]))
-                self.assertEqual({k: v for k, v in again.items() if k not in seam_fixtures.NOT_FLAGS}, flags)
-                self.assertEqual(set(flags), {'release', 'invalid', 'warm', 'archive', 'out_of_line', 'budget', 'pack',
-                                              'link_refused', 'no_prefix', 'plan_refused'})
+                flags = seam_fixtures.capture_flags(parser.parse_args(['--main', 'HEAD', 'in', 'out', *argv]))
+                again = parser.parse_args(['k', 'in', 'out', *seam_fixtures.flag_argv(flags)])
+                self.assertEqual(seam_fixtures.capture_flags(again), flags)
+                named |= set(flags)
+        self.assertEqual(named, {'release', 'invalid', 'warm', 'archive', 'out_of_line', 'budget', 'pack',
+                                 'link_refused', 'no_prefix', 'plan_refused'})
+
+    def test_a_new_unset_flag_keeps_existing_keys(self):
+        old, new = seam_fixtures.arguments(), seam_fixtures.arguments()
+        new.add_argument('--new-switch', action='store_true')
+        new.add_argument('--new-value')
+        for argv in ([], ['--release', '--out-of-line', 'app::separate'], ['--warm']):
+            with self.subTest(argv=argv):
+                flags = [seam_fixtures.capture_flags(parser.parse_args(['--main', 'HEAD', 'in', 'out', *argv]))
+                         for parser in (old, new)]
+                self.assertEqual(*flags)
+                self.assertEqual(*map(baseline.digest, flags))
 
 
 if __name__ == '__main__':

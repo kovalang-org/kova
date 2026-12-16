@@ -18,7 +18,11 @@ import oracle
 from oracle import ROOT, STORE, Side, controls, pin_times, queued, require_local_links
 
 SEAM_STORE = Path('/var/tmp') / f'kova-seams-{os.geteuid()}'
-# Every other option is a capture flag: it is part of the store key and passed to the capture.
+# Part of the store key instead of this harness's bytes. Bump it by hand when a change alters what a capture holds
+# for the same install, input and flags: the commands or environment run() uses (including oracle.Side and
+# oracle.pin_times), what it checks, or the files it keeps. A comment, a new check that every existing capture passes, or a new flag that defaults off needs no bump.
+CAPTURE_FORMAT = 1
+# Every other option is a capture flag: passed to the capture and, when set, part of the store key.
 NOT_FLAGS = {'paths', 'main', 'lease'}
 
 
@@ -49,6 +53,7 @@ def checker_lanes(path):
 
 def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False, pack=False,
         link_refused=False, no_prefix=False, plan_refused=False):
+    # Bump CAPTURE_FORMAT when an edit here changes what a capture runs, checks or keeps.
     work.mkdir()
     target = source.name
     # Apple's linker otherwise hashes its input objects' modification times
@@ -275,6 +280,11 @@ def main_install(sha):
     return max(variants, key=lambda p: p.stat().st_mtime_ns)
 
 
+def capture_flags(args):
+    """The capture flags ARGS sets. A flag left at its default (False or None) is absent, so adding one keeps keys."""
+    return {k: v for k, v in vars(args).items() if k not in NOT_FLAGS and v not in (False, None)}
+
+
 def flag_argv(flags):
     for name, value in sorted(flags.items()):
         if value is True:
@@ -287,8 +297,9 @@ def stored(args, source, work):
     """Copy the store's capture of SOURCE by main's install into WORK, capturing and publishing it on a miss.
 
     The key is everything a capture reads: main's commit and tree, the install's bytes and store entry, the input's
-    name and bytes, every capture flag, the host toolchain and controls, and this harness. Branch builds never
-    capture here: the only compiler is main's stored install.
+    name and bytes, the capture flags that are set, the host toolchain and controls, and CAPTURE_FORMAT, which
+    stands for this harness: bump it when a change alters what a capture holds. Branch builds never capture here:
+    the only compiler is main's stored install.
     """
     sys.path[:0] = [str(ROOT / 'tools')]
     from shared_host import SHARED_HOST
@@ -305,14 +316,13 @@ def stored(args, source, work):
     sha = git(f'{args.main}^{{commit}}')
     variant = main_install(sha)
     bin_dir = variant / 'install/bin'
-    flags = {k: v for k, v in vars(args).items() if k not in NOT_FLAGS}
+    flags = capture_flags(args)
     zig_cache = str(Path(pwd.getpwuid(os.geteuid()).pw_dir) / '.cache/zig')
     metadata = dict(
         commit=sha, tree=git(f'{sha}^{{tree}}'), install=dict(entry=str(variant), files=install_digest(bin_dir)),
         input=dict(name=source.name, files=tree_digest(source)), flags=flags, controls=pins,
         host=baseline.host_inputs(pins | {'ZIG_GLOBAL_CACHE_DIR': zig_cache}), python=sys.version,
-        shared_host=SHARED_HOST, recipe=[baseline.file_digest(ROOT / 'tools/selfhost' / name) for name in
-                                         ('seam_fixtures.py', 'oracle.py', 'compare.py', 'baseline.py')])
+        shared_host=SHARED_HOST, capture_format=CAPTURE_FORMAT)
 
     def capture(staging, fds):
         # Capture private copies, checked against the key: a concurrent edit or eviction cannot change the receipt.
