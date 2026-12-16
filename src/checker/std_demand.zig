@@ -8,38 +8,27 @@ const A = std.mem.Allocator;
 const Type = C.Type;
 const Error = error{ OutOfMemory, Stale };
 
-pub const Roots = struct {
-    instances: std.ArrayList(C.Call) = .empty,
-    recipes: std.ArrayList(Recipe) = .empty,
-    witnesses: std.ArrayList(struct { iface: u32, impl: Type }) = .empty,
-
-    const Recipe = struct {
-        op: enum { drop, clone, equal, hash, literal, text },
-        ty: F.ValueTypeId,
+pub fn resolve(roots: *C.StdRoots, a: A, table: *const Table, functions: *const C.Functions) !void {
+    var templates: std.StringHashMapUnmanaged(u32) = .empty;
+    for (C.functionRows(functions), 0..) |f, i| if (f.generic) {
+        try templates.put(a, f.identity orelse continue, @intCast(i));
     };
-
-    pub fn resolve(roots: *Roots, a: A, table: *const Table, functions: *const C.Functions) !void {
-        var templates: std.StringHashMapUnmanaged(u32) = .empty;
-        for (C.functionRows(functions), 0..) |f, i| if (f.generic) {
-            try templates.put(a, f.identity orelse continue, @intCast(i));
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("../std_demand.txt"), '\n');
+    while (lines.next()) |line| {
+        var r: Reader = .{ .a = a, .table = table, .rest = line };
+        r.root(roots, &templates) catch |err| switch (err) {
+            error.Stale => continue,
+            error.OutOfMemory => return error.OutOfMemory,
         };
-        var lines = std.mem.tokenizeScalar(u8, @embedFile("../std_demand.txt"), '\n');
-        while (lines.next()) |line| {
-            var r: Reader = .{ .a = a, .table = table, .rest = line };
-            r.root(roots, &templates) catch |err| switch (err) {
-                error.Stale => continue,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-        }
     }
-};
+}
 
 const Reader = struct {
     a: A,
     table: *const Table,
     rest: []const u8,
 
-    fn root(r: *Reader, roots: *Roots, templates: *const std.StringHashMapUnmanaged(u32)) Error!void {
+    fn root(r: *Reader, roots: *C.StdRoots, templates: *const std.StringHashMapUnmanaged(u32)) Error!void {
         if (r.eat("kova|I")) {
             const i = templates.get(try r.part()) orelse return error.Stale;
             const args = try r.arguments();
@@ -57,7 +46,7 @@ const Reader = struct {
         const cleanup = r.eat("core cleanup|drop.");
         const display = r.eat("core display|");
         if (!clone and !cleanup and !display and !r.eat("core key|")) return;
-        const op: @FieldType(Roots.Recipe, "op") = if (clone) .clone else if (cleanup) .drop else std.meta.stringToEnum(@FieldType(Roots.Recipe, "op"), try r.until('.')) orelse return error.Stale;
+        const op: @FieldType(C.StdRoots.Recipe, "op") = if (clone) .clone else if (cleanup) .drop else std.meta.stringToEnum(@FieldType(C.StdRoots.Recipe, "op"), try r.until('.')) orelse return error.Stale;
         const mode: F.ValueTypeId.Mode = if (display or cleanup) std.meta.stringToEnum(F.ValueTypeId.Mode, try r.until('.')) orelse return error.Stale else .value;
         const t = try r.ty();
         if (r.rest.len != 0) return error.Stale;

@@ -39,8 +39,10 @@ pub const Cache = struct {
     // Probes, pending writes and specialization events die with checking;
     // only the image summaries need to survive until translation.
     temporary: @import("../scratch_arena.zig") = .{},
-    summaries: std.AutoHashMapUnmanaged(Root, bodies.Summary) = .empty,
+    summaries: C.Replay.Summaries = .empty,
+    replay_sources: std.ArrayList(bodies.Source) = .empty,
     table: tables.Table = undefined,
+
     pending: std.ArrayList(Entry) = .empty,
     values: std.ArrayList(u8) = .empty,
     /// An image check takes a body's specialization events from the
@@ -58,6 +60,20 @@ pub const Cache = struct {
     audit: bool = false,
     /// Verification: what the world would replay, in this world's positions.
     expected: std.AutoHashMapUnmanaged(Root, []const u8) = .empty,
+
+    pub const Replay = struct {
+        workspace: bodies.Workspace = .{},
+        cache: ?*const Cache,
+
+        pub fn deinit(r: *Replay) void {
+            r.workspace.deinit();
+        }
+
+        pub fn materialize(r: *Replay, a: Allocator, id: C.Replay.Id, calls: []const u32) !C.Body {
+            const cache = r.cache.?;
+            return r.workspace.materialize(a, &cache.table, cache.replay_sources.items[@backingInt(id)], calls);
+        }
+    };
 
     // A fingerprint is already a digest. Use one half for bucket selection
     // and both halves for identity.
@@ -628,8 +644,8 @@ const Decoder = struct {
         r.generic_uses = uses;
         r.body.formats = try d.types();
         const drops = if (d.c.emit) try d.plan(source, &r.body) else &.{};
-        const recipes = try a.alloc(bodies.Recipe, if (d.c.emit) d.get(u32) else 0);
-        for (recipes) |*recipe| recipe.* = .{ .operation = d.get(@FieldType(bodies.Recipe, "operation")), .calls_before = d.get(u32), .ty = try d.typeOf() };
+        const recipes = try a.alloc(C.Replay.Recipe, if (d.c.emit) d.get(u32) else 0);
+        for (recipes) |*recipe| recipe.* = .{ .operation = d.get(@FieldType(C.Replay.Recipe, "operation")), .calls_before = d.get(u32), .ty = try d.typeOf() };
         if (prefix) |bytes| {
             std.debug.assert(d.bytes.len == 0);
             d.bytes = bytes;
@@ -649,7 +665,11 @@ const Decoder = struct {
         }
         if (d.dry) return r;
         for (values) |i| d.c.keys.graph.table.function_values[i] = true;
-        if (d.c.emit) try d.c.summaries.put(a, root, .{ .source = source, .drops = drops, .recipes = recipes, .calls = try a.alloc(u32, calls) });
+        if (d.c.emit) {
+            const id: C.Replay.Id = @fromBackingInt(@intCast(d.c.replay_sources.items.len));
+            try d.c.replay_sources.append(a, source);
+            try d.c.summaries.put(a, root, .{ .id = id, .drops = drops, .recipes = recipes, .calls = try a.alloc(u32, calls) });
+        }
         try d.c.hits.put(d.c.temporary.allocator(), root, events.items);
         d.c.body(root).replayed = true;
         return r;

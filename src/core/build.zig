@@ -48,7 +48,7 @@ pub const Built = union(enum) {
     unsupported: struct { name: image.Name, what: []const u8 },
 };
 
-pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@import("fragment_cache.zig").TestBatch) !Built {
+pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@import("fragment_cache.zig").TestBatch, replay: anytype) !Built {
     // A system link is beside the host's C library, or for another Linux the bundle's musl;
     // an image beside GNU's C library is loaded in memory and a musl one written, while one
     // beside macOS's `libSystem` is either.
@@ -61,14 +61,14 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@i
     defer sink.rows.deinit();
     if (p.stdPack()) |pack| sink.std_link = .{ .pack = pack };
     sink.cache = try FragmentCache.open(a, p);
-    bodies(a, p, &sink) catch |err| switch (err) {
+    bodies(a, p, &sink, replay) catch |err| switch (err) {
         error.DeferredGap => return .{ .gap = sink.deferred_gap.? },
         error.FrameLimit => return .{ .frame_limit = sink.frame_limit.? },
         error.Unsupported => return .{ .unsupported = .{ .name = sink.unsupported.?, .what = sink.gap.what } },
         else => |e| return e,
     };
     if (sink.cache) |*cache| {
-        if (p.hostedTests() and !cache.state.only and !cache.db.verify) {
+        if (p.hostedTests() and !cache.state.check.only and !cache.db.verify) {
             tests.* = .{ .cache = cache.*, .pool = sink.constants };
         } else try cache.publish(sink.out.items, &sink.constants, null);
     }
@@ -81,8 +81,8 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@i
 /// The verifier and graph construction are shared; a consumer sees each body
 /// before its scratch expires. Calls the sink serially. Graphs and witness slots are borrowed only until
 /// their sink call returns; the next body may reuse their storage.
-pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
-    try @import("../result_hashes.zig").prepareRecipes(p);
+pub fn bodies(a: A, p: *const plan.Plan, sink: anytype, replay: anytype) !void {
+    try @import("../driver/fragment_hashes.zig").prepareRecipes(p);
     const jobs = p.entries.items;
     const walk_base = p.displayBase() + p.display_entries.items.len;
     const base = walk_base + p.walkCount();
@@ -286,7 +286,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         if (!record.hasCallback(role, p.module.typeDecls())) continue;
         if (try reuse(sink, record.names[@backingInt(role)])) continue;
         scratch.reset(body_scratch_limit);
-        const observation = try @import("../result_hashes.zig").watch(.{ .function = record.parent }, "task");
+        const observation = try p.watch(.{ .function = record.parent }, "task");
         defer if (observation) |watcher| watcher.end();
         const g = try task_emit.emit(tmp, p, record, role);
         try ctx.body(sink, &g, record.names[@backingInt(role)], .private);
@@ -295,7 +295,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     for (p.key_recipes.items, 0..) |recipe, i| {
         if (try reuse(sink, recipe.name)) continue;
         scratch.reset(body_scratch_limit);
-        const observation = try @import("../result_hashes.zig").watchRecipe(recipe.name);
+        const observation = try @import("../driver/fragment_hashes.zig").watchRecipe(recipe.name);
         defer if (observation) |watcher| watcher.end();
         const body = recipe.body.?;
         var g = if (p.key_book.recursive(@intCast(i)))
@@ -309,7 +309,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     for (p.clone_recipes.items, 0..) |recipe, i| {
         if (try reuse(sink, recipe.name)) continue;
         scratch.reset(body_scratch_limit);
-        const observation = try @import("../result_hashes.zig").watchRecipe(recipe.name);
+        const observation = try @import("../driver/fragment_hashes.zig").watchRecipe(recipe.name);
         defer if (observation) |watcher| watcher.end();
         var g = if (p.clone_book.recursive(@intCast(i)))
             try Walk.stub(tmp, Clone.shape, p.walkEntry(.clone), p.clone_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
@@ -322,7 +322,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     for (p.display_entries.items, 0..) |entry, i| {
         if (try reuse(sink, entry.name)) continue;
         scratch.reset(body_scratch_limit);
-        const observation = try @import("../result_hashes.zig").watchRecipe(entry.name);
+        const observation = try @import("../driver/fragment_hashes.zig").watchRecipe(entry.name);
         defer if (observation) |watcher| watcher.end();
         const g = if (p.display_book.recursive(@intCast(i)))
             try Walk.stub(tmp, Display.shape, p.walkEntry(.display), p.display_book.entry(p.visitBase(), @intCast(i)), p.sanitizer)
@@ -339,7 +339,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     for (p.visits.items) |visit| {
         if (try reuse(sink, visit.name)) continue;
         scratch.reset(body_scratch_limit);
-        const observation = try @import("../result_hashes.zig").watchRecipe(visit.name);
+        const observation = try @import("../driver/fragment_hashes.zig").watchRecipe(visit.name);
         defer if (observation) |watcher| watcher.end();
         var g = try G.Graph.init(tmp, Walk.visitShape(visit.operation));
         g.sanitize = p.sanitizer;
@@ -360,7 +360,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         // A packed table pulls in every method adapter by relocation.
         if (@TypeOf(sink) == *Native) if (sink.std_link) |*lib| if (try lib.request(a, witness.name)) continue;
         scratch.reset(body_scratch_limit);
-        const observation = try @import("../result_hashes.zig").watchRecipe(witness.name);
+        const observation = try @import("../driver/fragment_hashes.zig").watchRecipe(witness.name);
         defer if (observation) |watcher| watcher.end();
         const slots = try tmp.alloc(?image.Name, witness.methods.len + witness.bases.len + witness.display.len);
         for (slots[0..witness.methods.len], witness.methods) |*n, method| n.* = if (method) |m| m.name else null;
@@ -375,8 +375,8 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             try ctx.body(sink, &g, m.name, .private);
         };
     }
-    var workspace: @import("../checker/body_replay.zig").Workspace = .{};
-    defer workspace.deinit();
+    var workspace = replay;
+    defer if (@TypeOf(sink) == *Native) workspace.deinit();
     // Release builds a body's callees before it, so a deep call chain
     // doesn't reach the build stack's cap and keep its calls there.
     const order: []const u32 = if (ordered != null) try calleesFirst(a, p) else &.{};
@@ -391,10 +391,9 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             scratch.reset(body_scratch_limit);
             const g = if (job.summary) |summary| deferred: {
                 if (@TypeOf(sink) != *Native) unreachable;
-                const hashes = @import("../result_hashes.zig");
-                const observation = try hashes.watch(.{ .function = job.function }, "materialize");
+                const observation = try p.watch(.{ .function = job.function }, "materialize");
                 defer if (observation) |watcher| watcher.end();
-                const source = try workspace.materialize(tmp, &hashes.active.?.cache.?.table, summary.*);
+                const source = try workspace.materialize(tmp, summary.id, summary.calls);
                 var view = p.*;
                 view.a = tmp;
                 if (try plan.validate(&view, job, source)) |gap| {
@@ -614,7 +613,7 @@ const Compile = struct {
     fn cleanup(c: Compile, sink: anytype, a: A, name: image.Name, i: usize) !void {
         const p = c.p;
         if (try reuse(sink, name)) return;
-        const observation = if (i >= 2) try @import("../result_hashes.zig").watchRecipe(name) else null;
+        const observation = if (i >= 2) try @import("../driver/fragment_hashes.zig").watchRecipe(name) else null;
         defer if (observation) |watcher| watcher.end();
         const g = switch (i) {
             0 => try Drop.runnerGraph(a, p.sanitizer),
@@ -637,7 +636,7 @@ const Compile = struct {
                 checker.skips(o.config, ix.g);
                 break :out g;
             }
-            if (try @import("../result_hashes.zig").noteOperators(c.p, name, g) and try reuse(sink, name)) return;
+            if (try @import("../driver/fragment_hashes.zig").noteOperators(c.p, name, g) and try reuse(sink, name)) return;
             if (!Inline.hasOperatorCandidate(g, c.operators)) {
                 checker.skips(o.config, ix.g);
                 break :out g;
@@ -1056,7 +1055,7 @@ fn forwarder(a: A, callee: G.Import, shape: G.Shape) !G.Graph {
 /// exit. The exit directly follows the call, so every way of giving C the
 /// result runs after it and none can skip it.
 fn adapter(a: A, p: *const plan.Plan, function: u32, shape: G.Shape, r: Inbound.Recipe) !G.Graph {
-    const observation = try @import("../result_hashes.zig").watch(.{ .function = function }, "adapter");
+    const observation = try p.watch(.{ .function = function }, "adapter");
     defer if (observation) |watcher| watcher.end();
     var g = try G.Graph.init(a, shape);
     g.sanitize = p.sanitizer;

@@ -50,7 +50,7 @@ pub const Entry = struct {
     function: u32,
     dev_operator: bool = false,
     name: image.Name,
-    summary: ?*const @import("../checker/body_replay.zig").Summary = null,
+    summary: ?*const C.Replay.Summary = null,
     shape: ?G.Shape = null,
     yielded: ?F.ValueTypeId = null,
     result: F.ValueTypeId = .{ .source = .void },
@@ -188,6 +188,28 @@ pub const value_limit = "value past the x86-64 32-bit displacement limit";
 pub const frame_limit = "stack frame past the x86-64 32-bit displacement limit";
 /// What a target's partial back end doesn't build, after this prefix, in the writer's words.
 pub const target_gap = "not built for the target: ";
+/// Optional declaration-read observation. No observer is needed to reuse a summary.
+pub const ReadObserver = struct {
+    context: *anyopaque,
+    begin: *const fn (*anyopaque, Subject, []const u8) std.mem.Allocator.Error!?Scope,
+
+    pub const Subject = union(enum) { function: usize, display: C.Type };
+
+    pub const Scope = struct {
+        context: *anyopaque,
+        finish: *const fn (*anyopaque) void,
+
+        pub fn end(s: Scope) void {
+            s.finish(s.context);
+        }
+    };
+};
+
+pub const Inputs = struct {
+    summaries: ?*const C.Replay.Summaries = null,
+    observation: ?ReadObserver = null,
+};
+
 pub const Plan = struct {
     building_pack: bool = false,
     pack_seed: bool = false,
@@ -289,18 +311,16 @@ pub const Plan = struct {
     discovered_keys: std.AutoHashMapUnmanaged(Key, void) = .empty,
     discovered_drops: std.AutoHashMapUnmanaged(F.ValueTypeId, void) = .empty,
     handoff_entries: usize = 0,
+    inputs: Inputs = .{},
 
-    /// A C wrapper reached from real I/O may need to leave an epoll worker.
-    /// Plain programs and simulated/test-only execution never enter that scheduler.
+    pub inline fn watch(p: *const Plan, subject: ReadObserver.Subject, phase: []const u8) !?ReadObserver.Scope {
+        const observer = p.inputs.observation orelse return null;
+        return observer.begin(observer.context, subject, phase);
+    }
+
     /// The body and its pool-thread runner follow every checked entry.
-    pub fn planCHandoff(p: *Plan, target: @import("../target.zig").Target) !void {
-        if (!p.system_link or p.library) return;
-        const real_io = p.root_io != null or for (p.test_input) |input| {
-            if (input == .real) break true;
-        } else false;
-        if (!real_io) return;
-        const eligibility = try @import("../io_backend.zig").select(p.a, p.module, if (p.tests) .tests else .program, target);
-        if (eligibility != .eligible) return;
+    pub fn planCHandoff(p: *Plan, eligible: bool) !void {
+        if (!eligible) return;
         const checked = p.entries.items.len;
         for (0..checked) |i| {
             const e = p.entries.items[i];
@@ -1444,8 +1464,8 @@ fn mainInputs(p: *Plan, main: C.Function) !void {
 pub const pack_optimise = Opt.Config.development(true).image(false, false);
 
 /// A library of private definitions: no startup, test or export adapters.
-pub fn standard(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, roots: *const @import("../checker/std_demand.zig").Roots, hosted: bool) !Plan {
-    var p: Plan = .{ .a = a, .module = module, .convention = convention, .roots = &.{}, .system_link = false, .checked_heap = false, .trace = true, .building_pack = true, .hosted_program = hosted, .optimise = pack_optimise };
+pub fn standard(a: std.mem.Allocator, module: C.Module, inputs: Inputs, convention: abi.Convention, roots: *const C.StdRoots, hosted: bool) !Plan {
+    var p: Plan = .{ .a = a, .inputs = inputs, .module = module, .convention = convention, .roots = &.{}, .system_link = false, .checked_heap = false, .trace = true, .building_pack = true, .hosted_program = hosted, .optimise = pack_optimise };
     for (module.localFunctions(), module.firstLocal()..) |f, i| if (f.reached and !f.generic and !f.dispatch) try p.request(@intCast(i));
     for (0..module.tables.len) |i| try Scan.witnessTable(&p, @intCast(i));
     for (roots.recipes.items) |r| switch (r.op) {
@@ -1461,8 +1481,8 @@ pub fn standard(a: std.mem.Allocator, module: C.Module, convention: abi.Conventi
 
 pub const ProgramAdmission = enum { allowed, unsupported_image };
 
-pub fn scan(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, roots: []const u32, admission: ProgramAdmission, system_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
-    var p: Plan = .{ .a = a, .module = module, .convention = convention, .roots = roots, .system_link = system_link, .checked_heap = checked_heap, .sanitizer = sanitizer, .optimise = optimise };
+pub fn scan(a: std.mem.Allocator, module: C.Module, inputs: Inputs, convention: abi.Convention, roots: []const u32, admission: ProgramAdmission, system_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
+    var p: Plan = .{ .a = a, .inputs = inputs, .module = module, .convention = convention, .roots = roots, .system_link = system_link, .checked_heap = checked_heap, .sanitizer = sanitizer, .optimise = optimise };
     if (admission != .allowed) try p.gap("image", null, "image entry or link form");
     if (roots.len != 1 or module.main != roots[0]) {
         if (admission == .allowed) try p.gap("image", null, "root entry");
@@ -1500,7 +1520,7 @@ pub const TestInput = union(enum) {
 /// elsewhere (`written`: a target this host doesn't load), or a gap (`target`: no code for it).
 pub const TestAdmission = enum { allowed, written, target };
 
-pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, admission: TestAdmission, system_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
+pub fn scanTests(a: std.mem.Allocator, module: C.Module, inputs: Inputs, convention: abi.Convention, admission: TestAdmission, system_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
     const roots = try a.alloc(u32, module.tests.len);
     const local = module.localFunctions();
     const functions = try a.alloc(C.Function, local.len + roots.len);
@@ -1509,7 +1529,7 @@ pub fn scanTests(a: std.mem.Allocator, module: C.Module, convention: abi.Convent
     input.functions.local = .fromOwnedSlice(functions);
     const test_input = try a.alloc(TestInput, roots.len);
     @memset(test_input, .none);
-    var p: Plan = .{ .a = a, .module = input, .convention = convention, .roots = roots, .system_link = system_link, .checked_heap = checked_heap, .tests = true, .test_input = test_input, .sanitizer = sanitizer, .optimise = optimise };
+    var p: Plan = .{ .a = a, .inputs = inputs, .module = input, .convention = convention, .roots = roots, .system_link = system_link, .checked_heap = checked_heap, .tests = true, .test_input = test_input, .sanitizer = sanitizer, .optimise = optimise };
     switch (admission) {
         .allowed => {},
         .written => p.written_tests = !system_link,
@@ -1556,12 +1576,12 @@ pub fn testName(p: *const Plan, ordinal: usize) image.Name {
     return .init("core test", p.linkSpelling(p.roots[ordinal]));
 }
 
-pub fn scanLibrary(a: std.mem.Allocator, module: C.Module, convention: abi.Convention, admitted_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
+pub fn scanLibrary(a: std.mem.Allocator, module: C.Module, inputs: Inputs, convention: abi.Convention, admitted_link: bool, checked_heap: bool, sanitizer: G.Sanitizer, optimise: Opt.Config) !Plan {
     var roots: std.ArrayList(u32) = .empty;
     for (module.localFunctions(), module.firstLocal()..) |f, i| if (f.reached and f.exported != null and f.exported.?.header) {
         try roots.append(a, @intCast(i));
     };
-    var p: Plan = .{ .a = a, .module = module, .convention = convention, .roots = roots.items, .system_link = true, .checked_heap = checked_heap, .library = true, .sanitizer = sanitizer, .optimise = optimise };
+    var p: Plan = .{ .a = a, .inputs = inputs, .module = module, .convention = convention, .roots = roots.items, .system_link = true, .checked_heap = checked_heap, .library = true, .sanitizer = sanitizer, .optimise = optimise };
     if (!admitted_link or roots.items.len == 0) try p.gap("image", null, "library target");
     for (roots.items) |root| try addExport(&p, root);
     try discover(&p);
@@ -1577,7 +1597,7 @@ fn addExport(p: *Plan, root: u32) !void {
 fn checkCEntries(p: *Plan) !void {
     const module = p.module;
     for (p.exports.items) |*exported| {
-        const observation = try @import("../result_hashes.zig").watch(.{ .function = exported.function }, "export");
+        const observation = try p.watch(.{ .function = exported.function }, "export");
         defer if (observation) |watcher| watcher.end();
         const f = module.functionAt(exported.function).*;
         const entry = p.entries.items[@backingInt(p.index.get(exported.function).?)];
@@ -1591,7 +1611,7 @@ fn checkCEntries(p: *Plan) !void {
             .kova => |*kova| kova,
             .forward => continue,
         };
-        const observation = try @import("../result_hashes.zig").watch(.{ .function = kova.function }, "callback");
+        const observation = try p.watch(.{ .function = kova.function }, "callback");
         defer if (observation) |watcher| watcher.end();
         const f = module.functionAt(kova.function).*;
         const entry = p.entries.items[@backingInt(p.index.get(kova.function).?)];
@@ -1668,7 +1688,7 @@ fn discover(p: *Plan) !void {
     while (i < p.entries.items.len) : (i += 1) {
         p.scanning = @intCast(i);
         const f = module.functionAt(p.entries.items[i].function).*;
-        const observation = if (f.pack_flags == null) try @import("../result_hashes.zig").watch(.{ .function = p.entries.items[i].function }, "plan") else null;
+        const observation = if (f.pack_flags == null) try p.watch(.{ .function = p.entries.items[i].function }, "plan") else null;
         defer if (observation) |watcher| watcher.end();
         if (f.pack_flags) |flags| {
             if (flags.seed) p.pack_seed = true;
@@ -1759,7 +1779,7 @@ fn discover(p: *Plan) !void {
             };
             if (entry.shape == null) try p.gap(f.name, null, "entry recipe");
             try p.discoveryRecipe("dispatch:{s}", .{f.identity orelse f.name});
-        } else if (@import("../instances.zig").HeapCheck.of(f.in_std, f.file, f.name)) |kind| {
+        } else if (C.HeapCheck.of(f.in_std, f.file, f.name)) |kind| {
             const entry = &p.entries.items[i];
             if (f.body.facts) |facts| if (f.params == 1 and f.ret == null) {
                 const input = facts.binding(facts.formal(0)).type;
@@ -1787,7 +1807,7 @@ fn discover(p: *Plan) !void {
             }
             if (p.entries.items[i].shape == null) try p.gap(f.name, null, "entry signature");
             if (f.reader_read != null and !readerShape(module.typeDecls(), facts, ret)) try p.gap(f.name, null, "Reader.read signature");
-            const summary = if (@import("../result_hashes.zig").active) |state| if (state.cache) |cache| cache.summaries.getPtr(facts.key.root) else null else null;
+            const summary = if (p.inputs.summaries) |summaries| summaries.getPtr(facts.key.root) else null;
             if (f.pack_flags != null) {
                 // The pack linker follows the implementation's fixup names.
             } else if (summary) |s| {
@@ -2803,7 +2823,7 @@ const Scan = struct {
         // callers in this image happen to display.
         var display: [2]u32 = undefined;
         {
-            const observation = if (!p.packedName(name)) try @import("../result_hashes.zig").watchDisplay(table.impl) else null;
+            const observation = if (!p.packedName(name)) try p.watch(.{ .display = table.impl }, "display") else null;
             defer if (observation) |watcher| watcher.end();
             for ([_]bool{ false, true }, &display) |literal, *entry| {
                 try p.discoverFormat(table.impl, literal);

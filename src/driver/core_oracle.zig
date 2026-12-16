@@ -37,7 +37,7 @@ pub fn compile(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, 
     else
         try std.fmt.allocPrint(a, "{s}-unknown-linux-{t}", .{ machine.target.arch.triple(), machine.libc });
     try text.writer.print("target triple = \"{s}\"\n", .{triple});
-    try build.bodies(a, p, &sink);
+    try build.bodies(a, p, &sink, {});
     try sink.m.finish();
     try pkg.writeTemp(io, ir, text.written());
     if (p.system_link) if (env.get("KOVA_INTERNAL_LLVM_LINK_MAP")) |path| {

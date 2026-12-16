@@ -23,7 +23,7 @@ fn requiredFacts(facts: ?*const F.Body) *const F.Body {
 }
 
 pub fn body(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, entry: plan.Entry) !G.Graph {
-    const observation = try @import("../result_hashes.zig").watch(.{ .function = entry.function }, "lower");
+    const observation = try p.watch(.{ .function = entry.function }, "lower");
     defer if (observation) |watcher| watcher.end();
     if (try @import("handoff.zig").body(a, p, entry)) |g| return g;
     if (entry.intrinsic) |recipe| return Intrinsic.body(a, p.module.typeDecls(), entry.shape.?, entry.result, recipe, p.sanitizer, p.checks);
@@ -196,7 +196,7 @@ const PassContext = struct {
 };
 
 pub fn outline(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, pass: plan.Pass) !G.Graph {
-    const observation = try @import("../result_hashes.zig").watch(.{ .function = pass.function }, "outline");
+    const observation = try p.watch(.{ .function = pass.function }, "outline");
     defer if (observation) |watcher| watcher.end();
     // A pass in a scoped closure reads the closure's facts and returns from it.
     const lexical = if (pass.lexical) |c| p.closures.items[@backingInt(c)] else null;
@@ -309,7 +309,7 @@ pub fn closure(a: std.mem.Allocator, rows: *G.Graph.Rows, p: *const plan.Plan, e
     const observation = if (switch (spec.binding) {
         inline .named, .lexical => |x| @as(?usize, x.function),
         .dynamic => null,
-    }) |idx| try @import("../result_hashes.zig").watch(.{ .function = idx }, "closure") else null;
+    }) |idx| try p.watch(.{ .function = idx }, "closure") else null;
     defer if (observation) |watcher| watcher.end();
     const proto = spec.proto;
     const context = proto.contextAt();

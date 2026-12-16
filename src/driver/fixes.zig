@@ -14,6 +14,7 @@ const Diagnosed = @import("diagnose.zig").Diagnosed;
 const Formatting = @import("diagnose.zig").Formatting;
 const Found = @import("diagnose.zig").Found;
 const diagnose = @import("diagnose.zig").diagnose;
+const unusedAcrossTests = @import("diagnose.zig").unusedAcrossTests;
 const diagnoseStd = @import("diagnose.zig").diagnoseStd;
 const diagnoseWith = @import("diagnose.zig").diagnoseWith;
 const isDep = @import("package_io.zig").isDep;
@@ -35,10 +36,13 @@ pub const FixReports = struct { errors: *Io.Writer, time_path: ?[]const u8 };
 /// module's C is wanted (see `diagnose`).
 pub fn compile(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, path: []const u8, formatting: Formatting, release: bool, found: *Found, c: bool, internals: []const []const u8, std_texts: *const StdTexts, fixes: ?FixReports) !?Diagnosed {
     const dump = hashes.active;
-    if (dump) |s| s.startPackage();
+    if (dump) |s| {
+        s.startPackage();
+        @import("fragment_hashes.zig").active.?.image_key = null;
+    }
     const d = (try diagnose(arena, io, env, out, path, formatting, release, found, &.{}, c, internals, std_texts)) orelse return null;
     if (d.diags.len == 0) {
-        try hashes.noteChecked(d.diags, d.files);
+        try hashes.noteChecked(d.diags, d.files, unusedAcrossTests);
         return d;
     }
     // Check tentative repairs before rendering them. `--fixes` uses the same trials
@@ -53,7 +57,7 @@ pub fn compile(arena: Allocator, io: Io, env: *const std.process.Environ.Map, ou
     };
     if (start) |sample| cases_time.emit(io, fixes.?.time_path.?, sample.elapsed(io));
     // Record the edits that survived their trials, not the rejected proposals.
-    try hashes.noteChecked(d.diags, d.files);
+    try hashes.noteChecked(d.diags, d.files, unusedAcrossTests);
     if (release) for (d.diags) |*x| {
         x.warning = false;
     };

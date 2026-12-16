@@ -573,7 +573,7 @@ pub const CheckOptions = struct {
     std_prefix: ?StdPrefix = null,
     std_link: []const []const u8 = &.{},
     pack: ?*const @import("std_pack.zig").Installed = null,
-    std_roots: ?*@import("checker/std_demand.zig").Roots = null,
+    std_roots: ?*C.StdRoots = null,
     export_facts: bool = false,
     facts_census: ?*@import("facts_census.zig").Census = null,
     purpose: Purpose,
@@ -1116,7 +1116,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
         }
     }.walk;
     if (options.std_roots) |demand| {
-        try demand.resolve(arena, table, &functions);
+        try @import("checker/std_demand.zig").resolve(demand, arena, table, &functions);
         for (C.functionRows(&functions), 0..) |f, i| if (!f.generic and !f.dispatch) try roots.append(arena, @intCast(i));
     }
     // A complete retry checks every body in selected modules as on the

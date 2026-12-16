@@ -260,12 +260,14 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     optimise.out_of_line = env.get("KOVA_INTERNAL_OUT_OF_LINE");
     // `image` builds for a target `kova` makes code for, each with a convention.
     const convention = @import("abi.zig").ofTarget(r.target).?;
+    const planning = @import("../driver/planning.zig");
+    const inputs = planning.inputs();
     var p: plan.Plan = if (r.library != null)
-        try plan.scanLibrary(a, r.module, convention, machine != null, heap, sanitizer, optimise)
+        try plan.scanLibrary(a, r.module, inputs, convention, machine != null, heap, sanitizer, optimise)
     else if (r.tests != null)
-        try plan.scanTests(a, r.module, convention, if (written_tests) .written else if (machine == null) .target else .allowed, r.system_link, heap, sanitizer, optimise)
+        try plan.scanTests(a, r.module, inputs, convention, if (written_tests) .written else if (machine == null) .target else .allowed, r.system_link, heap, sanitizer, optimise)
     else
-        try plan.scan(a, r.module, convention, roots, if (machine != null) .allowed else .unsupported_image, r.system_link, heap, sanitizer, optimise);
+        try plan.scan(a, r.module, inputs, convention, roots, if (machine != null) .allowed else .unsupported_image, r.system_link, heap, sanitizer, optimise);
     // The image form is planned before admission; no hosted root runs first.
     if (p.written_tests) machine = written;
     // `kova run` loads a program in memory, as it does tests, unless it reads its own file.
@@ -273,7 +275,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         p.hosted_program = true;
         machine = host_machine;
     };
-    try p.planCHandoff(r.target);
+    try p.planCHandoff(try handoffEligible(&p, r.target));
     p.trace = layouts.error_traces;
     p.release = r.release;
     p.checks = r.checks;
@@ -299,7 +301,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     const emitted: ?native.CoreCode = if (p.gaps.items.len == 0 and r.llvm_ir == null) emitted: {
         if (r.spill_path != null) spill_report.active = &spills.writer;
         defer spill_report.active = null;
-        const built = try @import("build.zig").fragments(tmp, &p, machine.?, &test_batch);
+        const built = try @import("build.zig").fragments(tmp, &p, machine.?, &test_batch, planning.replay());
         switch (built) {
             .fragments => |f| {
                 if (env.contains("KOVA_INTERNAL_STD_PACK_STATS")) {
@@ -311,7 +313,8 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
                 }
                 const hashes = @import("../result_hashes.zig");
                 if (hashes.active) |dump| {
-                    try hashes.noteFragments(dump, &p, f);
+                    const hashes_image = @import("../driver/fragment_hashes.zig");
+                    try hashes_image.noteFragments(hashes_image.active.?, &p, f);
                     // Stop at the fragments: the dump's alone, as nothing is linked or run.
                     if (dump.only) return 0;
                 }
@@ -612,4 +615,15 @@ fn writeReport(a: A, io: Io, dir: []const u8, record: anytype) !void {
     try std.json.Stringify.value(record, .{}, &stream.interface);
     try stream.interface.writeByte('\n');
     try stream.interface.flush();
+}
+
+/// A C wrapper reached from real I/O may need to leave an epoll worker.
+/// Plain programs and simulated/test-only execution never enter that scheduler.
+fn handoffEligible(p: *const plan.Plan, target: Target) !bool {
+    if (!p.system_link or p.library) return false;
+    const real_io = p.root_io != null or for (p.test_input) |input| {
+        if (input == .real) break true;
+    } else false;
+    if (!real_io) return false;
+    return try @import("../io_backend.zig").select(p.a, p.module, if (p.tests) .tests else .program, target) == .eligible;
 }

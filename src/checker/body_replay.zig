@@ -41,12 +41,7 @@ pub const Source = struct {
     }
 };
 
-pub const Summary = struct {
-    source: Source,
-    drops: []const F.ValueTypeId,
-    recipes: []const Recipe,
-    calls: []u32,
-};
+const Recipe = C.Replay.Recipe;
 
 /// A private type job reads the now complete table. No additions or diagnostic
 /// state are published a second time. Reuse its prefix and row buffers.
@@ -59,7 +54,7 @@ pub const Workspace = struct {
         w.rows.deinit();
     }
 
-    pub fn materialize(w: *Workspace, a: A, table: *const tables.Table, summary: Summary) !C.Body {
+    pub fn materialize(w: *Workspace, a: A, table: *const tables.Table, source: Source, calls: []const u32) !C.Body {
         // Keep the whole job alive through emission: for example, expect
         // embeds the diagnostic writer's operand labels as string literals.
         var work: job.Job = .{ .scratch = a };
@@ -71,7 +66,7 @@ pub const Workspace = struct {
             local.list.shrinkRetainingCapacity(table.types().local.len);
             w.types.list = local.list;
         }
-        var s = summary.source;
+        var s = source;
         // Here `a` lasts one fragment. Memoize the parse only in this copy,
         // never in the declaration another image may materialize again.
         var pending: ast.Fn.Pending = undefined;
@@ -85,7 +80,7 @@ pub const Workspace = struct {
         const result = try @import("declarations.zig").checkBody(a, a, &w.rows, &errors, &warnings, s.file, &view, s.root, sig, s.params, s.test_io, s.stmts, s.end, s.start, s.close, s.header.test_decl, s.header);
         if (errors.items.items.len != 0 or warnings.items.items.len != 0) @panic("cached check did not reproduce");
         if (table.receipt) |l| try l.expectBody(&view, s.root, null, result.body);
-        var targets: Targets = .{ .calls = summary.calls };
+        var targets: Targets = .{ .calls = calls };
         const copier: @import("../instances.zig").Copier(*Targets) = .{ .arena = a, .ctx = &targets };
         const body = try copier.body(result.body);
         std.debug.assert(targets.calls.len == 0);
@@ -118,14 +113,6 @@ const Targets = struct {
     pub fn tableOf(_: *Targets, _: C.Type, _: u32) !u32 {
         unreachable;
     }
-};
-
-/// Discovery requests interleave with direct calls. Store the operand type,
-/// not the choice of built-in, written operator or generated implementation.
-pub const Recipe = struct {
-    operation: enum(u8) { equal, clone },
-    ty: C.Type,
-    calls_before: u32,
 };
 
 /// Whether a concrete body's recipe requests can stand for it. Other effects

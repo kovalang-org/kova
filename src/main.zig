@@ -320,9 +320,7 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
     var dump: hashes.State = .{
         .a = arena,
         .dumping = path != null,
-        .all_fragments = env.contains(hashes.all_env),
         .prefix_diff = env.contains(hashes.prefix_diff_env),
-        .qualify_images = env.contains(hashes.pack_diff_env) or env.contains(hashes.prefix_diff_env),
         .only = path != null and std.mem.eql(u8, env.get(hashes.only_env) orelse "", "1"),
         .audit = contain,
     };
@@ -484,6 +482,16 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     const leading_help = grammar.isHelpFlag(args[1]) or eq(u8, args[1], "help");
     const cmd_at: usize = if (leading_help) 2 else 1;
     if (args.len == cmd_at) return showUsage(out, null, 0);
+
+    const audit_options = @import("result_hashes.zig");
+    const fragments = @import("driver/fragment_hashes.zig");
+    var image_audit: fragments.State = .{
+        .all_fragments = env.contains(audit_options.all_env),
+        .qualify_images = env.contains(audit_options.pack_diff_env) or env.contains(audit_options.prefix_diff_env),
+    };
+    const prior_image = fragments.active;
+    fragments.active = &image_audit;
+    defer fragments.active = prior_image;
 
     const std_units = @import("driver/std_units.zig");
     std_units.images = .{ .installed = true, .cache = @import("body_store.zig").enabledByEnv(env) };
@@ -719,6 +727,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
 test {
     _ = @import("scratch_arena.zig");
     _ = @import("result_hashes.zig");
+    _ = @import("driver/fragment_hashes.zig");
     _ = @import("thread_owner.zig");
     _ = @import("driver/std_units.zig");
     _ = @import("std_prefix_image.zig");

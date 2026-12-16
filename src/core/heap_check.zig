@@ -4,7 +4,7 @@ const D = @import("descriptor.zig");
 const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
-const Kind = @import("../instances.zig").HeapCheck;
+const Kind = @import("../checked.zig").HeapCheck;
 const Types = @typeInfo(@TypeOf(F.layout)).@"fn".param_types[0].?;
 
 pub const Recipe = union(enum) {

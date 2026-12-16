@@ -27,7 +27,7 @@ pub fn write(a: A, io: Io, env: *const std.process.Environ.Map, err: *std.Io.Wri
     var c: units.StdC = .{ .io = io, .env = env, .target = host.target };
     var all: units.StdUnits = .{ .c = &c };
     var diags: @import("../diag.zig").List = .{ .arena = a };
-    var demand: @import("../checker/std_demand.zig").Roots = .{};
+    var demand: @import("../checked.zig").StdRoots = .{};
     const module = try checker.check(a, try all.every(a, &diags), units.std_modules, &diags, .{ .purpose = .fast, .require_std = true, .emit = true, .export_facts = true, .std_roots = &demand }, "") orelse {
         for (diags.items.items) |d| try err.print("{s}:{d}: {s}\n", .{ d.file, d.line, d.message });
         return 1;
@@ -37,13 +37,14 @@ pub fn write(a: A, io: Io, env: *const std.process.Environ.Map, err: *std.Io.Wri
     const outer = V.Layouts.active;
     V.Layouts.active = &layouts;
     defer V.Layouts.active = outer;
-    const p = try plan.standard(a, module, @import("../core/abi.zig").ofTarget(host.target).?, &demand, hosted);
+    const planning = @import("planning.zig");
+    const p = try plan.standard(a, module, planning.inputs(), @import("../core/abi.zig").ofTarget(host.target).?, &demand, hosted);
     if (p.gaps.items.len != 0) {
         for (p.gaps.items) |gap| try err.print("{s}: {s}\n", .{ gap.entry, gap.reason });
         return 1;
     }
     var batch: ?@import("../core/fragment_cache.zig").TestBatch = null;
-    const fragments = switch (try @import("../core/build.zig").fragments(a, &p, machine, &batch)) {
+    const fragments = switch (try @import("../core/build.zig").fragments(a, &p, machine, &batch, planning.replay())) {
         .fragments => |fs| fs,
         else => return error.StdEmissionFailed,
     };

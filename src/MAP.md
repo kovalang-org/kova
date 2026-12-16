@@ -285,11 +285,13 @@ See [README](README.md) for the pipeline and entry points.
 - [`doc_topics.zig`](driver/doc_topics.zig) — Embedded Markdown topics (`docs/*.md`): frontmatter, section parsing, slugs, and lookup.
 - [`elf_keep.zig`](driver/elf_keep.zig) — Makes each symbol an ELF relocatable object defines local, but those a library exports, in kova itself, with no binutils tool: the one member of a library's `.a` (`library.zig`), where `ld -r` keeps every global, hidden or not, and a program that links two libraries, or defines a name a library's C does, would see each twice.
 - [`fixes.zig`](driver/fixes.zig) — Apply diagnostic edits and recheck them in isolation.
+- [`fragment_hashes.zig`](driver/fragment_hashes.zig) — Fragment cache keys and result hashes, in the image builder's scope.
 - [`init.zig`](driver/init.zig) — Make a package in place, keeping any loose sources and publishing the manifest last.
 - [`library.zig`](driver/library.zig) — Write native C libraries and their public headers.
 - [`link_report.zig`](driver/link_report.zig) — Explain missing C inputs and linker failures.
 - [`native_build.zig`](driver/native_build.zig) — Build, link and launch native executables.
 - [`package_io.zig`](driver/package_io.zig) — Read package sources and replace source files and build products whole.
+- [`planning.zig`](driver/planning.zig) — Provide checked summaries and optional read observation to the image planner.
 - [`programs.zig`](driver/programs.zig) — Run one program or stage and publish the whole target's build outputs.
 - [`run_tests.zig`](driver/run_tests.zig) — Run native tests and report verdicts, including expected panics.
 - [`spans.zig`](driver/spans.zig) — A package file's declaration-only parse.

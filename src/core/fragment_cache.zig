@@ -4,7 +4,8 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const image = @import("../native/image.zig");
 const wire = @import("../native/wire.zig");
-const hashes = @import("../result_hashes.zig");
+const hashes = @import("../driver/fragment_hashes.zig");
+const World = @import("../result_hashes.zig").World;
 const store = @import("../body_store.zig");
 const Plan = @import("plan.zig").Plan;
 const Pool = @import("constant.zig").Pool;
@@ -33,17 +34,17 @@ pub const Cache = struct {
     buffer: []u8,
     pending: std.ArrayList(usize) = .empty,
     /// Results carried from another world, written again under this world's keys.
-    carried: std.ArrayList(struct { name: image.Name, record: hashes.World.Record }) = .empty,
+    carried: std.ArrayList(struct { name: image.Name, record: World.Record }) = .empty,
     restored: std.ArrayList(struct { at: usize, digest: *const store.Key }) = .empty,
     /// The last miss's key, for the second probe. Null: it had none.
     verify_probe: ?store.Key = null,
 
     pub fn open(a: A, p: *const Plan) !?Cache {
-        const state = hashes.active orelse return null;
-        const db = state.store_handle orelse return null;
+        const check = @import("../result_hashes.zig").active orelse return null;
+        const db = check.store_handle orelse return null;
         if (p.release or p.sanitizer != .none or @import("../mir/spill_report.zig").active != null) return null;
         // Verification encodes a world's fresh fragments here to compare them.
-        return .{ .a = a, .state = state, .db = db, .plan = p, .buffer = if (state.world != null and !db.verify) &.{} else try a.alloc(u8, store.max_value) };
+        return .{ .a = a, .state = hashes.active.?, .db = db, .plan = p, .buffer = if (check.world != null and !db.verify) &.{} else try a.alloc(u8, store.max_value) };
     }
 
     /// In verify mode the fresh bytes `stored` must equal. A run or a test
@@ -60,7 +61,7 @@ pub const Cache = struct {
     }
 
     fn read(c: *Cache, key: store.Key, name: image.Name, fresh: ?*std.Io.Writer, wire_len: usize) ?[]const u8 {
-        if (c.state.world) |w| {
+        if (c.state.check.world) |w| {
             const stored = w.get(.fragment, key) orelse return null;
             if (c.db.verify) {
                 const want = expected(fresh, wire_len, stored.len) catch &.{};
@@ -98,7 +99,7 @@ pub const Cache = struct {
             };
         }
         c.verify_probe = null;
-        const world = c.state.world;
+        const world = c.state.check.world;
         // A new world with no previous one has nothing to probe.
         if (world) |w| if (!w.probes()) {
             try c.pending.append(c.a, at);
@@ -110,7 +111,7 @@ pub const Cache = struct {
             if (carry) try c.pending.append(c.a, at);
             return null;
         };
-        const found: ?hashes.World.Record = if (c.db.verify) null else if (world) |w| w.record(.fragment, key) else if (c.read(key, name, null, 0)) |bytes| .{ .bytes = bytes, .key = key } else null;
+        const found: ?World.Record = if (c.db.verify) null else if (world) |w| w.record(.fragment, key) else if (c.read(key, name, null, 0)) |bytes| .{ .bytes = bytes, .key = key } else null;
         if (found) |record| {
             // The loader borrows all names and section bytes from its input.
             // A package world's blocks live as long as the build.
@@ -131,7 +132,7 @@ pub const Cache = struct {
 
     /// Finish the image's batch, including any spans and check summaries.
     pub fn publish(c: *Cache, fragments: []const image.Fragment, pool: *const Pool, digests: ?[]const ?store.Key) !void {
-        if (c.state.world) |w| return c.publishWorld(w, fragments, pool, digests);
+        if (c.state.check.world) |w| return c.publishWorld(w, fragments, pool, digests);
         for (c.pending.items) |i| {
             const f = fragments[i];
             const name = switch (f.symbols[0].linkage) {
@@ -155,7 +156,7 @@ pub const Cache = struct {
         c.db.flush();
     }
 
-    fn publishWorld(c: *Cache, w: *hashes.World, fragments: []const image.Fragment, pool: *const Pool, digests: ?[]const ?store.Key) !void {
+    fn publishWorld(c: *Cache, w: *World, fragments: []const image.Fragment, pool: *const Pool, digests: ?[]const ?store.Key) !void {
         for (c.carried.items) |r| {
             try w.carryFragment(try hashes.localFragmentKey(c.state, c.plan, r.name) orelse continue, r.record);
         }
@@ -174,7 +175,7 @@ pub const Cache = struct {
     }
 
     /// Whether the fragment an ordinary lookup would take matches a fresh encoding.
-    fn verified(c: *Cache, w: *hashes.World, f: image.Fragment, pool: *const Pool, name: image.Name) bool {
+    fn verified(c: *Cache, w: *World, f: image.Fragment, pool: *const Pool, name: image.Name) bool {
         if (!w.probes()) return false;
         const key = (if (w.exact) hashes.localFragmentKey(c.state, c.plan, name) catch null else hashes.carriedFragmentKey(c.state, c.plan, name)) orelse return false;
         var fresh: std.Io.Writer = .fixed(c.buffer);
@@ -185,7 +186,7 @@ pub const Cache = struct {
 
 /// Larger than a record, or than what the block had left: retry once with
 /// a whole record's space.
-fn encodeWorld(w: *hashes.World, f: image.Fragment, pool: *const Pool, digest: ?store.Key) ?usize {
+fn encodeWorld(w: *World, f: image.Fragment, pool: *const Pool, digest: ?store.Key) ?usize {
     for ([_]usize{ 0, @import("../package_store.zig").max_record }) |minimum| {
         const space = w.reserve(.fragment, minimum) orelse return null;
         var out: std.Io.Writer = .fixed(space);

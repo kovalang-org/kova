@@ -23,19 +23,6 @@ const checked_walk = @import("checked.zig").walk;
 
 const Error = error{OutOfMemory};
 
-/// The private checks in std's heap source, both parameterized by the heap's item type.
-pub const HeapCheck = enum {
-    item,
-    items,
-
-    pub fn of(in_std: bool, file: []const u8, name: []const u8) ?HeapCheck {
-        if (!in_std or !std.mem.eql(u8, file, "std/heap.kova")) return null;
-        if (std.mem.eql(u8, name, "check_nan_item")) return .item;
-        if (std.mem.eql(u8, name, "check_nan_items")) return .items;
-        return null;
-    }
-};
-
 /// Development counters for the checked specialization boundary.
 pub const Census = struct {
     pub const Kind = enum { declaration, instance, test_ };

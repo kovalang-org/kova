@@ -54,7 +54,7 @@ const testOnlyType = @import("written_types.zig").testOnlyType;
 
 /// Specialization may erase these calls entirely, including their operands.
 pub fn privateCheck(sig: *const Signature) ?enum { heap, reader } {
-    if (instances.HeapCheck.of(sig.src.in_std, sig.src.name, sig.short) != null) return .heap;
+    if (C.HeapCheck.of(sig.src.in_std, sig.src.name, sig.short) != null) return .heap;
     if (sig.src.in_std and std.mem.eql(u8, sig.src.name, "std/streams.kova") and std.mem.eql(u8, sig.short, "check_read_time")) return .reader;
     return null;
 }
@@ -319,7 +319,7 @@ const Made = struct { func: u32, args: []const Type, index: u32, parent: ?u32, v
 /// `std` it reaches. The bodies of the rest go last, for the errors of the instances they
 /// call. With `every`, also make the operations only those bodies need, such as derived
 /// `==`. Check them for errors without adding them to the set passed to lowering.
-pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Functions, tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const @import("std_demand.zig").Roots) !Instantiated {
+pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Functions, tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const C.StdRoots) !Instantiated {
     if (table.receipt != null) return instantiateMode(true, arena, table, functions, tests, every, emit, unchecked, std_roots);
     return instantiateMode(false, arena, table, functions, tests, every, emit, unchecked, std_roots);
 }
@@ -328,7 +328,7 @@ const Instantiated = struct { tables: []const C.Table, fns: []const TypeFns, use
 
 // Select the recording walk once. The normal walk has neither a recorder field
 // nor a branch on it at each type substitution, call or nested body.
-noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *const Table, functions: *C.Functions, tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const @import("std_demand.zig").Roots) !Instantiated {
+noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *const Table, functions: *C.Functions, tests: []C.Test, every: bool, emit: bool, unchecked: *Unchecked, std_roots: ?*const C.StdRoots) !Instantiated {
     const Mono = struct {
         arena: Allocator,
         table: *const Table,

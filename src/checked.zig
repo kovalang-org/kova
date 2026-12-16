@@ -1425,6 +1425,52 @@ pub const Test = struct {
 /// Entry classification: no formal, a real `std::Io`, or a seeded `testing::World`.
 pub const TestIo = enum { none, real, simulated };
 
+/// The private checks in std's heap source, both parameterized by the heap's item type.
+pub const HeapCheck = enum {
+    item,
+    items,
+
+    pub fn of(in_std: bool, file: []const u8, name: []const u8) ?HeapCheck {
+        if (!in_std or !std.mem.eql(u8, file, "std/heap.kova")) return null;
+        if (std.mem.eql(u8, name, "check_nan_item")) return .item;
+        if (std.mem.eql(u8, name, "check_nan_items")) return .items;
+        return null;
+    }
+};
+
+pub const StdRoots = struct {
+    instances: std.ArrayList(Call) = .empty,
+    recipes: std.ArrayList(Recipe) = .empty,
+    witnesses: std.ArrayList(struct { iface: u32, impl: Type }) = .empty,
+
+    pub const Recipe = struct {
+        op: enum { drop, clone, equal, hash, literal, text },
+        ty: facts.ValueTypeId,
+    };
+};
+
+/// The planner consumes these requests without borrowing parser or checker state.
+pub const Replay = struct {
+    pub const Id = enum(u32) { _ };
+    pub const Summaries = std.AutoHashMapUnmanaged(facts.BodyKey.Root, Summary);
+
+    pub const Summary = struct {
+        id: Id,
+        drops: []const facts.ValueTypeId,
+        recipes: []const Recipe,
+        /// Filled by the checker as it replays the specialization events.
+        calls: []u32,
+    };
+
+    /// Discovery requests interleave with direct calls. Store the operand type,
+    /// not the choice of built-in, written operator or generated implementation.
+    pub const Recipe = struct {
+        operation: enum(u8) { equal, clone },
+        ty: Type,
+        calls_before: u32,
+    };
+};
+
 pub const Body = struct {
     facts: ?*const facts.Body = null,
     locals: []Local,
