@@ -1,0 +1,427 @@
+//! Lowers the checked bodies of recorded images and compares each verified
+//! graph with the existing compiler's pre-optimisation frame.
+
+import std
+import std::env
+import std::fs
+import std::stdout
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn replay(args, io)
+    }
+}
+
+/// `lower_slice receipt DIR...`: each `DIR` holds one accepted capture's
+/// `core-0.ksc`, `graphs.tsv` and `graphs.rows`. Every pre-optimisation
+/// frame of lane 0 is counted once: equal, different, failed, skipped with
+/// its reason, or unmatched; the receipt fails unless none differs, failed
+/// or is unmatched. `lower_slice walk DIR...` lowers without comparing.
+fn replay(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || (args[1] != "walk" && args[1] != "receipt") {
+        panic("usage: lower_slice walk|receipt CAPTURE_DIR...")
+    }
+    let receipt: bool = args[1] == "receipt"
+    var lower = core::BodyLowering.new()
+    var total = Tally{ .. }
+    for dir in args[2..] {
+        var tally = Tally{ .. }
+        try one(mut lower, dir, receipt, mut tally, io)
+        try stdout::print("${dir}: ${tally.line()}\n", io)
+        total->add(tally)
+    }
+    try stdout::print("total: ${total.line()}\n", io)
+    if receipt && total.differ + total.failed + total.unmatched != 0 {
+        panic("receipt differs: ${total.differ + total.failed + total.unmatched} differing, failed or unmatched")
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// What became of the recorded frames.
+struct Tally {
+    frames: usize = 0,
+    equal: usize = 0,
+    differ: usize = 0,
+    /// Lowering refused a body it should take: a fault on recorded input.
+    failed: usize = 0,
+    unmatched: usize = 0,
+    skipped: List<Reason> = List<Reason>.new(),
+}
+
+struct Reason {
+    why: String,
+    count: usize,
+}
+
+fn (t: mut Tally)->skip(why: String) {
+    for k in 0..<t.skipped.len() {
+        if t.skipped[k].why == why {
+            t.skipped[k].count += 1
+            return
+        }
+    }
+    t.skipped->push(Reason{ why: why.clone(), count: 1 })
+}
+
+fn (t: Tally).skips() usize {
+    var n: usize = 0
+    for r in t.skipped {
+        n += r.count
+    }
+    return n
+}
+
+fn (t: Tally).line() String {
+    var out = "${t.frames} pre-opt frames: ${t.equal} equal, ${t.differ} differ, ${t.failed} failed, ${t.unmatched} unmatched, ${t.skips()} skipped"
+    if t.skipped.len() != 0 {
+        out->append(" (")
+        for k, r in t.skipped {
+            if k != 0 {
+                out->append("; ")
+            }
+            out->append("${r.count} ${r.why}")
+        }
+        out->append(")")
+    }
+    return out
+}
+
+fn (t: mut Tally)->add(other: Tally) {
+    t.frames += other.frames
+    t.equal += other.equal
+    t.differ += other.differ
+    t.failed += other.failed
+    t.unmatched += other.unmatched
+    for r in other.skipped {
+        var found: bool = false
+        for k in 0..<t.skipped.len() {
+            if t.skipped[k].why == r.why {
+                t.skipped[k].count += r.count
+                found = true
+            }
+        }
+        if !found {
+            t.skipped->push(Reason{ why: r.why.clone(), count: r.count })
+        }
+    }
+}
+
+/// A recorded pre-optimisation frame of lane 0: its receipt ordinal and the
+/// body key it names, with its variant; null for a generated entry.
+struct Frame {
+    ordinal: u32,
+    key: ?String,
+    /// The frame lowers the body itself, not a variant of it.
+    base: bool,
+}
+
+/// The fields of a `graphs.tsv` row.
+fn fields(line: String) List<String> {
+    var out = List<String>.new()
+    for part in line.split("\t") {
+        out->push(part.clone())
+    }
+    return out
+}
+
+/// The six key columns from `at`, as the checked image spells a body key.
+fn key_text(cols: []String, at: usize) String {
+    var out = ""
+    for k in at..<(at + 6) {
+        if k != at {
+            out->append("\t")
+        }
+        out->append(cols[k])
+    }
+    return out
+}
+
+fn one(
+    lower: mut core::BodyLowering,
+    dir: String,
+    receipt: bool,
+    tally: mut Tally,
+    io: std::Io,
+) !std::IoError {
+    let core_path: String = "${dir}/core-0.ksc"
+    let options: seam::OptionsRow = try options_of(core_path, io)
+    let bytes: String = try load(core_path, io)
+    let read: seam::CheckedImage!seam::WireError = seam::read_checked_image(own bytes)
+    if read.error != null {
+        panic("invalid checked image ${core_path}")
+    }
+    let image: seam::CheckedImage = own read
+    let m: checked::Module = image.module
+    // `KOVA_SLICE_VERBOSE` names each body skipped for a form lowering refuses.
+    let verbose: bool = env::get("KOVA_SLICE_VERBOSE", io) != null
+    let index: String = try load("${dir}/graphs.tsv", io)
+    let rows: String = try load("${dir}/graphs.rows", io)
+    // Plan's entry ordinals by body key, and lane 0's pre-opt frames in order.
+    var entries = Map<String, u32>.new()
+    var frames = List<Frame>.new()
+    for line in index.lines() {
+        if line.starts_with("entry\t0\t") {
+            let cols: List<String> = fields(line)
+            if cols.len() >= 12 && cols[10] == "base" {
+                let ordinal: ?u32 = u32.parse(cols[3])
+                if ordinal != null {
+                    entries->put(key_text(cols[0..], 4), ordinal)
+                }
+            }
+        } else if line.starts_with("graph\t0\t") {
+            let cols: List<String> = fields(line)
+            if cols.len() >= 12 && cols[10] == "pre-opt" {
+                let ordinal: ?u32 = u32.parse(cols[2])
+                if ordinal == null {
+                    panic("invalid graph row in ${dir}/graphs.tsv")
+                }
+                let key: ?String
+                if cols[7] == "generated" {
+                    key = null
+                } else {
+                    key = key_text(cols[0..], 3)
+                }
+                frames->push(Frame{ ordinal: ordinal, key: own key, base: cols[9] == "base" })
+            }
+        }
+    }
+    // The checked functions by body key, and what a call to each lowers to.
+    let prefix: u32 = image_prefix(m)
+    var by_key = Map<String, u32>.new()
+    var targets = core::CallTargets.new()
+    for i, f in m.function_rows() {
+        add_function(m, f, prefix + u32(i), entries, mut by_key, mut targets)
+    }
+    for row in m.prefix_function_rows() {
+        add_function(m, row.function, row.slot, entries, mut by_key, mut targets)
+    }
+    for frame in frames {
+        tally.frames += 1
+        let key: ?String = frame.key
+        if key == null {
+            tally->skip("generated entries (no checked body)")
+            continue
+        }
+        if !frame.base {
+            tally->skip("variants of a body")
+            continue
+        }
+        let slot: ?u32 = by_key.get(key)
+        if slot == null {
+            tally->skip("bodies of the installed std prefix (no row in the image)")
+            continue
+        }
+        let f: checked::Function = function_at(m, prefix, slot)
+        if f.runtime != null {
+            // Plan gives these an intrinsic, os or checked-math recipe body.
+            tally->skip("runtime-bound std functions (recipe bodies not ported)")
+            continue
+        }
+        let plan: ?core::BodyPlan = body_plan(m, f, options)
+        if plan == null {
+            tally->skip("signatures with a formal or result that is not a scalar")
+            continue
+        }
+        let lowered: !core::LowerFault = lower->lower(m.bodies, f.body, plan, targets)
+        if lowered.error != null {
+            match lowered.error {
+                core::LowerFault.Unsupported => {
+                    let why: String = "bodies with ${lowered.error.form.text()} (lowering not ported)"
+                    if verbose {
+                        try stdout::print(
+                            "${dir}: ${String.over(m.text(f.name))} skipped: ${why}\n",
+                            io,
+                        )
+                    }
+                    tally->skip(why)
+                    continue
+                }
+                _ => {
+                    tally.failed += 1
+                    try stdout::print(
+                        "${dir}: ${String.over(m.text(f.name))} FAILED: ${lowered.error}\n",
+                        io,
+                    )
+                    continue
+                }
+            }
+        }
+        if !lower.has_graph() {
+            tally->skip("bodies without facts")
+            continue
+        }
+        if !receipt {
+            tally.equal += 0
+            continue
+        }
+        let graph: core::Graph = lower.verified_graph()
+        let sig = core::Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
+        let compared: core::FrameComparison = core::compare_frame(
+            rows,
+            0,
+            frame.ordinal,
+            graph,
+            sig,
+            lower.payload_rows(),
+            lower.verified_index(),
+        )
+        if !compared.found {
+            tally.unmatched += 1
+            try stdout::print(
+                "${dir}: ${String.over(m.text(f.name))} frame ${frame.ordinal} UNMATCHED\n",
+                io,
+            )
+        } else if compared.first != null {
+            tally.differ += 1
+            let out: ?String = env::get("KOVA_SLICE_FRAME", io)
+            if out != null {
+                var w = try fs::FileWriter.open(out, fs::IfExists.Truncate, io)
+                try w->write(compared.written[0..<compared.written.len()], io)
+            }
+            try stdout::print(
+                "${dir}: ${String.over(m.text(f.name))} frame ${frame.ordinal} DIFFERS at byte ${compared.first} of ${compared.bytes}\n",
+                io,
+            )
+        } else {
+            tally.equal += 1
+        }
+    }
+}
+
+/// The image's planning options, read apart so the file's bytes are held
+/// once at a time.
+fn options_of(path: String, io: std::Io) seam::OptionsRow!std::IoError {
+    let opened: seam::Fixture!seam::WireError = seam::Fixture.open(try load(path, io), "KSC\x03")
+    if opened.error != null {
+        panic("invalid seam fixture ${path}")
+    }
+    let fixture: seam::Fixture = own opened
+    let options: seam::OptionsRow!seam::WireError = fixture.options_row()
+    if options.error != null {
+        panic("invalid options in ${path}")
+    }
+    return options
+}
+
+fn image_prefix(m: checked::Module) u32 {
+    let image: ?checked::Image = m.image
+    if image == null {
+        panic("a checked image has no image row")
+    }
+    return image.prefix_functions
+}
+
+fn function_at(m: checked::Module, prefix: u32, slot: u32) checked::Function {
+    if slot >= prefix {
+        return m.function_rows()[usize(slot - prefix)]
+    }
+    for row in m.prefix_function_rows() {
+        if row.slot == slot {
+            return row.function
+        }
+    }
+    panic("no function row in slot ${slot}")
+}
+
+fn add_function(
+    m: checked::Module,
+    f: checked::Function,
+    slot: u32,
+    entries: Map<String, u32>,
+    by_key: mut Map<String, u32>,
+    targets: mut core::CallTargets,
+) {
+    let key: ?checked::BodyKey = f.key
+    if key == null {
+        return
+    }
+    let text: String = String.over(m.text(key.text)).clone()
+    let entry: ?u32 = entries.get(text)
+    by_key->put(text.clone(), slot)
+    if entry == null {
+        return
+    }
+    let ret: ?checked::Type = f.ret
+    if ret == null {
+        targets->put(slot, core::CallTarget{ entry: entry, result: null, .. })
+        return
+    }
+    let lane: ?core::Lane = core::scalar_lane(ret)
+    if lane == null {
+        return
+    }
+    // Plan's math recipe for a float square root.
+    let sqrt: bool = (
+        f.runtime == checked::Runtime.Math
+        && !f.generic
+        && f.params == 1
+        && m.text(f.name) == "sqrt".bytes()
+        && (lane == core::Lane.F32 || lane == core::Lane.F64)
+    )
+    targets->put(slot, core::CallTarget{ entry: entry, result: lane, sqrt: sqrt })
+}
+
+/// Plan's stand-in: the ordinary private entry passes each scalar formal in
+/// its lane, then the caller's site; a scalar result comes back in its lane.
+fn body_plan(m: checked::Module, f: checked::Function, options: seam::OptionsRow) ?core::BodyPlan {
+    let body: checked::Body = m.bodies.body(f.body)
+    if f.params > body.locals.count {
+        return null
+    }
+    var lanes = List<core::Lane>.new()
+    for local in m.bodies.local_run(body.locals)[0..<usize(f.params)] {
+        let lane: ?core::Lane = core::scalar_lane(local.type)
+        if lane == null {
+            return null
+        }
+        lanes->push(lane)
+    }
+    lanes->push(core::Lane.Ptr)
+    let ret: ?checked::Type = f.ret
+    let result: ?core::Lane
+    if ret == null {
+        result = null
+    } else {
+        result = core::scalar_lane(ret)
+        if result == null {
+            return null
+        }
+    }
+    let trace_name: ?String
+    if f.in_std && !f.own_lines {
+        trace_name = null
+    } else {
+        let owner: ?checked::Text = f.owner
+        if owner == null {
+            trace_name = String.over(m.text(f.name)).clone()
+        } else {
+            let twin: String
+            if f.twin {
+                twin = "__twin"
+            } else {
+                twin = ""
+            }
+            trace_name = "${String.over(m.text(owner))}.${String.over(m.text(f.name))}${twin}"
+        }
+    }
+    return core::BodyPlan{
+        inputs: own lanes,
+        result: result,
+        empty_owners: List<core::EmptyOwnerLayout>.new(),
+        checked: options.checks,
+        compact_copies: !options.release,
+        // forward-snapshots, path-leaves or memory
+        snapshot_copies: (options.passes & 0x68) != 0,
+        split_record_init: false,
+        sanitizer: options.sanitizer,
+        trace: options.trace,
+        trace_name: own trace_name,
+    }
+}

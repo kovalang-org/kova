@@ -1,7 +1,8 @@
-//! Scalar and lexical-control lowering. Checked occurrences, not expression
-//! node IDs, supply semantic places and the ordered actions at each exit.
-//! Statement, block and expression turns are frames on one stack, run by one
-//! driver loop that stops at the base it started from.
+//! Lowering of checked bodies. Checked occurrences, not expression node IDs,
+//! supply semantic places and the ordered actions at each exit. Statement,
+//! block and expression turns are frames on one stack, run by one driver
+//! loop that stops at the base it started from. Scalar operators and direct
+//! calls build their operations in `scalar.kova`.
 
 import std
 import kova_selfhost::ast
@@ -15,36 +16,93 @@ pub struct EmptyOwnerLayout {
     pub drop_step: u32,
 }
 
-/// The selected ordinary private entry, its ABI lanes (including the
-/// inherited site) and the cleanup bindings chosen by Plan.
+/// Plan's choices for one ordinary private entry: its ABI lanes (the
+/// formals', then the inherited site), its result lane (null when it returns
+/// nothing), the cleanup bindings it chose and the build's settings.
 pub struct BodyPlan {
     pub inputs: List<Lane>,
-    pub result: Lane,
+    pub result: ?Lane,
     pub empty_owners: List<EmptyOwnerLayout>,
     pub checked: bool,
     pub compact_copies: bool,
     pub snapshot_copies: bool,
     pub split_record_init: bool,
+    /// The sanitizer by its recorded tag: `none` (0), `address` or `thread`.
+    pub sanitizer: u8 = 0,
+    /// Whether the build links the trace.
+    pub trace: bool = false,
+    /// The traced name: null for a std body traced without its own lines.
     pub trace_name: ?String = null,
 }
 
 pub enum LowerFault implements std::Error {
     BadPlan,
     BadFacts,
-    /// A statement form this lowering does not take yet: a local of plain
-    /// data, an assignment, an `else if`, or a `return` without a value.
-    Unsupported,
+    /// A form this lowering does not take yet.
+    Unsupported {
+        form: Form,
+    },
     InvalidGraph {
         fault: Fault,
     },
+}
+
+/// The forms lowering refuses, so a caller can say which body it skipped
+/// and why.
+pub enum Form implements std::Equality {
+    /// A local, formal or operand that is not one scalar lane or a held empty record.
+    Aggregate,
+    ElseIf,
+    Statement,
+    Expression,
+    /// A cleanup action other than a scope's live flag and drop.
+    Cleanup,
+    /// Moved-out parts, owner homes, run cursors or conditional temporaries.
+    Ownership,
+    Sanitizer,
+    /// Anonymous functions and the operands they capture.
+    Anonymous,
+    /// Reads through an `in` formal.
+    InFormal,
+    /// Assignment through a path, a bound place or a declared operator.
+    PlaceAssignment,
+    /// A call through a value, with reversed operands, or to a callee without a lane entry.
+    Call,
+    /// A call operand passed other than by value.
+    CallOperand,
+    /// A float remainder, which calls the runtime.
+    FloatRemainder,
+}
+
+pub fn (f: Form).text() String {
+    match f {
+        Form.Aggregate => return "a value that is not one lane"
+        Form.ElseIf => return "an `else if` chain"
+        Form.Statement => return "a statement form not lowered here"
+        Form.Expression => return "an expression form not lowered here"
+        Form.Cleanup => return "a cleanup action not lowered here"
+        Form.Ownership => return "moved parts, owner homes or conditional temporaries"
+        Form.Sanitizer => return "a sanitizer"
+        Form.Anonymous => return "an anonymous function"
+        Form.InFormal => return "an `in` formal"
+        Form.PlaceAssignment => return "an assignment through a path or operator"
+        Form.Call => return "a call through a value or to a callee without a lane entry"
+        Form.CallOperand => return "a call operand not passed by value"
+        Form.FloatRemainder => return "a float remainder"
+    }
+}
+
+fn (form: Form).unsupported() LowerFault {
+    return LowerFault.Unsupported{ form: form }
 }
 
 /// What lowering reads of a published body that has facts.
 struct Lowered {
     stmts: checked::Run<checked::Stmt>,
     locals: checked::Run<checked::Local>,
-    formals: u32,
-    result: checked::Type,
+    bindings: u32,
+    formals: checked::Range,
+    result: ?Lane,
     facts: checked::Facts,
     /// The template's occurrence count.
     occurrences: u32,
@@ -53,7 +111,14 @@ struct Lowered {
 struct Cell {
     address: ValueId,
     flag: ?ValueId = null,
+    /// The lane of a scalar binding; null for a held empty record.
     lane: ?Lane = null,
+}
+
+/// A file path copied into the payloads once per body.
+struct FilePath {
+    text: checked::Text,
+    bytes: Run<u8>,
 }
 
 /// The next occurrence in owning-edge order.
@@ -61,21 +126,25 @@ struct Cursor {
     next: u32,
 }
 
+/// Take the next occurrence that the packet keeps, passing over holes.
 fn (c: mut Cursor)->take(
     b: checked::Bodies,
     body: Lowered,
     role: checked::Role,
 ) checked::OccId!LowerFault {
-    if c.next >= body.occurrences {
-        return LowerFault.BadFacts
+    for c.next < body.occurrences {
+        let id = checked::OccId{ index: c.next }
+        let row: ?checked::Occurrence = b.fact_rows().occurrence(body.facts, id)
+        c.next += 1
+        if row == null {
+            continue
+        }
+        if row.role != role || row.end <= id.index || row.end > body.occurrences {
+            return LowerFault.BadFacts
+        }
+        return id
     }
-    let id = checked::OccId{ index: c.next }
-    let row: ?checked::Occurrence = b.fact_rows().occurrence(body.facts, id)
-    if row == null || row.role != role || row.end <= c.next || row.end > body.occurrences {
-        return LowerFault.BadFacts
-    }
-    c.next += 1
-    return id
+    return LowerFault.BadFacts
 }
 
 /// The end of a taken occurrence's subtree.
@@ -87,10 +156,13 @@ fn end_of(b: checked::Bodies, body: Lowered, id: checked::OccId) u32!LowerFault 
     return row.end
 }
 
-fn (c: Cursor).finish(b: checked::Bodies, body: Lowered, id: checked::OccId) !LowerFault {
-    if c.next != try end_of(b, body, id) {
+/// Leave a subtree: the cursor moves past whatever of it was not taken.
+fn (c: mut Cursor)->finish(b: checked::Bodies, body: Lowered, id: checked::OccId) !LowerFault {
+    let end: u32 = try end_of(b, body, id)
+    if c.next < id.index || c.next > end {
         return LowerFault.BadFacts
     }
+    c.next = end
 }
 
 enum Output {
@@ -107,6 +179,28 @@ struct BranchResume {
     no: BlockId,
     done: BlockId,
     other: ?checked::BlockId,
+}
+
+/// The parts of a call a frame carries between its operands.
+struct CallTurn {
+    /// The call's expression occurrence; null for a call statement.
+    value: ?checked::OccId,
+    /// The call occurrence its boundaries name.
+    site: checked::OccId,
+    target: CallTarget,
+    args: checked::ExprRun,
+    loc: ?checked::LocId,
+}
+
+/// An assignment to a scalar binding, waiting for its value.
+struct AssignTurn {
+    site: checked::OccId,
+    op: ?ast::BinOp,
+    loc: checked::Loc,
+    /// The binding written, once the destination is taken.
+    binding: ?u32,
+    /// A compound update's old value, read before the operand.
+    prior: ?ValueId,
 }
 
 enum LowerFrame {
@@ -137,12 +231,36 @@ enum LowerFrame {
     Expr {
         expr: checked::ExprId,
     },
-    /// A wrapping operator: its left operand, then its right.
-    Arithmetic {
+    /// A binary operator: its left operand, then its right.
+    Binary {
         occurrence: checked::OccId,
+        op: ast::BinOp,
         right: checked::ExprId,
-        kind: Arithmetic,
+        loc: checked::Loc,
         left: ?ValueId,
+    },
+    /// `&&` or `||` waiting for its right operand, evaluated only on the
+    /// edge that needs it; `done` joins both edges.
+    Logic {
+        occurrence: checked::OccId,
+        done: BlockId,
+    },
+    Unary {
+        occurrence: checked::OccId,
+        op: Unary,
+        lane: Lane,
+    },
+    /// A direct call: operand `next` is the one being lowered.
+    Call {
+        call: CallTurn,
+        next: u32,
+        /// Where this call's operands start on the operand stack.
+        base: u32,
+    },
+    /// A value computed and dropped.
+    Discard,
+    Assign {
+        assign: AssignTurn,
     },
     /// An `if` waiting for its condition; `done` is its join block.
     Cond {
@@ -158,8 +276,8 @@ enum LowerFrame {
     },
 }
 
-/// A frame is at most six words and a tag.
-const FRAME_BYTES: usize = 56
+/// A frame is at most eight words and a tag.
+const FRAME_BYTES: usize = 72
 
 /// Bytes of frames and cells kept between bodies.
 const KEEP_BYTES: usize = 16384
@@ -175,6 +293,9 @@ pub struct BodyLowering {
     /// One home per binding, indexed by binding.
     cells: List<Cell> = List<Cell>.new(),
     frames: work::Work<LowerFrame>,
+    /// Finished call operands, innermost call last.
+    operands: List<ValueId> = List<ValueId>.new(),
+    files: List<FilePath> = List<FilePath>.new(),
     verified: bool = false,
 }
 
@@ -216,15 +337,15 @@ pub fn (w: BodyLowering).peak_resume_rows() usize {
     return w.frames.peak()
 }
 
-/// Lower a published body. A missing body, or one that erred and so has no
-/// facts, is an explicit skip, even when this workspace held a valid graph
-/// for a different body before.
+/// Lower a published body with Plan's choices for it and the image's call
+/// targets. A missing body, or one that erred and so has no facts, is an
+/// explicit skip, even when this workspace held a valid graph for a
+/// different body before.
 pub fn (w: mut BodyLowering)->lower(
     b: checked::Bodies,
     id: ?checked::BodyId,
-    formals: u32,
-    result: ?checked::Type,
     plan: BodyPlan,
+    targets: CallTargets,
 ) !LowerFault {
     w.verified = false
     w.payloads->reset()
@@ -235,6 +356,8 @@ pub fn (w: mut BodyLowering)->lower(
     } else {
         w.cells->clear()
     }
+    w.operands->clear()
+    w.files->clear()
     w.graph->reset()
     if id == null {
         return
@@ -244,20 +367,25 @@ pub fn (w: mut BodyLowering)->lower(
     if row.erred || at == null {
         return
     }
-    if result == null {
-        return LowerFault.Unsupported
-    }
     let facts: checked::Facts = b.fact_rows().facts(at)
+    let template: checked::Template = b.fact_rows().template(facts.template)
+    if template.signature.in_formal != null {
+        return Form.InFormal.unsupported()
+    }
+    if row.anons.count != 0 {
+        return Form.Anonymous.unsupported()
+    }
     let body = Lowered{
         stmts: row.stmts,
         locals: row.locals,
-        formals: formals,
-        result: result,
+        bindings: template.binding_count,
+        formals: template.signature.formals,
+        result: plan.result,
         facts: facts,
-        occurrences: b.fact_rows().template(facts.template).occurrences.count,
+        occurrences: template.occurrences.count,
     }
     let base: usize = w.frames.len()
-    let lowered: !LowerFault = w->lower_body(b, body, plan)
+    let lowered: !LowerFault = w->lower_body(b, body, plan, targets)
     if lowered.error != null {
         w.frames->cut(base)
         w.graph->reset()
@@ -272,25 +400,33 @@ fn (w: mut BodyLowering)->lower_body(
     b: checked::Bodies,
     body: Lowered,
     plan: BodyPlan,
+    targets: CallTargets,
 ) !LowerFault {
     if (
-        plan.inputs.len() != usize(body.formals) + 1
-        || plan.inputs[usize(body.formals)] != Lane.Ptr
-        || scalar_lane(body.result) != plan.result
+        plan.inputs.len() != usize(body.formals.len) + 1
+        || plan.inputs[usize(body.formals.len)] != Lane.Ptr
     ) {
         return LowerFault.BadPlan
+    }
+    if plan.sanitizer != 0 {
+        return Form.Sanitizer.unsupported()
     }
     w.graph->start(plan.inputs)
     w.graph.checked = plan.checked
     w.graph.compact_copies = plan.compact_copies
     w.graph.snapshot_copies = plan.snapshot_copies
-    let traced: ?String = plan.trace_name
-    if traced != null {
-        let name: Run<u8> = w.payloads->add_data(traced)
-        w.graph.trace = Trace.Linked{ name: name }
+    if plan.trace {
+        let traced: ?String = plan.trace_name
+        if traced != null {
+            let name: Run<u8> = w.payloads->add_data(traced)
+            w.graph.trace = Trace.Linked{ name: name }
+        } else {
+            w.graph.trace = Trace.Linked{ name: null }
+        }
     }
     try w->reserve_cells(b, body, plan)
-    var cursor = Cursor{ next: body.locals.count + 1 }
+    var cursor = Cursor{ next: body.bindings + 1 }
+    try w->parameters(b, body, plan)
     let base: usize = w.frames.len()
     w.frames->push(LowerFrame.Stmts{ run: body.stmts, next: 0 })
     // The value of the expression that just finished, for the frame below it.
@@ -301,31 +437,68 @@ fn (w: mut BodyLowering)->lower_body(
             let v: ValueId = value
             value = null
             match frame {
-                LowerFrame.Arithmetic => {
+                LowerFrame.Binary => {
                     let left: ?ValueId = frame.left
-                    if left == null {
+                    if left != null {
+                        value = try w->binary(b, frame.op, [left, v], frame.loc)
+                        try w->finish_expression(b, body, mut cursor, frame.occurrence, plan)
+                    } else if frame.op == ast::BinOp.And || frame.op == ast::BinOp.Or {
+                        if w.graph.lane(v) != Lane.Bool {
+                            return LowerFault.BadFacts
+                        }
+                        let more: BlockId = w.graph->block([])
+                        let short: BlockId = w.graph->block([])
+                        let done: BlockId = w.graph->block([Lane.Bool])
+                        if frame.op == ast::BinOp.And {
+                            w.graph->end(Term.Branch{ cond: v, yes: more, no: short })
+                        } else {
+                            w.graph->end(Term.Branch{ cond: v, yes: short, no: more })
+                        }
+                        w.graph->begin(short)
+                        w->jump_with(done, v)
+                        w.graph->begin(more)
+                        w.frames->push(LowerFrame.Logic{ occurrence: frame.occurrence, done: done })
+                        w.frames->push(LowerFrame.Expr{ expr: frame.right })
+                    } else {
                         w.frames->push(
-                            LowerFrame.Arithmetic{
+                            LowerFrame.Binary{
                                 occurrence: frame.occurrence,
+                                op: frame.op,
                                 right: frame.right,
-                                kind: frame.kind,
+                                loc: frame.loc,
                                 left: v,
                             },
                         )
                         w.frames->push(LowerFrame.Expr{ expr: frame.right })
-                    } else {
-                        value = w.graph->emit(
-                            WORD,
-                            Op.Arithmetic{
-                                kind: frame.kind,
-                                pair: [left, v],
-                                checked_at: null,
-                                overflow_at: null,
-                            },
-                        )
-                        try cursor.finish(b, body, frame.occurrence)
                     }
                 }
+                LowerFrame.Logic => {
+                    if w.graph.lane(v) != Lane.Bool {
+                        return LowerFault.BadFacts
+                    }
+                    w->jump_with(frame.done, v)
+                    w.graph->begin(frame.done)
+                    value = ValueId{ index: w.graph.basic(frame.done).params.start }
+                    try w->finish_expression(b, body, mut cursor, frame.occurrence, plan)
+                }
+                LowerFrame.Unary => {
+                    value = try w->unary(b, frame.op, v, frame.lane)
+                    try w->finish_expression(b, body, mut cursor, frame.occurrence, plan)
+                }
+                LowerFrame.Call => {
+                    w.operands->push(v)
+                    value = try w->call_turn(
+                        b,
+                        body,
+                        mut cursor,
+                        frame.call,
+                        frame.next,
+                        frame.base,
+                        plan,
+                    )
+                }
+                LowerFrame.Discard => {}
+                LowerFrame.Assign => try w->assign_value(b, body, mut cursor, frame.assign, v, plan)
                 LowerFrame.Cond => {
                     if w.graph.lane(v) != Lane.Bool {
                         return LowerFault.BadFacts
@@ -364,9 +537,16 @@ fn (w: mut BodyLowering)->lower_body(
                             w.graph->end(Term.Ret{ value: v })
                         }
                         Output.Install => {
-                            // The only owning record shape in this slice has an
-                            // empty extent. Its installation copies zero bytes.
-                            if w.graph.lane(v) != Lane.Ptr {
+                            let cell: Cell = w.cells[usize(output.binding)]
+                            let lane: ?Lane = cell.lane
+                            if lane != null {
+                                if w.graph.lane(v) != lane {
+                                    return LowerFault.BadFacts
+                                }
+                                w.graph->effect(Op.Store{ pointer: cell.address, value: v })
+                            } else if w.graph.lane(v) != Lane.Ptr {
+                                // The only owning record shape here has an
+                                // empty extent. Its installation copies zero bytes.
                                 return LowerFault.BadFacts
                             }
                             try w->actions(
@@ -385,7 +565,20 @@ fn (w: mut BodyLowering)->lower_body(
             continue
         }
         match frame {
-            LowerFrame.Expr => value = try w->expression(b, body, mut cursor, frame.expr, plan)
+            LowerFrame.Expr => {
+                value = try w->expression(b, body, mut cursor, frame.expr, plan, targets)
+            }
+            LowerFrame.Call => {
+                value = try w->call_turn(
+                    b,
+                    body,
+                    mut cursor,
+                    frame.call,
+                    frame.next,
+                    frame.base,
+                    plan,
+                )
+            }
             LowerFrame.Stmts => {
                 if frame.next == frame.run.count {
                     continue
@@ -393,79 +586,12 @@ fn (w: mut BodyLowering)->lower_body(
                 let stmt: checked::Stmt = b.stmt_run(frame.run)[usize(frame.next)]
                 let at: checked::OccId = try cursor->take(b, body, checked::Role.Statement)
                 w.frames->push(LowerFrame.Stmts{ run: frame.run, next: frame.next + 1 })
+                w.frames->push(LowerFrame.EndStmt{ id: at })
                 if w.graph.current == null {
                     // Unreachable: no code, and its occurrences are passed over.
-                    cursor.next = try end_of(b, body, at)
                     continue
                 }
-                w.frames->push(LowerFrame.EndStmt{ id: at })
-                match stmt {
-                    checked::Stmt.If => {
-                        let conds: []checked::ExprId = b.item_run(stmt.conds)
-                        if conds.len() > 1 {
-                            return LowerFault.Unsupported
-                        }
-                        if conds.len() != 1 || stmt.blocks.count == 0 || stmt.blocks.count > 2 {
-                            return LowerFault.BadFacts
-                        }
-                        let no: ?checked::BlockId
-                        if stmt.blocks.count == 2 {
-                            no = checked::BlockId{ index: stmt.blocks.start + 1 }
-                        } else {
-                            no = null
-                        }
-                        let done: BlockId = w.graph->block([])
-                        let yes = checked::BlockId{ index: stmt.blocks.start }
-                        w.frames->push(LowerFrame.Cond{ done: done, yes: yes, no: no })
-                        w.frames->push(LowerFrame.Expr{ expr: conds[0] })
-                    }
-                    checked::Stmt.Block => {
-                        w.frames->push(LowerFrame.Block{ stmts: stmt.stmts, end: stmt.end })
-                    }
-                    checked::Stmt.Ret => {
-                        let returned: ?checked::ExprId = stmt.value
-                        if returned == null {
-                            return LowerFault.Unsupported
-                        }
-                        let output: Output = try boundary(b, body, at, cursor.next, plan.result)
-                        match output {
-                            Output.Return => {}
-                            _ => return LowerFault.BadFacts
-                        }
-                        w.frames->push(LowerFrame.Deliver{ site: at, output: output, at: stmt.loc })
-                        w.frames->push(LowerFrame.Expr{ expr: returned })
-                    }
-                    checked::Stmt.Local => {
-                        if b.local_run(body.locals)[usize(stmt.local)].type.named_index() == null {
-                            return LowerFault.Unsupported
-                        }
-                        let init: ?checked::ExprId = stmt.value
-                        let output: Output = try boundary(b, body, at, cursor.next, plan.result)
-                        if init == null {
-                            return LowerFault.BadFacts
-                        }
-                        match output {
-                            Output.Install => {
-                                if output.binding != stmt.local {
-                                    return LowerFault.BadFacts
-                                }
-                            }
-                            _ => return LowerFault.BadFacts
-                        }
-                        // Only a hold's fresh record is installed here; an
-                        // install runs no action that names a site.
-                        let first: checked::Expr = b.expr(init)
-                        let loc: checked::Loc
-                        match first.kind {
-                            checked::ExprKind.StructLit => loc = first.kind.loc
-                            _ => return LowerFault.BadFacts
-                        }
-                        w.frames->push(LowerFrame.Deliver{ site: at, output: output, at: loc })
-                        w.frames->push(LowerFrame.Expr{ expr: init })
-                    }
-                    checked::Stmt.Assign => return LowerFault.Unsupported
-                    _ => return LowerFault.BadFacts
-                }
+                try w->statement(b, body, mut cursor, at, stmt, plan, targets)
             }
             LowerFrame.Block => {
                 let at: checked::OccId = try cursor->take(b, body, checked::Role.Block)
@@ -480,9 +606,14 @@ fn (w: mut BodyLowering)->lower_body(
                     }
                     try w->actions(b, body, frame.id, checked::PointRole.ScopeEnd, plan, end)
                 }
-                try cursor.finish(b, body, frame.id)
+                try cursor->finish(b, body, frame.id)
             }
-            LowerFrame.EndStmt => try cursor.finish(b, body, frame.id)
+            LowerFrame.EndStmt => {
+                if w.graph.current != null {
+                    try w->actions(b, body, frame.id, checked::PointRole.ExpressionEnd, plan, null)
+                }
+                try cursor->finish(b, body, frame.id)
+            }
             LowerFrame.Else => {
                 let state: BranchResume = frame.branch
                 if cursor.next != state.then_end {
@@ -509,15 +640,135 @@ fn (w: mut BodyLowering)->lower_body(
     if value != null {
         panic("a lowered value outlived its statement")
     }
-    try cursor.finish(b, body, checked::ROOT)
+    try cursor->finish(b, body, checked::ROOT)
     if w.graph.current != null {
-        return LowerFault.BadFacts
+        if body.result != null {
+            // A body with a result leaves only through `return`.
+            return LowerFault.BadFacts
+        }
+        try w->actions(b, body, checked::ROOT, checked::PointRole.ScopeEnd, plan, null)
+        w.graph->end(Term.Ret{ value: null })
     }
     let sig = Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
     let verification: !Fault = w.graph.verify_local(w.payloads, sig, [], mut w.index)
     if verification.error != null {
         return LowerFault.InvalidGraph{ fault: verification.error }
     }
+}
+
+/// One statement whose occurrence `at` was just taken: it pushes its turns,
+/// or finishes at once.
+fn (w: mut BodyLowering)->statement(
+    b: checked::Bodies,
+    body: Lowered,
+    cursor: mut Cursor,
+    at: checked::OccId,
+    stmt: checked::Stmt,
+    plan: BodyPlan,
+    targets: CallTargets,
+) !LowerFault {
+    match stmt {
+        checked::Stmt.If => {
+            let conds: []checked::ExprId = b.item_run(stmt.conds)
+            if conds.len() > 1 {
+                return Form.ElseIf.unsupported()
+            }
+            if conds.len() != 1 || stmt.blocks.count == 0 || stmt.blocks.count > 2 {
+                return LowerFault.BadFacts
+            }
+            let no: ?checked::BlockId
+            if stmt.blocks.count == 2 {
+                no = checked::BlockId{ index: stmt.blocks.start + 1 }
+            } else {
+                no = null
+            }
+            let done: BlockId = w.graph->block([])
+            let yes = checked::BlockId{ index: stmt.blocks.start }
+            w.frames->push(LowerFrame.Cond{ done: done, yes: yes, no: no })
+            w.frames->push(LowerFrame.Expr{ expr: conds[0] })
+        }
+        checked::Stmt.Block => w.frames->push(LowerFrame.Block{ stmts: stmt.stmts, end: stmt.end })
+        checked::Stmt.Ret => {
+            let returned: ?checked::ExprId = stmt.value
+            if returned == null {
+                if body.result != null {
+                    return LowerFault.BadFacts
+                }
+                try w->actions(b, body, at, checked::PointRole.Returned, plan, stmt.loc)
+                w.graph->end(Term.Ret{ value: null })
+                return
+            }
+            let result: ?Lane = body.result
+            if result == null {
+                return LowerFault.BadFacts
+            }
+            let output: Output = try boundary(b, body, at, cursor.next, result)
+            match output {
+                Output.Return => {}
+                _ => return LowerFault.BadFacts
+            }
+            w.frames->push(LowerFrame.Deliver{ site: at, output: output, at: stmt.loc })
+            w.frames->push(LowerFrame.Expr{ expr: returned })
+        }
+        checked::Stmt.Local => {
+            let init: ?checked::ExprId = stmt.value
+            if init == null {
+                // A dead cell on every entry, until an assignment installs it.
+                if w.cells[usize(stmt.local)].lane == null {
+                    return Form.Statement.unsupported()
+                }
+                try w->actions(b, body, at, checked::PointRole.Install, plan, null)
+                return
+            }
+            let output: Output = try boundary(b, body, at, cursor.next, WORD)
+            match output {
+                Output.Install => {
+                    if output.binding != stmt.local {
+                        return LowerFault.BadFacts
+                    }
+                }
+                _ => return LowerFault.BadFacts
+            }
+            let loc: checked::Loc
+            if w.cells[usize(stmt.local)].lane != null {
+                loc = blank_loc()
+            } else {
+                // Only a hold's fresh record is installed here; an install
+                // runs no action that names a site.
+                let first: checked::Expr = b.expr(init)
+                match first.kind {
+                    checked::ExprKind.StructLit => loc = first.kind.loc
+                    // A record moved in from another binding.
+                    _ => return Form.Ownership.unsupported()
+                }
+            }
+            w.frames->push(LowerFrame.Deliver{ site: at, output: output, at: loc })
+            w.frames->push(LowerFrame.Expr{ expr: init })
+        }
+        checked::Stmt.Assign => try w->assign(b, body, mut cursor, at, stmt.assign)
+        checked::Stmt.Call => try w->call(b, body, mut cursor, null, stmt.call, targets)
+        checked::Stmt.Eval => {
+            w.frames->push(LowerFrame.Discard)
+            w.frames->push(LowerFrame.Expr{ expr: stmt.value })
+        }
+        checked::Stmt.Panic => {
+            // A fatal edge runs no cleanup.
+            if stmt.message != null {
+                return Form.Statement.unsupported()
+            }
+            let site: SiteId = w->site(b, stmt.loc)
+            let text: Run<u8> = w.payloads->add_data(b.text(stmt.reason))
+            let row: PanicId = w.payloads->add_panic(
+                PanicRow{ site: site, reason: PanicReason.Message{ text: text } },
+            )
+            w.graph->end(Term.Panic{ payload: row })
+        }
+        _ => return Form.Statement.unsupported()
+    }
+}
+
+fn blank_loc() checked::Loc {
+    return checked::Loc{ file: checked::EMPTY_TEXT, line: 0, col: 0, .. }
 }
 
 /// One node: a leaf's value is returned; an operator pushes its turns and
@@ -528,49 +779,41 @@ fn (w: mut BodyLowering)->expression(
     cursor: mut Cursor,
     expr: checked::ExprId,
     plan: BodyPlan,
+    targets: CallTargets,
 ) ?ValueId!LowerFault {
     let at: checked::OccId = try cursor->take(b, body, checked::Role.Expression)
     let fact: ?checked::ValueRow = b.fact_rows().value(body.facts, at)
-    if fact == null || fact.mode != checked::Mode.Value {
+    if fact == null {
         return LowerFault.BadFacts
     }
     let node: checked::Expr = b.expr(expr)
-    if fact.source != node.type {
-        return LowerFault.BadFacts
-    }
     let lane: ?Lane = scalar_lane(fact.source)
+    match node.kind {
+        checked::ExprKind.StructLit => {
+            let layout: ?EmptyOwnerLayout = plan.owner_layout(fact.source)
+            if layout == null || fact.mode != checked::Mode.Value {
+                return Form.Aggregate.unsupported()
+            }
+            let value: ValueId = w.graph->cell(0, layout.align_bytes, fact.source)
+            if !plan.split_record_init {
+                let padding = Lane.Int{ bits: u8(8 * layout.align_bytes), signed: false }
+                w.graph->emit(padding, Op.Iconst{ bits: 0 })
+            }
+            try w->finish_expression(b, body, mut cursor, at, plan)
+            return value
+        }
+        _ => {}
+    }
+    if lane == null || (fact.mode != checked::Mode.Value && fact.mode != checked::Mode.Copy) {
+        return Form.Aggregate.unsupported()
+    }
     let value: ValueId
     match node.kind {
-        checked::ExprKind.Binary => {
-            // Only the wrapping word arithmetic is lowered yet.
-            let op: ast::BinOp = node.kind.op
-            if op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
-                return LowerFault.Unsupported
-            }
-            if lane != WORD {
-                return LowerFault.BadFacts
-            }
-            let kind: Arithmetic
-            if op == ast::BinOp.SubWrap {
-                kind = Arithmetic.Sub
-            } else {
-                kind = Arithmetic.Add
-            }
-            w.frames->push(
-                LowerFrame.Arithmetic{
-                    occurrence: at,
-                    right: node.kind.rhs,
-                    kind: kind,
-                    left: null,
-                },
-            )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs })
-            return null
+        checked::ExprKind.Int => value = w.graph->emit(lane, Op.Iconst{ bits: node.kind.value.low })
+        checked::ExprKind.Float => {
+            value = w.graph->emit(lane, Op.Fconst{ bits: lane.float_constant(node.kind.bits) })
         }
         checked::ExprKind.Bool => {
-            if lane != Lane.Bool {
-                return LowerFault.BadFacts
-            }
             let bits: u64
             if node.kind.value {
                 bits = 1
@@ -579,42 +822,306 @@ fn (w: mut BodyLowering)->expression(
             }
             value = w.graph->emit(Lane.Bool, Op.Iconst{ bits: bits })
         }
-        checked::ExprKind.Int => {
-            if node.kind.value.high != 0 {
-                return LowerFault.BadFacts
-            }
-            value = w.graph->emit(WORD, Op.Iconst{ bits: node.kind.value.low })
-        }
         checked::ExprKind.Local => {
-            if (
-                fact.backing != checked::Backing.Place
-                || fact.place.index >= body.locals.count
-                || lane == null
-            ) {
-                return LowerFault.BadFacts
+            // Only a binding's own place: a selection or projection is not a lane.
+            if fact.backing != checked::Backing.Place || fact.place.index >= body.bindings {
+                return Form.Expression.unsupported()
             }
             let home: Cell = w.cells[usize(fact.place.index)]
+            if home.lane != lane {
+                return Form.Aggregate.unsupported()
+            }
             value = w.graph->emit(lane, Op.Load{ pointer: home.address })
         }
-        checked::ExprKind.StructLit => {
-            let layout: ?EmptyOwnerLayout = plan.owner_layout(fact.source)
-            if layout == null {
-                return LowerFault.BadPlan
+        checked::ExprKind.Binary => {
+            if node.kind.op == ast::BinOp.Default {
+                return Form.Expression.unsupported()
             }
-            value = w.graph->cell(0, layout.align_bytes, fact.source)
-            if !plan.split_record_init {
-                let padding = Lane.Int{ bits: u8(8 * layout.align_bytes), signed: false }
-                w.graph->emit(padding, Op.Iconst{ bits: 0 })
-            }
+            w.frames->push(
+                LowerFrame.Binary{
+                    occurrence: at,
+                    op: node.kind.op,
+                    right: node.kind.rhs,
+                    loc: node.kind.loc,
+                    left: null,
+                },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs })
+            return null
         }
-        checked::ExprKind.Neg,
-        checked::ExprKind.Not,
-        checked::ExprKind.BitNot,
-        checked::ExprKind.Convert => return LowerFault.Unsupported
+        checked::ExprKind.Neg => {
+            w->unary_turn(at, Unary.Neg{ loc: node.kind.loc }, lane, node.kind.operand)
+            return null
+        }
+        checked::ExprKind.Not => {
+            w->unary_turn(at, Unary.Not, lane, node.kind.operand)
+            return null
+        }
+        checked::ExprKind.BitNot => {
+            w->unary_turn(at, Unary.BitNot, lane, node.kind.operand)
+            return null
+        }
+        checked::ExprKind.Convert => {
+            w->unary_turn(at, Unary.Convert{ loc: node.kind.loc }, lane, node.kind.operand)
+            return null
+        }
+        checked::ExprKind.WrapConvert => {
+            w->unary_turn(at, Unary.Wrap, lane, node.kind.operand)
+            return null
+        }
+        checked::ExprKind.BitsConvert => {
+            w->unary_turn(at, Unary.Bits, lane, node.kind.operand)
+            return null
+        }
+        checked::ExprKind.Call => {
+            try w->call(b, body, mut cursor, at, node.kind.call, targets)
+            return null
+        }
+        _ => return Form.Expression.unsupported()
+    }
+    try w->finish_expression(b, body, mut cursor, at, plan)
+    return value
+}
+
+fn (w: mut BodyLowering)->unary_turn(
+    at: checked::OccId,
+    op: Unary,
+    lane: Lane,
+    operand: checked::ExprId,
+) {
+    w.frames->push(LowerFrame.Unary{ occurrence: at, op: op, lane: lane })
+    w.frames->push(LowerFrame.Expr{ expr: operand })
+}
+
+/// A finished binary operator on two lanes.
+fn (w: mut BodyLowering)->binary(
+    b: checked::Bodies,
+    op: ast::BinOp,
+    pair: [2]ValueId,
+    at: checked::Loc,
+) ValueId!LowerFault {
+    if w.graph.lane(pair[0]) != w.graph.lane(pair[1]) {
+        return LowerFault.BadFacts
+    }
+    if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+        return w->equal_lanes(pair, op == ast::BinOp.Eq)
+    }
+    return try w->binary_lanes(b, op, pair, at)
+}
+
+/// The cleanup of a finished expression: its acquisition, then its end.
+fn (w: mut BodyLowering)->finish_expression(
+    b: checked::Bodies,
+    body: Lowered,
+    cursor: mut Cursor,
+    at: checked::OccId,
+    plan: BodyPlan,
+) !LowerFault {
+    try w->actions(b, body, at, checked::PointRole.Acquisition, plan, null)
+    try w->actions(b, body, at, checked::PointRole.ExpressionEnd, plan, null)
+    try cursor->finish(b, body, at)
+}
+
+/// Start a direct call: `value` is its expression occurrence, already taken,
+/// or null for a call statement.
+fn (w: mut BodyLowering)->call(
+    b: checked::Bodies,
+    body: Lowered,
+    cursor: mut Cursor,
+    value: ?checked::OccId,
+    c: checked::Call,
+    targets: CallTargets,
+) !LowerFault {
+    let site: checked::OccId = try cursor->take(b, body, checked::Role.Call)
+    if c.through != null || c.reversed {
+        return Form.Call.unsupported()
+    }
+    let target: ?CallTarget = targets.get(c.func)
+    if target == null {
+        return Form.Call.unsupported()
+    }
+    if value != null && target.result == null {
+        return Form.Call.unsupported()
+    }
+    let turn = CallTurn{ value: value, site: site, target: target, args: c.args, loc: c.loc }
+    w.frames->push(LowerFrame.Call{ call: turn, next: 0, base: u32(w.operands.len()) })
+}
+
+/// The next turn of a call: lower operand `next`, or, with every operand on
+/// the operand stack, the call itself. Returns the call's value when it
+/// stands in an expression.
+fn (w: mut BodyLowering)->call_turn(
+    b: checked::Bodies,
+    body: Lowered,
+    cursor: mut Cursor,
+    c: CallTurn,
+    next: u32,
+    base: u32,
+    plan: BodyPlan,
+) ?ValueId!LowerFault {
+    let args: []checked::ExprId = b.item_run(c.args)
+    if usize(next) < args.len() {
+        // A by-value operand of a scalar formal: one lane, no item run,
+        // write-back or borrow that outlives the call.
+        let rows: []checked::Boundary = b.fact_rows().boundaries_at(body.facts, c.site)
+        if usize(next) >= rows.len() || rows[usize(next)].ordinal != next {
+            return LowerFault.BadFacts
+        }
+        let row: checked::Boundary = rows[usize(next)]
+        if (
+            row.role != checked::BoundaryRole.Argument
+            || row.items != null
+            || row.write_back
+            || row.copied_at_turn
+            || row.borrow_result != null
+            || row.borrow_group != null
+            || row.input.index != cursor.next
+        ) {
+            return Form.CallOperand.unsupported()
+        }
+        w.frames->push(LowerFrame.Call{ call: c, next: next + 1, base: base })
+        w.frames->push(LowerFrame.Expr{ expr: args[usize(next)] })
+        return null
+    }
+    try w->actions(b, body, c.site, checked::PointRole.CallInvoke, plan, null)
+    try cursor->finish(b, body, c.site)
+    let operands: []ValueId = w.operands[usize(base)..<w.operands.len()]
+    let result: ?Lane = c.target.result
+    var out: ?ValueId = null
+    if c.target.sqrt {
+        if result == null || operands.len() != 1 {
+            return LowerFault.BadPlan
+        }
+        out = w.graph->emit(result, Op.FloatSqrt{ value: operands[0] })
+    } else {
+        let values: Run<ValueId> = w.payloads->add_values(operands)
+        let loc: ?checked::LocId = c.loc
+        let site: ?SiteId
+        if loc != null {
+            site = w->site(b, b.loc(loc))
+        } else {
+            site = null
+        }
+        let call: CallId = w.payloads->add_call(
+            CallRow{ callee: c.target.entry, args: values, site: site, .. },
+        )
+        if result != null {
+            out = w.graph->emit(result, Op.Call{ call: call })
+        } else {
+            w.graph->effect(Op.Call{ call: call })
+        }
+    }
+    w.operands->keep_first(usize(base))
+    try w->actions(b, body, c.site, checked::PointRole.CallReturn, plan, null)
+    if result == null {
+        // A call that returns nothing acquires its unit at the call itself.
+        try w->actions(b, body, c.site, checked::PointRole.Acquisition, plan, null)
+    }
+    let value: ?checked::OccId = c.value
+    if value == null {
+        return null
+    }
+    try w->finish_expression(b, body, mut cursor, value, plan)
+    return out
+}
+
+/// An assignment to a scalar binding. A plain store evaluates its value
+/// first; a compound update reads the old value first.
+fn (w: mut BodyLowering)->assign(
+    b: checked::Bodies,
+    body: Lowered,
+    cursor: mut Cursor,
+    at: checked::OccId,
+    a: checked::Assign,
+) !LowerFault {
+    if a.path.count != 0 || a.bind != null || a.func != null {
+        return Form.PlaceAssignment.unsupported()
+    }
+    var turn = AssignTurn{ site: at, op: a.op, loc: a.loc, binding: null, prior: null }
+    if a.op != null {
+        let binding: u32 = try w->destination(b, body, mut cursor, at)
+        let cell: Cell = w.cells[usize(binding)]
+        let lane: ?Lane = cell.lane
+        if lane == null {
+            return Form.Aggregate.unsupported()
+        }
+        turn.binding = binding
+        turn.prior = w.graph->emit(lane, Op.Load{ pointer: cell.address })
+    }
+    w.frames->push(LowerFrame.Assign{ assign: turn })
+    w.frames->push(LowerFrame.Expr{ expr: a.value })
+}
+
+/// Take an assignment's destination occurrence and return the binding it
+/// writes.
+fn (w: mut BodyLowering)->destination(
+    b: checked::Bodies,
+    body: Lowered,
+    cursor: mut Cursor,
+    at: checked::OccId,
+) u32!LowerFault {
+    let rows: []checked::Boundary = b.fact_rows().boundaries_at(body.facts, at)
+    if rows.len() == 0 || rows[0].ordinal != 0 {
+        return LowerFault.BadFacts
+    }
+    let to: checked::Destination = rows[0].destination
+    let destination: checked::OccId = try cursor->take(b, body, checked::Role.Destination)
+    try cursor->finish(b, body, destination)
+    if rows[0].select != null && rows[0].select != checked::Select.Operand {
+        return Form.Ownership.unsupported()
+    }
+    let binding: u32
+    match to {
+        checked::Destination.Binding => binding = to.binding.index
+        checked::Destination.Place => {
+            let fact: ?checked::ValueRow = b.fact_rows().value(body.facts, to.site)
+            if fact == null || fact.backing != checked::Backing.Place {
+                return LowerFault.BadFacts
+            }
+            if fact.place.index >= body.bindings {
+                return Form.PlaceAssignment.unsupported()
+            }
+            binding = fact.place.index
+        }
         _ => return LowerFault.BadFacts
     }
-    try cursor.finish(b, body, at)
-    return value
+    if binding >= body.bindings {
+        return LowerFault.BadFacts
+    }
+    return binding
+}
+
+fn (w: mut BodyLowering)->assign_value(
+    b: checked::Bodies,
+    body: Lowered,
+    cursor: mut Cursor,
+    turn: AssignTurn,
+    v: ValueId,
+    plan: BodyPlan,
+) !LowerFault {
+    var binding: ?u32 = turn.binding
+    if binding == null {
+        binding = try w->destination(b, body, mut cursor, turn.site)
+    }
+    let cell: Cell = w.cells[usize(binding)]
+    let lane: ?Lane = cell.lane
+    if lane == null {
+        return Form.Aggregate.unsupported()
+    }
+    let op: ?ast::BinOp = turn.op
+    let prior: ?ValueId = turn.prior
+    let value: ValueId
+    if op != null && prior != null {
+        value = try w->binary(b, op, [prior, v], turn.loc)
+    } else {
+        value = v
+    }
+    if w.graph.lane(value) != lane {
+        return LowerFault.BadFacts
+    }
+    try w->actions(b, body, turn.site, checked::PointRole.BeforeReplace, plan, null)
+    w.graph->effect(Op.Store{ pointer: cell.address, value: value })
+    try w->actions(b, body, turn.site, checked::PointRole.Install, plan, null)
 }
 
 fn (w: mut BodyLowering)->jump_if_open(done: BlockId) bool {
@@ -625,51 +1132,91 @@ fn (w: mut BodyLowering)->jump_if_open(done: BlockId) bool {
     return true
 }
 
+fn (w: mut BodyLowering)->jump_with(done: BlockId, v: ValueId) {
+    let args: Run<ValueId> = w.payloads->add_values([v])
+    w.graph->end(Term.Jump{ to: done, args: args })
+}
+
+/// Every binding's cell, in binding order, then the live flags of the
+/// bindings whose drops are guarded, in the order their actions name them.
 fn (w: mut BodyLowering)->reserve_cells(
     b: checked::Bodies,
     body: Lowered,
     plan: BodyPlan,
 ) !LowerFault {
-    let locals: []checked::Local = b.local_run(body.locals)
-    for local in locals {
-        let lane: ?Lane = scalar_lane(local.type)
+    let rows: checked::FactRows = b.fact_rows()
+    let template: checked::Template = rows.template(body.facts.template)
+    if template.tracked_parts.count != 0 || template.run_effects.count != 0 {
+        return Form.Ownership.unsupported()
+    }
+    for k in 0..<body.bindings {
+        let binding: ?checked::ValueRow = rows.value(body.facts, checked::OccId{ index: k + 1 })
+        if binding == null {
+            return LowerFault.BadFacts
+        }
+        let lane: ?Lane = scalar_lane(binding.source)
         var size: u32 = 0
-        var alignment: u32 = 1
-        if lane == Lane.Bool {
-            size = 1
-        } else if lane == WORD {
-            size = 8
-            alignment = 8
+        let alignment: u32
+        if lane != null && binding.mode == checked::Mode.Value {
+            size = lane.bytes()
+            alignment = size
         } else {
-            let record: ?EmptyOwnerLayout = plan.owner_layout(local.type)
-            if record == null || !drops(local) {
-                return LowerFault.BadPlan
+            let record: ?EmptyOwnerLayout = plan.owner_layout(binding.source)
+            if record == null || binding.mode != checked::Mode.Value {
+                return Form.Aggregate.unsupported()
             }
             alignment = record.align_bytes
         }
-        let cell: ValueId = w.graph->cell(size, alignment, local.type)
+        let owner: ?checked::BindingOwner = rows.owner_at(
+            body.facts,
+            checked::BindingId{ index: k },
+        )
+        if owner != null && owner.mode != binding.mode {
+            return Form.Ownership.unsupported()
+        }
+        // A cell is marked a source cell only under a sanitizer, which this
+        // lowering refuses.
+        let cell: ValueId = w.graph->cell(size, alignment, binding.source)
         w.cells->push(Cell{ address: cell, lane: lane, .. })
     }
-    // Live flags follow the local cells and precede formal installation.
-    for k in 0..<usize(body.locals.count) {
-        if drops(locals[k]) {
-            let flag: ValueId = w.graph->cell(1, 1, checked::VOID)
-            w.cells[k].flag = flag
-            let zero: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
-            w.graph->effect(Op.Store{ pointer: flag, value: zero })
+    for action in rows.action_rows(template) {
+        if action.guard != checked::Guard.Live {
+            continue
         }
-    }
-    for k in 0..<usize(body.formals) {
-        if w.cells[k].lane != plan.inputs[k] {
-            return LowerFault.BadPlan
+        let target: checked::Target = action.target
+        match target {
+            checked::Target.Binding => {
+                let k = usize(target.binding.index)
+                if k >= w.cells.len() {
+                    return LowerFault.BadFacts
+                }
+                if w.cells[k].flag == null {
+                    let flag: ValueId = w.graph->cell(1, 1, checked::VOID)
+                    w.cells[k].flag = flag
+                    let zero: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+                    w.graph->effect(Op.Store{ pointer: flag, value: zero })
+                }
+            }
+            _ => return Form.Ownership.unsupported()
         }
-        w.graph->effect(Op.Store{ pointer: w.cells[k].address, value: ValueId{ index: u32(k) } })
     }
 }
 
-/// Only a hold's record owns a value in the bodies this route lowers.
-fn drops(local: checked::Local) bool {
-    return local.type.named_index() != null
+/// Install each formal's lane in its cell, then run the formal's entry
+/// actions.
+fn (w: mut BodyLowering)->parameters(
+    b: checked::Bodies,
+    body: Lowered,
+    plan: BodyPlan,
+) !LowerFault {
+    for i in 0..<body.formals.len {
+        let k = usize(body.formals.start + i)
+        if k >= w.cells.len() || w.cells[k].lane != plan.inputs[usize(i)] {
+            return LowerFault.BadPlan
+        }
+        w.graph->effect(Op.Store{ pointer: w.cells[k].address, value: ValueId{ index: i } })
+        try w->actions_at(b, body, checked::ROOT, checked::PointRole.Entry, u32(k), plan, null)
+    }
 }
 
 fn (p: BodyPlan).owner_layout(ty: checked::Type) ?EmptyOwnerLayout {
@@ -677,16 +1224,6 @@ fn (p: BodyPlan).owner_layout(ty: checked::Type) ?EmptyOwnerLayout {
         if row.type == ty {
             return row
         }
-    }
-    return null
-}
-
-fn scalar_lane(ty: checked::Type) ?Lane {
-    if ty == checked::TYPE_U64 {
-        return WORD
-    }
-    if ty == checked::BOOL {
-        return Lane.Bool
     }
     return null
 }
@@ -737,10 +1274,24 @@ fn (w: mut BodyLowering)->actions(
     site: checked::OccId,
     role: checked::PointRole,
     plan: BodyPlan,
-    at: checked::Loc,
+    at: ?checked::Loc,
+) !LowerFault {
+    try w->actions_at(b, body, site, role, 0, plan, at)
+}
+
+/// The actions at one cleanup point: its own, then its tail chain, then
+/// those after it. A point without a row has none.
+fn (w: mut BodyLowering)->actions_at(
+    b: checked::Bodies,
+    body: Lowered,
+    site: checked::OccId,
+    role: checked::PointRole,
+    ordinal: u32,
+    plan: BodyPlan,
+    at: ?checked::Loc,
 ) !LowerFault {
     for row in b.fact_rows().points_at(body.facts, site) {
-        if row.point.role != role || row.point.ordinal != 0 {
+        if row.point.role != role || row.point.ordinal != ordinal {
             continue
         }
         try w->run_actions(b, body, b.fact_rows().action_run(body.facts, row.actions), plan, at)
@@ -769,29 +1320,62 @@ fn (w: mut BodyLowering)->run_actions(
     body: Lowered,
     actions: []checked::Action,
     plan: BodyPlan,
-    at: checked::Loc,
+    at: ?checked::Loc,
 ) !LowerFault {
     for action in actions {
+        let kind: checked::ActionKind = action.kind
+        // The typed operation already made a borrow's or transfer's handoff,
+        // and a storage end is a lifetime mark only under a sanitizer.
+        if (
+            kind == checked::ActionKind.EndBorrow
+            || kind == checked::ActionKind.Transfer
+            || kind == checked::ActionKind.EndStorage
+        ) {
+            continue
+        }
+        let ownership: bool = (
+            kind == checked::ActionKind.Drop
+            || kind == checked::ActionKind.SetLive
+            || kind == checked::ActionKind.ClearLive
+        )
         let target: checked::Target = action.target
         let binding: u32
         match target {
             checked::Target.Binding => binding = target.binding.index
-            _ => return LowerFault.BadFacts
+            checked::Target.Temporary => {
+                // An absent or scalar temporary owns nothing to drop or flag.
+                let fact: ?checked::ValueRow = b.fact_rows().value(body.facts, target.site)
+                if ownership && (fact == null || scalar_lane(fact.source) != null) {
+                    continue
+                }
+                return Form.Cleanup.unsupported()
+            }
+            _ => return Form.Cleanup.unsupported()
         }
-        if binding >= body.locals.count {
+        if binding >= body.bindings {
             return LowerFault.BadFacts
         }
         let cell: Cell = w.cells[usize(binding)]
-        if action.kind == checked::ActionKind.EndStorage {
-            // No sanitizer lifetime ops in this route.
-        } else if action.kind == checked::ActionKind.SetLive {
+        // A binding that owns nothing needs no drop and no live flag.
+        let owner: ?checked::BindingOwner = (
+            b
+            .fact_rows()
+            .owner_at(body.facts, checked::BindingId{ index: binding })
+        )
+        if owner == null || cell.lane != null {
+            if ownership {
+                continue
+            }
+            return Form.Cleanup.unsupported()
+        }
+        if kind == checked::ActionKind.SetLive {
             let flag: ?ValueId = cell.flag
             if flag == null {
                 return LowerFault.BadFacts
             }
             let one: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
             w.graph->effect(Op.Store{ pointer: flag, value: one })
-        } else if action.kind == checked::ActionKind.Drop && action.guard == checked::Guard.Live {
+        } else if kind == checked::ActionKind.Drop && action.guard == checked::Guard.Live {
             let layout: ?EmptyOwnerLayout = plan.owner_layout(
                 b.local_run(body.locals)[usize(binding)].type,
             )
@@ -799,9 +1383,12 @@ fn (w: mut BodyLowering)->run_actions(
             if layout == null || flag == null {
                 return LowerFault.BadPlan
             }
+            if at == null {
+                return Form.Cleanup.unsupported()
+            }
             w->drop_if_live(layout, flag, cell.address, b.text(at.file), at)
         } else {
-            return LowerFault.BadFacts
+            return Form.Cleanup.unsupported()
         }
     }
 }

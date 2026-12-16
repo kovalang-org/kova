@@ -1,0 +1,341 @@
+//! Scalar values and direct calls: literals, operators with their language
+//! checks, numeric conversions, and calls whose operands and result are one
+//! lane each. The walker in `translate.kova` schedules the operand turns;
+//! these build each finished operation.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+/// What a direct call to a function lowers to: Plan's entry for it.
+pub struct CallTarget {
+    /// The callee's entry ordinal.
+    pub entry: u32,
+    /// Its result lane; null when it returns nothing.
+    pub result: ?Lane,
+    /// The callee is the float square root intrinsic: a direct call is the
+    /// arithmetic itself, not an ABI boundary.
+    pub sqrt: bool = false,
+}
+
+/// Direct call targets by function slot, for one image.
+pub struct CallTargets {
+    by_function: Map<u32, CallTarget> = Map<u32, CallTarget>.new(),
+}
+
+pub fn CallTargets.new() CallTargets {
+    return CallTargets{ .. }
+}
+
+pub fn (t: mut CallTargets)->put(function: u32, target: CallTarget) {
+    t.by_function->put(function, target)
+}
+
+pub fn (t: CallTargets).get(function: u32) ?CallTarget {
+    return t.by_function.get(function)
+}
+
+/// The lane a scalar of `ty` travels in; null for any other type.
+pub fn scalar_lane(ty: checked::Type) ?Lane {
+    if ty == checked::TYPE_F32 {
+        return Lane.F32
+    }
+    if ty == checked::TYPE_F64 {
+        return Lane.F64
+    }
+    if ty == checked::BOOL {
+        return Lane.Bool
+    }
+    if ty.is_int() {
+        return Lane.Int{ bits: ty.bits(), signed: ty.is_signed() }
+    }
+    return null
+}
+
+/// The unsigned lane of a float's bits.
+fn (lane: Lane).float_bits() Lane {
+    return Lane.Int{ bits: u8(lane.bytes() * 8), signed: false }
+}
+
+fn comparison(op: ast::BinOp) ?Comparison {
+    match op {
+        ast::BinOp.Eq => return Comparison.Eq
+        ast::BinOp.Ne => return Comparison.Ne
+        ast::BinOp.Lt => return Comparison.Lt
+        ast::BinOp.Le => return Comparison.Le
+        ast::BinOp.Gt => return Comparison.Gt
+        ast::BinOp.Ge => return Comparison.Ge
+        _ => return null
+    }
+}
+
+fn arithmetic(op: ast::BinOp) ?Arithmetic {
+    match op {
+        ast::BinOp.Add, ast::BinOp.AddWrap => return Arithmetic.Add
+        ast::BinOp.Sub, ast::BinOp.SubWrap => return Arithmetic.Sub
+        ast::BinOp.Mul, ast::BinOp.MulWrap => return Arithmetic.Mul
+        ast::BinOp.BitAnd => return Arithmetic.BitAnd
+        ast::BinOp.BitOr => return Arithmetic.BitOr
+        ast::BinOp.BitXor => return Arithmetic.BitXor
+        ast::BinOp.Div => return Arithmetic.Div
+        ast::BinOp.Rem => return Arithmetic.Rem
+        ast::BinOp.Shl => return Arithmetic.Shl
+        ast::BinOp.Shr => return Arithmetic.Shr
+        _ => return null
+    }
+}
+
+/// A unary operator waiting for its operand.
+enum Unary {
+    Neg {
+        loc: checked::Loc,
+    },
+    Not,
+    BitNot,
+    /// A checked numeric conversion to the expression's lane.
+    Convert {
+        loc: checked::Loc,
+    },
+    /// A conversion that keeps the low bits.
+    Wrap,
+    /// The same bits as another type.
+    Bits,
+}
+
+/// The source position of a language check or a call.
+fn (w: mut BodyLowering)->site(b: checked::Bodies, at: checked::Loc) SiteId {
+    // Sites of one body nearly always share one file: copy its path once.
+    var file: ?Run<u8> = null
+    for seen in w.files {
+        if seen.text == at.file {
+            file = seen.bytes
+        }
+    }
+    if file == null {
+        let bytes: Run<u8> = w.payloads->add_data(b.text(at.file))
+        w.files->push(FilePath{ text: at.file, bytes: bytes })
+        file = bytes
+    }
+    return w.payloads->add_site(
+        Site{
+            file: file,
+            line: at.line,
+            col: at.col,
+            inherited: at.in_std,
+            untraced: false,
+            relayed: false,
+        },
+    )
+}
+
+/// A language check: the block the protected operation names as its
+/// witness, or null where the build has checks off. Failure panics at `at`.
+fn (w: mut BodyLowering)->check(b: checked::Bodies, pred: Predicate, at: checked::Loc) ?BlockId {
+    if !w.graph.checked {
+        return null
+    }
+    let from: ?BlockId = w.graph.current
+    if from == null {
+        panic("a check outside a block")
+    }
+    let message: String
+    match pred {
+        Predicate.Fits => message = "integer overflow"
+        Predicate.Nonzero => message = "division by zero"
+        Predicate.Conversion => message = "conversion out of range"
+        Predicate.UnsignedLimit => message = "shift amount out of range"
+        _ => panic("a scalar check with a payload reason")
+    }
+    let success: BlockId = w.graph->block([])
+    let failure: BlockId = w.graph->block([])
+    let id: CheckId = w.payloads->add_check(pred)
+    w.graph->end(Term.Check{ pred: id, success: success, failure: failure, fatal: true })
+    w.graph->begin(failure)
+    let site: SiteId = w->site(b, at)
+    let text: Run<u8> = w.payloads->add_data(message)
+    let row: PanicId = w.payloads->add_panic(
+        PanicRow{ site: site, reason: PanicReason.Message{ text: text } },
+    )
+    w.graph->end(Term.Panic{ payload: row })
+    w.graph->begin(success)
+    return from
+}
+
+/// A binary operator on two lanes, with its check.
+fn (w: mut BodyLowering)->binary_lanes(
+    b: checked::Bodies,
+    op: ast::BinOp,
+    pair: [2]ValueId,
+    at: checked::Loc,
+) ValueId!LowerFault {
+    let compare: ?Comparison = comparison(op)
+    if compare != null {
+        return w.graph->emit(Lane.Bool, Op.Compare{ kind: compare, pair: pair })
+    }
+    let kind: ?Arithmetic = arithmetic(op)
+    if kind == null {
+        return LowerFault.BadFacts
+    }
+    let lane: Lane = w.graph.lane(pair[0])
+    if lane.is_float() {
+        if kind == Arithmetic.Rem {
+            return Form.FloatRemainder.unsupported()
+        }
+        return w.graph->emit(
+            lane,
+            Op.Arithmetic{ kind: kind, pair: pair, checked_at: null, overflow_at: null },
+        )
+    }
+    let bits: u8
+    let signed: bool
+    match lane {
+        Lane.Int => {
+            bits = lane.bits
+            signed = lane.signed
+        }
+        _ => return LowerFault.BadFacts
+    }
+    let checked_at: ?BlockId
+    match op {
+        ast::BinOp.Div, ast::BinOp.Rem => {
+            checked_at = w->check(b, Predicate.Nonzero{ value: pair[1] }, at)
+        }
+        ast::BinOp.Shl, ast::BinOp.Shr => {
+            checked_at = w->check(
+                b,
+                Predicate.UnsignedLimit{ value: pair[1], bound: u64(bits) - 1 },
+                at,
+            )
+        }
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => {
+            checked_at = w->check(b, Predicate.Fits{ kind: kind, pair: pair }, at)
+        }
+        _ => checked_at = null
+    }
+    let overflow_at: ?BlockId
+    if op == ast::BinOp.Div && signed {
+        overflow_at = w->check(b, Predicate.Fits{ kind: Arithmetic.Div, pair: pair }, at)
+    } else {
+        overflow_at = null
+    }
+    return w.graph->emit(
+        lane,
+        Op.Arithmetic{ kind: kind, pair: pair, checked_at: checked_at, overflow_at: overflow_at },
+    )
+}
+
+/// `==` or `!=` on two lanes: one comparison, negated for `!=` except on
+/// floats, whose inequality is one unordered predicate.
+fn (w: mut BodyLowering)->equal_lanes(pair: [2]ValueId, equal: bool) ValueId {
+    if !equal && w.graph.lane(pair[0]).is_float() {
+        return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Ne, pair: pair })
+    }
+    let same: ValueId = w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Eq, pair: pair })
+    if equal {
+        return same
+    }
+    let no: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+    return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Eq, pair: [same, no] })
+}
+
+/// A finished unary operator on `v`, giving a value of `lane`.
+fn (w: mut BodyLowering)->unary(
+    b: checked::Bodies,
+    op: Unary,
+    v: ValueId,
+    lane: Lane,
+) ValueId!LowerFault {
+    let from: Lane = w.graph.lane(v)
+    match op {
+        Unary.Neg => {
+            if from.is_float() {
+                let raw: Lane = from.float_bits()
+                let bits: ValueId = w.graph->emit(raw, Op.Bitcast{ value: v })
+                let shift = u64(from.bytes() * 8 - 1)
+                let sign: ValueId = w.graph->emit(raw, Op.Iconst{ bits: u64(1) << shift })
+                let flipped: ValueId = w.graph->emit(
+                    raw,
+                    Op.Arithmetic{
+                        kind: Arithmetic.BitXor,
+                        pair: [bits, sign],
+                        checked_at: null,
+                        overflow_at: null,
+                    },
+                )
+                return w.graph->emit(from, Op.Bitcast{ value: flipped })
+            }
+            let zero: ValueId = w.graph->emit(from, Op.Iconst{ bits: 0 })
+            return try w->binary_lanes(b, ast::BinOp.Sub, [zero, v], op.loc)
+        }
+        Unary.Not => {
+            let no: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+            return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Eq, pair: [v, no] })
+        }
+        Unary.BitNot => {
+            let width: u32 = from.bytes() * 8
+            if from.is_float() || from == Lane.Bool || from == Lane.Ptr {
+                return LowerFault.BadFacts
+            }
+            let ones: u64 = u64.MAX >> u64(64 - width)
+            let mask: ValueId = w.graph->emit(from, Op.Iconst{ bits: ones })
+            return w.graph->emit(
+                from,
+                Op.Arithmetic{
+                    kind: Arithmetic.BitXor,
+                    pair: [v, mask],
+                    checked_at: null,
+                    overflow_at: null,
+                },
+            )
+        }
+        Unary.Convert => {
+            if from == lane {
+                return v
+            }
+            let checked_at: ?BlockId
+            if lane.conversion_checked(from) {
+                checked_at = w->check(b, Predicate.Conversion{ value: v, to: lane }, op.loc)
+            } else {
+                checked_at = null
+            }
+            return w.graph->emit(lane, Op.NumericConvert{ value: v, checked_at: checked_at })
+        }
+        Unary.Wrap => return w.graph->emit(lane, Op.Convert{ value: v })
+        Unary.Bits => return w.graph->emit(lane, Op.Bitcast{ value: v })
+    }
+}
+
+/// Whether converting `from` to `to` can fail: an integer outside the
+/// target's range, a float to an integer, or a finite `f64` that would round
+/// to an `f32` infinity.
+fn (to: Lane).conversion_checked(from: Lane) bool {
+    match to {
+        Lane.Int => {
+            match from {
+                Lane.F32, Lane.F64 => return true
+                Lane.Int => {
+                    // The range of `from` must lie inside the range of `to`.
+                    if from.signed && !to.signed {
+                        return true
+                    }
+                    if !from.signed && to.signed {
+                        return from.bits >= to.bits
+                    }
+                    return from.bits > to.bits
+                }
+                _ => return false
+            }
+        }
+        Lane.F32 => return from == Lane.F64
+        _ => return false
+    }
+}
+
+/// The constant a float literal gives a lane: its `f64` bits, or those of
+/// the nearest `f32`.
+fn (lane: Lane).float_constant(bits: u64) u64 {
+    if lane == Lane.F32 {
+        return u64(f32.to_bits(f32(f64.from_bits(bits))))
+    }
+    return bits
+}
