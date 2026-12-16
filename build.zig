@@ -117,6 +117,7 @@ pub fn build(b: *std.Build) !void {
     reader_step.dependOn(&reader_lib.step);
     reader_step.dependOn(&reader_header.step);
     b.getInstallStep().dependOn(reader_step);
+    installPilot(b, target, reader, kstash);
     const tables = b.addExecutable(.{ .name = "kova-std-c-tables", .root_module = b.createModule(.{
         .root_source_file = b.path("src/std_c_tables.zig"),
         .target = b.graph.host,
@@ -423,6 +424,28 @@ pub fn build(b: *std.Build) !void {
         suites_step.dependOn(&run_suite.step);
     };
     if (!known) suites_step.dependOn(&b.addFail(b.fmt("-Dsuite={s} names no TLS suite: wycheproof, x509, limbo, openssl, bogo, fuzz, live", .{suite.?})).step);
+}
+
+fn installPilot(b: *std.Build, target: std.Build.ResolvedTarget, reader: *std.Build.Step.Compile, kstash: ?std.Build.LazyPath) void {
+    const step = b.step("install-pilot", "Check the staged install of a compiler-shaped program (Linux with GCC)");
+    const out = b.option([]const u8, "install-pilot-out", "Fresh directory for the install pilot's receipts and installs");
+    const seed = b.option([]const u8, "install-pilot-seed", "Existing Kova install prefix (default: zig-out)") orelse "zig-out";
+    if (out == null or kstash == null or !target.query.isNative() or target.result.os.tag != .linux) {
+        step.dependOn(&b.addFail("install-pilot needs native Linux, libkstash.a, and -Dinstall-pilot-out").step);
+        return;
+    }
+    const run = b.addSystemCommand(&.{ "python3", "-B" });
+    run.addFileArg(b.path("bench/install_pilot.py"));
+    run.addArgs(&.{ out.?, seed });
+    run.addFileArg(reader.getEmittedBin());
+    run.addFileArg(b.path(cread_header));
+    run.addFileArg(kstash.?);
+    run.addFileArg(kstash.?.dirname().path(b, "kstash.h"));
+    run.addFileArg(.zig_exe);
+    // This is a convergence check, not an artifact cache. The seed is an existing
+    // install, not the output of this step (or an implicit reinstall).
+    run.has_side_effects = true;
+    step.dependOn(&run.step);
 }
 
 /// `kova-runtime/commit`, which `kova version` prints (`src/main.zig`, `sourceCommit`): the
