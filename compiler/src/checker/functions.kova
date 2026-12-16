@@ -1,0 +1,320 @@
+//! A declared function's signature types: each parameter's type and mode,
+//! and the return type, as declaration collection records them.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// A parameter as the signature row holds it.
+pub struct ParamType {
+    pub name: String,
+    pub type: checked::Type,
+    pub writable: bool,
+    pub owned: bool,
+    pub start: u32,
+}
+
+pub struct SignatureTypes {
+    pub params: List<ParamType> = List<ParamType>.new(),
+    /// Null when it returns nothing; `ERR` after an error.
+    pub ret: ?checked::Type = null,
+    /// Where the return type is written.
+    pub ret_at: ?u32 = null,
+}
+
+/// The types of `f`, declared in `src`, the package's file `file`, with the
+/// type parameters `scope` (those of the type it is attached to, then its
+/// own). The value a function is declared on has its type from the type
+/// before the dot, which has had its check: errors reading it are dropped.
+/// The constraints it adds, as `std::Clone` in `Resource<T: std::Clone>`,
+/// are in `scope` already, so it reads as the instance with those
+/// parameters. `main` returns C's `int` as its fix does, a `u8`: that error
+/// is `main`'s own, and `E` of `int!E` is read as any error type is.
+pub fn signature_types(
+    f: ast::Fn,
+    src: diag::Source,
+    file: u32,
+    scope: []Scoped,
+    is_main: bool,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) SignatureTypes {
+    var out = SignatureTypes{ .. }
+    for k, p in f.params {
+        let text: String = src.spelling(p.type_name.spelling)
+        let t: checked::Type
+        // Go's `a, b int`: one type written, read once.
+        let shared: bool = (
+            k > 0
+            && !(k == 1 && f.on_value)
+            && f.params[k - 1].type_name.start == p.type_name.start
+            && src.spelling(f.params[k - 1].type_name.spelling) == text
+        )
+        if k == 0 && f.on_value {
+            var dropped = diag::DiagnosticList{ .. }
+            t = WrittenType{
+                text: ast::without_type_constraints(text),
+                start: p.type_name.start,
+                at: TypeAt.Param,
+                file: file,
+            }.resolve(src, scope, mut store, mut dropped)
+        } else if shared {
+            t = out.params[k - 1].type
+        } else {
+            var written: String = text.clone()
+            if f.operator != null && text.contains(": ") {
+                written = ast::without_type_constraints(text)
+            }
+            t = WrittenType{
+                text: written,
+                start: p.type_name.start,
+                at: TypeAt.Param,
+                file: file,
+            }.resolve(src, scope, mut store, mut diags)
+        }
+        var row = ParamType{
+            name: src.spelling(p.name.spelling).clone(),
+            type: t,
+            writable: p.is_mut(),
+            owned: false,
+            start: p.name.start,
+        }
+        if f.operator != null {
+            row.writable = false
+            out.params->push(own row)
+            continue
+        }
+        let mode: ?ast::Mode = p.mode
+        let name: String = src.spelling(p.name.spelling)
+        // A capability's own value never changes: what I/O changes is the
+        // world outside it, and it is borrowed only for the call.
+        if mode != null && !(k == 0 && f.on_value) && capability(store, t) != null {
+            let what: String
+            if mode.kind == ast::ModeKind.Mut {
+                what = "`${name}` is taken with `mut`: its own value never changes, and what a call changes through it is the world outside the program"
+            } else {
+                what = "`${name}` is taken with `own`: it is borrowed for the call, and nothing keeps one"
+            }
+            diags->add(
+                src,
+                mode.start,
+                "capability-mode",
+                "a capability is taken read-only, and ${what}",
+                "write `${name}: ${text}`",
+            )
+            row.writable = false
+            out.params->push(own row)
+            continue
+        }
+        if mode != null && mode.kind == ast::ModeKind.Own && t != checked::ERR {
+            own_plain(name, text, t, mode.start, src, store, mut diags, mut row)
+        }
+        out.params->push(own row)
+    }
+    var ret_text: ?String = null
+    var ret_start: u32 = 0
+    let r: ?ast::Name = f.ret
+    if r != null {
+        let text: String = src.spelling(r.spelling)
+        let bang: ?usize = text.index_of("!")
+        if is_main && text[0..<(bang ?? text.len())] == "int" {
+            // `u8!` is as long as `int`'s last two bytes and its `!`, so `E`
+            // is where the source has it.
+            if bang != null {
+                ret_text = "u8!${text[(bang + 1)..]}"
+                ret_start = r.start + u32(bang) - 2
+            }
+            out.ret = checked::ERR
+        } else {
+            ret_text = text.clone()
+            ret_start = r.start
+        }
+    }
+    let rt: ?String = ret_text
+    if rt != null {
+        let text: String = rt
+        out.ret_at = ret_start
+        if text == "void" {
+            let cut: u32
+            if ret_start > 0 && src.text[usize(ret_start) - 1] == ' ' {
+                cut = ret_start - 1
+            } else {
+                cut = ret_start
+            }
+            var edit = List<diag::Piece>.new()
+            edit->push(diag::Piece{ start: cut, end: ret_start + 4, text: "", .. })
+            diags->add_edit(
+                src,
+                ret_start,
+                "void-return",
+                "there is no `void`: a function that returns nothing has no return type, and one that may fail writes the error type alone, as `!ParseError`",
+                "leave the return type out: `${header_without_return(f, src)} {`",
+                own edit,
+            )
+            out.ret = checked::ERR
+        } else {
+            out.ret = WrittenType{
+                text: text.clone(),
+                start: ret_start,
+                at: TypeAt.Ret,
+                file: file,
+            }.resolve(src, scope, mut store, mut diags)
+        }
+    }
+    slice_return(f, src, out, store, mut diags)
+    // An iterator's parameters are read-only; its result is the type of its items.
+    if f.iterator_ {
+        for i in 0..<out.params.len() {
+            out.params[i].writable = false
+            out.params[i].owned = false
+        }
+        let ret: ?checked::Type = out.ret
+        if ret != null && ret.is_union() {
+            out.ret = ret.union_value()
+        }
+    }
+    return out
+}
+
+/// `own` on a parameter `name` of `t`, written `text`: it takes the value of
+/// a function type and of an owner; on the items of a slice it takes them
+/// unless they are plain data. On plain data it means nothing.
+fn own_plain(
+    name: String,
+    text: String,
+    t: checked::Type,
+    at: u32,
+    src: diag::Source,
+    store: TypeStore,
+    diags: mut diag::DiagnosticList,
+    row: mut ParamType,
+) {
+    if store.plain(t) == Plain.Function {
+        row.owned = true
+        return
+    }
+    let item: ?checked::Type = slice_item(store, t)
+    if item != null {
+        let plain: Plain = store.plain(item)
+        if plain == Plain.Owner {
+            row.owned = true
+            return
+        }
+        let what: String
+        if plain == Plain.Primitive {
+            what = "copied without a word"
+        } else {
+            what = "plain data"
+        }
+        diags->add(
+            src,
+            at,
+            "own-plain",
+            "`own` means nothing on ${diag::an(text)}, whose items are ${what}: a borrow of them can be copied for nothing",
+            "remove it, `${name}: ${text}`; to keep the items, copy them in the body: `${name}.clone()` is a `List<${type_name(store, item)}>` of them",
+        )
+        return
+    }
+    let plain: Plain = store.plain(t)
+    if plain == Plain.Owner {
+        row.owned = true
+        return
+    }
+    let what: String
+    if plain == Plain.Primitive {
+        what = "which is copied without a word"
+    } else {
+        what = "which is plain data: a borrow of it can be copied for nothing"
+    }
+    diags->add(
+        src,
+        at,
+        "own-plain",
+        "`own` means nothing on ${diag::an(text)}, ${what}",
+        "remove it, `${name}: ${text}`; to change the value in the body, copy it into a `var` there: `var ${name}_copy: ${text} = ${name}`",
+    )
+}
+
+/// A slice is a view, never an owner: a function returns one only inside a
+/// parameter, which `in` names.
+fn slice_return(
+    f: ast::Fn,
+    src: diag::Source,
+    sig: SignatureTypes,
+    store: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    let ret: ?checked::Type = sig.ret
+    let r: ?ast::Name = f.ret
+    if ret == null || r == null || f.view != null {
+        return
+    }
+    let of: ?checked::Type = slice_in(store, ret)
+    if of == null {
+        return
+    }
+    // A parameter the items can lie in: a list, a slice, or a string's bytes.
+    var borrowed: ?String = null
+    for k, p in f.params {
+        let t: checked::Type = sig.params[k].type
+        let mode: ?ast::Mode = p.mode
+        let taken: bool = mode != null && mode.kind == ast::ModeKind.Own
+        if (t == checked::STRING || holds_items(store, t)) && !taken {
+            borrowed = src.spelling(p.name.spelling).clone()
+            break
+        }
+    }
+    let owner_fix: String = slice_return_owner(store, ret, of)
+    let fix: String
+    let lies_in: ?String = borrowed
+    if lies_in != null {
+        var fixed = ast::FnHeader.of(f, src)
+        fixed.elide = true
+        fixed.view = lies_in.clone()
+        fix = "name the parameter it lies in: `${fixed.render(src)}`; or ${owner_fix}"
+    } else {
+        fix = owner_fix.clone()
+    }
+    let text: String = src.spelling(r.spelling)
+    diags->add(
+        src,
+        r.start,
+        "slice-return",
+        "`${shown_name(f, src)}` returns a slice, `${text}`, a view of items another value holds, so it returns one only inside a parameter, which `in` names after the return type",
+        own fix,
+    )
+}
+
+/// A function's name as its errors show it: `Point.len` for one declared
+/// on a type.
+fn shown_name(f: ast::Fn, src: diag::Source) String {
+    let name: String = src.spelling(f.name.spelling)
+    let owner: ?ast::Name = f.owner
+    if owner != null {
+        return "${ast::without_type_constraints(src.spelling(owner.spelling))}.${name}"
+    }
+    return name.clone()
+}
+
+/// Whether `t` is a `List` or a slice.
+fn holds_items(store: TypeStore, t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let g: ?u32 = store.head(i).generic
+    return (
+        g != null
+        && g != i
+        && store.head(g).in_std
+        && (store.head(g).slice || store.name(g) == "std::List")
+    )
+}
+
+/// `fn name(…)`, the header as a fix writes it without its return type.
+fn header_without_return(f: ast::Fn, src: diag::Source) String {
+    var h = ast::FnHeader.of(f, src)
+    h.ret = null
+    h.elide = true
+    return h.render(src)
+}

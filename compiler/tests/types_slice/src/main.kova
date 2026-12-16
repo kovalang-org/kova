@@ -1,0 +1,1431 @@
+//! Runs the written-type port over a recorded package check and compares
+//! what it computes with the recorded rows: signature parameters and return
+//! types, field and variant types, and layouts.
+
+import std
+import std::fs
+import std::hex
+import std::math
+import std::stdout
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::parser
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn replay(args, io)
+    }
+}
+
+/// `types_slice receipt IMAGE DIR...` reads the installed std prefix `IMAGE`
+/// and, for each recorded check in `DIR` (`front-0.ksf`, `front-0.ksd`,
+/// `front-0.tsv` and `core-0.ksc` when the check was accepted), compares the
+/// port's rows with the recorded ones.
+fn replay(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 4 || args[1] != "receipt" {
+        panic("usage: types_slice receipt STD_PREFIX_IMAGE FIXTURE_DIR...")
+    }
+    let image: String = try load(args[2], io)
+    var failed = false
+    for dir in args[3..] {
+        if !try one(image, dir, io) {
+            failed = true
+        }
+    }
+    if failed {
+        panic("receipt differs")
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+fn exists(path: String, io: std::Io) bool!std::IoError {
+    return try fs::stat(path, io) != null
+}
+
+fn bad(what: String) {
+    panic("invalid recorded rows: ${what}")
+}
+
+fn copy(bytes: []u8) String {
+    var out = List<u8>.new()
+    for b in bytes {
+        out->push(b)
+    }
+    return String.from(own out)
+}
+
+/// A function type's shape: its parameters' modes and whether it returns.
+struct FuncShape {
+    modes: List<checker::Mode>,
+    ret: bool,
+}
+
+/// One row of the type table, from the installed prefix or the recording.
+struct Row {
+    name: String,
+    head: checker::RowHead,
+    args: List<checked::Type>,
+    /// The package file that declares it; null for `std`'s and the compiler's.
+    file: ?u32,
+    pointer: bool,
+    array: ?u64,
+    func: ?FuncShape,
+    drops: bool,
+    /// A prefix row's recorded fields; a package row's, once the port reads them.
+    held: checker::DeclaredTypes,
+    filled: bool,
+    /// A prefix row's installed layout and whether a `?` of it needs no flag.
+    layout: ?checked::Layout,
+    flagless: bool,
+}
+
+/// The type table: prefix rows, then the package's, as the recording made
+/// them. Instances the port asks for are looked up; one not recorded is a
+/// miss, counted by the receipt.
+struct RowStore implements checker::TypeStore {
+    rows: List<Row>,
+    names: Map<String, u32>,
+    made: Map<String, u32>,
+    prefix: u32,
+    /// Each package file's imported module paths and where its last import
+    /// starts.
+    imports: List<List<String>> = List<List<String>>.new(),
+    last_imports: List<?u32> = List<?u32>.new(),
+    misses: List<String> = List<String>.new(),
+}
+
+fn made_key(g: u32, args: []checked::Type) String {
+    var key = "${g}"
+    for a in args {
+        key->append(":${a.word()}")
+    }
+    return key
+}
+
+fn (s: RowStore).count() u32 {
+    return u32(s.rows.len())
+}
+
+fn (s: RowStore).head(i: u32) checker::RowHead {
+    return s.rows[usize(i)].head
+}
+
+fn (s: RowStore).name(i: u32) String {
+    return s.rows[usize(i)].name.clone()
+}
+
+fn (s: RowStore).arg(i: u32, k: u32) checked::Type {
+    return s.rows[usize(i)].args[usize(k)]
+}
+
+fn (s: RowStore).lookup(_: u32, text: String) ?u32 {
+    let found: ?u32 = s.names.get(text)
+    if found != null {
+        return found
+    }
+    if text == "List" || text == "Map" || text == "Set" {
+        return s.names.get("std::${text}")
+    }
+    return null
+}
+
+fn (s: RowStore).imported(file: u32, path: String) bool {
+    return s.imports[usize(file)].contains(path)
+}
+
+fn (s: RowStore).last_import(file: u32) ?u32 {
+    return s.last_imports[usize(file)]
+}
+
+fn (s: RowStore).plain(t: checked::Type) checker::Plain {
+    var walking = List<u32>.new()
+    return s.plain_in(t, mut walking)
+}
+
+fn worse(a: checker::Plain, b: checker::Plain) checker::Plain {
+    if a == checker::Plain.Owner || b == checker::Plain.Owner {
+        return checker::Plain.Owner
+    }
+    return checker::Plain.Data
+}
+
+fn (s: RowStore).plain_in(t: checked::Type, walking: mut List<u32>) checker::Plain {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return worse(
+            s.plain_in(b.union_value(), mut walking),
+            s.plain_in(b.union_error(), mut walking),
+        )
+    }
+    if b == checked::STRING || b == checked::ERR {
+        return checker::Plain.Owner
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return checker::Plain.Primitive
+    }
+    let r: Row = s.rows[usize(i)]
+    if r.head.param || r.drops || r.head.iface || walking.contains(i) {
+        return checker::Plain.Owner
+    }
+    if r.func != null {
+        return checker::Plain.Function
+    }
+    if r.pointer {
+        return checker::Plain.Data
+    }
+    if r.array != null && r.head.generic != i {
+        let item: checker::Plain = s.plain_in(r.args[0], mut walking)
+        if item == checker::Plain.Primitive {
+            return item
+        }
+        return worse(item, checker::Plain.Data)
+    }
+    walking->push(i)
+    var p: checker::Plain = checker::Plain.Data
+    for f in r.held.fields {
+        if f.held_elsewhere {
+            p = checker::Plain.Owner
+        } else {
+            p = worse(p, s.plain_in(f.type, mut walking))
+        }
+    }
+    let variants: ?List<checker::VariantTypes> = r.held.variants
+    if variants != null {
+        for v in variants {
+            for f in v.fields {
+                if f.held_elsewhere {
+                    p = checker::Plain.Owner
+                } else {
+                    p = worse(p, s.plain_in(f.type, mut walking))
+                }
+            }
+        }
+    }
+    walking->pop()
+    return p
+}
+
+fn (s: mut RowStore)->instance(g: u32, args: []checked::Type) checked::Type {
+    let d: Row = s.rows[usize(g)]
+    if d.args.len() == args.len() {
+        var equal = true
+        for k, a in args {
+            if d.args[k] != a {
+                equal = false
+            }
+        }
+        if equal {
+            return checked::Type.of_named(g)
+        }
+    }
+    let key: String = made_key(g, args)
+    let found: ?u32 = s.made.get(key)
+    if found != null {
+        return checked::Type.of_named(found)
+    }
+    s.misses->push("instance of ${d.name} (${key})")
+    return checked::ERR
+}
+
+fn (s: mut RowStore)->pointer(to: checked::Type) checked::Type {
+    for i in 0..<s.rows.len() {
+        let r: Row = s.rows[i]
+        if r.pointer && r.head.generic == u32(i) {
+            return s->instance(u32(i), [to])
+        }
+    }
+    s.misses->push("pointer declaration")
+    return checked::ERR
+}
+
+fn (s: mut RowStore)->array(n: u64, item: checked::Type) checked::Type {
+    for i in 0..<s.rows.len() {
+        let r: Row = s.rows[i]
+        if r.array == n && r.head.generic == u32(i) {
+            return s->instance(u32(i), [item])
+        }
+    }
+    s.misses->push("array declaration [${n}]")
+    return checked::ERR
+}
+
+fn (s: mut RowStore)->slice(item: checked::Type) checked::Type {
+    for i in 0..<s.rows.len() {
+        if s.rows[i].head.slice {
+            return s->instance(u32(i), [item])
+        }
+    }
+    s.misses->push("slice declaration")
+    return checked::ERR
+}
+
+fn (s: mut RowStore)->function(
+    modes: []checker::Mode,
+    ret: bool,
+    args: []checked::Type,
+) checked::Type {
+    // `own` on concrete plain data means nothing, so it is dropped.
+    var shape = List<checker::Mode>.new()
+    for k, m in modes {
+        if (
+            m == checker::Mode.Own
+            && s.plain(args[k]) != checker::Plain.Owner
+            && s.plain(args[k]) != checker::Plain.Function
+        ) {
+            shape->push(checker::Mode.Borrow)
+        } else {
+            shape->push(m)
+        }
+    }
+    for i in 0..<s.rows.len() {
+        let r: Row = s.rows[i]
+        let f: ?FuncShape = r.func
+        if f == null || f.ret != ret || f.modes.len() != shape.len() {
+            continue
+        }
+        var equal = true
+        for k, m in shape {
+            if f.modes[k] != m {
+                equal = false
+            }
+        }
+        if !equal {
+            continue
+        }
+        if args.len() == 0 && r.head.generic == null {
+            return checked::Type.of_named(u32(i))
+        }
+        if args.len() > 0 && r.head.generic == u32(i) {
+            return s->instance(u32(i), args)
+        }
+    }
+    s.misses->push("function declaration")
+    return checked::ERR
+}
+
+const TYPE_INFO: String = "checker.types.TypeInfo"
+const TYPE_DECL: String = "checked.TypeDecl"
+const SIGNATURE: String = "checker.tables.Signature"
+const CTYPE: String = "driver.core_fixture.CType"
+
+fn span_of(row: []u8, spans: [][2]usize, fields: []seam::FieldShape, name: String) []u8 in row {
+    let s: [2]usize = spans[seam::index(fields, name)]
+    return row[s[0]..<s[1]]
+}
+
+fn read_field_types(
+    bytes: []u8,
+    c: mut seam::Cursor,
+    defaults: mut List<u32>,
+) List<checker::FieldType>!seam::WireError {
+    var out = List<checker::FieldType>.new()
+    for _ in 0..<try c->word(bytes) {
+        let name: []u8 = try c->text(bytes)
+        let start: u32 = try c->word(bytes)
+        let t = checked::Type.of_word(try c->wide(bytes))
+        let d: ?u32 = try c->maybe_u32(bytes)
+        if d != null {
+            defaults->push(d)
+        }
+        let public: bool = try c->flag(bytes)
+        let elsewhere: bool = try c->flag(bytes)
+        try seam::skip_shape("?{t4}", bytes, mut c)
+        try seam::skip_shape("?t", bytes, mut c)
+        try seam::skip_shape("?*", bytes, mut c)
+        out->push(
+            checker::FieldType{
+                name: copy(name),
+                start: start,
+                type: t,
+                default: d != null,
+                public: public,
+                held_elsewhere: elsewhere,
+            },
+        )
+    }
+    return out
+}
+
+/// A row's recorded fields and variants, and its default ordinals in order.
+fn read_held(
+    row: []u8,
+    spans: [][2]usize,
+    fields: []seam::FieldShape,
+    defaults: mut List<u32>,
+) checker::DeclaredTypes!seam::WireError {
+    let fb: []u8 = span_of(row, spans, fields, "fields")
+    var c = seam::Cursor{ .. }
+    let own_fields: List<checker::FieldType> = try read_field_types(fb, mut c, mut defaults)
+    let vb: []u8 = span_of(row, spans, fields, "variants")
+    var v = seam::Cursor{ .. }
+    let variants: ?List<checker::VariantTypes>
+    if try v->flag(vb) {
+        var list = List<checker::VariantTypes>.new()
+        for _ in 0..<try v->word(vb) {
+            let name: []u8 = try v->text(vb)
+            let start: u32 = try v->word(vb)
+            let fs: List<checker::FieldType> = try read_field_types(vb, mut v, mut defaults)
+            let tuple: bool = try v->flag(vb)
+            list->push(
+                checker::VariantTypes{
+                    name: copy(name),
+                    start: start,
+                    fields: own fs,
+                    tuple: tuple,
+                },
+            )
+        }
+        variants = own list
+    } else {
+        variants = null
+    }
+    return checker::DeclaredTypes{ fields: own own_fields, variants: own variants }
+}
+
+fn maybe_word_at(bytes: []u8) ?u32!seam::WireError {
+    var c = seam::Cursor{ .. }
+    return try c->maybe_u32(bytes)
+}
+
+fn text_at(bytes: []u8) []u8!seam::WireError in bytes {
+    var c = seam::Cursor{ .. }
+    return try c->text(bytes)
+}
+
+fn flag_at(bytes: []u8) bool!seam::WireError {
+    var c = seam::Cursor{ .. }
+    return try c->flag(bytes)
+}
+
+/// A type row's identity: what declaration collection and interning made.
+fn read_row(
+    row: []u8,
+    spans: [][2]usize,
+    fields: []seam::FieldShape,
+    in_std: bool,
+) Row!seam::WireError {
+    var c = seam::Cursor{ .. }
+    let name: String = copy(try c->text(span_of(row, spans, fields, "name")))
+    var file: ?u32 = null
+    if !in_std {
+        let src: []u8 = span_of(row, spans, fields, "src")
+        var sc = seam::Cursor{ .. }
+        if try sc->int(src, 1) == 0 {
+            file = try sc->word(src)
+        }
+    }
+    let generic: ?u32 = try maybe_word_at(span_of(row, spans, fields, "generic"))
+    let ab: []u8 = span_of(row, spans, fields, "args")
+    var ac = seam::Cursor{ .. }
+    var args = List<checked::Type>.new()
+    for _ in 0..<try ac->word(ab) {
+        args->push(checked::Type.of_word(try ac->wide(ab)))
+    }
+    let fb: []u8 = span_of(row, spans, fields, "func")
+    var fc = seam::Cursor{ .. }
+    let func: ?FuncShape
+    if try fc->flag(fb) {
+        var modes = List<checker::Mode>.new()
+        for _ in 0..<try fc->word(fb) {
+            match try fc->int(fb, 1) {
+                0 => modes->push(checker::Mode.Borrow)
+                1 => modes->push(checker::Mode.Mut)
+                _ => modes->push(checker::Mode.Own)
+            }
+        }
+        func = FuncShape{ modes: own modes, ret: try fc->flag(fb) }
+    } else {
+        func = null
+    }
+    let arr: []u8 = span_of(row, spans, fields, "array")
+    var rc = seam::Cursor{ .. }
+    let array: ?u64
+    if try rc->flag(arr) {
+        array = try rc->wide(arr)
+    } else {
+        array = null
+    }
+    var defaults = List<u32>.new()
+    let held: checker::DeclaredTypes = try read_held(row, spans, fields, mut defaults)
+    let is_enum: bool = held.variants != null
+    let head = checker::RowHead{
+        generic: generic,
+        arity: u32(args.len()),
+        param: try flag_at(span_of(row, spans, fields, "param")),
+        is_error: try flag_at(span_of(row, spans, fields, "is_error")),
+        iface: try flag_at(span_of(row, spans, fields, "iface")),
+        is_enum: is_enum,
+        in_std: in_std,
+        public: try flag_at(span_of(row, spans, fields, "public")),
+        slice: in_std && name == "std::Slice",
+        alias: null,
+    }
+    return Row{
+        name: own name,
+        head: head,
+        args: own args,
+        file: file,
+        pointer: try flag_at(span_of(row, spans, fields, "pointer")),
+        array: array,
+        func: own func,
+        drops: try flag_at(span_of(row, spans, fields, "drops")),
+        held: own held,
+        filled: in_std,
+        layout: null,
+        flagless: false,
+    }
+}
+
+/// A type alias's target, from its recorded `checker.types.Alias` object
+/// (its written name, resolution state, then target).
+fn alias_target(ksd: seam::Fixture, field: []u8) ?checked::Type!seam::WireError {
+    var c = seam::Cursor{ .. }
+    if !try c->flag(field) {
+        return null
+    }
+    let ordinal = usize(try c->word(field))
+    let body: ?[]u8 = try ksd.object(ordinal, seam::kind("checker.types.Alias"))
+    if body == null {
+        bad("alias object ${ordinal}")
+        return null
+    }
+    var o = seam::Cursor{ .. }
+    try o->text(body)
+    try o->word(body)
+    try o->int(body, 1)
+    return checked::Type.of_word(try o->wide(body))
+}
+
+/// The installed prefix's `types` and `layouts` sections.
+struct Prefix {
+    types: [2]usize,
+    layouts: [2]usize,
+}
+
+const PREFIX_SECTIONS: usize = 22
+const PREFIX_TYPES: usize = 15
+const PREFIX_LAYOUTS: usize = 18
+
+fn word_at(bytes: []u8, at: usize) usize {
+    var v: usize = 0
+    for k in 0..<4 {
+        v |= usize(bytes[at + k]) << (8 * k)
+    }
+    return v
+}
+
+/// The image is a 40-byte header, a digest per C module of `std`, a
+/// directory of section ends, then the sections. The digest count is the
+/// one whose directory ends at the file's end.
+fn open_prefix(bytes: []u8) Prefix {
+    if (
+        bytes.len() < 40
+        || word_at(bytes, 32) != bytes.len()
+        || word_at(bytes, 36) != PREFIX_SECTIONS
+    ) {
+        bad("std prefix image header")
+    }
+    var found: ?usize = null
+    for m in 0..<64 {
+        let dir: usize = 40 + 16 * m
+        let payload: usize = dir + 4 * PREFIX_SECTIONS
+        if payload > bytes.len() {
+            break
+        }
+        var start: usize = payload
+        var ok = true
+        for k in 0..<PREFIX_SECTIONS {
+            let end: usize = word_at(bytes, dir + 4 * k)
+            if end < start || end > bytes.len() {
+                ok = false
+                break
+            }
+            start = end
+        }
+        if ok && start == bytes.len() {
+            if found != null {
+                bad("ambiguous std prefix directory")
+            }
+            found = dir
+        }
+    }
+    let dir: usize = found ?? 0
+    if found == null {
+        bad("std prefix directory")
+    }
+    let types_start: usize = word_at(bytes, dir + 4 * (PREFIX_TYPES - 1))
+    let layouts_start: usize = word_at(bytes, dir + 4 * (PREFIX_LAYOUTS - 1))
+    return Prefix{
+        types: [types_start, word_at(bytes, dir + 4 * PREFIX_TYPES)],
+        layouts: [layouts_start, word_at(bytes, dir + 4 * PREFIX_LAYOUTS)],
+    }
+}
+
+/// Counts of one row kind: recorded, matched, skipped and unmatched.
+struct Tally {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+}
+
+fn (t: Tally).line(what: String) String {
+    return "${what}: expected ${t.expected}, matched ${t.matched}, skipped ${t.skipped}, unmatched ${t.unmatched}"
+}
+
+/// The fields of one recorded row whose span differs from the port's bytes,
+/// each with both encodings in hex.
+struct Diff {
+    lines: String = "",
+}
+
+/// Compares the port's bytes for the field `name` with its recorded span.
+fn (d: mut Diff)->field(
+    row: []u8,
+    spans: [][2]usize,
+    fields: []seam::FieldShape,
+    name: String,
+    mine: []u8,
+) {
+    let recorded: []u8 = span_of(row, spans, fields, name)
+    if recorded != mine {
+        d.lines->append(
+            "    ${name}: port ${hex::encode(mine)}, recorded ${hex::encode(recorded)}\n",
+        )
+    }
+}
+
+fn (d: Diff).equal() bool {
+    return d.lines.len() == 0
+}
+
+/// One recorded check's files.
+struct Inputs {
+    front: String,
+    declarations: String,
+    core: ?String,
+    diagnostics: String,
+}
+
+struct Outcome {
+    report: String,
+    ok: bool,
+}
+
+fn one(image: String, dir: String, io: std::Io) bool!std::IoError {
+    let core_path: String = "${dir}/core-0.ksc"
+    let core: ?String
+    if try exists(core_path, io) {
+        core = try load(core_path, io)
+    } else {
+        core = null
+    }
+    let inputs = Inputs{
+        front: try load("${dir}/front-0.ksf", io),
+        declarations: try load("${dir}/front-0.ksd", io),
+        core: own core,
+        diagnostics: try load("${dir}/front-0.tsv", io),
+    }
+    let out: Outcome!seam::WireError = receipt(image, inputs, io)
+    if out.error != null {
+        bad(dir)
+        return false
+    }
+    try stdout::print("${dir}:\n${out.report}", io)
+    return out.ok
+}
+
+fn receipt(image: String, inputs: Inputs, io: std::Io) Outcome!seam::WireError {
+    let front: seam::Front = try seam::read_front(inputs.front.clone())
+    let ksd: seam::Fixture = try seam::Fixture.open(inputs.declarations.clone(), "KSD\x03")
+    let info_fields: List<seam::FieldShape> = seam::type_info_fields()
+    let sig_fields: List<seam::FieldShape> = seam::signature_fields()
+    let decl_fields: List<seam::FieldShape> = seam::type_decl_fields()
+    let prefix_fields: List<seam::FieldShape> = seam::prefix_type_info_fields()
+
+    // The table: the prefix's rows, then the package's.
+    let prefix: Prefix = open_prefix(image)
+    let types_data: []u8 = image.bytes()[prefix.types[0]..<prefix.types[1]]
+    let layouts_data: []u8 = image.bytes()[prefix.layouts[0]..<prefix.layouts[1]]
+    let n_prefix: usize = try seam::section_rows(types_data)
+    var rows = List<Row>.new()
+    let info_key: u64 = seam::kind(TYPE_INFO)
+    let decl_key: u64 = seam::kind(TYPE_DECL)
+    for i in 0..<n_prefix {
+        let row: []u8 = try seam::section_row(types_data, info_key, i)
+        let spans: List<[2]usize> = try seam::spans(prefix_fields, row)
+        var r: Row = try read_row(row, spans, prefix_fields, true)
+        let lrow: []u8 = try seam::section_row(layouts_data, decl_key, i)
+        let lspans: List<[2]usize> = try seam::spans(decl_fields, lrow)
+        let lb: []u8 = span_of(lrow, lspans, decl_fields, "layout")
+        var lc = seam::Cursor{ .. }
+        if try lc->flag(lb) {
+            r.layout = checked::Layout{ size: try lc->wide(lb), align: try lc->wide(lb) }
+        }
+        let null_field: ?u32 = try maybe_word_at(span_of(lrow, lspans, decl_fields, "null_field"))
+        let pointee: []u8 = span_of(lrow, lspans, decl_fields, "pointee")
+        r.flagless = null_field != null || pointee[0] != 0
+        rows->push(own r)
+    }
+    let n_local: usize = try ksd.rows(2)
+    for k in 0..<n_local {
+        let row: []u8 = try ksd.row(2, info_key, k)
+        let spans: List<[2]usize> = try seam::spans(info_fields, row)
+        var r: Row = try read_row(row, spans, info_fields, false)
+        r.head.alias = try alias_target(ksd, span_of(row, spans, info_fields, "alias"))
+        // The port reads the package's own fields. The table makes an array
+        // length's declaration with one field, `items`, of its type parameter.
+        r.held = checker::DeclaredTypes{ .. }
+        r.filled = r.head.param || r.func != null || r.pointer
+        if r.array != null && r.head.generic == u32(n_prefix + k) {
+            r.held.fields->push(checker::FieldType{ name: "items", start: 0, type: r.args[0], .. })
+            r.filled = true
+        }
+        rows->push(own r)
+    }
+    var names = Map<String, u32>.new()
+    var made = Map<String, u32>.new()
+    for i, r in rows {
+        let declared: bool = !r.head.param && (r.head.generic == null || r.head.generic == u32(i))
+        if declared && !names.contains(r.name) {
+            names->put(r.name.clone(), u32(i))
+        }
+        if r.head.generic != null && r.head.generic != u32(i) {
+            made->put(made_key(r.head.generic, r.args), u32(i))
+        }
+    }
+    var store = RowStore{
+        rows: own rows,
+        names: own names,
+        made: own made,
+        prefix: u32(n_prefix),
+        ..
+    }
+
+    // The package's sources, parsed by the port's parser.
+    var sources = List<diag::Source>.new()
+    var files = List<ast::File>.new()
+    var parse_diags = diag::DiagnosticList{ .. }
+    for s in front.sources {
+        var src = diag::Source.init(s.name.clone(), s.text.clone())
+        let read: ast::File!parser::Error = parser::parse(mut src, mut parse_diags, io)
+        if read.error != null {
+            bad("a recorded source does not parse")
+            return seam::WireError.BadFixture
+        }
+        var paths = List<String>.new()
+        var last: ?u32 = null
+        for i in read.imports {
+            paths->push(i.path.clone())
+            last = i.start
+        }
+        store.imports->push(own paths)
+        store.last_imports->push(last)
+        files->push(own read)
+        sources->push(own src)
+    }
+    var diags = diag::DiagnosticList{ .. }
+
+    // Declared structs and enums, in declaration order.
+    for f, file in files {
+        let src: diag::Source = sources[f]
+        for d in file.decls {
+            let name: String
+            match d {
+                ast::Decl.Struct => name = src.spelling(d.value.name.spelling).clone()
+                ast::Decl.Enum => name = src.spelling(d.value.name.spelling).clone()
+                _ => continue
+            }
+            let found: ?u32 = store.lookup(u32(f), name)
+            if found == null || usize(found) < n_prefix {
+                bad("no recorded row for the declaration ${name}")
+                return seam::WireError.BadFixture
+            }
+            let i: u32 = found
+            var scope = List<checker::Scoped>.new()
+            var params = List<ast::TypeParam>.new()
+            match d {
+                ast::Decl.Struct => params = d.value.params.clone()
+                ast::Decl.Enum => params = d.value.params.clone()
+                _ => {}
+            }
+            for k, p in params {
+                scope->push(
+                    checker::Scoped{
+                        name: src.spelling(p.name.spelling).clone(),
+                        type: store.rows[usize(i)].args[k],
+                    },
+                )
+            }
+            let held: checker::DeclaredTypes
+            match d {
+                ast::Decl.Struct => {
+                    held = checker::struct_types(d.value, src, u32(f), scope, mut store, mut diags)
+                }
+                ast::Decl.Enum => {
+                    held = checker::enum_types(d.value, src, u32(f), scope, mut store, mut diags)
+                }
+                _ => held = checker::DeclaredTypes{ .. }
+            }
+            store.rows[usize(i)].held = own held
+            store.rows[usize(i)].filled = true
+        }
+    }
+    // Instances: the declaration's fields with the type arguments in place.
+    for i in n_prefix..<store.rows.len() {
+        if store.rows[i].filled {
+            continue
+        }
+        let g: ?u32 = store.rows[i].head.generic
+        if g == null || usize(g) == i {
+            continue
+        }
+        if !store.rows[usize(g)].filled {
+            continue
+        }
+        let params: List<checked::Type> = store.rows[usize(g)].args.clone()
+        let args: List<checked::Type> = store.rows[i].args.clone()
+        let decl: checker::DeclaredTypes = store.rows[usize(g)].held.clone()
+        let fields: List<checker::FieldType> = checker::fill_fields(
+            decl.fields,
+            params,
+            args,
+            mut store,
+        )
+        let variants: ?List<checker::VariantTypes>
+        let dv: ?List<checker::VariantTypes> = decl.variants
+        if dv != null {
+            var list = List<checker::VariantTypes>.new()
+            for v in dv {
+                list->push(
+                    checker::VariantTypes{
+                        name: v.name.clone(),
+                        start: v.start,
+                        fields: checker::fill_fields(v.fields, params, args, mut store),
+                        tuple: v.tuple,
+                    },
+                )
+            }
+            variants = own list
+        } else {
+            variants = null
+        }
+        store.rows[i].held = checker::DeclaredTypes{ fields: own fields, variants: own variants }
+        store.rows[i].filled = true
+    }
+
+    var report = ""
+    var ok = true
+    // Type rows: fields and variants.
+    var types = Tally{ .. }
+    for k in 0..<n_local {
+        let row: []u8 = try ksd.row(2, info_key, k)
+        types.expected += 1
+        let i: usize = n_prefix + k
+        if !store.rows[i].filled {
+            types.skipped += 1
+            let why: String
+            if store.rows[i].head.iface {
+                why = "an interface, whose functions this port does not read"
+            } else if store.rows[i].head.alias != null {
+                why = "a type alias, which names another type's row"
+            } else {
+                why = "its declaration is not read by this port"
+            }
+            report->append("  type ${store.rows[i].name}: skipped, ${why}\n")
+            continue
+        }
+        let spans: List<[2]usize> = try seam::spans(info_fields, row)
+        var recorded_defaults = List<u32>.new()
+        try read_held(row, spans, info_fields, mut recorded_defaults)
+        var defaults = seam::Defaults{ ordinals: own recorded_defaults, .. }
+        let fb: List<u8> = seam::info_fields_bytes(store.rows[i].held.fields, mut defaults)
+        let vb: List<u8> = seam::info_variants_bytes(store.rows[i].held.variants, mut defaults)
+        var diff = Diff{ .. }
+        diff->field(row, spans, info_fields, "fields", fb)
+        diff->field(row, spans, info_fields, "variants", vb)
+        if diff.equal() {
+            types.matched += 1
+        } else {
+            types.unmatched += 1
+            report->append("  type ${store.rows[i].name}: differs\n${diff.lines}")
+        }
+    }
+    report->append("${types.line("type rows")}\n")
+    ok = ok && types.unmatched == 0
+
+    // Signature rows: parameters, return type and where it is written.
+    var sigs = Tally{ .. }
+    let sig_key: u64 = seam::kind(SIGNATURE)
+    for k in 0..<try ksd.rows(1) {
+        sigs.expected += 1
+        let row: []u8 = try ksd.row(1, sig_key, k)
+        let spans: List<[2]usize> = try seam::spans(sig_fields, row)
+        let src_bytes: []u8 = span_of(row, spans, sig_fields, "src")
+        var sc = seam::Cursor{ .. }
+        if (try sc->int(src_bytes, 1)) != 0 {
+            sigs.skipped += 1
+            report->append("  signature ${k}: skipped, not declared in a recorded file\n")
+            continue
+        }
+        let file = usize(try sc->word(src_bytes))
+        var nc = seam::Cursor{ .. }
+        let name_start = u32(try nc->int(span_of(row, spans, sig_fields, "name_start"), 4))
+        var fn_decl: ?ast::Fn = null
+        for d in files[file].decls {
+            match d {
+                ast::Decl.Func => {
+                    if d.value.name.start == name_start {
+                        fn_decl = d.value.clone()
+                    }
+                }
+                _ => {}
+            }
+        }
+        let sig_name: String = copy(try text_at(span_of(row, spans, sig_fields, "name")))
+        if fn_decl == null {
+            sigs.skipped += 1
+            report->append(
+                "  signature ${sig_name}: skipped, not a top-level function, as an interface's\n",
+            )
+            continue
+        }
+        // The type parameters in scope, as declaration collection made them.
+        let sb: []u8 = span_of(row, spans, sig_fields, "scope")
+        var scope = List<checker::Scoped>.new()
+        var cc = seam::Cursor{ .. }
+        for _ in 0..<try cc->word(sb) {
+            let n: []u8 = try cc->text(sb)
+            scope->push(
+                checker::Scoped{ name: copy(n), type: checked::Type.of_word(try cc->wide(sb)) },
+            )
+        }
+        // A single-module package: each file is in its root module.
+        let is_main: bool = fn_decl.owner == null && fn_decl.operator == null && sig_name == "main"
+        let got: checker::SignatureTypes = checker::signature_types(
+            fn_decl,
+            sources[file],
+            u32(file),
+            scope,
+            is_main,
+            mut store,
+            mut diags,
+        )
+        let pb: List<u8> = seam::signature_params(got.params)
+        let rb: List<u8> = seam::ret(got.ret)
+        let ab: List<u8> = seam::maybe_word(got.ret_at)
+        var diff = Diff{ .. }
+        diff->field(row, spans, sig_fields, "params", pb)
+        diff->field(row, spans, sig_fields, "ret", rb)
+        diff->field(row, spans, sig_fields, "ret_at", ab)
+        if diff.equal() {
+            sigs.matched += 1
+        } else {
+            sigs.unmatched += 1
+            report->append("  signature ${sig_name}: differs\n${diff.lines}")
+        }
+    }
+    report->append("${sigs.line("signature rows")}\n")
+    ok = ok && sigs.unmatched == 0
+
+    // Layouts and checked fields of the image's rows.
+    let core: ?String = inputs.core
+    if core != null {
+        let ksc: seam::Fixture = try seam::Fixture.open(core.clone(), "KSC\x03")
+        let n_decls: usize = try ksc.rows(5)
+        // Rows a body check made after declaration collection: their fields
+        // come from the recording; their layout is still the port's.
+        var named = List<checker::NamedType>.new()
+        for i, r in store.rows {
+            if r.layout != null {
+                named->push(
+                    checker::NamedType{
+                        shape: checker::Shape.Known{ layout: r.layout },
+                        flagless: r.flagless,
+                    },
+                )
+                continue
+            }
+            if i - n_prefix >= n_decls {
+                named->push(
+                    checker::NamedType{
+                        shape: checker::Shape.Known{ layout: checked::Layout{ size: 0, align: 1 } },
+                        ..
+                    },
+                )
+                continue
+            }
+            let drow: []u8 = try ksc.row(5, decl_key, i - n_prefix)
+            let dspans: List<[2]usize> = try seam::spans(decl_fields, drow)
+            let null_field: ?u32 = try maybe_word_at(
+                span_of(drow, dspans, decl_fields, "null_field"),
+            )
+            named->push(
+                checker::NamedType{
+                    shape: store.shape_of(u32(i)),
+                    flagless: null_field != null || (r.pointer && r.head.generic != u32(i)),
+                },
+            )
+        }
+        for k in store.rows.len()..<(n_prefix + n_decls) {
+            let drow: []u8 = try ksc.row(5, decl_key, k - n_prefix)
+            let dspans: List<[2]usize> = try seam::spans(decl_fields, drow)
+            named->push(
+                checker::NamedType{ shape: try recorded_shape(drow, dspans, decl_fields), .. },
+            )
+        }
+        var layouts = checker::Layouts.new(own named)
+        // Installed rows are laid out already; the package's are the port's.
+        layouts->lay_out(0)
+        var decls = Tally{ .. }
+        for k in 0..<n_decls {
+            decls.expected += 1
+            let i: usize = n_prefix + k
+            let drow: []u8 = try ksc.row(5, decl_key, k)
+            let dspans: List<[2]usize> = try seam::spans(decl_fields, drow)
+            var diff = Diff{ .. }
+            diff->field(drow, dspans, decl_fields, "layout", seam::layout(layouts.named(u32(i))))
+            if i < store.rows.len() {
+                let r: Row = store.rows[i]
+                let pointee: ?checked::Type
+                if r.pointer && r.head.generic != u32(i) {
+                    pointee = r.args[0]
+                } else {
+                    pointee = null
+                }
+                diff->field(
+                    drow,
+                    dspans,
+                    decl_fields,
+                    "fields",
+                    seam::decl_fields_bytes(r.held.fields),
+                )
+                diff->field(
+                    drow,
+                    dspans,
+                    decl_fields,
+                    "variants",
+                    seam::decl_variants_bytes(r.held.variants),
+                )
+                diff->field(drow, dspans, decl_fields, "pointee", seam::maybe_type(pointee))
+                diff->field(drow, dspans, decl_fields, "array", seam::maybe_wide(r.array))
+            }
+            if diff.equal() {
+                decls.matched += 1
+            } else {
+                decls.unmatched += 1
+                let dname: String = copy(try text_at(span_of(drow, dspans, decl_fields, "name")))
+                report->append("  layout row ${dname}: differs\n${diff.lines}")
+            }
+        }
+        report->append("${decls.line("layout rows")}\n")
+        ok = ok && decls.unmatched == 0
+        // Sparse prefix rows the check changed: their layout as installed.
+        var changed = Tally{ .. }
+        let ctype_key: u64 = seam::kind(CTYPE)
+        for k in 0..<try ksc.rows(6) {
+            changed.expected += 1
+            let crow: []u8 = try ksc.row(6, ctype_key, k)
+            let slot = usize(word_at(crow, 0))
+            let body: []u8 = crow[4..]
+            let cspans: List<[2]usize> = try seam::spans(decl_fields, body)
+            if (
+                slot < n_prefix
+                && span_of(body, cspans, decl_fields, "layout")
+                    == seam::layout(layouts.named(u32(slot)))
+            ) {
+                changed.matched += 1
+            } else {
+                changed.unmatched += 1
+                report->append("  changed prefix row ${slot}: layout differs\n")
+            }
+        }
+        report->append("${changed.line("changed prefix layout rows")}\n")
+        ok = ok && changed.unmatched == 0
+    } else {
+        report->append("layout rows: skipped, a refused check writes no image\n")
+    }
+
+    // Diagnostics: each recorded one this port's rules make, in order, with
+    // its edits; the first of them is the first the port reports.
+    let recorded: List<Reported> = reported(inputs.diagnostics)
+    let mine: List<Reported> = reported(diagnostic_rows(diags.items.len() == 0, diags.items))
+    var compared = List<Reported>.new()
+    var notes = Tally{ .. }
+    for r in recorded {
+        notes.expected += 1
+        let why: ?String = r.skip_reason(front, files, sources)
+        if why != null {
+            notes.skipped += 1
+            report->append("  diagnostic ${r.name} at ${r.line}:${r.col}: skipped, ${why}\n")
+        } else {
+            compared->push(r.clone())
+        }
+    }
+    for k in 0..<math::max(compared.len(), mine.len()) {
+        if k < compared.len() && k < mine.len() && compared[k].rows == mine[k].rows {
+            notes.matched += 1
+            continue
+        }
+        notes.unmatched += 1
+        if k < compared.len() {
+            report->append("  recorded diagnostic ${k}:\n${compared[k].rows}")
+        }
+        if k < mine.len() {
+            report->append("  port diagnostic ${k}:\n${mine[k].rows}")
+        }
+    }
+    if compared.len() > 0 && mine.len() > 0 && compared[0].rows == mine[0].rows {
+        report->append("first diagnostic: equal\n")
+    } else if compared.len() == 0 && mine.len() == 0 {
+        report->append("first diagnostic: none, as recorded\n")
+    } else {
+        report->append("first diagnostic: DIFFERS\n")
+    }
+    report->append("${notes.line("diagnostics")}\n")
+    ok = ok && notes.unmatched == 0
+    if store.misses.len() > 0 {
+        ok = false
+        for m in store.misses {
+            report->append("  not recorded: ${m}\n")
+        }
+    }
+    return Outcome{ report: own report, ok: ok }
+}
+
+/// The shape a package row lays out from: its port fields.
+fn (store: RowStore).shape_of(i: u32) checker::Shape {
+    let r: Row = store.rows[usize(i)]
+    if r.head.iface {
+        return checker::Shape.Interface
+    }
+    if (r.pointer || r.func != null) && r.head.generic != i {
+        return checker::Shape.Pointer
+    }
+    if r.array != null && r.head.generic != i {
+        return checker::Shape.Array{ count: r.array, item: r.args[0] }
+    }
+    let variants: ?List<checker::VariantTypes> = r.held.variants
+    if variants != null {
+        var vs = List<List<checker::FieldLayout>>.new()
+        for v in variants {
+            vs->push(field_layouts(v.fields))
+        }
+        return checker::Shape.Variants{ variants: own vs }
+    }
+    return checker::Shape.Fields{ fields: field_layouts(r.held.fields) }
+}
+
+fn field_layouts(fields: []checker::FieldType) List<checker::FieldLayout> {
+    var out = List<checker::FieldLayout>.new()
+    for f in fields {
+        out->push(checker::FieldLayout{ type: f.type, held_elsewhere: f.held_elsewhere })
+    }
+    return out
+}
+
+/// A row a body check made: its recorded checked fields.
+fn recorded_shape(
+    row: []u8,
+    spans: [][2]usize,
+    fields: []seam::FieldShape,
+) checker::Shape!seam::WireError {
+    let pointee: []u8 = span_of(row, spans, fields, "pointee")
+    let func: []u8 = span_of(row, spans, fields, "func")
+    if pointee[0] != 0 || func[0] != 0 {
+        return checker::Shape.Pointer
+    }
+    let fb: []u8 = span_of(row, spans, fields, "fields")
+    var c = seam::Cursor{ .. }
+    var out = List<checker::FieldLayout>.new()
+    for _ in 0..<try c->word(fb) {
+        try c->text(fb)
+        let t = checked::Type.of_word(try c->wide(fb))
+        let elsewhere: bool = try c->flag(fb)
+        try seam::skip_shape("?{88}", fb, mut c)
+        out->push(checker::FieldLayout{ type: t, held_elsewhere: elsewhere })
+    }
+    let ab: []u8 = span_of(row, spans, fields, "array")
+    var a = seam::Cursor{ .. }
+    if try a->flag(ab) {
+        return checker::Shape.Array{ count: try a->wide(ab), item: out[0].type }
+    }
+    return checker::Shape.Fields{ fields: own out }
+}
+
+/// One diagnostic of a `front-0.tsv`: its `diagnostic` row and `edit` rows
+/// without their index, and where it stands.
+struct Reported {
+    rows: String,
+    file: String,
+    line: u32,
+    col: u32,
+    name: String,
+}
+
+fn unhex(text: String) String {
+    let bytes: List<u8>!std::DecodeError = hex::decode(text)
+    if bytes.error != null {
+        bad("hex text ${text}")
+        return ""
+    }
+    return String.from(own bytes)
+}
+
+fn number(text: String) u32 {
+    let n: ?u32 = u32.parse(text)
+    if n == null {
+        bad("number ${text}")
+        return 0
+    }
+    return n
+}
+
+/// The diagnostics of a `front-0.tsv`, in its order.
+fn reported(tsv: String) List<Reported> {
+    var out = List<Reported>.new()
+    for line in tsv.split("\n") {
+        var cells = List<String>.new()
+        for c in line.split("\t") {
+            cells->push(c.clone())
+        }
+        if cells.len() < 2 || (cells[0] != "diagnostic" && cells[0] != "edit") {
+            continue
+        }
+        var rest: String = cells[0].clone()
+        for c in cells[2..] {
+            rest->append("\t${c}")
+        }
+        rest->append("\n")
+        if cells[0] == "edit" {
+            if out.len() == 0 {
+                bad("an edit row before its diagnostic")
+            }
+            out[out.len() - 1].rows->append(rest)
+            continue
+        }
+        if cells.len() < 9 {
+            bad("diagnostic row ${line}")
+        }
+        out->push(
+            Reported{
+                rows: own rest,
+                file: unhex(cells[2]),
+                line: number(cells[3]),
+                col: number(cells[4]),
+                name: unhex(cells[5]),
+            },
+        )
+    }
+    return out
+}
+
+/// The names of the existing compiler's rules for written types, field
+/// types, signatures and layouts: its written-type, type-argument and layout
+/// checks, and those of a declared function's signature.
+const RULES: [42]String = [
+    "argument-count",
+    "array-length",
+    "arrow-declaration",
+    "builtin-path",
+    "c-argument",
+    "capability-mode",
+    "capability-place",
+    "constraint-place",
+    "constraint-type",
+    "error-order",
+    "error-type",
+    "inferred-type-arguments",
+    "interface-place",
+    "missing-import",
+    "nested-error",
+    "not-built",
+    "numeric-type",
+    "old-scheduler",
+    "optional-depth",
+    "optional-pointer",
+    "own-plain",
+    "parameter-order",
+    "pointer-type",
+    "result-place",
+    "sealed-capability",
+    "second-capability",
+    "second-io",
+    "self-type",
+    "slice-return",
+    "std-constraint",
+    "test-only",
+    "type-argument-call",
+    "type-arguments",
+    "type-too-big",
+    "unknown-type",
+    "unmet-constraint",
+    "view-field",
+    "view-own",
+    "view-parameter",
+    "view-place",
+    "void-return",
+    "void-type",
+]
+
+/// Whether `(line, col)` is at or after `a` of `src`.
+fn at_or_after(src: diag::Source, a: u32, line: u32, col: u32) bool {
+    let at: diag::LineCol = src.line_col(a)
+    return line > at.line || (line == at.line && col >= at.col)
+}
+
+/// Whether `(line, col)` is in `[a, b)` of `src`.
+fn within(src: diag::Source, a: u32, b: u32, line: u32, col: u32) bool {
+    let from: diag::LineCol = src.line_col(a)
+    let to: diag::LineCol = src.line_col(b)
+    let after: bool = line > from.line || (line == from.line && col >= from.col)
+    let before: bool = line < to.line || (line == to.line && col < to.col)
+    return after && before
+}
+
+/// Whether `r` stands in the default value of one of `fields`: from the
+/// expression's start, not the type's spelled end, which a type written
+/// with spaces between its `?`s outruns.
+fn in_defaults(fields: []ast::Field, arena: ast::Arena, src: diag::Source, r: Reported) bool {
+    for f in fields {
+        let value: ?ast::ExprRef = f.default
+        if value != null {
+            if within(src, arena.expr(value).start, f.mark_at, r.line, r.col) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Why a recorded diagnostic is not this port's to make, or null when it is:
+/// one of its rules, in a struct or enum declaration or a function's header.
+fn (r: Reported).skip_reason(
+    front: seam::Front,
+    files: []ast::File,
+    sources: []diag::Source,
+) ?String {
+    var f: ?usize = null
+    for k, s in front.sources {
+        if s.name == r.file {
+            f = k
+        }
+    }
+    if f == null {
+        return "in a file the package check did not record"
+    }
+    let src: diag::Source = sources[f]
+    var declared = false
+    var in_default = false
+    // Outside what this port reads: where the last declaration that starts
+    // before it is, or an import line before them all.
+    var place: String = "in an import line"
+    for d in files[f].decls {
+        match d {
+            ast::Decl.Interface => {
+                if at_or_after(src, d.value.start, r.line, r.col) {
+                    place = "in an interface, whose functions this port does not read"
+                }
+            }
+            ast::Decl.Alias => {
+                if at_or_after(src, d.value.start, r.line, r.col) {
+                    place = "in a type alias, whose target declaration collection reads"
+                }
+            }
+            ast::Decl.Const => {
+                if at_or_after(src, d.value.start, r.line, r.col) {
+                    place = "in a constant, which the constant checker reads"
+                }
+            }
+            ast::Decl.Test => {
+                if at_or_after(src, d.value.start, r.line, r.col) {
+                    place = "in a test, which the body checker reads"
+                }
+            }
+            ast::Decl.Builtin => {
+                if at_or_after(src, d.value.start, r.line, r.col) {
+                    place = "in a built-in type's declaration"
+                }
+            }
+            ast::Decl.Struct => {
+                declared = declared || within(src, d.value.start, d.value.end + 1, r.line, r.col)
+                in_default = in_default || in_defaults(d.value.fields, files[f].arena, src, r)
+                if at_or_after(src, d.value.start, r.line, r.col) {
+                    place = "after a struct declaration"
+                }
+            }
+            ast::Decl.Enum => {
+                declared = declared || within(src, d.value.start, d.value.end + 1, r.line, r.col)
+                if at_or_after(src, d.value.start, r.line, r.col) {
+                    place = "after an enum declaration"
+                }
+                for v in d.value.variants {
+                    in_default = in_default || in_defaults(v.fields, files[f].arena, src, r)
+                }
+            }
+            ast::Decl.Func => {
+                let header_end: u32
+                if d.value.open > d.value.start {
+                    header_end = d.value.open
+                } else {
+                    header_end = d.value.end + 1
+                }
+                declared = declared || within(src, d.value.start, header_end, r.line, r.col)
+                if at_or_after(src, header_end, r.line, r.col) {
+                    place = "in a function body, which the body checker reads"
+                }
+            }
+        }
+    }
+    if !declared {
+        return place
+    }
+    // A default is a constant expression, which the expression checker
+    // checks against the field's type.
+    if in_default {
+        return "in a field's default value"
+    }
+    for name in RULES {
+        if name == r.name {
+            return null
+        }
+    }
+    return "another checking step's rule"
+}
+
+fn diagnostic_rows(emitted: bool, items: []diag::Diagnostic) String {
+    var out = "checker-result\t1\t${emitted}\n"
+    for i, d in items {
+        let fix: String
+        let written: ?String = d.fix
+        if written != null {
+            fix = hex::encode(written)
+        } else {
+            fix = ""
+        }
+        out->append(
+            "diagnostic\t${i}\t${hex::encode(d.file)}\t${d.line}\t${d.col}\t${hex::encode(d.name)}\t${d.warning}\t${hex::encode(d.message)}\t${fix}\n",
+        )
+        for piece in d.edit {
+            let other: ?String = piece.file
+            let target: String
+            if other != null {
+                target = hex::encode(other)
+            } else {
+                target = hex::encode(d.file)
+            }
+            out->append(
+                "edit\t${i}\t${target}\t${piece.start}\t${piece.end}\t${hex::encode(piece.text)}\n",
+            )
+        }
+    }
+    return out
+}

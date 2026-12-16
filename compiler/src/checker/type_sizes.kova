@@ -1,0 +1,314 @@
+//! Layouts: each type's size and alignment as C lays it out, with 64-bit
+//! pointers. Sizes stop at 2^50 bytes, past any machine's memory, where a
+//! type is too big to make.
+//!
+//! A named type's layout is worked out once, after the layouts of the named
+//! types its fields hold in place, on an explicit work list: a chain of
+//! structs held by value can be as deep as the source makes it. A by-value
+//! cycle, only in a module with an error, reads the type on the cycle as
+//! empty, as the existing compiler does.
+
+import std
+import std::math
+import kova_selfhost::checked
+
+/// The size limit: 2^50 bytes.
+pub const MAX_SIZE: u64 = 1 << 50
+
+const POINTER: checked::Layout = checked::Layout{ size: 8, align: 8 }
+const EMPTY: checked::Layout = checked::Layout{ size: 0, align: 1 }
+const BYTE: checked::Layout = checked::Layout{ size: 1, align: 1 }
+
+fn capped(size: u64, align: u64) checked::Layout {
+    return checked::Layout{ size: math::min(size, MAX_SIZE), align: math::min(align, MAX_SIZE) }
+}
+
+fn align_forward(n: u64, a: u64) u64 {
+    return (n + a - 1) / a * a
+}
+
+/// `s` followed by `p` at `p`'s alignment.
+fn then(s: checked::Layout, p: checked::Layout) checked::Layout {
+    return capped(align_forward(s.size, p.align) + p.size, math::max(s.align, p.align))
+}
+
+/// The size padded to the alignment; GNU C leaves an empty struct at size zero.
+fn padded(s: checked::Layout) checked::Layout {
+    return capped(align_forward(s.size, s.align), s.align)
+}
+
+/// A field as layout reads it: held in place, or `indirect`, behind a pointer.
+pub struct FieldLayout {
+    pub type: checked::Type,
+    pub held_elsewhere: bool = false,
+}
+
+/// What lays out one named type.
+pub enum Shape {
+    /// A struct, an instance of one, or a type parameter (no fields).
+    Fields {
+        fields: List<FieldLayout>,
+    },
+    /// An enum: a tag, then the largest variant's fields.
+    Variants {
+        variants: List<List<FieldLayout>>,
+    },
+    /// `[count]item`.
+    Array {
+        count: u64,
+        item: checked::Type,
+    },
+    /// A raw pointer or a function value.
+    Pointer,
+    /// An interface value: the address of a value and of its table.
+    Interface,
+    /// Known already: an installed row's, or a C record's own.
+    Known {
+        layout: checked::Layout,
+    },
+}
+
+/// One named type to lay out: its shape and whether a `?` of it needs no flag
+/// (a zero in a field no value holds zero in, or a null pointer).
+pub struct NamedType {
+    pub shape: Shape,
+    pub flagless: bool = false,
+}
+
+enum LayoutTurn implements std::Equality {
+    Unknown,
+    Walking,
+    Done,
+}
+
+/// The layout of every named type, by index.
+pub struct Layouts {
+    types: List<NamedType>,
+    layouts: List<checked::Layout>,
+    turns: List<LayoutTurn>,
+    stack: List<u32>,
+}
+
+pub fn Layouts.new(types: own List<NamedType>) Layouts {
+    var layouts = List<checked::Layout>.new()
+    var turns = List<LayoutTurn>.new()
+    for _ in 0..<types.len() {
+        layouts->push(EMPTY)
+        turns->push(LayoutTurn.Unknown)
+    }
+    return Layouts{
+        types: own types,
+        layouts: own layouts,
+        turns: own turns,
+        stack: List<u32>.new(),
+    }
+}
+
+pub fn (l: Layouts).named(i: u32) checked::Layout {
+    return l.layouts[usize(i)]
+}
+
+/// Lays out each type from `first`, in index order.
+pub fn (l: mut Layouts)->lay_out(first: u32) {
+    for i in usize(first)..<l.types.len() {
+        l->visit(u32(i))
+    }
+}
+
+/// The named types a value of `t` holds in place.
+fn (l: Layouts).held(t: checked::Type, out: mut List<u32>) {
+    var x: checked::Type = t
+    if l.flagless(x) {
+        x = x.item()
+    }
+    let b: checked::Type = x.base()
+    if b.is_union() {
+        let e: ?u32 = b.union_error().named_index()
+        if e != null {
+            out->push(e)
+        }
+        let v: ?u32 = b.union_value().base().named_index()
+        if v != null {
+            out->push(v)
+        }
+        return
+    }
+    let i: ?u32 = b.named_index()
+    if i != null {
+        out->push(i)
+    }
+}
+
+fn (l: mut Layouts)->visit(root: u32) {
+    if l.turns[usize(root)] != LayoutTurn.Unknown {
+        return
+    }
+    l.stack->clear()
+    l.stack->push(root)
+    var deps = List<u32>.new()
+    for l.stack.len() > 0 {
+        let i: u32 = l.stack[l.stack.len() - 1]
+        if l.turns[usize(i)] == LayoutTurn.Done {
+            l.stack->pop()
+            continue
+        }
+        l.turns[usize(i)] = LayoutTurn.Walking
+        // Lay out what it holds in place first; one on the cycle reads empty.
+        deps->clear()
+        let shape: Shape = l.types[usize(i)].shape
+        match shape {
+            Shape.Fields => {
+                for f in shape.fields {
+                    if !f.held_elsewhere {
+                        l.held(f.type, mut deps)
+                    }
+                }
+            }
+            Shape.Variants => {
+                for v in shape.variants {
+                    for f in v {
+                        if !f.held_elsewhere {
+                            l.held(f.type, mut deps)
+                        }
+                    }
+                }
+            }
+            Shape.Array => l.held(shape.item, mut deps)
+            _ => {}
+        }
+        var pushed = false
+        for k in 0..<deps.len() {
+            // In reverse, so the first field's is laid out first.
+            let d: u32 = deps[deps.len() - 1 - k]
+            if l.turns[usize(d)] == LayoutTurn.Unknown {
+                l.stack->push(d)
+                pushed = true
+            }
+        }
+        if pushed {
+            continue
+        }
+        l.stack->pop()
+        let done: checked::Layout = l.compute(i)
+        l.layouts[usize(i)] = done
+        l.turns[usize(i)] = LayoutTurn.Done
+    }
+}
+
+fn (l: Layouts).fields_layout(fields: []FieldLayout) checked::Layout {
+    var s: checked::Layout = EMPTY
+    for f in fields {
+        if f.held_elsewhere {
+            s = then(s, POINTER)
+        } else {
+            s = then(s, l.of(f.type))
+        }
+    }
+    return padded(s)
+}
+
+fn (l: Layouts).compute(i: u32) checked::Layout {
+    let shape: Shape = l.types[usize(i)].shape
+    match shape {
+        Shape.Known => return shape.layout
+        Shape.Pointer => return POINTER
+        Shape.Interface => return padded(then(POINTER, POINTER))
+        Shape.Array => {
+            let item: checked::Layout = l.of(shape.item)
+            let size: u64
+            if shape.count == 0 || item.size <= u64.MAX / shape.count {
+                size = item.size * shape.count
+            } else {
+                size = MAX_SIZE
+            }
+            return padded(capped(size, item.align))
+        }
+        Shape.Variants => {
+            let n: usize = shape.variants.len()
+            let k: u64
+            if n <= (1 << 8) {
+                k = 1
+            } else if n <= (1 << 16) {
+                k = 2
+            } else {
+                k = 4
+            }
+            let tag = checked::Layout{ size: k, align: k }
+            var payload = false
+            for v in shape.variants {
+                if v.len() > 0 {
+                    payload = true
+                }
+            }
+            if !payload {
+                return tag
+            }
+            var u: checked::Layout = EMPTY
+            for v in shape.variants {
+                let f: checked::Layout = l.fields_layout(v)
+                u = checked::Layout{ size: math::max(u.size, f.size), align: math::max(u.align, f.align) }
+            }
+            return padded(then(tag, padded(u)))
+        }
+        Shape.Fields => return l.fields_layout(shape.fields)
+    }
+}
+
+/// Whether a `?` of `t` needs no flag of its own.
+fn (l: Layouts).flagless(t: checked::Type) bool {
+    if t.depth() != 1 {
+        return false
+    }
+    let item: checked::Type = t.item()
+    if item == checked::STRING {
+        return true
+    }
+    let i: ?u32 = item.named_index()
+    return i != null && l.types[usize(i)].flagless
+}
+
+/// The layout of a value of `t`, once the named types it holds are laid out.
+pub fn (l: Layouts).of(t: checked::Type) checked::Layout {
+    if l.flagless(t) {
+        return l.of(t.item())
+    }
+    if t.is_optional() {
+        return padded(then(BYTE, l.of(t.item())))
+    }
+    if t.is_union() {
+        let err: checked::Layout = l.of(t.union_error().optional())
+        if t.union_value() == checked::VOID {
+            return err
+        }
+        return padded(then(err, l.of(t.union_value())))
+    }
+    if t == checked::TYPE_U8 || t == checked::TYPE_I8 || t == checked::BOOL {
+        return BYTE
+    }
+    if t == checked::TYPE_U16 || t == checked::TYPE_I16 {
+        return checked::Layout{ size: 2, align: 2 }
+    }
+    if t == checked::TYPE_U32 || t == checked::TYPE_I32 || t == checked::TYPE_F32 {
+        return checked::Layout{ size: 4, align: 4 }
+    }
+    if (
+        t == checked::TYPE_U64
+        || t == checked::TYPE_I64
+        || t == checked::TYPE_F64
+        || t == checked::USIZE
+        || t == checked::ISIZE
+    ) {
+        return checked::Layout{ size: 8, align: 8 }
+    }
+    if t == checked::STRING {
+        return padded(then(then(POINTER, POINTER), BYTE))
+    }
+    if t == checked::ERR || t == checked::VOID {
+        return EMPTY
+    }
+    if t.is_lanes() {
+        let lane: checked::Layout = l.of(t.lane())
+        return capped(lane.size * u64(t.lane_count()), lane.align)
+    }
+    return l.layouts[usize(t.named_index() ?? 0)]
+}

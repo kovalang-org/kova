@@ -1,0 +1,279 @@
+//! Field boundaries of recorded rows, from a written shape of each row type.
+//! A shape spells one field's encoding: `t` a counted byte run, `b` a
+//! presence or truth byte, `1` `2` `4` `8` a little-endian integer of that
+//! many bytes, `*` a `u32` object or external reference, `?X` a presence
+//! byte then `X` when present, `[X` a `u32` count then that many `X`,
+//! `{XY…}` the parts in order, and `<n|A|B|…>` an `n`-byte tag that selects
+//! one variant (`-` for none). A row's top-level fields are listed in its
+//! writer's declaration order.
+
+/// One top-level field: its name in the writer and its shape.
+pub struct FieldShape {
+    pub name: String,
+    pub shape: String,
+}
+
+fn shaped(name: String, shape: String) FieldShape {
+    return FieldShape{ name: name.clone(), shape: shape.clone() }
+}
+
+/// The end of the shape that starts at `at`.
+fn shape_end(shape: []u8, at: usize) usize {
+    let c: u8 = shape[at]
+    if c == '?' || c == '[' {
+        return shape_end(shape, at + 1)
+    }
+    if c != '{' && c != '<' {
+        return at + 1
+    }
+    var depth: usize = 0
+    var k: usize = at
+    for k < shape.len() {
+        let d: u8 = shape[k]
+        if d == '{' || d == '<' {
+            depth += 1
+        } else if d == '}' || d == '>' {
+            depth -= 1
+            if depth == 0 {
+                return k + 1
+            }
+        }
+        k += 1
+    }
+    return shape.len()
+}
+
+/// Skips one value of `shape` (from `at` to its end) in `bytes` from `c`.
+/// Repetition loops; nesting follows the shape, whose depth is fixed.
+fn skip(shape: []u8, at: usize, bytes: []u8, c: mut Cursor) !WireError {
+    let s: u8 = shape[at]
+    match s {
+        't' => try c->text(bytes)
+        'b' => try c->flag(bytes)
+        '1' => try c->int(bytes, 1)
+        '2' => try c->int(bytes, 2)
+        '4' => try c->int(bytes, 4)
+        '*' => try c->int(bytes, 4)
+        '8' => try c->int(bytes, 8)
+        '-' => {}
+        '?' => {
+            if try c->flag(bytes) {
+                try skip(shape, at + 1, bytes, mut c)
+            }
+        }
+        '[' => {
+            let n: u32 = try c->word(bytes)
+            for _ in 0..<n {
+                try skip(shape, at + 1, bytes, mut c)
+            }
+        }
+        '{' => {
+            var k: usize = at + 1
+            for shape[k] != '}' {
+                try skip(shape, k, bytes, mut c)
+                k = shape_end(shape, k)
+            }
+        }
+        '<' => {
+            let width = usize(shape[at + 1] - '0')
+            let tag = usize(try c->int(bytes, width))
+            // Variants follow `|`, one per tag value.
+            var k: usize = at + 3
+            for _ in 0..<tag {
+                let end: usize = shape_end(shape, k)
+                if shape[end] == '>' {
+                    return WireError.BadFixture
+                }
+                k = end + 1
+            }
+            try skip(shape, k, bytes, mut c)
+        }
+        _ => panic("bad row shape")
+    }
+}
+
+/// Skips one value of the shape `shape` in `bytes` from `c`.
+pub fn skip_shape(shape: String, bytes: []u8, c: mut Cursor) !WireError {
+    try skip(shape, 0, bytes, mut c)
+}
+
+/// The byte span of each top-level field of `row`, in order. Fails unless the
+/// fields cover the row exactly.
+pub fn spans(fields: []FieldShape, row: []u8) List<[2]usize>!WireError {
+    var out = List<[2]usize>.new()
+    out->reserve(fields.len())
+    var c = Cursor{ .. }
+    for f in fields {
+        let start: usize = c.at
+        try skip(f.shape, 0, row, mut c)
+        out->push([start, c.at])
+    }
+    if c.at != row.len() {
+        return WireError.BadFixture
+    }
+    return out
+}
+
+/// The index of the field `name` in `fields`.
+pub fn index(fields: []FieldShape, name: String) usize {
+    for i, f in fields {
+        if f.name == name {
+            return i
+        }
+    }
+    panic("no recorded field ${name}")
+}
+
+/// `checker.types.TypeInfo.Field`.
+const INFO_FIELD: String = "{t48?*bb?{t4}?t?*}"
+/// `checked.TypeDecl.Field`.
+const DECL_FIELD: String = "{t8b?{88}}"
+const TARGET: String = "<1|4|1>"
+/// A source reference: tag 0 and a file position, or tag 1 and an object.
+const SOURCE: String = "<1|4|4>"
+
+/// `checker.tables.Signature`.
+pub fn signature_fields() List<FieldShape> {
+    var f = List<FieldShape>.new()
+    f->push(shaped("name", "t"))
+    f->push(shaped("public", "b"))
+    f->push(shaped("exported", "b"))
+    f->push(shaped("short", "t"))
+    f->push(shaped("is_main", "b"))
+    f->push(shaped("operator", "?1"))
+    f->push(shaped("owner", "?4"))
+    f->push(shaped("owner_text", "?t"))
+    f->push(shaped("on_value", "b"))
+    f->push(shaped("misdeclared", "b"))
+    f->push(shaped("shape_error", "b"))
+    f->push(shaped("src", SOURCE))
+    f->push(shaped("name_start", "4"))
+    f->push(shaped("line", "4"))
+    f->push(shaped("in_test_file", "b"))
+    f->push(shaped("params", "[{t8bb?4}"))
+    f->push(shaped("ret", "?8"))
+    f->push(shaped("ret_at", "?4"))
+    f->push(shaped("iterator", "b"))
+    f->push(shaped("view", "?4"))
+    f->push(shaped("view_error", "b"))
+    f->push(shaped("place", "1"))
+    f->push(shaped("must_use", "b"))
+    f->push(shaped("c_call_mark", "?1"))
+    f->push(shaped("reader_read", "b"))
+    f->push(shaped("type_params", "[8"))
+    f->push(shaped("owner_type_params", "8"))
+    f->push(shaped("single_type_params", "[{888b?8}"))
+    f->push(shaped("scope", "[{t8}"))
+    f->push(shaped("owner_type", "?8"))
+    f->push(shaped("kind", "1"))
+    f->push(shaped("fixed_by", "?t"))
+    f->push(shaped("twin", "b"))
+    f->push(shaped("written", "b"))
+    f->push(shaped("pair", "?4"))
+    return f
+}
+
+/// `checker.types.TypeInfo`, as fixtures write it.
+pub fn type_info_fields() List<FieldShape> {
+    return info_fields_with(SOURCE)
+}
+
+/// `checker.types.TypeInfo`, as the installed std prefix writes it: a source
+/// is its file position alone.
+pub fn prefix_type_info_fields() List<FieldShape> {
+    return info_fields_with("*")
+}
+
+fn info_fields_with(source: String) List<FieldShape> {
+    var f = List<FieldShape>.new()
+    f->push(shaped("name", "t"))
+    f->push(shaped("declared_name", "?t"))
+    f->push(shaped("src", source))
+    f->push(shaped("public", "b"))
+    f->push(shaped("exported", "b"))
+    f->push(shaped("c_record", "?*"))
+    f->push(shaped("identity_header", "?{tt*}"))
+    f->push(shaped("alias", "?*"))
+    f->push(shaped("name_start", "4"))
+    f->push(shaped("decl_start", "4"))
+    f->push(shaped("line", "4"))
+    f->push(shaped("in_test_file", "b"))
+    f->push(shaped("fields", "[${INFO_FIELD}"))
+    f->push(shaped("variants", "?[{{t4}[${INFO_FIELD}b}"))
+    f->push(shaped("is_error", "b"))
+    f->push(shaped("param", "b"))
+    f->push(shaped("generic", "?4"))
+    f->push(shaped("args", "[8"))
+    f->push(shaped("open", "b"))
+    f->push(shaped("pending", "b"))
+    f->push(shaped("settled", "b"))
+    f->push(shaped("held", "<1|-|-|{<1|-|-|-|-|-|-|8|8|{44}|*|<1|*|4>|{44}|->b4}>"))
+    f->push(shaped("thread", "<1|-|?<1|8|8|8|{8t8?t}>>"))
+    f->push(shaped("iface", "?*"))
+    f->push(shaped("constraints", "[4"))
+    f->push(shaped("inherited_constraints", "4"))
+    f->push(shaped("constraint_error", "b"))
+    f->push(shaped("implements", "[4"))
+    f->push(shaped("implements_at", "[{4t4}"))
+    f->push(shaped("written_implements", "[{4t4}"))
+    f->push(shaped("written_conditions", "[{4{{t4}[{4t4}}444}"))
+    f->push(shaped("std_ifaces", "1"))
+    f->push(shaped("numeric", "1"))
+    f->push(shaped("lanes", "?1"))
+    f->push(shaped("std_at", "{444444}"))
+    f->push(shaped("pointer", "b"))
+    f->push(shaped("func", "?{[1b}"))
+    f->push(shaped("array", "?8"))
+    f->push(shaped("made_by", "?4"))
+    f->push(shaped("seen", "?{${source}4b}"))
+    f->push(shaped("drops", "b"))
+    f->push(shaped("used_up", "?*"))
+    f->push(shaped("wire", "?*"))
+    f->push(shaped("marks_whole", "b"))
+    f->push(shaped("own_eq", "b"))
+    f->push(shaped("own_hash", "b"))
+    f->push(shaped("conditions", "[{${TARGET}4${TARGET}4*}"))
+    f->push(shaped("condition_errors", "[${TARGET}"))
+    return f
+}
+
+/// `checked.TypeDecl`.
+pub fn type_decl_fields() List<FieldShape> {
+    var f = List<FieldShape>.new()
+    f->push(shaped("identity", "?t"))
+    f->push(shaped("name", "t"))
+    f->push(shaped("generic", "b"))
+    f->push(shaped("exported", "b"))
+    f->push(shaped("header", "b"))
+    f->push(shaped("fields", "[${DECL_FIELD}"))
+    f->push(shaped("variants", "?[{t[${DECL_FIELD}}"))
+    f->push(shaped("interface", "?{[4[4}"))
+    f->push(shaped("equality", "b"))
+    f->push(shaped("eq", "?4"))
+    f->push(shaped("lt", "?4"))
+    f->push(shaped("hash", "?4"))
+    f->push(shaped("format", "?4"))
+    f->push(shaped("format_literal", "b"))
+    f->push(shaped("derived_hash", "b"))
+    f->push(shaped("pointee", "?8"))
+    f->push(shaped("export_fn", "?*"))
+    f->push(shaped("func", "?{[{81}?8}"))
+    f->push(shaped("mutex", "b"))
+    f->push(shaped("used", "b"))
+    f->push(shaped("drops", "b"))
+    f->push(shaped("drop", "?4"))
+    f->push(shaped("clone", "?4"))
+    f->push(shaped("drop_storage", "1"))
+    f->push(shaped("handle", "b"))
+    f->push(shaped("needs_drop", "b"))
+    f->push(shaped("primitive", "b"))
+    f->push(shaped("list", "?{44}"))
+    f->push(shaped("array", "?8"))
+    f->push(shaped("copies_view", "b"))
+    f->push(shaped("slice", "?8"))
+    f->push(shaped("null_field", "?4"))
+    f->push(shaped("c_record", "?*"))
+    f->push(shaped("c_signature", "?*"))
+    f->push(shaped("layout", "?{88}"))
+    return f
+}
