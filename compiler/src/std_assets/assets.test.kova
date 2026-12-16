@@ -1,0 +1,346 @@
+import std
+import std::testing
+import kova_selfhost::image
+import kova_selfhost::store
+import kova_selfhost::target
+
+fn key(b: u8) store::Key {
+    return [32]u8.filled(b)
+}
+
+fn slots() HeaderSlots {
+    return HeaderSlots.of(["checksum/c.h", "checksum/checksum.kova", "crypto/c.h", "math/c.h"])
+}
+
+fn put_word(out: mut List<u8>, at: usize, v: usize) {
+    let w: [4]u8 = u32.to_little_endian(u32(v))
+    for i in 0..<4 {
+        out[at + i] = w[i]
+    }
+}
+
+/// An asset's frame: `stamp`, the size (patched by `finish`), `count` and a
+/// fingerprint per slot (`fill` in slot 0, zero elsewhere).
+fn frame(stamp: store::Key, count: usize, fill: u8) List<u8> {
+    var out = List<u8>.new()
+    out->append(stamp)
+    out->append(u32.to_little_endian(0))
+    out->append(u32.to_little_endian(u32(count)))
+    for i in 0..<slots().names().len() {
+        if i == 0 {
+            out->append([16]u8.filled(fill))
+        } else {
+            out->append([16]u8.filled(0))
+        }
+    }
+    return out
+}
+
+fn finish(out: mut List<u8>) {
+    let n: usize = out.len()
+    put_word(mut out, 32, n)
+}
+
+fn prefix_bytes(stamp: store::Key, sections: []String) List<u8> {
+    var out: List<u8> = frame(stamp, sections.len(), 1)
+    var end: usize = out.len() + 4 * sections.len()
+    for s in sections {
+        end += s.len()
+        out->append(u32.to_little_endian(u32(end)))
+    }
+    for s in sections {
+        out->append(s)
+    }
+    finish(mut out)
+    return out
+}
+
+fn section_texts() List<String> {
+    var texts = List<String>.new()
+    for i in 0..<PREFIX_SECTIONS.len() {
+        if i == 15 {
+            texts->push("abc")
+        } else if i == 21 {
+            texts->push("body")
+        } else {
+            texts->push("")
+        }
+    }
+    return texts
+}
+
+fn owned(bytes: []u8) String {
+    var copy = List<u8>.new()
+    copy->append(bytes)
+    return String.from(own copy)
+}
+
+fn opens(bytes: []u8, stamp: store::Key) bool {
+    return PrefixImage.read(owned(bytes), stamp, slots()) != null
+}
+
+test "header slots follow the C files' order and place a std file's module" {
+    let m: HeaderSlots = slots()
+    testing::expect(m.names().len() == 3 && m.names()[1] == "crypto")
+    testing::expect(m.header_size() == 40 + 3 * 16)
+    testing::expect(m.module_of("std/crypto/p384.kova") == 1)
+    testing::expect(m.module_of("std/math/c.h") == 2)
+    testing::expect(m.module_of("std/json/json.kova") == null)
+    testing::expect(m.module_of("crypto/p384.kova") == null)
+}
+
+test "the declarations image: sections, stamp, size, header fingerprints and directory bounds" {
+    let texts: List<String> = section_texts()
+    let bytes: List<u8> = prefix_bytes(key(7), texts)
+    let read: ?PrefixImage = PrefixImage.read(owned(bytes), key(7), slots())
+    if read == null {
+        panic("the image does not open")
+    }
+    let image: PrefixImage = own read
+    testing::expect(String.over(image.section(PrefixSection.Types)) == "abc")
+    testing::expect(String.over(image.section(PrefixSection.Templates)) == "body")
+    testing::expect(image.section(PrefixSection.Scopes).len() == 0)
+    // Another compiler, target or library is another stamp.
+    testing::expect(!opens(bytes, key(8)))
+    // A changed declaration matters only when this build reads that header.
+    testing::expect(image.matches_headers([[16]u8.filled(1), null, null]))
+    testing::expect(!image.matches_headers([[16]u8.filled(2), null, null]))
+    testing::expect(image.matches_headers([null, null, null]))
+    for len in 0..<bytes.len() {
+        testing::expect(!opens(bytes[0..<len], key(7)))
+    }
+    let header: usize = slots().header_size()
+    let payload: usize = header + 4 * PREFIX_SECTIONS.len()
+    var bad = List<u8>.new()
+    let whole: []u8 = bytes
+    bad->append(whole)
+    put_word(mut bad, 36, PREFIX_SECTIONS.len() + 1)
+    testing::expect(!opens(bad, key(7)))
+    put_word(mut bad, 36, PREFIX_SECTIONS.len())
+    testing::expect(opens(bad, key(7)))
+    for end in [payload - 1, payload + 1, 0xffff_ffff] {
+        put_word(mut bad, header, end)
+        testing::expect(!opens(bad, key(7)))
+    }
+    put_word(mut bad, header, payload)
+    put_word(mut bad, payload - 4, bytes.len() - 1)
+    testing::expect(!opens(bad, key(7)))
+}
+
+test "the image stamp covers the host, the target, the library's text and the modules naming their lines" {
+    let build: store::Key = key(1)
+    let host: target::Target = target::LINUX_X86_64
+    let carried: store::Key = prefix_stamp(build, host, target::LINUX_X86_64, null, [])
+    testing::expect(carried != prefix_stamp(build, host, target::LINUX_ARM64, null, []))
+    testing::expect(
+        carried != prefix_stamp(build, target::LINUX_ARM64, target::LINUX_X86_64, null, []),
+    )
+    testing::expect(carried != prefix_stamp(key(2), host, target::LINUX_X86_64, null, []))
+    let none: []String = []
+    testing::expect(carried != prefix_stamp(build, host, target::LINUX_X86_64, none, []))
+    testing::expect(carried != prefix_stamp(build, host, target::LINUX_X86_64, null, ["std::io"]))
+    testing::expect(
+        pack_stamp(build, host, PackForm.Written) != pack_stamp(build, host, PackForm.Hosted),
+    )
+    testing::expect(
+        pack_stamp(build, host, PackForm.Written)
+        != pack_stamp(build, target::LINUX_ARM64, PackForm.Written),
+    )
+}
+
+/// A fragment defining `kova`'s `name` with one code byte and importing
+/// each of `imports` (scope, spelling).
+fn fragment(name: String, imports: [][2]String) List<u8>!image::WireError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let defined: image::Name = try p->name("kova", name)
+    let section = image::Section{
+        permissions: image::Permissions.Code,
+        bytes: try p->append_bytes("\xc3"),
+        ..
+    }
+    var symbols = List<image::Symbol>.new()
+    symbols->push(
+        image::Symbol{
+            linkage: image::Linkage.Global{
+                definition: image::Definition{
+                    name: defined,
+                    range: image::Range{ section: 0, size: 1, .. },
+                },
+            },
+            ..
+        },
+    )
+    var fixups = List<image::Fixup>.new()
+    for i in 0..<imports.len() {
+        let n: image::Name = try p->name(imports[i][0], imports[i][1])
+        symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: n }, .. })
+        fixups->push(image::Fixup{ section: 0, offset: 0, symbol: u32(i + 1), kind: 1, .. })
+    }
+    let index: u32 = try p.rows->append_fragment([section], symbols, fixups, [], false)
+    return try image::encode_fragment(p, index)
+}
+
+struct Entry {
+    name: String,
+    flags: u32,
+    fragment: List<u8>,
+}
+
+/// A pack of `entries` under `stamp`, laid out as the writer lays it out.
+fn pack_bytes(stamp: store::Key, entries: []Entry) List<u8> {
+    let n: usize = entries.len() * 2 + 1
+    var out: List<u8> = frame(stamp, n, 0)
+    let table: usize = out.len()
+    out->append(List<u8>.filled(4 * n, 0))
+    var patches = List<usize>.new()
+    for e in entries {
+        var slot = usize(image::spelling_hash(e.name) % u64(n))
+        for u32.from_little_endian(out[(table + 4 * slot)..<(table + 4 * slot + 4)]) != 0 {
+            slot = (slot + 1) % n
+        }
+        let at: usize = out.len()
+        put_word(mut out, table + 4 * slot, at)
+        out->append(u32.to_little_endian(4))
+        out->append("kova")
+        out->append(u32.to_little_endian(u32(e.name.len())))
+        out->append(e.name)
+        out->append(u32.to_little_endian(e.flags))
+        out->append(u32.to_little_endian(2))
+        out->append([1, 2])
+        patches->push(out.len())
+        out->append(u32.to_little_endian(0))
+    }
+    for i in 0..<entries.len() {
+        put_word(mut out, patches[i], out.len())
+        let body: []u8 = entries[i].fragment
+        out->append(body)
+    }
+    finish(mut out)
+    return out
+}
+
+fn test_pack(stamp: store::Key, names: []String) ?Pack {
+    var entries = List<Entry>.new()
+    for name in names {
+        var imports = List<[2]String>.new()
+        if name == "a" {
+            imports->push(["kova", "b"])
+            imports->push(["kova", "konst"])
+            imports->push(["runtime", "kova_alloc"])
+        }
+        if name == "b" {
+            imports->push(["kova", "a"])
+        }
+        let body: List<u8>!image::WireError = fragment(name, imports)
+        if body.error != null {
+            panic("a test fragment does not encode")
+        }
+        entries->push(Entry{ name: name.clone(), flags: 0x1a, fragment: own body })
+    }
+    return Pack.read(String.from(pack_bytes(key(3), entries)), stamp, slots())
+}
+
+fn some_pack(names: []String) Pack {
+    let p: ?Pack = test_pack(key(3), names)
+    if p == null {
+        panic("the test pack does not open")
+    }
+    return p
+}
+
+test "a pack finds records by their name's slot, and refuses a stale or damaged frame" {
+    let p: Pack = some_pack(["a", "b", "c", "konst"])
+    let m: HeaderSlots = slots()
+    for name in ["a", "b", "c", "konst"] {
+        let r: ?PackRecord = p.find("kova", name, image::spelling_hash(name))
+        if r == null {
+            panic("a packed name is not found")
+        }
+        testing::expect(r.flags == PackFlags{ seed: true, threaded: true, c: 1, .. })
+        testing::expect(r.flags.bits() == 0x1a)
+        testing::expect(p.modes(r) == [1, 2])
+    }
+    testing::expect(p.find("kova", "d", image::spelling_hash("d")) == null)
+    testing::expect(p.find("runtime", "a", image::spelling_hash("a")) == null)
+    testing::expect(test_pack(key(4), ["a"]) == null)
+    testing::expect(Pack.read("", key(3), m) == null)
+}
+
+test "a function is linked only when every open form has it" {
+    var packs = InstalledPacks{ .. }
+    testing::expect(packs.opened() == Opened.None && !packs.usable(true))
+    testing::expect(packs.function("a") == null)
+    packs.written = test_pack(key(3), ["a", "b"])
+    testing::expect(packs.opened() == Opened.Written && packs.usable(true) && !packs.usable(false))
+    testing::expect(packs.function("a") != null)
+    packs.hosted = test_pack(key(3), ["b"])
+    testing::expect(packs.opened() == Opened.Both && packs.usable(false))
+    testing::expect(packs.function("a") == null)
+    testing::expect(packs.function("b") != null)
+    testing::expect(packs.matches_headers([[16]u8.filled(0), null, null]))
+    testing::expect(!packs.matches_headers([[16]u8.filled(9), null, null]))
+}
+
+test "the packed run: requests in order, then what their imports reach once, minus the constants" {
+    let p: Pack = some_pack(["a", "b", "c", "konst"])
+    let m: HeaderSlots = slots()
+    var link = PackLink{ .. }
+    testing::expect(link->request(p, "kova", "c", image::spelling_hash("c")))
+    testing::expect(link->request(p, "kova", "a", image::spelling_hash("a")))
+    testing::expect(link->request(p, "kova", "c", image::spelling_hash("c")))
+    testing::expect(!link->request(p, "kova", "d", image::spelling_hash("d")))
+    link->define("kova", "konst")
+    var out = image::Image.new()
+    let extents: List<[2]usize> = try link->finish(p, mut out)
+    testing::expect(extents.len() == 3)
+    var names = List<String>.new()
+    for f in out.fragments() {
+        testing::expect(f.from_pack)
+        let linkage: image::Linkage = out.symbols(f)[0].linkage
+        match linkage {
+            image::Linkage.Global => {
+                names->push(String.over(linkage.definition.name.spelling.view(p.bytes())).clone())
+            }
+            _ => panic("a packed fragment defines its name first")
+        }
+    }
+    testing::expect(names == ["c", "a", "b"])
+}
+
+fn table_is(found: ?[]u8, want: String) bool {
+    return found != null && String.over(found) == want
+}
+
+fn tables_blob() List<u8> {
+    var out = List<u8>.new()
+    for m in [["std/crypto/c.h", "int x;", "C1"], ["std/math/c.h", "int y;", "M2"]] {
+        out->append(u32.to_little_endian(u32(m[0].len())))
+        out->append(m[0])
+        out->append(u32.to_little_endian(u32(m[1].len())))
+        out->append(m[1])
+        out->append(u32.to_little_endian(2))
+        for t in [_][2]u8([[0, 0], [1, 1]]) {
+            out->append(t)
+            let table: String = "${m[2]}${t[0]}"
+            out->append(u32.to_little_endian(u32(table.len())))
+            out->append(table)
+        }
+    }
+    return out
+}
+
+test "std's C tables are found by header, text and target" {
+    let blob: List<u8> = tables_blob()
+    testing::expect(
+        table_is(std_c_table(blob, target::LINUX_X86_64, "std/math/c.h", "int y;"), "M20"),
+    )
+    testing::expect(
+        table_is(std_c_table(blob, target::MACOS_ARM64, "std/crypto/c.h", "int x;"), "C11"),
+    )
+    testing::expect(std_c_table(blob, target::LINUX_ARM64, "std/crypto/c.h", "int x;") == null)
+    testing::expect(std_c_table(blob, target::LINUX_X86_64, "std/math/c.h", "int z;") == null)
+    testing::expect(std_c_table(blob, target::LINUX_X86_64, "std/json/c.h", "") == null)
+    testing::expect(
+        std_c_table(blob[0..<10], target::LINUX_X86_64, "std/math/c.h", "int y;") == null,
+    )
+}

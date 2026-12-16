@@ -1,0 +1,371 @@
+//! The installed std's development fragments: one pack per image form,
+//! `kova-runtime/std-written.pack` and `std-hosted.pack`. After the frame,
+//! the directory is an open-addressed table of record offsets (0 for an
+//! empty slot), each slot starting from the name's spelling hash; a record
+//! names a function (scope, spelling), its flags, its parameter modes and the
+//! offset of its fragment in image wire form. Only selected records and
+//! fragments are read.
+
+import std
+import kova_selfhost::image
+import kova_selfhost::store
+import kova_selfhost::target
+
+pub enum PackForm implements std::Equality {
+    Hosted,
+    Written,
+}
+
+pub const PACK_FORMS: [2]PackForm = [PackForm.Hosted, PackForm.Written]
+
+pub fn (form: PackForm).file() String {
+    match form {
+        PackForm.Hosted => return "std-hosted.pack"
+        PackForm.Written => return "std-written.pack"
+    }
+}
+
+fn (form: PackForm).word() String {
+    match form {
+        PackForm.Hosted => return "hosted"
+        PackForm.Written => return "written"
+    }
+}
+
+/// The stamp of a pack of `form` that `build` (the compiler's identity) for
+/// the host `host` writes: development operators, no handoff, no checking
+/// heap.
+pub fn pack_stamp(build: store::Key, host: target::Target, form: PackForm) store::Key {
+    var key = store::KeyBuilder.new(build, "std code pack", "3")
+    key->add(host.name())
+    key->add(form.word())
+    key->add([0, 0, 1])
+    return key.finish()
+}
+
+/// What a packed function needs of the image, as a union over its
+/// definition and everything its relocations reach: the planner needs these
+/// before it knows the image's final form.
+pub struct PackFlags implements std::Equality {
+    pub own_file: bool = false,
+    pub seed: bool = false,
+    pub simulated: bool = false,
+    pub threaded: bool = false,
+    /// One bit per C module of std, by its slot; 28 bits.
+    pub c: u32 = 0,
+}
+
+/// The flags as stored: the four flags in bits 0 to 3, the C modules above.
+pub fn PackFlags.of_bits(bits: u32) PackFlags {
+    return PackFlags{
+        own_file: (bits & 1) != 0,
+        seed: (bits & 2) != 0,
+        simulated: (bits & 4) != 0,
+        threaded: (bits & 8) != 0,
+        c: bits >> 4,
+    }
+}
+
+pub fn (f: PackFlags).bits() u32 {
+    return (
+        u32(f.own_file)
+        | (u32(f.seed) << 1)
+        | (u32(f.simulated) << 2)
+        | (u32(f.threaded) << 3)
+        | (f.c << 4)
+    )
+}
+
+/// A function's record. `modes` is a range of the pack's bytes; `body` is
+/// where its fragment starts.
+pub struct PackRecord implements std::Equality {
+    pub flags: PackFlags,
+    pub modes: [2]usize,
+    pub body: u32,
+}
+
+/// A pack whose frame is checked. The records and fragments are read when
+/// looked up.
+pub struct Pack {
+    data: String,
+    /// Where the record table starts, after the frame.
+    table: usize,
+    slots: usize,
+}
+
+/// The pack in `bytes`: null unless it is stamped `stamp`, its size is its
+/// length, and its table has a slot and fits in the file.
+pub fn Pack.read(bytes: own String, stamp: store::Key, modules: HeaderSlots) ?Pack {
+    let slots: ?u32 = directory_count(bytes, stamp, modules)
+    if slots == null || slots == 0 || usize(slots) > (bytes.len() - modules.header_size()) / 4 {
+        return null
+    }
+    return Pack{ data: own bytes, table: modules.header_size(), slots: usize(slots) }
+}
+
+pub fn Pack.open(file: String, stamp: store::Key, modules: HeaderSlots, io: std::Io) ?Pack {
+    let bytes: ?String = read_asset(file, modules, io)
+    if bytes == null {
+        return null
+    }
+    return Pack.read(own bytes, stamp, modules)
+}
+
+pub fn (p: Pack).bytes() []u8 in p {
+    return p.data
+}
+
+/// The record of `scope`'s `spelling`, whose spelling hash is `hash`. A
+/// malformed record or table ends the search with no record.
+pub fn (p: Pack).find(scope: []u8, spelling: []u8, hash: u64) ?PackRecord {
+    let all: []u8 = p.data
+    var i = usize(hash % u64(p.slots))
+    for _ in 0..<p.slots {
+        let at = usize(asset_word(all, p.table + i * 4))
+        if at == 0 || at >= all.len() {
+            return null
+        }
+        var c = PackCursor{ at: at }
+        let stored_scope: ?[2]usize = c->run(all)
+        let stored_spelling: ?[2]usize = c->run(all)
+        if stored_scope == null || stored_spelling == null {
+            return null
+        }
+        if view(all, stored_scope) == scope && view(all, stored_spelling) == spelling {
+            let flags: ?u32 = c->word(all)
+            let modes: ?[2]usize = c->run(all)
+            let body: ?u32 = c->word(all)
+            if flags == null || modes == null || body == null || usize(body) >= all.len() {
+                return null
+            }
+            return PackRecord{ flags: PackFlags.of_bits(flags), modes: modes, body: body }
+        }
+        i += 1
+        if i == p.slots {
+            i = 0
+        }
+    }
+    return null
+}
+
+/// The parameter modes a record names: the result's, then each parameter's.
+pub fn (p: Pack).modes(r: PackRecord) []u8 in p {
+    return p.data.bytes()[r.modes[0]..<r.modes[1]]
+}
+
+/// The number of slots in the pack's table.
+pub fn (p: Pack).slot_count() usize {
+    return p.slots
+}
+
+/// Where slot `i`'s record starts, 0 for an empty slot.
+pub fn (p: Pack).slot(i: usize) usize {
+    return usize(asset_word(p.data, p.table + i * 4))
+}
+
+/// The scope and spelling of the record at `at`, as ranges of the bytes;
+/// null for a malformed record.
+pub fn (p: Pack).record_name(at: usize) ?[2][2]usize {
+    var c = PackCursor{ at: at }
+    let scope: ?[2]usize = c->run(p.data)
+    let spelling: ?[2]usize = c->run(p.data)
+    if scope == null || spelling == null {
+        return null
+    }
+    return [scope, spelling]
+}
+
+fn view(all: []u8, span: [2]usize) []u8 in all {
+    return all[span[0]..<span[1]]
+}
+
+struct PackCursor {
+    at: usize,
+}
+
+fn (c: mut PackCursor)->word(all: []u8) ?u32 {
+    if c.at > all.len() || all.len() - c.at < 4 {
+        return null
+    }
+    let w: u32 = asset_word(all, c.at)
+    c.at += 4
+    return w
+}
+
+/// A counted byte run, as the range it covers.
+fn (c: mut PackCursor)->run(all: []u8) ?[2]usize {
+    let n: ?u32 = c->word(all)
+    if n == null || usize(n) > all.len() - c.at {
+        return null
+    }
+    let start: usize = c.at
+    c.at += usize(n)
+    return [start, c.at]
+}
+
+/// Which forms a build opened. A function is linked only when every open
+/// form has it.
+pub enum Opened implements std::Equality {
+    None,
+    Written,
+    Both,
+}
+
+/// The packs one build reads.
+pub struct InstalledPacks {
+    pub written: ?Pack = null,
+    pub hosted: ?Pack = null,
+}
+
+/// The stamps a build accepts, one per form.
+pub struct PackStamps {
+    pub hosted: store::Key,
+    pub written: store::Key,
+}
+
+pub fn PackStamps.of(build: store::Key, host: target::Target) PackStamps {
+    return PackStamps{
+        hosted: pack_stamp(build, host, PackForm.Hosted),
+        written: pack_stamp(build, host, PackForm.Written),
+    }
+}
+
+/// The packs in the directory `dir` (an install's `kova-runtime`); a written
+/// image's build (`written_only`) opens no hosted pack. A missing or stale
+/// pack is not opened: its functions are checked and emitted from source.
+pub fn InstalledPacks.open(
+    dir: String,
+    written_only: bool,
+    stamps: PackStamps,
+    modules: HeaderSlots,
+    io: std::Io,
+) InstalledPacks {
+    var out = InstalledPacks{ .. }
+    out.written = Pack.open("${dir}/${PackForm.Written.file()}", stamps.written, modules, io)
+    if !written_only {
+        out.hosted = Pack.open("${dir}/${PackForm.Hosted.file()}", stamps.hosted, modules, io)
+    }
+    return out
+}
+
+pub fn (s: InstalledPacks).opened() Opened {
+    if s.written == null {
+        return Opened.None
+    }
+    if s.hosted == null {
+        return Opened.Written
+    }
+    return Opened.Both
+}
+
+/// Whether the build links from the packs: a written image needs the written
+/// pack; a run or a test, which may turn out to need its own executable,
+/// needs both.
+pub fn (s: InstalledPacks).usable(written_only: bool) bool {
+    return s.written != null && (written_only || s.hosted != null)
+}
+
+/// Whether every open pack was written against the C headers this build
+/// reads.
+pub fn (s: InstalledPacks).matches_headers(hashes: []?[16]u8) bool {
+    if s.written != null && !matches_headers(s.written.data, hashes) {
+        return false
+    }
+    return s.hosted == null || matches_headers(s.hosted.data, hashes)
+}
+
+/// The written pack's record of the std function `identity`, when every open
+/// form has it: only then may its checking be skipped.
+pub fn (s: InstalledPacks).function(identity: String) ?PackRecord {
+    if s.written == null {
+        return null
+    }
+    let hash: u64 = image::spelling_hash(identity)
+    let record: ?PackRecord = s.written.find("kova", identity, hash)
+    if record == null {
+        return null
+    }
+    if s.hosted != null && s.hosted.find("kova", identity, hash) == null {
+        return null
+    }
+    return record
+}
+
+/// The packed run of an image: each name the image requests that the pack
+/// defines, in request order, then each name their imports reach that
+/// neither the image's constants nor an earlier packed fragment define. A
+/// hit replaces checking and emitting that function; the tail is read after
+/// the compiler has emitted its constants, so a name both define is defined
+/// once.
+pub struct PackLink {
+    queue: List<u32> = List<u32>.new(),
+    seen: Set<String> = Set<String>.new(),
+}
+
+pub fn PackLink.new() PackLink {
+    return PackLink{ .. }
+}
+
+/// A name's key in `seen`: its scope's length, its scope, its spelling.
+fn seen_key(scope: []u8, spelling: []u8) String {
+    var key = List<u8>.new()
+    key->append(u32.to_little_endian(u32(scope.len())))
+    key->append(scope)
+    key->append(spelling)
+    return String.from(own key)
+}
+
+/// Request `scope`'s `spelling` (spelling hash `hash`): whether the pack
+/// defines it. A hit is queued once.
+pub fn (l: mut PackLink)->request(p: Pack, scope: []u8, spelling: []u8, hash: u64) bool {
+    let record: ?PackRecord = p.find(scope, spelling, hash)
+    if record == null {
+        return false
+    }
+    let key: String = seen_key(scope, spelling)
+    if !l.seen.contains(key) {
+        l.seen->add(own key)
+        l.queue->push(record.body)
+    }
+    return true
+}
+
+/// A name the image's constants define: no packed fragment defines it again.
+pub fn (l: mut PackLink)->define(scope: []u8, spelling: []u8) {
+    let key: String = seen_key(scope, spelling)
+    if !l.seen.contains(key) {
+        l.seen->add(own key)
+    }
+}
+
+/// Read the queued fragments, and those their imports reach, into `out`,
+/// in order. Their byte spans are offsets in the pack's bytes, which must
+/// outlive `out`. Returns each fragment's range of those bytes, its wire
+/// form, which a copy of the run can take as it is.
+pub fn (l: mut PackLink)->finish(p: Pack, out: mut image::Image) List<[2]usize>!image::WireError {
+    let all: []u8 = p.data
+    var extents = List<[2]usize>.new()
+    var i: usize = 0
+    for i < l.queue.len() {
+        let at = usize(l.queue[i])
+        i += 1
+        extents->push([at, try out->read_fragment(all, at, true)])
+        let fragments: []image::Fragment = out.fragments()
+        let f: image::Fragment = fragments[fragments.len() - 1]
+        let symbols: []image::Symbol = out.symbols(f)
+        for fix in out.fixups(f) {
+            let linkage: image::Linkage = symbols[usize(fix.symbol)].linkage
+            match linkage {
+                image::Linkage.Imported => {
+                    let scope: []u8 = linkage.name.scope.view(all)
+                    let spelling: []u8 = linkage.name.spelling.view(all)
+                    if !l.seen.contains(seen_key(scope, spelling)) {
+                        l->request(p, scope, spelling, linkage.name.hash)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return extents
+}

@@ -157,11 +157,12 @@ ROUTES = (
     Route('case runner', r'src/cases(?:/|\.zig$)', fast=frozenset({'check sample'})),
     # The self-hosted compiler: built, and its package tests run (fast_plan's kova_steps).
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
-    # The slice receipts (tools/selfhost/receipts.py): the port's checked bodies, facts, graphs, written types and
-    # MIR against what the Zig sources record for small programs, for what the shared walkers, work stacks, facts
-    # and seam writers reach.
-    Route('compiler receipts', r'(?:compiler/(?:src/(?:abi|checked|checker|core|mir|seam|work)/'
-          r'|tests/(?:(?:body|types|mir|alloc)_slice|checked_image)/)|tools/selfhost/(?:receipts|seam_fixtures)\.py$)',
+    # The slice receipts (tools/selfhost/receipts.py): the port's checked bodies, facts, graphs, written types,
+    # MIR, checked image and installed std assets against what the Zig sources record for small programs, for what
+    # the shared walkers, work stacks, facts, seam writers and asset readers reach.
+    Route('compiler receipts', r'(?:compiler/(?:src/(?:abi|checked|checker|core|host|image|mir|seam|std_assets|work)/'
+          r'|tests/(?:(?:body|types|mir|alloc)_slice|checked_image|std_assets)/)'
+          r'|tools/selfhost/(?:receipts|seam_fixtures)\.py$)',
           fast=frozenset({'compiler-receipts'})),
     # The formatter against the Zig one: what it reads (lexer, parser, syntax tree, doc comments) and the command.
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',

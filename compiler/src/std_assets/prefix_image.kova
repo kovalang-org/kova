@@ -1,0 +1,180 @@
+//! The read-only image of the host's closed std declarations,
+//! `kova-runtime/std-prefix.image`. After the frame its directory holds each
+//! section's exclusive end as a file offset; each section starts where the
+//! last ended, so references can't overlap, leave gaps or point back into the
+//! directory. They are checked without reading any row; reading the rows is
+//! the checker's.
+
+import std
+import kova_selfhost::store
+import kova_selfhost::target
+
+pub enum PrefixSection implements std::Equality {
+    Scopes,
+    Link,
+    Indexes,
+    ImportMembers,
+    ByName,
+    TypeByName,
+    ConstantsIndex,
+    FirstPaired,
+    Attached,
+    ValueFns,
+    Operators,
+    ContextMethods,
+    Made,
+    CandidateTop,
+    CandidateAttached,
+    Types,
+    Signatures,
+    Constants,
+    Layouts,
+    Stubs,
+    Objects,
+    Templates,
+}
+
+/// Every section, in stored order.
+pub const PREFIX_SECTIONS: [22]PrefixSection = [
+    PrefixSection.Scopes,
+    PrefixSection.Link,
+    PrefixSection.Indexes,
+    PrefixSection.ImportMembers,
+    PrefixSection.ByName,
+    PrefixSection.TypeByName,
+    PrefixSection.ConstantsIndex,
+    PrefixSection.FirstPaired,
+    PrefixSection.Attached,
+    PrefixSection.ValueFns,
+    PrefixSection.Operators,
+    PrefixSection.ContextMethods,
+    PrefixSection.Made,
+    PrefixSection.CandidateTop,
+    PrefixSection.CandidateAttached,
+    PrefixSection.Types,
+    PrefixSection.Signatures,
+    PrefixSection.Constants,
+    PrefixSection.Layouts,
+    PrefixSection.Stubs,
+    PrefixSection.Objects,
+    PrefixSection.Templates,
+]
+
+fn (s: PrefixSection).index() usize {
+    for i in 0..<PREFIX_SECTIONS.len() {
+        if PREFIX_SECTIONS[i] == s {
+            return i
+        }
+    }
+    panic("a prefix section outside the list")
+}
+
+pub const PREFIX_IMAGE: String = "std-prefix.image"
+
+/// The stamp of the image of the declarations of std for `t`, as `build`
+/// (the compiler's identity) for the host `host` produces them: with
+/// `replaced` null for the text the compiler carries, which its identity
+/// covers, else that text, a `--std`; with `internals`, the modules that name
+/// their own lines. The installed image is the host's, with neither.
+pub fn prefix_stamp(
+    build: store::Key,
+    host: target::Target,
+    t: target::Target,
+    replaced: ?[]String,
+    internals: []String,
+) store::Key {
+    var key = store::KeyBuilder.new(build, "std declarations", "6")
+    key->add(host.name())
+    // The same complete lowering inputs for both tiers.
+    key->add("fast,require_std,emit,export_facts")
+    key->add(t.name())
+    if replaced == null {
+        key->add("carried")
+    } else {
+        key->add("replaced")
+        for text in replaced {
+            key->add(text)
+        }
+    }
+    for m in internals {
+        key->add(m)
+    }
+    return key.finish()
+}
+
+/// An image whose frame and directory are checked; its sections are views of
+/// the bytes it owns.
+pub struct PrefixImage {
+    data: String,
+    /// Each section's start and end.
+    spans: List<[2]usize>,
+}
+
+/// The image in `bytes`: null unless it is stamped `stamp`, its size is its
+/// length, it has every section, and its directory's ends run from the
+/// directory's end to the file's.
+pub fn PrefixImage.read(bytes: own String, stamp: store::Key, modules: HeaderSlots) ?PrefixImage {
+    let all: []u8 = bytes
+    let n: ?u32 = directory_count(all, stamp, modules)
+    let count: usize = PREFIX_SECTIONS.len()
+    let header: usize = modules.header_size()
+    let payload: usize = header + count * 4
+    if n == null || usize(n) != count || all.len() < payload {
+        return null
+    }
+    var spans = List<[2]usize>.new()
+    spans->reserve(count)
+    var start: usize = payload
+    for i in 0..<count {
+        let end = usize(asset_word(all, header + i * 4))
+        if end < start || end > all.len() {
+            return null
+        }
+        spans->push([start, end])
+        start = end
+    }
+    if start != all.len() {
+        return null
+    }
+    return PrefixImage{ data: own bytes, spans: own spans }
+}
+
+/// The image at `file`, as `read` checks it; null when it is missing.
+pub fn PrefixImage.open(
+    file: String,
+    stamp: store::Key,
+    modules: HeaderSlots,
+    io: std::Io,
+) ?PrefixImage {
+    let bytes: ?String = read_asset(file, modules, io)
+    if bytes == null {
+        return null
+    }
+    return PrefixImage.read(own bytes, stamp, modules)
+}
+
+/// The image installed beside the running compiler.
+pub fn PrefixImage.installed(stamp: store::Key, modules: HeaderSlots, io: std::Io) ?PrefixImage {
+    let file: ?String = installed_path(PREFIX_IMAGE, io)
+    if file == null {
+        return null
+    }
+    return PrefixImage.open(file, stamp, modules, io)
+}
+
+pub fn (p: PrefixImage).section(s: PrefixSection) []u8 in p {
+    let span: [2]usize = p.spans[s.index()]
+    return p.data.bytes()[span[0]..<span[1]]
+}
+
+/// Whether the image was written against the C headers this build reads
+/// (one slot per C module, null where it reads none). The scope rows name
+/// the headers to bind; check them here before reading any row.
+pub fn (p: PrefixImage).matches_headers(hashes: []?[16]u8) bool {
+    return matches_headers(p.data, hashes)
+}
+
+/// The whole image as stored.
+pub fn (p: PrefixImage).bytes() []u8 in p {
+    return p.data
+}

@@ -277,6 +277,16 @@ rm -rf -- "$scratch"
 - Edits and parameter homes are tagged rows (`EditKind`, `HomeKind`) rather than unions, so the plan is flat columns. `write_receipt` writes the plan as the recorded allocation receipt: outcome and counts, each point with its operand registers where emitted, the edits, spill slots, homes, and from full mode loop depths, loop alignment and the control flow columns frame layout reads. [The slice driver](tests/alloc_slice/README.md) compares it with recorded fixtures.
 - `Func.loop_depths` is the existing `liveness.depths`: loop depth by core block from the allocator's own control flow and depth-first order, for selection, which reads it before allocation (arm64's multi-instruction constants stay out of loops). It builds throwaway rows and columns per call; selection asks at most once per body.
 
+## Installed std assets
+
+- `std_assets` reads the declarations image (`std-prefix.image`) and the code packs (`std-written.pack`, `std-hosted.pack`) in their existing formats: one frame (`directory_count`, `matches_headers`), the image's section directory (`PrefixImage`), the packs' record table (`Pack.find`), the choice of open forms (`InstalledPacks`), the packed run (`PackLink`), and the lookup of std's generated C tables (`std_c_table`). Interpreting the image's rows is the checker's; producing either asset is the build's.
+- The Zig compiler maps each asset and reads only the pages a build touches; Kova's standard library has no read-only mapping yet, so an asset is read whole into a `String` that owns it. The readers take views of that owner, so a mapping replaces the opener alone. The machine cache of produced images (`Cached`: its naming, touch and sweep) goes with producing them.
+- Stamps are `store::KeyBuilder` keys over the compiler's identity, then the host target and the fields the Zig stamps add, in their order; the caller passes the stamp it accepts. No receipt can compare them with the Zig stamps, which hash the Zig compiler's identity. The C header slots (`HeaderSlots`) come from std's sorted C file list, as the build lists them, not from a constant.
+- A packed fragment is read in place (`Image.read_fragment`): the image reader borrows its input, so the run's byte spans are offsets in the pack, which outlives the image rows; `PackLink.finish` also returns each fragment's range of the pack, its wire form as stored.
+- The pack flags (`PackFlags`) live in `std_assets` and the I/O backend (`IoBackend`) in `host`, the modules that own them; `checked` and `image` import them.
+- `host::precompiled` names the install's runtime and std C files. With no query of the running host in the port, its predicates take the host target and C library as arguments.
+- [The asset receipt](tests/std_assets/README.md) compares these readers with a Zig install and its captures.
+
 ## Not ported
 
 - `doc.zig` test “a failed write leaves no pending documents”: ordinary collections do not expose a recoverable write allocation failure or a test allocator.

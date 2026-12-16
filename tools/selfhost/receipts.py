@@ -17,6 +17,8 @@ with the Zig sources: a stored recording would go stale with each change to them
 - types_slice: its generated programs (two accepted, one refused per written-type error), not the listed cases.
 - mir_slice and alloc_slice: tools/selfhost/seam_smoke.kova, development and release.
 - checked_image: the same two recordings' checked images, read into the store and written back byte for byte.
+- std_assets: KOVA's installed std assets, and tests/cases/programs/hello recorded with the packs off and on and
+  wordfreq with them on.
 """
 
 import argparse
@@ -68,7 +70,10 @@ def main():
     types = [(name, inputs / f'types/{name}/{name}.kova', ()) for name in ('types', 'types2')]
     types += [(f'bad_{d.name}', d / 'bad.kova', ('--invalid',)) for d in sorted((inputs / 'types/bad').iterdir())]
     smoke = [('smoke-dev', SMOKE, ()), ('smoke-release', SMOKE, ('--release',))]
-    drivers = ('body_slice', 'types_slice', 'mir_slice', 'alloc_slice', 'checked_image')
+    programs = ROOT / 'tests/cases/programs'
+    assets = [('hello', programs / 'hello', ()), ('pack-hello', programs / 'hello', ('--pack',)),
+              ('pack-wordfreq', programs / 'wordfreq', ('--pack',))]
+    drivers = ('body_slice', 'types_slice', 'mir_slice', 'alloc_slice', 'checked_image', 'std_assets')
 
     def record(name, source, flags):
         run([sys.executable, '-B', SEAM_FIXTURES, *flags, kova, source, fixtures / name], f'recording {name}')
@@ -77,7 +82,7 @@ def main():
         run([kova, 'build', f'--out-dir={args.out / driver}', tests / driver], f'building {driver}')
 
     with ThreadPoolExecutor(JOBS) as pool:
-        for future in [pool.submit(build, d) for d in drivers] + [pool.submit(record, *r) for r in body + types + smoke]:
+        for future in [pool.submit(build, d) for d in drivers] + [pool.submit(record, *r) for r in body + types + smoke + assets]:
             future.result()
 
     def one(names):
@@ -90,6 +95,9 @@ def main():
         ('mir_slice', ['receipt', *ksm], None),
         ('alloc_slice', ['receipt', *ksm], None),
         ('checked_image', ['receipt', *(d / 'core-0.ksc' for d in one(smoke))], None),
+        # No generated std C tables beside an install: their row is the README's.
+        ('std_assets', ['receipt', kova.parent, ROOT / 'lib/std', '-',
+                        *[('pack:' if flags else '') + str(fixtures / name / 'one') for name, _, flags in assets]], None),
     ]
     for driver, argv, stack in receipts:
         print(run([args.out / driver / driver, *argv], f'{driver} receipt', stack=stack), end='')
