@@ -2,6 +2,7 @@
 //! that finish a body: hoisted and deferred definitions, and float memory.
 
 import std
+import std::mem
 import kova_selfhost::core
 import kova_selfhost::abi
 
@@ -463,7 +464,10 @@ fn (s: mut Selector)->runtime_call(
     args: []ValueId,
     result: ?ValueId,
 ) {
-    var uses = List<Operand>.new()
+    // The selector's list, put back once the call is written (also in
+    // `foreign_call` and `private_call`).
+    var uses: List<Operand> = mem::replace(mut s.call_uses, List<Operand>.new())
+    uses->clear()
     if s.rules.convention == abi::Convention.AppleArm64 {
         s.sig->clear()
         for arg in args {
@@ -499,6 +503,7 @@ fn (s: mut Selector)->runtime_call(
         dst = null
     }
     s.add(mut m, Op.RuntimeCall{ callee: callee }, uses[0..<uses.len()], dst, s.env().call_clobbers)
+    s.call_uses = own uses
 }
 
 /// The plan of a C prototype's call or entry: the declared operands `args`
@@ -668,7 +673,8 @@ fn (s: mut Selector)->foreign_call(
     let hidden: usize = shape.hidden()
     let args: []ValueId = all[hidden..<all.len()]
     s->c_plan(g, x, shape, args)
-    var uses = List<Operand>.new()
+    var uses: List<Operand> = mem::replace(mut s.call_uses, List<Operand>.new())
+    uses->clear()
     var dst: ?Operand = null
     var call: Op = op
     var echo: ?ValueId = null
@@ -741,6 +747,7 @@ fn (s: mut Selector)->foreign_call(
         _ => panic("a C call")
     }
     s.add(mut m, call, uses[0..<uses.len()], dst, s.env().abi_clobbers(s.plan.clobbers))
+    s.call_uses = own uses
     // A convention that doesn't give the destination back: the result is
     // the address passed.
     if echo != null {
@@ -985,7 +992,8 @@ fn (s: mut Selector)->private_call(
     code: ?ValueId,
     dst: ?Operand,
 ) {
-    var uses = List<Operand>.new()
+    var uses: List<Operand> = mem::replace(mut s.call_uses, List<Operand>.new())
+    uses->clear()
     var cursor = ArgCursor{ private: true, .. }
     for arg in args {
         s.call_arg(mut m, mut uses, cursor->next(s.env(), g.lane(arg)), arg)
@@ -1027,6 +1035,7 @@ fn (s: mut Selector)->private_call(
         uses->push(s.use_of(Form.CallTarget, 0, code))
     }
     s.add(mut m, op, uses[0..<uses.len()], dst, s.env().call_clobbers)
+    s.call_uses = own uses
 }
 
 // Terminators.
@@ -1421,6 +1430,8 @@ fn (s: mut Selector)->hoist_constants(m: mut Func, g: core::Graph, preheaders: b
     }
     s.kept->clear()
     s.same->clear()
+    // Arm64's loop depths, read once a literal there is wide.
+    var depths = List<u8>.new()
     var depths_ready = false
     for d in 0..<s.deferred.len() {
         let v: ValueId = s.deferred[d].value
@@ -1442,8 +1453,14 @@ fn (s: mut Selector)->hoist_constants(m: mut Func, g: core::Graph, preheaders: b
         if preheaders {
             target = s.layout.hoist[b]
         } else {
+            // Multi-instruction literals inside loops share one definition
+            // at entry.
             if !depths_ready {
-                panic("arm64 constant hoisting needs MIR loop depths, which allocation's liveness computes")
+                depths = m.loop_depths()
+                depths_ready = true
+            }
+            if depths[b] == 0 {
+                continue
             }
         }
         if target == u32.MAX {
@@ -1455,21 +1472,16 @@ fn (s: mut Selector)->hoist_constants(m: mut Func, g: core::Graph, preheaders: b
             s.deferred[d].before = m.blocks[usize(target)]
         }
         s.deferred[d].block = BlockId{ index: target }
-        let ty: Lane = m.types[usize(v.index)]
-        var found = false
-        for k in s.kept {
-            if k.bits == bits && k.ty == ty && k.block.index == target {
-                // The first definition at this point stands for the rest.
-                for s.same.len() < s.core_values {
-                    s.same->push(ValueId{ index: u32(s.same.len()) })
-                }
-                s.same[usize(v.index)] = k.value
-                found = true
-                break
+        let key = Kept{ bits: bits, lane: lane_key(m.types[usize(v.index)]), block: target }
+        let found: ?ValueId = s.kept.get(key)
+        if found != null {
+            // The first definition at this point stands for the rest.
+            for s.same.len() < s.core_values {
+                s.same->push(ValueId{ index: u32(s.same.len()) })
             }
-        }
-        if !found {
-            s.kept->push(Kept{ bits: bits, ty: ty, block: BlockId{ index: target }, value: v })
+            s.same[usize(v.index)] = found
+        } else {
+            s.kept->put(key, v)
         }
     }
     if s.same.len() != 0 {
@@ -1484,7 +1496,7 @@ fn (s: mut Selector)->hoist_constants(m: mut Func, g: core::Graph, preheaders: b
         return
     }
     if preheaders {
-        for k in s.kept {
+        for k in s.kept.entries() {
             m.spare_constants->push(k.value)
         }
     }

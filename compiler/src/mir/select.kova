@@ -165,17 +165,36 @@ pub struct Selector {
     scratch: List<Deferred> = List<Deferred>.new(),
     rows: List<Inst> = List<Inst>.new(),
     same: List<ValueId> = List<ValueId>.new(),
-    kept: List<Kept> = List<Kept>.new(),
+    /// The first definition of each wide literal at its hoisting point.
+    kept: Map<Kept, ValueId> = Map<Kept, ValueId>.new(),
+    /// A call's operands while its arguments are placed.
+    call_uses: List<Operand> = List<Operand>.new(),
     def_rows: List<u32> = List<u32>.new(),
     def_uses: List<u8> = List<u8>.new(),
     visit: List<ValueId> = List<ValueId>.new(),
+    retain: Retain = Retain{ .. },
 }
 
-struct Kept {
+/// A hoisted literal: its bits, lane (`lane_key`) and block.
+struct Kept implements std::Equality, std::Hash {
     bits: u64,
-    ty: Lane,
-    block: BlockId,
-    value: ValueId,
+    lane: u16,
+    block: u32,
+}
+
+fn lane_key(ty: Lane) u16 {
+    match ty {
+        Lane.Bool => return 0
+        Lane.Ptr => return 1
+        Lane.F32 => return 2
+        Lane.F64 => return 3
+        Lane.Int => {
+            if ty.signed {
+                return 4 + u16(ty.bits) * 2 + 1
+            }
+            return 4 + u16(ty.bits) * 2
+        }
+    }
 }
 
 pub fn Selector.new() Selector {
@@ -830,6 +849,50 @@ pub fn (s: mut Selector)->select(
     s->materialize(mut m, g)
     if has_bitcast {
         s->combine_float_memory(mut m)
+    }
+    s->end_body()
+}
+
+/// Done with a body. The scratch keeps the room of the largest body so far;
+/// when all of it together holds more than `WORKSPACE_BYTES`, as the
+/// allocator's workspaces measure it (`Retain`), the selector starts over
+/// with empty scratch, so one large body does not pin its peak for the rest
+/// of the compilation. The C convention's plan is sized by one prototype,
+/// not by the body, and is not counted.
+fn (s: mut Selector)->end_body() {
+    s.retain->start(false)
+    let values: usize = s.core_values
+    keep_pushed(mut s.defs, 4, 0, mut s.retain)
+    keep_pushed(mut s.folds, 4, 0, mut s.retain)
+    keep_pushed(mut s.copies, 4, 0, mut s.retain)
+    keep_pushed(mut s.sinks, 1, 0, mut s.retain)
+    keep_pushed(mut s.index_only, 1, 0, mut s.retain)
+    keep_pushed(mut s.strides, 12, 0, mut s.retain)
+    keep_pushed(mut s.lanes_of, 4, 0, mut s.retain)
+    keep_pushed(mut s.later_lanes, 24, 0, mut s.retain)
+    keep_pushed(mut s.uses, 1, 0, mut s.retain)
+    keep_pushed(mut s.user, 4, 0, mut s.retain)
+    keep_pushed(mut s.indexed, 1, 0, mut s.retain)
+    keep_pushed(mut s.side, 1, 0, mut s.retain)
+    keep_pushed(mut s.joined, 1, 0, mut s.retain)
+    keep_pushed(mut s.exits, 4, 0, mut s.retain)
+    keep_pushed(mut s.deferred, 12, 0, mut s.retain)
+    keep_pushed(mut s.starts, 1, 0, mut s.retain)
+    keep_pushed(mut s.live, 1, 0, mut s.retain)
+    keep_pushed(mut s.pending, 4, values, mut s.retain)
+    keep_pushed(mut s.cursor, 4, 0, mut s.retain)
+    keep_pushed(mut s.scratch, 12, 0, mut s.retain)
+    keep_pushed(mut s.rows, 48, 0, mut s.retain)
+    keep_pushed(mut s.same, 4, 0, mut s.retain)
+    // An entry, its slot and its control byte.
+    keep_held(s.kept.len(), 32, mut s.retain)
+    keep_pushed(mut s.call_uses, 8, 0, mut s.retain)
+    keep_pushed(mut s.def_rows, 4, 0, mut s.retain)
+    keep_pushed(mut s.def_uses, 1, 0, mut s.retain)
+    keep_pushed(mut s.visit, 4, 0, mut s.retain)
+    s.layout->retain(mut s.retain)
+    if s.retain.bytes > WORKSPACE_BYTES {
+        s.* = Selector.new()
     }
 }
 
