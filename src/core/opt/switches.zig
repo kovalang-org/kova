@@ -142,7 +142,7 @@ pub fn run(a: A, ix: *Ix.Index, formed: *u32) A.Error!?G.Graph {
     }
     if (terms.len == 0) return null;
     const lay = try Rebuild.layout(a, terms, false);
-    return try Rebuild.emit(a, g, terms, lay, dropped, &.{}, &.{}, &.{}, &.{});
+    return try Rebuild.emit(a, g, terms, lay, dropped, &.{}, &.{}, &.{});
 }
 
 /// The test `b`'s branch makes: `x == k` or `x != k` of an integer `x` and

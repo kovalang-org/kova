@@ -1187,8 +1187,8 @@ pub fn wideOwnedRecord(types: Types, ty: F.ValueTypeId) bool {
 
 /// A record that owns nothing, large enough to need a whole byte copy, with
 /// its members inline: plain data, or a copy of a record of views (a
-/// `Groups` borrowed from a text). It can be built where it is kept.
-pub fn wideRecord(types: Types, ty: F.ValueTypeId) bool {
+/// `Groups` borrowed from a text).
+fn wideRecord(types: Types, ty: F.ValueTypeId) bool {
     const shape = F.layout(types, ty);
     if (shape != .object and shape != .copy_view) return false;
     if (layout(types, ty).?.bytes().size <= inline_bytes) return false;

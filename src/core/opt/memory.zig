@@ -37,8 +37,6 @@ pub const Counts = struct {
     built: u32 = 0,
     /// Writes to frame slots that nothing reads.
     dead: u32 = 0,
-    /// Fills narrowed to the bytes something reads.
-    narrowed: u32 = 0,
     /// Frame slots left with no access in the rebuilt bodies.
     slots: u32 = 0,
     /// Bodies left as they were when the walk ran out of work.
@@ -114,62 +112,6 @@ pub fn run(a: A, ix: *Ix.Index, resolver: anytype, all: bool, counts: *Counts) !
     return try m.emit(keep);
 }
 
-/// Late, after threading has split the joins a tag test reads: the writes
-/// to slots whose bytes no path reads before they are written again go,
-/// and a fill narrows to the bytes read after it, as an absent optional's
-/// zero fill does to its tag where only the tag is tested.
-pub fn deadWrites(a: A, ix: *Ix.Index, counts: *Counts) !?G.Graph {
-    try ix.analyse(a);
-    const g = ix.g;
-    if (!try leftFill(a, ix)) return null;
-    const private = try a.alloc(bool, g.slots.items.len);
-    @memset(private, false);
-    var m: Memory = try .init(a, ix, private, {});
-    m.bytes = true;
-    var local: Counts = .{};
-    const keep = try m.mark(&local);
-    if (local.dead + local.narrowed == 0) return null;
-    inline for (@typeInfo(Counts).@"struct".field_names) |f| @field(counts, f) += @field(local, f);
-    return try m.emit(keep);
-}
-
-/// A fill and a slot: a fill nothing reads lies in a slot that promotion
-/// left in memory (`leftFill`).
-pub fn hasFill(g: *const G.Graph) bool {
-    if (g.sanitize != .none or g.slots.items.len == 0) return false;
-    for (g.insts.items) |row| if (row.op == .mem_fill) return true;
-    return false;
-}
-
-/// Promotion may have left a fill in memory: a copy into or out of a slot
-/// keeps the slot there, and so do its cells' parameters at a join past
-/// the budget, as an optional's lanes read after its tag test, when
-/// another path fills it. Such a slot only loads, stores, copies, fills
-/// and markers use, and something reads it, else promotion took its
-/// writes. Without either, the mark would find nothing to remove.
-fn leftFill(a: A, ix: *const Ix.Index) A.Error!bool {
-    const g = ix.g;
-    const filled = try a.alloc(bool, g.slots.items.len);
-    @memset(filled, false);
-    var any = false;
-    for (g.insts.items) |row| switch (row.op) {
-        .mem_copy => return true,
-        .mem_fill => |f| {
-            const slot = ix.slot_root[n(f.dest)];
-            if (slot == none or ix.slot_use[slot] == .escaping or g.slots.items[slot].exposed) continue;
-            filled[slot] = true;
-            any = true;
-        },
-        else => {},
-    };
-    if (!any) return false;
-    for (g.insts.items) |row| if (row.op == .load) {
-        const slot = ix.slot_root[n(row.op.load.pointer)];
-        if (slot != none and filled[slot]) return true;
-    };
-    return false;
-}
-
 /// Where an access lands: a slot, or a base value, and a byte offset from
 /// it. Not `exact` past the projection walk: the offset is unknown.
 const Root = struct {
@@ -236,7 +178,7 @@ const Piece = struct {
 /// most 512 bytes; a piece copied from other storage is one copy however
 /// wide, so the home may be larger.
 const max_pieces = 64;
-pub const max_zeros = 512;
+const max_zeros = 512;
 const max_built = 4096;
 
 /// A whole copy into a slot it alone writes, whose source the walk
@@ -338,10 +280,6 @@ const Memory = struct {
     fresh_result: bool = false,
     /// Writes take out whole entries, as a loop body's do at its header.
     strict: bool = false,
-    /// Decide writes to slots by the bytes read after them (`deadBytes`).
-    bytes: bool = false,
-    /// Fills narrowed to the bytes read after them: offset and bytes.
-    narrowed: std.AutoHashMapUnmanaged(u32, [2]u32) = .empty,
     /// Per candidate slot asked about, which bytes some write gives a value.
     written: std.AutoHashMapUnmanaged(u32, []bool) = .empty,
 
@@ -1351,7 +1289,6 @@ const Memory = struct {
             if (item.backing == .descriptor) _ = l.value(item.backing.descriptor.base);
         }
         while (l.work.pop()) |i| l.inst(i);
-        if (m.bytes) try m.deadBytes(&l, counts);
 
         const keep = try m.a.alloc(bool, g.slots.items.len);
         @memset(keep, false);
@@ -1378,164 +1315,6 @@ const Memory = struct {
         return keep;
     }
 
-    /// Writes to a candidate slot whose bytes no path reads before they
-    /// are written again or the body ends: a write that no read sees goes,
-    /// and a fill only some of whose bytes are read narrows to them, as an
-    /// absent optional's zero fill does to its tag when only the tag is
-    /// tested. Backward liveness of each slot's bytes over the blocks.
-    fn deadBytes(m: *Memory, l: *Live, counts: *Counts) A.Error!void {
-        const g = m.g;
-        const ix = m.ix;
-        // Which slots: candidates something reads, with a fill or a copy
-        // into them, whose reads are all plain (no moved copy, lane or
-        // passed source takes their bytes at another point).
-        const pick = try m.a.alloc(bool, g.slots.items.len);
-        for (pick, l.candidate, l.read, g.slots.items) |*p, c, r, storage| p.* = c and r and storage.size <= Bytes.max;
-        // An access at no known offset (a projection deeper than
-        // `slotOffset` follows) or past the slot's end names bytes the
-        // sweep can't, so its slot is left as it is.
-        var filled = false;
-        for (g.insts.items, 0..) |inst, i| {
-            if (!l.insts[i]) continue;
-            const first: G.Value, const second: ?G.Value, const bytes: u64 = switch (inst.op) {
-                .load => |x| .{ x.pointer, null, g.ty(inst.result.?).bytes() },
-                .store => |x| .{ x.pointer, null, g.ty(x.value).bytes() },
-                .mem_fill => |x| .{ x.dest, null, x.bytes },
-                .mem_copy => |x| .{ x.dest, x.src, x.bytes },
-                else => continue,
-            };
-            for ([_]?G.Value{ first, second }) |p| {
-                const slot = ix.slot_root[n(p orelse continue)];
-                if (slot == none or !pick[slot]) continue;
-                const at = ix.slotOffset(p.?) orelse std.math.maxInt(u64);
-                if (at > g.slots.items[slot].size or bytes > g.slots.items[slot].size - at) pick[slot] = false;
-            }
-        }
-        for (g.insts.items, 0..) |inst, i| {
-            if (!l.insts[i] or inst.op != .mem_fill) continue;
-            const slot = ix.slot_root[n(inst.op.mem_fill.dest)];
-            if (slot != none and pick[slot]) filled = true;
-        }
-        if (!filled) return;
-        for (m.tracks.items) |t| {
-            pick[t.slot] = false;
-            const from = ix.slot_root[n(t.src)];
-            if (from != none) pick[from] = false;
-        }
-        for (m.passed.items) |p| {
-            const from = ix.slot_root[n(p.src)];
-            if (from != none) pick[from] = false;
-        }
-        for (g.item_bounds.items) |item| for ([_]?G.Value{ item.pointer, if (item.backing == .descriptor) item.backing.descriptor.base else null }) |v| {
-            const slot = ix.slot_root[n(v orelse continue)];
-            if (slot != none) pick[slot] = false;
-        };
-        const post = try m.a.alloc(G.Block, ix.rpo.len);
-        for (ix.rpo, 0..) |b, k| post[ix.rpo.len - 1 - k] = b;
-        const live_in = try m.a.alloc(Bytes, g.blocks.items.len);
-        for (pick, 0..) |p, slot| {
-            if (!p) continue;
-            @memset(live_in, .{});
-            // To a fixed point: each round is one backward sweep, and a
-            // loop's back edges need at most one more round per nesting.
-            var rounds: u32 = 0;
-            while (true) : (rounds += 1) {
-                if (rounds == 8) break;
-                var changed = false;
-                for (post) |b| {
-                    m.spend(g.basic(b).count + 1) catch return;
-                    var live = m.liveOut(live_in, b);
-                    m.sweep(l, @intCast(slot), b, &live, null, counts);
-                    if (!std.meta.eql(live, live_in[n(b)])) {
-                        live_in[n(b)] = live;
-                        changed = true;
-                    }
-                }
-                if (!changed) break;
-            } else unreachable;
-            if (rounds == 8) continue;
-            for (post) |b| {
-                var live = m.liveOut(live_in, b);
-                m.sweep(l, @intCast(slot), b, &live, live_in, counts);
-            }
-        }
-    }
-
-    fn liveOut(m: *const Memory, live_in: []const Bytes, b: G.Block) Bytes {
-        const Union = struct {
-            live: Bytes = .{},
-            in: []const Bytes,
-            pub fn edge(j: *@This(), to: G.Block) error{}!void {
-                j.live.join(j.in[n(to)]);
-            }
-        };
-        var j: Union = .{ .in = live_in };
-        m.g.basic(b).term.?.eachSuccessor(&j) catch unreachable;
-        return j.live;
-    }
-
-    /// Walk `b` backward from `live` at its end. With `apply`, decide each
-    /// write to `slot` against the bytes read after it.
-    fn sweep(m: *Memory, l: *Live, slot: u32, b: G.Block, live: *Bytes, apply: ?[]const Bytes, counts: *Counts) void {
-        const g = m.g;
-        const ix = m.ix;
-        const basic = g.basic(b);
-        var i = basic.start + basic.count;
-        while (i > basic.start) {
-            i -= 1;
-            if (!l.insts[i]) continue;
-            const inst = g.insts.items[i];
-            const pointer: G.Value, const delta: u32 = switch (m.acts[i]) {
-                .source => |x| .{ x.src, x.delta },
-                .keep => switch (inst.op) {
-                    .load => |x| .{ x.pointer, 0 },
-                    .mem_copy => |c| .{ c.src, 0 },
-                    else => .{ undefined, none },
-                },
-                else => .{ undefined, none },
-            };
-            // The write's bytes first: a copy reads its source before it
-            // writes, and a copy within the slot reads what it overwrites.
-            switch (inst.op) {
-                .store, .mem_fill, .mem_copy => {
-                    const dest, const bytes = switch (inst.op) {
-                        .store => |x| .{ x.pointer, g.ty(x.value).bytes() },
-                        .mem_fill => |x| .{ x.dest, x.bytes },
-                        .mem_copy => |x| .{ x.dest, x.bytes },
-                        else => unreachable,
-                    };
-                    if (ix.slot_root[n(dest)] == slot) {
-                        const at: u32 = @intCast(ix.slotOffset(dest).?);
-                        if (apply != null) {
-                            const read = live.within(at, bytes);
-                            if (read == null) {
-                                l.insts[i] = false;
-                                counts.dead += 1;
-                            } else if (inst.op == .mem_fill and (read.?[0] != at or read.?[1] != bytes)) {
-                                m.narrowed.put(m.a, @intCast(i), .{ read.?[0], read.?[1] }) catch {};
-                                counts.narrowed += 1;
-                            }
-                        }
-                        live.clear(at, bytes);
-                    }
-                },
-                .lifetime => |x| if (n(x.slot) == slot) {
-                    live.* = .{};
-                },
-                else => {},
-            }
-            if (delta != none and ix.slot_root[n(pointer)] == slot) {
-                const at: u32 = @intCast(ix.slotOffset(pointer).? + delta);
-                const bytes = switch (inst.op) {
-                    .load => g.ty(inst.result.?).bytes(),
-                    .mem_copy => |c| c.bytes,
-                    else => unreachable,
-                };
-                live.set(at, bytes);
-            }
-        }
-    }
-
     fn emit(m: *Memory, keep: []const bool) A.Error!G.Graph {
         const g = m.g;
         const ix = m.ix;
@@ -1549,12 +1328,7 @@ const Memory = struct {
             for (g.insts.items[basic.start..][0..basic.count], basic.start..) |*inst, i| {
                 if (!m.live[i]) continue;
                 switch (m.acts[i]) {
-                    .keep => if (m.narrowed.get(@intCast(i))) |x| {
-                        const f = inst.op.mem_fill;
-                        const at = m.ix.slotOffset(f.dest).?;
-                        const dest = try V.itemAddress(&w.g, w.m.value(f.dest), x[0] - at);
-                        try w.g.effect(.{ .mem_fill = .{ .dest = dest, .byte = w.m.value(f.byte), .bytes = x[1] } });
-                    } else try w.write(inst.result, &inst.op),
+                    .keep => try w.write(inst.result, &inst.op),
                     .sunk => {},
                     .lane => |k| w.bind(inst.result.?, m.lane_values[k].?),
                     .recipe => |x| {
@@ -1688,47 +1462,6 @@ const Memory = struct {
             return if (e.root.offset <= at.offset and at.offset + bytes <= e.root.offset + e.bytes) e else null;
         }
         return null;
-    }
-};
-
-/// Which bytes of a slot are read later.
-const Bytes = struct {
-    words: [4]u64 = @splat(0),
-    const max = 256;
-
-    fn bits(at: u32, bytes: u32, word: u32) u64 {
-        const lo = @max(at, word * 64);
-        const hi = @min(at + bytes, word * 64 + 64);
-        if (lo >= hi) return 0;
-        const len: u7 = @intCast(hi - lo);
-        const ones: u64 = if (len == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(len)) - 1;
-        return ones << @intCast(lo - word * 64);
-    }
-
-    fn set(x: *Bytes, at: u32, bytes: u32) void {
-        for (&x.words, 0..) |*w, k| w.* |= bits(at, bytes, @intCast(k));
-    }
-
-    fn clear(x: *Bytes, at: u32, bytes: u32) void {
-        for (&x.words, 0..) |*w, k| w.* &= ~bits(at, bytes, @intCast(k));
-    }
-
-    fn join(x: *Bytes, y: Bytes) void {
-        for (&x.words, y.words) |*w, v| w.* |= v;
-    }
-
-    /// The first and the span of the bytes read in `at`..`at + bytes`.
-    fn within(x: Bytes, at: u32, bytes: u32) ?[2]u32 {
-        var lo: ?u32 = null;
-        var hi: u32 = 0;
-        for (x.words, 0..) |w, k| {
-            const hit = w & bits(at, bytes, @intCast(k));
-            if (hit == 0) continue;
-            const first: u32 = @intCast(k * 64 + @ctz(hit));
-            if (lo == null) lo = first;
-            hi = @intCast(k * 64 + 64 - @clz(hit));
-        }
-        return if (lo) |first| .{ first, hi - first } else null;
     }
 };
 

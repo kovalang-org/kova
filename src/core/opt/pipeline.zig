@@ -13,7 +13,6 @@ const Specialise = @import("specialise.zig");
 const Variant = @import("variant.zig");
 const Select = @import("select.zig");
 const Switches = @import("switches.zig");
-const MoveHomes = @import("move_homes.zig");
 const CallAccess = @import("access.zig");
 const ForwardSnapshots = @import("forward_snapshots.zig");
 const SnapshotPaths = @import("snapshot_paths.zig");
@@ -23,8 +22,7 @@ const LookupTable = @import("lookup_table.zig");
 
 const Hoist = @import("hoist_invariants.zig");
 
-// Dead writes see the payload reads hoist-invariants moved.
-pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", memory, @"promote-after-inline", @"simplify-after-promote", switches, select, @"combine-loads", @"move-homes", @"hoist-invariants", @"dead-writes", @"lookup-table" };
+pub const Pass = enum { simplify, promote, specialise, @"forward-snapshots", @"inline", @"path-leaves", memory, @"promote-after-inline", @"simplify-after-promote", switches, select, @"combine-loads", @"hoist-invariants", @"lookup-table" };
 /// Debug and `-Dverify-lowered` builds verify after every pass that edited.
 pub const verify_each = @import("builtin").mode == .debug or @import("build_options").verify_lowered;
 
@@ -46,9 +44,6 @@ pub const Config = struct {
     optional_result_home: bool = false,
     narrow_result_place: bool = false,
     tagged_return_home: bool = false,
-    /// A wide record that owns nothing is built where it is kept: a
-    /// return's result home, a field of an enclosing literal, a yield's item.
-    record_result_home: bool = false,
     /// The image holds a body whose whole variant is kept and emits it only
     /// if an emitted fragment still names it.
     drop_spliced: bool = false,
@@ -114,7 +109,6 @@ pub const Config = struct {
             c.owner_result_home = false;
             c.optional_result_home = false;
             c.narrow_result_place = false;
-            c.record_result_home = false;
             c.transport = false;
             c.loop_text = false;
         }
@@ -122,7 +116,7 @@ pub const Config = struct {
     }
 
     /// The release default: every pass, rule and switch.
-    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .narrow_result_place = true, .tagged_return_home = true, .record_result_home = true, .drop_spliced = true, .transport = true, .loop_text = true, .unroll = true };
+    pub const release: Config = .{ .passes = .full, .simplify = .{ .@"known-joins" = true, .@"branch-bools" = true }, .literal_switches = true, .select_reductions = true, .select_branch_bools = true, .lane_loads = true, .recursive_large = true, .called_once = true, .owner_result_home = true, .optional_result_home = true, .narrow_result_place = true, .tagged_return_home = true, .drop_spliced = true, .transport = true, .loop_text = true, .unroll = true };
 
     /// `KOVA_INTERNAL_OPT`: `off`, or names separated by commas: a pass, a
     /// rule or switch, or `simplify.<part>` to run simplify with only the
@@ -140,7 +134,6 @@ pub const Config = struct {
         c.optional_result_home = false;
         c.narrow_result_place = false;
         c.tagged_return_home = false;
-        c.record_result_home = false;
         c.drop_spliced = false;
         c.memory_all = false;
         c.transport = false;
@@ -179,8 +172,6 @@ pub const Config = struct {
                 c.narrow_result_place = true;
             } else if (std.mem.eql(u8, word, "tagged-return-home")) {
                 c.tagged_return_home = true;
-            } else if (std.mem.eql(u8, word, "record-result-home")) {
-                c.record_result_home = true;
             } else if (std.mem.eql(u8, word, "memory.all")) {
                 c.passes.insert(.memory);
                 c.memory_all = true;
@@ -232,7 +223,7 @@ pub const Driver = struct {
     config: Config,
     totals: std.EnumArray(Pass, Total) = .initFill(.{}),
 
-    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, switches: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, moved: u32 = 0, hoisted: Hoist.Counts = .{}, combined: CombineLoads.Counts = .{}, memory: Memory.Counts = .{}, tables: u32 = 0 };
+    const Total = struct { bodies: u32 = 0, edited: u32 = 0, ns: u64 = 0, simplify: Simplify.Counts = .{}, promote: Promote.Counts = .{}, graft: Inline.Counts = .{}, spec: Specialise.Counts = .{}, selects: u32 = 0, switches: u32 = 0, forwarded: u32 = 0, paths: SnapshotPaths.Counts = .{}, hoisted: Hoist.Counts = .{}, combined: CombineLoads.Counts = .{}, memory: Memory.Counts = .{}, tables: u32 = 0 };
 
     /// The index of the optimised body, including its graph, valid until
     /// `work` is reused. Suspended callers and their callees use separate work.
@@ -268,15 +259,12 @@ pub const Driver = struct {
                 .specialise => if (!interprocedural) continue,
                 .@"inline" => if (@TypeOf(resolver) == void) continue,
                 .@"promote-after-inline" => if (!spliced and !forwarded) continue,
-                .@"dead-writes" => if (!Memory.hasFill(current)) continue,
                 .@"simplify-after-promote" => if (!promoted and !spliced and !forwarded) continue,
                 .memory => if (!Memory.hasCandidate(current, d.config.memory_all)) continue,
                 .switches => if (!Switches.hasCandidate(current)) continue,
                 .select => if (index == null and !Select.hasCandidate(current, d.config.select_reductions)) continue,
                 // Copies a splice brings in were placed in their own body.
                 .@"forward-snapshots", .@"path-leaves" => if (!snapshots) continue,
-                // Which call lanes a callee keeps comes from the image.
-                .@"move-homes" => if (!interprocedural or !MoveHomes.hasCandidate(current)) continue,
                 .@"combine-loads" => if (!CombineLoads.hasCandidate(current)) continue,
                 .@"hoist-invariants" => if (!Hoist.hasCandidate(current)) continue,
                 // Whether the body returns through a hidden home comes from the image.
@@ -300,9 +288,7 @@ pub const Driver = struct {
                 .select => try Select.run(a, &index.?, d.config.select_reductions, d.config.select_branch_bools, &total.selects),
                 .@"forward-snapshots" => if (interprocedural) try ForwardSnapshots.run(a, &index.?, resolver, &total.forwarded) else unreachable,
                 .@"path-leaves" => if (interprocedural) try SnapshotPaths.run(a, &index.?, resolver, d.config.lane_loads, &total.paths) else unreachable,
-                .@"move-homes" => if (interprocedural) try MoveHomes.run(a, &index.?, resolver, &total.moved) else unreachable,
                 .@"hoist-invariants" => try Hoist.run(a, &index.?, &total.hoisted),
-                .@"dead-writes" => try Memory.deadWrites(a, &index.?, &total.memory),
                 .@"combine-loads" => try CombineLoads.run(a, &index.?, &total.combined),
                 .memory => if (interprocedural) try Memory.run(a, &index.?, resolver, d.config.memory_all, &total.memory) else try Memory.run(a, &index.?, {}, d.config.memory_all, &total.memory),
                 .@"lookup-table" => if (interprocedural) try LookupTable.run(a, &index.?, resolver.ownResultHome(), &total.tables) else unreachable,
@@ -313,12 +299,8 @@ pub const Driver = struct {
             total.bodies += 1;
             if (out) |graph| {
                 total.edited += 1;
-                // Placement and moves retain IDs and the input arena's operand lists.
-                // All other edits own their output in the next arena.
-                const shares_input = pass == .@"move-homes";
-                const dest = if (shares_input) next ^ 1 else next;
-                work.graphs[dest] = graph;
-                current = &work.graphs[dest];
+                work.graphs[next] = graph;
+                current = &work.graphs[next];
                 if (verify_each) {
                     index = try checker.verify(current, @tagName(pass));
                     unverified = null;
@@ -326,7 +308,7 @@ pub const Driver = struct {
                     unverified = pass;
                     index = null;
                 }
-                if (!shares_input) next +%= 1;
+                next +%= 1;
                 work.arenas[next].reset(Work.retain);
             }
             if (d.config.report) {
@@ -356,13 +338,12 @@ pub const Driver = struct {
                 .select => try w.print(", formed {d}", .{t.selects}),
                 .@"forward-snapshots" => try w.print(", forwarded {d}", .{t.forwarded}),
                 .@"path-leaves" => try w.print(", copies {d}, moved {d}, lanes {d}", .{ t.paths.copies, t.paths.moved, t.paths.lanes }),
-                .@"move-homes" => try w.print(", moved {d}", .{t.moved}),
                 .@"hoist-invariants" => inline for (@typeInfo(Hoist.Counts).@"struct".field_names) |f| {
                     try w.print(", {s} {d}", .{ f, @field(t.hoisted, f) });
                 },
                 .@"combine-loads" => try w.print(", words {d}, compares {d}", .{ t.combined.words, t.combined.compares }),
                 .@"lookup-table" => try w.print(", tables {d}", .{t.tables}),
-                .memory, .@"dead-writes" => inline for (@typeInfo(Memory.Counts).@"struct".field_names) |f| {
+                .memory => inline for (@typeInfo(Memory.Counts).@"struct".field_names) |f| {
                     try w.print(", {s} {d}", .{ f, @field(t.memory, f) });
                 },
                 .@"inline" => inline for (@typeInfo(Inline.Counts).@"struct".field_names) |f| {
@@ -378,7 +359,6 @@ pub const now = @import("../../host/clock.zig").monotonicNs;
 
 test {
     _ = Promote;
-    _ = MoveHomes;
     _ = Memory;
     _ = @import("specialise_test.zig");
     _ = @import("unroll.zig");
@@ -395,7 +375,7 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try c.parse("simplify.fold,simplify.dead");
     try std.testing.expect(c.simplify.fold and c.simplify.dead and !c.simplify.forward);
     try std.testing.expectError(error.UnknownPass, c.parse("simplify.nothing"));
-    try c.parse("simplify,promote,specialise,inline,switches,select,combine-loads,forward-snapshots,path-leaves,move-homes,hoist-invariants,memory,dead-writes,lookup-table");
+    try c.parse("simplify,promote,specialise,inline,switches,select,combine-loads,forward-snapshots,path-leaves,hoist-invariants,memory,lookup-table");
     try std.testing.expectEqual(std.EnumSet(Pass).full, c.passes);
     try std.testing.expect(!c.lane_loads and !c.owner_result_home and !c.memory_all);
     try c.parse("select.reductions");
@@ -417,8 +397,6 @@ test "KOVA_INTERNAL_OPT turns passes off or names them and simplify's parts" {
     try std.testing.expect(c.memory_all and c.passes.contains(.memory));
     try c.parse("optional-result-home");
     try std.testing.expect(c.optional_result_home and !c.owner_result_home);
-    try c.parse("record-result-home");
-    try std.testing.expect(c.record_result_home and !c.optional_result_home);
     try c.parse("unroll");
     try std.testing.expect(c.unroll and !c.on());
 }
