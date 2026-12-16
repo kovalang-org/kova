@@ -171,14 +171,41 @@ fn one(
     var constants = Map<String, checker::Constant>.new()
     var held = List<checker::HeldType>.new()
     var functions = Map<String, u32>.new()
+    var callees = Map<String, checker::Callee>.new()
+    // A function's slot follows the installed prefix's functions, in the
+    // order declaration collection recorded the package's signatures.
+    let prefix_functions: u32
+    if plan_inputs != null {
+        prefix_functions = plan_inputs.image.prefix_functions
+    } else {
+        prefix_functions = 0
+    }
     for d in file.decls {
         match d {
             ast::Decl.Func => {
                 if d.value.owner == null && !d.value.on_value {
-                    functions->put(
-                        src.spelling(d.value.name.spelling).clone(),
-                        src.line_col(d.value.name.start).line,
-                    )
+                    let fn_name: String = src.spelling(d.value.name.spelling)
+                    functions->put(fn_name.clone(), src.line_col(d.value.name.start).line)
+                    let at: ?usize = signature_at(decls, d.value.name.start)
+                    if at != null {
+                        let sig: seam::SignatureRow = decls.signatures[at]
+                        var types = checker::SignatureTypes{ ret: sig.result, .. }
+                        for k, param in sig.params {
+                            types.params->push(
+                                checker::ParamType{
+                                    name: param.name.clone(),
+                                    type: param.type,
+                                    writable: param.writable,
+                                    owned: param.owned,
+                                    start: d.value.params[k].name.start,
+                                },
+                            )
+                        }
+                        callees->put(
+                            fn_name.clone(),
+                            checker::Callee{ slot: prefix_functions + u32(at), types: own types },
+                        )
+                    }
                 }
             }
             ast::Decl.Const => {
@@ -277,6 +304,7 @@ fn one(
             constants: constants.clone(),
             empty_held_types: held.clone(),
             functions: functions.clone(),
+            callees: callees.clone(),
         }
         let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
             mut bodies,
@@ -435,8 +463,8 @@ fn (f: Checked).empty_plan() core::BodyPlan {
 }
 
 /// Lower each accepted body and compare its verified graph with its frame
-/// in `graphs.rows`. A body whose statements lowering does not take yet is
-/// skipped, and named. Returns how many frames differ or are unmatched,
+/// in `graphs.rows`. A body whose statements lowering does not take yet, or
+/// whose facts (a call's) are not sealed yet, is skipped, and named. Returns how many frames differ or are unmatched,
 /// on either side.
 fn graphs(
     bodies: checked::Bodies,
@@ -474,6 +502,7 @@ fn graphs(
     var equal: u32 = 0
     var differ: u32 = 0
     var unsupported = ""
+    var unsealed = ""
     // Lowered bodies without a recorded frame; recorded frames a body claims
     // whose rows are absent.
     var mine_unmatched: u32 = 0
@@ -485,6 +514,14 @@ fn graphs(
         match fate {
             Fate.Published => id = fate.body
             _ => continue
+        }
+        if bodies.body(id).facts == null {
+            // Checked, but its facts (a call's) are not sealed by this port yet.
+            if unsealed.len() != 0 {
+                unsealed->append(", ")
+            }
+            unsealed->append(f.name)
+            continue
         }
         let result: ?checked::Type = f.result
         var lanes = List<core::Lane>.new()
@@ -531,7 +568,7 @@ fn graphs(
         }
         let facts_id: ?checked::FactsId = bodies.body(id).facts
         if facts_id == null {
-            panic("an accepted body has no facts")
+            panic("an unsealed body was lowered")
         }
         let facts: checked::Template = (
             bodies
@@ -622,7 +659,7 @@ fn graphs(
         }
     }
     try stdout::print(
-        "${dir}: pre-opt graph frames: ${recorded} recorded, ${equal} equal, ${differ} differ, ${generated} skipped (generated), ${elsewhere} skipped (another package's), ${not_lowered} skipped (not lowered here; lowering of [${unsupported}] not ported), ${unmatched} unmatched; ${mine_unmatched} lowered bodies with no recorded frame\n",
+        "${dir}: pre-opt graph frames: ${recorded} recorded, ${equal} equal, ${differ} differ, ${generated} skipped (generated), ${elsewhere} skipped (another package's), ${not_lowered} skipped (not lowered here; lowering of [${unsupported}] not ported, facts of [${unsealed}] not sealed), ${unmatched} unmatched; ${mine_unmatched} lowered bodies with no recorded frame\n",
         io,
     )
     return differ + unmatched + mine_unmatched
@@ -895,9 +932,18 @@ fn scalar_lane(ty: checked::Type) core::Lane {
 }
 
 fn signature(decls: seam::Declarations, name_at: u32) ?seam::SignatureRow {
-    for sig in decls.signatures {
+    let at: ?usize = signature_at(decls, name_at)
+    if at == null {
+        return null
+    }
+    return decls.signatures[at].clone()
+}
+
+/// The position of the recorded signature declared at `name_at`.
+fn signature_at(decls: seam::Declarations, name_at: u32) ?usize {
+    for i, sig in decls.signatures {
         if sig.in_file && sig.file == 0 && sig.name_start == name_at {
-            return sig.clone()
+            return i
         }
     }
     return null

@@ -53,6 +53,8 @@ pub struct BodyInput {
     /// The file's functions by name, with the line each is declared on: a
     /// local can't take one's name.
     pub functions: Map<String, u32> = Map<String, u32>.new(),
+    /// The file's functions a body can call by name, by name.
+    pub callees: Map<String, Callee> = Map<String, Callee>.new(),
 }
 
 pub enum BodyOutcome {
@@ -90,6 +92,10 @@ struct LocalDecl {
     declared: ?LocalSpan = null,
     /// Written Go's way, `x := v`: the offset of the `:=`.
     short: ?u32 = null,
+    /// Its starting value as written, whose call a fix keeps.
+    value: ?ast::ExprRef = null,
+    /// The call the first assignment to it that runs one runs.
+    assigned_call: ?ast::ExprRef = null,
 }
 
 /// A block's statements so far: the pending rows from `base` up.
@@ -239,6 +245,10 @@ enum CheckFrame {
         end: u32,
         diagnostic: usize,
     },
+    /// A call waiting for its next argument's value.
+    Call {
+        call: PendingCall,
+    },
 }
 
 /// The largest frame, a scope, is about sixteen words.
@@ -261,6 +271,11 @@ pub struct BodyWorkspace {
     /// Statements of the open blocks, innermost last; a block's are published
     /// as one run when it closes.
     pending: work::Work<checked::Stmt>,
+    /// Arguments of the open calls, innermost last; a call's are published as
+    /// one item run when it ends.
+    args: work::Work<checked::ExprId>,
+    /// A checked call is in the body, whose facts this port doesn't seal yet.
+    unsealed: bool = false,
     /// The first local row of the body being checked.
     locals_base: u32 = 0,
     file: checked::Text = checked::EMPTY_TEXT,
@@ -279,6 +294,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
         frames: work::Work<CheckFrame>.new(),
         arms: work::Work<Arm>.new(),
         pending: work::Work<checked::Stmt>.new(),
+        args: work::Work<checked::ExprId>.new(),
         seal: SealWork.new(),
         ..
     }
@@ -298,7 +314,9 @@ fn (w: mut BodyWorkspace)->reset() {
     w.frames->reset(CHECK_FRAME_BYTES, CHECK_KEEP_BYTES)
     w.arms->reset(ARM_BYTES, CHECK_KEEP_BYTES)
     w.pending->reset(STMT_BYTES, CHECK_KEEP_BYTES)
+    w.args->reset(ARG_BYTES, CHECK_KEEP_BYTES)
     w.seal->reset()
+    w.unsealed = false
     w.failed = null
     w.unreached = false
     w.warnings.items->clear()
@@ -376,14 +394,15 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         mut diagnostics,
     )
     if walked.error != null {
-        w.frames->cut(0)
-        w.arms->cut(0)
-        w.pending->cut(0)
-        diagnostics.items->keep_first(first_diag)
-        out->rollback(mark)
+        w->abandon(mut out, mark, first_diag, mut diagnostics)
         return walked.error
     }
-    try w->warn_unused(source, mut diagnostics)
+    // A warning's fix this slice doesn't write leaves the body outside it.
+    let warned: !BodyError = w->warn_unused(source, file.arena, mut diagnostics)
+    if warned.error != null {
+        w->abandon(mut out, mark, first_diag, mut diagnostics)
+        return warned.error
+    }
     let locals: checked::Run<checked::Local> = out.locals_since(mark)
     let formals = u32(input.params.len())
     let erred: bool = diagnostics.items.len() != first_diag
@@ -392,7 +411,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     }
     let root: checked::Block = walked
     let facts: ?checked::FactsId
-    if erred {
+    if erred || w.unsealed {
         facts = null
     } else {
         facts = w.seal->body(mut out, root.stmts, locals, formals, input.result, input.fact_key)
@@ -408,6 +427,21 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         },
     )
     return BodyOutcome.Published{ body: body }
+}
+
+/// Leave the compilation and the diagnostics as they were before the body.
+fn (w: mut BodyWorkspace)->abandon(
+    out: mut checked::Bodies,
+    mark: checked::BodyMark,
+    first_diag: usize,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    w.frames->cut(0)
+    w.arms->cut(0)
+    w.pending->cut(0)
+    w.args->cut(0)
+    diagnostics.items->keep_first(first_diag)
+    out->rollback(mark)
 }
 
 fn (w: mut BodyWorkspace)->walk(
@@ -448,7 +482,7 @@ fn (w: mut BodyWorkspace)->walk(
         if value != null {
             let v: checked::ExprId = value
             value = null
-            try w->resume(mut out, source, base, input, frame, v, mut value, mut diagnostics)
+            try w->resume(mut out, source, arena, base, input, frame, v, mut value, mut diagnostics)
             continue
         }
         match frame {
@@ -554,6 +588,20 @@ fn (w: mut BodyWorkspace)->statement(
         ast::Stmt.Expr => {
             let node: ast::Expr = arena.expr(stmt.value)
             match node.kind {
+                ast::ExprKind.Call => {
+                    if names_no_function(node.kind.callee.text(source)) {
+                        return BodyError.OutsideSlice
+                    }
+                    try w->call_statement(
+                        mut out,
+                        source,
+                        arena,
+                        input,
+                        scope,
+                        stmt.value,
+                        mut diagnostics,
+                    )
+                }
                 ast::ExprKind.If => {
                     let written: ast::If = node.kind.value
                     let state = IfState{
@@ -608,6 +656,11 @@ fn (w: mut BodyWorkspace)->statement(
             let declared: ?checked::Type
             let written: ?ast::Name = l.type_name
             if written == null {
+                // A call doesn't show the type it gives, which the check then
+                // writes after the name: a rewrite this port doesn't make.
+                if l.name.text(source) != "_" && first_call(source, arena, value) != null {
+                    return BodyError.OutsideSlice
+                }
                 declared = null
             } else {
                 let ty: ?checked::Type = checked::Type.from_name(written.text(source))
@@ -692,6 +745,9 @@ fn (w: mut BodyWorkspace)->statement(
             if local.type != checked::ERR && !scalar(local.type) {
                 return BodyError.OutsideSlice
             }
+            if local.assigned_call == null {
+                w.decls[found].assigned_call = first_call(source, arena, a.value)
+            }
             w.frames->push(CheckFrame.Scope{ scope: scope })
             w.frames->push(
                 CheckFrame.Assign{
@@ -717,6 +773,7 @@ fn (w: mut BodyWorkspace)->statement(
 fn (w: mut BodyWorkspace)->resume(
     out: mut checked::Bodies,
     source: diag::Source,
+    arena: ast::Arena,
     base: usize,
     input: BodyInput,
     frame: CheckFrame,
@@ -753,6 +810,19 @@ fn (w: mut BodyWorkspace)->resume(
                     )
                 }
             }
+        }
+        CheckFrame.Call => {
+            try w->call_argument(
+                mut out,
+                source,
+                arena,
+                base,
+                input,
+                frame.call,
+                v,
+                mut value,
+                mut diagnostics,
+            )
         }
         CheckFrame.Ret => {
             // A `return` of a value that failed is left out of the tree.
@@ -803,6 +873,7 @@ fn (w: mut BodyWorkspace)->resume(
             let k: usize = w.decls.len() - 1
             w.decls[k].declared = LocalSpan{ start: l.start, end: pending.end }
             w.decls[k].short = pending.short
+            w.decls[k].value = l.value
             let local: checked::LocalId = w.decls[k].local
             w->append(base, checked::Stmt.Local{ local: local.index - w.locals_base, value: v })
         }
@@ -847,7 +918,22 @@ fn (w: mut BodyWorkspace)->resume(
             w->append(base, checked::Stmt.Assign{ assign: assign })
         }
         CheckFrame.Discard => {
-            // No value this slice checks runs a call to keep: the line goes.
+            // A call the value runs is kept; else the line goes.
+            let written: ?ast::ExprRef = frame.decl.value
+            if written == null {
+                panic("a `let _` without a value waited for one")
+            }
+            let kept: ?KeptCall = keep_call(source, arena, frame.decl.start, written)
+            if kept != null {
+                diagnostics.items[frame.diagnostic].fix = kept.fix.clone()
+                let edit: ?diag::Piece = kept.edit
+                if edit != null {
+                    diagnostics.items[frame.diagnostic].edit = List<diag::Piece>.from([
+                        edit.clone(),
+                    ])
+                }
+                return
+            }
             let piece: diag::Piece = remove_line(source, frame.decl.start, frame.end)
             diagnostics.items[frame.diagnostic].fix = "remove the line: the value is not kept"
             diagnostics.items[frame.diagnostic].edit = List<diag::Piece>.from([own piece])
@@ -1226,6 +1312,7 @@ fn missing_return(
 /// Code that can't be reached has had its own warning.
 fn (w: mut BodyWorkspace)->warn_unused(
     source: diag::Source,
+    arena: ast::Arena,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
     for i in 0..<w.decls.len() {
@@ -1298,14 +1385,47 @@ fn (w: mut BodyWorkspace)->warn_unused(
             continue
         }
         let declared: ?LocalSpan = l.declared
-        if l.writes > 0 {
-            // No value this slice checks runs a call, which the fix would keep.
+        // Any call its value or an assignment runs is kept.
+        let calls: String
+        let assigned: ?ast::ExprRef = l.assigned_call
+        if assigned != null {
+            let x: ast::Expr = arena.expr(assigned)
+            calls = ", keeping any call one runs on a line of its own, as `${source.text[usize(x.start)..<usize(x.end)]}`"
+        } else {
+            calls = ""
+        }
+        let value: ?ast::ExprRef = l.value
+        let kept: ?KeptCall
+        if declared != null && value != null {
+            kept = keep_call(source, arena, declared.start, value)
+        } else {
+            kept = null
+        }
+        if kept != null {
+            if l.writes > 0 {
+                w->warn(
+                    source,
+                    l.start,
+                    "unused-local",
+                    "`${name}` is assigned, but its value is never read",
+                    "${kept.fix}; then remove the assignments to it${calls}",
+                )
+            } else {
+                w->warn(source, l.start, "unused-local", "`${name}` is never read", kept.fix)
+                let edit: ?diag::Piece = kept.edit
+                if edit != null {
+                    w.warnings.items[w.warnings.items.len() - 1].edit = List<diag::Piece>.from([
+                        edit.clone(),
+                    ])
+                }
+            }
+        } else if l.writes > 0 {
             w->warn(
                 source,
                 l.start,
                 "unused-local",
                 "`${name}` is assigned, but its value is never read",
-                "remove it, and the assignments to it",
+                "remove it, and the assignments to it${calls}",
             )
         } else if declared != null {
             w->warn(source, l.start, "unused-local", "`${name}` is never read", "remove it")

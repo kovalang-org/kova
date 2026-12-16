@@ -197,11 +197,12 @@ fn (e: mut Enc)->maybe_loc(b: checked::Bodies, at: ?checked::Loc) {
 pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRow) Encoded {
     var e = Enc{ inline: work::Work<Inline>.new(), .. }
     let body: checked::Body = b.body(id)
-    let at: ?checked::FactsId = body.facts
-    if at == null {
-        panic("only a body with facts has a checked-image row")
+    if body.erred {
+        panic("an erred body has no checked-image row")
     }
-    let facts: checked::Facts = b.fact_rows().facts(at)
+    // A body the port checks but doesn't seal yet has its packet left to the
+    // recording: only that object's kind is compared.
+    let facts: ?checked::FactsId = body.facts
     // checked.Function, declaration fields first.
     e->flag(false)  // pack_flags
     e->flag(true)  // identity: an ordinary function of the anonymous package's root module
@@ -289,8 +290,20 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
             }
             Pending.Packet => {
                 name = PACKET
+                if facts == null {
+                    e.out.objects->push(
+                        Object{
+                            kind: checker::row_kind(name),
+                            start: start,
+                            end: start,
+                            opaque: true,
+                        },
+                    )
+                    i += 1
+                    continue
+                }
                 e->ref(Pending.Template)
-                let packet: checked::Facts = facts
+                let packet: checked::Facts = b.fact_rows().facts(facts)
                 e->word(packet.type_edits.count)
                 for edit in b.fact_rows().type_edit_rows(packet) {
                     e->word(edit.value)
@@ -311,7 +324,10 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
             }
             Pending.Template => {
                 name = TEMPLATE
-                e->template(b, facts)
+                if facts == null {
+                    panic("a template without its packet")
+                }
+                e->template(b, b.fact_rows().facts(facts))
             }
             Pending.Items => {
                 name = ITEMS
@@ -393,6 +409,10 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
             e->word(0)  // type_args
             e->flag(false)  // bind
         }
+        checked::Stmt.Call => {
+            e->byte(2)
+            e->call(b, stmt.call)
+        }
         checked::Stmt.Ret => {
             e->byte(4)
             let value: ?checked::ExprId = stmt.value
@@ -450,6 +470,10 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
             e->ref(Pending.Expr{ id: node.kind.rhs })
             e->loc(b, node.kind.loc)
         }
+        checked::ExprKind.Call => {
+            e->byte(36)
+            e->call(b, node.kind.call)
+        }
         checked::ExprKind.StructLit => {
             e->byte(42)
             e->ref(Pending.Items{ run: node.kind.fields })
@@ -480,6 +504,33 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
         e->flag(true)
         e->ref(Pending.Loc{ id: origin })
     }
+}
+
+/// A call of a function by its slot: no type arguments, and not through a
+/// function value.
+fn (e: mut Enc)->call(b: checked::Bodies, call: checked::Call) {
+    if call.type_args.count != 0 || call.through != null {
+        panic("a call outside this row writer")
+    }
+    e->word(call.func)
+    e->ref(Pending.Items{ run: call.args })
+    e->word(0)  // type_args
+    let at: ?checked::LocId = call.loc
+    if at == null {
+        e->flag(false)
+    } else {
+        e->flag(true)
+        e->ref(Pending.Loc{ id: at })
+    }
+    e->flag(false)  // through
+    let result: ?checked::Type = call.facts_result
+    if result == null {
+        e->flag(false)
+    } else {
+        e->flag(true)
+        e->wide(result.word())
+    }
+    e->flag(call.reversed)
 }
 
 fn mode_tag(m: checked::Mode) u8 {

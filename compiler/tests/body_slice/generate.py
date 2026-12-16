@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Write the slice's packages: an accepted/rejected pair with one wrapping operator per
-source line, and an accepted/rejected pair of bodies with locals, assignments and scopes."""
+source line, an accepted/rejected pair of bodies with locals, assignments and scopes, and
+an accepted/rejected pair of calls of the file's functions."""
 
 import argparse
 from pathlib import Path
@@ -180,6 +181,138 @@ fn main(io: std::Io) !std::IoError {
 
 
 
+CALLS_HEAD = """import std
+import std::stdout
+
+const STEP: u64 = 7
+
+fn add(a: u64, b: u64) u64 {
+    return a +% b
+}
+
+fn flag(on: bool) bool {
+    return on
+}
+
+fn ping(_: u64) {}
+
+fn seven() u64 {
+    return STEP
+}
+
+"""
+
+CALLS = CALLS_HEAD + """fn twice(x: u64) u64 {
+    return add(x, x)
+}
+
+fn nested(x: u64, y: u64) u64 {
+    let s: u64 = add(add(x, STEP), twice(y))
+    var t: u64 = add(s, 1)
+    t = add(t, seven())
+    t +%= twice(t)
+    return t -% add(s, (y))
+}
+
+fn lines(x: u64, on: bool) u64 {
+    ping(x)
+    twice(x)
+    seven()
+    if flag(on) {
+        ping(add(x, x))
+    } else if flag(true) {
+        return 0
+    }
+    return x
+}
+
+fn kept(x: u64) u64 {
+    let once: u64 = add(x, 1)
+    let within: u64 = x +% twice(x)
+    var changed: u64 = 0
+    changed = add(x, STEP)
+    return x
+}
+
+fn main(io: std::Io) !std::IoError {
+    try stdout::print("${twice(3)} ${nested(1, 2)} ${lines(4, true)} ${kept(5)}\\n", io)
+}
+"""
+
+CALLS_REJECTED = CALLS_HEAD + """fn few(x: u64) u64 {
+    return add(x)
+}
+
+fn many(x: u64) u64 {
+    return add(x, x, x)
+}
+
+fn none(x: u64) u64 {
+    return seven(x)
+}
+
+fn literal(x: u64) u64 {
+    return add(x, true)
+}
+
+fn convert(on: bool, x: u64) u64 {
+    return add((on), x)
+}
+
+fn compare(x: u64) bool {
+    return flag(x)
+}
+
+fn unnamed(on: bool) u64 {
+    ping(on)
+    return 0
+}
+
+fn nothing(x: u64) u64 {
+    return ping(x)
+}
+
+fn misspelled(x: u64) u64 {
+    return ad(x, x)
+}
+
+fn unknown(x: u64) u64 {
+    return zzz(x)
+}
+
+fn void_arg(x: u64) u64 {
+    return add(ping(x), x)
+}
+
+fn line(x: u64) u64 {
+    add(x)
+    return x
+}
+
+fn later(x: u64, on: bool) u64 {
+    let y: u64 = add(on, x +% x)
+    return add(y, flag(x))
+}
+
+fn spread(a_rather_long_first_value_name: u64, a_rather_long_flag_name: bool) u64 {
+    return add(
+        a_rather_long_first_value_name +% a_rather_long_first_value_name,
+        a_rather_long_flag_name,
+    )
+}
+
+fn discarded(x: u64) u64 {
+    let _ = add(x, 1)
+    let _ = x +% add(x, 1)
+    return x
+}
+
+fn main(io: std::Io) !std::IoError {
+    try stdout::print("${few(1)}\\n", io)
+}
+"""
+
+
 OPS = ('+% b', '-% b', '+% c', '-% c')
 
 
@@ -211,6 +344,10 @@ def main():
         parent = args.scratch / dirname
         parent.mkdir(parents=True, exist_ok=True)
         (parent / 'locals.kova').write_text(text, encoding='utf-8')
+    for dirname, text in (('calls', CALLS), ('calls-reject', CALLS_REJECTED)):
+        parent = args.scratch / dirname
+        parent.mkdir(parents=True, exist_ok=True)
+        (parent / 'calls.kova').write_text(text, encoding='utf-8')
 
 
 if __name__ == '__main__':
