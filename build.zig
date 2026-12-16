@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const verify_lowered = b.option(bool, "verify-lowered", "Run the additional Debug lowered-IR checks in any build") orelse false;
+    const checker_kernel = b.option(bool, "internal-checker-kernel", "Build the checker storage pilot recorder") orelse false;
 
     const kstash = b.option(std.Build.LazyPath, "kstash", "Override the vendored libkstash.a (kstash.h beside it)") orelse try bodyStoreArchive(b, target.result);
     const kova = b.addExecutable(.{
@@ -54,6 +55,7 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption([]const u8, "version", version);
     build_options.addOption(bool, "verify_lowered", verify_lowered);
     build_options.addOption(bool, "force_threaded_io", false);
+    build_options.addOption(bool, "checker_kernel", checker_kernel);
     kova.root_module.addOptions("build_options", build_options);
     const cache_options = b.addOptions();
     cache_options.addOption(bool, "body_store", kstash != null);
@@ -277,6 +279,7 @@ pub fn build(b: *std.Build) !void {
     threads_options.addOption([]const u8, "version", version);
     threads_options.addOption(bool, "verify_lowered", verify_lowered);
     threads_options.addOption(bool, "force_threaded_io", true);
+    threads_options.addOption(bool, "checker_kernel", false);
     for (kova.root_module.import_table.keys(), kova.root_module.import_table.values()) |name, m| {
         if (!std.mem.eql(u8, name, "build_options")) threads_module.addImport(name, m);
     }

@@ -14,6 +14,7 @@ const Header = @import("../c_header.zig").Header;
 const Table = @import("tables.zig").Table;
 const Types = @import("types.zig").Types;
 const TypeInfo = @import("types.zig").TypeInfo;
+const kernel = @import("kernel_trace.zig");
 
 /// Interning and spelling maps read through to the input and allocate only on
 /// insertion. Keys and values outlive the map buffers.
@@ -37,7 +38,15 @@ pub fn Overlay(comptime Map: type, comptime K: type, comptime V: type) type {
             return (Context{}).hash(key) % n;
         }
 
-        pub fn get(m: *const @This(), key: K) ?V {
+        pub const get = if (kernel.enabled and K == Types.Made) tracedGet else probe;
+
+        fn tracedGet(m: *const @This(), key: K) ?V {
+            const result = m.probe(key);
+            if (kernel.active) |trace| trace.noteGet(m, key, result);
+            return result;
+        }
+
+        fn probe(m: *const @This(), key: K) ?V {
             if (m.own.get(key)) |value| return value;
             if (m.closed) |rows| {
                 for (rows.get(bucket(key, rows.len)).*) |entry| {
@@ -45,11 +54,12 @@ pub fn Overlay(comptime Map: type, comptime K: type, comptime V: type) type {
                 }
                 return null;
             }
-            return if (m.parent) |p| p.get(key) else null;
+            return if (m.parent) |p| p.probe(key) else null;
         }
 
         pub fn put(m: *@This(), arena: Allocator, key: K, value: V) !void {
             try m.own.put(m.scratch orelse arena, key, value);
+            if (kernel.enabled and K == Types.Made) if (kernel.active) |trace| trace.notePut(m, key, value);
         }
 
         pub fn any(m: *const @This()) bool {
@@ -58,7 +68,12 @@ pub fn Overlay(comptime Map: type, comptime K: type, comptime V: type) type {
 
         fn publish(m: *const @This(), dest: *@This(), arena: Allocator) !void {
             var it = m.own.iterator();
-            while (it.next()) |e| try dest.put(arena, e.key_ptr.*, e.value_ptr.*);
+            while (it.next()) |e| {
+                // The transfer is not a second interning event.
+                if (kernel.enabled and K == Types.Made) {
+                    try dest.own.put(dest.scratch orelse arena, e.key_ptr.*, e.value_ptr.*);
+                } else try dest.put(arena, e.key_ptr.*, e.value_ptr.*);
+            }
         }
     };
 }
@@ -73,7 +88,7 @@ pub const Workspace = struct {
     list: std.ArrayList(TypeInfo) = .empty,
     repair: @import("typed_locals.zig").RepairSource = .{},
 
-    fn sync(w: *Workspace, base: *const Types) !void {
+    pub fn sync(w: *Workspace, base: *const Types) !void {
         const list = base.typeSlice().local;
         try w.list.appendSlice(w.allocator, list[w.list.items.len..]);
     }
@@ -129,7 +144,8 @@ pub const Job = struct {
     }
 
     /// Transfer a completed serial job before consuming its body or diagnostics.
-    pub fn publish(j: *Job, local: *Types, dest: *const Table) !void {
+    /// The storage replay stops after the row and interning transfer.
+    pub fn publish(j: *Job, local: *Types, dest: *const Table, comptime part: enum { all, kernel }) !void {
         const to = dest.list;
         std.debug.assert(to == local.input.? and to.job == null and to.typeSlice().len == j.prefix);
         const arena = to.arena;
@@ -138,6 +154,8 @@ pub const Job = struct {
         try to.list.appendSlice(to.listAllocator(), rows[j.prefix - local.frozen.len ..]);
         for (j.edits.items) |i| to.typeAt(i).* = local.typeAt(i).*;
         try local.made.publish(&to.made, arena);
+        if (kernel.enabled) if (kernel.active) |trace| trace.notePublish(j, local, to);
+        if (part == .kernel) return;
         try local.type_spellings.publish(&to.type_spellings, arena);
         try local.constant_spellings.publish(&to.constant_spellings, arena);
         try local.defaults.values.publish(&to.defaults.values, arena);
@@ -254,7 +272,7 @@ test "a discarded body cannot establish an instance's source location or claim a
     _ = try local.instance(1, &.{deep});
     // The trial must not suppress the real report at the generic declaration.
     try std.testing.expectEqualStrings("optional-depth", accepted.items.items[0].name);
-    try job.publish(&local, &table);
+    try job.publish(&local, &table, .all);
     try std.testing.expectEqual(&real, base.typeAt(large.namedIndex().?).seen.?.src);
     try std.testing.expectEqual(large, try base.array(1 << 50, .u8));
 }

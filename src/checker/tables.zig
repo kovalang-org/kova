@@ -2,6 +2,7 @@
 //! constants; C names.
 
 const std = @import("std");
+const kernel = @import("kernel_trace.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const c_header = @import("../c_header.zig");
@@ -532,6 +533,11 @@ pub const FileScope = struct {
         var found: ?u32 = null;
         for (f.binds, 0..) |b, m| if (b) |x| if (std.mem.eql(u8, x, name)) {
             if (found == null or f.imports[m].? < f.imports[found.?].?) found = @intCast(m);
+        };
+        if (kernel.enabled) if (kernel.active) |trace| {
+            const result = found orelse f.modules.find(name);
+            trace.noteScope(f, name, result);
+            return result;
         };
         return found orelse f.modules.find(name);
     }
@@ -1305,6 +1311,11 @@ pub const Table = struct {
     pub const Rejected = struct { owner: []const u8, name: []const u8 };
 
     pub fn find(t: *const Table, name: []const u8) ?u32 {
+        if (kernel.enabled) if (kernel.active) |trace| {
+            const result = t.by_name.get(name);
+            trace.noteSymbol(&t.by_name, name, result);
+            return result;
+        };
         return t.by_name.get(name);
     }
 

@@ -2780,6 +2780,12 @@ pub fn checkAndPublishBody(
     var local: Types = undefined;
     const view = try job.begin(table, &local, workspace, &type_diags);
     defer workspace.list = local.list;
+    const kernel = @import("kernel_trace.zig");
+    const recording = if (kernel.enabled) start: {
+        const trace = kernel.active orelse break :start null;
+        break :start if (trace.beginJob(&local.made)) trace else null;
+    } else null;
+    defer if (kernel.enabled) if (recording) |trace| trace.endJob();
     const live = table.list.diags;
     // A deferred body used one stream for both kinds of error; keep that order.
     const observation = try hashes.watch(if (root.test_) .{ .test_body = root.ordinal } else .{ .function = root.ordinal }, "check");
@@ -2787,7 +2793,7 @@ pub fn checkAndPublishBody(
     const result = checked: {
         defer if (observation) |watcher| watcher.end();
         const fresh = try checkBody(arena, scratch, facts_rows, if (diags == live) &type_diags else diags, warnings, file, &view, root, sig, params, test_io, source.stmts, end, start, close, source.header.test_decl, source.header);
-        try job.publish(&local, table);
+        try job.publish(&local, table, .all);
         try live.items.appendSlice(live.arena, type_diags.items.items);
         if (observation) |watcher| {
             if (diags.items.items.len > errors_before or warnings.items.items.len > warnings_before or type_diags.items.items.len != 0) try watcher.diagnosed();

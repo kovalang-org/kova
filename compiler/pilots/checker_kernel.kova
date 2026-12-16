@@ -1,0 +1,445 @@
+import std
+import std::fs
+import std::stderr
+
+fn hash_bytes(key: []u8) u32 {
+    return u32(String.over(key).hash() & u64(u32.MAX))
+}
+
+const NONE: u32 = u32.MAX
+const EMPTY: Span = Span{ at: 0, size: 0 }
+// Growth can reserve spare room; evict on the live high-water mark, before clear.
+const KEEP_BODY_ITEMS: usize = 4096
+
+struct Span {
+    at: u32,
+    size: u32,
+}
+
+fn (s: Span).read(bytes: []u8) []u8 in bytes {
+    let at: usize = usize(s.at)
+    return bytes[at..<(at + usize(s.size))]
+}
+
+struct Cursor {
+    at: usize,
+}
+
+fn (r: mut Cursor)->word(bytes: []u8) u64 {
+    let start: usize = r.at
+    r.at += 8
+    return u64.from_little_endian(bytes[start..<r.at])
+}
+
+fn (r: mut Cursor)->blob(bytes: []u8) Span {
+    let size: usize = usize(r->word(bytes))
+    let start: usize = r.at
+    r.at += (size + 7) & ~usize(7)
+    if r.at > bytes.len() {
+        panic("truncated checker kernel blob")
+    }
+    return Span{ at: u32(start), size: u32(size) }
+}
+
+// The key includes the tag, scalar discriminator, and packed type words or
+// borrowed byte runs, as applicable. The wire padding is always zero.
+fn (r: mut Cursor)->key(bytes: []u8) Span {
+    let start: usize = r.at
+    let tag: u64 = r->word(bytes)
+    match tag {
+        0, 2 => {
+            r->word(bytes)
+            r->blob(bytes)
+        }
+        1, 5 => r->word(bytes)
+        3, 4 => {}
+        6 => {
+            r->blob(bytes)
+            r->blob(bytes)
+        }
+        _ => panic("unknown checker type key")
+    }
+    return Span{ at: u32(start), size: u32(r.at - start) }
+}
+
+struct Entry {
+    key: Span,
+    value: u32,
+    next: u32,
+    hash: u32,
+}
+
+// Declaration/intern order is the entry list's order, never the index's.
+// The index carries only hashes and row IDs. A hash hit is not a key hit.
+struct Index {
+    heads: Map<u32, u32>,
+    entries: List<Entry>,
+}
+
+fn Index.new() Index {
+    return Index{ heads: Map<u32, u32>.new(), entries: List<Entry>.new() }
+}
+
+fn (index: Index).find(input: []u8, key: []u8, hash: u32) ?u32 {
+    var i: u32 = index.heads.get(hash) ?? NONE
+    for i != NONE {
+        let entry: Entry = index.entries[usize(i)]
+        if String.over(entry.key.read(input)) == String.over(key) {
+            return entry.value
+        }
+        i = entry.next
+    }
+    return null
+}
+
+fn (index: mut Index)->add(key: Span, hash: u32, value: u32) {
+    let next: u32 = index.heads.get(hash) ?? NONE
+    let id: u32 = u32(index.entries.len())
+    index.heads->put(hash, id)
+    index.entries->push(Entry{ key: key, value: value, next: next, hash: hash })
+}
+
+fn (index: mut Index)->reserve(n: usize) {
+    index.heads->reserve(n)
+    index.entries->reserve(n)
+}
+
+fn (index: mut Index)->reset() {
+    // Do not keep a large speculative/body index warm for short jobs.
+    if index.entries.len() > KEEP_BODY_ITEMS {
+        index.* = Index.new()
+    } else {
+        index.heads->clear()
+        index.entries->clear()
+    }
+}
+
+fn (r: mut Cursor)->names(bytes: []u8) Index {
+    var index = Index.new()
+    let count: usize = usize(r->word(bytes))
+    index->reserve(count)
+    for _ in 0..<count {
+        let span: Span = r->blob(bytes)
+        let value: u32 = u32(r->word(bytes))
+        index->add(span, hash_bytes(span.read(bytes)), value)
+    }
+    return index
+}
+
+fn (index: mut Index)->intern(pool: mut List<u8>, key: []u8, value: u32) {
+    let hash: u32 = hash_bytes(key)
+    let at: u32 = u32(pool.len())
+    pool->append(key)
+    index->add(Span{ at: at, size: u32(key.len()) }, hash, value)
+}
+
+struct Binding {
+    module: u32,
+    name: Span,
+    order: u32,
+}
+
+struct Scopes {
+    ids: Map<u32, Span>,
+    bindings: List<Binding>,
+    paths: Index,
+    names: Index,
+}
+
+fn (s: Scopes).lookup(bytes: []u8, id: u32, key: []u8) ?u32 {
+    let run: Span = s.ids.at(id)
+    let start: usize = usize(run.at)
+    var best: u32 = NONE
+    var seen: u32 = NONE
+    let binds: []Binding = s.bindings[start..<(start + usize(run.size))]
+    for b in binds {
+        if b.order < seen && String.over(b.name.read(bytes)) == String.over(key) {
+            best = b.module
+            seen = b.order
+        }
+    }
+    if best != NONE {
+        return best
+    }
+    let hash: u32 = hash_bytes(key)
+    let path: ?u32 = s.paths.find(bytes, key, hash)
+    if path != null {
+        return path
+    }
+    return s.names.find(bytes, key, hash)
+}
+
+fn (s: mut Scopes)->read_scope(r: mut Cursor, bytes: []u8) {
+    let id: u32 = u32(r->word(bytes))
+    r->word(bytes)
+    let used: usize = usize(r->word(bytes))
+    let first: usize = s.bindings.len()
+    s.bindings->reserve(used)
+    for _ in 0..<used {
+        let module: u32 = u32(r->word(bytes))
+        let order: u32 = u32(r->word(bytes))
+        let name: Span = r->blob(bytes)
+        s.bindings->push(Binding{ module: module, name: name, order: order })
+    }
+    s.ids->put(id, Span{ at: u32(first), size: u32(used) })
+}
+
+struct Row {
+    generic: u32,
+    start: u32,
+    name: Span,
+    args: Span,
+}
+
+const EMPTY_ROW: Row = Row{ generic: NONE, start: 0, name: EMPTY, args: EMPTY }
+
+fn (r: mut Cursor)->row(bytes: []u8) Row {
+    let generic: u32 = u32(r->word(bytes))
+    let start: u32 = u32(r->word(bytes))
+    let name: Span = r->blob(bytes)
+    let args: Span = r->blob(bytes)
+    return Row{ generic: generic, start: start, name: name, args: args }
+}
+
+fn word(out: mut List<u8>, x: u64) {
+    out->append(u64.to_little_endian(x))
+}
+
+fn blob(out: mut List<u8>, bytes: []u8) {
+    word(mut out, u64(bytes.len()))
+    out->append(bytes)
+    let pad: [7]u8 = [7]u8.filled(0)
+    out->append(pad[..<((0 -% bytes.len()) & 7)])
+}
+
+fn (row: Row).write(bytes: []u8, out: mut List<u8>) {
+    word(mut out, u64(row.generic))
+    word(mut out, u64(row.start))
+    blob(mut out, row.name.read(bytes))
+    blob(mut out, row.args.read(bytes))
+}
+
+struct State {
+    scopes: Scopes,
+    symbols: Index,
+    library_symbols: Index,
+    made: Index,
+    library_types: Index,
+    frozen_count: u64,
+    job: Index,
+    keys: List<u8>,
+    rows: List<Row>,
+    suffix: List<Row>,
+    edits: List<u32>,
+    row_bytes: u64,
+}
+
+fn State.new() State {
+    return State{
+        scopes: Scopes{
+            ids: Map<u32, Span>.new(),
+            bindings: List<Binding>.new(),
+            paths: Index.new(),
+            names: Index.new(),
+        },
+        symbols: Index.new(),
+        library_symbols: Index.new(),
+        made: Index.new(),
+        library_types: Index.new(),
+        frozen_count: 0,
+        job: Index.new(),
+        keys: List<u8>.new(),
+        rows: List<Row>.new(),
+        suffix: List<Row>.new(),
+        edits: List<u32>.new(),
+        row_bytes: 0,
+    }
+}
+
+fn (s: mut State)->read_lane(r: mut Cursor, bytes: []u8) {
+    s.frozen_count = r->word(bytes)
+    s.symbols = r->names(bytes)
+    s.library_symbols = r->names(bytes)
+    s.made = r->read_types(bytes, mut s.keys)
+    s.library_types = r->read_types(bytes, mut s.keys)
+    s.scopes.paths = r->names(bytes)
+    s.scopes.names = r->names(bytes)
+}
+
+fn (r: mut Cursor)->read_types(bytes: []u8, keys: mut List<u8>) Index {
+    var index = Index.new()
+    let count: usize = usize(r->word(bytes))
+    index->reserve(count)
+    for _ in 0..<count {
+        let key: Span = r->key(bytes)
+        let value: u32 = u32(r->word(bytes))
+        index->intern(mut keys, key.read(bytes), value)
+    }
+    return index
+}
+
+fn (s: mut State)->publish(r: mut Cursor, bytes: []u8, out: mut List<u8>) {
+    let prefix: usize = usize(r->word(bytes))
+    let added: usize = usize(r->word(bytes))
+    let edited: usize = usize(r->word(bytes))
+    s.rows->reserve(prefix + added - s.rows.len())
+    for _ in s.rows.len()..<prefix {
+        s.rows->push(EMPTY_ROW)
+    }
+    s.suffix->reserve(added)
+    for _ in 0..<added {
+        s.suffix->push(r->row(bytes))
+    }
+    let suffix: []Row = s.suffix
+    s.rows->append(suffix)
+    s.edits->reserve(edited)
+    for _ in 0..<edited {
+        let index: u32 = u32(r->word(bytes))
+        s.edits->push(index)
+        s.rows[usize(index)] = r->row(bytes)
+    }
+    // Rehome only the entries, not their keys or the published prefix.
+    for e in s.job.entries {
+        s.made->add(e.key, e.hash, e.value)
+    }
+    s.row_bytes += u64(added + edited) * 24
+    word(mut out, u64(s.rows.len()) + s.frozen_count)
+    for row in s.rows[prefix..] {
+        row.write(bytes, mut out)
+    }
+    for i in s.edits {
+        s.rows[usize(i)].write(bytes, mut out)
+    }
+}
+
+fn (s: mut State)->reset_body() {
+    s.job->reset()
+    if s.suffix.len() > KEEP_BODY_ITEMS {
+        s.suffix = List<Row>.new()
+    } else {
+        s.suffix->clear()
+    }
+    if s.edits.len() > KEEP_BODY_ITEMS {
+        s.edits = List<u32>.new()
+    } else {
+        s.edits->clear()
+    }
+}
+
+struct Counts {
+    row_bytes: u64,
+    key_bytes: u64,
+}
+
+fn replay(bytes: []u8, out: mut List<u8>) Counts {
+    var cursor = Cursor{ at: 8 }
+    var state = State.new()
+    var rows: u64 = 0
+    var keys: u64 = 0
+    for {
+        match cursor->word(bytes) {
+            1 => state->read_lane(mut cursor, bytes)
+            2 => state.scopes->read_scope(mut cursor, bytes)
+            3 => {
+                let id: u32 = u32(cursor->word(bytes))
+                let key: Span = cursor->blob(bytes)
+                word(mut out, u64(state.scopes.lookup(bytes, id, key.read(bytes)) ?? NONE))
+            }
+            4 => {
+                let span: Span = cursor->blob(bytes)
+                let key: []u8 = span.read(bytes)
+                let hash: u32 = hash_bytes(key)
+                let own_symbol: ?u32 = state.symbols.find(bytes, key, hash)
+                if own_symbol != null {
+                    word(mut out, u64(own_symbol))
+                } else {
+                    word(mut out, u64(state.library_symbols.find(bytes, key, hash) ?? NONE))
+                }
+            }
+            5 => {
+                let side: u64 = cursor->word(bytes)
+                let span: Span = cursor->key(bytes)
+                let key: []u8 = span.read(bytes)
+                let hash: u32 = hash_bytes(key)
+                var found: ?u32 = null
+                if side == 1 {
+                    found = state.job.find(state.keys, key, hash)
+                }
+                if found == null {
+                    found = state.made.find(state.keys, key, hash)
+                }
+                if found == null {
+                    found = state.library_types.find(state.keys, key, hash)
+                }
+                word(mut out, u64(found ?? NONE))
+            }
+            6 => {
+                let side: u64 = cursor->word(bytes)
+                let span: Span = cursor->key(bytes)
+                let value: u32 = u32(cursor->word(bytes))
+                if side == 0 {
+                    state.made->intern(mut state.keys, span.read(bytes), value)
+                } else {
+                    state.job->intern(mut state.keys, span.read(bytes), value)
+                }
+            }
+            7 => {}
+            8 => state->publish(mut cursor, bytes, mut out)
+            9 => state->reset_body()
+            10 => {
+                rows += state.row_bytes
+                keys += u64(state.keys.len())
+                state = State.new()
+            }
+            11 => {
+                if cursor.at != bytes.len() {
+                    panic("trailing checker kernel events")
+                }
+                return Counts{ row_bytes: rows, key_bytes: keys }
+            }
+            _ => panic("unknown checker kernel event")
+        }
+    }
+}
+
+fn main(args: []String, io: std::Io) u8 {
+    if args.len() != 2 && args.len() != 3 && args.len() != 4 {
+        stderr::print("usage: checker_kernel TRACE [REPETITIONS [counts]]\n", io)
+        return 2
+    }
+    let reps: usize
+    if args.len() >= 3 {
+        let n: ?usize = usize.parse(args[2])
+        if n == null || n == 0 {
+            return 2
+        }
+        reps = n
+    } else {
+        reps = 1
+    }
+    var file: fs::FileReader!std::IoError = fs::FileReader.open(args[1], io)
+    if file.error != null {
+        stderr::print("${args[1]}: ${file.error}\n", io)
+        return 2
+    }
+    let data: String!std::IoError = file->read_all(usize(u32.MAX), io)
+    if data.error != null || !data.starts_with("KCKERN01") {
+        stderr::print("cannot read checker kernel trace\n", io)
+        return 2
+    }
+    var out = List<u8>.new()
+    var counts = Counts{ row_bytes: 0, key_bytes: 0 }
+    for _ in 0..<reps {
+        out->clear()
+        counts = replay(data, mut out)
+    }
+    var dest = fs::FileWriter.stdout(io)
+    let result: !std::IoError = dest->write(out, io)
+    if result.error != null {
+        return 2
+    }
+    if args.len() == 4 {
+        stderr::print("key bytes ${counts.key_bytes}; row bytes ${counts.row_bytes}\n", io)
+    }
+    return 0
+}

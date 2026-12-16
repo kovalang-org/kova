@@ -175,6 +175,8 @@ test {
     _ = @import("checker/habits/simd.zig");
 }
 
+pub const kernel_replay = @import("checker/kernel_replay.zig");
+
 pub const Unit = struct {
     src: *const diag.Source,
     file: ast.File,
@@ -764,6 +766,12 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
     const table = &collected.table;
     const units = table.units;
     const files = table.list.files;
+    const kernel = @import("checker/kernel_trace.zig");
+    const recording = if (kernel.enabled) start: {
+        const trace = kernel.active orelse break :start null;
+        break :start if (producing == null and trace.begin(table, files)) trace else null;
+    } else null;
+    defer if (kernel.enabled) if (recording) |trace| trace.end();
     if (@import("checker/body_receipt.zig").active) |d| if (producing == null) {
         collected.table.receipt = try d.begin(table, units, options);
     };
