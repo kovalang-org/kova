@@ -1,5 +1,5 @@
-//! simplify: fold constants and identities, merge identical pure operations
-//! over the dominator tree, reuse loads along single-predecessor chains,
+//! simplify: fold constants and identities, reuse loads along
+//! single-predecessor chains, place reads of the hash seed,
 //! resolve constant branches, thread known join tests, forward empty jumps,
 //! merge single-predecessor blocks and delete dead operations, in one walk
 //! over the input and one rebuild.
@@ -29,7 +29,7 @@ pub const Counts = struct {
 /// Which rules run, for measuring them apart (`KOVA_INTERNAL_OPT`).
 pub const Parts = struct {
     fold: bool = true,
-    merge: bool = true,
+    @"hash-seed": bool = true,
     reuse: bool = true,
     branches: bool = true,
     bounds: bool = true,
@@ -49,14 +49,14 @@ const max_available = 32;
 
 /// The simplified graph in `a`, or null when no rule applies to `g`.
 pub fn run(a: A, g: *const G.Graph, ix: *Ix.Index, parts: Parts, counts: *Counts) A.Error!?G.Graph {
-    return runNamed(a, g, ix, parts, counts, .init("core", "body"));
+    return runNamed(a, g, ix, parts, counts, .init("core", "body"), false);
 }
 
-pub fn runNamed(a: A, g: *const G.Graph, ix: *Ix.Index, parts: Parts, counts: *Counts, name: Name) A.Error!?G.Graph {
+pub fn runNamed(a: A, g: *const G.Graph, ix: *Ix.Index, parts: Parts, counts: *Counts, name: Name, comptime splice_cleanup: bool) A.Error!?G.Graph {
     try ix.analyse(a);
     var s: Simplify = try .init(a, g, ix, parts);
     s.name = name;
-    try s.values();
+    try s.values(splice_cleanup);
     try s.placeSeed();
     try s.terminators();
     const lay = try Rebuild.layout(a, s.terms, parts.join);
@@ -85,26 +85,6 @@ const Root = struct {
         return r.offset <= size and bytes <= size - r.offset;
     }
 };
-
-const Key = struct {
-    tag: u8,
-    sub: u8,
-    ty: u16,
-    operands: [3]u32,
-
-    const Context = struct {
-        pub fn hash(_: Context, k: Key) u64 {
-            const head = @as(u64, k.tag) | @as(u64, k.sub) << 8 | @as(u64, k.ty) << 16 | @as(u64, k.operands[0]) << 32;
-            const tail = @as(u64, k.operands[1]) | @as(u64, k.operands[2]) << 32;
-            return std.hash.int(head ^ std.math.rotl(u64, tail, 29) *% 0x9e37_79b9_7f4a_7c15);
-        }
-
-        pub fn eql(_: Context, x: Key, y: Key) bool {
-            return std.meta.eql(x, y);
-        }
-    };
-};
-const Candidate = struct { value: G.Value, next: u32 };
 
 const Simplify = struct {
     a: A,
@@ -148,10 +128,6 @@ const Simplify = struct {
 
     /// The loads and stores known at the end of each block.
     available: [][]const Available,
-    table: std.HashMapUnmanaged(Key, u32, Key.Context, 80) = .empty,
-    candidates: std.ArrayList(Candidate) = .empty,
-    /// The first constant of each value and type.
-    constants: std.AutoHashMapUnmanaged(struct { bits: u64, ty: u16 }, G.Value) = .empty,
     /// The hash seed's reads, in reverse postorder.
     seeds: std.ArrayList(u32) = .empty,
     /// The reads that move out of their loops.
@@ -255,7 +231,8 @@ const Simplify = struct {
 
     // ---- values: folding, merging and load reuse ----
 
-    fn values(s: *Simplify) A.Error!void {
+    fn values(s: *Simplify, comptime splice_cleanup: bool) A.Error!void {
+        var splice_values: SpliceValues = .empty;
         var avail: std.ArrayList(Available) = try .initCapacity(s.a, max_available);
         for (s.ix.rpo) |b| {
             avail.clearRetainingCapacity();
@@ -279,6 +256,7 @@ const Simplify = struct {
                             }
                         }
                         try s.pure(b, i, r, op);
+                        if (splice_cleanup and s.acts[i] == .keep) try s.reuseAfterSplice(&splice_values, b, i, r, op);
                     },
                     .read => {
                         // A read of an input word the entry's read serves.
@@ -349,7 +327,7 @@ const Simplify = struct {
     /// the reads it serves.
     fn placeSeed(s: *Simplify) A.Error!void {
         const reads = s.seeds.items;
-        if (reads.len == 0 or !s.parts.merge) return;
+        if (reads.len == 0 or !s.parts.@"hash-seed") return;
         const ix = s.ix;
         var depth: []const u16 = &.{};
         if (std.mem.indexOfScalar(bool, ix.header, true) != null) {
@@ -558,7 +536,7 @@ const Simplify = struct {
     }
 
     fn pure(s: *Simplify, b: G.Block, i: usize, result: G.Value, op: G.Op) A.Error!void {
-        if (s.pinned[n(result)]) return s.enter(b, result, op);
+        if (s.pinned[n(result)]) return;
         const ty = s.g.ty(result);
         if (s.parts.fold) if (s.fold(op, ty)) |f| {
             s.counts.folded += 1;
@@ -588,51 +566,70 @@ const Simplify = struct {
             },
             else => {},
         };
-        if (!s.parts.merge) return;
-        if (op == .iconst or op == .fconst) {
-            // The first constant of its bits and type stands for every other in keys.
-            const gop = try s.constants.getOrPut(s.a, .{ .bits = if (op == .iconst) op.iconst else op.fconst, .ty = tyKey(ty) });
-            if (!gop.found_existing) gop.value_ptr.* = result;
-            return;
-        }
-        const key = keyOf(if (op == .arithmetic) try G.mapOp(op, Constants{ .s = s }, null) else op, ty) orelse return;
-        const gop = try s.table.getOrPut(s.a, key);
-        if (gop.found_existing) {
-            var c = gop.value_ptr.*;
-            var steps: usize = 0;
-            while (c != Ix.unset and steps < max_steps) : (steps += 1) {
-                const cand = s.candidates.items[c];
-                const at = s.ix.def(cand.value).?.block;
-                // One with its own constant only nearby: a value kept live
-                // across a call or a body costs more than the operation.
-                const near = op != .arithmetic or
-                    std.meta.eql((try G.mapOp(s.defOp(cand.value).?.*, s, null)).arithmetic.operands, op.arithmetic.operands) or
-                    s.callFreeFrom(cand.value, b, i);
-                if (s.ix.dominates(at, b) and near) {
-                    s.replace(i, result, cand.value);
-                    s.counts.merged += 1;
-                    return;
-                }
-                c = cand.next;
-            }
-        }
-        try s.candidates.append(s.a, .{ .value = result, .next = if (gop.found_existing) gop.value_ptr.* else Ix.unset });
-        gop.value_ptr.* = @intCast(s.candidates.items.len - 1);
     }
 
-    /// No call between `v`'s definition and instruction `i` of `b`, in its
-    /// own block or the one before, which immediately dominates `b`.
-    fn callFreeFrom(s: *const Simplify, v: G.Value, b: G.Block, i: usize) bool {
-        const at = s.ix.def(v).?;
-        const from = s.g.basic(at.block).start + at.order;
-        const here = s.g.basic(b);
-        const ranges: [2][2]usize = if (at.block == b)
-            .{ .{ from, i }, .{ 0, 0 } }
+    const SpliceKey = struct {
+        tag: std.meta.Tag(G.Op),
+        ty: G.Ty,
+        input: G.Value,
+        offset: u64 = 0,
+    };
+    const SpliceValues = std.AutoHashMapUnmanaged(SpliceKey, G.Value);
+
+    /// Development splices can repeat address calculations and conversions.
+    /// Remember one candidate per key; only scales compare literal bits.
+    fn reuseAfterSplice(s: *Simplify, table: *SpliceValues, b: G.Block, i: usize, result: G.Value, op: G.Op) A.Error!void {
+        var key: SpliceKey = .{ .tag = std.meta.activeTag(op), .ty = s.g.ty(result), .input = undefined };
+        switch (op) {
+            .ptr_add => |p| {
+                key.input = p[0];
+                key.offset = n(p[1]);
+            },
+            .convert => |v| key.input = v,
+            .numeric_convert => |c| {
+                if (c.checked_at != null) return;
+                key.input = c.value;
+            },
+            .arithmetic => |x| {
+                if (x.op != .mul or key.ty != .int or x.checked_at != null or x.overflow_at != null) return;
+                const left, const right = x.operands;
+                if (s.literal(right)) |bits| {
+                    key.input = left;
+                    key.offset = bits;
+                } else if (s.literal(left)) |bits| {
+                    key.input = right;
+                    key.offset = bits;
+                } else return;
+            },
+            else => return,
+        }
+        const entry = try table.getOrPut(s.a, key);
+        if (entry.found_existing and !s.pinned[n(result)]) {
+            const prior = entry.value_ptr.*;
+            const at = s.ix.def(prior).?;
+            if (s.ix.dominates(at.block, b) and (op != .arithmetic or s.callFree(at, b, i))) {
+                s.replace(i, result, prior);
+                s.counts.merged += 1;
+                return;
+            }
+        }
+        entry.value_ptr.* = result;
+    }
+
+    /// Only reuse a scale along a short stretch without calls. A fresh
+    /// multiply is cheaper than keeping its result live across a call.
+    fn callFree(s: *const Simplify, at: Ix.Def, b: G.Block, i: usize) bool {
+        const before = s.g.basic(at.block);
+        const from = before.start + at.order;
+        const insts = s.g.insts.items;
+        const spans: [2][]const G.Inst = if (at.block == b)
+            .{ insts[from..i], &.{} }
         else if (s.ix.idom[n(b)] == at.block and s.ix.preds(b).len == 1)
-            .{ .{ from, s.g.basic(at.block).start + s.g.basic(at.block).count }, .{ here.start, i } }
+            .{ insts[from .. before.start + before.count], insts[s.g.basic(b).start..i] }
         else
             return false;
-        for (ranges) |r| for (s.g.insts.items[r[0]..r[1]]) |row| if (G.effects(row.op) == .call) return false;
+        if (spans[0].len + spans[1].len > 64) return false;
+        for (spans) |span| for (span) |inst| if (G.effects(inst.op) == .call) return false;
         return true;
     }
 
@@ -679,74 +676,6 @@ const Simplify = struct {
             return Bounds.bears(c.ix, t, c.operands[0]);
         }
     };
-
-    /// Enter a pinned value as a candidate for later identical operations.
-    fn enter(s: *Simplify, b: G.Block, result: G.Value, op: G.Op) A.Error!void {
-        _ = b;
-        if (!s.parts.merge) return;
-        const key = keyOf(if (op == .arithmetic) try G.mapOp(op, Constants{ .s = s }, null) else op, s.g.ty(result)) orelse return;
-        const gop = try s.table.getOrPut(s.a, key);
-        try s.candidates.append(s.a, .{ .value = result, .next = if (gop.found_existing) gop.value_ptr.* else Ix.unset });
-        gop.value_ptr.* = @intCast(s.candidates.items.len - 1);
-    }
-
-    /// An operand as merging keys it: a constant as the first of its value,
-    /// so `x -% 1` twice, each with its own `1`, is one operation.
-    const Constants = struct {
-        s: *const Simplify,
-
-        pub fn value(c: Constants, v: G.Value) G.Value {
-            const op = c.s.defOp(v) orelse return v;
-            const bits = switch (op.*) {
-                .iconst, .fconst => |bits| bits,
-                else => return v,
-            };
-            return c.s.constants.get(.{ .bits = bits, .ty = tyKey(c.s.g.ty(v)) }) orelse v;
-        }
-
-        pub fn block(_: Constants, b: G.Block) G.Block {
-            return b;
-        }
-    };
-
-    /// Identical pure operations of one result type share a key. Constants
-    /// and addresses are not merged: selection folds them into their uses.
-    fn keyOf(op: G.Op, ty: G.Ty) ?Key {
-        const t = tyKey(ty);
-        return switch (op) {
-            .ptr_add => |p| .{ .tag = 1, .sub = 0, .ty = t, .operands = .{ n(p[0]), n(p[1]), 0 } },
-            .arithmetic => |x| blk: {
-                var a = n(x.operands[0]);
-                var b = n(x.operands[1]);
-                switch (x.op) {
-                    .add, .mul, .bit_and, .bit_or, .bit_xor => if (a > b) std.mem.swap(u32, &a, &b),
-                    else => {},
-                }
-                break :blk .{ .tag = 2, .sub = @backingInt(x.op), .ty = t, .operands = .{ a, b, 0 } };
-            },
-            .compare => |c| blk: {
-                var a = n(c.operands[0]);
-                var b = n(c.operands[1]);
-                if ((c.op == .eq or c.op == .ne) and a > b) std.mem.swap(u32, &a, &b);
-                break :blk .{ .tag = 3, .sub = @backingInt(c.op), .ty = t, .operands = .{ a, b, 0 } };
-            },
-            .convert => |v| .{ .tag = 4, .sub = 0, .ty = t, .operands = .{ n(v), 0, 0 } },
-            .numeric_convert => |c| .{ .tag = 5, .sub = 0, .ty = t, .operands = .{ n(c.value), 0, 0 } },
-            .bitcast => |v| .{ .tag = 6, .sub = 0, .ty = t, .operands = .{ n(v), 0, 0 } },
-            .select => |x| .{ .tag = 7, .sub = 0, .ty = t, .operands = .{ n(x.cond), n(x.yes), n(x.no) } },
-            else => null,
-        };
-    }
-
-    fn tyKey(ty: G.Ty) u16 {
-        return switch (ty) {
-            .bool_ => 1,
-            .ptr => 2,
-            .f32 => 3,
-            .f64 => 4,
-            .int => |i| 0x100 | @as(u16, i.bits) << 1 | @intFromBool(i.signed),
-        };
-    }
 
     // ---- folding ----
 
@@ -2216,28 +2145,53 @@ test "a non-fatal check on literals resolves; a fatal one stays" {
     try testing.expectEqual(@as(usize, 1), checks);
 }
 
-test "identical pure operations merge over the dominator tree, not across siblings" {
+test "operator splice cleanup reuses a dominating scale but not its sibling" {
     var f: Fixture = .init();
     defer f.deinit();
     var g = try f.graph(&.{ G.word, .bool_ }, G.word);
     const x: G.Value = @fromBackingInt(0);
-    const top = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ x, x } } });
+    _ = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ x, try word(&g, 3) } } });
     const yes = try g.block();
     const no = try g.block();
-    const join = try g.blockWith(&.{G.word});
     g.end(.{ .branch = .{ .cond = @fromBackingInt(1), .yes = yes, .no = no } });
     g.begin(yes);
-    const again = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ x, x } } });
-    const arm = try g.emit(G.word, .{ .arithmetic = .{ .op = .sub, .operands = .{ again, x } } });
-    try g.jumpWith(join, &.{arm});
+    const again = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ x, try word(&g, 3) } } });
+    const arm = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ x, try word(&g, 7) } } });
+    g.end(.{ .ret = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ again, arm } } }) });
     g.begin(no);
-    const other = try g.emit(G.word, .{ .arithmetic = .{ .op = .sub, .operands = .{ top, x } } });
-    try g.jumpWith(join, &.{other});
-    g.begin(join);
-    g.end(.{ .ret = g.param(join, 0) });
-    _ = (try f.simplified(&g)).?;
-    // `again` merges into `top`; the two subtractions sit in sibling arms.
-    try testing.expectEqual(@as(u32, 1), f.counts.merged);
+    g.end(.{ .ret = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = .{ x, try word(&g, 7) } } }) });
+
+    _ = try f.simplified(&g);
+    try testing.expectEqual(0, f.counts.merged);
+    const a = f.arena.allocator();
+    var fault: Ix.Fault = .{};
+    var ix = try Ix.build(a, &g, &fault);
+    const out = (try runNamed(a, &g, &ix, f.parts, &f.counts, .init("core", "body"), true)).?;
+    try verify.body(&out, &.{}, &.{}, 0, 0, 0);
+    try testing.expectEqual(1, f.counts.merged);
+}
+
+test "operator splice cleanup keeps a checked scale after an unchecked one" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    var g = try f.graph(&.{G.word}, G.word);
+    const operands: G.Pair = .{ @fromBackingInt(0), try word(&g, 3) };
+    const unchecked = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = operands } });
+    const at = try g.guard(.{ .fits = .{ .op = .mul, .operands = operands } }, .{ .file = "t.kova", .line = 1, .col = 1 });
+    const checked = try g.emit(G.word, .{ .arithmetic = .{ .op = .mul, .operands = operands, .checked_at = at } });
+    g.end(.{ .ret = try g.emit(G.word, .{ .arithmetic = .{ .op = .add, .operands = .{ unchecked, checked } } }) });
+
+    try verify.body(&g, &.{}, &.{}, 0, 0, 0);
+    const a = f.arena.allocator();
+    var fault: Ix.Fault = .{};
+    var ix = try Ix.build(a, &g, &fault);
+    const out = (try runNamed(a, &g, &ix, f.parts, &f.counts, .init("core", "body"), true)) orelse g;
+    try verify.body(&out, &.{}, &.{}, 0, 0, 0);
+    var checked_scales: usize = 0;
+    for (out.insts.items) |inst| {
+        if (inst.op == .arithmetic and inst.op.arithmetic.op == .mul and inst.op.arithmetic.checked_at != null) checked_scales += 1;
+    }
+    try testing.expectEqual(1, checked_scales);
 }
 
 test "a body with nothing to simplify is its own output" {

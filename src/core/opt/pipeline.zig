@@ -280,7 +280,8 @@ pub const Driver = struct {
                 index = try Ix.build(a, current, &fault);
             }
             const out = switch (pass) {
-                .simplify, .@"simplify-after-promote" => try Simplify.runNamed(a, current, &index.?, d.config.simplify, &total.simplify, checker.name),
+                .simplify => try Simplify.runNamed(a, current, &index.?, d.config.simplify, &total.simplify, checker.name, false),
+                .@"simplify-after-promote" => try Simplify.runNamed(a, current, &index.?, d.config.simplify, &total.simplify, checker.name, dev),
                 .promote, .@"promote-after-inline" => try Promote.run(a, current, &index.?, interprocedural, &total.promote),
                 .specialise => if (interprocedural) try Specialise.run(a, &index.?, resolver, &total.spec) else unreachable,
                 .@"inline" => if (dev) try Inline.operators(a, g.a, &index.?, resolver, &total.graft) else if (interprocedural) try Inline.run(a, g.a, current, &index.?, resolver, .{ .recursive = d.config.recursive_large and snapshots, .once = d.config.called_once }, &total.graft) else unreachable,

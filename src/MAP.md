@@ -258,7 +258,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`rebuild.zig`](core/opt/rebuild.zig) — Write a pass's output: a new graph from the input and the edits the pass decided on it.
 - [`select.zig`](core/opt/select.zig) — Form scalar selects from small private arms.
 - [`select_test.zig`](core/opt/select_test.zig) — Select formation fixtures inspect the graph; a correct result alone cannot distinguish branchless code from a diamond left unchanged.
-- [`simplify.zig`](core/opt/simplify.zig) — simplify: fold constants and identities, merge identical pure operations over the dominator tree, reuse loads along single-predecessor chains, resolve constant branches, thread known join tests, forward empty jumps, merge single-predecessor blocks and delete dead operations, in one walk over the input and one rebuild.
+- [`simplify.zig`](core/opt/simplify.zig) — simplify: fold constants and identities, reuse loads along single-predecessor chains, place reads of the hash seed, resolve constant branches, thread known join tests, forward empty jumps, merge single-predecessor blocks and delete dead operations, in one walk over the input and one rebuild.
 - [`snapshot_paths.zig`](core/opt/snapshot_paths.zig) — Path leaves: read a snapshot's lanes from its unchanged source, and copy only on the paths that need the copy.
 - [`specialise.zig`](core/opt/specialise.zig) — Release copies for known callback or continuation code, never for context.
 - [`specialise_test.zig`](core/opt/specialise_test.zig) — Structural checks for copy admission, recursive routing and late splices.
