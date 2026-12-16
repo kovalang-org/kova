@@ -1,0 +1,338 @@
+//! Running a child to its end with its output kept: the C compiler, the linker and `ar`, whose
+//! words `kova` reads, and a written test. The child is tracked (`Tracked`), so a caught
+//! signal reaches it and stops the work. Under a test deadline the test's whole tree is reaped:
+//! its leader, watched apart from its output (an orphan may hold a pipe open after the leader
+//! exits), and on Linux the orphans this process adopts as a subreaper, killed as the leader
+//! exits or its time runs out. macOS has no subreaper: a timed-out test's orphans are left to
+//! its process group. Runner-only choices (signals sent at output lines, a session of its own,
+//! a stopped observer, the head of the output, output into a file) stay with the case runner.
+
+import c
+import std
+
+/// How to run a child besides its words.
+pub struct RunOptions {
+    /// Its working directory; empty: this process's.
+    pub cwd: String = "",
+    /// Its environment's entries, replacing this process's; a tool's gets `LC_ALL=C` added
+    /// (`tool_env`).
+    pub env: ?List<String> = null,
+    /// A program `kova` built, or its test, which runs in this process's locale with the
+    /// environment given, else this process's; not a tool.
+    pub program: bool = false,
+    /// Its standard input; the null device by default.
+    pub stdin: Stream = Stream.Null,
+    /// A descriptor it gets besides its standard streams (`Lifeline.guard` on macOS).
+    pub inherit: ?i32 = null,
+    /// A test's deadline in seconds, past which its tree is ended: the test driver runs one test
+    /// at a time then.
+    pub test_timeout: ?u32 = null,
+}
+
+/// How a child ran: how it ended and all it wrote.
+pub struct RunResult {
+    pub term: Term,
+    pub stdout: List<u8>,
+    pub stderr: List<u8>,
+    /// Its deadline passed.
+    expired: bool = false,
+}
+
+pub enum RunError implements std::Error, std::Equality {
+    /// A caught signal stopped the work, before or while the child ran.
+    Interrupted,
+    /// A test's deadline passed and its tree was ended.
+    Timeout,
+    /// The child couldn't start or be waited for, or its output read: errno.
+    System {
+        errno: i32,
+    },
+    /// This process can't adopt orphans, which a test deadline needs.
+    CaseSubreaper,
+}
+
+/// `env` for a tool: `LC_ALL=C`, so what it says is in English, with ASCII quotes, whatever the
+/// machine's locale: kova reads what the C compiler, the linker and `ar` say, in those words,
+/// and what it shows of them unread is then English too, as its own words are. `LC_ALL`
+/// overrides `LANG` and each `LC_*`, and under `C` gettext ignores `LANGUAGE`. A name the
+/// entries repeat keeps its first place and its last value.
+pub fn tool_env(env: []String) List<String> {
+    var out = List<String>.new()
+    var names = List<String>.new()
+    for entry in env {
+        let cut: ?std::Cut = entry.cut("=")
+        let name: String
+        if cut != null {
+            name = cut.before.clone()
+        } else {
+            name = entry.clone()
+        }
+        let at: ?usize = names.index_of(name)
+        if name == "LC_ALL" {
+            continue
+        }
+        if at != null {
+            out[at] = entry.clone()
+        } else {
+            names->push(own name)
+            out->push(entry.clone())
+        }
+    }
+    out->push("LC_ALL=C")
+    return out
+}
+
+/// Runs `argv` to its end, its output read to its end, tracked. `RunError.Interrupted` where a
+/// signal was caught before or while it ran, so no more work starts; `Timeout` where a test
+/// deadline passed and its tree was ended.
+pub fn run(argv: []String, options: RunOptions) RunResult!RunError {
+    if check_interrupted().error != null {
+        return RunError.Interrupted
+    }
+    if options.test_timeout != null && !adopt_orphans() {
+        return RunError.CaseSubreaper
+    }
+    var how = Spawn{ cwd: options.cwd.clone(), stdin: options.stdin, .. }
+    if options.program {
+        how.env = options.env.clone()
+    } else if options.env != null {
+        how.env = tool_env(options.env)
+    } else {
+        how.env = tool_env(environment())
+    }
+    if options.inherit != null {
+        how.keep->push(options.inherit)
+    }
+    var streams = Streams{ out: try Pipe.open(), err: try Pipe.open() }
+    how.stdout = Stream.Fd{ fd: streams.out.write }
+    how.stderr = Stream.Fd{ fd: streams.err.write }
+    let started: Child!SystemError = Child.start(argv, how)
+    if started.error != null {
+        return RunError.System{ errno: started.error.errno }
+    }
+    var child: Child = own started
+    // The child holds the write ends now; this process's close, so the reads end with it.
+    streams.out->close_write()
+    streams.err->close_write()
+    var result: RunResult = try streams->watched(child.id(), options.test_timeout)
+    let ended: Term!SystemError = child->wait()
+    if ended.error != null {
+        return RunError.System{ errno: ended.error.errno }
+    }
+    result.term = ended
+    if check_interrupted().error != null {
+        return RunError.Interrupted
+    }
+    if result.expired {
+        return RunError.Timeout
+    }
+    return result
+}
+
+/// A child's standard output and error.
+struct Streams {
+    out: Pipe,
+    err: Pipe,
+}
+
+/// The child's output, read while it is tracked and its deadline watched.
+fn (s: mut Streams)->watched(pid: i32, seconds: ?u32) RunResult!RunError {
+    var result = RunResult{ term: Term.Unknown, stdout: List<u8>.new(), stderr: List<u8>.new(), .. }
+    let tracked = Tracked.of(pid, false)
+    var watch: Watch = try Watch.start(pid, seconds)
+    try s->drain(mut watch, mut result)
+    result.expired = watch.expired
+    (own tracked).untrack()
+    return result
+}
+
+#c(never_blocks)
+fn adopt_orphans() bool {
+    return c::kova_host_subreaper()
+}
+
+/// A close-on-exec pipe whose ends close with it.
+struct Pipe implements std::Cleanup {
+    read: i32,
+    write: i32,
+}
+
+#c(never_blocks)
+fn Pipe.open() Pipe!RunError {
+    var fds: [2]i32 = [-1, -1]
+    let err: i32 = c::kova_host_pipe(mut fds, 2)
+    if err != 0 {
+        return RunError.System{ errno: err }
+    }
+    return Pipe{ read: fds[0], write: fds[1] }
+}
+
+#c(never_blocks)
+fn (p: mut Pipe)->close_write() {
+    if p.write != -1 {
+        c::kova_host_close(p.write)
+        p.write = -1
+    }
+}
+
+#c(never_blocks)
+fn (p: mut Pipe)->close_read() {
+    if p.read != -1 {
+        c::kova_host_close(p.read)
+        p.read = -1
+    }
+}
+
+#c(never_blocks)
+fn (p: mut Pipe)->cleanup() {
+    p->close_read()
+    p->close_write()
+}
+
+/// A test's leader, watched for its exit apart from its output, until its deadline: a pidfd
+/// on Linux, a kqueue on macOS. It leaves the leader waitable, to pin its pid while its tree is
+/// reaped and keep its status for the wait.
+struct Watch implements std::Cleanup {
+    pid: i32,
+    fd: i32,
+    deadline_ms: i64,
+    /// Watching still: neither the exit nor the deadline has come.
+    active: bool,
+    expired: bool,
+}
+
+#c(never_blocks)
+fn Watch.start(pid: i32, seconds: ?u32) Watch!RunError {
+    if seconds == null {
+        return Watch{ pid: pid, fd: -1, deadline_ms: 0, active: false, expired: false }
+    }
+    let deadline: i64 = c::kova_host_now_ms() + i64(seconds) * 1000
+    let fd: i32 = c::kova_host_exit_watch(pid)
+    if fd == -2 {
+        kill_tree(pid)
+        return RunError.System{ errno: 0 }
+    }
+    var watch = Watch{ pid: pid, fd: fd, deadline_ms: deadline, active: true, expired: false }
+    if fd == -1 {
+        // It has exited already.
+        watch->exited()
+    }
+    return watch
+}
+
+#c(never_blocks)
+fn (w: mut Watch)->cleanup() {
+    if w.fd >= 0 {
+        c::kova_host_close(w.fd)
+    }
+}
+
+/// The leader exited by its deadline: the orphans it left go.
+fn (w: mut Watch)->exited() {
+    w.active = false
+    reap_adopted(w.pid)
+}
+
+/// The deadline passed: the leader and its tree go.
+fn (w: mut Watch)->expire() {
+    w.active = false
+    w.expired = true
+    kill_tree(w.pid)
+}
+
+/// Kills the leader, waits for its exit without reaping it, and reaps the orphans adopted.
+#c(blocks)
+fn kill_tree(pid: i32) {
+    c::kova_host_kill(pid, c::kova_host_signal_number(0))
+    c::kova_host_wait_exited(pid)
+    reap_adopted(pid)
+}
+
+/// Linux gives a subreaper's orphans to its main thread, whichever thread started the leader.
+/// Each scan is a snapshot taken before reaping; the next sees their adoptees.
+#c(blocks)
+fn reap_adopted(leader: i32) {
+    var pids = List<i32>.filled(64, 0)
+    for {
+        var count: i64 = c::kova_host_adopted(leader, mut pids, pids.len())
+        if count > i64(pids.len()) {
+            pids = List<i32>.filled(usize(count), 0)
+            count = c::kova_host_adopted(leader, mut pids, pids.len())
+        }
+        if count <= 0 {
+            return
+        }
+        for pid in pids[0..<usize(count)] {
+            c::kova_host_kill(pid, c::kova_host_signal_number(0))
+            var status: i32 = 0
+            c::kova_host_wait(pid, mut status)
+        }
+    }
+}
+
+/// Reads both pipes to their ends, and watches the leader meanwhile.
+#c(blocks)
+fn (s: mut Streams)->drain(watch: mut Watch, result: mut RunResult) !RunError {
+    var buffer = List<u8>.filled(65536, 0)
+    for s.out.read != -1 || s.err.read != -1 || watch.active {
+        var fds = List<i32>.new()
+        if s.out.read != -1 {
+            fds->push(s.out.read)
+        }
+        if s.err.read != -1 {
+            fds->push(s.err.read)
+        }
+        let timeout: i32
+        let watch_fd: i32
+        if watch.active {
+            let left: i64 = watch.deadline_ms - c::kova_host_now_ms()
+            if left <= 0 {
+                watch->expire()
+                continue
+            }
+            watch_fd = watch.fd
+            timeout = i32(math_min(left, 1 << 30))
+        } else {
+            watch_fd = -1
+            timeout = -1
+        }
+        let ready: i64 = c::kova_host_ready(fds, fds.len(), watch_fd, timeout)
+        if ready < 0 {
+            return RunError.System{ errno: i32(-ready) }
+        }
+        if ready == 0 {
+            continue
+        }
+        if ((ready >> 31) & 1) != 0 {
+            watch->exited()
+        }
+        // Bit 0 is the first descriptor given, the output's while it is open.
+        let err_bit: i64 = 1 << i64(s.out.read != -1)
+        if s.out.read != -1 && (ready & 1) != 0 {
+            try s.out->read_some(mut buffer, mut result.stdout)
+        }
+        if s.err.read != -1 && (ready & err_bit) != 0 {
+            try s.err->read_some(mut buffer, mut result.stderr)
+        }
+    }
+}
+
+fn math_min(a: i64, b: i64) i64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+#c(blocks)
+fn (p: mut Pipe)->read_some(buffer: mut List<u8>, into: mut List<u8>) !RunError {
+    let n: i64 = c::kova_host_read(p.read, mut buffer, buffer.len())
+    if n < 0 {
+        return RunError.System{ errno: i32(-n) }
+    }
+    if n == 0 {
+        p->close_read()
+        return
+    }
+    into->append(buffer[0..<usize(n)])
+}

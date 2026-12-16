@@ -1,0 +1,125 @@
+//! What `kova` does as it starts, before its command: the helpers it runs itself as, each named
+//! by its first argument, never reach the command line's parser, the compiler's caches or its
+//! workers (`helper`); a command then starts with its process set up (`start`). The launch
+//! state a command that starts programs needs was taken before the runtime started
+//! (`host::LaunchState.taken`).
+
+import kova_selfhost::host
+import kova_selfhost::hosted
+
+/// What a helper run did not do, for a status: it ends the process itself where it succeeds.
+/// Null where `args` names no helper, and the command line is the CLI's.
+pub fn helper(args: []String) ?u8 {
+    if args.len() < 2 {
+        return null
+    }
+    let command: String = args[1]
+    if command == host::GUARD_FLAG {
+        host::guard_main(args)
+        return 125
+    }
+    if command == hosted::HELPER_FLAG {
+        return hosted::helper_main(args)
+    }
+    if command == host::QEMU_FLAG && host::runs_on_linux() {
+        return reported(exec_qemu(args))
+    }
+    if command == host::FILE_FLAG {
+        return reported(exec_file(args))
+    }
+    return null
+}
+
+/// A helper that failed before it could say why itself: `error: <name>`, status 1.
+fn reported(name: String) u8 {
+    host::write_stderr("error: ${name}\n")
+    return 1
+}
+
+/// A written file's start: `kova --internal-exec-file <launch state> <lifeline or -> <path>
+/// <argv...>` holds the lifeline, restores the launch state and executes the file. A failure
+/// after the command line was read is fatal; one before, the name returned.
+fn exec_file(args: []String) String {
+    if args.len() < 6 {
+        return host::LaunchError.State.name()
+    }
+    if args[3] != "-" {
+        let line: host::Lifeline!host::LifelineError = host::Lifeline.parse(args[3])
+        if line.error != null {
+            return line.error.name()
+        }
+        let held: !host::LifelineError = line.hold_closed()
+        if held.error != null {
+            host::fatal("could not tie `${args[4]}` to kova: ${held.error.name()}")
+        }
+    }
+    let state: host::LaunchState!host::LaunchError = host::LaunchState.parse(args[2])
+    if state.error != null {
+        return state.error.name()
+    }
+    let restored: !host::LaunchError = state.restore(null)
+    if restored.error != null {
+        return restored.error.name()
+    }
+    let err: i32 = host::exec(args[4], args[5..])
+    host::fatal("could not execute `${args[4]}`: ${host::errno_name(err)}")
+    return ""
+}
+
+/// qemu-user, `args[2..]`, found on the `PATH` as a spawn finds it, unable to change its core
+/// size limit: as a program crashes it lowers its own to 0, which would pipe its core to
+/// systemd-coredump past the 1 byte that skips it.
+fn exec_qemu(args: []String) String {
+    if args.len() < 3 {
+        return host::LaunchError.State.name()
+    }
+    host::limit_core_changes()
+    let name: String = args[2]
+    let argv: []String = args[2..]
+    var err: i32 = host::errno_code(0)
+    if name.contains("/") {
+        err = host::exec(name, argv)
+    } else {
+        let entries: List<String> = host::environment()
+        let path: String = host::env_value(entries, "PATH") ?? "/usr/local/bin:/bin:/usr/bin"
+        let denied: i32 = host::errno_code(1)
+        for dir in path.split(":") {
+            if dir == "" {
+                continue
+            }
+            let e: i32 = host::exec("${dir}/${name}", argv)
+            if e == denied {
+                err = denied
+            } else if e == host::errno_code(0) || e == host::errno_code(2) {
+                if err != denied {
+                    err = e
+                }
+            } else {
+                err = e
+                break
+            }
+        }
+    }
+    host::fatal("could not execute `${name}`: ${host::errno_name(err)}")
+    return ""
+}
+
+/// What a command starts with: the launch state of one that starts programs (`run`, `test`),
+/// and the environment its programs get, without the recorder controls.
+pub struct Started {
+    pub launch: ?host::LaunchState,
+    pub program_env: List<String>,
+}
+
+/// Sets the process up for a command: its malloc thresholds pinned, its open-file limit as it
+/// started, its launch state read. A launch state that couldn't be taken fails the command with
+/// its name.
+pub fn start() Started!host::LaunchError {
+    host::pin_malloc_thresholds()
+    host::restore_open_files()
+    let launch: ?host::LaunchState = try host::LaunchState.taken()
+    if launch != null {
+        return Started{ launch: own launch, program_env: host::program_env() }
+    }
+    return Started{ launch: null, program_env: host::environment() }
+}

@@ -1,0 +1,154 @@
+// What the compiler's process does with the operating system that Kova code can't say: the
+// launch state taken before the runtime starts, signal dispositions, descriptors, exec and
+// spawn, and the parent-death tie. Each call is one system step; what to do with it is decided
+// in `host/*.kova`.
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// The launch state, taken by a constructor before the runtime starts (`host/host.c`): -1 where
+// this process took none (not a command that starts programs), else 0, or an error, 1 for
+// `LaunchState` and 2 for `LaunchFd`.
+int32_t kova_host_launch_status(void);
+// Bit i: signal i of `kova_host_signal_name`'s three was ignored as the process started.
+uint8_t kova_host_launch_mask(void);
+// Bit i: standard stream i was closed as the process started; its slot holds `/dev/null` now.
+uint8_t kova_host_launch_unopened(void);
+// The inherited descriptors that stay open across exec, ascending.
+size_t kova_host_launch_fd_count(void);
+int32_t kova_host_launch_fd(size_t i);
+// This executable, as a helper runs it, into `out`; its length, `out_len` or more where it didn't fit.
+size_t kova_host_self(uint8_t *out, size_t out_len);
+
+// Puts back the open-file soft limit this process started with, which the runtime raises on
+// macOS: what it starts inherits it.
+void kova_host_restore_open_files(void);
+
+// The three signals the launch state keeps: 0 SIGPIPE, 1 SIGIO, 2 SIGCHLD.
+void kova_host_set_launch_signal(int32_t which, bool ignored);
+
+// Descriptors: F_GETFD's flags, -1 where `fd` isn't open; whether close-on-exec is set.
+int32_t kova_host_fd_flags(int32_t fd);
+bool kova_host_cloexec(int32_t flags);
+void kova_host_close(int32_t fd);
+// close_range(first, last), `last` -1 for every one after: 0, 1 where the system has none or
+// refuses it, 2 another failure.
+int32_t kova_host_close_range(int32_t first, int32_t last);
+// This process's open descriptors, from its descriptor directory, without the directory's own:
+// how many there are, the first `out_len` of them in `out`; -1 where the directory can't be read.
+int64_t kova_host_open_fds(int32_t *out, size_t out_len);
+
+// Executes `words[0]` with the rest as its arguments and this process's environment: the
+// words NUL-separated, `count` of them. Returns errno.
+int32_t kova_host_exec(const uint8_t *words, size_t words_len, size_t count);
+// errno's name as Zig's `E` spells it ("NOENT"), into `out`; its length.
+size_t kova_host_errno_name(int32_t err, uint8_t *out, size_t out_len);
+// errno's value: 0 ENOENT, 1 EACCES, 2 ENOTDIR.
+int32_t kova_host_errno_code(int32_t which);
+// Writes `text` to standard error with `write` alone.
+void kova_host_write_stderr(const uint8_t *text, size_t text_len);
+_Noreturn void kova_host_exit(int32_t status);
+
+// Whether this is Linux.
+bool kova_host_linux(void);
+// This process's id.
+int32_t kova_host_pid(void);
+// Holds a lifeline to `parent`: 0, 1 where the tie can't be made, 2 where `parent` is gone.
+// `guard` is macOS's guard pipe, closed after unless `keep_open`.
+int32_t kova_host_hold(int32_t parent, int32_t guard, bool keep_open);
+// macOS: the write end of this process's guard pipe, its guard started by the first call; -1
+// where it can't start. -1 elsewhere, where no guard is needed.
+int32_t kova_host_guard(void);
+// The guard's whole life (macOS); elsewhere it exits with 125.
+_Noreturn void kova_host_guard_main(int32_t parent, int32_t pipe);
+// Linux: a filter that fails setting RLIMIT_CORE, before qemu-user is executed.
+void kova_host_core_limit_filter(void);
+// The process environment: its entry count, entry `i` into `out` (its length).
+size_t kova_host_environ_count(void);
+size_t kova_host_environ_entry(size_t i, uint8_t *out, size_t out_len);
+
+// Spawns `words[0]`, found on the PATH where it has no `/`, with the words as its argv (NUL-
+// separated, `count`), `env` its environment (`env_count` entries; -1: this process's), in
+// `cwd` (empty: this one's). `stdio[i]` for standard stream i: -1 inherit, -2 closed, -3 the
+// null device, else that descriptor. `keep` descriptors stay open in it at their numbers;
+// `group`: it leads a process group of its own. It starts with the signal mask this process
+// started with. The child's pid in `pid`; returns errno.
+int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
+                        int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
+                        const int32_t *keep, size_t keep_len, bool group, int32_t *pid);
+// Waits for child `pid` and reaps it: its status in `status` (the system's word); errno.
+int32_t kova_host_wait(int32_t pid, int32_t *status);
+// Waits for child `pid` to exit without reaping it; errno.
+int32_t kova_host_wait_exited(int32_t pid);
+// A wait status read: 0 exited (`*value` the code), 1 signalled, 2 stopped (`*value` the signal), 3 other.
+int32_t kova_host_status_kind(int32_t status, int32_t *value);
+// kill(pid, sig): errno, 0 for none.
+int32_t kova_host_kill(int32_t pid, int32_t sig);
+// Signal numbers: 0 KILL, 1 TERM, 2 INT, 3 QUIT, 4 HUP, 5 PIPE, 6 SEGV, 7 BUS, 8 ILL, 9 FPE, 10 ABRT.
+int32_t kova_host_signal_number(int32_t which);
+// A close-on-exec pipe: its read end in fds[0]; errno.
+int32_t kova_host_pipe(int32_t *fds, size_t fds_len);
+// read(2): bytes read, 0 at end of file, -errno.
+int64_t kova_host_read(int32_t fd, uint8_t *out, size_t out_len);
+// Waits up to `timeout_ms` (-1: no limit) for one of `fds` to be readable or closed, or for
+// `exit_watch`'s child to exit (-1: none): bit i of the result for fds[i], bit 31 for the exit;
+// 0 at the timeout; -errno.
+int64_t kova_host_ready(const int32_t *fds, size_t fds_len, int32_t exit_watch, int32_t timeout_ms);
+// A descriptor that becomes ready as child `pid` exits, without reaping it: a pidfd on Linux, a
+// kqueue on macOS; -1 where it has exited already, -2 where none could be made.
+int32_t kova_host_exit_watch(int32_t pid);
+// Linux: this process adopts its descendants' orphans; false where it can't.
+bool kova_host_subreaper(void);
+// Milliseconds on the monotonic clock.
+int64_t kova_host_now_ms(void);
+
+// The signal scope: INT, QUIT, TERM and HUP, where not ignored, caught and forwarded to the
+// children tracked; `scope_end` restores them and gives the first caught (0 for none).
+void kova_host_scope_begin(void);
+int32_t kova_host_scope_end(void);
+// Tracks child `pid` (a group leader where `group`); its slot, -1 where all are taken.
+int32_t kova_host_track(int32_t pid, bool group);
+void kova_host_untrack(int32_t slot);
+// Whether a caught signal is pending.
+bool kova_host_interrupted(void);
+// Forgets the caught signal, ignoring the caught signals until the scope ends.
+void kova_host_forget(void);
+// raise(sig), as its disposition is.
+void kova_host_raise(int32_t sig);
+// Ends this process by `sig`, its default action restored.
+void kova_host_raise_default(int32_t sig);
+
+// The hosted helper's files. Linux: sealed memory files, the image's seals all four, the
+// report's all but the write seal and one byte long; macOS: unlinked files, the report 16 bytes.
+// Whether `fd` is a valid report.
+bool kova_host_report_valid(int32_t fd);
+// Maps the report shared and writable, then closes `fd`; false where it can't be mapped.
+bool kova_host_report_map(int32_t fd);
+// Writes the report's setup byte.
+void kova_host_report_set(uint8_t byte);
+// The image file's size; -1 where it isn't one (unsealed on Linux, not a regular file on macOS).
+int64_t kova_host_image_size(int32_t fd);
+// pread(2) of `out_len` bytes at `offset`: bytes read, -errno.
+int64_t kova_host_read_at(int32_t fd, uint8_t *out, size_t out_len, uint64_t offset);
+// Linux: the children of this process's main thread, as a subreaper adopts orphans there, but
+// `leader`: how many, the first `out_len` in `out`; -1 where they can't be read. 0 elsewhere.
+int64_t kova_host_adopted(int32_t leader, int32_t *out, size_t out_len);
+
+// glibc's malloc thresholds pinned: 512 KiB mapped on its own, a heap's top given back past 1 MiB
+// free; nothing elsewhere.
+void kova_host_pin_malloc(void);
+// The soft limit `which` of this process: 0 STACK, 1 AS, 2 DATA, 3 CPU, 4 FSIZE, 5 NOFILE,
+// 6 NPROC; errno into `err`.
+uint64_t kova_host_soft_limit(int32_t which, int32_t *err);
+// RLIMIT_FSIZE: its soft and hard limits into `soft` and `hard`; set to `soft` and `hard`. errno.
+int32_t kova_host_file_size_get(uint64_t *soft, uint64_t *hard);
+int32_t kova_host_file_size_set(uint64_t soft, uint64_t hard);
+// SIGXFSZ ignored, or at its default; whether it was ignored before.
+bool kova_host_ignore_xfsz(bool ignored);
+
+// Linux: a close-on-exec memory file: its descriptor, -errno (-ENOSYS elsewhere).
+int32_t kova_host_memory_file(const char *name);
+// pwrite(2) of all of `data` at `offset`: errno.
+int32_t kova_host_write_at(int32_t fd, const uint8_t *data, size_t data_len, uint64_t offset);
+// Whether this process may execute `path` (access X_OK).
+bool kova_host_executable(const uint8_t *path, size_t path_len);

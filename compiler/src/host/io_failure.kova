@@ -1,0 +1,388 @@
+//! A failed read or write of a file, as `kova` reports it: the operation, the path and a fix.
+//! An error here carries what was being done (`FileFailure.doing`), set where the failing call
+//! is made and kept as the error passes up: the innermost says what failed. The words are here
+//! alone: a call site says what it does, never how its failure reads.
+
+import std
+
+/// Where a message about a bug in kova says to report it.
+pub const BUG_URL: String = "https://github.com/kovalang-org/kova/issues"
+/// What a message about a bug in kova says of it.
+pub const BUG_REPORT: String = "this is a bug in kova: please report it at https://github.com/kovalang-org/kova/issues"
+
+/// What `kova` was doing when a call failed, and the paths it names.
+pub enum Doing implements std::Equality {
+    /// Reading the package or module in this directory: its manifest, its directories.
+    ReadPackage {
+        path: String,
+    },
+    /// Reading or writing the directory selected by `kova init`.
+    InitPackage {
+        path: String,
+    },
+    /// Moving this loose source into `src/` during `kova init`.
+    InitSource {
+        file: String,
+        dir: String,
+    },
+    /// Reading this source file of the package.
+    ReadSource {
+        path: String,
+    },
+    /// Rewriting this source file, in the directory `dir`.
+    WriteSource {
+        file: String,
+        dir: String,
+    },
+    /// Writing this file `kova build` makes, in the destination directory `dir`.
+    WriteOutput {
+        file: String,
+        dir: String,
+    },
+    /// Reading `std`'s source for `--std=<dir>`: this file of it, or the directory where `file`
+    /// is empty.
+    ReadStd {
+        file: String,
+        dir: String,
+    },
+    /// Reading or writing kova's cache `name` (`deps`, `std-c`, ...) in `dir`.
+    Cache {
+        name: String,
+        dir: String,
+    },
+    /// Writing this file in a build's temporary directory, or making that directory in
+    /// `$TMPDIR`, this one.
+    Temp {
+        path: String,
+    },
+}
+
+/// Why a file's read or write failed, by the system's account; `Other` for any other error,
+/// by its name. The system reasons `std::IoError` folds together (a quota and a full disk, a
+/// read-only file system and a refusal) stay apart here for a caller that tells them apart.
+pub enum Cause implements std::Equality {
+    AccessDenied,
+    PermissionDenied,
+    ReadOnlyFileSystem,
+    NoSpaceLeft,
+    DiskQuota,
+    FileTooBig,
+    FileNotFound,
+    NotDir,
+    IsDir,
+    NameTooLong,
+    SymLinkLoop,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
+    InputOutput,
+    HardwareFailure,
+    ReservedOutputName,
+    MultilineOutputPath,
+    PathAlreadyExists,
+    DirNotEmpty,
+    FileBusy,
+    DeviceBusy,
+    NoDevice,
+    BadPathName,
+    LinkQuotaExceeded,
+    NotOpenForWriting,
+    NotOpenForReading,
+    Other {
+        name: String,
+    },
+}
+
+/// The cause `std` reports: as close as its kinds go.
+pub fn Cause.of(e: std::IoError) Cause {
+    match e {
+        std::IoError.NoSpace => return Cause.NoSpaceLeft
+        std::IoError.PermissionDenied => return Cause.AccessDenied
+        std::IoError.NotFound => return Cause.FileNotFound
+        std::IoError.NotDir => return Cause.NotDir
+        std::IoError.IsDir => return Cause.IsDir
+        std::IoError.NotEmpty => return Cause.DirNotEmpty
+        std::IoError.AlreadyExists => return Cause.PathAlreadyExists
+        std::IoError.Device => return Cause.InputOutput
+        std::IoError.NotOpen => return Cause.NotOpenForReading
+        _ => return Cause.Other{ name: "${e}" }
+    }
+}
+
+/// The cause's name, as the other implementation's error names read.
+pub fn (c: Cause).name() String {
+    match c {
+        Cause.AccessDenied => return "AccessDenied"
+        Cause.PermissionDenied => return "PermissionDenied"
+        Cause.ReadOnlyFileSystem => return "ReadOnlyFileSystem"
+        Cause.NoSpaceLeft => return "NoSpaceLeft"
+        Cause.DiskQuota => return "DiskQuota"
+        Cause.FileTooBig => return "FileTooBig"
+        Cause.FileNotFound => return "FileNotFound"
+        Cause.NotDir => return "NotDir"
+        Cause.IsDir => return "IsDir"
+        Cause.NameTooLong => return "NameTooLong"
+        Cause.SymLinkLoop => return "SymLinkLoop"
+        Cause.ProcessFdQuotaExceeded => return "ProcessFdQuotaExceeded"
+        Cause.SystemFdQuotaExceeded => return "SystemFdQuotaExceeded"
+        Cause.InputOutput => return "InputOutput"
+        Cause.HardwareFailure => return "HardwareFailure"
+        Cause.ReservedOutputName => return "ReservedOutputName"
+        Cause.MultilineOutputPath => return "MultilineOutputPath"
+        Cause.PathAlreadyExists => return "PathAlreadyExists"
+        Cause.DirNotEmpty => return "DirNotEmpty"
+        Cause.FileBusy => return "FileBusy"
+        Cause.DeviceBusy => return "DeviceBusy"
+        Cause.NoDevice => return "NoDevice"
+        Cause.BadPathName => return "BadPathName"
+        Cause.LinkQuotaExceeded => return "LinkQuotaExceeded"
+        Cause.NotOpenForWriting => return "NotOpenForWriting"
+        Cause.NotOpenForReading => return "NotOpenForReading"
+        Cause.Other => return c.name.clone()
+    }
+}
+
+/// How a failure is fixed: null for an error that isn't a file's.
+enum Class implements std::Equality {
+    Denied,
+    Full,
+    Missing,
+    IsDirectory,
+    Unclassed,
+}
+
+fn (c: Cause).class() ?Class {
+    match c {
+        Cause.AccessDenied => return Class.Denied
+        Cause.PermissionDenied => return Class.Denied
+        Cause.ReadOnlyFileSystem => return Class.Denied
+        Cause.NoSpaceLeft => return Class.Full
+        Cause.DiskQuota => return Class.Full
+        Cause.FileTooBig => return Class.Full
+        Cause.FileNotFound => return Class.Missing
+        Cause.NotDir => return Class.Missing
+        Cause.IsDir => return Class.IsDirectory
+        Cause.ReservedOutputName => return null
+        Cause.MultilineOutputPath => return null
+        Cause.HardwareFailure => return null
+        Cause.Other => return null
+        _ => return Class.Unclassed
+    }
+}
+
+/// What the system said, in words.
+fn (c: Cause).reason() String {
+    match c {
+        Cause.AccessDenied => return "permission denied"
+        Cause.PermissionDenied => return "permission denied"
+        Cause.ReadOnlyFileSystem => return "its file system is read-only"
+        Cause.NoSpaceLeft => return "the disk is full"
+        Cause.DiskQuota => return "the disk quota is used up"
+        Cause.FileTooBig => return "it would pass the limit on a file's size, `ulimit -f`"
+        Cause.FileNotFound => return "there is no such file or directory"
+        Cause.NotDir => return "a part of the path is not a directory"
+        Cause.IsDir => return "it is a directory"
+        Cause.NameTooLong => return "the path is too long"
+        Cause.SymLinkLoop => return "its symbolic links loop"
+        Cause.ProcessFdQuotaExceeded => return "too many files are open"
+        Cause.SystemFdQuotaExceeded => return "too many files are open"
+        Cause.InputOutput => return "the disk reported an error"
+        Cause.HardwareFailure => return "the disk reported an error"
+        Cause.ReservedOutputName => return "this name is reserved for Git ignore rules"
+        Cause.MultilineOutputPath => return "the output path contains a newline"
+        _ => return "the system says `${c.name()}`"
+    }
+}
+
+/// A failed read or write, and what `kova` was doing; `doing` null where no call site said.
+pub struct FileFailure implements std::Error, std::Equality {
+    pub doing: ?Doing,
+    pub cause: Cause,
+}
+
+/// `e`, a failure of `doing`.
+pub fn FileFailure.at(doing: Doing, e: std::IoError) FileFailure {
+    return FileFailure{ doing: doing.clone(), cause: Cause.of(e) }
+}
+
+/// The message a command that failed so ends with: where the failure was noted, what was done,
+/// the path and a fix. `command`: the `kova` command that would write nothing with `--release`,
+/// for a source file that can't be rewritten; null where none would.
+pub fn (f: FileFailure).message(command: ?String) String {
+    let class: ?Class = f.cause.class()
+    if f.doing == null {
+        if class == null {
+            return "error: ${f.cause.name()}\n"
+        }
+        return "error: a read or write of a file failed (${f.cause.name()}): check that the package, `$TMPDIR` and kova's cache (`$XDG_CACHE_HOME/kova`, else `~/.cache/kova`) can be read and written, then run again; kova doesn't say which file, and ${BUG_REPORT}\n"
+    }
+    let doing: Doing = f.doing
+    var out = "error: "
+    out->append(doing.what())
+    out->append(": ")
+    out->append(doing.why(f.cause))
+    out->append(": ")
+    out->append(doing.fix(f.cause, class ?? Class.Unclassed, command))
+    out->append("\n")
+    return out
+}
+
+fn (d: Doing).what() String {
+    match d {
+        Doing.ReadPackage => return "can't read `${d.path}`"
+        Doing.InitPackage => return "can't initialize a package in `${d.path}`"
+        Doing.InitSource => return "can't move `${d.dir}/${d.file}` into `src/`"
+        Doing.ReadSource => return "can't read `${d.path}`"
+        Doing.WriteSource => return "can't write `${d.file}`, which is left as it was"
+        Doing.WriteOutput => return "can't write `${d.file}`"
+        Doing.ReadStd => {
+            if d.file.len() > 0 {
+                return "can't read `${d.dir}/${d.file}`"
+            }
+            return "can't read `${d.dir}`"
+        }
+        Doing.Cache => {
+            let what: String
+            if d.name == "deps" {
+                what = "dependencies"
+            } else if d.name == "std-c" {
+                what = "`std`'s C"
+            } else {
+                what = d.name.clone()
+            }
+            return "can't use `${d.dir}`, kova's cache of ${what}"
+        }
+        Doing.Temp => return "can't write `${d.path}`, for a build's temporary files (`$TMPDIR`)"
+    }
+}
+
+/// `EACCES` on a write names the directory; `EPERM` is a file of another user's in a sticky
+/// directory, or an immutable one, in a directory that may well be writable.
+fn (d: Doing).why(cause: Cause) String {
+    if cause == Cause.AccessDenied {
+        match d {
+            Doing.WriteSource => return "the directory `${d.dir}` isn't writable"
+            Doing.WriteOutput => return "the directory `${d.dir}` isn't writable"
+            _ => {}
+        }
+    }
+    return cause.reason()
+}
+
+fn (d: Doing).fix(cause: Cause, class: Class, command: ?String) String {
+    let room: String
+    if cause == Cause.DiskQuota {
+        room = "free space under your disk quota"
+    } else if cause == Cause.FileTooBig {
+        room = "raise the limit, as `ulimit -f unlimited`"
+    } else {
+        room = "free space on its disk"
+    }
+    match d {
+        Doing.ReadPackage => {
+            match class {
+                Class.Missing => {
+                    return "name an existing path in a package, or a standalone `.kova` file"
+                }
+                Class.Denied => return "make its directories and files readable"
+                _ => return "check that it can be read, then run again"
+            }
+        }
+        Doing.InitPackage => {
+            if class == Class.Full {
+                return "${room}, then run again"
+            }
+            return "choose a directory you can create, read and write that has no `kova.toml` or `src/`"
+        }
+        Doing.InitSource => {
+            match class {
+                Class.Full => return "${room}, then run again"
+                Class.Denied => {
+                    return "make the directory writable and check that you can move the file, then run again"
+                }
+                _ => {
+                    return "check that the file is still there and that nothing else is writing to `src/`, then run again"
+                }
+            }
+        }
+        Doing.ReadSource => {
+            match class {
+                Class.Missing => return "run again: it was moved or deleted while kova ran"
+                Class.Denied => return "make it readable"
+                _ => return "check that it can be read, then run again"
+            }
+        }
+        Doing.WriteSource => {
+            match class {
+                Class.Denied => {
+                    if command != null {
+                        return "make it writable, or run `kova ${command} --release`, which skips automatic source rewrites"
+                    }
+                    return "make it writable"
+                }
+                Class.Full => return "${room}, then run again"
+                Class.Missing => return "run again: it was moved or deleted while kova ran"
+                _ => return "check that it can be written, then run again"
+            }
+        }
+        Doing.WriteOutput => {
+            match class {
+                Class.Denied => {
+                    return "pass `--out-dir=DIR` with a writable directory, or make this one writable"
+                }
+                Class.Full => return "${room}, then run again"
+                Class.IsDirectory => {
+                    return "move it aside, or pass `--out-dir=DIR` with another directory"
+                }
+                _ => {
+                    if cause == Cause.ReservedOutputName {
+                        return "rename the build target so it doesn't write `.gitignore`"
+                    }
+                    if cause == Cause.MultilineOutputPath {
+                        return "rename the source file or select a one-line directory path with `--out-dir=DIR`"
+                    }
+                    return "check that it can be written, then run again"
+                }
+            }
+        }
+        Doing.ReadStd => {
+            match class {
+                Class.Missing => return d.std_missing()
+                Class.IsDirectory => return d.std_missing()
+                Class.Denied => return "make it readable"
+                _ => return "check that it can be read, then run again"
+            }
+        }
+        Doing.Cache => {
+            match class {
+                Class.Denied => {
+                    return "make it writable, or set `XDG_CACHE_HOME` to a directory that is, which moves all of kova's caches"
+                }
+                Class.Full => {
+                    return "${room}, or set `XDG_CACHE_HOME` to a directory on another disk, which moves all of kova's caches"
+                }
+                _ => {
+                    return "delete `${d.dir}`, which the next build makes again, or set `XDG_CACHE_HOME` to another directory, which moves all of kova's caches"
+                }
+            }
+        }
+        Doing.Temp => {
+            match class {
+                Class.Denied => return "set `TMPDIR` to a directory you can write"
+                Class.Full => return "${room}, or set `TMPDIR` to a directory on another disk"
+                _ => return "set `TMPDIR` to another directory, then run again"
+            }
+        }
+    }
+}
+
+fn (d: Doing).std_missing() String {
+    match d {
+        Doing.ReadStd => {
+            if d.file.len() == 0 {
+                return "pass the standard library source directory as `--std=<dir>`"
+            }
+            return "`${d.file}` is a file of the `std` this `kova` was built with: name `std`'s source, or rebuild `kova`"
+        }
+        _ => return ""
+    }
+}

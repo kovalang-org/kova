@@ -1,0 +1,70 @@
+import std
+import std::fs
+import std::testing
+
+const SCRIPT: String = r"""
+    echo $$ > leader
+    setsid sh -c 'echo $$ > orphan; exec sleep 8' &
+    while [ ! -s orphan ]; do sleep 0.01; done
+    case $1 in
+        exit) exit 37 ;;
+        signal) kill -TERM $$ ;;
+        timeout) trap '' TERM; exec sleep 8 ;;
+    esac
+    """
+
+test "a tool runs with LC_ALL=C, a program in the locale it is given" {
+    let env: [5]String = [
+        "PATH=/usr/bin:/bin",
+        "LANG=fr_FR.UTF-8",
+        "LC_ALL=fr_FR.UTF-8",
+        "LC_MESSAGES=fr_FR.UTF-8",
+        "LANGUAGE=fr",
+    ]
+    let argv: [3]String = ["sh", "-c", "printf %s \"$LC_ALL $LANG\""]
+    let tool: RunResult!RunError = run(argv, RunOptions{ env: List<String>.from(env.clone()), .. })
+    testing::expect(tool.error == null && String.over(tool.stdout) == "C fr_FR.UTF-8")
+    let program: RunResult!RunError = run(
+        argv,
+        RunOptions{ env: List<String>.from(env.clone()), program: true, .. },
+    )
+    testing::expect(
+        program.error == null && String.over(program.stdout) == "fr_FR.UTF-8 fr_FR.UTF-8",
+    )
+}
+
+test "output and status come back, standard error apart" {
+    let argv: [3]String = ["sh", "-c", "printf out; printf err >&2; exit 3"]
+    let r: RunResult = try run(argv, RunOptions{ .. })
+    testing::expect(r.term == Term.Exited{ code: 3 })
+    testing::expect(String.over(r.stdout) == "out" && String.over(r.stderr) == "err")
+    let missing: RunResult!RunError = run(["kova-no-such-tool"], RunOptions{ .. })
+    testing::expect(missing.error == RunError.System{ errno: errno_code(0) })
+}
+
+test "a timed test reaps its leader and orphans, preserving exits before the deadline" (
+    io: std::Io,
+) {
+    if !runs_on_linux() {
+        return
+    }
+    for mode in ["exit", "signal", "timeout"] {
+        let dir: String = try fs::mkdtemp(io)
+        let argv: [5]String = ["sh", "-c", SCRIPT, "sh", mode.clone()]
+        let r: RunResult!RunError = run(argv, RunOptions{ cwd: dir.clone(), test_timeout: 1, .. })
+        for name in ["leader", "orphan"] {
+            var file: fs::FileReader = try fs::FileReader.open("${dir}/${name}", io)
+            let text: String = try file->read_all(32, io)
+            let pid: ?i32 = i32.parse(text.trim())
+            testing::expect(pid != null && !exists(pid))
+        }
+        if mode == "timeout" {
+            testing::expect(r.error == RunError.Timeout)
+        } else if mode == "exit" {
+            testing::expect(r.error == null && r.term == Term.Exited{ code: 37 })
+        } else {
+            testing::expect(r.error == null && r.term == Term.Signal{ number: signal_number(1) })
+        }
+        try fs::remove_tree(dir, io)
+    }
+}

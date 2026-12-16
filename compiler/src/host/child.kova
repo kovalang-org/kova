@@ -1,0 +1,171 @@
+//! Child processes `kova` starts: tools it reads, programs and tests it runs, and itself as a
+//! relay or helper. `std::process` can't give a child `kova`'s own standard streams, close one,
+//! keep a descriptor open in it or give it this process's launch-time signal mask, which these
+//! need, so a `Child` is started by `host.c`'s `posix_spawn`.
+
+import c
+import std
+
+/// Where a standard stream of a child goes.
+pub enum Stream implements std::Equality {
+    /// This process's.
+    Inherit,
+    /// Closed.
+    Close,
+    /// The null device.
+    Null,
+    /// This descriptor of this process's.
+    Fd {
+        fd: i32,
+    },
+}
+
+fn (s: Stream).word() i32 {
+    match s {
+        Stream.Inherit => return -1
+        Stream.Close => return -2
+        Stream.Null => return -3
+        Stream.Fd => return s.fd
+    }
+}
+
+/// How to start a child besides its words.
+pub struct Spawn {
+    /// Its environment's entries, `NAME=value`; null: this process's.
+    pub env: ?List<String> = null,
+    /// Its working directory; empty: this process's.
+    pub cwd: String = "",
+    pub stdin: Stream = Stream.Inherit,
+    pub stdout: Stream = Stream.Inherit,
+    pub stderr: Stream = Stream.Inherit,
+    /// Descriptors it gets at the same numbers besides its standard streams.
+    pub keep: List<i32> = List<i32>.new(),
+    /// It leads a process group of its own.
+    pub group: bool = false,
+}
+
+/// A system call that failed, by its errno.
+pub struct SystemError implements std::Error, std::Equality {
+    pub errno: i32,
+}
+
+/// errno's name, as `kova` writes it: `NOENT`.
+pub fn (e: SystemError).name() String {
+    return errno_name(e.errno)
+}
+
+/// How a child ended.
+pub enum Term implements std::Equality {
+    Exited {
+        code: u8,
+    },
+    Signal {
+        number: i32,
+    },
+    Stopped {
+        number: i32,
+    },
+    Unknown,
+}
+
+/// A wait status, as the system gives it.
+#c(never_blocks)
+pub fn Term.of(status: i32) Term {
+    var value: i32 = 0
+    match c::kova_host_status_kind(status, mut value) {
+        0 => return Term.Exited{ code: u8(value) }
+        1 => return Term.Signal{ number: value }
+        2 => return Term.Stopped{ number: value }
+        _ => return Term.Unknown
+    }
+}
+
+/// A child, running until it is waited for. Its drop ends one not waited for with SIGTERM and
+/// reaps it, as the other implementation's spawn does.
+pub struct Child implements std::Cleanup {
+    pid: i32,
+    reaped: bool,
+}
+
+/// Starts `argv[0]`, found on the `PATH` where it has no `/`, with `argv` as its arguments.
+#c(blocks)
+pub fn Child.start(argv: []String, how: Spawn) Child!SystemError {
+    let words: List<u8> = nul_separated(argv)
+    let env: List<u8>
+    let env_count: i64
+    if how.env != null {
+        env = nul_separated(how.env)
+        env_count = i64(how.env.len())
+    } else {
+        env = List<u8>.new()
+        env_count = -1
+    }
+    let streams: [3]i32 = [how.stdin.word(), how.stdout.word(), how.stderr.word()]
+    var pid: i32 = 0
+    let err: i32 = c::kova_host_spawn(
+        words,
+        words.len(),
+        argv.len(),
+        env,
+        env.len(),
+        env_count,
+        how.cwd.bytes(),
+        how.cwd.len(),
+        streams,
+        3,
+        how.keep,
+        how.keep.len(),
+        how.group,
+        mut pid,
+    )
+    if err != 0 {
+        return SystemError{ errno: err }
+    }
+    return Child{ pid: pid, reaped: false }
+}
+
+pub fn (ch: Child).id() i32 {
+    return ch.pid
+}
+
+/// Waits for the child to end and reaps it.
+#c(blocks)
+pub fn (ch: mut Child)->wait() Term!SystemError {
+    var status: i32 = 0
+    let err: i32 = c::kova_host_wait(ch.pid, mut status)
+    if err != 0 {
+        return SystemError{ errno: err }
+    }
+    ch.reaped = true
+    return Term.of(status)
+}
+
+#c(blocks)
+fn (ch: mut Child)->cleanup() {
+    if ch.reaped {
+        return
+    }
+    if c::kova_host_kill(ch.pid, c::kova_host_signal_number(1)) == 0 {
+        var status: i32 = 0
+        c::kova_host_wait(ch.pid, mut status)
+    }
+}
+
+/// Sends the child signal `sig` (a system signal number).
+#c(never_blocks)
+pub fn (ch: Child).signal(sig: i32) {
+    c::kova_host_kill(ch.pid, sig)
+}
+
+/// The system's number for SIGKILL (0), SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGPIPE, SIGSEGV,
+/// SIGBUS, SIGILL, SIGFPE and SIGABRT (10).
+#c(never_blocks)
+pub fn signal_number(which: i32) i32 {
+    return c::kova_host_signal_number(which)
+}
+
+/// Whether process `pid` exists, a zombie not yet reaped included.
+#c(never_blocks)
+pub fn exists(pid: i32) bool {
+    return c::kova_host_kill(pid, 0) == 0
+}

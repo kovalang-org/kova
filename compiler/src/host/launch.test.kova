@@ -1,0 +1,116 @@
+import std::testing
+
+test "a launch state is written as one word and read back" {
+    var fds = List<i32>.new()
+    fds->push(5)
+    fds->push(9)
+    let state = LaunchState{ mask: 5, fds: own fds }
+    testing::expect(state.spec() == "5,5,9")
+    let read: LaunchState!LaunchError = LaunchState.parse("5,5,9")
+    if read.error != null {
+        panic("refused its own word")
+    }
+    testing::expect(read == state)
+    let bare: LaunchState!LaunchError = LaunchState.parse("0")
+    testing::expect(bare.error == null && bare.fds.len() == 0)
+}
+
+test "a malformed launch state is refused" {
+    for spec in ["", "8", "-1", "x", "0,", "0,2", "0,9,5", "0,5,5", "0,2147483647", "0,x", "_1"] {
+        testing::expect(LaunchState.parse(spec).error == LaunchError.State)
+    }
+    // Signs and inner separators read as the other implementation's integer parse reads them.
+    let signed: LaunchState!LaunchError = LaunchState.parse("+3,1_0")
+    testing::expect(signed.error == null && signed.mask == 3 && signed.fds[0] == 10)
+}
+
+test "with_kept adds descriptors in order and keeps the mask's word" {
+    let kept: String!LaunchError = with_kept("3,7,12", [9, 4])
+    testing::expect(kept.error == null && kept == "3,4,7,9,12")
+    let none: String!LaunchError = with_kept("0", [6])
+    testing::expect(none.error == null && none == "0,6")
+    testing::expect(with_kept("0,x", [6]).error == LaunchError.State)
+}
+
+test "zig_int reads what the other implementation's parse reads" {
+    testing::expect(zig_int("10") == 10)
+    testing::expect(zig_int("+10") == 10)
+    testing::expect(zig_int("-10") == -10)
+    testing::expect(zig_int("1_000") == 1000)
+    for bad in ["", "+", "-", " 10", "10 ", "_10", "10_", "0x10", "9223372036854775808"] {
+        testing::expect(zig_int(bad) == null)
+    }
+    testing::expect(zig_int("-9223372036854775808") != null)
+}
+
+test "recorder controls are kept out of a program's environment, other names in order" {
+    testing::expect(is_recorder_entry("KOVA_INTERNAL_RESULT_HASHES=1"))
+    testing::expect(is_recorder_entry("KOVA_INTERNAL_MIR_KERNEL=/x"))
+    testing::expect(is_recorder_entry("KOVA_INTERNAL_IMAGE_PLACEMENT"))
+    testing::expect(!is_recorder_entry("KOVA_INTERNAL_RESULT_HASHES_X=1"))
+    testing::expect(!is_recorder_entry("KOVA_CACHE_MIB=8"))
+    testing::expect(is_report_control(PLACEMENT_ENV))
+    testing::expect(!is_report_control("KOVA_INTERNAL_MIR_KERNEL"))
+    for entry in program_env() {
+        testing::expect(!is_recorder_entry(entry))
+    }
+}
+
+test "a written file starts through kova, its lifeline or none" {
+    var fds = List<i32>.new()
+    fds->push(7)
+    let state = LaunchState{ mask: 1, fds: own fds }
+    let args: List<String> = file_args("/k", state, "/tmp/x/main", ["main", "a b"], null)
+    testing::expect(args == ["/k", FILE_FLAG, "1,7", "-", "/tmp/x/main", "main", "a b"])
+    let line = Lifeline{ parent: 42, guard: -1 }
+    let tied: List<String> = file_args("/k", state, "/p", ["p"], line.word())
+    testing::expect(tied[3] == "42:-1")
+}
+
+test "qemu-user takes the program's name and starts through the relay; another runner gets the path" {
+    let qemu: List<String> = runner_args(
+        ["/usr/bin/qemu-aarch64-static"],
+        "/tmp/x/main",
+        ["main", "a b"],
+        "/k",
+    )
+    testing::expect(
+        qemu
+        == ["/k", QEMU_FLAG, "/usr/bin/qemu-aarch64-static", "-0", "main", "/tmp/x/main", "a b"],
+    )
+    let plain: List<String> = runner_args(["qemu-riscv64"], "/m", ["m"], null)
+    testing::expect(plain == ["qemu-riscv64", "-0", "m", "/m"])
+    let remote: List<String> = runner_args(
+        ["tools/remote_run.py", "--exec"],
+        "/tmp/x/main",
+        ["main"],
+        "/k",
+    )
+    testing::expect(remote == ["tools/remote_run.py", "--exec", "/tmp/x/main"])
+}
+
+test "a lifeline is one word, read back with the other implementation's error names" {
+    let line: Lifeline!LifelineError = Lifeline.parse("123:-1")
+    testing::expect(line.error == null && line.parent == 123 && line.guard == -1)
+    testing::expect(Lifeline.parse("123").error == LifelineError.Invalid)
+    testing::expect(Lifeline.parse("1:x").error == LifelineError.InvalidCharacter)
+    testing::expect(Lifeline.parse(":1").error == LifelineError.InvalidCharacter)
+    testing::expect(Lifeline.parse("99999999999:1").error == LifelineError.Overflow)
+    // A bad byte after the value already overflowed: the overflow comes first.
+    testing::expect(Lifeline.parse("99999999999x:1").error == LifelineError.Overflow)
+    testing::expect(LifelineError.ParentExited.name() == "ParentExited")
+}
+
+test "a program's status is its exit code, else 128 plus its signal" {
+    testing::expect(Term.Exited{ code: 3 }.program_status() == 3)
+    testing::expect(Term.Signal{ number: 15 }.program_status() == 143)
+    testing::expect(Term.Stopped{ number: 19 }.program_status() == 147)
+    testing::expect(Term.Signal{ number: 200 }.program_status() == 255)
+    testing::expect(Term.Unknown.program_status() == 1)
+}
+
+test "errno names are the other implementation's" {
+    testing::expect(errno_name(errno_code(0)) == "NOENT")
+    testing::expect(errno_name(errno_code(1)) == "ACCES")
+    testing::expect(errno_name(errno_code(2)) == "NOTDIR")
+}

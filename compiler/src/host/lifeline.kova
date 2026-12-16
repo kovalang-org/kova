@@ -1,0 +1,172 @@
+//! A child that dies with the process that started it, even one killed by SIGKILL: a test
+//! `kova test` starts, in memory or from a written file (`launch::file_args`). The parent gives
+//! the child a `Lifeline` (`Lifeline.of_this_process`); the child holds it (`hold_closed`) before it
+//! runs user code or executes another program, with no thread of its own. A run's tests
+//! forked from one helper make a chain, each link held after its fork.
+//!
+//! Linux: `PR_SET_PDEATHSIG` with SIGKILL, which lasts through exec, not `fork`, and is tied
+//! to the thread that started the child.
+//!
+//! macOS has no parent-death signal. The parent starts a guard once, a `kova` of its own
+//! (`GUARD_FLAG`, `host.c`'s `kova_host_guard_main`), which waits on a kqueue for the parent's
+//! exit and for the children that hold a lifeline: each writes its pid, its start time and the
+//! pid of the process it dies with to the guard's pipe before user code. When the parent ends
+//! the guard kills each such child still running. Why a guard process: a thread watching the
+//! parent would be a thread in the test before user code, and would end at exec; a pipe whose
+//! end of file the child watches needs the child's code to watch it; `fork` would share the
+//! compiler's memory copy-on-write for the rest of its life.
+
+import c
+import std
+
+/// The command-line flag that makes `kova` a guard: `<argv0> <flag> <parent> <pipe>`. Its
+/// entry dispatches it before anything else.
+pub const GUARD_FLAG: String = "--internal-parent-guard"
+
+/// What a child needs to die with its parent.
+pub struct Lifeline implements std::Equality {
+    pub parent: i32,
+    /// macOS: the write end of the parent's guard's pipe, which the child inherits and closes
+    /// once it has written to it; -1 elsewhere.
+    pub guard: i32 = -1,
+}
+
+pub enum LifelineError implements std::Error, std::Equality {
+    /// The word isn't `<pid>:<fd>`.
+    Invalid,
+    /// A number in it isn't one, or is out of range.
+    InvalidCharacter,
+    Overflow,
+    /// The tie couldn't be made: the parent-death signal, or the guard's pipe.
+    ParentDeathSignal,
+    ParentGuard,
+    /// The parent has ended already.
+    ParentExited,
+}
+
+/// How `kova` names the error, as the other implementation's error names read.
+pub fn (e: LifelineError).name() String {
+    match e {
+        LifelineError.Invalid => return "InvalidLifeline"
+        LifelineError.InvalidCharacter => return "InvalidCharacter"
+        LifelineError.Overflow => return "Overflow"
+        LifelineError.ParentDeathSignal => return "ParentDeathSignal"
+        LifelineError.ParentGuard => return "ParentGuard"
+        LifelineError.ParentExited => return "ParentExited"
+    }
+}
+
+/// `parent` and `guard` as one word, for a command line: `<pid>:<fd>`.
+pub fn (l: Lifeline).word() String {
+    return "${l.parent}:${l.guard}"
+}
+
+/// The word `word` names, as `word` writes it.
+pub fn Lifeline.parse(word: String) Lifeline!LifelineError {
+    let cut: ?std::Cut = word.cut(":")
+    if cut == null {
+        return LifelineError.Invalid
+    }
+    return Lifeline{
+        parent: try lifeline_number(cut.before),
+        guard: try lifeline_number(cut.after),
+    }
+}
+
+/// A decimal `i32`, its errors as the other implementation's integer parse names them, in the
+/// order it meets them: a byte that is no digit, or a value past the range, whichever comes first.
+fn lifeline_number(text: String) i32!LifelineError {
+    let bytes: []u8 = text
+    let start: usize = usize(bytes.len() > 0 && (bytes[0] == '+' || bytes[0] == '-'))
+    if start == bytes.len() || bytes[start] == '_' || bytes[bytes.len() - 1] == '_' {
+        return LifelineError.InvalidCharacter
+    }
+    let negative: bool = bytes[0] == '-'
+    var value: i64 = 0
+    for b in bytes[start..] {
+        if b == '_' {
+            continue
+        }
+        if b < '0' || b > '9' {
+            return LifelineError.InvalidCharacter
+        }
+        value = value * 10
+        if negative {
+            value -= i64(b - '0')
+        } else {
+            value += i64(b - '0')
+        }
+        if value < i64(i32.MIN) || value > i64(i32.MAX) {
+            return LifelineError.Overflow
+        }
+    }
+    return i32(value)
+}
+
+/// The lifeline a child of this process holds. On macOS the first call starts the guard.
+#c(never_blocks)
+pub fn Lifeline.of_this_process() Lifeline!LifelineError {
+    let guard: i32 = c::kova_host_guard()
+    let pid: i32 = c::kova_host_pid()
+    if guard == -1 && !runs_on_linux() {
+        return LifelineError.ParentGuard
+    }
+    return Lifeline{ parent: pid, guard: guard }
+}
+
+/// Whether this is Linux, where no guard is needed: the guard is -1 there and never starts.
+#c(never_blocks)
+pub fn runs_on_linux() bool {
+    return c::kova_host_linux()
+}
+
+/// Has this process killed when its parent ends, closing the guard's pipe on macOS. Before user code or exec, with no thread but
+/// the caller's.
+pub fn (l: Lifeline).hold_closed() !LifelineError {
+    try l.tie(false)
+}
+
+/// `hold_closed`, keeping the guard's pipe open on macOS, for a process that forks children which
+/// hold a lifeline of their own. Linux clears the parent-death signal at `fork`, so each child
+/// holds one again.
+pub fn (l: Lifeline).hold_open() !LifelineError {
+    try l.tie(true)
+}
+
+#c(never_blocks)
+fn (l: Lifeline).tie(keep_open: bool) !LifelineError {
+    match c::kova_host_hold(l.parent, l.guard, keep_open) {
+        0 => {}
+        2 => return LifelineError.ParentExited
+        _ => {
+            if runs_on_linux() {
+                return LifelineError.ParentDeathSignal
+            }
+            return LifelineError.ParentGuard
+        }
+    }
+}
+
+/// The guard's whole life, for `GUARD_FLAG`'s command line; it never returns. A command line
+/// that isn't one ends it with status 125, as on Linux, which has no guard.
+#c(never_blocks)
+pub fn guard_main(args: []String) {
+    if args.len() != 4 {
+        c::kova_host_exit(125)
+        return
+    }
+    let parent: ?i64 = zig_int(args[2])
+    let pipe: ?i64 = zig_int(args[3])
+    if (
+        parent == null
+        || pipe == null
+        || parent < i64(i32.MIN)
+        || parent > i64(i32.MAX)
+        || pipe < i64(i32.MIN)
+        || pipe > i64(i32.MAX)
+    ) {
+        c::kova_host_exit(125)
+        return
+    }
+    c::kova_host_guard_main(i32(parent), i32(pipe))
+}

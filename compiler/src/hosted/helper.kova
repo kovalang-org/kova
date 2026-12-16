@@ -1,0 +1,205 @@
+//! The in-memory helper's entry after exec: `kova:exec-helper --internal-native-helper <launch
+//! state> <image fd> <report fd> [<runtime fd>]`. Its launcher sends the request through the
+//! image file and reads how setup went from the report's first byte once the helper ends, which
+//! tells a setup failure (status 125 and a byte) from any exit of the program. The compiler's
+//! command line, caches and workers never start here. Loading the image and entering it are
+//! the loader's; until it is ported, a request that passes every check here reports
+//! `Setup.Unsupported`.
+
+import c
+import std
+import kova_selfhost::host
+import kova_selfhost::image
+
+pub const HELPER_FLAG: String = "--internal-native-helper"
+pub const HELPER_ARGV0: String = "kova:exec-helper"
+
+/// The report's setup byte: `Pending` as the launcher writes it, `Ready` once user code is about
+/// to run, else why setup failed.
+pub enum Setup implements std::Equality {
+    Pending,
+    Ready,
+    Invalid,
+    RuntimeMissing,
+    Unsupported,
+    Oom,
+    Failed,
+}
+
+pub fn (s: Setup).byte() u8 {
+    match s {
+        Setup.Pending => return 0
+        Setup.Ready => return 1
+        Setup.Invalid => return 2
+        Setup.RuntimeMissing => return 3
+        Setup.Unsupported => return 4
+        Setup.Oom => return 5
+        Setup.Failed => return 6
+    }
+}
+
+/// Why a helper's setup failed, as its launcher reads the report after the helper exited.
+pub enum HelperError implements std::Error, std::Equality {
+    /// The helper failed before it could say why, or for no reason it names.
+    NativeHelperSetup,
+    /// The request, its files or its runtime pin were malformed.
+    NativeWire,
+    NativeRuntimeMissing,
+    Unsupported,
+    OutOfMemory,
+}
+
+/// The launcher's view of the setup byte `byte`.
+pub fn setup_result(byte: u8) !HelperError {
+    match byte {
+        1 => {}
+        2 => return HelperError.NativeWire
+        3 => return HelperError.NativeRuntimeMissing
+        4 => return HelperError.Unsupported
+        5 => return HelperError.OutOfMemory
+        _ => return HelperError.NativeHelperSetup
+    }
+}
+
+/// The helper's whole life. A command line that isn't one exits with status 125 and touches no
+/// descriptor of the caller's: the flag alone on an ordinary command line must not write to one.
+/// No environment variable dispatches here.
+pub fn helper_main(args: []String) u8 {
+    if (args.len() != 5 && args.len() != 6) || args[0] != HELPER_ARGV0 {
+        return 125
+    }
+    let fd: ?i32 = helper_fd(args[3])
+    let report: ?i32 = helper_fd(args[4])
+    let runtime: ?i32
+    if args.len() == 6 {
+        runtime = helper_fd(args[5])
+        if runtime == null {
+            return 125
+        }
+    } else {
+        runtime = null
+    }
+    if fd == null || report == null || runtime == fd || runtime == report || fd == report {
+        return 125
+    }
+    // Kept writable past its descriptor's close.
+    if !open_report(report) {
+        return 125
+    }
+    execute(fd, args[2], runtime).report()
+    return 125
+}
+
+/// A descriptor named on the command line: a number past the standard streams'.
+fn helper_fd(word: String) ?i32 {
+    let value: ?i64 = host::zig_int(word)
+    if value == null || value <= 2 || value > i64(i32.MAX) {
+        return null
+    }
+    return i32(value)
+}
+
+#c(never_blocks)
+fn open_report(fd: i32) bool {
+    return c::kova_host_report_valid(fd) && c::kova_host_report_map(fd)
+}
+
+#c(never_blocks)
+fn (setup: Setup).report() {
+    c::kova_host_report_set(setup.byte())
+}
+
+/// Checks the request and the process for it: the image and its request, the runtime pin, the
+/// lifeline, the launch state. What fails says how (`Setup`).
+fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
+    let bytes: ?List<u8> = read_image(fd)
+    if bytes == null {
+        close_runtime(runtime)
+        return Setup.Invalid
+    }
+    let packet: image::Packet<image::Request>!image::WireError = image::decode_request(own bytes)
+    if packet.error != null {
+        close_runtime(runtime)
+        return Setup.Invalid
+    }
+    let req: image::Request = packet.rows
+    // A pinned runtime is the one a reusable pass is keyed on: development, no checking heap,
+    // and no test that does real I/O.
+    if (
+        runtime != null
+        && (req.mode != image::RuntimeMode.Dev || req.checked_heap || pins_nothing(req.entry))
+    ) {
+        close_runtime(runtime)
+        return Setup.Invalid
+    }
+    match req.entry {
+        image::Entry.TestCase => {
+            let line = host::Lifeline{ parent: i32.wrap(req.entry.parent), guard: req.entry.guard }
+            if line.hold_closed().error != null {
+                close_runtime(runtime)
+                return Setup.Failed
+            }
+        }
+        image::Entry.Tests => {
+            // Its servers and tests hold the guard's pipe too.
+            if req.checked_heap {
+                close_runtime(runtime)
+                return Setup.Invalid
+            }
+            let line = host::Lifeline{
+                parent: i32.wrap(req.entry.tests.parent),
+                guard: req.entry.tests.guard,
+            }
+            if line.hold_open().error != null {
+                close_runtime(runtime)
+                return Setup.Failed
+            }
+        }
+        image::Entry.Program => {}
+    }
+    close_runtime(runtime)
+    let state: host::LaunchState!host::LaunchError = host::LaunchState.parse(spec)
+    if state.error != null {
+        return Setup.Failed
+    }
+    return Setup.Unsupported
+}
+
+/// Whether a pinned runtime can't serve `entry`: a program, or a test that does real I/O.
+fn pins_nothing(entry: image::Entry) bool {
+    match entry {
+        image::Entry.TestCase => {
+            match entry.launch.capability {
+                image::TestIo.Real => return true
+                _ => return false
+            }
+        }
+        image::Entry.Tests => return false
+        image::Entry.Program => return true
+    }
+}
+
+/// The request's bytes, read from the image file, which is closed after; null where it isn't
+/// one (unsealed, empty, too large, short).
+#c(never_blocks)
+fn read_image(fd: i32) ?List<u8> {
+    let size: i64 = c::kova_host_image_size(fd)
+    if size <= 0 || size > i64(image::MAX_REQUEST) {
+        c::kova_host_close(fd)
+        return null
+    }
+    var bytes = List<u8>.filled(usize(size), 0)
+    let read: i64 = c::kova_host_read_at(fd, mut bytes, bytes.len(), 0)
+    c::kova_host_close(fd)
+    if read != size {
+        return null
+    }
+    return bytes
+}
+
+#c(never_blocks)
+fn close_runtime(fd: ?i32) {
+    if fd != null {
+        c::kova_host_close(fd)
+    }
+}

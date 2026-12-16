@@ -42,3 +42,13 @@ The command comparison substitutes the launcher in test replay records because t
 Each side starts with fresh files and isolated temporary, home, XDG and case caches at the same spelled paths. The harness fixes source mtimes, epoch, locale and Git commit dates, and passes both sides the same `CC`, `PATH` and SDK inputs without inheriting internal compiler switches. Fixture overrides still apply. Command and emission comparisons probe both std pack forms and the declarations image to verify the requested sidecar configuration. Only eligible target skips and matching empty emission observations are allowed; missing receipts and other fixture skips fail. Matching outputs are not proof of correctness.
 
 For independent native stage inputs, see [Compiler seam fixtures](fixtures.md).
+
+## Compare program launches
+
+`launch_receipt.py` compares how the Kova port and a Zig-built install start programs: the launch state a `run` takes before its runtime starts, the relay that restores it and executes a written program, the signal scope, qemu-user's relay, the macOS parent guard and the hosted helper's checks. Its probe (`launch_probe/`) writes what it found as it started: arguments, open descriptors with their kinds and close-on-exec flags, ignored, handled and blocked signals, core and open-file limits, the parent-death signal and its process group. Each row compares status, output, error output and the temporary directory or the helper's report byte for byte, and the last line counts expected, matched, unmatched and skipped rows.
+
+```sh
+python3 -B tools/selfhost/launch_receipt.py zig-out/bin/kova "$(mktemp -d)/launch"   # this host
+python3 -B tools/selfhost/launch_receipt.py --host linux-arm64                        # arm64 Linux
+python3 -B tools/selfhost/launch_receipt.py --host macos                              # macOS
+```

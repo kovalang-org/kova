@@ -1,0 +1,262 @@
+//! The runtime's real-I/O backend for a checked executable: the epoll runtime where it can run
+//! (Linux, on either architecture), else one thread per I/O task, with a note saying why.
+
+import std
+import kova_selfhost::checked
+import kova_selfhost::host
+import kova_selfhost::target
+
+/// What an image starts as.
+pub enum Entry implements std::Equality {
+    Tests,
+    Program,
+    Library,
+}
+
+/// At most this many sites are named in the threaded note; the rest are counted.
+pub const SITE_LIMIT: usize = 8
+pub const NOTE_PREFIX: String = "note[threaded-io]: "
+
+/// Whether a program for `t` has a backend chosen for it, and so a note when it is threads: on
+/// Linux; elsewhere it is threads alone.
+pub fn chooses(t: target::Target) bool {
+    return t.os == target::Os.Linux
+}
+
+/// The backend of a program for `t`; `force_threaded` where this compiler was built to give
+/// every program threads.
+pub fn select(
+    module: checked::Module,
+    entry: Entry,
+    t: target::Target,
+    force_threaded: bool,
+) Eligibility {
+    return Eligibility.of(module, entry, chooses(t) && !force_threaded)
+}
+
+/// Why a runtime compiled per build has no epoll backend though `select` chose it: the symbol
+/// the runtime's `os/linux/io_backend.h` leaves in its object for a C compiler, or flags of its,
+/// it refuses.
+pub enum Refusal implements std::Equality {
+    /// Neither Clang nor GCC 13 or later.
+    Compiler,
+    /// A sanitizer or stack instrumentation the fiber switch can't run under.
+    Flags,
+}
+
+/// The refusal among the runtime object's symbol names.
+pub fn Refusal.of(symbols: []String) ?Refusal {
+    for name in symbols {
+        if name == "kova_io_refused_compiler" {
+            return Refusal.Compiler
+        }
+        if name == "kova_io_refused_flags" {
+            return Refusal.Flags
+        }
+    }
+    return null
+}
+
+/// Once a build, as the threaded note: `cc` is `$CC`'s words, or the compiler kova chose.
+pub fn (r: Refusal).note(cc: String) String {
+    let why: String
+    match r {
+        Refusal.Compiler => {
+            why = "the C compiler `${cc}` can't build the epoll runtime, which needs Clang or GCC 13 or later. Set `CC=clang` to use it."
+        }
+        Refusal.Flags => {
+            why = "the epoll runtime can't run under the sanitizer or stack instrumentation `${cc}` turns on. Leave it out of `$CC` to use it."
+        }
+    }
+    return "${NOTE_PREFIX}This program uses one thread per I/O task because ${why}\n"
+}
+
+/// A `#c(thread_bound)` function or test the program can reach, where it is marked. Generic
+/// instances and writable twins share their declaration's site.
+pub struct Site {
+    pub at: checked::MarkSite,
+    pub test_name: bool,
+}
+
+pub enum Eligibility {
+    NotConsidered,
+    Eligible,
+    Simulated,
+    /// The sites in their first-found order, each once.
+    Threaded {
+        sites: List<Site>,
+    },
+}
+
+/// From the checker's conservative reach, including std and the selected tests.
+pub fn Eligibility.of(module: checked::Module, entry: Entry, candidate: bool) Eligibility {
+    if !candidate || entry == Entry.Library {
+        return Eligibility.NotConsidered
+    }
+    var sites = List<Site>.new()
+    if entry == Entry.Tests {
+        for t in module.test_rows() {
+            if t.c_call_mark == checked::CallMark.ThreadBound && t.c_mark_site != null {
+                put_site(mut sites, t.c_mark_site, true)
+            }
+        }
+    }
+    var simulated = false
+    for p in module.prefix_function_rows() {
+        let seen: ?Eligibility = function_backend(module, p.function, mut sites, mut simulated)
+        if seen != null {
+            return seen
+        }
+    }
+    for f in module.function_rows() {
+        let seen: ?Eligibility = function_backend(module, f, mut sites, mut simulated)
+        if seen != null {
+            return seen
+        }
+    }
+    if sites.len() != 0 {
+        return Eligibility.Threaded{ sites: own sites }
+    }
+    if simulated {
+        return Eligibility.Simulated
+    }
+    return Eligibility.Eligible
+}
+
+/// Records what function `f` says of the backend; `NotConsidered` where a packed function
+/// needs threads for a reason no site names.
+fn function_backend(
+    module: checked::Module,
+    f: checked::Function,
+    sites: mut List<Site>,
+    simulated: mut bool,
+) ?Eligibility {
+    if !f.reached || f.generic {
+        return null
+    }
+    if f.pack_flags != null {
+        if f.pack_flags.simulated {
+            simulated.* = true
+        }
+        if f.pack_flags.threaded && f.c_call_mark != checked::CallMark.ThreadBound {
+            return Eligibility.NotConsidered
+        }
+    }
+    if f.c_call_mark == checked::CallMark.ThreadBound && f.c_mark_site != null {
+        put_site(mut sites, f.c_mark_site, false)
+    }
+    // A program can only make a separate simulated world through this intrinsic. The runner's
+    // built-in simulated inputs start outside real I/O.
+    if f.runtime == checked::Runtime.Os && String.over(module.text(f.name)) == "sim_new" {
+        simulated.* = true
+    }
+    return null
+}
+
+/// A site keyed by its source and offset: a later one at the same place renames it, keeping
+/// its first place.
+fn put_site(sites: mut List<Site>, at: checked::MarkSite, test_name: bool) {
+    for s in mut sites {
+        if same_place(s.at, at) {
+            s.* = Site{ at: at, test_name: test_name }
+            return
+        }
+    }
+    sites->push(Site{ at: at, test_name: test_name })
+}
+
+fn same_place(a: checked::MarkSite, b: checked::MarkSite) bool {
+    if a.at != b.at {
+        return false
+    }
+    match a.src {
+        checked::SourceRef.File => {
+            match b.src {
+                checked::SourceRef.File => return a.src.file == b.src.file
+                checked::SourceRef.Row => return false
+            }
+        }
+        checked::SourceRef.Row => {
+            match b.src {
+                checked::SourceRef.File => return false
+                checked::SourceRef.Row => return a.src.id == b.src.id
+            }
+        }
+    }
+}
+
+/// The backend the runtime is built or picked with.
+pub fn (e: Eligibility).runtime_backend() host::IoBackend {
+    match e {
+        Eligibility.Eligible => return host::IoBackend.Auto
+        _ => return host::IoBackend.Threads
+    }
+}
+
+/// The sites the note names, the first `SITE_LIMIT`.
+pub fn (e: Eligibility).note_sites() []Site in e {
+    match e {
+        Eligibility.Threaded => {
+            let shown: usize = min_usize(e.sites.len(), SITE_LIMIT)
+            return e.sites[0..<shown]
+        }
+        _ => return []
+    }
+}
+
+fn min_usize(a: usize, b: usize) usize {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+/// Where a site the note names is, as the caller found it in its source: one per `note_sites`,
+/// in their order.
+pub struct SitePlace {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    /// The package the site is in, and whether it is a dependency; null for none named.
+    pub package: ?String = null,
+    pub dependency: bool = false,
+}
+
+/// The threaded note, empty where the program isn't threaded by a site.
+pub fn (e: Eligibility).note(places: []SitePlace, module: checked::Module) String {
+    let shown: []Site = e.note_sites()
+    if shown.len() != places.len() {
+        panic("a site of the threaded note has no place")
+    }
+    if shown.len() == 0 {
+        return ""
+    }
+    var out = "${NOTE_PREFIX}This program uses one thread per I/O task because it can call these `#c(thread_bound)` functions. No change needed.\n"
+    for i in 0..<shown.len() {
+        let place: SitePlace = places[i]
+        let name = String.over(module.text(shown[i].at.name))
+        out->append("  ${place.file}:${place.line}:${place.col}: ")
+        if shown[i].test_name {
+            out->append("test \"${name}\"")
+        } else {
+            out->append("`${name}`")
+        }
+        if place.package != null {
+            if place.dependency {
+                out->append(" in dependency `${place.package}`")
+            } else {
+                out->append(" in package `${place.package}`")
+            }
+        }
+        out->append("\n")
+    }
+    match e {
+        Eligibility.Threaded => {
+            if e.sites.len() > shown.len() {
+                out->append("  and ${e.sites.len() - shown.len()} more\n")
+            }
+        }
+        _ => {}
+    }
+    return out
+}

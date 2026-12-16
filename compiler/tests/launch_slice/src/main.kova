@@ -1,0 +1,70 @@
+// Starts written programs as `kova run` does, through the port's launch state, relay and
+// signal scope: `launch_slice run <file> <name> [args...]` runs `<file>`, its `argv[0]`
+// `<name>`, and ends with its status. The relay and the other helpers dispatch first, as in
+// `kova` itself.
+import std
+import std::stderr
+import kova_selfhost
+import kova_selfhost::host
+
+fn main(args: []String, io: std::Io) u8 {
+    let helped: ?u8 = kova_selfhost::helper(args)
+    if helped != null {
+        return helped
+    }
+    if args.len() < 4 || args[1] != "run" {
+        stderr::print("usage: launch_slice run <file> <name> [args...]\n", io)
+        return 2
+    }
+    let started: kova_selfhost::Started!host::LaunchError = kova_selfhost::start()
+    if started.error != null {
+        stderr::print("error: ${started.error.name()}\n", io)
+        return 1
+    }
+    let state: ?host::LaunchState = started.launch
+    if state == null {
+        return 2
+    }
+    let temp: host::Temp!std::IoError = host::Temp.make(host::environment(), "kova", io)
+    if temp.error != null {
+        stderr::print("error: ${temp.error}\n", io)
+        return 1
+    }
+    let status: u8!host::SystemError = run_file(state, started.program_env, args[2], args[3..])
+    (own temp).finish(io)
+    if status.error != null {
+        stderr::print("error: ${status.error.name()}\n", io)
+        return 1
+    }
+    return status
+}
+
+// The written branch of `kova run`: the program starts through the relay with this process's
+// standard streams, the program environment, and is waited for.
+fn run_file(
+    state: host::LaunchState,
+    env: []String,
+    path: String,
+    argv: []String,
+) u8!host::SystemError {
+    if host::check_interrupted().error != null {
+        return 1
+    }
+    var how = host::Spawn{ env: env.clone(), .. }
+    how.stdin = stream(0)
+    how.stdout = stream(1)
+    how.stderr = stream(2)
+    let words: List<String> = host::file_args(host::self_path(), state, path, argv, null)
+    var child: host::Child = try host::Child.start(words, how)
+    let tracked = host::Tracked.of(child.id(), false)
+    let term: host::Term = try child->wait()
+    (own tracked).untrack()
+    return term.program_status()
+}
+
+fn stream(fd: u8) host::Stream {
+    if host::stdio(fd) == host::Stdio.Close {
+        return host::Stream.Close
+    }
+    return host::Stream.Inherit
+}

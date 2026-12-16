@@ -1,0 +1,78 @@
+//! Host files: in-memory files and finding a program on the `PATH`.
+
+import c
+import std
+import std::fs
+import std::ptr
+
+/// A new file in memory, closed on exec, on Linux; closed by its drop.
+pub struct MemoryFile implements std::Cleanup {
+    fd: i32,
+}
+
+/// Null where its descriptor would be a standard stream's (one of them was closed), which it
+/// must not stand in for.
+#c(never_blocks)
+pub fn MemoryFile.create(name: String) ?MemoryFile!SystemError {
+    let named: ?ptr::CString = ptr::CString.from(name.clone())
+    if named == null {
+        return SystemError{ errno: 22 }
+    }
+    let fd: i32 = c::kova_host_memory_file(named)
+    if fd < 0 {
+        return SystemError{ errno: -fd }
+    }
+    if fd <= 2 {
+        c::kova_host_close(fd)
+        return null
+    }
+    return MemoryFile{ fd: fd }
+}
+
+/// Its descriptor, for a child's standard stream (`Stream.Fd`).
+pub fn (f: MemoryFile).descriptor() i32 {
+    return f.fd
+}
+
+#c(never_blocks)
+pub fn (f: MemoryFile).write_at(data: []u8, offset: u64) !SystemError {
+    let err: i32 = c::kova_host_write_at(f.fd, data, data.len(), offset)
+    if err != 0 {
+        return SystemError{ errno: err }
+    }
+}
+
+#c(never_blocks)
+fn (f: mut MemoryFile)->cleanup() {
+    c::kova_host_close(f.fd)
+}
+
+/// The path of the program `name` runs as a spawn finds it: `name` itself with a `/` in it, else
+/// the first executable file of that name in a directory of the `PATH` of `env`, its default
+/// included. A directory passes the execute test, and a spawn skips it. Null where there is
+/// none.
+pub fn find_program(env: []String, name: String, io: std::Io) ?String {
+    if name.contains("/") {
+        return name.clone()
+    }
+    let path: String = env_value(env, "PATH") ?? "/usr/local/bin:/bin:/usr/bin"
+    for dir in path.split(":") {
+        if dir == "" {
+            continue
+        }
+        let candidate = "${dir}/${name}"
+        let found: ?fs::Stat!std::IoError = fs::stat(candidate, io)
+        if found.error != null || found == null || found.kind != fs::Kind.File {
+            continue
+        }
+        if executable(candidate) {
+            return candidate
+        }
+    }
+    return null
+}
+
+#c(never_blocks)
+fn executable(path: String) bool {
+    return c::kova_host_executable(path.bytes(), path.len())
+}

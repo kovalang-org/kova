@@ -1,0 +1,65 @@
+import std
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::host
+import kova_selfhost::target
+
+fn bound(m: mut checked::Module, name: String, at: u32) {
+    let text: checked::Text = m->intern(name)
+    let site = checked::MarkSite{ src: checked::SourceRef.File{ file: 0 }, at: at, name: text }
+    m->add_function(
+        checked::Function{
+            name: text,
+            file: text,
+            params: 0,
+            ret: null,
+            c_call_mark: checked::CallMark.ThreadBound,
+            c_mark_site: site,
+            body: checked::BodyId.of(0),
+            ..
+        },
+    )
+}
+
+test "thread-bound functions keep a program on threads, each site named once in its first place" {
+    var m = checked::Module.new()
+    bound(mut m, "open_db", 10)
+    bound(mut m, "step", 20)
+    bound(mut m, "open_db_twin", 10)
+    let e: Eligibility = select(m, Entry.Program, target::LINUX_X86_64, false)
+    testing::expect(e.runtime_backend() == host::IoBackend.Threads)
+    testing::expect(e.note_sites().len() == 2)
+    let places: [2]SitePlace = [
+        SitePlace{ file: "src/db.kova", line: 3, col: 1, package: "db", dependency: true },
+        SitePlace{ file: "src/main.kova", line: 7, col: 5, .. },
+    ]
+    testing::expect(
+        e.note(places, m)
+        == "note[threaded-io]: This program uses one thread per I/O task because it can call these `#c(thread_bound)` functions. No change needed.\n  src/db.kova:3:1: `open_db_twin` in dependency `db`\n  src/main.kova:7:5: `step`\n",
+    )
+}
+
+test "only a Linux program or test run is considered" {
+    var m = checked::Module.new()
+    bound(mut m, "step", 20)
+    testing::expect(
+        select(m, Entry.Program, target::MACOS_ARM64, false).runtime_backend()
+        == host::IoBackend.Threads,
+    )
+    testing::expect(select(m, Entry.Library, target::LINUX_X86_64, false).note_sites().len() == 0)
+    testing::expect(select(m, Entry.Program, target::LINUX_X86_64, true).note_sites().len() == 0)
+    let plain = checked::Module.new()
+    testing::expect(
+        select(plain, Entry.Program, target::LINUX_ARM64, false).runtime_backend()
+        == host::IoBackend.Auto,
+    )
+}
+
+test "a refusing runtime object says why, once" {
+    testing::expect(Refusal.of(["main", "kova_io_refused_flags"]) == Refusal.Flags)
+    testing::expect(Refusal.of(["main"]) == null)
+    testing::expect(
+        Refusal.Compiler.note("gcc-12")
+        == "note[threaded-io]: This program uses one thread per I/O task because the C compiler `gcc-12` can't build the epoll runtime, which needs Clang or GCC 13 or later. Set `CC=clang` to use it.\n",
+    )
+}
