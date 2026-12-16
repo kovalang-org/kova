@@ -1,0 +1,218 @@
+//! Little-endian wire fields, not memory layout. Encoders publish only a
+//! complete byte list; no caller-owned output is changed on refusal.
+
+struct Writer {
+    bytes: List<u8> = List<u8>.new(),
+    budget: usize = MAX_TABLES,
+    limit: usize = MAX_PACKET,
+}
+
+pub fn encode_fragment(p: Packet<Image>, fragment: u32) List<u8>!WireError {
+    let fragments: []Fragment = p.rows.fragments()
+    if usize(fragment) >= fragments.len() {
+        return WireError.BadWire
+    }
+    var out = Writer{ .. }
+    try out->fragment(p.data, p.rows, fragments[usize(fragment)])
+    return try (own out).finish()
+}
+
+pub fn encode_request(p: Packet<Request>) List<u8>!WireError {
+    let request: Request = p.rows
+    var out = Writer{ limit: MAX_REQUEST, .. }
+    out.bytes->append(MAGIC)
+    out.bytes->push(u8(request.mode == RuntimeMode.Release))
+    out.bytes->push(u8(request.checked_heap))
+    try out->entry(p.data, request.entry)
+    out->put_ref(request.root)
+    let fragments: []Fragment = request.image.fragments()
+    try out->records(fragments.len(), FRAGMENT_ROW)
+    for f in fragments {
+        try out->fragment(p.data, request.image, f)
+    }
+    try request.image.validate_entry(request.root, request.entry)
+    return try (own out).finish()
+}
+
+pub fn encode_forked_test(p: Packet<ForkedTest>) List<u8>!WireError {
+    var out = Writer{ .. }
+    out.bytes->append(u32.to_little_endian(p.rows.root))
+    try out->launch(p.data, p.rows.launch)
+    return try (own out).finish()
+}
+
+fn (out: own Writer).finish() List<u8>!WireError {
+    try out.room(0)
+    return out.bytes
+}
+
+fn (out: Writer).room(n: usize) !WireError {
+    if out.bytes.len() > out.limit || n > out.limit - out.bytes.len() {
+        return WireError.TooLarge
+    }
+}
+
+fn (out: mut Writer)->records(n: usize, shape: Shape) !WireError {
+    if n > out.budget / shape.charge {
+        return WireError.TooLarge
+    }
+    out.budget -= n * shape.charge
+    try out->put_count(n)
+}
+
+fn (out: mut Writer)->put_count(n: usize) !WireError {
+    let count: ?u32 = u32.checked(n)
+    if count == null {
+        return WireError.TooLarge
+    }
+    out.bytes->append(u32.to_little_endian(count))
+}
+
+fn (out: mut Writer)->put_ref(root: Ref) {
+    out.bytes->append(u32.to_little_endian(root.fragment))
+    out.bytes->append(u32.to_little_endian(root.symbol))
+}
+
+fn (out: mut Writer)->put_range(range: Range) {
+    out.bytes->append(u32.to_little_endian(range.section))
+    out.bytes->append(u64.to_little_endian(range.offset))
+    out.bytes->append(u64.to_little_endian(range.size))
+}
+
+fn (out: mut Writer)->chunk(data: []u8, span: Span) !WireError {
+    if !span.within(data.len()) {
+        return WireError.BadWire
+    }
+    try out.room(4 + usize(span.len))
+    out.bytes->append(u32.to_little_endian(span.len))
+    out.bytes->append(span.view(data))
+}
+
+fn (out: mut Writer)->terminated(data: []u8, span: Span) !WireError {
+    if !span.within(data.len()) || has_nul(span.view(data)) {
+        return WireError.BadWire
+    }
+    try out.room(5 + usize(span.len))
+    try out->put_count(usize(span.len) + 1)
+    out.bytes->append(span.view(data))
+    out.bytes->push(0)
+}
+
+fn (out: mut Writer)->name(data: []u8, name: Name) !WireError {
+    try out->chunk(data, name.scope)
+    try out->terminated(data, name.spelling)
+    if name.hash != spelling_hash(name.spelling.view(data)) {
+        return WireError.BadWire
+    }
+    out.bytes->append(u64.to_little_endian(name.hash))
+}
+
+fn (out: mut Writer)->fragment(data: []u8, image: Image, f: Fragment) !WireError {
+    try image.validate_fragment(f, data.len())
+    let sections: []Section = image.sections(f)
+    let symbols: []Symbol = image.symbols(f)
+    let fixups: []Fixup = image.fixups(f)
+    try out->records(sections.len(), SECTION_ROW)
+    try out->records(symbols.len(), SYMBOL_ROW)
+    try out->records(fixups.len(), FIXUP_ROW)
+    for s in sections {
+        let permissions: u8
+        match s.permissions {
+            Permissions.Code => permissions = 0
+            Permissions.ReadOnly => permissions = 1
+            Permissions.Writable => permissions = 2
+        }
+        out.bytes->push(permissions)
+        out.bytes->push(u8(s.storage == Storage.ThreadLocal))
+        out.bytes->push(u8(s.pc_table))
+        out.bytes->push(s.alignment_log)
+        out.bytes->append(u64.to_little_endian(s.zero_fill))
+        try out->chunk(data, s.bytes)
+    }
+    for s in symbols {
+        out.bytes->push(u8(s.storage == Storage.ThreadLocal))
+        match s.linkage {
+            Linkage.Local => {
+                out.bytes->push(0)
+                out->put_range(s.linkage.range)
+            }
+            Linkage.Global => {
+                out.bytes->push(1)
+                try out->name(data, s.linkage.definition.name)
+                out->put_range(s.linkage.definition.range)
+            }
+            Linkage.Exported => {
+                out.bytes->push(2)
+                try out->name(data, s.linkage.definition.name)
+                out->put_range(s.linkage.definition.range)
+            }
+            Linkage.Imported => {
+                out.bytes->push(3)
+                try out->name(data, s.linkage.name)
+            }
+        }
+    }
+    for r in fixups {
+        out.bytes->append(u32.to_little_endian(r.section))
+        out.bytes->append(u32.to_little_endian(r.symbol))
+        out.bytes->append(u64.to_little_endian(r.offset))
+        out.bytes->append(u16.to_little_endian(r.kind))
+        out.bytes->append(i64.to_little_endian(r.addend))
+    }
+}
+
+fn (out: mut Writer)->launch(data: []u8, launch: Test) !WireError {
+    match launch.capability {
+        TestIo.None => out.bytes->push(0)
+        TestIo.Real => {
+            out.bytes->push(1)
+            try out->terminated(data, launch.capability.cwd)
+        }
+        TestIo.Simulated => {
+            out.bytes->push(2)
+            try out->terminated(data, launch.capability.testdata)
+        }
+    }
+    out.bytes->append(u64.to_little_endian(launch.seed))
+    out.bytes->push(u8(launch.backend == IoBackend.Threads))
+    try out->terminated(data, launch.note ?? Span{ .. })
+}
+
+fn (out: mut Writer)->entry(data: []u8, entry: Entry) !WireError {
+    match entry {
+        Entry.TestCase => {
+            out.bytes->push(0)
+            out.bytes->append(u32.to_little_endian(entry.parent))
+            out.bytes->append(i32.to_little_endian(entry.guard))
+            try out->launch(data, entry.launch)
+        }
+        Entry.Program => {
+            let program: Program = entry.program
+            out.bytes->push(1)
+            out.bytes->push(u8(program.status == ExitStatus.ReturnedU8))
+            out.bytes->push(u8(program.backend == IoBackend.Threads))
+            try out->records(program.argv.len(), ARG_ROW)
+            for arg in program.argv {
+                if !arg.within(data.len()) || has_nul(arg.view(data)) {
+                    return WireError.BadWire
+                }
+                try out->chunk(data, arg)
+            }
+        }
+        Entry.Tests => {
+            let tests: Tests = entry.tests
+            out.bytes->push(2)
+            out.bytes->append(u32.to_little_endian(tests.parent))
+            out.bytes->append(i32.to_little_endian(tests.guard))
+            out.bytes->push(u8(tests.backend == IoBackend.Threads))
+            try out->records(tests.roots.len(), ROOT_ROW)
+            for root in tests.roots {
+                out->put_ref(root)
+            }
+            try out->records(tests.sockets.len(), SOCKET_ROW)
+            for socket in tests.sockets {
+                out.bytes->append(i32.to_little_endian(socket))
+            }
+        }
+    }
+}

@@ -1,0 +1,98 @@
+//! Neutral bounds only. Target fixup widths and actual placement are checked
+//! by the consumer, which knows the target and where sections will be laid out.
+
+fn has_nul(bytes: []u8) bool {
+    for b in bytes {
+        if b == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+fn (span: Span).view(data: []u8) []u8 in data {
+    let start = usize(span.start)
+    return data[start..<(start + usize(span.len))]
+}
+
+fn (span: Span).within(len: usize) bool {
+    let start = usize(span.start)
+    return start <= len && usize(span.len) <= len - start
+}
+
+fn (s: Section).extent() u64 {
+    // validate_fragment checks the sum once before looking up any row.
+    return u64(s.bytes.len) + s.zero_fill
+}
+
+fn (im: Image).validate_fragment(f: Fragment, pool_len: usize) !WireError {
+    let sections: []Section = im.sections(f)
+    let symbols: []Symbol = im.symbols(f)
+    for s in sections {
+        if (
+            !s.bytes.within(pool_len)
+            || s.alignment_log >= 64
+            || s.zero_fill > 0xffff_ffff_ffff_ffff - u64(s.bytes.len)
+        ) {
+            return WireError.BadWire
+        }
+    }
+    for symbol in symbols {
+        let range: ?Range = symbol.range()
+        if range != null {
+            if usize(range.section) >= sections.len() {
+                return WireError.BadWire
+            }
+            let s: Section = sections[usize(range.section)]
+            let extent: u64 = s.extent()
+            if (
+                symbol.storage != s.storage
+                || range.offset > extent
+                || range.size > extent - range.offset
+            ) {
+                return WireError.BadWire
+            }
+        }
+    }
+    for fixup in im.fixups(f) {
+        if (
+            usize(fixup.section) >= sections.len()
+            || usize(fixup.symbol) >= symbols.len()
+            || fixup.offset >= sections[usize(fixup.section)].extent()
+        ) {
+            return WireError.BadWire
+        }
+    }
+}
+
+fn (im: Image).validate_root(root: Ref) !WireError {
+    let fragments: []Fragment = im.fragments()
+    if usize(root.fragment) >= fragments.len() {
+        return WireError.BadWire
+    }
+    let fragment: Fragment = fragments[usize(root.fragment)]
+    let symbols: []Symbol = im.symbols(fragment)
+    if usize(root.symbol) >= symbols.len() {
+        return WireError.BadWire
+    }
+    let range: ?Range = symbols[usize(root.symbol)].range()
+    if range == null {
+        return WireError.BadWire
+    }
+    let section: Section = im.sections(fragment)[usize(range.section)]
+    if section.permissions != Permissions.Code || range.offset >= u64(section.bytes.len) {
+        return WireError.BadWire
+    }
+}
+
+fn (im: Image).validate_entry(root: Ref, entry: Entry) !WireError {
+    try im.validate_root(root)
+    match entry {
+        Entry.Tests => {
+            for test_root in entry.tests.roots {
+                try im.validate_root(test_root)
+            }
+        }
+        _ => {}
+    }
+}

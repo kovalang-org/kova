@@ -1,0 +1,277 @@
+//! Readable ELF display names are not linker binding keys. Only the declaration
+//! prefix is decoded; type and callback keys stay opaque.
+
+import std
+
+pub fn (p: Packet<T>).elf_name(name: Name) List<u8> {
+    let scope = String.over(p.bytes(name.scope))
+    let spelling: []u8 = p.bytes(name.spelling)
+    var out = Display{ .. }
+    if scope == "C" {
+        return List<u8>.from(spelling)
+    }
+    if scope == "kova" && out->declaration(spelling, name.hash) {
+        return out.bytes
+    }
+    if (
+        scope == "kova specialization"
+        || scope == "kova closure"
+        || scope == "kova iterator private v1"
+    ) {
+        var key = Key{ end: spelling.len(), .. }
+        let parent: ?Span
+        let kind: String
+        if scope == "kova specialization" {
+            parent = key->part(spelling)
+            kind = "spec"
+        } else {
+            parent = key->lexical_parent(spelling)
+            if scope == "kova closure" {
+                kind = "closure"
+            } else {
+                kind = "loop"
+            }
+        }
+        if (
+            parent != null
+            && out->declaration(parent.view(spelling), spelling_hash(parent.view(spelling)))
+        ) {
+            out.bytes->append("$${kind}.${name.hash:x}")
+        } else {
+            out.bytes->append("kova.${kind}.${name.hash:x}")
+        }
+    } else {
+        out->word(scope)
+        out.bytes->push('.')
+        out->word(spelling)
+    }
+    return out.bytes
+}
+
+struct Display {
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn (out: mut Display)->word(bytes: []u8) {
+    for b in bytes {
+        if b == ' ' {
+            out.bytes->push('_')
+        } else {
+            out.bytes->push(b)
+        }
+    }
+}
+
+struct Key {
+    at: usize = 0,
+    end: usize,
+}
+
+fn (k: mut Key)->tag(bytes: []u8) ?u8 {
+    if k.at == k.end {
+        return null
+    }
+    let b: u8 = bytes[k.at]
+    k.at += 1
+    return b
+}
+
+fn (k: mut Key)->count(bytes: []u8) ?usize {
+    let text = String.over(bytes[k.at..<k.end])
+    let cut: ?std::Cut = text.cut(":")
+    if cut == null {
+        return null
+    }
+    let count: ?usize = key_count(cut.before)
+    if count != null {
+        k.at += cut.before.len() + 1
+    }
+    return count
+}
+
+// Match the Zig decimal count reader, even for noncanonical key spellings.
+fn key_count(text: String) ?usize {
+    if text.len() == 0 {
+        return null
+    }
+    let negative: bool = text[0] == '-'
+    let start = usize(negative || text[0] == '+')
+    let digits: String = text[start..]
+    if digits.len() == 0 || digits[0] == '_' || digits[digits.len() - 1] == '_' {
+        return null
+    }
+    var n: usize = 0
+    for b in digits.bytes() {
+        if b == '_' {
+            continue
+        }
+        if b < '0' || b > '9' || (negative && b != '0') {
+            return null
+        }
+        let digit = usize(b - '0')
+        if n > (0xffff_ffff_ffff_ffff - digit) / 10 {
+            return null
+        }
+        n = n * 10 + digit
+    }
+    return n
+}
+
+fn (k: mut Key)->part(bytes: []u8) ?Span {
+    let n: ?usize = k->count(bytes)
+    if n == null || n > k.end - k.at {
+        return null
+    }
+    let part = Span{ start: u32(k.at), len: u32(n) }
+    k.at += n
+    return part
+}
+
+fn (k: mut Key)->lexical_parent(bytes: []u8) ?Span {
+    for k.at < k.end {
+        match k->tag(bytes) {
+            null => return null
+            'D' => return k->part(bytes)
+            'C', 'L' => {
+                if k->count(bytes) == null {
+                    return null
+                }
+            }
+            _ => return null
+        }
+    }
+    return null
+}
+
+struct Namespace {
+    package_tag: u8,
+    package: Span = Span{ .. },
+    module: Span,
+}
+
+fn (k: mut Key)->namespace(bytes: []u8) ?Namespace {
+    let tag: ?u8 = k->tag(bytes)
+    if tag == null {
+        return null
+    }
+    let package: Span
+    match tag {
+        'S', 'A' => package = Span{ .. }
+        'P' => {
+            let part: ?Span = k->part(bytes)
+            if part == null {
+                return null
+            }
+            package = part
+        }
+        _ => return null
+    }
+    let module: ?Span = k->part(bytes)
+    if module == null {
+        return null
+    }
+    return Namespace{ package_tag: tag, package: package, module: module }
+}
+
+fn (out: mut Display)->declaration(bytes: []u8, hash: u64) bool {
+    var k = Key{ end: bytes.len(), .. }
+    let instance: bool = bytes.len() != 0 && bytes[0] == 'I'
+    if instance {
+        k.at = 1
+        let head: ?Span = k->part(bytes)
+        if head == null {
+            return false
+        }
+        k.at = usize(head.start)
+        k.end = k.at + usize(head.len)
+    }
+    let kind: ?u8 = k->tag(bytes)
+    if kind == null || !"FWGVYRX".contains(String.over([kind])) {
+        return false
+    }
+    let ns: ?Namespace = k->namespace(bytes)
+    if ns == null {
+        return false
+    }
+    let owner: Span
+    let optional: bool
+    if kind == 'X' {
+        owner = Span{ .. }
+        optional = false
+    } else {
+        let tag: ?u8 = k->tag(bytes)
+        match tag {
+            null => return false
+            'N' => {
+                owner = Span{ .. }
+                optional = false
+            }
+            'M' => {
+                if k->namespace(bytes) == null {
+                    return false
+                }
+                let part: ?Span = k->part(bytes)
+                if part == null {
+                    return false
+                }
+                owner = part
+                optional = false
+            }
+            'B' => {
+                match k->tag(bytes) {
+                    null => return false
+                    '?' => {
+                        owner = Span{ .. }
+                        optional = true
+                    }
+                    'B' => {
+                        let part: ?Span = k->part(bytes)
+                        if part == null {
+                            return false
+                        }
+                        owner = part
+                        optional = false
+                    }
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+    let function: ?Span = k->part(bytes)
+    if function == null || k.at != k.end {
+        return false
+    }
+    if ns.module.len != 0 {
+        out.bytes->append(ns.module.view(bytes))
+    } else {
+        match ns.package_tag {
+            'S' => out.bytes->append("std")
+            'A' => out.bytes->append("app")
+            _ => out.bytes->append(ns.package.view(bytes))
+        }
+    }
+    out.bytes->append("::")
+    if optional {
+        out.bytes->append("optional.")
+    } else if owner.len != 0 {
+        out.bytes->append(owner.view(bytes))
+        out.bytes->push('.')
+    }
+    if kind == 'X' {
+        out.bytes->append("test.")
+        out->word(function.view(bytes))
+    } else {
+        out.bytes->append(function.view(bytes))
+    }
+    match kind {
+        'W' => out.bytes->append("$mut")
+        'G' => out.bytes->append("$written")
+        'V' => out.bytes->append("$dispatch")
+        _ => {}
+    }
+    if instance {
+        out.bytes->append("$${hash:x}")
+    }
+    return true
+}

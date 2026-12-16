@@ -174,6 +174,25 @@ There are no changes to Zig's parser subjects or its document printer in that ra
 - **Use the reader's profile for cache keys.** For the lookup, call the [reader's `PROFILE` mode](../vendor/aro/README.md#c-header-reader) with the same target and environment as the `TRACE` read. A host target without an environment is not a native read. Key the profile fields in the order used by `src/c_header_cache.zig` alongside the other preprocessing inputs. Before publishing, require the actual `TRACE` profile to match the lookup profile and validate the include observations separately. On a mismatch, use the fresh table uncached; never publish it under the lookup key. No compiler-side CPU probe is needed.
 - **Compare interpreted rows.** `python3 tools/test.py fast --only=c-table-parity` compares Zig and Kova re-encodings for a declaration header and a missing include. CI runs this with each host's native archive, not a cross-built fixture.
 
+## Neutral image and launch records
+
+- `Packet` owns one byte pool for section data (including development PC rows), names and launch arguments. `Image` owns flat ordered columns; fragments name runs in those columns, and a fixup's section and symbol ordinals are local to its fragment. `Ref` names a fragment and one of its symbols. None of these addresses a mapped or linked image.
+- Decoding takes the existing byte list and checks schema, sizes, tags, terminators, name hashes and neutral references before returning a packet. Encoding writes the existing little-endian format into a private byte list. Target-specific fixup widths, binding, file layout and executable memory stay outside this module.
+- From the repository root, refresh the vectors using the Zig wire reader and writer:
+
+  ```sh
+  (
+    set -e
+    scratch=$(mktemp -d)
+    trap 'rm -r -- "$scratch"' EXIT
+    ln -s "$PWD/src" "$scratch/src"
+    cp tools/selfhost/record_image_vectors.zig "$scratch/"
+    (cd "$scratch" && zig run record_image_vectors.zig) > "$scratch/vectors.test.kova"
+    cp "$scratch/vectors.test.kova" compiler/src/image/
+    zig-out/bin/kova check compiler/
+  )
+  ```
+
 ## Not ported
 
 - `doc.zig` test “a failed write leaves no pending documents”: ordinary collections do not expose a recoverable write allocation failure or a test allocator.

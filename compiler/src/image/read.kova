@@ -1,0 +1,357 @@
+//! Hosted launch wire, shared with the Zig compiler. Bytes are moved in, not
+//! copied per section/name. No packet escapes until the last check succeeds.
+
+const MAGIC: String = "KOVALA\x0a\x00"
+const MAX_REQUEST: usize = 64 * 1024 * 1024
+const MAX_TABLES: usize = 256 * 1024 * 1024
+const MAX_PACKET: usize = 0xffff_ffff
+
+struct Shape {
+    min_width: usize,
+    charge: usize,
+}
+
+// Keep the launch wire's 64-bit decoded-table budget as protocol constants,
+// independent of field packing in either implementation.
+const FRAGMENT_ROW: Shape = Shape{ min_width: 12, charge: 72 }
+const SECTION_ROW: Shape = Shape{ min_width: 16, charge: 32 }
+const SYMBOL_ROW: Shape = Shape{ min_width: 19, charge: 120 }
+const FIXUP_ROW: Shape = Shape{ min_width: 26, charge: 40 }
+const ARG_ROW: Shape = Shape{ min_width: 4, charge: 16 }
+const ROOT_ROW: Shape = Shape{ min_width: 8, charge: 16 }
+const SOCKET_ROW: Shape = Shape{ min_width: 4, charge: 4 }
+
+struct Reader {
+    data: List<u8>,
+    at: usize = 0,
+    budget: usize = MAX_TABLES,
+}
+
+pub fn decode_fragment(bytes: own List<u8>) Packet<Image>!WireError {
+    var r: Reader = try reader(own bytes)
+    var image = Image.new()
+    try r->fragment(mut image)
+    try r.finish()
+    return Packet<Image>{ rows: own image, data: own r.data }
+}
+
+pub fn decode_request(bytes: own List<u8>) Packet<Request>!WireError {
+    if bytes.len() > MAX_REQUEST {
+        return WireError.TooLarge
+    }
+    var r: Reader = try reader(own bytes)
+    let magic: Span = try r->take(MAGIC.len())
+    if String.over(r.bytes(magic)) != MAGIC {
+        return WireError.BadWire
+    }
+    let mode: RuntimeMode
+    match try r->byte() {
+        0 => mode = RuntimeMode.Dev
+        1 => mode = RuntimeMode.Release
+        _ => return WireError.BadWire
+    }
+    let checked_heap: bool = try r->flag()
+    let entry: Entry = try r->entry()
+    let root: Ref = try r->ref()
+    let count: usize = try r->count(FRAGMENT_ROW)
+    var image = Image.new()
+    image.fragments_->reserve(count)
+    for _ in 0..<count {
+        try r->fragment(mut image)
+    }
+    try r.finish()
+    try image.validate_entry(root, entry)
+    return Packet<Request>{
+        rows: Request{
+            image: own image,
+            root: root,
+            mode: mode,
+            checked_heap: checked_heap,
+            entry: own entry,
+        },
+        data: own r.data,
+    }
+}
+
+pub fn decode_forked_test(bytes: own List<u8>) Packet<ForkedTest>!WireError {
+    var r: Reader = try reader(own bytes)
+    let root: u32 = try r->dword()
+    let launch: Test = try r->launch()
+    try r.finish()
+    return Packet<ForkedTest>{ rows: ForkedTest{ root: root, launch: launch }, data: own r.data }
+}
+
+fn reader(bytes: own List<u8>) Reader!WireError {
+    if bytes.len() > MAX_PACKET {
+        return WireError.TooLarge
+    }
+    return Reader{ data: own bytes, .. }
+}
+
+fn (r: mut Reader)->take(n: usize) Span!WireError {
+    if n > r.data.len() - r.at {
+        return WireError.BadWire
+    }
+    let span = Span{ start: u32(r.at), len: u32(n) }
+    r.at += n
+    return span
+}
+
+fn (r: Reader).bytes(span: Span) []u8 in r {
+    return span.view(r.data)
+}
+
+fn (r: mut Reader)->byte() u8!WireError {
+    let span: Span = try r->take(1)
+    return r.data[usize(span.start)]
+}
+
+fn (r: mut Reader)->word() u16!WireError {
+    let span: Span = try r->take(2)
+    return u16.from_little_endian(r.bytes(span))
+}
+
+fn (r: mut Reader)->dword() u32!WireError {
+    let span: Span = try r->take(4)
+    return u32.from_little_endian(r.bytes(span))
+}
+
+fn (r: mut Reader)->qword() u64!WireError {
+    let span: Span = try r->take(8)
+    return u64.from_little_endian(r.bytes(span))
+}
+
+fn (r: mut Reader)->flag() bool!WireError {
+    match try r->byte() {
+        0 => return false
+        1 => return true
+        _ => return WireError.BadWire
+    }
+}
+
+fn (r: mut Reader)->backend() IoBackend!WireError {
+    match try r->byte() {
+        0 => return IoBackend.Auto
+        1 => return IoBackend.Threads
+        _ => return WireError.BadWire
+    }
+}
+
+fn (r: mut Reader)->storage() Storage!WireError {
+    match try r->byte() {
+        0 => return Storage.Ordinary
+        1 => return Storage.ThreadLocal
+        _ => return WireError.BadWire
+    }
+}
+
+// Each row has both a minimum wire width and a decoded table charge. The
+// budget is cumulative across the packet, and separate from its byte pool.
+fn (r: mut Reader)->count(shape: Shape) usize!WireError {
+    let n = usize(try r->dword())
+    if n > (r.data.len() - r.at) / shape.min_width || n > r.budget / shape.charge {
+        return WireError.BadWire
+    }
+    r.budget -= n * shape.charge
+    return n
+}
+
+fn (r: mut Reader)->chunk() Span!WireError {
+    let n = usize(try r->dword())
+    return try r->take(n)
+}
+
+fn (r: mut Reader)->terminated() Span!WireError {
+    var span: Span = try r->chunk()
+    if span.len == 0 || r.bytes(span)[usize(span.len) - 1] != 0 {
+        return WireError.BadWire
+    }
+    span.len -= 1
+    if has_nul(r.bytes(span)) {
+        return WireError.BadWire
+    }
+    return span
+}
+
+fn (r: Reader).finish() !WireError {
+    if r.at != r.data.len() {
+        return WireError.BadWire
+    }
+}
+
+fn (r: mut Reader)->ref() Ref!WireError {
+    return Ref{ fragment: try r->dword(), symbol: try r->dword() }
+}
+
+fn (r: mut Reader)->range() Range!WireError {
+    return Range{ section: try r->dword(), offset: try r->qword(), size: try r->qword() }
+}
+
+fn (r: mut Reader)->name() Name!WireError {
+    let scope: Span = try r->chunk()
+    let spelling: Span = try r->terminated()
+    let hash: u64 = try r->qword()
+    if hash != spelling_hash(r.bytes(spelling)) {
+        return WireError.BadWire
+    }
+    return Name{ scope: scope, spelling: spelling, hash: hash }
+}
+
+fn (r: mut Reader)->definition() Definition!WireError {
+    return Definition{ name: try r->name(), range: try r->range() }
+}
+
+fn (r: mut Reader)->section() Section!WireError {
+    let permissions: Permissions
+    match try r->byte() {
+        0 => permissions = Permissions.Code
+        1 => permissions = Permissions.ReadOnly
+        2 => permissions = Permissions.Writable
+        _ => return WireError.BadWire
+    }
+    let storage: Storage = try r->storage()
+    let pc_table: bool = try r->flag()
+    let alignment_log: u8 = try r->byte()
+    let zero_fill: u64 = try r->qword()
+    return Section{
+        permissions: permissions,
+        alignment_log: alignment_log,
+        bytes: try r->chunk(),
+        zero_fill: zero_fill,
+        storage: storage,
+        pc_table: pc_table,
+    }
+}
+
+fn (r: mut Reader)->symbol() Symbol!WireError {
+    let storage: Storage = try r->storage()
+    let linkage: Linkage
+    match try r->byte() {
+        0 => linkage = Linkage.Local{ range: try r->range() }
+        1 => linkage = Linkage.Global{ definition: try r->definition() }
+        2 => linkage = Linkage.Exported{ definition: try r->definition() }
+        3 => linkage = Linkage.Imported{ name: try r->name() }
+        _ => return WireError.BadWire
+    }
+    return Symbol{ linkage: linkage, storage: storage, .. }
+}
+
+fn (r: mut Reader)->fixup() Fixup!WireError {
+    let section: u32 = try r->dword()
+    let symbol: u32 = try r->dword()
+    return Fixup{
+        section: section,
+        offset: try r->qword(),
+        symbol: symbol,
+        kind: try r->word(),
+        addend: i64.wrap(try r->qword()),
+    }
+}
+
+fn (r: mut Reader)->fragment(im: mut Image) !WireError {
+    let ns: usize = try r->count(SECTION_ROW)
+    let ny: usize = try r->count(SYMBOL_ROW)
+    let nf: usize = try r->count(FIXUP_ROW)
+    let f = Fragment{
+        sections: Run{ start: im.sections_.len(), len: ns },
+        symbols: Run{ start: im.symbols_.len(), len: ny },
+        fixups: Run{ start: im.fixups_.len(), len: nf },
+        inlined: Run{ start: 0, len: 0 },
+        from_pack: false,
+    }
+    im.sections_->reserve(ns)
+    im.symbols_->reserve(ny)
+    im.fixups_->reserve(nf)
+    for _ in 0..<ns {
+        im.sections_->push(try r->section())
+    }
+    for _ in 0..<ny {
+        im.symbols_->push(try r->symbol())
+    }
+    for _ in 0..<nf {
+        im.fixups_->push(try r->fixup())
+    }
+    try im.validate_fragment(f, r.data.len())
+    im.fragments_->push(f)
+}
+
+fn (r: mut Reader)->launch() Test!WireError {
+    let capability: TestIo
+    match try r->byte() {
+        0 => capability = TestIo.None
+        1 => capability = TestIo.Real{ cwd: try r->terminated() }
+        2 => capability = TestIo.Simulated{ testdata: try r->terminated() }
+        _ => return WireError.BadWire
+    }
+    let seed: u64 = try r->qword()
+    let backend: IoBackend = try r->backend()
+    let path: Span = try r->terminated()
+    let note: ?Span
+    if path.len != 0 {
+        note = path
+    } else {
+        note = null
+    }
+    return Test{ note: note, seed: seed, capability: capability, backend: backend }
+}
+
+fn (r: mut Reader)->entry() Entry!WireError {
+    match try r->byte() {
+        0 => {
+            return Entry.TestCase{
+                parent: try r->dword(),
+                guard: i32.wrap(try r->dword()),
+                launch: try r->launch(),
+            }
+        }
+        1 => return Entry.Program{ program: try r->program() }
+        2 => return Entry.Tests{ tests: try r->tests() }
+        _ => return WireError.BadWire
+    }
+}
+
+fn (r: mut Reader)->program() Program!WireError {
+    let status: ExitStatus
+    match try r->byte() {
+        0 => status = ExitStatus.Zero
+        1 => status = ExitStatus.ReturnedU8
+        _ => return WireError.BadWire
+    }
+    let backend: IoBackend = try r->backend()
+    let count: usize = try r->count(ARG_ROW)
+    var argv = List<Span>.new()
+    argv->reserve(count)
+    for _ in 0..<count {
+        let arg: Span = try r->chunk()
+        if has_nul(r.bytes(arg)) {
+            return WireError.BadWire
+        }
+        argv->push(arg)
+    }
+    return Program{ status: status, argv: own argv, backend: backend }
+}
+
+fn (r: mut Reader)->tests() Tests!WireError {
+    let parent: u32 = try r->dword()
+    let guard = i32.wrap(try r->dword())
+    let backend: IoBackend = try r->backend()
+    let root_count: usize = try r->count(ROOT_ROW)
+    var roots = List<Ref>.new()
+    roots->reserve(root_count)
+    for _ in 0..<root_count {
+        roots->push(try r->ref())
+    }
+    let socket_count: usize = try r->count(SOCKET_ROW)
+    var sockets = List<i32>.new()
+    sockets->reserve(socket_count)
+    for _ in 0..<socket_count {
+        sockets->push(i32.wrap(try r->dword()))
+    }
+    return Tests{
+        parent: parent,
+        guard: guard,
+        backend: backend,
+        roots: own roots,
+        sockets: own sockets,
+    }
+}

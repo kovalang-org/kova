@@ -1,0 +1,275 @@
+//! Finalized image rows. Section and symbol ordinals are fragment-local;
+//! byte spans are relative to the packet, not to a load address.
+
+import std
+
+pub enum WireError implements std::Error, std::Equality {
+    BadWire,
+    TooLarge,
+}
+
+pub struct Span {
+    pub start: u32 = 0,
+    pub len: u32 = 0,
+}
+
+pub struct Packet<T> {
+    pub rows: T,
+    data: List<u8>,
+}
+
+pub fn Packet<T>.new(rows: own T) Packet<T> {
+    return Packet<T>{ rows: own rows, data: List<u8>.new() }
+}
+
+pub fn (p: Packet<T>).bytes(span: Span) []u8 in p {
+    return span.view(p.data)
+}
+
+pub fn (p: mut Packet<T>)->append_bytes(bytes: []u8) Span!WireError {
+    let start: usize = p.data.len()
+    if bytes.len() > 0xffff_ffff - start {
+        return WireError.TooLarge
+    }
+    p.data->append(bytes)
+    return Span{ start: u32(start), len: u32(bytes.len()) }
+}
+
+pub enum ExitStatus implements std::Equality {
+    Zero,
+    ReturnedU8,
+}
+
+pub enum Permissions implements std::Equality {
+    Code,
+    ReadOnly,
+    Writable,
+}
+
+pub enum Storage implements std::Equality {
+    Ordinary,
+    ThreadLocal,
+}
+
+pub struct Section {
+    pub permissions: Permissions,
+    pub alignment_log: u8 = 0,
+    pub bytes: Span = Span{ .. },
+    pub zero_fill: u64 = 0,
+    pub storage: Storage = Storage.Ordinary,
+    // These bytes are a development PC row, still owned as section data.
+    pub pc_table: bool = false,
+}
+
+pub struct Name {
+    pub scope: Span,
+    // Does not include the wire's trailing NUL.
+    pub spelling: Span,
+    pub hash: u64,
+}
+
+pub struct Range {
+    pub section: u32,
+    pub offset: u64 = 0,
+    pub size: u64,
+}
+
+pub struct Definition {
+    pub name: Name,
+    pub range: Range,
+}
+
+pub struct LocalCode {
+    pub role: Span,
+    pub size: ?u64 = null,
+}
+
+pub enum Linkage {
+    Local {
+        range: Range,
+    },
+    Global {
+        definition: Definition,
+    },
+    Exported {
+        definition: Definition,
+    },
+    Imported {
+        name: Name,
+    },
+}
+
+pub struct Symbol {
+    pub linkage: Linkage,
+    pub storage: Storage = Storage.Ordinary,
+    // Compiler-only metadata; not serialized.
+    pub local_code: ?LocalCode = null,
+}
+
+pub fn (s: Symbol).range() ?Range {
+    match s.linkage {
+        Linkage.Local => return s.linkage.range
+        Linkage.Global => return s.linkage.definition.range
+        Linkage.Exported => return s.linkage.definition.range
+        Linkage.Imported => return null
+    }
+}
+
+pub struct Fixup {
+    pub section: u32,
+    pub offset: u64,
+    pub symbol: u32,
+    // The target interprets this tag and determines the field width.
+    pub kind: u16,
+    pub addend: i64 = 0,
+}
+
+struct Run {
+    start: usize,
+    len: usize,
+}
+
+pub struct Fragment {
+    sections: Run,
+    symbols: Run,
+    fixups: Run,
+    inlined: Run,
+    pub from_pack: bool,
+}
+
+pub struct Ref {
+    pub fragment: u32,
+    pub symbol: u32,
+}
+
+pub struct Image {
+    fragments_: List<Fragment> = List<Fragment>.new(),
+    sections_: List<Section> = List<Section>.new(),
+    symbols_: List<Symbol> = List<Symbol>.new(),
+    fixups_: List<Fixup> = List<Fixup>.new(),
+    inlined_: List<[32]u8> = List<[32]u8>.new(),
+}
+
+pub fn Image.new() Image {
+    return Image{ .. }
+}
+
+pub fn (im: Image).fragments() []Fragment in im {
+    return im.fragments_
+}
+
+pub fn (im: Image).sections(f: Fragment) []Section in im {
+    return im.sections_[f.sections.start..<(f.sections.start + f.sections.len)]
+}
+
+pub fn (im: Image).symbols(f: Fragment) []Symbol in im {
+    return im.symbols_[f.symbols.start..<(f.symbols.start + f.symbols.len)]
+}
+
+pub fn (im: Image).fixups(f: Fragment) []Fixup in im {
+    return im.fixups_[f.fixups.start..<(f.fixups.start + f.fixups.len)]
+}
+
+pub fn (im: Image).inlined_digests(f: Fragment) [][32]u8 in im {
+    return im.inlined_[f.inlined.start..<(f.inlined.start + f.inlined.len)]
+}
+
+pub fn (im: mut Image)->append_fragment(
+    sections: []Section,
+    symbols: []Symbol,
+    fixups: []Fixup,
+    inlined: [][32]u8,
+    from_pack: bool,
+) u32!WireError {
+    let index: usize = im.fragments_.len()
+    if (
+        index == 0xffff_ffff
+        || sections.len() > 0xffff_ffff
+        || symbols.len() > 0xffff_ffff
+        || fixups.len() > 0xffff_ffff
+    ) {
+        return WireError.TooLarge
+    }
+    let f = Fragment{
+        sections: Run{ start: im.sections_.len(), len: sections.len() },
+        symbols: Run{ start: im.symbols_.len(), len: symbols.len() },
+        fixups: Run{ start: im.fixups_.len(), len: fixups.len() },
+        inlined: Run{ start: im.inlined_.len(), len: inlined.len() },
+        from_pack: from_pack,
+    }
+    im.sections_->append(sections)
+    im.symbols_->append(symbols)
+    im.fixups_->append(fixups)
+    im.inlined_->append(inlined)
+    im.fragments_->push(f)
+    return u32(index)
+}
+
+pub enum RuntimeMode implements std::Equality {
+    Dev,
+    Release,
+}
+
+pub enum IoBackend implements std::Equality {
+    Auto,
+    Threads,
+}
+
+pub enum TestIo {
+    None,
+    Real {
+        cwd: Span,
+    },
+    Simulated {
+        testdata: Span,
+    },
+}
+
+pub struct Test {
+    pub note: ?Span = null,
+    pub seed: u64,
+    pub capability: TestIo = TestIo.None,
+    pub backend: IoBackend = IoBackend.Auto,
+}
+
+pub struct ForkedTest {
+    // Index into the corresponding Tests.roots, not into an image's fragments.
+    pub root: u32,
+    pub launch: Test,
+}
+
+pub struct Program {
+    pub status: ExitStatus,
+    pub argv: List<Span>,
+    pub backend: IoBackend = IoBackend.Auto,
+}
+
+pub struct Tests {
+    pub parent: u32,
+    pub guard: i32 = -1,
+    pub backend: IoBackend = IoBackend.Auto,
+    pub roots: List<Ref>,
+    pub sockets: List<i32>,
+}
+
+pub enum Entry {
+    TestCase {
+        parent: u32,
+        guard: i32,
+        launch: Test,
+    },
+    Program {
+        program: Program,
+    },
+    Tests {
+        tests: Tests,
+    },
+}
+
+pub struct Request {
+    pub image: Image,
+    pub root: Ref,
+    pub mode: RuntimeMode,
+    pub checked_heap: bool = false,
+    pub entry: Entry,
+}

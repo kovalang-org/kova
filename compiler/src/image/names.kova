@@ -1,0 +1,120 @@
+//! Qualified binding names. The wire carries the zero-seed Wyhash of the
+//! spelling alone; moving a name into a different scope keeps that digest.
+
+pub const FOREIGN_SCOPE: String = "foreign"
+pub const STD_C_PREFIX: String = "std-c:"
+pub const HASH_SEED_SPELLING: String = "kova_hash_seed"
+
+pub fn (p: mut Packet<T>)->name(scope: []u8, spelling: []u8) Name!WireError {
+    if has_nul(spelling) {
+        return WireError.BadWire
+    }
+    if (
+        scope.len() > 0xffff_ffff - p.data.len()
+        || spelling.len() > 0xffff_ffff - p.data.len() - scope.len()
+    ) {
+        return WireError.TooLarge
+    }
+    let scope_span: Span = try p->append_bytes(scope)
+    let spelling_span: Span = try p->append_bytes(spelling)
+    return Name{ scope: scope_span, spelling: spelling_span, hash: spelling_hash(spelling) }
+}
+
+pub fn (p: mut Packet<T>)->runtime(spelling: []u8) Name!WireError {
+    return try p->name("runtime", spelling)
+}
+
+pub fn (p: mut Packet<T>)->written_test(ordinal: usize) Name!WireError {
+    return try p->runtime("kova_native_test_${ordinal}")
+}
+
+pub fn (p: mut Packet<T>)->foreign(spelling: []u8, std_module: ?String) Name!WireError {
+    if std_module != null {
+        return try p->name("${STD_C_PREFIX}${std_module}", spelling)
+    }
+    return try p->name(FOREIGN_SCOPE, spelling)
+}
+
+pub fn foreign_binding_key(spelling: []u8, bridge: bool) List<u8> {
+    var key = List<u8>.new()
+    if bridge {
+        key->append("bridge:")
+    }
+    key->append(spelling)
+    return key
+}
+
+const SECRET_0: u64 = 0xa0761d6478bd642f
+const SECRET_1: u64 = 0xe7037ed1a0b428db
+const SECRET_2: u64 = 0x8ebc6af09c88c6e3
+const SECRET_3: u64 = 0x589965cc75374cc3
+
+struct Product {
+    lo: u64,
+    hi: u64,
+}
+
+// Full 64x64 product with four 32x32 products; no overflow except the
+// intentional truncation of the low limb.
+fn product(a: u64, b: u64) Product {
+    let a0 = u64(u32.wrap(a))
+    let a1: u64 = a >> 32
+    let b0 = u64(u32.wrap(b))
+    let b1: u64 = b >> 32
+    let lo: u64 = a0 * b0
+    let cross: u64 = a1 * b0 + (lo >> 32)
+    let mid: u64 = a0 * b1 + u64(u32.wrap(cross))
+    return Product{ lo: (mid << 32) | u64(u32.wrap(lo)), hi: a1 * b1 + (cross >> 32) + (mid >> 32) }
+}
+
+fn mix(a: u64, b: u64) u64 {
+    let p: Product = product(a, b)
+    return p.lo ^ p.hi
+}
+
+fn word_at(input: []u8, at: usize) u64 {
+    return u64(u32.from_little_endian(input[at..<(at + 4)]))
+}
+
+fn wide_at(input: []u8, at: usize) u64 {
+    return u64.from_little_endian(input[at..<(at + 8)])
+}
+
+pub fn spelling_hash(input: []u8) u64 {
+    let n: usize = input.len()
+    var state: u64 = mix(SECRET_0, SECRET_1)
+    let a: u64
+    let b: u64
+    if n > 16 {
+        var at: usize = 0
+        if n >= 48 {
+            var second: u64 = state
+            var third: u64 = state
+            for n - at > 48 {
+                state = mix(wide_at(input, at) ^ SECRET_1, wide_at(input, at + 8) ^ state)
+                second = mix(wide_at(input, at + 16) ^ SECRET_2, wide_at(input, at + 24) ^ second)
+                third = mix(wide_at(input, at + 32) ^ SECRET_3, wide_at(input, at + 40) ^ third)
+                at += 48
+            }
+            state ^= second ^ third
+        }
+        for n - at > 16 {
+            state = mix(wide_at(input, at) ^ SECRET_1, wide_at(input, at + 8) ^ state)
+            at += 16
+        }
+        a = wide_at(input, n - 16)
+        b = wide_at(input, n - 8)
+    } else if n >= 4 {
+        let high: usize = (n >> 3) << 2
+        a = (word_at(input, 0) << 32) | word_at(input, high)
+        b = (word_at(input, n - 4) << 32) | word_at(input, n - 4 - high)
+    } else if n != 0 {
+        a = (u64(input[0]) << 16) | (u64(input[n >> 1]) << 8) | u64(input[n - 1])
+        b = 0
+    } else {
+        a = 0
+        b = 0
+    }
+    let p: Product = product(a ^ SECRET_1, b ^ state)
+    return mix(p.lo ^ SECRET_0 ^ u64(n), p.hi ^ SECRET_1)
+}

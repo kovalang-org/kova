@@ -1,0 +1,346 @@
+import std::hex
+import std::testing
+import std
+
+fn vector_bytes(vector: String) List<u8> {
+    let bytes: List<u8>!std::DecodeError = hex::decode(vector)
+    if bytes.error != null {
+        panic("not a hex vector")
+    }
+    return bytes
+}
+
+fn check_fragment(id: u32, vector: String) !WireError {
+    let bytes: List<u8> = vector_bytes(vector)
+    let p: Packet<Image> = try decode_fragment(bytes.clone())
+    testing::expect(p.rows.fragments().len() == 1)
+    p.rows.expect_fragment(p.data, 0, id)
+    testing::expect(try encode_fragment(p, 0) == bytes)
+    for cut in 0..<bytes.len() {
+        testing::expect(decode_fragment(List<u8>.from(bytes[..<cut])).error == WireError.BadWire)
+    }
+    var trailing: List<u8> = bytes.clone()
+    trailing->push(0)
+    testing::expect(decode_fragment(own trailing).error == WireError.BadWire)
+    if id == 0 {
+        // Counts, section header, first symbol bounds, name lengths/NUL/hash,
+        // then first fixup's section, symbol and offset.
+        let corrupt: [_]usize = [
+            0,
+            4,
+            8,
+            12,
+            13,
+            14,
+            15,
+            24,
+            68,
+            69,
+            70,
+            74,
+            82,
+            92,
+            97,
+            106,
+            107,
+            224,
+            228,
+            232,
+        ]
+        for at in corrupt {
+            var bad: List<u8> = bytes.clone()
+            bad[at] = 0xff
+            if decode_fragment(own bad).error != WireError.BadWire {
+                panic("malformed fragment accepted at wire offset ${at}")
+            }
+        }
+        var extent: List<u8> = bytes.clone()
+        extent[16..<24] = u64.to_little_endian(0xffff_ffff_ffff_ffff)
+        testing::expect(decode_fragment(own extent).error == WireError.BadWire)
+    }
+}
+
+fn (im: Image).expect_fragment(data: []u8, index: usize, id: u32) {
+    let fragment: Fragment = im.fragments()[index]
+    testing::expect(!fragment.from_pack && im.inlined_digests(fragment).len() == 0)
+    let sections: []Section = im.sections(fragment)
+    let symbols: []Symbol = im.symbols(fragment)
+    let fixups: []Fixup = im.fixups(fragment)
+    if id == 1 {
+        testing::expect(sections.len() == 1 && symbols.len() == 1 && fixups.len() == 0)
+        testing::expect(sections[0].bytes.view(data)[0] == 0xc3)
+        testing::expect(symbols[0].range() != null)
+        return
+    }
+    testing::expect(sections.len() == 3 && symbols.len() == 4 && fixups.len() == 3)
+    testing::expect(sections[0].permissions == Permissions.Code && sections[0].alignment_log == 4)
+    testing::expect(String.over(sections[0].bytes.view(data)) == "\x90\xcc\xc3\x00")
+    testing::expect(
+        sections[1].pc_table
+        && sections[1].permissions == Permissions.ReadOnly
+        && sections[1].alignment_log == 3,
+    )
+    testing::expect(String.over(sections[1].bytes.view(data)) == "\x34\x12\x00\xff")
+    testing::expect(
+        sections[2].permissions == Permissions.Writable
+        && sections[2].storage == Storage.ThreadLocal,
+    )
+    testing::expect(
+        sections[2].bytes.len == 0
+        && sections[2].zero_fill == 0x1_0000_0040
+        && sections[2].alignment_log == 5,
+    )
+    let local: Linkage = symbols[0].linkage
+    match local {
+        Linkage.Local => {
+            testing::expect(
+                local.range.section == 0 && local.range.offset == 0 && local.range.size == 4,
+            )
+        }
+        _ => panic("expected local symbol")
+    }
+    testing::expect(symbols[0].local_code == null)
+    let exported: Linkage = symbols[1].linkage
+    match exported {
+        Linkage.Exported => exported.definition.name.expect_name(data, "C", "entry")
+        _ => panic("expected exported symbol")
+    }
+    let global: Linkage = symbols[2].linkage
+    match global {
+        Linkage.Global => {
+            global.definition.name.expect_name(data, "pkg::mod", "state")
+            testing::expect(
+                global.definition.range.section == 2
+                && global.definition.range.offset == 0x1_0000_0000
+                && global.definition.range.size == 8,
+            )
+        }
+        _ => panic("expected global symbol")
+    }
+    let imported: Linkage = symbols[3].linkage
+    match imported {
+        Linkage.Imported => imported.name.expect_name(data, "runtime", "kova_caller")
+        _ => panic("expected imported symbol")
+    }
+    testing::expect(symbols[3].range() == null)
+    testing::expect(
+        fixups[0].section == 0
+        && fixups[0].symbol == 3
+        && fixups[0].offset == 1
+        && fixups[0].kind == 0x1234
+        && fixups[0].addend == -9223372036854775808,
+    )
+    testing::expect(
+        fixups[1].section == 1
+        && fixups[1].symbol == 0
+        && fixups[1].offset == 0
+        && fixups[1].kind == 39
+        && fixups[1].addend == -4,
+    )
+    testing::expect(
+        fixups[2].section == 2
+        && fixups[2].symbol == 2
+        && fixups[2].offset == 0x1_0000_0008
+        && fixups[2].kind == 0xffff
+        && fixups[2].addend == 9223372036854775807,
+    )
+}
+
+fn (n: Name).expect_name(data: []u8, scope: String, spelling: String) {
+    testing::expect(String.over(n.scope.view(data)) == scope)
+    testing::expect(String.over(n.spelling.view(data)) == spelling)
+    testing::expect(n.hash == spelling_hash(spelling))
+}
+
+fn check_request(id: u32, vector: String) !WireError {
+    let bytes: List<u8> = vector_bytes(vector)
+    let p: Packet<Request> = try decode_request(bytes.clone())
+    let r: Request = p.rows
+    testing::expect(r.root.fragment == 0 && r.root.symbol == 1)
+    testing::expect(r.image.fragments().len() == 2)
+    r.image.expect_fragment(p.data, 0, 0)
+    r.image.expect_fragment(p.data, 1, 1)
+    testing::expect((r.mode == RuntimeMode.Release) == (id == 0))
+    testing::expect(r.checked_heap == (id == 0))
+    match r.entry {
+        Entry.Program => {
+            let program: Program = r.entry.program
+            if id == 0 {
+                testing::expect(
+                    program.backend == IoBackend.Threads && program.status == ExitStatus.ReturnedU8,
+                )
+                testing::expect(program.argv.len() == 3)
+                testing::expect(String.over(p.bytes(program.argv[0])) == "package name")
+                testing::expect(p.bytes(program.argv[1]).len() == 0)
+                testing::expect(String.over(p.bytes(program.argv[2])) == "one two")
+            } else {
+                testing::expect(
+                    id == 1
+                    && program.backend == IoBackend.Auto
+                    && program.status == ExitStatus.Zero
+                    && program.argv.len() == 0,
+                )
+            }
+        }
+        Entry.TestCase => {
+            testing::expect(id == 2 && r.entry.parent == 42 && r.entry.guard == 7)
+            r.entry.launch.expect_launch(p.data, 1)
+        }
+        Entry.Tests => {
+            let tests: Tests = r.entry.tests
+            testing::expect(
+                id == 3
+                && tests.parent == 9
+                && tests.guard == -1
+                && tests.backend == IoBackend.Threads,
+            )
+            testing::expect(tests.roots.len() == 2 && tests.sockets.len() == 2)
+            testing::expect(tests.roots[0].fragment == 1 && tests.roots[0].symbol == 0)
+            testing::expect(tests.roots[1].fragment == 0 && tests.roots[1].symbol == 1)
+            testing::expect(tests.sockets[0] == 7 && tests.sockets[1] == 5)
+        }
+    }
+    testing::expect(try encode_request(p) == bytes)
+    for cut in 0..<bytes.len() {
+        testing::expect(decode_request(List<u8>.from(bytes[..<cut])).error == WireError.BadWire)
+    }
+    var trailing: List<u8> = bytes.clone()
+    trailing->push(0)
+    testing::expect(decode_request(own trailing).error == WireError.BadWire)
+    let bad_header: [4]usize = [6, 8, 9, 10]
+    for at in bad_header {
+        var bad: List<u8> = bytes.clone()
+        bad[at] = 0xff
+        testing::expect(decode_request(own bad).error == WireError.BadWire)
+    }
+    if id == 0 {
+        let bad_program: [6]usize = [11, 12, 13, 17, 48, 52]
+        for at in bad_program {
+            var bad: List<u8> = bytes.clone()
+            bad[at] = 0xff
+            testing::expect(decode_request(own bad).error == WireError.BadWire)
+        }
+        var argv: List<u8> = bytes.clone()
+        argv[21] = 0
+        testing::expect(decode_request(own argv).error == WireError.BadWire)
+    }
+    if id == 3 {
+        var bad: List<u8> = bytes.clone()
+        bad[24] = 3  // first test root's fragment index
+        testing::expect(decode_request(own bad).error == WireError.BadWire)
+    }
+}
+
+fn (launch: Test).expect_launch(data: []u8, id: u32) {
+    let note: ?Span = launch.note
+    match launch.capability {
+        TestIo.Real => {
+            testing::expect(id == 0 && launch.seed == 77 && launch.backend == IoBackend.Auto)
+            testing::expect(String.over(launch.capability.cwd.view(data)) == "/pkg/src")
+            if note == null {
+                panic("missing real test note")
+            }
+            testing::expect(String.over(note.view(data)) == "/note")
+        }
+        TestIo.Simulated => {
+            testing::expect(
+                id == 1
+                && launch.seed == 0xffff_ffff_ffff_ffff
+                && launch.backend == IoBackend.Threads,
+            )
+            testing::expect(
+                String.over(launch.capability.testdata.view(data)) == "/pkg/src/testdata",
+            )
+            if note == null {
+                panic("missing simulated test note")
+            }
+            testing::expect(String.over(note.view(data)) == "/panic")
+        }
+        TestIo.None => {
+            testing::expect(
+                id == 2 && launch.seed == 0 && note == null && launch.backend == IoBackend.Auto,
+            )
+        }
+    }
+}
+
+fn check_forked(id: u32, vector: String) !WireError {
+    let bytes: List<u8> = vector_bytes(vector)
+    let p: Packet<ForkedTest> = try decode_forked_test(bytes.clone())
+    let roots: [3]u32 = [3, 1, 0]
+    testing::expect(p.rows.root == roots[usize(id)])
+    p.rows.launch.expect_launch(p.data, id)
+    testing::expect(try encode_forked_test(p) == bytes)
+    for cut in 0..<bytes.len() {
+        testing::expect(decode_forked_test(List<u8>.from(bytes[..<cut])).error == WireError.BadWire)
+    }
+    var trailing: List<u8> = bytes.clone()
+    trailing->push(0)
+    testing::expect(decode_forked_test(own trailing).error == WireError.BadWire)
+    var tag: List<u8> = bytes.clone()
+    tag[4] = 3
+    testing::expect(decode_forked_test(own tag).error == WireError.BadWire)
+    var final_nul: List<u8> = bytes.clone()
+    final_nul[bytes.len() - 1] = 'x'
+    testing::expect(decode_forked_test(own final_nul).error == WireError.BadWire)
+    if id == 0 {
+        var embedded_nul: List<u8> = bytes.clone()
+        embedded_nul[9] = 0
+        testing::expect(decode_forked_test(own embedded_nul).error == WireError.BadWire)
+    }
+}
+
+fn check_elf(scope: String, spelling: String, expected: String) !WireError {
+    var p = Packet<Image>.new(Image.new())
+    let name: Name = try p->name(scope, spelling)
+    let out: List<u8> = p.elf_name(name)
+    testing::expect(String.over(out) == expected)
+}
+
+fn check_hash(n: usize, expected: u64) {
+    let spelling = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+    testing::expect(spelling_hash(spelling[..<n]) == expected)
+}
+
+test "built rows share one byte pool and refuse invalid extents before encoding" {
+    var p = Packet<Image>.new(Image.new())
+    let entry: Name = try p->written_test(37)
+    entry.expect_name(p.data, "runtime", "kova_native_test_37")
+    let hash: Name = try p->runtime(HASH_SEED_SPELLING)
+    hash.expect_name(p.data, "runtime", "kova_hash_seed")
+    let name: Name = try p->foreign("entry", "std::probe")
+    name.expect_name(p.data, "std-c:std::probe", "entry")
+    let foreign: Name = try p->foreign("entry", null)
+    foreign.expect_name(p.data, "foreign", "entry")
+    testing::expect(name.hash == foreign.hash)
+    testing::expect(String.over(foreign_binding_key("entry", true)) == "bridge:entry")
+    testing::expect(String.over(foreign_binding_key("entry", false)) == "entry")
+    let section = Section{ permissions: Permissions.Code, bytes: try p->append_bytes("\xc3"), .. }
+    let link = Symbol{
+        linkage: Linkage.Exported{
+            definition: Definition{ name: entry, range: Range{ section: 0, size: 1, .. } },
+        },
+        ..
+    }
+    let index: u32 = try p.rows->append_fragment([section], [link], [], [], true)
+    let wire: List<u8> = try encode_fragment(p, index)
+    let decoded: Packet<Image> = try decode_fragment(own wire)
+    let fragment: Fragment = decoded.rows.fragments()[0]
+    testing::expect(!fragment.from_pack)
+    testing::expect(String.over(decoded.bytes(decoded.rows.sections(fragment)[0].bytes)) == "\xc3")
+    let bad = Fixup{ section: 0, offset: 1, symbol: 0, kind: 39, .. }
+    let bad_index: u32 = try p.rows->append_fragment([section], [link], [bad], [], false)
+    testing::expect(encode_fragment(p, bad_index).error == WireError.BadWire)
+    testing::expect(encode_fragment(p, 3).error == WireError.BadWire)
+}
+
+test "wire row budgets are cumulative on read and write" {
+    let counts: [12]u8 = [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    var r = Reader{ data: List<u8>.from(counts), budget: 7, .. }
+    testing::expect(try r->count(SOCKET_ROW) == 1)
+    testing::expect(r->count(SOCKET_ROW).error == WireError.BadWire)
+    var w = Writer{ budget: 7, .. }
+    try w->records(1, SOCKET_ROW)
+    testing::expect(w->records(1, SOCKET_ROW).error == WireError.TooLarge)
+    testing::expect(w.bytes.len() == 4)
+}
