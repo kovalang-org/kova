@@ -1,0 +1,169 @@
+import std::testing
+
+fn fixture_target() Target {
+    return Target{ arch: Arch.X8664, os: Os.Linux }
+}
+
+fn expect_bad(bytes: own List<u8>, table_len: usize) {
+    let table: Table!ReadError = decode(".", fixture_target(), own bytes, table_len)
+    let err: ?ReadError = table.error
+    if err != null {
+        testing::expect(err == ReadError.BadWire)
+    } else {
+        panic("bad C wire was accepted")
+    }
+}
+
+fn empty_wire() List<u8> {
+    var bytes = List<u8>.from([75, 67, 82, 1, 0, 0])
+    // Seven named runs, symbols, file paths and diagnostics.
+    bytes->append([40]u8.filled(0))
+    return bytes
+}
+
+test "C table envelope and counts are bounded by their section" {
+    let valid: List<u8> = empty_wire()
+    let table: Table = try decode(".", fixture_target(), valid.clone(), valid.len())
+    testing::expect(table.functions().len() == 0)
+    testing::expect(table.receipt() == null)
+    for i in 0..<valid.len() {
+        expect_bad(List<u8>.from(valid[..<i]), i)
+    }
+    var wrong: List<u8> = valid.clone()
+    wrong[3] = 2
+    expect_bad(own wrong, valid.len())
+    var target: List<u8> = valid.clone()
+    target[4] = 1
+    expect_bad(own target, valid.len())
+    var count: List<u8> = valid.clone()
+    count[9] = 255
+    expect_bad(own count, valid.len())
+    var trailing: List<u8> = valid.clone()
+    trailing->push(0)
+    expect_bad(own trailing, valid.len() + 1)
+    expect_bad(valid.clone(), valid.len() + 1)
+}
+
+fn pointer_wire(levels: usize) List<u8> {
+    var bytes = List<u8>.from([75, 67, 82, 1, 0, 0, 0, 0, 0, 0])
+    bytes->append([1, 0, 0, 0, 1, 0, 0, 0, 'a'])
+    for _ in 0..<levels {
+        bytes->push(4)
+    }
+    bytes->push(0)  // Void leaf.
+    for _ in 0..<levels {
+        bytes->append([5]u8.filled(0))  // const flag and spelling for each pointer.
+    }
+    bytes->append([53]u8.filled(0))  // Typedef spelling, location and eight empty runs.
+    return bytes
+}
+
+test "C table rejects duplicate names, bad tags and overdeep types" {
+    var duplicate = List<u8>.from([75, 67, 82, 1, 0, 0, 0, 0, 0, 0])
+    duplicate->append([2, 0, 0, 0, 1, 0, 0, 0, 'a', 1, 0, 0, 0, 'a'])
+    duplicate->append([76]u8.filled(0))  // Two otherwise complete void typedef rows and eight empty runs.
+    let duplicate_len: usize = duplicate.len()
+    expect_bad(own duplicate, duplicate_len)
+    var bad_tag: List<u8> = pointer_wire(0)
+    bad_tag[19] = 9
+    let bad_len: usize = bad_tag.len()
+    expect_bad(own bad_tag, bad_len)
+    let limit: List<u8> = pointer_wire(341)
+    let table: Table = try decode(".", fixture_target(), limit.clone(), limit.len())
+    var node: Ctype = table.type_at(table.typedefs()[0].value.type_)
+    for _ in 0..<341 {
+        match node {
+            Ctype.Pointer => node = table.type_at(node.to)
+            _ => panic("short C pointer chain")
+        }
+    }
+    match node {
+        Ctype.Void => {}
+        _ => panic("C pointer chain did not end in void")
+    }
+    let deep: List<u8> = pointer_wire(342)
+    let deep_len: usize = deep.len()
+    expect_bad(own deep, deep_len)
+}
+
+fn signature_wire(spelling: bool, param_name: bool) List<u8> {
+    var bytes = List<u8>.from([75, 67, 82, 1, 0, 0, 0, 0, 0, 0])
+    bytes->append([1, 0, 0, 0, 1, 0, 0, 0, 'a'])  // One typedef key.
+    bytes->append([6, 1, 0, 0, 0, 1, 0])  // Function type, one bool parameter, void result.
+    if spelling {
+        bytes->append([1, 0, 0, 0, 5, 0, 0, 0, '_', 'B', 'o', 'o', 'l'])
+    } else {
+        bytes->append([0, 0, 0, 0])
+    }
+    bytes->append([0, 0, 0, 0])  // Result spelling.
+    if param_name {
+        bytes->append([1, 0, 0, 0, 1, 0, 0, 0, 'p'])
+    } else {
+        bytes->append([0, 0, 0, 0])
+    }
+    bytes->append([11]u8.filled(0))  // Remaining signature fields.
+    bytes->append([53]u8.filled(0))  // Typedef spelling, location and eight empty runs.
+    return bytes
+}
+
+test "C table rejects incomplete parameter rows before publication" {
+    let valid: List<u8> = signature_wire(true, true)
+    let table: Table = try decode(".", fixture_target(), valid.clone(), valid.len())
+    testing::expect(table.typedefs().len() == 1)
+    for i in 0..<valid.len() {
+        expect_bad(List<u8>.from(valid[..<i]), i)
+    }
+    let no_spelling: List<u8> = signature_wire(false, true)
+    let no_spelling_len: usize = no_spelling.len()
+    expect_bad(own no_spelling, no_spelling_len)
+    let no_name: List<u8> = signature_wire(true, false)
+    let no_name_len: usize = no_name.len()
+    expect_bad(own no_name, no_name_len)
+}
+
+test "C table validates booleans and the optional receipt" {
+    let bare: List<u8> = empty_wire()
+    let len: usize = bare.len()
+    var receipt: List<u8> = bare.clone()
+    receipt->append([75, 67, 80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let table: Table = try decode(".", fixture_target(), receipt.clone(), len)
+    testing::expect(table.receipt() != null)
+    for i in (len + 1)..<receipt.len() {
+        expect_bad(List<u8>.from(receipt[..<i]), len)
+    }
+    receipt[len + 3] = 2
+    expect_bad(receipt.clone(), len)
+    receipt[len + 3] = 1
+    receipt[len + 8] = 2
+    expect_bad(own receipt, len)
+}
+
+test "C reader distinguishes empty in-memory text from a missing file" {
+    let request = Request{ target: fixture_target(), path: "missing-kova-reader-test/c.h", .. }
+    let missing: Table!ReadError = request.read()
+    let err: ?ReadError = missing.error
+    if err != null {
+        testing::expect(err == ReadError.NoHeader)
+    } else {
+        panic("missing C header was read")
+    }
+    let empty = Request{
+        target: request.target,
+        path: request.path.clone(),
+        text: List<u8>.new(),
+        ..
+    }
+    let table: Table = try empty.read()
+    testing::expect(table.errors().len() == 0)
+    testing::expect(table.files().len() == 1)
+}
+
+test "C symbol framing preserves component boundaries" {
+    let read = SymbolRole.Call
+    testing::expect(read.internal_symbol(["read__fn", "a"]) == "kova_c_call_8_read__fna")
+    testing::expect(read.internal_symbol(["read", "fn__a"]) == "kova_c_call_4_readfn__a")
+    testing::expect(
+        SymbolRole.CallbackEntry.internal_symbol(["12_a_b", "u8", "3"])
+        == "kova_cb_entry_6_12_a_b2_u83",
+    )
+}

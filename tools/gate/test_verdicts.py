@@ -280,7 +280,7 @@ class Receipts(unittest.TestCase):
 
         self.assertEqual(checks.call_args_list[0].args, ('zig-fmt', ['zig', 'fmt', '--check', './src/main.zig']))
         (install,) = [call for call in checks.call_args_list if call.args[0] == 'release-build']
-        self.assertEqual(install.args, ('release-build', ['zig', 'build', 'install', 'cases-runner',
+        self.assertEqual(install.args, ('release-build', ['zig', 'build', 'install', 'cases-runner', 'c-table-fixture',
                          '--summary', 'all', '-p', g.prefix, '-Doptimize=ReleaseSafe',
                          '-Dverify-lowered=true']))
         self.assertIsNone(install.kwargs['prepare'])

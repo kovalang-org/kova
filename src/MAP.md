@@ -26,6 +26,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`c_namespace.zig`](c_namespace.zig) — Private linkage names of the native code a system link takes, apart from the C names a program's C reserves; the runtime keeps its own names (`runtimeClash`).
 - [`c_side.zig`](c_side.zig) — The side file of a package's `c.h` (src/design/build.md, Implementation): `#include` of it, then a `_Static_assert` for each `c::` name the program uses, that the C compiler reads it as the table did: function types, including the size, sign and rank of integers and of ones behind pointer parameters and results; constants; scalar typedefs and enums; and record layout (size, alignment and each field's offset, size and kind).
 - [`c_symbols.zig`](c_symbols.zig) — Internal C symbols.
+- [`c_table_fixture.zig`](c_table_fixture.zig) — Native parity fixture for the archive and its Kova consumer.
 - [`c_target.zig`](c_target.zig) — C preprocessor check that the toolchain's widths and byte order match the target.
 - [`c_tools.zig`](c_tools.zig) — Tool lookup and identity for C builds and their caches.
 - [`c_type_spelling.zig`](c_type_spelling.zig) — Type spellings for C declarations and entry diagnostics.

@@ -1323,7 +1323,7 @@ class GatePlan(unittest.TestCase):
                          ['zig-fmt', 'debug-units', 'python-tests', 'kova-check', 'release-build', 'threaded-fixture',
                           'case-containment', 'case-classes', 'value-fuzz', 'core', 'native-probes',
                           'cases', 'cases-diagnostics', 'checking-heap', 'test-slow', 'linux-arm64', 'macos-arm64',
-                          'difftest', 'check-docs'])
+                          'difftest', 'check-docs', 'c-table-parity'])
         self.assertTrue(all(line.startswith('  run  ') for line in lines[1:-1]))
         self.assertEqual(lines[-1], '  skip: std-pack-build, matrix, ownership-fuzz, facts-matrix, release-compile, facts-probes, release-units, '
                                     'facts, sanitized-runtime, written-static, core-acceptance, core-lox, '
@@ -1371,11 +1371,11 @@ class GatePlan(unittest.TestCase):
         # Its lane, and what every machine runs of its own.
         self.assertEqual({lane for lane, (run, _) in rows.items() if run},
                          {'macos-arm64', 'release-build', 'fragment-cache', 'incremental', 'runtime-conformance',
-                          'std-pack-build', 'std-pack', 'std-pack-diff', 'std-prefix-diff'})
+                          'std-pack-build', 'std-pack', 'std-pack-diff', 'std-prefix-diff', 'c-table-parity'})
         self.assertIsNone(batch_not_here('runtime-conformance'))
         self.assertRegex(rows['macos-arm64'][1], r'^the ordinary pass of every case on this machine, .*the TLS suites '
                                                  r'that run on macOS$')
-        for lane in ('fragment-cache', 'incremental'):
+        for lane in ('fragment-cache', 'incremental', 'c-table-parity'):
             with self.subTest(lane):
                 only = configure('full', lane, Diff(()), Path('/missing.jsonl'))
                 rows = plan(only, Support(test_slow=True, probe_tier=True))
@@ -1384,7 +1384,7 @@ class GatePlan(unittest.TestCase):
         main = configure('main', 'macos-arm64', Diff(()), Path('/missing.jsonl'))
         rows = plan(main, Support(test_slow=True, probe_tier=True))
         self.assertFalse(any(run for lane, (run, _) in rows.items() if lane.startswith('std-')))
-        self.assertFalse(rows['release-build'][0])
+        self.assertTrue(rows['release-build'][0])
         self.assertRegex(rows['macos-arm64'][1],
                          r'^the ordinary pass of a sample of the cases \(each pass over 3 a subject')
         self.assertEqual(sample_lines(main, ['macos-arm64', 'runtime-conformance'])[0], '')

@@ -1,0 +1,123 @@
+//! Own the archive result only long enough to copy its counted bytes.
+
+import c
+import std
+import std::path
+import std::ptr
+
+pub struct Environment {
+    pub includes: List<String>,
+    pub cpath: ?String,
+    pub c_include_path: ?String,
+    pub source_date_epoch: ?String,
+}
+
+pub struct Request {
+    pub target: Target,
+    pub path: String,
+    pub text: ?List<u8> = null,
+    pub names: List<String> = List<String>.new(),
+    pub environment: ?Environment = null,
+    pub trace: bool = false,
+}
+
+// A non-null empty span means supplied but empty, not absent. c::kova_cread
+// never retains the caller's inputs, including the pointer to this sentinel.
+fn request_span(bytes: []u8, empty: []u8) c::kova_cread_span {
+    var out = c::kova_cread_span.zero()
+    if bytes.len() == 0 {
+        out.data = ptr::of(empty[0])
+    } else {
+        out.data = ptr::of(bytes[0])
+        out.len = bytes.len()
+    }
+    return out
+}
+
+struct ForeignBlob implements std::Cleanup {
+    buffer: c::kova_cread_buffer,
+}
+
+#c(never_blocks)
+fn (blob: mut ForeignBlob)->cleanup() {
+    c::kova_cread_free(mut blob.buffer)
+}
+
+struct Copied {
+    bytes: List<u8>,
+    table_len: usize,
+}
+
+#c(blocks)
+fn (r: Request).copy_wire() Copied!ReadError {
+    let target: String = r.target.name()
+    var request = c::kova_cread_request.zero()
+    request.abi_version = c::KOVA_CREAD_ABI_VERSION
+    request.mode = c::KOVA_CREAD_TABLE
+    if r.trace {
+        request.mode = c::KOVA_CREAD_TRACE
+    }
+    request.target = request_span(target, target)
+    request.path = request_span(r.path, target)
+    if r.text != null {
+        request.text = request_span(r.text, target)
+    }
+    var names = List<c::kova_cread_span>.new()
+    for name in r.names {
+        names->push(request_span(name, target))
+    }
+    if names.len() != 0 {
+        request.names = ptr::of(names[0])
+        request.names_len = names.len()
+    }
+    var includes = List<c::kova_cread_span>.new()
+    var environment = c::kova_cread_env.zero()
+    if r.environment != null {
+        for include in r.environment.includes {
+            includes->push(request_span(include, target))
+        }
+        if includes.len() != 0 {
+            environment.includes = ptr::of(includes[0])
+            environment.includes_len = includes.len()
+        }
+        if r.environment.cpath != null {
+            environment.cpath = request_span(r.environment.cpath, target)
+        }
+        if r.environment.c_include_path != null {
+            environment.c_include_path = request_span(r.environment.c_include_path, target)
+        }
+        if r.environment.source_date_epoch != null {
+            environment.source_date_epoch = request_span(r.environment.source_date_epoch, target)
+        }
+        request.env = ptr::of(environment)
+    }
+    var blob = ForeignBlob{ buffer: c::kova_cread_buffer.zero() }
+    let status: i32 = c::kova_cread(request, mut blob.buffer)
+    match status {
+        c::KOVA_CREAD_OK => {}
+        c::KOVA_CREAD_INVALID_REQUEST => return ReadError.InvalidRequest
+        c::KOVA_CREAD_NO_HEADER => return ReadError.NoHeader
+        c::KOVA_CREAD_OUT_OF_MEMORY => return ReadError.OutOfMemory
+        _ => return ReadError.ReaderFailed
+    }
+    let size: usize = blob.buffer.len
+    let table_len: usize = blob.buffer.table_len
+    if (
+        blob.buffer.data == null
+        || size > MAX_WIRE
+        || table_len == 0
+        || table_len > size
+        || (table_len < size) != r.trace
+    ) {
+        return ReadError.BadWire
+    }
+    return Copied{ bytes: ptr::read_bytes(blob.buffer.data, size), table_len: table_len }
+}
+
+/// On success the returned table is independent of both the request and the library.
+/// C diagnostics are rows in the table, not read errors.
+pub fn (r: Request).read() Table!ReadError {
+    let copied: Copied = try r.copy_wire()
+    let root: String = path::dirname(r.path).clone()
+    return try decode(own root, r.target, own copied.bytes, copied.table_len)
+}

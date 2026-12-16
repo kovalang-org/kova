@@ -1,0 +1,635 @@
+//! KCR/KCP version 1. Field order is the wire order in c_header_wire.zig.
+
+import std
+import std::math
+
+pub enum ReadError implements std::Error, std::Equality {
+    BadWire,
+    InvalidRequest,
+    NoHeader,
+    OutOfMemory,
+    ReaderFailed,
+}
+
+// Spans and type IDs are u32. Check the extent before copying foreign memory.
+const MAX_WIRE: usize = 0xffff_ffff
+const MAX_DEPTH: usize = 1024
+
+struct Decoder {
+    table: Table,
+    at: usize,
+    end: usize,
+    jobs: List<TypeJob> = List<TypeJob>.new(),
+}
+
+/// Takes the only byte owner. A zero-length suffix means there is no receipt.
+pub fn decode(
+    root: own String,
+    target: Target,
+    bytes: own List<u8>,
+    table_len: usize,
+) Table!ReadError {
+    if bytes.len() > MAX_WIRE || table_len > bytes.len() {
+        return ReadError.BadWire
+    }
+    var d = Decoder{
+        table: Table{ wire: own bytes, table_len: table_len, root: own root, target_: target, .. },
+        at: 0,
+        end: table_len,
+        ..
+    }
+    try d->table_rows(target)
+    if d.at != d.end {
+        return ReadError.BadWire
+    }
+    d.end = d.table.wire.len()
+    if d.at != d.end {
+        d.table.receipt_ = try d->receipt_rows()
+        if d.at != d.end {
+            return ReadError.BadWire
+        }
+    }
+    return d.table
+}
+
+fn (d: mut Decoder)->take(n: usize) Span!ReadError {
+    if n > d.end - d.at {
+        return ReadError.BadWire
+    }
+    let out = Span{ start: u32(d.at), len: u32(n) }
+    d.at += n
+    return out
+}
+
+fn (d: mut Decoder)->byte() u8!ReadError {
+    let span: Span = try d->take(1)
+    return d.table.wire[usize(span.start)]
+}
+
+fn (d: mut Decoder)->word() u16!ReadError {
+    let span: Span = try d->take(2)
+    return u16.from_little_endian(d.table.bytes(span))
+}
+
+fn (d: mut Decoder)->dword() u32!ReadError {
+    let span: Span = try d->take(4)
+    return u32.from_little_endian(d.table.bytes(span))
+}
+
+fn (d: mut Decoder)->qword() u64!ReadError {
+    let span: Span = try d->take(8)
+    return u64.from_little_endian(d.table.bytes(span))
+}
+
+fn (d: mut Decoder)->flag() bool!ReadError {
+    match try d->byte() {
+        0 => return false
+        1 => return true
+        _ => return ReadError.BadWire
+    }
+}
+
+// Bound every allocation by a lower bound on the bytes its elements consume.
+fn (d: mut Decoder)->count(min_width: usize) usize!ReadError {
+    let n = usize(try d->dword())
+    if n > (d.end - d.at) / min_width {
+        return ReadError.BadWire
+    }
+    return n
+}
+
+fn (d: mut Decoder)->text() Span!ReadError {
+    let n = usize(try d->dword())
+    return try d->take(n)
+}
+
+fn (d: mut Decoder)->maybe_text() ?Span!ReadError {
+    if try d->flag() {
+        return try d->text()
+    }
+    return null
+}
+
+fn (d: mut Decoder)->texts() List<Span>!ReadError {
+    let n: usize = try d->count(4)
+    return try d->read_texts(n)
+}
+
+// Consumers index these runs by parameter position, not by their wire counts.
+fn (d: mut Decoder)->parameter_texts(params: TypeRun) List<Span>!ReadError {
+    let n: usize = try d->count(4)
+    if n != params.len {
+        return ReadError.BadWire
+    }
+    return try d->read_texts(n)
+}
+
+fn (d: mut Decoder)->read_texts(n: usize) List<Span>!ReadError {
+    var out = List<Span>.new()
+    out->reserve(n)
+    for _ in 0..<n {
+        out->push(try d->text())
+    }
+    return out
+}
+
+fn (d: mut Decoder)->file_path() FilePath!ReadError {
+    return FilePath{ local: try d->flag(), name: try d->text() }
+}
+
+fn (d: mut Decoder)->location() Location!ReadError {
+    return Location{
+        file: try d->file_path(),
+        line: try d->dword(),
+        col: try d->dword(),
+        text: try d->text(),
+    }
+}
+
+fn (d: mut Decoder)->magic(kind: u8) !ReadError {
+    if try d->byte() != 'K' || try d->byte() != 'C' || try d->byte() != kind || try d->byte() != 1 {
+        return ReadError.BadWire
+    }
+}
+
+fn (d: mut Decoder)->table_rows(target: Target) !ReadError {
+    try d->magic('R')
+    let arch: u8
+    if target.arch == Arch.X8664 {
+        arch = 0
+    } else {
+        arch = 1
+    }
+    let os: u8
+    match target.os {
+        Os.Linux => os = 0
+        Os.Macos => os = 1
+        Os.Windows => os = 2
+    }
+    if try d->byte() != arch || try d->byte() != os {
+        return ReadError.BadWire
+    }
+    d.table.functions_ = try d->named_rows(Decoder.read_function)
+    d.table.typedefs_ = try d->named_rows(Decoder.read_typedef)
+    d.table.records_ = try d->named_rows(Decoder.read_record)
+    d.table.enums_ = try d->named_rows(Decoder.read_enum)
+    d.table.constants_ = try d->named_rows(Decoder.read_constant)
+    d.table.macros_ = try d->named_rows(Decoder.read_macro)
+    d.table.globals_ = try d->named_rows(Decoder.read_global)
+    d.table.symbols_ = try d->texts()
+    let files: usize = try d->count(5)
+    d.table.files_->reserve(files)
+    for _ in 0..<files {
+        d.table.files_->push(try d->file_path())
+    }
+    let errors: usize = try d->count(21)
+    d.table.errors_->reserve(errors)
+    for _ in 0..<errors {
+        let at: Location = try d->location()
+        let message: Span = try d->text()
+        d.table.errors_->push(Diagnostic{ at: at, message: message })
+    }
+}
+
+fn bytes_order(a: []u8, b: []u8) i32 {
+    let n: usize = math::min(a.len(), b.len())
+    for i in 0..<n {
+        if a[i] != b[i] {
+            return i32(a[i]) - i32(b[i])
+        }
+    }
+    if a.len() < b.len() {
+        return -1
+    }
+    if a.len() > b.len() {
+        return 1
+    }
+    return 0
+}
+
+fn (d: mut Decoder)->named_rows<T>(read: fn(mut Decoder) T!ReadError) List<Named<T>>!ReadError {
+    let n: usize = try d->count(5)
+    var keys = List<Span>.new()
+    keys->reserve(n)
+    for _ in 0..<n {
+        keys->push(try d->text())
+    }
+    if n > d.end - d.at {
+        return ReadError.BadWire
+    }
+    try d.table.unique_names(keys)
+    var rows = List<Named<T>>.new()
+    rows->reserve(n)
+    for key in keys {
+        rows->push(Named<T>{ name: key, value: try read(mut d) })
+    }
+    return rows
+}
+
+fn (table: Table).unique_names(names: []Span) !ReadError {
+    if names.len() < 2 {
+        return
+    }
+    var sorted = List<Span>.from(names)
+    sorted->sort_by(fn(a: Span, b: Span) bool {
+        return bytes_order(table.bytes(a), table.bytes(b)) < 0
+    })
+    for i in 1..<sorted.len() {
+        if bytes_order(table.bytes(sorted[i - 1]), table.bytes(sorted[i])) == 0 {
+            return ReadError.BadWire
+        }
+    }
+}
+
+// A type is allocated before its children. Continuations complete the node without
+// retaining a reference into a growable list, or recursing on the task stack.
+enum TypeJob {
+    Read {
+        id: TypeId,
+        depth: usize,
+    },
+    PointerTail {
+        id: TypeId,
+        child: TypeId,
+    },
+    FunctionParams {
+        id: TypeId,
+        run: TypeRun,
+        next: usize,
+        depth: usize,
+    },
+    FunctionTail {
+        id: TypeId,
+        params: TypeRun,
+        result: TypeId,
+    },
+}
+
+fn (d: mut Decoder)->type_slot() TypeId {
+    let id = TypeId{ index: u32(d.table.types.len()) }
+    d.table.types->push(Ctype.Void)
+    return id
+}
+
+fn (d: mut Decoder)->param_slots() TypeRun!ReadError {
+    let n: usize = try d->count(1)
+    let start: usize = d.table.params.len()
+    // Pending nested signatures have not consumed their parameter bytes yet.
+    // Bound their combined reservations, not just each individual count.
+    if n > d.table.table_len - start {
+        return ReadError.BadWire
+    }
+    d.table.params->reserve(n)
+    for _ in 0..<n {
+        // Each slot is filled before the run becomes visible.
+        d.table.params->push(TypeId{ index: 0 })
+    }
+    return TypeRun{ start: start, len: n }
+}
+
+fn (d: mut Decoder)->type_tree(depth: usize) TypeId!ReadError {
+    let root: TypeId = d->type_slot()
+    d.jobs->push(TypeJob.Read{ id: root, depth: depth })
+    for let job = d.jobs->pop() {
+        match job {
+            TypeJob.Read => try d->type_node(job.id, job.depth)
+            TypeJob.PointerTail => {
+                let id: TypeId = job.id
+                let child: TypeId = job.child
+                let const_: bool = try d->flag()
+                let to_c: Span = try d->text()
+                d.table.types[usize(id.index)] = Ctype.Pointer{
+                    to: child,
+                    const_: const_,
+                    to_c: to_c,
+                }
+            }
+            TypeJob.FunctionParams => {
+                let id: TypeId = job.id
+                let run: TypeRun = job.run
+                let next: usize = job.next
+                let level: usize = job.depth
+                let child: TypeId = d->type_slot()
+                if next < run.len {
+                    d.table.params[run.start + next] = child
+                    d.jobs->push(
+                        TypeJob.FunctionParams{ id: id, run: run, next: next + 1, depth: level },
+                    )
+                    d.jobs->push(TypeJob.Read{ id: child, depth: level + 2 })
+                } else {
+                    d.jobs->push(TypeJob.FunctionTail{ id: id, params: run, result: child })
+                    d.jobs->push(TypeJob.Read{ id: child, depth: level + 1 })
+                }
+            }
+            TypeJob.FunctionTail => {
+                let id: TypeId = job.id
+                let params: TypeRun = job.params
+                let result: TypeId = job.result
+                let signature: u32 = try d->signature_tail(params, result)
+                d.table.types[usize(id.index)] = Ctype.Function{ signature: signature }
+            }
+        }
+    }
+    return root
+}
+
+fn (d: mut Decoder)->type_node(id: TypeId, depth: usize) !ReadError {
+    let value: Ctype
+    match try d->byte() {
+        0 => value = Ctype.Void
+        1 => value = Ctype.Bool
+        2 => value = Ctype.Int{ value: try d->integer_type() }
+        3 => value = Ctype.Float{ bits: try d->word() }
+        4 => {
+            if depth + 2 >= MAX_DEPTH {
+                return ReadError.BadWire
+            }
+            let child: TypeId = d->type_slot()
+            d.jobs->push(TypeJob.PointerTail{ id: id, child: child })
+            d.jobs->push(TypeJob.Read{ id: child, depth: depth + 3 })
+            return
+        }
+        5 => value = Ctype.Record{ name: try d->text() }
+        6 => {
+            if depth + 1 >= MAX_DEPTH {
+                return ReadError.BadWire
+            }
+            let run: TypeRun = try d->param_slots()
+            d.jobs->push(TypeJob.FunctionParams{ id: id, run: run, next: 0, depth: depth + 2 })
+            return
+        }
+        7 => {
+            if depth + 2 >= MAX_DEPTH {
+                return ReadError.BadWire
+            }
+            let len: u64 = try d->qword()
+            let item: TypeId = d->type_slot()
+            d.jobs->push(TypeJob.Read{ id: item, depth: depth + 3 })
+            value = Ctype.Array{ len: len, item: item }
+        }
+        8 => value = Ctype.Unsupported{ spelling: try d->text() }
+        _ => return ReadError.BadWire
+    }
+    d.table.types[usize(id.index)] = value
+}
+
+fn (d: mut Decoder)->integer_type() IntType!ReadError {
+    let bits: u16 = try d->word()
+    let signed: bool = try d->flag()
+    let rank: Rank
+    match try d->byte() {
+        0 => rank = Rank.Byte
+        1 => rank = Rank.Short
+        2 => rank = Rank.Int
+        3 => rank = Rank.Long
+        4 => rank = Rank.LongLong
+        _ => return ReadError.BadWire
+    }
+    return IntType{
+        bits: bits,
+        signed: signed,
+        rank: rank,
+        char: try d->flag(),
+        size: try d->flag(),
+    }
+}
+
+fn (d: mut Decoder)->type_params(depth: usize) TypeRun!ReadError {
+    let run: TypeRun = try d->param_slots()
+    for i in run.start..<(run.start + run.len) {
+        let id: TypeId = try d->type_tree(depth)
+        d.table.params[i] = id
+    }
+    return run
+}
+
+fn (d: mut Decoder)->signature_tail(params: TypeRun, result: TypeId) u32!ReadError {
+    let row = Signature{
+        params: params,
+        result: result,
+        c_params: try d->parameter_texts(params),
+        c_result: try d->text(),
+        names: try d->parameter_texts(params),
+        variadic: try d->flag(),
+        spelling: try d->text(),
+        declarator: try d->text(),
+        convention: try d->flag(),
+        primitive_abi: try d->flag(),
+    }
+    let index = u32(d.table.signatures.len())
+    d.table.signatures->push(own row)
+    return index
+}
+
+fn (d: mut Decoder)->read_function() Function!ReadError {
+    let params: TypeRun = try d->type_params(2)
+    let result: TypeId = try d->type_tree(1)
+    let c_params: List<Span> = try d->parameter_texts(params)
+    let c_result: Span = try d->text()
+    let variadic: bool = try d->flag()
+    let old_style: bool = try d->flag()
+    let defined: bool = try d->flag()
+    let symbol: Span = try d->text()
+    let c_type: Span = try d->text()
+    let sig_params: TypeRun = try d->type_params(4)
+    let sig_result: TypeId = try d->type_tree(3)
+    let signature: u32 = try d->signature_tail(sig_params, sig_result)
+    return Function{
+        params: params,
+        result: result,
+        c_params: own c_params,
+        c_result: c_result,
+        variadic: variadic,
+        old_style: old_style,
+        defined: defined,
+        symbol: symbol,
+        c_type: c_type,
+        signature: signature,
+        at: try d->location(),
+    }
+}
+
+fn (d: mut Decoder)->read_typedef() Typedef!ReadError {
+    return Typedef{ type_: try d->type_tree(1), c_type: try d->text(), at: try d->location() }
+}
+
+fn (d: mut Decoder)->read_enum() EnumDecl!ReadError {
+    return EnumDecl{ type_: try d->type_tree(1), at: try d->location() }
+}
+
+fn (d: mut Decoder)->read_record() Record!ReadError {
+    let union_: bool = try d->flag()
+    let size: u64 = try d->qword()
+    let alignment: u64 = try d->qword()
+    let natural_alignment: u64 = try d->qword()
+    let n: usize = try d->count(36)
+    var fields = List<Field>.new()
+    fields->reserve(n)
+    for _ in 0..<n {
+        fields->push(try d->field())
+    }
+    return Record{
+        union_: union_,
+        size: size,
+        alignment: alignment,
+        natural_alignment: natural_alignment,
+        fields: own fields,
+        at: try d->location(),
+        c_type: try d->maybe_text(),
+    }
+}
+
+fn (d: mut Decoder)->field() Field!ReadError {
+    let name: Span = try d->text()
+    let type_: TypeId = try d->type_tree(3)
+    let offset_bits: u64 = try d->qword()
+    let bits: ?u32
+    if try d->flag() {
+        bits = try d->dword()
+    } else {
+        bits = null
+    }
+    return Field{
+        name: name,
+        type_: type_,
+        offset_bits: offset_bits,
+        bits: bits,
+        size: try d->qword(),
+        alignment: try d->qword(),
+        volatile_: try d->flag(),
+        c_type: try d->text(),
+        plain: try d->maybe_text(),
+    }
+}
+
+fn (d: mut Decoder)->read_constant() Constant!ReadError {
+    let value: Value
+    match try d->byte() {
+        0 => value = Value.Int{ low: try d->qword(), high: i64.wrap(try d->qword()) }
+        1 => value = Value.Float{ bits: try d->qword() }
+        2 => value = Value.String{ bytes: try d->text() }
+        _ => return ReadError.BadWire
+    }
+    let at: Location = try d->location()
+    let kind: ConstantKind
+    match try d->byte() {
+        0 => kind = ConstantKind.Enumerator
+        1 => kind = ConstantKind.Define
+        _ => return ReadError.BadWire
+    }
+    return Constant{
+        value: value,
+        at: at,
+        kind: kind,
+        type_: try d->type_tree(1),
+        c_type: try d->text(),
+    }
+}
+
+fn (d: mut Decoder)->read_macro() Macro!ReadError {
+    return Macro{
+        function_like: try d->flag(),
+        params: try d->texts(),
+        why: try d->maybe_text(),
+        c_type: try d->maybe_text(),
+        path: try d->texts(),
+        at: try d->location(),
+    }
+}
+
+fn (d: mut Decoder)->read_global() Global!ReadError {
+    return Global{
+        c_type: try d->text(),
+        fixed: try d->maybe_text(),
+        at: try d->location(),
+        symbol: try d->maybe_text(),
+    }
+}
+
+fn (d: mut Decoder)->receipt_rows() Receipt!ReadError {
+    try d->magic('P')
+    let triple: Span = try d->text()
+    let native: ?CpuProfile
+    if try d->flag() {
+        native = CpuProfile{ triple: try d->text(), features: try d->text() }
+    } else {
+        native = null
+    }
+    let n: usize = try d->count(5)
+    var includes = List<IncludeDir>.new()
+    includes->reserve(n)
+    for _ in 0..<n {
+        includes->push(IncludeDir{ path: try d->text(), present: try d->flag() })
+    }
+    let trace: ?Trace
+    if try d->flag() {
+        trace = try d->trace()
+    } else {
+        trace = null
+    }
+    return Receipt{ triple: triple, cpu: native, includes: own includes, trace: own trace }
+}
+
+fn (d: mut Decoder)->trace() Trace!ReadError {
+    let portable: bool = try d->flag()
+    let n: usize = try d->count(8)
+    // The reader drops traces that would exceed this many observations.
+    if n > 8192 {
+        return ReadError.BadWire
+    }
+    var observations = List<Observation>.new()
+    observations->reserve(n)
+    for _ in 0..<n {
+        let path: FilePath = try d->file_path()
+        let source: ?SourceStamp
+        if try d->flag() {
+            source = try d->source_stamp()
+        } else {
+            source = null
+        }
+        observations->push(
+            Observation{
+                path: path,
+                source: source,
+                directory_listing: try d->flag(),
+                fixed_path: try d->flag(),
+            },
+        )
+    }
+    return Trace{ portable: portable, observations: own observations }
+}
+
+fn (d: mut Decoder)->source_stamp() SourceStamp!ReadError {
+    let kind: u8 = try d->byte()
+    if kind > 10 {
+        return ReadError.BadWire
+    }
+    let inode: u64 = try d->qword()
+    let size: u64 = try d->qword()
+    let mtime: Timestamp = try d->timestamp()
+    let ctime: Timestamp = try d->timestamp()
+    let digest: ?[32]u8
+    if try d->flag() {
+        let span: Span = try d->take(32)
+        let bytes: []u8 = d.table.bytes(span)
+        var hash: [32]u8 = [32]u8.filled(0)
+        for i in 0..<32 {
+            hash[i] = bytes[i]
+        }
+        digest = hash
+    } else {
+        digest = null
+    }
+    return SourceStamp{
+        kind: kind,
+        inode: inode,
+        size: size,
+        mtime: mtime,
+        ctime: ctime,
+        digest: digest,
+    }
+}
+
+fn (d: mut Decoder)->timestamp() Timestamp!ReadError {
+    return Timestamp{ low: try d->qword(), high: i32.wrap(try d->dword()) }
+}

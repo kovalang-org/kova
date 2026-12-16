@@ -1,0 +1,381 @@
+//! Re-encode the interpreted rows, not the bytes they came from. The independent
+//! Zig reader/writer must produce exactly the same bytes on the same fixture.
+
+import std
+import std::fs
+import kova_selfhost::c_table
+
+struct Encoder {
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn (e: mut Encoder)->flag(bit: bool) {
+    if bit {
+        e.bytes->push(1)
+    } else {
+        e.bytes->push(0)
+    }
+}
+
+fn (e: mut Encoder)->count(n: usize) {
+    e.bytes->append(u32.to_little_endian(u32(n)))
+}
+
+fn (e: mut Encoder)->text(t: c_table::Table, span: c_table::Span) {
+    e->count(usize(span.len))
+    e.bytes->append(t.bytes(span))
+}
+
+fn (e: mut Encoder)->maybe_text(t: c_table::Table, span: ?c_table::Span) {
+    e->flag(span != null)
+    if span != null {
+        e->text(t, span)
+    }
+}
+
+fn (e: mut Encoder)->texts(t: c_table::Table, spans: []c_table::Span) {
+    e->count(spans.len())
+    for span in spans {
+        e->text(t, span)
+    }
+}
+
+fn (e: mut Encoder)->path(t: c_table::Table, p: c_table::FilePath) {
+    e->flag(p.local)
+    e->text(t, p.name)
+}
+
+fn (e: mut Encoder)->location(t: c_table::Table, at: c_table::Location) {
+    e->path(t, at.file)
+    e.bytes->append(u32.to_little_endian(at.line))
+    e.bytes->append(u32.to_little_endian(at.col))
+    e->text(t, at.text)
+}
+
+fn (e: mut Encoder)->ctype(t: c_table::Table, id: c_table::TypeId) {
+    let node: c_table::Ctype = t.type_at(id)
+    match node {
+        c_table::Ctype.Void => e.bytes->push(0)
+        c_table::Ctype.Bool => e.bytes->push(1)
+        c_table::Ctype.Int => {
+            e.bytes->push(2)
+            e.bytes->append(u16.to_little_endian(node.value.bits))
+            e->flag(node.value.signed)
+            match node.value.rank {
+                c_table::Rank.Byte => e.bytes->push(0)
+                c_table::Rank.Short => e.bytes->push(1)
+                c_table::Rank.Int => e.bytes->push(2)
+                c_table::Rank.Long => e.bytes->push(3)
+                c_table::Rank.LongLong => e.bytes->push(4)
+            }
+            e->flag(node.value.char)
+            e->flag(node.value.size)
+        }
+        c_table::Ctype.Float => {
+            e.bytes->push(3)
+            e.bytes->append(u16.to_little_endian(node.bits))
+        }
+        c_table::Ctype.Pointer => {
+            e.bytes->push(4)
+            e->ctype(t, node.to)
+            e->flag(node.const_)
+            e->text(t, node.to_c)
+        }
+        c_table::Ctype.Record => {
+            e.bytes->push(5)
+            e->text(t, node.name)
+        }
+        c_table::Ctype.Function => {
+            e.bytes->push(6)
+            e->signature(t, node.signature)
+        }
+        c_table::Ctype.Array => {
+            e.bytes->push(7)
+            e.bytes->append(u64.to_little_endian(node.len))
+            e->ctype(t, node.item)
+        }
+        c_table::Ctype.Unsupported => {
+            e.bytes->push(8)
+            e->text(t, node.spelling)
+        }
+    }
+}
+
+fn (e: mut Encoder)->prototype(
+    t: c_table::Table,
+    run: c_table::TypeRun,
+    result: c_table::TypeId,
+    c_params: []c_table::Span,
+    c_result: c_table::Span,
+) {
+    let params: []c_table::TypeId = t.parameters(run)
+    e->count(params.len())
+    for param in params {
+        e->ctype(t, param)
+    }
+    e->ctype(t, result)
+    e->texts(t, c_params)
+    e->text(t, c_result)
+}
+
+fn (e: mut Encoder)->signature(t: c_table::Table, index: u32) {
+    let f: c_table::Signature = t.signature(index)
+    e->prototype(t, f.params, f.result, f.c_params, f.c_result)
+    e->texts(t, f.names)
+    e->flag(f.variadic)
+    e->text(t, f.spelling)
+    e->text(t, f.declarator)
+    e->flag(f.convention)
+    e->flag(f.primitive_abi)
+}
+
+fn (e: mut Encoder)->function(t: c_table::Table, f: c_table::Function) {
+    e->prototype(t, f.params, f.result, f.c_params, f.c_result)
+    e->flag(f.variadic)
+    e->flag(f.old_style)
+    e->flag(f.defined)
+    e->text(t, f.symbol)
+    e->text(t, f.c_type)
+    e->signature(t, f.signature)
+    e->location(t, f.at)
+}
+
+fn (e: mut Encoder)->typedef(t: c_table::Table, row: c_table::Typedef) {
+    e->ctype(t, row.type_)
+    e->text(t, row.c_type)
+    e->location(t, row.at)
+}
+
+fn (e: mut Encoder)->record(t: c_table::Table, row: c_table::Record) {
+    e->flag(row.union_)
+    e.bytes->append(u64.to_little_endian(row.size))
+    e.bytes->append(u64.to_little_endian(row.alignment))
+    e.bytes->append(u64.to_little_endian(row.natural_alignment))
+    e->count(row.fields.len())
+    for field in row.fields {
+        e->text(t, field.name)
+        e->ctype(t, field.type_)
+        e.bytes->append(u64.to_little_endian(field.offset_bits))
+        let bits: ?u32 = field.bits
+        e->flag(bits != null)
+        if bits != null {
+            e.bytes->append(u32.to_little_endian(bits))
+        }
+        e.bytes->append(u64.to_little_endian(field.size))
+        e.bytes->append(u64.to_little_endian(field.alignment))
+        e->flag(field.volatile_)
+        e->text(t, field.c_type)
+        e->maybe_text(t, field.plain)
+    }
+    e->location(t, row.at)
+    e->maybe_text(t, row.c_type)
+}
+
+fn (e: mut Encoder)->enum_row(t: c_table::Table, row: c_table::EnumDecl) {
+    e->ctype(t, row.type_)
+    e->location(t, row.at)
+}
+
+fn (e: mut Encoder)->constant(t: c_table::Table, row: c_table::Constant) {
+    let value: c_table::Value = row.value
+    match value {
+        c_table::Value.Int => {
+            e.bytes->push(0)
+            e.bytes->append(u64.to_little_endian(value.low))
+            e.bytes->append(i64.to_little_endian(value.high))
+        }
+        c_table::Value.Float => {
+            e.bytes->push(1)
+            e.bytes->append(u64.to_little_endian(value.bits))
+        }
+        c_table::Value.String => {
+            e.bytes->push(2)
+            e->text(t, value.bytes)
+        }
+    }
+    e->location(t, row.at)
+    match row.kind {
+        c_table::ConstantKind.Enumerator => e.bytes->push(0)
+        c_table::ConstantKind.Define => e.bytes->push(1)
+    }
+    e->ctype(t, row.type_)
+    e->text(t, row.c_type)
+}
+
+fn (e: mut Encoder)->macro(t: c_table::Table, row: c_table::Macro) {
+    e->flag(row.function_like)
+    e->texts(t, row.params)
+    e->maybe_text(t, row.why)
+    e->maybe_text(t, row.c_type)
+    e->texts(t, row.path)
+    e->location(t, row.at)
+}
+
+fn (e: mut Encoder)->global(t: c_table::Table, row: c_table::Global) {
+    e->text(t, row.c_type)
+    e->maybe_text(t, row.fixed)
+    e->location(t, row.at)
+    e->maybe_text(t, row.symbol)
+}
+
+fn (e: mut Encoder)->named<T>(
+    t: c_table::Table,
+    rows: []c_table::Named<T>,
+    emit: fn(mut Encoder, c_table::Table, T),
+) {
+    e->count(rows.len())
+    for row in rows {
+        e->text(t, row.name)
+    }
+    for row in rows {
+        emit(mut e, t, row.value)
+    }
+}
+
+fn (e: mut Encoder)->table(t: c_table::Table) {
+    e.bytes->append([75, 67, 82, 1])
+    match t.target().arch {
+        c_table::Arch.X8664 => e.bytes->push(0)
+        c_table::Arch.Arm64 => e.bytes->push(1)
+    }
+    match t.target().os {
+        c_table::Os.Linux => e.bytes->push(0)
+        c_table::Os.Macos => e.bytes->push(1)
+        c_table::Os.Windows => e.bytes->push(2)
+    }
+    e->named(t, t.functions(), Encoder.function)
+    e->named(t, t.typedefs(), Encoder.typedef)
+    e->named(t, t.records(), Encoder.record)
+    e->named(t, t.enums(), Encoder.enum_row)
+    e->named(t, t.constants(), Encoder.constant)
+    e->named(t, t.macros(), Encoder.macro)
+    e->named(t, t.globals(), Encoder.global)
+    e->texts(t, t.symbols())
+    e->count(t.files().len())
+    for file in t.files() {
+        e->path(t, file)
+    }
+    e->count(t.errors().len())
+    for diagnostic in t.errors() {
+        e->location(t, diagnostic.at)
+        e->text(t, diagnostic.message)
+    }
+}
+
+fn (e: mut Encoder)->receipt(t: c_table::Table, r: c_table::Receipt) {
+    e.bytes->append([75, 67, 80, 1])
+    e->text(t, r.triple)
+    let native: ?c_table::CpuProfile = r.cpu
+    e->flag(native != null)
+    if native != null {
+        e->text(t, native.triple)
+        e->text(t, native.features)
+    }
+    e->count(r.includes.len())
+    for include in r.includes {
+        e->text(t, include.path)
+        e->flag(include.present)
+    }
+    let trace: ?c_table::Trace = r.trace
+    e->flag(trace != null)
+    if trace != null {
+        e->flag(trace.portable)
+        e->count(trace.observations.len())
+        for row in trace.observations {
+            e->path(t, row.path)
+            let source: ?c_table::SourceStamp = row.source
+            e->flag(source != null)
+            if source != null {
+                e.bytes->push(source.kind)
+                e.bytes->append(u64.to_little_endian(source.inode))
+                e.bytes->append(u64.to_little_endian(source.size))
+                e.bytes->append(u64.to_little_endian(source.mtime.low))
+                e.bytes->append(i32.to_little_endian(source.mtime.high))
+                e.bytes->append(u64.to_little_endian(source.ctime.low))
+                e.bytes->append(i32.to_little_endian(source.ctime.high))
+                let digest: ?[32]u8 = source.digest
+                e->flag(digest != null)
+                if digest != null {
+                    e.bytes->append(digest)
+                }
+            }
+            e->flag(row.directory_listing)
+            e->flag(row.fixed_path)
+        }
+    }
+}
+
+fn equal_bytes(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..<a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let target: c_table::Target
+    match args[1] {
+        "linux-x86_64" => {
+            target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+        }
+        "linux-arm64" => {
+            target = c_table::Target{ arch: c_table::Arch.Arm64, os: c_table::Os.Linux }
+        }
+        "macos-arm64" => {
+            target = c_table::Target{ arch: c_table::Arch.Arm64, os: c_table::Os.Macos }
+        }
+        _ => panic("unexpected fixture target")
+    }
+    let request = c_table::Request{
+        target: target,
+        path: args[2].clone(),
+        names: List<String>.from([
+            "covered",
+            "API",
+            "FIRST",
+            "NEGATIVE",
+            "FRACTION",
+            "BYTES",
+            "FROM_SYSTEM",
+            "FROM_LOCAL",
+            "MEMBER",
+            "API",
+        ]),
+        environment: c_table::Environment{
+            includes: List<String>.from(["input/absent", "input/includes"]),
+            cpath: null,
+            c_include_path: null,
+            source_date_epoch: "1",
+        },
+        trace: true,
+        ..
+    }
+    let read: c_table::Table!c_table::ReadError = request.read()
+    if read.error != null {
+        panic("fixture did not return a C table")
+    }
+    let table: c_table::Table = own read
+    var e = Encoder{ .. }
+    e->table(table)
+    if !equal_bytes(e.bytes, table.table_bytes()) {
+        panic("interpreted C table changed on re-encode")
+    }
+    let table_len: usize = e.bytes.len()
+    let receipt: ?c_table::Receipt = table.receipt()
+    if receipt == null {
+        panic("missing C reader receipt")
+    }
+    e->receipt(table, receipt)
+    if !equal_bytes(e.bytes[table_len..], table.receipt_bytes()) {
+        panic("interpreted C reader receipt changed on re-encode")
+    }
+    var out = try fs::FileWriter.open(args[3], fs::IfExists.Truncate, io)
+    try out->write(e.bytes, io)
+    var guard = try fs::FileWriter.open("kova-target-check", fs::IfExists.Truncate, io)
+    try guard->write(c_table::target_check(), io)
+}

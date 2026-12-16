@@ -6,6 +6,7 @@ From the repository root:
 
 ```sh
 zig build
+export CC="cc -L$PWD/zig-out/lib"
 zig-out/bin/kova build compiler/
 zig-out/bin/kova build --release compiler/
 zig-out/bin/kova test compiler/
@@ -16,7 +17,7 @@ Run `compiler/kova-out/dev/kova_format <source>` to write formatted bytes to std
 The changes since `8847a3f42` are:
 
 - `cfabaf34b`: `can_index` ignores `debug_print` sites for std, but not for an ordinary package. The producer of the checked std image is outside this package.
-- `07a955a6c`: `c_names` appends source spans rather than storing borrowed strings. It uses the same code token walk, including interpolation and repeated names in encounter order. The target-specific C table reader is outside this package.
+- `07a955a6c`: `c_names` appends source spans rather than storing borrowed strings. It uses the same code token walk, including interpolation and repeated names in encounter order.
 - `ce906237c`: a deferred parse takes ownership of the index's digests. Like the tree's spelling spans, digests refer to the unchanged parsed source; the tree does not retain a copy of it. The formatter guard ignores digest metadata. The digest payload in the span-index encoding is not ported.
 - `d29076c0d`: the in-memory span entry can distinguish an omitted identifier list from an empty one. The package cache that sets the flag and the decoder that rejects such an entry when identifiers are required are not ported.
 
@@ -135,6 +136,12 @@ There are no changes to Zig's parser subjects or its document printer in that ra
 - The formatter guard compares fields explicitly instead of reflecting them, and uses arena-relative expression and statement work items. It ignores the same offset fields and source indexes, and preserves the parser’s `nesting` exception.
 - A repeated run can clear and reuse lexing, source line and spelling buffers, and the parser's scratch and AST arena lists after each file. The tree's handles and spellings are valid only until their arena and source buffers are reused.
 - The single-file CLI scans the input for declared habit names before parsing, as the Zig driver does across its inputs; it shares the initial lexing with the formatter guard.
+
+## C declaration tables
+
+- **Own at the seam.** The native `libkova_cread.a` borrows the request only for the call. A `std::Cleanup` owner frees the foreign result on every return. Copy its bytes once, then decode after that owner is gone.
+- **Publish only on success.** Check the table (`KCR`) and optional receipt (`KCP`) within their own versioned bounds. Check counts before reserving rows and use a depth-limited worklist for nested types. Keep one table owner: callers borrow ordered rows and raw byte ranges, and expand relative paths only when needed. Checker usage, caching and C builds stay separate.
+- **Compare interpreted rows.** `python3 tools/test.py fast --only=c-table-parity` compares Zig and Kova re-encodings for a declaration header and a missing include. CI runs this with each host's native archive, not a cross-built fixture.
 
 ## Not ported
 

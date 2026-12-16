@@ -59,7 +59,7 @@ class Reuse(unittest.TestCase):
         taken = reuse(config('full'), SUPPORT, self.main)
         # checking-heap: full adds the runtime's routed cases, main only after a runtime change (below).
         self.assertEqual(set(taken['lanes']), {'zig-fmt', 'debug-units', 'kova-check', 'cases', 'cases-diagnostics',
-                                               'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64'})
+                                               'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64', 'c-table-parity'})
         self.assertEqual(set(taken['lanes'].values()), {2.0})
         self.assertEqual((taken['directory'], taken['receipts']), (str(self.main), str(
             next(self.main.glob('runs/run-*')).relative_to(self.main))))
@@ -110,7 +110,7 @@ class Reuse(unittest.TestCase):
         for lane in ('kova-check', 'debug-units', 'cases', 'cases-diagnostics', 'case-classes', 'case-containment',
                      'threaded-fixture', 'release-build'):
             self.assertNotIn(lane, reused)
-        self.assertEqual(reused, {'zig-fmt', 'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64'})
+        self.assertEqual(reused, {'zig-fmt', 'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64', 'c-table-parity'})
 
     def test_batch_takes_main_verdicts_receipts_and_kept_outputs(self):
         main_run(self.main)
@@ -183,8 +183,8 @@ class DryRun(unittest.TestCase):
                     outputs[' '.join(argv)] = out.getvalue().splitlines()
         lines = outputs['full']
         self.assertIn('  reuse core                reused from main cccccccccccc (2 CPU-s)', lines)
-        self.assertIn('  run   release-build       ReleaseSafe -Dverify-lowered=true kova and case runner', lines)
-        self.assertEqual(lines[-1], '  reused: 10 lanes passed in main cccccccccccc, 20 CPU-s of its run')
+        self.assertIn('  run   release-build       ReleaseSafe -Dverify-lowered=true kova, case runner and C table fixture', lines)
+        self.assertEqual(lines[-1], '  reused: 11 lanes passed in main cccccccccccc, 22 CPU-s of its run')
         for argv in ('main', 'full --only core'):
             self.assertFalse([line for line in outputs[argv] if 'reuse' in line], argv)
 

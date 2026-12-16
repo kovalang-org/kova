@@ -116,6 +116,8 @@ ROUTES = (
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     Route('C reader archive', r'(?:build\.zig(?:\.zon)?$|src/c_header(?:_\w+)?\.zig$|vendor/aro/(?!.*\.md$)'
           r'|tools/(?:static_archive\.zig|check_cread_archive\.py)$)', fast=frozenset({'cread-archive'})),
+    Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target|table_fixture)\.zig$'
+          r'|vendor/aro/(?!.*\.md$)|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
     Route('code generation or std', r'(?:src/(?:core|lower|opt|mir|native)(?:/|\.zig$)|lib/std/)(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
@@ -251,7 +253,7 @@ LINTS = {
 # Checks that run on every whole main or full run.
 GATE_ALWAYS = ('debug-units', 'python-tests', 'kova-check', 'zig-fmt', 'release-build',
                'cases', 'cases-diagnostics', 'difftest', 'checking-heap', 'test-slow', 'check-docs', 'core', 'linux-arm64',
-               'macos-arm64')
+               'macos-arm64', 'c-table-parity')
 # Lanes that main routes by change and full always includes.
 GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
                   'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench', 'runtime-conformance')
@@ -262,7 +264,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
-             'probe-c', 'cread-archive', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
+             'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
              *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
@@ -274,6 +276,7 @@ RUNNER_CODE = r'(?:src/cases(?:/[^/]+)?\.zig$|tools/gate/chunks\.py$)'
 BUILD_CODE = r'build(?:_runtime)?\.zig(?:\.zon)?$'
 LANE_PATHS = {
     'debug-units': BUILD_CODE,
+    'c-table-parity': rf'(?:{BUILD_CODE}|tools/selfhost/c_table_parity\.py$|src/c_table_fixture\.zig$)',
     'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
     'kova-check': RUNNER_CODE,
     'check-cache': RUNNER_CODE,
@@ -542,7 +545,7 @@ class Step:
 # The steps that run the compiler or the case runner `build` installs: they start once `build` passed.
 # Every other step starts at once, beside `build`, a `zig build` step too (docs, difftest, probes, cases):
 # Zig's cache builds an artifact two of them need once, and the install replaces a file whole.
-AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'compiler-build', 'value-fuzz', 'check',
+AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'compiler-build', 'c-table-parity', 'value-fuzz', 'check',
                          *SUPPLEMENTAL, *TARGETS})
 
 
@@ -599,7 +602,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=()):
         if (only in (None, name) or (only == 'selfhost' and name in ('selfhost-units', 'compiler-build', 'compiler-tests'))
                 or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
-                                                  'selfhost', *SUPPLEMENTAL, *TARGETS))):
+                                                  'selfhost', 'c-table-parity', *SUPPLEMENTAL, *TARGETS))):
             # A host pass runs the installed runner.
             if name in AFTER_BUILD or name in HOST_PASSES:
                 after = ('build', *after)
@@ -711,31 +714,38 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         needs_build = 'std-check' in extra
     elif only == 'cli-smoke':
         needs_build = False
+    c_table = 'c-table-parity' in extra or only == 'c-table-parity'
+    fixture = ['c-table-fixture'] if c_table else []
     if core_sections and (only == 'core' or not needs_build) and only != 'cli-smoke':
-        add('build', 'kova for the core route', [*heavy, 'zig', 'build', 'install', VERIFY, '--summary', 'line'])
+        add('build', 'kova for the core route', [*heavy, 'zig', 'build', 'install', *fixture, VERIFY, '--summary', 'line'])
     elif needs_build and only != 'core':
         runner = [] if only == 'std-check' else ['cases-runner']
         add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
-            [*heavy, 'zig', 'build', 'install', *runner, VERIFY, '--summary', 'line'])
-    elif wants_cli or 'selfhost' in extra or only == 'selfhost':
-        add('build', 'kova for the checks below', [*heavy, 'zig', 'build', 'install', VERIFY, '--summary', 'line'])
+            [*heavy, 'zig', 'build', 'install', *runner, *fixture, VERIFY, '--summary', 'line'])
+    elif wants_cli or 'selfhost' in extra or only == 'selfhost' or c_table:
+        add('build', 'kova for the checks below', [*heavy, 'zig', 'build', 'install', *fixture, VERIFY, '--summary', 'line'])
     elif 'build' in extra and only is None:
         # Units build only the code their tests reach: whether the compiler and the case runner still build.
-        add('build', extra['build'], [*heavy, 'zig', 'build', 'install', 'cases-runner', VERIFY, '--summary', 'line'])
+        add('build', extra['build'], [*heavy, 'zig', 'build', 'install', 'cases-runner', *fixture, VERIFY, '--summary', 'line'])
+    if c_table:
+        add('c-table-parity', 'Zig and Kova C table readers on the native archive',
+            [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table')])
     if 'cread-archive' in extra or only == 'cread-archive':
         add('cread-archive', extra.get('cread-archive', '--only=cread-archive'),
             [*queued('build'), sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)], after=('build',))
     if 'selfhost' in extra or only == 'selfhost':
         binary = str(ROOT / 'zig-out/bin/kova')
         package, output = scratch / 'compiler', scratch / 'compiler-out'
+        compiler_env = {'CC': os.environ.get('CC', 'cc') + ' ' + shlex.quote(f'-L{ROOT / "zig-out/lib"}')}
         # A development build may rewrite its inputs. Neither it nor the tests
         # should change the working tree being checked.
         add('compiler-build', 'development build of compiler/',
             [*heavy, binary, 'build', f'--out-dir={output}', str(package)],
-            prepare=lambda: shutil.copytree(ROOT / 'compiler', package, ignore=shutil.ignore_patterns('kova-out')))
+            prepare=lambda: shutil.copytree(ROOT / 'compiler', package, ignore=shutil.ignore_patterns('kova-out')),
+            env=compiler_env)
         if any(path.startswith('compiler/') for path in changed.paths):
             add('compiler-tests', 'package tests of compiler/',
-                [*heavy, binary, 'test', '--no-cache', str(package)], after=('compiler-build',))
+                [*heavy, binary, 'test', '--no-cache', str(package)], after=('compiler-build',), env=compiler_env)
         add('selfhost', extra.get('selfhost', '--only=selfhost'),
             [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
              '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))

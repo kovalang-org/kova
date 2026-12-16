@@ -614,7 +614,7 @@ STAGES = (
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
                               'core-acceptance', 'core-lox', 'test-slow', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'tls-suites', 'native-accept',
                               'linux-arm64', 'linux-arm64-16k', 'macos-arm64', 'bench', 'difftest', 'check-docs', 'facts-value',
-                              'runtime-conformance', *STD_CASES)),
+                              'runtime-conformance', 'c-table-parity', *STD_CASES)),
 )
 ORDER = tuple(lane for _, lanes in STAGES for lane in lanes)
 # Lanes that run as several, each with a name of its own.
@@ -733,7 +733,7 @@ def plan(cfg, support):
     besides the commit and the baselines they compare with: `full` reuses a lane `main` passed with an
     equal row (`lane_rows`)."""
     lanes, full = cfg['lanes'], cfg.get('full')
-    release_build = (True, 'ReleaseSafe -Dverify-lowered=true kova and case runner')
+    release_build = (True, 'ReleaseSafe -Dverify-lowered=true kova, case runner and C table fixture')
     rows = {
         'zig-fmt': (True, 'zig fmt --check on tracked Zig files outside vendor/'),
         'debug-units': (True, 'Debug units; installs the Debug kova and runner for kova-check'),
@@ -785,6 +785,7 @@ def plan(cfg, support):
     rows['matrix'] = triggered('matrix', 'every row soundness/gen.py writes, in all required modes')
     rows['runtime-conformance'] = triggered('runtime-conformance', "the runtime's C suite built and run on this "
                                             'machine, for ' + ', '.join(conformance_targets()))
+    rows['c-table-parity'] = (True, 'native Zig and Kova C declaration and include receipt bytes')
     rows['core'] = (True, 'core route lint and executable agreement checks')
     # On the lane's own machine it runs in place: nothing to reach.
     here = target_cases().IN_PLACE_LANE
@@ -955,7 +956,7 @@ def prerequisites(lane, *, full):
         needed.add('std-pack-build')
     if (needed & {'case-containment', 'threaded-fixture', 'case-classes'} or lane in (
             'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
-            'value-fuzz', 'matrix', 'core', 'core-acceptance', 'core-lox', 'facts-matrix', 'facts-value')):
+            'value-fuzz', 'matrix', 'c-table-parity', 'core', 'core-acceptance', 'core-lox', 'facts-matrix', 'facts-value')):
         needed.add('release-build')
     return needed
 
@@ -1186,7 +1187,8 @@ def batch(g):
         'check-cache': partial(kova_check, g, prefix, scope, 'check-cache'),
         'fragment-cache': partial(kova_check, g, prefix, scope, 'fragment-cache'),
         # The builds share the install folder, emptied before they start.
-        'release-build': partial(zig, 'release-build', 'install', 'cases-runner', install=('kova', 'cases')),
+        'release-build': partial(zig, 'release-build', 'install', 'cases-runner', 'c-table-fixture',
+                                 install=('kova', 'cases', 'c-table-fixture')),
         'threaded-fixture': partial(zig, 'threaded-fixture', 'kova-threads', install=('kova-threads',)),
         'case-containment': partial(g.check, 'case-containment', [prefix / 'bin/cases', '--check-cgroups'],
                                     validate=lambda lines: [None if 'cases: cgroup v2 containment ready' in lines
@@ -1283,6 +1285,10 @@ def batch(g):
             g.check, 'runtime-conformance', [sys.executable, '-B', ROOT / 'tools/runtime_conformance.py',
                                              *conformance_targets()], cwd=ROOT,
             validate=lambda lines: [verdicts.require(lines, verdicts.RUNTIME_CONFORMANCE)])
+    if 'c-table-parity' in runs:
+        checks['c-table-parity'] = partial(
+            g.check, 'c-table-parity', [sys.executable, '-B', ROOT / 'tools/selfhost/c_table_parity.py',
+                                       g.artifacts / 'c-table-parity/fixture', kova], cwd=ROOT)
     soundness_checks(g, kova, checks, runs)
     route_checks(g, kova, checks, runs)
     for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):

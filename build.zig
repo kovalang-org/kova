@@ -123,6 +123,14 @@ pub fn build(b: *std.Build) !void {
     else
         reader.getEmittedBin();
     const reader_lib = b.addInstallLibFile(reader_archive, reader.out_filename);
+    const c_table_fixture = b.addExecutable(.{ .name = "c-table-fixture", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/c_table_fixture.zig"),
+        .target = target,
+        .optimize = .Debug,
+    }) });
+    linkCReader(c_table_fixture.root_module, reader);
+    b.step("c-table-fixture", "Install the Zig side of the C table parity fixture")
+        .dependOn(&b.addInstallArtifact(c_table_fixture, .{}).step);
     const reader_header = b.addInstallHeaderFile(b.path(cread_header), "kova_cread.h");
     reader_step.dependOn(&reader_lib.step);
     reader_step.dependOn(&reader_header.step);

@@ -156,7 +156,7 @@ class Chunks(unittest.TestCase):
             self.assertEqual({c.args[1]: c.kwargs['sample'] for c in gate.target_calls},
                              {'linux-arm64': False, 'macos-arm64': True})
             self.assertEqual([c.args[0] for c in gate.check.call_args_list],
-                             ['zig-fmt', 'debug-units', 'release-build', 'case-containment', 'difftest', 'check-docs'])
+                             ['zig-fmt', 'debug-units', 'release-build', 'case-containment', 'difftest', 'check-docs', 'c-table-parity'])
             release = gate.check.call_args_list[2]
             self.assertEqual(release.kwargs['kind'], 'build')
             self.assertIsNone(release.kwargs.get('suite_cap'))
