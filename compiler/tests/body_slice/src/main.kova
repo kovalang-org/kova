@@ -21,22 +21,31 @@ fn main(args: []String, io: std::Io) !std::IoError {
     }
 }
 
-/// `body_slice walk BODY DIR...` checks, seals and lowers the function `BODY`
-/// of each recorded package check in `DIR` (`front-0.ksf`, `front-0.ksd`,
-/// and `core-0.ksc` and `graphs.tsv` when the check was accepted).
-/// `body_slice receipt BODY DIR...` does the same, then compares the
-/// diagnostics with `front-0.tsv`, the checked function row with `core-0.ksc`
-/// and the verified graph with `graphs.rows`.
+/// `body_slice walk DIR...` checks, seals and lowers every function of each
+/// recorded package check in `DIR`, in declaration order: `front-N.ksf` and
+/// `front-N.ksd` for each check the command ran, and `core-0.ksc` and
+/// `graphs.tsv` when the first was accepted. A refused build's first check
+/// stops at the first body with an error; its second checks every body.
+/// `body_slice receipt DIR...` does the same, then compares each check's
+/// diagnostics with its `front-N.tsv`, each checked function row with
+/// `core-0.ksc` and each verified graph with `graphs.rows`.
 fn replay(args: []String, io: std::Io) !std::IoError {
-    if args.len() < 4 || (args[1] != "walk" && args[1] != "receipt") {
-        panic("usage: body_slice walk|receipt BODY FIXTURE_DIR...")
+    if args.len() < 3 || (args[1] != "walk" && args[1] != "receipt") {
+        panic("usage: body_slice walk|receipt FIXTURE_DIR...")
     }
     let receipt: bool = args[1] == "receipt"
     var bodies = checked::Bodies.new()
     var workspace = checker::BodyWorkspace.new()
     var lower = core::BodyLowering.new()
-    for dir in args[3..] {
-        try one(mut bodies, mut workspace, mut lower, args[2], dir, receipt, io)
+    for dir in args[2..] {
+        var check: u32 = 0
+        for try exists("${dir}/front-${check}.ksf", io) {
+            try one(mut bodies, mut workspace, mut lower, dir, check, receipt, io)
+            check += 1
+        }
+        if check == 0 {
+            panic("no recorded check in ${dir}")
+        }
     }
 }
 
@@ -68,22 +77,45 @@ struct Recorded {
     options: seam::OptionsRow,
 }
 
+/// What became of one function of the file.
+enum Fate {
+    Published {
+        body: checked::BodyId,
+    },
+    /// Not checked, for `why`.
+    Skipped {
+        why: String,
+    },
+}
+
+struct Checked {
+    name: String,
+    name_at: u32,
+    params: List<checked::Type>,
+    result: ?checked::Type,
+    span: checked::Span,
+    fate: Fate,
+    /// The check's deepest frame stack, local count and sealing stack.
+    peaks: [3]usize = [0, 0, 0],
+}
+
+/// Run check `check` recorded in `dir` over every function of its file.
 fn one(
     bodies: mut checked::Bodies,
     workspace: mut checker::BodyWorkspace,
     lower: mut core::BodyLowering,
-    name: String,
     dir: String,
+    check: u32,
     receipt: bool,
     io: std::Io,
 ) !std::IoError {
-    let front_path: String = "${dir}/front-0.ksf"
+    let front_path: String = "${dir}/front-${check}.ksf"
     let read_front: seam::Front!seam::WireError = seam::read_front(try load(front_path, io))
     if read_front.error != null {
         panic("invalid seam fixture ${front_path}")
     }
     var front: seam::Front = own read_front
-    let decls_path: String = "${dir}/front-0.ksd"
+    let decls_path: String = "${dir}/front-${check}.ksd"
     let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(
         try load(decls_path, io),
     )
@@ -93,7 +125,7 @@ fn one(
     let decls: seam::Declarations = own read_decls
     let core_path: String = "${dir}/core-0.ksc"
     let core_rows: ?seam::Fixture
-    if try exists(core_path, io) {
+    if check == 0 && try exists(core_path, io) {
         let opened: seam::Fixture!seam::WireError = seam::Fixture.open(
             try load(core_path, io),
             "KSC\x03",
@@ -111,10 +143,6 @@ fn one(
     let recorded: ?seam::SourceRow = front.sources->pop()
     if recorded == null {
         panic("no recorded source")
-    }
-    let sig: ?seam::SignatureRow = signature(decls, name)
-    if sig == null || sig.result == null {
-        panic("no recorded signature for ${name}")
     }
     var src = diag::Source.init(recorded.name.clone(), own recorded.text)
     var diagnostics = diag::DiagnosticList{ .. }
@@ -134,19 +162,17 @@ fn one(
     } else {
         plan_inputs = null
     }
-    // Join the recorded signature to its declaration by the name's offset.
-    var decl: ?usize = null
-    var start: u32 = 0
-    var close: u32 = 0
     var constants = Map<String, checker::Constant>.new()
     var held = List<checker::HeldType>.new()
-    for i, d in file.decls {
+    var functions = Map<String, u32>.new()
+    for d in file.decls {
         match d {
             ast::Decl.Func => {
-                if d.value.name.start == sig.name_start {
-                    decl = i
-                    start = d.value.start
-                    close = d.value.end
+                if d.value.owner == null && !d.value.on_value {
+                    functions->put(
+                        src.spelling(d.value.name.spelling).clone(),
+                        src.line_col(d.value.name.start).line,
+                    )
                 }
             }
             ast::Decl.Const => {
@@ -183,239 +209,500 @@ fn one(
             _ => {}
         }
     }
-    if decl == null {
-        panic("the recorded signature names no declaration")
-    }
-    if held.len() != 1 {
-        panic("this slice holds one local record type")
-    }
-    var params = List<checked::Type>.new()
-    var lanes = List<core::Lane>.new()
-    for param in sig.params {
-        params->push(param.type)
-        lanes->push(scalar_lane(param.type))
-    }
-    // The ordinary convention passes the caller's site after the formals.
-    lanes->push(core::Lane.Ptr)
-    let guard_type: checked::Type = held[0].type
-    let guard_name: String = src.spelling(held[0].name).clone()
-    let span = checked::Span{ start: start, end: close + 1 }
-    // The body's fact key names its function slot: the recorded image's row
-    // with this body key, after the installed prefix's functions.
-    var slot: u32 = 0
-    if core_rows != null && plan_inputs != null {
-        let found: ?usize = function_row(core_rows, src.name, span)
-        if found != null {
-            slot = plan_inputs.image.prefix_functions + u32(found)
+    // Every function, joined to its recorded signature by the name's offset,
+    // in declaration order. The first check of a refused build stops at the
+    // first body with an error.
+    var checked_fns = List<Checked>.new()
+    var erred: bool = false
+    var published: u32 = 0
+    var skipped: u32 = 0
+    var deepest: usize = 0
+    for i in 0..<file.decls.len() {
+        let d: ast::Decl = file.decls[i]
+        let name_at: u32
+        let span: checked::Span
+        let name: String
+        match d {
+            ast::Decl.Func => {
+                name_at = d.value.name.start
+                span = checked::Span{ start: d.value.start, end: d.value.end + 1 }
+                name = src.spelling(d.value.name.spelling).clone()
+            }
+            _ => continue
         }
+        if erred && check == 0 {
+            break
+        }
+        let sig: ?seam::SignatureRow = signature(decls, name_at)
+        if sig == null {
+            checked_fns->push(
+                Checked{
+                    name: own name,
+                    name_at: name_at,
+                    params: List<checked::Type>.new(),
+                    result: null,
+                    span: span,
+                    fate: Fate.Skipped{ why: "no recorded signature" },
+                    ..
+                },
+            )
+            skipped += 1
+            continue
+        }
+        var params = List<checked::Type>.new()
+        for param in sig.params {
+            params->push(param.type)
+        }
+        // The body's fact key names its function slot: the recorded image's
+        // row with this body key, after the installed prefix's functions.
+        var slot: u32 = 0
+        if core_rows != null && plan_inputs != null {
+            let found: ?usize = function_row(core_rows, src.name, span)
+            if found != null {
+                slot = plan_inputs.image.prefix_functions + u32(found)
+            }
+        }
+        let input = checker::BodyInput{
+            span: span,
+            fact_key: checked::FactKey{ ordinal: slot, .. },
+            name: name.clone(),
+            params: params.clone(),
+            result: sig.result,
+            constants: constants.clone(),
+            empty_held_types: held.clone(),
+            functions: functions.clone(),
+        }
+        let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
+            mut bodies,
+            mut src,
+            mut file,
+            i,
+            input,
+            mut diagnostics,
+            io,
+        )
+        let fate: Fate
+        if outcome.error != null {
+            fate = Fate.Skipped{ why: "outside the slice" }
+            skipped += 1
+        } else {
+            match outcome {
+                checker::BodyOutcome.Published => {
+                    fate = Fate.Published{ body: outcome.body }
+                    published += 1
+                    if bodies.body(outcome.body).erred {
+                        erred = true
+                    }
+                }
+                checker::BodyOutcome.Unparsed => {
+                    panic("the recorded body of ${name} does not parse")
+                }
+            }
+        }
+        let peaks: [3]usize = workspace.peak_resume_rows()
+        if peaks[0] > deepest {
+            deepest = peaks[0]
+        }
+        checked_fns->push(
+            Checked{
+                name: own name,
+                name_at: name_at,
+                params: own params,
+                result: sig.result,
+                span: span,
+                fate: own fate,
+                peaks: peaks,
+            },
+        )
     }
-    let formals = u32(params.len())
-    let input = checker::BodyInput{
-        span: span,
-        fact_key: checked::FactKey{ ordinal: slot, .. },
-        params: own params,
-        result: sig.result,
-        constants: own constants,
-        empty_held_types: own held,
-    }
-    let exprs_before: u32 = bodies.expr_count()
-    let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
-        mut bodies,
-        mut src,
-        mut file,
-        decl,
-        input,
-        mut diagnostics,
+    try stdout::print(
+        "${dir} check ${check}: ${published} bodies published, ${skipped} skipped (${skip_reasons(checked_fns)}), deepest check stack ${deepest}\n",
         io,
     )
-    if outcome.error != null {
-        panic("unsupported deferred body: ${outcome.error}")
-    }
-    let id: checked::BodyId
-    match outcome {
-        checker::BodyOutcome.Published => id = outcome.body
-        checker::BodyOutcome.Unparsed => panic("the recorded body does not parse")
-    }
-    let body: checked::Body = bodies.body(id)
     if receipt {
-        let expected: String = try load("${dir}/front-0.tsv", io)
-        let mine: String = seam::diagnostic_rows(!body.erred, diagnostics.items)
+        let expected: String = try load("${dir}/front-${check}.tsv", io)
+        let mine: String = seam::diagnostic_rows(!erred, diagnostics.items)
         if mine == expected {
-            try stdout::print("${dir}: diagnostics equal (${diagnostics.items.len()} rows)\n", io)
+            try stdout::print(
+                "${dir} check ${check}: diagnostics equal (${diagnostics.items.len()} rows)\n",
+                io,
+            )
         } else {
             try stdout::print(
-                "${dir}: diagnostics DIFFER\n--- mine\n${mine}--- recorded\n${expected}",
+                "${dir} check ${check}: diagnostics DIFFER\n--- mine\n${mine}--- recorded\n${expected}",
                 io,
             )
         }
     }
-    let check_peak: [3]usize = workspace.peak_resume_rows()
-    if body.erred {
-        // A published erred body is never lowered; no plan is needed.
-        let none = core::BodyPlan{
-            inputs: own lanes,
-            result: core::WORD,
-            empty_owners: List<core::EmptyOwnerLayout>.new(),
-            checked: true,
-            compact_copies: true,
-            snapshot_copies: false,
-            split_record_init: false,
-            ..
-        }
-        let skipped: !core::LowerFault = lower->lower(bodies, id, formals, sig.result, none)
-        let exprs: u32 = bodies.expr_count() - exprs_before
-        let locals: u32 = body.locals.count
-        if skipped.error != null || lower.has_graph() || body.facts != null || check_peak[2] != 0 {
-            panic("a rejected body has facts or left a graph")
-        }
-        if (
-            exprs < 4
-            || locals != 5
-            || diagnostics.items.len() != 1
-            || diagnostics.items[0].edit.len() != 1
-        ) {
-            panic("the late edit did not follow partial work")
-        }
-        var rendered = ""
-        let sources: [_]diag::Source = [own src]
-        diag::render(mut rendered, mut diagnostics.items, sources)
-        stderr::print(rendered, io)
-        try stdout::print(
-            "${dir}: rejected erred body ${id.index} exprs=${exprs} locals=${locals} check=${check_peak[0]} lowered=no\n",
-            io,
-        )
-        return
-    }
-    if plan_inputs == null {
-        panic("an accepted check has a checked image")
-    }
-    let graph_index: String = try load("${dir}/graphs.tsv", io)
-    let runner: ?u32 = binding(graph_index, "(\"core cleanup\",\"run\")")
-    let type_id: String = "NA0:${guard_name.len()}:${guard_name}0:"
-    let step: ?u32 = binding(
-        graph_index,
-        "(\"core cleanup\",\"drop.value.${type_id.len()}:${type_id}\")",
-    )
-    if runner == null || step == null {
-        panic("no recorded cleanup binding for ${guard_name}")
-    }
-    let options: seam::OptionsRow = plan_inputs.options
-    let trace_name: ?String
-    if options.trace {
-        trace_name = name.clone()
-    } else {
-        trace_name = null
-    }
-    let plan = core::BodyPlan{
-        inputs: own lanes,
-        result: scalar_lane(sig.result),
-        empty_owners: List<core::EmptyOwnerLayout>.from([
-            core::EmptyOwnerLayout{
-                type: guard_type,
-                align_bytes: 1,
-                drop_runner: runner,
-                drop_step: step,
-            },
-        ]),
-        checked: options.checks,
-        compact_copies: !options.release,
-        // forward-snapshots, path-leaves or memory
-        snapshot_copies: (options.passes & 0x68) != 0,
-        split_record_init: false,
-        trace_name: own trace_name,
-    }
-    let lowered: !core::LowerFault = lower->lower(bodies, id, formals, sig.result, plan)
-    if lowered.error != null {
-        panic("invalid lowering for deferred body: ${lowered.error}")
-    }
-    let facts_id: ?checked::FactsId = body.facts
-    if facts_id == null {
-        panic("an accepted body has no facts")
-    }
-    let facts: checked::Template = (
-        bodies
-        .fact_rows()
-        .template(bodies.fact_rows().facts(facts_id).template)
-    )
-    let graph: core::Graph = lower.verified_graph()
-    let payloads: core::Payloads = lower.payload_rows()
-    var drops: usize = 0
-    for row in graph.inst_rows() {
-        match row.op {
-            core::Op.Call => {
-                let call: core::CallRow = payloads.call(row.op.call)
-                if call.callee != runner || call.args.count != 3 {
-                    panic("wrong cleanup binding")
+    // An erred body is published whole, with its partial work, but has no
+    // facts and is never lowered.
+    for f in checked_fns {
+        let fate: Fate = f.fate
+        match fate {
+            Fate.Published => {
+                let body: checked::Body = bodies.body(fate.body)
+                if body.erred {
+                    let skipped_lowering: !core::LowerFault = lower->lower(
+                        bodies,
+                        fate.body,
+                        u32(f.params.len()),
+                        f.result,
+                        f.empty_plan(),
+                    )
+                    if skipped_lowering.error != null || lower.has_graph() || body.facts != null {
+                        panic("a rejected body has facts or left a graph")
+                    }
+                    try stdout::print(
+                        "${dir} check ${check}: ${f.name} published erred, ${body.locals.count} locals, no facts, not lowered\n",
+                        io,
+                    )
                 }
-                drops += 1
             }
             _ => {}
         }
     }
-    if drops != 1 {
-        panic("the returning hold arm must lower one guarded drop")
-    }
-    try stdout::print(
-        "${dir}: published ${id.index} occurrences=${facts.occurrences.count} blocks=${graph.block_rows().len()} insts=${graph.inst_rows().len()} check=${check_peak[0]} seal=${check_peak[2]} lower=${lower.peak_resume_rows()}\n",
-        io,
-    )
-    if !receipt {
+    if erred || check != 0 {
+        if diagnostics.items.len() != 0 {
+            var rendered = ""
+            let sources: [_]diag::Source = [own src]
+            diag::render(mut rendered, mut diagnostics.items, sources)
+            stderr::print(rendered, io)
+        }
         return
     }
-    if core_rows == null {
+    if plan_inputs == null || core_rows == null {
         panic("an accepted check has a checked image")
     }
-    let name_at: diag::LineCol = src.line_col(sig.name_start)
-    let end: ?checked::Loc = body.end
-    if end == null {
-        panic("a checked body has no end")
+    if receipt {
+        try checked_receipt(bodies, checked_fns, core_rows, src, dir, io)
     }
-    let row = seam::FunctionRow{
-        name: name.clone(),
-        package: "root",
-        path: src.name.clone(),
-        loc: checked::Loc{ file: end.file, line: name_at.line, col: name_at.col, .. },
-        span: span,
-        formals: formals,
-        result: sig.result,
-    }
-    try checked_receipt(bodies, id, core_rows, row, dir, io)
-    let key: String = "${hex::encode("root")}\t${hex::encode(src.name)}\t${span.start}\t${span.end}\tfunction\tordinary\tbase\tpre-opt\t"
-    let ordinal: ?u32 = graph_row(graph_index, key)
-    if ordinal == null {
-        panic("no recorded pre-optimisation graph for ${name}")
-    }
-    let rows: String = try load("${dir}/graphs.rows", io)
-    let sig_row = core::Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
-    let compared: core::FrameComparison = core::compare_frame(
-        rows,
-        0,
-        ordinal,
-        graph,
-        sig_row,
-        payloads,
-        lower.verified_index(),
-    )
-    let frames: usize = graph_count(graph_index)
-    if !compared.found {
-        try stdout::print("${dir}: graph frame ${ordinal} UNMATCHED (absent)\n", io)
-    } else if compared.first != null {
-        // Write the lowered frame for inspection, as `graphs.rows` frames are.
-        let out: ?String = env::get("KOVA_SLICE_FRAME", io)
-        if out != null {
-            var w = try fs::FileWriter.open(out, fs::IfExists.Truncate, io)
-            try w->write(compared.written[0..<compared.written.len()], io)
+    try graphs(bodies, mut lower, checked_fns, held, src, plan_inputs.options, dir, receipt, io)
+}
+
+fn skip_reasons(fns: []Checked) String {
+    var out = ""
+    for f in fns {
+        let fate: Fate = f.fate
+        match fate {
+            Fate.Skipped => {
+                if out.len() != 0 {
+                    out->append(", ")
+                }
+                out->append("${f.name}: ${fate.why}")
+            }
+            _ => {}
         }
+    }
+    return out
+}
+
+/// A plan for a body that is never lowered.
+fn (f: Checked).empty_plan() core::BodyPlan {
+    var lanes = List<core::Lane>.new()
+    for _ in f.params {
+        lanes->push(core::WORD)
+    }
+    lanes->push(core::Lane.Ptr)
+    return core::BodyPlan{
+        inputs: own lanes,
+        result: core::WORD,
+        empty_owners: List<core::EmptyOwnerLayout>.new(),
+        checked: true,
+        compact_copies: true,
+        snapshot_copies: false,
+        split_record_init: false,
+        ..
+    }
+}
+
+/// Lower each accepted body and compare its verified graph with its frame
+/// in `graphs.rows`. A body whose statements lowering does not take yet is
+/// skipped, and named.
+fn graphs(
+    bodies: checked::Bodies,
+    lower: mut core::BodyLowering,
+    fns: []Checked,
+    held: []checker::HeldType,
+    src: diag::Source,
+    options: seam::OptionsRow,
+    dir: String,
+    receipt: bool,
+    io: std::Io,
+) !std::IoError {
+    let graph_index: String = try load("${dir}/graphs.tsv", io)
+    let rows: String = try load("${dir}/graphs.rows", io)
+    let runner: ?u32 = binding(graph_index, "(\"core cleanup\",\"run\")")
+    var owners = List<core::EmptyOwnerLayout>.new()
+    for h in held {
+        let held_name: String = src.spelling(h.name)
+        let type_id: String = "NA0:${held_name.len()}:${held_name}0:"
+        let step: ?u32 = binding(
+            graph_index,
+            "(\"core cleanup\",\"drop.value.${type_id.len()}:${type_id}\")",
+        )
+        if runner != null && step != null {
+            owners->push(
+                core::EmptyOwnerLayout{
+                    type: h.type,
+                    align_bytes: 1,
+                    drop_runner: runner,
+                    drop_step: step,
+                },
+            )
+        }
+    }
+    var equal: u32 = 0
+    var differ: u32 = 0
+    var unsupported = ""
+    var unmatched: u32 = 0
+    for f in fns {
+        let fate: Fate = f.fate
+        let id: checked::BodyId
+        match fate {
+            Fate.Published => id = fate.body
+            _ => continue
+        }
+        let result: ?checked::Type = f.result
+        var lanes = List<core::Lane>.new()
+        for param in f.params {
+            lanes->push(scalar_lane(param))
+        }
+        // The ordinary convention passes the caller's site after the formals.
+        lanes->push(core::Lane.Ptr)
+        let trace_name: ?String
+        if options.trace {
+            trace_name = f.name.clone()
+        } else {
+            trace_name = null
+        }
+        let result_lane: core::Lane
+        if result != null {
+            result_lane = scalar_lane(result)
+        } else {
+            result_lane = core::WORD
+        }
+        let plan = core::BodyPlan{
+            inputs: own lanes,
+            result: result_lane,
+            empty_owners: owners.clone(),
+            checked: options.checks,
+            compact_copies: !options.release,
+            // forward-snapshots, path-leaves or memory
+            snapshot_copies: (options.passes & 0x68) != 0,
+            split_record_init: false,
+            trace_name: own trace_name,
+        }
+        let lowered: !core::LowerFault = lower->lower(bodies, id, u32(f.params.len()), result, plan)
+        if lowered.error != null {
+            match lowered.error {
+                core::LowerFault.Unsupported => {
+                    if unsupported.len() != 0 {
+                        unsupported->append(", ")
+                    }
+                    unsupported->append(f.name)
+                    continue
+                }
+                _ => panic("invalid lowering for ${f.name}: ${lowered.error}")
+            }
+        }
+        let facts_id: ?checked::FactsId = bodies.body(id).facts
+        if facts_id == null {
+            panic("an accepted body has no facts")
+        }
+        let facts: checked::Template = (
+            bodies
+            .fact_rows()
+            .template(bodies.fact_rows().facts(facts_id).template)
+        )
+        let graph: core::Graph = lower.verified_graph()
         try stdout::print(
-            "${dir}: graph frame ${ordinal} DIFFERS at byte ${compared.first} of ${compared.bytes}\n",
+            "${dir}: ${f.name} lowered, occurrences=${facts.occurrences.count} blocks=${graph.block_rows().len()} insts=${graph.inst_rows().len()} check=${f.peaks[0]} seal=${f.peaks[2]} lower=${lower.peak_resume_rows()}\n",
             io,
         )
-    } else {
+        if !receipt {
+            continue
+        }
+        let key: String = "${hex::encode("root")}\t${hex::encode(src.name)}\t${f.span.start}\t${f.span.end}\tfunction\tordinary\tbase\tpre-opt\t"
+        let ordinal: ?u32 = graph_row(graph_index, key)
+        if ordinal == null {
+            unmatched += 1
+            try stdout::print(
+                "${dir}: ${f.name} graph UNMATCHED: no recorded pre-optimisation frame\n",
+                io,
+            )
+            continue
+        }
+        let sig_row = core::Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
+        let compared: core::FrameComparison = core::compare_frame(
+            rows,
+            0,
+            ordinal,
+            graph,
+            sig_row,
+            lower.payload_rows(),
+            lower.verified_index(),
+        )
+        if !compared.found {
+            unmatched += 1
+            try stdout::print("${dir}: ${f.name} graph frame ${ordinal} UNMATCHED (absent)\n", io)
+        } else if compared.first != null {
+            differ += 1
+            // Write the lowered frame for inspection, as `graphs.rows` frames are.
+            let out: ?String = env::get("KOVA_SLICE_FRAME", io)
+            if out != null {
+                var w = try fs::FileWriter.open(out, fs::IfExists.Truncate, io)
+                try w->write(compared.written[0..<compared.written.len()], io)
+            }
+            try stdout::print(
+                "${dir}: ${f.name} graph frame ${ordinal} DIFFERS at byte ${compared.first} of ${compared.bytes}\n",
+                io,
+            )
+        } else {
+            equal += 1
+        }
+    }
+    if receipt {
+        let frames: usize = graph_count(graph_index)
         try stdout::print(
-            "${dir}: graph frame ${ordinal} equal (${compared.bytes} bytes); pre-opt frames: 1 expected and matched, ${frames - 1} skipped (other bodies), 0 unmatched\n",
+            "${dir}: pre-opt graph frames: ${frames} recorded, ${equal} equal, ${differ} differ, ${unmatched} unmatched; skipped: lowering of [${unsupported}] not ported, ${frames - usize(equal + differ + unmatched)} recorded frames of bodies not lowered here\n",
             io,
         )
     }
+}
+
+fn checked_receipt(
+    bodies: checked::Bodies,
+    fns: []Checked,
+    f: seam::Fixture,
+    src: diag::Source,
+    dir: String,
+    io: std::Io,
+) !std::IoError {
+    let row_key: u64 = seam::kind("driver.core_fixture.Function")
+    let count: usize!seam::WireError = f.rows(FUNCTIONS)
+    if count.error != null {
+        panic("invalid checked image")
+    }
+    // The recorded body key of each function row, joined to a function.
+    var claimed = List<bool>.new()
+    for _ in 0..<count {
+        claimed->push(false)
+    }
+    var equal: u32 = 0
+    var differ: u32 = 0
+    var mine_unmatched: u32 = 0
+    var skipped: u32 = 0
+    for fn_ in fns {
+        let found: ?usize = function_row(f, src.name, fn_.span)
+        if found != null {
+            claimed[found] = true
+        }
+        let fate: Fate = fn_.fate
+        let id: checked::BodyId
+        match fate {
+            Fate.Published => id = fate.body
+            _ => {
+                skipped += 1
+                continue
+            }
+        }
+        if found == null {
+            mine_unmatched += 1
+            try stdout::print(
+                "${dir}: ${fn_.name} checked row UNMATCHED: no recorded row for its body key\n",
+                io,
+            )
+            continue
+        }
+        let end: ?checked::Loc = bodies.body(id).end
+        if end == null {
+            panic("a checked body has no end")
+        }
+        let name_at: diag::LineCol = src.line_col(fn_.name_at)
+        let decl = seam::FunctionRow{
+            name: fn_.name.clone(),
+            package: "root",
+            path: src.name.clone(),
+            loc: checked::Loc{ file: end.file, line: name_at.line, col: name_at.col, .. },
+            span: fn_.span,
+            formals: u32(fn_.params.len()),
+            result: fn_.result,
+        }
+        let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+        let compared: seam::Comparison!seam::WireError = mine.compare_row(
+            f,
+            FUNCTIONS,
+            row_key,
+            found,
+        )
+        if compared.error != null {
+            panic("invalid checked image object")
+        }
+        let first: ?seam::Departure = compared.first
+        if first != null {
+            differ += 1
+            try stdout::print(
+                "${dir}: ${fn_.name} checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
+                io,
+            )
+        } else {
+            equal += 1
+            try stdout::print(
+                "${dir}: ${fn_.name} checked row equal (${compared.bytes} bytes, ${compared.objects} objects)\n",
+                io,
+            )
+        }
+    }
+    var recorded_unmatched: u32 = 0
+    var elsewhere: u32 = 0
+    for i, c in claimed {
+        if c {
+            continue
+        }
+        let row: []u8!seam::WireError = f.row(FUNCTIONS, row_key, i)
+        if row.error != null {
+            panic("invalid checked image row ${i}")
+        }
+        let key: String = row_key_text(row)
+        if !key.starts_with("${hex::encode("root")}\t") {
+            // A body of another package, as an instance `std` gives.
+            elsewhere += 1
+            continue
+        }
+        recorded_unmatched += 1
+        try stdout::print("${dir}: recorded function row ${i} UNMATCHED: ${key}\n", io)
+    }
+    try stdout::print(
+        "${dir}: function rows: ${count} recorded, ${equal} equal, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (another package's), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies with no recorded row\n",
+        io,
+    )
+}
+
+/// The checked image's function section.
+const FUNCTIONS: usize = 7
+
+fn where(object: ?u32) String {
+    if object == null {
+        return "the row"
+    }
+    return "object ${object}"
+}
+
+/// The body key a recorded function row ends with, as text: the row's last
+/// counted text.
+fn row_key_text(row: []u8) String {
+    // The key is the row's last counted text; find the count that spans to the end.
+    var at: usize = row.len()
+    for at >= 4 {
+        at -= 1
+        if at + 4 <= row.len() {
+            let n = usize(u32.from_little_endian(row[at..<(at + 4)]))
+            if at + 4 + n == row.len() && n > 0 {
+                return String.over(row[(at + 4)..<row.len()]).clone()
+            }
+        }
+    }
+    return "?"
 }
 
 /// The recorded function row whose body key is this file and span.
@@ -437,56 +724,6 @@ fn function_row(f: seam::Fixture, path: String, span: checked::Span) ?usize {
         }
     }
     return found
-}
-
-fn checked_receipt(
-    bodies: checked::Bodies,
-    id: checked::BodyId,
-    f: seam::Fixture,
-    decl: seam::FunctionRow,
-    dir: String,
-    io: std::Io,
-) !std::IoError {
-    let row_key: u64 = seam::kind("driver.core_fixture.Function")
-    let found: ?usize = function_row(f, decl.path, decl.span)
-    if found == null {
-        try stdout::print(
-            "${dir}: checked row UNMATCHED: no recorded function row for this body key\n",
-            io,
-        )
-        return
-    }
-    let count: usize!seam::WireError = f.rows(FUNCTIONS)
-    if count.error != null {
-        panic("invalid checked image")
-    }
-    let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
-    let compared: seam::Comparison!seam::WireError = mine.compare_row(f, FUNCTIONS, row_key, found)
-    if compared.error != null {
-        panic("invalid checked image object")
-    }
-    let first: ?seam::Departure = compared.first
-    if first != null {
-        try stdout::print(
-            "${dir}: checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
-            io,
-        )
-        return
-    }
-    try stdout::print(
-        "${dir}: checked row equal (${compared.bytes} bytes, ${compared.objects} objects); function rows: 1 expected and matched, ${count - 1} skipped (other bodies), 0 unmatched\n",
-        io,
-    )
-}
-
-/// The checked image's function section.
-const FUNCTIONS: usize = 7
-
-fn where(object: ?u32) String {
-    if object == null {
-        return "the row"
-    }
-    return "object ${object}"
 }
 
 fn ends_with_key(row: []u8, key: String) bool {
@@ -563,9 +800,9 @@ fn scalar_lane(ty: checked::Type) core::Lane {
     panic("this slice passes only u64 and bool")
 }
 
-fn signature(decls: seam::Declarations, name: String) ?seam::SignatureRow {
+fn signature(decls: seam::Declarations, name_at: u32) ?seam::SignatureRow {
     for sig in decls.signatures {
-        if sig.file == 0 && sig.name == name {
+        if sig.file == 0 && sig.name_start == name_at {
             return sig.clone()
         }
     }

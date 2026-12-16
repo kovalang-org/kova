@@ -42,6 +42,12 @@ enum SealFrame {
     ExprEnd {
         id: checked::OccId,
     },
+    /// The place an assignment writes: its local, after the value for `=`
+    /// and before it for `op=`.
+    Destination {
+        stmt: checked::StmtId,
+        input: checked::OccId,
+    },
 }
 
 /// A frame is at most four words and a tag.
@@ -197,7 +203,7 @@ fn (w: mut SealWork)->body(
     stmts: checked::Run<checked::Stmt>,
     locals: checked::Run<checked::Local>,
     formals: u32,
-    result: checked::Type,
+    result: ?checked::Type,
     key: checked::FactKey,
 ) checked::FactsId {
     let base: usize = w.frames.len()
@@ -267,13 +273,20 @@ fn (w: mut SealWork)->body(
             }
             SealFrame.Expr => w->expression(mut out, mut s, frame.expr)
             SealFrame.ExprEnd => s->close(mut out, frame.id)
+            SealFrame.Destination => s->destination(mut out, frame.stmt, frame.input)
         }
     }
     s.point(mut out, root, checked::PointRole.ScopeEnd, 0, [], null)
     s->close(mut out, root)
+    let returned: checked::Type
+    if result != null {
+        returned = result
+    } else {
+        returned = checked::VOID
+    }
     let signature = checked::Signature{
         formals: checked::Range{ start: 0, len: formals },
-        result: checked::ValueType{ source: result, .. },
+        result: checked::ValueType{ source: returned, .. },
         ..
     }
     return out->fact_rows()->seal(s.mark, locals.count, signature, key)
@@ -299,20 +312,71 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
         }
         checked::Stmt.Block => w.frames->push(SealFrame.Block{ stmts: row.stmts })
         checked::Stmt.If => {
-            // Each condition is a full expression; the arms follow in order.
-            let arms: []checked::Block = out.block_run(row.blocks)
-            var k: usize = arms.len()
+            // Each condition is a full expression, ending before the next
+            // condition or any block runs; then the blocks, in order.
+            let blocks: []checked::Block = out.block_run(row.blocks)
+            var k: usize = blocks.len()
             for k > 0 {
                 k -= 1
-                w.frames->push(SealFrame.Block{ stmts: arms[k].stmts })
+                w.frames->push(SealFrame.Block{ stmts: blocks[k].stmts })
             }
             let conds: []checked::ExprId = out.item_run(row.conds)
-            if conds.len() != 1 || arms.len() > 2 {
-                panic("an if outside the sealed slice")
+            k = conds.len()
+            for k > 0 {
+                k -= 1
+                w.frames->push(SealFrame.Condition{ expr: conds[k] })
             }
-            w.frames->push(SealFrame.Condition{ expr: conds[0] })
+        }
+        checked::Stmt.Assign => {
+            // `=` works out the value first; `op=` reads the place first.
+            if row.assign.op == null {
+                w.frames->push(SealFrame.Destination{ stmt: stmt, input: input })
+                w.frames->push(SealFrame.Expr{ expr: row.assign.value })
+            } else {
+                w.frames->push(SealFrame.Expr{ expr: row.assign.value })
+                w.frames->push(SealFrame.Destination{ stmt: stmt, input: input })
+            }
         }
         _ => panic("a statement outside the sealed slice")
+    }
+}
+
+/// The local an assignment writes, as a place, and the store into it. Its
+/// value is plain data: it passes as it is, and its drop is nobody's.
+fn (s: mut Seal)->destination(
+    out: mut checked::Bodies,
+    stmt: checked::StmtId,
+    input: checked::OccId,
+) {
+    let row: checked::Stmt = out.stmt(stmt)
+    match row {
+        checked::Stmt.Assign => {
+            let site: checked::OccId = s.current
+            let local: u32 = row.assign.local
+            let id: checked::OccId = s->open(
+                mut out,
+                checked::Role.Destination,
+                checked::ValueType{ source: row.assign.type, mode: checked::Mode.WritePlace },
+            )
+            out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: local })
+            s->close(mut out, id)
+            let from: checked::OccId
+            if row.assign.op != null {
+                from = out.fact_rows().next(s.mark)
+            } else {
+                from = input
+            }
+            out->fact_rows()->add_boundary(
+                checked::Boundary{
+                    site: site,
+                    role: checked::BoundaryRole.Store,
+                    input: from,
+                    destination: checked::Destination.Place{ site: id },
+                    ..
+                },
+            )
+        }
+        _ => panic("a destination outside an assignment")
     }
 }
 
@@ -354,15 +418,17 @@ fn (s: mut Seal)->end_statement(
             }
         }
         checked::Stmt.Ret => {
-            out->fact_rows()->add_boundary(
-                checked::Boundary{
-                    site: id,
-                    role: checked::BoundaryRole.Returned,
-                    input: input,
-                    destination: checked::Destination.Mode{ mode: checked::Mode.Value },
-                    ..
-                },
-            )
+            if row.value != null {
+                out->fact_rows()->add_boundary(
+                    checked::Boundary{
+                        site: id,
+                        role: checked::BoundaryRole.Returned,
+                        input: input,
+                        destination: checked::Destination.Mode{ mode: checked::Mode.Value },
+                        ..
+                    },
+                )
+            }
             s.point(mut out, id, checked::PointRole.Returned, 0, [], null)
         }
         _ => {}

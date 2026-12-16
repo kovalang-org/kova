@@ -51,10 +51,9 @@ fn (w: mut BodyWorkspace)->expression(
                 return null
             }
             ast::ExprKind.Name => {
-                let found: ?checked::ExprId = try w.check_name(
+                let found: ?checked::ExprId = try w->check_name(
                     mut out,
                     src,
-                    w.names.items(),
                     scope.constants,
                     kind.text,
                     span,
@@ -171,31 +170,27 @@ fn fits(out: checked::Bodies, value: checked::ExprId, hint: ?checked::Type) !Bod
 
 /// A local, innermost first, then a constant of the file. An unknown name is
 /// reported, and null.
-fn (w: BodyWorkspace).check_name(
+fn (w: mut BodyWorkspace)->check_name(
     out: mut checked::Bodies,
     src: diag::Source,
-    locals: []Binding,
     constants: Map<String, Constant>,
     spelling: diag::Spelling,
     span: checked::Span,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let name: String = src.spelling(spelling)
-    var remaining: usize = locals.len()
-    for remaining != 0 {
-        remaining -= 1
-        let binding: Binding = locals[remaining]
-        if src.spelling(binding.name) == name {
-            let ty: checked::Type = out.local_row(binding.local).type
-            return out->add_expr(
-                checked::Expr{
-                    type: ty,
-                    kind: checked::ExprKind.Local{ local: binding.local.index - w.locals_base },
-                    origin: out->add_loc(w.loc(src, span.start)),
-                    ..
-                },
-            )
-        }
+    let found: ?usize = w.find_local(src, name)
+    if found != null {
+        w.decls[found].reads += 1
+        let d: LocalDecl = w.decls[found]
+        return out->add_expr(
+            checked::Expr{
+                type: d.type,
+                kind: checked::ExprKind.Local{ local: d.local.index - w.locals_base },
+                origin: out->add_loc(w.loc(src, span.start)),
+                ..
+            },
+        )
     }
     let c: ?Constant = constants.get(name)
     if c != null {
@@ -211,30 +206,60 @@ fn (w: BodyWorkspace).check_name(
             },
         )
     }
-    if name.len() == 0 || name[0] < 'a' || name[0] > 'z' {
+    try w.unknown_name(src, constants, name, span.start, false, mut diags)
+    return null
+}
+
+/// Report a name not declared here. If a block that has ended declared it,
+/// say so. `writes`: the name is assigned, so its fix declares a `var`.
+fn (w: BodyWorkspace).unknown_name(
+    src: diag::Source,
+    constants: Map<String, Constant>,
+    name: String,
+    at: u32,
+    writes: bool,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    var i: usize = w.decls.len()
+    for i != 0 {
+        i -= 1
+        let d: LocalDecl = w.decls[i]
+        let spelled: ?diag::Spelling = d.name
+        if spelled == null || src.spelling(spelled) != name {
+            continue
+        }
+        diags->add(
+            src,
+            at,
+            "unknown-name",
+            "`${name}` is declared inside a block, on line ${d.line}, and is not visible after the block ends",
+            "declare it before the block, as in `var ${typed(name, d.type, try type_name(d.type))} = …`, and assign it inside",
+        )
+        return
+    }
+    if name.len() == 0 || name[0] < 'a' || name[0] > 'z' || ast::capability_word(name) != null {
         return BodyError.OutsideSlice
     }
     let message: String = "there is no `${name}` here"
     let spelled: String = ascii::upper(name)
     if constants.contains(spelled) {
-        let edit = diag::Piece{ start: span.start, end: span.end, text: spelled.clone(), .. }
+        let edit = diag::Piece{ start: at, end: at + u32(name.len()), text: spelled.clone(), .. }
         let pieces: List<diag::Piece> = List<diag::Piece>.from([own edit])
         diags->add_edit(
             src,
-            span.start,
+            at,
             "unknown-name",
             "${message}: a constant's name is in capitals, `${spelled}`",
             "write `${spelled}`",
             own pieces,
         )
-        return null
+        return
     }
     diags->add(
         src,
-        span.start,
+        at,
         "unknown-name",
         own message,
-        "declare it on an earlier line, as in `let ${name}: u32 = 0`",
+        "declare it on an earlier line, as in `${keyword_of(writes)} ${name}: u32 = 0`",
     )
-    return null
 }

@@ -1,11 +1,18 @@
 //! Deferred-body checking against declaration rows, without opening callees.
 //! Statement and expression turns are frames on one stack, run by one driver
 //! loop that stops at the base it started from: a block's statements, an
-//! expression to check with its hint, an operator waiting for an operand, and
-//! a statement waiting for its value. No pending turn lives on the native
-//! stack, however deep the source nests.
+//! expression to check with its hint, an operator waiting for an operand, a
+//! statement waiting for its value, and an `if` waiting for its next block.
+//! No pending turn lives on the native stack, however deep the source nests.
+//!
+//! A body's locals are declared in order, parameters first, and never
+//! removed: the end of a block hides those it declared, so a later use names
+//! the block that declared it, and a later block may declare the name again.
+//! The warnings about locals come once the body is checked, after its errors,
+//! and only for a body without one.
 
 import std
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -35,11 +42,17 @@ pub struct BodyInput {
     pub span: checked::Span,
     /// The body's run-local fact key.
     pub fact_key: checked::FactKey,
+    /// The function's name, as its messages give it.
+    pub name: String,
     pub params: List<checked::Type>,
-    pub result: checked::Type,
+    /// Null for a function that returns nothing.
+    pub result: ?checked::Type,
     /// The file's constants by name: a name no local binds is looked up here.
     pub constants: Map<String, Constant> = Map<String, Constant>.new(),
     pub empty_held_types: List<HeldType> = List<HeldType>.new(),
+    /// The file's functions by name, with the line each is declared on: a
+    /// local can't take one's name.
+    pub functions: Map<String, u32> = Map<String, u32>.new(),
 }
 
 pub enum BodyOutcome {
@@ -51,9 +64,32 @@ pub enum BodyOutcome {
     Unparsed,
 }
 
-struct Binding {
-    name: diag::Spelling,
+/// A `let` or `var` with its value: the keyword's offset and the value's end.
+struct LocalSpan {
+    start: u32,
+    end: u32,
+}
+
+/// One local of the body, in declaration order: parameters first.
+struct LocalDecl {
+    /// Null for the value a `hold` keeps, which no name reaches.
+    name: ?diag::Spelling,
     local: checked::LocalId,
+    type: checked::Type,
+    /// The offset of its name.
+    start: u32,
+    line: u32,
+    mutable: bool = false,
+    param: bool = false,
+    /// Its block has ended.
+    hidden: bool = false,
+    /// Declared in code that can't be reached, which has its own warning.
+    unreached: bool = false,
+    reads: u32 = 0,
+    writes: u32 = 0,
+    declared: ?LocalSpan = null,
+    /// Written Go's way, `x := v`: the offset of the `:=`.
+    short: ?u32 = null,
 }
 
 /// A block's statements so far: the pending rows from `base` up.
@@ -61,17 +97,34 @@ struct ScopeRows {
     base: u32,
 }
 
-struct EnterIf {
+/// A condition of an `if` and the block it runs.
+struct Arm {
     cond: checked::ExprId,
-    other: ?ast::Block,
-    span: checked::Span,
+    block: checked::Block,
 }
 
-struct EndIf {
-    cond: checked::ExprId,
-    yes: checked::Block,
-    yes_leaves: bool,
-    span: checked::Span,
+enum LeaveKind implements std::Equality {
+    Return,
+    If,
+}
+
+/// A statement after which nothing in its block runs.
+struct Leave {
+    at: u32,
+    kind: LeaveKind,
+}
+
+enum FallKind implements std::Equality {
+    /// The `}` at `at` ends a block.
+    BlockEnd,
+    /// No condition of the `if` at `at` holds.
+    NoElse,
+}
+
+/// Where a path through a block reaches its end without a `return`.
+struct FallOff {
+    at: u32,
+    kind: FallKind,
 }
 
 /// What a finished block becomes in the frame below it.
@@ -80,23 +133,54 @@ enum Completion {
     Hold {
         span: checked::Span,
     },
-    IfYes {
-        state: EnterIf,
+    /// A block of an `if` whose condition is `cond`; the `if` is below.
+    Arm {
+        cond: checked::ExprId,
     },
-    IfNo {
-        state: EndIf,
-    },
+    /// The `else` of the `if` below.
+    Else,
 }
 
-/// A block's statements from `next`. `restore` is the binding count to go
-/// back to at its end; `leaves` says its last statement returned.
+/// A block's statements from `next`. `restore` is the local count to hide
+/// from at its end. `left` is its first statement that always leaves; `tail`
+/// where its last statement falls off, when that is a block statement.
 struct ScopeState {
     block: ast::Block,
     next: u32 = 0,
     restore: u32,
     rows: ScopeRows,
-    leaves: bool = false,
+    left: ?Leave = null,
+    tail: ?FallOff = null,
+    /// The code was unreachable when the block began.
+    unreached: bool,
     resume: Completion,
+}
+
+/// An `if` between its blocks: arm rows from `base` of the arm stack.
+struct IfState {
+    node: ast::If,
+    at: u32,
+    next: u32 = 0,
+    base: u32,
+    every_arm_leaves: bool = true,
+    fall: ?FallOff = null,
+}
+
+/// A `let` or `var` waiting for its value, which ends at `end`.
+struct PendingLocal {
+    decl: ast::Local,
+    end: u32,
+    declared: ?checked::Type,
+    /// Written `x := v`: the offset of the `:=`.
+    short: ?u32,
+}
+
+/// An assignment to local `decl` waiting for its value.
+struct PendingAssign {
+    decl: u32,
+    op: ?ast::BinOp,
+    at: u32,
+    target: u32,
 }
 
 enum BinaryTurn {
@@ -128,11 +212,13 @@ enum CheckFrame {
     Ret {
         span: checked::Span,
     },
-    /// An `if` waiting for its condition.
+    /// An `if` waiting for its next block.
+    If {
+        state: IfState,
+    },
+    /// An `if`'s condition waiting for its value, then `block`.
     Cond {
-        span: checked::Span,
-        arm: ast::Block,
-        other: ?ast::Block,
+        block: ast::Block,
     },
     /// A `hold` waiting for its value.
     Held {
@@ -140,21 +226,38 @@ enum CheckFrame {
         at: u32,
         body: ast::Block,
     },
+    Local {
+        local: PendingLocal,
+    },
+    Assign {
+        assign: PendingAssign,
+    },
+    /// A `let _` waiting for its value, which ends at `end`: its error,
+    /// `diagnostic`, gets the fix once the value shows no call to keep.
+    Discard {
+        decl: ast::Local,
+        end: u32,
+        diagnostic: usize,
+    },
 }
 
-/// The largest frame, a scope, is about twelve words.
-const CHECK_FRAME_BYTES: usize = 96
+/// The largest frame, a scope, is about sixteen words.
+const CHECK_FRAME_BYTES: usize = 128
 
-const BINDING_BYTES: usize = 16
+const DECL_BYTES: usize = 64
+
+const ARM_BYTES: usize = 48
 
 const STMT_BYTES: usize = 128
 
-/// Bytes of frames and bindings each stack keeps between bodies.
+/// Bytes of frames and locals each stack keeps between bodies.
 const CHECK_KEEP_BYTES: usize = 16384
 
 pub struct BodyWorkspace {
-    names: work::Work<Binding>,
+    decls: List<LocalDecl> = List<LocalDecl>.new(),
     frames: work::Work<CheckFrame>,
+    /// The arms of the open `if` statements, innermost last.
+    arms: work::Work<Arm>,
     /// Statements of the open blocks, innermost last; a block's are published
     /// as one run when it closes.
     pending: work::Work<checked::Stmt>,
@@ -163,36 +266,48 @@ pub struct BodyWorkspace {
     file: checked::Text = checked::EMPTY_TEXT,
     /// The body's one error expression, made at its first error.
     failed: ?checked::ExprId = null,
+    /// The code being checked can't be reached; it has had its warning.
+    unreached: bool = false,
+    /// The body's warnings, kept until it is checked: a body with an error
+    /// has none.
+    warnings: diag::DiagnosticList = diag::DiagnosticList{ .. },
     seal: SealWork,
 }
 
 pub fn BodyWorkspace.new() BodyWorkspace {
     return BodyWorkspace{
-        names: work::Work<Binding>.new(),
         frames: work::Work<CheckFrame>.new(),
+        arms: work::Work<Arm>.new(),
         pending: work::Work<checked::Stmt>.new(),
         seal: SealWork.new(),
         ..
     }
 }
 
-/// The last job's deepest check stack, binding stack and fact-sealing stack.
+/// The last job's deepest check stack, local count and fact-sealing stack.
 pub fn (w: BodyWorkspace).peak_resume_rows() [3]usize {
-    return [w.frames.peak(), w.names.peak(), w.seal.peak()]
+    return [w.frames.peak(), w.decls.len(), w.seal.peak()]
 }
 
 fn (w: mut BodyWorkspace)->reset() {
-    w.names->reset(BINDING_BYTES, CHECK_KEEP_BYTES)
+    if w.decls.len() > CHECK_KEEP_BYTES / DECL_BYTES {
+        w.decls = List<LocalDecl>.new()
+    } else {
+        w.decls->clear()
+    }
     w.frames->reset(CHECK_FRAME_BYTES, CHECK_KEEP_BYTES)
+    w.arms->reset(ARM_BYTES, CHECK_KEEP_BYTES)
     w.pending->reset(STMT_BYTES, CHECK_KEEP_BYTES)
     w.seal->reset()
     w.failed = null
+    w.unreached = false
+    w.warnings.items->clear()
 }
 
 /// The caller lends a file with the declaration, its body deferred or read.
 /// A checked body is published even when the check reports an error; then it
 /// is marked erred and has no facts. A body outside the slice publishes
-/// nothing and leaves the compilation as it was.
+/// nothing and leaves the compilation and the diagnostics as they were.
 pub fn (w: mut BodyWorkspace)->check_deferred(
     out: mut checked::Bodies,
     source: mut diag::Source,
@@ -251,39 +366,30 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     w.locals_base = out.locals_since(mark).start
     w.file = out->intern(source.name)
     let materialized: ast::Decl = file.decls[decl]
-    match materialized {
-        ast::Decl.Func => {
-            for i, param in materialized.value.params {
-                if param.mode != null || !scalar(input.params[i]) {
-                    out->rollback(mark)
-                    return BodyError.OutsideSlice
-                }
-                let name: String = source.spelling(param.name.spelling)
-                let local: checked::LocalId = out->add_local(
-                    checked::Local{ name: out->intern(name), type: input.params[i], .. },
-                )
-                w.names->push(Binding{ name: param.name.spelling, local: local })
-            }
-        }
-        _ => panic("deferred function changed declaration kind")
-    }
-    let base: usize = w.frames.len()
     let walked: checked::Block!BodyError = w->walk(
         mut out,
         source,
         file.arena,
+        materialized,
         input,
         block,
         mut diagnostics,
     )
     if walked.error != null {
-        w.frames->cut(base)
+        w.frames->cut(0)
+        w.arms->cut(0)
+        w.pending->cut(0)
+        diagnostics.items->keep_first(first_diag)
         out->rollback(mark)
         return walked.error
     }
+    try w->warn_unused(source, mut diagnostics)
     let locals: checked::Run<checked::Local> = out.locals_since(mark)
     let formals = u32(input.params.len())
     let erred: bool = diagnostics.items.len() != first_diag
+    if !erred {
+        diagnostics.items->append(mem::replace(mut w.warnings.items, List<diag::Diagnostic>.new()))
+    }
     let root: checked::Block = walked
     let facts: ?checked::FactsId
     if erred {
@@ -308,10 +414,31 @@ fn (w: mut BodyWorkspace)->walk(
     out: mut checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
+    decl: ast::Decl,
     input: BodyInput,
     block: ast::Block,
     diagnostics: mut diag::DiagnosticList,
 ) checked::Block!BodyError {
+    match decl {
+        ast::Decl.Func => {
+            for i, param in decl.value.params {
+                if param.mode != null || !scalar(input.params[i]) {
+                    return BodyError.OutsideSlice
+                }
+                try w->declare(
+                    mut out,
+                    source,
+                    input,
+                    param.name,
+                    input.params[i],
+                    false,
+                    true,
+                    mut diagnostics,
+                )
+            }
+        }
+        _ => panic("deferred function changed declaration kind")
+    }
     let base: usize = w.frames.len()
     w->open_scope(block, Completion.Body)
     // The value of the expression that just finished, for the frame below it.
@@ -321,66 +448,7 @@ fn (w: mut BodyWorkspace)->walk(
         if value != null {
             let v: checked::ExprId = value
             value = null
-            match frame {
-                CheckFrame.Binary => {
-                    match frame.turn {
-                        BinaryTurn.Left => {
-                            w.frames->push(
-                                CheckFrame.Binary{
-                                    span: frame.span,
-                                    op: frame.op,
-                                    at: frame.at,
-                                    want: frame.want,
-                                    right: frame.right,
-                                    turn: BinaryTurn.Right{ left: v },
-                                },
-                            )
-                            // Neither operand of this wrapping path takes a hint.
-                            w.frames->push(CheckFrame.Expr{ node: frame.right, hint: null })
-                        }
-                        BinaryTurn.Right => {
-                            value = try w->binary(
-                                mut out,
-                                source,
-                                frame.op,
-                                frame.at,
-                                frame.want,
-                                frame.turn.left,
-                                v,
-                            )
-                        }
-                    }
-                }
-                CheckFrame.Ret => {
-                    // A `return` of a value that failed is left out of the tree.
-                    if out.expr(v).type != checked::ERR {
-                        let loc: checked::Loc = w.loc(source, frame.span.start)
-                        w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
-                    }
-                }
-                CheckFrame.Cond => {
-                    let state = EnterIf{ cond: v, other: frame.other, span: frame.span }
-                    w->open_scope(frame.arm, Completion.IfYes{ state: state })
-                }
-                CheckFrame.Held => {
-                    let init: checked::Expr = out.expr(v)
-                    match init.kind {
-                        checked::ExprKind.StructLit => {}
-                        _ => return BodyError.OutsideSlice
-                    }
-                    let ordinal: u32 = out.next_local().index - w.locals_base
-                    // No name reaches it; the existing compiler spells it by ordinal.
-                    let local: checked::LocalId = out->add_local(
-                        checked::Local{ name: out->intern("${ordinal}hold"), type: init.type, .. },
-                    )
-                    w->open_scope(frame.body, Completion.Hold{ span: frame.span })
-                    w->append(
-                        base,
-                        checked::Stmt.Local{ local: local.index - w.locals_base, value: v },
-                    )
-                }
-                _ => panic("a checked value with no frame waiting for it")
-            }
+            try w->resume(mut out, source, base, input, frame, v, mut value, mut diagnostics)
             continue
         }
         match frame {
@@ -403,138 +471,531 @@ fn (w: mut BodyWorkspace)->walk(
                         end: w.loc(source, scope.block.end),
                         ..
                     }
-                    w.names->cut(usize(scope.restore))
-                    let finished: ?checked::Block = try w->finish(mut out, base, input, scope, done)
+                    for i in usize(scope.restore)..<w.decls.len() {
+                        w.decls[i].hidden = true
+                    }
+                    w.unreached = scope.unreached
+                    let finished: ?checked::Block = try w->finish(
+                        mut out,
+                        source,
+                        arena,
+                        base,
+                        input,
+                        scope,
+                        done,
+                        mut diagnostics,
+                    )
                     if finished != null {
                         return finished
                     }
                     continue
                 }
-                if scope.leaves {
-                    return BodyError.OutsideSlice
-                }
+                let stmt: ast::Stmt = arena.stmts(scope.block.stmts)[usize(scope.next)]
                 var rest: ScopeState = scope
                 rest.next += 1
-                let stmt: ast::Stmt = arena.stmts(scope.block.stmts)[usize(scope.next)]
-                match stmt {
-                    ast::Stmt.Ret => {
-                        let returned: ?ast::ExprRef = stmt.value.value
-                        if returned == null {
-                            return BodyError.OutsideSlice
-                        }
-                        rest.leaves = true
-                        w.frames->push(CheckFrame.Scope{ scope: rest })
-                        let span = checked::Span{
-                            start: stmt.value.start,
-                            end: arena.expr(returned).end,
-                        }
-                        w.frames->push(CheckFrame.Ret{ span: span })
-                        w.frames->push(CheckFrame.Expr{ node: returned, hint: input.result })
-                    }
-                    ast::Stmt.Expr => {
-                        let node: ast::Expr = arena.expr(stmt.value)
-                        match node.kind {
-                            ast::ExprKind.If => {
-                                let arms: ast::If = node.kind.value
-                                if arms.branches.count != 1 {
-                                    return BodyError.OutsideSlice
-                                }
-                                let arm: ast::Branch = arena.branches.get(arms.branches)[0]
-                                w.frames->push(CheckFrame.Scope{ scope: rest })
-                                w.frames->push(
-                                    CheckFrame.Cond{
-                                        span: checked::Span{ start: node.start, end: node.end },
-                                        arm: arm.block,
-                                        other: arms.else_block,
-                                    },
-                                )
-                                w.frames->push(
-                                    CheckFrame.Expr{ node: arm.cond, hint: checked::BOOL },
-                                )
-                            }
-                            _ => return BodyError.OutsideSlice
-                        }
-                    }
-                    ast::Stmt.Hold => {
-                        let held: ast::Hold = stmt.value
-                        if held.body.stmts.count == 0 {
-                            return BodyError.OutsideSlice
-                        }
-                        w.frames->push(CheckFrame.Scope{ scope: rest })
-                        w.frames->push(
-                            CheckFrame.Held{
-                                span: checked::Span{ start: held.start, end: held.body.end + 1 },
-                                at: held.start,
-                                body: held.body,
-                            },
-                        )
-                        w.frames->push(CheckFrame.Expr{ node: held.value, hint: null })
-                    }
-                    _ => return BodyError.OutsideSlice
+                rest.tail = null
+                let left: ?Leave = scope.left
+                if left != null && !w.unreached {
+                    w->warn_unreachable(source, statement_start(arena, stmt), left)
                 }
+                try w->statement(mut out, source, arena, input, rest, stmt, mut diagnostics)
             }
             _ => panic("a frame waiting for a value ran without one")
         }
     }
 }
 
+/// Start one statement of the block `rest` continues.
+fn (w: mut BodyWorkspace)->statement(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    rest: ScopeState,
+    stmt: ast::Stmt,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    var scope: ScopeState = rest
+    match stmt {
+        ast::Stmt.Ret => {
+            let r: ast::Return = stmt.value
+            if r.go_more.len() != 0 {
+                return BodyError.OutsideSlice
+            }
+            if scope.left == null {
+                scope.left = Leave{ at: r.start, kind: LeaveKind.Return }
+            }
+            let returned: ?ast::ExprRef = r.value
+            let result: ?checked::Type = input.result
+            if returned == null {
+                if result == null {
+                    w.pending->push(checked::Stmt.Ret{ value: null, loc: w.loc(source, r.start) })
+                } else {
+                    let t: String = try type_name(result)
+                    diagnostics->add(
+                        source,
+                        r.start,
+                        "return-value",
+                        "`${input.name}` returns ${diag::an(t)}, so its `return` needs a value",
+                        "write `return` and ${diag::an(t)} value",
+                    )
+                }
+                w.frames->push(CheckFrame.Scope{ scope: scope })
+                return
+            }
+            if result == null {
+                return BodyError.OutsideSlice
+            }
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            let span = checked::Span{ start: r.start, end: arena.expr(returned).end }
+            w.frames->push(CheckFrame.Ret{ span: span })
+            w.frames->push(CheckFrame.Expr{ node: returned, hint: result })
+        }
+        ast::Stmt.Expr => {
+            let node: ast::Expr = arena.expr(stmt.value)
+            match node.kind {
+                ast::ExprKind.If => {
+                    let written: ast::If = node.kind.value
+                    let state = IfState{
+                        node: written,
+                        at: node.start,
+                        base: u32(w.arms.len()),
+                        ..
+                    }
+                    w.frames->push(CheckFrame.Scope{ scope: scope })
+                    try w->next_arm(arena, state)
+                }
+                _ => return BodyError.OutsideSlice
+            }
+        }
+        ast::Stmt.Hold => {
+            let held: ast::Hold = stmt.value
+            if held.body.stmts.count == 0 {
+                return BodyError.OutsideSlice
+            }
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            w.frames->push(
+                CheckFrame.Held{
+                    span: checked::Span{ start: held.start, end: held.body.end + 1 },
+                    at: held.start,
+                    body: held.body,
+                },
+            )
+            w.frames->push(CheckFrame.Expr{ node: held.value, hint: null })
+        }
+        ast::Stmt.Local => {
+            let l: ast::Local = stmt.value
+            let value: ?ast::ExprRef = l.value
+            if value == null || l.place != null || l.pull {
+                return BodyError.OutsideSlice
+            }
+            let short: ?u32
+            let go: ?ast::Ref<ast::Go> = l.go
+            if go == null {
+                short = null
+            } else {
+                let form: ast::Go = arena.go.get(go)
+                if form.more.len() != 0 || form.check != null || form.header != null {
+                    return BodyError.OutsideSlice
+                }
+                // A name declared already is changed, not declared, by `:=`.
+                let name: String = l.name.text(source)
+                if name == "_" || w.find_local(source, name) != null {
+                    return BodyError.OutsideSlice
+                }
+                short = form.at
+            }
+            let declared: ?checked::Type
+            let written: ?ast::Name = l.type_name
+            if written == null {
+                declared = null
+            } else {
+                let ty: ?checked::Type = checked::Type.from_name(written.text(source))
+                if ty == null || !scalar(ty) {
+                    return BodyError.OutsideSlice
+                }
+                declared = ty
+            }
+            // The value's end, inside any parentheses round it.
+            let end: u32 = arena.expr(value.strip_parens(arena)).end
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            if l.name.text(source) == "_" {
+                // `let _` binds nothing: its error now, its fix once the value is checked.
+                let keyword: String = keyword_of(l.mutable)
+                diagnostics->add(
+                    source,
+                    l.name.start,
+                    "discard",
+                    "`${keyword} _` binds nothing, so this line keeps no value",
+                    "",
+                )
+                w.frames->push(
+                    CheckFrame.Discard{
+                        decl: l,
+                        end: end,
+                        diagnostic: diagnostics.items.len() - 1,
+                    },
+                )
+                w.frames->push(CheckFrame.Expr{ node: value, hint: null })
+                return
+            }
+            w.frames->push(
+                CheckFrame.Local{
+                    local: PendingLocal{ decl: l, end: end, declared: declared, short: short },
+                },
+            )
+            w.frames->push(CheckFrame.Expr{ node: value, hint: declared })
+        }
+        ast::Stmt.Assign => {
+            let a: ast::Assign = stmt.value
+            if a.go_more != null {
+                return BodyError.OutsideSlice
+            }
+            let op: ?ast::BinOp = a.op
+            if op != null && op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
+                return BodyError.OutsideSlice
+            }
+            let target: ast::Expr = arena.expr(a.target.strip_parens(arena))
+            let name: String
+            match target.kind {
+                ast::ExprKind.Name => name = source.spelling(target.kind.text)
+                _ => return BodyError.OutsideSlice
+            }
+            let found: ?usize = w.find_local(source, name)
+            if found == null {
+                let c: ?Constant = input.constants.get(name)
+                if c != null {
+                    let copy: String = typed("n", c.type, try type_name(c.type))
+                    diagnostics->add(
+                        source,
+                        target.start,
+                        "constant-assign",
+                        "`${name}` is a constant, and a constant never changes",
+                        "to change a copy of it, declare a `var` that starts from it, as in `var ${copy} = ${name}`, and change that",
+                    )
+                } else if input.functions.get(name) != null {
+                    return BodyError.OutsideSlice
+                } else {
+                    try w.unknown_name(source, input.constants, name, target.start, true, mut diagnostics)
+                }
+                w.frames->push(CheckFrame.Scope{ scope: scope })
+                return
+            }
+            let local: LocalDecl = w.decls[found]
+            if local.type != checked::ERR && !scalar(local.type) {
+                return BodyError.OutsideSlice
+            }
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            w.frames->push(
+                CheckFrame.Assign{
+                    assign: PendingAssign{
+                        decl: u32(found),
+                        op: op,
+                        at: a.op_start,
+                        target: target.start,
+                    },
+                },
+            )
+            var hint: ?checked::Type = local.type
+            if local.type == checked::ERR {
+                hint = null
+            }
+            w.frames->push(CheckFrame.Expr{ node: a.value, hint: hint })
+        }
+        _ => return BodyError.OutsideSlice
+    }
+}
+
+/// Give the value `v` to the frame below it.
+fn (w: mut BodyWorkspace)->resume(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    base: usize,
+    input: BodyInput,
+    frame: CheckFrame,
+    v: checked::ExprId,
+    value: mut ?checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    match frame {
+        CheckFrame.Binary => {
+            match frame.turn {
+                BinaryTurn.Left => {
+                    w.frames->push(
+                        CheckFrame.Binary{
+                            span: frame.span,
+                            op: frame.op,
+                            at: frame.at,
+                            want: frame.want,
+                            right: frame.right,
+                            turn: BinaryTurn.Right{ left: v },
+                        },
+                    )
+                    // Neither operand of this wrapping path takes a hint.
+                    w.frames->push(CheckFrame.Expr{ node: frame.right, hint: null })
+                }
+                BinaryTurn.Right => {
+                    value.* = try w->binary(
+                        mut out,
+                        source,
+                        frame.op,
+                        frame.at,
+                        frame.want,
+                        frame.turn.left,
+                        v,
+                    )
+                }
+            }
+        }
+        CheckFrame.Ret => {
+            // A `return` of a value that failed is left out of the tree.
+            if out.expr(v).type != checked::ERR {
+                let loc: checked::Loc = w.loc(source, frame.span.start)
+                w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
+            }
+        }
+        CheckFrame.Cond => w->open_scope(frame.block, Completion.Arm{ cond: v })
+        CheckFrame.Held => {
+            let init: checked::Expr = out.expr(v)
+            match init.kind {
+                checked::ExprKind.StructLit => {}
+                _ => return BodyError.OutsideSlice
+            }
+            // The held value is the first local of the hold's own block.
+            w->open_scope(frame.body, Completion.Hold{ span: frame.span })
+            let ordinal: u32 = out.next_local().index - w.locals_base
+            // No name reaches it; the existing compiler spells it by ordinal.
+            let local: checked::LocalId = out->add_local(
+                checked::Local{ name: out->intern("${ordinal}hold"), type: init.type, .. },
+            )
+            w.decls->push(
+                LocalDecl{
+                    name: null,
+                    local: local,
+                    type: init.type,
+                    start: frame.at,
+                    line: source.line_col(frame.at).line,
+                    hidden: true,
+                    ..
+                },
+            )
+            w->append(base, checked::Stmt.Local{ local: local.index - w.locals_base, value: v })
+        }
+        CheckFrame.Local => {
+            let pending: PendingLocal = frame.local
+            let l: ast::Local = pending.decl
+            var ty: checked::Type = out.expr(v).type
+            let declared: ?checked::Type = pending.declared
+            if declared != null {
+                ty = declared
+            }
+            if ty != checked::ERR && !scalar(ty) {
+                return BodyError.OutsideSlice
+            }
+            try w->declare(mut out, source, input, l.name, ty, l.mutable, false, mut diagnostics)
+            let k: usize = w.decls.len() - 1
+            w.decls[k].declared = LocalSpan{ start: l.start, end: pending.end }
+            w.decls[k].short = pending.short
+            let local: checked::LocalId = w.decls[k].local
+            w->append(base, checked::Stmt.Local{ local: local.index - w.locals_base, value: v })
+        }
+        CheckFrame.Assign => {
+            let a: PendingAssign = frame.assign
+            let l: LocalDecl = w.decls[usize(a.decl)]
+            w.decls[usize(a.decl)].writes += 1
+            let name: String = local_name(source, l)
+            if l.param && !l.mutable {
+                let t: String = try type_name(l.type)
+                diagnostics->add(
+                    source,
+                    a.target,
+                    "assign-parameter",
+                    "`${name}` is a parameter taken read-only, so it can't change",
+                    "copy it into a `var` and change that, as in `var ${typed("${name}_copy", l.type, t)} = ${name}`; or, for the caller to see the change, take it as `mut`, `${name}: mut ${t}`",
+                )
+                return
+            }
+            if !l.mutable {
+                let t: String = try type_name(l.type)
+                diagnostics->add(
+                    source,
+                    a.target,
+                    "assign-let",
+                    "`${name}` is declared with `let`, so it can't change",
+                    "declare it with `var` on line ${l.line}: `var ${typed(name, l.type, t)} = …`",
+                )
+                return
+            }
+            if l.type == checked::ERR || out.expr(v).type == checked::ERR {
+                return
+            }
+            let assign = checked::Assign{
+                local: l.local.index - w.locals_base,
+                type: l.type,
+                op: a.op,
+                value: v,
+                loc: w.loc(source, a.at),
+                ..
+            }
+            w->append(base, checked::Stmt.Assign{ assign: assign })
+        }
+        CheckFrame.Discard => {
+            // No value this slice checks runs a call to keep: the line goes.
+            let piece: diag::Piece = remove_line(source, frame.decl.start, frame.end)
+            diagnostics.items[frame.diagnostic].fix = "remove the line: the value is not kept"
+            diagnostics.items[frame.diagnostic].edit = List<diag::Piece>.from([own piece])
+        }
+        _ => panic("a checked value with no frame waiting for it")
+    }
+}
+
+/// Push the turns of the `if`'s next condition and block, or of its `else`,
+/// or, when there is no more, end it.
+fn (w: mut BodyWorkspace)->next_arm(arena: ast::Arena, state: IfState) !BodyError {
+    let branches: []ast::Branch = arena.branches.get(state.node.branches)
+    if usize(state.next) < branches.len() {
+        let branch: ast::Branch = branches[usize(state.next)]
+        if branch.go != null {
+            return BodyError.OutsideSlice
+        }
+        var more: IfState = state
+        more.next += 1
+        w.frames->push(CheckFrame.If{ state: more })
+        w.frames->push(CheckFrame.Cond{ block: branch.block })
+        w.frames->push(CheckFrame.Expr{ node: branch.cond, hint: checked::BOOL })
+        return
+    }
+    let other: ?ast::Block = state.node.else_block
+    if other == null {
+        panic("an `if` past its last block")
+    }
+    w.frames->push(CheckFrame.If{ state: state })
+    w->open_scope(other, Completion.Else)
+}
+
 /// Give a finished block to the frame below it; the body's own block ends
 /// the walk.
 fn (w: mut BodyWorkspace)->finish(
     out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
     base: usize,
     input: BodyInput,
     scope: ScopeState,
     done: checked::Block,
+    diagnostics: mut diag::DiagnosticList,
 ) ?checked::Block!BodyError {
     match scope.resume {
         Completion.Body => {
-            if !scope.leaves || !scalar(input.result) || w.frames.len() != base {
-                return BodyError.OutsideSlice
+            if w.frames.len() != base {
+                panic("a body's block ended inside a statement")
+            }
+            let result: ?checked::Type = input.result
+            let fall: ?FallOff = scope.fall()
+            if result != null && fall != null {
+                missing_return(
+                    source,
+                    input.name,
+                    try type_name(result),
+                    fall,
+                    scope.block.end,
+                    mut diagnostics,
+                )
             }
             return done
         }
         Completion.Hold => {
             var parent: ScopeState = w->pop_scope(base)
             w.pending->push(checked::Stmt.Block{ stmts: done.stmts, end: done.end })
-            parent.leaves = scope.leaves
+            // A `hold` leaves where its block does.
+            if parent.left == null {
+                parent.left = scope.left
+            }
+            parent.tail = scope.fall()
             w.frames->push(CheckFrame.Scope{ scope: parent })
         }
-        Completion.IfYes => {
-            let saved: EnterIf = scope.resume.state
-            let other: ?ast::Block = saved.other
-            if other != null {
-                let state = EndIf{
-                    cond: saved.cond,
-                    yes: done,
-                    yes_leaves: scope.leaves,
-                    span: saved.span,
-                }
-                w->open_scope(other, Completion.IfNo{ state: state })
+        Completion.Arm => {
+            var state: IfState = w->pop_if(base)
+            w.arms->push(Arm{ cond: scope.resume.cond, block: done })
+            state->arm_ended(scope)
+            let more: bool = (
+                usize(state.next) < arena.branches.get(state.node.branches).len()
+                || state.node.else_block != null
+            )
+            if more {
+                try w->next_arm(arena, state)
             } else {
-                let conds: checked::ExprRun = out->add_items([saved.cond])
-                w->append(base, checked::Stmt.If{ conds: conds, blocks: out->add_blocks([done]) })
+                w->end_if(mut out, base, state, null)
             }
         }
-        Completion.IfNo => {
-            let saved: EndIf = scope.resume.state
-            var parent: ScopeState = w->pop_scope(base)
-            let conds: checked::ExprRun = out->add_items([saved.cond])
-            let blocks: checked::Run<checked::Block> = out->add_blocks([saved.yes, done])
-            w.pending->push(checked::Stmt.If{ conds: conds, blocks: blocks })
-            parent.leaves = scope.leaves && saved.yes_leaves
-            w.frames->push(CheckFrame.Scope{ scope: parent })
+        Completion.Else => {
+            var state: IfState = w->pop_if(base)
+            state->arm_ended(scope)
+            w->end_if(mut out, base, state, done)
         }
     }
     return null
 }
 
+fn (s: mut IfState)->arm_ended(block: ScopeState) {
+    if block.left == null {
+        s.every_arm_leaves = false
+    }
+    if s.fall == null {
+        s.fall = block.fall()
+    }
+}
+
+/// Add the finished `if` to its block: it leaves when it has an `else` and
+/// every block leaves; without an `else`, it falls off when no condition holds.
+fn (w: mut BodyWorkspace)->end_if(
+    out: mut checked::Bodies,
+    base: usize,
+    state: IfState,
+    no: ?checked::Block,
+) {
+    var conds = List<checked::ExprId>.new()
+    var blocks = List<checked::Block>.new()
+    for arm in w.arms.items()[usize(state.base)..] {
+        conds->push(arm.cond)
+        blocks->push(arm.block)
+    }
+    if no != null {
+        blocks->push(no)
+    }
+    w.arms->cut(usize(state.base))
+    let row = checked::Stmt.If{ conds: out->add_items(conds), blocks: out->add_blocks(blocks) }
+    var parent: ScopeState = w->pop_scope(base)
+    w.pending->push(row)
+    if no == null {
+        parent.tail = FallOff{ at: state.at, kind: FallKind.NoElse }
+    } else {
+        if state.every_arm_leaves && parent.left == null {
+            parent.left = Leave{ at: state.at, kind: LeaveKind.If }
+        }
+        parent.tail = state.fall
+    }
+    w.frames->push(CheckFrame.Scope{ scope: parent })
+}
+
+/// Where a path through the finished block `s` reaches its end without
+/// leaving, or null when a statement of it always leaves.
+fn (s: ScopeState).fall() ?FallOff {
+    if s.left != null {
+        return null
+    }
+    if s.tail != null {
+        return s.tail
+    }
+    return FallOff{ at: s.block.end, kind: FallKind.BlockEnd }
+}
+
 fn (w: mut BodyWorkspace)->open_scope(block: ast::Block, resume: Completion) {
-    let rows = ScopeRows{ base: u32(w.pending.len()) }
     let scope = ScopeState{
         block: block,
-        restore: u32(w.names.len()),
-        rows: rows,
+        restore: u32(w.decls.len()),
+        rows: ScopeRows{ base: u32(w.pending.len()) },
+        unreached: w.unreached,
         resume: resume,
         ..
     }
@@ -546,6 +1007,14 @@ fn (w: mut BodyWorkspace)->pop_scope(base: usize) ScopeState {
     match frame {
         CheckFrame.Scope => return frame.scope
         _ => panic("a statement outside its block")
+    }
+}
+
+fn (w: mut BodyWorkspace)->pop_if(base: usize) IfState {
+    let frame: CheckFrame = w.frames->pop(base)
+    match frame {
+        CheckFrame.If => return frame.state
+        _ => panic("a block of an `if` outside its `if`")
     }
 }
 
@@ -572,6 +1041,290 @@ fn (w: BodyWorkspace).loc(source: diag::Source, at: u32) checked::Loc {
     return checked::Loc{ file: w.file, line: lc.line, col: lc.col, .. }
 }
 
+/// The visible local named `name`, innermost first.
+fn (w: BodyWorkspace).find_local(source: diag::Source, name: String) ?usize {
+    var i: usize = w.decls.len()
+    for i != 0 {
+        i -= 1
+        let d: LocalDecl = w.decls[i]
+        let spelled: ?diag::Spelling = d.name
+        if !d.hidden && spelled != null && source.spelling(spelled) == name {
+            return i
+        }
+    }
+    return null
+}
+
+/// Declare a parameter or a local after the rules for its name. It is
+/// declared even when it breaks one, so its uses give no more errors.
+fn (w: mut BodyWorkspace)->declare(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    input: BodyInput,
+    written: ast::Name,
+    ty: checked::Type,
+    mutable: bool,
+    param: bool,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let name: String = written.text(source)
+    if name == "_" {
+        return BodyError.OutsideSlice
+    }
+    let what: String
+    if param {
+        what = "parameter"
+    } else {
+        what = "local"
+    }
+    if checked::Type.from_name(name) != null {
+        diagnostics->add(
+            source,
+            written.start,
+            "reserved-name",
+            "`${name}` is a type, so it can't name ${diag::article(what)} ${what}",
+            "choose another name",
+        )
+    } else if !ast::is_snake_case(name) {
+        diagnostics->add(
+            source,
+            written.start,
+            "naming",
+            "the name of ${diag::article(what)} ${what} is lowercase `snake_case`, and `${name}` is not",
+            "rename it `${ast::to_snake_case(name)}`",
+        )
+    } else if ast::capability_word(name) != null {
+        return BodyError.OutsideSlice
+    }
+    if checked::Type.from_name(name) == null {
+        let earlier: ?usize = w.find_local(source, name)
+        let function: ?u32 = input.functions.get(name)
+        if earlier != null {
+            diagnostics->add(
+                source,
+                written.start,
+                "shadowing",
+                "`${name}` is already declared on line ${w.decls[earlier].line}",
+                "choose another name: a name means one thing throughout a function",
+            )
+        } else if function != null {
+            diagnostics->add(
+                source,
+                written.start,
+                "shadowing",
+                "`${name}` is the name of a function, at ${source.name}:${function}",
+                "choose another name: a name means one thing throughout a module",
+            )
+        }
+    }
+    let local: checked::LocalId = out->add_local(
+        checked::Local{ name: out->intern(name), type: ty, mutable: mutable, .. },
+    )
+    w.decls->push(
+        LocalDecl{
+            name: written.spelling,
+            local: local,
+            type: ty,
+            start: written.start,
+            line: source.line_col(written.start).line,
+            mutable: mutable,
+            param: param,
+            unreached: w.unreached,
+            ..
+        },
+    )
+}
+
+/// Warn at `at`, the first statement after `left`, and mark the code from
+/// there on unreachable.
+fn (w: mut BodyWorkspace)->warn_unreachable(source: diag::Source, at: u32, left: Leave) {
+    w.unreached = true
+    let line: u32 = source.line_col(left.at).line
+    let message: String
+    let what: String
+    match left.kind {
+        LeaveKind.Return => {
+            message = "this line can't be reached: the `return` on line ${line} leaves before it"
+            what = "`return`"
+        }
+        LeaveKind.If => {
+            message = "this line can't be reached: every block of the `if` on line ${line} leaves"
+            what = "`if`"
+        }
+    }
+    w->warn(
+        source,
+        at,
+        "unreachable",
+        message,
+        "remove it, or move it before the ${what} on line ${line}",
+    )
+}
+
+fn (w: mut BodyWorkspace)->warn(
+    source: diag::Source,
+    at: u32,
+    name: String,
+    message: String,
+    fix: String,
+) {
+    w.warnings->add(source, at, name.clone(), message.clone(), fix.clone())
+    w.warnings.items[w.warnings.items.len() - 1].warning = true
+}
+
+/// A function that returns a value, and a path through its body that ends
+/// without a `return`.
+fn missing_return(
+    source: diag::Source,
+    name: String,
+    result: String,
+    fall: FallOff,
+    end: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    match fall.kind {
+        FallKind.NoElse => {
+            diagnostics->add(
+                source,
+                fall.at,
+                "missing-return",
+                "`${name}` returns ${diag::an(result)}, but when no condition of this `if` holds, its body ends without a `return`",
+                "add `return` and ${diag::an(result)} value after the `if`",
+            )
+        }
+        FallKind.BlockEnd => {
+            if fall.at != end {
+                diagnostics->add(
+                    source,
+                    fall.at,
+                    "missing-return",
+                    "`${name}` returns ${diag::an(result)}, but this block of an `if` ends without a `return`",
+                    "end the block with `return` and ${diag::an(result)} value",
+                )
+            } else {
+                diagnostics->add(
+                    source,
+                    end,
+                    "missing-return",
+                    "`${name}` returns ${diag::an(result)}, but its body doesn't end in a `return`",
+                    "end it with `return` and ${diag::an(result)} value",
+                )
+            }
+        }
+    }
+}
+
+/// Once the body is checked: a local written Go's way, which is an error,
+/// then the warnings about a local never read and a `var` that never changes.
+/// Code that can't be reached has had its own warning.
+fn (w: mut BodyWorkspace)->warn_unused(
+    source: diag::Source,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    for i in 0..<w.decls.len() {
+        let l: LocalDecl = w.decls[i]
+        if l.name == null {
+            continue
+        }
+        let name: String = local_name(source, l)
+        let short: ?u32 = l.short
+        if short != null {
+            let changes: bool = l.writes > 0
+            let keyword: String = keyword_of(changes)
+            let message: String
+            if changes {
+                message = "there is no `:=`: a local that changes, as `${name}` does, is declared with `var`"
+            } else {
+                message = "there is no `:=`: a local is declared with `let`, or with `var` if it changes"
+            }
+            let t: String = try type_name(l.type)
+            let decl: String = "${keyword} ${name}: ${t} ="
+            let piece = diag::Piece{ start: l.start, end: short + 2, text: decl.clone(), .. }
+            diagnostics->add_edit(
+                source,
+                short,
+                "short-decl",
+                own message,
+                "write `${decl}` in place of `${name} :=`",
+                List<diag::Piece>.from([own piece]),
+            )
+        }
+        if l.unreached {
+            continue
+        }
+        if l.reads > 0 {
+            let declared: ?LocalSpan = l.declared
+            if (
+                l.mutable
+                && !l.param
+                && declared != null
+                && l.writes == 0
+                && l.type != checked::ERR
+                && short == null
+            ) {
+                let at: u32 = declared.start
+                let rest: String = source.text[(usize(at) + 3)..<usize(declared.end)]
+                w->warn(
+                    source,
+                    at,
+                    "unchanged-var",
+                    "`${name}` is declared with `var`, but never changes",
+                    "declare it with `let`: `let${rest}`",
+                )
+            }
+            continue
+        }
+        if l.param {
+            let fix: String
+            if l.type == checked::ERR {
+                fix = "remove it, or name it `_` if the signature is fixed from outside"
+            } else {
+                fix = "remove it, or name it `_` if the signature is fixed from outside: `_: ${try type_name(l.type)}`"
+            }
+            w->warn(
+                source,
+                l.start,
+                "unused-parameter",
+                "the parameter `${name}` is never read",
+                fix,
+            )
+            continue
+        }
+        let declared: ?LocalSpan = l.declared
+        if l.writes > 0 {
+            // No value this slice checks runs a call, which the fix would keep.
+            w->warn(
+                source,
+                l.start,
+                "unused-local",
+                "`${name}` is assigned, but its value is never read",
+                "remove it, and the assignments to it",
+            )
+        } else if declared != null {
+            w->warn(source, l.start, "unused-local", "`${name}` is never read", "remove it")
+            let piece: diag::Piece = remove_line(source, declared.start, declared.end)
+            w.warnings.items[w.warnings.items.len() - 1].edit = List<diag::Piece>.from([own piece])
+        } else {
+            w->warn(source, l.start, "unused-local", "`${name}` is never read", "remove it")
+        }
+    }
+}
+
+/// The edit that removes the line of the statement from `start` whose last
+/// part ends at `last`, through its newline.
+fn remove_line(source: diag::Source, start: u32, last: u32) diag::Piece {
+    let from: u32 = source.line_starts[usize(source.line_col(start).line) - 1]
+    let bytes: []u8 = source.text
+    var end: usize = usize(last)
+    for end < bytes.len() && bytes[end] != '\n' {
+        end += 1
+    }
+    if end < bytes.len() {
+        end += 1
+    }
+    return diag::Piece{ start: from, end: u32(end), text: "", .. }
+}
+
 /// The body's error expression, made once.
 fn (w: mut BodyWorkspace)->err(out: mut checked::Bodies) checked::ExprId {
     let made: ?checked::ExprId = w.failed
@@ -584,6 +1337,51 @@ fn (w: mut BodyWorkspace)->err(out: mut checked::Bodies) checked::ExprId {
     )
     w.failed = id
     return id
+}
+
+fn statement_start(arena: ast::Arena, s: ast::Stmt) u32 {
+    match s {
+        ast::Stmt.Local => return s.value.start
+        ast::Stmt.Assign => return arena.expr(s.value.target).start
+        ast::Stmt.Ret => return s.value.start
+        ast::Stmt.Expr => return arena.expr(s.value).start
+        ast::Stmt.Hold => return s.value.start
+        _ => return 0
+    }
+}
+
+fn keyword_of(mutable: bool) String {
+    if mutable {
+        return "var"
+    }
+    return "let"
+}
+
+fn local_name(source: diag::Source, l: LocalDecl) String {
+    let spelled: ?diag::Spelling = l.name
+    if spelled == null {
+        return ""
+    }
+    return source.spelling(spelled).clone()
+}
+
+/// `name: T`, or the name alone where its type had an error.
+fn typed(name: String, ty: checked::Type, written: String) String {
+    if ty == checked::ERR {
+        return name.clone()
+    }
+    return "${name}: ${written}"
+}
+
+/// The written name of a type this slice checks.
+fn type_name(ty: checked::Type) String!BodyError {
+    if ty == checked::TYPE_U64 {
+        return "u64"
+    }
+    if ty == checked::BOOL {
+        return "bool"
+    }
+    return BodyError.OutsideSlice
 }
 
 fn scalar(ty: checked::Type) bool {
