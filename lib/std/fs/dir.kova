@@ -10,29 +10,67 @@ pub struct Dir implements std::Cleanup {
 
 // Opens a root directory, following links. A simulated world returns `Other`.
 pub fn Dir.open(path: String, io: std::Io) Dir!std::IoError {
-    return Dir{ fd: try open_entry(-1, path, true, io), world: io.world() }
+    return Dir{ fd: try open_entry(-1, path, 0, io), world: io.world() }
 }
 
 // Opens one child directory, without following a link at `name`. Child names
 // cannot be empty, contain a slash or be `..`.
 pub fn (dir: Dir).open_dir(name: String, io: std::Io) Dir!std::IoError {
     os::same_world(dir.world, io.world())
-    return Dir{ fd: try open_entry(dir.fd, name, true, io), world: io.world() }
+    return Dir{ fd: try open_entry(dir.fd, name, 0, io), world: io.world() }
 }
 
 // Opens one regular file without following a link at `name`.
 pub fn (dir: Dir).open_reader(name: String, io: std::Io) FileReader!std::IoError {
     os::same_world(dir.world, io.world())
-    return FileReader{
-        fd: try open_entry(dir.fd, name, false, io),
-        read_kind: 0,
-        world: io.world(),
-    }
+    return FileReader{ fd: try open_entry(dir.fd, name, 1, io), read_kind: 0, world: io.world() }
 }
 
-fn open_entry(parent: i32, name: String, directory: bool, io: std::Io) i32!std::IoError {
+// Lists this open directory's entries sorted by name bytes, without `.` or
+// `..`, and with symlinks reported as links. Each call starts a fresh listing;
+// it does not freeze concurrent changes.
+pub fn (dir: Dir).readdir(io: std::Io) List<DirEntry>!std::IoError {
+    os::same_world(dir.world, io.world())
     try stopped(io)
-    let fd: i32 = os::open_entry(io.world(), io.stop(), parent, name, directory)
+    var listed: String = ""
+    try std::IoError.of(os::readdir_entry(dir.fd, mut listed))
+    return unpack_dir_entries(listed)
+}
+
+// Creates and opens a new file for writing, with mode `0o666` less the umask.
+// Any existing entry, including a dangling symlink, gives `AlreadyExists`.
+pub fn (dir: Dir).create_file(name: String, io: std::Io) FileWriter!std::IoError {
+    os::same_world(dir.world, io.world())
+    return FileWriter{ fd: try open_entry(dir.fd, name, 2, io), world: io.world() }
+}
+
+// Creates one directory with mode `0o777` less the umask. Any existing entry
+// gives `AlreadyExists`.
+pub fn (dir: Dir).create_dir(name: String, io: std::Io) !std::IoError {
+    try dir.edit_entry(name, 0, io)
+}
+
+// Removes one non-directory entry (a symlink itself, not its target).
+// A missing name gives `NotFound`.
+pub fn (dir: Dir).remove_file(name: String, io: std::Io) !std::IoError {
+    try dir.edit_entry(name, 1, io)
+}
+
+// Removes one empty directory. A missing name gives `NotFound`; a nonempty
+// directory gives `NotEmpty`. Does not follow symbolic links.
+pub fn (dir: Dir).remove_dir(name: String, io: std::Io) !std::IoError {
+    try dir.edit_entry(name, 2, io)
+}
+
+fn (dir: Dir).edit_entry(name: String, how: u8, io: std::Io) !std::IoError {
+    os::same_world(dir.world, io.world())
+    try stopped(io)
+    try std::IoError.of(os::edit_entry(dir.fd, name, how))
+}
+
+fn open_entry(parent: i32, name: String, how: u8, io: std::Io) i32!std::IoError {
+    try stopped(io)
+    let fd: i32 = os::open_entry(io.world(), io.stop(), parent, name, how)
     if fd < 0 {
         try std::IoError.of(u8(-fd))
     }
@@ -49,23 +87,32 @@ pub enum LockMode implements std::Equality {
     Exclusive,
 }
 
-// Opens and locks the existing file or directory at `name` without following a
-// link. Use `.` to lock this directory. Like `Lock.open`, a zero deadline tries once.
+// Opens the existing file or directory at `name` read-only, then locks it
+// without following a link. Use `.` to lock this directory. Like `Lock.open`,
+// a zero deadline tries once.
 pub fn (dir: Dir).open_lock(name: String, mode: LockMode, io: std::Io) Lock!std::IoError {
-    return try dir.lock_entry(name, mode == LockMode.Shared, false, io)
+    return Lock{
+        fd: try dir.lock_entry(name, mode == LockMode.Shared, false, io),
+        world: dir.world,
+    }
 }
 
 // Opens or creates a lock file without truncating it or following a link, then
 // locks it exclusively. Releasing the lock does not remove the name.
 pub fn (dir: Dir).create_lock(name: String, io: std::Io) Lock!std::IoError {
-    return try dir.lock_entry(name, false, true, io)
+    return Lock{ fd: try dir.lock_entry(name, false, true, io), world: dir.world }
 }
 
-fn (dir: Dir).lock_entry(name: String, shared: bool, create: bool, io: std::Io) Lock!std::IoError {
+// Like `create_lock`, but keeps the locked file available for positional I/O.
+pub fn (dir: Dir).create_locked_file(name: String, io: std::Io) LockedFile!std::IoError {
+    return LockedFile{ fd: try dir.lock_entry(name, false, true, io), world: dir.world }
+}
+
+fn (dir: Dir).lock_entry(name: String, shared: bool, create: bool, io: std::Io) i32!std::IoError {
     os::same_world(dir.world, io.world())
     var fd: i32 = 0
     try std::IoError.of(os::lock_entry(dir.world, io.stop(), dir.fd, name, shared, create, mut fd))
-    return Lock{ fd: fd, world: io.world() }
+    return fd
 }
 
 // Provisional: adds a second name for the source inode, including for a
@@ -84,8 +131,63 @@ pub fn (dir: Dir).hard_link(name: String, dest: Dir, new_name: String, io: std::
 // Stage in a separate directory on the destination's filesystem. Aliases of the
 // destination directory are refused, as are filesystems without atomic no-replace moves.
 pub fn (dir: Dir).publish(name: String, dest: Dir, new_name: String, io: std::Io) !std::IoError {
+    try dir.move_entry(name, dest, new_name, false, io)
+}
+
+// Atomically renames a staged entry, replacing a compatible destination if
+// present. Both names may be in the same directory. Does not follow either
+// name. A rename between names for the same inode follows the OS's rules and
+// may leave both names in place.
+pub fn (dir: Dir).publish_replace(
+    name: String,
+    dest: Dir,
+    new_name: String,
+    io: std::Io,
+) !std::IoError {
+    try dir.move_entry(name, dest, new_name, true, io)
+}
+
+fn (dir: Dir).move_entry(
+    name: String,
+    dest: Dir,
+    new_name: String,
+    replace: bool,
+    io: std::Io,
+) !std::IoError {
     os::same_world(dir.world, io.world())
     os::same_world(dest.world, io.world())
     try stopped(io)
-    try std::IoError.of(os::move_entry(dir.fd, name, dest.fd, new_name))
+    try std::IoError.of(os::move_entry(dir.fd, name, dest.fd, new_name, replace))
+}
+
+// Provisional: a regular file opened for reading and writing while holding
+// an exclusive inode lock. Its scope keeps the lock; dropping it releases it.
+pub struct LockedFile implements std::Cleanup {
+    fd: i32,
+    world: Ptr<u8>,
+}
+
+// Metadata of the inode held by the lock, not of its current name.
+pub fn (file: LockedFile).stat(io: std::Io) Stat!std::IoError {
+    return try open_stat(file.world, file.fd, io)
+}
+
+// Fills `buf` from the locked file at `offset`. A short read
+// gives `UnexpectedEof` after filling the available prefix.
+pub fn (file: LockedFile).read_exact_at(offset: u64, buf: mut []u8, io: std::Io) !std::IoError {
+    os::same_world(file.world, io.world())
+    try stopped(io)
+    try std::IoError.of(os::read_exact_at(file.world, io.stop(), file.fd, offset, mut buf))
+}
+
+// Writes all of `bytes` at `offset` without truncating the file. An error
+// may leave a prefix written.
+pub fn (file: mut LockedFile)->write_at(offset: u64, bytes: []u8, io: std::Io) !std::IoError {
+    os::same_world(file.world, io.world())
+    try stopped(io)
+    try std::IoError.of(os::write_at(file.world, io.stop(), mut file.fd, offset, bytes))
+}
+
+fn (file: mut LockedFile)->cleanup() {
+    os::file_unlock(file.world, file.fd)
 }

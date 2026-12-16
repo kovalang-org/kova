@@ -1,0 +1,91 @@
+import std
+import std::fs
+import std::testing
+
+fn write(dir: fs::Dir, name: String, text: String, io: std::Io) !std::IoError {
+    var file: fs::FileWriter = try dir.create_file(name, io)
+    try file->write(text, io)
+}
+
+fn read(dir: fs::Dir, name: String, io: std::Io) String!std::IoError {
+    var file: fs::FileReader = try dir.open_reader(name, io)
+    return try file->read_all(64, io)
+}
+
+test "directory edits and repeated listings stay with the open inode" (io: std::Io) {
+    let path: String = try fs::mkdtemp(io)
+    let root = try fs::Dir.open(path, io)
+    try root.create_dir("live", io)
+    let dir: fs::Dir = try root.open_dir("live", io)
+    try fs::rename("${path}/live", "${path}/moved", io)
+    try root.create_dir("live", io)
+    let replacement: fs::Dir = try root.open_dir("live", io)
+    try write(replacement, "file", "new directory", io)
+
+    try write(dir, "file", "old directory", io)
+    try dir.create_dir("child", io)
+    let child: fs::Dir = try dir.open_dir("child", io)
+    try write(child, "leaf", "leaf", io)
+    try fs::symlink("missing", "${path}/moved/link", io)
+    let entries: List<fs::DirEntry> = try dir.readdir(io)
+    testing::expect(entries.len() == 3)
+    testing::expect(entries[0].name == "child" && entries[0].kind == fs::Kind.Dir)
+    testing::expect(entries[1].name == "file" && entries[1].kind == fs::Kind.File)
+    testing::expect(entries[2].name == "link" && entries[2].kind == fs::Kind.Symlink)
+    testing::expect((try dir.readdir(io)) == entries)
+    let stop = std::Stop.new()
+    stop.request()
+    testing::expect(dir.readdir(io.until(stop)).error == std::IoError.Cancelled)
+
+    testing::expect(dir.create_dir("child", io).error == std::IoError.AlreadyExists)
+    testing::expect(dir.create_file("file", io).error == std::IoError.AlreadyExists)
+    testing::expect(dir.create_file("link", io).error == std::IoError.AlreadyExists)
+    testing::expect(dir.create_file("../escaped", io).error == std::IoError.Other)
+    testing::expect((try read(dir, "file", io)) == "old directory")
+    testing::expect(dir.remove_file("child", io).error != null)
+    testing::expect(dir.remove_dir("child", io).error == std::IoError.NotEmpty)
+    testing::expect(dir.remove_dir("link", io).error == std::IoError.NotDir)
+    try child.remove_file("leaf", io)
+    try dir.remove_dir("child", io)
+    try dir.remove_file("file", io)
+    try dir.remove_file("link", io)
+    testing::expect(dir.remove_file("file", io).error == std::IoError.NotFound)
+    testing::expect(dir.remove_dir("child", io).error == std::IoError.NotFound)
+    testing::expect((try dir.readdir(io)).len() == 0)
+    testing::expect((try read(replacement, "file", io)) == "new directory")
+    try fs::remove_tree(path, io)
+}
+
+test "replacing publish moves entries within and across open directories" (io: std::Io) {
+    let path: String = try fs::mkdtemp(io)
+    let dir = try fs::Dir.open(path, io)
+    try dir.create_dir("other", io)
+    let other: fs::Dir = try dir.open_dir("other", io)
+    try write(dir, "value", "corrupt", io)
+    try write(dir, "staged", "repaired", io)
+    var old: fs::FileReader = try dir.open_reader("value", io)
+    let staged: fs::FileReader = try dir.open_reader("staged", io)
+    let staged_id: fs::FileIdentity = (try staged.snapshot(io)).identity
+    try dir.publish_replace("staged", dir, "value", io)
+    let new_file: fs::FileReader = try dir.open_reader("value", io)
+    testing::expect((try new_file.snapshot(io)).identity == staged_id)
+    testing::expect((try old->read_all(64, io)) == "corrupt")
+    testing::expect((try read(dir, "value", io)) == "repaired")
+    testing::expect(dir.publish_replace("staged", dir, "value", io).error == std::IoError.NotFound)
+
+    try fs::symlink("../value", "${path}/other/link", io)
+    try write(dir, "staged", "not the link target", io)
+    try dir.publish_replace("staged", other, "link", io)
+    testing::expect((try read(other, "link", io)) == "not the link target")
+    testing::expect((try read(dir, "value", io)) == "repaired")
+    try other.publish_replace("link", other, "vacant", io)
+    testing::expect((try read(other, "vacant", io)) == "not the link target")
+
+    try dir.create_dir("incoming", io)
+    testing::expect(
+        dir.publish_replace("incoming", dir, "other", io).error == std::IoError.NotEmpty,
+    )
+    testing::expect((try dir.readdir(io)).len() == 3)
+    testing::expect((try read(other, "vacant", io)) == "not the link target")
+    try fs::remove_tree(path, io)
+}

@@ -72,6 +72,7 @@ KOVA_LIBC_1(disk, DIR *, fdopendir, int) // May inspect the inode in libc.
 KOVA_LIBC_1(disk, struct dirent *, readdir, DIR *)
 KOVA_LIBC_1(disk, int, closedir, DIR *)
 KOVA_LIBC_2(disk, int, mkdir, const char *, mode_t)
+KOVA_LIBC_3(disk, int, mkdirat, int, const char *, mode_t)
 KOVA_LIBC_1(disk, int, rmdir, const char *)
 KOVA_LIBC_1(disk, int, unlink, const char *)
 KOVA_LIBC_3(disk, int, unlinkat, int, const char *, int)

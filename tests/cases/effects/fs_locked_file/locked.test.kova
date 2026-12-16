@@ -1,0 +1,52 @@
+import std
+import std::fs
+import std::testing
+
+fn replace_gate(dir: fs::Dir, io: std::Io) !std::IoError {
+    var file: fs::FileWriter = try dir.create_file("replacement", io)
+    try file->write("separate file", io)
+    try dir.publish_replace("replacement", dir, "gate", io)
+}
+
+fn update_marker(dir: fs::Dir, io: std::Io) !std::IoError {
+    var gate: fs::LockedFile = try dir.create_locked_file("gate", io)
+    testing::expect((try gate.stat(io)).size == 0)
+    try gate->write_at(0, "original", io)
+    try dir.hard_link("gate", dir, "alias", io)
+    try replace_gate(dir, io)
+
+    testing::expect(
+        dir.open_lock("alias", fs::LockMode.Shared, io.within(0s)).error == std::IoError.TimedOut,
+    )
+    testing::expect(dir.open_lock("gate", fs::LockMode.Exclusive, io.within(0s)).error == null)
+    testing::expect((try gate.stat(io)).size == 8)
+    var bytes: [8]u8 = [8]u8.filled(0)
+    try gate.read_exact_at(0, mut bytes, io)
+    testing::expect(bytes == "original".bytes())
+    testing::expect(gate.read_exact_at(1, mut bytes, io).error == std::IoError.UnexpectedEof)
+    let stop = std::Stop.new()
+    stop.request()
+    testing::expect(gate->write_at(0, "wrong", io.until(stop)).error == std::IoError.Cancelled)
+    try gate->write_at(0, "mark", io)
+    try gate.read_exact_at(0, mut bytes, io)
+    testing::expect(bytes == "markinal".bytes())
+}
+
+fn check_marker(dir: fs::Dir, io: std::Io) !std::IoError {
+    let gate: fs::LockedFile = try dir.create_locked_file("alias", io.within(0s))
+    var bytes: [8]u8 = [8]u8.filled(0)
+    try gate.read_exact_at(0, mut bytes, io)
+    testing::expect(bytes == "markinal".bytes())
+}
+
+test "locked marker I/O stays with the held inode after replacement" (io: std::Io) {
+    let path: String = try fs::mkdtemp(io)
+    let dir = try fs::Dir.open(path, io)
+    try update_marker(dir, io)
+    try check_marker(dir, io)
+    var replacement: fs::FileReader = try dir.open_reader("gate", io)
+    testing::expect((try replacement->read_all(64, io)) == "separate file")
+    try fs::symlink("alias", "${path}/link", io)
+    testing::expect(dir.create_locked_file("link", io).error != null)
+    try fs::remove_tree(path, io)
+}

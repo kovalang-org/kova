@@ -38,6 +38,7 @@ int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
 
 // No flag marks a mapping as a stack.
 #define KOVA_SYS_MAP_STACK 0
+#define KOVA_SYS_STAT_ATIME st_atimespec
 #define KOVA_SYS_STAT_MTIME st_mtimespec
 #define KOVA_SYS_STAT_CTIME st_ctimespec
 #define KOVA_SYS_STAT(path, st) kova_sys_stat(path, st)

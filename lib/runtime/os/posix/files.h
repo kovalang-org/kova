@@ -126,7 +126,7 @@ KOVA_FN int kova_fd_above_stdio(int fd) {
 // as it is read may show none (Linux's `/proc/kmsg`, a tracing `trace_pipe`).
 #define KOVA_OPEN_LOCK 6
 #define KOVA_READ_ALL_INITIAL_CAP 4096
-enum { KOVA_OPEN_DIR = 7, KOVA_OPEN_ENTRY_READER, KOVA_OPEN_ENTRY_LOCK, KOVA_OPEN_CREATE_LOCK };
+enum { KOVA_OPEN_DIR = 7, KOVA_OPEN_ENTRY_READER, KOVA_OPEN_ENTRY_WRITER, KOVA_OPEN_ENTRY_LOCK, KOVA_OPEN_CREATE_LOCK };
 enum { KOVA_READ_UNCLASSIFIED, KOVA_READ_REGULAR, KOVA_READ_SMALL_REGULAR };
 struct kova_open_result {
     int32_t fd;
@@ -208,15 +208,17 @@ static char *kova_entry_pair(kova_string from, kova_string to, const char **targ
 
 static struct kova_open_result kova_open_entry(int parent, const char *name, uint8_t how) {
     const bool dir = how == KOVA_OPEN_DIR;
+    const bool writer = how == KOVA_OPEN_ENTRY_WRITER;
     const bool create = how == KOVA_OPEN_CREATE_LOCK;
+    const int mode = writer ? O_WRONLY | O_CREAT | O_EXCL : create ? O_RDWR | O_CREAT : O_RDONLY;
     const int flags = O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (parent == AT_FDCWD ? 0 : O_NOFOLLOW) |
-                      (dir ? O_DIRECTORY : 0) | (create ? O_RDWR | O_CREAT : O_RDONLY);
+                      (dir ? O_DIRECTORY : 0) | mode;
     int fd;
     do fd = kova_disk_openat(parent, name, flags, 0666);
     while (fd < 0 && errno == EINTR);
     fd = kova_fd_move_above_stdio(fd, true);
     if (fd < 0) return (struct kova_open_result){.fd = -(int32_t)kova_os_failure(errno)};
-    if (dir) return (struct kova_open_result){.fd = fd};
+    if (dir || writer) return (struct kova_open_result){.fd = fd};
 
     struct stat st;
     int r;
@@ -277,10 +279,12 @@ KOVA_RT int32_t kova_native_os_open(void *stop, const kova_string *path, uint8_t
     return result.fd;
 }
 
-KOVA_RT int32_t kova_native_os_open_entry(void *world, void *stop, int32_t parent, const kova_string *name, bool dir, const char *at) {
-    if (world != NULL || (parent >= 0 && !kova_entry_name(*name))) return -4;
-    return kova_open_until(stop, *name, parent < 0 ? AT_FDCWD : parent,
-                           dir ? KOVA_OPEN_DIR : KOVA_OPEN_ENTRY_READER, 0, at).fd;
+KOVA_RT int32_t kova_native_os_open_entry(void *world, void *stop, int32_t parent, const kova_string *name, uint8_t how, const char *at) {
+    if (world != NULL || how > 2 || (parent >= 0 && !kova_entry_name(*name))) return -4;
+    // The caller checks for a stop first. Exclusive creation must report
+    // whether it made the name, so it cannot detach during openat.
+    if (how == 2) stop = NULL;
+    return kova_open_until(stop, *name, parent < 0 ? AT_FDCWD : parent, KOVA_OPEN_DIR + how, 0, at).fd;
 }
 
 // `os::cwd(mut text)`: the working directory into `*out`, an owned string, and 0, or the
@@ -372,9 +376,10 @@ KOVA_FN uint8_t kova_file_stat(int32_t fd, uint8_t *kind, uint64_t *size, uint32
     return 0;
 }
 
-// A single descriptor observation, including the identity and both change times.
+// A single descriptor observation, including the identity and file times.
 KOVA_RT uint8_t kova_os_file_snapshot(void *world, int32_t fd, uint64_t *dev, uint64_t *ino, uint64_t *size,
-                                      int64_t *mtime, uint32_t *mnanos, int64_t *ctime, uint32_t *cnanos, const char *at) {
+                                      int64_t *atime, uint32_t *ananos, int64_t *mtime, uint32_t *mnanos,
+                                      int64_t *ctime, uint32_t *cnanos, const char *at) {
     (void)at;
     if (world != NULL) return 4;
     struct stat st;
@@ -385,6 +390,8 @@ KOVA_RT uint8_t kova_os_file_snapshot(void *world, int32_t fd, uint64_t *dev, ui
     *dev = (uint64_t)st.st_dev;
     *ino = (uint64_t)st.st_ino;
     *size = (uint64_t)st.st_size;
+    *atime = (int64_t)st.KOVA_SYS_STAT_ATIME.tv_sec;
+    *ananos = (uint32_t)st.KOVA_SYS_STAT_ATIME.tv_nsec;
     *mtime = (int64_t)st.KOVA_SYS_STAT_MTIME.tv_sec;
     *mnanos = (uint32_t)st.KOVA_SYS_STAT_MTIME.tv_nsec;
     *ctime = (int64_t)st.KOVA_SYS_STAT_CTIME.tv_sec;
@@ -465,6 +472,7 @@ static int kova_dir_names(DIR *d, struct kova_dir_name **names, size_t *count, b
 // where a file is, through links.
 struct kova_readdir_job {
     const char *path, *at;
+    int parent;
     struct kova_dir_name *names;
     size_t count;
     uint8_t failure;
@@ -472,15 +480,19 @@ struct kova_readdir_job {
 
 static void kova_readdir_run(void *data) {
     struct kova_readdir_job *job = data;
+    // For an anchor, open `.` to get an independent directory offset. A
+    // duplicate fd would share it and interfere with repeated/concurrent scans.
+    const bool anchored = job->parent != AT_FDCWD;
     int fd;
-    do fd = kova_disk_openat(AT_FDCWD, job->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    do fd = kova_disk_openat(job->parent, job->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     while (fd < 0 && errno == EINTR);
+    fd = kova_fd_move_above_stdio(fd, true);
     if (fd < 0) {
         const int e = errno;
-        // A file is there, or a part before it is no directory: nothing is there.
+        // The path API treats a non-directory before the leaf as missing.
         struct stat st;
-        const bool file = e == ENOTDIR && KOVA_SYS_STAT(job->path, &st) == 0;
-        job->failure = file ? 9 : e == ENOTDIR ? 5 : kova_os_failure(e);
+        job->failure = !anchored && e == ENOTDIR && KOVA_SYS_STAT(job->path, &st) != 0
+            ? 5 : kova_os_failure(e);
         return;
     }
     DIR *d = kova_disk_fdopendir(fd);
@@ -490,17 +502,14 @@ static void kova_readdir_run(void *data) {
         job->failure = kova_os_failure(e);
         return;
     }
-    const int e = kova_dir_names(d, &job->names, &job->count, false, job->at);
+    const int e = kova_dir_names(d, &job->names, &job->count, anchored, job->at);
     kova_disk_closedir(d);
     job->failure = e != 0 ? kova_os_failure(e) : 0;
 }
 
-KOVA_RT uint8_t kova_native_os_readdir(const kova_string *path, kova_string *out, const char *at) {
-    char *p = kova_c_path(*path, at);
-    if (p == NULL) return 4;
-    struct kova_readdir_job job = {.path = p, .at = at};
+static uint8_t kova_readdir_at(int parent, const char *path, kova_string *out, const char *at) {
+    struct kova_readdir_job job = {.path = path, .at = at, .parent = parent};
     (void)kova_disk_job(kova_readdir_run, &job, NULL, at);
-    free(p);
     if (job.failure != 0) return job.failure;
     struct kova_dir_name *names = job.names;
     const size_t count = job.count;
@@ -517,6 +526,18 @@ KOVA_RT uint8_t kova_native_os_readdir(const kova_string *path, kova_string *out
     kova_drop_string(out);
     *out = kova_bytes_string(packed);
     return 0;
+}
+
+KOVA_RT uint8_t kova_native_os_readdir(const kova_string *path, kova_string *out, const char *at) {
+    char *p = kova_c_path(*path, at);
+    if (p == NULL) return 4;
+    const uint8_t failure = kova_readdir_at(AT_FDCWD, p, out, at);
+    free(p);
+    return failure;
+}
+
+KOVA_RT uint8_t kova_native_os_readdir_entry(int32_t parent, kova_string *out, const char *at) {
+    return kova_readdir_at(parent, ".", out, at);
 }
 
 // One level of a walk. `dir` is the real disk's open directory, or `node` is the
@@ -740,33 +761,51 @@ KOVA_RT uint8_t kova_native_os_remove_tree(const kova_string *path, const char *
     return e == EEXIST ? 16 : kova_os_failure(e);
 }
 
-// Both operations borrow the two anchors through the system call. Never
-// abandon a mutation in flight: the caller must know whether it took effect.
+// Borrow the anchor through the mutation; an in-flight call must report its result.
+KOVA_RT uint8_t kova_native_os_edit_entry(int32_t parent, const kova_string *name, uint8_t how, const char *at) {
+    if (how > 2 || !kova_entry_name(*name)) return 4;
+    char *p = kova_c_path(*name, at);
+    int r;
+    do r = how == 0 ? kova_disk_mkdirat(parent, p, 0777) : kova_disk_unlinkat(parent, p, how == 2 ? AT_REMOVEDIR : 0);
+    while (r < 0 && errno == EINTR);
+    const int e = errno;
+    free(p);
+    if (r == 0) return 0;
+    // POSIX allows EEXIST or ENOTEMPTY when removing a nonempty directory.
+    return how == 2 && e == EEXIST ? 16 : kova_os_failure(e);
+}
+
+enum kova_publish_mode { KOVA_LINK_ENTRY, KOVA_MOVE_NOREPLACE, KOVA_MOVE_REPLACE };
+
+// Borrow both anchors through the system call; do not abandon a mutation in flight.
 static uint8_t kova_publish_entry(int32_t from_dir, kova_string from, int32_t to_dir,
-                                   kova_string to, bool move, const char *at) {
+                                  kova_string to, enum kova_publish_mode mode, const char *at) {
     const char *target;
     char *source = kova_entry_pair(from, to, &target, at);
     if (source == NULL) return 4;
-    const int r = move ? kova_disk_rename_noreplace(from_dir, source, to_dir, target)
-                       : kova_disk_linkat(from_dir, source, to_dir, target, 0);
+    const int r = mode == KOVA_LINK_ENTRY ? kova_disk_linkat(from_dir, source, to_dir, target, 0)
+                : mode == KOVA_MOVE_NOREPLACE ? kova_disk_rename_noreplace(from_dir, source, to_dir, target)
+                : kova_disk_renameat(from_dir, source, to_dir, target);
     const int e = errno;
     free(source);
     if (r == 0) return 0;
     if (e == EXDEV) return KOVA_CROSS_DEVICE;
     // Linux can use EINVAL for an unsupported flag or a move into the source tree.
-    if (move && (e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP || e == EINVAL))
+    if (mode == KOVA_MOVE_NOREPLACE && (e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP || e == EINVAL))
         return KOVA_ATOMIC_MOVE_UNAVAILABLE;
+    if (mode == KOVA_MOVE_REPLACE && e == EEXIST) return 16;
     return kova_os_failure(e);
 }
 
 // `linkat` with no follow flag aliases even a dangling symbolic link itself.
 KOVA_RT uint8_t kova_native_os_link_entry(int32_t from_dir, const kova_string *from,
                                          int32_t to_dir, const kova_string *to, const char *at) {
-    return kova_publish_entry(from_dir, *from, to_dir, *to, false, at);
+    return kova_publish_entry(from_dir, *from, to_dir, *to, KOVA_LINK_ENTRY, at);
 }
 
 KOVA_RT uint8_t kova_native_os_move_entry(int32_t from_dir, const kova_string *from,
-                                         int32_t to_dir, const kova_string *to, const char *at) {
+                                         int32_t to_dir, const kova_string *to, bool replace, const char *at) {
+    if (replace) return kova_publish_entry(from_dir, *from, to_dir, *to, KOVA_MOVE_REPLACE, at);
     // macOS can allow a case-only rename with RENAME_EXCL in the same directory.
     // Compare the held inodes: different descriptors or paths can alias one directory.
     struct stat src, dst;
@@ -778,7 +817,7 @@ KOVA_RT uint8_t kova_native_os_move_entry(int32_t from_dir, const kova_string *f
     while (r < 0 && errno == EINTR);
     if (r < 0) return kova_os_failure(errno);
     if (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino) return KOVA_SAME_DIRECTORY;
-    return kova_publish_entry(from_dir, *from, to_dir, *to, true, at);
+    return kova_publish_entry(from_dir, *from, to_dir, *to, KOVA_MOVE_NOREPLACE, at);
 }
 
 // `os::rename(from, to)`: POSIX's `rename`, which replaces a file or an empty directory at
