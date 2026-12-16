@@ -16,6 +16,7 @@ with the Zig sources: a stored recording would go stale with each change to them
   `statements-reject`, from a 128 KiB stack. The 32,768-operator bodies are its README's.
 - types_slice: its generated programs (two accepted, one refused per written-type error), not the listed cases.
 - mir_slice and alloc_slice: tools/selfhost/seam_smoke.kova, development and release.
+- checked_image: the same two recordings' checked images, read into the store and written back byte for byte.
 """
 
 import argparse
@@ -67,7 +68,7 @@ def main():
     types = [(name, inputs / f'types/{name}/{name}.kova', ()) for name in ('types', 'types2')]
     types += [(f'bad_{d.name}', d / 'bad.kova', ('--invalid',)) for d in sorted((inputs / 'types/bad').iterdir())]
     smoke = [('smoke-dev', SMOKE, ()), ('smoke-release', SMOKE, ('--release',))]
-    drivers = ('body_slice', 'types_slice', 'mir_slice', 'alloc_slice')
+    drivers = ('body_slice', 'types_slice', 'mir_slice', 'alloc_slice', 'checked_image')
 
     def record(name, source, flags):
         run([sys.executable, '-B', SEAM_FIXTURES, *flags, kova, source, fixtures / name], f'recording {name}')
@@ -88,6 +89,7 @@ def main():
         ('types_slice', ['receipt', kova.parent / 'kova-runtime/std-prefix.image', *one(types)], None),
         ('mir_slice', ['receipt', *ksm], None),
         ('alloc_slice', ['receipt', *ksm], None),
+        ('checked_image', ['receipt', *(d / 'core-0.ksc' for d in one(smoke))], None),
     ]
     for driver, argv, stack in receipts:
         print(run([args.out / driver / driver, *argv], f'{driver} receipt', stack=stack), end='')

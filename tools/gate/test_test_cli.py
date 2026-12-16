@@ -253,6 +253,7 @@ class Fast(unittest.TestCase):
                      'compiler/src/abi/x86_64.kova', 'compiler/tests/body_slice/src/main.kova',
                      'compiler/tests/body_slice/generate.py', 'compiler/tests/types_slice/README.md',
                      'compiler/tests/mir_slice/src/main.kova', 'compiler/tests/alloc_slice/src/main.kova',
+                     'compiler/tests/checked_image/src/main.kova',
                      'tools/selfhost/receipts.py', 'tools/selfhost/seam_fixtures.py'):
             with self.subTest(path=path):
                 receipts = steps(Diff((path,)))[0]['compiler-receipts']
@@ -265,7 +266,7 @@ class Fast(unittest.TestCase):
                 self.assertIn(f'-L{t.RELEASE_PREFIX / "lib"}', receipts.env['CC'])
         for path in ('compiler/src/parser/parser.kova', 'compiler/src/lexer/lexer.kova', 'compiler/src/diag/diag.kova',
                      'compiler/src/c_table/table.kova', 'compiler/cmd/kova_format/main.kova', 'compiler/kova.toml',
-                     'compiler/tests/checked_image/src/main.kova', 'compiler/PORTING.md', 'tools/selfhost/oracle.py',
+                     'compiler/PORTING.md', 'tools/selfhost/oracle.py',
                      'src/checker/body.zig'):
             with self.subTest(path=path):
                 self.assertNotIn('compiler-receipts', steps(Diff((path,)))[0])

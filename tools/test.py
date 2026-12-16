@@ -161,7 +161,7 @@ ROUTES = (
     # MIR against what the Zig sources record for small programs, for what the shared walkers, work stacks, facts
     # and seam writers reach.
     Route('compiler receipts', r'(?:compiler/(?:src/(?:abi|checked|checker|core|mir|seam|work)/'
-          r'|tests/(?:body|types|mir|alloc)_slice/)|tools/selfhost/(?:receipts|seam_fixtures)\.py$)',
+          r'|tests/(?:(?:body|types|mir|alloc)_slice|checked_image)/)|tools/selfhost/(?:receipts|seam_fixtures)\.py$)',
           fast=frozenset({'compiler-receipts'})),
     # The formatter against the Zig one: what it reads (lexer, parser, syntax tree, doc comments) and the command.
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
