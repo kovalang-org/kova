@@ -1,14 +1,57 @@
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from compare import Report, Skip, archive_bytes, asan_report, difference, fragments
 from frontend import COMPANION_REFUSAL, diagnostics, untidy
-from oracle import pairs, read_trace, require_local_links
+from oracle import against_main, pairs, read_trace, require_local_links
+
+
+class MainTiming(unittest.TestCase):
+    def test_only_explicit_isolation_reuses_matching_counts(self):
+        measured = []
+
+        def capture(argv, **_):
+            request = json.loads(argv[-1].read_text())
+            if argv[1] == 'measure':
+                measured.append(os.environ['KOVA_BENCH_MODE'])
+                (Path(request[6]) / 'instructions.json').write_text('{}\n')
+
+        with (tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as log,
+              patch.dict(os.environ, clear=True), patch.object(sys, 'path', sys.path.copy()),
+              patch.dict(sys.modules, shared_host=SimpleNamespace(SHARED_HOST=True)),
+              patch('oracle.os.umask'), patch('oracle.scoreboard', return_value=[]),
+              patch('oracle.subprocess.check_output', return_value='a' * 40),
+              patch('oracle.baseline.host_inputs', return_value={}), patch('oracle.baseline_build'),
+              patch('oracle.shutil.which', return_value=sys.executable),
+              patch('oracle.subprocess.run', side_effect=capture)):
+            store = Path(tmp) / 'store'
+            args = SimpleNamespace(main='main', left=None, store=store, measure=True,
+                                   baseline_mode='ReleaseFast', recorder_option=None,
+                                   sidecars='absent', boundary='command')
+            for mode in (None, 'auto', 'invalid'):
+                if mode is not None:
+                    os.environ['KOVA_BENCH_MODE'] = mode
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'requires KOVA_BENCH_MODE'):
+                    against_main(args)
+                self.assertFalse(store.exists())
+
+            for mode, setup in (('0', 'affinity-only'), ('1', 'isolated'), ('tight', 'tight-isolation')):
+                with self.subTest(mode=mode):
+                    os.environ['KOVA_BENCH_MODE'] = mode
+                    self.assertEqual(against_main(args), 0)
+                    self.assertEqual(against_main(args), 0)
+                    receipt, = store.glob('*/*/absent-measure-*/inputs.json')
+                    self.assertEqual(json.loads(receipt.read_text())['isolation'], setup)
+                    self.assertIn(f'cold instructions (absent, {setup}):', log.getvalue())
+            self.assertEqual(measured, ['0', '1', 'tight'])
 
 
 class FrontEnd(unittest.TestCase):

@@ -525,8 +525,14 @@ def against_main(args):
 
     if os.environ.get('KOVA_HEAVY_TOKEN') or os.environ.get('KOVA_HEAVY_QUIET'):
         raise ValueError('do not wrap --main in heavy.sh; the oracle queues its own work')
-    if args.measure and not SHARED_HOST:
-        raise ValueError('--measure requires the shared host timing core')
+    if args.measure:
+        if not SHARED_HOST:
+            raise ValueError('--measure requires the shared host timing core')
+        # Explicit modes in heavy.sh either give this setup or fail without timing.
+        isolation = {'0': 'affinity-only', '1': 'isolated', 'tight': 'tight-isolation'}.get(
+            os.environ.get('KOVA_BENCH_MODE'))
+        if isolation is None:
+            raise ValueError('--measure requires KOVA_BENCH_MODE=0, 1 or tight; auto can fall back to affinity only')
     os.umask(0o022)
     pins = controls()
 
@@ -593,8 +599,7 @@ def against_main(args):
                     raise ValueError('perf is required for cold counts')
                 generator = ROOT / 'bench/build_scale/gen.py'
                 timing = dict(sidecars=lane, perf=baseline.tool_files([(perf, 0)]),
-                              generator=baseline.file_digest(generator),
-                              bench_mode=os.environ.get('KOVA_BENCH_MODE'))
+                              generator=baseline.file_digest(generator), isolation=isolation)
                 # Keep only the current measurement configuration per std lane.
                 name = f'{lane}-measure-{baseline.digest(timing)}'
                 for entry in stored.glob(f'{lane}-measure-*'):
@@ -602,7 +607,7 @@ def against_main(args):
                         shutil.rmtree(entry)
                 measured = baseline.get(stored, name, work / 'stage', timing,
                                         lambda dest: capture(install_dir / 'kova', dest, sidecars, 'measure', True))
-                print(f'cold instructions ({lane}):', flush=True)
+                print(f'cold instructions ({lane}, {isolation}):', flush=True)
                 print((measured / 'instructions.json').read_text(), end='', flush=True)
         return int(not ok)
 
@@ -619,7 +624,8 @@ def main():
     parser.add_argument('--baseline-mode', choices=('Debug', 'ReleaseFast'), default='ReleaseFast')
     parser.add_argument('--recorder-option', metavar='NAME', help='build main with -DNAME=true')
     parser.add_argument('--store', type=Path, default=STORE, help='private local baseline store')
-    parser.add_argument('--measure', action='store_true', help='also capture main cold instruction counts with perf')
+    parser.add_argument('--measure', action='store_true',
+                        help='also capture main cold instruction counts (requires KOVA_BENCH_MODE=0, 1 or tight)')
     parser.add_argument('--smoke', action='store_true', help='compare only the fixed front-end sample')
     parser.add_argument('--formatter', type=Path, help='standalone formatter instead of the right check adapter')
     parser.add_argument('--boundary', choices=('front-end', 'command', 'emission', 'all'))
