@@ -1,0 +1,5 @@
+# views
+
+`let`s that name an owned local or a read-only parameter of that record, a view of the place that moves nothing, and `let`s of such views, which lie where they do; functions whose result is marked `in` a parameter, returning that parameter, a view of it or a view of a view, on one path or two; a change to a viewed place after the view's last read, and one on a path the view's read is not on. Their facts hold the views and parameters as read-only views that nothing drops, the parameter `in` names as the caller's place, read by address, and the returned view borrowed.
+
+A view read after a change to the place it lies in, on a path that reaches the read, is the borrow error at that change, which names the view's last read: such a body is skipped, named with that reason, as is a `let` that names a place or a view, or a `var` given a view, without its type written, whose type the existing compiler writes after its name. A parameter named `_` leaves its function outside the slice, as does a result marked `in` that isn't a record that moves, or that lies in a parameter of another type.

@@ -25,6 +25,8 @@ interpreter) and `{fixtures}` (its recordings, each `{fixtures}/NAME/one`):
   small = { source = "{in}/small/branch.kova" }
   "bad_*" = { source = "{in}/bad/*/bad.kova", flags = ["--invalid"] }   # one per match, `*` named as matched
 
+`record = "{in}/record.toml"` instead takes the same table from a file the generate step writes.
+
 An argument with `*` stands for the paths it matches, sorted, and must match one. Drivers that record the same
 program with the same flags share one recording.
 
@@ -87,7 +89,10 @@ class Driver:
 
     def recordings(self):
         """(name, source, flags) for each program it records, after its generate step."""
-        for name, spec in self.spec.get('record', {}).items():
+        table = self.spec.get('record', {})
+        if isinstance(table, str):
+            table = tomllib.loads(Path(self.fill(table)).read_text())
+        for name, spec in table.items():
             pattern, flags = self.fill(spec['source']), tuple(spec.get('flags', ()))
             if '*' not in name:
                 yield name, Path(pattern), flags
