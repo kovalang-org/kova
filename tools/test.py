@@ -32,6 +32,7 @@ import ast
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import fcntl
+import filecmp
 import hashlib
 import io
 import json
@@ -836,11 +837,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             'CPATH': os.pathsep.join(filter(None, includes)),
         }
         # A development build may rewrite its inputs, so it and the tests check a copy, in the same place each run:
-        # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests.
+        # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests. A
+        # rewrite of the copy fails the step: compiler/ stays a fixed point of its own development build.
         # Seconds-long Kova steps take no token (heavy.sh's test class).
         add('compiler-build', 'development build of compiler/',
             [*heavy, binary, 'build', f'--out-dir={output}', str(package)],
-            prepare=partial(mirror, ROOT / 'compiler', package), env=compiler_env, after=(compiler,))
+            prepare=partial(mirror, ROOT / 'compiler', package), env=compiler_env, after=(compiler,),
+            validate=lambda _: rewritten(ROOT / 'compiler', package))
         if 'compiler-tests' in extra:
             add('compiler-tests', extra['compiler-tests'],
                 [*heavy, binary, 'test', *(['--no-cache'] if cold else []), str(package)], after=('compiler-build',),
@@ -977,6 +980,19 @@ def mirror(source, target):
             if entry.name != 'kova-out':
                 shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
     shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns('kova-out'), dirs_exist_ok=True)
+
+
+def rewritten(source, target):
+    """A failure naming the sources a development build rewrote in `target`, a mirror of `source`: committed code
+    the formatter would change, which every development build of the checkout rewrites in place. The mirror keeps
+    the files' times, so a file the build left alone compares by its stat alone."""
+    names = sorted(str(p.relative_to(target)) for p in target.rglob('*.kova')
+                   if 'kova-out' not in p.relative_to(target).parts
+                   and not filecmp.cmp(p, source / p.relative_to(target)))
+    if names:
+        return [f'a development build rewrites {len(names)} committed file{"s" * (len(names) != 1)} '
+                f'(commit what `kova check {source.name}` writes): {", ".join(names)}']
+    return []
 
 
 def queued(token):

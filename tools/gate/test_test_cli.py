@@ -303,6 +303,23 @@ class Fast(unittest.TestCase):
                              ['kova-out', 'kova-out/cache', 'src', 'src/a.kova'])
             self.assertEqual((target / 'src/a.kova').stat().st_mtime, (source / 'src/a.kova').stat().st_mtime)
 
+    def test_compiler_build_fails_on_a_rewritten_source(self):
+        self.assertIsNotNone(steps(Diff(('compiler/src/core/graph.kova',)))[0]['compiler-build'].validate)
+        with TemporaryDirectory() as tmp:
+            source, target = Path(tmp, 'compiler'), Path(tmp, 'copy')
+            for name in ('src/a.kova', 'src/b.test.kova', 'cmd/c/main.kova'):
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text('let x = 1\n')
+            t.mirror(source, target)
+            (target / 'kova-out').mkdir()
+            (target / 'kova-out/gen.kova').write_text('not a source\n')
+            self.assertEqual(t.rewritten(source, target), [])
+            (target / 'src/b.test.kova').write_text('let x: i64 = 1\n')
+            (target / 'cmd/c/main.kova').write_text('let x = 1\n')  # written again, unchanged
+            self.assertEqual(t.rewritten(source, target),
+                             ['a development build rewrites 1 committed file (commit what `kova check compiler` '
+                              'writes): src/b.test.kova'])
+
     def test_units_run_the_changed_areas_tests(self):
         self.assertEqual(t.unit_filters(['src/core/frame.zig', 'src/core/abi/tables/sysv.txt']),
                          ['core.', 'driver.fragment_cache_test.'])
