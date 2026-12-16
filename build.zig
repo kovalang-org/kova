@@ -42,6 +42,8 @@ fn cReader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
         .root_source_file = b.path("src/c_header_shim.zig"),
         .target = target,
         .optimize = mode,
+        // Zig's DWARF records the checkout and cache paths, including in compiler-rt.
+        .strip = true,
         .link_libc = true,
         .pic = true,
     });
@@ -114,12 +116,18 @@ pub fn build(b: *std.Build) !void {
     const reader = cReader(b, target, optimize);
     linkCReader(kova.root_module, reader);
     const reader_step = b.step("c-reader", "Install the C header reader library and its C header");
-    const reader_lib = b.addInstallArtifact(reader, .{});
+    // Zig's GNU archives also store cache paths as member names. Darwin
+    // archives already use basenames and deterministic headers.
+    const reader_archive = if (target.result.os.tag == .linux)
+        renamed(b, staticArchiveTool(b), reader)
+    else
+        reader.getEmittedBin();
+    const reader_lib = b.addInstallLibFile(reader_archive, reader.out_filename);
     const reader_header = b.addInstallHeaderFile(b.path(cread_header), "kova_cread.h");
     reader_step.dependOn(&reader_lib.step);
     reader_step.dependOn(&reader_header.step);
     b.getInstallStep().dependOn(reader_step);
-    installPilot(b, target, reader, kstash);
+    installPilot(b, target, reader_archive, kstash);
     const tables = b.addExecutable(.{ .name = "kova-std-c-tables", .root_module = b.createModule(.{
         .root_source_file = b.path("src/std_c_tables_gen.zig"),
         .target = b.graph.host,
@@ -429,7 +437,7 @@ pub fn build(b: *std.Build) !void {
     if (!known) suites_step.dependOn(&b.addFail(b.fmt("-Dsuite={s} names no TLS suite: wycheproof, x509, limbo, openssl, bogo, fuzz, live", .{suite.?})).step);
 }
 
-fn installPilot(b: *std.Build, target: std.Build.ResolvedTarget, reader: *std.Build.Step.Compile, kstash: ?std.Build.LazyPath) void {
+fn installPilot(b: *std.Build, target: std.Build.ResolvedTarget, reader: std.Build.LazyPath, kstash: ?std.Build.LazyPath) void {
     const step = b.step("install-pilot", "Check the staged install of a compiler-shaped program (Linux with GCC)");
     const out = b.option([]const u8, "install-pilot-out", "Fresh directory for the install pilot's receipts and installs");
     const seed = b.option([]const u8, "install-pilot-seed", "Existing Kova install prefix (default: zig-out)") orelse "zig-out";
@@ -440,7 +448,7 @@ fn installPilot(b: *std.Build, target: std.Build.ResolvedTarget, reader: *std.Bu
     const run = b.addSystemCommand(&.{ "python3", "-B" });
     run.addFileArg(b.path("bench/install_pilot.py"));
     run.addArgs(&.{ out.?, seed });
-    run.addFileArg(reader.getEmittedBin());
+    run.addFileArg(reader);
     run.addFileArg(b.path(cread_header));
     run.addFileArg(kstash.?);
     run.addFileArg(kstash.?.dirname().path(b, "kstash.h"));
@@ -823,11 +831,7 @@ pub fn buildStaticRuntime(b: *std.Build) !void {
 
     // build-lib names each member by its object's path in the cache: the tool keeps the
     // basename alone, so no archive holds the builder's directories.
-    const rename = b.addExecutable(.{ .name = "static-archive", .root_module = b.createModule(.{
-        .root_source_file = b.path("tools/static_archive.zig"),
-        .target = b.graph.host,
-        .optimize = .fast,
-    }) });
+    const rename = staticArchiveTool(b);
     const install = b.getInstallStep();
     for (std.enums.values(precompiled.Arch)) |arch| {
         const target = muslTarget(b, arch);
@@ -842,6 +846,14 @@ pub fn buildStaticRuntime(b: *std.Build) !void {
         }
         install.dependOn(&b.addInstallBinFile(renamed(b, rename, stdArchive(b, target, groups, std_c)), precompiled.Static.std_c.installed(arch)).step);
     }
+}
+
+fn staticArchiveTool(b: *std.Build) *std.Build.Step.Compile {
+    return b.addExecutable(.{ .name = "static-archive", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/static_archive.zig"),
+        .target = b.graph.host,
+        .optimize = .fast,
+    }) });
 }
 
 /// `lib`'s archive with its members renamed by `tool` (`tools/static_archive.zig`).

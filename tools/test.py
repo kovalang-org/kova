@@ -114,6 +114,8 @@ GATE_PYTHON = ('tools/gate', 'tools')
 ROUTES = (
     Route('compiler source', r'(?:src/|lib/|vendor/|build(?:_runtime)?\.zig)(?!.*\.md$)', fast=frozenset({'units', 'build'}),
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
+    Route('C reader archive', r'(?:build\.zig(?:\.zon)?$|src/c_header(?:_\w+)?\.zig$|vendor/aro/(?!.*\.md$)'
+          r'|tools/(?:static_archive\.zig|check_cread_archive\.py)$)', fast=frozenset({'cread-archive'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
     Route('code generation or std', r'(?:src/(?:core|lower|opt|mir|native)(?:/|\.zig$)|lib/std/)(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
@@ -260,7 +262,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
-             'probe-c', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
+             'probe-c', 'cread-archive', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
              *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
@@ -720,6 +722,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     elif 'build' in extra and only is None:
         # Units build only the code their tests reach: whether the compiler and the case runner still build.
         add('build', extra['build'], [*heavy, 'zig', 'build', 'install', 'cases-runner', VERIFY, '--summary', 'line'])
+    if 'cread-archive' in extra or only == 'cread-archive':
+        add('cread-archive', extra.get('cread-archive', '--only=cread-archive'),
+            [*queued('build'), sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)], after=('build',))
     if 'selfhost' in extra or only == 'selfhost':
         binary = str(ROOT / 'zig-out/bin/kova')
         package, output = scratch / 'compiler', scratch / 'compiler-out'

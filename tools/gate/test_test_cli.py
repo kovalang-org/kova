@@ -58,6 +58,11 @@ def whole(names):
 
 
 class Routing(unittest.TestCase):
+    def test_reader_archive_fast_check_tracks_the_build_and_normalizer(self):
+        for path in ('build.zig', 'vendor/aro/aro.zig', 'tools/static_archive.zig', 'tools/check_cread_archive.py'):
+            with self.subTest(path=path):
+                self.assertIn('cread-archive', steps(Diff((path,)))[0])
+
     def test_each_route_matches_its_paths_only(self):
         cases = {
             'tests/cases/programs/hello/expected.txt': {'case'},
@@ -84,7 +89,7 @@ class Routing(unittest.TestCase):
             'bench/lox/kova/src/main.kova': {'bench'},
             'tools/gate/README.md': set(),
             'tools/gate/batch.py': {'tools'},
-            'build.zig': {'compiler source'},
+            'build.zig': {'compiler source', 'C reader archive'},
             'tools/collect_musl.zig': set(),
             'lib/std/API.txt': {'std'},
             'src/README.md': set(),

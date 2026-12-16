@@ -12,7 +12,7 @@ Upstream Aro tracks Zig's master branch and has no tags, so the copy that matche
 
 ## C header reader
 
-`zig build c-reader` installs `libkova_cread.a` and `kova_cread.h` in the Zig install prefix's library and header directories. The ordinary compiler install builds and links the same archive on its target, including the native Linux and macOS builds. Link it with the platform C driver; the archive includes Zig's compiler support.
+`zig build c-reader` installs `libkova_cread.a` and `kova_cread.h` in the Zig install prefix's library and header directories. The ordinary compiler install links the same reader objects and installs the archive. The reader omits debug sections, and on Linux the installed archive keeps only the basenames of its members, so changing the checkout or cache directory does not change its bytes. Link it with the platform C driver; the archive includes Zig's compiler support.
 
 The request supplies the target, header path, optional in-memory source, requested macro names and preprocessing inputs. The caller resolves the system include directories so the cache key and reader see the same search path. The reader owns its temporary storage and gives back one buffer to free with `kova_cread_free`. Header diagnostics are rows in that buffer, not a failure status.
 
